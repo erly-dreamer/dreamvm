@@ -1,6 +1,6 @@
 # rizer-etf
 
-Status: not started
+Status: in progress
 Layer: 2 (see xtask layer map; depends on `rizer-symbols`)
 
 ## What this crate is
@@ -214,11 +214,13 @@ above when each lands:
    sign, digits: Vec<u8> }` matching ETF wire format, no
    arithmetic. Reconsider only if a consumer in this workspace
    needs arithmetic and an adapter to `num-bigint` is too awkward.
-3. **`flate2` as a default vs opt-in feature.** Default-on if the
-   compressed wrapper is observed in real Dbgi blobs; default-off
-   if it appears only in user-tagged compressed payloads. Decide
-   when implementing the compressed-decode path against real
-   fixtures.
+3. **`flate2` as a default vs opt-in feature.** Resolved in item 3:
+   `flate2` is enabled by default (no feature flag). The real-fixture
+   test against `test_simple.beam` confirmed that OTP 27 Dbgi chunks
+   use COMPRESSED (tag 80), so the compressed wrapper is hot on the
+   critical decode path. A size-constrained consumer can still swap the
+   `flate2` backend (e.g. `zlib-ng`) via features; a `no-std` gate can
+   be considered in a future item if demand emerges.
 
 ## Notes on design choices
 

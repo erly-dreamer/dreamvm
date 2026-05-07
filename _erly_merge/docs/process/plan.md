@@ -21,27 +21,6 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Phase 2, item 3: `rizer-etf` decode for all in-scope tags.**
-
-- Per-tag decoders: integers (4 tags), float (1+1 legacy), atoms
-  (2+2 legacy), tuples (2), lists (1), nil, string, binaries (2),
-  maps (1), pid/port/ref (with legacy-tag widening), exports,
-  new-funs, compressed wrapper.
-- `decode_with_prefix` and `decode_term` entry points.
-- Per-variant decoder unit tests with hand-constructed canonical
-  byte vectors (round-trip property tests land in item 4 once
-  encode is in place).
-- Real-fixture test: a Dbgi blob extracted from a committed BEAM,
-  decoded and structure-checked.
-- `flate2` dep added (default-on per scope doc's open-question
-  default lean) for the compressed wrapper.
-
-Definition of done: every in-scope tag decodes; legacy tags widen
-to canonical shapes; rejected tags surface the right typed error;
-all five gates green; new tests pass.
-
-## Up next
-
 **Phase 2, item 4: `rizer-etf` encode + ADR 0008 oracle.**
 
 - Per-tag encoders mirroring the decoders. Encoder always emits

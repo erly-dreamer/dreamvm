@@ -1,0 +1,798 @@
+// Per-variant ETF decoder unit tests.
+//
+// Each test constructs a canonical hand-assembled byte vector and asserts
+// the decoded Term. The version prefix (0x83 = 131) is included via the
+// `with_prefix` helper so tests use `decode_with_prefix`. Where the byte
+// layout needs to be clear, byte values are written as integer literals
+// with inline comments referencing the OTP spec tag numbers.
+//
+// Coverage: every in-scope tag from the scope doc, plus reject cases and
+// truncated-input cases.
+
+use rizer_etf::DecodeError;
+use rizer_etf::{BigInt, EtfFloat, Export, NewFun, Sign, Term, decode_term, decode_with_prefix};
+use rizer_symbols::{Atom, Pid, Port, Ref};
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn atom(s: &str) -> Atom {
+    s.parse().expect("atom")
+}
+
+/// Wrap a tag + data with the ETF version prefix byte (131).
+fn with_prefix(mut v: Vec<u8>) -> Vec<u8> {
+    let mut out = vec![131];
+    out.append(&mut v);
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Primitive scalars
+// ---------------------------------------------------------------------------
+
+#[test]
+fn small_integer_ext() {
+    // tag 97, value 42
+    let bytes = with_prefix(vec![97, 42]);
+    assert_eq!(decode_with_prefix(&bytes).unwrap(), Term::SmallInteger(42));
+}
+
+#[test]
+fn small_integer_ext_zero() {
+    let bytes = with_prefix(vec![97, 0]);
+    assert_eq!(decode_with_prefix(&bytes).unwrap(), Term::SmallInteger(0));
+}
+
+#[test]
+fn small_integer_ext_max() {
+    let bytes = with_prefix(vec![97, 255]);
+    assert_eq!(decode_with_prefix(&bytes).unwrap(), Term::SmallInteger(255));
+}
+
+#[test]
+fn integer_ext_positive() {
+    // tag 98, value 1000 in big-endian i32
+    let mut v = vec![98];
+    v.extend_from_slice(&1000i32.to_be_bytes());
+    assert_eq!(
+        decode_with_prefix(&with_prefix(v)).unwrap(),
+        Term::Integer(1000)
+    );
+}
+
+#[test]
+fn integer_ext_negative() {
+    let mut v = vec![98];
+    v.extend_from_slice(&(-99i32).to_be_bytes());
+    assert_eq!(
+        decode_with_prefix(&with_prefix(v)).unwrap(),
+        Term::Integer(-99)
+    );
+}
+
+#[test]
+fn small_big_ext_positive() {
+    // tag 110, n=3, sign=0 (positive), digits little-endian
+    // value = 1 + 2*256 + 3*256^2 = 1 + 512 + 196608 = 197121
+    let bytes = with_prefix(vec![110, 3, 0, 1, 2, 3]);
+    let expected = Term::BigInt(BigInt {
+        sign: Sign::Positive,
+        digits: vec![1, 2, 3],
+    });
+    assert_eq!(decode_with_prefix(&bytes).unwrap(), expected);
+}
+
+#[test]
+fn small_big_ext_negative() {
+    let bytes = with_prefix(vec![110, 2, 1, 0xff, 0x01]);
+    let expected = Term::BigInt(BigInt {
+        sign: Sign::Negative,
+        digits: vec![0xff, 0x01],
+    });
+    assert_eq!(decode_with_prefix(&bytes).unwrap(), expected);
+}
+
+#[test]
+fn large_big_ext() {
+    // tag 111, n=2 as u32, sign=0, digits
+    let mut v = vec![111];
+    v.extend_from_slice(&2u32.to_be_bytes()); // n = 2
+    v.push(0); // sign = positive
+    v.push(10);
+    v.push(20);
+    let expected = Term::BigInt(BigInt {
+        sign: Sign::Positive,
+        digits: vec![10, 20],
+    });
+    assert_eq!(decode_with_prefix(&with_prefix(v)).unwrap(), expected);
+}
+
+#[test]
+fn new_float_ext() {
+    // tag 70, 8 bytes IEEE 754 big-endian. Use an arbitrary non-special value
+    // expressed via its bit pattern to sidestep clippy::approx_constant.
+    // The bit pattern 0x4001_999A_999A_999A decodes to ~2.2.
+    let bits: u64 = 0x4001_999A_999A_999A;
+    let f = f64::from_bits(bits);
+    let mut v = vec![70];
+    v.extend_from_slice(&bits.to_be_bytes());
+    assert_eq!(
+        decode_with_prefix(&with_prefix(v)).unwrap(),
+        Term::Float(EtfFloat(f))
+    );
+}
+
+#[test]
+fn new_float_ext_nan() {
+    // NaN round-trips with bit equality.
+    let nan_bits: u64 = 0x7FF8_0000_0000_0001;
+    let mut v = vec![70];
+    v.extend_from_slice(&nan_bits.to_be_bytes());
+    match decode_with_prefix(&with_prefix(v)).unwrap() {
+        Term::Float(EtfFloat(f)) => assert_eq!(f.to_bits(), nan_bits),
+        _ => panic!("expected Float"),
+    }
+}
+
+#[test]
+fn float_ext_legacy() {
+    // tag 99, 31-byte ASCII float string, null-padded
+    // "1.00000000000000000000e+00" is a valid %.20e representation of 1.0
+    let s = b"1.00000000000000000000e+00";
+    let mut v = vec![99];
+    let mut padded = [0u8; 31];
+    padded[..s.len()].copy_from_slice(s);
+    v.extend_from_slice(&padded);
+    match decode_with_prefix(&with_prefix(v)).unwrap() {
+        Term::Float(EtfFloat(f)) => assert!((f - 1.0f64).abs() < 1e-10),
+        _ => panic!("expected Float"),
+    }
+}
+
+#[test]
+fn float_ext_legacy_invalid() {
+    let mut v = vec![99];
+    let padded = [b'x'; 31]; // not a float
+    v.extend_from_slice(&padded);
+    assert_eq!(
+        decode_with_prefix(&with_prefix(v)).unwrap_err(),
+        DecodeError::InvalidLegacyFloat
+    );
+}
+
+#[test]
+fn atom_utf8_ext() {
+    // tag 118, 2-byte length, UTF-8 bytes
+    let name = "hello";
+    let mut v = vec![118];
+    v.extend_from_slice(&(name.len() as u16).to_be_bytes());
+    v.extend_from_slice(name.as_bytes());
+    assert_eq!(
+        decode_with_prefix(&with_prefix(v)).unwrap(),
+        Term::Atom(atom("hello"))
+    );
+}
+
+#[test]
+fn small_atom_utf8_ext() {
+    // tag 119, 1-byte length
+    let name = "ok";
+    let mut v = vec![119, name.len() as u8];
+    v.extend_from_slice(name.as_bytes());
+    assert_eq!(
+        decode_with_prefix(&with_prefix(v)).unwrap(),
+        Term::Atom(atom("ok"))
+    );
+}
+
+#[test]
+fn atom_ext_latin1() {
+    // tag 100, 2-byte length, Latin-1 bytes
+    let name = b"nonode@nohost";
+    let mut v = vec![100];
+    v.extend_from_slice(&(name.len() as u16).to_be_bytes());
+    v.extend_from_slice(name);
+    assert_eq!(
+        decode_with_prefix(&with_prefix(v)).unwrap(),
+        Term::Atom(atom("nonode@nohost"))
+    );
+}
+
+#[test]
+fn small_atom_ext_latin1() {
+    // tag 115, 1-byte length
+    let name = b"foo";
+    let mut v = vec![115, name.len() as u8];
+    v.extend_from_slice(name);
+    assert_eq!(
+        decode_with_prefix(&with_prefix(v)).unwrap(),
+        Term::Atom(atom("foo"))
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Compound terms
+// ---------------------------------------------------------------------------
+
+#[test]
+fn small_tuple_empty() {
+    // tag 104, arity=0
+    let bytes = with_prefix(vec![104, 0]);
+    assert_eq!(decode_with_prefix(&bytes).unwrap(), Term::Tuple(vec![]));
+}
+
+#[test]
+fn small_tuple_two_elements() {
+    // {ok, 42} = tag 104, arity=2, small_atom_utf8 "ok", small_int 42
+    let mut v = vec![104, 2];
+    v.extend_from_slice(&[119, 2, b'o', b'k']); // small_atom_utf8 "ok"
+    v.extend_from_slice(&[97, 42]); // small_int 42
+    assert_eq!(
+        decode_with_prefix(&with_prefix(v)).unwrap(),
+        Term::Tuple(vec![Term::Atom(atom("ok")), Term::SmallInteger(42)])
+    );
+}
+
+#[test]
+fn large_tuple_ext() {
+    // tag 105, arity=1 as u32
+    let mut v = vec![105];
+    v.extend_from_slice(&1u32.to_be_bytes());
+    v.extend_from_slice(&[97, 7]); // small_int 7
+    assert_eq!(
+        decode_with_prefix(&with_prefix(v)).unwrap(),
+        Term::Tuple(vec![Term::SmallInteger(7)])
+    );
+}
+
+#[test]
+fn nil_ext() {
+    let bytes = with_prefix(vec![106]);
+    assert_eq!(decode_with_prefix(&bytes).unwrap(), Term::Nil);
+}
+
+#[test]
+fn list_ext_proper() {
+    // [1, 2] = LIST_EXT len=2, small_int 1, small_int 2, NIL tail
+    let mut v = vec![108];
+    v.extend_from_slice(&2u32.to_be_bytes());
+    v.extend_from_slice(&[97, 1, 97, 2]); // elements
+    v.push(106); // NIL tail
+    let expected = Term::List {
+        elements: vec![Term::SmallInteger(1), Term::SmallInteger(2)],
+        tail: Box::new(Term::Nil),
+    };
+    assert_eq!(decode_with_prefix(&with_prefix(v)).unwrap(), expected);
+}
+
+#[test]
+fn list_ext_improper() {
+    // [1 | 2] = LIST_EXT len=1, small_int 1, tail = small_int 2
+    let mut v = vec![108];
+    v.extend_from_slice(&1u32.to_be_bytes());
+    v.extend_from_slice(&[97, 1]); // element
+    v.extend_from_slice(&[97, 2]); // non-nil tail
+    let expected = Term::List {
+        elements: vec![Term::SmallInteger(1)],
+        tail: Box::new(Term::SmallInteger(2)),
+    };
+    assert_eq!(decode_with_prefix(&with_prefix(v)).unwrap(), expected);
+}
+
+#[test]
+fn string_ext_decodes_to_list_of_small_ints() {
+    // STRING_EXT "ab" = tag 107, len=2, 97, 98
+    let v = vec![107, 0, 2, 97, 98];
+    let expected = Term::List {
+        elements: vec![Term::SmallInteger(97), Term::SmallInteger(98)],
+        tail: Box::new(Term::Nil),
+    };
+    assert_eq!(decode_with_prefix(&with_prefix(v)).unwrap(), expected);
+}
+
+#[test]
+fn string_ext_empty() {
+    let v = vec![107, 0, 0];
+    let expected = Term::List {
+        elements: vec![],
+        tail: Box::new(Term::Nil),
+    };
+    assert_eq!(decode_with_prefix(&with_prefix(v)).unwrap(), expected);
+}
+
+#[test]
+fn binary_ext() {
+    // tag 109, len=3, bytes
+    let mut v = vec![109];
+    v.extend_from_slice(&3u32.to_be_bytes());
+    v.extend_from_slice(&[0xDE, 0xAD, 0xBE]);
+    assert_eq!(
+        decode_with_prefix(&with_prefix(v)).unwrap(),
+        Term::Binary(vec![0xDE, 0xAD, 0xBE])
+    );
+}
+
+#[test]
+fn binary_ext_empty() {
+    let mut v = vec![109];
+    v.extend_from_slice(&0u32.to_be_bytes());
+    assert_eq!(
+        decode_with_prefix(&with_prefix(v)).unwrap(),
+        Term::Binary(vec![])
+    );
+}
+
+#[test]
+fn bit_binary_ext() {
+    // tag 77, len=2, bits=5 (5 significant bits in last byte), data
+    let mut v = vec![77];
+    v.extend_from_slice(&2u32.to_be_bytes());
+    v.push(5); // bits_in_last_byte
+    v.extend_from_slice(&[0xFF, 0xA0]);
+    assert_eq!(
+        decode_with_prefix(&with_prefix(v)).unwrap(),
+        Term::BitBinary {
+            bytes: vec![0xFF, 0xA0],
+            bits_in_last_byte: 5,
+        }
+    );
+}
+
+#[test]
+fn map_ext_empty() {
+    let mut v = vec![116];
+    v.extend_from_slice(&0u32.to_be_bytes());
+    assert_eq!(
+        decode_with_prefix(&with_prefix(v)).unwrap(),
+        Term::Map(vec![])
+    );
+}
+
+#[test]
+fn map_ext_one_pair() {
+    // #{ok => 1}
+    let mut v = vec![116];
+    v.extend_from_slice(&1u32.to_be_bytes());
+    v.extend_from_slice(&[119, 2, b'o', b'k']); // key: atom "ok"
+    v.extend_from_slice(&[97, 1]); // value: small_int 1
+    assert_eq!(
+        decode_with_prefix(&with_prefix(v)).unwrap(),
+        Term::Map(vec![(Term::Atom(atom("ok")), Term::SmallInteger(1))])
+    );
+}
+
+#[test]
+fn map_ext_duplicate_key_rejected() {
+    // #{ok => 1, ok => 2} -- duplicate key
+    let mut v = vec![116];
+    v.extend_from_slice(&2u32.to_be_bytes());
+    for _ in 0..2 {
+        v.extend_from_slice(&[119, 2, b'o', b'k']);
+        v.extend_from_slice(&[97, 1]);
+    }
+    assert_eq!(
+        decode_with_prefix(&with_prefix(v)).unwrap_err(),
+        DecodeError::DuplicateMapKey
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Identity terms
+// ---------------------------------------------------------------------------
+
+fn make_node_utf8_atom(name: &str) -> Vec<u8> {
+    let mut v = vec![119, name.len() as u8];
+    v.extend_from_slice(name.as_bytes());
+    v
+}
+
+#[test]
+fn new_pid_ext() {
+    // tag 88 + node atom + id u32 + serial u32 + creation u32
+    let mut v = vec![88];
+    v.extend_from_slice(&make_node_utf8_atom("nonode@nohost"));
+    v.extend_from_slice(&100u32.to_be_bytes()); // id
+    v.extend_from_slice(&0u32.to_be_bytes()); // serial
+    v.extend_from_slice(&1u32.to_be_bytes()); // creation (non-zero)
+    let pid = Pid::new(atom("nonode@nohost"), 100, 0, 1).unwrap();
+    assert_eq!(decode_with_prefix(&with_prefix(v)).unwrap(), Term::Pid(pid));
+}
+
+#[test]
+fn pid_ext_widens_creation() {
+    // tag 103 + node + id u32 + serial u32 + creation u8
+    // PID_EXT uses only low 2 bits of creation byte.
+    let mut v = vec![103];
+    v.extend_from_slice(&make_node_utf8_atom("nonode@nohost"));
+    v.extend_from_slice(&5u32.to_be_bytes()); // id
+    v.extend_from_slice(&0u32.to_be_bytes()); // serial
+    v.push(0b11111101u8); // creation byte; low 2 bits = 0b01 = 1
+    let pid = Pid::new(atom("nonode@nohost"), 5, 0, 1).unwrap();
+    assert_eq!(decode_with_prefix(&with_prefix(v)).unwrap(), Term::Pid(pid));
+}
+
+#[test]
+fn pid_reserved_creation_rejected() {
+    // creation = 0 must be rejected
+    let mut v = vec![88];
+    v.extend_from_slice(&make_node_utf8_atom("nonode@nohost"));
+    v.extend_from_slice(&0u32.to_be_bytes()); // id
+    v.extend_from_slice(&0u32.to_be_bytes()); // serial
+    v.extend_from_slice(&0u32.to_be_bytes()); // creation = 0
+    assert_eq!(
+        decode_with_prefix(&with_prefix(v)).unwrap_err(),
+        DecodeError::ReservedCreation
+    );
+}
+
+#[test]
+fn v4_port_ext() {
+    // tag 120 + node + id u64 + creation u32
+    let mut v = vec![120];
+    v.extend_from_slice(&make_node_utf8_atom("nonode@nohost"));
+    v.extend_from_slice(&999u64.to_be_bytes()); // id
+    v.extend_from_slice(&2u32.to_be_bytes()); // creation
+    let port = Port::new(atom("nonode@nohost"), 999, 2).unwrap();
+    assert_eq!(
+        decode_with_prefix(&with_prefix(v)).unwrap(),
+        Term::Port(port)
+    );
+}
+
+#[test]
+fn new_port_ext_widens_to_v4() {
+    // tag 89 + node + id u32 + creation u32
+    let mut v = vec![89];
+    v.extend_from_slice(&make_node_utf8_atom("nonode@nohost"));
+    v.extend_from_slice(&42u32.to_be_bytes()); // id (widens to u64)
+    v.extend_from_slice(&3u32.to_be_bytes()); // creation
+    let port = Port::new(atom("nonode@nohost"), 42u64, 3).unwrap();
+    assert_eq!(
+        decode_with_prefix(&with_prefix(v)).unwrap(),
+        Term::Port(port)
+    );
+}
+
+#[test]
+fn newer_reference_ext() {
+    // tag 90 + len u16 + node + creation u32 + len * u32
+    let mut v = vec![90];
+    v.extend_from_slice(&2u16.to_be_bytes()); // len = 2 id words
+    v.extend_from_slice(&make_node_utf8_atom("nonode@nohost"));
+    v.extend_from_slice(&1u32.to_be_bytes()); // creation
+    v.extend_from_slice(&100u32.to_be_bytes());
+    v.extend_from_slice(&200u32.to_be_bytes());
+    let r = Ref::new(atom("nonode@nohost"), 1, &[100, 200]).unwrap();
+    assert_eq!(
+        decode_with_prefix(&with_prefix(v)).unwrap(),
+        Term::Reference(r)
+    );
+}
+
+#[test]
+fn newer_reference_ext_too_many_ids() {
+    let mut v = vec![90];
+    v.extend_from_slice(&6u16.to_be_bytes()); // len = 6 exceeds cap of 5
+    v.extend_from_slice(&make_node_utf8_atom("nonode@nohost"));
+    v.extend_from_slice(&1u32.to_be_bytes()); // creation
+    for _ in 0..6 {
+        v.extend_from_slice(&1u32.to_be_bytes());
+    }
+    assert_eq!(
+        decode_with_prefix(&with_prefix(v)).unwrap_err(),
+        DecodeError::RefTooManyIds
+    );
+}
+
+#[test]
+fn new_reference_ext_widens() {
+    // tag 114 + len u16 + node + creation u8 + len * u32
+    let mut v = vec![114];
+    v.extend_from_slice(&1u16.to_be_bytes()); // len = 1
+    v.extend_from_slice(&make_node_utf8_atom("nonode@nohost"));
+    v.push(2u8); // creation (u8, widens to u32)
+    v.extend_from_slice(&77u32.to_be_bytes()); // id word
+    let r = Ref::new(atom("nonode@nohost"), 2, &[77]).unwrap();
+    assert_eq!(
+        decode_with_prefix(&with_prefix(v)).unwrap(),
+        Term::Reference(r)
+    );
+}
+
+#[test]
+fn reference_ext_single_id() {
+    // tag 101 + node + id u32 + creation u8
+    let mut v = vec![101];
+    v.extend_from_slice(&make_node_utf8_atom("nonode@nohost"));
+    v.extend_from_slice(&55u32.to_be_bytes()); // id
+    v.push(3u8); // creation
+    let r = Ref::new(atom("nonode@nohost"), 3, &[55]).unwrap();
+    assert_eq!(
+        decode_with_prefix(&with_prefix(v)).unwrap(),
+        Term::Reference(r)
+    );
+}
+
+// ---------------------------------------------------------------------------
+// EXPORT_EXT and NEW_FUN_EXT
+// ---------------------------------------------------------------------------
+
+#[test]
+fn export_ext() {
+    // tag 113 + module atom + function atom + arity SMALL_INTEGER_EXT
+    let mut v = vec![113];
+    v.extend_from_slice(&make_node_utf8_atom("erlang")); // module
+    v.extend_from_slice(&make_node_utf8_atom("self")); // function
+    v.extend_from_slice(&[97, 0]); // arity = 0
+    assert_eq!(
+        decode_with_prefix(&with_prefix(v)).unwrap(),
+        Term::Export(Export {
+            module: atom("erlang"),
+            function: atom("self"),
+            arity: 0,
+        })
+    );
+}
+
+#[test]
+fn new_fun_ext_basic() {
+    // Build a minimal NEW_FUN_EXT with 0 free vars.
+    // Layout: tag(1) size(4) arity(1) uniq(16) index(4) num_free(4)
+    //         module(atom) old_index(int_term) old_uniq(int_term) pid new_pid_ext
+    //         free_vars(none)
+    let uniq = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+
+    // Build the payload (everything after the tag byte) first to know the size.
+    let mut payload: Vec<u8> = Vec::new();
+    // arity = 2
+    payload.push(2u8);
+    // uniq
+    payload.extend_from_slice(&uniq);
+    // index = 0
+    payload.extend_from_slice(&0u32.to_be_bytes());
+    // num_free = 0
+    payload.extend_from_slice(&0u32.to_be_bytes());
+    // module atom "mymod" as SMALL_ATOM_UTF8_EXT
+    payload.extend_from_slice(&make_node_utf8_atom("mymod"));
+    // old_index as SMALL_INTEGER_EXT
+    payload.extend_from_slice(&[97, 0]);
+    // old_uniq as SMALL_INTEGER_EXT
+    payload.extend_from_slice(&[97, 0]);
+    // pid as NEW_PID_EXT
+    payload.push(88); // NEW_PID_EXT
+    payload.extend_from_slice(&make_node_utf8_atom("nonode@nohost"));
+    payload.extend_from_slice(&0u32.to_be_bytes()); // id
+    payload.extend_from_slice(&0u32.to_be_bytes()); // serial
+    payload.extend_from_slice(&1u32.to_be_bytes()); // creation
+
+    // size includes the size field itself (4 bytes) + payload
+    let size = (4 + payload.len()) as u32;
+    let mut v = vec![112]; // NEW_FUN_EXT tag
+    v.extend_from_slice(&size.to_be_bytes());
+    v.extend_from_slice(&payload);
+
+    let expected_pid = Pid::new(atom("nonode@nohost"), 0, 0, 1).unwrap();
+    let expected = Term::NewFun(NewFun {
+        size,
+        arity: 2,
+        uniq,
+        index: 0,
+        num_free: 0,
+        module: atom("mymod"),
+        old_index: 0,
+        old_uniq: 0,
+        pid: expected_pid,
+        free_vars: vec![],
+    });
+    assert_eq!(decode_with_prefix(&with_prefix(v)).unwrap(), expected);
+}
+
+// ---------------------------------------------------------------------------
+// COMPRESSED wrapper
+// ---------------------------------------------------------------------------
+
+#[test]
+fn compressed_wrapper() {
+    // Build a small ETF term (atom "hello"), deflate it, then wrap in tag 80.
+    use std::io::Write as _;
+
+    // The inner payload is just the tag + data for SMALL_ATOM_UTF8_EXT "hello"
+    // (no version prefix -- the compressed wrapper contains a raw term).
+    let inner: Vec<u8> = vec![119, 5, b'h', b'e', b'l', b'l', b'o'];
+    let uncompressed_size = inner.len() as u32;
+
+    let mut compressed: Vec<u8> = Vec::new();
+    {
+        let mut enc =
+            flate2::write::ZlibEncoder::new(&mut compressed, flate2::Compression::default());
+        enc.write_all(&inner).unwrap();
+        enc.finish().unwrap();
+    }
+
+    let mut v = vec![80]; // COMPRESSED tag
+    v.extend_from_slice(&uncompressed_size.to_be_bytes());
+    v.extend_from_slice(&compressed);
+
+    assert_eq!(
+        decode_with_prefix(&with_prefix(v)).unwrap(),
+        Term::Atom(atom("hello"))
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Reject cases
+// ---------------------------------------------------------------------------
+
+#[test]
+fn reject_atom_cache_ref() {
+    // tag 82
+    let bytes = with_prefix(vec![82, 0]);
+    assert_eq!(
+        decode_with_prefix(&bytes).unwrap_err(),
+        DecodeError::AtomCacheRef
+    );
+}
+
+#[test]
+fn reject_local_ext() {
+    // tag 121
+    let bytes = with_prefix(vec![121]);
+    assert_eq!(
+        decode_with_prefix(&bytes).unwrap_err(),
+        DecodeError::LocalExt
+    );
+}
+
+#[test]
+fn reject_fun_ext() {
+    // tag 117 (removed FUN_EXT)
+    let bytes = with_prefix(vec![117, 0, 0, 0, 0]);
+    assert_eq!(
+        decode_with_prefix(&bytes).unwrap_err(),
+        DecodeError::RemovedFunExt
+    );
+}
+
+#[test]
+fn reject_unknown_tag() {
+    // Tag 0 is not assigned.
+    let bytes = with_prefix(vec![0]);
+    assert_eq!(
+        decode_with_prefix(&bytes).unwrap_err(),
+        DecodeError::UnknownTag(0)
+    );
+}
+
+#[test]
+fn reject_bad_version_byte() {
+    let bytes = vec![130, 97, 1]; // version byte 130 instead of 131
+    assert_eq!(
+        decode_with_prefix(&bytes).unwrap_err(),
+        DecodeError::BadVersionByte(130)
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Truncated input cases
+// ---------------------------------------------------------------------------
+
+#[test]
+fn truncated_small_integer() {
+    // tag 97 with no data byte
+    let bytes = with_prefix(vec![97]);
+    assert_eq!(
+        decode_with_prefix(&bytes).unwrap_err(),
+        DecodeError::Truncated
+    );
+}
+
+#[test]
+fn truncated_integer_ext() {
+    // tag 98, only 3 bytes of the 4-byte int
+    let bytes = with_prefix(vec![98, 0, 0, 1]);
+    assert_eq!(
+        decode_with_prefix(&bytes).unwrap_err(),
+        DecodeError::Truncated
+    );
+}
+
+#[test]
+fn truncated_binary_ext() {
+    // tag 109, declares len=10 but only provides 3 bytes
+    let mut v = vec![109];
+    v.extend_from_slice(&10u32.to_be_bytes());
+    v.extend_from_slice(&[1, 2, 3]);
+    assert_eq!(
+        decode_with_prefix(&with_prefix(v)).unwrap_err(),
+        DecodeError::Truncated
+    );
+}
+
+#[test]
+fn truncated_atom_utf8() {
+    // tag 118, declares len=5 but provides 2 bytes
+    let v = vec![118, 0, 5, b'h', b'i'];
+    assert_eq!(
+        decode_with_prefix(&with_prefix(v)).unwrap_err(),
+        DecodeError::Truncated
+    );
+}
+
+#[test]
+fn truncated_tuple() {
+    // SMALL_TUPLE_EXT arity=2, only one element provided
+    let v = vec![104, 2, 97, 1]; // missing second element
+    assert_eq!(
+        decode_with_prefix(&with_prefix(v)).unwrap_err(),
+        DecodeError::Truncated
+    );
+}
+
+#[test]
+fn empty_input() {
+    assert_eq!(decode_with_prefix(&[]).unwrap_err(), DecodeError::Truncated);
+}
+
+#[test]
+fn only_version_byte() {
+    // Just the version byte, no term follows.
+    let bytes = vec![131];
+    assert_eq!(
+        decode_with_prefix(&bytes).unwrap_err(),
+        DecodeError::Truncated
+    );
+}
+
+// ---------------------------------------------------------------------------
+// decode_term (no prefix)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn decode_term_returns_remainder() {
+    // Two concatenated terms: small_int 1, small_int 2.
+    // decode_term should decode the first and return the rest.
+    let bytes: Vec<u8> = vec![97, 1, 97, 2];
+    let (term, rest) = decode_term(&bytes).unwrap();
+    assert_eq!(term, Term::SmallInteger(1));
+    assert_eq!(rest, &[97, 2]);
+}
+
+#[test]
+fn decode_term_empty() {
+    assert_eq!(decode_term(&[]).unwrap_err(), DecodeError::Truncated);
+}
+
+// ---------------------------------------------------------------------------
+// Depth cap
+// ---------------------------------------------------------------------------
+
+#[test]
+fn depth_exceeded() {
+    // Build a deeply nested tuple that exceeds DEPTH_CAP (1024).
+    // Each nesting level adds: SMALL_TUPLE_EXT(104) arity=1.
+    // We build 1030 levels deep, which exceeds the cap of 1024.
+    //
+    // The test is run in a thread with a 32 MB stack so that the debug-build
+    // frame overhead doesn't cause a real stack overflow before our depth cap
+    // fires. (In release builds the cap fires well before any real overflow;
+    // in debug builds each frame is larger due to lack of optimization.)
+    let result = std::thread::Builder::new()
+        .stack_size(32 * 1024 * 1024)
+        .spawn(|| {
+            let depth = 1030usize;
+            let mut v: Vec<u8> = Vec::new();
+            for _ in 0..depth {
+                v.push(104); // SMALL_TUPLE_EXT
+                v.push(1); // arity=1
+            }
+            // Innermost element: NIL
+            v.push(106);
+            decode_with_prefix(&with_prefix(v))
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    assert_eq!(result.unwrap_err(), DecodeError::DepthExceeded);
+}

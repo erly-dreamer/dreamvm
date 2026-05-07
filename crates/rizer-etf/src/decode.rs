@@ -5,19 +5,569 @@
 //! one term with no prefix and returns the unread tail (used by the
 //! distribution layer).
 
+use std::collections::HashSet;
+use std::io::Read as _;
+
+use rizer_symbols::{ConstructionError, Pid, Port, Ref};
+
 use crate::Term;
 use crate::error::DecodeError;
+use crate::term::{BigInt, EtfFloat, Export, NewFun, Sign};
+
+// ETF version prefix byte.
+const VERSION_BYTE: u8 = 131;
+
+// Depth cap: defensive against deeply-nested inputs that would
+// otherwise overflow the stack. 1024 levels is well in excess of
+// any real-world ETF payload.
+const DEPTH_CAP: usize = 1024;
+
+// Tag byte constants matching the OTP spec.
+mod tag {
+    pub const COMPRESSED: u8 = 80;
+    pub const ATOM_CACHE_REF: u8 = 82;
+    pub const SMALL_INTEGER_EXT: u8 = 97;
+    pub const INTEGER_EXT: u8 = 98;
+    pub const FLOAT_EXT: u8 = 99;
+    pub const REFERENCE_EXT: u8 = 101;
+    pub const PORT_EXT: u8 = 102;
+    pub const PID_EXT: u8 = 103;
+    pub const SMALL_TUPLE_EXT: u8 = 104;
+    pub const LARGE_TUPLE_EXT: u8 = 105;
+    pub const NIL_EXT: u8 = 106;
+    pub const STRING_EXT: u8 = 107;
+    pub const LIST_EXT: u8 = 108;
+    pub const BINARY_EXT: u8 = 109;
+    pub const SMALL_BIG_EXT: u8 = 110;
+    pub const LARGE_BIG_EXT: u8 = 111;
+    pub const NEW_FUN_EXT: u8 = 112;
+    pub const EXPORT_EXT: u8 = 113;
+    pub const NEW_REFERENCE_EXT: u8 = 114;
+    pub const SMALL_ATOM_EXT: u8 = 115;
+    pub const FUN_EXT: u8 = 117;
+    pub const ATOM_UTF8_EXT: u8 = 118;
+    pub const SMALL_ATOM_UTF8_EXT: u8 = 119;
+    pub const V4_PORT_EXT: u8 = 120;
+    pub const LOCAL_EXT: u8 = 121;
+    pub const BIT_BINARY_EXT: u8 = 77;
+    pub const NEW_FLOAT_EXT: u8 = 70;
+    pub const NEW_PID_EXT: u8 = 88;
+    pub const NEW_PORT_EXT: u8 = 89;
+    pub const NEWER_REFERENCE_EXT: u8 = 90;
+    pub const ATOM_EXT: u8 = 100;
+    pub const MAP_EXT: u8 = 116;
+}
 
 /// Decode a single ETF term, validating the leading 131 version
 /// byte. The standalone form produced by `term_to_binary/1`.
-pub fn decode_with_prefix(_bytes: &[u8]) -> Result<Term, DecodeError> {
-    todo!("phase 2, item 3")
+pub fn decode_with_prefix(bytes: &[u8]) -> Result<Term, DecodeError> {
+    if bytes.is_empty() {
+        return Err(DecodeError::Truncated);
+    }
+    if bytes[0] != VERSION_BYTE {
+        return Err(DecodeError::BadVersionByte(bytes[0]));
+    }
+    let mut dec = Decoder::new(&bytes[1..]);
+    let term = dec.read_term(DEPTH_CAP)?;
+    Ok(term)
 }
 
 /// Decode a single ETF term with no version-byte prefix. Returns the
 /// decoded term and the unread suffix. Used by the distribution
 /// layer when the version byte is implied by the distribution
 /// header.
-pub fn decode_term(_bytes: &[u8]) -> Result<(Term, &[u8]), DecodeError> {
-    todo!("phase 2, item 3")
+pub fn decode_term(bytes: &[u8]) -> Result<(Term, &[u8]), DecodeError> {
+    let mut dec = Decoder::new(bytes);
+    let term = dec.read_term(DEPTH_CAP)?;
+    let remaining = dec.remaining();
+    Ok((term, remaining))
+}
+
+// ---------------------------------------------------------------------------
+// Internal decoder
+// ---------------------------------------------------------------------------
+
+struct Decoder<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Decoder<'a> {
+    fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+
+    fn remaining(&self) -> &'a [u8] {
+        &self.buf[self.pos..]
+    }
+
+    fn read_u8(&mut self) -> Result<u8, DecodeError> {
+        if self.pos >= self.buf.len() {
+            return Err(DecodeError::Truncated);
+        }
+        let b = self.buf[self.pos];
+        self.pos += 1;
+        Ok(b)
+    }
+
+    fn read_u16(&mut self) -> Result<u16, DecodeError> {
+        let hi = self.read_u8()? as u16;
+        let lo = self.read_u8()? as u16;
+        Ok((hi << 8) | lo)
+    }
+
+    fn read_u32(&mut self) -> Result<u32, DecodeError> {
+        let a = self.read_u8()? as u32;
+        let b = self.read_u8()? as u32;
+        let c = self.read_u8()? as u32;
+        let d = self.read_u8()? as u32;
+        Ok((a << 24) | (b << 16) | (c << 8) | d)
+    }
+
+    fn read_i32(&mut self) -> Result<i32, DecodeError> {
+        Ok(self.read_u32()? as i32)
+    }
+
+    fn read_u64(&mut self) -> Result<u64, DecodeError> {
+        let hi = self.read_u32()? as u64;
+        let lo = self.read_u32()? as u64;
+        Ok((hi << 32) | lo)
+    }
+
+    fn read_f64(&mut self) -> Result<f64, DecodeError> {
+        let bits = self.read_u64()?;
+        Ok(f64::from_bits(bits))
+    }
+
+    fn read_bytes(&mut self, n: usize) -> Result<&'a [u8], DecodeError> {
+        let end = self.pos.checked_add(n).ok_or(DecodeError::Truncated)?;
+        if end > self.buf.len() {
+            return Err(DecodeError::Truncated);
+        }
+        let slice = &self.buf[self.pos..end];
+        self.pos = end;
+        Ok(slice)
+    }
+
+    fn read_bytes_owned(&mut self, n: usize) -> Result<Vec<u8>, DecodeError> {
+        Ok(self.read_bytes(n)?.to_vec())
+    }
+
+    /// Read the next tag byte and decode an atom; only accepts the four atom
+    /// tags (118, 119, 100, 115). Used for node atoms in identity terms and
+    /// module/function atoms in Export.
+    fn read_atom_term(&mut self) -> Result<rizer_symbols::Atom, DecodeError> {
+        let t = self.read_u8()?;
+        self.decode_atom_for_tag(t)
+    }
+
+    fn decode_atom_for_tag(&mut self, t: u8) -> Result<rizer_symbols::Atom, DecodeError> {
+        use rizer_symbols::AtomError;
+        let map_err = |e: AtomError| match e {
+            AtomError::TooLong | AtomError::InvalidUtf8 => DecodeError::InvalidAtom,
+        };
+        match t {
+            tag::ATOM_UTF8_EXT => {
+                let len = self.read_u16()? as usize;
+                let bytes = self.read_bytes(len)?;
+                rizer_symbols::Atom::from_utf8(bytes).map_err(map_err)
+            }
+            tag::SMALL_ATOM_UTF8_EXT => {
+                let len = self.read_u8()? as usize;
+                let bytes = self.read_bytes(len)?;
+                rizer_symbols::Atom::from_utf8(bytes).map_err(map_err)
+            }
+            tag::ATOM_EXT => {
+                let len = self.read_u16()? as usize;
+                let bytes = self.read_bytes(len)?;
+                rizer_symbols::Atom::from_latin1(bytes).map_err(map_err)
+            }
+            tag::SMALL_ATOM_EXT => {
+                let len = self.read_u8()? as usize;
+                let bytes = self.read_bytes(len)?;
+                rizer_symbols::Atom::from_latin1(bytes).map_err(map_err)
+            }
+            _ => Err(DecodeError::UnknownTag(t)),
+        }
+    }
+
+    /// Central dispatch. `depth` tracks remaining nesting budget.
+    fn read_term(&mut self, depth: usize) -> Result<Term, DecodeError> {
+        if depth == 0 {
+            return Err(DecodeError::DepthExceeded);
+        }
+        let t = self.read_u8()?;
+        self.decode_for_tag(t, depth)
+    }
+
+    fn decode_for_tag(&mut self, t: u8, depth: usize) -> Result<Term, DecodeError> {
+        match t {
+            // ----- rejected / out-of-scope tags -----
+            tag::ATOM_CACHE_REF => Err(DecodeError::AtomCacheRef),
+            tag::LOCAL_EXT => Err(DecodeError::LocalExt),
+            tag::FUN_EXT => Err(DecodeError::RemovedFunExt),
+
+            // ----- compressed wrapper -----
+            tag::COMPRESSED => self.decode_compressed(depth),
+
+            // ----- integers -----
+            tag::SMALL_INTEGER_EXT => {
+                let v = self.read_u8()?;
+                Ok(Term::SmallInteger(v))
+            }
+            tag::INTEGER_EXT => {
+                let v = self.read_i32()?;
+                Ok(Term::Integer(v))
+            }
+            tag::SMALL_BIG_EXT => {
+                let n = self.read_u8()? as usize;
+                self.decode_bigint(n)
+            }
+            tag::LARGE_BIG_EXT => {
+                let n = self.read_u32()? as usize;
+                self.decode_bigint(n)
+            }
+
+            // ----- floats -----
+            tag::NEW_FLOAT_EXT => {
+                let f = self.read_f64()?;
+                Ok(Term::Float(EtfFloat(f)))
+            }
+            tag::FLOAT_EXT => self.decode_legacy_float(),
+
+            // ----- atoms -----
+            tag::ATOM_UTF8_EXT | tag::SMALL_ATOM_UTF8_EXT | tag::ATOM_EXT | tag::SMALL_ATOM_EXT => {
+                let atom = self.decode_atom_for_tag(t)?;
+                Ok(Term::Atom(atom))
+            }
+
+            // ----- tuples -----
+            tag::SMALL_TUPLE_EXT => {
+                let arity = self.read_u8()? as usize;
+                self.decode_tuple(arity, depth)
+            }
+            tag::LARGE_TUPLE_EXT => {
+                let arity = self.read_u32()? as usize;
+                self.decode_tuple(arity, depth)
+            }
+
+            // ----- lists -----
+            tag::NIL_EXT => Ok(Term::Nil),
+            tag::LIST_EXT => self.decode_list(depth),
+            tag::STRING_EXT => self.decode_string_ext(),
+
+            // ----- binary / bit-string -----
+            tag::BINARY_EXT => {
+                let len = self.read_u32()? as usize;
+                let bytes = self.read_bytes_owned(len)?;
+                Ok(Term::Binary(bytes))
+            }
+            tag::BIT_BINARY_EXT => {
+                let len = self.read_u32()? as usize;
+                let bits = self.read_u8()?;
+                if !(1..=8).contains(&bits) {
+                    return Err(DecodeError::UnknownTag(t));
+                }
+                let bytes = self.read_bytes_owned(len)?;
+                Ok(Term::BitBinary {
+                    bytes,
+                    bits_in_last_byte: bits,
+                })
+            }
+
+            // ----- map -----
+            tag::MAP_EXT => self.decode_map(depth),
+
+            // ----- identity terms -----
+            tag::NEW_PID_EXT => self.decode_new_pid(),
+            tag::PID_EXT => self.decode_pid_ext(),
+            tag::V4_PORT_EXT => self.decode_v4_port(),
+            tag::NEW_PORT_EXT => self.decode_new_port_ext(),
+            tag::PORT_EXT => self.decode_port_ext(),
+            tag::NEWER_REFERENCE_EXT => self.decode_newer_reference(),
+            tag::NEW_REFERENCE_EXT => self.decode_new_reference_ext(),
+            tag::REFERENCE_EXT => self.decode_reference_ext(),
+
+            // ----- functions / exports -----
+            tag::EXPORT_EXT => self.decode_export(),
+            tag::NEW_FUN_EXT => self.decode_new_fun(depth),
+
+            other => Err(DecodeError::UnknownTag(other)),
+        }
+    }
+
+    // ----- compressed -----
+
+    fn decode_compressed(&mut self, depth: usize) -> Result<Term, DecodeError> {
+        let uncompressed_size = self.read_u32()? as usize;
+        let remaining = self.remaining();
+        // Advance pos past everything we'll consume via flate2.
+        let mut inflated = Vec::with_capacity(uncompressed_size);
+        {
+            let mut decoder = flate2::read::ZlibDecoder::new(remaining);
+            decoder
+                .read_to_end(&mut inflated)
+                .map_err(|_| DecodeError::Truncated)?;
+            let consumed = decoder.total_in() as usize;
+            self.pos += consumed;
+        }
+        if inflated.len() != uncompressed_size {
+            return Err(DecodeError::Truncated);
+        }
+        // The inflated bytes start with a tag byte (no version prefix).
+        let mut inner = Decoder::new(&inflated);
+        inner.read_term(depth)
+    }
+
+    // ----- bigint -----
+
+    fn decode_bigint(&mut self, n: usize) -> Result<Term, DecodeError> {
+        let sign_byte = self.read_u8()?;
+        let sign = if sign_byte == 0 {
+            Sign::Positive
+        } else {
+            Sign::Negative
+        };
+        let digits = self.read_bytes_owned(n)?;
+        Ok(Term::BigInt(BigInt { sign, digits }))
+    }
+
+    // ----- legacy float -----
+
+    fn decode_legacy_float(&mut self) -> Result<Term, DecodeError> {
+        let raw = self.read_bytes(31)?;
+        // The 31-byte field is padded with null bytes; find the actual string.
+        let end = raw.iter().position(|&b| b == 0).unwrap_or(31);
+        let s = std::str::from_utf8(&raw[..end]).map_err(|_| DecodeError::InvalidLegacyFloat)?;
+        // OTP uses "%.20e" format; we parse with from_str which handles that.
+        let f: f64 = s
+            .trim()
+            .parse()
+            .map_err(|_| DecodeError::InvalidLegacyFloat)?;
+        Ok(Term::Float(EtfFloat(f)))
+    }
+
+    // ----- tuples -----
+
+    fn decode_tuple(&mut self, arity: usize, depth: usize) -> Result<Term, DecodeError> {
+        let next_depth = depth - 1;
+        let mut elements = Vec::with_capacity(arity.min(64));
+        for _ in 0..arity {
+            elements.push(self.read_term(next_depth)?);
+        }
+        Ok(Term::Tuple(elements))
+    }
+
+    // ----- lists -----
+
+    fn decode_list(&mut self, depth: usize) -> Result<Term, DecodeError> {
+        let len = self.read_u32()? as usize;
+        let next_depth = depth - 1;
+        let mut elements = Vec::with_capacity(len.min(64));
+        for _ in 0..len {
+            elements.push(self.read_term(next_depth)?);
+        }
+        let tail = self.read_term(next_depth)?;
+        Ok(Term::List {
+            elements,
+            tail: Box::new(tail),
+        })
+    }
+
+    fn decode_string_ext(&mut self) -> Result<Term, DecodeError> {
+        let len = self.read_u16()? as usize;
+        let bytes = self.read_bytes(len)?;
+        let elements = bytes
+            .iter()
+            .map(|&b| Term::SmallInteger(b))
+            .collect::<Vec<_>>();
+        Ok(Term::List {
+            elements,
+            tail: Box::new(Term::Nil),
+        })
+    }
+
+    // ----- map -----
+
+    fn decode_map(&mut self, depth: usize) -> Result<Term, DecodeError> {
+        let arity = self.read_u32()? as usize;
+        let next_depth = depth - 1;
+        let mut pairs = Vec::with_capacity(arity.min(16));
+        let mut seen_keys: HashSet<Term> = HashSet::with_capacity(arity.min(16));
+        for _ in 0..arity {
+            let k = self.read_term(next_depth)?;
+            if !seen_keys.insert(k.clone()) {
+                return Err(DecodeError::DuplicateMapKey);
+            }
+            let v = self.read_term(next_depth)?;
+            pairs.push((k, v));
+        }
+        Ok(Term::Map(pairs))
+    }
+
+    // ----- identity: Pid -----
+
+    fn decode_new_pid(&mut self) -> Result<Term, DecodeError> {
+        let node = self.read_atom_term()?;
+        let id = self.read_u32()?;
+        let serial = self.read_u32()?;
+        let creation = self.read_u32()?;
+        map_construction(Pid::new(node, id, serial, creation).map(Term::Pid))
+    }
+
+    fn decode_pid_ext(&mut self) -> Result<Term, DecodeError> {
+        // PID_EXT: node + 4-byte id + 4-byte serial + 1-byte creation
+        // Widen: only the low 2 bits of the creation byte are significant.
+        let node = self.read_atom_term()?;
+        let id = self.read_u32()?;
+        let serial = self.read_u32()?;
+        let creation_byte = self.read_u8()?;
+        let creation = (creation_byte & 0x03) as u32;
+        map_construction(Pid::new(node, id, serial, creation).map(Term::Pid))
+    }
+
+    // ----- identity: Port -----
+
+    fn decode_v4_port(&mut self) -> Result<Term, DecodeError> {
+        let node = self.read_atom_term()?;
+        let id = self.read_u64()?;
+        let creation = self.read_u32()?;
+        map_construction(Port::new(node, id, creation).map(Term::Port))
+    }
+
+    fn decode_new_port_ext(&mut self) -> Result<Term, DecodeError> {
+        // NEW_PORT_EXT: node + 4-byte id (only 28 bits significant) + 4-byte creation
+        let node = self.read_atom_term()?;
+        let id32 = self.read_u32()?;
+        let creation = self.read_u32()?;
+        let id = id32 as u64;
+        map_construction(Port::new(node, id, creation).map(Term::Port))
+    }
+
+    fn decode_port_ext(&mut self) -> Result<Term, DecodeError> {
+        // PORT_EXT (102): node + 4-byte id + 1-byte creation
+        let node = self.read_atom_term()?;
+        let id32 = self.read_u32()?;
+        let creation_byte = self.read_u8()?;
+        let creation = (creation_byte & 0x03) as u32;
+        let id = id32 as u64;
+        map_construction(Port::new(node, id, creation).map(Term::Port))
+    }
+
+    // ----- identity: Ref -----
+
+    fn decode_newer_reference(&mut self) -> Result<Term, DecodeError> {
+        let len = self.read_u16()? as usize;
+        if len > 5 {
+            return Err(DecodeError::RefTooManyIds);
+        }
+        let node = self.read_atom_term()?;
+        let creation = self.read_u32()?;
+        let mut ids = Vec::with_capacity(len);
+        for _ in 0..len {
+            ids.push(self.read_u32()?);
+        }
+        map_construction(Ref::new(node, creation, &ids).map(Term::Reference))
+    }
+
+    fn decode_new_reference_ext(&mut self) -> Result<Term, DecodeError> {
+        // NEW_REFERENCE_EXT: 2-byte Len + node + 1-byte creation + Len*4-byte ids
+        let len = self.read_u16()? as usize;
+        if len > 5 {
+            return Err(DecodeError::RefTooManyIds);
+        }
+        let node = self.read_atom_term()?;
+        let creation_byte = self.read_u8()?;
+        let creation = creation_byte as u32;
+        let mut ids = Vec::with_capacity(len);
+        for _ in 0..len {
+            ids.push(self.read_u32()?);
+        }
+        map_construction(Ref::new(node, creation, &ids).map(Term::Reference))
+    }
+
+    fn decode_reference_ext(&mut self) -> Result<Term, DecodeError> {
+        // REFERENCE_EXT (101): node + 4-byte single id + 1-byte creation
+        let node = self.read_atom_term()?;
+        let id = self.read_u32()?;
+        let creation_byte = self.read_u8()?;
+        let creation = creation_byte as u32;
+        map_construction(Ref::new(node, creation, &[id]).map(Term::Reference))
+    }
+
+    // ----- Export / NewFun -----
+
+    fn decode_export(&mut self) -> Result<Term, DecodeError> {
+        let module = self.read_atom_term()?;
+        let function = self.read_atom_term()?;
+        // Arity is encoded as a SMALL_INTEGER_EXT on the wire.
+        let arity_tag = self.read_u8()?;
+        if arity_tag != tag::SMALL_INTEGER_EXT {
+            return Err(DecodeError::UnknownTag(arity_tag));
+        }
+        let arity = self.read_u8()?;
+        Ok(Term::Export(Export {
+            module,
+            function,
+            arity,
+        }))
+    }
+
+    fn decode_new_fun(&mut self, depth: usize) -> Result<Term, DecodeError> {
+        let size = self.read_u32()?;
+        let arity = self.read_u8()?;
+        let uniq: [u8; 16] = self
+            .read_bytes(16)?
+            .try_into()
+            .map_err(|_| DecodeError::Truncated)?;
+        let index = self.read_u32()?;
+        let num_free = self.read_u32()?;
+        let module = self.read_atom_term()?;
+        // OldIndex and OldUniq are encoded as SMALL_INTEGER_EXT or INTEGER_EXT.
+        let old_index = self.read_integer_term()?;
+        let old_uniq = self.read_integer_term()?;
+        // Pid is encoded as a PID term (new or legacy).
+        let pid_tag = self.read_u8()?;
+        let pid_term = self.decode_for_tag(pid_tag, depth - 1)?;
+        let pid = match pid_term {
+            Term::Pid(p) => p,
+            _ => return Err(DecodeError::UnknownTag(pid_tag)),
+        };
+        let next_depth = depth - 1;
+        let mut free_vars = Vec::with_capacity(num_free as usize);
+        for _ in 0..num_free {
+            free_vars.push(self.read_term(next_depth)?);
+        }
+        Ok(Term::NewFun(NewFun {
+            size,
+            arity,
+            uniq,
+            index,
+            num_free,
+            module,
+            old_index,
+            old_uniq,
+            pid,
+            free_vars,
+        }))
+    }
+
+    /// Read an integer term (SMALL_INTEGER_EXT or INTEGER_EXT) as i32,
+    /// used for NewFun OldIndex and OldUniq fields.
+    fn read_integer_term(&mut self) -> Result<i32, DecodeError> {
+        let t = self.read_u8()?;
+        match t {
+            tag::SMALL_INTEGER_EXT => Ok(self.read_u8()? as i32),
+            tag::INTEGER_EXT => self.read_i32(),
+            _ => Err(DecodeError::UnknownTag(t)),
+        }
+    }
+}
+
+// Map ConstructionError from rizer-symbols to DecodeError.
+fn map_construction<T>(r: Result<T, ConstructionError>) -> Result<T, DecodeError> {
+    r.map_err(|e| match e {
+        ConstructionError::ReservedCreation => DecodeError::ReservedCreation,
+        ConstructionError::InvalidRefLen => DecodeError::RefTooManyIds,
+    })
 }

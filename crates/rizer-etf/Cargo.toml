@@ -14,6 +14,7 @@ description = "Erlang external term format encode and decode for the rizer toolb
 
 [dependencies]
 rizer-symbols = { path = "../rizer-symbols" }
-# `flate2` will be added when the compressed-wrapper decode path
-# lands in phase 2 item 3 or 4. Keeping the skeleton dep-light per
-# the scope doc's runtime stance.
+# Default features give us the miniz_oxide backend -- pure-Rust, no system
+# libz. Compressed-wrapper decoding is enabled by default per the scope
+# doc's open-question lean (Dbgi blobs observed in real BEAMs use tag 80).
+flate2 = "1"
