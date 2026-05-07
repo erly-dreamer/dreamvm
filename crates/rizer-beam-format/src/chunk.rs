@@ -210,6 +210,301 @@ fn lookup_atom(atoms: &[Atom], idx: u32) -> Result<Atom, BeamError> {
 }
 
 // ---------------------------------------------------------------------------
+// Line chunk decoder
+// ---------------------------------------------------------------------------
+
+/// BEAM tagged-value tag constants (bits 2-0 of the first byte).
+const TAG_U: u8 = 0;
+const TAG_I: u8 = 1;
+const TAG_A: u8 = 2;
+
+/// Decode a BEAM tagged value from `data` starting at byte offset `pos`.
+///
+/// Returns `(tag, value, next_pos)` on success, or `None` on:
+/// - Truncation (not enough bytes).
+/// - Negative-N form (bit 7 of a multi-byte first byte that would imply a
+///   signed value) -- line numbers are non-negative.
+/// - Values that don't fit in `u64` (huge-form requesting > 8 bytes).
+///
+/// Encoding forms (from `encode/2` in `beam_asm.erl`):
+///
+/// ```text
+/// N < 16:        1 byte  = (N << 4) | tag.             (bit 3 = 0)
+/// N in [16, 0x800):
+///                2 bytes: first = ((N >> 3) & 0xE0) | tag | 0x08.  (bit3=1, bit4=0)
+///                         second = N & 0xFF.
+/// N >= 0x800:    N-byte form (Num in [2, 8]):
+///                first = ((Num-2) << 5) | tag | 0x18.  (bit3=1, bit4=1)
+///                then Num bytes of big-endian unsigned value.
+/// Huge (Num > 8): first = 0xF8 | tag.  Reject.
+/// Negative:      (b & 0x08) != 0 and MSB of value byte is 1 -- Reject.
+/// ```
+fn decode_beam_tag_value(data: &[u8], pos: usize) -> Option<(u8, u64, usize)> {
+    let b = *data.get(pos)?;
+    let tag = b & 0x07;
+
+    if b & 0x08 == 0 {
+        // 1-byte form: N in bits 7-4.
+        let value = (b >> 4) as u64;
+        Some((tag, value, pos + 1))
+    } else if b & 0x10 == 0 {
+        // 2-byte form: top 3 bits of N are in bits 7-5 of first byte.
+        // N = ((b >> 5) << 8) | next_byte.
+        let next = *data.get(pos + 1)? as u64;
+        let value = (((b >> 5) as u64) << 8) | next;
+        Some((tag, value, pos + 2))
+    } else if b & 0xF8 == 0xF8 {
+        // Huge form: 0xF8 | tag. Values this large don't appear in line
+        // tables; reject so callers get a clean error.
+        None
+    } else {
+        // N-byte form: bits 7-5 = (Num - 2), so Num = ((b >> 5) & 0x07) + 2.
+        let num = ((b >> 5) & 0x07) as usize + 2;
+        if num > 8 {
+            // Theoretically unreachable (caught by the 0xF8 check above),
+            // but be defensive.
+            return None;
+        }
+        let end = pos + 1 + num;
+        if end > data.len() {
+            return None;
+        }
+        // Read `num` big-endian bytes into u64.
+        let mut value: u64 = 0;
+        for &byte in &data[pos + 1..end] {
+            value = value.checked_shl(8)?.checked_add(byte as u64)?;
+        }
+        Some((tag, value, end))
+    }
+}
+
+/// Decode a `Line` chunk payload into a [`LineTable`].
+///
+/// Wire format:
+/// ```text
+/// <<Ver:32, Bits:32, NumLineInstrs:32, NumLines:32, NumFnames:32,
+///   Lines/binary, Fnames/binary>>
+/// ```
+///
+/// `Lines` is a stream of BEAM tagged values emitted by
+/// `encode_line_items/2`; `Fnames` is `NumFnames` entries each
+/// `<<Len:16, Name:Len/binary>>`. See `docs/crates/rizer-beam-format.md`
+/// and `lib/compiler/src/beam_asm.erl::build_line_table/2` for the full
+/// specification.
+///
+/// ## Fname index convention
+///
+/// The `Fnames` array on the wire is 0-indexed but represents filenames
+/// starting at OTP dict index 1 (index 0 is a "no file" sentinel that is
+/// dropped before writing, per `build_line_table`'s `[_|Fnames1]` strip).
+/// `tag_a` tokens in the stream carry 1-based dict indices, so wire value 1
+/// corresponds to `files[0]` in the decoded table. The decoder subtracts 1
+/// when writing `LineEntry::file_index` so callers index `files` directly.
+/// Wire value 0 (the sentinel) stores as `u32::MAX`; it does not appear in
+/// correctly compiled BEAMs.
+pub(crate) fn decode_line(data: &[u8]) -> Result<LineTable, BeamError> {
+    // Minimum header: 5 × u32 = 20 bytes.
+    if data.len() < 20 {
+        return Err(BeamError::UnexpectedTermShape {
+            chunk: *b"Line",
+            detail: format!(
+                "Line chunk header truncated: {} bytes available, 20 required",
+                data.len()
+            ),
+        });
+    }
+
+    let version = u32::from_be_bytes(data[0..4].try_into().unwrap());
+    let flags = u32::from_be_bytes(data[4..8].try_into().unwrap());
+    let num_instr = u32::from_be_bytes(data[8..12].try_into().unwrap());
+    let num_lines = u32::from_be_bytes(data[12..16].try_into().unwrap()) as usize;
+    let num_fnames = u32::from_be_bytes(data[16..20].try_into().unwrap()) as usize;
+
+    // Decode the line-item stream.
+    // Pre-allocation cap: each line item is at least 1 byte.
+    let cap = num_lines.min(data.len());
+    let mut entries: Vec<LineEntry> = Vec::with_capacity(cap);
+    let mut pos = 20usize;
+    // Wire fname index: 0 = sentinel (no file), 1+ = 1-based into Fnames array.
+    // We track the raw wire value and convert to 0-based when writing entries.
+    let mut current_wire_file: u32 = 0;
+
+    let mut items_read = 0usize;
+    while items_read < num_lines {
+        let (tag, value, next_pos) =
+            decode_beam_tag_value(data, pos).ok_or_else(|| BeamError::UnexpectedTermShape {
+                chunk: *b"Line",
+                detail: format!(
+                    "Line stream truncated at offset {pos} while reading entry {items_read}"
+                ),
+            })?;
+
+        match tag {
+            TAG_A => {
+                // Wire fname indices are 1-based; 0 is OTP's "no file" sentinel
+                // and is stripped by build_line_table before emission. A wire
+                // tag_a(0) is not produced by any well-formed BEAM; rejecting
+                // it outright is forensic-safer than storing u32::MAX and
+                // letting a callsite trip on `files[u32::MAX as usize]`.
+                if value == 0 {
+                    return Err(BeamError::UnexpectedTermShape {
+                        chunk: *b"Line",
+                        detail: format!(
+                            "Line stream: tag_a(0) sentinel encountered at offset {pos}; \
+                             well-formed BEAMs use 1-based fname indices"
+                        ),
+                    });
+                }
+                if value > u32::MAX as u64 {
+                    return Err(BeamError::UnexpectedTermShape {
+                        chunk: *b"Line",
+                        detail: format!(
+                            "Line stream: tag_a value {value} at offset {pos} exceeds u32::MAX"
+                        ),
+                    });
+                }
+                current_wire_file = value as u32;
+                pos = next_pos;
+
+                // Consume the required following TAG_I.
+                let (tag2, value2, next_pos2) = decode_beam_tag_value(data, pos).ok_or_else(
+                    || BeamError::UnexpectedTermShape {
+                        chunk: *b"Line",
+                        detail: format!(
+                            "Line stream: tag_a at offset {pos} with no following tag_i (stream truncated)"
+                        ),
+                    },
+                )?;
+                if tag2 != TAG_I {
+                    return Err(BeamError::UnexpectedTermShape {
+                        chunk: *b"Line",
+                        detail: format!(
+                            "Line stream: expected tag_i after tag_a, got tag {tag2} at offset {pos}"
+                        ),
+                    });
+                }
+                if value2 > u32::MAX as u64 {
+                    return Err(BeamError::UnexpectedTermShape {
+                        chunk: *b"Line",
+                        detail: format!(
+                            "Line stream: tag_i value {value2} after tag_a at offset {pos} exceeds u32::MAX"
+                        ),
+                    });
+                }
+                // Wire fname index already validated >= 1; subtract for 0-based.
+                let file_index = current_wire_file - 1;
+                entries.push(LineEntry {
+                    file_index,
+                    line: value2 as u32,
+                });
+                pos = next_pos2;
+            }
+            TAG_I => {
+                if value > u32::MAX as u64 {
+                    return Err(BeamError::UnexpectedTermShape {
+                        chunk: *b"Line",
+                        detail: format!(
+                            "Line stream: tag_i value {value} at offset {pos} exceeds u32::MAX"
+                        ),
+                    });
+                }
+                // current_wire_file == 0 is the initial "no file yet" state;
+                // emitting an entry before any tag_a means the BEAM is
+                // malformed (encode_line_items never starts with tag_i unless
+                // file_index 0 was already current, which only happens when
+                // the prior entry set it -- impossible at item 0).
+                if current_wire_file == 0 {
+                    return Err(BeamError::UnexpectedTermShape {
+                        chunk: *b"Line",
+                        detail: format!(
+                            "Line stream: tag_i at offset {pos} before any tag_a set the file index"
+                        ),
+                    });
+                }
+                let file_index = current_wire_file - 1;
+                entries.push(LineEntry {
+                    file_index,
+                    line: value as u32,
+                });
+                pos = next_pos;
+            }
+            TAG_U => {
+                // tag_u (0) is valid in the encoding but not expected in a
+                // line-item stream; encode_line_items only emits tag_i and
+                // tag_a. Reject with a descriptive error.
+                return Err(BeamError::UnexpectedTermShape {
+                    chunk: *b"Line",
+                    detail: format!(
+                        "Line stream: unexpected tag_u at offset {pos} (only tag_i and tag_a are valid in line items)"
+                    ),
+                });
+            }
+            other => {
+                return Err(BeamError::UnexpectedTermShape {
+                    chunk: *b"Line",
+                    detail: format!("Line stream: unknown tag {other} at offset {pos}"),
+                });
+            }
+        }
+        items_read += 1;
+    }
+
+    // Decode the fname entries.
+    // Pre-allocation cap: each fname is at least 3 bytes (2-byte length + 1 byte minimum).
+    let fname_cap = num_fnames.min((data.len().saturating_sub(pos)) / 3);
+    let mut files: Vec<String> = Vec::with_capacity(fname_cap);
+
+    for i in 0..num_fnames {
+        if pos + 2 > data.len() {
+            return Err(BeamError::UnexpectedTermShape {
+                chunk: *b"Line",
+                detail: format!(
+                    "Line fnames: length-prefix for fname {i} truncated at offset {pos}"
+                ),
+            });
+        }
+        let name_len = u16::from_be_bytes(data[pos..pos + 2].try_into().unwrap()) as usize;
+        pos += 2;
+
+        let name_end = pos
+            .checked_add(name_len)
+            .ok_or_else(|| BeamError::UnexpectedTermShape {
+                chunk: *b"Line",
+                detail: format!(
+                    "Line fnames: name_len {name_len} for fname {i} overflows offset arithmetic"
+                ),
+            })?;
+        if name_end > data.len() {
+            return Err(BeamError::UnexpectedTermShape {
+                chunk: *b"Line",
+                detail: format!(
+                    "Line fnames: fname {i} claims {name_len} bytes but only {} remain",
+                    data.len() - pos
+                ),
+            });
+        }
+
+        let name = std::str::from_utf8(&data[pos..name_end])
+            .map_err(|_| BeamError::UnexpectedTermShape {
+                chunk: *b"Line",
+                detail: format!("Line fnames: fname {i} is not valid UTF-8"),
+            })?
+            .to_string();
+
+        files.push(name);
+        pos = name_end;
+    }
+
+    Ok(LineTable {
+        version,
+        flags,
+        num_instr,
+        files,
+        entries,
+    })
+}
+
+// ---------------------------------------------------------------------------
 // ETF-blob chunk decoder
 // ---------------------------------------------------------------------------
 

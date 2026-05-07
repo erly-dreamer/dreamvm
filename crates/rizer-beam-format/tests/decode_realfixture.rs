@@ -294,3 +294,47 @@ fn test_simple_dbgi_decodes_as_erlang() {
         other => panic!("expected DebugInfo::Erlang for test_simple.beam, got {other:?}"),
     }
 }
+
+// ---------------------------------------------------------------------------
+// Line chunk real-fixture test
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_simple_line_decodes_successfully() {
+    let parsed = ParsedBeam::parse(TEST_SIMPLE).expect("test_simple.beam should parse");
+
+    let table = parsed
+        .lines()
+        .expect("Line chunk should be present in test_simple.beam")
+        .expect("Line chunk should decode successfully");
+
+    // The fixture is compiled from source -- it must have at least one line entry.
+    assert!(
+        !table.entries.is_empty(),
+        "expected at least one line entry in test_simple.beam, got 0"
+    );
+
+    // Source file names are present.
+    assert!(
+        !table.files.is_empty(),
+        "expected at least one fname in test_simple.beam"
+    );
+
+    // Every line entry's file_index must be in-bounds.
+    for (i, entry) in table.entries.iter().enumerate() {
+        assert!(
+            (entry.file_index as usize) < table.files.len(),
+            "line entry {i}: file_index {} out of bounds (files.len() = {})",
+            entry.file_index,
+            table.files.len()
+        );
+    }
+
+    // Line numbers are 1-based; 0 would indicate a missing/invalid entry.
+    for (i, entry) in table.entries.iter().enumerate() {
+        assert!(
+            entry.line > 0,
+            "line entry {i}: expected 1-based line number, got 0"
+        );
+    }
+}

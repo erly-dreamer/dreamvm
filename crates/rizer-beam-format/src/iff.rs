@@ -14,7 +14,9 @@
 //! `lib/compiler/src/beam_asm.erl::build_chunks/1` in the OTP source
 //! tree.
 
-use crate::chunk::{decode_dbgi, decode_etf_blob, decode_expt, decode_impt, decode_loct};
+use crate::chunk::{
+    decode_dbgi, decode_etf_blob, decode_expt, decode_impt, decode_line, decode_loct,
+};
 use crate::error::BeamError;
 use rizer_etf::Term;
 use rizer_symbols::Atom;
@@ -219,6 +221,16 @@ impl<'a> ParsedBeam<'a> {
     /// for the full dispatch tree.
     pub fn dbgi(&self) -> Option<Result<crate::chunk::DebugInfo, BeamError>> {
         self.chunk(b"Dbgi").map(|c| decode_dbgi(c.data))
+    }
+
+    /// Decoded `Line` chunk, or `None` if absent.
+    ///
+    /// BEAMs compiled with stripped line info (e.g. `+no_debug_info` or
+    /// `+strip`) do not include a `Line` chunk; this returns `None` in that
+    /// case. When the chunk is present but its payload is malformed, the inner
+    /// `Result` carries the error.
+    pub fn lines(&self) -> Option<Result<crate::chunk::LineTable, BeamError>> {
+        self.chunk(b"Line").map(|c| decode_line(c.data))
     }
 
     /// Decoded `Docs` chunk as an ETF term, or `None` if absent.

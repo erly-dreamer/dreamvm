@@ -1064,3 +1064,419 @@ fn parse_dbgi_etf_decode_failure() {
         "expected EtfDecode for bad ETF payload, got {result:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Line chunk decoder tests
+// ---------------------------------------------------------------------------
+//
+// Wire format:
+//   <<Ver:32, Bits:32, NumLineInstrs:32, NumLines:32, NumFnames:32,
+//     Lines/binary, Fnames/binary>>
+//
+// `Lines` is a stream of BEAM tagged values (tag_i for line numbers, tag_a
+// for file index changes). `Fnames` is NumFnames entries, each
+// <<Len:16, Name:Len/binary>>.
+
+/// Encode a BEAM tagged value covering all three positive-N forms used
+/// in line streams: 1-byte for `N < 16`, 2-byte for `N < 0x800`, and the
+/// N-byte form (Num in [2, 8]) for larger values. The huge form
+/// (Num > 8) isn't reachable with `u32` line numbers (4 bytes max) so we
+/// don't emit it.
+fn encode_tag_byte(tag: u8, value: u32) -> Vec<u8> {
+    if value < 16 {
+        vec![(value as u8) << 4 | tag]
+    } else if value < 0x800 {
+        // 2-byte form: first = ((N >> 3) & 0xE0) | tag | 0x08, second = N & 0xFF
+        let first = (((value >> 3) as u8) & 0xE0) | tag | 0x08;
+        let second = (value & 0xFF) as u8;
+        vec![first, second]
+    } else {
+        // N-byte form: minimum-size big-endian unsigned encoding, with a
+        // leading zero prepended if the MSB of the natural encoding is 1
+        // (per OTP's `to_bytes/1` -- ensures the value stays positive).
+        let raw = value.to_be_bytes();
+        let first_nonzero = raw.iter().position(|&b| b != 0).unwrap_or(raw.len() - 1);
+        let mut bytes: Vec<u8> = raw[first_nonzero..].to_vec();
+        if bytes[0] & 0x80 != 0 {
+            bytes.insert(0, 0);
+        }
+        let num = bytes.len();
+        assert!(
+            (2..=8).contains(&num),
+            "encode_tag_byte: N-byte form only supports 2..=8 bytes (got {num})"
+        );
+        let first = (((num as u8) - 2) << 5) | tag | 0x18;
+        let mut out = vec![first];
+        out.extend_from_slice(&bytes);
+        out
+    }
+}
+
+/// Build a Line chunk payload from structured inputs.
+///
+/// `line_items` is a slice of `(file_index, line_number)` pairs where
+/// `file_index` is 0-based (an index into `fnames`). The encoder adds 1
+/// when emitting the wire `tag_a` value to match OTP's 1-based fname-dict
+/// convention (`build_line_table` strips the sentinel at index 0 and the
+/// remaining filenames start at wire index 1).
+///
+/// `fnames` is the list of source file name strings.
+fn build_line_chunk(
+    ver: u32,
+    bits: u32,
+    num_instr: u32,
+    line_items: &[(u32, u32)],
+    fnames: &[&str],
+) -> Vec<u8> {
+    let num_lines = line_items.len() as u32;
+    let num_fnames = fnames.len() as u32;
+
+    // Encode the line-item stream.
+    // Wire fname indices are 1-based (OTP convention); add 1 to the logical
+    // 0-based file_index before emitting tag_a.
+    let mut stream: Vec<u8> = Vec::new();
+    let mut prev_file: Option<u32> = None;
+    for &(file_idx, line) in line_items {
+        let wire_fname = file_idx + 1; // 0-based -> 1-based
+        if prev_file != Some(file_idx) {
+            stream.extend(encode_tag_byte(2 /* tag_a */, wire_fname));
+        }
+        stream.extend(encode_tag_byte(1 /* tag_i */, line));
+        prev_file = Some(file_idx);
+    }
+
+    // Encode fnames.
+    let mut fname_bytes: Vec<u8> = Vec::new();
+    for name in fnames {
+        let b = name.as_bytes();
+        fname_bytes.extend_from_slice(&(b.len() as u16).to_be_bytes());
+        fname_bytes.extend_from_slice(b);
+    }
+
+    // Assemble header + stream + fnames.
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(&ver.to_be_bytes());
+    out.extend_from_slice(&bits.to_be_bytes());
+    out.extend_from_slice(&num_instr.to_be_bytes());
+    out.extend_from_slice(&num_lines.to_be_bytes());
+    out.extend_from_slice(&num_fnames.to_be_bytes());
+    out.extend_from_slice(&stream);
+    out.extend_from_slice(&fname_bytes);
+    out
+}
+
+/// Build a minimal valid BEAM with a Line chunk payload injected.
+fn beam_with_line(line_payload: &[u8]) -> Vec<u8> {
+    let atu8 = build_atu8(&["mymod"]);
+    build_beam(&[
+        (b"AtU8", &atu8),
+        (b"Code", &[]),
+        (b"ExpT", &[]),
+        (b"ImpT", &[]),
+        (b"StrT", &[]),
+        (b"Line", line_payload),
+    ])
+}
+
+#[test]
+fn parse_line_absent() {
+    // A valid BEAM with no Line chunk: lines() returns None.
+    let beam_bytes = minimal_valid_beam();
+    let parsed = ParsedBeam::parse(&beam_bytes).expect("should parse");
+    assert!(
+        parsed.lines().is_none(),
+        "expected None for absent Line chunk"
+    );
+}
+
+#[test]
+fn parse_line_minimal() {
+    // One entry (file_index=0, line=1). Single tag_i(1) in the stream.
+    // One fname "test.erl".
+    //
+    // Because file_index starts at 0 and the initial prev_file is also 0,
+    // the first entry still emits a tag_a(0) per the encoder logic
+    // (prev_file is None at the start). That's fine -- the decoder will
+    // consume it and push file_index=0.
+    let payload = build_line_chunk(0, 0, 5, &[(0, 1)], &["test.erl"]);
+    let beam = beam_with_line(&payload);
+    let parsed = ParsedBeam::parse(&beam).expect("should parse");
+    let table = parsed
+        .lines()
+        .expect("Line chunk should be present")
+        .expect("Line chunk should decode");
+
+    assert_eq!(table.version, 0);
+    assert_eq!(table.entries.len(), 1);
+    assert_eq!(table.files.len(), 1);
+    assert_eq!(table.files[0], "test.erl");
+    assert_eq!(table.entries[0].file_index, 0);
+    assert_eq!(table.entries[0].line, 1);
+}
+
+#[test]
+fn parse_line_file_index_change() {
+    // Two entries: (0, 1) then (1, 2). The second entry changes file_index,
+    // so the stream contains: tag_a(0), tag_i(1), tag_a(1), tag_i(2).
+    let payload = build_line_chunk(0, 0, 10, &[(0, 1), (1, 2)], &["a.erl", "b.erl"]);
+    let beam = beam_with_line(&payload);
+    let parsed = ParsedBeam::parse(&beam).expect("should parse");
+    let table = parsed
+        .lines()
+        .expect("Line chunk should be present")
+        .expect("Line chunk should decode");
+
+    assert_eq!(table.entries.len(), 2);
+    assert_eq!(table.files.len(), 2);
+    assert_eq!(table.entries[0].file_index, 0);
+    assert_eq!(table.entries[0].line, 1);
+    assert_eq!(table.entries[1].file_index, 1);
+    assert_eq!(table.entries[1].line, 2);
+}
+
+#[test]
+fn parse_line_2byte_form() {
+    // Line number 42 forces the 2-byte form (16 <= 42 < 0x800).
+    let payload = build_line_chunk(0, 0, 10, &[(0, 42)], &["src.erl"]);
+    let beam = beam_with_line(&payload);
+    let parsed = ParsedBeam::parse(&beam).expect("should parse");
+    let table = parsed
+        .lines()
+        .expect("Line chunk should be present")
+        .expect("Line chunk should decode");
+
+    assert_eq!(table.entries.len(), 1);
+    assert_eq!(table.entries[0].line, 42);
+}
+
+#[test]
+fn parse_line_2byte_high() {
+    // Line number 2047 = 0x7FF is the highest value in the 2-byte form
+    // (16 <= 2047 < 0x800). Verify the decoder handles the boundary.
+    let payload = build_line_chunk(0, 0, 10, &[(0, 2047)], &["boundary.erl"]);
+    let beam = beam_with_line(&payload);
+    let parsed = ParsedBeam::parse(&beam).expect("should parse");
+    let table = parsed
+        .lines()
+        .expect("Line chunk should be present")
+        .expect("Line chunk should decode");
+
+    assert_eq!(table.entries.len(), 1);
+    assert_eq!(table.entries[0].line, 2047);
+}
+
+#[test]
+fn parse_line_truncated_header() {
+    // Payload shorter than the 20-byte header.
+    let short: &[u8] = &[0, 0, 0, 0, 0, 0, 0, 0]; // only 8 bytes
+    let beam = beam_with_line(short);
+    let parsed = ParsedBeam::parse(&beam).expect("should parse");
+    let result = parsed.lines().expect("Line chunk should be present");
+    assert!(
+        matches!(result, Err(BeamError::UnexpectedTermShape { chunk, .. }) if &chunk == b"Line"),
+        "expected UnexpectedTermShape for truncated header, got {result:?}"
+    );
+}
+
+#[test]
+fn parse_line_truncated_stream() {
+    // Header claims NumLines=2 but only enough bytes for 1 token follow.
+    // Build a header manually: ver=0, bits=0, num_instr=0, num_lines=2, num_fnames=0.
+    let mut payload: Vec<u8> = Vec::new();
+    payload.extend_from_slice(&0u32.to_be_bytes()); // ver
+    payload.extend_from_slice(&0u32.to_be_bytes()); // bits
+    payload.extend_from_slice(&0u32.to_be_bytes()); // num_instr
+    payload.extend_from_slice(&2u32.to_be_bytes()); // num_lines = 2
+    payload.extend_from_slice(&0u32.to_be_bytes()); // num_fnames = 0
+    // Only emit one full entry (tag_a(0) + tag_i(1)), then stop.
+    payload.extend(encode_tag_byte(2, 0)); // tag_a(0)
+    payload.extend(encode_tag_byte(1, 1)); // tag_i(1)
+    // No second entry -- stream is truncated.
+
+    let beam = beam_with_line(&payload);
+    let parsed = ParsedBeam::parse(&beam).expect("should parse");
+    let result = parsed.lines().expect("Line chunk should be present");
+    assert!(
+        matches!(result, Err(BeamError::UnexpectedTermShape { chunk, .. }) if &chunk == b"Line"),
+        "expected UnexpectedTermShape for truncated stream, got {result:?}"
+    );
+}
+
+#[test]
+fn parse_line_dangling_tag_a() {
+    // Stream ends with a tag_a token and no following tag_i.
+    let mut payload: Vec<u8> = Vec::new();
+    payload.extend_from_slice(&0u32.to_be_bytes()); // ver
+    payload.extend_from_slice(&0u32.to_be_bytes()); // bits
+    payload.extend_from_slice(&0u32.to_be_bytes()); // num_instr
+    payload.extend_from_slice(&1u32.to_be_bytes()); // num_lines = 1
+    payload.extend_from_slice(&0u32.to_be_bytes()); // num_fnames = 0
+    // Emit only tag_a(0), no following tag_i.
+    payload.extend(encode_tag_byte(2, 0)); // tag_a(0) -- dangling
+
+    let beam = beam_with_line(&payload);
+    let parsed = ParsedBeam::parse(&beam).expect("should parse");
+    let result = parsed.lines().expect("Line chunk should be present");
+    assert!(
+        matches!(result, Err(BeamError::UnexpectedTermShape { chunk, .. }) if &chunk == b"Line"),
+        "expected UnexpectedTermShape for dangling tag_a, got {result:?}"
+    );
+}
+
+#[test]
+fn parse_line_unknown_tag() {
+    // Stream contains a tag value that is not tag_u(0), tag_i(1), or tag_a(2).
+    // Tag 3 is unknown in the line-item context.
+    let mut payload: Vec<u8> = Vec::new();
+    payload.extend_from_slice(&0u32.to_be_bytes()); // ver
+    payload.extend_from_slice(&0u32.to_be_bytes()); // bits
+    payload.extend_from_slice(&0u32.to_be_bytes()); // num_instr
+    payload.extend_from_slice(&1u32.to_be_bytes()); // num_lines = 1
+    payload.extend_from_slice(&0u32.to_be_bytes()); // num_fnames = 0
+    // Emit a 1-byte value with tag=3 (unknown in line stream).
+    payload.push((1u8 << 4) | 3u8); // value=1, tag=3
+
+    let beam = beam_with_line(&payload);
+    let parsed = ParsedBeam::parse(&beam).expect("should parse");
+    let result = parsed.lines().expect("Line chunk should be present");
+    assert!(
+        matches!(result, Err(BeamError::UnexpectedTermShape { chunk, .. }) if &chunk == b"Line"),
+        "expected UnexpectedTermShape for unknown tag, got {result:?}"
+    );
+}
+
+#[test]
+fn parse_line_fname_truncated() {
+    // Header NumFnames=1 but the Fname length-prefix points past the end.
+    let mut payload: Vec<u8> = Vec::new();
+    payload.extend_from_slice(&0u32.to_be_bytes()); // ver
+    payload.extend_from_slice(&0u32.to_be_bytes()); // bits
+    payload.extend_from_slice(&0u32.to_be_bytes()); // num_instr
+    payload.extend_from_slice(&0u32.to_be_bytes()); // num_lines = 0
+    payload.extend_from_slice(&1u32.to_be_bytes()); // num_fnames = 1
+    // Fname: length=100 but only 3 bytes of name follow.
+    payload.extend_from_slice(&100u16.to_be_bytes()); // Len=100
+    payload.extend_from_slice(b"abc"); // only 3 bytes
+
+    let beam = beam_with_line(&payload);
+    let parsed = ParsedBeam::parse(&beam).expect("should parse");
+    let result = parsed.lines().expect("Line chunk should be present");
+    assert!(
+        matches!(result, Err(BeamError::UnexpectedTermShape { chunk, .. }) if &chunk == b"Line"),
+        "expected UnexpectedTermShape for truncated fname, got {result:?}"
+    );
+}
+
+#[test]
+fn parse_line_fname_invalid_utf8() {
+    // Fname bytes are not valid UTF-8.
+    let mut payload: Vec<u8> = Vec::new();
+    payload.extend_from_slice(&0u32.to_be_bytes()); // ver
+    payload.extend_from_slice(&0u32.to_be_bytes()); // bits
+    payload.extend_from_slice(&0u32.to_be_bytes()); // num_instr
+    payload.extend_from_slice(&0u32.to_be_bytes()); // num_lines = 0
+    payload.extend_from_slice(&1u32.to_be_bytes()); // num_fnames = 1
+    // Fname: 3 bytes of invalid UTF-8.
+    payload.extend_from_slice(&3u16.to_be_bytes()); // Len=3
+    payload.extend_from_slice(&[0xFF, 0xFE, 0xFD]); // invalid UTF-8
+
+    let beam = beam_with_line(&payload);
+    let parsed = ParsedBeam::parse(&beam).expect("should parse");
+    let result = parsed.lines().expect("Line chunk should be present");
+    assert!(
+        matches!(result, Err(BeamError::UnexpectedTermShape { chunk, .. }) if &chunk == b"Line"),
+        "expected UnexpectedTermShape for invalid UTF-8 fname, got {result:?}"
+    );
+}
+
+#[test]
+fn parse_line_tag_a_zero_rejected() {
+    // Wire tag_a(0) is OTP's "no file" sentinel and is stripped by
+    // build_line_table before emission. A wire tag_a(0) in a real stream
+    // would yield u32::MAX after the 1-based-to-0-based conversion --
+    // forensic-unsafe. Decoder rejects it outright.
+    let mut payload: Vec<u8> = Vec::new();
+    payload.extend_from_slice(&0u32.to_be_bytes()); // ver
+    payload.extend_from_slice(&0u32.to_be_bytes()); // bits
+    payload.extend_from_slice(&0u32.to_be_bytes()); // num_instr
+    payload.extend_from_slice(&1u32.to_be_bytes()); // num_lines = 1
+    payload.extend_from_slice(&0u32.to_be_bytes()); // num_fnames = 0
+    // Stream: tag_a(0), tag_i(1).
+    payload.extend(encode_tag_byte(2 /* tag_a */, 0));
+    payload.extend(encode_tag_byte(1 /* tag_i */, 1));
+
+    let beam = beam_with_line(&payload);
+    let parsed = ParsedBeam::parse(&beam).expect("should parse");
+    let result = parsed.lines().expect("Line chunk should be present");
+    assert!(
+        matches!(result, Err(BeamError::UnexpectedTermShape { chunk, .. }) if &chunk == b"Line"),
+        "expected UnexpectedTermShape for wire tag_a(0), got {result:?}"
+    );
+}
+
+#[test]
+fn parse_line_tag_i_before_tag_a() {
+    // OTP's encode_line_items always emits tag_a before the first tag_i
+    // (initial PrevFname is 0, real entries have F >= 1, so the first
+    // entry's tag_a fires). A bare tag_i with no prior tag_a is malformed.
+    let mut payload: Vec<u8> = Vec::new();
+    payload.extend_from_slice(&0u32.to_be_bytes()); // ver
+    payload.extend_from_slice(&0u32.to_be_bytes()); // bits
+    payload.extend_from_slice(&0u32.to_be_bytes()); // num_instr
+    payload.extend_from_slice(&1u32.to_be_bytes()); // num_lines = 1
+    payload.extend_from_slice(&0u32.to_be_bytes()); // num_fnames = 0
+    // Stream: bare tag_i(5) with no preceding tag_a.
+    payload.extend(encode_tag_byte(1 /* tag_i */, 5));
+
+    let beam = beam_with_line(&payload);
+    let parsed = ParsedBeam::parse(&beam).expect("should parse");
+    let result = parsed.lines().expect("Line chunk should be present");
+    assert!(
+        matches!(result, Err(BeamError::UnexpectedTermShape { chunk, .. }) if &chunk == b"Line"),
+        "expected UnexpectedTermShape for tag_i before tag_a, got {result:?}"
+    );
+}
+
+#[test]
+fn parse_line_value_exceeds_u32() {
+    // Hand-construct a 5-byte tag_i token whose value is 0xFFFFFFFFFF
+    // (exceeds u32::MAX). The decoder must reject rather than silently
+    // truncate via `as u32`.
+    let mut payload: Vec<u8> = Vec::new();
+    payload.extend_from_slice(&0u32.to_be_bytes()); // ver
+    payload.extend_from_slice(&0u32.to_be_bytes()); // bits
+    payload.extend_from_slice(&0u32.to_be_bytes()); // num_instr
+    payload.extend_from_slice(&1u32.to_be_bytes()); // num_lines = 1
+    payload.extend_from_slice(&0u32.to_be_bytes()); // num_fnames = 0
+    // tag_a(1) so the file_index is set.
+    payload.extend(encode_tag_byte(2 /* tag_a */, 1));
+    // Hand-built 5-byte tag_i token: first byte = ((5-2) << 5) | tag_i | 0x18
+    // = (3 << 5) | 1 | 0x18 = 0x60 | 0x19 = 0x79. Then 5 bytes of 0xFF.
+    payload.push(0x79);
+    payload.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+
+    let beam = beam_with_line(&payload);
+    let parsed = ParsedBeam::parse(&beam).expect("should parse");
+    let result = parsed.lines().expect("Line chunk should be present");
+    assert!(
+        matches!(result, Err(BeamError::UnexpectedTermShape { chunk, .. }) if &chunk == b"Line"),
+        "expected UnexpectedTermShape for tag_i value > u32::MAX, got {result:?}"
+    );
+}
+
+#[test]
+fn parse_line_nbyte_form() {
+    // Line number 100000 forces the N-byte form (>= 0x800). Verify the
+    // helper builds it correctly and the decoder reads it back.
+    let payload = build_line_chunk(0, 0, 1, &[(0, 100000)], &["big.erl"]);
+    let beam = beam_with_line(&payload);
+    let parsed = ParsedBeam::parse(&beam).expect("should parse");
+    let table = parsed
+        .lines()
+        .expect("Line chunk should be present")
+        .expect("Line chunk should decode");
+
+    assert_eq!(table.entries.len(), 1);
+    assert_eq!(table.entries[0].line, 100000);
+    assert_eq!(table.entries[0].file_index, 0);
+}
