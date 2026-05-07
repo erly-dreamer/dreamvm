@@ -97,3 +97,31 @@ One paragraph.
 
 Sans-io / sync-only / async-permitted / inherits from ADR NNNN.
 ```
+
+## v0.1-close checklist
+
+When the implementing items for a crate land and the maintainer
+is about to bump `Status:` from `in progress` to `v0.1 ready`,
+walk this checklist. Skipping any of these has cost the project
+audit cycles in the past.
+
+- Every Definition-of-done bullet is either shipped or moved to
+  Open questions / future work with a one-line rationale. A DoD
+  bullet that quietly didn't ship is a contract gap; surface it
+  rather than dropping it silently.
+- The "Per-crate at-a-glance" table in `docs/design/02-roadmap.md`
+  reflects the new status (`v0.1 ready`).
+- Every item the Scope section claims about the public API
+  actually exists (functions named, error variants reachable).
+  A scope-doc claim with no implementation is a worse footgun
+  than no scope-doc claim at all.
+- The Performance budget bullets describe what was measured. If
+  a bullet's workload differs from what the benchmark covers,
+  reframe the bullet honestly (or move the unmeasured slice to
+  Open questions).
+- Open questions reflect the post-implementation state: what was
+  resolved is removed; what was deferred is recorded with a
+  trigger for revisiting.
+- Plan-level concerns that only matter to this crate live in the
+  scope doc, not duplicated in `docs/process/plan.md` Open
+  questions.

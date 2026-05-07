@@ -170,6 +170,17 @@ For deeper orientation (when designing or evaluating proposals):
 - **Bumping a crate to 1.0 without the contract.** Post-1.0 means
   strict semver and Hyrum's Law. See ADR 0007 for what 1.0
   commits to and the publication trigger.
+- **Skipping the chunk-boundary code review on items that feel
+  routine.** The discipline doesn't have a routine exception.
+  Loop step 5 question 9 forces the question every commit; if
+  you skip, the documented reason has to be written down, not
+  inferred. The review-skipped-because-routine drift is exactly
+  what produced the rizer-etf v0.1 review-finding fixes.
+- **Bumping a scope-doc Status to `v0.1 ready` without walking
+  the checklist.** ADR 0005 has a v0.1-close checklist; use it.
+  DoD bullets quietly missing, scope-doc claims that don't match
+  the public API, and stale Performance-budget framing have all
+  shipped together at v0.1-close in the past.
 - **Adding a format or protocol crate without an oracle.** Property
   tests against our own model cannot catch implementation bias.
   Oracle-backed differential tests are the discipline for any crate

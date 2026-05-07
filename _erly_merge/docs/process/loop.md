@@ -83,11 +83,22 @@ silently is the failure mode this loop exists to prevent.
 8. Did any new ideas occur to you that didn't exist when you
    started? Worth recording?
 
+**Review**
+
+9. If this commit lands non-trivial code or multi-file design
+   changes, did you dispatch a fresh-eyes code-review subagent
+   with the diff and the *Now* item's definition of done? If you
+   skipped, write the documented reason -- "trivial doc-only
+   edit" or "tiny mechanical follow-up to a just-reviewed
+   commit". "It felt routine" is not a documented reason. The
+   chunk-boundary review is the discipline that drifts most
+   easily; this question forces it to the surface every commit.
+
 **Closure**
 
-9. Are all answers above routed to a durable destination?
-   Anything still floating?
-10. Is the plan now in a state where another agent could pick up
+10. Are all answers above routed to a durable destination?
+    Anything still floating?
+11. Is the plan now in a state where another agent could pick up
     cold and continue?
 
 ## Step 6: Route findings to destinations
@@ -110,14 +121,9 @@ the loop was not followed.
 
 ## Boundary escalations
 
-The per-step questions run every iteration. Two heavier
-checkpoints sit on top.
-
-**Chunk boundary** (any commit landing non-trivial code or
-multi-file design changes): dispatch a code-review subagent with
-the diff and the *Now* item's definition of done. The subagent
-reports findings; route them through step 6 destinations like any
-other discovery. Trivial doc-only edits skip this.
+The per-step questions run every iteration. The chunk-boundary
+review is one of those questions (Q9 above). One heavier
+checkpoint sits on top.
 
 **Phase boundary** (when a phase's last item lands and the next
 phase begins): a longer reflection. Five questions:

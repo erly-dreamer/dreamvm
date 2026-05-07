@@ -133,3 +133,16 @@ would be belt-and-suspenders for a documented deterministic encoding.
 If a future divergence is suspected, regenerating the realfixture or
 adding a `gen-gleam-module-oracle` subcommand following the existing
 probe+inputs+oracle pattern is the path.
+
+## Inputs-file comment hygiene
+
+Comments in `oracles/<crate>/inputs.toml` must match the entries
+that actually exist. If a comment describes a curated case
+("Note: -0.0 and 1.0e-300 exercise specific float paths"), commit
+the corresponding `[[input]]` block. A stale claim about coverage
+in the inputs file is misleading at PR review time, and the
+review-catch latency is high because the claim isn't checked by
+any test. The xtask command is the single authoritative source
+for what gets emitted; the inputs file is its single
+authoritative source for what gets fed in -- both must reflect
+reality.
