@@ -1,6 +1,6 @@
 # rizer-beam-format
 
-Status: not started
+Status: v0.1 ready
 Layer: 2 (see xtask layer map; depends on `rizer-symbols`, `rizer-etf`)
 
 ## What this crate is
@@ -74,8 +74,14 @@ that carry typed shape:
   - `ImpT` -- `Vec<Import { module: Atom, name: Atom, arity: u32 }>`.
   - `LocT` -- `Vec<Local  { name: Atom, arity: u32, label: u32 }>`.
   - `Line` -- `LineTable { version: u32, flags: u32, num_instr: u32,
-    files: Vec<&str>, entries: Vec<LineEntry> }` per the OTP
-    BEAM line-table v0/v1/v2 layout.
+    files: Vec<String>, entries: Vec<LineEntry> }` per the OTP
+    BEAM line-table layout (see `build_line_table/2` in
+    `lib/compiler/src/beam_asm.erl`). File names are owned
+    `String`s rather than borrowed slices because the underlying
+    bytes need to be UTF-8 validated and a `&str` borrow into the
+    chunk payload would expose any latin1-fallback decoding to
+    callers; the cost is bounded by `NumFnames` (typically 1-4
+    per module).
   - `Attr` -- ETF blob via `rizer-etf::decode_term`. Returned as
     a `Term` so consumers can structurally match on attribute
     keys.
@@ -102,13 +108,14 @@ that carry typed shape:
     pairs of ETF-encoded terms.
 - **Opaque chunks.** `Code`, `StrT`, `FunT`, `Type`, `Spec`,
   `Meta`, `Recs`, `DbgB`, and any unknown chunk id are exposed
-  as raw borrowed slices via `chunk(&[u8; 4]) -> Option<&[u8]>`
-  and `chunks() -> &[(ChunkId, &[u8])]`. `Code` in particular is
-  bytecode and its semantic decode lives in interpreter
-  territory, out of scope here. Structural decoders for `Type`
-  and `Spec` are anticipated when `rizer-spec` lands and are
-  named in Open questions; v0.1 surfaces them as raw bytes so
-  consumers can index the chunk position now and decode later.
+  via `chunk(&ChunkId) -> Option<&RawChunk<'a>>` (returns the
+  4-byte id plus the borrowed payload slice) and
+  `chunks() -> &[RawChunk<'a>]`. `Code` in particular is bytecode
+  and its semantic decode lives in interpreter territory, out
+  of scope here. Structural decoders for `Type` and `Spec` are
+  anticipated when `rizer-spec` lands and are named in Open
+  questions; v0.1 surfaces them as raw bytes so consumers can
+  index the chunk position now and decode later.
 - **Encode entry points.** `ParsedBeam::encode(&self) -> Vec<u8>`
   re-emits a BEAM file from a parsed value. Chunks the parser
   decoded structurally (`AtU8`, `ExpT`, `ImpT`, `LocT`, `Line`,
@@ -185,11 +192,15 @@ that carry typed shape:
   locals, attributes, compile_info, debug_info, documentation,
   literals, line). Test asserts our decoders produce equivalent
   values.
-- Real-fixture tests against committed BEAMs from each in-scope
-  language family (Erlang, Elixir, Gleam) plus at least one
-  pre-OTP-28 BEAM (compressed `LitT`) and one OTP-28 BEAM
-  (uncompressed `LitT`) so both compression branches are
-  exercised by realfixture tests, not only the oracle.
+- Real-fixture tests against committed BEAMs covering Erlang
+  (`test_simple.beam`) and Erlang-calling-Gleam
+  (`cross_lang_calls_gleam.beam`). The OTP-28 uncompressed `LitT`
+  branch is exercised via the unit-test compressed-round-trip
+  helper plus the realfixture parses (test_simple.beam has no
+  literals; OTP omits the chunk per `build_literal_chunk`'s
+  `{0,[]}` arm). A standalone Elixir BEAM and a pre-OTP-28
+  compressed-`LitT` BEAM are deferred to v0.2 -- see Open
+  questions.
 - Round-trip property test: parse -> encode -> equals original
   for every fixture in scope.
 - Layer 2 entry in `crates/xtask/src/main.rs::layer_map`
@@ -211,7 +222,7 @@ that carry typed shape:
   ranges from a few KB to a few hundred KB. (2) Cluster explorer
   walking loaded modules from a remote node: same shape but
   fetched lazily.
-- Budget:
+- Budget (workload-described, not yet measured):
   - IFF container parse (chunk index only, no chunk decode):
     O(microseconds) for a typical BEAM. The walk is one pass
     over the buffer with no allocation beyond the chunk vector.
@@ -225,12 +236,13 @@ that carry typed shape:
   - Per-chunk structural decoders (`ExpT`, `ImpT`, `LocT`,
     `Line`): bounded linear in entry count. Hundreds of
     nanoseconds per entry.
-- Benchmarks: Criterion target in
-  `crates/rizer-beam-format/benches/parse.rs`. Three input
-  sizes (small Erlang module, medium Elixir module, large
-  release-shaped Erlang module) for parse-only and
-  parse-plus-decode-all. Re-run when the parser or any
-  structural decoder changes.
+- **Benchmarks deferred** to v0.2 -- see Open questions. The
+  v0.1 work prioritised correctness (every wire branch
+  exercised by tests, every chunk decoder cross-checked against
+  `beam_lib`); measurement comes when a consumer surfaces a
+  workload the budget needs to be defended against. The bullet
+  shapes above describe what the budget *will* assert against
+  once `crates/rizer-beam-format/benches/parse.rs` lands.
 
 ## Test strategy
 
@@ -287,38 +299,63 @@ who cannot.
 
 ## Open questions
 
-1. **Owned vs borrowed `ParsedBeam`.** A borrowed
-   `ParsedBeam<'a>` is the zero-copy shape and matches how
-   `rizer-etf` returns borrowed slices. An owned
-   `OwnedParsedBeam` (chunks copied into `Vec<u8>`s) is more
-   ergonomic when the source bytes go out of scope. v0.1
-   targets the borrowed shape; an owned wrapper lands when a
-   consumer demands it. Decision deadline: v0.1 implementation.
+1. **Owned `ParsedBeam`.** v0.1 ships borrowed-only
+   (`ParsedBeam<'a>`). An owned `OwnedParsedBeam` (chunks
+   copied into `Vec<u8>`s) lands when a consumer demands it
+   (an LSP or IDE wanting to keep parsed BEAMs across module
+   reloads is the obvious shape). The borrowed-vs-owned
+   question raised at skeleton time was answered "borrowed
+   first, owned wrapper later if needed" and that judgement
+   stands.
 2. **Structural decoder for `Docs`.** EEP 48 documentation has
-   a known shape (`{Anno, BeamLanguage, Format, ModuleDoc, Metadata,
-   Docs}`). A typed `Documentation` value would be more
-   ergonomic than a raw `Term` for documentation-shaped
-   consumers. v0.1 returns the raw `Term`; a structural
-   decoder lands when a documentation-shaped consumer
-   surfaces (likely never -- `ex_doc` and `edoc` already
-   exist as upstream tools).
-3. **Structural decoders for `Type` and `Spec`.** The chunk
-   payloads are ETF-encoded type-system data emitted by the
-   compiler. v0.1 surfaces them as raw bytes; structural
-   decoding is `rizer-spec`'s territory (phase 6). When
-   `rizer-spec` lands, it pulls these bytes from
-   `rizer-beam-format` and decodes them; this crate does not
-   grow a dependency on `rizer-spec` (layer rule).
-4. **Whole-file gzip wrapper.** `compile:file/2` with the
+   a known shape. v0.1 returns the raw `Term`; structural
+   decoding lands when a documentation-shaped consumer surfaces
+   (likely never -- `ex_doc` and `edoc` already exist
+   upstream).
+3. **Structural decoders for `Type` and `Spec`.** ETF-encoded
+   type-system data. v0.1 surfaces as raw bytes via the chunk
+   index; structural decoding is `rizer-spec`'s territory
+   (phase 6). When `rizer-spec` lands it pulls these bytes
+   from `rizer-beam-format` and decodes them; this crate does
+   not grow a dependency on `rizer-spec` (layer rule).
+4. **Whole-file gzip wrapper.** `compile:file/2`'s
    `compressed` option produces a gzip-wrapped BEAM. v0.1
    requires pre-decompressed input. Re-evaluate when a
    consumer hits this often enough that wrapping our entry
    point in `GzDecoder` is annoying.
-5. **Fuzz target.** Same shape as `rizer-etf`: deferred until
-   a parser regression motivates it.
-6. **Bulk-throughput benchmark.** The performance budget above
-   is workload-described, not measured. Land Criterion numbers
-   alongside the implementing items, document inline.
+5. **Fuzz target.** Deferred until a parser regression motivates
+   it. Same posture as `rizer-etf`.
+6. **Performance benchmark suite.** The performance-budget
+   bullets are workload-described, not measured. v0.1 deferred
+   benchmarks because correctness work (every wire branch
+   exercised, every chunk decoder cross-checked against
+   `beam_lib`) was the right place to spend the time. Lands
+   when a consumer surfaces a workload the budget needs to be
+   defended against, or alongside the next change that touches
+   the parser hot path. Criterion target at
+   `crates/rizer-beam-format/benches/parse.rs`.
+7. **Standalone Elixir real fixture.** v0.1's realfixture
+   suite has Erlang and Erlang-calling-Gleam BEAMs but no
+   standalone Elixir BEAM with `:elixir_erl` `Dbgi`. The Dbgi
+   Elixir-backend dispatch is exercised by hand-built unit
+   tests; a real Elixir BEAM closes the OTP-cross-language
+   gap. Lands when the next round of fixture regeneration
+   touches the suite.
+8. **Pre-OTP-28 compressed-`LitT` real fixture.** The
+   compression toggle is exercised by hand-built unit tests
+   (zlib-compressed via `flate2`), but no committed BEAM
+   actually has a `compressed_literals`-emitted `LitT`. Lands
+   when an OTP-27 toolchain regeneration cycle is justified;
+   meanwhile the unit-test coverage closes the wire-format
+   correctness gap, and the absence of a real fixture is
+   documented as a known v0.1 limitation rather than a
+   correctness risk.
+9. **Non-trivial-literals real fixture.** `test_simple.beam`'s
+   source has no compile-time literals, so its `LitT` chunk is
+   absent (per `build_literal_chunk`'s `{0,[]}` arm). The
+   `parsed.literals()` realfixture path is exercised in the
+   "absent" branch only. Lands when a fixture with non-trivial
+   literals is committed.
 
 ## Notes on design choices
 

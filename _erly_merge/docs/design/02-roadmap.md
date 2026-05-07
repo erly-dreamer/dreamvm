@@ -500,7 +500,7 @@ application surfaces.
 | ------------------------------ | ---- | ----- | ------ |
 | `rizer-symbols`                | 1    | 1     | v0.1 ready  |
 | `rizer-etf`                    | 2    | 2     | v0.1 ready  |
-| `rizer-beam-format`            | 2    | 2     | not started |
+| `rizer-beam-format`            | 2    | 2     | v0.1 ready  |
 | `rizer-erl-ast`                | 2    | 2     | not started |
 | `rizer-cookie`                 | 2    | 2     | not started |
 | `rizer-epmd`                   | 3    | 3     | not started |

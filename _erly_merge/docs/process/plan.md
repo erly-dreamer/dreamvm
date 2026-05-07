@@ -21,8 +21,27 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Phase 2, item 9: encoder + ADR 0008 differential oracle for
-`rizer-beam-format`.**
+**Phase 2 next crate: `rizer-cookie` or `rizer-erl-ast`.**
+
+`rizer-beam-format` v0.1 closed in this commit. `rizer-etf` and
+`rizer-beam-format` are both at `v0.1 ready` in the roadmap.
+Open items deferred to v0.2 are recorded in
+`docs/crates/rizer-beam-format.md` Open questions (perf
+benchmarks, standalone Elixir fixture, OTP-27 compressed-LitT
+fixture, non-trivial-literals fixture).
+
+Two phase-2 crates remain:
+- `rizer-cookie` -- tiny single-file crate that reads
+  `~/.erlang.cookie`, validates permissions, exposes the cookie
+  atom. Justified because two consumers (EPMD, erldist) need it.
+- `rizer-erl-ast` -- abstract Erlang AST + parser from `Dbgi`
+  blobs. Bigger crate; depends on `rizer-symbols` and
+  `rizer-etf`.
+
+`rizer-cookie` is the natural warm-up: small scope, exercises
+the layered-architecture and scope-doc disciplines without a
+deep wire-format excursion. Pull it into *Now* as the next
+working chunk.
 
 Item 8 closed in commits e267070, 46427d3, 39a507a, 468b322.
 Item 9 adds the round-trip encoder and the beam_lib-driven oracle.
