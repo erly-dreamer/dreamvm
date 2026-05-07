@@ -21,27 +21,24 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Phase 2 next crate: `rizer-cookie` or `rizer-erl-ast`.**
+**Phase 2 item 12: skeleton for `rizer-cookie` at layer 2.**
 
-`rizer-beam-format` v0.1 closed in this commit. `rizer-etf` and
-`rizer-beam-format` are both at `v0.1 ready` in the roadmap.
-Open items deferred to v0.2 are recorded in
-`docs/crates/rizer-beam-format.md` Open questions (perf
-benchmarks, standalone Elixir fixture, OTP-27 compressed-LitT
-fixture, non-trivial-literals fixture).
+Item 11 (scope doc) lands in this commit. Item 12 is the
+skeleton:
 
-Two phase-2 crates remain:
-- `rizer-cookie` -- tiny single-file crate that reads
-  `~/.erlang.cookie`, validates permissions, exposes the cookie
-  atom. Justified because two consumers (EPMD, erldist) need it.
-- `rizer-erl-ast` -- abstract Erlang AST + parser from `Dbgi`
-  blobs. Bigger crate; depends on `rizer-symbols` and
-  `rizer-etf`.
-
-`rizer-cookie` is the natural warm-up: small scope, exercises
-the layered-architecture and scope-doc disciplines without a
-deep wire-format excursion. Pull it into *Now* as the next
-working chunk.
+- Cargo manifest, layer-map entry under
+  `crates/xtask/src/main.rs::layer_map` (depends on
+  `rizer-symbols`).
+- Module skeleton: `lib.rs` re-exports, `error.rs` with
+  `CookieError` + `FileKind`, `cookie.rs` (or similar) with
+  the `Cookie` newtype and `read_default` + `read_from_path`
+  stubbed via `todo!`. No real implementation yet -- the
+  scope doc surface is declared so downstream items can be
+  staged independently.
+- All five gates green.
+- The path resolution + permission check + content
+  validation + oracle land in subsequent items per the
+  scope doc DoD.
 
 Item 8 closed in commits e267070, 46427d3, 39a507a, 468b322.
 Item 9 adds the round-trip encoder and the beam_lib-driven oracle.
