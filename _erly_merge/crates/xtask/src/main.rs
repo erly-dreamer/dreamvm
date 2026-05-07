@@ -129,6 +129,8 @@ fn layer_map() -> HashMap<&'static str, u32> {
     let entries: &[(&str, u32)] = &[
         // Layer 1: identity foundation.
         ("rizer-symbols", 1),
+        // Layer 2: format readers.
+        ("rizer-etf", 2),
     ];
     entries.iter().copied().collect()
 }

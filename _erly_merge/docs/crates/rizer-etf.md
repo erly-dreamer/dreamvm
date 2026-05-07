@@ -28,7 +28,11 @@ covering the OTP-28 tag set we need:
   consumers that need it convert at the boundary.
 - **Floats.** `NEW_FLOAT_EXT` (70). Legacy `FLOAT_EXT` (99,
   ASCII-string-encoded float) accepted on decode and widened to
-  `f64`; never emitted by our encoder.
+  `f64`; never emitted by our encoder. The `f64` is wrapped in an
+  `EtfFloat` newtype that provides bit-equal `PartialEq` / `Eq` /
+  `Hash` so two `Term`s that encode to identical wire bytes compare
+  equal (IEEE `==` would make `NaN != NaN` and break wire-level
+  equality). `EtfFloat: From<f64>` keeps construction ergonomic.
 - **Atoms.** `ATOM_UTF8_EXT` (118), `SMALL_ATOM_UTF8_EXT` (119)
   decoded via `Atom::from_utf8`. Legacy `ATOM_EXT` (100) and
   `SMALL_ATOM_EXT` (115) accepted on decode and widened via

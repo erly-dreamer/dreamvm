@@ -1,0 +1,19 @@
+[package]
+name = "rizer-etf"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Erlang external term format encode and decode for the rizer toolbox."
+
+# Layer 2: format readers (see crates/xtask/src/main.rs::layer_map).
+# Sans-io per ADR 0002 (in spirit, although this is not a protocol
+# crate). No salsa per ADR 0003. Identity types come from
+# `rizer-symbols` per ADR 0004. Surface declared in
+# `docs/crates/rizer-etf.md`.
+
+[dependencies]
+rizer-symbols = { path = "../rizer-symbols" }
+# `flate2` will be added when the compressed-wrapper decode path
+# lands in phase 2 item 3 or 4. Keeping the skeleton dep-light per
+# the scope doc's runtime stance.

@@ -21,24 +21,6 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Phase 2, item 2: stub `rizer-etf` crate skeleton.**
-
-- `crates/rizer-etf/{Cargo.toml, src/lib.rs}` per the scope doc's
-  module shape: `term`, `decode`, `encode`, `error` modules.
-- `Term` enum declared with all variants from the scope doc; bodies
-  are placeholder where they need to be (tag decoders / encoders
-  stay `todo!`).
-- `DecodeError` enum declared with the variants enumerated in the
-  scope doc.
-- Add `crates/rizer-etf` to workspace members and to the xtask
-  layer map at layer 2.
-- All five gates green; no tests yet (they ride with item 3).
-
-Definition of done: skeleton compiles, layer-2 entry in the layer
-map, gates green.
-
-## Up next
-
 **Phase 2, item 3: `rizer-etf` decode for all in-scope tags.**
 
 - Per-tag decoders: integers (4 tags), float (1+1 legacy), atoms
@@ -50,6 +32,14 @@ map, gates green.
   in item 4 once encode lands).
 - Real-fixture test: a Dbgi blob extracted from a committed BEAM,
   decoded and structure-checked.
+- `flate2` dep added (default-on per scope doc's open-question
+  default lean) for the compressed wrapper.
+
+Definition of done: every in-scope tag decodes; legacy tags widen
+to canonical shapes; rejected tags surface the right typed error;
+all five gates green; new tests pass.
+
+## Up next
 
 **Phase 2, item 4: `rizer-etf` encode + ADR 0008 oracle.**
 
