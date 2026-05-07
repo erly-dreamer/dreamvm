@@ -1,0 +1,24 @@
+[workspace]
+# Layering authority lives in `xtask/src/main.rs` (`layer_map`).
+# Run `cargo xtask check-layers` to enforce. New crates must declare
+# their layer there before any other crate can depend on them.
+resolver = "3"
+members = [
+    "xtask",
+    # Foundation and application crates land in `crates/` and are added
+    # here as they come online. Each entry must also appear in the
+    # xtask layer map.
+]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "Apache-2.0"
+
+[workspace.dependencies]
+# Build-time deps. Workspace deps for runtime crates land here as
+# crates require them; pinning is policy and the rationale belongs
+# in an ADR.
+cargo_metadata = "0.22"
+thiserror = "2.0"

@@ -1,0 +1,46 @@
+# Architecture Decision Records
+
+ADRs capture load-bearing decisions with their context and
+consequences. They are dated and superseded by replacement files,
+never silently rewritten. If you disagree with an ADR, write a new
+one that links the old.
+
+## Index
+
+- [0001](0001-layered-architecture.md) -- Layered architecture,
+  enforced by `xtask check-layers`.
+- [0002](0002-sans-io-foundation.md) -- Sans-io for protocol
+  crates; runtime choice at the application layer.
+- [0003](0003-salsa-opt-in.md) -- Salsa is opt-in via adapter
+  crates, not a foundation requirement.
+- [0004](0004-identity-types-live-once.md) -- Atoms, module refs,
+  and term ids live in `rizer-symbols`.
+- [0005](0005-per-crate-scope-docs.md) -- Every crate has a scope
+  doc declaring what it covers, what it does not, and what "done"
+  looks like.
+- [0006](0006-naming-and-prefix.md) -- All crates use the `rizer-`
+  prefix; module paths inside a crate do not.
+
+## Format
+
+Each ADR follows:
+
+```
+# NNNN: Title
+
+Status: Accepted | Superseded by NNNN | Deprecated
+Date: YYYY-MM-DD
+
+## Context
+
+What forces are at play. What we know. What we have considered.
+
+## Decision
+
+The decision in plain language. One paragraph if possible.
+
+## Consequences
+
+What this gains, what it costs, what it forecloses. Be honest
+about tradeoffs.
+```
