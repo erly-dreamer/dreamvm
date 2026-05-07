@@ -71,16 +71,25 @@ message without pulling in a full `std::fs::FileType` re-export.
   only; `NotFound` is a typed error consumers handle as they
   see fit. Auto-creation is anticipated as a follow-on if a
   consumer demands it (would need a CSPRNG dependency).
-- **`-setcookie` command-line flag handling.** OTP processes
-  `init:get_argument(setcookie)` to override the file. This is
-  an Erlang-runtime concern (the `init` module owns argument
-  parsing); standalone tools should accept the cookie via
-  whatever flag-parsing mechanism they expose and pass it
-  through `read_from_path` or construct a `Cookie` from a
-  user-supplied string via... actually, see Open questions:
-  v0.1 does not expose a public string-to-Cookie constructor;
-  callers use `read_from_path` against a temp file or the
-  override path itself.
+- **`-setcookie` flag and environment-variable plumbing.** OTP
+  processes `init:get_argument(setcookie)` to override the
+  file. The `erl` launcher
+  (`erts/etc/common/erlexec.c::build_args_from_env`) honours
+  `ERL_FLAGS` / `ERL_AFLAGS` / `ERL_ZFLAGS` env vars by
+  appending their contents to the command line, so
+  `ERL_FLAGS="-setcookie X"` is the indirect env-var path OTP
+  itself supports. Higher-level tooling adds direct env vars:
+  Elixir mix releases honour `RELEASE_COOKIE`, generated start
+  scripts translate it into `-setcookie`. None of these is a
+  library-level concern: rizer-cookie is not the `erl`
+  launcher and not a release start script. v0.1 does not
+  expose a public string-to-Cookie constructor; callers that
+  have a cookie from a flag or env var route it through
+  `read_from_path` against a temp file or pass the cookie
+  string through whatever wire-protocol path their consumer
+  exposes (the dist crate accepts an `Atom` directly when a
+  trusted string is the source). Open question 3 records the
+  inversion if a use case surfaces.
 - **XDG fallback path.** OTP's `read_cookie/0` honours
   `<user_config>/erlang/.erlang.cookie` (per
   `filename:basedir/2`) in two situations: as a secondary
@@ -192,14 +201,23 @@ permission-check is suitable for any runtime.
    unset. v0.1 covers `$HOME` only. Lands when a
    consumer's deployment surface (containers, CI, sandboxed
    runtimes) needs it.
-3. **`-setcookie` flag plumbing.** Not a library concern;
-   consumers handle their own flag parsing and pass the
-   resulting path or string. v0.1 deliberately does not
-   expose a `Cookie::from_str`-shaped constructor because
-   doing so would let callers bypass the file's permission
-   model. Lands as `Cookie::trusted_from_str(_)` (or similar
-   safety-named) when a consumer surfaces a use case that
-   genuinely is not file-shaped.
+3. **Flag and env-var cookie sources.** OTP supports two
+   non-file paths to a cookie: the `-setcookie` Erlang flag
+   (read by `init:get_argument(setcookie)`), and indirectly
+   any flag passed via `ERL_FLAGS` / `ERL_AFLAGS` /
+   `ERL_ZFLAGS` env vars that the `erl` launcher appends to
+   the command line. Tooling-level env vars (Elixir's
+   `RELEASE_COOKIE`, vm.args files, etc.) ultimately
+   translate into `-setcookie` via generated start scripts.
+   None of these is a standalone-library concern -- rizer
+   does not run `erl` and is not a release start script.
+   v0.1 deliberately does not expose a `Cookie::from_str`-
+   shaped constructor because doing so would let callers
+   bypass the file's permission model. Lands as
+   `Cookie::trusted_from_str(_)` (or similar safety-named)
+   when a consumer surfaces a real use case (likely an
+   embedded tool that wants `RELEASE_COOKIE` semantics
+   without the file dance).
 4. **Cookie length cap.** OTP does not impose a documented
    cap on cookie length beyond the atom-name 255-character
    limit. v0.1 inherits whatever `Atom::from_utf8` enforces.
