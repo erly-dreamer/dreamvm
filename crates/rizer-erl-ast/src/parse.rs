@@ -1,9 +1,9 @@
 //! Parser entry points.
 //!
 //! `parse_forms` handles the complete form list; `parse_form` dispatches a
-//! single form tuple.  Bodies for typed forms (Record, Type, Spec, Function)
-//! return `ParseError::Unimplemented` until the next slice lands; a TODO
-//! comment marks each one.  Pretty-printing remains `todo!()`.
+//! single form tuple.  All absform vocabulary recognised by OTP 23+ is
+//! decoded; no `Unimplemented` variant is reachable from well-formed input.
+//! Pretty-printing is handled by `print.rs`.
 
 use rizer_etf::Term;
 use rizer_symbols::Atom;
@@ -13,7 +13,9 @@ use crate::decode_helpers::{
     expect_tagged_tuple, expect_tuple_arity, expect_u32_arity, tuple_tag,
 };
 use crate::error::{ParseError, ParseMarker};
-use crate::form::{Form, FunRef, Module};
+use crate::form::{Form, FunRef, Module, RecordFieldDecl, SpecTarget, TypeKind, TypeVar};
+use crate::parse_expr::{parse_clause, parse_expr};
+use crate::parse_type::{parse_function_type, parse_type_expr};
 
 // ---------------------------------------------------------------------------
 // Public entry points
@@ -76,10 +78,7 @@ pub fn parse_form(term: Term) -> Result<Form, ParseError> {
 
     match tag.as_str() {
         "attribute" => parse_attribute_form(term),
-        "function" => {
-            // TODO(item 18b): implement Function form parsing.
-            Err(ParseError::Unimplemented { form: "function" })
-        }
+        "function" => parse_function_form(term),
         "eof" => parse_eof_form(term),
         "error" => Err(ParseError::ParseMarkerInDbgi {
             kind: ParseMarker::Error,
@@ -131,14 +130,11 @@ fn parse_attribute_form(term: Term) -> Result<Form, ParseError> {
             options: value_term,
             anno,
         }),
-        "record" => {
-            // TODO(item 18b): implement Record form parsing.
-            Err(ParseError::Unimplemented { form: "record" })
-        }
-        "type" => Err(ParseError::Unimplemented { form: "type" }),
-        "opaque" => Err(ParseError::Unimplemented { form: "opaque" }),
-        "spec" => Err(ParseError::Unimplemented { form: "spec" }),
-        "callback" => Err(ParseError::Unimplemented { form: "callback" }),
+        "record" => parse_record_attribute(anno, value_term),
+        "type" => parse_type_attribute(anno, TypeKind::Type, value_term),
+        "opaque" => parse_type_attribute(anno, TypeKind::Opaque, value_term),
+        "spec" => parse_spec_attribute(anno, SpecTarget::Local, value_term),
+        "callback" => parse_callback_attribute(anno, value_term),
         _ => {
             // Any other attribute name: pass through as WildAttribute.
             Ok(Form::WildAttribute {
@@ -209,6 +205,301 @@ fn parse_behaviour_attribute(
     Ok(Form::Behaviour {
         name,
         attribute_atom,
+        anno,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// `{function, ANNO, Name, Arity, [Clause, ...]}` form
+// ---------------------------------------------------------------------------
+
+fn parse_function_form(term: Term) -> Result<Form, ParseError> {
+    // {function, ANNO, Name, Arity, [Clause, ...]} -- 5-element tuple.
+    let mut rest = expect_tagged_tuple(term, "function", 5)?;
+    let anno = decode_anno(rest.remove(0))?;
+    let name = expect_atom(rest.remove(0))?;
+    let arity = expect_u32_arity(rest.remove(0), "function_arity")?;
+    let clause_terms = expect_list_proper(rest.remove(0))?;
+    let mut clauses = Vec::with_capacity(clause_terms.len());
+    for c in clause_terms {
+        clauses.push(parse_clause(c)?);
+    }
+    Ok(Form::Function {
+        name,
+        arity,
+        clauses,
+        anno,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// `{attribute, ANNO, record, {Name, [FieldDecl, ...]}}` form
+// ---------------------------------------------------------------------------
+
+fn parse_record_attribute(anno: crate::anno::Anno, value: Term) -> Result<Form, ParseError> {
+    // value is a 2-tuple: {Name, [FieldDecl, ...]}
+    let mut parts = expect_tuple_arity(value, 2, "record")?;
+    let name = expect_atom(parts.remove(0))?;
+    let field_terms = expect_list_proper(parts.remove(0))?;
+    let mut fields = Vec::with_capacity(field_terms.len());
+    for ft in field_terms {
+        fields.push(parse_record_field_decl(ft)?);
+    }
+    Ok(Form::Record { name, fields, anno })
+}
+
+/// Decode one record-field declaration.
+///
+/// Shapes:
+/// - `{record_field, ANNO, {atom, _, Name}}`
+/// - `{record_field, ANNO, {atom, _, Name}, DefaultExpr}`
+/// - `{typed_record_field, RecordFieldShape, FieldType}`
+fn parse_record_field_decl(term: Term) -> Result<RecordFieldDecl, ParseError> {
+    // Peek at the tag to decide between typed_record_field and record_field.
+    let tag_str = match tuple_tag(&term) {
+        Some(a) => a.as_str().to_owned(),
+        None => {
+            return Err(ParseError::ExpectedTuple {
+                got: describe(&term),
+            });
+        }
+    };
+
+    match tag_str.as_str() {
+        "typed_record_field" => {
+            // {typed_record_field, RecordFieldShape, FieldType}
+            let mut elems = expect_tuple_arity(term, 3, "typed_record_field")?;
+            elems.remove(0); // tag
+            let inner_term = elems.remove(0);
+            let field_type_term = elems.remove(0);
+            let field_type = Some(parse_type_expr(field_type_term)?);
+            let (name, default, inner_anno) = parse_record_field_inner(inner_term)?;
+            Ok(RecordFieldDecl {
+                name,
+                default,
+                field_type,
+                anno: inner_anno,
+            })
+        }
+        "record_field" => {
+            let (name, default, anno) = parse_record_field_inner(term)?;
+            Ok(RecordFieldDecl {
+                name,
+                default,
+                field_type: None,
+                anno,
+            })
+        }
+        other => {
+            let tag_atom: Atom = other
+                .parse()
+                .map_err(|source| ParseError::BadAtomInForm { source })?;
+            Err(ParseError::UnknownFormTag { tag: tag_atom })
+        }
+    }
+}
+
+/// Parse the `{record_field, ANNO, {atom, _, Name}}` or
+/// `{record_field, ANNO, {atom, _, Name}, DefaultExpr}` inner shape.
+/// Returns `(name, default, anno)`.
+fn parse_record_field_inner(
+    term: Term,
+) -> Result<
+    (
+        Atom,
+        Option<crate::expr::RecordFieldInit>,
+        crate::anno::Anno,
+    ),
+    ParseError,
+> {
+    use crate::expr::RecordFieldInit;
+
+    match &term {
+        Term::Tuple(elems) if elems.len() == 3 => {
+            // {record_field, ANNO, {atom, _, Name}} -- no default
+            let mut e = if let Term::Tuple(e) = term {
+                e
+            } else {
+                unreachable!()
+            };
+            e.remove(0); // "record_field" tag
+            let anno = decode_anno(e.remove(0))?;
+            let name = parse_atom_name_term(e.remove(0))?;
+            Ok((name, None, anno))
+        }
+        Term::Tuple(elems) if elems.len() == 4 => {
+            // {record_field, ANNO, {atom, _, Name}, DefaultExpr}
+            let mut e = if let Term::Tuple(e) = term {
+                e
+            } else {
+                unreachable!()
+            };
+            e.remove(0); // "record_field" tag
+            let anno = decode_anno(e.remove(0))?;
+            let name = parse_atom_name_term(e.remove(0))?;
+            let default_expr = parse_expr(e.remove(0))?;
+            let default = Some(RecordFieldInit {
+                name: name.clone(),
+                value: default_expr,
+                anno: anno.clone(),
+            });
+            Ok((name, default, anno))
+        }
+        other => Err(ParseError::WrongArity {
+            expected: 3,
+            got: if let Term::Tuple(e) = other {
+                e.len()
+            } else {
+                0
+            },
+            form: "record_field",
+        }),
+    }
+}
+
+/// Extract the atom name from a `{atom, ANNO, Name}` term.
+fn parse_atom_name_term(term: Term) -> Result<Atom, ParseError> {
+    let mut elems = expect_tuple_arity(term, 3, "atom")?;
+    let tag = expect_atom(elems.remove(0))?;
+    if tag.as_str() != "atom" {
+        return Err(ParseError::UnknownFormTag { tag });
+    }
+    elems.remove(0); // discard ANNO
+    expect_atom(elems.remove(0))
+}
+
+// ---------------------------------------------------------------------------
+// `{attribute, ANNO, type | opaque, {Name, Body, [TypeVar, ...]}}` form
+// ---------------------------------------------------------------------------
+
+fn parse_type_attribute(
+    anno: crate::anno::Anno,
+    kind: TypeKind,
+    value: Term,
+) -> Result<Form, ParseError> {
+    // value is a 3-tuple: {Name, Body, [TypeVar, ...]}
+    let mut parts = expect_tuple_arity(value, 3, "type_decl")?;
+    let name = expect_atom(parts.remove(0))?;
+    let body_term = parts.remove(0);
+    let params_term = parts.remove(0);
+
+    let body = parse_type_expr(body_term)?;
+    let param_terms = expect_list_proper(params_term)?;
+    let mut params = Vec::with_capacity(param_terms.len());
+    for pt in param_terms {
+        params.push(parse_type_var(pt)?);
+    }
+    Ok(Form::Type {
+        kind,
+        name,
+        params,
+        body,
+        anno,
+    })
+}
+
+/// Decode `{var, ANNO, VarName}` into a `TypeVar`.
+fn parse_type_var(term: Term) -> Result<TypeVar, ParseError> {
+    let mut elems = expect_tuple_arity(term, 3, "var")?;
+    let tag = expect_atom(elems.remove(0))?;
+    if tag.as_str() != "var" {
+        return Err(ParseError::UnknownFormTag { tag });
+    }
+    elems.remove(0); // ANNO
+    let name = expect_atom(elems.remove(0))?;
+    Ok(TypeVar { name })
+}
+
+// ---------------------------------------------------------------------------
+// `{attribute, ANNO, spec, {{...}, [FunctionType, ...]}}` form
+// ---------------------------------------------------------------------------
+
+fn parse_spec_attribute(
+    anno: crate::anno::Anno,
+    _default_target: SpecTarget,
+    value: Term,
+) -> Result<Form, ParseError> {
+    parse_spec_or_callback(anno, false, value)
+}
+
+fn parse_callback_attribute(anno: crate::anno::Anno, value: Term) -> Result<Form, ParseError> {
+    parse_spec_or_callback(anno, true, value)
+}
+
+/// Shared decoder for `-spec` and `-callback`.
+///
+/// `is_callback` selects the default target when the name-spec is a
+/// 2-tuple (local).  A 3-tuple name-spec (remote) is only valid for
+/// `-spec`; for `-callback` we reject it with `WrongArity`.
+fn parse_spec_or_callback(
+    anno: crate::anno::Anno,
+    is_callback: bool,
+    value: Term,
+) -> Result<Form, ParseError> {
+    // value is a 2-tuple: {NameSpec, [FunctionType, ...]}
+    let mut outer = expect_tuple_arity(value, 2, "spec")?;
+    let name_spec = outer.remove(0);
+    let ft_list_term = outer.remove(0);
+
+    // Decode the name-spec tuple.
+    let (target, name, arity) = match &name_spec {
+        Term::Tuple(elems) if elems.len() == 2 => {
+            let mut e = if let Term::Tuple(e) = name_spec {
+                e
+            } else {
+                unreachable!()
+            };
+            let n = expect_atom(e.remove(0))?;
+            let a = expect_u32_arity(e.remove(0), "spec_arity")?;
+            let target = if is_callback {
+                SpecTarget::Callback
+            } else {
+                SpecTarget::Local
+            };
+            (target, n, a)
+        }
+        Term::Tuple(elems) if elems.len() == 3 => {
+            if is_callback {
+                return Err(ParseError::WrongArity {
+                    expected: 2,
+                    got: 3,
+                    form: "callback_name_spec",
+                });
+            }
+            let mut e = if let Term::Tuple(e) = name_spec {
+                e
+            } else {
+                unreachable!()
+            };
+            let module = expect_atom(e.remove(0))?;
+            let n = expect_atom(e.remove(0))?;
+            let a = expect_u32_arity(e.remove(0), "spec_arity")?;
+            (SpecTarget::Remote { module }, n, a)
+        }
+        other => {
+            return Err(ParseError::WrongArity {
+                expected: 2,
+                got: if let Term::Tuple(e) = other {
+                    e.len()
+                } else {
+                    0
+                },
+                form: "spec_name_spec",
+            });
+        }
+    };
+
+    let ft_terms = expect_list_proper(ft_list_term)?;
+    let mut clauses = Vec::with_capacity(ft_terms.len());
+    for ft in ft_terms {
+        clauses.push(parse_function_type(ft)?);
+    }
+
+    Ok(Form::Spec {
+        target,
+        name,
+        arity,
+        clauses,
         anno,
     })
 }

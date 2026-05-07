@@ -49,6 +49,14 @@ pub use print::{print_form, print_module};
 pub use type_expr::{FunctionTypeShape, ListKind, TypeConstraint, TypeExpr};
 
 // Re-exports for integration tests.  Not part of the stable API.
+//
+// Rationale for keeping these as `pub` rather than `pub(crate)`:
+// `tests/parse_expr_unit.rs` and `tests/parse_type_unit.rs` are
+// integration tests (they live outside the crate) and cannot see
+// `pub(crate)` items.  Wrapping every expression test in a full
+// `{function, ...}` wrapper form is busywork without payoff.
+// Downgrading to `pub(crate)` and moving the tests inline is
+// tracked as an open question in `docs/crates/rizer-erl-ast.md`.
 #[doc(hidden)]
 pub use parse_expr::{parse_clause, parse_expr};
 #[doc(hidden)]

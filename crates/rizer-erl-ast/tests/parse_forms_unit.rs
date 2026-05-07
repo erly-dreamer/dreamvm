@@ -571,13 +571,15 @@ fn fun_ref_arity_overflow_via_bigint() {
     }
 }
 
+// The `unimplemented_form_returns_typed_marker` test has been removed.
+// All four forms (function / record / type / spec) are now implemented.
+// A malformed record value surfaces as WrongArity, not Unimplemented.
 #[test]
-fn unimplemented_form_returns_typed_marker() {
-    // -record(point, ...) is in scope but not yet decoded; surface as
-    // Unimplemented { form: "record" }, distinct from UnknownFormTag.
-    let bad = attribute(small_int(1), "record", term_atom("ignored"));
+fn malformed_record_value_reports_wrong_arity() {
+    // {attribute, 1, record, bad_atom} -- value must be a 2-tuple, not an atom.
+    let bad = attribute(small_int(1), "record", term_atom("bad_atom"));
     match parse_form(bad) {
-        Err(ParseError::Unimplemented { form: "record" }) => {}
-        other => panic!("expected Unimplemented for record, got {other:?}"),
+        Err(ParseError::ExpectedTuple { .. }) => {}
+        other => panic!("expected ExpectedTuple for malformed record value, got {other:?}"),
     }
 }
