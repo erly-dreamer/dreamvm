@@ -21,37 +21,56 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Phase 2, item 8b: `Dbgi` structural dispatch for
-`rizer-beam-format`.**
+**Phase 2, item 8c: `Line` chunk decoder for `rizer-beam-format`.**
 
-Item 8 is split: 8a (ExpT/ImpT/LocT + Attr/CInf/Docs) landed in
-commit e267070. 8b is `Dbgi`; 8c is `Line`; 8d is `LitT`.
+Item 8 is split: 8a (ExpT/ImpT/LocT + Attr/CInf/Docs), 8b (Dbgi)
+landed in commits e267070 and 46427d3. 8c is `Line`; 8d is `LitT`.
 
-- Add `dbgi() -> Option<Result<DebugInfo, BeamError>>` to
-  `ParsedBeam`. Decode the `Dbgi` payload (term_to_binary blob
-  with leading 131 byte) via `rizer_etf::decode_with_prefix`,
-  then dispatch on the term shape:
-  - Empty payload (`data.is_empty()`) -> `DebugInfo::Empty`.
-  - First byte is `0` -> `DebugInfo::Encrypted { mode, payload }`
-    where mode is the length-prefixed UTF-8 mode name and
-    payload is the trailing ciphertext (encrypted form does not
-    have the 131 ETF prefix).
-  - ETF tuple `{debug_info_v1, Backend, Data}` shape -> dispatch
-    on `Backend` atom: `erl_abstract_code` ->
-    `DebugInfo::Erlang { abstract_code, compile_opts }`,
-    `:elixir_erl` -> `DebugInfo::Elixir { metadata, specs }`,
-    other -> `DebugInfo::Other { backend, data }`.
-  - Unexpected shape -> `BeamError::UnexpectedTermShape { chunk:
-    *b"Dbgi", detail }`.
-- Reject paths: bad encrypted-form length prefix, ETF decode
-  failure, non-tuple top-level term, tuple arity != 3, missing
-  `debug_info_v1` head atom, non-atom backend.
-- Tests in `tests/decode_unit.rs` for each path (Empty, Encrypted,
-  Erlang backend, Elixir backend, Other backend, every reject).
-  Real-fixture test that decodes test_simple.beam's Dbgi chunk
-  and asserts the Erlang variant.
+- Wire format header per
+  `lib/compiler/src/beam_asm.erl::build_line_table/2`:
+  `<<Ver:32, Bits:32, NumLineInstrs:32, NumLines:32, NumFnames:32,
+   Lines/binary, Fnames/binary>>`.
+  - `Ver` is `0` (current). `Bits` is a flag word
+    (`?BEAMFILE_FORCE_LINE_COUNTERS bor ?BEAMFILE_EXECUTABLE_LINE`).
+  - `Lines` is `NumLines` line-items emitted by
+    `encode_line_items/2`. Each item is `encode(?tag_i, Line)`
+    when the `FnameIndex` is unchanged, or `encode(?tag_a, Fname)`
+    followed by `encode(?tag_i, Line)` when it changes. Decoder
+    accumulates current file_index across the sequence.
+  - `Fnames` is `NumFnames` entries each `<<Len:16, Name:Len/binary>>`.
+- **Encoding complexity worth flagging up front.** `encode/2`
+  in beam_asm.erl emits the BEAM tagged-value encoding with
+  three forms:
+  1. 1-byte: `(N << 4) | tag` for `N < 16`.
+  2. 2-byte: `[((N >> 3) & 0xE0) | tag | 0x08, N & 0xFF]` for
+     `16 <= N < 0x800` (2048).
+  3. N-byte (`Num >= 2`): `[((Num-2) << 5) | 0x18 | tag, Bytes...]`.
+  4. Huge (`Num > 8`): `[0xF8 | tag, encode(tag_u, Num-9), Bytes...]`.
+  Tags are bits 2-0 of the first byte (`tag_u`, `tag_i`, `tag_a`).
+  The existing `decode_beam_arg_val` helper used for AtU8 atom
+  names only implements forms 1 and 2 -- sufficient because
+  atom-name lengths are bounded under 256, but **insufficient
+  for Line decoding** since line numbers >= 2048 are reachable
+  in real source files. Implementer needs to either generalise
+  `decode_beam_arg_val` to handle all four forms, or extract a
+  full `decode_beam_tag_value(data, pos) -> Option<(tag, value, next_pos)>`
+  helper used by both Line and (when generalising) AtU8.
+- Add `lines() -> Option<Result<LineTable, BeamError>>` to
+  `ParsedBeam`. Line is optional.
+- Decoded shape uses the existing `LineTable { version, flags,
+  num_instr, files: Vec<String>, entries: Vec<LineEntry> }`
+  declared in `chunk.rs`.
+- Reject paths via `UnexpectedTermShape { chunk: *b"Line", detail }`
+  for: truncated header, `NumLines`-driven entry walk overruns
+  payload, `NumFnames`-driven name walk overruns, file-name
+  length-prefix exceeds payload, name bytes invalid UTF-8.
+- Tests: hand-construct minimal Line chunks exercising the
+  1/2/N-byte encoding forms and the file_index accumulator
+  transition. One real-fixture test that decodes test_simple.beam's
+  Line chunk and verifies a sensible structural shape (entry count
+  > 0, files non-empty, every entry's file_index < files.len()).
 - All five gates green.
-- 8c (Line) and 8d (LitT) follow.
+- 8d (LitT compression toggle) follows.
 
 ## Eventually
 
