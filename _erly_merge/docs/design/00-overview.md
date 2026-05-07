@@ -43,60 +43,83 @@ core idea is that lower tiers do not depend on higher ones, and
 each tier is built on a settled-enough version of the tiers
 below it.
 
-### Tier 0: identity and conventions
+The roadmap (`02-roadmap.md`) is the authoritative inventory and
+sequencing. The tier sketch below is for orientation.
 
-- `rizer-symbols`: atoms, module references, terms-as-identity.
-- The conventions in `docs/`.
+### Tier 1: identity foundation
 
-### Tier 1: formats
+- `rizer-symbols`: atoms, module refs, pids / refs / ports,
+  node names.
 
-- `rizer-etf`: Erlang external term format (encode + decode).
+### Tier 2: format readers
+
+- `rizer-etf`: external term format (encode + decode).
 - `rizer-beam-format`: IFF + chunks (`Dbgi`, `AtU8`, `ExpT`,
   `ImpT`, `Attr`, `CInf`, `Line`, `LitT`, `LocT`, `Type`,
   `Spec`, `Docs`).
-- `rizer-source`: tree-sitter + rowan trees per language.
+- `rizer-erl-ast`: Erlang abstract format AST + parser.
+- `rizer-cookie`: `~/.erlang.cookie` reader.
+- `rizer-source` (anticipated): tree-sitter + rowan per language.
+- `rizer-gleam-cache` (anticipated): Gleam build cache reader.
 
-### Tier 2: project introspection and salsa adapters
+### Tier 3: project / build-tool, EPMD, smaller readers
 
-- `rizer-project`: Mix / rebar3 / Gleam project layout.
-- `rizer-beam-format-salsa`: salsa input + tracked parser.
-- `rizer-source-salsa`: salsa input + tracked parser.
-
-### Tier 3: protocol
-
+- `rizer-project` (anticipated): Mix / rebar3 / Gleam discovery.
+- `rizer-app-resource` (anticipated): `.app` / `.app.src`.
 - `rizer-epmd`: port mapper client.
-- `rizer-erldist`: sans-io distribution state machine.
-- `rizer-rpc`: typed `rpc:call` shape over `rizer-erldist`.
+- `rizer-spec`: spec / type / callback parser.
+- `rizer-beam-diff`: binary-level module diff.
+- `rizer-appup`, `rizer-relup`, `rizer-release`.
+- `rizer-crashdump`, `rizer-trace-events` (anticipated).
 
-### Tier 4: code model
+### Tier 4: protocol core, code model, signature diff
 
-- `rizer-core-erlang`: Core Erlang AST + parser.
+- `rizer-erldist`: distribution protocol (sans-io).
+- `rizer-rpc`: typed RPC.
+- `rizer-epmd-blocking`: sync adapter for EPMD.
+- `rizer-spec-diff`: signature-level diff.
+- `rizer-core-erlang` (anticipated): Core Erlang AST + lifter.
 
-### Tier 5: types and analysis
+### Tier 5: protocol adapter, HCR primitives
 
-- `rizer-types`: set-theoretic lattice (only when a second
-  consumer beyond diarizer exists; until then the lattice
-  lives in diarizer).
-- `rizer-callgraph`, `rizer-typesig`, `rizer-dataflow`, ... as
-  application demand pulls them in.
+- `rizer-erldist-blocking`: sync adapter for distribution.
+- `rizer-code-server-model`: code server load/purge model.
 
-### Tier 6: applications
+### Tier 6+: cluster toolkit, HCR analyzer, applications
 
-- `rizer-hcr-safety`: hot code reload compatibility checking.
-- `rizer-observer`: cluster introspection and monitoring.
-- Other applications as they emerge.
+- `rizer-cluster`: process / app / ETS / system / trace introspection.
+- `rizer-hcr-safety`: hot code reload compatibility analyzer.
+- `rizer-explorer`: cluster CLI (validation app).
+- `rizer-rollout` (anticipated): safe staged deployment.
+
+### Salsa and async adapters
+
+Adapter crates with `-salsa` or `-tokio` suffixes land per
+ADR 0002 / ADR 0003 when a real consumer needs them. None are
+on the roadmap.
 
 ## Order of work
 
-1. **Foundations first.** `rizer-symbols`, `rizer-etf`,
-   `rizer-beam-format` are the load-bearing zero of the stack.
-   Nothing ships above these without them being solid.
-2. **Cluster path.** `rizer-epmd`, `rizer-erldist`, `rizer-rpc`
-   unblock observability and HCR work.
-3. **Application demand pulls the rest.** We do not
-   speculatively build analysis crates without an application
-   that needs them. `rizer-types` stays in diarizer until a
-   second consumer materialises.
+The phased plan with per-crate scope sketches lives in
+`02-roadmap.md`. Summary:
+
+1. **Foundations first.** `rizer-symbols`, then the format trio
+   (`rizer-etf`, `rizer-beam-format`, `rizer-erl-ast`) plus
+   `rizer-cookie`. Nothing above ships without these solid.
+2. **Wire protocol next.** `rizer-epmd`, `rizer-erldist`,
+   `rizer-rpc` (sans-io) plus a blocking adapter pair.
+3. **Validate with a real app.** `rizer-cluster` toolkit and
+   `rizer-explorer` CLI prove the foundation under non-trivial
+   use before we layer more on top.
+4. **HCR safety.** Primitives (`rizer-spec`, `rizer-beam-diff`,
+   `rizer-spec-diff`, `rizer-appup`, `rizer-relup`,
+   `rizer-release`) then the analyzer (`rizer-hcr-safety`).
+5. **Source / static analysis.** Land only when an analyzer
+   consumer demands them. `rizer-types` stays in diarizer until
+   a second consumer materialises.
+6. **Rollout.** `rizer-rollout` is the user-facing safe-deploy
+   orchestrator, far enough out that we revisit its design when
+   phases 5-7 land.
 
 ## Out of scope
 

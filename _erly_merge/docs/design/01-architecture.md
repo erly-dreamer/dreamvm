@@ -2,37 +2,61 @@
 
 The layer map in `xtask/src/main.rs::layer_map` is authoritative
 for crate layering. This doc reflects the intent; if the two
-disagree, the map wins and this doc gets updated.
+disagree, the map wins and this doc gets updated. Per-crate scope
+and sequencing live in `02-roadmap.md`.
 
 ## Layered structure (planned)
 
 ```
-(layer 0: empty)
-
-rizer-symbols                                     <- layer 1: identity foundation
+rizer-symbols                                       <- layer 1: identity foundation
    |
    v
-rizer-etf  rizer-beam-format  rizer-source        <- layer 2: format readers
-   |               |               |
-   |               +-- rizer-beam-format-salsa    <- layer 2 (sibling adapter)
-   |               |
-   v               v
-rizer-project                                     <- layer 3: project introspection
-   |
-   v
-rizer-epmd  rizer-erldist  rizer-rpc              <- layer 3-4: protocol
-                  |
-                  +-- rizer-erldist-blocking      <- layer 4 (sibling adapter)
+rizer-etf      rizer-cookie                         <- layer 2: smallest format /
+   |               |                                            auth readers
+   v               |
+rizer-beam-format  |   rizer-erl-ast                <- layer 2: format readers
+       |           |       |
+       |           |       v
+       |           |   rizer-spec                   <- layer 3: spec/type parser
+       |           |       |
+       v           v       v
+rizer-beam-diff   rizer-epmd   rizer-appup          <- layer 3: small diffs /
+                                rizer-relup                     EPMD / release
+                                rizer-release                   resource readers
+                          |
+                          v
+                  rizer-erldist  rizer-rpc          <- layer 4: distribution
+                          |          (sans-io)                 protocol + RPC
+                          |
+                          +-- rizer-epmd-blocking   <- layer 4: sync adapter
+                          |
+                          +-- rizer-erldist-blocking<- layer 5: sync adapter
+                                       |
+                                       v
+                          rizer-cluster             <- layer 6: introspection
+                                       |
+                                       v
+                          rizer-hcr-safety          <- layer 7: HCR analyzer
+                                       |
+                                       v
+                          rizer-explorer            <- layer 9: validation app
+                          rizer-rollout                         (rollout deferred)
 
-rizer-core-erlang                                 <- layer 4: code model
-
-rizer-types  rizer-callgraph  ...                 <- layer 5+: analysis (deferred)
-
-rizer-hcr-safety  rizer-observer  ...             <- layer 9: applications
+(anticipated, when a consumer demands)
+   rizer-source, rizer-gleam-cache                  <- layer 2
+   rizer-project, rizer-app-resource                <- layer 3
+   rizer-crashdump, rizer-trace-events              <- layer 3
+   rizer-core-erlang                                <- layer 4
+   rizer-types, rizer-callgraph, rizer-typesig,     <- layer 5+ (analysis,
+   rizer-dataflow, rizer-rules, rizer-diagnostics,           deferred until
+   rizer-checker                                            2nd consumer)
+   rizer-<base>-salsa adapters                      <- per ADR 0003
+   rizer-<base>-tokio adapters                      <- per ADR 0002
 ```
 
 Tier numbers are conventional; the layer-map source is the
-authority.
+authority. The roadmap (`02-roadmap.md`) sequences these and
+tracks status per crate.
 
 ## Dataflow shapes
 

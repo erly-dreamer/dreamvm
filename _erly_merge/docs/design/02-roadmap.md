@@ -1,0 +1,576 @@
+# 02: Roadmap
+
+This is the planned sequence in which crates land, and what each
+one is for. The roadmap is a living doc, not a contract; reality
+moves it as we learn.
+
+## Sequencing principles
+
+- **Foundations before applications.** A crate at tier N does not
+  ship before tier N-1 is solid for the consumers tier N has in
+  mind. Skipping this is the failure mode where every layer is
+  built on the previous one's TODOs.
+- **Validate with a real consumer at each plateau.** A foundation
+  is "solid" only when something real uses it. After each
+  foundation phase, build a small application that exercises the
+  surface; gaps that don't show up in unit tests show up here.
+- **No speculative crates.** A crate enters the roadmap when an
+  identified consumer needs it. Crates without a named consumer
+  stay in this doc as "anticipated" but do not get scheduled.
+- **Defer salsa and async adapters until forced.** Per ADR 0003 /
+  ADR 0002, foundations are plain. Adapter crates are written
+  when a real consumer asks for them.
+- **Follow the OTP reference, not memory.** Format and protocol
+  crates cite the OTP docs (`erts/doc/guides/erl_ext_dist.md`,
+  `erl_dist_protocol.md`) and `erts/preloaded/src/` /
+  `lib/kernel/src/dist_util.erl` as canonical. We do not guess
+  bit layouts or message shapes.
+
+## What "ready" means per crate
+
+Reiterating from CLAUDE.md and ADR 0005, since this doc is the
+place that decides when a phase is over: a crate is ready when
+its scope doc declares it so, the API has no obvious footguns,
+the declared tests pass (real fixtures, round-trip properties,
+fuzz where applicable, differential against OTP where
+applicable), and the performance budget is met. This is mindset,
+not tooling. The next phase starts when the previous phase's
+crates are actually used by something real and stand up.
+
+## Phase 0 -- bootstrap (DONE)
+
+Workspace skeleton, layer enforcement, ADRs, stewardship,
+CLAUDE.md, design overview, this roadmap.
+
+## Phase 1 -- identity foundation
+
+The single layer-1 crate. Everything depends on it; it changes
+slowly and on purpose.
+
+### `rizer-symbols`
+
+Identity types reused across multiple crates:
+
+- `Atom` -- hash-consed Erlang atom. UTF-8 backing; latin1 names
+  decoded into UTF-8 at construction. Cheap to clone, hash, and
+  compare.
+- `ModuleRef` -- cross-language module reference. Carries enough
+  to distinguish Erlang `foo`, Elixir `Elixir.Foo`, and Gleam
+  `mod/sub`.
+- `Pid`, `Port`, `Ref` -- BEAM identity terms. Carry node + creation
+  + (id/serial/words) per the dist protocol versions we support.
+  Constructable without a live connection (handles for received
+  values, not capabilities).
+- `NodeName` -- a validated `name@host` string.
+
+No salsa, no I/O, no `serde`, no logging. `Send + Sync + 'static`
+identity types only. ADR 0004 is the rationale.
+
+**Risks.** Atom interner choice (global vs scoped) affects
+ergonomics. Default to a global lock-free interner with a clear
+escape hatch for tests; revisit if memory pressure surfaces.
+
+## Phase 2 -- BEAM format readers
+
+The format-reader trio plus a tiny auth-helper crate. After this
+phase, anyone can open a `.beam` and walk its chunks, encode and
+decode any term someone hands them, parse abstract Erlang from a
+Dbgi blob, and read an Erlang cookie file.
+
+### `rizer-etf`
+
+Erlang external term format encode and decode. Reference:
+`~/github/erlang/otp/erts/doc/guides/erl_ext_dist.md`.
+
+- `Term` enum covers the full tag set we expect to see in BEAM
+  chunks and on the distribution wire: integers (small + big),
+  floats, atoms (UTF-8 + legacy latin1), tuples, lists, nil,
+  binaries, bit-binaries, maps, strings, references, pids, ports,
+  external funs.
+- Round-trip property tests: `decode(encode(t)) == t` for every
+  variant in scope.
+- Differential test against OTP: emit with our encoder, decode
+  with `binary_to_term/1` in a subprocess; emit with OTP
+  `term_to_binary/1`, decode with us.
+- Fuzz target with a corpus of real captures (Dbgi blobs from
+  fixtures, dist captures from the protocol crate later).
+- Borrowed-slice decode where the term shape allows; the hot path
+  is decoding chunk payloads and dist messages.
+
+**Out of scope:** distribution-cache atom refs (TAG_ATOM_CACHE_REF
+86) get rejected with a clear error -- they require connection
+state we do not own at this layer; the dist protocol crate
+handles them.
+
+**Note vs diarizer.** Diarizer's `diarizer-beam::term` decodes
+only. `rizer-etf` adds the encoder. The decoder is a fine
+starting point to copy.
+
+### `rizer-beam-format`
+
+BEAM IFF container plus chunk readers.
+
+- Parser produces a `ParsedBeam` with chunks indexed by 4-byte id,
+  payloads as borrowed slices.
+- Chunk decoders for: `AtU8`, `Atom` (legacy), `ExpT`, `ImpT`,
+  `LocT`, `Attr`, `CInf`, `Dbgi`, `Type`, `Spec`, `Docs`, `Line`,
+  `LitT`. Compressed `LitT` from OTP <= 27 supported via `flate2`.
+- Atom table pre-decoded at construction; everything else
+  references atoms by index.
+- Differential test: read each fixture with us and with
+  `beam_lib:chunks/2`; verify match for atoms, exports, imports,
+  attrs, line tables.
+
+**Depends on:** `rizer-symbols` (atoms), `rizer-etf` (Dbgi / Attr /
+Docs payloads are ETF blobs).
+
+**Out of scope:** running the bytecode (we read, we do not
+execute), `Code` / `LocS` chunks (interpreter-internal, we do not
+need them for any planned consumer).
+
+### `rizer-erl-ast`
+
+Erlang abstract format AST plus parser from the form list inside
+a Dbgi blob. Reference: `erl_parse(3)` in OTP, plus
+`lib/stdlib/src/erl_parse.yrl`.
+
+- Forms: `module`, `export`, `import`, `attribute`, `function`,
+  `behaviour`, `compile`, `file`, `record`, `type`, `opaque`,
+  `spec`, `callback`, plus the expression and clause shapes.
+- Pretty-printer that round-trips parsed forms to byte-identical
+  Erlang source where the abstract form preserves the original
+  shape (formatting differences are expected; round-trip property
+  is structural, not textual).
+- Position info preserved (line + column where available).
+
+**Depends on:** `rizer-symbols`, `rizer-etf`. Sits at layer 2
+alongside `rizer-beam-format`; both consume Dbgi indirectly.
+
+**Out of scope:** preprocessor handling (`-include`, `-define`,
+`-ifdef`). Dbgi already contains the post-preprocessor form list.
+Source-level preprocessing lives elsewhere if and when needed.
+
+### `rizer-cookie`
+
+Reads `~/.erlang.cookie`, validates permissions, exposes the
+cookie atom. Used by both EPMD and erldist.
+
+Tiny crate (a single file's worth). Justified because it has two
+distinct consumers and centralising the path / permission rules
+prevents drift.
+
+## Phase 3 -- wire protocol (sans-io)
+
+The piece that unlocks everything cluster-side. Per ADR 0002,
+all three crates here are pure state machines with no I/O.
+
+### `rizer-epmd`
+
+Erlang Port Mapper Daemon client. Reference:
+`erts/doc/guides/erl_dist_protocol.md` (EPMD section) and
+`lib/kernel/src/erl_epmd.erl`.
+
+- State machine for the four messages we care about:
+  `ALIVE2_REQ` / `ALIVE2_RESP`, `PORT_PLEASE2_REQ` /
+  `PORT2_RESP`, `NAMES_REQ`, `KILL_REQ`.
+- Captures from a real EPMD as fixtures.
+- Differential: list nodes with `epmd -names` and verify our
+  parser produces the same set.
+
+Small crate, <1kLoC.
+
+### `rizer-erldist`
+
+Distribution protocol state machine. Reference:
+`erts/doc/guides/erl_dist_protocol.md`,
+`lib/kernel/src/dist_util.erl`. Largest crate in the foundation
+stack.
+
+- Handshake: capabilities flags, distribution version
+  negotiation (target dist version 6, OTP 23+; reject lower),
+  cookie auth (MD5 historically, SHA-256 in modern), name
+  registration via EPMD callback.
+- Framing: length-prefixed messages, distribution headers, type
+  tags (`SEND`, `REG_SEND`, `LINK`, `EXIT`, `MONITOR`,
+  `DEMONITOR`, etc.).
+- ETF terms in payloads via `rizer-etf`. The atom-cache-ref tag
+  (86) lives here, in dist context.
+- Captures of real handshakes and message exchanges as fixtures.
+- Replay test: run a captured byte stream through the state
+  machine, assert on the sequence of emitted events / writes.
+- Differential: connect a real Erlang node to our state machine
+  (via the blocking adapter in phase 4) and verify a successful
+  handshake.
+
+**Out of scope (initial v0.1):** TLS dist (use the blocking
+adapter with `rustls` if needed), node monitoring fanout above
+the protocol layer (lives in `rizer-cluster`), reconnection
+policy (lives in adapter / app).
+
+**Risks.** This is the riskiest crate in the foundation. Erlang
+distribution accumulated capability flags over decades. Plan to
+target dist version 6 only, document the omitted flags, and
+expand only when a consumer needs them.
+
+### `rizer-rpc`
+
+Typed `rpc:call(Node, Mod, Fun, Args)` shape on top of
+`rizer-erldist`. Sans-io. Layered above `rizer-erldist`.
+
+- Encodes the call as a `gen_server` cast to `rex` per the OTP
+  rpc protocol; matches the response.
+- Surface: `Rpc::call(remote_module, remote_function, args) ->
+  pending_id`, `Rpc::poll(pending_id) -> Status`.
+- Timeouts owned by the adapter, not the state machine.
+
+## Phase 4 -- protocol adapters (one runtime is enough)
+
+Per ADR 0002, the state machines are useless without a runner.
+Land one runtime adapter; add others only when forced.
+
+### `rizer-epmd-blocking`
+
+Synchronous TCP I/O adapter for `rizer-epmd`. Thread-per-connection
+or single-threaded poll, caller's choice via a small API.
+
+### `rizer-erldist-blocking`
+
+Synchronous TCP (and optionally TLS via `rustls`) adapter for
+`rizer-erldist`. Owns the socket lifecycle, timer wheel for
+keepalives, framing buffer, write coalescing.
+
+We use the blocking adapter for both epmd and erldist together
+in the validation app below, so the two are useful as a pair.
+
+**Async adapters deferred** until a consumer (say, an LSP-like
+server that wants many connections) demands them.
+
+## Phase 5 -- first validation app
+
+A real cluster-introspection tool that proves the foundation
+holds up under non-trivial use. This is where we discover what's
+ergonomic and what isn't.
+
+### `rizer-cluster`
+
+Toolkit for introspecting a running BEAM cluster via
+`rizer-rpc`. Single crate with submodules so the surface
+discovers itself; if growth justifies it later, modules split out
+into their own crates.
+
+- `process` -- `process_info/1`, mailbox shape, links, monitors.
+- `app` -- application controller info, supervision tree.
+- `ets` -- list ETS tables, dump structure (not contents
+  necessarily), table info.
+- `system` -- `erlang:statistics/1`, scheduler load, memory
+  breakdown.
+- `trace` -- subscribe to `erlang:trace/3` events; stream events
+  back to the caller.
+
+**Out of scope:** anything that requires loading code on the
+remote node. Cluster work is read-only at this stage. Code-load
+concerns live in HCR safety phases.
+
+### `rizer-explorer`
+
+CLI/TUI app that wires the cluster crate to a terminal interface.
+Lists nodes via EPMD, connects, shows the supervision tree, top
+processes by memory, ETS tables. Modeled on the OTP `observer`
+GUI but as a CLI.
+
+This is the validation app. It is not the cool app -- it is the
+proving ground for the foundation. If `rizer-cluster` is awkward
+to use here, fix `rizer-cluster`, not the explorer.
+
+## Phase 6 -- HCR safety primitives
+
+Build the building blocks for hot code reload safety analysis.
+Each crate is small and well-bounded.
+
+### `rizer-spec`
+
+Erlang -spec / -type / -callback parser and pretty-printer,
+operating on `rizer-erl-ast` forms. The output is a structured
+spec value (function name, arity, parameter types, return type)
+keyed on `rizer-symbols` identities.
+
+### `rizer-beam-diff`
+
+Binary-level diff of two compiled BEAM modules. Surfaces:
+exports added / removed / arity-changed, attributes added /
+removed / changed, callbacks added / removed / changed,
+behaviour mismatches, OTP-version compile mismatches.
+
+### `rizer-spec-diff`
+
+Signature-level diff. Given specs from two versions, classifies
+each public function as: unchanged, parameter-narrowed,
+parameter-widened, return-narrowed, return-widened, removed,
+added. Subtyping check uses a simple predicate now; later
+benefits from `rizer-types` if and when that crate exists in
+rizer.
+
+### `rizer-appup`
+
+Parser and validator for `.appup` files. Reference:
+`lib/sasl/doc/appup.md`. Operations: `update`, `load_module`,
+`add_module`, `delete_module`, `apply`, `restart_application`.
+
+### `rizer-relup`
+
+Parser and validator for `.relup` files. Reference:
+`lib/sasl/doc/relup.md`. Cross-application upgrade orchestration
+shape.
+
+### `rizer-release`
+
+Release tarball introspection: read a `.tar.gz` produced by
+rebar3 / mix release / systools, walk applications, BEAMs, and
+release resource files. Builds on `rizer-beam-format` for
+per-module info.
+
+## Phase 7 -- HCR safety analyzer
+
+The first non-trivial application built on rizer foundations
+plus the HCR primitives.
+
+### `rizer-code-server-model`
+
+Static model of how the BEAM code server loads, purges, and
+ages code. Pure logic, no I/O. Used by the analyzer to reason
+about "if we load this new module while these processes hold
+references to the old one, what happens?".
+
+Reference: `lib/kernel/src/code_server.erl`,
+`erts/doc/guides/code.md`.
+
+### `rizer-hcr-safety`
+
+Compatibility analyzer. Inputs: old `.beam`, new `.beam`,
+optionally a `.appup` describing intended upgrade instructions,
+optionally a snapshot of the running cluster (via
+`rizer-cluster`).
+
+Outputs: a verdict (safe / unsafe / risky-with-conditions) plus
+diagnostics. Classes of issue:
+
+- Spec narrowing breaks current callers.
+- Dropped exports while callers exist.
+- `gen_server` state shape changes without a `code_change/3`.
+- Behaviour callback surface changes.
+- Attribute changes that affect supervisor children.
+
+This is the application that pulls on `rizer-spec`,
+`rizer-beam-diff`, `rizer-spec-diff`, `rizer-code-server-model`,
+optionally `rizer-cluster`. If the analysis ends up wanting
+proper subtyping over set-theoretic types, that is the forcing
+function for `rizer-types`.
+
+## Phase 8 -- source analysis foundations
+
+Lands when a static-analyzer-shaped consumer in rizer (the
+`rizer-checker` app, or an external one) demands them. Until
+then these stay anticipated.
+
+### `rizer-source`
+
+Tree-sitter wrappers + rowan green / red trees per language
+(Erlang, Elixir, Gleam). Source is the substrate for spans,
+suppression comments, and LSP responsiveness; it is not the
+substrate for analysis (BEAM bytes are).
+
+Modeled on `diarizer-syntax`. Diarizer's implementation is a
+fine starting point; expect to diverge if rizer gets a
+preprocessor or formatter consumer that diarizer doesn't have.
+
+### `rizer-project`
+
+Mix / rebar3 / Gleam project layout discovery. Probe-tool
+approach (per ADR 0018 in diarizer) where the build tool is
+asked rather than path conventions reimplemented. Modeled on
+diarizer's loader.
+
+### `rizer-app-resource`
+
+`.app` and `.app.src` parsers. Tiny crate; format is well-defined.
+
+### `rizer-gleam-cache`
+
+Parser for Gleam's build cache files. Modeled on diarizer's
+`GleamCacheFile`. Lands only if a Gleam-targeting consumer needs
+it; otherwise stays anticipated.
+
+### `rizer-core-erlang`
+
+Core Erlang AST plus a lifter from `rizer-erl-ast`. Reference:
+`lib/compiler/src/core_lib.hrl`, `cerl.erl`. Distinct from the
+abstract format; closer to lambda calculus, easier to analyze.
+Some analyzers want this representation; others are happy with
+abstract format. Both representations coexist.
+
+## Phase 9 -- forensics and observability extras
+
+Driven by application demand, not built speculatively. Listed
+here because they are obvious things tools want.
+
+### `rizer-crashdump`
+
+Parser for `erl_crash.dump` files. Reference:
+`erts/doc/guides/crash_dump.md`. Forensic introspection without
+needing the cluster up.
+
+### `rizer-trace-events`
+
+Parser for the binary trace event format produced by
+`erlang:trace/3` and `dbg`. Reference: erts trace impl.
+
+## Phase 10 -- static analysis pipeline (only when forced)
+
+These crates do not enter the roadmap until a second analyzer
+beyond diarizer materialises. Until then diarizer keeps its
+own implementations.
+
+- `rizer-types` -- set-theoretic lattice (port from diarizer).
+- `rizer-callgraph`
+- `rizer-typesig`
+- `rizer-dataflow`
+- `rizer-rules`
+- `rizer-diagnostics` -- diagnostic data model + rendering. Open
+  question: how much of this overlaps with LSP types and whether
+  rizer-diagnostics is a superset that converts, or whether
+  consumers reach for LSP types directly.
+- `rizer-checker` -- the application that pulls these in.
+
+## Phase 11 -- rollout orchestration
+
+### `rizer-rollout`
+
+Safe staged deployment. Inputs: cluster snapshot, candidate
+release, intended HCR plan. Outputs: stage-by-stage execution
+with verification gates. Pulls on `rizer-cluster`,
+`rizer-hcr-safety`, `rizer-release`. The user-facing app for
+production deploy management.
+
+This is far enough out that the design should not be specified
+here; we revisit when phases 5 through 7 land.
+
+## Cross-cutting concerns
+
+### Salsa adapters
+
+Per ADR 0003, `rizer-<base>-salsa` crates are written when a
+consumer needs them, not speculatively. Anticipated:
+`rizer-beam-format-salsa`, `rizer-source-salsa`,
+`rizer-erl-ast-salsa`. None scheduled in this roadmap.
+
+### Async adapters
+
+Per ADR 0002, async adapters are deferred until a consumer needs
+them. Foundation and protocol crates stay sans-io. The blocking
+adapters in phase 4 are sufficient for phase 5 and likely
+through phase 7.
+
+### Test infrastructure
+
+A `rizer-fixtures` build-time crate (xtask-style, not in the
+public layer map) that compiles real Erlang / Elixir / Gleam
+sources to BEAMs and captures real ETF blobs and real distribution
+sessions, then commits the bytes. Lands alongside phase 1 because
+every subsequent crate depends on it.
+
+A `rizer-otp-harness` (test-only feature, not a published crate)
+spins up an OTP subprocess for differential tests. Lands alongside
+the first crate that wants differential testing (`rizer-etf`).
+
+### LSP
+
+Not on the roadmap. If a rizer LSP server emerges, it pulls on
+the static analysis pipeline (phase 10) and is itself an
+application-tier crate. We will reach for `lsp-server` and
+`lsp-types` directly rather than building LSP framework primitives.
+
+### Documentation crates (edoc, exdoc)
+
+Not on the roadmap. Anticipated only if a documentation-shaped
+application surfaces.
+
+## Per-crate at-a-glance
+
+| Crate                          | Tier | Phase | Status |
+| ------------------------------ | ---- | ----- | ------ |
+| `rizer-symbols`                | 1    | 1     | not started |
+| `rizer-etf`                    | 2    | 2     | not started |
+| `rizer-beam-format`            | 2    | 2     | not started |
+| `rizer-erl-ast`                | 2    | 2     | not started |
+| `rizer-cookie`                 | 2    | 2     | not started |
+| `rizer-epmd`                   | 3    | 3     | not started |
+| `rizer-erldist`                | 4    | 3     | not started |
+| `rizer-rpc`                    | 4    | 3     | not started |
+| `rizer-epmd-blocking`          | 4    | 4     | not started |
+| `rizer-erldist-blocking`       | 5    | 4     | not started |
+| `rizer-cluster`                | 6    | 5     | not started |
+| `rizer-explorer`               | 9    | 5     | not started |
+| `rizer-spec`                   | 3    | 6     | not started |
+| `rizer-beam-diff`              | 3    | 6     | not started |
+| `rizer-spec-diff`              | 4    | 6     | not started |
+| `rizer-appup`                  | 3    | 6     | not started |
+| `rizer-relup`                  | 3    | 6     | not started |
+| `rizer-release`                | 3    | 6     | not started |
+| `rizer-code-server-model`      | 5    | 7     | not started |
+| `rizer-hcr-safety`             | 7    | 7     | not started |
+| `rizer-source`                 | 2    | 8     | anticipated |
+| `rizer-project`                | 3    | 8     | anticipated |
+| `rizer-app-resource`           | 3    | 8     | anticipated |
+| `rizer-gleam-cache`            | 2    | 8     | anticipated |
+| `rizer-core-erlang`            | 4    | 8     | anticipated |
+| `rizer-crashdump`              | 3    | 9     | anticipated |
+| `rizer-trace-events`           | 3    | 9     | anticipated |
+| `rizer-types`                  | 5    | 10    | anticipated (deferred until 2nd consumer) |
+| `rizer-callgraph` ...          | 5+   | 10    | anticipated (deferred until 2nd consumer) |
+| `rizer-rollout`                | 9    | 11    | anticipated |
+
+Tier numbers above are planning estimates. The authoritative
+layer map lives in `xtask/src/main.rs` and is updated when the
+crate actually lands.
+
+## Open questions
+
+These are decisions we have not made and should not pre-decide.
+Each one becomes a decision (ADR or scope-doc commitment) when
+the relevant phase begins.
+
+1. **Atom interner shape.** Global lock-free interner vs scoped
+   per-database interner? Affects ergonomics, memory, and
+   cross-crate sharing. Decide during phase 1.
+2. **`Pid` ergonomics.** A `Pid` from a received message is
+   typed identity; a `Pid` constructed from parts is also typed
+   identity, but indistinguishable. Do we want a phantom-typed
+   "trusted vs untrusted" distinction? Decide during phase 1.
+3. **`rizer-rpc` shape.** Mirror `rpc:call` exactly, or expose
+   the underlying gen-server cast pattern and let consumers
+   build their own RPC shapes? Decide during phase 3.
+4. **Differential test harness portability.** `rizer-otp-harness`
+   needs an OTP install. CI has it; some contributor environments
+   may not. Decide gate vs advisory during phase 2.
+5. **`rizer-diagnostics` vs LSP types.** Two diagnostic shapes vs
+   one. Decide during phase 10.
+6. **Set-theoretic lattice ownership.** When the second consumer
+   for typing materialises, do we copy the BDD core out of
+   diarizer or share a crate? Probably copy until the design
+   stabilises across both. Decide during phase 10.
+7. **Async adapter timing.** What consumer first forces tokio?
+   The CLI explorer is fine sync. A long-running server might
+   not be. Decide if and when that consumer appears.
+8. **Cluster crate granularity.** One `rizer-cluster` with
+   submodules vs N separate crates (`rizer-cluster-process`
+   etc.). Start as one, split if it grows. Decide during phase 5.
+
+## When to revisit this doc
+
+- After each phase ships, update the status column and tighten
+  the next phase's scope based on what we learned.
+- When a new application is proposed, add its dependencies as
+  anticipated entries and reorder the queue if it changes
+  priorities.
+- When an open question gets answered, link the answering ADR
+  or scope doc and remove it from the list.
