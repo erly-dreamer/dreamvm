@@ -31,6 +31,7 @@ mod expr;
 mod form;
 mod parse;
 mod parse_expr;
+mod parse_type;
 mod print;
 mod type_expr;
 
@@ -50,3 +51,5 @@ pub use type_expr::{FunctionTypeShape, ListKind, TypeConstraint, TypeExpr};
 // Re-exports for integration tests.  Not part of the stable API.
 #[doc(hidden)]
 pub use parse_expr::{parse_clause, parse_expr};
+#[doc(hidden)]
+pub use parse_type::{parse_function_type, parse_type_constraint, parse_type_expr};
