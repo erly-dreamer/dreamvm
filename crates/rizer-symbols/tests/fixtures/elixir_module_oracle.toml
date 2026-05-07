@@ -1,0 +1,119 @@
+# elixir_module_oracle.toml -- committed differential oracle for
+# rizer_symbols Elixir-module conversions.
+#
+# DO NOT HAND-EDIT. Regenerate with:
+#   cargo xtask gen-elixir-module-oracle
+#
+# Elixir 1.19.4 (compiled with Erlang/OTP 28)
+# Probe:   crates/xtask/oracles/elixir-module/probe.exs
+# Inputs:  crates/xtask/oracles/elixir-module/inputs.toml
+#
+# Schema:
+#   [[entry]]
+#   description -- human-readable label for the input case
+#   module      -- dotted Elixir module name as written in source
+#   outcome     -- "ok" or "error"
+#   beam_atom   -- (ok) the canonical BEAM atom string from Atom.to_string(Module.concat(parts))
+#   reason      -- (error) the exception message from Module.concat
+
+[[entry]]
+description = "Elixir Enum module"
+module = "Enum"
+outcome = "ok"
+beam_atom = "Elixir.Enum"
+
+[[entry]]
+description = "Elixir GenServer"
+module = "GenServer"
+outcome = "ok"
+beam_atom = "Elixir.GenServer"
+
+[[entry]]
+description = "Elixir String module"
+module = "String"
+outcome = "ok"
+beam_atom = "Elixir.String"
+
+[[entry]]
+description = "Elixir standard library root (Elixir)"
+module = "Elixir"
+outcome = "ok"
+beam_atom = "Elixir"
+
+[[entry]]
+description = "already-prefixed single segment (Elixir.Foo)"
+module = "Elixir.Foo"
+outcome = "ok"
+beam_atom = "Elixir.Foo"
+
+[[entry]]
+description = "already-prefixed three-segment (Elixir.Foo.Bar.Baz)"
+module = "Elixir.Foo.Bar.Baz"
+outcome = "ok"
+beam_atom = "Elixir.Foo.Bar.Baz"
+
+[[entry]]
+description = "already-prefixed two-segment (Elixir.Foo.Bar)"
+module = "Elixir.Foo.Bar"
+outcome = "ok"
+beam_atom = "Elixir.Foo.Bar"
+
+[[entry]]
+description = "double-prefix (Elixir.Elixir.Foo) -- valid unusual module"
+module = "Elixir.Elixir.Foo"
+outcome = "ok"
+beam_atom = "Elixir.Elixir.Foo"
+
+[[entry]]
+description = "nested with underscore separator (My.Deep.Module)"
+module = "My.Deep.Module"
+outcome = "ok"
+beam_atom = "Elixir.My.Deep.Module"
+
+[[entry]]
+description = "single uppercase letter (minimal Elixir module name)"
+module = "A"
+outcome = "ok"
+beam_atom = "Elixir.A"
+
+[[entry]]
+description = "single-segment bare alias (Foo)"
+module = "Foo"
+outcome = "ok"
+beam_atom = "Elixir.Foo"
+
+[[entry]]
+description = "single-segment with digits (Http2)"
+module = "Http2"
+outcome = "ok"
+beam_atom = "Elixir.Http2"
+
+[[entry]]
+description = "single-segment with underscore (My_Module)"
+module = "My_Module"
+outcome = "ok"
+beam_atom = "Elixir.My_Module"
+
+[[entry]]
+description = "three-segment bare alias (Foo.Bar.Baz)"
+module = "Foo.Bar.Baz"
+outcome = "ok"
+beam_atom = "Elixir.Foo.Bar.Baz"
+
+[[entry]]
+description = "two-segment bare alias (Foo.Bar)"
+module = "Foo.Bar"
+outcome = "ok"
+beam_atom = "Elixir.Foo.Bar"
+
+[[entry]]
+description = "two-segment with digits (Phoenix.V2)"
+module = "Phoenix.V2"
+outcome = "ok"
+beam_atom = "Elixir.Phoenix.V2"
+
+[[entry]]
+description = "two-segment with underscores (My_App.My_Module)"
+module = "My_App.My_Module"
+outcome = "ok"
+beam_atom = "Elixir.My_App.My_Module"

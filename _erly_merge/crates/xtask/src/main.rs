@@ -3,13 +3,18 @@
 //! Usage: cargo xtask <subcommand>
 //!
 //! Subcommands:
-//!   preflight         Run every CI gate locally; fail fast on the first.
-//!   check-layers      Verify no crate depends on a same-layer or higher-layer
-//!                     workspace crate. The layer map below is authoritative.
-//!   gen-atom-oracle   Regenerate the rizer-symbols atom oracle by driving
-//!                     `oracles/atom/probe.erl` against the curated input set
-//!                     in `oracles/atom/inputs.toml`. Requires OTP on PATH
-//!                     (pinned via `mise.toml`). See ADR 0008.
+//!   preflight                Run every CI gate locally; fail fast on the first.
+//!   check-layers             Verify no crate depends on a same-layer or higher-layer
+//!                            workspace crate. The layer map below is authoritative.
+//!   gen-atom-oracle          Regenerate the rizer-symbols atom oracle by driving
+//!                            `oracles/atom/probe.erl` against the curated input set
+//!                            in `oracles/atom/inputs.toml`. Requires OTP on PATH
+//!                            (pinned via `mise.toml`). See ADR 0008.
+//!   gen-elixir-module-oracle Regenerate the rizer-symbols Elixir-module oracle by
+//!                            driving `oracles/elixir-module/probe.exs` against the
+//!                            curated input set in `oracles/elixir-module/inputs.toml`.
+//!                            Requires Elixir on PATH (pinned via `mise.toml`). See
+//!                            ADR 0008.
 
 #![forbid(unsafe_code)]
 
@@ -27,6 +32,7 @@ fn main() {
         Some("preflight") => exit_on_err(cmd_preflight()),
         Some("check-layers") => exit_on_err(cmd_check_layers()),
         Some("gen-atom-oracle") => exit_on_err(oracle::gen_atom_oracle()),
+        Some("gen-elixir-module-oracle") => exit_on_err(oracle::gen_elixir_module_oracle()),
         Some(unknown) => {
             eprintln!("unknown subcommand: {unknown}");
             usage();
@@ -48,7 +54,7 @@ fn exit_on_err(result: Result<(), String>) {
 
 fn usage() {
     eprintln!("usage: cargo xtask <subcommand>");
-    eprintln!("available: preflight, check-layers, gen-atom-oracle");
+    eprintln!("available: preflight, check-layers, gen-atom-oracle, gen-elixir-module-oracle");
 }
 
 /// Runs every CI gate in sequence so a contributor can verify "is

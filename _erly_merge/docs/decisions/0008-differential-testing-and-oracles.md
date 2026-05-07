@@ -123,3 +123,13 @@ an option for ad-hoc correctness explorations and is appropriate in
 CI workflows that have OTP available and time to burn. This ADR does
 not ban that style; it says the day-to-day discipline (the thing
 that runs in every `cargo test`) is oracle-based, not live.
+
+Gleam module-name encoding is currently anchored by the realfixture
+test against a committed Gleam BEAM (`cross_lang_calls_gleam.beam`)
+rather than a dedicated `gen-gleam-module-oracle` subcommand. The
+encoding rule (nested module path parts joined by `@`) is mechanically
+simple and fully documented in the gleam-lang reference; an oracle
+would be belt-and-suspenders for a documented deterministic encoding.
+If a future divergence is suspected, regenerating the realfixture or
+adding a `gen-gleam-module-oracle` subcommand following the existing
+probe+inputs+oracle pattern is the path.

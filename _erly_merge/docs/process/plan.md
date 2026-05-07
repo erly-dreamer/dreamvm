@@ -21,34 +21,29 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Phase 1, item 4: `ModuleRef` and cross-language conversions.**
+**Phase 1, items 5-8: `Pid`, `Port`, `Ref`, `NodeName`.**
 
-- `ModuleRef` carrying the language tag plus the canonical name.
-- Conversions Erlang atom <-> Elixir module name <-> Gleam
-  module path. Rules per the scope doc; pinned edge cases:
-  Elixir bare-alias normalisation, Elixir double-prefix
-  rejection, Gleam single-segment fallible decode.
-- Decide whether `ModuleRef::Elixir` parts include or exclude
-  the implicit `"Elixir"` prefix; align the four conversion fn
-  contracts with that choice. Update the scope doc to reflect
-  the decision.
-- Property tests for round-trip across language boundaries.
+Each is a typed identity carrying the canonical OTP-26 wire shape.
+Constructable without a live connection. Open questions to resolve
+during this work (see *Open questions* below):
 
-Definition of done for this item: all four module conversion
-helpers implemented with edge-case coverage per scope doc,
-property tests pass, all five gates green.
+- `Pid` / `Port` / `Ref` construction discipline: field visibility,
+  invariant enforcement (`creation != 0`; `Ref::len` in `1..=5`),
+  hand-implemented `PartialEq` / `Hash` for `Ref` if the derived
+  impls consider the uninhabited tail.
+- `NodeName` host syntax: strict `name@bare-host` only, or
+  permissive enough for IPv6 literals and IDN hosts.
+
+Definition of done: all four types implemented with the surface
+described in the scope doc; open questions answered and noted
+inline in the scope doc; property tests for `NodeName` round-trip
+and malformed-input rejection; all five gates green.
 
 ## Soon
 
-Rest of phase 1: `Pid`, `Port`, `Ref`, `NodeName`. Each is a
-typed identity carrying the distribution-protocol representation
-(node + creation + serial / id / words). Constructable without a
-live connection. `NodeName` validates `name@host`.
-
-Phase 2 entry: scope doc for `rizer-etf`. Decode comes first
-(diarizer's `term.rs` is the starting point). Encode is new
-work and unblocks distribution. Differential testing against
-`binary_to_term/1` lands once a fixture / OTP-harness story
+Phase 2 entry: scope doc for `rizer-etf`. Decode comes first;
+encode is new work and unblocks distribution. Differential testing
+against `binary_to_term/1` lands once a fixture / OTP-harness story
 exists.
 
 ## Eventually

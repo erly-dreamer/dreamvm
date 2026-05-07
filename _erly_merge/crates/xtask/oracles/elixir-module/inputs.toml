@@ -1,0 +1,96 @@
+# inputs.toml -- curated Elixir-module oracle inputs.
+#
+# Each entry feeds `probe.exs` (which calls Module.concat/1 + Atom.to_string/1)
+# and the resulting behaviour is captured in the committed oracle at
+# crates/rizer-symbols/tests/fixtures/elixir_module_oracle.toml.
+#
+# Each entry is a dotted Elixir source-form module name -- how a developer
+# would write the module in source code. Both bare-alias form (Foo.Bar) and
+# already-prefixed form (Elixir.Foo.Bar) are accepted by the probe because
+# that is what Module.concat handles.
+#
+# `description` is the human-readable label that appears in the oracle diff
+# when regenerated.
+#
+# Adding an input here, then running `cargo xtask gen-elixir-module-oracle`,
+# is the only sanctioned way to grow the committed oracle.
+
+# --- single-segment modules -------------------------------------------------
+
+[[input]]
+description = "single uppercase letter (minimal Elixir module name)"
+module      = "A"
+
+[[input]]
+description = "single-segment bare alias (Foo)"
+module      = "Foo"
+
+[[input]]
+description = "single-segment with underscore (My_Module)"
+module      = "My_Module"
+
+[[input]]
+description = "single-segment with digits (Http2)"
+module      = "Http2"
+
+# --- two-segment modules ----------------------------------------------------
+
+[[input]]
+description = "two-segment bare alias (Foo.Bar)"
+module      = "Foo.Bar"
+
+[[input]]
+description = "two-segment with underscores (My_App.My_Module)"
+module      = "My_App.My_Module"
+
+[[input]]
+description = "two-segment with digits (Phoenix.V2)"
+module      = "Phoenix.V2"
+
+# --- three-segment modules --------------------------------------------------
+
+[[input]]
+description = "three-segment bare alias (Foo.Bar.Baz)"
+module      = "Foo.Bar.Baz"
+
+[[input]]
+description = "nested with underscore separator (My.Deep.Module)"
+module      = "My.Deep.Module"
+
+# --- already-prefixed form (Elixir.X) ---------------------------------------
+
+[[input]]
+description = "already-prefixed single segment (Elixir.Foo)"
+module      = "Elixir.Foo"
+
+[[input]]
+description = "already-prefixed two-segment (Elixir.Foo.Bar)"
+module      = "Elixir.Foo.Bar"
+
+[[input]]
+description = "already-prefixed three-segment (Elixir.Foo.Bar.Baz)"
+module      = "Elixir.Foo.Bar.Baz"
+
+# --- double-prefix edge case ------------------------------------------------
+
+[[input]]
+description = "double-prefix (Elixir.Elixir.Foo) -- valid unusual module"
+module      = "Elixir.Elixir.Foo"
+
+# --- OTP/stdlib module names that Elixir exposes ----------------------------
+
+[[input]]
+description = "Elixir standard library root (Elixir)"
+module      = "Elixir"
+
+[[input]]
+description = "Elixir Enum module"
+module      = "Enum"
+
+[[input]]
+description = "Elixir String module"
+module      = "String"
+
+[[input]]
+description = "Elixir GenServer"
+module      = "GenServer"
