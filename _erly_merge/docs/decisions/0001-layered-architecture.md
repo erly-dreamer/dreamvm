@@ -20,7 +20,7 @@ layer.
 ## Decision
 
 Every runtime crate is assigned an integer layer in
-`xtask/src/main.rs::layer_map`. A crate at layer N may only depend
+`crates/xtask/src/main.rs::layer_map`. A crate at layer N may only depend
 on workspace crates at layers strictly less than N. Build-time
 crates (`xtask`, codegen crates) are exempt.
 

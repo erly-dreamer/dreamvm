@@ -1,14 +1,15 @@
 [workspace]
-# Layering authority lives in `xtask/src/main.rs` (`layer_map`).
+# Layering authority lives in `crates/xtask/src/main.rs` (`layer_map`).
 # Run `cargo xtask check-layers` to enforce. New crates must declare
 # their layer there before any other crate can depend on them.
 resolver = "3"
 members = [
-    "xtask",
+    "crates/xtask",
     "crates/rizer-symbols",
-    # Foundation and application crates land in `crates/` and are added
-    # here as they come online. Each entry must also appear in the
-    # xtask layer map.
+    # All crates -- foundation, application, and build-time tooling --
+    # live in `crates/` and are added here as they come online. Each
+    # runtime crate must also appear in the xtask layer map; build-time
+    # crates (`xtask`) are exempt via the `excluded` set in xtask.
 ]
 
 [workspace.package]

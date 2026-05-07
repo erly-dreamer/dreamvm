@@ -12,6 +12,15 @@ description = "Cross-cutting BEAM identity types for the rizer toolbox."
 # `docs/crates/rizer-symbols.md`.
 
 [dependencies]
-# Empty by design. Pre-implementation scope is std-only; phase 1
-# items 3 and 4 will introduce the interner and proptest deps in
-# their own commits.
+# Empty by design. Std-only per ADR 0001.
+
+[dev-dependencies]
+# proptest and criterion are scoped to this crate as dev-deps only.
+# They are not elevated to workspace deps because no other crate
+# currently needs them; revisit when a second crate adds tests.
+proptest = "1.11.0"
+criterion = { version = "0.8.2", features = ["html_reports"] }
+
+[[bench]]
+name = "atom"
+harness = false

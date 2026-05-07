@@ -10,7 +10,6 @@ use std::sync::Arc;
 /// are content-based. See the crate scope doc for construction
 /// rules and the performance budget.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-#[allow(dead_code)] // field populated when constructors land in item 3.
 pub struct Atom {
     inner: Arc<str>,
 }
@@ -38,40 +37,81 @@ impl std::error::Error for AtomError {}
 impl Atom {
     /// Construct an [`Atom`] from UTF-8 bytes (`ATOM_UTF8_EXT` or
     /// `SMALL_ATOM_UTF8_EXT`, tags 118 / 119).
-    pub fn from_utf8(_bytes: &[u8]) -> Result<Self, AtomError> {
-        todo!("phase 1, item 3")
+    ///
+    /// Returns `AtomError::InvalidUtf8` if the bytes are not valid UTF-8,
+    /// and `AtomError::TooLong` if the decoded string contains more than
+    /// 255 Unicode codepoints (OTP's cap is on characters, not bytes).
+    pub fn from_utf8(bytes: &[u8]) -> Result<Self, AtomError> {
+        let s = std::str::from_utf8(bytes).map_err(|_| AtomError::InvalidUtf8)?;
+        if s.chars().count() > 255 {
+            return Err(AtomError::TooLong);
+        }
+        Ok(Self {
+            inner: Arc::from(s),
+        })
     }
 
     /// Construct an [`Atom`] from latin-1 bytes (deprecated
     /// `ATOM_EXT` / `SMALL_ATOM_EXT`, tags 100 / 115).
     ///
     /// Latin-1 decoding cannot fail (every byte in `0..=255` is a
-    /// valid codepoint), but the OTP 255-character cap can.
-    pub fn from_latin1(_bytes: &[u8]) -> Result<Self, AtomError> {
-        todo!("phase 1, item 3")
+    /// valid codepoint), but the OTP 255-character cap can. For latin-1
+    /// input the character count equals the byte count, so this checks
+    /// `bytes.len() <= 255` rather than walking codepoints.
+    pub fn from_latin1(bytes: &[u8]) -> Result<Self, AtomError> {
+        if bytes.len() > 255 {
+            return Err(AtomError::TooLong);
+        }
+        // Each latin-1 byte is a valid Unicode codepoint in the range
+        // U+0000..=U+00FF. Bytes 0x00..=0x7F are ASCII and encode as a
+        // single UTF-8 byte; bytes 0x80..=0xFF each become a 2-byte UTF-8
+        // sequence. The resulting String is always valid UTF-8.
+        let s: String = bytes.iter().map(|&b| b as char).collect();
+        Ok(Self {
+            inner: Arc::from(s.as_str()),
+        })
     }
 
     /// View the atom as a UTF-8 string slice.
     pub fn as_str(&self) -> &str {
-        todo!("phase 1, item 3")
+        &self.inner
     }
 
     /// View the atom as raw UTF-8 bytes.
     pub fn as_bytes(&self) -> &[u8] {
-        todo!("phase 1, item 3")
+        self.inner.as_bytes()
     }
 }
 
 impl FromStr for Atom {
     type Err = AtomError;
 
-    fn from_str(_s: &str) -> Result<Self, Self::Err> {
-        todo!("phase 1, item 3")
+    /// Construct an [`Atom`] from a Rust string slice.
+    ///
+    /// Validates that the string does not exceed the OTP 255-character cap.
+    /// A `str` is always valid UTF-8, so `InvalidUtf8` is never returned
+    /// from this constructor.
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        if s.chars().count() > 255 {
+            return Err(AtomError::TooLong);
+        }
+        Ok(Self {
+            inner: Arc::from(s),
+        })
     }
 }
 
 impl fmt::Display for Atom {
-    fn fmt(&self, _f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        todo!("phase 1, item 3")
+    /// Display the atom as its bare string content.
+    ///
+    /// Note: when serialising back to Erlang source, atoms whose names
+    /// contain characters outside `[a-z][a-zA-Z0-9_@]*` require
+    /// single-quote wrapping (e.g. `'+'`, `'hello world'`). That
+    /// quoting is an emission concern belonging to a pretty-printer or
+    /// rizer-etf, not to this foundation type. `Display` here gives the
+    /// raw codepoints so callers can decide their own serialisation
+    /// policy.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.inner)
     }
 }

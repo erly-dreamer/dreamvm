@@ -1,0 +1,167 @@
+# inputs.toml -- curated atom oracle inputs.
+#
+# Each entry feeds binary_to_atom/2 in `probe.erl` and the resulting
+# behaviour is captured in the committed oracle at
+# crates/rizer-symbols/tests/fixtures/atom_oracle.toml.
+#
+# An entry uses one of two input shapes:
+#
+#   hex_input    = "<hex bytes>"         direct literal bytes
+#   repeat_unit  = "<hex bytes>"         pattern repeated `repeat_count` times
+#   repeat_count = N
+#
+# `description` is the human-readable label; reviewers read these as
+# the audit trail when the oracle file diff lands in a PR.
+#
+# Adding an input here, then running `cargo xtask gen-atom-oracle`,
+# is the only sanctioned way to grow the committed oracle.
+
+# --- empty atom ---------------------------------------------------------
+
+[[input]]
+description = "empty atom (zero bytes)"
+encoding    = "utf8"
+hex_input   = ""
+
+[[input]]
+description = "empty atom latin1"
+encoding    = "latin1"
+hex_input   = ""
+
+# --- ASCII at the 255-codepoint cap boundary ----------------------------
+
+[[input]]
+description = "255 ASCII bytes (at cap, utf8)"
+encoding    = "utf8"
+repeat_unit = "61"
+repeat_count = 255
+
+[[input]]
+description = "256 ASCII bytes (over cap, utf8 -- system_limit expected)"
+encoding    = "utf8"
+repeat_unit = "61"
+repeat_count = 256
+
+[[input]]
+description = "255 ASCII bytes (at cap, latin1)"
+encoding    = "latin1"
+repeat_unit = "61"
+repeat_count = 255
+
+[[input]]
+description = "256 ASCII bytes (over cap, latin1 -- system_limit expected)"
+encoding    = "latin1"
+repeat_unit = "61"
+repeat_count = 256
+
+# --- multibyte UTF-8 codepoints at the cap boundary ---------------------
+#
+# U+00E9 (e-acute) encodes as 2 UTF-8 bytes (0xC3 0xA9).
+# U+1F600 (grinning face) encodes as 4 UTF-8 bytes (0xF0 0x9F 0x98 0x80).
+# OTP's cap is on codepoints, not bytes: 255 of either is OK; 256 fails.
+
+[[input]]
+description = "255 copies of U+00E9 (e-acute, 2 UTF-8 bytes each, at cap)"
+encoding    = "utf8"
+repeat_unit = "C3A9"
+repeat_count = 255
+
+[[input]]
+description = "256 copies of U+00E9 (e-acute, 256 codepoints, over cap)"
+encoding    = "utf8"
+repeat_unit = "C3A9"
+repeat_count = 256
+
+[[input]]
+description = "255 copies of U+1F600 (emoji, 4 UTF-8 bytes each, at cap)"
+encoding    = "utf8"
+repeat_unit = "F09F9880"
+repeat_count = 255
+
+[[input]]
+description = "256 copies of U+1F600 (emoji, 256 codepoints, over cap)"
+encoding    = "utf8"
+repeat_unit = "F09F9880"
+repeat_count = 256
+
+# --- single-codepoint encoding boundary cases (UTF-8) -------------------
+
+[[input]]
+description = "U+0000 (null) as UTF-8"
+encoding    = "utf8"
+hex_input   = "00"
+
+[[input]]
+description = "U+0080 (first 2-byte UTF-8) as UTF-8 (0xC2 0x80)"
+encoding    = "utf8"
+hex_input   = "C280"
+
+[[input]]
+description = "U+00FF (latin-1 max) as UTF-8 (0xC3 0xBF)"
+encoding    = "utf8"
+hex_input   = "C3BF"
+
+[[input]]
+description = "U+0100 (beyond latin-1 single-byte range) as UTF-8 (0xC4 0x80)"
+encoding    = "utf8"
+hex_input   = "C480"
+
+[[input]]
+description = "U+FFFD (replacement character) as UTF-8 (0xEF 0xBF 0xBD)"
+encoding    = "utf8"
+hex_input   = "EFBFBD"
+
+[[input]]
+description = "U+1F600 (supplementary plane) as UTF-8 (0xF0 0x9F 0x98 0x80)"
+encoding    = "utf8"
+hex_input   = "F09F9880"
+
+# --- invalid UTF-8 byte sequences (all should produce badarg) -----------
+
+[[input]]
+description = "bare 0xFF (invalid UTF-8 start byte)"
+encoding    = "utf8"
+hex_input   = "FF"
+
+[[input]]
+description = "bare 0x80 (lone UTF-8 continuation byte)"
+encoding    = "utf8"
+hex_input   = "80"
+
+[[input]]
+description = "truncated 2-byte sequence: 0xC3 alone"
+encoding    = "utf8"
+hex_input   = "C3"
+
+# --- latin-1 high bytes (round-trip to 2-byte UTF-8 in atom storage) ----
+
+[[input]]
+description = "latin1 0xFF (U+00FF, ÿ)"
+encoding    = "latin1"
+hex_input   = "FF"
+
+[[input]]
+description = "latin1 0xFE (U+00FE, þ)"
+encoding    = "latin1"
+hex_input   = "FE"
+
+[[input]]
+description = "latin1 0xFD (U+00FD, ý)"
+encoding    = "latin1"
+hex_input   = "FD"
+
+[[input]]
+description = "latin1 0x80 (U+0080, PAD control)"
+encoding    = "latin1"
+hex_input   = "80"
+
+[[input]]
+description = "latin1 <<255, 254, 253>> -- three high latin-1 bytes"
+encoding    = "latin1"
+hex_input   = "FFFEFD"
+
+[[input]]
+description = "latin1 255 copies of 0xFF (at cap, all high bytes)"
+encoding    = "latin1"
+repeat_unit = "FF"
+repeat_count = 255

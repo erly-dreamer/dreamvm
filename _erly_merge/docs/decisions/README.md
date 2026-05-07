@@ -23,6 +23,10 @@ one that links the old.
 - [0007](0007-versioning-and-stability.md) -- Per-crate versioning,
   pre-/post-1.0 contracts, MSRV-as-minor, foundation vs application
   stability asymmetry, publication trigger.
+- [0008](0008-differential-testing-and-oracles.md) -- Differential
+  testing via committed oracle files; xtask-driven oracle generation;
+  oracle-backed tests as the day-to-day discipline for format and
+  protocol crates.
 
 ## Format
 

@@ -91,7 +91,7 @@ Decline-shape asks:
 
 - **Layered architecture, enforced.** `cargo xtask check-layers`
   rejects upward and sideways deps. The layer map in
-  `xtask/src/main.rs` is authoritative; the architecture doc
+  `crates/xtask/src/main.rs` is authoritative; the architecture doc
   matches.
 - **Sans-io for protocol crates.** Distribution, RPC, and trace
   protocols are state machines that take "got bytes" and produce
@@ -134,7 +134,8 @@ For deeper orientation (when designing or evaluating proposals):
 
 4. `docs/stewardship/README.md` -> goals, non-goals, trust model.
 5. `docs/decisions/README.md` -> ADR index, then any ADRs touching
-   the area you're working on.
+   the area you're working on. ADRs 0001-0008 are the current set;
+   0008 is the differential-testing / oracle discipline.
 6. `docs/design/00-overview.md` -> ecosystem vision, planned tiers.
 7. `docs/design/01-architecture.md` -> crate map and dataflow.
 8. `docs/design/02-roadmap.md` -> per-crate sequence and scope.
@@ -169,6 +170,11 @@ For deeper orientation (when designing or evaluating proposals):
 - **Bumping a crate to 1.0 without the contract.** Post-1.0 means
   strict semver and Hyrum's Law. See ADR 0007 for what 1.0
   commits to and the publication trigger.
+- **Adding a format or protocol crate without an oracle.** Property
+  tests against our own model cannot catch implementation bias.
+  Oracle-backed differential tests are the discipline for any crate
+  that touches a format or protocol. ADR 0008 is the pattern; it is
+  not optional.
 
 ## Build and test
 

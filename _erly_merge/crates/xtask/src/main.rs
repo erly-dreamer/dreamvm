@@ -3,9 +3,13 @@
 //! Usage: cargo xtask <subcommand>
 //!
 //! Subcommands:
-//!   preflight      Run every CI gate locally; fail fast on the first.
-//!   check-layers   Verify no crate depends on a same-layer or higher-layer
-//!                  workspace crate. The layer map below is authoritative.
+//!   preflight         Run every CI gate locally; fail fast on the first.
+//!   check-layers      Verify no crate depends on a same-layer or higher-layer
+//!                     workspace crate. The layer map below is authoritative.
+//!   gen-atom-oracle   Regenerate the rizer-symbols atom oracle by driving
+//!                     `oracles/atom/probe.erl` against the curated input set
+//!                     in `oracles/atom/inputs.toml`. Requires OTP on PATH
+//!                     (pinned via `mise.toml`). See ADR 0008.
 
 #![forbid(unsafe_code)]
 
@@ -15,11 +19,14 @@ use std::time::Instant;
 
 use cargo_metadata::MetadataCommand;
 
+mod oracle;
+
 fn main() {
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
         Some("preflight") => exit_on_err(cmd_preflight()),
         Some("check-layers") => exit_on_err(cmd_check_layers()),
+        Some("gen-atom-oracle") => exit_on_err(oracle::gen_atom_oracle()),
         Some(unknown) => {
             eprintln!("unknown subcommand: {unknown}");
             usage();
@@ -41,7 +48,7 @@ fn exit_on_err(result: Result<(), String>) {
 
 fn usage() {
     eprintln!("usage: cargo xtask <subcommand>");
-    eprintln!("available: preflight, check-layers");
+    eprintln!("available: preflight, check-layers, gen-atom-oracle");
 }
 
 /// Runs every CI gate in sequence so a contributor can verify "is
@@ -146,7 +153,7 @@ fn cmd_check_layers() -> Result<(), String> {
         let Some(&pkg_layer) = layers.get(name) else {
             errors.push(format!(
                 "crate `{name}` is not in the layer map; add it to \
-                 `layer_map` in xtask/src/main.rs",
+                 `layer_map` in crates/xtask/src/main.rs",
             ));
             continue;
         };

@@ -530,7 +530,7 @@ application surfaces.
 | `rizer-rollout`                | 9    | 11    | anticipated |
 
 Tier numbers above are planning estimates. The authoritative
-layer map lives in `xtask/src/main.rs` and is updated when the
+layer map lives in `crates/xtask/src/main.rs` and is updated when the
 crate actually lands.
 
 ## Open questions

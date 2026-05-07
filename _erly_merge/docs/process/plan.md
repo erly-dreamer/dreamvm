@@ -21,32 +21,6 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Phase 1, item 3: `Atom` type with property tests.**
-
-- `Atom` backed by `Arc<str>` (decision recorded in scope doc).
-  Implement `Atom::from_utf8`, `Atom::from_latin1`, `impl FromStr
-  for Atom { type Err = AtomError; }`, `Atom::as_str`,
-  `Atom::as_bytes`, `Display`. All three constructors return
-  `Result<Atom, AtomError>` (length-cap is enforced; UTF-8 is
-  validated by `from_utf8`).
-- Round-trip property tests: UTF-8 round-trips by identity;
-  valid latin1 round-trips through decode + encode; length-cap
-  rejection at the boundary.
-- Real-fixture test: atom table from a real BEAM, fixture bytes
-  committed in `crates/rizer-symbols/tests/fixtures/` (any source
-  of real BEAM artefacts is acceptable until the `rizer-fixtures`
-  regeneration tool lands).
-- Criterion benchmark for `Atom` hash, clone, and equality; the
-  numbers land inline in the scope doc's performance-budget
-  section.
-- Workspace deps for `proptest` and `criterion` declared in
-  `Cargo.toml`; gates stay green.
-
-Definition of done for this item: Atom is fully implemented per
-the scope doc, all five gates green plus the new tests pass.
-
-## Up next
-
 **Phase 1, item 4: `ModuleRef` and cross-language conversions.**
 
 - `ModuleRef` carrying the language tag plus the canonical name.
@@ -59,6 +33,10 @@ the scope doc, all five gates green plus the new tests pass.
   contracts with that choice. Update the scope doc to reflect
   the decision.
 - Property tests for round-trip across language boundaries.
+
+Definition of done for this item: all four module conversion
+helpers implemented with edge-case coverage per scope doc,
+property tests pass, all five gates green.
 
 ## Soon
 
@@ -106,9 +84,6 @@ runs.
   unicode IDN hosts? OTP allows the dist protocol to carry any
   atom; what we *validate* on construction is a separate choice.
   Decide during the rest-of-phase-1 work alongside `NodeName`.
-- **Differential-test harness portability.** Requires an OTP
-  install; CI is fine, contributor environments may not be.
-  Decide when the first format crate needs the harness.
 - **First foundation crate to hit 1.0.** Likely `rizer-etf`
   given its finite scope. Confirm or revise during phase 2.
 

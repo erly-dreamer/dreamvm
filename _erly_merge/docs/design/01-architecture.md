@@ -1,6 +1,6 @@
 # 01: Architecture
 
-The layer map in `xtask/src/main.rs::layer_map` is authoritative
+The layer map in `crates/xtask/src/main.rs::layer_map` is authoritative
 for crate layering. This doc reflects the intent; if the two
 disagree, the map wins and this doc gets updated. Per-crate scope
 and sequencing live in `02-roadmap.md`.
