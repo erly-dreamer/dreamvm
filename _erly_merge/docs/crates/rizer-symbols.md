@@ -16,20 +16,23 @@ with `std`-only dependencies.
 
 Identity types and their construction / conversion helpers:
 
-- **`Atom`** -- a hash-consed Erlang atom. Internal representation is
-  validated UTF-8. Two construction paths:
-  - `Atom::from_utf8(&[u8]) -> Result<Atom, AtomError>` validates
-    bytes claimed as UTF-8 (`ATOM_UTF8_EXT` / `SMALL_ATOM_UTF8_EXT`,
-    tags 118 / 119). Invalid UTF-8 is a typed error.
-  - `Atom::from_latin1(&[u8]) -> Atom` accepts deprecated latin-1
-    bytes (`ATOM_EXT` / `SMALL_ATOM_EXT`, tags 100 / 115) and decodes
-    them losslessly into UTF-8 at construction. Infallible: every
-    byte in 0..=255 is a valid latin-1 codepoint.
-  - `Atom::from_str(&str) -> Atom` for native Rust call sites
-    (infallible: a valid `&str` is always valid UTF-8).
-  - Length cap of 255 *characters* per OTP, not bytes; UTF-8 makes
-    those non-equal. Construction returns `AtomError::TooLong` past
-    the cap.
+- **`Atom`** -- an Erlang atom backed by `Arc<str>`: cheap to
+  clone (one atomic increment), content-based equality and
+  hashing. Three fallible construction paths, all returning
+  `Result<Atom, AtomError>`:
+  - `Atom::from_utf8(&[u8])` validates bytes claimed as UTF-8
+    (`ATOM_UTF8_EXT` / `SMALL_ATOM_UTF8_EXT`, tags 118 / 119).
+    Invalid UTF-8 is a typed error.
+  - `Atom::from_latin1(&[u8])` accepts deprecated latin-1 bytes
+    (`ATOM_EXT` / `SMALL_ATOM_EXT`, tags 100 / 115) and decodes
+    them losslessly into UTF-8 at construction. Cannot fail on
+    encoding (every byte in `0..=255` is a valid latin-1
+    codepoint), but can fail on length cap.
+  - `impl FromStr for Atom { type Err = AtomError; }` covers the
+    native Rust call site `"foo".parse::<Atom>()`.
+  - All three enforce a length cap of 255 *characters* per OTP
+    (not bytes; UTF-8 makes those non-equal). Construction
+    returns `AtomError::TooLong` past the cap.
 - **`ModuleRef`** -- a cross-language module reference. Enum keyed
   by source language, carrying enough to reconstruct the canonical
   BEAM atom form on demand. Conversion rules per OTP semantics
@@ -122,8 +125,9 @@ of `rizer-erldist` (see `02-roadmap.md` phase 3).
   atom table and verifies count and content.
 - Hash + clone benchmark for `Atom` lands as a Criterion target;
   result documented inline in this scope doc once item 3 closes.
-- The two open questions below are answered (interner shape; pid
-  ergonomics) with an inline note here pointing at the resolution.
+- The remaining open question below (Pid / Port / Ref
+  construction discipline) is answered with an inline note here
+  pointing at the resolution.
 - Layer 1 entry in `xtask/src/main.rs::layer_map`. `cargo build`,
   `cargo clippy --workspace --all-targets -- -D warnings`,
   `cargo test --workspace`, `cargo fmt --check --all`, and
@@ -134,19 +138,29 @@ of `rizer-erldist` (see `02-roadmap.md` phase 3).
 
 ## Performance budget
 
-- Workload: hot in every consumer. Atom equality in tight loops
-  (chunk readers, callgraph keys, type-lattice keys), atom hashing
-  for `HashMap` keys, atom cloning when threading through APIs.
-- Budget: clone is `O(1)` and amortizes to a few cycles.
-  Equality is identity comparison after intern. Hashing is a
-  single `u64`. Construction (intern lookup + insert) is the
-  paid path; the budget there is "single-digit microseconds for
-  a fresh atom on a warm interner, sub-microsecond for a hit."
-- ModuleRef / Pid / Port / Ref / NodeName clone is also `O(1)`
-  (each contains an `Atom` plus fixed-size scalars or an
-  `Arc<str>`).
+- Workload: hot in every consumer. Atom equality in chunk readers
+  and identity comparisons; atom hashing for `HashMap` keys; atom
+  cloning when threading through APIs.
+- Budget:
+  - Clone is `O(1)` (`Arc<str>` clone is one atomic increment),
+    bounded at a few nanoseconds.
+  - Equality and hashing are content-based, `O(atom-length)`. The
+    OTP 255-character cap bounds atom length to ~1 KB worst case;
+    typical atoms (`gen_server`, `behaviour_info`) are 5-30 bytes
+    and complete in tens of nanoseconds.
+  - Construction is `from_utf8`-validation cost (a UTF-8 walk)
+    plus an allocation for the `Arc<str>`. Bounded at the same
+    sub-microsecond range.
+- `ModuleRef` / `Pid` / `Port` / `Ref` / `NodeName` clone is also
+  `O(1)`: each contains an `Atom` (which is `Arc<str>`) plus
+  fixed-size scalars or another `Arc<str>`.
 - Benchmarks: Criterion target lands with item 3 (Atom + property
-  tests). Re-run on changes to the interner.
+  tests). Re-run when the construction or comparison path changes.
+- Future opt-in interning: if a profiled workload (likely the
+  deferred analyzer pipeline) shows atom comparison as a
+  bottleneck, a `rizer-symbols-intern` adapter crate or an
+  opt-in `Atom::intern()` upgrade path can layer hash-cons on
+  top of the same public type. Out of scope for v0.1.
 
 ## Test strategy
 
@@ -189,20 +203,21 @@ in v0.1).
 
 ## Open questions
 
-Both are scheduled for resolution during phase 1 implementation
-and the answer will be noted inline above when each lands:
+Scheduled for resolution during phase 1 implementation; answers
+will be noted inline above when each lands:
 
-1. **Atom interner shape.** Global lock-free interner (one process-
-   wide table, atom IDs as `u32`, `Atom` is a `Copy` newtype) versus
-   scoped per-database interner (each consumer owns a session, no
-   shared global state). Default-leaning: global lock-free with a
-   test-only escape hatch for isolation. Decided during item 3.
-2. **`Pid` trusted vs untrusted.** Phantom-typed distinction
-   between a `Pid` received from a trusted source (live dist
-   connection, signed cookie) and one constructed from parts in
-   user code, versus a single type with construction discipline.
-   Default-leaning: single type; trust is at the source crate
-   that produced it. Decided during the rest-of-phase-1 work.
+1. **`Pid` / `Port` / `Ref` construction discipline.** All three
+   currently expose `pub` fields. Risks: `creation = 0` is OTP-
+   reserved and should not be constructable; `Ref::len` is in
+   `1..=5` but the bound is documented, not enforced; the derived
+   `PartialEq` / `Hash` on `Ref` consider trailing `ids` slots
+   beyond `len`, so two logically-equal references with garbage
+   tails compare unequal. Decisions: hide fields behind
+   constructors with typed errors, or hand-implement `PartialEq`
+   / `Hash` to mask the uninhabited tail. Subsumes the earlier
+   "Pid trusted vs untrusted" framing (a phantom-typed
+   distinction is one option). Decide during the rest-of-phase-1
+   work.
 
 ## Notes on design choices
 
@@ -213,11 +228,15 @@ alternatives are tempting:
   atoms by language forces every cross-language consumer to
   convert at boundaries. The BEAM shares an atom table across
   languages by design; the crate reflects that. Language flavour
-  lives on `ModuleRef`, which names a producer; `Atom` is a
-  runtime identity.
-- **Hash-cons interner, not salsa.** ADR 0003 keeps foundation
-  crates reachable from one-off CLIs and REPLs that have no
-  incremental-analysis pipeline.
+  lives on `ModuleRef`, which names a producer; `Atom` carries
+  only the canonical bytes.
+- **`Arc<str>` backing, no global interner.** A foundation crate
+  should not impose process-global mutable state on its
+  consumers. `Arc<str>` is `Send + Sync + 'static`, cheap to
+  clone, and content-equal across construction paths -- which
+  is what every realistic consumer in phases 1-9 needs. Hash-
+  consing is a future opt-in if a profiled workload (likely the
+  deferred analyzer pipeline) demands sub-nanosecond equality.
 - **Canonical OTP-26 wide forms for `Pid` / `Port` / `Ref`.**
   Once an identity reaches this crate it is in canonical shape;
   consumers never branch on encoding age.

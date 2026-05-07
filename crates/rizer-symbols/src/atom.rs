@@ -1,17 +1,18 @@
-//! Hash-consed Erlang atom.
+//! Erlang atom backed by `Arc<str>`.
 
 use std::fmt;
+use std::str::FromStr;
+use std::sync::Arc;
 
-/// Hash-consed Erlang atom with validated UTF-8 backing.
+/// Erlang atom backed by `Arc<str>`.
 ///
-/// Cheap to clone, hash, and compare. See the crate scope doc for
-/// the construction rules and the performance budget.
+/// Cheap to clone (one atomic increment); equality and hashing
+/// are content-based. See the crate scope doc for construction
+/// rules and the performance budget.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[allow(dead_code)] // field populated when constructors land in item 3.
 pub struct Atom {
-    // Stub representation. Phase 1 item 3 replaces this with the
-    // concrete interned form (u32 hash-cons handle or Arc<str>)
-    // once the interner-shape open question is resolved.
-    _stub: (),
+    inner: Arc<str>,
 }
 
 /// Errors returned when constructing an [`Atom`].
@@ -42,19 +43,11 @@ impl Atom {
     }
 
     /// Construct an [`Atom`] from latin-1 bytes (deprecated
-    /// `ATOM_EXT` / `SMALL_ATOM_EXT`, tags 100 / 115). Infallible:
-    /// every byte in `0..=255` is a valid latin-1 codepoint and
-    /// decodes losslessly into UTF-8.
-    pub fn from_latin1(_bytes: &[u8]) -> Self {
-        todo!("phase 1, item 3")
-    }
-
-    /// Construct an [`Atom`] from a string slice.
+    /// `ATOM_EXT` / `SMALL_ATOM_EXT`, tags 100 / 115).
     ///
-    /// Infallible: a valid `&str` is always valid UTF-8 by the
-    /// type's own invariant.
-    #[allow(clippy::should_implement_trait)]
-    pub fn from_str(_s: &str) -> Self {
+    /// Latin-1 decoding cannot fail (every byte in `0..=255` is a
+    /// valid codepoint), but the OTP 255-character cap can.
+    pub fn from_latin1(_bytes: &[u8]) -> Result<Self, AtomError> {
         todo!("phase 1, item 3")
     }
 
@@ -65,6 +58,14 @@ impl Atom {
 
     /// View the atom as raw UTF-8 bytes.
     pub fn as_bytes(&self) -> &[u8] {
+        todo!("phase 1, item 3")
+    }
+}
+
+impl FromStr for Atom {
+    type Err = AtomError;
+
+    fn from_str(_s: &str) -> Result<Self, Self::Err> {
         todo!("phase 1, item 3")
     }
 }

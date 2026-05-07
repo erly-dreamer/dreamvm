@@ -23,27 +23,27 @@ See `loop.md` for how to update this file.
 
 **Phase 1, item 3: `Atom` type with property tests.**
 
-- Hash-consed `Atom` with UTF-8 backing. Decide and document the
-  interner shape (resolves the open question below). Decode
-  latin1 bytes -> UTF-8 at construction (rejecting invalid
-  sequences with a typed error). Implement `from_utf8`,
-  `from_latin1`, `from_str`, `as_str`, `as_bytes`, `Display`.
+- `Atom` backed by `Arc<str>` (decision recorded in scope doc).
+  Implement `Atom::from_utf8`, `Atom::from_latin1`, `impl FromStr
+  for Atom { type Err = AtomError; }`, `Atom::as_str`,
+  `Atom::as_bytes`, `Display`. All three constructors return
+  `Result<Atom, AtomError>` (length-cap is enforced; UTF-8 is
+  validated by `from_utf8`).
 - Round-trip property tests: UTF-8 round-trips by identity;
   valid latin1 round-trips through decode + encode; length-cap
-  rejection.
+  rejection at the boundary.
 - Real-fixture test: atom table from a real BEAM, fixture bytes
   committed in `crates/rizer-symbols/tests/fixtures/` (any source
   of real BEAM artefacts is acceptable until the `rizer-fixtures`
   regeneration tool lands).
-- Criterion benchmark for `Atom` hash + clone; the result lands
-  inline in the scope doc's performance-budget section.
+- Criterion benchmark for `Atom` hash, clone, and equality; the
+  numbers land inline in the scope doc's performance-budget
+  section.
 - Workspace deps for `proptest` and `criterion` declared in
   `Cargo.toml`; gates stay green.
 
 Definition of done for this item: Atom is fully implemented per
-the scope doc, all five gates green plus the new tests pass, the
-"Atom interner shape" open question is closed with the resolution
-inlined in the scope doc.
+the scope doc, all five gates green plus the new tests pass.
 
 ## Up next
 
@@ -89,10 +89,6 @@ runs.
 
 ## Open questions
 
-- **Atom interner shape.** Global lock-free interner vs scoped
-  per-database? Affects ergonomics, memory, and `Atom`'s `Ord`
-  shape (intern-id order vs lexicographic). Decide during
-  phase 1, item 3.
 - **`Pid` / `Port` / `Ref` construction discipline.** The
   skeleton declares all-`pub` fields, which lets callers create
   values that violate OTP invariants: `creation = 0` is reserved;
