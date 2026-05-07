@@ -97,7 +97,12 @@ source = "0.0"
 description = "float: -1.5"
 source = "-1.5"
 
-# Note: -0.0 and 1.0e-300 are included as they exercise specific float paths.
+# Note: -0.0 and 1.0e-300 exercise specific float paths -- sign-bit
+# preservation and small denormal magnitudes respectively.
+[[input]]
+description = "float: -0.0 (sign-bit preserved)"
+source = "-0.0"
+
 [[input]]
 description = "float: 1.0e-300"
 source = "1.0e-300"

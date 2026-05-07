@@ -68,8 +68,8 @@ covering the OTP-28 tag set we need:
   decode with a typed error (not seen in OTP 24+ output).
 - **Compressed wrapper.** Tag 80, zlib-deflated body. Decoder
   inflates via `flate2` and decodes the inner payload. Encoder
-  does *not* emit the compressed wrapper by default; an explicit
-  `encode_compressed` opt-in exists for callers that want it
+  emits only uncompressed forms in v0.1; a compressed-encode opt-in
+  is in Open questions for the first consumer that asks for it
   (mirroring `term_to_binary(_, [compressed])`).
 
 Two decode entry points:
@@ -218,12 +218,11 @@ higher since it skips atom allocation entirely.
 ## Runtime stance
 
 Sans-io. Pure data + parsers. `Send + Sync + 'static` `Term`
-values. Std-only at the public surface; `flate2` (with
-miniz-pure backend) as a non-default feature gating the
-compressed-term wrapper, OR enabled by default if the compressed-
-form is hot. Decision deferred to the implementing item; default
-lean is enabled-by-default behind a `compressed` feature so a
-no-flate2 build is possible for size-constrained consumers.
+values. Std-only at the public surface plus `flate2` for the
+compressed-term wrapper. `flate2` is a default dependency (no
+feature flag) since real Dbgi blobs land compressed; a future
+`no-flate2` feature for size-constrained consumers can be added
+when one materialises.
 
 ## Open questions
 
@@ -269,11 +268,13 @@ alternatives are tempting:
   typed error forces the caller to either provide a cache-aware
   wrapper (the dist crate) or fail fast.
 
-## Notes on diarizer overlap
+## Notes on shape
 
-`diarizer-beam::term` decodes only and is salsa-coupled. Code
-shape and tag-table layout will look familiar where the wire
-format dictates the structure; the public API and the encoder are
-designed against the OTP reference, not against diarizer's
-choices. Per the project's framing, convergence on a correct
-shape is convergence, not imitation.
+The public API is designed against `erts/doc/guides/erl_ext_dist.md`
+as the canonical reference. Wire-format structures (tag layouts,
+field orders, length encodings) come from the spec; the typed
+`Term` enum and the smart-constructor identity types in
+`rizer-symbols` are this crate's choices. Real BEAM fixtures used
+in tests were borrowed verbatim from the diarizer workspace as a
+convenient source of pre-compiled bytes; the design here was not
+derived from that crate.

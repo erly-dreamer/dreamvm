@@ -236,7 +236,9 @@ impl Encoder<'_> {
             for e in elements {
                 match e {
                     Term::SmallInteger(b) => self.push_u8(*b),
-                    // SAFETY: we checked above; this branch is unreachable
+                    // Unreachable: the `all_small_ints` check above
+                    // guarantees every element is SmallInteger before
+                    // this loop.
                     _ => unreachable!(),
                 }
             }

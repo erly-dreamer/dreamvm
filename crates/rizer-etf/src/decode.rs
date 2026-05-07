@@ -69,6 +69,10 @@ pub fn decode_with_prefix(bytes: &[u8]) -> Result<Term, DecodeError> {
     }
     let mut dec = Decoder::new(&bytes[1..]);
     let term = dec.read_term(DEPTH_CAP)?;
+    let remaining = dec.remaining();
+    if !remaining.is_empty() {
+        return Err(DecodeError::TrailingBytes(remaining.len()));
+    }
     Ok(term)
 }
 
@@ -266,7 +270,7 @@ impl<'a> Decoder<'a> {
                 let len = self.read_u32()? as usize;
                 let bits = self.read_u8()?;
                 if !(1..=8).contains(&bits) {
-                    return Err(DecodeError::UnknownTag(t));
+                    return Err(DecodeError::InvalidBitCount(bits));
                 }
                 let bytes = self.read_bytes_owned(len)?;
                 Ok(Term::BitBinary {

@@ -796,3 +796,53 @@ fn depth_exceeded() {
         .unwrap();
     assert_eq!(result.unwrap_err(), DecodeError::DepthExceeded);
 }
+
+// ---------------------------------------------------------------------------
+// Invalid BIT_BINARY_EXT trailing-bits count (review finding #2)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn bit_binary_invalid_bits_zero() {
+    // tag 77, len=1, bits=0 (invalid; must be 1..=8), data
+    let mut v = vec![77];
+    v.extend_from_slice(&1u32.to_be_bytes());
+    v.push(0);
+    v.push(0xAB);
+    assert_eq!(
+        decode_with_prefix(&with_prefix(v)).unwrap_err(),
+        DecodeError::InvalidBitCount(0),
+    );
+}
+
+#[test]
+fn bit_binary_invalid_bits_nine() {
+    let mut v = vec![77];
+    v.extend_from_slice(&1u32.to_be_bytes());
+    v.push(9);
+    v.push(0xAB);
+    assert_eq!(
+        decode_with_prefix(&with_prefix(v)).unwrap_err(),
+        DecodeError::InvalidBitCount(9),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Trailing bytes after decode_with_prefix (review finding #5)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn decode_with_prefix_rejects_trailing_bytes() {
+    // Two concatenated terms with the version prefix: standalone form
+    // expects exactly one term + EOF.
+    let bytes: Vec<u8> = vec![131, 97, 1, 97, 2];
+    assert_eq!(
+        decode_with_prefix(&bytes).unwrap_err(),
+        DecodeError::TrailingBytes(2),
+    );
+}
+
+#[test]
+fn decode_with_prefix_accepts_no_trailing() {
+    let bytes: Vec<u8> = vec![131, 97, 1];
+    assert_eq!(decode_with_prefix(&bytes).unwrap(), Term::SmallInteger(1));
+}

@@ -41,6 +41,15 @@ pub enum DecodeError {
     /// against malformed inputs that would otherwise overflow the
     /// stack.
     DepthExceeded,
+    /// `BIT_BINARY_EXT` carried a trailing-bits count outside the
+    /// valid range `1..=8`.
+    InvalidBitCount(u8),
+    /// `decode_with_prefix` decoded a term but bytes remained in
+    /// the input. The standalone `term_to_binary/1` form has a
+    /// single term followed by EOF; trailing bytes signal a framing
+    /// mistake or concatenated payload that the caller should
+    /// handle via [`decode_term`] instead.
+    TrailingBytes(usize),
 }
 
 impl fmt::Display for DecodeError {
@@ -60,6 +69,12 @@ impl fmt::Display for DecodeError {
             Self::RefTooManyIds => f.write_str("reference ID-word count exceeds 5"),
             Self::ReservedCreation => f.write_str("identity term carried reserved creation=0"),
             Self::DepthExceeded => f.write_str("term depth exceeded the decoder cap"),
+            Self::InvalidBitCount(b) => {
+                write!(f, "BIT_BINARY_EXT trailing-bits count {b} not in 1..=8")
+            }
+            Self::TrailingBytes(n) => {
+                write!(f, "{n} trailing byte(s) after decoded term")
+            }
         }
     }
 }
