@@ -21,32 +21,30 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Phase 2, item 7: IFF container parser + atom-table pre-decode
-for `rizer-beam-format`.**
+**Phase 2, item 8: structural chunk decoders for
+`rizer-beam-format`.**
 
-- Implement `ParsedBeam::parse(&[u8])`: validate the
-  `FOR1 / size / BEAM` IFF header, walk chunks (4-byte ASCII id,
-  big-endian `u32` size, payload, 0..=3 zero pad to 4-byte
-  alignment), reject malformed input via the typed `BeamError`
-  variants declared in the skeleton.
-- Pre-decode `AtU8` (preferred) or legacy `Atom` chunk into the
-  `atoms: Vec<Atom>` field, going through
-  `rizer_symbols::Atom::from_utf8` / `from_latin1` for
-  construction. `BeamError::AtomTableMissing` if neither chunk
-  is present; `BeamError::AtomTableMalformed` if the bytes do
-  not decode.
-- Mandatory-chunk gate: `BeamError::MandatoryChunkMissing { id }`
-  for any of `Code` / `ExpT` / `ImpT` / `StrT` not present.
-- Decode unit tests in `tests/decode_unit.rs` covering each
-  reject path with hand-constructed canonical bytes.
-- Real-fixture test: parse a committed BEAM (reuse one of
-  `rizer-symbols`'s fixtures), assert the chunk index includes
-  the expected ids and the atom count matches.
+- Implement decoders for the chunks the scope doc commits to
+  beyond the IFF container + atom table:
+  - `ExpT` / `ImpT` / `LocT`: index-table walks producing
+    `Vec<Export>` / `Vec<Import>` / `Vec<Local>`.
+  - `Line`: line-table v0/v1/v2 layout into `LineTable`.
+  - `Attr` / `CInf` / `Docs`: ETF blob via `rizer_etf::decode_term`,
+    returned as a `Term` (no further structural decode).
+  - `Dbgi`: structural dispatch on the `Backend` atom into the
+    `DebugInfo` enum (`Erlang` / `Elixir` / `Other` / `Encrypted`
+    / `Empty`).
+  - `LitT`: detect the OTP-27/OTP-28 compression toggle by the
+    leading `u32` (0 = uncompressed; nonzero = original-size header
+    for zlib-deflated body); inflate via `flate2`; decode
+    `<<NumLits:32, [<<N:32, Term:N/binary>>]>>` into `Vec<Term>`.
+- Tests in `tests/decode_unit.rs` for each decoder's reject paths
+  (truncation, ETF-decode failure, unexpected term shape).
+  Real-fixture tests in `tests/decode_realfixture.rs` for each
+  chunk that's present in the committed fixtures.
 - All five gates green.
-- Structural chunk decoders for `ExpT` / `ImpT` / `LocT` / `Line`
-  / `Attr` / `CInf` / `Dbgi` / `Docs` / `LitT`, the encoder, and
-  the differential oracle land in subsequent items per the scope
-  doc DoD.
+- The encoder + differential oracle (item 9) and v0.1 closeout
+  (item 10) land subsequently per the scope doc DoD.
 
 ## Eventually
 

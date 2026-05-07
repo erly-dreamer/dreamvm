@@ -34,15 +34,33 @@ that carry typed shape:
   with typed errors (truncation, invalid magic, non-ASCII chunk id,
   chunk size exceeding form size, bad form size). Chunk payloads
   are borrowed slices into the input buffer; the parsed value
-  borrows for its lifetime. Trailing bytes after the form size are
-  rejected -- the IFF form length is authoritative.
+  borrows for its lifetime. Trailing bytes after the declared form
+  end are silently ignored, matching `beam_lib`'s behaviour --
+  some toolchains pad past the form length and rejecting them
+  would refuse files that OTP itself accepts.
 - **Atom table.** The `AtU8` chunk (UTF-8 atoms, modern) is
   pre-decoded into a `Vec<Atom>` keyed by 1-based index at parse
   time, since every other chunk that names atoms references them
-  by index. Legacy `Atom` chunk (latin1 atoms) accepted as a
-  fallback and decoded via `Atom::from_latin1`. If neither chunk
-  is present, parsing fails -- atoms are mandatory in any real
-  BEAM. `BeamError::AtomTableMissing` surfaces it.
+  by index. Two on-wire layouts coexist:
+  - **Classic form** (OTP 27 and earlier, or OTP 28+ compiled
+    with `no_long_atoms`): leading 32-bit unsigned count, then
+    `<<Len:8, Name:Len/binary>>` per atom.
+  - **Long-form** (OTP 28+ default): the 32-bit count word is
+    *negative* when interpreted as `i32`; the absolute value is
+    the atom count, and each name length uses BEAM's
+    variable-length tag-u encoding from `decode_arg_val/1` in
+    `lib/stdlib/src/beam_lib.erl`. The encoding lifts the per-
+    atom-name length cap above 255 bytes for atoms that need
+    UTF-8 expansion. Reference:
+    `lib/compiler/src/beam_asm.erl::build_atom_table/2`.
+
+  Legacy `Atom` chunk (latin-1 atoms, classic form only) is
+  accepted as a fallback and decoded via `Atom::from_latin1`.
+  If neither chunk is present, parsing fails -- atoms are
+  mandatory in any real BEAM. `BeamError::AtomTableMissing`
+  surfaces it; payload-shape failures (truncation, invalid
+  UTF-8, atom too long) collapse to
+  `BeamError::AtomTableMalformed` without a source field.
 - **Mandatory chunk gate.** OTP declares `Code`, `ExpT`, `ImpT`,
   and `StrT` mandatory. Their absence is a typed error
   (`BeamError::MandatoryChunkMissing { id }`) so consumers do not

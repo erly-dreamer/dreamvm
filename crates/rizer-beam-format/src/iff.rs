@@ -50,8 +50,91 @@ impl<'a> ParsedBeam<'a> {
     /// Returns a [`ParsedBeam`] with chunks indexed and the atom
     /// table pre-decoded. See the scope doc for the typed errors
     /// that surface for malformed input.
-    pub fn parse(_bytes: &'a [u8]) -> Result<Self, BeamError> {
-        todo!("phase 2 item 7: IFF container parse + atom-table pre-decode")
+    pub fn parse(bytes: &'a [u8]) -> Result<Self, BeamError> {
+        // --- 1. Header validation ------------------------------------------
+        if bytes.len() < 12 {
+            return Err(BeamError::Truncated {
+                offset: 0,
+                needed: 12 - bytes.len(),
+            });
+        }
+        if &bytes[0..4] != b"FOR1" || &bytes[8..12] != b"BEAM" {
+            return Err(BeamError::InvalidMagic);
+        }
+
+        // --- 2. Form size check --------------------------------------------
+        let declared = u32::from_be_bytes(bytes[4..8].try_into().unwrap()) as usize;
+        // IFF convention: declared size covers everything after the FOR1+size
+        // pair (i.e. starting from the BEAM tag), so total form occupies
+        // bytes[0..8+declared].
+        let total_expected = 8usize.checked_add(declared).ok_or(BeamError::BadFormSize {
+            declared,
+            actual: bytes.len(),
+        })?;
+        if total_expected > bytes.len() {
+            return Err(BeamError::BadFormSize {
+                declared,
+                actual: bytes.len(),
+            });
+        }
+        // Trailing bytes past form end are silently ignored.
+        let form_end = total_expected;
+
+        // --- 3. Chunk walk -------------------------------------------------
+        let mut chunks: Vec<RawChunk<'a>> = Vec::new();
+        let mut pos = 12usize;
+
+        while pos < form_end {
+            let remaining = form_end - pos;
+            if remaining < 8 {
+                return Err(BeamError::Truncated {
+                    offset: pos,
+                    needed: 8 - remaining,
+                });
+            }
+
+            // Validate 4-byte ASCII chunk id.
+            let id_bytes = &bytes[pos..pos + 4];
+            for &b in id_bytes {
+                if !(b' '..=b'~').contains(&b) {
+                    return Err(BeamError::NonAsciiChunkId { offset: pos });
+                }
+            }
+            let id: ChunkId = id_bytes.try_into().unwrap();
+
+            let size = u32::from_be_bytes(bytes[pos + 4..pos + 8].try_into().unwrap()) as usize;
+            let data_start = pos + 8;
+
+            // Overflow-safe check that the chunk data fits inside the form.
+            let data_end = data_start
+                .checked_add(size)
+                .filter(|&end| end <= form_end)
+                .ok_or_else(|| BeamError::BadChunkSize {
+                    id: String::from_utf8_lossy(&id).into_owned(),
+                    offset: pos,
+                    size,
+                })?;
+
+            chunks.push(RawChunk {
+                id,
+                data: &bytes[data_start..data_end],
+            });
+
+            // Advance past payload plus 4-byte alignment pad.
+            pos = data_start + ((size + 3) & !3usize);
+        }
+
+        // --- 4. Atom table decode ------------------------------------------
+        let atoms = decode_atom_table(&chunks)?;
+
+        // --- 5. Mandatory-chunk gate ---------------------------------------
+        for required in [b"Code", b"ExpT", b"ImpT", b"StrT"] {
+            if !chunks.iter().any(|c| &c.id == required) {
+                return Err(BeamError::MandatoryChunkMissing { id: *required });
+            }
+        }
+
+        Ok(ParsedBeam { chunks, atoms })
     }
 
     /// All chunks in their on-disk order. Order matters for the
@@ -82,4 +165,136 @@ impl<'a> ParsedBeam<'a> {
     pub fn encode(&self) -> Vec<u8> {
         todo!("phase 2 item 8: IFF re-emit encoder + round-trip property test")
     }
+}
+
+/// Decode the atom table from the chunk index.
+///
+/// Prefers `AtU8` (modern, UTF-8) over the legacy `Atom` (latin-1) chunk.
+/// OTP 28+ emits a long-form `AtU8` where the 32-bit count word is negative
+/// when interpreted as i32 -- the absolute value is the atom count, and each
+/// atom-name length uses BEAM's variable-length arg encoding rather than a
+/// plain u8. See `decode_arg_val/1` in `lib/stdlib/src/beam_lib.erl`.
+fn decode_atom_table(chunks: &[RawChunk<'_>]) -> Result<Vec<Atom>, BeamError> {
+    // AtU8 preferred; Atom is the legacy latin-1 fallback.
+    if let Some(chunk) = chunks.iter().find(|c| &c.id == b"AtU8") {
+        decode_atu8(chunk.data)
+    } else if let Some(chunk) = chunks.iter().find(|c| &c.id == b"Atom") {
+        decode_atom_latin1(chunk.data)
+    } else {
+        Err(BeamError::AtomTableMissing)
+    }
+}
+
+/// Decode a modern `AtU8` chunk payload into a `Vec<Atom>`.
+///
+/// Two on-wire layouts exist:
+/// - **Classic (OTP ≤ 27):** 32-bit unsigned count, then `count` entries each
+///   `<<Len:8, Name:Len/binary>>`.
+/// - **Long-form (OTP 28+):** the 32-bit word is negative when cast to i32;
+///   `|count| = -i32_value`, and each name length uses the BEAM
+///   variable-length arg encoding from `beam_lib:decode_arg_val/1`.
+fn decode_atu8(data: &[u8]) -> Result<Vec<Atom>, BeamError> {
+    if data.len() < 4 {
+        return Err(BeamError::AtomTableMalformed);
+    }
+    let raw = u32::from_be_bytes(data[0..4].try_into().unwrap());
+    let signed = raw as i32;
+
+    if signed < 0 {
+        // Long-form: OTP 28+ variable-length name lengths.
+        let count = (-signed) as usize;
+        decode_atu8_entries(data, 4, count, true)
+    } else {
+        let count = raw as usize;
+        decode_atu8_entries(data, 4, count, false)
+    }
+}
+
+/// Walk `count` atom entries from `data` starting at `pos`.
+///
+/// `long_form` controls whether name lengths use the BEAM variable-length
+/// arg encoding (`true`) or a plain `u8` (`false`).
+fn decode_atu8_entries(
+    data: &[u8],
+    mut pos: usize,
+    count: usize,
+    long_form: bool,
+) -> Result<Vec<Atom>, BeamError> {
+    let mut atoms = Vec::with_capacity(count);
+    for _ in 0..count {
+        let (name_len, next_pos) = if long_form {
+            decode_beam_arg_val(data, pos).ok_or(BeamError::AtomTableMalformed)?
+        } else {
+            if pos >= data.len() {
+                return Err(BeamError::AtomTableMalformed);
+            }
+            (data[pos] as usize, pos + 1)
+        };
+        pos = next_pos;
+
+        let end = pos
+            .checked_add(name_len)
+            .ok_or(BeamError::AtomTableMalformed)?;
+        if end > data.len() {
+            return Err(BeamError::AtomTableMalformed);
+        }
+        let name_bytes = &data[pos..end];
+        pos = end;
+
+        let atom = Atom::from_utf8(name_bytes).map_err(|_| BeamError::AtomTableMalformed)?;
+        atoms.push(atom);
+    }
+    Ok(atoms)
+}
+
+/// Decode the BEAM variable-length atom-name length encoding used in OTP 28+
+/// long-form `AtU8` chunks. Returns `(length, next_pos)` or `None` on
+/// truncation or an unsupported tag byte.
+///
+/// Encoding (from `decode_arg_val/1` in `lib/stdlib/src/beam_lib.erl`):
+/// - Byte `b` with `b & 0x08 == 0`: 1-byte form, `length = (b >> 4) & 0x0F`.
+/// - Byte `b` with `b & 0x10 == 0`: 2-byte form,
+///   `length = ((b >> 5) << 8) | next_byte`.
+fn decode_beam_arg_val(data: &[u8], pos: usize) -> Option<(usize, usize)> {
+    let b = *data.get(pos)?;
+    if b & 0x08 == 0 {
+        Some(((b >> 4) as usize & 0x0F, pos + 1))
+    } else if b & 0x10 == 0 {
+        let next = *data.get(pos + 1)? as usize;
+        let len = (((b >> 5) as usize) << 8) | next;
+        Some((len, pos + 2))
+    } else {
+        // Unsupported form; treat as malformed.
+        None
+    }
+}
+
+/// Decode a legacy `Atom` chunk (latin-1 names) into a `Vec<Atom>`.
+///
+/// Layout is identical to classic `AtU8` but names are latin-1 encoded.
+/// OTP 28+ does not emit `Atom` chunks; long-form is not expected here.
+fn decode_atom_latin1(data: &[u8]) -> Result<Vec<Atom>, BeamError> {
+    if data.len() < 4 {
+        return Err(BeamError::AtomTableMalformed);
+    }
+    let count = u32::from_be_bytes(data[0..4].try_into().unwrap()) as usize;
+    let mut pos = 4usize;
+    let mut atoms = Vec::with_capacity(count);
+    for _ in 0..count {
+        if pos >= data.len() {
+            return Err(BeamError::AtomTableMalformed);
+        }
+        let name_len = data[pos] as usize;
+        pos += 1;
+        let end = pos
+            .checked_add(name_len)
+            .ok_or(BeamError::AtomTableMalformed)?;
+        if end > data.len() {
+            return Err(BeamError::AtomTableMalformed);
+        }
+        let atom = Atom::from_latin1(&data[pos..end]).map_err(|_| BeamError::AtomTableMalformed)?;
+        atoms.push(atom);
+        pos = end;
+    }
+    Ok(atoms)
 }
