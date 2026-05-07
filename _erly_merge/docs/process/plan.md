@@ -28,8 +28,9 @@ See `loop.md` for how to update this file.
   maps (1), pid/port/ref (with legacy-tag widening), exports,
   new-funs, compressed wrapper.
 - `decode_with_prefix` and `decode_term` entry points.
-- Round-trip property tests at the variant level (compose later
-  in item 4 once encode lands).
+- Per-variant decoder unit tests with hand-constructed canonical
+  byte vectors (round-trip property tests land in item 4 once
+  encode is in place).
 - Real-fixture test: a Dbgi blob extracted from a committed BEAM,
   decoded and structure-checked.
 - `flate2` dep added (default-on per scope doc's open-question
