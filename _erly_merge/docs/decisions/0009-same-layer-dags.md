@@ -11,42 +11,51 @@ layer N may only depend on workspace crates at layers strictly
 less than N," and a later consequence bullet added "a crate cannot
 depend sideways on a sibling at the same layer."
 
-Two things became visible while authoring the `rizer-beam-format`
-scope doc and skeleton:
+The architecture doc and ADR 0001 were internally inconsistent:
+the doc's diagram placed `rizer-etf` and `rizer-beam-format`
+together at layer 2 ("format readers") with a one-way
+"`rizer-beam-format` depends on `rizer-etf`" edge, while the
+doc's Sibling rules prose and ADR 0001's decision text both
+prohibited that. Under the strict rule the diagram is a
+violation; under a relaxed rule (no upward deps; same-layer
+DAGs allowed) the diagram is the natural shape ("format
+readers form a DAG; some compose others"). The contradiction
+became visible the first time two same-layer crates tried to
+land together: the second sibling's `cargo metadata` dep on
+the first failed `check-layers`.
 
-1. **The architecture doc (`docs/design/01-architecture.md`) was
-   written with a different rule in mind.** It placed `rizer-etf`
-   and `rizer-beam-format` together at layer 2 -- "format
-   readers" -- and explicitly noted (in the Sibling rules
-   section) that "`rizer-beam-format` depends on `rizer-etf`, not
-   the reverse." Under ADR 0001's strict rule that layout is a
-   sibling-dep violation. Under a relaxed rule (no upward deps;
-   same-layer DAGs allowed) it is exactly the natural shape
-   ("format readers form a DAG; some compose others").
-2. **The strict rule's stated benefit does not apply here.** The
-   ADR 0001 commentary defends the rule by saying the
+Two arguments for relaxing the rule rather than cascading the
+diagram into deeper tiers:
+
+1. **The strict rule's stated benefit does not apply to the
+   case at hand.** ADR 0001 defends the rule by saying the
    inconvenience "is the signal to push the shared dependency
-   down a layer." That defense applies to *shared types* between
-   sibling crates -- when two crates need to talk about the same
-   value, the value lives at a lower layer. It does not apply to
-   *services consumed* between sibling crates: `rizer-beam-format`
-   does not share types with `rizer-etf`, it consumes ETF as a
-   service. The strict rule has no architectural benefit in the
-   service-consumption case; it only forces cascade-renumbers
-   wherever a "uses" relationship exists between same-tier
-   crates.
-3. **Cargo already prevents cycles.** The actual safety property
+   down a layer." That defense applies to *shared types*
+   between sibling crates -- when two crates need to talk
+   about the same value, the value lives at a lower layer. It
+   does not apply to *services consumed* between siblings:
+   `rizer-beam-format` does not share types with `rizer-etf`,
+   it consumes ETF as a service. The strict rule has no
+   architectural benefit in the service-consumption case; it
+   only forces cascade-renumbers wherever a "uses" relationship
+   exists between same-tier crates.
+2. **Cargo already prevents cycles.** The actual safety property
    the layer rule guarantees is "no upward deps" -- which by
    itself is enough to rule out cycles when combined with cargo's
-   own DAG check. The strict rule additionally rules out
-   *acyclic* same-layer deps, which is overshoot.
+   own resolver-level DAG requirement. The strict rule
+   additionally rules out *acyclic* same-layer deps, which is
+   overshoot.
 
-The strict rule had not yet bitten because no two same-layer
-crates had landed together. The first attempt (rizer-beam-format
-landing alongside rizer-etf at layer 2) made the contradiction
-visible. The choices were: cascade-renumber the architecture doc
-(and every future "uses" relationship between same-tier crates),
-or relax the rule to match the doc's original intent.
+The choice between cascade-renumbering the architecture doc
+(and every future "uses" relationship between same-tier crates)
+and relaxing the rule was made on architectural grounds, not on
+appeal to precedent: diarizer's `check-layers` enforces the
+strict rule and its layer-2 crates do not depend on each other,
+so the diarizer precedent is consistent with the strict rule
+rather than the relaxed one. The decision here departs from
+diarizer because the rizer toolbox has explicit
+service-consumption relationships between format-reader siblings
+that diarizer's layer-2 crates happen not to have.
 
 ## Decision
 

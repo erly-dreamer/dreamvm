@@ -4,8 +4,9 @@
 //!
 //! Subcommands:
 //!   preflight                Run every CI gate locally; fail fast on the first.
-//!   check-layers             Verify no crate depends on a same-layer or higher-layer
-//!                            workspace crate. The layer map below is authoritative.
+//!   check-layers             Verify no crate depends upward on a higher-layer
+//!                            workspace crate. Same-layer DAGs are allowed per
+//!                            ADR 0009. The layer map below is authoritative.
 //!   gen-atom-oracle          Regenerate the rizer-symbols atom oracle by driving
 //!                            `oracles/atom/probe.erl` against the curated input set
 //!                            in `oracles/atom/inputs.toml`. Requires OTP on PATH

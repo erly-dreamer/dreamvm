@@ -120,14 +120,20 @@ cluster path to ground its analysis in what's actually running.
 
 ## Sibling rules
 
-Within a layer, sibling crates do not depend on each other.
+Within a layer, sibling crates may depend on each other in an
+acyclic DAG, but only in one direction: a sibling consuming
+another sibling as a service. Per ADR 0009 the layer-rule tool
+enforces "no upward deps" and trusts cargo to refuse cycles.
 `rizer-etf` does not depend on `rizer-beam-format` even though
 beam chunks contain ETF blobs; the dependency direction is
 that `rizer-beam-format` depends on `rizer-etf`, not the
 reverse.
 
-When two siblings need to share a type, the type moves down a
-layer, not sideways.
+When two siblings need to share a *type*, the type moves down a
+layer, not sideways. Same-layer dependency for *consumed
+services* is fine; same-layer dependency for *shared types* is
+the signal that the type belongs on a lower layer. The
+distinction is a code-review prompt, not a tooling rule.
 
 ## Adapter crate pattern
 
