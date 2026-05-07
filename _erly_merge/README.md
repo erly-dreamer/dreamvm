@@ -10,9 +10,9 @@ cluster observability, and analysis primitives. Each crate is meant
 to stand on its own, compose cleanly with the others, and be ready
 to reach for in production-like scenarios.
 
-See `CLAUDE.md` for the agent bootstrap, `docs/README.md` for
-navigation, and `docs/design/00-overview.md` for the planned tier
-map.
+See `docs/README.md` for navigation,
+`docs/stewardship/README.md` for goals and non-goals, and
+`docs/design/00-overview.md` for the planned tier map.
 
 ## Status
 
