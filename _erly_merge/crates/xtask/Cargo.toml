@@ -14,3 +14,7 @@ cargo_metadata = { workspace = true }
 # discipline.
 toml = "0.9"
 serde = { version = "1", features = ["derive"] }
+# `tempfile` stages cookie-oracle inputs into a temp dir with declared
+# Unix modes before the probe runs against them. Build-time only;
+# never reaches runtime crates.
+tempfile = "3"

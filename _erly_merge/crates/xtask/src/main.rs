@@ -25,6 +25,12 @@
 //!                              curated BEAM fixtures in
 //!                              `oracles/beam-format/inputs.toml`. Requires OTP on
 //!                              PATH (pinned via `mise.toml`). See ADR 0008.
+//!   gen-cookie-oracle          Regenerate the rizer-cookie validation oracle by
+//!                              driving `oracles/cookie/probe.erl` (verbatim copy of
+//!                              OTP auth.erl's check_cookie / check_attributes
+//!                              functions) against curated content+mode inputs in
+//!                              `oracles/cookie/inputs.toml`. Requires OTP on PATH
+//!                              (pinned via `mise.toml`). See ADR 0008.
 
 #![forbid(unsafe_code)]
 
@@ -45,6 +51,7 @@ fn main() {
         Some("gen-elixir-module-oracle") => exit_on_err(oracle::gen_elixir_module_oracle()),
         Some("gen-etf-oracle") => exit_on_err(oracle::gen_etf_oracle()),
         Some("gen-beam-format-oracle") => exit_on_err(oracle::gen_beam_format_oracle()),
+        Some("gen-cookie-oracle") => exit_on_err(oracle::gen_cookie_oracle()),
         Some(unknown) => {
             eprintln!("unknown subcommand: {unknown}");
             usage();
@@ -67,7 +74,7 @@ fn exit_on_err(result: Result<(), String>) {
 fn usage() {
     eprintln!("usage: cargo xtask <subcommand>");
     eprintln!(
-        "available: preflight, check-layers, gen-atom-oracle, gen-elixir-module-oracle, gen-etf-oracle, gen-beam-format-oracle"
+        "available: preflight, check-layers, gen-atom-oracle, gen-elixir-module-oracle, gen-etf-oracle, gen-beam-format-oracle, gen-cookie-oracle"
     );
 }
 

@@ -17,3 +17,7 @@ rizer-symbols = { path = "../rizer-symbols" }
 
 [dev-dependencies]
 tempfile = "3"
+# serde + toml for parsing the committed cookie_oracle.toml in
+# tests/cookie_oracle.rs (ADR 0008 differential test).
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
