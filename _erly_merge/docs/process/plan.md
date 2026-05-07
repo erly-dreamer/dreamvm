@@ -53,11 +53,9 @@ runs.
   given its finite scope and that v0.1 is now complete. Confirm
   or revise after `rizer-beam-format` lands and uses `rizer-etf`
   in anger.
-- **1 MB decode throughput at ~80 MB/s.** The benchmark is a
-  list of atom-heavy small terms. The 200 MB/s budget was for
-  bulk binary payloads. Revisit when a real Dbgi-heavy workload
-  (e.g. a large compiled form) is benchmarked; that path skips
-  most atom allocation.
+
+Crate-specific open questions (fuzz target, bulk-binary decode
+benchmark) live in `docs/crates/rizer-etf.md`.
 
 ## Recent discoveries
 

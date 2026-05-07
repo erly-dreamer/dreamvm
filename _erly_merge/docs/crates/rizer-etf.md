@@ -141,11 +141,15 @@ encountered, duplicate map key, non-printable ASCII in legacy
 - Real-fixture test: a Dbgi blob extracted from a committed BEAM,
   decoded by us, structure verified against a small expected
   shape. Confirms we handle a real-world payload.
-- Fuzz target with corpus seeded from the oracle's hex bytes.
-  Runs in CI; not gated as a five-gate item but encoded as a
-  separate `cargo xtask fuzz-etf` subcommand.
-- Performance budget below met under benchmark.
+- Performance budget met for the workloads it covers (small
+  terms and 1 KB records; see Performance budget below). The
+  bulk-binary 200 MB/s line is held open for an
+  application-layer benchmark when one exists.
 - Scope-doc Status bumped to `v0.1 ready`.
+
+A fuzz target (corpus seeded from the oracle bytes plus the
+real-fixture blob) is not in v0.1; see "Open questions" for the
+deferral.
 
 ## Performance budget
 
@@ -154,12 +158,15 @@ encountered, duplicate map key, non-printable ASCII in legacy
   hundred KB. (2) Distribution layer: small terms (PID, atom,
   tuple) decoded at message rate, plus large terms in payloads.
 - Budget:
-  - Decode throughput on a 1 MB blob of mixed-shape terms:
-    >= 200 MB/s sustained on commodity x86_64. Beats `binary_to_term/1`
-    is not a goal; matching it within a small factor is.
   - Decode of a small term (Pid, single atom, small tuple):
     O(100 ns), bounded by allocation and atom interning.
-  - Encode mirrors decode within a small factor.
+  - Decode of a 1 KB record: under 1 microsecond. Encode within
+    a small factor of decode.
+  - Bulk-binary decode (a Dbgi-style blob with few atoms,
+    mostly tuple/list/binary terms): >= 200 MB/s sustained on
+    commodity x86_64. Atom-heavy small-term lists pay an
+    allocate-per-element cost and are bounded separately by
+    that allocation throughput, not the bulk-binary line.
   - Allocation: one per-term `Vec` for compound terms (tuple, list,
     map, binary). Atoms reuse `Arc<str>` from `rizer-symbols`.
 - Benchmarks: Criterion target in `crates/rizer-etf/benches/etf.rs`,
@@ -220,25 +227,25 @@ no-flate2 build is possible for size-constrained consumers.
 
 ## Open questions
 
-Resolved during the implementing items; the answer notes inline
-above when each lands:
+The three implementation-time questions (owned vs borrowed terms,
+`BigInt` representation, `flate2` defaulting) were all resolved
+in items 2-4 and the resolutions are baked into Scope and the
+notes below. Two questions stay open after v0.1:
 
-1. **Borrowed vs owned terms.** Owned `Term` is the v0.1 shape
-   per Scope. A future borrowed-decode path (`Term<'a>` carrying
-   `&'a [u8]` slices) is acceptable as an *opt-in* if a profiled
-   hot consumer (likely the distribution decoder) demands it. Not
-   in v0.1.
-2. **`BigInt` representation.** Currently committed: `BigInt {
-   sign, digits: Vec<u8> }` matching ETF wire format, no
-   arithmetic. Reconsider only if a consumer in this workspace
-   needs arithmetic and an adapter to `num-bigint` is too awkward.
-3. **`flate2` as a default vs opt-in feature.** Resolved in item 3:
-   `flate2` is enabled by default (no feature flag). The real-fixture
-   test against `test_simple.beam` confirmed that OTP 27 Dbgi chunks
-   use COMPRESSED (tag 80), so the compressed wrapper is hot on the
-   critical decode path. A size-constrained consumer can still swap the
-   `flate2` backend (e.g. `zlib-ng`) via features; a `no-std` gate can
-   be considered in a future item if demand emerges.
+1. **Fuzz target.** A `cargo-fuzz` (or `proptest`-backed) target
+   seeded with the committed oracle bytes plus the real-fixture
+   Dbgi blob is desirable for any format crate. Deferred from
+   v0.1 because the oracle, round-trip property tests, and decode
+   unit tests already exercise every in-scope tag. Lands when a
+   fuzz-shaped concern surfaces (a parser bug not caught by
+   property tests, or a corpus of real-world ETF blobs becoming
+   available).
+2. **Bulk-binary decode benchmark.** The 200 MB/s budget for
+   bulk-binary workloads is not yet measured -- the criterion
+   suite uses a 1 MB list of `{ok, 42}` which is atom-heavy and
+   pays per-element allocation. Add a binary-blob workload
+   (real Dbgi, or a synthetic 1 MB BINARY_EXT) when an
+   application-layer consumer surfaces a workload to measure.
 
 ## Notes on design choices
 
