@@ -1,6 +1,6 @@
 # rizer-erl-ast
 
-Status: in progress
+Status: v0.1 ready
 Layer: 2 (see xtask layer map; depends on `rizer-symbols`, `rizer-etf`)
 
 ## What this crate is
