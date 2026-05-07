@@ -234,7 +234,10 @@ fn parse_chunk_size_overruns_form() {
 
     let err = ParsedBeam::parse(&beam).unwrap_err();
     assert!(
-        matches!(err, BeamError::BadChunkSize { .. }),
+        matches!(
+            err,
+            BeamError::BadChunkSize { ref id, offset: 12, .. } if id == "AtU8"
+        ),
         "unexpected error: {err}"
     );
 }
@@ -278,6 +281,85 @@ fn parse_atom_table_malformed() {
             BeamError::AtomTableMalformed
         ),
         "expected AtomTableMalformed"
+    );
+}
+
+#[test]
+fn parse_atu8_long_form_truncated() {
+    // Long-form AtU8: count word = -1 (one atom). Length tag for length 3
+    // is `(3 << 4) | 0x00 = 0x30`, then we provide only 1 of the 3
+    // expected name bytes -- expect AtomTableMalformed.
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&(-1i32).to_be_bytes()); // signed -> long form
+    payload.push(0x30); // 1-byte tag-u: length = 3
+    payload.push(b'a'); // only 1 of 3 name bytes
+
+    let beam = build_beam(&[
+        (b"AtU8", &payload),
+        (b"Code", &[]),
+        (b"ExpT", &[]),
+        (b"ImpT", &[]),
+        (b"StrT", &[]),
+    ]);
+    assert!(
+        matches!(
+            ParsedBeam::parse(&beam).unwrap_err(),
+            BeamError::AtomTableMalformed
+        ),
+        "expected AtomTableMalformed for truncated long-form atom"
+    );
+}
+
+#[test]
+fn parse_atu8_long_form_unsupported_tag() {
+    // Long-form AtU8: count word = -1, tag byte 0x18 has both bit 3 and
+    // bit 4 set -- not a 1-byte form (bit 3 set) and not a 2-byte form
+    // (bit 4 set). decode_beam_arg_val returns None on this; the parser
+    // surfaces it as AtomTableMalformed.
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&(-1i32).to_be_bytes());
+    payload.push(0x18); // unsupported tag form
+    payload.push(b'a');
+
+    let beam = build_beam(&[
+        (b"AtU8", &payload),
+        (b"Code", &[]),
+        (b"ExpT", &[]),
+        (b"ImpT", &[]),
+        (b"StrT", &[]),
+    ]);
+    assert!(
+        matches!(
+            ParsedBeam::parse(&beam).unwrap_err(),
+            BeamError::AtomTableMalformed
+        ),
+        "expected AtomTableMalformed for unsupported tag-u form"
+    );
+}
+
+#[test]
+fn parse_atu8_long_form_i32_min_count() {
+    // Long-form AtU8: count word = i32::MIN (raw 0x80000000). Naive
+    // negation would overflow; the parser uses unsigned_abs and caps
+    // pre-allocation, so this surfaces cleanly as AtomTableMalformed
+    // (the payload doesn't have ~2 billion atoms after the count word).
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&i32::MIN.to_be_bytes());
+    // No actual atom data follows -- the per-entry walk truncates.
+
+    let beam = build_beam(&[
+        (b"AtU8", &payload),
+        (b"Code", &[]),
+        (b"ExpT", &[]),
+        (b"ImpT", &[]),
+        (b"StrT", &[]),
+    ]);
+    assert!(
+        matches!(
+            ParsedBeam::parse(&beam).unwrap_err(),
+            BeamError::AtomTableMalformed
+        ),
+        "expected AtomTableMalformed for i32::MIN count word"
     );
 }
 
@@ -342,6 +424,40 @@ fn parse_mandatory_chunk_missing_expt() {
     let err = ParsedBeam::parse(&beam).unwrap_err();
     assert!(
         matches!(err, BeamError::MandatoryChunkMissing { id } if &id == b"ExpT"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn parse_mandatory_chunk_missing_impt() {
+    let atu8 = build_atu8(&["mymod"]);
+    // Code, ExpT present; ImpT absent.
+    let beam = build_beam(&[
+        (b"AtU8", &atu8),
+        (b"Code", &[]),
+        (b"ExpT", &[]),
+        (b"StrT", &[]),
+    ]);
+    let err = ParsedBeam::parse(&beam).unwrap_err();
+    assert!(
+        matches!(err, BeamError::MandatoryChunkMissing { id } if &id == b"ImpT"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn parse_mandatory_chunk_missing_strt() {
+    let atu8 = build_atu8(&["mymod"]);
+    // Code, ExpT, ImpT present; StrT absent.
+    let beam = build_beam(&[
+        (b"AtU8", &atu8),
+        (b"Code", &[]),
+        (b"ExpT", &[]),
+        (b"ImpT", &[]),
+    ]);
+    let err = ParsedBeam::parse(&beam).unwrap_err();
+    assert!(
+        matches!(err, BeamError::MandatoryChunkMissing { id } if &id == b"StrT"),
         "unexpected error: {err}"
     );
 }

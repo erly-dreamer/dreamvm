@@ -120,8 +120,11 @@ impl<'a> ParsedBeam<'a> {
                 data: &bytes[data_start..data_end],
             });
 
-            // Advance past payload plus 4-byte alignment pad.
-            pos = data_start + ((size + 3) & !3usize);
+            // Advance past payload plus 4-byte alignment pad. Computing
+            // `pad` from `data_end`'s already-validated slot avoids
+            // naked arithmetic on the user-supplied `size`.
+            let pad = (4 - (size % 4)) % 4;
+            pos = data_end + pad;
         }
 
         // --- 4. Atom table decode ------------------------------------------
@@ -202,7 +205,9 @@ fn decode_atu8(data: &[u8]) -> Result<Vec<Atom>, BeamError> {
 
     if signed < 0 {
         // Long-form: OTP 28+ variable-length name lengths.
-        let count = (-signed) as usize;
+        // `unsigned_abs` is safe at the i32::MIN boundary where naive
+        // negation would overflow.
+        let count = signed.unsigned_abs() as usize;
         decode_atu8_entries(data, 4, count, true)
     } else {
         let count = raw as usize;
@@ -220,7 +225,11 @@ fn decode_atu8_entries(
     count: usize,
     long_form: bool,
 ) -> Result<Vec<Atom>, BeamError> {
-    let mut atoms = Vec::with_capacity(count);
+    // Cap pre-allocation by the input buffer length: each atom takes at
+    // least one byte of length prefix, so an honest `count` cannot exceed
+    // `data.len()`. This bounds an attacker-supplied count at a sane
+    // size without giving up the fast path for benign inputs.
+    let mut atoms = Vec::with_capacity(count.min(data.len()));
     for _ in 0..count {
         let (name_len, next_pos) = if long_form {
             decode_beam_arg_val(data, pos).ok_or(BeamError::AtomTableMalformed)?
