@@ -500,22 +500,22 @@ application surfaces.
 | ------------------------------ | ---- | ----- | ------ |
 | `rizer-symbols`                | 1    | 1     | v0.1 ready  |
 | `rizer-etf`                    | 2    | 2     | v0.1 ready  |
-| `rizer-beam-format`            | 3    | 2     | not started |
-| `rizer-erl-ast`                | 3    | 2     | not started |
+| `rizer-beam-format`            | 2    | 2     | not started |
+| `rizer-erl-ast`                | 2    | 2     | not started |
 | `rizer-cookie`                 | 2    | 2     | not started |
 | `rizer-epmd`                   | 3    | 3     | not started |
 | `rizer-erldist`                | 4    | 3     | not started |
-| `rizer-rpc`                    | 5    | 3     | not started |
+| `rizer-rpc`                    | 4    | 3     | not started |
 | `rizer-epmd-blocking`          | 4    | 4     | not started |
 | `rizer-erldist-blocking`       | 5    | 4     | not started |
 | `rizer-cluster`                | 6    | 5     | not started |
 | `rizer-explorer`               | 9    | 5     | not started |
-| `rizer-spec`                   | 4    | 6     | not started |
-| `rizer-beam-diff`              | 4    | 6     | not started |
-| `rizer-spec-diff`              | 5    | 6     | not started |
-| `rizer-appup`                  | 4    | 6     | not started |
-| `rizer-relup`                  | 5    | 6     | not started |
-| `rizer-release`                | 4    | 6     | not started |
+| `rizer-spec`                   | 3    | 6     | not started |
+| `rizer-beam-diff`              | 3    | 6     | not started |
+| `rizer-spec-diff`              | 4    | 6     | not started |
+| `rizer-appup`                  | 3    | 6     | not started |
+| `rizer-relup`                  | 3    | 6     | not started |
+| `rizer-release`                | 3    | 6     | not started |
 | `rizer-code-server-model`      | 5    | 7     | not started |
 | `rizer-hcr-safety`             | 7    | 7     | not started |
 | `rizer-source`                 | 2    | 8     | anticipated |

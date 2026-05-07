@@ -6,13 +6,12 @@ license.workspace = true
 publish.workspace = true
 description = "BEAM IFF container reader and writer for the rizer toolbox."
 
-# Layer 3: format readers that consume ETF
-# (see crates/xtask/src/main.rs::layer_map). ADR 0001's strict
-# sibling rule places this above `rizer-etf` (layer 2) since BEAM
-# chunks contain ETF blobs and the dep is one-way. Sans-io per
-# ADR 0002 (in spirit, although this is not a protocol crate).
-# No salsa per ADR 0003. Identity types come from `rizer-symbols`
-# per ADR 0004. Surface declared in
+# Layer 2: format readers (see crates/xtask/src/main.rs::layer_map).
+# Same-layer DAG with `rizer-etf` (also layer 2) per ADR 0009;
+# BEAM chunks contain ETF blobs and the dep is one-way. Sans-io
+# per ADR 0002 (in spirit, although this is not a protocol
+# crate). No salsa per ADR 0003. Identity types come from
+# `rizer-symbols` per ADR 0004. Surface declared in
 # `docs/crates/rizer-beam-format.md`.
 
 [dependencies]

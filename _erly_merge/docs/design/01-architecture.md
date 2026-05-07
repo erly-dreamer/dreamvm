@@ -14,15 +14,15 @@ rizer-symbols                                       <- layer 1: identity foundat
 rizer-etf      rizer-cookie                         <- layer 2: smallest format /
    |               |                                            auth readers
    v               |
-rizer-beam-format  |   rizer-erl-ast                <- layer 3: format readers
-       |           |       |                                    that consume ETF
-       |           |       v
-       |           |   rizer-spec                   <- layer 4: spec/type parser
+rizer-beam-format  |   rizer-erl-ast                <- layer 2: format readers
+       |           |       |                                    (same-layer DAG;
+       |           |       v                                     ADR 0009)
+       |           |   rizer-spec                   <- layer 3: spec/type parser
        |           |       |
        v           v       v
-rizer-beam-diff   rizer-epmd   rizer-appup          <- layer 4: small diffs /
-                                rizer-relup           layer 3: EPMD client
-                                rizer-release
+rizer-beam-diff   rizer-epmd   rizer-appup          <- layer 3: small diffs /
+                                rizer-relup                     EPMD / release
+                                rizer-release                   resource readers
                           |
                           v
                   rizer-erldist  rizer-rpc          <- layer 4: distribution

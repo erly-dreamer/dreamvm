@@ -27,6 +27,9 @@ one that links the old.
   testing via committed oracle files; xtask-driven oracle generation;
   oracle-backed tests as the day-to-day discipline for format and
   protocol crates.
+- [0009](0009-same-layer-dags.md) -- Amends ADR 0001's sibling
+  rule: same-layer DAGs are allowed; only upward deps are
+  forbidden. Cargo already prevents cycles.
 
 ## Format
 

@@ -121,14 +121,14 @@ fn cmd_preflight() -> Result<(), String> {
 ///
 /// Layer convention (planned; see docs/design/01-architecture.md):
 ///   Layer 1: identity foundation (`rizer-symbols`).
-///   Layer 2: smallest format / auth readers (`rizer-etf`,
-///            `rizer-cookie`, `rizer-source`).
-///   Layer 3: format readers that consume ETF (`rizer-beam-format`,
-///            `rizer-erl-ast`); EPMD client; project introspection.
-///   Layer 4: distribution state machine, beam diff, spec parser,
-///            release/appup readers.
-///   Layer 5+: analysis (types, callgraph, dataflow, ...) and
-///            higher-tier composition.
+///   Layer 2: format readers (`rizer-etf`, `rizer-beam-format`,
+///            `rizer-erl-ast`, `rizer-cookie`, `rizer-source`)
+///            and their salsa/runtime adapters. Same-layer DAGs
+///            are allowed per ADR 0009.
+///   Layer 3: project introspection, EPMD client.
+///   Layer 4: distribution state machine, RPC, runtime adapters,
+///            code-model crates (`rizer-core-erlang`).
+///   Layer 5+: analysis (types, callgraph, dataflow, ...).
 ///   Layer 9: applications (HCR safety, observer, ...).
 ///
 /// Layer numbers are conventional but stable; renumbering
@@ -138,10 +138,10 @@ fn layer_map() -> HashMap<&'static str, u32> {
     let entries: &[(&str, u32)] = &[
         // Layer 1: identity foundation.
         ("rizer-symbols", 1),
-        // Layer 2: smallest format / auth readers.
+        // Layer 2: format readers (same-layer DAGs allowed per
+        // ADR 0009; rizer-beam-format consumes rizer-etf).
         ("rizer-etf", 2),
-        // Layer 3: format readers that consume ETF.
-        ("rizer-beam-format", 3),
+        ("rizer-beam-format", 2),
     ];
     entries.iter().copied().collect()
 }
@@ -194,9 +194,9 @@ fn cmd_check_layers() -> Result<(), String> {
                 ));
                 continue;
             };
-            if dep_layer >= pkg_layer {
+            if dep_layer > pkg_layer {
                 errors.push(format!(
-                    "layer violation: `{name}` (layer {pkg_layer}) \
+                    "upward layer violation: `{name}` (layer {pkg_layer}) \
                      depends on `{dep_name}` (layer {dep_layer})"
                 ));
             }
