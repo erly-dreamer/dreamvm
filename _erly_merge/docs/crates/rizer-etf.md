@@ -1,0 +1,248 @@
+# rizer-etf
+
+Status: not started
+Layer: 2 (see xtask layer map; depends on `rizer-symbols`)
+
+## What this crate is
+
+The Erlang external term format encoder and decoder. Reads bytes
+into a typed `Term`; writes a typed `Term` to bytes that
+`erlang:binary_to_term/1` accepts. Reference: `~/github/erlang/otp/
+erts/doc/guides/erl_ext_dist.md`.
+
+This crate is the format leg of the BEAM toolbox: every BEAM chunk
+that carries a term payload (Dbgi, Attr, Docs), every distribution
+message, and every `erlang:term_to_binary/1` capture passes through
+it. Per ADR 0001 it sits at layer 2 and depends only on
+`rizer-symbols` plus `flate2` for compressed-term decoding.
+
+## Scope
+
+A `Term` enum and the `decode` / `encode` operations across it,
+covering the OTP-28 tag set we need:
+
+- **Integers.** `SMALL_INTEGER_EXT` (97), `INTEGER_EXT` (98),
+  `SMALL_BIG_EXT` (110), `LARGE_BIG_EXT` (111). Bigs use a
+  `BigInt { sign, digits: Vec<u8> }` with little-endian digits in
+  base 256, matching the wire format. No arithmetic in this crate;
+  consumers that need it convert at the boundary.
+- **Floats.** `NEW_FLOAT_EXT` (70). Legacy `FLOAT_EXT` (99,
+  ASCII-string-encoded float) accepted on decode and widened to
+  `f64`; never emitted by our encoder.
+- **Atoms.** `ATOM_UTF8_EXT` (118), `SMALL_ATOM_UTF8_EXT` (119)
+  decoded via `Atom::from_utf8`. Legacy `ATOM_EXT` (100) and
+  `SMALL_ATOM_EXT` (115) accepted on decode and widened via
+  `Atom::from_latin1`. Encoder always emits UTF-8 forms.
+- **Tuples.** `SMALL_TUPLE_EXT` (104), `LARGE_TUPLE_EXT` (105).
+  `Term::Tuple(Vec<Term>)`. Encoder picks tag based on arity.
+- **Lists.** `LIST_EXT` (108) with explicit tail (proper or
+  improper), `NIL_EXT` (106) for `[]`, `STRING_EXT` (107) for
+  byte-list optimisation. `STRING_EXT` decodes to
+  `Term::List` of `Term::SmallInteger` so round-trip with
+  `binary_to_term/1` is content-equal. Encoder follows OTP's
+  heuristic: if every element is an integer in `0..=255` and the
+  length fits in `u16`, emit `STRING_EXT`; otherwise `LIST_EXT`.
+- **Binaries.** `BINARY_EXT` (109), `BIT_BINARY_EXT` (77) with the
+  trailing `Bits` byte. `Term::Binary(Vec<u8>)` for whole-byte
+  binaries, `Term::BitBinary { bytes, bits_in_last_byte }` for the
+  bit-shaped form.
+- **Maps.** `MAP_EXT` (116). `Term::Map(Vec<(Term, Term)>)`. Order-
+  preserving; OTP rejects duplicate keys at decode time and so do
+  we. Encoder preserves insertion order; the OTP guarantee about
+  duplicate-key rejection is mirrored.
+- **Identity terms.** `Term::Pid(rizer_symbols::Pid)`,
+  `Term::Port(rizer_symbols::Port)`, `Term::Reference(rizer_symbols::Ref)`.
+  Decoder widens legacy encodings (`PID_EXT` 103, `NEW_PORT_EXT`
+  89, `REFERENCE_EXT` 101, `NEW_REFERENCE_EXT` 114) to canonical
+  OTP-26 shapes before constructing. Encoder always emits
+  `NEW_PID_EXT` (88), `V4_PORT_EXT` (120), `NEWER_REFERENCE_EXT`
+  (90).
+- **Functions and exports.** `NEW_FUN_EXT` (112) with module, free
+  variables, arity, uniq, index, oldindex, oldunique, pid.
+  `EXPORT_EXT` (113) for `fun M:F/A` references. Both as typed
+  variants on `Term`. Removed `FUN_EXT` (117) is rejected on
+  decode with a typed error (not seen in OTP 24+ output).
+- **Compressed wrapper.** Tag 80, zlib-deflated body. Decoder
+  inflates via `flate2` and decodes the inner payload. Encoder
+  does *not* emit the compressed wrapper by default; an explicit
+  `encode_compressed` opt-in exists for callers that want it
+  (mirroring `term_to_binary(_, [compressed])`).
+
+Two decode entry points:
+
+- `decode_with_prefix(&[u8]) -> Result<Term, DecodeError>` --
+  validates the leading `131` version byte and decodes one term.
+  This is the standalone form that `term_to_binary/1` produces.
+- `decode_term(&[u8]) -> Result<(Term, &[u8]), DecodeError>` --
+  decodes one term with no prefix check, returns the tail. Used by
+  the distribution layer when the version byte is implied by the
+  distribution header.
+
+Two encode entry points mirroring decode:
+
+- `encode_with_prefix(&Term) -> Vec<u8>` -- prepends `131`.
+- `encode_term(&Term, &mut Vec<u8>)` -- appends without prefix; used
+  by chained encoders and the distribution layer.
+
+The `DecodeError` enum surfaces specific failure modes: unknown tag,
+truncated input, invalid UTF-8 in atom, invalid float, atom-cache
+reference encountered (see Out of scope), removed `FUN_EXT`
+encountered, duplicate map key, non-printable ASCII in legacy
+`FLOAT_EXT`, and so on. No `panic!` on user input.
+
+## Out of scope
+
+- **Distribution atom-cache references.** `ATOM_CACHE_REF` (tag 82)
+  requires connection state (the per-connection atom cache table)
+  and does not fit a stateless decoder. The decoder rejects it with
+  `DecodeError::AtomCacheRef` and the distribution crate
+  (`rizer-erldist`) wraps `rizer-etf` with a cache-resolving layer
+  that translates 82s to `Atom`s before the bytes reach this crate.
+- **`LOCAL_EXT`** (tag 121, OTP 26). Opaque local-only encoding;
+  the spec explicitly says only the matching local decoder can read
+  it. Decoder rejects with `DecodeError::LocalExt`. Out of scope to
+  produce or consume.
+- **`FUN_EXT`** (tag 117, removed). Decoder rejects with a typed
+  error. Reading bytes from pre-OTP-23 systems is not on the
+  supported range.
+- **DoS hardening.** Per stewardship trust model, this crate trusts
+  user-supplied bytes from the user's own toolchain. We cap nested-
+  term depth to a reasonable default to prevent stack overflow on
+  malformed input; we do not harden against attacker-tuned inputs.
+- **Salsa, async, logging.** Per ADRs 0002 and 0003 a
+  `rizer-etf-salsa` adapter ships when a consumer demands; this
+  crate stays sans-io and `Send + Sync + 'static`.
+- **`serde::{Serialize, Deserialize}` impls.** The Term enum maps
+  to ETF, not to serde's data model. A bridge crate is acceptable
+  later; not in v0.1.
+- **Big-integer arithmetic.** `BigInt` here is a wire-format value,
+  not a number. A `num-bigint` adapter is acceptable later; not in
+  v0.1.
+
+## Definition of done for v0.1
+
+- The `Term` enum, the two decode entry points, the two encode entry
+  points, and the `DecodeError` enum implemented per the surface
+  above. No `panic!` on user input; no `unwrap` outside tests.
+- Round-trip property test: arbitrary `Term` -> encode -> decode
+  -> equals original, for every variant in scope. Variant-local
+  generators in proptest, composed at the top level.
+- Differential oracle (per ADR 0008) at
+  `crates/rizer-etf/tests/fixtures/etf_oracle.toml`. Generated by
+  `cargo xtask gen-etf-oracle` driving `oracles/etf/probe.erl` over
+  curated inputs. Each entry pins (term-as-Erlang-source, encoded-
+  bytes-hex). Test asserts: our decoder on the bytes produces a
+  Term that re-encodes identically; our encoder of the equivalent
+  Term in Rust produces the same bytes.
+- Real-fixture test: a Dbgi blob extracted from a committed BEAM,
+  decoded by us, structure verified against a small expected
+  shape. Confirms we handle a real-world payload.
+- Fuzz target with corpus seeded from the oracle's hex bytes.
+  Runs in CI; not gated as a five-gate item but encoded as a
+  separate `cargo xtask fuzz-etf` subcommand.
+- Performance budget below met under benchmark.
+- Scope-doc Status bumped to `v0.1 ready`.
+
+## Performance budget
+
+- Workload: hot in two consumers. (1) BEAM chunk reader: Dbgi
+  blobs are ETF-encoded compiled forms, often a few KB to a few
+  hundred KB. (2) Distribution layer: small terms (PID, atom,
+  tuple) decoded at message rate, plus large terms in payloads.
+- Budget:
+  - Decode throughput on a 1 MB blob of mixed-shape terms:
+    >= 200 MB/s sustained on commodity x86_64. Beats `binary_to_term/1`
+    is not a goal; matching it within a small factor is.
+  - Decode of a small term (Pid, single atom, small tuple):
+    O(100 ns), bounded by allocation and atom interning.
+  - Encode mirrors decode within a small factor.
+  - Allocation: one per-term `Vec` for compound terms (tuple, list,
+    map, binary). Atoms reuse `Arc<str>` from `rizer-symbols`.
+- Benchmarks: Criterion target in `crates/rizer-etf/benches/etf.rs`,
+  three input sizes (small term, 1 KB, 1 MB) for both decode and
+  encode. Numbers land inline in this section once the implementing
+  item closes, like the `rizer-symbols` Atom benchmark numbers.
+
+## Test strategy
+
+- **Real fixtures.** A handful of Dbgi blobs extracted from
+  committed BEAMs (`rizer-symbols/tests/fixtures/test_simple.beam`
+  is one source; we may capture more as needed). Bytes committed
+  under `crates/rizer-etf/tests/fixtures/`.
+- **Property tests.** `proptest`. Per-variant generators composed
+  for nested terms. Round-trip: encode then decode equals input.
+  Bounded depth (proptest default cap) to keep test runtime
+  reasonable.
+- **Differential oracle (ADR 0008).** Curated input list of Erlang
+  source terms (`{ok, 42}`, `[1, 2.0, atom]`, `<<255, 254>>`, a
+  small map, a Pid built via `list_to_pid/1`, etc.). Probe is a
+  small `oracles/etf/probe.erl` that reads each line as Erlang
+  source via `erl_scan` + `erl_parse`, encodes via
+  `term_to_binary/1`, emits hex bytes. The xtask assembles the
+  oracle TOML.
+- **Fuzz target.** `cargo-fuzz` style or a `proptest`-backed fuzz
+  loop driven by the xtask. Corpus seeded from the oracle's
+  encoded bytes plus the real fixtures. Goal: any input that does
+  not panic and either decodes to a `Term` or returns a typed
+  `DecodeError`.
+
+## Runtime stance
+
+Sans-io. Pure data + parsers. `Send + Sync + 'static` `Term`
+values. Std-only at the public surface; `flate2` (with
+miniz-pure backend) as a non-default feature gating the
+compressed-term wrapper, OR enabled by default if the compressed-
+form is hot. Decision deferred to the implementing item; default
+lean is enabled-by-default behind a `compressed` feature so a
+no-flate2 build is possible for size-constrained consumers.
+
+## Open questions
+
+Resolved during the implementing items; the answer notes inline
+above when each lands:
+
+1. **Borrowed vs owned terms.** Owned `Term` is the v0.1 shape
+   per Scope. A future borrowed-decode path (`Term<'a>` carrying
+   `&'a [u8]` slices) is acceptable as an *opt-in* if a profiled
+   hot consumer (likely the distribution decoder) demands it. Not
+   in v0.1.
+2. **`BigInt` representation.** Currently committed: `BigInt {
+   sign, digits: Vec<u8> }` matching ETF wire format, no
+   arithmetic. Reconsider only if a consumer in this workspace
+   needs arithmetic and an adapter to `num-bigint` is too awkward.
+3. **`flate2` as a default vs opt-in feature.** Default-on if the
+   compressed wrapper is observed in real Dbgi blobs; default-off
+   if it appears only in user-tagged compressed payloads. Decide
+   when implementing the compressed-decode path against real
+   fixtures.
+
+## Notes on design choices
+
+Three load-bearing decisions, surfaced briefly because the
+alternatives are tempting:
+
+- **One `Term` enum with everything.** Splitting `Term` into
+  `WireTerm` and `LogicalTerm` (e.g. for atom-cache resolution)
+  would push complexity into every consumer. Instead, the cache-
+  resolution boundary is at the byte level: the dist crate hands
+  resolved bytes to `rizer-etf`, which sees only fully-formed
+  terms.
+- **Wire-shape canonicalisation at decode.** Legacy tags
+  (`PID_EXT`, `ATOM_EXT`, `NEW_REFERENCE_EXT`) are widened during
+  decode so consumers receive canonical OTP-26+ shapes. Encoder
+  always emits canonical shapes. Consumers never branch on
+  encoding age; the format crate owns that complexity.
+- **`ATOM_CACHE_REF` as a hard error, not silent passthrough.**
+  Tag 82 cannot be decoded without state. Returning a sentinel
+  `Term` would let it leak into analysis layers. Returning a
+  typed error forces the caller to either provide a cache-aware
+  wrapper (the dist crate) or fail fast.
+
+## Notes on diarizer overlap
+
+`diarizer-beam::term` decodes only and is salsa-coupled. Code
+shape and tag-table layout will look familiar where the wire
+format dictates the structure; the public API and the encoder are
+designed against the OTP reference, not against diarizer's
+choices. Per the project's framing, convergence on a correct
+shape is convergence, not imitation.
