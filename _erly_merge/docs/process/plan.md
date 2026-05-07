@@ -21,11 +21,12 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Phase 2, item 6: skeleton for `rizer-beam-format` at layer 2.**
+**Phase 2, item 6: skeleton for `rizer-beam-format` at layer 3.**
 
 - Cargo manifest, layer-map entry under
   `crates/xtask/src/main.rs::layer_map` (depends on
-  `rizer-symbols`, `rizer-etf`; same layer as `rizer-etf`).
+  `rizer-symbols`, `rizer-etf`; layer 3, above `rizer-etf` since
+  ADR 0001's strict sibling rule forbids same-layer deps).
 - Module skeleton matching the scope doc's surface:
   `iff` (container parse + `BeamError`), `chunk` (decoders), and
   `lib.rs` re-exports. No real implementation yet -- empty
@@ -59,6 +60,20 @@ runs.
   given its finite scope and that v0.1 is now complete. Confirm
   or revise after `rizer-beam-format` lands and uses `rizer-etf`
   in anger.
+- **ADR 0001 strict-sibling rule vs same-layer DAG.** Authoring
+  the `rizer-beam-format` scope doc surfaced that ADR 0001's
+  rule (`>=` rejection in `cmd_check_layers`) forces
+  cascade-renumbers wherever a "uses" relationship exists between
+  same-tier crates. Cargo already prevents cycles; relaxing the
+  rule to "no upward deps; same-layer DAGs OK" would model the
+  natural format-reader / protocol shape without sacrificing the
+  upward-dep guarantee. The strict rule's defense ("inconvenience
+  is the signal to push the shared dependency down a layer") is
+  about *shared types*, not *services consumed*. Decide via
+  amend-ADR-0001 or supersede when it becomes painful enough or
+  when another sibling-dep landing forces a renumber. For now
+  honoring the strict rule by placing `rizer-beam-format` at
+  layer 3.
 
 Crate-specific open questions (fuzz target, bulk-binary decode
 benchmark) live in `docs/crates/rizer-etf.md`.

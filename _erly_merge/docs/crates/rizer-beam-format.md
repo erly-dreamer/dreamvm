@@ -1,7 +1,7 @@
 # rizer-beam-format
 
 Status: not started
-Layer: 2 (see xtask layer map; depends on `rizer-symbols`, `rizer-etf`)
+Layer: 3 (see xtask layer map; depends on `rizer-symbols`, `rizer-etf`)
 
 ## What this crate is
 
@@ -17,8 +17,9 @@ This crate is the BEAM-file leg of the toolbox. Every consumer that
 needs to inspect a compiled module -- HCR safety analysis, beam
 diff, release introspection, the cluster explorer when it walks a
 remote node's loaded modules -- enters through this crate. Per
-ADR 0001 it sits at layer 2 alongside `rizer-etf`; per ADR 0002 it
-is sans-io.
+ADR 0001's strict sibling rule it sits at layer 3 (above
+`rizer-etf` at layer 2, since BEAM chunks contain ETF blobs and
+the dep is one-way); per ADR 0002 it is sans-io.
 
 ## Scope
 
@@ -173,7 +174,7 @@ that carry typed shape:
   exercised by realfixture tests, not only the oracle.
 - Round-trip property test: parse -> encode -> equals original
   for every fixture in scope.
-- Layer 2 entry in `crates/xtask/src/main.rs::layer_map`
+- Layer 3 entry in `crates/xtask/src/main.rs::layer_map`
   (depends on `rizer-symbols`, `rizer-etf`). All five gates
   green: `cargo build`, `cargo clippy --workspace --all-targets
   -- -D warnings`, `cargo test --workspace`,
