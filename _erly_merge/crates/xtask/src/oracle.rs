@@ -5,6 +5,19 @@
 //! (`oracles/<crate>/probe.erl`, `probe.exs`, etc.) and curated
 //! input lists (`oracles/<crate>/inputs.toml`) live alongside this
 //! module so each language's logic stays in its own file.
+//!
+//! ## Structure
+//!
+//! Three things are genuinely shared across every oracle:
+//! generic input-TOML loading, probe-process orchestration
+//! (spawn + pipe stdin + collect stdout + check exit), and
+//! oracle-file writing (provenance header + serde TOML body +
+//! mkdir + write). Those live in the helpers section. Each
+//! oracle then has its own input schema, output schema,
+//! per-line parser, and provenance text -- the bits that genuinely
+//! differ. When the fourth oracle lands, splitting this file into
+//! `oracle/atom.rs`, `oracle/elixir_module.rs`, `oracle/etf.rs`
+//! plus a thin `oracle/mod.rs` is the natural next step.
 
 use std::fs;
 use std::io::Write;
@@ -13,51 +26,128 @@ use std::process::{Command, Stdio};
 
 use serde::{Deserialize, Serialize};
 
+// ===========================================================================
+// Shared helpers
+// ===========================================================================
+
+fn xtask_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+/// Deserialize a `[[input]]`-array TOML into a typed vector.
+fn load_inputs<T>(path: &Path) -> Result<Vec<T>, String>
+where
+    T: serde::de::DeserializeOwned,
+{
+    #[derive(Deserialize)]
+    struct File<T> {
+        input: Vec<T>,
+    }
+
+    let text = fs::read_to_string(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
+    let parsed: File<T> =
+        toml::from_str(&text).map_err(|e| format!("parsing {}: {e}", path.display()))?;
+    if parsed.input.is_empty() {
+        return Err(format!(
+            "no inputs declared in {}; refusing to write empty oracle",
+            path.display()
+        ));
+    }
+    Ok(parsed.input)
+}
+
+/// Run a configured `Command` and return its stdout as a String,
+/// bailing out cleanly on non-zero exit or non-UTF-8 output.
+fn run_command(cmd: &mut Command, what: &str) -> Result<String, String> {
+    let out = cmd.output().map_err(|e| format!("spawning {what}: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("{what} exited non-zero: {}", stderr.trim()));
+    }
+    String::from_utf8(out.stdout).map_err(|e| format!("{what} output not UTF-8: {e}"))
+}
+
+/// Spawn a probe process, write each line to its stdin, and collect
+/// its stdout. The probe must produce one stdout line per stdin line
+/// (excluding empty lines).
+fn run_probe(mut cmd: Command, stdin_lines: &[String]) -> Result<Vec<String>, String> {
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd.spawn().map_err(|e| format!("spawning probe: {e}"))?;
+
+    {
+        let stdin = child
+            .stdin
+            .as_mut()
+            .ok_or_else(|| "probe stdin not piped".to_string())?;
+        for line in stdin_lines {
+            writeln!(stdin, "{line}").map_err(|e| format!("writing to probe stdin: {e}"))?;
+        }
+    }
+
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("waiting for probe: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("probe exited non-zero: {}", stderr.trim()));
+    }
+
+    let stdout =
+        String::from_utf8(out.stdout).map_err(|e| format!("probe output not UTF-8: {e}"))?;
+    let lines: Vec<String> = stdout
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(|l| l.to_string())
+        .collect();
+    if lines.len() != stdin_lines.len() {
+        return Err(format!(
+            "expected {} probe output lines, got {} -- stderr was: {}",
+            stdin_lines.len(),
+            lines.len(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(lines)
+}
+
+/// Render a vector of serializable entries as a TOML body in the
+/// `[[entry]]` array shape. Struct field order is preserved by
+/// going through serde's struct serializer rather than through a
+/// `toml::Value` (Tables alphabetise on the way through).
+fn render_body<T: Serialize>(entries: Vec<T>) -> Result<String, String> {
+    #[derive(Serialize)]
+    struct Wrap<T> {
+        entry: Vec<T>,
+    }
+    toml::to_string(&Wrap { entry: entries }).map_err(|e| format!("rendering oracle TOML: {e}"))
+}
+
+/// Write a provenance header followed by the rendered TOML body.
+fn write_oracle_file(path: &Path, header: &str, body: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("creating {}: {e}", parent.display()))?;
+    }
+    let mut content = String::with_capacity(header.len() + body.len() + 1);
+    content.push_str(header);
+    content.push('\n');
+    content.push_str(body);
+    fs::write(path, content).map_err(|e| format!("writing {}: {e}", path.display()))?;
+    Ok(())
+}
+
+// ===========================================================================
+// Atom oracle (rizer-symbols::Atom vs OTP binary_to_atom/2)
+// ===========================================================================
+
 const ATOM_PROBE_REL: &str = "oracles/atom/probe.erl";
 const ATOM_INPUTS_REL: &str = "oracles/atom/inputs.toml";
 const ATOM_ORACLE_REL: &str = "../rizer-symbols/tests/fixtures/atom_oracle.toml";
 
-const ELIXIR_MODULE_PROBE_REL: &str = "oracles/elixir-module/probe.exs";
-const ELIXIR_MODULE_INPUTS_REL: &str = "oracles/elixir-module/inputs.toml";
-const ELIXIR_MODULE_ORACLE_REL: &str = "../rizer-symbols/tests/fixtures/elixir_module_oracle.toml";
-
-pub fn gen_atom_oracle() -> Result<(), String> {
-    let xtask_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let probe = xtask_dir.join(ATOM_PROBE_REL);
-    let inputs_path = xtask_dir.join(ATOM_INPUTS_REL);
-    let output_path = xtask_dir.join(ATOM_ORACLE_REL);
-
-    let inputs = load_inputs(&inputs_path)?;
-    if inputs.is_empty() {
-        return Err(format!(
-            "no inputs declared in {}; refusing to write empty oracle",
-            inputs_path.display()
-        ));
-    }
-
-    let release = otp_release()?;
-    let rows = drive_probe(&probe, &inputs)?;
-    let body = render_oracle(&rows, &release)?;
-    write_oracle(&output_path, &body)?;
-    eprintln!(
-        "wrote {} oracle entries to {} (OTP {release})",
-        rows.len(),
-        output_path.display()
-    );
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------
-// Input file schema
-// ---------------------------------------------------------------------------
-
 #[derive(Debug, Deserialize)]
-struct InputsFile {
-    input: Vec<InputEntry>,
-}
-
-#[derive(Debug, Deserialize)]
-struct InputEntry {
+struct AtomInput {
     description: String,
     encoding: String,
     hex_input: Option<String>,
@@ -65,7 +155,7 @@ struct InputEntry {
     repeat_count: Option<usize>,
 }
 
-impl InputEntry {
+impl AtomInput {
     fn hex_bytes(&self) -> Result<String, String> {
         match (&self.hex_input, &self.repeat_unit, self.repeat_count) {
             (Some(direct), None, None) => Ok(direct.to_uppercase()),
@@ -78,147 +168,8 @@ impl InputEntry {
     }
 }
 
-fn load_inputs(path: &Path) -> Result<Vec<InputEntry>, String> {
-    let text = fs::read_to_string(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
-    let parsed: InputsFile =
-        toml::from_str(&text).map_err(|e| format!("parsing {}: {e}", path.display()))?;
-    Ok(parsed.input)
-}
-
-// ---------------------------------------------------------------------------
-// Probe orchestration
-// ---------------------------------------------------------------------------
-
-fn otp_release() -> Result<String, String> {
-    let out = Command::new("erl")
-        .args([
-            "-noshell",
-            "-eval",
-            "io:format(\"~s~n\", [erlang:system_info(otp_release)]), init:stop().",
-        ])
-        .output()
-        .map_err(|e| format!("spawning erl: {e}"))?;
-    if !out.status.success() {
-        return Err("erl exited non-zero while reading otp_release".to_string());
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
-}
-
-fn drive_probe(probe: &Path, inputs: &[InputEntry]) -> Result<Vec<OracleRow>, String> {
-    let mut child = Command::new("escript")
-        .arg(probe)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("spawning escript {}: {e}", probe.display()))?;
-
-    let mut sent: Vec<(String, String, String)> = Vec::with_capacity(inputs.len());
-    {
-        let stdin = child
-            .stdin
-            .as_mut()
-            .ok_or_else(|| "escript stdin not piped".to_string())?;
-        for entry in inputs {
-            let hex = entry.hex_bytes()?;
-            writeln!(stdin, "{hex}\t{}", entry.encoding)
-                .map_err(|e| format!("writing to escript stdin: {e}"))?;
-            sent.push((entry.description.clone(), hex, entry.encoding.clone()));
-        }
-    }
-
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("waiting for escript: {e}"))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("escript exited non-zero: {stderr}"));
-    }
-
-    let stdout =
-        String::from_utf8(out.stdout).map_err(|e| format!("escript output not UTF-8: {e}"))?;
-    let lines: Vec<&str> = stdout.lines().filter(|l| !l.is_empty()).collect();
-    if lines.len() != inputs.len() {
-        return Err(format!(
-            "expected {} probe output lines, got {} -- stderr was: {}",
-            inputs.len(),
-            lines.len(),
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-
-    let mut rows = Vec::with_capacity(inputs.len());
-    for ((description, expected_hex, expected_enc), line) in sent.iter().zip(&lines) {
-        let parsed = parse_probe_line(line)?;
-        if parsed.input_hex != *expected_hex || parsed.encoding != *expected_enc {
-            return Err(format!(
-                "probe output mismatch for {description:?}: got {}/{}, expected {expected_hex}/{expected_enc}",
-                parsed.input_hex, parsed.encoding,
-            ));
-        }
-        rows.push(OracleRow {
-            description: description.clone(),
-            ..parsed
-        });
-    }
-
-    rows.sort_by(|a, b| a.description.cmp(&b.description));
-    Ok(rows)
-}
-
-#[derive(Debug)]
-struct OracleRow {
-    description: String,
-    input_hex: String,
-    encoding: String,
-    outcome: Outcome,
-}
-
-#[derive(Debug)]
-enum Outcome {
-    Ok { output_hex: String },
-    Error { reason: String },
-}
-
-fn parse_probe_line(line: &str) -> Result<OracleRow, String> {
-    let parts: Vec<&str> = line.splitn(3, '\t').collect();
-    if parts.len() != 3 {
-        return Err(format!("malformed probe line: {line:?}"));
-    }
-    let outcome = if let Some(rest) = parts[2].strip_prefix("ok:") {
-        Outcome::Ok {
-            output_hex: rest.to_string(),
-        }
-    } else if let Some(rest) = parts[2].strip_prefix("error:") {
-        Outcome::Error {
-            reason: rest.to_string(),
-        }
-    } else {
-        return Err(format!(
-            "expected `ok:` or `error:` prefix in {:?}",
-            parts[2]
-        ));
-    };
-    Ok(OracleRow {
-        description: String::new(),
-        input_hex: parts[0].to_string(),
-        encoding: parts[1].to_string(),
-        outcome,
-    })
-}
-
-// ---------------------------------------------------------------------------
-// Oracle TOML rendering
-// ---------------------------------------------------------------------------
-
 #[derive(Serialize)]
-struct OracleFile {
-    #[serde(rename = "entry")]
-    entries: Vec<OracleEntry>,
-}
-
-#[derive(Serialize)]
-struct OracleEntry {
+struct AtomEntry {
     description: String,
     input_hex: String,
     encoding: String,
@@ -229,251 +180,124 @@ struct OracleEntry {
     reason: Option<String>,
 }
 
-fn render_oracle(rows: &[OracleRow], otp_release: &str) -> Result<String, String> {
-    let entries: Vec<OracleEntry> = rows
-        .iter()
-        .map(|r| match &r.outcome {
-            Outcome::Ok { output_hex } => OracleEntry {
-                description: r.description.clone(),
-                input_hex: r.input_hex.clone(),
-                encoding: r.encoding.clone(),
-                outcome: "ok",
-                output_hex: Some(output_hex.clone()),
-                reason: None,
-            },
-            Outcome::Error { reason } => OracleEntry {
-                description: r.description.clone(),
-                input_hex: r.input_hex.clone(),
-                encoding: r.encoding.clone(),
-                outcome: "error",
-                output_hex: None,
-                reason: Some(reason.clone()),
-            },
-        })
-        .collect();
-
-    let body = toml::to_string(&OracleFile { entries })
-        .map_err(|e| format!("rendering oracle TOML: {e}"))?;
-
-    let mut out = String::new();
-    out.push_str("# atom_oracle.toml -- committed differential oracle for rizer_symbols::Atom\n");
-    out.push_str("#\n");
-    out.push_str("# DO NOT HAND-EDIT. Regenerate with:\n");
-    out.push_str("#   cargo xtask gen-atom-oracle\n");
-    out.push_str("#\n");
-    out.push_str(&format!("# OTP release: {otp_release}\n"));
-    out.push_str("# Probe:       crates/xtask/oracles/atom/probe.erl\n");
-    out.push_str("# Inputs:      crates/xtask/oracles/atom/inputs.toml\n");
-    out.push_str("#\n");
-    out.push_str("# Schema:\n");
-    out.push_str("#   [[entry]]\n");
-    out.push_str("#   description -- human-readable label for the input case\n");
-    out.push_str("#   input_hex   -- raw bytes fed to binary_to_atom/2, hex-encoded\n");
-    out.push_str("#   encoding    -- \"utf8\" or \"latin1\"\n");
-    out.push_str("#   outcome     -- \"ok\" or \"error\"\n");
-    out.push_str("#   output_hex  -- (ok) atom_to_binary(atom, utf8), hex-encoded\n");
-    out.push_str("#   reason      -- (error) the error class: badarg | system_limit\n");
-    out.push('\n');
-    out.push_str(&body);
-    Ok(out)
-}
-
-fn write_oracle(path: &Path, content: &str) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("creating {}: {e}", parent.display()))?;
+fn parse_atom_line(input: &AtomInput, hex: &str, line: &str) -> Result<AtomEntry, String> {
+    let parts: Vec<&str> = line.splitn(3, '\t').collect();
+    if parts.len() != 3 {
+        return Err(format!("malformed probe line: {line:?}"));
     }
-    fs::write(path, content).map_err(|e| format!("writing {}: {e}", path.display()))?;
-    Ok(())
-}
-
-// ===========================================================================
-// Elixir module oracle
-// ===========================================================================
-
-/// Generate the committed Elixir-module oracle.
-///
-/// Drives `probe.exs` against the curated inputs in
-/// `oracles/elixir-module/inputs.toml` and writes
-/// `crates/rizer-symbols/tests/fixtures/elixir_module_oracle.toml`.
-///
-/// Requires Elixir on PATH (pinned via `mise.toml`). See ADR 0008.
-pub fn gen_elixir_module_oracle() -> Result<(), String> {
-    let xtask_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let probe = xtask_dir.join(ELIXIR_MODULE_PROBE_REL);
-    let inputs_path = xtask_dir.join(ELIXIR_MODULE_INPUTS_REL);
-    let output_path = xtask_dir.join(ELIXIR_MODULE_ORACLE_REL);
-
-    let inputs = load_elixir_inputs(&inputs_path)?;
-    if inputs.is_empty() {
+    if parts[0] != hex || parts[1] != input.encoding {
         return Err(format!(
-            "no inputs declared in {}; refusing to write empty oracle",
-            inputs_path.display()
+            "probe output mismatch for {:?}: got {}/{}, expected {hex}/{}",
+            input.description, parts[0], parts[1], input.encoding,
         ));
     }
+    let (outcome, output_hex, reason) = if let Some(h) = parts[2].strip_prefix("ok:") {
+        ("ok", Some(h.to_string()), None)
+    } else if let Some(r) = parts[2].strip_prefix("error:") {
+        ("error", None, Some(r.to_string()))
+    } else {
+        return Err(format!(
+            "expected `ok:` or `error:` prefix in {:?}",
+            parts[2]
+        ));
+    };
+    Ok(AtomEntry {
+        description: input.description.clone(),
+        input_hex: hex.to_string(),
+        encoding: input.encoding.clone(),
+        outcome,
+        output_hex,
+        reason,
+    })
+}
 
-    let elixir_ver = elixir_version()?;
-    let rows = drive_elixir_probe(&probe, &inputs)?;
-    let body = render_elixir_oracle(&rows, &elixir_ver)?;
-    write_oracle(&output_path, &body)?;
+fn otp_release() -> Result<String, String> {
+    let mut cmd = Command::new("erl");
+    cmd.args([
+        "-noshell",
+        "-eval",
+        "io:format(\"~s~n\", [erlang:system_info(otp_release)]), init:stop().",
+    ]);
+    Ok(run_command(&mut cmd, "erl")?.trim().to_string())
+}
+
+pub fn gen_atom_oracle() -> Result<(), String> {
+    let dir = xtask_dir();
+    let probe = dir.join(ATOM_PROBE_REL);
+    let output = dir.join(ATOM_ORACLE_REL);
+
+    let inputs: Vec<AtomInput> = load_inputs(&dir.join(ATOM_INPUTS_REL))?;
+    let hexes: Vec<String> = inputs
+        .iter()
+        .map(|i| i.hex_bytes())
+        .collect::<Result<_, _>>()?;
+    let stdin_lines: Vec<String> = inputs
+        .iter()
+        .zip(&hexes)
+        .map(|(i, h)| format!("{h}\t{}", i.encoding))
+        .collect();
+
+    let release = otp_release()?;
+
+    let mut probe_cmd = Command::new("escript");
+    probe_cmd.arg(&probe);
+    let lines = run_probe(probe_cmd, &stdin_lines)?;
+
+    let mut entries: Vec<AtomEntry> = inputs
+        .iter()
+        .zip(&hexes)
+        .zip(&lines)
+        .map(|((input, hex), line)| parse_atom_line(input, hex, line))
+        .collect::<Result<_, _>>()?;
+    entries.sort_by(|a, b| a.description.cmp(&b.description));
+
+    let header = format!(
+        "# atom_oracle.toml -- committed differential oracle for rizer_symbols::Atom\n\
+         #\n\
+         # DO NOT HAND-EDIT. Regenerate with:\n\
+         #   cargo xtask gen-atom-oracle\n\
+         #\n\
+         # OTP release: {release}\n\
+         # Probe:       crates/xtask/oracles/atom/probe.erl\n\
+         # Inputs:      crates/xtask/oracles/atom/inputs.toml\n\
+         #\n\
+         # Schema:\n\
+         #   [[entry]]\n\
+         #   description -- human-readable label for the input case\n\
+         #   input_hex   -- raw bytes fed to binary_to_atom/2, hex-encoded\n\
+         #   encoding    -- \"utf8\" or \"latin1\"\n\
+         #   outcome     -- \"ok\" or \"error\"\n\
+         #   output_hex  -- (ok) atom_to_binary(atom, utf8), hex-encoded\n\
+         #   reason      -- (error) the error class: badarg | system_limit\n",
+    );
+    let count = entries.len();
+    let body = render_body(entries)?;
+    write_oracle_file(&output, &header, &body)?;
     eprintln!(
-        "wrote {} oracle entries to {} (Elixir {elixir_ver})",
-        rows.len(),
-        output_path.display()
+        "wrote {} oracle entries to {} (OTP {release})",
+        count,
+        output.display()
     );
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// Elixir input file schema
-// ---------------------------------------------------------------------------
+// ===========================================================================
+// Elixir-module oracle (rizer-symbols cross-language conversions vs
+// Elixir Module.concat)
+// ===========================================================================
+
+const ELIXIR_PROBE_REL: &str = "oracles/elixir-module/probe.exs";
+const ELIXIR_INPUTS_REL: &str = "oracles/elixir-module/inputs.toml";
+const ELIXIR_ORACLE_REL: &str = "../rizer-symbols/tests/fixtures/elixir_module_oracle.toml";
 
 #[derive(Debug, Deserialize)]
-struct ElixirInputsFile {
-    input: Vec<ElixirInputEntry>,
-}
-
-#[derive(Debug, Deserialize)]
-struct ElixirInputEntry {
+struct ElixirInput {
     description: String,
     module: String,
 }
 
-fn load_elixir_inputs(path: &Path) -> Result<Vec<ElixirInputEntry>, String> {
-    let text = fs::read_to_string(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
-    let parsed: ElixirInputsFile =
-        toml::from_str(&text).map_err(|e| format!("parsing {}: {e}", path.display()))?;
-    Ok(parsed.input)
-}
-
-// ---------------------------------------------------------------------------
-// Elixir probe orchestration
-// ---------------------------------------------------------------------------
-
-fn elixir_version() -> Result<String, String> {
-    let out = Command::new("elixir")
-        .args(["--version"])
-        .output()
-        .map_err(|e| format!("spawning elixir: {e}"))?;
-    if !out.status.success() {
-        return Err("elixir --version exited non-zero".to_string());
-    }
-    // Output looks like:
-    //   Erlang/OTP 28 [erts-16.2] [...]
-    //   Elixir 1.19.4 (compiled with Erlang/OTP 28)
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    for line in stdout.lines() {
-        if line.starts_with("Elixir ") {
-            return Ok(line.trim().to_string());
-        }
-    }
-    // Fallback: return the whole trimmed output.
-    Ok(stdout.trim().to_string())
-}
-
-#[derive(Debug)]
-struct ElixirOracleRow {
-    description: String,
-    module: String,
-    outcome: ElixirOutcome,
-}
-
-#[derive(Debug)]
-enum ElixirOutcome {
-    Ok { beam_atom: String },
-    Error { reason: String },
-}
-
-fn drive_elixir_probe(
-    probe: &Path,
-    inputs: &[ElixirInputEntry],
-) -> Result<Vec<ElixirOracleRow>, String> {
-    let mut child = Command::new("elixir")
-        .arg(probe)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("spawning elixir {}: {e}", probe.display()))?;
-
-    let mut sent: Vec<(String, String)> = Vec::with_capacity(inputs.len());
-    {
-        let stdin = child
-            .stdin
-            .as_mut()
-            .ok_or_else(|| "elixir stdin not piped".to_string())?;
-        for entry in inputs {
-            writeln!(stdin, "{}", entry.module)
-                .map_err(|e| format!("writing to elixir stdin: {e}"))?;
-            sent.push((entry.description.clone(), entry.module.clone()));
-        }
-    }
-
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("waiting for elixir: {e}"))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("elixir exited non-zero: {stderr}"));
-    }
-
-    let stdout =
-        String::from_utf8(out.stdout).map_err(|e| format!("elixir output not UTF-8: {e}"))?;
-    let lines: Vec<&str> = stdout.lines().filter(|l| !l.is_empty()).collect();
-    if lines.len() != inputs.len() {
-        return Err(format!(
-            "expected {} probe output lines, got {} -- stderr was: {}",
-            inputs.len(),
-            lines.len(),
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-
-    let mut rows = Vec::with_capacity(inputs.len());
-    for ((description, module), line) in sent.iter().zip(&lines) {
-        let (input_echo, rest) = line
-            .split_once('\t')
-            .ok_or_else(|| format!("probe output line missing tab: {line:?}"))?;
-        if input_echo != module.as_str() {
-            return Err(format!(
-                "probe output mismatch for {description:?}: got input echo {input_echo:?}, expected {module:?}"
-            ));
-        }
-        let outcome = if let Some(beam_atom) = rest.strip_prefix("ok:") {
-            ElixirOutcome::Ok {
-                beam_atom: beam_atom.to_string(),
-            }
-        } else if let Some(reason) = rest.strip_prefix("error:") {
-            ElixirOutcome::Error {
-                reason: reason.to_string(),
-            }
-        } else {
-            return Err(format!(
-                "expected `ok:` or `error:` prefix in {rest:?} for {description:?}"
-            ));
-        };
-        rows.push(ElixirOracleRow {
-            description: description.clone(),
-            module: module.clone(),
-            outcome,
-        });
-    }
-
-    rows.sort_by(|a, b| a.description.cmp(&b.description));
-    Ok(rows)
-}
-
-// ---------------------------------------------------------------------------
-// Elixir oracle TOML rendering
-// ---------------------------------------------------------------------------
-
 #[derive(Serialize)]
-struct ElixirOracleFile {
-    #[serde(rename = "entry")]
-    entries: Vec<ElixirOracleEntry>,
-}
-
-#[derive(Serialize)]
-struct ElixirOracleEntry {
+struct ElixirEntry {
     description: String,
     module: String,
     outcome: &'static str,
@@ -483,251 +307,191 @@ struct ElixirOracleEntry {
     reason: Option<String>,
 }
 
-fn render_elixir_oracle(rows: &[ElixirOracleRow], elixir_ver: &str) -> Result<String, String> {
-    let entries: Vec<ElixirOracleEntry> = rows
-        .iter()
-        .map(|r| match &r.outcome {
-            ElixirOutcome::Ok { beam_atom } => ElixirOracleEntry {
-                description: r.description.clone(),
-                module: r.module.clone(),
-                outcome: "ok",
-                beam_atom: Some(beam_atom.clone()),
-                reason: None,
-            },
-            ElixirOutcome::Error { reason } => ElixirOracleEntry {
-                description: r.description.clone(),
-                module: r.module.clone(),
-                outcome: "error",
-                beam_atom: None,
-                reason: Some(reason.clone()),
-            },
-        })
-        .collect();
-
-    let body = toml::to_string(&ElixirOracleFile { entries })
-        .map_err(|e| format!("rendering oracle TOML: {e}"))?;
-
-    let mut out = String::new();
-    out.push_str("# elixir_module_oracle.toml -- committed differential oracle for\n");
-    out.push_str("# rizer_symbols Elixir-module conversions.\n");
-    out.push_str("#\n");
-    out.push_str("# DO NOT HAND-EDIT. Regenerate with:\n");
-    out.push_str("#   cargo xtask gen-elixir-module-oracle\n");
-    out.push_str("#\n");
-    out.push_str(&format!("# {elixir_ver}\n"));
-    out.push_str("# Probe:   crates/xtask/oracles/elixir-module/probe.exs\n");
-    out.push_str("# Inputs:  crates/xtask/oracles/elixir-module/inputs.toml\n");
-    out.push_str("#\n");
-    out.push_str("# Schema:\n");
-    out.push_str("#   [[entry]]\n");
-    out.push_str("#   description -- human-readable label for the input case\n");
-    out.push_str("#   module      -- dotted Elixir module name as written in source\n");
-    out.push_str("#   outcome     -- \"ok\" or \"error\"\n");
-    out.push_str(
-        "#   beam_atom   -- (ok) the canonical BEAM atom string from Atom.to_string(Module.concat(parts))\n",
-    );
-    out.push_str("#   reason      -- (error) the exception message from Module.concat\n");
-    out.push('\n');
-    out.push_str(&body);
-    Ok(out)
-}
-
-// ===========================================================================
-// ETF oracle
-// ===========================================================================
-
-/// Generate the committed ETF differential oracle.
-///
-/// Drives `probe.erl` against the curated Erlang term sources in
-/// `oracles/etf/inputs.toml` and writes
-/// `crates/rizer-etf/tests/fixtures/etf_oracle.toml`.
-///
-/// Requires OTP on PATH (pinned via `mise.toml`). See ADR 0008.
-///
-/// NOTE: Pid, Port, and Reference are NOT in the oracle input set --
-/// they involve runtime state not expressible in stable source. They
-/// are covered by decode unit tests and round-trip property tests.
-pub fn gen_etf_oracle() -> Result<(), String> {
-    let xtask_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let probe = xtask_dir.join("oracles/etf/probe.erl");
-    let inputs_path = xtask_dir.join("oracles/etf/inputs.toml");
-    let output_path = xtask_dir.join("../rizer-etf/tests/fixtures/etf_oracle.toml");
-
-    let inputs = load_etf_inputs(&inputs_path)?;
-    if inputs.is_empty() {
+fn parse_elixir_line(input: &ElixirInput, line: &str) -> Result<ElixirEntry, String> {
+    let (echo, rest) = line
+        .split_once('\t')
+        .ok_or_else(|| format!("probe output line missing tab: {line:?}"))?;
+    if echo != input.module {
         return Err(format!(
-            "no inputs declared in {}; refusing to write empty oracle",
-            inputs_path.display()
+            "probe output mismatch for {:?}: got input echo {echo:?}, expected {:?}",
+            input.description, input.module
         ));
     }
+    let (outcome, beam_atom, reason) = if let Some(a) = rest.strip_prefix("ok:") {
+        ("ok", Some(a.to_string()), None)
+    } else if let Some(r) = rest.strip_prefix("error:") {
+        ("error", None, Some(r.to_string()))
+    } else {
+        return Err(format!(
+            "expected `ok:` or `error:` prefix in {rest:?} for {:?}",
+            input.description
+        ));
+    };
+    Ok(ElixirEntry {
+        description: input.description.clone(),
+        module: input.module.clone(),
+        outcome,
+        beam_atom,
+        reason,
+    })
+}
 
-    let release = otp_release()?;
-    let rows = drive_etf_probe(&probe, &inputs)?;
-    let body = render_etf_oracle(&rows, &release)?;
-    write_oracle(&output_path, &body)?;
+fn elixir_version() -> Result<String, String> {
+    let mut cmd = Command::new("elixir");
+    cmd.args(["--version"]);
+    let stdout = run_command(&mut cmd, "elixir --version")?;
+    for line in stdout.lines() {
+        if line.starts_with("Elixir ") {
+            return Ok(line.trim().to_string());
+        }
+    }
+    Ok(stdout.trim().to_string())
+}
+
+pub fn gen_elixir_module_oracle() -> Result<(), String> {
+    let dir = xtask_dir();
+    let probe = dir.join(ELIXIR_PROBE_REL);
+    let output = dir.join(ELIXIR_ORACLE_REL);
+
+    let inputs: Vec<ElixirInput> = load_inputs(&dir.join(ELIXIR_INPUTS_REL))?;
+    let stdin_lines: Vec<String> = inputs.iter().map(|i| i.module.clone()).collect();
+
+    let elixir_ver = elixir_version()?;
+
+    let mut probe_cmd = Command::new("elixir");
+    probe_cmd.arg(&probe);
+    let lines = run_probe(probe_cmd, &stdin_lines)?;
+
+    let mut entries: Vec<ElixirEntry> = inputs
+        .iter()
+        .zip(&lines)
+        .map(|(input, line)| parse_elixir_line(input, line))
+        .collect::<Result<_, _>>()?;
+    entries.sort_by(|a, b| a.description.cmp(&b.description));
+
+    let header = format!(
+        "# elixir_module_oracle.toml -- committed differential oracle for\n\
+         # rizer_symbols Elixir-module conversions.\n\
+         #\n\
+         # DO NOT HAND-EDIT. Regenerate with:\n\
+         #   cargo xtask gen-elixir-module-oracle\n\
+         #\n\
+         # {elixir_ver}\n\
+         # Probe:   crates/xtask/oracles/elixir-module/probe.exs\n\
+         # Inputs:  crates/xtask/oracles/elixir-module/inputs.toml\n\
+         #\n\
+         # Schema:\n\
+         #   [[entry]]\n\
+         #   description -- human-readable label for the input case\n\
+         #   module      -- dotted Elixir module name as written in source\n\
+         #   outcome     -- \"ok\" or \"error\"\n\
+         #   beam_atom   -- (ok) the canonical BEAM atom string from Atom.to_string(Module.concat(parts))\n\
+         #   reason      -- (error) the exception message from Module.concat\n",
+    );
+    let count = entries.len();
+    let body = render_body(entries)?;
+    write_oracle_file(&output, &header, &body)?;
     eprintln!(
-        "wrote {} oracle entries to {} (OTP {release})",
-        rows.len(),
-        output_path.display()
+        "wrote {} oracle entries to {} ({elixir_ver})",
+        count,
+        output.display()
     );
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// ETF input file schema
-// ---------------------------------------------------------------------------
+// ===========================================================================
+// ETF oracle (rizer-etf vs OTP term_to_binary/1)
+// ===========================================================================
+
+const ETF_PROBE_REL: &str = "oracles/etf/probe.erl";
+const ETF_INPUTS_REL: &str = "oracles/etf/inputs.toml";
+const ETF_ORACLE_REL: &str = "../rizer-etf/tests/fixtures/etf_oracle.toml";
 
 #[derive(Debug, Deserialize)]
-struct EtfInputsFile {
-    input: Vec<EtfInputEntry>,
-}
-
-#[derive(Debug, Deserialize)]
-struct EtfInputEntry {
+struct EtfInput {
     description: String,
     source: String,
 }
 
-fn load_etf_inputs(path: &Path) -> Result<Vec<EtfInputEntry>, String> {
-    let text = fs::read_to_string(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
-    let parsed: EtfInputsFile =
-        toml::from_str(&text).map_err(|e| format!("parsing {}: {e}", path.display()))?;
-    Ok(parsed.input)
-}
-
-// ---------------------------------------------------------------------------
-// ETF probe orchestration
-// ---------------------------------------------------------------------------
-
-#[derive(Debug)]
-struct EtfOracleRow {
+#[derive(Serialize)]
+struct EtfEntry {
     description: String,
     source: String,
     encoded_hex: String,
 }
 
-fn drive_etf_probe(probe: &Path, inputs: &[EtfInputEntry]) -> Result<Vec<EtfOracleRow>, String> {
-    let mut child = Command::new("escript")
-        .arg(probe)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("spawning escript {}: {e}", probe.display()))?;
-
-    let mut sent: Vec<(String, String)> = Vec::with_capacity(inputs.len());
-    {
-        let stdin = child
-            .stdin
-            .as_mut()
-            .ok_or_else(|| "escript stdin not piped".to_string())?;
-        for entry in inputs {
-            writeln!(stdin, "{}", entry.source)
-                .map_err(|e| format!("writing to escript stdin: {e}"))?;
-            sent.push((entry.description.clone(), entry.source.clone()));
-        }
-    }
-
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("waiting for escript: {e}"))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("escript exited non-zero: {stderr}"));
-    }
-
-    let stdout =
-        String::from_utf8(out.stdout).map_err(|e| format!("escript output not UTF-8: {e}"))?;
-    let lines: Vec<&str> = stdout.lines().filter(|l| !l.is_empty()).collect();
-    if lines.len() != inputs.len() {
+fn parse_etf_line(input: &EtfInput, line: &str) -> Result<EtfEntry, String> {
+    let (echo, encoded_hex) = line
+        .split_once('\t')
+        .ok_or_else(|| format!("probe output line missing tab: {line:?}"))?;
+    if echo != input.source {
         return Err(format!(
-            "expected {} probe output lines, got {} -- stderr was: {}",
-            inputs.len(),
-            lines.len(),
-            String::from_utf8_lossy(&out.stderr).trim()
+            "probe output mismatch for {:?}: got source echo {echo:?}, expected {:?}",
+            input.description, input.source
         ));
     }
-
-    let mut rows = Vec::with_capacity(inputs.len());
-    for ((description, expected_source), line) in sent.iter().zip(&lines) {
-        let (source_echo, encoded_hex) = line
-            .split_once('\t')
-            .ok_or_else(|| format!("probe output line missing tab: {line:?}"))?;
-        if source_echo != expected_source.as_str() {
-            return Err(format!(
-                "probe output mismatch for {description:?}: got source echo {source_echo:?}, \
-                 expected {expected_source:?}"
-            ));
-        }
-        if encoded_hex.starts_with("scan_error:") || encoded_hex.starts_with("parse_error:") {
-            return Err(format!(
-                "probe returned error for {description:?} ({expected_source:?}): {encoded_hex}"
-            ));
-        }
-        rows.push(EtfOracleRow {
-            description: description.clone(),
-            source: expected_source.clone(),
-            encoded_hex: encoded_hex.to_string(),
-        });
+    if encoded_hex.starts_with("scan_error:") || encoded_hex.starts_with("parse_error:") {
+        return Err(format!(
+            "probe returned error for {:?} ({:?}): {encoded_hex}",
+            input.description, input.source
+        ));
     }
-
-    Ok(rows)
+    Ok(EtfEntry {
+        description: input.description.clone(),
+        source: input.source.clone(),
+        encoded_hex: encoded_hex.to_string(),
+    })
 }
 
-// ---------------------------------------------------------------------------
-// ETF oracle TOML rendering
-// ---------------------------------------------------------------------------
+pub fn gen_etf_oracle() -> Result<(), String> {
+    let dir = xtask_dir();
+    let probe = dir.join(ETF_PROBE_REL);
+    let output = dir.join(ETF_ORACLE_REL);
 
-#[derive(Serialize)]
-struct EtfOracleFile {
-    #[serde(rename = "entry")]
-    entries: Vec<EtfOracleEntry>,
-}
+    let inputs: Vec<EtfInput> = load_inputs(&dir.join(ETF_INPUTS_REL))?;
+    let stdin_lines: Vec<String> = inputs.iter().map(|i| i.source.clone()).collect();
 
-#[derive(Serialize)]
-struct EtfOracleEntry {
-    description: String,
-    source: String,
-    encoded_hex: String,
-}
+    let release = otp_release()?;
 
-fn render_etf_oracle(rows: &[EtfOracleRow], otp_release: &str) -> Result<String, String> {
-    let entries: Vec<EtfOracleEntry> = rows
+    let mut probe_cmd = Command::new("escript");
+    probe_cmd.arg(&probe);
+    let lines = run_probe(probe_cmd, &stdin_lines)?;
+
+    let entries: Vec<EtfEntry> = inputs
         .iter()
-        .map(|r| EtfOracleEntry {
-            description: r.description.clone(),
-            source: r.source.clone(),
-            encoded_hex: r.encoded_hex.clone(),
-        })
-        .collect();
+        .zip(&lines)
+        .map(|(input, line)| parse_etf_line(input, line))
+        .collect::<Result<_, _>>()?;
+    // Note: ETF oracle preserves input order (no sort) so entries
+    // line up with the curated input progression in inputs.toml.
 
-    let body = toml::to_string(&EtfOracleFile { entries })
-        .map_err(|e| format!("rendering oracle TOML: {e}"))?;
-
-    let mut out = String::new();
-    out.push_str("# etf_oracle.toml -- committed differential oracle for rizer-etf\n");
-    out.push_str("#\n");
-    out.push_str("# DO NOT HAND-EDIT. Regenerate with:\n");
-    out.push_str("#   cargo xtask gen-etf-oracle\n");
-    out.push_str("#\n");
-    out.push_str(&format!("# OTP release: {otp_release}\n"));
-    out.push_str("# Probe:       crates/xtask/oracles/etf/probe.erl\n");
-    out.push_str("# Inputs:      crates/xtask/oracles/etf/inputs.toml\n");
-    out.push_str("#\n");
-    out.push_str("# Schema:\n");
-    out.push_str("#   [[entry]]\n");
-    out.push_str("#   description  -- human-readable label for the term being encoded\n");
-    out.push_str(
-        "#   source       -- Erlang source text fed to erl_scan + erl_parse + term_to_binary/1\n",
+    let header = format!(
+        "# etf_oracle.toml -- committed differential oracle for rizer-etf\n\
+         #\n\
+         # DO NOT HAND-EDIT. Regenerate with:\n\
+         #   cargo xtask gen-etf-oracle\n\
+         #\n\
+         # OTP release: {release}\n\
+         # Probe:       crates/xtask/oracles/etf/probe.erl\n\
+         # Inputs:      crates/xtask/oracles/etf/inputs.toml\n\
+         #\n\
+         # Schema:\n\
+         #   [[entry]]\n\
+         #   description  -- human-readable label for the term being encoded\n\
+         #   source       -- Erlang source text fed to erl_scan + erl_parse + term_to_binary/1\n\
+         #   encoded_hex  -- hex-encoded bytes from term_to_binary/1 (includes 131 prefix)\n\
+         #\n\
+         # NOTE: Pid, Port, and Reference are absent -- they involve runtime\n\
+         # state not expressible in stable source. Covered by decode unit tests\n\
+         # and round-trip property tests.\n",
     );
-    out.push_str(
-        "#   encoded_hex  -- hex-encoded bytes from term_to_binary/1 (includes 131 prefix)\n",
+    let count = entries.len();
+    let body = render_body(entries)?;
+    write_oracle_file(&output, &header, &body)?;
+    eprintln!(
+        "wrote {} oracle entries to {} (OTP {release})",
+        count,
+        output.display()
     );
-    out.push_str("#\n");
-    out.push_str("# NOTE: Pid, Port, and Reference are absent -- they involve runtime\n");
-    out.push_str("# state not expressible in stable source. Covered by decode unit tests\n");
-    out.push_str("# and round-trip property tests.\n");
-    out.push('\n');
-    out.push_str(&body);
-    Ok(out)
+    Ok(())
 }
