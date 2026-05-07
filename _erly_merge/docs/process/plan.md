@@ -21,37 +21,26 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Phase 2 item 13: rizer-cookie implementation.**
+**Phase 2 next chunk: `rizer-erl-ast` (the last phase-2 crate).**
 
-Items 11 (scope doc) + 12 (skeleton) landed. Item 13 fills in
-the body: path resolution, permission check, content
-validation, and the unit + permission tests. ADR 0008 oracle
-follows in item 14.
+`rizer-cookie` v0.1 closed in this commit. Three phase-2 crates
+are now at `v0.1 ready`: rizer-etf, rizer-beam-format, rizer-cookie.
+rizer-erl-ast is the last:
 
-- Implement `read_from_path(path: &Path) -> Result<Cookie, CookieError>`:
-  open file, fetch `Metadata`, validate file type is regular,
-  validate Unix permission bits (`mode & 0o077 == 0`), read
-  body, validate against OTP's `check_cookie/check_cookie1`
-  rules, construct `Atom::from_utf8(body)`, wrap in `Cookie`.
-- Implement `read_default()`: resolve `$HOME` via
-  `std::env::var("HOME")`, append `.erlang.cookie`, delegate
-  to `read_from_path`. If `$HOME` unset, return
-  `CookieError::NotFound` (the XDG fallback is documented as
-  v0.2 in scope-doc Open question 2).
-- Unit tests: each `check_cookie` reject path against
-  hand-built body strings (empty, all-whitespace, single
-  printable char, body + newline, body + CRLF, body + space,
-  non-printable byte mid-body, length cap edge).
-- Permission tests: write a temp cookie file at known modes
-  (0o600, 0o644, 0o400, 0o400|0o010), verify acceptance per
-  the rule. Skip on Windows.
-- Real-fixture happy path: a committed cookie file under
-  `crates/rizer-cookie/tests/fixtures/` with known content
-  and 0o600 mode. Note: git can't preserve mode bits across
-  clones portably; the test sets the mode at runtime before
-  reading.
-- All five gates green.
-- Item 14 (oracle) and item 15 (v0.1 closeout) follow.
+- Erlang abstract format AST + parser from the form list inside
+  a `Dbgi` blob. References: `lib/stdlib/src/erl_parse.yrl`,
+  `erl_parse(3)`. Bigger crate than rizer-cookie -- abstract-form
+  shape is non-trivial; round-trip property and structural pretty
+  printing are real work.
+- Depends on `rizer-symbols` and `rizer-etf` (Dbgi term -> form
+  list), and consumes `DebugInfo::Erlang { abstract_code, ... }`
+  from `rizer-beam-format` indirectly (consumers do the chunk
+  read first, then hand the abstract_code Term to rizer-erl-ast).
+- Layer 2 (same as siblings; ADR 0009 same-layer DAG with
+  rizer-etf and rizer-beam-format).
+
+Pull into *Now* as the next working chunk: scope doc first per
+ADR 0005, then skeleton, implementation, oracle, v0.1 closeout.
 
 Item 8 closed in commits e267070, 46427d3, 39a507a, 468b322.
 Item 9 adds the round-trip encoder and the beam_lib-driven oracle.

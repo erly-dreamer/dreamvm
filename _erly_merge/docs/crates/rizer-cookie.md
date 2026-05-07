@@ -1,6 +1,6 @@
 # rizer-cookie
 
-Status: not started
+Status: v0.1 ready
 Layer: 2 (see xtask layer map; depends on `rizer-symbols`)
 
 ## What this crate is
@@ -125,10 +125,15 @@ message without pulling in a full `std::fs::FileType` re-export.
   `check_cookie1/2` exactly: printable-ASCII body
   (`0x20..=0x7E`), trailing whitespace stripped (`\n`, `\r`,
   space), non-empty body required.
-- Real-fixture tests with committed cookie files of known
-  contents under `crates/rizer-cookie/tests/fixtures/`.
-  Permission-rejection tests use temp files since git cannot
-  store mode bits portably.
+- Tests stage cookie files into temp directories at runtime
+  (via `tempfile`) rather than committing them under
+  `crates/rizer-cookie/tests/fixtures/`. Git does not preserve
+  Unix mode bits portably, and the cookie's mode is part of
+  what the validator checks; committing fixtures would force
+  every test that exercises permission rules to do its own
+  `set_permissions` dance anyway. The runtime-staged approach
+  applies uniformly to both the unit tests and the differential
+  oracle test.
 - Differential test against OTP's `auth:read_cookie/0`-shaped
   semantics: an `escript` probe that exercises a curated set
   of cookie-file-shaped inputs and reports the OTP outcome;
@@ -174,14 +179,15 @@ message without pulling in a full `std::fs::FileType` re-export.
   same logic OTP uses (`check_cookie` + `check_attributes`)
   and emits an outcome verdict per input. Oracle test
   asserts our outcome matches per case.
-- **Real fixtures.** A handful of committed cookie files
-  with known contents under
-  `crates/rizer-cookie/tests/fixtures/`: the canonical
-  20-character form, an unusual but valid form (e.g. one
-  with non-default trailing whitespace), and an
-  ASCII-edge-case form. Permission-related fixtures cannot
-  be committed (git does not preserve mode bits portably);
-  those tests build temp files at runtime.
+- **Real fixtures.** Staged at runtime via `tempfile` rather
+  than committed: every test that exercises a cookie's
+  validation needs both content and a specific Unix mode, and
+  git does not preserve mode bits portably. The runtime-
+  staged approach applies uniformly to unit tests, permission
+  tests, the realistic `read_default` test (HOME pointed at a
+  temp dir), and the differential oracle test. The
+  `tests/fixtures/cookie_oracle.toml` file IS committed --
+  it's the regenerated oracle output, not a fixture file.
 
 ## Runtime stance
 
@@ -222,21 +228,19 @@ permission-check is suitable for any runtime.
    cap on cookie length beyond the atom-name 255-character
    limit. v0.1 inherits whatever `Atom::from_utf8` enforces.
    Re-evaluate if a consumer wants stricter validation.
-5. **Oracle input-passing protocol.** The existing oracle
-   infrastructure (atom, ETF, beam-format) passes inputs as
-   stdin text lines and gets one output line per input.
-   Cookie validation is filesystem-shaped: permissions live
-   on the inode, not the content, so a stdin-only protocol
-   cannot exercise the `BadPermissions` reject case. Two
-   options: (a) the probe writes temp files in a known
-   directory and validates them in-place, with the xtask
-   passing a shared temp-dir path; (b) inputs.toml gains a
-   `mode` field per entry and the xtask creates each temp
-   file with the declared mode before invoking the probe.
-   Decide during item 3 (implementation) when the oracle
-   probe lands; the unit-test suite covers permission
-   variants without an oracle if the design ends up too
-   awkward to nail down at v0.1.
+5. **~~Oracle input-passing protocol.~~** RESOLVED at item 14.
+   Option (b) chosen: inputs.toml declares `content_hex` +
+   `mode` per entry, the xtask materialises temp files with
+   those properties, and the probe (which is a verbatim copy
+   of OTP's `auth.erl` validation functions) reads the paths
+   from stdin and emits a verdict line per file. The temp
+   directory is created and torn down within a single
+   `gen-cookie-oracle` run.
+6. **Committed fixture files.** Pre-considered and decided
+   against in v0.1: see Test strategy. Re-evaluate if a
+   consumer surfaces a workflow where setting modes at
+   runtime is awkward (a system test against a real BEAM
+   installation, perhaps).
 
 ## Notes on design choices
 
