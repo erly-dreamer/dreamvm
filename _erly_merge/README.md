@@ -23,9 +23,10 @@ See `docs/README.md` for navigation,
 
 ## Status
 
-Pre-1.0. No backwards-compatibility commitments. No publication
-to crates.io until each foundation crate hits 1.0 and has a real
-external consumer (see `docs/decisions/0007-versioning-and-stability.md`).
+Pre-1.0. No backwards-compatibility commitments. Each crate's
+publication to crates.io is gated per-crate on (1) hitting 1.0
+per its scope doc, and (2) a real external consumer asking for
+it. See `docs/decisions/0007-versioning-and-stability.md`.
 
 ## See elsewhere for
 

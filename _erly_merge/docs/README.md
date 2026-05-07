@@ -17,6 +17,8 @@ Navigation guide for the design, stewardship, and decision docs.
 
 ## Layout
 
+- `process/` -- working loop and rolling plan. The hot path read
+  every session.
 - `stewardship/` -- goals, non-goals, trust model, what we decline.
 - `decisions/` -- ADRs. Dated and superseded by replacement files,
   never silently rewritten.

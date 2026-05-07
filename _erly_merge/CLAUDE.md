@@ -73,7 +73,7 @@ Summary:
   not I/O drivers. Runtime choice (sync, threaded, async) lives
   at the application layer.
 - Identity types defined once: atoms, modules, terms, file ids
-  all live in `rizer-symbols` (or its successor).
+  all live in `rizer-symbols`.
 - Pre-1.0: no backcompat, right design wins, dead variants get
   deleted.
 
@@ -122,16 +122,26 @@ Module paths inside a crate do not repeat the prefix.
 
 ## Reading order for an agent
 
+For execution (most sessions):
+
 1. This file.
-2. `docs/stewardship/README.md` -> goals, non-goals, trust model.
-3. `docs/decisions/README.md` -> ADR index, then any ADRs touching
-   the area you're working on.
-4. `docs/design/00-overview.md` -> ecosystem vision, planned tiers.
-5. `docs/design/01-architecture.md` -> crate map and dataflow.
-6. `docs/by-design.md` for specific callouts.
-7. The scope doc for the crate you are touching:
+2. `docs/process/loop.md` -> the working loop. Then
+   `docs/process/plan.md` for the current *Now* item.
+3. The scope doc for the crate you are touching:
    `docs/crates/<name>.md`.
-8. `git log --oneline -50` -> recent activity.
+
+For deeper orientation (when designing or evaluating proposals):
+
+4. `docs/stewardship/README.md` -> goals, non-goals, trust model.
+5. `docs/decisions/README.md` -> ADR index, then any ADRs touching
+   the area you're working on.
+6. `docs/design/00-overview.md` -> ecosystem vision, planned tiers.
+7. `docs/design/01-architecture.md` -> crate map and dataflow.
+8. `docs/design/02-roadmap.md` -> per-crate sequence and scope.
+9. `docs/design/03-axes-of-growth.md` -> framework for evaluating
+   proposed crates.
+10. `docs/by-design.md` for specific callouts.
+11. `git log --oneline -50` -> recent activity.
 
 ## Common pitfalls
 

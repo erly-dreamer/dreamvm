@@ -56,9 +56,12 @@ tool builders who do.
 - Not a Rust LSP for Erlang specifically. `ELP` from WhatsApp is
   that. We may produce LSP servers for our own analysers; we are
   not an LSP framework.
-- Not a static analyser ourselves. `dialyzer`, `eqWAlizer`, and
-  `diarizer` are static analysers; we provide primitives a static
-  analyser can be built on.
+- Not, as a project, a static analyser. The rizer toolbox does
+  not ship "the rizer analyser" as its identity. Analysers built
+  *on* rizer (such as a future `rizer-checker` once a second
+  consumer for the type lattice materialises) are first-class
+  applications in the toolbox. For working static analysers
+  today, see `dialyzer`, `eqWAlizer`, and `diarizer`.
 
 Saying no to the wrong asks is part of the contract. The list
 above is the canonical "see X for that" reference.
@@ -147,9 +150,11 @@ What this means in practice:
   analyses (e.g. macro-hygiene checks) are a separate
   contribution; Gleam-specific analyses (e.g. effect tracking
   through `Result`) are a separate contribution.
-- Identity types come from Erlang (atoms are atoms, modules are
-  atoms with `Elixir.` prefix or Gleam slash-paths). The cross-
-  language conversions live in `rizer-symbols`.
+- Identity types come from Erlang. Atoms are atoms; module-atom
+  encoding differs by language (Elixir prefixes with `Elixir.`;
+  Gleam has its own canonical encoding for nested modules). The
+  cross-language conversions live in `rizer-symbols`; consult
+  diarizer's existing implementation when wiring them.
 
 This asymmetry is **by design**, not a deficiency. Asking us to
 "treat Gleam as a first-class peer of Erlang in the type lattice"

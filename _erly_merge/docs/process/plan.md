@@ -40,7 +40,9 @@ Tasks:
   decoding; real-fixture test using atom tables from real BEAMs.
 
 Definition of done for this item: scope doc lands, reads
-consistently with ADR 0004 / 0005 / 0006, gates green.
+consistently with ADR 0004 / 0005 / 0006, `cargo fmt --check` and
+`cargo xtask check-layers` clean (build / test / clippy do not
+apply to a doc-only commit).
 
 ## Up next
 
@@ -106,7 +108,8 @@ runs.
   phase 1, item 3.
 - **`Pid` ergonomics.** Phantom-typed "trusted vs untrusted"
   distinction, or a single type with construction discipline?
-  Decide during phase 1, items 4-7.
+  Decide during the rest-of-phase-1 work (`Pid` / `Port` / `Ref`
+  / `NodeName`, currently in *Soon*).
 - **Differential-test harness portability.** Requires an OTP
   install; CI is fine, contributor environments may not be.
   Decide when the first format crate needs the harness.

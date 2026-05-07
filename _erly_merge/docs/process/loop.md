@@ -8,7 +8,8 @@ Target: <=200 lines. Content over budget is a smell, not a victory.
 ## At a glance
 
 1. **Read context.** This file, `plan.md`, and any scope doc for
-   the crate at hand.
+   the crate at hand. (Project-wide bootstrap is auto-loaded by
+   the harness; you do not need to fetch it manually.)
 2. **Identify Now.** Find the *Now* item in `plan.md`. Confirm its
    definition of done.
 3. **Do the work.** Follow project disciplines (sans-io, layered,
