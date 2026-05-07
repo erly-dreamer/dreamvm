@@ -21,7 +21,42 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Phase 2, item 8c: `Line` chunk decoder for `rizer-beam-format`.**
+**Phase 2, item 8d: `LitT` chunk decoder for `rizer-beam-format`.**
+
+8a-8c landed in commits e267070, 46427d3, 39a507a. 8d closes
+item 8 with the literal table.
+
+- Wire format per `lib/compiler/src/beam_asm.erl::build_literal_chunk/2`:
+  ```
+  <<MarkerOrSize:32, Body/binary>>
+  ```
+  - MarkerOrSize == 0: OTP 28+ uncompressed. Body is the literal
+    table directly.
+  - MarkerOrSize != 0: OTP 27 and earlier. Body is zlib-compressed;
+    MarkerOrSize is the original byte size for sanity-checking.
+  - The literal table itself: `<<NumLits:32, [<<N:32, Term:N/binary>>]>>`
+    where each Term is a term_to_binary-with-prefix blob.
+- Add `literals() -> Option<Result<Vec<Term>, BeamError>>` on
+  ParsedBeam.
+- Use `flate2::read::ZlibDecoder` for the OTP 27 compressed
+  branch. Wrap io::Error as `BeamError::Decompress { chunk:
+  *b"LitT", message }`.
+- After decompression (or directly for uncompressed), walk the
+  literal table: read NumLits, then for each entry read N:32 and
+  decode the next N bytes via `rizer_etf::decode_with_prefix`.
+  ETF errors wrap as `EtfDecode { chunk: *b"LitT", source }`.
+- Pre-allocation cap at `num_lits.min(remaining_bytes / 5)` (each
+  literal is at least 5 bytes: 4-byte length + 1-byte ETF version).
+- Reject paths via UnexpectedTermShape: header truncated,
+  num_lits-driven entry walk overruns, individual entry length
+  overruns. ETF failures via EtfDecode. Decompression failures
+  via Decompress.
+- Tests: hand-construct uncompressed and compressed payloads with
+  small literal tables. Reject paths for truncation, bad
+  decompression, ETF decode failure. Real-fixture test against
+  test_simple.beam (which uses OTP 28+ uncompressed form).
+- All five gates green.
+- Item 9 (encoder + ADR 0008 oracle) follows; item 10 closes v0.1.
 
 Item 8 is split: 8a (ExpT/ImpT/LocT + Attr/CInf/Docs), 8b (Dbgi)
 landed in commits e267070 and 46427d3. 8c is `Line`; 8d is `LitT`.

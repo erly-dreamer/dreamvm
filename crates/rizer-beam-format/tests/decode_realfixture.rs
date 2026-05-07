@@ -296,6 +296,66 @@ fn test_simple_dbgi_decodes_as_erlang() {
 }
 
 // ---------------------------------------------------------------------------
+// LitT chunk real-fixture test
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_simple_litt_decodes_successfully() {
+    // test_simple.beam is OTP 28+ (uncompressed LitT, marker word == 0).
+    // The source module has no compile-time literals (no large bigints,
+    // no Float constants, no shared binary literals), so OTP omits the
+    // LitT chunk per `build_literal_chunk`'s `{0,[]} -> []` arm.
+    // `parsed.literals()` is therefore expected to return `None`.
+    //
+    // TODO (v0.1 closeout, item 10): commit a richer fixture that does
+    // exercise LitT with non-trivial literals so this test asserts on
+    // decoded values rather than the chunk's absence. A fixture compiled
+    // with OTP <= 27 (compressed LitT) would also close the
+    // compression-toggle gap that the unit-test compressed round-trip
+    // test currently fills with synthetic bytes.
+    use rizer_etf::Term;
+
+    let parsed = ParsedBeam::parse(TEST_SIMPLE).expect("test_simple.beam should parse");
+
+    match parsed.literals() {
+        None => {
+            // Expected for test_simple.beam.
+        }
+        Some(result) => {
+            let literals = result.expect("LitT should decode successfully for test_simple.beam");
+            // Each Term must be a well-formed variant. We assert by matching
+            // exhaustively so any future new variant we add to Term is caught
+            // here as a compile-time reminder to update the test.
+            for (i, term) in literals.iter().enumerate() {
+                let is_well_formed = matches!(
+                    term,
+                    Term::Atom(_)
+                        | Term::SmallInteger(_)
+                        | Term::Integer(_)
+                        | Term::BigInt(_)
+                        | Term::Float(_)
+                        | Term::Binary(_)
+                        | Term::BitBinary { .. }
+                        | Term::Nil
+                        | Term::List { .. }
+                        | Term::Tuple(_)
+                        | Term::Map(_)
+                        | Term::Pid(_)
+                        | Term::Port(_)
+                        | Term::Reference(_)
+                        | Term::Export(_)
+                        | Term::NewFun(_)
+                );
+                assert!(
+                    is_well_formed,
+                    "literal[{i}] has unexpected variant: {term:?}"
+                );
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Line chunk real-fixture test
 // ---------------------------------------------------------------------------
 

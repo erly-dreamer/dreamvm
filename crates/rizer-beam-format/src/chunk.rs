@@ -505,6 +505,159 @@ pub(crate) fn decode_line(data: &[u8]) -> Result<LineTable, BeamError> {
 }
 
 // ---------------------------------------------------------------------------
+// LitT chunk decoder
+// ---------------------------------------------------------------------------
+
+/// Decode a `LitT` chunk payload into a `Vec<Term>`.
+///
+/// Wire format:
+/// ```text
+/// <<MarkerOrSize:32, Body/binary>>
+/// ```
+///
+/// - `MarkerOrSize == 0` (OTP 28+): `Body` is the literal table directly
+///   (uncompressed form).
+/// - `MarkerOrSize != 0` (OTP 27 and earlier): `Body` is a zlib-compressed
+///   blob; `MarkerOrSize` is the *original* byte size used for a sanity
+///   check after decompression.
+///
+/// The literal table itself is:
+/// ```text
+/// <<NumLits:32, [<<EntrySize:32, EtfBlob:EntrySize/binary>>]>>
+/// ```
+/// Each `EtfBlob` is a complete `term_to_binary/1` payload (with leading
+/// version byte 131). Decodes via `rizer_etf::decode_with_prefix`.
+pub(crate) fn decode_litt(data: &[u8]) -> Result<Vec<Term>, BeamError> {
+    if data.len() < 4 {
+        return Err(BeamError::UnexpectedTermShape {
+            chunk: *b"LitT",
+            detail: format!(
+                "LitT chunk too short for marker word: {} bytes available, 4 required",
+                data.len()
+            ),
+        });
+    }
+
+    let marker_or_size = u32::from_be_bytes(data[0..4].try_into().unwrap());
+
+    if marker_or_size == 0 {
+        // OTP 28+ uncompressed: literal table starts at offset 4.
+        decode_literal_table(&data[4..])
+    } else {
+        // OTP 27 and earlier: zlib-compressed body. Two layers of
+        // defense against a zlib-bomb DoS:
+        //   1. Reject markers above MAX_LITERAL_TABLE_SIZE up front --
+        //      prevents the worst-case Vec::with_capacity allocation.
+        //   2. Cap the decoder at marker_or_size + 1 via Read::take so
+        //      a payload that inflates beyond the declared size hits
+        //      the sanity-check mismatch with a clean error rather
+        //      than silently growing.
+        // 64 MiB is generous: real OTP modules with extreme literal
+        // tables are still single-digit MiB.
+        const MAX_LITERAL_TABLE_SIZE: u32 = 64 * 1024 * 1024;
+        if marker_or_size > MAX_LITERAL_TABLE_SIZE {
+            return Err(BeamError::UnexpectedTermShape {
+                chunk: *b"LitT",
+                detail: format!(
+                    "LitT marker_or_size {marker_or_size} exceeds {MAX_LITERAL_TABLE_SIZE}-byte cap"
+                ),
+            });
+        }
+
+        use std::io::Read as _;
+        let compressed = &data[4..];
+        let expected_size = marker_or_size as usize;
+        let take_cap = (marker_or_size as u64).saturating_add(1);
+        let mut decoder = flate2::read::ZlibDecoder::new(compressed).take(take_cap);
+        let mut decompressed: Vec<u8> = Vec::with_capacity(expected_size);
+        decoder
+            .read_to_end(&mut decompressed)
+            .map_err(|e| BeamError::Decompress {
+                chunk: *b"LitT",
+                message: e.to_string(),
+            })?;
+
+        if decompressed.len() != expected_size {
+            return Err(BeamError::UnexpectedTermShape {
+                chunk: *b"LitT",
+                detail: format!(
+                    "LitT decompressed size mismatch: marker claimed {expected_size} bytes, \
+                     got {} bytes",
+                    decompressed.len()
+                ),
+            });
+        }
+
+        decode_literal_table(&decompressed)
+    }
+}
+
+/// Decode the literal table body (after any decompression).
+///
+/// Layout: `<<NumLits:32, [<<EntrySize:32, EtfBlob:EntrySize/binary>>]>>`.
+fn decode_literal_table(table: &[u8]) -> Result<Vec<Term>, BeamError> {
+    if table.len() < 4 {
+        return Err(BeamError::UnexpectedTermShape {
+            chunk: *b"LitT",
+            detail: "literal table missing num_lits header".to_string(),
+        });
+    }
+
+    let num_lits = u32::from_be_bytes(table[0..4].try_into().unwrap()) as usize;
+    // Pre-allocation cap: each literal is at least 5 bytes (4-byte length + 1-byte ETF version).
+    let cap = num_lits.min((table.len().saturating_sub(4)) / 5);
+    let mut literals: Vec<Term> = Vec::with_capacity(cap);
+
+    let mut pos = 4usize;
+    for i in 0..num_lits {
+        // Read the 4-byte entry size.
+        if pos + 4 > table.len() {
+            return Err(BeamError::UnexpectedTermShape {
+                chunk: *b"LitT",
+                detail: format!(
+                    "LitT literal table truncated: entry {i} size header at offset {pos} \
+                     extends past table end ({} bytes total)",
+                    table.len()
+                ),
+            });
+        }
+        let entry_size = u32::from_be_bytes(table[pos..pos + 4].try_into().unwrap()) as usize;
+        pos += 4;
+
+        // Bounds-check the ETF blob.
+        let blob_end = pos.checked_add(entry_size).ok_or_else(|| {
+            BeamError::UnexpectedTermShape {
+                chunk: *b"LitT",
+                detail: format!(
+                    "LitT literal table entry {i}: entry_size {entry_size} overflows offset arithmetic"
+                ),
+            }
+        })?;
+        if blob_end > table.len() {
+            return Err(BeamError::UnexpectedTermShape {
+                chunk: *b"LitT",
+                detail: format!(
+                    "LitT literal table entry {i}: entry_size {entry_size} at offset {pos} \
+                     extends past table end ({} bytes total)",
+                    table.len()
+                ),
+            });
+        }
+
+        let term = rizer_etf::decode_with_prefix(&table[pos..blob_end]).map_err(|source| {
+            BeamError::EtfDecode {
+                chunk: *b"LitT",
+                source,
+            }
+        })?;
+        literals.push(term);
+        pos = blob_end;
+    }
+
+    Ok(literals)
+}
+
+// ---------------------------------------------------------------------------
 // ETF-blob chunk decoder
 // ---------------------------------------------------------------------------
 

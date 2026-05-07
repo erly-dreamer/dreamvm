@@ -15,7 +15,7 @@
 //! tree.
 
 use crate::chunk::{
-    decode_dbgi, decode_etf_blob, decode_expt, decode_impt, decode_line, decode_loct,
+    decode_dbgi, decode_etf_blob, decode_expt, decode_impt, decode_line, decode_litt, decode_loct,
 };
 use crate::error::BeamError;
 use rizer_etf::Term;
@@ -241,6 +241,21 @@ impl<'a> ParsedBeam<'a> {
     pub fn documentation(&self) -> Option<Result<Term, BeamError>> {
         self.chunk(b"Docs")
             .map(|c| decode_etf_blob(*b"Docs", c.data))
+    }
+
+    /// Decoded `LitT` (literal table) chunk, or `None` if absent.
+    ///
+    /// Both the OTP-27-and-earlier zlib-compressed form and the OTP-28+
+    /// uncompressed form are handled transparently. The leading `u32` word
+    /// is the discriminant: `0` means uncompressed; any other value is the
+    /// original-byte-size header for the compressed body.
+    ///
+    /// Returns `None` when the chunk is not present (modules with no
+    /// literals in the source do not emit a `LitT` chunk). The inner
+    /// `Result` carries decode or decompression errors when the chunk is
+    /// present but malformed.
+    pub fn literals(&self) -> Option<Result<Vec<Term>, BeamError>> {
+        self.chunk(b"LitT").map(|c| decode_litt(c.data))
     }
 
     /// Re-emit a BEAM file from the parsed value.

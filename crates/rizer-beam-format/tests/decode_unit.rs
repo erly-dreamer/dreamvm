@@ -1480,3 +1480,335 @@ fn parse_line_nbyte_form() {
     assert_eq!(table.entries[0].line, 100000);
     assert_eq!(table.entries[0].file_index, 0);
 }
+
+// ---------------------------------------------------------------------------
+// LitT chunk decoder tests
+// ---------------------------------------------------------------------------
+//
+// Wire format for the full chunk:
+//   <<MarkerOrSize:32, Body/binary>>
+//   - MarkerOrSize == 0: OTP 28+; Body is the literal table directly.
+//   - MarkerOrSize != 0: OTP 27 and earlier; Body is zlib-compressed;
+//     MarkerOrSize is the original byte size (sanity-check after decompression).
+//
+// Literal table body:
+//   <<NumLits:32, [<<EntrySize:32, EtfBlob:EntrySize/binary>>]>>
+//
+// Each EtfBlob is a complete term_to_binary/1 payload (leading 131 byte).
+
+/// Encode a list of Terms into the LitT inner table format:
+/// `<<NumLits:32, [<<EntrySize:32, EtfBlob>>]>>`.
+fn build_literal_table(literals: &[rizer_etf::Term]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&(literals.len() as u32).to_be_bytes());
+    for term in literals {
+        let blob = rizer_etf::encode_with_prefix(term);
+        out.extend_from_slice(&(blob.len() as u32).to_be_bytes());
+        out.extend_from_slice(&blob);
+    }
+    out
+}
+
+/// Wrap a literal table in the uncompressed LitT chunk envelope:
+/// `<<0:32, Body/binary>>`.
+fn build_litt_uncompressed(table: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&0u32.to_be_bytes()); // marker = 0 -> uncompressed
+    out.extend_from_slice(table);
+    out
+}
+
+/// Wrap a literal table in the OTP-27-style compressed LitT chunk envelope:
+/// `<<OriginalSize:32, ZlibCompressedBody>>`.
+fn build_litt_compressed(table: &[u8]) -> Vec<u8> {
+    use flate2::write::ZlibEncoder;
+    use std::io::Write as _;
+    let original_size = table.len() as u32;
+    let mut enc = ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    enc.write_all(table).unwrap();
+    let compressed = enc.finish().unwrap();
+    let mut out = Vec::new();
+    out.extend_from_slice(&original_size.to_be_bytes());
+    out.extend_from_slice(&compressed);
+    out
+}
+
+/// Build a minimal valid BEAM with a LitT chunk payload injected.
+fn beam_with_litt(litt_payload: &[u8]) -> Vec<u8> {
+    let atu8 = build_atu8(&["mymod"]);
+    build_beam(&[
+        (b"AtU8", &atu8),
+        (b"Code", &[]),
+        (b"ExpT", &[]),
+        (b"ImpT", &[]),
+        (b"StrT", &[]),
+        (b"LitT", litt_payload),
+    ])
+}
+
+#[test]
+fn parse_litt_absent() {
+    // LitT chunk not present in the BEAM: literals() returns None.
+    let beam_bytes = minimal_valid_beam();
+    let parsed = ParsedBeam::parse(&beam_bytes).expect("should parse");
+    assert!(
+        parsed.literals().is_none(),
+        "expected None for absent LitT chunk"
+    );
+}
+
+#[test]
+fn parse_litt_uncompressed_empty() {
+    // LitT with num_lits = 0. Decoded vec should be empty.
+    let table = build_literal_table(&[]);
+    let chunk = build_litt_uncompressed(&table);
+    let beam = beam_with_litt(&chunk);
+    let parsed = ParsedBeam::parse(&beam).expect("should parse");
+    let literals = parsed
+        .literals()
+        .expect("LitT chunk should be present")
+        .expect("LitT should decode");
+    assert!(
+        literals.is_empty(),
+        "expected empty literals, got {literals:?}"
+    );
+}
+
+#[test]
+fn parse_litt_uncompressed_one_atom() {
+    // Single literal: the atom `foo`. Round-trip via uncompressed envelope.
+    use rizer_etf::Term;
+    use rizer_symbols::Atom;
+
+    let foo = Term::Atom(Atom::from_utf8(b"foo").unwrap());
+    let table = build_literal_table(std::slice::from_ref(&foo));
+    let chunk = build_litt_uncompressed(&table);
+    let beam = beam_with_litt(&chunk);
+    let parsed = ParsedBeam::parse(&beam).expect("should parse");
+    let literals = parsed
+        .literals()
+        .expect("LitT chunk should be present")
+        .expect("LitT should decode");
+    assert_eq!(literals.len(), 1, "expected 1 literal");
+    assert_eq!(literals[0], foo, "decoded literal should match original");
+}
+
+#[test]
+fn parse_litt_uncompressed_mixed() {
+    // Multiple literals exercising every ETF variant a real OTP module
+    // is likely to embed in its literal table: small int, int, atom,
+    // binary, tuple, proper list, improper list, float, map.
+    use rizer_etf::{EtfFloat, Term};
+    use rizer_symbols::Atom;
+
+    let originals = vec![
+        Term::SmallInteger(7),
+        Term::Integer(42),
+        Term::Atom(Atom::from_utf8(b"smeg").unwrap()),
+        Term::Binary(b"holly".to_vec()),
+        Term::Tuple(vec![
+            Term::Atom(Atom::from_utf8(b"red").unwrap()),
+            Term::Integer(3),
+        ]),
+        Term::List {
+            elements: vec![Term::SmallInteger(1), Term::SmallInteger(2)],
+            tail: Box::new(Term::Nil),
+        },
+        Term::Float(EtfFloat::from(2.5_f64)),
+        Term::Map(vec![(
+            Term::Atom(Atom::from_utf8(b"key").unwrap()),
+            Term::Integer(1),
+        )]),
+    ];
+    let table = build_literal_table(&originals);
+    let chunk = build_litt_uncompressed(&table);
+    let beam = beam_with_litt(&chunk);
+    let parsed = ParsedBeam::parse(&beam).expect("should parse");
+    let literals = parsed
+        .literals()
+        .expect("LitT chunk should be present")
+        .expect("LitT should decode");
+    assert_eq!(literals.len(), originals.len(), "literal count mismatch");
+    for (i, (got, expected)) in literals.iter().zip(originals.iter()).enumerate() {
+        assert_eq!(
+            got, expected,
+            "literal[{i}] mismatch: got {got:?}, expected {expected:?}"
+        );
+    }
+}
+
+#[test]
+fn parse_litt_marker_exceeds_cap() {
+    // Hostile marker_or_size of 0x40_00_00_01 (64 MiB + 1) -- above the
+    // MAX_LITERAL_TABLE_SIZE cap. Must reject before any decompression
+    // is attempted.
+    let mut payload: Vec<u8> = Vec::new();
+    payload.extend_from_slice(&0x4000_0001u32.to_be_bytes());
+    payload.extend_from_slice(&[0u8; 16]); // some bytes; never read
+
+    let beam = beam_with_litt(&payload);
+    let parsed = ParsedBeam::parse(&beam).expect("should parse");
+    let result = parsed.literals().expect("LitT chunk should be present");
+    assert!(
+        matches!(result, Err(BeamError::UnexpectedTermShape { chunk, .. }) if &chunk == b"LitT"),
+        "expected UnexpectedTermShape for over-cap marker, got {result:?}"
+    );
+}
+
+#[test]
+fn parse_litt_compressed_round_trip() {
+    // Same mixed literals, but wrapped in the OTP-27-style compressed
+    // envelope. Decoded result should match the uncompressed round-trip.
+    //
+    // TODO (v0.1 closeout, item 10): this test compresses with `flate2`
+    // and decompresses with `flate2`, so it does NOT verify interop
+    // with OTP's `zlib:compress/1`. Closing that gap requires a real
+    // pre-OTP-28 BEAM fixture in the realfixture suite.
+    use rizer_etf::Term;
+    use rizer_symbols::Atom;
+
+    let atom_lit = Term::Atom(Atom::from_utf8(b"rimmer").unwrap());
+    let int_lit = Term::Integer(1001);
+    let bin_lit = Term::Binary(b"starbug".to_vec());
+    let tuple_lit = Term::Tuple(vec![
+        Term::Atom(Atom::from_utf8(b"cat").unwrap()),
+        Term::Integer(9),
+    ]);
+
+    let originals = vec![
+        atom_lit.clone(),
+        int_lit.clone(),
+        bin_lit.clone(),
+        tuple_lit.clone(),
+    ];
+    let table = build_literal_table(&originals);
+    let chunk = build_litt_compressed(&table);
+    let beam = beam_with_litt(&chunk);
+    let parsed = ParsedBeam::parse(&beam).expect("should parse");
+    let literals = parsed
+        .literals()
+        .expect("LitT chunk should be present")
+        .expect("LitT should decode");
+    assert_eq!(
+        literals.len(),
+        4,
+        "expected 4 literals from compressed LitT"
+    );
+    for (i, (got, expected)) in literals.iter().zip(originals.iter()).enumerate() {
+        assert_eq!(
+            got, expected,
+            "literal[{i}] mismatch in compressed round-trip: got {got:?}, expected {expected:?}"
+        );
+    }
+}
+
+#[test]
+fn parse_litt_truncated_marker() {
+    // LitT chunk has only 3 bytes -- no full 4-byte marker word.
+    // Expect UnexpectedTermShape.
+    let chunk: &[u8] = &[0, 0, 0]; // only 3 bytes
+    let beam = beam_with_litt(chunk);
+    let parsed = ParsedBeam::parse(&beam).expect("should parse");
+    let result = parsed.literals().expect("LitT chunk should be present");
+    assert!(
+        matches!(result, Err(BeamError::UnexpectedTermShape { chunk, .. }) if &chunk == b"LitT"),
+        "expected UnexpectedTermShape for truncated marker, got {result:?}"
+    );
+}
+
+#[test]
+fn parse_litt_truncated_table_header() {
+    // Marker = 0 (uncompressed) but only 2 bytes follow, so the num_lits
+    // word is not readable. Expect UnexpectedTermShape.
+    let mut chunk = Vec::new();
+    chunk.extend_from_slice(&0u32.to_be_bytes()); // marker = 0 (uncompressed)
+    chunk.extend_from_slice(&[0x00, 0x01]); // only 2 of 4 bytes for num_lits
+    let beam = beam_with_litt(&chunk);
+    let parsed = ParsedBeam::parse(&beam).expect("should parse");
+    let result = parsed.literals().expect("LitT chunk should be present");
+    assert!(
+        matches!(result, Err(BeamError::UnexpectedTermShape { chunk, .. }) if &chunk == b"LitT"),
+        "expected UnexpectedTermShape for truncated table header, got {result:?}"
+    );
+}
+
+#[test]
+fn parse_litt_entry_size_overruns() {
+    // Uncompressed: num_lits=1, entry_size=100, but only 5 bytes of blob
+    // follow. Expect UnexpectedTermShape.
+    let mut table = Vec::new();
+    table.extend_from_slice(&1u32.to_be_bytes()); // num_lits = 1
+    table.extend_from_slice(&100u32.to_be_bytes()); // entry_size = 100
+    table.extend_from_slice(&[131, 0, 0, 0, 0]); // only 5 bytes of ETF blob
+    let chunk = build_litt_uncompressed(&table);
+    let beam = beam_with_litt(&chunk);
+    let parsed = ParsedBeam::parse(&beam).expect("should parse");
+    let result = parsed.literals().expect("LitT chunk should be present");
+    assert!(
+        matches!(result, Err(BeamError::UnexpectedTermShape { chunk, .. }) if &chunk == b"LitT"),
+        "expected UnexpectedTermShape for entry_size overrun, got {result:?}"
+    );
+}
+
+#[test]
+fn parse_litt_compressed_size_mismatch() {
+    // Compressed LitT where the marker word (claimed original size) does not
+    // match the actual decompressed length. Expect UnexpectedTermShape.
+    use rizer_etf::Term;
+    use rizer_symbols::Atom;
+
+    let table = build_literal_table(&[Term::Atom(Atom::from_utf8(b"lister").unwrap())]);
+    // Build a correctly compressed buffer, but then overwrite the marker
+    // with a wrong size.
+    let correct_chunk = build_litt_compressed(&table);
+
+    // The first 4 bytes of correct_chunk are the original_size. Corrupt them.
+    let mut bad_chunk = correct_chunk;
+    let wrong_size = (table.len() as u32).wrapping_add(42);
+    bad_chunk[0..4].copy_from_slice(&wrong_size.to_be_bytes());
+
+    let beam = beam_with_litt(&bad_chunk);
+    let parsed = ParsedBeam::parse(&beam).expect("should parse");
+    let result = parsed.literals().expect("LitT chunk should be present");
+    assert!(
+        matches!(result, Err(BeamError::UnexpectedTermShape { chunk, .. }) if &chunk == b"LitT"),
+        "expected UnexpectedTermShape for size mismatch, got {result:?}"
+    );
+}
+
+#[test]
+fn parse_litt_decompress_failure() {
+    // Compressed envelope (marker != 0) with bytes that don't form a valid
+    // zlib stream. Expect BeamError::Decompress.
+    let mut chunk = Vec::new();
+    let claimed_size: u32 = 20;
+    chunk.extend_from_slice(&claimed_size.to_be_bytes()); // nonzero marker
+    chunk.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0xFF]); // not a zlib stream
+    let beam = beam_with_litt(&chunk);
+    let parsed = ParsedBeam::parse(&beam).expect("should parse");
+    let result = parsed.literals().expect("LitT chunk should be present");
+    assert!(
+        matches!(result, Err(BeamError::Decompress { chunk, .. }) if &chunk == b"LitT"),
+        "expected Decompress for bad zlib stream, got {result:?}"
+    );
+}
+
+#[test]
+fn parse_litt_etf_decode_failure() {
+    // Valid uncompressed envelope + table header, but the entry's ETF blob
+    // has an unknown tag (0xFF). Expect BeamError::EtfDecode with chunk=LitT.
+    let mut table = Vec::new();
+    table.extend_from_slice(&1u32.to_be_bytes()); // num_lits = 1
+    // 3-byte blob: version byte 131 + unknown tag 0xFF + one filler byte.
+    let bad_blob: &[u8] = &[131, 0xFF, 0x00];
+    table.extend_from_slice(&(bad_blob.len() as u32).to_be_bytes());
+    table.extend_from_slice(bad_blob);
+    let chunk = build_litt_uncompressed(&table);
+    let beam = beam_with_litt(&chunk);
+    let parsed = ParsedBeam::parse(&beam).expect("should parse");
+    let result = parsed.literals().expect("LitT chunk should be present");
+    assert!(
+        matches!(result, Err(BeamError::EtfDecode { chunk, .. }) if &chunk == b"LitT"),
+        "expected EtfDecode for malformed ETF blob, got {result:?}"
+    );
+}
