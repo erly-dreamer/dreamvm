@@ -21,17 +21,23 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Phase 2, item 5: scope doc for `rizer-beam-format`.**
+**Phase 2, item 6: skeleton for `rizer-beam-format` at layer 2.**
 
-- Per the roadmap, `rizer-beam-format` is the next phase-2 crate:
-  BEAM IFF container + chunk readers (AtU8, ExpT, ImpT, Attr,
-  CInf, Dbgi, Docs, LitT, Line, Type, Spec).
-- Write `docs/crates/rizer-beam-format.md` covering: what the
-  crate is, scope (chunk set, decode + encode entry points),
-  out of scope, definition of done for v0.1, performance budget,
-  test strategy (real fixtures, oracle vs beam_lib, property
-  tests), runtime stance (sans-io).
-- No code yet. Scope doc first, per ADR 0005.
+- Cargo manifest, layer-map entry under
+  `crates/xtask/src/main.rs::layer_map` (depends on
+  `rizer-symbols`, `rizer-etf`; same layer as `rizer-etf`).
+- Module skeleton matching the scope doc's surface:
+  `iff` (container parse + `BeamError`), `chunk` (decoders), and
+  `lib.rs` re-exports. No real implementation yet -- empty
+  modules with the public types declared so downstream items can
+  be staged independently.
+- All five gates green at the end (`cargo build`,
+  `cargo clippy --workspace --all-targets -- -D warnings`,
+  `cargo test --workspace`, `cargo fmt --check --all`,
+  `cargo xtask check-layers`).
+- The IFF parser, atom-table pre-decode, structural chunk
+  decoders, encoder, and oracle land in subsequent items per the
+  scope doc DoD; they are not in scope for the skeleton commit.
 
 ## Eventually
 
