@@ -296,6 +296,34 @@ fn test_simple_dbgi_decodes_as_erlang() {
 }
 
 // ---------------------------------------------------------------------------
+// Encoder round-trip tests (real fixtures)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_simple_round_trip() {
+    // parse(TEST_SIMPLE).encode() must be byte-identical to TEST_SIMPLE.
+    // OTP 28+ pads with zeros; the invariant holds for every modern-toolchain BEAM.
+    let parsed = ParsedBeam::parse(TEST_SIMPLE).expect("test_simple.beam should parse");
+    let reencoded = parsed.encode();
+    assert_eq!(
+        reencoded, TEST_SIMPLE,
+        "encode() should reproduce test_simple.beam byte-for-byte"
+    );
+}
+
+#[test]
+fn cross_lang_gleam_round_trip() {
+    // Same invariant for cross_lang_calls_gleam.beam.
+    let parsed =
+        ParsedBeam::parse(CROSS_LANG_GLEAM).expect("cross_lang_calls_gleam.beam should parse");
+    let reencoded = parsed.encode();
+    assert_eq!(
+        reencoded, CROSS_LANG_GLEAM,
+        "encode() should reproduce cross_lang_calls_gleam.beam byte-for-byte"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // LitT chunk real-fixture test
 // ---------------------------------------------------------------------------
 

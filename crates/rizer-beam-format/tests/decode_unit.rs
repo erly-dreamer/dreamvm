@@ -1812,3 +1812,20 @@ fn parse_litt_etf_decode_failure() {
         "expected EtfDecode for malformed ETF blob, got {result:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Encoder round-trip
+// ---------------------------------------------------------------------------
+
+#[test]
+fn parse_encode_round_trip() {
+    // Build a minimal BEAM via build_beam and verify that
+    // parse -> encode produces byte-identical output.
+    let original = minimal_valid_beam();
+    let parsed = ParsedBeam::parse(&original).expect("should parse");
+    let reencoded = parsed.encode();
+    assert_eq!(
+        reencoded, original,
+        "encode() should reproduce the original bytes byte-for-byte"
+    );
+}

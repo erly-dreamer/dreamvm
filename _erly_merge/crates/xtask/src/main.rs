@@ -3,23 +3,28 @@
 //! Usage: cargo xtask <subcommand>
 //!
 //! Subcommands:
-//!   preflight                Run every CI gate locally; fail fast on the first.
-//!   check-layers             Verify no crate depends upward on a higher-layer
-//!                            workspace crate. Same-layer DAGs are allowed per
-//!                            ADR 0009. The layer map below is authoritative.
-//!   gen-atom-oracle          Regenerate the rizer-symbols atom oracle by driving
-//!                            `oracles/atom/probe.erl` against the curated input set
-//!                            in `oracles/atom/inputs.toml`. Requires OTP on PATH
-//!                            (pinned via `mise.toml`). See ADR 0008.
-//!   gen-elixir-module-oracle Regenerate the rizer-symbols Elixir-module oracle by
-//!                            driving `oracles/elixir-module/probe.exs` against the
-//!                            curated input set in `oracles/elixir-module/inputs.toml`.
-//!                            Requires Elixir on PATH (pinned via `mise.toml`). See
-//!                            ADR 0008.
-//!   gen-etf-oracle           Regenerate the rizer-etf differential oracle by driving
-//!                            `oracles/etf/probe.erl` against the curated Erlang term
-//!                            sources in `oracles/etf/inputs.toml`. Requires OTP on
-//!                            PATH (pinned via `mise.toml`). See ADR 0008.
+//!   preflight                  Run every CI gate locally; fail fast on the first.
+//!   check-layers               Verify no crate depends upward on a higher-layer
+//!                              workspace crate. Same-layer DAGs are allowed per
+//!                              ADR 0009. The layer map below is authoritative.
+//!   gen-atom-oracle            Regenerate the rizer-symbols atom oracle by driving
+//!                              `oracles/atom/probe.erl` against the curated input set
+//!                              in `oracles/atom/inputs.toml`. Requires OTP on PATH
+//!                              (pinned via `mise.toml`). See ADR 0008.
+//!   gen-elixir-module-oracle   Regenerate the rizer-symbols Elixir-module oracle by
+//!                              driving `oracles/elixir-module/probe.exs` against the
+//!                              curated input set in `oracles/elixir-module/inputs.toml`.
+//!                              Requires Elixir on PATH (pinned via `mise.toml`). See
+//!                              ADR 0008.
+//!   gen-etf-oracle             Regenerate the rizer-etf differential oracle by driving
+//!                              `oracles/etf/probe.erl` against the curated Erlang term
+//!                              sources in `oracles/etf/inputs.toml`. Requires OTP on
+//!                              PATH (pinned via `mise.toml`). See ADR 0008.
+//!   gen-beam-format-oracle     Regenerate the rizer-beam-format structural oracle by
+//!                              driving `oracles/beam-format/probe.erl` against the
+//!                              curated BEAM fixtures in
+//!                              `oracles/beam-format/inputs.toml`. Requires OTP on
+//!                              PATH (pinned via `mise.toml`). See ADR 0008.
 
 #![forbid(unsafe_code)]
 
@@ -39,6 +44,7 @@ fn main() {
         Some("gen-atom-oracle") => exit_on_err(oracle::gen_atom_oracle()),
         Some("gen-elixir-module-oracle") => exit_on_err(oracle::gen_elixir_module_oracle()),
         Some("gen-etf-oracle") => exit_on_err(oracle::gen_etf_oracle()),
+        Some("gen-beam-format-oracle") => exit_on_err(oracle::gen_beam_format_oracle()),
         Some(unknown) => {
             eprintln!("unknown subcommand: {unknown}");
             usage();
@@ -61,7 +67,7 @@ fn exit_on_err(result: Result<(), String>) {
 fn usage() {
     eprintln!("usage: cargo xtask <subcommand>");
     eprintln!(
-        "available: preflight, check-layers, gen-atom-oracle, gen-elixir-module-oracle, gen-etf-oracle"
+        "available: preflight, check-layers, gen-atom-oracle, gen-elixir-module-oracle, gen-etf-oracle, gen-beam-format-oracle"
     );
 }
 

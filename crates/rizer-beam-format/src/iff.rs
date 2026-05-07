@@ -260,12 +260,51 @@ impl<'a> ParsedBeam<'a> {
 
     /// Re-emit a BEAM file from the parsed value.
     ///
-    /// Chunks the parser decoded structurally re-encode from their
-    /// structural form; opaque chunks re-emit their borrowed bytes
-    /// verbatim. Padding bytes are zero; chunk order is preserved
-    /// from the original.
+    /// Chunks re-emit their borrowed bytes verbatim. Padding bytes
+    /// are zero; chunk order is preserved from the original.
+    ///
+    /// Round-trip property: `parse(bytes).encode() == bytes` for any
+    /// fixture whose original emitter zeroed the pad bytes (every
+    /// modern OTP/Elixir/Gleam toolchain does).
     pub fn encode(&self) -> Vec<u8> {
-        todo!("phase 2 item 8: IFF re-emit encoder + round-trip property test")
+        // pad_len(n): number of zero bytes needed to align n to 4 bytes.
+        fn pad_len(n: usize) -> usize {
+            (4 - n % 4) % 4
+        }
+
+        // Total bytes for one chunk on the wire: id(4) + size(4) + payload + pad.
+        let chunk_wire_len = |c: &RawChunk<'_>| 8 + c.data.len() + pad_len(c.data.len());
+
+        // form_size = 4 (b"BEAM" tag) + sum of all chunk wire bytes.
+        let form_size: usize = 4 + self.chunks.iter().map(chunk_wire_len).sum::<usize>();
+
+        // Total output = b"FOR1"(4) + form_size(4) + form_size bytes.
+        // The IFF wire format puts both `form_size` and per-chunk size in
+        // u32 fields. A BEAM exceeding 4 GiB is not representable; rather
+        // than silently wrap, fail loud. This is consistent with the
+        // defensive bounds checks on the parse side.
+        let form_size_u32 = u32::try_from(form_size)
+            .expect("BEAM form size exceeds u32::MAX (4 GiB) -- not representable in IFF");
+        let total_size = 8 + form_size;
+        let mut out = Vec::with_capacity(total_size);
+
+        // IFF header.
+        out.extend_from_slice(b"FOR1");
+        out.extend_from_slice(&form_size_u32.to_be_bytes());
+        out.extend_from_slice(b"BEAM");
+
+        // Chunks, in original order.
+        for chunk in &self.chunks {
+            let chunk_size_u32 = u32::try_from(chunk.data.len())
+                .expect("BEAM chunk size exceeds u32::MAX -- not representable in IFF");
+            out.extend_from_slice(&chunk.id);
+            out.extend_from_slice(&chunk_size_u32.to_be_bytes());
+            out.extend_from_slice(chunk.data);
+            let pad = pad_len(chunk.data.len());
+            out.extend(std::iter::repeat_n(0u8, pad));
+        }
+
+        out
     }
 }
 

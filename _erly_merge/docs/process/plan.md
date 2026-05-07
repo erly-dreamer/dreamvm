@@ -21,7 +21,57 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Phase 2, item 8d: `LitT` chunk decoder for `rizer-beam-format`.**
+**Phase 2, item 9: encoder + ADR 0008 differential oracle for
+`rizer-beam-format`.**
+
+Item 8 closed in commits e267070, 46427d3, 39a507a, 468b322.
+Item 9 adds the round-trip encoder and the beam_lib-driven oracle.
+
+### Encoder
+
+- Implement `ParsedBeam::encode(&self) -> Vec<u8>`. Re-emit the
+  IFF form: `b"FOR1" + size:32 + b"BEAM" + chunks`.
+- For each chunk: emit `id + size:32 + payload`, then 0..=3 zero
+  pad bytes to 4-byte alignment. Use the borrowed `RawChunk::data`
+  slices verbatim; the structural decoders are read-only views,
+  not encode sources.
+- Round-trip property test: for every committed real-fixture BEAM,
+  `parse(bytes).encode()` is byte-equal to `bytes`. The fixtures
+  we have (test_simple.beam, cross_lang_calls_gleam.beam) zero
+  their pad bytes, so byte-equal is the right invariant.
+- Unit test: round-trip a hand-built minimal BEAM through
+  parse + encode, byte-equal.
+
+### Differential oracle (ADR 0008)
+
+- `cargo xtask gen-beam-format-oracle` subcommand drives
+  `oracles/beam-format/probe.erl` against the curated input set
+  in `oracles/beam-format/inputs.toml`. The probe runs
+  `beam_lib:chunks/2` for each fixture and captures a structural
+  digest: chunk-id list in order, atom-table contents, exports
+  list, imports list, locals list, attributes term, compile-info
+  term, line-table summary.
+- The committed oracle at
+  `crates/rizer-beam-format/tests/fixtures/beam_oracle.toml`
+  pins the digest. Test in `tests/beam_oracle.rs` parses each
+  fixture with our decoder and asserts the structural fields
+  match the oracle entry. Differential checking gives us the
+  beam_lib cross-reference per ADR 0008.
+- Inputs: the existing test_simple.beam and
+  cross_lang_calls_gleam.beam fixtures. v0.1 closeout (item 10)
+  adds an OTP-27 fixture for the LitT compression branch.
+- Mirror the rizer-etf oracle layout: `xtask oracle.rs` already
+  has helpers (`load_inputs<T>`, `run_command`, `render_body<T>`,
+  `write_oracle_file`); reuse them.
+
+### Item-9 closeout
+
+- All five gates green.
+- Round-trip property holds for every fixture.
+- Oracle file committed; test asserts on the structural digest;
+  no hand-edits, regeneration only via xtask.
+- Plan rolls forward to item 10 (v0.1 closeout per the ADR 0005
+  v0.1-close checklist).
 
 8a-8c landed in commits e267070, 46427d3, 39a507a. 8d closes
 item 8 with the literal table.

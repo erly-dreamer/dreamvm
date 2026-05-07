@@ -1,0 +1,16 @@
+# inputs.toml -- curated beam-format oracle inputs.
+#
+# Each entry is the relative path (from workspace root) to a committed
+# real-fixture BEAM. The probe runs beam_lib:chunks on each and digests
+# the structural output as a hex-encoded ETF map.
+#
+# Adding an input here, then running `cargo xtask gen-beam-format-oracle`,
+# is the only sanctioned way to grow the committed oracle. See ADR 0008.
+
+[[input]]
+description = "test_simple.beam (Erlang, OTP 28+ long-form AtU8, no LitT)"
+path = "crates/rizer-symbols/tests/fixtures/test_simple.beam"
+
+[[input]]
+description = "cross_lang_calls_gleam.beam (Erlang module calling Gleam)"
+path = "crates/rizer-symbols/tests/fixtures/cross_lang_calls_gleam.beam"
