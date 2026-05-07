@@ -1,0 +1,364 @@
+// Per-ParseError-variant unit tests for variants not yet directly exercised
+// in any other test file.
+//
+// Covered here (variants with no prior direct test):
+//   - ExpectedInteger
+//   - ExpectedList
+//   - ExpectedString
+//   - UnknownFormTag (top-level form with unrecognised tag)
+//   - BadAtomInForm (Display + Error::source coverage; triggering via parsing
+//     requires a term whose tag atom string exceeds 255 chars, which the Atom
+//     type rejects at construction -- so we verify the Display impl directly)
+//   - Unimplemented (same: no reachable parser path post-v0.1; verify Display)
+//
+// Variants already directly tested elsewhere are *not* duplicated:
+//   ExpectedTuple       -- parse_forms_unit / parse_complex_forms_unit
+//   ExpectedAtom        -- parse_forms_unit
+//   WrongArity          -- parse_forms_unit / parse_expr_unit / parse_type_unit
+//   UnknownExpressionTag -- parse_expr_unit
+//   UnknownTypeTag      -- parse_type_unit
+//   BadAnnotation       -- parse_forms_unit
+//   BadIntegerWidth     -- parse_forms_unit
+//   ModuleAttributeMissing   -- parse_forms_unit
+//   DuplicateModuleAttribute -- parse_forms_unit
+//   ParseMarkerInDbgi   -- parse_forms_unit
+
+use rizer_erl_ast::{ParseError, TermDescription, parse_form};
+use rizer_etf::Term;
+use rizer_symbols::Atom;
+
+// ---------------------------------------------------------------------------
+// Construction helpers
+// ---------------------------------------------------------------------------
+
+fn atom_val(s: &str) -> Atom {
+    s.parse().expect("atom")
+}
+
+fn term_atom(s: &str) -> Term {
+    Term::Atom(atom_val(s))
+}
+
+fn small_int(n: u8) -> Term {
+    Term::SmallInteger(n)
+}
+
+fn tuple(elems: Vec<Term>) -> Term {
+    Term::Tuple(elems)
+}
+
+fn list(elems: Vec<Term>) -> Term {
+    Term::List {
+        elements: elems,
+        tail: Box::new(Term::Nil),
+    }
+}
+
+/// Build `{attribute, Anno, AttrName, Value}`.
+fn attribute(anno: Term, attr: &str, value: Term) -> Term {
+    tuple(vec![term_atom("attribute"), anno, term_atom(attr), value])
+}
+
+// ---------------------------------------------------------------------------
+// ExpectedInteger
+// ---------------------------------------------------------------------------
+
+#[test]
+fn expected_integer_from_export_arity_slot() {
+    // {attribute, 1, export, [{f, atom}]} -- arity slot holds an atom, not an integer.
+    // parse_fun_ref -> expect_u32_arity -> expect_integer_i64 -> ExpectedInteger.
+    let bad_entry = tuple(vec![term_atom("f"), term_atom("not_an_integer")]);
+    let bad = attribute(small_int(1), "export", list(vec![bad_entry]));
+    match parse_form(bad) {
+        Err(ParseError::ExpectedInteger {
+            got: TermDescription::Atom(_),
+        }) => {}
+        other => panic!("expected ExpectedInteger(Atom), got {other:?}"),
+    }
+}
+
+#[test]
+fn expected_integer_from_file_line_slot() {
+    // {attribute, 1, file, {"foo.erl", bad_atom}} -- line slot is an atom.
+    let path_chars: Vec<Term> = "foo.erl".bytes().map(Term::SmallInteger).collect();
+    let bad_value = tuple(vec![list(path_chars), term_atom("not_a_line")]);
+    let bad = attribute(small_int(1), "file", bad_value);
+    match parse_form(bad) {
+        Err(ParseError::ExpectedInteger {
+            got: TermDescription::Atom(_),
+        }) => {}
+        other => panic!("expected ExpectedInteger for file line, got {other:?}"),
+    }
+}
+
+#[test]
+fn expected_integer_display() {
+    let e = ParseError::ExpectedInteger {
+        got: TermDescription::Atom("foo".to_owned()),
+    };
+    let msg = e.to_string();
+    assert!(
+        msg.contains("expected integer"),
+        "Display should mention 'expected integer': {msg}"
+    );
+    assert!(
+        msg.contains("atom(foo)"),
+        "Display should mention what was got: {msg}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// ExpectedList
+// ---------------------------------------------------------------------------
+
+#[test]
+fn expected_list_from_export_value() {
+    // {attribute, 1, export, 42} -- value is an integer, not a list.
+    let bad = attribute(small_int(1), "export", small_int(42));
+    match parse_form(bad) {
+        Err(ParseError::ExpectedList {
+            got: TermDescription::Integer,
+        }) => {}
+        other => panic!("expected ExpectedList(Integer) for export, got {other:?}"),
+    }
+}
+
+#[test]
+fn expected_list_from_function_clauses_slot() {
+    // {function, 1, foo, 0, not_a_list} -- clauses slot is an atom.
+    let bad = tuple(vec![
+        term_atom("function"),
+        small_int(1),
+        term_atom("foo"),
+        small_int(0),
+        term_atom("not_a_list"),
+    ]);
+    match parse_form(bad) {
+        Err(ParseError::ExpectedList { .. }) => {}
+        other => panic!("expected ExpectedList for function clauses, got {other:?}"),
+    }
+}
+
+#[test]
+fn expected_list_improper_in_export() {
+    // {attribute, 1, export, [f/0 | improper_tail]} -- improper list.
+    let entry = tuple(vec![term_atom("f"), small_int(0)]);
+    let improper = Term::List {
+        elements: vec![entry],
+        tail: Box::new(term_atom("bad_tail")),
+    };
+    let bad = attribute(small_int(1), "export", improper);
+    match parse_form(bad) {
+        Err(ParseError::ExpectedList { .. }) => {}
+        other => panic!("expected ExpectedList for improper export list, got {other:?}"),
+    }
+}
+
+#[test]
+fn expected_list_display() {
+    let e = ParseError::ExpectedList {
+        got: TermDescription::Integer,
+    };
+    let msg = e.to_string();
+    assert!(
+        msg.contains("expected list"),
+        "Display should mention 'expected list': {msg}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// ExpectedString
+// ---------------------------------------------------------------------------
+
+#[test]
+fn expected_string_from_file_path_slot() {
+    // {attribute, 1, file, {42, 1}} -- path slot is an integer, not a char-list or binary.
+    let bad_value = tuple(vec![small_int(42), small_int(1)]);
+    let bad = attribute(small_int(1), "file", bad_value);
+    match parse_form(bad) {
+        Err(ParseError::ExpectedString {
+            got: TermDescription::Integer,
+        }) => {}
+        other => panic!("expected ExpectedString(Integer) for file path, got {other:?}"),
+    }
+}
+
+#[test]
+fn expected_string_display() {
+    let e = ParseError::ExpectedString {
+        got: TermDescription::Tuple { arity: 3 },
+    };
+    let msg = e.to_string();
+    assert!(
+        msg.contains("expected string"),
+        "Display should mention 'expected string': {msg}"
+    );
+    assert!(
+        msg.contains("tuple(3)"),
+        "Display should describe what was got: {msg}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// UnknownFormTag (top-level form with unrecognised tag, reached via parse_form)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn unknown_form_tag_via_parse_form() {
+    // {walrus_operator, 1, foo} -- not a known top-level form tag.
+    let bad = tuple(vec![
+        term_atom("walrus_operator"),
+        small_int(1),
+        term_atom("foo"),
+    ]);
+    match parse_form(bad) {
+        Err(ParseError::UnknownFormTag { tag }) => {
+            assert_eq!(tag.as_str(), "walrus_operator");
+        }
+        other => panic!("expected UnknownFormTag, got {other:?}"),
+    }
+}
+
+#[test]
+fn unknown_form_tag_display() {
+    let e = ParseError::UnknownFormTag {
+        tag: atom_val("quux"),
+    };
+    let msg = e.to_string();
+    assert!(
+        msg.contains("unknown form tag") && msg.contains("quux"),
+        "Display should mention tag name: {msg}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// BadAtomInForm -- Display and Error::source only.
+//
+// Triggering this via parse_form would require putting a >255-char Atom into
+// a Term tuple (which Atom::from_utf8 / Atom::from_str rejects at
+// construction time, so it cannot appear in a well-formed Term).  The
+// variant is kept for hypothetical future callers who construct Terms
+// from raw bytes.  We verify the public contract (Display + source()) here.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn bad_atom_in_form_display_and_source() {
+    use rizer_symbols::AtomError;
+    let e = ParseError::BadAtomInForm {
+        source: AtomError::TooLong,
+    };
+    let msg = e.to_string();
+    assert!(
+        msg.contains("bad atom"),
+        "Display should mention 'bad atom': {msg}"
+    );
+    // Error::source() must be Some for this variant.
+    use std::error::Error;
+    assert!(
+        e.source().is_some(),
+        "BadAtomInForm must expose its source via Error::source()"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Unimplemented -- Display only.
+//
+// No reachable parser path produces this variant post-v0.1 (all four
+// formerly-unimplemented forms are now wired up).  The variant is kept
+// so callers can distinguish "tag recognised, decoder missing" from
+// "tag unrecognised".  We verify the Display impl is coherent.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn unimplemented_display() {
+    let e = ParseError::Unimplemented { form: "frobnicate" };
+    let msg = e.to_string();
+    assert!(
+        msg.contains("frobnicate"),
+        "Display should include the form name: {msg}"
+    );
+    assert!(
+        msg.contains("not yet implemented") || msg.contains("unimplemented"),
+        "Display should mention 'not yet implemented': {msg}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Extra Display coverage for TermDescription variants not hit elsewhere
+// ---------------------------------------------------------------------------
+
+#[test]
+fn term_description_nil_display() {
+    let desc = TermDescription::Nil;
+    assert_eq!(desc.to_string(), "nil");
+}
+
+#[test]
+fn term_description_float_display() {
+    let desc = TermDescription::Float;
+    assert_eq!(desc.to_string(), "float");
+}
+
+#[test]
+fn term_description_map_display() {
+    let desc = TermDescription::Map { entries: 2 };
+    assert_eq!(desc.to_string(), "map(2)");
+}
+
+#[test]
+fn term_description_binary_display() {
+    let desc = TermDescription::Binary { bytes: 8 };
+    assert_eq!(desc.to_string(), "binary(8)");
+}
+
+#[test]
+fn term_description_bitbinary_display() {
+    let desc = TermDescription::BitBinary {
+        bytes: 3,
+        bits_in_last_byte: 5,
+    };
+    assert_eq!(desc.to_string(), "bitbinary(3+5b)");
+}
+
+#[test]
+fn term_description_pid_port_ref_export_newfun_display() {
+    assert_eq!(TermDescription::Pid.to_string(), "pid");
+    assert_eq!(TermDescription::Port.to_string(), "port");
+    assert_eq!(TermDescription::Reference.to_string(), "reference");
+    assert_eq!(TermDescription::Export.to_string(), "export");
+    assert_eq!(TermDescription::NewFun.to_string(), "new_fun");
+}
+
+#[test]
+fn term_description_string_display() {
+    let desc = TermDescription::String { bytes: 12 };
+    assert_eq!(desc.to_string(), "string(12)");
+}
+
+// ---------------------------------------------------------------------------
+// ParseMarkerInDbgi Display (both arms)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn parse_marker_error_display() {
+    let e = ParseError::ParseMarkerInDbgi {
+        kind: rizer_erl_ast::ParseMarker::Error,
+    };
+    let msg = e.to_string();
+    assert!(
+        msg.contains("error"),
+        "ParseMarkerInDbgi(Error) Display should mention 'error': {msg}"
+    );
+}
+
+#[test]
+fn parse_marker_warning_display() {
+    let e = ParseError::ParseMarkerInDbgi {
+        kind: rizer_erl_ast::ParseMarker::Warning,
+    };
+    let msg = e.to_string();
+    assert!(
+        msg.contains("warning"),
+        "ParseMarkerInDbgi(Warning) Display should mention 'warning': {msg}"
+    );
+}

@@ -15,3 +15,6 @@ description = "Erlang abstract format AST and parser for the rizer toolbox."
 [dependencies]
 rizer-symbols = { path = "../rizer-symbols" }
 rizer-etf = { path = "../rizer-etf" }
+
+[dev-dependencies]
+rizer-beam-format = { path = "../rizer-beam-format" }
