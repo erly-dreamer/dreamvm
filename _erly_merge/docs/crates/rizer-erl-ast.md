@@ -97,18 +97,24 @@ consumers that want the original sequence get it.
   separate attribute names; `attribute_atom` carries the
   spelling actually used so pretty-print round-trips, and
   consumers that don't care can ignore it).
-- `Compile { options: Vec<Term>, anno: Anno }` -- `-compile(...)`.
-  Options stay as raw `Term`s; `rizer-erl-ast` does not interpret
-  them.
+- `Compile { options: Term, anno: Anno }` -- `-compile(Options).`.
+  The wire form is `{attribute, ANNO, compile, Options}` where
+  `Options` is one term that may be a list of options or a single
+  option. We pass it through verbatim; consumers walk the term
+  shape directly.
 - `Record { name: Atom, fields: Vec<RecordFieldDecl>, anno: Anno }`
   -- `-record(name, {field [= default] [:: type], ...}).`
 - `Type { kind: TypeKind, name: Atom, params: Vec<TypeVar>, body:
   TypeExpr, anno: Anno }` -- `-type` and `-opaque` declarations,
   distinguished by `TypeKind`.
-- `Spec { target: SpecTarget, clauses: Vec<FunctionType>, anno:
-  Anno }` -- `-spec` (function-local or `-spec M:F/A`) and
-  `-callback`. `SpecTarget` carries `Local | Remote { module:
-  Atom } | Callback`.
+- `Spec { target: SpecTarget, name: Atom, arity: u32, clauses:
+  Vec<FunctionType>, anno: Anno }` -- `-spec` (function-local or
+  `-spec M:F/A`) and `-callback`. `SpecTarget` carries `Local |
+  Remote { module: Atom } | Callback`. `name` / `arity` ride at
+  the form level rather than inside `SpecTarget` because every
+  spec variant carries the same pair, and downstream consumers
+  iterating specs match-and-grab `(name, arity)` without a
+  per-variant destructure.
 - `Function { name: Atom, arity: u32, clauses: Vec<Clause>, anno:
   Anno }` -- a top-level function definition.
 - `WildAttribute { name: Atom, value: Term, anno: Anno }` --
@@ -174,10 +180,13 @@ absform shape per `absform.md`; the typed shape is this crate's:
 - **Operators.** `BinOp { op: BinOpKind, left, right }`,
   `UnaryOp { op: UnaryOpKind, operand }`. `BinOpKind` covers
   every binary operator the grammar admits (arithmetic,
-  comparison, list ops `++`/`--`, boolean, send `!`, record-
-  selector `#`, etc.). `UnaryOpKind` covers `not`, `bnot`, `-`,
-  `+`. Precedence is not stored; the AST is structural, not
-  textual.
+  comparison, list ops `++` / `--`, boolean, bit-ops `band` /
+  `bor` / `bxor` / `bsl` / `bsr`, send `!`). `UnaryOpKind`
+  covers `not`, `bnot`, `-`, `+`. Record selection (`#R.field`,
+  `Expr#R.field`) is *not* a binop on the wire -- it has its
+  own `record_field` / `record_index` tags and surfaces as the
+  dedicated `RecordFieldAccess` and `RecordIndex` variants.
+  Precedence is not stored; the AST is structural, not textual.
 - **Calls.** `Call { callee: Box<Expr>, args: Vec<Expr> }`. A
   remote call carries a `Remote { module, function }` callee
   variant; otherwise the callee is whatever expression position

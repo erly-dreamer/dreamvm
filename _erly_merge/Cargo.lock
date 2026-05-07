@@ -974,6 +974,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rizer-erl-ast"
+version = "0.0.0"
+dependencies = [
+ "rizer-etf",
+ "rizer-symbols",
+]
+
+[[package]]
 name = "rizer-etf"
 version = "0.0.0"
 dependencies = [

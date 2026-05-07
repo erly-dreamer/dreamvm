@@ -1,0 +1,157 @@
+//! Source-position annotation type. Mirrors `erl_anno`.
+//!
+//! Per `erl_anno.erl`:
+//! - `line()` is `non_neg_integer()`; `0` denotes "no source position".
+//! - `column()` is `pos_integer()`.
+//! - `location()` is `line() | {line(), column()}`.
+//! - The richer property-list shape is keyed by `location`, `column`,
+//!   `file`, `generated`, `record`, `text`, `end_location`.
+
+use std::fmt;
+
+/// Source-position annotation. Always carries a line; other fields
+/// are populated when the source compiler retained them.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Anno {
+    /// Source line. Per `erl_anno`, `0` means "no position".
+    pub line: u32,
+    /// Source column, when retained by the compiler.
+    pub column: Option<u32>,
+    /// End location (line + optional column), per OTP 28's
+    /// `set_end_location/2`.
+    pub end_location: Option<EndLocation>,
+    /// File path when the annotation diverges from the enclosing
+    /// module's `-file` (re-set by `-file` directives or `-include`
+    /// boundaries).
+    pub file: Option<String>,
+    /// Compiler-generated form marker.
+    pub generated: bool,
+    /// Record-origin marker (Dialyzer leans on this).
+    pub record: bool,
+    /// Original token text when preserved.
+    pub text: Option<String>,
+}
+
+/// End-of-form location: end-line plus optional end-column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct EndLocation {
+    /// Source line of the form's closing token.
+    pub line: u32,
+    /// Source column of the form's closing token, when retained.
+    pub column: Option<u32>,
+}
+
+impl Anno {
+    /// Construct an annotation carrying only a line number.
+    pub fn new(line: u32) -> Self {
+        Self {
+            line,
+            column: None,
+            end_location: None,
+            file: None,
+            generated: false,
+            record: false,
+            text: None,
+        }
+    }
+
+    /// Set the column.
+    pub fn with_column(mut self, column: u32) -> Self {
+        self.column = Some(column);
+        self
+    }
+
+    /// Set the end location.
+    pub fn with_end_location(mut self, end: EndLocation) -> Self {
+        self.end_location = Some(end);
+        self
+    }
+
+    /// Set the file path.
+    pub fn with_file(mut self, file: String) -> Self {
+        self.file = Some(file);
+        self
+    }
+
+    /// Set the `generated` flag (compiler-generated form marker).
+    pub fn with_generated(mut self, generated: bool) -> Self {
+        self.generated = generated;
+        self
+    }
+
+    /// Set the `record` flag (record-origin marker; Dialyzer leans
+    /// on this).
+    pub fn with_record(mut self, record: bool) -> Self {
+        self.record = record;
+        self
+    }
+
+    /// Set the original token text.
+    pub fn with_text(mut self, text: String) -> Self {
+        self.text = Some(text);
+        self
+    }
+}
+
+impl fmt::Display for Anno {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match (self.column, &self.file) {
+            (Some(col), Some(file)) => write!(f, "{file}:{}:{col}", self.line),
+            (Some(col), None) => write!(f, "{}:{col}", self.line),
+            (None, Some(file)) => write!(f, "{file}:{}", self.line),
+            (None, None) => write!(f, "{}", self.line),
+        }
+    }
+}
+
+/// Errors produced while decoding an absform ANNO term.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AnnoError {
+    /// Line value is negative. The pre-OTP-19 "negative-line means
+    /// generated" convention is outside our supported OTP 23+ range.
+    NegativeLine {
+        /// The offending value.
+        value: i64,
+    },
+    /// Line value did not fit in `u32`.
+    LineOutOfRange {
+        /// The offending value.
+        value: i64,
+    },
+    /// Column value was zero or negative; per `erl_anno`, columns are
+    /// `pos_integer()`.
+    BadColumn {
+        /// The offending value.
+        value: i64,
+    },
+    /// The ANNO term had a shape we did not recognise (not an
+    /// integer, not a `{Line, Column}` tuple, not a property list).
+    UnrecognisedShape,
+    /// A property-list entry had a malformed shape.
+    BadProperty {
+        /// Property tag.
+        key: &'static str,
+    },
+}
+
+impl fmt::Display for AnnoError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            AnnoError::NegativeLine { value } => {
+                write!(f, "negative line value {value} (pre-OTP-19 convention)")
+            }
+            AnnoError::LineOutOfRange { value } => {
+                write!(f, "line value {value} does not fit in u32")
+            }
+            AnnoError::BadColumn { value } => {
+                write!(f, "column value {value} is not a positive integer")
+            }
+            AnnoError::UnrecognisedShape => f.write_str("unrecognised ANNO shape"),
+            AnnoError::BadProperty { key } => {
+                write!(f, "malformed property `{key}` in ANNO term")
+            }
+        }
+    }
+}
+
+impl std::error::Error for AnnoError {}
