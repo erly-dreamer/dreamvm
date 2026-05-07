@@ -7,14 +7,1283 @@
 //! `docs/crates/rizer-erl-ast.md` (anno-erased AST with literal
 //! canonicalisation; parenthesisation differences ignored).
 
-use crate::form::{Form, Module};
+use rizer_etf::{BigInt, Sign, Term};
+use rizer_symbols::Atom;
+
+use crate::expr::{
+    BinElement, BinOpKind, BinTypeSpec, Clause, Expr, MapEntry, MapEntryKind, Qualifier,
+    ReceiveAfter, RecordFieldInit, UnaryOpKind,
+};
+use crate::form::{Form, FunRef, FunctionType, Module, RecordFieldDecl, SpecTarget, TypeKind};
+use crate::type_expr::{FunctionTypeShape, ListKind, TypeConstraint, TypeExpr};
+
+// ---------------------------------------------------------------------------
+// Public entry points
+// ---------------------------------------------------------------------------
 
 /// Pretty-print a parsed [`Module`] back to Erlang source.
-pub fn print_module(_module: &Module) -> String {
-    todo!("phase 2 item 18: structural pretty printer")
+pub fn print_module(module: &Module) -> String {
+    let mut p = Printer::new();
+    for form in &module.forms {
+        p.print_form(form);
+    }
+    p.buf
 }
 
 /// Pretty-print a single [`Form`] back to Erlang source.
-pub fn print_form(_form: &Form) -> String {
-    todo!("phase 2 item 18: per-form structural pretty printer")
+pub fn print_form(form: &Form) -> String {
+    let mut p = Printer::new();
+    p.print_form(form);
+    p.buf
+}
+
+// ---------------------------------------------------------------------------
+// Printer struct
+// ---------------------------------------------------------------------------
+
+struct Printer {
+    buf: String,
+}
+
+impl Printer {
+    fn new() -> Self {
+        Printer { buf: String::new() }
+    }
+
+    fn push(&mut self, s: &str) {
+        self.buf.push_str(s);
+    }
+
+    fn push_char(&mut self, c: char) {
+        self.buf.push(c);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reserved keywords -- must be quoted when used as atom literals
+// ---------------------------------------------------------------------------
+
+fn is_reserved(s: &str) -> bool {
+    matches!(
+        s,
+        "after"
+            | "and"
+            | "andalso"
+            | "band"
+            | "begin"
+            | "bnot"
+            | "bor"
+            | "bsl"
+            | "bsr"
+            | "bxor"
+            | "case"
+            | "catch"
+            | "cond"
+            | "div"
+            | "end"
+            | "fun"
+            | "if"
+            | "let"
+            | "maybe"
+            | "not"
+            | "of"
+            | "or"
+            | "orelse"
+            | "receive"
+            | "rem"
+            | "try"
+            | "when"
+            | "xor"
+    )
+}
+
+/// Check if an atom string can be printed bare (no quotes needed).
+/// Bare atoms match `[a-z][a-zA-Z0-9_@]*` and are not reserved.
+fn is_bare_atom(s: &str) -> bool {
+    if is_reserved(s) {
+        return false;
+    }
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_lowercase() => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '@')
+}
+
+/// Print an atom: bare if safe, quoted with `'...'` otherwise.
+fn print_atom(p: &mut Printer, atom: &Atom) {
+    let s = atom.as_str();
+    if s.is_empty() || !is_bare_atom(s) {
+        p.push_char('\'');
+        for c in s.chars() {
+            match c {
+                '\'' => p.push("\\'"),
+                '\\' => p.push("\\\\"),
+                '\n' => p.push("\\n"),
+                '\r' => p.push("\\r"),
+                '\t' => p.push("\\t"),
+                other => p.push_char(other),
+            }
+        }
+        p.push_char('\'');
+    } else {
+        p.push(s);
+    }
+}
+
+/// Print a string literal `"..."`. For non-ASCII codepoints, fall back
+/// to a list-of-integers representation so the output is always safe ASCII.
+fn print_string(p: &mut Printer, codepoints: &[u32]) {
+    // If any codepoint is non-ASCII, emit a list of integers.
+    let all_ascii = codepoints.iter().all(|&cp| cp < 0x80);
+    if all_ascii {
+        p.push_char('"');
+        for &cp in codepoints {
+            match cp {
+                34 => p.push("\\\""), // '"'
+                92 => p.push("\\\\"), // '\\'
+                10 => p.push("\\n"),  // '\n'
+                13 => p.push("\\r"),  // '\r'
+                9 => p.push("\\t"),   // '\t'
+                other => p.push_char(other as u8 as char),
+            }
+        }
+        p.push_char('"');
+    } else {
+        // Emit as a list of integers: [65, 66, ...]
+        print_integer_list(p, codepoints);
+    }
+}
+
+/// Emit `[N1, N2, ...]` for a sequence of codepoints (non-ASCII fallback).
+fn print_integer_list(p: &mut Printer, codepoints: &[u32]) {
+    p.push_char('[');
+    for (i, &cp) in codepoints.iter().enumerate() {
+        if i > 0 {
+            p.push(", ");
+        }
+        p.push(&cp.to_string());
+    }
+    p.push_char(']');
+}
+
+/// Print a BigInt as a decimal string, with optional `-` prefix.
+fn print_bigint(p: &mut Printer, big: &BigInt) {
+    // Convert little-endian base-256 digits to a decimal string.
+    // We compute digit by digit using repeated division.
+    if big.sign == Sign::Negative {
+        p.push_char('-');
+    }
+    if big.digits.is_empty() {
+        p.push_char('0');
+        return;
+    }
+    // digits[0] is least significant. Build a mutable copy and divide by 10.
+    let mut digits = big.digits.clone();
+    let mut decimal_digits: Vec<u8> = Vec::new();
+    loop {
+        // Check if all digits are zero.
+        if digits.iter().all(|&d| d == 0) {
+            break;
+        }
+        // Divide by 10, collect remainder.
+        let mut rem: u32 = 0;
+        for d in digits.iter_mut().rev() {
+            let val = rem * 256 + (*d as u32);
+            *d = (val / 10) as u8;
+            rem = val % 10;
+        }
+        decimal_digits.push(rem as u8);
+    }
+    if decimal_digits.is_empty() {
+        p.push_char('0');
+    } else {
+        for &d in decimal_digits.iter().rev() {
+            p.push_char((b'0' + d) as char);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Forms
+// ---------------------------------------------------------------------------
+
+impl Printer {
+    fn print_form(&mut self, form: &Form) {
+        match form {
+            Form::Module { name, .. } => {
+                self.push("-module(");
+                print_atom(self, name);
+                self.push(").\n");
+            }
+            Form::Export { entries, .. } => {
+                self.push("-export([");
+                self.print_fun_refs(entries);
+                self.push("]).\n");
+            }
+            Form::Import {
+                module, entries, ..
+            } => {
+                self.push("-import(");
+                print_atom(self, module);
+                self.push(", [");
+                self.print_fun_refs(entries);
+                self.push("]).\n");
+            }
+            Form::File { path, line, .. } => {
+                self.push("-file(\"");
+                // Escape the path string.
+                for c in path.chars() {
+                    match c {
+                        '"' => self.push("\\\""),
+                        '\\' => self.push("\\\\"),
+                        other => self.push_char(other),
+                    }
+                }
+                self.push("\", ");
+                self.push(&line.to_string());
+                self.push(").\n");
+            }
+            Form::Behaviour {
+                name,
+                attribute_atom,
+                ..
+            } => {
+                self.push_char('-');
+                print_atom(self, attribute_atom);
+                self.push_char('(');
+                print_atom(self, name);
+                self.push(").\n");
+            }
+            Form::Compile { options, .. } => {
+                self.push("-compile(");
+                self.print_term(options);
+                self.push(").\n");
+            }
+            Form::Record { name, fields, .. } => {
+                self.push("-record(");
+                print_atom(self, name);
+                self.push(", {");
+                for (i, field) in fields.iter().enumerate() {
+                    if i > 0 {
+                        self.push(", ");
+                    }
+                    self.print_record_field_decl(field);
+                }
+                self.push("}).\n");
+            }
+            Form::Type {
+                kind,
+                name,
+                params,
+                body,
+                ..
+            } => {
+                match kind {
+                    TypeKind::Type => self.push("-type "),
+                    TypeKind::Opaque => self.push("-opaque "),
+                }
+                print_atom(self, name);
+                self.push_char('(');
+                for (i, tv) in params.iter().enumerate() {
+                    if i > 0 {
+                        self.push(", ");
+                    }
+                    // Type variable names are atoms that look like variables
+                    // (capitalised or `_`-prefixed). Print raw so `A` stays
+                    // `A` and does not become `'A'`.
+                    self.push(tv.name.as_str());
+                }
+                self.push(") :: ");
+                self.print_type_expr(body);
+                self.push(".\n");
+            }
+            Form::Spec {
+                target,
+                name,
+                arity: _,
+                clauses,
+                ..
+            } => {
+                match target {
+                    SpecTarget::Callback => self.push("-callback "),
+                    _ => self.push("-spec "),
+                }
+                if let SpecTarget::Remote { module } = target {
+                    print_atom(self, module);
+                    self.push_char(':');
+                }
+                print_atom(self, name);
+                // Print each clause as name(Args) -> Result [when Constraints].
+                for (i, clause) in clauses.iter().enumerate() {
+                    if i > 0 {
+                        self.push(";\n      ");
+                        print_atom(self, name);
+                    }
+                    self.print_function_type_clause(clause);
+                }
+                self.push(".\n");
+            }
+            Form::Function { name, clauses, .. } => {
+                for (i, clause) in clauses.iter().enumerate() {
+                    if i > 0 {
+                        self.push(";\n");
+                    }
+                    print_atom(self, name);
+                    self.print_function_clause(clause);
+                }
+                self.push(".\n");
+            }
+            Form::WildAttribute { name, value, .. } => {
+                self.push_char('-');
+                print_atom(self, name);
+                self.push_char('(');
+                self.print_term(value);
+                self.push(").\n");
+            }
+            Form::Eof { .. } => {
+                // Eof is not printed -- it's a parser sentinel.
+            }
+        }
+    }
+
+    fn print_fun_refs(&mut self, refs: &[FunRef]) {
+        for (i, fr) in refs.iter().enumerate() {
+            if i > 0 {
+                self.push(", ");
+            }
+            print_atom(self, &fr.name);
+            self.push_char('/');
+            self.push(&fr.arity.to_string());
+        }
+    }
+
+    fn print_record_field_decl(&mut self, field: &RecordFieldDecl) {
+        print_atom(self, &field.name);
+        if let Some(ref default) = field.default {
+            self.push(" = ");
+            self.print_expr(&default.value);
+        }
+        if let Some(ref ty) = field.field_type {
+            self.push(" :: ");
+            self.print_type_expr(ty);
+        }
+    }
+
+    fn print_function_type_clause(&mut self, ft: &FunctionType) {
+        self.push_char('(');
+        for (i, arg) in ft.args.iter().enumerate() {
+            if i > 0 {
+                self.push(", ");
+            }
+            self.print_type_expr(arg);
+        }
+        self.push(") -> ");
+        self.print_type_expr(&ft.result);
+        if !ft.constraints.is_empty() {
+            self.push(" when ");
+            for (i, c) in ft.constraints.iter().enumerate() {
+                if i > 0 {
+                    self.push(", ");
+                }
+                self.print_type_constraint(c);
+            }
+        }
+    }
+
+    fn print_type_constraint(&mut self, c: &TypeConstraint) {
+        // Both shapes (`is_subtype(Var, Type)` and `Var :: Type`) are
+        // stored as `is_subtype` on the wire per absform.md. We emit
+        // the shorthand `Var :: Type` which OTP accepts.
+        if c.name.as_str() == "is_subtype" && c.args.len() == 2 {
+            self.print_type_expr(&c.args[0]);
+            self.push(" :: ");
+            self.print_type_expr(&c.args[1]);
+        } else {
+            // Fallback: emit as a call.
+            print_atom(self, &c.name);
+            self.push_char('(');
+            for (i, arg) in c.args.iter().enumerate() {
+                if i > 0 {
+                    self.push(", ");
+                }
+                self.print_type_expr(arg);
+            }
+            self.push_char(')');
+        }
+    }
+
+    fn print_function_clause(&mut self, clause: &Clause) {
+        self.push_char('(');
+        for (i, pat) in clause.patterns.iter().enumerate() {
+            if i > 0 {
+                self.push(", ");
+            }
+            self.print_expr(pat);
+        }
+        self.push_char(')');
+        self.print_guard_seq(&clause.guards);
+        self.push(" ->\n    ");
+        self.print_body(&clause.body);
+    }
+
+    fn print_guard_seq(&mut self, guards: &[Vec<Expr>]) {
+        if guards.is_empty() {
+            return;
+        }
+        self.push(" when ");
+        for (i, guard_group) in guards.iter().enumerate() {
+            if i > 0 {
+                self.push("; ");
+            }
+            for (j, test) in guard_group.iter().enumerate() {
+                if j > 0 {
+                    self.push(", ");
+                }
+                self.print_expr(test);
+            }
+        }
+    }
+
+    fn print_body(&mut self, exprs: &[Expr]) {
+        for (i, e) in exprs.iter().enumerate() {
+            if i > 0 {
+                self.push(",\n    ");
+            }
+            self.print_expr(e);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Raw Term printer -- used for Compile and WildAttribute values
+    // ------------------------------------------------------------------
+
+    fn print_term(&mut self, term: &Term) {
+        match term {
+            Term::SmallInteger(n) => self.push(&n.to_string()),
+            Term::Integer(n) => self.push(&n.to_string()),
+            Term::BigInt(big) => print_bigint(self, big),
+            Term::Float(f) => {
+                let v = f.0;
+                // Rust's Display for f64 always includes a decimal point.
+                self.push(&format!("{v}"));
+            }
+            Term::Atom(a) => print_atom(self, a),
+            Term::Nil => self.push("[]"),
+            Term::List { elements, tail } => {
+                self.push_char('[');
+                for (i, e) in elements.iter().enumerate() {
+                    if i > 0 {
+                        self.push(", ");
+                    }
+                    self.print_term(e);
+                }
+                match tail.as_ref() {
+                    Term::Nil => {}
+                    other => {
+                        self.push(" | ");
+                        self.print_term(other);
+                    }
+                }
+                self.push_char(']');
+            }
+            Term::Tuple(elems) => {
+                self.push_char('{');
+                for (i, e) in elems.iter().enumerate() {
+                    if i > 0 {
+                        self.push(", ");
+                    }
+                    self.print_term(e);
+                }
+                self.push_char('}');
+            }
+            Term::Binary(bytes) => {
+                // Emit as a list of integers (safest representation).
+                self.push("<<");
+                for (i, b) in bytes.iter().enumerate() {
+                    if i > 0 {
+                        self.push(", ");
+                    }
+                    self.push(&b.to_string());
+                }
+                self.push(">>");
+            }
+            Term::Map(pairs) => {
+                self.push("#{");
+                for (i, (k, v)) in pairs.iter().enumerate() {
+                    if i > 0 {
+                        self.push(", ");
+                    }
+                    self.print_term(k);
+                    self.push(" => ");
+                    self.print_term(v);
+                }
+                self.push_char('}');
+            }
+            // For Pid, Port, Ref, Export, NewFun, BitBinary: emit a
+            // placeholder -- these cannot appear in attribute values
+            // in well-formed Dbgi, but we must not panic.
+            Term::Pid(_) => self.push("<pid>"),
+            Term::Port(_) => self.push("<port>"),
+            Term::Reference(_) => self.push("<ref>"),
+            Term::Export(e) => {
+                // fun M:F/A
+                self.push("fun ");
+                print_atom(self, &e.module);
+                self.push_char(':');
+                print_atom(self, &e.function);
+                self.push_char('/');
+                self.push(&e.arity.to_string());
+            }
+            Term::NewFun(_) => self.push("<fun>"),
+            Term::BitBinary {
+                bytes,
+                bits_in_last_byte,
+            } => {
+                self.push("<<");
+                for (i, b) in bytes.iter().enumerate() {
+                    if i > 0 {
+                        self.push(", ");
+                    }
+                    if i == bytes.len() - 1 {
+                        self.push(&format!("{}:{}", b, bits_in_last_byte));
+                    } else {
+                        self.push(&b.to_string());
+                    }
+                }
+                self.push(">>");
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Expressions
+// ---------------------------------------------------------------------------
+
+impl Printer {
+    fn print_expr(&mut self, expr: &Expr) {
+        match expr {
+            Expr::Atom { value, .. } => print_atom(self, value),
+            Expr::Integer { value, .. } => {
+                self.push(&value.to_string());
+            }
+            Expr::BigInteger { value, .. } => {
+                print_bigint(self, value);
+            }
+            Expr::Float { value, .. } => {
+                let v = value.0;
+                self.push(&format!("{v}"));
+            }
+            Expr::Char { value, .. } => {
+                // Print chars as integers -- erl_pp emits the integer
+                // form for non-printable codepoints, and the equivalence
+                // relation equates Char{10} to Integer{10}.
+                self.push(&value.to_string());
+            }
+            Expr::String { value, .. } => {
+                print_string(self, value);
+            }
+            Expr::Var { name, .. } => {
+                // Variable names are capitalised atoms or start with `_`.
+                // Print the raw atom string -- no quoting.
+                self.push(name.as_str());
+            }
+            Expr::Nil { .. } => {
+                self.push("[]");
+            }
+            Expr::Tuple { elements, .. } => {
+                self.push_char('{');
+                for (i, e) in elements.iter().enumerate() {
+                    if i > 0 {
+                        self.push(", ");
+                    }
+                    self.print_expr(e);
+                }
+                self.push_char('}');
+            }
+            Expr::Cons { head, tail, .. } => {
+                self.push_char('[');
+                self.print_expr(head);
+                self.print_cons_tail(tail);
+                self.push_char(']');
+            }
+            Expr::Map { entries, .. } => {
+                self.push("#{");
+                self.print_map_entries(entries);
+                self.push_char('}');
+            }
+            Expr::MapUpdate { base, entries, .. } => {
+                self.print_expr(base);
+                self.push("#{");
+                self.print_map_entries(entries);
+                self.push_char('}');
+            }
+            Expr::Bin { elements, .. } => {
+                self.push("<<");
+                for (i, el) in elements.iter().enumerate() {
+                    if i > 0 {
+                        self.push(", ");
+                    }
+                    self.print_bin_element(el);
+                }
+                self.push(">>");
+            }
+            Expr::Record {
+                base, name, fields, ..
+            } => {
+                if let Some(b) = base {
+                    self.print_expr(b);
+                }
+                self.push_char('#');
+                print_atom(self, name);
+                self.push_char('{');
+                for (i, f) in fields.iter().enumerate() {
+                    if i > 0 {
+                        self.push(", ");
+                    }
+                    self.print_record_field_init(f);
+                }
+                self.push_char('}');
+            }
+            Expr::RecordFieldAccess {
+                base, name, field, ..
+            } => {
+                self.print_expr(base);
+                self.push_char('#');
+                print_atom(self, name);
+                self.push_char('.');
+                print_atom(self, field);
+            }
+            Expr::RecordIndex { name, field, .. } => {
+                self.push_char('#');
+                print_atom(self, name);
+                self.push_char('.');
+                print_atom(self, field);
+            }
+            Expr::BinOp {
+                op, left, right, ..
+            } => {
+                self.push_char('(');
+                self.print_expr(left);
+                self.push_char(')');
+                self.push_char(' ');
+                self.push(binop_str(*op));
+                self.push_char(' ');
+                self.push_char('(');
+                self.print_expr(right);
+                self.push_char(')');
+            }
+            Expr::UnaryOp { op, operand, .. } => {
+                self.push(unaryop_str(*op));
+                self.push_char(' ');
+                self.push_char('(');
+                self.print_expr(operand);
+                self.push_char(')');
+            }
+            Expr::Match { pattern, expr, .. } => {
+                self.print_expr(pattern);
+                self.push(" = ");
+                self.print_expr(expr);
+            }
+            Expr::Call { callee, args, .. } => {
+                self.print_expr(callee);
+                self.push_char('(');
+                for (i, arg) in args.iter().enumerate() {
+                    if i > 0 {
+                        self.push(", ");
+                    }
+                    self.print_expr(arg);
+                }
+                self.push_char(')');
+            }
+            Expr::Remote {
+                module, function, ..
+            } => {
+                self.print_expr(module);
+                self.push_char(':');
+                self.print_expr(function);
+            }
+            Expr::LocalFun {
+                module,
+                name,
+                arity,
+                ..
+            } => {
+                self.push("fun ");
+                if let Some(m) = module {
+                    print_atom(self, m);
+                    self.push_char(':');
+                }
+                print_atom(self, name);
+                self.push_char('/');
+                self.push(&arity.to_string());
+            }
+            Expr::LambdaFun { clauses, .. } => {
+                self.push("fun");
+                for (i, clause) in clauses.iter().enumerate() {
+                    if i > 0 {
+                        self.push(";");
+                    }
+                    self.push_char('\n');
+                    self.push("    ");
+                    self.print_lambda_clause(clause);
+                }
+                self.push("\nend");
+            }
+            Expr::NamedFun { name, clauses, .. } => {
+                self.push("fun");
+                for (i, clause) in clauses.iter().enumerate() {
+                    if i > 0 {
+                        self.push(";");
+                    }
+                    self.push_char('\n');
+                    self.push("    ");
+                    print_atom(self, name);
+                    self.print_lambda_clause(clause);
+                }
+                self.push("\nend");
+            }
+            Expr::Case {
+                subject, clauses, ..
+            } => {
+                self.push("case ");
+                self.print_expr(subject);
+                self.push(" of\n");
+                for clause in clauses {
+                    self.push("    ");
+                    self.print_case_clause(clause);
+                    self.push_char('\n');
+                }
+                self.push("end");
+            }
+            Expr::If { clauses, .. } => {
+                self.push("if\n");
+                for clause in clauses {
+                    self.push("    ");
+                    self.print_if_clause(clause);
+                    self.push_char('\n');
+                }
+                self.push("end");
+            }
+            Expr::Receive {
+                clauses,
+                after_clause,
+                ..
+            } => {
+                self.push("receive\n");
+                for clause in clauses {
+                    self.push("    ");
+                    self.print_case_clause(clause);
+                    self.push_char('\n');
+                }
+                if let Some(after) = after_clause {
+                    self.print_receive_after(after);
+                }
+                self.push("end");
+            }
+            Expr::Try {
+                body,
+                of_clauses,
+                catch_clauses,
+                after_body,
+                ..
+            } => {
+                self.push("try\n    ");
+                self.print_body(body);
+                if !of_clauses.is_empty() {
+                    self.push("\nof\n");
+                    for clause in of_clauses {
+                        self.push("    ");
+                        self.print_case_clause(clause);
+                        self.push_char('\n');
+                    }
+                }
+                if !catch_clauses.is_empty() {
+                    self.push("\ncatch\n");
+                    for clause in catch_clauses {
+                        self.push("    ");
+                        self.print_catch_clause(clause);
+                        self.push_char('\n');
+                    }
+                }
+                if !after_body.is_empty() {
+                    self.push("\nafter\n    ");
+                    self.print_body(after_body);
+                }
+                self.push("\nend");
+            }
+            Expr::Catch { expr, .. } => {
+                self.push("catch ");
+                self.print_expr(expr);
+            }
+            Expr::Block { body, .. } => {
+                self.push("begin\n    ");
+                self.print_body(body);
+                self.push("\nend");
+            }
+            Expr::Maybe {
+                body, else_clauses, ..
+            } => {
+                self.push("maybe\n    ");
+                self.print_body(body);
+                if !else_clauses.is_empty() {
+                    self.push("\nelse\n");
+                    for clause in else_clauses {
+                        self.push("    ");
+                        self.print_case_clause(clause);
+                        self.push_char('\n');
+                    }
+                }
+                self.push("\nend");
+            }
+            Expr::MaybeMatch { pattern, expr, .. } => {
+                self.print_expr(pattern);
+                self.push(" ?= ");
+                self.print_expr(expr);
+            }
+            Expr::Lc {
+                elements,
+                qualifiers,
+                ..
+            } => {
+                self.push_char('[');
+                for (i, e) in elements.iter().enumerate() {
+                    if i > 0 {
+                        self.push(", ");
+                    }
+                    self.print_expr(e);
+                }
+                self.push(" || ");
+                self.print_qualifiers(qualifiers);
+                self.push_char(']');
+            }
+            Expr::Bc {
+                element,
+                qualifiers,
+                ..
+            } => {
+                self.push("<<");
+                self.print_expr(element);
+                self.push(" || ");
+                self.print_qualifiers(qualifiers);
+                self.push(">>");
+            }
+            Expr::Mc {
+                entries,
+                qualifiers,
+                ..
+            } => {
+                self.push("#{");
+                for (i, e) in entries.iter().enumerate() {
+                    if i > 0 {
+                        self.push(", ");
+                    }
+                    self.print_expr(&e.key);
+                    self.push(" => ");
+                    self.print_expr(&e.value);
+                }
+                self.push(" || ");
+                self.print_qualifiers(qualifiers);
+                self.push_char('}');
+            }
+        }
+    }
+
+    fn print_cons_tail(&mut self, tail: &Expr) {
+        match tail {
+            Expr::Nil { .. } => {}
+            Expr::Cons { head, tail, .. } => {
+                self.push(", ");
+                self.print_expr(head);
+                self.print_cons_tail(tail);
+            }
+            other => {
+                self.push(" | ");
+                self.print_expr(other);
+            }
+        }
+    }
+
+    fn print_map_entries(&mut self, entries: &[MapEntry]) {
+        for (i, e) in entries.iter().enumerate() {
+            if i > 0 {
+                self.push(", ");
+            }
+            self.print_expr(&e.key);
+            match e.kind {
+                MapEntryKind::Assoc => self.push(" => "),
+                MapEntryKind::Exact => self.push(" := "),
+            }
+            self.print_expr(&e.value);
+        }
+    }
+
+    fn print_bin_element(&mut self, el: &BinElement) {
+        self.print_expr(&el.value);
+        if let Some(ref sz) = el.size {
+            self.push_char(':');
+            self.print_expr(sz);
+        }
+        if !el.type_specs.is_empty() {
+            self.push_char('/');
+            for (i, spec) in el.type_specs.iter().enumerate() {
+                if i > 0 {
+                    self.push_char('-');
+                }
+                self.print_bin_type_spec(spec);
+            }
+        }
+    }
+
+    fn print_bin_type_spec(&mut self, spec: &BinTypeSpec) {
+        match spec {
+            BinTypeSpec::Type { name } => print_atom(self, name),
+            BinTypeSpec::Endianness { name } => print_atom(self, name),
+            BinTypeSpec::Sign { name } => print_atom(self, name),
+            BinTypeSpec::Unit { size } => {
+                self.push("unit:");
+                self.push(&size.to_string());
+            }
+        }
+    }
+
+    fn print_record_field_init(&mut self, f: &RecordFieldInit) {
+        print_atom(self, &f.name);
+        self.push(" = ");
+        self.print_expr(&f.value);
+    }
+
+    fn print_lambda_clause(&mut self, clause: &Clause) {
+        self.push_char('(');
+        for (i, pat) in clause.patterns.iter().enumerate() {
+            if i > 0 {
+                self.push(", ");
+            }
+            self.print_expr(pat);
+        }
+        self.push_char(')');
+        self.print_guard_seq(&clause.guards);
+        self.push(" ->\n        ");
+        self.print_body(&clause.body);
+    }
+
+    fn print_case_clause(&mut self, clause: &Clause) {
+        // Pattern (single for case/receive).
+        if let Some(pat) = clause.patterns.first() {
+            self.print_expr(pat);
+        }
+        self.print_guard_seq(&clause.guards);
+        self.push(" ->\n        ");
+        self.print_body(&clause.body);
+    }
+
+    fn print_if_clause(&mut self, clause: &Clause) {
+        // `if` clauses have no patterns, only guards.
+        self.print_guard_seq(&clause.guards);
+        self.push(" ->\n        ");
+        self.print_body(&clause.body);
+    }
+
+    fn print_catch_clause(&mut self, clause: &Clause) {
+        // Catch clauses have a single pattern (which may be a tuple
+        // `{Class, Reason, Stack}` or just a pattern).
+        if let Some(pat) = clause.patterns.first() {
+            self.print_expr(pat);
+        }
+        self.print_guard_seq(&clause.guards);
+        self.push(" ->\n        ");
+        self.print_body(&clause.body);
+    }
+
+    fn print_receive_after(&mut self, after: &ReceiveAfter) {
+        self.push("after\n    ");
+        self.print_expr(&after.timeout);
+        self.push(" ->\n        ");
+        self.print_body(&after.body);
+        self.push_char('\n');
+    }
+
+    fn print_qualifiers(&mut self, qualifiers: &[Qualifier]) {
+        for (i, q) in qualifiers.iter().enumerate() {
+            if i > 0 {
+                self.push(", ");
+            }
+            self.print_qualifier(q);
+        }
+    }
+
+    fn print_qualifier(&mut self, q: &Qualifier) {
+        match q {
+            Qualifier::Generate {
+                strict,
+                pattern,
+                expr,
+                ..
+            } => {
+                self.print_expr(pattern);
+                if *strict {
+                    self.push(" <:- ");
+                } else {
+                    self.push(" <- ");
+                }
+                self.print_expr(expr);
+            }
+            Qualifier::BinGenerate {
+                strict,
+                pattern,
+                expr,
+                ..
+            } => {
+                self.print_expr(pattern);
+                if *strict {
+                    self.push(" <:= ");
+                } else {
+                    self.push(" <= ");
+                }
+                self.print_expr(expr);
+            }
+            Qualifier::MapGenerate {
+                strict,
+                key_pattern,
+                value_pattern,
+                expr,
+                ..
+            } => {
+                self.print_expr(key_pattern);
+                self.push(" := ");
+                self.print_expr(value_pattern);
+                if *strict {
+                    self.push(" <:- ");
+                } else {
+                    self.push(" <- ");
+                }
+                self.print_expr(expr);
+            }
+            Qualifier::Zip { qualifiers, .. } => {
+                for (i, q) in qualifiers.iter().enumerate() {
+                    if i > 0 {
+                        self.push(" && ");
+                    }
+                    self.print_qualifier(q);
+                }
+            }
+            Qualifier::Filter { expr, .. } => {
+                self.print_expr(expr);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Operator names
+// ---------------------------------------------------------------------------
+
+fn binop_str(op: BinOpKind) -> &'static str {
+    match op {
+        BinOpKind::Add => "+",
+        BinOpKind::Sub => "-",
+        BinOpKind::Mul => "*",
+        BinOpKind::Div => "/",
+        BinOpKind::IntDiv => "div",
+        BinOpKind::Rem => "rem",
+        BinOpKind::Band => "band",
+        BinOpKind::Bor => "bor",
+        BinOpKind::Bxor => "bxor",
+        BinOpKind::Bsl => "bsl",
+        BinOpKind::Bsr => "bsr",
+        BinOpKind::And => "and",
+        BinOpKind::Or => "or",
+        BinOpKind::Xor => "xor",
+        BinOpKind::AndAlso => "andalso",
+        BinOpKind::OrElse => "orelse",
+        BinOpKind::ListAppend => "++",
+        BinOpKind::ListSubtract => "--",
+        BinOpKind::Eq => "==",
+        BinOpKind::Ne => "/=",
+        BinOpKind::Le => "=<",
+        BinOpKind::Lt => "<",
+        BinOpKind::Ge => ">=",
+        BinOpKind::Gt => ">",
+        BinOpKind::ExactEq => "=:=",
+        BinOpKind::ExactNe => "=/=",
+        BinOpKind::Send => "!",
+    }
+}
+
+fn unaryop_str(op: UnaryOpKind) -> &'static str {
+    match op {
+        UnaryOpKind::Plus => "+",
+        UnaryOpKind::Minus => "-",
+        UnaryOpKind::Not => "not",
+        UnaryOpKind::Bnot => "bnot",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Type expressions
+// ---------------------------------------------------------------------------
+
+impl Printer {
+    fn print_type_expr(&mut self, te: &TypeExpr) {
+        match te {
+            TypeExpr::Var { name, .. } => {
+                // Type vars are atoms but represent variables -- print raw.
+                self.push(name.as_str());
+            }
+            TypeExpr::Atom { value, .. } => {
+                print_atom(self, value);
+            }
+            TypeExpr::Integer { value, .. } => {
+                self.push(&value.to_string());
+            }
+            TypeExpr::BigInteger { value, .. } => {
+                print_bigint(self, value);
+            }
+            TypeExpr::Range { low, high, .. } => {
+                self.print_type_expr(low);
+                self.push("..");
+                self.print_type_expr(high);
+            }
+            TypeExpr::Binary {
+                base_size, unit, ..
+            } => {
+                self.push("<<_:");
+                self.print_type_expr(base_size);
+                self.push(", _:_*");
+                self.print_type_expr(unit);
+                self.push(">>");
+            }
+            TypeExpr::Union { variants, .. } => {
+                for (i, v) in variants.iter().enumerate() {
+                    if i > 0 {
+                        self.push(" | ");
+                    }
+                    self.print_type_expr(v);
+                }
+            }
+            TypeExpr::Annotated { name, body, .. } => {
+                self.push(name.as_str());
+                self.push(" :: ");
+                self.print_type_expr(body);
+            }
+            TypeExpr::Tuple { elements, .. } => {
+                self.push_char('{');
+                for (i, e) in elements.iter().enumerate() {
+                    if i > 0 {
+                        self.push(", ");
+                    }
+                    self.print_type_expr(e);
+                }
+                self.push_char('}');
+            }
+            TypeExpr::Map { entries, .. } => {
+                self.push("#{");
+                for (i, e) in entries.iter().enumerate() {
+                    if i > 0 {
+                        self.push(", ");
+                    }
+                    self.print_type_expr(&e.key);
+                    match e.kind {
+                        MapEntryKind::Assoc => self.push(" => "),
+                        MapEntryKind::Exact => self.push(" := "),
+                    }
+                    self.print_type_expr(&e.value);
+                }
+                self.push_char('}');
+            }
+            TypeExpr::Record {
+                name,
+                field_overrides,
+                ..
+            } => {
+                self.push_char('#');
+                print_atom(self, name);
+                self.push_char('{');
+                for (i, e) in field_overrides.iter().enumerate() {
+                    if i > 0 {
+                        self.push(", ");
+                    }
+                    // field_overrides carries MapTypeEntry, key is the field name type.
+                    self.print_type_expr(&e.key);
+                    self.push(" :: ");
+                    self.print_type_expr(&e.value);
+                }
+                self.push_char('}');
+            }
+            TypeExpr::List {
+                element, list_kind, ..
+            } => match list_kind {
+                ListKind::Proper => {
+                    self.push_char('[');
+                    self.print_type_expr(element);
+                    self.push_char(']');
+                }
+                ListKind::Nonempty => {
+                    self.push_char('[');
+                    self.print_type_expr(element);
+                    self.push(", ...]");
+                }
+                ListKind::MaybeImproper => {
+                    // maybe_improper_list(T, U) -- element is T, but for MaybeImproper
+                    // the element carries only T; U is embedded in a special shape.
+                    // In our AST, MaybeImproper uses element for the full type call
+                    // representation. We emit via the type-call form.
+                    self.push("maybe_improper_list(");
+                    self.print_type_expr(element);
+                    self.push(", term())");
+                }
+            },
+            TypeExpr::Call {
+                module, name, args, ..
+            } => {
+                if let Some(m) = module {
+                    print_atom(self, m);
+                    self.push_char(':');
+                }
+                print_atom(self, name);
+                self.push_char('(');
+                for (i, arg) in args.iter().enumerate() {
+                    if i > 0 {
+                        self.push(", ");
+                    }
+                    self.print_type_expr(arg);
+                }
+                self.push_char(')');
+            }
+            TypeExpr::Fun { spec, .. } => {
+                self.push("fun(");
+                match spec {
+                    FunctionTypeShape::Any => {
+                        // fun()
+                    }
+                    FunctionTypeShape::AnyArity { result } => {
+                        self.push("(...) -> ");
+                        self.print_type_expr(result);
+                    }
+                    FunctionTypeShape::Fixed { args, result } => {
+                        self.push_char('(');
+                        for (i, arg) in args.iter().enumerate() {
+                            if i > 0 {
+                                self.push(", ");
+                            }
+                            self.print_type_expr(arg);
+                        }
+                        self.push(") -> ");
+                        self.print_type_expr(result);
+                    }
+                }
+                self.push_char(')');
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Helper: print an atom that may not be a bare atom (for type vars etc.)
+// ---------------------------------------------------------------------------
+
+fn _print_raw_atom(p: &mut Printer, atom: &Atom) {
+    p.push(atom.as_str());
 }
