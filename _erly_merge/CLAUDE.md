@@ -180,6 +180,12 @@ cargo fmt --check --all
 cargo xtask check-layers
 ```
 
+The BEAM-side toolchain (Erlang, Elixir, Gleam) is pinned in
+`mise.toml` so differential tests, fixture regeneration, and
+oracle generation all run against a known reference. Run
+`mise install` once to fetch the pinned versions; `mise current`
+verifies what is active.
+
 ## Genuine ambiguity
 
 Where docs are silent or contradict, surface the gap rather than

@@ -1,0 +1,25 @@
+# mise project config: pins the BEAM-side toolchain versions so
+# differential tests, fixture regeneration, and oracle generation
+# all run against a known reference implementation.
+#
+# Pinning approach: exact patch versions. Bumping a tool here is a
+# deliberate change with implications for our differential oracles
+# and committed fixtures (per stewardship's no-silent-OTP-drift
+# discipline). The Rust toolchain is pinned separately via
+# `rust-toolchain.toml` -- not here -- so that rustup integrates
+# cleanly.
+#
+# To install everything pinned below: `mise install`.
+
+[tools]
+# Canonical BEAM reference. The version this rizer build is
+# differentially tested against. See ADR 0008 (when it lands).
+erlang = "28.3"
+
+# Elixir release compiled for the pinned OTP. The version string's
+# `-otp-NN` suffix must match the major OTP above.
+elixir = "1.19.4-otp-28"
+
+# Gleam release. Bumped deliberately when a fixture or analysis
+# question needs a newer compiler.
+gleam = "1.15.0"
