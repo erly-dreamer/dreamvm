@@ -14,7 +14,9 @@
 //! `lib/compiler/src/beam_asm.erl::build_chunks/1` in the OTP source
 //! tree.
 
+use crate::chunk::{decode_etf_blob, decode_expt, decode_impt, decode_loct};
 use crate::error::BeamError;
+use rizer_etf::Term;
 use rizer_symbols::Atom;
 
 /// 4-byte ASCII chunk identifier (e.g. `*b"AtU8"`).
@@ -159,6 +161,66 @@ impl<'a> ParsedBeam<'a> {
         &self.atoms
     }
 
+    // -----------------------------------------------------------------------
+    // Structural chunk decoders
+    // -----------------------------------------------------------------------
+
+    /// Decoded `ExpT` (export table) chunk.
+    ///
+    /// `ExpT` is mandatory per the parse-time gate, so this always
+    /// returns a populated `Vec` for valid BEAMs. An empty chunk
+    /// (no exports) legitimately returns an empty `Vec`.
+    pub fn exports(&self) -> Result<Vec<crate::chunk::Export>, BeamError> {
+        match self.chunk(b"ExpT") {
+            Some(c) => decode_expt(c.data, &self.atoms),
+            // Gate guarantees ExpT present; None here means a bug in the gate.
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// Decoded `ImpT` (import table) chunk.
+    ///
+    /// `ImpT` is mandatory per the parse-time gate.
+    pub fn imports(&self) -> Result<Vec<crate::chunk::Import>, BeamError> {
+        match self.chunk(b"ImpT") {
+            Some(c) => decode_impt(c.data, &self.atoms),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// Decoded `LocT` (local function table) chunk.
+    ///
+    /// `LocT` is optional in OTP; returns an empty `Vec` if the chunk
+    /// is absent.
+    pub fn locals(&self) -> Result<Vec<crate::chunk::Local>, BeamError> {
+        match self.chunk(b"LocT") {
+            Some(c) => decode_loct(c.data, &self.atoms),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// Decoded `Attr` chunk as an ETF term, or `None` if absent.
+    pub fn attributes(&self) -> Option<Result<Term, BeamError>> {
+        self.chunk(b"Attr")
+            .map(|c| decode_etf_blob(*b"Attr", c.data))
+    }
+
+    /// Decoded `CInf` chunk as an ETF term, or `None` if absent.
+    pub fn compile_info(&self) -> Option<Result<Term, BeamError>> {
+        self.chunk(b"CInf")
+            .map(|c| decode_etf_blob(*b"CInf", c.data))
+    }
+
+    /// Decoded `Docs` chunk as an ETF term, or `None` if absent.
+    ///
+    /// `Docs` follows the EEP 48 shape when present; structural decoding
+    /// into a typed `Documentation` value is deferred (see scope doc
+    /// open questions).
+    pub fn documentation(&self) -> Option<Result<Term, BeamError>> {
+        self.chunk(b"Docs")
+            .map(|c| decode_etf_blob(*b"Docs", c.data))
+    }
+
     /// Re-emit a BEAM file from the parsed value.
     ///
     /// Chunks the parser decoded structurally re-encode from their
@@ -288,7 +350,11 @@ fn decode_atom_latin1(data: &[u8]) -> Result<Vec<Atom>, BeamError> {
     }
     let count = u32::from_be_bytes(data[0..4].try_into().unwrap()) as usize;
     let mut pos = 4usize;
-    let mut atoms = Vec::with_capacity(count);
+    // Cap pre-allocation by data length, mirroring `decode_atu8_entries`:
+    // a hostile count word (e.g. 0xFFFFFFFF) would otherwise drive a
+    // multi-GB allocation request before the per-entry loop can detect
+    // truncation. Each atom takes >= 1 byte of length prefix.
+    let mut atoms = Vec::with_capacity(count.min(data.len()));
     for _ in 0..count {
         if pos >= data.len() {
             return Err(BeamError::AtomTableMalformed);

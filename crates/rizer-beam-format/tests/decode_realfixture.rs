@@ -3,18 +3,19 @@
 // Fixture provenance (reused from crates/rizer-symbols/tests/fixtures/):
 //
 //   test_simple.beam
-//     Erlang module compiled by OTP 9.0.4 (Erlang/OTP 27) from test_simple.erl.
-//     Uses OTP 28+ long-form AtU8 encoding (negative count word).
+//     Erlang module compiled from test_simple.erl. Uses the OTP 28+
+//     long-form AtU8 encoding (32-bit count word is negative; per-atom
+//     lengths use BEAM's variable-length tag-u encoding).
 //
 //   cross_lang_calls_gleam.beam
-//     Erlang module that calls a Gleam module; contains both Erlang-style and
-//     Gleam-style atoms in its atom table.
-//     Also uses OTP 28+ long-form AtU8 encoding.
+//     Erlang module that calls a Gleam module; contains both Erlang-style
+//     and Gleam-style atoms in its atom table. Also uses OTP 28+ long-form
+//     AtU8 encoding.
 //
 // The fixtures are embedded with include_bytes! rather than opened at runtime
 // so tests stay sans-io and work in any working directory.
 
-use rizer_beam_format::ParsedBeam;
+use rizer_beam_format::{Export, ParsedBeam};
 
 const TEST_SIMPLE: &[u8] = include_bytes!("../../rizer-symbols/tests/fixtures/test_simple.beam");
 
@@ -138,4 +139,133 @@ fn cross_lang_gleam_atom_table_matches_oracle() {
             expected
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// Structural chunk decoder tests against test_simple.beam
+// ---------------------------------------------------------------------------
+//
+// Oracle cross-check from beam_lib:chunks/2 run on test_simple.beam:
+//
+//   ExpT (4 entries, 1-based atom indices):
+//     {7, 1, 8} -> module_info/1, label=8
+//     {7, 0, 6} -> module_info/0, label=6
+//     {4, 2, 4} -> add/2, label=4
+//     {2, 0, 2} -> hello/0, label=2
+//
+//   ImpT (3 entries):
+//     {5, 6, 2} -> erlang:"+"/2
+//     {5, 8, 1} -> erlang:get_module_info/1
+//     {5, 8, 2} -> erlang:get_module_info/2
+//
+//   LocT: count=0 (empty)
+//   Attr: present (vsn MD5 auto-emitted by the compiler)
+//   CInf: present (compiler version + options)
+
+#[test]
+fn test_simple_exports_match_oracle() {
+    use rizer_symbols::Atom;
+
+    let parsed = ParsedBeam::parse(TEST_SIMPLE).expect("test_simple.beam should parse");
+    let exports = parsed.exports().expect("ExpT should decode");
+
+    // The file has exactly 4 exports: add/2, hello/0, module_info/0, module_info/1.
+    assert_eq!(exports.len(), 4, "expected 4 exports in test_simple.beam");
+
+    // Check specific expected entries (order is preserved from the chunk).
+    let module_info = Atom::from_utf8(b"module_info").unwrap();
+    let add = Atom::from_utf8(b"add").unwrap();
+    let hello = Atom::from_utf8(b"hello").unwrap();
+
+    assert!(
+        exports.contains(&Export {
+            name: module_info.clone(),
+            arity: 0,
+            label: 6
+        }),
+        "expected module_info/0 in exports: {exports:?}"
+    );
+    assert!(
+        exports.contains(&Export {
+            name: module_info.clone(),
+            arity: 1,
+            label: 8
+        }),
+        "expected module_info/1 in exports: {exports:?}"
+    );
+    assert!(
+        exports.contains(&Export {
+            name: add,
+            arity: 2,
+            label: 4
+        }),
+        "expected add/2 in exports: {exports:?}"
+    );
+    assert!(
+        exports.contains(&Export {
+            name: hello,
+            arity: 0,
+            label: 2
+        }),
+        "expected hello/0 in exports: {exports:?}"
+    );
+}
+
+#[test]
+fn test_simple_imports_match_oracle() {
+    use rizer_beam_format::Import;
+    use rizer_symbols::Atom;
+
+    let parsed = ParsedBeam::parse(TEST_SIMPLE).expect("test_simple.beam should parse");
+    let imports = parsed.imports().expect("ImpT should decode");
+
+    // Per the oracle comment above: 3 imports, all from `erlang`.
+    assert_eq!(imports.len(), 3, "expected 3 imports in test_simple.beam");
+
+    let erlang = Atom::from_utf8(b"erlang").unwrap();
+    let plus = Atom::from_utf8(b"+").unwrap();
+    let get_module_info = Atom::from_utf8(b"get_module_info").unwrap();
+
+    assert!(
+        imports.contains(&Import {
+            module: erlang.clone(),
+            name: plus,
+            arity: 2
+        }),
+        "expected erlang:'+'/2 in imports: {imports:?}"
+    );
+    assert!(
+        imports.contains(&Import {
+            module: erlang.clone(),
+            name: get_module_info.clone(),
+            arity: 1
+        }),
+        "expected erlang:get_module_info/1 in imports: {imports:?}"
+    );
+    assert!(
+        imports.contains(&Import {
+            module: erlang,
+            name: get_module_info,
+            arity: 2
+        }),
+        "expected erlang:get_module_info/2 in imports: {imports:?}"
+    );
+}
+
+#[test]
+fn test_simple_attributes_decode_successfully() {
+    let parsed = ParsedBeam::parse(TEST_SIMPLE).expect("test_simple.beam should parse");
+    let result = parsed
+        .attributes()
+        .expect("Attr chunk should be present in test_simple.beam");
+    result.expect("Attr ETF should decode successfully");
+}
+
+#[test]
+fn test_simple_compile_info_decode_successfully() {
+    let parsed = ParsedBeam::parse(TEST_SIMPLE).expect("test_simple.beam should parse");
+    let result = parsed
+        .compile_info()
+        .expect("CInf chunk should be present in test_simple.beam");
+    result.expect("CInf ETF should decode successfully");
 }

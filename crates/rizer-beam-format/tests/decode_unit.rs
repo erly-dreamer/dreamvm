@@ -519,3 +519,253 @@ fn parse_trailing_bytes_silently_ignored() {
         "trailing bytes should be ignored: {result:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Index-table chunk decoders: ExpT / ImpT / LocT
+// ---------------------------------------------------------------------------
+
+// Build a minimal ExpT/ImpT/LocT chunk payload.
+// Format: <<Count:32, [<<I1:32, I2:32, I3:32>>]...>>
+fn build_index_chunk(entries: &[(u32, u32, u32)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&(entries.len() as u32).to_be_bytes());
+    for (i1, i2, i3) in entries {
+        out.extend_from_slice(&i1.to_be_bytes());
+        out.extend_from_slice(&i2.to_be_bytes());
+        out.extend_from_slice(&i3.to_be_bytes());
+    }
+    out
+}
+
+#[test]
+fn parse_exports_decodes_real_table() {
+    // Atoms: [1]="mymod", [2]="add", [3]="run"
+    let atu8 = build_atu8(&["mymod", "add", "run"]);
+    // ExpT entry: (name_idx=2, arity=3, label=7) and (name_idx=3, arity=0, label=2)
+    let expt = build_index_chunk(&[(2, 3, 7), (3, 0, 2)]);
+    let beam = build_beam(&[
+        (b"AtU8", &atu8),
+        (b"Code", &[]),
+        (b"ExpT", &expt),
+        (b"ImpT", &[]),
+        (b"StrT", &[]),
+    ]);
+    let parsed = ParsedBeam::parse(&beam).expect("should parse");
+    let exports = parsed.exports().expect("should decode ExpT");
+    assert_eq!(exports.len(), 2);
+    assert_eq!(exports[0].name.as_str(), "add");
+    assert_eq!(exports[0].arity, 3);
+    assert_eq!(exports[0].label, 7);
+    assert_eq!(exports[1].name.as_str(), "run");
+    assert_eq!(exports[1].arity, 0);
+    assert_eq!(exports[1].label, 2);
+}
+
+#[test]
+fn parse_imports_decodes_real_table() {
+    // Atoms: [1]="mymod", [2]="erlang", [3]="+"
+    let atu8 = build_atu8(&["mymod", "erlang", "+"]);
+    // ImpT: (module_idx=2, name_idx=3, arity=2)
+    let impt = build_index_chunk(&[(2, 3, 2)]);
+    let beam = build_beam(&[
+        (b"AtU8", &atu8),
+        (b"Code", &[]),
+        (b"ExpT", &[]),
+        (b"ImpT", &impt),
+        (b"StrT", &[]),
+    ]);
+    let parsed = ParsedBeam::parse(&beam).expect("should parse");
+    let imports = parsed.imports().expect("should decode ImpT");
+    assert_eq!(imports.len(), 1);
+    assert_eq!(imports[0].module.as_str(), "erlang");
+    assert_eq!(imports[0].name.as_str(), "+");
+    assert_eq!(imports[0].arity, 2);
+}
+
+#[test]
+fn parse_locals_decodes_or_empty() {
+    // LocT absent: returns empty Vec.
+    let beam_bytes = minimal_valid_beam();
+    let parsed = ParsedBeam::parse(&beam_bytes).expect("should parse");
+    let locals = parsed
+        .locals()
+        .expect("should return empty for absent LocT");
+    assert!(locals.is_empty(), "expected empty locals for absent LocT");
+
+    // LocT present with one entry.
+    let atu8 = build_atu8(&["mymod", "internal"]);
+    let loct = build_index_chunk(&[(2, 1, 5)]);
+    let beam = build_beam(&[
+        (b"AtU8", &atu8),
+        (b"Code", &[]),
+        (b"ExpT", &[]),
+        (b"ImpT", &[]),
+        (b"StrT", &[]),
+        (b"LocT", &loct),
+    ]);
+    let parsed = ParsedBeam::parse(&beam).expect("should parse");
+    let locals = parsed.locals().expect("should decode LocT");
+    assert_eq!(locals.len(), 1);
+    assert_eq!(locals[0].name.as_str(), "internal");
+    assert_eq!(locals[0].arity, 1);
+    assert_eq!(locals[0].label, 5);
+}
+
+#[test]
+fn parse_exports_atom_index_out_of_range() {
+    // Atom table has 2 atoms; ExpT references index 99 (out of range).
+    let atu8 = build_atu8(&["mymod", "foo"]);
+    let expt = build_index_chunk(&[(99, 0, 1)]);
+    let beam = build_beam(&[
+        (b"AtU8", &atu8),
+        (b"Code", &[]),
+        (b"ExpT", &expt),
+        (b"ImpT", &[]),
+        (b"StrT", &[]),
+    ]);
+    let parsed = ParsedBeam::parse(&beam).expect("should parse");
+    assert!(
+        matches!(parsed.exports().unwrap_err(), BeamError::AtomTableMalformed),
+        "expected AtomTableMalformed for out-of-range atom index"
+    );
+}
+
+#[test]
+fn parse_exports_atom_index_zero() {
+    // OTP reserves atom index 0; our decoder rejects it.
+    let atu8 = build_atu8(&["mymod", "foo"]);
+    let expt = build_index_chunk(&[(0, 0, 1)]);
+    let beam = build_beam(&[
+        (b"AtU8", &atu8),
+        (b"Code", &[]),
+        (b"ExpT", &expt),
+        (b"ImpT", &[]),
+        (b"StrT", &[]),
+    ]);
+    let parsed = ParsedBeam::parse(&beam).expect("should parse");
+    assert!(
+        matches!(parsed.exports().unwrap_err(), BeamError::AtomTableMalformed),
+        "expected AtomTableMalformed for atom index 0"
+    );
+}
+
+#[test]
+fn parse_exports_truncated() {
+    // Count says 2 entries (24 bytes) but only 12 bytes follow.
+    let atu8 = build_atu8(&["mymod", "foo"]);
+    let mut expt = Vec::new();
+    expt.extend_from_slice(&2u32.to_be_bytes()); // count = 2
+    // Only one complete entry follows (12 bytes).
+    expt.extend_from_slice(&1u32.to_be_bytes());
+    expt.extend_from_slice(&0u32.to_be_bytes());
+    expt.extend_from_slice(&1u32.to_be_bytes());
+    let beam = build_beam(&[
+        (b"AtU8", &atu8),
+        (b"Code", &[]),
+        (b"ExpT", &expt),
+        (b"ImpT", &[]),
+        (b"StrT", &[]),
+    ]);
+    let parsed = ParsedBeam::parse(&beam).expect("should parse");
+    assert!(
+        matches!(parsed.exports().unwrap_err(), BeamError::AtomTableMalformed),
+        "expected AtomTableMalformed for truncated ExpT"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// ETF-blob chunk decoders: Attr / CInf / Docs
+// ---------------------------------------------------------------------------
+
+// Build a minimal ETF blob payload for use in a chunk.
+// Encodes the given term with the 131 version-byte prefix.
+fn build_etf_blob(term: &rizer_etf::Term) -> Vec<u8> {
+    rizer_etf::encode_with_prefix(term)
+}
+
+#[test]
+fn parse_attributes_decodes_etf() {
+    // Attr chunk contains an ETF-encoded list [{vsn, <<MD5:16-binary>>}],
+    // matching the shape OTP auto-emits (vsn value is a binary, not an
+    // integer list -- the binary path is the realistic one).
+    use rizer_etf::Term;
+    use rizer_symbols::Atom;
+
+    let vsn_atom = Term::Atom(Atom::from_utf8(b"vsn").unwrap());
+    let md5 = Term::List {
+        elements: vec![Term::Binary(vec![0xAB; 16])],
+        tail: Box::new(Term::Nil),
+    };
+    let kv = Term::Tuple(vec![vsn_atom, md5]);
+    let attr_term = Term::List {
+        elements: vec![kv],
+        tail: Box::new(Term::Nil),
+    };
+    let attr_blob = build_etf_blob(&attr_term);
+
+    let atu8 = build_atu8(&["mymod"]);
+    let beam = build_beam(&[
+        (b"AtU8", &atu8),
+        (b"Code", &[]),
+        (b"ExpT", &[]),
+        (b"ImpT", &[]),
+        (b"StrT", &[]),
+        (b"Attr", &attr_blob),
+    ]);
+    let parsed = ParsedBeam::parse(&beam).expect("should parse");
+    let result = parsed.attributes().expect("Attr chunk should be present");
+    let decoded = result.expect("ETF decode should succeed");
+    assert_eq!(decoded, attr_term, "decoded Attr term should round-trip");
+}
+
+#[test]
+fn parse_attributes_absent() {
+    // No Attr chunk: attributes() returns None.
+    let beam_bytes = minimal_valid_beam();
+    let parsed = ParsedBeam::parse(&beam_bytes).expect("should parse");
+    assert!(
+        parsed.attributes().is_none(),
+        "expected None for absent Attr chunk"
+    );
+}
+
+#[test]
+fn parse_compile_info_decodes_etf() {
+    use rizer_etf::Term;
+    use rizer_symbols::Atom;
+
+    let opts = Term::List {
+        elements: vec![Term::Atom(Atom::from_utf8(b"debug_info").unwrap())],
+        tail: Box::new(Term::Nil),
+    };
+    let cinf_term = Term::List {
+        elements: vec![opts],
+        tail: Box::new(Term::Nil),
+    };
+    let cinf_blob = build_etf_blob(&cinf_term);
+
+    let atu8 = build_atu8(&["mymod"]);
+    let beam = build_beam(&[
+        (b"AtU8", &atu8),
+        (b"Code", &[]),
+        (b"ExpT", &[]),
+        (b"ImpT", &[]),
+        (b"StrT", &[]),
+        (b"CInf", &cinf_blob),
+    ]);
+    let parsed = ParsedBeam::parse(&beam).expect("should parse");
+    let result = parsed.compile_info().expect("CInf chunk should be present");
+    let decoded = result.expect("ETF decode should succeed");
+    assert_eq!(decoded, cinf_term, "decoded CInf term should round-trip");
+}
+
+#[test]
+fn parse_documentation_absent() {
+    // No Docs chunk: documentation() returns None.
+    let beam_bytes = minimal_valid_beam();
+    let parsed = ParsedBeam::parse(&beam_bytes).expect("should parse");
+    assert!(
+        parsed.documentation().is_none(),
+        "expected None for absent Docs chunk"
+    );
+}
