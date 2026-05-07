@@ -21,30 +21,21 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Phase 1, items 5-8: `Pid`, `Port`, `Ref`, `NodeName`.**
+**Phase 2: `rizer-etf` scope doc.**
 
-Each is a typed identity carrying the canonical OTP-26 wire shape.
-Constructable without a live connection. Open questions to resolve
-during this work (see *Open questions* below):
+Write `docs/crates/rizer-etf.md` declaring what the crate covers,
+what it doesn't, and the definition of done for v0.1. Decode comes
+first (reading ETF bytes, widening legacy `PID_EXT` / `NEW_PORT_EXT`
+/ `NEW_REFERENCE_EXT` / `ATOM_EXT` / `SMALL_ATOM_EXT` to canonical
+forms in `rizer-symbols`); encode is new work that unblocks
+distribution. Differential testing via a committed oracle generated
+by `cargo xtask gen-etf-oracle` (ADR 0008 pattern).
 
-- `Pid` / `Port` / `Ref` construction discipline: field visibility,
-  invariant enforcement (`creation != 0`; `Ref::len` in `1..=5`),
-  hand-implemented `PartialEq` / `Hash` for `Ref` if the derived
-  impls consider the uninhabited tail.
-- `NodeName` host syntax: strict `name@bare-host` only, or
-  permissive enough for IPv6 literals and IDN hosts.
-
-Definition of done: all four types implemented with the surface
-described in the scope doc; open questions answered and noted
-inline in the scope doc; property tests for `NodeName` round-trip
-and malformed-input rejection; all five gates green.
-
-## Soon
-
-Phase 2 entry: scope doc for `rizer-etf`. Decode comes first;
-encode is new work and unblocks distribution. Differential testing
-against `binary_to_term/1` lands once a fixture / OTP-harness story
-exists.
+Definition of done: scope doc written with the standard sections
+(What, Scope, Out of scope, DoD v0.1, Performance budget, Test
+strategy, Runtime stance); layer assignment declared (layer 2,
+depends on `rizer-symbols`); open questions surfaced; all five
+gates green after the doc-only change.
 
 ## Eventually
 
@@ -62,23 +53,6 @@ runs.
 
 ## Open questions
 
-- **`Pid` / `Port` / `Ref` construction discipline.** The
-  skeleton declares all-`pub` fields, which lets callers create
-  values that violate OTP invariants: `creation = 0` is reserved;
-  `Ref::len` must be in `1..=5`; `Ref`'s derived `PartialEq` /
-  `Hash` consider the trailing `ids` slots beyond `len`, so two
-  logically-equal references with garbage tails compare unequal.
-  Decisions to make: hide fields behind constructors with typed
-  errors, or hand-implement `PartialEq` / `Hash` to mask the
-  uninhabited tail and document the field invariants. Subsumes
-  the previous "Pid trusted vs untrusted" question (a phantom-
-  typed distinction is one option here). Decide during the
-  rest-of-phase-1 work.
-- **`NodeName` host syntax.** Strict `name@bare-host` only, or
-  permissive enough to cover IPv6 literals (`name@[::1]`) and
-  unicode IDN hosts? OTP allows the dist protocol to carry any
-  atom; what we *validate* on construction is a separate choice.
-  Decide during the rest-of-phase-1 work alongside `NodeName`.
 - **First foundation crate to hit 1.0.** Likely `rizer-etf`
   given its finite scope. Confirm or revise during phase 2.
 

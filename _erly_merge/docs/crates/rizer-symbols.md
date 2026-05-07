@@ -1,6 +1,6 @@
 # rizer-symbols
 
-Status: in progress
+Status: v0.1 ready
 Layer: 1 (see xtask layer map)
 
 ## What this crate is
@@ -52,31 +52,47 @@ Identity types and their construction / conversion helpers:
     (`gleam_stdlib`) round-trip but contain no `@`, so the
     atom -> parts decode is fallible and returns `None` for them;
     callers that already know the language keep the bare name.
-- **`Pid`** -- node atom + `id: u32` + `serial: u32` +
-  `creation: u32`, the canonical OTP-26 `NEW_PID_EXT` shape
-  (tag 88). Producer crates widen narrower legacy encodings
-  (`PID_EXT` tag 103) before constructing a `Pid`; this crate
+- **`Pid`** -- canonical OTP-26 `NEW_PID_EXT` shape (tag 88).
+  Fields private; construct via `Pid::new(node: Atom, id: u32,
+  serial: u32, creation: u32) -> Result<Self, ConstructionError>`.
+  `creation = 0` is rejected (`ConstructionError::ReservedCreation`).
+  Accessors: `node() -> &Atom`, `id() -> u32`, `serial() -> u32`,
+  `creation() -> u32`. Producer crates widen narrower legacy
+  encodings (`PID_EXT` tag 103) before constructing; this crate
   carries only the canonical form.
-- **`Port`** -- node atom + `id: u64` + `creation: u32`, the
-  canonical OTP-26 `V4_PORT_EXT` shape (tag 120). Narrower
-  encodings (`NEW_PORT_EXT` tag 89) widen at the producer.
-- **`Ref`** -- node atom + `creation: u32` + `ids: [u32; 5]` +
-  `len: u8` (in `1..=5`), the canonical OTP-26
-  `NEWER_REFERENCE_EXT` shape (tag 90) under `DFLAG_V4_NC` (up
-  to 5 ID words). Narrower encodings widen at the producer. The
-  fixed-size array keeps the type allocation-free.
+- **`Port`** -- canonical OTP-26 `V4_PORT_EXT` shape (tag 120).
+  Fields private; construct via `Port::new(node: Atom, id: u64,
+  creation: u32) -> Result<Self, ConstructionError>`.
+  `creation = 0` rejected. Accessors: `node()`, `id() -> u64`,
+  `creation() -> u32`. Narrower encodings (`NEW_PORT_EXT` tag 89)
+  widen at the producer.
+- **`Ref`** -- canonical OTP-26 `NEWER_REFERENCE_EXT` shape
+  (tag 90) under `DFLAG_V4_NC`. Fields private; construct via
+  `Ref::new(node: Atom, creation: u32, ids: &[u32]) -> Result<Self,
+  ConstructionError>`. `ids` length must be `1..=REF_MAX_IDS` (5);
+  `creation = 0` rejected. Trailing zero words in `ids` are
+  normalised away so `Ref::new(n, c, &[1, 2])` and
+  `Ref::new(n, c, &[1, 2, 0, 0, 0])` produce equal values.
+  Accessors: `node()`, `creation() -> u32`, `ids() -> &[u32]`
+  (returns only the significant slice). The fixed-size internal
+  array keeps the type allocation-free.
 - **`NodeName`** -- a validated `name@host` string. Stored as
   `Arc<str>` plus the byte position of the `@` so name and host
-  are zero-copy slices. Validation: exactly one `@`, non-empty
-  name and host, host matches the OTP-permissive rule (any
-  printable byte except whitespace and `@`). Returns
-  `NodeNameError` on violation.
+  are zero-copy slices. Construct via `NodeName::parse(input: &str)
+  -> Result<Self, NodeNameError>`. Validation: exactly one `@`,
+  non-empty `name` and `host`, no ASCII whitespace anywhere.
+  Host is permissive: IPv6 literals (`name@[::1]`) and IDN-style
+  hostnames are accepted; structural host parsing is out of scope.
+  Accessors: `name() -> &str`, `host() -> &str`, `as_str() -> &str`.
+  `NodeNameError` variants: `BadAtCount`, `EmptyName`, `EmptyHost`,
+  `Whitespace`.
 
 Public surface beyond the types: `Atom::as_str`, `Atom::as_bytes`,
-the typed `AtomError` and `NodeNameError`, the four module
-conversion helpers (`elixir_module_to_erlang_atom`,
-`erlang_atom_to_elixir_module`, `gleam_module_to_erlang_atom`,
-`erlang_atom_to_gleam_module`), and `Display` / `Debug` impls.
+the typed `AtomError`, `NodeNameError`, and `ConstructionError`
+(shared by `Pid`, `Port`, `Ref`), the four module conversion
+helpers (`elixir_module_to_erlang_atom`, `erlang_atom_to_elixir_module`,
+`gleam_module_to_erlang_atom`, `erlang_atom_to_gleam_module`),
+`REF_MAX_IDS`, and `Display` / `Debug` impls for all types.
 
 OTP versions targeted: OTP 23+, matching the dist-version-6 stance
 of `rizer-erldist` (see `02-roadmap.md` phase 3).
@@ -127,15 +143,24 @@ of `rizer-erldist` (see `02-roadmap.md` phase 3).
   rather than panicking.
 - Round-trip property tests pass for: latin-1 -> Atom -> latin-1
   encode; UTF-8 -> Atom -> UTF-8 by identity; ModuleRef across
-  Erlang / Elixir / Gleam encode-decode; Pid / Port / Ref byte
-  layout (decoded by hand from a `term_to_binary` capture).
+  Erlang / Elixir / Gleam encode-decode; `Pid` / `Port` / `Ref`
+  constructor -> accessor round-trip (field values survive the
+  `new()`/accessor cycle); `Ref` trailing-zero normalisation
+  (same significant prefix with different zero padding is equal);
+  `NodeName` `parse` -> `name()`/`host()`/`as_str()` round-trip.
+  ETF byte-level round-trip (encoding `Pid`/`Port`/`Ref` and
+  decoding via `binary_to_term/1`) belongs in `rizer-etf`.
 - Real-fixture test interns every atom from a committed real-BEAM
   atom table and verifies count and content.
 - Hash + clone benchmark for `Atom` lands as a Criterion target;
   result documented inline in this scope doc once item 3 closes.
-- The remaining open question below (Pid / Port / Ref
-  construction discipline) is answered with an inline note here
-  pointing at the resolution.
+- The `Pid` / `Port` / `Ref` construction discipline open question
+  is resolved: fields are private, constructors enforce invariants
+  (`creation != 0`, `Ref::ids` length `1..=5`), typed errors via
+  `ConstructionError`. `Ref` normalises trailing zeros in the `ids`
+  input so equality and hashing are correct by construction. Manual
+  `PartialEq`, `Hash`, `Clone`, and `Debug` impls on `Ref` operate
+  on the significant slice rather than the full fixed array.
 - Layer 1 entry in `crates/xtask/src/main.rs::layer_map`. `cargo build`,
   `cargo clippy --workspace --all-targets -- -D warnings`,
   `cargo test --workspace`, `cargo fmt --check --all`, and
@@ -239,24 +264,6 @@ no tokio, no async-std, no logging dependency, no `serde` (a
 serde adapter crate is acceptable later if a consumer asks; not
 in v0.1).
 
-## Open questions
-
-Scheduled for resolution during phase 1 implementation; answers
-will be noted inline above when each lands:
-
-1. **`Pid` / `Port` / `Ref` construction discipline.** All three
-   currently expose `pub` fields. Risks: `creation = 0` is OTP-
-   reserved and should not be constructable; `Ref::len` is in
-   `1..=5` but the bound is documented, not enforced; the derived
-   `PartialEq` / `Hash` on `Ref` consider trailing `ids` slots
-   beyond `len`, so two logically-equal references with garbage
-   tails compare unequal. Decisions: hide fields behind
-   constructors with typed errors, or hand-implement `PartialEq`
-   / `Hash` to mask the uninhabited tail. Subsumes the earlier
-   "Pid trusted vs untrusted" framing (a phantom-typed
-   distinction is one option). Decide during the rest-of-phase-1
-   work.
-
 ## Notes on design choices
 
 Three load-bearing decisions, surfaced briefly because the
@@ -275,6 +282,19 @@ alternatives are tempting:
   is what every realistic consumer in phases 1-9 needs. Hash-
   consing is a future opt-in if a profiled workload (likely the
   deferred analyzer pipeline) demands sub-nanosecond equality.
+- **`NodeName` permissive host validation.** The `host` portion is
+  validated only for non-empty and no ASCII whitespace. IPv6
+  literals (`name@[::1]`) and IDN punycode hostnames
+  (`node@xn--example.com`) are accepted. Structural host parsing
+  (RFC 952, RFC 5952) is out of scope: OTP's distribution protocol
+  carries node names as atoms with no structural constraint on the
+  host beyond "it was a valid atom."
+- **`Ref` trailing-zero normalisation.** `Ref::new` strips trailing
+  zero words from the `ids` input so that `&[1, 2]` and
+  `&[1, 2, 0, 0, 0]` produce identical `Ref` values. This makes
+  equality and hashing correct regardless of whether the caller
+  passes a padded or compact slice. A single all-zero word (`&[0]`)
+  is preserved as the minimum valid ref.
 - **Canonical OTP-26 wide forms for `Pid` / `Port` / `Ref`.**
   Once an identity reaches this crate it is in canonical shape;
   consumers never branch on encoding age.

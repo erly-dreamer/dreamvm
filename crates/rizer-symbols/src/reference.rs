@@ -1,6 +1,10 @@
 //! Erlang reference (`make_ref/0`).
 
+use std::fmt;
+use std::hash::{Hash, Hasher};
+
 use crate::Atom;
+use crate::ConstructionError;
 
 /// Maximum number of `id` words a [`Ref`] can carry, per the
 /// OTP 26 `DFLAG_V4_NC` widening of `NEWER_REFERENCE_EXT`.
@@ -9,17 +13,148 @@ pub const REF_MAX_IDS: usize = 5;
 /// An Erlang reference in the canonical OTP-26
 /// `NEWER_REFERENCE_EXT` shape (tag 90) under `DFLAG_V4_NC`.
 ///
-/// `len` is in `1..=REF_MAX_IDS`; only the first `len` entries
-/// of `ids` are significant. The fixed-size array keeps the type
-/// allocation-free.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+/// ## Invariants
+///
+/// - `creation` is never zero (OTP-reserved). [`Ref::new`] rejects
+///   `creation == 0` with [`ConstructionError::ReservedCreation`].
+/// - `len` is in `1..=REF_MAX_IDS`. [`Ref::new`] rejects 0 or > 5 with
+///   [`ConstructionError::InvalidRefLen`].
+/// - `ids[len..]` (the trailing slots beyond `len`) are **always zero**.
+///   [`Ref::new`] zero-initialises the tail before storing it, which makes
+///   `PartialEq` and `Hash` -- both derived over the full array -- correct
+///   by construction. Two `Ref` values are equal iff their `node`,
+///   `creation`, `len`, and significant `ids[..len]` are pairwise equal;
+///   the zero-padded tail contributes nothing distinct.
+///
+/// The fixed-size `[u32; REF_MAX_IDS]` array keeps the type allocation-free.
 pub struct Ref {
     /// The originating node's atom.
-    pub node: Atom,
-    /// 32-bit big-endian unsigned creation. Zero is reserved.
-    pub creation: u32,
+    node: Atom,
+    /// 32-bit big-endian unsigned creation. Never zero.
+    creation: u32,
     /// Up to [`REF_MAX_IDS`] uninterpreted 32-bit words.
-    pub ids: [u32; REF_MAX_IDS],
+    /// Slots `ids[len..]` are always zero; only `ids[..len]` are significant.
+    ids: [u32; REF_MAX_IDS],
     /// Number of significant words in `ids`, in `1..=REF_MAX_IDS`.
-    pub len: u8,
+    len: u8,
+}
+
+impl Ref {
+    /// Construct a [`Ref`] from its canonical OTP-26 fields.
+    ///
+    /// `ids` must contain between 1 and [`REF_MAX_IDS`] (inclusive) words.
+    /// Trailing zero words in `ids` are stripped before storing, so
+    /// `Ref::new(node, c, &[10, 20])` and `Ref::new(node, c, &[10, 20, 0, 0, 0])`
+    /// produce identical `Ref` values. A slice of all zeros still requires
+    /// at least one element (the zero is the significant word); only trailing
+    /// zeros *after* the last non-zero element are stripped.
+    ///
+    /// The stored `ids[len..]` tail is always zero, making the derived-style
+    /// `PartialEq` / `Hash` correct by construction.
+    ///
+    /// # Errors
+    ///
+    /// - [`ConstructionError::ReservedCreation`] if `creation == 0`.
+    /// - [`ConstructionError::InvalidRefLen`] if `ids.is_empty()` or
+    ///   `ids.len() > REF_MAX_IDS`.
+    pub fn new(node: Atom, creation: u32, ids: &[u32]) -> Result<Self, ConstructionError> {
+        if creation == 0 {
+            return Err(ConstructionError::ReservedCreation);
+        }
+        if ids.is_empty() || ids.len() > REF_MAX_IDS {
+            return Err(ConstructionError::InvalidRefLen);
+        }
+        // Strip trailing zeros: `Ref::new(n, c, &[1, 2])` and
+        // `Ref::new(n, c, &[1, 2, 0, 0, 0])` must be equal.
+        let sig_len = ids.iter().rposition(|&x| x != 0).map_or(1, |p| p + 1);
+        let mut stored = [0u32; REF_MAX_IDS];
+        stored[..sig_len].copy_from_slice(&ids[..sig_len]);
+        Ok(Self {
+            node,
+            creation,
+            ids: stored,
+            len: sig_len as u8,
+        })
+    }
+
+    /// The originating node's atom.
+    pub fn node(&self) -> &Atom {
+        &self.node
+    }
+
+    /// The 32-bit creation value. Always non-zero.
+    pub fn creation(&self) -> u32 {
+        self.creation
+    }
+
+    /// The significant ID words. Length is in `1..=REF_MAX_IDS`.
+    ///
+    /// Trailing slots in the internal storage array are zeroed and not
+    /// included in this slice.
+    pub fn ids(&self) -> &[u32] {
+        &self.ids[..self.len as usize]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Manual PartialEq, Eq, Hash, Debug, Clone
+//
+// The derived impls would consider the full `ids` array including the
+// zero-padded tail, which is always zero by invariant. We could rely on
+// that -- and the zero-init contract means derived impls are actually
+// correct -- but an explicit impl that only compares/hashes the significant
+// slice is clearer about intent and immune to any future footgun where the
+// tail accidentally becomes non-zero.
+// ---------------------------------------------------------------------------
+
+impl PartialEq for Ref {
+    fn eq(&self, other: &Self) -> bool {
+        self.node == other.node
+            && self.creation == other.creation
+            && self.len == other.len
+            && self.ids() == other.ids()
+    }
+}
+
+impl Eq for Ref {}
+
+impl Hash for Ref {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.node.hash(state);
+        self.creation.hash(state);
+        self.len.hash(state);
+        self.ids().hash(state);
+    }
+}
+
+impl Clone for Ref {
+    fn clone(&self) -> Self {
+        Self {
+            node: self.node.clone(),
+            creation: self.creation,
+            ids: self.ids,
+            len: self.len,
+        }
+    }
+}
+
+impl fmt::Debug for Ref {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Ref")
+            .field("node", &self.node)
+            .field("creation", &self.creation)
+            .field("ids", &self.ids())
+            .finish()
+    }
+}
+
+impl fmt::Display for Ref {
+    /// Display as `#Ref<node.id0.id1...>` -- analogous to the Erlang shell format.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "#Ref<{}", self.node)?;
+        for word in self.ids() {
+            write!(f, ".{word}")?;
+        }
+        f.write_str(">")
+    }
 }
