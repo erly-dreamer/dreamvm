@@ -498,7 +498,7 @@ application surfaces.
 
 | Crate                          | Tier | Phase | Status |
 | ------------------------------ | ---- | ----- | ------ |
-| `rizer-symbols`                | 1    | 1     | not started |
+| `rizer-symbols`                | 1    | 1     | v0.1 ready  |
 | `rizer-etf`                    | 2    | 2     | not started |
 | `rizer-beam-format`            | 2    | 2     | not started |
 | `rizer-erl-ast`                | 2    | 2     | not started |
