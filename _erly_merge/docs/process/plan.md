@@ -21,39 +21,25 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Phase 1, item 1: scope doc for `rizer-symbols`.**
-
-Tasks:
-
-- Create `docs/crates/rizer-symbols.md` per ADR 0005.
-- Declare scope: `Atom`, `ModuleRef`, `Pid`, `Port`, `Ref`,
-  `NodeName`. Include cross-language module-name conversions
-  (Erlang atom <-> Elixir module <-> Gleam slash-path).
-- Out of scope: salsa adapters, term encoding (lives in
-  `rizer-etf`), source-language identity (lives in
-  `rizer-source`).
-- Performance budget: hashing / cloning / comparing identity
-  types is hot on every consumer; declare cheap-to-clone and
-  benchmark `Atom` hash + clone once the type lands.
-- Runtime stance: sans-io, `Send + Sync + 'static`, no salsa.
-- Test strategy: round-trip property on latin1 / UTF-8 atom
-  decoding; real-fixture test using atom tables from real BEAMs.
-
-Definition of done for this item: scope doc lands, reads
-consistently with ADR 0004 / 0005 / 0006, `cargo fmt --check` and
-`cargo xtask check-layers` clean (build / test / clippy do not
-apply to a doc-only commit).
-
-## Up next
-
 **Phase 1, item 2: stub `rizer-symbols` crate skeleton.**
 
-- `crates/rizer-symbols/{Cargo.toml, src/lib.rs}` matching the
-  scope doc's module structure.
-- Add to workspace members and to the xtask layer map at
-  layer 1.
-- `cargo build`, `cargo xtask check-layers`, fmt, clippy all
-  green.
+- `crates/rizer-symbols/{Cargo.toml, src/lib.rs}` with module
+  structure matching the scope doc's surface (Atom, ModuleRef,
+  Pid, Port, Ref, NodeName, AtomError, NodeNameError).
+- Add `crates/rizer-symbols` to workspace members and to the
+  xtask layer map at layer 1.
+- Module shells only at this stage: types declared with `todo!`
+  bodies and doc comments, no implementations. Implementation
+  comes in items 3 and 4.
+- `cargo build`, `cargo clippy --workspace --all-targets --
+  -D warnings`, `cargo fmt --check --all`, `cargo xtask
+  check-layers` all green. `cargo test --workspace` passes
+  trivially (no tests yet).
+
+Definition of done for this item: skeleton compiles cleanly,
+layer map updated, all five gates green.
+
+## Up next
 
 **Phase 1, item 3: `Atom` type with property tests.**
 
@@ -62,16 +48,21 @@ apply to a doc-only commit).
   typed error).
 - Round-trip property: UTF-8 round-trips by identity; valid
   latin1 round-trips through decode + encode.
-- Real-fixture test: atom table from a real BEAM (borrow a
-  fixture from diarizer's test data, or generate one when the
-  fixture harness lands).
+- Real-fixture test: atom table from a real BEAM, fixture bytes
+  committed in `crates/rizer-symbols/tests/fixtures/` (any source
+  of real BEAM artefacts is acceptable until the `rizer-fixtures`
+  regeneration tool lands).
 - Resolves the "atom interner shape" open question.
+- Criterion benchmark for `Atom` hash + clone; the result lands
+  inline in the scope doc's performance-budget section.
 
 **Phase 1, item 4: `ModuleRef` and cross-language conversions.**
 
 - `ModuleRef` carrying the language tag plus the canonical name.
-- Conversions Erlang atom <-> Elixir module name <-> Gleam slash-
-  path. Match diarizer's existing functions where they apply.
+- Conversions Erlang atom <-> Elixir module name <-> Gleam
+  module path. Rules per the scope doc; pinned edge cases:
+  Elixir bare-alias normalisation, Elixir double-prefix
+  rejection, Gleam single-segment fallible decode.
 - Property tests for round-trip across language boundaries.
 
 ## Soon
@@ -104,12 +95,18 @@ runs.
 ## Open questions
 
 - **Atom interner shape.** Global lock-free interner vs scoped
-  per-database? Affects ergonomics and memory. Decide during
+  per-database? Affects ergonomics, memory, and `Atom`'s `Ord`
+  shape (intern-id order vs lexicographic). Decide during
   phase 1, item 3.
 - **`Pid` ergonomics.** Phantom-typed "trusted vs untrusted"
   distinction, or a single type with construction discipline?
   Decide during the rest-of-phase-1 work (`Pid` / `Port` / `Ref`
   / `NodeName`, currently in *Soon*).
+- **`NodeName` host syntax.** Strict `name@bare-host` only, or
+  permissive enough to cover IPv6 literals (`name@[::1]`) and
+  unicode IDN hosts? OTP allows the dist protocol to carry any
+  atom; what we *validate* on construction is a separate choice.
+  Decide during the rest-of-phase-1 work alongside `NodeName`.
 - **Differential-test harness portability.** Requires an OTP
   install; CI is fine, contributor environments may not be.
   Decide when the first format crate needs the harness.
