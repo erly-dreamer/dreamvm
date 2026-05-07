@@ -90,9 +90,10 @@ Decline-shape asks:
 ## Disciplines
 
 - **Layered architecture, enforced.** `cargo xtask check-layers`
-  rejects upward and sideways deps. The layer map in
-  `crates/xtask/src/main.rs` is authoritative; the architecture doc
-  matches.
+  rejects upward deps; same-layer DAGs are allowed (cargo
+  prevents cycles) per ADR 0009 amending ADR 0001. The layer
+  map in `crates/xtask/src/main.rs` is authoritative; the
+  architecture doc matches.
 - **Sans-io for protocol crates.** Distribution, RPC, and trace
   protocols are state machines that take "got bytes" and produce
   "send bytes". Sync and async runners are thin shells.
@@ -134,8 +135,9 @@ For deeper orientation (when designing or evaluating proposals):
 
 4. `docs/stewardship/README.md` -> goals, non-goals, trust model.
 5. `docs/decisions/README.md` -> ADR index, then any ADRs touching
-   the area you're working on. ADRs 0001-0008 are the current set;
-   0008 is the differential-testing / oracle discipline.
+   the area you're working on. ADRs 0001-0009 are the current set;
+   0008 is the differential-testing / oracle discipline; 0009
+   amends ADR 0001's sibling clause to allow same-layer DAGs.
 6. `docs/design/00-overview.md` -> ecosystem vision, planned tiers.
 7. `docs/design/01-architecture.md` -> crate map and dataflow.
 8. `docs/design/02-roadmap.md` -> per-crate sequence and scope.

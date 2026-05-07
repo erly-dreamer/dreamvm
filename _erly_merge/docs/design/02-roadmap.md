@@ -539,31 +539,33 @@ These are decisions we have not made and should not pre-decide.
 Each one becomes a decision (ADR or scope-doc commitment) when
 the relevant phase begins.
 
-1. **Atom interner shape.** Global lock-free interner vs scoped
-   per-database interner? Affects ergonomics, memory, and
-   cross-crate sharing. Decide during phase 1.
-2. **`Pid` ergonomics.** A `Pid` from a received message is
-   typed identity; a `Pid` constructed from parts is also typed
-   identity, but indistinguishable. Do we want a phantom-typed
-   "trusted vs untrusted" distinction? Decide during phase 1.
-3. **`rizer-rpc` shape.** Mirror `rpc:call` exactly, or expose
+1. **`rizer-rpc` shape.** Mirror `rpc:call` exactly, or expose
    the underlying gen-server cast pattern and let consumers
    build their own RPC shapes? Decide during phase 3.
-4. **Differential test harness portability.** `rizer-otp-harness`
-   needs an OTP install. CI has it; some contributor environments
-   may not. Decide gate vs advisory during phase 2.
-5. **`rizer-diagnostics` vs LSP types.** Two diagnostic shapes vs
+2. **`rizer-diagnostics` vs LSP types.** Two diagnostic shapes vs
    one. Decide during phase 10.
-6. **Set-theoretic lattice ownership.** When the second consumer
+3. **Set-theoretic lattice ownership.** When the second consumer
    for typing materialises, do we copy the BDD core out of
    diarizer or share a crate? Probably copy until the design
    stabilises across both. Decide during phase 10.
-7. **Async adapter timing.** What consumer first forces tokio?
+4. **Async adapter timing.** What consumer first forces tokio?
    The CLI explorer is fine sync. A long-running server might
    not be. Decide if and when that consumer appears.
-8. **Cluster crate granularity.** One `rizer-cluster` with
+5. **Cluster crate granularity.** One `rizer-cluster` with
    submodules vs N separate crates (`rizer-cluster-process`
    etc.). Start as one, split if it grows. Decide during phase 5.
+
+### Resolved (kept here for the audit trail)
+
+- ~~Atom interner shape.~~ Resolved phase 1: `Arc<str>` backed,
+  no global interner. See `docs/crates/rizer-symbols.md`.
+- ~~`Pid` ergonomics.~~ Resolved phase 1: private fields, smart
+  constructors with typed `ConstructionError`. See
+  `docs/crates/rizer-symbols.md`.
+- ~~Differential test harness portability.~~ Resolved by
+  ADR 0008: oracles are committed files; OTP is needed only for
+  regeneration. Contributors without OTP run all gates against
+  the committed oracles.
 
 ## When to revisit this doc
 

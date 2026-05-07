@@ -87,7 +87,8 @@ above is the canonical "see X for that" reference.
   successor) is the single home for atoms, module refs, and
   term identities. See ADR 0004.
 - **Layered architecture, enforced.** `cargo xtask check-layers`
-  rejects upward and sideways deps. See ADR 0001.
+  rejects upward deps; same-layer DAGs are allowed (cargo
+  prevents cycles). See ADR 0001 + ADR 0009.
 
 ## Non-goals
 

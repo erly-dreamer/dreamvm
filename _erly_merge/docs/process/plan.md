@@ -21,164 +21,32 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Phase 2 next chunk: `rizer-erl-ast` (the last phase-2 crate).**
+**Phase 2 item 16: scope doc for `rizer-erl-ast` (last
+phase-2 crate).**
 
-`rizer-cookie` v0.1 closed in this commit. Three phase-2 crates
-are now at `v0.1 ready`: rizer-etf, rizer-beam-format, rizer-cookie.
-rizer-erl-ast is the last:
+Four phase-2 crates land in this order: rizer-etf,
+rizer-beam-format, rizer-cookie -- all at `v0.1 ready`.
+rizer-erl-ast closes phase 2.
 
 - Erlang abstract format AST + parser from the form list inside
   a `Dbgi` blob. References: `lib/stdlib/src/erl_parse.yrl`,
-  `erl_parse(3)`. Bigger crate than rizer-cookie -- abstract-form
-  shape is non-trivial; round-trip property and structural pretty
+  `erl_parse(3)` in OTP, plus our existing
+  `DebugInfo::Erlang { abstract_code, compile_opts }` produced
+  by `rizer-beam-format`.
+- Bigger crate than rizer-cookie -- abstract-form shape is
+  non-trivial; round-trip property and structural pretty
   printing are real work.
 - Depends on `rizer-symbols` and `rizer-etf` (Dbgi term -> form
-  list), and consumes `DebugInfo::Erlang { abstract_code, ... }`
-  from `rizer-beam-format` indirectly (consumers do the chunk
-  read first, then hand the abstract_code Term to rizer-erl-ast).
-- Layer 2 (same as siblings; ADR 0009 same-layer DAG with
-  rizer-etf and rizer-beam-format).
-
-Pull into *Now* as the next working chunk: scope doc first per
-ADR 0005, then skeleton, implementation, oracle, v0.1 closeout.
-
-Item 8 closed in commits e267070, 46427d3, 39a507a, 468b322.
-Item 9 adds the round-trip encoder and the beam_lib-driven oracle.
-
-### Encoder
-
-- Implement `ParsedBeam::encode(&self) -> Vec<u8>`. Re-emit the
-  IFF form: `b"FOR1" + size:32 + b"BEAM" + chunks`.
-- For each chunk: emit `id + size:32 + payload`, then 0..=3 zero
-  pad bytes to 4-byte alignment. Use the borrowed `RawChunk::data`
-  slices verbatim; the structural decoders are read-only views,
-  not encode sources.
-- Round-trip property test: for every committed real-fixture BEAM,
-  `parse(bytes).encode()` is byte-equal to `bytes`. The fixtures
-  we have (test_simple.beam, cross_lang_calls_gleam.beam) zero
-  their pad bytes, so byte-equal is the right invariant.
-- Unit test: round-trip a hand-built minimal BEAM through
-  parse + encode, byte-equal.
-
-### Differential oracle (ADR 0008)
-
-- `cargo xtask gen-beam-format-oracle` subcommand drives
-  `oracles/beam-format/probe.erl` against the curated input set
-  in `oracles/beam-format/inputs.toml`. The probe runs
-  `beam_lib:chunks/2` for each fixture and captures a structural
-  digest: chunk-id list in order, atom-table contents, exports
-  list, imports list, locals list, attributes term, compile-info
-  term, line-table summary.
-- The committed oracle at
-  `crates/rizer-beam-format/tests/fixtures/beam_oracle.toml`
-  pins the digest. Test in `tests/beam_oracle.rs` parses each
-  fixture with our decoder and asserts the structural fields
-  match the oracle entry. Differential checking gives us the
-  beam_lib cross-reference per ADR 0008.
-- Inputs: the existing test_simple.beam and
-  cross_lang_calls_gleam.beam fixtures. v0.1 closeout (item 10)
-  adds an OTP-27 fixture for the LitT compression branch.
-- Mirror the rizer-etf oracle layout: `xtask oracle.rs` already
-  has helpers (`load_inputs<T>`, `run_command`, `render_body<T>`,
-  `write_oracle_file`); reuse them.
-
-### Item-9 closeout
-
-- All five gates green.
-- Round-trip property holds for every fixture.
-- Oracle file committed; test asserts on the structural digest;
-  no hand-edits, regeneration only via xtask.
-- Plan rolls forward to item 10 (v0.1 closeout per the ADR 0005
-  v0.1-close checklist).
-
-8a-8c landed in commits e267070, 46427d3, 39a507a. 8d closes
-item 8 with the literal table.
-
-- Wire format per `lib/compiler/src/beam_asm.erl::build_literal_chunk/2`:
-  ```
-  <<MarkerOrSize:32, Body/binary>>
-  ```
-  - MarkerOrSize == 0: OTP 28+ uncompressed. Body is the literal
-    table directly.
-  - MarkerOrSize != 0: OTP 27 and earlier. Body is zlib-compressed;
-    MarkerOrSize is the original byte size for sanity-checking.
-  - The literal table itself: `<<NumLits:32, [<<N:32, Term:N/binary>>]>>`
-    where each Term is a term_to_binary-with-prefix blob.
-- Add `literals() -> Option<Result<Vec<Term>, BeamError>>` on
-  ParsedBeam.
-- Use `flate2::read::ZlibDecoder` for the OTP 27 compressed
-  branch. Wrap io::Error as `BeamError::Decompress { chunk:
-  *b"LitT", message }`.
-- After decompression (or directly for uncompressed), walk the
-  literal table: read NumLits, then for each entry read N:32 and
-  decode the next N bytes via `rizer_etf::decode_with_prefix`.
-  ETF errors wrap as `EtfDecode { chunk: *b"LitT", source }`.
-- Pre-allocation cap at `num_lits.min(remaining_bytes / 5)` (each
-  literal is at least 5 bytes: 4-byte length + 1-byte ETF version).
-- Reject paths via UnexpectedTermShape: header truncated,
-  num_lits-driven entry walk overruns, individual entry length
-  overruns. ETF failures via EtfDecode. Decompression failures
-  via Decompress.
-- Tests: hand-construct uncompressed and compressed payloads with
-  small literal tables. Reject paths for truncation, bad
-  decompression, ETF decode failure. Real-fixture test against
-  test_simple.beam (which uses OTP 28+ uncompressed form).
-- All five gates green.
-- Item 9 (encoder + ADR 0008 oracle) follows; item 10 closes v0.1.
-
-Item 8 is split: 8a (ExpT/ImpT/LocT + Attr/CInf/Docs), 8b (Dbgi)
-landed in commits e267070 and 46427d3. 8c is `Line`; 8d is `LitT`.
-
-- Wire format header per
-  `lib/compiler/src/beam_asm.erl::build_line_table/2`:
-  `<<Ver:32, Bits:32, NumLineInstrs:32, NumLines:32, NumFnames:32,
-   Lines/binary, Fnames/binary>>`.
-  - `Ver` is `0` (current). `Bits` is a flag word
-    (`?BEAMFILE_FORCE_LINE_COUNTERS bor ?BEAMFILE_EXECUTABLE_LINE`).
-  - `Lines` is `NumLines` line-items emitted by
-    `encode_line_items/2`. Each item is `encode(?tag_i, Line)`
-    when the `FnameIndex` is unchanged, or `encode(?tag_a, Fname)`
-    followed by `encode(?tag_i, Line)` when it changes. Decoder
-    accumulates current file_index across the sequence.
-  - `Fnames` is `NumFnames` entries each `<<Len:16, Name:Len/binary>>`.
-- **Encoding complexity worth flagging up front.** `encode/2`
-  in beam_asm.erl emits the BEAM tagged-value encoding with
-  three forms:
-  1. 1-byte: `(N << 4) | tag` for `N < 16`.
-  2. 2-byte: `[((N >> 3) & 0xE0) | tag | 0x08, N & 0xFF]` for
-     `16 <= N < 0x800` (2048).
-  3. N-byte (`Num >= 2`): `[((Num-2) << 5) | 0x18 | tag, Bytes...]`.
-  4. Huge (`Num > 8`): `[0xF8 | tag, encode(tag_u, Num-9), Bytes...]`.
-  Tags are bits 2-0 of the first byte (`tag_u`, `tag_i`, `tag_a`).
-  The existing `decode_beam_arg_val` helper used for AtU8 atom
-  names only implements forms 1 and 2 -- sufficient because
-  atom-name lengths are bounded under 256, but **insufficient
-  for Line decoding** since line numbers >= 2048 are reachable
-  in real source files. Implementer needs to either generalise
-  `decode_beam_arg_val` to handle all four forms, or extract a
-  full `decode_beam_tag_value(data, pos) -> Option<(tag, value, next_pos)>`
-  helper used by both Line and (when generalising) AtU8.
-- Add `lines() -> Option<Result<LineTable, BeamError>>` to
-  `ParsedBeam`. Line is optional.
-- Decoded shape uses the existing `LineTable { version, flags,
-  num_instr, files: Vec<String>, entries: Vec<LineEntry> }`
-  declared in `chunk.rs`.
-- Reject paths via `UnexpectedTermShape { chunk: *b"Line", detail }`
-  for: truncated header, `NumLines`-driven entry walk overruns
-  payload, `NumFnames`-driven name walk overruns, file-name
-  length-prefix exceeds payload, name bytes invalid UTF-8.
-- Tests: hand-construct minimal Line chunks exercising the
-  1/2/N-byte encoding forms and the file_index accumulator
-  transition. One real-fixture test that decodes test_simple.beam's
-  Line chunk and verifies a sensible structural shape (entry count
-  > 0, files non-empty, every entry's file_index < files.len()).
-- All five gates green.
-- 8d (LitT compression toggle) follows.
+  list). Layer 2 sibling under ADR 0009 (no consumer of
+  `rizer-beam-format` from this crate; consumers do the chunk
+  read first and hand the abstract_code Term to us).
+- Per ADR 0005 the scope doc lands first. Subsequent items:
+  skeleton, implementation, oracle, v0.1 closeout.
 
 ## Eventually
 
-Phases 2-11 of `docs/design/02-roadmap.md`. Detail there, not
-here. Pull items into *Soon* as they come into view.
+Phases 3-11 of `docs/design/02-roadmap.md`. Detail there, not
+here. Pull items into *Now* as they come into view.
 
 ## End state
 
@@ -191,13 +59,21 @@ runs.
 
 ## Open questions
 
-- **First foundation crate to hit 1.0.** Likely `rizer-etf`
-  given its finite scope and that v0.1 is now complete. Confirm
-  or revise after `rizer-beam-format` lands and uses `rizer-etf`
-  in anger.
+- **First foundation crate to hit 1.0.** Four crates at v0.1
+  ready (rizer-symbols, rizer-etf, rizer-beam-format,
+  rizer-cookie). `rizer-etf`'s scope is the most finite of the
+  four; likeliest 1.0 candidate after rizer-erl-ast lands and
+  exercises ETF for Dbgi consumption. Confirm or revise after
+  phase 2 closes.
 
-Crate-specific open questions (fuzz target, bulk-binary decode
-benchmark) live in `docs/crates/rizer-etf.md`.
+Crate-specific open questions live in the relevant scope doc:
+- `docs/crates/rizer-etf.md` -- fuzz target, bulk-binary decode
+  benchmark.
+- `docs/crates/rizer-beam-format.md` -- owned wrapper, Docs /
+  Type / Spec structural decoders, gzip-wrapper inversion,
+  performance benchmarks, missing real fixtures.
+- `docs/crates/rizer-cookie.md` -- auto-creation, XDG fallback,
+  flag/env-var sources, length cap.
 
 ## Recent discoveries
 
