@@ -2,10 +2,17 @@
 
 ## What this project is
 
-`rizer` is an ecosystem of composable Rust crates for working with
-the BEAM and BEAM-based languages (Erlang, Elixir, Gleam). The
-intent is a toolbox: small, focused crates that compose cleanly,
-each ready to be reached for in production-like scenarios.
+`rizer` is the **production-grade Rust toolbox for BEAM tool
+builders.** Primary audience: people writing static analysers,
+deployment systems, observability agents, language servers,
+forensic tools, custom RPC clients. Secondary audiences
+(operators, language implementers, embedders) are served via
+the tools the primary audience builds.
+
+The intent is a toolbox: small, focused crates that compose
+cleanly, each ready to be reached for in production-like
+scenarios. The full identity statement, audience definition, and
+"see elsewhere for" pointers live in `docs/stewardship/README.md`.
 
 Crates target distinct concerns:
 
@@ -136,6 +143,14 @@ Module paths inside a crate do not repeat the prefix.
   and protocol crates round-trip or they don't ship.
 - **Treating "no obvious footguns" as enforceable by tooling.**
   It is a mindset. The only enforced gate is the layer rule.
+- **Treating Erlang / Elixir / Gleam as symmetric peers.** They
+  are not. Erlang is the canonical reference; Elixir compiles to
+  Erlang abstract format; Gleam compiles to Erlang source plus
+  JS. Asymmetric depth in our analyses and types is by design.
+  See the asymmetry section in stewardship.
+- **Bumping a crate to 1.0 without the contract.** Post-1.0 means
+  strict semver and Hyrum's Law. See ADR 0007 for what 1.0
+  commits to and the publication trigger.
 
 ## Build and test
 

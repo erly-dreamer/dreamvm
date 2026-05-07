@@ -20,6 +20,9 @@ one that links the old.
   looks like.
 - [0006](0006-naming-and-prefix.md) -- All crates use the `rizer-`
   prefix; module paths inside a crate do not.
+- [0007](0007-versioning-and-stability.md) -- Per-crate versioning,
+  pre-/post-1.0 contracts, MSRV-as-minor, foundation vs application
+  stability asymmetry, publication trigger.
 
 ## Format
 

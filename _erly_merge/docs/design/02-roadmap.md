@@ -28,9 +28,9 @@ moves it as we learn.
 
 ## What "ready" means per crate
 
-Reiterating from CLAUDE.md and ADR 0005, since this doc is the
-place that decides when a phase is over: a crate is ready when
-its scope doc declares it so, the API has no obvious footguns,
+Reiterating from ADR 0005, since this doc is the place that
+decides when a phase is over: a crate is ready when its scope
+doc declares it so, the API has no obvious footguns,
 the declared tests pass (real fixtures, round-trip properties,
 fuzz where applicable, differential against OTP where
 applicable), and the performance budget is met. This is mindset,
@@ -39,8 +39,8 @@ crates are actually used by something real and stand up.
 
 ## Phase 0 -- bootstrap (DONE)
 
-Workspace skeleton, layer enforcement, ADRs, stewardship,
-CLAUDE.md, design overview, this roadmap.
+Workspace skeleton, layer enforcement, ADRs, stewardship, design
+overview, this roadmap.
 
 ## Phase 1 -- identity foundation
 

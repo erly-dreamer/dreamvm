@@ -8,6 +8,8 @@ Navigation guide for the design, stewardship, and decision docs.
   `design/00-overview.md` -> `design/02-roadmap.md`.
 - Looking for what's next or what each crate is for:
   `design/02-roadmap.md`.
+- Thinking about whether a proposed crate earns its place:
+  `design/03-axes-of-growth.md`.
 - Looking for a specific design choice: `decisions/README.md`.
 - Touching a specific crate: `crates/<name>.md`.
 - Hit a "why isn't this X?" question: `by-design.md`.

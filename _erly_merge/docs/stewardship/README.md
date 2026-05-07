@@ -18,6 +18,51 @@ BEAM-based languages. Each crate is a small, focused unit that:
 This is design-first work. Load-bearing decisions land as ADRs in
 `../decisions/` before they land in code.
 
+## Audience and identity
+
+`rizer` is the **production-grade Rust toolbox for BEAM tool
+builders.** That sentence is the load-bearing identity, and it
+shapes who we serve and how we say no.
+
+**Primary audience: tool builders.** People writing static
+analyzers, deployment systems, observability agents, language
+servers, forensic tools, refactoring engines, custom dashboards,
+custom RPC clients. They are first-class users; everything else
+follows from serving them well.
+
+**Secondary audiences served via the tools others build:**
+
+- *Operators and SREs* who run BEAM clusters and want better
+  introspection, deployment safety, and forensic tools.
+- *Language implementers* building new BEAM-targeting languages
+  who need to read and write BEAM artefacts.
+- *Embedders* integrating BEAM management into larger products
+  (an APM agent, a release-aware platform, a cloud control plane).
+
+We do not build directly for these audiences; we build for the
+tool builders who do.
+
+**What we are not, and where to look instead:**
+
+- Not an FFI layer. `rustler` is excellent for embedding Rust in
+  Erlang/Elixir; we are the inverse direction.
+- Not a new BEAM-targeting language. `gleam` exists; we serve
+  languages, we do not compete with them.
+- Not a VM reimplementation. We read and analyse compiled BEAMs;
+  we do not run them.
+- Not a complete OTP-application SDK. We cover what *tools* need
+  about the BEAM, not what *applications running on the BEAM*
+  need.
+- Not a Rust LSP for Erlang specifically. `ELP` from WhatsApp is
+  that. We may produce LSP servers for our own analysers; we are
+  not an LSP framework.
+- Not a static analyser ourselves. `dialyzer`, `eqWAlizer`, and
+  `diarizer` are static analysers; we provide primitives a static
+  analyser can be built on.
+
+Saying no to the wrong asks is part of the contract. The list
+above is the canonical "see X for that" reference.
+
 ## Goals
 
 - **Composable toolbox feel.** Small crates, clean boundaries.
@@ -68,6 +113,47 @@ These are decisions, not deferrals.
 - **Refactoring without a forcing function.** Local cleanup in
   code we are actively touching is fine; otherwise we note and
   move on.
+
+## Erlang / Elixir / Gleam asymmetry
+
+The three languages we serve have different relationships to the
+BEAM, and that asymmetry is reflected in our crates by design.
+
+- **Erlang is the canonical reference.** It is the language the
+  BEAM was designed for, the language the runtime documentation
+  is written in, and the language whose abstract format Dbgi
+  emits. When the type lattice, atom semantics, identity types,
+  or analysis questions are contested across languages, Erlang
+  wins.
+- **Elixir compiles to Erlang.** Modules emit standard BEAM
+  artefacts with Elixir-specific atoms (`Elixir.Foo`) and
+  metadata. Our format and analysis crates handle Elixir BEAMs
+  the same as Erlang BEAMs; Elixir-specific source-level
+  features (macros, sigils, protocols) get attention only at the
+  source-tooling layer.
+- **Gleam compiles to Erlang source plus JavaScript.** The BEAM
+  artefacts are standard; the source language is genuinely
+  different and analysis there has different shape (Hindley-Milner
+  rather than success / set-theoretic types). Gleam-targeting
+  source tooling is a separate concern from Erlang/Elixir source
+  tooling.
+
+What this means in practice:
+
+- Type-system depth is deepest for Erlang, with Elixir inheriting
+  Erlang's lattice essentially unchanged, and Gleam handled as a
+  subset (HM is a strict subset of set-theoretic types).
+- Static-analysis breadth tilts toward Erlang. Elixir-specific
+  analyses (e.g. macro-hygiene checks) are a separate
+  contribution; Gleam-specific analyses (e.g. effect tracking
+  through `Result`) are a separate contribution.
+- Identity types come from Erlang (atoms are atoms, modules are
+  atoms with `Elixir.` prefix or Gleam slash-paths). The cross-
+  language conversions live in `rizer-symbols`.
+
+This asymmetry is **by design**, not a deficiency. Asking us to
+"treat Gleam as a first-class peer of Erlang in the type lattice"
+is asking us to forget the languages' actual relationship.
 
 ## Trust model
 
@@ -126,6 +212,42 @@ Performance is per-crate budget, declared in `../crates/<name>.md`.
   fixtures.
 - Slow tests = slow code; fix the code, do not hide the test.
 - Failing test before fix wherever possible.
+
+## Ecosystem citizenship
+
+We are guests in the BEAM ecosystem. Being a good citizen is part
+of what production-grade means.
+
+- **File OTP issues upstream when we find them.** Differential
+  testing against `binary_to_term/1`, `beam_lib:chunks/2`, real
+  EPMD, and real distribution sessions sometimes surfaces OTP doc
+  ambiguities or behaviours the docs do not cover. When that
+  happens, we report it. Our differential tests are not just
+  internal validation; they are a quiet correctness oracle for
+  the wider ecosystem.
+- **Cite OTP source as authority.** When an ADR or a scope doc
+  hinges on a behaviour, the local OTP source
+  (`~/github/erlang/otp/`) and the published OTP docs are the
+  reference. We do not rely on memory or training data for
+  protocol shapes, chunk layouts, or ETF tag tables.
+- **Stay compatible with what tools expect.** When our outputs
+  are consumable by other tools (e.g. emitting LSP types,
+  producing release tarballs that release_handler can apply,
+  shaping diagnostics for CI integrations), we follow the
+  canonical format rather than inventing parallel ones.
+- **Be honest about scope.** The "see X for that" list in the
+  identity section is what good citizenship looks like in writing:
+  pointing users at the right tool for their actual need, even
+  when that tool is not us.
+- **No silent OTP-version drift.** When an OTP release changes
+  the format or protocol we depend on (a new `Dbgi` backend tag,
+  a new dist capability flag, a renumbered ETF tag), we acknowledge
+  it in the affected crate's scope doc and bump the supported
+  range deliberately. We do not silently follow the latest.
+
+This is the long-game part of correctness: the ecosystem is
+older than us and will outlast us; behaving well within it is
+how we earn the trust the toolbox claim depends on.
 
 ## Common shapes -> outcomes
 

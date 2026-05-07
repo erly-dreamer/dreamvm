@@ -1,5 +1,17 @@
 # 00: Overview
 
+## Identity
+
+`rizer` is the **production-grade Rust toolbox for BEAM tool
+builders.** Primary audience: people writing static analysers,
+deployment systems, observability agents, language servers,
+forensic tools, custom RPC clients. Secondary audiences
+(operators, language implementers, embedders) are served via
+the tools the primary audience builds.
+
+The full identity statement, the audience definition, and the
+"see elsewhere for" pointers live in `../stewardship/README.md`.
+
 ## Vision
 
 A composable toolbox of Rust crates for working with the BEAM
@@ -10,8 +22,9 @@ declared scope.
 Composability matters more than feature breadth. Identity types
 flow without conversion noise. Foundations do not impose a
 runtime, framework, or pattern on their consumers. The
-disciplines (`docs/stewardship/README.md`, the ADRs) are the
-glue that keeps the ecosystem coherent as it grows.
+disciplines (`../stewardship/README.md`, the ADRs) are the
+glue that keeps the ecosystem coherent as it grows. The thinking
+framework for what to invest in lives in `03-axes-of-growth.md`.
 
 ## Why a separate ecosystem from `diarizer`
 
