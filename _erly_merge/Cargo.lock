@@ -980,6 +980,8 @@ dependencies = [
  "rizer-beam-format",
  "rizer-etf",
  "rizer-symbols",
+ "serde",
+ "toml 0.8.23",
 ]
 
 [[package]]

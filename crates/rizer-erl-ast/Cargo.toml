@@ -18,3 +18,5 @@ rizer-etf = { path = "../rizer-etf" }
 
 [dev-dependencies]
 rizer-beam-format = { path = "../rizer-beam-format" }
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"

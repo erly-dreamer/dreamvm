@@ -14,7 +14,7 @@ use rizer_symbols::Atom;
 use crate::anno::Anno;
 use crate::decode_helpers::{
     decode_anno, describe, expect_atom, expect_integer_i64, expect_list_proper, expect_tuple_arity,
-    expect_u32_arity, tuple_tag,
+    expect_u32_arity, parse_atom_name_term, parse_integer_node, tuple_tag,
 };
 use crate::error::ParseError;
 use crate::expr::{
@@ -512,21 +512,23 @@ fn parse_record_expr(term: Term) -> Result<Expr, ParseError> {
 }
 
 fn parse_record_field_init(term: Term) -> Result<RecordFieldInit, ParseError> {
-    // {record_field, ANNO, FieldName, Value}
+    // {record_field, ANNO, {atom, ANNO, FieldName}, Value}
+    // The field name is wrapped in an atom expression node by OTP's compiler.
     let mut elems = untagged(term, 4, "record_field")?;
     let anno = decode_anno(elems.remove(0))?;
-    let name = expect_atom(elems.remove(0))?;
+    let name = parse_atom_name_term(elems.remove(0))?;
     let value = parse_expr(elems.remove(0))?;
     Ok(RecordFieldInit { name, value, anno })
 }
 
 fn parse_record_field_access(term: Term) -> Result<Expr, ParseError> {
-    // {record_field, ANNO, BaseExpr, RecordName, FieldName}
+    // {record_field, ANNO, BaseExpr, RecordName, {atom, ANNO, FieldName}}
+    // RecordName is a bare atom; FieldName is wrapped in an atom node.
     let mut elems = untagged(term, 5, "record_field")?;
     let anno = decode_anno(elems.remove(0))?;
     let base = Box::new(parse_expr(elems.remove(0))?);
     let name = expect_atom(elems.remove(0))?;
-    let field = expect_atom(elems.remove(0))?;
+    let field = parse_atom_name_term(elems.remove(0))?;
     Ok(Expr::RecordFieldAccess {
         base,
         name,
@@ -536,11 +538,12 @@ fn parse_record_field_access(term: Term) -> Result<Expr, ParseError> {
 }
 
 fn parse_record_index(term: Term) -> Result<Expr, ParseError> {
-    // {record_index, ANNO, RecordName, FieldName}
+    // {record_index, ANNO, RecordName, {atom, ANNO, FieldName}}
+    // RecordName is a bare atom; FieldName is wrapped in an atom node.
     let mut elems = untagged(term, 4, "record_index")?;
     let anno = decode_anno(elems.remove(0))?;
     let name = expect_atom(elems.remove(0))?;
-    let field = expect_atom(elems.remove(0))?;
+    let field = parse_atom_name_term(elems.remove(0))?;
     Ok(Expr::RecordIndex { name, field, anno })
 }
 
@@ -694,7 +697,9 @@ fn parse_fun_expr(term: Term) -> Result<Expr, ParseError> {
                 })
             }
             4 => {
-                // {function, Module, Name, Arity} -- remote fun ref
+                // {function, {atom,_,Module}, {atom,_,Name}, {integer,_,Arity}}
+                // -- remote fun ref (fun M:F/A).
+                // Module, Name, and Arity are expression nodes, not bare scalars.
                 let mut inner_elems = if let Term::Tuple(e) = body {
                     e
                 } else {
@@ -704,9 +709,9 @@ fn parse_fun_expr(term: Term) -> Result<Expr, ParseError> {
                 if inner_tag.as_str() != "function" {
                     return Err(ParseError::UnknownExpressionTag { tag: inner_tag });
                 }
-                let module_atom = expect_atom(inner_elems.remove(0))?;
-                let name = expect_atom(inner_elems.remove(0))?;
-                let arity = expect_u32_arity(inner_elems.remove(0), "fun_arity")?;
+                let module_atom = parse_atom_name_term(inner_elems.remove(0))?;
+                let name = parse_atom_name_term(inner_elems.remove(0))?;
+                let arity = parse_integer_node(inner_elems.remove(0), "fun_arity")?;
                 Ok(Expr::LocalFun {
                     module: Some(module_atom),
                     name,

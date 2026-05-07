@@ -201,6 +201,40 @@ pub(crate) fn expect_list_proper(term: Term) -> Result<Vec<Term>, ParseError> {
 }
 
 // ---------------------------------------------------------------------------
+// Atom-name wrapper
+// ---------------------------------------------------------------------------
+
+/// Extract the atom name from a `{atom, ANNO, Name}` term.
+///
+/// Used wherever the absform wraps a bare name in an `atom` expression
+/// node rather than using an untagged atom: record field names in
+/// `record_field` init / access forms, record names in `record_index`,
+/// and similar positions.
+pub(crate) fn parse_atom_name_term(term: Term) -> Result<Atom, ParseError> {
+    let mut elems = expect_tuple_arity(term, 3, "atom")?;
+    let tag = expect_atom(elems.remove(0))?;
+    if tag.as_str() != "atom" {
+        return Err(ParseError::UnknownFormTag { tag });
+    }
+    elems.remove(0); // discard ANNO
+    expect_atom(elems.remove(0))
+}
+
+/// Extract an integer value from an `{integer, ANNO, N}` expression node.
+///
+/// Used in positions where the absform wraps a literal integer in an
+/// expression node (e.g., the arity in a remote `fun M:F/A` reference).
+pub(crate) fn parse_integer_node(term: Term, context: &'static str) -> Result<u32, ParseError> {
+    let mut elems = expect_tuple_arity(term, 3, "integer")?;
+    let tag = expect_atom(elems.remove(0))?;
+    if tag.as_str() != "integer" {
+        return Err(ParseError::UnknownFormTag { tag });
+    }
+    elems.remove(0); // discard ANNO
+    expect_u32_arity(elems.remove(0), context)
+}
+
+// ---------------------------------------------------------------------------
 // Tuple helpers
 // ---------------------------------------------------------------------------
 

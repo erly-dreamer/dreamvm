@@ -15,7 +15,7 @@ use rizer_symbols::Atom;
 use crate::anno::Anno;
 use crate::decode_helpers::{
     decode_anno, describe, expect_atom, expect_integer_i64, expect_list_proper, expect_tuple_arity,
-    tuple_tag,
+    parse_atom_name_term, tuple_tag,
 };
 use crate::error::ParseError;
 use crate::expr::{MapEntryKind, MapTypeEntry};
@@ -649,7 +649,8 @@ fn parse_type_record(term: Term) -> Result<TypeExpr, ParseError> {
     }
     let mut it = parts.into_iter();
     let name_term = it.next().unwrap();
-    let name = expect_atom(name_term)?;
+    // The record name is wrapped in an {atom, ANNO, Name} node.
+    let name = parse_atom_name_term(name_term)?;
     let field_override_terms: Vec<Term> = it.collect();
     let field_overrides = field_override_terms
         .into_iter()
@@ -683,7 +684,8 @@ fn parse_record_field_type(term: Term) -> Result<MapTypeEntry, ParseError> {
     }
     let mut it = kv_terms.into_iter();
     let field_name_term = it.next().unwrap();
-    let field_name = expect_atom(field_name_term)?;
+    // The field name is wrapped in an {atom, ANNO, Name} expression node.
+    let field_name = parse_atom_name_term(field_name_term)?;
     let key = TypeExpr::Atom {
         value: field_name,
         anno: anno.clone(),

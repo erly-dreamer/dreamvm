@@ -1,0 +1,928 @@
+# inputs.toml -- curated erl-ast oracle inputs.
+#
+# Each [[input]] block supplies one complete Erlang module source that the
+# probe compiles via compile:file/2 with [debug_info] and extracts the
+# absform list from.  The probe emits description, ETF hex, and fingerprint.
+#
+# Coverage goals (per scope doc curated source list):
+#   - Every form variant (module, export, import, file, behaviour, compile,
+#     record, type, opaque, spec, callback, function, wild attribute, eof)
+#   - Every expression category (literals, variables, construction, records,
+#     operators, calls, funs, control flow, comprehensions, patterns)
+#   - OTP 25+ maybe..else, OTP 26 map generator, OTP 28 strict generators,
+#     zip generators, multi-element list comprehensions
+#   - Binary patterns with full type-spec lists
+#   - Multi-clause specs with constraints
+#
+# Adding an input here then running `cargo xtask gen-erl-ast-oracle` is the
+# only sanctioned way to grow the committed oracle.  See ADR 0008.
+
+# ---------------------------------------------------------------------------
+# Minimal / attribute forms
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "attr: bare module (compile-minimal)"
+source = '''
+-module(attr_bare_module).
+-export([]).
+f() -> ok.
+'''
+
+[[input]]
+description = "attr: export list"
+source = '''
+-module(attr_export).
+-export([f/0, g/1]).
+f() -> ok.
+g(X) -> X.
+'''
+
+[[input]]
+description = "attr: import list"
+source = '''
+-module(attr_import).
+-import(lists, [reverse/1, sort/1]).
+f(L) -> reverse(L).
+'''
+
+[[input]]
+description = "attr: export and import combined"
+source = '''
+-module(attr_export_import).
+-export([f/0]).
+-import(lists, [reverse/1]).
+f() -> reverse([1,2,3]).
+'''
+
+[[input]]
+description = "attr: behaviour (British spelling)"
+source = '''
+-module(attr_behaviour).
+-behaviour(gen_server).
+-export([f/0]).
+f() -> ok.
+'''
+
+[[input]]
+description = "attr: behavior (American spelling)"
+source = '''
+-module(attr_behavior).
+-behavior(gen_server).
+-export([f/0]).
+f() -> ok.
+'''
+
+[[input]]
+description = "attr: compile options"
+source = '''
+-module(attr_compile).
+-export([f/0]).
+-compile([export_all, nowarn_export_all]).
+f() -> ok.
+'''
+
+[[input]]
+description = "attr: wild attributes (author, vsn)"
+source = '''
+-module(attr_wild).
+-export([f/0]).
+-author("test author").
+-vsn(1).
+f() -> ok.
+'''
+
+[[input]]
+description = "attr: wild attribute with tuple value"
+source = '''
+-module(attr_wild_tuple).
+-export([f/0]).
+-custom_attr({key, value, 42}).
+f() -> ok.
+'''
+
+# ---------------------------------------------------------------------------
+# Record declarations
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "record: simple fields no defaults"
+source = '''
+-module(record_simple).
+-export([f/1]).
+-record(point, {x, y}).
+f(#point{x=X, y=Y}) -> {X, Y}.
+'''
+
+[[input]]
+description = "record: fields with defaults"
+source = '''
+-module(record_defaults).
+-export([f/0]).
+-record(opts, {timeout = 5000, retries = 3}).
+f() -> #opts{}.
+'''
+
+[[input]]
+description = "record: fields with type annotations"
+source = '''
+-module(record_typed).
+-export([f/1]).
+-record(point, {x = 0 :: integer(), y :: integer()}).
+f(P) -> P#point.x.
+'''
+
+[[input]]
+description = "record: fields with defaults and types"
+source = '''
+-module(record_full).
+-export([f/0]).
+-record(state, {name :: atom(), count = 0 :: non_neg_integer(), data = [] :: list()}).
+f() -> #state{name = test}.
+'''
+
+# ---------------------------------------------------------------------------
+# Type and opaque declarations
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "type: simple alias"
+source = '''
+-module(type_alias).
+-export([f/0]).
+-type my_list() :: list(integer()).
+f() -> ok.
+'''
+
+[[input]]
+description = "type: parameterized alias"
+source = '''
+-module(type_param).
+-export([f/0]).
+-type alias(T) :: T | undefined.
+f() -> ok.
+'''
+
+[[input]]
+description = "type: union type"
+source = '''
+-module(type_union).
+-export([f/0]).
+-type result() :: ok | {error, term()} | {retry, pos_integer()}.
+f() -> ok.
+'''
+
+[[input]]
+description = "type: opaque"
+source = '''
+-module(type_opaque).
+-export([f/0]).
+-opaque handle() :: integer().
+f() -> ok.
+'''
+
+[[input]]
+description = "type: opaque parameterized"
+source = '''
+-module(type_opaque_param).
+-export([f/0]).
+-opaque inner(T) :: {T, reference()}.
+f() -> ok.
+'''
+
+[[input]]
+description = "type: record type"
+source = '''
+-module(type_record_type).
+-export([f/0]).
+-record(r, {x :: integer()}).
+-type r_type() :: #r{}.
+f() -> ok.
+'''
+
+[[input]]
+description = "type: function type"
+source = '''
+-module(type_fun_type).
+-export([f/0]).
+-type handler() :: fun((term()) -> ok | error).
+f() -> ok.
+'''
+
+[[input]]
+description = "type: map type"
+source = '''
+-module(type_map_type).
+-export([f/0]).
+-type options() :: #{timeout := non_neg_integer(), verbose => boolean()}.
+f() -> ok.
+'''
+
+# ---------------------------------------------------------------------------
+# Spec and callback forms
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "spec: local simple"
+source = '''
+-module(spec_local).
+-export([f/0]).
+-spec f() -> ok.
+f() -> ok.
+'''
+
+[[input]]
+description = "spec: with arg types"
+source = '''
+-module(spec_args).
+-export([f/2]).
+-spec f(integer(), atom()) -> {integer(), atom()}.
+f(N, A) -> {N, A}.
+'''
+
+[[input]]
+description = "spec: bounded quantification"
+source = '''
+-module(spec_bounded).
+-export([f/1]).
+-spec f(X) -> X when X :: any().
+f(X) -> X.
+'''
+
+[[input]]
+description = "spec: multiple constraints"
+source = '''
+-module(spec_multi_constraint).
+-export([f/2]).
+-spec f(X, Y) -> {X, Y} when X :: integer(), Y :: atom().
+f(X, Y) -> {X, Y}.
+'''
+
+[[input]]
+description = "spec: multiple clauses"
+source = '''
+-module(spec_multi_clause).
+-export([f/1]).
+-spec f(integer()) -> integer()
+      ; (atom()) -> atom().
+f(X) -> X.
+'''
+
+[[input]]
+description = "spec: callback"
+source = '''
+-module(spec_callback).
+-export([]).
+-callback handle(term()) -> term().
+-callback init() -> ok | {error, term()}.
+f() -> ok.
+'''
+
+# ---------------------------------------------------------------------------
+# Function forms: literals
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "expr: atom literal"
+source = '''
+-module(expr_atom).
+-export([f/0]).
+f() -> hello.
+'''
+
+[[input]]
+description = "expr: integer literals"
+source = '''
+-module(expr_integer).
+-export([f/0]).
+f() -> {0, 42, -1, 255, 256, 2147483647, -2147483648}.
+'''
+
+[[input]]
+description = "expr: float literals"
+source = '''
+-module(expr_float).
+-export([f/0]).
+f() -> {3.14, 0.0, -1.5, 1.0e10}.
+'''
+
+[[input]]
+description = "expr: char literal"
+source = '''
+-module(expr_char).
+-export([f/0]).
+f() -> {$a, $A, $0, $\n, $\t}.
+'''
+
+[[input]]
+description = "expr: string literal"
+source = '''
+-module(expr_string).
+-export([f/0]).
+f() -> "hello world".
+'''
+
+[[input]]
+description = "expr: nil"
+source = '''
+-module(expr_nil).
+-export([f/0]).
+f() -> [].
+'''
+
+# ---------------------------------------------------------------------------
+# Function forms: construction
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "expr: tuple construction"
+source = '''
+-module(expr_tuple).
+-export([f/0]).
+f() -> {ok, 42, hello, 3.14}.
+'''
+
+[[input]]
+description = "expr: list cons"
+source = '''
+-module(expr_cons).
+-export([f/0]).
+f() -> [1, 2, 3 | []].
+'''
+
+[[input]]
+description = "expr: map construction"
+source = '''
+-module(expr_map).
+-export([f/0]).
+f() -> #{a => 1, b => 2}.
+'''
+
+[[input]]
+description = "expr: map update"
+source = '''
+-module(expr_map_update).
+-export([f/1]).
+f(M) -> M#{a => 1, b := 2}.
+'''
+
+[[input]]
+description = "expr: binary construction"
+source = '''
+-module(expr_binary).
+-export([f/0]).
+f() -> <<1, 2, 3, "hello">>.
+'''
+
+[[input]]
+description = "expr: binary with type specs"
+source = '''
+-module(expr_bin_typespecs).
+-export([f/0]).
+f() -> <<255:8/unsigned-integer, 3.14:64/float-big>>.
+'''
+
+[[input]]
+description = "expr: record construction"
+source = '''
+-module(expr_record_cons).
+-export([f/0]).
+-record(r, {x = 0, y = 0}).
+f() -> #r{x = 1, y = 2}.
+'''
+
+[[input]]
+description = "expr: record field access"
+source = '''
+-module(expr_record_access).
+-export([f/1]).
+-record(r, {x, y}).
+f(R) -> R#r.x.
+'''
+
+[[input]]
+description = "expr: record field index"
+source = '''
+-module(expr_record_index).
+-export([f/0]).
+-record(r, {x, y}).
+f() -> #r.x.
+'''
+
+[[input]]
+description = "expr: record update"
+source = '''
+-module(expr_record_update).
+-export([f/1]).
+-record(r, {x = 0, y = 0}).
+f(R) -> R#r{x = 42}.
+'''
+
+# ---------------------------------------------------------------------------
+# Operators
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "expr: arithmetic operators"
+source = '''
+-module(expr_arith).
+-export([f/2]).
+f(X, Y) -> {X + Y, X - Y, X * Y, X div Y, X rem Y, -X}.
+'''
+
+[[input]]
+description = "expr: comparison operators"
+source = '''
+-module(expr_compare).
+-export([f/2]).
+f(X, Y) -> {X == Y, X /= Y, X < Y, X > Y, X =< Y, X >= Y, X =:= Y, X =/= Y}.
+'''
+
+[[input]]
+description = "expr: list operators"
+source = '''
+-module(expr_list_ops).
+-export([f/2]).
+f(A, B) -> {A ++ B, A -- B}.
+'''
+
+[[input]]
+description = "expr: boolean operators"
+source = '''
+-module(expr_bool_ops).
+-export([f/2]).
+f(A, B) -> {A and B, A or B, A xor B, not A, A andalso B, A orelse B}.
+'''
+
+[[input]]
+description = "expr: bitwise operators"
+source = '''
+-module(expr_bit_ops).
+-export([f/2]).
+f(A, B) -> {A band B, A bor B, A bxor B, bnot A, A bsl 2, A bsr 2}.
+'''
+
+[[input]]
+description = "expr: send operator"
+source = '''
+-module(expr_send).
+-export([f/2]).
+f(Pid, Msg) -> Pid ! Msg.
+'''
+
+[[input]]
+description = "expr: match operator"
+source = '''
+-module(expr_match).
+-export([f/1]).
+f(X) ->
+    {ok, V} = X,
+    V.
+'''
+
+# ---------------------------------------------------------------------------
+# Calls
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "expr: local call"
+source = '''
+-module(expr_local_call).
+-export([f/0]).
+f() -> g(1, 2).
+g(X, Y) -> X + Y.
+'''
+
+[[input]]
+description = "expr: remote call"
+source = '''
+-module(expr_remote_call).
+-export([f/1]).
+f(L) -> lists:reverse(L).
+'''
+
+[[input]]
+description = "expr: BIF call"
+source = '''
+-module(expr_bif_call).
+-export([f/0]).
+f() -> erlang:self().
+'''
+
+[[input]]
+description = "expr: dynamic call"
+source = '''
+-module(expr_dynamic_call).
+-export([f/3]).
+f(M, F, A) -> apply(M, F, A).
+'''
+
+# ---------------------------------------------------------------------------
+# Anonymous funs
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "expr: lambda fun"
+source = '''
+-module(expr_lambda).
+-export([f/0]).
+f() -> fun(X) -> X * 2 end.
+'''
+
+[[input]]
+description = "expr: named fun"
+source = '''
+-module(expr_named_fun).
+-export([f/1]).
+f(N) ->
+    Fac = fun Fac(0) -> 1; Fac(K) -> K * Fac(K-1) end,
+    Fac(N).
+'''
+
+[[input]]
+description = "expr: fun M:F/A"
+source = '''
+-module(expr_mfa_fun).
+-export([f/0]).
+f() -> fun lists:reverse/1.
+'''
+
+[[input]]
+description = "expr: fun F/A (local reference)"
+source = '''
+-module(expr_local_fun_ref).
+-export([f/0]).
+f() -> fun g/1.
+g(X) -> X.
+'''
+
+# ---------------------------------------------------------------------------
+# Control flow
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "expr: case"
+source = '''
+-module(expr_case).
+-export([f/1]).
+f(X) ->
+    case X of
+        ok -> good;
+        {error, R} -> R;
+        _ -> unknown
+    end.
+'''
+
+[[input]]
+description = "expr: if"
+source = '''
+-module(expr_if).
+-export([f/1]).
+f(X) ->
+    if
+        X > 0 -> positive;
+        X < 0 -> negative;
+        true  -> zero
+    end.
+'''
+
+[[input]]
+description = "expr: receive"
+source = '''
+-module(expr_receive).
+-export([f/0]).
+f() ->
+    receive
+        {ok, V} -> V;
+        stop    -> done
+    end.
+'''
+
+[[input]]
+description = "expr: receive with after"
+source = '''
+-module(expr_receive_after).
+-export([f/1]).
+f(Timeout) ->
+    receive
+        {ok, V} -> V
+    after Timeout ->
+        timeout
+    end.
+'''
+
+[[input]]
+description = "expr: try catch"
+source = '''
+-module(expr_try).
+-export([f/1]).
+f(X) ->
+    try X div 0 of
+        V -> V
+    catch
+        error:badarith -> 0;
+        _:_ -> error
+    end.
+'''
+
+[[input]]
+description = "expr: try with after"
+source = '''
+-module(expr_try_after).
+-export([f/1]).
+f(X) ->
+    try
+        X()
+    after
+        cleanup()
+    end.
+cleanup() -> ok.
+'''
+
+[[input]]
+description = "expr: catch"
+source = '''
+-module(expr_catch).
+-export([f/1]).
+f(X) -> catch X / 0.
+'''
+
+[[input]]
+description = "expr: block (begin..end)"
+source = '''
+-module(expr_block).
+-export([f/2]).
+f(X, Y) ->
+    begin
+        Z = X + Y,
+        Z * 2
+    end.
+'''
+
+[[input]]
+description = "expr: maybe (OTP 25)"
+source = '''
+-module(expr_maybe).
+-feature(maybe_expr, enable).
+-export([f/1]).
+f(X) ->
+    maybe
+        {ok, V} ?= X,
+        {ok, W} ?= V,
+        W
+    else
+        error -> {error, outer};
+        {error, R} -> {error, R}
+    end.
+'''
+
+# ---------------------------------------------------------------------------
+# Guards
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "expr: guards in function clause"
+source = '''
+-module(expr_guards).
+-export([f/1]).
+f(X) when is_integer(X), X > 0 -> positive;
+f(X) when is_integer(X), X < 0 -> negative;
+f(X) when is_float(X) -> float;
+f(_) -> other.
+'''
+
+[[input]]
+description = "expr: guard with semicolon (or)"
+source = '''
+-module(expr_guard_or).
+-export([f/1]).
+f(X) when is_atom(X); is_binary(X) -> ok;
+f(_) -> error.
+'''
+
+# ---------------------------------------------------------------------------
+# Patterns
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "expr: tuple pattern"
+source = '''
+-module(expr_tuple_pattern).
+-export([f/1]).
+f({ok, V}) -> V;
+f({error, _}) -> error.
+'''
+
+[[input]]
+description = "expr: binary pattern"
+source = '''
+-module(expr_bin_pattern).
+-export([f/1]).
+f(<<H:8, T/binary>>) -> {H, T}.
+'''
+
+[[input]]
+description = "expr: binary pattern with types"
+source = '''
+-module(expr_bin_pattern_types).
+-export([f/1]).
+f(<<N:16/big-unsigned-integer, Rest/binary>>) -> {N, Rest}.
+'''
+
+[[input]]
+description = "expr: map pattern"
+source = '''
+-module(expr_map_pattern).
+-export([f/1]).
+f(#{a := V, b := W}) -> {V, W}.
+'''
+
+[[input]]
+description = "expr: record pattern"
+source = '''
+-module(expr_record_pattern).
+-export([f/1]).
+-record(r, {x, y}).
+f(#r{x = X, y = Y}) -> X + Y.
+'''
+
+[[input]]
+description = "expr: as pattern (match in pattern)"
+source = '''
+-module(expr_as_pattern).
+-export([f/1]).
+f({ok, _} = Result) -> Result;
+f(Other) -> Other.
+'''
+
+# ---------------------------------------------------------------------------
+# Comprehensions
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "comprehension: list comprehension"
+source = '''
+-module(comp_list).
+-export([f/1]).
+f(L) -> [X * 2 || X <- L, X > 0].
+'''
+
+[[input]]
+description = "comprehension: nested list comprehension"
+source = '''
+-module(comp_list_nested).
+-export([f/2]).
+f(Xs, Ys) -> [{X, Y} || X <- Xs, Y <- Ys].
+'''
+
+[[input]]
+description = "comprehension: binary comprehension"
+source = '''
+-module(comp_binary).
+-export([f/1]).
+f(Bin) -> << <<(B + 1):8>> || <<B:8>> <= Bin>>.
+'''
+
+[[input]]
+description = "comprehension: map comprehension (OTP 26)"
+source = '''
+-module(comp_map).
+-export([f/1]).
+f(M) -> #{K => V * 2 || K := V <- M}.
+'''
+
+[[input]]
+description = "comprehension: strict list generator (OTP 28)"
+source = '''
+-module(comp_strict_list).
+-export([f/1]).
+f(L) -> [X || X <:- L].
+'''
+
+[[input]]
+description = "comprehension: strict binary generator (OTP 28)"
+source = '''
+-module(comp_strict_binary).
+-export([f/1]).
+f(Bin) -> <<B || <<B:8>> <:= Bin>>.
+'''
+
+[[input]]
+description = "comprehension: zip generator (OTP 28)"
+source = '''
+-module(comp_zip).
+-export([f/2]).
+f(L1, L2) -> [X + Y || X <- L1 && Y <- L2].
+'''
+
+[[input]]
+description = "comprehension: list comprehension with multiple filters"
+source = '''
+-module(comp_multi_filter).
+-export([f/1]).
+f(L) -> [X * 2 || X <- L, X > 0, X < 100].
+'''
+
+[[input]]
+description = "comprehension: strict map generator (OTP 28)"
+source = '''
+-module(comp_strict_map).
+-export([f/1]).
+f(M) -> #{K => V || K := V <:- M}.
+'''
+
+# ---------------------------------------------------------------------------
+# Multiple clauses and complex functions
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "function: multiple clauses"
+source = '''
+-module(func_multi_clause).
+-export([f/1]).
+f(0) -> zero;
+f(N) when N > 0 -> positive;
+f(_) -> negative.
+'''
+
+[[input]]
+description = "function: accumulator pattern"
+source = '''
+-module(func_accum).
+-export([sum/1]).
+sum(L) -> sum(L, 0).
+sum([], Acc) -> Acc;
+sum([H | T], Acc) -> sum(T, Acc + H).
+'''
+
+[[input]]
+description = "function: higher order"
+source = '''
+-module(func_higher_order).
+-export([map/2]).
+map([], _F) -> [];
+map([H | T], F) -> [F(H) | map(T, F)].
+'''
+
+[[input]]
+description = "function: many ops in body"
+source = '''
+-module(func_many_ops).
+-export([f/2]).
+f(X, Y) ->
+    A = X + Y,
+    B = X - Y,
+    C = X * Y,
+    D = X band Y,
+    E = X bor Y,
+    F = X bsl 1,
+    G = X bsr 1,
+    {A, B, C, D, E, F, G}.
+'''
+
+# ---------------------------------------------------------------------------
+# Bitstring patterns and type-spec lists
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "binary: bitstring with multiple type specs"
+source = '''
+-module(bin_type_specs).
+-export([f/1]).
+f(<<A:8/unsigned-integer,
+    B:16/big-unsigned-integer,
+    C:32/little-signed-integer,
+    D:64/float-native,
+    Rest/binary>>) ->
+    {A, B, C, D, Rest}.
+'''
+
+[[input]]
+description = "binary: unit size spec"
+source = '''
+-module(bin_unit_size).
+-export([f/1]).
+f(<<X:4/unit:2>>) -> X.
+'''
+
+[[input]]
+description = "binary: bitstring construction"
+source = '''
+-module(bin_construction).
+-export([f/3]).
+f(N, F, B) ->
+    <<N:8, F:64/float, B:1>>.
+'''
+
+# ---------------------------------------------------------------------------
+# Remote spec
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "spec: remote module:function"
+source = '''
+-module(spec_remote).
+-export([f/0]).
+-spec spec_remote:f() -> ok.
+f() -> ok.
+'''

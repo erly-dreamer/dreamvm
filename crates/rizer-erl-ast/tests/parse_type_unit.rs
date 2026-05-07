@@ -560,12 +560,12 @@ fn type_map_exact_entry() {
 
 #[test]
 fn type_record_no_overrides() {
-    // #my_record{}
+    // #my_record{} -- OTP wraps the record name in {atom, ANNO, Name}.
     let term = tuple(vec![
         term_atom("type"),
         small_int(1),
         term_atom("record"),
-        list(vec![term_atom("my_record")]),
+        list(vec![atom_type(1, "my_record")]),
     ]);
     let got = parse_type_expr(term).unwrap();
     assert_eq!(
@@ -581,17 +581,18 @@ fn type_record_no_overrides() {
 #[test]
 fn type_record_with_field_override() {
     // #my_record{field :: integer()}
+    // OTP wraps both the record name and field name in {atom, ANNO, Name} nodes.
     let field_type_term = tuple(vec![
         term_atom("type"),
         small_int(1),
         term_atom("field_type"),
-        list(vec![term_atom("field"), type_call(1, "integer", vec![])]),
+        list(vec![atom_type(1, "field"), type_call(1, "integer", vec![])]),
     ]);
     let term = tuple(vec![
         term_atom("type"),
         small_int(1),
         term_atom("record"),
-        list(vec![term_atom("my_record"), field_type_term]),
+        list(vec![atom_type(1, "my_record"), field_type_term]),
     ]);
     let got = parse_type_expr(term).unwrap();
     match got {
@@ -1186,18 +1187,19 @@ fn type_char_as_integer() {
 
 #[test]
 fn type_record_two_field_overrides() {
+    // OTP wraps record name and field names in {atom, ANNO, Name} nodes.
     let f1 = tuple(vec![
         term_atom("type"),
         small_int(1),
         term_atom("field_type"),
-        list(vec![term_atom("name"), type_call(1, "atom", vec![])]),
+        list(vec![atom_type(1, "name"), type_call(1, "atom", vec![])]),
     ]);
     let f2 = tuple(vec![
         term_atom("type"),
         small_int(1),
         term_atom("field_type"),
         list(vec![
-            term_atom("age"),
+            atom_type(1, "age"),
             type_call(1, "non_neg_integer", vec![]),
         ]),
     ]);
@@ -1205,7 +1207,7 @@ fn type_record_two_field_overrides() {
         term_atom("type"),
         small_int(1),
         term_atom("record"),
-        list(vec![term_atom("person"), f1, f2]),
+        list(vec![atom_type(1, "person"), f1, f2]),
     ]);
     let got = parse_type_expr(term).unwrap();
     match got {

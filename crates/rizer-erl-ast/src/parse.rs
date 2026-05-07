@@ -10,7 +10,7 @@ use rizer_symbols::Atom;
 
 use crate::decode_helpers::{
     decode_anno, describe, expect_atom, expect_integer_i64, expect_list_proper, expect_string,
-    expect_tagged_tuple, expect_tuple_arity, expect_u32_arity, tuple_tag,
+    expect_tagged_tuple, expect_tuple_arity, expect_u32_arity, parse_atom_name_term, tuple_tag,
 };
 use crate::error::{ParseError, ParseMarker};
 use crate::form::{Form, FunRef, Module, RecordFieldDecl, SpecTarget, TypeKind, TypeVar};
@@ -355,17 +355,6 @@ fn parse_record_field_inner(
             form: "record_field",
         }),
     }
-}
-
-/// Extract the atom name from a `{atom, ANNO, Name}` term.
-fn parse_atom_name_term(term: Term) -> Result<Atom, ParseError> {
-    let mut elems = expect_tuple_arity(term, 3, "atom")?;
-    let tag = expect_atom(elems.remove(0))?;
-    if tag.as_str() != "atom" {
-        return Err(ParseError::UnknownFormTag { tag });
-    }
-    elems.remove(0); // discard ANNO
-    expect_atom(elems.remove(0))
 }
 
 // ---------------------------------------------------------------------------

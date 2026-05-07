@@ -31,6 +31,12 @@
 //!                              functions) against curated content+mode inputs in
 //!                              `oracles/cookie/inputs.toml`. Requires OTP on PATH
 //!                              (pinned via `mise.toml`). See ADR 0008.
+//!   gen-erl-ast-oracle         Regenerate the rizer-erl-ast structural oracle by
+//!                              driving `oracles/erl-ast/probe.erl` over the curated
+//!                              Erlang source modules in `oracles/erl-ast/inputs.toml`.
+//!                              The probe compiles each module with debug_info and
+//!                              extracts the absform list. Requires OTP on PATH
+//!                              (pinned via `mise.toml`). See ADR 0008.
 
 #![forbid(unsafe_code)]
 
@@ -52,6 +58,7 @@ fn main() {
         Some("gen-etf-oracle") => exit_on_err(oracle::gen_etf_oracle()),
         Some("gen-beam-format-oracle") => exit_on_err(oracle::gen_beam_format_oracle()),
         Some("gen-cookie-oracle") => exit_on_err(oracle::gen_cookie_oracle()),
+        Some("gen-erl-ast-oracle") => exit_on_err(oracle::gen_erl_ast_oracle()),
         Some(unknown) => {
             eprintln!("unknown subcommand: {unknown}");
             usage();
@@ -74,7 +81,7 @@ fn exit_on_err(result: Result<(), String>) {
 fn usage() {
     eprintln!("usage: cargo xtask <subcommand>");
     eprintln!(
-        "available: preflight, check-layers, gen-atom-oracle, gen-elixir-module-oracle, gen-etf-oracle, gen-beam-format-oracle, gen-cookie-oracle"
+        "available: preflight, check-layers, gen-atom-oracle, gen-elixir-module-oracle, gen-etf-oracle, gen-beam-format-oracle, gen-cookie-oracle, gen-erl-ast-oracle"
     );
 }
 

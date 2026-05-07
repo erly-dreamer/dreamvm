@@ -450,11 +450,12 @@ fn expr_bin_element_with_size_and_typespecs() {
 
 #[test]
 fn expr_record_construction() {
-    // {record, 1, point, [{record_field, 1, x, {integer, 1, 0}}]}
+    // {record, 1, point, [{record_field, 1, {atom,1,x}, {integer, 1, 0}}]}
+    // OTP wraps field names in {atom, ANNO, Name} expression nodes.
     let field = tuple(vec![
         term_atom("record_field"),
         small_int(1),
-        term_atom("x"),
+        atom_expr(1, "x"),
         integer_expr(1, 0),
     ]);
     let term = tuple(vec![
@@ -478,11 +479,12 @@ fn expr_record_construction() {
 
 #[test]
 fn expr_record_update() {
-    // {record, 1, {var, 1, 'P'}, point, [{record_field, 1, x, {integer, 1, 5}}]}
+    // {record, 1, {var,1,'P'}, point, [{record_field, 1, {atom,1,x}, {integer,1,5}}]}
+    // OTP wraps field names in {atom, ANNO, Name} expression nodes.
     let field = tuple(vec![
         term_atom("record_field"),
         small_int(1),
-        term_atom("x"),
+        atom_expr(1, "x"),
         integer_expr(1, 5),
     ]);
     let term = tuple(vec![
@@ -504,13 +506,14 @@ fn expr_record_update() {
 
 #[test]
 fn expr_record_field_access() {
-    // {record_field, 1, {var, 1, 'P'}, point, x}
+    // {record_field, 1, {var,1,'P'}, point, {atom,1,x}}
+    // OTP wraps the field name in an {atom, ANNO, Name} expression node.
     let term = tuple(vec![
         term_atom("record_field"),
         small_int(1),
         var_expr(1, "P"),
         term_atom("point"),
-        term_atom("x"),
+        atom_expr(1, "x"),
     ]);
     let expr = parse_expr(term).unwrap();
     match expr {
@@ -524,12 +527,13 @@ fn expr_record_field_access() {
 
 #[test]
 fn expr_record_index() {
-    // {record_index, 1, point, x}
+    // {record_index, 1, point, {atom,1,x}}
+    // OTP wraps the field name in an {atom, ANNO, Name} expression node.
     let term = tuple(vec![
         term_atom("record_index"),
         small_int(1),
         term_atom("point"),
-        term_atom("x"),
+        atom_expr(1, "x"),
     ]);
     let expr = parse_expr(term).unwrap();
     match expr {
@@ -779,12 +783,13 @@ fn expr_local_fun_ref() {
 
 #[test]
 fn expr_remote_fun_ref() {
-    // {'fun', 1, {function, lists, map, 2}}
+    // {'fun', 1, {function, {atom,1,lists}, {atom,1,map}, {integer,1,2}}}
+    // OTP wraps module, function, and arity in expression nodes for remote fun refs.
     let body = tuple(vec![
         term_atom("function"),
-        term_atom("lists"),
-        term_atom("map"),
-        small_int(2),
+        atom_expr(1, "lists"),
+        atom_expr(1, "map"),
+        integer_expr(1, 2),
     ]);
     let term = tuple(vec![term_atom("fun"), small_int(1), body]);
     let expr = parse_expr(term).unwrap();
