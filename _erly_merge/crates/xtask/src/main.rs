@@ -140,6 +140,8 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("rizer-symbols", 1),
         // Layer 2: smallest format / auth readers.
         ("rizer-etf", 2),
+        // Layer 3: format readers that consume ETF.
+        ("rizer-beam-format", 3),
     ];
     entries.iter().copied().collect()
 }

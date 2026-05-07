@@ -21,24 +21,32 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Phase 2, item 6: skeleton for `rizer-beam-format` at layer 3.**
+**Phase 2, item 7: IFF container parser + atom-table pre-decode
+for `rizer-beam-format`.**
 
-- Cargo manifest, layer-map entry under
-  `crates/xtask/src/main.rs::layer_map` (depends on
-  `rizer-symbols`, `rizer-etf`; layer 3, above `rizer-etf` since
-  ADR 0001's strict sibling rule forbids same-layer deps).
-- Module skeleton matching the scope doc's surface:
-  `iff` (container parse + `BeamError`), `chunk` (decoders), and
-  `lib.rs` re-exports. No real implementation yet -- empty
-  modules with the public types declared so downstream items can
-  be staged independently.
-- All five gates green at the end (`cargo build`,
-  `cargo clippy --workspace --all-targets -- -D warnings`,
-  `cargo test --workspace`, `cargo fmt --check --all`,
-  `cargo xtask check-layers`).
-- The IFF parser, atom-table pre-decode, structural chunk
-  decoders, encoder, and oracle land in subsequent items per the
-  scope doc DoD; they are not in scope for the skeleton commit.
+- Implement `ParsedBeam::parse(&[u8])`: validate the
+  `FOR1 / size / BEAM` IFF header, walk chunks (4-byte ASCII id,
+  big-endian `u32` size, payload, 0..=3 zero pad to 4-byte
+  alignment), reject malformed input via the typed `BeamError`
+  variants declared in the skeleton.
+- Pre-decode `AtU8` (preferred) or legacy `Atom` chunk into the
+  `atoms: Vec<Atom>` field, going through
+  `rizer_symbols::Atom::from_utf8` / `from_latin1` for
+  construction. `BeamError::AtomTableMissing` if neither chunk
+  is present; `BeamError::AtomTableMalformed` if the bytes do
+  not decode.
+- Mandatory-chunk gate: `BeamError::MandatoryChunkMissing { id }`
+  for any of `Code` / `ExpT` / `ImpT` / `StrT` not present.
+- Decode unit tests in `tests/decode_unit.rs` covering each
+  reject path with hand-constructed canonical bytes.
+- Real-fixture test: parse a committed BEAM (reuse one of
+  `rizer-symbols`'s fixtures), assert the chunk index includes
+  the expected ids and the atom count matches.
+- All five gates green.
+- Structural chunk decoders for `ExpT` / `ImpT` / `LocT` / `Line`
+  / `Attr` / `CInf` / `Dbgi` / `Docs` / `LitT`, the encoder, and
+  the differential oracle land in subsequent items per the scope
+  doc DoD.
 
 ## Eventually
 

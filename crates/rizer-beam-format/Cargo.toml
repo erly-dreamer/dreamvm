@@ -1,0 +1,28 @@
+[package]
+name = "rizer-beam-format"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "BEAM IFF container reader and writer for the rizer toolbox."
+
+# Layer 3: format readers that consume ETF
+# (see crates/xtask/src/main.rs::layer_map). ADR 0001's strict
+# sibling rule places this above `rizer-etf` (layer 2) since BEAM
+# chunks contain ETF blobs and the dep is one-way. Sans-io per
+# ADR 0002 (in spirit, although this is not a protocol crate).
+# No salsa per ADR 0003. Identity types come from `rizer-symbols`
+# per ADR 0004. Surface declared in
+# `docs/crates/rizer-beam-format.md`.
+
+[dependencies]
+rizer-symbols = { path = "../rizer-symbols" }
+rizer-etf = { path = "../rizer-etf" }
+# Default features give us the miniz_oxide backend -- pure-Rust, no
+# system libz. LitT compression is OTP <=27 territory; decoding is
+# default-on per the scope doc to match `rizer-etf`'s stance.
+flate2 = "1"
+
+[dev-dependencies]
+proptest = "1"
+criterion = { version = "0.5", features = ["html_reports"] }
