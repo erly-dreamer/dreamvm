@@ -15,6 +15,10 @@
 //!                            curated input set in `oracles/elixir-module/inputs.toml`.
 //!                            Requires Elixir on PATH (pinned via `mise.toml`). See
 //!                            ADR 0008.
+//!   gen-etf-oracle           Regenerate the rizer-etf differential oracle by driving
+//!                            `oracles/etf/probe.erl` against the curated Erlang term
+//!                            sources in `oracles/etf/inputs.toml`. Requires OTP on
+//!                            PATH (pinned via `mise.toml`). See ADR 0008.
 
 #![forbid(unsafe_code)]
 
@@ -33,6 +37,7 @@ fn main() {
         Some("check-layers") => exit_on_err(cmd_check_layers()),
         Some("gen-atom-oracle") => exit_on_err(oracle::gen_atom_oracle()),
         Some("gen-elixir-module-oracle") => exit_on_err(oracle::gen_elixir_module_oracle()),
+        Some("gen-etf-oracle") => exit_on_err(oracle::gen_etf_oracle()),
         Some(unknown) => {
             eprintln!("unknown subcommand: {unknown}");
             usage();
@@ -54,7 +59,9 @@ fn exit_on_err(result: Result<(), String>) {
 
 fn usage() {
     eprintln!("usage: cargo xtask <subcommand>");
-    eprintln!("available: preflight, check-layers, gen-atom-oracle, gen-elixir-module-oracle");
+    eprintln!(
+        "available: preflight, check-layers, gen-atom-oracle, gen-elixir-module-oracle, gen-etf-oracle"
+    );
 }
 
 /// Runs every CI gate in sequence so a contributor can verify "is

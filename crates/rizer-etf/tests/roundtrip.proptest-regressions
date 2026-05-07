@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 33f5187cd13319b9c2acb72a5f75de70984e4e36e26a7dfc986653532239e9d7 # shrinks to term = Tuple([NewFun(NewFun { size: 0, arity: 0, uniq: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], index: 0, num_free: 1, module: Atom { inner: "a" }, old_index: 0, old_uniq: 0, pid: Pid { node: Atom { inner: "@" }, id: 0, serial: 0, creation: 1 }, free_vars: [List { elements: [], tail: Nil }] })])

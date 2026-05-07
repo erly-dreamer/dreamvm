@@ -1,0 +1,421 @@
+// Round-trip property tests: arbitrary Term -> encode -> decode == original.
+//
+// Each variant has a bounded proptest generator. The composed recursive
+// generator is depth-limited so proptest does not build unboundedly deep
+// trees and so test runtime stays in CI-acceptable bounds.
+//
+// Variants excluded from generation:
+//   - Pid / Port / Reference: smart constructors reject creation=0;
+//     generating valid ones requires non-trivial constraints. These are
+//     covered by the decode unit tests with hand-constructed bytes.
+
+use proptest::prelude::*;
+use rizer_etf::{
+    BigInt, EtfFloat, Export, NewFun, Sign, Term, decode_with_prefix, encode_with_prefix,
+};
+use rizer_symbols::{Atom, Pid, Port, Ref};
+
+// ---------------------------------------------------------------------------
+// Atom strategy
+// ---------------------------------------------------------------------------
+
+fn arb_atom() -> impl Strategy<Value = Atom> {
+    // Generate valid atom names: non-empty strings up to 32 chars from a
+    // limited charset to keep things fast. The OTP cap is 255 codepoints;
+    // we stay well below to avoid hitting the cap while still exercising
+    // the interesting range.
+    proptest::string::string_regex("[a-z_@][a-z0-9_@]{0,30}")
+        .expect("valid regex")
+        .prop_map(|s| s.parse::<Atom>().expect("atom"))
+}
+
+fn arb_atom_any_len() -> impl Strategy<Value = Atom> {
+    // Covers the short (SMALL_ATOM_UTF8_EXT) and, rarely, the long (ATOM_UTF8_EXT)
+    // path. UTF-8 byte length <= 255 uses the short tag.
+    // We do not need > 255 bytes here since atom names are capped at 255 chars
+    // and ASCII chars are 1 byte each -- ATOM_UTF8_EXT fires only for > 255-byte
+    // atoms, which are impossible with OTP's 255-codepoint cap on ASCII content.
+    // We still test the boundary via atoms exactly 255 chars long.
+    prop_oneof![
+        arb_atom(),
+        // 255 ascii chars: exercises the SMALL_ATOM_UTF8_EXT max-size path.
+        Just("a".repeat(255).parse::<Atom>().expect("255-char atom"))
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// Leaf term strategies (non-recursive)
+// ---------------------------------------------------------------------------
+
+fn arb_small_integer() -> impl Strategy<Value = Term> {
+    any::<u8>().prop_map(Term::SmallInteger)
+}
+
+fn arb_integer() -> impl Strategy<Value = Term> {
+    // INTEGER_EXT covers the full i32 range, but values 0..=255 encode as
+    // SMALL_INTEGER_EXT. We test INTEGER_EXT specifically by generating
+    // values outside the SmallInteger range.
+    prop_oneof![
+        (256i32..=i32::MAX).prop_map(Term::Integer),
+        (i32::MIN..=-1i32).prop_map(Term::Integer),
+    ]
+}
+
+fn arb_bigint() -> impl Strategy<Value = Term> {
+    // Up to 32 digits (bytes), sign, and digit content.
+    (any::<bool>(), prop::collection::vec(any::<u8>(), 1..=32)).prop_map(|(neg, digits)| {
+        Term::BigInt(BigInt {
+            sign: if neg { Sign::Negative } else { Sign::Positive },
+            digits,
+        })
+    })
+}
+
+fn arb_float() -> impl Strategy<Value = Term> {
+    // Use finite floats only to avoid NaN/Inf in round-trip assertions
+    // (bit-exact floats would round-trip, but let's keep it predictable).
+    prop_oneof![
+        Just(Term::Float(EtfFloat(0.0_f64))),
+        Just(Term::Float(EtfFloat(-0.0_f64))),
+        // Generate floats from bit patterns to get non-special values.
+        any::<u64>().prop_map(|bits| {
+            // Zero out sign, force a finite exponent range (not all-1s).
+            let bits = bits & 0x7FEF_FFFF_FFFF_FFFF;
+            Term::Float(EtfFloat(f64::from_bits(bits)))
+        }),
+    ]
+}
+
+fn arb_atom_term() -> impl Strategy<Value = Term> {
+    arb_atom_any_len().prop_map(Term::Atom)
+}
+
+fn arb_nil() -> impl Strategy<Value = Term> {
+    Just(Term::Nil)
+}
+
+fn arb_binary() -> impl Strategy<Value = Term> {
+    prop::collection::vec(any::<u8>(), 0..=256).prop_map(Term::Binary)
+}
+
+fn arb_bit_binary() -> impl Strategy<Value = Term> {
+    (prop::collection::vec(any::<u8>(), 1..=64), 1u8..=8u8).prop_map(|(bytes, bits)| {
+        Term::BitBinary {
+            bytes,
+            bits_in_last_byte: bits,
+        }
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Pid / Port / Ref strategies (valid construction only)
+// ---------------------------------------------------------------------------
+
+fn arb_pid() -> impl Strategy<Value = Term> {
+    (arb_atom(), 0u32..=0xFFFF, 0u32..=0xFFFF, 1u32..=100).prop_map(
+        |(node, id, serial, creation)| {
+            let pid = Pid::new(node, id, serial, creation).expect("valid pid");
+            Term::Pid(pid)
+        },
+    )
+}
+
+fn arb_port() -> impl Strategy<Value = Term> {
+    (arb_atom(), 0u64..=0xFFFF_FFFF, 1u32..=100).prop_map(|(node, id, creation)| {
+        let port = Port::new(node, id, creation).expect("valid port");
+        Term::Port(port)
+    })
+}
+
+fn arb_reference() -> impl Strategy<Value = Term> {
+    (
+        arb_atom(),
+        1u32..=100,
+        prop::collection::vec(any::<u32>(), 1usize..=3usize),
+    )
+        .prop_map(|(node, creation, ids)| {
+            let r = Ref::new(node, creation, &ids).expect("valid ref");
+            Term::Reference(r)
+        })
+}
+
+fn arb_export() -> impl Strategy<Value = Term> {
+    (arb_atom(), arb_atom(), any::<u8>()).prop_map(|(module, function, arity)| {
+        Term::Export(Export {
+            module,
+            function,
+            arity,
+        })
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Recursive compound term strategy (depth-limited)
+// ---------------------------------------------------------------------------
+
+/// Build a recursive [`Term`] strategy with a depth cap.
+///
+/// `depth=0` returns only leaf terms. Each compound generator (tuple, list,
+/// map, NewFun free_vars) calls into `depth-1` to ensure termination.
+fn arb_term(depth: u32) -> BoxedStrategy<Term> {
+    let leaf = prop_oneof![
+        arb_small_integer(),
+        arb_integer(),
+        arb_bigint(),
+        arb_float(),
+        arb_atom_term(),
+        arb_nil(),
+        arb_binary(),
+        arb_bit_binary(),
+        arb_pid(),
+        arb_port(),
+        arb_reference(),
+        arb_export(),
+    ];
+
+    if depth == 0 {
+        return leaf.boxed();
+    }
+
+    let child_depth = depth - 1;
+
+    let tuple_strat = prop::collection::vec(arb_term(child_depth), 0..=8usize)
+        .prop_map(Term::Tuple)
+        .boxed();
+
+    // Proper list (all SmallInteger for STRING_EXT path). At least 1 element
+    // so the encoder does not normalize to Nil.
+    let string_list = prop::collection::vec(any::<u8>(), 1..=64usize)
+        .prop_map(|bytes| Term::List {
+            elements: bytes.into_iter().map(Term::SmallInteger).collect(),
+            tail: Box::new(Term::Nil),
+        })
+        .boxed();
+
+    // Proper list with arbitrary element types (at least 1 element so the
+    // encoder does not normalize to Nil).
+    let proper_list = prop::collection::vec(arb_term(child_depth), 1..=6usize)
+        .prop_map(|elems| Term::List {
+            elements: elems,
+            tail: Box::new(Term::Nil),
+        })
+        .boxed();
+
+    // Improper list: [elem | non_nil_term]
+    let improper_list = (
+        prop::collection::vec(arb_term(child_depth), 1..=4usize),
+        arb_term(child_depth),
+    )
+        .prop_filter("improper tail must not be Nil", |(_, tail)| {
+            !matches!(tail, Term::Nil)
+        })
+        .prop_map(|(elems, tail)| Term::List {
+            elements: elems,
+            tail: Box::new(tail),
+        })
+        .boxed();
+
+    // Map.
+    let map_strat =
+        prop::collection::vec((arb_term(child_depth), arb_term(child_depth)), 0..=4usize)
+            .prop_filter("map keys must be unique", |pairs| {
+                let mut seen = std::collections::HashSet::new();
+                pairs.iter().all(|(k, _)| seen.insert(k.clone()))
+            })
+            .prop_map(Term::Map)
+            .boxed();
+
+    // NewFun with up to 2 free vars (keeping size small).
+    let new_fun_strat = (
+        arb_pid(),
+        arb_atom(),
+        any::<u8>(),
+        any::<[u8; 16]>(),
+        any::<u32>(),
+        prop::collection::vec(arb_term(child_depth), 0..=2usize),
+    )
+        .prop_map(|(pid_term, module, arity, uniq, index, free_vars)| {
+            let pid = match pid_term {
+                Term::Pid(p) => p,
+                _ => unreachable!(),
+            };
+            let num_free = free_vars.len() as u32;
+            Term::NewFun(NewFun {
+                size: 0, // will be computed during encoding; decoder reads the wire value
+                arity,
+                uniq,
+                index,
+                num_free,
+                module,
+                old_index: 0,
+                old_uniq: 0,
+                pid,
+                free_vars,
+            })
+        })
+        .boxed();
+
+    prop_oneof![
+        // Weight leaf terms heavier to keep average depth low.
+        3 => leaf,
+        1 => tuple_strat,
+        1 => string_list,
+        1 => proper_list,
+        1 => improper_list,
+        1 => map_strat,
+        1 => new_fun_strat,
+    ]
+    .boxed()
+}
+
+// ---------------------------------------------------------------------------
+// Round-trip invariant
+// ---------------------------------------------------------------------------
+
+/// Encode, then decode, assert equal -- but for NewFun we compare
+/// structural fields other than `size` (which gets computed/overwritten
+/// during encode, so the decoded value will differ from an input where
+/// `size = 0`).
+fn assert_roundtrip(original: &Term) {
+    let encoded = encode_with_prefix(original);
+    let decoded = decode_with_prefix(&encoded)
+        .unwrap_or_else(|e| panic!("decode failed for {:?}: {e}", original));
+    assert_terms_equal(original, &decoded);
+}
+
+fn assert_terms_equal(expected: &Term, actual: &Term) {
+    match (expected, actual) {
+        (Term::NewFun(e), Term::NewFun(a)) => {
+            // size is computed during encode, so compare all fields except size.
+            assert_eq!(e.arity, a.arity, "NewFun.arity mismatch");
+            assert_eq!(e.uniq, a.uniq, "NewFun.uniq mismatch");
+            assert_eq!(e.index, a.index, "NewFun.index mismatch");
+            assert_eq!(e.num_free, a.num_free, "NewFun.num_free mismatch");
+            assert_eq!(e.module, a.module, "NewFun.module mismatch");
+            assert_eq!(e.old_index, a.old_index, "NewFun.old_index mismatch");
+            assert_eq!(e.old_uniq, a.old_uniq, "NewFun.old_uniq mismatch");
+            assert_eq!(e.pid, a.pid, "NewFun.pid mismatch");
+            assert_eq!(
+                e.free_vars.len(),
+                a.free_vars.len(),
+                "NewFun.free_vars length mismatch"
+            );
+            for (ev, av) in e.free_vars.iter().zip(a.free_vars.iter()) {
+                assert_terms_equal(ev, av);
+            }
+        }
+        (Term::Tuple(ee), Term::Tuple(ae)) => {
+            assert_eq!(ee.len(), ae.len(), "Tuple length mismatch");
+            for (ev, av) in ee.iter().zip(ae.iter()) {
+                assert_terms_equal(ev, av);
+            }
+        }
+        (
+            Term::List {
+                elements: ee,
+                tail: et,
+            },
+            Term::List {
+                elements: ae,
+                tail: at,
+            },
+        ) => {
+            assert_eq!(ee.len(), ae.len(), "List element count mismatch");
+            for (ev, av) in ee.iter().zip(ae.iter()) {
+                assert_terms_equal(ev, av);
+            }
+            assert_terms_equal(et, at);
+        }
+        (Term::Map(ep), Term::Map(ap)) => {
+            assert_eq!(ep.len(), ap.len(), "Map pair count mismatch");
+            for ((ek, ev), (ak, av)) in ep.iter().zip(ap.iter()) {
+                assert_terms_equal(ek, ak);
+                assert_terms_equal(ev, av);
+            }
+        }
+        _ => assert_eq!(expected, actual, "Term mismatch"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: 256,
+        max_shrink_iters: 256,
+        ..Default::default()
+    })]
+
+    #[test]
+    fn roundtrip_leaf_terms(term in arb_term(0)) {
+        assert_roundtrip(&term);
+    }
+
+    #[test]
+    fn roundtrip_compound_terms(term in arb_term(3)) {
+        assert_roundtrip(&term);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Spot-check specific shapes that the proptest generator may rarely hit.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn roundtrip_empty_tuple() {
+    assert_roundtrip(&Term::Tuple(vec![]));
+}
+
+#[test]
+fn roundtrip_nil() {
+    assert_roundtrip(&Term::Nil);
+}
+
+#[test]
+fn roundtrip_large_tuple() {
+    // Arity >= 256 -> LARGE_TUPLE_EXT
+    let elements: Vec<Term> = (0u16..=256u16).map(|_| Term::SmallInteger(42)).collect();
+    assert_roundtrip(&Term::Tuple(elements));
+}
+
+#[test]
+fn roundtrip_string_ext_heuristic() {
+    // All SmallInteger elements, proper list -> STRING_EXT on the wire.
+    let term = Term::List {
+        elements: (0u8..=127u8).map(Term::SmallInteger).collect(),
+        tail: Box::new(Term::Nil),
+    };
+    assert_roundtrip(&term);
+}
+
+#[test]
+fn roundtrip_improper_list() {
+    let term = Term::List {
+        elements: vec![Term::SmallInteger(1), Term::SmallInteger(2)],
+        tail: Box::new(Term::SmallInteger(3)),
+    };
+    assert_roundtrip(&term);
+}
+
+#[test]
+fn roundtrip_large_bigint() {
+    // 256 digits -> LARGE_BIG_EXT
+    let digits: Vec<u8> = (0..256u32).map(|i| (i % 256) as u8).collect();
+    let term = Term::BigInt(BigInt {
+        sign: Sign::Positive,
+        digits,
+    });
+    assert_roundtrip(&term);
+}
+
+#[test]
+fn roundtrip_export() {
+    let term = Term::Export(Export {
+        module: "erlang".parse().unwrap(),
+        function: "length".parse().unwrap(),
+        arity: 1,
+    });
+    assert_roundtrip(&term);
+}

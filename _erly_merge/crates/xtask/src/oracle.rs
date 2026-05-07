@@ -531,3 +531,203 @@ fn render_elixir_oracle(rows: &[ElixirOracleRow], elixir_ver: &str) -> Result<St
     out.push_str(&body);
     Ok(out)
 }
+
+// ===========================================================================
+// ETF oracle
+// ===========================================================================
+
+/// Generate the committed ETF differential oracle.
+///
+/// Drives `probe.erl` against the curated Erlang term sources in
+/// `oracles/etf/inputs.toml` and writes
+/// `crates/rizer-etf/tests/fixtures/etf_oracle.toml`.
+///
+/// Requires OTP on PATH (pinned via `mise.toml`). See ADR 0008.
+///
+/// NOTE: Pid, Port, and Reference are NOT in the oracle input set --
+/// they involve runtime state not expressible in stable source. They
+/// are covered by decode unit tests and round-trip property tests.
+pub fn gen_etf_oracle() -> Result<(), String> {
+    let xtask_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let probe = xtask_dir.join("oracles/etf/probe.erl");
+    let inputs_path = xtask_dir.join("oracles/etf/inputs.toml");
+    let output_path = xtask_dir.join("../rizer-etf/tests/fixtures/etf_oracle.toml");
+
+    let inputs = load_etf_inputs(&inputs_path)?;
+    if inputs.is_empty() {
+        return Err(format!(
+            "no inputs declared in {}; refusing to write empty oracle",
+            inputs_path.display()
+        ));
+    }
+
+    let release = otp_release()?;
+    let rows = drive_etf_probe(&probe, &inputs)?;
+    let body = render_etf_oracle(&rows, &release)?;
+    write_oracle(&output_path, &body)?;
+    eprintln!(
+        "wrote {} oracle entries to {} (OTP {release})",
+        rows.len(),
+        output_path.display()
+    );
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// ETF input file schema
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct EtfInputsFile {
+    input: Vec<EtfInputEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct EtfInputEntry {
+    description: String,
+    source: String,
+}
+
+fn load_etf_inputs(path: &Path) -> Result<Vec<EtfInputEntry>, String> {
+    let text = fs::read_to_string(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
+    let parsed: EtfInputsFile =
+        toml::from_str(&text).map_err(|e| format!("parsing {}: {e}", path.display()))?;
+    Ok(parsed.input)
+}
+
+// ---------------------------------------------------------------------------
+// ETF probe orchestration
+// ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+struct EtfOracleRow {
+    description: String,
+    source: String,
+    encoded_hex: String,
+}
+
+fn drive_etf_probe(probe: &Path, inputs: &[EtfInputEntry]) -> Result<Vec<EtfOracleRow>, String> {
+    let mut child = Command::new("escript")
+        .arg(probe)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("spawning escript {}: {e}", probe.display()))?;
+
+    let mut sent: Vec<(String, String)> = Vec::with_capacity(inputs.len());
+    {
+        let stdin = child
+            .stdin
+            .as_mut()
+            .ok_or_else(|| "escript stdin not piped".to_string())?;
+        for entry in inputs {
+            writeln!(stdin, "{}", entry.source)
+                .map_err(|e| format!("writing to escript stdin: {e}"))?;
+            sent.push((entry.description.clone(), entry.source.clone()));
+        }
+    }
+
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("waiting for escript: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("escript exited non-zero: {stderr}"));
+    }
+
+    let stdout =
+        String::from_utf8(out.stdout).map_err(|e| format!("escript output not UTF-8: {e}"))?;
+    let lines: Vec<&str> = stdout.lines().filter(|l| !l.is_empty()).collect();
+    if lines.len() != inputs.len() {
+        return Err(format!(
+            "expected {} probe output lines, got {} -- stderr was: {}",
+            inputs.len(),
+            lines.len(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+
+    let mut rows = Vec::with_capacity(inputs.len());
+    for ((description, expected_source), line) in sent.iter().zip(&lines) {
+        let (source_echo, encoded_hex) = line
+            .split_once('\t')
+            .ok_or_else(|| format!("probe output line missing tab: {line:?}"))?;
+        if source_echo != expected_source.as_str() {
+            return Err(format!(
+                "probe output mismatch for {description:?}: got source echo {source_echo:?}, \
+                 expected {expected_source:?}"
+            ));
+        }
+        if encoded_hex.starts_with("scan_error:") || encoded_hex.starts_with("parse_error:") {
+            return Err(format!(
+                "probe returned error for {description:?} ({expected_source:?}): {encoded_hex}"
+            ));
+        }
+        rows.push(EtfOracleRow {
+            description: description.clone(),
+            source: expected_source.clone(),
+            encoded_hex: encoded_hex.to_string(),
+        });
+    }
+
+    Ok(rows)
+}
+
+// ---------------------------------------------------------------------------
+// ETF oracle TOML rendering
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize)]
+struct EtfOracleFile {
+    #[serde(rename = "entry")]
+    entries: Vec<EtfOracleEntry>,
+}
+
+#[derive(Serialize)]
+struct EtfOracleEntry {
+    description: String,
+    source: String,
+    encoded_hex: String,
+}
+
+fn render_etf_oracle(rows: &[EtfOracleRow], otp_release: &str) -> Result<String, String> {
+    let entries: Vec<EtfOracleEntry> = rows
+        .iter()
+        .map(|r| EtfOracleEntry {
+            description: r.description.clone(),
+            source: r.source.clone(),
+            encoded_hex: r.encoded_hex.clone(),
+        })
+        .collect();
+
+    let body = toml::to_string(&EtfOracleFile { entries })
+        .map_err(|e| format!("rendering oracle TOML: {e}"))?;
+
+    let mut out = String::new();
+    out.push_str("# etf_oracle.toml -- committed differential oracle for rizer-etf\n");
+    out.push_str("#\n");
+    out.push_str("# DO NOT HAND-EDIT. Regenerate with:\n");
+    out.push_str("#   cargo xtask gen-etf-oracle\n");
+    out.push_str("#\n");
+    out.push_str(&format!("# OTP release: {otp_release}\n"));
+    out.push_str("# Probe:       crates/xtask/oracles/etf/probe.erl\n");
+    out.push_str("# Inputs:      crates/xtask/oracles/etf/inputs.toml\n");
+    out.push_str("#\n");
+    out.push_str("# Schema:\n");
+    out.push_str("#   [[entry]]\n");
+    out.push_str("#   description  -- human-readable label for the term being encoded\n");
+    out.push_str(
+        "#   source       -- Erlang source text fed to erl_scan + erl_parse + term_to_binary/1\n",
+    );
+    out.push_str(
+        "#   encoded_hex  -- hex-encoded bytes from term_to_binary/1 (includes 131 prefix)\n",
+    );
+    out.push_str("#\n");
+    out.push_str("# NOTE: Pid, Port, and Reference are absent -- they involve runtime\n");
+    out.push_str("# state not expressible in stable source. Covered by decode unit tests\n");
+    out.push_str("# and round-trip property tests.\n");
+    out.push('\n');
+    out.push_str(&body);
+    Ok(out)
+}

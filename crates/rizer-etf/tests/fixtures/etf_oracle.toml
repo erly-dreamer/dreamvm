@@ -1,0 +1,248 @@
+# etf_oracle.toml -- committed differential oracle for rizer-etf
+#
+# DO NOT HAND-EDIT. Regenerate with:
+#   cargo xtask gen-etf-oracle
+#
+# OTP release: 28
+# Probe:       crates/xtask/oracles/etf/probe.erl
+# Inputs:      crates/xtask/oracles/etf/inputs.toml
+#
+# Schema:
+#   [[entry]]
+#   description  -- human-readable label for the term being encoded
+#   source       -- Erlang source text fed to erl_scan + erl_parse + term_to_binary/1
+#   encoded_hex  -- hex-encoded bytes from term_to_binary/1 (includes 131 prefix)
+#
+# NOTE: Pid, Port, and Reference are absent -- they involve runtime
+# state not expressible in stable source. Covered by decode unit tests
+# and round-trip property tests.
+
+[[entry]]
+description = "atom: foo"
+source = "foo"
+encoded_hex = "837703666F6F"
+
+[[entry]]
+description = "atom: ok"
+source = "ok"
+encoded_hex = "8377026F6B"
+
+[[entry]]
+description = "atom: empty atom"
+source = "''"
+encoded_hex = "837700"
+
+[[entry]]
+description = "atom: quoted with space"
+source = "'Hello World'"
+encoded_hex = "83770B48656C6C6F20576F726C64"
+
+[[entry]]
+description = "atom: true"
+source = "true"
+encoded_hex = "83770474727565"
+
+[[entry]]
+description = "atom: false"
+source = "false"
+encoded_hex = "83770566616C7365"
+
+[[entry]]
+description = "integer: 0 (SMALL_INTEGER_EXT)"
+source = "0"
+encoded_hex = "836100"
+
+[[entry]]
+description = "integer: 42 (SMALL_INTEGER_EXT)"
+source = "42"
+encoded_hex = "83612A"
+
+[[entry]]
+description = "integer: 255 (SMALL_INTEGER_EXT max)"
+source = "255"
+encoded_hex = "8361FF"
+
+[[entry]]
+description = "integer: 256 (INTEGER_EXT, first above SMALL range)"
+source = "256"
+encoded_hex = "836200000100"
+
+[[entry]]
+description = "integer: -1 (INTEGER_EXT)"
+source = "-1"
+encoded_hex = "8362FFFFFFFF"
+
+[[entry]]
+description = "integer: 2147483647 (INTEGER_EXT max)"
+source = "2147483647"
+encoded_hex = "83627FFFFFFF"
+
+[[entry]]
+description = "integer: -2147483648 (INTEGER_EXT min)"
+source = "-2147483648"
+encoded_hex = "836280000000"
+
+[[entry]]
+description = "integer: 5000000000 (SMALL_BIG_EXT, above i32 range)"
+source = "5000000000"
+encoded_hex = "836E050000F2052A01"
+
+[[entry]]
+description = "integer: -5000000000 (SMALL_BIG_EXT negative)"
+source = "-5000000000"
+encoded_hex = "836E050100F2052A01"
+
+[[entry]]
+description = "float: 3.14"
+source = "3.14"
+encoded_hex = "834640091EB851EB851F"
+
+[[entry]]
+description = "float: 0.0"
+source = "0.0"
+encoded_hex = "83460000000000000000"
+
+[[entry]]
+description = "float: -1.5"
+source = "-1.5"
+encoded_hex = "8346BFF8000000000000"
+
+[[entry]]
+description = "float: 1.0e-300"
+source = "1.0e-300"
+encoded_hex = "834601A56E1FC2F8F359"
+
+[[entry]]
+description = "tuple: empty {}"
+source = "{}"
+encoded_hex = "836800"
+
+[[entry]]
+description = "tuple: {ok}"
+source = "{ok}"
+encoded_hex = "83680177026F6B"
+
+[[entry]]
+description = "tuple: {ok, 42}"
+source = "{ok, 42}"
+encoded_hex = "83680277026F6B612A"
+
+[[entry]]
+description = "tuple: {a, b, c, d}"
+source = "{a, b, c, d}"
+encoded_hex = "836804770161770162770163770164"
+
+[[entry]]
+description = "tuple: nested {{1, 2}, {3, 4}}"
+source = "{{1, 2}, {3, 4}}"
+encoded_hex = "836802680261016102680261036104"
+
+[[entry]]
+description = "list: empty []"
+source = "[]"
+encoded_hex = "836A"
+
+[[entry]]
+description = "list: [1] (single element)"
+source = "[1]"
+encoded_hex = "836B000101"
+
+[[entry]]
+description = "list: [1, 2, 3]"
+source = "[1, 2, 3]"
+encoded_hex = "836B0003010203"
+
+[[entry]]
+description = "list: improper [1 | 2]"
+source = "[1 | 2]"
+encoded_hex = "836C0000000161016102"
+
+[[entry]]
+description = "list: nested [1, [2, [3]]]"
+source = "[1, [2, [3]]]"
+encoded_hex = "836C0000000261016C0000000261026B0001036A6A"
+
+[[entry]]
+description = 'string: "hello" (STRING_EXT)'
+source = '"hello"'
+encoded_hex = "836B000568656C6C6F"
+
+[[entry]]
+description = 'string: "" (empty string -> NIL_EXT)'
+source = '""'
+encoded_hex = "836A"
+
+[[entry]]
+description = 'string: "abc" (STRING_EXT)'
+source = '"abc"'
+encoded_hex = "836B0003616263"
+
+[[entry]]
+description = "binary: empty <<"
+source = "<<>>"
+encoded_hex = "836D00000000"
+
+[[entry]]
+description = "binary: <<1,2,3>>"
+source = "<<1,2,3>>"
+encoded_hex = "836D00000003010203"
+
+[[entry]]
+description = "binary: <<255>>"
+source = "<<255>>"
+encoded_hex = "836D00000001FF"
+
+[[entry]]
+description = 'binary: <<"hello">>'
+source = '<<"hello">>'
+encoded_hex = "836D0000000568656C6C6F"
+
+[[entry]]
+description = "bit binary: <<1:1>> (1 byte, 1 sig bit)"
+source = "<<1:1>>"
+encoded_hex = "834D000000010180"
+
+[[entry]]
+description = "bit binary: <<255, 1:3>> (2 bytes, last has 3 sig bits)"
+source = "<<255, 1:3>>"
+encoded_hex = "834D0000000203FF20"
+
+[[entry]]
+description = "map: empty #{}"
+source = "#{}"
+encoded_hex = "837400000000"
+
+[[entry]]
+description = "map: #{foo => 1}"
+source = "#{foo => 1}"
+encoded_hex = "8374000000017703666F6F6101"
+
+[[entry]]
+description = "map: #{1 => 2, 3 => 4}"
+source = "#{1 => 2, 3 => 4}"
+encoded_hex = "8374000000026101610261036104"
+
+[[entry]]
+description = "map: #{a => b, c => d}"
+source = "#{a => b, c => d}"
+encoded_hex = "837400000002770163770164770161770162"
+
+[[entry]]
+description = "export: fun erlang:length/1"
+source = "fun erlang:length/1"
+encoded_hex = "8371770665726C616E6777066C656E6774686101"
+
+[[entry]]
+description = "export: fun erlang:self/0"
+source = "fun erlang:self/0"
+encoded_hex = "8371770665726C616E67770473656C666100"
+
+[[entry]]
+description = 'mixed: {[1, 2], #{a => b}, <<"binary">>}'
+source = '{[1, 2], #{a => b}, <<"binary">>}'
+encoded_hex = "8368036B0002010274000000017701617701626D0000000662696E617279"
+
+[[entry]]
+description = "mixed: [{ok, 1}, {error, 2}]"
+source = "[{ok, 1}, {error, 2}]"
+encoded_hex = "836C00000002680277026F6B6101680277056572726F7261026A"

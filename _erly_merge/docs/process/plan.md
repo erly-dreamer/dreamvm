@@ -21,20 +21,17 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Phase 2, item 4: `rizer-etf` encode + ADR 0008 oracle.**
+**Phase 2, item 5: scope doc for `rizer-beam-format`.**
 
-- Per-tag encoders mirroring the decoders. Encoder always emits
-  canonical OTP-26+ shapes.
-- `encode_with_prefix` and `encode_term` entry points.
-- Full encode-decode round-trip property tests across all
-  variants.
-- `cargo xtask gen-etf-oracle` driving `oracles/etf/probe.erl`
-  over a curated input set of Erlang source terms; oracle
-  committed at `crates/rizer-etf/tests/fixtures/etf_oracle.toml`;
-  test asserts our encoder/decoder match OTP's `term_to_binary/1`
-  and `binary_to_term/1` byte-for-byte.
-- Bench numbers landed in the scope doc's perf budget.
-- Scope doc bumped to `v0.1 ready`.
+- Per the roadmap, `rizer-beam-format` is the next phase-2 crate:
+  BEAM IFF container + chunk readers (AtU8, ExpT, ImpT, Attr,
+  CInf, Dbgi, Docs, LitT, Line, Type, Spec).
+- Write `docs/crates/rizer-beam-format.md` covering: what the
+  crate is, scope (chunk set, decode + encode entry points),
+  out of scope, definition of done for v0.1, performance budget,
+  test strategy (real fixtures, oracle vs beam_lib, property
+  tests), runtime stance (sans-io).
+- No code yet. Scope doc first, per ADR 0005.
 
 ## Eventually
 
@@ -53,7 +50,14 @@ runs.
 ## Open questions
 
 - **First foundation crate to hit 1.0.** Likely `rizer-etf`
-  given its finite scope. Confirm or revise during phase 2.
+  given its finite scope and that v0.1 is now complete. Confirm
+  or revise after `rizer-beam-format` lands and uses `rizer-etf`
+  in anger.
+- **1 MB decode throughput at ~80 MB/s.** The benchmark is a
+  list of atom-heavy small terms. The 200 MB/s budget was for
+  bulk binary payloads. Revisit when a real Dbgi-heavy workload
+  (e.g. a large compiled form) is benchmarked; that path skips
+  most atom allocation.
 
 ## Recent discoveries
 
