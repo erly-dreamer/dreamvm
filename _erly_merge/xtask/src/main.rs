@@ -114,8 +114,8 @@ fn cmd_preflight() -> Result<(), String> {
 /// (sharing a layer number) rather than introducing sub-layers.
 fn layer_map() -> HashMap<&'static str, u32> {
     let entries: &[(&str, u32)] = &[
-        // Empty: no runtime crates yet. Foundations land here as
-        // they come online.
+        // Layer 1: identity foundation.
+        ("rizer-symbols", 1),
     ];
     entries.iter().copied().collect()
 }

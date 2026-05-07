@@ -1,0 +1,29 @@
+//! Cross-cutting BEAM identity types for the rizer toolbox.
+//!
+//! See `docs/crates/rizer-symbols.md` for scope, performance
+//! budget, test strategy, and the open questions whose
+//! resolution will be reflected in the type bodies below.
+//!
+//! This crate is layer 1 per ADR 0001 and depends only on `std`
+//! per ADR 0003. It defines, once, the identity types that flow
+//! through every other crate in the workspace per ADR 0004.
+
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+mod atom;
+mod module_ref;
+mod node_name;
+mod pid;
+mod port;
+mod reference;
+
+pub use atom::{Atom, AtomError};
+pub use module_ref::{
+    ModuleRef, elixir_module_to_erlang_atom, erlang_atom_to_elixir_module,
+    erlang_atom_to_gleam_module, gleam_module_to_erlang_atom,
+};
+pub use node_name::{NodeName, NodeNameError};
+pub use pid::Pid;
+pub use port::Port;
+pub use reference::{REF_MAX_IDS, Ref};

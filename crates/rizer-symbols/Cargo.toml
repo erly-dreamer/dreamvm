@@ -1,0 +1,17 @@
+[package]
+name = "rizer-symbols"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Cross-cutting BEAM identity types for the rizer toolbox."
+
+# Layer 1: identity foundation (see xtask layer map). Foundation
+# crate per ADR 0003: no salsa, no async, no I/O. Identity types
+# defined once per ADR 0004; surface declared in
+# `docs/crates/rizer-symbols.md`.
+
+[dependencies]
+# Empty by design. Pre-implementation scope is std-only; phase 1
+# items 3 and 4 will introduce the interner and proptest deps in
+# their own commits.

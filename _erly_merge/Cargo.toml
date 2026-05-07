@@ -5,6 +5,7 @@
 resolver = "3"
 members = [
     "xtask",
+    "crates/rizer-symbols",
     # Foundation and application crates land in `crates/` and are added
     # here as they come online. Each entry must also appear in the
     # xtask layer map.

@@ -284,6 +284,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "rizer-symbols"
+version = "0.0.0"
+
+[[package]]
 name = "semver"
 version = "1.0.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"

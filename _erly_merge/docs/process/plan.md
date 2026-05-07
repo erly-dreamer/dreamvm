@@ -21,40 +21,31 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Phase 1, item 2: stub `rizer-symbols` crate skeleton.**
-
-- `crates/rizer-symbols/{Cargo.toml, src/lib.rs}` with module
-  structure matching the scope doc's surface (Atom, ModuleRef,
-  Pid, Port, Ref, NodeName, AtomError, NodeNameError).
-- Add `crates/rizer-symbols` to workspace members and to the
-  xtask layer map at layer 1.
-- Module shells only at this stage: types declared with `todo!`
-  bodies and doc comments, no implementations. Implementation
-  comes in items 3 and 4.
-- `cargo build`, `cargo clippy --workspace --all-targets --
-  -D warnings`, `cargo fmt --check --all`, `cargo xtask
-  check-layers` all green. `cargo test --workspace` passes
-  trivially (no tests yet).
-
-Definition of done for this item: skeleton compiles cleanly,
-layer map updated, all five gates green.
-
-## Up next
-
 **Phase 1, item 3: `Atom` type with property tests.**
 
-- Hash-consed `Atom` with UTF-8 backing. Decode latin1 bytes
-  -> UTF-8 at construction (rejecting invalid sequences with a
-  typed error).
-- Round-trip property: UTF-8 round-trips by identity; valid
-  latin1 round-trips through decode + encode.
+- Hash-consed `Atom` with UTF-8 backing. Decide and document the
+  interner shape (resolves the open question below). Decode
+  latin1 bytes -> UTF-8 at construction (rejecting invalid
+  sequences with a typed error). Implement `from_utf8`,
+  `from_latin1`, `from_str`, `as_str`, `as_bytes`, `Display`.
+- Round-trip property tests: UTF-8 round-trips by identity;
+  valid latin1 round-trips through decode + encode; length-cap
+  rejection.
 - Real-fixture test: atom table from a real BEAM, fixture bytes
   committed in `crates/rizer-symbols/tests/fixtures/` (any source
   of real BEAM artefacts is acceptable until the `rizer-fixtures`
   regeneration tool lands).
-- Resolves the "atom interner shape" open question.
 - Criterion benchmark for `Atom` hash + clone; the result lands
   inline in the scope doc's performance-budget section.
+- Workspace deps for `proptest` and `criterion` declared in
+  `Cargo.toml`; gates stay green.
+
+Definition of done for this item: Atom is fully implemented per
+the scope doc, all five gates green plus the new tests pass, the
+"Atom interner shape" open question is closed with the resolution
+inlined in the scope doc.
+
+## Up next
 
 **Phase 1, item 4: `ModuleRef` and cross-language conversions.**
 
@@ -63,6 +54,10 @@ layer map updated, all five gates green.
   module path. Rules per the scope doc; pinned edge cases:
   Elixir bare-alias normalisation, Elixir double-prefix
   rejection, Gleam single-segment fallible decode.
+- Decide whether `ModuleRef::Elixir` parts include or exclude
+  the implicit `"Elixir"` prefix; align the four conversion fn
+  contracts with that choice. Update the scope doc to reflect
+  the decision.
 - Property tests for round-trip across language boundaries.
 
 ## Soon
@@ -98,10 +93,18 @@ runs.
   per-database? Affects ergonomics, memory, and `Atom`'s `Ord`
   shape (intern-id order vs lexicographic). Decide during
   phase 1, item 3.
-- **`Pid` ergonomics.** Phantom-typed "trusted vs untrusted"
-  distinction, or a single type with construction discipline?
-  Decide during the rest-of-phase-1 work (`Pid` / `Port` / `Ref`
-  / `NodeName`, currently in *Soon*).
+- **`Pid` / `Port` / `Ref` construction discipline.** The
+  skeleton declares all-`pub` fields, which lets callers create
+  values that violate OTP invariants: `creation = 0` is reserved;
+  `Ref::len` must be in `1..=5`; `Ref`'s derived `PartialEq` /
+  `Hash` consider the trailing `ids` slots beyond `len`, so two
+  logically-equal references with garbage tails compare unequal.
+  Decisions to make: hide fields behind constructors with typed
+  errors, or hand-implement `PartialEq` / `Hash` to mask the
+  uninhabited tail and document the field invariants. Subsumes
+  the previous "Pid trusted vs untrusted" question (a phantom-
+  typed distinction is one option here). Decide during the
+  rest-of-phase-1 work.
 - **`NodeName` host syntax.** Strict `name@bare-host` only, or
   permissive enough to cover IPv6 literals (`name@[::1]`) and
   unicode IDN hosts? OTP allows the dist protocol to carry any
