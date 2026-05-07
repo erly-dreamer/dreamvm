@@ -14,7 +14,7 @@
 //! `lib/compiler/src/beam_asm.erl::build_chunks/1` in the OTP source
 //! tree.
 
-use crate::chunk::{decode_etf_blob, decode_expt, decode_impt, decode_loct};
+use crate::chunk::{decode_dbgi, decode_etf_blob, decode_expt, decode_impt, decode_loct};
 use crate::error::BeamError;
 use rizer_etf::Term;
 use rizer_symbols::Atom;
@@ -209,6 +209,16 @@ impl<'a> ParsedBeam<'a> {
     pub fn compile_info(&self) -> Option<Result<Term, BeamError>> {
         self.chunk(b"CInf")
             .map(|c| decode_etf_blob(*b"CInf", c.data))
+    }
+
+    /// Decoded `Dbgi` chunk, or `None` if absent.
+    ///
+    /// The chunk is a `term_to_binary({debug_info_v1, Backend, Data})`
+    /// blob, except when encrypted (starts with a zero byte) or empty
+    /// (compiled with `+strip` / `no_debug_info`). See [`crate::DebugInfo`]
+    /// for the full dispatch tree.
+    pub fn dbgi(&self) -> Option<Result<crate::chunk::DebugInfo, BeamError>> {
+        self.chunk(b"Dbgi").map(|c| decode_dbgi(c.data))
     }
 
     /// Decoded `Docs` chunk as an ETF term, or `None` if absent.

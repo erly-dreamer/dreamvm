@@ -224,3 +224,163 @@ pub(crate) fn decode_etf_blob(chunk_id: [u8; 4], data: &[u8]) -> Result<Term, Be
         source,
     })
 }
+
+// ---------------------------------------------------------------------------
+// Dbgi chunk decoder
+// ---------------------------------------------------------------------------
+
+/// Decode a `Dbgi` chunk payload into a [`DebugInfo`] value.
+///
+/// Decision tree:
+///
+/// 1. Empty payload -> [`DebugInfo::Empty`] (compiled with `+strip`).
+/// 2. `data[0] == 0` -> encrypted form; next byte is mode-name length.
+/// 3. Otherwise -> ETF tuple `{debug_info_v1, Backend, Data}`.
+///
+/// Wire layout for the encrypted form (verified against
+/// `lib/stdlib/src/beam_lib.erl`):
+/// ```text
+/// <0:8, ModeNameLen:8, ModeName:ModeNameLen/binary, Ciphertext/binary>
+/// ```
+pub(crate) fn decode_dbgi(data: &[u8]) -> Result<DebugInfo, BeamError> {
+    // --- 1. Empty payload ---------------------------------------------------
+    if data.is_empty() {
+        return Ok(DebugInfo::Empty);
+    }
+
+    // --- 2. Encrypted form --------------------------------------------------
+    if data[0] == 0 {
+        // Need at least 2 bytes for the zero marker and the mode-name length.
+        if data.len() < 2 {
+            return Err(BeamError::UnexpectedTermShape {
+                chunk: *b"Dbgi",
+                detail: "encrypted Dbgi: payload too short for mode-name length byte".to_string(),
+            });
+        }
+        let mode_len = data[1] as usize;
+        let mode_end = 2 + mode_len;
+        if mode_end > data.len() {
+            return Err(BeamError::UnexpectedTermShape {
+                chunk: *b"Dbgi",
+                detail: format!(
+                    "encrypted Dbgi: mode-name length {mode_len} exceeds remaining payload"
+                ),
+            });
+        }
+        let mode = std::str::from_utf8(&data[2..mode_end])
+            .map_err(|_| BeamError::UnexpectedTermShape {
+                chunk: *b"Dbgi",
+                detail: "encrypted Dbgi: mode name is not valid UTF-8".to_string(),
+            })?
+            .to_string();
+        let payload = data[mode_end..].to_vec();
+        return Ok(DebugInfo::Encrypted { mode, payload });
+    }
+
+    // --- 3. ETF tuple form --------------------------------------------------
+    let term = rizer_etf::decode_with_prefix(data).map_err(|source| BeamError::EtfDecode {
+        chunk: *b"Dbgi",
+        source,
+    })?;
+
+    // Top-level must be a 3-tuple {debug_info_v1, Backend, Data}.
+    let elems = match &term {
+        Term::Tuple(elems) => elems,
+        _ => {
+            return Err(BeamError::UnexpectedTermShape {
+                chunk: *b"Dbgi",
+                detail: format!("expected tuple, got {term:?}"),
+            });
+        }
+    };
+
+    if elems.len() != 3 {
+        return Err(BeamError::UnexpectedTermShape {
+            chunk: *b"Dbgi",
+            detail: format!("expected 3-tuple, got {}-tuple", elems.len()),
+        });
+    }
+
+    // Position 0: atom `debug_info_v1`.
+    match &elems[0] {
+        Term::Atom(a) if a.as_str() == "debug_info_v1" => {}
+        _ => {
+            return Err(BeamError::UnexpectedTermShape {
+                chunk: *b"Dbgi",
+                detail: format!(
+                    "expected atom debug_info_v1 at position 0, got {:?}",
+                    elems[0]
+                ),
+            });
+        }
+    }
+
+    // Position 1: backend atom.
+    let backend_atom = match &elems[1] {
+        Term::Atom(a) => a.clone(),
+        _ => {
+            return Err(BeamError::UnexpectedTermShape {
+                chunk: *b"Dbgi",
+                detail: format!("expected atom backend at position 1, got {:?}", elems[1]),
+            });
+        }
+    };
+
+    // Borrow `elems[2]` rather than cloning the whole subtree up front:
+    // the dispatch arms only keep the leaf sub-terms, so cloning the
+    // entire data term and then extracting from the clone copies the
+    // tree twice. For a 100KB Dbgi blob with a deeply nested abstract
+    // code tree this matters.
+    let data_term = &elems[2];
+
+    match backend_atom.as_str() {
+        "erl_abstract_code" => {
+            // Data should be a 2-tuple {AbstractCode, CompileOpts}.
+            match data_term {
+                Term::Tuple(inner) if inner.len() == 2 => Ok(DebugInfo::Erlang {
+                    abstract_code: inner[0].clone(),
+                    compile_opts: inner[1].clone(),
+                }),
+                _ => Err(BeamError::UnexpectedTermShape {
+                    chunk: *b"Dbgi",
+                    detail: format!(
+                        "erl_abstract_code: expected 2-tuple {{AbstractCode, CompileOpts}}, got {data_term:?}"
+                    ),
+                }),
+            }
+        }
+        "elixir_erl" => {
+            // Data should be a 3-tuple {:elixir_v1, Map, Specs}.
+            match data_term {
+                Term::Tuple(inner) if inner.len() == 3 => {
+                    match &inner[0] {
+                        Term::Atom(a) if a.as_str() == "elixir_v1" => {}
+                        _ => {
+                            return Err(BeamError::UnexpectedTermShape {
+                                chunk: *b"Dbgi",
+                                detail: format!(
+                                    "elixir_erl: expected atom elixir_v1 at position 0, got {:?}",
+                                    inner[0]
+                                ),
+                            });
+                        }
+                    }
+                    Ok(DebugInfo::Elixir {
+                        metadata: inner[1].clone(),
+                        specs: inner[2].clone(),
+                    })
+                }
+                _ => Err(BeamError::UnexpectedTermShape {
+                    chunk: *b"Dbgi",
+                    detail: format!(
+                        "elixir_erl: expected 3-tuple {{elixir_v1, Map, Specs}}, got {data_term:?}"
+                    ),
+                }),
+            }
+        }
+        other => Ok(DebugInfo::Other {
+            backend: other.to_string(),
+            data: data_term.clone(),
+        }),
+    }
+}

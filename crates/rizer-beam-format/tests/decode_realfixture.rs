@@ -15,7 +15,7 @@
 // The fixtures are embedded with include_bytes! rather than opened at runtime
 // so tests stay sans-io and work in any working directory.
 
-use rizer_beam_format::{Export, ParsedBeam};
+use rizer_beam_format::{DebugInfo, Export, ParsedBeam};
 
 const TEST_SIMPLE: &[u8] = include_bytes!("../../rizer-symbols/tests/fixtures/test_simple.beam");
 
@@ -268,4 +268,29 @@ fn test_simple_compile_info_decode_successfully() {
         .compile_info()
         .expect("CInf chunk should be present in test_simple.beam");
     result.expect("CInf ETF should decode successfully");
+}
+
+#[test]
+fn test_simple_dbgi_decodes_as_erlang() {
+    // test_simple.beam is compiled from Erlang with debug_info; the Dbgi
+    // chunk uses the erl_abstract_code backend. We assert the variant is
+    // Erlang and that abstract_code is a Term::List (the form list that
+    // erl_abstract_code wraps). Structural decoding of the forms themselves
+    // is rizer-erl-ast's territory -- we do not dive into per-form shape here.
+    use rizer_etf::Term;
+
+    let parsed = ParsedBeam::parse(TEST_SIMPLE).expect("test_simple.beam should parse");
+    let result = parsed
+        .dbgi()
+        .expect("Dbgi chunk should be present in test_simple.beam");
+
+    match result.expect("Dbgi ETF should decode successfully") {
+        DebugInfo::Erlang { abstract_code, .. } => {
+            assert!(
+                matches!(abstract_code, Term::List { .. }),
+                "expected Term::List for erl_abstract_code abstract_code, got {abstract_code:?}"
+            );
+        }
+        other => panic!("expected DebugInfo::Erlang for test_simple.beam, got {other:?}"),
+    }
 }

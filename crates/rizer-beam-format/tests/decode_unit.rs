@@ -4,7 +4,7 @@
 // `build_beam` helper, and asserts the specific error variant via pattern
 // matching. One per error path; mirrors the rizer-etf decode_unit.rs style.
 
-use rizer_beam_format::{BeamError, ParsedBeam};
+use rizer_beam_format::{BeamError, DebugInfo, ParsedBeam};
 
 // ---------------------------------------------------------------------------
 // BEAM builder helper
@@ -767,5 +767,300 @@ fn parse_documentation_absent() {
     assert!(
         parsed.documentation().is_none(),
         "expected None for absent Docs chunk"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Dbgi chunk decoder
+// ---------------------------------------------------------------------------
+//
+// Helper: build an ETF blob for a term.
+fn build_dbgi_etf(term: &rizer_etf::Term) -> Vec<u8> {
+    rizer_etf::encode_with_prefix(term)
+}
+
+// Helper: construct an atom Term.
+fn atom_term(name: &[u8]) -> rizer_etf::Term {
+    rizer_etf::Term::Atom(rizer_symbols::Atom::from_utf8(name).unwrap())
+}
+
+// Helper: construct a BEAM with a Dbgi chunk containing the given bytes.
+fn beam_with_dbgi(dbgi_payload: &[u8]) -> Vec<u8> {
+    let atu8 = build_atu8(&["mymod"]);
+    build_beam(&[
+        (b"AtU8", &atu8),
+        (b"Code", &[]),
+        (b"ExpT", &[]),
+        (b"ImpT", &[]),
+        (b"StrT", &[]),
+        (b"Dbgi", dbgi_payload),
+    ])
+}
+
+#[test]
+fn parse_dbgi_empty() {
+    // Empty Dbgi payload: compiled with +strip / no_debug_info.
+    let beam = beam_with_dbgi(&[]);
+    let parsed = ParsedBeam::parse(&beam).expect("should parse");
+    let result = parsed.dbgi().expect("Dbgi chunk should be present");
+    assert!(
+        matches!(result, Ok(DebugInfo::Empty)),
+        "expected DebugInfo::Empty, got {result:?}"
+    );
+}
+
+#[test]
+fn parse_dbgi_encrypted() {
+    // Encrypted form: <0, 7, "des3_cbc", fake_ciphertext>.
+    let mode_name = b"des3_cbc"; // 8 bytes
+    let ciphertext = b"\xDE\xAD\xBE\xEF";
+    let mut payload = Vec::new();
+    payload.push(0u8); // zero marker
+    payload.push(mode_name.len() as u8); // mode-name length
+    payload.extend_from_slice(mode_name);
+    payload.extend_from_slice(ciphertext);
+
+    let beam = beam_with_dbgi(&payload);
+    let parsed = ParsedBeam::parse(&beam).expect("should parse");
+    let result = parsed.dbgi().expect("Dbgi chunk should be present");
+
+    match result {
+        Ok(DebugInfo::Encrypted { mode, payload: p }) => {
+            assert_eq!(mode, "des3_cbc");
+            assert_eq!(p, ciphertext.to_vec());
+        }
+        other => panic!("expected DebugInfo::Encrypted, got {other:?}"),
+    }
+}
+
+#[test]
+fn parse_dbgi_encrypted_truncated_mode() {
+    // <0, 99, "abc"> -- mode_len claims 99 bytes but only 3 follow.
+    let mut payload = Vec::new();
+    payload.push(0u8);
+    payload.push(99u8); // mode_len = 99
+    payload.extend_from_slice(b"abc"); // only 3 bytes of mode name
+
+    let beam = beam_with_dbgi(&payload);
+    let parsed = ParsedBeam::parse(&beam).expect("should parse");
+    let result = parsed.dbgi().expect("Dbgi chunk should be present");
+    assert!(
+        matches!(result, Err(BeamError::UnexpectedTermShape { chunk, .. }) if &chunk == b"Dbgi"),
+        "expected UnexpectedTermShape for truncated mode, got {result:?}"
+    );
+}
+
+#[test]
+fn parse_dbgi_erlang_backend() {
+    // ETF blob: {debug_info_v1, erl_abstract_code, {[Forms], [CompileOpts]}}
+    use rizer_etf::Term;
+
+    let forms = Term::List {
+        elements: vec![atom_term(b"form1")],
+        tail: Box::new(Term::Nil),
+    };
+    let compile_opts = Term::Nil;
+    let inner = Term::Tuple(vec![forms.clone(), compile_opts.clone()]);
+    let dbgi_term = Term::Tuple(vec![
+        atom_term(b"debug_info_v1"),
+        atom_term(b"erl_abstract_code"),
+        inner,
+    ]);
+
+    let blob = build_dbgi_etf(&dbgi_term);
+    let beam = beam_with_dbgi(&blob);
+    let parsed = ParsedBeam::parse(&beam).expect("should parse");
+    let result = parsed.dbgi().expect("Dbgi chunk should be present");
+
+    match result {
+        Ok(DebugInfo::Erlang {
+            abstract_code,
+            compile_opts: co,
+        }) => {
+            assert_eq!(abstract_code, forms, "abstract_code should round-trip");
+            assert_eq!(co, compile_opts, "compile_opts should round-trip");
+        }
+        other => panic!("expected DebugInfo::Erlang, got {other:?}"),
+    }
+}
+
+#[test]
+fn parse_dbgi_elixir_backend() {
+    // ETF blob: {debug_info_v1, elixir_erl, {elixir_v1, MapTerm, SpecsTerm}}
+    use rizer_etf::Term;
+
+    let metadata = Term::Nil;
+    let specs = Term::List {
+        elements: vec![atom_term(b"spec1")],
+        tail: Box::new(Term::Nil),
+    };
+    let inner = Term::Tuple(vec![
+        atom_term(b"elixir_v1"),
+        metadata.clone(),
+        specs.clone(),
+    ]);
+    let dbgi_term = Term::Tuple(vec![
+        atom_term(b"debug_info_v1"),
+        atom_term(b"elixir_erl"),
+        inner,
+    ]);
+
+    let blob = build_dbgi_etf(&dbgi_term);
+    let beam = beam_with_dbgi(&blob);
+    let parsed = ParsedBeam::parse(&beam).expect("should parse");
+    let result = parsed.dbgi().expect("Dbgi chunk should be present");
+
+    match result {
+        Ok(DebugInfo::Elixir {
+            metadata: m,
+            specs: s,
+        }) => {
+            assert_eq!(m, metadata, "metadata should round-trip");
+            assert_eq!(s, specs, "specs should round-trip");
+        }
+        other => panic!("expected DebugInfo::Elixir, got {other:?}"),
+    }
+}
+
+#[test]
+fn parse_dbgi_other_backend() {
+    // ETF blob: {debug_info_v1, custom_backend, SomeTerm}
+    use rizer_etf::Term;
+
+    let data = atom_term(b"some_data");
+    let dbgi_term = Term::Tuple(vec![
+        atom_term(b"debug_info_v1"),
+        atom_term(b"custom_backend"),
+        data.clone(),
+    ]);
+
+    let blob = build_dbgi_etf(&dbgi_term);
+    let beam = beam_with_dbgi(&blob);
+    let parsed = ParsedBeam::parse(&beam).expect("should parse");
+    let result = parsed.dbgi().expect("Dbgi chunk should be present");
+
+    match result {
+        Ok(DebugInfo::Other { backend, data: d }) => {
+            assert_eq!(backend, "custom_backend");
+            assert_eq!(d, data, "data term should round-trip");
+        }
+        other => panic!("expected DebugInfo::Other, got {other:?}"),
+    }
+}
+
+#[test]
+fn parse_dbgi_not_a_tuple() {
+    // ETF blob is just an atom, not a tuple.
+    let blob = build_dbgi_etf(&atom_term(b"not_a_tuple"));
+    let beam = beam_with_dbgi(&blob);
+    let parsed = ParsedBeam::parse(&beam).expect("should parse");
+    let result = parsed.dbgi().expect("Dbgi chunk should be present");
+    assert!(
+        matches!(result, Err(BeamError::UnexpectedTermShape { chunk, .. }) if &chunk == b"Dbgi"),
+        "expected UnexpectedTermShape for non-tuple, got {result:?}"
+    );
+}
+
+#[test]
+fn parse_dbgi_wrong_tuple_arity() {
+    // {debug_info_v1, erl_abstract_code} -- 2-tuple, not 3.
+    use rizer_etf::Term;
+
+    let dbgi_term = Term::Tuple(vec![
+        atom_term(b"debug_info_v1"),
+        atom_term(b"erl_abstract_code"),
+    ]);
+    let blob = build_dbgi_etf(&dbgi_term);
+    let beam = beam_with_dbgi(&blob);
+    let parsed = ParsedBeam::parse(&beam).expect("should parse");
+    let result = parsed.dbgi().expect("Dbgi chunk should be present");
+    assert!(
+        matches!(result, Err(BeamError::UnexpectedTermShape { chunk, .. }) if &chunk == b"Dbgi"),
+        "expected UnexpectedTermShape for 2-tuple, got {result:?}"
+    );
+}
+
+#[test]
+fn parse_dbgi_wrong_head_atom() {
+    // {not_debug_info_v1, erl_abstract_code, foo}
+    use rizer_etf::Term;
+
+    let dbgi_term = Term::Tuple(vec![
+        atom_term(b"not_debug_info_v1"),
+        atom_term(b"erl_abstract_code"),
+        atom_term(b"foo"),
+    ]);
+    let blob = build_dbgi_etf(&dbgi_term);
+    let beam = beam_with_dbgi(&blob);
+    let parsed = ParsedBeam::parse(&beam).expect("should parse");
+    let result = parsed.dbgi().expect("Dbgi chunk should be present");
+    assert!(
+        matches!(result, Err(BeamError::UnexpectedTermShape { chunk, .. }) if &chunk == b"Dbgi"),
+        "expected UnexpectedTermShape for wrong head atom, got {result:?}"
+    );
+}
+
+#[test]
+fn parse_dbgi_non_atom_backend() {
+    // {debug_info_v1, 42, foo}
+    use rizer_etf::Term;
+
+    let dbgi_term = Term::Tuple(vec![
+        atom_term(b"debug_info_v1"),
+        Term::Integer(42),
+        atom_term(b"foo"),
+    ]);
+    let blob = build_dbgi_etf(&dbgi_term);
+    let beam = beam_with_dbgi(&blob);
+    let parsed = ParsedBeam::parse(&beam).expect("should parse");
+    let result = parsed.dbgi().expect("Dbgi chunk should be present");
+    assert!(
+        matches!(result, Err(BeamError::UnexpectedTermShape { chunk, .. }) if &chunk == b"Dbgi"),
+        "expected UnexpectedTermShape for non-atom backend, got {result:?}"
+    );
+}
+
+#[test]
+fn parse_dbgi_erlang_wrong_data_shape() {
+    // {debug_info_v1, erl_abstract_code, not_a_tuple}
+    use rizer_etf::Term;
+
+    let dbgi_term = Term::Tuple(vec![
+        atom_term(b"debug_info_v1"),
+        atom_term(b"erl_abstract_code"),
+        atom_term(b"not_a_tuple"),
+    ]);
+    let blob = build_dbgi_etf(&dbgi_term);
+    let beam = beam_with_dbgi(&blob);
+    let parsed = ParsedBeam::parse(&beam).expect("should parse");
+    let result = parsed.dbgi().expect("Dbgi chunk should be present");
+    assert!(
+        matches!(result, Err(BeamError::UnexpectedTermShape { chunk, .. }) if &chunk == b"Dbgi"),
+        "expected UnexpectedTermShape for wrong erl_abstract_code data shape, got {result:?}"
+    );
+}
+
+#[test]
+fn parse_dbgi_absent() {
+    // No Dbgi chunk: dbgi() returns None.
+    let beam_bytes = minimal_valid_beam();
+    let parsed = ParsedBeam::parse(&beam_bytes).expect("should parse");
+    assert!(
+        parsed.dbgi().is_none(),
+        "expected None for absent Dbgi chunk"
+    );
+}
+
+#[test]
+fn parse_dbgi_etf_decode_failure() {
+    // Non-empty payload, doesn't start with 0, but ETF decoder rejects it.
+    // <131, 0xFF, 0xFF> -- version byte 131 is present but tag 0xFF is unknown.
+    let bad_etf: &[u8] = &[131, 0xFF, 0xFF];
+    let beam = beam_with_dbgi(bad_etf);
+    let parsed = ParsedBeam::parse(&beam).expect("should parse");
+    let result = parsed.dbgi().expect("Dbgi chunk should be present");
+    assert!(
+        matches!(result, Err(BeamError::EtfDecode { chunk, .. }) if &chunk == b"Dbgi"),
+        "expected EtfDecode for bad ETF payload, got {result:?}"
     );
 }

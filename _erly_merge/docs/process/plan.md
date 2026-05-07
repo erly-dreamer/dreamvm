@@ -21,30 +21,37 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Phase 2, item 8: structural chunk decoders for
+**Phase 2, item 8b: `Dbgi` structural dispatch for
 `rizer-beam-format`.**
 
-- Implement decoders for the chunks the scope doc commits to
-  beyond the IFF container + atom table:
-  - `ExpT` / `ImpT` / `LocT`: index-table walks producing
-    `Vec<Export>` / `Vec<Import>` / `Vec<Local>`.
-  - `Line`: line-table v0/v1/v2 layout into `LineTable`.
-  - `Attr` / `CInf` / `Docs`: ETF blob via `rizer_etf::decode_term`,
-    returned as a `Term` (no further structural decode).
-  - `Dbgi`: structural dispatch on the `Backend` atom into the
-    `DebugInfo` enum (`Erlang` / `Elixir` / `Other` / `Encrypted`
-    / `Empty`).
-  - `LitT`: detect the OTP-27/OTP-28 compression toggle by the
-    leading `u32` (0 = uncompressed; nonzero = original-size header
-    for zlib-deflated body); inflate via `flate2`; decode
-    `<<NumLits:32, [<<N:32, Term:N/binary>>]>>` into `Vec<Term>`.
-- Tests in `tests/decode_unit.rs` for each decoder's reject paths
-  (truncation, ETF-decode failure, unexpected term shape).
-  Real-fixture tests in `tests/decode_realfixture.rs` for each
-  chunk that's present in the committed fixtures.
+Item 8 is split: 8a (ExpT/ImpT/LocT + Attr/CInf/Docs) landed in
+commit e267070. 8b is `Dbgi`; 8c is `Line`; 8d is `LitT`.
+
+- Add `dbgi() -> Option<Result<DebugInfo, BeamError>>` to
+  `ParsedBeam`. Decode the `Dbgi` payload (term_to_binary blob
+  with leading 131 byte) via `rizer_etf::decode_with_prefix`,
+  then dispatch on the term shape:
+  - Empty payload (`data.is_empty()`) -> `DebugInfo::Empty`.
+  - First byte is `0` -> `DebugInfo::Encrypted { mode, payload }`
+    where mode is the length-prefixed UTF-8 mode name and
+    payload is the trailing ciphertext (encrypted form does not
+    have the 131 ETF prefix).
+  - ETF tuple `{debug_info_v1, Backend, Data}` shape -> dispatch
+    on `Backend` atom: `erl_abstract_code` ->
+    `DebugInfo::Erlang { abstract_code, compile_opts }`,
+    `:elixir_erl` -> `DebugInfo::Elixir { metadata, specs }`,
+    other -> `DebugInfo::Other { backend, data }`.
+  - Unexpected shape -> `BeamError::UnexpectedTermShape { chunk:
+    *b"Dbgi", detail }`.
+- Reject paths: bad encrypted-form length prefix, ETF decode
+  failure, non-tuple top-level term, tuple arity != 3, missing
+  `debug_info_v1` head atom, non-atom backend.
+- Tests in `tests/decode_unit.rs` for each path (Empty, Encrypted,
+  Erlang backend, Elixir backend, Other backend, every reject).
+  Real-fixture test that decodes test_simple.beam's Dbgi chunk
+  and asserts the Erlang variant.
 - All five gates green.
-- The encoder + differential oracle (item 9) and v0.1 closeout
-  (item 10) land subsequently per the scope doc DoD.
+- 8c (Line) and 8d (LitT) follow.
 
 ## Eventually
 
