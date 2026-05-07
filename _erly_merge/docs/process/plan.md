@@ -21,27 +21,28 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Phase 2 item 16: scope doc for `rizer-erl-ast` (last
-phase-2 crate).**
+**Phase 2 item 17: skeleton for `rizer-erl-ast`.**
 
-Four phase-2 crates land in this order: rizer-etf,
-rizer-beam-format, rizer-cookie -- all at `v0.1 ready`.
-rizer-erl-ast closes phase 2.
+Scope doc landed at `docs/crates/rizer-erl-ast.md` (item 16).
+Next item is the layer-2 skeleton: workspace member, layer map
+entry, public type stubs (`Module`, `Form`, `Expr`,
+`TypeExpr`, `Anno`, `ParseError`, `parse_forms` /
+`parse_form` / `print_module` / `print_form` signatures
+returning `unimplemented!()` or a sentinel error), and gates
+green. Body decoders + pretty-printer arrive in subsequent
+items.
 
-- Erlang abstract format AST + parser from the form list inside
-  a `Dbgi` blob. References: `lib/stdlib/src/erl_parse.yrl`,
-  `erl_parse(3)` in OTP, plus our existing
-  `DebugInfo::Erlang { abstract_code, compile_opts }` produced
-  by `rizer-beam-format`.
-- Bigger crate than rizer-cookie -- abstract-form shape is
-  non-trivial; round-trip property and structural pretty
-  printing are real work.
-- Depends on `rizer-symbols` and `rizer-etf` (Dbgi term -> form
-  list). Layer 2 sibling under ADR 0009 (no consumer of
-  `rizer-beam-format` from this crate; consumers do the chunk
-  read first and hand the abstract_code Term to us).
-- Per ADR 0005 the scope doc lands first. Subsequent items:
-  skeleton, implementation, oracle, v0.1 closeout.
+- Mirror `rizer-cookie`'s phase-2 cadence: skeleton (item 12),
+  body + tests (item 13), oracle (item 14), v0.1 close
+  (item 15). Same shape applies here.
+- Depends on `rizer-symbols` (atoms, identity types) and
+  `rizer-etf` (Term enum, EtfFloat, BigInt). Layer 2 sibling
+  under ADR 0009.
+- Definition of done for the skeleton: workspace member added,
+  `cargo build --workspace` and `cargo xtask check-layers`
+  green, scope doc Status remains `not started` until the body
+  is implemented (per `rizer-cookie` cadence: skeleton lands
+  first, status bumps later).
 
 ## Eventually
 

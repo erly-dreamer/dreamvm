@@ -1,0 +1,627 @@
+# rizer-erl-ast
+
+Status: not started
+Layer: 2 (see xtask layer map; depends on `rizer-symbols`, `rizer-etf`)
+
+## What this crate is
+
+The Erlang abstract format AST and parser. It takes a `Term`
+holding a form list (the kind produced by the
+`erl_abstract_code` Dbgi backend, surfaced by
+`rizer-beam-format` as `DebugInfo::Erlang { abstract_code,
+compile_opts }`) and lifts it into a typed `Module` value
+covering every form, expression, clause, pattern, guard, type,
+and bitstring shape OTP 23+ can produce. Reference:
+`~/github/erlang/otp/erts/doc/guides/absform.md` (canonical),
+`lib/stdlib/src/erl_parse.yrl` (grammar), and
+`lib/stdlib/src/erl_abstract_code.erl` (Dbgi backend).
+
+This crate is the substrate for static analysis on Erlang
+sources without re-parsing source files: spec extraction,
+behaviour callback discovery, callgraph construction, HCR safety
+analysis, and anything else that wants the post-preprocessor
+shape of a module. Every consumer that wants more than chunk-
+level information out of a BEAM enters through this crate. It
+sits at layer 2 alongside `rizer-etf` and `rizer-beam-format`
+(per ADR 0009 same-layer DAGs are allowed; this crate consumes
+`rizer-etf` `Term`s but does *not* depend on `rizer-beam-format`
+-- consumers do the chunk read first and hand the
+`abstract_code` term to us). Per ADR 0002 it is sans-io.
+
+## Scope
+
+A `Module` value plus the `parse_forms` entry point. Surface
+shaped to mirror `absform.md` so the mapping between OTP's term
+representation and our typed AST is mechanical.
+
+### Entry points
+
+- `pub fn parse_forms(forms: Term) -> Result<Module, ParseError>`
+  -- accepts the bare form-list `Term` (a `Term::List` of form
+  tuples) as stored in the `Dbgi` chunk and surfaced by
+  `rizer-beam-format::DebugInfo::Erlang.abstract_code`. Takes
+  ownership so the parser can move atoms and `Vec`s out of the
+  input rather than cloning every leaf -- callers who want to
+  keep the original term clone before calling.
+  - **No `raw_abstract_v1` wrapper at this boundary.** The
+    `Dbgi` chunk stores `{erl_abstract_code, {AbstrCode,
+    CompilerOpts}}` and `rizer-beam-format` already pulls
+    `AbstrCode` out as a bare form list. The
+    `{raw_abstract_v1, Forms}` tuple shape is what
+    `beam_lib:chunks(File, [abstract_code])` emits for callers
+    asking for the legacy `abstract_code` name (the wrapper
+    came from the legacy `Abst` chunk shape; `beam_lib`
+    re-adds it for compatibility even when the data came from
+    `Dbgi`). It is not stored in the `Dbgi` payload, and
+    consumers reaching this crate via `rizer-beam-format` do
+    not see it.
+- `pub fn parse_form(term: Term) -> Result<Form, ParseError>` --
+  parses a single form term. Useful for tests, REPL-driven
+  exploration, and consumers that want to validate one form at
+  a time without building a `Module`.
+- `pub fn print_module(module: &Module) -> String` and
+  `pub fn print_form(form: &Form) -> String` -- structural
+  pretty-printers that emit syntactically-valid Erlang source
+  for forms and expressions. Round-trip is structural, not
+  textual: re-parsing the printed source through OTP's
+  `erl_parse` yields a form list equivalent to ours under the
+  equivalence relation defined in Definition of done. Whitespace
+  and parenthesisation may differ.
+
+### Module shape
+
+```text
+Module {
+    name: Atom,
+    forms: Vec<Form>,
+}
+```
+
+`Module::name` is the value of the `-module/1` attribute. The
+attribute is mandatory in any compiled module; absence surfaces
+as `ParseError::ModuleAttributeMissing`. `forms` retains every
+form (including the `module` attribute) in source order so
+consumers that want the original sequence get it.
+
+### Form variants
+
+- `Module { name: Atom, anno: Anno }` -- `-module(Mod).`
+- `Export { entries: Vec<FunRef>, anno: Anno }` -- `-export([f/0,
+  ...]).`
+- `Import { module: Atom, entries: Vec<FunRef>, anno: Anno }` --
+  `-import(M, [...]).`
+- `File { path: String, line: i64, anno: Anno }` --
+  `-file("path", Line).`
+- `Behaviour { name: Atom, attribute_atom: Atom, anno: Anno }`
+  -- `-behaviour(M).` / `-behavior(M).` (OTP accepts both as
+  separate attribute names; `attribute_atom` carries the
+  spelling actually used so pretty-print round-trips, and
+  consumers that don't care can ignore it).
+- `Compile { options: Vec<Term>, anno: Anno }` -- `-compile(...)`.
+  Options stay as raw `Term`s; `rizer-erl-ast` does not interpret
+  them.
+- `Record { name: Atom, fields: Vec<RecordFieldDecl>, anno: Anno }`
+  -- `-record(name, {field [= default] [:: type], ...}).`
+- `Type { kind: TypeKind, name: Atom, params: Vec<TypeVar>, body:
+  TypeExpr, anno: Anno }` -- `-type` and `-opaque` declarations,
+  distinguished by `TypeKind`.
+- `Spec { target: SpecTarget, clauses: Vec<FunctionType>, anno:
+  Anno }` -- `-spec` (function-local or `-spec M:F/A`) and
+  `-callback`. `SpecTarget` carries `Local | Remote { module:
+  Atom } | Callback`.
+- `Function { name: Atom, arity: u32, clauses: Vec<Clause>, anno:
+  Anno }` -- a top-level function definition.
+- `WildAttribute { name: Atom, value: Term, anno: Anno }` --
+  any user-defined attribute `-attr(Term).`. The value is
+  surfaced as a raw `Term` so consumers can structurally match
+  without us choosing a one-true-shape per attribute name.
+- `Eof { anno: Anno }` -- emitted by `erl_parse` for a closed
+  parse, but Dbgi-stored form lists never contain it. Surfaced
+  for completeness so a `Form` round-tripped through `parse_form`
+  is total over the absform vocabulary.
+
+`erl_parse` can emit `{error, _}` and `{warning, _}` markers in
+its parse output. Per `absform.md` they are not stored in Dbgi
+form lists. We reject them with `ParseError::ParseMarkerInDbgi`
+rather than silently dropping them; if a consumer ever feeds us
+a freshly-parsed form list they get a typed signal instead of a
+mystery missing form.
+
+### Expressions, patterns, clauses, guards
+
+A single `Expr` enum covers the union of expression and pattern
+positions, mirroring OTP. The grammar conflates them in a single
+production (`expr_max` overlaps `pattern`); a static analyser
+layer can refine to a strict pattern grammar if it cares.
+Where the absform distinguishes by context (e.g., `match` is
+legal in both pattern and expression positions; `bin_element`
+size expressions allow guards-only shape), we surface the union
+and document the contextual predicate; consumers that need
+strict checks layer their own predicate on top.
+
+Variants, grouped by category. Tuple shape on the wire is the
+absform shape per `absform.md`; the typed shape is this crate's:
+
+- **Literals.** `Atom`, `Integer { value: i64 }` (with a
+  `BigInteger { value: rizer_etf::BigInt }` overflow form for
+  values that exceed `i64`; we reuse `rizer-etf::BigInt`
+  because its construction cost was paid at ETF decode --
+  consumers that need arithmetic still convert at the
+  boundary), `Float { value: rizer_etf::EtfFloat }`, `Char {
+  value: u32 }`, `String { value: Vec<u32> }`. Char and string
+  elements are 32-bit codepoints because Erlang strings are
+  integer lists at the AST -- a `String` literal in source is
+  an integer-list shorthand, and `Vec<u32>` (rather than
+  `Vec<char>`) preserves codepoints that Rust's `char` rejects
+  (surrogates and `>0x10FFFF` values that the OTP scanner
+  permits).
+- **Variables.** `Var { name: Atom }`. `_` is `Var { name:
+  underscore }`; the discard meaning is contextual. Atoms are
+  used (not strings) so `rizer-symbols` interning applies.
+- **Construction.** `Tuple { elements }`, `Cons { head, tail }`,
+  `Nil`, `Map { entries }`, `MapUpdate { base, entries }`,
+  `Bin { elements }`, `BinElement { value, size, type_specs }`.
+  Map entries are `MapAssoc { key, value }` (`=>`) or
+  `MapExact { key, value }` (`:=`), since the wire tags differ
+  and so do their patterns-vs-expression rules.
+- **Records.** `Record { base: Option<Box<Expr>>, name: Atom,
+  fields: Vec<RecordFieldInit> }`, `RecordFieldAccess { base,
+  name, field }`, `RecordIndex { name, field }`. Field lookup
+  is by `Atom`. Records are *not* desugared at parse time:
+  Dbgi preserves the `record` form, and so do we. Spec-driven
+  expansion lives in a downstream crate (`rizer-spec` /
+  consumer choice).
+- **Operators.** `BinOp { op: BinOpKind, left, right }`,
+  `UnaryOp { op: UnaryOpKind, operand }`. `BinOpKind` covers
+  every binary operator the grammar admits (arithmetic,
+  comparison, list ops `++`/`--`, boolean, send `!`, record-
+  selector `#`, etc.). `UnaryOpKind` covers `not`, `bnot`, `-`,
+  `+`. Precedence is not stored; the AST is structural, not
+  textual.
+- **Calls.** `Call { callee: Box<Expr>, args: Vec<Expr> }`. A
+  remote call carries a `Remote { module, function }` callee
+  variant; otherwise the callee is whatever expression position
+  produced it (atom for known locals, var for dynamic, tuple
+  for `M:F` resolved via tuple match, etc.). We do not
+  materialise BIF calls specially; consumers classify by atom
+  name as needed.
+- **Anonymous funs.** `LocalFun { module: Option<Atom>, name:
+  Atom, arity: u32 }` for `fun M:F/A` and `fun F/A`,
+  `LambdaFun { clauses: Vec<Clause> }` for
+  `fun(...) -> ... end`, `NamedFun { name: Atom, clauses }`
+  for `fun Name(...) -> ... end`.
+- **Control flow.** `Case { subject, clauses }`, `If { clauses
+  }`, `Receive { clauses, after_clause: Option<ReceiveAfter> }`,
+  `Try { body, of_clauses, catch_clauses, after_body }`,
+  `Catch { expr }`, `Block { body }`, `Maybe { body, else_clauses
+  }`, `MaybeMatch { pattern, expr }` (the `?=` operator inside
+  a `maybe` block; both `Maybe` and `MaybeMatch` landed in
+  OTP 25 as opt-in feature, default-enabled in OTP 27).
+- **Comprehensions.** `Lc { elements: Vec<Expr>, qualifiers }`,
+  `Bc { element: Box<Expr>, qualifiers }`, `Mc { entries:
+  Vec<MapEntry>, qualifiers }`. Multi-element list / map
+  comprehensions (OTP 28+) are a single-element `Vec` for
+  OTP 27 and earlier output, multi-element for OTP 28+ inputs.
+  `Qualifier` is `Generate { strict: bool, pattern, expr }`
+  (`<-` and `<:-`; strict variants OTP 28+),
+  `BinGenerate { strict: bool, pattern, expr }` (`<=` and
+  `<:=`; strict variant OTP 28+),
+  `MapGenerate { strict: bool, key_pattern, value_pattern, expr
+  }` (`<-` over a `K := V` pattern; the non-strict map
+  generator landed in OTP 26, the strict variant in OTP 28),
+  `Zip { qualifiers }` (`&&`; OTP 28+), and `Filter { expr }`.
+- **Pattern-only / hybrid.** `Match { pattern: Box<Expr>, expr:
+  Box<Expr> }` for `Pattern = Expression`; pattern-position
+  occurrences of literal-only constructions reuse the same
+  variants.
+
+A `Clause { patterns: Vec<Expr>, guards: Vec<Vec<Expr>>, body:
+Vec<Expr> }` is the universal clause shape. Guards are
+`Vec<Vec<Expr>>` to mirror OTP's "list of guard sequences,
+separated by `;`, each a `,`-separated list of guard tests."
+Empty outer `Vec` means no guard.
+
+Bin elements carry `value: Box<Expr>`, `size: Option<Box<Expr>>`,
+and `type_specs: Vec<BinTypeSpec>` where `BinTypeSpec` is one of
+the absform shapes: an atom (`integer`, `binary`, ...), a
+`{Unit, n}` shape, an endianness (`big`, `little`, `native`), or
+a sign (`signed`, `unsigned`).
+
+### Type expressions
+
+A `TypeExpr` enum mirrors the absform `Type` grammar:
+
+- `TypeVar { name: Atom }`, `TypeAtom { value: Atom }`,
+  `TypeInteger { value: i64 }` (and a `TypeBigInteger` overflow
+  form), `TypeRange { low, high }`, `TypeBinary { base_size,
+  unit }`.
+- `TypeUnion { variants }`, `TypeAnnotated { name: Atom, body }`
+  for `Name :: Type`.
+- `TypeTuple { elements }`, `TypeMap { entries: Vec<MapTypeEntry>
+  }` (entries carry `Assoc` or `Exact`), `TypeRecord { name,
+  field_overrides }`, `TypeList { element, list_kind }` where
+  `list_kind` is `Proper`, `Nonempty`, or `MaybeImproper`.
+- `TypeCall { module: Option<Atom>, name: Atom, args }` -- the
+  remote/local type call. Built-in names (`any`, `none`, `pid`,
+  `term`, ...) appear as `TypeCall` with `module: None` and
+  the canonical built-in atom name; consumers match by atom.
+  An exhaustive `TypePredefined` enum is deferred to Open
+  questions and lands when a consumer (likely `rizer-spec`)
+  earns it.
+- `TypeFun { spec: FunctionTypeShape }` for `fun((...) -> R)`.
+
+A `FunctionType` for `-spec` and `-callback` carries `args:
+Vec<TypeExpr>`, `result: TypeExpr`, and `constraints:
+Vec<TypeConstraint>` where each constraint is `is_subtype(Var,
+Type)` or the OTP-26+ shorthand. Multiple `;`-separated clauses
+yield a `Vec<FunctionType>` on the `Spec` form.
+
+### Annotations (positions)
+
+A single `Anno` type, opaque-ish, carrying:
+
+- `line: u32` (always present; per `erl_anno`, line is
+  `non_neg_integer()` and `0` denotes "no source position").
+- `column: Option<u32>` (per `erl_anno`, column is
+  `pos_integer()`; absent when the compiler did not retain it).
+- `end_location: Option<(u32, Option<u32>)>` (the
+  `set_end_location/2` shape introduced in OTP 28 -- pair of
+  end-line plus optional end-column; absent for older
+  compilers).
+- `file: Option<String>` -- when an inner form's annotation
+  diverges from the enclosing module's `-file` (re-set by
+  `-file` directives or `-include` boundaries).
+- `generated: bool` -- compiler-generated forms.
+- `record: bool` -- the `record` annotation Dialyzer leans on.
+- `text: Option<String>` -- the original token text when the
+  source compiler preserved it.
+
+Construction goes through `Anno::new(line)` plus chainable
+setters for the optional fields. Decoding from the absform's
+ANNO term handles the three shapes `erl_anno:from_term/1`
+emits: a bare integer line, a `{Line, Column}` tuple, and a
+property list keyed by atoms (`location`, `column`, `file`,
+`generated`, `record`, `text`, `end_location`). The
+`location` property's value is itself either a bare line or a
+`{line, column}` tuple -- the property *tag* is `location`,
+not `line`; consumers reading the shape from the wire match
+the tag, not the field name. Unknown property keys are dropped
+with no error -- OTP's `erl_anno` itself ignores keys it does
+not know. Negative line values surface as
+`ParseError::BadAnnotation`; the pre-OTP-19 "negative-line
+means generated" convention is outside our supported OTP 23+
+range.
+
+### `ParseError`
+
+Typed errors covering every place a malformed form term reaches
+us. The `TermDescription` type referenced below is a small
+printable summary of a `Term`'s top-level shape (tag + arity for
+tuples, length for lists, atom name for atoms, `binary(Nb)` for
+binaries) so error messages do not embed an entire decoded term.
+
+- `ExpectedTuple { got: TermDescription }` / `ExpectedAtom` /
+  `ExpectedInteger` / `ExpectedList` / `ExpectedString` --
+  shape mismatch at a specific term position.
+- `WrongArity { expected: usize, got: usize, form: &'static str }`
+  -- a tuple of the wrong size for the form it claims to be.
+- `UnknownFormTag { tag: Atom }` -- a tagged tuple whose tag is
+  not in our absform vocabulary.
+- `UnknownExpressionTag { tag: Atom }` -- ditto for expression
+  positions.
+- `UnknownTypeTag { tag: Atom }` -- ditto for type expressions.
+- `BadAnnotation { source: AnnoError }` -- the ANNO term failed
+  to decode (negative line, malformed property list).
+- `BadAtomInForm { source: rizer_symbols::AtomError }` --
+  embedded atom term failed `Atom::from_utf8` validation.
+- `BadIntegerWidth { source: TryFromIntError, context: &'static
+  str }` -- a value claiming to fit a narrower width didn't
+  (arity overflow, line number out of range).
+- `ModuleAttributeMissing` -- `-module/1` not present in the
+  form list. v0.1 treats this as fatal.
+- `DuplicateModuleAttribute` -- two `-module` attributes. OTP's
+  compiler rejects this; so do we.
+- `ParseMarkerInDbgi { kind: ParseMarker }` -- an `{error, _}`
+  or `{warning, _}` form in the input. Dbgi never carries
+  these; surface rather than drop.
+
+No `panic!` on user input; no `unwrap` outside tests.
+
+## Out of scope
+
+- **Source-level parsing.** This crate does not lex Erlang source
+  text. The input is the post-`erl_parse` form list from Dbgi.
+  Source-level parsing is the territory of `rizer-source`
+  (phase 8) when a tree-sitter / rowan substrate is needed.
+- **Preprocessor handling.** `-include`, `-define`, `-ifdef`,
+  parse transforms. Dbgi already contains the post-preprocessor
+  form list. If a consumer needs to operate on raw source
+  before preprocessing, they reach for `rizer-source`, not
+  this crate.
+- **Record expansion.** Dbgi preserves `record` forms; consumers
+  that want field offsets resolved or `R#name.field` rewritten
+  to tuple indexing layer a record-expander on top. We surface
+  the structural shape and the `RecordFieldAccess` /
+  `RecordIndex` variants honestly.
+- **Type inference / subtyping.** Type expressions are
+  surfaced structurally; no resolution of remote type calls,
+  no subtyping, no constraint solving. `rizer-spec` (phase 6)
+  builds typed surface on top; `rizer-types` (phase 10) is the
+  lattice work, deferred until forced.
+- **Bytecode awareness.** This crate does not look at the `Code`
+  chunk. The abstract format describes source-level shape, not
+  the post-compiler bytecode.
+- **Core Erlang.** A separate `rizer-core-erlang` crate (phase
+  8) covers Core Erlang AST + a lifter from this crate.
+- **Round-trip to byte-identical source.** The pretty-printer
+  produces syntactically-valid Erlang; structural round-trip
+  through OTP's `erl_parse` is the contract, not whitespace or
+  parenthesisation parity. Per `absform.md` line 163,
+  parenthesised patterns are not distinguishable in the form
+  list -- a strict textual round-trip is impossible from
+  Dbgi.
+- **`-file` directive expansion.** `Anno::file` carries the
+  per-form file when present, but we do not synthesise a
+  per-form file path by walking `File` forms. Consumers that
+  want per-form file resolution layer it on top.
+- **Macros and compile-time evaluation.** `?MODULE`,
+  `?FUNCTION_NAME`, etc. are resolved by the preprocessor
+  before reaching Dbgi; we never see them.
+- **Modifying / synthesising forms.** v0.1 is a parser plus a
+  pretty-printer. A builder API for constructing abstract
+  forms programmatically (a la `merl`) lands when a code-gen
+  consumer surfaces.
+- **DoS hardening.** Per stewardship trust model, the input
+  comes from the user's own toolchain. We bound recursion at
+  parse time to prevent stack overflow on malformed terms; we
+  do not harden against attacker-tuned inputs.
+- **Salsa, async, logging.** Per ADRs 0002 / 0003 a
+  `rizer-erl-ast-salsa` adapter ships when a consumer demands;
+  this crate stays sans-io and `Send + Sync + 'static`.
+- **`serde` impls.** The AST is a domain shape, not a wire
+  shape. A bridge crate is acceptable later; not in v0.1.
+
+## Definition of done for v0.1
+
+- The `Module`, `Form`, `Expr`, `Clause`, `TypeExpr`, `Anno`,
+  and `ParseError` types and the three entry points
+  (`parse_forms`, `parse_form`, `print_module` / `print_form`)
+  implemented per the surface above. No `panic!` on user
+  input; no `unwrap` outside tests.
+- Every form variant in `absform.md` (sections "Module
+  declarations and forms" through "Types") is exercised by at
+  least one parse-success unit test.
+- Every `ParseError` variant is exercised by at least one
+  parse-failure unit test (hand-constructed bad term in,
+  expected error variant out).
+- Round-trip property test: `parse_forms(forms_term)` ->
+  `print_module(module)` -> reparse via OTP's `erl_parse` ->
+  parse our result again -> structurally equal under the
+  **AST equivalence relation** defined as: (a) `Anno` fields
+  ignored except for the form/clause-level `line` for ordering
+  audits; (b) numeric literal canonicalisation -- a `Char {
+  value: 10 }` equates to an `Integer { value: 10 }` because
+  `erl_pp` emits the integer form for non-printable codepoints;
+  (c) parenthesisation differences ignored (absform.md line 163
+  says `(P_0)` and `P_0` produce the same AST); (d) float-
+  literal canonicalisation (decimal vs exponent form, trailing
+  zeroes); (e) `STRING_EXT`-shaped string literals equate to a
+  cons-list of small integers with the same byte sequence.
+  Per-shape proptest generators yield 64 cases per shape; the
+  oracle (next bullet) supplies the OTP-side reparse so the
+  test stays committed-output-only.
+- Real-fixture test: at least the `Dbgi` blob from
+  `crates/rizer-symbols/tests/fixtures/test_simple.beam` (an
+  Erlang module) parses end-to-end to a `Module` whose
+  `name`, exports, and at least one function clause shape
+  match a hand-written expected value.
+- Differential oracle (per ADR 0008) at
+  `crates/rizer-erl-ast/tests/fixtures/erl_ast_oracle.toml`,
+  generated by `cargo xtask gen-erl-ast-oracle` driving
+  `oracles/erl-ast/probe.erl` over a curated set of Erlang
+  source snippets (each compiled in-probe via
+  `compile:forms/2` with `debug_info`). The probe captures
+  each source, the form list (as ETF bytes), and a structural
+  fingerprint (form-tag list, function arities, type-form
+  shapes). Oracle test asserts: decode the ETF, parse with
+  our crate, and verify the fingerprint matches per case. The
+  curated set covers every form variant, every expression
+  category, comprehensions through OTP 28 (multi-element +
+  zip qualifiers), `maybe`, binary patterns, type and spec
+  forms.
+- Pretty-printer round-trip via the oracle: for each curated
+  source, our `print_module` output, fed into OTP's
+  `erl_parse:parse_form/1` chain, yields a form list our
+  parser equates structurally (Anno-erased) to the original.
+  The oracle probe handles the OTP-side reparse so the test
+  stays committed-output-only.
+- Layer 2 entry in `crates/xtask/src/main.rs::layer_map`
+  (depends on `rizer-symbols`, `rizer-etf`). All five gates
+  green: `cargo build --workspace`, `cargo clippy --workspace
+  --all-targets -- -D warnings`, `cargo test --workspace`,
+  `cargo fmt --check --all`, `cargo xtask check-layers`.
+- Public API has no `unsafe`, no panics on user input, no
+  `unwrap` in non-test code.
+- Scope-doc Status bumped to `v0.1 ready` and the Per-crate
+  at-a-glance row in `02-roadmap.md` updated.
+
+A fuzz target (corpus seeded from the oracle ETF blobs plus
+real Dbgi fixtures) is not in v0.1; deferral matches
+`rizer-etf` / `rizer-beam-format`.
+
+## Performance budget
+
+- Workload: typical input is a `Dbgi` `abstract_code` term for
+  one module. Module sizes range from tens of forms (a small
+  utility) to a few thousand forms (a heavy stdlib module like
+  `erlang.erl` or `lists.erl`, expanded with all `-spec`s).
+  The pre-decoded `Term` is in memory; we walk it once.
+- Budget:
+  - Parse a small module (~50 forms): under 100 microseconds.
+    Bounded by per-form allocation and atom interning (atoms
+    already interned at ETF decode time, so reuse is cheap).
+  - Parse a large stdlib-shaped module (~2000 forms with
+    type-heavy specs): under 5 milliseconds. Linear in form
+    count, with per-clause and per-type-expr allocation.
+  - Pretty-print of the parsed module: within a small factor
+    of parse cost.
+  - Allocation: one `Vec` per compound shape (clause body,
+    tuple, list, type union, ...). Atoms reuse `Arc<str>` from
+    `rizer-symbols`. No interning beyond what the ETF crate
+    already paid for.
+- Benchmarks: deferred to v0.2 -- see Open questions. Same
+  posture as `rizer-beam-format`: v0.1 prioritises correctness
+  (every form variant exercised by the curated source list,
+  every error variant by hand-built unit tests) and
+  measurement comes when a consumer surfaces a workload the
+  budget needs to be defended against. The Criterion target
+  at `crates/rizer-erl-ast/benches/parse.rs` lands then with
+  three input sizes: a small synthetic module, the
+  `test_simple.beam` Dbgi blob, and a hand-committed
+  ~200-form module fixture (compile-once, commit-the-bytes;
+  no live compilation in the bench harness).
+
+## Test strategy
+
+- **Unit tests.** Per-form parse-success: hand-constructed
+  `Term` for each absform shape, asserting the parsed `Form`
+  matches a hand-written expected value. Per-`ParseError`
+  parse-failure: hand-constructed malformed `Term`, asserting
+  the specific error variant. Per-expression-category and
+  per-type-expression unit tests in the same shape.
+- **Real fixtures.** The `Dbgi` blob from `test_simple.beam`
+  (committed under `rizer-symbols/tests/fixtures/`,
+  re-extracted at test time via `rizer-beam-format`) is the
+  primary realfixture. The cross-language Gleam fixture
+  (`cross_lang_calls_gleam.beam`) is also in scope because
+  Gleam targets Erlang source which goes through the Erlang
+  compiler -- its `Dbgi` is `erl_abstract_code`-shaped just
+  like a hand-written Erlang module. **Elixir is out of scope**
+  for this crate's realfixture surface: Elixir's `:elixir_erl`
+  Dbgi backend produces a different metadata shape that
+  `rizer-beam-format` surfaces as `DebugInfo::Elixir { metadata,
+  specs }`, not `DebugInfo::Erlang`. Anything in scope here is
+  by construction Erlang-compiler output.
+- **Round-trip property tests.** `tests/roundtrip.rs`. Per-form
+  proptest generators (literals as leaves, compound shapes
+  bounded to depth <= 3) compose into a `Module` generator.
+  Top-level invariant: `parse_forms(encode(arbitrary_module))
+  == arbitrary_module` after Anno-normalisation. Pretty-printer
+  invariant tested separately via the oracle (see below) since
+  it requires OTP-side reparse.
+- **Differential oracle (ADR 0008).** `tests/erl_ast_oracle.rs`.
+  `cargo xtask gen-erl-ast-oracle` drives
+  `oracles/erl-ast/probe.erl` over a curated source list. The
+  probe per source: (1) compiles via `compile:forms/2` with
+  `debug_info` to capture the absform list as ETF bytes; (2)
+  produces a structural fingerprint; (3) for each source,
+  reparses our pretty-printer output via `epp:parse_file/1` or
+  `erl_parse:parse_form/1` (depending on shape) and emits a
+  second fingerprint. Oracle test asserts: our decoded /
+  parsed AST matches fingerprint #1, and our pretty-printed
+  output round-trips to fingerprint #2.
+- **Curated source list.** Covers every `absform.md` section:
+  every attribute form, every expression variant, every
+  control flow shape, every type expression, every
+  comprehension qualifier, OTP-26 strict generators, OTP-27
+  `maybe` and map generators, OTP-28 multi-element list /
+  map / zip qualifiers, every binary type spec, records with
+  defaults and types, multi-clause specs with constraints.
+  ~80-120 entries; the explicit enumeration is the test
+  surface.
+- **Fuzz target.** Deferred. Same posture as `rizer-etf` and
+  `rizer-beam-format`: oracle + property tests + per-error
+  unit tests cover the wire-shape branches; fuzzing lands when
+  a regression motivates it.
+
+## Runtime stance
+
+Sans-io. Pure data + parsers. `Send + Sync + 'static` AST
+values. Std-only at the public surface plus `rizer-symbols` and
+`rizer-etf`. No async, no salsa, no logging. The pretty-printer
+allocates a `String`; consumers that want streaming output can
+add an `io::Write`-shaped target later if a workload surfaces
+(noted in Open questions).
+
+## Open questions
+
+1. **Borrowed vs owned AST.** v0.1 ships an owned AST (the
+   parser consumes the input `Term` and moves what it can;
+   compound shapes still allocate fresh `Vec`s). A borrowed
+   `Module<'a>` shape that points back into the input `Term`
+   would save those allocations for short-lived walks.
+   Deferred until a consumer's profile shows AST-clone cost as
+   significant; the parsing cost dominates short-lived walks
+   today.
+2. **`TypePredefined` exhaustive enum.** v0.1 surfaces all
+   built-in types (`any`, `none`, `pid`, ...) as `TypeCall`
+   with a known-atom name. A `TypePredefined` enum that
+   exhaustively matches the OTP built-ins would let consumers
+   `match` without atom-equality checks. Lands when a consumer
+   (likely `rizer-spec`) wants exhaustive coverage.
+3. **Streaming pretty-printer.** v0.1 allocates a `String`. An
+   `io::Write`-shaped variant lands when a consumer cares
+   (large modules, log streaming).
+4. **Position-info normalisation.** Dbgi-stored ANNOs are
+   typically integer lines, but compile options like
+   `+source_listings`, `compressed`, or richer-anno features
+   can produce `{Line, Col}` tuples or property-list shapes.
+   v0.1 decodes all three; whether consumers benefit from a
+   guarantee that the AST has been normalised to a single
+   internal shape post-parse is open.
+5. **Performance benchmark suite.** The performance-budget
+   bullets are workload-described, not measured. Deferred to
+   v0.2 alongside a Criterion target with a hand-committed
+   ~200-form module fixture as the largest input. Lands when a
+   consumer surfaces a workload the budget needs to be
+   defended against.
+6. **Fuzz target.** Same posture as `rizer-etf` and
+   `rizer-beam-format`. Lands when a parser regression
+   motivates it; the curated oracle source list and per-error
+   unit tests cover the in-scope wire shapes.
+7. **Cross-toolchain real fixtures.** v0.1 uses
+   `test_simple.beam` and the `cross_lang_calls_gleam.beam`
+   realfixture from `rizer-symbols`; the oracle's curated
+   source list is the primary surface. A real fixture from a
+   pre-OTP-23 BEAM (to confirm we reject pre-supported-range
+   absform shapes cleanly) and from a richer-anno-compile BEAM
+   lands when a fixture-regeneration cycle is justified.
+8. **Builder / synthesis API.** A `merl`-style builder for
+   constructing abstract forms programmatically lands when a
+   code-gen consumer surfaces. Out-of-scope for v0.1; this
+   entry exists so future planners can find the deferral.
+
+## Notes on design choices
+
+Three load-bearing decisions, surfaced briefly because the
+alternatives are tempting:
+
+- **One `Expr` enum spanning expression *and* pattern positions.**
+  Splitting `Expr` and `Pattern` into separate enums would let
+  the type system reject pattern-illegal expressions (and vice
+  versa) at compile time. The cost is duplicating every leaf
+  variant and every shared compound (tuple, cons, map). OTP's
+  own representation conflates them in a single grammar branch
+  (`expr_max`, `pattern`); a static analyser layer can refine
+  if it needs to. v0.1 follows OTP.
+- **Records preserved, not desugared.** Dbgi stores `record`
+  forms verbatim. Consumers that want field-index resolution
+  apply their own pass, sourcing field offsets from the record
+  declarations on the same `Module`. Forcing desugaring at
+  parse time would lose information consumers might care about
+  (which fields were referred to by name vs index, source-level
+  comments adjacent to a field).
+- **No `serde`, no `Display` for `Expr`.** The pretty-printer
+  is the documented `Display`-shaped path; we do not implement
+  `Display` for individual `Expr` variants because the
+  contextual rules (operator precedence, parentheses, line
+  continuations) only make sense at the form level.
+
+## Notes on shape
+
+The public API is designed against
+`erts/doc/guides/absform.md` as the canonical reference.
+Wire-format shapes (form-tag tuples, expression-tag tuples,
+type-expression-tag tuples, ANNO encoding) come from that doc
+and `lib/stdlib/src/erl_parse.yrl`; the typed enums and the
+`ParseError` shape are this crate's choices.
