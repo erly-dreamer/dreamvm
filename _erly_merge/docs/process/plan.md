@@ -21,24 +21,37 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Phase 2 item 12: skeleton for `rizer-cookie` at layer 2.**
+**Phase 2 item 13: rizer-cookie implementation.**
 
-Item 11 (scope doc) lands in this commit. Item 12 is the
-skeleton:
+Items 11 (scope doc) + 12 (skeleton) landed. Item 13 fills in
+the body: path resolution, permission check, content
+validation, and the unit + permission tests. ADR 0008 oracle
+follows in item 14.
 
-- Cargo manifest, layer-map entry under
-  `crates/xtask/src/main.rs::layer_map` (depends on
-  `rizer-symbols`).
-- Module skeleton: `lib.rs` re-exports, `error.rs` with
-  `CookieError` + `FileKind`, `cookie.rs` (or similar) with
-  the `Cookie` newtype and `read_default` + `read_from_path`
-  stubbed via `todo!`. No real implementation yet -- the
-  scope doc surface is declared so downstream items can be
-  staged independently.
+- Implement `read_from_path(path: &Path) -> Result<Cookie, CookieError>`:
+  open file, fetch `Metadata`, validate file type is regular,
+  validate Unix permission bits (`mode & 0o077 == 0`), read
+  body, validate against OTP's `check_cookie/check_cookie1`
+  rules, construct `Atom::from_utf8(body)`, wrap in `Cookie`.
+- Implement `read_default()`: resolve `$HOME` via
+  `std::env::var("HOME")`, append `.erlang.cookie`, delegate
+  to `read_from_path`. If `$HOME` unset, return
+  `CookieError::NotFound` (the XDG fallback is documented as
+  v0.2 in scope-doc Open question 2).
+- Unit tests: each `check_cookie` reject path against
+  hand-built body strings (empty, all-whitespace, single
+  printable char, body + newline, body + CRLF, body + space,
+  non-printable byte mid-body, length cap edge).
+- Permission tests: write a temp cookie file at known modes
+  (0o600, 0o644, 0o400, 0o400|0o010), verify acceptance per
+  the rule. Skip on Windows.
+- Real-fixture happy path: a committed cookie file under
+  `crates/rizer-cookie/tests/fixtures/` with known content
+  and 0o600 mode. Note: git can't preserve mode bits across
+  clones portably; the test sets the mode at runtime before
+  reading.
 - All five gates green.
-- The path resolution + permission check + content
-  validation + oracle land in subsequent items per the
-  scope doc DoD.
+- Item 14 (oracle) and item 15 (v0.1 closeout) follow.
 
 Item 8 closed in commits e267070, 46427d3, 39a507a, 468b322.
 Item 9 adds the round-trip encoder and the beam_lib-driven oracle.

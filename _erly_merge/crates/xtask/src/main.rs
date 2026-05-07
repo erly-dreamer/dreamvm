@@ -145,10 +145,11 @@ fn layer_map() -> HashMap<&'static str, u32> {
     let entries: &[(&str, u32)] = &[
         // Layer 1: identity foundation.
         ("rizer-symbols", 1),
-        // Layer 2: format readers (same-layer DAGs allowed per
-        // ADR 0009; rizer-beam-format consumes rizer-etf).
+        // Layer 2: format / auth readers (same-layer DAGs allowed
+        // per ADR 0009; rizer-beam-format consumes rizer-etf).
         ("rizer-etf", 2),
         ("rizer-beam-format", 2),
+        ("rizer-cookie", 2),
     ];
     entries.iter().copied().collect()
 }

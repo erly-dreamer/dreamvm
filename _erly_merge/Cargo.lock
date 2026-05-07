@@ -964,6 +964,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "rizer-cookie"
+version = "0.0.0"
+dependencies = [
+ "rizer-symbols",
+]
+
+[[package]]
 name = "rizer-etf"
 version = "0.0.0"
 dependencies = [
