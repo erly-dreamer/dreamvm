@@ -1,6 +1,6 @@
 # rizer-erl-ast
 
-Status: not started
+Status: in progress
 Layer: 2 (see xtask layer map; depends on `rizer-symbols`, `rizer-etf`)
 
 ## What this crate is

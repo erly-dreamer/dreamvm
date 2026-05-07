@@ -1,0 +1,583 @@
+// Per-form and per-Anno unit tests for the rizer-erl-ast parser.
+//
+// Each test constructs a hand-assembled `Term` matching an absform wire shape
+// and asserts the expected `Form` or `ParseError`.  No I/O; no compiled BEAM
+// bytes.  Real-fixture and oracle tests land in a later slice.
+//
+// Term-construction helpers at the bottom of the file mirror the shapes
+// described in absform.md.
+
+use rizer_erl_ast::{
+    Anno, AnnoError, EndLocation, ParseError, ParseMarker, parse_form, parse_forms,
+};
+use rizer_erl_ast::{Form, FunRef};
+use rizer_etf::Term;
+use rizer_symbols::Atom;
+
+// ---------------------------------------------------------------------------
+// Construction helpers
+// ---------------------------------------------------------------------------
+
+fn atom_val(s: &str) -> Atom {
+    s.parse().expect("atom")
+}
+
+fn term_atom(s: &str) -> Term {
+    Term::Atom(atom_val(s))
+}
+
+fn small_int(n: u8) -> Term {
+    Term::SmallInteger(n)
+}
+
+fn int_i32(n: i32) -> Term {
+    Term::Integer(n)
+}
+
+fn tuple(elems: Vec<Term>) -> Term {
+    Term::Tuple(elems)
+}
+
+fn list(elems: Vec<Term>) -> Term {
+    Term::List {
+        elements: elems,
+        tail: Box::new(Term::Nil),
+    }
+}
+
+fn nil() -> Term {
+    Term::Nil
+}
+
+/// Build `{attribute, Anno, AttrName, Value}`.
+fn attribute(anno: Term, attr: &str, value: Term) -> Term {
+    tuple(vec![term_atom("attribute"), anno, term_atom(attr), value])
+}
+
+/// Build `{Name, Arity}` for fun-ref lists.
+fn fun_ref_term(name: &str, arity: u8) -> Term {
+    tuple(vec![term_atom(name), small_int(arity)])
+}
+
+// ---------------------------------------------------------------------------
+// Anno shape tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn anno_bare_integer() {
+    let form = parse_form(tuple(vec![term_atom("eof"), small_int(42)])).unwrap();
+    assert_eq!(
+        form,
+        Form::Eof {
+            anno: Anno::new(42)
+        }
+    );
+}
+
+#[test]
+fn anno_line_column_tuple() {
+    // {attribute, {1, 5}, module, foo}
+    let anno_term = tuple(vec![small_int(1), small_int(5)]);
+    let form = parse_form(attribute(anno_term, "module", term_atom("foo"))).unwrap();
+    let expected_anno = Anno::new(1).with_column(5);
+    assert_eq!(
+        form,
+        Form::Module {
+            name: atom_val("foo"),
+            anno: expected_anno
+        }
+    );
+}
+
+#[test]
+fn anno_proplist_location_bare_line() {
+    // [{location, 7}]
+    let anno_term = list(vec![tuple(vec![term_atom("location"), small_int(7)])]);
+    let form = parse_form(attribute(anno_term, "module", term_atom("m"))).unwrap();
+    assert_eq!(
+        form,
+        Form::Module {
+            name: atom_val("m"),
+            anno: Anno::new(7)
+        }
+    );
+}
+
+#[test]
+fn anno_proplist_location_line_col() {
+    // [{location, {3, 10}}]
+    let loc = tuple(vec![small_int(3), small_int(10)]);
+    let anno_term = list(vec![tuple(vec![term_atom("location"), loc])]);
+    let form = parse_form(attribute(anno_term, "module", term_atom("m"))).unwrap();
+    assert_eq!(
+        form,
+        Form::Module {
+            name: atom_val("m"),
+            anno: Anno::new(3).with_column(10),
+        }
+    );
+}
+
+#[test]
+fn anno_proplist_generated_and_record() {
+    // [{location, 1}, {generated, true}, {record, true}]
+    let anno_term = list(vec![
+        tuple(vec![term_atom("location"), small_int(1)]),
+        tuple(vec![term_atom("generated"), term_atom("true")]),
+        tuple(vec![term_atom("record"), term_atom("true")]),
+    ]);
+    let form = parse_form(attribute(anno_term, "module", term_atom("m"))).unwrap();
+    let expected = Anno::new(1).with_generated(true).with_record(true);
+    assert_eq!(
+        form,
+        Form::Module {
+            name: atom_val("m"),
+            anno: expected
+        }
+    );
+}
+
+#[test]
+fn anno_proplist_file_and_text() {
+    // [{location, 1}, {file, "foo.erl"}, {text, "foo"}]
+    // file is a character list: [102, 111, 111, 46, 101, 114, 108]
+    let file_chars: Vec<Term> = "foo.erl".bytes().map(small_int).collect();
+    let text_chars: Vec<Term> = "foo".bytes().map(small_int).collect();
+    let anno_term = list(vec![
+        tuple(vec![term_atom("location"), small_int(1)]),
+        tuple(vec![term_atom("file"), list(file_chars)]),
+        tuple(vec![term_atom("text"), list(text_chars)]),
+    ]);
+    let form = parse_form(attribute(anno_term, "module", term_atom("m"))).unwrap();
+    let expected = Anno::new(1)
+        .with_file("foo.erl".to_owned())
+        .with_text("foo".to_owned());
+    assert_eq!(
+        form,
+        Form::Module {
+            name: atom_val("m"),
+            anno: expected
+        }
+    );
+}
+
+#[test]
+fn anno_proplist_end_location_bare_line() {
+    let anno_term = list(vec![
+        tuple(vec![term_atom("location"), small_int(1)]),
+        tuple(vec![term_atom("end_location"), small_int(5)]),
+    ]);
+    let form = parse_form(attribute(anno_term, "module", term_atom("m"))).unwrap();
+    let expected = Anno::new(1).with_end_location(EndLocation {
+        line: 5,
+        column: None,
+    });
+    assert_eq!(
+        form,
+        Form::Module {
+            name: atom_val("m"),
+            anno: expected
+        }
+    );
+}
+
+#[test]
+fn anno_proplist_end_location_line_col() {
+    let end_loc = tuple(vec![small_int(5), small_int(3)]);
+    let anno_term = list(vec![
+        tuple(vec![term_atom("location"), small_int(1)]),
+        tuple(vec![term_atom("end_location"), end_loc]),
+    ]);
+    let form = parse_form(attribute(anno_term, "module", term_atom("m"))).unwrap();
+    let expected = Anno::new(1).with_end_location(EndLocation {
+        line: 5,
+        column: Some(3),
+    });
+    assert_eq!(
+        form,
+        Form::Module {
+            name: atom_val("m"),
+            anno: expected
+        }
+    );
+}
+
+#[test]
+fn anno_negative_line_error() {
+    let form_term = tuple(vec![term_atom("eof"), int_i32(-1)]);
+    match parse_form(form_term) {
+        Err(ParseError::BadAnnotation {
+            source: AnnoError::NegativeLine { value: -1 },
+        }) => {}
+        other => panic!("expected BadAnnotation(NegativeLine), got {other:?}"),
+    }
+}
+
+#[test]
+fn anno_proplist_unknown_key_ignored() {
+    // Unknown keys must be silently dropped.
+    let anno_term = list(vec![
+        tuple(vec![term_atom("location"), small_int(2)]),
+        tuple(vec![
+            term_atom("totally_unknown_key"),
+            term_atom("whatever"),
+        ]),
+    ]);
+    let form = parse_form(attribute(anno_term, "module", term_atom("m"))).unwrap();
+    assert_eq!(
+        form,
+        Form::Module {
+            name: atom_val("m"),
+            anno: Anno::new(2)
+        }
+    );
+}
+
+// ---------------------------------------------------------------------------
+// module attribute
+// ---------------------------------------------------------------------------
+
+#[test]
+fn module_attribute_form() {
+    // {attribute, 1, module, foo}
+    let term = attribute(small_int(1), "module", term_atom("foo"));
+    let form = parse_form(term).unwrap();
+    assert_eq!(
+        form,
+        Form::Module {
+            name: atom_val("foo"),
+            anno: Anno::new(1),
+        }
+    );
+}
+
+// ---------------------------------------------------------------------------
+// parse_forms -- Module-level invariants
+// ---------------------------------------------------------------------------
+
+#[test]
+fn module_attribute_missing() {
+    // A form list with no -module attribute.
+    let forms = list(vec![tuple(vec![term_atom("eof"), small_int(1)])]);
+    match parse_forms(forms) {
+        Err(ParseError::ModuleAttributeMissing) => {}
+        other => panic!("expected ModuleAttributeMissing, got {other:?}"),
+    }
+}
+
+#[test]
+fn duplicate_module_attribute() {
+    let mod_form = attribute(small_int(1), "module", term_atom("a"));
+    let mod_form2 = attribute(small_int(2), "module", term_atom("b"));
+    let forms = list(vec![mod_form, mod_form2]);
+    match parse_forms(forms) {
+        Err(ParseError::DuplicateModuleAttribute) => {}
+        other => panic!("expected DuplicateModuleAttribute, got {other:?}"),
+    }
+}
+
+#[test]
+fn empty_form_list_missing_module() {
+    match parse_forms(nil()) {
+        Err(ParseError::ModuleAttributeMissing) => {}
+        other => panic!("expected ModuleAttributeMissing, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// export attribute
+// ---------------------------------------------------------------------------
+
+#[test]
+fn export_form() {
+    // {attribute, 1, export, [{f, 0}, {g, 1}]}
+    let value = list(vec![fun_ref_term("f", 0), fun_ref_term("g", 1)]);
+    let term = attribute(small_int(1), "export", value);
+    let form = parse_form(term).unwrap();
+    assert_eq!(
+        form,
+        Form::Export {
+            entries: vec![
+                FunRef {
+                    name: atom_val("f"),
+                    arity: 0
+                },
+                FunRef {
+                    name: atom_val("g"),
+                    arity: 1
+                },
+            ],
+            anno: Anno::new(1),
+        }
+    );
+}
+
+#[test]
+fn export_empty_list() {
+    let term = attribute(small_int(1), "export", nil());
+    let form = parse_form(term).unwrap();
+    assert_eq!(
+        form,
+        Form::Export {
+            entries: vec![],
+            anno: Anno::new(1),
+        }
+    );
+}
+
+// ---------------------------------------------------------------------------
+// import attribute
+// ---------------------------------------------------------------------------
+
+#[test]
+fn import_form() {
+    // {attribute, 1, import, {lists, [{map, 2}]}}
+    let value = tuple(vec![term_atom("lists"), list(vec![fun_ref_term("map", 2)])]);
+    let term = attribute(small_int(1), "import", value);
+    let form = parse_form(term).unwrap();
+    assert_eq!(
+        form,
+        Form::Import {
+            module: atom_val("lists"),
+            entries: vec![FunRef {
+                name: atom_val("map"),
+                arity: 2
+            }],
+            anno: Anno::new(1),
+        }
+    );
+}
+
+// ---------------------------------------------------------------------------
+// file attribute
+// ---------------------------------------------------------------------------
+
+#[test]
+fn file_form() {
+    // {attribute, 1, file, {"foo.erl", 1}}
+    let path_chars: Vec<Term> = "foo.erl".bytes().map(small_int).collect();
+    let value = tuple(vec![list(path_chars), small_int(1)]);
+    let term = attribute(small_int(1), "file", value);
+    let form = parse_form(term).unwrap();
+    assert_eq!(
+        form,
+        Form::File {
+            path: "foo.erl".to_owned(),
+            line: 1,
+            anno: Anno::new(1),
+        }
+    );
+}
+
+// ---------------------------------------------------------------------------
+// behaviour / behavior attribute
+// ---------------------------------------------------------------------------
+
+#[test]
+fn behaviour_form_british_spelling() {
+    // {attribute, 1, behaviour, gen_server}
+    let term = attribute(small_int(1), "behaviour", term_atom("gen_server"));
+    let form = parse_form(term).unwrap();
+    assert_eq!(
+        form,
+        Form::Behaviour {
+            name: atom_val("gen_server"),
+            attribute_atom: atom_val("behaviour"),
+            anno: Anno::new(1),
+        }
+    );
+}
+
+#[test]
+fn behavior_form_american_spelling() {
+    // {attribute, 1, behavior, gen_server}
+    let term = attribute(small_int(1), "behavior", term_atom("gen_server"));
+    let form = parse_form(term).unwrap();
+    assert_eq!(
+        form,
+        Form::Behaviour {
+            name: atom_val("gen_server"),
+            attribute_atom: atom_val("behavior"),
+            anno: Anno::new(1),
+        }
+    );
+}
+
+// ---------------------------------------------------------------------------
+// compile attribute
+// ---------------------------------------------------------------------------
+
+#[test]
+fn compile_form() {
+    // {attribute, 1, compile, [debug_info]}
+    let opts = list(vec![term_atom("debug_info")]);
+    let term = attribute(small_int(1), "compile", opts.clone());
+    let form = parse_form(term).unwrap();
+    assert_eq!(
+        form,
+        Form::Compile {
+            options: opts,
+            anno: Anno::new(1),
+        }
+    );
+}
+
+// ---------------------------------------------------------------------------
+// wild attribute
+// ---------------------------------------------------------------------------
+
+#[test]
+fn wild_attribute_form() {
+    // {attribute, 1, vsn, "1.0.0"} -- unknown attribute, value passed through.
+    let value = term_atom("my_custom_value");
+    let term = attribute(small_int(1), "vsn", value.clone());
+    let form = parse_form(term).unwrap();
+    assert_eq!(
+        form,
+        Form::WildAttribute {
+            name: atom_val("vsn"),
+            value,
+            anno: Anno::new(1),
+        }
+    );
+}
+
+// ---------------------------------------------------------------------------
+// eof form
+// ---------------------------------------------------------------------------
+
+#[test]
+fn eof_form() {
+    // {eof, 1}
+    let term = tuple(vec![term_atom("eof"), small_int(1)]);
+    let form = parse_form(term).unwrap();
+    assert_eq!(form, Form::Eof { anno: Anno::new(1) });
+}
+
+// ---------------------------------------------------------------------------
+// {error, _} and {warning, _} parse markers
+// ---------------------------------------------------------------------------
+
+#[test]
+fn parse_marker_error_form() {
+    // {error, {1, erl_parse, ["syntax error", ...]}}
+    let inner = tuple(vec![small_int(1), term_atom("erl_parse"), nil()]);
+    let term = tuple(vec![term_atom("error"), inner]);
+    match parse_form(term) {
+        Err(ParseError::ParseMarkerInDbgi {
+            kind: ParseMarker::Error,
+        }) => {}
+        other => panic!("expected ParseMarkerInDbgi(Error), got {other:?}"),
+    }
+}
+
+#[test]
+fn parse_marker_warning_form() {
+    // {warning, {1, erl_lint, ["undeclared var", ...]}}
+    let inner = tuple(vec![small_int(1), term_atom("erl_lint"), nil()]);
+    let term = tuple(vec![term_atom("warning"), inner]);
+    match parse_form(term) {
+        Err(ParseError::ParseMarkerInDbgi {
+            kind: ParseMarker::Warning,
+        }) => {}
+        other => panic!("expected ParseMarkerInDbgi(Warning), got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// parse_forms integration: well-formed module
+// ---------------------------------------------------------------------------
+
+#[test]
+fn parse_forms_simple_module() {
+    // [-module(foo), -export([]), {eof, 1}]
+    let mod_form = attribute(small_int(1), "module", term_atom("foo"));
+    let exp_form = attribute(small_int(2), "export", nil());
+    let eof_form = tuple(vec![term_atom("eof"), small_int(3)]);
+    let forms = list(vec![mod_form, exp_form, eof_form]);
+
+    let module = parse_forms(forms).unwrap();
+    assert_eq!(module.name, atom_val("foo"));
+    assert_eq!(module.forms.len(), 3);
+    assert!(matches!(module.forms[0], Form::Module { .. }));
+    assert!(matches!(module.forms[1], Form::Export { .. }));
+    assert!(matches!(module.forms[2], Form::Eof { .. }));
+}
+
+// ---------------------------------------------------------------------------
+// Negative paths added to close the review's coverage gaps
+// ---------------------------------------------------------------------------
+
+#[test]
+fn attribute_wrong_arity() {
+    // Three-element {attribute, 1, module} -- missing Value.
+    let bad = tuple(vec![
+        term_atom("attribute"),
+        small_int(1),
+        term_atom("module"),
+    ]);
+    match parse_form(bad) {
+        Err(ParseError::WrongArity {
+            expected: 4,
+            got: 3,
+            form: "attribute",
+        }) => {}
+        other => panic!("expected WrongArity for attribute, got {other:?}"),
+    }
+}
+
+#[test]
+fn attribute_non_atom_name() {
+    // {attribute, 1, 42, foo} -- AttrName slot holds an integer.
+    let bad = tuple(vec![
+        term_atom("attribute"),
+        small_int(1),
+        small_int(42),
+        term_atom("foo"),
+    ]);
+    match parse_form(bad) {
+        Err(ParseError::ExpectedAtom { .. }) => {}
+        other => panic!("expected ExpectedAtom for attribute name, got {other:?}"),
+    }
+}
+
+#[test]
+fn import_non_tuple_value_reports_expected_tuple() {
+    // {attribute, 1, import, foo} -- value should be a 2-tuple, not an atom.
+    let bad = attribute(small_int(1), "import", term_atom("foo"));
+    match parse_form(bad) {
+        Err(ParseError::ExpectedTuple { .. }) => {}
+        other => panic!("expected ExpectedTuple for import value, got {other:?}"),
+    }
+}
+
+#[test]
+fn fun_ref_arity_overflow_via_bigint() {
+    // {attribute, 1, export, [{huge, BigInt(2^40)}]} -- BigInt arity that
+    // exceeds u32 surfaces as BadIntegerWidth, not ExpectedInteger.
+    use rizer_etf::{BigInt, Sign};
+    let big = Term::BigInt(BigInt {
+        sign: Sign::Positive,
+        // Little-endian base-256: 2^40 = 0x01_00_00_00_00_00 (6 bytes).
+        digits: vec![0, 0, 0, 0, 0, 1],
+    });
+    let entry = tuple(vec![term_atom("huge"), big]);
+    let bad = attribute(small_int(1), "export", list(vec![entry]));
+    match parse_form(bad) {
+        Err(ParseError::BadIntegerWidth {
+            context: "arity", ..
+        }) => {}
+        other => panic!("expected BadIntegerWidth for arity overflow, got {other:?}"),
+    }
+}
+
+#[test]
+fn unimplemented_form_returns_typed_marker() {
+    // -record(point, ...) is in scope but not yet decoded; surface as
+    // Unimplemented { form: "record" }, distinct from UnknownFormTag.
+    let bad = attribute(small_int(1), "record", term_atom("ignored"));
+    match parse_form(bad) {
+        Err(ParseError::Unimplemented { form: "record" }) => {}
+        other => panic!("expected Unimplemented for record, got {other:?}"),
+    }
+}

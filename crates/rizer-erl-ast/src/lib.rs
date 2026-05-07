@@ -25,6 +25,7 @@
 #![warn(missing_docs)]
 
 mod anno;
+mod decode_helpers;
 mod error;
 mod expr;
 mod form;
