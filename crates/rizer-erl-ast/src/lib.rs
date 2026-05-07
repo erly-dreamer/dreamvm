@@ -30,6 +30,7 @@ mod error;
 mod expr;
 mod form;
 mod parse;
+mod parse_expr;
 mod print;
 mod type_expr;
 
@@ -45,3 +46,7 @@ pub use form::{
 pub use parse::{parse_form, parse_forms};
 pub use print::{print_form, print_module};
 pub use type_expr::{FunctionTypeShape, ListKind, TypeConstraint, TypeExpr};
+
+// Re-exports for integration tests.  Not part of the stable API.
+#[doc(hidden)]
+pub use parse_expr::{parse_clause, parse_expr};
