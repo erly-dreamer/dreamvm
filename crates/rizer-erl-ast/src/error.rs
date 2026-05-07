@@ -97,15 +97,6 @@ pub enum ParseError {
         /// Which marker was seen.
         kind: ParseMarker,
     },
-    /// A form, expression, or type-expression shape that this version
-    /// of the parser does not yet decode. Distinct from
-    /// `UnknownFormTag` -- the tag is recognised but the body has not
-    /// been wired up. Drops out of the surface as later slices land.
-    Unimplemented {
-        /// Form / expression / type tag whose decoder is not yet
-        /// implemented (e.g. `function`, `record`, `type`, `spec`).
-        form: &'static str,
-    },
 }
 
 /// Which absform parse marker (error or warning) was encountered.
@@ -235,9 +226,6 @@ impl fmt::Display for ParseError {
                 ParseMarker::Error => f.write_str("parse {error, _} marker in Dbgi form list"),
                 ParseMarker::Warning => f.write_str("parse {warning, _} marker in Dbgi form list"),
             },
-            ParseError::Unimplemented { form } => {
-                write!(f, "decoder for `{form}` is not yet implemented")
-            }
         }
     }
 }

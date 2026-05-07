@@ -360,6 +360,55 @@ pub enum Expr {
     },
 }
 
+impl Expr {
+    /// Return the source-position annotation of this expression.
+    ///
+    /// Every [`Expr`] variant carries an [`Anno`]; this accessor lets
+    /// callers reach for it without pattern-matching exhaustively.
+    /// Wrappers that don't have a position of their own (e.g. the
+    /// filter qualifier in a comprehension) borrow this anno so the
+    /// AST never carries a fabricated `Anno::new(0)` value.
+    pub fn anno(&self) -> &Anno {
+        match self {
+            Expr::Atom { anno, .. }
+            | Expr::Integer { anno, .. }
+            | Expr::BigInteger { anno, .. }
+            | Expr::Float { anno, .. }
+            | Expr::Char { anno, .. }
+            | Expr::String { anno, .. }
+            | Expr::Var { anno, .. }
+            | Expr::Match { anno, .. }
+            | Expr::Nil { anno }
+            | Expr::Tuple { anno, .. }
+            | Expr::Cons { anno, .. }
+            | Expr::Map { anno, .. }
+            | Expr::MapUpdate { anno, .. }
+            | Expr::Bin { anno, .. }
+            | Expr::Record { anno, .. }
+            | Expr::RecordFieldAccess { anno, .. }
+            | Expr::RecordIndex { anno, .. }
+            | Expr::BinOp { anno, .. }
+            | Expr::UnaryOp { anno, .. }
+            | Expr::Call { anno, .. }
+            | Expr::Remote { anno, .. }
+            | Expr::LocalFun { anno, .. }
+            | Expr::LambdaFun { anno, .. }
+            | Expr::NamedFun { anno, .. }
+            | Expr::Case { anno, .. }
+            | Expr::If { anno, .. }
+            | Expr::Receive { anno, .. }
+            | Expr::Try { anno, .. }
+            | Expr::Catch { anno, .. }
+            | Expr::Block { anno, .. }
+            | Expr::Maybe { anno, .. }
+            | Expr::MaybeMatch { anno, .. }
+            | Expr::Lc { anno, .. }
+            | Expr::Bc { anno, .. }
+            | Expr::Mc { anno, .. } => anno,
+        }
+    }
+}
+
 /// A single map entry, used in [`Expr::Map`], [`Expr::MapUpdate`],
 /// and [`Expr::Mc`].
 #[derive(Debug, Clone, PartialEq)]

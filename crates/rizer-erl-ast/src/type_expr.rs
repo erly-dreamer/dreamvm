@@ -133,9 +133,6 @@ pub enum ListKind {
     Proper,
     /// `[T, ...]` -- proper list, non-empty.
     Nonempty,
-    /// `maybe_improper_list(T, U)` -- list whose tail may be other
-    /// than `[]`.
-    MaybeImproper,
 }
 
 /// The body of a function type. Either fully specified (`fun((Args)

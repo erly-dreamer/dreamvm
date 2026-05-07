@@ -1225,15 +1225,6 @@ impl Printer {
                     self.print_type_expr(element);
                     self.push(", ...]");
                 }
-                ListKind::MaybeImproper => {
-                    // maybe_improper_list(T, U) -- element is T, but for MaybeImproper
-                    // the element carries only T; U is embedded in a special shape.
-                    // In our AST, MaybeImproper uses element for the full type call
-                    // representation. We emit via the type-call form.
-                    self.push("maybe_improper_list(");
-                    self.print_type_expr(element);
-                    self.push(", term())");
-                }
             },
             TypeExpr::Call {
                 module, name, args, ..

@@ -9,7 +9,6 @@
 //   - BadAtomInForm (Display + Error::source coverage; triggering via parsing
 //     requires a term whose tag atom string exceeds 255 chars, which the Atom
 //     type rejects at construction -- so we verify the Display impl directly)
-//   - Unimplemented (same: no reachable parser path post-v0.1; verify Display)
 //
 // Variants already directly tested elsewhere are *not* duplicated:
 //   ExpectedTuple       -- parse_forms_unit / parse_complex_forms_unit
@@ -257,29 +256,6 @@ fn bad_atom_in_form_display_and_source() {
     assert!(
         e.source().is_some(),
         "BadAtomInForm must expose its source via Error::source()"
-    );
-}
-
-// ---------------------------------------------------------------------------
-// Unimplemented -- Display only.
-//
-// No reachable parser path produces this variant post-v0.1 (all four
-// formerly-unimplemented forms are now wired up).  The variant is kept
-// so callers can distinguish "tag recognised, decoder missing" from
-// "tag unrecognised".  We verify the Display impl is coherent.
-// ---------------------------------------------------------------------------
-
-#[test]
-fn unimplemented_display() {
-    let e = ParseError::Unimplemented { form: "frobnicate" };
-    let msg = e.to_string();
-    assert!(
-        msg.contains("frobnicate"),
-        "Display should include the form name: {msg}"
-    );
-    assert!(
-        msg.contains("not yet implemented") || msg.contains("unimplemented"),
-        "Display should mention 'not yet implemented': {msg}"
     );
 }
 

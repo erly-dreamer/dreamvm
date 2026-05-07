@@ -3,10 +3,16 @@
 //! `parse_expr` converts a single `Term` from the absform wire
 //! representation into an [`Expr`]. `parse_clause` handles the
 //! `{clause, ANNO, Patterns, Guards, Body}` shape used by functions,
-//! lambdas, case/if/receive/try/maybe blocks.
+//! lambdas, case / if / receive / try / maybe blocks.
 //!
-//! Both are `pub(crate)`; they are wired into the form parser
-//! (item 18b) rather than re-exported from `lib.rs`.
+//! Both are wired into the form parser (`parse.rs`) so the public
+//! `parse_forms` / `parse_form` entry points handle every form that
+//! contains expressions or clauses. The `pub` + `#[doc(hidden)]`
+//! re-export from `lib.rs` exists so the integration test files
+//! `tests/parse_expr_unit.rs` and `tests/parse_type_unit.rs` can
+//! reach these directly without wrapping every test case in a
+//! `{function, ...}` enclosing form. See the open-questions list
+//! in `docs/crates/rizer-erl-ast.md` for the downgrade trigger.
 
 use rizer_etf::Term;
 use rizer_symbols::Atom;
@@ -1016,14 +1022,16 @@ fn parse_qualifier(term: Term) -> Result<Qualifier, ParseError> {
     let tag = match tuple_tag(&term) {
         Some(t) => t.as_str().to_owned(),
         None => {
-            // Not a tagged tuple -> treat as filter expression.
-            let expr = Box::new(parse_expr(term)?);
-            // We need an anno for Filter; derive from the expr's anno.
-            // Since Filter wraps a bare Expr, use a zero anno as fallback.
-            // The expr carries its own anno; the Filter anno is typically
-            // unused by consumers but we need something.
-            let anno = Anno::new(0);
-            return Ok(Qualifier::Filter { expr, anno });
+            // Not a tagged tuple -> treat as filter expression. The
+            // `Filter` wrapper has no anno of its own in absform; we
+            // borrow the inner expression's anno so the Qualifier
+            // carries a real source position.
+            let expr = parse_expr(term)?;
+            let anno = expr.anno().clone();
+            return Ok(Qualifier::Filter {
+                expr: Box::new(expr),
+                anno,
+            });
         }
     };
 
@@ -1115,10 +1123,15 @@ fn parse_qualifier(term: Term) -> Result<Qualifier, ParseError> {
             Ok(Qualifier::Zip { qualifiers, anno })
         }
         _ => {
-            // Any other tagged tuple is a filter expression.
-            let anno = Anno::new(0);
-            let expr = Box::new(parse_expr(term)?);
-            Ok(Qualifier::Filter { expr, anno })
+            // Any other tagged tuple is a filter expression. Borrow
+            // the inner expression's anno (the `Filter` wrapper has
+            // none of its own in absform).
+            let expr = parse_expr(term)?;
+            let anno = expr.anno().clone();
+            Ok(Qualifier::Filter {
+                expr: Box::new(expr),
+                anno,
+            })
         }
     }
 }

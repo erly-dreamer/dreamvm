@@ -85,12 +85,19 @@ mod common {
         ])
     }
 
-    /// {remote_type, ANNO, [{atom,_,M}, {atom,_,N}, [Args...]]}
+    /// `{remote_type, ANNO, [{atom,_,M}, {atom,_,N}, [Args...]]}`.
+    ///
+    /// IMPORTANT: M and N are wrapped `{atom, _, _}` expression nodes
+    /// on the wire, NOT bare atoms. If you're tempted to bare-atom-ify
+    /// them in this helper, the parser is wrong, not the helper -- it
+    /// must accept the OTP wire shape, full stop.
     pub fn remote_type(line: u8, module: &str, name: &str, args: Vec<Term>) -> Term {
+        let module_node = tuple(vec![term_atom("atom"), small_int(line), term_atom(module)]);
+        let name_node = tuple(vec![term_atom("atom"), small_int(line), term_atom(name)]);
         tuple(vec![
             term_atom("remote_type"),
             small_int(line),
-            list(vec![term_atom(module), term_atom(name), list(args)]),
+            list(vec![module_node, name_node, list(args)]),
         ])
     }
 
@@ -670,19 +677,25 @@ fn type_list_nonempty() {
 
 #[test]
 fn type_list_maybe_improper() {
-    // maybe_improper_list(integer(), atom())
+    // maybe_improper_list(integer(), atom()) -- a two-parameter type that
+    // we surface as TypeExpr::Call so both args are preserved (the earlier
+    // ListKind::MaybeImproper shape silently dropped the tail type).
     let element = type_call(1, "integer", vec![]);
     let tail = type_call(1, "atom", vec![]);
     let term = type_call(1, "maybe_improper_list", vec![element, tail]);
     let got = parse_type_expr(term).unwrap();
     match got {
-        TypeExpr::List {
-            list_kind, anno, ..
+        TypeExpr::Call {
+            module: None,
+            name,
+            args,
+            anno,
         } => {
-            assert_eq!(list_kind, ListKind::MaybeImproper);
+            assert_eq!(name.as_str(), "maybe_improper_list");
+            assert_eq!(args.len(), 2);
             assert_eq!(anno, Anno::new(1));
         }
-        other => panic!("expected List(MaybeImproper), got {other:?}"),
+        other => panic!("expected TypeExpr::Call for maybe_improper_list, got {other:?}"),
     }
 }
 

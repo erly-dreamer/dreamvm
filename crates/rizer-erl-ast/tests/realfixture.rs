@@ -11,7 +11,7 @@
 // real compiler output.
 
 use rizer_beam_format::{DebugInfo, ParsedBeam};
-use rizer_erl_ast::{Form, parse_forms, print_module};
+use rizer_erl_ast::{BinOpKind, Expr, Form, parse_forms, print_module};
 
 // Path is relative to this file (crates/rizer-erl-ast/tests/).
 // The fixture lives two levels up, then into rizer-symbols/tests/fixtures/.
@@ -60,17 +60,70 @@ fn test_simple_beam_parses_to_module() {
         "parsed module must contain a Form::Module entry"
     );
 
-    // At least one Form::Function must be present. OTP always emits
-    // at least the auto-generated module_info/0 and module_info/1 stubs.
-    let function_count = module
+    // The committed test_simple.erl source defines exactly two
+    // user-visible functions: hello/0 (returns the atom `world`) and
+    // add/2 (returns A + B). OTP also auto-generates module_info/0
+    // and module_info/1 stubs in every compiled BEAM, so the total
+    // function-form count is 4.
+    let functions: Vec<(&rizer_symbols::Atom, u32, usize)> = module
         .forms
         .iter()
-        .filter(|f| matches!(f, Form::Function { .. }))
-        .count();
+        .filter_map(|f| match f {
+            Form::Function {
+                name,
+                arity,
+                clauses,
+                ..
+            } => Some((name, *arity, clauses.len())),
+            _ => None,
+        })
+        .collect();
     assert!(
-        function_count >= 1,
-        "expected at least one Form::Function (OTP emits module_info stubs), got 0"
+        functions
+            .iter()
+            .any(|(n, a, _)| n.as_str() == "hello" && *a == 0),
+        "expected `hello/0` in parsed forms, got: {functions:?}"
     );
+    let add = functions
+        .iter()
+        .find(|(n, a, _)| n.as_str() == "add" && *a == 2)
+        .copied()
+        .expect("expected `add/2` in parsed forms");
+    assert_eq!(
+        add.2, 1,
+        "add/2 should have exactly one clause in test_simple.erl"
+    );
+
+    // Reach into add/2's first clause: head should bind two variables,
+    // there are no guards, and the body is a single `A + B` BinOp::Add.
+    let add_clause = match module.forms.iter().find_map(|f| match f {
+        Form::Function { name, clauses, .. } if name.as_str() == "add" => Some(clauses),
+        _ => None,
+    }) {
+        Some(cs) => &cs[0],
+        None => panic!("add/2 not found"),
+    };
+    assert_eq!(add_clause.patterns.len(), 2, "add/2 head: A, B");
+    assert!(
+        matches!(&add_clause.patterns[0], Expr::Var { .. }),
+        "add/2 first parameter should be a Var, got {:?}",
+        add_clause.patterns[0]
+    );
+    assert!(
+        add_clause.guards.is_empty(),
+        "add/2 has no when-guards in the source"
+    );
+    assert_eq!(add_clause.body.len(), 1, "add/2 body is a single expr");
+    let plus = match &add_clause.body[0] {
+        Expr::BinOp {
+            op: BinOpKind::Add,
+            left,
+            right,
+            ..
+        } => (left.as_ref(), right.as_ref()),
+        other => panic!("expected `A + B` BinOp::Add, got {other:?}"),
+    };
+    assert!(matches!(plus.0, Expr::Var { .. }) && matches!(plus.1, Expr::Var { .. }));
 
     // --- 6. Printer round-trip check. ---
     let printed = print_module(&module);
@@ -82,4 +135,8 @@ fn test_simple_beam_parses_to_module() {
         printed.contains("-module(test_simple)."),
         "printed output should contain '-module(test_simple).', got:\n{printed}"
     );
+    // The printer should also emit signatures and bodies for both
+    // user-visible functions.
+    assert!(printed.contains("hello"), "printed output missing `hello`");
+    assert!(printed.contains("add"), "printed output missing `add`");
 }

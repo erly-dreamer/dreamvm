@@ -926,3 +926,39 @@ source = '''
 -spec spec_remote:f() -> ok.
 f() -> ok.
 '''
+
+# ---------------------------------------------------------------------------
+# Remote types ({remote_type, ANNO, [{atom,_,M}, {atom,_,N}, [Args...]]}).
+#
+# These cover the wire shape that bit us at oracle time -- the unit-test
+# helper for `remote_type` was building bare-atom M/N nodes which the
+# parser also accepted, masking a bug. Real OTP wraps both as `{atom,_,_}`
+# expression nodes.
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "type: remote type call in -spec"
+source = '''
+-module(remote_type_spec).
+-export([f/1]).
+-spec f(L) -> lists:list(integer()) when L :: lists:list(integer()).
+f(L) -> L.
+'''
+
+[[input]]
+description = "type: remote type as alias body"
+source = '''
+-module(remote_type_alias).
+-export([t/0]).
+-type t() :: gb_trees:tree(atom(), integer()).
+t() -> gb_trees:empty().
+'''
+
+[[input]]
+description = "type: remote type nested inside union"
+source = '''
+-module(remote_type_union).
+-export([t/0]).
+-type t() :: lists:list(integer()) | none.
+t() -> [].
+'''

@@ -200,96 +200,66 @@ fn parse_type_char(term: Term) -> Result<TypeExpr, ParseError> {
     Ok(TypeExpr::Integer { value, anno })
 }
 
-/// Handle `{op, ANNO, '-', {integer, ANNO2, N}}` -- negated integer literal
-/// in a type position, e.g. `-1` in a range. Also handles binary op forms
-/// like `{op, ANNO, '+', T1, T2}` which appear in compile-time integer
-/// expressions within type ranges.
+/// Handle `{op, ANNO, '-', {integer, ANNO2, N}}` -- a negated integer
+/// literal in a type position (the only `op` shape v0.1 folds into a
+/// `TypeExpr`). Compile-time integer expressions richer than unary
+/// negation (e.g. `1 bsl 7` as a range bound) are out of scope for v0.1
+/// -- see the scope doc's "Out of scope" list. They surface as
+/// `ParseError::UnknownTypeTag { tag: op }` rather than `Unimplemented`
+/// because the type-expression vocabulary genuinely has no slot for them.
 fn parse_type_op(term: Term) -> Result<TypeExpr, ParseError> {
-    match &term {
-        Term::Tuple(elems) if elems.len() == 4 => {
-            // {op, ANNO, Op, Operand} -- unary
-            let mut e = untagged(term, 4, "op")?;
-            let anno = decode_anno(e.remove(0))?;
-            let op_atom = expect_atom(e.remove(0))?;
-            let operand_term = e.remove(0);
-            if op_atom.as_str() == "-" {
-                // Negation of a type integer -- fold into Integer.
-                match operand_term {
-                    Term::Tuple(_) => {
-                        let inner = parse_type_expr(operand_term)?;
-                        match inner {
-                            TypeExpr::Integer { value, .. } => Ok(TypeExpr::Integer {
-                                value: -value,
-                                anno,
-                            }),
-                            other => {
-                                // Not a plain integer -- surface as a range bound by
-                                // wrapping it into a unary-op Call; but absform.md says
-                                // only integer expressions appear here. Return the inner
-                                // as-is with the negated framing lost; this is a
-                                // best-effort decode for unusual inputs.
-                                Ok(other)
-                            }
-                        }
-                    }
-                    other => {
-                        // Inline integer: {op, _, '-', SmallInt}
-                        let value = expect_integer_i64(other, "type_negated_integer")?;
-                        Ok(TypeExpr::Integer {
-                            value: -value,
-                            anno,
-                        })
-                    }
+    let elems = match &term {
+        Term::Tuple(elems) => elems,
+        other => {
+            return Err(ParseError::ExpectedTuple {
+                got: describe(other),
+            });
+        }
+    };
+    // Unary op: {op, ANNO, Op, Operand} -- arity 4.
+    if elems.len() == 4 {
+        let mut e = untagged(term, 4, "op")?;
+        let anno = decode_anno(e.remove(0))?;
+        let op_atom = expect_atom(e.remove(0))?;
+        let operand_term = e.remove(0);
+        if op_atom.as_str() == "-" {
+            // Fold {op, _, '-', {integer, _, N}} -> TypeExpr::Integer { -N }.
+            // For any non-Integer operand we fall through to an error rather
+            // than guess a representation -- the absform shape for type
+            // positions only puts integer expressions under `op`.
+            return match operand_term {
+                Term::Tuple(_) => match parse_type_expr(operand_term)? {
+                    TypeExpr::Integer { value, .. } => Ok(TypeExpr::Integer {
+                        value: -value,
+                        anno,
+                    }),
+                    _ => Err(ParseError::UnknownTypeTag { tag: op_atom }),
+                },
+                other => {
+                    let value = expect_integer_i64(other, "type_negated_integer")?;
+                    Ok(TypeExpr::Integer {
+                        value: -value,
+                        anno,
+                    })
                 }
-            } else {
-                // Other unary op on a type (rare; treat operand as a type).
-                let operand = Box::new(parse_type_expr(operand_term)?);
-                // Surface as a Call with the op name -- closest fit without a
-                // dedicated variant.
-                drop(operand); // not used further; fall through to error
-                Err(ParseError::UnknownTypeTag { tag: op_atom })
-            }
+            };
         }
-        Term::Tuple(elems) if elems.len() == 5 => {
-            // {op, ANNO, Op, Left, Right} -- binary compile-time integer expr
-            let mut e = untagged(term, 5, "op")?;
-            let _anno = decode_anno(e.remove(0))?;
-            let _op_atom = expect_atom(e.remove(0))?;
-            // Decode both sides as type exprs and surface -- these appear
-            // as range bounds only; callers receive the raw sub-types.
-            let left = Box::new(parse_type_expr(e.remove(0))?);
-            let right = Box::new(parse_type_expr(e.remove(0))?);
-            // We don't have a BinOp variant in TypeExpr; surface as Range
-            // with the two sides? No -- return as a Union of the two sub-types
-            // is also wrong. The safest is to return the left operand and
-            // document that binary op type expressions are not folded.
-            // Actually, absform.md says these *can* appear (compile-time
-            // integer expressions in ranges). We surface them as a Range
-            // whose bounds happen to be the two sub-exprs, which at minimum
-            // preserves both children. But that's semantically wrong too.
-            //
-            // The real answer: TypeExpr has no BinOp variant. We create one
-            // as a Call with a synthetic name. But the name must be an Atom.
-            // Return a Range here is wrong. Best option: return left operand.
-            // The task description says only negation appears; fall through to
-            // an error for the binary case since we don't have a variant.
-            drop((left, right));
-            Err(ParseError::UnknownTypeTag {
-                tag: "op_binary"
-                    .parse()
-                    .unwrap_or_else(|_| "op".parse().unwrap()),
-            })
-        }
-        other => Err(ParseError::WrongArity {
-            expected: 4,
-            got: if let Term::Tuple(e) = other {
-                e.len()
-            } else {
-                0
-            },
-            form: "op",
-        }),
+        return Err(ParseError::UnknownTypeTag { tag: op_atom });
     }
+    // Binary op: {op, ANNO, Op, Left, Right} -- arity 5. Out of scope for
+    // v0.1; report the op atom (not a synthetic "op_binary" string) so the
+    // diagnostic names what's missing.
+    if elems.len() == 5 {
+        let mut e = untagged(term, 5, "op")?;
+        let _anno = decode_anno(e.remove(0))?;
+        let op_atom = expect_atom(e.remove(0))?;
+        return Err(ParseError::UnknownTypeTag { tag: op_atom });
+    }
+    Err(ParseError::WrongArity {
+        expected: 4,
+        got: elems.len(),
+        form: "op",
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -330,6 +300,9 @@ fn parse_var_name(term: Term) -> Result<Atom, ParseError> {
 
 fn parse_remote_type(term: Term) -> Result<TypeExpr, ParseError> {
     // {remote_type, ANNO, [Rep(M), Rep(N), [Rep(T_1), ..., Rep(T_k)]]}
+    // M and N are themselves expression nodes ({atom, ANNO, _}); the OTP
+    // wire form does NOT pass bare atoms here, even though `user_type`
+    // (the local-type sibling) does.
     let mut elems = untagged(term, 3, "remote_type")?;
     let anno = decode_anno(elems.remove(0))?;
     let components = expect_list_proper(elems.remove(0))?;
@@ -341,8 +314,8 @@ fn parse_remote_type(term: Term) -> Result<TypeExpr, ParseError> {
         });
     }
     let mut it = components.into_iter();
-    let module = expect_atom(it.next().unwrap())?;
-    let name = expect_atom(it.next().unwrap())?;
+    let module = parse_atom_name_term(it.next().unwrap())?;
+    let name = parse_atom_name_term(it.next().unwrap())?;
     let arg_list_term = it.next().unwrap();
     let arg_terms = expect_list_proper(arg_list_term)?;
     let args = parse_type_expr_list(arg_terms)?;
@@ -405,7 +378,12 @@ fn parse_type_tag(term: Term) -> Result<TypeExpr, ParseError> {
         "list" => parse_type_list_proper(term),
         "nil" => parse_type_nil(term),
         "nonempty_list" => parse_type_nonempty_list(term),
-        "maybe_improper_list" => parse_type_maybe_improper_list(term),
+        // `maybe_improper_list` carries TWO type arguments (element and
+        // tail). Routing it through the generic built-in path preserves
+        // both as `TypeExpr::Call { name: "maybe_improper_list", args:
+        // vec![Element, Tail] }`. The earlier shape that mapped to
+        // `TypeExpr::List { list_kind: MaybeImproper }` silently dropped
+        // the tail type -- a lossy decode for a real two-parameter type.
         "fun" => parse_type_fun(term),
         // map association types (only reached when parsing map entries)
         "map_field_assoc" | "map_field_exact" => {
@@ -781,32 +759,6 @@ fn parse_type_nonempty_list(term: Term) -> Result<TypeExpr, ParseError> {
     Ok(TypeExpr::List {
         element,
         list_kind: ListKind::Nonempty,
-        anno,
-    })
-}
-
-fn parse_type_maybe_improper_list(term: Term) -> Result<TypeExpr, ParseError> {
-    // {type, ANNO, maybe_improper_list, [Element, TailType]}
-    // TailType is dropped -- our List variant doesn't carry it.
-    let mut elems = expect_tuple_arity(term, 4, "maybe_improper_list")?;
-    elems.remove(0); // "type"
-    let anno = decode_anno(elems.remove(0))?;
-    elems.remove(0); // "maybe_improper_list"
-    let args = expect_list_proper(elems.remove(0))?;
-    if args.len() != 2 {
-        return Err(ParseError::WrongArity {
-            expected: 2,
-            got: args.len(),
-            form: "maybe_improper_list",
-        });
-    }
-    let mut it = args.into_iter();
-    let element = Box::new(parse_type_expr(it.next().unwrap())?);
-    // tail type is decoded but not stored
-    let _tail = parse_type_expr(it.next().unwrap())?;
-    Ok(TypeExpr::List {
-        element,
-        list_kind: ListKind::MaybeImproper,
         anno,
     })
 }
