@@ -14,6 +14,14 @@ cleanly, each ready to be reached for in production-like
 scenarios. The full identity statement, audience definition, and
 "see elsewhere for" pointers live in `docs/stewardship/README.md`.
 
+## To make progress on rizer right now
+
+Start with `docs/process/loop.md`. It tells you the current state
+of work, the question-driven reflection step, and how findings
+get routed to durable destinations. The rolling plan it operates
+on is `docs/process/plan.md`. Both target tight length budgets so
+they get read end-to-end.
+
 Crates target distinct concerns:
 
 - BEAM file formats: IFF containers, ETF (external term format),

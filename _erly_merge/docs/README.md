@@ -4,10 +4,11 @@ Navigation guide for the design, stewardship, and decision docs.
 
 ## Where to start
 
+- Making progress on rizer right now: `process/loop.md` ->
+  `process/plan.md`. Hot path; read every session.
 - New to the project: `stewardship/README.md` ->
   `design/00-overview.md` -> `design/02-roadmap.md`.
-- Looking for what's next or what each crate is for:
-  `design/02-roadmap.md`.
+- Looking for what's next strategically: `design/02-roadmap.md`.
 - Thinking about whether a proposed crate earns its place:
   `design/03-axes-of-growth.md`.
 - Looking for a specific design choice: `decisions/README.md`.
