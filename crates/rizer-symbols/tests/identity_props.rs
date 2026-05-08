@@ -350,7 +350,7 @@ proptest! {
 }
 
 // ---------------------------------------------------------------------------
-// NodeName multi-byte (non-ASCII) tests (F-0008)
+// NodeName multi-byte (non-ASCII) tests
 // ---------------------------------------------------------------------------
 
 /// Latin-extended name part with multi-byte UTF-8 sequences.
@@ -384,7 +384,7 @@ fn nodename_multibyte_both_parts_roundtrip() {
 }
 
 // ---------------------------------------------------------------------------
-// Ref all-zero ids tests (F-0009)
+// Ref all-zero ids tests
 // ---------------------------------------------------------------------------
 
 /// A single all-zero id word is valid and the ids() accessor returns &[0].

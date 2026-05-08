@@ -830,8 +830,9 @@ pub(crate) fn decode_dbgi(data: &[u8]) -> Result<DebugInfo, BeamError> {
                 Term::Tuple(inner) if inner.len() == 3 => {
                     match &inner[0] {
                         Term::Atom(version_atom) if version_atom.as_str() == "elixir_v1" => {
-                            // Consume `inner` by index to avoid cloning the entire
-                            // subtree; destructure by moving out of the owned Vec.
+                            // `data_term` is a borrowed reference; clone it to
+                            // take ownership so the three children can be moved
+                            // out individually rather than cloned per-field.
                             let mut inner_vec = match data_term.clone() {
                                 Term::Tuple(v) => v,
                                 _ => unreachable!(),

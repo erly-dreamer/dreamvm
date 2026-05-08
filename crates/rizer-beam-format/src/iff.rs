@@ -295,8 +295,12 @@ impl<'a> ParsedBeam<'a> {
         }
 
         // form_size = 4 (b"BEAM" tag) + sum of all chunk wire bytes.
-        // Use checked_add so an adversarially large aggregate doesn't
-        // wrap silently (audit finding F-0012).
+        // Use checked_add so a pathological aggregate is caught rather
+        // than wrapping silently. The two `checked_add` overflow paths
+        // saturate `size` at `usize::MAX` because the true total is by
+        // construction not representable in `usize` (the actual figure
+        // would require a wider type). The third path (`u32::try_from`)
+        // reports the real `usize` total.
         let chunks_total = self
             .chunks
             .iter()

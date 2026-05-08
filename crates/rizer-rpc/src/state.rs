@@ -287,8 +287,18 @@ impl Rpc {
     ///                                  {block_call, M, F, A, self_pid}} }
     /// ```
     ///
-    /// The fifth element (`Gleader`) is set to `self_pid`. Returns
-    /// `(PendingId, DistMessage)` like [`Rpc::call`]; poll with
+    /// **Group-leader divergence from OTP.** OTP's `rpc:block_call/4`
+    /// passes the caller's `group_leader()` as the `Gleader` element so
+    /// remote `io:format` output streams back to the caller's IO server.
+    /// This crate has no real local process to serve as a group leader,
+    /// so the slot defaults to `self_pid` (the synthesised originator);
+    /// any IO the remote function attempts is sent to that pid and
+    /// silently consumed because no process listens. Consumers that
+    /// need IO routing wait on a future `block_call_with_gleader`
+    /// variant, mirroring the [`Rpc::call_with_gleader`] / [`Rpc::call`]
+    /// split.
+    ///
+    /// Returns `(PendingId, DistMessage)` like [`Rpc::call`]; poll with
     /// [`Rpc::poll`] the same way.
     pub fn block_call(
         &mut self,

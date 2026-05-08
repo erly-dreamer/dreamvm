@@ -119,6 +119,12 @@ pub enum EncodeError {
     /// IFF wire format.
     FormSizeOverflow {
         /// Computed form size (in bytes) that overflowed `u32::MAX`.
+        ///
+        /// If the aggregate sum itself overflows `usize` (only
+        /// reachable via a pathological chunk list whose total
+        /// would not fit in 64-bit on 64-bit targets), this field
+        /// is saturated to `usize::MAX` as a sentinel; the true
+        /// total is by construction not representable in `usize`.
         size: usize,
     },
     /// A single chunk's payload length exceeded `u32::MAX`. BEAM

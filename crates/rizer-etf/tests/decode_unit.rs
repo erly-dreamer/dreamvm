@@ -129,7 +129,7 @@ fn new_float_ext() {
 
 #[test]
 fn new_float_ext_nan_rejected() {
-    // NaN must be rejected per OTP semantics (F-0002).
+    // NaN must be rejected per OTP semantics.
     let nan_bits: u64 = 0x7FF8_0000_0000_0001;
     let mut v = vec![70];
     v.extend_from_slice(&nan_bits.to_be_bytes());

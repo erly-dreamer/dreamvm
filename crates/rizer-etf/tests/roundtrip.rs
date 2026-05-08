@@ -71,7 +71,7 @@ fn arb_bigint() -> impl Strategy<Value = Term> {
 
 fn arb_float() -> impl Strategy<Value = Term> {
     // Use finite floats only: EtfFloat::try_from rejects NaN/Inf,
-    // and the decoder also rejects them (F-0002/F-0003).
+    // and the decoder also rejects them.
     prop_oneof![
         Just(Term::Float(EtfFloat::try_from(0.0_f64).unwrap())),
         Just(Term::Float(EtfFloat::try_from(-0.0_f64).unwrap())),
