@@ -12,7 +12,7 @@ description = "Erlang distribution protocol sans-io state machine for the rizer 
 [dependencies]
 rizer-symbols = { path = "../rizer-symbols" }
 rizer-etf = { path = "../rizer-etf" }
-# md-5 (RustCrypto) lands at item 8 when the handshake body is implemented;
-# the skeleton keeps deps light.
+md-5 = "0.10"
+rand = "0.9"
 
 [dev-dependencies]

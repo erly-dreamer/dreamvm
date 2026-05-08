@@ -1,0 +1,1000 @@
+//! Unit tests for the rizer-erldist handshake state machine.
+//!
+//! Each test constructs hand-computed canonical byte vectors derived directly
+//! from the OTP wire-format references and asserts the state machine produces
+//! the expected event sequence and state transitions.
+//!
+//! Wire-format references:
+//!   - `erts/doc/guides/erl_dist_protocol.md` -- canonical wire spec
+//!   - `lib/kernel/src/dist_util.erl` -- OTP handshake driver
+//!   - `erts/emulator/beam/dist.h` -- DFLAG_* values
+
+use rizer_erldist::{
+    AuthStage, DFlag, DFlags, Handshake, HandshakeEvent, HandshakeIdentity, HandshakeRole,
+    HandshakeState,
+};
+use rizer_symbols::NodeName;
+
+// ---------------------------------------------------------------------------
+// Test helpers
+// ---------------------------------------------------------------------------
+
+/// Default test flags: Published | NewFunTags | BigCreation | Handshake23 |
+/// UnlinkId | Mandatory25Digest | ExitPayload | SendSender | V4Nc.
+/// These are the flags in `DFlags::default()`.
+fn default_flags() -> DFlags {
+    DFlags::default()
+}
+
+/// A local identity with the given name, creation, and role.
+fn local_identity(name: &str, creation: u32, role: HandshakeRole) -> HandshakeIdentity {
+    HandshakeIdentity {
+        node_name: NodeName::parse(name).expect("valid node name"),
+        creation,
+        role,
+        dflags: default_flags(),
+    }
+}
+
+fn node(name: &str) -> NodeName {
+    NodeName::parse(name).expect("valid node name")
+}
+
+/// Build a 2-byte-prefixed handshake frame from a body.
+fn frame(body: &[u8]) -> Vec<u8> {
+    let len = body.len() as u16;
+    let mut buf = Vec::with_capacity(2 + body.len());
+    buf.extend_from_slice(&len.to_be_bytes());
+    buf.extend_from_slice(body);
+    buf
+}
+
+/// Build a `send_challenge` frame (acceptor -> initiator).
+/// Wire: [len:u16][N][Flags:u64][Challenge:u32][Creation:u32][NameLen:u16][Name]
+fn build_send_challenge(flags: u64, challenge: u32, creation: u32, name: &str) -> Vec<u8> {
+    let name_bytes = name.as_bytes();
+    let name_len = name_bytes.len() as u16;
+    let mut body = Vec::new();
+    body.push(b'N');
+    body.extend_from_slice(&flags.to_be_bytes());
+    body.extend_from_slice(&challenge.to_be_bytes());
+    body.extend_from_slice(&creation.to_be_bytes());
+    body.extend_from_slice(&name_len.to_be_bytes());
+    body.extend_from_slice(name_bytes);
+    frame(&body)
+}
+
+/// Build a `send_challenge_ack` frame (acceptor -> initiator).
+/// Wire: [len:u16][a][Digest:16]
+fn build_challenge_ack(digest: &[u8; 16]) -> Vec<u8> {
+    let mut body = vec![b'a'];
+    body.extend_from_slice(digest);
+    frame(&body)
+}
+
+/// Build a `send_name` frame (initiator -> acceptor).
+/// Wire: [len:u16][N][Flags:u64][Creation:u32][NameLen:u16][Name]
+fn build_send_name(flags: u64, creation: u32, name: &str) -> Vec<u8> {
+    let name_bytes = name.as_bytes();
+    let name_len = name_bytes.len() as u16;
+    let mut body = Vec::new();
+    body.push(b'N');
+    body.extend_from_slice(&flags.to_be_bytes());
+    body.extend_from_slice(&creation.to_be_bytes());
+    body.extend_from_slice(&name_len.to_be_bytes());
+    body.extend_from_slice(name_bytes);
+    frame(&body)
+}
+
+/// Build a `send_challenge_reply` frame (initiator -> acceptor).
+/// Wire: [len:u16][r][Challenge:u32][Digest:16]
+fn build_challenge_reply(challenge: u32, digest: &[u8; 16]) -> Vec<u8> {
+    let mut body = vec![b'r'];
+    body.extend_from_slice(&challenge.to_be_bytes());
+    body.extend_from_slice(digest);
+    frame(&body)
+}
+
+/// Build a status frame (acceptor -> initiator).
+/// Wire: [len:u16][s][StatusBytes]
+fn build_status(status: &[u8]) -> Vec<u8> {
+    let mut body = vec![b's'];
+    body.extend_from_slice(status);
+    frame(&body)
+}
+
+/// Invoke `gen_digest` via the public-but-crate-internal path through a
+/// re-exported alias. Since `gen_digest` is `pub(crate)`, we replicate
+/// the formula here for test vectors:
+///   MD5(cookie_bytes ++ challenge_decimal_string)
+fn test_digest(cookie: &str, challenge: u32) -> [u8; 16] {
+    use md5::{Digest, Md5};
+    let mut h = Md5::new();
+    h.update(cookie.as_bytes());
+    h.update(challenge.to_string().as_bytes());
+    h.finalize().into()
+}
+
+// ---------------------------------------------------------------------------
+// gen_digest: known MD5 vector
+// ---------------------------------------------------------------------------
+
+#[test]
+fn gen_digest_md5_known_vector_cookie12345() {
+    // MD5("cookie12345") = 5563360ee47f359fc1cb107e01052d08
+    // Verified: echo -n "cookie12345" | md5sum
+    let got = test_digest("cookie", 12345);
+    let expected: [u8; 16] = [
+        0x55, 0x63, 0x36, 0x0e, 0xe4, 0x7f, 0x35, 0x9f, 0xc1, 0xcb, 0x10, 0x7e, 0x01, 0x05, 0x2d,
+        0x08,
+    ];
+    assert_eq!(got, expected, "MD5(\"cookie12345\") mismatch");
+}
+
+#[test]
+fn gen_digest_md5_known_vector_secret99999() {
+    // MD5("secret99999") = 966d591d9b2289eb4f2bd3a4ef94bc96
+    // Verified: echo -n "secret99999" | md5sum
+    let got = test_digest("secret", 99999);
+    let expected: [u8; 16] = [
+        0x96, 0x6d, 0x59, 0x1d, 0x9b, 0x22, 0x89, 0xeb, 0x4f, 0x2b, 0xd3, 0xa4, 0xef, 0x94, 0xbc,
+        0x96,
+    ];
+    assert_eq!(got, expected, "MD5(\"secret99999\") mismatch");
+}
+
+// ---------------------------------------------------------------------------
+// encode_send_name: canonical layout checks
+// ---------------------------------------------------------------------------
+
+#[test]
+fn encode_send_name_default_flags() {
+    // Verify the send_name bytes produced by initiate() match the expected
+    // wire layout.
+    //
+    // Wire shape: [len:u16][N][Flags:u64][Creation:u32][NameLen:u16][Name]
+    // For name="foo@bar" (7 bytes), creation=42, flags=default:
+    //   body = 1 + 8 + 4 + 2 + 7 = 22 bytes
+    //   flags = 0x00000004074c0081 (DFlags::default())
+    let flags = DFlags::default().bits();
+    let creation: u32 = 42;
+    let name = "foo@bar";
+    let name_bytes = name.as_bytes();
+    let name_len = name_bytes.len() as u16; // 7
+
+    let (_, send_bytes) = Handshake::with_initiate_challenge(
+        local_identity("foo@bar", creation, HandshakeRole::Initiator),
+        node("peer@host"),
+        "cookie",
+        1,
+        DFlags::default(),
+        99, // deterministic challenge
+    );
+
+    // Frame prefix
+    let body_len = 1u16 + 8 + 4 + 2 + name_len;
+    assert_eq!(&send_bytes[0..2], &body_len.to_be_bytes(), "length prefix");
+    // Tag byte
+    assert_eq!(send_bytes[2], b'N', "tag byte must be 'N'");
+    // Flags (8 bytes big-endian)
+    assert_eq!(&send_bytes[3..11], &flags.to_be_bytes(), "flags");
+    // Creation (4 bytes big-endian)
+    assert_eq!(&send_bytes[11..15], &creation.to_be_bytes(), "creation");
+    // NameLen (2 bytes big-endian)
+    assert_eq!(&send_bytes[15..17], &name_len.to_be_bytes(), "name_len");
+    // Name
+    assert_eq!(&send_bytes[17..], name_bytes, "name bytes");
+}
+
+#[test]
+fn encode_send_name_with_published_only_flag() {
+    // A flags value of just Published (0x01) to verify non-default flag set.
+    let flags = DFlags::from_bits(
+        DFlag::Published.bits() | DFlag::Handshake23.bits() | DFlag::UnlinkId.bits(),
+    );
+    let creation: u32 = 7;
+    let name = "node@example.com";
+
+    let (_, send_bytes) = Handshake::with_initiate_challenge(
+        HandshakeIdentity {
+            node_name: node("node@example.com"),
+            creation,
+            role: HandshakeRole::Initiator,
+            dflags: flags,
+        },
+        node("peer@host"),
+        "secret",
+        1,
+        flags,
+        5,
+    );
+
+    let name_len = name.len() as u16;
+    let expected_body_len = 1u16 + 8 + 4 + 2 + name_len;
+    assert_eq!(&send_bytes[0..2], &expected_body_len.to_be_bytes());
+    assert_eq!(send_bytes[2], b'N');
+    assert_eq!(&send_bytes[3..11], &flags.bits().to_be_bytes());
+    assert_eq!(&send_bytes[11..15], &creation.to_be_bytes());
+    assert_eq!(&send_bytes[15..17], &name_len.to_be_bytes());
+    assert_eq!(&send_bytes[17..], name.as_bytes());
+}
+
+// ---------------------------------------------------------------------------
+// Initiator happy path
+// ---------------------------------------------------------------------------
+
+#[test]
+fn initiator_full_handshake_happy_path() {
+    // Full initiator-side handshake:
+    //   initiate() -> (hs, send_name_bytes)
+    //   feed_bytes(status_ok) -> []
+    //   feed_bytes(send_challenge) -> [WriteBytes(challenge_reply)]
+    //   feed_bytes(challenge_ack) -> [HandshakeComplete]
+
+    let local = local_identity("local@host", 1, HandshakeRole::Initiator);
+    let peer_name = node("peer@host");
+    let cookie = "testcookie";
+    let initiator_challenge: u32 = 42;
+    let acceptor_challenge: u32 = 99;
+    let acceptor_creation: u32 = 7;
+
+    let (mut hs, _) = Handshake::with_initiate_challenge(
+        local,
+        peer_name.clone(),
+        cookie,
+        1,
+        DFlags::default(),
+        initiator_challenge,
+    );
+
+    // Step 1: feed status "ok"
+    let status_bytes = build_status(b"ok");
+    let events = hs.feed_bytes(&status_bytes);
+    assert!(events.is_empty(), "status ok should produce no events");
+    assert!(
+        matches!(hs.state(), HandshakeState::AwaitingChallenge),
+        "should be AwaitingChallenge after ok status"
+    );
+
+    // Step 2: feed send_challenge from acceptor
+    let challenge_frame = build_send_challenge(
+        DFlags::default().bits(),
+        acceptor_challenge,
+        acceptor_creation,
+        "peer@host",
+    );
+    let events = hs.feed_bytes(&challenge_frame);
+    assert_eq!(events.len(), 1, "should emit exactly one WriteBytes event");
+    let reply_bytes = match &events[0] {
+        HandshakeEvent::WriteBytes(b) => b.clone(),
+        other => panic!("expected WriteBytes, got {other:?}"),
+    };
+    assert!(
+        matches!(hs.state(), HandshakeState::AwaitingChallengeAck),
+        "should be AwaitingChallengeAck"
+    );
+
+    // Verify the reply bytes have the correct structure.
+    // [len:u16][r][challenge:u32][digest:16]
+    assert_eq!(reply_bytes[2], b'r', "reply tag must be 'r'");
+    let reply_challenge = u32::from_be_bytes(reply_bytes[3..7].try_into().expect("4 bytes"));
+    assert_eq!(
+        reply_challenge, initiator_challenge,
+        "initiator challenge in reply"
+    );
+    let reply_digest: [u8; 16] = reply_bytes[7..23].try_into().expect("16 bytes");
+    // Digest = MD5(cookie ++ acceptor_challenge)
+    let expected_reply_digest = test_digest(cookie, acceptor_challenge);
+    assert_eq!(reply_digest, expected_reply_digest, "reply digest");
+
+    // Step 3: feed challenge_ack from acceptor
+    // ack digest = MD5(cookie ++ initiator_challenge)
+    let ack_digest = test_digest(cookie, initiator_challenge);
+    let ack_frame = build_challenge_ack(&ack_digest);
+    let events = hs.feed_bytes(&ack_frame);
+    assert_eq!(events.len(), 1, "should emit HandshakeComplete");
+    match &events[0] {
+        HandshakeEvent::HandshakeComplete {
+            peer,
+            negotiated_flags,
+        } => {
+            assert_eq!(peer.name, peer_name);
+            assert_eq!(peer.creation, acceptor_creation);
+            // Negotiated flags = local AND peer (both default)
+            assert_eq!(negotiated_flags.bits(), DFlags::default().bits());
+        }
+        other => panic!("expected HandshakeComplete, got {other:?}"),
+    }
+    assert!(matches!(hs.state(), HandshakeState::Complete));
+}
+
+// ---------------------------------------------------------------------------
+// Initiator status branches
+// ---------------------------------------------------------------------------
+
+#[test]
+fn initiator_recv_status_nok() {
+    let (mut hs, _) = Handshake::with_initiate_challenge(
+        local_identity("local@host", 1, HandshakeRole::Initiator),
+        node("peer@host"),
+        "cookie",
+        1,
+        DFlags::default(),
+        42,
+    );
+    let events = hs.feed_bytes(&build_status(b"nok"));
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, HandshakeEvent::Closed { .. })),
+        "nok status should produce Closed event"
+    );
+    assert!(matches!(hs.state(), HandshakeState::Failed(_)));
+}
+
+#[test]
+fn initiator_recv_status_not_allowed() {
+    let (mut hs, _) = Handshake::with_initiate_challenge(
+        local_identity("local@host", 1, HandshakeRole::Initiator),
+        node("peer@host"),
+        "cookie",
+        1,
+        DFlags::default(),
+        42,
+    );
+    let events = hs.feed_bytes(&build_status(b"not_allowed"));
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, HandshakeEvent::Closed { .. })),
+        "not_allowed status should produce Closed event"
+    );
+    assert!(matches!(hs.state(), HandshakeState::Failed(_)));
+}
+
+#[test]
+fn initiator_recv_status_ok_simultaneous() {
+    let (mut hs, _) = Handshake::with_initiate_challenge(
+        local_identity("local@host", 1, HandshakeRole::Initiator),
+        node("peer@host"),
+        "cookie",
+        1,
+        DFlags::default(),
+        42,
+    );
+    let events = hs.feed_bytes(&build_status(b"ok_simultaneous"));
+    // ok_simultaneous transitions to AwaitingChallenge, no events emitted.
+    assert!(
+        events.is_empty(),
+        "ok_simultaneous should produce no events"
+    );
+    assert!(
+        matches!(hs.state(), HandshakeState::AwaitingChallenge),
+        "should be AwaitingChallenge after ok_simultaneous"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Initiator auth failure
+// ---------------------------------------------------------------------------
+
+#[test]
+fn initiator_bad_cookie_at_ack() {
+    let cookie = "rightcookie";
+    let initiator_challenge: u32 = 100;
+    let acceptor_challenge: u32 = 200;
+    let acceptor_creation: u32 = 5;
+
+    let (mut hs, _) = Handshake::with_initiate_challenge(
+        local_identity("local@host", 1, HandshakeRole::Initiator),
+        node("peer@host"),
+        cookie,
+        1,
+        DFlags::default(),
+        initiator_challenge,
+    );
+
+    hs.feed_bytes(&build_status(b"ok"));
+    hs.feed_bytes(&build_send_challenge(
+        DFlags::default().bits(),
+        acceptor_challenge,
+        acceptor_creation,
+        "peer@host",
+    ));
+
+    // Provide a wrong ack digest (computed with the wrong cookie).
+    let wrong_ack_digest = test_digest("wrongcookie", initiator_challenge);
+    let ack_frame = build_challenge_ack(&wrong_ack_digest);
+    let events = hs.feed_bytes(&ack_frame);
+
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            HandshakeEvent::AuthFailed {
+                stage: AuthStage::ChallengeAck
+            }
+        )),
+        "wrong ack digest should produce AuthFailed(ChallengeAck)"
+    );
+    assert!(matches!(hs.state(), HandshakeState::Failed(_)));
+}
+
+// ---------------------------------------------------------------------------
+// Acceptor happy path
+// ---------------------------------------------------------------------------
+
+#[test]
+fn acceptor_full_handshake_happy_path() {
+    // Full acceptor-side handshake:
+    //   accept() -> hs
+    //   feed_bytes(send_name) -> [WriteBytes(status), WriteBytes(challenge)]
+    //   feed_bytes(challenge_reply) -> [WriteBytes(ack), HandshakeComplete]
+
+    let local = local_identity("acceptor@host", 3, HandshakeRole::Acceptor);
+    let cookie = "testcookie";
+    let acceptor_challenge: u32 = 77;
+    let initiator_challenge: u32 = 55;
+    let initiator_creation: u32 = 9;
+
+    let mut hs =
+        Handshake::with_accept_challenge(local, cookie, DFlags::default(), acceptor_challenge);
+
+    // Step 1: feed send_name from initiator
+    let send_name = build_send_name(
+        DFlags::default().bits(),
+        initiator_creation,
+        "initiator@host",
+    );
+    let events = hs.feed_bytes(&send_name);
+    assert_eq!(
+        events.len(),
+        2,
+        "should emit WriteBytes(status) + WriteBytes(challenge)"
+    );
+    let status_bytes = match &events[0] {
+        HandshakeEvent::WriteBytes(b) => b.clone(),
+        other => panic!("expected WriteBytes for status, got {other:?}"),
+    };
+    let challenge_bytes = match &events[1] {
+        HandshakeEvent::WriteBytes(b) => b.clone(),
+        other => panic!("expected WriteBytes for challenge, got {other:?}"),
+    };
+
+    // Status should be "ok"
+    assert_eq!(status_bytes[2], b's', "status tag");
+    assert_eq!(&status_bytes[3..], b"ok", "status value");
+
+    // Challenge frame: [len][N][Flags:8][Challenge:4][Creation:4][NameLen:2][Name]
+    assert_eq!(challenge_bytes[2], b'N', "challenge tag");
+    let ch_challenge = u32::from_be_bytes(challenge_bytes[11..15].try_into().expect("4 bytes"));
+    assert_eq!(
+        ch_challenge, acceptor_challenge,
+        "acceptor challenge in frame"
+    );
+
+    assert!(matches!(hs.state(), HandshakeState::AwaitingChallengeReply));
+
+    // Step 2: feed challenge_reply from initiator
+    // Digest = MD5(cookie ++ acceptor_challenge)
+    let reply_digest = test_digest(cookie, acceptor_challenge);
+    let reply_frame = build_challenge_reply(initiator_challenge, &reply_digest);
+    let events = hs.feed_bytes(&reply_frame);
+
+    assert_eq!(
+        events.len(),
+        2,
+        "should emit WriteBytes(ack) + HandshakeComplete"
+    );
+    let ack_bytes = match &events[0] {
+        HandshakeEvent::WriteBytes(b) => b.clone(),
+        other => panic!("expected WriteBytes for ack, got {other:?}"),
+    };
+
+    // Ack frame: [len][a][digest:16]
+    assert_eq!(ack_bytes[2], b'a', "ack tag");
+    let ack_digest_received: [u8; 16] = ack_bytes[3..19].try_into().expect("16 bytes");
+    // Ack digest = MD5(cookie ++ initiator_challenge)
+    let expected_ack_digest = test_digest(cookie, initiator_challenge);
+    assert_eq!(ack_digest_received, expected_ack_digest, "ack digest");
+
+    match &events[1] {
+        HandshakeEvent::HandshakeComplete {
+            peer,
+            negotiated_flags,
+        } => {
+            assert_eq!(peer.name, node("initiator@host"));
+            assert_eq!(peer.creation, initiator_creation);
+            assert_eq!(negotiated_flags.bits(), DFlags::default().bits());
+        }
+        other => panic!("expected HandshakeComplete, got {other:?}"),
+    }
+    assert!(matches!(hs.state(), HandshakeState::Complete));
+}
+
+// ---------------------------------------------------------------------------
+// Acceptor auth failure
+// ---------------------------------------------------------------------------
+
+#[test]
+fn acceptor_bad_cookie_at_reply() {
+    let local = local_identity("acceptor@host", 3, HandshakeRole::Acceptor);
+    let cookie = "rightcookie";
+    let acceptor_challenge: u32 = 77;
+    let initiator_challenge: u32 = 55;
+    let initiator_creation: u32 = 9;
+
+    let mut hs =
+        Handshake::with_accept_challenge(local, cookie, DFlags::default(), acceptor_challenge);
+
+    let send_name = build_send_name(
+        DFlags::default().bits(),
+        initiator_creation,
+        "initiator@host",
+    );
+    hs.feed_bytes(&send_name);
+
+    // Wrong digest: use "wrongcookie" instead of "rightcookie"
+    let wrong_digest = test_digest("wrongcookie", acceptor_challenge);
+    let reply_frame = build_challenge_reply(initiator_challenge, &wrong_digest);
+    let events = hs.feed_bytes(&reply_frame);
+
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            HandshakeEvent::AuthFailed {
+                stage: AuthStage::ChallengeReply
+            }
+        )),
+        "wrong reply digest should produce AuthFailed(ChallengeReply)"
+    );
+    assert!(matches!(hs.state(), HandshakeState::Failed(_)));
+}
+
+// ---------------------------------------------------------------------------
+// Legacy 'n' packet rejection
+// ---------------------------------------------------------------------------
+
+#[test]
+fn acceptor_legacy_n_send_name_rejected() {
+    // A legacy 'n' (lowercase) packet: version(2) + flags(4) + name bytes.
+    // We reject with UnsupportedVersion.
+    let local = local_identity("acceptor@host", 3, HandshakeRole::Acceptor);
+    let mut hs = Handshake::with_accept_challenge(local, "cookie", DFlags::default(), 1);
+
+    // Legacy 'n' frame: tag='n', version=5 (2 bytes), flags=0 (4 bytes), name
+    let mut body = vec![b'n'];
+    body.extend_from_slice(&5u16.to_be_bytes()); // version
+    body.extend_from_slice(&0u32.to_be_bytes()); // flags
+    body.extend_from_slice(b"old@node");
+    let legacy_frame = frame(&body);
+
+    let events = hs.feed_bytes(&legacy_frame);
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            HandshakeEvent::UnsupportedVersion {
+                peer_supports: Some(5)
+            }
+        )),
+        "legacy 'n' should produce UnsupportedVersion with version 5"
+    );
+    assert!(matches!(hs.state(), HandshakeState::Failed(_)));
+}
+
+// ---------------------------------------------------------------------------
+// Partial-frame buffering
+// ---------------------------------------------------------------------------
+
+#[test]
+fn feed_bytes_handles_partial_frames() {
+    // Split a status frame into two pieces; assert the event sequence
+    // matches delivering it all at once.
+    let (mut hs1, _) = Handshake::with_initiate_challenge(
+        local_identity("local@host", 1, HandshakeRole::Initiator),
+        node("peer@host"),
+        "cookie",
+        1,
+        DFlags::default(),
+        42,
+    );
+    let (mut hs2, _) = Handshake::with_initiate_challenge(
+        local_identity("local@host", 1, HandshakeRole::Initiator),
+        node("peer@host"),
+        "cookie",
+        1,
+        DFlags::default(),
+        42,
+    );
+
+    let status = build_status(b"ok");
+    // hs1: deliver all at once
+    let events1 = hs1.feed_bytes(&status);
+
+    // hs2: split at byte 1 (just the first byte of the length prefix)
+    let events2a = hs2.feed_bytes(&status[..1]);
+    let events2b = hs2.feed_bytes(&status[1..]);
+    let events2: Vec<_> = events2a.into_iter().chain(events2b).collect();
+
+    // Both should produce the same (empty) event list and end in AwaitingChallenge.
+    assert_eq!(
+        events1.len(),
+        events2.len(),
+        "partial vs full delivery event count"
+    );
+    assert!(matches!(hs1.state(), HandshakeState::AwaitingChallenge));
+    assert!(matches!(hs2.state(), HandshakeState::AwaitingChallenge));
+}
+
+#[test]
+fn feed_bytes_handles_two_frames_in_one_call() {
+    // Deliver status + challenge frame in a single feed_bytes call.
+    let initiator_challenge = 42u32;
+    let acceptor_challenge = 88u32;
+    let (mut hs, _) = Handshake::with_initiate_challenge(
+        local_identity("local@host", 1, HandshakeRole::Initiator),
+        node("peer@host"),
+        "cookie",
+        1,
+        DFlags::default(),
+        initiator_challenge,
+    );
+
+    let mut combined = build_status(b"ok");
+    combined.extend(build_send_challenge(
+        DFlags::default().bits(),
+        acceptor_challenge,
+        2,
+        "peer@host",
+    ));
+
+    let events = hs.feed_bytes(&combined);
+    // Should get exactly one WriteBytes for the challenge reply.
+    assert_eq!(events.len(), 1);
+    assert!(matches!(events[0], HandshakeEvent::WriteBytes(_)));
+    assert!(matches!(hs.state(), HandshakeState::AwaitingChallengeAck));
+}
+
+// ---------------------------------------------------------------------------
+// into_connection
+// ---------------------------------------------------------------------------
+
+#[test]
+fn into_connection_returns_err_when_incomplete() {
+    let (hs, _) = Handshake::with_initiate_challenge(
+        local_identity("local@host", 1, HandshakeRole::Initiator),
+        node("peer@host"),
+        "cookie",
+        1,
+        DFlags::default(),
+        42,
+    );
+    // Not yet complete; into_connection should return Err.
+    let result = hs.into_connection();
+    assert!(result.is_err(), "incomplete handshake should return Err");
+}
+
+#[test]
+fn into_connection_succeeds_after_complete() {
+    let cookie = "testcookie";
+    let initiator_challenge: u32 = 42;
+    let acceptor_challenge: u32 = 99;
+    let acceptor_creation: u32 = 7;
+
+    let (mut hs, _) = Handshake::with_initiate_challenge(
+        local_identity("local@host", 1, HandshakeRole::Initiator),
+        node("peer@host"),
+        cookie,
+        1,
+        DFlags::default(),
+        initiator_challenge,
+    );
+
+    hs.feed_bytes(&build_status(b"ok"));
+    hs.feed_bytes(&build_send_challenge(
+        DFlags::default().bits(),
+        acceptor_challenge,
+        acceptor_creation,
+        "peer@host",
+    ));
+    let ack_digest = test_digest(cookie, initiator_challenge);
+    hs.feed_bytes(&build_challenge_ack(&ack_digest));
+
+    assert!(matches!(hs.state(), HandshakeState::Complete));
+    let connection = hs.into_connection();
+    assert!(
+        connection.is_ok(),
+        "completed handshake should return Ok(Connection)"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Per-error: BadHandshakeMessage (wrong tag)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn initiator_bad_tag_in_status_position() {
+    // Feed a frame with tag 'x' (not 's') when AwaitingStatus.
+    let (mut hs, _) = Handshake::with_initiate_challenge(
+        local_identity("local@host", 1, HandshakeRole::Initiator),
+        node("peer@host"),
+        "cookie",
+        1,
+        DFlags::default(),
+        42,
+    );
+    let body = b"xsomethingwrong";
+    let bad_frame = frame(body);
+    let events = hs.feed_bytes(&bad_frame);
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, HandshakeEvent::Closed { .. })),
+        "wrong tag in status position should produce Closed"
+    );
+    assert!(matches!(hs.state(), HandshakeState::Failed(_)));
+}
+
+#[test]
+fn acceptor_bad_tag_in_name_position() {
+    // Feed a frame with tag 'x' when acceptor is AwaitingName.
+    let local = local_identity("acceptor@host", 3, HandshakeRole::Acceptor);
+    let mut hs = Handshake::with_accept_challenge(local, "cookie", DFlags::default(), 1);
+
+    let body = b"xnot-a-name";
+    let bad_frame = frame(body);
+    let events = hs.feed_bytes(&bad_frame);
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, HandshakeEvent::Closed { .. })),
+        "wrong tag in name position should produce Closed"
+    );
+    assert!(matches!(hs.state(), HandshakeState::Failed(_)));
+}
+
+// ---------------------------------------------------------------------------
+// Per-error: MissingMandatoryFlag
+// ---------------------------------------------------------------------------
+
+#[test]
+fn initiator_missing_mandatory_flag_handshake23() {
+    // Peer flags lack DFLAG_HANDSHAKE_23; should produce MissingMandatoryFlag.
+    let cookie = "cookie";
+    let initiator_challenge: u32 = 42;
+    let (mut hs, _) = Handshake::with_initiate_challenge(
+        local_identity("local@host", 1, HandshakeRole::Initiator),
+        node("peer@host"),
+        cookie,
+        1,
+        DFlags::default(),
+        initiator_challenge,
+    );
+    hs.feed_bytes(&build_status(b"ok"));
+
+    // Peer flags without Handshake23 (0x1000000)
+    let bad_flags = DFlags::default().clear(DFlag::Handshake23).bits();
+    let challenge_frame = build_send_challenge(bad_flags, 99, 7, "peer@host");
+    let events = hs.feed_bytes(&challenge_frame);
+
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            HandshakeEvent::MissingMandatoryFlag {
+                flag: DFlag::Handshake23
+            }
+        )),
+        "missing Handshake23 should produce MissingMandatoryFlag"
+    );
+    assert!(matches!(hs.state(), HandshakeState::Failed(_)));
+}
+
+#[test]
+fn acceptor_missing_mandatory_flag_unlink_id() {
+    // Peer flags lack DFLAG_UNLINK_ID; should produce MissingMandatoryFlag.
+    let local = local_identity("acceptor@host", 3, HandshakeRole::Acceptor);
+    let mut hs = Handshake::with_accept_challenge(local, "cookie", DFlags::default(), 1);
+
+    let bad_flags = DFlags::default().clear(DFlag::UnlinkId).bits();
+    let send_name = build_send_name(bad_flags, 9, "initiator@host");
+    let events = hs.feed_bytes(&send_name);
+
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            HandshakeEvent::MissingMandatoryFlag {
+                flag: DFlag::UnlinkId
+            }
+        )),
+        "missing UnlinkId should produce MissingMandatoryFlag"
+    );
+    assert!(matches!(hs.state(), HandshakeState::Failed(_)));
+}
+
+// ---------------------------------------------------------------------------
+// Per-error: RejectedCapability (peer sets DFLAG_DIST_HDR_ATOM_CACHE)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn initiator_rejected_capability_atom_cache() {
+    let cookie = "cookie";
+    let (mut hs, _) = Handshake::with_initiate_challenge(
+        local_identity("local@host", 1, HandshakeRole::Initiator),
+        node("peer@host"),
+        cookie,
+        1,
+        DFlags::default(),
+        42,
+    );
+    hs.feed_bytes(&build_status(b"ok"));
+
+    // Peer flags include DFLAG_DIST_HDR_ATOM_CACHE (0x2000), which we reject.
+    let bad_flags = DFlags::default().set(DFlag::DistHdrAtomCache).bits();
+    let challenge_frame = build_send_challenge(bad_flags, 99, 7, "peer@host");
+    let events = hs.feed_bytes(&challenge_frame);
+
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, HandshakeEvent::BadCapabilities { .. })),
+        "DFLAG_DIST_HDR_ATOM_CACHE should produce BadCapabilities"
+    );
+    assert!(matches!(hs.state(), HandshakeState::Failed(_)));
+}
+
+#[test]
+fn acceptor_rejected_capability_fragments() {
+    let local = local_identity("acceptor@host", 3, HandshakeRole::Acceptor);
+    let mut hs = Handshake::with_accept_challenge(local, "cookie", DFlags::default(), 1);
+
+    // Peer flags include DFLAG_FRAGMENTS (0x800000), which we reject.
+    let bad_flags = DFlags::default().set(DFlag::Fragments).bits();
+    let send_name = build_send_name(bad_flags, 9, "initiator@host");
+    let events = hs.feed_bytes(&send_name);
+
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, HandshakeEvent::BadCapabilities { .. })),
+        "DFLAG_FRAGMENTS should produce BadCapabilities"
+    );
+    assert!(matches!(hs.state(), HandshakeState::Failed(_)));
+}
+
+// ---------------------------------------------------------------------------
+// Truncated frame (mid-frame)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn initiator_truncated_challenge_frame() {
+    // A send_challenge frame with a length prefix promising more bytes than present.
+    let cookie = "cookie";
+    let (mut hs, _) = Handshake::with_initiate_challenge(
+        local_identity("local@host", 1, HandshakeRole::Initiator),
+        node("peer@host"),
+        cookie,
+        1,
+        DFlags::default(),
+        42,
+    );
+    hs.feed_bytes(&build_status(b"ok"));
+
+    // Build a challenge frame but truncate the body: length prefix says 20 bytes
+    // but we only provide 10.
+    let mut truncated = vec![0u8, 20u8]; // length prefix = 20
+    truncated.extend_from_slice(&[b'N', 0, 0, 0, 0, 0, 0, 0, 0, 0]); // 10 bytes body, not 20
+
+    // This is fewer than the length prefix claims; the state machine should buffer it.
+    let events = hs.feed_bytes(&truncated);
+    // No events emitted; partial frame is buffered.
+    assert!(events.is_empty(), "partial frame should produce no events");
+    assert!(
+        matches!(hs.state(), HandshakeState::AwaitingChallenge),
+        "state should remain AwaitingChallenge with buffered partial frame"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Status: alive (auto-decline)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn initiator_recv_status_alive() {
+    // 'alive' status: emit StatusAlive + WriteBytes (decline) + transition to Failed.
+    let (mut hs, _) = Handshake::with_initiate_challenge(
+        local_identity("local@host", 1, HandshakeRole::Initiator),
+        node("peer@host"),
+        "cookie",
+        1,
+        DFlags::default(),
+        42,
+    );
+    let events = hs.feed_bytes(&build_status(b"alive"));
+
+    let has_alive = events
+        .iter()
+        .any(|e| matches!(e, HandshakeEvent::StatusAlive { .. }));
+    let has_write = events
+        .iter()
+        .any(|e| matches!(e, HandshakeEvent::WriteBytes(_)));
+    assert!(has_alive, "'alive' should produce StatusAlive event");
+    assert!(has_write, "'alive' should produce WriteBytes(decline)");
+    assert!(matches!(hs.state(), HandshakeState::Failed(_)));
+}
+
+// ---------------------------------------------------------------------------
+// Multiple frames split at frame boundary
+// ---------------------------------------------------------------------------
+
+#[test]
+fn acceptor_full_handshake_partial_delivery() {
+    // Accept handshake but deliver send_name one byte at a time.
+    let local = local_identity("acceptor@host", 3, HandshakeRole::Acceptor);
+    let cookie = "testcookie";
+    let acceptor_challenge: u32 = 77;
+    let initiator_challenge: u32 = 55;
+    let initiator_creation: u32 = 9;
+
+    let mut hs =
+        Handshake::with_accept_challenge(local, cookie, DFlags::default(), acceptor_challenge);
+
+    let send_name = build_send_name(
+        DFlags::default().bits(),
+        initiator_creation,
+        "initiator@host",
+    );
+
+    // Feed one byte at a time until we get events.
+    let mut all_events: Vec<HandshakeEvent> = Vec::new();
+    for &b in &send_name {
+        let evs = hs.feed_bytes(&[b]);
+        all_events.extend(evs);
+    }
+
+    // Should produce WriteBytes(status) + WriteBytes(challenge).
+    assert_eq!(
+        all_events.len(),
+        2,
+        "should emit status + challenge after full frame"
+    );
+    assert!(
+        matches!(hs.state(), HandshakeState::AwaitingChallengeReply),
+        "should be AwaitingChallengeReply"
+    );
+
+    // Now send the challenge reply normally.
+    let reply_digest = test_digest(cookie, acceptor_challenge);
+    let reply_frame = build_challenge_reply(initiator_challenge, &reply_digest);
+    let events = hs.feed_bytes(&reply_frame);
+    assert_eq!(events.len(), 2, "should emit ack + HandshakeComplete");
+
+    assert!(matches!(hs.state(), HandshakeState::Complete));
+    let conn = hs.into_connection();
+    assert!(conn.is_ok());
+}
+
+// ---------------------------------------------------------------------------
+// Feed bytes stops processing after terminal state
+// ---------------------------------------------------------------------------
+
+#[test]
+fn feed_bytes_stops_after_failed() {
+    // After a terminal failure, further feed_bytes calls should return empty.
+    let (mut hs, _) = Handshake::with_initiate_challenge(
+        local_identity("local@host", 1, HandshakeRole::Initiator),
+        node("peer@host"),
+        "cookie",
+        1,
+        DFlags::default(),
+        42,
+    );
+    // Trigger failure with nok.
+    hs.feed_bytes(&build_status(b"nok"));
+    assert!(matches!(hs.state(), HandshakeState::Failed(_)));
+
+    // More bytes should produce no events.
+    let events = hs.feed_bytes(&build_status(b"ok"));
+    assert!(
+        events.is_empty(),
+        "failed state should not process more frames"
+    );
+}

@@ -68,6 +68,23 @@ pub struct Connection {
 }
 
 impl Connection {
+    /// Construct a `Connection` from the negotiated handshake state.
+    ///
+    /// Called exclusively by [`crate::Handshake::into_connection`]; not part
+    /// of the public API.
+    pub(crate) fn from_handshake(
+        negotiated_flags: DFlags,
+        local_creation: u32,
+        peer_creation: u32,
+    ) -> Self {
+        Self {
+            buffer: Vec::new(),
+            negotiated_flags,
+            local_creation,
+            peer_creation,
+        }
+    }
+
     /// Feed bytes from the socket into the post-handshake state machine.
     ///
     /// Parses one or more 4-byte-prefixed distribution frames per call

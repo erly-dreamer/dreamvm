@@ -8,13 +8,49 @@
 //!
 //! Acceptor path: `recv_name` -> `send_status` + `send_challenge` ->
 //! `recv_challenge_reply` -> `send_challenge_ack` -> `Complete`.
+//!
+//! Wire framing: every handshake message is wrapped in a 2-byte big-endian
+//! length prefix covering the body bytes (`{packet, 2}` in OTP terms). This
+//! is distinct from the 4-byte prefix used by the post-handshake message
+//! stream. Reference: `erl_dist_protocol.md` "Handshake protocol".
 
+use md5::{Digest, Md5};
 use rizer_symbols::NodeName;
 
 use crate::{
     AuthStage, CloseReason, Connection, DFlag, DFlags, DistError, HandshakeIdentity, HandshakeRole,
     PeerInfo,
 };
+
+// Tag bytes for handshake message types (matching dist_util.erl).
+const TAG_SEND_NAME: u8 = b'N';
+const TAG_STATUS: u8 = b's';
+const TAG_SEND_CHALLENGE: u8 = b'N'; // same tag as send_name; distinguished by state
+const TAG_CHALLENGE_REPLY: u8 = b'r';
+const TAG_CHALLENGE_ACK: u8 = b'a';
+const TAG_LEGACY_SEND_NAME: u8 = b'n';
+
+// Mandatory flags we require the peer to set (v0.1 subset).
+// DFLAG_HANDSHAKE_23 and DFLAG_UNLINK_ID are the two we enforce in v0.1;
+// the full DFLAG_DIST_MANDATORY_25 enforcement is deferred (see TODO below).
+//
+// TODO(v0.2): enforce the full mandatory set from dist.h
+//   DFLAG_DIST_MANDATORY_25 (which bundles BIG_CREATION, NEW_FUN_TAGS,
+//   MANDATORY_25_DIGEST, etc.) plus DFLAG_V4_NC.
+const MANDATORY_FLAGS: &[DFlag] = &[DFlag::Handshake23, DFlag::UnlinkId];
+
+// Flags the peer must NOT set (we rejected them; acceptance would require
+// features out of scope for v0.1).
+const REJECTED_FLAGS: &[(DFlag, &str)] = &[
+    (
+        DFlag::DistHdrAtomCache,
+        "atom cache is out of scope for v0.1",
+    ),
+    (
+        DFlag::Fragments,
+        "fragmented messages are out of scope for v0.1",
+    ),
+];
 
 /// Current state of the handshake exchange.
 ///
@@ -42,6 +78,12 @@ pub enum HandshakeState {
     Complete,
     /// The handshake failed with a typed error.
     Failed(DistError),
+}
+
+impl HandshakeState {
+    fn is_terminal(&self) -> bool {
+        matches!(self, Self::Complete | Self::Failed(_))
+    }
 }
 
 /// Events emitted by [`Handshake::feed_bytes`].
@@ -119,7 +161,7 @@ pub enum HandshakeEvent {
     /// The acceptor reported that a connection from this node is already
     /// active.
     ///
-    /// v0.1 automatically emits `WriteBytes(b"sfalse\n")` to decline the
+    /// v0.1 automatically emits `WriteBytes(b"sfalse")` to decline the
     /// takeover and transitions to [`HandshakeState::Failed`].
     StatusAlive {
         /// The peer node name the acceptor reported as already connected.
@@ -144,9 +186,10 @@ pub enum HandshakeEvent {
 /// The 2-byte big-endian packet framing for the handshake stage (per
 /// `erl_dist_protocol.md`) is consumed inside `feed_bytes`.
 #[derive(Debug)]
-#[allow(dead_code)] // fields wired up in item 8 (handshake body)
 pub struct Handshake {
-    /// Initiator or acceptor.
+    /// Initiator or acceptor. Stored for inspection / debugging; the state
+    /// machine branches on `state`, not `role`.
+    #[allow(dead_code)]
     role: HandshakeRole,
     /// Current state of the handshake exchange.
     state: HandshakeState,
@@ -191,12 +234,8 @@ impl Handshake {
         peer_creation: u32,
         dflags: DFlags,
     ) -> (Handshake, Vec<u8>) {
-        let _ = peer_creation;
-        let _ = dflags;
-        let _ = peer_name;
-        let _ = cookie;
-        let _ = local;
-        todo!()
+        let challenge = gen_challenge();
+        Self::initiate_with_challenge(local, peer_name, cookie, peer_creation, dflags, challenge)
     }
 
     /// Construct an inbound (acceptor) handshake state machine.
@@ -207,10 +246,8 @@ impl Handshake {
     ///
     /// Reference: `dist_util.erl` accept-side sequence.
     pub fn accept(local: HandshakeIdentity, cookie: &str, dflags: DFlags) -> Handshake {
-        let _ = cookie;
-        let _ = dflags;
-        let _ = local;
-        todo!()
+        let challenge = gen_challenge();
+        Self::accept_with_challenge(local, cookie, dflags, challenge)
     }
 
     /// Feed bytes from the socket into the handshake state machine.
@@ -223,8 +260,49 @@ impl Handshake {
     /// parsed; any trailing bytes beyond the last complete packet are
     /// retained in the internal buffer.
     pub fn feed_bytes(&mut self, bytes: &[u8]) -> Vec<HandshakeEvent> {
-        let _ = bytes;
-        todo!()
+        self.buffer.extend_from_slice(bytes);
+        let mut events = Vec::new();
+
+        loop {
+            if self.state.is_terminal() {
+                break;
+            }
+            // Need at least 2 bytes for the length prefix.
+            if self.buffer.len() < 2 {
+                break;
+            }
+            let frame_len = u16::from_be_bytes([self.buffer[0], self.buffer[1]]) as usize;
+            // Need length prefix (2) + frame body (frame_len).
+            if self.buffer.len() < 2 + frame_len {
+                break;
+            }
+
+            // Slice the frame body and advance buffer.
+            let body: Vec<u8> = self.buffer[2..2 + frame_len].to_vec();
+            self.buffer.drain(..2 + frame_len);
+
+            if body.is_empty() {
+                // Zero-length handshake frame is unexpected; treat as bad message.
+                let err = DistError::BadHandshakeMessage {
+                    tag: 0,
+                    expected: b"N/s/r/a",
+                };
+                self.state = HandshakeState::Failed(DistError::BadHandshakeMessage {
+                    tag: 0,
+                    expected: b"N/s/r/a",
+                });
+                events.push(HandshakeEvent::Closed {
+                    reason: CloseReason::ProtocolError(Box::new(err)),
+                });
+                break;
+            }
+
+            let tag = body[0];
+            let new_events = self.process_frame(tag, &body[1..]);
+            events.extend(new_events);
+        }
+
+        events
     }
 
     /// Consume the handshake and return the post-handshake
@@ -242,6 +320,822 @@ impl Handshake {
     /// question 2 in the scope doc for the `into_connection_with_remainder`
     /// shape that avoids this in v0.2).
     pub fn into_connection(self) -> Result<Connection, Box<Handshake>> {
-        todo!()
+        if matches!(self.state, HandshakeState::Complete) {
+            let negotiated_flags = self.negotiated_flags();
+            let peer_creation = self.peer_creation.unwrap_or(0);
+            Ok(Connection::from_handshake(
+                negotiated_flags,
+                self.local.creation,
+                peer_creation,
+            ))
+        } else {
+            Err(Box::new(self))
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Internal helpers
+    // -------------------------------------------------------------------------
+
+    /// Internal constructor that accepts an explicit challenge value.
+    /// Used by `initiate` (random) and the test constructor (deterministic).
+    fn initiate_with_challenge(
+        local: HandshakeIdentity,
+        peer_name: NodeName,
+        cookie: &str,
+        _peer_creation: u32,
+        dflags: DFlags,
+        challenge: u32,
+    ) -> (Handshake, Vec<u8>) {
+        let name_str = local.node_name.to_string();
+        let send_name_bytes = encode_send_name(dflags.bits(), local.creation, &name_str);
+
+        let hs = Handshake {
+            role: HandshakeRole::Initiator,
+            state: HandshakeState::AwaitingStatus,
+            local,
+            peer_name: Some(peer_name),
+            peer_creation: None,
+            peer_flags: None,
+            cookie: cookie.to_owned(),
+            challenge_sent: Some(challenge),
+            challenge_recv: None,
+            buffer: Vec::new(),
+        };
+        (hs, send_name_bytes)
+    }
+
+    /// Internal constructor that accepts an explicit challenge value.
+    fn accept_with_challenge(
+        local: HandshakeIdentity,
+        cookie: &str,
+        _dflags: DFlags,
+        challenge: u32,
+    ) -> Handshake {
+        Handshake {
+            role: HandshakeRole::Acceptor,
+            state: HandshakeState::AwaitingName,
+            local,
+            peer_name: None,
+            peer_creation: None,
+            peer_flags: None,
+            cookie: cookie.to_owned(),
+            challenge_sent: Some(challenge),
+            challenge_recv: None,
+            buffer: Vec::new(),
+        }
+    }
+
+    /// Compute the negotiated flags (local AND peer).
+    fn negotiated_flags(&self) -> DFlags {
+        let local_bits = self.local.dflags.bits();
+        let peer_bits = self.peer_flags.map(|f| f.bits()).unwrap_or(0);
+        DFlags::from_bits(local_bits & peer_bits)
+    }
+
+    /// Process a single parsed frame body (tag already stripped).
+    ///
+    /// Returns the events produced by this frame. Transitions state
+    /// internally.
+    fn process_frame(&mut self, tag: u8, body: &[u8]) -> Vec<HandshakeEvent> {
+        match &self.state {
+            HandshakeState::AwaitingStatus => self.handle_status(tag, body),
+            HandshakeState::AwaitingChallenge => self.handle_recv_challenge(tag, body),
+            HandshakeState::AwaitingChallengeAck => self.handle_challenge_ack(tag, body),
+            HandshakeState::AwaitingName => self.handle_recv_name(tag, body),
+            HandshakeState::AwaitingChallengeReply => self.handle_challenge_reply(tag, body),
+            HandshakeState::Complete | HandshakeState::Failed(_) => {
+                // Terminal; should not be reached because feed_bytes breaks on terminal.
+                unreachable!("process_frame called on terminal state")
+            }
+        }
+    }
+
+    // ---- Initiator path handlers ----
+
+    /// Handle `recv_status`: tag `'s'`, body is the status string bytes.
+    ///
+    /// Reference: `dist_util.erl` `recv_status/1` ~line 1033.
+    fn handle_status(&mut self, tag: u8, body: &[u8]) -> Vec<HandshakeEvent> {
+        if tag != TAG_STATUS {
+            let err = DistError::BadHandshakeMessage {
+                tag,
+                expected: &[TAG_STATUS],
+            };
+            self.state = HandshakeState::Failed(DistError::BadHandshakeMessage {
+                tag,
+                expected: &[TAG_STATUS],
+            });
+            return vec![HandshakeEvent::Closed {
+                reason: CloseReason::ProtocolError(Box::new(err)),
+            }];
+        }
+
+        match body {
+            b"ok" | b"ok_simultaneous" => {
+                self.state = HandshakeState::AwaitingChallenge;
+                vec![]
+            }
+            b"nok" => {
+                self.state = HandshakeState::Failed(DistError::BadFraming {
+                    reason: "peer sent 'nok' status",
+                });
+                vec![HandshakeEvent::Closed {
+                    reason: CloseReason::ProtocolError(Box::new(DistError::BadFraming {
+                        reason: "peer sent 'nok' status",
+                    })),
+                }]
+            }
+            b"not_allowed" => {
+                self.state = HandshakeState::Failed(DistError::BadFraming {
+                    reason: "peer sent 'not_allowed' status",
+                });
+                vec![HandshakeEvent::Closed {
+                    reason: CloseReason::ProtocolError(Box::new(DistError::BadFraming {
+                        reason: "peer sent 'not_allowed' status",
+                    })),
+                }]
+            }
+            b"alive" => {
+                // An existing connection is alive. We automatically decline.
+                // Per scope doc: emit StatusAlive + WriteBytes("sfalse") + transition to Failed.
+                let peer_name = self
+                    .peer_name
+                    .clone()
+                    .expect("initiator always knows peer_name");
+                // Emit decline bytes and fail.
+                let decline = encode_send_status(b"false");
+                self.state = HandshakeState::Failed(DistError::BadFraming {
+                    reason: "peer reported existing connection alive; declined",
+                });
+                vec![
+                    HandshakeEvent::StatusAlive { peer: peer_name },
+                    HandshakeEvent::WriteBytes(decline),
+                ]
+            }
+            rest if rest.starts_with(b"named:") => {
+                // Dynamic name assignment (acceptor side).
+                // Body after "named:" is: NameLen:16, Name:NameLen, Creation:32
+                let named_body = &rest[6..]; // strip "named:"
+                if named_body.len() < 2 {
+                    let err = DistError::BadFraming {
+                        reason: "named: status too short for NameLen",
+                    };
+                    self.state = HandshakeState::Failed(DistError::BadFraming {
+                        reason: "named: status too short for NameLen",
+                    });
+                    return vec![HandshakeEvent::Closed {
+                        reason: CloseReason::ProtocolError(Box::new(err)),
+                    }];
+                }
+                let name_len = u16::from_be_bytes([named_body[0], named_body[1]]) as usize;
+                if named_body.len() < 2 + name_len + 4 {
+                    let err = DistError::BadFraming {
+                        reason: "named: status too short for name + creation",
+                    };
+                    self.state = HandshakeState::Failed(DistError::BadFraming {
+                        reason: "named: status too short for name + creation",
+                    });
+                    return vec![HandshakeEvent::Closed {
+                        reason: CloseReason::ProtocolError(Box::new(err)),
+                    }];
+                }
+                let name_bytes = &named_body[2..2 + name_len];
+                let creation_bytes = &named_body[2 + name_len..2 + name_len + 4];
+                let creation = u32::from_be_bytes([
+                    creation_bytes[0],
+                    creation_bytes[1],
+                    creation_bytes[2],
+                    creation_bytes[3],
+                ]);
+                match std::str::from_utf8(name_bytes)
+                    .ok()
+                    .and_then(|s| NodeName::parse(s).ok())
+                {
+                    Some(name) => {
+                        self.state = HandshakeState::AwaitingChallenge;
+                        vec![HandshakeEvent::DynamicNameAssigned { name, creation }]
+                    }
+                    None => {
+                        let err = DistError::BadFraming {
+                            reason: "named: status contained invalid node name",
+                        };
+                        self.state = HandshakeState::Failed(DistError::BadFraming {
+                            reason: "named: status contained invalid node name",
+                        });
+                        vec![HandshakeEvent::Closed {
+                            reason: CloseReason::ProtocolError(Box::new(err)),
+                        }]
+                    }
+                }
+            }
+            other => {
+                let err = DistError::BadHandshakeMessage {
+                    tag: TAG_STATUS,
+                    expected: b"ok/nok/alive/not_allowed/named:",
+                };
+                self.state = HandshakeState::Failed(DistError::BadHandshakeMessage {
+                    tag: other.first().copied().unwrap_or(0),
+                    expected: b"ok/nok/alive/not_allowed/named:",
+                });
+                vec![HandshakeEvent::Closed {
+                    reason: CloseReason::ProtocolError(Box::new(err)),
+                }]
+            }
+        }
+    }
+
+    /// Handle `recv_challenge`: tag `'N'`, body contains flags/challenge/creation/name.
+    ///
+    /// Wire shape (body after tag stripped):
+    ///   Flags:u64, Challenge:u32, Creation:u32, NameLen:u16, Name:NameLen
+    ///
+    /// Reference: `dist_util.erl` `recv_challenge_new/2` ~line 932.
+    fn handle_recv_challenge(&mut self, tag: u8, body: &[u8]) -> Vec<HandshakeEvent> {
+        if tag != TAG_SEND_CHALLENGE {
+            let err = DistError::BadHandshakeMessage {
+                tag,
+                expected: &[TAG_SEND_CHALLENGE],
+            };
+            self.state = HandshakeState::Failed(DistError::BadHandshakeMessage {
+                tag,
+                expected: &[TAG_SEND_CHALLENGE],
+            });
+            return vec![HandshakeEvent::Closed {
+                reason: CloseReason::ProtocolError(Box::new(err)),
+            }];
+        }
+
+        // body = Flags:8bytes + Challenge:4bytes + Creation:4bytes + NameLen:2bytes + Name
+        if body.len() < 18 {
+            let err = DistError::Truncated {
+                needed: 18,
+                got: body.len(),
+            };
+            self.state = HandshakeState::Failed(DistError::Truncated {
+                needed: 18,
+                got: body.len(),
+            });
+            return vec![HandshakeEvent::Closed {
+                reason: CloseReason::ProtocolError(Box::new(err)),
+            }];
+        }
+
+        let flags = u64::from_be_bytes(body[0..8].try_into().expect("slice is 8 bytes"));
+        let challenge = u32::from_be_bytes(body[8..12].try_into().expect("slice is 4 bytes"));
+        let creation = u32::from_be_bytes(body[12..16].try_into().expect("slice is 4 bytes"));
+        let name_len =
+            u16::from_be_bytes(body[16..18].try_into().expect("slice is 2 bytes")) as usize;
+
+        if body.len() < 18 + name_len {
+            let err = DistError::Truncated {
+                needed: 18 + name_len,
+                got: body.len(),
+            };
+            self.state = HandshakeState::Failed(DistError::Truncated {
+                needed: 18 + name_len,
+                got: body.len(),
+            });
+            return vec![HandshakeEvent::Closed {
+                reason: CloseReason::ProtocolError(Box::new(err)),
+            }];
+        }
+
+        let name_bytes = &body[18..18 + name_len];
+        let peer_flags = DFlags::from_bits(flags);
+
+        // Validate flags.
+        let mut events = Vec::new();
+        let mut flag_error = false;
+
+        for &flag in MANDATORY_FLAGS {
+            if !peer_flags.contains(flag) {
+                events.push(HandshakeEvent::MissingMandatoryFlag { flag });
+                flag_error = true;
+            }
+        }
+        for &(flag, reason) in REJECTED_FLAGS {
+            if peer_flags.contains(flag) {
+                events.push(HandshakeEvent::BadCapabilities {
+                    reason: format!("{flag:?}: {reason}"),
+                });
+                flag_error = true;
+            }
+        }
+
+        if flag_error {
+            self.state = HandshakeState::Failed(DistError::RequiredFlagMissing {
+                flag: DFlag::Handshake23,
+            });
+            return events;
+        }
+
+        // Validate peer name matches what we expected.
+        let peer_name_str = match std::str::from_utf8(name_bytes) {
+            Ok(s) => s.to_owned(),
+            Err(_) => {
+                let err = DistError::BadFraming {
+                    reason: "peer name in recv_challenge is not valid UTF-8",
+                };
+                self.state = HandshakeState::Failed(DistError::BadFraming {
+                    reason: "peer name in recv_challenge is not valid UTF-8",
+                });
+                events.push(HandshakeEvent::Closed {
+                    reason: CloseReason::ProtocolError(Box::new(err)),
+                });
+                return events;
+            }
+        };
+
+        // Initiator knows who it connected to; verify name matches.
+        if let Some(ref expected) = self.peer_name
+            && expected.to_string() != peer_name_str
+        {
+            let err = DistError::NameMismatch {
+                expected: expected.clone(),
+                got: peer_name_str.clone(),
+            };
+            self.state = HandshakeState::Failed(DistError::NameMismatch {
+                expected: expected.clone(),
+                got: peer_name_str,
+            });
+            events.push(HandshakeEvent::Closed {
+                reason: CloseReason::ProtocolError(Box::new(err)),
+            });
+            return events;
+        }
+
+        // Store peer info.
+        self.peer_flags = Some(peer_flags);
+        self.peer_creation = Some(creation);
+        self.challenge_recv = Some(challenge);
+
+        // Compute and send challenge reply.
+        // Digest = MD5(cookie ++ peer_challenge_as_decimal_string)
+        let digest = gen_digest(&self.cookie, challenge);
+        let our_challenge = self
+            .challenge_sent
+            .expect("challenge_sent always set on initiator");
+        let reply_bytes = encode_send_challenge_reply(our_challenge, &digest);
+
+        self.state = HandshakeState::AwaitingChallengeAck;
+        events.push(HandshakeEvent::WriteBytes(reply_bytes));
+        events
+    }
+
+    /// Handle `recv_challenge_ack`: tag `'a'`, body is 16-byte digest.
+    ///
+    /// Reference: `dist_util.erl` `recv_challenge_ack/3` ~line 1011.
+    fn handle_challenge_ack(&mut self, tag: u8, body: &[u8]) -> Vec<HandshakeEvent> {
+        if tag != TAG_CHALLENGE_ACK {
+            let err = DistError::BadHandshakeMessage {
+                tag,
+                expected: &[TAG_CHALLENGE_ACK],
+            };
+            self.state = HandshakeState::Failed(DistError::BadHandshakeMessage {
+                tag,
+                expected: &[TAG_CHALLENGE_ACK],
+            });
+            return vec![HandshakeEvent::Closed {
+                reason: CloseReason::ProtocolError(Box::new(err)),
+            }];
+        }
+
+        if body.len() < 16 {
+            let err = DistError::Truncated {
+                needed: 16,
+                got: body.len(),
+            };
+            self.state = HandshakeState::Failed(DistError::Truncated {
+                needed: 16,
+                got: body.len(),
+            });
+            return vec![HandshakeEvent::Closed {
+                reason: CloseReason::ProtocolError(Box::new(err)),
+            }];
+        }
+
+        let received_digest: [u8; 16] = body[..16].try_into().expect("slice is 16 bytes");
+        let our_challenge = self
+            .challenge_sent
+            .expect("challenge_sent always set on initiator");
+        let expected_digest = gen_digest(&self.cookie, our_challenge);
+
+        if received_digest != expected_digest {
+            self.state = HandshakeState::Failed(DistError::BadCookieDigest);
+            return vec![HandshakeEvent::AuthFailed {
+                stage: AuthStage::ChallengeAck,
+            }];
+        }
+
+        // Success.
+        let peer_name = self
+            .peer_name
+            .clone()
+            .expect("initiator always knows peer_name");
+        let peer_creation = self.peer_creation.expect("filled during recv_challenge");
+        let negotiated_flags = self.negotiated_flags();
+
+        self.state = HandshakeState::Complete;
+        vec![HandshakeEvent::HandshakeComplete {
+            peer: PeerInfo {
+                name: peer_name,
+                creation: peer_creation,
+            },
+            negotiated_flags,
+        }]
+    }
+
+    // ---- Acceptor path handlers ----
+
+    /// Handle `recv_name`: tag `'N'` (or `'n'` -> reject), body contains
+    /// flags/creation/name.
+    ///
+    /// Wire shape (body after tag stripped):
+    ///   Flags:u64, Creation:u32, NameLen:u16, Name:NameLen
+    ///
+    /// Reference: `dist_util.erl` `recv_name_new/2` ~line 773.
+    fn handle_recv_name(&mut self, tag: u8, body: &[u8]) -> Vec<HandshakeEvent> {
+        if tag == TAG_LEGACY_SEND_NAME {
+            // 'n' packet: OTP 22 or older. Reject.
+            // The legacy body starts with version bytes; try to parse them.
+            let peer_version = if body.len() >= 2 {
+                Some(u16::from_be_bytes([body[0], body[1]]))
+            } else {
+                None
+            };
+            self.state = HandshakeState::Failed(DistError::BadHandshakeMessage {
+                tag: TAG_LEGACY_SEND_NAME,
+                expected: &[TAG_SEND_NAME],
+            });
+            return vec![HandshakeEvent::UnsupportedVersion {
+                peer_supports: peer_version,
+            }];
+        }
+
+        if tag != TAG_SEND_NAME {
+            let err = DistError::BadHandshakeMessage {
+                tag,
+                expected: &[TAG_SEND_NAME],
+            };
+            self.state = HandshakeState::Failed(DistError::BadHandshakeMessage {
+                tag,
+                expected: &[TAG_SEND_NAME],
+            });
+            return vec![HandshakeEvent::Closed {
+                reason: CloseReason::ProtocolError(Box::new(err)),
+            }];
+        }
+
+        // body = Flags:8bytes + Creation:4bytes + NameLen:2bytes + Name
+        if body.len() < 14 {
+            let err = DistError::Truncated {
+                needed: 14,
+                got: body.len(),
+            };
+            self.state = HandshakeState::Failed(DistError::Truncated {
+                needed: 14,
+                got: body.len(),
+            });
+            return vec![HandshakeEvent::Closed {
+                reason: CloseReason::ProtocolError(Box::new(err)),
+            }];
+        }
+
+        let flags = u64::from_be_bytes(body[0..8].try_into().expect("slice is 8 bytes"));
+        let creation = u32::from_be_bytes(body[8..12].try_into().expect("slice is 4 bytes"));
+        let name_len =
+            u16::from_be_bytes(body[12..14].try_into().expect("slice is 2 bytes")) as usize;
+
+        if body.len() < 14 + name_len {
+            let err = DistError::Truncated {
+                needed: 14 + name_len,
+                got: body.len(),
+            };
+            self.state = HandshakeState::Failed(DistError::Truncated {
+                needed: 14 + name_len,
+                got: body.len(),
+            });
+            return vec![HandshakeEvent::Closed {
+                reason: CloseReason::ProtocolError(Box::new(err)),
+            }];
+        }
+
+        let name_bytes = &body[14..14 + name_len];
+        let peer_flags = DFlags::from_bits(flags);
+
+        // Validate flags.
+        let mut events = Vec::new();
+        let mut flag_error = false;
+
+        for &flag in MANDATORY_FLAGS {
+            if !peer_flags.contains(flag) {
+                events.push(HandshakeEvent::MissingMandatoryFlag { flag });
+                flag_error = true;
+            }
+        }
+        for &(flag, reason) in REJECTED_FLAGS {
+            if peer_flags.contains(flag) {
+                events.push(HandshakeEvent::BadCapabilities {
+                    reason: format!("{flag:?}: {reason}"),
+                });
+                flag_error = true;
+            }
+        }
+
+        if flag_error {
+            self.state = HandshakeState::Failed(DistError::RequiredFlagMissing {
+                flag: DFlag::Handshake23,
+            });
+            return events;
+        }
+
+        let peer_name_str = match std::str::from_utf8(name_bytes) {
+            Ok(s) => s.to_owned(),
+            Err(_) => {
+                let err = DistError::BadFraming {
+                    reason: "peer name in send_name is not valid UTF-8",
+                };
+                self.state = HandshakeState::Failed(DistError::BadFraming {
+                    reason: "peer name in send_name is not valid UTF-8",
+                });
+                events.push(HandshakeEvent::Closed {
+                    reason: CloseReason::ProtocolError(Box::new(err)),
+                });
+                return events;
+            }
+        };
+
+        let peer_node = match NodeName::parse(&peer_name_str) {
+            Ok(n) => n,
+            Err(_) => {
+                let err = DistError::BadFraming {
+                    reason: "peer name in send_name is not a valid node name",
+                };
+                self.state = HandshakeState::Failed(DistError::BadFraming {
+                    reason: "peer name in send_name is not a valid node name",
+                });
+                events.push(HandshakeEvent::Closed {
+                    reason: CloseReason::ProtocolError(Box::new(err)),
+                });
+                return events;
+            }
+        };
+
+        self.peer_name = Some(peer_node.clone());
+        self.peer_flags = Some(peer_flags);
+        self.peer_creation = Some(creation);
+        self.challenge_recv = Some(0); // will be filled when we parse challenge_reply
+
+        // Emit send_status("ok") + send_challenge.
+        let status_bytes = encode_send_status(b"ok");
+        let our_challenge = self
+            .challenge_sent
+            .expect("challenge_sent set in accept_with_challenge");
+        let local_name = self.local.node_name.to_string();
+        let challenge_bytes = encode_send_challenge(
+            self.local.dflags.bits(),
+            our_challenge,
+            self.local.creation,
+            &local_name,
+        );
+
+        self.state = HandshakeState::AwaitingChallengeReply;
+        events.push(HandshakeEvent::WriteBytes(status_bytes));
+        events.push(HandshakeEvent::WriteBytes(challenge_bytes));
+        events
+    }
+
+    /// Handle `recv_challenge_reply`: tag `'r'`, body is Challenge:4 + Digest:16.
+    ///
+    /// Reference: `dist_util.erl` `recv_challenge_reply/3` ~line 987.
+    fn handle_challenge_reply(&mut self, tag: u8, body: &[u8]) -> Vec<HandshakeEvent> {
+        if tag != TAG_CHALLENGE_REPLY {
+            let err = DistError::BadHandshakeMessage {
+                tag,
+                expected: &[TAG_CHALLENGE_REPLY],
+            };
+            self.state = HandshakeState::Failed(DistError::BadHandshakeMessage {
+                tag,
+                expected: &[TAG_CHALLENGE_REPLY],
+            });
+            return vec![HandshakeEvent::Closed {
+                reason: CloseReason::ProtocolError(Box::new(err)),
+            }];
+        }
+
+        // body = Challenge:4bytes + Digest:16bytes
+        if body.len() < 20 {
+            let err = DistError::Truncated {
+                needed: 20,
+                got: body.len(),
+            };
+            self.state = HandshakeState::Failed(DistError::Truncated {
+                needed: 20,
+                got: body.len(),
+            });
+            return vec![HandshakeEvent::Closed {
+                reason: CloseReason::ProtocolError(Box::new(err)),
+            }];
+        }
+
+        let peer_challenge = u32::from_be_bytes(body[0..4].try_into().expect("slice is 4 bytes"));
+        let received_digest: [u8; 16] = body[4..20].try_into().expect("slice is 16 bytes");
+
+        // Validate the digest: MD5(cookie ++ our_challenge_as_decimal)
+        let our_challenge = self.challenge_sent.expect("challenge_sent set in accept");
+        let expected_digest = gen_digest(&self.cookie, our_challenge);
+
+        if received_digest != expected_digest {
+            self.state = HandshakeState::Failed(DistError::BadCookieDigest);
+            return vec![HandshakeEvent::AuthFailed {
+                stage: AuthStage::ChallengeReply,
+            }];
+        }
+
+        // Valid. Send challenge_ack: MD5(cookie ++ peer_challenge_as_decimal)
+        let ack_digest = gen_digest(&self.cookie, peer_challenge);
+        let ack_bytes = encode_send_challenge_ack(&ack_digest);
+
+        let peer_name = self.peer_name.clone().expect("filled during recv_name");
+        let peer_creation = self.peer_creation.expect("filled during recv_name");
+        let negotiated_flags = self.negotiated_flags();
+
+        self.state = HandshakeState::Complete;
+        vec![
+            HandshakeEvent::WriteBytes(ack_bytes),
+            HandshakeEvent::HandshakeComplete {
+                peer: PeerInfo {
+                    name: peer_name,
+                    creation: peer_creation,
+                },
+                negotiated_flags,
+            },
+        ]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Wire-format helpers (private)
+// ---------------------------------------------------------------------------
+
+/// Encode a `send_name` frame (initiator -> acceptor).
+///
+/// Wire shape: `[len:u16][N][Flags:u64][Creation:u32][NameLen:u16][Name]`
+///
+/// Reference: `dist_util.erl` `send_name/1` ~line 692.
+fn encode_send_name(flags: u64, creation: u32, name: &str) -> Vec<u8> {
+    let name_bytes = name.as_bytes();
+    let name_len = name_bytes.len() as u16;
+    // Body: tag(1) + flags(8) + creation(4) + name_len(2) + name
+    let body_len: u16 = (1 + 8 + 4 + 2 + name_bytes.len()) as u16;
+    let mut buf = Vec::with_capacity(2 + body_len as usize);
+    buf.extend_from_slice(&body_len.to_be_bytes());
+    buf.push(TAG_SEND_NAME);
+    buf.extend_from_slice(&flags.to_be_bytes());
+    buf.extend_from_slice(&creation.to_be_bytes());
+    buf.extend_from_slice(&name_len.to_be_bytes());
+    buf.extend_from_slice(name_bytes);
+    buf
+}
+
+/// Encode a `send_status` frame (acceptor -> initiator).
+///
+/// Wire shape: `[len:u16][s][StatusBytes]`
+///
+/// Reference: `dist_util.erl` `send_status/2` ~line 1113.
+fn encode_send_status(status: &[u8]) -> Vec<u8> {
+    // Body: tag(1) + status bytes
+    let body_len: u16 = (1 + status.len()) as u16;
+    let mut buf = Vec::with_capacity(2 + body_len as usize);
+    buf.extend_from_slice(&body_len.to_be_bytes());
+    buf.push(TAG_STATUS);
+    buf.extend_from_slice(status);
+    buf
+}
+
+/// Encode a `send_challenge` frame (acceptor -> initiator).
+///
+/// Wire shape: `[len:u16][N][Flags:u64][Challenge:u32][Creation:u32][NameLen:u16][Name]`
+///
+/// NOTE: Challenge comes BEFORE Creation here, unlike `send_name`.
+///
+/// Reference: `dist_util.erl` `send_challenge/2` ~line 711.
+fn encode_send_challenge(flags: u64, challenge: u32, creation: u32, name: &str) -> Vec<u8> {
+    let name_bytes = name.as_bytes();
+    let name_len = name_bytes.len() as u16;
+    // Body: tag(1) + flags(8) + challenge(4) + creation(4) + name_len(2) + name
+    let body_len: u16 = (1 + 8 + 4 + 4 + 2 + name_bytes.len()) as u16;
+    let mut buf = Vec::with_capacity(2 + body_len as usize);
+    buf.extend_from_slice(&body_len.to_be_bytes());
+    buf.push(TAG_SEND_CHALLENGE);
+    buf.extend_from_slice(&flags.to_be_bytes());
+    buf.extend_from_slice(&challenge.to_be_bytes());
+    buf.extend_from_slice(&creation.to_be_bytes());
+    buf.extend_from_slice(&name_len.to_be_bytes());
+    buf.extend_from_slice(name_bytes);
+    buf
+}
+
+/// Encode a `send_challenge_reply` frame (initiator -> acceptor).
+///
+/// Wire shape: `[len:u16][r][Challenge:u32][Digest:16]`
+///
+/// Reference: `dist_util.erl` `send_challenge_reply/3` ~line 725.
+fn encode_send_challenge_reply(challenge: u32, digest: &[u8; 16]) -> Vec<u8> {
+    // Body: tag(1) + challenge(4) + digest(16) = 21
+    let body_len: u16 = 21;
+    let mut buf = Vec::with_capacity(2 + 21);
+    buf.extend_from_slice(&body_len.to_be_bytes());
+    buf.push(TAG_CHALLENGE_REPLY);
+    buf.extend_from_slice(&challenge.to_be_bytes());
+    buf.extend_from_slice(digest);
+    buf
+}
+
+/// Encode a `send_challenge_ack` frame (acceptor -> initiator).
+///
+/// Wire shape: `[len:u16][a][Digest:16]`
+///
+/// Reference: `dist_util.erl` `send_challenge_ack/2` ~line 731.
+fn encode_send_challenge_ack(digest: &[u8; 16]) -> Vec<u8> {
+    // Body: tag(1) + digest(16) = 17
+    let body_len: u16 = 17;
+    let mut buf = Vec::with_capacity(2 + 17);
+    buf.extend_from_slice(&body_len.to_be_bytes());
+    buf.push(TAG_CHALLENGE_ACK);
+    buf.extend_from_slice(digest);
+    buf
+}
+
+/// Compute the MD5 cookie digest.
+///
+/// OTP formula: `md5(cookie_bytes ++ integer_to_list(challenge))`
+///
+/// The cookie is already a string (OTP uses atom_to_list which is byte-equivalent
+/// for ASCII cookies). The challenge is formatted as its ASCII decimal representation.
+///
+/// Reference: `dist_util.erl` `gen_digest/2` line 546-547.
+pub(crate) fn gen_digest(cookie: &str, challenge: u32) -> [u8; 16] {
+    let mut hasher = Md5::new();
+    hasher.update(cookie.as_bytes());
+    hasher.update(challenge.to_string().as_bytes());
+    hasher.finalize().into()
+}
+
+/// Generate a random u32 challenge value.
+///
+/// For production use only. Tests use the deterministic constructors below.
+fn gen_challenge() -> u32 {
+    rand::random()
+}
+
+// ---------------------------------------------------------------------------
+// Test-only constructors (deterministic challenge for reproducible tests)
+// ---------------------------------------------------------------------------
+//
+// These are `pub` so integration tests in `tests/` can use them without
+// a `cfg(test)` gate (which only applies within the crate). The `doc(hidden)`
+// attribute keeps them out of rendered documentation.
+
+impl Handshake {
+    /// Initiator constructor with an explicit challenge value.
+    ///
+    /// Bypasses the random `gen_challenge()` call, making tests deterministic.
+    /// Not intended for production use; marked `#[doc(hidden)]` to signal
+    /// test-only intent.
+    #[doc(hidden)]
+    pub fn with_initiate_challenge(
+        local: HandshakeIdentity,
+        peer_name: NodeName,
+        cookie: &str,
+        peer_creation: u32,
+        dflags: DFlags,
+        challenge: u32,
+    ) -> (Handshake, Vec<u8>) {
+        Self::initiate_with_challenge(local, peer_name, cookie, peer_creation, dflags, challenge)
+    }
+
+    /// Acceptor constructor with an explicit challenge value.
+    ///
+    /// Bypasses the random `gen_challenge()` call, making tests deterministic.
+    /// Not intended for production use; marked `#[doc(hidden)]` to signal
+    /// test-only intent.
+    #[doc(hidden)]
+    pub fn with_accept_challenge(
+        local: HandshakeIdentity,
+        cookie: &str,
+        dflags: DFlags,
+        challenge: u32,
+    ) -> Handshake {
+        Self::accept_with_challenge(local, cookie, dflags, challenge)
+    }
+
+    /// Returns the current state.
+    ///
+    /// Exposed for testing; marked `#[doc(hidden)]`.
+    #[doc(hidden)]
+    pub fn state(&self) -> &HandshakeState {
+        &self.state
     }
 }
