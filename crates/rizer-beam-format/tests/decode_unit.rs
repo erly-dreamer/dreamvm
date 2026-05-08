@@ -378,12 +378,19 @@ fn parse_atom_table_invalid_utf8() {
         (b"ImpT", &[]),
         (b"StrT", &[]),
     ]);
+    // Invalid UTF-8 in an AtU8 name routes to BadAtomConstruction, not
+    // AtomTableMalformed. AtomTableMalformed is reserved for structural
+    // byte-layout failures (truncated payload, bad length fields, etc.);
+    // BadAtomConstruction carries the typed AtomError from rizer-symbols.
     assert!(
         matches!(
             ParsedBeam::parse(&beam).unwrap_err(),
-            BeamError::AtomTableMalformed
+            BeamError::BadAtomConstruction {
+                chunk,
+                ..
+            } if &chunk == b"AtU8"
         ),
-        "expected AtomTableMalformed"
+        "expected BadAtomConstruction for invalid UTF-8 atom name"
     );
 }
 
@@ -912,6 +919,7 @@ fn parse_dbgi_elixir_backend() {
 
     match result {
         Ok(DebugInfo::Elixir {
+            version: _,
             metadata: m,
             specs: s,
         }) => {
@@ -1823,7 +1831,9 @@ fn parse_encode_round_trip() {
     // parse -> encode produces byte-identical output.
     let original = minimal_valid_beam();
     let parsed = ParsedBeam::parse(&original).expect("should parse");
-    let reencoded = parsed.encode();
+    let reencoded = parsed
+        .encode()
+        .expect("encode() should not fail for valid BEAM");
     assert_eq!(
         reencoded, original,
         "encode() should reproduce the original bytes byte-for-byte"

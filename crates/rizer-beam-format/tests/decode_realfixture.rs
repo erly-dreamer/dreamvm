@@ -12,6 +12,13 @@
 //     and Gleam-style atoms in its atom table. Also uses OTP 28+ long-form
 //     AtU8 encoding.
 //
+// Local fixtures (crates/rizer-beam-format/tests/fixtures/):
+//
+//   elixir_simple.beam
+//     Elixir module compiled from elixir_simple.ex by Elixir 1.19.4 on
+//     OTP 28. Exercises the :elixir_erl Dbgi backend and the DebugInfo::Elixir
+//     variant. Compiled with `ELIXIR_ERL_OPTIONS=+fnu elixirc elixir_simple.ex`.
+//
 // The fixtures are embedded with include_bytes! rather than opened at runtime
 // so tests stay sans-io and work in any working directory.
 
@@ -21,6 +28,8 @@ const TEST_SIMPLE: &[u8] = include_bytes!("../../rizer-symbols/tests/fixtures/te
 
 const CROSS_LANG_GLEAM: &[u8] =
     include_bytes!("../../rizer-symbols/tests/fixtures/cross_lang_calls_gleam.beam");
+
+const ELIXIR_SIMPLE: &[u8] = include_bytes!("fixtures/elixir_simple.beam");
 
 // Expected atom tables (1-based order, 0-indexed in the returned slice).
 const TEST_SIMPLE_ATOMS: &[&str] = &[
@@ -304,7 +313,9 @@ fn test_simple_round_trip() {
     // parse(TEST_SIMPLE).encode() must be byte-identical to TEST_SIMPLE.
     // OTP 28+ pads with zeros; the invariant holds for every modern-toolchain BEAM.
     let parsed = ParsedBeam::parse(TEST_SIMPLE).expect("test_simple.beam should parse");
-    let reencoded = parsed.encode();
+    let reencoded = parsed
+        .encode()
+        .expect("encode() should not fail for a valid fixture");
     assert_eq!(
         reencoded, TEST_SIMPLE,
         "encode() should reproduce test_simple.beam byte-for-byte"
@@ -316,7 +327,9 @@ fn cross_lang_gleam_round_trip() {
     // Same invariant for cross_lang_calls_gleam.beam.
     let parsed =
         ParsedBeam::parse(CROSS_LANG_GLEAM).expect("cross_lang_calls_gleam.beam should parse");
-    let reencoded = parsed.encode();
+    let reencoded = parsed
+        .encode()
+        .expect("encode() should not fail for a valid fixture");
     assert_eq!(
         reencoded, CROSS_LANG_GLEAM,
         "encode() should reproduce cross_lang_calls_gleam.beam byte-for-byte"
@@ -425,4 +438,72 @@ fn test_simple_line_decodes_successfully() {
             "line entry {i}: expected 1-based line number, got 0"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// Elixir real-fixture tests
+// ---------------------------------------------------------------------------
+//
+// elixir_simple.beam: compiled from elixir_simple.ex by Elixir 1.19.4 on
+// OTP 28. Exercises the :elixir_erl Dbgi backend. See fixture provenance
+// comment at the top of this file.
+
+#[test]
+fn elixir_simple_parses_successfully() {
+    let parsed = ParsedBeam::parse(ELIXIR_SIMPLE).expect("elixir_simple.beam should parse");
+    assert!(
+        !parsed.chunks().is_empty(),
+        "expected at least one chunk in elixir_simple.beam"
+    );
+    // Elixir module names are OTP atoms like 'Elixir.ElixirSimple'.
+    assert_eq!(
+        parsed.atoms()[0].as_str(),
+        "Elixir.ElixirSimple",
+        "first atom should be the module name"
+    );
+}
+
+#[test]
+fn elixir_simple_dbgi_decodes_as_elixir() {
+    // elixir_simple.beam is compiled from Elixir with debug_info; the Dbgi
+    // chunk uses the :elixir_erl backend with {:elixir_v1, ...} data.
+    let parsed = ParsedBeam::parse(ELIXIR_SIMPLE).expect("elixir_simple.beam should parse");
+    let result = parsed
+        .dbgi()
+        .expect("Dbgi chunk should be present in elixir_simple.beam");
+
+    match result.expect("Dbgi ETF should decode successfully") {
+        DebugInfo::Elixir {
+            version,
+            metadata,
+            specs,
+        } => {
+            assert_eq!(
+                version.as_str(),
+                "elixir_v1",
+                "Elixir Dbgi version should be elixir_v1"
+            );
+            // metadata should be a map (Elixir keyword map at term level).
+            assert!(
+                matches!(metadata, rizer_etf::Term::Map(_)),
+                "expected Term::Map for elixir_erl metadata, got {metadata:?}"
+            );
+            // specs can be a list or nil -- just assert it decoded.
+            let _ = specs;
+        }
+        other => panic!("expected DebugInfo::Elixir for elixir_simple.beam, got {other:?}"),
+    }
+}
+
+#[test]
+fn elixir_simple_round_trip() {
+    // encode() should reproduce elixir_simple.beam byte-for-byte.
+    let parsed = ParsedBeam::parse(ELIXIR_SIMPLE).expect("elixir_simple.beam should parse");
+    let reencoded = parsed
+        .encode()
+        .expect("encode() should not fail for a valid fixture");
+    assert_eq!(
+        reencoded, ELIXIR_SIMPLE,
+        "encode() should reproduce elixir_simple.beam byte-for-byte"
+    );
 }

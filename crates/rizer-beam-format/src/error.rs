@@ -1,4 +1,4 @@
-//! BEAM file parse and decode errors.
+//! BEAM file parse, decode, and encode errors.
 //!
 //! No `panic!` on user input; every malformed byte sequence surfaces
 //! here. See the scope doc's "Out of scope" section for the cases
@@ -9,7 +9,7 @@ use std::fmt;
 
 /// Errors returned by [`crate::ParsedBeam::parse`] and the
 /// structural chunk decoders.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum BeamError {
     /// Input was shorter than the format required at the given
     /// offset; `needed` further bytes were expected.
@@ -23,9 +23,11 @@ pub enum BeamError {
     /// did not match.
     InvalidMagic,
     /// The form-size header named more bytes than the input
-    /// contained. The IFF form length is authoritative; trailing
-    /// bytes after the form size are also rejected through this
-    /// variant when `declared` is the larger of the two.
+    /// contained. The IFF form length is authoritative; the parser
+    /// slices to the declared form end and silently ignores trailing
+    /// bytes past it, matching `beam_lib`'s behaviour (some toolchains
+    /// pad beyond the declared form end). This variant is returned when
+    /// `declared` exceeds `actual`, i.e. the file is genuinely truncated.
     BadFormSize {
         /// Bytes the form-size header named (excludes the FOR1+size
         /// pair itself per IFF convention).
@@ -55,10 +57,19 @@ pub enum BeamError {
     /// present. Atoms are required by every real BEAM and absence
     /// signals a stripped or malformed file.
     AtomTableMissing,
-    /// The atom table chunk was present but its bytes did not
-    /// decode (truncated payload, bad atom-name length, invalid
-    /// UTF-8 in `AtU8`, etc.).
+    /// The atom table chunk was present but its byte layout was
+    /// structurally invalid (truncated payload, bad atom-name length,
+    /// bounds overflow in entry walk, etc.).
     AtomTableMalformed,
+    /// An atom name in the table failed construction -- invalid
+    /// UTF-8 for an `AtU8` chunk, or a name that exceeds the
+    /// atom-length cap imposed by `rizer-symbols`.
+    BadAtomConstruction {
+        /// Chunk id whose payload triggered the failure.
+        chunk: [u8; 4],
+        /// Underlying atom-construction error.
+        source: rizer_symbols::AtomError,
+    },
     /// One of the OTP-mandatory chunks (`Code`, `ExpT`, `ImpT`,
     /// `StrT`) was not present.
     MandatoryChunkMissing {
@@ -73,22 +84,15 @@ pub enum BeamError {
         /// Underlying ETF decoder error.
         source: rizer_etf::DecodeError,
     },
-    /// Atom construction failed during chunk decoding (length cap
-    /// exceeded or invalid encoding for the chunk's expected
-    /// encoding).
-    AtomConstruction {
-        /// Chunk id whose payload caused the failed construction.
-        chunk: [u8; 4],
-        /// Underlying atom-construction error.
-        source: rizer_symbols::AtomError,
-    },
     /// `flate2` decompression of a compressed payload (today, only
-    /// `LitT` from OTP <= 27) failed.
+    /// `LitT` from OTP <= 27) failed. The underlying `io::Error`
+    /// from the `ZlibDecoder` is preserved as the error source via
+    /// `Arc` so the enum remains `Clone` (`io::Error` is not `Clone`).
     Decompress {
         /// Chunk id whose payload could not be decompressed.
         chunk: [u8; 4],
-        /// Decompressor error message.
-        message: String,
+        /// Underlying decompressor I/O error.
+        source: std::sync::Arc<std::io::Error>,
     },
     /// A chunk payload had an unexpected term shape -- e.g., a
     /// `Dbgi` payload that did not match `{debug_info_v1, Backend,
@@ -99,6 +103,31 @@ pub enum BeamError {
         /// Free-text detail; intended for diagnostics, not for
         /// match arms.
         detail: String,
+    },
+    /// The Line chunk's version field carries a value this decoder
+    /// does not support. OTP emits version 0 exclusively (per
+    /// `build_line_table/2` in `lib/compiler/src/beam_asm.erl`);
+    /// higher values are reserved for future OTP revisions.
+    UnsupportedLineTableVersion(u32),
+}
+
+/// Errors returned by [`crate::ParsedBeam::encode`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EncodeError {
+    /// The computed IFF form size exceeded the 4 GiB `u32::MAX`
+    /// limit. BEAM files this large are not representable in the
+    /// IFF wire format.
+    FormSizeOverflow {
+        /// Computed form size (in bytes) that overflowed `u32::MAX`.
+        size: usize,
+    },
+    /// A single chunk's payload length exceeded `u32::MAX`. BEAM
+    /// chunk sizes are stored as 32-bit big-endian values.
+    ChunkSizeOverflow {
+        /// Chunk id of the oversized chunk.
+        id: crate::iff::ChunkId,
+        /// Payload length (in bytes) that overflowed `u32::MAX`.
+        size: usize,
     },
 }
 
@@ -128,7 +157,16 @@ impl fmt::Display for BeamError {
                 )
             }
             Self::AtomTableMissing => f.write_str("BEAM has neither an AtU8 nor an Atom chunk"),
-            Self::AtomTableMalformed => f.write_str("atom table payload was malformed"),
+            Self::AtomTableMalformed => {
+                f.write_str("atom table payload was structurally malformed")
+            }
+            Self::BadAtomConstruction { chunk, source } => {
+                write!(
+                    f,
+                    "atom construction in chunk {:?} failed: {source}",
+                    String::from_utf8_lossy(chunk)
+                )
+            }
             Self::MandatoryChunkMissing { id } => {
                 write!(
                     f,
@@ -143,17 +181,10 @@ impl fmt::Display for BeamError {
                     String::from_utf8_lossy(chunk)
                 )
             }
-            Self::AtomConstruction { chunk, source } => {
+            Self::Decompress { chunk, source } => {
                 write!(
                     f,
-                    "atom construction in chunk {:?} failed: {source}",
-                    String::from_utf8_lossy(chunk)
-                )
-            }
-            Self::Decompress { chunk, message } => {
-                write!(
-                    f,
-                    "decompression in chunk {:?} failed: {message}",
+                    "decompression in chunk {:?} failed: {source}",
                     String::from_utf8_lossy(chunk)
                 )
             }
@@ -164,6 +195,12 @@ impl fmt::Display for BeamError {
                     String::from_utf8_lossy(chunk)
                 )
             }
+            Self::UnsupportedLineTableVersion(v) => {
+                write!(
+                    f,
+                    "unsupported Line chunk version {v} (expected 0, per OTP beam_asm.erl)"
+                )
+            }
         }
     }
 }
@@ -172,8 +209,31 @@ impl std::error::Error for BeamError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::EtfDecode { source, .. } => Some(source),
-            Self::AtomConstruction { source, .. } => Some(source),
+            Self::BadAtomConstruction { source, .. } => Some(source),
+            Self::Decompress { source, .. } => Some(source.as_ref()),
             _ => None,
         }
     }
 }
+
+impl fmt::Display for EncodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::FormSizeOverflow { size } => {
+                write!(
+                    f,
+                    "BEAM form size {size} exceeds u32::MAX (4 GiB) -- not representable in IFF"
+                )
+            }
+            Self::ChunkSizeOverflow { id, size } => {
+                write!(
+                    f,
+                    "chunk {:?} payload size {size} exceeds u32::MAX -- not representable in IFF",
+                    String::from_utf8_lossy(id)
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for EncodeError {}

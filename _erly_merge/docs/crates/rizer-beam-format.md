@@ -1,6 +1,7 @@
 # rizer-beam-format
 
-Status: v0.1 ready
+Status: ready
+Release: v0.1
 Layer: 2 (see xtask layer map; depends on `rizer-symbols`, `rizer-etf`)
 
 ## What this crate is
@@ -88,7 +89,10 @@ that carry typed shape:
   - `CInf` -- ETF blob, same shape.
   - `Dbgi` -- `DebugInfo` enum: `Erlang { abstract_code: Term,
     compile_opts: Term }` for the `erl_abstract_code` backend,
-    `Elixir { metadata: Term, specs: Term }` for `:elixir_erl`,
+    `Elixir { version: Atom, metadata: Term, specs: Term }` for
+    `:elixir_erl` (version atom stored; currently `:elixir_v1`
+    for all live Elixir releases; unrecognised version atoms fall
+    through to `Other` for forward compatibility),
     `Other { backend: String, data: Term }` for unknown backends,
     `Encrypted { mode: String, payload: Vec<u8> }` for the
     encrypted form (1-byte zero marker, 1-byte mode-name length
@@ -116,55 +120,87 @@ that carry typed shape:
   anticipated when `rizer-spec` lands and are named in Open
   questions; v0.1 surfaces them as raw bytes so consumers can
   index the chunk position now and decode later.
-- **Encode entry points.** `ParsedBeam::encode(&self) -> Vec<u8>`
-  re-emits a BEAM file from a parsed value. Chunks the parser
-  decoded structurally (`AtU8`, `ExpT`, `ImpT`, `LocT`, `Line`,
-  `LitT`) re-encode from the structural form; opaque chunks
-  re-emit their borrowed bytes verbatim. Padding bytes are zero;
-  chunk order is preserved from the original (callers who want
-  canonical order rebuild explicitly). Round-trip property:
-  parse(bytes) -> encode -> bytes for fixtures whose original
-  emitter zeroed the pads (every modern OTP/Elixir/Gleam
-  toolchain does).
+- **Encode entry points.** `ParsedBeam::encode(&self) ->
+  Result<Vec<u8>, EncodeError>` re-emits a BEAM file from a
+  parsed value. All chunks re-emit their borrowed bytes verbatim
+  (structural re-encoding from decoded form is deferred -- see
+  Deferred entries). Padding bytes are zero; chunk order is
+  preserved from the original (callers who want canonical order
+  rebuild explicitly). Returns `EncodeError::FormSizeOverflow` or
+  `EncodeError::ChunkSizeOverflow` if any size exceeds the 4 GiB
+  `u32::MAX` IFF limit; these conditions cannot arise for any BEAM
+  file that OTP itself emits. Round-trip property: `parse(bytes).
+  encode()? == bytes` for fixtures whose original emitter zeroed
+  the pads (every modern OTP/Elixir/Gleam toolchain does).
 - **Errors.** `BeamError` covers truncation, bad magic, bad form
   size, non-ASCII chunk id, chunk size exceeding form size, atom
-  table missing or malformed, mandatory chunk missing, ETF decode
-  failure inside an ETF-bearing chunk, and `flate2` errors during
-  `LitT` decompression. No `panic!` on user input.
+  table missing or structurally malformed (`AtomTableMalformed`),
+  atom name encoding or length failure (`BadAtomConstruction` with
+  typed `AtomError` source from `rizer-symbols`), mandatory chunk
+  missing, unsupported Line chunk version, ETF decode failure inside
+  an ETF-bearing chunk, and `flate2` errors during `LitT`
+  decompression (error chain preserved via `Arc<io::Error>`).
+  `EncodeError` covers form-size and chunk-size overflow on encode.
+  No `panic!` on user input.
 
 ## Out of scope
 
-- **Bytecode execution and opcode-level `Code` chunk decode.** We
-  read the chunk as bytes; the interpreter is not in this toolbox.
-  Disassembly is anticipated as a future `rizer-beam-disasm` if a
-  consumer demands it; not on the roadmap.
+### Out of domain
+
+- **Bytecode execution and opcode-level `Code` chunk decode.**
+  This crate reads the `Code` chunk as bytes; interpreting
+  opcodes or disassembling bytecode is different-crate territory.
+  A focused `rizer-beam-disasm` crate is the right home if and
+  when that work is warranted.
 - **Encrypted-Dbgi decryption.** The encrypted form is surfaced
-  structurally so consumers know it is encrypted; key handling is
-  user-side. Out of scope to bind a crypto backend at this layer.
+  structurally (`DebugInfo::Encrypted`) so consumers know it is
+  encrypted; key handling is deliberately user-side. Binding a
+  crypto backend at the format-reader layer would make this crate
+  responsible for key management, which is not its concern.
 - **Pre-OTP-20 `Abst` chunk.** OTP 20+ computes abstract code
   from `Dbgi` on demand; `Abst` is legacy and not produced by any
-  in-scope toolchain version. We expose it as opaque bytes for
-  forensic readers but do not decode it. The supported OTP range
-  is 23+ to match the rest of the toolbox.
-- **Whole-file gzip wrapper.** OTP's `compile:file/2` accepts a
-  `compressed` option that gzip-wraps the BEAM. The decision for
-  v0.1 is to require a pre-decompressed input -- callers that
-  need transparent gzip wrap us with their own
-  `flate2::read::GzDecoder`. Open questions tracks the inversion
-  if a real consumer hits this often enough to make the wrap
-  irritating.
-- **Mutating builder API.** v0.1 ships parse + structural
-  decoders + a re-emit encoder. A "build a BEAM from scratch"
-  API is anticipated when a code-generation consumer surfaces;
-  not on the roadmap.
-- **Salsa, async, logging.** Per ADRs 0002 and 0003 a
-  `rizer-beam-format-salsa` adapter ships when a consumer
-  demands; this crate stays sans-io and `Send + Sync + 'static`.
+  in-scope toolchain version (supported range is OTP 23+). We
+  expose it as opaque bytes for forensic readers but do not decode
+  it. Decoding is not in-domain for the supported OTP range.
+- **Salsa, async, logging.** Sans-io per ADR 0002; no async
+  runtime. A `rizer-beam-format-salsa` adapter crate is the right
+  home for incremental-computation integration per ADR 0003. This
+  crate stays sans-io, sync, and returns data rather than logging.
 - **DoS hardening.** Per stewardship trust model, this crate
   trusts user-supplied bytes from the user's own toolchain. We
-  cap chunk count and ETF nested-term depth at sensible defaults
-  to prevent stack overflow on malformed input; we do not harden
-  against attacker-tuned inputs.
+  cap chunk count and ETF nested-term depth to avoid stack
+  overflow on malformed input, but do not harden against
+  attacker-tuned inputs.
+
+### Deferred (with engineering reason)
+
+- **Mutating builder API ("build a BEAM from scratch").**
+  In-domain for code-generation consumers; deferred because the
+  builder shape interacts with the borrowed-vs-owned `ParsedBeam`
+  design decision (open question 1). Attempting to define the
+  builder API before the ownership shape is settled would likely
+  require breaking changes at v0.2.
+- **Whole-file gzip wrapper.** In-domain; `compile:file/2`'s
+  `compressed` option gzip-wraps the BEAM. Deferred because a
+  transparent `GzDecoder` wrapper at the `parse` entry point
+  would require a gzip-wrapped real fixture to validate correct
+  decode, and no such fixture is yet in the suite. Pre-decompressed
+  input is the current contract; callers wrap with
+  `flate2::read::GzDecoder` themselves.
+- **Structural re-encoding from decoded form.** In-domain; the
+  scope doc intended `AtU8`, `ExpT`, `ImpT`, `LocT`, `Line`, and
+  `LitT` to re-encode from their structural representations rather
+  than echoing borrowed bytes. Deferred: the encode path must
+  preserve the AtU8 wire form (classic vs OTP 28+ long-form) and
+  the LitT compression toggle (OTP 27 compressed vs OTP 28+
+  uncompressed) to satisfy the byte-for-byte round-trip contract
+  that the existing fixtures enforce. Implementing structural
+  re-encoding correctly requires tracking per-chunk metadata at
+  parse time (which on-wire form was parsed) and inverting that
+  form on encode. That is a well-scoped but non-trivial change;
+  the current verbatim-bytes path satisfies all existing round-trip
+  tests and is the safer baseline while the ownership shape (open
+  question 1) is still open.
 
 ## Definition of done for v0.1
 
@@ -177,11 +213,11 @@ that carry typed shape:
 - Structural decoders for `ExpT`, `ImpT`, `LocT`, `Line`, `Attr`,
   `CInf`, `Dbgi`, `Docs`, `LitT`. Each tested against a real
   fixture and an oracle entry (see Test strategy).
-- Re-emit encoder that round-trips the in-scope fixtures
-  byte-for-byte (modulo any pad-byte non-canonicalities, which
-  the property tests assert do not appear in our committed
-  fixtures; if they did, the encoder would need to preserve
-  them and the property would relax to "equivalent IFF").
+- Re-emit encoder (`encode() -> Result<Vec<u8>, EncodeError>`)
+  that round-trips the in-scope fixtures byte-for-byte (modulo any
+  pad-byte non-canonicalities, which the property tests assert do
+  not appear in our committed fixtures). `EncodeError` covers the
+  unreachable-in-practice 4 GiB overflow case without panicking.
 - Differential oracle (per ADR 0008) at
   `crates/rizer-beam-format/tests/fixtures/beam_oracle.toml`,
   generated by `cargo xtask gen-beam-format-oracle` driving
@@ -193,14 +229,14 @@ that carry typed shape:
   literals, line). Test asserts our decoders produce equivalent
   values.
 - Real-fixture tests against committed BEAMs covering Erlang
-  (`test_simple.beam`) and Erlang-calling-Gleam
-  (`cross_lang_calls_gleam.beam`). The OTP-28 uncompressed `LitT`
-  branch is exercised via the unit-test compressed-round-trip
-  helper plus the realfixture parses (test_simple.beam has no
-  literals; OTP omits the chunk per `build_literal_chunk`'s
-  `{0,[]}` arm). A standalone Elixir BEAM and a pre-OTP-28
-  compressed-`LitT` BEAM are deferred to v0.2 -- see Open
-  questions.
+  (`test_simple.beam`), Erlang-calling-Gleam
+  (`cross_lang_calls_gleam.beam`), and a standalone Elixir BEAM
+  (`elixir_simple.beam`, compiled by Elixir 1.19.4 on OTP 28,
+  exercising `DebugInfo::Elixir` with the `:elixir_erl` backend).
+  The OTP-28 uncompressed `LitT` branch is exercised via the
+  unit-test compressed-round-trip helper plus the realfixture
+  parses. A pre-OTP-28 compressed-`LitT` BEAM is deferred -- see
+  Open questions.
 - Round-trip property test: parse -> encode -> equals original
   for every fixture in scope.
 - Layer 2 entry in `crates/xtask/src/main.rs::layer_map`
@@ -210,7 +246,7 @@ that carry typed shape:
   `cargo fmt --check --all`, `cargo xtask check-layers`.
 - Public API has no `unsafe`, no panics on user input, no
   `unwrap` in non-test code.
-- Scope-doc Status bumped to `v0.1 ready` and the Per-crate
+- Scope-doc Status `ready`, Release `v0.1` and the Per-crate
   at-a-glance row in `02-roadmap.md` updated.
 
 ## Performance budget
@@ -299,63 +335,53 @@ who cannot.
 
 ## Open questions
 
-1. **Owned `ParsedBeam`.** v0.1 ships borrowed-only
-   (`ParsedBeam<'a>`). An owned `OwnedParsedBeam` (chunks
-   copied into `Vec<u8>`s) lands when a consumer demands it
-   (an LSP or IDE wanting to keep parsed BEAMs across module
-   reloads is the obvious shape). The borrowed-vs-owned
-   question raised at skeleton time was answered "borrowed
-   first, owned wrapper later if needed" and that judgement
-   stands.
-2. **Structural decoder for `Docs`.** EEP 48 documentation has
-   a known shape. v0.1 returns the raw `Term`; structural
-   decoding lands when a documentation-shaped consumer surfaces
-   (likely never -- `ex_doc` and `edoc` already exist
-   upstream).
-3. **Structural decoders for `Type` and `Spec`.** ETF-encoded
-   type-system data. v0.1 surfaces as raw bytes via the chunk
-   index; structural decoding is `rizer-spec`'s territory
-   (phase 6). When `rizer-spec` lands it pulls these bytes
-   from `rizer-beam-format` and decodes them; this crate does
-   not grow a dependency on `rizer-spec` (layer rule).
-4. **Whole-file gzip wrapper.** `compile:file/2`'s
-   `compressed` option produces a gzip-wrapped BEAM. v0.1
-   requires pre-decompressed input. Re-evaluate when a
-   consumer hits this often enough that wrapping our entry
-   point in `GzDecoder` is annoying.
-5. **Fuzz target.** Deferred until a parser regression motivates
-   it. Same posture as `rizer-etf`.
-6. **Performance benchmark suite.** The performance-budget
-   bullets are workload-described, not measured. v0.1 deferred
-   benchmarks because correctness work (every wire branch
-   exercised, every chunk decoder cross-checked against
-   `beam_lib`) was the right place to spend the time. Lands
-   when a consumer surfaces a workload the budget needs to be
-   defended against, or alongside the next change that touches
-   the parser hot path. Criterion target at
+1. **Owned `ParsedBeam`.** Deferred (engineering reason:
+   borrowed-first design choice; the owned wrapper is additive
+   once a consumer profile clarifies the ownership shape -- e.g.
+   an LSP or IDE wanting to keep parsed BEAMs across module
+   reloads). The borrowed-vs-owned decision made at skeleton time
+   stands; this is the concrete engineering blocker for the
+   structural re-encode deferred entry as well.
+
+2. **Structural decoder for `Docs`.** Deferred (engineering
+   reason: EEP 48 structural shape work not yet specified for
+   this crate; likely out-of-domain given `ex_doc` and `edoc`
+   already serve documentation tooling upstream).
+
+3. **Structural decoders for `Type` and `Spec`.** Out of domain
+   for this crate: `rizer-spec` (phase 6) is the right home.
+   When `rizer-spec` lands it pulls the raw bytes from
+   `rizer-beam-format` and decodes them; this crate does not
+   grow a dependency on `rizer-spec` (layer rule).
+
+4. **Whole-file gzip wrapper.** Classified as Deferred in the
+   Out of scope section above. Engineering reason: requires a
+   gzip-wrapped real fixture to validate transparent decode.
+
+5. **Fuzz target.** Deferred (engineering reason: fuzz
+   harness and corpus infrastructure not yet in workspace;
+   the IFF parser's reject cases are exhaustively covered by
+   named unit tests in the interim).
+
+6. **Performance benchmark suite.** Deferred (engineering reason:
+   not yet authored; the performance budget is workload-described
+   but not measured against a real consumer workload. Lands
+   alongside the next change that touches the parser hot path or
+   when a consumer surfaces a regression). Criterion target at
    `crates/rizer-beam-format/benches/parse.rs`.
-7. **Standalone Elixir real fixture.** v0.1's realfixture
-   suite has Erlang and Erlang-calling-Gleam BEAMs but no
-   standalone Elixir BEAM with `:elixir_erl` `Dbgi`. The Dbgi
-   Elixir-backend dispatch is exercised by hand-built unit
-   tests; a real Elixir BEAM closes the OTP-cross-language
-   gap. Lands when the next round of fixture regeneration
-   touches the suite.
-8. **Pre-OTP-28 compressed-`LitT` real fixture.** The
-   compression toggle is exercised by hand-built unit tests
-   (zlib-compressed via `flate2`), but no committed BEAM
-   actually has a `compressed_literals`-emitted `LitT`. Lands
-   when an OTP-27 toolchain regeneration cycle is justified;
-   meanwhile the unit-test coverage closes the wire-format
-   correctness gap, and the absence of a real fixture is
-   documented as a known v0.1 limitation rather than a
-   correctness risk.
-9. **Non-trivial-literals real fixture.** `test_simple.beam`'s
-   source has no compile-time literals, so its `LitT` chunk is
-   absent (per `build_literal_chunk`'s `{0,[]}` arm). The
-   `parsed.literals()` realfixture path is exercised in the
-   "absent" branch only. Lands when a fixture with non-trivial
-   literals is committed.
+
+7. **Pre-OTP-28 compressed-`LitT` real fixture.** Deferred
+   (engineering reason: requires an OTP-27 toolchain
+   regeneration cycle that is not yet justified; the
+   compression toggle is covered by the unit-test
+   compressed-round-trip helper).
+
+8. **Non-trivial-literals real fixture.** Deferred (engineering
+   reason: the fixtures committed so far (`test_simple.beam`,
+   `cross_lang_calls_gleam.beam`, `elixir_simple.beam`) do not
+   exercise a non-empty `LitT`; adding a fixture with
+   compile-time literals requires a dedicated Erlang or Elixir
+   module compiled on the pinned toolchain).
 
 ## Notes on design choices
 

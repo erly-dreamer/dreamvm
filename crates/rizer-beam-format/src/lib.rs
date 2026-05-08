@@ -22,5 +22,5 @@ mod error;
 mod iff;
 
 pub use chunk::{DebugInfo, Export, Import, LineEntry, LineTable, Local};
-pub use error::BeamError;
+pub use error::{BeamError, EncodeError};
 pub use iff::{ChunkId, ParsedBeam, RawChunk};

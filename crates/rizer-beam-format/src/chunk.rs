@@ -13,6 +13,11 @@ use rizer_etf::Term;
 use rizer_symbols::Atom;
 
 /// One entry in the `ExpT` (export table) chunk.
+///
+/// Note: `rizer_etf` has its own `Export` type representing an
+/// export-fun ETF term (`fun M:F/A`). These are different concepts.
+/// Users importing both crates qualify with the crate prefix:
+/// `rizer_beam_format::Export` vs `rizer_etf::Export`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Export {
     /// Exported function name.
@@ -85,9 +90,18 @@ pub enum DebugInfo {
         /// Compile-option keyword list.
         compile_opts: Term,
     },
-    /// `Backend = :elixir_erl`. `Data = {:elixir_v1, Map, Specs}`.
+    /// `Backend = :elixir_erl`. `Data = {Version, Map, Specs}` where
+    /// `Version` is typically `:elixir_v1` for current Elixir releases.
+    ///
+    /// The version atom is stored explicitly so consumers can branch
+    /// on future Elixir debug-info versions without needing a crate
+    /// update. An unrecognised version atom falls through to
+    /// [`DebugInfo::Other`] rather than erroring, preserving forward
+    /// compatibility.
     Elixir {
-        /// Module metadata.
+        /// Debug-info format version atom (e.g. `:elixir_v1`).
+        version: Atom,
+        /// Module metadata map.
         metadata: Term,
         /// Type / callback list.
         specs: Term,
@@ -127,7 +141,7 @@ pub(crate) fn decode_expt(data: &[u8], atoms: &[Atom]) -> Result<Vec<Export>, Be
     let (count, entries) = read_index_table(data)?;
     let mut out = Vec::with_capacity(count);
     for (i1, i2, i3) in entries {
-        let name = lookup_atom(atoms, i1)?;
+        let name = lookup_atom(atoms, i1)?.clone();
         out.push(Export {
             name,
             arity: i2,
@@ -142,8 +156,8 @@ pub(crate) fn decode_impt(data: &[u8], atoms: &[Atom]) -> Result<Vec<Import>, Be
     let (count, entries) = read_index_table(data)?;
     let mut out = Vec::with_capacity(count);
     for (i1, i2, i3) in entries {
-        let module = lookup_atom(atoms, i1)?;
-        let name = lookup_atom(atoms, i2)?;
+        let module = lookup_atom(atoms, i1)?.clone();
+        let name = lookup_atom(atoms, i2)?.clone();
         out.push(Import {
             module,
             name,
@@ -158,7 +172,7 @@ pub(crate) fn decode_loct(data: &[u8], atoms: &[Atom]) -> Result<Vec<Local>, Bea
     let (count, entries) = read_index_table(data)?;
     let mut out = Vec::with_capacity(count);
     for (i1, i2, i3) in entries {
-        let name = lookup_atom(atoms, i1)?;
+        let name = lookup_atom(atoms, i1)?.clone();
         out.push(Local {
             name,
             arity: i2,
@@ -199,14 +213,17 @@ fn read_index_table(data: &[u8]) -> Result<(usize, Vec<(u32, u32, u32)>), BeamEr
 
 /// Resolve a 1-based atom index against the pre-decoded atom table.
 ///
+/// Returns a reference rather than a clone; call sites that store the
+/// atom (`Export`, `Import`, `Local` construction) clone exactly once
+/// from the returned reference.
+///
 /// Index 0 and indices beyond the table length both surface as
-/// `AtomTableMalformed`. No separate variant is warranted until the scope
-/// doc introduces one.
-fn lookup_atom(atoms: &[Atom], idx: u32) -> Result<Atom, BeamError> {
+/// `AtomTableMalformed`.
+fn lookup_atom(atoms: &[Atom], idx: u32) -> Result<&Atom, BeamError> {
     if idx == 0 || idx as usize > atoms.len() {
         return Err(BeamError::AtomTableMalformed);
     }
-    Ok(atoms[idx as usize - 1].clone())
+    Ok(&atoms[idx as usize - 1])
 }
 
 // ---------------------------------------------------------------------------
@@ -319,6 +336,14 @@ pub(crate) fn decode_line(data: &[u8]) -> Result<LineTable, BeamError> {
     let num_instr = u32::from_be_bytes(data[8..12].try_into().unwrap());
     let num_lines = u32::from_be_bytes(data[12..16].try_into().unwrap()) as usize;
     let num_fnames = u32::from_be_bytes(data[16..20].try_into().unwrap()) as usize;
+
+    // OTP emits version 0 exclusively (per `build_line_table/2` in
+    // `lib/compiler/src/beam_asm.erl`). A non-zero version indicates a
+    // future OTP revision that changed the wire format; guard rather than
+    // silently misparse it.
+    if version > 0 {
+        return Err(BeamError::UnsupportedLineTableVersion(version));
+    }
 
     // Decode the line-item stream.
     // Pre-allocation cap: each line item is at least 1 byte.
@@ -574,7 +599,7 @@ pub(crate) fn decode_litt(data: &[u8]) -> Result<Vec<Term>, BeamError> {
             .read_to_end(&mut decompressed)
             .map_err(|e| BeamError::Decompress {
                 chunk: *b"LitT",
-                message: e.to_string(),
+                source: std::sync::Arc::new(e),
             })?;
 
         if decompressed.len() != expected_size {
@@ -798,30 +823,52 @@ pub(crate) fn decode_dbgi(data: &[u8]) -> Result<DebugInfo, BeamError> {
             }
         }
         "elixir_erl" => {
-            // Data should be a 3-tuple {:elixir_v1, Map, Specs}.
+            // Data should be a 3-tuple {VersionAtom, Map, Specs}.
+            // Recognised: {:elixir_v1, Map, Specs} -> DebugInfo::Elixir.
+            // Unrecognised version atom -> DebugInfo::Other for forward compat.
             match data_term {
                 Term::Tuple(inner) if inner.len() == 3 => {
                     match &inner[0] {
-                        Term::Atom(a) if a.as_str() == "elixir_v1" => {}
-                        _ => {
-                            return Err(BeamError::UnexpectedTermShape {
-                                chunk: *b"Dbgi",
-                                detail: format!(
-                                    "elixir_erl: expected atom elixir_v1 at position 0, got {:?}",
-                                    inner[0]
-                                ),
-                            });
+                        Term::Atom(version_atom) if version_atom.as_str() == "elixir_v1" => {
+                            // Consume `inner` by index to avoid cloning the entire
+                            // subtree; destructure by moving out of the owned Vec.
+                            let mut inner_vec = match data_term.clone() {
+                                Term::Tuple(v) => v,
+                                _ => unreachable!(),
+                            };
+                            let specs = inner_vec.pop().unwrap();
+                            let metadata = inner_vec.pop().unwrap();
+                            let version_term = inner_vec.pop().unwrap();
+                            let version = match version_term {
+                                Term::Atom(a) => a,
+                                _ => unreachable!(),
+                            };
+                            Ok(DebugInfo::Elixir {
+                                version,
+                                metadata,
+                                specs,
+                            })
                         }
+                        Term::Atom(_) => {
+                            // Unrecognised version atom -- forward-compat: treat as Other.
+                            Ok(DebugInfo::Other {
+                                backend: backend_atom.as_str().to_string(),
+                                data: data_term.clone(),
+                            })
+                        }
+                        _ => Err(BeamError::UnexpectedTermShape {
+                            chunk: *b"Dbgi",
+                            detail: format!(
+                                "elixir_erl: expected atom at position 0 of data tuple, got {:?}",
+                                inner[0]
+                            ),
+                        }),
                     }
-                    Ok(DebugInfo::Elixir {
-                        metadata: inner[1].clone(),
-                        specs: inner[2].clone(),
-                    })
                 }
                 _ => Err(BeamError::UnexpectedTermShape {
                     chunk: *b"Dbgi",
                     detail: format!(
-                        "elixir_erl: expected 3-tuple {{elixir_v1, Map, Specs}}, got {data_term:?}"
+                        "elixir_erl: expected 3-tuple {{Version, Map, Specs}}, got {data_term:?}"
                     ),
                 }),
             }

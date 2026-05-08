@@ -17,7 +17,7 @@
 use crate::chunk::{
     decode_dbgi, decode_etf_blob, decode_expt, decode_impt, decode_line, decode_litt, decode_loct,
 };
-use crate::error::BeamError;
+use crate::error::{BeamError, EncodeError};
 use rizer_etf::Term;
 use rizer_symbols::Atom;
 
@@ -225,10 +225,14 @@ impl<'a> ParsedBeam<'a> {
 
     /// Decoded `Line` chunk, or `None` if absent.
     ///
-    /// BEAMs compiled with stripped line info (e.g. `+no_debug_info` or
-    /// `+strip`) do not include a `Line` chunk; this returns `None` in that
-    /// case. When the chunk is present but its payload is malformed, the inner
-    /// `Result` carries the error.
+    /// Whether a `Line` chunk is present depends on the compiler option set,
+    /// not on `+no_debug_info`. `+no_debug_info` (also written as
+    /// `no_debug_info`) strips the `Dbgi` chunk; it does not control `Line`.
+    /// The `slim` option (OTP 25+) omits `Line` as part of its size-optimised
+    /// output. Modules compiled without any line-number options include a
+    /// `Line` chunk; modules built with `+slim` do not.
+    /// Reference: `build_line_table/2` and the `slim` branch in
+    /// `lib/compiler/src/beam_asm.erl`.
     pub fn lines(&self) -> Option<Result<crate::chunk::LineTable, BeamError>> {
         self.chunk(b"Line").map(|c| decode_line(c.data))
     }
@@ -263,28 +267,48 @@ impl<'a> ParsedBeam<'a> {
     /// Chunks re-emit their borrowed bytes verbatim. Padding bytes
     /// are zero; chunk order is preserved from the original.
     ///
-    /// Round-trip property: `parse(bytes).encode() == bytes` for any
+    /// Returns [`EncodeError::FormSizeOverflow`] or
+    /// [`EncodeError::ChunkSizeOverflow`] if the total form size or any
+    /// individual chunk payload exceeds the 4 GiB `u32::MAX` IFF limit.
+    /// These conditions cannot arise for any BEAM file that OTP itself
+    /// would emit, but the Result signature avoids a panic at the
+    /// encode boundary.
+    ///
+    /// Round-trip property: `parse(bytes).encode()? == bytes` for any
     /// fixture whose original emitter zeroed the pad bytes (every
     /// modern OTP/Elixir/Gleam toolchain does).
-    pub fn encode(&self) -> Vec<u8> {
+    pub fn encode(&self) -> Result<Vec<u8>, EncodeError> {
         // pad_len(n): number of zero bytes needed to align n to 4 bytes.
         fn pad_len(n: usize) -> usize {
             (4 - n % 4) % 4
         }
 
-        // Total bytes for one chunk on the wire: id(4) + size(4) + payload + pad.
-        let chunk_wire_len = |c: &RawChunk<'_>| 8 + c.data.len() + pad_len(c.data.len());
+        // Validate each chunk's payload fits in a u32 before doing any
+        // allocation; surface the first overflow with the chunk id.
+        for chunk in &self.chunks {
+            if chunk.data.len() > u32::MAX as usize {
+                return Err(EncodeError::ChunkSizeOverflow {
+                    id: chunk.id,
+                    size: chunk.data.len(),
+                });
+            }
+        }
 
         // form_size = 4 (b"BEAM" tag) + sum of all chunk wire bytes.
-        let form_size: usize = 4 + self.chunks.iter().map(chunk_wire_len).sum::<usize>();
+        // Use checked_add so an adversarially large aggregate doesn't
+        // wrap silently (audit finding F-0012).
+        let chunks_total = self
+            .chunks
+            .iter()
+            .map(|c| 8 + c.data.len() + pad_len(c.data.len()))
+            .try_fold(0usize, |acc, n| acc.checked_add(n))
+            .ok_or(EncodeError::FormSizeOverflow { size: usize::MAX })?;
+        let form_size = 4usize
+            .checked_add(chunks_total)
+            .ok_or(EncodeError::FormSizeOverflow { size: usize::MAX })?;
 
-        // Total output = b"FOR1"(4) + form_size(4) + form_size bytes.
-        // The IFF wire format puts both `form_size` and per-chunk size in
-        // u32 fields. A BEAM exceeding 4 GiB is not representable; rather
-        // than silently wrap, fail loud. This is consistent with the
-        // defensive bounds checks on the parse side.
         let form_size_u32 = u32::try_from(form_size)
-            .expect("BEAM form size exceeds u32::MAX (4 GiB) -- not representable in IFF");
+            .map_err(|_| EncodeError::FormSizeOverflow { size: form_size })?;
         let total_size = 8 + form_size;
         let mut out = Vec::with_capacity(total_size);
 
@@ -295,8 +319,8 @@ impl<'a> ParsedBeam<'a> {
 
         // Chunks, in original order.
         for chunk in &self.chunks {
-            let chunk_size_u32 = u32::try_from(chunk.data.len())
-                .expect("BEAM chunk size exceeds u32::MAX -- not representable in IFF");
+            // Safety: validated above that all chunk sizes fit in u32.
+            let chunk_size_u32 = chunk.data.len() as u32;
             out.extend_from_slice(&chunk.id);
             out.extend_from_slice(&chunk_size_u32.to_be_bytes());
             out.extend_from_slice(chunk.data);
@@ -304,7 +328,7 @@ impl<'a> ParsedBeam<'a> {
             out.extend(std::iter::repeat_n(0u8, pad));
         }
 
-        out
+        Ok(out)
     }
 }
 
@@ -388,7 +412,14 @@ fn decode_atu8_entries(
         let name_bytes = &data[pos..end];
         pos = end;
 
-        let atom = Atom::from_utf8(name_bytes).map_err(|_| BeamError::AtomTableMalformed)?;
+        // Distinguish structural malformation (truncation, bad lengths) from
+        // atom-construction failure (invalid UTF-8, name too long) by routing
+        // AtomError through BadAtomConstruction rather than AtomTableMalformed.
+        let atom =
+            Atom::from_utf8(name_bytes).map_err(|source| BeamError::BadAtomConstruction {
+                chunk: *b"AtU8",
+                source,
+            })?;
         atoms.push(atom);
     }
     Ok(atoms)
@@ -402,6 +433,11 @@ fn decode_atu8_entries(
 /// - Byte `b` with `b & 0x08 == 0`: 1-byte form, `length = (b >> 4) & 0x0F`.
 /// - Byte `b` with `b & 0x10 == 0`: 2-byte form,
 ///   `length = ((b >> 5) << 8) | next_byte`.
+///
+/// Returns `None` for values >= 0x800 (>= 2048); this matches
+/// `beam_lib:decode_arg_val/1`'s documented 2047-byte cap, which is
+/// sufficient for any atom-name length that OTP permits (max 255 bytes
+/// for the binary representation, even after UTF-8 expansion).
 fn decode_beam_arg_val(data: &[u8], pos: usize) -> Option<(usize, usize)> {
     let b = *data.get(pos)?;
     if b & 0x08 == 0 {
@@ -443,7 +479,15 @@ fn decode_atom_latin1(data: &[u8]) -> Result<Vec<Atom>, BeamError> {
         if end > data.len() {
             return Err(BeamError::AtomTableMalformed);
         }
-        let atom = Atom::from_latin1(&data[pos..end]).map_err(|_| BeamError::AtomTableMalformed)?;
+        // Route AtomError through BadAtomConstruction (not AtomTableMalformed)
+        // so callers can distinguish name-encoding failures from structural
+        // byte-layout failures.
+        let atom = Atom::from_latin1(&data[pos..end]).map_err(|source| {
+            BeamError::BadAtomConstruction {
+                chunk: *b"Atom",
+                source,
+            }
+        })?;
         atoms.push(atom);
         pos = end;
     }

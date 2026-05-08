@@ -1003,9 +1003,7 @@ checksum = "dc897dd8d9e8bd1ed8cdad82b5966c3e0ecae09fb1907d58efaa013543185d0a"
 name = "rizer-beam-format"
 version = "0.0.0"
 dependencies = [
- "criterion 0.5.1",
  "flate2",
- "proptest",
  "rizer-etf",
  "rizer-symbols",
  "serde",
