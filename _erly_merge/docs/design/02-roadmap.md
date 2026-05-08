@@ -548,7 +548,7 @@ application surfaces.
 | `rizer-symbols`                | 1    | 1     | v0.1 ready  |
 | `rizer-etf`                    | 2    | 2     | v0.1 ready  |
 | `rizer-beam-format`            | 2    | 2     | v0.1 ready  |
-| `rizer-erl-ast`                | 2    | 2     | v0.1 ready  |
+| `rizer-erl-ast`                | 2    | 2     | ready (v0.1) |
 | `rizer-cookie`                 | 2    | 2     | v0.1 ready  |
 | `rizer-epmd`                   | 3    | 3     | v0.1 ready  |
 | `rizer-erldist`                | 4    | 3     | v0.1 ready  |

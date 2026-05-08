@@ -1,6 +1,7 @@
 # rizer-erl-ast
 
-Status: v0.1 ready
+Status: ready
+Release: v0.1
 Layer: 2 (see xtask layer map; depends on `rizer-symbols`, `rizer-etf`)
 
 ## What this crate is
@@ -340,57 +341,76 @@ No `panic!` on user input; no `unwrap` outside tests.
 
 ## Out of scope
 
+### Out of domain
+
+Permanent, principled scope cuts. These define what kind of crate
+this is; a future release of this crate does not pick them up.
+
 - **Source-level parsing.** This crate does not lex Erlang source
   text. The input is the post-`erl_parse` form list from Dbgi.
-  Source-level parsing is the territory of `rizer-source`
-  (phase 8) when a tree-sitter / rowan substrate is needed.
+  Source-level parsing lives in `rizer-source` (phase 8) where
+  a tree-sitter / rowan substrate is appropriate.
 - **Preprocessor handling.** `-include`, `-define`, `-ifdef`,
-  parse transforms. Dbgi already contains the post-preprocessor
-  form list. If a consumer needs to operate on raw source
-  before preprocessing, they reach for `rizer-source`, not
-  this crate.
-- **Record expansion.** Dbgi preserves `record` forms; consumers
-  that want field offsets resolved or `R#name.field` rewritten
-  to tuple indexing layer a record-expander on top. We surface
-  the structural shape and the `RecordFieldAccess` /
-  `RecordIndex` variants honestly.
-- **Type inference / subtyping.** Type expressions are
-  surfaced structurally; no resolution of remote type calls,
-  no subtyping, no constraint solving. `rizer-spec` (phase 6)
-  builds typed surface on top; `rizer-types` (phase 10) is the
-  lattice work, deferred until forced.
+  parse transforms. These are resolved upstream of Dbgi by
+  OTP's `epp`; the form list we receive is already
+  post-preprocessor. Consumers that need pre-preprocessor
+  structure reach for `rizer-source`, not this crate.
+- **Record expansion.** Dbgi preserves `record` forms; expansion
+  (field-offset resolution, `R#name.field` to tuple-index
+  rewriting) is an analysis-layer concern. Consumers apply the
+  pass downstream, sourcing field offsets from the record
+  declarations on the same `Module`. We surface the structural
+  shape and the `RecordFieldAccess` / `RecordIndex` variants
+  honestly.
+- **Type inference / subtyping.** Type expressions are surfaced
+  structurally; no resolution of remote type calls, no
+  subtyping, no constraint solving. That is `rizer-spec` (phase
+  6) and `rizer-types` (phase 10) territory.
 - **Bytecode awareness.** This crate does not look at the `Code`
-  chunk. The abstract format describes source-level shape, not
-  the post-compiler bytecode.
-- **Core Erlang.** A separate `rizer-core-erlang` crate (phase
-  8) covers Core Erlang AST + a lifter from this crate.
-- **Round-trip to byte-identical source.** The pretty-printer
-  produces syntactically-valid Erlang; structural round-trip
-  through OTP's `erl_parse` is the contract, not whitespace or
-  parenthesisation parity. Per `absform.md` line 163,
-  parenthesised patterns are not distinguishable in the form
-  list -- a strict textual round-trip is impossible from
-  Dbgi.
+  chunk. Abstract format describes source-level shape; bytecode
+  is a different chunk and a different crate's concern.
+- **Core Erlang.** A different IR. A separate
+  `rizer-core-erlang` crate (phase 8) covers Core Erlang AST
+  plus a lifter from this crate.
+- **Round-trip to byte-identical source.** Per `absform.md`
+  line 163, parenthesised patterns are not distinguishable in
+  the form list; whitespace is not stored. A strict textual
+  round-trip is impossible from Dbgi by construction. The
+  pretty-printer's contract is structural round-trip through
+  OTP's `erl_parse`, not textual identity.
 - **`-file` directive expansion.** `Anno::file` carries the
   per-form file when present, but we do not synthesise a
-  per-form file path by walking `File` forms. Consumers that
-  want per-form file resolution layer it on top.
+  per-form file path by walking `File` forms. That is a
+  consumer-side concern; consumers layer it on top.
 - **Macros and compile-time evaluation.** `?MODULE`,
-  `?FUNCTION_NAME`, etc. are resolved by the preprocessor
-  before reaching Dbgi; we never see them.
-- **Modifying / synthesising forms.** v0.1 is a parser plus a
-  pretty-printer. A builder API for constructing abstract
-  forms programmatically (a la `merl`) lands when a code-gen
-  consumer surfaces.
-- **DoS hardening.** Per stewardship trust model, the input
-  comes from the user's own toolchain. We bound recursion at
-  parse time to prevent stack overflow on malformed terms; we
-  do not harden against attacker-tuned inputs.
-- **Salsa, async, logging.** Per ADRs 0002 / 0003 a
-  `rizer-erl-ast-salsa` adapter ships when a consumer demands;
-  this crate stays sans-io and `Send + Sync + 'static`.
+  `?FUNCTION_NAME`, etc. are resolved by `epp` before reaching
+  Dbgi; we never see them.
+- **DoS hardening.** Per the trust model, input comes from the
+  user's own toolchain. We bound recursion at parse time to
+  prevent stack overflow on malformed terms; we do not harden
+  against attacker-tuned inputs.
+- **Salsa, async, logging.** Sans-io per ADRs 0002 / 0003.
+  A `rizer-erl-ast-salsa` adapter crate has clear shape and
+  purpose; it ships when its scope doc is nailed down, not on
+  consumer demand. This crate stays sans-io and
+  `Send + Sync + 'static`.
 - **`serde` impls.** The AST is a domain shape, not a wire
-  shape. A bridge crate is acceptable later; not in v0.1.
+  shape. A `rizer-erl-ast-serde` bridge crate is the right
+  home; it ships when its scope is nailed down.
+
+### Deferred (with engineering reason)
+
+In-domain functionality a reasonable tool builder would expect,
+deferred for a concrete engineering reason.
+
+- **Modifying / synthesising forms (builder API).** A
+  `merl`-style builder for constructing abstract forms
+  programmatically is in-domain for code-gen consumers (IDEs,
+  refactoring tools, macro expanders). Engineering reason: the
+  builder shape interacts with the owned-vs-borrowed AST
+  decision (open question 1); designing both together is
+  honest pre-implementation work. Lands when the AST ownership
+  question is resolved.
 
 ## Definition of done for v0.1
 
@@ -437,8 +457,18 @@ No `panic!` on user input; no `unwrap` outside tests.
   `unwrap` in non-test code outside arity-checked extractors
   (where the invariant is documented and the panic path is
   unreachable by construction).
-- Scope-doc Status bumped to `v0.1 ready` and the Per-crate
-  at-a-glance row in `02-roadmap.md` updated.
+- Cross-toolchain real fixture at
+  `crates/rizer-erl-ast/tests/realfixture.rs`: the
+  `cross_lang_calls_gleam.beam` fixture (Gleam-compiler-emitted
+  Erlang abstract code, committed under
+  `rizer-symbols/tests/fixtures/`) parses end-to-end to a
+  `Module` with a non-empty name and at least one form, and
+  `print_module` emits a syntactically-valid `-module(...)`.
+  declaration. Validates that the parser handles
+  Gleam-via-Erlang-compiler Dbgi without assumptions about
+  hand-written Erlang structure.
+- Scope-doc Status set to `ready` (Release: v0.1) and the
+  Per-crate at-a-glance row in `02-roadmap.md` updated.
 
 The following items the original v0.1 plan called for moved to
 **Open questions** with explicit triggers because v0.1 ships
@@ -554,82 +584,98 @@ add an `io::Write`-shaped target later if a workload surfaces
 
 ## Open questions
 
+The entries below are deferred with concrete engineering reasons.
+Items resolved after v0.1 shipped are recorded in Definition of
+done rather than removed silently.
+
 1. **Borrowed vs owned AST.** v0.1 ships an owned AST (the
    parser consumes the input `Term` and moves what it can;
    compound shapes still allocate fresh `Vec`s). A borrowed
    `Module<'a>` shape that points back into the input `Term`
    would save those allocations for short-lived walks.
-   Deferred until a consumer's profile shows AST-clone cost as
-   significant; the parsing cost dominates short-lived walks
-   today.
+   Engineering reason: cost-benefit is unclear without a
+   consumer profile showing AST-clone cost as significant; the
+   current owned shape is a correct default and the parsing
+   cost dominates short-lived walks today. Triggers when a
+   consumer measures allocation pressure.
 2. **`TypePredefined` exhaustive enum.** v0.1 surfaces all
    built-in types (`any`, `none`, `pid`, ...) as `TypeCall`
    with a known-atom name. A `TypePredefined` enum that
    exhaustively matches the OTP built-ins would let consumers
-   `match` without atom-equality checks. Lands when a consumer
-   (likely `rizer-spec`) wants exhaustive coverage.
+   `match` without atom-equality checks. Engineering reason:
+   requires enumerating the OTP built-in type list and taking a
+   version-stability stance on additions; that enumeration work
+   is not yet done. Triggers when a consumer (likely
+   `rizer-spec`) wants exhaustive coverage.
 3. **Streaming pretty-printer.** v0.1 allocates a `String`. An
-   `io::Write`-shaped variant lands when a consumer cares
-   (large modules, log streaming).
+   `io::Write`-shaped variant has clear shape. Engineering
+   reason: that API surface should be designed alongside the
+   printer's failure-handling model (write errors, partial
+   output); not yet done. Triggers when a consumer cares about
+   large modules or log streaming.
 4. **Position-info normalisation.** Dbgi-stored ANNOs are
-   typically integer lines, but compile options like
-   `+source_listings`, `compressed`, or richer-anno features
-   can produce `{Line, Col}` tuples or property-list shapes.
-   v0.1 decodes all three; whether consumers benefit from a
-   guarantee that the AST has been normalised to a single
-   internal shape post-parse is open.
+   typically integer lines, but compile options or richer-anno
+   features can produce `{Line, Col}` tuples or property-list
+   shapes. v0.1 decodes all three. Engineering reason: whether
+   consumers benefit from a guaranteed normalised shape
+   post-parse requires consumer-side input on which canonical
+   anno shape is most useful; no consumer has expressed a
+   preference. Triggers when one does.
 5. **Performance benchmark suite.** The performance-budget
-   bullets are workload-described, not measured. Deferred to
-   v0.2 alongside a Criterion target with a hand-committed
-   ~200-form module fixture as the largest input. Lands when a
-   consumer surfaces a workload the budget needs to be
-   defended against.
+   bullets are workload-described, not measured. Engineering
+   reason: the Criterion benches are not yet authored; the
+   perf-budget number would be guessed without a real workload.
+   Lands alongside a hand-committed ~200-form module fixture
+   (compile-once, commit-the-bytes; no live compilation in the
+   bench harness). Triggers when a consumer surfaces a workload
+   the budget needs to be defended against.
 6. **Fuzz target.** Same posture as `rizer-etf` and
-   `rizer-beam-format`. Lands when a parser regression
-   motivates it; the curated oracle source list and per-error
-   unit tests cover the in-scope wire shapes.
-7. **Cross-toolchain real fixtures.** v0.1's realfixture pipeline
-   targets `test_simple.beam` only. The
-   `cross_lang_calls_gleam.beam` fixture lives next to it under
-   `rizer-symbols/tests/fixtures/`; a structural realfixture
-   that walks Gleam-compiler-emitted Erlang abstract code is a
-   trivial extension and lands when the next regeneration cycle
-   touches the suite. A real fixture from a richer-anno-compile
-   BEAM (`{Line, Column}` tuple shape, property-list ANNOs)
-   lands when a consumer needs that variant validated.
-8. **Builder / synthesis API.** A `merl`-style builder for
-   constructing abstract forms programmatically lands when a
-   code-gen consumer surfaces. Out-of-scope for v0.1; this
-   entry exists so future planners can find the deferral.
-9. **Property-test generators.** v0.1 ships without proptest
-   coverage. The committed oracle's 95 entries pin the wire
-   shapes; randomised generation lands when a regression
-   surfaces that the oracle didn't catch (or when a consumer
-   needs property guarantees).
-10. **Pretty-printer round-trip via OTP `erl_parse`.** The
-    oracle as shipped does parse-only round-trip. Wiring the
-    printer output back through OTP and asserting the
-    reparsed-fingerprint matches is the next probe extension;
-    lands when a consumer needs guaranteed printer-output
-    validity. Snapshot tests in `tests/printer_unit.rs` carry
-    the validation surface for v0.1.
-11. **Compile-time integer expressions in type ranges.** Type
-    positions can carry `{op, _, '-', {integer, ..., N}}` for
-    negated literals (folded), but richer compile-time integer
-    expressions like `1 bsl 7` as a range bound surface as
-    `ParseError::UnknownTypeTag`. The shape is rare and folding
-    them would require a type-level binary-op variant. Lands
-    when a consumer surfaces it.
-12. **Oracle fingerprint depth.** The current fingerprint is
+   `rizer-beam-format`. Engineering reason: fuzz harness and
+   corpus infra are not yet in the workspace. Triggers when a
+   parser regression escapes the curated oracle source list and
+   per-error unit tests.
+7. **Property-test generators.** v0.1 ships without proptest
+   coverage. Engineering reason: the oracle's curated source
+   list is the load-bearing wire-shape coverage; proptest
+   generators add randomised AST-shape coverage but that
+   dimension has not yet been needed. Triggers when a
+   regression surfaces that oracle coverage did not catch.
+8. **Pretty-printer round-trip via OTP `erl_parse`.** The
+   oracle as shipped does parse-only round-trip. Engineering
+   reason: wiring the printer output back through OTP and
+   asserting the reparsed-fingerprint matches requires extending
+   the oracle probe; concrete xtask work not yet done. Snapshot
+   tests in `tests/printer_unit.rs` carry the validation
+   surface for now. Triggers when a consumer needs guaranteed
+   printer-output validity.
+9. **Compile-time integer expressions in type ranges.** Type
+   positions can carry `{op, _, '-', {integer, ..., N}}` for
+   negated literals (folded), but richer compile-time integer
+   expressions like `1 bsl 7` as a range bound surface as
+   `ParseError::UnknownTypeTag`. Tool-builder test: a tool
+   reading real Erlang type specs hits this in practice.
+   Engineering reason: requires either a type-level binary-op
+   variant in `TypeExpr` or a folder for known pure operators;
+   non-trivial grammar extension not yet done. Triggers when a
+   consumer surfaces an Erlang module with a range-bound of
+   this shape.
+10. **Oracle fingerprint depth.** The current fingerprint is
     `module:M|exports:N|functions:[name/arity,...]|forms:
     [tag,...]`. It catches form-tag drift and function
     signature drift, but not body-shape regressions inside
-    spec result types or function bodies. The remote_type
-    fix (Open question 11's neighbour) was caught by adding
-    a curated remote-type input rather than by fingerprint
-    discrimination. A deeper fingerprint (descending into spec
-    result types and per-function body tag sequences) lands
-    when a regression escapes the curated coverage.
+    spec result types or function bodies. Engineering reason:
+    extending the fingerprint to descend into spec result types
+    and per-function body tag sequences is concrete xtask probe
+    work not yet done. Triggers when a regression escapes the
+    curated coverage.
+11. **Richer-anno real fixture.** The existing real fixtures
+    cover integer-line and `{Line, Column}` tuple ANNOs. A real
+    fixture from a BEAM compiled with property-list ANNOs
+    (the `erl_anno` property-list shape with `file`, `generated`,
+    `record`, `text`) would validate that decode path against
+    real compiler output. Engineering reason: no such committed
+    fixture exists yet. Triggers when a consumer needs that
+    ANNO variant validated against real output.
 
 ## Notes on design choices
 
