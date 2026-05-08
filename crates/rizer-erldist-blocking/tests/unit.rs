@@ -633,6 +633,22 @@ fn write_buffer_full() {
         matches!(err, DistBlockingError::WriteBufferFull { .. }),
         "expected WriteBufferFull, got: {err}"
     );
+
+    // Buffer must NOT be corrupted by the rejection. A second send for a
+    // small message should still be able to succeed (or to fail with the
+    // same WriteBufferFull when the small message itself would push past
+    // the cap -- but never with a different error).
+    let small_payload = Term::Binary(vec![0u8; 4]);
+    let small_msg = DistMessage::RegSend {
+        from: Pid::new("local@127.0.0.1".parse::<Atom>().expect("atom"), 0, 0, 1).expect("pid"),
+        to_name: "rex".parse::<Atom>().expect("atom"),
+        message: small_payload,
+    };
+    match conn.send(small_msg) {
+        Ok(()) => { /* buffer was preserved and has room for the small msg */ }
+        Err(DistBlockingError::WriteBufferFull { .. }) => { /* same error, ok */ }
+        Err(other) => panic!("buffer state was corrupted; got unexpected error {other}"),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -767,6 +783,43 @@ fn error_connect_timeout() {
             } | DistBlockingError::Connect { .. }
         ),
         "expected Connect or Timeout(Connect), got: {err}"
+    );
+}
+
+/// Timeout { stage: HandshakeRead } when the peer accepts but never replies.
+#[test]
+fn error_handshake_read_timeout() {
+    // Harness accepts the connection, drains send_name, then sleeps without
+    // sending status -- the consumer's handshake-read fires HandshakeRead
+    // before connect_timeout elapses.
+    let (addr, _handle) = spawn_harness(|mut stream| {
+        let mut len_buf = [0u8; 2];
+        stream.read_exact(&mut len_buf).expect("read len");
+        let flen = u16::from_be_bytes(len_buf) as usize;
+        let mut fbuf = vec![0u8; flen];
+        stream.read_exact(&mut fbuf).expect("read frame");
+        // Stay alive but silent for a while; the consumer's read times out.
+        thread::sleep(Duration::from_millis(500));
+        Vec::new()
+    });
+
+    let opts = ConnectOptions {
+        address: Some(addr.ip()),
+        address_family: AddressFamily::V4,
+        // hs_timeout = connect_timeout per the run_handshake comment.
+        connect_timeout: Duration::from_millis(100),
+        ..Default::default()
+    };
+    let err = connect_at(addr, &local_identity(), &peer_name(), COOKIE, &opts)
+        .expect_err("should time out on handshake read");
+    assert!(
+        matches!(
+            err,
+            DistBlockingError::Timeout {
+                stage: TimeoutStage::HandshakeRead
+            }
+        ),
+        "expected Timeout(HandshakeRead), got: {err}"
     );
 }
 

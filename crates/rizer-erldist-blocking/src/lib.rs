@@ -256,14 +256,6 @@ pub enum DistBlockingError {
         /// The flag that was absent.
         flag: DFlag,
     },
-    /// The handshake state machine could not be promoted to a `Connection`.
-    ///
-    /// This indicates a state-machine invariant violation; it should not
-    /// occur in practice after `HandshakeEvent::HandshakeComplete` is observed.
-    HandshakeProtocol {
-        /// Human-readable description of the violation.
-        detail: String,
-    },
     /// The `Connection::feed_bytes` call returned a `BadFrame` event.
     DecodeAfterHandshake {
         /// The underlying state-machine error.
@@ -328,9 +320,6 @@ impl fmt::Display for DistBlockingError {
             },
             Self::MissingMandatoryFlag { flag } => {
                 write!(f, "peer is missing required capability flag {flag:?}")
-            }
-            Self::HandshakeProtocol { detail } => {
-                write!(f, "handshake protocol error: {detail}")
             }
             Self::DecodeAfterHandshake { source } => {
                 write!(f, "distribution frame decode error: {source}")
@@ -429,13 +418,15 @@ impl DistConnection {
             .send(msg)
             .map_err(|source| DistBlockingError::DecodeAfterHandshake { source })?;
 
-        self.write_buf.extend_from_slice(&bytes);
-
-        if self.write_buf.len() > self.tick.max_pending_writes_bytes {
+        // Enforce the cap *before* extending the buffer so an overflow
+        // does not corrupt write_buf state for subsequent calls.
+        let projected = self.write_buf.len() + bytes.len();
+        if projected > self.tick.max_pending_writes_bytes {
             return Err(DistBlockingError::WriteBufferFull {
-                pending_bytes: self.write_buf.len(),
+                pending_bytes: projected,
             });
         }
+        self.write_buf.extend_from_slice(&bytes);
 
         // Best-effort non-blocking flush.
         let socket = self.socket.as_mut().ok_or(DistBlockingError::Closed)?;
@@ -542,11 +533,15 @@ impl DistConnection {
             let until_tick = tick_deadline.saturating_duration_since(now3);
             let until_dead = dead_deadline.saturating_duration_since(now3);
 
-            // Clamp to at least 1 ms so we don't busy-spin.
+            // Cap the inner read timeout at the next deadline (tick or
+            // dead-peer) so we wake up on time. A 1ms floor prevents
+            // busy-spin when a deadline has already passed; we apply it
+            // *after* the min so the cap actually constrains the wait.
             let read_timeout = remaining
                 .min(self.tick.poll_interval)
-                .min(until_tick.max(Duration::from_millis(1)))
-                .min(until_dead.max(Duration::from_millis(1)));
+                .min(until_tick)
+                .min(until_dead)
+                .max(Duration::from_millis(1));
 
             let socket = self.socket.as_mut().ok_or(DistBlockingError::Closed)?;
             let _ = socket.set_read_timeout(Some(read_timeout));
@@ -570,13 +565,19 @@ impl DistConnection {
                 Err(e) => return Err(DistBlockingError::Read { source: e }),
             };
 
-            // Step 6: feed bytes.
-            self.last_read_at = Instant::now();
+            // Step 6: feed bytes. Bump last_read_at only when feed_bytes
+            // produces at least one decoded event, so a peer dribbling
+            // single-byte garbage (no complete frame, no tick) still
+            // triggers dead-peer detection.
             let events = self
                 .connection
                 .as_mut()
                 .ok_or(DistBlockingError::Closed)?
                 .feed_bytes(&self.read_buf[..n]);
+
+            if !events.is_empty() {
+                self.last_read_at = Instant::now();
+            }
 
             for event in events {
                 if let DistEvent::BadFrame { source } = event {
@@ -747,8 +748,11 @@ fn run_handshake(
     options: &ConnectOptions,
     peer_creation_hint: u32,
 ) -> Result<DistConnection, DistBlockingError> {
-    // Short handshake-phase timeouts; reset to poll_interval after completion.
-    let hs_timeout = Duration::from_secs(5);
+    // Reuse connect_timeout as the per-syscall handshake-stage timeout:
+    // the user's "I want the connection up within this duration" naturally
+    // covers the handshake's five wire messages too. Reset to poll_interval
+    // after the handshake completes.
+    let hs_timeout = options.connect_timeout;
     socket
         .set_read_timeout(Some(hs_timeout))
         .map_err(|source| DistBlockingError::Read { source })?;
@@ -815,12 +819,12 @@ fn run_handshake(
         }
     };
 
-    let connection =
-        handshake
-            .into_connection()
-            .map_err(|_| DistBlockingError::HandshakeProtocol {
-                detail: "into_connection failed after HandshakeComplete".to_owned(),
-            })?;
+    // `into_connection` only fails before `HandshakeComplete` is observed;
+    // we just observed that event in the loop above, so this is unreachable
+    // by construction. Document the invariant via expect().
+    let connection = handshake.into_connection().expect(
+        "Handshake::into_connection invariant: HandshakeComplete was observed in the loop above",
+    );
 
     // Steady-state timeouts.
     socket
