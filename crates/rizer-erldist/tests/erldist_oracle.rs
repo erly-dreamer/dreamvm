@@ -112,12 +112,7 @@ fn acceptor_identity() -> HandshakeIdentity {
 
 /// Build a `Handshake` matching the probe's pinned acceptor state.
 fn build_acceptor() -> Handshake {
-    Handshake::with_accept_challenge(
-        acceptor_identity(),
-        PROBE_COOKIE,
-        DFlags::default(),
-        PROBE_ACCEPTOR_CHALLENGE,
-    )
+    Handshake::with_accept_challenge(acceptor_identity(), PROBE_COOKIE, PROBE_ACCEPTOR_CHALLENGE)
 }
 
 /// Find the index of the first `HandshakeEvent::HandshakeComplete` in
@@ -211,35 +206,53 @@ fn check_entry(entry: &Entry) {
                 )
             });
 
-            // Convert to Connection and feed the residual bytes.
             let mut conn = hs
                 .into_connection()
                 .expect("handshake completed; into_connection should succeed");
 
-            // The bytes after the handshake frames are post-handshake
-            // distribution traffic. Find them by re-walking the buffer the
-            // same way the state machine did (3 handshake frames consumed
-            // for an accepted handshake).
+            // The acceptor consumes 2 inbound handshake frames (recv_name +
+            // recv_challenge_reply); subsequent bytes are post-handshake
+            // traffic. OTP-26+ emits a `features_request` REG_SEND at
+            // distribution startup; the connection MUST decode it cleanly.
             let (_, residual) = split_handshake_frames(&from_peer, 2);
-            // The acceptor consumes only 2 inbound handshake frames
-            // (recv_name + recv_challenge_reply); subsequent bytes are
-            // post-handshake.
             let post_events = conn.feed_bytes(residual);
 
-            // The state machine should not have errored; allow Message,
-            // UnsupportedOp, BadFrame, Tick events. We don't pin specific
-            // shapes because OTP's startup traffic varies; we just assert
-            // the parser made forward progress.
-            //
-            // BadFrame is acceptable here ONLY if the residual contains a
-            // distribution-header tag we deliberately do not support
-            // (atom-cache or fragments would surface this); a real
-            // regression would be a panic, which would have crashed the
-            // test.
-            let _ = post_events;
+            // Connection must not have transitioned to a failed state.
+            // A regression in the post-handshake decoder would surface here.
+            assert!(
+                !conn.is_failed(),
+                "[{}] connection failed parsing post-handshake bytes; events: {:?}",
+                entry.description,
+                post_events
+            );
 
-            // Sanity: complete_idx should be within events, and no
-            // events after it should be AuthFailed.
+            // Require at least one DistEvent::Message in the decoded
+            // events. OTP's features_request is RegSend-shaped.
+            let messages: Vec<_> = post_events
+                .iter()
+                .filter_map(|e| match e {
+                    DistEvent::Message(m) => Some(m),
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                !messages.is_empty(),
+                "[{}] expected at least one DistEvent::Message in post-handshake decode; \
+                 got events: {:?}",
+                entry.description,
+                post_events
+            );
+
+            // No BadFrame in the post-handshake events.
+            assert!(
+                !post_events
+                    .iter()
+                    .any(|e| matches!(e, DistEvent::BadFrame { .. })),
+                "[{}] post-handshake decode produced BadFrame: {:?}",
+                entry.description,
+                post_events
+            );
+
             assert!(
                 !events[complete_idx + 1..]
                     .iter()

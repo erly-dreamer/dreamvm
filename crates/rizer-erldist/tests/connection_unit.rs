@@ -28,13 +28,32 @@ fn dist_frame(body: &[u8]) -> Vec<u8> {
     buf
 }
 
-/// Build a "no atom cache" distribution header body:
-/// ['D', 0, 131, <control ETF bytes>, (optional: 131, <payload ETF bytes>)]
+/// Build a `'p'` PASS_THROUGH body matching what real OTP nodes emit when
+/// neither atom cache nor fragments are negotiated:
+/// ['p', 131, <control ETF bytes>, (optional: 131, <payload ETF bytes>)].
+///
+/// Reference: `erts/emulator/beam/external.c:407-411` (the OTP
+/// emit-side selects PASS_THROUGH when `!acmp && !(dflags &
+/// DFLAG_FRAGMENTS)`).
 fn dist_body_with_payload(control: &Term, payload: Option<&Term>) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.push(b'p');
+    // encode_with_prefix gives us [131, ...etf...].
+    body.extend_from_slice(&encode_with_prefix(control));
+    if let Some(p) = payload {
+        body.extend_from_slice(&encode_with_prefix(p));
+    }
+    body
+}
+
+/// Legacy `'D' 0x00` no-atom-cache header body. Real OTP nodes do NOT
+/// emit this shape on the no-cache path (they use `'p'`), but our
+/// decoder accepts it for forward-compat with implementations that do.
+/// Used by the `decode_accepts_legacy_d0_header` test below.
+fn dist_body_d0_with_payload(control: &Term, payload: Option<&Term>) -> Vec<u8> {
     let mut body = Vec::new();
     body.push(b'D');
     body.push(0u8);
-    // encode_with_prefix gives us [131, ...etf...].
     body.extend_from_slice(&encode_with_prefix(control));
     if let Some(p) = payload {
         body.extend_from_slice(&encode_with_prefix(p));
@@ -100,18 +119,11 @@ fn make_connection_via_handshake() -> Connection {
     let peer_name = NodeName::parse("b@localhost").expect("valid");
     let cookie = "testcookie";
 
-    let (mut initiator, init_bytes) = Handshake::with_initiate_challenge(
-        init_id,
-        peer_name,
-        cookie,
-        2,
-        DFlags::default(),
-        12345678,
-    );
+    let (mut initiator, init_bytes) =
+        Handshake::with_initiate_challenge(init_id, peer_name, cookie, 2, 12345678);
 
     let acc_id = make_test_identity("b@localhost", 2, HandshakeRole::Acceptor);
-    let mut acceptor =
-        Handshake::with_accept_challenge(acc_id, cookie, DFlags::default(), 87654321);
+    let mut acceptor = Handshake::with_accept_challenge(acc_id, cookie, 87654321);
 
     // Feed initiator's send_name to acceptor.
     let acc_events = acceptor.feed_bytes(&init_bytes);
@@ -145,6 +157,72 @@ fn make_connection_via_handshake() -> Connection {
 
     // Now consume the initiator into a Connection.
     initiator.into_connection().expect("handshake complete")
+}
+
+// ---------------------------------------------------------------------------
+// Wire-shape assertions: encoder must emit OTP-compatible bytes
+// ---------------------------------------------------------------------------
+
+/// Pin the encoder's output to the OTP-compatible `'p'` PASS_THROUGH wire
+/// shape per `erts/emulator/beam/external.c:407-411`. A regression that
+/// emits `'D' 0x00` (or any other header byte) for the no-cache path would
+/// fail this test.
+#[test]
+fn send_emits_pass_through_header_not_d0() {
+    let mut conn = make_connection_via_handshake();
+    let pid_a = make_pid("a@host", 1, 0, 1);
+    let pid_b = make_pid("b@host", 2, 0, 1);
+    let frame = conn
+        .send(DistMessage::Link {
+            from: pid_a,
+            to: pid_b,
+        })
+        .expect("encode succeeds");
+
+    // Frame layout: [len:u32][body]. body[0] must be 'p' (112), body[1]
+    // must be 131 (ETF VERSION_MAGIC), then the control tuple.
+    assert!(frame.len() >= 6, "frame too short: {}", frame.len());
+    let len = u32::from_be_bytes([frame[0], frame[1], frame[2], frame[3]]) as usize;
+    assert_eq!(
+        4 + len,
+        frame.len(),
+        "length prefix {len} does not match body size"
+    );
+    assert_eq!(
+        frame[4], b'p',
+        "first body byte must be PASS_THROUGH ('p' = 112), got {:#04x}",
+        frame[4]
+    );
+    assert_eq!(
+        frame[5], 131,
+        "byte after 'p' must be ETF VERSION_MAGIC (131), got {:#04x}",
+        frame[5]
+    );
+}
+
+/// The decoder must still accept the legacy `'D' 0x00` no-atom-cache
+/// header shape for forward-compat with implementations that emit it
+/// (some non-OTP dist implementations might).
+#[test]
+fn decode_accepts_legacy_d0_header() {
+    let from = make_pid("a@host", 1, 0, 1);
+    let to = make_pid("b@host", 2, 0, 1);
+    let control = Term::Tuple(vec![
+        Term::SmallInteger(1),
+        Term::Pid(from.clone()),
+        Term::Pid(to.clone()),
+    ]);
+    let body = dist_body_d0_with_payload(&control, None);
+    let frame = dist_frame(&body);
+
+    let mut conn = make_connection_via_handshake();
+    let events = conn.feed_bytes(&frame);
+    assert_eq!(events.len(), 1, "expected one event");
+    assert!(
+        matches!(events[0], DistEvent::Message(DistMessage::Link { .. })),
+        "expected Link decoded from legacy 'D' 0x00 frame; got {:?}",
+        events[0]
+    );
 }
 
 // ---------------------------------------------------------------------------

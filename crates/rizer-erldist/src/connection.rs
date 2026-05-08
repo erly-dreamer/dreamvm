@@ -72,9 +72,6 @@ pub enum DistEvent {
         /// The typed decode error.
         source: DistError,
     },
-
-    /// The peer closed the TCP connection (EOF on the read side).
-    PeerClosed,
 }
 
 /// The post-handshake distribution connection state machine.
@@ -129,8 +126,10 @@ impl Connection {
     /// per `erl_dist_protocol.md`. Emits a [`DistEvent::Message`] per
     /// parsed control message, [`DistEvent::Tick`] for keepalive frames,
     /// [`DistEvent::UnsupportedOp`] for known-but-out-of-scope opcodes,
-    /// [`DistEvent::BadFrame`] for decode errors (fatal), and
-    /// [`DistEvent::PeerClosed`] on EOF.
+    /// and [`DistEvent::BadFrame`] for decode errors (fatal).
+    ///
+    /// EOF / socket closure is the adapter's concern, not the state
+    /// machine's: an empty `bytes` slice is a no-op here.
     pub fn feed_bytes(&mut self, bytes: &[u8]) -> Vec<DistEvent> {
         if self.failed {
             return vec![];
@@ -199,13 +198,21 @@ impl Connection {
         // Encode control tuple with 131 version prefix.
         let control_bytes = encode_with_prefix(&control_tuple);
 
-        // Body: ['D', 0, 131, ...control..., (131, ...payload...)]
+        // Body: ['p', 131, ...control..., (131, ...payload...)]
+        //
+        // Per `erts/emulator/beam/external.c:407-411` real OTP nodes emit
+        // the `'p'` PASS_THROUGH header when neither atom cache nor
+        // fragments are negotiated. The `'D' 0x00` no-atom-cache header
+        // shape is for OTP-version interop only -- it appears on
+        // unsynchronised dist channels but live OTP-side decoders treat
+        // it as a malformed frame in the no-cache case. The decoder side
+        // (`feed_bytes`) accepts both shapes for forward-compat; the
+        // encoder always emits `'p'`.
         let payload_bytes: Option<Vec<u8>> = payload.map(|p| encode_with_prefix(&p));
 
-        let body_capacity = 2 + control_bytes.len() + payload_bytes.as_ref().map_or(0, Vec::len);
+        let body_capacity = 1 + control_bytes.len() + payload_bytes.as_ref().map_or(0, Vec::len);
         let mut body = Vec::with_capacity(body_capacity);
-        body.push(TAG_DIST_HEADER);
-        body.push(0u8); // no-atom-cache header
+        body.push(TAG_PASSTHROUGH);
         body.extend_from_slice(&control_bytes);
         if let Some(ref pb) = payload_bytes {
             body.extend_from_slice(pb);

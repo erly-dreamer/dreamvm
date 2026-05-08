@@ -53,7 +53,7 @@ or inbound connection, fed bytes until `HandshakeComplete`
 emerges, and then consumed (`into_connection()`) into the
 post-handshake state machine.
 
-- `pub fn Handshake::initiate(local: HandshakeIdentity, peer_name: NodeName, cookie: &str, peer_creation: u32, dflags: DFlags) -> (Handshake, Vec<u8>)`
+- `pub fn Handshake::initiate(local: HandshakeIdentity, peer_name: NodeName, cookie: &str, peer_creation: u32) -> (Handshake, Vec<u8>)`
   -- builds an outbound handshake state machine ready to write
   the initial `send_name` message. The returned `Vec<u8>` is the
   first payload (a `'N'` packet per
@@ -65,7 +65,7 @@ post-handshake state machine.
   Reference: `dist_util.erl` for the encoder shape;
   `dist.h` for `DFLAG_DIST_DEFAULT` (the recommended
   outgoing flag set).
-- `pub fn Handshake::accept(local: HandshakeIdentity, cookie: &str, dflags: DFlags) -> Handshake`
+- `pub fn Handshake::accept(local: HandshakeIdentity, cookie: &str) -> Handshake`
   -- builds an inbound handshake state machine that waits for
   the peer's `send_name` before producing a status reply plus a
   `send_challenge`. No initial bytes; the adapter reads first.
@@ -95,10 +95,13 @@ post-handshake state machine.
 - `pub fn Connection::send(&mut self, msg: DistMessage) -> Result<Vec<u8>, DistError>`
   -- encodes a typed control message into a length-prefixed
   frame ready for the adapter to write. The bytes include the
-  4-byte big-endian length, the distribution-header byte
-  (always the "no atom cache" shape in v0.1; see Open question
-  3), the encoded control tuple, and (where applicable) the
-  encoded message payload.
+  4-byte big-endian length, the `'p'` PASS_THROUGH header byte
+  (per `external.c:407-411` real OTP nodes emit `'p'` when
+  neither atom cache nor fragments are negotiated, which is
+  always the v0.1 case), the encoded control tuple, and
+  (where applicable) the encoded message payload. The decoder
+  side additionally accepts the `'D' 0x00` no-atom-cache header
+  shape for forward-compat with implementations that emit it.
 - `pub fn Connection::send_tick(&mut self) -> Vec<u8>`
   -- emits a keepalive tick frame (4 bytes of zero;
   `dist_util.erl`'s tick convention). The adapter's timer
@@ -209,14 +212,12 @@ enum HandshakeState {
   `dist.h`'s `DFLAG_DIST_MANDATORY_25` plus `DFLAG_V4_NC`
   and `DFLAG_UNLINK_ID` from `DFLAG_DIST_MANDATORY_26`. One
   event per missing flag; the state transitions to `Failed`.
-- `BadCapabilities { reason: String }` -- reserved for future
-  use when a peer sets a non-rejectable flag we cannot honor.
-  v0.1 does not emit this event for the currently-out-of-scope
-  rejectable flags (`DFLAG_DIST_HDR_ATOM_CACHE`,
-  `DFLAG_FRAGMENTS`); per `dist.h`'s `DFLAG_DIST_REJECTABLE`
-  those are masked out via the `peer & local` negotiation
-  rather than raised as a fault. See Open question 3 for the
-  precise non-rejectable cases that would surface this.
+- (No `BadCapabilities` event in v0.1.) The rejectable flags
+  `DFLAG_DIST_HDR_ATOM_CACHE` and `DFLAG_FRAGMENTS` are masked
+  out via the `peer & local` negotiation per `dist.h`'s
+  `DFLAG_DIST_REJECTABLE`, never raised as a fault. A future
+  variant could surface non-rejectable capability faults if any
+  emerge; currently none do.
 - `StatusAlive { peer: NodeName }` -- the acceptor reports
   that an existing connection from this node is already
   active. v0.1 surfaces this and the adapter decides whether
@@ -312,8 +313,9 @@ Events emerging from `Connection::feed_bytes`:
   ignore.
 - `BadFrame { source: DistError }` -- a frame that did not
   decode. The state transitions to `Failed`; the adapter
-  closes the socket.
-- `PeerClosed` -- the peer-side TCP read returned EOF.
+  closes the socket. EOF / socket closure is the adapter's
+  concern, not the state machine's; the state machine sees
+  only bytes.
 
 ### `DistError`
 
@@ -366,9 +368,10 @@ bytes; no `unwrap` outside tests.
 - `RequiredFlagMissing { flag: DFlag }` -- the peer's
   flag set lacked a flag we require for the negotiated
   protocol.
-- `RejectedCapability { flag: DFlag, reason: &'static str }`
-  -- the peer set a flag whose acceptance would require a
-  feature we do not implement.
+
+(There is no `RejectedCapability` variant in v0.1: rejectable
+flags per `dist.h`'s `DFLAG_DIST_REJECTABLE` are masked out via
+the `peer & local` AND, never surfaced as a fault.)
 
 ## Out of scope
 
@@ -610,11 +613,15 @@ bytes; no `unwrap` outside tests.
     `recv_challenge_ack` -> `DistError::BadCookieDigest`.
   - Acceptor handshake, OTP-25 peer with default flags ->
     success.
-  - Initiator handshake to a peer that sets
-    `DFLAG_DIST_HDR_ATOM_CACHE` -> reject with
-    `RejectedCapability`. (The probe configures the peer's
-    `dist_ctrl` flags via test-only knobs; documented in
-    the probe.)
+  - Peer handshake where the peer sets
+    `DFLAG_DIST_HDR_ATOM_CACHE` -> negotiated set masks the
+    flag out (peer & local AND); handshake completes without
+    fault. The unit-test suite covers this in
+    `initiator_peer_sets_atom_cache_flag_negotiates_off` and
+    `acceptor_peer_sets_fragments_flag_negotiates_off`; the
+    real-OTP-emitted variant is implicit in every oracle
+    scenario because OTP 28 always sets both flags in
+    `send_name`.
   - Post-handshake `Send` with a small `Term`.
   - Post-handshake `RegSend` to a registered name.
   - Post-handshake `Link` then `UnlinkId` / `UnlinkIdAck`
@@ -644,11 +651,17 @@ bytes; no `unwrap` outside tests.
 
 Sans-io per ADR 0002. Pure data + state machines.
 `Send + Sync + 'static` value types. Std-only at the
-public surface plus `rizer-symbols`, `rizer-etf`, and
-the `md-5` crate (a leaf dependency at compile time;
-see Open question 6 for why a pure-Rust MD5 is
-acceptable here despite MD5's status as broken-for-
-adversarial-use). No async, no salsa, no logging. The
+public surface plus `rizer-symbols`, `rizer-etf`, the
+`md-5` crate (cookie digest; see Open question 6 for
+why a pure-Rust MD5 is acceptable here despite MD5's
+status as broken-for-adversarial-use), and the `rand`
+crate (`gen_challenge` produces a `u32` challenge value
+once per handshake; OTP itself uses `phash2` over local
+PIDs to derive its challenge, but the security
+requirement is unpredictability rather than
+cryptographic randomness, so any reasonable PRNG suffices
+-- `rand` is the cleanest choice in the Rust ecosystem).
+No async, no salsa, no logging. The
 blocking adapter (`rizer-erldist-blocking`, phase 4) is
 the only crate that reaches for sockets; it owns the
 socket lifecycle, the keepalive (tick) timer wheel, the

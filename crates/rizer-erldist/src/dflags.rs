@@ -19,9 +19,11 @@ pub enum DFlag {
 
     /// Peer wants to use the atom-cache distribution header.
     ///
-    /// v0.1 declares this flag *rejected*: we do not set it in our
-    /// outgoing flag set and reject inbound connections that require it
-    /// via [`super::DistError::RejectedCapability`].
+    /// v0.1 does not set this flag in [`DFlags::default`]; per
+    /// `dist.h`'s `DFLAG_DIST_REJECTABLE` it is masked out of the
+    /// negotiated set via the `peer & local` AND, so a peer that sets
+    /// it sees the feature negotiated off and falls back to the
+    /// non-cached wire shape.
     ///
     /// `dist.h`: `DFLAG_HIDDEN_ATOM_CACHE = 0x40`
     HiddenAtomCache,

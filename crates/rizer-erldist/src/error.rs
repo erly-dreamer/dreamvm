@@ -128,18 +128,6 @@ pub enum DistError {
         /// The missing flag.
         flag: DFlag,
     },
-
-    /// The peer set a flag whose acceptance would require a feature not
-    /// implemented in v0.1.
-    ///
-    /// For example, `DFLAG_DIST_HDR_ATOM_CACHE` requires the atom cache;
-    /// `DFLAG_FRAGMENTS` requires the fragment reassembler.
-    RejectedCapability {
-        /// The flag that was rejected.
-        flag: DFlag,
-        /// Human-readable description of why the flag was rejected.
-        reason: &'static str,
-    },
 }
 
 /// Which Erlang identity type failed construction.
@@ -230,9 +218,6 @@ impl fmt::Display for DistError {
             }
             Self::RequiredFlagMissing { flag } => {
                 write!(f, "peer is missing required capability flag {flag:?}")
-            }
-            Self::RejectedCapability { flag, reason } => {
-                write!(f, "peer set rejected capability flag {flag:?}: {reason}")
             }
         }
     }

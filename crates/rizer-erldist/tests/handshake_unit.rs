@@ -167,7 +167,6 @@ fn encode_send_name_default_flags() {
         node("peer@host"),
         "cookie",
         1,
-        DFlags::default(),
         99, // deterministic challenge
     );
 
@@ -205,7 +204,6 @@ fn encode_send_name_with_published_only_flag() {
         node("peer@host"),
         "secret",
         1,
-        flags,
         5,
     );
 
@@ -243,7 +241,6 @@ fn initiator_full_handshake_happy_path() {
         peer_name.clone(),
         cookie,
         1,
-        DFlags::default(),
         initiator_challenge,
     );
 
@@ -309,6 +306,91 @@ fn initiator_full_handshake_happy_path() {
 }
 
 // ---------------------------------------------------------------------------
+// Negotiated flags = peer AND local (mismatched flag sets test)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn negotiated_flags_are_peer_and_local() {
+    // Local sends DFlags::default(); peer sends a SUPERSET that includes the
+    // rejectable DistHdrAtomCache flag. The negotiated set must drop it.
+    let local = local_identity("local@host", 1, HandshakeRole::Initiator);
+    let peer_name = node("peer@host");
+    let cookie = "x";
+    let init_chal: u32 = 1;
+    let acc_chal: u32 = 2;
+
+    let (mut hs, _) =
+        Handshake::with_initiate_challenge(local, peer_name.clone(), cookie, 1, init_chal);
+
+    hs.feed_bytes(&build_status(b"ok"));
+
+    let peer_flags = DFlags::default().set(DFlag::DistHdrAtomCache).bits();
+    let challenge = build_send_challenge(peer_flags, acc_chal, 7, "peer@host");
+    hs.feed_bytes(&challenge);
+
+    let ack = build_challenge_ack(&test_digest(cookie, init_chal));
+    let events = hs.feed_bytes(&ack);
+
+    let complete = events
+        .iter()
+        .find_map(|e| match e {
+            HandshakeEvent::HandshakeComplete {
+                negotiated_flags, ..
+            } => Some(*negotiated_flags),
+            _ => None,
+        })
+        .expect("HandshakeComplete should fire");
+    assert!(
+        !complete.contains(DFlag::DistHdrAtomCache),
+        "rejectable flag must be masked out of negotiated set"
+    );
+    assert!(
+        complete.contains(DFlag::Handshake23),
+        "shared mandatory flag must remain in negotiated set"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// NameMismatch: initiator's recv_challenge names a different peer
+// ---------------------------------------------------------------------------
+
+#[test]
+fn initiator_name_mismatch_in_recv_challenge() {
+    use rizer_erldist::{CloseReason, DistError};
+
+    let local = local_identity("local@host", 1, HandshakeRole::Initiator);
+    let expected_peer = node("expected@host");
+    let cookie = "x";
+
+    let (mut hs, _) = Handshake::with_initiate_challenge(local, expected_peer, cookie, 1, 99);
+
+    hs.feed_bytes(&build_status(b"ok"));
+
+    // Peer's send_challenge names a DIFFERENT node.
+    let challenge = build_send_challenge(DFlags::default().bits(), 7, 1, "wrong@host");
+    let events = hs.feed_bytes(&challenge);
+
+    let closed = events
+        .iter()
+        .find_map(|e| match e {
+            HandshakeEvent::Closed { reason } => Some(reason),
+            _ => None,
+        })
+        .expect("Closed event should fire on name mismatch");
+    match closed {
+        CloseReason::ProtocolError(err) => match err.as_ref() {
+            DistError::NameMismatch { expected, got } => {
+                assert_eq!(expected.as_str(), "expected@host");
+                assert_eq!(got, "wrong@host");
+            }
+            other => panic!("expected NameMismatch, got {other:?}"),
+        },
+        other => panic!("expected ProtocolError, got {other:?}"),
+    }
+    assert!(matches!(hs.state(), HandshakeState::Failed(_)));
+}
+
+// ---------------------------------------------------------------------------
 // Initiator status branches
 // ---------------------------------------------------------------------------
 
@@ -319,7 +401,6 @@ fn initiator_recv_status_nok() {
         node("peer@host"),
         "cookie",
         1,
-        DFlags::default(),
         42,
     );
     let events = hs.feed_bytes(&build_status(b"nok"));
@@ -339,7 +420,6 @@ fn initiator_recv_status_not_allowed() {
         node("peer@host"),
         "cookie",
         1,
-        DFlags::default(),
         42,
     );
     let events = hs.feed_bytes(&build_status(b"not_allowed"));
@@ -359,7 +439,6 @@ fn initiator_recv_status_ok_simultaneous() {
         node("peer@host"),
         "cookie",
         1,
-        DFlags::default(),
         42,
     );
     let events = hs.feed_bytes(&build_status(b"ok_simultaneous"));
@@ -390,7 +469,6 @@ fn initiator_bad_cookie_at_ack() {
         node("peer@host"),
         cookie,
         1,
-        DFlags::default(),
         initiator_challenge,
     );
 
@@ -436,8 +514,7 @@ fn acceptor_full_handshake_happy_path() {
     let initiator_challenge: u32 = 55;
     let initiator_creation: u32 = 9;
 
-    let mut hs =
-        Handshake::with_accept_challenge(local, cookie, DFlags::default(), acceptor_challenge);
+    let mut hs = Handshake::with_accept_challenge(local, cookie, acceptor_challenge);
 
     // Step 1: feed send_name from initiator
     let send_name = build_send_name(
@@ -523,8 +600,7 @@ fn acceptor_bad_cookie_at_reply() {
     let initiator_challenge: u32 = 55;
     let initiator_creation: u32 = 9;
 
-    let mut hs =
-        Handshake::with_accept_challenge(local, cookie, DFlags::default(), acceptor_challenge);
+    let mut hs = Handshake::with_accept_challenge(local, cookie, acceptor_challenge);
 
     let send_name = build_send_name(
         DFlags::default().bits(),
@@ -559,7 +635,7 @@ fn acceptor_legacy_n_send_name_rejected() {
     // A legacy 'n' (lowercase) packet: version(2) + flags(4) + name bytes.
     // We reject with UnsupportedVersion.
     let local = local_identity("acceptor@host", 3, HandshakeRole::Acceptor);
-    let mut hs = Handshake::with_accept_challenge(local, "cookie", DFlags::default(), 1);
+    let mut hs = Handshake::with_accept_challenge(local, "cookie", 1);
 
     // Legacy 'n' frame: tag='n', version=5 (2 bytes), flags=0 (4 bytes), name
     let mut body = vec![b'n'];
@@ -594,7 +670,6 @@ fn feed_bytes_handles_partial_frames() {
         node("peer@host"),
         "cookie",
         1,
-        DFlags::default(),
         42,
     );
     let (mut hs2, _) = Handshake::with_initiate_challenge(
@@ -602,7 +677,6 @@ fn feed_bytes_handles_partial_frames() {
         node("peer@host"),
         "cookie",
         1,
-        DFlags::default(),
         42,
     );
 
@@ -635,7 +709,6 @@ fn feed_bytes_handles_two_frames_in_one_call() {
         node("peer@host"),
         "cookie",
         1,
-        DFlags::default(),
         initiator_challenge,
     );
 
@@ -665,7 +738,6 @@ fn into_connection_returns_err_when_incomplete() {
         node("peer@host"),
         "cookie",
         1,
-        DFlags::default(),
         42,
     );
     // Not yet complete; into_connection should return Err.
@@ -685,7 +757,6 @@ fn into_connection_succeeds_after_complete() {
         node("peer@host"),
         cookie,
         1,
-        DFlags::default(),
         initiator_challenge,
     );
 
@@ -719,7 +790,6 @@ fn initiator_bad_tag_in_status_position() {
         node("peer@host"),
         "cookie",
         1,
-        DFlags::default(),
         42,
     );
     let body = b"xsomethingwrong";
@@ -738,7 +808,7 @@ fn initiator_bad_tag_in_status_position() {
 fn acceptor_bad_tag_in_name_position() {
     // Feed a frame with tag 'x' when acceptor is AwaitingName.
     let local = local_identity("acceptor@host", 3, HandshakeRole::Acceptor);
-    let mut hs = Handshake::with_accept_challenge(local, "cookie", DFlags::default(), 1);
+    let mut hs = Handshake::with_accept_challenge(local, "cookie", 1);
 
     let body = b"xnot-a-name";
     let bad_frame = frame(body);
@@ -766,7 +836,6 @@ fn initiator_missing_mandatory_flag_handshake23() {
         node("peer@host"),
         cookie,
         1,
-        DFlags::default(),
         initiator_challenge,
     );
     hs.feed_bytes(&build_status(b"ok"));
@@ -792,7 +861,7 @@ fn initiator_missing_mandatory_flag_handshake23() {
 fn acceptor_missing_mandatory_flag_unlink_id() {
     // Peer flags lack DFLAG_UNLINK_ID; should produce MissingMandatoryFlag.
     let local = local_identity("acceptor@host", 3, HandshakeRole::Acceptor);
-    let mut hs = Handshake::with_accept_challenge(local, "cookie", DFlags::default(), 1);
+    let mut hs = Handshake::with_accept_challenge(local, "cookie", 1);
 
     let bad_flags = DFlags::default().clear(DFlag::UnlinkId).bits();
     let send_name = build_send_name(bad_flags, 9, "initiator@host");
@@ -826,7 +895,6 @@ fn initiator_peer_sets_atom_cache_flag_negotiates_off() {
         node("peer@host"),
         cookie,
         1,
-        DFlags::default(),
         42,
     );
     hs.feed_bytes(&build_status(b"ok"));
@@ -834,35 +902,23 @@ fn initiator_peer_sets_atom_cache_flag_negotiates_off() {
     // Peer sets DFLAG_DIST_HDR_ATOM_CACHE; we mask it out via negotiation.
     let peer_flags_with_extra = DFlags::default().set(DFlag::DistHdrAtomCache).bits();
     let challenge_frame = build_send_challenge(peer_flags_with_extra, 99, 7, "peer@host");
-    let events = hs.feed_bytes(&challenge_frame);
+    let _events = hs.feed_bytes(&challenge_frame);
 
-    // No BadCapabilities; the state machine proceeds (sends challenge_reply).
-    assert!(
-        !events
-            .iter()
-            .any(|e| matches!(e, HandshakeEvent::BadCapabilities { .. })),
-        "rejectable peer flag should not surface BadCapabilities; got {events:?}"
-    );
+    // The state machine proceeds (sends challenge_reply); no fault.
     assert!(matches!(hs.state(), HandshakeState::AwaitingChallengeAck));
 }
 
 #[test]
 fn acceptor_peer_sets_fragments_flag_negotiates_off() {
     let local = local_identity("acceptor@host", 3, HandshakeRole::Acceptor);
-    let mut hs = Handshake::with_accept_challenge(local, "cookie", DFlags::default(), 1);
+    let mut hs = Handshake::with_accept_challenge(local, "cookie", 1);
 
     // Peer sets DFLAG_FRAGMENTS; we mask it out via negotiation.
     let peer_flags_with_extra = DFlags::default().set(DFlag::Fragments).bits();
     let send_name = build_send_name(peer_flags_with_extra, 9, "initiator@host");
-    let events = hs.feed_bytes(&send_name);
+    let _events = hs.feed_bytes(&send_name);
 
-    // No BadCapabilities; the acceptor proceeds (sends status + challenge).
-    assert!(
-        !events
-            .iter()
-            .any(|e| matches!(e, HandshakeEvent::BadCapabilities { .. })),
-        "rejectable peer flag should not surface BadCapabilities; got {events:?}"
-    );
+    // The acceptor proceeds (sends status + challenge); no fault.
     assert!(matches!(hs.state(), HandshakeState::AwaitingChallengeReply));
 }
 
@@ -879,7 +935,6 @@ fn initiator_truncated_challenge_frame() {
         node("peer@host"),
         cookie,
         1,
-        DFlags::default(),
         42,
     );
     hs.feed_bytes(&build_status(b"ok"));
@@ -911,7 +966,6 @@ fn initiator_recv_status_alive() {
         node("peer@host"),
         "cookie",
         1,
-        DFlags::default(),
         42,
     );
     let events = hs.feed_bytes(&build_status(b"alive"));
@@ -940,8 +994,7 @@ fn acceptor_full_handshake_partial_delivery() {
     let initiator_challenge: u32 = 55;
     let initiator_creation: u32 = 9;
 
-    let mut hs =
-        Handshake::with_accept_challenge(local, cookie, DFlags::default(), acceptor_challenge);
+    let mut hs = Handshake::with_accept_challenge(local, cookie, acceptor_challenge);
 
     let send_name = build_send_name(
         DFlags::default().bits(),
@@ -990,7 +1043,6 @@ fn feed_bytes_stops_after_failed() {
         node("peer@host"),
         "cookie",
         1,
-        DFlags::default(),
         42,
     );
     // Trigger failure with nok.

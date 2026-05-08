@@ -143,15 +143,6 @@ pub enum HandshakeEvent {
         flag: DFlag,
     },
 
-    /// The peer set a capability flag that v0.1 cannot honor.
-    ///
-    /// For example, `DFLAG_DIST_HDR_ATOM_CACHE` (atom cache is out of
-    /// scope). The state machine transitions to [`HandshakeState::Failed`].
-    BadCapabilities {
-        /// Human-readable description of the rejected capability.
-        reason: String,
-    },
-
     /// The acceptor reported that a connection from this node is already
     /// active.
     ///
@@ -226,10 +217,9 @@ impl Handshake {
         peer_name: NodeName,
         cookie: &str,
         peer_creation: u32,
-        dflags: DFlags,
     ) -> (Handshake, Vec<u8>) {
         let challenge = gen_challenge();
-        Self::initiate_with_challenge(local, peer_name, cookie, peer_creation, dflags, challenge)
+        Self::initiate_with_challenge(local, peer_name, cookie, peer_creation, challenge)
     }
 
     /// Construct an inbound (acceptor) handshake state machine.
@@ -238,10 +228,14 @@ impl Handshake {
     /// the adapter reads bytes from the socket and feeds them via
     /// [`Handshake::feed_bytes`].
     ///
+    /// The local capability flags advertised in `send_challenge` come
+    /// from `local.dflags`; pre-set them on the [`HandshakeIdentity`]
+    /// before calling `accept`.
+    ///
     /// Reference: `dist_util.erl` accept-side sequence.
-    pub fn accept(local: HandshakeIdentity, cookie: &str, dflags: DFlags) -> Handshake {
+    pub fn accept(local: HandshakeIdentity, cookie: &str) -> Handshake {
         let challenge = gen_challenge();
-        Self::accept_with_challenge(local, cookie, dflags, challenge)
+        Self::accept_with_challenge(local, cookie, challenge)
     }
 
     /// Feed bytes from the socket into the handshake state machine.
@@ -316,7 +310,12 @@ impl Handshake {
     pub fn into_connection(self) -> Result<Connection, Box<Handshake>> {
         if matches!(self.state, HandshakeState::Complete) {
             let negotiated_flags = self.negotiated_flags();
-            let peer_creation = self.peer_creation.unwrap_or(0);
+            // peer_creation is set during the recv_challenge / recv_name
+            // path before the state transitions to Complete, so this is an
+            // invariant guard rather than a fallback.
+            let peer_creation = self
+                .peer_creation
+                .expect("peer_creation set before HandshakeState::Complete");
             Ok(Connection::from_handshake(
                 negotiated_flags,
                 self.local.creation,
@@ -338,11 +337,10 @@ impl Handshake {
         peer_name: NodeName,
         cookie: &str,
         _peer_creation: u32,
-        dflags: DFlags,
         challenge: u32,
     ) -> (Handshake, Vec<u8>) {
         let name_str = local.node_name.to_string();
-        let send_name_bytes = encode_send_name(dflags.bits(), local.creation, &name_str);
+        let send_name_bytes = encode_send_name(local.dflags.bits(), local.creation, &name_str);
 
         let hs = Handshake {
             role: HandshakeRole::Initiator,
@@ -360,12 +358,7 @@ impl Handshake {
     }
 
     /// Internal constructor that accepts an explicit challenge value.
-    fn accept_with_challenge(
-        local: HandshakeIdentity,
-        cookie: &str,
-        _dflags: DFlags,
-        challenge: u32,
-    ) -> Handshake {
+    fn accept_with_challenge(local: HandshakeIdentity, cookie: &str, challenge: u32) -> Handshake {
         Handshake {
             role: HandshakeRole::Acceptor,
             state: HandshakeState::AwaitingName,
@@ -1088,10 +1081,9 @@ impl Handshake {
         peer_name: NodeName,
         cookie: &str,
         peer_creation: u32,
-        dflags: DFlags,
         challenge: u32,
     ) -> (Handshake, Vec<u8>) {
-        Self::initiate_with_challenge(local, peer_name, cookie, peer_creation, dflags, challenge)
+        Self::initiate_with_challenge(local, peer_name, cookie, peer_creation, challenge)
     }
 
     /// Acceptor constructor with an explicit challenge value.
@@ -1103,10 +1095,9 @@ impl Handshake {
     pub fn with_accept_challenge(
         local: HandshakeIdentity,
         cookie: &str,
-        dflags: DFlags,
         challenge: u32,
     ) -> Handshake {
-        Self::accept_with_challenge(local, cookie, dflags, challenge)
+        Self::accept_with_challenge(local, cookie, challenge)
     }
 
     /// Returns the current state.
