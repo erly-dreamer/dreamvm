@@ -537,7 +537,7 @@ application surfaces.
 | `rizer-cookie`                 | 2    | 2     | v0.1 ready  |
 | `rizer-epmd`                   | 3    | 3     | v0.1 ready  |
 | `rizer-erldist`                | 4    | 3     | v0.1 ready  |
-| `rizer-rpc`                    | 4    | 3     | not started |
+| `rizer-rpc`                    | 4    | 3     | v0.1 ready  |
 | `rizer-epmd-blocking`          | 4    | 4     | not started |
 | `rizer-erldist-blocking`       | 5    | 4     | not started |
 | `rizer-cluster`                | 6    | 5     | not started |

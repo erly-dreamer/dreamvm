@@ -21,41 +21,40 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Phase 3, item 16: `rizer-rpc` v0.1 ready close.**
+**Phase 4, item 17: `rizer-epmd-blocking` scope doc.**
 
-`rizer-rpc` differential oracle landed in this commit:
-`crates/xtask/oracles/rpc/{inputs,probe.erl}.toml`,
-`crates/xtask/src/oracle.rs::gen_rpc_oracle` plus dispatch,
-`crates/rizer-rpc/tests/fixtures/rpc_oracle.toml` (5
-entries against OTP 28), `crates/rizer-rpc/tests/rpc_oracle.rs`
-(2 tests). All 25 rizer-rpc tests pass; all five gates green.
+Phase 3 closed in this commit. `rizer-rpc` v0.1 ready;
+roadmap updated; three protocol crates landed
+(`rizer-epmd`, `rizer-erldist`, `rizer-rpc`), all sans-io,
+all oracle-backed, all interoperable with OTP 28.
 
-The probe drives `gen_server:call({rex, FakeNode}, {call, M,
-F, A, Gleader}, T)` directly because modern `rpc:call/4`
-delegates to `erpc:call` + SPAWN_REQUEST -- which is out of
-scope for v0.1's `rizer-erldist`. The legacy gen_server-to-
-rex path is still present in OTP 28 (`rpc.erl:173`); the
-oracle pins precisely that.
+Phase-3 boundary reflection findings (no new durable
+destinations earned beyond what's already in loop.md /
+ADRs / scope docs):
 
-Fresh-eyes review verdict: `ready as-is`. Applied scope-doc
-reconciliation in this commit (oracle schema simplification,
-curated-scenarios list reconciliation, on_event-coverage gap
-captured as Open question 5, badrpc/nodes scenarios captured
-as Open question 6).
+1. Oracle-driven validation is load-bearing, not polish.
+   The `rizer-erldist` wire-shape bug ('D' 0x00 vs 'p'
+   PASS_THROUGH) passed 81 unit tests and was surfaced
+   only by the real-OTP probe.
+2. Chunk-boundary review discipline (loop.md Q9) drifted
+   once on `rizer-erldist`. The routine-skip pattern is
+   precisely the failure mode the question exists for.
+3. Phase-3 cadence (epmd first, erldist heavy, rpc thin)
+   worked as planned. ADR 0009 (same-layer DAG) validated
+   by `rizer-rpc` sitting above `rizer-erldist`.
+4. No new ADR earned.
 
-Next item: v0.1 ready close. Walk the ADR 0005 v0.1-close
-checklist; bump scope-doc Status to `v0.1 ready`; update
-the roadmap status column. Phase 3 closes here -- run the
-phase-boundary reflection (loop.md "Boundary escalations":
-five questions about phase 3 and what it taught us).
+Item 17 picks `rizer-epmd-blocking` first per the
+roadmap's lightest-adapter-first rationale (mirrors
+phase-3's epmd-first cadence).
 
 ## Up next
 
-- Phase 4 begins after the phase-3 boundary reflection.
-  Item 17 is open: most-likely candidate is the
-  `rizer-epmd-blocking` adapter scope doc, since the EPMD
-  client is well-bounded and the smallest first adapter
-  per the roadmap.
+- Phase 4, item 18: `rizer-epmd-blocking` skeleton + body.
+- Phase 4, item 19: `rizer-erldist-blocking` scope doc.
+- Phase 4, item 20: `rizer-erldist-blocking` skeleton + body.
+- Phase 4, item 21: integration test against a real OTP node
+  using both adapters together.
 
 ## Eventually
 
@@ -73,21 +72,29 @@ runs.
 
 ## Open questions
 
-- **First foundation crate to hit 1.0.** Five crates now at v0.1
-  ready (rizer-symbols, rizer-etf, rizer-beam-format, rizer-cookie,
-  rizer-erl-ast). `rizer-etf`'s scope remains the most finite,
-  and rizer-erl-ast has now exercised ETF heavily for Dbgi
-  consumption with no surface gaps surfaced -- confirming
-  rizer-etf as the leading 1.0 candidate. Decide after phase 3
-  (the wire-protocol crates) exercises ETF on the distribution
-  side too.
-- **Deferred-benchmark ADR.** `rizer-beam-format` and
-  `rizer-erl-ast` both v0.1-readied with workload-described
-  performance budgets and Criterion deferred to v0.2. Whether
-  this rises to an ADR depends on whether `rizer-erldist`
-  follows the same posture (correctness-first, measure-on-
-  consumer-demand) or whether protocol latency forces measured
-  budgets at v0.1. Decide after phase 3 closes.
+- **First foundation crate to hit 1.0.** Eight crates now at
+  v0.1 ready (rizer-symbols, rizer-etf, rizer-beam-format,
+  rizer-cookie, rizer-erl-ast, rizer-epmd, rizer-erldist,
+  rizer-rpc). `rizer-etf` is the confirmed leading 1.0
+  candidate: phase 3 exercised it on the distribution side
+  via `rizer-erldist` (PASS_THROUGH payload + control-tuple
+  shapes) and `rizer-rpc` (gen_call envelope construction)
+  with no surface gaps surfaced. Pre-1.0 stewardship still
+  permits design changes; the trigger to bump 1.0 is a
+  consumer that wants the SemVer / Hyrum's Law contract
+  ADR 0007 names. No such consumer exists yet; revisit
+  when one appears.
+- **Deferred-benchmark ADR.** All three protocol crates
+  (`rizer-epmd`, `rizer-erldist`, `rizer-rpc`) v0.1-readied
+  with workload-described performance budgets and Criterion
+  deferred to v0.2 -- matching the format-crate pattern.
+  The pattern is now consistent across 7 of 8 crates (only
+  `rizer-symbols` had no benchmarks question). The
+  convention is established; an ADR is not yet earned. If
+  a future crate breaks the pattern (must measure at v0.1
+  because a consumer's latency budget forces it), the ADR
+  earns itself as a contrast point. Until then, the
+  per-scope-doc convention is sufficient.
 
 Crate-specific open questions live in the relevant scope doc:
 - `docs/crates/rizer-etf.md` -- fuzz target, bulk-binary decode
@@ -116,6 +123,12 @@ Crate-specific open questions live in the relevant scope doc:
   connection tiebreak, MD5 dependency posture, iterator-
   return shape, oracle: cross-version peers, oracle: probe-as-
   initiator (acceptor-bytes capture), proptest generators.
+- `docs/crates/rizer-rpc.md` -- group-leader override,
+  send-all-then-poll batching, `Rpc::on_disconnect()` for
+  nodedown handling, `erpc` integration (lands when
+  `DFLAG_SPAWN` lands in `rizer-erldist`), oracle reply-match
+  coverage, dropped `{badrpc, _}` and `nodes/0` empty-list
+  scenarios.
 
 ## Recent discoveries
 
