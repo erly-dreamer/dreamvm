@@ -345,6 +345,33 @@ fn on_event_alias_send_ignores_message_with_wrong_alias_atom() {
     assert_eq!(r.on_event(&event), None);
 }
 
+#[test]
+fn on_event_alias_send_rejects_inner_ref_mismatched_with_wire_alias() {
+    // Defense-in-depth: if a peer sends `{[alias|RefA], Reply}` over
+    // ALIAS_SEND with wire-alias = RefB, our match must reject. OTP's
+    // gen.erl:549-550 always emits inner-ref == wire-alias, so any
+    // mismatch is a peer protocol error and must not match a pending.
+    let mut r = rpc();
+    let (id, msg) = r.call(atom("erlang"), atom("node"), Term::Nil);
+    let real_alias = extract_alias(&msg).clone();
+    let other_ref = Ref::new(atom("rizer@host"), 7, &[42, 0, 1]).unwrap();
+    let rex_pid = Pid::new(atom("target@host"), 100, 0, 1).unwrap();
+
+    // Wire alias = real_alias, but the [alias|...] envelope wraps other_ref.
+    let bad_envelope = Term::List {
+        elements: vec![Term::Atom(atom("alias"))],
+        tail: Box::new(Term::Reference(other_ref)),
+    };
+    let event = DistEvent::Message(DistMessage::AliasSend {
+        from: rex_pid,
+        alias: real_alias,
+        message: Term::Tuple(vec![bad_envelope, Term::Atom(atom("reply"))]),
+    });
+    assert_eq!(r.on_event(&event), None);
+    // Pending must remain unmatched.
+    assert_eq!(r.poll(id), Status::Pending);
+}
+
 // ---------------------------------------------------------------------------
 // Rpc::on_event -- legacy Send match path
 // ---------------------------------------------------------------------------

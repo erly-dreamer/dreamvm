@@ -675,6 +675,21 @@ fn dispatch_op(
             }))
         }
 
+        // Op 33: ALIAS_SEND -- {33, FromPid, AliasRef} + payload
+        // Reference: erts/emulator/beam/dist.c:1675-1681 (emit) and
+        // dist.c:2555-2576 (receive).
+        33 => {
+            check_arity(op, elements, 3)?;
+            let from = extract_pid(&elements[1])?;
+            let alias = extract_ref(&elements[2])?;
+            let message = decode_payload(remainder)?;
+            Ok(DistEvent::Message(DistMessage::AliasSend {
+                from,
+                alias,
+                message,
+            }))
+        }
+
         // Op 35: UNLINK_ID -- {35, Id, FromPid, ToPid}
         35 => {
             check_arity(op, elements, 4)?;
@@ -694,21 +709,6 @@ fn dispatch_op(
                 id,
                 from,
                 to,
-            }))
-        }
-
-        // Op 33: ALIAS_SEND -- {33, FromPid, AliasRef} + payload
-        // Reference: erts/emulator/beam/dist.c:1675-1681 (emit) and
-        // dist.c:2555-2576 (receive).
-        33 => {
-            check_arity(op, elements, 3)?;
-            let from = extract_pid(&elements[1])?;
-            let alias = extract_ref(&elements[2])?;
-            let message = decode_payload(remainder)?;
-            Ok(DistEvent::Message(DistMessage::AliasSend {
-                from,
-                alias,
-                message,
             }))
         }
 
@@ -858,6 +858,20 @@ fn encode_dist_message(msg: DistMessage) -> (Term, Option<Term>) {
             (tuple, Some(reason))
         }
 
+        // Op 33: ALIAS_SEND -- {33, FromPid, AliasRef} + payload
+        DistMessage::AliasSend {
+            from,
+            alias,
+            message,
+        } => {
+            let tuple = Term::Tuple(vec![
+                Term::SmallInteger(33),
+                Term::Pid(from),
+                Term::Reference(alias),
+            ]);
+            (tuple, Some(message))
+        }
+
         // Op 35: UNLINK_ID -- {35, Id, FromPid, ToPid}
         DistMessage::UnlinkId { id, from, to } => {
             let id_term = encode_u64_as_term(id);
@@ -880,20 +894,6 @@ fn encode_dist_message(msg: DistMessage) -> (Term, Option<Term>) {
                 Term::Pid(to),
             ]);
             (tuple, None)
-        }
-
-        // Op 33: ALIAS_SEND -- {33, FromPid, AliasRef} + payload
-        DistMessage::AliasSend {
-            from,
-            alias,
-            message,
-        } => {
-            let tuple = Term::Tuple(vec![
-                Term::SmallInteger(33),
-                Term::Pid(from),
-                Term::Reference(alias),
-            ]);
-            (tuple, Some(message))
         }
     }
 }

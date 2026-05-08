@@ -243,16 +243,23 @@ impl Rpc {
         let DistEvent::Message(msg) = event else {
             return None;
         };
-        let (alias_ref_owned, reply): (Ref, Term) = match msg {
+        let (matched_alias, reply): (Ref, Term) = match msg {
             DistMessage::AliasSend { alias, message, .. } => {
-                // Validate the message body is `{[alias|Ref], Reply}`.
+                // Validate the message body is `{[alias|Ref], Reply}` and
+                // cross-check the inner Ref against the wire alias. Per
+                // gen.erl:549-550, OTP sends `Alias ! {Tag, Reply}` where
+                // `Tag = [alias|Alias]`, so the inner Ref MUST equal the
+                // send target. A mismatch is a peer protocol error.
                 let Term::Tuple(elements) = message else {
                     return None;
                 };
                 if elements.len() != 2 {
                     return None;
                 }
-                let _ = match_alias_tag(&elements[0], &self.alias_atom)?;
+                let inner_ref = match_alias_tag(&elements[0], &self.alias_atom)?;
+                if inner_ref != alias {
+                    return None;
+                }
                 (alias.clone(), elements[1].clone())
             }
             DistMessage::Send { to, message } => {
@@ -271,7 +278,7 @@ impl Rpc {
             _ => return None,
         };
 
-        let pending_id = self.alias_index.remove(&alias_ref_owned)?;
+        let pending_id = self.alias_index.remove(&matched_alias)?;
         self.pending
             .insert(pending_id, PendingEntry::Ready { reply });
         Some(pending_id)
