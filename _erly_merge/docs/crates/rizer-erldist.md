@@ -1,6 +1,6 @@
 # rizer-erldist
 
-Status: not started
+Status: v0.1 ready
 Layer: 4 (see xtask layer map; depends on `rizer-symbols`, `rizer-etf`)
 
 ## What this crate is
@@ -209,10 +209,14 @@ enum HandshakeState {
   `dist.h`'s `DFLAG_DIST_MANDATORY_25` plus `DFLAG_V4_NC`
   and `DFLAG_UNLINK_ID` from `DFLAG_DIST_MANDATORY_26`. One
   event per missing flag; the state transitions to `Failed`.
-- `BadCapabilities { reason: String }` -- the peer set a
-  flag we cannot honor (e.g. `DFLAG_DIST_HDR_ATOM_CACHE`
-  requires the atom cache; v0.1 rejects). See Open
-  question 3 for the precise reject set.
+- `BadCapabilities { reason: String }` -- reserved for future
+  use when a peer sets a non-rejectable flag we cannot honor.
+  v0.1 does not emit this event for the currently-out-of-scope
+  rejectable flags (`DFLAG_DIST_HDR_ATOM_CACHE`,
+  `DFLAG_FRAGMENTS`); per `dist.h`'s `DFLAG_DIST_REJECTABLE`
+  those are masked out via the `peer & local` negotiation
+  rather than raised as a fault. See Open question 3 for the
+  precise non-rejectable cases that would surface this.
 - `StatusAlive { peer: NodeName }` -- the acceptor reports
   that an existing connection from this node is already
   active. v0.1 surfaces this and the adapter decides whether

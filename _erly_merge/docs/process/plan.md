@@ -21,39 +21,30 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Phase 3, item 10: `rizer-erldist` ADR 0008 oracle.**
+**Phase 3, item 12: `rizer-rpc` scope doc.**
 
-Items 6-9 landed: scope doc (8fbcbd9), skeleton (a394152),
-handshake state machine + 26 unit tests (5803b98), and
-post-handshake framing + 51 unit tests (850fa89). The crate
-has 77 passing unit tests and all five gates green; the
-remaining v0.1 work is the differential oracle plus the
-v0.1-close commit.
+`rizer-erldist` is now `v0.1 ready` (commits 8fbcbd9 / a394152
+/ 5803b98 / 850fa89 / 68346cf plus the scope-doc Status bump in
+this commit). The crate has 81 tests passing (26 handshake +
+51 connection + 4 oracle); the oracle surfaced a real bug
+(rejectable flags were being treated as fatal rather than
+masked) which was fixed before commit.
 
-Oracle approach (per the scope doc Test strategy section):
-`cargo xtask gen-erldist-oracle` drives a probe escript that
-plays the acceptor side of the handshake against a real OTP
-node initiating outbound. The probe spawns a fresh `epmd` on
-a non-default port, hand-registers a `fake_node` claim
-pointing at the probe's TCP listener, spawns an `erl -sname
-client -setcookie ...` subprocess that calls
-`net_kernel:connect_node('fake_node@host')`, accepts the
-TCP connection, hand-encodes the acceptor side using known
-wire-byte encoders, records every byte both directions,
-emits oracle entries pinning each scenario.
-
-The probe is genuinely complex; expect 400-600 lines of
-escript plus xtask wiring. Curated scenarios per the scope
-doc Test strategy: successful handshake, bad-cookie auth
-fail, and a handful of post-handshake `Send`/`Link`/etc.
-exchanges. Acceptor-bytes-from-OTP coverage (probe playing
-initiator) lives in v0.2 unless this turns out cheap; called
-out as Open question 8 sharpening.
+Next item: the `rizer-rpc` scope doc. Per the roadmap, rpc
+sits on `rizer-erldist` and encodes typed
+`rpc:call(Node, Mod, Fun, Args)` as a `gen_server` cast to
+the `rex` server. Surface: `Rpc::call(...)` returns a
+pending-id; `Rpc::poll(pending_id)` returns Status. Sans-io;
+timeouts owned by the adapter. Reference:
+`erts/doc/guides/erl_dist_protocol.md` (rpc message shape) and
+`lib/kernel/src/rpc.erl` for the OTP implementation.
 
 ## Up next
 
-- Phase 3, item 11: `rizer-erldist` v0.1 ready close.
-- Phase 3, item 12: `rizer-rpc` scope doc (sits on erldist).
+- Phase 3, item 13: `rizer-rpc` skeleton at layer 4.
+- Phase 3, item 14: `rizer-rpc` body + tests.
+- Phase 3, item 15: `rizer-rpc` ADR 0008 oracle.
+- Phase 3, item 16: `rizer-rpc` v0.1 ready close.
 
 ## Eventually
 
@@ -107,6 +98,13 @@ Crate-specific open questions live in the relevant scope doc:
   EPMD_DUMP_REQ / STOP_REQ, rizer-symbols-typed surface, EPMD
   address override, proptest generators, oracle gap on
   `PORT2_RESP` non-empty extra.
+- `docs/crates/rizer-erldist.md` -- atom cache + fragments
+  (deferred to v0.2 when a consumer needs them), full
+  mandatory-flag enforcement (v0.1 only checks Handshake23 +
+  UnlinkId), dynamic-name initiator path, simultaneous-
+  connection tiebreak, MD5 dependency posture, iterator-
+  return shape, oracle: cross-version peers, oracle: probe-as-
+  initiator (acceptor-bytes capture), proptest generators.
 
 ## Recent discoveries
 
