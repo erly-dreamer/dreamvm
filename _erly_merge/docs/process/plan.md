@@ -21,20 +21,37 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Phase 3, item 7: `rizer-erldist` skeleton at layer 4.**
+**Phase 3, item 10: `rizer-erldist` ADR 0008 oracle.**
 
-The scope doc landed (item 6). Next: empty crate skeleton with
-all type surfaces declared, entry points stubbed via `todo!()`,
-workspace member + xtask layer-map entry. Mirrors the
-`rizer-epmd` skeleton commit (51d616d): mod tree of types /
-errors / encode / decode plus `lib.rs` re-exports, no tests
-yet. Layer 4; depends on `rizer-symbols` and `rizer-etf`.
+Items 6-9 landed: scope doc (8fbcbd9), skeleton (a394152),
+handshake state machine + 26 unit tests (5803b98), and
+post-handshake framing + 51 unit tests (850fa89). The crate
+has 77 passing unit tests and all five gates green; the
+remaining v0.1 work is the differential oracle plus the
+v0.1-close commit.
+
+Oracle approach (per the scope doc Test strategy section):
+`cargo xtask gen-erldist-oracle` drives a probe escript that
+plays the acceptor side of the handshake against a real OTP
+node initiating outbound. The probe spawns a fresh `epmd` on
+a non-default port, hand-registers a `fake_node` claim
+pointing at the probe's TCP listener, spawns an `erl -sname
+client -setcookie ...` subprocess that calls
+`net_kernel:connect_node('fake_node@host')`, accepts the
+TCP connection, hand-encodes the acceptor side using known
+wire-byte encoders, records every byte both directions,
+emits oracle entries pinning each scenario.
+
+The probe is genuinely complex; expect 400-600 lines of
+escript plus xtask wiring. Curated scenarios per the scope
+doc Test strategy: successful handshake, bad-cookie auth
+fail, and a handful of post-handshake `Send`/`Link`/etc.
+exchanges. Acceptor-bytes-from-OTP coverage (probe playing
+initiator) lives in v0.2 unless this turns out cheap; called
+out as Open question 8 sharpening.
 
 ## Up next
 
-- Phase 3, item 8: handshake state machine + tests.
-- Phase 3, item 9: post-handshake message framing + tests.
-- Phase 3, item 10: ADR 0008 oracle (captured handshakes).
 - Phase 3, item 11: `rizer-erldist` v0.1 ready close.
 - Phase 3, item 12: `rizer-rpc` scope doc (sits on erldist).
 
