@@ -1,0 +1,62 @@
+# rpc oracle inputs -- curated scenarios for the differential oracle.
+#
+# The probe drives a real OTP node as the TCP initiator against a
+# hand-coded Erlang escript acting as acceptor. Each scenario captures
+# the distribution handshake plus one post-handshake REG_SEND frame
+# carrying the gen_call or gen_cast envelope directed at the rex server.
+#
+# 5 scenarios for v0.1 baseline. Each answers a specific behavioural
+# question (per ADR 0008 inputs-file hygiene):
+#   1. rpc:call(Node, erlang, node, [])
+#      Q: minimal call shape -- atom args, empty list, atom return.
+#   2. rpc:call(Node, erlang, abs, [-7])
+#      Q: does a small (negative) integer argument round-trip in the
+#         envelope's args slot?
+#   3. rpc:call(Node, lists, sum, [[1, 2, 3]])
+#      Q: does a nested-list argument (a list of integers passed as the
+#         single MFA argument) preserve shape across the rex envelope?
+#   4. rpc:cast(Node, erlang, garbage_collect, [])
+#      Q: does cast emit the 2-tuple $gen_cast envelope (no From slot,
+#         no alias-mref tag) rather than the call's 3-tuple $gen_call?
+#   5. rpc:call(Node, lists, reverse, ["abc"])
+#      Q: charlists ("abc" == [97,98,99]) ride through the args slot.
+
+[[input]]
+description = "rpc_call_node"
+scenario_op = "rpc_call"
+module = "erlang"
+function = "node"
+args = "[]"
+cookie = "rizer_test_cookie_42"
+
+[[input]]
+description = "rpc_call_abs"
+scenario_op = "rpc_call"
+module = "erlang"
+function = "abs"
+args = "[-7]"
+cookie = "rizer_test_cookie_42"
+
+[[input]]
+description = "rpc_call_lists_sum"
+scenario_op = "rpc_call"
+module = "lists"
+function = "sum"
+args = "[[1, 2, 3]]"
+cookie = "rizer_test_cookie_42"
+
+[[input]]
+description = "rpc_cast_basic"
+scenario_op = "rpc_cast"
+module = "erlang"
+function = "garbage_collect"
+args = "[]"
+cookie = "rizer_test_cookie_42"
+
+[[input]]
+description = "rpc_call_with_string_arg"
+scenario_op = "rpc_call"
+module = "lists"
+function = "reverse"
+args = "[[97,98,99]]"
+cookie = "rizer_test_cookie_42"

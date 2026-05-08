@@ -21,32 +21,41 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Phase 3, item 15: `rizer-rpc` ADR 0008 oracle.**
+**Phase 3, item 16: `rizer-rpc` v0.1 ready close.**
 
-`rizer-rpc` body + tests landed in this commit. 23 unit
-tests in `crates/rizer-rpc/tests/rpc_unit.rs` cover the
-`call` / `cast` envelope shapes (3-tuple gen_call vs
-2-tuple gen_cast, alias-mref improper list, Gleader slot),
-the `on_event` match path (positive + 6 negative cases
-including duplicate-reply silently-dropped), and `poll`
-status transitions. All five gates green. Fresh-eyes
-review verdict was `ready as-is` (one cheap test added
-post-review for duplicate-reply pinning).
+`rizer-rpc` differential oracle landed in this commit:
+`crates/xtask/oracles/rpc/{inputs,probe.erl}.toml`,
+`crates/xtask/src/oracle.rs::gen_rpc_oracle` plus dispatch,
+`crates/rizer-rpc/tests/fixtures/rpc_oracle.toml` (5
+entries against OTP 28), `crates/rizer-rpc/tests/rpc_oracle.rs`
+(2 tests). All 25 rizer-rpc tests pass; all five gates green.
 
-Next item: the differential oracle per ADR 0008. Reuse the
-`rizer-erldist` oracle's TCP-listener harness pattern: spin
-up a real OTP node via `mise.toml`-pinned OTP, drive it
-through the handshake, then send the curated rex requests
-(`erlang:node/0`, `erlang:nodes/0`, `erlang:abs/1`,
-`lists:sum/1`, a bad-MFA `{badrpc, _}` path, and a
-`garbage_collect` cast), capture both wire directions, and
-emit oracle entries. Scope-doc Test-strategy section names
-the curated scenarios.
+The probe drives `gen_server:call({rex, FakeNode}, {call, M,
+F, A, Gleader}, T)` directly because modern `rpc:call/4`
+delegates to `erpc:call` + SPAWN_REQUEST -- which is out of
+scope for v0.1's `rizer-erldist`. The legacy gen_server-to-
+rex path is still present in OTP 28 (`rpc.erl:173`); the
+oracle pins precisely that.
+
+Fresh-eyes review verdict: `ready as-is`. Applied scope-doc
+reconciliation in this commit (oracle schema simplification,
+curated-scenarios list reconciliation, on_event-coverage gap
+captured as Open question 5, badrpc/nodes scenarios captured
+as Open question 6).
+
+Next item: v0.1 ready close. Walk the ADR 0005 v0.1-close
+checklist; bump scope-doc Status to `v0.1 ready`; update
+the roadmap status column. Phase 3 closes here -- run the
+phase-boundary reflection (loop.md "Boundary escalations":
+five questions about phase 3 and what it taught us).
 
 ## Up next
 
-- Phase 3, item 16: `rizer-rpc` v0.1 ready close. Phase 3
-  closes here; reflect at the boundary.
+- Phase 4 begins after the phase-3 boundary reflection.
+  Item 17 is open: most-likely candidate is the
+  `rizer-epmd-blocking` adapter scope doc, since the EPMD
+  client is well-bounded and the smallest first adapter
+  per the roadmap.
 
 ## Eventually
 
