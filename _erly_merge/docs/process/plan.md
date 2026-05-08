@@ -21,49 +21,54 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Audit-response + stewardship reframing pass across all eight
-existing crates.**
+**Audit-response + stewardship reframing pass: completing the
+remaining crates.**
 
-Two intersecting work streams, picked up before phase 4 starts:
+Five crates landed audit-response commits (symbols, etf, epmd,
+erl-ast, erldist). Code-side fidelity / safety / API fixes are
+in; gates green. Three crates still need work before phase 4
+resumes:
 
-1. An independent crate audit produced findings against six
-   crates (symbols, etf, beam-format, erl-ast, epmd, erldist).
-   100+ findings across categories: fidelity vs OTP, type-
-   design / invariant tightening, doc-vs-code disagreements,
-   missing test coverage, error-variant cleanup, performance
-   hot-paths, safety casts. Not all are genuine; some land
-   on "deferred per scope doc" in the pre-reframing scope
-   docs. Each finding goes through the stewardship triage
-   flow (`docs/stewardship/triage.md`).
+1. **`rizer-beam-format`**. The audit's structural-re-encoding
+   finding (encode() should re-emit decoded chunks from their
+   structural form, not byte-echo) was attempted in a stash
+   that broke the byte-for-byte round-trip property because the
+   re-encoder emits classic-form `AtU8` while the committed
+   fixtures are OTP 28+ long-form. Needs a focused redo that
+   preserves the input AtU8 form (classic vs long-form) on
+   re-encode, plus the rest of the audit findings (BadFormSize
+   doc/code disagreement, AtomTableMalformed error-variant
+   reorganisation, encode() Result-ification with size cap,
+   LineTable version guard, lookup_atom reference-return,
+   Decompress error type, Elixir version-tag forward-compat).
+   Scope-doc reframing also outstanding.
 
-2. Stewardship reframing pass on every crate's scope doc:
-   every Out-of-scope entry gets the tool-builder test
-   (`docs/stewardship/scope-and-completeness.md`). Entries
-   whose only justification was "no internal consumer yet"
-   or "lands when a consumer surfaces" fail the test and
-   either flip in-scope (do the work before the next ready
-   bump) or gain a real engineering reason. Status field
-   renames to `Status: ready` + separate `Release: v0.1`.
-   Adapter-crate language updated ("ships when shape is
-   nailed down," not "ships when a consumer demands").
+2. **`rizer-rpc` scope-doc reframing + flipped in-scope work.**
+   Tool-builder test on the existing Out-of-scope entries
+   (multicall / sbcast / abcast / eval_everywhere, block_call,
+   group-leader override, on_disconnect, send-all batching).
+   Several flip in-scope; implement them before status bumps.
+   `erpc:call` stays deferred behind a concrete engineering
+   blocker (`rizer-erldist` v0.2 spawn opcodes).
 
-Per-crate work, dispatched to focused subagents and code-
-reviewed before each crate's commit lands:
+3. **`rizer-cookie` scope-doc reframing.** Smaller surface --
+   primarily evaluating cookie auto-creation, `-setcookie`
+   plumbing, and env-var sources against the tool-builder test.
+   Status field rename + adapter-language polish.
 
-- `rizer-symbols` first (foundation; ripples to dependents).
-- Then `rizer-etf`, `rizer-beam-format`, `rizer-erl-ast`,
-  `rizer-epmd`, `rizer-erldist` in parallel.
-- Then `rizer-rpc` (no audit findings; biggest reframing
-  surface per followup -- multicall / block_call / group-leader
-  / on_disconnect likely flip in-scope) and `rizer-cookie`
-  (small reframing).
-- Final pass: `02-roadmap.md` per-crate at-a-glance refresh,
-  plan reconciliation, full-workspace gates green, fresh-eyes
-  code review on the cumulative diff.
+In-flight scope-doc reframing: `rizer-erl-ast` and
+`rizer-erldist` got code-side fixes only; the Status field
+rename, Out-of-scope reorganisation, and adapter-language
+update are pending follow-ons.
+
+Remaining wrap-up after the three crates land:
+
+- `02-roadmap.md` per-crate at-a-glance row refresh.
+- Fresh-eyes code-review pass over the cumulative audit-
+  response diff (loop step Q9 over the multi-commit chunk).
 
 Phase 4 (`rizer-epmd-blocking`, `rizer-erldist-blocking`,
-adapter integration) resumes once the eight crates are
-re-readied under the new bar.
+adapter integration) resumes after the wrap-up.
 
 ## Up next
 
