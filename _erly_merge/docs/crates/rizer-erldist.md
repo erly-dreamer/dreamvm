@@ -1,0 +1,790 @@
+# rizer-erldist
+
+Status: not started
+Layer: 4 (see xtask layer map; depends on `rizer-symbols`, `rizer-etf`)
+
+## What this crate is
+
+The Erlang distribution protocol, as a sans-io state machine.
+Owns the handshake exchange between two nodes, the post-handshake
+framing of distribution messages, and the typed shapes of the
+control messages that flow over a connected channel. Owns no
+sockets, no timers, and no runtime; the synchronous adapter
+(`rizer-erldist-blocking`, phase 4) is what drives the wire,
+keeps the keepalive (tick) timer, manages the framing buffer, and
+coalesces writes. Per ADR 0002 this is the protocol-crate variant
+of the foundation cadence.
+
+References: `~/github/erlang/otp/erts/doc/guides/erl_dist_protocol.md`
+(canonical wire spec for the handshake and post-handshake
+message protocol), `lib/kernel/src/dist_util.erl` (the OTP
+handshake driver; our `Handshake` state machine mirrors its
+`send_name` / `recv_status` / `send_challenge` /
+`recv_challenge_reply` / `recv_challenge_ack` flow), and
+`erts/emulator/beam/dist.h` (the canonical `DFLAG_*` table and
+the `enum dop` opcode enumeration).
+
+This crate is the largest and riskiest crate in the foundation
+stack. The cluster-introspection dataflow in
+`docs/design/01-architecture.md` puts it between `rizer-epmd`
+(port lookup before connecting) and `rizer-rpc` (the consumer
+above). Its v0.1 scope is deliberately narrower than `rizer-etf`'s
+was: the validation plateau spans phases 3+4+5, with `rizer-cluster`
+in phase 5 the first non-trivial exerciser. Per the phase-3
+sequencing prose in `docs/design/02-roadmap.md`, oracle plus
+captured fixtures are the v0.1 bar; ergonomic gaps surfaced by
+phase 5 prompt a v0.2.
+
+## Scope
+
+A two-stage state machine: a `Handshake` driver that consumes
+"got bytes" inputs and emits handshake events plus
+"send these bytes" effects, and a `Connection` driver that
+takes over once the handshake completes and parses the
+post-handshake message stream. Plus the typed `DistMessage` /
+`DistEvent` / `HandshakeEvent` / `DistError` enums that surface
+the protocol's shapes to consumers.
+
+### Entry points
+
+The public surface is two state machines, used in sequence.
+The handshake state machine is constructed once per outbound
+or inbound connection, fed bytes until `HandshakeComplete`
+emerges, and then consumed (`into_connection()`) into the
+post-handshake state machine.
+
+- `pub fn Handshake::initiate(local: HandshakeIdentity, peer_name: NodeName, cookie: &str, peer_creation: u32, dflags: DFlags) -> (Handshake, Vec<u8>)`
+  -- builds an outbound handshake state machine ready to write
+  the initial `send_name` message. The returned `Vec<u8>` is the
+  first payload (a `'N'` packet per
+  `erl_dist_protocol.md` send-name section) for the adapter to write.
+  `peer_creation` is what EPMD's `PORT2_RESP` told us about the
+  peer (see Open question 1: it is needed only for hidden-node
+  bookkeeping in OTP 23+, not for the wire bytes; we accept it
+  for parity with `dist_util:start_dist_cntrlr`).
+  Reference: `dist_util.erl` for the encoder shape;
+  `dist.h` for `DFLAG_DIST_DEFAULT` (the recommended
+  outgoing flag set).
+- `pub fn Handshake::accept(local: HandshakeIdentity, cookie: &str, dflags: DFlags) -> Handshake`
+  -- builds an inbound handshake state machine that waits for
+  the peer's `send_name` before producing a status reply plus a
+  `send_challenge`. No initial bytes; the adapter reads first.
+  Reference: `dist_util.erl` for the accept-side sequence.
+- `pub fn Handshake::feed_bytes(&mut self, bytes: &[u8]) -> Vec<HandshakeEvent>`
+  -- the universal byte-input driver. Buffers partial messages
+  internally; emits zero or more events per call. The 2-byte
+  big-endian framing per `erl_dist_protocol.md` is consumed
+  inside this method (the handshake uses 16-bit packet
+  headers; the post-handshake framing is 32-bit).
+- `pub fn Handshake::into_connection(self) -> Result<Connection, Handshake>`
+  -- consumes the handshake once `HandshakeEvent::HandshakeComplete`
+  has been emitted; returns the original handshake unconsumed
+  if the state machine is not yet complete (the adapter polls
+  events; this method is a programmer-error guard).
+- `pub fn Connection::feed_bytes(&mut self, bytes: &[u8]) -> Vec<DistEvent>`
+  -- post-handshake byte input. Consumes one or more
+  4-byte-prefixed dist messages per call
+  (`erl_dist_protocol.md` message-protocol section); emits a
+  `DistEvent::Message` per parsed control message plus a
+  `DistEvent::Tick` for keep-alive ticks (an empty
+  4-byte-prefixed frame, per the tick convention in
+  `dist_util.erl`).
+- `pub fn Connection::send(&mut self, msg: DistMessage) -> Result<Vec<u8>, DistError>`
+  -- encodes a typed control message into a length-prefixed
+  frame ready for the adapter to write. The bytes include the
+  4-byte big-endian length, the distribution-header byte
+  (always the "no atom cache" shape in v0.1; see Open question
+  3), the encoded control tuple, and (where applicable) the
+  encoded message payload.
+- `pub fn Connection::send_tick(&mut self) -> Vec<u8>`
+  -- emits a keepalive tick frame (4 bytes of zero;
+  `dist_util.erl`'s tick convention). The adapter's timer
+  wheel calls this on its tick interval; the state machine
+  itself owns no clock.
+
+The state-machine shape diverges from `rizer-epmd`'s
+free-function pair shape because the handshake is genuinely
+multi-step: the wire exchange is a sequence of distinct
+messages with intermediate state (`send_name` ->
+`recv_status` -> `recv_challenge` -> `send_challenge_reply` ->
+`recv_challenge_ack` for the initiator; the symmetric variant
+for the acceptor). A streaming `feed_bytes` driver mirrors the
+`gen_statem`-style transitions in OTP's `dist_util` more
+faithfully than a sequence of free functions could.
+
+### Identity types
+
+- `HandshakeIdentity { node_name: NodeName, creation: u32, role: HandshakeRole }`
+  -- the local identity the handshake announces. `creation`
+  must be non-zero (per the `Pid` invariant in `rizer-symbols`;
+  `dist.h` reserves zero). `role` is `Initiator` or `Acceptor`;
+  the wire-shape rules differ slightly between them.
+- `NodeName` from `rizer-symbols`. Validates `name@host` shape
+  at construction; the handshake never sees a malformed node
+  name on the wire because the wire bytes are validated at
+  parse time and the typed `NodeName` exposes them as
+  `node.name()` and `node.host()`.
+- `Pid`, `Port`, `Reference` from `rizer-symbols`. Surfaced on
+  every control message that carries an identity (`SEND`'s
+  `ToPid`, `LINK`'s `FromPid`/`ToPid`, `MONITOR_P`'s `Ref`,
+  etc.).
+- `Term` from `rizer-etf`. The post-handshake message-payload
+  side uses ETF directly: control tuples are a fixed set of
+  shapes (each variant a `DistMessage` enum case below) but
+  message payloads are arbitrary `Term` values per
+  `erl_dist_protocol.md`'s message-protocol section.
+- `DFlags` -- a typed wrapper around the 64-bit capability
+  flag word (`u64` underneath; `pub fn contains(self, flag:
+  DFlag) -> bool`). Construction is `DFlags::default()` for
+  the recommended outgoing set (mirroring `DFLAG_DIST_DEFAULT`
+  in `dist.h`); flags can be added or removed for testing.
+  The 64-bit width matches the new-handshake `'N'` message
+  format.
+
+### Handshake state shape
+
+```text
+Handshake {
+    role: HandshakeRole,                  // Initiator | Acceptor
+    state: HandshakeState,                // see below
+    local: HandshakeIdentity,
+    peer_name: Option<NodeName>,          // known up-front for Initiator
+    peer_creation: Option<u32>,           // filled by recv_challenge/recv_name
+    peer_flags: Option<DFlags>,           // filled by recv_challenge/recv_name
+    cookie: String,                       // owned per-handshake
+    challenge_sent: Option<u32>,          // gen_challenge() output
+    challenge_recv: Option<u32>,          // peer's challenge
+    buffer: Vec<u8>,                      // partial-frame accumulator
+}
+```
+
+`HandshakeState` is a sum over the wire stages, mirroring
+`dist_util.erl`:
+
+```text
+enum HandshakeState {
+    // Initiator path
+    AwaitingStatus,                       // sent send_name, awaiting recv_status
+    AwaitingChallenge,                    // status ok, awaiting recv_challenge
+    AwaitingChallengeAck,                 // sent send_challenge_reply
+    // Acceptor path
+    AwaitingName,                         // start; awaiting recv_name
+    AwaitingChallengeReply,               // sent send_challenge, awaiting reply
+    // Terminal
+    Complete,
+    Failed(DistError),
+}
+```
+
+### `HandshakeEvent`
+
+- `WriteBytes(Vec<u8>)` -- the adapter must write these bytes
+  to the socket. Multiple writes per `feed_bytes` call are
+  possible (e.g. a status `ok` plus a follow-up
+  `send_challenge`).
+- `HandshakeComplete { peer: PeerInfo, negotiated_flags: DFlags }`
+  -- the handshake succeeded. `PeerInfo { name: NodeName,
+  creation: u32 }` is the validated peer identity. Negotiated
+  flags are the bitwise AND of local and peer flags after
+  `expand_mandatory_25_flag` (`dist_util.erl`).
+- `DynamicNameAssigned { name: NodeName, creation: u32 }`
+  -- the acceptor accepted a `DFLAG_NAME_ME` request and
+  assigned the local node a name (per the `'named:'` status
+  branch at `dist_util.erl`). v0.1 supports the initiator
+  side of dynamic-name reception only; we do not ourselves
+  *initiate* `DFLAG_NAME_ME`. Documented in Open question 5.
+- `AuthFailed { stage: AuthStage }` -- a digest mismatch in
+  either `recv_challenge_reply` or `recv_challenge_ack`. The
+  state transitions to `Failed`; the adapter closes the socket.
+- `UnsupportedVersion { peer_supports: Option<u16> }` -- the
+  peer's `send_name` shape was the legacy `'n'` packet. v0.1
+  rejects this (we target dist version 6, OTP 23+; legacy
+  `'n'` is from OTP 22 or earlier and is out of scope per
+  the roadmap).
+- `MissingMandatoryFlag { flag: DFlag }` -- the peer did not
+  set a flag we require. The mandatory set comes from
+  `dist.h`'s `DFLAG_DIST_MANDATORY_25` plus `DFLAG_V4_NC`
+  and `DFLAG_UNLINK_ID` from `DFLAG_DIST_MANDATORY_26`. One
+  event per missing flag; the state transitions to `Failed`.
+- `BadCapabilities { reason: String }` -- the peer set a
+  flag we cannot honor (e.g. `DFLAG_DIST_HDR_ATOM_CACHE`
+  requires the atom cache; v0.1 rejects). See Open
+  question 3 for the precise reject set.
+- `StatusAlive { peer: NodeName }` -- the acceptor reports
+  that an existing connection from this node is already
+  active. v0.1 surfaces this and the adapter decides whether
+  to retry; we emit `WriteBytes(b"sfalse")` automatically
+  (decline the takeover) unless a future Open-question API
+  lets the consumer override.
+- `Closed { reason: CloseReason }` -- the peer closed the
+  connection mid-handshake. `CloseReason` is `Eof`,
+  `Truncated`, or `ProtocolError(DistError)`.
+
+### Post-handshake message shapes
+
+`DistMessage` is the closed enumeration of control-message
+tuples we encode and decode, one variant per `enum dop` value
+in `dist.h` that v0.1 supports. The ETF payload of each
+control tuple is a fixed shape per
+`erl_dist_protocol.md`'s control-message section;
+`DistMessage` carries the shape directly, with `Pid` /
+`Port` / `Reference` / `Atom` typed fields and `Term` for
+free-form content.
+
+v0.1 supports the following control-message variants
+(grouped by phase in which OTP introduced them):
+
+- **OTP-22-and-earlier baseline.** `Link { from: Pid, to: Pid }`
+  (op 1), `Send { to: Pid, message: Term }` (op 2; the
+  `Unused` slot in `{2, Unused, ToPid}` is sent as `nil` and
+  ignored on decode), `Exit { from: Pid, to: Pid, reason: Term }`
+  (op 3; pre-`PAYLOAD_EXIT` shape), `RegSend { from: Pid,
+  to_name: Atom, message: Term }` (op 6), `GroupLeader {
+  from: Pid, to: Pid }` (op 7), `Exit2 { from: Pid, to: Pid,
+  reason: Term }` (op 8), `MonitorP { from: Pid, to:
+  MonitorTarget, ref_: Reference }` (op 19), `DemonitorP {
+  from: Pid, to: MonitorTarget, ref_: Reference }` (op 20),
+  `MonitorPExit { from: MonitorTarget, to: Pid, ref_:
+  Reference, reason: Term }` (op 21). `MonitorTarget` is
+  `Pid(Pid)` or `Name(Atom)`.
+- **OTP-22 PAYLOAD variants** (selected when
+  `DFLAG_EXIT_PAYLOAD` is negotiated, which
+  `DFLAG_DIST_DEFAULT` includes): `PayloadExit { from: Pid,
+  to: Pid, reason: Term }` (op 24), `PayloadExit2 { from:
+  Pid, to: Pid, reason: Term }` (op 26),
+  `PayloadMonitorPExit { from: MonitorTarget, to: Pid,
+  ref_: Reference, reason: Term }` (op 28). v0.1 emits
+  these (preferred over the non-PAYLOAD variants when the
+  flag is negotiated, per the OTP 22 guidance in
+  `erl_dist_protocol.md`); on decode we accept either
+  shape and surface the parsed message.
+- **OTP-23 unlink protocol** (`DFLAG_UNLINK_ID`, mandatory
+  in OTP 26): `UnlinkId { id: u64, from: Pid, to: Pid }`
+  (op 35), `UnlinkIdAck { id: u64, from: Pid, to: Pid }`
+  (op 36).
+- **OTP-21 SEND_SENDER** (selected when `DFLAG_SEND_SENDER`
+  is negotiated): `SendSender { from: Pid, to: Pid,
+  message: Term }` (op 22). Per the OTP guidance "once a
+  `SEND_SENDER` has been sent, no more `SEND` will be sent
+  in the same direction", v0.1 emits `SendSender`
+  exclusively when the flag is negotiated and accepts both
+  shapes on decode.
+
+The following control-message variants are deliberately
+**out of scope** for v0.1 (see Out of scope):
+
+- `Unlink` (op 4, obsolete since OTP 26),
+- `NodeLink` (op 5, ancient),
+- `*_TT` trace-token variants (ops 12, 13, 16, 18,
+  `SEND_SENDER_TT` 23, etc.),
+- `SpawnRequest` / `SpawnReply` family (ops 29-32,
+  `DFLAG_SPAWN`),
+- `AliasSend` family (ops 33-34, deprecated; replaced by
+  `AltactSigSend`),
+- `AltactSigSend` (op 37, OTP 28+).
+
+The reject list is precise: an unsupported op decodes to
+`DistEvent::UnsupportedOp { op: u8 }` rather than failing the
+connection, so a peer that sends a `SPAWN_REQUEST` to us gets
+the message ignored rather than a closed channel. We do not
+*emit* unsupported ops.
+
+### `DistEvent`
+
+Events emerging from `Connection::feed_bytes`:
+
+- `Message(DistMessage)` -- a successfully-parsed control
+  message. The variant shape carries every typed field per
+  the section above.
+- `Tick` -- a 4-byte zero-length frame (`dist_util.erl`'s
+  tick convention). The adapter resets its inbound-tick
+  deadline; the state machine itself owns no clock.
+- `UnsupportedOp { op: u8, raw: Vec<u8> }` -- a
+  control-tuple op outside our v0.1 set. `raw` is the
+  full-frame bytes for forensics; consumers can log and
+  ignore.
+- `BadFrame { source: DistError }` -- a frame that did not
+  decode. The state transitions to `Failed`; the adapter
+  closes the socket.
+- `PeerClosed` -- the peer-side TCP read returned EOF.
+
+### `DistError`
+
+Typed errors covering encode-rejection and decode-failure
+modes. Mirrors `EpmdError`'s posture: no `panic!` on input
+bytes; no `unwrap` outside tests.
+
+- `Truncated { needed: usize, got: usize }` -- the buffer
+  was shorter than the framing required. The state machine
+  keeps the partial bytes and waits for more rather than
+  failing.
+- `BadFraming { reason: &'static str }` -- a 4-byte length
+  prefix declared a body shorter than the minimum (e.g. a
+  control tuple needs at least one byte for the
+  distribution-header tag plus the ETF version magic).
+- `UnknownTag { tag: u8 }` -- the byte after the 4-byte
+  length was not one of `'D'` (68, distribution header),
+  `'p'` (112, legacy pass-through), or 0 (tick frame).
+  v0.1 rejects `'E'` (69, fragment header) and `'F'` (70,
+  fragment continuation) per `DFLAG_FRAGMENTS` being
+  declined; see Open question 3.
+- `UnsupportedDistributionHeader { reason: &'static str }`
+  -- a `'D'`-tagged header declared atom-cache entries we
+  cannot honor (`DFLAG_DIST_HDR_ATOM_CACHE` reject path).
+- `BadOp { op: u8 }` -- the control-tuple's first integer
+  was not a known op. Distinct from `UnsupportedOp` (which
+  surfaces *known* but out-of-scope ops); this fires for
+  values not in `enum dop`.
+- `BadControlTupleArity { op: u8, expected: usize, got: usize }`
+  -- the control tuple's arity did not match its op (e.g. a
+  `SEND` is a 3-tuple, a `LINK` a 3-tuple, a `PayloadExit2`
+  a 3-tuple plus a payload).
+- `BadIdentity { kind: IdentityKind, source: rizer_symbols::ConstructionError }`
+  -- a `Pid`, `Port`, or `Reference` field of a control
+  tuple failed validation (e.g. `creation == 0`).
+- `EtfDecode { source: rizer_etf::DecodeError }` -- a
+  `Term`-shaped field of a control tuple was malformed
+  ETF.
+- `BadCookieDigest` -- the MD5 digest in
+  `recv_challenge_reply` or `recv_challenge_ack` did not
+  match. Reference: `dist_util.erl`'s `gen_digest` and the
+  challenge-reply / challenge-ack receive paths.
+- `BadHandshakeMessage { tag: u8, expected: &'static [u8] }`
+  -- a handshake-stage byte did not match the tag for the
+  expected stage (e.g. expected `'s'` for status, got
+  something else).
+- `NameMismatch { expected: NodeName, got: String }` -- the
+  peer's `recv_challenge` named a node different from the
+  one we initiated against.
+- `RequiredFlagMissing { flag: DFlag }` -- the peer's
+  flag set lacked a flag we require for the negotiated
+  protocol.
+- `RejectedCapability { flag: DFlag, reason: &'static str }`
+  -- the peer set a flag whose acceptance would require a
+  feature we do not implement.
+
+## Out of scope
+
+- **TLS dist.** EPMD-based dist is plaintext; OTP supports
+  TLS-wrapped dist via `inet_tls_dist` plus `ssl`. Out of
+  scope here; the blocking adapter (`rizer-erldist-blocking`)
+  is the layer that pulls in `rustls` if a consumer needs
+  it. Per the roadmap explicit.
+- **Atom cache.** `DFLAG_DIST_HDR_ATOM_CACHE` plus the
+  `'D'`-tagged distribution header (`erl_ext_dist.md`)
+  defines an in-band atom interner that lets repeated atoms
+  on the wire compress to a one-byte index (`ATOM_CACHE_REF`
+  tag `'R'` = 82, per `external.h`). v0.1 declares it out
+  of scope: the encoder emits a "no atom cache" header (the
+  byte `'D'` followed by `0x00` for `NumberOfAtomCacheRefs`,
+  omitting the flags and refs sections), and the decoder
+  rejects any header with a non-zero count via
+  `DistError::UnsupportedDistributionHeader`. Cookie
+  authentication is unaffected; the interop cost is that
+  every atom on the wire is sent in full as
+  `ATOM_UTF8_EXT` / `SMALL_ATOM_UTF8_EXT`. Atom-cache
+  support lands in v0.2 if a consumer (`rizer-cluster`'s
+  long-lived monitoring connections) demands it. Per
+  `dist.h` `DFLAG_DIST_HDR_ATOM_CACHE` is *rejectable* by
+  local impls; the OTP-side acceptor honours our reject.
+  We do not declare the flag in our outgoing
+  `DFLAG_DIST_DEFAULT`-equivalent set.
+- **Fragmented messages.** `DFLAG_FRAGMENTS` plus the
+  `'E'` / `'F'` tags split large messages into smaller
+  fragments. Out of scope for v0.1 same as atom cache: the
+  decoder rejects `'E'` and `'F'` headers via
+  `DistError::UnknownTag`, and we do not declare
+  `DFLAG_FRAGMENTS` in our outgoing flag set so peers
+  do not choose to fragment toward us. Per `dist.h` the
+  flag is also in the rejectable set; a peer respecting
+  the rejection emits non-fragmented `'D'` headers. Lands
+  in v0.2 if a consumer streams large messages
+  (`rizer-cluster`'s ETS-table fetches are a candidate).
+- **Trace-token (`*_TT`) message variants.** Sequential
+  tracing is an observability feature for tracing tools;
+  no consumer in phases 3-7 uses it. Out of scope; the
+  decoder surfaces as `DistEvent::UnsupportedOp` and the
+  encoder simply does not provide variants.
+- **`SPAWN_REQUEST` / `SPAWN_REPLY` family** (`DFLAG_SPAWN`).
+  `rizer-rpc` runs over `gen_server` casts to `rex`, not
+  over the spawn protocol. Out of scope for v0.1; lands when
+  a remote-spawn consumer surfaces.
+- **`ALIAS_SEND` family** (`DFLAG_ALIAS`). Deprecated in OTP
+  28 in favour of `ALTACT_SIG_SEND`; out of scope here. Lands
+  when a process-alias-using consumer surfaces.
+- **`ALTACT_SIG_SEND`** (op 37, OTP 28+). Latest signal
+  family; out of scope until a consumer needs priority
+  signals or alias delivery. The decoder surfaces it as
+  `UnsupportedOp`; the encoder does not provide it.
+- **Native records (`DFLAG_NATIVE_RECORDS`, OTP 29+).** A
+  forward-compat flag the OTP source declares; we do not
+  set it in our outgoing flag set, do not expect it on
+  incoming, and the encoder of `Term` payloads in
+  `rizer-etf` rejects the `RECORD_EXT` tag (`'C'`).
+- **Dynamic node names** (`DFLAG_NAME_ME`, the `'named:'`
+  status). v0.1 supports recognising the status from the
+  acceptor side and surfacing the assigned name to the
+  consumer; we do not *initiate* a `DFLAG_NAME_ME` request.
+  The blocking adapter is where the
+  "I want a dynamic name from the peer" decision lives, and
+  v0.1 does not need the path to be wired. Open question 5.
+- **Legacy old-`send_name` (`'n'` packet, version 5).** OTP
+  23-24 nodes not using EPMD might send this; we reject.
+  Targeting OTP 23+ does not require accepting the legacy
+  shape because every modern OTP node knows the version-6
+  shape and EPMD-based discovery yields the version range
+  upfront. Per `dist_util.erl` the OTP-25 acceptor itself
+  contemplates dropping legacy support in OTP 27.
+- **Reconnection policy.** The state machine produces events;
+  the adapter / application decides whether to reconnect.
+  Out of scope here; lives in the adapter.
+- **Node monitoring fanout above the protocol layer.**
+  "Subscribe to nodes joining and leaving the cluster" is a
+  service `rizer-cluster` (phase 5) builds atop the
+  per-connection `Connection` events; the protocol crate
+  itself sees one connection at a time. Out of scope per
+  the roadmap.
+- **Salsa, async, logging.** Per ADRs 0002 / 0003 a
+  `rizer-erldist-tokio` adapter ships when a consumer
+  demands; this crate stays sans-io and
+  `Send + Sync + 'static`.
+- **DoS hardening.** Per stewardship trust model
+  (`docs/stewardship/README.md`), protocol crates trust
+  authenticated peers (cookie-based) for the protocol's
+  claims about identity and framing. We bound frame sizes
+  (the 4-byte length prefix caps each frame at `u32::MAX`,
+  but our buffer caps reject anything beyond a documented
+  ceiling) and surface truncation / oversize as typed
+  errors; we do not harden against attacker-tuned dist
+  impersonators.
+
+## Definition of done for v0.1
+
+- The `Handshake` and `Connection` state machines and the
+  `HandshakeEvent` / `DistMessage` / `DistEvent` /
+  `DistError` enums implemented per the surface above. No
+  `panic!` on user input; no `unwrap` outside tests.
+- Wire-format parity with OTP for every byte in scope:
+  the `'N'` send-name shape, the `'s'`-status shape, the
+  `'N'`-challenge shape, the `'r'`-challenge-reply shape,
+  the `'a'`-challenge-ack shape, the 4-byte-prefixed
+  dist-message frame, the no-atom-cache distribution
+  header, the control-tuple shapes for every variant in
+  scope.
+- MD5 cookie digest implemented per `dist_util.erl`'s
+  `gen_digest` (the digest is `md5(cookie_atom_as_string ++
+  challenge_as_string)`). The crate uses the `md-5` crate
+  from RustCrypto, not in-tree code. Note that despite the
+  name, **`DFLAG_MANDATORY_25_DIGEST` does not change the
+  digest algorithm**: the OTP source still uses MD5
+  (`dist_util.erl:546-547` is unchanged from earlier
+  OTP). The flag's name reflects that it bundles all
+  *previously-mandatory* OTP 25 capability flags into one
+  bit; the digest stays MD5. Documented here so a future
+  contributor reading "modern, SHA-256" speculation does
+  not misalign.
+- Captured byte-stream fixtures committed under
+  `crates/rizer-erldist/tests/fixtures/`: at minimum, one
+  successful initiator handshake, one successful acceptor
+  handshake, one auth-fail (bad cookie), and one
+  post-handshake exchange covering `Send`, `RegSend`,
+  `Link`, `UnlinkId` / `UnlinkIdAck`, `MonitorP` /
+  `DemonitorP` / `PayloadMonitorPExit`,
+  `Exit` / `PayloadExit` / `PayloadExit2`, plus a tick.
+  Captured by the oracle xtask (real Erlang node connecting
+  to a test harness; bytes recorded via TCP-stream capture
+  inside the harness).
+- Differential oracle (per ADR 0008) at
+  `crates/rizer-erldist/tests/fixtures/erldist_oracle.toml`,
+  generated by `cargo xtask gen-erldist-oracle` driving
+  `oracles/erldist/probe.erl`. The probe runs a real OTP
+  node against a hand-coded TCP listener; records the byte
+  stream both directions; emits oracle entries pinning
+  `(input shape -> wire bytes -> decoded events)` for each
+  curated transaction. Test asserts: replay the captured
+  input bytes through our state machine, and the emitted
+  events match the oracle's decoded shape; encode the
+  decoded shape back, and the bytes match the captured
+  output (modulo non-deterministic fields like challenge
+  values, which the test asserts structurally rather than
+  byte-equal).
+- Layer 4 entry in `crates/xtask/src/main.rs::layer_map`
+  (depends on `rizer-symbols`, `rizer-etf`). All five gates
+  green: `cargo build --workspace`, `cargo clippy
+  --workspace --all-targets -- -D warnings`, `cargo test
+  --workspace`, `cargo fmt --check --all`, `cargo xtask
+  check-layers`.
+- Public API has no `unsafe`, no panics on user input, no
+  `unwrap` in non-test code.
+- Scope-doc Status bumped to `v0.1 ready` and the
+  Per-crate at-a-glance row in `02-roadmap.md` updated.
+
+## Performance budget
+
+- **Workload split.** Two distinct paths.
+  - Cold path: handshake. One per node connection;
+    sub-millisecond budget end-to-end. The MD5 digest
+    dominates and is bounded by the (small) cookie + 32-bit
+    challenge. Cold-path metric: each `Handshake::feed_bytes`
+    plus state-transition under 100 microseconds on any
+    platform.
+  - Warm path: post-handshake message decode. A `rizer-rpc`
+    consumer or a long-running `rizer-cluster` monitor will
+    pump thousands of dist messages per second through the
+    state machine. Warm-path metric: decode plus dispatch of
+    a `Send` carrying a 100-byte ETF payload under 5
+    microseconds per message on the validation host
+    (commodity x86_64 Linux).
+- **Allocation posture.** `Connection::feed_bytes` reuses a
+  single internal buffer; per-message allocation is bounded
+  by the `Term` allocations `rizer-etf` does at decode. We
+  do *not* allocate a `Vec<DistEvent>` per call when only a
+  single event surfaces -- the return shape is `Vec<DistEvent>`
+  for ergonomic parity with `rizer-epmd`'s decoder, and an
+  iterator-based variant lands in v0.2 if profiling shows
+  the call-site allocation cost matters (Open question 7).
+- **Benchmarks.** Deferred for v0.1. Per the roadmap's
+  "lighter commitment" note, the oracle pins correctness
+  and the validation app (`rizer-explorer` in phase 5) is
+  the surface that surfaces workloads benchmarks need to
+  defend against. A Criterion target at
+  `crates/rizer-erldist/benches/dist_throughput.rs` lands
+  then with three input sizes: a single small `Send`, a
+  thousand small `Send`s in a tight loop (warm-path
+  steady state), and one large-`Term` `Send` (allocation
+  pressure on the ETF side).
+
+## Test strategy
+
+- **Unit tests.** `tests/erldist_unit.rs`. Per-stage
+  handshake transitions: each `HandshakeState` wired with
+  hand-constructed canonical bytes per the wire-format
+  references; assert the emitted `HandshakeEvent` list and
+  next-state. Per-control-tuple decode-success: hand-built
+  canonical bytes for each `DistMessage` variant; assert
+  the parsed value. Per-control-tuple encode-success: a
+  hand-built `DistMessage` value; assert the emitted bytes
+  match the canonical shape.
+- **Per-error unit tests.** One test per `DistError`
+  variant asserting the typed error is produced for a
+  hand-constructed malformed input: handshake truncation,
+  status with bad tag, challenge mid-frame truncation, bad
+  cookie digest, control tuple with wrong arity, control
+  tuple with unknown op, control-tuple identity field with
+  reserved creation, distribution header with non-zero
+  atom-cache count, fragment-tagged frame, control tuple
+  with malformed ETF payload.
+- **Captured-bytes real fixtures.** Folded into the
+  differential oracle below. Each oracle entry pins both
+  directions of a captured exchange.
+- **Differential oracle (ADR 0008).** `tests/erldist_oracle.rs`
+  loads `crates/rizer-erldist/tests/fixtures/erldist_oracle.toml`,
+  generated by `cargo xtask gen-erldist-oracle` driving
+  `oracles/erldist/probe.erl`. The probe spins up a real
+  OTP node via `mise.toml`-pinned OTP, runs a curated set
+  of distribution scenarios against a hand-coded TCP
+  listener, records the byte exchange in both directions,
+  and emits one oracle entry per scenario carrying:
+  - `inputs`: structural description of the scenario
+    (initiator vs acceptor, peer name, cookie, intended
+    control-message sequence);
+  - `wire_to_peer` and `wire_from_peer`: byte buffers;
+  - `expected_events`: structural decoding our state
+    machine should produce on the inbound bytes;
+  - `expected_outbound`: bytes our encoder should produce
+    given the structural shape.
+
+  Curated scenarios:
+  - Initiator handshake, OTP-25 default flags, valid cookie
+    -> success.
+  - Initiator handshake, valid cookie, peer rejects with
+    `not_allowed` -> typed event + close.
+  - Initiator handshake, *bad* cookie -> auth fail at
+    `recv_challenge_ack` -> `DistError::BadCookieDigest`.
+  - Acceptor handshake, OTP-25 peer with default flags ->
+    success.
+  - Initiator handshake to a peer that sets
+    `DFLAG_DIST_HDR_ATOM_CACHE` -> reject with
+    `RejectedCapability`. (The probe configures the peer's
+    `dist_ctrl` flags via test-only knobs; documented in
+    the probe.)
+  - Post-handshake `Send` with a small `Term`.
+  - Post-handshake `RegSend` to a registered name.
+  - Post-handshake `Link` then `UnlinkId` / `UnlinkIdAck`
+    pair.
+  - Post-handshake `MonitorP` then `PayloadMonitorPExit`.
+  - Post-handshake `Exit` then `PayloadExit` and
+    `PayloadExit2`.
+  - A keepalive tick frame.
+  - A peer-emitted unsupported op (a hand-crafted
+    `SPAWN_REQUEST`) -> `UnsupportedOp` event, channel
+    stays open.
+  - A peer-emitted fragmented header -> `BadFrame` event +
+    close (we declined `DFLAG_FRAGMENTS`; if the peer
+    emits one anyway, we treat as protocol error).
+- **Round-trip property tests.** Deferred for v0.1, same
+  posture as `rizer-epmd`. The committed oracle plus the
+  unit-test enumeration pin the wire shapes; proptest
+  generators that synthesise arbitrary `DistMessage`
+  values land when a regression escapes the curated
+  coverage. Open question 7.
+- **Fuzz target.** Deferred. Same posture as `rizer-etf`,
+  `rizer-beam-format`, and `rizer-epmd`: oracle plus
+  per-error unit tests cover the wire-shape branches;
+  fuzzing lands when a regression motivates it.
+
+## Runtime stance
+
+Sans-io per ADR 0002. Pure data + state machines.
+`Send + Sync + 'static` value types. Std-only at the
+public surface plus `rizer-symbols`, `rizer-etf`, and
+the `md-5` crate (a leaf dependency at compile time;
+see Open question 6 for why a pure-Rust MD5 is
+acceptable here despite MD5's status as broken-for-
+adversarial-use). No async, no salsa, no logging. The
+blocking adapter (`rizer-erldist-blocking`, phase 4) is
+the only crate that reaches for sockets; it owns the
+socket lifecycle, the keepalive (tick) timer wheel, the
+4-byte framing buffer, write coalescing, and the EPMD
+lookup that precedes outbound handshakes (via
+`rizer-epmd-blocking`).
+
+## Open questions
+
+1. **Initiator-side `peer_creation`.** The wire bytes the
+   initiator sends in `send_name` do not include the peer's
+   creation; we accept it on `Handshake::initiate` only
+   because some pre-OTP-26 dist-driver shapes used it for
+   bookkeeping. The argument may be redundant in v0.2 if
+   no consumer touches it. Lands when a consumer earns the
+   simplification.
+2. **Streaming `into_connection` shape.** The handoff from
+   `Handshake` to `Connection` is `into_connection(self)`,
+   which discards any post-handshake bytes already in the
+   handshake buffer. v0.1 disallows mid-frame handoff (the
+   adapter must drain `feed_bytes` until
+   `HandshakeComplete` before calling `into_connection`);
+   if the adapter pattern is awkward, a
+   `into_connection_with_remainder(self) -> (Connection,
+   Vec<u8>)` shape lands additively.
+3. **Atom cache and fragments together.** Both are
+   declared out of scope here. Adding atom cache means
+   a `'D'`-tagged header with non-zero cache count, an
+   atom-cache map per `Connection`, and `ATOM_CACHE_REF`
+   (tag `'R'` = 82) handling in `rizer-etf`. Adding
+   fragments means `'E'` / `'F'` framing plus a fragment
+   reassembler. Both land in v0.2 when a long-running
+   consumer's profile shows the bandwidth-or-RTT cost of
+   the no-cache, no-fragment posture matters. The
+   sequencing is: atom cache first (simpler; more
+   widespread benefit), then fragments (forced when the
+   workload includes large messages). Both at once is
+   also reasonable.
+4. **`DistMessage` vs raw control tuple.** v0.1 surfaces a
+   typed enum; consumers cannot send arbitrary
+   control-tuple shapes through the connection. A
+   `Connection::send_raw(tuple: Term, payload: Option<Term>)`
+   escape hatch may surface in v0.2 for consumers that need
+   to speak unsupported ops without us blessing every one
+   in `DistMessage`. Lands when a consumer surfaces.
+5. **Dynamic node names from the initiator side.**
+   `DFLAG_NAME_ME` plus the `'named:'` status path lets a
+   client connect without a registered name and have the
+   acceptor assign one. v0.1 surfaces the acceptor-side
+   parsing but does not let the consumer *initiate* a
+   name-me handshake. Lands when a consumer (a CLI client
+   like `rizer-explorer` connecting from a build-machine
+   without an EPMD entry) needs it.
+6. **MD5 dependency posture.** OTP's dist auth is MD5; we
+   match. MD5 is broken for collision resistance but the
+   protocol uses it as a keyed PRF (cookie + challenge),
+   which the construction does not rely on collision
+   resistance for. We pull `md-5` as the cleanest
+   pure-Rust option; a `ring`-based variant is also
+   reasonable and may land if a consumer's transitive deps
+   prefer one over the other.
+7. **`Vec<DistEvent>` vs iterator return.** The current
+   surface is `Vec<DistEvent>` per `feed_bytes` call,
+   matching `rizer-epmd`'s `Vec`-returning ergonomics.
+   For the warm post-handshake path, an
+   `Iterator<Item = DistEvent>` shape avoids per-call
+   allocation. Profile-driven; lands when the warm-path
+   benchmark shows it.
+8. **Oracle scope: cross-version peers.** The probe runs
+   one OTP version (whatever `mise.toml` pins). A v0.2
+   extension that runs the probe against multiple
+   pinned OTP versions (`OTP-23`, `OTP-25`, `OTP-26`,
+   `OTP-27`) catches version-specific regressions; lands
+   when CI bandwidth permits.
+9. **`Connection` keep-alive semantics on the
+   state-machine side.** v0.1 owns no clock; the adapter's
+   timer wheel emits `send_tick()` and watches its own
+   deadlines. A future refinement could surface
+   `DistEvent::TickDeadline` driven by the state machine's
+   own logical-time input, similar to how `quinn` handles
+   timers; not earned in v0.1 because the adapter's
+   timer-wheel layer is precisely the right place for it.
+
+## Notes on design choices
+
+Four load-bearing decisions, surfaced because the
+alternatives are tempting:
+
+- **State-machine struct, not free-function pairs.** v0.1
+  exposes `Handshake` and `Connection` as stateful
+  structs because the handshake exchange has genuine
+  intermediate state across multiple wire messages
+  (mirrors the `gen_statem` shape in `dist_util.erl`).
+  `rizer-epmd`'s pair-of-free-functions worked because
+  every EPMD transaction is one-shot at the protocol
+  level; that does not generalise here. The streaming
+  `feed_bytes(&[u8]) -> Vec<Event>` shape is the same
+  pattern `quinn`, `h2`, and `rustls` use.
+- **Atom cache and fragments declared out of scope.**
+  Tempting alternatives are (a) implement both for
+  parity with OTP's defaults, or (b) implement
+  atom cache only. Both are real engineering and the
+  validation plateau (phase 5's `rizer-cluster` /
+  `rizer-explorer`) does not need them: the explorer's
+  workload is dominated by per-RPC overhead, not
+  per-atom bandwidth. Per `dist.h`, both flags are
+  *rejectable*, so a peer that respects our reject
+  emits the un-cached, un-fragmented shape and we are
+  interoperable with every modern OTP. v0.2 lifts when
+  a consumer's profile demands it. The reject path is
+  documented at the encoder (we do not declare the
+  flags) and the decoder
+  (`UnsupportedDistributionHeader`, `UnknownTag` for
+  fragment tags).
+- **MD5 not SHA-256 for cookie digest.** The OTP source
+  uses MD5 in OTP 23 through 28: `dist_util.erl:546-547`
+  defines `gen_digest(Challenge, Cookie) ->
+  erlang:md5([atom_to_list(Cookie)|integer_to_list(Challenge)])`
+  and is unchanged across the versions we target. The
+  `DFLAG_MANDATORY_25_DIGEST` flag's name is misleading
+  -- it bundles the *capability flags* that became
+  mandatory in OTP 25, not the digest. We use MD5; we
+  document this here precisely so a future reader
+  encountering the flag does not assume otherwise.
+- **`HandshakeIdentity` and `PeerInfo` as distinct types.**
+  Both carry `(NodeName, u32)` plus role-specific fields;
+  collapsing them into one would save a type but lose the
+  invariant that the local identity is asserted (we know
+  our creation; the peer's is read off the wire and
+  validated). The distinction is load-bearing for the
+  peer-validation contract.
+
+## Notes on shape
+
+The public API is designed against
+`erts/doc/guides/erl_dist_protocol.md` as the canonical
+spec, with `lib/kernel/src/dist_util.erl` as the
+reference handshake driver, `erts/emulator/beam/dist.h`
+for the canonical `DFLAG_*` and `enum dop` values, and
+`erts/emulator/beam/external.h` for the
+distribution-related ETF tag bytes (`DIST_HEADER` =
+`'D'` = 68; `ATOM_CACHE_REF` = `'R'` = 82). The typed
+`Handshake` / `Connection` / `DistMessage` /
+`DistEvent` / `DistError` enums and the state-machine
+split are this crate's choices; the wire-format claims
+are verbatim from the OTP source.

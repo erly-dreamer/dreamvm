@@ -21,21 +21,17 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Phase 3 next: `rizer-erldist` scope doc (item 6).**
+**Phase 3, item 7: `rizer-erldist` skeleton at layer 4.**
 
-`rizer-epmd` is now `v0.1 ready` (commits 586d566 / 51d616d /
-ea317bb / 4b4025e plus the scope-doc Status bump). The protocol-
-crate cadence held: scope doc -> skeleton -> body + 33 unit
-tests -> ADR 0008 oracle -> v0.1 close. The next *Now* is the
-`rizer-erldist` scope doc, the largest and riskiest crate in
-the foundation per the phase-3 sequencing note in
-`docs/design/02-roadmap.md`. Reference: `erts/doc/guides/
-erl_dist_protocol.md` (handshake + message protocol),
-`lib/kernel/src/dist_util.erl`. Layer 4.
+The scope doc landed (item 6). Next: empty crate skeleton with
+all type surfaces declared, entry points stubbed via `todo!()`,
+workspace member + xtask layer-map entry. Mirrors the
+`rizer-epmd` skeleton commit (51d616d): mod tree of types /
+errors / encode / decode plus `lib.rs` re-exports, no tests
+yet. Layer 4; depends on `rizer-symbols` and `rizer-etf`.
 
 ## Up next
 
-- Phase 3, item 7: `rizer-erldist` skeleton at layer 4.
 - Phase 3, item 8: handshake state machine + tests.
 - Phase 3, item 9: post-handshake message framing + tests.
 - Phase 3, item 10: ADR 0008 oracle (captured handshakes).
