@@ -21,45 +21,40 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Phase 4, item 21: cross-adapter integration test.**
+**rizer-erldist + rizer-rpc: implement `ALIAS_SEND` (op 33).**
 
-`rizer-erldist-blocking` is ready (v0.1) and its
-`tests/realotp.rs` already exercises the full
-`epmd-blocking + erldist-blocking + rizer-rpc` stack
-against a real OTP node, ending in an
-`rpc:call(erlang, node, [])` round trip. This closes the
-phase-4 cross-adapter validation in spirit; what remains for
-this item is auditing whether a *separate* cross-adapter test
-crate is warranted or whether the existing
-`rizer-erldist-blocking/tests/realotp.rs` is the canonical
-home.
-
-Decision approach:
-- If the existing test covers the cross-adapter wiring
-  end-to-end (it does), the audit may simply confirm and
-  close phase 4 by referencing it.
-- If a separate `crates/rizer-integration/` crate is
-  warranted (for tests that span more than two adapters,
-  e.g. spawning a second OTP node), draft its scope doc
-  per ADR 0005.
+Real-OTP realotp test (phase 4 item 21) discovered OTP 28.3
+sends `rpc:call` replies via `gen:reply` (`gen.erl:549-550`)
+which on the wire is `DOP_ALIAS_SEND` (op 33), gated on
+`DFLAG_ALIAS`. We currently mark `ALIAS_SEND` OOD ("deprecated,
+replaced by `ALTACT_SIG_SEND`") -- but the deprecation is
+forward-looking; OTP 28.3 still uses it. So `rpc:call` against
+a real BEAM cluster cannot receive replies in v0.1: a
+production-fit gap.
 
 Definition of done:
-- Verify the realotp test in `rizer-erldist-blocking` runs
-  green against the `mise.toml`-pinned OTP toolchain.
-- Decide: existing realotp test is the cross-adapter
-  deliverable, OR a separate integration crate is needed.
-  Document the decision in this plan's Recent discoveries.
-- Phase 4 marked complete in `02-roadmap.md` (per-crate rows
-  already flipped; phase-level status update if any).
+- `rizer-erldist`: add `DFlag::Alias` to `DFlags::default()`;
+  decode `DOP_ALIAS_SEND` (`{33, FromPid, AliasRef}` control
+  tuple + PASS_THROUGH-prefixed message ETF); add
+  `DistMessage::AliasSend { from, alias, message }`; move out
+  of OOD into Scope in the scope doc; unit test pinning wire
+  shape.
+- `rizer-rpc::on_event`: match `AliasSend { alias, message }`
+  against the pending-alias index (the alias on the wire is
+  the alias-ref directly; no `[alias|Mref]` envelope). Unit
+  test exercising the alias-reply path.
+- `rizer-erldist-blocking/tests/realotp.rs`: tighten to assert
+  the `rpc:call(erlang, node, [])` reply round-trip.
+- Scope docs (`rizer-erldist.md`, `rizer-rpc.md`) updated with
+  the new variant and the `*_TT` trace-token inheritance note.
+- All five gates green.
 
 ## Up next
 
-- Phase 5, item 1: `rizer-cluster` scope doc.
-- Phase 5, item 2: `rizer-cluster` skeleton + body.
-- Phase 5, item 3: `rizer-explorer` scope doc.
-- Phase 5, item 4: `rizer-explorer` skeleton + body. The
-  validation app -- exercises the foundation against a real
-  cluster.
+- Phase 4 item 21 (re-finalisation): close phase 4 once the
+  realotp test asserts the round trip.
+- Phase 5 items: `rizer-cluster` scope doc + skeleton + body;
+  `rizer-explorer` scope doc + skeleton + body.
 
 ## Eventually
 
@@ -136,4 +131,7 @@ Crate-specific open questions live in the relevant scope doc:
 
 ## Recent discoveries
 
-(empty)
+(distilled into Now: the realotp cross-adapter test
+discovered OTP 28.3 sends `rpc:call` replies via
+`ALIAS_SEND`/op 33, not via plain `Send`. Our v0.1 OOD
+classification was wrong; surfaced as the current Now item.)
