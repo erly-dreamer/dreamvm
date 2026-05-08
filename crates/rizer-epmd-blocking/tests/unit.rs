@@ -334,6 +334,24 @@ fn names_multi_entry() {
     );
 }
 
+/// `names` with a long-name entry near OTP's 255-codepoint cap. Pins the
+/// parser's boundary handling against a realistic upper bound.
+#[test]
+fn names_long_name_entry() {
+    let long_name = "a".repeat(250);
+    let line = format!("name {long_name} at port 4242\n");
+    let mut reply = 4369u32.to_be_bytes().to_vec();
+    reply.extend_from_slice(line.as_bytes());
+
+    let (addr, _handle) = spawn_epmd_emitter(reply);
+    let opts = opts_for(addr);
+
+    let resp = names("127.0.0.1", &opts).expect("names");
+    assert_eq!(resp.entries.len(), 1);
+    assert_eq!(resp.entries[0].name, long_name);
+    assert_eq!(resp.entries[0].port, 4242);
+}
+
 // ---------------------------------------------------------------------------
 // kill: ok
 // ---------------------------------------------------------------------------
@@ -473,19 +491,35 @@ fn error_closed_before_reply() {
     );
 }
 
-/// EOF mid-reply: harness sends only part of a valid reply then closes.
+/// EOF mid-reply via read-to-EOF: harness sends a too-short reply then
+/// closes. `read_to_eof` returns the partial bytes; the decoder rejects.
+/// This exercises the `Decode` path, not `Closed::MidReply`.
 #[test]
-fn error_eof_mid_reply() {
-    // Emit only 3 bytes of a 4-byte NAMES_RESP header, then close.
-    // decode_names_response will return Truncated -> Decode error.
-    // Use spawn_epmd_emitter which drains the request with a timeout so
-    // there is no deadlock with the client's read_to_eof.
+fn error_eof_mid_reply_decodes_partial_then_fails() {
     let (addr, _handle) = spawn_epmd_emitter(vec![0x00, 0x00, 0x11]);
     let opts = opts_for(addr);
     let err = names("127.0.0.1", &opts).expect_err("should get truncated");
     assert!(
         matches!(err, EpmdBlockingError::Decode { .. }),
         "expected Decode, got: {err}"
+    );
+}
+
+/// Closed { MidReply }: kill's read_exact_n needs 2 bytes; the harness
+/// sends 1 byte then closes, triggering the mid-reply close branch.
+#[test]
+fn error_closed_mid_reply_on_kill() {
+    let (addr, _handle) = spawn_epmd_emitter(vec![b'O']); // truncated kill reply
+    let opts = opts_for(addr);
+    let err = kill("127.0.0.1", &opts).expect_err("kill should fail");
+    assert!(
+        matches!(
+            err,
+            EpmdBlockingError::Closed {
+                stage: CloseStage::MidReply
+            }
+        ),
+        "expected Closed(MidReply), got: {err}"
     );
 }
 

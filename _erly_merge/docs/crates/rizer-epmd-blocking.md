@@ -144,13 +144,12 @@ value. The daemon closes the socket after every reply
 *except* `ALIVE2_*_RESP`; the adapter relies on that to know
 the reply is complete for `NAMES_RESP` (no length prefix).
 
-`port_please` uses a hybrid read strategy: read enough bytes
-to decode the fixed-length `PORT2_RESP` header, then read the
-declared remaining length, then expect close. The OTP client
-in `wait_for_port_reply_name` reads to EOF and discards
-trailing bytes; we read the structural-length-worth and then
-discard whatever follows (matches the spirit -- consumers do
-not see the discarded bytes either way).
+`port_please` reads to EOF: the daemon closes the socket
+after emitting `PORT2_RESP`, so the closure is the natural
+end-of-message marker. The reply is bounded (a few hundred
+bytes at most -- name + extras), so the buffer is bounded in
+practice. OTP's `wait_for_port_reply_name` (`erl_epmd.erl:
+607-614`) reads to EOF the same way.
 
 `names` reads to EOF and feeds the entire buffer through
 `decode_names_response` once the daemon closes; the OTP
