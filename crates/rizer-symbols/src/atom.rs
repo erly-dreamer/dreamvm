@@ -58,6 +58,16 @@ impl Atom {
     /// valid codepoint), but the OTP 255-character cap can. For latin-1
     /// input the character count equals the byte count, so this checks
     /// `bytes.len() <= 255` rather than walking codepoints.
+    ///
+    /// ## No `to_latin1()` inverse
+    ///
+    /// This crate stores atoms in UTF-8 (canonical form). Re-emitting
+    /// `ATOM_EXT` wire bytes from a stored atom is `rizer-etf`'s
+    /// responsibility: OTP itself now emits `ATOM_UTF8_EXT` by default,
+    /// and a UTF-8 atom with codepoints above U+00FF has no lossless
+    /// latin-1 representation. Adding a `to_latin1()` here would be
+    /// misleading -- callers with non-latin-1-range codepoints cannot
+    /// round-trip. The wire-format encoding inverse lives in `rizer-etf`.
     pub fn from_latin1(bytes: &[u8]) -> Result<Self, AtomError> {
         if bytes.len() > 255 {
             return Err(AtomError::TooLong);

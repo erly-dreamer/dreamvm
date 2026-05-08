@@ -21,35 +21,53 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Phase 4, item 17: `rizer-epmd-blocking` scope doc.**
+**Audit-response + stewardship reframing pass across all eight
+existing crates.**
 
-Phase 3 closed in this commit. `rizer-rpc` v0.1 ready;
-roadmap updated; three protocol crates landed
-(`rizer-epmd`, `rizer-erldist`, `rizer-rpc`), all sans-io,
-all oracle-backed, all interoperable with OTP 28.
+Two intersecting work streams, picked up before phase 4 starts:
 
-Phase-3 boundary reflection findings (no new durable
-destinations earned beyond what's already in loop.md /
-ADRs / scope docs):
+1. An independent crate audit produced findings against six
+   crates (symbols, etf, beam-format, erl-ast, epmd, erldist).
+   100+ findings across categories: fidelity vs OTP, type-
+   design / invariant tightening, doc-vs-code disagreements,
+   missing test coverage, error-variant cleanup, performance
+   hot-paths, safety casts. Not all are genuine; some land
+   on "deferred per scope doc" in the pre-reframing scope
+   docs. Each finding goes through the stewardship triage
+   flow (`docs/stewardship/triage.md`).
 
-1. Oracle-driven validation is load-bearing, not polish.
-   The `rizer-erldist` wire-shape bug ('D' 0x00 vs 'p'
-   PASS_THROUGH) passed 81 unit tests and was surfaced
-   only by the real-OTP probe.
-2. Chunk-boundary review discipline (loop.md Q9) drifted
-   once on `rizer-erldist`. The routine-skip pattern is
-   precisely the failure mode the question exists for.
-3. Phase-3 cadence (epmd first, erldist heavy, rpc thin)
-   worked as planned. ADR 0009 (same-layer DAG) validated
-   by `rizer-rpc` sitting above `rizer-erldist`.
-4. No new ADR earned.
+2. Stewardship reframing pass on every crate's scope doc:
+   every Out-of-scope entry gets the tool-builder test
+   (`docs/stewardship/scope-and-completeness.md`). Entries
+   whose only justification was "no internal consumer yet"
+   or "lands when a consumer surfaces" fail the test and
+   either flip in-scope (do the work before the next ready
+   bump) or gain a real engineering reason. Status field
+   renames to `Status: ready` + separate `Release: v0.1`.
+   Adapter-crate language updated ("ships when shape is
+   nailed down," not "ships when a consumer demands").
 
-Item 17 picks `rizer-epmd-blocking` first per the
-roadmap's lightest-adapter-first rationale (mirrors
-phase-3's epmd-first cadence).
+Per-crate work, dispatched to focused subagents and code-
+reviewed before each crate's commit lands:
+
+- `rizer-symbols` first (foundation; ripples to dependents).
+- Then `rizer-etf`, `rizer-beam-format`, `rizer-erl-ast`,
+  `rizer-epmd`, `rizer-erldist` in parallel.
+- Then `rizer-rpc` (no audit findings; biggest reframing
+  surface per followup -- multicall / block_call / group-leader
+  / on_disconnect likely flip in-scope) and `rizer-cookie`
+  (small reframing).
+- Final pass: `02-roadmap.md` per-crate at-a-glance refresh,
+  plan reconciliation, full-workspace gates green, fresh-eyes
+  code review on the cumulative diff.
+
+Phase 4 (`rizer-epmd-blocking`, `rizer-erldist-blocking`,
+adapter integration) resumes once the eight crates are
+re-readied under the new bar.
 
 ## Up next
 
+- Phase 4, item 17: `rizer-epmd-blocking` scope doc.
 - Phase 4, item 18: `rizer-epmd-blocking` skeleton + body.
 - Phase 4, item 19: `rizer-erldist-blocking` scope doc.
 - Phase 4, item 20: `rizer-erldist-blocking` skeleton + body.

@@ -20,14 +20,24 @@ use std::sync::Arc;
 /// - Everything else is permitted, including IPv6 literals (`name@[::1]`)
 ///   and IDN-style hostnames (`node@xn--example.com`). The brackets and
 ///   colons in IPv6 literals are accepted as raw bytes; we do not claim to
-///   parse them further. This permissive stance reflects OTP's own behaviour:
-///   the distribution protocol carries node names as atoms with no structural
-///   constraint on the host portion beyond "it was a valid atom."
+///   parse them further.
+///
+/// ## Why this is deliberately permissive
+///
+/// Validation here is intentionally broader than OTP's `is_node_name`
+/// predicate (used at registration call sites in `dist.c`). OTP's
+/// `is_node_name` restricts the name portion to `[a-zA-Z0-9_-]+` before
+/// accepting a registration request; `NodeName` is a carrier type for
+/// names already on the wire (and for names with non-ASCII characters,
+/// IPv6 literals, and IDN hostnames that OTP's own nodes may carry).
+/// Structural host parsing (RFC 952, RFC 5952) is out of scope: the
+/// distribution protocol carries node names as atoms with no structural
+/// constraint beyond "it was a valid atom." See the crate scope doc.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct NodeName {
     raw: Arc<str>,
     /// Byte position of the `@` separator in `raw`.
-    at: u32,
+    at: usize,
 }
 
 /// Errors returned when constructing a [`NodeName`].
@@ -96,18 +106,18 @@ impl NodeName {
 
         Ok(Self {
             raw: Arc::from(input),
-            at: at_pos as u32,
+            at: at_pos,
         })
     }
 
     /// The `name` part (before `@`).
     pub fn name(&self) -> &str {
-        &self.raw[..self.at as usize]
+        &self.raw[..self.at]
     }
 
     /// The `host` part (after `@`).
     pub fn host(&self) -> &str {
-        &self.raw[self.at as usize + 1..]
+        &self.raw[self.at + 1..]
     }
 
     /// The full `name@host` string.

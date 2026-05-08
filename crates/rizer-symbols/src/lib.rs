@@ -22,7 +22,7 @@ mod reference;
 pub use atom::{Atom, AtomError};
 pub use error::ConstructionError;
 pub use module_ref::{
-    ModuleRef, elixir_module_to_erlang_atom, erlang_atom_to_elixir_module,
+    ModuleParts, ModuleRef, elixir_module_to_erlang_atom, erlang_atom_to_elixir_module,
     erlang_atom_to_gleam_module, gleam_module_to_erlang_atom,
 };
 pub use node_name::{NodeName, NodeNameError};

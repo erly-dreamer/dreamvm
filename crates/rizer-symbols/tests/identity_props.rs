@@ -348,3 +348,64 @@ proptest! {
         prop_assert_eq!(result, Err(NodeNameError::BadAtCount));
     }
 }
+
+// ---------------------------------------------------------------------------
+// NodeName multi-byte (non-ASCII) tests (F-0008)
+// ---------------------------------------------------------------------------
+
+/// Latin-extended name part with multi-byte UTF-8 sequences.
+/// "müncheñ" contains `ü` (U+00FC, 2 bytes: 0xC3 0xBC) and `ñ` (U+00F1).
+/// Verify that `name()` and `host()` return the expected string slices.
+#[test]
+fn nodename_multibyte_name_and_host() {
+    let nn = NodeName::parse("müncheñ@example.com").expect("multi-byte name must be accepted");
+    assert_eq!(nn.name(), "müncheñ");
+    assert_eq!(nn.host(), "example.com");
+    assert_eq!(nn.as_str(), "müncheñ@example.com");
+}
+
+/// CJK characters in the host portion.
+/// "北京" (U+5317 U+4EAC, 3 bytes each).
+#[test]
+fn nodename_cjk_host() {
+    let nn = NodeName::parse("node@北京").expect("CJK host must be accepted");
+    assert_eq!(nn.name(), "node");
+    assert_eq!(nn.host(), "北京");
+}
+
+/// Multi-byte characters in both name and host, verifying byte-position
+/// tracking is correct across codepoints wider than one byte.
+#[test]
+fn nodename_multibyte_both_parts_roundtrip() {
+    // "ñoño" has two ñ (U+00F1) codepoints -- each 2 bytes in UTF-8.
+    let nn = NodeName::parse("ñoño@ñoño.example.com").expect("multi-byte roundtrip");
+    assert_eq!(nn.name(), "ñoño");
+    assert_eq!(nn.host(), "ñoño.example.com");
+}
+
+// ---------------------------------------------------------------------------
+// Ref all-zero ids tests (F-0009)
+// ---------------------------------------------------------------------------
+
+/// A single all-zero id word is valid and the ids() accessor returns &[0].
+/// Exercises the `map_or(1, ...)` fallback in the trailing-zero strip logic.
+#[test]
+fn ref_all_zero_single() {
+    let node = atom("nonode@nohost");
+    let r = Ref::new(node.clone(), 1, &[0]).expect("single zero id must be valid");
+    // All-zero single word: sig_len = 1 (the map_or(1, ...) path).
+    assert_eq!(r.ids(), &[0u32]);
+    assert_eq!(r.node(), &node);
+    assert_eq!(r.creation(), 1);
+}
+
+/// A padded all-zero slice (all elements zero) normalises to a single zero word.
+#[test]
+fn ref_all_zero_padded_normalises_to_single() {
+    let node = atom("nonode@nohost");
+    let single = Ref::new(node.clone(), 1, &[0]).expect("valid");
+    let padded = Ref::new(node.clone(), 1, &[0, 0, 0]).expect("valid");
+    // Both should be equal: padded trailing zeros are stripped back to one word.
+    assert_eq!(single, padded);
+    assert_eq!(padded.ids(), &[0u32]);
+}

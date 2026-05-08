@@ -1,6 +1,7 @@
 # rizer-symbols
 
-Status: v0.1 ready
+Status: ready
+Release: v0.1
 Layer: 1 (see xtask layer map)
 
 ## What this crate is
@@ -99,29 +100,45 @@ of `rizer-erldist` (see `02-roadmap.md` phase 3).
 
 ## Out of scope
 
-- **Salsa wiring.** Per ADR 0003 a `rizer-symbols-salsa` adapter
-  crate ships when a salsa-based consumer demands it. Foundation
-  types here are plain `Send + Sync + 'static` data.
+### Out of domain
+
 - **ETF encode / decode of these types.** `rizer-etf` owns the
   byte <-> term mapping, including widening legacy forms (`PID_EXT`,
   `NEW_PORT_EXT`, `NEW_REFERENCE_EXT`, `ATOM_EXT`,
-  `SMALL_ATOM_EXT`) to the canonical wire shapes carried here.
+  `SMALL_ATOM_EXT`) to the canonical wire shapes carried here. This
+  crate is the identity layer; encoding is a higher-layer concern.
 - **Distribution atom-cache references.** `ATOM_CACHE_REF`
   (tag 82) requires connection state; it lives in `rizer-erldist`
   and is dereferenced before an `Atom` reaches here. Construction
-  helpers in `rizer-symbols` accept only resolved bytes.
+  helpers in `rizer-symbols` accept only resolved bytes. Different
+  layer, different concern.
 - **Source-language identities** (function names, type names,
   record names, variable names). Those live with the source crate
   that produces them, keyed on `Atom` where they need cross-crate
-  equality.
-- **File ids and source-position types.** Not yet earned by a
-  consumer. Land in a source crate when forced.
-- **Logging, async, or any I/O.** Sans-io per ADR 0002 in spirit
-  even though this is not a protocol crate.
+  equality. Not BEAM runtime identity; different domain.
+- **File ids and source-position types.** These are analysis and
+  source-crate concerns, not runtime identity types. A tool builder
+  reaching for `rizer-symbols` to carry BEAM identity types would not
+  expect source positions here; those belong with the crates that
+  produce and consume them (e.g. `rizer-erl-ast`). Out of domain.
+- **Logging, async, or any I/O.** Sans-io per ADR 0002 in spirit.
+  This crate is pure data; no runtime, no logging, no async surface.
+  Logging and I/O are application-layer concerns.
 - **Provenance metadata on identity types** (originating BEAM,
   originating node, lifecycle). When provenance varies, it lives
   in a side-table on the consuming crate keyed on the shared
-  identity. ADR 0004 spells this out.
+  identity. ADR 0004 spells this out. Consumer-side concern; not
+  part of the identity layer.
+- **Salsa wiring.** Foundation types here are plain
+  `Send + Sync + 'static` data; salsa integration is a different
+  layer. Per ADR 0003 that lives in a `rizer-symbols-salsa` adapter
+  crate, which is a focused crate with clear shape and purpose --
+  it ships when its scope is nailed down, not on consumer demand.
+
+### Deferred (with engineering reason)
+
+No current deferrals. All in-domain, no-blocker items are either
+implemented or classified as out-of-domain above.
 
 ## Definition of done for v0.1
 
@@ -168,6 +185,30 @@ of `rizer-erldist` (see `02-roadmap.md` phase 3).
 - Public API has no `unsafe`, no panics on user input (`panic!`
   reserved for invariant violations per stewardship), no `unwrap`
   in non-test code.
+- `ModuleRef` variant construction bypasses are closed: `Elixir` and `Gleam`
+  variants wrap their parts in `ModuleParts`, a public struct with a private
+  constructor, so direct variant construction from outside the crate is
+  impossible at the type level. `ModuleRef::parts()` accessor exposes the
+  parts slice for pattern-matching callers.
+- `ModuleRef::from_atom(&Atom) -> Self` convenience constructor: three-way
+  classification into `Elixir` (prefix `"Elixir."` or bare `"Elixir"`),
+  `Gleam` (contains `@`), or `Erlang` (everything else). Eliminates
+  manual `Vec<String>` -> `&[&str]` conversion at call sites.
+- `erlang_atom_to_elixir_module` handles the bare `"Elixir"` atom, returning
+  `Some(["Elixir"])`. Closes the `ModuleRef::elixir(&[])` -> `to_atom()` ->
+  decode round-trip gap.
+- `ModuleRef::to_atom()` `TooLong` path covered by unit tests (long Elixir
+  module and long Gleam path exceeding the 255-character cap).
+- `NodeName` multi-byte (non-ASCII) parsing verified by unit tests: latin-
+  extended name part, CJK host, and both-parts-multibyte roundtrip. Confirms
+  byte-position tracking is correct across variable-width UTF-8 sequences.
+- `Ref` all-zero `ids` path covered by unit tests: `&[0]` and `&[0, 0, 0]`
+  both normalize to `ids() == &[0]` via the `map_or(1, ...)` fallback.
+- `Pid::Display` documented honestly as a rizer-specific debug-friendly
+  format (not OTP shell output). `NodeName::parse` permissive-validation
+  rationale documented in the struct-level doc comment.
+- `Atom::from_latin1` doc comment records the no-inverse design decision:
+  the wire-format re-encoding inverse is `rizer-etf`'s responsibility.
 
 ## Performance budget
 
@@ -203,11 +244,18 @@ of `rizer-erldist` (see `02-roadmap.md` phase 3).
   linearly with byte count as expected.
 - Benchmarks: Criterion target in `benches/atom.rs`. Re-run when
   the construction or comparison path changes.
+- Hash / clone / eq of `ModuleRef` / `NodeName` / `Pid` / `Port` /
+  `Ref` derive from their constituent `Atom`s; the atom benchmark is
+  the load-bearing measurement and these types add only fixed-size
+  scalar overhead. Adding per-type benches would not catch a
+  regression that the atom bench misses. No separate Criterion targets
+  are needed for these types.
 - Future opt-in interning: if a profiled workload (likely the
   deferred analyzer pipeline) shows atom comparison as a
   bottleneck, a `rizer-symbols-intern` adapter crate or an
   opt-in `Atom::intern()` upgrade path can layer hash-cons on
-  top of the same public type. Out of scope for v0.1.
+  top of the same public type. That adapter crate ships when its
+  scope is nailed down, not on consumer demand.
 
 ## Test strategy
 
@@ -261,8 +309,9 @@ of `rizer-erldist` (see `02-roadmap.md` phase 3).
 
 Sans-io. Pure data + parsers. `Send + Sync + 'static`. No salsa,
 no tokio, no async-std, no logging dependency, no `serde` (a
-serde adapter crate is acceptable later if a consumer asks; not
-in v0.1).
+serde adapter crate is a focused crate with clear shape and
+purpose; it ships when its scope is nailed down, not on consumer
+demand).
 
 ## Notes on design choices
 

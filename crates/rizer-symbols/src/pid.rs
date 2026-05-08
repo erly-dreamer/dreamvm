@@ -69,7 +69,12 @@ impl Pid {
 }
 
 impl fmt::Display for Pid {
-    /// Display as `<node.id.serial>` -- the conventional Erlang shell format.
+    /// Display as `<node.id.serial>` -- a rizer-specific debug-friendly format
+    /// showing the node atom, id, and serial. This is **not** byte-equal to OTP
+    /// shell output: OTP prints `<creation.id.serial>` for local pids (no node
+    /// atom, creation value in the first position). The rizer format is chosen
+    /// for human-readability in tool output and log messages where the originating
+    /// node name is more useful than the creation counter.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "<{}.{}.{}>", self.node, self.id, self.serial)
     }

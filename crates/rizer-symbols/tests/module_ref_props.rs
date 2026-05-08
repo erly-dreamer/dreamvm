@@ -240,10 +240,15 @@ fn bare_erlang_atom_classifies_to_neither() {
 }
 
 #[test]
-fn elixir_bare_prefix_alone_is_none() {
-    // The bare atom "Elixir" (no trailing dot) does not decode as an Elixir module.
+fn elixir_bare_atom_decodes_to_single_part() {
+    // The bare atom "Elixir" (no trailing dot) is the empty-parts Elixir module --
+    // it is what ModuleRef::elixir(&[]).to_atom() produces. The decoder returns
+    // Some(["Elixir"]) to close the round-trip.
     let atom: Atom = "Elixir".parse().unwrap();
-    assert_eq!(erlang_atom_to_elixir_module(&atom), None);
+    assert_eq!(
+        erlang_atom_to_elixir_module(&atom),
+        Some(vec!["Elixir".to_string()])
+    );
 }
 
 #[test]
@@ -251,12 +256,8 @@ fn module_ref_elixir_constructor_normalises() {
     let bare = ModuleRef::elixir(&["Foo", "Bar"]);
     let prefixed = ModuleRef::elixir(&["Elixir", "Foo", "Bar"]);
     assert_eq!(bare, prefixed);
-    match &bare {
-        ModuleRef::Elixir(parts) => {
-            assert_eq!(parts[0].as_ref(), "Elixir");
-        }
-        _ => panic!("expected Elixir variant"),
-    }
+    let parts = bare.parts().expect("Elixir variant must have parts");
+    assert_eq!(parts[0].as_ref(), "Elixir");
 }
 
 #[test]
@@ -271,4 +272,32 @@ fn module_ref_gleam_to_atom_roundtrip() {
     let mr = ModuleRef::gleam(&["mod", "sub"]);
     let atom = mr.to_atom().unwrap();
     assert_eq!(atom.as_str(), "mod@sub");
+}
+
+// ---------------------------------------------------------------------------
+// TooLong error path (F-0007)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn module_ref_to_atom_too_long_elixir() {
+    use rizer_symbols::AtomError;
+    // Each segment is 50 chars. With 5 segments + "Elixir" prefix + dots, the
+    // joined atom is: "Elixir" (6) + "." + 50 + "." + 50 + "." + 50 + "." + 50
+    // + "." + 50 = 6 + 5 + 250 = 261 chars > 255.
+    let seg: String = "A".repeat(50);
+    let parts: Vec<&str> = vec![seg.as_str(); 5];
+    let mr = ModuleRef::elixir(&parts);
+    let result = mr.to_atom();
+    assert_eq!(result, Err(AtomError::TooLong));
+}
+
+#[test]
+fn module_ref_to_atom_too_long_gleam() {
+    use rizer_symbols::AtomError;
+    // Two segments of 128 chars each joined by "@" = 128 + 1 + 128 = 257 > 255.
+    let seg: String = "x".repeat(128);
+    let parts: Vec<&str> = vec![seg.as_str(); 2];
+    let mr = ModuleRef::gleam(&parts);
+    let result = mr.to_atom();
+    assert_eq!(result, Err(AtomError::TooLong));
 }
