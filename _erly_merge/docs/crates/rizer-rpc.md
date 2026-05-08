@@ -46,14 +46,20 @@ event-handling verb (`on_event`) that consumes
 
 ### Entry points
 
-- `pub fn Rpc::new(local: LocalCaller) -> Rpc`
+- `pub fn Rpc::new(local: LocalCaller) -> Result<Rpc, RpcEncodeError>`
   -- builds a state machine with a synthesised local caller
   identity. `LocalCaller { node: NodeName, creation: u32 }` is
   what we claim on the wire as the originator pid; both fields
   must match the values negotiated by the underlying
   `Handshake`. The state machine generates fresh pids and
   references off this base; consumers do not pass pids in
-  themselves.
+  themselves. The `Result` surfaces
+  `RpcEncodeError::InvalidLocalCreation` if `creation == 0`
+  (the `dist.h` "no creation" sentinel that `rizer-symbols`'
+  `Pid` constructor rejects); the validated-constructor shape
+  matches the `rizer-symbols` convention. In normal usage
+  `creation` comes from the handshake's negotiated value, so
+  the `Result` is always `Ok`.
 - `pub fn Rpc::call(&mut self, module: Atom, function: Atom, args: Term) -> (PendingId, DistMessage)`
   -- synthesises a fresh alias-reference, records pending state
   under it, and returns the `DistMessage::RegSend` ready to feed

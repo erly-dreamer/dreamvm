@@ -1,0 +1,20 @@
+[package]
+name = "rizer-rpc"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "OTP rpc:call / rpc:cast sans-io state machine for the rizer toolbox."
+
+# Layer 4 same-layer DAG above rizer-erldist per ADR 0009. Sans-io per ADR 0002.
+# Depends on rizer-symbols (identity types), rizer-etf (Term encoding),
+# and rizer-erldist (DistMessage / DistEvent).
+
+[dependencies]
+rizer-symbols = { path = "../rizer-symbols" }
+rizer-etf = { path = "../rizer-etf" }
+rizer-erldist = { path = "../rizer-erldist" }
+
+[dev-dependencies]
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"

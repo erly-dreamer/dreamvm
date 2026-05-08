@@ -21,30 +21,28 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Phase 3, item 13: `rizer-rpc` skeleton at layer 4.**
+**Phase 3, item 14: `rizer-rpc` body + tests.**
 
-`rizer-rpc` scope doc landed in this commit at
-`docs/crates/rizer-rpc.md`. It declares a sans-io state
-machine sitting at layer 4 (same-layer DAG above
-`rizer-erldist` per ADR 0009; depends on `rizer-symbols`,
-`rizer-etf`, `rizer-erldist`). The wire shape is the legacy
-rex `gen_server:call` / `gen_server:cast` path
-(`rpc.erl:173/215`, `gen.erl:254/262`,
-`gen_server.erl:1826`); modern OTP `rpc:call` routes through
-`erpc:call` and the SPAWN_REQUEST opcode family but the
-gen_server path is still present and interoperable.
-`erpc` integration lands in v0.2 alongside `DFLAG_SPAWN`
-support in `rizer-erldist` (Open question 4 in the rpc scope
-doc).
+`rizer-rpc` skeleton landed in this commit at
+`crates/rizer-rpc/{Cargo.toml,src/{lib,error,identity,state}.rs}`
+plus the layer-map entry in `crates/xtask/src/main.rs`. Layer
+4 same-layer DAG above `rizer-erldist` per ADR 0009. All five
+gates green. The skeleton stubs `Rpc::call` / `cast` /
+`on_event` / `poll` via `todo!()`; `Rpc::new` validates
+`creation != 0` eagerly. Surface delta from the scope doc:
+`Rpc::new` returns `Result<Rpc, RpcEncodeError>` rather than
+bare `Rpc`, matching the `rizer-symbols` validated-constructor
+convention. Scope doc updated.
 
-Next item: the skeleton at layer 4. Empty `lib.rs` with
-documented stubs for `Rpc::new` / `call` / `cast` / `on_event`
-/ `poll`, `Cargo.toml` with the three workspace deps, an
-xtask layer-map entry. All five gates green.
+Next item: the body. Synthesise `self_pid` once at
+`Rpc::new`; build `RegSend` envelopes for `call` / `cast`;
+match inbound `Send` events whose first message element is
+`[alias | Mref]`; remove-on-Ready `poll` semantics. Unit
+tests covering encode shape, match path, and error paths.
+Code review subagent before commit.
 
 ## Up next
 
-- Phase 3, item 14: `rizer-rpc` body + tests.
 - Phase 3, item 15: `rizer-rpc` ADR 0008 oracle.
 - Phase 3, item 16: `rizer-rpc` v0.1 ready close. Phase 3
   closes here; reflect at the boundary.

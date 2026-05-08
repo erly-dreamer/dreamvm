@@ -183,8 +183,10 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("rizer-erl-ast", 2),
         // Layer 3: project introspection, EPMD client.
         ("rizer-epmd", 3),
-        // Layer 4: distribution state machine.
+        // Layer 4: distribution state machine and application-protocol crates.
+        // rizer-rpc is a same-layer DAG above rizer-erldist per ADR 0009.
         ("rizer-erldist", 4),
+        ("rizer-rpc", 4),
     ];
     entries.iter().copied().collect()
 }

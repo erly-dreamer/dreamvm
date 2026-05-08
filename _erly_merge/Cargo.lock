@@ -1064,6 +1064,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "rizer-rpc"
+version = "0.0.0"
+dependencies = [
+ "rizer-erldist",
+ "rizer-etf",
+ "rizer-symbols",
+ "serde",
+ "toml 0.8.23",
+]
+
+[[package]]
 name = "rizer-symbols"
 version = "0.0.0"
 dependencies = [
