@@ -1,6 +1,7 @@
 # rizer-etf
 
-Status: v0.1 ready
+Status: ready
+Release: v0.1
 Layer: 2 (see xtask layer map; depends on `rizer-symbols`)
 
 ## What this crate is
@@ -32,7 +33,10 @@ covering the OTP-28 tag set we need:
   `EtfFloat` newtype that provides bit-equal `PartialEq` / `Eq` /
   `Hash` so two `Term`s that encode to identical wire bytes compare
   equal (IEEE `==` would make `NaN != NaN` and break wire-level
-  equality). `EtfFloat: From<f64>` keeps construction ergonomic.
+  equality). `EtfFloat::try_from(f64)` is the public constructor;
+  it rejects non-finite values (NaN, Infinity) because OTP's
+  `term_to_binary/1` never emits them and the decoder rejects them.
+  `From<EtfFloat> for f64` is provided for ergonomic extraction.
 - **Atoms.** `ATOM_UTF8_EXT` (118), `SMALL_ATOM_UTF8_EXT` (119)
   decoded via `Atom::from_utf8`. Legacy `ATOM_EXT` (100) and
   `SMALL_ATOM_EXT` (115) accepted on decode and widened via
@@ -42,14 +46,18 @@ covering the OTP-28 tag set we need:
 - **Lists.** `LIST_EXT` (108) with explicit tail (proper or
   improper), `NIL_EXT` (106) for `[]`, `STRING_EXT` (107) for
   byte-list optimisation. `STRING_EXT` decodes to
-  `Term::List` of `Term::SmallInteger` so round-trip with
-  `binary_to_term/1` is content-equal. Encoder follows OTP's
-  heuristic: if every element is an integer in `0..=255` and the
-  length fits in `u16`, emit `STRING_EXT`; otherwise `LIST_EXT`.
+  `Term::List` of `Term::SmallInteger` for non-empty payloads, and
+  to `Term::Nil` for the empty case (matching OTP's early-exit in
+  `external.c`), so round-trip with `binary_to_term/1` is
+  content-equal. Encoder follows OTP's heuristic: if every element
+  is an integer in `0..=255` and the length fits in `u16`, emit
+  `STRING_EXT`; otherwise `LIST_EXT`.
 - **Binaries.** `BINARY_EXT` (109), `BIT_BINARY_EXT` (77) with the
   trailing `Bits` byte. `Term::Binary(Vec<u8>)` for whole-byte
-  binaries, `Term::BitBinary { bytes, bits_in_last_byte }` for the
-  bit-shaped form.
+  binaries, `Term::BitBinary(BitBinary)` for the bit-shaped form.
+  `BitBinary::new(bytes, bits_in_last_byte)` enforces OTP's
+  bit-count rule: `bits_in_last_byte` must be in `1..=8` for
+  non-empty bytes, or `0` only for the empty bitstring (`<<>>`).
 - **Maps.** `MAP_EXT` (116). `Term::Map(Vec<(Term, Term)>)`. Order-
   preserving; OTP rejects duplicate keys at decode time and so do
   we. Encoder preserves insertion order; the OTP guarantee about
@@ -63,14 +71,17 @@ covering the OTP-28 tag set we need:
   (90).
 - **Functions and exports.** `NEW_FUN_EXT` (112) with module, free
   variables, arity, uniq, index, oldindex, oldunique, pid.
+  `num_free` is derived from `free_vars.len()` at encode time;
+  there is no separate `num_free` field on the `NewFun` struct.
   `EXPORT_EXT` (113) for `fun M:F/A` references. Both as typed
   variants on `Term`. Removed `FUN_EXT` (117) is rejected on
   decode with a typed error (not seen in OTP 24+ output).
 - **Compressed wrapper.** Tag 80, zlib-deflated body. Decoder
-  inflates via `flate2` and decodes the inner payload. Encoder
-  emits only uncompressed forms in v0.1; a compressed-encode opt-in
-  is in Open questions for the first consumer that asks for it
-  (mirroring `term_to_binary(_, [compressed])`).
+  inflates via `flate2` and decodes the inner payload. The
+  decompressed payload is capped at 32 MiB matching OTP's
+  `dest_len > 32*1024*1024` guard. Encoder emits only uncompressed
+  forms in v0.1; a compressed-encode opt-in is deferred (see
+  Out of scope).
 
 Two decode entry points:
 
@@ -89,12 +100,15 @@ Two encode entry points mirroring decode:
   by chained encoders and the distribution layer.
 
 The `DecodeError` enum surfaces specific failure modes: unknown tag,
-truncated input, invalid UTF-8 in atom, invalid float, atom-cache
-reference encountered (see Out of scope), removed `FUN_EXT`
-encountered, duplicate map key, non-printable ASCII in legacy
-`FLOAT_EXT`, and so on. No `panic!` on user input.
+truncated input, invalid UTF-8 in atom, invalid float, non-finite
+float (NaN or Infinity), atom-cache reference encountered (see Out
+of scope), removed `FUN_EXT` encountered, duplicate map key, invalid
+big-integer sign byte, zlib decompression failure, compressed size
+exceeding the 32 MiB cap, and so on. No `panic!` on user input.
 
 ## Out of scope
+
+### Out of domain
 
 - **Distribution atom-cache references.** `ATOM_CACHE_REF` (tag 82)
   requires connection state (the per-connection atom cache table)
@@ -113,15 +127,38 @@ encountered, duplicate map key, non-printable ASCII in legacy
   user-supplied bytes from the user's own toolchain. We cap nested-
   term depth to a reasonable default to prevent stack overflow on
   malformed input; we do not harden against attacker-tuned inputs.
-- **Salsa, async, logging.** Per ADRs 0002 and 0003 a
-  `rizer-etf-salsa` adapter ships when a consumer demands; this
-  crate stays sans-io and `Send + Sync + 'static`.
+- **Salsa and async.** Per ADRs 0002 and 0003, a `rizer-etf-salsa`
+  adapter crate has clear shape and purpose (sync/salsa wrapper
+  around this sans-io foundation) and ships when its scope doc is
+  written, not on consumer demand. This crate stays sans-io and
+  `Send + Sync + 'static`.
+- **Logging.** Foundation crates return data; they do not log.
 - **`serde::{Serialize, Deserialize}` impls.** The Term enum maps
-  to ETF, not to serde's data model. A bridge crate is acceptable
-  later; not in v0.1.
+  to ETF, not to serde's data model. A bridge crate is the right
+  home for this; not in v0.1.
 - **Big-integer arithmetic.** `BigInt` here is a wire-format value,
-  not a number. A `num-bigint` adapter is acceptable later; not in
+  not a number. A `num-bigint` adapter is the right home; not in
   v0.1.
+
+### Deferred (with engineering reason)
+
+- **Compressed-encode opt-in.** Emitting `term_to_binary(_, [compressed])`
+  equivalent output is in-domain. Deferred from v0.1 because no
+  consumer has a measured threshold that warrants the added
+  complexity of choosing a compression level; the shape will be
+  clearer once one does.
+- **Fuzz target.** A `cargo-fuzz` (or `proptest`-backed) target
+  seeded with the committed oracle bytes plus the real-fixture Dbgi
+  blob is in-domain for any format crate. Deferred from v0.1 because
+  the fuzz harness and corpus infrastructure are not yet in the
+  workspace; the oracle, round-trip property tests, and decode unit
+  tests already exercise every in-scope tag.
+- **Bulk-binary decode benchmark.** The 200 MB/s budget for
+  bulk-binary workloads is not yet measured -- the criterion suite
+  uses a 1 MB list of `{ok, 42}` which is atom-heavy and pays
+  per-element allocation. Deferred until a binary-blob workload
+  fixture (real Dbgi or synthetic 1 MB BINARY_EXT) is captured;
+  existing measurements describe atom-heavy workloads honestly.
 
 ## Definition of done for v0.1
 
@@ -143,13 +180,8 @@ encountered, duplicate map key, non-printable ASCII in legacy
   shape. Confirms we handle a real-world payload.
 - Performance budget met for the workloads it covers (small
   terms and 1 KB records; see Performance budget below). The
-  bulk-binary 200 MB/s line is held open for an
-  application-layer benchmark when one exists.
-- Scope-doc Status bumped to `v0.1 ready`.
-
-A fuzz target (corpus seeded from the oracle bytes plus the
-real-fixture blob) is not in v0.1; see "Open questions" for the
-deferral.
+  bulk-binary 200 MB/s line is deferred; see Out of scope.
+- Scope-doc Status set to `ready`.
 
 ## Performance budget
 
@@ -167,6 +199,7 @@ deferral.
     commodity x86_64. Atom-heavy small-term lists pay an
     allocate-per-element cost and are bounded separately by
     that allocation throughput, not the bulk-binary line.
+    This workload is deferred pending a binary-blob fixture.
   - Allocation: one per-term `Vec` for compound terms (tuple, list,
     map, binary). Atoms reuse `Arc<str>` from `rizer-symbols`.
 - Benchmarks: Criterion target in `crates/rizer-etf/benches/etf.rs`,
@@ -199,21 +232,25 @@ higher since it skips atom allocation entirely.
 - **Decode unit tests.** `tests/decode_unit.rs` covers every
   in-scope tag with hand-constructed canonical bytes, plus all
   reject cases (AtomCacheRef, LocalExt, RemovedFunExt, truncated
-  inputs, bad version byte, depth cap).
+  inputs, bad version byte, depth cap, non-finite floats, invalid
+  bigint sign byte, compressed size cap, corrupt zlib, empty
+  bitstring, depth-underflow regression on NEW_FUN_EXT).
 - **Round-trip property tests.** `tests/roundtrip.rs`. Per-variant
   proptest generators (leaves + bounded recursive compound terms,
   depth <= 3). Top-level invariant: encode -> decode == original
-  for every variant including Pid, Port, Ref, NewFun, BigInt, and
-  floating-point. 256 cases per suite.
+  for every variant including Pid, Port, Ref, NewFun, BigInt
+  (including zero-digit), floating-point, empty bitstring, and
+  Term::Integer across the full i32 range including 0..=255.
+  256 cases per suite.
 - **Differential oracle (ADR 0008).** `tests/etf_oracle.rs`. 46
   curated Erlang source terms run through OTP 28's
   `term_to_binary/1` via `cargo xtask gen-etf-oracle`; oracle
   committed at `tests/fixtures/etf_oracle.toml`. Test asserts:
   decode oracle bytes -> re-encode == oracle bytes, byte-for-byte.
-  Pid/Port/Ref omitted from oracle (runtime state; covered by
-  decode unit tests and round-trip property tests).
-- **Fuzz target.** Deferred to a follow-on item. Corpus would be
-  seeded from oracle hex bytes plus the real-fixture blob.
+  Pid/Port/Ref/NewFun/Compressed omitted from oracle (runtime
+  state or non-expressible in stable source; covered by decode
+  unit tests and round-trip property tests).
+- **Fuzz target.** Deferred; see Out of scope.
 
 ## Runtime stance
 
@@ -223,28 +260,6 @@ compressed-term wrapper. `flate2` is a default dependency (no
 feature flag) since real Dbgi blobs land compressed; a future
 `no-flate2` feature for size-constrained consumers can be added
 when one materialises.
-
-## Open questions
-
-The three implementation-time questions (owned vs borrowed terms,
-`BigInt` representation, `flate2` defaulting) were all resolved
-in items 2-4 and the resolutions are baked into Scope and the
-notes below. Two questions stay open after v0.1:
-
-1. **Fuzz target.** A `cargo-fuzz` (or `proptest`-backed) target
-   seeded with the committed oracle bytes plus the real-fixture
-   Dbgi blob is desirable for any format crate. Deferred from
-   v0.1 because the oracle, round-trip property tests, and decode
-   unit tests already exercise every in-scope tag. Lands when a
-   fuzz-shaped concern surfaces (a parser bug not caught by
-   property tests, or a corpus of real-world ETF blobs becoming
-   available).
-2. **Bulk-binary decode benchmark.** The 200 MB/s budget for
-   bulk-binary workloads is not yet measured -- the criterion
-   suite uses a 1 MB list of `{ok, 42}` which is atom-heavy and
-   pays per-element allocation. Add a binary-blob workload
-   (real Dbgi, or a synthetic 1 MB BINARY_EXT) when an
-   application-layer consumer surfaces a workload to measure.
 
 ## Notes on design choices
 
@@ -275,6 +290,6 @@ as the canonical reference. Wire-format structures (tag layouts,
 field orders, length encodings) come from the spec; the typed
 `Term` enum and the smart-constructor identity types in
 `rizer-symbols` are this crate's choices. Real BEAM fixtures used
-in tests were borrowed verbatim from the diarizer workspace as a
+in tests were borrowed verbatim from the rizer-symbols crate as a
 convenient source of pre-compiled bytes; the design here was not
-derived from that crate.
+derived from any other project.

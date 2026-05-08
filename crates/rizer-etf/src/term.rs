@@ -48,13 +48,10 @@ pub enum Term {
     /// `BINARY_EXT` (109). Raw byte string.
     Binary(Vec<u8>),
     /// `BIT_BINARY_EXT` (77). Bit-shaped binary where the trailing
-    /// byte carries fewer than 8 significant bits.
-    BitBinary {
-        /// The byte buffer.
-        bytes: Vec<u8>,
-        /// Number of significant bits in the final byte, in `1..=8`.
-        bits_in_last_byte: u8,
-    },
+    /// byte carries fewer than 8 significant bits. Construct via
+    /// [`BitBinary::new`] to enforce the `bits_in_last_byte`
+    /// invariant.
+    BitBinary(BitBinary),
     /// `MAP_EXT` (116). Key-value pairs in insertion order. OTP
     /// rejects duplicate keys at decode; so do we.
     Map(Vec<(Term, Term)>),
@@ -78,8 +75,21 @@ pub enum Term {
 /// deduplication. `IEEE` `==` (which makes `NaN != NaN`) is the
 /// wrong relation for a wire-format value: two `Term`s that encode
 /// to the same bytes should be equal regardless of NaN payload.
+///
+/// Construction enforces that the value is finite: OTP's
+/// `term_to_binary/1` never emits NaN or Infinity, and the decoder
+/// rejects them. Use [`EtfFloat::try_from`] to construct from an
+/// `f64`; an infallible [`From<f64>`] is intentionally absent so
+/// non-finite values cannot enter the `Term` graph.
 #[derive(Debug, Clone, Copy)]
-pub struct EtfFloat(pub f64);
+pub struct EtfFloat(pub(crate) f64);
+
+impl EtfFloat {
+    /// Returns the wrapped `f64` value.
+    pub fn value(self) -> f64 {
+        self.0
+    }
+}
 
 impl PartialEq for EtfFloat {
     fn eq(&self, other: &Self) -> bool {
@@ -95,11 +105,53 @@ impl Hash for EtfFloat {
     }
 }
 
-impl From<f64> for EtfFloat {
-    fn from(f: f64) -> Self {
-        EtfFloat(f)
+/// Error returned when attempting to construct an [`EtfFloat`] from
+/// a non-finite `f64` (NaN or Infinity).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NonFiniteFloatError;
+
+impl std::fmt::Display for NonFiniteFloatError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("EtfFloat requires a finite f64 value (not NaN or Infinity)")
     }
 }
+
+impl std::error::Error for NonFiniteFloatError {}
+
+impl TryFrom<f64> for EtfFloat {
+    type Error = NonFiniteFloatError;
+
+    fn try_from(f: f64) -> Result<Self, Self::Error> {
+        if f.is_finite() {
+            Ok(EtfFloat(f))
+        } else {
+            Err(NonFiniteFloatError)
+        }
+    }
+}
+
+impl From<EtfFloat> for f64 {
+    fn from(ef: EtfFloat) -> f64 {
+        ef.0
+    }
+}
+
+/// Error returned when attempting to construct a [`BitBinary`] with
+/// an invalid `bits_in_last_byte` value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InvalidBitCountError(pub u8);
+
+impl std::fmt::Display for InvalidBitCountError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "bits_in_last_byte {} is invalid (must be 1..=8, or 0 only for empty bytes)",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for InvalidBitCountError {}
 
 /// Sign of a [`BigInt`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -108,6 +160,60 @@ pub enum Sign {
     Positive,
     /// Negative (`Sign` byte 1 in the wire format).
     Negative,
+}
+
+/// A bit-shaped binary (`BIT_BINARY_EXT`, tag 77).
+///
+/// The last byte carries `bits_in_last_byte` significant bits in its
+/// most-significant positions. OTP's rule: `bits_in_last_byte` must
+/// be in `1..=8` for non-empty byte buffers; 0 is valid only when
+/// `bytes` is empty (empty bitstring). Use [`BitBinary::new`] to
+/// construct.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct BitBinary {
+    bytes: Vec<u8>,
+    bits_in_last_byte: u8,
+}
+
+impl BitBinary {
+    /// Construct a `BitBinary`, enforcing the OTP bit-count rule.
+    ///
+    /// `bits_in_last_byte` must be in `1..=8` for non-empty `bytes`.
+    /// `bits_in_last_byte == 0` is accepted only when `bytes` is
+    /// empty (empty bitstring: `<<>>`).
+    pub fn new(bytes: Vec<u8>, bits_in_last_byte: u8) -> Result<Self, InvalidBitCountError> {
+        let valid = if bytes.is_empty() {
+            bits_in_last_byte == 0 || bits_in_last_byte <= 8
+        } else {
+            (1..=8).contains(&bits_in_last_byte)
+        };
+        if valid {
+            Ok(BitBinary {
+                bytes,
+                bits_in_last_byte,
+            })
+        } else {
+            Err(InvalidBitCountError(bits_in_last_byte))
+        }
+    }
+
+    /// The byte buffer.
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// Number of significant bits in the final byte.
+    ///
+    /// In the range `1..=8` for non-empty buffers; `0` only for
+    /// empty bitstrings.
+    pub fn bits_in_last_byte(&self) -> u8 {
+        self.bits_in_last_byte
+    }
+
+    /// Consume into `(bytes, bits_in_last_byte)`.
+    pub fn into_parts(self) -> (Vec<u8>, u8) {
+        (self.bytes, self.bits_in_last_byte)
+    }
 }
 
 /// A multi-precision integer in ETF wire shape.
@@ -141,6 +247,13 @@ pub struct Export {
 /// All fields are wire-level; consumers analysing fun semantics use
 /// `module`, `index`, and `uniq` together as the canonical fun
 /// identity.
+///
+/// `num_free` is derived from `free_vars.len()` and is not a
+/// separate field: the encoder writes `free_vars.len() as u32` on
+/// the wire; the decoder checks that the declared count matches the
+/// number of free variables actually decoded. This eliminates the
+/// inconsistency where a manually-constructed `NewFun` could carry
+/// `num_free != free_vars.len()`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct NewFun {
     /// Total byte size of the encoded fun, including the size field
@@ -155,8 +268,6 @@ pub struct NewFun {
     pub uniq: [u8; 16],
     /// Index of the fun within its defining module.
     pub index: u32,
-    /// Number of free variables captured.
-    pub num_free: u32,
     /// Defining module's atom.
     pub module: Atom,
     /// Legacy index field (kept for round-trip parity).
@@ -165,6 +276,15 @@ pub struct NewFun {
     pub old_uniq: i32,
     /// Pid of the process that originally created the fun.
     pub pid: Pid,
-    /// The captured free variables, in order.
+    /// The captured free variables, in order. `num_free` on the wire
+    /// is derived from `free_vars.len()` at encode time.
     pub free_vars: Vec<Term>,
+}
+
+impl NewFun {
+    /// Number of captured free variables. Derived from
+    /// `free_vars.len()`; always consistent with the slice.
+    pub fn num_free(&self) -> u32 {
+        self.free_vars.len() as u32
+    }
 }

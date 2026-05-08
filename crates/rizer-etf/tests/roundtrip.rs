@@ -11,7 +11,7 @@
 
 use proptest::prelude::*;
 use rizer_etf::{
-    BigInt, EtfFloat, Export, NewFun, Sign, Term, decode_with_prefix, encode_with_prefix,
+    BigInt, BitBinary, EtfFloat, Export, NewFun, Sign, Term, decode_with_prefix, encode_with_prefix,
 };
 use rizer_symbols::{Atom, Pid, Port, Ref};
 
@@ -52,18 +52,16 @@ fn arb_small_integer() -> impl Strategy<Value = Term> {
 }
 
 fn arb_integer() -> impl Strategy<Value = Term> {
-    // INTEGER_EXT covers the full i32 range, but values 0..=255 encode as
-    // SMALL_INTEGER_EXT. We test INTEGER_EXT specifically by generating
-    // values outside the SmallInteger range.
-    prop_oneof![
-        (256i32..=i32::MAX).prop_map(Term::Integer),
-        (i32::MIN..=-1i32).prop_map(Term::Integer),
-    ]
+    // INTEGER_EXT covers the full i32 range. Values 0..=255 encode as
+    // INTEGER_EXT (not SMALL_INTEGER_EXT) because Term::Integer always
+    // uses tag 98. Include the 0..=255 range so the strategy exercises
+    // the full domain, not just the part outside the SmallInteger range.
+    prop_oneof![any::<i32>().prop_map(Term::Integer),]
 }
 
 fn arb_bigint() -> impl Strategy<Value = Term> {
-    // Up to 32 digits (bytes), sign, and digit content.
-    (any::<bool>(), prop::collection::vec(any::<u8>(), 1..=32)).prop_map(|(neg, digits)| {
+    // Allow 0 digits (the value 0) as well as up to 32 digits.
+    (any::<bool>(), prop::collection::vec(any::<u8>(), 0..=32)).prop_map(|(neg, digits)| {
         Term::BigInt(BigInt {
             sign: if neg { Sign::Negative } else { Sign::Positive },
             digits,
@@ -72,16 +70,17 @@ fn arb_bigint() -> impl Strategy<Value = Term> {
 }
 
 fn arb_float() -> impl Strategy<Value = Term> {
-    // Use finite floats only to avoid NaN/Inf in round-trip assertions
-    // (bit-exact floats would round-trip, but let's keep it predictable).
+    // Use finite floats only: EtfFloat::try_from rejects NaN/Inf,
+    // and the decoder also rejects them (F-0002/F-0003).
     prop_oneof![
-        Just(Term::Float(EtfFloat(0.0_f64))),
-        Just(Term::Float(EtfFloat(-0.0_f64))),
-        // Generate floats from bit patterns to get non-special values.
+        Just(Term::Float(EtfFloat::try_from(0.0_f64).unwrap())),
+        Just(Term::Float(EtfFloat::try_from(-0.0_f64).unwrap())),
+        // Generate floats from bit patterns with a finite exponent range
+        // (exponent != all-1s avoids NaN/Inf bit patterns).
         any::<u64>().prop_map(|bits| {
-            // Zero out sign, force a finite exponent range (not all-1s).
+            // Force a finite exponent range (not all-1s) to avoid NaN/Inf.
             let bits = bits & 0x7FEF_FFFF_FFFF_FFFF;
-            Term::Float(EtfFloat(f64::from_bits(bits)))
+            Term::Float(EtfFloat::try_from(f64::from_bits(bits)).unwrap())
         }),
     ]
 }
@@ -100,10 +99,7 @@ fn arb_binary() -> impl Strategy<Value = Term> {
 
 fn arb_bit_binary() -> impl Strategy<Value = Term> {
     (prop::collection::vec(any::<u8>(), 1..=64), 1u8..=8u8).prop_map(|(bytes, bits)| {
-        Term::BitBinary {
-            bytes,
-            bits_in_last_byte: bits,
-        }
+        Term::BitBinary(BitBinary::new(bytes, bits).expect("valid bit count"))
     })
 }
 
@@ -239,13 +235,11 @@ fn arb_term(depth: u32) -> BoxedStrategy<Term> {
                 Term::Pid(p) => p,
                 _ => unreachable!(),
             };
-            let num_free = free_vars.len() as u32;
             Term::NewFun(NewFun {
                 size: 0, // will be computed during encoding; decoder reads the wire value
                 arity,
                 uniq,
                 index,
-                num_free,
                 module,
                 old_index: 0,
                 old_uniq: 0,
@@ -290,7 +284,7 @@ fn assert_terms_equal(expected: &Term, actual: &Term) {
             assert_eq!(e.arity, a.arity, "NewFun.arity mismatch");
             assert_eq!(e.uniq, a.uniq, "NewFun.uniq mismatch");
             assert_eq!(e.index, a.index, "NewFun.index mismatch");
-            assert_eq!(e.num_free, a.num_free, "NewFun.num_free mismatch");
+            assert_eq!(e.num_free(), a.num_free(), "NewFun.num_free mismatch");
             assert_eq!(e.module, a.module, "NewFun.module mismatch");
             assert_eq!(e.old_index, a.old_index, "NewFun.old_index mismatch");
             assert_eq!(e.old_uniq, a.old_uniq, "NewFun.old_uniq mismatch");
@@ -332,6 +326,15 @@ fn assert_terms_equal(expected: &Term, actual: &Term) {
                 assert_terms_equal(ek, ak);
                 assert_terms_equal(ev, av);
             }
+        }
+        // Nil and an empty proper List are semantically equivalent:
+        // STRING_EXT with len=0 decodes to Nil (OTP behaviour), and the
+        // encoder normalises an empty List to NIL_EXT. Both directions
+        // produce the same wire bytes.
+        (Term::Nil, Term::List { elements, tail }) | (Term::List { elements, tail }, Term::Nil)
+            if elements.is_empty() && matches!(tail.as_ref(), Term::Nil) =>
+        {
+            // Nil <-> empty proper List: treat as equal.
         }
         _ => assert_eq!(expected, actual, "Term mismatch"),
     }
@@ -417,5 +420,52 @@ fn roundtrip_export() {
         function: "length".parse().unwrap(),
         arity: 1,
     });
+    assert_roundtrip(&term);
+}
+
+#[test]
+fn roundtrip_integer_in_small_range() {
+    // Term::Integer(n) where n is in 0..=255 encodes as INTEGER_EXT (tag 98),
+    // not SMALL_INTEGER_EXT (tag 97). The round-trip must produce Term::Integer,
+    // not Term::SmallInteger. The arb_integer strategy in proptest intentionally
+    // excluded this range, so this spot-check covers it explicitly.
+    for n in [0i32, 1, 127, 255] {
+        let term = Term::Integer(n);
+        let encoded = encode_with_prefix(&term);
+        let decoded = decode_with_prefix(&encoded).unwrap();
+        assert_eq!(decoded, term, "Integer({n}) did not round-trip");
+    }
+}
+
+#[test]
+fn roundtrip_bigint_zero_digits() {
+    // BigInt with an empty digits vector represents the value 0.
+    let term = Term::BigInt(BigInt {
+        sign: Sign::Positive,
+        digits: vec![],
+    });
+    assert_roundtrip(&term);
+}
+
+#[test]
+fn roundtrip_empty_list_equals_nil() {
+    // The encoder normalises Term::List { elements: [], tail: Nil } to NIL_EXT.
+    // When decoded, NIL_EXT produces Term::Nil. The assert_terms_equal helper
+    // treats these as equivalent; this test makes the equivalence explicit.
+    let term = Term::List {
+        elements: vec![],
+        tail: Box::new(Term::Nil),
+    };
+    let encoded = encode_with_prefix(&term);
+    let decoded = decode_with_prefix(&encoded).unwrap();
+    assert_terms_equal(&term, &decoded);
+    assert_eq!(decoded, Term::Nil, "empty proper list should decode to Nil");
+}
+
+#[test]
+fn roundtrip_empty_bitstring() {
+    // BitBinary with empty bytes and bits_in_last_byte=0 is a valid empty
+    // bitstring (<<>>). Encode -> decode must produce an identical value.
+    let term = Term::BitBinary(BitBinary::new(vec![], 0).unwrap());
     assert_roundtrip(&term);
 }

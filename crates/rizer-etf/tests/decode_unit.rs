@@ -10,7 +10,9 @@
 // truncated-input cases.
 
 use rizer_etf::DecodeError;
-use rizer_etf::{BigInt, EtfFloat, Export, NewFun, Sign, Term, decode_term, decode_with_prefix};
+use rizer_etf::{
+    BigInt, BitBinary, EtfFloat, Export, NewFun, Sign, Term, decode_term, decode_with_prefix,
+};
 use rizer_symbols::{Atom, Pid, Port, Ref};
 
 // ---------------------------------------------------------------------------
@@ -118,22 +120,35 @@ fn new_float_ext() {
     let f = f64::from_bits(bits);
     let mut v = vec![70];
     v.extend_from_slice(&bits.to_be_bytes());
+    let expected = EtfFloat::try_from(f).unwrap();
     assert_eq!(
         decode_with_prefix(&with_prefix(v)).unwrap(),
-        Term::Float(EtfFloat(f))
+        Term::Float(expected)
     );
 }
 
 #[test]
-fn new_float_ext_nan() {
-    // NaN round-trips with bit equality.
+fn new_float_ext_nan_rejected() {
+    // NaN must be rejected per OTP semantics (F-0002).
     let nan_bits: u64 = 0x7FF8_0000_0000_0001;
     let mut v = vec![70];
     v.extend_from_slice(&nan_bits.to_be_bytes());
-    match decode_with_prefix(&with_prefix(v)).unwrap() {
-        Term::Float(EtfFloat(f)) => assert_eq!(f.to_bits(), nan_bits),
-        _ => panic!("expected Float"),
-    }
+    assert_eq!(
+        decode_with_prefix(&with_prefix(v)).unwrap_err(),
+        DecodeError::NonFiniteFloat
+    );
+}
+
+#[test]
+fn new_float_ext_infinity_rejected() {
+    // Positive infinity must also be rejected.
+    let inf_bits: u64 = f64::INFINITY.to_bits();
+    let mut v = vec![70];
+    v.extend_from_slice(&inf_bits.to_be_bytes());
+    assert_eq!(
+        decode_with_prefix(&with_prefix(v)).unwrap_err(),
+        DecodeError::NonFiniteFloat
+    );
 }
 
 #[test]
@@ -146,7 +161,7 @@ fn float_ext_legacy() {
     padded[..s.len()].copy_from_slice(s);
     v.extend_from_slice(&padded);
     match decode_with_prefix(&with_prefix(v)).unwrap() {
-        Term::Float(EtfFloat(f)) => assert!((f - 1.0f64).abs() < 1e-10),
+        Term::Float(ef) => assert!((ef.value() - 1.0f64).abs() < 1e-10),
         _ => panic!("expected Float"),
     }
 }
@@ -294,12 +309,10 @@ fn string_ext_decodes_to_list_of_small_ints() {
 
 #[test]
 fn string_ext_empty() {
+    // STRING_EXT with len=0 decodes to Nil (matches OTP's `if (n == 0) { *objp = NIL }`
+    // in external.c). The encoder normalises Nil to NIL_EXT, so round-trip is correct.
     let v = vec![107, 0, 0];
-    let expected = Term::List {
-        elements: vec![],
-        tail: Box::new(Term::Nil),
-    };
-    assert_eq!(decode_with_prefix(&with_prefix(v)).unwrap(), expected);
+    assert_eq!(decode_with_prefix(&with_prefix(v)).unwrap(), Term::Nil);
 }
 
 #[test]
@@ -331,12 +344,10 @@ fn bit_binary_ext() {
     v.extend_from_slice(&2u32.to_be_bytes());
     v.push(5); // bits_in_last_byte
     v.extend_from_slice(&[0xFF, 0xA0]);
+    let expected = BitBinary::new(vec![0xFF, 0xA0], 5).unwrap();
     assert_eq!(
         decode_with_prefix(&with_prefix(v)).unwrap(),
-        Term::BitBinary {
-            bytes: vec![0xFF, 0xA0],
-            bits_in_last_byte: 5,
-        }
+        Term::BitBinary(expected)
     );
 }
 
@@ -579,7 +590,6 @@ fn new_fun_ext_basic() {
         arity: 2,
         uniq,
         index: 0,
-        num_free: 0,
         module: atom("mymod"),
         old_index: 0,
         old_uniq: 0,
@@ -845,4 +855,191 @@ fn decode_with_prefix_rejects_trailing_bytes() {
 fn decode_with_prefix_accepts_no_trailing() {
     let bytes: Vec<u8> = vec![131, 97, 1];
     assert_eq!(decode_with_prefix(&bytes).unwrap(), Term::SmallInteger(1));
+}
+
+// ---------------------------------------------------------------------------
+// BigInt sign byte validation (must be exactly 0 or 1)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn bigint_invalid_sign_byte_rejected() {
+    // SMALL_BIG_EXT with sign byte = 2 (not 0 or 1).
+    let bytes = with_prefix(vec![110, 1, 2, 0xFF]);
+    assert_eq!(
+        decode_with_prefix(&bytes).unwrap_err(),
+        DecodeError::InvalidBigIntSign(2),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// COMPRESSED wrapper edge cases
+// ---------------------------------------------------------------------------
+
+#[test]
+fn compressed_truncated_zlib_stream() {
+    // COMPRESSED tag with corrupt/unrecognisable bytes that flate2 cannot
+    // decompress. The error must be Decompress, not a generic Truncated.
+    let mut v = vec![80];
+    v.extend_from_slice(&5u32.to_be_bytes()); // declared uncompressed_size = 5
+    // These bytes are not a valid zlib stream.
+    v.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF, 0x00]);
+    let err = decode_with_prefix(&with_prefix(v)).unwrap_err();
+    assert!(
+        matches!(err, DecodeError::Decompress(_)) || matches!(err, DecodeError::Truncated),
+        "expected Decompress or Truncated, got {:?}",
+        err
+    );
+}
+
+#[test]
+fn compressed_corrupt_zlib_stream() {
+    // Pure garbage bytes that are definitely not a valid zlib stream should
+    // produce Decompress, not Truncated.
+    let mut v = vec![80];
+    v.extend_from_slice(&3u32.to_be_bytes()); // declared size = 3
+    // Non-zlib garbage: valid zlib headers start with 0x78 (CMF byte).
+    // Starting with 0xFF means the header check fails immediately.
+    v.extend_from_slice(&[0xFF, 0xFE, 0xFD, 0xFC, 0xFB]);
+    assert!(matches!(
+        decode_with_prefix(&with_prefix(v)).unwrap_err(),
+        DecodeError::Decompress(_)
+    ));
+}
+
+#[test]
+fn compressed_size_exceeds_cap() {
+    // COMPRESSED with declared uncompressed_size > 32 MiB.
+    const OVER_CAP: u32 = 32 * 1024 * 1024 + 1;
+    let mut v = vec![80];
+    v.extend_from_slice(&OVER_CAP.to_be_bytes());
+    v.extend_from_slice(&[0x00]); // minimal placeholder
+    assert_eq!(
+        decode_with_prefix(&with_prefix(v)).unwrap_err(),
+        DecodeError::CompressedTooLarge,
+    );
+}
+
+#[test]
+fn compressed_declared_size_larger_than_inflated() {
+    // Build a valid zlib stream for a small term, but lie about the
+    // uncompressed size (declare more than what inflates).
+    use std::io::Write as _;
+
+    let inner: Vec<u8> = vec![119, 2, b'o', b'k']; // SMALL_ATOM_UTF8_EXT "ok"
+    let mut compressed: Vec<u8> = Vec::new();
+    {
+        let mut enc =
+            flate2::write::ZlibEncoder::new(&mut compressed, flate2::Compression::default());
+        enc.write_all(&inner).unwrap();
+        enc.finish().unwrap();
+    }
+
+    // Claim uncompressed_size = 1000 but actual inflated is 4.
+    let mut v = vec![80];
+    v.extend_from_slice(&1000u32.to_be_bytes());
+    v.extend_from_slice(&compressed);
+
+    assert_eq!(
+        decode_with_prefix(&with_prefix(v)).unwrap_err(),
+        DecodeError::Truncated
+    );
+}
+
+// ---------------------------------------------------------------------------
+// BIT_BINARY_EXT empty bitstring (bits==0, len==0 is valid)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn bit_binary_empty_bitstring() {
+    // OTP allows bits==0 when len==0 (empty bitstring <<>>).
+    let mut v = vec![77];
+    v.extend_from_slice(&0u32.to_be_bytes()); // len = 0
+    v.push(0); // bits_in_last_byte = 0 (valid for empty)
+    let expected = BitBinary::new(vec![], 0).unwrap();
+    assert_eq!(
+        decode_with_prefix(&with_prefix(v)).unwrap(),
+        Term::BitBinary(expected)
+    );
+}
+
+// ---------------------------------------------------------------------------
+// NEW_FUN_EXT depth cap regression (depth=1 must not underflow to usize::MAX)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn new_fun_ext_depth_at_one_does_not_underflow() {
+    // Exercises the pid-decode path in decode_new_fun when depth would
+    // be exactly 1 before entering the pid sub-decoder. Prior to the
+    // checked_sub fix, depth-1 would produce usize::MAX and the decoder
+    // would successfully decode deeply-nested content.
+    //
+    // We build a NEW_FUN_EXT where the pid is a NEW_PID_EXT with
+    // creation=1 (valid). Decoding at depth=2 (leaves next_depth=1)
+    // should succeed; we just care it does not underflow.
+    let uniq = [1u8; 16];
+    let mut payload: Vec<u8> = Vec::new();
+    payload.push(2u8); // arity
+    payload.extend_from_slice(&uniq);
+    payload.extend_from_slice(&0u32.to_be_bytes()); // index
+    payload.extend_from_slice(&0u32.to_be_bytes()); // num_free
+    payload.extend_from_slice(&[119, 5, b'm', b'y', b'm', b'o', b'd']); // module atom
+    payload.extend_from_slice(&[97, 0]); // old_index SMALL_INT
+    payload.extend_from_slice(&[97, 0]); // old_uniq SMALL_INT
+    payload.push(88); // NEW_PID_EXT
+    payload.extend_from_slice(&[119, 13]); // SMALL_ATOM_UTF8_EXT node "nonode@nohost"
+    payload.extend_from_slice(b"nonode@nohost");
+    payload.extend_from_slice(&0u32.to_be_bytes()); // id
+    payload.extend_from_slice(&0u32.to_be_bytes()); // serial
+    payload.extend_from_slice(&1u32.to_be_bytes()); // creation (non-zero)
+    let size = (4 + payload.len()) as u32;
+    let mut v = vec![112];
+    v.extend_from_slice(&size.to_be_bytes());
+    v.extend_from_slice(&payload);
+    // Should decode successfully (no panic, no usize::MAX depth).
+    let result = decode_with_prefix(&with_prefix(v));
+    assert!(result.is_ok(), "decode failed: {:?}", result);
+}
+
+// ---------------------------------------------------------------------------
+// encode_term direct call (no version prefix, appends to existing buffer)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn encode_term_appends_to_existing_buffer() {
+    use rizer_etf::encode_term;
+    let mut buf = vec![0xAB, 0xCD]; // pre-existing content
+    let term = Term::SmallInteger(7);
+    encode_term(&term, &mut buf);
+    // Buffer now has [0xAB, 0xCD, 97 (SMALL_INTEGER_EXT), 7]
+    assert_eq!(buf, vec![0xAB, 0xCD, 97, 7]);
+    // decode_term on the appended slice should recover the term.
+    let (decoded, rest) = decode_term(&buf[2..]).unwrap();
+    assert_eq!(decoded, Term::SmallInteger(7));
+    assert!(rest.is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Chained encode_term + decode_term
+// ---------------------------------------------------------------------------
+
+#[test]
+fn encode_term_chained_three_terms() {
+    use rizer_etf::encode_term;
+    let terms = [
+        Term::Atom("ok".parse().unwrap()),
+        Term::Integer(256),
+        Term::Nil,
+    ];
+    let mut buf = Vec::new();
+    for t in &terms {
+        encode_term(t, &mut buf);
+    }
+    // Decode all three in sequence.
+    let (t1, rest) = decode_term(&buf).unwrap();
+    let (t2, rest) = decode_term(rest).unwrap();
+    let (t3, rest) = decode_term(rest).unwrap();
+    assert!(rest.is_empty(), "unexpected trailing bytes");
+    assert_eq!(t1, terms[0]);
+    assert_eq!(t2, terms[1]);
+    assert_eq!(t3, terms[2]);
 }

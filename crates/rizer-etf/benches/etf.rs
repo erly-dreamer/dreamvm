@@ -45,7 +45,7 @@ fn medium_term() -> Term {
             tail: Box::new(Term::Nil),
         },
         Term::SmallInteger(42),
-        Term::Float(EtfFloat(99.5_f64)),
+        Term::Float(EtfFloat::try_from(99.5_f64).unwrap()),
         // tags: list of atoms
         Term::List {
             elements: vec![

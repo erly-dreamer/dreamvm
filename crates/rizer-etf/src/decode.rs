@@ -12,7 +12,7 @@ use rizer_symbols::{ConstructionError, Pid, Port, Ref};
 
 use crate::Term;
 use crate::error::DecodeError;
-use crate::term::{BigInt, EtfFloat, Export, NewFun, Sign};
+use crate::term::{BigInt, BitBinary, EtfFloat, Export, NewFun, Sign};
 
 // ETF version prefix byte.
 const VERSION_BYTE: u8 = 131;
@@ -21,6 +21,11 @@ const VERSION_BYTE: u8 = 131;
 // otherwise overflow the stack. 1024 levels is well in excess of
 // any real-world ETF payload.
 const DEPTH_CAP: usize = 1024;
+
+// Maximum decompressed size for COMPRESSED terms, matching OTP's
+// `dest_len > 32*1024*1024` guard in external.c. Prevents unbounded
+// pre-allocation before decompression.
+const MAX_COMPRESSED_DECODED: usize = 32 * 1024 * 1024;
 
 // Tag byte constants matching the OTP spec.
 mod tag {
@@ -228,13 +233,17 @@ impl<'a> Decoder<'a> {
                 self.decode_bigint(n)
             }
             tag::LARGE_BIG_EXT => {
-                let n = self.read_u32()? as usize;
+                let n = usize::try_from(self.read_u32()?).map_err(|_| DecodeError::Truncated)?;
                 self.decode_bigint(n)
             }
 
             // ----- floats -----
             tag::NEW_FLOAT_EXT => {
                 let f = self.read_f64()?;
+                if !f.is_finite() {
+                    return Err(DecodeError::NonFiniteFloat);
+                }
+                // Safety: we just checked is_finite.
                 Ok(Term::Float(EtfFloat(f)))
             }
             tag::FLOAT_EXT => self.decode_legacy_float(),
@@ -251,7 +260,8 @@ impl<'a> Decoder<'a> {
                 self.decode_tuple(arity, depth)
             }
             tag::LARGE_TUPLE_EXT => {
-                let arity = self.read_u32()? as usize;
+                let arity =
+                    usize::try_from(self.read_u32()?).map_err(|_| DecodeError::Truncated)?;
                 self.decode_tuple(arity, depth)
             }
 
@@ -262,21 +272,27 @@ impl<'a> Decoder<'a> {
 
             // ----- binary / bit-string -----
             tag::BINARY_EXT => {
-                let len = self.read_u32()? as usize;
+                let len = usize::try_from(self.read_u32()?).map_err(|_| DecodeError::Truncated)?;
                 let bytes = self.read_bytes_owned(len)?;
                 Ok(Term::Binary(bytes))
             }
             tag::BIT_BINARY_EXT => {
-                let len = self.read_u32()? as usize;
+                let len = usize::try_from(self.read_u32()?).map_err(|_| DecodeError::Truncated)?;
                 let bits = self.read_u8()?;
-                if !(1..=8).contains(&bits) {
+                // OTP rule: bits must be 1..=8 for non-empty payloads; 0 is
+                // valid only when len == 0 (empty bitstring <<>>).
+                let valid = if len == 0 {
+                    bits == 0 || bits <= 8
+                } else {
+                    (1..=8).contains(&bits)
+                };
+                if !valid {
                     return Err(DecodeError::InvalidBitCount(bits));
                 }
                 let bytes = self.read_bytes_owned(len)?;
-                Ok(Term::BitBinary {
-                    bytes,
-                    bits_in_last_byte: bits,
-                })
+                Ok(Term::BitBinary(
+                    BitBinary::new(bytes, bits).map_err(|e| DecodeError::InvalidBitCount(e.0))?,
+                ))
             }
 
             // ----- map -----
@@ -303,15 +319,22 @@ impl<'a> Decoder<'a> {
     // ----- compressed -----
 
     fn decode_compressed(&mut self, depth: usize) -> Result<Term, DecodeError> {
-        let uncompressed_size = self.read_u32()? as usize;
+        let declared_size = self.read_u32()?;
+        let uncompressed_size =
+            usize::try_from(declared_size).map_err(|_| DecodeError::CompressedTooLarge)?;
+        // Cap before allocation: reject if declared size exceeds OTP's 32 MiB
+        // limit. This matches the `dest_len > 32*1024*1024` guard in OTP's
+        // external.c and prevents unbounded pre-allocation.
+        if uncompressed_size > MAX_COMPRESSED_DECODED {
+            return Err(DecodeError::CompressedTooLarge);
+        }
         let remaining = self.remaining();
-        // Advance pos past everything we'll consume via flate2.
         let mut inflated = Vec::with_capacity(uncompressed_size);
         {
             let mut decoder = flate2::read::ZlibDecoder::new(remaining);
             decoder
                 .read_to_end(&mut inflated)
-                .map_err(|_| DecodeError::Truncated)?;
+                .map_err(|e| DecodeError::Decompress(e.to_string()))?;
             let consumed = decoder.total_in() as usize;
             self.pos += consumed;
         }
@@ -327,10 +350,10 @@ impl<'a> Decoder<'a> {
 
     fn decode_bigint(&mut self, n: usize) -> Result<Term, DecodeError> {
         let sign_byte = self.read_u8()?;
-        let sign = if sign_byte == 0 {
-            Sign::Positive
-        } else {
-            Sign::Negative
+        let sign = match sign_byte {
+            0 => Sign::Positive,
+            1 => Sign::Negative,
+            other => return Err(DecodeError::InvalidBigIntSign(other)),
         };
         let digits = self.read_bytes_owned(n)?;
         Ok(Term::BigInt(BigInt { sign, digits }))
@@ -354,7 +377,7 @@ impl<'a> Decoder<'a> {
     // ----- tuples -----
 
     fn decode_tuple(&mut self, arity: usize, depth: usize) -> Result<Term, DecodeError> {
-        let next_depth = depth - 1;
+        let next_depth = depth.checked_sub(1).ok_or(DecodeError::DepthExceeded)?;
         let mut elements = Vec::with_capacity(arity.min(64));
         for _ in 0..arity {
             elements.push(self.read_term(next_depth)?);
@@ -365,8 +388,8 @@ impl<'a> Decoder<'a> {
     // ----- lists -----
 
     fn decode_list(&mut self, depth: usize) -> Result<Term, DecodeError> {
-        let len = self.read_u32()? as usize;
-        let next_depth = depth - 1;
+        let len = usize::try_from(self.read_u32()?).map_err(|_| DecodeError::Truncated)?;
+        let next_depth = depth.checked_sub(1).ok_or(DecodeError::DepthExceeded)?;
         let mut elements = Vec::with_capacity(len.min(64));
         for _ in 0..len {
             elements.push(self.read_term(next_depth)?);
@@ -380,6 +403,10 @@ impl<'a> Decoder<'a> {
 
     fn decode_string_ext(&mut self) -> Result<Term, DecodeError> {
         let len = self.read_u16()? as usize;
+        // OTP's external.c: `if (n == 0) { *objp = NIL; break; }`
+        if len == 0 {
+            return Ok(Term::Nil);
+        }
         let bytes = self.read_bytes(len)?;
         let elements = bytes
             .iter()
@@ -394,8 +421,8 @@ impl<'a> Decoder<'a> {
     // ----- map -----
 
     fn decode_map(&mut self, depth: usize) -> Result<Term, DecodeError> {
-        let arity = self.read_u32()? as usize;
-        let next_depth = depth - 1;
+        let arity = usize::try_from(self.read_u32()?).map_err(|_| DecodeError::Truncated)?;
+        let next_depth = depth.checked_sub(1).ok_or(DecodeError::DepthExceeded)?;
         let mut pairs = Vec::with_capacity(arity.min(16));
         let mut seen_keys: HashSet<Term> = HashSet::with_capacity(arity.min(16));
         for _ in 0..arity {
@@ -530,24 +557,26 @@ impl<'a> Decoder<'a> {
         // OldIndex and OldUniq are encoded as SMALL_INTEGER_EXT or INTEGER_EXT.
         let old_index = self.read_integer_term()?;
         let old_uniq = self.read_integer_term()?;
-        // Pid is encoded as a PID term (new or legacy).
+        // Pid is encoded as a PID term (new or legacy). Use checked_sub so
+        // that depth == 1 here does not silently wrap to usize::MAX.
+        let next_depth = depth.checked_sub(1).ok_or(DecodeError::DepthExceeded)?;
         let pid_tag = self.read_u8()?;
-        let pid_term = self.decode_for_tag(pid_tag, depth - 1)?;
+        let pid_term = self.decode_for_tag(pid_tag, next_depth)?;
         let pid = match pid_term {
             Term::Pid(p) => p,
             _ => return Err(DecodeError::UnknownTag(pid_tag)),
         };
-        let next_depth = depth - 1;
         let mut free_vars = Vec::with_capacity(num_free as usize);
         for _ in 0..num_free {
             free_vars.push(self.read_term(next_depth)?);
         }
+        // num_free is derived from free_vars.len() in the NewFun struct; the
+        // wire value is dropped here because free_vars.len() is authoritative.
         Ok(Term::NewFun(NewFun {
             size,
             arity,
             uniq,
             index,
-            num_free,
             module,
             old_index,
             old_uniq,

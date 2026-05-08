@@ -1614,7 +1614,7 @@ fn parse_litt_uncompressed_mixed() {
             elements: vec![Term::SmallInteger(1), Term::SmallInteger(2)],
             tail: Box::new(Term::Nil),
         },
-        Term::Float(EtfFloat::from(2.5_f64)),
+        Term::Float(EtfFloat::try_from(2.5_f64).unwrap()),
         Term::Map(vec![(
             Term::Atom(Atom::from_utf8(b"key").unwrap()),
             Term::Integer(1),

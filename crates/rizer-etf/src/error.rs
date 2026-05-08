@@ -30,6 +30,10 @@ pub enum DecodeError {
     InvalidAtom,
     /// A `FLOAT_EXT` ASCII payload was not a valid float string.
     InvalidLegacyFloat,
+    /// A `NEW_FLOAT_EXT` payload was a non-finite value (NaN or
+    /// Infinity). OTP never emits non-finite floats via
+    /// `term_to_binary/1`.
+    NonFiniteFloat,
     /// A `MAP_EXT` payload contained two equal keys.
     DuplicateMapKey,
     /// A `NEWER_REFERENCE_EXT` payload declared more than 5 ID words
@@ -42,7 +46,8 @@ pub enum DecodeError {
     /// stack.
     DepthExceeded,
     /// `BIT_BINARY_EXT` carried a trailing-bits count outside the
-    /// valid range `1..=8`.
+    /// valid range. Valid values are 1..=8 for non-empty bitstrings
+    /// and 0 only when the byte count is also 0 (empty bitstring).
     InvalidBitCount(u8),
     /// `decode_with_prefix` decoded a term but bytes remained in
     /// the input. The standalone `term_to_binary/1` form has a
@@ -50,6 +55,14 @@ pub enum DecodeError {
     /// mistake or concatenated payload that the caller should
     /// handle via [`decode_term`] instead.
     TrailingBytes(usize),
+    /// A `SMALL_BIG_EXT` or `LARGE_BIG_EXT` sign byte was not 0
+    /// (positive) or 1 (negative). OTP validates exactly 0 or 1.
+    InvalidBigIntSign(u8),
+    /// A `COMPRESSED` term's decompressed byte count exceeded the
+    /// 32 MiB cap that OTP enforces.
+    CompressedTooLarge,
+    /// A `COMPRESSED` term's zlib stream was corrupt or invalid.
+    Decompress(String),
 }
 
 impl fmt::Display for DecodeError {
@@ -65,15 +78,30 @@ impl fmt::Display for DecodeError {
             Self::InvalidLegacyFloat => {
                 f.write_str("FLOAT_EXT ASCII payload was not a valid float")
             }
+            Self::NonFiniteFloat => f.write_str(
+                "NEW_FLOAT_EXT value was NaN or Infinity; OTP does not emit non-finite floats",
+            ),
             Self::DuplicateMapKey => f.write_str("MAP_EXT contained duplicate keys"),
             Self::RefTooManyIds => f.write_str("reference ID-word count exceeds 5"),
             Self::ReservedCreation => f.write_str("identity term carried reserved creation=0"),
             Self::DepthExceeded => f.write_str("term depth exceeded the decoder cap"),
             Self::InvalidBitCount(b) => {
-                write!(f, "BIT_BINARY_EXT trailing-bits count {b} not in 1..=8")
+                write!(f, "BIT_BINARY_EXT trailing-bits count {b} is invalid")
             }
             Self::TrailingBytes(n) => {
                 write!(f, "{n} trailing byte(s) after decoded term")
+            }
+            Self::InvalidBigIntSign(b) => {
+                write!(
+                    f,
+                    "big-integer sign byte {b} is not 0 (positive) or 1 (negative)"
+                )
+            }
+            Self::CompressedTooLarge => {
+                f.write_str("COMPRESSED term declared uncompressed size exceeds 32 MiB cap")
+            }
+            Self::Decompress(msg) => {
+                write!(f, "COMPRESSED zlib decompression failed: {msg}")
             }
         }
     }

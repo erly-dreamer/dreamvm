@@ -13,9 +13,11 @@
 #   source       -- Erlang source text fed to erl_scan + erl_parse + term_to_binary/1
 #   encoded_hex  -- hex-encoded bytes from term_to_binary/1 (includes 131 prefix)
 #
-# NOTE: Pid, Port, and Reference are absent -- they involve runtime
-# state not expressible in stable source. Covered by decode unit tests
-# and round-trip property tests.
+# NOTE: Pid, Port, Reference, NewFun, and Compressed are absent --
+# they involve runtime state (Pid/Port/Ref), compiled-fun identity
+# (NewFun), or require wrapping infrastructure (Compressed) not
+# expressible in stable term_to_binary/1 source. All are covered by
+# decode unit tests and round-trip property tests.
 
 [[entry]]
 description = "atom: foo"

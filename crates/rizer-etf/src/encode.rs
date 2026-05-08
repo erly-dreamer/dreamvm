@@ -9,10 +9,15 @@
 //! (`NEW_PID_EXT`, `V4_PORT_EXT`, `NEWER_REFERENCE_EXT`,
 //! `ATOM_UTF8_EXT` / `SMALL_ATOM_UTF8_EXT`).
 //!
-//! Encoding is infallible for well-formed [`Term`] values. Every
-//! variant is constructed via smart constructors that enforce
-//! invariants (atom length, creation != 0, etc.), so nothing here
-//! needs a `Result`.
+//! Encoding is infallible for well-formed [`Term`] values. "Well-
+//! formed" means: all `Term` variants were constructed via the smart
+//! constructors that enforce wire-level invariants -- specifically:
+//! atom length (via `Atom::from_utf8` / `Atom::from_latin1`),
+//! non-zero creation (via `Pid::new`, `Port::new`, `Ref::new`),
+//! finite floats (via `EtfFloat::try_from`), valid bit counts
+//! (via `BitBinary::new`), and consistent free-variable count
+//! (derived from `NewFun::free_vars.len()`). No `Result` is
+//! needed because the invariants are enforced at construction time.
 
 use rizer_symbols::Atom;
 
@@ -148,14 +153,11 @@ impl Encoder<'_> {
                 self.push_u32_be(bytes.len() as u32);
                 self.push_bytes(bytes);
             }
-            Term::BitBinary {
-                bytes,
-                bits_in_last_byte,
-            } => {
+            Term::BitBinary(bb) => {
                 self.push_u8(TAG_BIT_BINARY_EXT);
-                self.push_u32_be(bytes.len() as u32);
-                self.push_u8(*bits_in_last_byte);
-                self.push_bytes(bytes);
+                self.push_u32_be(bb.bytes().len() as u32);
+                self.push_u8(bb.bits_in_last_byte());
+                self.push_bytes(bb.bytes());
             }
             Term::Map(pairs) => self.write_map(pairs),
             Term::Pid(pid) => {
@@ -291,7 +293,7 @@ impl Encoder<'_> {
         self.push_u8(f.arity);
         self.push_bytes(&f.uniq);
         self.push_u32_be(f.index);
-        self.push_u32_be(f.num_free);
+        self.push_u32_be(f.num_free());
         self.write_atom(&f.module);
         // OldIndex and OldUniq as integer terms (SMALL_INTEGER_EXT if fits,
         // else INTEGER_EXT).

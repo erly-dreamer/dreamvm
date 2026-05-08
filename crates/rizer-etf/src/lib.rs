@@ -21,4 +21,7 @@ mod term;
 pub use decode::{decode_term, decode_with_prefix};
 pub use encode::{encode_term, encode_with_prefix};
 pub use error::DecodeError;
-pub use term::{BigInt, EtfFloat, Export, NewFun, Sign, Term};
+pub use term::{
+    BigInt, BitBinary, EtfFloat, Export, InvalidBitCountError, NewFun, NonFiniteFloatError, Sign,
+    Term,
+};
