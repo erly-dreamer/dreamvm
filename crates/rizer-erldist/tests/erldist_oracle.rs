@@ -326,11 +326,36 @@ fn otp_send_name_carries_rejectable_flags() {
     }
 }
 
+/// The curated scenarios we expect every regenerated oracle to carry.
+///
+/// Asserting on names rather than on a count means adding a new scenario
+/// is additive (no test edit required), while accidentally dropping one
+/// of these surfaces as a focused failure naming the missing scenario.
+const REQUIRED_SCENARIOS: &[&str] = &[
+    "handshake_ok_basic",
+    "handshake_bad_cookie",
+    "post_send_atom_message",
+    "post_tick",
+    "post_link_then_unlink",
+];
+
 /// Main oracle test.
 #[test]
 fn erldist_oracle_matches_our_state_machine() {
     let oracle: Oracle = toml::from_str(ORACLE_TOML).expect("erldist_oracle.toml parses");
     assert!(!oracle.entry.is_empty(), "oracle should have entries");
+
+    let names: std::collections::HashSet<&str> = oracle
+        .entry
+        .iter()
+        .map(|e| e.description.as_str())
+        .collect();
+    for required in REQUIRED_SCENARIOS {
+        assert!(
+            names.contains(required),
+            "oracle missing required scenario '{required}'; present: {names:?}"
+        );
+    }
 
     for entry in &oracle.entry {
         check_entry(entry);

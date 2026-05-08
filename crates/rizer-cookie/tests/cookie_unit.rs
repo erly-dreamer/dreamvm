@@ -7,7 +7,7 @@
 use std::io::Write as _;
 use std::path::Path;
 
-use rizer_cookie::{CookieError, create_at_path, ensure_default, read_from_path};
+use rizer_cookie::{CookieError, create_at_path, read_from_path};
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -247,53 +247,84 @@ fn read_mode_with_group_bit_rejected() {
 // read_default test
 // ---------------------------------------------------------------------------
 
-/// Single test exercising both `read_default` paths -- HOME pointing at a
-/// directory with a valid cookie, and HOME unset returning NotFound.
+/// Single test exercising every `HOME`-mutating path: `read_default`
+/// with a valid cookie, `read_default` with HOME unset, and the two
+/// `ensure_default` branches (file absent then file present).
 ///
-/// Combined into one test because both mutate the process-global `HOME`
-/// env var; running them as separate `#[test]`s would race when cargo
-/// schedules them in parallel.
+/// Combined into one test because all phases mutate the process-global
+/// `HOME` env var; running them as separate `#[test]`s would race when
+/// cargo schedules them in parallel. The phases run sequentially with
+/// the original HOME restored at the end.
 #[test]
-fn read_default_home_paths() {
-    let dir = tempfile::tempdir().expect("create temp dir");
-    let cookie_path = dir.path().join(".erlang.cookie");
+fn home_dependent_entry_points() {
+    use rizer_cookie::ensure_default;
 
-    {
-        let mut f = std::fs::File::create(&cookie_path).expect("create cookie file");
-        f.write_all(b"testcookie").expect("write cookie");
-    }
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&cookie_path, std::fs::Permissions::from_mode(0o600))
-            .expect("set mode");
-    }
-
-    // Save the existing HOME so we can restore it on exit (the test
-    // shouldn't observably mutate global env beyond its own scope).
     let saved_home = std::env::var_os("HOME");
 
-    // Phase 1: HOME points at our temp dir; expect read_default to find
-    // and decode the cookie.
-    // SAFETY: set_var is process-global and not thread-safe. We accept
-    // the risk because both phases of this test mutate HOME in sequence
-    // and no other test in this binary touches HOME.
-    unsafe {
-        std::env::set_var("HOME", dir.path());
+    // Phase 1: read_default finds and decodes a pre-existing cookie.
+    {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let cookie_path = dir.path().join(".erlang.cookie");
+        {
+            let mut f = std::fs::File::create(&cookie_path).expect("create cookie file");
+            f.write_all(b"testcookie").expect("write cookie");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&cookie_path, std::fs::Permissions::from_mode(0o600))
+                .expect("set mode");
+        }
+        // SAFETY: set_var is process-global and not thread-safe. We
+        // accept the risk because every HOME-touching test in this
+        // binary is funnelled into this one sequential function.
+        unsafe { std::env::set_var("HOME", dir.path()) };
+        let cookie = rizer_cookie::read_default().expect("read_default should succeed");
+        assert_eq!(atom_value(&cookie), "testcookie");
     }
-    let cookie = rizer_cookie::read_default().expect("read_default should succeed");
-    assert_eq!(atom_value(&cookie), "testcookie");
 
-    // Phase 2: HOME unset; expect NotFound.
-    unsafe {
-        std::env::remove_var("HOME");
-    }
+    // Phase 2: read_default with HOME unset returns NotFound.
+    unsafe { std::env::remove_var("HOME") };
     let err = rizer_cookie::read_default().expect_err("should fail without HOME");
     assert!(
         matches!(err, CookieError::NotFound),
         "expected NotFound when HOME unset, got {err:?}"
     );
+
+    // Phase 3: ensure_default creates the file when it is absent.
+    {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let cookie_path = dir.path().join(".erlang.cookie");
+        assert!(!cookie_path.exists(), "sanity: cookie should not exist yet");
+        unsafe { std::env::set_var("HOME", dir.path()) };
+        let cookie = ensure_default().expect("ensure_default should create and return a cookie");
+        let value = atom_value(&cookie);
+        assert!(
+            cookie_path.exists(),
+            "cookie file should exist after ensure_default"
+        );
+        assert_eq!(value.len(), 20);
+        assert!(value.chars().all(|c| c.is_ascii_uppercase()));
+    }
+
+    // Phase 4: ensure_default returns the existing cookie when present.
+    {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let cookie_path = dir.path().join(".erlang.cookie");
+        {
+            let mut f = std::fs::File::create(&cookie_path).expect("create cookie file");
+            std::io::Write::write_all(&mut f, b"EXISTINGCOOKIE").expect("write");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&cookie_path, std::fs::Permissions::from_mode(0o600))
+                .expect("set mode");
+        }
+        unsafe { std::env::set_var("HOME", dir.path()) };
+        let cookie = ensure_default().expect("ensure_default should return existing cookie");
+        assert_eq!(atom_value(&cookie), "EXISTINGCOOKIE");
+    }
 
     // Restore the original HOME so subsequent tests / processes are
     // unaffected.
@@ -431,65 +462,6 @@ fn create_at_path_produces_different_cookies_each_call() {
     );
 }
 
-/// ensure_default creates the file when it is absent.
-#[test]
-fn ensure_default_creates_when_missing() {
-    let dir = tempfile::tempdir().expect("create temp dir");
-    let cookie_path = dir.path().join(".erlang.cookie");
-
-    // Sanity: file should not exist yet.
-    assert!(!cookie_path.exists());
-
-    let saved_home = std::env::var_os("HOME");
-    // SAFETY: see read_default_home_paths for the same caveat.
-    unsafe { std::env::set_var("HOME", dir.path()) };
-
-    let cookie = ensure_default().expect("ensure_default should create and return a cookie");
-    let value = atom_value(&cookie);
-
-    unsafe {
-        match saved_home {
-            Some(v) => std::env::set_var("HOME", v),
-            None => std::env::remove_var("HOME"),
-        }
-    }
-
-    assert!(
-        cookie_path.exists(),
-        "cookie file should exist after ensure_default"
-    );
-    assert_eq!(value.len(), 20);
-    assert!(value.chars().all(|c| c.is_ascii_uppercase()));
-}
-
-/// ensure_default returns the existing cookie when one is already present.
-#[test]
-fn ensure_default_reads_when_present() {
-    let dir = tempfile::tempdir().expect("create temp dir");
-    let cookie_path = dir.path().join(".erlang.cookie");
-
-    {
-        let mut f = std::fs::File::create(&cookie_path).expect("create cookie file");
-        std::io::Write::write_all(&mut f, b"EXISTINGCOOKIE").expect("write");
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&cookie_path, std::fs::Permissions::from_mode(0o600))
-            .expect("set mode");
-    }
-
-    let saved_home = std::env::var_os("HOME");
-    unsafe { std::env::set_var("HOME", dir.path()) };
-
-    let cookie = ensure_default().expect("ensure_default should return existing cookie");
-
-    unsafe {
-        match saved_home {
-            Some(v) => std::env::set_var("HOME", v),
-            None => std::env::remove_var("HOME"),
-        }
-    }
-
-    assert_eq!(atom_value(&cookie), "EXISTINGCOOKIE");
-}
+// HOME-dependent paths are exercised in the single combined test
+// `home_dependent_entry_points` above to avoid HOME-mutation races
+// when cargo schedules tests in parallel.

@@ -143,10 +143,12 @@ exceeding the 32 MiB cap, and so on. No `panic!` on user input.
 ### Deferred (with engineering reason)
 
 - **Compressed-encode opt-in.** Emitting `term_to_binary(_, [compressed])`
-  equivalent output is in-domain. Deferred from v0.1 because no
-  consumer has a measured threshold that warrants the added
-  complexity of choosing a compression level; the shape will be
-  clearer once one does.
+  equivalent output is in-domain. Deferred from v0.1 because the
+  representative-workload benchmark needed to pick a compression
+  level (and to validate that the encode-then-compress path beats
+  the raw-encode path on realistic terms) has not been authored;
+  shipping a level-selection API without measurement would commit
+  to a default that may not match real consumer terms.
 - **Fuzz target.** A `cargo-fuzz` (or `proptest`-backed) target
   seeded with the committed oracle bytes plus the real-fixture Dbgi
   blob is in-domain for any format crate. Deferred from v0.1 because

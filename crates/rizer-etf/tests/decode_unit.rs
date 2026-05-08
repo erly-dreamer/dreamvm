@@ -885,8 +885,8 @@ fn compressed_truncated_zlib_stream() {
     v.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF, 0x00]);
     let err = decode_with_prefix(&with_prefix(v)).unwrap_err();
     assert!(
-        matches!(err, DecodeError::Decompress(_)) || matches!(err, DecodeError::Truncated),
-        "expected Decompress or Truncated, got {:?}",
+        matches!(err, DecodeError::Decompress(_)),
+        "expected Decompress (zlib header check fails on these bytes), got {:?}",
         err
     );
 }

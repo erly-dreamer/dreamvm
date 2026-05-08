@@ -83,22 +83,11 @@ pub enum DistError {
         got: usize,
     },
 
-    /// A `Pid`, `Port`, or `Reference` field of a control tuple failed
-    /// validation (e.g. `creation == 0`).
-    BadIdentity {
-        /// Which identity type failed validation.
-        kind: IdentityKind,
-        /// The underlying construction error from `rizer-symbols`.
-        source: rizer_symbols::ConstructionError,
-    },
-
     /// A term in a control tuple was the wrong type for the expected
     /// identity kind.
     ///
     /// For example, a `{19, FromPid, ...}` control tuple where element 1
-    /// is an `Atom` rather than a `Pid`.  Distinct from
-    /// [`DistError::BadIdentity`], which fires when the term *is* the
-    /// right type but its field values are invalid (e.g. `creation == 0`).
+    /// is an `Atom` rather than a `Pid`.
     IdentityKindMismatch {
         /// The identity kind that was expected.
         expected: IdentityKind,
@@ -169,10 +158,10 @@ pub enum DistError {
     },
 }
 
-/// Which Erlang identity type failed construction.
+/// Which Erlang identity type was expected at a control-tuple position.
 ///
-/// Used in [`DistError::BadIdentity`] and [`DistError::IdentityKindMismatch`]
-/// to identify the field that caused the error.
+/// Used in [`DistError::IdentityKindMismatch`] to identify the field that
+/// failed validation.
 ///
 /// `Port` is absent: no v0.1 control message carries a `Port` identity.
 /// Re-added when `SpawnRequest` or similar variants land.
@@ -235,9 +224,6 @@ impl fmt::Display for DistError {
                     "control tuple for op {op} has arity {got}, expected {expected}"
                 )
             }
-            Self::BadIdentity { kind, source } => {
-                write!(f, "bad {kind:?} identity: {source}")
-            }
             Self::EtfDecode { source } => {
                 write!(f, "ETF decode error: {source}")
             }
@@ -284,7 +270,6 @@ impl fmt::Display for DistError {
 impl std::error::Error for DistError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::BadIdentity { source, .. } => Some(source),
             Self::EtfDecode { source } => Some(source),
             _ => None,
         }
