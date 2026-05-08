@@ -1,0 +1,29 @@
+//! Erlang distribution protocol sans-io state machine.
+//!
+//! A two-stage state machine for the Erlang node distribution protocol:
+//! a [`Handshake`] driver that owns the `send_name` / `recv_status` /
+//! `recv_challenge` / `send_challenge_reply` / `recv_challenge_ack`
+//! exchange, and a [`Connection`] driver that takes over once the
+//! handshake completes and parses the post-handshake message stream.
+//!
+//! See `docs/crates/rizer-erldist.md` for full scope, performance budget,
+//! test strategy, wire-format references, and open questions.
+//!
+//! Layer 4 per ADR 0001 / 0009; sans-io per ADR 0002.
+
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+mod connection;
+mod dflags;
+mod error;
+mod handshake;
+mod identity;
+mod message;
+
+pub use connection::{Connection, DistEvent};
+pub use dflags::{DFlag, DFlags};
+pub use error::{AuthStage, CloseReason, DistError, IdentityKind};
+pub use handshake::{Handshake, HandshakeEvent, HandshakeState};
+pub use identity::{HandshakeIdentity, HandshakeRole, PeerInfo};
+pub use message::{DistMessage, MonitorTarget};

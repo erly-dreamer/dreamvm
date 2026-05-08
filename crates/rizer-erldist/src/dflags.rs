@@ -1,0 +1,206 @@
+//! Distribution capability flags (`DFLAG_*`).
+//!
+//! [`DFlag`] enumerates the named capability flags from
+//! `erts/emulator/beam/dist.h`. [`DFlags`] is the typed 64-bit wrapper
+//! used on the wire in the `'N'` handshake message.
+
+/// A named distribution capability flag from `dist.h`.
+///
+/// Each variant carries its bit value via `as u64`. The bit values are
+/// sourced verbatim from `erts/emulator/beam/dist.h` in the OTP source
+/// tree; references note the specific `#define` line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum DFlag {
+    /// Node is published (visible in EPMD `NAMES_RESP`).
+    ///
+    /// `dist.h`: `DFLAG_PUBLISHED = 0x01`
+    Published,
+
+    /// Peer wants to use the atom-cache distribution header.
+    ///
+    /// v0.1 declares this flag *rejected*: we do not set it in our
+    /// outgoing flag set and reject inbound connections that require it
+    /// via [`super::DistError::RejectedCapability`].
+    ///
+    /// `dist.h`: `DFLAG_HIDDEN_ATOM_CACHE = 0x40`
+    HiddenAtomCache,
+
+    /// Peer supports `NEW_FUN_EXT` tag for fun values.
+    ///
+    /// `dist.h`: `DFLAG_NEW_FUN_TAGS = 0x80`
+    NewFunTags,
+
+    /// Peer wants to use the in-band atom-cache distribution header.
+    ///
+    /// v0.1 declares this flag *rejected* (atom cache is out of scope).
+    /// See `docs/crates/rizer-erldist.md` Out of scope.
+    ///
+    /// `dist.h`: `DFLAG_DIST_HDR_ATOM_CACHE = 0x2000`
+    DistHdrAtomCache,
+
+    /// Peer supports 32-bit creation values (OTP 19+).
+    ///
+    /// `dist.h`: `DFLAG_BIG_CREATION = 0x40000`
+    BigCreation,
+
+    /// Peer supports the `SEND_SENDER` control message (op 22).
+    ///
+    /// When negotiated, `SEND` is replaced by `SEND_SENDER` in the
+    /// outbound direction.
+    ///
+    /// `dist.h`: `DFLAG_SEND_SENDER = 0x80000`
+    SendSender,
+
+    /// Peer supports `PAYLOAD_EXIT`, `PAYLOAD_EXIT2`, and
+    /// `PAYLOAD_MONITOR_P_EXIT` control messages (ops 24, 26, 28).
+    ///
+    /// `dist.h`: `DFLAG_EXIT_PAYLOAD = 0x400000`
+    ExitPayload,
+
+    /// Peer supports the `'E'`/`'F'` fragment distribution header.
+    ///
+    /// v0.1 declares this flag *rejected* (fragments are out of scope).
+    /// See `docs/crates/rizer-erldist.md` Out of scope.
+    ///
+    /// `dist.h`: `DFLAG_FRAGMENTS = 0x800000`
+    Fragments,
+
+    /// Peer supports the version-6 `'N'` handshake packet (OTP 23+).
+    ///
+    /// v0.1 targets dist version 6; this flag is mandatory.
+    ///
+    /// `dist.h`: `DFLAG_HANDSHAKE_23 = 0x1000000`
+    Handshake23,
+
+    /// Peer supports the OTP-23 `UNLINK_ID` / `UNLINK_ID_ACK` protocol
+    /// (ops 35 / 36). Mandatory as of OTP 26
+    /// (`DFLAG_DIST_MANDATORY_26`).
+    ///
+    /// `dist.h`: `DFLAG_UNLINK_ID = 0x2000000`
+    UnlinkId,
+
+    /// Peer supports all capability flags that became mandatory in
+    /// OTP 25. Despite the name, the digest algorithm is still MD5;
+    /// see `docs/crates/rizer-erldist.md` Notes on design choices.
+    ///
+    /// `dist.h`: `DFLAG_MANDATORY_25_DIGEST = 0x4000000`
+    Mandatory25Digest,
+
+    /// Peer requests a dynamic node name from the acceptor (`'named:'`
+    /// status branch). v0.1 supports parsing the acceptor-side response;
+    /// we do not *initiate* this flag. See Open question 5 in the scope
+    /// doc.
+    ///
+    /// `dist.h`: `DFLAG_NAME_ME = 0x2_0000_0000` (bit 33)
+    NameMe,
+
+    /// Peer supports v4 node containers (64-bit pid/port/ref numbers).
+    /// Mandatory as of OTP 26 (`DFLAG_DIST_MANDATORY_26`).
+    ///
+    /// `dist.h`: `DFLAG_V4_NC = 0x4_0000_0000` (bit 34)
+    V4Nc,
+
+    /// Peer supports process aliases (`ALIAS_SEND`). Deprecated in
+    /// OTP 28 in favour of `ALTACT_SIG_SEND`; out of scope for v0.1.
+    ///
+    /// `dist.h`: `DFLAG_ALIAS = 0x8_0000_0000` (bit 35)
+    Alias,
+
+    /// Peer supports `SPAWN_REQUEST` / `SPAWN_REPLY` family (ops
+    /// 29-32). Out of scope for v0.1.
+    ///
+    /// `dist.h`: `DFLAG_SPAWN = 0x1_0000_0000` (bit 32)
+    Spawn,
+}
+
+impl DFlag {
+    /// Returns the bit value for this flag, matching the `dist.h` define.
+    pub const fn bits(self) -> u64 {
+        match self {
+            Self::Published => 0x01,
+            Self::HiddenAtomCache => 0x40,
+            Self::NewFunTags => 0x80,
+            Self::DistHdrAtomCache => 0x2000,
+            Self::BigCreation => 0x0004_0000,
+            Self::SendSender => 0x0008_0000,
+            Self::ExitPayload => 0x0040_0000,
+            Self::Fragments => 0x0080_0000,
+            Self::Handshake23 => 0x0100_0000,
+            Self::UnlinkId => 0x0200_0000,
+            Self::Mandatory25Digest => 0x0400_0000,
+            Self::Spawn => 0x1_0000_0000,
+            Self::NameMe => 0x2_0000_0000,
+            Self::V4Nc => 0x4_0000_0000,
+            Self::Alias => 0x8_0000_0000,
+        }
+    }
+}
+
+/// A typed 64-bit capability flag word for the Erlang distribution
+/// protocol.
+///
+/// Wraps a `u64` bitfield whose named bits correspond to [`DFlag`]
+/// variants (sourced from `dist.h`). Used in the `'N'` handshake packet.
+///
+/// Construct via [`DFlags::default`] for a sensible modern outgoing set,
+/// then adjust with [`DFlags::set`] / [`DFlags::clear`] as needed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DFlags(u64);
+
+impl DFlags {
+    /// Returns `true` if the given flag is set.
+    pub fn contains(self, flag: DFlag) -> bool {
+        self.0 & flag.bits() != 0
+    }
+
+    /// Returns a new `DFlags` with the given flag set.
+    #[must_use]
+    pub fn set(self, flag: DFlag) -> Self {
+        Self(self.0 | flag.bits())
+    }
+
+    /// Returns a new `DFlags` with the given flag cleared.
+    #[must_use]
+    pub fn clear(self, flag: DFlag) -> Self {
+        Self(self.0 & !flag.bits())
+    }
+
+    /// Returns the raw 64-bit bitfield value.
+    pub fn bits(self) -> u64 {
+        self.0
+    }
+
+    /// Constructs a `DFlags` from a raw 64-bit bitfield value.
+    ///
+    /// Bits not corresponding to any known [`DFlag`] are preserved;
+    /// callers can inspect them via [`DFlags::bits`].
+    pub fn from_bits(bits: u64) -> Self {
+        Self(bits)
+    }
+}
+
+impl Default for DFlags {
+    /// The recommended outgoing flag set for v0.1.
+    ///
+    /// Mirrors the spirit of `DFLAG_DIST_DEFAULT` in `dist.h` for a
+    /// modern (OTP 23+) peer, minus the flags we explicitly reject:
+    /// - Included: `PUBLISHED`, `NEW_FUN_TAGS`, `BIG_CREATION`,
+    ///   `HANDSHAKE_23`, `UNLINK_ID`, `MANDATORY_25_DIGEST`,
+    ///   `EXIT_PAYLOAD`, `SEND_SENDER`, `V4_NC`.
+    /// - Excluded: `DIST_HDR_ATOM_CACHE` (atom cache out of scope v0.1),
+    ///   `FRAGMENTS` (fragmentation out of scope v0.1),
+    ///   `HIDDEN_ATOM_CACHE`, `SPAWN`, `ALIAS`, `NAME_ME`.
+    fn default() -> Self {
+        let bits = DFlag::Published.bits()
+            | DFlag::NewFunTags.bits()
+            | DFlag::BigCreation.bits()
+            | DFlag::Handshake23.bits()
+            | DFlag::UnlinkId.bits()
+            | DFlag::Mandatory25Digest.bits()
+            | DFlag::ExitPayload.bits()
+            | DFlag::SendSender.bits()
+            | DFlag::V4Nc.bits();
+        Self(bits)
+    }
+}

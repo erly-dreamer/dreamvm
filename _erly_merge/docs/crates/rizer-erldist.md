@@ -76,11 +76,14 @@ post-handshake state machine.
   big-endian framing per `erl_dist_protocol.md` is consumed
   inside this method (the handshake uses 16-bit packet
   headers; the post-handshake framing is 32-bit).
-- `pub fn Handshake::into_connection(self) -> Result<Connection, Handshake>`
+- `pub fn Handshake::into_connection(self) -> Result<Connection, Box<Handshake>>`
   -- consumes the handshake once `HandshakeEvent::HandshakeComplete`
-  has been emitted; returns the original handshake unconsumed
-  if the state machine is not yet complete (the adapter polls
-  events; this method is a programmer-error guard).
+  has been emitted; returns the original handshake (boxed,
+  since the type is large enough that clippy's
+  `result_large_err` lints the unboxed shape) if the state
+  machine is not yet complete. The adapter polls events
+  before calling this; the method is a programmer-error
+  guard.
 - `pub fn Connection::feed_bytes(&mut self, bytes: &[u8]) -> Vec<DistEvent>`
   -- post-handshake byte input. Consumes one or more
   4-byte-prefixed dist messages per call
