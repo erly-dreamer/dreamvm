@@ -24,7 +24,7 @@ pub struct PendingId(u64);
 /// The current status of a pending `rpc:call`.
 ///
 /// Returned by [`Rpc::poll`].
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub enum Status {
     /// The call was registered and no reply has been observed yet.
     Pending,
@@ -44,7 +44,7 @@ pub enum Status {
 /// Internal pending-call state.
 #[derive(Debug)]
 enum PendingEntry {
-    Awaiting { alias: Ref },
+    Awaiting,
     Ready { reply: Term },
 }
 
@@ -82,6 +82,8 @@ pub struct Rpc {
     call_atom: Atom,
     /// The atom `cast` (the rex request tag for cast). Reused.
     cast_atom: Atom,
+    /// The atom `block_call` (the rex request tag for block_call). Reused.
+    block_call_atom: Atom,
     /// The atom `alias` (the improper-list head in the alias-mref tag).
     /// Reused.
     alias_atom: Atom,
@@ -127,6 +129,7 @@ impl Rpc {
             gen_cast_atom: known_atom("$gen_cast"),
             call_atom: known_atom("call"),
             cast_atom: known_atom("cast"),
+            block_call_atom: known_atom("block_call"),
             alias_atom: known_atom("alias"),
             next_alias_counter: 1,
             next_pending_id: 1,
@@ -149,20 +152,15 @@ impl Rpc {
     ///                                  {call, M, F, A, self_pid}} }
     /// ```
     ///
-    /// The fifth element (`Gleader` in OTP) is set to `self_pid` in
-    /// v0.1; group-leader redirection is out of scope (open question 1
-    /// in the scope doc).
+    /// The fifth element (`Gleader` in OTP) is set to `self_pid`; use
+    /// [`Rpc::call_with_gleader`] to redirect IO to a specific group-leader
+    /// pid.
     pub fn call(&mut self, module: Atom, function: Atom, args: Term) -> (PendingId, DistMessage) {
         let alias = self.fresh_ref();
         let pending_id = PendingId(self.next_pending_id);
         self.next_pending_id += 1;
 
-        self.pending.insert(
-            pending_id,
-            PendingEntry::Awaiting {
-                alias: alias.clone(),
-            },
-        );
+        self.pending.insert(pending_id, PendingEntry::Awaiting);
         self.alias_index.insert(alias.clone(), pending_id);
 
         let alias_tag = Term::List {
@@ -266,12 +264,144 @@ impl Rpc {
     pub fn poll(&mut self, id: PendingId) -> Status {
         match self.pending.remove(&id) {
             None => Status::Unknown,
-            Some(PendingEntry::Awaiting { alias }) => {
-                self.pending.insert(id, PendingEntry::Awaiting { alias });
+            Some(PendingEntry::Awaiting) => {
+                self.pending.insert(id, PendingEntry::Awaiting);
                 Status::Pending
             }
             Some(PendingEntry::Ready { reply }) => Status::Ready(reply),
         }
+    }
+
+    /// Encode an `rpc:block_call` request.
+    ///
+    /// Same wire shape as [`Rpc::call`] but uses the `block_call` request
+    /// tag, which instructs the remote rex server to run the function
+    /// synchronously (blocking the rex gen_server loop) rather than spawning
+    /// a worker process. Use sparingly: while the rex server is blocked no
+    /// other rpc calls on the remote node can be dispatched.
+    ///
+    /// Wire shape (`rpc.erl:201`):
+    /// ```text
+    /// RegSend { from: self_pid, to_name: atom("rex"),
+    ///           message: {'$gen_call', {self_pid, [alias | Mref]},
+    ///                                  {block_call, M, F, A, self_pid}} }
+    /// ```
+    ///
+    /// The fifth element (`Gleader`) is set to `self_pid`. Returns
+    /// `(PendingId, DistMessage)` like [`Rpc::call`]; poll with
+    /// [`Rpc::poll`] the same way.
+    pub fn block_call(
+        &mut self,
+        module: Atom,
+        function: Atom,
+        args: Term,
+    ) -> (PendingId, DistMessage) {
+        let alias = self.fresh_ref();
+        let pending_id = PendingId(self.next_pending_id);
+        self.next_pending_id += 1;
+
+        self.pending.insert(pending_id, PendingEntry::Awaiting);
+        self.alias_index.insert(alias.clone(), pending_id);
+
+        let alias_tag = Term::List {
+            elements: vec![Term::Atom(self.alias_atom.clone())],
+            tail: Box::new(Term::Reference(alias)),
+        };
+        let from_with_alias = Term::Tuple(vec![Term::Pid(self.self_pid.clone()), alias_tag]);
+        let request = Term::Tuple(vec![
+            Term::Atom(self.block_call_atom.clone()),
+            Term::Atom(module),
+            Term::Atom(function),
+            args,
+            Term::Pid(self.self_pid.clone()),
+        ]);
+        let envelope = Term::Tuple(vec![
+            Term::Atom(self.gen_call_atom.clone()),
+            from_with_alias,
+            request,
+        ]);
+
+        let dist_message = DistMessage::RegSend {
+            from: self.self_pid.clone(),
+            to_name: self.rex_atom.clone(),
+            message: envelope,
+        };
+
+        (pending_id, dist_message)
+    }
+
+    /// Encode an `rpc:call` with a caller-supplied group-leader pid.
+    ///
+    /// Identical to [`Rpc::call`] except the fifth element of the request
+    /// tuple (`Gleader` in OTP) is `gleader` rather than `self_pid`. The
+    /// remote rex worker sets its group leader to this pid, so IO produced
+    /// during the call (e.g. `io:format`) is routed to a process the caller
+    /// controls.
+    ///
+    /// Wire shape (`rpc.erl:180-189`):
+    /// ```text
+    /// RegSend { from: self_pid, to_name: atom("rex"),
+    ///           message: {'$gen_call', {self_pid, [alias | Mref]},
+    ///                                  {call, M, F, A, gleader}} }
+    /// ```
+    ///
+    /// Returns `(PendingId, DistMessage)` like [`Rpc::call`].
+    pub fn call_with_gleader(
+        &mut self,
+        gleader: Pid,
+        module: Atom,
+        function: Atom,
+        args: Term,
+    ) -> (PendingId, DistMessage) {
+        let alias = self.fresh_ref();
+        let pending_id = PendingId(self.next_pending_id);
+        self.next_pending_id += 1;
+
+        self.pending.insert(pending_id, PendingEntry::Awaiting);
+        self.alias_index.insert(alias.clone(), pending_id);
+
+        let alias_tag = Term::List {
+            elements: vec![Term::Atom(self.alias_atom.clone())],
+            tail: Box::new(Term::Reference(alias)),
+        };
+        let from_with_alias = Term::Tuple(vec![Term::Pid(self.self_pid.clone()), alias_tag]);
+        let request = Term::Tuple(vec![
+            Term::Atom(self.call_atom.clone()),
+            Term::Atom(module),
+            Term::Atom(function),
+            args,
+            Term::Pid(gleader),
+        ]);
+        let envelope = Term::Tuple(vec![
+            Term::Atom(self.gen_call_atom.clone()),
+            from_with_alias,
+            request,
+        ]);
+
+        let dist_message = DistMessage::RegSend {
+            from: self.self_pid.clone(),
+            to_name: self.rex_atom.clone(),
+            message: envelope,
+        };
+
+        (pending_id, dist_message)
+    }
+
+    /// Drain all pending entries on connection close.
+    ///
+    /// When the adapter detects that the underlying connection has closed
+    /// (nodedown), it calls this method to flush outstanding pendings.
+    /// Returns the drained [`PendingId`]s in ascending order so the caller
+    /// can iterate them and clean up application-side state.
+    ///
+    /// Both `Awaiting` and `Ready` entries are drained. After this call,
+    /// `pending` and `alias_index` are empty; polling any of the returned
+    /// ids returns [`Status::Unknown`].
+    pub fn on_disconnect(&mut self) -> Vec<PendingId> {
+        self.alias_index.clear();
+        let mut ids: Vec<PendingId> = self.pending.drain().map(|(id, _)| id).collect();
+        ids.sort_unstable_by_key(|id| id.0);
+        ids
     }
 
     /// The synthesised local pid the state machine claims on the wire.

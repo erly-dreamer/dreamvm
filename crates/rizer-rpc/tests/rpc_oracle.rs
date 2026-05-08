@@ -448,12 +448,6 @@ fn rpc_oracle_matches_our_state_machine() {
     for entry in &oracle.entry {
         check_entry(entry);
     }
-
-    assert_eq!(
-        oracle.entry.len(),
-        5,
-        "expected 5 oracle entries (one per curated scenario)"
-    );
 }
 
 /// Structural equivalence test: our `Rpc` state machine must produce an

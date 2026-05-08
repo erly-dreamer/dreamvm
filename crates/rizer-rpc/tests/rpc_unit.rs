@@ -268,7 +268,7 @@ fn cast_does_not_register_pending_state() {
     // see pending_id == 1 since cast did not consume an id slot.
     let (id, _) = r.call(atom("erlang"), atom("node"), Term::Nil);
     let after_cast_then_call_status = r.poll(id);
-    assert!(matches!(after_cast_then_call_status, Status::Pending));
+    assert_eq!(after_cast_then_call_status, Status::Pending);
 }
 
 // ---------------------------------------------------------------------------
@@ -393,7 +393,7 @@ fn on_event_ignores_message_whose_first_alias_atom_is_wrong() {
 fn poll_returns_pending_for_unmatched_call() {
     let mut r = rpc();
     let (id, _) = r.call(atom("erlang"), atom("node"), Term::Nil);
-    assert!(matches!(r.poll(id), Status::Pending));
+    assert_eq!(r.poll(id), Status::Pending);
 }
 
 #[test]
@@ -404,7 +404,7 @@ fn poll_returns_ready_then_unknown_after_one_read() {
     let pid = r.self_pid().clone();
     r.on_event(&reply_event(&pid, &alias, Term::Atom(atom("rizer@host"))));
     assert!(matches!(r.poll(id), Status::Ready(_)));
-    assert!(matches!(r.poll(id), Status::Unknown));
+    assert_eq!(r.poll(id), Status::Unknown);
 }
 
 #[test]
@@ -422,7 +422,7 @@ fn poll_returns_unknown_for_never_issued_id() {
     let pid = r.self_pid().clone();
     r.on_event(&reply_event(&pid, &alias, Term::Nil));
     assert!(matches!(r.poll(id), Status::Ready(_)));
-    assert!(matches!(r.poll(id), Status::Unknown));
+    assert_eq!(r.poll(id), Status::Unknown);
 }
 
 // ---------------------------------------------------------------------------
@@ -440,7 +440,7 @@ fn two_concurrent_calls_match_independently_in_either_order() {
 
     // Reply to b first.
     r.on_event(&reply_event(&pid, &alias_b, Term::Nil));
-    assert!(matches!(r.poll(id_a), Status::Pending));
+    assert_eq!(r.poll(id_a), Status::Pending);
     assert!(matches!(r.poll(id_b), Status::Ready(_)));
 
     // Then a.
@@ -460,4 +460,183 @@ fn pending_ids_do_not_repeat() {
     assert_ne!(id1, id2);
     assert_ne!(id2, id3);
     assert_ne!(id1, id3);
+}
+
+// ---------------------------------------------------------------------------
+// Rpc::block_call -- envelope shape
+// ---------------------------------------------------------------------------
+
+#[test]
+fn block_call_emits_reg_send_to_rex_with_block_call_tag() {
+    let mut r = rpc();
+    let (_id, msg) = r.block_call(atom("erlang"), atom("node"), Term::Nil);
+    let DistMessage::RegSend {
+        from,
+        to_name,
+        message,
+    } = msg
+    else {
+        panic!("block_call should emit DistMessage::RegSend, got {msg:?}");
+    };
+    assert_eq!(&from, r.self_pid());
+    assert_eq!(to_name.as_str(), "rex");
+
+    // Outer envelope: {'$gen_call', {Pid, [alias|Ref]}, {block_call, M, F, A, Pid}}
+    let Term::Tuple(top) = message else {
+        panic!("envelope must be a tuple");
+    };
+    assert_eq!(top.len(), 3, "gen_call envelope is a 3-tuple");
+    let Term::Atom(tag) = &top[0] else {
+        panic!("envelope tag must be atom");
+    };
+    assert_eq!(tag.as_str(), "$gen_call");
+
+    // Inner request: {block_call, M, F, A, Pid}
+    let Term::Tuple(request) = &top[2] else {
+        panic!("third element must be request tuple");
+    };
+    assert_eq!(request.len(), 5);
+    let Term::Atom(req_tag) = &request[0] else {
+        panic!("request tag must be atom");
+    };
+    assert_eq!(req_tag.as_str(), "block_call", "block_call request tag");
+    assert_eq!(request[1], Term::Atom(atom("erlang")));
+    assert_eq!(request[2], Term::Atom(atom("node")));
+    let Term::Pid(gleader) = &request[4] else {
+        panic!("Gleader slot must be a Pid");
+    };
+    assert_eq!(gleader, r.self_pid());
+}
+
+#[test]
+fn block_call_registers_pending_state_and_polls_correctly() {
+    let mut r = rpc();
+    let (id, msg) = r.block_call(atom("erlang"), atom("node"), Term::Nil);
+    assert_eq!(r.poll(id), Status::Pending);
+
+    // Deliver a reply using the alias from the block_call message.
+    let alias = extract_alias(&msg).clone();
+    let pid = r.self_pid().clone();
+    let reply = Term::Atom(atom("reply_value"));
+    r.on_event(&reply_event(&pid, &alias, reply.clone()));
+    match r.poll(id) {
+        Status::Ready(t) => assert_eq!(t, reply),
+        other => panic!("expected Ready after reply, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Rpc::call_with_gleader -- envelope shape
+// ---------------------------------------------------------------------------
+
+#[test]
+fn call_with_gleader_places_supplied_pid_in_gleader_slot() {
+    let mut r = rpc();
+    let gleader = Pid::new(atom("io@host"), 42, 0, 3).expect("valid pid");
+    let (_id, msg) =
+        r.call_with_gleader(gleader.clone(), atom("lists"), atom("reverse"), Term::Nil);
+    let DistMessage::RegSend { message, .. } = msg else {
+        panic!("expected RegSend");
+    };
+    let Term::Tuple(top) = message else {
+        panic!("envelope must be a tuple");
+    };
+    let Term::Tuple(request) = &top[2] else {
+        panic!("third element must be request tuple");
+    };
+    assert_eq!(request.len(), 5);
+    let Term::Atom(req_tag) = &request[0] else {
+        panic!("request tag must be atom");
+    };
+    assert_eq!(req_tag.as_str(), "call");
+    let Term::Pid(gleader_in_msg) = &request[4] else {
+        panic!("Gleader slot must be a Pid");
+    };
+    // Gleader is the supplied pid, not self_pid.
+    assert_eq!(gleader_in_msg, &gleader);
+    assert_ne!(gleader_in_msg, r.self_pid());
+}
+
+#[test]
+fn call_with_gleader_registers_pending_and_polls_correctly() {
+    let mut r = rpc();
+    let gleader = Pid::new(atom("io@host"), 1, 0, 1).expect("valid pid");
+    let (id, msg) = r.call_with_gleader(gleader, atom("erlang"), atom("now"), Term::Nil);
+    assert_eq!(r.poll(id), Status::Pending);
+
+    let alias = extract_alias(&msg).clone();
+    let pid = r.self_pid().clone();
+    let reply = Term::Atom(atom("ok"));
+    r.on_event(&reply_event(&pid, &alias, reply.clone()));
+    match r.poll(id) {
+        Status::Ready(t) => assert_eq!(t, reply),
+        other => panic!("expected Ready, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Rpc::on_disconnect -- flush pending state
+// ---------------------------------------------------------------------------
+
+#[test]
+fn on_disconnect_returns_all_pending_ids_and_empties_state() {
+    let mut r = rpc();
+    let (id_a, _) = r.call(atom("erlang"), atom("node"), Term::Nil);
+    let (id_b, _) = r.call(atom("erlang"), atom("nodes"), Term::Nil);
+    // cast registers no pending state; included to confirm it does not interfere.
+    let _ = r.cast(atom("erlang"), atom("garbage_collect"), Term::Nil);
+
+    let drained = r.on_disconnect();
+    // Two calls registered; cast registered nothing.
+    assert_eq!(drained.len(), 2, "on_disconnect drains both pending calls");
+    assert!(drained.contains(&id_a));
+    assert!(drained.contains(&id_b));
+
+    // After disconnect, polling any id returns Unknown.
+    assert_eq!(r.poll(id_a), Status::Unknown);
+    assert_eq!(r.poll(id_b), Status::Unknown);
+}
+
+#[test]
+fn on_disconnect_drains_both_awaiting_and_ready_entries() {
+    let mut r = rpc();
+    let (id_awaiting, _) = r.call(atom("erlang"), atom("node"), Term::Nil);
+    let (id_ready, msg_ready) = r.call(atom("erlang"), atom("nodes"), Term::Nil);
+
+    // Deliver a reply for id_ready to transition it to Ready before disconnect.
+    let alias = extract_alias(&msg_ready).clone();
+    let pid = r.self_pid().clone();
+    r.on_event(&reply_event(&pid, &alias, Term::Nil));
+    // Confirm id_ready is Ready (do not poll it to clear it).
+    assert!(matches!(r.poll(id_ready), Status::Ready(_)));
+    // poll consumed it, re-register via a fresh call to have both states.
+    let (id_ready2, msg_ready2) = r.call(atom("erlang"), atom("nodes"), Term::Nil);
+    let alias2 = extract_alias(&msg_ready2).clone();
+    r.on_event(&reply_event(&pid, &alias2, Term::Nil));
+    // Now: id_awaiting is Awaiting, id_ready2 is Ready (not yet polled).
+
+    let drained = r.on_disconnect();
+    assert_eq!(drained.len(), 2, "both awaiting and ready entries drained");
+    assert!(drained.contains(&id_awaiting));
+    assert!(drained.contains(&id_ready2));
+
+    assert_eq!(r.poll(id_awaiting), Status::Unknown);
+    assert_eq!(r.poll(id_ready2), Status::Unknown);
+}
+
+#[test]
+fn on_disconnect_on_empty_state_returns_empty_vec() {
+    let mut r = rpc();
+    let ids = r.on_disconnect();
+    assert!(ids.is_empty(), "disconnect on empty state yields empty vec");
+}
+
+#[test]
+fn on_disconnect_returns_ids_in_ascending_order() {
+    let mut r = rpc();
+    let (id_first, _) = r.call(atom("erlang"), atom("node"), Term::Nil);
+    let (id_second, _) = r.call(atom("erlang"), atom("nodes"), Term::Nil);
+    let (id_third, _) = r.call(atom("erlang"), atom("timestamp"), Term::Nil);
+    let drained = r.on_disconnect();
+    assert_eq!(drained, vec![id_first, id_second, id_third]);
 }
