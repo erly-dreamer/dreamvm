@@ -103,8 +103,17 @@ pub enum DFlag {
     /// `dist.h`: `DFLAG_V4_NC = 0x4_0000_0000` (bit 34)
     V4Nc,
 
-    /// Peer supports process aliases (`ALIAS_SEND`). Deprecated in
-    /// OTP 28 in favour of `ALTACT_SIG_SEND`; out of scope for v0.1.
+    /// Peer supports process aliases (`ALIAS_SEND`, op 33).
+    ///
+    /// Required by v0.1: OTP 28's `gen:reply` for an alias-tagged
+    /// `From` lands on the wire as `ALIAS_SEND` (`gen.erl:549-550`),
+    /// so any `gen_server:call` reply (`rpc:call`, `gen_statem:call`,
+    /// ...) from a real BEAM peer arrives via this op. Set in
+    /// [`DFlags::default`].
+    ///
+    /// The replacement `DFLAG_ALTACT_SIG` (op 37) is OTP-28+ only and
+    /// not yet how OTP itself replies; the deprecation note in
+    /// `dist.h` is forward-looking.
     ///
     /// `dist.h`: `DFLAG_ALIAS = 0x8_0000_0000` (bit 35)
     Alias,
@@ -209,9 +218,12 @@ impl Default for DFlags {
     /// - Included: `PUBLISHED`, `NEW_FUN_TAGS`, `BIG_CREATION`,
     ///   `HANDSHAKE_23`, `UNLINK_ID`, `MANDATORY_25_DIGEST`,
     ///   `EXIT_PAYLOAD`, `SEND_SENDER`, `V4_NC`.
+    /// - Included additionally: `ALIAS` (required for receiving
+    ///   `gen_server` replies from real OTP peers; see
+    ///   [`DFlag::Alias`]).
     /// - Excluded: `DIST_HDR_ATOM_CACHE` (atom cache out of scope v0.1),
     ///   `FRAGMENTS` (fragmentation out of scope v0.1),
-    ///   `HIDDEN_ATOM_CACHE`, `SPAWN`, `ALIAS`, `NAME_ME`.
+    ///   `HIDDEN_ATOM_CACHE`, `SPAWN`, `NAME_ME`.
     fn default() -> Self {
         let bits = DFlag::Published.bits()
             | DFlag::NewFunTags.bits()
@@ -221,7 +233,8 @@ impl Default for DFlags {
             | DFlag::Mandatory25Digest.bits()
             | DFlag::ExitPayload.bits()
             | DFlag::SendSender.bits()
-            | DFlag::V4Nc.bits();
+            | DFlag::V4Nc.bits()
+            | DFlag::Alias.bits();
         Self(bits)
     }
 }

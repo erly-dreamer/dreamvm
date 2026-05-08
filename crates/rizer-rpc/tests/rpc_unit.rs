@@ -272,7 +272,81 @@ fn cast_does_not_register_pending_state() {
 }
 
 // ---------------------------------------------------------------------------
-// Rpc::on_event -- match path
+// Rpc::on_event -- AliasSend match path (real OTP shape)
+// ---------------------------------------------------------------------------
+
+/// Build the inbound reply event the wire would deliver via `DOP_ALIAS_SEND`
+/// (the canonical OTP gen_server-reply path; see `gen.erl:549-550`).
+///
+/// Wire shape: `{33, FromPid, AliasRef}` + payload `{[alias|AliasRef], Reply}`.
+fn alias_send_reply_event(from: &Pid, alias: &Ref, reply: Term) -> DistEvent {
+    let alias_tag = Term::List {
+        elements: vec![Term::Atom(atom("alias"))],
+        tail: Box::new(Term::Reference(alias.clone())),
+    };
+    DistEvent::Message(DistMessage::AliasSend {
+        from: from.clone(),
+        alias: alias.clone(),
+        message: Term::Tuple(vec![alias_tag, reply]),
+    })
+}
+
+#[test]
+fn on_event_matches_alias_send_reply() {
+    let mut r = rpc();
+    let (id, msg) = r.call(atom("erlang"), atom("node"), Term::Nil);
+    let alias = extract_alias(&msg).clone();
+    // The remote rex's pid -- arbitrary; on_event ignores AliasSend.from.
+    let rex_pid = Pid::new(atom("target@host"), 100, 0, 1).unwrap();
+    let event = alias_send_reply_event(&rex_pid, &alias, Term::Atom(atom("rizer@host")));
+    assert_eq!(r.on_event(&event), Some(id));
+}
+
+#[test]
+fn on_event_alias_send_transitions_to_ready_with_reply() {
+    let mut r = rpc();
+    let (id, msg) = r.call(atom("erlang"), atom("node"), Term::Nil);
+    let alias = extract_alias(&msg).clone();
+    let rex_pid = Pid::new(atom("target@host"), 100, 0, 1).unwrap();
+    let reply = Term::Atom(atom("rizer@host"));
+    r.on_event(&alias_send_reply_event(&rex_pid, &alias, reply.clone()));
+    match r.poll(id) {
+        Status::Ready(t) => assert_eq!(t, reply),
+        other => panic!("expected Ready, got {other:?}"),
+    }
+}
+
+#[test]
+fn on_event_alias_send_ignores_unknown_alias() {
+    let mut r = rpc();
+    let (_id, _msg) = r.call(atom("erlang"), atom("node"), Term::Nil);
+    let rex_pid = Pid::new(atom("target@host"), 100, 0, 1).unwrap();
+    let stranger = Ref::new(atom("rizer@host"), 7, &[999, 0, 1]).unwrap();
+    let event = alias_send_reply_event(&rex_pid, &stranger, Term::Nil);
+    assert_eq!(r.on_event(&event), None);
+}
+
+#[test]
+fn on_event_alias_send_ignores_message_with_wrong_alias_atom() {
+    let mut r = rpc();
+    let (_id, msg) = r.call(atom("erlang"), atom("node"), Term::Nil);
+    let alias = extract_alias(&msg).clone();
+    let rex_pid = Pid::new(atom("target@host"), 100, 0, 1).unwrap();
+    // Improper list `[bogus | Mref]` instead of `[alias | Mref]`.
+    let bad_tag = Term::List {
+        elements: vec![Term::Atom(atom("bogus"))],
+        tail: Box::new(Term::Reference(alias)),
+    };
+    let event = DistEvent::Message(DistMessage::AliasSend {
+        from: rex_pid,
+        alias: extract_alias(&msg).clone(),
+        message: Term::Tuple(vec![bad_tag, Term::Nil]),
+    });
+    assert_eq!(r.on_event(&event), None);
+}
+
+// ---------------------------------------------------------------------------
+// Rpc::on_event -- legacy Send match path
 // ---------------------------------------------------------------------------
 
 #[test]

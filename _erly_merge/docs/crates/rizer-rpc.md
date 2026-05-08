@@ -115,12 +115,19 @@ surfaces matched replies via `poll`, and one lifecycle verb
   Returns no `PendingId`; the state machine has nothing to
   match.
 - `pub fn Rpc::on_event(&mut self, event: &DistEvent) -> Option<PendingId>`
-  -- inspects an inbound event from `Connection::feed_bytes`;
-  if the event is a `DistEvent::Message(DistMessage::Send {
-  to: SelfPid, message: Term })` whose first element is an
-  improper list `[alias | Mref]` matching one of our pending
-  aliases, transitions that pending to `Ready(Reply)` and
-  returns its id. Other event shapes are ignored (returns
+  -- inspects an inbound event from `Connection::feed_bytes`
+  and matches against pending calls. Two reply shapes are
+  recognised:
+  1. `DistMessage::AliasSend { alias, message: {[alias|Mref],
+     Reply}, .. }` -- the canonical OTP path. `gen:reply/2` for
+     an alias-tagged `From` does `Alias ! {Tag, Reply}` (`gen.
+     erl:549-550`); on the wire that is `DOP_ALIAS_SEND` (op 33),
+     gated on `DFLAG_ALIAS`.
+  2. `DistMessage::Send { to: SelfPid, message: {[alias|Mref],
+     Reply} }` -- the legacy path used by older OTP releases or
+     tooling that lacks `DFLAG_ALIAS`. Kept for compatibility.
+  In either case the pending transitions to `Ready(Reply)` and
+  the id returns. Other event shapes are ignored (returns
   `None`); they belong to the consumer.
 - `pub fn Rpc::poll(&mut self, id: PendingId) -> Status`
   -- returns the current status of a pending. `Pending` if the
@@ -151,9 +158,11 @@ surfaces matched replies via `poll`, and one lifecycle verb
   `Reference` per pending call).
 - `DistMessage` from `rizer-erldist`. The state machine's
   outputs are `DistMessage::RegSend` values; its inputs are
-  `DistEvent::Message(DistMessage::Send { .. })` values.
-  No raw bytes cross the surface; the underlying `Connection`
-  is what touches the wire.
+  `DistEvent::Message(DistMessage::AliasSend { .. })` (the
+  canonical OTP-28 reply path) or
+  `DistEvent::Message(DistMessage::Send { .. })` (the legacy
+  reply path). No raw bytes cross the surface; the underlying
+  `Connection` is what touches the wire.
 
 ### Pending-state shape
 

@@ -221,34 +221,59 @@ impl Rpc {
 
     /// Inspect an inbound distribution event.
     ///
-    /// If the event is a `DistEvent::Message(DistMessage::Send { to:
-    /// self_pid, message: {[alias | Mref], Reply} })` whose alias
-    /// reference matches one of our pending calls, transitions that
-    /// pending to `Ready(Reply)` and returns its [`PendingId`].
+    /// Matches the two reply shapes a real BEAM peer can use:
     ///
-    /// All other event shapes are ignored and `None` is returned; they
-    /// belong to the consumer.
+    /// - `DistMessage::AliasSend { alias, message: {[alias|Mref], Reply}, .. }`:
+    ///   the canonical OTP path. `gen:reply/2` for an alias-tagged
+    ///   `From` does `Alias ! {Tag, Reply}` (`gen.erl:549-550`);
+    ///   on the wire this is `DOP_ALIAS_SEND` (op 33), gated on
+    ///   `DFLAG_ALIAS`. The `alias` field of `AliasSend` is the
+    ///   alias-ref directly; the message body wraps the same ref in
+    ///   the `[alias|Ref]` envelope (per OTP's send-side `Tag`).
+    /// - `DistMessage::Send { to: self_pid, message: {[alias|Mref], Reply} }`:
+    ///   the legacy path used by older OTP releases that lack
+    ///   `DFLAG_ALIAS`, or by tooling that emits the old shape.
+    ///   Kept for compatibility; v0.1's outgoing flag set advertises
+    ///   `DFLAG_ALIAS` so a modern peer prefers `AliasSend`.
+    ///
+    /// On a match the pending entry transitions to `Ready(Reply)` and
+    /// the [`PendingId`] is returned. All other event shapes are
+    /// ignored and `None` is returned; they belong to the consumer.
     pub fn on_event(&mut self, event: &DistEvent) -> Option<PendingId> {
-        let DistEvent::Message(DistMessage::Send { to, message }) = event else {
+        let DistEvent::Message(msg) = event else {
             return None;
         };
-        if to != &self.self_pid {
-            return None;
-        }
-        let Term::Tuple(elements) = message else {
-            return None;
+        let (alias_ref_owned, reply): (Ref, Term) = match msg {
+            DistMessage::AliasSend { alias, message, .. } => {
+                // Validate the message body is `{[alias|Ref], Reply}`.
+                let Term::Tuple(elements) = message else {
+                    return None;
+                };
+                if elements.len() != 2 {
+                    return None;
+                }
+                let _ = match_alias_tag(&elements[0], &self.alias_atom)?;
+                (alias.clone(), elements[1].clone())
+            }
+            DistMessage::Send { to, message } => {
+                if to != &self.self_pid {
+                    return None;
+                }
+                let Term::Tuple(elements) = message else {
+                    return None;
+                };
+                if elements.len() != 2 {
+                    return None;
+                }
+                let alias_ref = match_alias_tag(&elements[0], &self.alias_atom)?;
+                (alias_ref.clone(), elements[1].clone())
+            }
+            _ => return None,
         };
-        if elements.len() != 2 {
-            return None;
-        }
-        let alias_ref = match_alias_tag(&elements[0], &self.alias_atom)?;
-        let pending_id = self.alias_index.remove(alias_ref)?;
-        self.pending.insert(
-            pending_id,
-            PendingEntry::Ready {
-                reply: elements[1].clone(),
-            },
-        );
+
+        let pending_id = self.alias_index.remove(&alias_ref_owned)?;
+        self.pending
+            .insert(pending_id, PendingEntry::Ready { reply });
         Some(pending_id)
     }
 

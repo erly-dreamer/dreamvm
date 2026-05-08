@@ -235,4 +235,28 @@ pub enum DistMessage {
         /// The process receiving the acknowledgement.
         to: Pid,
     },
+
+    /// Send a message to a process alias (a `Reference` returned by
+    /// `erlang:alias/0` on the peer node). Op 33.
+    ///
+    /// Selected by the runtime when `Alias ! Msg` is evaluated and the
+    /// alias's owner is on a remote node. Gated on `DFLAG_ALIAS`.
+    ///
+    /// Wire shape: `{33, FromPid, AliasRef}` + payload. Per
+    /// `erts/emulator/beam/dist.c:1675-1681` (emit) and
+    /// `dist.c:2555-2576` (receive).
+    ///
+    /// OTP 28's `gen:reply` for an alias-tagged `From` lands here:
+    /// `gen.erl:549-550` does `Alias ! {Tag, Reply}` where
+    /// `Tag = [alias|Alias]`, so the `message` field arrives as a
+    /// 2-tuple `{[alias|AliasRef], Reply}`.
+    AliasSend {
+        /// The sending process.
+        from: Pid,
+        /// The alias-typed reference identifying the target's alias.
+        alias: Ref,
+        /// The message payload (arbitrary ETF term). For OTP-style
+        /// alias replies, a 2-tuple `{[alias|AliasRef], Reply}`.
+        message: Term,
+    },
 }

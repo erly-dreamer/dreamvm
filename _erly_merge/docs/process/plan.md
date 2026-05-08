@@ -21,40 +21,34 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**rizer-erldist + rizer-rpc: implement `ALIAS_SEND` (op 33).**
+**Phase 5 entry: `rizer-cluster` scope doc.**
 
-Real-OTP realotp test (phase 4 item 21) discovered OTP 28.3
-sends `rpc:call` replies via `gen:reply` (`gen.erl:549-550`)
-which on the wire is `DOP_ALIAS_SEND` (op 33), gated on
-`DFLAG_ALIAS`. We currently mark `ALIAS_SEND` OOD ("deprecated,
-replaced by `ALTACT_SIG_SEND`") -- but the deprecation is
-forward-looking; OTP 28.3 still uses it. So `rpc:call` against
-a real BEAM cluster cannot receive replies in v0.1: a
-production-fit gap.
+Phase 4 closed: all four blocking-adapter items shipped, the
+cross-adapter realotp test runs the full stack
+(`rizer-epmd-blocking` + `rizer-erldist-blocking` +
+`rizer-rpc`) end-to-end with a real `rpc:call(erlang, node,
+[])` reply round trip against the `mise.toml`-pinned OTP 28.3.
+
+Phase 5's `rizer-cluster` is the BEAM-cluster introspection
+toolkit: a single crate with submodules per concern (process,
+app, ets, system, trace) per the roadmap. Layer 5 (consumes
+`rizer-rpc`). Authored as the foundation `rizer-explorer`
+will exercise.
 
 Definition of done:
-- `rizer-erldist`: add `DFlag::Alias` to `DFlags::default()`;
-  decode `DOP_ALIAS_SEND` (`{33, FromPid, AliasRef}` control
-  tuple + PASS_THROUGH-prefixed message ETF); add
-  `DistMessage::AliasSend { from, alias, message }`; move out
-  of OOD into Scope in the scope doc; unit test pinning wire
-  shape.
-- `rizer-rpc::on_event`: match `AliasSend { alias, message }`
-  against the pending-alias index (the alias on the wire is
-  the alias-ref directly; no `[alias|Mref]` envelope). Unit
-  test exercising the alias-reply path.
-- `rizer-erldist-blocking/tests/realotp.rs`: tighten to assert
-  the `rpc:call(erlang, node, [])` reply round-trip.
-- Scope docs (`rizer-erldist.md`, `rizer-rpc.md`) updated with
-  the new variant and the `*_TT` trace-token inheritance note.
-- All five gates green.
+- `docs/crates/rizer-cluster.md` lands per ADR 0005.
+- Surface decisions documented: which `process_info/1` keys
+  surface, ETS table-info shape, system-stats shape, trace
+  subscription shape.
+- Out of scope (out-of-domain + deferred-with-engineering-
+  reason) per stewardship framework.
+- Roadmap entry in `docs/design/02-roadmap.md` updated.
 
 ## Up next
 
-- Phase 4 item 21 (re-finalisation): close phase 4 once the
-  realotp test asserts the round trip.
-- Phase 5 items: `rizer-cluster` scope doc + skeleton + body;
-  `rizer-explorer` scope doc + skeleton + body.
+- Phase 5, item 2: `rizer-cluster` skeleton + body.
+- Phase 5, item 3: `rizer-explorer` scope doc.
+- Phase 5, item 4: `rizer-explorer` skeleton + body.
 
 ## Eventually
 

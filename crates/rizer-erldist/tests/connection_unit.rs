@@ -1547,6 +1547,102 @@ fn connection_not_failed_initially() {
 }
 
 // ---------------------------------------------------------------------------
+// Tests: ALIAS_SEND (op 33)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn alias_send_decode() {
+    // OTP wire shape: {33, FromPid, AliasRef} + payload.
+    // Reference: erts/emulator/beam/dist.c:1675-1681 (emit) and
+    // dist.c:2555-2576 (receive).
+    let from = make_pid("rex@host", 100, 0, 1);
+    let alias = make_ref("rex@host", 1, 99);
+    // Mirror the OTP gen:reply shape: message body is {[alias|AliasRef], Reply}.
+    let alias_tag = Term::List {
+        elements: vec![Term::Atom(make_atom("alias"))],
+        tail: Box::new(Term::Reference(alias.clone())),
+    };
+    let reply = Term::Atom(make_atom("ok"));
+    let message = Term::Tuple(vec![alias_tag, reply.clone()]);
+
+    let control = Term::Tuple(vec![
+        Term::SmallInteger(33),
+        Term::Pid(from.clone()),
+        Term::Reference(alias.clone()),
+    ]);
+    let frame = make_frame(&control, Some(&message));
+
+    let mut conn = make_connection_via_handshake();
+    let events = conn.feed_bytes(&frame);
+    assert_eq!(events.len(), 1, "expected one event, got {events:?}");
+    match &events[0] {
+        DistEvent::Message(DistMessage::AliasSend {
+            from: got_from,
+            alias: got_alias,
+            message: got_message,
+        }) => {
+            assert_eq!(got_from, &from);
+            assert_eq!(got_alias, &alias);
+            assert_eq!(got_message, &message);
+        }
+        other => panic!("expected AliasSend, got {other:?}"),
+    }
+}
+
+#[test]
+fn alias_send_encode_round_trip() {
+    let from = make_pid("rex@host", 100, 0, 1);
+    let alias = make_ref("rex@host", 1, 99);
+    let message = Term::Tuple(vec![Term::Atom(make_atom("ok")), Term::SmallInteger(7)]);
+
+    let msg = DistMessage::AliasSend {
+        from: from.clone(),
+        alias: alias.clone(),
+        message: message.clone(),
+    };
+
+    let mut conn = make_connection_via_handshake();
+    let frame_bytes = conn.send(msg).expect("encode");
+
+    let mut conn2 = make_connection_via_handshake();
+    let events = conn2.feed_bytes(&frame_bytes);
+    assert_eq!(events.len(), 1);
+    match &events[0] {
+        DistEvent::Message(DistMessage::AliasSend {
+            from: got_from,
+            alias: got_alias,
+            message: got_message,
+        }) => {
+            assert_eq!(got_from, &from);
+            assert_eq!(got_alias, &alias);
+            assert_eq!(got_message, &message);
+        }
+        other => panic!("expected AliasSend, got {other:?}"),
+    }
+}
+
+#[test]
+fn alias_send_rejects_non_ref_target() {
+    // {33, FromPid, NotARef} -- arity is fine but element 2 must be a Reference.
+    let from = make_pid("rex@host", 100, 0, 1);
+    let control = Term::Tuple(vec![
+        Term::SmallInteger(33),
+        Term::Pid(from),
+        Term::Atom(make_atom("not_a_ref")),
+    ]);
+    let frame = make_frame(&control, Some(&Term::Atom(make_atom("payload"))));
+
+    let mut conn = make_connection_via_handshake();
+    let events = conn.feed_bytes(&frame);
+    assert_eq!(events.len(), 1);
+    assert!(
+        matches!(events[0], DistEvent::BadFrame { .. }),
+        "expected BadFrame, got {:?}",
+        events[0]
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Tests: all UNSUPPORTED_OPS entries emit UnsupportedOp and leave channel open
 // ---------------------------------------------------------------------------
 

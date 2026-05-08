@@ -279,6 +279,17 @@ v0.1 supports the following control-message variants
   in the same direction", v0.1 emits `SendSender`
   exclusively when the flag is negotiated and accepts both
   shapes on decode.
+- **OTP-24 alias send** (`DFLAG_ALIAS`): `AliasSend { from:
+  Pid, alias: Reference, message: Term }` (op 33). The
+  canonical OTP `gen_server`-reply path for alias-tagged
+  `From` values: `gen.erl:549-550` does `Alias ! {Tag,
+  Reply}` where `Tag = [alias|Alias]`, so any `gen_call`
+  reply (including `rpc:call`) from a real BEAM peer
+  arrives via this op. Wire shape: `{33, FromPid,
+  AliasRef}` + ETF payload, per
+  `erts/emulator/beam/dist.c:1675-1681` (emit) and
+  `dist.c:2555-2576` (receive). v0.1 sets `DFLAG_ALIAS` in
+  `DFlags::default()` so OTP-side replies route here.
 
 The following control-message variants are deliberately
 **out of scope** for v0.1 (see Out of scope):
@@ -286,12 +297,11 @@ The following control-message variants are deliberately
 - `Unlink` (op 4, obsolete since OTP 26),
 - `NodeLink` (op 5, ancient),
 - `*_TT` trace-token variants (ops 12, 13, 16, 18,
-  `SEND_SENDER_TT` 23, etc.),
+  `SEND_SENDER_TT` 23, `ALIAS_SEND_TT` 34, etc.),
 - `SpawnRequest` / `SpawnReply` family (ops 29-32,
   `DFLAG_SPAWN`),
-- `AliasSend` family (ops 33-34, deprecated; replaced by
-  `AltactSigSend`),
-- `AltactSigSend` (op 37, OTP 28+).
+- `AltactSigSend` (op 37, OTP 28+; the eventual successor to
+  `AliasSend` once OTP itself migrates).
 
 The reject list is precise: an unsupported op decodes to
 `DistEvent::UnsupportedOp { op: u8 }` rather than failing the
@@ -390,11 +400,11 @@ crate does.
   variant of this one. The blocking adapter
   (`rizer-erldist-blocking`) is the layer that pulls in
   `rustls` if a consumer needs it.
-- **`ALIAS_SEND` family** (ops 33-34, `DFLAG_ALIAS`).
-  Deprecated in OTP 28 and superseded by `ALTACT_SIG_SEND`;
-  implementing a deprecated opcode family with a known
-  successor would be scope noise. `UnsupportedOp` surfaces
-  any peer that sends one.
+- **`ALIAS_SEND_TT`** (op 34, trace-token form). The
+  non-trace `ALIAS_SEND` (op 33) is in scope -- see the
+  control-message section above. The trace-token form is
+  deferred alongside the other `*_TT` variants pending the
+  `TraceToken` shape design and probe-side capture work.
 - **Native records (`DFLAG_NATIVE_RECORDS`, OTP 29+).**
   A forward-compat flag for unstable OTP-internal behaviour;
   not part of the supported wire surface. We do not set it
@@ -475,11 +485,7 @@ the work that makes it honest to ship without it now.
   token term whose typed surface needs a `TraceToken` shape
   designed against real probe output; that capture work from a
   sequentially-traced OTP run is concrete and not yet done.
-  Tracing-tool builders would expect these. Note that `*_TT`
-  variants whose non-TT counterpart is itself out of domain
-  (`ALIAS_SEND_TT` follows `ALIAS_SEND`) inherit the same
-  out-of-domain status -- listed here for completeness so the
-  decoder's `UnsupportedOp` event does not surprise a reader.
+  Tracing-tool builders would expect these.
 - **`SPAWN_REQUEST` / `SPAWN_REPLY` family** (ops 29-32,
   `DFLAG_SPAWN`). The decoder surfaces these as
   `DistEvent::UnsupportedOp`; the encoder provides no

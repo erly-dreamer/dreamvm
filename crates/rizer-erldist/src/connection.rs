@@ -49,8 +49,8 @@ pub const UNSUPPORTED_OPS: &[u8] = &[
     30, // DOP_SPAWN_REQUEST_TT
     31, // DOP_SPAWN_REPLY
     32, // DOP_SPAWN_REPLY_TT
-    33, // DOP_ALIAS_SEND
-    34, // DOP_ALIAS_SEND_TT
+    // 33 (DOP_ALIAS_SEND) is supported -- see DistMessage::AliasSend.
+    34, // DOP_ALIAS_SEND_TT (trace-token form; deferred alongside other *_TT)
     37, // DOP_ALTACT_SIG_SEND
 ];
 
@@ -697,6 +697,21 @@ fn dispatch_op(
             }))
         }
 
+        // Op 33: ALIAS_SEND -- {33, FromPid, AliasRef} + payload
+        // Reference: erts/emulator/beam/dist.c:1675-1681 (emit) and
+        // dist.c:2555-2576 (receive).
+        33 => {
+            check_arity(op, elements, 3)?;
+            let from = extract_pid(&elements[1])?;
+            let alias = extract_ref(&elements[2])?;
+            let message = decode_payload(remainder)?;
+            Ok(DistEvent::Message(DistMessage::AliasSend {
+                from,
+                alias,
+                message,
+            }))
+        }
+
         // Totally unknown op (not in OTP's enum dop).
         other => Err(DistError::BadOp { op: other }),
     }
@@ -865,6 +880,20 @@ fn encode_dist_message(msg: DistMessage) -> (Term, Option<Term>) {
                 Term::Pid(to),
             ]);
             (tuple, None)
+        }
+
+        // Op 33: ALIAS_SEND -- {33, FromPid, AliasRef} + payload
+        DistMessage::AliasSend {
+            from,
+            alias,
+            message,
+        } => {
+            let tuple = Term::Tuple(vec![
+                Term::SmallInteger(33),
+                Term::Pid(from),
+                Term::Reference(alias),
+            ]);
+            (tuple, Some(message))
         }
     }
 }
