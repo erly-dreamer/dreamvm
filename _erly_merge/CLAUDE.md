@@ -11,8 +11,9 @@ the tools the primary audience builds.
 
 The intent is a toolbox: small, focused crates that compose
 cleanly, each ready to be reached for in production-like
-scenarios. The full identity statement, audience definition, and
-"see elsewhere for" pointers live in `docs/stewardship/README.md`.
+scenarios. Identity types flow without conversion noise;
+foundations do not impose runtime or framework choices on
+consumers; layered architecture is enforced.
 
 ## To make progress on rizer right now
 
@@ -35,97 +36,217 @@ Crates target distinct concerns:
 
 Sister project: `diarizer` (`~/projects/diarizer`) is an existing
 static analyzer for the BEAM languages. Many of the disciplines
-this repo carries forward were forged there. The two repos are not
-coupled; code may be borrowed in either direction, with the
-understanding that they will diverge.
-
-## Definition of "done" for any rizer crate
-
-A crate is ready for use when:
-
-- The public surface has no obvious footguns. A reasonable user
-  cannot stumble into incorrect behaviour or broken invariants by
-  using the API as advertised.
-- Functionality a reasonable user would expect is either present,
-  or explicitly out of scope (with reasoning) in the crate's scope
-  doc.
-- A user can hook the crate up to a production-like scenario with
-  reasonable confidence: low risk of crashing, sending malformed
-  data on the wire, or surprising performance regressions.
-- Performance is bounded by a declared budget against a declared
-  workload, with benchmarks. "Don't be embarrassing" is a valid
-  budget for cold-path crates.
-- The scope doc (`docs/crates/<name>.md`) is up to date.
-
-This is a mindset, not a tooling gate. The only thing
-`cargo xtask check-layers` enforces is dependency direction.
+this repo carries forward were forged there. The two repos are
+not coupled; code may be borrowed in either direction, with the
+understanding that they will diverge. Diarizer is not an
+authority rizer matches; rizer's design stands on its own.
 
 ## Stewardship
 
-Goals, non-goals, and trust model live in `docs/stewardship/`.
-Summary:
+Direction, trust model, goals, and explicit non-goals are
+captured in `docs/stewardship/`. That directory is the authority
+on what work the project takes on and what it declines. The
+summary below is enough for routine work; pull the relevant doc
+when an axis is in play. Use `docs/stewardship/triage.md` as the
+routing tool when the answer is not self-evident. Specific
+"someone might ask about this exact thing" callouts live in
+`docs/by-design.md`.
 
-- Composable toolbox feel: small crates, clean boundaries,
-  identity types flow without conversion noise.
-- Production-safe per declared scope.
-- Performant per declared budget, measured.
-- Sans-io foundations: protocol crates expose state machines,
-  not I/O drivers. Runtime choice (sync, threaded, async) lives
-  at the application layer.
-- Identity types defined once: atoms, modules, terms, file ids
-  all live in `rizer-symbols`.
-- Pre-1.0: no backcompat, right design wins, dead variants get
-  deleted.
+Pre-1.0: no backcompat, right design wins, dead variants get
+deleted. Post-1.0: stability obligations begin (Hyrum's Law); ADR
+0007 specifies the contract and trigger. Erlang is the canonical
+reference when the type lattice or atom semantics are contested
+across languages; Erlang / Elixir / Gleam asymmetries are
+deliberate, not accidents to remove. Minimum supported BEAM-side
+toolchain is pinned in `mise.toml`.
 
-Decline-shape asks:
+### Disciplines (non-negotiable)
 
-- "Add tokio to a foundation crate" -- decline; sans-io. ADR 0002.
-- "Add salsa to a foundation crate" -- decline; opt-in via adapter
-  crate. ADR 0003.
-- "Define another atom type" -- decline; update `rizer-symbols`.
-  ADR 0004.
-- "Ship without a scope doc" -- decline. ADR 0005.
-- "Drop the `rizer-` prefix on a crate" -- decline. ADR 0006.
+Layered architecture enforced by `cargo xtask check-layers`
+(same-layer DAGs allowed per ADR 0009; upward deps rejected);
+sans-io for foundation and protocol crates (ADR 0002, no tokio /
+async-std at those tiers); salsa is opt-in via `<base>-salsa`
+adapter crates (ADR 0003); identity types live once in
+`rizer-symbols` (ADR 0004); per-crate scope doc required before
+dependents (ADR 0005); all crates use the `rizer-` prefix (ADR
+0006); real fixtures (committed BEAM bytes / ETF captures / dist
+recordings); differential testing against OTP for format and
+protocol crates (ADR 0008, not optional); no fabrication --
+verify against OTP source, RFCs, or actual code.
 
-## Disciplines
+### Goals
 
-- **Layered architecture, enforced.** `cargo xtask check-layers`
-  rejects upward deps; same-layer DAGs are allowed (cargo
-  prevents cycles) per ADR 0009 amending ADR 0001. The layer
-  map in `crates/xtask/src/main.rs` is authoritative; the
-  architecture doc matches.
-- **Sans-io for protocol crates.** Distribution, RPC, and trace
-  protocols are state machines that take "got bytes" and produce
-  "send bytes". Sync and async runners are thin shells.
-- **Salsa is opt-in.** Foundation crates are pure data + parsers.
-  Salsa wiring lives in `<base>-salsa` adapter crates.
-- **Identity types live in one place.** `rizer-symbols` owns
-  atoms, module refs, term ids. If yours doesn't fit, update
-  `rizer-symbols` rather than forking.
-- **Per-crate scope doc.** `docs/crates/<name>.md` declares what
-  the crate covers, what it doesn't, what "done v0.1" looks
-  like, and the performance budget. Required before dependents.
-- **Real fixtures.** Tests use real BEAM bytes / real ETF
-  captures / real distribution recordings. Synthetic data is
-  for unit-level invariants.
-- **Differential testing.** Format and protocol crates validate
-  against canonical OTP implementations: encode in Rust, decode
-  with `binary_to_term/1`; read a BEAM with our parser and
-  `beam_lib`, verify match.
-- **No fabrication.** If a fact is uncertain, say so. Verify
-  against OTP source, RFCs, or the actual code rather than
-  guessing.
+Composable toolbox feel (small focused crates, identity types
+flow without conversion noise); toolbox-grade completeness per
+declared scope (each crate covers what a third-party tool builder
+in its domain would expect, not just what the next rizer crate on
+the roadmap needs); production-safety per declared scope; per-
+crate performance budget, measured (cold-path "don't be
+embarrassing" is acceptable when named); correctness via real
+fixtures + round-trip properties + differential against OTP;
+sans-io foundations; identity types defined once; layered
+architecture enforced; ecosystem citizenship (file OTP issues
+upstream, cite source as authority, no silent OTP-version drift).
 
-## Naming
+### Non-goals (declined, not deprioritized)
 
-All crates use the `rizer-` prefix. See ADR 0006 for the rationale.
-Module paths inside a crate do not repeat the prefix.
+Backcompat before 1.0; API stability hardening pre-1.0 (single
+1.0 sweep); crates.io publication before a real second consumer;
+universal OTP API surface coverage; async runtime adoption in
+foundation or protocol crates; DoS-proofness or adversarial-input
+hardening; coverage targets as a metric; refactoring without a
+forcing function; defending against speculative deployment shapes
+(multi-tenant analysis services, browser-grade isolation, CI-
+sandboxed adversarial BEAMs); shelling out to Erlang for
+analysis; consuming Dialyzer PLTs as input; matching Dialyzer
+behaviour byte-for-byte; **shapeless new crates** (unclear
+responsibility, overlap with existing crate, no articulable
+consumer profile -- distinct from focused-but-not-yet-consumed
+new crates, which are welcome).
+
+### Scope and completeness
+
+The load-bearing rizer-specific axis. **Every release we cut
+is complete and fit for production use within its declared
+domain** -- not "v0.1 partial, more in v0.2." Version numbers
+are bookkeeping, not stages. Each crate's *Out of scope*
+section classifies entries as **out-of-domain** (permanent,
+principled) or **deferred** (engineering-bounded with concrete
+reasons). "No internal rizer crate consumes this yet" is
+**not** a sufficient reason to leave an in-domain feature out
+of a release; that polls the wrong audience. "We will get to
+it later" is also **not** sufficient; without an engineering
+blocker, do the work before the crate ships ready. The bar is
+the **tool-builder test**: would a reasonable third-party tool
+builder writing a tool in this crate's domain expect this? If
+yes, in scope unless there is a real engineering blocker. The
+toolbox grows by adding focused crates with clear shape and
+purpose, not by waiting for named external consumers (tool
+builders rarely push us; they write their own thing if a crate
+they need does not exist). The `-sync` and `-salsa` adapter
+crates are the canonical example of "split out so each stays
+focused" rather than "wait for a consumer to ask." See
+`docs/stewardship/scope-and-completeness.md`.
+
+### Trust model
+
+Per-crate-tier. Format crates trust user-supplied bytes from the
+user's own toolchain -- caps fail clean on corrupt input but are
+not tuned to defeat attackers. Protocol crates trust
+authenticated peers (cookie-based) for protocol claims about
+identity and framing -- decode errors surface as typed errors,
+not panics. Adapter crates inherit their underlying protocol's
+trust model. Analysis crates trust their inputs (validated at
+the format-crate boundary). Application crates make their own
+trust decisions per deployment shape. Same-access caveat: user
+attacking themselves is out of scope. See
+`docs/stewardship/trust-model.md`.
+
+### Resilience
+
+Things-go-wrong axis, not adversary axis. Errors are values at
+format and protocol boundaries; state machines stay in defined
+states across malformed inputs; hard caps as correctness bounds
+(not security limits, not performance targets); foundation
+crates do not log -- they return data. Fail fast on framework-
+level invariant violations (layer-rule violations, identity-type
+misuse that cannot occur by construction); degrade gracefully on
+user-facing input. `unwrap` after a length guard is fine;
+`unwrap` on user-supplied input is never. See
+`docs/stewardship/resilience.md`.
+
+### Performance
+
+Per-crate budget declared in scope doc -- workload, budget,
+benchmarks. "Don't be embarrassing" valid for cold paths if
+named. Lightweight = baseline, not optimization-after-fact;
+don't do unnecessary work in the first place; cost compounds.
+Worth doing without a benchmark (readability preserved or
+improved): consolidate redundant work, right data structure,
+avoid clear unnecessary clone. Need a benchmark first
+(readability cost real): clever encoding (smallvec, custom
+interner), big-O without realistic N, optimization on idle paths.
+See `docs/stewardship/performance-bar.md`.
+
+### Test discipline
+
+Real fixtures are the spine: format and protocol tests use
+committed BEAM bytes / ETF captures / dist recordings,
+regenerated via `cargo xtask gen-<crate>-oracle` /
+`gen-fixtures` against the `mise.toml`-pinned BEAM toolchain.
+Constructed-input tests are for unit-level invariants the real
+fixtures do not exercise. Differential oracle (ADR 0008) for any
+crate touching a format or protocol -- not optional, not
+substitutable by property tests against our own model. Round-
+trip property tests for any encode/decode pair. Fuzzing for
+parsers (deferral with explicit engineering reason allowed). Tests
+as documentation; slow tests = slow code; failing test before
+fix. See `docs/stewardship/test-discipline.md`.
+
+### Simplicity
+
+Clarity = constraint, not aspiration. Reader-cost compounds.
+Readability wins ties. Abstraction earns its place: 3 similar
+lines > premature abstraction; 3rd use earns consideration not
+commitment; single-user abstraction = costume; "we might need
+this someday" = reason not to extract. Layer cuts are
+load-bearing; the layer rule fighting you is signal that a dep
+needs to move (not that xtask needs an exception). Identity
+types live once in `rizer-symbols`; forks of identity types are
+rejected. Local complexity > global complexity; cohesion across
+file > brevity of any one file. Functional flavor: pure where
+possible, immutable preferred, sum types over flag-state-
+machines, errors-as-values, `panic!` only for invariant
+violations. Dead variants and unused fields deleted pre-1.0.
+See `docs/stewardship/simplicity.md`.
+
+### Ecosystem citizenship
+
+File OTP issues upstream when differential testing surfaces
+ambiguities or doc gaps. Cite OTP source as authority (local
+`~/github/erlang/otp/` and published OTP docs); no fabrication
+from memory or training data. Stay compatible with what tools
+expect (no "rizer-flavoured" variants of canonical formats). No
+silent OTP-version drift -- supported range is named in scope
+docs and bumped deliberately with regenerated fixtures. See
+`docs/stewardship/ecosystem-citizenship.md`.
+
+### Common shapes -> outcomes
+
+- "Add tokio / async-std to a foundation or protocol crate"
+  -> decline; sans-io. ADR 0002.
+- "Add salsa to a foundation crate" -> decline; adapter crate.
+  ADR 0003.
+- "Define another atom / module / term type" -> decline; update
+  `rizer-symbols`. ADR 0004.
+- "Ship a crate without a scope doc" -> decline. ADR 0005.
+- "Drop the `rizer-` prefix" -> decline. ADR 0006.
+- "Skip the differential oracle, property tests cover it"
+  -> decline for format / protocol crates. ADR 0008.
+- "This out-of-scope item is just because no rizer crate
+  consumes it" -> wrong reason; run the tool-builder test.
+- "Add a new crate without a named external consumer"
+  -> welcome if it has clear shape and purpose; declined only
+  if shapeless or overlapping.
+- "Add `#[non_exhaustive]` / API hardening pre-1.0" -> decline;
+  1.0 sweep.
+- "Harden against malicious BEAM" -> decline; trust model.
+- "This is O(n) on a hot path" -> need realistic N + profile.
+- "Split this large module" -> need forcing function.
+- "Match Dialyzer behaviour byte-for-byte" -> decline.
+- "Position rizer as a Dialyzer / diarizer competitor"
+  -> decline; we serve tool builders, we are not an analyser.
+- "Bump a crate to ready without walking the release-readiness
+  checklist" -> decline; ADR 0005 mandates it for every
+  release, not just the first.
+- Novel question that doesn't map -> surface to maintainer; do
+  not improvise a category.
 
 ## Reading order for an agent
 
 For execution (most sessions):
 
-1. This file.
+1. This file end-to-end.
 2. `docs/process/loop.md` -> the working loop. Then
    `docs/process/plan.md` for the current *Now* item.
 3. The scope doc for the crate you are touching:
@@ -133,17 +254,21 @@ For execution (most sessions):
 
 For deeper orientation (when designing or evaluating proposals):
 
-4. `docs/stewardship/README.md` -> goals, non-goals, trust model.
-5. `docs/decisions/README.md` -> ADR index, then any ADRs touching
-   the area you're working on. ADRs 0001-0009 are the current set;
-   0008 is the differential-testing / oracle discipline; 0009
-   amends ADR 0001's sibling clause to allow same-layer DAGs.
-6. `docs/design/00-overview.md` -> ecosystem vision, planned tiers.
-7. `docs/design/01-architecture.md` -> crate map and dataflow.
-8. `docs/design/02-roadmap.md` -> per-crate sequence and scope.
-9. `docs/design/03-axes-of-growth.md` -> framework for evaluating
-   proposed crates.
-10. `docs/by-design.md` for specific callouts.
+4. `docs/stewardship/README.md` -> index, then the relevant axis
+   doc(s). `triage.md` is the routing tool when an answer is not
+   self-evident.
+5. `docs/by-design.md` for specific callouts.
+6. `docs/decisions/README.md` -> ADR index, then any ADRs
+   touching the area you are working on. ADRs 0001-0009 are the
+   current set; 0008 is the differential-testing / oracle
+   discipline; 0009 amends ADR 0001's sibling clause to allow
+   same-layer DAGs.
+7. `docs/design/00-overview.md` -> ecosystem vision, planned
+   tiers.
+8. `docs/design/01-architecture.md` -> crate map and dataflow.
+9. `docs/design/02-roadmap.md` -> per-crate sequence and scope.
+10. `docs/design/03-axes-of-growth.md` -> framework for evaluating
+    proposed crates.
 11. `git log --oneline -50` -> recent activity.
 
 ## Common pitfalls
@@ -151,43 +276,51 @@ For deeper orientation (when designing or evaluating proposals):
 - **Adding salsa to a foundation crate.** Salsa is opt-in via
   adapter crates. Foundation crates are pure data + parsers.
 - **Adding tokio / async-std to a foundation or protocol crate.**
-  Banned in those tiers; runtime choice belongs to the application.
+  Banned in those tiers; runtime choice belongs to the
+  application.
 - **Defining a parallel atom / module / term type.** Identity
   types live in `rizer-symbols`. If yours does not fit, update
   `rizer-symbols`.
 - **Declaring "complete" without a scope doc.** Without a written
   scope, "complete" is a vibe.
+- **Treating "out of scope" as code for "no internal consumer
+  yet."** Run the tool-builder test in
+  `docs/stewardship/scope-and-completeness.md`. Out-of-domain
+  and deferred (with engineering reason) entries each need
+  their own kind of reasoning; "we don't need it yet" and "we
+  will get to it later" are not valid for either.
 - **Borrowing diarizer code without divergence-honesty.** It is
-  fine to copy from diarizer as a starting point. It is not fine
-  to assume diarizer and rizer will stay in sync; they will not.
+  fine to copy from diarizer as a starting point. It is not
+  fine to assume diarizer and rizer will stay in sync; they
+  will not. Diarizer is not an authority rizer matches.
 - **Writing a parser without round-trip property tests.** Format
   and protocol crates round-trip or they don't ship.
 - **Treating "no obvious footguns" as enforceable by tooling.**
   It is a mindset. The only enforced gate is the layer rule.
 - **Treating Erlang / Elixir / Gleam as symmetric peers.** They
-  are not. Erlang is the canonical reference; Elixir compiles to
-  Erlang abstract format; Gleam compiles to Erlang source plus
-  JS. Asymmetric depth in our analyses and types is by design.
-  See the asymmetry section in stewardship.
-- **Bumping a crate to 1.0 without the contract.** Post-1.0 means
-  strict semver and Hyrum's Law. See ADR 0007 for what 1.0
-  commits to and the publication trigger.
+  are not. Erlang is the canonical reference; Elixir compiles
+  to Erlang abstract format; Gleam compiles to Erlang source
+  plus JS. Asymmetric depth in our analyses and types is by
+  design.
+- **Bumping a crate to 1.0 without the contract.** Post-1.0
+  means strict semver and Hyrum's Law. See ADR 0007.
 - **Skipping the chunk-boundary code review on items that feel
-  routine.** The discipline doesn't have a routine exception.
+  routine.** The discipline does not have a routine exception.
   Loop step 5 question 9 forces the question every commit; if
   you skip, the documented reason has to be written down, not
-  inferred. The review-skipped-because-routine drift is exactly
-  what produced the rizer-etf v0.1 review-finding fixes.
-- **Bumping a scope-doc Status to `v0.1 ready` without walking
-  the checklist.** ADR 0005 has a v0.1-close checklist; use it.
-  DoD bullets quietly missing, scope-doc claims that don't match
-  the public API, and stale Performance-budget framing have all
-  shipped together at v0.1-close in the past.
-- **Adding a format or protocol crate without an oracle.** Property
-  tests against our own model cannot catch implementation bias.
-  Oracle-backed differential tests are the discipline for any crate
-  that touches a format or protocol. ADR 0008 is the pattern; it is
-  not optional.
+  inferred.
+- **Bumping a scope-doc Status to `ready` without walking the
+  release-readiness checklist.** ADR 0005 mandates the walk for
+  every release, not just the first. DoD bullets quietly
+  missing, scope-doc claims that don't match the public API,
+  stale Performance-budget framing, and unclassified Out-of-
+  scope entries have all shipped together in the past. Every
+  release is held to the same ready bar -- complete and fit
+  for production use within its declared domain.
+- **Adding a format or protocol crate without an oracle.**
+  Property tests against our own model cannot catch
+  implementation bias. Oracle-backed differential tests are the
+  discipline. ADR 0008 is the pattern; not optional.
 
 ## Build and test
 

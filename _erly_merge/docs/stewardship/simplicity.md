@@ -1,0 +1,174 @@
+# Simplicity
+
+The bar code in rizer has to clear, and the recurring tradeoffs
+about structure and abstraction that decide what earns its
+place. This doc states the posture directly so questions about
+"should we extract this" or "is this clear enough" have an
+explicit reference.
+
+This is not a style guide. Naming, formatting, lint rules, and
+language idioms live in `rustfmt.toml`, clippy config, and the
+toolchain. This doc is about the posture above those: when to
+add complexity, when to refuse it, what clarity costs, and what
+readability buys.
+
+## Clarity is a constraint
+
+Code in rizer has to read clearly to an engineer who has not
+been in this codebase before. "It works" is the floor; "it can
+be understood without context" is the bar.
+
+Every reader pays the cost of obscure code. Across crates,
+across consumers, across years, that cost compounds. The bar is
+not negotiable. Optimizations, abstractions, defensive layers,
+and refactors all have to clear it; the readability test wins
+ties.
+
+## Abstraction has to earn its place
+
+Extracting a helper, a type, a trait, a module, a crate: each
+carries cost. A reader has to follow the indirection, hold the
+abstraction's contract in their head, and decide whether what
+the call site shows reflects what the abstraction does inside.
+The benefit has to clearly outweigh that cost.
+
+Working rules:
+
+- **Three similar lines is better than a premature
+  abstraction.** Two pieces of code that look similar today may
+  diverge tomorrow; extracting them now locks them together for
+  reasons that may not survive contact with future requirements.
+- **By the third use, the abstraction earns consideration.** Not
+  commitment, consideration. The question is whether the three
+  uses are the same concept or three coincidentally similar
+  ones.
+- **An abstraction with one user is a costume, not an
+  abstraction.** Single-use indirection is overhead. Test
+  fixture machinery is the documented exception (the
+  abstraction's user is the future test, not the current one).
+- **"We might need this someday" is a reason not to extract.**
+  Generic code written for hypothetical future users is the
+  recurring source of half-built abstractions that nobody
+  fully understands later.
+- **Generic where specific would do is harder to read.** A
+  concrete type beats a parameterized one when the
+  parameterization does not have at least two real uses.
+
+These are working positions, not absolute rules. The burden is
+on the proposed abstraction to push against them.
+
+## Layer cuts are load-bearing
+
+The xtask layer rule is not a style suggestion; it is the
+project's primary structural invariant. Same-layer DAGs are
+allowed (ADR 0009 amends ADR 0001's stricter sibling clause)
+but upward dependencies are rejected outright. When the layer
+rule fights you, the rule is signalling that a dep needs to
+move; do not add xtask exceptions. The fact that the rule is
+fighting is information.
+
+Small data-shape duplication across layer cuts is acceptable
+when the layers are deliberate siblings that should not depend
+on each other. Adding a comment pointing at the twin and a
+static-size assertion is fine. Collapsing them into one shared
+crate against the layer rule is not.
+
+## Identity types live once
+
+`rizer-symbols` is the single home for atoms, module refs, term
+identities. ADR 0004. If a concrete crate's identity needs do
+not fit, the resolution is to update `rizer-symbols`, not to
+fork a parallel type. Forks of identity types are a recurring
+pre-existing-condition class in cross-crate codebases; the
+project actively rejects the shape.
+
+## Local complexity over global complexity
+
+A 200-line function that does one thing clearly is preferable
+to the same logic spread across five files in pursuit of
+"smaller functions." Locality is a feature: a reader can hold
+the whole thing in view. Following control flow across ten
+indirections costs more than reading a longer linear sequence.
+
+Module size on its own is not a problem. A large module is not
+an invitation to split unless a real change is forced to bend
+around its existing shape. Refactoring without a forcing
+function is a non-goal (`goals-and-non-goals.md`); this is
+where that rule shows up most often.
+
+Files split for the sake of "smaller files" frequently end up
+with cross-file dependencies that obscure the same logic the
+single file made obvious. Cohesion across a file beats brevity
+of any one file.
+
+## Functional flavor
+
+The codebase is functional-first, pragmatic about Rust fit. The
+recurring choices that follow:
+
+- Pure functions where possible. Side effects push to edges
+  (network I/O in adapters, file I/O at format-crate
+  boundaries).
+- Immutable data preferred; mutability is local and visible.
+  State machines expose state via typed enums.
+- Sum types over flag-based state machines. Variants name the
+  states.
+- Errors as values (`Result<T, E>`); `panic!` is for invariant
+  violations only (see `resilience.md`).
+- Composition over inheritance-shaped patterns. Traits are
+  shallow; consumers compose by holding state machines and
+  calling them.
+
+Rust idiom prevails on syntax (builder methods, `&str` versus
+`String`, owned versus borrowed). The concept-level patterns
+above are the ones that converge with the broader Erlang/Elixir
+ecosystem the project ships into.
+
+## Pre-1.0 dead-code policy
+
+Pre-1.0, dead variants and unused fields are deleted, not
+retained "for future use." If a future reviewer recommends
+keeping any for "backwards compat" or "for future flexibility,"
+cross-reference this section. We are pre-1.0; ADR 0007 lays out
+what 1.0 commits to. Until then there is no compat obligation
+and no speculative API surface.
+
+This applies to scope-doc claims too. A scope doc that says
+"the public API includes X" must reflect actual code; a scope-
+doc claim with no implementation is a worse footgun than no
+claim at all. The release-readiness walk in ADR 0005 catches
+the mismatch.
+
+## Comments earn their place
+
+Code should explain itself. Comments answer questions the code
+cannot:
+
+- A non-obvious constraint or invariant the surrounding code
+  holds.
+- A surprising or subtle behaviour a reader might trip on.
+- A workaround for a specific external issue (an OTP quirk, a
+  Cargo limitation) that the reader needs to understand to
+  evaluate the code.
+
+Comments are not for explaining what the next line does. If a
+comment is needed to explain *what*, the code itself usually
+wants to be clearer. Comments that reference the current task,
+fix, or consumer ("added for the X analyser flow", "needed by
+phase-5 cluster crate") rot as the codebase evolves; that
+context belongs in commit messages and ADRs, not in comments.
+
+## Implications for triage
+
+- Abstractions added without justifying use are declined,
+  even when technically correct.
+- Refactors that fragment a coherent module into smaller files
+  without a forcing function are declined.
+- Half-built abstractions (extracted but only partially
+  applied) are bug-class. Either complete the application or
+  fold the abstraction back into the call sites.
+- Reviewer comments of the form "I had to re-read this three
+  times" are first-class and earn a rewrite, regardless of
+  whether the code is correct as written.
+- Layer-rule violations are stewardship-level events; surface
+  to the maintainer rather than working around them.

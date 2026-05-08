@@ -96,7 +96,7 @@ relation collapses them.
 
 Why does every phase-2 crate land in the same five-shaped
 sequence (scope doc -> skeleton -> body slices -> ADR 0008
-oracle -> v0.1 ready)?
+oracle -> ready)?
 
 **Answer.** It emerged. `rizer-etf` went through items 1, 2, 3,
 4 (scope, skeleton, decode, encode + oracle); `rizer-beam-format`
@@ -105,9 +105,9 @@ chunk decoders, encoder + oracle, close); `rizer-cookie` through
 items 11-15; `rizer-erl-ast` through 16-20. The discipline is:
 scope doc declares finite "done", the skeleton lands at the
 agreed layer, the body lands in review-sized slices, the oracle
-pins behaviour against OTP, and the v0.1-close runs the ADR 0005
-checklist. This is the de-facto unit of work for a foundation
-crate. Phase 3's protocol crates (`rizer-epmd`, `rizer-erldist`,
+pins behaviour against OTP, and the release-readiness walk runs
+the ADR 0005 checklist. This is the de-facto unit of work for a
+foundation crate. Phase 3's protocol crates (`rizer-epmd`, `rizer-erldist`,
 `rizer-rpc`) inherit it; the variant for protocol crates is that
 "body slices" land against captured byte streams rather than
 compiled artefacts, and the oracle pins handshake / message

@@ -117,7 +117,7 @@ Crate-specific open questions live in the relevant scope doc:
   address override, proptest generators, oracle gap on
   `PORT2_RESP` non-empty extra.
 - `docs/crates/rizer-erldist.md` -- atom cache + fragments
-  (deferred to v0.2 when a consumer needs them), full
+  (deferred with engineering reason: see scope doc), full
   mandatory-flag enforcement (v0.1 only checks Handshake23 +
   UnlinkId), dynamic-name initiator path, simultaneous-
   connection tiebreak, MD5 dependency posture, iterator-

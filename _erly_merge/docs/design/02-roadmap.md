@@ -14,12 +14,24 @@ moves it as we learn.
   is "solid" only when something real uses it. After each
   foundation phase, build a small application that exercises the
   surface; gaps that don't show up in unit tests show up here.
-- **No speculative crates.** A crate enters the roadmap when an
-  identified consumer needs it. Crates without a named consumer
-  stay in this doc as "anticipated" but do not get scheduled.
-- **Defer salsa and async adapters until forced.** Per ADR 0003 /
-  ADR 0002, foundations are plain. Adapter crates are written
-  when a real consumer asks for them.
+- **Focused crates earn their place.** A crate enters the
+  roadmap when it has a clear, single responsibility, a
+  notional consumer profile (the kind of tool builder who
+  would reach for it), and a clean boundary against its
+  neighbours. A specific external consumer is not required;
+  tool builders rarely push us to build crates and the
+  toolbox grows by adding focused, well-shaped pieces. What
+  we decline is the *shapeless* new crate: unclear
+  responsibility, overlaps an existing crate, no articulable
+  consumer profile. See
+  `docs/stewardship/scope-and-completeness.md`.
+- **Adapter crates exist to keep foundations focused.** Per
+  ADRs 0002 / 0003, foundations stay sans-io and salsa-free.
+  Adapter crates (`-sync`, `-salsa`, `-blocking`) are
+  separate crates rather than features on their bases
+  precisely so each piece stays focused on one
+  responsibility. They land when their shape is clear,
+  not strictly when an external consumer asks.
 - **Follow the OTP reference, not memory.** Format and protocol
   crates cite the OTP docs (`erts/doc/guides/erl_ext_dist.md`,
   `erl_dist_protocol.md`) and `erts/preloaded/src/` /
@@ -230,8 +242,11 @@ policy (lives in adapter / app).
 
 **Risks.** This is the riskiest crate in the foundation. Erlang
 distribution accumulated capability flags over decades. Plan to
-target dist version 6 only, document the omitted flags, and
-expand only when a consumer needs them.
+target dist version 6 only; flags omitted from the first release
+are documented as deferred (with engineering reason) per
+`docs/stewardship/scope-and-completeness.md` and picked up in
+subsequent releases as the engineering blockers clear, not when
+internal consumers ask.
 
 ### `rizer-rpc`
 

@@ -42,7 +42,7 @@ rizer-beam-diff   rizer-epmd   rizer-appup          <- layer 3: small diffs /
                           rizer-explorer            <- layer 9: validation app
                           rizer-rollout                         (rollout deferred)
 
-(anticipated, when a consumer demands)
+(anticipated; land when shape and purpose are clear)
    rizer-source, rizer-gleam-cache                  <- layer 2
    rizer-project, rizer-app-resource                <- layer 3
    rizer-crashdump, rizer-trace-events              <- layer 3

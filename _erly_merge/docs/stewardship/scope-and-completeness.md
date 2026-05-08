@@ -1,0 +1,242 @@
+# Scope and completeness
+
+What "complete" means for a rizer crate, and how we decide what
+is in scope versus out of scope. This is the doc that
+distinguishes a toolbox crate from "scaffolding for our own
+roadmap."
+
+## The tension this resolves
+
+Two principles pull against each other in every scope decision:
+
+- **No speculative work.** Don't build features without a
+  reason. Ship narrow, ship correct. The general YAGNI posture
+  pushes this way.
+- **Toolbox-grade completeness.** A reasonable third-party
+  tool builder reaching for the crate to do tangentially-
+  related work should not bounce off because the surface they
+  expected is missing. The audience in `posture.md` is "people
+  writing static analysers, deployment systems, observability
+  agents, language servers, forensic tools, custom RPC
+  clients" -- not us, and not the next rizer crate on our
+  roadmap.
+
+Without an explicit resolution, the YAGNI side wins silently:
+"out of scope" decisions get made against "does our next crate
+need it" rather than "does the audience need it." Crates ship
+covering ~40% of their domain with the missing pieces dressed
+up as principled cuts.
+
+## What "ready" means
+
+A rizer crate is ready when it is **complete and fit for
+production use within its declared domain.** This is the bar
+for *every* release we cut, not a milestone we move toward.
+
+Concretely, ready means:
+
+- The public surface covers what a tool builder reaching for
+  this crate's domain would expect. The tool-builder test
+  below is how we check.
+- No obvious footguns. A reasonable user cannot stumble into
+  incorrect behaviour or broken invariants by using the API
+  as advertised.
+- All disciplines satisfied for the work that landed: real
+  fixtures, round-trip property tests, differential oracle
+  for format and protocol crates (ADR 0008), no panics on
+  user input, no `unwrap` outside tests, no fabrication.
+- Performance bounded by a declared budget against a declared
+  workload. Cold-path "don't be embarrassing" is acceptable
+  when named (see `performance-bar.md`).
+- The scope doc reflects reality: every Scope claim has a
+  corresponding implementation; every Out-of-scope entry is
+  classified honestly (see below).
+
+The version number on a release (`v0.1`, `v0.2`, eventually
+`v1.0`) is bookkeeping, not a stage. Pre-1.0 we rename and
+restructure freely as we learn (ADR 0007 specifies what 1.0
+commits to and the trigger). We do **not** ship "partial v0.1"
+followed by "more complete v0.2." Every release is complete
+and fit for production within its declared domain; the next
+release adds capability, not basic completeness.
+
+A status of `v0.1 ready` in a scope doc means "this crate is
+ready -- complete and fit for production within its declared
+domain -- and the version number we have assigned to its first
+release is 0.1." It does not mean "partial first release, more
+to come."
+
+## The two axes of "out of scope"
+
+Every entry in a scope doc's *Out of scope* section is
+classified as one of:
+
+### Out of domain (permanent)
+
+A principled scope cut. The crate is deliberately not the place
+for this. These are decisions, not deferrals; they describe
+what *kind* of crate this is.
+
+Examples:
+
+- "Sans-io: we do not ship a runner." This is what kind of
+  crate this is.
+- "TLS dist." That is a different protocol on top.
+- "Adversarial-input hardening." Trust model is users running
+  their own toolchains.
+- "Group-leader redirection beyond the local self-pid." That
+  is a higher-level concern than wire shape.
+
+Out-of-domain entries do not carry an engineering reason
+because they are not engineering-deferred; they are scope-
+defining. A future release of this crate does not pick them
+up; a different crate does, or no crate does.
+
+### Deferred (engineering-bounded)
+
+In-domain functionality that a reasonable tool builder would
+expect, but which the current release ships without. Each
+entry needs a **specific engineering reason** that makes it
+honest to ship the crate without the feature now while
+acknowledging the gap. The bar:
+
+- "Blocked on `rizer-erldist` v0.2 spawn opcodes." Concrete
+  upstream dep that has not yet landed.
+- "Needs a benchmark we have not built; the perf-budget
+  number would be guessed." Honest measurement gap.
+- "Requires fuzzing infrastructure that is not yet in the
+  workspace." Tooling not yet there.
+- "Real-world fixture set is empty; would ship without the
+  oracle the rest of the crate has." Test-discipline gap.
+
+The bar a deferred reason does **not** clear:
+
+- "No internal rizer crate consumes this yet." That polls
+  the wrong audience.
+- "We will get to it in a later phase." Without a concrete
+  engineering blocker, that is incompleteness, not a
+  deferral. Either ship the feature (in domain, no blocker)
+  or move it out of domain (and explain why).
+- "Niche; v0.1 omits." If the niche-ness is real, classify
+  as out-of-domain with the reasoning. If it is in-domain,
+  the entry needs an engineering reason or it does not
+  belong out of scope.
+
+A deferred entry is honest backlog. It tells a future
+contributor (and a tool builder reading the scope doc) that
+this is a known gap with a real reason, not a deliberate cut
+and not a soft "maybe later."
+
+If a candidate Out-of-scope entry is in-domain *and* has no
+concrete engineering reason to defer, the right move is to
+implement it before the crate ships. Pre-release is when the
+gap is cheapest to close.
+
+## The tool-builder test
+
+For any candidate "out of scope" item, the test is:
+
+> Would a reasonable third-party tool builder, writing a tool
+> in this crate's domain, expect to be able to do this?
+
+If yes, the item is in scope by default unless there is a
+concrete engineering reason it cannot be (a deferred entry
+with a real reason). The internal rizer roadmap does not get
+a vote.
+
+If no, the item is out of domain. Write the reasoning
+explicitly.
+
+Edge cases:
+
+- *In-domain but rarely used:* Default to in scope. Rare
+  in-domain features are exactly where third-party tool
+  builders bounce, because they are specifically the cases
+  not covered by tutorials and not exercised by our own
+  roadmap.
+- *In-domain but expensive to implement:* Deferred with the
+  cost as the engineering reason -- but the cost has to be
+  honest. "Six weeks of work we have not budgeted" is
+  honest; "we did not feel like it" is not. If the cost
+  genuinely makes the feature impractical for the current
+  release, deferred is correct. If the cost is real but
+  affordable, the right answer is to do the work before
+  release.
+- *In-domain but the OTP source is ambiguous:* Deferred with
+  the ambiguity as the reason; capture the OTP question in
+  the crate's open-questions section.
+
+## What this means for the release-readiness walk
+
+ADR 0005's release-readiness checklist gets a mandatory
+bullet: every *Out of scope* entry is classified. Out-of-
+domain entries have a one-line reasoning. Deferred entries
+have a specific engineering reason that is **not** "no
+internal consumer needs it" and **not** "we will get to it
+later." A scope doc that fails this walk does not clear the
+ready bar; the crate is not ready.
+
+When in doubt, the question to ask is: "if `rizer-X` were the
+only crate in its space and a third-party tool builder picked
+it up tomorrow, would the *Out of scope* list look principled
+or would it look like backlog with a marketing veneer?" The
+first shape is what we are aiming for.
+
+## What this does not change
+
+- **No skipped tests / fixtures / oracles.** A deferred entry
+  with an honest engineering reason is still subject to the
+  rest of the project's disciplines when it lands. We do not
+  ship in-scope features with weaker tests to make the in-
+  scope set bigger.
+- **No mission creep into adjacent crates.** If a candidate
+  feature really belongs in a different crate (a higher
+  layer's concern, a different protocol family, a different
+  responsibility), classify as out of domain and point at
+  where it lives instead -- including pointing at a future
+  focused crate that does not exist yet. A focused crate
+  carved out for a clean responsibility is *more* in keeping
+  with the toolbox shape than a feature glued onto a
+  neighbour because no consumer is pushing yet.
+
+## On adding new crates
+
+This doc governs scope *within* a crate. Whether to *add* a
+new crate is a different question and follows the same
+toolbox logic. The bar is **clear shape and purpose**, not
+"named external consumer waiting for it."
+
+Tool builders rarely push us to build crates; if a crate they
+need does not exist, they write their own thing rather than
+wait. Treating "no consumer is asking" as the gate would mean
+the toolbox only ever grows around what we ourselves are
+building. That is the failure mode this stewardship axis
+exists to prevent.
+
+A new crate earns its place when it has:
+
+- A focused, single responsibility that is genuinely separate
+  from its neighbours.
+- A clear notional consumer profile (the kind of tool builder
+  who would reach for it), even if no specific tool builder
+  has shown up yet.
+- A clean boundary that does not overlap with an existing
+  crate's domain.
+- A scope doc that the maintainer can write before the crate
+  starts (per ADR 0005).
+
+What does not earn its place: a crate whose responsibility is
+unclear, a crate that re-does something an existing crate
+already covers, a crate driven by "we might need this later"
+without a notional consumer profile. Those are the
+shapeless-crate failure mode, distinct from the
+focused-but-not-yet-consumed shape we welcome.
+
+## When the bar gets contested
+
+The tool-builder test is judgement, and judgement is litigable.
+Scope-doc reviews and release-readiness walks are where the
+judgement gets made explicitly rather than smuggled through.
+If a scope decision is genuinely contested, the conversation
+belongs in the scope doc's review, not in a follow-up PR
+after the crate ships marked ready.

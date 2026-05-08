@@ -1,0 +1,156 @@
+# Test discipline
+
+How tests are written, what they cost, and what they commit to.
+The discipline below shows up across `crates/*/tests/`,
+`crates/*/src/.../mod tests`, and the differential-oracle
+infrastructure that ADR 0008 specifies.
+
+## Real fixtures are the spine
+
+Format and protocol crate tests use real BEAM bytes / real ETF
+captures / real distribution recordings, committed as fixtures
+under `crates/<name>/tests/fixtures/`. Synthetic data is for
+unit-level invariants only.
+
+A test that passes against a synthetic input and would fail
+against a real OTP-produced byte stream is worse than no test.
+It gives confidence on the exact class of bugs the integration
+catches: format-version drift, encoder edge cases, decoder
+shape sensitivity, framing quirks. Synthetic inputs have no
+mechanism to diverge on these.
+
+Fixture generation is manual: `cargo xtask gen-<crate>-oracle`
+or `cargo xtask gen-fixtures` regenerates fixtures from their
+sources, against the BEAM-side toolchain pinned in
+`mise.toml`. BEAM bytes shift across toolchain versions and we
+want committed fixtures stable between runs of `cargo test`.
+
+## Differential testing against OTP
+
+ADR 0008 is the discipline. Format and protocol crates validate
+against canonical OTP implementations:
+
+- Encode in Rust, decode with OTP's `binary_to_term/1` (or the
+  protocol's canonical decoder); read a BEAM with our parser
+  and compare against `beam_lib`'s output.
+- For protocols, capture byte streams from a real OTP node
+  driven through a hand-coded TCP listener; assert our state
+  machine accepts the captures cleanly and produces equivalent
+  outputs from equivalent inputs.
+
+Property tests against our own model cannot catch implementation
+bias. The oracle is the discipline that catches it. Skipping
+the oracle for "property tests cover this" is misframing:
+property tests verify internal consistency; the oracle verifies
+the canonical wire shape.
+
+When a format or protocol crate has no oracle yet, the scope
+doc's *Test strategy* section says so explicitly and the *Open
+questions* section names what is needed (typically a probe
+script and a curated scenario list).
+
+## When constructed-input tests are acceptable
+
+A constructed-input test that builds the in-memory shape
+programmatically (rather than parsing a real fixture) is
+acceptable for:
+
+- **Unit-level invariants** that the encoder / decoder never
+  produces in interesting variation: bounded-arithmetic edge
+  cases, single-tag round-trips, error-variant coverage where
+  every variant needs to be reachable.
+- **State-machine wiring tests** that need a specific input
+  sequence the oracle does not naturally produce.
+- **Per-error tests.** One test per error variant, asserting
+  that the variant fires under the documented condition.
+
+If a test can run against a real fixture, it does. The bar for
+adding a constructed-input test is "what specific invariant does
+this exercise that a real fixture cannot exercise cleanly,"
+answered concretely.
+
+## Property tests for round-trips
+
+Any encode / decode pair has a round-trip property test: encode
+an arbitrary value, decode it, assert equality. Round-trip
+property tests are the unit of correctness for serialization
+work. A format crate without one is incomplete.
+
+Round-trip generators are crate-local; the `proptest` (or
+`quickcheck`) strategies live alongside the test that uses
+them. Generators that produce only valid inputs are the
+default; generators that produce malformed inputs for
+resilience tests are a separate strategy.
+
+## Fuzzing for parsers
+
+Format crates ship fuzz targets at `crates/<name>/fuzz/` with a
+corpus seeded from real fixtures. Fuzzing is not a substitute
+for the oracle; it catches a different class of bug (shapes the
+real-fixture set does not include, parser quirks the corpus
+missed). The two disciplines compose.
+
+Fuzzing infrastructure may be deferred from a crate's release
+with an explicit engineering reason in the scope doc (see
+`scope-and-completeness.md`); "no fuzz infra in the workspace
+yet" is acceptable as long as it is the honest reason. Once the
+infra lands, the scope doc gets updated.
+
+## Tests as documentation
+
+Tests should read as a story for the next person who opens the
+file. A clear setup, an explicit action, and an assertion that
+names what is being verified beats a clever expression that
+folds the three together.
+
+Test names describe the property under verification, not the
+shape (`encodes_atom_table_with_utf8_only`,
+`rejects_truncated_dist_frame`,
+`rpc_call_envelope_matches_otp_capture`). Not `test_encode_2` or
+`atom_test_3`.
+
+## Slow tests are slow code
+
+Tests are not allowed to be slow. If a test is slow, the
+underlying code path is usually slow in production too. Speed
+up the code; do not accept the slow test. A 3-second test in
+`cargo test --workspace` is a regression in the architecture,
+not a test-harness limitation.
+
+Differential-oracle tests that spin up a real OTP node are the
+documented exception, and they are gated behind the
+`oracle-tests` feature so they do not run on every `cargo
+test` invocation.
+
+## Failing test before fix
+
+For a bug fix, write the failing test first when possible. A
+test added alongside the fix that would have passed without the
+fix proves nothing about the bug. The failing test is the
+definition of done.
+
+Each regression test is verified to fire when the corresponding
+fix is reverted, before the fix lands. This is documented in
+the loop's reflection step.
+
+Exceptions: refactors with no behaviour change (the existing
+suite is the regression net) and new features where the test
+and the implementation arrive together.
+
+## Implications for triage
+
+- A bug fix that arrives without a regression test is
+  incomplete. The test is the contract that prevents the bug
+  from coming back, not a documentation gesture.
+- "Let's mock OTP for speed" proposals are declined. The
+  oracle's value is exactly that it does *not* mock OTP.
+- "Let's skip the oracle, our property tests cover it" is
+  declined for format and protocol crates. ADR 0008.
+- Coverage as a percentage is a non-goal
+  (`goals-and-non-goals.md`). Coverage of real surfaces is
+  what matters; the oracle and round-trip property tests
+  produce it.
+- Tests that depend on toolchain-specific BEAM bytes are
+  flagged with a comment so a future agent knows to re-run
+  fixture generation rather than chase a phantom regression
+  after a `mise.toml` bump.
