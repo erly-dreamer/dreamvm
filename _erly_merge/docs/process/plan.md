@@ -21,29 +21,30 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Phase 3, item 14: `rizer-rpc` body + tests.**
+**Phase 3, item 15: `rizer-rpc` ADR 0008 oracle.**
 
-`rizer-rpc` skeleton landed in this commit at
-`crates/rizer-rpc/{Cargo.toml,src/{lib,error,identity,state}.rs}`
-plus the layer-map entry in `crates/xtask/src/main.rs`. Layer
-4 same-layer DAG above `rizer-erldist` per ADR 0009. All five
-gates green. The skeleton stubs `Rpc::call` / `cast` /
-`on_event` / `poll` via `todo!()`; `Rpc::new` validates
-`creation != 0` eagerly. Surface delta from the scope doc:
-`Rpc::new` returns `Result<Rpc, RpcEncodeError>` rather than
-bare `Rpc`, matching the `rizer-symbols` validated-constructor
-convention. Scope doc updated.
+`rizer-rpc` body + tests landed in this commit. 23 unit
+tests in `crates/rizer-rpc/tests/rpc_unit.rs` cover the
+`call` / `cast` envelope shapes (3-tuple gen_call vs
+2-tuple gen_cast, alias-mref improper list, Gleader slot),
+the `on_event` match path (positive + 6 negative cases
+including duplicate-reply silently-dropped), and `poll`
+status transitions. All five gates green. Fresh-eyes
+review verdict was `ready as-is` (one cheap test added
+post-review for duplicate-reply pinning).
 
-Next item: the body. Synthesise `self_pid` once at
-`Rpc::new`; build `RegSend` envelopes for `call` / `cast`;
-match inbound `Send` events whose first message element is
-`[alias | Mref]`; remove-on-Ready `poll` semantics. Unit
-tests covering encode shape, match path, and error paths.
-Code review subagent before commit.
+Next item: the differential oracle per ADR 0008. Reuse the
+`rizer-erldist` oracle's TCP-listener harness pattern: spin
+up a real OTP node via `mise.toml`-pinned OTP, drive it
+through the handshake, then send the curated rex requests
+(`erlang:node/0`, `erlang:nodes/0`, `erlang:abs/1`,
+`lists:sum/1`, a bad-MFA `{badrpc, _}` path, and a
+`garbage_collect` cast), capture both wire directions, and
+emit oracle entries. Scope-doc Test-strategy section names
+the curated scenarios.
 
 ## Up next
 
-- Phase 3, item 15: `rizer-rpc` ADR 0008 oracle.
 - Phase 3, item 16: `rizer-rpc` v0.1 ready close. Phase 3
   closes here; reflect at the boundary.
 

@@ -42,20 +42,10 @@ pub enum Status {
 }
 
 /// Internal pending-call state.
-#[allow(dead_code)]
+#[derive(Debug)]
 enum PendingEntry {
-    /// The alias-reference has been sent but no matching reply has
-    /// arrived yet.
-    Awaiting {
-        /// The alias reference included in the `[alias | Mref]` improper
-        /// list sent to the remote rex server.
-        alias: Ref,
-    },
-    /// A reply matching this pending's alias has been observed.
-    Ready {
-        /// The reply `Term` extracted from the inbound `Send` message.
-        reply: Term,
-    },
+    Awaiting { alias: Ref },
+    Ready { reply: Term },
 }
 
 /// A sans-io state machine for OTP `rpc:call` / `rpc:cast`.
@@ -69,31 +59,35 @@ enum PendingEntry {
 /// blocking adapter (`rizer-erldist-blocking`, phase 4) drives the
 /// underlying [`rizer_erldist::Connection`] and owns the per-pending
 /// deadline wheel.
-///
-/// # Construction
-///
-/// ```ignore
-/// let caller = LocalCaller { node, creation };
-/// let rpc = Rpc::new(caller)?;
-/// ```
-///
-/// Note: the scope doc declares `Rpc::new` as returning `Rpc` directly,
-/// but since `creation != 0` must be validated before the state machine
-/// can synthesise a valid `Pid`, `Rpc::new` returns
-/// `Result<Rpc, RpcEncodeError>`. This matches the `rizer-symbols`
-/// convention of validated constructors. Pass a non-zero `creation` (the
-/// value negotiated by the underlying handshake) and the `Result` will
-/// always be `Ok`.
-#[allow(dead_code)]
+#[derive(Debug)]
 pub struct Rpc {
-    local: LocalCaller,
-    /// Synthesised once at `Rpc::new` time; reused for every call.
-    /// See scope doc "Notes on design choices" -- shared pid saves one
+    /// Synthesised once at `Rpc::new` time; reused for every call. See
+    /// scope doc "Notes on design choices" -- shared pid saves one
     /// allocation per call; rex uses send-not-monitor so uniqueness is
     /// not load-bearing.
     self_pid: Pid,
-    /// Monotonic counter feeding `Reference` id + serial fields.
-    next_alias_id: u64,
+    /// Atom identifying the local node, derived from `LocalCaller::node`.
+    /// Reused for synthesised `Pid` and `Ref` values.
+    self_node_atom: Atom,
+    /// Local creation, mirrored from `LocalCaller::creation`. Stamped
+    /// onto every synthesised `Ref`.
+    self_creation: u32,
+    /// The destination atom `rex`. Built once at `Rpc::new` and reused.
+    rex_atom: Atom,
+    /// The atom `'$gen_call'`. Built once at `Rpc::new` and reused.
+    gen_call_atom: Atom,
+    /// The atom `'$gen_cast'`. Built once at `Rpc::new` and reused.
+    gen_cast_atom: Atom,
+    /// The atom `call` (the rex request tag for call). Reused.
+    call_atom: Atom,
+    /// The atom `cast` (the rex request tag for cast). Reused.
+    cast_atom: Atom,
+    /// The atom `alias` (the improper-list head in the alias-mref tag).
+    /// Reused.
+    alias_atom: Atom,
+    /// Monotonic counter feeding `Reference` id words. Each call consumes
+    /// one increment.
+    next_alias_counter: u64,
     /// Monotonic counter for `PendingId` values. Never reused.
     next_pending_id: u64,
     pending: HashMap<PendingId, PendingEntry>,
@@ -119,7 +113,26 @@ impl Rpc {
                 creation: local.creation,
             });
         }
-        todo!("synthesise self_pid from local; initialise counters and maps")
+
+        let self_node_atom = atom_from_node_name(&local);
+        let self_pid = Pid::new(self_node_atom.clone(), 0, 0, local.creation)
+            .expect("creation is non-zero (validated above)");
+
+        Ok(Rpc {
+            self_pid,
+            self_node_atom,
+            self_creation: local.creation,
+            rex_atom: known_atom("rex"),
+            gen_call_atom: known_atom("$gen_call"),
+            gen_cast_atom: known_atom("$gen_cast"),
+            call_atom: known_atom("call"),
+            cast_atom: known_atom("cast"),
+            alias_atom: known_atom("alias"),
+            next_alias_counter: 1,
+            next_pending_id: 1,
+            pending: HashMap::new(),
+            alias_index: HashMap::new(),
+        })
     }
 
     /// Encode an `rpc:call` request.
@@ -137,18 +150,46 @@ impl Rpc {
     /// ```
     ///
     /// The fifth element (`Gleader` in OTP) is set to `self_pid` in
-    /// v0.1; group-leader redirection is out of scope (open question 2
+    /// v0.1; group-leader redirection is out of scope (open question 1
     /// in the scope doc).
-    #[allow(clippy::todo)]
-    pub fn call(
-        &mut self,
-        _module: Atom,
-        _function: Atom,
-        _args: Term,
-    ) -> (PendingId, DistMessage) {
-        todo!(
-            "synthesise alias-ref; build RegSend; insert pending + alias_index; return (PendingId, DistMessage)"
-        )
+    pub fn call(&mut self, module: Atom, function: Atom, args: Term) -> (PendingId, DistMessage) {
+        let alias = self.fresh_ref();
+        let pending_id = PendingId(self.next_pending_id);
+        self.next_pending_id += 1;
+
+        self.pending.insert(
+            pending_id,
+            PendingEntry::Awaiting {
+                alias: alias.clone(),
+            },
+        );
+        self.alias_index.insert(alias.clone(), pending_id);
+
+        let alias_tag = Term::List {
+            elements: vec![Term::Atom(self.alias_atom.clone())],
+            tail: Box::new(Term::Reference(alias)),
+        };
+        let from_with_alias = Term::Tuple(vec![Term::Pid(self.self_pid.clone()), alias_tag]);
+        let request = Term::Tuple(vec![
+            Term::Atom(self.call_atom.clone()),
+            Term::Atom(module),
+            Term::Atom(function),
+            args,
+            Term::Pid(self.self_pid.clone()),
+        ]);
+        let envelope = Term::Tuple(vec![
+            Term::Atom(self.gen_call_atom.clone()),
+            from_with_alias,
+            request,
+        ]);
+
+        let dist_message = DistMessage::RegSend {
+            from: self.self_pid.clone(),
+            to_name: self.rex_atom.clone(),
+            message: envelope,
+        };
+
+        (pending_id, dist_message)
     }
 
     /// Encode an `rpc:cast` (fire-and-forget) request.
@@ -163,9 +204,21 @@ impl Rpc {
     /// RegSend { from: self_pid, to_name: atom("rex"),
     ///           message: {'$gen_cast', {cast, M, F, A, self_pid}} }
     /// ```
-    #[allow(clippy::todo)]
-    pub fn cast(&self, _module: Atom, _function: Atom, _args: Term) -> DistMessage {
-        todo!("build RegSend cast envelope; no pending state")
+    pub fn cast(&self, module: Atom, function: Atom, args: Term) -> DistMessage {
+        let request = Term::Tuple(vec![
+            Term::Atom(self.cast_atom.clone()),
+            Term::Atom(module),
+            Term::Atom(function),
+            args,
+            Term::Pid(self.self_pid.clone()),
+        ]);
+        let envelope = Term::Tuple(vec![Term::Atom(self.gen_cast_atom.clone()), request]);
+
+        DistMessage::RegSend {
+            from: self.self_pid.clone(),
+            to_name: self.rex_atom.clone(),
+            message: envelope,
+        }
     }
 
     /// Inspect an inbound distribution event.
@@ -177,11 +230,28 @@ impl Rpc {
     ///
     /// All other event shapes are ignored and `None` is returned; they
     /// belong to the consumer.
-    #[allow(clippy::todo)]
-    pub fn on_event(&mut self, _event: &DistEvent) -> Option<PendingId> {
-        todo!(
-            "match Send to self_pid; extract [alias|Mref]; look up alias_index; transition to Ready"
-        )
+    pub fn on_event(&mut self, event: &DistEvent) -> Option<PendingId> {
+        let DistEvent::Message(DistMessage::Send { to, message }) = event else {
+            return None;
+        };
+        if to != &self.self_pid {
+            return None;
+        }
+        let Term::Tuple(elements) = message else {
+            return None;
+        };
+        if elements.len() != 2 {
+            return None;
+        }
+        let alias_ref = match_alias_tag(&elements[0], &self.alias_atom)?;
+        let pending_id = self.alias_index.remove(alias_ref)?;
+        self.pending.insert(
+            pending_id,
+            PendingEntry::Ready {
+                reply: elements[1].clone(),
+            },
+        );
+        Some(pending_id)
     }
 
     /// Query the status of a pending call.
@@ -193,8 +263,70 @@ impl Rpc {
     ///   id returns [`Status::Unknown`].
     /// - [`Status::Unknown`] if the id was never issued or has already
     ///   been polled to completion.
-    #[allow(clippy::todo)]
-    pub fn poll(&mut self, _id: PendingId) -> Status {
-        todo!("look up pending map; remove-on-Ready; return Status variant")
+    pub fn poll(&mut self, id: PendingId) -> Status {
+        match self.pending.remove(&id) {
+            None => Status::Unknown,
+            Some(PendingEntry::Awaiting { alias }) => {
+                self.pending.insert(id, PendingEntry::Awaiting { alias });
+                Status::Pending
+            }
+            Some(PendingEntry::Ready { reply }) => Status::Ready(reply),
+        }
     }
+
+    /// The synthesised local pid the state machine claims on the wire.
+    ///
+    /// Exposed so consumers (and tests) can confirm the pid the state
+    /// machine is using; not generally needed for normal call/cast/poll
+    /// flow.
+    pub fn self_pid(&self) -> &Pid {
+        &self.self_pid
+    }
+
+    fn fresh_ref(&mut self) -> Ref {
+        let counter = self.next_alias_counter;
+        self.next_alias_counter += 1;
+        let lo = counter as u32;
+        let hi = (counter >> 32) as u32;
+        // Trailing constant `1` keeps `Ref::new`'s zero-stripping from
+        // collapsing the high word when `hi == 0`, so every counter
+        // value yields a distinct three-word reference.
+        Ref::new(
+            self.self_node_atom.clone(),
+            self.self_creation,
+            &[lo, hi, 1],
+        )
+        .expect("creation non-zero and ids slice length 3")
+    }
+}
+
+fn match_alias_tag<'a>(term: &'a Term, alias_atom: &Atom) -> Option<&'a Ref> {
+    let Term::List { elements, tail } = term else {
+        return None;
+    };
+    if elements.len() != 1 {
+        return None;
+    }
+    let Term::Atom(head_atom) = &elements[0] else {
+        return None;
+    };
+    if head_atom != alias_atom {
+        return None;
+    }
+    let Term::Reference(ref_) = tail.as_ref() else {
+        return None;
+    };
+    Some(ref_)
+}
+
+fn atom_from_node_name(local: &LocalCaller) -> Atom {
+    // NodeName::parse already validated the contents on construction;
+    // every byte is valid UTF-8 fitting in 255 chars (NodeName caps name
+    // and host segments well under that), so `Atom::from_utf8` always
+    // succeeds on a NodeName.
+    Atom::from_utf8(local.node.as_str().as_bytes()).expect("NodeName is always a valid atom")
+}
+
+fn known_atom(s: &str) -> Atom {
+    Atom::from_utf8(s.as_bytes()).expect("statically-known atom fits the OTP cap")
 }
