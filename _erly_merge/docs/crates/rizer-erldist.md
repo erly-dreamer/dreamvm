@@ -1,6 +1,7 @@
 # rizer-erldist
 
-Status: v0.1 ready
+Status: ready
+Release: v0.1
 Layer: 4 (see xtask layer map; depends on `rizer-symbols`, `rizer-etf`)
 
 ## What this crate is
@@ -59,9 +60,9 @@ post-handshake state machine.
   first payload (a `'N'` packet per
   `erl_dist_protocol.md` send-name section) for the adapter to write.
   `peer_creation` is what EPMD's `PORT2_RESP` told us about the
-  peer (see Open question 1: it is needed only for hidden-node
-  bookkeeping in OTP 23+, not for the wire bytes; we accept it
-  for parity with `dist_util:start_dist_cntrlr`).
+  peer (see Open questions, item 1: it is needed only for
+  hidden-node bookkeeping in OTP 23+, not for the wire bytes;
+  we accept it for parity with `dist_util:start_dist_cntrlr`).
   Reference: `dist_util.erl` for the encoder shape;
   `dist.h` for `DFLAG_DIST_DEFAULT` (the recommended
   outgoing flag set).
@@ -198,7 +199,8 @@ enum HandshakeState {
   assigned the local node a name (per the `'named:'` status
   branch at `dist_util.erl`). v0.1 supports the initiator
   side of dynamic-name reception only; we do not ourselves
-  *initiate* `DFLAG_NAME_ME`. Documented in Open question 5.
+  *initiate* `DFLAG_NAME_ME`. Initiating is deferred; see
+  Out of scope (Deferred).
 - `AuthFailed { stage: AuthStage }` -- a digest mismatch in
   either `recv_challenge_reply` or `recv_challenge_ack`. The
   state transitions to `Failed`; the adapter closes the socket.
@@ -336,7 +338,8 @@ bytes; no `unwrap` outside tests.
   `'p'` (112, legacy pass-through), or 0 (tick frame).
   v0.1 rejects `'E'` (69, fragment header) and `'F'` (70,
   fragment continuation) per `DFLAG_FRAGMENTS` being
-  declined; see Open question 3.
+  declined; see Out of scope (Deferred) for the fragment
+  deferral reasoning.
 - `UnsupportedDistributionHeader { reason: &'static str }`
   -- a `'D'`-tagged header declared atom-cache entries we
   cannot honor (`DFLAG_DIST_HDR_ATOM_CACHE` reject path).
@@ -375,98 +378,122 @@ the `peer & local` AND, never surfaced as a fault.)
 
 ## Out of scope
 
+### Out of domain
+
+Permanent, principled scope cuts. A future release of this
+crate does not pick these up; a different crate does, or no
+crate does.
+
 - **TLS dist.** EPMD-based dist is plaintext; OTP supports
-  TLS-wrapped dist via `inet_tls_dist` plus `ssl`. Out of
-  scope here; the blocking adapter (`rizer-erldist-blocking`)
-  is the layer that pulls in `rustls` if a consumer needs
-  it. Per the roadmap explicit.
-- **Atom cache.** `DFLAG_DIST_HDR_ATOM_CACHE` plus the
-  `'D'`-tagged distribution header (`erl_ext_dist.md`)
-  defines an in-band atom interner that lets repeated atoms
-  on the wire compress to a one-byte index (`ATOM_CACHE_REF`
-  tag `'R'` = 82, per `external.h`). v0.1 declares it out
-  of scope: the encoder emits a "no atom cache" header (the
-  byte `'D'` followed by `0x00` for `NumberOfAtomCacheRefs`,
-  omitting the flags and refs sections), and the decoder
-  rejects any header with a non-zero count via
-  `DistError::UnsupportedDistributionHeader`. Cookie
-  authentication is unaffected; the interop cost is that
-  every atom on the wire is sent in full as
-  `ATOM_UTF8_EXT` / `SMALL_ATOM_UTF8_EXT`. Atom-cache
-  support lands in v0.2 if a consumer (`rizer-cluster`'s
-  long-lived monitoring connections) demands it. Per
-  `dist.h` `DFLAG_DIST_HDR_ATOM_CACHE` is *rejectable* by
-  local impls; the OTP-side acceptor honours our reject.
-  We do not declare the flag in our outgoing
-  `DFLAG_DIST_DEFAULT`-equivalent set.
-- **Fragmented messages.** `DFLAG_FRAGMENTS` plus the
-  `'E'` / `'F'` tags split large messages into smaller
-  fragments. Out of scope for v0.1 same as atom cache: the
-  decoder rejects `'E'` and `'F'` headers via
-  `DistError::UnknownTag`, and we do not declare
-  `DFLAG_FRAGMENTS` in our outgoing flag set so peers
-  do not choose to fragment toward us. Per `dist.h` the
-  flag is also in the rejectable set; a peer respecting
-  the rejection emits non-fragmented `'D'` headers. Lands
-  in v0.2 if a consumer streams large messages
-  (`rizer-cluster`'s ETS-table fetches are a candidate).
-- **Trace-token (`*_TT`) message variants.** Sequential
-  tracing is an observability feature for tracing tools;
-  no consumer in phases 3-7 uses it. Out of scope; the
-  decoder surfaces as `DistEvent::UnsupportedOp` and the
-  encoder simply does not provide variants.
-- **`SPAWN_REQUEST` / `SPAWN_REPLY` family** (`DFLAG_SPAWN`).
-  `rizer-rpc` runs over `gen_server` casts to `rex`, not
-  over the spawn protocol. Out of scope for v0.1; lands when
-  a remote-spawn consumer surfaces.
-- **`ALIAS_SEND` family** (`DFLAG_ALIAS`). Deprecated in OTP
-  28 in favour of `ALTACT_SIG_SEND`; out of scope here. Lands
-  when a process-alias-using consumer surfaces.
-- **`ALTACT_SIG_SEND`** (op 37, OTP 28+). Latest signal
-  family; out of scope until a consumer needs priority
-  signals or alias delivery. The decoder surfaces it as
-  `UnsupportedOp`; the encoder does not provide it.
-- **Native records (`DFLAG_NATIVE_RECORDS`, OTP 29+).** A
-  forward-compat flag the OTP source declares; we do not
-  set it in our outgoing flag set, do not expect it on
-  incoming, and the encoder of `Term` payloads in
-  `rizer-etf` rejects the `RECORD_EXT` tag (`'C'`).
-- **Dynamic node names** (`DFLAG_NAME_ME`, the `'named:'`
-  status). v0.1 supports recognising the status from the
-  acceptor side and surfacing the assigned name to the
-  consumer; we do not *initiate* a `DFLAG_NAME_ME` request.
-  The blocking adapter is where the
-  "I want a dynamic name from the peer" decision lives, and
-  v0.1 does not need the path to be wired. Open question 5.
-- **Legacy old-`send_name` (`'n'` packet, version 5).** OTP
-  23-24 nodes not using EPMD might send this; we reject.
+  TLS-wrapped dist via `inet_tls_dist` plus `ssl`. That is a
+  different protocol family layered on top of TCP, not a
+  variant of this one. The blocking adapter
+  (`rizer-erldist-blocking`) is the layer that pulls in
+  `rustls` if a consumer needs it.
+- **`ALIAS_SEND` family** (ops 33-34, `DFLAG_ALIAS`).
+  Deprecated in OTP 28 and superseded by `ALTACT_SIG_SEND`;
+  implementing a deprecated opcode family with a known
+  successor would be scope noise. `UnsupportedOp` surfaces
+  any peer that sends one.
+- **Native records (`DFLAG_NATIVE_RECORDS`, OTP 29+).**
+  A forward-compat flag for unstable OTP-internal behaviour;
+  not part of the supported wire surface. We do not set it
+  in our outgoing flag set; `rizer-etf` rejects the
+  `RECORD_EXT` tag (`'C'`).
+- **Legacy old-`send_name` (`'n'` packet, dist version 5).**
+  Pre-OTP-23, outside the supported toolchain range.
   Targeting OTP 23+ does not require accepting the legacy
-  shape because every modern OTP node knows the version-6
-  shape and EPMD-based discovery yields the version range
+  shape: every modern OTP node knows the version-6 `'N'`
+  packet and EPMD-based discovery yields the version range
   upfront. Per `dist_util.erl` the OTP-25 acceptor itself
   contemplates dropping legacy support in OTP 27.
 - **Reconnection policy.** The state machine produces events;
-  the adapter / application decides whether to reconnect.
-  Out of scope here; lives in the adapter.
+  the adapter or application decides whether and how to
+  reconnect. That decision belongs to the adapter layer, not
+  the protocol crate.
 - **Node monitoring fanout above the protocol layer.**
   "Subscribe to nodes joining and leaving the cluster" is a
   service `rizer-cluster` (phase 5) builds atop the
-  per-connection `Connection` events; the protocol crate
-  itself sees one connection at a time. Out of scope per
-  the roadmap.
-- **Salsa, async, logging.** Per ADRs 0002 / 0003 a
-  `rizer-erldist-tokio` adapter ships when a consumer
-  demands; this crate stays sans-io and
-  `Send + Sync + 'static`.
-- **DoS hardening.** Per stewardship trust model
-  (`docs/stewardship/README.md`), protocol crates trust
-  authenticated peers (cookie-based) for the protocol's
-  claims about identity and framing. We bound frame sizes
-  (the 4-byte length prefix caps each frame at `u32::MAX`,
-  but our buffer caps reject anything beyond a documented
-  ceiling) and surface truncation / oversize as typed
+  per-connection `Connection` events. The protocol crate sees
+  one connection at a time; fanout and membership tracking are
+  a higher-layer concern.
+- **Salsa, async, logging.** Sans-io per ADR 0002; opt-in
+  adapter crates per ADR 0003. This crate stays pure data
+  plus state machines, `Send + Sync + 'static`. Adapter
+  crates (`rizer-erldist-blocking`, `rizer-erldist-tokio`)
+  own those choices.
+- **DoS hardening.** Per the stewardship trust model, protocol
+  crates trust authenticated peers (cookie-based) for the
+  protocol's claims about identity and framing. We bound
+  frame sizes and surface truncation / oversize as typed
   errors; we do not harden against attacker-tuned dist
   impersonators.
+
+### Deferred (with engineering reason)
+
+In-domain features a tool builder would reasonably expect,
+deferred for concrete engineering reasons. Each entry names
+the work that makes it honest to ship without it now.
+
+- **Atom cache** (`DFLAG_DIST_HDR_ATOM_CACHE`, `'D'`-tagged
+  distribution header with non-zero `NumberOfAtomCacheRefs`,
+  `ATOM_CACHE_REF` tag 82). The encoder currently emits a
+  "no atom cache" header (`'D'` followed by `0x00`); the
+  decoder rejects any header with a non-zero count via
+  `DistError::UnsupportedDistributionHeader`. Per `dist.h`
+  the flag is *rejectable*, so OTP-side acceptors honour our
+  reject and every atom travels as `ATOM_UTF8_EXT` /
+  `SMALL_ATOM_UTF8_EXT`. Engineering reason: requires a
+  per-`Connection` `AtomCacheTable`, integration with
+  `rizer-etf`'s tag-82 handling, and probe-side fixture
+  capture against an OTP node forced to use the cache. Fixture
+  capture work is concrete and not yet done; the
+  implementation is real. The tool-builder test passes
+  (long-running observability agents benefit from reduced
+  bandwidth), making this a deferred entry, not an
+  out-of-domain cut.
+- **Fragmented messages** (`DFLAG_FRAGMENTS`, `'E'` / `'F'`
+  tags). The decoder rejects `'E'` and `'F'` headers via
+  `DistError::UnknownTag`; we do not declare `DFLAG_FRAGMENTS`
+  in our outgoing flag set, so peers that respect the
+  rejection emit non-fragmented `'D'` headers. Per `dist.h`
+  the flag is also rejectable. Engineering reason: requires
+  the fragment reassembler state machine plus probe-side
+  fixture capture of a peer forced to fragment toward us.
+  Real engineering work not yet done; the tool-builder test
+  passes for streaming-large-message consumers.
+- **Trace-token (`*_TT`) message variants** (ops 12, 13, 16,
+  18, `SEND_SENDER_TT` 23, etc.). The decoder surfaces these
+  as `DistEvent::UnsupportedOp`; the encoder provides no
+  variants. Engineering reason: complete enumeration of the
+  `*_TT` opcodes alongside their non-TT counterparts requires
+  probe-side fixture capture from a sequentially-traced OTP
+  run; that capture work is concrete and not yet done.
+  Tracing-tool builders would expect these.
+- **`SPAWN_REQUEST` / `SPAWN_REPLY` family** (ops 29-32,
+  `DFLAG_SPAWN`). The decoder surfaces these as
+  `DistEvent::UnsupportedOp`; the encoder provides no
+  variants. Engineering reason: `rizer-rpc` v0.1 uses
+  `gen_server` casts to `rex`, which works without spawn
+  opcodes. Switching to `erpc:call` requires the spawn
+  opcodes plus a `rex`-vs-`erpc` routing decision; that
+  design work is a concrete blocker on `rizer-rpc`'s surface
+  direction. A remote-spawn consumer would need these.
+- **`ALTACT_SIG_SEND`** (op 37, OTP 28+). The decoder
+  surfaces it as `DistEvent::UnsupportedOp`; the encoder
+  provides no variant. Engineering reason: this is the latest
+  signal family with priority and alias semantics. Designing
+  the API alongside the `ALIAS_SEND` deprecation (out of
+  domain above) is honest pre-implementation work; the
+  fixture capture and API shape are not yet done.
+- **Dynamic node names from the initiator side**
+  (`DFLAG_NAME_ME`, initiating a `'named:'` handshake).
+  v0.1 surfaces the acceptor-side parsing and emits
+  `DynamicNameAssigned` when a peer grants us a name; we do
+  not *initiate* a `DFLAG_NAME_ME` request. Engineering
+  reason: initiating requires probe-side fixture capture of
+  the `'named:'` status response from a real OTP acceptor;
+  that concrete capture work is not yet done.
 
 ## Definition of done for v0.1
 
@@ -526,8 +553,9 @@ the `peer & local` AND, never surfaced as a fault.)
   check-layers`.
 - Public API has no `unsafe`, no panics on user input, no
   `unwrap` in non-test code.
-- Scope-doc Status bumped to `v0.1 ready` and the
-  Per-crate at-a-glance row in `02-roadmap.md` updated.
+- Scope-doc Status set to `ready`, Release set to `v0.1`,
+  and the Per-crate at-a-glance row in `02-roadmap.md`
+  updated.
 
 ## Performance budget
 
@@ -551,8 +579,9 @@ the `peer & local` AND, never surfaced as a fault.)
   do *not* allocate a `Vec<DistEvent>` per call when only a
   single event surfaces -- the return shape is `Vec<DistEvent>`
   for ergonomic parity with `rizer-epmd`'s decoder, and an
-  iterator-based variant lands in v0.2 if profiling shows
-  the call-site allocation cost matters (Open question 7).
+  iterator-based variant lands if profiling shows the
+  call-site allocation cost matters (see Open questions,
+  item 4).
 - **Benchmarks.** Deferred for v0.1. Per the roadmap's
   "lighter commitment" note, the oracle pins correctness
   and the validation app (`rizer-explorer` in phase 5) is
@@ -641,7 +670,7 @@ the `peer & local` AND, never surfaced as a fault.)
   unit-test enumeration pin the wire shapes; proptest
   generators that synthesise arbitrary `DistMessage`
   values land when a regression escapes the curated
-  coverage. Open question 7.
+  coverage.
 - **Fuzz target.** Deferred. Same posture as `rizer-etf`,
   `rizer-beam-format`, and `rizer-epmd`: oracle plus
   per-error unit tests cover the wire-shape branches;
@@ -652,8 +681,8 @@ the `peer & local` AND, never surfaced as a fault.)
 Sans-io per ADR 0002. Pure data + state machines.
 `Send + Sync + 'static` value types. Std-only at the
 public surface plus `rizer-symbols`, `rizer-etf`, the
-`md-5` crate (cookie digest; see Open question 6 for
-why a pure-Rust MD5 is acceptable here despite MD5's
+`md-5` crate (cookie digest; see "Notes on design choices"
+for why a pure-Rust MD5 is acceptable here despite MD5's
 status as broken-for-adversarial-use), and the `rand`
 crate (`gen_challenge` produces a `u32` challenge value
 once per handshake; OTP itself uses `phash2` over local
@@ -671,79 +700,59 @@ lookup that precedes outbound handshakes (via
 
 ## Open questions
 
-1. **Initiator-side `peer_creation`.** The wire bytes the
-   initiator sends in `send_name` do not include the peer's
-   creation; we accept it on `Handshake::initiate` only
-   because some pre-OTP-26 dist-driver shapes used it for
-   bookkeeping. The argument may be redundant in v0.2 if
-   no consumer touches it. Lands when a consumer earns the
-   simplification.
-2. **Streaming `into_connection` shape.** The handoff from
-   `Handshake` to `Connection` is `into_connection(self)`,
-   which discards any post-handshake bytes already in the
-   handshake buffer. v0.1 disallows mid-frame handoff (the
-   adapter must drain `feed_bytes` until
-   `HandshakeComplete` before calling `into_connection`);
-   if the adapter pattern is awkward, a
+These are deferred design decisions, each with a concrete
+trigger for revisiting. Resolved questions are removed
+rather than kept for history.
+
+1. **Initiator-side `peer_creation`** (deferred; API surface
+   review). The wire bytes the initiator sends in `send_name`
+   do not include the peer's creation; we accept it on
+   `Handshake::initiate` only because some pre-OTP-26
+   dist-driver shapes used it for bookkeeping. The argument
+   may be redundant. Revisit during a v0.2 surface review
+   that touches the handshake constructors; if no
+   adapter or consumer has touched it by then, remove it.
+2. **Streaming `into_connection` shape** (deferred; adapter
+   friction). The handoff from `Handshake` to `Connection`
+   is `into_connection(self)`, which discards any
+   post-handshake bytes already in the handshake buffer.
+   v0.1 disallows mid-frame handoff (the adapter must drain
+   `feed_bytes` until `HandshakeComplete` before calling
+   `into_connection`); the additive shape
    `into_connection_with_remainder(self) -> (Connection,
-   Vec<u8>)` shape lands additively.
-3. **Atom cache and fragments together.** Both are
-   declared out of scope here. Adding atom cache means
-   a `'D'`-tagged header with non-zero cache count, an
-   atom-cache map per `Connection`, and `ATOM_CACHE_REF`
-   (tag `'R'` = 82) handling in `rizer-etf`. Adding
-   fragments means `'E'` / `'F'` framing plus a fragment
-   reassembler. Both land in v0.2 when a long-running
-   consumer's profile shows the bandwidth-or-RTT cost of
-   the no-cache, no-fragment posture matters. The
-   sequencing is: atom cache first (simpler; more
-   widespread benefit), then fragments (forced when the
-   workload includes large messages). Both at once is
-   also reasonable.
-4. **`DistMessage` vs raw control tuple.** v0.1 surfaces a
-   typed enum; consumers cannot send arbitrary
-   control-tuple shapes through the connection. A
+   Vec<u8>)` lands if an adapter pattern surfaces friction
+   with the current design.
+3. **`DistMessage` vs raw control tuple** (deferred;
+   escape-hatch shape design). v0.1 surfaces a typed enum;
+   consumers cannot send arbitrary control-tuple shapes
+   through the connection. A
    `Connection::send_raw(tuple: Term, payload: Option<Term>)`
-   escape hatch may surface in v0.2 for consumers that need
-   to speak unsupported ops without us blessing every one
-   in `DistMessage`. Lands when a consumer surfaces.
-5. **Dynamic node names from the initiator side.**
-   `DFLAG_NAME_ME` plus the `'named:'` status path lets a
-   client connect without a registered name and have the
-   acceptor assign one. v0.1 surfaces the acceptor-side
-   parsing but does not let the consumer *initiate* a
-   name-me handshake. Lands when a consumer (a CLI client
-   like `rizer-explorer` connecting from a build-machine
-   without an EPMD entry) needs it.
-6. **MD5 dependency posture.** OTP's dist auth is MD5; we
-   match. MD5 is broken for collision resistance but the
-   protocol uses it as a keyed PRF (cookie + challenge),
-   which the construction does not rely on collision
-   resistance for. We pull `md-5` as the cleanest
-   pure-Rust option; a `ring`-based variant is also
-   reasonable and may land if a consumer's transitive deps
-   prefer one over the other.
-7. **`Vec<DistEvent>` vs iterator return.** The current
-   surface is `Vec<DistEvent>` per `feed_bytes` call,
-   matching `rizer-epmd`'s `Vec`-returning ergonomics.
-   For the warm post-handshake path, an
-   `Iterator<Item = DistEvent>` shape avoids per-call
-   allocation. Profile-driven; lands when the warm-path
-   benchmark shows it.
-8. **Oracle scope: cross-version peers.** The probe runs
-   one OTP version (whatever `mise.toml` pins). A v0.2
-   extension that runs the probe against multiple
-   pinned OTP versions (`OTP-23`, `OTP-25`, `OTP-26`,
-   `OTP-27`) catches version-specific regressions; lands
-   when CI bandwidth permits.
-9. **`Connection` keep-alive semantics on the
-   state-machine side.** v0.1 owns no clock; the adapter's
-   timer wheel emits `send_tick()` and watches its own
-   deadlines. A future refinement could surface
-   `DistEvent::TickDeadline` driven by the state machine's
-   own logical-time input, similar to how `quinn` handles
-   timers; not earned in v0.1 because the adapter's
-   timer-wheel layer is precisely the right place for it.
+   escape hatch lands when a consumer needs to speak
+   unsupported ops without us blessing every one in
+   `DistMessage`.
+4. **`Vec<DistEvent>` vs iterator return** (deferred;
+   profile-driven). The current surface is `Vec<DistEvent>`
+   per `feed_bytes` call, matching `rizer-epmd`'s
+   `Vec`-returning ergonomics. For the warm post-handshake
+   path, an `Iterator<Item = DistEvent>` shape avoids
+   per-call allocation. Trigger: the warm-path Criterion
+   benchmark shows the allocation cost matters.
+5. **Oracle scope: cross-version peers** (deferred; probe
+   extension and CI bandwidth). The probe runs one OTP
+   version (whatever `mise.toml` pins). Running against
+   multiple pinned OTP versions (`OTP-23`, `OTP-25`,
+   `OTP-26`, `OTP-27`) catches version-specific
+   regressions. Trigger: CI bandwidth and the xtask
+   multi-version probe work.
+6. **`Connection` keep-alive semantics on the state-machine
+   side** (deferred; timer-wheel design). v0.1 owns no
+   clock; the adapter's timer wheel emits `send_tick()` and
+   watches its own deadlines. A future refinement could
+   surface `DistEvent::TickDeadline` driven by the state
+   machine's own logical-time input, similar to how `quinn`
+   handles timers. Trigger: an adapter author finds the
+   current split awkward; the timer-wheel layer is the right
+   place until then.
 
 ## Notes on design choices
 
@@ -760,20 +769,21 @@ alternatives are tempting:
   level; that does not generalise here. The streaming
   `feed_bytes(&[u8]) -> Vec<Event>` shape is the same
   pattern `quinn`, `h2`, and `rustls` use.
-- **Atom cache and fragments declared out of scope.**
-  Tempting alternatives are (a) implement both for
-  parity with OTP's defaults, or (b) implement
-  atom cache only. Both are real engineering and the
-  validation plateau (phase 5's `rizer-cluster` /
-  `rizer-explorer`) does not need them: the explorer's
-  workload is dominated by per-RPC overhead, not
-  per-atom bandwidth. Per `dist.h`, both flags are
-  *rejectable*, so a peer that respects our reject
-  emits the un-cached, un-fragmented shape and we are
-  interoperable with every modern OTP. v0.2 lifts when
-  a consumer's profile demands it. The reject path is
-  documented at the encoder (we do not declare the
-  flags) and the decoder
+- **Atom cache and fragments deferred.** Tempting
+  alternatives are (a) implement both for parity with
+  OTP's defaults, or (b) implement atom cache only. Both
+  are real engineering and the validation plateau (phase
+  5's `rizer-cluster` / `rizer-explorer`) does not need
+  them: the explorer's workload is dominated by per-RPC
+  overhead, not per-atom bandwidth. Per `dist.h`, both
+  flags are *rejectable*, so a peer that respects our
+  reject emits the un-cached, un-fragmented shape and we
+  are interoperable with every modern OTP. Both are
+  deferred with concrete engineering reasons (see Out of
+  scope above); the fixture capture and implementation
+  work are what gates them, not the absence of a consumer.
+  The reject path is documented at the encoder (we do not
+  declare the flags) and the decoder
   (`UnsupportedDistributionHeader`, `UnknownTag` for
   fragment tags).
 - **MD5 not SHA-256 for cookie digest.** The OTP source

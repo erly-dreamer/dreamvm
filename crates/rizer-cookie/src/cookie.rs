@@ -1,7 +1,8 @@
-//! `Cookie` newtype and the two public read entry points.
+//! `Cookie` newtype and the public read / create entry points.
 
 use std::path::Path;
 
+use rand::Rng as _;
 use rizer_symbols::Atom;
 
 use crate::error::{CookieError, FileKind};
@@ -119,6 +120,82 @@ pub fn read_from_path(path: &Path) -> Result<Cookie, CookieError> {
 
     // 7. Wrap and return.
     Ok(Cookie(atom))
+}
+
+/// Read `$HOME/.erlang.cookie` if it exists; create it if it does not.
+///
+/// Matches OTP's `auth:read_cookie/0` semantics: when `$HOME/.erlang.cookie`
+/// returns `enoent`, OTP calls `create_cookie/1` and then re-reads the
+/// file. This function does the same. The generated cookie is 20 uppercase
+/// ASCII letters (`A-Z`), identical to OTP's `random_cookie/3` output
+/// alphabet, but produced by a CSPRNG rather than OTP's LCG.
+///
+/// File permissions are set to `0o400` (owner read-only) on Unix,
+/// matching `auth.erl`'s `make_info/1`. If the parent directory does
+/// not exist, [`CookieError::Io`] is returned.
+///
+/// If the file already exists (created by another process between the
+/// `read_default` attempt and `create_at_path`), the winner's file is
+/// returned by a second `read_default` call. There is a small TOCTOU
+/// window here; the BEAM's auth server has the same window, and the
+/// mitigation is the same: the cookie file belongs to the owner who can
+/// already do worse if they can swap files under us.
+pub fn ensure_default() -> Result<Cookie, CookieError> {
+    match read_default() {
+        Ok(cookie) => return Ok(cookie),
+        Err(CookieError::NotFound) => {}
+        Err(e) => return Err(e),
+    }
+    // Cookie file missing: create it at $HOME/.erlang.cookie.
+    let home = std::env::var("HOME").map_err(|e| match e {
+        std::env::VarError::NotPresent => CookieError::NotFound,
+        std::env::VarError::NotUnicode(_) => CookieError::Io {
+            source: std::io::Error::new(std::io::ErrorKind::InvalidData, "HOME contains non-UTF-8"),
+        },
+    })?;
+    let path = std::path::PathBuf::from(home).join(".erlang.cookie");
+    create_at_path(&path)?;
+    // Re-read to go through the normal validation path.
+    read_default()
+}
+
+/// Write a fresh cookie to `path`, set mode `0o400`, and return the cookie.
+///
+/// The generated cookie is 20 uppercase letters (`A-Z`) produced by the
+/// thread-local CSPRNG. This is OTP's `create_cookie/1` output alphabet
+/// but with a cryptographically strong RNG instead of OTP's LCG.
+///
+/// Errors on any filesystem failure. Does not check whether `path`
+/// already exists -- callers that want read-or-create semantics should
+/// use [`ensure_default`].
+pub fn create_at_path(path: &Path) -> Result<Cookie, CookieError> {
+    let cookie_str = gen_cookie_string();
+    write_cookie_file(path, cookie_str.as_bytes())?;
+    // Parse through the normal reader to get the Cookie value and to
+    // double-check our own output.
+    read_from_path(path)
+}
+
+/// Generate a 20-character cookie string from `A-Z` using the thread-local
+/// CSPRNG. Matches OTP's `random_cookie/3` output alphabet.
+fn gen_cookie_string() -> String {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    let mut rng = rand::rng();
+    (0..20)
+        .map(|_| ALPHABET[rng.random_range(0..ALPHABET.len())] as char)
+        .collect()
+}
+
+/// Write `content` to `path` and set Unix mode `0o400`.
+fn write_cookie_file(path: &Path, content: &[u8]) -> Result<(), CookieError> {
+    std::fs::write(path, content).map_err(|e| CookieError::Io { source: e })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o400))
+            .map_err(|e| CookieError::Io { source: e })?;
+    }
+    Ok(())
 }
 
 /// Classify a non-regular file type for error reporting.

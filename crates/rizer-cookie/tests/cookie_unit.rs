@@ -7,7 +7,7 @@
 use std::io::Write as _;
 use std::path::Path;
 
-use rizer_cookie::{CookieError, read_from_path};
+use rizer_cookie::{CookieError, create_at_path, ensure_default, read_from_path};
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -365,4 +365,131 @@ fn read_atom_construction_failure_on_overlong_body() {
         matches!(err, CookieError::AtomConstruction { .. }),
         "expected AtomConstruction, got {err:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Cookie creation tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn create_at_path_writes_valid_cookie() {
+    let dir = tempfile::tempdir().expect("create temp dir");
+    let path = dir.path().join(".erlang.cookie");
+    let cookie = create_at_path(&path).expect("create_at_path should succeed");
+    let value = atom_value(&cookie);
+    // OTP's alphabet: 20 uppercase ASCII letters.
+    assert_eq!(value.len(), 20, "cookie should be 20 characters");
+    assert!(
+        value.chars().all(|c| c.is_ascii_uppercase()),
+        "cookie should be uppercase ASCII only, got {value:?}"
+    );
+}
+
+#[test]
+fn create_at_path_file_is_readable_after_create() {
+    let dir = tempfile::tempdir().expect("create temp dir");
+    let path = dir.path().join(".erlang.cookie");
+    create_at_path(&path).expect("create_at_path should succeed");
+    // The created file must round-trip through read_from_path.
+    let cookie = read_from_path(&path).expect("read_from_path after create should succeed");
+    let value = atom_value(&cookie);
+    assert_eq!(value.len(), 20);
+    assert!(value.chars().all(|c| c.is_ascii_uppercase()));
+}
+
+#[cfg(unix)]
+#[test]
+fn create_at_path_sets_mode_0o400() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().expect("create temp dir");
+    let path = dir.path().join(".erlang.cookie");
+    create_at_path(&path).expect("create_at_path should succeed");
+    let meta = std::fs::metadata(&path).expect("stat");
+    // 0o100400: regular file + owner-read-only.
+    assert_eq!(
+        meta.permissions().mode() & 0o777,
+        0o400,
+        "created cookie file should have mode 0o400"
+    );
+}
+
+/// Two consecutive create_at_path calls produce different cookies (with
+/// overwhelming probability for a CSPRNG over a 26^20 space).
+#[test]
+fn create_at_path_produces_different_cookies_each_call() {
+    let dir = tempfile::tempdir().expect("create temp dir");
+    let p1 = dir.path().join("cookie1");
+    let p2 = dir.path().join("cookie2");
+    let c1 = create_at_path(&p1).expect("first create");
+    let c2 = create_at_path(&p2).expect("second create");
+    // In the (astronomically unlikely) event they collide, the test is a
+    // false failure; accept it rather than making this deterministic.
+    assert_ne!(
+        atom_value(&c1),
+        atom_value(&c2),
+        "two CSPRNG-generated cookies should differ"
+    );
+}
+
+/// ensure_default creates the file when it is absent.
+#[test]
+fn ensure_default_creates_when_missing() {
+    let dir = tempfile::tempdir().expect("create temp dir");
+    let cookie_path = dir.path().join(".erlang.cookie");
+
+    // Sanity: file should not exist yet.
+    assert!(!cookie_path.exists());
+
+    let saved_home = std::env::var_os("HOME");
+    // SAFETY: see read_default_home_paths for the same caveat.
+    unsafe { std::env::set_var("HOME", dir.path()) };
+
+    let cookie = ensure_default().expect("ensure_default should create and return a cookie");
+    let value = atom_value(&cookie);
+
+    unsafe {
+        match saved_home {
+            Some(v) => std::env::set_var("HOME", v),
+            None => std::env::remove_var("HOME"),
+        }
+    }
+
+    assert!(
+        cookie_path.exists(),
+        "cookie file should exist after ensure_default"
+    );
+    assert_eq!(value.len(), 20);
+    assert!(value.chars().all(|c| c.is_ascii_uppercase()));
+}
+
+/// ensure_default returns the existing cookie when one is already present.
+#[test]
+fn ensure_default_reads_when_present() {
+    let dir = tempfile::tempdir().expect("create temp dir");
+    let cookie_path = dir.path().join(".erlang.cookie");
+
+    {
+        let mut f = std::fs::File::create(&cookie_path).expect("create cookie file");
+        std::io::Write::write_all(&mut f, b"EXISTINGCOOKIE").expect("write");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&cookie_path, std::fs::Permissions::from_mode(0o600))
+            .expect("set mode");
+    }
+
+    let saved_home = std::env::var_os("HOME");
+    unsafe { std::env::set_var("HOME", dir.path()) };
+
+    let cookie = ensure_default().expect("ensure_default should return existing cookie");
+
+    unsafe {
+        match saved_home {
+            Some(v) => std::env::set_var("HOME", v),
+            None => std::env::remove_var("HOME"),
+        }
+    }
+
+    assert_eq!(atom_value(&cookie), "EXISTINGCOOKIE");
 }

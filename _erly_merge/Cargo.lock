@@ -1016,6 +1016,7 @@ dependencies = [
 name = "rizer-cookie"
 version = "0.0.0"
 dependencies = [
+ "rand",
  "rizer-symbols",
  "serde",
  "tempfile",

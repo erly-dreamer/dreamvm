@@ -15,5 +15,5 @@
 mod cookie;
 mod error;
 
-pub use cookie::{Cookie, read_default, read_from_path};
+pub use cookie::{Cookie, create_at_path, ensure_default, read_default, read_from_path};
 pub use error::{CookieError, FileKind};
