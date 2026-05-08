@@ -165,6 +165,8 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("rizer-beam-format", 2),
         ("rizer-cookie", 2),
         ("rizer-erl-ast", 2),
+        // Layer 3: project introspection, EPMD client.
+        ("rizer-epmd", 3),
     ];
     entries.iter().copied().collect()
 }

@@ -1,0 +1,16 @@
+[package]
+name = "rizer-epmd"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Erlang Port Mapper Daemon (EPMD) sans-io client for the rizer toolbox."
+
+# Layer 3 per ADR 0001 / 0009. Sans-io per ADR 0002 (this crate is the
+# protocol-crate variant of the foundation cadence; runtime adapter ships
+# separately as `rizer-epmd-blocking` in phase 4).
+
+[dependencies]
+rizer-symbols = { path = "../rizer-symbols" }
+
+[dev-dependencies]
