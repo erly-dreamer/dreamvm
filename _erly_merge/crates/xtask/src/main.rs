@@ -199,6 +199,7 @@ fn layer_map() -> HashMap<&'static str, u32> {
         // Layer 5: blocking adapter crates; sit above the sans-io state
         // machines they drive.
         ("rizer-epmd-blocking", 5),
+        ("rizer-erldist-blocking", 5),
     ];
     entries.iter().copied().collect()
 }

@@ -21,43 +21,45 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Phase 4, item 20: `rizer-erldist-blocking` skeleton + body.**
+**Phase 4, item 21: cross-adapter integration test.**
 
-Scope doc landed at `docs/crates/rizer-erldist-blocking.md`.
-Implement `connect`, `DistConnection` (with `send`, `poll`,
-`peer`, `negotiated_flags`, `close`, `into_inner`, `Drop`),
-`ConnectOptions`, `TickConfig`, and `DistBlockingError`. Tick
-keepalive driven by `Instant::now()` against the configured
-`net_ticktime` / `tick_intensity`. Initiator-only for v0.1
-(acceptor flow deferred per the scope doc).
+`rizer-erldist-blocking` is ready (v0.1) and its
+`tests/realotp.rs` already exercises the full
+`epmd-blocking + erldist-blocking + rizer-rpc` stack
+against a real OTP node, ending in an
+`rpc:call(erlang, node, [])` round trip. This closes the
+phase-4 cross-adapter validation in spirit; what remains for
+this item is auditing whether a *separate* cross-adapter test
+crate is warranted or whether the existing
+`rizer-erldist-blocking/tests/realotp.rs` is the canonical
+home.
+
+Decision approach:
+- If the existing test covers the cross-adapter wiring
+  end-to-end (it does), the audit may simply confirm and
+  close phase 4 by referencing it.
+- If a separate `crates/rizer-integration/` crate is
+  warranted (for tests that span more than two adapters,
+  e.g. spawning a second OTP node), draft its scope doc
+  per ADR 0005.
 
 Definition of done:
-- `crates/rizer-erldist-blocking/` Cargo crate added at layer 5;
-  workspace `Cargo.toml` and `crates/xtask/src/main.rs::layer_map`
-  updated.
-- `connect` performs EPMD lookup via
-  `rizer-epmd-blocking::port_please`, TCP connect, and the full
-  initiator handshake.
-- Tick keepalive: `poll` sends a tick when `now - last_write_at
-  >= tick_interval`; dead-peer detection returns
-  `Err(PeerNotResponding)` after `net_ticktime`.
-- Write coalescing with `WriteBufferFull` overflow.
-- Unit tests against an in-process scripted-dist harness using
-  fixture handshake bytes from real OTP captures.
-- Integration test at `tests/realotp.rs` (`#[ignore]`-gated)
-  performs `connect` + `RegSend` round-trip against a real OTP
-  node started by the test.
-- All five gates green.
-- Scope-doc Status moves from `in-progress (scope doc only)` to
-  `ready` (Release: v0.1) and the per-crate at-a-glance row in
-  `02-roadmap.md` flips to `ready (v0.1)`.
+- Verify the realotp test in `rizer-erldist-blocking` runs
+  green against the `mise.toml`-pinned OTP toolchain.
+- Decide: existing realotp test is the cross-adapter
+  deliverable, OR a separate integration crate is needed.
+  Document the decision in this plan's Recent discoveries.
+- Phase 4 marked complete in `02-roadmap.md` (per-crate rows
+  already flipped; phase-level status update if any).
 
 ## Up next
 
-- Phase 4, item 21: cross-adapter integration test against a
-  real OTP node, wiring `rizer-epmd-blocking`,
-  `rizer-erldist-blocking`, and `rizer-rpc` together for a
-  full `rpc:call` round trip.
+- Phase 5, item 1: `rizer-cluster` scope doc.
+- Phase 5, item 2: `rizer-cluster` skeleton + body.
+- Phase 5, item 3: `rizer-explorer` scope doc.
+- Phase 5, item 4: `rizer-explorer` skeleton + body. The
+  validation app -- exercises the foundation against a real
+  cluster.
 
 ## Eventually
 

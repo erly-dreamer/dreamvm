@@ -1061,6 +1061,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "rizer-erldist-blocking"
+version = "0.0.0"
+dependencies = [
+ "md-5",
+ "rizer-epmd-blocking",
+ "rizer-erldist",
+ "rizer-etf",
+ "rizer-rpc",
+ "rizer-symbols",
+]
+
+[[package]]
 name = "rizer-etf"
 version = "0.0.0"
 dependencies = [
