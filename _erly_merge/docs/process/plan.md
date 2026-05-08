@@ -21,58 +21,50 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Audit-response + stewardship reframing pass: completing the
-remaining crates.**
+**Phase 4, item 17: `rizer-epmd-blocking` scope doc.**
 
-Five crates landed audit-response commits (symbols, etf, epmd,
-erl-ast, erldist). Code-side fidelity / safety / API fixes are
-in; gates green. Three crates still need work before phase 4
-resumes:
+The audit-response and stewardship-reframing passes closed in
+this chunk of commits. All eight foundation / protocol crates
+re-readied under the new bar (`Status: ready` + `Release: v0.1`,
+Out-of-scope reorganised into Out-of-domain + Deferred-with-
+engineering-reason, adapter-language updated, audit findings
+addressed). The roadmap at-a-glance table reflects the new
+status format across all rows.
 
-1. **`rizer-beam-format`**. The audit's structural-re-encoding
-   finding (encode() should re-emit decoded chunks from their
-   structural form, not byte-echo) was attempted in a stash
-   that broke the byte-for-byte round-trip property because the
-   re-encoder emits classic-form `AtU8` while the committed
-   fixtures are OTP 28+ long-form. Needs a focused redo that
-   preserves the input AtU8 form (classic vs long-form) on
-   re-encode, plus the rest of the audit findings (BadFormSize
-   doc/code disagreement, AtomTableMalformed error-variant
-   reorganisation, encode() Result-ification with size cap,
-   LineTable version guard, lookup_atom reference-return,
-   Decompress error type, Elixir version-tag forward-compat).
-   Scope-doc reframing also outstanding.
+What landed in this pass:
 
-2. **`rizer-rpc` scope-doc reframing + flipped in-scope work.**
-   Tool-builder test on the existing Out-of-scope entries
-   (multicall / sbcast / abcast / eval_everywhere, block_call,
-   group-leader override, on_disconnect, send-all batching).
-   Several flip in-scope; implement them before status bumps.
-   `erpc:call` stays deferred behind a concrete engineering
-   blocker (`rizer-erldist` v0.2 spawn opcodes).
+- Audit-response code commits across symbols, etf, epmd,
+  erl-ast, erldist, rpc, beam-format. Fidelity vs OTP, type-
+  invariant tightening, error-variant accuracy, perf hot-path
+  reductions, doc-vs-code corrections, dead-code removal.
+- Scope-doc reframings across all eight crates.
+- New in-scope rpc work: `Rpc::block_call`,
+  `Rpc::call_with_gleader`, `Rpc::on_disconnect`. `multicall`
+  family classified out-of-domain in rizer-rpc with a pointer
+  at the anticipated `rizer-cluster`.
+- New in-scope cookie work: `ensure_default`, `create_at_path`
+  (CSPRNG-backed cookie generation matching OTP's alphabet).
+- New Elixir `Dbgi` real fixture for rizer-beam-format.
+- A code-review pass on the first half of the diff caught:
+  dead `BadIdentity` variant (removed), too-lenient compressed-
+  zlib test (tightened), erldist oracle scenario-presence
+  guard (added per-scenario name lookup), compressed-encode
+  deferral wording (rewritten to lead with the measurement gap).
 
-3. **`rizer-cookie` scope-doc reframing.** Smaller surface --
-   primarily evaluating cookie auto-creation, `-setcookie`
-   plumbing, and env-var sources against the tool-builder test.
-   Status field rename + adapter-language polish.
+One audit finding deferred with a concrete engineering reason:
+`rizer-beam-format`'s structural re-encode of decoded chunks
+(AtU8, ExpT, ImpT, LocT, Line, LitT). Preserving byte-for-byte
+round-trip requires tracking the per-chunk wire form (classic
+vs OTP 28+ long-form `AtU8`; OTP 27 compressed vs OTP 28+
+uncompressed `LitT`); concrete blocker on the borrowed-vs-
+owned `ParsedBeam` ownership shape (open question 1 in the
+scope doc).
 
-In-flight scope-doc reframing: `rizer-erl-ast` and
-`rizer-erldist` got code-side fixes only; the Status field
-rename, Out-of-scope reorganisation, and adapter-language
-update are pending follow-ons.
-
-Remaining wrap-up after the three crates land:
-
-- `02-roadmap.md` per-crate at-a-glance row refresh.
-- Fresh-eyes code-review pass over the cumulative audit-
-  response diff (loop step Q9 over the multi-commit chunk).
-
-Phase 4 (`rizer-epmd-blocking`, `rizer-erldist-blocking`,
-adapter integration) resumes after the wrap-up.
+Phase 4 picks `rizer-epmd-blocking` first per the roadmap's
+lightest-adapter-first rationale.
 
 ## Up next
 
-- Phase 4, item 17: `rizer-epmd-blocking` scope doc.
 - Phase 4, item 18: `rizer-epmd-blocking` skeleton + body.
 - Phase 4, item 19: `rizer-erldist-blocking` scope doc.
 - Phase 4, item 20: `rizer-erldist-blocking` skeleton + body.

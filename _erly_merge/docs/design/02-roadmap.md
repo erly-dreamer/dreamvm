@@ -545,14 +545,14 @@ application surfaces.
 
 | Crate                          | Tier | Phase | Status |
 | ------------------------------ | ---- | ----- | ------ |
-| `rizer-symbols`                | 1    | 1     | v0.1 ready  |
-| `rizer-etf`                    | 2    | 2     | v0.1 ready  |
+| `rizer-symbols`                | 1    | 1     | ready (v0.1) |
+| `rizer-etf`                    | 2    | 2     | ready (v0.1) |
 | `rizer-beam-format`            | 2    | 2     | ready (v0.1) |
 | `rizer-erl-ast`                | 2    | 2     | ready (v0.1) |
-| `rizer-cookie`                 | 2    | 2     | v0.1 ready  |
-| `rizer-epmd`                   | 3    | 3     | v0.1 ready  |
-| `rizer-erldist`                | 4    | 3     | v0.1 ready  |
-| `rizer-rpc`                    | 4    | 3     | v0.1 ready  |
+| `rizer-cookie`                 | 2    | 2     | ready (v0.1) |
+| `rizer-epmd`                   | 3    | 3     | ready (v0.1) |
+| `rizer-erldist`                | 4    | 3     | ready (v0.1) |
+| `rizer-rpc`                    | 4    | 3     | ready (v0.1) |
 | `rizer-epmd-blocking`          | 4    | 4     | not started |
 | `rizer-erldist-blocking`       | 5    | 4     | not started |
 | `rizer-cluster`                | 6    | 5     | not started |
