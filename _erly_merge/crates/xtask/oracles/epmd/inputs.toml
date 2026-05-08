@@ -1,0 +1,106 @@
+# inputs.toml -- curated rizer-epmd oracle inputs.
+#
+# Each entry describes one EPMD operation and its parameters. The xtask
+# serialises each entry to a TSV line, passes it to probe.erl, and
+# collects the wire bytes the real EPMD exchanges for that operation.
+#
+# Schema per entry:
+#   description    -- unique human-readable label (used as oracle key)
+#   op             -- "register" | "port_please" | "names" | "kill"
+#   name           -- (register) short node name
+#   port           -- (register) u16 listen port
+#   node_type      -- (register) "Normal" or "Hidden"
+#   highest_version-- (register) u16
+#   lowest_version -- (register) u16
+#   extra_hex      -- (register) hex bytes for the extra field (empty = "")
+#   target         -- (port_please) name to look up
+#   preregister    -- list of {name, port} to register before the op
+#
+# Adding an input here and running `cargo xtask gen-epmd-oracle` is
+# the only sanctioned way to grow the committed oracle. See ADR 0008.
+
+# ---------------------------------------------------------------------------
+# register
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "register_normal_foo"
+op = "register"
+name = "foo"
+port = 5555
+node_type = "Normal"
+highest_version = 6
+lowest_version = 6
+extra_hex = ""
+preregister = []
+
+[[input]]
+description = "register_hidden_secret"
+op = "register"
+name = "secret"
+port = 6000
+node_type = "Hidden"
+highest_version = 6
+lowest_version = 6
+extra_hex = ""
+preregister = []
+
+# ---------------------------------------------------------------------------
+# port_please
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "port_lookup_found_alpha"
+op = "port_please"
+target = "alpha"
+preregister = [{name = "alpha", port = 5556}]
+
+[[input]]
+description = "port_lookup_absent_ghost"
+op = "port_please"
+target = "ghost"
+preregister = []
+
+# ---------------------------------------------------------------------------
+# names
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "names_empty_cluster"
+op = "names"
+preregister = []
+
+[[input]]
+description = "names_three_node_cluster"
+op = "names"
+preregister = [
+    {name = "alpha", port = 5556},
+    {name = "beta",  port = 5557},
+    {name = "gamma", port = 5558},
+]
+
+# ---------------------------------------------------------------------------
+# long name
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "port_lookup_long_name"
+op = "port_please"
+target = "thisisanodewithanamenearthe255bytecaplongnameforexercisingthelengthfieldaccountingincludingsomemoredatatofillitupabitmore"
+preregister = [
+    {name = "thisisanodewithanamenearthe255bytecaplongnameforexercisingthelengthfieldaccountingincludingsomemoredatatofillitupabitmore", port = 5559}
+]
+
+# ---------------------------------------------------------------------------
+# kill
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "kill_ok_empty_cluster"
+op = "kill"
+preregister = []
+
+[[input]]
+description = "kill_no_with_node"
+op = "kill"
+preregister = [{name = "alpha", port = 5556}]

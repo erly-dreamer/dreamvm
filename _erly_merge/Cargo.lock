@@ -976,6 +976,10 @@ dependencies = [
 [[package]]
 name = "rizer-epmd"
 version = "0.0.0"
+dependencies = [
+ "serde",
+ "toml 0.8.23",
+]
 
 [[package]]
 name = "rizer-erl-ast"

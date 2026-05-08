@@ -18,3 +18,7 @@ description = "Erlang Port Mapper Daemon (EPMD) sans-io client for the rizer too
 # (e.g. an interning feature flag for repeated NAMES_RESP entries).
 
 [dev-dependencies]
+# serde + toml for parsing the committed epmd_oracle.toml in
+# tests/epmd_oracle.rs (ADR 0008 differential test).
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
