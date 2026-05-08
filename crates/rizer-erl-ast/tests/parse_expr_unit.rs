@@ -163,7 +163,7 @@ fn expr_big_integer() {
 #[test]
 fn expr_float() {
     use rizer_etf::EtfFloat;
-    let f = EtfFloat::from(2.71_f64);
+    let f = EtfFloat::try_from(2.71_f64).unwrap();
     let term = Term::Tuple(vec![term_atom("float"), small_int(1), Term::Float(f)]);
     let expr = parse_expr(term).unwrap();
     assert_eq!(

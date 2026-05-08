@@ -1,7 +1,6 @@
 //! Parser errors.
 
 use std::fmt;
-use std::num::TryFromIntError;
 
 use rizer_symbols::{Atom, AtomError};
 
@@ -25,6 +24,11 @@ pub enum ParseError {
     },
     /// Expected an integer at this position; got something else.
     ExpectedInteger {
+        /// Description of what was actually seen.
+        got: TermDescription,
+    },
+    /// Expected a float at this position; got something else.
+    ExpectedFloat {
         /// Description of what was actually seen.
         got: TermDescription,
     },
@@ -80,10 +84,26 @@ pub enum ParseError {
     /// A value claiming to fit a narrower width didn't (arity
     /// overflow, line number out of range, etc.).
     BadIntegerWidth {
-        /// Underlying conversion error.
-        source: TryFromIntError,
         /// Where the conversion was attempted.
         context: &'static str,
+    },
+    /// Negation of an integer literal overflowed (e.g. negating
+    /// `i64::MIN`).
+    IntegerOverflow {
+        /// Where the overflow was detected.
+        context: &'static str,
+    },
+    /// An integer value used as a string codepoint exceeded `u32`
+    /// range.
+    CodepointOutOfRange,
+    /// An integer value in a string's codepoint list is not a valid
+    /// Unicode scalar (e.g., a surrogate or a value above
+    /// `0x10FFFF`). Erlang permits arbitrary non-negative integers in
+    /// string literals; converting them to a Rust `String` requires
+    /// valid Unicode codepoints.
+    InvalidCodepoint {
+        /// The offending codepoint value.
+        value: u32,
     },
     /// `-module/1` not present in the form list. v0.1 treats this
     /// as fatal.
@@ -163,11 +183,6 @@ pub enum TermDescription {
     Export,
     /// `NEW_FUN_EXT` (a compiled-fun reference).
     NewFun,
-    /// String (legacy `STRING_EXT`).
-    String {
-        /// Byte length.
-        bytes: usize,
-    },
 }
 
 impl fmt::Display for TermDescription {
@@ -190,7 +205,6 @@ impl fmt::Display for TermDescription {
             TermDescription::Reference => f.write_str("reference"),
             TermDescription::Export => f.write_str("export"),
             TermDescription::NewFun => f.write_str("new_fun"),
-            TermDescription::String { bytes } => write!(f, "string({bytes})"),
         }
     }
 }
@@ -201,6 +215,7 @@ impl fmt::Display for ParseError {
             ParseError::ExpectedTuple { got } => write!(f, "expected tuple, got {got}"),
             ParseError::ExpectedAtom { got } => write!(f, "expected atom, got {got}"),
             ParseError::ExpectedInteger { got } => write!(f, "expected integer, got {got}"),
+            ParseError::ExpectedFloat { got } => write!(f, "expected float, got {got}"),
             ParseError::ExpectedList { got } => write!(f, "expected list, got {got}"),
             ParseError::ExpectedString { got } => {
                 write!(f, "expected string-shaped term, got {got}")
@@ -217,8 +232,17 @@ impl fmt::Display for ParseError {
             ParseError::UnknownTypeTag { tag } => write!(f, "unknown type tag `{tag}`"),
             ParseError::BadAnnotation { source } => write!(f, "bad ANNO: {source}"),
             ParseError::BadAtomInForm { source } => write!(f, "bad atom in form: {source}"),
-            ParseError::BadIntegerWidth { source, context } => {
-                write!(f, "integer width ({context}): {source}")
+            ParseError::BadIntegerWidth { context } => {
+                write!(f, "integer width overflow ({context})")
+            }
+            ParseError::IntegerOverflow { context } => {
+                write!(f, "integer overflow ({context})")
+            }
+            ParseError::CodepointOutOfRange => {
+                f.write_str("string codepoint value exceeds u32 range")
+            }
+            ParseError::InvalidCodepoint { value } => {
+                write!(f, "invalid Unicode codepoint 0x{value:x} in string")
             }
             ParseError::ModuleAttributeMissing => f.write_str("-module attribute missing"),
             ParseError::DuplicateModuleAttribute => f.write_str("duplicate -module attribute"),
@@ -235,7 +259,6 @@ impl std::error::Error for ParseError {
         match self {
             ParseError::BadAnnotation { source } => Some(source),
             ParseError::BadAtomInForm { source } => Some(source),
-            ParseError::BadIntegerWidth { source, .. } => Some(source),
             _ => None,
         }
     }

@@ -617,7 +617,7 @@ fn print_expr_float() {
         clauses: vec![fn_clause(
             vec![],
             vec![Expr::Float {
-                value: EtfFloat(2.5),
+                value: EtfFloat::try_from(2.5_f64).unwrap(),
                 anno: anno(),
             }],
         )],
@@ -1669,4 +1669,131 @@ fn print_qualifier_filter() {
     assert!(out.contains("||"), "got: {out}");
     assert!(out.contains("<-"), "got: {out}");
     assert!(out.contains(">"), "got: {out}");
+}
+
+// ---------------------------------------------------------------------------
+// Map comprehension MapEntryKind: Exact entries must emit `:=`, not `=>`
+// ---------------------------------------------------------------------------
+
+#[test]
+fn print_mc_exact_entry_emits_walrus() {
+    // Build: #{ K := V || ... }  -- a map comprehension with an Exact entry.
+    let form = Form::Function {
+        name: a("f"),
+        arity: 0,
+        clauses: vec![fn_clause(
+            vec![],
+            vec![Expr::Mc {
+                entries: vec![MapEntry {
+                    kind: MapEntryKind::Exact,
+                    key: atom_expr("k"),
+                    value: atom_expr("v"),
+                    anno: anno(),
+                }],
+                qualifiers: vec![Qualifier::Filter {
+                    expr: Box::new(atom_expr("true")),
+                    anno: anno(),
+                }],
+                anno: anno(),
+            }],
+        )],
+        anno: anno(),
+    };
+    let out = print_form(&form);
+    // Exact entries must use `:=`, not `=>`.
+    assert!(
+        out.contains(":="),
+        "mc exact entry should emit ':=', got: {out}"
+    );
+    assert!(
+        !out.contains("k => v"),
+        "mc exact entry must not emit '=>', got: {out}"
+    );
+}
+
+#[test]
+fn print_mc_assoc_entry_emits_arrow() {
+    let form = Form::Function {
+        name: a("f"),
+        arity: 0,
+        clauses: vec![fn_clause(
+            vec![],
+            vec![Expr::Mc {
+                entries: vec![MapEntry {
+                    kind: MapEntryKind::Assoc,
+                    key: atom_expr("k"),
+                    value: atom_expr("v"),
+                    anno: anno(),
+                }],
+                qualifiers: vec![Qualifier::Filter {
+                    expr: Box::new(atom_expr("true")),
+                    anno: anno(),
+                }],
+                anno: anno(),
+            }],
+        )],
+        anno: anno(),
+    };
+    let out = print_form(&form);
+    assert!(
+        out.contains("=>"),
+        "mc assoc entry should emit '=>', got: {out}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// String printer: printable ASCII stays in quoted form; control characters
+// and non-ASCII fall back to the integer-list representation.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn print_string_printable_ascii_stays_quoted() {
+    // A plain ASCII string with no control chars should stay as "...".
+    let form = Form::Function {
+        name: a("f"),
+        arity: 0,
+        clauses: vec![fn_clause(
+            vec![],
+            vec![Expr::String {
+                value: vec![b'h' as u32, b'i' as u32],
+                anno: anno(),
+            }],
+        )],
+        anno: anno(),
+    };
+    let out = print_form(&form);
+    assert!(
+        out.contains("\"hi\""),
+        "plain ASCII string should stay quoted, got: {out}"
+    );
+}
+
+#[test]
+fn print_string_control_char_falls_back_to_integer_list() {
+    // A string containing a control character (e.g. NUL = 0) must not
+    // be placed inside double-quotes -- it falls back to the integer-list
+    // representation [0] so the output is always syntactically safe.
+    let form = Form::Function {
+        name: a("f"),
+        arity: 0,
+        clauses: vec![fn_clause(
+            vec![],
+            vec![Expr::String {
+                value: vec![0u32], // NUL -- not printable ASCII
+                anno: anno(),
+            }],
+        )],
+        anno: anno(),
+    };
+    let out = print_form(&form);
+    // Must not be inside a double-quoted string literal.
+    assert!(
+        !out.contains('"'),
+        "control char should not appear in a quoted string, got: {out}"
+    );
+    // Must appear as the integer-list fallback [0].
+    assert!(
+        out.contains("[0]"),
+        "control char should fall back to integer-list representation, got: {out}"
+    );
 }

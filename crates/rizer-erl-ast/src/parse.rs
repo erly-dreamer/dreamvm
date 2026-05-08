@@ -65,9 +65,10 @@ pub fn parse_forms(forms: Term) -> Result<Module, ParseError> {
 /// exploration, and consumers that want to validate one form at a
 /// time without building a full [`Module`].
 pub fn parse_form(term: Term) -> Result<Form, ParseError> {
-    // Dispatch on the tuple tag.
-    let tag = match tuple_tag(&term) {
-        Some(t) => t.as_str().to_owned(),
+    // Dispatch on the tuple tag -- borrow the tag to avoid allocating a
+    // String on every form dispatch.
+    let tag_str = match tuple_tag(&term) {
+        Some(t) => t.as_str(),
         None => {
             // If it's not a tagged tuple at all, describe what we got.
             return Err(ParseError::ExpectedTuple {
@@ -76,7 +77,7 @@ pub fn parse_form(term: Term) -> Result<Form, ParseError> {
         }
     };
 
-    match tag.as_str() {
+    match tag_str {
         "attribute" => parse_attribute_form(term),
         "function" => parse_function_form(term),
         "eof" => parse_eof_form(term),
@@ -257,7 +258,7 @@ fn parse_record_attribute(anno: crate::anno::Anno, value: Term) -> Result<Form, 
 fn parse_record_field_decl(term: Term) -> Result<RecordFieldDecl, ParseError> {
     // Peek at the tag to decide between typed_record_field and record_field.
     let tag_str = match tuple_tag(&term) {
-        Some(a) => a.as_str().to_owned(),
+        Some(a) => a.as_str(),
         None => {
             return Err(ParseError::ExpectedTuple {
                 got: describe(&term),
@@ -265,7 +266,7 @@ fn parse_record_field_decl(term: Term) -> Result<RecordFieldDecl, ParseError> {
         }
     };
 
-    match tag_str.as_str() {
+    match tag_str {
         "typed_record_field" => {
             // {typed_record_field, RecordFieldShape, FieldType}
             let mut elems = expect_tuple_arity(term, 3, "typed_record_field")?;

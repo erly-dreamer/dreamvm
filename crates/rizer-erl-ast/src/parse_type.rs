@@ -32,7 +32,7 @@ use crate::type_expr::{FunctionTypeShape, ListKind, TypeConstraint, TypeExpr};
 #[doc(hidden)]
 pub fn parse_type_expr(term: Term) -> Result<TypeExpr, ParseError> {
     let tag = match tuple_tag(&term) {
-        Some(t) => t.as_str().to_owned(),
+        Some(t) => t.as_str(),
         None => {
             return Err(ParseError::ExpectedTuple {
                 got: describe(&term),
@@ -40,7 +40,7 @@ pub fn parse_type_expr(term: Term) -> Result<TypeExpr, ParseError> {
         }
     };
 
-    match tag.as_str() {
+    match tag {
         "var" => parse_type_var(term),
         "atom" => parse_type_atom(term),
         "integer" => parse_type_integer(term),
@@ -68,9 +68,10 @@ pub fn parse_type_expr(term: Term) -> Result<TypeExpr, ParseError> {
 /// `pub` to support integration tests; not part of the stable API.
 #[doc(hidden)]
 pub fn parse_function_type(term: Term) -> Result<FunctionType, ParseError> {
-    // Peek at the tag to decide which shape we have.
+    // Peek at the tag to decide which shape we have -- borrow &str to
+    // avoid String allocation on the hot path.
     let tag = match tuple_tag(&term) {
-        Some(t) => t.as_str().to_owned(),
+        Some(t) => t.as_str(),
         None => {
             return Err(ParseError::ExpectedTuple {
                 got: describe(&term),
@@ -88,7 +89,7 @@ pub fn parse_function_type(term: Term) -> Result<FunctionType, ParseError> {
     // Peek at the type name (3rd element of the tuple).
     let type_name = match &term {
         Term::Tuple(elems) if elems.len() >= 3 => match &elems[2] {
-            Term::Atom(a) => a.as_str().to_owned(),
+            Term::Atom(a) => a.as_str(),
             _ => {
                 return Err(ParseError::ExpectedAtom {
                     got: describe(&elems[2]),
@@ -102,7 +103,7 @@ pub fn parse_function_type(term: Term) -> Result<FunctionType, ParseError> {
         }
     };
 
-    match type_name.as_str() {
+    match type_name {
         "bounded_fun" => parse_bounded_fun(term),
         "fun" => parse_unbounded_fun_type(term),
         other => {
@@ -229,16 +230,24 @@ fn parse_type_op(term: Term) -> Result<TypeExpr, ParseError> {
             // positions only puts integer expressions under `op`.
             return match operand_term {
                 Term::Tuple(_) => match parse_type_expr(operand_term)? {
-                    TypeExpr::Integer { value, .. } => Ok(TypeExpr::Integer {
-                        value: -value,
-                        anno,
-                    }),
+                    TypeExpr::Integer { value, .. } => {
+                        let negated = value.checked_neg().ok_or(ParseError::IntegerOverflow {
+                            context: "type_negated_integer",
+                        })?;
+                        Ok(TypeExpr::Integer {
+                            value: negated,
+                            anno,
+                        })
+                    }
                     _ => Err(ParseError::UnknownTypeTag { tag: op_atom }),
                 },
                 other => {
                     let value = expect_integer_i64(other, "type_negated_integer")?;
+                    let negated = value.checked_neg().ok_or(ParseError::IntegerOverflow {
+                        context: "type_negated_integer",
+                    })?;
                     Ok(TypeExpr::Integer {
-                        value: -value,
+                        value: negated,
                         anno,
                     })
                 }
@@ -351,10 +360,11 @@ fn parse_user_type(term: Term) -> Result<TypeExpr, ParseError> {
 // ---------------------------------------------------------------------------
 
 fn parse_type_tag(term: Term) -> Result<TypeExpr, ParseError> {
-    // Inspect the 3rd element (index 2) for the type name.
+    // Inspect the 3rd element (index 2) for the type name -- borrow &str
+    // to avoid a String allocation on every type dispatch.
     let type_name = match &term {
         Term::Tuple(elems) if elems.len() >= 3 => match &elems[2] {
-            Term::Atom(a) => a.as_str().to_owned(),
+            Term::Atom(a) => a.as_str(),
             other => {
                 return Err(ParseError::ExpectedAtom {
                     got: describe(other),
@@ -368,7 +378,7 @@ fn parse_type_tag(term: Term) -> Result<TypeExpr, ParseError> {
         }
     };
 
-    match type_name.as_str() {
+    match type_name {
         "range" => parse_type_range(term),
         "binary" => parse_type_binary(term),
         "union" => parse_type_union(term),

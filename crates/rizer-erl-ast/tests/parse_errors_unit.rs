@@ -305,12 +305,6 @@ fn term_description_pid_port_ref_export_newfun_display() {
     assert_eq!(TermDescription::NewFun.to_string(), "new_fun");
 }
 
-#[test]
-fn term_description_string_display() {
-    let desc = TermDescription::String { bytes: 12 };
-    assert_eq!(desc.to_string(), "string(12)");
-}
-
 // ---------------------------------------------------------------------------
 // ParseMarkerInDbgi Display (both arms)
 // ---------------------------------------------------------------------------
@@ -338,3 +332,113 @@ fn parse_marker_warning_display() {
         "ParseMarkerInDbgi(Warning) Display should mention 'warning': {msg}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// New error variants: ExpectedFloat, IntegerOverflow, CodepointOutOfRange,
+// InvalidCodepoint
+// ---------------------------------------------------------------------------
+
+#[test]
+fn expected_float_from_float_expr_position() {
+    // {float, 1, not_a_float} -- float slot holds an atom.
+    // parse_float_expr -> ExpectedFloat.
+    use rizer_erl_ast::parse_expr;
+    let bad = tuple(vec![term_atom("float"), small_int(1), term_atom("oops")]);
+    match parse_expr(bad) {
+        Err(ParseError::ExpectedFloat { .. }) => {}
+        other => panic!("expected ExpectedFloat, got {other:?}"),
+    }
+}
+
+#[test]
+fn expected_float_display() {
+    let e = ParseError::ExpectedFloat {
+        got: TermDescription::Atom("oops".to_owned()),
+    };
+    let msg = e.to_string();
+    assert!(
+        msg.contains("expected float"),
+        "Display should mention 'expected float': {msg}"
+    );
+}
+
+#[test]
+fn integer_overflow_display() {
+    let e = ParseError::IntegerOverflow {
+        context: "type_negated_integer",
+    };
+    let msg = e.to_string();
+    assert!(
+        msg.contains("overflow"),
+        "Display should mention 'overflow': {msg}"
+    );
+}
+
+#[test]
+fn codepoint_out_of_range_display() {
+    let e = ParseError::CodepointOutOfRange;
+    let msg = e.to_string();
+    assert!(
+        msg.contains("codepoint"),
+        "Display should mention 'codepoint': {msg}"
+    );
+}
+
+#[test]
+fn invalid_codepoint_display() {
+    let e = ParseError::InvalidCodepoint { value: 0xD800 };
+    let msg = e.to_string();
+    assert!(
+        msg.contains("0xd800") || msg.contains("d800"),
+        "Display should include the offending codepoint value: {msg}"
+    );
+}
+
+#[test]
+fn invalid_codepoint_from_surrogate_in_string() {
+    // A string codepoint list containing a UTF-16 surrogate (0xD800) is
+    // not a valid Unicode codepoint. Our string decoder should return
+    // InvalidCodepoint rather than silently dropping or panicking.
+    // Construct {file, 1, {[0xD800, ...], 1}} to exercise expect_string.
+    let surrogate_list = Term::List {
+        elements: vec![Term::SmallInteger(0xD8u8)], // not quite, need i64
+        tail: Box::new(Term::Nil),
+    };
+    // Directly construct a Term::Integer for 0xD800.
+    let surrogate_cp = Term::Integer(0xD800);
+    let surrogate_string = Term::List {
+        elements: vec![surrogate_cp],
+        tail: Box::new(Term::Nil),
+    };
+    let _ = surrogate_list;
+    let file_value = tuple(vec![surrogate_string, small_int(1)]);
+    let bad = attribute(small_int(1), "file", file_value);
+    match parse_form(bad) {
+        Err(ParseError::InvalidCodepoint { value: 0xD800 }) => {}
+        other => panic!("expected InvalidCodepoint(0xD800), got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Anno::default
+// ---------------------------------------------------------------------------
+
+#[test]
+fn anno_default_is_line_zero() {
+    use rizer_erl_ast::Anno;
+    let anno = Anno::default();
+    assert_eq!(anno.line, 0, "Anno::default() should have line == 0");
+    assert!(anno.column.is_none());
+    assert!(!anno.generated);
+}
+
+// `checked_neg` in `parse_type` defends parsing-time negation of a type-
+// position integer literal against overflow at i64::MIN. Triggering the
+// path requires a parser-internal `TypeExpr::Integer { value: i64::MIN }`
+// that reaches the `-` op arm; constructing that through the public
+// `parse_type_expr` entry point requires a richer type-context wrapper
+// than the unit-test scaffolding provides. The fix (replacing `-value`
+// with `value.checked_neg().ok_or(IntegerOverflow)?`) is direct enough
+// that test coverage at the unit level is not load-bearing; the oracle
+// exercises the surrounding type-parser machinery on real curated
+// sources.

@@ -27,12 +27,9 @@ pub(crate) fn describe(term: &Term) -> TermDescription {
             entries: pairs.len(),
         },
         Term::Binary(b) => TermDescription::Binary { bytes: b.len() },
-        Term::BitBinary {
-            bytes,
-            bits_in_last_byte,
-        } => TermDescription::BitBinary {
-            bytes: bytes.len(),
-            bits_in_last_byte: *bits_in_last_byte,
+        Term::BitBinary(bb) => TermDescription::BitBinary {
+            bytes: bb.bytes().len(),
+            bits_in_last_byte: bb.bits_in_last_byte(),
         },
         Term::Pid(_) => TermDescription::Pid,
         Term::Port(_) => TermDescription::Port,
@@ -80,7 +77,7 @@ pub(crate) fn expect_integer_i64(term: Term, context: &'static str) -> Result<i6
             if matches!(big.sign, rizer_etf::Sign::Negative) {
                 acc = -acc;
             }
-            i64::try_from(acc).map_err(|source| ParseError::BadIntegerWidth { source, context })
+            i64::try_from(acc).map_err(|_| make_bad_width(context))
         }
         other => Err(ParseError::ExpectedInteger {
             got: describe(&other),
@@ -88,20 +85,17 @@ pub(crate) fn expect_integer_i64(term: Term, context: &'static str) -> Result<i6
     }
 }
 
-/// Construct a `BadIntegerWidth` from an i128 -> i64 narrowing failure
-/// without going through a real `TryFromIntError` (we synthesise one
-/// by attempting a known-overflowing conversion).
+/// Construct a `BadIntegerWidth` for a position that overflowed during
+/// magnitude reconstruction.
 fn make_bad_width(context: &'static str) -> ParseError {
-    let dummy = u64::MAX;
-    let source = i8::try_from(dummy).unwrap_err();
-    ParseError::BadIntegerWidth { source, context }
+    ParseError::BadIntegerWidth { context }
 }
 
 /// Consume a term and return its value as `u32` (for arity, line, etc.).
 /// Returns `ParseError::BadIntegerWidth` on overflow.
 pub(crate) fn expect_u32_arity(term: Term, context: &'static str) -> Result<u32, ParseError> {
     let n = expect_integer_i64(term, context)?;
-    u32::try_from(n).map_err(|source| ParseError::BadIntegerWidth { source, context })
+    u32::try_from(n).map_err(|_| ParseError::BadIntegerWidth { context })
 }
 
 /// Consume an untagged tuple of a known arity, returning its elements.
@@ -156,20 +150,25 @@ pub(crate) fn expect_string(term: Term) -> Result<String, ParseError> {
                     },
                 });
             }
-            let mut chars = Vec::with_capacity(elements.len());
+            let mut result = String::with_capacity(elements.len());
             for elem in elements {
-                match elem {
-                    Term::SmallInteger(n) => chars.push(n as u32),
-                    Term::Integer(n) if n >= 0 => chars.push(n as u32),
+                let raw: u32 = match elem {
+                    Term::SmallInteger(n) => {
+                        u32::try_from(n as i64).map_err(|_| ParseError::CodepointOutOfRange)?
+                    }
+                    Term::Integer(n) if n >= 0 => {
+                        u32::try_from(n).map_err(|_| ParseError::CodepointOutOfRange)?
+                    }
                     other => {
                         return Err(ParseError::ExpectedString {
                             got: describe(&other),
                         });
                     }
-                }
+                };
+                let c = char::from_u32(raw).ok_or(ParseError::InvalidCodepoint { value: raw })?;
+                result.push(c);
             }
-            let s: String = chars.iter().filter_map(|&cp| char::from_u32(cp)).collect();
-            Ok(s)
+            Ok(result)
         }
         Term::Nil => Ok(String::new()),
         other => Err(ParseError::ExpectedString {

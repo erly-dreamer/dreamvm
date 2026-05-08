@@ -140,3 +140,80 @@ fn test_simple_beam_parses_to_module() {
     assert!(printed.contains("hello"), "printed output missing `hello`");
     assert!(printed.contains("add"), "printed output missing `add`");
 }
+
+// Cross-toolchain fixture: Gleam-compiled BEAM with erl_abstract_code Dbgi.
+//
+// Gleam compiles to Erlang source, which then goes through the Erlang
+// compiler. The resulting BEAM's Dbgi chunk is `erl_abstract_code`-shaped
+// just like a hand-written Erlang module. This test validates that our
+// parser handles Gleam-emitted Erlang abstract code end-to-end.
+//
+// Fixture provenance:
+//   crates/rizer-symbols/tests/fixtures/cross_lang_calls_gleam.beam
+//   Compiled by the Erlang compiler from Gleam-emitted Erlang source.
+const GLEAM_BEAM: &[u8] =
+    include_bytes!("../../rizer-symbols/tests/fixtures/cross_lang_calls_gleam.beam");
+
+#[test]
+fn gleam_compiled_beam_parses_to_module() {
+    // --- 1. Parse the BEAM IFF container. ---
+    let parsed = ParsedBeam::parse(GLEAM_BEAM)
+        .expect("ParsedBeam::parse failed on cross_lang_calls_gleam.beam");
+
+    // --- 2. Extract the Dbgi chunk. ---
+    let dbgi = parsed
+        .dbgi()
+        .expect("cross_lang_calls_gleam.beam must have a Dbgi chunk")
+        .expect("Dbgi chunk decode failed");
+
+    // --- 3. Pull out the abstract_code Term. ---
+    let abstract_code = match dbgi {
+        DebugInfo::Erlang { abstract_code, .. } => abstract_code,
+        other => {
+            // Gleam compiles through the Erlang compiler: its Dbgi is
+            // erl_abstract_code-shaped. If this fixture was compiled
+            // differently, skip rather than panic.
+            panic!(
+                "expected DebugInfo::Erlang for Gleam-compiled BEAM, got {other:?}. \
+                 Was the fixture compiled without +debug_info?"
+            );
+        }
+    };
+
+    // --- 4. Parse through rizer-erl-ast. ---
+    let module = parse_forms(abstract_code)
+        .expect("parse_forms failed on cross_lang_calls_gleam.beam abstract_code");
+
+    // --- 5. Structural assertions. ---
+    // The module must have a name (any atom) and at least one form.
+    assert!(
+        !module.name.as_str().is_empty(),
+        "Gleam module must have a non-empty name"
+    );
+    assert!(
+        !module.forms.is_empty(),
+        "Gleam module should have at least one form"
+    );
+    // At minimum, the form list must contain a -module attribute form.
+    let has_module_form = module
+        .forms
+        .iter()
+        .any(|f| matches!(f, Form::Module { .. }));
+    assert!(
+        has_module_form,
+        "Gleam module must contain a Form::Module entry; name={}",
+        module.name
+    );
+
+    // --- 6. Printer smoke test. ---
+    let printed = print_module(&module);
+    assert!(
+        !printed.is_empty(),
+        "print_module should produce non-empty output for Gleam module"
+    );
+    let expected_module_decl = format!("-module({}).", module.name);
+    assert!(
+        printed.contains(&expected_module_decl),
+        "printed output should contain '{expected_module_decl}'"
+    );
+}

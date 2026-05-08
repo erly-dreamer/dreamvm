@@ -38,9 +38,10 @@ use crate::expr::{
 #[doc(hidden)]
 pub fn parse_expr(term: Term) -> Result<Expr, ParseError> {
     // Dispatch on the tuple tag atom.  Every expression form is a tagged
-    // tuple; anything else is a shape error.
+    // tuple; anything else is a shape error.  Borrow the tag as &str to
+    // avoid allocating a String on every expression dispatch.
     let tag = match tuple_tag(&term) {
-        Some(t) => t.as_str().to_owned(),
+        Some(t) => t.as_str(),
         None => {
             return Err(ParseError::ExpectedTuple {
                 got: describe(&term),
@@ -48,7 +49,7 @@ pub fn parse_expr(term: Term) -> Result<Expr, ParseError> {
         }
     };
 
-    match tag.as_str() {
+    match tag {
         // -- Literals --------------------------------------------------------
         "atom" => parse_atom_expr(term),
         "integer" => parse_integer_expr(term),
@@ -190,7 +191,7 @@ fn parse_float_expr(term: Term) -> Result<Expr, ParseError> {
     let f_term = elems.remove(0);
     match f_term {
         Term::Float(f) => Ok(Expr::Float { value: f, anno }),
-        other => Err(ParseError::ExpectedInteger {
+        other => Err(ParseError::ExpectedFloat {
             got: describe(&other),
         }),
     }
@@ -1020,7 +1021,7 @@ fn parse_mc_expr(term: Term) -> Result<Expr, ParseError> {
 
 fn parse_qualifier(term: Term) -> Result<Qualifier, ParseError> {
     let tag = match tuple_tag(&term) {
-        Some(t) => t.as_str().to_owned(),
+        Some(t) => t.as_str(),
         None => {
             // Not a tagged tuple -> treat as filter expression. The
             // `Filter` wrapper has no anno of its own in absform; we
@@ -1035,7 +1036,7 @@ fn parse_qualifier(term: Term) -> Result<Qualifier, ParseError> {
         }
     };
 
-    match tag.as_str() {
+    match tag {
         "generate" => {
             let mut elems = untagged(term, 4, "generate")?;
             let anno = decode_anno(elems.remove(0))?;

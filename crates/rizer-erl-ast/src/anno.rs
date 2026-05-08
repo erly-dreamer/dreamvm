@@ -41,6 +41,14 @@ pub struct EndLocation {
     pub column: Option<u32>,
 }
 
+impl Default for Anno {
+    /// Construct a zero-line annotation (line `0` denotes "no source
+    /// position" per `erl_anno`).
+    fn default() -> Self {
+        Self::new(0)
+    }
+}
+
 impl Anno {
     /// Construct an annotation carrying only a line number.
     pub fn new(line: u32) -> Self {

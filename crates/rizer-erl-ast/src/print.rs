@@ -135,18 +135,32 @@ fn print_atom(p: &mut Printer, atom: &Atom) {
 /// Print a string literal `"..."`. For non-ASCII codepoints, fall back
 /// to a list-of-integers representation so the output is always safe ASCII.
 fn print_string(p: &mut Printer, codepoints: &[u32]) {
-    // If any codepoint is non-ASCII, emit a list of integers.
-    let all_ascii = codepoints.iter().all(|&cp| cp < 0x80);
-    if all_ascii {
+    // If any codepoint is non-ASCII or a non-printable control character
+    // that cannot be represented safely in a quoted Erlang string, emit a
+    // list of integers instead.
+    let all_printable_ascii = codepoints.iter().all(|&cp| (0x20..0x80).contains(&cp));
+    if all_printable_ascii {
         p.push_char('"');
         for &cp in codepoints {
             match cp {
                 34 => p.push("\\\""), // '"'
                 92 => p.push("\\\\"), // '\\'
-                10 => p.push("\\n"),  // '\n'
-                13 => p.push("\\r"),  // '\r'
-                9 => p.push("\\t"),   // '\t'
-                other => p.push_char(other as u8 as char),
+                // Control characters in the printable-ASCII range are
+                // excluded above (cp >= 0x20 guard), so these are unreachable
+                // from well-formed input; kept for completeness.
+                8 => p.push("\\b"),  // BS
+                12 => p.push("\\f"), // FF
+                10 => p.push("\\n"), // LF
+                13 => p.push("\\r"), // CR
+                9 => p.push("\\t"),  // HT
+                // cp is in 0x20..0x7F, not '"' or '\\', so it is a printable
+                // ASCII character that can be embedded safely.
+                other => {
+                    // Safety: `other` is in 0x20..0x7F (guaranteed by the
+                    // all_printable_ascii guard and the non-control-char
+                    // checks above). Cast through u8 is exact.
+                    p.push_char(char::from_u32(other).expect("guarded by all_printable_ascii"))
+                }
             }
         }
         p.push_char('"');
@@ -465,7 +479,7 @@ impl Printer {
             Term::Integer(n) => self.push(&n.to_string()),
             Term::BigInt(big) => print_bigint(self, big),
             Term::Float(f) => {
-                let v = f.0;
+                let v = f.value();
                 // Rust's Display for f64 always includes a decimal point.
                 self.push(&format!("{v}"));
             }
@@ -537,17 +551,16 @@ impl Printer {
                 self.push(&e.arity.to_string());
             }
             Term::NewFun(_) => self.push("<fun>"),
-            Term::BitBinary {
-                bytes,
-                bits_in_last_byte,
-            } => {
+            Term::BitBinary(bb) => {
+                let bytes = bb.bytes();
+                let bits_in_last_byte = bb.bits_in_last_byte();
                 self.push("<<");
                 for (i, b) in bytes.iter().enumerate() {
                     if i > 0 {
                         self.push(", ");
                     }
                     if i == bytes.len() - 1 {
-                        self.push(&format!("{}:{}", b, bits_in_last_byte));
+                        self.push(&format!("{}:{bits_in_last_byte}", b));
                     } else {
                         self.push(&b.to_string());
                     }
@@ -573,7 +586,7 @@ impl Printer {
                 print_bigint(self, value);
             }
             Expr::Float { value, .. } => {
-                let v = value.0;
+                let v = value.value();
                 self.push(&format!("{v}"));
             }
             Expr::Char { value, .. } => {
@@ -881,7 +894,10 @@ impl Printer {
                         self.push(", ");
                     }
                     self.print_expr(&e.key);
-                    self.push(" => ");
+                    match e.kind {
+                        MapEntryKind::Assoc => self.push(" => "),
+                        MapEntryKind::Exact => self.push(" := "),
+                    }
                     self.print_expr(&e.value);
                 }
                 self.push(" || ");
@@ -1269,12 +1285,4 @@ impl Printer {
             }
         }
     }
-}
-
-// ---------------------------------------------------------------------------
-// Helper: print an atom that may not be a bare atom (for type vars etc.)
-// ---------------------------------------------------------------------------
-
-fn _print_raw_atom(p: &mut Printer, atom: &Atom) {
-    p.push(atom.as_str());
 }
