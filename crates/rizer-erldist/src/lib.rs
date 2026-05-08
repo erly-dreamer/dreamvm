@@ -21,7 +21,7 @@ mod handshake;
 mod identity;
 mod message;
 
-pub use connection::{Connection, DistEvent};
+pub use connection::{Connection, DistEvent, UNSUPPORTED_OPS};
 pub use dflags::{DFlag, DFlags};
 pub use error::{AuthStage, CloseReason, DistError, IdentityKind};
 pub use handshake::{Handshake, HandshakeEvent, HandshakeState};

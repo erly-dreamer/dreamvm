@@ -13,16 +13,29 @@ use crate::{DFlags, DistError, DistMessage, IdentityKind};
 // ETF version magic byte.
 const ETF_VERSION: u8 = 131;
 
+/// Maximum inbound frame body length we will buffer.
+///
+/// 64 MiB matches a reasonable upper bound for distribution messages in
+/// practice.  OTP does not document a hard cap; this is a correctness bound
+/// that prevents runaway allocation before a byte is read from the socket.
+/// We surface `DistError::FrameLengthExceedsCap` rather than crashing or
+/// silently allocating.
+pub const MAX_FRAME_LEN: usize = 64 * 1024 * 1024;
+
 // Distribution-header tag bytes.
 const TAG_DIST_HEADER: u8 = b'D'; // 68
 const TAG_PASSTHROUGH: u8 = b'p'; // 112
 const TAG_FRAG_HEADER: u8 = b'E'; // 69
 const TAG_FRAG_CONT: u8 = b'F'; // 70
 
-// Known-but-unsupported opcodes (in enum dop but out of v0.1 scope).
-// Sources: dist.h enum dop; ops 1-3, 6-8, 19-22, 24, 26, 28, 35-36 are
-// handled; the remainder below are known-unsupported.
-const UNSUPPORTED_OPS: &[u8] = &[
+/// Known-but-unsupported opcodes (in `enum dop` per `dist.h`) that the
+/// state machine surfaces as [`DistEvent::UnsupportedOp`] rather than
+/// treating as a protocol error.
+///
+/// Ops 1-3, 6-8, 19-22, 24, 26, 28, 35-36 are handled by v0.1.
+/// The remainder (listed here) are decoded as no-ops that leave the
+/// connection open.
+pub const UNSUPPORTED_OPS: &[u8] = &[
     4, // DOP_UNLINK (obsolete since OTP 26)
     // 5 is not in the enum ("was here, can be reused") -- treated as BadOp
     12, // DOP_SEND_TT
@@ -144,19 +157,44 @@ impl Connection {
                 break;
             }
 
-            let len = u32::from_be_bytes([
+            let len_u32 = u32::from_be_bytes([
                 self.buffer[0],
                 self.buffer[1],
                 self.buffer[2],
                 self.buffer[3],
-            ]) as usize;
+            ]);
 
-            if len == 0 {
+            if len_u32 == 0 {
                 // Tick frame: 4 bytes of zero.
                 events.push(DistEvent::Tick);
                 self.buffer.drain(..4);
                 continue;
             }
+
+            // Guard against runaway allocation: reject frames that exceed the cap
+            // before touching the rest of the buffer.  `usize::try_from` is
+            // infallible on 64-bit; on 32-bit a u32 > usize::MAX is also caught.
+            let len = match usize::try_from(len_u32) {
+                Ok(n) if n <= MAX_FRAME_LEN => n,
+                Ok(n) => {
+                    let err = DistError::FrameLengthExceedsCap {
+                        declared: n,
+                        cap: MAX_FRAME_LEN,
+                    };
+                    events.push(DistEvent::BadFrame { source: err });
+                    self.failed = true;
+                    return events;
+                }
+                Err(_) => {
+                    let err = DistError::FrameLengthExceedsCap {
+                        declared: len_u32 as usize,
+                        cap: MAX_FRAME_LEN,
+                    };
+                    events.push(DistEvent::BadFrame { source: err });
+                    self.failed = true;
+                    return events;
+                }
+            };
 
             if self.buffer.len() < 4 + len {
                 // Not enough bytes yet; wait for more.
@@ -219,7 +257,8 @@ impl Connection {
         }
 
         // Frame: [len:u32 big-endian][body]
-        let len = body.len() as u32;
+        let len =
+            u32::try_from(body.len()).map_err(|_| DistError::FrameTooLarge { len: body.len() })?;
         let mut frame = Vec::with_capacity(4 + body.len());
         frame.extend_from_slice(&len.to_be_bytes());
         frame.extend_from_slice(&body);
@@ -364,9 +403,8 @@ fn extract_op_u8(term: &Term) -> Result<u8, DistError> {
 fn extract_pid(term: &Term) -> Result<Pid, DistError> {
     match term {
         Term::Pid(p) => Ok(p.clone()),
-        _ => Err(DistError::BadIdentity {
-            kind: IdentityKind::Pid,
-            source: rizer_symbols::ConstructionError::ReservedCreation,
+        _ => Err(DistError::IdentityKindMismatch {
+            expected: IdentityKind::Pid,
         }),
     }
 }
@@ -375,9 +413,8 @@ fn extract_pid(term: &Term) -> Result<Pid, DistError> {
 fn extract_ref(term: &Term) -> Result<Ref, DistError> {
     match term {
         Term::Reference(r) => Ok(r.clone()),
-        _ => Err(DistError::BadIdentity {
-            kind: IdentityKind::Reference,
-            source: rizer_symbols::ConstructionError::ReservedCreation,
+        _ => Err(DistError::IdentityKindMismatch {
+            expected: IdentityKind::Reference,
         }),
     }
 }

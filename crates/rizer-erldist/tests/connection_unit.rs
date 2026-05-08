@@ -103,12 +103,13 @@ use rizer_erldist::{Handshake, HandshakeEvent, HandshakeIdentity, HandshakeRole}
 use rizer_symbols::NodeName;
 
 fn make_test_identity(name: &str, creation: u32, role: HandshakeRole) -> HandshakeIdentity {
-    HandshakeIdentity {
-        node_name: NodeName::parse(name).expect("valid node name"),
+    HandshakeIdentity::try_new(
+        NodeName::parse(name).expect("valid node name"),
         creation,
         role,
-        dflags: DFlags::default(),
-    }
+        DFlags::default(),
+    )
+    .expect("creation != 0")
 }
 
 /// Build a Connection by driving a full acceptor->initiator handshake pair.
@@ -1543,4 +1544,55 @@ fn connection_creations() {
 fn connection_not_failed_initially() {
     let conn = make_connection_via_handshake();
     assert!(!conn.is_failed());
+}
+
+// ---------------------------------------------------------------------------
+// Tests: all UNSUPPORTED_OPS entries emit UnsupportedOp and leave channel open
+// ---------------------------------------------------------------------------
+
+/// Walk every entry in `UNSUPPORTED_OPS` and assert that each produces
+/// exactly one `DistEvent::UnsupportedOp` with the correct opcode, and
+/// that the connection remains open afterwards.
+///
+/// This covers the 12 previously untested entries together with the two
+/// that already had dedicated tests above.
+#[test]
+fn all_unsupported_ops_emit_unsupported_op_event() {
+    use rizer_erldist::UNSUPPORTED_OPS;
+
+    for &op in UNSUPPORTED_OPS {
+        // Build a minimal 3-tuple control frame with the given opcode.
+        // Most unsupported ops have at least two further fields; a
+        // 3-tuple is the minimum that does not trigger BadControlTupleArity
+        // for any handled op (and for unsupported ops the arity check is
+        // never reached).
+        let pid = make_pid("a@host", 1, 0, 1);
+        let control = Term::Tuple(vec![
+            Term::SmallInteger(op),
+            Term::Pid(pid),
+            Term::Atom(make_atom("placeholder")),
+        ]);
+        let frame = make_frame(&control, None);
+
+        let mut conn = make_connection_via_handshake();
+        let events = conn.feed_bytes(&frame);
+        assert_eq!(
+            events.len(),
+            1,
+            "op {op}: expected one event, got {events:?}"
+        );
+        match &events[0] {
+            DistEvent::UnsupportedOp { op: got_op, .. } => {
+                assert_eq!(
+                    *got_op, op,
+                    "op {op}: UnsupportedOp carries wrong opcode {got_op}"
+                );
+            }
+            other => panic!("op {op}: expected UnsupportedOp, got {other:?}"),
+        }
+        assert!(
+            !conn.is_failed(),
+            "op {op}: connection must remain open after UnsupportedOp"
+        );
+    }
 }

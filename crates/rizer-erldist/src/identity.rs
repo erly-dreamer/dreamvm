@@ -1,6 +1,6 @@
 //! Identity types for the Erlang distribution handshake.
 
-use rizer_symbols::NodeName;
+use rizer_symbols::{ConstructionError, NodeName};
 
 use crate::DFlags;
 
@@ -21,18 +21,47 @@ pub enum HandshakeRole {
 ///
 /// `creation` must be non-zero (per the `Pid` invariant in
 /// `rizer-symbols`; `dist.h` reserves zero as the "no creation"
-/// sentinel).
+/// sentinel).  Use [`HandshakeIdentity::try_new`] to construct a
+/// validated instance.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HandshakeIdentity {
     /// The full node name (`name@host` format).
     pub node_name: NodeName,
     /// The creation counter, assigned by EPMD at registration time.
-    /// Must be non-zero.
-    pub creation: u32,
+    /// Must be non-zero; enforced at construction.
+    creation: u32,
     /// Whether this node is the initiator or acceptor in the handshake.
     pub role: HandshakeRole,
     /// The capability flags this node announces to the peer.
     pub dflags: DFlags,
+}
+
+impl HandshakeIdentity {
+    /// Construct a `HandshakeIdentity` with a validated `creation` value.
+    ///
+    /// Returns [`ConstructionError::ReservedCreation`] if `creation == 0`,
+    /// matching the invariant enforced by [`rizer_symbols::Pid::new`].
+    pub fn try_new(
+        node_name: NodeName,
+        creation: u32,
+        role: HandshakeRole,
+        dflags: DFlags,
+    ) -> Result<Self, ConstructionError> {
+        if creation == 0 {
+            return Err(ConstructionError::ReservedCreation);
+        }
+        Ok(Self {
+            node_name,
+            creation,
+            role,
+            dflags,
+        })
+    }
+
+    /// Returns the creation counter.
+    pub fn creation(&self) -> u32 {
+        self.creation
+    }
 }
 
 /// The validated identity of a remote peer after a successful handshake.

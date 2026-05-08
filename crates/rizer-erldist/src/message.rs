@@ -71,7 +71,9 @@ pub enum DistMessage {
 
     /// Send a message to a registered name. Op 6.
     ///
-    /// Wire shape: `{6, FromPid, ToName}` + payload.
+    /// Wire shape: `{6, FromPid, Unused, ToName}` + payload.  The `Unused`
+    /// slot is a 4-tuple's second element; it is sent as `nil` and ignored
+    /// on decode.
     /// Reference: `erl_dist_protocol.md` `REG_SEND`.
     RegSend {
         /// The sending process.

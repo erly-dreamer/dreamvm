@@ -193,8 +193,6 @@ pub struct Handshake {
     cookie: String,
     /// The challenge value this node generated (`gen_challenge()`).
     challenge_sent: Option<u32>,
-    /// The challenge value received from the peer.
-    challenge_recv: Option<u32>,
     /// Partial-frame accumulator. The handshake uses 16-bit packet
     /// headers; `feed_bytes` buffers incomplete frames here.
     buffer: Vec<u8>,
@@ -318,7 +316,7 @@ impl Handshake {
                 .expect("peer_creation set before HandshakeState::Complete");
             Ok(Connection::from_handshake(
                 negotiated_flags,
-                self.local.creation,
+                self.local.creation(),
                 peer_creation,
             ))
         } else {
@@ -340,7 +338,7 @@ impl Handshake {
         challenge: u32,
     ) -> (Handshake, Vec<u8>) {
         let name_str = local.node_name.to_string();
-        let send_name_bytes = encode_send_name(local.dflags.bits(), local.creation, &name_str);
+        let send_name_bytes = encode_send_name(local.dflags.bits(), local.creation(), &name_str);
 
         let hs = Handshake {
             role: HandshakeRole::Initiator,
@@ -351,7 +349,6 @@ impl Handshake {
             peer_flags: None,
             cookie: cookie.to_owned(),
             challenge_sent: Some(challenge),
-            challenge_recv: None,
             buffer: Vec::new(),
         };
         (hs, send_name_bytes)
@@ -368,15 +365,40 @@ impl Handshake {
             peer_flags: None,
             cookie: cookie.to_owned(),
             challenge_sent: Some(challenge),
-            challenge_recv: None,
             buffer: Vec::new(),
         }
     }
 
-    /// Compute the negotiated flags (local AND peer).
+    /// Compute the negotiated flags (local AND peer) with
+    /// `expand_mandatory_25_flag` normalisation.
+    ///
+    /// Mirrors `dist_util.erl:expand_mandatory_25_flag/1` (OTP source):
+    /// if the peer sets `DFLAG_MANDATORY_25_DIGEST`, it is a shorthand for
+    /// all of the flags that were individually mandatory in OTP 25
+    /// (`MANDATORY_DFLAGS_25` in `dist.hrl`).  We expand the peer's bit
+    /// set before ANDing with ours so that both representations produce the
+    /// same negotiated outcome.
+    ///
+    /// Expansion set per `dist.hrl` (values verbatim from
+    /// `erts/emulator/beam/dist.h`):
+    ///
+    /// | Flag                     | Bit        |
+    /// |--------------------------|------------|
+    /// | DFLAG_EXTENDED_REFERENCES | 0x04      |
+    /// | DFLAG_FUN_TAGS           | 0x10       |
+    /// | DFLAG_EXTENDED_PIDS_PORTS | 0x100     |
+    /// | DFLAG_NEW_FUN_TAGS       | 0x80       |
+    /// | DFLAG_EXPORT_PTR_TAG     | 0x200      |
+    /// | DFLAG_BIT_BINARIES       | 0x400      |
+    /// | DFLAG_NEW_FLOATS         | 0x800      |
+    /// | DFLAG_UTF8_ATOMS         | 0x10000    |
+    /// | DFLAG_MAP_TAG            | 0x20000    |
+    /// | DFLAG_BIG_CREATION       | 0x40000    |
+    /// | DFLAG_HANDSHAKE_23       | 0x1000000  |
     fn negotiated_flags(&self) -> DFlags {
         let local_bits = self.local.dflags.bits();
-        let peer_bits = self.peer_flags.map(|f| f.bits()).unwrap_or(0);
+        let raw_peer_bits = self.peer_flags.map(|f| f.bits()).unwrap_or(0);
+        let peer_bits = expand_mandatory_25_flag(raw_peer_bits);
         DFlags::from_bits(local_bits & peer_bits)
     }
 
@@ -461,7 +483,10 @@ impl Handshake {
                 ]
             }
             rest if rest.starts_with(b"named:") => {
-                // Dynamic name assignment (acceptor side).
+                // Dynamic name assignment: the initiator parses the peer's
+                // `named:` status response.  This code is on the initiator
+                // path inside `handle_status`; "acceptor side" referred to the
+                // remote acceptor that assigned the name, not this node's role.
                 // Body after "named:" is: NameLen:16, Name:NameLen, Creation:32
                 let named_body = &rest[6..]; // strip "named:"
                 if named_body.len() < 2 {
@@ -593,19 +618,19 @@ impl Handshake {
 
         // Validate mandatory flags (peer MUST set these; missing is fatal).
         let mut events = Vec::new();
-        let mut flag_error = false;
+        let mut first_missing: Option<DFlag> = None;
 
         for &flag in MANDATORY_FLAGS {
             if !peer_flags.contains(flag) {
                 events.push(HandshakeEvent::MissingMandatoryFlag { flag });
-                flag_error = true;
+                if first_missing.is_none() {
+                    first_missing = Some(flag);
+                }
             }
         }
 
-        if flag_error {
-            self.state = HandshakeState::Failed(DistError::RequiredFlagMissing {
-                flag: DFlag::Handshake23,
-            });
+        if let Some(missing) = first_missing {
+            self.state = HandshakeState::Failed(DistError::RequiredFlagMissing { flag: missing });
             return events;
         }
 
@@ -647,7 +672,6 @@ impl Handshake {
         // Store peer info.
         self.peer_flags = Some(peer_flags);
         self.peer_creation = Some(creation);
-        self.challenge_recv = Some(challenge);
 
         // Compute and send challenge reply.
         // Digest = MD5(cookie ++ peer_challenge_as_decimal_string)
@@ -805,19 +829,19 @@ impl Handshake {
 
         // Validate mandatory flags (peer MUST set these; missing is fatal).
         let mut events = Vec::new();
-        let mut flag_error = false;
+        let mut first_missing: Option<DFlag> = None;
 
         for &flag in MANDATORY_FLAGS {
             if !peer_flags.contains(flag) {
                 events.push(HandshakeEvent::MissingMandatoryFlag { flag });
-                flag_error = true;
+                if first_missing.is_none() {
+                    first_missing = Some(flag);
+                }
             }
         }
 
-        if flag_error {
-            self.state = HandshakeState::Failed(DistError::RequiredFlagMissing {
-                flag: DFlag::Handshake23,
-            });
+        if let Some(missing) = first_missing {
+            self.state = HandshakeState::Failed(DistError::RequiredFlagMissing { flag: missing });
             return events;
         }
 
@@ -856,7 +880,6 @@ impl Handshake {
         self.peer_name = Some(peer_node.clone());
         self.peer_flags = Some(peer_flags);
         self.peer_creation = Some(creation);
-        self.challenge_recv = Some(0); // will be filled when we parse challenge_reply
 
         // Emit send_status("ok") + send_challenge.
         let status_bytes = encode_send_status(b"ok");
@@ -867,7 +890,7 @@ impl Handshake {
         let challenge_bytes = encode_send_challenge(
             self.local.dflags.bits(),
             our_challenge,
-            self.local.creation,
+            self.local.creation(),
             &local_name,
         );
 
@@ -1052,6 +1075,49 @@ pub(crate) fn gen_digest(cookie: &str, challenge: u32) -> [u8; 16] {
     hasher.update(cookie.as_bytes());
     hasher.update(challenge.to_string().as_bytes());
     hasher.finalize().into()
+}
+
+/// Expand `DFLAG_MANDATORY_25_DIGEST` shorthand into the full set of flags
+/// it represents.
+///
+/// Mirrors `dist_util.erl:expand_mandatory_25_flag/1`.  When the peer sets
+/// `DFLAG_MANDATORY_25_DIGEST` (bit 0x4000000) it is asserting that all of
+/// the flags in `?MANDATORY_DFLAGS_25` are also set, even if those individual
+/// bits are absent.  We expand them before negotiating so the `local & peer`
+/// AND produces the correct result.
+///
+/// Expansion set sourced from `dist.hrl:MANDATORY_DFLAGS_25` and verified
+/// against `erts/emulator/beam/dist.h:DFLAG_DIST_MANDATORY_25`.
+fn expand_mandatory_25_flag(flags: u64) -> u64 {
+    // DFLAG_MANDATORY_25_DIGEST = 0x4000000
+    if flags & 0x0400_0000 != 0 {
+        // OR in the MANDATORY_DFLAGS_25 set:
+        //   DFLAG_EXTENDED_REFERENCES  0x04
+        //   DFLAG_FUN_TAGS             0x10
+        //   DFLAG_NEW_FUN_TAGS         0x80
+        //   DFLAG_EXTENDED_PIDS_PORTS  0x100
+        //   DFLAG_EXPORT_PTR_TAG       0x200
+        //   DFLAG_BIT_BINARIES         0x400
+        //   DFLAG_NEW_FLOATS           0x800
+        //   DFLAG_UTF8_ATOMS           0x10000
+        //   DFLAG_MAP_TAG              0x20000
+        //   DFLAG_BIG_CREATION         0x40000
+        //   DFLAG_HANDSHAKE_23         0x1000000
+        flags
+            | 0x04
+            | 0x10
+            | 0x80
+            | 0x100
+            | 0x200
+            | 0x400
+            | 0x800
+            | 0x10000
+            | 0x20000
+            | 0x40000
+            | 0x0100_0000
+    } else {
+        flags
+    }
 }
 
 /// Generate a random u32 challenge value.

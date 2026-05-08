@@ -110,12 +110,13 @@ fn acceptor_identity() -> HandshakeIdentity {
     // The probe registers `fake_node@<short_hostname>`; for the test, any
     // valid `name@host` works because we are not validating the peer name
     // mismatch on the acceptor side. The string `mizu` is a placeholder.
-    HandshakeIdentity {
-        node_name: NodeName::parse("fake_node@mizu").expect("valid node name"),
-        creation: PROBE_ACCEPTOR_CREATION,
-        role: HandshakeRole::Acceptor,
-        dflags: DFlags::default(),
-    }
+    HandshakeIdentity::try_new(
+        NodeName::parse("fake_node@mizu").expect("valid node name"),
+        PROBE_ACCEPTOR_CREATION,
+        HandshakeRole::Acceptor,
+        DFlags::default(),
+    )
+    .expect("PROBE_ACCEPTOR_CREATION is non-zero")
 }
 
 /// Build a `Handshake` matching the probe's pinned acceptor state.

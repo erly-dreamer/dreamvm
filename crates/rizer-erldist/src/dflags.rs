@@ -114,6 +114,23 @@ pub enum DFlag {
     ///
     /// `dist.h`: `DFLAG_SPAWN = 0x1_0000_0000` (bit 32)
     Spawn,
+
+    /// Peer supports the `ALTACT_SIG_SEND` signal family (op 37, OTP 28+).
+    ///
+    /// Named here so peers that set this flag can be observed by tool
+    /// builders inspecting capability negotiation; the op is deferred in
+    /// v0.1 and surfaces as `DistEvent::UnsupportedOp`.
+    ///
+    /// `dist.h`: `DFLAG_ALTACT_SIG = 0x20 << 32` (bit 37)
+    AltactSig,
+
+    /// Peer supports native records (`DFLAG_NATIVE_RECORDS`, OTP 29+).
+    ///
+    /// A forward-compat flag; we do not set it in our outgoing flag set
+    /// and do not decode the `RECORD_EXT` tag (`'C'`).
+    ///
+    /// `dist.h`: `DFLAG_NATIVE_RECORDS = 0x40 << 32` (bit 38)
+    NativeRecords,
 }
 
 impl DFlag {
@@ -135,6 +152,8 @@ impl DFlag {
             Self::NameMe => 0x2_0000_0000,
             Self::V4Nc => 0x4_0000_0000,
             Self::Alias => 0x8_0000_0000,
+            Self::AltactSig => 0x20_0000_0000,
+            Self::NativeRecords => 0x40_0000_0000,
         }
     }
 }

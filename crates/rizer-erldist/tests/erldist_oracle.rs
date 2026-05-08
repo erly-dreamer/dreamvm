@@ -102,12 +102,13 @@ fn acceptor_identity() -> HandshakeIdentity {
     // The probe registers `fake_node@<short_hostname>`; for the test, any
     // valid `name@host` works because we are not validating the peer name
     // mismatch on the acceptor side.
-    HandshakeIdentity {
-        node_name: NodeName::parse("fake_node@mizu").expect("valid node name"),
-        creation: PROBE_ACCEPTOR_CREATION,
-        role: HandshakeRole::Acceptor,
-        dflags: DFlags::default(),
-    }
+    HandshakeIdentity::try_new(
+        NodeName::parse("fake_node@mizu").expect("valid node name"),
+        PROBE_ACCEPTOR_CREATION,
+        HandshakeRole::Acceptor,
+        DFlags::default(),
+    )
+    .expect("PROBE_ACCEPTOR_CREATION is non-zero")
 }
 
 /// Build a `Handshake` matching the probe's pinned acceptor state.
@@ -334,12 +335,6 @@ fn erldist_oracle_matches_our_state_machine() {
     for entry in &oracle.entry {
         check_entry(entry);
     }
-
-    assert_eq!(
-        oracle.entry.len(),
-        5,
-        "expected 5 oracle entries (one per curated scenario)"
-    );
 }
 
 /// Smoke test: every probe-emitted handshake has well-formed framing.

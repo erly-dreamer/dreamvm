@@ -28,12 +28,13 @@ fn default_flags() -> DFlags {
 
 /// A local identity with the given name, creation, and role.
 fn local_identity(name: &str, creation: u32, role: HandshakeRole) -> HandshakeIdentity {
-    HandshakeIdentity {
-        node_name: NodeName::parse(name).expect("valid node name"),
+    HandshakeIdentity::try_new(
+        NodeName::parse(name).expect("valid node name"),
         creation,
         role,
-        dflags: default_flags(),
-    }
+        default_flags(),
+    )
+    .expect("creation != 0")
 }
 
 fn node(name: &str) -> NodeName {
@@ -195,12 +196,13 @@ fn encode_send_name_with_published_only_flag() {
     let name = "node@example.com";
 
     let (_, send_bytes) = Handshake::with_initiate_challenge(
-        HandshakeIdentity {
-            node_name: node("node@example.com"),
+        HandshakeIdentity::try_new(
+            node("node@example.com"),
             creation,
-            role: HandshakeRole::Initiator,
-            dflags: flags,
-        },
+            HandshakeRole::Initiator,
+            flags,
+        )
+        .expect("creation != 0"),
         node("peer@host"),
         "secret",
         1,
@@ -1054,5 +1056,95 @@ fn feed_bytes_stops_after_failed() {
     assert!(
         events.is_empty(),
         "failed state should not process more frames"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Test: DFLAG_MANDATORY_25_DIGEST expansion in negotiated flags
+// ---------------------------------------------------------------------------
+
+/// A peer that sends only `DFLAG_MANDATORY_25_DIGEST` (without the
+/// individual MANDATORY_DFLAGS_25 bits set explicitly) must produce a
+/// negotiated flag set that includes `DFLAG_BIG_CREATION` -- one of the
+/// bits bundled by the shorthand.
+///
+/// This tests the `expand_mandatory_25_flag` normalization that mirrors
+/// `dist_util.erl:expand_mandatory_25_flag/1` and `dist.hrl:MANDATORY_DFLAGS_25`.
+#[test]
+fn mandatory_25_digest_expands_before_negotiation() {
+    let cookie = "expandcookie";
+
+    // Peer flags: MANDATORY_25_DIGEST shorthand, plus the two explicitly-
+    // required flags to avoid rejection.  BigCreation is NOT set explicitly;
+    // it must appear in the negotiated set via expansion.
+    let initiator_dflags = DFlags::from_bits(
+        DFlag::Mandatory25Digest.bits()
+            | DFlag::Handshake23.bits()
+            | DFlag::UnlinkId.bits()
+            | DFlag::V4Nc.bits(),
+    );
+
+    let init_id = HandshakeIdentity::try_new(
+        node("init@host"),
+        1,
+        HandshakeRole::Initiator,
+        initiator_dflags,
+    )
+    .expect("creation != 0");
+    let acc_id = local_identity("acc@host", 2, HandshakeRole::Acceptor);
+
+    let (mut initiator, init_bytes) =
+        Handshake::with_initiate_challenge(init_id, node("acc@host"), cookie, 2, 0x1234_5678);
+    let mut acceptor = Handshake::with_accept_challenge(acc_id, cookie, 0x8765_4321);
+
+    // Drive the handshake to completion.
+    let acc_events = acceptor.feed_bytes(&init_bytes);
+    let mut acc_write: Vec<u8> = Vec::new();
+    for e in &acc_events {
+        if let HandshakeEvent::WriteBytes(b) = e {
+            acc_write.extend_from_slice(b);
+        }
+    }
+
+    let init_events = initiator.feed_bytes(&acc_write);
+    let mut init_write: Vec<u8> = Vec::new();
+    for e in &init_events {
+        if let HandshakeEvent::WriteBytes(b) = e {
+            init_write.extend_from_slice(b);
+        }
+    }
+
+    let acc_events2 = acceptor.feed_bytes(&init_write);
+    let mut acc_write2: Vec<u8> = Vec::new();
+    let mut acceptor_negotiated: Option<DFlags> = None;
+    for e in &acc_events2 {
+        if let HandshakeEvent::WriteBytes(b) = e {
+            acc_write2.extend_from_slice(b);
+        }
+        if let HandshakeEvent::HandshakeComplete {
+            negotiated_flags, ..
+        } = e
+        {
+            acceptor_negotiated = Some(*negotiated_flags);
+        }
+    }
+
+    let neg = acceptor_negotiated.expect("acceptor HandshakeComplete not emitted");
+
+    // BigCreation is in the MANDATORY_DFLAGS_25 expansion set (0x40000) and
+    // also in DFlags::default() (both sides set it).  A peer that only sets
+    // MANDATORY_25_DIGEST must have BigCreation treated as implicitly present
+    // after expansion, so the AND with our local flags includes it.
+    assert!(
+        neg.contains(DFlag::BigCreation),
+        "BigCreation must be negotiated when peer sends only MANDATORY_25_DIGEST; \
+         negotiated = {neg:?}"
+    );
+
+    // NewFunTags (0x80) is also in the expansion set and in DFlags::default().
+    assert!(
+        neg.contains(DFlag::NewFunTags),
+        "NewFunTags must be negotiated when peer sends only MANDATORY_25_DIGEST; \
+         negotiated = {neg:?}"
     );
 }

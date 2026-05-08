@@ -36,12 +36,16 @@ pub enum DistError {
         reason: &'static str,
     },
 
-    /// The distribution-header tag byte was not one of `'D'` (68,
-    /// distribution header), `'p'` (112, legacy pass-through), or 0
-    /// (tick frame).
+    /// The distribution-header tag byte was not one of the recognised
+    /// values: `'D'` (68, distribution header) or `'p'` (112, legacy
+    /// pass-through).
     ///
-    /// v0.1 also rejects `'E'` (69, fragment header) and `'F'` (70,
-    /// fragment continuation) since `DFLAG_FRAGMENTS` is out of scope.
+    /// Tick frames are a zero-length frame (length prefix == 0) and are
+    /// handled before the tag dispatch; they do not carry a tag byte and
+    /// never trigger this error.
+    ///
+    /// v0.1 rejects `'E'` (69, fragment header) and `'F'` (70, fragment
+    /// continuation) since `DFLAG_FRAGMENTS` is out of scope.
     UnknownTag {
         /// The unrecognised tag byte.
         tag: u8,
@@ -88,6 +92,18 @@ pub enum DistError {
         source: rizer_symbols::ConstructionError,
     },
 
+    /// A term in a control tuple was the wrong type for the expected
+    /// identity kind.
+    ///
+    /// For example, a `{19, FromPid, ...}` control tuple where element 1
+    /// is an `Atom` rather than a `Pid`.  Distinct from
+    /// [`DistError::BadIdentity`], which fires when the term *is* the
+    /// right type but its field values are invalid (e.g. `creation == 0`).
+    IdentityKindMismatch {
+        /// The identity kind that was expected.
+        expected: IdentityKind,
+    },
+
     /// A `Term`-shaped field of a control tuple contained malformed ETF.
     EtfDecode {
         /// The underlying decode error from `rizer-etf`.
@@ -128,18 +144,42 @@ pub enum DistError {
         /// The missing flag.
         flag: DFlag,
     },
+
+    /// The encoded message body exceeds the 4-byte length-prefix capacity
+    /// (`u32::MAX` bytes).
+    ///
+    /// In practice this cannot occur with well-formed Erlang terms because
+    /// the distribution protocol predates 4 GB messages; the check is a
+    /// correctness bound, not a resource limit.
+    FrameTooLarge {
+        /// The actual body length that could not be encoded.
+        len: usize,
+    },
+
+    /// An inbound frame declared a length that exceeds the maximum the
+    /// state machine is willing to buffer.
+    ///
+    /// The cap (`MAX_FRAME_LEN`) protects against runaway allocation on
+    /// malformed input before bytes are read from the socket.
+    FrameLengthExceedsCap {
+        /// The length declared by the peer.
+        declared: usize,
+        /// The maximum the state machine accepts.
+        cap: usize,
+    },
 }
 
 /// Which Erlang identity type failed construction.
 ///
-/// Used in [`DistError::BadIdentity`] to identify the field that caused
-/// the error.
+/// Used in [`DistError::BadIdentity`] and [`DistError::IdentityKindMismatch`]
+/// to identify the field that caused the error.
+///
+/// `Port` is absent: no v0.1 control message carries a `Port` identity.
+/// Re-added when `SpawnRequest` or similar variants land.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum IdentityKind {
     /// A `Pid` field.
     Pid,
-    /// A `Port` field.
-    Port,
     /// A `Reference` field.
     Reference,
 }
@@ -219,6 +259,24 @@ impl fmt::Display for DistError {
             Self::RequiredFlagMissing { flag } => {
                 write!(f, "peer is missing required capability flag {flag:?}")
             }
+            Self::IdentityKindMismatch { expected } => {
+                write!(
+                    f,
+                    "control-tuple term is wrong type; expected a {expected:?}"
+                )
+            }
+            Self::FrameTooLarge { len } => {
+                write!(
+                    f,
+                    "encoded message body ({len} bytes) exceeds u32::MAX length-prefix capacity"
+                )
+            }
+            Self::FrameLengthExceedsCap { declared, cap } => {
+                write!(
+                    f,
+                    "peer declared frame length {declared} bytes; exceeds cap of {cap} bytes"
+                )
+            }
         }
     }
 }
@@ -247,7 +305,6 @@ impl fmt::Display for IdentityKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Pid => write!(f, "Pid"),
-            Self::Port => write!(f, "Port"),
             Self::Reference => write!(f, "Reference"),
         }
     }
