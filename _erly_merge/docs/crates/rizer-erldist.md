@@ -421,7 +421,9 @@ crate does.
   adapter crates per ADR 0003. This crate stays pure data
   plus state machines, `Send + Sync + 'static`. Adapter
   crates (`rizer-erldist-blocking`, `rizer-erldist-tokio`)
-  own those choices.
+  own those choices; each adapter is a focused crate with
+  clear shape and purpose, shipping when its scope doc is
+  nailed down rather than on consumer demand.
 - **DoS hardening.** Per the stewardship trust model, protocol
   crates trust authenticated peers (cookie-based) for the
   protocol's claims about identity and framing. We bound
@@ -462,14 +464,22 @@ the work that makes it honest to ship without it now.
   fixture capture of a peer forced to fragment toward us.
   Real engineering work not yet done; the tool-builder test
   passes for streaming-large-message consumers.
-- **Trace-token (`*_TT`) message variants** (ops 12, 13, 16,
-  18, `SEND_SENDER_TT` 23, etc.). The decoder surfaces these
-  as `DistEvent::UnsupportedOp`; the encoder provides no
-  variants. Engineering reason: complete enumeration of the
-  `*_TT` opcodes alongside their non-TT counterparts requires
-  probe-side fixture capture from a sequentially-traced OTP
-  run; that capture work is concrete and not yet done.
-  Tracing-tool builders would expect these.
+- **Trace-token (`*_TT`) message variants.** The complete set
+  per `dist.h:152-167` is `SEND_TT` (12), `EXIT_TT` (13),
+  `REG_SEND_TT` (16), `EXIT2_TT` (18), `SEND_SENDER_TT` (23),
+  `PAYLOAD_EXIT_TT` (25), `PAYLOAD_EXIT2_TT` (27),
+  `SPAWN_REQUEST_TT` (30), `SPAWN_REPLY_TT` (32), and
+  `ALIAS_SEND_TT` (34). The decoder surfaces all of these as
+  `DistEvent::UnsupportedOp`; the encoder provides no variants.
+  Engineering reason: each `*_TT` shape carries a sequential-trace
+  token term whose typed surface needs a `TraceToken` shape
+  designed against real probe output; that capture work from a
+  sequentially-traced OTP run is concrete and not yet done.
+  Tracing-tool builders would expect these. Note that `*_TT`
+  variants whose non-TT counterpart is itself out of domain
+  (`ALIAS_SEND_TT` follows `ALIAS_SEND`) inherit the same
+  out-of-domain status -- listed here for completeness so the
+  decoder's `UnsupportedOp` event does not surprise a reader.
 - **`SPAWN_REQUEST` / `SPAWN_REPLY` family** (ops 29-32,
   `DFLAG_SPAWN`). The decoder surfaces these as
   `DistEvent::UnsupportedOp`; the encoder provides no

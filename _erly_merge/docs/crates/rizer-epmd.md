@@ -269,8 +269,10 @@ registration; `accepted()` must be checked.
   -- none of it touches this crate. The state machine consumes
   already-connected bytes.
 - **Salsa, async, logging.** Per ADRs 0002 and 0003 a
-  `rizer-epmd-tokio` adapter ships when a consumer demands; this
-  crate stays sans-io and `Send + Sync + 'static`.
+  `rizer-epmd-tokio` adapter is a focused crate with clear shape
+  and purpose; it ships when its scope doc is nailed down, not on
+  consumer demand. This crate stays sans-io and
+  `Send + Sync + 'static`.
 - **DoS hardening.** Per stewardship trust model, protocol
   crates trust authenticated peers; EPMD is unauthenticated but
   its surface is local-only by default. We bound reply size and
@@ -291,10 +293,16 @@ registration; `accepted()` must be checked.
 - **The `EPMD_DUMP_REQ` (tag 100).** Tool-builder test: a
   forensic or ops tool reaching for an EPMD client would expect
   this debug feature. Engineering reason for deferral: the
-  DUMP response shape is loosely specified in the daemon source
-  (`epmd_srv.c`); pinning the response shape requires reference
-  probing against a live daemon before we can encode it honestly.
-  See Open question 4.
+  response shape is fully specified in `epmd_srv.c:952-1016`
+  (4-byte big-endian EPMD port followed by per-node lines, with
+  registered nodes formatted as
+  `"active name     <NAME> at port P, fd = F\n"` and
+  unregistered slots as
+  `"old/unused name <NAME>, port = P, fd = F \n"`; the punctuation
+  differences between the two line shapes are load-bearing) but a
+  captured-bytes fixture from a live daemon is required to anchor
+  the oracle, and that capture has not yet been done. See Open
+  question 4.
 - **`rizer-symbols` types in the surface.** Tool-builder test:
   a tool builder holding typed identities (`NodeName`, `Atom`)
   expects symmetric ergonomics. Engineering reason for deferral:

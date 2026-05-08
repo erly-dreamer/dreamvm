@@ -21,50 +21,28 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Phase 4, item 17: `rizer-epmd-blocking` scope doc.**
+**rizer-rpc: add `Rpc::block_call_with_gleader`.**
 
-The audit-response and stewardship-reframing passes closed in
-this chunk of commits. All eight foundation / protocol crates
-re-readied under the new bar (`Status: ready` + `Release: v0.1`,
-Out-of-scope reorganised into Out-of-domain + Deferred-with-
-engineering-reason, adapter-language updated, audit findings
-addressed). The roadmap at-a-glance table reflects the new
-status format across all rows.
+Symmetry gap in the v0.1 surface: `call` / `call_with_gleader`
+exist, `block_call` exists, but `block_call_with_gleader` is
+missing. Tool-builder test passes -- a builder using `block_call`
+for serialised remote work who also needs IO routing to a specific
+group-leader expects the intersection. Trivial implementation:
+same body as `block_call` with the fifth tuple element substituted
+to `gleader`. Scope doc already updated to include it in entry
+points and DoD.
 
-What landed in this pass:
-
-- Audit-response code commits across symbols, etf, epmd,
-  erl-ast, erldist, rpc, beam-format. Fidelity vs OTP, type-
-  invariant tightening, error-variant accuracy, perf hot-path
-  reductions, doc-vs-code corrections, dead-code removal.
-- Scope-doc reframings across all eight crates.
-- New in-scope rpc work: `Rpc::block_call`,
-  `Rpc::call_with_gleader`, `Rpc::on_disconnect`. `multicall`
-  family classified out-of-domain in rizer-rpc with a pointer
-  at the anticipated `rizer-cluster`.
-- New in-scope cookie work: `ensure_default`, `create_at_path`
-  (CSPRNG-backed cookie generation matching OTP's alphabet).
-- New Elixir `Dbgi` real fixture for rizer-beam-format.
-- A code-review pass on the first half of the diff caught:
-  dead `BadIdentity` variant (removed), too-lenient compressed-
-  zlib test (tightened), erldist oracle scenario-presence
-  guard (added per-scenario name lookup), compressed-encode
-  deferral wording (rewritten to lead with the measurement gap).
-
-One audit finding deferred with a concrete engineering reason:
-`rizer-beam-format`'s structural re-encode of decoded chunks
-(AtU8, ExpT, ImpT, LocT, Line, LitT). Preserving byte-for-byte
-round-trip requires tracking the per-chunk wire form (classic
-vs OTP 28+ long-form `AtU8`; OTP 27 compressed vs OTP 28+
-uncompressed `LitT`); concrete blocker on the borrowed-vs-
-owned `ParsedBeam` ownership shape (open question 1 in the
-scope doc).
-
-Phase 4 picks `rizer-epmd-blocking` first per the roadmap's
-lightest-adapter-first rationale.
+Definition of done:
+- `block_call_with_gleader` in `crates/rizer-rpc/src/state.rs`;
+  no unsafe, no unwrap outside tests.
+- Unit tests: gleader slot carries the supplied pid (not
+  self_pid), request tag is `block_call`, pending registers and
+  polls correctly (same shape as the `call_with_gleader` tests).
+- All five gates green.
 
 ## Up next
 
+- Phase 4, item 17: `rizer-epmd-blocking` scope doc.
 - Phase 4, item 18: `rizer-epmd-blocking` skeleton + body.
 - Phase 4, item 19: `rizer-erldist-blocking` scope doc.
 - Phase 4, item 20: `rizer-erldist-blocking` skeleton + body.
@@ -118,7 +96,8 @@ Crate-specific open questions live in the relevant scope doc:
   Type / Spec structural decoders, gzip-wrapper inversion,
   performance benchmarks, missing real fixtures.
 - `docs/crates/rizer-cookie.md` -- auto-creation, XDG fallback,
-  flag/env-var sources, length cap.
+  flag/env-var sources, length cap, atomic file creation (race
+  window on concurrent `ensure_default` calls).
 - `docs/crates/rizer-erl-ast.md` -- borrowed AST, exhaustive
   TypePredefined enum, streaming printer, position-info
   normalisation, performance benchmarks, fuzz target,
@@ -138,12 +117,11 @@ Crate-specific open questions live in the relevant scope doc:
   connection tiebreak, MD5 dependency posture, iterator-
   return shape, oracle: cross-version peers, oracle: probe-as-
   initiator (acceptor-bytes capture), proptest generators.
-- `docs/crates/rizer-rpc.md` -- group-leader override,
-  send-all-then-poll batching, `Rpc::on_disconnect()` for
-  nodedown handling, `erpc` integration (lands when
-  `DFLAG_SPAWN` lands in `rizer-erldist`), oracle reply-match
-  coverage, dropped `{badrpc, _}` and `nodes/0` empty-list
-  scenarios.
+- `docs/crates/rizer-rpc.md` -- `block_call_with_gleader`
+  (DoD item, in-progress as current Now), send-all-then-poll
+  batching, `erpc` integration (lands when `DFLAG_SPAWN` lands
+  in `rizer-erldist`), oracle reply-match coverage, dropped
+  `{badrpc, _}` and `nodes/0` empty-list scenarios.
 
 ## Recent discoveries
 

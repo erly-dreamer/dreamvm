@@ -249,6 +249,14 @@ for any runtime.
    consumer surfaces a workflow where setting modes at runtime
    is awkward (a system test against a real BEAM installation,
    perhaps).
+6. **Atomic cookie file creation.** `create_at_path` uses
+   `std::fs::write` (open-truncate-write), not an atomic
+   `O_EXCL`-then-rename pattern. Two processes racing to create
+   the same cookie file can both write partial content; OTP's
+   `create_cookie/1` has the same window. For single-process
+   tooling this is not a problem. Revisit if a consumer
+   deployment spins up multiple processes that each try to
+   `ensure_default` concurrently (containers, CI workers).
 
 ## Notes on design choices
 

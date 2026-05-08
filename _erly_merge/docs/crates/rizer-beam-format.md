@@ -102,8 +102,9 @@ that carry typed shape:
     backend module.
   - `Docs` -- ETF blob, EEP 48 documentation shape. Returned as
     a `Term`; structural decoding into a typed `Documentation`
-    value is in Open questions until a documentation-shaped
-    consumer surfaces.
+    value is deferred (see Out of scope / Deferred). The raw
+    `Term` is sufficient for consumers that want to walk the
+    `docs_v1` record shape today.
   - `LitT` -- `Vec<Term>`. Compression toggle is detected by the
     leading `u32` word: `0` means uncompressed (OTP 28+), nonzero
     is the original-size header for a zlib-deflated payload (OTP
@@ -116,10 +117,12 @@ that carry typed shape:
   4-byte id plus the borrowed payload slice) and
   `chunks() -> &[RawChunk<'a>]`. `Code` in particular is bytecode
   and its semantic decode lives in interpreter territory, out
-  of scope here. Structural decoders for `Type` and `Spec` are
-  anticipated when `rizer-spec` lands and are named in Open
-  questions; v0.1 surfaces them as raw bytes so consumers can
-  index the chunk position now and decode later.
+  of scope here. `Type` and `Spec` are out of domain for this
+  crate -- their structural decoders belong in `rizer-spec`
+  (phase 6), which pulls the raw bytes from this crate and
+  decodes them; v0.1 surfaces them as raw bytes so consumers
+  can index the chunk position now and decode in `rizer-spec`
+  when it lands.
 - **Encode entry points.** `ParsedBeam::encode(&self) ->
   Result<Vec<u8>, EncodeError>` re-emits a BEAM file from a
   parsed value. All chunks re-emit their borrowed bytes verbatim
@@ -163,14 +166,23 @@ that carry typed shape:
   expose it as opaque bytes for forensic readers but do not decode
   it. Decoding is not in-domain for the supported OTP range.
 - **Salsa, async, logging.** Sans-io per ADR 0002; no async
-  runtime. A `rizer-beam-format-salsa` adapter crate is the right
-  home for incremental-computation integration per ADR 0003. This
-  crate stays sans-io, sync, and returns data rather than logging.
+  runtime. A `rizer-beam-format-salsa` adapter crate is a focused
+  crate with clear shape and purpose for incremental-computation
+  integration per ADR 0003; it ships when its scope doc is nailed
+  down, not on consumer demand. This crate stays sans-io, sync,
+  and returns data rather than logging.
 - **DoS hardening.** Per stewardship trust model, this crate
   trusts user-supplied bytes from the user's own toolchain. We
   cap chunk count and ETF nested-term depth to avoid stack
   overflow on malformed input, but do not harden against
   attacker-tuned inputs.
+- **Structural decoders for `Type` and `Spec` chunks.** A
+  different crate's domain. `rizer-spec` (phase 6) is the
+  right home: it pulls the raw chunk bytes from this crate's
+  `RawChunk` accessors and produces typed `TypeDecl` /
+  `SpecDecl` values. This crate does not grow a dependency on
+  `rizer-spec` (layer rule), and it does not anticipate the
+  spec types' shape on `rizer-spec`'s behalf.
 
 ### Deferred (with engineering reason)
 
@@ -180,6 +192,22 @@ that carry typed shape:
   design decision (open question 1). Attempting to define the
   builder API before the ownership shape is settled would likely
   require breaking changes at v0.2.
+- **Structural decoder for `Docs` (EEP 48).** In-domain for
+  this crate -- a docs-coverage checker, docs migrator, or
+  language server reading the EEP 48 storage format would
+  expect a typed `Documentation` value (matching the
+  `docs_v1` record at `lib/kernel/include/eep48.hrl`: anno,
+  beam_language, format, module_doc, metadata, docs entries
+  carrying `{kind_name_arity, anno, signature, doc, metadata}`
+  per entry). Engineering reason for deferral: the typed
+  surface for the `module_doc` / per-entry `doc` map shape
+  (`#{DocLanguage := DocValue} | none | hidden`) and the
+  `Anno`-from-EEP-48 mapping interact with `rizer-erl-ast`'s
+  `Anno` decisions; designing both surfaces together is honest
+  pre-implementation work. The raw `Term` is exposed today so
+  consumers can walk the shape without waiting. Lands when
+  the typed surface is designed; not gated on a named
+  consumer.
 - **Whole-file gzip wrapper.** In-domain; `compile:file/2`'s
   `compressed` option gzip-wraps the BEAM. Deferred because a
   transparent `GzDecoder` wrapper at the `parse` entry point
@@ -343,40 +371,29 @@ who cannot.
    stands; this is the concrete engineering blocker for the
    structural re-encode deferred entry as well.
 
-2. **Structural decoder for `Docs`.** Deferred (engineering
-   reason: EEP 48 structural shape work not yet specified for
-   this crate; likely out-of-domain given `ex_doc` and `edoc`
-   already serve documentation tooling upstream).
-
-3. **Structural decoders for `Type` and `Spec`.** Out of domain
-   for this crate: `rizer-spec` (phase 6) is the right home.
-   When `rizer-spec` lands it pulls the raw bytes from
-   `rizer-beam-format` and decodes them; this crate does not
-   grow a dependency on `rizer-spec` (layer rule).
-
-4. **Whole-file gzip wrapper.** Classified as Deferred in the
+2. **Whole-file gzip wrapper.** Classified as Deferred in the
    Out of scope section above. Engineering reason: requires a
    gzip-wrapped real fixture to validate transparent decode.
 
-5. **Fuzz target.** Deferred (engineering reason: fuzz
+3. **Fuzz target.** Deferred (engineering reason: fuzz
    harness and corpus infrastructure not yet in workspace;
    the IFF parser's reject cases are exhaustively covered by
    named unit tests in the interim).
 
-6. **Performance benchmark suite.** Deferred (engineering reason:
+4. **Performance benchmark suite.** Deferred (engineering reason:
    not yet authored; the performance budget is workload-described
    but not measured against a real consumer workload. Lands
    alongside the next change that touches the parser hot path or
    when a consumer surfaces a regression). Criterion target at
    `crates/rizer-beam-format/benches/parse.rs`.
 
-7. **Pre-OTP-28 compressed-`LitT` real fixture.** Deferred
+5. **Pre-OTP-28 compressed-`LitT` real fixture.** Deferred
    (engineering reason: requires an OTP-27 toolchain
    regeneration cycle that is not yet justified; the
    compression toggle is covered by the unit-test
    compressed-round-trip helper).
 
-8. **Non-trivial-literals real fixture.** Deferred (engineering
+6. **Non-trivial-literals real fixture.** Deferred (engineering
    reason: the fixtures committed so far (`test_simple.beam`,
    `cross_lang_calls_gleam.beam`, `elixir_simple.beam`) do not
    exercise a non-empty `LitT`; adding a fixture with

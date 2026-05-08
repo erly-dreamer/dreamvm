@@ -411,6 +411,31 @@ deferred for a concrete engineering reason.
   decision (open question 1); designing both together is
   honest pre-implementation work. Lands when the AST ownership
   question is resolved.
+- **Compile-time integer expressions in type-range bounds.**
+  In-domain: the `absform.md` grammar's
+  `af_singleton_integer_type` (per
+  `lib/stdlib/src/erl_parse.yrl:1273-1276`) explicitly admits
+  `af_unary_op(af_singleton_integer_type())` and
+  `af_binary_op(af_singleton_integer_type())` in any
+  type-position integer slot, including range bounds. Real
+  OTP stdlib code reaches this -- e.g.
+  `lib/stdlib/src/rand.erl`'s `-type uint64() :: 0..?MASK(64).`
+  expands at compile time to `0..(1 bsl 64) - 1`, which
+  surfaces in the Dbgi term as a `{op, _, '-', {op, _, 'bsl',
+  ...}, {integer, _, 1}}` shape. v0.1 surfaces this as
+  `ParseError::UnknownTypeTag` because the grammar branch is
+  not yet implemented. Engineering reason for deferral:
+  requires either a typed `TypeBinaryOp` /
+  `TypeUnaryOp` variant on `TypeExpr` mirroring the
+  expression-level `BinOp` / `UnaryOp`, or a constant-folder
+  for the closed set of pure operators the grammar admits
+  (`+`, `-`, `*`, `div`, `rem`, `band`, `bor`, `bxor`, `bsl`,
+  `bsr`, `bnot`); both are well-scoped but non-trivial grammar
+  extensions and the curated oracle source list does not yet
+  exercise this shape. The decision between "expose the AST
+  shape verbatim" and "fold to integer literals at parse time"
+  is the shape question that needs settling before the
+  feature lands.
 
 ## Definition of done for v0.1
 
@@ -648,27 +673,16 @@ done rather than removed silently.
    tests in `tests/printer_unit.rs` carry the validation
    surface for now. Triggers when a consumer needs guaranteed
    printer-output validity.
-9. **Compile-time integer expressions in type ranges.** Type
-   positions can carry `{op, _, '-', {integer, ..., N}}` for
-   negated literals (folded), but richer compile-time integer
-   expressions like `1 bsl 7` as a range bound surface as
-   `ParseError::UnknownTypeTag`. Tool-builder test: a tool
-   reading real Erlang type specs hits this in practice.
-   Engineering reason: requires either a type-level binary-op
-   variant in `TypeExpr` or a folder for known pure operators;
-   non-trivial grammar extension not yet done. Triggers when a
-   consumer surfaces an Erlang module with a range-bound of
-   this shape.
-10. **Oracle fingerprint depth.** The current fingerprint is
-    `module:M|exports:N|functions:[name/arity,...]|forms:
-    [tag,...]`. It catches form-tag drift and function
-    signature drift, but not body-shape regressions inside
-    spec result types or function bodies. Engineering reason:
-    extending the fingerprint to descend into spec result types
-    and per-function body tag sequences is concrete xtask probe
-    work not yet done. Triggers when a regression escapes the
-    curated coverage.
-11. **Richer-anno real fixture.** The existing real fixtures
+9. **Oracle fingerprint depth.** The current fingerprint is
+   `module:M|exports:N|functions:[name/arity,...]|forms:
+   [tag,...]`. It catches form-tag drift and function
+   signature drift, but not body-shape regressions inside
+   spec result types or function bodies. Engineering reason:
+   extending the fingerprint to descend into spec result types
+   and per-function body tag sequences is concrete xtask probe
+   work not yet done. Triggers when a regression escapes the
+   curated coverage.
+10. **Richer-anno real fixture.** The existing real fixtures
     cover integer-line and `{Line, Column}` tuple ANNOs. A real
     fixture from a BEAM compiled with property-list ANNOs
     (the `erl_anno` property-list shape with `file`, `generated`,

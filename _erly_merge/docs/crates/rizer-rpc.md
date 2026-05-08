@@ -40,8 +40,9 @@ table; the bytes are someone else's problem.
 
 A single state machine struct, `Rpc`, that holds per-call
 pending state keyed on a synthesised alias-reference. The
-state machine has four input verbs (`call`, `block_call`,
-`call_with_gleader`, `cast`), one event-handling verb
+state machine has five input verbs (`call`, `block_call`,
+`call_with_gleader`, `block_call_with_gleader`, `cast`), one
+event-handling verb
 (`on_event`) that consumes `rizer_erldist::DistEvent`s and
 surfaces matched replies via `poll`, and one lifecycle verb
 (`on_disconnect`) for adapter-driven nodedown handling.
@@ -96,6 +97,18 @@ surfaces matched replies via `poll`, and one lifecycle verb
   back to a process the caller controls. Returns
   `(PendingId, DistMessage)` and is polled the same way as
   `call`.
+- `pub fn Rpc::block_call_with_gleader(&mut self, gleader: Pid, module: Atom, function: Atom, args: Term) -> (PendingId, DistMessage)`
+  -- same as `block_call` but with the caller-supplied `gleader`
+  pid in the Gleader slot rather than `self_pid`. Mirrors the
+  `call` / `call_with_gleader` split for the blocking variant:
+  the remote rex worker sets its group leader to `gleader`, so
+  IO produced during the synchronous call is routed to a process
+  the caller controls. Wire shape (`rpc.erl:201`):
+  - `RegSend { from: self_pid, to_name: atom("rex"),
+    message: {'$gen_call', {self_pid, [alias | Mref]},
+                          {block_call, M, F, A, gleader}} }`
+  - Returns `(PendingId, DistMessage)` and is polled the same
+    way as `block_call`.
 - `pub fn Rpc::cast(&self, module: Atom, function: Atom, args: Term) -> DistMessage`
   -- builds the fire-and-forget cast variant. Same `RegSend`
   envelope, payload `{'$gen_cast', {cast, M, F, A, SelfPid}}`.
@@ -283,8 +296,9 @@ in practice.
 ## Definition of done for v0.1
 
 - Every entry-point signature in Scope (`Rpc::new`, `call`,
-  `block_call`, `call_with_gleader`, `cast`, `on_event`,
-  `poll`, `on_disconnect`) and every type in Identity types /
+  `block_call`, `call_with_gleader`, `block_call_with_gleader`,
+  `cast`, `on_event`, `poll`, `on_disconnect`) and every type
+  in Identity types /
   Pending-state shape exists with the documented signature.
   No `panic!` on user input; no `unwrap` outside tests.
 - Wire-shape parity with what OTP's `rpc:call` / `rpc:cast`
@@ -362,6 +376,10 @@ in practice.
   of Awaiting and Ready entries, empty-state case, and
   ascending-order guarantee, scope doc Scope section
   describes the entry point.
+- `block_call_with_gleader`: signature lands, unit tests confirm
+  the supplied gleader pid appears in the Gleader slot (not
+  `self_pid`) and request tag is `block_call`, scope doc Scope
+  section describes the entry point.
 
 ## Performance budget
 
