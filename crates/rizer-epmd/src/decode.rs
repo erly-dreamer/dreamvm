@@ -54,7 +54,6 @@ pub fn decode_register_response(bytes: &[u8]) -> Result<RegisterResponse, EpmdEr
             let raw_result = bytes[1];
             let creation = u32::from_be_bytes([bytes[2], bytes[3], bytes[4], bytes[5]]);
             Ok(RegisterResponse {
-                accepted: raw_result == 0,
                 raw_result,
                 creation,
             })
@@ -71,7 +70,6 @@ pub fn decode_register_response(bytes: &[u8]) -> Result<RegisterResponse, EpmdEr
             let raw_result = bytes[1];
             let creation = u32::from(u16::from_be_bytes([bytes[2], bytes[3]]));
             Ok(RegisterResponse {
-                accepted: raw_result == 0,
                 raw_result,
                 creation,
             })
@@ -165,30 +163,9 @@ pub fn decode_port_response(bytes: &[u8]) -> Result<PortResponse, EpmdError> {
 
     let extra = bytes[extra_start..extra_end].to_vec();
 
-    // Decode NodeType: 77 = Normal ('M'), 72 = Hidden ('H').
-    // Any other value is not in scope; surface as BadResponseTag.
-    let node_type = match nodetype_byte {
-        77 => NodeType::Normal,
-        72 => NodeType::Hidden,
-        got => {
-            return Err(EpmdError::BadResponseTag {
-                // Encoding the valid nodetype bytes as the expected set.
-                expected: &[77, 72],
-                got,
-            });
-        }
-    };
-
-    // Decode Protocol: only TcpIpv4 (0) is in scope.
-    let protocol = match protocol_byte {
-        0 => Protocol::TcpIpv4,
-        got => {
-            return Err(EpmdError::BadResponseTag {
-                expected: &[0],
-                got,
-            });
-        }
-    };
+    // Decode NodeType and Protocol via TryFrom<u8>.
+    let node_type = NodeType::try_from(nodetype_byte)?;
+    let protocol = Protocol::try_from(protocol_byte)?;
 
     Ok(PortResponse::Found(NodeRegistration {
         port,

@@ -1,6 +1,7 @@
 # rizer-epmd
 
-Status: v0.1 ready
+Status: ready
+Release: v0.1
 Layer: 3 (see xtask layer map; no workspace deps at v0.1)
 
 ## What this crate is
@@ -67,11 +68,11 @@ back into the decoder until a typed value surfaces.
 - `pub fn decode_register_response(bytes: &[u8]) -> Result<RegisterResponse, EpmdError>`
   -- parses an `ALIVE2_X_RESP` (tag 118, 32-bit creation) *or*
   the legacy `ALIVE2_RESP` (tag 121, 16-bit creation) and
-  surfaces a typed `RegisterResponse { creation: u32, accepted:
-  bool, raw_result: u8 }`. The 16-bit creation is widened to
-  `u32` so consumers do not branch on tag age. Reference:
-  `epmd_srv.c:817-830` (daemon-side selection on `highvsn >= 6`)
-  and `erl_epmd.erl:489-510` (client-side parser).
+  surfaces a typed `RegisterResponse { raw_result: u8, creation: u32 }`
+  with an `accepted() -> bool` method. The 16-bit creation is
+  widened to `u32` so consumers do not branch on tag age.
+  Reference: `epmd_srv.c:817-830` (daemon-side selection on
+  `highvsn >= 6`) and `erl_epmd.erl:489-510` (client-side parser).
 - `pub fn decode_port_response(bytes: &[u8]) -> Result<PortResponse, EpmdError>`
   -- parses a `PORT2_RESP` (tag 119) into either
   `PortResponse::Found(NodeRegistration)` for `Result == 0` or
@@ -124,7 +125,7 @@ adds longer replies.
 
 ```text
 RegisterRequest {
-    name: String,        // short node name, UTF-8, 1..=255 bytes
+    name: String,        // short node name, UTF-8, non-empty, <= 255 code points
     port: u16,           // distribution-protocol listen port
     node_type: NodeType, // Normal | Hidden
     protocol: Protocol,  // TcpIpv4
@@ -134,17 +135,22 @@ RegisterRequest {
 }
 ```
 
-`NodeType` is `Normal` (77, `'M'`) or `Hidden` (72, `'H'`); other
-values are anticipated by the protocol but unused. `Protocol` is
-`TcpIpv4` (0); IPv6 is **not a separate protocol value** at this
-layer -- it is carried by the address family of the underlying
-socket, which is the adapter's concern. `highest_version` and
-`lowest_version` default to `6` per `dist.hrl`'s
-`ERL_DIST_VER_LOW` / `ERL_DIST_VER_HIGH` (both 6 in OTP 25+); we
-expose them as fields rather than constants so a future dist
-version can be set without recompiling the crate. `extra` is a
-free-form bytes field that OTP's client always sends as empty
-(`erl_epmd.erl:435`); we expose it for completeness.
+`NodeType` is `Normal` (77, `'M'`) or `Hidden` (72, `'H'`); both
+implement `TryFrom<u8>`. `Protocol` is `TcpIpv4` (0); IPv6 is
+**not a separate protocol value** at this layer -- it is carried
+by the address family of the underlying socket, which is the
+adapter's concern. `Protocol` implements `TryFrom<u8>`.
+`highest_version` and `lowest_version` default to `6` per
+`dist.hrl`'s `ERL_DIST_VER_LOW` / `ERL_DIST_VER_HIGH` (both 6
+in OTP 25+); we expose them as fields rather than constants so a
+future dist version can be set without recompiling the crate.
+`extra` is a free-form bytes field that OTP's client always sends
+as empty (`erl_epmd.erl:435`); we expose it for completeness.
+
+Name validation applies OTP's two-tier check: byte length <= 1020
+(MAXSYMLEN = 255 * 4 bytes) and character count <= 255. Empty
+names are rejected (`epmd_srv.c:771-775`). Rejection is at encode
+time; a malformed request never reaches the wire.
 
 `RegisterRequest::new(name: String, port: u16) -> Self` is the
 default-everything constructor; consumers that need hidden-node
@@ -189,16 +195,20 @@ modes. No `panic!` on input bytes; no `unwrap` outside tests.
   the reply is bare ASCII (`b"OK"` or `b"NO"`) with no leading
   tag byte either; only `KillResponseUnknown` and `Truncated`
   apply there.
+- `EmptyNodeName` -- the request builder rejected an empty node
+  name. Reference: `epmd_srv.c:771-775` (daemon silently rejects
+  `ALIVE2_REQ` with `bsize <= 13`). Encoder-side reject.
 - `NameLengthExceeded { len: usize, max: usize }` -- request
-  builder rejects names longer than 255 bytes. Reference:
-  `epmd_srv.c:1378-1380` (the `node_reg2` post-decode validation
-  on `ALIVE2_REQ`); the parallel cap on `PORT_PLEASE2_REQ` is
-  at `epmd_srv.c:870`. We reject at encode time so a bad input
+  builder rejects names that exceed OTP's two-tier length cap:
+  byte length > 1020 (MAXSYMLEN = 255 * 4) or character count >
+  255. Reference: `epmd_srv.c:1378-1380` (post-decode validation
+  on `ALIVE2_REQ`); `epmd_srv.c:870` (parallel cap on
+  `PORT_PLEASE2_REQ`). We reject at encode time so a bad input
   never reaches the wire.
 - `NameContainsNul { position: usize }` -- request builder
   rejects names containing ASCII 0. Reference: `epmd_srv.c:807-811`
-  (the per-byte scan on `ALIVE2_REQ`); the parallel scan on
-  `PORT_PLEASE2_REQ` is at `epmd_srv.c:857-862`.
+  (per-byte scan on `ALIVE2_REQ`); `epmd_srv.c:857-862` (parallel
+  scan on `PORT_PLEASE2_REQ`).
 - `BadUtf8InResponse { source: std::str::Utf8Error }` -- a reply
   field claimed to be UTF-8 was not.
 - `MalformedNamesLine { line: String }` -- a `NAMES_RESP` line
@@ -212,60 +222,47 @@ modes. No `panic!` on input bytes; no `unwrap` outside tests.
   length-prefix capacity (`u16::MAX`). Fires when `extra` is
   large enough that `13 + name.len() + extra.len() > 65535`.
   Encoder-side reject; decode never emits this.
+- `UnknownNodeType { value: u8 }` -- a `PORT2_RESP` carried a
+  `NodeType` byte that is neither `Normal` (77) nor `Hidden` (72).
+- `UnknownProtocol { value: u8 }` -- a `PORT2_RESP` carried a
+  `Protocol` byte that is not `TcpIpv4` (0).
 
 Note on the registration-rejected path: `RegisterResponse`
-exposes `accepted: bool` plus the `raw_result: u8` byte rather
-than raising a typed error. The wire carries a single `Result`
-byte and `Result > 0` is "error" per the spec; the daemon emits
-`1` in every error path (`epmd_srv.c:820`) so we do not synthesise
-typed reject reasons. The historical OTP client returns
-`duplicate_name` for any non-zero result (`erl_epmd.erl:498`);
-our typed posture leaves the byte raw and lets consumers decide.
-A successful decode is not a successful registration; `accepted`
-must be checked.
+exposes `accepted() -> bool` and the `raw_result: u8` byte
+rather than raising a typed error. The wire carries a single
+`Result` byte and `Result > 0` is "error" per the spec; the
+daemon emits `1` in every error path (`epmd_srv.c:820`) so we do
+not synthesise typed reject reasons. The historical OTP client
+returns `duplicate_name` for any non-zero result
+(`erl_epmd.erl:498`); our typed posture leaves the byte raw and
+lets consumers decide. A successful decode is not a successful
+registration; `accepted()` must be checked.
 
 ## Out of scope
 
+### Out of domain
+
 - **TLS.** EPMD has no TLS variant. The protocol is plaintext;
   any "secure EPMD" deployment is a network-level concern (bind
-  to localhost, firewall, alternate name service). Out of scope
-  here and for any future v0.x.
-- **A legacy `ALIVE_REQ` / `ALIVE_RESP` (without the `2`).** No
-  extant OTP defines this; the modern source tree carries
-  `EPMD_ALIVE2_REQ` and `EPMD_ALIVE2_X_RESP` only. The
-  project-wide OTP 23+ baseline (declared in
-  `docs/crates/rizer-symbols.md` and reaffirmed in the
-  dist-version-6 line of `docs/design/02-roadmap.md`) makes
-  pre-modern EPMDs irrelevant. The decoder surfaces unknown
-  response tags via `EpmdError::BadResponseTag`. Open question
-  3 records the reversible decision if a forensic consumer
-  surfaces that needs pre-2010-era EPMD captures.
-- **The `EPMD_DUMP_REQ` (tag 100).** A debug feature that prints
-  EPMD's full registration table including dead entries. Out of
-  scope for v0.1; encode/decode helpers land if a forensic
-  consumer surfaces.
+  to localhost, firewall, alternate name service). A different
+  protocol family, not this crate's domain.
 - **The `EPMD_STOP_REQ` (tag 115).** The protocol doc literally
   labels it "Not Used"; the daemon only honours it under
-  `relaxed_command_check`. Out of scope; no consumer in any
-  near-term phase.
+  `relaxed_command_check`. A debug/test escape hatch in the
+  daemon, not a protocol client feature.
 - **Implicit unregister-on-close.** Per `erl_dist_protocol.md`
   closing the registration socket unregisters the node -- there
   is no message to encode, so the state machine has no opcode
-  for it. The blocking adapter in phase 4 closes the socket;
-  EPMD does the unregistration itself.
+  for it. Socket lifetime is the adapter's concern.
 - **The EPMD daemon side.** This crate is a client. A daemon
-  reimplementation is anticipated nowhere in the roadmap.
-- **Persistent connection lifecycle.** The `ALIVE2_REQ` socket
-  must stay open for the registered node's lifetime
-  (`erl_dist_protocol.md` lines 173-175): closing it
-  unregisters. Where that socket lives -- which thread holds it,
-  what happens on adapter shutdown, how a re-registration is
-  sequenced -- is the blocking adapter's concern, not the state
-  machine's. Documented in Open questions for the adapter's
-  design pass.
+  reimplementation is a different responsibility.
+- **Persistent connection lifecycle.** Where the `ALIVE2_REQ`
+  socket lives -- which thread holds it, what happens on adapter
+  shutdown, how a re-registration is sequenced -- is the blocking
+  adapter's concern, not the state machine's. See Open
+  question 1 for the adapter's design pass.
 - **Reconnection / retry policy.** The state machine produces
-  events; the adapter decides whether to reconnect. Out of scope
-  here; lives in the adapter.
+  typed results; the adapter decides whether to reconnect.
 - **Address family and host resolution.** "Connect to EPMD on
   host X" is the adapter's concern -- DNS, IPv4 vs IPv6
   selection, port (default 4369 per `erl_epmd.erl:47`) override
@@ -275,12 +272,46 @@ must be checked.
   `rizer-epmd-tokio` adapter ships when a consumer demands; this
   crate stays sans-io and `Send + Sync + 'static`.
 - **DoS hardening.** Per stewardship trust model, protocol
-  crates trust authenticated peers for the protocol's claims;
-  EPMD is unauthenticated but its surface is local-only by
-  default. We bound reply size (the maximum sensible
-  `NAMES_RESP` is on the order of tens of KB) and surface
-  truncation as a typed error; we do not harden against
-  attacker-tuned EPMD impersonators.
+  crates trust authenticated peers; EPMD is unauthenticated but
+  its surface is local-only by default. We bound reply size and
+  surface truncation as a typed error; attacker-tuned EPMD
+  impersonation is out of trust-model scope.
+
+### Deferred (with engineering reason)
+
+- **A legacy `ALIVE_REQ` / `ALIVE_RESP` (without the `2`).**
+  Tool-builder test: a forensic-tool builder reading captured
+  pre-OTP-21 traffic might want encode/decode for the older
+  registration shape. Engineering reason for deferral:
+  pre-OTP-21 EPMDs are outside the project-wide OTP 23+
+  baseline; adding the legacy shape requires a separate
+  captured-bytes fixture from a pre-OTP-21 source, which is not
+  in the workspace. The decoder surfaces unknown response tags
+  via `EpmdError::BadResponseTag`. See Open question 3.
+- **The `EPMD_DUMP_REQ` (tag 100).** Tool-builder test: a
+  forensic or ops tool reaching for an EPMD client would expect
+  this debug feature. Engineering reason for deferral: the
+  DUMP response shape is loosely specified in the daemon source
+  (`epmd_srv.c`); pinning the response shape requires reference
+  probing against a live daemon before we can encode it honestly.
+  See Open question 4.
+- **`rizer-symbols` types in the surface.** Tool-builder test:
+  a tool builder holding typed identities (`NodeName`, `Atom`)
+  expects symmetric ergonomics. Engineering reason for deferral:
+  the additive change (`RegisterRequest::with_node_name`,
+  `NamesEntry::name_atom()`) is straightforward but is best
+  designed alongside the persistent-connection-handle shape in
+  the adapter scope doc so the two surfaces compose cleanly.
+  See Open question 5.
+- **Round-trip property tests.** The committed oracle plus the
+  38-entry unit-test suite pin the wire shapes; proptest-shaped
+  randomised generation lands when a regression surfaces that
+  hand-curated coverage does not catch. See Open question 7.
+- **Oracle gap: `PORT2_RESP` with non-empty `extra`.** The wire
+  field is exercised by the unit tests but no oracle entry pins
+  OTP-emitted `extra` bytes. Adding one requires extending the
+  probe's pre-register helper; lands at the next regeneration
+  cycle. See Open question 8.
 
 ## Definition of done for v0.1
 
@@ -324,8 +355,8 @@ must be checked.
   `cargo fmt --check --all`, `cargo xtask check-layers`.
 - Public API has no `unsafe`, no panics on user input, no
   `unwrap` in non-test code.
-- Scope-doc Status bumped to `v0.1 ready` and the Per-crate
-  at-a-glance row in `02-roadmap.md` updated.
+- Scope-doc Status is `ready`, Release is `v0.1`, and the
+  Per-crate at-a-glance row in `02-roadmap.md` updated.
 
 ## Performance budget
 
@@ -339,7 +370,8 @@ must be checked.
   largest message in scope (a `NAMES_RESP` with a few hundred
   entries) decodes in linear time bounded by entry count plus
   per-entry `String` allocation; a registration is bounded by
-  name length (max 255 bytes per `epmd_srv.c:870`).
+  name length (max 1020 bytes / 255 code points per
+  `epmd_srv.c:1378-1380`).
 - Benchmarks: not earned. If a workload surfaces where this
   becomes hot (an observability tool polling `NAMES_RESP` at
   high rate against a wide cluster), reconsider; the measurement
@@ -348,20 +380,24 @@ must be checked.
 
 ## Test strategy
 
-- **Unit tests.** `tests/epmd_unit.rs` (33 tests). Per-message
+- **Unit tests.** `tests/epmd_unit.rs` (38 tests). Per-message
   encode-success and decode-success with hand-constructed
   canonical bytes for every variant in scope: `ALIVE2_REQ` with
   default and custom version fields, `ALIVE2_X_RESP` (modern)
   and `ALIVE2_RESP` (legacy) accepted, registration rejected
   (`Result > 0`), `PORT_PLEASE2_REQ` for short and long names,
-  `PORT2_RESP` Found / NotFound / mid-name truncation,
-  `NAMES_REQ`, `NAMES_RESP` parsing for empty / single-node /
-  multi-node clusters, `KILL_REQ`, KILL `OK` / `NO` / unknown.
+  `PORT2_RESP` Found / NotFound / mid-name truncation /
+  unknown NodeType / unknown Protocol, `NAMES_REQ`, `NAMES_RESP`
+  parsing for empty / single-node / multi-node clusters, `KILL_REQ`,
+  KILL `OK` / `NO` / unknown.
 - **Per-error unit tests.** One test per `EpmdError` variant
   asserting the specific typed error is produced for a
-  hand-constructed malformed input: truncation, bad tag, name
-  length exceeded, name containing nul, malformed names line,
-  unknown kill response, oversized request body.
+  hand-constructed malformed input: truncation, bad tag, empty
+  name, name byte length exceeded, name character count exceeded
+  (multibyte CJK), name containing nul, unknown NodeType, unknown
+  Protocol, malformed names line, unknown kill response, oversized
+  request body. Plus a positive test asserting multibyte names
+  within the two-tier cap are accepted.
 - **Captured-bytes real fixtures.** Folded into the differential
   oracle (`tests/fixtures/epmd_oracle.toml`). Each oracle entry
   carries the captured request and response bytes; the oracle
@@ -419,63 +455,34 @@ choices.
 
 ## Open questions
 
-1. **Persistent-connection ergonomics.** `ALIVE2_REQ` requires
-   the TCP socket stay open for the lifetime of the registered
-   node (per `erl_dist_protocol.md:173-175`); closing the socket
-   unregisters. The state machine surfaces a successful
-   `RegisterResponse`; what does the *adapter* hand back to the
-   application so that "the registration is alive" is a thing
-   the application holds? Almost certainly an `EpmdRegistration`
-   handle in the blocking adapter whose `Drop` closes the
-   socket. Designed in phase 4 alongside `rizer-epmd-blocking`;
-   called out here so the v0.1 surface leaves room for whatever
-   shape that handle ends up taking.
-2. **Streaming decode shape.** v0.1 takes complete reply buffers
-   (`decode_*_response(&[u8])`). A `Decoder::feed_bytes(&[u8])
-   -> Vec<Event>` shape would support a future EPMD-shaped wire
-   protocol with longer replies; not earned yet because every
-   in-scope EPMD reply is bounded and small. Lands when a
-   consumer's adapter pattern is awkward against the
-   buffer-at-a-time shape.
-3. **Legacy `ALIVE_REQ` interop.** Pre-OTP-21 EPMDs spoke an
-   older registration. v0.1 declares OTP 23+ matching the
-   project-wide baseline; if a forensic consumer needs to read
-   captured pre-OTP-21 traffic, an `encode_alive_legacy` /
-   `decode_alive_legacy_response` pair is a small additive
-   change, but no scheduled consumer needs it.
-4. **`EPMD_DUMP_REQ` and `EPMD_STOP_REQ`.** Both are
-   debug-flavoured. v0.1 omits them because no consumer needs
-   them; both are encoder-trivial additions if a forensic / ops
-   consumer earns them. Out of scope for the same reason as
-   legacy `ALIVE_REQ`.
-5. **Adopting `rizer-symbols` types in the surface.**
-   `NamesResponse::entries` and `NodeRegistration::name` carry
-   owned `String`; v0.1 has no direct `rizer-symbols` dep
-   because the surface only needs `&str` and `Vec<u8>`. A
-   future `with_atoms` feature could swap names for
-   `rizer_symbols::Atom` to deduplicate across many
-   transactions, and a `RegisterRequest::with_node_name(NodeName)`
-   convenience could land if a consumer holds typed identities.
-   Lands when a consumer (likely a long-running monitor) shows
-   the allocation cost matters or when the adapter prefers the
-   typed input.
-6. **EPMD address override.** `ERL_EPMD_ADDRESS` and
-   `ERL_EPMD_PORT` env vars are honoured by `erl_epmd` itself
-   (see `erl_epmd.erl`'s `get_epmd_port/0`). They are the
-   adapter's concern, not the state machine's; documented here
-   so the adapter scope doc cross-references it.
-7. **Round-trip property tests.** v0.1 ships without proptest
-   coverage. The committed oracle plus the 33-entry unit-test
-   suite pin the wire shapes; randomised generation lands when
-   a regression surfaces that hand-curated coverage didn't
-   catch.
-8. **Oracle gap: `PORT2_RESP` with non-empty `extra`.** The
-   wire field is exercised by `decode_port_response_found_with_extra`
-   in `tests/epmd_unit.rs`, but no oracle entry pins
-   OTP-emitted `extra` bytes. Adding one requires extending
-   the probe's pre-register helper to take an `extra_hex`
-   argument; lands at the next regeneration cycle when a
-   consumer earns it.
+1. **Persistent-connection ergonomics.** Out of domain in this
+   crate; the shape of the `EpmdRegistration` handle in the
+   blocking adapter (whose `Drop` closes the socket and thereby
+   unregisters) belongs in the `rizer-epmd-blocking` scope doc.
+   Called out here so that doc cross-references it.
+2. **Streaming decode shape.** Deferred. The existing
+   buffer-at-a-time API is sufficient for all current EPMD
+   message sizes; a `Decoder::feed_bytes(&[u8]) -> Vec<Event>`
+   shape lands when an adapter pattern surfaces a friction point
+   against the complete-buffer interface.
+3. **Legacy `ALIVE_REQ` interop.** Deferred pending pre-OTP-21
+   captured-bytes fixture. See Out of scope / Deferred section.
+4. **`EPMD_DUMP_REQ`.** Deferred pending reference probing of
+   the DUMP response shape. See Out of scope / Deferred section.
+   (`EPMD_STOP_REQ` is out of domain; see Out of scope / Out of
+   domain.)
+5. **`rizer-symbols` types in the surface.** Deferred; best
+   designed alongside the adapter surface. See Out of scope /
+   Deferred section.
+6. **EPMD address override.** Out of domain in this crate.
+   `ERL_EPMD_ADDRESS` and `ERL_EPMD_PORT` are honoured by
+   `erl_epmd.erl`'s `get_epmd_port/0`; they are the adapter's
+   concern. Documented here so the adapter scope doc cross-
+   references it.
+7. **Round-trip property tests.** Deferred. See Out of scope /
+   Deferred section.
+8. **Oracle gap: `PORT2_RESP` with non-empty `extra`.** Deferred.
+   See Out of scope / Deferred section.
 
 ## Notes on design choices
 

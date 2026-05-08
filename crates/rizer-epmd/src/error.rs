@@ -81,6 +81,28 @@ pub enum EpmdError {
         /// The maximum permitted body length (`u16::MAX`).
         max: usize,
     },
+    /// A `PORT2_RESP` carried a `NodeType` byte that is not a known
+    /// variant (neither `Normal` (77) nor `Hidden` (72)).
+    ///
+    /// Reference: `dist.hrl` node-type values.
+    UnknownNodeType {
+        /// The unrecognised byte value.
+        value: u8,
+    },
+    /// A `PORT2_RESP` carried a `Protocol` byte that is not a known
+    /// variant (only `TcpIpv4` (0) is defined at this layer).
+    ///
+    /// Reference: `erl_dist_protocol.md` EPMD section.
+    UnknownProtocol {
+        /// The unrecognised byte value.
+        value: u8,
+    },
+    /// The request builder rejected an empty node name.
+    ///
+    /// Reference: `epmd_srv.c:771-775` -- the daemon silently rejects
+    /// `ALIVE2_REQ` with `bsize <= 13` (zero-length name). Rejected at
+    /// encode time so a bad input never reaches the wire.
+    EmptyNodeName,
 }
 
 impl fmt::Display for EpmdError {
@@ -118,6 +140,20 @@ impl fmt::Display for EpmdError {
                 f,
                 "EPMD request body is {body_len} bytes; the 2-byte length \
                  prefix caps the body at {max} bytes"
+            ),
+            Self::UnknownNodeType { value } => write!(
+                f,
+                "PORT2_RESP contained unknown NodeType byte {value:#04x}; \
+                 expected 77 (Normal) or 72 (Hidden)"
+            ),
+            Self::UnknownProtocol { value } => write!(
+                f,
+                "PORT2_RESP contained unknown Protocol byte {value:#04x}; \
+                 expected 0 (TcpIpv4)"
+            ),
+            Self::EmptyNodeName => write!(
+                f,
+                "node name must not be empty; EPMD rejects zero-length names"
             ),
         }
     }

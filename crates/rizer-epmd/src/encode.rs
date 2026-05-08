@@ -14,13 +14,38 @@ const TAG_PORT2_REQ: u8 = 122; // 'z'
 const TAG_NAMES_REQ: u8 = 110; // 'n'
 const TAG_KILL_REQ: u8 = 107; // 'k'
 
-/// Validate a node name: reject names longer than 255 bytes or containing
-/// NUL bytes. Used by both `encode_register` and `encode_port_please`.
+/// Validate a node name: reject empty names, names exceeding the daemon's
+/// two-tier length cap, and names containing NUL bytes.
+///
+/// OTP's daemon applies a two-tier check:
+/// (1) byte length <= 1020 (MAXSYMLEN = 255 * 4; 4-byte UTF-8 max for 255
+///     Unicode code points) -- `epmd_srv.c:1378-1380`.
+/// (2) character (code-point) count <= 255 -- `verify_utf8` in the daemon.
+/// Empty names are rejected (`epmd_srv.c:771-775`; `bsize <= 13` path).
+///
+/// Used by both `encode_register` and `encode_port_please`.
 fn validate_name(name: &str) -> Result<(), EpmdError> {
+    if name.is_empty() {
+        return Err(EpmdError::EmptyNodeName);
+    }
     let bytes = name.as_bytes();
-    let len = bytes.len();
-    if len > 255 {
-        return Err(EpmdError::NameLengthExceeded { len, max: 255 });
+    let byte_len = bytes.len();
+    // Byte cap: 255 code points * 4 bytes each = 1020.
+    const MAX_BYTES: usize = 1020;
+    if byte_len > MAX_BYTES {
+        return Err(EpmdError::NameLengthExceeded {
+            len: byte_len,
+            max: MAX_BYTES,
+        });
+    }
+    // Character cap: 255 Unicode code points.
+    const MAX_CHARS: usize = 255;
+    let char_count = name.chars().count();
+    if char_count > MAX_CHARS {
+        return Err(EpmdError::NameLengthExceeded {
+            len: char_count,
+            max: MAX_CHARS,
+        });
     }
     if let Some(position) = bytes.iter().position(|&b| b == 0) {
         return Err(EpmdError::NameContainsNul { position });
@@ -34,9 +59,11 @@ fn validate_name(name: &str) -> Result<(), EpmdError> {
 /// tag byte 120, then body fields in the order specified by
 /// `erl_dist_protocol.md`.
 ///
-/// Returns `Err(EpmdError::NameLengthExceeded)` for names longer than
-/// 255 bytes and `Err(EpmdError::NameContainsNul)` for names containing
-/// NUL bytes.
+/// Returns `Err(EpmdError::EmptyNodeName)` for an empty name,
+/// `Err(EpmdError::NameLengthExceeded)` for names exceeding the byte or
+/// character cap, `Err(EpmdError::NameContainsNul)` for names containing
+/// NUL bytes, and `Err(EpmdError::RequestTooLong)` if the total body
+/// length would overflow the 2-byte length prefix.
 ///
 /// Reference: `lib/kernel/src/erl_epmd.erl:438-447`.
 pub fn encode_register(req: &RegisterRequest) -> Result<Vec<u8>, EpmdError> {
@@ -50,7 +77,14 @@ pub fn encode_register(req: &RegisterRequest) -> Result<Vec<u8>, EpmdError> {
     //              + highvsn(2) + lowvsn(2) + nlen(2) + name + elen(2) + extra
     // Reference: erl_epmd.erl:437 Len = 1+2+1+1+2+2+2+length(Name)+2+Elen
     // The fixed 13-byte overhead plus the two variable-length fields.
-    let body_len_usize: usize = 13 + nlen_usize + elen_usize;
+    // Use checked arithmetic to avoid wrapping before the u16 cast.
+    let body_len_usize: usize = 13usize
+        .checked_add(nlen_usize)
+        .and_then(|n| n.checked_add(elen_usize))
+        .ok_or(EpmdError::RequestTooLong {
+            body_len: usize::MAX,
+            max: u16::MAX as usize,
+        })?;
     let body_len: u16 = body_len_usize
         .try_into()
         .map_err(|_| EpmdError::RequestTooLong {

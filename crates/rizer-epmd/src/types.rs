@@ -1,5 +1,7 @@
 //! Wire-typed values for EPMD request and response messages.
 
+use crate::error::EpmdError;
+
 /// Node type discriminator carried in `ALIVE2_REQ` and echoed in
 /// `PORT2_RESP`.
 ///
@@ -11,9 +13,21 @@
 pub enum NodeType {
     /// A normal (visible) Erlang node. Wire value: 77 (`'M'`).
     Normal = 77,
-    /// A hidden node (does not appear in `NAMES_RESP`). Wire value:
-    /// 72 (`'H'`).
+    /// A hidden node (does not proactively initiate connections; visibility
+    /// in `NAMES_RESP` and to global is unaffected). Wire value: 72 (`'H'`).
     Hidden = 72,
+}
+
+impl TryFrom<u8> for NodeType {
+    type Error = EpmdError;
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        match value {
+            77 => Ok(NodeType::Normal),
+            72 => Ok(NodeType::Hidden),
+            _ => Err(EpmdError::UnknownNodeType { value }),
+        }
+    }
 }
 
 /// Distribution protocol carried in `ALIVE2_REQ` and echoed in
@@ -28,6 +42,17 @@ pub enum Protocol {
     /// TCP/IPv4. Wire value: 0. IPv6 is carried by the socket address
     /// family at the adapter layer, not by this field.
     TcpIpv4 = 0,
+}
+
+impl TryFrom<u8> for Protocol {
+    type Error = EpmdError;
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        match value {
+            0 => Ok(Protocol::TcpIpv4),
+            _ => Err(EpmdError::UnknownProtocol { value }),
+        }
+    }
 }
 
 /// Request payload for an `ALIVE2_REQ` registration.
@@ -87,13 +112,11 @@ impl RegisterRequest {
 /// creation is widened to `u32` so consumers do not branch on tag age.
 ///
 /// A successful decode is **not** a successful registration -- check
-/// `accepted`. Reference: `epmd_srv.c:817-830` (daemon-side selection)
-/// and `erl_epmd.erl:489-510` (client-side parser).
+/// [`accepted`](RegisterResponse::accepted). Reference:
+/// `epmd_srv.c:817-830` (daemon-side selection) and
+/// `erl_epmd.erl:489-510` (client-side parser).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RegisterResponse {
-    /// `true` when `raw_result == 0` (the daemon accepted the
-    /// registration), `false` otherwise.
-    pub accepted: bool,
     /// The raw `Result` byte from the wire. `0` means accepted;
     /// any other value means rejected. The daemon emits `1` for
     /// every rejection path (`epmd_srv.c:820`).
@@ -104,13 +127,21 @@ pub struct RegisterResponse {
     pub creation: u32,
 }
 
+impl RegisterResponse {
+    /// Returns `true` when the daemon accepted the registration
+    /// (`raw_result == 0`).
+    pub fn accepted(&self) -> bool {
+        self.raw_result == 0
+    }
+}
+
 /// Full registration record echoed by the daemon in a `PORT2_RESP`
 /// when the queried node is present.
 ///
 /// Field order mirrors `epmd_srv.c:875-891`'s emission order.
 /// Consumers typically only need `port` and the version range;
 /// remaining fields are exposed for parity with the wire.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct NodeRegistration {
     /// Distribution-protocol listen port.
     pub port: u16,
@@ -162,7 +193,7 @@ pub struct NamesEntry {
 /// number (real EPMD always emits a value that fits `u16`, but
 /// narrowing here would invent a typed error for an unrealistic input).
 /// Reference: `erl_epmd.erl:691-721`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct NamesResponse {
     /// The EPMD daemon's own port number as a `u32` (wire width).
     pub epmd_port: u32,

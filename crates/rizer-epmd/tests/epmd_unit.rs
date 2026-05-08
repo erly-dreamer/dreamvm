@@ -10,9 +10,8 @@
 
 use rizer_epmd::{
     EpmdError, KillResponse, NamesEntry, NamesResponse, NodeRegistration, NodeType, PortResponse,
-    Protocol, RegisterRequest, RegisterResponse, decode_kill_response, decode_names_response,
-    decode_port_response, decode_register_response, encode_kill, encode_names, encode_port_please,
-    encode_register,
+    Protocol, RegisterRequest, decode_kill_response, decode_names_response, decode_port_response,
+    decode_register_response, encode_kill, encode_names, encode_port_please, encode_register,
 };
 
 // ---------------------------------------------------------------------------
@@ -148,13 +147,67 @@ fn encode_register_rejects_oversized_request() {
 }
 
 #[test]
-fn encode_register_rejects_long_name() {
-    let long_name = "a".repeat(256);
+fn encode_register_rejects_empty_name() {
+    // Empty names are rejected by the daemon (epmd_srv.c:771-775); reject at
+    // encode time so a bad input never reaches the wire.
+    let req = RegisterRequest::new(String::new(), 5555);
+    let err = encode_register(&req).expect_err("empty name should be rejected");
+    assert!(
+        matches!(err, EpmdError::EmptyNodeName),
+        "expected EmptyNodeName, got {err:?}"
+    );
+}
+
+#[test]
+fn encode_register_rejects_long_name_bytes() {
+    // OTP's MAXSYMLEN byte cap is 255 * 4 = 1020 bytes. A 1021-byte name
+    // (all ASCII) exceeds the byte cap.
+    let long_name = "a".repeat(1021);
     let req = RegisterRequest::new(long_name, 5555);
-    let err = encode_register(&req).expect_err("256-byte name should be rejected");
+    let err = encode_register(&req).expect_err("1021-byte name should be rejected");
+    assert!(
+        matches!(
+            err,
+            EpmdError::NameLengthExceeded {
+                len: 1021,
+                max: 1020
+            }
+        ),
+        "expected NameLengthExceeded{{len:1021, max:1020}}, got {err:?}"
+    );
+}
+
+#[test]
+fn encode_register_rejects_long_name_chars() {
+    // 256 CJK characters: each is 3 bytes, so byte length = 768 (under 1020)
+    // but character count = 256 (over 255). Must be rejected on the char cap.
+    // U+4E00 = first CJK unified ideograph, UTF-8: 0xE4 0xB8 0x80 (3 bytes).
+    let cjk_name = "\u{4E00}".repeat(256);
+    assert_eq!(cjk_name.len(), 768, "fixture: 256 * 3 bytes");
+    assert_eq!(cjk_name.chars().count(), 256, "fixture: 256 code points");
+    let req = RegisterRequest::new(cjk_name, 5555);
+    let err = encode_register(&req).expect_err("256-char CJK name should be rejected");
     assert!(
         matches!(err, EpmdError::NameLengthExceeded { len: 256, max: 255 }),
         "expected NameLengthExceeded{{len:256, max:255}}, got {err:?}"
+    );
+}
+
+#[test]
+fn encode_register_accepts_multibyte_name_in_range() {
+    // 10 CJK characters: 10 code points (< 255), 30 bytes (< 1020).
+    // Must be accepted by both caps.
+    let cjk_name = "\u{4E00}".repeat(10);
+    let req = RegisterRequest::new(cjk_name, 5555);
+    encode_register(&req).expect("10-char CJK name should be accepted");
+}
+
+#[test]
+fn encode_port_please_rejects_empty_name() {
+    let err = encode_port_please("").expect_err("empty name should be rejected");
+    assert!(
+        matches!(err, EpmdError::EmptyNodeName),
+        "expected EmptyNodeName, got {err:?}"
     );
 }
 
@@ -196,11 +249,18 @@ fn encode_port_please_long_name() {
 
 #[test]
 fn encode_port_please_rejects_long_name() {
-    let long_name = "x".repeat(256);
-    let err = encode_port_please(&long_name).expect_err("256-byte name should be rejected");
+    // 1021 ASCII bytes exceeds the 1020-byte cap.
+    let long_name = "x".repeat(1021);
+    let err = encode_port_please(&long_name).expect_err("1021-byte name should be rejected");
     assert!(
-        matches!(err, EpmdError::NameLengthExceeded { len: 256, max: 255 }),
-        "expected NameLengthExceeded, got {err:?}"
+        matches!(
+            err,
+            EpmdError::NameLengthExceeded {
+                len: 1021,
+                max: 1020
+            }
+        ),
+        "expected NameLengthExceeded{{len:1021, max:1020}}, got {err:?}"
     );
 }
 
@@ -244,14 +304,9 @@ fn decode_register_response_x_resp_accepted() {
     // [118, 0, 0, 0, 0, 5]: tag=118, result=0, creation=5
     let buf: &[u8] = &[118, 0, 0, 0, 0, 5];
     let resp = decode_register_response(buf).expect("should decode");
-    assert_eq!(
-        resp,
-        RegisterResponse {
-            accepted: true,
-            raw_result: 0,
-            creation: 5
-        }
-    );
+    assert!(resp.accepted(), "result=0 should be accepted");
+    assert_eq!(resp.raw_result, 0);
+    assert_eq!(resp.creation, 5);
 }
 
 #[test]
@@ -260,14 +315,9 @@ fn decode_register_response_x_resp_rejected() {
     // Reference: epmd_srv.c:819 -- creation = node ? get_creation(node) : 99
     let buf: &[u8] = &[118, 1, 0, 0, 0, 99];
     let resp = decode_register_response(buf).expect("should decode");
-    assert_eq!(
-        resp,
-        RegisterResponse {
-            accepted: false,
-            raw_result: 1,
-            creation: 99
-        }
-    );
+    assert!(!resp.accepted(), "result=1 should not be accepted");
+    assert_eq!(resp.raw_result, 1);
+    assert_eq!(resp.creation, 99);
 }
 
 #[test]
@@ -275,14 +325,9 @@ fn decode_register_response_legacy_resp() {
     // [121, 0, 0, 7]: tag=121 (legacy), result=0, creation=7 (u16 widened to u32)
     let buf: &[u8] = &[121, 0, 0, 7];
     let resp = decode_register_response(buf).expect("should decode");
-    assert_eq!(
-        resp,
-        RegisterResponse {
-            accepted: true,
-            raw_result: 0,
-            creation: 7
-        }
-    );
+    assert!(resp.accepted(), "legacy result=0 should be accepted");
+    assert_eq!(resp.raw_result, 0);
+    assert_eq!(resp.creation, 7);
 }
 
 #[test]
@@ -427,14 +472,30 @@ fn decode_port_response_unknown_node_type() {
     ];
     let err = decode_port_response(buf).expect_err("unknown nodetype should fail");
     assert!(
-        matches!(
-            err,
-            EpmdError::BadResponseTag {
-                expected: &[77, 72],
-                got: 99
-            }
-        ),
-        "expected BadResponseTag{{expected:[77,72], got:99}}, got {err:?}"
+        matches!(err, EpmdError::UnknownNodeType { value: 99 }),
+        "expected UnknownNodeType{{value:99}}, got {err:?}"
+    );
+}
+
+#[test]
+fn decode_port_response_unknown_protocol() {
+    // protocol byte = 5, which is not TcpIpv4(0).
+    #[rustfmt::skip]
+    let buf: &[u8] = &[
+        119, 0,
+        0x15, 0xB3,
+        77,                 // NodeType::Normal
+        5,                  // unknown protocol
+        0x00, 0x06,
+        0x00, 0x06,
+        0x00, 0x03,
+        b'f', b'o', b'o',
+        0x00, 0x00,
+    ];
+    let err = decode_port_response(buf).expect_err("unknown protocol should fail");
+    assert!(
+        matches!(err, EpmdError::UnknownProtocol { value: 5 }),
+        "expected UnknownProtocol{{value:5}}, got {err:?}"
     );
 }
 

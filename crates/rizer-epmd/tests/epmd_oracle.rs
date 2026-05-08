@@ -68,7 +68,7 @@ fn check_entry(entry: &Entry) {
             let decoded = decode_register_response(&resp_bytes)
                 .expect("[register_normal_foo] decode_register_response ok");
             assert!(
-                decoded.accepted,
+                decoded.accepted(),
                 "[register_normal_foo] response should be accepted"
             );
             assert_eq!(
@@ -100,7 +100,7 @@ fn check_entry(entry: &Entry) {
             let decoded = decode_register_response(&resp_bytes)
                 .expect("[register_hidden_secret] decode_register_response ok");
             assert!(
-                decoded.accepted,
+                decoded.accepted(),
                 "[register_hidden_secret] response should be accepted"
             );
         }
