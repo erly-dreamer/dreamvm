@@ -21,16 +21,43 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Phase 4, item 19: `rizer-erldist-blocking` scope doc.**
+**Phase 4, item 20: `rizer-erldist-blocking` skeleton + body.**
 
-`rizer-epmd-blocking` is ready (v0.1). Next item per the
-up-next queue.
+Scope doc landed at `docs/crates/rizer-erldist-blocking.md`.
+Implement `connect`, `DistConnection` (with `send`, `poll`,
+`peer`, `negotiated_flags`, `close`, `into_inner`, `Drop`),
+`ConnectOptions`, `TickConfig`, and `DistBlockingError`. Tick
+keepalive driven by `Instant::now()` against the configured
+`net_ticktime` / `tick_intensity`. Initiator-only for v0.1
+(acceptor flow deferred per the scope doc).
+
+Definition of done:
+- `crates/rizer-erldist-blocking/` Cargo crate added at layer 5;
+  workspace `Cargo.toml` and `crates/xtask/src/main.rs::layer_map`
+  updated.
+- `connect` performs EPMD lookup via
+  `rizer-epmd-blocking::port_please`, TCP connect, and the full
+  initiator handshake.
+- Tick keepalive: `poll` sends a tick when `now - last_write_at
+  >= tick_interval`; dead-peer detection returns
+  `Err(PeerNotResponding)` after `net_ticktime`.
+- Write coalescing with `WriteBufferFull` overflow.
+- Unit tests against an in-process scripted-dist harness using
+  fixture handshake bytes from real OTP captures.
+- Integration test at `tests/realotp.rs` (`#[ignore]`-gated)
+  performs `connect` + `RegSend` round-trip against a real OTP
+  node started by the test.
+- All five gates green.
+- Scope-doc Status moves from `in-progress (scope doc only)` to
+  `ready` (Release: v0.1) and the per-crate at-a-glance row in
+  `02-roadmap.md` flips to `ready (v0.1)`.
 
 ## Up next
 
-- Phase 4, item 20: `rizer-erldist-blocking` skeleton + body.
-- Phase 4, item 21: integration test against a real OTP node
-  using both adapters together.
+- Phase 4, item 21: cross-adapter integration test against a
+  real OTP node, wiring `rizer-epmd-blocking`,
+  `rizer-erldist-blocking`, and `rizer-rpc` together for a
+  full `rpc:call` round trip.
 
 ## Eventually
 

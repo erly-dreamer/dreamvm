@@ -745,8 +745,11 @@ rather than kept for history.
    per `feed_bytes` call, matching `rizer-epmd`'s
    `Vec`-returning ergonomics. For the warm post-handshake
    path, an `Iterator<Item = DistEvent>` shape avoids
-   per-call allocation. Trigger: the warm-path Criterion
-   benchmark shows the allocation cost matters.
+   per-call allocation. The `rizer-erldist-blocking` adapter
+   keeps the `Vec` shape for v0.1 (its `DistConnection::poll`
+   returns `Vec<DistEvent>`); resolved at the adapter layer
+   for now. Trigger: the warm-path Criterion benchmark shows
+   the allocation cost matters.
 5. **Oracle scope: cross-version peers** (deferred; probe
    extension and CI bandwidth). The probe runs one OTP
    version (whatever `mise.toml` pins). Running against
