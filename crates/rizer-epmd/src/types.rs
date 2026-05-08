@@ -7,6 +7,7 @@
 /// `'H'` (72). Reference: `erl_dist_protocol.md` EPMD section and
 /// `erl_epmd.erl:435-447`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
 pub enum NodeType {
     /// A normal (visible) Erlang node. Wire value: 77 (`'M'`).
     Normal = 77,
@@ -22,6 +23,7 @@ pub enum NodeType {
 /// at this layer -- it is an address-family concern for the adapter.
 /// Reference: `erl_dist_protocol.md` EPMD section.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
 pub enum Protocol {
     /// TCP/IPv4. Wire value: 0. IPv6 is carried by the socket address
     /// family at the adapter layer, not by this field.

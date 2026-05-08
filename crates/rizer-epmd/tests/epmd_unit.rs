@@ -1,0 +1,596 @@
+//! Unit tests for rizer-epmd.
+//!
+//! All encode tests verify against hand-constructed canonical byte vectors
+//! derived directly from the OTP wire-format references. All decode tests
+//! construct byte buffers that match the daemon's emission shapes and assert
+//! structural equality on the parsed values.
+//!
+//! TODO: round-trip property tests (tests/roundtrip.rs) are deferred per the
+//! phase-3 item-3 scope. The oracle test (ADR 0008) is phase-3 item-4.
+
+use rizer_epmd::{
+    EpmdError, KillResponse, NamesEntry, NamesResponse, NodeRegistration, NodeType, PortResponse,
+    Protocol, RegisterRequest, RegisterResponse, decode_kill_response, decode_names_response,
+    decode_port_response, decode_register_response, encode_kill, encode_names, encode_port_please,
+    encode_register,
+};
+
+// ---------------------------------------------------------------------------
+// Encode: ALIVE2_REQ
+// ---------------------------------------------------------------------------
+
+#[test]
+fn encode_register_default() {
+    // RegisterRequest::new("foo", 5555) with all defaults:
+    //   node_type=Normal(77), protocol=TcpIpv4(0), highvsn=6, lowvsn=6, extra=[]
+    //
+    // body_len = 1(tag) + 2(port) + 1(type) + 1(proto) + 2(hi) + 2(lo)
+    //           + 2(nlen) + 3(name) + 2(elen) + 0(extra) = 16 = 0x0010
+    // Frame: [0x00, 0x10, 120, 0x15, 0xB3, 77, 0, 0, 6, 0, 6, 0, 3, b'f', b'o', b'o', 0, 0]
+    let req = RegisterRequest::new("foo".to_owned(), 5555);
+    let frame = encode_register(&req).expect("should succeed");
+
+    #[rustfmt::skip]
+    let expected: &[u8] = &[
+        0x00, 0x10,         // length prefix = 16
+        120,                // ALIVE2_REQ tag
+        0x15, 0xB3,         // port 5555
+        77,                 // NodeType::Normal = 'M'
+        0,                  // Protocol::TcpIpv4
+        0x00, 0x06,         // highest_version = 6
+        0x00, 0x06,         // lowest_version = 6
+        0x00, 0x03,         // nlen = 3
+        b'f', b'o', b'o',   // name
+        0x00, 0x00,         // elen = 0
+                            // (no extra bytes)
+    ];
+    assert_eq!(frame, expected, "ALIVE2_REQ frame mismatch");
+}
+
+#[test]
+fn encode_register_with_extra() {
+    // Struct-literal path: extra = [0xDE, 0xAD].
+    // body_len = 1+2+1+1+2+2+2+3+2+2 = 18 = 0x0012
+    let req = RegisterRequest {
+        name: "foo".to_owned(),
+        port: 5555,
+        node_type: NodeType::Normal,
+        protocol: Protocol::TcpIpv4,
+        highest_version: 6,
+        lowest_version: 6,
+        extra: vec![0xDE, 0xAD],
+    };
+    let frame = encode_register(&req).expect("should succeed");
+
+    #[rustfmt::skip]
+    let expected: &[u8] = &[
+        0x00, 0x12,
+        120,
+        0x15, 0xB3,
+        77, 0,
+        0x00, 0x06,
+        0x00, 0x06,
+        0x00, 0x03,
+        b'f', b'o', b'o',
+        0x00, 0x02,
+        0xDE, 0xAD,
+    ];
+    assert_eq!(frame, expected);
+}
+
+#[test]
+fn encode_register_hidden_node() {
+    // NodeType::Hidden = 72 = 'H'. Verify the byte at offset 4 (0-based) is 72.
+    let req = RegisterRequest {
+        name: "foo".to_owned(),
+        port: 5555,
+        node_type: NodeType::Hidden,
+        protocol: Protocol::TcpIpv4,
+        highest_version: 6,
+        lowest_version: 6,
+        extra: vec![],
+    };
+    let frame = encode_register(&req).expect("should succeed");
+    // Byte layout: [len0, len1, tag, port_hi, port_lo, nodetype, ...]
+    //              index:  0     1    2    3       4       5
+    assert_eq!(
+        frame[5], 72,
+        "NodeType::Hidden wire value should be 72 ('H')"
+    );
+}
+
+#[test]
+fn encode_register_custom_versions() {
+    // Lock the offsets of `highest_version` and `lowest_version` by
+    // setting them to non-default values and asserting the bytes at the
+    // expected positions.
+    let req = RegisterRequest {
+        name: "n".to_owned(),
+        port: 1,
+        node_type: NodeType::Normal,
+        protocol: Protocol::TcpIpv4,
+        highest_version: 7,
+        lowest_version: 5,
+        extra: vec![],
+    };
+    let frame = encode_register(&req).expect("should succeed");
+    // Frame: [len0, len1, tag, port_hi, port_lo, nodetype, proto,
+    //         highvsn_hi, highvsn_lo, lowvsn_hi, lowvsn_lo, ...]
+    //  index:   0    1    2     3        4         5         6
+    //                                                 7    8     9    10
+    assert_eq!(frame[7], 0x00, "highest_version high byte");
+    assert_eq!(frame[8], 0x07, "highest_version low byte");
+    assert_eq!(frame[9], 0x00, "lowest_version high byte");
+    assert_eq!(frame[10], 0x05, "lowest_version low byte");
+}
+
+#[test]
+fn encode_register_rejects_oversized_request() {
+    // body_len overflow: 13 (fixed) + 255 (max name) + extra = 65535 means
+    // extra <= 65267. A 65268-byte extra trips the u16-length-prefix cap.
+    let req = RegisterRequest {
+        name: "a".repeat(255),
+        port: 1,
+        node_type: NodeType::Normal,
+        protocol: Protocol::TcpIpv4,
+        highest_version: 6,
+        lowest_version: 6,
+        extra: vec![0u8; 65268],
+    };
+    let err = encode_register(&req).expect_err("should reject");
+    match err {
+        EpmdError::RequestTooLong { body_len, max } => {
+            assert_eq!(body_len, 13 + 255 + 65268);
+            assert_eq!(max, u16::MAX as usize);
+        }
+        other => panic!("expected RequestTooLong, got {other:?}"),
+    }
+}
+
+#[test]
+fn encode_register_rejects_long_name() {
+    let long_name = "a".repeat(256);
+    let req = RegisterRequest::new(long_name, 5555);
+    let err = encode_register(&req).expect_err("256-byte name should be rejected");
+    assert!(
+        matches!(err, EpmdError::NameLengthExceeded { len: 256, max: 255 }),
+        "expected NameLengthExceeded{{len:256, max:255}}, got {err:?}"
+    );
+}
+
+#[test]
+fn encode_register_rejects_nul_name() {
+    let req = RegisterRequest::new("foo\0bar".to_owned(), 5555);
+    let err = encode_register(&req).expect_err("name with NUL should be rejected");
+    assert!(
+        matches!(err, EpmdError::NameContainsNul { position: 3 }),
+        "expected NameContainsNul{{position:3}}, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Encode: PORT_PLEASE2_REQ
+// ---------------------------------------------------------------------------
+
+#[test]
+fn encode_port_please_short_name() {
+    // "foo" -> length = 1(tag) + 3(name) = 4 = 0x0004
+    let frame = encode_port_please("foo").expect("should succeed");
+    let expected: &[u8] = &[0x00, 0x04, 122, b'f', b'o', b'o'];
+    assert_eq!(frame, expected);
+}
+
+#[test]
+fn encode_port_please_long_name() {
+    // 200-byte name. Length prefix covers tag(1) + 200 = 201 = 0x00C9.
+    let name = "b".repeat(200);
+    let frame = encode_port_please(&name).expect("should succeed");
+    assert_eq!(frame.len(), 2 + 1 + 200);
+    assert_eq!(&frame[..2], &[0x00, 201], "length prefix should be 201");
+    assert_eq!(frame[2], 122, "PORT_PLEASE2_REQ tag");
+    assert!(
+        frame[3..].iter().all(|&b| b == b'b'),
+        "name bytes should all be b'b'"
+    );
+}
+
+#[test]
+fn encode_port_please_rejects_long_name() {
+    let long_name = "x".repeat(256);
+    let err = encode_port_please(&long_name).expect_err("256-byte name should be rejected");
+    assert!(
+        matches!(err, EpmdError::NameLengthExceeded { len: 256, max: 255 }),
+        "expected NameLengthExceeded, got {err:?}"
+    );
+}
+
+#[test]
+fn encode_port_please_rejects_nul_name() {
+    let err = encode_port_please("no\0de").expect_err("name with NUL should be rejected");
+    assert!(
+        matches!(err, EpmdError::NameContainsNul { position: 2 }),
+        "expected NameContainsNul{{position:2}}, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Encode: NAMES_REQ
+// ---------------------------------------------------------------------------
+
+#[test]
+fn encode_names_frame() {
+    // [0x00, 0x01, 0x6E] -- length=1, tag='n'(110=0x6E)
+    let frame = encode_names();
+    assert_eq!(frame, &[0x00, 0x01, 0x6E]);
+}
+
+// ---------------------------------------------------------------------------
+// Encode: KILL_REQ
+// ---------------------------------------------------------------------------
+
+#[test]
+fn encode_kill_frame() {
+    // [0x00, 0x01, 0x6B] -- length=1, tag='k'(107=0x6B)
+    let frame = encode_kill();
+    assert_eq!(frame, &[0x00, 0x01, 0x6B]);
+}
+
+// ---------------------------------------------------------------------------
+// Decode: ALIVE2_X_RESP (tag 118) and ALIVE2_RESP (tag 121)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn decode_register_response_x_resp_accepted() {
+    // [118, 0, 0, 0, 0, 5]: tag=118, result=0, creation=5
+    let buf: &[u8] = &[118, 0, 0, 0, 0, 5];
+    let resp = decode_register_response(buf).expect("should decode");
+    assert_eq!(
+        resp,
+        RegisterResponse {
+            accepted: true,
+            raw_result: 0,
+            creation: 5
+        }
+    );
+}
+
+#[test]
+fn decode_register_response_x_resp_rejected() {
+    // [118, 1, 0, 0, 0, 99]: result=1, creation=99 (daemon sets 99 on reject)
+    // Reference: epmd_srv.c:819 -- creation = node ? get_creation(node) : 99
+    let buf: &[u8] = &[118, 1, 0, 0, 0, 99];
+    let resp = decode_register_response(buf).expect("should decode");
+    assert_eq!(
+        resp,
+        RegisterResponse {
+            accepted: false,
+            raw_result: 1,
+            creation: 99
+        }
+    );
+}
+
+#[test]
+fn decode_register_response_legacy_resp() {
+    // [121, 0, 0, 7]: tag=121 (legacy), result=0, creation=7 (u16 widened to u32)
+    let buf: &[u8] = &[121, 0, 0, 7];
+    let resp = decode_register_response(buf).expect("should decode");
+    assert_eq!(
+        resp,
+        RegisterResponse {
+            accepted: true,
+            raw_result: 0,
+            creation: 7
+        }
+    );
+}
+
+#[test]
+fn decode_register_response_truncated() {
+    // Single byte is not enough to determine tag + result.
+    let buf: &[u8] = &[118];
+    let err = decode_register_response(buf).expect_err("should be truncated");
+    assert!(
+        matches!(err, EpmdError::Truncated { needed: 2, got: 1 }),
+        "expected Truncated{{needed:2, got:1}}, got {err:?}"
+    );
+}
+
+#[test]
+fn decode_register_response_bad_tag() {
+    // Tag 120 ('x') is the request tag, not a valid response tag.
+    let buf: &[u8] = &[120, 0, 0, 0, 0, 0];
+    let err = decode_register_response(buf).expect_err("should reject bad tag");
+    assert!(
+        matches!(
+            err,
+            EpmdError::BadResponseTag {
+                expected: &[118, 121],
+                got: 120
+            }
+        ),
+        "expected BadResponseTag{{expected:[118,121], got:120}}, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Decode: PORT2_RESP (tag 119)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn decode_port_response_found() {
+    // Hand-construct a PORT2_RESP for node "foo" at port 5555:
+    //   [tag=119][result=0][port=5555:u16][type=77][proto=0]
+    //   [hi=6:u16][lo=6:u16][nlen=3:u16][b'f',b'o',b'o'][elen=0:u16]
+    #[rustfmt::skip]
+    let buf: &[u8] = &[
+        119,                // TAG_PORT2_RESP
+        0,                  // result = 0 (found)
+        0x15, 0xB3,         // port = 5555
+        77,                 // NodeType::Normal
+        0,                  // Protocol::TcpIpv4
+        0x00, 0x06,         // highest_version = 6
+        0x00, 0x06,         // lowest_version = 6
+        0x00, 0x03,         // nlen = 3
+        b'f', b'o', b'o',   // name = "foo"
+        0x00, 0x00,         // elen = 0
+    ];
+    let resp = decode_port_response(buf).expect("should decode");
+    assert_eq!(
+        resp,
+        PortResponse::Found(NodeRegistration {
+            port: 5555,
+            node_type: NodeType::Normal,
+            protocol: Protocol::TcpIpv4,
+            highest_version: 6,
+            lowest_version: 6,
+            name: "foo".to_owned(),
+            extra: vec![],
+        })
+    );
+}
+
+#[test]
+fn decode_port_response_found_with_extra() {
+    // Same as above but with 2 extra bytes [0xCA, 0xFE].
+    #[rustfmt::skip]
+    let buf: &[u8] = &[
+        119, 0,
+        0x15, 0xB3,
+        77, 0,
+        0x00, 0x06,
+        0x00, 0x06,
+        0x00, 0x03,
+        b'f', b'o', b'o',
+        0x00, 0x02,
+        0xCA, 0xFE,
+    ];
+    let resp = decode_port_response(buf).expect("should decode with extra");
+    assert_eq!(
+        resp,
+        PortResponse::Found(NodeRegistration {
+            port: 5555,
+            node_type: NodeType::Normal,
+            protocol: Protocol::TcpIpv4,
+            highest_version: 6,
+            lowest_version: 6,
+            name: "foo".to_owned(),
+            extra: vec![0xCA, 0xFE],
+        })
+    );
+}
+
+#[test]
+fn decode_port_response_not_found() {
+    // [119, 1]: result=1, daemon emits exactly 2 bytes on error.
+    let buf: &[u8] = &[119, 1];
+    let resp = decode_port_response(buf).expect("should decode");
+    assert_eq!(resp, PortResponse::NotFound { result: 1 });
+}
+
+#[test]
+fn decode_port_response_bad_utf8() {
+    // Construct a frame with an invalid UTF-8 sequence in the name field.
+    // Use an overlong/invalid sequence [0xFF, 0xFE] as the 2-byte "name".
+    #[rustfmt::skip]
+    let buf: &[u8] = &[
+        119, 0,
+        0x00, 0x64,         // port = 100
+        77, 0,
+        0x00, 0x06,
+        0x00, 0x06,
+        0x00, 0x02,         // nlen = 2
+        0xFF, 0xFE,         // invalid UTF-8
+        0x00, 0x00,
+    ];
+    let err = decode_port_response(buf).expect_err("bad UTF-8 should fail");
+    assert!(
+        matches!(err, EpmdError::BadUtf8InResponse { .. }),
+        "expected BadUtf8InResponse, got {err:?}"
+    );
+}
+
+#[test]
+fn decode_port_response_unknown_node_type() {
+    // nodetype byte = 99, which is neither Normal(77) nor Hidden(72).
+    #[rustfmt::skip]
+    let buf: &[u8] = &[
+        119, 0,
+        0x15, 0xB3,
+        99,                 // unknown nodetype
+        0,
+        0x00, 0x06,
+        0x00, 0x06,
+        0x00, 0x03,
+        b'f', b'o', b'o',
+        0x00, 0x00,
+    ];
+    let err = decode_port_response(buf).expect_err("unknown nodetype should fail");
+    assert!(
+        matches!(
+            err,
+            EpmdError::BadResponseTag {
+                expected: &[77, 72],
+                got: 99
+            }
+        ),
+        "expected BadResponseTag{{expected:[77,72], got:99}}, got {err:?}"
+    );
+}
+
+#[test]
+fn decode_port_response_truncated_mid_name() {
+    // Header claims nlen=10 but the buffer ends after 5 name bytes.
+    // The extra-len field is missing entirely, so the bound check at
+    // `name_end + 2` should fire.
+    #[rustfmt::skip]
+    let buf: &[u8] = &[
+        119, 0,
+        0x15, 0xB3,
+        77, 0,
+        0x00, 0x06, 0x00, 0x06,
+        0x00, 0x0A,         // nlen = 10
+        b'f', b'o', b'o', b'b', b'a',
+        // missing 5 more name bytes + elen + extra
+    ];
+    let err = decode_port_response(buf).expect_err("truncated mid-name should fail");
+    match err {
+        EpmdError::Truncated { needed, got } => {
+            // name_end = 12 + 10 = 22; expected at least name_end + 2 = 24.
+            assert_eq!(needed, 24);
+            assert_eq!(got, buf.len());
+        }
+        other => panic!("expected Truncated, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Decode: NAMES_RESP
+// ---------------------------------------------------------------------------
+
+#[test]
+fn decode_names_response_empty_cluster() {
+    // Only the 4-byte EPMD port (4369 = 0x1111); no node lines.
+    let buf: &[u8] = &[0x00, 0x00, 0x11, 0x11];
+    let resp = decode_names_response(buf).expect("should decode");
+    assert_eq!(
+        resp,
+        NamesResponse {
+            epmd_port: 0x1111,
+            entries: vec![],
+        }
+    );
+}
+
+#[test]
+fn decode_names_response_single_node() {
+    // epmd_port = 4369 (0x1111) + one line "name foo at port 5555\n"
+    let mut buf = vec![0x00, 0x00, 0x11, 0x11];
+    buf.extend_from_slice(b"name foo at port 5555\n");
+    let resp = decode_names_response(&buf).expect("should decode");
+    assert_eq!(
+        resp,
+        NamesResponse {
+            epmd_port: 0x1111,
+            entries: vec![NamesEntry {
+                name: "foo".to_owned(),
+                port: 5555,
+            }],
+        }
+    );
+}
+
+#[test]
+fn decode_names_response_multi_node() {
+    // Three registered nodes with different port numbers.
+    let mut buf = vec![0x00, 0x00, 0x11, 0x11];
+    buf.extend_from_slice(
+        b"name alpha at port 5001\nname beta at port 5002\nname gamma at port 5003\n",
+    );
+    let resp = decode_names_response(&buf).expect("should decode");
+    assert_eq!(resp.epmd_port, 0x1111);
+    assert_eq!(resp.entries.len(), 3);
+    assert_eq!(
+        resp.entries[0],
+        NamesEntry {
+            name: "alpha".to_owned(),
+            port: 5001
+        }
+    );
+    assert_eq!(
+        resp.entries[1],
+        NamesEntry {
+            name: "beta".to_owned(),
+            port: 5002
+        }
+    );
+    assert_eq!(
+        resp.entries[2],
+        NamesEntry {
+            name: "gamma".to_owned(),
+            port: 5003
+        }
+    );
+}
+
+#[test]
+fn decode_names_response_malformed_line() {
+    // A line that doesn't match the "name <Name> at port <Port>" pattern.
+    let mut buf = vec![0x00, 0x00, 0x11, 0x11];
+    buf.extend_from_slice(b"this is not a valid line\n");
+    let err = decode_names_response(&buf).expect_err("malformed line should fail");
+    assert!(
+        matches!(err, EpmdError::MalformedNamesLine { .. }),
+        "expected MalformedNamesLine, got {err:?}"
+    );
+}
+
+#[test]
+fn decode_names_response_truncated() {
+    // Only 3 bytes; need at least 4 for the EPMD port.
+    let buf: &[u8] = &[0x00, 0x00, 0x00];
+    let err = decode_names_response(buf).expect_err("should be truncated");
+    assert!(
+        matches!(err, EpmdError::Truncated { needed: 4, got: 3 }),
+        "expected Truncated{{needed:4, got:3}}, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Decode: KILL response
+// ---------------------------------------------------------------------------
+
+#[test]
+fn decode_kill_response_ok() {
+    let resp = decode_kill_response(b"OK").expect("should decode");
+    assert_eq!(resp, KillResponse::Ok);
+}
+
+#[test]
+fn decode_kill_response_refused() {
+    let resp = decode_kill_response(b"NO").expect("should decode");
+    assert_eq!(resp, KillResponse::Refused);
+}
+
+#[test]
+fn decode_kill_response_unknown() {
+    let err = decode_kill_response(b"AB").expect_err("unknown reply should fail");
+    assert!(
+        matches!(
+            err,
+            EpmdError::KillResponseUnknown {
+                bytes: [0x41, 0x42]
+            }
+        ),
+        "expected KillResponseUnknown{{bytes:[0x41,0x42]}}, got {err:?}"
+    );
+}
+
+#[test]
+fn decode_kill_response_truncated() {
+    let err = decode_kill_response(b"X").expect_err("single byte should be truncated");
+    assert!(
+        matches!(err, EpmdError::Truncated { needed: 2, got: 1 }),
+        "expected Truncated{{needed:2, got:1}}, got {err:?}"
+    );
+}

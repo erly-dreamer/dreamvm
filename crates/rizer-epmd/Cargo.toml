@@ -11,6 +11,10 @@ description = "Erlang Port Mapper Daemon (EPMD) sans-io client for the rizer too
 # separately as `rizer-epmd-blocking` in phase 4).
 
 [dependencies]
-rizer-symbols = { path = "../rizer-symbols" }
+# rizer-symbols is intentionally NOT a direct dep here yet: the v0.1
+# surface accepts `&str` for node names so consumers holding a
+# `rizer_symbols::NodeName` pass `node_name.name()` directly. The
+# `rizer-symbols` dep lands when a downstream consumer earns it
+# (e.g. an interning feature flag for repeated NAMES_RESP entries).
 
 [dev-dependencies]

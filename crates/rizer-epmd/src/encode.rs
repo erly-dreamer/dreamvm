@@ -8,6 +8,26 @@
 use crate::error::EpmdError;
 use crate::types::RegisterRequest;
 
+// Tag constants from `erts/epmd/src/epmd.h`.
+const TAG_ALIVE2_REQ: u8 = 120; // 'x'
+const TAG_PORT2_REQ: u8 = 122; // 'z'
+const TAG_NAMES_REQ: u8 = 110; // 'n'
+const TAG_KILL_REQ: u8 = 107; // 'k'
+
+/// Validate a node name: reject names longer than 255 bytes or containing
+/// NUL bytes. Used by both `encode_register` and `encode_port_please`.
+fn validate_name(name: &str) -> Result<(), EpmdError> {
+    let bytes = name.as_bytes();
+    let len = bytes.len();
+    if len > 255 {
+        return Err(EpmdError::NameLengthExceeded { len, max: 255 });
+    }
+    if let Some(position) = bytes.iter().position(|&b| b == 0) {
+        return Err(EpmdError::NameContainsNul { position });
+    }
+    Ok(())
+}
+
 /// Encode a `RegisterRequest` into an `ALIVE2_REQ` frame.
 ///
 /// Frame layout: 2-byte big-endian length prefix (covering tag and body),
@@ -19,8 +39,46 @@ use crate::types::RegisterRequest;
 /// NUL bytes.
 ///
 /// Reference: `lib/kernel/src/erl_epmd.erl:438-447`.
-pub fn encode_register(_req: &RegisterRequest) -> Result<Vec<u8>, EpmdError> {
-    todo!("phase 3 item 3")
+pub fn encode_register(req: &RegisterRequest) -> Result<Vec<u8>, EpmdError> {
+    validate_name(&req.name)?;
+
+    let name_bytes = req.name.as_bytes();
+    let nlen_usize = name_bytes.len();
+    let elen_usize = req.extra.len();
+
+    // Body length: tag(1) + port(2) + nodetype(1) + protocol(1)
+    //              + highvsn(2) + lowvsn(2) + nlen(2) + name + elen(2) + extra
+    // Reference: erl_epmd.erl:437 Len = 1+2+1+1+2+2+2+length(Name)+2+Elen
+    // The fixed 13-byte overhead plus the two variable-length fields.
+    let body_len_usize: usize = 13 + nlen_usize + elen_usize;
+    let body_len: u16 = body_len_usize
+        .try_into()
+        .map_err(|_| EpmdError::RequestTooLong {
+            body_len: body_len_usize,
+            max: u16::MAX as usize,
+        })?;
+
+    // After the body_len narrowing succeeds, both nlen and elen also fit
+    // in u16: nlen <= 255 (validated by validate_name) and elen < body_len.
+    let nlen = nlen_usize as u16;
+    let elen = elen_usize as u16;
+
+    let mut buf = Vec::with_capacity(2 + body_len as usize);
+
+    // 2-byte big-endian length prefix covering everything from the tag byte on.
+    buf.extend_from_slice(&body_len.to_be_bytes());
+    buf.push(TAG_ALIVE2_REQ);
+    buf.extend_from_slice(&req.port.to_be_bytes());
+    buf.push(req.node_type as u8);
+    buf.push(req.protocol as u8);
+    buf.extend_from_slice(&req.highest_version.to_be_bytes());
+    buf.extend_from_slice(&req.lowest_version.to_be_bytes());
+    buf.extend_from_slice(&nlen.to_be_bytes());
+    buf.extend_from_slice(name_bytes);
+    buf.extend_from_slice(&elen.to_be_bytes());
+    buf.extend_from_slice(&req.extra);
+
+    Ok(buf)
 }
 
 /// Encode a `PORT_PLEASE2_REQ` frame for the given node name.
@@ -33,8 +91,19 @@ pub fn encode_register(_req: &RegisterRequest) -> Result<Vec<u8>, EpmdError> {
 /// NUL bytes.
 ///
 /// Reference: `erts/epmd/src/epmd_srv.c:845-872`.
-pub fn encode_port_please(_name: &str) -> Result<Vec<u8>, EpmdError> {
-    todo!("phase 3 item 3")
+pub fn encode_port_please(name: &str) -> Result<Vec<u8>, EpmdError> {
+    validate_name(name)?;
+
+    let name_bytes = name.as_bytes();
+    // Body length: tag(1) + name bytes.
+    let body_len = (1 + name_bytes.len()) as u16;
+
+    let mut buf = Vec::with_capacity(2 + body_len as usize);
+    buf.extend_from_slice(&body_len.to_be_bytes());
+    buf.push(TAG_PORT2_REQ);
+    buf.extend_from_slice(name_bytes);
+
+    Ok(buf)
 }
 
 /// Encode a `NAMES_REQ` frame.
@@ -43,7 +112,7 @@ pub fn encode_port_please(_name: &str) -> Result<Vec<u8>, EpmdError> {
 ///
 /// Reference: `lib/kernel/src/erl_epmd.erl:660-661`.
 pub fn encode_names() -> Vec<u8> {
-    todo!("phase 3 item 3")
+    vec![0x00, 0x01, TAG_NAMES_REQ]
 }
 
 /// Encode a `KILL_REQ` frame.
@@ -52,5 +121,5 @@ pub fn encode_names() -> Vec<u8> {
 ///
 /// Reference: `erts/epmd/src/epmd.h:37`.
 pub fn encode_kill() -> Vec<u8> {
-    todo!("phase 3 item 3")
+    vec![0x00, 0x01, TAG_KILL_REQ]
 }
