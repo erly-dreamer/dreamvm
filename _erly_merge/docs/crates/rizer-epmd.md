@@ -463,11 +463,13 @@ choices.
 
 ## Open questions
 
-1. **Persistent-connection ergonomics.** Out of domain in this
-   crate; the shape of the `EpmdRegistration` handle in the
-   blocking adapter (whose `Drop` closes the socket and thereby
-   unregisters) belongs in the `rizer-epmd-blocking` scope doc.
-   Called out here so that doc cross-references it.
+1. **Persistent-connection ergonomics.** Resolved in the
+   `rizer-epmd-blocking` scope doc: an `EpmdRegistration`
+   newtype that owns a `TcpStream`, exposes `creation()` /
+   `name()` / `listen_port()` / `poll_alive()` / `into_inner()`,
+   and unregisters via `Drop`-driven `shutdown(Both)`. Out of
+   domain in this crate (sans-io); referenced here so the
+   shape is discoverable from the protocol doc.
 2. **Streaming decode shape.** Deferred. The existing
    buffer-at-a-time API is sufficient for all current EPMD
    message sizes; a `Decoder::feed_bytes(&[u8]) -> Vec<Event>`
@@ -482,11 +484,13 @@ choices.
 5. **`rizer-symbols` types in the surface.** Deferred; best
    designed alongside the adapter surface. See Out of scope /
    Deferred section.
-6. **EPMD address override.** Out of domain in this crate.
-   `ERL_EPMD_ADDRESS` and `ERL_EPMD_PORT` are honoured by
-   `erl_epmd.erl`'s `get_epmd_port/0`; they are the adapter's
-   concern. Documented here so the adapter scope doc cross-
-   references it.
+6. **EPMD address override.** Resolved in the
+   `rizer-epmd-blocking` scope doc:
+   `ConnectOptions::from_env()` honours `ERL_EPMD_PORT` and
+   `ERL_EPMD_ADDRESS`; malformed values surface as
+   `EpmdBlockingError::InvalidEnv` rather than silent
+   fallback. Out of domain in this crate (sans-io);
+   referenced here so the env-var posture is discoverable.
 7. **Round-trip property tests.** Deferred. See Out of scope /
    Deferred section.
 8. **Oracle gap: `PORT2_RESP` with non-empty `extra`.** Deferred.

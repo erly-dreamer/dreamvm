@@ -553,7 +553,7 @@ application surfaces.
 | `rizer-epmd`                   | 3    | 3     | ready (v0.1) |
 | `rizer-erldist`                | 4    | 3     | ready (v0.1) |
 | `rizer-rpc`                    | 4    | 3     | ready (v0.1) |
-| `rizer-epmd-blocking`          | 4    | 4     | not started |
+| `rizer-epmd-blocking`          | 5    | 4     | scope doc landed |
 | `rizer-erldist-blocking`       | 5    | 4     | not started |
 | `rizer-cluster`                | 6    | 5     | not started |
 | `rizer-explorer`               | 9    | 5     | not started |

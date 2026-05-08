@@ -21,34 +21,36 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Phase 4, item 17: `rizer-epmd-blocking` scope doc.**
+**Phase 4, item 18: `rizer-epmd-blocking` skeleton + body.**
 
-The first of the two synchronous adapter crates. Layer-3 sibling of
-`rizer-epmd`; std::net only at this tier. Drives the sans-io state
-machine over a real `TcpStream`. Resolves the persistent-connection
-handle shape that `rizer-epmd` open question 1 cross-references
-(EpmdRegistration whose `Drop` closes the socket and thereby
-unregisters the node), DNS / address-family / `ERL_EPMD_ADDRESS` /
-`ERL_EPMD_PORT` handling, and the close-after-reply lifetime of the
-non-`ALIVE2_REQ` transactions.
+Scope doc landed. Implement the four entry points (`register`,
+`port_please`, `names`, `kill`), the `EpmdRegistration` Drop
+guard, `ConnectOptions` + `from_env()`, and `EpmdBlockingError`
+per the surface in `docs/crates/rizer-epmd-blocking.md`.
 
 Definition of done:
-- `docs/crates/rizer-epmd-blocking.md` lands per ADR 0005:
-  Status, Release, Layer, What this crate is, Scope, Out of
-  scope (out-of-domain + deferred-with-engineering-reason),
-  DoD for v0.1, Performance budget, Test strategy, Runtime
-  stance, Open questions, Notes on design choices, Notes on
-  shape.
-- Cross-references the `rizer-epmd` Open Q1 / Q5 / Q6 entries
-  (handle shape, rizer-symbols-typed surface, EPMD address
-  override) with the resolution this adapter declares.
-- Roadmap entry in `docs/design/02-roadmap.md` updated.
-- All five gates green (the doc-only commit still has to pass
-  fmt/clippy/test/check-layers from the workspace state).
+- `crates/rizer-epmd-blocking/` Cargo crate added at layer 5;
+  workspace `Cargo.toml` and `crates/xtask/src/main.rs::layer_map`
+  updated.
+- All four entry points implemented; `Drop` on
+  `EpmdRegistration` calls `shutdown(Both)`. No `unsafe`, no
+  `unwrap` outside tests.
+- Unit tests against an in-process scripted-EPMD harness cover
+  every entry point and every `EpmdBlockingError` variant.
+- Integration test at `tests/realotp.rs` (`#[ignore]`-gated)
+  exercises every entry point against a real `epmd` from the
+  `mise.toml`-pinned OTP toolchain.
+- Open questions cross-referenced in `rizer-epmd.md` updated to
+  `Resolved in the rizer-epmd-blocking scope doc` (already
+  landed for Open Q1 + Q6; verify Open Q5 wording when tests
+  reach the rizer-symbols-typed input question).
+- All five gates green.
+- Scope doc Status moves from `in-progress (scope doc only)` to
+  `ready` (Release: v0.1) once tests pass; per-crate
+  at-a-glance row in `02-roadmap.md` flips to `ready (v0.1)`.
 
 ## Up next
 
-- Phase 4, item 18: `rizer-epmd-blocking` skeleton + body.
 - Phase 4, item 19: `rizer-erldist-blocking` scope doc.
 - Phase 4, item 20: `rizer-erldist-blocking` skeleton + body.
 - Phase 4, item 21: integration test against a real OTP node

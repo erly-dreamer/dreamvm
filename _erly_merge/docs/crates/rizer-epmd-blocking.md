@@ -1,0 +1,550 @@
+# rizer-epmd-blocking
+
+Status: in-progress (scope doc only)
+Release: v0.1
+Layer: 5 (see xtask layer map; depends on `rizer-symbols`,
+`rizer-epmd`)
+
+## What this crate is
+
+The synchronous TCP I/O adapter for `rizer-epmd`. Drives the
+sans-io state machine over `std::net::TcpStream` for each of the
+four EPMD transactions (`ALIVE2_REQ`, `PORT_PLEASE2_REQ`,
+`NAMES_REQ`, `KILL_REQ`), owning the socket lifetime, DNS,
+address-family selection, and per-transaction timeouts. No
+runtime, no async, no third-party socket abstractions.
+
+Reference: `lib/kernel/src/erl_epmd.erl` (the OTP reference
+client; `do_register_node`, `get_port`, `do_get_names`, and
+their `wait_for_*_reply` helpers tell us the lifecycle our
+adapter must reproduce). Default port 4369 from
+`erl_epmd.erl:47`'s `?erlang_daemon_port` macro; default 10s
+read timeout from the `after 10000` clauses in
+`wait_for_reg_reply`, `wait_for_port_reply`, and `wait_for_close`.
+
+This is the smaller of the two blocking adapters and ships
+first per the phase-4 cadence in `docs/design/02-roadmap.md`.
+Together with `rizer-erldist-blocking` (phase 4 item 19) it
+forms the sync I/O surface that `rizer-explorer` (phase 5)
+will reach for. Per the adapter-crate-cadence note in the
+roadmap, the discipline is *scope-doc -> skeleton ->
+implementation -> integration test against a real OTP node*
+(no oracle: the wire-shape oracle lives one layer down in
+`rizer-epmd`, and the adapter's job is only to drive bytes
+through it).
+
+## Scope
+
+Three free-function entry points for one-shot lookups, plus a
+stateful `EpmdRegistration` handle for the persistent
+registration socket. Surface shaped to mirror OTP's
+`erl_epmd.erl` split between `register_node` (long-lived
+socket whose closure unregisters the node) and the one-shot
+`port_please` / `names` / (no `kill` in OTP, but exposed here
+because `rizer-epmd` has the encoder).
+
+### Entry points
+
+```text
+pub fn register(
+    request: &RegisterRequest,
+    options: &ConnectOptions,
+) -> Result<EpmdRegistration, EpmdBlockingError>;
+
+pub fn port_please(
+    name: &str,
+    host: &str,
+    options: &ConnectOptions,
+) -> Result<PortResponse, EpmdBlockingError>;
+
+pub fn names(
+    host: &str,
+    options: &ConnectOptions,
+) -> Result<NamesResponse, EpmdBlockingError>;
+
+pub fn kill(
+    host: &str,
+    options: &ConnectOptions,
+) -> Result<KillResponse, EpmdBlockingError>;
+```
+
+`RegisterRequest`, `PortResponse`, `NamesResponse`, and
+`KillResponse` are re-exported from `rizer-epmd`. The adapter
+adds no new wire types -- it converts bytes <-> typed values
+purely by delegating to the state machine.
+
+### `register` / `EpmdRegistration`
+
+Registration is fundamentally different from the other
+transactions because the socket *must stay open* for the
+node to remain registered: per
+`erts/doc/guides/erl_dist_protocol.md`'s EPMD section, the
+daemon unregisters a node when the registration socket
+closes. The OTP `gen_server` in `erl_epmd.erl` keeps the
+socket in its state record (`#state.socket`) and closes it
+only on `terminate/2`.
+
+The adapter mirrors that with `EpmdRegistration`: a newtype
+that owns the live `TcpStream` and exposes a `creation()`
+accessor for the value the daemon assigned. `Drop` closes the
+socket explicitly via `shutdown(Both)` so the daemon
+unregisters as soon as the handle goes out of scope.
+
+```text
+pub struct EpmdRegistration {
+    socket: TcpStream,
+    creation: u32,
+    // Plus the registered name + port, retained so a future
+    // `try_reconnect` (Open question) has the data it needs.
+}
+
+impl EpmdRegistration {
+    pub fn creation(&self) -> u32;
+    pub fn name(&self) -> &str;
+    pub fn listen_port(&self) -> u16;
+    pub fn poll_alive(&mut self) -> Result<bool, EpmdBlockingError>;
+    pub fn into_inner(self) -> TcpStream;
+}
+
+impl Drop for EpmdRegistration { /* shutdown(Both) */ }
+```
+
+`poll_alive` performs a non-blocking read of zero bytes (or a
+peek) to detect daemon-side closure. This lets a long-running
+consumer notice that EPMD restarted and the registration is
+gone, without spinning a separate keepalive thread. It does
+*not* reconnect; reconnect policy is the consumer's choice
+(see Open questions).
+
+`into_inner` exists for the rare consumer that wants to take
+ownership of the raw socket -- e.g. to integrate with a
+custom event loop. Calling it disables the `Drop`-based
+unregister, which is documented as a footgun in the method's
+rustdoc.
+
+**Localhost-only registration.** OTP's `do_register_node`
+unconditionally opens to 127.0.0.1 (or `::1` for `inet6`)
+regardless of which host the node claims to run on -- the
+loopback connection is what proves "I am a process on this
+host." Cross-host registration is not a thing; the daemon's
+authentication model is "if you can connect to my loopback
+you are a local process." We follow OTP exactly: `register`
+ignores `ConnectOptions::address` and dials loopback. The
+`address_family` setting in options selects between `127.0.0.1`
+(V4) and `::1` (V6); `Auto` resolves via OS preference,
+matching `erl_epmd.erl:428-431`'s `Family` switch.
+
+### One-shot transactions (`port_please`, `names`, `kill`)
+
+Each opens a fresh TCP connection, sends the request bytes,
+reads until the daemon closes the socket (or until the
+expected reply length is satisfied for `port_please`), feeds
+the bytes through the state machine, and returns the typed
+value. The daemon closes the socket after every reply
+*except* `ALIVE2_*_RESP`; the adapter relies on that to know
+the reply is complete for `NAMES_RESP` (no length prefix).
+
+`port_please` uses a hybrid read strategy: read enough bytes
+to decode the fixed-length `PORT2_RESP` header, then read the
+declared remaining length, then expect close. The OTP client
+in `wait_for_port_reply_name` reads to EOF and discards
+trailing bytes; we read the structural-length-worth and then
+discard whatever follows (matches the spirit -- consumers do
+not see the discarded bytes either way).
+
+`names` reads to EOF and feeds the entire buffer through
+`decode_names_response` once the daemon closes; the OTP
+client in `names_loop` does the same per-chunk parsing for
+no good reason (it could buffer-then-parse like we do).
+
+`kill` reads two bytes -- `b"OK"` or `b"NO"` -- then expects
+close. If the daemon is in `relaxed_command_check` mode it
+honours the kill regardless of registered nodes
+(`epmd_srv.c:1018-1037`); otherwise it returns `b"NO"` when
+nodes are present.
+
+### `ConnectOptions`
+
+```text
+pub struct ConnectOptions {
+    pub port: u16,                 // default 4369
+    pub address: Option<IpAddr>,   // skip DNS when set; ignored by `register`
+    pub address_family: AddressFamily,  // V4 | V6 | Auto
+    pub connect_timeout: Duration, // default 10s
+    pub read_timeout: Duration,    // default 10s
+    pub write_timeout: Duration,   // default 10s
+}
+
+pub enum AddressFamily { V4, V6, Auto }
+```
+
+`ConnectOptions::default()` returns the values OTP uses:
+port 4369, family `Auto`, all timeouts 10s. A
+`ConnectOptions::from_env()` constructor honours the two
+environment variables that affect EPMD behaviour at the OTP
+launcher level:
+
+- `ERL_EPMD_PORT` -> overrides `port`. OTP processes this in
+  `erts/etc/common/erlexec.c` and translates it into the
+  `-epmd_port` flag, which `erl_epmd.erl:374-378`'s
+  `get_epmd_port/0` reads. We honour it directly.
+- `ERL_EPMD_ADDRESS` -> if set to a single IP, populates
+  `address` so DNS is skipped; if set to a comma list, the
+  first entry wins. Honoured for parity with OTP's
+  `erl_epmd.erl`-equivalent in alternate-discovery setups
+  (the env var is read by the launcher and propagated as
+  application config; we read it directly).
+
+Other env vars OTP honours (`ERL_EPMD_DIST_HIGH`,
+`ERL_EPMD_DIST_LOW`) belong on `RegisterRequest`'s
+`highest_version` / `lowest_version` fields, not in
+`ConnectOptions`; they are not connect-time concerns.
+
+The host argument to `port_please` / `names` / `kill` is
+resolved via `std::net::ToSocketAddrs` when
+`ConnectOptions::address` is `None`. Address-family
+filtering is applied to the resolved candidates: `V4` keeps
+only V4 addresses, `V6` keeps only V6, `Auto` tries V4 first
+then V6 (matching OTP's `inet_db:res_option(inet6)` toggle
+default behaviour and the way most distributions are
+configured).
+
+### `EpmdBlockingError`
+
+Wraps `rizer-epmd::EpmdError` for state-machine errors and
+adds I/O variants. No `panic!` on user input; no `unwrap`
+outside tests.
+
+```text
+pub enum EpmdBlockingError {
+    Resolve { host: String, source: io::Error },
+    NoAddress { host: String, family: AddressFamily },
+    Connect { addr: SocketAddr, source: io::Error },
+    Write { source: io::Error },
+    Read { source: io::Error },
+    Timeout { stage: TimeoutStage },
+    Closed { stage: CloseStage },
+    Decode { source: rizer_epmd::EpmdError },
+    RegistrationRejected { raw_result: u8 },
+    InvalidEnv { var: &'static str, value: String },
+}
+
+pub enum TimeoutStage { Connect, Write, Read }
+pub enum CloseStage { BeforeReply, MidReply }
+```
+
+`RegistrationRejected` is a separate variant rather than a
+flag on a returned `EpmdRegistration` because there is no
+useful handle to return for a rejected registration -- the
+daemon closes the socket immediately. This flips the
+`accepted()` check the sans-io crate exposes into a typed
+error at the adapter boundary so consumers cannot forget to
+check it.
+
+`InvalidEnv` fires when `ConnectOptions::from_env()` reads a
+malformed `ERL_EPMD_PORT` or `ERL_EPMD_ADDRESS`. OTP's
+launcher silently ignores malformed env vars; we surface them
+because silently falling back to defaults has confused users
+in similar tooling (an environment that sets the var to the
+wrong value behaves as if it were unset, which is hard to
+diagnose).
+
+## Out of scope
+
+### Out of domain
+
+Permanent, principled scope cuts. A future release of this
+crate does not pick these up.
+
+- **Async runtimes.** `tokio`, `async-std`, `mio`, `socket2`
+  are banned at this layer. A `rizer-epmd-tokio` adapter
+  crate is a focused crate with clear shape and purpose; per
+  ADR 0003 it ships when its scope doc is nailed down, not
+  on consumer demand. This crate stays std-only.
+- **TLS.** EPMD has no TLS variant; the protocol is plaintext
+  by spec. Network-level isolation (loopback + firewall) is
+  the deployment-side concern, not a library feature.
+- **DNS caching.** Per-call resolution is the right primitive
+  for one-shot transactions. A consumer that needs caching
+  resolves the host themselves and passes
+  `ConnectOptions::address`. Caching at this layer would tie
+  every consumer to the cache invalidation strategy.
+- **Connection pooling for repeat lookups.** `port_please`
+  and `names` are each a few-millisecond-on-LAN one-shot;
+  pooling adds bookkeeping for negligible amortised gain.
+  Consumers issuing many lookups in a tight loop can keep a
+  resolved `IpAddr` and call repeatedly with the same
+  `ConnectOptions::address` -- DNS is the slow part, not TCP
+  open.
+- **Reconnection / retry policy on lookup transactions.** Each
+  one-shot is a `Result`; the consumer decides whether to
+  retry. Hardcoding a retry loop here would force the policy
+  on every consumer.
+- **Daemon implementation.** A reimplementation of the EPMD
+  daemon is a different project's responsibility. A
+  `rizer-epmd-server` crate is anticipated but not on the
+  current roadmap; if it lands, it is a sibling of this one
+  rather than a subsystem.
+- **Salsa, async, logging.** Sans-io is the rule for protocol
+  crates; adapter crates own the I/O but do not log. Per
+  stewardship resilience: foundation and adapter crates do
+  not log -- they return data.
+- **DoS hardening.** Per stewardship trust model, we trust
+  the daemon at the other end of the socket (local-only or
+  authenticated peer). We bound reply size via the state
+  machine's existing caps; we do not harden against a
+  malicious EPMD impersonator.
+
+### Deferred (with engineering reason)
+
+- **Auto-reconnect on registration socket close.** OTP's
+  `erl_epmd` gen_server reconnects every 2 seconds
+  (`?RECONNECT_TIME`) on `tcp_closed`. Tool-builder test:
+  long-running observability agents and the validation
+  `rizer-explorer` would benefit from auto-reconnect because
+  EPMD restarts (admin action, supervised process death)
+  should not silently break their visibility. Engineering
+  reason for deferral: the reconnect interaction with
+  `creation` is non-trivial. Each successful re-register
+  yields a *new* creation value, which downstream identity
+  types (`Pid`, `Port`, `Reference` on the dist side) bind to
+  -- a process that started before the reconnect and keeps
+  running after now has identity values that no longer match
+  the registration. OTP's reconnect logic explicitly ignores
+  the new creation (`erl_epmd.erl:340-342`'s comment "ignore
+  the received creation"), accepting the inconsistency
+  because OTP's distribution layer handles creation drift via
+  the `DFLAG_HANDSHAKE_23` four-byte creation field. v0.1
+  exposes `EpmdRegistration::poll_alive` so consumers can
+  notice a closed socket and re-register manually; the
+  automatic loop with creation handling lands when the
+  consumer-facing semantics are designed (likely alongside
+  `rizer-explorer`'s long-running mode).
+- **Custom DNS resolver injection.** Tool-builder test: a
+  consumer running inside a sandbox with custom name
+  resolution (e.g. a CI environment with a mocked DNS) might
+  want to inject a resolver. Engineering reason: the
+  `Resolver` trait shape interacts with timeout semantics
+  (custom resolvers may not honour the connect timeout
+  cleanly), and v0.1's `ConnectOptions::address` already
+  serves the "I want to skip DNS" case. The trait lands when
+  a real consumer surfaces with a workflow that
+  `address` does not cover.
+
+## Definition of done for v0.1
+
+- The four entry points (`register`, `port_please`, `names`,
+  `kill`), the `EpmdRegistration` handle (with `Drop`
+  unregistering, `creation()`, `name()`, `listen_port()`,
+  `poll_alive()`, `into_inner()`), `ConnectOptions` (with
+  `default()` and `from_env()` constructors), and
+  `EpmdBlockingError` implemented per the surface above. No
+  `unsafe`, no `panic!` on user input, no `unwrap` in
+  non-test code.
+- All wire encoding / decoding delegates to `rizer-epmd`. The
+  adapter does not duplicate format knowledge; if a
+  wire-format question surfaces in a code review here, the
+  fix lives one layer down in `rizer-epmd`, not here.
+- `register` opens to loopback (`127.0.0.1` for V4, `::1` for
+  V6, OS-preference for `Auto`) regardless of
+  `ConnectOptions::address`. Documented and tested.
+- `Drop` for `EpmdRegistration` calls
+  `TcpStream::shutdown(Shutdown::Both)`; the daemon-side
+  unregister is observable in the integration test.
+- `ConnectOptions::from_env()` honours `ERL_EPMD_PORT` and
+  `ERL_EPMD_ADDRESS`. Malformed values surface as
+  `InvalidEnv` rather than silent fallback.
+- Layer 5 entry in `crates/xtask/src/main.rs::layer_map`
+  (depends on `rizer-symbols` and `rizer-epmd`). All five
+  gates green: `cargo build --workspace`, `cargo clippy
+  --workspace --all-targets -- -D warnings`,
+  `cargo test --workspace`, `cargo fmt --check --all`,
+  `cargo xtask check-layers`.
+- Real-OTP integration test at
+  `crates/rizer-epmd-blocking/tests/realotp.rs`: starts a
+  real `epmd` daemon (via `mise.toml`-pinned OTP), exercises
+  every entry point against it, asserts structural shape.
+  The test is `#[ignore]`-gated by default if the toolchain is
+  unavailable so contributors without OTP get green local
+  gates; the live-differential posture per ADR 0008's
+  adapter-crate carve-out is the discipline (no oracle file).
+- Unit tests against a hand-rolled in-process EPMD test
+  harness (a `TcpListener` thread that emits canonical
+  bytes) covering: register success, register rejected,
+  port_please found / not found, names empty / multi-entry /
+  long-name entry, kill ok / refused, connect timeout
+  (closed listener), read timeout (slow listener), EOF
+  mid-reply.
+- Unit tests for `ConnectOptions::from_env()` covering: var
+  unset (default), valid integer port, invalid integer port
+  (`InvalidEnv`), valid IP (V4 + V6), invalid IP
+  (`InvalidEnv`), comma-list address (first entry).
+- Per-`EpmdBlockingError` variant unit test asserting the
+  specific typed error fires for the constructed scenario.
+- Scope-doc Status set to `ready` (Release: v0.1) and the
+  Per-crate at-a-glance row in `02-roadmap.md` updated.
+- Per-crate-tier-update: `rizer-epmd-blocking` Tier column
+  in the roadmap planning table moves from `4` to `5`
+  (matches the layer_map entry; the prior `4` was a planning
+  estimate per the roadmap's footnote).
+
+## Performance budget
+
+- Workload: cold path. Each EPMD transaction is one-shot:
+  registration happens once at consumer startup; a port
+  lookup happens once per outbound distribution connection;
+  names / kill are interactive operations. The adapter never
+  runs in a hot loop.
+- Budget:
+  - Registration: dominated by TCP connect + small write +
+    small read. Sub-second on any platform.
+  - Port lookup: same shape, plus DNS if no
+    `ConnectOptions::address` is supplied. Sub-second on a
+    LAN; bounded by DNS resolver behaviour.
+  - Names: dominated by daemon-side reply size; linear in
+    cluster size. A 1000-node cluster decodes in
+    milliseconds.
+  - Kill: two-byte read; trivial.
+- Benchmarks: not earned. The validation app
+  (`rizer-explorer` in phase 5) will surface workloads that
+  motivate measurement; until then the budget is
+  workload-described, not measured.
+
+## Test strategy
+
+- **Unit tests against an in-process test EPMD.** A small
+  `tests/test_epmd.rs` helper module spawns a `TcpListener`
+  in a thread, accepts one connection per test, reads the
+  request bytes and dispatches to canonical reply bytes
+  (committed in the test's source for the curious reader).
+  Tests cover every wire branch the entry points can drive.
+  The helper is *not* a re-implementation of EPMD; it is a
+  per-test scripted byte-emitter.
+- **Per-error unit tests.** One test per `EpmdBlockingError`
+  variant: `Resolve` (host = `"this.host.does.not.exist"`),
+  `NoAddress` (V6-only host with `address_family: V4`),
+  `Connect` (closed port), `Write` (peer closes immediately
+  after accept), `Read` (peer accepts then closes mid-reply),
+  `Timeout` (peer accepts then sleeps), `Closed` (peer
+  closes before any reply), `Decode` (peer emits a
+  malformed reply -- the state machine's typed error
+  surfaces), `RegistrationRejected` (peer emits non-zero
+  result), `InvalidEnv` (parse failure).
+- **Real-OTP integration test (ADR 0008 adapter posture).**
+  `tests/realotp.rs` -- `#[ignore]` by default; when run with
+  `cargo test -p rizer-epmd-blocking --test realotp -- --ignored`
+  it spins up an `epmd` from the `mise.toml`-pinned OTP
+  toolchain on a free port, exercises register / port_please
+  / names / kill against it, and asserts structural results.
+  The test owns the `epmd` lifecycle (`Child::kill` on
+  drop). This is the live-differential surface for the
+  adapter; the adapter-crate-cadence note in the roadmap
+  explicitly allows it in lieu of an oracle.
+- **`Drop` semantics test.** The integration test creates an
+  `EpmdRegistration`, drops it, then runs `names` against
+  the same EPMD and asserts the registered name is gone.
+  This is the test that pins the load-bearing
+  socket-closure-unregisters contract.
+- **No oracle file.** Per the adapter-crate cadence in
+  `02-roadmap.md`'s phase-4 prose, adapters do not commit
+  oracle TOMLs -- the wire-format truth lives in
+  `rizer-epmd`'s oracle one layer down. The integration
+  test is the live differential.
+
+## Runtime stance
+
+`std::net` only at the public surface. No async, no
+`tokio` / `async-std` / `mio` / `socket2`. No salsa, no
+logging. `Send + Sync + 'static` value types throughout
+(`EpmdRegistration` is `Send` because `TcpStream` is, and
+the contained `String`/`u32` fields are trivially so; not
+`Sync` because giving two threads a shared reference to the
+registration is meaningless). The crate adds zero
+third-party dependencies beyond `rizer-symbols` and
+`rizer-epmd`.
+
+## Open questions
+
+These are deferred design decisions, each with a concrete
+trigger for revisiting. Resolved questions are removed
+rather than kept for history.
+
+1. **Auto-reconnect for `EpmdRegistration`.** Deferred. See
+   Out of scope / Deferred. Trigger:
+   `rizer-explorer`'s long-running mode surfaces the need;
+   the design has to settle the creation-drift semantics
+   first.
+2. **Custom DNS resolver.** Deferred. See Out of scope /
+   Deferred. Trigger: a consumer with a workflow
+   `ConnectOptions::address` does not cover.
+3. **rizer-symbols-typed inputs.** Deferred. The current
+   surface accepts `&str` for node names and hosts. A future
+   `register(node_name: &NodeName, ...)` overload (or trait)
+   would let consumers carrying `NodeName` skip the
+   `.name()` extraction. Trigger: an adapter consumer
+   surfaces the friction; the additive shape lands then.
+4. **Streaming names reader.** Deferred. v0.1 reads the
+   `NAMES_RESP` to EOF before parsing. A streaming
+   `names_iter(host: &str) -> impl Iterator<Item = NamesEntry>`
+   would let huge-cluster consumers process entries as they
+   arrive. Trigger: a deployment with thousands of nodes
+   surfaces the latency cost of buffer-then-parse.
+5. **Bound the names buffer.** v0.1 reads to EOF without an
+   upper cap. A misbehaving (or malicious) EPMD could in
+   principle stream forever; per stewardship trust model
+   that is OOD for hardening, but a sane cap (10 MB?) would
+   protect a process from accidental runaway. Trigger: a
+   real failure mode is observed.
+
+## Notes on design choices
+
+Three load-bearing decisions, surfaced because the
+alternatives are tempting:
+
+- **`EpmdRegistration` as a Drop guard, not a method on a
+  client struct.** A `Client` shape that exposed
+  `register`, `port_please`, `names`, `kill` as methods
+  would tempt consumers to keep the `Client` alive longer
+  than the registration semantically lives. Splitting
+  registration into its own typed handle (with `Drop`
+  closing the socket) makes the "registration is alive iff
+  the handle is alive" contract syntactically obvious. The
+  one-shot lookups stay free functions because there is no
+  state worth threading through them; OTP's `erl_epmd`
+  agrees (`port_please/2`, `names/0`, `register_node/2` are
+  all module-level exports).
+- **Free functions over a builder for `ConnectOptions`.**
+  A `ConnectOptions::builder().port(4369).build()` shape is
+  Rust-idiomatic but adds a layer of API surface for what
+  is fundamentally a struct of plain fields. The `Default`
+  + struct-literal pattern (matching `RegisterRequest` in
+  `rizer-epmd`) is consistent with this workspace's
+  established shape. A builder lands if a future addition
+  produces invariants that struct-literal cannot enforce.
+- **`from_env` honours `ERL_EPMD_PORT` and
+  `ERL_EPMD_ADDRESS` only.** The full set of EPMD-related
+  env vars is large (`ERL_EPMD_DIST_HIGH`,
+  `ERL_EPMD_DIST_LOW`, `ERL_EPMD_RELAXED_COMMAND_CHECK`,
+  ...); most belong on the `RegisterRequest`'s version
+  fields or the daemon side, not on the connect-time
+  options. Restricting `from_env` to the two address-shape
+  vars keeps the boundary clean and the surface predictable.
+
+## Notes on shape
+
+The public API is designed against
+`lib/kernel/src/erl_epmd.erl` as the canonical reference,
+specifically:
+- `do_register_node/3` (registration; localhost-only),
+- `get_port/3` (port lookup),
+- `get_names/1` + `do_get_names/1` + `names_loop/3` (names),
+- `wait_for_reg_reply/2` + `wait_for_port_reply/2` (timeout
+  shapes),
+- `get_epmd_port/0` (default port + override),
+- `open/1` + `open/2` (address-family selection).
+
+The typed `EpmdRegistration` handle, `ConnectOptions`, and
+`EpmdBlockingError` are this crate's choices; the lifecycle
+contracts (loopback for register, EOF-terminated for the
+non-`ALIVE` transactions, default port 4369) are verbatim
+from the OTP source.
