@@ -575,6 +575,55 @@ fn call_with_gleader_registers_pending_and_polls_correctly() {
 }
 
 // ---------------------------------------------------------------------------
+// Rpc::block_call_with_gleader -- envelope shape
+// ---------------------------------------------------------------------------
+
+#[test]
+fn block_call_with_gleader_places_supplied_pid_in_gleader_slot() {
+    let mut r = rpc();
+    let gleader = Pid::new(atom("io@host"), 42, 0, 3).expect("valid pid");
+    let (_id, msg) =
+        r.block_call_with_gleader(gleader.clone(), atom("lists"), atom("reverse"), Term::Nil);
+    let DistMessage::RegSend { message, .. } = msg else {
+        panic!("expected RegSend");
+    };
+    let Term::Tuple(top) = message else {
+        panic!("envelope must be a tuple");
+    };
+    let Term::Tuple(request) = &top[2] else {
+        panic!("third element must be request tuple");
+    };
+    assert_eq!(request.len(), 5);
+    let Term::Atom(req_tag) = &request[0] else {
+        panic!("request tag must be atom");
+    };
+    assert_eq!(req_tag.as_str(), "block_call", "request tag is block_call");
+    let Term::Pid(gleader_in_msg) = &request[4] else {
+        panic!("Gleader slot must be a Pid");
+    };
+    // Gleader is the supplied pid, not self_pid.
+    assert_eq!(gleader_in_msg, &gleader);
+    assert_ne!(gleader_in_msg, r.self_pid());
+}
+
+#[test]
+fn block_call_with_gleader_registers_pending_and_polls_correctly() {
+    let mut r = rpc();
+    let gleader = Pid::new(atom("io@host"), 1, 0, 1).expect("valid pid");
+    let (id, msg) = r.block_call_with_gleader(gleader, atom("erlang"), atom("now"), Term::Nil);
+    assert_eq!(r.poll(id), Status::Pending);
+
+    let alias = extract_alias(&msg).clone();
+    let pid = r.self_pid().clone();
+    let reply = Term::Atom(atom("ok"));
+    r.on_event(&reply_event(&pid, &alias, reply.clone()));
+    match r.poll(id) {
+        Status::Ready(t) => assert_eq!(t, reply),
+        other => panic!("expected Ready, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Rpc::on_disconnect -- flush pending state
 // ---------------------------------------------------------------------------
 

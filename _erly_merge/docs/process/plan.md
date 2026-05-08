@@ -21,28 +21,33 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**rizer-rpc: add `Rpc::block_call_with_gleader`.**
+**Phase 4, item 17: `rizer-epmd-blocking` scope doc.**
 
-Symmetry gap in the v0.1 surface: `call` / `call_with_gleader`
-exist, `block_call` exists, but `block_call_with_gleader` is
-missing. Tool-builder test passes -- a builder using `block_call`
-for serialised remote work who also needs IO routing to a specific
-group-leader expects the intersection. Trivial implementation:
-same body as `block_call` with the fifth tuple element substituted
-to `gleader`. Scope doc already updated to include it in entry
-points and DoD.
+The first of the two synchronous adapter crates. Layer-3 sibling of
+`rizer-epmd`; std::net only at this tier. Drives the sans-io state
+machine over a real `TcpStream`. Resolves the persistent-connection
+handle shape that `rizer-epmd` open question 1 cross-references
+(EpmdRegistration whose `Drop` closes the socket and thereby
+unregisters the node), DNS / address-family / `ERL_EPMD_ADDRESS` /
+`ERL_EPMD_PORT` handling, and the close-after-reply lifetime of the
+non-`ALIVE2_REQ` transactions.
 
 Definition of done:
-- `block_call_with_gleader` in `crates/rizer-rpc/src/state.rs`;
-  no unsafe, no unwrap outside tests.
-- Unit tests: gleader slot carries the supplied pid (not
-  self_pid), request tag is `block_call`, pending registers and
-  polls correctly (same shape as the `call_with_gleader` tests).
-- All five gates green.
+- `docs/crates/rizer-epmd-blocking.md` lands per ADR 0005:
+  Status, Release, Layer, What this crate is, Scope, Out of
+  scope (out-of-domain + deferred-with-engineering-reason),
+  DoD for v0.1, Performance budget, Test strategy, Runtime
+  stance, Open questions, Notes on design choices, Notes on
+  shape.
+- Cross-references the `rizer-epmd` Open Q1 / Q5 / Q6 entries
+  (handle shape, rizer-symbols-typed surface, EPMD address
+  override) with the resolution this adapter declares.
+- Roadmap entry in `docs/design/02-roadmap.md` updated.
+- All five gates green (the doc-only commit still has to pass
+  fmt/clippy/test/check-layers from the workspace state).
 
 ## Up next
 
-- Phase 4, item 17: `rizer-epmd-blocking` scope doc.
 - Phase 4, item 18: `rizer-epmd-blocking` skeleton + body.
 - Phase 4, item 19: `rizer-erldist-blocking` scope doc.
 - Phase 4, item 20: `rizer-erldist-blocking` skeleton + body.
@@ -117,10 +122,9 @@ Crate-specific open questions live in the relevant scope doc:
   connection tiebreak, MD5 dependency posture, iterator-
   return shape, oracle: cross-version peers, oracle: probe-as-
   initiator (acceptor-bytes capture), proptest generators.
-- `docs/crates/rizer-rpc.md` -- `block_call_with_gleader`
-  (DoD item, in-progress as current Now), send-all-then-poll
-  batching, `erpc` integration (lands when `DFLAG_SPAWN` lands
-  in `rizer-erldist`), oracle reply-match coverage, dropped
+- `docs/crates/rizer-rpc.md` -- send-all-then-poll batching,
+  `erpc` integration (lands when `DFLAG_SPAWN` lands in
+  `rizer-erldist`), oracle reply-match coverage, dropped
   `{badrpc, _}` and `nodes/0` empty-list scenarios.
 
 ## Recent discoveries

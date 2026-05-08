@@ -294,9 +294,8 @@ impl Rpc {
     /// so the slot defaults to `self_pid` (the synthesised originator);
     /// any IO the remote function attempts is sent to that pid and
     /// silently consumed because no process listens. Consumers that
-    /// need IO routing wait on a future `block_call_with_gleader`
-    /// variant, mirroring the [`Rpc::call_with_gleader`] / [`Rpc::call`]
-    /// split.
+    /// need IO routing reach for [`Rpc::block_call_with_gleader`],
+    /// mirroring the [`Rpc::call_with_gleader`] / [`Rpc::call`] split.
     ///
     /// Returns `(PendingId, DistMessage)` like [`Rpc::call`]; poll with
     /// [`Rpc::poll`] the same way.
@@ -377,6 +376,62 @@ impl Rpc {
         let from_with_alias = Term::Tuple(vec![Term::Pid(self.self_pid.clone()), alias_tag]);
         let request = Term::Tuple(vec![
             Term::Atom(self.call_atom.clone()),
+            Term::Atom(module),
+            Term::Atom(function),
+            args,
+            Term::Pid(gleader),
+        ]);
+        let envelope = Term::Tuple(vec![
+            Term::Atom(self.gen_call_atom.clone()),
+            from_with_alias,
+            request,
+        ]);
+
+        let dist_message = DistMessage::RegSend {
+            from: self.self_pid.clone(),
+            to_name: self.rex_atom.clone(),
+            message: envelope,
+        };
+
+        (pending_id, dist_message)
+    }
+
+    /// Encode an `rpc:block_call` with a caller-supplied group-leader pid.
+    ///
+    /// Identical to [`Rpc::block_call`] except the fifth element of the
+    /// request tuple (`Gleader` in OTP) is `gleader` rather than `self_pid`.
+    /// Combines serialised remote execution (blocking the rex gen_server) with
+    /// IO routing to a specific group-leader process.
+    ///
+    /// Wire shape:
+    /// ```text
+    /// RegSend { from: self_pid, to_name: atom("rex"),
+    ///           message: {'$gen_call', {self_pid, [alias | Mref]},
+    ///                                  {block_call, M, F, A, gleader}} }
+    /// ```
+    ///
+    /// Returns `(PendingId, DistMessage)` like [`Rpc::block_call`].
+    pub fn block_call_with_gleader(
+        &mut self,
+        gleader: Pid,
+        module: Atom,
+        function: Atom,
+        args: Term,
+    ) -> (PendingId, DistMessage) {
+        let alias = self.fresh_ref();
+        let pending_id = PendingId(self.next_pending_id);
+        self.next_pending_id += 1;
+
+        self.pending.insert(pending_id, PendingEntry::Awaiting);
+        self.alias_index.insert(alias.clone(), pending_id);
+
+        let alias_tag = Term::List {
+            elements: vec![Term::Atom(self.alias_atom.clone())],
+            tail: Box::new(Term::Reference(alias)),
+        };
+        let from_with_alias = Term::Tuple(vec![Term::Pid(self.self_pid.clone()), alias_tag]);
+        let request = Term::Tuple(vec![
+            Term::Atom(self.block_call_atom.clone()),
             Term::Atom(module),
             Term::Atom(function),
             args,
