@@ -555,7 +555,7 @@ application surfaces.
 | `rizer-rpc`                    | 4    | 3     | ready (v0.1) |
 | `rizer-epmd-blocking`          | 5    | 4     | ready (v0.1) |
 | `rizer-erldist-blocking`       | 5    | 4     | ready (v0.1) |
-| `rizer-cluster`                | 6    | 5     | not started |
+| `rizer-cluster`                | 6    | 5     | scope doc landed |
 | `rizer-explorer`               | 9    | 5     | not started |
 | `rizer-spec`                   | 3    | 6     | not started |
 | `rizer-beam-diff`              | 3    | 6     | not started |

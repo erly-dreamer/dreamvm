@@ -21,32 +21,28 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Phase 5 entry: `rizer-cluster` scope doc.**
+**Phase 5, item 2: `rizer-cluster` skeleton + body.**
 
-Phase 4 closed: all four blocking-adapter items shipped, the
-cross-adapter realotp test runs the full stack
-(`rizer-epmd-blocking` + `rizer-erldist-blocking` +
-`rizer-rpc`) end-to-end with a real `rpc:call(erlang, node,
-[])` reply round trip against the `mise.toml`-pinned OTP 28.3.
-
-Phase 5's `rizer-cluster` is the BEAM-cluster introspection
-toolkit: a single crate with submodules per concern (process,
-app, ets, system, trace) per the roadmap. Layer 5 (consumes
-`rizer-rpc`). Authored as the foundation `rizer-explorer`
-will exercise.
+Scope doc landed at `docs/crates/rizer-cluster.md`. Layer 6;
+sans-io triple-return shape `(PendingId, DistMessage,
+ReplyParser)` per submodule verb; `Session` ergonomics layer
+abstracts over a small `Adapter` trait with a `blocking`
+feature impl over `rizer-erldist-blocking::DistConnection`.
 
 Definition of done:
-- `docs/crates/rizer-cluster.md` lands per ADR 0005.
-- Surface decisions documented: which `process_info/1` keys
-  surface, ETS table-info shape, system-stats shape, trace
-  subscription shape.
-- Out of scope (out-of-domain + deferred-with-engineering-
-  reason) per stewardship framework.
-- Roadmap entry in `docs/design/02-roadmap.md` updated.
+- `crates/rizer-cluster/` Cargo crate at layer 6; workspace
+  + xtask layer_map updated.
+- `process`, `app`, `ets`, `system` submodules implemented
+  per scope doc; trace deferred.
+- `Session` + `Adapter` trait + `blocking` feature wiring.
+- Unit tests over constructed reply terms + `tests/realotp.rs`
+  (`#[ignore]`-gated) walks every verb against a real OTP node.
+- All five gates green.
+- Scope-doc Status moves to `ready (v0.1)` and per-crate row
+  in `02-roadmap.md` flips to `ready (v0.1)`.
 
 ## Up next
 
-- Phase 5, item 2: `rizer-cluster` skeleton + body.
 - Phase 5, item 3: `rizer-explorer` scope doc.
 - Phase 5, item 4: `rizer-explorer` skeleton + body.
 
