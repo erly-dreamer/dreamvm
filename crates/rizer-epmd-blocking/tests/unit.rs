@@ -1,0 +1,782 @@
+//! Unit tests for `rizer-epmd-blocking`.
+//!
+//! Uses an in-process scripted-EPMD harness: a `TcpListener` bound to
+//! `127.0.0.1:0` that accepts one connection per test, reads the client
+//! request bytes, writes a canned reply, then closes. This lets every
+//! error path be exercised without a real `epmd` binary.
+
+use std::io::{Read, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
+use std::sync::Mutex;
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+/// Serialise env-var mutations. `std::env::set_var` / `remove_var` are unsafe
+/// in Rust 2024 because they are not thread-safe with concurrent readers.
+/// Acquiring this lock before any env mutation keeps the tests safe even when
+/// the test harness runs with multiple threads.
+static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+use rizer_epmd_blocking::{
+    AddressFamily, CloseStage, ConnectOptions, EpmdBlockingError, KillResponse, NamesEntry,
+    NodeType, PortResponse, Protocol, RegisterRequest, TimeoutStage, kill, names, port_please,
+    register,
+};
+
+// ---------------------------------------------------------------------------
+// Harness helpers
+// ---------------------------------------------------------------------------
+
+/// Spawn a scripted EPMD emitter on a random loopback port.
+///
+/// The harness accepts one connection, reads all bytes the client sends
+/// (until the client closes the write half or the harness decides to close),
+/// writes `reply_bytes`, then closes. The returned `JoinHandle` yields the
+/// bytes the harness received from the client.
+///
+/// `action` is called with the accepted `TcpStream` so each test can decide
+/// exactly when to read/write/close. Most tests use the simpler
+/// `spawn_epmd_emitter` which just reads all request bytes then sends the
+/// reply.
+fn spawn_epmd_harness<F>(action: F) -> (SocketAddr, JoinHandle<Vec<u8>>)
+where
+    F: FnOnce(std::net::TcpStream) -> Vec<u8> + Send + 'static,
+{
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let addr = listener.local_addr().expect("local_addr");
+    let handle = thread::spawn(move || {
+        let (stream, _) = listener.accept().expect("accept");
+        action(stream)
+    });
+    (addr, handle)
+}
+
+/// Simple emitter: write `reply_bytes` to the client, then close.
+///
+/// The returned handle yields the bytes received from the client. The harness
+/// reads whatever the client sent (non-blocking peek before close) and then
+/// writes the reply. The harness closes the connection after writing so that
+/// clients using `read_to_eof` see EOF.
+fn spawn_epmd_emitter(reply_bytes: Vec<u8>) -> (SocketAddr, JoinHandle<Vec<u8>>) {
+    spawn_epmd_harness(move |mut stream| {
+        // Set a short read timeout so the harness does not block forever
+        // waiting for the client to close its write half. The one-shot
+        // transactions never close the write half explicitly.
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_millis(200)))
+            .ok();
+        let mut received = Vec::new();
+        // Drain whatever the client sent (request bytes). Stop on timeout or
+        // EOF -- either means the client is done writing.
+        loop {
+            let mut buf = [0u8; 256];
+            match stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => received.extend_from_slice(&buf[..n]),
+                Err(ref e)
+                    if e.kind() == std::io::ErrorKind::TimedOut
+                        || e.kind() == std::io::ErrorKind::WouldBlock =>
+                {
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+        // Write the canned reply then drop the stream (which closes it),
+        // giving the client an EOF.
+        stream.write_all(&reply_bytes).ok();
+        received
+    })
+}
+
+/// Build `ConnectOptions` that point directly at `addr` (no DNS).
+fn opts_for(addr: SocketAddr) -> ConnectOptions {
+    ConnectOptions {
+        port: addr.port(),
+        address: Some(addr.ip()),
+        address_family: AddressFamily::V4,
+        connect_timeout: Duration::from_secs(5),
+        read_timeout: Duration::from_secs(5),
+        write_timeout: Duration::from_secs(5),
+    }
+}
+
+/// Build `ConnectOptions` pointed at loopback port `port` (for `register`,
+/// which ignores `address`).
+fn opts_loopback(port: u16) -> ConnectOptions {
+    ConnectOptions {
+        port,
+        address: None,
+        address_family: AddressFamily::V4,
+        connect_timeout: Duration::from_secs(5),
+        read_timeout: Duration::from_secs(5),
+        write_timeout: Duration::from_secs(5),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Canonical reply bytes (derived from erl_epmd.erl / epmd_srv.c references)
+// ---------------------------------------------------------------------------
+
+/// ALIVE2_X_RESP (tag 118): accepted, creation = 42.
+/// [0x76, 0x00, 0x00, 0x00, 0x00, 0x2A]
+fn alive2x_resp_ok(creation: u32) -> Vec<u8> {
+    let c = creation.to_be_bytes();
+    vec![118, 0, c[0], c[1], c[2], c[3]]
+}
+
+/// ALIVE2_X_RESP: rejected (result=1), creation=0.
+fn alive2x_resp_rejected() -> Vec<u8> {
+    vec![118, 1, 0, 0, 0, 0]
+}
+
+/// PORT2_RESP for a found node: "mynode" at port 9999, Normal, TcpIpv4,
+/// hi=6, lo=6, extra=[].
+fn port2_resp_found() -> Vec<u8> {
+    let name = b"mynode";
+    let nlen = (name.len() as u16).to_be_bytes();
+    let mut v = vec![
+        119, 0, // tag + result=0
+        0x27, 0x0F, // port 9999
+        77,   // Normal
+        0,    // TcpIpv4
+        0, 6, // highvsn
+        0, 6, // lowvsn
+        nlen[0], nlen[1], // nlen
+    ];
+    v.extend_from_slice(name);
+    v.extend_from_slice(&[0, 0]); // elen=0
+    v
+}
+
+/// PORT2_RESP for a not-found node (result=1, 2 bytes total).
+fn port2_resp_not_found() -> Vec<u8> {
+    vec![119, 1]
+}
+
+/// NAMES_RESP with zero entries (just the 4-byte port header).
+fn names_resp_empty(epmd_port: u32) -> Vec<u8> {
+    epmd_port.to_be_bytes().to_vec()
+}
+
+/// NAMES_RESP with two entries.
+fn names_resp_two_entries(epmd_port: u32) -> Vec<u8> {
+    let mut v = epmd_port.to_be_bytes().to_vec();
+    v.extend_from_slice(b"name foo at port 1234\nname bar at port 5678\n");
+    v
+}
+
+/// KILL reply: OK.
+fn kill_resp_ok() -> Vec<u8> {
+    b"OK".to_vec()
+}
+
+/// KILL reply: refused.
+fn kill_resp_refused() -> Vec<u8> {
+    b"NO".to_vec()
+}
+
+// ---------------------------------------------------------------------------
+// register: success
+// ---------------------------------------------------------------------------
+
+/// Spawn a harness suitable for `register` tests: the client keeps the
+/// connection open after sending the request, so the harness must use a
+/// timed read rather than `read_to_end`.
+fn spawn_register_harness(reply_bytes: Vec<u8>) -> (u16, JoinHandle<Vec<u8>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let port = listener.local_addr().expect("local_addr").port();
+    let handle = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        stream
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .ok();
+        let mut received = Vec::new();
+        loop {
+            let mut buf = [0u8; 256];
+            match stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => received.extend_from_slice(&buf[..n]),
+                Err(ref e)
+                    if e.kind() == std::io::ErrorKind::TimedOut
+                        || e.kind() == std::io::ErrorKind::WouldBlock =>
+                {
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+        stream.write_all(&reply_bytes).ok();
+        // Do NOT close: the registration socket must stay open.
+        // The stream is kept alive by holding `stream` until the thread
+        // naturally ends (which is after the test drops `reg`).
+        std::mem::forget(stream);
+        received
+    });
+    (port, handle)
+}
+
+#[test]
+fn register_success() {
+    let (port, handle) = spawn_register_harness(alive2x_resp_ok(42));
+
+    let req = RegisterRequest::new("testnode".to_owned(), 7777);
+    let opts = opts_loopback(port);
+    let reg = register(&req, &opts).expect("register should succeed");
+
+    assert_eq!(reg.creation(), 42);
+    assert_eq!(reg.name(), "testnode");
+    assert_eq!(reg.listen_port(), 7777);
+
+    drop(reg);
+    let _ = handle.join();
+}
+
+// ---------------------------------------------------------------------------
+// register: rejected
+// ---------------------------------------------------------------------------
+
+#[test]
+fn register_rejected() {
+    let (port, _handle) = spawn_register_harness(alive2x_resp_rejected());
+
+    let req = RegisterRequest::new("dupenode".to_owned(), 7777);
+    let opts = opts_loopback(port);
+    let err = register(&req, &opts).expect_err("should be rejected");
+    assert!(
+        matches!(
+            err,
+            EpmdBlockingError::RegistrationRejected { raw_result: 1 }
+        ),
+        "unexpected error: {err}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// port_please: found
+// ---------------------------------------------------------------------------
+
+#[test]
+fn port_please_found() {
+    let reply = port2_resp_found();
+    let (addr, _handle) = spawn_epmd_emitter(reply);
+    let opts = opts_for(addr);
+
+    let resp = port_please("mynode", "127.0.0.1", &opts).expect("port_please");
+    match resp {
+        PortResponse::Found(reg) => {
+            assert_eq!(reg.port, 9999);
+            assert_eq!(reg.name, "mynode");
+            assert_eq!(reg.node_type, NodeType::Normal);
+            assert_eq!(reg.protocol, Protocol::TcpIpv4);
+        }
+        other => panic!("expected Found, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// port_please: not found
+// ---------------------------------------------------------------------------
+
+#[test]
+fn port_please_not_found() {
+    let reply = port2_resp_not_found();
+    let (addr, _handle) = spawn_epmd_emitter(reply);
+    let opts = opts_for(addr);
+
+    let resp = port_please("ghost", "127.0.0.1", &opts).expect("port_please");
+    assert!(
+        matches!(resp, PortResponse::NotFound { result: 1 }),
+        "expected NotFound, got {resp:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// names: empty
+// ---------------------------------------------------------------------------
+
+#[test]
+fn names_empty() {
+    let reply = names_resp_empty(4369);
+    let (addr, _handle) = spawn_epmd_emitter(reply);
+    let opts = opts_for(addr);
+
+    let resp = names("127.0.0.1", &opts).expect("names");
+    assert_eq!(resp.epmd_port, 4369);
+    assert!(resp.entries.is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// names: multi-entry
+// ---------------------------------------------------------------------------
+
+#[test]
+fn names_multi_entry() {
+    let reply = names_resp_two_entries(4369);
+    let (addr, _handle) = spawn_epmd_emitter(reply);
+    let opts = opts_for(addr);
+
+    let resp = names("127.0.0.1", &opts).expect("names");
+    assert_eq!(resp.entries.len(), 2);
+    assert_eq!(
+        resp.entries[0],
+        NamesEntry {
+            name: "foo".to_owned(),
+            port: 1234
+        }
+    );
+    assert_eq!(
+        resp.entries[1],
+        NamesEntry {
+            name: "bar".to_owned(),
+            port: 5678
+        }
+    );
+}
+
+// ---------------------------------------------------------------------------
+// kill: ok
+// ---------------------------------------------------------------------------
+
+#[test]
+fn kill_ok() {
+    let reply = kill_resp_ok();
+    let (addr, _handle) = spawn_epmd_emitter(reply);
+    let opts = opts_for(addr);
+
+    let resp = kill("127.0.0.1", &opts).expect("kill");
+    assert_eq!(resp, KillResponse::Ok);
+}
+
+// ---------------------------------------------------------------------------
+// kill: refused
+// ---------------------------------------------------------------------------
+
+#[test]
+fn kill_refused() {
+    let reply = kill_resp_refused();
+    let (addr, _handle) = spawn_epmd_emitter(reply);
+    let opts = opts_for(addr);
+
+    let resp = kill("127.0.0.1", &opts).expect("kill");
+    assert_eq!(resp, KillResponse::Refused);
+}
+
+// ---------------------------------------------------------------------------
+// EpmdBlockingError variants
+// ---------------------------------------------------------------------------
+
+/// Connect: closed port (nothing listening).
+#[test]
+fn error_connect_refused() {
+    // Bind then immediately drop to free the port; the OS should refuse
+    // connections to that port immediately after.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("local_addr").port();
+    drop(listener);
+
+    let opts = ConnectOptions {
+        port,
+        address: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        address_family: AddressFamily::V4,
+        connect_timeout: Duration::from_secs(2),
+        ..Default::default()
+    };
+    // port_please will attempt to connect to a closed port.
+    let err = port_please("ghost", "127.0.0.1", &opts).expect_err("should fail");
+    assert!(
+        matches!(err, EpmdBlockingError::Connect { .. }),
+        "expected Connect, got: {err}"
+    );
+}
+
+/// Resolve: a hostname that does not exist.
+#[test]
+fn error_resolve_bad_host() {
+    let opts = ConnectOptions::default();
+    let err = port_please("x", "this.host.does.not.exist.invalid", &opts)
+        .expect_err("should fail to resolve");
+    assert!(
+        matches!(err, EpmdBlockingError::Resolve { .. }),
+        "expected Resolve, got: {err}"
+    );
+}
+
+/// NoAddress: V6-only request against a host that only resolves to V4.
+#[test]
+fn error_no_address_v6_localhost() {
+    // 127.0.0.1 is a V4 address; requesting V6 leaves no candidates.
+    let opts = ConnectOptions {
+        address: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        address_family: AddressFamily::V6,
+        ..Default::default()
+    };
+    // resolve() checks the family of `options.address` when Some.
+    // With address=V4 and family=V6, the address is filtered out.
+    let err = port_please("x", "127.0.0.1", &opts).expect_err("should fail");
+    assert!(
+        matches!(err, EpmdBlockingError::NoAddress { .. }),
+        "expected NoAddress, got: {err}"
+    );
+}
+
+/// Read timeout: harness accepts then sleeps without replying.
+#[test]
+fn error_read_timeout() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("local_addr").port();
+
+    let _handle = thread::spawn(move || {
+        let (_stream, _) = listener.accept().expect("accept");
+        // Hold the connection open but never write anything.
+        thread::sleep(Duration::from_secs(60));
+    });
+
+    let opts = ConnectOptions {
+        port,
+        address: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        address_family: AddressFamily::V4,
+        connect_timeout: Duration::from_secs(2),
+        read_timeout: Duration::from_millis(100),
+        write_timeout: Duration::from_secs(2),
+    };
+    let err = port_please("x", "127.0.0.1", &opts).expect_err("should time out");
+    assert!(
+        matches!(
+            err,
+            EpmdBlockingError::Timeout {
+                stage: TimeoutStage::Read
+            }
+        ),
+        "expected Read timeout, got: {err}"
+    );
+}
+
+/// Closed before reply: harness accepts and immediately closes.
+#[test]
+fn error_closed_before_reply() {
+    let (addr, _handle) = spawn_epmd_harness(|stream| {
+        drop(stream); // close immediately
+        Vec::new()
+    });
+
+    let opts = opts_for(addr);
+    let err = port_please("x", "127.0.0.1", &opts).expect_err("should get closed error");
+    assert!(
+        matches!(
+            err,
+            EpmdBlockingError::Closed {
+                stage: CloseStage::BeforeReply
+            }
+        ),
+        "expected Closed(BeforeReply), got: {err}"
+    );
+}
+
+/// EOF mid-reply: harness sends only part of a valid reply then closes.
+#[test]
+fn error_eof_mid_reply() {
+    // Emit only 3 bytes of a 4-byte NAMES_RESP header, then close.
+    // decode_names_response will return Truncated -> Decode error.
+    // Use spawn_epmd_emitter which drains the request with a timeout so
+    // there is no deadlock with the client's read_to_eof.
+    let (addr, _handle) = spawn_epmd_emitter(vec![0x00, 0x00, 0x11]);
+    let opts = opts_for(addr);
+    let err = names("127.0.0.1", &opts).expect_err("should get truncated");
+    assert!(
+        matches!(err, EpmdBlockingError::Decode { .. }),
+        "expected Decode, got: {err}"
+    );
+}
+
+/// Decode: harness sends malformed reply bytes.
+#[test]
+fn error_decode_malformed() {
+    // Send garbage bytes that are not a valid PORT2_RESP.
+    let garbage = vec![0xFF, 0xDE, 0xAD, 0xBE, 0xEF];
+    let (addr, _handle) = spawn_epmd_emitter(garbage);
+    let opts = opts_for(addr);
+
+    let err = port_please("x", "127.0.0.1", &opts).expect_err("should fail to decode");
+    assert!(
+        matches!(err, EpmdBlockingError::Decode { .. }),
+        "expected Decode, got: {err}"
+    );
+}
+
+/// RegistrationRejected: harness sends a rejected ALIVE2_X_RESP.
+#[test]
+fn error_registration_rejected() {
+    // Use spawn_register_harness so the harness doesn't deadlock on
+    // read_to_end (register keeps the connection open).
+    let (port, _handle) = spawn_register_harness(vec![118, 1, 0, 0, 0, 0]);
+    let req = RegisterRequest::new("dup".to_owned(), 8888);
+    let opts = opts_loopback(port);
+    let err = register(&req, &opts).expect_err("should be rejected");
+    assert!(
+        matches!(
+            err,
+            EpmdBlockingError::RegistrationRejected { raw_result: 1 }
+        ),
+        "expected RegistrationRejected, got: {err}"
+    );
+}
+
+/// InvalidEnv: ERL_EPMD_PORT set to a non-integer.
+#[test]
+fn error_invalid_env_port() {
+    let _lock = ENV_LOCK.lock().expect("ENV_LOCK");
+    unsafe {
+        std::env::set_var("ERL_EPMD_PORT", "not_a_number");
+        std::env::remove_var("ERL_EPMD_ADDRESS");
+    }
+    let result = ConnectOptions::from_env();
+    unsafe {
+        std::env::remove_var("ERL_EPMD_PORT");
+    }
+    let err = result.expect_err("should fail to parse port");
+    assert!(
+        matches!(
+            err,
+            EpmdBlockingError::InvalidEnv {
+                var: "ERL_EPMD_PORT",
+                ..
+            }
+        ),
+        "expected InvalidEnv for ERL_EPMD_PORT, got: {err}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// ConnectOptions::from_env
+// ---------------------------------------------------------------------------
+
+#[test]
+fn from_env_defaults_when_unset() {
+    let _lock = ENV_LOCK.lock().expect("ENV_LOCK");
+    unsafe {
+        std::env::remove_var("ERL_EPMD_PORT");
+        std::env::remove_var("ERL_EPMD_ADDRESS");
+    }
+    let opts = ConnectOptions::from_env().expect("from_env");
+    assert_eq!(opts.port, 4369);
+    assert!(opts.address.is_none());
+}
+
+#[test]
+fn from_env_valid_port() {
+    let _lock = ENV_LOCK.lock().expect("ENV_LOCK");
+    unsafe {
+        std::env::set_var("ERL_EPMD_PORT", "9999");
+        std::env::remove_var("ERL_EPMD_ADDRESS");
+    }
+    let opts = ConnectOptions::from_env().expect("from_env");
+    unsafe {
+        std::env::remove_var("ERL_EPMD_PORT");
+    }
+    assert_eq!(opts.port, 9999);
+}
+
+#[test]
+fn from_env_invalid_port() {
+    let _lock = ENV_LOCK.lock().expect("ENV_LOCK");
+    unsafe {
+        std::env::set_var("ERL_EPMD_PORT", "99999");
+        std::env::remove_var("ERL_EPMD_ADDRESS");
+    }
+    let result = ConnectOptions::from_env();
+    unsafe {
+        std::env::remove_var("ERL_EPMD_PORT");
+    }
+    let err = result.expect_err("should fail");
+    assert!(
+        matches!(
+            err,
+            EpmdBlockingError::InvalidEnv {
+                var: "ERL_EPMD_PORT",
+                ..
+            }
+        ),
+        "got: {err}"
+    );
+}
+
+#[test]
+fn from_env_valid_ipv4_address() {
+    let _lock = ENV_LOCK.lock().expect("ENV_LOCK");
+    unsafe {
+        std::env::remove_var("ERL_EPMD_PORT");
+        std::env::set_var("ERL_EPMD_ADDRESS", "10.0.0.1");
+    }
+    let opts = ConnectOptions::from_env().expect("from_env");
+    unsafe {
+        std::env::remove_var("ERL_EPMD_ADDRESS");
+    }
+    assert_eq!(opts.address, Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))));
+}
+
+#[test]
+fn from_env_valid_ipv6_address() {
+    let _lock = ENV_LOCK.lock().expect("ENV_LOCK");
+    unsafe {
+        std::env::remove_var("ERL_EPMD_PORT");
+        std::env::set_var("ERL_EPMD_ADDRESS", "::1");
+    }
+    let opts = ConnectOptions::from_env().expect("from_env");
+    unsafe {
+        std::env::remove_var("ERL_EPMD_ADDRESS");
+    }
+    assert!(opts.address.unwrap().is_ipv6());
+}
+
+#[test]
+fn from_env_invalid_address() {
+    let _lock = ENV_LOCK.lock().expect("ENV_LOCK");
+    unsafe {
+        std::env::remove_var("ERL_EPMD_PORT");
+        std::env::set_var("ERL_EPMD_ADDRESS", "not.an.ip");
+    }
+    let result = ConnectOptions::from_env();
+    unsafe {
+        std::env::remove_var("ERL_EPMD_ADDRESS");
+    }
+    let err = result.expect_err("should fail");
+    assert!(
+        matches!(
+            err,
+            EpmdBlockingError::InvalidEnv {
+                var: "ERL_EPMD_ADDRESS",
+                ..
+            }
+        ),
+        "got: {err}"
+    );
+}
+
+#[test]
+fn from_env_comma_list_address_first_entry_wins() {
+    let _lock = ENV_LOCK.lock().expect("ENV_LOCK");
+    unsafe {
+        std::env::remove_var("ERL_EPMD_PORT");
+        std::env::set_var("ERL_EPMD_ADDRESS", "192.168.1.1,10.0.0.2");
+    }
+    let opts = ConnectOptions::from_env().expect("from_env");
+    unsafe {
+        std::env::remove_var("ERL_EPMD_ADDRESS");
+    }
+    assert_eq!(
+        opts.address,
+        Some(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)))
+    );
+}
+
+// ---------------------------------------------------------------------------
+// EpmdRegistration accessors
+// ---------------------------------------------------------------------------
+
+#[test]
+fn registration_accessors() {
+    // creation = 99
+    let (port, _handle) = spawn_register_harness(vec![118, 0, 0, 0, 0, 99]);
+    let req = RegisterRequest::new("mynode".to_owned(), 1234);
+    let opts = opts_loopback(port);
+    let reg = register(&req, &opts).expect("register");
+
+    assert_eq!(reg.creation(), 99);
+    assert_eq!(reg.name(), "mynode");
+    assert_eq!(reg.listen_port(), 1234);
+}
+
+// ---------------------------------------------------------------------------
+// poll_alive
+// ---------------------------------------------------------------------------
+
+#[test]
+fn poll_alive_returns_false_after_close() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("local_addr").port();
+
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let _handle = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        stream
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .ok();
+        // Drain the request bytes with a timeout.
+        let mut buf = [0u8; 256];
+        loop {
+            match stream.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+        stream.write_all(&[118, 0, 0, 0, 0, 1]).ok();
+        // Wait for the test to signal before closing.
+        rx.recv().ok();
+        drop(stream); // close the socket
+    });
+
+    let req = RegisterRequest::new("pollnode".to_owned(), 4321);
+    let opts = opts_loopback(port);
+    let mut reg = register(&req, &opts).expect("register");
+
+    // Initially alive (connection open, EPMD sends nothing after reply).
+    assert!(reg.poll_alive().expect("poll_alive"), "should be alive");
+
+    // Signal the harness to close the connection.
+    tx.send(()).ok();
+    // Give the OS a moment to deliver the FIN.
+    thread::sleep(Duration::from_millis(100));
+
+    assert!(!reg.poll_alive().expect("poll_alive"), "should be closed");
+}
+
+// ---------------------------------------------------------------------------
+// into_inner
+// ---------------------------------------------------------------------------
+
+#[test]
+fn into_inner_disables_drop() {
+    let (port, _handle) = spawn_register_harness(vec![118, 0, 0, 0, 0, 7]);
+    let req = RegisterRequest::new("innernode".to_owned(), 3333);
+    let opts = opts_loopback(port);
+    let reg = register(&req, &opts).expect("register");
+    // Taking the inner socket should not panic or double-close.
+    let _raw = reg.into_inner();
+    // If we get here without panic, the test passes.
+}
+
+// ---------------------------------------------------------------------------
+// Write error: peer closes immediately after accept (before reading)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn error_write_peer_closes_before_write() {
+    let (addr, _handle) = spawn_epmd_harness(|stream| {
+        // Close immediately, client write will fail.
+        drop(stream);
+        Vec::new()
+    });
+
+    let opts = ConnectOptions {
+        port: addr.port(),
+        address: Some(addr.ip()),
+        address_family: AddressFamily::V4,
+        connect_timeout: Duration::from_secs(2),
+        read_timeout: Duration::from_secs(2),
+        write_timeout: Duration::from_secs(2),
+    };
+    // The write might fail or the read might get EOF -- either is a valid
+    // error here. Accept either Write or Closed.
+    let err = port_please("x", "127.0.0.1", &opts).expect_err("should fail");
+    assert!(
+        matches!(
+            err,
+            EpmdBlockingError::Write { .. }
+                | EpmdBlockingError::Closed {
+                    stage: CloseStage::BeforeReply
+                }
+        ),
+        "expected Write or Closed(BeforeReply), got: {err}"
+    );
+}

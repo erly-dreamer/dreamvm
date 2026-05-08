@@ -196,6 +196,9 @@ fn layer_map() -> HashMap<&'static str, u32> {
         // rizer-rpc is a same-layer DAG above rizer-erldist per ADR 0009.
         ("rizer-erldist", 4),
         ("rizer-rpc", 4),
+        // Layer 5: blocking adapter crates; sit above the sans-io state
+        // machines they drive.
+        ("rizer-epmd-blocking", 5),
     ];
     entries.iter().copied().collect()
 }

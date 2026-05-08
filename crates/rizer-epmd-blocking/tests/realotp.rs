@@ -1,0 +1,234 @@
+//! Real-OTP integration tests for `rizer-epmd-blocking`.
+//!
+//! All tests are `#[ignore]` by default. Run with:
+//!   cargo test -p rizer-epmd-blocking --test realotp -- --ignored
+//!
+//! Requires `epmd` on PATH (from the `mise.toml`-pinned OTP toolchain).
+//! If the binary is absent the test prints a hint and returns without failing.
+//!
+//! Per ADR 0008's adapter-crate carve-out: adapters do not commit oracle
+//! files. The live-differential surface is this test.
+
+use std::net::{IpAddr, Ipv4Addr, TcpListener};
+use std::process::{Child, Command};
+use std::thread;
+use std::time::Duration;
+
+use rizer_epmd_blocking::{
+    AddressFamily, ConnectOptions, KillResponse, PortResponse, RegisterRequest, kill, names,
+    port_please, register,
+};
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+/// Find a free port by binding to port 0 and noting the OS assignment.
+///
+/// Racy but acceptable for an `#[ignore]` test.
+fn free_port() -> u16 {
+    let l = TcpListener::bind("127.0.0.1:0").expect("bind 0");
+    l.local_addr().expect("local_addr").port()
+}
+
+/// RAII guard that kills `epmd` when dropped.
+struct EpmdGuard {
+    child: Child,
+    port: u16,
+}
+
+impl EpmdGuard {
+    fn start(port: u16) -> Option<Self> {
+        // epmd -daemon -port <port> forks and exits immediately; the daemon
+        // runs in the background. We keep a `Child` for the launcher process.
+        let child = Command::new("epmd")
+            .arg("-daemon")
+            .arg("-port")
+            .arg(port.to_string())
+            .spawn()
+            .ok()?;
+        // Give the daemon a moment to bind.
+        thread::sleep(Duration::from_millis(200));
+        Some(Self { child, port })
+    }
+
+    fn opts(&self) -> ConnectOptions {
+        ConnectOptions {
+            port: self.port,
+            address: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            address_family: AddressFamily::V4,
+            connect_timeout: Duration::from_secs(5),
+            read_timeout: Duration::from_secs(5),
+            write_timeout: Duration::from_secs(5),
+        }
+    }
+
+    fn opts_loopback(&self) -> ConnectOptions {
+        ConnectOptions {
+            port: self.port,
+            address: None,
+            address_family: AddressFamily::V4,
+            connect_timeout: Duration::from_secs(5),
+            read_timeout: Duration::from_secs(5),
+            write_timeout: Duration::from_secs(5),
+        }
+    }
+}
+
+impl Drop for EpmdGuard {
+    fn drop(&mut self) {
+        // Try a graceful kill first, then hard-kill the launcher child.
+        // The daemon process itself is separate; we kill it via `epmd -kill`.
+        let _ = Command::new("epmd")
+            .arg("-port")
+            .arg(self.port.to_string())
+            .arg("-kill")
+            .output();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Check that `epmd` is on PATH. Returns `false` and prints a hint if not.
+fn epmd_available() -> bool {
+    match Command::new("epmd").arg("-version").output() {
+        Ok(out) => {
+            if out.status.success() || !out.stderr.is_empty() || !out.stdout.is_empty() {
+                true
+            } else {
+                eprintln!("hint: epmd is on PATH but returned unexpected output; skipping");
+                false
+            }
+        }
+        Err(_) => {
+            eprintln!(
+                "hint: `epmd` not found on PATH; install OTP via `mise install` and \
+                 ensure the OTP bin directory is in your PATH to run these tests"
+            );
+            false
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Integration test
+// ---------------------------------------------------------------------------
+
+/// Full lifecycle: register -> port_please -> names -> drop -> names -> kill.
+#[test]
+#[ignore]
+fn register_port_please_names_kill_lifecycle() {
+    if !epmd_available() {
+        return;
+    }
+
+    let port = free_port();
+    let daemon = match EpmdGuard::start(port) {
+        Some(d) => d,
+        None => {
+            eprintln!("hint: could not start epmd on port {port}; skipping");
+            return;
+        }
+    };
+
+    let opts = daemon.opts();
+    let loop_opts = daemon.opts_loopback();
+
+    // --- register ---
+    let req = RegisterRequest::new("rizer_test".to_owned(), 12345);
+    let reg = register(&req, &loop_opts).expect("register should succeed against real epmd");
+    // Per rizer-symbols::Pid::new, creation == 0 is reserved; a real EPMD
+    // assigns a non-zero creation so downstream Pid construction works.
+    assert!(
+        reg.creation() > 0,
+        "real EPMD must assign non-zero creation; got {}",
+        reg.creation()
+    );
+    assert_eq!(reg.name(), "rizer_test");
+    assert_eq!(reg.listen_port(), 12345);
+
+    // --- port_please: found ---
+    let pr = port_please("rizer_test", "127.0.0.1", &opts).expect("port_please should succeed");
+    match pr {
+        PortResponse::Found(node_reg) => {
+            assert_eq!(node_reg.port, 12345);
+            assert_eq!(node_reg.name, "rizer_test");
+        }
+        PortResponse::NotFound { .. } => {
+            panic!("port_please returned NotFound; expected Found for rizer_test");
+        }
+    }
+
+    // --- names: node is listed ---
+    let nr = names("127.0.0.1", &opts).expect("names should succeed");
+    let found = nr.entries.iter().any(|e| e.name == "rizer_test");
+    assert!(found, "expected rizer_test in names; got: {:?}", nr.entries);
+
+    // --- Drop registration: daemon unregisters the node ---
+    drop(reg);
+
+    // Give the daemon a moment to process the close.
+    thread::sleep(Duration::from_millis(100));
+
+    // --- names: node is gone ---
+    let nr2 = names("127.0.0.1", &opts).expect("names after drop should succeed");
+    let still_present = nr2.entries.iter().any(|e| e.name == "rizer_test");
+    assert!(
+        !still_present,
+        "rizer_test should be gone after Drop; entries: {:?}",
+        nr2.entries
+    );
+
+    // --- port_please: not found after drop ---
+    let pr2 = port_please("rizer_test", "127.0.0.1", &opts)
+        .expect("port_please after drop should not error");
+    assert!(
+        matches!(pr2, PortResponse::NotFound { .. }),
+        "expected NotFound after Drop; got {pr2:?}"
+    );
+
+    // --- kill: no nodes registered, should be accepted ---
+    let kr = kill("127.0.0.1", &opts).expect("kill should succeed");
+    assert_eq!(
+        kr,
+        KillResponse::Ok,
+        "kill should be accepted with no nodes"
+    );
+
+    // EpmdGuard::drop cleans up.
+}
+
+/// Verify that `poll_alive` detects daemon-side closure.
+#[test]
+#[ignore]
+fn poll_alive_detects_daemon_close() {
+    if !epmd_available() {
+        return;
+    }
+
+    let port = free_port();
+    let daemon = match EpmdGuard::start(port) {
+        Some(d) => d,
+        None => return,
+    };
+
+    let loop_opts = daemon.opts_loopback();
+    let opts = daemon.opts();
+
+    let req = RegisterRequest::new("poll_node".to_owned(), 22222);
+    let mut reg = register(&req, &loop_opts).expect("register");
+
+    // Should be alive right after registration.
+    assert!(reg.poll_alive().expect("poll_alive"), "should report alive");
+
+    // Kill the daemon; the registration socket will close.
+    let _ = kill("127.0.0.1", &opts);
+    thread::sleep(Duration::from_millis(200));
+
+    // Now poll_alive should report closed.
+    let alive = reg.poll_alive().expect("poll_alive after kill");
+    assert!(!alive, "should report dead after daemon exit");
+
+    // Drop guard already called; no double-kill issue because EpmdGuard::drop
+    // will attempt kill again and ignore the error.
+}

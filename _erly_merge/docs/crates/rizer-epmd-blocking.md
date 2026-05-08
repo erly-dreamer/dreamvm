@@ -1,6 +1,6 @@
 # rizer-epmd-blocking
 
-Status: in-progress (scope doc only)
+Status: ready
 Release: v0.1
 Layer: 5 (see xtask layer map; depends on `rizer-symbols`,
 `rizer-epmd`)

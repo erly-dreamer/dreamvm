@@ -21,37 +21,13 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Phase 4, item 18: `rizer-epmd-blocking` skeleton + body.**
+**Phase 4, item 19: `rizer-erldist-blocking` scope doc.**
 
-Scope doc landed. Implement the four entry points (`register`,
-`port_please`, `names`, `kill`), the `EpmdRegistration` Drop
-guard, `ConnectOptions` + `from_env()`, and `EpmdBlockingError`
-per the surface in `docs/crates/rizer-epmd-blocking.md`.
-
-Definition of done:
-- `crates/rizer-epmd-blocking/` Cargo crate added at layer 5;
-  workspace `Cargo.toml` and `crates/xtask/src/main.rs::layer_map`
-  updated.
-- All four entry points implemented; `Drop` on
-  `EpmdRegistration` calls `shutdown(Both)`. No `unsafe`, no
-  `unwrap` outside tests.
-- Unit tests against an in-process scripted-EPMD harness cover
-  every entry point and every `EpmdBlockingError` variant.
-- Integration test at `tests/realotp.rs` (`#[ignore]`-gated)
-  exercises every entry point against a real `epmd` from the
-  `mise.toml`-pinned OTP toolchain.
-- Open questions cross-referenced in `rizer-epmd.md` updated to
-  `Resolved in the rizer-epmd-blocking scope doc` (already
-  landed for Open Q1 + Q6; verify Open Q5 wording when tests
-  reach the rizer-symbols-typed input question).
-- All five gates green.
-- Scope doc Status moves from `in-progress (scope doc only)` to
-  `ready` (Release: v0.1) once tests pass; per-crate
-  at-a-glance row in `02-roadmap.md` flips to `ready (v0.1)`.
+`rizer-epmd-blocking` is ready (v0.1). Next item per the
+up-next queue.
 
 ## Up next
 
-- Phase 4, item 19: `rizer-erldist-blocking` scope doc.
 - Phase 4, item 20: `rizer-erldist-blocking` skeleton + body.
 - Phase 4, item 21: integration test against a real OTP node
   using both adapters together.

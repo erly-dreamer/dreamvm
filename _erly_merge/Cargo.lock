@@ -1030,6 +1030,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rizer-epmd-blocking"
+version = "0.0.0"
+dependencies = [
+ "rizer-epmd",
+ "rizer-symbols",
+]
+
+[[package]]
 name = "rizer-erl-ast"
 version = "0.0.0"
 dependencies = [
