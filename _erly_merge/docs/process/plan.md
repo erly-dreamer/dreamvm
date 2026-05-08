@@ -21,31 +21,26 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Phase 3, item 1: `rizer-epmd` scope doc.**
+**Phase 3 next: `rizer-erldist` scope doc (item 6).**
 
-Mirror the `rizer-cookie` / `rizer-erl-ast` cadence: scope doc
-declares the v0.1 surface (the four message pairs `ALIVE2_REQ`/
-`ALIVE2_RESP`, `PORT_PLEASE2_REQ`/`PORT2_RESP`, `NAMES_REQ`,
-`KILL_REQ`), the sans-io state machine shape (per ADR 0002),
-the oracle test plan (ADR 0008; the variant for protocol crates
-pins message-shape parsing against captured fixtures rather than
-encode/decode round-trips), and the v0.1 DoD. Reference:
-`erts/doc/guides/erl_dist_protocol.md` (EPMD section) and
-`lib/kernel/src/erl_epmd.erl`. Layer 3 in the layer map.
-
-The phase 2 -> 3 reflection routed findings to `docs/by-design.md`
-(crate cadence; same-layer DAGs), `docs/design/02-roadmap.md`
-(phase 3 sequencing; phase 4 adapter cadence), and
-`docs/design/03-axes-of-growth.md` (steward observation). No ADR
-amendments earned this phase; the deferred-benchmark posture is
-parked in *Open questions* pending phase-3 evidence.
+`rizer-epmd` is now `v0.1 ready` (commits 586d566 / 51d616d /
+ea317bb / 4b4025e plus the scope-doc Status bump). The protocol-
+crate cadence held: scope doc -> skeleton -> body + 33 unit
+tests -> ADR 0008 oracle -> v0.1 close. The next *Now* is the
+`rizer-erldist` scope doc, the largest and riskiest crate in
+the foundation per the phase-3 sequencing note in
+`docs/design/02-roadmap.md`. Reference: `erts/doc/guides/
+erl_dist_protocol.md` (handshake + message protocol),
+`lib/kernel/src/dist_util.erl`. Layer 4.
 
 ## Up next
 
-- Phase 3, item 2: `rizer-epmd` skeleton at layer 3.
-- Phase 3, item 3: state machine + unit tests.
-- Phase 3, item 4: ADR 0008 oracle.
-- Phase 3, item 5: `v0.1 ready`.
+- Phase 3, item 7: `rizer-erldist` skeleton at layer 4.
+- Phase 3, item 8: handshake state machine + tests.
+- Phase 3, item 9: post-handshake message framing + tests.
+- Phase 3, item 10: ADR 0008 oracle (captured handshakes).
+- Phase 3, item 11: `rizer-erldist` v0.1 ready close.
+- Phase 3, item 12: `rizer-rpc` scope doc (sits on erldist).
 
 ## Eventually
 
@@ -94,6 +89,11 @@ Crate-specific open questions live in the relevant scope doc:
   generators, OTP-side printer round-trip leg in oracle,
   compile-time integer expressions in type ranges, oracle
   fingerprint depth.
+- `docs/crates/rizer-epmd.md` -- persistent-connection handle
+  shape (adapter), streaming decode, legacy ALIVE_REQ,
+  EPMD_DUMP_REQ / STOP_REQ, rizer-symbols-typed surface, EPMD
+  address override, proptest generators, oracle gap on
+  `PORT2_RESP` non-empty extra.
 
 ## Recent discoveries
 

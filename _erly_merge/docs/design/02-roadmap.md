@@ -535,7 +535,7 @@ application surfaces.
 | `rizer-beam-format`            | 2    | 2     | v0.1 ready  |
 | `rizer-erl-ast`                | 2    | 2     | v0.1 ready  |
 | `rizer-cookie`                 | 2    | 2     | v0.1 ready  |
-| `rizer-epmd`                   | 3    | 3     | not started |
+| `rizer-epmd`                   | 3    | 3     | v0.1 ready  |
 | `rizer-erldist`                | 4    | 3     | not started |
 | `rizer-rpc`                    | 4    | 3     | not started |
 | `rizer-epmd-blocking`          | 4    | 4     | not started |

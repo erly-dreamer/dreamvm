@@ -1,7 +1,7 @@
 # rizer-epmd
 
-Status: not started
-Layer: 3 (see xtask layer map; depends on `rizer-symbols`)
+Status: v0.1 ready
+Layer: 3 (see xtask layer map; no workspace deps at v0.1)
 
 ## What this crate is
 
@@ -28,9 +28,11 @@ message pairs we cover (`ALIVE2_REQ` / `ALIVE2_*_RESP`,
 `KILL_REQ` / KILL response) are stable across every supported
 OTP version and the wire formats are short. The reason it is
 layer 3 rather than 2 is that it consumes nothing the format
-readers provide: it speaks bytes against `rizer-symbols`-typed
-identities, and the protocol layer's runtime stance differs from
-the format layer's (sans-io state machine vs sans-io decoder).
+readers provide: it speaks raw bytes (no atoms or other
+identity types are needed at the v0.1 surface; node names cross
+the wire as UTF-8 byte slices), and the protocol layer's
+runtime stance differs from the format layer's (sans-io state
+machine vs sans-io decoder).
 
 ## Scope
 
@@ -205,6 +207,11 @@ modes. No `panic!` on input bytes; no `unwrap` outside tests.
   surface them so a regression in the format is visible.
 - `KillResponseUnknown { bytes: [u8; 2] }` -- the kill reply was
   neither `b"OK"` nor `b"NO"`.
+- `RequestTooLong { body_len: usize, max: usize }` -- the encoder
+  rejected a `RegisterRequest` whose body would exceed the 2-byte
+  length-prefix capacity (`u16::MAX`). Fires when `extra` is
+  large enough that `13 + name.len() + extra.len() > 65535`.
+  Encoder-side reject; decode never emits this.
 
 Note on the registration-rejected path: `RegisterResponse`
 exposes `accepted: bool` plus the `raw_result: u8` byte rather
@@ -341,25 +348,26 @@ must be checked.
 
 ## Test strategy
 
-- **Unit tests.** Per-message encode-success and decode-success
-  with hand-constructed canonical bytes for every variant in
-  scope: `ALIVE2_REQ` with default and custom version fields,
-  `ALIVE2_X_RESP` (modern) and `ALIVE2_RESP` (legacy) accepted,
-  registration rejected (`Result > 0`), `PORT_PLEASE2_REQ` for
-  short and long names, `PORT2_RESP` Found and NotFound,
+- **Unit tests.** `tests/epmd_unit.rs` (33 tests). Per-message
+  encode-success and decode-success with hand-constructed
+  canonical bytes for every variant in scope: `ALIVE2_REQ` with
+  default and custom version fields, `ALIVE2_X_RESP` (modern)
+  and `ALIVE2_RESP` (legacy) accepted, registration rejected
+  (`Result > 0`), `PORT_PLEASE2_REQ` for short and long names,
+  `PORT2_RESP` Found / NotFound / mid-name truncation,
   `NAMES_REQ`, `NAMES_RESP` parsing for empty / single-node /
-  multi-node clusters, `KILL_REQ`, KILL `OK` and `NO`.
+  multi-node clusters, `KILL_REQ`, KILL `OK` / `NO` / unknown.
 - **Per-error unit tests.** One test per `EpmdError` variant
   asserting the specific typed error is produced for a
   hand-constructed malformed input: truncation, bad tag, name
   length exceeded, name containing nul, malformed names line,
-  EPMD port overflow, unknown kill response.
-- **Captured-bytes real fixtures.** Regenerated alongside the
-  oracle. Every captured byte stream is re-decoded by our
-  decoder in a `tests/realfixture.rs` and the structural value
-  is asserted to match the captured-shape annotation. This is
-  the protocol-crate analogue of the format crates' "decode the
-  committed BEAM, assert the shape" test.
+  unknown kill response, oversized request body.
+- **Captured-bytes real fixtures.** Folded into the differential
+  oracle (`tests/fixtures/epmd_oracle.toml`). Each oracle entry
+  carries the captured request and response bytes; the oracle
+  test re-decodes them and asserts structural shape. A
+  free-standing `tests/realfixture.rs` would be redundant with
+  the oracle's per-entry byte-level coverage.
 - **Differential oracle (ADR 0008).** `tests/epmd_oracle.rs`.
   `cargo xtask gen-epmd-oracle` drives `oracles/epmd/probe.erl`
   against a real EPMD started by the xtask (the xtask manages
@@ -388,16 +396,11 @@ must be checked.
   Our test asserts: our encoder of the input shape produces the
   wire request bytes; our decoder of the wire response bytes
   produces the structural parse.
-- **Round-trip property tests.** `tests/roundtrip.rs` with
-  proptest generators for `RegisterRequest` (name as `String` of
-  1..=255 printable ASCII, no nul), `NodeType`, port, and
-  version fields. Property: encoder output's length prefix
-  equals body length, every emitted field is at the documented
-  offset, and a hand-rolled byte-level decoder agrees with our
-  `decode_*` for the trivial round-trip case. The property
-  suite is light because the oracle pins the
-  cross-implementation truth; proptest covers the encoder's
-  structural invariants.
+- **Round-trip property tests.** Deferred for v0.1. The
+  committed oracle plus the unit tests pin the wire shapes for
+  every in-scope message; proptest-shaped randomised generation
+  lands when a regression surfaces that hand-curated coverage
+  doesn't catch (Open question 7).
 - **Fuzz target.** Deferred. Same posture as `rizer-etf` and
   `rizer-beam-format`: oracle + per-error unit tests cover the
   wire-shape branches; fuzzing lands when a regression motivates
@@ -445,17 +448,34 @@ choices.
    them; both are encoder-trivial additions if a forensic / ops
    consumer earns them. Out of scope for the same reason as
    legacy `ALIVE_REQ`.
-5. **NodeName interning.** `NamesResponse::entries` and
-   `NodeRegistration::name` carry owned `String`. A future
-   `with_atoms` feature flag could swap these for
-   `rizer_symbols::Atom` to deduplicate across many transactions.
+5. **Adopting `rizer-symbols` types in the surface.**
+   `NamesResponse::entries` and `NodeRegistration::name` carry
+   owned `String`; v0.1 has no direct `rizer-symbols` dep
+   because the surface only needs `&str` and `Vec<u8>`. A
+   future `with_atoms` feature could swap names for
+   `rizer_symbols::Atom` to deduplicate across many
+   transactions, and a `RegisterRequest::with_node_name(NodeName)`
+   convenience could land if a consumer holds typed identities.
    Lands when a consumer (likely a long-running monitor) shows
-   the allocation cost matters.
+   the allocation cost matters or when the adapter prefers the
+   typed input.
 6. **EPMD address override.** `ERL_EPMD_ADDRESS` and
    `ERL_EPMD_PORT` env vars are honoured by `erl_epmd` itself
    (see `erl_epmd.erl`'s `get_epmd_port/0`). They are the
    adapter's concern, not the state machine's; documented here
    so the adapter scope doc cross-references it.
+7. **Round-trip property tests.** v0.1 ships without proptest
+   coverage. The committed oracle plus the 33-entry unit-test
+   suite pin the wire shapes; randomised generation lands when
+   a regression surfaces that hand-curated coverage didn't
+   catch.
+8. **Oracle gap: `PORT2_RESP` with non-empty `extra`.** The
+   wire field is exercised by `decode_port_response_found_with_extra`
+   in `tests/epmd_unit.rs`, but no oracle entry pins
+   OTP-emitted `extra` bytes. Adding one requires extending
+   the probe's pre-register helper to take an `extra_hex`
+   argument; lands at the next regeneration cycle when a
+   consumer earns it.
 
 ## Notes on design choices
 
