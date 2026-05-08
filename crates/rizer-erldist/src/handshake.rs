@@ -39,18 +39,12 @@ const TAG_LEGACY_SEND_NAME: u8 = b'n';
 //   MANDATORY_25_DIGEST, etc.) plus DFLAG_V4_NC.
 const MANDATORY_FLAGS: &[DFlag] = &[DFlag::Handshake23, DFlag::UnlinkId];
 
-// Flags the peer must NOT set (we rejected them; acceptance would require
-// features out of scope for v0.1).
-const REJECTED_FLAGS: &[(DFlag, &str)] = &[
-    (
-        DFlag::DistHdrAtomCache,
-        "atom cache is out of scope for v0.1",
-    ),
-    (
-        DFlag::Fragments,
-        "fragmented messages are out of scope for v0.1",
-    ),
-];
+// Per `dist.h` `DFLAG_DIST_REJECTABLE`, atom-cache and fragment flags are
+// negotiated as `peer & local`. We do not include them in our outgoing
+// `DFlags::default()`, so they are naturally masked out of the negotiated
+// set even when the peer sets them. No explicit reject is needed: a peer
+// that sets the flag and respects the negotiated AND will simply not use
+// the feature on the wire. This mirrors OTP's `dist_util.erl` behaviour.
 
 /// Current state of the handshake exchange.
 ///
@@ -604,21 +598,13 @@ impl Handshake {
         let name_bytes = &body[18..18 + name_len];
         let peer_flags = DFlags::from_bits(flags);
 
-        // Validate flags.
+        // Validate mandatory flags (peer MUST set these; missing is fatal).
         let mut events = Vec::new();
         let mut flag_error = false;
 
         for &flag in MANDATORY_FLAGS {
             if !peer_flags.contains(flag) {
                 events.push(HandshakeEvent::MissingMandatoryFlag { flag });
-                flag_error = true;
-            }
-        }
-        for &(flag, reason) in REJECTED_FLAGS {
-            if peer_flags.contains(flag) {
-                events.push(HandshakeEvent::BadCapabilities {
-                    reason: format!("{flag:?}: {reason}"),
-                });
                 flag_error = true;
             }
         }
@@ -824,21 +810,13 @@ impl Handshake {
         let name_bytes = &body[14..14 + name_len];
         let peer_flags = DFlags::from_bits(flags);
 
-        // Validate flags.
+        // Validate mandatory flags (peer MUST set these; missing is fatal).
         let mut events = Vec::new();
         let mut flag_error = false;
 
         for &flag in MANDATORY_FLAGS {
             if !peer_flags.contains(flag) {
                 events.push(HandshakeEvent::MissingMandatoryFlag { flag });
-                flag_error = true;
-            }
-        }
-        for &(flag, reason) in REJECTED_FLAGS {
-            if peer_flags.contains(flag) {
-                events.push(HandshakeEvent::BadCapabilities {
-                    reason: format!("{flag:?}: {reason}"),
-                });
                 flag_error = true;
             }
         }

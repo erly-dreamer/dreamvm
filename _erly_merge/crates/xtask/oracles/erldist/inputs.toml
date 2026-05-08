@@ -1,0 +1,40 @@
+# erldist oracle inputs -- curated scenarios for the differential oracle.
+#
+# The probe drives a real OTP node as the TCP initiator against a
+# hand-coded Erlang escript acting as acceptor. Each scenario results
+# in one oracle entry carrying the raw byte streams in both directions.
+#
+# 5 scenarios for v0.1 baseline (scope doc "lighter commitment" posture):
+#   1. Successful handshake -- probe accepts OTP's send_name, completes.
+#   2. Bad-cookie reject    -- probe uses wrong acceptor cookie; OTP disconnects.
+#   3. Post-handshake Send  -- single small message after a completed handshake.
+#   4. Post-tick            -- tick frame only (no message).
+#   5. Post-link/unlink     -- link + unlink_id pair after handshake.
+
+[[input]]
+description = "handshake_ok_basic"
+scenario_op = "handshake_ok"
+cookie = "rizer_test_cookie_42"
+
+[[input]]
+description = "handshake_bad_cookie"
+scenario_op = "handshake_bad_cookie"
+cookie = "wrong_cookie"
+acceptor_cookie = "rizer_test_cookie_42"
+
+[[input]]
+description = "post_send_atom_message"
+scenario_op = "post_send"
+cookie = "rizer_test_cookie_42"
+target = "registered_name"
+message = "hello"
+
+[[input]]
+description = "post_tick"
+scenario_op = "post_tick"
+cookie = "rizer_test_cookie_42"
+
+[[input]]
+description = "post_link_then_unlink"
+scenario_op = "post_link_unlink"
+cookie = "rizer_test_cookie_42"

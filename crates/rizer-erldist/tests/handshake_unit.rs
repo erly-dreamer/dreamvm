@@ -811,11 +811,15 @@ fn acceptor_missing_mandatory_flag_unlink_id() {
 }
 
 // ---------------------------------------------------------------------------
-// Per-error: RejectedCapability (peer sets DFLAG_DIST_HDR_ATOM_CACHE)
+// Rejectable flags: peer sets DFLAG_DIST_HDR_ATOM_CACHE / DFLAG_FRAGMENTS.
+// Per dist.h DFLAG_DIST_REJECTABLE, these are negotiated as `peer & local`.
+// We don't include them in DFlags::default(), so they are masked out of the
+// negotiated set; the handshake proceeds normally and the connection
+// operates without atom cache or fragments.
 // ---------------------------------------------------------------------------
 
 #[test]
-fn initiator_rejected_capability_atom_cache() {
+fn initiator_peer_sets_atom_cache_flag_negotiates_off() {
     let cookie = "cookie";
     let (mut hs, _) = Handshake::with_initiate_challenge(
         local_identity("local@host", 1, HandshakeRole::Initiator),
@@ -827,37 +831,39 @@ fn initiator_rejected_capability_atom_cache() {
     );
     hs.feed_bytes(&build_status(b"ok"));
 
-    // Peer flags include DFLAG_DIST_HDR_ATOM_CACHE (0x2000), which we reject.
-    let bad_flags = DFlags::default().set(DFlag::DistHdrAtomCache).bits();
-    let challenge_frame = build_send_challenge(bad_flags, 99, 7, "peer@host");
+    // Peer sets DFLAG_DIST_HDR_ATOM_CACHE; we mask it out via negotiation.
+    let peer_flags_with_extra = DFlags::default().set(DFlag::DistHdrAtomCache).bits();
+    let challenge_frame = build_send_challenge(peer_flags_with_extra, 99, 7, "peer@host");
     let events = hs.feed_bytes(&challenge_frame);
 
+    // No BadCapabilities; the state machine proceeds (sends challenge_reply).
     assert!(
-        events
+        !events
             .iter()
             .any(|e| matches!(e, HandshakeEvent::BadCapabilities { .. })),
-        "DFLAG_DIST_HDR_ATOM_CACHE should produce BadCapabilities"
+        "rejectable peer flag should not surface BadCapabilities; got {events:?}"
     );
-    assert!(matches!(hs.state(), HandshakeState::Failed(_)));
+    assert!(matches!(hs.state(), HandshakeState::AwaitingChallengeAck));
 }
 
 #[test]
-fn acceptor_rejected_capability_fragments() {
+fn acceptor_peer_sets_fragments_flag_negotiates_off() {
     let local = local_identity("acceptor@host", 3, HandshakeRole::Acceptor);
     let mut hs = Handshake::with_accept_challenge(local, "cookie", DFlags::default(), 1);
 
-    // Peer flags include DFLAG_FRAGMENTS (0x800000), which we reject.
-    let bad_flags = DFlags::default().set(DFlag::Fragments).bits();
-    let send_name = build_send_name(bad_flags, 9, "initiator@host");
+    // Peer sets DFLAG_FRAGMENTS; we mask it out via negotiation.
+    let peer_flags_with_extra = DFlags::default().set(DFlag::Fragments).bits();
+    let send_name = build_send_name(peer_flags_with_extra, 9, "initiator@host");
     let events = hs.feed_bytes(&send_name);
 
+    // No BadCapabilities; the acceptor proceeds (sends status + challenge).
     assert!(
-        events
+        !events
             .iter()
             .any(|e| matches!(e, HandshakeEvent::BadCapabilities { .. })),
-        "DFLAG_FRAGMENTS should produce BadCapabilities"
+        "rejectable peer flag should not surface BadCapabilities; got {events:?}"
     );
-    assert!(matches!(hs.state(), HandshakeState::Failed(_)));
+    assert!(matches!(hs.state(), HandshakeState::AwaitingChallengeReply));
 }
 
 // ---------------------------------------------------------------------------

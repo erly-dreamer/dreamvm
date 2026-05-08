@@ -44,6 +44,13 @@
 //!                              captures the exact wire bytes exchanged. Requires OTP
 //!                              (`escript`, `epmd`) on PATH (pinned via `mise.toml`).
 //!                              See ADR 0008.
+//!   gen-erldist-oracle         Regenerate the rizer-erldist differential oracle by
+//!                              driving `oracles/erldist/probe.erl` against real OTP
+//!                              `erl` subprocesses. The probe acts as a TCP acceptor,
+//!                              completes or rejects the distribution handshake, and
+//!                              captures the raw byte streams in both directions.
+//!                              Requires OTP (`escript`, `erl`, `epmd`) on PATH
+//!                              (pinned via `mise.toml`). See ADR 0008.
 
 #![forbid(unsafe_code)]
 
@@ -67,6 +74,7 @@ fn main() {
         Some("gen-cookie-oracle") => exit_on_err(oracle::gen_cookie_oracle()),
         Some("gen-erl-ast-oracle") => exit_on_err(oracle::gen_erl_ast_oracle()),
         Some("gen-epmd-oracle") => exit_on_err(oracle::gen_epmd_oracle()),
+        Some("gen-erldist-oracle") => exit_on_err(oracle::gen_erldist_oracle()),
         Some(unknown) => {
             eprintln!("unknown subcommand: {unknown}");
             usage();
@@ -89,7 +97,7 @@ fn exit_on_err(result: Result<(), String>) {
 fn usage() {
     eprintln!("usage: cargo xtask <subcommand>");
     eprintln!(
-        "available: preflight, check-layers, gen-atom-oracle, gen-elixir-module-oracle, gen-etf-oracle, gen-beam-format-oracle, gen-cookie-oracle, gen-erl-ast-oracle, gen-epmd-oracle"
+        "available: preflight, check-layers, gen-atom-oracle, gen-elixir-module-oracle, gen-etf-oracle, gen-beam-format-oracle, gen-cookie-oracle, gen-erl-ast-oracle, gen-epmd-oracle, gen-erldist-oracle"
     );
 }
 
