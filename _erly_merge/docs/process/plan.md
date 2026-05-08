@@ -21,30 +21,33 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Phase 3, item 12: `rizer-rpc` scope doc.**
+**Phase 3, item 13: `rizer-rpc` skeleton at layer 4.**
 
-`rizer-erldist` is now `v0.1 ready` (commits 8fbcbd9 / a394152
-/ 5803b98 / 850fa89 / 68346cf plus the scope-doc Status bump in
-this commit). The crate has 81 tests passing (26 handshake +
-51 connection + 4 oracle); the oracle surfaced a real bug
-(rejectable flags were being treated as fatal rather than
-masked) which was fixed before commit.
+`rizer-rpc` scope doc landed in this commit at
+`docs/crates/rizer-rpc.md`. It declares a sans-io state
+machine sitting at layer 4 (same-layer DAG above
+`rizer-erldist` per ADR 0009; depends on `rizer-symbols`,
+`rizer-etf`, `rizer-erldist`). The wire shape is the legacy
+rex `gen_server:call` / `gen_server:cast` path
+(`rpc.erl:173/215`, `gen.erl:254/262`,
+`gen_server.erl:1826`); modern OTP `rpc:call` routes through
+`erpc:call` and the SPAWN_REQUEST opcode family but the
+gen_server path is still present and interoperable.
+`erpc` integration lands in v0.2 alongside `DFLAG_SPAWN`
+support in `rizer-erldist` (Open question 4 in the rpc scope
+doc).
 
-Next item: the `rizer-rpc` scope doc. Per the roadmap, rpc
-sits on `rizer-erldist` and encodes typed
-`rpc:call(Node, Mod, Fun, Args)` as a `gen_server` cast to
-the `rex` server. Surface: `Rpc::call(...)` returns a
-pending-id; `Rpc::poll(pending_id)` returns Status. Sans-io;
-timeouts owned by the adapter. Reference:
-`erts/doc/guides/erl_dist_protocol.md` (rpc message shape) and
-`lib/kernel/src/rpc.erl` for the OTP implementation.
+Next item: the skeleton at layer 4. Empty `lib.rs` with
+documented stubs for `Rpc::new` / `call` / `cast` / `on_event`
+/ `poll`, `Cargo.toml` with the three workspace deps, an
+xtask layer-map entry. All five gates green.
 
 ## Up next
 
-- Phase 3, item 13: `rizer-rpc` skeleton at layer 4.
 - Phase 3, item 14: `rizer-rpc` body + tests.
 - Phase 3, item 15: `rizer-rpc` ADR 0008 oracle.
-- Phase 3, item 16: `rizer-rpc` v0.1 ready close.
+- Phase 3, item 16: `rizer-rpc` v0.1 ready close. Phase 3
+  closes here; reflect at the boundary.
 
 ## Eventually
 
