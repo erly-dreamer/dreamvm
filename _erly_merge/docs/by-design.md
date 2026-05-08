@@ -91,3 +91,42 @@ folds the two forms together.
 The AST itself preserves the distinction: a parsed `{char, _, 10}`
 arrives as `Expr::Char { value: 10 }`. Only the round-trip
 relation collapses them.
+
+## The phase-2 crate cadence
+
+Why does every phase-2 crate land in the same five-shaped
+sequence (scope doc -> skeleton -> body slices -> ADR 0008
+oracle -> v0.1 ready)?
+
+**Answer.** It emerged. `rizer-etf` went through items 1, 2, 3,
+4 (scope, skeleton, decode, encode + oracle); `rizer-beam-format`
+through items 5, 6, 7, 8a-d, 9, 10 (scope, skeleton, IFF parser,
+chunk decoders, encoder + oracle, close); `rizer-cookie` through
+items 11-15; `rizer-erl-ast` through 16-20. The discipline is:
+scope doc declares finite "done", the skeleton lands at the
+agreed layer, the body lands in review-sized slices, the oracle
+pins behaviour against OTP, and the v0.1-close runs the ADR 0005
+checklist. This is the de-facto unit of work for a foundation
+crate. Phase 3's protocol crates (`rizer-epmd`, `rizer-erldist`,
+`rizer-rpc`) inherit it; the variant for protocol crates is that
+"body slices" land against captured byte streams rather than
+compiled artefacts, and the oracle pins handshake / message
+shapes rather than encode/decode round-trips.
+
+## Same-layer DAGs are the natural shape of a foundation tier
+
+Why is layer 2 (format readers) a four-crate same-layer DAG
+rather than a strict cascade across layers 2, 3, 4, ...?
+
+**Answer.** Format readers compose other format readers. BEAM
+chunks contain ETF blobs (`rizer-beam-format` -> `rizer-etf`);
+the abstract format AST consumes ETF terms (`rizer-erl-ast` ->
+`rizer-etf`); `rizer-cookie` is independent. The "strict
+cascade" alternative -- one crate per layer -- inflates layer
+count without architectural benefit: there is no shared *type*
+that wants to live in a hypothetical layer 1.5 crate; there is
+just a one-way *service* edge between siblings. ADR 0009
+codifies the tooling rule (no upward deps; cargo prevents
+cycles). The discovery here is that foundation tiers want this
+shape by construction; phase 3's protocol crates and phase 6's
+HCR primitives will likely look the same.

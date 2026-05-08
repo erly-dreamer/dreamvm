@@ -273,6 +273,23 @@ If we hold the invariant, the catalogue can grow large in any
 direction without losing coherence. If we lose the invariant,
 no amount of catalogue growth makes us a toolbox.
 
+**Phase 2 confirmed two predictions and resisted one
+expansion.** (1) The axis 1 -> axis 8 catalysing prediction
+("once you can read a thing, you can diff two of them") is now
+on track: phase 2 closed with the read side of BEAM, ETF,
+absform, and cookies; phase 6's diff primitives
+(`rizer-beam-diff`, `rizer-spec-diff`) inherit those readers
+nearly free. (2) Identity-types-live-once (ADR 0004) cashed in
+repeatedly: `rizer-etf::Term` carries
+`rizer_symbols::Atom`/`Pid`/`Port`/`Ref` directly,
+`rizer-beam-format` reuses the same `Atom` for its atom table,
+`rizer-cookie::Cookie` newtype wraps an `Atom`, and
+`rizer-erl-ast` consumes ETF terms carrying those same atoms.
+Zero conversion glue across the phase. (3) Axis-3/4 expansion
+into `rizer-erl-ast`'s scope was successfully resisted: the
+scope doc out-of-scopes type inference and subtyping with
+explicit pointers to phases 6 and 10. The brake worked.
+
 ## When to revisit this doc
 
 - When a proposed crate does not fit any of the eight axes.

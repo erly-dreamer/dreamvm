@@ -21,31 +21,31 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Phase 2 close.**
+**Phase 3, item 1: `rizer-epmd` scope doc.**
 
-All five phase-2 crates are now `v0.1 ready`:
+Mirror the `rizer-cookie` / `rizer-erl-ast` cadence: scope doc
+declares the v0.1 surface (the four message pairs `ALIVE2_REQ`/
+`ALIVE2_RESP`, `PORT_PLEASE2_REQ`/`PORT2_RESP`, `NAMES_REQ`,
+`KILL_REQ`), the sans-io state machine shape (per ADR 0002),
+the oracle test plan (ADR 0008; the variant for protocol crates
+pins message-shape parsing against captured fixtures rather than
+encode/decode round-trips), and the v0.1 DoD. Reference:
+`erts/doc/guides/erl_dist_protocol.md` (EPMD section) and
+`lib/kernel/src/erl_epmd.erl`. Layer 3 in the layer map.
 
-- rizer-etf
-- rizer-beam-format
-- rizer-cookie
-- rizer-erl-ast (closed at item 20: 8 implementation slices,
-  comprehensive review, 301 unit tests + 95-entry differential
-  oracle + real-fixture end-to-end test against
-  `test_simple.beam`)
+The phase 2 -> 3 reflection routed findings to `docs/by-design.md`
+(crate cadence; same-layer DAGs), `docs/design/02-roadmap.md`
+(phase 3 sequencing; phase 4 adapter cadence), and
+`docs/design/03-axes-of-growth.md` (steward observation). No ADR
+amendments earned this phase; the deferred-benchmark posture is
+parked in *Open questions* pending phase-3 evidence.
 
-Phase 2 was the BEAM-format-readers tier: anyone can now open a
-`.beam`, walk its chunks, encode and decode any term, parse
-abstract Erlang from a `Dbgi` blob, and read an Erlang cookie
-file. Phase 3 (sans-io wire protocols: rizer-epmd, rizer-erldist,
-rizer-rpc) opens next.
+## Up next
 
-Before phase 3 begins, run the **phase-boundary reflection**
-documented in `loop.md` (five questions: what did this phase
-teach us about how rizer wants to be built; does the roadmap
-still feel right; axes-of-growth observations; ADRs to amend or
-supersede; anything in *Eventually* sharp enough to promote).
-Then move *Now* to phase 3 item 1 (rizer-epmd scope doc, per
-the rizer-cookie cadence).
+- Phase 3, item 2: `rizer-epmd` skeleton at layer 3.
+- Phase 3, item 3: state machine + unit tests.
+- Phase 3, item 4: ADR 0008 oracle.
+- Phase 3, item 5: `v0.1 ready`.
 
 ## Eventually
 
@@ -71,6 +71,13 @@ runs.
   rizer-etf as the leading 1.0 candidate. Decide after phase 3
   (the wire-protocol crates) exercises ETF on the distribution
   side too.
+- **Deferred-benchmark ADR.** `rizer-beam-format` and
+  `rizer-erl-ast` both v0.1-readied with workload-described
+  performance budgets and Criterion deferred to v0.2. Whether
+  this rises to an ADR depends on whether `rizer-erldist`
+  follows the same posture (correctness-first, measure-on-
+  consumer-demand) or whether protocol latency forces measured
+  budgets at v0.1. Decide after phase 3 closes.
 
 Crate-specific open questions live in the relevant scope doc:
 - `docs/crates/rizer-etf.md` -- fuzz target, bulk-binary decode

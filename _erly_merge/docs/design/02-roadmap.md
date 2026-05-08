@@ -164,6 +164,27 @@ prevents drift.
 The piece that unlocks everything cluster-side. Per ADR 0002,
 all three crates here are pure state machines with no I/O.
 
+The three crates in this phase are not symmetric. `rizer-epmd`
+is small and well-bounded; it goes first as the lightest
+validation of the protocol-crate cadence (which differs from the
+format-crate cadence in that fixtures come from packet captures
+rather than compiled artefacts, and the oracle pins
+message-shape parsing rather than encode/decode round-trips).
+`rizer-erldist` is the largest and riskiest crate in the
+foundation stack; it goes second once the cadence has been
+exercised. `rizer-rpc` sits on `rizer-erldist` and goes third.
+
+A note on plateau-validation. Phase 2's crates each had an
+in-phase consumer (`rizer-beam-format` exercised `rizer-etf`
+before phase 2 closed; `rizer-erl-ast` re-exercised it via Dbgi).
+Phase 3's `rizer-erldist` has no in-phase consumer; the
+validation plateau spans phases 3+4+5, with the explorer in
+phase 5 being the first non-trivial exerciser. v0.1 of
+`rizer-erldist` is therefore a lighter commitment than v0.1 of
+`rizer-etf` was: oracle + captured fixtures are the bar, with
+the understanding that phase 5 may surface ergonomic gaps that
+prompt a v0.2.
+
 ### `rizer-epmd`
 
 Erlang Port Mapper Daemon client. Reference:
@@ -227,6 +248,17 @@ Typed `rpc:call(Node, Mod, Fun, Args)` shape on top of
 
 Per ADR 0002, the state machines are useless without a runner.
 Land one runtime adapter; add others only when forced.
+
+A note on the adapter-crate cadence. Adapter crates do not
+follow the format-crate "scope doc -> skeleton -> body ->
+ADR 0008 oracle -> close" rhythm: there is no wire format to
+pin against OTP at this layer (the state machine already does
+that). The discipline is scope-doc -> skeleton ->
+implementation -> integration test against a real OTP node
+(the live-differential posture ADR 0008 explicitly allows for
+ad-hoc correctness work). The phase-2 reflex of "where is the
+oracle?" does not apply here; the oracle lives one layer down,
+and the adapter's job is only to drive bytes through it.
 
 ### `rizer-epmd-blocking`
 
