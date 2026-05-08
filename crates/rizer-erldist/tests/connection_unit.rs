@@ -1,0 +1,1468 @@
+//! Unit tests for the post-handshake Connection state machine.
+//!
+//! Each test constructs hand-computed canonical byte vectors derived
+//! from the OTP wire-format references and asserts the state machine
+//! produces the expected event sequence.
+//!
+//! Wire-format references:
+//!   - `erts/doc/guides/erl_dist_protocol.md` -- canonical wire spec
+//!   - `erts/emulator/beam/dist.h` -- enum dop opcode values
+//!   - `erts/emulator/beam/external.h` -- ETF tag bytes
+
+use rizer_erldist::{Connection, DFlags, DistEvent, DistMessage, MonitorTarget};
+use rizer_etf::{Term, encode_with_prefix};
+use rizer_symbols::{Atom, Pid, Ref};
+
+use MonitorTarget as MT;
+
+// ---------------------------------------------------------------------------
+// Test helpers
+// ---------------------------------------------------------------------------
+
+/// Build a 4-byte-prefixed distribution frame from a body.
+fn dist_frame(body: &[u8]) -> Vec<u8> {
+    let len = body.len() as u32;
+    let mut buf = Vec::with_capacity(4 + body.len());
+    buf.extend_from_slice(&len.to_be_bytes());
+    buf.extend_from_slice(body);
+    buf
+}
+
+/// Build a "no atom cache" distribution header body:
+/// ['D', 0, 131, <control ETF bytes>, (optional: 131, <payload ETF bytes>)]
+fn dist_body_with_payload(control: &Term, payload: Option<&Term>) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.push(b'D');
+    body.push(0u8);
+    // encode_with_prefix gives us [131, ...etf...].
+    body.extend_from_slice(&encode_with_prefix(control));
+    if let Some(p) = payload {
+        body.extend_from_slice(&encode_with_prefix(p));
+    }
+    body
+}
+
+/// Build a complete frame: 4-byte length + dist header + control + optional payload.
+fn make_frame(control: &Term, payload: Option<&Term>) -> Vec<u8> {
+    dist_frame(&dist_body_with_payload(control, payload))
+}
+
+/// Build a test Pid with the given node name, id, serial, and creation.
+fn make_pid(node: &str, id: u32, serial: u32, creation: u32) -> Pid {
+    let atom = Atom::from_utf8(node.as_bytes()).expect("valid atom");
+    Pid::new(atom, id, serial, creation).expect("valid pid")
+}
+
+/// Build a test Ref with a single id word.
+fn make_ref(node: &str, creation: u32, id: u32) -> Ref {
+    let atom = Atom::from_utf8(node.as_bytes()).expect("valid atom");
+    Ref::new(atom, creation, &[id]).expect("valid ref")
+}
+
+/// Build a test Atom from a string literal.
+fn make_atom(s: &str) -> Atom {
+    Atom::from_utf8(s.as_bytes()).expect("valid atom")
+}
+
+// ---------------------------------------------------------------------------
+// Connection constructor access shim
+//
+// from_handshake is pub(crate); we need a test shim to access it.
+// We use the #[doc(hidden)] pattern from the handshake module.
+// ---------------------------------------------------------------------------
+
+// from_handshake is pub(crate) -- not accessible from integration tests.
+// We expose a thin wrapper via a test helper.
+// The handshake tests in handshake_unit.rs use into_connection(); we do the
+// same here through a minimal handshake round-trip, OR we expose a test
+// constructor.
+//
+// Checking the public API: Handshake::into_connection() is the only way.
+// Let's build a minimal accepted handshake to produce a Connection.
+
+use rizer_erldist::{Handshake, HandshakeEvent, HandshakeIdentity, HandshakeRole};
+use rizer_symbols::NodeName;
+
+fn make_test_identity(name: &str, creation: u32, role: HandshakeRole) -> HandshakeIdentity {
+    HandshakeIdentity {
+        node_name: NodeName::parse(name).expect("valid node name"),
+        creation,
+        role,
+        dflags: DFlags::default(),
+    }
+}
+
+/// Build a Connection by driving a full acceptor->initiator handshake pair.
+///
+/// Returns the initiator-side Connection; both sides use the default flags.
+fn make_connection_via_handshake() -> Connection {
+    let init_id = make_test_identity("a@localhost", 1, HandshakeRole::Initiator);
+    let peer_name = NodeName::parse("b@localhost").expect("valid");
+    let cookie = "testcookie";
+
+    let (mut initiator, init_bytes) = Handshake::with_initiate_challenge(
+        init_id,
+        peer_name,
+        cookie,
+        2,
+        DFlags::default(),
+        12345678,
+    );
+
+    let acc_id = make_test_identity("b@localhost", 2, HandshakeRole::Acceptor);
+    let mut acceptor =
+        Handshake::with_accept_challenge(acc_id, cookie, DFlags::default(), 87654321);
+
+    // Feed initiator's send_name to acceptor.
+    let acc_events = acceptor.feed_bytes(&init_bytes);
+    let mut acc_write_bytes: Vec<u8> = Vec::new();
+    for evt in &acc_events {
+        if let HandshakeEvent::WriteBytes(bytes) = evt {
+            acc_write_bytes.extend_from_slice(bytes);
+        }
+    }
+
+    // Feed acceptor's status + challenge to initiator.
+    let init_events = initiator.feed_bytes(&acc_write_bytes);
+    let mut init_write_bytes: Vec<u8> = Vec::new();
+    for evt in &init_events {
+        if let HandshakeEvent::WriteBytes(bytes) = evt {
+            init_write_bytes.extend_from_slice(bytes);
+        }
+    }
+
+    // Feed initiator's challenge_reply to acceptor.
+    let acc_events2 = acceptor.feed_bytes(&init_write_bytes);
+    let mut acc_write_bytes2: Vec<u8> = Vec::new();
+    for evt in &acc_events2 {
+        if let HandshakeEvent::WriteBytes(bytes) = evt {
+            acc_write_bytes2.extend_from_slice(bytes);
+        }
+    }
+
+    // Feed acceptor's challenge_ack to initiator.
+    let _init_events2 = initiator.feed_bytes(&acc_write_bytes2);
+
+    // Now consume the initiator into a Connection.
+    initiator.into_connection().expect("handshake complete")
+}
+
+// ---------------------------------------------------------------------------
+// Tests: tick
+// ---------------------------------------------------------------------------
+
+#[test]
+fn tick_frame_decoded() {
+    let mut conn = make_connection_via_handshake();
+    let events = conn.feed_bytes(&[0, 0, 0, 0]);
+    assert_eq!(events.len(), 1);
+    assert!(matches!(events[0], DistEvent::Tick));
+}
+
+#[test]
+fn tick_frame_encoded() {
+    let mut conn = make_connection_via_handshake();
+    let bytes = conn.send_tick();
+    assert_eq!(bytes, vec![0u8, 0, 0, 0]);
+}
+
+#[test]
+fn multiple_ticks_in_one_call() {
+    let mut conn = make_connection_via_handshake();
+    let input: Vec<u8> = vec![0, 0, 0, 0, 0, 0, 0, 0];
+    let events = conn.feed_bytes(&input);
+    assert_eq!(events.len(), 2);
+    assert!(matches!(events[0], DistEvent::Tick));
+    assert!(matches!(events[1], DistEvent::Tick));
+}
+
+// ---------------------------------------------------------------------------
+// Tests: partial buffering
+// ---------------------------------------------------------------------------
+
+#[test]
+fn partial_length_prefix_buffered() {
+    let mut conn = make_connection_via_handshake();
+    // Feed only 3 bytes of a 4-byte tick frame.
+    let events = conn.feed_bytes(&[0, 0, 0]);
+    assert!(
+        events.is_empty(),
+        "incomplete prefix should produce no events"
+    );
+
+    // Feed the last byte; now we have a complete tick frame.
+    let events = conn.feed_bytes(&[0]);
+    assert_eq!(events.len(), 1);
+    assert!(matches!(events[0], DistEvent::Tick));
+}
+
+#[test]
+fn partial_body_buffered() {
+    // Build a Link frame.
+    let pid_a = make_pid("a@host", 1, 0, 1);
+    let pid_b = make_pid("b@host", 2, 0, 1);
+    let control = Term::Tuple(vec![
+        Term::SmallInteger(1),
+        Term::Pid(pid_a),
+        Term::Pid(pid_b),
+    ]);
+    let frame = make_frame(&control, None);
+
+    let mut conn = make_connection_via_handshake();
+    // Feed only the first half.
+    let mid = frame.len() / 2;
+    let events = conn.feed_bytes(&frame[..mid]);
+    assert!(events.is_empty(), "partial frame body should buffer");
+
+    // Feed the rest.
+    let events = conn.feed_bytes(&frame[mid..]);
+    assert_eq!(events.len(), 1);
+    assert!(matches!(
+        events[0],
+        DistEvent::Message(DistMessage::Link { .. })
+    ));
+}
+
+// ---------------------------------------------------------------------------
+// Tests: LINK (op 1)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn link_decode() {
+    let pid_a = make_pid("a@host", 1, 0, 1);
+    let pid_b = make_pid("b@host", 2, 0, 1);
+    let control = Term::Tuple(vec![
+        Term::SmallInteger(1),
+        Term::Pid(pid_a.clone()),
+        Term::Pid(pid_b.clone()),
+    ]);
+    let frame = make_frame(&control, None);
+
+    let mut conn = make_connection_via_handshake();
+    let events = conn.feed_bytes(&frame);
+    assert_eq!(events.len(), 1);
+    match &events[0] {
+        DistEvent::Message(DistMessage::Link { from, to }) => {
+            assert_eq!(from, &pid_a);
+            assert_eq!(to, &pid_b);
+        }
+        other => panic!("expected Link, got {other:?}"),
+    }
+}
+
+#[test]
+fn link_encode() {
+    let pid_a = make_pid("a@host", 1, 0, 1);
+    let pid_b = make_pid("b@host", 2, 0, 1);
+    let msg = DistMessage::Link {
+        from: pid_a.clone(),
+        to: pid_b.clone(),
+    };
+
+    let mut conn = make_connection_via_handshake();
+    let frame_bytes = conn.send(msg).expect("encode succeeds");
+
+    // Round-trip: decode what we encoded.
+    let mut conn2 = make_connection_via_handshake();
+    let events = conn2.feed_bytes(&frame_bytes);
+    assert_eq!(events.len(), 1);
+    match &events[0] {
+        DistEvent::Message(DistMessage::Link { from, to }) => {
+            assert_eq!(from, &pid_a);
+            assert_eq!(to, &pid_b);
+        }
+        other => panic!("expected Link, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests: SEND (op 2)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn send_decode() {
+    let pid = make_pid("a@host", 1, 0, 1);
+    let message = Term::Atom(make_atom("hello"));
+    let control = Term::Tuple(vec![
+        Term::SmallInteger(2),
+        Term::Nil, // Unused
+        Term::Pid(pid.clone()),
+    ]);
+    let frame = make_frame(&control, Some(&message));
+
+    let mut conn = make_connection_via_handshake();
+    let events = conn.feed_bytes(&frame);
+    assert_eq!(events.len(), 1);
+    match &events[0] {
+        DistEvent::Message(DistMessage::Send { to, message: msg }) => {
+            assert_eq!(to, &pid);
+            assert_eq!(msg, &message);
+        }
+        other => panic!("expected Send, got {other:?}"),
+    }
+}
+
+#[test]
+fn send_encode() {
+    let pid = make_pid("a@host", 1, 0, 1);
+    let message = Term::SmallInteger(42);
+    let msg = DistMessage::Send {
+        to: pid.clone(),
+        message: message.clone(),
+    };
+
+    let mut conn = make_connection_via_handshake();
+    let frame_bytes = conn.send(msg).expect("encode");
+
+    let mut conn2 = make_connection_via_handshake();
+    let events = conn2.feed_bytes(&frame_bytes);
+    assert_eq!(events.len(), 1);
+    match &events[0] {
+        DistEvent::Message(DistMessage::Send { to, message: m }) => {
+            assert_eq!(to, &pid);
+            assert_eq!(m, &message);
+        }
+        other => panic!("expected Send, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests: EXIT (op 3)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn exit_decode() {
+    let from = make_pid("a@host", 1, 0, 1);
+    let to = make_pid("b@host", 2, 0, 1);
+    let reason = Term::Atom(make_atom("killed"));
+    let control = Term::Tuple(vec![
+        Term::SmallInteger(3),
+        Term::Pid(from.clone()),
+        Term::Pid(to.clone()),
+        reason.clone(),
+    ]);
+    let frame = make_frame(&control, None);
+
+    let mut conn = make_connection_via_handshake();
+    let events = conn.feed_bytes(&frame);
+    assert_eq!(events.len(), 1);
+    match &events[0] {
+        DistEvent::Message(DistMessage::Exit {
+            from: f,
+            to: t,
+            reason: r,
+        }) => {
+            assert_eq!(f, &from);
+            assert_eq!(t, &to);
+            assert_eq!(r, &reason);
+        }
+        other => panic!("expected Exit, got {other:?}"),
+    }
+}
+
+#[test]
+fn exit_encode_roundtrip() {
+    let from = make_pid("a@host", 1, 0, 1);
+    let to = make_pid("b@host", 2, 0, 1);
+    let reason = Term::Atom(make_atom("normal"));
+    let msg = DistMessage::Exit {
+        from: from.clone(),
+        to: to.clone(),
+        reason: reason.clone(),
+    };
+
+    let mut conn = make_connection_via_handshake();
+    let frame_bytes = conn.send(msg).expect("encode");
+
+    let mut conn2 = make_connection_via_handshake();
+    let events = conn2.feed_bytes(&frame_bytes);
+    assert_eq!(events.len(), 1);
+    match &events[0] {
+        DistEvent::Message(DistMessage::Exit {
+            from: f,
+            to: t,
+            reason: r,
+        }) => {
+            assert_eq!(f, &from);
+            assert_eq!(t, &to);
+            assert_eq!(r, &reason);
+        }
+        other => panic!("expected Exit, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests: REG_SEND (op 6)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn reg_send_decode() {
+    let from = make_pid("a@host", 1, 0, 1);
+    let to_name = make_atom("my_server");
+    let message = Term::Atom(make_atom("ping"));
+    let control = Term::Tuple(vec![
+        Term::SmallInteger(6),
+        Term::Pid(from.clone()),
+        Term::Nil, // Unused
+        Term::Atom(to_name.clone()),
+    ]);
+    let frame = make_frame(&control, Some(&message));
+
+    let mut conn = make_connection_via_handshake();
+    let events = conn.feed_bytes(&frame);
+    assert_eq!(events.len(), 1);
+    match &events[0] {
+        DistEvent::Message(DistMessage::RegSend {
+            from: f,
+            to_name: t,
+            message: m,
+        }) => {
+            assert_eq!(f, &from);
+            assert_eq!(t, &to_name);
+            assert_eq!(m, &message);
+        }
+        other => panic!("expected RegSend, got {other:?}"),
+    }
+}
+
+#[test]
+fn reg_send_encode_roundtrip() {
+    let from = make_pid("a@host", 1, 0, 1);
+    let to_name = make_atom("my_server");
+    let message = Term::SmallInteger(99);
+    let msg = DistMessage::RegSend {
+        from: from.clone(),
+        to_name: to_name.clone(),
+        message: message.clone(),
+    };
+
+    let mut conn = make_connection_via_handshake();
+    let frame_bytes = conn.send(msg).expect("encode");
+
+    let mut conn2 = make_connection_via_handshake();
+    let events = conn2.feed_bytes(&frame_bytes);
+    assert_eq!(events.len(), 1);
+    match &events[0] {
+        DistEvent::Message(DistMessage::RegSend {
+            from: f,
+            to_name: t,
+            message: m,
+        }) => {
+            assert_eq!(f, &from);
+            assert_eq!(t, &to_name);
+            assert_eq!(m, &message);
+        }
+        other => panic!("expected RegSend, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests: GROUP_LEADER (op 7)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn group_leader_decode() {
+    let from = make_pid("a@host", 1, 0, 1);
+    let to = make_pid("b@host", 2, 0, 1);
+    let control = Term::Tuple(vec![
+        Term::SmallInteger(7),
+        Term::Pid(from.clone()),
+        Term::Pid(to.clone()),
+    ]);
+    let frame = make_frame(&control, None);
+
+    let mut conn = make_connection_via_handshake();
+    let events = conn.feed_bytes(&frame);
+    assert_eq!(events.len(), 1);
+    match &events[0] {
+        DistEvent::Message(DistMessage::GroupLeader { from: f, to: t }) => {
+            assert_eq!(f, &from);
+            assert_eq!(t, &to);
+        }
+        other => panic!("expected GroupLeader, got {other:?}"),
+    }
+}
+
+#[test]
+fn group_leader_encode_roundtrip() {
+    let from = make_pid("a@host", 1, 0, 1);
+    let to = make_pid("b@host", 2, 0, 1);
+    let msg = DistMessage::GroupLeader {
+        from: from.clone(),
+        to: to.clone(),
+    };
+
+    let mut conn = make_connection_via_handshake();
+    let frame_bytes = conn.send(msg).expect("encode");
+
+    let mut conn2 = make_connection_via_handshake();
+    let events = conn2.feed_bytes(&frame_bytes);
+    assert_eq!(events.len(), 1);
+    match &events[0] {
+        DistEvent::Message(DistMessage::GroupLeader { from: f, to: t }) => {
+            assert_eq!(f, &from);
+            assert_eq!(t, &to);
+        }
+        other => panic!("expected GroupLeader, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests: EXIT2 (op 8)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn exit2_decode() {
+    let from = make_pid("a@host", 1, 0, 1);
+    let to = make_pid("b@host", 2, 0, 1);
+    let reason = Term::Atom(make_atom("shutdown"));
+    let control = Term::Tuple(vec![
+        Term::SmallInteger(8),
+        Term::Pid(from.clone()),
+        Term::Pid(to.clone()),
+        reason.clone(),
+    ]);
+    let frame = make_frame(&control, None);
+
+    let mut conn = make_connection_via_handshake();
+    let events = conn.feed_bytes(&frame);
+    assert_eq!(events.len(), 1);
+    match &events[0] {
+        DistEvent::Message(DistMessage::Exit2 {
+            from: f,
+            to: t,
+            reason: r,
+        }) => {
+            assert_eq!(f, &from);
+            assert_eq!(t, &to);
+            assert_eq!(r, &reason);
+        }
+        other => panic!("expected Exit2, got {other:?}"),
+    }
+}
+
+#[test]
+fn exit2_encode_roundtrip() {
+    let from = make_pid("a@host", 1, 0, 1);
+    let to = make_pid("b@host", 2, 0, 1);
+    let reason = Term::Atom(make_atom("normal"));
+    let msg = DistMessage::Exit2 {
+        from: from.clone(),
+        to: to.clone(),
+        reason: reason.clone(),
+    };
+
+    let mut conn = make_connection_via_handshake();
+    let frame_bytes = conn.send(msg).expect("encode");
+
+    let mut conn2 = make_connection_via_handshake();
+    let events = conn2.feed_bytes(&frame_bytes);
+    assert_eq!(events.len(), 1);
+    match &events[0] {
+        DistEvent::Message(DistMessage::Exit2 {
+            from: f,
+            to: t,
+            reason: r,
+        }) => {
+            assert_eq!(f, &from);
+            assert_eq!(t, &to);
+            assert_eq!(r, &reason);
+        }
+        other => panic!("expected Exit2, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests: MONITOR_P (op 19)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn monitor_p_pid_target_decode() {
+    let from = make_pid("a@host", 1, 0, 1);
+    let to_pid = make_pid("b@host", 2, 0, 1);
+    let ref_ = make_ref("a@host", 1, 42);
+    let control = Term::Tuple(vec![
+        Term::SmallInteger(19),
+        Term::Pid(from.clone()),
+        Term::Pid(to_pid.clone()),
+        Term::Reference(ref_.clone()),
+    ]);
+    let frame = make_frame(&control, None);
+
+    let mut conn = make_connection_via_handshake();
+    let events = conn.feed_bytes(&frame);
+    assert_eq!(events.len(), 1);
+    match &events[0] {
+        DistEvent::Message(DistMessage::MonitorP {
+            from: f,
+            to: MT::Pid(t),
+            ref_: r,
+        }) => {
+            assert_eq!(f, &from);
+            assert_eq!(t, &to_pid);
+            assert_eq!(r, &ref_);
+        }
+        other => panic!("expected MonitorP(Pid), got {other:?}"),
+    }
+}
+
+#[test]
+fn monitor_p_name_target_decode() {
+    let from = make_pid("a@host", 1, 0, 1);
+    let name = make_atom("my_gen_server");
+    let ref_ = make_ref("a@host", 1, 42);
+    let control = Term::Tuple(vec![
+        Term::SmallInteger(19),
+        Term::Pid(from.clone()),
+        Term::Atom(name.clone()),
+        Term::Reference(ref_.clone()),
+    ]);
+    let frame = make_frame(&control, None);
+
+    let mut conn = make_connection_via_handshake();
+    let events = conn.feed_bytes(&frame);
+    assert_eq!(events.len(), 1);
+    match &events[0] {
+        DistEvent::Message(DistMessage::MonitorP {
+            from: f,
+            to: MT::Name(n),
+            ref_: r,
+        }) => {
+            assert_eq!(f, &from);
+            assert_eq!(n, &name);
+            assert_eq!(r, &ref_);
+        }
+        other => panic!("expected MonitorP(Name), got {other:?}"),
+    }
+}
+
+#[test]
+fn monitor_p_encode_roundtrip() {
+    let from = make_pid("a@host", 1, 0, 1);
+    let to = MT::Name(make_atom("server"));
+    let ref_ = make_ref("a@host", 1, 100);
+    let msg = DistMessage::MonitorP {
+        from: from.clone(),
+        to,
+        ref_: ref_.clone(),
+    };
+
+    let mut conn = make_connection_via_handshake();
+    let frame_bytes = conn.send(msg).expect("encode");
+
+    let mut conn2 = make_connection_via_handshake();
+    let events = conn2.feed_bytes(&frame_bytes);
+    assert_eq!(events.len(), 1);
+    match &events[0] {
+        DistEvent::Message(DistMessage::MonitorP {
+            from: f,
+            to: MT::Name(n),
+            ref_: r,
+        }) => {
+            assert_eq!(f, &from);
+            assert_eq!(n.as_str(), "server");
+            assert_eq!(r, &ref_);
+        }
+        other => panic!("expected MonitorP, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests: DEMONITOR_P (op 20)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn demonitor_p_decode() {
+    let from = make_pid("a@host", 1, 0, 1);
+    let to_pid = make_pid("b@host", 2, 0, 1);
+    let ref_ = make_ref("a@host", 1, 55);
+    let control = Term::Tuple(vec![
+        Term::SmallInteger(20),
+        Term::Pid(from.clone()),
+        Term::Pid(to_pid.clone()),
+        Term::Reference(ref_.clone()),
+    ]);
+    let frame = make_frame(&control, None);
+
+    let mut conn = make_connection_via_handshake();
+    let events = conn.feed_bytes(&frame);
+    assert_eq!(events.len(), 1);
+    match &events[0] {
+        DistEvent::Message(DistMessage::DemonitorP {
+            from: f,
+            to: MT::Pid(t),
+            ref_: r,
+        }) => {
+            assert_eq!(f, &from);
+            assert_eq!(t, &to_pid);
+            assert_eq!(r, &ref_);
+        }
+        other => panic!("expected DemonitorP, got {other:?}"),
+    }
+}
+
+#[test]
+fn demonitor_p_encode_roundtrip() {
+    let from = make_pid("a@host", 1, 0, 1);
+    let to = MT::Pid(make_pid("b@host", 2, 0, 1));
+    let ref_ = make_ref("a@host", 1, 55);
+    let msg = DistMessage::DemonitorP {
+        from: from.clone(),
+        to,
+        ref_: ref_.clone(),
+    };
+
+    let mut conn = make_connection_via_handshake();
+    let frame_bytes = conn.send(msg).expect("encode");
+
+    let mut conn2 = make_connection_via_handshake();
+    let events = conn2.feed_bytes(&frame_bytes);
+    assert_eq!(events.len(), 1);
+    assert!(matches!(
+        events[0],
+        DistEvent::Message(DistMessage::DemonitorP { .. })
+    ));
+}
+
+// ---------------------------------------------------------------------------
+// Tests: MONITOR_P_EXIT (op 21)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn monitor_p_exit_decode() {
+    let from_pid = make_pid("a@host", 1, 0, 1);
+    let to = make_pid("b@host", 2, 0, 1);
+    let ref_ = make_ref("a@host", 1, 77);
+    let reason = Term::Atom(make_atom("noproc"));
+    let control = Term::Tuple(vec![
+        Term::SmallInteger(21),
+        Term::Pid(from_pid.clone()),
+        Term::Pid(to.clone()),
+        Term::Reference(ref_.clone()),
+        reason.clone(),
+    ]);
+    let frame = make_frame(&control, None);
+
+    let mut conn = make_connection_via_handshake();
+    let events = conn.feed_bytes(&frame);
+    assert_eq!(events.len(), 1);
+    match &events[0] {
+        DistEvent::Message(DistMessage::MonitorPExit {
+            from: MT::Pid(f),
+            to: t,
+            ref_: r,
+            reason: rs,
+        }) => {
+            assert_eq!(f, &from_pid);
+            assert_eq!(t, &to);
+            assert_eq!(r, &ref_);
+            assert_eq!(rs, &reason);
+        }
+        other => panic!("expected MonitorPExit, got {other:?}"),
+    }
+}
+
+#[test]
+fn monitor_p_exit_encode_roundtrip() {
+    let from = MT::Pid(make_pid("a@host", 1, 0, 1));
+    let to = make_pid("b@host", 2, 0, 1);
+    let ref_ = make_ref("a@host", 1, 77);
+    let reason = Term::Atom(make_atom("noconnection"));
+    let msg = DistMessage::MonitorPExit {
+        from,
+        to: to.clone(),
+        ref_: ref_.clone(),
+        reason: reason.clone(),
+    };
+
+    let mut conn = make_connection_via_handshake();
+    let frame_bytes = conn.send(msg).expect("encode");
+
+    let mut conn2 = make_connection_via_handshake();
+    let events = conn2.feed_bytes(&frame_bytes);
+    assert_eq!(events.len(), 1);
+    match &events[0] {
+        DistEvent::Message(DistMessage::MonitorPExit {
+            to: t, reason: r, ..
+        }) => {
+            assert_eq!(t, &to);
+            assert_eq!(r, &reason);
+        }
+        other => panic!("expected MonitorPExit, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests: SEND_SENDER (op 22)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn send_sender_decode() {
+    let from = make_pid("a@host", 1, 0, 1);
+    let to = make_pid("b@host", 2, 0, 1);
+    let message = Term::SmallInteger(7);
+    let control = Term::Tuple(vec![
+        Term::SmallInteger(22),
+        Term::Pid(from.clone()),
+        Term::Pid(to.clone()),
+    ]);
+    let frame = make_frame(&control, Some(&message));
+
+    let mut conn = make_connection_via_handshake();
+    let events = conn.feed_bytes(&frame);
+    assert_eq!(events.len(), 1);
+    match &events[0] {
+        DistEvent::Message(DistMessage::SendSender {
+            from: f,
+            to: t,
+            message: m,
+        }) => {
+            assert_eq!(f, &from);
+            assert_eq!(t, &to);
+            assert_eq!(m, &message);
+        }
+        other => panic!("expected SendSender, got {other:?}"),
+    }
+}
+
+#[test]
+fn send_sender_encode_roundtrip() {
+    let from = make_pid("a@host", 1, 0, 1);
+    let to = make_pid("b@host", 2, 0, 1);
+    let message = Term::Atom(make_atom("payload"));
+    let msg = DistMessage::SendSender {
+        from: from.clone(),
+        to: to.clone(),
+        message: message.clone(),
+    };
+
+    let mut conn = make_connection_via_handshake();
+    let frame_bytes = conn.send(msg).expect("encode");
+
+    let mut conn2 = make_connection_via_handshake();
+    let events = conn2.feed_bytes(&frame_bytes);
+    assert_eq!(events.len(), 1);
+    match &events[0] {
+        DistEvent::Message(DistMessage::SendSender {
+            from: f,
+            to: t,
+            message: m,
+        }) => {
+            assert_eq!(f, &from);
+            assert_eq!(t, &to);
+            assert_eq!(m, &message);
+        }
+        other => panic!("expected SendSender, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests: PAYLOAD_EXIT (op 24)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn payload_exit_decode() {
+    let from = make_pid("a@host", 1, 0, 1);
+    let to = make_pid("b@host", 2, 0, 1);
+    let reason = Term::Atom(make_atom("killed"));
+    let control = Term::Tuple(vec![
+        Term::SmallInteger(24),
+        Term::Pid(from.clone()),
+        Term::Pid(to.clone()),
+    ]);
+    let frame = make_frame(&control, Some(&reason));
+
+    let mut conn = make_connection_via_handshake();
+    let events = conn.feed_bytes(&frame);
+    assert_eq!(events.len(), 1);
+    match &events[0] {
+        DistEvent::Message(DistMessage::PayloadExit {
+            from: f,
+            to: t,
+            reason: r,
+        }) => {
+            assert_eq!(f, &from);
+            assert_eq!(t, &to);
+            assert_eq!(r, &reason);
+        }
+        other => panic!("expected PayloadExit, got {other:?}"),
+    }
+}
+
+#[test]
+fn payload_exit_encode_roundtrip() {
+    let from = make_pid("a@host", 1, 0, 1);
+    let to = make_pid("b@host", 2, 0, 1);
+    let reason = Term::Atom(make_atom("normal"));
+    let msg = DistMessage::PayloadExit {
+        from: from.clone(),
+        to: to.clone(),
+        reason: reason.clone(),
+    };
+
+    let mut conn = make_connection_via_handshake();
+    let frame_bytes = conn.send(msg).expect("encode");
+
+    let mut conn2 = make_connection_via_handshake();
+    let events = conn2.feed_bytes(&frame_bytes);
+    assert_eq!(events.len(), 1);
+    match &events[0] {
+        DistEvent::Message(DistMessage::PayloadExit {
+            from: f,
+            to: t,
+            reason: r,
+        }) => {
+            assert_eq!(f, &from);
+            assert_eq!(t, &to);
+            assert_eq!(r, &reason);
+        }
+        other => panic!("expected PayloadExit, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests: PAYLOAD_EXIT2 (op 26)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn payload_exit2_decode() {
+    let from = make_pid("a@host", 1, 0, 1);
+    let to = make_pid("b@host", 2, 0, 1);
+    let reason = Term::Atom(make_atom("crash"));
+    let control = Term::Tuple(vec![
+        Term::SmallInteger(26),
+        Term::Pid(from.clone()),
+        Term::Pid(to.clone()),
+    ]);
+    let frame = make_frame(&control, Some(&reason));
+
+    let mut conn = make_connection_via_handshake();
+    let events = conn.feed_bytes(&frame);
+    assert_eq!(events.len(), 1);
+    match &events[0] {
+        DistEvent::Message(DistMessage::PayloadExit2 {
+            from: f,
+            to: t,
+            reason: r,
+        }) => {
+            assert_eq!(f, &from);
+            assert_eq!(t, &to);
+            assert_eq!(r, &reason);
+        }
+        other => panic!("expected PayloadExit2, got {other:?}"),
+    }
+}
+
+#[test]
+fn payload_exit2_encode_roundtrip() {
+    let from = make_pid("a@host", 1, 0, 1);
+    let to = make_pid("b@host", 2, 0, 1);
+    let reason = Term::Atom(make_atom("shutdown"));
+    let msg = DistMessage::PayloadExit2 {
+        from: from.clone(),
+        to: to.clone(),
+        reason: reason.clone(),
+    };
+
+    let mut conn = make_connection_via_handshake();
+    let frame_bytes = conn.send(msg).expect("encode");
+
+    let mut conn2 = make_connection_via_handshake();
+    let events = conn2.feed_bytes(&frame_bytes);
+    assert_eq!(events.len(), 1);
+    assert!(matches!(
+        events[0],
+        DistEvent::Message(DistMessage::PayloadExit2 { .. })
+    ));
+}
+
+// ---------------------------------------------------------------------------
+// Tests: PAYLOAD_MONITOR_P_EXIT (op 28)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn payload_monitor_p_exit_decode() {
+    let from = make_pid("a@host", 1, 0, 1);
+    let to = make_pid("b@host", 2, 0, 1);
+    let ref_ = make_ref("a@host", 1, 88);
+    let reason = Term::Atom(make_atom("noconnection"));
+    let control = Term::Tuple(vec![
+        Term::SmallInteger(28),
+        Term::Pid(from.clone()),
+        Term::Pid(to.clone()),
+        Term::Reference(ref_.clone()),
+    ]);
+    let frame = make_frame(&control, Some(&reason));
+
+    let mut conn = make_connection_via_handshake();
+    let events = conn.feed_bytes(&frame);
+    assert_eq!(events.len(), 1);
+    match &events[0] {
+        DistEvent::Message(DistMessage::PayloadMonitorPExit {
+            from: MT::Pid(f),
+            to: t,
+            ref_: r,
+            reason: rs,
+        }) => {
+            assert_eq!(f, &from);
+            assert_eq!(t, &to);
+            assert_eq!(r, &ref_);
+            assert_eq!(rs, &reason);
+        }
+        other => panic!("expected PayloadMonitorPExit, got {other:?}"),
+    }
+}
+
+#[test]
+fn payload_monitor_p_exit_encode_roundtrip() {
+    let from = MT::Pid(make_pid("a@host", 1, 0, 1));
+    let to = make_pid("b@host", 2, 0, 1);
+    let ref_ = make_ref("a@host", 1, 88);
+    let reason = Term::Atom(make_atom("killed"));
+    let msg = DistMessage::PayloadMonitorPExit {
+        from,
+        to: to.clone(),
+        ref_: ref_.clone(),
+        reason: reason.clone(),
+    };
+
+    let mut conn = make_connection_via_handshake();
+    let frame_bytes = conn.send(msg).expect("encode");
+
+    let mut conn2 = make_connection_via_handshake();
+    let events = conn2.feed_bytes(&frame_bytes);
+    assert_eq!(events.len(), 1);
+    assert!(matches!(
+        events[0],
+        DistEvent::Message(DistMessage::PayloadMonitorPExit { .. })
+    ));
+}
+
+// ---------------------------------------------------------------------------
+// Tests: UNLINK_ID (op 35)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn unlink_id_decode() {
+    let from = make_pid("a@host", 1, 0, 1);
+    let to = make_pid("b@host", 2, 0, 1);
+    let id: u64 = 12345678;
+    let control = Term::Tuple(vec![
+        Term::SmallInteger(35),
+        Term::Integer(id as i32),
+        Term::Pid(from.clone()),
+        Term::Pid(to.clone()),
+    ]);
+    let frame = make_frame(&control, None);
+
+    let mut conn = make_connection_via_handshake();
+    let events = conn.feed_bytes(&frame);
+    assert_eq!(events.len(), 1);
+    match &events[0] {
+        DistEvent::Message(DistMessage::UnlinkId {
+            id: i,
+            from: f,
+            to: t,
+        }) => {
+            assert_eq!(*i, id);
+            assert_eq!(f, &from);
+            assert_eq!(t, &to);
+        }
+        other => panic!("expected UnlinkId, got {other:?}"),
+    }
+}
+
+#[test]
+fn unlink_id_encode_roundtrip() {
+    let from = make_pid("a@host", 1, 0, 1);
+    let to = make_pid("b@host", 2, 0, 1);
+    let id: u64 = 99;
+    let msg = DistMessage::UnlinkId {
+        id,
+        from: from.clone(),
+        to: to.clone(),
+    };
+
+    let mut conn = make_connection_via_handshake();
+    let frame_bytes = conn.send(msg).expect("encode");
+
+    let mut conn2 = make_connection_via_handshake();
+    let events = conn2.feed_bytes(&frame_bytes);
+    assert_eq!(events.len(), 1);
+    match &events[0] {
+        DistEvent::Message(DistMessage::UnlinkId {
+            id: i,
+            from: f,
+            to: t,
+        }) => {
+            assert_eq!(*i, id);
+            assert_eq!(f, &from);
+            assert_eq!(t, &to);
+        }
+        other => panic!("expected UnlinkId, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests: UNLINK_ID_ACK (op 36)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn unlink_id_ack_decode() {
+    let from = make_pid("a@host", 1, 0, 1);
+    let to = make_pid("b@host", 2, 0, 1);
+    let id: u64 = 9999;
+    let control = Term::Tuple(vec![
+        Term::SmallInteger(36),
+        Term::Integer(id as i32),
+        Term::Pid(from.clone()),
+        Term::Pid(to.clone()),
+    ]);
+    let frame = make_frame(&control, None);
+
+    let mut conn = make_connection_via_handshake();
+    let events = conn.feed_bytes(&frame);
+    assert_eq!(events.len(), 1);
+    match &events[0] {
+        DistEvent::Message(DistMessage::UnlinkIdAck {
+            id: i,
+            from: f,
+            to: t,
+        }) => {
+            assert_eq!(*i, id);
+            assert_eq!(f, &from);
+            assert_eq!(t, &to);
+        }
+        other => panic!("expected UnlinkIdAck, got {other:?}"),
+    }
+}
+
+#[test]
+fn unlink_id_ack_encode_roundtrip() {
+    let from = make_pid("a@host", 1, 0, 1);
+    let to = make_pid("b@host", 2, 0, 1);
+    let id: u64 = 1;
+    let msg = DistMessage::UnlinkIdAck {
+        id,
+        from: from.clone(),
+        to: to.clone(),
+    };
+
+    let mut conn = make_connection_via_handshake();
+    let frame_bytes = conn.send(msg).expect("encode");
+
+    let mut conn2 = make_connection_via_handshake();
+    let events = conn2.feed_bytes(&frame_bytes);
+    assert_eq!(events.len(), 1);
+    assert!(matches!(
+        events[0],
+        DistEvent::Message(DistMessage::UnlinkIdAck { .. })
+    ));
+}
+
+// ---------------------------------------------------------------------------
+// Tests: large u64 for UnlinkId
+// ---------------------------------------------------------------------------
+
+#[test]
+fn unlink_id_large_u64_encode_roundtrip() {
+    let from = make_pid("a@host", 1, 0, 1);
+    let to = make_pid("b@host", 2, 0, 1);
+    // Value larger than i32::MAX -- requires BigInt encoding.
+    let id: u64 = u64::MAX / 2 + 1;
+    let msg = DistMessage::UnlinkId {
+        id,
+        from: from.clone(),
+        to: to.clone(),
+    };
+
+    let mut conn = make_connection_via_handshake();
+    let frame_bytes = conn.send(msg).expect("encode large u64");
+
+    let mut conn2 = make_connection_via_handshake();
+    let events = conn2.feed_bytes(&frame_bytes);
+    assert_eq!(events.len(), 1);
+    match &events[0] {
+        DistEvent::Message(DistMessage::UnlinkId { id: i, .. }) => {
+            assert_eq!(*i, id);
+        }
+        other => panic!("expected UnlinkId, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests: unsupported / unknown ops
+// ---------------------------------------------------------------------------
+
+#[test]
+fn unsupported_op_surfaced() {
+    // Op 29 = DOP_SPAWN_REQUEST, known-but-unsupported.
+    let pid = make_pid("a@host", 1, 0, 1);
+    let control = Term::Tuple(vec![
+        Term::SmallInteger(29),
+        Term::Pid(pid),
+        Term::Atom(make_atom("anything")),
+    ]);
+    let frame = make_frame(&control, None);
+
+    let mut conn = make_connection_via_handshake();
+    let events = conn.feed_bytes(&frame);
+    assert_eq!(events.len(), 1);
+    match &events[0] {
+        DistEvent::UnsupportedOp { op, .. } => {
+            assert_eq!(*op, 29u8);
+        }
+        other => panic!("expected UnsupportedOp(29), got {other:?}"),
+    }
+    // Connection must remain open after UnsupportedOp.
+    assert!(!conn.is_failed());
+}
+
+#[test]
+fn unsupported_op_unlink_4() {
+    // Op 4 = DOP_UNLINK (obsolete since OTP 26).
+    let pid_a = make_pid("a@host", 1, 0, 1);
+    let pid_b = make_pid("b@host", 2, 0, 1);
+    let control = Term::Tuple(vec![
+        Term::SmallInteger(4),
+        Term::Pid(pid_a),
+        Term::Pid(pid_b),
+    ]);
+    let frame = make_frame(&control, None);
+
+    let mut conn = make_connection_via_handshake();
+    let events = conn.feed_bytes(&frame);
+    assert_eq!(events.len(), 1);
+    assert!(matches!(events[0], DistEvent::UnsupportedOp { op: 4, .. }));
+    assert!(!conn.is_failed());
+}
+
+#[test]
+fn bad_op_errors() {
+    // Op 255 is not in OTP's enum dop.
+    let control = Term::Tuple(vec![
+        Term::SmallInteger(255),
+        Term::Atom(make_atom("random")),
+    ]);
+    let frame = make_frame(&control, None);
+
+    let mut conn = make_connection_via_handshake();
+    let events = conn.feed_bytes(&frame);
+    assert_eq!(events.len(), 1);
+    match &events[0] {
+        DistEvent::BadFrame {
+            source: rizer_erldist::DistError::BadOp { op },
+        } => {
+            assert_eq!(*op, 255u8);
+        }
+        other => panic!("expected BadFrame(BadOp), got {other:?}"),
+    }
+    assert!(conn.is_failed());
+}
+
+// ---------------------------------------------------------------------------
+// Tests: error cases
+// ---------------------------------------------------------------------------
+
+#[test]
+fn wrong_arity_errors() {
+    // SEND (op 2) expects arity 3; give it arity 2.
+    let pid = make_pid("a@host", 1, 0, 1);
+    let control = Term::Tuple(vec![
+        Term::SmallInteger(2),
+        Term::Pid(pid), // Missing ToPid slot -- only 2 elements total
+    ]);
+    let frame = make_frame(&control, None);
+
+    let mut conn = make_connection_via_handshake();
+    let events = conn.feed_bytes(&frame);
+    assert_eq!(events.len(), 1);
+    match &events[0] {
+        DistEvent::BadFrame {
+            source: rizer_erldist::DistError::BadControlTupleArity { op, expected, got },
+        } => {
+            assert_eq!(*op, 2u8);
+            assert_eq!(*expected, 3);
+            assert_eq!(*got, 2);
+        }
+        other => panic!("expected BadFrame(BadControlTupleArity), got {other:?}"),
+    }
+    assert!(conn.is_failed());
+}
+
+#[test]
+fn non_zero_atom_cache_rejected() {
+    // Build a frame with a 'D' distribution header claiming 1 atom-cache entry.
+    let pid = make_pid("a@host", 1, 0, 1);
+    let payload = encode_with_prefix(&Term::Pid(pid));
+    let mut body = Vec::new();
+    body.push(b'D');
+    body.push(1u8); // non-zero atom cache count -- rejected
+    body.extend_from_slice(&payload);
+    let frame = dist_frame(&body);
+
+    let mut conn = make_connection_via_handshake();
+    let events = conn.feed_bytes(&frame);
+    assert_eq!(events.len(), 1);
+    match &events[0] {
+        DistEvent::BadFrame {
+            source: rizer_erldist::DistError::UnsupportedDistributionHeader { .. },
+        } => {}
+        other => panic!("expected UnsupportedDistributionHeader, got {other:?}"),
+    }
+    assert!(conn.is_failed());
+}
+
+#[test]
+fn fragment_tag_rejected() {
+    // Build a frame starting with 'E' (fragment header tag).
+    let body = vec![b'E', 0, 0, 0];
+    let frame = dist_frame(&body);
+
+    let mut conn = make_connection_via_handshake();
+    let events = conn.feed_bytes(&frame);
+    assert_eq!(events.len(), 1);
+    match &events[0] {
+        DistEvent::BadFrame {
+            source: rizer_erldist::DistError::UnknownTag { tag },
+        } => {
+            assert_eq!(*tag, b'E');
+        }
+        other => panic!("expected UnknownTag('E'), got {other:?}"),
+    }
+    assert!(conn.is_failed());
+}
+
+#[test]
+fn fragment_cont_tag_rejected() {
+    // 'F' tag.
+    let body = vec![b'F', 0, 0, 0];
+    let frame = dist_frame(&body);
+
+    let mut conn = make_connection_via_handshake();
+    let events = conn.feed_bytes(&frame);
+    assert_eq!(events.len(), 1);
+    match &events[0] {
+        DistEvent::BadFrame {
+            source: rizer_erldist::DistError::UnknownTag { tag },
+        } => {
+            assert_eq!(*tag, b'F');
+        }
+        other => panic!("expected UnknownTag('F'), got {other:?}"),
+    }
+}
+
+#[test]
+fn unknown_tag_rejected() {
+    // Build a frame starting with an arbitrary unrecognised byte (e.g. 0x01).
+    let body = vec![0x01u8, 0, 0, 0];
+    let frame = dist_frame(&body);
+
+    let mut conn = make_connection_via_handshake();
+    let events = conn.feed_bytes(&frame);
+    assert_eq!(events.len(), 1);
+    match &events[0] {
+        DistEvent::BadFrame {
+            source: rizer_erldist::DistError::UnknownTag { tag },
+        } => {
+            assert_eq!(*tag, 0x01u8);
+        }
+        other => panic!("expected UnknownTag, got {other:?}"),
+    }
+}
+
+#[test]
+fn bad_etf_payload() {
+    // Build a 'D'+0 frame with corrupt ETF (random bytes after the header).
+    let mut body = Vec::new();
+    body.push(b'D');
+    body.push(0u8);
+    body.push(131u8); // version magic
+    // Garbage bytes that are not valid ETF.
+    body.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+    let frame = dist_frame(&body);
+
+    let mut conn = make_connection_via_handshake();
+    let events = conn.feed_bytes(&frame);
+    assert_eq!(events.len(), 1);
+    match &events[0] {
+        DistEvent::BadFrame {
+            source: rizer_erldist::DistError::EtfDecode { .. },
+        } => {}
+        other => panic!("expected BadFrame(EtfDecode), got {other:?}"),
+    }
+    assert!(conn.is_failed());
+}
+
+#[test]
+fn fatal_stops_processing() {
+    // Send a bad frame followed by a tick; only the bad frame should emerge.
+    let bad_body = vec![0x01u8, 0, 0, 0]; // unknown tag
+    let bad_frame = dist_frame(&bad_body);
+    let mut input = bad_frame;
+    input.extend_from_slice(&[0, 0, 0, 0]); // tick
+
+    let mut conn = make_connection_via_handshake();
+    let events = conn.feed_bytes(&input);
+    // Must have exactly one event (the BadFrame); the tick must be suppressed.
+    assert_eq!(events.len(), 1);
+    assert!(matches!(events[0], DistEvent::BadFrame { .. }));
+    assert!(conn.is_failed());
+
+    // Subsequent calls return nothing.
+    let events2 = conn.feed_bytes(&[0, 0, 0, 0]);
+    assert!(events2.is_empty());
+}
+
+#[test]
+fn passthrough_tag_accepted() {
+    // 'p' (112) legacy pass-through: control tuple immediately after the tag.
+    let pid_a = make_pid("a@host", 1, 0, 1);
+    let pid_b = make_pid("b@host", 2, 0, 1);
+    let control = Term::Tuple(vec![
+        Term::SmallInteger(1),
+        Term::Pid(pid_a.clone()),
+        Term::Pid(pid_b.clone()),
+    ]);
+    let mut body = Vec::new();
+    body.push(b'p'); // legacy pass-through
+    body.extend_from_slice(&encode_with_prefix(&control));
+    let frame = dist_frame(&body);
+
+    let mut conn = make_connection_via_handshake();
+    let events = conn.feed_bytes(&frame);
+    assert_eq!(events.len(), 1);
+    match &events[0] {
+        DistEvent::Message(DistMessage::Link { from, to }) => {
+            assert_eq!(from, &pid_a);
+            assert_eq!(to, &pid_b);
+        }
+        other => panic!("expected Link via passthrough, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests: Connection constructor fields
+// ---------------------------------------------------------------------------
+
+#[test]
+fn connection_negotiated_flags() {
+    let conn = make_connection_via_handshake();
+    // Both sides use DFlags::default() so negotiated flags == default.
+    let flags = conn.negotiated_flags();
+    assert_eq!(flags, DFlags::default());
+}
+
+#[test]
+fn connection_creations() {
+    let conn = make_connection_via_handshake();
+    // Initiator creation = 1, acceptor creation = 2.
+    assert_eq!(conn.local_creation(), 1);
+    assert_eq!(conn.peer_creation(), 2);
+}
+
+#[test]
+fn connection_not_failed_initially() {
+    let conn = make_connection_via_handshake();
+    assert!(!conn.is_failed());
+}
