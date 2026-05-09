@@ -8,15 +8,15 @@
 //! # Entry points
 //!
 //! - [`from_term`]: parse a `Term` into an `Appup`.
+//! - [`from_source_bytes`]: parse `.appup` source bytes directly.
 //! - [`print_appup`]: pretty-print an `Appup` as source-level Erlang.
 //! - [`print_instruction`]: pretty-print a single `Instruction`.
 //!
 //! # Design notes
 //!
-//! `from_term` is the only entry point at v0.1. End-to-end source-bytes
-//! parsing (`from_source_bytes`) arrives in a follow-on release when
-//! `rizer-erl-term` (the shared Erlang term-source parser) lands. See
-//! the scope doc for the engineering reason.
+//! Two input paths: callers with a parsed `Term` use [`from_term`];
+//! callers with raw `.appup` source bytes use [`from_source_bytes`],
+//! which composes `rizer-erl-term`'s source parser with `from_term`.
 //!
 //! Source order is preserved in `upgrades` and `downgrades`. OTP's
 //! `appup_search_for_version/2` is a linear walk; reordering would change
@@ -56,4 +56,17 @@ pub use types::{
 /// Errors carry no source positions -- `.appup` terms have none.
 pub fn from_term(term: &rizer_etf::Term) -> Result<Appup, AppupError> {
     parse::from_term(term)
+}
+
+/// Parse `.appup` source bytes directly into a typed [`Appup`].
+///
+/// Composes [`rizer_erl_term::parse_term`] with [`from_term`]. Source-
+/// position errors from the term parser surface as
+/// [`AppupError::SourceParse`]; structural errors from the appup-shape
+/// validation surface as the existing variants without source positions.
+pub fn from_source_bytes(bytes: &[u8]) -> Result<Appup, AppupError> {
+    let term = rizer_erl_term::parse_term(bytes).map_err(|e| AppupError::SourceParse {
+        detail: e.to_string(),
+    })?;
+    from_term(&term)
 }

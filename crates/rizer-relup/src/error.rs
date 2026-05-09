@@ -99,6 +99,15 @@ pub enum RelupError {
         /// Description of what was actually found.
         found: &'static str,
     },
+
+    /// `from_source_bytes` failed at the rizer-erl-term layer (lex / parse
+    /// of the source-text input). The detail string carries the source
+    /// position and rizer-erl-term's diagnostic.
+    #[error("source-text parse error: {detail}")]
+    SourceParse {
+        /// Human-readable message including line/column from rizer-erl-term.
+        detail: String,
+    },
 }
 
 /// Specific reason the top-level 3-tuple was rejected.

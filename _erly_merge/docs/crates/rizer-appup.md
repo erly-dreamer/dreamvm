@@ -60,21 +60,16 @@ Erlang, and a typed `AppupError` for malformed input.
 
 ```text
 pub fn from_term(term: &rizer_etf::Term) -> Result<Appup, AppupError>;
+pub fn from_source_bytes(bytes: &[u8]) -> Result<Appup, AppupError>;
 ```
 
-`from_term` is the **only** entry point at v0.1. The `.appup`
-file is Erlang source text consumed by `file:consult/1`; rizer
-does not yet ship a generic Erlang-term-source-text parser, so
-the source-bytes-to-term step lives outside this crate at v0.1.
-Consumers wanting end-to-end parsing today either (a) shell out
-to OTP's `file:consult` and re-encode as ETF, or (b) capture the
-.appup term once at build time and keep the ETF blob as a build
-artifact.
-
-A `from_source_bytes(&[u8]) -> Result<Appup, AppupError>` entry
-lands in a follow-on release once the foundation
-`rizer-erl-term` crate (the shared term-source parser, future
-layer 2) ships. See Open question 1.
+Two input paths. `from_term` accepts a parsed
+[`rizer_etf::Term`] (typically from a downstream `file:consult`
+that captured the `.appup` term as ETF). `from_source_bytes`
+accepts raw `.appup` source bytes and composes
+`rizer_erl_term::parse_term` with `from_term`; source-position
+errors from the term parser surface as `AppupError::SourceParse`
+with line/column carried in the detail string.
 
 ### Output shape
 
@@ -316,15 +311,6 @@ consumers pattern-match programmatically.
 
 ### Deferred (with engineering reason)
 
-- **End-to-end source-bytes parsing.** Tool-builder test: a
-  consumer hands rizer-appup the bytes of an `.appup` file and
-  expects a typed `Appup`. Engineering reason: requires an
-  Erlang term-source-text parser (Erlang-without-functions,
-  the subset `file:consult/1` accepts). The right place is a
-  shared layer-2 crate `rizer-erl-term` that also serves
-  `rizer-relup`, `rizer-release` (.rel files), and the
-  anticipated `rizer-app-resource` (.app files). Lands once
-  `rizer-erl-term` ships. v0.1 surfaces `from_term` only.
 - **Pretty-printer comment preservation.** Tool-builder test:
   a developer's `%% upgrade from 1.2.3` comment survives a
   round-trip. Engineering reason: comments live in source

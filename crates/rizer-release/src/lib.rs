@@ -18,6 +18,8 @@
 //! - [`from_rel_term`]: standalone `.rel` term-shape parser. Accepts a
 //!   [`rizer_etf::Term`] and returns a typed [`RelSpec`], independently of
 //!   any tarball. Useful for tools that validate `.rel` files on their own.
+//! - [`from_rel_source_bytes`]: parse `.rel` source bytes directly,
+//!   composing `rizer-erl-term`'s source parser with `from_rel_term`.
 //!
 //! # Lifetime design
 //!
@@ -68,6 +70,18 @@ pub use error::ReleaseError;
 pub use rel::from_rel_term;
 pub use types::{ApplicationDir, RelApplication, RelSpec, Release};
 pub use walk::{decompress_if_gzip, from_tarball_bytes};
+
+/// Parse `.rel` source bytes directly into a typed [`RelSpec`].
+///
+/// Composes [`rizer_erl_term::parse_term`] with [`from_rel_term`].
+/// Source-position errors from the term parser surface as
+/// [`ReleaseError::SourceParse`].
+pub fn from_rel_source_bytes(bytes: &[u8]) -> Result<RelSpec, ReleaseError> {
+    let term = rizer_erl_term::parse_term(bytes).map_err(|e| ReleaseError::SourceParse {
+        detail: e.to_string(),
+    })?;
+    from_rel_term(&term)
+}
 
 // Re-exports from sister crates for consumers walking BEAMs or dealing with
 // start types without needing to add those crates as direct dependencies.

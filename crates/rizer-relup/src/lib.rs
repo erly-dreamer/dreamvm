@@ -21,6 +21,7 @@
 //! # Entry points
 //!
 //! - [`from_term`]: parse a `Term` into a `Relup`.
+//! - [`from_source_bytes`]: parse `.relup` source bytes directly.
 //! - [`print_relup`]: pretty-print a `Relup` as source-level Erlang.
 //! - [`print_low_level_instruction`]: pretty-print a single `LowLevelInstruction`.
 //!
@@ -31,9 +32,9 @@
 //!
 //! # Design notes
 //!
-//! `from_term` is the only entry point at v0.1. End-to-end source-bytes
-//! parsing (`from_source_bytes`) arrives in a follow-on release when
-//! `rizer-erl-term` (the shared Erlang term-source parser) lands.
+//! Two input paths: callers with a parsed `Term` use [`from_term`];
+//! callers with raw `.relup` source bytes use [`from_source_bytes`],
+//! which composes `rizer-erl-term`'s source parser with `from_term`.
 //!
 //! Source order is preserved in `upgrades` and `downgrades`. The
 //! `release_handler` selects scripts positionally; reordering changes
@@ -74,4 +75,16 @@ pub use rizer_appup::{
 /// Errors carry no source positions -- `.relup` terms have none.
 pub fn from_term(term: &rizer_etf::Term) -> Result<Relup, RelupError> {
     parse::from_term(term)
+}
+
+/// Parse `.relup` source bytes directly into a typed [`Relup`].
+///
+/// Composes [`rizer_erl_term::parse_term`] with [`from_term`]. Source-
+/// position errors from the term parser surface as
+/// [`RelupError::SourceParse`].
+pub fn from_source_bytes(bytes: &[u8]) -> Result<Relup, RelupError> {
+    let term = rizer_erl_term::parse_term(bytes).map_err(|e| RelupError::SourceParse {
+        detail: e.to_string(),
+    })?;
+    from_term(&term)
 }

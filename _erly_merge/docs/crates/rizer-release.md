@@ -82,6 +82,7 @@ term-shape failures.
 ```text
 pub fn from_tarball_bytes(bytes: &[u8]) -> Result<Release<'_>, ReleaseError>;
 pub fn from_rel_term(term: &rizer_etf::Term) -> Result<RelSpec, ReleaseError>;
+pub fn from_rel_source_bytes(bytes: &[u8]) -> Result<RelSpec, ReleaseError>;
 ```
 
 `from_tarball_bytes` is the primary entry. It decompresses the
@@ -92,13 +93,15 @@ and indexes entries by their canonical role. The returned
 internally by the value); the borrow lifetime is tied to the
 input slice.
 
-`from_rel_term` is the term-only entry, mirroring the pattern
-in `rizer-appup` and `rizer-relup`. It accepts a parsed
+`from_rel_term` is the term-only entry. It accepts a parsed
 `rizer_etf::Term` (typically from a downstream `file:consult`
 of a `.rel` file the consumer extracted on its own) and
 produces a typed `RelSpec` independently of any tarball.
-Useful for tools that want to validate `.rel` files outside a
-release context.
+
+`from_rel_source_bytes` accepts raw `.rel` source bytes and
+composes `rizer_erl_term::parse_term` with `from_rel_term`.
+Source-position errors from the term parser surface as
+`ReleaseError::SourceParse`.
 
 `.script`, `.boot`, `relup`, `sys.config`, and `vm.args`
 parsing is **not in v0.1** -- those entries surface as raw
@@ -263,16 +266,6 @@ but semantically invalid per OTP.
 
 ### Deferred (with engineering reason)
 
-- **End-to-end source-bytes parsing for the `.rel` file.**
-  Tool-builder test: a consumer hands rizer-release a stand-
-  alone `.rel` file's source bytes (not a tarball) and expects
-  a typed `RelSpec`. Engineering reason: same as `rizer-appup`
-  and `rizer-relup` -- requires the shared `rizer-erl-term`
-  foundation crate to parse the `file:consult/1`-acceptable
-  subset of Erlang source. v0.1 surfaces `from_rel_term`
-  (Term in -> RelSpec out) only; a `from_rel_source_bytes`
-  entry lands as part of the same follow-on sweep that adds
-  `from_source_bytes` to the appup and relup crates.
 - **Typed `.script` and `.boot` parsing.** Tool-builder test:
   a consumer wants to inspect what the boot sequence does
   (which kernel processes, which `apply` calls, etc.).

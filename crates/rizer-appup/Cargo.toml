@@ -13,6 +13,7 @@ description = "View over Erlang .appup release-upgrade term shapes."
 [dependencies]
 rizer-symbols = { path = "../rizer-symbols" }
 rizer-etf = { path = "../rizer-etf" }
+rizer-erl-term = { path = "../rizer-erl-term" }
 thiserror = { workspace = true }
 
 [dev-dependencies]

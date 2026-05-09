@@ -1092,6 +1092,7 @@ name = "rizer-appup"
 version = "0.0.0"
 dependencies = [
  "proptest",
+ "rizer-erl-term",
  "rizer-etf",
  "rizer-symbols",
  "serde",
@@ -1240,6 +1241,7 @@ dependencies = [
  "proptest",
  "rizer-appup",
  "rizer-beam-format",
+ "rizer-erl-term",
  "rizer-etf",
  "rizer-symbols",
  "serde",
@@ -1254,6 +1256,7 @@ version = "0.0.0"
 dependencies = [
  "proptest",
  "rizer-appup",
+ "rizer-erl-term",
  "rizer-etf",
  "rizer-symbols",
  "serde",

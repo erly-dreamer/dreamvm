@@ -16,6 +16,7 @@ description = "View over Erlang .relup release-upgrade script term shapes."
 rizer-symbols = { path = "../rizer-symbols" }
 rizer-etf = { path = "../rizer-etf" }
 rizer-appup = { path = "../rizer-appup" }
+rizer-erl-term = { path = "../rizer-erl-term" }
 thiserror = { workspace = true }
 
 [dev-dependencies]

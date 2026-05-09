@@ -119,4 +119,13 @@ pub enum ReleaseError {
         /// The offending path as found in the tar header.
         path: String,
     },
+
+    /// `from_rel_source_bytes` failed at the rizer-erl-term layer (lex / parse
+    /// of the source-text input). The detail string carries the source position
+    /// and rizer-erl-term's diagnostic.
+    #[error("source-text parse error: {detail}")]
+    SourceParse {
+        /// Human-readable message including line/column from rizer-erl-term.
+        detail: String,
+    },
 }

@@ -19,6 +19,7 @@ rizer-symbols = { path = "../rizer-symbols" }
 rizer-etf = { path = "../rizer-etf" }
 rizer-beam-format = { path = "../rizer-beam-format" }
 rizer-appup = { path = "../rizer-appup" }
+rizer-erl-term = { path = "../rizer-erl-term" }
 # Default features: miniz_oxide pure-Rust backend, no system libz.
 flate2 = { workspace = true }
 tar = { workspace = true }

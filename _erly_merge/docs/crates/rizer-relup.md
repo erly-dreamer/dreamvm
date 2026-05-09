@@ -60,15 +60,13 @@ from `rizer-appup` (no parallel definitions).
 
 ```text
 pub fn from_term(term: &rizer_etf::Term) -> Result<Relup, RelupError>;
+pub fn from_source_bytes(bytes: &[u8]) -> Result<Relup, RelupError>;
 ```
 
-`from_term` is the **only** entry point at v0.1, mirroring
-`rizer-appup`. The same rationale applies: rizer has no
-generic Erlang term-source-text parser yet, so source-bytes-to-
-term conversion lives outside this crate. End-to-end source
-parsing lands alongside the future `rizer-erl-term`
-foundation crate (plan.md Open Question, shared with
-`rizer-appup` and `rizer-release`).
+Two input paths, mirroring `rizer-appup`. `from_term` accepts
+a parsed [`rizer_etf::Term`]; `from_source_bytes` composes
+`rizer_erl_term::parse_term` with `from_term`. Source-position
+errors from the term parser surface as `RelupError::SourceParse`.
 
 ### Output shape
 
@@ -229,10 +227,6 @@ Errors carry no `Anno` -- relup terms have no source positions.
 
 ### Deferred (with engineering reason)
 
-- **End-to-end source-bytes parsing.** Same engineering
-  blocker as `rizer-appup`: requires `rizer-erl-term`. Lands
-  as a follow-on sweep alongside `rizer-appup` and
-  `rizer-release`.
 - **Comment-preserving CST.** Same as `rizer-appup`. Belongs
   in a future `rizer-erl-term`-based parser; not v0.1.
 - **`systools:make_relup`-generated real-fixture corpus.**

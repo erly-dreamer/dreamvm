@@ -21,37 +21,26 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-`from_source_bytes` sweep across rizer-appup, rizer-relup,
-rizer-release. Each gains a `from_source_bytes(&[u8]) ->
-Result<Self, ...>` entry composing `rizer_erl_term::parse_term`
-with the existing `from_term`. Each consumer's scope doc
-updates the deferred source-bytes bullet to "shipped" and the
-print-then-parse proptest leg lights up where applicable.
-Definition of done: each of the three consumer crates exposes
-`from_source_bytes`, has a unit test exercising it on a real
-fixture's source text, and has its scope-doc deferred bullet
-removed (the deferral is no longer accurate).
+**(Pause point.)** rizer-erl-term v0.1 + from_source_bytes
+sweep both shipped. Each of rizer-appup, rizer-relup,
+rizer-release now exposes a `from_source_bytes` (or
+`from_rel_source_bytes`) entry composing
+`rizer_erl_term::parse_term` with the existing typed-Term
+parser. Each crate's scope doc and error type carry the new
+shape; deferred source-bytes bullets removed.
 
-`rizer-erl-term` v0.1 closed: 138 tests, fresh-eyes review
-verdict "ship after small fixes" addressed in the same commit
-(OTP-defined `\e` / `\s` / `\d` escapes producing 27 / 32 / 127
-per `erl_scan.erl::escape_char/1`; `fun M:F/A` parsing removed
-since `Term::Export` is spec-prohibited; tests added for
-BadAtomEscape / BadStringEscape / BadCharEscape /
-BadFloat variants; spec doc tightened to reference the actual
-`rizer_etf::Term` variant names and `AtomTooLong` listed as a
-documented error variant).
+Phase 7 (HCR safety primitives consumer: rizer-code-server-
+model + rizer-hcr-safety) is the next phase. **Paused; do not
+start without explicit go-ahead.**
 
 ## Up next
 
 - **Atom-quoting predicate consolidation.** Four crates
   (rizer-erl-ast, rizer-spec, rizer-appup, rizer-erl-term)
-  now ship an atom-quoting helper. Extracting to
-  rizer-symbols is the natural next step. ADR 0004 territory
-  (identity-types-live-once applies to identity-related
-  predicates as well).
+  ship their own atom-quoting helper. Extracting to
+  rizer-symbols is the natural next step. ADR 0004 territory.
 - **Phase 7 kickoff** -- `rizer-code-server-model` scope doc
-  (paused; do not start without explicit go-ahead).
+  (paused).
 
 ## Eventually
 
