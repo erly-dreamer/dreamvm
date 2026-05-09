@@ -34,7 +34,7 @@ was: the validation plateau spans phases 3+4+5, with `rizer-cluster`
 in phase 5 the first non-trivial exerciser. Per the phase-3
 sequencing prose in `docs/design/02-roadmap.md`, oracle plus
 captured fixtures are the v0.1 bar; ergonomic gaps surfaced by
-phase 5 prompt a v0.2.
+phase 5 prompt a follow-on release.
 
 ## Scope
 
@@ -721,16 +721,17 @@ trigger for revisiting. Resolved questions are removed
 rather than kept for history.
 
 1. **Initiator-side `peer_creation`** (resolved as redundant;
-   removal scheduled for v0.2). The wire bytes the initiator
+   removal scheduled for a follow-on release). The wire bytes
+   the initiator
    sends in `send_name` do not include the peer's creation;
    we accepted it on `Handshake::initiate` only because some
    pre-OTP-26 dist-driver shapes used it for bookkeeping. The
    `rizer-erldist-blocking` adapter now passes `0` literally
    (`PORT2_RESP` has no creation field; there is nowhere for
    the adapter to source a real value), confirming the
-   argument carries no information. Removal is a v0.2 surface
-   change because the parameter is `pub` and dropping it is a
-   breaking change.
+   argument carries no information. Removal is a follow-on
+   surface change because the parameter is `pub` and dropping
+   it is a breaking change.
 2. **Streaming `into_connection` shape** (deferred; adapter
    friction). The handoff from `Handshake` to `Connection`
    is `into_connection(self)`, which discards any

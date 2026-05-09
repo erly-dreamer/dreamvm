@@ -259,14 +259,14 @@ even if the absform decoded cleanly. We surface it because
   fixture from a real Elixir module would exercise the
   consumer's path. Engineering reason: Elixir compiler
   toolchain is `mise`-pinned but adds setup cost to the
-  fixture-regeneration step. Lands in v0.2 alongside the
-  next batch of cross-toolchain real fixtures.
+  fixture-regeneration step. Lands alongside the next batch
+  of cross-toolchain real fixtures.
 - **Pretty-printer output stability across OTP versions.**
   `erl_pp`'s output has historically shifted (whitespace,
   parenthesisation rules, atom quoting). v0.1 mirrors OTP 28's
   shape; older OTP versions may produce slightly different
   text from the same `Spec`. Stability across the supported
-  OTP range is a v0.2 concern.
+  OTP range is a follow-on concern.
 
 ## Definition of done for v0.1
 

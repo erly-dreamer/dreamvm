@@ -276,8 +276,8 @@ in practice.
   v0.1 declares the SPAWN family out of scope; this crate
   matches by routing exclusively via the rex `gen_server`
   pattern, which OTP still supports as a fallback path
-  (`rpc.erl:173`). When `DFLAG_SPAWN` lands in
-  `rizer-erldist` v0.2, this crate gains an erpc shape
+  (`rpc.erl:173`). When `DFLAG_SPAWN` lands in a follow-on
+  `rizer-erldist` release, this crate gains an erpc shape
   additively; v0.1's wire posture is interoperable with all
   supported OTP versions.
 - **Send-all-then-poll batching.** A consumer firing many
@@ -413,8 +413,8 @@ in practice.
   grows with outstanding calls; consumers hold the
   high-water-mark.
 - **Benchmarks.** Deferred for v0.1 per the same posture as
-  `rizer-erldist`. Lands in v0.2 alongside `rizer-explorer`
-  in phase 5, when a real workload defines the cost model.
+  `rizer-erldist`. Lands alongside the first explorer-driven
+  workload that defines the cost model.
   A Criterion target at
   `crates/rizer-rpc/benches/rpc_throughput.rs` would compare
   encode-of-call against decode-of-reply for a thousand-call

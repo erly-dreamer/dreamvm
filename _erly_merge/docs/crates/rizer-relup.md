@@ -66,7 +66,7 @@ pub fn from_term(term: &rizer_etf::Term) -> Result<Relup, RelupError>;
 `rizer-appup`. The same rationale applies: rizer has no
 generic Erlang term-source-text parser yet, so source-bytes-to-
 term conversion lives outside this crate. End-to-end source
-parsing lands in v0.2 alongside the future `rizer-erl-term`
+parsing lands alongside the future `rizer-erl-term`
 foundation crate (plan.md Open Question, shared with
 `rizer-appup` and `rizer-release`).
 
@@ -231,7 +231,7 @@ Errors carry no `Anno` -- relup terms have no source positions.
 
 - **End-to-end source-bytes parsing.** Same engineering
   blocker as `rizer-appup`: requires `rizer-erl-term`. Lands
-  in v0.2 as a sweep alongside `rizer-appup` and
+  as a follow-on sweep alongside `rizer-appup` and
   `rizer-release`.
 - **Comment-preserving CST.** Same as `rizer-appup`. Belongs
   in a future `rizer-erl-term`-based parser; not v0.1.
@@ -244,9 +244,9 @@ Errors carry no `Anno` -- relup terms have no source positions.
   through an escript probe -- a multi-step build pipeline
   that is non-trivial to commit reproducibly. v0.1 ships
   hand-crafted `.relup` fixtures covering every low-level
-  instruction variant; v0.2 lands a systools-generated
-  fixture once the test-release plumbing settles, possibly
-  shared with `rizer-release`.
+  instruction variant; a systools-generated fixture lands
+  once the test-release plumbing settles, possibly shared
+  with `rizer-release`.
 - **Multi-OTP-version fixtures.** Same constraint as
   `rizer-appup` and `rizer-beam-diff`: workspace pins single
   OTP toolchain. v0.1 ships single-toolchain fixtures.
@@ -266,15 +266,15 @@ Errors carry no `Anno` -- relup terms have no source positions.
   Ok(original)` for every `LowLevelInstruction` variant.
   Print correctness is exercised by per-variant unit tests
   asserting the printed form is structurally what we expect.
-  Full print-then-parse loop deferred to v0.2 alongside
-  `rizer-erl-term`.
+  Full print-then-parse loop deferred until `rizer-erl-term`
+  lands.
 - Real-fixture corpus: at minimum two hand-crafted `.relup`
   files committed under `crates/rizer-relup/tests/fixtures/`:
   - one minimal relup (a single `restart_new_emulator` script,
     matching the OTP-style "core-app upgrade" pattern),
   - one comprehensive relup exercising every low-level
     instruction variant including bare-atom forms.
-  A third fixture (systools-generated) lands in v0.2 -- see
+  A third fixture (systools-generated) lands later -- see
   Out of scope / Deferred. Fixtures regenerate via
   `cargo xtask gen-relup-fixtures` (probe escript runs
   `file:consult/1` on each input and emits the resulting term
@@ -350,8 +350,9 @@ no panics on user input.
 3. **Bundled relup files inside release tarballs.** A `.relup`
    inside a release tarball lives at
    `releases/Vsn/relup`. `rizer-release` (next crate) walks
-   the tarball; integration between the two is a v0.2 concern
-   if `rizer-release` surfaces relup contents directly. Until
+   the tarball; integration between the two is a follow-on
+   concern if `rizer-release` surfaces relup contents
+   directly. Until
    then, consumers feed our `from_term` from whatever source
    they have.
 4. **Fixture regeneration for systools-generated relups.**

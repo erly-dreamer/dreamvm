@@ -536,7 +536,7 @@ without them:
     tuple, list, type union, ...). Atoms reuse `Arc<str>` from
     `rizer-symbols`. No interning beyond what the ETF crate
     already paid for.
-- Benchmarks: deferred to v0.2 -- see Open questions. Same
+- Benchmarks: deferred -- see Open questions. Same
   posture as `rizer-beam-format`: v0.1 prioritises correctness
   (every form variant exercised by the curated source list,
   every error variant by hand-built unit tests) and

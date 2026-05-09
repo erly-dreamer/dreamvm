@@ -191,7 +191,7 @@ that carry typed shape:
   builder shape interacts with the borrowed-vs-owned `ParsedBeam`
   design decision (open question 1). Attempting to define the
   builder API before the ownership shape is settled would likely
-  require breaking changes at v0.2.
+  require breaking changes when the ownership shape lands.
 - **Structural decoder for `Docs` (EEP 48).** In-domain for
   this crate -- a docs-coverage checker, docs migrator, or
   language server reading the EEP 48 storage format would
@@ -300,7 +300,7 @@ that carry typed shape:
   - Per-chunk structural decoders (`ExpT`, `ImpT`, `LocT`,
     `Line`): bounded linear in entry count. Hundreds of
     nanoseconds per entry.
-- **Benchmarks deferred** to v0.2 -- see Open questions. The
+- **Benchmarks deferred** -- see Open questions. The
   v0.1 work prioritised correctness (every wire branch
   exercised by tests, every chunk decoder cross-checked against
   `beam_lib`); measurement comes when a consumer surfaces a

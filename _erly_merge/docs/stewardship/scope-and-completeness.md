@@ -100,8 +100,9 @@ entry needs a **specific engineering reason** that makes it
 honest to ship the crate without the feature now while
 acknowledging the gap. The bar:
 
-- "Blocked on `rizer-erldist` v0.2 spawn opcodes." Concrete
-  upstream dep that has not yet landed.
+- "Blocked on `rizer-erldist` adding spawn opcodes (DFLAG_SPAWN
+  follow-on release; not yet shipped)." Concrete upstream dep
+  that has not yet landed.
 - "Needs a benchmark we have not built; the perf-budget
   number would be guessed." Honest measurement gap.
 - "Requires fuzzing infrastructure that is not yet in the

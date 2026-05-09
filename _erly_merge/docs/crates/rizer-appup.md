@@ -72,9 +72,9 @@ to OTP's `file:consult` and re-encode as ETF, or (b) capture the
 artifact.
 
 A `from_source_bytes(&[u8]) -> Result<Appup, AppupError>` entry
-lands in v0.2 when the foundation `rizer-erl-term` crate (the
-shared term-source parser, future layer 2) ships. See Open
-question 1.
+lands in a follow-on release once the foundation
+`rizer-erl-term` crate (the shared term-source parser, future
+layer 2) ships. See Open question 1.
 
 ### Output shape
 
@@ -323,8 +323,8 @@ consumers pattern-match programmatically.
   the subset `file:consult/1` accepts). The right place is a
   shared layer-2 crate `rizer-erl-term` that also serves
   `rizer-relup`, `rizer-release` (.rel files), and the
-  anticipated `rizer-app-resource` (.app files). Lands in v0.2
-  alongside `rizer-erl-term`. v0.1 surfaces `from_term` only.
+  anticipated `rizer-app-resource` (.app files). Lands once
+  `rizer-erl-term` ships. v0.1 surfaces `from_term` only.
 - **Pretty-printer comment preservation.** Tool-builder test:
   a developer's `%% upgrade from 1.2.3` comment survives a
   round-trip. Engineering reason: comments live in source
@@ -345,7 +345,8 @@ consumers pattern-match programmatically.
   the workspace pins a single OTP toolchain in `mise.toml`,
   and multi-version fixture regeneration is the open
   workspace-wide question. v0.1 ships single-toolchain
-  fixtures; v0.2 follows whatever the workspace settles on.
+  fixtures; multi-toolchain coverage follows whatever the
+  workspace settles on.
 
 ## Definition of done for v0.1
 
@@ -361,7 +362,7 @@ consumers pattern-match programmatically.
   The full pretty-printer round-trip
   (`from_term(parse-of-print(instr)) == original`) requires a
   real Erlang-source-text parser to consume our printed output
-  and is deferred to v0.2 when `rizer-erl-term` lands. Until
+  and is deferred until `rizer-erl-term` lands. Until
   then, `print_instruction` is exercised by per-variant unit
   tests asserting the printed form is structurally what we
   expect.
@@ -433,8 +434,8 @@ parsing their own appups.
   shapes; assert `from_term(to_term(instr)) == Ok(original)` --
   parser is inverse to the typed-to-Term builder. The full
   print-then-parse round trip cannot be tested at v0.1 because
-  rizer has no Erlang-source-text parser; that leg lands in
-  v0.2 alongside `rizer-erl-term`. Constraints: no `Term::Map`
+  rizer has no Erlang-source-text parser; that leg lands
+  alongside `rizer-erl-term`. Constraints: no `Term::Map`
   inside `Apply.args` for v0.1 (deterministic key ordering
   through ETF round-trip is `rizer-etf`'s problem; we just
   verify our slice is faithful for the shapes appups commonly
@@ -459,9 +460,9 @@ input.
    subset of Erlang source) earns its place when the third
    in-phase consumer (this crate, `rizer-relup`,
    `rizer-release`) confirms the demand. By the close of phase 6
-   the case is closed; the v0.2 sweep across these three crates
-   adds `from_source_bytes` once `rizer-erl-term` lands. Track
-   in `plan.md` *Open questions*.
+   the case is closed; the follow-on sweep across these three
+   crates adds `from_source_bytes` once `rizer-erl-term` lands.
+   Track in `plan.md` *Open questions*.
 2. **`Version` shape.** v0.1 uses `String`. OTP says
    `string()`, which is an Erlang charlist (typically ASCII
    bytes). If a real-world appup carries a non-ASCII version
@@ -495,7 +496,7 @@ Three load-bearing decisions:
 - **`from_term` only at v0.1.** End-to-end source-bytes
   parsing belongs in a shared foundation (`rizer-erl-term`),
   not duplicated across three view crates. Surfacing the gap
-  now -- with a typed `from_term` that the v0.2 source path
+  now -- with a typed `from_term` that the future source path
   will compose with -- is honest and prevents the duplication
   trap. Three known consumers in this same phase justify the
   crate; we just do not ship it inside this one.

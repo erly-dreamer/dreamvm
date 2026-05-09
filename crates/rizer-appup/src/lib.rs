@@ -14,9 +14,9 @@
 //! # Design notes
 //!
 //! `from_term` is the only entry point at v0.1. End-to-end source-bytes
-//! parsing (`from_source_bytes`) arrives in v0.2 when `rizer-erl-term`
-//! (the shared Erlang term-source parser) lands. See the scope doc for
-//! the engineering reason.
+//! parsing (`from_source_bytes`) arrives in a follow-on release when
+//! `rizer-erl-term` (the shared Erlang term-source parser) lands. See
+//! the scope doc for the engineering reason.
 //!
 //! Source order is preserved in `upgrades` and `downgrades`. OTP's
 //! `appup_search_for_version/2` is a linear walk; reordering would change

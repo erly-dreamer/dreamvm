@@ -265,8 +265,8 @@ practice but typed instead of panicked.
   `LitT` is decoded by `rizer-beam-format` but consumers of the
   literal pool need a stable index across the two sides --
   literals are pool-keyed positionally, and reordering produces
-  spurious diffs. Lands in v0.2 once the literal-stability
-  question is settled (likely a per-literal content hash).
+  spurious diffs. Lands once the literal-stability question
+  is settled (likely a per-literal content hash).
 - **Line-table diff.** Tool-builder test: two compiles of the
   same source produce the same `Line` chunk. Engineering reason:
   `Line` is non-load-bearing for upgrade safety (the runtime
@@ -293,7 +293,7 @@ practice but typed instead of panicked.
   reason: the workspace pins a single OTP toolchain in
   `mise.toml` today; multi-version fixture regeneration would
   require either committing pre-built BEAMs (drift risk) or a
-  multi-toolchain build pipeline. Lands in v0.2 once the
+  multi-toolchain build pipeline. Lands once the
   multi-toolchain question is resolved (likely a
   `mise.toml`-companion file naming the secondary OTP
   release). Until then, the
@@ -317,7 +317,7 @@ practice but typed instead of panicked.
     changed).
   A third pair (same module compiled across two OTP minor
   versions, exercising `compile_info.otp_release_changed`)
-  lands in v0.2 -- see Out of scope / Deferred. Fixtures
+  lands later -- see Out of scope / Deferred. Fixtures
   regenerate via the recipe documented in
   `crates/rizer-beam-diff/tests/fixtures/README.md`. A
   `cargo xtask gen-beam-diff-fixtures` automation lands when
@@ -416,7 +416,7 @@ values). No `unsafe`, no panics on user input.
 5. **Fixture regeneration toolchain.** v0.1 ships hand-curated
    real-fixture pairs with the regen recipe documented in
    `tests/fixtures/README.md`. A `cargo xtask
-   gen-beam-diff-fixtures` automation is deferred to v0.2 --
+   gen-beam-diff-fixtures` automation is deferred --
    the fixture set is small and stable enough that the manual
    recipe holds, and the xtask earns its place when a consumer
    surfaces a need (e.g. a fixture-churn pattern that the

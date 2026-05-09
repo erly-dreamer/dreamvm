@@ -32,8 +32,8 @@
 //! # Design notes
 //!
 //! `from_term` is the only entry point at v0.1. End-to-end source-bytes
-//! parsing (`from_source_bytes`) arrives in v0.2 when `rizer-erl-term`
-//! (the shared Erlang term-source parser) lands.
+//! parsing (`from_source_bytes`) arrives in a follow-on release when
+//! `rizer-erl-term` (the shared Erlang term-source parser) lands.
 //!
 //! Source order is preserved in `upgrades` and `downgrades`. The
 //! `release_handler` selects scripts positionally; reordering changes

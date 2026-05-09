@@ -35,7 +35,7 @@
 //! ```
 //!
 //! An owned wrapper (`OwnedRelease`) that holds the decompressed bytes
-//! internally is deferred to v0.2 if consumers surface ergonomics complaints.
+//! internally is deferred until consumers surface ergonomics complaints.
 //!
 //! # Design notes
 //!

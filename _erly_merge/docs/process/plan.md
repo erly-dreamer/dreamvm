@@ -37,11 +37,11 @@ when work begins.
 
 ## Up next
 
-- **`rizer-erl-term` foundation crate** plus the v0.2 sweep
-  adding `from_source_bytes` entry points to rizer-appup,
-  rizer-relup, and rizer-release. The forcing function is
-  now confirmed by all three consumers having shipped at
-  v0.1. See *Open questions*.
+- **`rizer-erl-term` foundation crate** plus a follow-on
+  sweep adding `from_source_bytes` entry points to rizer-
+  appup, rizer-relup, and rizer-release. The forcing
+  function is now confirmed by all three consumers having
+  shipped at v0.1. See *Open questions*.
 - **ADR 0008 amendment for view-crate oracle inheritance.**
   Threshold from the existing open question is now hit:
   five view-style crates (rizer-beam-diff, rizer-spec-diff,
@@ -111,7 +111,7 @@ runs.
   binaries, lists, tuples, maps, comments stripped) is now
   fully earned -- three confirmed consumers, fourth
   anticipated (`rizer-app-resource` for `.app` files). Land
-  `rizer-erl-term` plus a v0.2 sweep adding
+  `rizer-erl-term` plus a follow-on sweep adding
   `from_source_bytes` to the three crates. Tracked in
   *Up next*.
 - **`LowLevelInstruction` consolidation.** rizer-relup
@@ -124,11 +124,12 @@ runs.
   consumers prefer. Not earned at v0.1.
 - **Deferred-benchmark ADR.** All three protocol crates and
   most format crates v0.1-readied with workload-described
-  performance budgets and Criterion deferred to v0.2.
+  performance budgets and Criterion benchmarks deferred.
   Pattern is consistent across most crates. ADR not yet
   earned -- a future crate that breaks the pattern (must
-  measure at v0.1 because a consumer's latency budget
-  forces it) is the contrast point that earns the ADR.
+  measure at first release because a consumer's latency
+  budget forces it) is the contrast point that earns the
+  ADR.
 
 Crate-specific open questions live in the *Open questions*
 section of each crate's scope doc under `docs/crates/`. Pull

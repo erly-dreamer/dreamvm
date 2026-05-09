@@ -268,15 +268,16 @@ remote rex worker) maps to exit 1 with the reason printed.
   reference encoding, charlist encoding; these are not all
   obvious). Land it once the human-readable surface is shaken
   down so the JSON shape can mirror it. v0.1 ships text only;
-  scripting consumers parse the text or wait for v0.2.
+  scripting consumers parse the text or wait for a follow-on
+  release.
 - **`--watch SECS` periodic refresh.** Tool-builder test: a
   reasonably modern ops CLI offers `watch -n 5 cmd` shape
   inline. Engineering reason: terminal control, SIGINT
   handling, redraw vs append, and timing-vs-RPC-completion
   semantics each have a wrong choice that's subtly painful;
   the right choice probably wants `crossterm` or similar
-  (engineering bounded; lands in v0.2 alongside JSON output if
-  that proves valuable).
+  (engineering bounded; lands alongside JSON output if that
+  proves valuable).
 - **`--filter EXPR` for `process list`.** A natural shape
   would be `--filter 'memory > 1MiB'` over a small DSL.
   Engineering reason: the DSL design decision is non-trivial

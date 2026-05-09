@@ -265,14 +265,14 @@ per the most-pessimistic rule (one `Ambiguous` -> overall
     analogous flip for parameter / return / both axes.)
   - **Subtyping reflexivity.** `is_subtype(t, t)` for every
     constructible `TypeExpr t`.
-- Real-fixture corpus: deferred to v0.2. Diff classification
-  is over `SpecDb` shapes, not over BEAM bytes; hand-constructed
+- Real-fixture corpus: deferred. Diff classification is over
+  `SpecDb` shapes, not over BEAM bytes; hand-constructed
   `SpecDb` values in unit tests + property-test invariants
   cover the same surface that a "realfixture" test would. The
   real-fixture leg lifts when path coupling to rizer-spec's
   test format is worth taking on (likely as part of a
-  workspace-wide test-fixture-sharing crate, anticipated for
-  v0.2 once enough crates participate).
+  workspace-wide test-fixture-sharing crate, anticipated once
+  enough crates participate).
 - `BeamDiffError`-equivalent error type: not needed; this
   crate's entry point is total over `SpecDb` inputs (which are
   themselves `Result`-validated upstream).
@@ -309,7 +309,7 @@ panics on user input.
 - **Property tests.** Reflexivity (`diff_specs(db, db)` is
   empty); inversion (per-axis flip); subtyping reflexivity
   (`is_subtype(t, t)` always holds).
-- **Real-fixture diff tests.** Deferred to v0.2 (see
+- **Real-fixture diff tests.** Deferred (see
   Definition of done). Hand-constructed `SpecDb` values in
   unit tests + property invariants cover the same surface for
   v0.1; the path coupling to rizer-spec's test-fixture format

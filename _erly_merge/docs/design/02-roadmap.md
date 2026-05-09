@@ -195,7 +195,7 @@ phase 5 being the first non-trivial exerciser. v0.1 of
 `rizer-erldist` is therefore a lighter commitment than v0.1 of
 `rizer-etf` was: oracle + captured fixtures are the bar, with
 the understanding that phase 5 may surface ergonomic gaps that
-prompt a v0.2.
+prompt a follow-on release.
 
 ### `rizer-epmd`
 

@@ -277,7 +277,8 @@ but semantically invalid per OTP.
 - **Typed `relup` walking inside the release.** Tool-builder
   test: a release tarball with a `relup` should expose the
   parsed `Relup` directly. Engineering reason: `rizer-relup`
-  ships at this same phase; v0.2 wires the two together
+  ships at this same phase; a follow-on release wires the two
+  together
   (`Release::relup -> Option<Result<Relup, RelupError>>`).
   Skipping at v0.1 keeps the crate boundaries clean and
   avoids shipping a v0.1 with a half-integrated dependency.
@@ -410,7 +411,7 @@ Same-access caveat: a user walking their own release.
 - **No fuzz target at v0.1.** Input space is bounded by
   `tar` and `flate2`'s parsers, both of which already have
   fuzz coverage upstream. A targeted fuzz over our `from_
-  rel_term` term-walking layer is a v0.2 concern if a
+  rel_term` term-walking layer is a follow-on concern if a
   consumer surfaces a need; the term parser is small and
   proptest covers it.
 
@@ -438,14 +439,16 @@ parse our `beams.values()` further), `rizer-appup`
    shape requires consumers to keep the decompressed bytes
    alive for the lifetime of the `Release`. An owned
    variant (`OwnedRelease`, holding the bytes via `Vec<u8>`
-   and using indices instead of slices) lands in v0.2 if
+   and using indices instead of slices) lands later if
    consumers surface ergonomics complaints. v0.1 ships
    borrowed; the same trade-off `rizer-beam-format` made.
 2. **`rizer-relup` integration.** v0.1 exposes raw `relup`
-   bytes. v0.2 likely adds a convenience accessor
+   bytes. A follow-on release likely adds a convenience
+   accessor
    `Release::relup -> Option<Result<Relup, ReleaseError>>`
    that internally calls `rizer-etf::decode_term` then
-   `rizer-relup::from_term`. Decision deferred to v0.2.
+   `rizer-relup::from_term`. Decision deferred until that
+   accessor earns a forcing function.
 3. **Typed `.app` file parsing.** Each `ApplicationDir`
    exposes `app_file_bytes`. Parsing it into a typed
    `AppResource` value belongs in `rizer-app-resource`
@@ -479,7 +482,7 @@ Three load-bearing decisions:
   to slice-and-go. The lifetime cost is moderate (consumers
   must keep the input bytes around) but matches the
   `rizer-beam-format::ParsedBeam` precedent. An owned
-  wrapper lands in v0.2 if needed.
+  wrapper lands later if needed.
 - **Raw bytes for `.script`, `.boot`, `relup`,
   `sys.config`, `vm.args`.** Surfacing these as typed
   values would more than double the crate's surface area
