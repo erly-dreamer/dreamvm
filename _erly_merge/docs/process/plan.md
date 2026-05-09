@@ -130,40 +130,10 @@ runs.
   measure at v0.1 because a consumer's latency budget
   forces it) is the contrast point that earns the ADR.
 
-Crate-specific open questions live in the relevant scope doc:
-- `docs/crates/rizer-etf.md` -- fuzz target, bulk-binary decode
-  benchmark.
-- `docs/crates/rizer-beam-format.md` -- owned wrapper, Docs /
-  Type / Spec structural decoders, gzip-wrapper inversion,
-  performance benchmarks, missing real fixtures.
-- `docs/crates/rizer-cookie.md` -- auto-creation, XDG fallback,
-  flag/env-var sources, length cap, atomic file creation.
-- `docs/crates/rizer-erl-ast.md` -- borrowed AST, exhaustive
-  TypePredefined enum, streaming printer, position-info
-  normalisation, performance benchmarks, fuzz target,
-  cross-toolchain real fixtures, builder API, proptest
-  generators, OTP-side printer round-trip leg in oracle.
-- `docs/crates/rizer-epmd.md` -- persistent-connection handle
-  shape, streaming decode, legacy ALIVE_REQ, EPMD_DUMP_REQ /
-  STOP_REQ, rizer-symbols-typed surface, EPMD address
-  override, proptest generators.
-- `docs/crates/rizer-erldist.md` -- atom cache + fragments,
-  full mandatory-flag enforcement, dynamic-name initiator
-  path, simultaneous-connection tiebreak, MD5 dependency
-  posture, iterator-return shape, cross-version peers oracle.
-- `docs/crates/rizer-rpc.md` -- send-all-then-poll batching,
-  `erpc` integration, oracle reply-match coverage, dropped
-  `{badrpc, _}` and `nodes/0` empty-list scenarios.
-- `docs/crates/rizer-appup.md` -- regex-engine integration,
-  comment-preserving CST, OTP-version-bump real fixtures.
-- `docs/crates/rizer-relup.md` -- LowLevelInstruction
-  consolidation (paired with appup), Descr term shape,
-  systools-generated real-fixture corpus.
-- `docs/crates/rizer-release.md` -- `Release<'a>` lifetime
-  ergonomics (owned wrapper), rizer-relup integration,
-  typed `.app` file parsing, path-canonicalisation policy,
-  Mix release shape variations, typed `.script`/`.boot`
-  parsing.
+Crate-specific open questions live in the *Open questions*
+section of each crate's scope doc under `docs/crates/`. Pull
+the relevant scope doc when working on that crate; the
+questions are not duplicated here.
 
 ## Recent discoveries
 
