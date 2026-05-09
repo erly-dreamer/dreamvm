@@ -1,0 +1,346 @@
+//! Schema and per-table cstruct value types, plus the proplist
+//! decoder that produces them from `schema.DAT` rows.
+
+use rizer_etf::Term;
+use rizer_symbols::Atom;
+
+use crate::error::MnesiaError;
+
+/// Parsed schema. Includes the schema's own row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Schema {
+    /// Every table in declaration order.
+    pub tables: Vec<Cstruct>,
+}
+
+impl Schema {
+    /// Lookup a cstruct by name.
+    pub fn get(&self, name: &Atom) -> Option<&Cstruct> {
+        self.tables.iter().find(|c| &c.name == name)
+    }
+}
+
+/// One table's structural definition. Mirrors mnesia's `#cstruct{}`
+/// record (`mnesia.hrl:85-103`) with load-bearing fields surfaced
+/// as typed values; forward-compat keys preserved in `extras`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cstruct {
+    pub name: Atom,
+    pub table_type: TableType,
+    pub storage: Storage,
+    pub keypos: u32,
+    pub attributes: Vec<Atom>,
+    pub record_name: Atom,
+    pub index: Vec<IndexSpec>,
+    pub version: Term,
+    pub cookie: Term,
+    /// Forward-compat extras: cstruct keys we did not recognise.
+    /// Preserved verbatim.
+    pub extras: Vec<(Atom, Term)>,
+}
+
+/// Mnesia table type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TableType {
+    Set,
+    Bag,
+    OrderedSet,
+}
+
+/// Where a table's data lives.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Storage {
+    RamCopies { nodes: Vec<Atom> },
+    DiscCopies { nodes: Vec<Atom> },
+    DiscOnlyCopies { nodes: Vec<Atom> },
+    External { backend: Atom, nodes: Vec<Atom> },
+}
+
+/// One secondary-index declaration on a cstruct.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexSpec {
+    /// Position (or attribute name in newer OTP).
+    pub attribute: Term,
+    /// Index kind. Surfaced as raw `Term` because OTP encodes
+    /// older indexes as bare positions and newer ones as
+    /// `{Pos, bag | ordered}` pairs.
+    pub kind: Term,
+}
+
+/// Decode a single schema row's CreateList proplist into a
+/// [`Cstruct`]. The `name` argument is the table name from the
+/// row's second tuple slot.
+pub(crate) fn cstruct_from_proplist(
+    name: Atom,
+    proplist: &[(Atom, Term)],
+) -> Result<Cstruct, MnesiaError> {
+    let mut table_type: Option<TableType> = None;
+    let mut ram_copies: Vec<Atom> = Vec::new();
+    let mut disc_copies: Vec<Atom> = Vec::new();
+    let mut disc_only_copies: Vec<Atom> = Vec::new();
+    let mut external_copies: Vec<(Atom, Vec<Atom>)> = Vec::new();
+    // Mnesia's data model fixes keypos to 2 (record name at slot 1,
+    // key at slot 2). We surface it on Cstruct for consumers building
+    // DETS-style readers, but it is not encoded in the proplist.
+    let keypos: u32 = 2;
+    let mut attributes: Vec<Atom> = Vec::new();
+    let mut record_name: Option<Atom> = None;
+    let mut index: Vec<IndexSpec> = Vec::new();
+    let mut version: Term = Term::Atom(Atom::from_latin1(b"undefined").expect("static"));
+    let mut cookie: Term = Term::Atom(Atom::from_latin1(b"undefined").expect("static"));
+    let mut extras: Vec<(Atom, Term)> = Vec::new();
+
+    for (key, val) in proplist {
+        match key.as_str() {
+            "type" => {
+                table_type = Some(decode_table_type(val)?);
+            }
+            "ram_copies" => {
+                ram_copies = decode_atom_list(val, "ram_copies")?;
+            }
+            "disc_copies" => {
+                disc_copies = decode_atom_list(val, "disc_copies")?;
+            }
+            "disc_only_copies" => {
+                disc_only_copies = decode_atom_list(val, "disc_only_copies")?;
+            }
+            "external_copies" => {
+                external_copies = decode_external_copies(val)?;
+            }
+            "attributes" => {
+                attributes = decode_atom_list(val, "attributes")?;
+            }
+            "record_name" => {
+                record_name = Some(decode_atom(val, "record_name")?);
+            }
+            "index" => {
+                index = decode_index_list(val)?;
+            }
+            "version" => {
+                version = val.clone();
+            }
+            "cookie" => {
+                cookie = val.clone();
+            }
+            "name" => {
+                // Mirror of the table-name; we already have it
+                // from the row's second slot. Skip.
+            }
+            _ => {
+                extras.push((key.clone(), val.clone()));
+            }
+        }
+    }
+
+    let table_type = table_type.ok_or(MnesiaError::CstructFieldShape {
+        key: "type",
+        detail: "missing".into(),
+    })?;
+
+    let storage = pick_storage(
+        &name,
+        ram_copies,
+        disc_copies,
+        disc_only_copies,
+        external_copies,
+    )?;
+
+    let record_name = record_name.unwrap_or_else(|| name.clone());
+
+    Ok(Cstruct {
+        name,
+        table_type,
+        storage,
+        keypos,
+        attributes,
+        record_name,
+        index,
+        version,
+        cookie,
+        extras,
+    })
+}
+
+fn decode_table_type(term: &Term) -> Result<TableType, MnesiaError> {
+    let atom = decode_atom(term, "type")?;
+    match atom.as_str() {
+        "set" => Ok(TableType::Set),
+        "bag" => Ok(TableType::Bag),
+        "ordered_set" => Ok(TableType::OrderedSet),
+        other => Err(MnesiaError::CstructFieldShape {
+            key: "type",
+            detail: format!("unknown table type `{other}`"),
+        }),
+    }
+}
+
+fn decode_atom(term: &Term, key: &'static str) -> Result<Atom, MnesiaError> {
+    match term {
+        Term::Atom(a) => Ok(a.clone()),
+        other => Err(MnesiaError::CstructFieldShape {
+            key,
+            detail: format!("expected atom, got {}", term_kind(other)),
+        }),
+    }
+}
+
+fn decode_atom_list(term: &Term, key: &'static str) -> Result<Vec<Atom>, MnesiaError> {
+    let elements = match term {
+        Term::Nil => return Ok(Vec::new()),
+        Term::List { elements, tail } => {
+            if !matches!(tail.as_ref(), Term::Nil) {
+                return Err(MnesiaError::CstructFieldShape {
+                    key,
+                    detail: "improper list".into(),
+                });
+            }
+            elements
+        }
+        other => {
+            return Err(MnesiaError::CstructFieldShape {
+                key,
+                detail: format!("expected list, got {}", term_kind(other)),
+            });
+        }
+    };
+    let mut out = Vec::with_capacity(elements.len());
+    for el in elements {
+        match el {
+            Term::Atom(a) => out.push(a.clone()),
+            other => {
+                return Err(MnesiaError::CstructFieldShape {
+                    key,
+                    detail: format!("list element is not an atom: {}", term_kind(other)),
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn decode_external_copies(term: &Term) -> Result<Vec<(Atom, Vec<Atom>)>, MnesiaError> {
+    // `external_copies` is `[]` or a list of `{Backend, [Node]}` pairs.
+    let elements = match term {
+        Term::Nil => return Ok(Vec::new()),
+        Term::List { elements, tail } => {
+            if !matches!(tail.as_ref(), Term::Nil) {
+                return Err(MnesiaError::CstructFieldShape {
+                    key: "external_copies",
+                    detail: "improper list".into(),
+                });
+            }
+            elements
+        }
+        other => {
+            return Err(MnesiaError::CstructFieldShape {
+                key: "external_copies",
+                detail: format!("expected list, got {}", term_kind(other)),
+            });
+        }
+    };
+    let mut out = Vec::with_capacity(elements.len());
+    for el in elements {
+        match el {
+            Term::Tuple(fields) if fields.len() == 2 => {
+                let backend = decode_atom(&fields[0], "external_copies")?;
+                let nodes = decode_atom_list(&fields[1], "external_copies")?;
+                out.push((backend, nodes));
+            }
+            other => {
+                return Err(MnesiaError::CstructFieldShape {
+                    key: "external_copies",
+                    detail: format!(
+                        "expected `{{Backend, [Node]}}` pair, got {}",
+                        term_kind(other)
+                    ),
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn decode_index_list(term: &Term) -> Result<Vec<IndexSpec>, MnesiaError> {
+    let elements = match term {
+        Term::Nil => return Ok(Vec::new()),
+        Term::List { elements, tail } => {
+            if !matches!(tail.as_ref(), Term::Nil) {
+                return Err(MnesiaError::CstructFieldShape {
+                    key: "index",
+                    detail: "improper list".into(),
+                });
+            }
+            elements
+        }
+        other => {
+            return Err(MnesiaError::CstructFieldShape {
+                key: "index",
+                detail: format!("expected list, got {}", term_kind(other)),
+            });
+        }
+    };
+    let mut out = Vec::with_capacity(elements.len());
+    for el in elements {
+        // OTP's `mnesia_schema:cs2list/1` (mnesia_schema.erl:771-775)
+        // always wraps index entries as `{Attribute, ordered}` 2-tuples
+        // before writing to schema.DAT, so the bare-term branch below
+        // is dead for any schema mnesia produces. We keep it as a
+        // defensive default for hypothetical legacy or third-party
+        // schema producers; consumers receive the raw term and decide.
+        let spec = match el {
+            Term::Tuple(fields) if fields.len() == 2 => IndexSpec {
+                attribute: fields[0].clone(),
+                kind: fields[1].clone(),
+            },
+            other => IndexSpec {
+                attribute: other.clone(),
+                kind: Term::Atom(Atom::from_latin1(b"undefined").expect("static")),
+            },
+        };
+        out.push(spec);
+    }
+    Ok(out)
+}
+
+fn pick_storage(
+    name: &Atom,
+    ram_copies: Vec<Atom>,
+    disc_copies: Vec<Atom>,
+    disc_only_copies: Vec<Atom>,
+    external_copies: Vec<(Atom, Vec<Atom>)>,
+) -> Result<Storage, MnesiaError> {
+    if let Some((backend, nodes)) = external_copies.into_iter().next() {
+        return Ok(Storage::External { backend, nodes });
+    }
+    if !disc_only_copies.is_empty() {
+        return Ok(Storage::DiscOnlyCopies {
+            nodes: disc_only_copies,
+        });
+    }
+    if !disc_copies.is_empty() {
+        return Ok(Storage::DiscCopies { nodes: disc_copies });
+    }
+    if !ram_copies.is_empty() {
+        return Ok(Storage::RamCopies { nodes: ram_copies });
+    }
+    Err(MnesiaError::CstructNoStorage { name: name.clone() })
+}
+
+fn term_kind(term: &Term) -> &'static str {
+    match term {
+        Term::SmallInteger(_) | Term::Integer(_) | Term::BigInt(_) => "integer",
+        Term::Float(_) => "float",
+        Term::Atom(_) => "atom",
+        Term::Tuple(_) => "tuple",
+        Term::Nil => "nil",
+        Term::List { .. } => "list",
+        Term::Binary(_) => "binary",
+        Term::BitBinary(_) => "bit-binary",
+        Term::Map(_) => "map",
+        Term::Pid(_) => "pid",
+        Term::Port(_) => "port",
+        Term::Reference(_) => "reference",
+        Term::Export(_) => "export",
+        Term::NewFun(_) => "fun",
+    }
+}

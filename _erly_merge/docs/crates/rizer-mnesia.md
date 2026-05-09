@@ -1,0 +1,809 @@
+# rizer-mnesia
+
+Status: ready
+Release: v0.1
+Layer: 3 (see xtask layer map; depends on `rizer-dets`,
+`rizer-disk-log`, `rizer-etf`, `rizer-symbols`)
+
+## What this crate is
+
+A read-only reader for an OTP mnesia data directory. Input is a
+filesystem path (or, for the per-file parsers, raw bytes); output
+is a typed `MnesiaDirectory` value carrying the schema, per-table
+storage classification, and a thin lazy reader for table contents.
+The crate composes `rizer-dets` (DETS v9, used for `schema.DAT`,
+`<tab>.DAT` disc-only tables, and the historical `.DAT` index
+sidecars) and `rizer-disk-log` (used for `<tab>.DCD` snapshots and
+`<tab>.DCL` redo logs).
+
+This is the first crate of phase 9's mnesia slice. Forcing
+function: anyone analysing a node's persistent state offline
+-- forensic tools, mnesia migration validators, point-in-time
+recovery tooling, cluster-state comparators -- reaches for "open
+this mnesia directory, give me each table" as the first hour of
+work. The OTP-side path is `mnesia:start/0` followed by
+`mnesia:dirty_match_object/2`; programmatic Rust consumers want a
+typed view over a directory snapshot, not a live node.
+
+References:
+`~/github/erlang/otp/lib/mnesia/src/mnesia_lib.erl` (per-table
+filename builders at lines 320-336: `tab2dat`, `tab2dcd`,
+`tab2dcl`, etc.; `dets_to_ets/6` at lines 1338-1348 -- the
+canonical schema-load using `keypos = 2`);
+`~/github/erlang/otp/lib/mnesia/src/mnesia_schema.erl`
+(`real_suffixes/1` at line 3097 -- enumerated file-extension list;
+`do_read_disc_schema/2` at lines 565-580 -- canonical
+schema.DAT load; `cs2list/1` at lines 742-763 -- the
+record-to-proplist serializer; `list2cs/2` at lines 790-887 --
+the inverse with default supply for missing keys);
+`~/github/erlang/otp/lib/mnesia/src/mnesia_log.erl` (`dcd2ets/2`
+at lines 942-994 -- canonical DCD reader; `load_dcl/2` at lines
+977-994 -- canonical DCL replay; `#log_header{}` shapes at lines
+209-216 -- pinned versions for each log kind);
+`~/github/erlang/otp/lib/mnesia/src/mnesia.hrl` (`#cstruct{}` at
+lines 85-103; `#log_header{}` at lines 114-118; `#commit{}` at
+lines 121-128).
+
+Oracle posture follows ADR 0008 (differential testing not optional
+for crates over a wire format; mnesia composes two formats whose
+oracles are inherited per ADR 0010, but the directory-walk and
+cstruct-extraction layers add their own oracle pins). The probe
+drives `mnesia:start/0` against the fixture directory, then for
+each table emits `(name, type, storage, sorted-by-key
+term_to_binary digests of the records and ops)`.
+
+## Scope
+
+A composition crate exposing two parallel surfaces:
+
+- **Directory entry point.** `MnesiaDirectory::open(path)` reads
+  `schema.DAT`, classifies each table by storage type, and
+  exposes lazy per-table readers. Uses `std::fs` for the directory
+  walk and per-file reads. ADR 0002's sans-io ban is on
+  foundation and protocol crates only; this is a layer-3
+  composition crate where filesystem orchestration is the point.
+- **Per-file parsers.** `parse_schema(bytes)`, `parse_dcd(bytes)`,
+  `parse_dcl(bytes)`, `parse_disc_only(bytes)` are sans-io and
+  re-exported. Consumers who already hold the bytes (tarballs,
+  in-memory snapshots, network-fetched buffers) bypass the
+  directory walker.
+
+The two surfaces share their typed value shapes; the directory
+walker is a thin convenience over the per-file parsers plus a
+filesystem-state report.
+
+### Public API
+
+```text
+// ----- directory entry point ----------------------------------------
+
+/// Open a mnesia data directory and parse its schema. Returns
+/// a typed [`MnesiaDirectory`] holding the parsed schema and a
+/// directory-state report. Per-table contents are read lazily
+/// via [`MnesiaDirectory::read_table`]. Total over the directory
+/// shape; never panics. Errors are recoverable
+/// (typed [`MnesiaError`]).
+pub fn open(path: impl AsRef<Path>)
+    -> Result<MnesiaDirectory, MnesiaError>;
+
+/// A parsed mnesia data directory.
+#[derive(Debug, Clone)]
+pub struct MnesiaDirectory {
+    root: PathBuf,
+    schema: Schema,
+    state: DirectoryState,
+}
+
+impl MnesiaDirectory {
+    /// The directory root passed to [`open`].
+    pub fn root(&self) -> &Path;
+
+    /// Parsed schema: every table the schema declares, including
+    /// the schema's own row.
+    pub fn schema(&self) -> &Schema;
+
+    /// Filesystem-state report: presence of transaction-log
+    /// files, fallback files, and rename-staging files. Surfaces
+    /// the staleness condition without forcing the consumer to
+    /// list the directory themselves.
+    pub fn state(&self) -> &DirectoryState;
+
+    /// Read the contents of one table by name. Returns a
+    /// [`TableView`] whose variant matches the table's storage
+    /// type. Returns [`MnesiaError::UnknownTable`] when the name
+    /// is not in the schema.
+    pub fn read_table(&self, name: &Atom)
+        -> Result<TableView, MnesiaError>;
+}
+
+// ----- schema -------------------------------------------------------
+
+/// Parsed schema. Includes the schema's own row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Schema {
+    /// Every table in declaration order, keyed by name.
+    pub tables: Vec<Cstruct>,
+}
+
+impl Schema {
+    /// Lookup a cstruct by name.
+    pub fn get(&self, name: &Atom) -> Option<&Cstruct>;
+}
+
+/// One table's structural definition. Mirrors mnesia's `#cstruct{}`
+/// record (see `mnesia.hrl:85-103`) with load-bearing fields
+/// surfaced as typed values and forward-compat keys preserved in
+/// `extras`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cstruct {
+    /// Table name (atom).
+    pub name: Atom,
+    /// Set / bag / ordered_set.
+    pub table_type: TableType,
+    /// Storage location: where this table's data lives.
+    pub storage: Storage,
+    /// Tuple field at which the key sits. 1-based, mirrors
+    /// mnesia's record convention. Default is 2 (record name at
+    /// position 1, key at 2).
+    pub keypos: u32,
+    /// Field names in tuple order. The atom at index 0 is the
+    /// record name (typically the table name unless overridden).
+    pub attributes: Vec<Atom>,
+    /// Record name. May differ from `name` when a table aliases
+    /// a different record shape.
+    pub record_name: Atom,
+    /// Per-attribute index positions (1-based field positions
+    /// that mnesia maintains a secondary index for). Empty when
+    /// no indexes are declared.
+    pub index: Vec<IndexSpec>,
+    /// Replica-conflict version: `{{Major, Minor}, [Node]}`.
+    /// Surfaced as raw `Term` to avoid coupling to mnesia's
+    /// version arithmetic.
+    pub version: rizer_etf::Term,
+    /// Cookie used for table-replica matching. Raw `Term` for the
+    /// same reason as `version`.
+    pub cookie: rizer_etf::Term,
+    /// Forward-compat extras: cstruct keys we didn't recognise.
+    /// Preserved verbatim so a future OTP that adds a key does
+    /// not silently drop it.
+    pub extras: Vec<(Atom, rizer_etf::Term)>,
+}
+
+/// Mnesia table type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TableType {
+    /// Mnesia `set` (one value per key, hash-ordered).
+    Set,
+    /// Mnesia `bag` (multiple values per key, hash-ordered).
+    Bag,
+    /// Mnesia `ordered_set` (one value per key, key-ordered).
+    OrderedSet,
+}
+
+/// Where a table's data lives. The node lists name the cluster
+/// peers that hold a copy; offline reading uses the local copy
+/// only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Storage {
+    /// `ram_copies`: in-memory only on the named nodes. No
+    /// on-disk file in this directory.
+    RamCopies { nodes: Vec<Atom> },
+    /// `disc_copies`: in-memory plus DCD snapshot + DCL redo log
+    /// on disk on the named nodes.
+    DiscCopies { nodes: Vec<Atom> },
+    /// `disc_only_copies`: DETS file on disk on the named nodes;
+    /// no in-memory copy.
+    DiscOnlyCopies { nodes: Vec<Atom> },
+    /// `external_copies`: a third-party backend module manages
+    /// the storage. v0.1 surfaces the backend name and node
+    /// list; reading content is out of scope (the backend module
+    /// is needed to interpret on-disk shape).
+    External {
+        backend: Atom,
+        nodes: Vec<Atom>,
+    },
+}
+
+/// One secondary-index declaration on a cstruct.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexSpec {
+    /// 1-based attribute position (or attribute name in newer
+    /// OTP) that the index covers.
+    pub attribute: rizer_etf::Term,
+    /// Index type. Modern OTP records `bag` or `ordered`; older
+    /// OTP recorded just the position.
+    pub kind: rizer_etf::Term,
+}
+
+// ----- directory state ----------------------------------------------
+
+/// Filesystem-state report. Names of files whose presence
+/// indicates a non-steady-state condition that an offline reader
+/// should know about.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DirectoryState {
+    /// `LATEST.LOG` exists. Indicates the active transaction log
+    /// holds committed-but-not-yet-flushed records that v0.1
+    /// does not replay. Consumers seeing this flag should treat
+    /// the table view as slightly stale.
+    pub latest_log_present: bool,
+    /// `PREVIOUS.LOG` exists. Indicates the previous run shut
+    /// down before a successful dump; same staleness implication
+    /// as `latest_log_present`.
+    pub previous_log_present: bool,
+    /// `FALLBACK.BUP` exists. A live mnesia would restore from
+    /// this instead of reading `schema.DAT`. v0.1 reads
+    /// `schema.DAT` regardless and surfaces this flag so a
+    /// consumer can warn or refuse.
+    pub fallback_bup_present: bool,
+    /// `schema.DAT.tmp` exists. Indicates a crash mid-rename of
+    /// the schema; either the new schema was not yet committed
+    /// or the old was not yet replaced.
+    pub schema_tmp_present: bool,
+    /// One or more `*.TMP`, `*.RET`, `*.DMP`, or `*.LOGTMP`
+    /// staging files exist (mid-operation crash residue).
+    pub staging_files: Vec<PathBuf>,
+    /// One or more legacy `DECISION.LOG` / `PDECISION.LOG`
+    /// files exist. Modern OTP no longer writes these; presence
+    /// suggests migration from a very old node.
+    pub legacy_decision_log_present: bool,
+}
+
+// ----- per-table reader ---------------------------------------------
+
+/// One table's content, shape-determined by storage type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TableView {
+    /// `ram_copies` table: no on-disk content. Surfaced for
+    /// uniformity so consumers iterating every table get a
+    /// consistent shape.
+    RamCopies,
+    /// `disc_copies` table: snapshot records from `<tab>.DCD`
+    /// plus replay ops from `<tab>.DCL` (when the DCL is
+    /// present). Records and ops are both surfaced raw; v0.1
+    /// does not eagerly fold the redo log over the snapshot
+    /// (consumers that want the current committed view fold
+    /// themselves; consumers that want the audit trail keep
+    /// them separate).
+    DiscCopies {
+        records: Vec<rizer_etf::Term>,
+        ops: Vec<DclOp>,
+    },
+    /// `disc_only_copies` table: every object as a decoded
+    /// `(key, term)` pair from the underlying DETS file.
+    DiscOnlyCopies {
+        objects: Vec<rizer_dets::DetsObject>,
+    },
+    /// `external_copies` table. v0.1 cannot decode external
+    /// backends; the variant carries the backend name and node
+    /// list for reporting.
+    External {
+        backend: Atom,
+        nodes: Vec<Atom>,
+    },
+}
+
+/// One op from a `<tab>.DCL` redo log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DclOp {
+    /// `{{Tab, Key}, Value, write}`. Insert or replace.
+    Write {
+        tab: Atom,
+        key: rizer_etf::Term,
+        value: rizer_etf::Term,
+    },
+    /// `{{Tab, Key}, _, delete}`. Delete by key.
+    Delete {
+        tab: Atom,
+        key: rizer_etf::Term,
+    },
+    /// `{{Tab, Key}, Value, delete_object}`. Delete a specific
+    /// object (relevant for `bag` tables).
+    DeleteObject {
+        tab: Atom,
+        key: rizer_etf::Term,
+        value: rizer_etf::Term,
+    },
+    /// `{{Tab, Key}, Increment, update_counter}`. Atomic
+    /// counter-increment op.
+    UpdateCounter {
+        tab: Atom,
+        key: rizer_etf::Term,
+        increment: rizer_etf::Term,
+    },
+    /// `{{Tab, '_'}, _, clear_table}`. Truncate.
+    ClearTable { tab: Atom },
+}
+
+// ----- per-file parsers (sans-io) -----------------------------------
+
+/// Parse a `schema.DAT` byte slice (a DETS v9 file with
+/// `keypos = 2` and rows of shape `{schema, Atom, [{Key,
+/// Val}]}`). Returns the typed schema. Total over input shape;
+/// never panics.
+pub fn parse_schema(bytes: &[u8]) -> Result<Schema, MnesiaError>;
+
+/// Parse a `<tab>.DCD` byte slice (a disk_log halt-log internal
+/// file with first term `#log_header{log_kind = dcd_log,
+/// log_version = "1.0"}` and remaining terms full records).
+/// Returns the records in on-disk order.
+pub fn parse_dcd(bytes: &[u8])
+    -> Result<Vec<rizer_etf::Term>, MnesiaError>;
+
+/// Parse a `<tab>.DCL` byte slice (a disk_log halt-log
+/// internal file with first term `#log_header{log_kind =
+/// dcl_log, log_version = "1.0"}` and remaining terms op
+/// tuples). Returns the typed op stream in on-disk order.
+pub fn parse_dcl(bytes: &[u8]) -> Result<Vec<DclOp>, MnesiaError>;
+
+/// Parse a `<tab>.DAT` byte slice (a `disc_only_copies` table:
+/// raw DETS v9). Equivalent to `rizer_dets::parse(bytes)?
+/// .objects().collect()` with the result cast through
+/// `MnesiaError`.
+pub fn parse_disc_only(bytes: &[u8])
+    -> Result<Vec<rizer_dets::DetsObject>, MnesiaError>;
+
+// ----- error type ---------------------------------------------------
+
+#[derive(Debug, thiserror::Error)]
+pub enum MnesiaError {
+    /// Filesystem read failed. Wraps the underlying `io::Error`
+    /// with the path that failed.
+    #[error("filesystem read of {path:?} failed: {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    /// `schema.DAT` was missing from the directory.
+    #[error("mnesia directory at {root:?} has no schema.DAT")]
+    SchemaMissing { root: PathBuf },
+    /// `schema.DAT` parse failed at the DETS layer.
+    #[error("schema.DAT parse: {source}")]
+    Schema {
+        #[source]
+        source: rizer_dets::DetsError,
+    },
+    /// A schema row was not of shape `{schema, Atom, [{Key, Val}]}`.
+    #[error("schema row is malformed: {detail}")]
+    SchemaRowShape { detail: &'static str },
+    /// A cstruct field had an unexpected type. Surfaces the key
+    /// and the unexpected term shape so a consumer can debug a
+    /// truly novel mnesia encoding.
+    #[error("cstruct field `{key}` has unexpected shape: {detail}")]
+    CstructFieldShape {
+        key: &'static str,
+        detail: String,
+    },
+    /// A cstruct declared no storage location at all (every node
+    /// list empty and no `external_copies`). Not a valid table.
+    #[error("cstruct for `{name}` declares no storage location")]
+    CstructNoStorage { name: Atom },
+    /// `<tab>.DCD` parse failed at the disk_log layer.
+    #[error("DCD parse for {table}: {source}")]
+    Dcd {
+        table: Atom,
+        #[source]
+        source: rizer_disk_log::DiskLogError,
+    },
+    /// `<tab>.DCD` log-header was missing or had the wrong kind
+    /// or version.
+    #[error("DCD for {table} has bad log header (kind={kind:?}, \
+             version={version:?})")]
+    DcdBadHeader {
+        table: Atom,
+        kind: Option<Atom>,
+        version: Option<String>,
+    },
+    /// `<tab>.DCL` parse failed at the disk_log layer.
+    #[error("DCL parse for {table}: {source}")]
+    Dcl {
+        table: Atom,
+        #[source]
+        source: rizer_disk_log::DiskLogError,
+    },
+    /// `<tab>.DCL` log-header was missing or had the wrong kind
+    /// or version.
+    #[error("DCL for {table} has bad log header (kind={kind:?}, \
+             version={version:?})")]
+    DclBadHeader {
+        table: Atom,
+        kind: Option<Atom>,
+        version: Option<String>,
+    },
+    /// A DCL entry's term shape was not a recognised op tuple.
+    #[error("DCL op for {table} has unrecognised shape: {detail}")]
+    DclOpShape {
+        table: Atom,
+        detail: String,
+    },
+    /// `<tab>.DAT` parse failed at the DETS layer.
+    #[error("disc-only DAT parse for {table}: {source}")]
+    DiscOnly {
+        table: Atom,
+        #[source]
+        source: rizer_dets::DetsError,
+    },
+    /// Consumer asked for a table that does not appear in the
+    /// schema.
+    #[error("unknown table: {name}")]
+    UnknownTable { name: Atom },
+}
+```
+
+### Format details (precise)
+
+**`schema.DAT` shape.** A DETS v9 file with `keypos = 2`. Each
+row is a 3-tuple `{schema, TableName, CreateList}` where
+`CreateList` is a proplist of `{Key, Value}` pairs (the
+record-to-list serialisation of mnesia's `#cstruct{}` record
+produced by `mnesia_schema:cs2list/1`). Required keys per OTP's
+defaults supply (`mnesia_schema:list2cs/2`):
+
+```
+{name,            atom()}
+{type,            set | bag | ordered_set}
+{ram_copies,      [atom()]}     % node names
+{disc_copies,     [atom()]}     % node names
+{disc_only_copies,[atom()]}     % node names
+{external_copies, [{Backend :: atom(), [atom()]}, ...] | []}
+{load_order,      integer()}
+{access_mode,     read_write | read_only}
+{majority,        boolean()}
+{index,           [pos_integer() | atom() | {atom(), bag|ordered}]}
+{snmp,            [] | [atom()]}
+{local_content,   boolean()}
+{record_name,     atom()}
+{attributes,      [atom()]}
+{user_properties, [{atom(), term()}]}
+{frag_properties, [{atom(), term()}]}
+{storage_properties,[{atom(), term()}]}
+{cookie,          term()}
+{version,         {{integer(), integer()}, [atom()]}}
+```
+
+`keypos` is implicit in mnesia (always 2: record name in slot 1,
+key in slot 2). v0.1 surfaces it on `Cstruct` for parity with
+DETS-style consumers.
+
+The `Storage` enum is derived from the four node lists: at most
+one of `ram_copies`, `disc_copies`, `disc_only_copies` is
+non-empty, plus optional `external_copies` (which is mutually
+exclusive with the local-storage list per
+`mnesia_schema:verify_cstruct/1`). v0.1 selects the first
+non-empty list in priority order `external_copies` ->
+`disc_only_copies` -> `disc_copies` -> `ram_copies`; an empty
+table-with-no-storage is rejected.
+
+Forward-compat keys not in the recognised set above are preserved
+in `Cstruct.extras` verbatim.
+
+**Cstruct tuple-size compatibility.** `mnesia_schema:cs2list/1`
+has clauses for tuple-size 19 (vsn-4.6, pre-OTP 17 era) and 20
+(current, with `external_copies`). v0.1 takes the proplist form
+that mnesia writes to `schema.DAT` -- not the raw tuple -- so the
+tuple-size discriminator is never encountered at the
+schema-reading boundary. Cross-OTP fixtures cover both eras.
+
+**`<tab>.DCD` shape.** A `disk_log` halt-log internal-format
+file (parsed by `rizer-disk-log`). The first entry is a
+`#log_header{log_kind = dcd_log, log_version = "1.0"}` -- a
+4-tuple `{log_header, dcd_log, "1.0", _Time}` per
+`mnesia_log.erl:209`. Remaining entries are full records, one
+term per entry, in arbitrary order (insertion-order during the
+ets-to-dcd dump).
+
+**`<tab>.DCL` shape.** Same disk_log halt-log format. First
+entry is `#log_header{log_kind = dcl_log, log_version = "1.0"}`.
+Remaining entries are op tuples per `mnesia_log.erl:1002-1033`:
+
+```
+{{Tab, Key},      Value,     write}
+{{Tab, Key},      _,         delete}
+{{Tab, Key},      Value,     delete_object}
+{{Tab, Key},      Increment, update_counter}
+{{Tab, '_'},      _,         clear_table}
+```
+
+The `Tab` field is the atom name of the owning table; it must
+match the file's table-name component or v0.1 returns
+`DclOpShape`.
+
+**`<tab>.DAT` shape (disc_only_copies).** Raw DETS v9. Mnesia
+opens it with `keypos = 2` matching the cstruct's implicit
+record-key convention. v0.1 surfaces `DetsObject` values
+verbatim from `rizer-dets`; the consumer applies their own
+record-name validation.
+
+**Directory walk.** `MnesiaDirectory::open` enumerates the root
+directory once, classifying entries by suffix:
+
+- `schema.DAT` -> required; absence is `SchemaMissing`.
+- `schema.DAT.tmp` -> sets `schema_tmp_present`.
+- `<name>.DCD`, `<name>.DCL`, `<name>.DAT` -> per-table files
+  matched against schema entries by `<name>`.
+- `LATEST.LOG`, `PREVIOUS.LOG` -> set the corresponding flags.
+- `FALLBACK.BUP` -> set `fallback_bup_present`.
+- `*.TMP`, `*.RET`, `*.DMP`, `*.LOGTMP` -> append to
+  `staging_files`.
+- `DECISION.LOG`, `PDECISION.LOG` -> set
+  `legacy_decision_log_present`.
+- Unknown files -> ignored (mnesia backends can add their own
+  suffixes via `mnesia_schema:ext_real_suffixes/1`; ignoring
+  unknowns matches mnesia's tolerance).
+
+`MnesiaDirectory::read_table` opens the relevant file(s) on
+demand using `std::fs::read`. For `disc_copies` tables, both DCD
+and DCL files are read in one call; the DCL is optional and a
+missing file is interpreted as "no pending replay ops".
+
+## Out of scope
+
+### Out of domain
+
+- **Writing.** v0.1 is read-only. Writing into a mnesia
+  directory means coordinating DETS allocator state, disk_log
+  framing, schema-version arithmetic, and (transitively)
+  cluster-wide commit protocols. None has a consumer in this
+  toolbox.
+- **Distributed-transaction reconciliation.** Mnesia's
+  cross-node commit protocol uses `DECISION_TAB.LOG` and
+  in-flight commit records in `LATEST.LOG`. Replaying these
+  faithfully requires consensus with peer nodes the offline
+  reader cannot reach.
+- **Live cluster-state replay.** Same blocker as
+  reconciliation: an offline reader cannot ask peer nodes
+  about their views.
+- **Salsa, async.** ADRs 0002 / 0003. Filesystem orchestration
+  belongs at this layer; runtime-async adapters
+  (`rizer-mnesia-tokio`) ship when a consumer asks.
+- **Logging.** Composition crates return data; they do not log.
+
+### Deferred (with engineering reason)
+
+- **Replay `LATEST.LOG` / `PREVIOUS.LOG` `#commit{}` records.**
+  The transaction log carries committed-but-not-yet-dumped
+  records. v0.1 surfaces `latest_log_present` /
+  `previous_log_present` flags on `DirectoryState` and reads
+  the steady-state DCD+DCL view; a consumer seeing the flags
+  knows the view is potentially stale by the contents of the
+  trans log. *Engineering reason:* the `#commit{}` grammar
+  (the per-storage-type triple of `ram_copies` / `disc_copies`
+  / `disc_only_copies` work-lists, plus snmp / ext / ram / disc
+  side effects) is wide and not publicly stable across OTP
+  releases; faithfully replaying it without the
+  `mnesia_decision` ETS state to filter aborted transactions
+  is unsound. Lands when a forensic consumer surfaces a
+  workload where the staleness gap matters and either (a)
+  presents the decision-tab to the reader or (b) accepts
+  best-effort replay with explicit "may include aborted
+  transactions" warnings.
+- **Read `FALLBACK.BUP` and `mnesia:backup/1` output.** Same
+  disk_log layer as DCD/DCL but a distinct term grammar
+  (`{schema, Tab, CreateList}` / `{schema, Tab}` / `{Tab, Key}`
+  / record tuples per `mnesia_bup.erl:209-225`). v0.1 surfaces
+  `fallback_bup_present` so a consumer can warn-or-refuse
+  rather than silently presenting a `schema.DAT` view that a
+  running node would override. *Engineering reason:* the
+  backup grammar is a separate parsing surface and the
+  consumer profile is distinct (restore tools, not directory
+  inspectors). A `parse_backup(bytes) -> Vec<BackupItem>`
+  entry point lands when the consumer profile surfaces.
+- **Read secondary indexes (`<tab>_<Pos>.DAT`,
+  `<tab>_-<Attr>-.DAT`).** mnesia maintains DETS index files
+  for `disc_only_copies` tables with declared indexes
+  (`mnesia_index.erl:254-258`). v0.1 surfaces the index
+  declaration on `Cstruct.index` but does not parse the index
+  files. *Engineering reason:* the index files are functional
+  duplicates of the primary table's content (indexed by an
+  alternate field), and the consumer use case ("show me the
+  table's data") is served by reading the primary file.
+  Reading the index file is a verification / forensic concern
+  that lands when a consumer needs it.
+- **`external_copies` backend support.** v0.1 surfaces
+  `Storage::External { backend, nodes }` in the cstruct and
+  `TableView::External { backend, nodes }` for the table
+  view; reading content fails because the backend module is
+  needed to interpret the on-disk shape. *Engineering reason:*
+  the backend is plug-in code (Erlang modules implementing
+  `mnesia_backend_type` callbacks); supporting one means
+  picking one to commit fixtures against. Lands when a
+  consumer specifies which backend they need (typical
+  candidates: `mnesia_rocksdb`, `mnesia_eleveldb`).
+- **Eager DCL replay over DCD.** v0.1 surfaces records and ops
+  separately on `TableView::DiscCopies`. *Engineering reason:*
+  faithfully folding the DCL over the DCD requires
+  understanding mnesia's `set` / `bag` / `ordered_set`
+  semantics for each op (e.g. a `delete_object` on a bag
+  removes a specific tuple, while on a set it is equivalent
+  to `delete`). The fold is straightforward but encodes a
+  policy decision (which view does the consumer want -- the
+  current-committed snapshot, or the audit trail?). Both
+  shapes are useful; v0.1 leaves the fold to the consumer,
+  who knows which they want. A `TableView::current_state(&self)
+  -> Vec<Term>` helper lands when a second consumer
+  surfaces.
+- **Parse the schema row's `frag_properties` and
+  `user_properties` deeply.** v0.1 leaves these as `extras`
+  entries (raw `Term` values). *Engineering reason:* both
+  fields are open shape -- mnesia does not constrain their
+  contents. Consumers that need the deep structure parse the
+  raw `Term` themselves; surfacing typed views earns its
+  place when a second consumer surfaces.
+- **Criterion benchmarks.** Per the deferred-benchmark
+  pattern. *Engineering reason:* mnesia reads are a cold path
+  (forensic snapshot once per case, migration once per
+  upgrade).
+
+## Definition of done for v0.1
+
+- `open`, `MnesiaDirectory`, `Schema`, `Cstruct`, `TableType`,
+  `Storage`, `IndexSpec`, `DirectoryState`, `TableView`,
+  `DclOp`, `MnesiaError`, plus `parse_schema`, `parse_dcd`,
+  `parse_dcl`, `parse_disc_only` implemented as documented.
+- `MnesiaDirectory::open` rejects directories without
+  `schema.DAT`; surfaces presence of LATEST.LOG, PREVIOUS.LOG,
+  FALLBACK.BUP, schema.DAT.tmp, staging files, legacy decision
+  logs.
+- `Cstruct` extraction handles every required key from the
+  schema-row proplist, surfaces `Storage` per the priority
+  order documented, preserves unknown keys in `extras`.
+- `TableView::DiscCopies` reads DCD records and DCL ops with
+  log-header validation; `TableView::DiscOnlyCopies` reads
+  DETS objects; `TableView::RamCopies` and
+  `TableView::External` are constructed from cstruct alone.
+- Real-fixture corpus: at minimum four committed mnesia
+  directories under `crates/rizer-mnesia/tests/fixtures/`:
+  - **schema-only/**: a directory with `schema.DAT` only,
+    declaring two tables (one `ram_copies`, one
+    `disc_copies`), no actual data files for either (covers
+    the "no DCD" disc_copies edge case).
+  - **disc-copies-typical/**: a `disc_copies` table with ~30
+    writes, ~5 deletes, and one update_counter in the DCL,
+    on top of a DCD with ~50 records.
+  - **disc-only-typical/**: a `disc_only_copies` table with
+    ~30 entries.
+  - **bag-typical/**: a `disc_copies` bag-typed table with
+    multiple values per key in both the DCD and the DCL.
+- Differential oracle (ADR 0008) at
+  `crates/rizer-mnesia/tests/fixtures/mnesia_oracle.toml`.
+  Generated by `cargo xtask gen-mnesia-oracle` driving
+  `crates/xtask/oracles/mnesia/probe.erl`. Probe starts mnesia
+  against each fixture directory, calls `mnesia:dirty_match_object/2`
+  per table, and emits a TOML digest pinning (table name,
+  type, storage, sorted hex of `term_to_binary` per record /
+  op). Test asserts: our walker output matches.
+- Per-error-variant unit tests covering each `MnesiaError`
+  variant (missing schema, malformed schema row, bad cstruct
+  field, bad DCD header, bad DCL header, unknown DCL op shape,
+  unknown table).
+- Property test (proptest): `parse_schema`, `parse_dcd`,
+  `parse_dcl`, `parse_disc_only` never panic on arbitrary
+  bytes.
+- Layer 3 entry in `crates/xtask/src/main.rs::layer_map`.
+- All five gates green (build, test, clippy, fmt,
+  check-layers).
+- Scope-doc Status set to `ready` (Release: v0.1) and the
+  per-crate at-a-glance row in `02-roadmap.md` updated.
+
+## Trust model
+
+Inputs are user-supplied filesystem paths and bytes from the
+user's own toolchain (mnesia data directories produced by an OTP
+node the user controls). Same-access caveat applies. The directory
+walker performs `std::fs::read_dir` and `std::fs::read`; both
+return `io::Error` on failure and the crate maps to
+`MnesiaError::Io` without panicking. Per-file parsers inherit the
+trust model of `rizer-dets` and `rizer-disk-log` -- bounds-checked,
+total over input shape, never panic.
+
+## Performance budget
+
+- Workload: forensic snapshot inspection, mnesia migration
+  validation, point-in-time cluster state extraction. Typical
+  directory sizes range from a few MB (a config-only mnesia
+  install) to tens of GB (a busy production node). v0.1 is
+  read-once-per-table; consumers iterate as needed.
+- Budget:
+  - `MnesiaDirectory::open`: O(directory entries) for the
+    walk, plus O(schema-table-count) for cstruct extraction.
+    Schema parse cost is dominated by `rizer-dets`'s
+    iteration cost over the schema table.
+  - `MnesiaDirectory::read_table`: O(file size) for the table
+    being read; no whole-directory scan.
+  - Memory: `MnesiaDirectory` holds the schema and state
+    report only; per-table reads return an owned `TableView`.
+- "Don't be embarrassing" target: opening a mnesia directory
+  with 50 tables and a 100MB DCD completes in well under
+  60 seconds on a modern host. Cold path; benchmarks deferred.
+
+## Test strategy
+
+- **Unit tests.** Per-error-variant tests using hand-corrupted
+  schema rows, malformed log headers, and bad DCL op tuples.
+- **Real fixtures.** Four committed mnesia directories (see
+  DoD) generated by `oracles/mnesia/probe.erl` against the
+  pinned OTP toolchain. Two-step pattern per
+  `stewardship/test-discipline.md`:
+  `cargo xtask gen-mnesia-fixtures` writes the directory
+  contents; `cargo xtask gen-mnesia-oracle` drives the probe
+  over those directories and writes the oracle TOML.
+- **Differential oracle.** Per ADR 0008 / 0010. Probe drives
+  `mnesia:start/0` + `mnesia:dirty_match_object/2` against
+  each fixture directory; oracle pins per-table sorted-hex
+  digests of records and ops.
+- **Property tests.** `proptest`: arbitrary bytes never panic
+  for any of the four per-file parsers.
+
+## Runtime stance
+
+Layer 3 composition crate. Per-file parsers are sans-io
+(byte slice in, typed value out). Directory walker uses
+`std::fs` synchronously. No tokio, no async-std, no salsa
+(ADR 0003). Std-only at the public surface plus `rizer-dets`,
+`rizer-disk-log`, `rizer-etf`, `rizer-symbols`, `thiserror`.
+`#![forbid(unsafe_code)]`.
+
+## Open questions
+
+1. **Apply DCL over DCD as a built-in.** v0.1 surfaces records
+   and ops separately on `TableView::DiscCopies` so the
+   consumer chooses the view (current snapshot vs audit
+   trail). The fold is well-defined per mnesia's table-type
+   semantics; if a second consumer surfaces with the
+   "current state" workload, a `current_state()` helper lands
+   alongside the raw fields. This is reversible.
+2. **Streaming per-table reads.** v0.1 returns
+   `Vec<rizer_etf::Term>` and `Vec<DclOp>` for `DiscCopies` --
+   eagerly materialised. A streaming variant (`Iterator` over
+   `Result<Term, MnesiaError>`) is in domain and avoids loading
+   a multi-GB DCD into a single Vec. v0.1 ships eager because
+   the disk_log inputs already require the whole-file byte
+   buffer (mmap is the consumer's responsibility) and the
+   per-record overhead beyond that is bounded. Streaming
+   lands when a consumer demonstrates a workload where the
+   eager Vec is the bottleneck, not the file read.
+3. **Schema-row tolerance.** v0.1 fails parse on any
+   recognised cstruct key that has an unexpected term shape
+   (e.g. `attributes` not a list of atoms). The strict default
+   matches mnesia's `mnesia_schema:verify_cstruct/1`. A
+   permissive variant that surfaces `Cstruct` with `extras`
+   instead of erroring lands when a forensic consumer surfaces
+   a corpus of corrupt-but-readable schemas.
+4. **`std::fs` vs `Path` vs bytes.** v0.1 takes a path on the
+   directory entry point and uses `std::fs::read`. Two
+   reversible follow-ons: (a) a `MnesiaDirectory::from_files(map:
+   HashMap<String, Vec<u8>>)` constructor for in-memory testing
+   harnesses; (b) a `rizer-mnesia-async` adapter for tokio. Both
+   land when a consumer asks.
+
+## Notes on design choices
+
+Five load-bearing decisions:
+
+- **Layer 3, std::fs allowed.** ADR 0002's sans-io ban is on
+  foundation and protocol crates; layer 3 composition crates
+  reach for `std::fs` when filesystem orchestration is the
+  point. Forcing tools to pre-load every file in a mnesia
+  directory before calling rizer-mnesia would push a real
+  cost onto every consumer for no architectural benefit.
+- **Records and ops surfaced separately.** A `disc_copies`
+  table is a snapshot plus a redo log; consumers diverge on
+  which they want. Eager folding picks the snapshot consumer
+  by default and silently penalises audit-trail consumers;
+  separate fields serve both.
+- **`extras` for forward-compat cstruct keys.** Mnesia's
+  cstruct has grown over time (the `external_copies` field
+  was added circa OTP 17). v0.1 preserves unknown keys
+  verbatim so a future OTP that adds, say, an
+  `encryption_key` field does not silently lose it across the
+  reader-toolchain boundary.
+- **`schema_tmp_present` and `staging_files` as state, not
+  errors.** A mid-rename crash leaves recoverable evidence; a
+  reader that errors out unhelpfully forces every consumer to
+  catch-and-classify. Surfacing the state lets the consumer
+  decide (warn, refuse, or proceed) per their use case.
+- **`TableView::External` carries metadata, not content.**
+  v0.1 cannot read external backends, but it can name them.
+  A consumer reporting "this table is in mnesia_rocksdb on
+  nodes [...]" has more value than an opaque error.

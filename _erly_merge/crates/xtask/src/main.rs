@@ -158,6 +158,16 @@
 //!                              (table_type, keypos, no_objects, no_keys,
 //!                              sorted-hex-encoded objects). Requires OTP
 //!                              (`escript`) on PATH. See ADR 0008.
+//!   gen-mnesia-fixtures        Regenerate mnesia data-directory fixtures
+//!                              under crates/rizer-mnesia/tests/fixtures/
+//!                              by driving real mnesia through curated
+//!                              workflows (schema-only, disc_copies typical,
+//!                              disc_only_copies typical, bag_typical).
+//!   gen-mnesia-oracle          Regenerate the rizer-mnesia differential
+//!                              oracle by driving oracles/mnesia/probe.erl
+//!                              against each fixture directory. Emits a
+//!                              per-table TOML digest plus a directory
+//!                              summary. See ADR 0008 / 0010.
 
 #![forbid(unsafe_code)]
 
@@ -200,6 +210,8 @@ fn main() {
         Some("gen-dets-oracle") => exit_on_err(oracle::gen_dets_oracle()),
         Some("gen-disk-log-fixtures") => exit_on_err(oracle::gen_disk_log_fixtures()),
         Some("gen-disk-log-oracle") => exit_on_err(oracle::gen_disk_log_oracle()),
+        Some("gen-mnesia-fixtures") => exit_on_err(oracle::gen_mnesia_fixtures()),
+        Some("gen-mnesia-oracle") => exit_on_err(oracle::gen_mnesia_oracle()),
         Some(unknown) => {
             eprintln!("unknown subcommand: {unknown}");
             usage();
@@ -334,6 +346,7 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("rizer-core-erlang", 3),
         ("rizer-crashdump", 3),
         ("rizer-trace-events", 3),
+        ("rizer-mnesia", 3),
         // Layer 4: distribution state machine and application-protocol crates.
         // rizer-rpc is a same-layer DAG above rizer-erldist per ADR 0009.
         // rizer-spec-diff is a same-layer sibling: signature-level diff over

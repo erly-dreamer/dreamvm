@@ -21,29 +21,31 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**`rizer-mnesia` (phase 9, layer 3).** Mnesia introspection
-for committed disc-copies state. Builds on rizer-dets (for
-`.DCD` data files) and rizer-disk-log (for `.DCL`
-transaction-log files). Walks a mnesia data directory and
-produces a typed view of schema + per-table state without a
-running node.
+**`rizer-ttb` (phase 9, layer 4).** Trace Tool Builder format
+reader. TTB wraps the binary trace frames (which
+rizer-trace-events already reads) in a higher-level envelope:
+metadata file plus per-node trace files plus a merge/filter
+step. Anyone building production trace analysis tooling works
+with TTB sessions, not raw dbg bytes. Reuses `TraceEvent`
+types from rizer-trace-events directly.
 
 Definition of done:
 - Scope doc written and reviewed (ADR 0005).
-- Schema parsing (the `schema.DAT` mnesia bootstrap file).
-- Per-table data via rizer-dets; transaction-log replay via
-  rizer-disk-log.
-- Differential oracle (ADR 0008) against a real mnesia
-  fixture directory.
+- TTB metadata-file parser (per `ttb:tracer/2` output shape).
+- Per-node trace-file reader composing rizer-trace-events.
+- Multi-node merge ordering by timestamp.
+- Differential oracle (ADR 0008) against `ttb:format/1`
+  output on a recorded session fixture.
 - Layer check, clippy, fmt, tests green.
 
 ## Up next
 
 Next chunk:
 
-Remaining candidates after mnesia: rizer-ttb +
-rizer-tracer-client (after trace-events, already done),
-rizer-fprof, rizer-project-probe, Core Erlang text parser
+Remaining candidates: rizer-tracer-client (live streaming
+trace consumer over `dbg:trace_client(ip, ...)`),
+rizer-fprof (profiler dump reader), rizer-project-probe
+(directory-shape introspection), Core Erlang text parser
 (in-crate rizer-core-erlang completion), rizer-types (after
 diagnostics + callgraph). See roadmap.
 

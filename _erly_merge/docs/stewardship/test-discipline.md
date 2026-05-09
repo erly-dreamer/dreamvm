@@ -31,14 +31,27 @@ shape is **two xtask commands**: `gen-<crate>-fixtures` writes
 the binary blobs into `tests/fixtures/`, then
 `gen-<crate>-oracle` drives the probe over those blobs and
 writes the oracle TOML. Both outputs are committed.
-`rizer-trace-events`, `rizer-dets`, and `rizer-disk-log` follow
-this shape. The split lets you regenerate fixtures alone
-(when the toolchain bumps) without re-running the probe, and
-re-run the oracle (when the probe shape evolves) without
-disturbing the binary corpus. When fixture and oracle are
-genuinely co-derived in one step (no separate probe stage),
-a single `gen-<crate>-oracle` is fine -- but if the probe
-reads back what the fixture writer just wrote, split.
+`rizer-trace-events`, `rizer-dets`, `rizer-disk-log`, and
+`rizer-mnesia` follow this shape. The split lets you regenerate
+fixtures alone (when the toolchain bumps) without re-running the
+probe, and re-run the oracle (when the probe shape evolves)
+without disturbing the binary corpus. When fixture and oracle
+are genuinely co-derived in one step (no separate probe stage),
+a single `gen-<crate>-oracle` is fine -- but if the probe reads
+back what the fixture writer just wrote, split.
+
+When a fixture generator drives a real OTP application that
+mutates the on-disk shape behind your back (mnesia auto-promotes
+DCL to DCD via `ets2dcd` once a threshold trips, for example),
+disable the auto-promotion via `application:set_env/3` rather
+than working around it. For mnesia specifically, raise
+`dump_log_loaded_threshold` and `dump_log_write_threshold` to
+a value larger than your fixture's write count so `dump_log/0`
+flushes the LATEST.LOG to the DCL without then consolidating
+into the DCD. Without this, fixtures meant to exercise the
+mid-write recovery path silently end up exercising only the
+post-checkpoint path, and the differential oracle has nothing
+to catch when the mid-write decoder regresses.
 
 ## Differential testing against OTP
 

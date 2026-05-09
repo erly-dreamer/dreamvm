@@ -1378,6 +1378,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "rizer-mnesia"
+version = "0.0.0"
+dependencies = [
+ "proptest",
+ "rizer-dets",
+ "rizer-disk-log",
+ "rizer-etf",
+ "rizer-symbols",
+ "serde",
+ "tempfile",
+ "thiserror",
+ "toml 0.8.23",
+]
+
+[[package]]
 name = "rizer-project"
 version = "0.0.0"
 dependencies = [

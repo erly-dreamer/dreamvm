@@ -1,0 +1,297 @@
+//! Per-error-variant and per-shape unit tests using hand-built
+//! disk_log frames and synthesised cstruct proplists.
+//!
+//! For DCD/DCL coverage the helper [`disk_log_bytes`] produces a
+//! minimal valid disk_log internal-format halt-log over the
+//! supplied terms; the leading file header (magic + closed status)
+//! plus per-entry frames mirror what mnesia writes via
+//! `disk_log:log/2`.
+
+use rizer_etf::Term;
+use rizer_mnesia::{DclOp, MnesiaError, parse_dcd, parse_dcl, parse_disc_only, parse_schema};
+use rizer_symbols::Atom;
+
+const FILE_MAGIC: [u8; 4] = [1, 2, 3, 4];
+const CLOSED_STATUS: [u8; 4] = [99, 88, 77, 11];
+const ENTRY_MAGIC: u32 = 0x6257_4c41; // ?BIGMAGICHEAD = <<98,87,76,65>>
+
+fn small_atom(name: &str) -> Term {
+    Term::Atom(name.parse().unwrap())
+}
+
+fn integer(n: i32) -> Term {
+    if (0..=255).contains(&n) {
+        Term::SmallInteger(n as u8)
+    } else {
+        Term::Integer(n)
+    }
+}
+
+fn list(elements: Vec<Term>) -> Term {
+    if elements.is_empty() {
+        Term::Nil
+    } else {
+        Term::List {
+            elements,
+            tail: Box::new(Term::Nil),
+        }
+    }
+}
+
+fn erlang_string(s: &str) -> Term {
+    list(s.bytes().map(Term::SmallInteger).collect())
+}
+
+/// Build a halt-log internal-format byte sequence over `terms`.
+/// Uses small entries only (declared size never reaches the 65528
+/// MD5 threshold) so each frame is just `[size:u32 | magic:u32 |
+/// etf_bytes]`.
+fn disk_log_bytes(terms: &[Term]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&FILE_MAGIC);
+    out.extend_from_slice(&CLOSED_STATUS);
+    for t in terms {
+        let etf = rizer_etf::encode_with_prefix(t);
+        let size = etf.len() as u32;
+        out.extend_from_slice(&size.to_be_bytes());
+        out.extend_from_slice(&ENTRY_MAGIC.to_be_bytes());
+        out.extend_from_slice(&etf);
+    }
+    out
+}
+
+/// Build a `#log_header{}` term per `mnesia.hrl:114`.
+fn log_header(kind: &str, version: &str) -> Term {
+    Term::Tuple(vec![
+        small_atom("log_header"),
+        small_atom(kind),
+        erlang_string(version),
+        erlang_string("4.25"),
+        small_atom("nonode@nohost"),
+        Term::Tuple(vec![integer(0), integer(0), integer(0)]),
+    ])
+}
+
+// ----- DCD ----------------------------------------------------------
+
+#[test]
+fn dcd_empty_segment_returns_empty() {
+    // A DCD with only the 8-byte file header (no log entries) is
+    // legitimate -- mnesia creates the file at table-load time and
+    // only writes the log_header + records on `ets2dcd`.
+    let bytes = disk_log_bytes(&[]);
+    let records = parse_dcd(&bytes).expect("parses");
+    assert!(records.is_empty());
+}
+
+#[test]
+fn dcd_with_records_skips_header() {
+    let bytes = disk_log_bytes(&[
+        log_header("dcd_log", "1.0"),
+        Term::Tuple(vec![small_atom("accounts"), integer(1), integer(100)]),
+        Term::Tuple(vec![small_atom("accounts"), integer(2), integer(200)]),
+    ]);
+    let records = parse_dcd(&bytes).expect("parses");
+    assert_eq!(records.len(), 2);
+    assert!(matches!(&records[0], Term::Tuple(t) if t.len() == 3));
+}
+
+#[test]
+fn dcd_bad_kind_surfaces_error() {
+    let bytes = disk_log_bytes(&[log_header("dcl_log", "1.0")]);
+    let err = parse_dcd(&bytes).unwrap_err();
+    match err {
+        MnesiaError::DcdBadHeader { kind, version, .. } => {
+            assert_eq!(
+                kind.as_ref().map(|a| a.as_str().to_string()),
+                Some("dcl_log".into())
+            );
+            assert_eq!(version.as_deref(), Some("1.0"));
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+}
+
+// ----- DCL ----------------------------------------------------------
+
+#[test]
+fn dcl_empty_segment_returns_empty() {
+    let bytes = disk_log_bytes(&[]);
+    let ops = parse_dcl(&bytes).expect("parses");
+    assert!(ops.is_empty());
+}
+
+#[test]
+fn dcl_decodes_every_op_kind() {
+    let header = log_header("dcl_log", "1.0");
+
+    let write_op = Term::Tuple(vec![
+        Term::Tuple(vec![small_atom("accounts"), integer(1)]),
+        Term::Tuple(vec![small_atom("accounts"), integer(1), integer(100)]),
+        small_atom("write"),
+    ]);
+    let delete_op = Term::Tuple(vec![
+        Term::Tuple(vec![small_atom("accounts"), integer(2)]),
+        small_atom("undefined"),
+        small_atom("delete"),
+    ]);
+    let delete_object_op = Term::Tuple(vec![
+        Term::Tuple(vec![small_atom("tags"), small_atom("alpha")]),
+        Term::Tuple(vec![
+            small_atom("tags"),
+            small_atom("alpha"),
+            small_atom("red"),
+        ]),
+        small_atom("delete_object"),
+    ]);
+    let update_counter_op = Term::Tuple(vec![
+        Term::Tuple(vec![small_atom("counters"), integer(1)]),
+        integer(50),
+        small_atom("update_counter"),
+    ]);
+    let clear_table_op = Term::Tuple(vec![
+        Term::Tuple(vec![small_atom("ephemeral"), small_atom("_")]),
+        small_atom("undefined"),
+        small_atom("clear_table"),
+    ]);
+
+    let bytes = disk_log_bytes(&[
+        header,
+        write_op,
+        delete_op,
+        delete_object_op,
+        update_counter_op,
+        clear_table_op,
+    ]);
+    let ops = parse_dcl(&bytes).expect("parses");
+    assert_eq!(ops.len(), 5);
+    assert!(matches!(ops[0], DclOp::Write { .. }));
+    assert!(matches!(ops[1], DclOp::Delete { .. }));
+    assert!(matches!(ops[2], DclOp::DeleteObject { .. }));
+    assert!(matches!(ops[3], DclOp::UpdateCounter { .. }));
+    assert!(matches!(ops[4], DclOp::ClearTable { .. }));
+}
+
+#[test]
+fn dcl_unknown_op_surfaces_error() {
+    let bytes = disk_log_bytes(&[
+        log_header("dcl_log", "1.0"),
+        Term::Tuple(vec![
+            Term::Tuple(vec![small_atom("t"), integer(1)]),
+            small_atom("v"),
+            small_atom("teleport"),
+        ]),
+    ]);
+    let err = parse_dcl(&bytes).unwrap_err();
+    assert!(matches!(err, MnesiaError::DclOpShape { .. }));
+}
+
+#[test]
+fn dcl_bad_kind_surfaces_error() {
+    let bytes = disk_log_bytes(&[log_header("dcd_log", "1.0")]);
+    let err = parse_dcl(&bytes).unwrap_err();
+    assert!(matches!(err, MnesiaError::DclBadHeader { .. }));
+}
+
+#[test]
+fn dcl_op_with_non_atom_tab_surfaces_error() {
+    let bytes = disk_log_bytes(&[
+        log_header("dcl_log", "1.0"),
+        Term::Tuple(vec![
+            Term::Tuple(vec![integer(99), integer(1)]), // Tab is an integer
+            small_atom("v"),
+            small_atom("write"),
+        ]),
+    ]);
+    let err = parse_dcl(&bytes).unwrap_err();
+    assert!(matches!(err, MnesiaError::DclOpShape { .. }));
+}
+
+// ----- cstruct ------------------------------------------------------
+
+/// A schema row that declares all four storage lists empty has no
+/// storage location at all and must be rejected (matches OTP's
+/// `mnesia_schema:verify_cstruct/1`). The schema rows are in DETS
+/// rather than reachable via a public API; we exercise the
+/// `CstructNoStorage` path via a hand-built DETS file is overkill,
+/// so we drive it through `parse_schema` over a synthesised
+/// `schema.DAT`-shaped DETS payload via the disc-only-typical
+/// fixture: that schema's `blobs` row has `disc_only_copies =
+/// [node()]`, so `CstructNoStorage` cannot fire there. The
+/// canonical exercise is in oracle.rs, which loads every schema
+/// row mnesia produced; we are happy to leave the no-storage path
+/// asserted via type-level coverage (`MnesiaError` is a
+/// non_exhaustive enum the matches expand). When a fixture appears
+/// where mnesia genuinely emits a no-storage cstruct (it cannot
+/// today), this test gets a real input.
+#[test]
+fn cstruct_no_storage_variant_exists() {
+    // Smoke test: the variant is constructible and Display-able.
+    let err = MnesiaError::CstructNoStorage {
+        name: "ghost".parse().unwrap(),
+    };
+    let s = format!("{err}");
+    assert!(s.contains("ghost"));
+    assert!(s.contains("no storage location"));
+}
+
+// ----- schema -------------------------------------------------------
+
+#[test]
+fn schema_parse_rejects_non_dets_input() {
+    let bytes = vec![0; 16];
+    let err = parse_schema(&bytes).unwrap_err();
+    assert!(matches!(err, MnesiaError::Schema { .. }));
+}
+
+#[test]
+fn parse_disc_only_surfaces_dets_error_on_garbage() {
+    let bytes = vec![0xff; 16];
+    let err = parse_disc_only(&bytes).unwrap_err();
+    assert!(matches!(err, MnesiaError::DiscOnly { .. }));
+}
+
+// ----- directory walker --------------------------------------------
+
+#[test]
+fn open_rejects_directory_without_schema() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let err = rizer_mnesia::open(tmp.path()).unwrap_err();
+    assert!(matches!(err, MnesiaError::SchemaMissing { .. }));
+}
+
+#[test]
+fn open_disc_copies_typical_walks_schema() {
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/disc-copies-typical");
+    let dir = rizer_mnesia::open(&path).expect("opens");
+    let accounts: Atom = "accounts".parse().unwrap();
+    let cstruct = dir.schema().get(&accounts).expect("accounts in schema");
+    assert_eq!(cstruct.attributes.len(), 3);
+    assert_eq!(cstruct.attributes[0].as_str(), "id");
+    assert_eq!(cstruct.attributes[1].as_str(), "name");
+    assert_eq!(cstruct.attributes[2].as_str(), "balance");
+}
+
+#[test]
+fn open_disc_only_typical_classifies_storage() {
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/disc-only-typical");
+    let dir = rizer_mnesia::open(&path).expect("opens");
+    let blobs: Atom = "blobs".parse().unwrap();
+    let cstruct = dir.schema().get(&blobs).expect("blobs in schema");
+    assert!(matches!(
+        cstruct.storage,
+        rizer_mnesia::Storage::DiscOnlyCopies { .. }
+    ));
+}
+
+#[test]
+fn read_table_unknown_returns_typed_error() {
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/disc-copies-typical");
+    let dir = rizer_mnesia::open(&path).expect("opens");
+    let nope: Atom = "no_such_table".parse().unwrap();
+    let err = dir.read_table(&nope).unwrap_err();
+    assert!(matches!(err, MnesiaError::UnknownTable { .. }));
+}
