@@ -12,6 +12,7 @@
 #![warn(missing_docs)]
 
 mod atom;
+mod atom_quoting;
 mod error;
 mod function_ref;
 mod module_ref;
@@ -22,6 +23,7 @@ mod reference;
 mod type_ref;
 
 pub use atom::{Atom, AtomError};
+pub use atom_quoting::{is_bare_atom_name, is_reserved_word, push_atom_name};
 pub use error::ConstructionError;
 pub use function_ref::FunctionRef;
 pub use module_ref::{

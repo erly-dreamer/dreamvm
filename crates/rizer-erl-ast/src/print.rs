@@ -59,77 +59,15 @@ impl Printer {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Reserved keywords -- must be quoted when used as atom literals
-// ---------------------------------------------------------------------------
-
-fn is_reserved(s: &str) -> bool {
-    matches!(
-        s,
-        "after"
-            | "and"
-            | "andalso"
-            | "band"
-            | "begin"
-            | "bnot"
-            | "bor"
-            | "bsl"
-            | "bsr"
-            | "bxor"
-            | "case"
-            | "catch"
-            | "cond"
-            | "div"
-            | "end"
-            | "fun"
-            | "if"
-            | "let"
-            | "maybe"
-            | "not"
-            | "of"
-            | "or"
-            | "orelse"
-            | "receive"
-            | "rem"
-            | "try"
-            | "when"
-            | "xor"
-    )
-}
-
-/// Check if an atom string can be printed bare (no quotes needed).
-/// Bare atoms match `[a-z][a-zA-Z0-9_@]*` and are not reserved.
-fn is_bare_atom(s: &str) -> bool {
-    if is_reserved(s) {
-        return false;
-    }
-    let mut chars = s.chars();
-    match chars.next() {
-        Some(c) if c.is_ascii_lowercase() => {}
-        _ => return false,
-    }
-    chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '@')
-}
+// Atom-quoting rules (bare-atom predicate, reserved-word check, escape
+// sequences) live once in `rizer_symbols::atom_quoting` per ADR 0004.
+// This crate calls `rizer_symbols::push_atom_name` directly.
 
 /// Print an atom: bare if safe, quoted with `'...'` otherwise.
+///
+/// Delegates to the canonical `rizer_symbols::push_atom_name` helper.
 fn print_atom(p: &mut Printer, atom: &Atom) {
-    let s = atom.as_str();
-    if s.is_empty() || !is_bare_atom(s) {
-        p.push_char('\'');
-        for c in s.chars() {
-            match c {
-                '\'' => p.push("\\'"),
-                '\\' => p.push("\\\\"),
-                '\n' => p.push("\\n"),
-                '\r' => p.push("\\r"),
-                '\t' => p.push("\\t"),
-                other => p.push_char(other),
-            }
-        }
-        p.push_char('\'');
-    } else {
-        p.push(s);
-    }
+    rizer_symbols::push_atom_name(&mut p.buf, atom.as_str());
 }
 
 /// Print a string literal `"..."`. For non-ASCII codepoints, fall back

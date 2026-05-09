@@ -35,10 +35,10 @@ start without explicit go-ahead.**
 
 ## Up next
 
-- **Atom-quoting predicate consolidation.** Four crates
-  (rizer-erl-ast, rizer-spec, rizer-appup, rizer-erl-term)
-  ship their own atom-quoting helper. Extracting to
-  rizer-symbols is the natural next step. ADR 0004 territory.
+- **Cumulative review across the rizer-erl-term + sweep +
+  atom-quoting consolidation chunks.** The pattern that
+  caught seam-issues in phase 6 (per-trio cumulative review
+  on top of per-chunk reviews) earns its place here. Pending.
 - **Phase 7 kickoff** -- `rizer-code-server-model` scope doc
   (paused).
 

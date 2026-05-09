@@ -113,6 +113,22 @@ helpers (`elixir_module_to_erlang_atom`, `erlang_atom_to_elixir_module`,
 `gleam_module_to_erlang_atom`, `erlang_atom_to_gleam_module`),
 `REF_MAX_IDS`, and `Display` / `Debug` impls for all types.
 
+The atom-quoting predicate and source-form printer also live here
+per ADR 0004:
+
+- `is_bare_atom_name(name: &str) -> bool` -- true if `name` can be
+  rendered as a bare (unquoted) atom in Erlang source. Mirrors
+  `erl_scan`'s rules: lowercase ASCII first character, ASCII
+  alphanumerics / `_` / `@` continuation, not a reserved keyword.
+- `is_reserved_word(name: &str) -> bool` -- the OTP-canonical
+  twenty-eight-keyword set per `erl_scan.erl::reserved_word/1`.
+- `push_atom_name(out: &mut String, name: &str)` -- canonical
+  source-form printer: bare if safe, otherwise single-quoted with
+  the standard `\\`, `\'`, `\n`, `\r`, `\t`, `\x{...}` escape
+  sequences. Used by `rizer-erl-ast`, `rizer-erl-term`, `rizer-spec`,
+  and `rizer-appup` (consolidated from per-crate copies that had
+  drifted).
+
 OTP versions targeted: OTP 23+, matching the dist-version-6 stance
 of `rizer-erldist` (see `02-roadmap.md` phase 3).
 

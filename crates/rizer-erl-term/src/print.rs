@@ -68,49 +68,13 @@ fn write_term(term: &Term, out: &mut String) {
     }
 }
 
-fn write_atom(name: &str, out: &mut String) {
-    if needs_quoting(name) {
-        out.push('\'');
-        for c in name.chars() {
-            match c {
-                '\'' => out.push_str("\\'"),
-                '\\' => out.push_str("\\\\"),
-                '\n' => out.push_str("\\n"),
-                '\t' => out.push_str("\\t"),
-                '\r' => out.push_str("\\r"),
-                c if (c as u32) < 32 => {
-                    out.push_str(&format!("\\x{{{:x}}}", c as u32));
-                }
-                c => out.push(c),
-            }
-        }
-        out.push('\'');
-    } else {
-        out.push_str(name);
-    }
-}
-
-/// Returns true if the atom name requires single-quote wrapping per erl_scan rules.
+/// Append an atom name to `out` in source-level Erlang form.
 ///
-/// An atom is unquoted if:
-/// - it starts with a lowercase ASCII letter, and
-/// - every subsequent character is alphanumeric, `_`, or `@`, and
-/// - it is not the empty string.
-pub fn needs_quoting(name: &str) -> bool {
-    if name.is_empty() {
-        return true;
-    }
-    let mut chars = name.chars();
-    let first = chars.next().unwrap();
-    if !first.is_ascii_lowercase() {
-        return true;
-    }
-    for c in chars {
-        if !(c.is_alphanumeric() || c == '_' || c == '@') {
-            return true;
-        }
-    }
-    false
+/// Delegates to the canonical `rizer_symbols::push_atom_name` helper
+/// (ADR 0004). Handles bare-atom predicate, reserved-keyword check, and
+/// the standard escape sequences.
+fn write_atom(name: &str, out: &mut String) {
+    rizer_symbols::push_atom_name(out, name);
 }
 
 fn write_bigint(b: &BigInt, out: &mut String) {

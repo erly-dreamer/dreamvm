@@ -570,69 +570,10 @@ fn push_suspend_timeout(out: &mut String, t: &SuspendTimeout) {
 // Atom printing
 // ---------------------------------------------------------------------------
 
+/// Append an atom to `out`, quoting if necessary. Delegates to the
+/// canonical `rizer_symbols::push_atom_name` helper (ADR 0004).
 fn push_atom(out: &mut String, atom: &Atom) {
-    let s = atom.as_str();
-    if s.is_empty() || !is_bare_atom(s) {
-        out.push('\'');
-        for c in s.chars() {
-            match c {
-                '\'' => out.push_str("\\'"),
-                '\\' => out.push_str("\\\\"),
-                '\n' => out.push_str("\\n"),
-                '\r' => out.push_str("\\r"),
-                '\t' => out.push_str("\\t"),
-                other => out.push(other),
-            }
-        }
-        out.push('\'');
-    } else {
-        out.push_str(s);
-    }
-}
-
-fn is_bare_atom(s: &str) -> bool {
-    if is_reserved(s) {
-        return false;
-    }
-    let mut chars = s.chars();
-    match chars.next() {
-        Some(c) if c.is_ascii_lowercase() => {}
-        _ => return false,
-    }
-    chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '@')
-}
-
-fn is_reserved(s: &str) -> bool {
-    matches!(
-        s,
-        "after"
-            | "and"
-            | "andalso"
-            | "band"
-            | "begin"
-            | "bnot"
-            | "bor"
-            | "bsl"
-            | "bsr"
-            | "bxor"
-            | "case"
-            | "catch"
-            | "cond"
-            | "div"
-            | "end"
-            | "fun"
-            | "if"
-            | "let"
-            | "maybe"
-            | "not"
-            | "of"
-            | "or"
-            | "orelse"
-            | "receive"
-            | "rem"
-            | "try"
-            | "when"
-    )
+    rizer_symbols::push_atom_name(out, atom.as_str());
 }
 
 // ---------------------------------------------------------------------------
