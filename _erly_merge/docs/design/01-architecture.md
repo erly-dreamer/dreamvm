@@ -46,7 +46,7 @@ rizer-beam-diff   rizer-epmd   rizer-appup          <- layer 3: small diffs /
                           rizer-rollout                         (rollout deferred)
 
 rizer-app-resource  rizer-crashdump  rizer-trace-events  <- layer 2-3: .app / crash
-rizer-config        rizer-fprof      rizer-dets               dump / trace events /
+rizer-config        rizer-profiling  rizer-dets               dump / trace events /
 rizer-disk-log                                               config / profiling / DETS
 
 rizer-mnesia  rizer-ttb  rizer-project-probe         <- layer 3-4: Mnesia /
@@ -61,8 +61,8 @@ rizer-core-erlang      rizer-project                <- layer 3: Core Erlang AST 
 
 (anticipated; tool-builder test applies as for all crates)
    rizer-behaviours  rizer-edoc  rizer-exdoc        <- layer 3-4: behaviour analysis /
-   rizer-project-lock                                            doc extraction /
-                                                                lock file parsing
+   rizer-elixir-ast  rizer-project-lock                         doc extraction /
+                                                                Elixir AST / lock files
    rizer-ets-snapshot                               <- layer 2: ETS snapshot reader
    rizer-diagnostics                                <- layer 2: shared diagnostic model
    rizer-xref  rizer-callgraph  rizer-types         <- layer 5+ (analysis pipeline)

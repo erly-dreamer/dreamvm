@@ -554,6 +554,23 @@ is Elixir source format; rebar.lock is Erlang terms.
 checkers, dependency-graph tools that need pinned versions
 without a running build tool.
 
+### `rizer-elixir-ast`
+
+Elixir quoted expression AST. Elixir source compiles through a
+macro-expansion stage that produces `{form, meta, args}` tuples
+-- the "quoted" representation from `Code.string_to_quoted/2`.
+This is distinct from Erlang's abstract format: it is Elixir's
+native AST before compilation to Erlang, carrying macro
+provenance and Elixir-specific node shapes. Reference: the
+Elixir `Code` module and `lib/elixir/lib/code/` in the Elixir
+source.
+
+**Depends on:** `rizer-source` (source text and spans),
+`rizer-etf` (for binary-encoded AST payloads from Dbgi).
+
+**Consumer profile:** Elixir-specific analysis tools, macro
+expansion tracers, Elixir-aware linters and refactoring tools.
+
 ## Phase 9 -- format coverage, forensics, and observability
 
 The formats the OTP ecosystem produces and consumes that are not
@@ -673,17 +690,26 @@ frame parsing), `rizer-erldist-blocking` (transport).
 **Consumer profile:** live monitoring tools, CI test-failure
 trace inspectors, interactive post-mortem tools.
 
-### `rizer-fprof`
+### `rizer-profiling`
 
-fprof profiling output reader. `fprof:analyse([{dest, FileName}])`
-writes an Erlang-term file; this crate parses the term structure
-into typed call-graph, process, and entry values. Reference:
-`lib/tools/src/fprof.erl`.
+Output format readers for OTP's three profilers. Each produces
+structured Erlang terms; this crate parses those shapes into
+typed values.
+
+- **fprof:** `fprof:analyse([{dest, FileName}])` writes an
+  Erlang-term file; parsed into typed call-graph, process, and
+  entry values. Reference: `lib/tools/src/fprof.erl`.
+- **eprof:** `eprof:analyze(procs, [{dest, File}])` writes per-
+  process timing data; parsed into typed per-function timing
+  values. Reference: `lib/tools/src/eprof.erl`.
+- **cprof:** `cprof:analyse/0` returns a term list (not a file);
+  the data shape is well-defined and surfaced as typed values.
+  Reference: `lib/tools/src/cprof.erl`.
 
 **Depends on:** `rizer-erl-term`.
 
 **Consumer profile:** performance analysis tooling, flamegraph
-generators, regression detectors built on fprof output.
+generators, regression detectors, profiling result aggregators.
 
 ### `rizer-project-probe`
 
@@ -835,6 +861,14 @@ A `rizer-otp-harness` (test-only feature, not a published crate)
 spins up an OTP subprocess for differential tests. Lands alongside
 the first crate that wants differential testing (`rizer-etf`).
 
+**Multi-OTP version fixture support.** Several crates defer
+fixtures against OTP versions other than the pinned `mise.toml`
+version (e.g. pre-OTP-28 compressed-LitT in rizer-beam-format).
+The blocker is xtask infrastructure that regenerates
+version-tagged fixture sets on demand: `cargo xtask
+gen-<crate>-fixtures --otp 26`. Lands as a focused xtask chunk
+before the deferred multi-version fixtures can be generated.
+
 ### LSP
 
 Not on the roadmap. If a rizer LSP server emerges, it pulls on
@@ -880,6 +914,7 @@ crates. See that section for scope and consumer profiles.
 | `rizer-behaviours`             | 4    | 8     | anticipated |
 | `rizer-edoc`                   | 3    | 8     | anticipated |
 | `rizer-exdoc`                  | 3    | 8     | anticipated |
+| `rizer-elixir-ast`             | 3    | 8     | anticipated |
 | `rizer-project-lock`           | 4    | 8     | anticipated |
 | `rizer-crashdump`              | 3    | 7.5   | ready (v0.1)                |
 | `rizer-trace-events`           | 3    | 9     | ready (v0.1) |
@@ -890,7 +925,7 @@ crates. See that section for scope and consumer profiles.
 | `rizer-mnesia`                 | 3    | 9     | anticipated |
 | `rizer-ttb`                    | 4    | 9     | anticipated |
 | `rizer-tracer-client`          | 6    | 9     | anticipated |
-| `rizer-fprof`                  | 3    | 9     | anticipated |
+| `rizer-profiling`              | 3    | 9     | anticipated |
 | `rizer-project-probe`          | 4    | 9     | anticipated |
 | `rizer-diagnostics`            | 2    | 10    | anticipated |
 | `rizer-callgraph`              | 5    | 10    | anticipated |
