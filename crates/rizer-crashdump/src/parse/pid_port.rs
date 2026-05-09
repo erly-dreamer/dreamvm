@@ -30,7 +30,7 @@ pub fn parse_pid(raw: &str, local_node: &Atom) -> Option<Pid> {
     let _node_id: u32 = parts.next()?.parse().ok()?;
     let id: u32 = parts.next()?.parse().ok()?;
     let serial: u32 = parts.next()?.parse().ok()?;
-    Pid::new(local_node.clone(), id, serial, CRASHDUMP_CREATION).ok()
+    Some(Pid::new(local_node.clone(), id, serial, CRASHDUMP_CREATION))
 }
 
 /// Parse `#Port<node_id.id>` into a `Port`.
@@ -41,7 +41,7 @@ pub fn parse_port(raw: &str, local_node: &Atom) -> Option<Port> {
     let mut parts = inner.splitn(2, '.');
     let _node_id: u64 = parts.next()?.parse().ok()?;
     let id: u64 = parts.next()?.parse().ok()?;
-    Port::new(local_node.clone(), id, CRASHDUMP_CREATION).ok()
+    Some(Port::new(local_node.clone(), id, CRASHDUMP_CREATION))
 }
 
 /// Parse a space-separated pid list (used by port `Links:` lines).

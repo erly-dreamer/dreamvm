@@ -3,7 +3,6 @@
 use std::fmt;
 
 use crate::Atom;
-use crate::ConstructionError;
 
 /// An Erlang port identifier in the canonical OTP-26
 /// `V4_PORT_EXT` shape (tag 120).
@@ -13,30 +12,26 @@ use crate::ConstructionError;
 ///
 /// ## Invariants
 ///
-/// - `creation` is never zero. Zero is reserved by OTP; the
-///   [`Port::new`] constructor rejects it with
-///   [`ConstructionError::ReservedCreation`].
+/// - `creation` is `u32`; any value is accepted. OTP emits
+///   `creation = 0` for local-encoding fast paths (see ADR
+///   0012); rejecting it would recast a valid wire-format
+///   value as corruption.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Port {
     /// The originating node's atom.
     node: Atom,
     /// 64-bit big-endian unsigned identifier.
     id: u64,
-    /// 32-bit big-endian unsigned creation. Never zero.
+    /// 32-bit big-endian unsigned creation. Zero is valid (see
+    /// ADR 0012).
     creation: u32,
 }
 
 impl Port {
     /// Construct a [`Port`] from its canonical OTP-26 fields.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ConstructionError::ReservedCreation`] if `creation == 0`.
-    pub fn new(node: Atom, id: u64, creation: u32) -> Result<Self, ConstructionError> {
-        if creation == 0 {
-            return Err(ConstructionError::ReservedCreation);
-        }
-        Ok(Self { node, id, creation })
+    /// Total: every combination of inputs produces a [`Port`].
+    pub fn new(node: Atom, id: u64, creation: u32) -> Self {
+        Self { node, id, creation }
     }
 
     /// The originating node's atom.
@@ -49,7 +44,9 @@ impl Port {
         self.id
     }
 
-    /// The 32-bit creation value. Always non-zero.
+    /// The 32-bit creation value. Zero indicates a
+    /// local-encoding fast path (see ADR 0012); any non-zero
+    /// value identifies a distributed node incarnation.
     pub fn creation(&self) -> u32 {
         self.creation
     }

@@ -28,13 +28,12 @@ fn default_flags() -> DFlags {
 
 /// A local identity with the given name, creation, and role.
 fn local_identity(name: &str, creation: u32, role: HandshakeRole) -> HandshakeIdentity {
-    HandshakeIdentity::try_new(
+    HandshakeIdentity::new(
         NodeName::parse(name).expect("valid node name"),
         creation,
         role,
         default_flags(),
     )
-    .expect("creation != 0")
 }
 
 fn node(name: &str) -> NodeName {
@@ -196,13 +195,12 @@ fn encode_send_name_with_published_only_flag() {
     let name = "node@example.com";
 
     let (_, send_bytes) = Handshake::with_initiate_challenge(
-        HandshakeIdentity::try_new(
+        HandshakeIdentity::new(
             node("node@example.com"),
             creation,
             HandshakeRole::Initiator,
             flags,
-        )
-        .expect("creation != 0"),
+        ),
         node("peer@host"),
         "secret",
         1,
@@ -1084,13 +1082,12 @@ fn mandatory_25_digest_expands_before_negotiation() {
             | DFlag::V4Nc.bits(),
     );
 
-    let init_id = HandshakeIdentity::try_new(
+    let init_id = HandshakeIdentity::new(
         node("init@host"),
         1,
         HandshakeRole::Initiator,
         initiator_dflags,
-    )
-    .expect("creation != 0");
+    );
     let acc_id = local_identity("acc@host", 2, HandshakeRole::Acceptor);
 
     let (mut initiator, init_bytes) =

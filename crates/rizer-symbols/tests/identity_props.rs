@@ -13,9 +13,11 @@ fn atom(s: &str) -> Atom {
     s.parse().expect("valid atom")
 }
 
-// Arbitrary non-zero u32 for creation values.
+// Arbitrary u32 for creation values. Zero is valid per ADR
+// 0012 (OTP emits creation=0 for local-encoding fast paths and
+// non-distributed nodes).
 fn arb_creation() -> impl Strategy<Value = u32> {
-    1u32..=u32::MAX
+    any::<u32>()
 }
 
 // Arbitrary node name string (no @ or whitespace) for proptest.
@@ -31,17 +33,21 @@ fn arb_name_part() -> impl Strategy<Value = String> {
 #[test]
 fn pid_new_roundtrip() {
     let node = atom("nonode@nohost");
-    let pid = Pid::new(node.clone(), 42, 7, 3).expect("valid pid");
+    let pid = Pid::new(node.clone(), 42, 7, 3);
     assert_eq!(pid.node(), &node);
     assert_eq!(pid.id(), 42);
     assert_eq!(pid.serial(), 7);
     assert_eq!(pid.creation(), 3);
 }
 
+/// `creation = 0` is accepted per ADR 0012. OTP emits it for
+/// local-encoding fast paths and for non-distributed nodes;
+/// rejecting it would recast a valid wire-format value as
+/// corruption.
 #[test]
-fn pid_creation_zero_rejected() {
-    let result = Pid::new(atom("foo@bar"), 1, 0, 0);
-    assert_eq!(result, Err(ConstructionError::ReservedCreation));
+fn pid_creation_zero_accepted() {
+    let pid = Pid::new(atom("foo@bar"), 1, 0, 0);
+    assert_eq!(pid.creation(), 0);
 }
 
 proptest! {
@@ -52,8 +58,7 @@ proptest! {
         creation in arb_creation(),
     ) {
         let node = atom("test@host");
-        let pid = Pid::new(node.clone(), id, serial, creation)
-            .expect("non-zero creation must succeed");
+        let pid = Pid::new(node.clone(), id, serial, creation);
         prop_assert_eq!(pid.id(), id);
         prop_assert_eq!(pid.serial(), serial);
         prop_assert_eq!(pid.creation(), creation);
@@ -61,51 +66,40 @@ proptest! {
     }
 }
 
-proptest! {
-    #[test]
-    fn pid_creation_zero_always_rejected(
-        id in any::<u32>(),
-        serial in any::<u32>(),
-    ) {
-        let result = Pid::new(atom("foo@bar"), id, serial, 0);
-        prop_assert_eq!(result, Err(ConstructionError::ReservedCreation));
-    }
-}
-
 // Pid ordering is lexicographic over (node, id, serial, creation).
 // Verify that the derived Ord is stable and consistent with field comparison.
 #[test]
 fn pid_ord_by_node_first() {
-    let a = Pid::new(atom("aaa@host"), 1, 0, 1).unwrap();
-    let b = Pid::new(atom("bbb@host"), 0, 0, 1).unwrap();
+    let a = Pid::new(atom("aaa@host"), 1, 0, 1);
+    let b = Pid::new(atom("bbb@host"), 0, 0, 1);
     assert!(a < b, "node atom dominates ordering");
 }
 
 #[test]
 fn pid_ord_by_id_second() {
-    let a = Pid::new(atom("same@host"), 1, 0, 1).unwrap();
-    let b = Pid::new(atom("same@host"), 2, 0, 1).unwrap();
+    let a = Pid::new(atom("same@host"), 1, 0, 1);
+    let b = Pid::new(atom("same@host"), 2, 0, 1);
     assert!(a < b, "id is second ordering key");
 }
 
 #[test]
 fn pid_ord_by_serial_third() {
-    let a = Pid::new(atom("same@host"), 1, 0, 1).unwrap();
-    let b = Pid::new(atom("same@host"), 1, 1, 1).unwrap();
+    let a = Pid::new(atom("same@host"), 1, 0, 1);
+    let b = Pid::new(atom("same@host"), 1, 1, 1);
     assert!(a < b, "serial is third ordering key");
 }
 
 #[test]
 fn pid_ord_by_creation_fourth() {
-    let a = Pid::new(atom("same@host"), 1, 0, 1).unwrap();
-    let b = Pid::new(atom("same@host"), 1, 0, 2).unwrap();
+    let a = Pid::new(atom("same@host"), 1, 0, 1);
+    let b = Pid::new(atom("same@host"), 1, 0, 2);
     assert!(a < b, "creation is fourth ordering key");
 }
 
 #[test]
 fn pid_ord_equal_fields_equal() {
-    let a = Pid::new(atom("node@host"), 42, 7, 3).unwrap();
-    let b = Pid::new(atom("node@host"), 42, 7, 3).unwrap();
+    let a = Pid::new(atom("node@host"), 42, 7, 3);
+    let b = Pid::new(atom("node@host"), 42, 7, 3);
     assert_eq!(a.cmp(&b), std::cmp::Ordering::Equal);
 }
 
@@ -116,16 +110,17 @@ fn pid_ord_equal_fields_equal() {
 #[test]
 fn port_new_roundtrip() {
     let node = atom("nonode@nohost");
-    let port = Port::new(node.clone(), 99, 5).expect("valid port");
+    let port = Port::new(node.clone(), 99, 5);
     assert_eq!(port.node(), &node);
     assert_eq!(port.id(), 99);
     assert_eq!(port.creation(), 5);
 }
 
+/// `creation = 0` is accepted per ADR 0012.
 #[test]
-fn port_creation_zero_rejected() {
-    let result = Port::new(atom("foo@bar"), 1, 0);
-    assert_eq!(result, Err(ConstructionError::ReservedCreation));
+fn port_creation_zero_accepted() {
+    let port = Port::new(atom("foo@bar"), 1, 0);
+    assert_eq!(port.creation(), 0);
 }
 
 proptest! {
@@ -135,19 +130,10 @@ proptest! {
         creation in arb_creation(),
     ) {
         let node = atom("test@host");
-        let port = Port::new(node.clone(), id, creation)
-            .expect("non-zero creation must succeed");
+        let port = Port::new(node.clone(), id, creation);
         prop_assert_eq!(port.id(), id);
         prop_assert_eq!(port.creation(), creation);
         prop_assert_eq!(port.node(), &node);
-    }
-}
-
-proptest! {
-    #[test]
-    fn port_creation_zero_always_rejected(id in any::<u64>()) {
-        let result = Port::new(atom("foo@bar"), id, 0);
-        prop_assert_eq!(result, Err(ConstructionError::ReservedCreation));
     }
 }
 
@@ -171,10 +157,11 @@ fn ref_new_roundtrip_max_ids() {
     assert_eq!(r.ids(), &ids[..]);
 }
 
+/// `creation = 0` is accepted per ADR 0012.
 #[test]
-fn ref_creation_zero_rejected() {
-    let result = Ref::new(atom("foo@bar"), 0, &[1]);
-    assert_eq!(result, Err(ConstructionError::ReservedCreation));
+fn ref_creation_zero_accepted() {
+    let r = Ref::new(atom("foo@bar"), 0, &[1]).expect("creation=0 is valid");
+    assert_eq!(r.creation(), 0);
 }
 
 #[test]
@@ -222,16 +209,6 @@ proptest! {
         prop_assert_eq!(r.ids(), expected);
         prop_assert_eq!(r.creation(), creation);
         prop_assert_eq!(r.node(), &node);
-    }
-}
-
-proptest! {
-    #[test]
-    fn ref_creation_zero_always_rejected(
-        ids in proptest::collection::vec(any::<u32>(), 1..=REF_MAX_IDS),
-    ) {
-        let result = Ref::new(atom("foo@bar"), 0, &ids);
-        prop_assert_eq!(result, Err(ConstructionError::ReservedCreation));
     }
 }
 

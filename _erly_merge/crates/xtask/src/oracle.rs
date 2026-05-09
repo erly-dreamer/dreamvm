@@ -2747,9 +2747,12 @@ const TRACE_EVENTS_FIXTURE_DIR_REL: &str = "crates/rizer-trace-events/tests/fixt
 /// Erlang escript source that generates a single trace fixture.
 /// The first argument selects which scenario to run; the second is the output
 /// file path.
-// The escript uses -sname to start a named node so pids carry non-zero creation
-// (required for rizer-symbols Pid::new). Without distribution, pids have creation=0
-// which rizer-etf/rizer-symbols reject.
+// The escript uses -sname to start a named node so the recorded
+// pids carry non-zero creation, matching the typical real-world
+// scenario where trace recordings come from distributed nodes.
+// Non-distributed (creation=0) recordings are now accepted (ADR
+// 0012); -sname is retained because it produces fixtures more
+// representative of typical production traces.
 const TRACE_EVENTS_GEN_ERL: &str = r#"#!/usr/bin/env escript
 %%! -noshell -sname rizer_trace_gen
 main([Scenario, OutFile]) ->
@@ -4144,10 +4147,6 @@ main([Scenario, DestDir]) ->
 run(single_node_typical, DestDir) ->
     %% TTB writes the session in cwd; cd into a temp staging dir,
     %% then move the produced session-dir contents into DestDir.
-    %% Start net_kernel so pids in the .ti file have creation>0
-    %% (rizer-symbols rejects creation==0 as reserved per OTP
-    %% docs; non-distributed escripts produce creation==0 pids).
-    {ok, _} = net_kernel:start([rizer_ttb_fixture, shortnames]),
     Stage = filename:join(DestDir, "_stage"),
     ok = filelib:ensure_dir(filename:join(Stage, "x")),
     {ok, Cwd0} = file:get_cwd(),
@@ -4393,10 +4392,6 @@ main([Scenario, DestFile]) ->
     ok.
 
 run(prime_fold_typical, DestFile) ->
-    %% Start net_kernel so pids in the trace have creation>0
-    %% (rizer-symbols rejects creation==0 as reserved per OTP
-    %% docs; non-distributed escripts produce creation==0 pids).
-    {ok, _} = net_kernel:start([rizer_fprof_fixture, shortnames]),
     Stage = filename:dirname(DestFile),
     StagedTrace = filename:join(Stage, "fprof.trace"),
     %% Build the worker module dynamically so the fixture is

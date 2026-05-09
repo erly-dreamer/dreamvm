@@ -509,17 +509,13 @@ conversion is needed at this layer.
   stream rather than disk file) is different and the streaming
   adapter is the missing piece. *Engineering reason:* sans-io
   by design; the streaming adapter has not landed yet.
-- **Non-distributed-node pids (creation=0).** When `erlang:trace/3` runs on
-  a node started without distribution (`-noshell` with no `-sname`/`-name`),
-  OTP encodes pids with `creation=0` in `NEW_PID_EXT`. The `rizer-symbols`
-  `Pid::new` constructor rejects `creation=0` (per the invariant that
-  zero is reserved by OTP for distribution-internal use). Traces from
-  non-distributed nodes will surface as `TraceError::Etf(ReservedCreation)`.
-  Consumers can filter these errors or regenerate fixtures with `-sname`.
-  *Engineering reason:* fixing `creation=0` acceptance requires a policy
-  decision in `rizer-symbols` that crosses crate boundaries; the fixture
-  generator uses `-sname` to avoid this in practice. Tracked for the
-  `rizer-symbols` 1.0 sweep.
+- **Non-distributed-node pids (creation=0): resolved.** ADR 0012
+  relaxed `rizer-symbols::Pid::new` to accept creation=0; OTP emits
+  creation=0 deliberately for local-encoding fast paths and for
+  non-distributed nodes. Traces from non-distributed nodes now
+  decode cleanly. The fixture generator still uses `-sname` because
+  it produces fixtures more representative of typical production
+  recordings, not because creation=0 fails.
 - **Older trace-file dialects (pre-OTP-22).** Trace tag set is
   effectively stable from OTP 22 forward; older OTP versions
   emit subtly different tag spellings (e.g. `gc_start` vs

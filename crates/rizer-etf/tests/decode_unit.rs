@@ -407,7 +407,7 @@ fn new_pid_ext() {
     v.extend_from_slice(&100u32.to_be_bytes()); // id
     v.extend_from_slice(&0u32.to_be_bytes()); // serial
     v.extend_from_slice(&1u32.to_be_bytes()); // creation (non-zero)
-    let pid = Pid::new(atom("nonode@nohost"), 100, 0, 1).unwrap();
+    let pid = Pid::new(atom("nonode@nohost"), 100, 0, 1);
     assert_eq!(decode_with_prefix(&with_prefix(v)).unwrap(), Term::Pid(pid));
 }
 
@@ -420,22 +420,21 @@ fn pid_ext_widens_creation() {
     v.extend_from_slice(&5u32.to_be_bytes()); // id
     v.extend_from_slice(&0u32.to_be_bytes()); // serial
     v.push(0b11111101u8); // creation byte; low 2 bits = 0b01 = 1
-    let pid = Pid::new(atom("nonode@nohost"), 5, 0, 1).unwrap();
+    let pid = Pid::new(atom("nonode@nohost"), 5, 0, 1);
     assert_eq!(decode_with_prefix(&with_prefix(v)).unwrap(), Term::Pid(pid));
 }
 
+/// `creation = 0` is accepted per ADR 0012. OTP emits it for
+/// local-encoding fast paths and for non-distributed nodes.
 #[test]
-fn pid_reserved_creation_rejected() {
-    // creation = 0 must be rejected
+fn pid_creation_zero_accepted() {
     let mut v = vec![88];
     v.extend_from_slice(&make_node_utf8_atom("nonode@nohost"));
-    v.extend_from_slice(&0u32.to_be_bytes()); // id
+    v.extend_from_slice(&7u32.to_be_bytes()); // id
     v.extend_from_slice(&0u32.to_be_bytes()); // serial
     v.extend_from_slice(&0u32.to_be_bytes()); // creation = 0
-    assert_eq!(
-        decode_with_prefix(&with_prefix(v)).unwrap_err(),
-        DecodeError::ReservedCreation
-    );
+    let pid = Pid::new(atom("nonode@nohost"), 7, 0, 0);
+    assert_eq!(decode_with_prefix(&with_prefix(v)).unwrap(), Term::Pid(pid));
 }
 
 #[test]
@@ -445,7 +444,7 @@ fn v4_port_ext() {
     v.extend_from_slice(&make_node_utf8_atom("nonode@nohost"));
     v.extend_from_slice(&999u64.to_be_bytes()); // id
     v.extend_from_slice(&2u32.to_be_bytes()); // creation
-    let port = Port::new(atom("nonode@nohost"), 999, 2).unwrap();
+    let port = Port::new(atom("nonode@nohost"), 999, 2);
     assert_eq!(
         decode_with_prefix(&with_prefix(v)).unwrap(),
         Term::Port(port)
@@ -459,7 +458,7 @@ fn new_port_ext_widens_to_v4() {
     v.extend_from_slice(&make_node_utf8_atom("nonode@nohost"));
     v.extend_from_slice(&42u32.to_be_bytes()); // id (widens to u64)
     v.extend_from_slice(&3u32.to_be_bytes()); // creation
-    let port = Port::new(atom("nonode@nohost"), 42u64, 3).unwrap();
+    let port = Port::new(atom("nonode@nohost"), 42u64, 3);
     assert_eq!(
         decode_with_prefix(&with_prefix(v)).unwrap(),
         Term::Port(port)
@@ -584,7 +583,7 @@ fn new_fun_ext_basic() {
     v.extend_from_slice(&size.to_be_bytes());
     v.extend_from_slice(&payload);
 
-    let expected_pid = Pid::new(atom("nonode@nohost"), 0, 0, 1).unwrap();
+    let expected_pid = Pid::new(atom("nonode@nohost"), 0, 0, 1);
     let expected = Term::NewFun(NewFun {
         size,
         arity: 2,

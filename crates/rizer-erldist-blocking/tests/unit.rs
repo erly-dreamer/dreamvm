@@ -76,13 +76,12 @@ fn test_digest(cookie: &str, challenge: u32) -> [u8; 16] {
 // ---------------------------------------------------------------------------
 
 fn local_identity() -> HandshakeIdentity {
-    HandshakeIdentity::try_new(
+    HandshakeIdentity::new(
         NodeName::parse("local@127.0.0.1").expect("valid"),
         1,
         HandshakeRole::Initiator,
         DFlags::default(),
     )
-    .expect("creation != 0")
 }
 
 fn peer_name() -> NodeName {
@@ -618,8 +617,12 @@ fn write_buffer_full() {
     use rizer_etf::Term;
     use rizer_symbols::{Atom, Pid};
 
-    let from_pid =
-        Pid::new("local@127.0.0.1".parse::<Atom>().expect("atom"), 0, 0, 1).expect("pid");
+    let from_pid = Pid::new(
+        "local@127.0.0.1".parse::<Atom>().expect("valid atom"),
+        0,
+        0,
+        1,
+    );
     let to_name = "rex".parse::<Atom>().expect("atom");
     let big_payload = Term::Binary(vec![0u8; 600]);
     let msg = DistMessage::RegSend {
@@ -640,7 +643,12 @@ fn write_buffer_full() {
     // the cap -- but never with a different error).
     let small_payload = Term::Binary(vec![0u8; 4]);
     let small_msg = DistMessage::RegSend {
-        from: Pid::new("local@127.0.0.1".parse::<Atom>().expect("atom"), 0, 0, 1).expect("pid"),
+        from: Pid::new(
+            "local@127.0.0.1".parse::<Atom>().expect("valid atom"),
+            0,
+            0,
+            1,
+        ),
         to_name: "rex".parse::<Atom>().expect("atom"),
         message: small_payload,
     };
@@ -698,8 +706,12 @@ fn close_flushes_pending_writes() {
     use rizer_etf::Term;
     use rizer_symbols::{Atom, Pid};
 
-    let from_pid =
-        Pid::new("local@127.0.0.1".parse::<Atom>().expect("atom"), 0, 0, 1).expect("pid");
+    let from_pid = Pid::new(
+        "local@127.0.0.1".parse::<Atom>().expect("valid atom"),
+        0,
+        0,
+        1,
+    );
     let to_name = "rex".parse::<Atom>().expect("atom");
     let msg = DistMessage::RegSend {
         from: from_pid,

@@ -181,13 +181,12 @@ pub fn open(conn: &ConnectionArgs) -> Result<(DistConnection, Rpc, Duration), Cl
 
     let opts = build_connect_options(conn, &epmd_host, epmd_port);
 
-    let local = HandshakeIdentity::try_new(
+    let local = HandshakeIdentity::new(
         local_name.clone(),
         1,
         HandshakeRole::Initiator,
         DFlags::default(),
-    )
-    .map_err(|e| CliError::io(format!("could not create local handshake identity: {e}")))?;
+    );
 
     let dist_conn =
         connect(&local, &peer, &cookie, &opts).map_err(|e| CliError::io(format!("{e}")))?;

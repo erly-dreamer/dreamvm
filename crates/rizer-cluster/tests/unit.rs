@@ -45,7 +45,7 @@ fn atom(s: &str) -> Atom {
 
 fn test_pid() -> Pid {
     let node = atom("rizer@host");
-    Pid::new(node, 1, 0, 1).expect("creation non-zero")
+    Pid::new(node, 1, 0, 1)
 }
 
 fn test_ref() -> Ref {

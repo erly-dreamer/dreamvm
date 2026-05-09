@@ -718,25 +718,31 @@ own)` callgraph computation) and the analysis-text reader
 are deferred to a follow-on release with engineering
 reasons; see `docs/crates/rizer-fprof.md` Out-of-scope.
 
-### `rizer-profiling`
+### `rizer-eprof`
 
-Output format readers for OTP's text-output profilers --
-`eprof` and `cprof`. fprof's analysis text (and its trace
-binary) live under `rizer-fprof`; this crate covers the
-remaining two.
-
-- **eprof:** `eprof:analyze(procs, [{dest, File}])` writes per-
-  process timing data; parsed into typed per-function timing
-  values. Reference: `lib/tools/src/eprof.erl`.
-- **cprof:** `cprof:analyse/0` returns a term list (not a file);
-  the data shape is well-defined and surfaced as typed values.
-  Reference: `lib/tools/src/cprof.erl`.
+Reader for `eprof:analyze(procs, [{dest, File}])` text output.
+`eprof` writes per-process, per-function timing data to a text
+file; this crate parses that output into typed per-function
+timing values. Reference: `lib/tools/src/eprof.erl`.
 
 **Depends on:** `rizer-erl-term`.
 
 **Consumer profile:** performance analysis tooling, regression
-detectors, profiling result aggregators that want eprof/cprof
-data alongside fprof recordings.
+detectors, profiling result aggregators that want eprof data
+alongside fprof recordings.
+
+### `rizer-cprof`
+
+Reader for `cprof:analyse/0` term-list output. `cprof:analyse/0`
+returns a structured term list (not a file); this crate decodes
+that shape into typed per-module, per-function call-count values.
+Reference: `lib/tools/src/cprof.erl`.
+
+**Depends on:** `rizer-erl-term`.
+
+**Consumer profile:** performance analysis tooling, call-count
+auditors, profiling result aggregators that want cprof data
+alongside fprof and eprof recordings.
 
 ### `rizer-project-probe`
 
@@ -958,7 +964,8 @@ crates. See that section for scope and consumer profiles.
 | `rizer-ttb`                    | 4    | 9     | v0.1 ready  |
 | `rizer-fprof`                  | 3    | 9     | v0.1 ready  |
 | `rizer-tracer-client`          | 6    | 9     | anticipated |
-| `rizer-profiling`              | 3    | 9     | anticipated |
+| `rizer-eprof`                  | 3    | 9     | anticipated |
+| `rizer-cprof`                  | 3    | 9     | anticipated |
 | `rizer-project-probe`          | 4    | 9     | anticipated |
 | `rizer-diagnostics`            | 2    | 10    | v0.1 ready  |
 | `rizer-callgraph`              | 5    | 10    | v0.1 ready  |

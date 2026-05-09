@@ -109,23 +109,6 @@ runs.
   `rizer-types` provides typed-lattice support. Details in
   `docs/crates/rizer-spec-diff.md` Deferred section.
 
-- **`Pid` creation==0 rejection in rizer-symbols.** Discovered
-  while landing rizer-ttb v0.1: real OTP nodes that have not
-  started `net_kernel` produce pids with `creation==0`. Our
-  rizer-symbols `Pid::new` rejects them as
-  `ConstructionError::ReservedCreation`, citing the OTP doc
-  reservation. The reality is that the distribution layer
-  populates a non-zero creation only after `net_kernel:start`;
-  short-lived non-distributed nodes (escripts, single-node
-  TTB recordings, isolated dev shells) emit creation==0 pids
-  routinely. Two options: (a) relax `Pid::new` to accept
-  creation==0 with a marker on `Pid` (e.g.
-  `is_pre_distribution`); (b) keep the strict invariant and
-  document the workaround (start net_kernel before recording).
-  v0.1 of rizer-ttb takes (b) and starts net_kernel in the
-  fixture generator. ADR earned when a second consumer
-  surfaces the same issue or when relaxing the invariant
-  would simplify a real workload.
 Crate-specific open questions live in the *Open questions*
 section of each crate's scope doc under `docs/crates/`. Pull
 the relevant scope doc when working on that crate; the

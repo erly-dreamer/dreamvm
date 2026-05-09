@@ -7,7 +7,7 @@ fn atom(s: &str) -> Atom {
 }
 
 fn pid(name: &str, id: u32) -> Pid {
-    Pid::new(atom(name), id, 0, 1).expect("valid pid")
+    Pid::new(atom(name), id, 0, 1)
 }
 
 #[test]

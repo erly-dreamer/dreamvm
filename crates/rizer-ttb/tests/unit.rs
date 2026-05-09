@@ -29,8 +29,12 @@ fn frame_short(term: &Term) -> Vec<u8> {
 }
 
 fn make_pid() -> Pid {
-    // creation must be > 0; OTP reserves 0 as "uninitialised".
-    Pid::new("nonode@nohost".parse().unwrap(), 0, 0, 1).unwrap()
+    Pid::new(
+        "nonode@nohost".parse::<Atom>().expect("valid atom"),
+        0,
+        0,
+        1,
+    )
 }
 
 #[test]
@@ -142,11 +146,11 @@ fn open_single_node_typical_returns_one_node() {
     let session = rizer_ttb::open(&path).expect("opens");
     assert_eq!(session.nodes().len(), 1);
     let node: &Atom = &session.nodes()[0].node;
-    // The fixture is generated under net_kernel so the node has
-    // a hostname suffix (`<short>@<host>`). The exact hostname
-    // varies per generation host; we just assert the prefix.
-    assert!(
-        node.as_str().starts_with("rizer_ttb_fixture@"),
+    // The fixture is generated without net_kernel, so the node is
+    // the default non-distributed node name.
+    assert_eq!(
+        node.as_str(),
+        "nonode@nohost",
         "unexpected node atom: {node}"
     );
 }

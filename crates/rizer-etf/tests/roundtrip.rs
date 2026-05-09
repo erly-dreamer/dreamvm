@@ -107,18 +107,21 @@ fn arb_bit_binary() -> impl Strategy<Value = Term> {
 // Pid / Port / Ref strategies (valid construction only)
 // ---------------------------------------------------------------------------
 
+// Creation ranges include 0 per ADR 0012: OTP emits creation=0
+// for local-encoding fast paths, so the encoder/decoder must
+// round-trip cleanly through it.
 fn arb_pid() -> impl Strategy<Value = Term> {
-    (arb_atom(), 0u32..=0xFFFF, 0u32..=0xFFFF, 1u32..=100).prop_map(
+    (arb_atom(), 0u32..=0xFFFF, 0u32..=0xFFFF, 0u32..=100).prop_map(
         |(node, id, serial, creation)| {
-            let pid = Pid::new(node, id, serial, creation).expect("valid pid");
+            let pid = Pid::new(node, id, serial, creation);
             Term::Pid(pid)
         },
     )
 }
 
 fn arb_port() -> impl Strategy<Value = Term> {
-    (arb_atom(), 0u64..=0xFFFF_FFFF, 1u32..=100).prop_map(|(node, id, creation)| {
-        let port = Port::new(node, id, creation).expect("valid port");
+    (arb_atom(), 0u64..=0xFFFF_FFFF, 0u32..=100).prop_map(|(node, id, creation)| {
+        let port = Port::new(node, id, creation);
         Term::Port(port)
     })
 }
@@ -126,7 +129,7 @@ fn arb_port() -> impl Strategy<Value = Term> {
 fn arb_reference() -> impl Strategy<Value = Term> {
     (
         arb_atom(),
-        1u32..=100,
+        0u32..=100,
         prop::collection::vec(any::<u32>(), 1usize..=3usize),
     )
         .prop_map(|(node, creation, ids)| {

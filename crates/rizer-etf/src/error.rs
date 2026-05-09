@@ -39,8 +39,6 @@ pub enum DecodeError {
     /// A `NEWER_REFERENCE_EXT` payload declared more than 5 ID words
     /// (the OTP-26 cap under `DFLAG_V4_NC`).
     RefTooManyIds,
-    /// A pid / port / ref carried `creation = 0`, which OTP reserves.
-    ReservedCreation,
     /// Nested-term depth exceeded the configured cap. Defensive
     /// against malformed inputs that would otherwise overflow the
     /// stack.
@@ -83,7 +81,6 @@ impl fmt::Display for DecodeError {
             ),
             Self::DuplicateMapKey => f.write_str("MAP_EXT contained duplicate keys"),
             Self::RefTooManyIds => f.write_str("reference ID-word count exceeds 5"),
-            Self::ReservedCreation => f.write_str("identity term carried reserved creation=0"),
             Self::DepthExceeded => f.write_str("term depth exceeded the decoder cap"),
             Self::InvalidBitCount(b) => {
                 write!(f, "BIT_BINARY_EXT trailing-bits count {b} is invalid")

@@ -297,7 +297,7 @@ fn on_event_matches_alias_send_reply() {
     let (id, msg) = r.call(atom("erlang"), atom("node"), Term::Nil);
     let alias = extract_alias(&msg).clone();
     // The remote rex's pid -- arbitrary; on_event ignores AliasSend.from.
-    let rex_pid = Pid::new(atom("target@host"), 100, 0, 1).unwrap();
+    let rex_pid = Pid::new(atom("target@host"), 100, 0, 1);
     let event = alias_send_reply_event(&rex_pid, &alias, Term::Atom(atom("rizer@host")));
     assert_eq!(r.on_event(&event), Some(id));
 }
@@ -307,7 +307,7 @@ fn on_event_alias_send_transitions_to_ready_with_reply() {
     let mut r = rpc();
     let (id, msg) = r.call(atom("erlang"), atom("node"), Term::Nil);
     let alias = extract_alias(&msg).clone();
-    let rex_pid = Pid::new(atom("target@host"), 100, 0, 1).unwrap();
+    let rex_pid = Pid::new(atom("target@host"), 100, 0, 1);
     let reply = Term::Atom(atom("rizer@host"));
     r.on_event(&alias_send_reply_event(&rex_pid, &alias, reply.clone()));
     match r.poll(id) {
@@ -320,7 +320,7 @@ fn on_event_alias_send_transitions_to_ready_with_reply() {
 fn on_event_alias_send_ignores_unknown_alias() {
     let mut r = rpc();
     let (_id, _msg) = r.call(atom("erlang"), atom("node"), Term::Nil);
-    let rex_pid = Pid::new(atom("target@host"), 100, 0, 1).unwrap();
+    let rex_pid = Pid::new(atom("target@host"), 100, 0, 1);
     let stranger = Ref::new(atom("rizer@host"), 7, &[999, 0, 1]).unwrap();
     let event = alias_send_reply_event(&rex_pid, &stranger, Term::Nil);
     assert_eq!(r.on_event(&event), None);
@@ -331,7 +331,7 @@ fn on_event_alias_send_ignores_message_with_wrong_alias_atom() {
     let mut r = rpc();
     let (_id, msg) = r.call(atom("erlang"), atom("node"), Term::Nil);
     let alias = extract_alias(&msg).clone();
-    let rex_pid = Pid::new(atom("target@host"), 100, 0, 1).unwrap();
+    let rex_pid = Pid::new(atom("target@host"), 100, 0, 1);
     // Improper list `[bogus | Mref]` instead of `[alias | Mref]`.
     let bad_tag = Term::List {
         elements: vec![Term::Atom(atom("bogus"))],
@@ -355,7 +355,7 @@ fn on_event_alias_send_rejects_inner_ref_mismatched_with_wire_alias() {
     let (id, msg) = r.call(atom("erlang"), atom("node"), Term::Nil);
     let real_alias = extract_alias(&msg).clone();
     let other_ref = Ref::new(atom("rizer@host"), 7, &[42, 0, 1]).unwrap();
-    let rex_pid = Pid::new(atom("target@host"), 100, 0, 1).unwrap();
+    let rex_pid = Pid::new(atom("target@host"), 100, 0, 1);
 
     // Wire alias = real_alias, but the [alias|...] envelope wraps other_ref.
     let bad_envelope = Term::List {
@@ -406,7 +406,7 @@ fn on_event_ignores_send_to_a_different_pid() {
     let mut r = rpc();
     let (_id, msg) = r.call(atom("erlang"), atom("node"), Term::Nil);
     let alias = extract_alias(&msg).clone();
-    let other_pid = Pid::new(atom("other@host"), 0, 0, 7).unwrap();
+    let other_pid = Pid::new(atom("other@host"), 0, 0, 7);
     let event = reply_event(&other_pid, &alias, Term::Nil);
     assert_eq!(r.on_event(&event), None);
 }
@@ -633,7 +633,7 @@ fn block_call_registers_pending_state_and_polls_correctly() {
 #[test]
 fn call_with_gleader_places_supplied_pid_in_gleader_slot() {
     let mut r = rpc();
-    let gleader = Pid::new(atom("io@host"), 42, 0, 3).expect("valid pid");
+    let gleader = Pid::new(atom("io@host"), 42, 0, 3);
     let (_id, msg) =
         r.call_with_gleader(gleader.clone(), atom("lists"), atom("reverse"), Term::Nil);
     let DistMessage::RegSend { message, .. } = msg else {
@@ -661,7 +661,7 @@ fn call_with_gleader_places_supplied_pid_in_gleader_slot() {
 #[test]
 fn call_with_gleader_registers_pending_and_polls_correctly() {
     let mut r = rpc();
-    let gleader = Pid::new(atom("io@host"), 1, 0, 1).expect("valid pid");
+    let gleader = Pid::new(atom("io@host"), 1, 0, 1);
     let (id, msg) = r.call_with_gleader(gleader, atom("erlang"), atom("now"), Term::Nil);
     assert_eq!(r.poll(id), Status::Pending);
 
@@ -682,7 +682,7 @@ fn call_with_gleader_registers_pending_and_polls_correctly() {
 #[test]
 fn block_call_with_gleader_places_supplied_pid_in_gleader_slot() {
     let mut r = rpc();
-    let gleader = Pid::new(atom("io@host"), 42, 0, 3).expect("valid pid");
+    let gleader = Pid::new(atom("io@host"), 42, 0, 3);
     let (_id, msg) =
         r.block_call_with_gleader(gleader.clone(), atom("lists"), atom("reverse"), Term::Nil);
     let DistMessage::RegSend { message, .. } = msg else {
@@ -710,7 +710,7 @@ fn block_call_with_gleader_places_supplied_pid_in_gleader_slot() {
 #[test]
 fn block_call_with_gleader_registers_pending_and_polls_correctly() {
     let mut r = rpc();
-    let gleader = Pid::new(atom("io@host"), 1, 0, 1).expect("valid pid");
+    let gleader = Pid::new(atom("io@host"), 1, 0, 1);
     let (id, msg) = r.block_call_with_gleader(gleader, atom("erlang"), atom("now"), Term::Nil);
     assert_eq!(r.poll(id), Status::Pending);
 

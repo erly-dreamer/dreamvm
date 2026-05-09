@@ -443,7 +443,7 @@ impl<'a> Decoder<'a> {
         let id = self.read_u32()?;
         let serial = self.read_u32()?;
         let creation = self.read_u32()?;
-        map_construction(Pid::new(node, id, serial, creation).map(Term::Pid))
+        Ok(Term::Pid(Pid::new(node, id, serial, creation)))
     }
 
     fn decode_pid_ext(&mut self) -> Result<Term, DecodeError> {
@@ -454,7 +454,7 @@ impl<'a> Decoder<'a> {
         let serial = self.read_u32()?;
         let creation_byte = self.read_u8()?;
         let creation = (creation_byte & 0x03) as u32;
-        map_construction(Pid::new(node, id, serial, creation).map(Term::Pid))
+        Ok(Term::Pid(Pid::new(node, id, serial, creation)))
     }
 
     // ----- identity: Port -----
@@ -463,7 +463,7 @@ impl<'a> Decoder<'a> {
         let node = self.read_atom_term()?;
         let id = self.read_u64()?;
         let creation = self.read_u32()?;
-        map_construction(Port::new(node, id, creation).map(Term::Port))
+        Ok(Term::Port(Port::new(node, id, creation)))
     }
 
     fn decode_new_port_ext(&mut self) -> Result<Term, DecodeError> {
@@ -472,7 +472,7 @@ impl<'a> Decoder<'a> {
         let id32 = self.read_u32()?;
         let creation = self.read_u32()?;
         let id = id32 as u64;
-        map_construction(Port::new(node, id, creation).map(Term::Port))
+        Ok(Term::Port(Port::new(node, id, creation)))
     }
 
     fn decode_port_ext(&mut self) -> Result<Term, DecodeError> {
@@ -482,7 +482,7 @@ impl<'a> Decoder<'a> {
         let creation_byte = self.read_u8()?;
         let creation = (creation_byte & 0x03) as u32;
         let id = id32 as u64;
-        map_construction(Port::new(node, id, creation).map(Term::Port))
+        Ok(Term::Port(Port::new(node, id, creation)))
     }
 
     // ----- identity: Ref -----
@@ -597,10 +597,11 @@ impl<'a> Decoder<'a> {
     }
 }
 
-// Map ConstructionError from rizer-symbols to DecodeError.
+// Map ConstructionError from rizer-symbols to DecodeError. Only
+// `Ref::new` can fail (`InvalidRefLen`); `Pid::new` and
+// `Port::new` are total per ADR 0012.
 fn map_construction<T>(r: Result<T, ConstructionError>) -> Result<T, DecodeError> {
     r.map_err(|e| match e {
-        ConstructionError::ReservedCreation => DecodeError::ReservedCreation,
         ConstructionError::InvalidRefLen => DecodeError::RefTooManyIds,
     })
 }

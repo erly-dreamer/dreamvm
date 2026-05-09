@@ -13,11 +13,14 @@
 //! formed" means: all `Term` variants were constructed via the smart
 //! constructors that enforce wire-level invariants -- specifically:
 //! atom length (via `Atom::from_utf8` / `Atom::from_latin1`),
-//! non-zero creation (via `Pid::new`, `Port::new`, `Ref::new`),
-//! finite floats (via `EtfFloat::try_from`), valid bit counts
-//! (via `BitBinary::new`), and consistent free-variable count
-//! (derived from `NewFun::free_vars.len()`). No `Result` is
-//! needed because the invariants are enforced at construction time.
+//! valid `Ref` id-word count (via `Ref::new`), finite floats (via
+//! `EtfFloat::try_from`), valid bit counts (via `BitBinary::new`),
+//! and consistent free-variable count (derived from
+//! `NewFun::free_vars.len()`). Identity-type creation values
+//! including zero are accepted per ADR 0012; the encoder writes
+//! whatever value the `Pid` / `Port` / `Ref` carries. No `Result`
+//! is needed because the invariants are enforced at construction
+//! time.
 
 use rizer_symbols::Atom;
 

@@ -65,8 +65,7 @@ pub fn parse_pid(s: &str, node_atom: Atom, peer_creation: u32) -> Result<Pid, Cl
         ))
     })?;
 
-    Pid::new(node_atom, id, serial, peer_creation)
-        .map_err(|e| CliError::usage(format!("could not construct pid from {s:?}: {e}")))
+    Ok(Pid::new(node_atom, id, serial, peer_creation))
 }
 
 // ---------------------------------------------------------------------------

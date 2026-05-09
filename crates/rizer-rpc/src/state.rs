@@ -101,14 +101,18 @@ pub struct Rpc {
 impl Rpc {
     /// Build a new RPC state machine from a local caller identity.
     ///
-    /// Validates that `local.creation` is non-zero (the `dist.h` zero
-    /// value is the "no creation" sentinel and is rejected by
-    /// `rizer-symbols`' `Pid` constructor). Returns
-    /// `Err(RpcEncodeError::InvalidLocalCreation)` if the check fails.
+    /// Validates that `local.creation` is non-zero. RPC over
+    /// distribution requires an EPMD-assigned creation; a zero
+    /// value here would produce identifiers indistinguishable
+    /// from local-encoding values (per ADR 0012, those are
+    /// emitted by single-node encodings, not by distributed
+    /// peers). Returns
+    /// `Err(RpcEncodeError::InvalidLocalCreation)` on zero.
     ///
-    /// In normal usage `creation` comes from the value negotiated by
-    /// the underlying [`rizer_erldist::Handshake`]; that path always
-    /// produces a non-zero value, so the `Result` will always be `Ok`.
+    /// In normal usage `creation` comes from the value negotiated
+    /// by the underlying [`rizer_erldist::Handshake`]; that path
+    /// always produces a non-zero value, so the `Result` will
+    /// always be `Ok`.
     pub fn new(local: LocalCaller) -> Result<Rpc, RpcEncodeError> {
         if local.creation == 0 {
             return Err(RpcEncodeError::InvalidLocalCreation {
@@ -117,8 +121,7 @@ impl Rpc {
         }
 
         let self_node_atom = atom_from_node_name(&local);
-        let self_pid = Pid::new(self_node_atom.clone(), 0, 0, local.creation)
-            .expect("creation is non-zero (validated above)");
+        let self_pid = Pid::new(self_node_atom.clone(), 0, 0, local.creation);
 
         Ok(Rpc {
             self_pid,

@@ -3,7 +3,6 @@
 use std::fmt;
 
 use crate::Atom;
-use crate::ConstructionError;
 
 /// An Erlang process identifier in the canonical OTP-26
 /// `NEW_PID_EXT` shape (tag 88).
@@ -14,9 +13,12 @@ use crate::ConstructionError;
 ///
 /// ## Invariants
 ///
-/// - `creation` is never zero. Zero is reserved by OTP; the
-///   [`Pid::new`] constructor rejects it with
-///   [`ConstructionError::ReservedCreation`].
+/// - `creation` is `u32`; any value is accepted. OTP emits
+///   `creation = 0` for local-encoding fast paths and for
+///   non-distributed nodes (see ADR 0012); rejecting it would
+///   recast a valid wire-format value as corruption. Consumers
+///   that care about the distinction can inspect
+///   `pid.creation() == 0`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Pid {
     /// The originating node's atom.
@@ -25,26 +27,21 @@ pub struct Pid {
     id: u32,
     /// 32-bit big-endian unsigned serial.
     serial: u32,
-    /// 32-bit big-endian unsigned creation. Never zero.
+    /// 32-bit big-endian unsigned creation. Zero is valid (see
+    /// ADR 0012).
     creation: u32,
 }
 
 impl Pid {
     /// Construct a [`Pid`] from its canonical OTP-26 fields.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ConstructionError::ReservedCreation`] if `creation == 0`.
-    pub fn new(node: Atom, id: u32, serial: u32, creation: u32) -> Result<Self, ConstructionError> {
-        if creation == 0 {
-            return Err(ConstructionError::ReservedCreation);
-        }
-        Ok(Self {
+    /// Total: every combination of inputs produces a [`Pid`].
+    pub fn new(node: Atom, id: u32, serial: u32, creation: u32) -> Self {
+        Self {
             node,
             id,
             serial,
             creation,
-        })
+        }
     }
 
     /// The originating node's atom.
@@ -62,7 +59,10 @@ impl Pid {
         self.serial
     }
 
-    /// The 32-bit creation value. Always non-zero.
+    /// The 32-bit creation value. Zero indicates a
+    /// local-encoding fast path or non-distributed origin
+    /// (see ADR 0012); any non-zero value identifies a
+    /// distributed node incarnation.
     pub fn creation(&self) -> u32 {
         self.creation
     }

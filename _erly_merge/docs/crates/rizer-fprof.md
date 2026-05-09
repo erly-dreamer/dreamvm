@@ -508,15 +508,9 @@ Layer 3 composition crate. `parse` is sans-io; `open` uses
    already need, so (a) is simpler; (b) is cleaner if the
    aggregation surface grows substantially. Defer the choice
    until the first consumer surfaces.
-2. **`Pid` creation==0 interaction.** `rizer-symbols`
-   rejects pids with `creation==0` as
-   `ConstructionError::ReservedCreation`; non-distributed
-   nodes (escripts, single-node fprof captures without
-   `net_kernel` running) emit creation==0 pids routinely.
-   v0.1 of rizer-fprof inherits the `rizer-ttb` workaround:
-   the fixture generator starts `net_kernel` before
-   recording. Same plan-level open question as `rizer-ttb`;
-   no separate ADR earned yet.
+2. **`Pid` creation==0 interaction.** Resolved by ADR 0012.
+   `Pid::new` now accepts `creation==0`; the fixture generator
+   no longer starts `net_kernel` before recording.
 3. **Plain `trace` (no `_ts`) timestamping.** A `trace`
    record without a timestamp slot is in principle decodable
    (5-tuple instead of 6 for call), but fprof's tracer

@@ -178,13 +178,12 @@ fn cluster_verbs_against_real_otp() {
     thread::sleep(Duration::from_millis(500));
 
     let local_node = NodeName::parse("rizer@127.0.0.1").expect("valid node name");
-    let local = HandshakeIdentity::try_new(
+    let local = HandshakeIdentity::new(
         local_node.clone(),
         1,
         HandshakeRole::Initiator,
         DFlags::default(),
-    )
-    .expect("creation != 0");
+    );
 
     let peer = NodeName::parse(node_name).expect("valid node name");
 

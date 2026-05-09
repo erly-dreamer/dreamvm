@@ -106,7 +106,7 @@ impl Adapter for FakeAdapter {
 
         let dist_pid = self.captured_pid.clone().unwrap_or_else(|| {
             let node = rizer_symbols::Atom::from_utf8(b"fake@host").expect("known atom");
-            rizer_symbols::Pid::new(node, 0, 0, 1).expect("valid pid")
+            rizer_symbols::Pid::new(node, 0, 0, 1)
         });
 
         let event = DistEvent::Message(DistMessage::AliasSend {

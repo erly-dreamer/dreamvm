@@ -423,30 +423,33 @@ The `$` prefix is intentional: no tree-sitter grammar node uses
 current or future grammar variant. Documented in the field doc on
 `ParsedSource::kind_strings` and in `docs/crates/rizer-source.md`.
 
-## Why does `rizer-ttb` need `net_kernel` to be running before fixture generation?
+## Why does the rizer-ttb / rizer-fprof fixture generator not start net_kernel anymore?
 
-`rizer-ttb`'s fixture generator (`cargo xtask gen-ttb-fixtures`)
-opens TTB tracing under `net_kernel:start([rizer_ttb_fixture,
-shortnames])` rather than driving the bare `nonode@nohost`
-local node. This is not a TTB requirement -- TTB happily traces
-a non-distributed node -- but a `rizer-symbols` interaction.
+Earlier versions of `cargo xtask gen-ttb-fixtures` and
+`cargo xtask gen-fprof-fixtures` called
+`net_kernel:start([..., shortnames])` before recording, so
+that pids in the produced fixtures carried non-zero creation.
+This worked around `rizer-symbols::Pid::new` rejecting
+`creation == 0` as reserved. ADR 0012 relaxed that invariant:
+`Pid::new` and `Port::new` now accept any creation value and
+return `Self` directly. The workaround is no longer needed.
+Fixture bytes now match what a real non-distributed escript
+or single-node tool produces, with `creation == 0` pids.
 
-**Answer.** `rizer_symbols::Pid::new` rejects `creation == 0`
-as `ConstructionError::ReservedCreation`, citing OTP's
-documentation that creation 0 is reserved. In practice, OTP's
-`erts_this_node->creation` is initialised to 0 and only
-becomes non-zero after the distribution layer
-(`net_kernel:start`) runs. Pids on a node that has never
-started distribution all have creation 0, and those pids land
-verbatim in TTB metadata files. Reading them back through
-`rizer-etf` then surfaces `MetadataEtf` errors at the
-rizer-ttb layer.
+## Why does plan.md *Now* item DoD wording sometimes drift from what is delivered?
 
-The fixture generator works around this by starting
-`net_kernel` so the recorded pids have non-zero creation.
-This is a consequence of the strict-invariant choice in
-`rizer-symbols`, not a TTB-specific concern. An open question
-in `docs/process/plan.md` tracks whether to relax the
-invariant. Until then, any consumer that handles
-`.ti`-style files written on a non-distributed node will hit
-the same wall and needs the same workaround.
+`plan.md` DoD bullets are intent-level descriptions written
+before execution reveals format reality. When execution
+surfaces a constraint that breaks the literal DoD, deliver
+the spirit and document the divergence in the crate scope
+doc's deferred-with-engineering-reason section.
+
+Case study: `rizer-fprof` v0.1's plan.md DoD said "differential
+oracle against `fprof:analyse/1` output on a recorded profile
+fixture." The actual delivery was a differential oracle against
+`dbg:trace_client/2` (the trace reader) because
+`fprof:analyse/1` outputs Erlang source text -- a non-trivial
+separate parsing lift. That lift is deferred to v0.2 with an
+engineering reason in `docs/crates/rizer-fprof.md`. The spirit
+(differential correctness against OTP behaviour) was met; the
+literal target changed because the format reality demanded it.

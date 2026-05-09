@@ -55,23 +55,22 @@ Identity types and their construction / conversion helpers:
     callers that already know the language keep the bare name.
 - **`Pid`** -- canonical OTP-26 `NEW_PID_EXT` shape (tag 88).
   Fields private; construct via `Pid::new(node: Atom, id: u32,
-  serial: u32, creation: u32) -> Result<Self, ConstructionError>`.
-  `creation = 0` is rejected (`ConstructionError::ReservedCreation`).
-  Accessors: `node() -> &Atom`, `id() -> u32`, `serial() -> u32`,
-  `creation() -> u32`. Producer crates widen narrower legacy
-  encodings (`PID_EXT` tag 103) before constructing; this crate
-  carries only the canonical form.
+  serial: u32, creation: u32) -> Self`. All creation values
+  including 0 are accepted (ADR 0012). Accessors: `node() -> &Atom`,
+  `id() -> u32`, `serial() -> u32`, `creation() -> u32`. Producer
+  crates widen narrower legacy encodings (`PID_EXT` tag 103) before
+  constructing; this crate carries only the canonical form.
 - **`Port`** -- canonical OTP-26 `V4_PORT_EXT` shape (tag 120).
   Fields private; construct via `Port::new(node: Atom, id: u64,
-  creation: u32) -> Result<Self, ConstructionError>`.
-  `creation = 0` rejected. Accessors: `node()`, `id() -> u64`,
+  creation: u32) -> Self`. All creation values including 0 are
+  accepted (ADR 0012). Accessors: `node()`, `id() -> u64`,
   `creation() -> u32`. Narrower encodings (`NEW_PORT_EXT` tag 89)
   widen at the producer.
 - **`Ref`** -- canonical OTP-26 `NEWER_REFERENCE_EXT` shape
   (tag 90) under `DFLAG_V4_NC`. Fields private; construct via
   `Ref::new(node: Atom, creation: u32, ids: &[u32]) -> Result<Self,
   ConstructionError>`. `ids` length must be `1..=REF_MAX_IDS` (5);
-  `creation = 0` rejected. Trailing zero words in `ids` are
+  all creation values including 0 are accepted (ADR 0012). Trailing zero words in `ids` are
   normalised away so `Ref::new(n, c, &[1, 2])` and
   `Ref::new(n, c, &[1, 2, 0, 0, 0])` produce equal values.
   Accessors: `node()`, `creation() -> u32`, `ids() -> &[u32]`
@@ -222,11 +221,13 @@ implemented or classified as out-of-domain above.
   result documented inline in this scope doc once item 3 closes.
 - The `Pid` / `Port` / `Ref` construction discipline open question
   is resolved: fields are private, constructors enforce invariants
-  (`creation != 0`, `Ref::ids` length `1..=5`), typed errors via
-  `ConstructionError`. `Ref` normalises trailing zeros in the `ids`
-  input so equality and hashing are correct by construction. Manual
-  `PartialEq`, `Hash`, `Clone`, and `Debug` impls on `Ref` operate
-  on the significant slice rather than the full fixed array.
+  (`Ref::ids` length `1..=5`), typed errors via `ConstructionError`.
+  `Pid::new` and `Port::new` return `Self` (total; ADR 0012 relaxed
+  the creation==0 rejection). `Ref::new` still returns `Result`
+  because `ids` length can fail. `Ref` normalises trailing zeros in
+  the `ids` input so equality and hashing are correct by construction.
+  Manual `PartialEq`, `Hash`, `Clone`, and `Debug` impls on `Ref`
+  operate on the significant slice rather than the full fixed array.
 - Layer 1 entry in `crates/xtask/src/main.rs::layer_map`. `cargo build`,
   `cargo clippy --workspace --all-targets -- -D warnings`,
   `cargo test --workspace`, `cargo fmt --check --all`, and

@@ -39,7 +39,7 @@ fn arb_version() -> impl Strategy<Value = ModuleVersion> {
 
 fn arb_pid() -> impl Strategy<Value = Pid> {
     (arb_atom(), 1u32..100u32, 0u32..10u32)
-        .prop_map(|(node, id, serial)| Pid::new(node, id, serial, 1).expect("valid pid"))
+        .prop_map(|(node, id, serial)| Pid::new(node, id, serial, 1))
 }
 
 // ---------------------------------------------------------------------------

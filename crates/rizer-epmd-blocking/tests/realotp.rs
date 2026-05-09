@@ -137,8 +137,10 @@ fn register_port_please_names_kill_lifecycle() {
     // --- register ---
     let req = RegisterRequest::new("rizer_test".to_owned(), 12345);
     let reg = register(&req, &loop_opts).expect("register should succeed against real epmd");
-    // Per rizer-symbols::Pid::new, creation == 0 is reserved; a real EPMD
-    // assigns a non-zero creation so downstream Pid construction works.
+    // The EPMD distribution protocol assigns a non-zero creation
+    // at registration time. Creation=0 is reserved for local-
+    // encoding fast paths (see ADR 0012) and never appears in an
+    // EPMD response.
     assert!(
         reg.creation() > 0,
         "real EPMD must assign non-zero creation; got {}",

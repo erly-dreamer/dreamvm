@@ -40,6 +40,11 @@ one that links the old.
   ADR 0004. Consolidation sweeps enumerate every crate with
   a local copy, not just the crates the sweep happens to be
   touching for other reasons. Partial sweeps are not allowed.
+- [0012](0012-accept-creation-zero.md) -- Amends ADR 0004.
+  Identity-type constructors (`Pid::new`, `Port::new`,
+  `Ref::new`) accept `creation = 0`; OTP emits it
+  deliberately for local-encoding fast paths and
+  non-distributed nodes, so decoders must accept it.
 
 ## Format
 

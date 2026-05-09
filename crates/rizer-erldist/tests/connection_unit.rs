@@ -69,7 +69,7 @@ fn make_frame(control: &Term, payload: Option<&Term>) -> Vec<u8> {
 /// Build a test Pid with the given node name, id, serial, and creation.
 fn make_pid(node: &str, id: u32, serial: u32, creation: u32) -> Pid {
     let atom = Atom::from_utf8(node.as_bytes()).expect("valid atom");
-    Pid::new(atom, id, serial, creation).expect("valid pid")
+    Pid::new(atom, id, serial, creation)
 }
 
 /// Build a test Ref with a single id word.
@@ -103,13 +103,12 @@ use rizer_erldist::{Handshake, HandshakeEvent, HandshakeIdentity, HandshakeRole}
 use rizer_symbols::NodeName;
 
 fn make_test_identity(name: &str, creation: u32, role: HandshakeRole) -> HandshakeIdentity {
-    HandshakeIdentity::try_new(
+    HandshakeIdentity::new(
         NodeName::parse(name).expect("valid node name"),
         creation,
         role,
         DFlags::default(),
     )
-    .expect("creation != 0")
 }
 
 /// Build a Connection by driving a full acceptor->initiator handshake pair.

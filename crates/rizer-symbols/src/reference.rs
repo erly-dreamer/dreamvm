@@ -15,8 +15,10 @@ pub const REF_MAX_IDS: usize = 5;
 ///
 /// ## Invariants
 ///
-/// - `creation` is never zero (OTP-reserved). [`Ref::new`] rejects
-///   `creation == 0` with [`ConstructionError::ReservedCreation`].
+/// - `creation` is `u32`; any value is accepted. OTP emits
+///   `creation = 0` for local-encoding fast paths (see ADR
+///   0012); rejecting it would recast a valid wire-format
+///   value as corruption.
 /// - `len` is in `1..=REF_MAX_IDS`. [`Ref::new`] rejects 0 or > 5 with
 ///   [`ConstructionError::InvalidRefLen`].
 /// - `ids[len..]` (the trailing slots beyond `len`) are **always zero**.
@@ -30,7 +32,8 @@ pub const REF_MAX_IDS: usize = 5;
 pub struct Ref {
     /// The originating node's atom.
     node: Atom,
-    /// 32-bit big-endian unsigned creation. Never zero.
+    /// 32-bit big-endian unsigned creation. Zero is valid
+    /// (see ADR 0012).
     creation: u32,
     /// Up to [`REF_MAX_IDS`] uninterpreted 32-bit words.
     /// Slots `ids[len..]` are always zero; only `ids[..len]` are significant.
@@ -54,13 +57,9 @@ impl Ref {
     ///
     /// # Errors
     ///
-    /// - [`ConstructionError::ReservedCreation`] if `creation == 0`.
     /// - [`ConstructionError::InvalidRefLen`] if `ids.is_empty()` or
     ///   `ids.len() > REF_MAX_IDS`.
     pub fn new(node: Atom, creation: u32, ids: &[u32]) -> Result<Self, ConstructionError> {
-        if creation == 0 {
-            return Err(ConstructionError::ReservedCreation);
-        }
         if ids.is_empty() || ids.len() > REF_MAX_IDS {
             return Err(ConstructionError::InvalidRefLen);
         }
@@ -82,7 +81,9 @@ impl Ref {
         &self.node
     }
 
-    /// The 32-bit creation value. Always non-zero.
+    /// The 32-bit creation value. Zero indicates a
+    /// local-encoding fast path (see ADR 0012); any non-zero
+    /// value identifies a distributed node incarnation.
     pub fn creation(&self) -> u32 {
         self.creation
     }

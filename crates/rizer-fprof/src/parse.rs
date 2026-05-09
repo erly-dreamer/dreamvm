@@ -532,9 +532,12 @@ mod tests {
     }
 
     fn pid() -> Term {
-        Term::Pid(
-            rizer_symbols::Pid::new(Atom::from_utf8(b"node@host").unwrap(), 42, 0, 1).unwrap(),
-        )
+        Term::Pid(rizer_symbols::Pid::new(
+            Atom::from_utf8(b"node@host").expect("valid atom"),
+            42,
+            0,
+            1,
+        ))
     }
 
     fn ts() -> Term {
@@ -700,9 +703,12 @@ mod tests {
     #[test]
     fn decodes_spawned_otp19() {
         // {trace_ts, NewPid, spawned, ParentPid, {m,f,2}, TS}
-        let parent = Term::Pid(
-            rizer_symbols::Pid::new(Atom::from_utf8(b"node@host").unwrap(), 100, 0, 1).unwrap(),
-        );
+        let parent = Term::Pid(rizer_symbols::Pid::new(
+            Atom::from_utf8(b"node@host").expect("valid atom"),
+            100,
+            0,
+            1,
+        ));
         let term = Term::Tuple(vec![
             atom("trace_ts"),
             pid(),
@@ -730,9 +736,12 @@ mod tests {
     fn decodes_spawn_pre_otp19_swaps_pid_and_child() {
         // pre-19: {trace_ts, ParentPid, spawn, ChildPid, MFArgs, TS}
         // Our typed shape: pid = Child, parent = Parent.
-        let child = Term::Pid(
-            rizer_symbols::Pid::new(Atom::from_utf8(b"node@host").unwrap(), 500, 0, 1).unwrap(),
-        );
+        let child = Term::Pid(rizer_symbols::Pid::new(
+            Atom::from_utf8(b"node@host").expect("valid atom"),
+            500,
+            0,
+            1,
+        ));
         let term = Term::Tuple(vec![
             atom("trace_ts"),
             pid(), // parent (id=42)

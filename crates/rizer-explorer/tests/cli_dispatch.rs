@@ -24,7 +24,7 @@ fn atom(s: &str) -> Atom {
 
 fn test_pid() -> Pid {
     let node = atom("test@host");
-    Pid::new(node, 42, 0, 1).expect("valid pid")
+    Pid::new(node, 42, 0, 1)
 }
 
 fn make_list(items: Vec<Term>) -> Term {

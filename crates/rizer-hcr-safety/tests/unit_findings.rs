@@ -62,7 +62,7 @@ fn fref(module: &str, name: &str, arity: u8) -> FunctionRef {
 }
 
 fn pid(node: &str, id: u32, serial: u32) -> Pid {
-    Pid::new(atom(node), id, serial, 1).expect("valid pid")
+    Pid::new(atom(node), id, serial, 1)
 }
 
 fn ver(s: &str) -> ModuleVersion {

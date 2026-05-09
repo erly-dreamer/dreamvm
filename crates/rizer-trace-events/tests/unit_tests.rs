@@ -15,7 +15,7 @@ fn atom(s: &str) -> Term {
 
 fn pid_term() -> Term {
     let node = Atom::from_str("nonode@nohost").unwrap();
-    Term::Pid(Pid::new(node, 1, 0, 1).unwrap())
+    Term::Pid(Pid::new(node, 1, 0, 1))
 }
 
 fn tuple(els: Vec<Term>) -> Term {
