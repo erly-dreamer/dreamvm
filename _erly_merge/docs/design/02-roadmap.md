@@ -437,9 +437,9 @@ pinned OTP. See `docs/crates/rizer-crashdump.md`.
 
 ## Phase 8 -- source analysis foundations
 
-Lands when a static-analyzer-shaped consumer in rizer (the
-`rizer-checker` app, or an external one) demands them. Until
-then these stay anticipated.
+Source-level and project-level primitives: tree-sitter wrappers,
+project layout discovery, documentation extraction, behaviour
+analysis. The tool-builder test applies as everywhere else.
 
 ### `rizer-source` (v0.1 ready)
 
@@ -497,6 +497,63 @@ focused commit; ETF-only already covers the primary use case
 inputs with per-fixture structural assertions. See
 `docs/crates/rizer-core-erlang.md`.
 
+### `rizer-behaviours`
+
+OTP standard behaviour analysis. Given a module's abstract forms
+(from rizer-erl-ast), identifies which behaviour it declares,
+then validates that the implementation satisfies the callback
+surface -- all required callbacks present, arities correct,
+optional callbacks identified. Covers the OTP standard set:
+`gen_server`, `gen_statem`, `gen_event`, `supervisor`,
+`application`. Reference: the `-callback` attributes in each
+behaviour module in OTP stdlib.
+
+**Depends on:** `rizer-erl-ast`, `rizer-spec`.
+
+**Consumer profile:** linters, documentation generators that
+want to show callback coverage, HCR safety tools that need to
+know whether a code_change callback is present.
+
+### `rizer-edoc`
+
+EDoc comment parser for Erlang. Extracts `%% @doc`,
+`%% @spec`, `%% @type`, `%% @param`, `%% @returns`, and
+`%% @author` tags from Erlang source text and produces a
+structured per-function / per-module documentation value.
+Reference: `lib/edoc/src/` in OTP.
+
+**Depends on:** `rizer-source` (source text and spans),
+`rizer-erl-ast` (for correlating doc comments with forms).
+
+**Consumer profile:** documentation generators, code quality
+tools, LSP hover text, doc-completeness linters.
+
+### `rizer-exdoc`
+
+ExDoc comment parser for Elixir. Extracts `@doc`, `@moduledoc`,
+`@typedoc`, and `@spec` module attributes from Elixir source and
+produces a structured documentation value analogous to
+rizer-edoc's output shape.
+
+**Depends on:** `rizer-source`.
+
+**Consumer profile:** documentation generators for Elixir
+codebases, LSP hover text, doc-completeness linters.
+
+### `rizer-project-lock`
+
+mix.lock and rebar.lock file parsers. Produces a typed
+dependency graph with pinned versions and checksums without
+invoking a subprocess -- purely static file parsing. mix.lock
+is Elixir source format; rebar.lock is Erlang terms.
+
+**Depends on:** `rizer-source` (mix.lock), `rizer-erl-term`
+(rebar.lock).
+
+**Consumer profile:** security auditors, reproducibility
+checkers, dependency-graph tools that need pinned versions
+without a running build tool.
+
 ## Phase 9 -- format coverage, forensics, and observability
 
 The formats the OTP ecosystem produces and consumes that are not
@@ -547,6 +604,20 @@ oracle against `dets:to_ets/2`. Reference:
 
 **Consumer profile:** forensic and data migration tools, Mnesia
 introspection tooling.
+
+### `rizer-ets-snapshot`
+
+ETS table snapshot reader. `ets:tab2file/2` produces a binary
+file distinct from the DETS format; `ets:file2tab/1` reads it
+back. Forensic tools need to read these snapshots offline.
+Differential oracle against `ets:file2tab/1`. Reference:
+`erts/emulator/beam/erl_db.c` and `lib/stdlib/src/ets.erl`.
+
+**Depends on:** `rizer-etf`, `rizer-symbols`.
+
+**Consumer profile:** forensic tools, data migration and
+inspection tooling, anyone who needs to read an ETS snapshot
+without a running node.
 
 ### `rizer-disk-log`
 
@@ -678,6 +749,25 @@ shapes the graph is built over.
 **Consumer profile:** dead-code finders, reachability checkers,
 HCR impact tools, the entry point into any dataflow analysis.
 
+### `rizer-xref`
+
+Cross-reference analysis: undefined function calls, unused
+exports, module dependency graph. OTP's built-in `xref` module
+does this but is awkward to drive programmatically and requires
+a running OTP node. A clean Rust implementation on top of
+rizer-beam-format gives the same results statically. Can be
+fully functional without rizer-types; rizer-callgraph provides
+a richer traversal basis when available. Reference:
+`lib/tools/src/xref.erl`, `xref_base.erl`.
+
+**Depends on:** `rizer-beam-format`, `rizer-symbols`,
+`rizer-diagnostics`. Optionally layers on `rizer-callgraph`
+for richer traversal.
+
+**Consumer profile:** build tools, CI quality gates, linters,
+anyone who wants to know what calls what across a codebase
+without spinning up an OTP node.
+
 ### `rizer-types`
 
 Set-theoretic type lattice. The BDD-based type engine; a clean
@@ -717,10 +807,14 @@ here; we revisit when phases 5 through 7 land.
 
 ### Salsa adapters
 
-Per ADR 0003, `rizer-<base>-salsa` crates are written when a
-consumer needs them, not speculatively. Anticipated:
-`rizer-beam-format-salsa`, `rizer-source-salsa`,
-`rizer-erl-ast-salsa`. None scheduled in this roadmap.
+Per ADR 0003, `rizer-<base>-salsa` adapter crates keep the
+foundation clean while enabling incremental computation for
+consumers that need it (LSPs, CI caches, interactive tools).
+Anticipated adapters: `rizer-beam-format-salsa`,
+`rizer-source-salsa`, `rizer-erl-ast-salsa`. These land when
+the static analysis pipeline (phase 10) or an incremental
+consumer demands them; they are the natural prerequisite for
+any IDE-responsiveness work on top of rizer foundations.
 
 ### Async adapters
 
@@ -750,8 +844,8 @@ application-tier crate. We will reach for `lsp-server` and
 
 ### Documentation crates (edoc, exdoc)
 
-Not on the roadmap. Anticipated only if a documentation-shaped
-application surfaces.
+`rizer-edoc` and `rizer-exdoc` are in phase 8 as anticipated
+crates. See that section for scope and consumer profiles.
 
 ## Per-crate at-a-glance
 
@@ -783,10 +877,15 @@ application surfaces.
 | `rizer-app-resource`           | 3    | 7.5   | ready (v0.1)                |
 | `rizer-gleam-cache`            | 2    | 8     | ready (v0.1) |
 | `rizer-core-erlang`            | 3    | 8     | ready (v0.1) |
+| `rizer-behaviours`             | 4    | 8     | anticipated |
+| `rizer-edoc`                   | 3    | 8     | anticipated |
+| `rizer-exdoc`                  | 3    | 8     | anticipated |
+| `rizer-project-lock`           | 4    | 8     | anticipated |
 | `rizer-crashdump`              | 3    | 7.5   | ready (v0.1)                |
 | `rizer-trace-events`           | 3    | 9     | ready (v0.1) |
 | `rizer-config`                 | 3    | 9     | anticipated |
 | `rizer-dets`                   | 2    | 9     | anticipated |
+| `rizer-ets-snapshot`           | 2    | 9     | anticipated |
 | `rizer-disk-log`               | 2    | 9     | anticipated |
 | `rizer-mnesia`                 | 3    | 9     | anticipated |
 | `rizer-ttb`                    | 4    | 9     | anticipated |
@@ -795,6 +894,7 @@ application surfaces.
 | `rizer-project-probe`          | 4    | 9     | anticipated |
 | `rizer-diagnostics`            | 2    | 10    | anticipated |
 | `rizer-callgraph`              | 5    | 10    | anticipated |
+| `rizer-xref`                   | 5    | 10    | anticipated |
 | `rizer-types`                  | 5    | 10    | anticipated |
 | `rizer-typesig` ...            | 5+   | 10    | anticipated |
 | `rizer-rollout`                | 9    | 11    | anticipated |

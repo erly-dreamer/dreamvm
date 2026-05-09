@@ -60,9 +60,14 @@ rizer-core-erlang      rizer-project                <- layer 3: Core Erlang AST 
                                                                 project layout
 
 (anticipated; tool-builder test applies as for all crates)
+   rizer-behaviours  rizer-edoc  rizer-exdoc        <- layer 3-4: behaviour analysis /
+   rizer-project-lock                                            doc extraction /
+                                                                lock file parsing
+   rizer-ets-snapshot                               <- layer 2: ETS snapshot reader
    rizer-diagnostics                                <- layer 2: shared diagnostic model
-   rizer-callgraph  rizer-types  rizer-typesig      <- layer 5+ (analysis pipeline)
-   rizer-dataflow   rizer-rules  rizer-checker
+   rizer-xref  rizer-callgraph  rizer-types         <- layer 5+ (analysis pipeline)
+   rizer-typesig  rizer-dataflow  rizer-rules
+   rizer-checker
    rizer-<base>-salsa adapters                      <- per ADR 0003
    rizer-<base>-tokio adapters                      <- per ADR 0002
 ```
