@@ -102,11 +102,13 @@ impl Rpc {
     /// Build a new RPC state machine from a local caller identity.
     ///
     /// Validates that `local.creation` is non-zero. RPC over
-    /// distribution requires an EPMD-assigned creation; a zero
-    /// value here would produce identifiers indistinguishable
-    /// from local-encoding values (per ADR 0012, those are
-    /// emitted by single-node encodings, not by distributed
-    /// peers). Returns
+    /// distribution embeds the local pid as the `from` field of
+    /// every `gen_call` it sends; the remote `gen_server` replies
+    /// to that pid via the distribution layer, which keys delivery
+    /// on the caller's node-incarnation creation. `creation == 0`
+    /// is the pre-distribution / local-encoding marker (ADR 0012)
+    /// and would not match any live incarnation, so replies would
+    /// be silently dropped. Returns
     /// `Err(RpcEncodeError::InvalidLocalCreation)` on zero.
     ///
     /// In normal usage `creation` comes from the value negotiated

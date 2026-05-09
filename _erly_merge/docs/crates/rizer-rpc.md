@@ -57,12 +57,14 @@ surfaces matched replies via `poll`, and one lifecycle verb
   `Handshake`. The state machine generates fresh pids and
   references off this base; consumers do not pass pids in
   themselves. The `Result` surfaces
-  `RpcEncodeError::InvalidLocalCreation` if `creation == 0`
-  (the `dist.h` "no creation" sentinel that `rizer-symbols`'
-  `Pid` constructor rejects); the validated-constructor shape
-  matches the `rizer-symbols` convention. In normal usage
-  `creation` comes from the handshake's negotiated value, so
-  the `Result` is always `Ok`.
+  `RpcEncodeError::InvalidLocalCreation` if `creation == 0`.
+  RPC over distribution requires the EPMD-assigned creation
+  so the remote `gen_server`'s reply path can find the calling
+  process; `creation == 0` is the pre-distribution / local-
+  encoding marker (ADR 0012) and is not a deliverable
+  distribution identity. In normal usage `creation` comes
+  from the handshake's negotiated value, so the `Result` is
+  always `Ok`.
 - `pub fn Rpc::call(&mut self, module: Atom, function: Atom, args: Term) -> (PendingId, DistMessage)`
   -- synthesises a fresh alias-reference, records pending state
   under it, and returns the `DistMessage::RegSend` ready to feed

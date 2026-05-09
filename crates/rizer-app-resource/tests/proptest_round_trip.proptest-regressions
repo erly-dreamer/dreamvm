@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 4389ff30d1fd3a75401f942f131654f2767f38d4aa389d1db935647fa9ff2b1d # shrinks to app = App { name: Atom { inner: "a" }, description: None, vsn: None, modules: [], registered: [], applications: [], env: [], mod_callback: None, start_phases: None, included_applications: [], runtime_dependencies: [], api_funs: [], other: [(Atom { inner: "mod" }, Atom(Atom { inner: "a" }))] }

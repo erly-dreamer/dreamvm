@@ -11,13 +11,19 @@ use rizer_symbols::NodeName;
 /// generates fresh pids and references off this base; consumers do not
 /// pass pids in themselves.
 ///
-/// `creation` must be non-zero. The `Rpc::new` constructor validates
-/// this; a zero `creation` produces `RpcEncodeError::InvalidLocalCreation`.
+/// `creation` must be non-zero. RPC over distribution requires
+/// the EPMD-assigned creation so the remote `gen_server`'s reply
+/// path can find the calling process; `creation == 0` is the
+/// pre-distribution / local-encoding marker (ADR 0012) and is
+/// not a valid distribution-tier identity. The `Rpc::new`
+/// constructor validates this; a zero `creation` produces
+/// `RpcEncodeError::InvalidLocalCreation`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalCaller {
     /// The full node name (`name@host` format) for the local node.
     pub node: NodeName,
     /// The creation counter assigned by EPMD at registration time.
-    /// Must be non-zero (zero is the `dist.h` "no creation" sentinel).
+    /// Must be non-zero; see the type-level doc for the protocol
+    /// reasoning.
     pub creation: u32,
 }

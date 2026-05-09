@@ -550,9 +550,11 @@ mod tests {
     }
 
     fn mfa(m: &str, f: &str, a: u32) -> Term {
-        // Use Integer (i32) so callers passing arity > 255 are
-        // not silently truncated by the SmallInteger u8.
-        Term::Tuple(vec![atom(m), atom(f), Term::Integer(a as i32)])
+        // Erlang arity is BEAM-bounded at 255 anyway, so a test
+        // passing more than that is wrong about its intent.
+        // Refuse to silently truncate.
+        let arity_i32: i32 = a.try_into().expect("test mfa arity must fit in i32");
+        Term::Tuple(vec![atom(m), atom(f), Term::Integer(arity_i32)])
     }
 
     #[test]

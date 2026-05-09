@@ -80,11 +80,33 @@ fn arb_api_fun() -> impl Strategy<Value = (Atom, u8)> {
 }
 
 // ---------------------------------------------------------------------------
-// other entry strategy: (Atom, simple Term)
-// ---------------------------------------------------------------------------
+// other entry strategy: (Atom, simple Term).
+//
+// `other` is the open-shape passthrough for keys the parser does
+// not recognise. Generating a reserved key here breaks the
+// round-trip property: the renderer emits `{reserved_key, val}`
+// the same way it would for the corresponding typed field, and
+// the re-parser routes it back to that field instead of `other`.
+// Filter the reserved set out of the strategy.
+const RESERVED_OTHER_KEYS: &[&str] = &[
+    "description",
+    "vsn",
+    "modules",
+    "registered",
+    "applications",
+    "env",
+    "mod",
+    "start_phases",
+    "included_applications",
+    "runtime_dependencies",
+    "api_funs",
+];
 
 fn arb_other_entry() -> impl Strategy<Value = (Atom, Term)> {
-    (arb_atom(), arb_simple_term())
+    (arb_atom(), arb_simple_term()).prop_filter(
+        "`other` keys must not collide with recognised App properties",
+        |(k, _)| !RESERVED_OTHER_KEYS.contains(&k.as_str()),
+    )
 }
 
 // ---------------------------------------------------------------------------

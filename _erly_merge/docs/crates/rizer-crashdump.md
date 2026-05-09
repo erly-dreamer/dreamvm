@@ -525,12 +525,16 @@ user input.
 1. **Pid / Port format compatibility.** The crash dump renders
    pids as `<0.42.0>` and ports as `#Port<0.4>`. These are
    not the canonical OTP-26 dist-protocol shapes
-   `rizer-symbols::Pid` carries (which need a `creation`).
-   Crash dumps emit a synthetic creation of `0` for the local
-   node's pids (per `crashdump_viewer.erl`). v0.1 follows that
-   convention: pids parsed from a crash dump have `creation=0`,
-   and `rizer-symbols::Pid::new` accepts that. This is OTP's
-   own convention for crashdump-internal pids.
+   `rizer-symbols::Pid` carries (which include a `creation`
+   field the textual format does not emit). v0.1 synthesises
+   `creation = 1` as a sentinel for crashdump-origin pids and
+   ports. ADR 0012 makes any `u32` value (including 0) valid;
+   the choice of 1 keeps crashdump-origin identifiers
+   distinguishable from live local-encoding identifiers
+   (which carry creation=0 per OTP's
+   `DFLAG_LOCAL_EXT`/`DFLAG_ETS_COMPRESSED` paths). The
+   distinction is internal to rizer-crashdump consumers; the
+   API surface communicates the origin separately.
 2. **Atom-table cap.** A pathological dump could declare
    `atom_count: u32::MAX`; v0.1 rejects allocations above a
    sanity cap (e.g. 10M atoms) with `SectionShape`. The cap is
