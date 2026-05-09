@@ -11,13 +11,13 @@ and sequencing live in `02-roadmap.md`.
 rizer-symbols                                       <- layer 1: identity foundation
    |
    v
-rizer-etf      rizer-cookie                         <- layer 2: smallest format /
-   |               |                                            auth readers
-   v               |
-rizer-beam-format  |   rizer-erl-ast                <- layer 2: format readers
-       |           |       |                                    (same-layer DAG;
-       |           |       v                                     ADR 0009)
-       |           |   rizer-spec                   <- layer 3: spec/type parser
+rizer-etf      rizer-cookie       rizer-erl-term    <- layer 2: smallest format /
+   |               |                   |                       auth readers /
+   v               |                   |                       term-source parser
+rizer-beam-format  |   rizer-erl-ast   |             <- layer 2: format readers
+       |           |       |           |                       (same-layer DAG;
+       |           |       v           |                        ADR 0009)
+       |           |   rizer-spec      |             <- layer 3: spec/type parser
        |           |       |
        v           v       v
 rizer-beam-diff   rizer-epmd   rizer-appup          <- layer 3: small diffs /
@@ -44,7 +44,6 @@ rizer-beam-diff   rizer-epmd   rizer-appup          <- layer 3: small diffs /
                           rizer-rollout                         (rollout deferred)
 
 (anticipated; land when shape and purpose are clear)
-   rizer-erl-term                                   <- layer 2
    rizer-source, rizer-gleam-cache                  <- layer 2
    rizer-project, rizer-app-resource                <- layer 3
    rizer-crashdump, rizer-trace-events              <- layer 3

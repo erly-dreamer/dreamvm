@@ -21,38 +21,36 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**(Pause point -- phase 6 closed.)** Fourteen foundation /
-protocol crates now at v0.1 ready (rizer-symbols, rizer-etf,
-rizer-beam-format, rizer-cookie, rizer-erl-ast, rizer-epmd,
-rizer-erldist, rizer-rpc, rizer-spec, rizer-beam-diff,
-rizer-spec-diff, rizer-appup, rizer-relup, rizer-release) plus
-two protocol adapters (rizer-epmd-blocking,
-rizer-erldist-blocking) and two application crates
-(rizer-cluster, rizer-explorer) -- eighteen v0.1 deliverables
-across the workspace.
-
-Phase 7 (HCR safety primitives consumer: rizer-code-server-
-model + rizer-hcr-safety) is the next phase. Pull into *Now*
-when work begins.
+`rizer-erl-term` skeleton + body. Layer 2 foundation crate
+parsing the `file:consult/1`-acceptable subset of Erlang
+source text into `rizer_etf::Term` values; serves rizer-
+appup, rizer-relup, rizer-release (and the anticipated
+rizer-app-resource) as the term-source-text foundation.
+Format-crate per ADR 0008/0010 -- ships its own oracle.
+Definition of done: scope doc landed, skeleton + body under
+`crates/rizer-erl-term/`, oracle regenerable via
+`cargo xtask gen-erl-term-oracle`, all five gates green,
+chunk-boundary review passed, roadmap row flipped to
+`ready (v0.1)`.
 
 ## Up next
 
-- **`rizer-erl-term` foundation crate** plus a follow-on
-  sweep adding `from_source_bytes` entry points to rizer-
-  appup, rizer-relup, and rizer-release. The forcing
-  function is now confirmed by all three consumers having
-  shipped at v0.1. See *Open questions*.
-- **ADR 0008 amendment for view-crate oracle inheritance.**
-  Threshold from the existing open question is now hit:
-  five view-style crates (rizer-beam-diff, rizer-spec-diff,
-  rizer-appup, rizer-relup, rizer-release) ship without
-  their own differential oracle in the ADR 0008 strict
-  sense, inheriting upstream coverage from rizer-beam-format
-  / rizer-etf and supplementing with property tests +
-  real-fixture corpora. The pattern earns a written ADR
-  amendment.
-- **Phase 7 kickoff** -- start with `rizer-code-server-model`
-  scope doc.
+- **`from_source_bytes` sweep across rizer-appup, rizer-relup,
+  rizer-release.** Each gains a `from_source_bytes(&[u8]) ->
+  Result<Self, ...>` entry that composes
+  `rizer_erl_term::parse_term` with the existing `from_term`.
+  Lands as a separate commit after rizer-erl-term v0.1
+  closes. Each consumer's scope doc updates the deferred
+  source-bytes bullet to "shipped" and the print-then-parse
+  proptest leg lights up.
+- **Atom-quoting predicate consolidation.** Four crates
+  (rizer-erl-ast, rizer-spec, rizer-appup, rizer-erl-term)
+  now ship an atom-quoting helper. Extracting to
+  rizer-symbols is the natural next step once rizer-erl-term
+  v0.1 lands. ADR 0004 territory (identity-types-live-once
+  applies to identity-related predicates as well).
+- **Phase 7 kickoff** -- `rizer-code-server-model` scope doc
+  (paused; do not start without explicit go-ahead).
 
 ## Eventually
 
