@@ -20,7 +20,7 @@ use rizer_symbols::{FunctionRef, ModuleRef, TypeRef};
 #[derive(Debug, Clone, PartialEq)]
 pub struct SpecDiff {
     /// Module-identity comparison.
-    pub module: ModuleDiff,
+    pub module: ModuleRefDiff,
     /// Per-function spec classification, keyed on [`FunctionRef`].
     /// Includes [`FunctionSpecDiff::Unchanged`] entries so consumers
     /// see every function present on either side.
@@ -39,7 +39,7 @@ pub struct SpecDiff {
 
 /// Module-name comparison.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ModuleDiff {
+pub enum ModuleRefDiff {
     /// Both sides reference the same module identity.
     Same(ModuleRef),
     /// The two sides reference different module identities. Rare in

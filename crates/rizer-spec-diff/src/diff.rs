@@ -13,16 +13,16 @@ use rizer_symbols::FunctionRef;
 use crate::equality::{function_type_eq, type_expr_eq};
 use crate::subtype::is_subtype;
 use crate::types::{
-    CallbackDiff, ExportedTypesDiff, FunctionSpecDiff, ModuleDiff, OptionalCallbacksDiff, SpecDiff,
-    TypeDeclDiff,
+    CallbackDiff, ExportedTypesDiff, FunctionSpecDiff, ModuleRefDiff, OptionalCallbacksDiff,
+    SpecDiff, TypeDeclDiff,
 };
 
 /// See [`crate::diff_specs`] for the public-surface contract.
 pub(crate) fn diff_specs(left: &SpecDb, right: &SpecDb) -> SpecDiff {
     let module = if left.module == right.module {
-        ModuleDiff::Same(left.module.clone())
+        ModuleRefDiff::Same(left.module.clone())
     } else {
-        ModuleDiff::Changed {
+        ModuleRefDiff::Changed {
             left: left.module.clone(),
             right: right.module.clone(),
         }
@@ -473,7 +473,7 @@ mod tests {
     #[test]
     fn module_same_when_identical() {
         let d = diff_specs(&empty_db(), &empty_db());
-        assert!(matches!(d.module, ModuleDiff::Same(_)));
+        assert!(matches!(d.module, ModuleRefDiff::Same(_)));
     }
 
     #[test]
@@ -483,7 +483,7 @@ mod tests {
         left.module = ModuleRef::Erlang(atom("m1"));
         right.module = ModuleRef::Erlang(atom("m2"));
         let d = diff_specs(&left, &right);
-        assert!(matches!(d.module, ModuleDiff::Changed { .. }));
+        assert!(matches!(d.module, ModuleRefDiff::Changed { .. }));
     }
 
     // -----------------------------------------------------------------

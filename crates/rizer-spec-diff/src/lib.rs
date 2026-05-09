@@ -49,8 +49,8 @@ mod types;
 pub use equality::type_expr_eq;
 pub use subtype::is_subtype;
 pub use types::{
-    CallbackDiff, ExportedTypesDiff, FunctionSpecDiff, ModuleDiff, OptionalCallbacksDiff, SpecDiff,
-    TypeDeclDiff,
+    CallbackDiff, ExportedTypesDiff, FunctionSpecDiff, ModuleRefDiff, OptionalCallbacksDiff,
+    SpecDiff, TypeDeclDiff,
 };
 
 // Re-export the rizer-spec types that appear inside the diff variants.

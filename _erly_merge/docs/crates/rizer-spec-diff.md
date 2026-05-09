@@ -60,7 +60,7 @@ fail.
 
 ```text
 pub struct SpecDiff {
-    pub module: ModuleDiff,           // home-module identity
+    pub module: ModuleRefDiff,        // home-module identity
     pub functions: BTreeMap<FunctionRef, FunctionSpecDiff>,
     pub types: BTreeMap<TypeRef, TypeDeclDiff>,
     pub callbacks: BTreeMap<FunctionRef, CallbackDiff>,
@@ -68,7 +68,10 @@ pub struct SpecDiff {
     pub exported_types: ExportedTypesDiff,
 }
 
-pub enum ModuleDiff {
+// Distinct from rizer-beam-diff::ModuleDiff (which carries the broader
+// per-axis structural diff). Named ModuleRefDiff to make the collision
+// non-issue at use sites consuming both crates.
+pub enum ModuleRefDiff {
     Same(ModuleRef),
     Changed { left: ModuleRef, right: ModuleRef },
 }

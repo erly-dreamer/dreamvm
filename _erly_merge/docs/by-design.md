@@ -113,6 +113,126 @@ foundation crate. Phase 3's protocol crates (`rizer-epmd`, `rizer-erldist`,
 compiled artefacts, and the oracle pins handshake / message
 shapes rather than encode/decode round-trips.
 
+## Why does `rizer-spec` ship its own oracle while five sibling view crates inherit?
+
+`rizer-beam-diff`, `rizer-spec-diff`, `rizer-appup`, `rizer-relup`,
+and `rizer-release` all ship without a dedicated differential
+oracle. `rizer-spec` ships one. What's the principle?
+
+**Answer.** A view crate inherits its oracle when its logic is
+**structural selection** over already-decoded, already-validated
+inputs (walking a `Vec<Form>`, comparing two `SpecDb`s,
+classifying tarball entries by path). The bias risk has already
+been pinned upstream by `rizer-erl-ast`, `rizer-beam-format`, or
+`rizer-etf`; this crate's correctness reduces to "did we route
+the right structures to the right output positions?", which
+property tests + real-fixture corpora cover faithfully.
+
+A view crate **owns** an oracle when it performs **domain-specific
+interpretation** -- field extraction with defaults, arity
+validation, multi-form-shape dispatch -- that has the same bias
+risk as a format decoder. `rizer-spec` does this: it materialises
+defaulted fields on `-spec` parsing, validates type-form arities,
+and dispatches across `Type`/`Opaque`/`Nominal`/`Callback`/etc.
+forms. Two implementations of that logic could plausibly disagree;
+the oracle pins the canonical one.
+
+The criterion is in ADR 0008 (amendment); this entry is the
+reader's-perspective answer to "why this asymmetry?". `rizer-
+appup`'s parser does similar dispatch (seven `update` arities!),
+but its inputs come from the file:consult/1 probe -- a real
+external oracle for the term shape -- so the round-trip property
+plus real-fixture corpus covers the same ground a dedicated
+oracle would.
+
+## Why does `rizer-relup` define its own `LowLevelInstruction` instead of re-using `rizer-appup`'s?
+
+`rizer-appup::Instruction` already has all 14 low-level variants
+plus 6 high-level ones. Why does `rizer-relup` define a parallel
+14-variant enum?
+
+**Answer.** Type-system enforcement of the relup invariant.
+`.relup` files contain only low-level instructions (the high-
+level forms get translated by `systools:make_relup`). A consumer
+parsing a relup must not be able to receive an
+`Instruction::Update(...)` from this crate by construction; the
+type system enforces the invariant rather than relying on a
+runtime check after parsing.
+
+Per-variant struct types (`LoadLowInstruction`,
+`RemoveLowInstruction`, `SuspendTarget`, etc.) and helper enums
+(`PurgeKind`, `SuspendTimeout`, `CodeChangeMode`) are re-used
+via `pub use rizer_appup::...` -- no duplication of the
+underlying field shapes, just a strict-subset enum on top.
+
+Future consolidation (splitting `rizer-appup::Instruction` into
+`HighLevel` + `LowLevel` + a sum type) is tracked in plan.md
+*Open questions*; it earns its place when `rizer-hcr-safety`
+confirms which representation consumers prefer.
+
+## Why is `rizer-release` sans-io despite `flate2` and `tar` deps?
+
+`rizer-release` depends on `flate2` (gzip) and `tar` (tar
+archive walking). ADR 0002 says foundation+protocol crates are
+sans-io. Doesn't this break the rule?
+
+**Answer.** No. `flate2` and `tar` are pure-data crates: they
+take `&[u8]` in and yield iterators or buffers. They do not open
+files, do not open sockets, do not spawn threads, do not require
+a runtime. The "sans-io" rule is about runtime entanglement
+(tokio, async-std, blocking I/O primitives that fix a deployment
+shape), not about transitively depending on parsing libraries.
+`flate2`'s underlying `miniz_oxide` decoder is byte-in / byte-
+out; `tar::Archive::new(reader)` accepts any `Read` implementer,
+including `&[u8]`.
+
+The same justification applies to `rizer-beam-format`'s
+dependency on `flate2` (used to decompress `LitT` chunks from
+OTP <= 27): the foundation crate stays sans-io because the
+decompressor is pure data, not I/O.
+
+## Why `Vec<VersionedInstructions>` over `BTreeMap<Version, _>` in appup and relup?
+
+The `upgrades` and `downgrades` fields in `Appup` and `Relup`
+are `Vec`, not `BTreeMap`. Why lose the cheap by-version lookup?
+
+**Answer.** OTP's matcher is a linear walk in source order.
+`appup_search_for_version/2` (in `lib/sasl/src/systools_relup.erl`)
+walks the list and stops at the first match. For two
+overlapping regex entries (in appup) or two distinct version
+keys, the matcher's behaviour depends on which appears first.
+A `BTreeMap`-keyed representation would silently reorder by
+version-string lexicographic order and break compatibility with
+OTP's matcher. `Vec<VersionedInstructions>` is faithful even
+though it loses cheap lookup -- consumers needing by-version
+lookup compose their own helper that mirrors OTP's first-match
+semantics.
+
+Same principle applies in `Release.applications` order
+preservation when the `.rel` matters (it doesn't here -- start
+order in the boot script is determined elsewhere -- so
+`BTreeMap<Atom, ApplicationDir>` is fine).
+
+## Errors carry `Anno` iff the input path includes an absform parse
+
+`SpecError` and `BeamDiffError` carry `Box<Anno>` on certain
+variants. `AppupError`, `RelupError`, `ReleaseError` carry no
+`Anno` at all. What's the rule?
+
+**Answer.** Errors carry `Anno` (source position) iff the
+crate's input path includes an Erlang abstract-format parse.
+`rizer-spec` consumes `Vec<Form>` from `rizer-erl-ast` (forms
+carry `Anno`); `rizer-beam-diff::MissingModuleAtom` fires after
+absform parsing of the `Dbgi` chunk (Anno present). The other
+three consume `rizer_etf::Term` directly, and ETF terms have no
+source positions to propagate -- the `.appup` / `.relup` / `.rel`
+text was consumed by `file:consult/1` before reaching us.
+
+When `rizer-erl-term` lands and the three crates gain
+`from_source_bytes`, they will gain optional source-position
+tracking via that crate; until then, no-`Anno` is honest about
+what the input shape can carry.
+
 ## Same-layer DAGs are the natural shape of a foundation tier
 
 Why is layer 2 (format readers) a four-crate same-layer DAG

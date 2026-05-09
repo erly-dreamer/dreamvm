@@ -263,6 +263,16 @@ but semantically invalid per OTP.
 
 ### Deferred (with engineering reason)
 
+- **End-to-end source-bytes parsing for the `.rel` file.**
+  Tool-builder test: a consumer hands rizer-release a stand-
+  alone `.rel` file's source bytes (not a tarball) and expects
+  a typed `RelSpec`. Engineering reason: same as `rizer-appup`
+  and `rizer-relup` -- requires the shared `rizer-erl-term`
+  foundation crate to parse the `file:consult/1`-acceptable
+  subset of Erlang source. v0.1 surfaces `from_rel_term`
+  (Term in -> RelSpec out) only; a `from_rel_source_bytes`
+  entry lands as part of the same follow-on sweep that adds
+  `from_source_bytes` to the appup and relup crates.
 - **Typed `.script` and `.boot` parsing.** Tool-builder test:
   a consumer wants to inspect what the boot sequence does
   (which kernel processes, which `apply` calls, etc.).
