@@ -558,7 +558,7 @@ application surfaces.
 | `rizer-cluster`                | 6    | 5     | ready (v0.1) |
 | `rizer-explorer`               | 9    | 5     | ready (v0.1) |
 | `rizer-spec`                   | 3    | 6     | ready (v0.1) |
-| `rizer-beam-diff`              | 3    | 6     | not started |
+| `rizer-beam-diff`              | 3    | 6     | scope doc landed |
 | `rizer-spec-diff`              | 4    | 6     | not started |
 | `rizer-appup`                  | 3    | 6     | not started |
 | `rizer-relup`                  | 3    | 6     | not started |

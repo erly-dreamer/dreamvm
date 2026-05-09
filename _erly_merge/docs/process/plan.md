@@ -21,31 +21,20 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Phase 6, item 3: `rizer-beam-diff` scope doc.**
+**Phase 6, item 4: `rizer-beam-diff` skeleton + body.**
 
-`rizer-spec` v0.1 landed at `ready`: full surface (`from_forms`,
-`SpecDb`, the per-form types, `SpecError`), pretty-printer
-reusing `rizer_erl_ast::print_form` via synthetic-Form wrap,
-30-entry committed differential oracle plus `cargo xtask
-gen-spec-oracle`, real-OTP-shape extracts of `lists.erl` /
-`gen_server.erl` / `erlang.erl`. Three prerequisites earned
-their place along the way: rizer-symbols `FunctionRef` /
-`TypeRef`, rizer-erl-ast `TypeKind::Nominal`, and the
-synthetic-printer-vs-public-helper question (deferred per scope
-doc Open Q0).
+Phase 6 item 3 (rizer-beam-diff scope doc) is committed.
+Skeleton + body implements the scope doc surface:
+`CompiledModule`, `from_parsed_beam`, `diff_modules`, the
+per-axis diff types, and `BeamDiffError`. Real-fixture corpus
+of three BEAM pairs (no-change, OTP-version-bump,
+intentional-surface-deltas) regenerated via `cargo xtask
+gen-beam-diff-fixtures` against the `mise.toml`-pinned OTP
+toolchain.
 
-Phase 6 item 3 starts the next HCR-safety primitive:
-`rizer-beam-diff`, a structural diff over two compiled BEAM
-modules (chunks + abstract format + spec / type surface). Tier 3
-per the roadmap. This chunk is the scope doc only -- skeleton +
-body lands as item 4.
-
-Definition of done for this scope-doc-only chunk:
-- `docs/crates/rizer-beam-diff.md` lands with surface,
-  out-of-scope classification (out-of-domain vs deferred), test
-  strategy, performance budget, runtime stance, open questions.
-- Roadmap row flips from `not started` to `scope doc landed`.
-- No code yet; skeleton + body is item 4.
+Definition of done is the rizer-beam-diff scope doc's
+"Definition of done for v0.1" verbatim;
+`docs/crates/rizer-beam-diff.md` is the contract.
 
 ## Up next
 
