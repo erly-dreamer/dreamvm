@@ -26,10 +26,24 @@ been promoted from *Up next*. See roadmap for phase 10 candidates.
 
 ## Up next
 
-*No active follow-on chunks queued.* The two phase-6 scope-doc
-deferred items (rizer-spec-diff per-position, rizer-beam-diff
-BehavioursDiff per-side classification) wait for forcing
-functions. Move items into *Now* when something earns promotion.
+Phases 9 and 10 expanded in the roadmap with 15 candidate
+chunks. Dependency order for picking:
+
+- rizer-dets + rizer-disk-log (independent; prerequisites for
+  rizer-mnesia)
+- rizer-config (independent; sits above rizer-erl-term)
+- rizer-diagnostics (cross-cutting infrastructure; benefits
+  everything that produces findings)
+- rizer-callgraph (depends on rizer-core-erlang, already done)
+- rizer-ttb + rizer-tracer-client (depend on rizer-trace-events,
+  already done)
+- rizer-fprof, rizer-mnesia, rizer-project-probe (independent
+  modulo rizer-dets/rizer-disk-log for mnesia)
+- Core Erlang text parser (in-crate completion of rizer-core-erlang)
+- rizer-types (after rizer-diagnostics + rizer-callgraph)
+
+Also pending: rizer-epmd v0.2 in-crate enhancements;
+rizer-beam-format encode path. See scope docs for each.
 
 ## Eventually
 

@@ -497,36 +497,208 @@ focused commit; ETF-only already covers the primary use case
 inputs with per-fixture structural assertions. See
 `docs/crates/rizer-core-erlang.md`.
 
-## Phase 9 -- forensics and observability extras
+## Phase 9 -- format coverage, forensics, and observability
 
-Driven by application demand, not built speculatively. Listed
-here because they are obvious things tools want.
+The formats the OTP ecosystem produces and consumes that are not
+yet covered by phases 1-8. The gate is the tool-builder test,
+not a named internal consumer: these are formats a deployment
+tool, forensic inspector, observability agent, or performance
+analyst would reach for in their first hours of work. Sequencing
+within the phase follows dependencies (rizer-dets and
+rizer-disk-log before rizer-mnesia; rizer-trace-events before
+rizer-ttb and rizer-tracer-client).
 
 ### `rizer-crashdump`
 
 Shipped in phase 7.5. See that section above.
 
-### `rizer-trace-events`
+### `rizer-trace-events` (v0.1 ready)
 
-Parser for the binary trace event format produced by
-`erlang:trace/3` and `dbg`. Reference: erts trace impl.
+Binary trace event file reader. `frames` / `parse_event` /
+`events` entry points; all `erl_tracer:trace_tag()` variants
+covered. Reference: `dbg.erl read_term/2` for frame framing;
+`erl_tracer.erl` and `erl_trace.c` for per-tag payload shapes.
 
-## Phase 10 -- static analysis pipeline (only when forced)
+### `rizer-config`
 
-These crates do not enter the roadmap until a second analyzer
-beyond diarizer materialises. Until then diarizer keeps its
-own implementations.
+sys.config / app.config / vm.args parser and structural
+validator. The format is Erlang terms in text (rizer-erl-term
+is the substrate); this crate adds the layer that understands
+what a valid `{AppName, [{Key, Val}]}` list looks like and
+validates it against OTP's config semantics. Reference:
+`lib/kernel/src/config.erl`, `erts/doc/guides/config.md`.
 
-- `rizer-types` -- set-theoretic lattice (port from diarizer).
-- `rizer-callgraph`
-- `rizer-typesig`
-- `rizer-dataflow`
-- `rizer-rules`
-- `rizer-diagnostics` -- diagnostic data model + rendering. Open
-  question: how much of this overlaps with LSP types and whether
-  rizer-diagnostics is a superset that converts, or whether
-  consumers reach for LSP types directly.
-- `rizer-checker` -- the application that pulls these in.
+**Depends on:** `rizer-erl-term`.
+
+**Consumer profile:** deployment tools, config validators,
+release inspectors -- anyone who reads or validates a sys.config
+offline.
+
+### `rizer-dets`
+
+DETS (Disk Erlang Term Storage) table reader. Used by Mnesia for
+per-table .DCD and .DCL data files; also used directly by OTP
+applications for persistent key/value storage. Forensic tools
+need to read these files without a running node. Differential
+oracle against `dets:to_ets/2`. Reference:
+`lib/stdlib/src/dets_utils.erl`, `dets.hrl`.
+
+**Depends on:** `rizer-etf`, `rizer-symbols`.
+
+**Consumer profile:** forensic and data migration tools, Mnesia
+introspection tooling.
+
+### `rizer-disk-log`
+
+disk_log segment reader. Reads the segment files and wrap-log
+format produced by `disk_log:open/1`. Used by Mnesia's
+write-ahead log, SASL event logs, and applications that log
+terms directly to disk. Differential oracle against
+`disk_log:chunk/2`. Reference: `lib/kernel/src/disk_log_1.erl`.
+
+**Depends on:** `rizer-etf`, `rizer-symbols`.
+
+**Consumer profile:** forensic and debugging tools that need to
+inspect disk_log files without a running node.
+
+### `rizer-mnesia`
+
+Mnesia backup and checkpoint reader. Understands Mnesia's schema
+(the `.schema` table in DETS), per-table data and log files, and
+the backup format produced by `mnesia:backup/1`. Reference:
+`lib/mnesia/src/mnesia_bup.erl`, `mnesia_lib.erl`.
+
+**Depends on:** `rizer-dets`, `rizer-disk-log`.
+
+**Consumer profile:** forensic and data-migration tools that
+need to read Mnesia data offline; point-in-time recovery tooling.
+
+### `rizer-ttb`
+
+Trace Tool Builder format reader. TTB wraps the binary trace
+frames (which rizer-trace-events already reads) in a
+higher-level envelope: a metadata file, per-node trace files,
+and a merge/filter step. Anyone building production trace
+analysis tooling works with TTB sessions, not raw dbg bytes.
+Reuses `TraceEvent` types from rizer-trace-events directly.
+Reference: `lib/observer/src/ttb.erl`.
+
+**Depends on:** `rizer-trace-events`.
+
+**Consumer profile:** trace analysis tools, post-mortem
+inspectors, profiling tooling built on `ttb:tracer/2`.
+
+### `rizer-tracer-client`
+
+Live streaming trace consumer. Connects to the IP port exposed
+by `dbg:trace_client(ip, Port, Handler)`, reads the same Op/Size
+binary framing as rizer-trace-events, and yields the same typed
+`TraceEvent` stream. Different source (TCP socket vs file),
+identical output. Uses rizer-erldist-blocking for the transport.
+
+**Depends on:** `rizer-trace-events` (shared event types and
+frame parsing), `rizer-erldist-blocking` (transport).
+
+**Consumer profile:** live monitoring tools, CI test-failure
+trace inspectors, interactive post-mortem tools.
+
+### `rizer-fprof`
+
+fprof profiling output reader. `fprof:analyse([{dest, FileName}])`
+writes an Erlang-term file; this crate parses the term structure
+into typed call-graph, process, and entry values. Reference:
+`lib/tools/src/fprof.erl`.
+
+**Depends on:** `rizer-erl-term`.
+
+**Consumer profile:** performance analysis tooling, flamegraph
+generators, regression detectors built on fprof output.
+
+### `rizer-project-probe`
+
+Subprocess adapter for rizer-project. rizer-project discovers
+layout via filesystem heuristics with no subprocess;
+rizer-project-probe invokes `mix deps.tree`, `rebar3 tree`, and
+`gleam deps list` to get authoritative dependency resolution and
+exact versions. Separate crate keeps rizer-project clean and
+sans-subprocess.
+
+**Depends on:** `rizer-project`.
+
+**Consumer profile:** dependency analysis tools, security
+auditors, build-reproducibility checkers.
+
+## Phase 10 -- static analysis pipeline
+
+Foundational primitives for static program analysis on BEAM
+code. The gate is the tool-builder test, as everywhere: a
+linter author, type-checker builder, dead-code finder, or
+migration-analysis tool author would reach for these. The
+prior "2nd consumer must materialise" guard is removed -- it
+was the wrong gate. The right gate is clear shape and purpose
+with a notional consumer profile. Without these pieces, tool
+builders write their own thing rather than wait.
+
+Sequencing within phase 10 matters. `rizer-diagnostics` lands
+first -- it is the output shape every analysis-flavoured crate
+emits, and having it early lets rizer-hcr-safety be refactored
+to use it before more analyzers land. `rizer-callgraph` follows
+because its inputs (Core Erlang ASTs) are already in place and
+it does not require the type lattice. `rizer-types` is the most
+complex crate in the stack and benefits from callgraph and
+diagnostics arriving first.
+
+### `rizer-diagnostics`
+
+Shared diagnostic data model. `Diagnostic`, `DiagnosticCode`,
+`Span`, `Severity`, and renderer types used by every
+analysis-shaped crate. Without this, each analyser invents its
+own shape and composition between them is painful. See the open
+question on LSP overlap below.
+
+**Depends on:** `rizer-symbols` (for span source references).
+
+**Consumer profile:** every crate that produces findings --
+rizer-hcr-safety, rizer-callgraph, future linters and checkers.
+Infrastructure that pays compound interest.
+
+### `rizer-callgraph`
+
+Call graph builder from Core Erlang ASTs. Walks the `apply` and
+`call` expressions in rizer-core-erlang's `Expr` tree to build
+inter- and intra-module call graphs. Useful standalone for
+dead-code detection, reachability analysis, and HCR impact
+assessment (which callers are affected by a module change) even
+without a full type system. Reference: `cerl.erl` for the node
+shapes the graph is built over.
+
+**Depends on:** `rizer-core-erlang`, `rizer-symbols`,
+`rizer-diagnostics`.
+
+**Consumer profile:** dead-code finders, reachability checkers,
+HCR impact tools, the entry point into any dataflow analysis.
+
+### `rizer-types`
+
+Set-theoretic type lattice. The BDD-based type engine; a clean
+port from diarizer to rizer with the same divergence-honesty
+that governs all diarizer borrowing. rizer-hcr-safety's
+spec-narrowing analysis currently uses a simplified predicate;
+this crate makes it rigorous. The most complex crate in the
+foundation stack.
+
+**Depends on:** `rizer-symbols`, `rizer-diagnostics`.
+
+**Consumer profile:** any crate that needs to check subtyping
+relations; rizer-hcr-safety for rigorous spec-narrowing; the
+full static analysis pipeline.
+
+### `rizer-typesig`, `rizer-dataflow`, `rizer-rules`, `rizer-checker`
+
+Further pipeline stages. Not yet scoped individually; they earn
+scope docs when rizer-callgraph and rizer-types are in place and
+their consumer profiles sharpen. `rizer-checker` is the
+application that pulls the pipeline together.
 
 ## Phase 11 -- rollout orchestration
 
@@ -613,8 +785,18 @@ application surfaces.
 | `rizer-core-erlang`            | 3    | 8     | ready (v0.1) |
 | `rizer-crashdump`              | 3    | 7.5   | ready (v0.1)                |
 | `rizer-trace-events`           | 3    | 9     | ready (v0.1) |
-| `rizer-types`                  | 5    | 10    | anticipated (deferred until 2nd consumer) |
-| `rizer-callgraph` ...          | 5+   | 10    | anticipated (deferred until 2nd consumer) |
+| `rizer-config`                 | 3    | 9     | anticipated |
+| `rizer-dets`                   | 2    | 9     | anticipated |
+| `rizer-disk-log`               | 2    | 9     | anticipated |
+| `rizer-mnesia`                 | 3    | 9     | anticipated |
+| `rizer-ttb`                    | 4    | 9     | anticipated |
+| `rizer-tracer-client`          | 6    | 9     | anticipated |
+| `rizer-fprof`                  | 3    | 9     | anticipated |
+| `rizer-project-probe`          | 4    | 9     | anticipated |
+| `rizer-diagnostics`            | 2    | 10    | anticipated |
+| `rizer-callgraph`              | 5    | 10    | anticipated |
+| `rizer-types`                  | 5    | 10    | anticipated |
+| `rizer-typesig` ...            | 5+   | 10    | anticipated |
 | `rizer-rollout`                | 9    | 11    | anticipated |
 
 Tier numbers above are planning estimates. The authoritative
@@ -631,11 +813,11 @@ the relevant phase begins.
    the underlying gen-server cast pattern and let consumers
    build their own RPC shapes? Decide during phase 3.
 2. **`rizer-diagnostics` vs LSP types.** Two diagnostic shapes vs
-   one. Decide during phase 10.
-3. **Set-theoretic lattice ownership.** When the second consumer
-   for typing materialises, do we copy the BDD core out of
-   diarizer or share a crate? Probably copy until the design
-   stabilises across both. Decide during phase 10.
+   one. Decide when rizer-diagnostics scope doc is written.
+3. **Set-theoretic lattice ownership.** When rizer-types begins,
+   do we copy the BDD core out of diarizer or share a crate?
+   Probably copy until the design stabilises across both; decide
+   at the start of that work.
 4. **Async adapter timing.** What consumer first forces tokio?
    The CLI explorer is fine sync. A long-running server might
    not be. Decide if and when that consumer appears.

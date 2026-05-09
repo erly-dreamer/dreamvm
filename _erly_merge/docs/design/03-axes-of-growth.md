@@ -68,8 +68,13 @@ Type theories applied to BEAM code.
   types tracking Erlang's reduction-based preemption budget.
 - **Ceiling:** essentially unbounded -- types is an open research
   frontier and we do not get to pretend otherwise.
-- **Discipline:** never expand without a concrete tool that
-  needs the expansion.
+- **Discipline:** apply the tool-builder test; a notional
+  consumer profile is sufficient. A named external consumer is
+  not required -- waiting for one means the pieces are absent
+  when tool builders look for them, so they write their own.
+  The complexity bar is real (each type system extension can be
+  a research project); scope each crate narrowly and sequence
+  dependencies carefully.
 - **Catalysing:** pairs with axis 4 (static analysis) and with
   HCR safety analysis applications.
 
@@ -87,8 +92,11 @@ The variety of analyses performed on lifted IR.
   anti-pattern detection, behavioural-conformance checking.
 - **Ceiling:** unbounded. Each analysis is a thing someone could
   write a thesis on.
-- **Discipline:** like axis 3, expand only with a concrete
-  application that needs the analysis.
+- **Discipline:** like axis 3, apply the tool-builder test.
+  A notional consumer profile (linter builder, dead-code finder,
+  migration tool author) is the bar, not a named external
+  consumer. Scope narrowly; the analysis axes are where scope
+  creep is most tempting and most expensive.
 
 ### 5. Cluster operations
 

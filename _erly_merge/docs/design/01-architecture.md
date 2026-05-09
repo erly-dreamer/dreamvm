@@ -45,19 +45,24 @@ rizer-beam-diff   rizer-epmd   rizer-appup          <- layer 3: small diffs /
                           rizer-explorer            <- layer 9: validation app
                           rizer-rollout                         (rollout deferred)
 
-rizer-app-resource                                  <- layer 3: .app/.app.src
-rizer-crashdump                                                  crash dump reader
+rizer-app-resource  rizer-crashdump  rizer-trace-events  <- layer 2-3: .app / crash
+rizer-config        rizer-fprof      rizer-dets               dump / trace events /
+rizer-disk-log                                               config / profiling / DETS
+
+rizer-mnesia  rizer-ttb  rizer-project-probe         <- layer 3-4: Mnesia /
+                                                                TTB / project-probe
+
+rizer-tracer-client                                  <- layer 6: live trace streaming
 
 rizer-source           rizer-gleam-cache            <- layer 2: source CST /
                                                                 Gleam cache reader
 rizer-core-erlang      rizer-project                <- layer 3: Core Erlang AST /
                                                                 project layout
 
-(anticipated; land when shape and purpose are clear)
-   rizer-trace-events                               <- layer 3
-   rizer-types, rizer-callgraph, rizer-typesig,     <- layer 5+ (analysis,
-   rizer-dataflow, rizer-rules, rizer-diagnostics,           deferred until
-   rizer-checker                                            2nd consumer)
+(anticipated; tool-builder test applies as for all crates)
+   rizer-diagnostics                                <- layer 2: shared diagnostic model
+   rizer-callgraph  rizer-types  rizer-typesig      <- layer 5+ (analysis pipeline)
+   rizer-dataflow   rizer-rules  rizer-checker
    rizer-<base>-salsa adapters                      <- per ADR 0003
    rizer-<base>-tokio adapters                      <- per ADR 0002
 ```
