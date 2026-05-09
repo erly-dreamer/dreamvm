@@ -1,0 +1,161 @@
+//! Attribute / compile-info change detectors.
+//!
+//! Two checks:
+//! - `UnchangedVsnWithDiff`: the `-vsn` attribute didn't change despite
+//!   other observable changes.
+//! - `CompileEnvironmentChanged`: OTP release or compile options differ.
+
+use rizer_beam_diff::{AttributesDiff, CompileInfoDiff, ModuleDiff};
+use rizer_symbols::Atom;
+
+use crate::report::{Finding, FindingKind, Severity};
+
+/// Check whether the `-vsn` attribute is unchanged while the module diff
+/// is otherwise non-empty.
+pub(crate) fn check_vsn(
+    attributes_diff: &AttributesDiff,
+    module_diff: &ModuleDiff,
+) -> Option<Finding> {
+    let vsn_key: Atom = "vsn".parse().expect("static atom");
+
+    // vsn is unchanged when it's not in added, removed, or changed.
+    let vsn_changed = attributes_diff.added.contains_key(&vsn_key)
+        || attributes_diff.removed.contains_key(&vsn_key)
+        || attributes_diff.changed.contains_key(&vsn_key);
+
+    if vsn_changed {
+        return None;
+    }
+
+    // vsn is unchanged -- only report if anything else changed.
+    // Remove the vsn axis from the "is anything different?" check by
+    // asking if the diff is non-empty beyond vsn. Since vsn is in
+    // attributes and we already know it didn't change, a non-empty diff
+    // on any other axis qualifies.
+    let something_else_changed = !module_diff.exports.is_empty()
+        || !module_diff.imports.is_empty()
+        || !module_diff.behaviours.is_empty()
+        || !module_diff.compile_info.is_empty()
+        || module_diff.absform.as_ref().is_some_and(|a| !a.is_empty())
+        || has_non_vsn_attribute_change(attributes_diff, &vsn_key);
+
+    if something_else_changed {
+        Some(Finding {
+            severity: Severity::Risky,
+            kind: FindingKind::UnchangedVsnWithDiff,
+            message: "the `-vsn` attribute did not change despite other observable \
+                      differences in the module; OTP's release_handler uses `-vsn` \
+                      to sequence upgrades and may skip this module"
+                .to_string(),
+        })
+    } else {
+        None
+    }
+}
+
+/// Check whether the compile-info changed (OTP release or options).
+pub(crate) fn check_compile_env(compile_info_diff: &CompileInfoDiff) -> Option<Finding> {
+    let otp_changed = compile_info_diff.otp_release_changed.is_some();
+    let opts_changed = compile_info_diff.options_changed.is_some();
+
+    if !otp_changed && !opts_changed {
+        return None;
+    }
+
+    let (old_otp, new_otp) = if let Some((old, new)) = &compile_info_diff.otp_release_changed {
+        (Some(old.clone()), Some(new.clone()))
+    } else {
+        (None, None)
+    };
+
+    // A wide OTP-release skip (different major version) is Risky.
+    let severity = if let (Some(old), Some(new)) = (&old_otp, &new_otp) {
+        if otp_major_version_differs(old, new) {
+            Severity::Risky
+        } else {
+            Severity::Info
+        }
+    } else {
+        Severity::Info
+    };
+
+    Some(Finding {
+        severity,
+        kind: FindingKind::CompileEnvironmentChanged {
+            old_otp_release: old_otp,
+            new_otp_release: new_otp,
+        },
+        message: "compile environment changed between old and new BEAM".to_string(),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn has_non_vsn_attribute_change(diff: &AttributesDiff, vsn_key: &Atom) -> bool {
+    diff.added.keys().any(|k| k != vsn_key)
+        || diff.removed.keys().any(|k| k != vsn_key)
+        || diff.changed.keys().any(|k| k != vsn_key)
+}
+
+/// Returns `true` when the two OTP release strings have different major
+/// version numbers (the leading numeric component before the first dot).
+fn otp_major_version_differs(old: &str, new: &str) -> bool {
+    let old_major = parse_major(old);
+    let new_major = parse_major(new);
+    match (old_major, new_major) {
+        (Some(o), Some(n)) => o != n,
+        _ => false,
+    }
+}
+
+fn parse_major(release: &str) -> Option<u32> {
+    release.split('.').next().and_then(|s| s.parse().ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use rizer_beam_diff::{
+        AttributesDiff, BehavioursDiff, CompileInfoDiff, ExportsDiff, ImportsDiff, ModuleDiff,
+        ModuleNameDiff,
+    };
+    use rizer_etf::Term;
+    use rizer_symbols::{Atom, ModuleRef};
+
+    use super::*;
+
+    fn atom(s: &str) -> Atom {
+        Atom::from_utf8(s.as_bytes()).expect("valid atom")
+    }
+
+    fn empty_module_diff() -> ModuleDiff {
+        ModuleDiff {
+            module_name: ModuleNameDiff::Same(ModuleRef::Erlang(atom("test"))),
+            exports: ExportsDiff::default(),
+            imports: ImportsDiff::default(),
+            attributes: AttributesDiff::default(),
+            behaviours: BehavioursDiff::default(),
+            compile_info: CompileInfoDiff::default(),
+            absform: None,
+        }
+    }
+
+    #[test]
+    fn unchanged_vsn_with_diff_fires_when_other_attribute_added() {
+        let mut attrs = AttributesDiff::default();
+        attrs
+            .added
+            .insert(atom("author"), vec![Term::Atom(atom("me"))]);
+
+        let module_diff = empty_module_diff();
+        let found = check_vsn(&attrs, &module_diff);
+        let found = found.expect("UnchangedVsnWithDiff must fire when non-vsn attribute changed");
+        assert!(
+            matches!(found.kind, FindingKind::UnchangedVsnWithDiff),
+            "expected UnchangedVsnWithDiff, got: {:?}",
+            found.kind
+        );
+        assert_eq!(found.severity, Severity::Risky);
+    }
+}

@@ -1,6 +1,6 @@
 # rizer-hcr-safety
 
-Status: design (skeleton + body land next)
+Status: ready
 Release: v0.1
 Layer: 7 (see xtask layer map; depends on `rizer-symbols`,
 `rizer-etf`, `rizer-beam-format`, `rizer-erl-ast`,
@@ -183,15 +183,31 @@ pub enum FindingKind {
         new: rizer_symbols::ModuleRef,
     },
 
+    /// A BEAM could not be parsed into a CompiledModule. `side`
+    /// identifies which input failed (`"old"` or `"new"`);
+    /// `detail` carries the underlying error message. Triggered
+    /// when `rizer_beam_diff::from_parsed_beam` returns an error
+    /// (e.g. `MissingModuleAtom`), meaning the BEAM structure is
+    /// corrupt enough that module identity cannot be established.
+    /// Severity is always `Unsafe`; the analysis cannot proceed.
+    ParseError {
+        side: &'static str,
+        detail: String,
+    },
+
     // ----- Spec / signature changes -----
 
     /// A function's parameter spec narrowed (the new spec accepts
     /// strictly fewer values). Existing callers passing values
     /// in the now-rejected set will receive function-clause
     /// errors after the upgrade.
+    ///
+    /// Per-parameter identification (which_parameter: u8) is
+    /// deferred to the rizer-types integration;
+    /// rizer-spec-diff's ParameterNarrowed variant does not
+    /// expose a parameter index.
     SpecParameterNarrowed {
         function: rizer_symbols::FunctionRef,
-        which_parameter: u8,
     },
 
     /// A function's return spec widened (the new spec produces
@@ -602,10 +618,15 @@ Three load-bearing decisions:
   builders or feature flags, the analyzer accepts
   whichever optional inputs the caller provides and
   surfaces a `CheckSkippedMissingInput` finding for
-  each absent input. This makes the output report
+  each absent input (`appup`, `relup`, `release`, and
+  `code_server`). This makes the output report
   self-describing -- a consumer reading the findings
   understands what was and wasn't analyzed without
-  cross-referencing the call site.
+  cross-referencing the call site. When `relup` or
+  `release` is present in v0.1, the analyzer notes the
+  input but emits no additional findings from it; those
+  findings (relup-instruction-vs-code_change alignment,
+  app-graph supervision data) are deferred.
 - **Severity-based verdict aggregation, not category-
   based.** A `Verdict::Unsafe` is reached as soon as a
   single `Severity::Unsafe` finding appears, regardless

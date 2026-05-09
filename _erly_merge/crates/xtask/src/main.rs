@@ -87,6 +87,12 @@
 //!                              The probe calls erl_parse:parse_term/1 on each snippet
 //!                              and emits term_to_binary/1 as ETF hex. Requires OTP
 //!                              (`escript`) on PATH (pinned via `mise.toml`). See ADR 0008.
+//!   gen-hcr-safety-fixtures    Compile the five HCR-safety fixture BEAM pairs under
+//!                              `oracles/hcr-safety/` and write them to
+//!                              `crates/rizer-hcr-safety/tests/fixtures/`. Each pair
+//!                              exercises one finding category; regenerate when the
+//!                              OTP toolchain is bumped. Requires OTP (`erlc`) on PATH
+//!                              (pinned via `mise.toml`).
 
 #![forbid(unsafe_code)]
 
@@ -117,6 +123,7 @@ fn main() {
         Some("gen-appup-fixtures") => exit_on_err(oracle::gen_appup_fixtures()),
         Some("gen-relup-fixtures") => exit_on_err(oracle::gen_relup_fixtures()),
         Some("gen-release-fixtures") => exit_on_err(oracle::gen_release_fixtures()),
+        Some("gen-hcr-safety-fixtures") => exit_on_err(oracle::gen_hcr_safety_fixtures()),
         Some(unknown) => {
             eprintln!("unknown subcommand: {unknown}");
             usage();
@@ -142,7 +149,8 @@ fn usage() {
         "available: preflight, check-layers, gen-atom-oracle, gen-elixir-module-oracle, \
          gen-etf-oracle, gen-beam-format-oracle, gen-cookie-oracle, gen-erl-ast-oracle, \
          gen-epmd-oracle, gen-erldist-oracle, gen-rpc-oracle, gen-spec-oracle, \
-         gen-appup-fixtures, gen-relup-fixtures, gen-release-fixtures, gen-erl-term-oracle"
+         gen-appup-fixtures, gen-relup-fixtures, gen-release-fixtures, gen-erl-term-oracle, \
+         gen-hcr-safety-fixtures"
     );
 }
 
@@ -248,6 +256,8 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("rizer-code-server-model", 5),
         // Layer 6: cluster introspection toolkit.
         ("rizer-cluster", 6),
+        // Layer 7: HCR safety analyzer.
+        ("rizer-hcr-safety", 7),
         // Layer 9: applications (HCR safety, observer, ...).
         ("rizer-explorer", 9),
     ];

@@ -1242,6 +1242,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "rizer-hcr-safety"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "rizer-appup",
+ "rizer-beam-diff",
+ "rizer-beam-format",
+ "rizer-code-server-model",
+ "rizer-erl-ast",
+ "rizer-etf",
+ "rizer-release",
+ "rizer-relup",
+ "rizer-spec",
+ "rizer-spec-diff",
+ "rizer-symbols",
+]
+
+[[package]]
 name = "rizer-release"
 version = "0.0.0"
 dependencies = [

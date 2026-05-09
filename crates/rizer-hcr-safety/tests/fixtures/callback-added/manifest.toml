@@ -1,0 +1,10 @@
+# HCR-safety fixture manifest
+#
+# DO NOT HAND-EDIT. Regenerate with:
+#   cargo xtask gen-hcr-safety-fixtures
+#
+name = "callback-added"
+module = "callback_added_v1"
+otp_release = "28"
+v1_src = "oracles/hcr-safety/callback_added_v1.erl"
+v2_src = "oracles/hcr-safety/callback_added_v2.erl"
