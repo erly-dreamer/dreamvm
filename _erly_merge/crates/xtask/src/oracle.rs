@@ -3389,7 +3389,12 @@ const DISK_LOG_ORACLE_REL: &str = "../rizer-disk-log/tests/fixtures/disk_log_ora
 const DISK_LOG_FIXTURE_NAMES: &[&str] = &[
     "halt-typical.log",
     "mnesia-dcl-typical.DCL",
+    // All three wrap-log segments are oracle-covered so wrap-roll
+    // behaviour (segment 1 -> 2 -> 3) is pinned per-segment, not
+    // only on the first.
     "wrap-typical.1",
+    "wrap-typical.2",
+    "wrap-typical.3",
     "wrap-typical.idx",
     "wrap-typical.siz",
 ];
