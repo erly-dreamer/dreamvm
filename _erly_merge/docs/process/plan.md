@@ -46,9 +46,13 @@ Phase-8 crates to land:
   its own focused release). 8 oracle fixtures + per-fixture
   structural sentinels via `gen-core-erlang-oracle`. See
   `docs/crates/rizer-core-erlang.md`.
-- `rizer-source` (layer 2). Tree-sitter wrappers + rowan trees
-  for Erlang / Elixir / Gleam. Substrate for spans and editor
-  responsiveness; not the analysis substrate (BEAM bytes are).
+- `rizer-source` (layer 2): **shipped.** Tree-sitter + rowan
+  source parsing for Erlang / Elixir / Gleam. `parse(language,
+  source) -> ParsedSource` with byte-range / line-column
+  helpers, lossless round-trip via synthetic `$gap` tokens for
+  whitespace bytes between named tree-sitter nodes. Three
+  fixtures per language; FxHash-based `SyntaxKind` for
+  cross-process determinism. See `docs/crates/rizer-source.md`.
 - `rizer-project` (layer 3). Mix / rebar3 / Gleam project layout
   discovery via probe-tool approach. Depends on `rizer-source`.
 

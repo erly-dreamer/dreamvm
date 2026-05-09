@@ -1,0 +1,188 @@
+//! Core parse function: tree-sitter parse -> [`ParsedSource`] with a rowan green tree.
+//!
+//! [`parse`] is the primary entry point. It accepts a [`Language`] selector
+//! and a UTF-8 source string, drives tree-sitter, builds the rowan green tree,
+//! and collects any `ERROR` / `MISSING` nodes as [`ParseError`] values.
+//!
+//! [`parse_with_options`] accepts a [`ParseOptions`] that lets the caller
+//! supply a previous tree-sitter tree for incremental re-parsing. The caller
+//! is responsible for calling [`tree_sitter::Tree::edit`] before passing the
+//! previous tree.
+//!
+//! Both functions are **total** -- they always return a [`ParsedSource`] and
+//! never return `Err`. Tree-sitter always produces a tree (inserting `ERROR`
+//! nodes for unrecognised input), so the only failure mode is a grammar
+//! loading failure, which would be a link-time invariant violation and is
+//! surfaced as a panic with a descriptive message.
+
+use std::sync::Arc;
+
+use crate::{Language, cst::build_green_tree, span::ByteRange};
+
+/// The result of parsing a single source file.
+///
+/// Returned by [`parse`] and [`parse_with_options`]. The `tree` field carries
+/// the live tree-sitter tree so callers can perform incremental re-parses via
+/// [`tree_sitter::Tree::edit`] + [`parse_with_options`].
+///
+/// Consumers wanting a hashable/comparable parse result (e.g. for memoisation)
+/// should compare on `green` and `kind_strings`, since `tree_sitter::Tree` is
+/// `!PartialEq`.
+pub struct ParsedSource {
+    pub language: Language,
+    /// The original source text. `Arc<str>` so callers can hold references
+    /// without copying.
+    pub source: Arc<str>,
+    /// The live tree-sitter tree. Kept so consumers can do incremental
+    /// re-parses (`tree_sitter::Tree::edit` plus [`parse_with_options`]).
+    pub tree: tree_sitter::Tree,
+    /// Rowan green-tree mirror of the tree-sitter parse. Walk via
+    /// `rowan::SyntaxNode::new_root(parsed.green.clone())`.
+    pub green: rowan::GreenNode,
+    /// Tree-sitter `kind` strings in pre-order traversal order, parallel to
+    /// the green tree's nodes. Consumers that want grammar-level classification
+    /// beyond [`crate::SyntaxKind`]'s opaque hash can match on these strings.
+    ///
+    /// Synthetic `"$gap"` entries appear for source bytes not assigned to any
+    /// tree-sitter node (whitespace, comments outside named nodes). Filter
+    /// these if you want only grammar node kinds.
+    pub kind_strings: Vec<String>,
+    /// Parse errors recovered from `ERROR` and `MISSING` nodes. Empty for
+    /// syntactically clean input.
+    pub errors: Vec<ParseError>,
+}
+
+/// A single parse error, corresponding to a tree-sitter `ERROR` or `MISSING`
+/// recovery node.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParseError {
+    /// Byte range of the error in the source.
+    pub span: ByteRange,
+    /// Short human-readable description. Not a stable API surface; consumers
+    /// must not parse this string.
+    pub message: String,
+}
+
+/// Options for [`parse_with_options`].
+#[derive(Default)]
+pub struct ParseOptions {
+    /// Optional previous tree to build on for incremental re-parse.
+    ///
+    /// The caller is responsible for calling [`tree_sitter::Tree::edit`]
+    /// before passing the tree here. Passing a previous tree that has not
+    /// been edited to reflect the new source produces incorrect results; the
+    /// crate cannot detect this at runtime.
+    pub previous_tree: Option<tree_sitter::Tree>,
+}
+
+/// Parse `source` as the given `language` and return a [`ParsedSource`].
+///
+/// This is a shorthand for `parse_with_options(language, source, &ParseOptions::default())`.
+///
+/// # Panics
+///
+/// Panics only if the linked tree-sitter grammar fails to load (a link-time
+/// invariant violation that cannot be triggered by user input). Under normal
+/// build conditions this cannot happen.
+pub fn parse(language: Language, source: &str) -> ParsedSource {
+    parse_with_options(language, source, &ParseOptions::default())
+}
+
+/// Parse `source` as the given `language` with caller-supplied options.
+///
+/// If `options.previous_tree` is `Some`, tree-sitter uses it to seed an
+/// incremental re-parse. The caller must have already called
+/// [`tree_sitter::Tree::edit`] on the previous tree to reflect the edit that
+/// produced the new source bytes.
+///
+/// # Panics
+///
+/// Panics only if the linked tree-sitter grammar fails to load -- a link-time
+/// invariant violation that cannot be triggered by user input. All grammars are
+/// statically linked; the `expect` call here documents the contract, not a
+/// runtime failure mode.
+pub fn parse_with_options(
+    language: Language,
+    source: &str,
+    options: &ParseOptions,
+) -> ParsedSource {
+    let ts_lang = ts_language_for(language);
+    let mut parser = tree_sitter::Parser::new();
+    parser
+        .set_language(&ts_lang)
+        .expect("tree-sitter grammar failed to load: this is a link-time invariant violation");
+
+    let prev = options.previous_tree.as_ref();
+    let tree = parser
+        .parse(source, prev)
+        .expect("tree-sitter produced no tree: this should not happen for any input");
+
+    let errors = collect_errors(tree.root_node(), source);
+    let (green, kind_strings) = build_green_tree(tree.root_node(), source);
+
+    ParsedSource {
+        language,
+        source: Arc::from(source),
+        tree,
+        green,
+        kind_strings,
+        errors,
+    }
+}
+
+/// Return the tree-sitter `Language` for the given [`Language`] variant.
+///
+/// All three grammars expose a `LANGUAGE` constant of type `LanguageFn`
+/// (tree-sitter 0.26 bindgen output). We convert immediately to
+/// `tree_sitter::Language` to avoid exposing `tree_sitter_language` to callers.
+fn ts_language_for(lang: Language) -> tree_sitter::Language {
+    match lang {
+        Language::Erlang => tree_sitter_erlang::LANGUAGE.into(),
+        Language::Elixir => tree_sitter_elixir::LANGUAGE.into(),
+        Language::Gleam => tree_sitter_gleam::LANGUAGE.into(),
+    }
+}
+
+/// Walk the tree-sitter tree and collect all `ERROR` and `MISSING` nodes.
+fn collect_errors(root: tree_sitter::Node<'_>, source: &str) -> Vec<ParseError> {
+    let mut errors = Vec::new();
+    collect_errors_inner(root, source, &mut errors);
+    errors
+}
+
+fn collect_errors_inner(node: tree_sitter::Node<'_>, source: &str, out: &mut Vec<ParseError>) {
+    if node.is_error() {
+        let start = node.start_byte() as u32;
+        let end = node.end_byte() as u32;
+        let text = &source[node.start_byte()..node.end_byte()];
+        let snippet: String = if text.len() > 40 {
+            // Find a UTF-8-safe truncation boundary at or before byte 40.
+            let safe_end = text
+                .char_indices()
+                .take(40)
+                .last()
+                .map(|(i, c)| i + c.len_utf8())
+                .unwrap_or(text.len());
+            format!("{}...", &text[..safe_end])
+        } else {
+            text.to_owned()
+        };
+        out.push(ParseError {
+            span: ByteRange { start, end },
+            message: format!("syntax error near {:?}", snippet),
+        });
+    } else if node.is_missing() {
+        let offset = node.start_byte() as u32;
+        out.push(ParseError {
+            span: ByteRange {
+                start: offset,
+                end: offset,
+            },
+            message: format!("missing {:?}", node.kind()),
+        });
+    }
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        collect_errors_inner(child, source, out);
+    }
+}

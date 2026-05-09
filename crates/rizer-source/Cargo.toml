@@ -1,0 +1,21 @@
+[package]
+name = "rizer-source"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Tree-sitter-backed source parsing for Erlang, Elixir, and Gleam, producing rowan green/red trees plus byte-range and line-column projections."
+
+# Layer 2: no workspace dependencies; tree-sitter + rowan only.
+# Sans-io per ADR 0002. No unsafe. No salsa. No tokio.
+# Public surface declared in docs/crates/rizer-source.md.
+
+[dependencies]
+tree-sitter = { workspace = true }
+tree-sitter-erlang = { workspace = true }
+tree-sitter-elixir = { workspace = true }
+tree-sitter-gleam = { workspace = true }
+rowan = { workspace = true }
+
+[dev-dependencies]
+proptest = "1.11.0"

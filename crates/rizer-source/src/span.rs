@@ -1,0 +1,155 @@
+//! Byte-offset span types and line/column conversion utilities.
+//!
+//! [`ByteRange`] is a half-open `[start, end)` byte interval within a single
+//! source file. [`LineMap`] builds a sorted table of line-start offsets at
+//! construction time and answers offset <-> (line, column) queries in O(log n).
+//!
+//! Both line and column numbers are **1-based**. Column is measured in UTF-8
+//! bytes, not Unicode codepoints or UTF-16 code units. LSP consumers that need
+//! UTF-16 column widths must apply their own transformation.
+
+/// A half-open byte range `[start, end)` within a source file.
+///
+/// Matches the byte-offset shape of [`tree_sitter::Node::start_byte`] /
+/// [`tree_sitter::Node::end_byte`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ByteRange {
+    /// Inclusive start byte offset.
+    pub start: u32,
+    /// Exclusive end byte offset.
+    pub end: u32,
+}
+
+impl ByteRange {
+    /// Returns `true` if `offset` falls within `[start, end)`.
+    #[inline]
+    pub fn contains(self, offset: u32) -> bool {
+        offset >= self.start && offset < self.end
+    }
+
+    /// Returns `true` if `self` and `other` share at least one byte.
+    #[inline]
+    pub fn overlaps(self, other: ByteRange) -> bool {
+        self.start < other.end && other.start < self.end
+    }
+}
+
+/// A 1-based line / 1-based column position.
+///
+/// Column is measured in UTF-8 bytes within the line (not codepoints, not
+/// UTF-16). LSP consumers must apply their own column-width conversion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LineColumn {
+    /// 1-based line number.
+    pub line: u32,
+    /// 1-based byte column within the line.
+    pub column: u32,
+}
+
+/// Precomputed table of line-start byte offsets for O(log n) offset/line-column
+/// conversion.
+///
+/// Build once from a source string with [`LineMap::new`]; the resulting map is
+/// immutable. All queries are pure binary searches with no allocation.
+///
+/// # Line numbering
+///
+/// Lines are 1-based. The first line always starts at byte offset 0. A newline
+/// byte (`\n`) ends its line; the line following it starts at the next byte.
+/// A source with no trailing newline has the same number of lines as the count
+/// of `\n` bytes plus one.
+pub struct LineMap {
+    /// `line_starts[i]` is the byte offset of the first byte on line `i+1`
+    /// (i.e., line_starts is 0-indexed, lines are 1-based).
+    line_starts: Vec<u32>,
+    /// Total byte length of the source. Used to bound column checks on the
+    /// last line, where there is no next line start to compare against.
+    total_bytes: u32,
+}
+
+impl LineMap {
+    /// Build a line map from UTF-8 source text.
+    ///
+    /// Cost: O(n) over the source bytes. The resulting map answers queries in
+    /// O(log n).
+    pub fn new(source: &str) -> Self {
+        let mut line_starts = vec![0u32];
+        for (i, b) in source.bytes().enumerate() {
+            if b == b'\n' {
+                line_starts.push((i + 1) as u32);
+            }
+        }
+        LineMap {
+            line_starts,
+            total_bytes: source.len() as u32,
+        }
+    }
+
+    /// Translate a byte offset into a [`LineColumn`].
+    ///
+    /// Both line and column are 1-based. Column is a byte offset from the
+    /// line's start. Clamped to the last known line if `offset` is past the
+    /// end of the source.
+    pub fn line_column(&self, offset: u32) -> LineColumn {
+        let idx = self
+            .line_starts
+            .partition_point(|&start| start <= offset)
+            .saturating_sub(1);
+        let line = (idx + 1) as u32;
+        let column = offset - self.line_starts[idx] + 1;
+        LineColumn { line, column }
+    }
+
+    /// Translate a byte range into a pair of `(start, end)` [`LineColumn`]s.
+    ///
+    /// Both endpoints are translated independently. The end is the exclusive
+    /// end of the range; callers wanting the last byte's position should
+    /// subtract one from `span.end` before calling.
+    pub fn range(&self, span: ByteRange) -> (LineColumn, LineColumn) {
+        (self.line_column(span.start), self.line_column(span.end))
+    }
+
+    /// Translate a [`LineColumn`] (1-based) back to a byte offset.
+    ///
+    /// Returns `None` if the line number is past the end of the source, or
+    /// if the column is past the end of that line's byte content.
+    ///
+    /// # Empty-source contract
+    ///
+    /// `offset(LineColumn { line: 1, column: 1 })` on an empty source
+    /// returns `Some(0)` -- the insertion point at the start of the file.
+    /// This is the only position that is valid on an empty source; all other
+    /// `(line, column)` pairs return `None`.
+    pub fn offset(&self, lc: LineColumn) -> Option<u32> {
+        if lc.line == 0 {
+            return None;
+        }
+        let idx = (lc.line - 1) as usize;
+        let line_start = *self.line_starts.get(idx)?;
+        if lc.column == 0 {
+            return None;
+        }
+        let col_offset = lc.column - 1;
+        let byte_offset = line_start + col_offset;
+        // Check that we have not run past the next line's start (mid-file lines)
+        // or past the total source length (last line).
+        //
+        // Special case: an empty source (total_bytes == 0) has no valid byte
+        // positions, but offset 0 is the defined insertion-point contract
+        // documented on `offset`. For all non-empty sources the strict bound
+        // is `byte_offset < total_bytes`.
+        if let Some(&next_start) = self.line_starts.get(idx + 1) {
+            if byte_offset >= next_start {
+                return None;
+            }
+        } else if self.total_bytes == 0 {
+            // Empty source: only offset 0 (column 1) is accepted.
+            if byte_offset != 0 {
+                return None;
+            }
+        } else if byte_offset >= self.total_bytes {
+            return None;
+        }
+        Some(byte_offset)
+    }
+}

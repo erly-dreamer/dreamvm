@@ -441,16 +441,21 @@ Lands when a static-analyzer-shaped consumer in rizer (the
 `rizer-checker` app, or an external one) demands them. Until
 then these stay anticipated.
 
-### `rizer-source`
+### `rizer-source` (v0.1 ready)
 
 Tree-sitter wrappers + rowan green / red trees per language
 (Erlang, Elixir, Gleam). Source is the substrate for spans,
 suppression comments, and LSP responsiveness; it is not the
 substrate for analysis (BEAM bytes are).
 
-Modeled on `diarizer-syntax`. Diarizer's implementation is a
-fine starting point; expect to diverge if rizer gets a
-preprocessor or formatter consumer that diarizer doesn't have.
+Modeled on `diarizer-syntax`. Ships `Language` enum with detection
+helpers, `ParsedSource`, `ParseError`, `ParseOptions`, `ByteRange`,
+`LineColumn`, `LineMap`, and the `parse` / `parse_with_options`
+entry points. Lossless round-trip (`SyntaxNode::text() == source`)
+guaranteed via gap-token fill for whitespace between tree-sitter
+nodes. Nine committed fixtures (3 per language); real-fixture smoke,
+round-trip, determinism, line-map, and language-detection tests.
+See `docs/crates/rizer-source.md`.
 
 ### `rizer-project`
 
@@ -597,7 +602,7 @@ application surfaces.
 | `rizer-erl-term`               | 2    | 6.5   | ready (v0.1) |
 | `rizer-code-server-model`      | 5    | 7     | ready (v0.1) |
 | `rizer-hcr-safety`             | 7    | 7     | ready (v0.1) |
-| `rizer-source`                 | 2    | 8     | anticipated |
+| `rizer-source`                 | 2    | 8     | ready (v0.1) |
 | `rizer-project`                | 3    | 8     | anticipated |
 | `rizer-app-resource`           | 3    | 7.5   | ready (v0.1)                |
 | `rizer-gleam-cache`            | 2    | 8     | ready (v0.1) |

@@ -30,6 +30,7 @@ members = [
     "crates/rizer-crashdump",
     "crates/rizer-core-erlang",
     "crates/rizer-gleam-cache",
+    "crates/rizer-source",
     # All crates -- foundation, application, and build-time tooling --
     # live in `crates/` and are added here as they come online. Each
     # runtime crate must also appear in the xtask layer map; build-time
@@ -55,3 +56,10 @@ flate2 = "1"
 tar = "0.4"
 # capnp is the Cap'n Proto Rust runtime used by rizer-gleam-cache.
 capnp = "0.25"
+# tree-sitter and language grammars for rizer-source.
+tree-sitter = "0.26.8"
+tree-sitter-erlang = "0.16.0"
+tree-sitter-elixir = "0.3.5"
+tree-sitter-gleam = "1.0.0"
+# rowan lossless syntax tree library for rizer-source.
+rowan = "0.16.1"
