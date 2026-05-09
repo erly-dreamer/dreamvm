@@ -923,7 +923,7 @@ crates. See that section for scope and consumer profiles.
 | `rizer-project-lock`           | 4    | 8     | anticipated |
 | `rizer-crashdump`              | 3    | 7.5   | ready (v0.1)                |
 | `rizer-trace-events`           | 3    | 9     | ready (v0.1) |
-| `rizer-config`                 | 3    | 9     | anticipated |
+| `rizer-config`                 | 3    | 9     | v0.1 ready  |
 | `rizer-dets`                   | 2    | 9     | anticipated |
 | `rizer-ets-snapshot`           | 2    | 9     | anticipated |
 | `rizer-disk-log`               | 2    | 9     | anticipated |

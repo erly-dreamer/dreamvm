@@ -1,0 +1,15 @@
+# Representative vm.args: distribution, cookie, kernel-tuning, code-paths.
+-name myapp@localhost
+-setcookie a_secret_cookie
+
+# Kernel tuning
++K true
++P 1048576
++W warn
+
+# Code paths (multiple -pa entries are legitimate)
+-pa lib/myapp-1.0.0/ebin
+-pa lib/sasl-4.2/ebin
+
+# Boot-time flags
+-noshell

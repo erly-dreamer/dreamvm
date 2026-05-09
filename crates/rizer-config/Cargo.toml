@@ -1,0 +1,19 @@
+[package]
+name = "rizer-config"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Typed parser and structural validator for OTP sys.config / app.config / vm.args files."
+
+# Layer 3 (see crates/xtask/src/main.rs::layer_map). Sans-io per ADR 0002.
+# Public surface declared in docs/crates/rizer-config.md.
+
+[dependencies]
+rizer-symbols = { path = "../rizer-symbols" }
+rizer-erl-term = { path = "../rizer-erl-term" }
+rizer-etf = { path = "../rizer-etf" }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+proptest = "1"

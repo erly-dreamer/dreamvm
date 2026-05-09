@@ -21,35 +21,25 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**`rizer-config` (phase 9, layer 3).** sys.config / app.config /
-vm.args parser and structural validator. Sits above
-rizer-erl-term.
+**`rizer-dets` (phase 9, layer 2).** DETS table reader.
 
 Definition of done:
 - Scope doc written and reviewed (ADR 0005).
-- Parse + validate entry points covering sys.config (Erlang
-  term consult-style), app.config, and vm.args (key/value
-  flag pairs).
-- Differential oracle against OTP `init` / `application_master`
-  config-loading semantics.
-- Real fixture from an OTP release tarball.
+- Open / read / close for `.DCD` and `.DCL` file formats.
+- Differential oracle against `dets:to_ets/2`.
+- Committed binary fixtures from OTP.
 - Layer check, clippy, fmt, tests green.
 
 ## Up next
 
-Next two chosen chunks (in dependency order):
+Next chunk:
 
-1. **`rizer-dets` (phase 9, layer 2).** DETS table reader.
-   DoD: scope doc, open/read/close for `.DCD` and `.DCL` file
-   formats, differential oracle against `dets:to_ets/2`,
-   committed binary fixtures from OTP.
-
-2. **`rizer-disk-log` (phase 9, layer 2).** disk_log segment
+1. **`rizer-disk-log` (phase 9, layer 2).** disk_log segment
    reader. DoD: scope doc, chunk reader for wrap-log and halt-log
    formats, differential oracle against `disk_log:chunk/2`,
    committed binary fixtures.
 
-Remaining candidates after these three: rizer-mnesia (after dets
+Remaining candidates after these two: rizer-mnesia (after dets
 + disk-log), rizer-ttb + rizer-tracer-client (after
 trace-events, already done), rizer-fprof, rizer-project-probe,
 Core Erlang text parser (in-crate rizer-core-erlang completion),

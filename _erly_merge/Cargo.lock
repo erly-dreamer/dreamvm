@@ -1191,6 +1191,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "rizer-config"
+version = "0.0.0"
+dependencies = [
+ "proptest",
+ "rizer-erl-term",
+ "rizer-etf",
+ "rizer-symbols",
+ "thiserror",
+]
+
+[[package]]
 name = "rizer-cookie"
 version = "0.0.0"
 dependencies = [

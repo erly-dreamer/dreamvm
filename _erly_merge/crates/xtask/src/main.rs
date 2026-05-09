@@ -307,6 +307,7 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("rizer-project", 3),
         ("rizer-spec", 3),
         ("rizer-app-resource", 3),
+        ("rizer-config", 3),
         ("rizer-core-erlang", 3),
         ("rizer-crashdump", 3),
         ("rizer-trace-events", 3),
