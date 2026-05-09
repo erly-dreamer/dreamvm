@@ -51,6 +51,13 @@
 //!                              captures the raw byte streams in both directions.
 //!                              Requires OTP (`escript`, `erl`, `epmd`) on PATH
 //!                              (pinned via `mise.toml`). See ADR 0008.
+//!   gen-spec-oracle            Regenerate the rizer-spec structural oracle by
+//!                              driving `oracles/spec/probe.erl` over the curated
+//!                              Erlang source modules in `oracles/spec/inputs.toml`.
+//!                              The probe compiles each module with debug_info and
+//!                              extracts the absform list, then computes a
+//!                              spec-focused fingerprint. Requires OTP on PATH
+//!                              (pinned via `mise.toml`). See ADR 0008.
 //!   gen-rpc-oracle             Regenerate the rizer-rpc differential oracle by
 //!                              driving `oracles/rpc/probe.erl` against real OTP
 //!                              `erl` subprocesses. The probe reuses the erldist
@@ -84,6 +91,7 @@ fn main() {
         Some("gen-epmd-oracle") => exit_on_err(oracle::gen_epmd_oracle()),
         Some("gen-erldist-oracle") => exit_on_err(oracle::gen_erldist_oracle()),
         Some("gen-rpc-oracle") => exit_on_err(oracle::gen_rpc_oracle()),
+        Some("gen-spec-oracle") => exit_on_err(oracle::gen_spec_oracle()),
         Some(unknown) => {
             eprintln!("unknown subcommand: {unknown}");
             usage();
@@ -106,7 +114,7 @@ fn exit_on_err(result: Result<(), String>) {
 fn usage() {
     eprintln!("usage: cargo xtask <subcommand>");
     eprintln!(
-        "available: preflight, check-layers, gen-atom-oracle, gen-elixir-module-oracle, gen-etf-oracle, gen-beam-format-oracle, gen-cookie-oracle, gen-erl-ast-oracle, gen-epmd-oracle, gen-erldist-oracle, gen-rpc-oracle"
+        "available: preflight, check-layers, gen-atom-oracle, gen-elixir-module-oracle, gen-etf-oracle, gen-beam-format-oracle, gen-cookie-oracle, gen-erl-ast-oracle, gen-epmd-oracle, gen-erldist-oracle, gen-rpc-oracle, gen-spec-oracle"
     );
 }
 
@@ -190,8 +198,9 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("rizer-beam-format", 2),
         ("rizer-cookie", 2),
         ("rizer-erl-ast", 2),
-        // Layer 3: project introspection, EPMD client.
+        // Layer 3: project introspection, EPMD client, spec view.
         ("rizer-epmd", 3),
+        ("rizer-spec", 3),
         // Layer 4: distribution state machine and application-protocol crates.
         // rizer-rpc is a same-layer DAG above rizer-erldist per ADR 0009.
         ("rizer-erldist", 4),

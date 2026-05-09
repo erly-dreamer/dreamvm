@@ -10,6 +10,7 @@ members = [
     "crates/rizer-beam-format",
     "crates/rizer-cookie",
     "crates/rizer-erl-ast",
+    "crates/rizer-spec",
     "crates/rizer-epmd",
     "crates/rizer-erldist",
     "crates/rizer-rpc",

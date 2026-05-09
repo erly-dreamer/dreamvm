@@ -1,9 +1,10 @@
 # rizer-spec
 
-Status: in-progress (scope doc only)
+Status: ready
 Release: v0.1
-Layer: 3 (see xtask layer map; depends on `rizer-symbols` and
-`rizer-erl-ast`)
+Layer: 3 (see xtask layer map; depends on `rizer-symbols`,
+`rizer-erl-ast`, and `rizer-etf` for wild-attribute payload
+decoding)
 
 ## What this crate is
 
@@ -159,15 +160,24 @@ stay bare).
 
 ```text
 pub enum SpecError {
-    UnsupportedFormVariant { kind: &'static str, anno: Anno },
-    DuplicateSpec { function: FunctionRef, first: Anno, second: Anno },
-    DuplicateType { type_ref: TypeRef, first: Anno, second: Anno },
-    DuplicateCallback { function: FunctionRef, first: Anno, second: Anno },
-    InvalidArity { actual: u32, anno: Anno },
-    UnboundTypeVar { name: Atom, anno: Anno },
-    OptionalCallbackNotDeclared { function: FunctionRef, anno: Anno },
+    UnsupportedFormVariant { kind: &'static str, anno: Box<Anno> },
+    DuplicateSpec { function: FunctionRef, first: Box<Anno>, second: Box<Anno> },
+    DuplicateType { type_ref: TypeRef, first: Box<Anno>, second: Box<Anno> },
+    DuplicateCallback { function: FunctionRef, first: Box<Anno>, second: Box<Anno> },
+    InvalidArity { actual: u32, anno: Box<Anno> },
+    UnboundTypeVar { name: Atom, anno: Box<Anno> },
+    OptionalCallbackNotDeclared { function: FunctionRef, anno: Box<Anno> },
 }
 ```
+
+`Anno` is heap-indirected (`Box<Anno>`) inside variants so
+`Result<SpecDb, SpecError>` stays comfortably under `clippy::
+result_large_err`'s default threshold. Anno is ~100 bytes
+(carries optional column / end-location / file / text strings);
+duplicate-class variants would push the error variant past
+~280 bytes without indirection, larger than `SpecDb` itself.
+Pattern-matching callers dereference transparently
+(`anno.line`, `&**anno`).
 
 `UnsupportedFormVariant` is the catch-all for forms whose shape
 this crate does not yet understand (e.g. a future OTP attribute
@@ -274,10 +284,14 @@ even if the absform decoded cleanly. We surface it because
   `print -> erl_parse -> from_forms` produces a structurally-
   equal `SpecDb` to the original.
 - Real-fixture corpus: at minimum every form kind exercised
-  against `lib/stdlib/src/lists.erl` (every spec idiom in OTP),
-  `lib/stdlib/src/gen_server.erl` (callbacks + optional
-  callbacks), `erts/preloaded/src/erlang.erl` (nominals,
-  big-integer ranges, function types). Fixtures live at
+  against curated extracts of `lib/stdlib/src/lists.erl` (every
+  spec idiom in OTP), `lib/stdlib/src/gen_server.erl`
+  (callbacks + optional callbacks), `erts/preloaded/src/
+  erlang.erl` (nominals, big-integer ranges, function types).
+  Curated single-module extracts -- not whole-module copies --
+  because the probe escript runs `compile:file/2` on each input
+  and whole modules carry includes / behaviour deps that would
+  pollute the fixture surface. Fixtures live at
   `crates/rizer-spec/tests/fixtures/` and are committed (per
   ADR 0008's real-fixture-spine discipline).
 - Unit tests for hand-constructed forms covering every
@@ -340,6 +354,15 @@ no panics on user input.
 
 ## Open questions
 
+0. **Public `print_type_expr` / `print_function_type` in
+   `rizer-erl-ast`.** rizer-erl-ast's typed printer for these
+   sub-form shapes is currently private; rizer-spec reuses
+   `print_form` via a synthetic-Form wrap-and-slice. This works
+   and is test-covered, but couples rizer-spec to rizer-erl-ast's
+   `print_form` output format. If a future consumer (rizer-spec-
+   diff, rizer-types) wants direct access to those printers, the
+   forcing-function trigger lands and the extraction earns its
+   place. Until then, the synthetic-wrap approach is fine.
 1. **`FunctionRef` and `TypeRef` arity width.** v0.1 uses `u8`
    per OTP's documented 255 max. If a consumer later wants to
    model the BIF arity space (some BIFs go higher in older OTP

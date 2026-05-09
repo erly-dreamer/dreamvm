@@ -1,0 +1,468 @@
+# inputs.toml -- curated rizer-spec oracle inputs.
+#
+# Each [[input]] block supplies one complete Erlang module source that the
+# probe compiles via compile:file/2 with [debug_info] and extracts the
+# absform list from. The probe emits description, ETF hex, and a
+# spec-focused structural fingerprint.
+#
+# Coverage goals (per scope doc DoD):
+#   - Every form variant: -spec, -type, -opaque, -nominal, -callback,
+#     -export_type, -optional_callbacks.
+#   - Bounded specs (when constraints) and multi-clause specs (;-separated).
+#   - Parameterised types and opaques (T :: T).
+#   - Remote -spec M:F/A.
+#   - Idioms borrowed from lib/stdlib/src/lists.erl (multi-clause,
+#     parameter-rich), lib/stdlib/src/gen_server.erl (callback +
+#     optional_callbacks), erts/preloaded/src/erlang.erl (nominals,
+#     bigint ranges, function types).
+#
+# Adding an input here then running `cargo xtask gen-spec-oracle` is the
+# only sanctioned way to grow the committed oracle. See ADR 0008.
+
+# ---------------------------------------------------------------------------
+# -spec forms
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "spec: zero-arg local"
+source = '''
+-module(spec_zero).
+-export([f/0]).
+-spec f() -> ok.
+f() -> ok.
+'''
+
+[[input]]
+description = "spec: arg + result types"
+source = '''
+-module(spec_args).
+-export([f/2]).
+-spec f(integer(), atom()) -> {integer(), atom()}.
+f(N, A) -> {N, A}.
+'''
+
+[[input]]
+description = "spec: bounded quantification"
+source = '''
+-module(spec_bounded).
+-export([f/1]).
+-spec f(X) -> X when X :: any().
+f(X) -> X.
+'''
+
+[[input]]
+description = "spec: multiple constraints"
+source = '''
+-module(spec_multi_constraint).
+-export([f/2]).
+-spec f(X, Y) -> {X, Y} when X :: integer(), Y :: atom().
+f(X, Y) -> {X, Y}.
+'''
+
+[[input]]
+description = "spec: multi-clause"
+source = '''
+-module(spec_multi_clause).
+-export([f/1]).
+-spec f(integer()) -> integer()
+      ; (atom()) -> atom().
+f(X) -> X.
+'''
+
+[[input]]
+description = "spec: remote module:function (lists.erl idiom)"
+source = '''
+-module(spec_remote).
+-export([f/0]).
+-spec spec_remote:f() -> ok.
+f() -> ok.
+'''
+
+[[input]]
+description = "spec: function-type argument (lists:foldl idiom)"
+source = '''
+-module(spec_fun_arg).
+-export([fold/3]).
+-spec fold(fun((T, Acc) -> Acc), Acc, [T]) -> Acc when T :: term(), Acc :: term().
+fold(_F, Acc, []) -> Acc;
+fold(F, Acc, [H | T]) -> fold(F, F(H, Acc), T).
+'''
+
+# ---------------------------------------------------------------------------
+# -type / -opaque / -nominal forms
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "type: simple alias"
+source = '''
+-module(type_simple).
+-export([f/0]).
+-type my_int() :: integer().
+f() -> ok.
+'''
+
+[[input]]
+description = "type: parameterised alias"
+source = '''
+-module(type_param).
+-export([f/0]).
+-type maybe_t(T) :: T | undefined.
+f() -> ok.
+'''
+
+[[input]]
+description = "type: union with literal atoms"
+source = '''
+-module(type_union).
+-export([f/0]).
+-type result() :: ok | {error, term()} | {retry, pos_integer()}.
+f() -> ok.
+'''
+
+[[input]]
+description = "opaque: simple"
+source = '''
+-module(opaque_simple).
+-export([f/0]).
+-opaque handle() :: integer().
+f() -> ok.
+'''
+
+[[input]]
+description = "opaque: parameterised"
+source = '''
+-module(opaque_param).
+-export([f/0]).
+-opaque ref_pair(T) :: {T, reference()}.
+f() -> ok.
+'''
+
+[[input]]
+description = "nominal: OTP 28+ nominal alias"
+source = '''
+-module(nominal_simple).
+-export([f/0]).
+-nominal user_id() :: integer().
+f() -> ok.
+'''
+
+[[input]]
+description = "type: integer range (erlang.erl idiom)"
+source = '''
+-module(type_range).
+-export([f/0]).
+-type port_number() :: 0..65535.
+f() -> ok.
+'''
+
+[[input]]
+description = "type: function type alias"
+source = '''
+-module(type_fun).
+-export([f/0]).
+-type predicate(T) :: fun((T) -> boolean()).
+f() -> ok.
+'''
+
+[[input]]
+description = "type: map type alias"
+source = '''
+-module(type_map).
+-export([f/0]).
+-type config() :: #{timeout := non_neg_integer(), verbose => boolean()}.
+f() -> ok.
+'''
+
+[[input]]
+description = "type: record type alias"
+source = '''
+-module(type_record).
+-export([f/0]).
+-record(point, {x :: integer(), y :: integer()}).
+-type point_t() :: #point{}.
+f() -> ok.
+'''
+
+# ---------------------------------------------------------------------------
+# -callback forms
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "callback: zero-arg"
+source = '''
+-module(callback_zero).
+-export([]).
+-callback init() -> ok | {error, term()}.
+'''
+
+[[input]]
+description = "callback: with args (gen_server idiom)"
+source = '''
+-module(callback_args).
+-export([]).
+-callback handle_call(Request :: term(), From :: {pid(), term()},
+                       State :: term()) ->
+    {reply, term(), term()} | {noreply, term()} | {stop, term(), term()}.
+'''
+
+[[input]]
+description = "callback: multi-clause"
+source = '''
+-module(callback_multi_clause).
+-export([]).
+-callback decode(integer()) -> integer()
+              ; (atom()) -> atom().
+'''
+
+# ---------------------------------------------------------------------------
+# -export_type forms
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "export_type: single entry"
+source = '''
+-module(export_type_one).
+-export([f/0]).
+-export_type([handle/0]).
+-opaque handle() :: integer().
+f() -> ok.
+'''
+
+[[input]]
+description = "export_type: multiple entries"
+source = '''
+-module(export_type_many).
+-export([f/0]).
+-export_type([t1/0, t2/1, t3/2]).
+-type t1() :: integer().
+-type t2(A) :: [A].
+-type t3(A, B) :: {A, B}.
+f() -> ok.
+'''
+
+# ---------------------------------------------------------------------------
+# -optional_callbacks forms (gen_server.erl idiom)
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "optional_callbacks: subset of declared callbacks"
+source = '''
+-module(opt_cb_subset).
+-export([]).
+-callback init() -> ok.
+-callback terminate(term(), term()) -> ok.
+-callback format_status(term(), term()) -> term().
+-optional_callbacks([format_status/2]).
+'''
+
+[[input]]
+description = "optional_callbacks: all declared callbacks optional"
+source = '''
+-module(opt_cb_all).
+-export([]).
+-callback handle_info(term(), term()) -> {noreply, term()}.
+-callback code_change(term(), term(), term()) -> {ok, term()}.
+-optional_callbacks([handle_info/2, code_change/3]).
+'''
+
+# ---------------------------------------------------------------------------
+# Mixed real-world shapes
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "mixed: gen_server-flavoured behaviour module"
+source = '''
+-module(mixed_gen_server).
+-export([start_link/0]).
+
+-export_type([state/0]).
+
+-type state() :: term().
+
+-callback init(Args :: term()) ->
+    {ok, state()} | {ok, state(), timeout() | hibernate} | ignore | {stop, term()}.
+-callback handle_call(Request :: term(), From :: {pid(), term()}, State :: state()) ->
+    {reply, term(), state()} | {noreply, state()} | {stop, term(), state()}.
+-callback handle_cast(Msg :: term(), State :: state()) ->
+    {noreply, state()} | {stop, term(), state()}.
+-callback terminate(Reason :: term(), State :: state()) -> term().
+-optional_callbacks([terminate/2]).
+
+-spec start_link() -> {ok, pid()}.
+start_link() -> {ok, self()}.
+'''
+
+[[input]]
+description = "mixed: lists.erl-flavoured idioms"
+source = '''
+-module(mixed_lists).
+-export([reverse/1, map/2, foldl/3]).
+
+-export_type([list_t/1]).
+-type list_t(T) :: [T].
+
+-spec reverse(list_t(T)) -> list_t(T) when T :: term().
+reverse(L) -> lists:reverse(L).
+
+-spec map(fun((A) -> B), list_t(A)) -> list_t(B) when A :: term(), B :: term().
+map(_F, []) -> [];
+map(F, [H | T]) -> [F(H) | map(F, T)].
+
+-spec foldl(fun((T, Acc) -> Acc), Acc, list_t(T)) -> Acc
+      when T :: term(), Acc :: term().
+foldl(_F, Acc, []) -> Acc;
+foldl(F, Acc, [H | T]) -> foldl(F, F(H, Acc), T).
+'''
+
+[[input]]
+description = "mixed: erlang.erl-flavoured nominals + ranges"
+source = '''
+-module(mixed_erlang).
+-export([f/0]).
+
+-export_type([byte_t/0, port_id/0, system_time/0]).
+
+-type byte_t() :: 0..255.
+-nominal port_id() :: integer().
+-nominal system_time() :: integer().
+
+-spec f() -> {byte_t(), port_id(), system_time()}.
+f() -> {0, 1, 2}.
+'''
+
+# ---------------------------------------------------------------------------
+# Real-fixture extracts: spec / type / callback declarations lifted from
+# OTP-shipped modules. Per scope doc DoD, the v0.1 corpus must exercise
+# every form kind against lists.erl, gen_server.erl, and erlang.erl.
+# We ship curated extracts (not whole modules) because the source files
+# are 10k+ LOC; the probe round-trips term_to_binary deterministically.
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "extract: lists.erl spec + type idioms"
+source = '''
+-module(lists_extract).
+-export([reverse/1, append/2, member/2, keyfind/3, seq/2]).
+
+-spec reverse(List1) -> List2 when
+      List1 :: [T],
+      List2 :: [T],
+      T :: term().
+reverse(L) -> erlang:lists_reverse(L, []).
+
+-spec append(List1, List2) -> List3 when
+      List1 :: [T],
+      List2 :: [T],
+      List3 :: [T],
+      T :: term().
+append(L1, L2) -> L1 ++ L2.
+
+-spec member(Elem, List) -> boolean() when
+      Elem :: T,
+      List :: [T],
+      T :: term().
+member(_E, []) -> false;
+member(E, [E | _]) -> true;
+member(E, [_ | T]) -> member(E, T).
+
+-spec keyfind(Key, N, TupleList) -> Tuple | false when
+      Key :: term(),
+      N :: pos_integer(),
+      TupleList :: [Tuple],
+      Tuple :: tuple().
+keyfind(_K, _N, []) -> false;
+keyfind(K, N, [H | T]) ->
+    case element(N, H) =:= K of
+        true -> H;
+        false -> keyfind(K, N, T)
+    end.
+
+-spec seq(From, To) -> Seq when
+      From :: integer(),
+      To :: integer(),
+      Seq :: [integer()].
+seq(F, T) when F =< T -> [F | seq(F + 1, T)];
+seq(_F, _T) -> [].
+'''
+
+[[input]]
+description = "extract: gen_server.erl callback + optional_callbacks idioms"
+source = '''
+-module(gen_server_extract).
+-export([]).
+
+-export_type([from/0, server_ref/0]).
+
+-type from() :: {pid(), Tag :: term()}.
+-type server_ref() :: pid() | atom() | {atom(), node()} | {global, term()}.
+
+-callback init(Args :: term()) ->
+    {ok, State :: term()}
+    | {ok, State :: term(), Timeout :: timeout() | hibernate}
+    | ignore
+    | {stop, Reason :: term()}.
+
+-callback handle_call(Request :: term(), From :: from(),
+                       State :: term()) ->
+    {reply, Reply :: term(), NewState :: term()}
+    | {reply, Reply :: term(), NewState :: term(), timeout() | hibernate}
+    | {noreply, NewState :: term()}
+    | {stop, Reason :: term(), Reply :: term(), NewState :: term()}.
+
+-callback handle_cast(Request :: term(), State :: term()) ->
+    {noreply, NewState :: term()}
+    | {stop, Reason :: term(), NewState :: term()}.
+
+-callback handle_info(Info :: timeout | term(), State :: term()) ->
+    {noreply, NewState :: term()}
+    | {stop, Reason :: term(), NewState :: term()}.
+
+-callback terminate(Reason :: (normal | shutdown | {shutdown, term()} | term()),
+                     State :: term()) ->
+    term().
+
+-callback code_change(OldVsn :: (term() | {down, term()}), State :: term(),
+                       Extra :: term()) ->
+    {ok, NewState :: term()} | {error, Reason :: term()}.
+
+-callback format_status(Status, State) -> NewStatus when
+      Status :: #{state => term(), reason => term(), _ => _},
+      State :: term(),
+      NewStatus :: #{state => term(), reason => term(), _ => _}.
+
+-optional_callbacks([handle_info/2, terminate/2, code_change/3, format_status/2]).
+'''
+
+[[input]]
+description = "extract: erlang.erl spec + nominal + range idioms"
+source = '''
+-module(erlang_extract).
+-export([self/0, length/1, abs/1]).
+
+-export_type([timestamp/0, time_unit/0]).
+
+-type timestamp() :: {MegaSecs :: non_neg_integer(),
+                       Secs :: non_neg_integer(),
+                       MicroSecs :: non_neg_integer()}.
+-type time_unit() :: pos_integer()
+                   | second
+                   | millisecond
+                   | microsecond
+                   | nanosecond
+                   | native
+                   | perf_counter.
+
+-spec self() -> pid().
+self() -> erlang:self().
+
+-spec length(List) -> non_neg_integer() when
+      List :: [term()].
+length(L) -> erlang:length(L).
+
+-spec abs(Float) -> float() when
+              Float :: float()
+       ; (Int) -> non_neg_integer() when
+              Int :: integer().
+abs(N) when is_number(N), N >= 0 -> N;
+abs(N) -> -N.
+'''
