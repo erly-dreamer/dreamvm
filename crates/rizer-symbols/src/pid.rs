@@ -17,7 +17,7 @@ use crate::ConstructionError;
 /// - `creation` is never zero. Zero is reserved by OTP; the
 ///   [`Pid::new`] constructor rejects it with
 ///   [`ConstructionError::ReservedCreation`].
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Pid {
     /// The originating node's atom.
     node: Atom,

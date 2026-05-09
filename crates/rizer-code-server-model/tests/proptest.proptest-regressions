@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 60ef4d16d6451709eda748e781c5318f5d5bb8812ad787d11e6941d417a5523e # shrinks to ops = [Load { module: Atom { inner: "bar" }, version: ModuleVersion("0.0.0") }, Delete { module: Atom { inner: "bar" } }, Purge { module: Atom { inner: "bar" } }, Load { module: Atom { inner: "bar" }, version: ModuleVersion("1.0.0") }]

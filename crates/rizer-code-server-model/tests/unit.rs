@@ -1,0 +1,545 @@
+//! Unit tests covering every documented state-transition outcome.
+//!
+//! Each test constructs a minimal snapshot, applies one operation, and
+//! asserts both the returned outcome and the resulting snapshot state.
+//! Hand-built snapshots that would be invalid are tested separately
+//! under the `validate` section.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use rizer_symbols::{Atom, Pid};
+
+use rizer_code_server_model::{
+    CodeServerModelError, DeleteOutcome, LoadOutcome, ModuleState, ModuleVersion, PurgeOutcome,
+    Snapshot, SoftPurgeOutcome, is_holding_old, is_safe_to_load, processes_holding_old,
+    versions_present, would_delete, would_load, would_purge, would_soft_purge,
+};
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn atom(s: &str) -> Atom {
+    Atom::from_utf8(s.as_bytes()).expect("valid atom")
+}
+
+fn ver(s: &str) -> ModuleVersion {
+    ModuleVersion(s.to_owned())
+}
+
+fn pid(node: &str, id: u32, serial: u32) -> Pid {
+    Pid::new(atom(node), id, serial, 1).expect("valid pid")
+}
+
+fn snap_with(module: Atom, state: ModuleState) -> Snapshot {
+    let mut modules = BTreeMap::new();
+    modules.insert(module, state);
+    Snapshot { modules }
+}
+
+fn empty_snap() -> Snapshot {
+    Snapshot::default()
+}
+
+fn state_current_only(ver_str: &str) -> ModuleState {
+    ModuleState {
+        current: Some(ver(ver_str)),
+        old: None,
+        holders_of_old: BTreeSet::new(),
+    }
+}
+
+fn state_current_and_old(cur: &str, old: &str) -> ModuleState {
+    ModuleState {
+        current: Some(ver(cur)),
+        old: Some(ver(old)),
+        holders_of_old: BTreeSet::new(),
+    }
+}
+
+fn state_current_old_with_holders(cur: &str, old: &str, holders: BTreeSet<Pid>) -> ModuleState {
+    ModuleState {
+        current: Some(ver(cur)),
+        old: Some(ver(old)),
+        holders_of_old: holders,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// would_load
+// ---------------------------------------------------------------------------
+
+#[test]
+fn load_initial_load() {
+    let module = atom("myapp");
+    let snap = empty_snap();
+    let (new_snap, outcome) = would_load(&snap, &module, ver("1.0.0"));
+    assert_eq!(outcome, LoadOutcome::InitialLoad);
+    let state = new_snap.modules.get(&module).unwrap();
+    assert_eq!(state.current, Some(ver("1.0.0")));
+    assert!(state.old.is_none());
+    assert!(state.holders_of_old.is_empty());
+    new_snap.validate().expect("valid after initial load");
+}
+
+#[test]
+fn load_after_shift() {
+    let module = atom("myapp");
+    let snap = snap_with(module.clone(), state_current_only("1.0.0"));
+    let (new_snap, outcome) = would_load(&snap, &module, ver("2.0.0"));
+    assert_eq!(outcome, LoadOutcome::LoadedAfterShift);
+    let state = new_snap.modules.get(&module).unwrap();
+    assert_eq!(state.current, Some(ver("2.0.0")));
+    assert_eq!(state.old, Some(ver("1.0.0")));
+    assert!(state.holders_of_old.is_empty());
+    new_snap.validate().expect("valid after shift");
+}
+
+#[test]
+fn load_with_auto_purge_no_holders() {
+    let module = atom("myapp");
+    let snap = snap_with(module.clone(), state_current_and_old("2.0.0", "1.0.0"));
+    let (new_snap, outcome) = would_load(&snap, &module, ver("3.0.0"));
+    assert_eq!(
+        outcome,
+        LoadOutcome::LoadedWithAutoPurge {
+            killed: BTreeSet::new()
+        }
+    );
+    let state = new_snap.modules.get(&module).unwrap();
+    assert_eq!(state.current, Some(ver("3.0.0")));
+    assert_eq!(state.old, Some(ver("2.0.0")));
+    assert!(state.holders_of_old.is_empty());
+    new_snap.validate().expect("valid after auto-purge");
+}
+
+#[test]
+fn load_with_auto_purge_with_holders() {
+    let module = atom("myapp");
+    let holder1 = pid("node@host", 42, 0);
+    let holder2 = pid("node@host", 43, 0);
+    let mut holders = BTreeSet::new();
+    holders.insert(holder1.clone());
+    holders.insert(holder2.clone());
+    let snap = snap_with(
+        module.clone(),
+        state_current_old_with_holders("2.0.0", "1.0.0", holders.clone()),
+    );
+    let (new_snap, outcome) = would_load(&snap, &module, ver("3.0.0"));
+    assert_eq!(
+        outcome,
+        LoadOutcome::LoadedWithAutoPurge { killed: holders }
+    );
+    let state = new_snap.modules.get(&module).unwrap();
+    assert_eq!(state.current, Some(ver("3.0.0")));
+    assert_eq!(state.old, Some(ver("2.0.0")));
+    assert!(state.holders_of_old.is_empty());
+    new_snap
+        .validate()
+        .expect("valid after auto-purge with holders");
+}
+
+#[test]
+fn load_already_current() {
+    let module = atom("myapp");
+    let original = snap_with(module.clone(), state_current_only("1.0.0"));
+    let (new_snap, outcome) = would_load(&original, &module, ver("1.0.0"));
+    assert_eq!(outcome, LoadOutcome::AlreadyCurrent);
+    assert_eq!(new_snap, original);
+}
+
+// ---------------------------------------------------------------------------
+// would_load -- deleted-state transitions (B1)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn load_deleted_state_same_label_is_already_current() {
+    // current=None, old=Some("1.0.0"), load "1.0.0".
+    // Model simplification: same label in old slot treated as AlreadyCurrent.
+    let module = atom("myapp");
+    let state = ModuleState {
+        current: None,
+        old: Some(ver("1.0.0")),
+        holders_of_old: BTreeSet::new(),
+    };
+    let original = snap_with(module.clone(), state);
+    let (new_snap, outcome) = would_load(&original, &module, ver("1.0.0"));
+    assert_eq!(outcome, LoadOutcome::AlreadyCurrent);
+    assert_eq!(new_snap, original);
+}
+
+#[test]
+fn load_deleted_state_different_label_is_loaded_alongside_old() {
+    // current=None, old=Some("1.0.0"), load "2.0.0".
+    // Expected: LoadedAlongsideOld; new snapshot has current=Some("2.0.0"),
+    // old=Some("1.0.0"), holders preserved.
+    let module = atom("myapp");
+    let holder = pid("node@host", 7, 0);
+    let mut holders = BTreeSet::new();
+    holders.insert(holder.clone());
+    let state = ModuleState {
+        current: None,
+        old: Some(ver("1.0.0")),
+        holders_of_old: holders.clone(),
+    };
+    let snap = snap_with(module.clone(), state);
+    let (new_snap, outcome) = would_load(&snap, &module, ver("2.0.0"));
+    assert_eq!(
+        outcome,
+        LoadOutcome::LoadedAlongsideOld {
+            old_label: ver("1.0.0")
+        }
+    );
+    let state = new_snap.modules.get(&module).unwrap();
+    assert_eq!(state.current, Some(ver("2.0.0")));
+    assert_eq!(state.old, Some(ver("1.0.0")));
+    assert_eq!(state.holders_of_old, holders);
+    new_snap
+        .validate()
+        .expect("valid after loaded alongside old");
+}
+
+// ---------------------------------------------------------------------------
+// would_purge
+// ---------------------------------------------------------------------------
+
+#[test]
+fn purge_with_old_and_holders() {
+    let module = atom("myapp");
+    let holder = pid("node@host", 10, 0);
+    let mut holders = BTreeSet::new();
+    holders.insert(holder.clone());
+    let snap = snap_with(
+        module.clone(),
+        state_current_old_with_holders("2.0.0", "1.0.0", holders.clone()),
+    );
+    let (new_snap, outcome) = would_purge(&snap, &module);
+    assert_eq!(outcome, PurgeOutcome::Purged { killed: holders });
+    let state = new_snap.modules.get(&module).unwrap();
+    assert!(state.old.is_none());
+    assert!(state.holders_of_old.is_empty());
+    new_snap.validate().expect("valid after purge");
+}
+
+#[test]
+fn purge_with_old_no_holders() {
+    let module = atom("myapp");
+    let snap = snap_with(module.clone(), state_current_and_old("2.0.0", "1.0.0"));
+    let (new_snap, outcome) = would_purge(&snap, &module);
+    assert_eq!(
+        outcome,
+        PurgeOutcome::Purged {
+            killed: BTreeSet::new()
+        }
+    );
+    let state = new_snap.modules.get(&module).unwrap();
+    assert!(state.old.is_none());
+    new_snap.validate().expect("valid after purge no holders");
+}
+
+#[test]
+fn purge_no_old() {
+    let module = atom("myapp");
+    let original = snap_with(module.clone(), state_current_only("1.0.0"));
+    let (new_snap, outcome) = would_purge(&original, &module);
+    assert_eq!(outcome, PurgeOutcome::NoOld);
+    assert_eq!(new_snap, original);
+}
+
+#[test]
+fn purge_not_loaded() {
+    let module = atom("myapp");
+    let other = atom("other");
+    let original = snap_with(other, state_current_only("1.0.0"));
+    let (new_snap, outcome) = would_purge(&original, &module);
+    assert_eq!(outcome, PurgeOutcome::NotLoaded);
+    assert_eq!(new_snap, original);
+}
+
+// ---------------------------------------------------------------------------
+// would_soft_purge
+// ---------------------------------------------------------------------------
+
+#[test]
+fn soft_purge_blocked_by_holders() {
+    let module = atom("myapp");
+    let holder = pid("node@host", 7, 0);
+    let mut holders = BTreeSet::new();
+    holders.insert(holder.clone());
+    let original = snap_with(
+        module.clone(),
+        state_current_old_with_holders("2.0.0", "1.0.0", holders.clone()),
+    );
+    let (new_snap, outcome) = would_soft_purge(&original, &module);
+    assert_eq!(outcome, SoftPurgeOutcome::BlockedByHolders { holders });
+    assert_eq!(new_snap, original);
+}
+
+#[test]
+fn soft_purge_succeeds_no_holders() {
+    let module = atom("myapp");
+    let snap = snap_with(module.clone(), state_current_and_old("2.0.0", "1.0.0"));
+    let (new_snap, outcome) = would_soft_purge(&snap, &module);
+    assert_eq!(outcome, SoftPurgeOutcome::Purged);
+    let state = new_snap.modules.get(&module).unwrap();
+    assert!(state.old.is_none());
+    assert!(state.holders_of_old.is_empty());
+    new_snap.validate().expect("valid after soft purge");
+}
+
+#[test]
+fn soft_purge_no_old() {
+    let module = atom("myapp");
+    let original = snap_with(module.clone(), state_current_only("1.0.0"));
+    let (new_snap, outcome) = would_soft_purge(&original, &module);
+    assert_eq!(outcome, SoftPurgeOutcome::NoOld);
+    assert_eq!(new_snap, original);
+}
+
+#[test]
+fn soft_purge_not_loaded() {
+    let module = atom("myapp");
+    let original = empty_snap();
+    let (new_snap, outcome) = would_soft_purge(&original, &module);
+    assert_eq!(outcome, SoftPurgeOutcome::NotLoaded);
+    assert_eq!(new_snap, original);
+}
+
+// ---------------------------------------------------------------------------
+// would_delete
+// ---------------------------------------------------------------------------
+
+#[test]
+fn delete_current_to_old() {
+    let module = atom("myapp");
+    let snap = snap_with(module.clone(), state_current_only("1.0.0"));
+    let (new_snap, outcome) = would_delete(&snap, &module);
+    assert_eq!(outcome, DeleteOutcome::Deleted);
+    let state = new_snap.modules.get(&module).unwrap();
+    assert!(state.current.is_none());
+    assert_eq!(state.old, Some(ver("1.0.0")));
+    assert!(state.holders_of_old.is_empty());
+    new_snap.validate().expect("valid after delete");
+}
+
+#[test]
+fn delete_blocked_by_existing_old() {
+    let module = atom("myapp");
+    let original = snap_with(module.clone(), state_current_and_old("2.0.0", "1.0.0"));
+    let (new_snap, outcome) = would_delete(&original, &module);
+    assert_eq!(outcome, DeleteOutcome::BlockedByExistingOld);
+    assert_eq!(new_snap, original);
+}
+
+#[test]
+fn delete_no_current_module_absent() {
+    let module = atom("myapp");
+    let original = empty_snap();
+    let (new_snap, outcome) = would_delete(&original, &module);
+    assert_eq!(outcome, DeleteOutcome::NoCurrent);
+    assert_eq!(new_snap, original);
+}
+
+#[test]
+fn delete_no_current_current_is_none() {
+    let module = atom("myapp");
+    let state = ModuleState {
+        current: None,
+        old: Some(ver("1.0.0")),
+        holders_of_old: BTreeSet::new(),
+    };
+    let original = snap_with(module.clone(), state);
+    let (new_snap, outcome) = would_delete(&original, &module);
+    assert_eq!(outcome, DeleteOutcome::NoCurrent);
+    assert_eq!(new_snap, original);
+}
+
+// ---------------------------------------------------------------------------
+// Snapshot::validate -- error variant reachability
+// ---------------------------------------------------------------------------
+
+#[test]
+fn validate_holders_without_old() {
+    let module = atom("myapp");
+    let holder = pid("node@host", 99, 0);
+    let mut holders = BTreeSet::new();
+    holders.insert(holder);
+    let state = ModuleState {
+        current: Some(ver("1.0.0")),
+        old: None,
+        holders_of_old: holders.clone(),
+    };
+    let snap = snap_with(module.clone(), state);
+    let err = snap.validate().unwrap_err();
+    assert!(
+        matches!(&err, CodeServerModelError::HoldersWithoutOld { module: m, holders: h }
+            if m == &module && h == &holders),
+        "unexpected error: {err:?}"
+    );
+}
+
+#[test]
+fn validate_current_equals_old() {
+    let module = atom("myapp");
+    let state = ModuleState {
+        current: Some(ver("1.0.0")),
+        old: Some(ver("1.0.0")),
+        holders_of_old: BTreeSet::new(),
+    };
+    let snap = snap_with(module.clone(), state);
+    let err = snap.validate().unwrap_err();
+    assert!(
+        matches!(&err, CodeServerModelError::CurrentEqualsOld { module: m, version: v }
+            if m == &module && v == &ver("1.0.0")),
+        "unexpected error: {err:?}"
+    );
+}
+
+#[test]
+fn validate_empty_snap_is_ok() {
+    empty_snap().validate().expect("empty snapshot is valid");
+}
+
+// ---------------------------------------------------------------------------
+// Predicate queries
+// ---------------------------------------------------------------------------
+
+#[test]
+fn is_safe_to_load_not_loaded() {
+    let snap = empty_snap();
+    assert!(is_safe_to_load(&snap, &atom("myapp")));
+}
+
+#[test]
+fn is_safe_to_load_current_only() {
+    let module = atom("myapp");
+    let snap = snap_with(module.clone(), state_current_only("1.0.0"));
+    assert!(is_safe_to_load(&snap, &module));
+}
+
+#[test]
+fn is_safe_to_load_old_no_holders() {
+    let module = atom("myapp");
+    let snap = snap_with(module.clone(), state_current_and_old("2.0.0", "1.0.0"));
+    assert!(is_safe_to_load(&snap, &module));
+}
+
+#[test]
+fn is_safe_to_load_old_with_holders() {
+    let module = atom("myapp");
+    let holder = pid("node@host", 5, 0);
+    let mut holders = BTreeSet::new();
+    holders.insert(holder);
+    let snap = snap_with(
+        module.clone(),
+        state_current_old_with_holders("2.0.0", "1.0.0", holders),
+    );
+    assert!(!is_safe_to_load(&snap, &module));
+}
+
+#[test]
+fn processes_holding_old_not_loaded() {
+    let snap = empty_snap();
+    assert!(processes_holding_old(&snap, &atom("myapp")).is_empty());
+}
+
+#[test]
+fn processes_holding_old_with_holders() {
+    let module = atom("myapp");
+    let holder = pid("node@host", 11, 0);
+    let mut holders = BTreeSet::new();
+    holders.insert(holder.clone());
+    let snap = snap_with(
+        module.clone(),
+        state_current_old_with_holders("2.0.0", "1.0.0", holders.clone()),
+    );
+    assert_eq!(processes_holding_old(&snap, &module), holders);
+}
+
+#[test]
+fn versions_present_empty() {
+    assert!(versions_present(&empty_snap()).is_empty());
+}
+
+#[test]
+fn versions_present_current_and_old() {
+    let module = atom("myapp");
+    let snap = snap_with(module.clone(), state_current_and_old("2.0.0", "1.0.0"));
+    let vp = versions_present(&snap);
+    assert!(vp.contains(&(module.clone(), ver("2.0.0"))));
+    assert!(vp.contains(&(module.clone(), ver("1.0.0"))));
+    assert_eq!(vp.len(), 2);
+}
+
+#[test]
+fn is_holding_old_not_loaded() {
+    let p = pid("node@host", 1, 0);
+    let snap = empty_snap();
+    assert!(!is_holding_old(&snap, &p, &atom("myapp")));
+}
+
+#[test]
+fn is_holding_old_true() {
+    let module = atom("myapp");
+    let holder = pid("node@host", 20, 0);
+    let mut holders = BTreeSet::new();
+    holders.insert(holder.clone());
+    let snap = snap_with(
+        module.clone(),
+        state_current_old_with_holders("2.0.0", "1.0.0", holders),
+    );
+    assert!(is_holding_old(&snap, &holder, &module));
+}
+
+#[test]
+fn is_holding_old_false_not_in_set() {
+    let module = atom("myapp");
+    let holder = pid("node@host", 20, 0);
+    let other_pid = pid("node@host", 99, 0);
+    let mut holders = BTreeSet::new();
+    holders.insert(holder);
+    let snap = snap_with(
+        module.clone(),
+        state_current_old_with_holders("2.0.0", "1.0.0", holders),
+    );
+    assert!(!is_holding_old(&snap, &other_pid, &module));
+}
+
+// ---------------------------------------------------------------------------
+// Sequence sanity: delete then purge workflow
+// ---------------------------------------------------------------------------
+
+#[test]
+fn delete_then_purge_workflow() {
+    let module = atom("myapp");
+    let snap0 = snap_with(module.clone(), state_current_only("1.0.0"));
+
+    let (snap1, del_outcome) = would_delete(&snap0, &module);
+    assert_eq!(del_outcome, DeleteOutcome::Deleted);
+    snap1.validate().expect("valid after delete");
+
+    let (snap2, purge_outcome) = would_purge(&snap1, &module);
+    assert_eq!(
+        purge_outcome,
+        PurgeOutcome::Purged {
+            killed: BTreeSet::new()
+        }
+    );
+    snap2.validate().expect("valid after purge");
+    let state = snap2.modules.get(&module).unwrap();
+    assert!(state.current.is_none());
+    assert!(state.old.is_none());
+}
+
+// ---------------------------------------------------------------------------
+// AlreadyCurrent preserves snapshot identity
+// ---------------------------------------------------------------------------
+
+#[test]
+fn already_current_snapshot_unchanged_with_old_present() {
+    let module = atom("myapp");
+    let original = snap_with(module.clone(), state_current_and_old("2.0.0", "1.0.0"));
+    let (new_snap, outcome) = would_load(&original, &module, ver("2.0.0"));
+    assert_eq!(outcome, LoadOutcome::AlreadyCurrent);
+    assert_eq!(new_snap, original);
+}

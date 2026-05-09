@@ -230,6 +230,10 @@ implemented or classified as out-of-domain above.
   Ord` to support that. Lexicographic ordering: variant order,
   then component-wise (atom or parts vector). Unit tests verify
   ordering stability and `BTreeMap` / `BTreeSet` membership.
+- `Pid` derives `PartialOrd + Ord` (lexicographic over node, id,
+  serial, creation) for `BTreeSet` membership in
+  `rizer-code-server-model`'s `holders_of_old` set, enabling
+  deterministic iteration over holders.
 - `ModuleRef` variant construction bypasses are closed: `Elixir` and `Gleam`
   variants wrap their parts in `ModuleParts`, a public struct with a private
   constructor, so direct variant construction from outside the crate is

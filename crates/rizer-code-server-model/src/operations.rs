@@ -1,0 +1,341 @@
+//! The four pure-function operations modelling OTP code server transitions.
+//!
+//! Each function takes an immutable [`Snapshot`] reference and returns a new
+//! snapshot plus a typed outcome. The original snapshot is never modified.
+//! All functions are total over their input shapes: no panics on user data.
+
+use std::collections::BTreeSet;
+
+use rizer_symbols::{Atom, Pid};
+
+use crate::model::{ModuleState, ModuleVersion, Snapshot};
+
+// ---------------------------------------------------------------------------
+// Load
+// ---------------------------------------------------------------------------
+
+/// Outcome of [`would_load`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoadOutcome {
+    /// Module was not loaded; new version is now `current`. No old exists.
+    InitialLoad,
+
+    /// Previous `current` shifted to `old`. The old slot was empty before the
+    /// load, so no processes were holding an old version. Covers the case where
+    /// `current` was `Some` and there was no prior `old`.
+    LoadedAfterShift,
+
+    /// Previous `current` shifted to `old`; the prior `old` was automatically
+    /// purged. Any processes that were holding the purged old version are
+    /// listed as `killed`.
+    LoadedWithAutoPurge {
+        /// Pids that held the auto-purged old version and were killed.
+        killed: BTreeSet<Pid>,
+    },
+
+    /// The new version is identical to the current version. No state change.
+    /// Returned for analyzer convenience so callers always get a uniform
+    /// (snapshot, outcome) pair.
+    ///
+    /// Also returned under the model simplification for the deleted-state case:
+    /// when `current=None` and `old=Some(v)`, loading a new version with the
+    /// same label `v` is treated as a no-op. See "Model simplifications" in
+    /// the scope doc.
+    AlreadyCurrent,
+
+    /// New version loaded into current while the module was in the deleted
+    /// state (`current=None, old=Some(old_label)`), and the new label differs
+    /// from the old label. The snapshot now has `current=Some(new_version)` and
+    /// `old=Some(old_label)`, with `holders_of_old` preserved.
+    LoadedAlongsideOld {
+        /// The label that was (and remains) in the `old` slot.
+        old_label: ModuleVersion,
+    },
+}
+
+/// Predict the outcome of loading new module bytes under auto-purge semantics
+/// (matching `code:load_binary/3` or a force-load workflow).
+///
+/// `code:load_file/1` differs in that it returns `not_purged` when both slots
+/// are full; consumers wanting strict load_file semantics should call
+/// `would_load` only after verifying [`is_safe_to_load`] is true.
+///
+/// Returns the new snapshot and a [`LoadOutcome`] describing what the OTP
+/// code server would do:
+///
+/// - Not loaded -> [`LoadOutcome::InitialLoad`].
+/// - Loaded, new version equals current -> [`LoadOutcome::AlreadyCurrent`].
+/// - Loaded, current only (no old) -> [`LoadOutcome::LoadedAfterShift`];
+///   current shifts to old.
+/// - Loaded, both current and old exist -> [`LoadOutcome::LoadedWithAutoPurge`];
+///   prior old is purged (and its holders killed), current shifts to old,
+///   new version becomes current.
+/// - Deleted state (`current=None, old=Some(v_old)`), new label equals v_old
+///   -> [`LoadOutcome::AlreadyCurrent`] (model simplification; see scope doc).
+/// - Deleted state, new label differs from v_old
+///   -> [`LoadOutcome::LoadedAlongsideOld`]; current becomes `Some(new_version)`,
+///   old slot and its holders are preserved.
+pub fn would_load(
+    snap: &Snapshot,
+    module: &Atom,
+    new_version: ModuleVersion,
+) -> (Snapshot, LoadOutcome) {
+    let state = snap.modules.get(module);
+
+    match state {
+        None => {
+            let new_state = ModuleState {
+                current: Some(new_version),
+                old: None,
+                holders_of_old: BTreeSet::new(),
+            };
+            let new_snap = with_module(snap, module.clone(), new_state);
+            (new_snap, LoadOutcome::InitialLoad)
+        }
+        Some(s) => match (&s.current, &s.old) {
+            (None, None) => {
+                // Zombie entry: module was fully unloaded (delete+purge) but
+                // the entry remains in the map. Treat as initial load.
+                let new_state = ModuleState {
+                    current: Some(new_version),
+                    old: None,
+                    holders_of_old: BTreeSet::new(),
+                };
+                let new_snap = with_module(snap, module.clone(), new_state);
+                (new_snap, LoadOutcome::InitialLoad)
+            }
+            (None, Some(v_old)) => {
+                // Deleted state: current moved to old via would_delete.
+                // The old slot is live; current is vacant.
+                //
+                // Same-label case: loading "the same label" that already
+                // occupies the old slot would violate the CurrentEqualsOld
+                // invariant. Under the label-as-identity contract this is
+                // treated as AlreadyCurrent -- the version is present, just
+                // in the old slot. Consumers that need to distinguish same-
+                // label reloads should soft-purge the old slot first.
+                if v_old == &new_version {
+                    return (snap.clone(), LoadOutcome::AlreadyCurrent);
+                }
+                let old_label = v_old.clone();
+                let new_state = ModuleState {
+                    current: Some(new_version),
+                    old: Some(old_label.clone()),
+                    holders_of_old: s.holders_of_old.clone(),
+                };
+                let new_snap = with_module(snap, module.clone(), new_state);
+                (new_snap, LoadOutcome::LoadedAlongsideOld { old_label })
+            }
+            (Some(current_ver), old_slot) => {
+                if current_ver == &new_version {
+                    return (snap.clone(), LoadOutcome::AlreadyCurrent);
+                }
+                match old_slot {
+                    None => {
+                        let new_state = ModuleState {
+                            current: Some(new_version),
+                            old: Some(current_ver.clone()),
+                            holders_of_old: BTreeSet::new(),
+                        };
+                        let new_snap = with_module(snap, module.clone(), new_state);
+                        (new_snap, LoadOutcome::LoadedAfterShift)
+                    }
+                    Some(_) => {
+                        let killed = s.holders_of_old.clone();
+                        let new_state = ModuleState {
+                            current: Some(new_version),
+                            old: Some(current_ver.clone()),
+                            holders_of_old: BTreeSet::new(),
+                        };
+                        let new_snap = with_module(snap, module.clone(), new_state);
+                        (new_snap, LoadOutcome::LoadedWithAutoPurge { killed })
+                    }
+                }
+            }
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Purge
+// ---------------------------------------------------------------------------
+
+/// Outcome of [`would_purge`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PurgeOutcome {
+    /// `old` was present and has been removed. Any processes holding old code
+    /// are listed as `killed` (they receive an EXIT signal in the real runtime).
+    Purged {
+        /// Pids killed by the purge. May be empty if no processes held old code.
+        killed: BTreeSet<Pid>,
+    },
+
+    /// No `old` version existed. Snapshot unchanged.
+    NoOld,
+
+    /// Module is not loaded at all. Snapshot unchanged.
+    NotLoaded,
+}
+
+/// Predict the outcome of `code:purge/1`.
+///
+/// A brutal purge unconditionally removes the `old` version and kills any
+/// processes still holding references to it.
+///
+/// - Not loaded -> [`PurgeOutcome::NotLoaded`].
+/// - No old -> [`PurgeOutcome::NoOld`].
+/// - Old present -> [`PurgeOutcome::Purged`]; old removed, holders killed.
+pub fn would_purge(snap: &Snapshot, module: &Atom) -> (Snapshot, PurgeOutcome) {
+    let state = snap.modules.get(module);
+
+    match state {
+        None => (snap.clone(), PurgeOutcome::NotLoaded),
+        Some(s) => match &s.old {
+            None => (snap.clone(), PurgeOutcome::NoOld),
+            Some(_) => {
+                let killed = s.holders_of_old.clone();
+                let new_state = ModuleState {
+                    current: s.current.clone(),
+                    old: None,
+                    holders_of_old: BTreeSet::new(),
+                };
+                let new_snap = with_module(snap, module.clone(), new_state);
+                (new_snap, PurgeOutcome::Purged { killed })
+            }
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Soft purge
+// ---------------------------------------------------------------------------
+
+/// Outcome of [`would_soft_purge`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SoftPurgeOutcome {
+    /// Old removed; no holders existed.
+    Purged,
+
+    /// Old has active holders; soft purge refuses to proceed. Snapshot
+    /// unchanged. The analyzer should route this to a "must ensure processes
+    /// release old code first" finding.
+    BlockedByHolders {
+        /// The processes holding the old version.
+        holders: BTreeSet<Pid>,
+    },
+
+    /// No `old` version existed. Snapshot unchanged.
+    NoOld,
+
+    /// Module is not loaded at all. Snapshot unchanged.
+    NotLoaded,
+}
+
+/// Predict the outcome of `code:soft_purge/1`.
+///
+/// A soft purge removes the `old` version only if no processes are still
+/// holding references to it. If holders exist the purge is refused and the
+/// snapshot is unchanged.
+///
+/// - Not loaded -> [`SoftPurgeOutcome::NotLoaded`].
+/// - No old -> [`SoftPurgeOutcome::NoOld`].
+/// - Old present, holders non-empty -> [`SoftPurgeOutcome::BlockedByHolders`].
+/// - Old present, holders empty -> [`SoftPurgeOutcome::Purged`].
+pub fn would_soft_purge(snap: &Snapshot, module: &Atom) -> (Snapshot, SoftPurgeOutcome) {
+    let state = snap.modules.get(module);
+
+    match state {
+        None => (snap.clone(), SoftPurgeOutcome::NotLoaded),
+        Some(s) => match &s.old {
+            None => (snap.clone(), SoftPurgeOutcome::NoOld),
+            Some(_) => {
+                if !s.holders_of_old.is_empty() {
+                    (
+                        snap.clone(),
+                        SoftPurgeOutcome::BlockedByHolders {
+                            holders: s.holders_of_old.clone(),
+                        },
+                    )
+                } else {
+                    let new_state = ModuleState {
+                        current: s.current.clone(),
+                        old: None,
+                        holders_of_old: BTreeSet::new(),
+                    };
+                    let new_snap = with_module(snap, module.clone(), new_state);
+                    (new_snap, SoftPurgeOutcome::Purged)
+                }
+            }
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Delete
+// ---------------------------------------------------------------------------
+
+/// Outcome of [`would_delete`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeleteOutcome {
+    /// `current` moved to `old`; the module no longer has a current version.
+    /// The module entry remains (with old set) so a subsequent purge can clean
+    /// it up.
+    Deleted,
+
+    /// The module already has both a `current` and an `old`. `code:delete/1`
+    /// requires that the old slot be empty before moving current into it.
+    /// Snapshot unchanged; the analyzer routes this to a "must purge before
+    /// delete" finding.
+    BlockedByExistingOld,
+
+    /// No `current` version exists; nothing to delete. Snapshot unchanged.
+    NoCurrent,
+}
+
+/// Predict the outcome of `code:delete/1`.
+///
+/// Delete marks the current version as old without loading a new version.
+/// It is the first step in a two-step "module going away" workflow
+/// (`delete` then `purge`). The operation fails if an old slot already exists.
+///
+/// - Not loaded (module absent) -> [`DeleteOutcome::NoCurrent`].
+/// - `current` is `None` -> [`DeleteOutcome::NoCurrent`].
+/// - `current` is `Some`, `old` is `Some` -> [`DeleteOutcome::BlockedByExistingOld`].
+/// - `current` is `Some`, `old` is `None` -> [`DeleteOutcome::Deleted`]; current
+///   moves to old, holders_of_old starts empty (the version was current and had
+///   no holders yet).
+pub fn would_delete(snap: &Snapshot, module: &Atom) -> (Snapshot, DeleteOutcome) {
+    let state = snap.modules.get(module);
+
+    match state {
+        None => (snap.clone(), DeleteOutcome::NoCurrent),
+        Some(s) => match &s.current {
+            None => (snap.clone(), DeleteOutcome::NoCurrent),
+            Some(current_ver) => {
+                if s.old.is_some() {
+                    (snap.clone(), DeleteOutcome::BlockedByExistingOld)
+                } else {
+                    let new_state = ModuleState {
+                        current: None,
+                        old: Some(current_ver.clone()),
+                        holders_of_old: BTreeSet::new(),
+                    };
+                    let new_snap = with_module(snap, module.clone(), new_state);
+                    (new_snap, DeleteOutcome::Deleted)
+                }
+            }
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Helper
+// ---------------------------------------------------------------------------
+
+/// Return a new snapshot with `module` updated to `new_state`. Cloning the
+/// BTreeMap is O(n) where n is bounded by the number of loaded modules.
+fn with_module(snap: &Snapshot, module: Atom, new_state: ModuleState) -> Snapshot {
+    let mut modules = snap.modules.clone();
+    modules.insert(module, new_state);
+    Snapshot { modules }
+}

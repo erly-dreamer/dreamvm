@@ -1,6 +1,6 @@
 # rizer-code-server-model
 
-Status: design (skeleton + body land next)
+Status: ready
 Release: v0.1
 Layer: 5 (see xtask layer map; depends on `rizer-symbols`)
 
@@ -104,8 +104,11 @@ populate it.
 ### Operations
 
 ```text
-/// Predict the outcome of `code:load_file/1` (or equivalent
-/// `load_binary`) for `module` at the given `new_version`.
+/// Predict the outcome of loading new module bytes under auto-purge
+/// semantics (matching `code:load_binary/3` or a force-load workflow).
+/// `code:load_file/1` differs in that it returns `not_purged` when both
+/// slots are full; consumers wanting strict load_file semantics should
+/// call `would_load` only after verifying `is_safe_to_load` is true.
 ///
 /// Returns the new snapshot plus a `LoadOutcome` describing what
 /// happened.
@@ -119,7 +122,8 @@ pub enum LoadOutcome {
     /// Module wasn't loaded; new version is now `current`.
     InitialLoad,
 
-    /// Previous `current` became `old`. No old existed before.
+    /// Previous `current` became `old`. Covers the case where `current`
+    /// was `Some` and no prior `old` existed.
     LoadedAfterShift,
 
     /// Previous `current` became `old`; the previous `old` was
@@ -128,8 +132,17 @@ pub enum LoadOutcome {
     LoadedWithAutoPurge { killed: BTreeSet<Pid> },
 
     /// The new version equals the current version. No state change;
-    /// returned for analyzer convenience.
+    /// returned for analyzer convenience. Also returned under the
+    /// label-as-identity simplification for the deleted-state same-label
+    /// case (see "Model simplifications" below).
     AlreadyCurrent,
+
+    /// New version loaded into `current` while the module was in the
+    /// deleted state (`current=None, old=Some(old_label)`), and the new
+    /// label differs from the old label. The snapshot now has
+    /// `current=Some(new_version)`, `old=Some(old_label)`, and
+    /// `holders_of_old` preserved.
+    LoadedAlongsideOld { old_label: ModuleVersion },
 }
 
 /// Predict the outcome of `code:purge/1`.
@@ -200,6 +213,24 @@ current (the one new fully-qualified calls reach) and an old
 execute). Loading a third version triggers an automatic purge
 of the existing old; this is the "auto-purge" behaviour OTP
 documents and the source of `LoadedWithAutoPurge`.
+
+### Model simplifications
+
+**Label-as-identity contract.** `ModuleVersion` labels are treated
+as object identity. The model treats two distinct OTP code objects
+with the same label as indistinguishable. Consumers using
+content-derived labels (e.g. MD5 of the `Code` chunk) avoid this
+ambiguity by construction; consumers using user-supplied
+`-vsn(...)` attributes accept the simplification.
+
+This is why, when the module is in the deleted state
+(`current=None, old=Some(v)`) and a new load arrives with the
+same label `v`, `would_load` returns `AlreadyCurrent` rather than
+attempting to put the same label in both slots (which would
+violate the `CurrentEqualsOld` invariant). Under the label-as-
+identity contract, loading "the same label" when it already
+occupies the old slot is a no-op. Consumers that must distinguish
+same-label reloads should soft-purge the old slot first, then load.
 
 ### Predicate queries
 
@@ -339,6 +370,9 @@ node satisfy these invariants by construction.
   - Load with auto-purge (current shifts to old; previous
     old purged; holders killed).
   - Load when new == current (no-op).
+  - Load in deleted state, same label (`AlreadyCurrent`).
+  - Load in deleted state, different label
+    (`LoadedAlongsideOld`; holders preserved).
   - Purge with old + holders.
   - Purge with old + no holders.
   - Purge with no old.
@@ -383,9 +417,11 @@ model.
   per app -- low hundreds to low thousands of modules in
   the snapshot.
 - Budget: under 10 microseconds per operation on a typical
-  snapshot. Each operation is a `BTreeMap` lookup plus a
-  small amount of arithmetic; the immutable-update pattern
-  via structural sharing in `BTreeMap` is `O(log n)`.
+  snapshot. Each operation clones the `BTreeMap` (O(n) where n
+  is the number of loaded modules, typically hundreds) and
+  updates one entry. At the bounded scale of a real OTP node
+  this stays well under the 10us budget; the analyzer is not
+  in any hot loop.
 - Benchmarks: not earned at v0.1. The crate is not in any
   hot loop; consumers run a handful of operations per
   upgrade-analysis pass. If a future incremental analyzer
@@ -462,10 +498,10 @@ Three load-bearing decisions:
   explores hypotheticals ("if we did X, then Y, what
   would happen?"); a mutable model would require
   defensive cloning at every branch. Immutability via
-  `BTreeMap`'s structural sharing is the natural shape
-  for this access pattern. Cost: every operation
-  allocates a small amount; benefit: the analyzer's
-  exploration logic is straightforward.
+  cheap `BTreeMap` cloning is the natural shape for this
+  access pattern. Cost: every operation allocates a small
+  amount; benefit: the analyzer's exploration logic is
+  straightforward.
 - **Opaque `ModuleVersion`.** The strategy for deriving a
   version label from a BEAM (vsn attribute, MD5 of code
   chunk, etc.) is a higher-layer policy decision, not a

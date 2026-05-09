@@ -250,3 +250,21 @@ codifies the tooling rule (no upward deps; cargo prevents
 cycles). The discovery here is that foundation tiers want this
 shape by construction; phase 3's protocol crates and phase 6's
 HCR primitives will likely look the same.
+
+## Snapshot retains module entries after delete+purge
+
+After `would_delete` followed by `would_purge`, a module's entry
+remains in `Snapshot.modules` with `current=None, old=None,
+holders_of_old=empty`. Why not remove the entry entirely?
+
+**Answer.** Keeping the entry simplifies the operation logic: every
+`would_*` function pattern-matches on slot states without a
+normalization step. After delete+purge the entry is in the fully-
+unloaded state; subsequent operations on that module behave
+correctly because they pattern-match on `current` and `old` being
+`None`. A subsequent `would_load` returns `InitialLoad`, a
+`would_purge` returns `NoOld`, and so on -- exactly as if the
+module had never been seen. Removing the entry would require a
+"normalize to absent" pass after each operation and would not
+change observable behaviour. The entry is harmless; the operations
+are total over it.

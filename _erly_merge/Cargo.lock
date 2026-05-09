@@ -1135,6 +1135,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rizer-code-server-model"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "rizer-symbols",
+]
+
+[[package]]
 name = "rizer-cookie"
 version = "0.0.0"
 dependencies = [

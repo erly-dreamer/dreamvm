@@ -242,10 +242,10 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("rizer-erldist", 4),
         ("rizer-rpc", 4),
         ("rizer-spec-diff", 4),
-        // Layer 5: blocking adapter crates; sit above the sans-io state
-        // machines they drive.
+        // Layer 5: blocking adapter crates and analysis-tier model crates.
         ("rizer-epmd-blocking", 5),
         ("rizer-erldist-blocking", 5),
+        ("rizer-code-server-model", 5),
         // Layer 6: cluster introspection toolkit.
         ("rizer-cluster", 6),
         // Layer 9: applications (HCR safety, observer, ...).

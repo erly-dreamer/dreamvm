@@ -72,6 +72,43 @@ proptest! {
     }
 }
 
+// Pid ordering is lexicographic over (node, id, serial, creation).
+// Verify that the derived Ord is stable and consistent with field comparison.
+#[test]
+fn pid_ord_by_node_first() {
+    let a = Pid::new(atom("aaa@host"), 1, 0, 1).unwrap();
+    let b = Pid::new(atom("bbb@host"), 0, 0, 1).unwrap();
+    assert!(a < b, "node atom dominates ordering");
+}
+
+#[test]
+fn pid_ord_by_id_second() {
+    let a = Pid::new(atom("same@host"), 1, 0, 1).unwrap();
+    let b = Pid::new(atom("same@host"), 2, 0, 1).unwrap();
+    assert!(a < b, "id is second ordering key");
+}
+
+#[test]
+fn pid_ord_by_serial_third() {
+    let a = Pid::new(atom("same@host"), 1, 0, 1).unwrap();
+    let b = Pid::new(atom("same@host"), 1, 1, 1).unwrap();
+    assert!(a < b, "serial is third ordering key");
+}
+
+#[test]
+fn pid_ord_by_creation_fourth() {
+    let a = Pid::new(atom("same@host"), 1, 0, 1).unwrap();
+    let b = Pid::new(atom("same@host"), 1, 0, 2).unwrap();
+    assert!(a < b, "creation is fourth ordering key");
+}
+
+#[test]
+fn pid_ord_equal_fields_equal() {
+    let a = Pid::new(atom("node@host"), 42, 7, 3).unwrap();
+    let b = Pid::new(atom("node@host"), 42, 7, 3).unwrap();
+    assert_eq!(a.cmp(&b), std::cmp::Ordering::Equal);
+}
+
 // ---------------------------------------------------------------------------
 // Port tests
 // ---------------------------------------------------------------------------
