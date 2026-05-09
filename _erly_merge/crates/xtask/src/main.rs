@@ -109,6 +109,17 @@
 //!                              via `gleam build` in /tmp and copies the resulting .cache
 //!                              files into `crates/rizer-gleam-cache/tests/fixtures/`.
 //!                              Requires Gleam 1.15.x on PATH (mise-pinned).
+//!   gen-core-erlang-oracle     Regenerate the rizer-core-erlang differential oracle by
+//!                              driving `oracles/core-erlang/probe.erl` against the
+//!                              eight curated `.erl` inputs in
+//!                              `oracles/core-erlang/inputs/`. For each input the
+//!                              probe compiles via `compile:forms/2` with
+//!                              `[to_core, binary, no_copt]` and emits an ETF hex
+//!                              file (`.cmodule.etf.hex`) and a `core_pp:format/1`
+//!                              text file (`.core.txt`) into
+//!                              `oracles/core-erlang/outputs/`. Requires OTP
+//!                              (`escript`) on PATH (pinned via `mise.toml`).
+//!                              See ADR 0008.
 //!   gen-crashdump-oracle       Regenerate the rizer-crashdump differential oracle by
 //!                              driving `oracles/crashdump/probe.erl` against each
 //!                              fixture in `crates/rizer-crashdump/tests/fixtures/`.
@@ -149,6 +160,7 @@ fn main() {
         Some("gen-hcr-safety-fixtures") => exit_on_err(oracle::gen_hcr_safety_fixtures()),
         Some("gen-app-resource-fixtures") => exit_on_err(oracle::gen_app_resource_fixtures()),
         Some("gen-crashdump-fixtures") => exit_on_err(oracle::gen_crashdump_fixtures()),
+        Some("gen-core-erlang-oracle") => exit_on_err(oracle::gen_core_erlang_oracle()),
         Some("gen-crashdump-oracle") => exit_on_err(oracle::gen_crashdump_oracle()),
         Some("gen-gleam-cache-fixtures") => exit_on_err(oracle::gen_gleam_cache_fixtures()),
         Some(unknown) => {
@@ -178,7 +190,7 @@ fn usage() {
          gen-epmd-oracle, gen-erldist-oracle, gen-rpc-oracle, gen-spec-oracle, \
          gen-appup-fixtures, gen-relup-fixtures, gen-release-fixtures, gen-erl-term-oracle, \
          gen-hcr-safety-fixtures, gen-app-resource-fixtures, gen-crashdump-fixtures, \
-         gen-crashdump-oracle, gen-gleam-cache-fixtures"
+         gen-core-erlang-oracle, gen-crashdump-oracle, gen-gleam-cache-fixtures"
     );
 }
 
@@ -244,8 +256,7 @@ fn cmd_preflight() -> Result<(), String> {
 ///            and their salsa/runtime adapters. Same-layer DAGs
 ///            are allowed per ADR 0009.
 ///   Layer 3: project introspection, EPMD client.
-///   Layer 4: distribution state machine, RPC, runtime adapters,
-///            code-model crates (`rizer-core-erlang`).
+///   Layer 4: distribution state machine, RPC, runtime adapters.
 ///   Layer 5+: analysis (types, callgraph, dataflow, ...).
 ///   Layer 9: applications (HCR safety, observer, ...).
 ///
@@ -273,6 +284,7 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("rizer-epmd", 3),
         ("rizer-spec", 3),
         ("rizer-app-resource", 3),
+        ("rizer-core-erlang", 3),
         ("rizer-crashdump", 3),
         // Layer 4: distribution state machine and application-protocol crates.
         // rizer-rpc is a same-layer DAG above rizer-erldist per ADR 0009.

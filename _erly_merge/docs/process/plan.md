@@ -37,8 +37,15 @@ Phase-8 crates to land:
   built from committed `.gleam` sources; nested-shape and field-
   presence assertions; parse-path InvalidUtf8 trigger test. See
   `docs/crates/rizer-gleam-cache.md`.
-- `rizer-core-erlang` (layer 4). Core Erlang AST plus lifter
-  from `rizer-erl-ast`. Bounded by OTP `cerl.erl`.
+- `rizer-core-erlang` (layer 3): **shipped.** Typed Core Erlang
+  AST (25 cerl-tree variants + Module). v0.1 ships `from_term`
+  (ETF decoder; the natural input from
+  `compile:forms(_, [to_core, binary])`) and a best-effort
+  `render` matching `core_pp.erl`. Text parser deferred with
+  engineering reason (porting core_parse.yrl + core_scan.erl is
+  its own focused release). 8 oracle fixtures + per-fixture
+  structural sentinels via `gen-core-erlang-oracle`. See
+  `docs/crates/rizer-core-erlang.md`.
 - `rizer-source` (layer 2). Tree-sitter wrappers + rowan trees
   for Erlang / Elixir / Gleam. Substrate for spans and editor
   responsiveness; not the analysis substrate (BEAM bytes are).

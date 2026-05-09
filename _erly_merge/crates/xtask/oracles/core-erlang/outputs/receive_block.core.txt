@@ -1,0 +1,98 @@
+module 'receive_block' ['module_info'/0,
+			'module_info'/1,
+			'wait'/1]
+    attributes [%% Line 1
+		'file' =
+		    %% Line 1
+		    [{[47|[104|[111|[109|[101|[47|[100|[101|[118|[117|[115|[101|[114|[47|[112|[114|[111|[106|[101|[99|[116|[115|[47|[114|[105|[122|[101|[114|[47|[99|[114|[97|[116|[101|[115|[47|[120|[116|[97|[115|[107|[47|[111|[114|[97|[99|[108|[101|[115|[47|[99|[111|[114|[101|[45|[101|[114|[108|[97|[110|[103|[47|[105|[110|[112|[117|[116|[115|[47|[114|[101|[99|[101|[105|[118|[101|[95|[98|[108|[111|[99|[107|[46|[101|[114|[108]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]],1}]]
+'wait'/1 =
+    %% Line 6
+    ( fun (_0) ->
+	  ( case ( _0
+		   -| [{'function',{'wait',1}}] ) of
+	      <Timeout> when 'true' ->
+		  ( letrec
+			'recv$^0'/0 =
+			    fun () ->
+				let <_4,_2> =
+				    primop 'recv_peek_message'
+					()
+				in  case _4 of
+				      <'true'> when 'true' ->
+					  %% Line 7
+					  case _2 of
+					    %% Line 8
+					    <{'msg',Payload}> when 'true' ->
+						do  primop 'remove_message'
+							()
+						    {'ok',Payload}
+					    ( <Other> when 'true' ->
+						  do  primop 'recv_next'
+							  ()
+						      ( apply 'recv$^0'/0
+							    ()
+							-| ['dialyzer_ignore'] )
+					      -| ['compiler_generated','dialyzer_ignore'] )
+					  end
+				      <'false'> when 'true' ->
+					  let <_3> =
+					      primop 'recv_wait_timeout'
+						  (%% Line 9
+						   Timeout)
+					  in  case _3 of
+						<'true'> when 'true' ->
+						    %% Line 10
+						    'timeout'
+						( <'false'> when 'true' ->
+						      ( apply 'recv$^0'/0
+							    ()
+							-| ['dialyzer_ignore'] )
+						  -| ['dialyzer_ignore'] )
+					      end
+				    end
+		    in  ( apply 'recv$^0'/0
+			      ()
+			  -| ['dialyzer_ignore'] )
+		    -| ['letrec_goto','no_inline'] )
+	      ( <_1> when 'true' ->
+		    ( primop 'match_fail'
+			  (( {'function_clause',_1}
+			     -| [{'function',{'wait',1}}] ))
+		      -| [{'function',{'wait',1}}] )
+		-| ['compiler_generated'] )
+	    end
+	    -| [{'function',{'wait',1}}] )
+      -| [{'function',{'wait',1}}] )
+'module_info'/0 =
+    ( fun () ->
+	  ( case ( <>
+		   -| [{'function',{'module_info',0}}] ) of
+	      <> when 'true' ->
+		  call 'erlang':'get_module_info'
+		      ('receive_block')
+	      ( <> when 'true' ->
+		    ( primop 'match_fail'
+			  (( {'function_clause'}
+			     -| [{'function',{'module_info',0}}] ))
+		      -| [{'function',{'module_info',0}}] )
+		-| ['compiler_generated'] )
+	    end
+	    -| [{'function',{'module_info',0}}] )
+      -| [{'function',{'module_info',0}}] )
+'module_info'/1 =
+    ( fun (_0) ->
+	  ( case ( _0
+		   -| [{'function',{'module_info',1}}] ) of
+	      <X> when 'true' ->
+		  call 'erlang':'get_module_info'
+		      ('receive_block', X)
+	      ( <_1> when 'true' ->
+		    ( primop 'match_fail'
+			  (( {'function_clause',_1}
+			     -| [{'function',{'module_info',1}}] ))
+		      -| [{'function',{'module_info',1}}] )
+		-| ['compiler_generated'] )
+	    end
+	    -| [{'function',{'module_info',1}}] )
+      -| [{'function',{'module_info',1}}] )
+end

@@ -1180,6 +1180,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "rizer-core-erlang"
+version = "0.0.0"
+dependencies = [
+ "rizer-etf",
+ "rizer-symbols",
+ "thiserror",
+]
+
+[[package]]
 name = "rizer-crashdump"
 version = "0.1.0"
 dependencies = [

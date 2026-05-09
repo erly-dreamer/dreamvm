@@ -1,0 +1,99 @@
+module 'try_catch' ['module_info'/0,
+		    'module_info'/1,
+		    'safe_div'/2,
+		    'wrap'/1]
+    attributes [%% Line 1
+		'file' =
+		    %% Line 1
+		    [{[47|[104|[111|[109|[101|[47|[100|[101|[118|[117|[115|[101|[114|[47|[112|[114|[111|[106|[101|[99|[116|[115|[47|[114|[105|[122|[101|[114|[47|[99|[114|[97|[116|[101|[115|[47|[120|[116|[97|[115|[107|[47|[111|[114|[97|[99|[108|[101|[115|[47|[99|[111|[114|[101|[45|[101|[114|[108|[97|[110|[103|[47|[105|[110|[112|[117|[116|[115|[47|[116|[114|[121|[95|[99|[97|[116|[99|[104|[46|[101|[114|[108]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]],1}]]
+'safe_div'/2 =
+    %% Line 6
+    ( fun (_0,_1) ->
+	  ( case ( <_0,_1>
+		   -| [{'function',{'safe_div',2}}] ) of
+	      <X,Y> when 'true' ->
+		  %% Line 7
+		  try
+		      call 'erlang':'div'
+			  (X, Y)
+		  of <_2> ->
+		      case _2 of
+			%% Line 8
+			<Result> when 'true' ->
+			    {'ok',Result}
+			( <_3> when 'true' ->
+			      primop 'match_fail'
+				  ({'try_clause',_3})
+			  -| ['compiler_generated'] )
+		      end
+		  catch <_6,_5,_4> ->
+		      %% Line 10
+		      case {_6,_5,_4} of
+			<{'error','badarith',_9}> when 'true' ->
+			    {'error','badarith'}
+			( <{_6,_5,_4}> when 'true' ->
+			      primop 'raise'
+				  (_4, _5)
+			  -| ['compiler_generated'] )
+		      end
+	      ( <_8,_7> when 'true' ->
+		    ( primop 'match_fail'
+			  (( {'function_clause',_8,_7}
+			     -| [{'function',{'safe_div',2}}] ))
+		      -| [{'function',{'safe_div',2}}] )
+		-| ['compiler_generated'] )
+	    end
+	    -| [{'function',{'safe_div',2}}] )
+      -| [{'function',{'safe_div',2}}] )
+'wrap'/1 =
+    %% Line 13
+    ( fun (_0) ->
+	  ( case ( _0
+		   -| [{'function',{'wrap',1}}] ) of
+	      <Fun> when 'true' ->
+		  catch
+		      %% Line 14
+		      apply Fun
+			  ()
+	      ( <_1> when 'true' ->
+		    ( primop 'match_fail'
+			  (( {'function_clause',_1}
+			     -| [{'function',{'wrap',1}}] ))
+		      -| [{'function',{'wrap',1}}] )
+		-| ['compiler_generated'] )
+	    end
+	    -| [{'function',{'wrap',1}}] )
+      -| [{'function',{'wrap',1}}] )
+'module_info'/0 =
+    ( fun () ->
+	  ( case ( <>
+		   -| [{'function',{'module_info',0}}] ) of
+	      <> when 'true' ->
+		  call 'erlang':'get_module_info'
+		      ('try_catch')
+	      ( <> when 'true' ->
+		    ( primop 'match_fail'
+			  (( {'function_clause'}
+			     -| [{'function',{'module_info',0}}] ))
+		      -| [{'function',{'module_info',0}}] )
+		-| ['compiler_generated'] )
+	    end
+	    -| [{'function',{'module_info',0}}] )
+      -| [{'function',{'module_info',0}}] )
+'module_info'/1 =
+    ( fun (_0) ->
+	  ( case ( _0
+		   -| [{'function',{'module_info',1}}] ) of
+	      <X> when 'true' ->
+		  call 'erlang':'get_module_info'
+		      ('try_catch', X)
+	      ( <_1> when 'true' ->
+		    ( primop 'match_fail'
+			  (( {'function_clause',_1}
+			     -| [{'function',{'module_info',1}}] ))
+		      -| [{'function',{'module_info',1}}] )
+		-| ['compiler_generated'] )
+	    end
+	    -| [{'function',{'module_info',1}}] )
+      -| [{'function',{'module_info',1}}] )
+end

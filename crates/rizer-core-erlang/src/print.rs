@@ -1,0 +1,1028 @@
+//! Pretty-printer for Core Erlang.
+//!
+//! The output matches `core_pp.erl`'s `format/1` (clean mode, which strips
+//! most line-number annotations from the output) best-effort, for human
+//! inspection. At v0.1 there is no text parser to round-trip through;
+//! `render` is a diagnostic aid, not a machine-readable serialiser.
+//! Textual byte-for-byte identity with core_pp output is not guaranteed
+//! across OTP versions.
+//!
+//! Authority: `~/github/erlang/otp/lib/compiler/src/core_pp.erl`.
+
+use rizer_etf::Term;
+
+use crate::types::{
+    Anno, CAlias, CApply, CBinary, CBitstr, CCall, CCase, CCatch, CClause, CCons, CFun, CLet,
+    CLetrec, CLiteral, CMap, CMapPair, COpaque, CPrimop, CReceive, CRecord, CRecordPair, CSeq,
+    CTry, CTuple, CValues, CVar, Cerl, FunctionName, Module, VarName,
+};
+
+// ---------------------------------------------------------------------------
+// Context (indentation)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+struct Ctxt {
+    indent: usize,
+    body_indent: usize, // = 4
+    item_indent: usize, // = 2
+}
+
+impl Ctxt {
+    fn new() -> Self {
+        Ctxt {
+            indent: 0,
+            body_indent: 4,
+            item_indent: 2,
+        }
+    }
+
+    fn add(self, n: usize) -> Self {
+        Ctxt {
+            indent: self.indent + n,
+            ..self
+        }
+    }
+}
+
+fn nl_indent(out: &mut String, ctxt: Ctxt) {
+    out.push('\n');
+    for _ in 0..ctxt.indent {
+        out.push(' ');
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public entry point
+// ---------------------------------------------------------------------------
+
+/// Render a [`Module`] as Core Erlang source text for human inspection.
+///
+/// The output matches `core_pp.erl`'s clean-mode formatting best-effort.
+/// At v0.1 there is no text parser; `render` is a diagnostic aid.
+/// Textual round-trip (`from_source_bytes(&render(&m)) == Ok(m)`) is a
+/// property of a future release once the text parser lands.
+pub fn render(module: &Module) -> String {
+    let mut out = String::new();
+    let ctxt = Ctxt::new();
+    format_module(module, &mut out, ctxt);
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Module formatter
+// ---------------------------------------------------------------------------
+
+fn format_module(module: &Module, out: &mut String, ctxt: Ctxt) {
+    // Maybe wrap in annotation.
+    if !module.anno.is_empty() {
+        let anno = module.anno.clone();
+        out.push_str("( ");
+        format_module_inner(module, out, ctxt.add(2));
+        nl_indent(out, ctxt.add(2));
+        out.push_str("-| ");
+        format_anno_list(&anno, out, ctxt.add(5));
+        out.push_str(" )");
+    } else {
+        format_module_inner(module, out, ctxt);
+    }
+}
+
+fn format_module_inner(module: &Module, out: &mut String, ctxt: Ctxt) {
+    // module Name
+    out.push_str("module ");
+    push_atom_name(out, module.name.as_str());
+
+    // Compute width of "module Name" for aligning exports.
+    let mod_prefix_width = "module ".len() + atom_display_len(module.name.as_str());
+
+    // [Exports]
+    out.push_str(" [");
+    let export_ctxt = ctxt.add(mod_prefix_width + 2);
+    format_vseq_fnames(&module.exports, out, export_ctxt);
+    out.push(']');
+
+    nl_indent(out, ctxt);
+    out.push_str("    attributes [");
+    let attr_ctxt = ctxt.add(16);
+    format_vseq_attrs(&module.attrs, out, attr_ctxt);
+    out.push(']');
+
+    nl_indent(out, ctxt);
+    format_defs(&module.defs, out, ctxt);
+
+    nl_indent(out, ctxt);
+    out.push_str("end");
+}
+
+fn format_vseq_fnames(fnames: &[FunctionName], out: &mut String, ctxt: Ctxt) {
+    let mut first = true;
+    for fname in fnames {
+        if !first {
+            out.push(',');
+            nl_indent(out, ctxt);
+        }
+        first = false;
+        format_fname(fname, out);
+    }
+}
+
+fn format_fname(fname: &FunctionName, out: &mut String) {
+    push_atom_name(out, fname.name.as_str());
+    out.push('/');
+    out.push_str(&fname.arity.to_string());
+}
+
+fn format_vseq_attrs(attrs: &[(rizer_symbols::Atom, Cerl)], out: &mut String, ctxt: Ctxt) {
+    let mut first = true;
+    for (key, val) in attrs {
+        if !first {
+            out.push(',');
+            nl_indent(out, ctxt);
+        }
+        first = false;
+        push_atom_name(out, key.as_str());
+        out.push_str(" = ");
+        format_cerl(val, out, ctxt);
+    }
+}
+
+fn format_defs(defs: &[(FunctionName, Cerl)], out: &mut String, ctxt: Ctxt) {
+    let mut first = true;
+    for (fname, fun) in defs {
+        if !first {
+            nl_indent(out, ctxt);
+        }
+        first = false;
+        format_fname(fname, out);
+        out.push_str(" =");
+        let body_ctxt = ctxt.add(ctxt.body_indent);
+        nl_indent(out, body_ctxt);
+        format_cerl(fun, out, body_ctxt);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Node formatter (dispatches on Cerl variant)
+// ---------------------------------------------------------------------------
+
+/// Format a cerl node, wrapping in annotation if anno is non-empty.
+/// Matches core_pp.erl's `maybe_anno/3` (clean mode).
+fn format_cerl(node: &Cerl, out: &mut String, ctxt: Ctxt) {
+    let anno = node.anno();
+    if anno.is_empty() {
+        format_cerl_1(node, out, ctxt);
+    } else {
+        let inner_ctxt = ctxt.add(2);
+        out.push_str("( ");
+        format_cerl_1(node, out, inner_ctxt);
+        nl_indent(out, inner_ctxt);
+        out.push_str("-| ");
+        format_anno_list(anno, out, inner_ctxt.add(3));
+        out.push_str(" )");
+    }
+}
+
+fn format_cerl_1(node: &Cerl, out: &mut String, ctxt: Ctxt) {
+    match node {
+        Cerl::Alias(n) => format_alias(n, out, ctxt),
+        Cerl::Apply(n) => format_apply(n, out, ctxt),
+        Cerl::Binary(n) => format_binary(n, out, ctxt),
+        Cerl::Bitstr(n) => format_bitstr(n, out, ctxt),
+        Cerl::Call(n) => format_call(n, out, ctxt),
+        Cerl::Case(n) => format_case(n, out, ctxt),
+        Cerl::Catch(n) => format_catch(n, out, ctxt),
+        Cerl::Clause(n) => format_clause(n, out, ctxt),
+        Cerl::Cons(n) => format_cons(n, out, ctxt),
+        Cerl::Fun(n) => format_fun(n, out, ctxt),
+        Cerl::Let(n) => format_let(n, out, ctxt),
+        Cerl::Letrec(n) => format_letrec(n, out, ctxt),
+        Cerl::Literal(n) => format_literal(n, out, ctxt),
+        Cerl::Map(n) => format_map(n, out, ctxt),
+        Cerl::MapPair(n) => format_map_pair(n, out, ctxt),
+        Cerl::Opaque(n) => format_opaque(n, out, ctxt),
+        Cerl::Primop(n) => format_primop(n, out, ctxt),
+        Cerl::Receive(n) => format_receive(n, out, ctxt),
+        Cerl::Record(n) => format_record(n, out, ctxt),
+        Cerl::RecordPair(n) => format_record_pair(n, out, ctxt),
+        Cerl::Seq(n) => format_seq(n, out, ctxt),
+        Cerl::Try(n) => format_try(n, out, ctxt),
+        Cerl::Tuple(n) => format_tuple(n, out, ctxt),
+        Cerl::Values(n) => format_values(n, out, ctxt),
+        Cerl::Var(n) => format_var(n, out),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-node formatters
+// ---------------------------------------------------------------------------
+
+fn format_alias(n: &CAlias, out: &mut String, ctxt: Ctxt) {
+    // Var = Pat
+    format_cerl(&n.var, out, ctxt);
+    out.push_str(" = ");
+    format_cerl(&n.pat, out, ctxt);
+}
+
+fn format_apply(n: &CApply, out: &mut String, ctxt: Ctxt) {
+    // apply Op\n    (Args)
+    // core_pp.erl: "apply ", Op, nl_indent(Ctxt2), "(", format_hseq(As), ")"
+    // "apply " is 6 chars, so op is at ctxt+6, args at ctxt+4.
+    let op_ctxt = ctxt.add(6);
+    out.push_str("apply ");
+    format_cerl(&n.op, out, op_ctxt);
+    let arg_ctxt = ctxt.add(4);
+    nl_indent(out, arg_ctxt);
+    out.push('(');
+    format_hseq(&n.args, ", ", arg_ctxt.add(1), out);
+    out.push(')');
+}
+
+fn format_binary(n: &CBinary, out: &mut String, ctxt: Ctxt) {
+    // #{Segs}#
+    out.push_str("#{");
+    let inner = ctxt.add(2);
+    format_vseq_bitstrs(&n.segments, out, inner);
+    out.push_str("}#");
+}
+
+fn format_bitstr(n: &CBitstr, out: &mut String, ctxt: Ctxt) {
+    // #<Val>(Size,Unit,Type,Flags)
+    // core_pp format_bitstr uses maybe_anno then do_format_bitstr
+    let anno = &n.anno;
+    if anno.is_empty() {
+        do_format_bitstr(n, out, ctxt);
+    } else {
+        let inner = ctxt.add(2);
+        out.push_str("( ");
+        do_format_bitstr(n, out, inner);
+        nl_indent(out, inner);
+        out.push_str("-| ");
+        format_anno_list(anno, out, inner.add(3));
+        out.push_str(" )");
+    }
+}
+
+fn do_format_bitstr(n: &CBitstr, out: &mut String, ctxt: Ctxt) {
+    let inner = ctxt.add(2);
+    out.push_str("#<");
+    format_cerl(&n.val, out, inner);
+    out.push_str(">(");
+    // format_hseq([S, U, T, Fs], ",", ...)
+    format_cerl(&n.size, out, inner);
+    out.push(',');
+    format_cerl(&n.unit, out, inner);
+    out.push(',');
+    format_cerl(&n.type_, out, inner);
+    out.push(',');
+    format_cerl(&n.flags, out, inner);
+    out.push(')');
+}
+
+fn format_call(n: &CCall, out: &mut String, ctxt: Ctxt) {
+    // call Mod:Name\n    (Args)
+    let mod_ctxt = ctxt.add(5);
+    out.push_str("call ");
+    format_cerl(&n.module, out, mod_ctxt);
+    out.push(':');
+    format_cerl(&n.name, out, mod_ctxt);
+    let arg_ctxt = ctxt.add(4);
+    nl_indent(out, arg_ctxt);
+    out.push('(');
+    format_hseq(&n.args, ", ", arg_ctxt.add(1), out);
+    out.push(')');
+}
+
+fn format_case(n: &CCase, out: &mut String, ctxt: Ctxt) {
+    // case Arg of\n  Clauses\nend
+    let item_ctxt = ctxt.add(ctxt.item_indent);
+    out.push_str("case ");
+    format_cerl(&n.arg, out, ctxt.add(5));
+    out.push_str(" of");
+    nl_indent(out, item_ctxt);
+    format_clauses(&n.clauses, out, item_ctxt);
+    nl_indent(out, ctxt);
+    out.push_str("end");
+}
+
+fn format_catch(n: &CCatch, out: &mut String, ctxt: Ctxt) {
+    let body_ctxt = ctxt.add(ctxt.body_indent);
+    out.push_str("catch");
+    nl_indent(out, body_ctxt);
+    format_cerl(&n.body, out, body_ctxt);
+}
+
+fn format_clause(n: &CClause, out: &mut String, ctxt: Ctxt) {
+    // Pats when Guard -> Body
+    // This is invoked from format_clauses which handles annotation wrapping.
+    format_clause_inner(n, out, ctxt);
+}
+
+fn format_clause_inner(n: &CClause, out: &mut String, ctxt: Ctxt) {
+    // <Pats> when Guard ->\n    Body
+    let body_ctxt = ctxt.add(ctxt.body_indent);
+    format_values_seq(&n.pats, out, ctxt);
+    // Check if guard is trivial (a literal atom).
+    if is_trivial_guard(&n.guard) {
+        out.push_str(" when ");
+        format_cerl(&n.guard, out, ctxt.add(format_values_width(&n.pats) + 6));
+    } else {
+        nl_indent(out, body_ctxt);
+        out.push_str("when ");
+        format_cerl(&n.guard, out, body_ctxt.add(2));
+    }
+    out.push_str(" ->");
+    nl_indent(out, body_ctxt);
+    format_cerl(&n.body, out, body_ctxt);
+}
+
+fn format_cons(n: &CCons, out: &mut String, ctxt: Ctxt) {
+    // [Hd | Tl]  (or [Hd, ..., Tln] for literals)
+    out.push('[');
+    format_cerl(&n.hd, out, ctxt.add(1));
+    format_list_tail(&n.tl, out, ctxt.add(1));
+}
+
+fn format_list_tail(node: &Cerl, out: &mut String, ctxt: Ctxt) {
+    // If tail is c_literal{val=[]} with empty anno: just "]"
+    // If tail is c_cons with empty anno: ",Hd" then recurse on tl
+    // Otherwise: "|Tail]"
+    match node {
+        Cerl::Literal(lit) if lit.anno.is_empty() => {
+            if matches!(lit.val, Term::Nil) {
+                out.push(']');
+                return;
+            }
+        }
+        Cerl::Cons(cons) if cons.anno.is_empty() => {
+            out.push(',');
+            format_cerl(&cons.hd, out, ctxt);
+            format_list_tail(&cons.tl, out, ctxt);
+            return;
+        }
+        _ => {}
+    }
+    out.push('|');
+    format_cerl(node, out, ctxt);
+    out.push(']');
+}
+
+fn format_fun(n: &CFun, out: &mut String, ctxt: Ctxt) {
+    // fun (Vars) ->\n    Body
+    let body_ctxt = ctxt.add(ctxt.body_indent);
+    out.push_str("fun (");
+    format_hseq(&n.vars, ",", ctxt.add(5), out);
+    out.push_str(") ->");
+    nl_indent(out, body_ctxt);
+    format_cerl(&n.body, out, body_ctxt);
+}
+
+fn format_let(n: &CLet, out: &mut String, ctxt: Ctxt) {
+    // let <Vars> = Arg\nin  Body  (simple)  OR
+    // let <Vars> =\n    Arg\nin  Body  (complex)
+    let body_ctxt = ctxt.add(ctxt.body_indent);
+    out.push_str("let ");
+    format_values_seq(&n.vars, out, ctxt.add(4));
+    // Check if arg is simple and anno is empty.
+    if is_simple_term(&n.arg) {
+        out.push_str(" = ");
+        format_cerl(&n.arg, out, body_ctxt);
+    } else {
+        out.push_str(" =");
+        nl_indent(out, body_ctxt);
+        format_cerl(&n.arg, out, body_ctxt);
+    }
+    nl_indent(out, ctxt);
+    out.push_str("in  ");
+    format_cerl(&n.body, out, ctxt.add(4));
+}
+
+fn format_letrec(n: &CLetrec, out: &mut String, ctxt: Ctxt) {
+    // letrec\n    Defs\nin  Body
+    let body_ctxt = ctxt.add(ctxt.body_indent);
+    out.push_str("letrec");
+    nl_indent(out, body_ctxt);
+    format_letrec_defs(&n.defs, out, body_ctxt);
+    nl_indent(out, ctxt);
+    out.push_str("in  ");
+    format_cerl(&n.body, out, ctxt.add(4));
+}
+
+fn format_letrec_defs(defs: &[(Cerl, Cerl)], out: &mut String, ctxt: Ctxt) {
+    let mut first = true;
+    for (key, val) in defs {
+        if !first {
+            nl_indent(out, ctxt);
+        }
+        first = false;
+        format_cerl(key, out, ctxt);
+        out.push_str(" =");
+        let body_ctxt = ctxt.add(ctxt.body_indent);
+        nl_indent(out, body_ctxt);
+        format_cerl(val, out, body_ctxt);
+    }
+}
+
+fn format_literal(n: &CLiteral, out: &mut String, ctxt: Ctxt) {
+    format_term_as_literal(&n.val, out, ctxt);
+}
+
+fn format_term_as_literal(val: &Term, out: &mut String, ctxt: Ctxt) {
+    match val {
+        Term::Nil => out.push_str("[]"),
+        Term::SmallInteger(i) => out.push_str(&i.to_string()),
+        Term::Integer(i) => out.push_str(&i.to_string()),
+        Term::BigInt(big) => {
+            out.push_str(&big_to_decimal_string(&big.digits, big.sign));
+        }
+        Term::Float(f) => {
+            // core_pp uses float_to_list/1 which Rust can approximate via {:?}
+            // The key property: the output must be parseable as a Core Erlang float.
+            let v = f.value();
+            // Use Erlang-style float_to_list: ~17 significant digits.
+            out.push_str(&format!("{v:.17e}"));
+        }
+        Term::Atom(a) => push_atom_name(out, a.as_str()),
+        Term::List { elements, tail } => {
+            // Render as c_cons chain (core_pp expands literal lists this way).
+            if elements.is_empty() {
+                // This shouldn't happen (would be Nil), but handle defensively.
+                out.push_str("[]");
+                return;
+            }
+            out.push('[');
+            // elements[0] is hd; recurse for tail.
+            format_term_as_literal(&elements[0], out, ctxt.add(1));
+            // Build the tail from remaining elements + original tail.
+            let tail_elems = &elements[1..];
+            format_literal_list_tail(tail_elems, tail, out, ctxt.add(1));
+        }
+        Term::Tuple(elems) => {
+            out.push('{');
+            let mut first = true;
+            for e in elems {
+                if !first {
+                    out.push(',');
+                }
+                first = false;
+                format_term_as_literal(e, out, ctxt.add(1));
+            }
+            out.push('}');
+        }
+        Term::Binary(bytes) => {
+            // Binary literals in Core Erlang are rendered as binary segments.
+            // core_pp calls segs_from_bitstring and renders as #{...}#.
+            // For our purposes, render as a hex binary literal.
+            out.push_str("#{");
+            let mut first = true;
+            for byte in bytes {
+                if !first {
+                    out.push(',');
+                }
+                first = false;
+                // Each byte as: #<Int>(1,1,'integer',['unsigned'|['big'|[]]])
+                out.push_str("#<");
+                out.push_str(&byte.to_string());
+                out.push_str(">(1,1,'integer',['unsigned'|['big'|[]]])");
+            }
+            out.push_str("}#");
+        }
+        Term::BitBinary(_) => {
+            // Rare in Core Erlang; emit as a comment placeholder.
+            out.push_str("#{");
+            out.push_str("}#");
+        }
+        Term::Map(pairs) => {
+            // Map literals: ~{K => V, ...}~ (empty map: ~{}~)
+            out.push_str("~{");
+            let mut first = true;
+            for (k, v) in pairs {
+                if !first {
+                    out.push(',');
+                }
+                first = false;
+                format_term_as_literal(k, out, ctxt);
+                out.push_str("=>");
+                format_term_as_literal(v, out, ctxt);
+            }
+            out.push_str("}~");
+        }
+        // Non-printable in literal position: emit opaque comment.
+        other => {
+            let _ = other;
+            out.push_str("'$non_literal'");
+        }
+    }
+}
+
+fn format_literal_list_tail(elems: &[Term], tail: &Term, out: &mut String, ctxt: Ctxt) {
+    if elems.is_empty() {
+        match tail {
+            Term::Nil => {
+                out.push(']');
+            }
+            other => {
+                out.push('|');
+                format_term_as_literal(other, out, ctxt);
+                out.push(']');
+            }
+        }
+        return;
+    }
+    out.push(',');
+    format_term_as_literal(&elems[0], out, ctxt);
+    format_literal_list_tail(&elems[1..], tail, out, ctxt);
+}
+
+fn format_map(n: &CMap, out: &mut String, ctxt: Ctxt) {
+    // ~{Pairs}~  (construction, arg is empty literal map)
+    // ~{Pairs|Var}~  (update, arg is a variable)
+    out.push_str("~{");
+    let inner = ctxt.add(1);
+    format_hseq(&n.es, ",", inner, out);
+    // Check if arg is c_literal{val=#{}}
+    let is_empty_map = matches!(
+        n.arg.as_ref(),
+        Cerl::Literal(CLiteral { val: Term::Map(pairs), .. }) if pairs.is_empty()
+    );
+    if !is_empty_map {
+        out.push('|');
+        format_cerl(&n.arg, out, inner);
+    }
+    out.push_str("}~");
+}
+
+fn format_map_pair(n: &CMapPair, out: &mut String, ctxt: Ctxt) {
+    // Key => Val  or  Key := Val
+    let op_str = match n.op.as_ref() {
+        Cerl::Literal(CLiteral {
+            val: Term::Atom(a), ..
+        }) if a.as_str() == "assoc" => "=>",
+        Cerl::Literal(CLiteral {
+            val: Term::Atom(a), ..
+        }) if a.as_str() == "exact" => ":=",
+        _ => "=>",
+    };
+    format_cerl(&n.key, out, ctxt);
+    out.push_str(op_str);
+    format_cerl(&n.val, out, ctxt);
+}
+
+fn format_opaque(n: &COpaque, out: &mut String, ctxt: Ctxt) {
+    // core_pp: ["%% Opaque: ", format_1(#c_literal{val=V}, Ctxt)]
+    out.push_str("%% Opaque: ");
+    format_term_as_literal(&n.val, out, ctxt);
+}
+
+fn format_primop(n: &CPrimop, out: &mut String, ctxt: Ctxt) {
+    // primop Name\n    (Args)
+    let name_ctxt = ctxt.add(7);
+    out.push_str("primop ");
+    format_cerl(&n.name, out, name_ctxt);
+    let arg_ctxt = ctxt.add(4);
+    nl_indent(out, arg_ctxt);
+    out.push('(');
+    format_hseq(&n.args, ", ", arg_ctxt.add(1), out);
+    out.push(')');
+}
+
+fn format_receive(n: &CReceive, out: &mut String, ctxt: Ctxt) {
+    // receive\n  Clauses\nafter Timeout ->\n  Action
+    let item_ctxt = ctxt.add(ctxt.item_indent);
+    out.push_str("receive");
+    if !n.clauses.is_empty() {
+        nl_indent(out, item_ctxt);
+        format_clauses(&n.clauses, out, item_ctxt);
+    }
+    nl_indent(out, ctxt);
+    out.push_str("after ");
+    format_cerl(&n.timeout, out, ctxt.add(6));
+    out.push_str(" ->");
+    nl_indent(out, item_ctxt);
+    format_cerl(&n.action, out, item_ctxt);
+}
+
+fn format_record(n: &CRecord, out: &mut String, ctxt: Ctxt) {
+    // Pattern: ~#Id{Pairs}  or  ~#Mod:Name{Pairs}
+    // Expression: ~#Id{Pairs}  (arg=empty)
+    // Update: ~Arg#Id{Pairs}
+    let is_pat_or_new = matches!(
+        n.arg.as_ref(),
+        Cerl::Literal(CLiteral { val: Term::Atom(a), .. })
+            if a.as_str() == "ok" || a.as_str() == "empty"
+    );
+
+    if is_pat_or_new {
+        out.push_str("~#");
+        format_record_id(&n.id, out);
+        out.push('{');
+        format_hseq(&n.es, ",", ctxt.add(1), out);
+        out.push('}');
+    } else {
+        out.push('~');
+        format_cerl(&n.arg, out, ctxt.add(1));
+        out.push('#');
+        format_record_id(&n.id, out);
+        out.push('{');
+        format_hseq(&n.es, ",", ctxt.add(1), out);
+        out.push('}');
+    }
+}
+
+fn format_record_id(id: &Cerl, out: &mut String) {
+    // core_pp format_record_id:
+    //   {M, N} -> atom(M) ++ ":" ++ atom(N)
+    //   []     -> "/"
+    //   Atom   -> atom(Atom)
+    match id {
+        Cerl::Literal(CLiteral {
+            val: Term::Tuple(elems),
+            ..
+        }) if elems.len() == 2 => {
+            if let (Term::Atom(m), Term::Atom(n)) = (&elems[0], &elems[1]) {
+                push_atom_name(out, m.as_str());
+                out.push(':');
+                push_atom_name(out, n.as_str());
+                return;
+            }
+        }
+        Cerl::Literal(CLiteral { val: Term::Nil, .. }) => {
+            out.push('/');
+            return;
+        }
+        Cerl::Literal(CLiteral {
+            val: Term::Atom(a), ..
+        }) => {
+            push_atom_name(out, a.as_str());
+            return;
+        }
+        _ => {}
+    }
+    // Fallback: render as cerl.
+    format_cerl(id, out, Ctxt::new());
+}
+
+fn format_record_pair(n: &CRecordPair, out: &mut String, ctxt: Ctxt) {
+    // Key = Val
+    format_cerl(&n.key, out, ctxt);
+    out.push('=');
+    format_cerl(&n.val, out, ctxt);
+}
+
+fn format_seq(n: &CSeq, out: &mut String, ctxt: Ctxt) {
+    // do  Arg\n    Body
+    let inner = ctxt.add(4);
+    out.push_str("do  ");
+    format_cerl(&n.arg, out, inner);
+    nl_indent(out, inner);
+    format_cerl(&n.body, out, inner);
+}
+
+fn format_try(n: &CTry, out: &mut String, ctxt: Ctxt) {
+    // try\n    Arg\nof <Vars> ->\n    Body\ncatch <Evars> ->\n    Handler
+    let body_ctxt = ctxt.add(ctxt.body_indent);
+    out.push_str("try");
+    nl_indent(out, body_ctxt);
+    format_cerl(&n.arg, out, body_ctxt);
+    nl_indent(out, ctxt);
+    out.push_str("of ");
+    format_values_seq(&n.vars, out, ctxt.add(3));
+    out.push_str(" ->");
+    nl_indent(out, body_ctxt);
+    format_cerl(&n.body, out, body_ctxt);
+    nl_indent(out, ctxt);
+    out.push_str("catch ");
+    format_values_seq(&n.evars, out, ctxt.add(6));
+    out.push_str(" ->");
+    nl_indent(out, body_ctxt);
+    format_cerl(&n.handler, out, body_ctxt);
+}
+
+fn format_tuple(n: &CTuple, out: &mut String, ctxt: Ctxt) {
+    out.push('{');
+    format_hseq(&n.es, ",", ctxt.add(1), out);
+    out.push('}');
+}
+
+fn format_values(n: &CValues, out: &mut String, ctxt: Ctxt) {
+    format_values_seq(&n.es, out, ctxt);
+}
+
+fn format_var(n: &CVar, out: &mut String) {
+    match &n.name {
+        VarName::FunctionName(fname) => {
+            // core_pp: "core_atom(I) ++ "/" ++ integer_to_list(A)"
+            push_atom_name(out, fname.name.as_str());
+            out.push('/');
+            out.push_str(&fname.arity.to_string());
+        }
+        VarName::Atom(a) => {
+            let s = a.as_str();
+            // core_pp logic:
+            // - starts with A-Z: print as-is
+            // - starts with '_': prefix with "_X"
+            // - else: prefix with "_"
+            let first_char = s.chars().next();
+            match first_char {
+                Some(c) if c.is_ascii_uppercase() => out.push_str(s),
+                Some('_') => {
+                    out.push_str("_X");
+                    out.push_str(s);
+                }
+                _ => {
+                    out.push('_');
+                    out.push_str(s);
+                }
+            }
+        }
+        VarName::Integer(i) => {
+            // core_pp: "_" ++ integer_to_list(V)
+            out.push('_');
+            out.push_str(&i.to_string());
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+/// Convert a little-endian base-256 unsigned integer (BigInt digits) to its
+/// decimal string representation, prepending '-' for negative values.
+///
+/// Uses repeated division by 10 in-place. Works for integers of any size;
+/// no panic path on the digit buffer -- inputs are bounded by the wire format.
+fn big_to_decimal_string(digits: &[u8], sign: rizer_etf::Sign) -> String {
+    if digits.iter().all(|&b| b == 0) {
+        return "0".to_string();
+    }
+    // Working copy; we mutate in-place to extract decimal digits.
+    let mut buf: Vec<u8> = digits.to_vec();
+    let mut decimal = String::new();
+    while !buf.iter().all(|&b| b == 0) {
+        // Divide buf by 10 in-place (big-endian sweep over little-endian storage:
+        // iterate from most-significant to least-significant byte).
+        let mut rem: u32 = 0;
+        for byte in buf.iter_mut().rev() {
+            let acc = (rem << 8) | u32::from(*byte);
+            // acc / 10 fits in u8 because acc < 256*10 = 2560 < 2^12.
+            *byte = (acc / 10) as u8;
+            rem = acc % 10;
+        }
+        // rem is the next decimal digit (least-significant first).
+        decimal.push(char::from(b'0' + rem as u8));
+    }
+    // Digits were accumulated least-significant first; reverse for display.
+    let mut s: String = decimal.chars().rev().collect();
+    if matches!(sign, rizer_etf::Sign::Negative) {
+        s.insert(0, '-');
+    }
+    s
+}
+
+/// Format a sequence of nodes separated by `sep`, all on the same line.
+fn format_hseq(nodes: &[Cerl], sep: &str, ctxt: Ctxt, out: &mut String) {
+    let mut first = true;
+    for node in nodes {
+        if !first {
+            out.push_str(sep);
+        }
+        first = false;
+        format_cerl(node, out, ctxt);
+    }
+}
+
+/// Format a list of bitstr nodes separated by commas.
+fn format_vseq_bitstrs(segs: &[CBitstr], out: &mut String, ctxt: Ctxt) {
+    let mut first = true;
+    for seg in segs {
+        if !first {
+            out.push(',');
+            nl_indent(out, ctxt);
+        }
+        first = false;
+        format_bitstr(seg, out, ctxt);
+    }
+}
+
+/// Format a sequence of values: `<E1,E2>` or `X` (singleton without brackets).
+fn format_values_seq(nodes: &[Cerl], out: &mut String, ctxt: Ctxt) {
+    out.push('<');
+    format_hseq(nodes, ",", ctxt.add(1), out);
+    out.push('>');
+}
+
+/// Approximate width of <Nodes> for indentation purposes.
+fn format_values_width(nodes: &[Cerl]) -> usize {
+    // Just return a fixed estimate; core_pp width is character-count of rendered text.
+    // For round-trip, the exact indentation doesn't matter -- we just need valid syntax.
+    2 + nodes.len().saturating_sub(1) // "<" + elements + ">"
+}
+
+/// Format a sequence of clauses (case or receive).
+fn format_clauses(clauses: &[Cerl], out: &mut String, ctxt: Ctxt) {
+    let mut first = true;
+    for clause in clauses {
+        if !first {
+            nl_indent(out, ctxt);
+        }
+        first = false;
+        format_clause_node(clause, out, ctxt);
+    }
+}
+
+/// Format a clause node, handling annotation wrapping.
+fn format_clause_node(node: &Cerl, out: &mut String, ctxt: Ctxt) {
+    let anno = node.anno();
+    if anno.is_empty() {
+        if let Cerl::Clause(n) = node {
+            format_clause_inner(n, out, ctxt);
+        } else {
+            format_cerl_1(node, out, ctxt);
+        }
+    } else {
+        let inner = ctxt.add(2);
+        out.push_str("( ");
+        if let Cerl::Clause(n) = node {
+            format_clause_inner(n, out, inner);
+        } else {
+            format_cerl_1(node, out, inner);
+        }
+        nl_indent(out, inner);
+        out.push_str("-| ");
+        format_anno_list(anno, out, inner.add(3));
+        out.push_str(" )");
+    }
+}
+
+/// True for literals that are trivial guards (an atom literal -- core_pp calls is_trivial_guard).
+fn is_trivial_guard(node: &Cerl) -> bool {
+    matches!(
+        node,
+        Cerl::Literal(CLiteral {
+            val: Term::Atom(_),
+            ..
+        })
+    )
+}
+
+/// True for nodes that are simple terms (do not need block-level formatting in let).
+/// core_pp: is_simple_term checks if the term is a literal, var, or other leaf.
+fn is_simple_term(node: &Cerl) -> bool {
+    matches!(
+        node,
+        Cerl::Literal(_) | Cerl::Var(_) | Cerl::Tuple(_) | Cerl::Cons(_) | Cerl::Values(_)
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Annotation formatter
+// ---------------------------------------------------------------------------
+
+/// Format an annotation list.
+fn format_anno_list(anno: &Anno, out: &mut String, ctxt: Ctxt) {
+    out.push('[');
+    let mut first = true;
+    for item in anno {
+        if !first {
+            out.push(',');
+        }
+        first = false;
+        format_anno_item(item, out, ctxt);
+    }
+    out.push(']');
+}
+
+fn format_anno_item(term: &Term, out: &mut String, ctxt: Ctxt) {
+    match term {
+        Term::List { .. } | Term::Nil => {
+            // Lists render as annotation lists.
+            format_anno_list_term(term, out, ctxt);
+        }
+        Term::Tuple(elems) => {
+            // Special case: {file, Name} -> "{'file',~p}"
+            if elems.len() == 2 && matches!(&elems[0], Term::Atom(a) if a.as_str() == "file") {
+                out.push_str("{'file',");
+                format_anno_item(&elems[1], out, ctxt);
+                out.push('}');
+                return;
+            }
+            out.push('{');
+            let mut first = true;
+            for e in elems {
+                if !first {
+                    out.push(',');
+                }
+                first = false;
+                format_anno_item(e, out, ctxt);
+            }
+            out.push('}');
+        }
+        Term::Atom(a) => push_atom_name(out, a.as_str()),
+        Term::SmallInteger(i) => out.push_str(&i.to_string()),
+        Term::Integer(i) => out.push_str(&i.to_string()),
+        other => {
+            // Fallback: render as a literal.
+            format_term_as_literal(other, out, ctxt);
+        }
+    }
+}
+
+fn format_anno_list_term(term: &Term, out: &mut String, ctxt: Ctxt) {
+    match term {
+        Term::Nil => out.push_str("[]"),
+        Term::List { elements, tail } => {
+            out.push('[');
+            let mut first = true;
+            for e in elements {
+                if !first {
+                    out.push(',');
+                }
+                first = false;
+                format_anno_item(e, out, ctxt);
+            }
+            if !matches!(tail.as_ref(), Term::Nil) {
+                out.push('|');
+                format_anno_item(tail, out, ctxt);
+            }
+            out.push(']');
+        }
+        other => format_anno_item(other, out, ctxt),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Atom quoting (core_pp: core_atom)
+// ---------------------------------------------------------------------------
+
+/// Push a Core Erlang atom, single-quoting if necessary.
+///
+/// core_pp uses `core_atom/1` which is `io_lib:write_atom/1`. We match that:
+/// quote if not a valid unquoted atom (starts lowercase, only alphanum and _).
+pub(crate) fn push_atom_name(out: &mut String, name: &str) {
+    if needs_quoting(name) {
+        out.push('\'');
+        for c in name.chars() {
+            match c {
+                '\'' => out.push_str("\\'"),
+                '\\' => out.push_str("\\\\"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                other => out.push(other),
+            }
+        }
+        out.push('\'');
+    } else {
+        out.push_str(name);
+    }
+}
+
+fn needs_quoting(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        // Empty string must be quoted.
+        return true;
+    };
+    // Must start with lowercase ASCII letter.
+    if !first.is_ascii_lowercase() {
+        return true;
+    }
+    // Rest must be alphanumeric or underscore or @.
+    for c in chars {
+        if !c.is_ascii_alphanumeric() && c != '_' && c != '@' {
+            return true;
+        }
+    }
+    // Must not be a keyword.
+    matches!(
+        name,
+        "module"
+            | "attributes"
+            | "do"
+            | "let"
+            | "in"
+            | "letrec"
+            | "apply"
+            | "call"
+            | "primop"
+            | "case"
+            | "of"
+            | "end"
+            | "when"
+            | "fun"
+            | "try"
+            | "catch"
+            | "receive"
+            | "after"
+    )
+}
+
+/// Approximate display length of an atom (for indentation tracking).
+fn atom_display_len(name: &str) -> usize {
+    if needs_quoting(name) {
+        name.len() + 2
+    } else {
+        name.len()
+    }
+}

@@ -1,0 +1,79 @@
+module 'records' ['make'/2,
+		  'module_info'/0,
+		  'module_info'/1,
+		  'name'/1]
+    attributes [%% Line 1
+		'file' =
+		    %% Line 1
+		    [{[47|[104|[111|[109|[101|[47|[100|[101|[118|[117|[115|[101|[114|[47|[112|[114|[111|[106|[101|[99|[116|[115|[47|[114|[105|[122|[101|[114|[47|[99|[114|[97|[116|[101|[115|[47|[120|[116|[97|[115|[107|[47|[111|[114|[97|[99|[108|[101|[115|[47|[99|[111|[114|[101|[45|[101|[114|[108|[97|[110|[103|[47|[105|[110|[112|[117|[116|[115|[47|[114|[101|[99|[111|[114|[100|[115|[46|[101|[114|[108]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]],1}],
+		%% Line 6
+		'record' =
+		    %% Line 6
+		    [{'person',[{'record_field',6,{'atom',6,'name'}}|[{'record_field',6,{'atom',6,'age'}}]]}]]
+'make'/2 =
+    %% Line 8
+    ( fun (_0,_1) ->
+	  ( case ( <_0,_1>
+		   -| [{'function',{'make',2}}] ) of
+	      <Name,Age> when 'true' ->
+		  %% Line 9
+		  {'person',Name,Age}
+	      ( <_3,_2> when 'true' ->
+		    ( primop 'match_fail'
+			  (( {'function_clause',_3,_2}
+			     -| [{'function',{'make',2}}] ))
+		      -| [{'function',{'make',2}}] )
+		-| ['compiler_generated'] )
+	    end
+	    -| [{'function',{'make',2}}] )
+      -| [{'function',{'make',2}}] )
+'name'/1 =
+    %% Line 11
+    ( fun (_0) ->
+	  ( case ( _0
+		   -| [{'function',{'name',1}}] ) of
+	      <{'person',N,_2}> when 'true' ->
+		  %% Line 12
+		  N
+	      ( <_1> when 'true' ->
+		    ( primop 'match_fail'
+			  (( {'function_clause',_1}
+			     -| [{'function',{'name',1}}] ))
+		      -| [{'function',{'name',1}}] )
+		-| ['compiler_generated'] )
+	    end
+	    -| [{'function',{'name',1}}] )
+      -| [{'function',{'name',1}}] )
+'module_info'/0 =
+    ( fun () ->
+	  ( case ( <>
+		   -| [{'function',{'module_info',0}}] ) of
+	      <> when 'true' ->
+		  call 'erlang':'get_module_info'
+		      ('records')
+	      ( <> when 'true' ->
+		    ( primop 'match_fail'
+			  (( {'function_clause'}
+			     -| [{'function',{'module_info',0}}] ))
+		      -| [{'function',{'module_info',0}}] )
+		-| ['compiler_generated'] )
+	    end
+	    -| [{'function',{'module_info',0}}] )
+      -| [{'function',{'module_info',0}}] )
+'module_info'/1 =
+    ( fun (_0) ->
+	  ( case ( _0
+		   -| [{'function',{'module_info',1}}] ) of
+	      <X> when 'true' ->
+		  call 'erlang':'get_module_info'
+		      ('records', X)
+	      ( <_1> when 'true' ->
+		    ( primop 'match_fail'
+			  (( {'function_clause',_1}
+			     -| [{'function',{'module_info',1}}] ))
+		      -| [{'function',{'module_info',1}}] )
+		-| ['compiler_generated'] )
+	    end
+	    -| [{'function',{'module_info',1}}] )
+      -| [{'function',{'module_info',1}}] )
+end

@@ -471,13 +471,22 @@ accessors, and cross-module references. Vendored schema from Gleam
 1.15.0; five committed fixtures; determinism property tests.
 See `docs/crates/rizer-gleam-cache.md`.
 
-### `rizer-core-erlang`
+### `rizer-core-erlang` (v0.1 ready)
 
-Core Erlang AST plus a lifter from `rizer-erl-ast`. Reference:
-`lib/compiler/src/core_lib.hrl`, `cerl.erl`. Distinct from the
-abstract format; closer to lambda calculus, easier to analyze.
-Some analyzers want this representation; others are happy with
-abstract format. Both representations coexist.
+Core Erlang AST. Reference: `lib/compiler/src/core_parse.hrl`,
+`cerl.erl`. Distinct from the abstract format; closer to lambda
+calculus, easier to analyze. Some analyzers want this
+representation; others are happy with abstract format. Both
+representations coexist.
+
+v0.1 ships ETF-only ingestion (`from_term`) and a best-effort
+text renderer (`render`) for human inspection. The text parser
+(`from_source_bytes`) is deferred: porting `core_parse.yrl` /
+`core_scan.erl` is a multi-day effort that warrants its own
+focused commit; ETF-only already covers the primary use case
+(`compile:forms(_, [to_core, binary])`). Eight curated oracle
+inputs with per-fixture structural assertions. See
+`docs/crates/rizer-core-erlang.md`.
 
 ## Phase 9 -- forensics and observability extras
 
@@ -592,7 +601,7 @@ application surfaces.
 | `rizer-project`                | 3    | 8     | anticipated |
 | `rizer-app-resource`           | 3    | 7.5   | ready (v0.1)                |
 | `rizer-gleam-cache`            | 2    | 8     | ready (v0.1) |
-| `rizer-core-erlang`            | 4    | 8     | anticipated |
+| `rizer-core-erlang`            | 3    | 8     | ready (v0.1) |
 | `rizer-crashdump`              | 3    | 7.5   | ready (v0.1)                |
 | `rizer-trace-events`           | 3    | 9     | anticipated |
 | `rizer-types`                  | 5    | 10    | anticipated (deferred until 2nd consumer) |

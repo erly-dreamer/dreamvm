@@ -28,6 +28,7 @@ members = [
     "crates/rizer-hcr-safety",
     "crates/rizer-app-resource",
     "crates/rizer-crashdump",
+    "crates/rizer-core-erlang",
     "crates/rizer-gleam-cache",
     # All crates -- foundation, application, and build-time tooling --
     # live in `crates/` and are added here as they come online. Each

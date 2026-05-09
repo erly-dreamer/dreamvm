@@ -1,0 +1,76 @@
+module 'binary' ['module_info'/0,
+		 'module_info'/1,
+		 'pack'/1,
+		 'unpack'/1]
+    attributes [%% Line 1
+		'file' =
+		    %% Line 1
+		    [{[47|[104|[111|[109|[101|[47|[100|[101|[118|[117|[115|[101|[114|[47|[112|[114|[111|[106|[101|[99|[116|[115|[47|[114|[105|[122|[101|[114|[47|[99|[114|[97|[116|[101|[115|[47|[120|[116|[97|[115|[107|[47|[111|[114|[97|[99|[108|[101|[115|[47|[99|[111|[114|[101|[45|[101|[114|[108|[97|[110|[103|[47|[105|[110|[112|[117|[116|[115|[47|[98|[105|[110|[97|[114|[121|[46|[101|[114|[108]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]],1}]]
+'pack'/1 =
+    %% Line 6
+    ( fun (_0) ->
+	  ( case ( _0
+		   -| [{'function',{'pack',1}}] ) of
+	      <N> when 'true' ->
+		  %% Line 7
+		  #{( #<N>(8,1,'integer',['unsigned'|['big']])
+		      -| [{'segment',1}] )}#
+	      ( <_1> when 'true' ->
+		    ( primop 'match_fail'
+			  (( {'function_clause',_1}
+			     -| [{'function',{'pack',1}}] ))
+		      -| [{'function',{'pack',1}}] )
+		-| ['compiler_generated'] )
+	    end
+	    -| [{'function',{'pack',1}}] )
+      -| [{'function',{'pack',1}}] )
+'unpack'/1 =
+    %% Line 9
+    ( fun (_0) ->
+	  ( case ( _0
+		   -| [{'function',{'unpack',1}}] ) of
+	      <#{#<N>(8,1,'integer',['unsigned'|['big']])}#> when 'true' ->
+		  %% Line 10
+		  N
+	      ( <_1> when 'true' ->
+		    ( primop 'match_fail'
+			  (( {'function_clause',_1}
+			     -| [{'function',{'unpack',1}}] ))
+		      -| [{'function',{'unpack',1}}] )
+		-| ['compiler_generated'] )
+	    end
+	    -| [{'function',{'unpack',1}}] )
+      -| [{'function',{'unpack',1}}] )
+'module_info'/0 =
+    ( fun () ->
+	  ( case ( <>
+		   -| [{'function',{'module_info',0}}] ) of
+	      <> when 'true' ->
+		  call 'erlang':'get_module_info'
+		      ('binary')
+	      ( <> when 'true' ->
+		    ( primop 'match_fail'
+			  (( {'function_clause'}
+			     -| [{'function',{'module_info',0}}] ))
+		      -| [{'function',{'module_info',0}}] )
+		-| ['compiler_generated'] )
+	    end
+	    -| [{'function',{'module_info',0}}] )
+      -| [{'function',{'module_info',0}}] )
+'module_info'/1 =
+    ( fun (_0) ->
+	  ( case ( _0
+		   -| [{'function',{'module_info',1}}] ) of
+	      <X> when 'true' ->
+		  call 'erlang':'get_module_info'
+		      ('binary', X)
+	      ( <_1> when 'true' ->
+		    ( primop 'match_fail'
+			  (( {'function_clause',_1}
+			     -| [{'function',{'module_info',1}}] ))
+		      -| [{'function',{'module_info',1}}] )
+		-| ['compiler_generated'] )
+	    end
+	    -| [{'function',{'module_info',1}}] )
+      -| [{'function',{'module_info',1}}] )
+end
