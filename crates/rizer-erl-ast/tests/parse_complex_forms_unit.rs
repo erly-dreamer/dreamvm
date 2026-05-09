@@ -331,6 +331,29 @@ fn opaque_form_with_param() {
     }
 }
 
+#[test]
+fn nominal_form_with_param() {
+    // OTP 28+: {attribute, 1, nominal, {mynominal, {var, 0, 'T'}, [{var, 0, 'T'}]}}
+    // Same abstract-format shape as type/opaque; distinguished only by the
+    // attribute atom.
+    let body = var_term("T");
+    let params = list(vec![var_term("T")]);
+    let value = tuple(vec![term_atom("mynominal"), body, params]);
+    let term = attribute(anno(1), "nominal", value);
+    let form = parse_form(term).unwrap();
+    match form {
+        Form::Type {
+            kind, name, params, ..
+        } => {
+            assert_eq!(kind, TypeKind::Nominal);
+            assert_eq!(name, atom_val("mynominal"));
+            assert_eq!(params.len(), 1);
+            assert_eq!(params[0].name, atom_val("T"));
+        }
+        other => panic!("expected Type(Nominal), got {other:?}"),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Spec / Callback form tests
 // ---------------------------------------------------------------------------

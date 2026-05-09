@@ -297,6 +297,7 @@ impl Printer {
                 match kind {
                     TypeKind::Type => self.push("-type "),
                     TypeKind::Opaque => self.push("-opaque "),
+                    TypeKind::Nominal => self.push("-nominal "),
                 }
                 print_atom(self, name);
                 self.push_char('(');

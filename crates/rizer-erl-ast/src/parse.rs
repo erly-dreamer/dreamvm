@@ -134,6 +134,7 @@ fn parse_attribute_form(term: Term) -> Result<Form, ParseError> {
         "record" => parse_record_attribute(anno, value_term),
         "type" => parse_type_attribute(anno, TypeKind::Type, value_term),
         "opaque" => parse_type_attribute(anno, TypeKind::Opaque, value_term),
+        "nominal" => parse_type_attribute(anno, TypeKind::Nominal, value_term),
         "spec" => parse_spec_attribute(anno, SpecTarget::Local, value_term),
         "callback" => parse_callback_attribute(anno, value_term),
         _ => {

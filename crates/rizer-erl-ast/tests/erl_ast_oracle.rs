@@ -98,6 +98,7 @@ fn fingerprint(module: &rizer_erl_ast::Module) -> String {
                     Form::Type { kind, .. } => match kind {
                         TypeKind::Type => "type".to_string(),
                         TypeKind::Opaque => "opaque".to_string(),
+                        TypeKind::Nominal => "nominal".to_string(),
                     },
                     Form::Spec { target, .. } => match target {
                         SpecTarget::Callback => "callback".to_string(),

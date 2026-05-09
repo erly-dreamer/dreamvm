@@ -106,8 +106,11 @@ consumers that want the original sequence get it.
 - `Record { name: Atom, fields: Vec<RecordFieldDecl>, anno: Anno }`
   -- `-record(name, {field [= default] [:: type], ...}).`
 - `Type { kind: TypeKind, name: Atom, params: Vec<TypeVar>, body:
-  TypeExpr, anno: Anno }` -- `-type` and `-opaque` declarations,
-  distinguished by `TypeKind`.
+  TypeExpr, anno: Anno }` -- `-type`, `-opaque`, and `-nominal`
+  (OTP 28+) declarations, distinguished by `TypeKind`. The
+  abstract format is identical across the three variants
+  (`{attribute, Anno, type | opaque | nominal, {Name, Body, Args}}`);
+  only the attribute atom differs.
 - `Spec { target: SpecTarget, name: Atom, arity: u32, clauses:
   Vec<FunctionType>, anno: Anno }` -- `-spec` (function-local or
   `-spec M:F/A`) and `-callback`. `SpecTarget` carries `Local |

@@ -148,13 +148,21 @@ pub struct FunRef {
     pub arity: u32,
 }
 
-/// Whether a type alias declaration is `-type` or `-opaque`.
+/// Whether a type alias declaration is `-type`, `-opaque`, or
+/// `-nominal`.
+///
+/// `-nominal` is OTP 28+ syntax. The abstract format is
+/// `{attribute, Anno, nominal, {Name, Body, [TypeVar, ...]}}` --
+/// identical in shape to `-type` and `-opaque`, distinguished
+/// only by the attribute atom.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TypeKind {
     /// `-type Name(...) :: Body.`
     Type,
     /// `-opaque Name(...) :: Body.`
     Opaque,
+    /// `-nominal Name(...) :: Body.` (OTP 28+).
+    Nominal,
 }
 
 /// Whether a `-spec` is local, module-qualified, or a `-callback`.

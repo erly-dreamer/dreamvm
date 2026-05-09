@@ -23,16 +23,19 @@ See `loop.md` for how to update this file.
 
 **Phase 6, item 2: `rizer-spec` skeleton + body.**
 
-Phase 6 item 1.5 (`rizer-symbols` extension with `FunctionRef`
-and `TypeRef`) landed; the identity-types prerequisite from
-`rizer-spec.md` is now satisfied. Skeleton + body implements the
-scope doc surface: `from_forms`, `SpecDb`, `Spec`, `TypeDecl`,
-`Callback`, `OptionalCallback`, `SpecError`, and the source-level
-pretty-printer. Real fixtures regenerated via `cargo xtask
-gen-spec-fixtures` against the `mise.toml`-pinned OTP toolchain
-(lists.erl, gen_server.erl, erlang.erl per the scope doc).
-Round-trip oracle uses structural equivalence after re-parse via
-OTP's `erl_parse` -- not byte-for-byte equality with `erl_pp`.
+Two prerequisites landed: rizer-symbols extension (`FunctionRef`
++ `TypeRef`, item 1.5) and rizer-erl-ast `TypeKind::Nominal`
+(item 1.6, surfaced as a discovery during item-2 prep). Item 2
+is the rizer-spec implementation itself.
+
+Skeleton + body implements the scope doc surface: `from_forms`,
+`SpecDb`, `Spec`, `TypeDecl`, `Callback`, `OptionalCallback`,
+`SpecError`, and the source-level pretty-printer. Real fixtures
+regenerated via `cargo xtask gen-spec-fixtures` against the
+`mise.toml`-pinned OTP toolchain (lists.erl, gen_server.erl,
+erlang.erl per the scope doc). Round-trip oracle uses structural
+equivalence after re-parse via OTP's `erl_parse` -- not
+byte-for-byte equality with `erl_pp`.
 
 Definition of done is the rizer-spec scope doc's "Definition of
 done for v0.1" verbatim; `docs/crates/rizer-spec.md` lines

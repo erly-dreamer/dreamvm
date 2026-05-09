@@ -341,6 +341,20 @@ fn print_opaque_type() {
     assert!(print_form(&form).starts_with("-opaque token()"));
 }
 
+#[test]
+fn print_nominal_type() {
+    // OTP 28+: -nominal pretty-prints with the same shape as -type / -opaque,
+    // distinguished by the attribute keyword.
+    let form = Form::Type {
+        kind: TypeKind::Nominal,
+        name: a("user_id"),
+        params: vec![],
+        body: type_call("integer", vec![]),
+        anno: anno(),
+    };
+    assert_eq!(print_form(&form), "-nominal user_id() :: integer().\n");
+}
+
 // ---------------------------------------------------------------------------
 // Form: -spec
 // ---------------------------------------------------------------------------
