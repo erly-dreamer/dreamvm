@@ -1,0 +1,24 @@
+[package]
+name = "rizer-beam-diff"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Structural diff over two compiled BEAM modules: exports, imports, attributes, behaviours, compile info, and the absform-derived surface."
+
+# Layer 3: structural diff over decoded BEAM chunks (see
+# crates/xtask/src/main.rs::layer_map). Sans-io per ADR 0002.
+# Depends on rizer-symbols (identity types), rizer-beam-format
+# (ParsedBeam accessors + chunk types), rizer-erl-ast (Form +
+# parse_forms for the absform side), and rizer-etf (Term, used in
+# attribute / compile-info values). Public surface declared in
+# docs/crates/rizer-beam-diff.md.
+
+[dependencies]
+rizer-symbols = { path = "../rizer-symbols" }
+rizer-beam-format = { path = "../rizer-beam-format" }
+rizer-erl-ast = { path = "../rizer-erl-ast" }
+rizer-etf = { path = "../rizer-etf" }
+
+[dev-dependencies]
+proptest = "1"

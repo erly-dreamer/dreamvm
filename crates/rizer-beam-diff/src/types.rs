@@ -1,0 +1,341 @@
+//! Public data types on the rizer-beam-diff surface.
+//!
+//! Defined here so `lib.rs` stays thin and the field-level documentation
+//! sits next to the declaration. Identity types live once in
+//! `rizer-symbols` per ADR 0004; this crate does not define a parallel
+//! `FunctionRef` or `ModuleRef`.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use rizer_etf::Term;
+use rizer_symbols::{Atom, FunctionRef, ModuleRef};
+
+/// Owned, decoded view of a single compiled BEAM module.
+///
+/// Constructed via [`crate::from_parsed_beam`] from a borrowed
+/// [`rizer_beam_format::ParsedBeam`] -- ownership decoupling lets
+/// callers diff modules whose underlying byte buffers have different
+/// lifetimes without fighting the borrow checker.
+///
+/// `attributes` and `compile_info` carry decoded proplist entries:
+/// each `(Atom, Term)` pair is one element of the OTP proplist. Order
+/// is the source order (OTP allows duplicate keys, e.g. multiple
+/// `-vsn` attributes; the diff is multiset-aware).
+///
+/// `abstract_form` is `Some` only when the source `Dbgi` chunk
+/// contained `DebugInfo::Erlang` and `parse_forms` succeeded; for
+/// stripped binaries or non-Erlang debug-info backends it is `None`,
+/// and the absform-side diff degrades gracefully to no-op.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CompiledModule {
+    /// The module identity. Classified into Erlang / Elixir / Gleam
+    /// via [`ModuleRef::from_atom`] from the leading atom-table entry.
+    pub module: ModuleRef,
+    /// Decoded `ExpT` chunk: every exported function's `(name, arity,
+    /// label)` triple.
+    pub exports: Vec<rizer_beam_format::Export>,
+    /// Decoded `ImpT` chunk: every imported function's `(module,
+    /// name, arity)` triple.
+    pub imports: Vec<rizer_beam_format::Import>,
+    /// Decoded `Attr` proplist. Key-value pairs in source order.
+    pub attributes: Vec<(Atom, Term)>,
+    /// Decoded `CInf` proplist. Key-value pairs in source order.
+    pub compile_info: Vec<(Atom, Term)>,
+    /// Form list extracted from the `Dbgi` chunk's
+    /// `DebugInfo::Erlang { abstract_code }`. `None` for stripped
+    /// binaries or non-Erlang debug-info backends.
+    pub abstract_form: Option<Vec<rizer_erl_ast::Form>>,
+}
+
+/// The combined diff between two [`CompiledModule`] values. Produced
+/// by [`crate::diff_modules`].
+///
+/// Every axis is walked exactly once. Each diff sub-type's "empty"
+/// shape signals "no differences on this axis"; consumers can check
+/// [`ModuleDiff::is_empty`] for the overall verdict.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModuleDiff {
+    /// Module name comparison. [`ModuleNameDiff::Changed`] is the
+    /// consumer's signal to question its inputs (the diff is rarely
+    /// meaningful across genuinely unrelated modules).
+    pub module_name: ModuleNameDiff,
+    /// Set-difference over [`rizer_beam_format::Export`] entries.
+    pub exports: ExportsDiff,
+    /// Set-difference over [`rizer_beam_format::Import`] entries.
+    pub imports: ImportsDiff,
+    /// Multiset-aware diff over the `Attr` proplist.
+    pub attributes: AttributesDiff,
+    /// Set-difference over the `behaviour` / `behavior` attribute
+    /// values. Both spellings flow into the same set.
+    pub behaviours: BehavioursDiff,
+    /// Compile-info diff with three first-class fields and a catch-all.
+    pub compile_info: CompileInfoDiff,
+    /// Absform-derived presence diff. Only populated when both sides
+    /// have `Some(abstract_form)`.
+    pub absform: Option<AbsformDiff>,
+}
+
+impl ModuleDiff {
+    /// Returns `true` when no differences were found on any axis.
+    ///
+    /// Consumers that only care about "is anything different?" can
+    /// short-circuit on this rather than walking each sub-type.
+    pub fn is_empty(&self) -> bool {
+        matches!(self.module_name, ModuleNameDiff::Same(_))
+            && self.exports.is_empty()
+            && self.imports.is_empty()
+            && self.attributes.is_empty()
+            && self.behaviours.is_empty()
+            && self.compile_info.is_empty()
+            && self.absform.as_ref().is_none_or(AbsformDiff::is_empty)
+    }
+}
+
+/// Module-name comparison.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModuleNameDiff {
+    /// Both sides reference the same module identity.
+    Same(ModuleRef),
+    /// The two sides reference different module identities.
+    Changed {
+        /// Left-hand side's module.
+        left: ModuleRef,
+        /// Right-hand side's module.
+        right: ModuleRef,
+    },
+}
+
+/// Export-table diff.
+///
+/// Entries are keyed on [`FunctionRef`]; an arity-changed export
+/// (`f/1` -> `f/2`) appears as one entry in `removed` and one in
+/// `added` rather than a synthetic "arity_changed" variant -- `f/1`
+/// and `f/2` are distinct functions in OTP's model.
+///
+/// Exports whose arity does not fit in `u8` (the [`FunctionRef`]
+/// arity bound, matching OTP's documented 255 limit) are silently
+/// dropped at conversion time. BEAM exports rarely exceed `u8::MAX`
+/// in practice; the input `Vec<Export>` carries `u32` arities only
+/// because the wire format does.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ExportsDiff {
+    /// Functions exported on the right but not on the left.
+    pub added: BTreeSet<FunctionRef>,
+    /// Functions exported on the left but not on the right.
+    pub removed: BTreeSet<FunctionRef>,
+}
+
+impl ExportsDiff {
+    /// Returns `true` when both sets are empty.
+    pub fn is_empty(&self) -> bool {
+        self.added.is_empty() && self.removed.is_empty()
+    }
+}
+
+/// Import-table diff. See [`ExportsDiff`] for the modelling rationale
+/// (the same set-difference shape is used).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ImportsDiff {
+    /// Functions imported on the right but not on the left.
+    pub added: BTreeSet<FunctionRef>,
+    /// Functions imported on the left but not on the right.
+    pub removed: BTreeSet<FunctionRef>,
+}
+
+impl ImportsDiff {
+    /// Returns `true` when both sets are empty.
+    pub fn is_empty(&self) -> bool {
+        self.added.is_empty() && self.removed.is_empty()
+    }
+}
+
+/// Attribute-proplist diff. Multiset-aware: a key may appear multiple
+/// times in the OTP proplist (`-vsn(...)` is the canonical pathological
+/// case), and the diff compares the value-list under each key as an
+/// ordered sequence (preserving source order).
+///
+/// Keys unique to one side flow into `added` / `removed`; keys present
+/// on both sides whose value lists differ flow into `changed`. The
+/// `behaviour` / `behavior` keys remain in the attribute diff *and* are
+/// also routed into [`BehavioursDiff`] for ergonomics; consumers
+/// should not assume they were filtered out here.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct AttributesDiff {
+    /// Keys present on the right but not on the left, with their
+    /// right-side value list.
+    pub added: BTreeMap<Atom, Vec<Term>>,
+    /// Keys present on the left but not on the right, with their
+    /// left-side value list.
+    pub removed: BTreeMap<Atom, Vec<Term>>,
+    /// Keys present on both sides whose value lists differ.
+    pub changed: BTreeMap<Atom, AttributeValueDiff>,
+}
+
+impl AttributesDiff {
+    /// Returns `true` when every sub-collection is empty.
+    pub fn is_empty(&self) -> bool {
+        self.added.is_empty() && self.removed.is_empty() && self.changed.is_empty()
+    }
+}
+
+/// The value-list pair for a single key whose values differ between
+/// the two sides.
+///
+/// The whole-value comparison is structural via `PartialEq` on
+/// [`Term`]. Per-element structural diff (`-vsn({1,2,3})` ->
+/// `-vsn({1,2,4})` decomposed to a tuple-element delta) is deferred
+/// to the future `rizer-etf-diff` crate; v0.1 ships whole-value pairs.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct AttributeValueDiff {
+    /// The left-side value list under this key.
+    pub left: Vec<Term>,
+    /// The right-side value list under this key.
+    pub right: Vec<Term>,
+}
+
+/// Behaviour-attribute diff. Both `behaviour` and `behavior` spellings
+/// flow into the same set; OTP accepts either and we collapse them at
+/// extraction time.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BehavioursDiff {
+    /// Behaviours declared on the right but not on the left.
+    pub added: BTreeSet<Atom>,
+    /// Behaviours declared on the left but not on the right.
+    pub removed: BTreeSet<Atom>,
+}
+
+impl BehavioursDiff {
+    /// Returns `true` when both sets are empty.
+    pub fn is_empty(&self) -> bool {
+        self.added.is_empty() && self.removed.is_empty()
+    }
+}
+
+/// Compile-info proplist diff. Three first-class fields named because
+/// consumers care about them ubiquitously; everything else falls into
+/// `other` keyed on the proplist atom.
+///
+/// Each named field is `Some` only when that key's values differ
+/// between the sides; missing-on-one-side surfaces in `other` rather
+/// than being inferred via the named fields.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct CompileInfoDiff {
+    /// `(left, right)` `otp_release` strings when they differ.
+    pub otp_release_changed: Option<(String, String)>,
+    /// `(left, right)` `source` strings when they differ.
+    pub source_changed: Option<(String, String)>,
+    /// `(left, right)` `options` term lists when they differ.
+    pub options_changed: Option<(Vec<Term>, Vec<Term>)>,
+    /// Every other compile-info key whose values differ between the
+    /// sides, plus keys unique to one side.
+    pub other: BTreeMap<Atom, AttributeValueDiff>,
+}
+
+impl CompileInfoDiff {
+    /// Returns `true` when every named field is `None` and `other` is
+    /// empty.
+    pub fn is_empty(&self) -> bool {
+        self.otp_release_changed.is_none()
+            && self.source_changed.is_none()
+            && self.options_changed.is_none()
+            && self.other.is_empty()
+    }
+}
+
+/// Absform-derived presence diff. Surfaces what's *present* on each
+/// side, not what changed in the body -- body-level work belongs in
+/// `rizer-spec-diff` (specs / types / callbacks) and a future
+/// `rizer-funbody-diff` (function clauses).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct AbsformDiff {
+    /// Records added, removed, or whose field list changed.
+    pub records: RecordsDiff,
+    /// Callbacks (`-callback`) added or removed by name+arity.
+    pub callbacks_present: CallbacksPresenceDiff,
+    /// Functions added or removed by name+arity.
+    pub functions_present: FunctionsPresenceDiff,
+}
+
+impl AbsformDiff {
+    /// Returns `true` when every sub-diff is empty.
+    pub fn is_empty(&self) -> bool {
+        self.records.is_empty()
+            && self.callbacks_present.is_empty()
+            && self.functions_present.is_empty()
+    }
+}
+
+/// Record-presence diff plus per-record field-list comparison.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct RecordsDiff {
+    /// Record names declared on the right but not on the left.
+    pub added: BTreeSet<Atom>,
+    /// Record names declared on the left but not on the right.
+    pub removed: BTreeSet<Atom>,
+    /// Record names present on both sides whose field lists differ.
+    pub changed: BTreeMap<Atom, RecordFieldsDiff>,
+}
+
+impl RecordsDiff {
+    /// Returns `true` when every sub-collection is empty.
+    pub fn is_empty(&self) -> bool {
+        self.added.is_empty() && self.removed.is_empty() && self.changed.is_empty()
+    }
+}
+
+/// Per-record field-list diff.
+///
+/// `added` / `removed` are set-differences over field names; the
+/// `reordered` flag fires when the surviving overlap of fields
+/// appears in a different order between the two sides. OTP records
+/// are positionally indexed -- a reorder breaks every caller.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RecordFieldsDiff {
+    /// Field names declared on the right but not on the left.
+    pub added: Vec<Atom>,
+    /// Field names declared on the left but not on the right.
+    pub removed: Vec<Atom>,
+    /// `true` when the surviving overlap of fields appears in a
+    /// different order between the two sides.
+    pub reordered: bool,
+}
+
+/// Callback-presence diff: which `-callback` declarations exist on
+/// each side, by name + arity.
+///
+/// Signature changes (`-callback f() -> ok.` -> `-callback f() ->
+/// {ok, term()}.`) belong to `rizer-spec-diff`, not this crate.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CallbacksPresenceDiff {
+    /// Callbacks declared on the right but not on the left.
+    pub added: BTreeSet<FunctionRef>,
+    /// Callbacks declared on the left but not on the right.
+    pub removed: BTreeSet<FunctionRef>,
+}
+
+impl CallbacksPresenceDiff {
+    /// Returns `true` when both sets are empty.
+    pub fn is_empty(&self) -> bool {
+        self.added.is_empty() && self.removed.is_empty()
+    }
+}
+
+/// Function-presence diff: which top-level function definitions exist
+/// on each side, by name + arity.
+///
+/// Function-body changes are out of scope for this crate; see the
+/// scope doc for the boundary.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FunctionsPresenceDiff {
+    /// Functions defined on the right but not on the left.
+    pub added: BTreeSet<FunctionRef>,
+    /// Functions defined on the left but not on the right.
+    pub removed: BTreeSet<FunctionRef>,
+}
+
+impl FunctionsPresenceDiff {
+    /// Returns `true` when both sets are empty.
+    pub fn is_empty(&self) -> bool {
+        self.added.is_empty() && self.removed.is_empty()
+    }
+}

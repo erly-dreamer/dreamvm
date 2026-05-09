@@ -1,0 +1,86 @@
+//! Errors returned by [`crate::from_parsed_beam`].
+//!
+//! Construction-time errors propagate `BeamError` from
+//! `rizer-beam-format` and `ParseError` from `rizer-erl-ast` verbatim
+//! (no re-wrapping noise). `MissingModuleAtom` covers the rare case
+//! where the input has neither a populated atom table nor a `-module`
+//! form -- typed instead of panicked.
+
+use std::fmt;
+
+use rizer_beam_format::BeamError;
+use rizer_erl_ast::{Anno, ParseError};
+
+/// Errors returned while constructing a [`crate::CompiledModule`] from
+/// a [`rizer_beam_format::ParsedBeam`].
+///
+/// `Anno` is heap-indirected (`Box<Anno>`) inside `MissingModuleAtom`
+/// so the `Result<CompiledModule, BeamDiffError>` return stays under
+/// the `clippy::result_large_err` threshold. Errors are uncommon and
+/// the allocation cost is paid only on the failure path.
+///
+/// Not `Clone` / `PartialEq`: `rizer_erl_ast::ParseError` derives only
+/// `Debug`, so we inherit that surface to avoid wrapping noise.
+#[derive(Debug)]
+pub enum BeamDiffError {
+    /// A `rizer-beam-format` accessor returned an error while pulling
+    /// chunks for the compiled-module view.
+    BeamFormat(BeamError),
+    /// A `rizer-erl-ast::parse_forms` call failed while turning the
+    /// `Dbgi` chunk's abstract-code term into a form list.
+    ErlAst(ParseError),
+    /// The input has no atom-table entry and no `-module` form: there
+    /// is no way to determine the module's identity. Rare but
+    /// representable; typed rather than panicked.
+    MissingModuleAtom {
+        /// Source position of the offending input. `Anno::default()`
+        /// when no source-position context is available.
+        anno: Box<Anno>,
+    },
+}
+
+impl fmt::Display for BeamDiffError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            BeamDiffError::BeamFormat(e) => write!(f, "beam format error: {e}"),
+            BeamDiffError::ErlAst(e) => write!(f, "erlang AST parse error: {e}"),
+            BeamDiffError::MissingModuleAtom { anno } => {
+                write!(f, "no module atom available (at {anno})")
+            }
+        }
+    }
+}
+
+impl std::error::Error for BeamDiffError {}
+
+impl From<BeamError> for BeamDiffError {
+    fn from(e: BeamError) -> Self {
+        BeamDiffError::BeamFormat(e)
+    }
+}
+
+impl From<ParseError> for BeamDiffError {
+    fn from(e: ParseError) -> Self {
+        BeamDiffError::ErlAst(e)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `MissingModuleAtom` is reachable only through `from_parsed_beam`
+    /// when the atom table is empty -- which `rizer-beam-format`'s
+    /// public `ParsedBeam::parse` cannot produce (the `AtU8` chunk is
+    /// mandatory). The variant exists as a typed-error contract for
+    /// hand-rolled input shapes; this test verifies it constructs and
+    /// displays cleanly so the contract holds.
+    #[test]
+    fn missing_module_atom_displays() {
+        let err = BeamDiffError::MissingModuleAtom {
+            anno: Box::new(Anno::default()),
+        };
+        let s = format!("{err}");
+        assert!(s.contains("no module atom"));
+    }
+}

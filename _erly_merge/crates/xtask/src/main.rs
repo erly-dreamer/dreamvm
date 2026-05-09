@@ -198,7 +198,9 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("rizer-beam-format", 2),
         ("rizer-cookie", 2),
         ("rizer-erl-ast", 2),
-        // Layer 3: project introspection, EPMD client, spec view.
+        // Layer 3: project introspection, EPMD client, spec view,
+        // structural BEAM-module diff.
+        ("rizer-beam-diff", 3),
         ("rizer-epmd", 3),
         ("rizer-spec", 3),
         // Layer 4: distribution state machine and application-protocol crates.

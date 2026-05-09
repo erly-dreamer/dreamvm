@@ -1,10 +1,10 @@
 # rizer-beam-diff
 
-Status: in-progress (scope doc only)
+Status: ready
 Release: v0.1
 Layer: 3 (see xtask layer map; depends on `rizer-symbols`,
-`rizer-beam-format`, and `rizer-erl-ast` for absform-side
-comparisons)
+`rizer-beam-format`, `rizer-erl-ast`, and `rizer-etf` for the
+`Term` type re-exported in attribute / compile-info diff values)
 
 ## What this crate is
 
@@ -287,6 +287,19 @@ practice but typed instead of panicked.
   presence-only, so cross-version anno noise does not affect
   the diff; structural anno-ignoring comparison is for
   `rizer-spec-diff`. Not a v0.1 concern here.
+- **OTP-version-bump real-fixture pair.** Tool-builder test:
+  the same module compiled across two OTP minor versions
+  exercises `compile_info.otp_release_changed`. Engineering
+  reason: the workspace pins a single OTP toolchain in
+  `mise.toml` today; multi-version fixture regeneration would
+  require either committing pre-built BEAMs (drift risk) or a
+  multi-toolchain build pipeline. Lands in v0.2 once the
+  multi-toolchain question is resolved (likely a
+  `mise.toml`-companion file naming the secondary OTP
+  release). Until then, the
+  `compile_info.otp_release_changed` axis is exercised by
+  hand-constructed `CompiledModule` unit tests, not by a real
+  fixture.
 
 ## Definition of done for v0.1
 
@@ -295,17 +308,20 @@ practice but typed instead of panicked.
 - Every diff axis has unit tests covering: same input -> empty
   diff; one-side-only addition; one-side-only removal; both
   changed.
-- Real-fixture corpus: at minimum three pairs committed under
+- Real-fixture corpus: at minimum two pairs committed under
   `crates/rizer-beam-diff/tests/fixtures/`:
   - same module compiled twice with no source change (must
     diff to empty),
-  - same module compiled across two OTP minor versions (must
-    surface `compile_info.otp_release_changed`),
   - one module with intentional surface deltas (export added,
     callback added, record field reordered, attribute value
     changed).
-  Fixtures regenerate via `cargo xtask gen-beam-diff-fixtures`
-  against the `mise.toml`-pinned OTP toolchain.
+  A third pair (same module compiled across two OTP minor
+  versions, exercising `compile_info.otp_release_changed`)
+  lands in v0.2 -- see Out of scope / Deferred. Fixtures
+  regenerate via the recipe documented in
+  `crates/rizer-beam-diff/tests/fixtures/README.md`. A
+  `cargo xtask gen-beam-diff-fixtures` automation lands when
+  consumer demand surfaces (see Open questions).
 - Property test: `diff_modules(m, m)` is empty for any
   `CompiledModule m` constructible from a real fixture.
 - `BeamDiffError` reachable on at least one constructed-input
@@ -397,10 +413,14 @@ values). No `unsafe`, no panics on user input.
    `rizer-spec-diff` (records compile to a typed-record-field
    absform that `rizer-spec` already sees); revisit when that
    crate's surface is concrete.
-5. **Fixture regeneration toolchain.** The same `mise`-pinned
-   OTP toolchain that backs upstream fixtures backs ours. A
-   future `cargo xtask gen-beam-diff-fixtures` lands as part
-   of v0.1 implementation.
+5. **Fixture regeneration toolchain.** v0.1 ships hand-curated
+   real-fixture pairs with the regen recipe documented in
+   `tests/fixtures/README.md`. A `cargo xtask
+   gen-beam-diff-fixtures` automation is deferred to v0.2 --
+   the fixture set is small and stable enough that the manual
+   recipe holds, and the xtask earns its place when a consumer
+   surfaces a need (e.g. a fixture-churn pattern that the
+   manual recipe makes painful).
 
 ## Notes on design choices
 
