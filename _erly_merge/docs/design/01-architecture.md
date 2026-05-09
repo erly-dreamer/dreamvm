@@ -32,7 +32,9 @@ rizer-beam-diff   rizer-epmd   rizer-appup          <- layer 3: small diffs /
                           +-- rizer-epmd-blocking   <- layer 4: sync adapter
                           |
                           +-- rizer-erldist-blocking<- layer 5: sync adapter
-                                       |
+                          |
+                          +-- rizer-code-server-model<- layer 5: code-server rules
+                                       |                          model (sans-io)
                                        v
                           rizer-cluster             <- layer 6: introspection
                                        |
@@ -116,6 +118,8 @@ old.beam, new.beam --[rizer-beam-format]--> two ParsedBeams
 appup terms      --[rizer-appup]--> Appup --+        intent
 relup terms      --[rizer-relup]--> Relup --+        compiled script
 release.tar.gz   --[rizer-release]-> Release-+       app graph + .rel
+cluster snapshot --[rizer-cluster]----------+        live state
+code-server snap --[rizer-code-server-model]+        load/purge rules
                                             |
                                             v
                                     [rizer-hcr-safety]
@@ -125,8 +129,10 @@ release.tar.gz   --[rizer-release]-> Release-+       app graph + .rel
                                   (with diagnostics)
 ```
 
-`rizer-hcr-safety` may also consume live cluster state via the
-cluster path to ground its analysis in what's actually running.
+The two BEAMs are required; everything else is optional.
+`rizer-hcr-safety` degrades gracefully on missing inputs and
+surfaces a `CheckSkippedMissingInput` finding for each absent
+optional input.
 
 ## Sibling rules
 

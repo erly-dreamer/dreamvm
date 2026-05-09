@@ -21,26 +21,32 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**(Pause point.)** rizer-erl-term v0.1 + from_source_bytes
-sweep both shipped. Each of rizer-appup, rizer-relup,
-rizer-release now exposes a `from_source_bytes` (or
-`from_rel_source_bytes`) entry composing
-`rizer_erl_term::parse_term` with the existing typed-Term
-parser. Each crate's scope doc and error type carry the new
-shape; deferred source-bytes bullets removed.
+**(Pause point.)** Phase 7 scope docs landed:
+`rizer-code-server-model` (layer 5; static model of BEAM
+code-server load/purge/age rules) and `rizer-hcr-safety`
+(layer 7; the HCR analyzer consuming everything from
+phase 6 plus rizer-code-server-model). Both at
+`Status: design (skeleton + body land next)`. Architecture
+diagram updated to show rizer-code-server-model alongside
+rizer-erldist-blocking at layer 5 and to reflect the
+multi-input shape rizer-hcr-safety consumes.
 
-Phase 7 (HCR safety primitives consumer: rizer-code-server-
-model + rizer-hcr-safety) is the next phase. **Paused; do not
-start without explicit go-ahead.**
+**Phase 7 implementation paused; do not start the body
+work without explicit go-ahead.** When work resumes, the
+order is rizer-code-server-model first (it's the
+prerequisite rizer-hcr-safety consumes), then
+rizer-hcr-safety. Each follows the established
+discipline: PM-written scope doc -> Sonnet-implemented
+body -> fresh-eyes chunk-boundary review ->
+followups-in-same-commit -> Status flipped to ready.
 
 ## Up next
 
-- **Cumulative review across the rizer-erl-term + sweep +
-  atom-quoting consolidation chunks.** The pattern that
-  caught seam-issues in phase 6 (per-trio cumulative review
-  on top of per-chunk reviews) earns its place here. Pending.
-- **Phase 7 kickoff** -- `rizer-code-server-model` scope doc
-  (paused).
+- **Phase 7 implementation** when go-ahead arrives:
+  rizer-code-server-model body, then rizer-hcr-safety
+  body. After both ship, a phase-7 cumulative review
+  catches seams (per the discipline that paid off in
+  phase 6 and phase-6.5).
 
 ## Eventually
 
