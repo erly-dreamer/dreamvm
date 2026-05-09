@@ -147,9 +147,10 @@ pub fn print_low_level_instruction(instr: &LowLevelInstruction) -> String;
 
 Output is source-level Erlang (the same shape OTP's
 `file:consult` would parse back). ASCII; no smart quotes, no
-em-dashes. Atom quoting and term emission re-use `rizer-appup`'s
-already-vetted code paths via shared helpers re-exported from
-that crate.
+em-dashes. Atom quoting routes through
+`rizer_symbols::push_atom_name` (ADR 0004); term emission for
+the per-variant struct types reuses helpers from `rizer-appup`
+per the same-layer dep (ADR 0009).
 
 The structural-equivalence-after-re-parse property is the
 testable contract -- byte-for-byte equality with OTP's

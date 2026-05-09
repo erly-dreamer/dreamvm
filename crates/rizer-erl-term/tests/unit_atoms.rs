@@ -136,3 +136,27 @@ fn unterminated_quoted_atom() {
     let err = parse_term(b"'hello.").unwrap_err();
     assert!(matches!(err.kind, ParseErrorKind::UnterminatedAtom));
 }
+
+#[test]
+fn reserved_keyword_atoms_round_trip_via_quoted_form() {
+    // Reserved keywords must be quoted in source. The parser accepts
+    // the quoted form; the printer must emit the quoted form back.
+    // Locks the bug fix from the atom-quoting consolidation: prior to
+    // 43d653c rizer-erl-term's needs_quoting predicate did not check
+    // reserved words, which would have produced un-reparseable output.
+    use rizer_erl_term::print_term;
+    for kw in ["case", "xor", "fun", "end", "receive"] {
+        let parsed = parse_term(format!("'{kw}'.").as_bytes())
+            .unwrap_or_else(|e| panic!("parse failed for '{kw}': {e}"));
+        // Print and re-parse: the printed form must round-trip.
+        let printed = print_term(&parsed);
+        assert!(
+            printed.starts_with('\''),
+            "reserved keyword `{kw}` must be quoted in printed output, got: {printed}"
+        );
+        let with_dot = format!("{printed}.");
+        let reparsed = parse_term(with_dot.as_bytes())
+            .unwrap_or_else(|e| panic!("re-parse failed for `{kw}`: {e}"));
+        assert_eq!(reparsed, parsed, "round-trip changed value for `{kw}`");
+    }
+}

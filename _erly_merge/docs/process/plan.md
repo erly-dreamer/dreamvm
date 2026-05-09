@@ -88,20 +88,6 @@ runs.
   pattern was previously documented per-scope-doc only;
   with five exemplars, the ADR amendment earns its place.
   Tracked in *Up next*.
-- **`rizer-erl-term` foundation crate.** `rizer-appup`,
-  `rizer-relup`, and `rizer-release` all parse Erlang term-
-  source-text files (`.appup`, `.relup`, `.rel` -- consumed
-  by `file:consult/1`). v0.1 of each ships `from_term` only,
-  taking `&rizer_etf::Term` and leaving the source-bytes-to-
-  term step to consumers. The foundation case for a shared
-  layer-2 `rizer-erl-term` (the `file:consult/1`-acceptable
-  subset of Erlang source: literal terms with `'` quoting,
-  binaries, lists, tuples, maps, comments stripped) is now
-  fully earned -- three confirmed consumers, fourth
-  anticipated (`rizer-app-resource` for `.app` files). Land
-  `rizer-erl-term` plus a follow-on sweep adding
-  `from_source_bytes` to the three crates. Tracked in
-  *Up next*.
 - **`LowLevelInstruction` consolidation.** rizer-relup
   defines a strict-subset enum to type-enforce the relup
   invariant; rizer-appup defines a unified enum carrying

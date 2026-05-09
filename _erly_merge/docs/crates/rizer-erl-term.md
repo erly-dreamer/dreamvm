@@ -181,11 +181,12 @@ pub fn print_terms(terms: &[Term]) -> String;
 ```
 
 Output is source-level Erlang. ASCII; no smart quotes, no
-em-dashes. Atoms quoted per the `erl_scan` rules
-(`rizer-appup`'s atom-quoting predicate is the model;
-extracted to a shared helper in this crate). Lists of
-small-integer printable characters print as charlist strings
-(`"hello"`) for round-trip with OTP's reader.
+em-dashes. Atoms quoted per the canonical
+`rizer_symbols::push_atom_name` helper (ADR 0004 -- the same
+helper `rizer-erl-ast`, `rizer-spec`, and `rizer-appup` use,
+mirroring `erl_scan`'s reserved-keyword set and ASCII bare-atom
+rules). Lists of small-integer printable characters print as
+charlist strings (`"hello"`) for round-trip with OTP's reader.
 
 The pretty-printer is **not** the canonical OTP shape -- OTP
 has no canonical term-printer for the source form (`io:format`
@@ -388,22 +389,16 @@ no panics on user input.
    If a consumer ships a `.appup` written in latin-1, add a
    `parse_terms_with_encoding` entry that takes an explicit
    encoding hint.
-3. **Atom-quoting predicate consolidation.** `rizer-erl-ast`
-   and `rizer-spec` and `rizer-appup` each have their own
-   atom-quoting helpers. This crate adds a fourth. Once
-   `rizer-erl-term` lands, an extraction to `rizer-symbols`
-   is the natural next step. Track in plan.md *Open
-   questions*.
-4. **Long-string handling.** ETF's `STRING_EXT` is capped at
+3. **Long-string handling.** ETF's `STRING_EXT` is capped at
    65,535 bytes. Erlang sources can contain longer
    double-quoted strings, which OTP encodes as a list of
    small-integers. v0.1 emits `Term::String` for strings up
    to that cap and falls back to `Term::List`-of-
    `Term::SmallInteger` for longer ones. Document and test
    the boundary.
-5. **Comment-preserving variant.** See Out of scope. Tracked
+4. **Comment-preserving variant.** See Out of scope. Tracked
    here for future visibility; not v0.1.
-6. **Numeric-literal corner cases.** Integers like
+5. **Numeric-literal corner cases.** Integers like
    `16#FFFFFFFF`, `2#11111111111111111111111111111111`,
    `36#zzzzzz` should round-trip through our parser into
    `Term::Integer` or `Term::BigInt` at the right boundary.
