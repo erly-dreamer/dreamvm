@@ -21,34 +21,26 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Phase 5, item 4: `rizer-explorer` skeleton + body.**
+**Phase 5 close-out / phase-boundary reflection.**
 
-Scope doc landed at `docs/crates/rizer-explorer.md`. Layer 9 binary
-crate; clap-derived subcommand tree (5 groups: `nodes`, `process`,
-`app`, `ets`, `system`; 14 verbs total) wrapping `rizer-cluster::
-Session` over the `blocking` feature. `cli::run(argv, stdout,
-stderr) -> ExitCode` library entry point so integration tests
-drive the CLI in-process.
+Phase 5 ships with `rizer-cluster` and `rizer-explorer` both at
+`ready (v0.1)`. The forcing-function contract held: friction
+discovered while wiring the explorer landed as scope-doc
+adjustments to `rizer-cluster` (e.g. `system_info` plural ->
+singular, `garbage_collection` field type widened for OTP 28+
+map-shaped values), not as local explorer hacks.
 
-Definition of done:
-- `crates/rizer-explorer/` crate (binary + thin lib); workspace
-  + xtask layer_map updated.
-- Every subcommand listed in the scope doc's Subcommand surface
-  section implemented and exercised by a unit test.
-- Real-OTP integration test at
-  `crates/rizer-explorer/tests/realotp.rs` (`#[ignore]`-gated)
-  walks every subcommand via `cli::run` against a live OTP
-  node, asserting on captured stdout / stderr / exit code.
-- All five gates green.
-- Scope-doc Status moves to `ready (v0.1)` and per-crate row
-  in `02-roadmap.md` flips to `ready (v0.1)`.
-- Friction encountered while wiring the CLI lands as a
-  scope-doc amendment / Open question on `rizer-cluster.md`,
-  not as a local hack here.
+Loop step 6 phase-boundary checkpoint pending: walk the five
+phase-boundary questions in `loop.md` before pulling phase 6
+into Now.
 
 ## Up next
 
-(Phase 5 closes when item 4 lands.)
+- Phase 6, item 1: `rizer-spec` scope doc (Erlang `-spec` /
+  `-type` / `-callback` parser + pretty-printer over
+  `rizer-erl-ast` forms). See `02-roadmap.md` phase 6.
+- Phase 6 in general: HCR safety primitives. Per-crate scope
+  docs land before skeletons.
 
 ## Eventually
 

@@ -1,6 +1,6 @@
 # rizer-explorer
 
-Status: in-progress (scope doc only)
+Status: ready
 Release: v0.1
 Layer: 9 (see xtask layer map; depends on `rizer-symbols`,
 `rizer-cookie`, `rizer-erldist`, `rizer-epmd-blocking`,
@@ -171,12 +171,21 @@ shared connection flags live in a `ConnectionArgs` struct that
 gets `#[command(flatten)]`-ed into every subcommand that needs a
 node.
 
-PID parsing: accept the OTP textual format `<0.NNN.M>` (rendered
-by `erlang:pid_to_list/1`). The CLI parses the textual form
-into a synthetic `Pid` keyed on the user-supplied node name --
-the remote node decodes it back via `list_to_pid/1` semantics
-because we send the pid term over the wire and the remote
-side's distribution layer rebuilds it. Reference:
+PID parsing: accept the OTP textual format `<X.N.M>` (rendered
+by `erlang:pid_to_list/1`), where `X` is a node-id tag (0 for
+local pids on the emitting node), `N` is the pid id, and `M` is
+the serial. Creation is **not** in the textual form; it lives
+on the connection. The CLI extracts the negotiated creation
+from `DistConnection::peer().creation` and binds the parsed
+`(N, M)` to that creation plus the `--node` atom. The leading
+`X` is accepted but otherwise ignored (the bound node atom
+already carries the full node identity).
+
+The renderer mirrors this frame: pids belonging to the remote
+node are emitted as `<0.N.M>` (NodeIdTag = 0 from the remote
+node's own perspective), so an operator can copy a rendered
+pid back into `--pid` without round-trip loss. References:
+`erts/preloaded/src/erlang.erl::pid_to_list/1`,
 `erts/preloaded/src/erlang.erl::list_to_pid/1`.
 
 ETS-table reference parsing: accept atom names (e.g. `inet_db`)

@@ -1,0 +1,374 @@
+//! `process` subcommand dispatch and renderers.
+//!
+//! Wraps `Session::{process_list, process_info, registered, whereis,
+//! is_alive}`.
+
+use std::io::Write;
+
+use rizer_cluster::{
+    Session,
+    process::{
+        MonitorInfo, ProcessInfo, ProcessInfoKey, ProcessInfoKeys, ProcessPriority, ProcessStatus,
+        RegisteredEntry,
+    },
+};
+use rizer_erldist_blocking::DistConnection;
+use rizer_symbols::Pid;
+
+use crate::args::{
+    ProcessInfoArgs, ProcessIsAlive, ProcessListArgs, ProcessRegisteredArgs, ProcessWhereis,
+};
+use crate::connect::open;
+use crate::error::{CliError, EXIT_SUCCESS, session_error_to_cli};
+use crate::parse::{parse_pid, str_to_atom};
+use crate::render::KeyValueTable;
+
+// ---------------------------------------------------------------------------
+// process list
+// ---------------------------------------------------------------------------
+
+/// Run `process list`.
+pub fn run_list(args: &ProcessListArgs, stdout: &mut dyn Write, stderr: &mut dyn Write) -> u8 {
+    with_session(
+        &args.conn,
+        stderr,
+        |session, _peer_creation, rpc_timeout| {
+            let pids = session
+                .process_list(rpc_timeout)
+                .map_err(session_error_to_cli)?;
+            for pid in &pids {
+                let node = pid.node().as_str();
+                let id = pid.id();
+                let serial = pid.serial();
+                // OTP pid_to_list/1 emits <NodeIdTag.Id.Serial>; from the remote
+                // node's frame these pids are local (NodeIdTag = 0). Creation
+                // lives on the connection, not in the textual form.
+                writeln!(stdout, "<0.{id}.{serial}>@{node}").ok();
+            }
+            Ok(EXIT_SUCCESS)
+        },
+    )
+}
+
+// ---------------------------------------------------------------------------
+// process info
+// ---------------------------------------------------------------------------
+
+/// Run `process info`.
+pub fn run_info(args: &ProcessInfoArgs, stdout: &mut dyn Write, stderr: &mut dyn Write) -> u8 {
+    with_session(&args.conn, stderr, |session, peer_creation, rpc_timeout| {
+        let node_atom = str_to_atom(&args.conn.node)?;
+        let pid = parse_pid(&args.pid, node_atom, peer_creation)?;
+
+        let keys = resolve_process_info_keys(args.keys.as_deref())?;
+        let info = session
+            .process_info(pid, keys, rpc_timeout)
+            .map_err(session_error_to_cli)?;
+
+        if info.undefined {
+            return Err(CliError::not_found(format!(
+                "process {} not found (already exited?)",
+                args.pid
+            )));
+        }
+
+        render_process_info(&info, stdout);
+        Ok(EXIT_SUCCESS)
+    })
+}
+
+/// Resolve `--keys` into `ProcessInfoKeys`.
+fn resolve_process_info_keys(keys_arg: Option<&str>) -> Result<ProcessInfoKeys, CliError> {
+    match keys_arg {
+        None => {
+            // Curated default subset.
+            Ok(ProcessInfoKeys(vec![
+                ProcessInfoKey::Status,
+                ProcessInfoKey::CurrentFunction,
+                ProcessInfoKey::MessageQueueLen,
+                ProcessInfoKey::Memory,
+                ProcessInfoKey::Reductions,
+                ProcessInfoKey::RegisteredName,
+                ProcessInfoKey::GroupLeader,
+                ProcessInfoKey::TotalHeapSize,
+                ProcessInfoKey::Links,
+            ]))
+        }
+        Some("all") => Ok(ProcessInfoKeys::all()),
+        Some(s) => {
+            let mut keys = Vec::new();
+            for part in s.split(',') {
+                let k = part.trim();
+                let key = parse_process_info_key(k)?;
+                keys.push(key);
+            }
+            Ok(ProcessInfoKeys(keys))
+        }
+    }
+}
+
+fn parse_process_info_key(s: &str) -> Result<ProcessInfoKey, CliError> {
+    match s {
+        "current_function" => Ok(ProcessInfoKey::CurrentFunction),
+        "current_location" => Ok(ProcessInfoKey::CurrentLocation),
+        "current_stacktrace" => Ok(ProcessInfoKey::CurrentStacktrace),
+        "status" => Ok(ProcessInfoKey::Status),
+        "priority" => Ok(ProcessInfoKey::Priority),
+        "trap_exit" => Ok(ProcessInfoKey::TrapExit),
+        "message_queue_len" => Ok(ProcessInfoKey::MessageQueueLen),
+        "messages" => Ok(ProcessInfoKey::Messages),
+        "dictionary" => Ok(ProcessInfoKey::Dictionary),
+        "links" => Ok(ProcessInfoKey::Links),
+        "monitored_by" => Ok(ProcessInfoKey::MonitoredBy),
+        "monitors" => Ok(ProcessInfoKey::Monitors),
+        "registered_name" => Ok(ProcessInfoKey::RegisteredName),
+        "group_leader" => Ok(ProcessInfoKey::GroupLeader),
+        "total_heap_size" => Ok(ProcessInfoKey::TotalHeapSize),
+        "heap_size" => Ok(ProcessInfoKey::HeapSize),
+        "stack_size" => Ok(ProcessInfoKey::StackSize),
+        "memory" => Ok(ProcessInfoKey::Memory),
+        "garbage_collection" => Ok(ProcessInfoKey::GarbageCollection),
+        "reductions" => Ok(ProcessInfoKey::Reductions),
+        "last_calls" => Ok(ProcessInfoKey::LastCalls),
+        "trace" => Ok(ProcessInfoKey::Trace),
+        "error_handler" => Ok(ProcessInfoKey::ErrorHandler),
+        _ => Err(CliError::usage(format!(
+            "unknown process_info key {s:?}; valid keys: \
+             current_function, current_location, current_stacktrace, status, \
+             priority, trap_exit, message_queue_len, messages, dictionary, \
+             links, monitored_by, monitors, registered_name, group_leader, \
+             total_heap_size, heap_size, stack_size, memory, \
+             garbage_collection, reductions, last_calls, trace, error_handler"
+        ))),
+    }
+}
+
+fn render_process_info(info: &ProcessInfo, out: &mut dyn Write) {
+    let mut t = KeyValueTable::new();
+
+    if let Some(s) = &info.status {
+        t.push("status", format_process_status(*s));
+    }
+    if let Some(f) = &info.current_function {
+        t.push(
+            "current_function",
+            format!("{}:{}/{}", f.module.as_str(), f.function.as_str(), f.arity),
+        );
+    }
+    if let Some(n) = info.message_queue_len {
+        t.push("message_queue_len", n.to_string());
+    }
+    if let Some(m) = info.memory {
+        t.push("memory", crate::render::format_bytes(m));
+    }
+    if let Some(r) = info.reductions {
+        t.push("reductions", r.to_string());
+    }
+    if let Some(name) = &info.registered_name {
+        t.push("registered_name", name.as_str().to_owned());
+    } else {
+        t.push("registered_name", "(none)".to_owned());
+    }
+    if let Some(gl) = &info.group_leader {
+        t.push("group_leader", format_pid(gl));
+    }
+    if let Some(n) = info.total_heap_size {
+        t.push("total_heap_size", format!("{n} words"));
+    }
+    if let Some(links) = &info.links {
+        if links.is_empty() {
+            t.push("links", "(none)".to_owned());
+        } else {
+            let formatted: Vec<String> = links.iter().map(format_pid).collect();
+            t.push("links", formatted.join(", "));
+        }
+    }
+    if let Some(p) = &info.priority {
+        t.push("priority", format_process_priority(*p));
+    }
+    if let Some(trap) = info.trap_exit {
+        t.push("trap_exit", trap.to_string());
+    }
+    if let Some(pids) = &info.monitored_by {
+        if pids.is_empty() {
+            t.push("monitored_by", "(none)".to_owned());
+        } else {
+            let formatted: Vec<String> = pids.iter().map(format_pid).collect();
+            t.push("monitored_by", formatted.join(", "));
+        }
+    }
+    if let Some(monitors) = &info.monitors {
+        if monitors.is_empty() {
+            t.push("monitors", "(none)".to_owned());
+        } else {
+            let formatted: Vec<String> = monitors
+                .iter()
+                .map(|m| match m {
+                    MonitorInfo::Pid(p) => format_pid(p),
+                    MonitorInfo::Name { name, node } => {
+                        format!("{}/{}", name.as_str(), node.as_str())
+                    }
+                })
+                .collect();
+            t.push("monitors", formatted.join(", "));
+        }
+    }
+    if let Some(gc) = &info.garbage_collection {
+        // Render each GC key-value pair on its own row.
+        for (k, v) in gc {
+            t.push(format!("gc.{}", k.as_str()), format!("{v:?}"));
+        }
+    }
+    if let Some(err) = &info.error_handler {
+        t.push("error_handler", err.as_str().to_owned());
+    }
+    if let Some(msgs) = &info.messages {
+        t.push("messages", format!("[{} message(s)]", msgs.len()));
+    }
+
+    t.render(out).ok();
+}
+
+fn format_pid(pid: &Pid) -> String {
+    // OTP's pid_to_list/1 emits <NodeIdTag.Id.Serial>. From the remote
+    // node's frame, all the pids it owns are local (NodeIdTag = 0); we
+    // preserve that frame so the user can copy a pid string back into
+    // --pid and the parser plus the connection's negotiated creation
+    // reconstruct an equivalent wire pid. Creation is intentionally not
+    // in the textual form -- it lives on the connection, not the pid.
+    let id = pid.id();
+    let serial = pid.serial();
+    format!("<0.{id}.{serial}>")
+}
+
+fn format_process_status(s: ProcessStatus) -> &'static str {
+    match s {
+        ProcessStatus::Exiting => "exiting",
+        ProcessStatus::GarbageCollecting => "garbage_collecting",
+        ProcessStatus::Waiting => "waiting",
+        ProcessStatus::Running => "running",
+        ProcessStatus::Runnable => "runnable",
+        ProcessStatus::Suspended => "suspended",
+    }
+}
+
+fn format_process_priority(p: ProcessPriority) -> &'static str {
+    match p {
+        ProcessPriority::Low => "low",
+        ProcessPriority::Normal => "normal",
+        ProcessPriority::High => "high",
+        ProcessPriority::Max => "max",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// process registered
+// ---------------------------------------------------------------------------
+
+/// Run `process registered`.
+pub fn run_registered(
+    args: &ProcessRegisteredArgs,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> u8 {
+    with_session(
+        &args.conn,
+        stderr,
+        |session, _peer_creation, rpc_timeout| {
+            let entries: Vec<RegisteredEntry> = session
+                .registered(rpc_timeout)
+                .map_err(session_error_to_cli)?;
+            for entry in &entries {
+                // For each name, do a whereis to get the pid.
+                let name_atom = str_to_atom(entry.name.as_str())?;
+                let pid_opt = session
+                    .whereis(name_atom, rpc_timeout)
+                    .map_err(session_error_to_cli)?;
+                if let Some(pid) = pid_opt {
+                    writeln!(stdout, "{} -> {}", entry.name.as_str(), format_pid(&pid)).ok();
+                } else {
+                    writeln!(stdout, "{} -> (unregistered)", entry.name.as_str()).ok();
+                }
+            }
+            Ok(EXIT_SUCCESS)
+        },
+    )
+}
+
+// ---------------------------------------------------------------------------
+// process whereis
+// ---------------------------------------------------------------------------
+
+/// Run `process whereis`.
+pub fn run_whereis(args: &ProcessWhereis, stdout: &mut dyn Write, stderr: &mut dyn Write) -> u8 {
+    with_session(
+        &args.conn,
+        stderr,
+        |session, _peer_creation, rpc_timeout| {
+            let name_atom = str_to_atom(&args.reg_name)?;
+            let pid_opt = session
+                .whereis(name_atom, rpc_timeout)
+                .map_err(session_error_to_cli)?;
+            match pid_opt {
+                Some(pid) => {
+                    writeln!(stdout, "{}", format_pid(&pid)).ok();
+                    Ok(EXIT_SUCCESS)
+                }
+                None => Err(CliError::not_found(format!(
+                    "no process registered as {:?}",
+                    args.reg_name
+                ))),
+            }
+        },
+    )
+}
+
+// ---------------------------------------------------------------------------
+// process is-alive
+// ---------------------------------------------------------------------------
+
+/// Run `process is-alive`.
+pub fn run_is_alive(args: &ProcessIsAlive, stdout: &mut dyn Write, stderr: &mut dyn Write) -> u8 {
+    with_session(&args.conn, stderr, |session, peer_creation, rpc_timeout| {
+        let node_atom = str_to_atom(&args.conn.node)?;
+        let pid = parse_pid(&args.pid, node_atom, peer_creation)?;
+        let alive = session
+            .is_alive(pid, rpc_timeout)
+            .map_err(session_error_to_cli)?;
+        if alive {
+            writeln!(stdout, "alive").ok();
+            Ok(EXIT_SUCCESS)
+        } else {
+            Err(CliError::not_found(format!(
+                "process {} is not alive",
+                args.pid
+            )))
+        }
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Helper: open a connection and run a closure that receives a Session
+// ---------------------------------------------------------------------------
+
+fn with_session<F>(conn: &crate::args::ConnectionArgs, stderr: &mut dyn Write, f: F) -> u8
+where
+    F: FnOnce(&mut Session<DistConnection>, u32, std::time::Duration) -> Result<u8, CliError>,
+{
+    let (mut dist_conn, mut rpc, rpc_timeout) = match open(conn) {
+        Ok(t) => t,
+        Err(e) => {
+            writeln!(stderr, "error: {e}").ok();
+            return e.code;
+        }
+    };
+    let peer_creation = dist_conn.peer().creation;
+    let mut session = Session::new(&mut rpc, &mut dist_conn);
+    match f(&mut session, peer_creation, rpc_timeout) {
+        Ok(code) => code,
+        Err(e) => {
+            writeln!(stderr, "error: {e}").ok();
+            e.code
+        }
+    }
+}

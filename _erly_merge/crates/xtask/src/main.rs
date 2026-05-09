@@ -202,6 +202,8 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("rizer-erldist-blocking", 5),
         // Layer 6: cluster introspection toolkit.
         ("rizer-cluster", 6),
+        // Layer 9: applications (HCR safety, observer, ...).
+        ("rizer-explorer", 9),
     ];
     entries.iter().copied().collect()
 }

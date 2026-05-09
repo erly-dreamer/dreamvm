@@ -1,0 +1,268 @@
+//! Connection helpers: resolve cookie, EPMD options, local node name,
+//! and build a `DistConnection` + `Session`.
+//!
+//! Resolution order (cookie): --cookie flag -> RIZER_COOKIE env -> default
+//! via `rizer_cookie::read_default()`. Missing cookie is exit 2.
+//!
+//! EPMD address: parsed from `--epmd HOST[:PORT]`, defaulting to
+//! 127.0.0.1:4369.
+//!
+//! Local node name: `rizer-explorer-<PID>@127.0.0.1` by default, or the
+//! caller-supplied `--name` value.
+
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::time::Duration;
+
+use rizer_erldist::{DFlags, HandshakeIdentity, HandshakeRole};
+use rizer_erldist_blocking::{AddressFamily, ConnectOptions, DistConnection, connect};
+use rizer_rpc::{LocalCaller, Rpc};
+use rizer_symbols::NodeName;
+
+use crate::args::ConnectionArgs;
+use crate::error::CliError;
+use crate::parse::parse_node_name;
+
+// ---------------------------------------------------------------------------
+// Cookie resolution
+// ---------------------------------------------------------------------------
+
+/// Resolve the Erlang distribution cookie.
+///
+/// Resolution order: `--cookie` flag -> `RIZER_COOKIE` env ->
+/// `rizer_cookie::read_default()`. Returns `Err` (exit 2) if none is found.
+pub fn resolve_cookie(flag: Option<&str>) -> Result<String, CliError> {
+    // 1. --cookie flag
+    if let Some(c) = flag {
+        return Ok(c.to_owned());
+    }
+
+    // 2. RIZER_COOKIE env
+    if let Ok(c) = std::env::var("RIZER_COOKIE")
+        && !c.is_empty()
+    {
+        return Ok(c);
+    }
+
+    // 3. ~/.erlang.cookie via rizer-cookie
+    match rizer_cookie::read_default() {
+        Ok(cookie) => Ok(cookie.as_atom().as_str().to_owned()),
+        Err(rizer_cookie::CookieError::NotFound) => Err(CliError::usage(
+            "no cookie found. Supply one via --cookie, the RIZER_COOKIE \
+             environment variable, or ~/.erlang.cookie."
+                .to_owned(),
+        )),
+        Err(e) => Err(CliError::usage(format!(
+            "could not read ~/.erlang.cookie: {e}"
+        ))),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// EPMD address parsing
+// ---------------------------------------------------------------------------
+
+/// Parse `HOST[:PORT]` into a `(host, port)` pair.
+///
+/// - `127.0.0.1:4369` -> `("127.0.0.1", 4369)`
+/// - `127.0.0.1`      -> `("127.0.0.1", 4369)`
+/// - `:4369`          -> `("127.0.0.1", 4369)`
+pub fn parse_epmd_addr(s: &str) -> Result<(String, u16), CliError> {
+    const DEFAULT_HOST: &str = "127.0.0.1";
+    const DEFAULT_PORT: u16 = 4369;
+
+    if s.is_empty() {
+        return Ok((DEFAULT_HOST.to_owned(), DEFAULT_PORT));
+    }
+
+    // Check if it's just a port (starts with ':')
+    if let Some(port_str) = s.strip_prefix(':') {
+        let port = port_str.parse::<u16>().map_err(|_| {
+            CliError::usage(format!(
+                "invalid EPMD address {s:?}: port is not a valid u16"
+            ))
+        })?;
+        return Ok((DEFAULT_HOST.to_owned(), port));
+    }
+
+    // Split on last ':' to separate host from port. This handles IPv4 and
+    // hostnames; IPv6 addresses are not supported in this simple parser
+    // (they'd need [::1]:4369 form).
+    if let Some(colon_pos) = s.rfind(':') {
+        let host = &s[..colon_pos];
+        let port_str = &s[colon_pos + 1..];
+        let port = port_str.parse::<u16>().map_err(|_| {
+            CliError::usage(format!(
+                "invalid EPMD address {s:?}: port portion is not a valid u16"
+            ))
+        })?;
+        Ok((host.to_owned(), port))
+    } else {
+        // No colon: treat the whole string as a host.
+        Ok((s.to_owned(), DEFAULT_PORT))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Local node name
+// ---------------------------------------------------------------------------
+
+/// Produce the local node name to use for the distribution handshake.
+///
+/// If `--name` is supplied, parse and use it. Otherwise synthesise
+/// `rizer-explorer-<PID>@127.0.0.1` so concurrent invocations don't clash
+/// on the local distribution name.
+pub fn local_node_name(name_flag: Option<&str>) -> Result<NodeName, CliError> {
+    if let Some(name) = name_flag {
+        return parse_node_name(name);
+    }
+    let pid = std::process::id();
+    let generated = format!("rizer-explorer-{pid}@127.0.0.1");
+    NodeName::parse(&generated)
+        .map_err(|e| CliError::usage(format!("could not construct local node name: {e}")))
+}
+
+// ---------------------------------------------------------------------------
+// Build ConnectOptions
+// ---------------------------------------------------------------------------
+
+fn address_family(ipv6: bool) -> AddressFamily {
+    if ipv6 {
+        AddressFamily::V6
+    } else {
+        AddressFamily::V4
+    }
+}
+
+fn loopback(ipv6: bool) -> IpAddr {
+    if ipv6 {
+        IpAddr::V6(Ipv6Addr::LOCALHOST)
+    } else {
+        IpAddr::V4(Ipv4Addr::LOCALHOST)
+    }
+}
+
+/// Build `ConnectOptions` from the connection args and cookie.
+fn build_connect_options(
+    conn: &ConnectionArgs,
+    _epmd_host: &str,
+    epmd_port: u16,
+) -> ConnectOptions {
+    let af = address_family(conn.ipv6);
+    let connect_timeout = Duration::from_secs(conn.connect_timeout);
+
+    ConnectOptions {
+        epmd: rizer_epmd_blocking::ConnectOptions {
+            port: epmd_port,
+            address: Some(loopback(conn.ipv6)),
+            address_family: af,
+            connect_timeout,
+            read_timeout: connect_timeout,
+            write_timeout: connect_timeout,
+        },
+        address: Some(loopback(conn.ipv6)),
+        address_family: af,
+        connect_timeout,
+        ..Default::default()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public: establish a connection
+// ---------------------------------------------------------------------------
+
+/// Resolve connection parameters and open a `DistConnection`.
+///
+/// Returns the connection, the RPC state machine, and the RPC timeout.
+pub fn open(conn: &ConnectionArgs) -> Result<(DistConnection, Rpc, Duration), CliError> {
+    let cookie = resolve_cookie(conn.cookie.as_deref())?;
+    let (epmd_host, epmd_port) = parse_epmd_addr(&conn.epmd)?;
+    let local_name = local_node_name(conn.name.as_deref())?;
+    let peer = parse_node_name(&conn.node)?;
+
+    let opts = build_connect_options(conn, &epmd_host, epmd_port);
+
+    let local = HandshakeIdentity::try_new(
+        local_name.clone(),
+        1,
+        HandshakeRole::Initiator,
+        DFlags::default(),
+    )
+    .map_err(|e| CliError::io(format!("could not create local handshake identity: {e}")))?;
+
+    let dist_conn =
+        connect(&local, &peer, &cookie, &opts).map_err(|e| CliError::io(format!("{e}")))?;
+
+    let caller = LocalCaller {
+        node: local_name,
+        creation: 1,
+    };
+    let rpc = Rpc::new(caller)
+        .map_err(|e| CliError::io(format!("could not initialise RPC state machine: {e}")))?;
+
+    let rpc_timeout = Duration::from_secs(conn.rpc_timeout);
+    Ok((dist_conn, rpc, rpc_timeout))
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_epmd_host_only() {
+        let (h, p) = parse_epmd_addr("myhost").expect("host only");
+        assert_eq!(h, "myhost");
+        assert_eq!(p, 4369);
+    }
+
+    #[test]
+    fn parse_epmd_host_port() {
+        let (h, p) = parse_epmd_addr("myhost:5555").expect("host:port");
+        assert_eq!(h, "myhost");
+        assert_eq!(p, 5555);
+    }
+
+    #[test]
+    fn parse_epmd_port_only() {
+        let (h, p) = parse_epmd_addr(":5555").expect("port only");
+        assert_eq!(h, "127.0.0.1");
+        assert_eq!(p, 5555);
+    }
+
+    #[test]
+    fn parse_epmd_empty_string() {
+        let (h, p) = parse_epmd_addr("").expect("empty");
+        assert_eq!(h, "127.0.0.1");
+        assert_eq!(p, 4369);
+    }
+
+    #[test]
+    fn parse_epmd_ip_port() {
+        let (h, p) = parse_epmd_addr("127.0.0.1:4369").expect("ip:port");
+        assert_eq!(h, "127.0.0.1");
+        assert_eq!(p, 4369);
+    }
+
+    #[test]
+    fn resolve_cookie_flag_wins() {
+        // When a flag is given, it wins regardless of environment.
+        let c = resolve_cookie(Some("flag_value")).expect("flag wins");
+        assert_eq!(c, "flag_value");
+    }
+
+    #[test]
+    fn local_node_name_synthesised() {
+        let nn = local_node_name(None).expect("synthesised");
+        assert!(nn.as_str().starts_with("rizer-explorer-"));
+        assert!(nn.as_str().contains('@'));
+    }
+
+    #[test]
+    fn local_node_name_from_flag() {
+        let nn = local_node_name(Some("mynode@127.0.0.1")).expect("from flag");
+        assert_eq!(nn.as_str(), "mynode@127.0.0.1");
+    }
+}

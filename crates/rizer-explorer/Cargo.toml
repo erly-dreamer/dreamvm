@@ -1,0 +1,37 @@
+[package]
+name = "rizer-explorer"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Single-shot CLI for read-only introspection of a running BEAM cluster."
+
+# Layer 9 per crates/xtask/src/main.rs::layer_map. Binary + thin lib per
+# scope doc (cli::run entry point for in-process integration tests).
+
+[[bin]]
+name = "rizer-explorer"
+path = "src/main.rs"
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive", "wrap_help"] }
+rizer-symbols = { path = "../rizer-symbols" }
+rizer-cookie = { path = "../rizer-cookie" }
+rizer-erldist = { path = "../rizer-erldist" }
+rizer-epmd-blocking = { path = "../rizer-epmd-blocking" }
+rizer-erldist-blocking = { path = "../rizer-erldist-blocking" }
+rizer-rpc = { path = "../rizer-rpc" }
+rizer-cluster = { path = "../rizer-cluster", features = ["blocking"] }
+# rizer-etf is needed for testing.rs (FakeAdapter uses Term) and for
+# the test-helpers feature. It is also transitively used by rizer-cluster.
+rizer-etf = { path = "../rizer-etf" }
+
+[features]
+default = []
+# Expose `testing::FakeAdapter` and other test helpers to downstream crates.
+test-helpers = []
+
+[dev-dependencies]
