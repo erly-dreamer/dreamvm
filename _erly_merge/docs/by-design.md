@@ -422,3 +422,31 @@ The `$` prefix is intentional: no tree-sitter grammar node uses
 `$`-prefixed names, so there is no collision risk with any
 current or future grammar variant. Documented in the field doc on
 `ParsedSource::kind_strings` and in `docs/crates/rizer-source.md`.
+
+## Why does `rizer-ttb` need `net_kernel` to be running before fixture generation?
+
+`rizer-ttb`'s fixture generator (`cargo xtask gen-ttb-fixtures`)
+opens TTB tracing under `net_kernel:start([rizer_ttb_fixture,
+shortnames])` rather than driving the bare `nonode@nohost`
+local node. This is not a TTB requirement -- TTB happily traces
+a non-distributed node -- but a `rizer-symbols` interaction.
+
+**Answer.** `rizer_symbols::Pid::new` rejects `creation == 0`
+as `ConstructionError::ReservedCreation`, citing OTP's
+documentation that creation 0 is reserved. In practice, OTP's
+`erts_this_node->creation` is initialised to 0 and only
+becomes non-zero after the distribution layer
+(`net_kernel:start`) runs. Pids on a node that has never
+started distribution all have creation 0, and those pids land
+verbatim in TTB metadata files. Reading them back through
+`rizer-etf` then surfaces `MetadataEtf` errors at the
+rizer-ttb layer.
+
+The fixture generator works around this by starting
+`net_kernel` so the recorded pids have non-zero creation.
+This is a consequence of the strict-invariant choice in
+`rizer-symbols`, not a TTB-specific concern. An open question
+in `docs/process/plan.md` tracks whether to relax the
+invariant. Until then, any consumer that handles
+`.ti`-style files written on a non-distributed node will hit
+the same wall and needs the same workaround.

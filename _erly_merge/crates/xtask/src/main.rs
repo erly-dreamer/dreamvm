@@ -212,6 +212,8 @@ fn main() {
         Some("gen-disk-log-oracle") => exit_on_err(oracle::gen_disk_log_oracle()),
         Some("gen-mnesia-fixtures") => exit_on_err(oracle::gen_mnesia_fixtures()),
         Some("gen-mnesia-oracle") => exit_on_err(oracle::gen_mnesia_oracle()),
+        Some("gen-ttb-fixtures") => exit_on_err(oracle::gen_ttb_fixtures()),
+        Some("gen-ttb-oracle") => exit_on_err(oracle::gen_ttb_oracle()),
         Some(unknown) => {
             eprintln!("unknown subcommand: {unknown}");
             usage();
@@ -354,6 +356,7 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("rizer-erldist", 4),
         ("rizer-rpc", 4),
         ("rizer-spec-diff", 4),
+        ("rizer-ttb", 4),
         // Layer 5: blocking adapter crates and analysis-tier model crates.
         ("rizer-epmd-blocking", 5),
         ("rizer-erldist-blocking", 5),

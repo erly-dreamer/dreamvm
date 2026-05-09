@@ -1,0 +1,51 @@
+use std::path::PathBuf;
+
+use rizer_symbols::Atom;
+
+#[derive(Debug, thiserror::Error)]
+pub enum TtbError {
+    #[error("filesystem read of {path:?} failed: {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+
+    #[error("TTB session at {root:?} has no .ti metadata files")]
+    NoNodes { root: PathBuf },
+
+    #[error(
+        "TTB metadata frame at offset {offset} declares {declared} bytes but only {remaining} remain"
+    )]
+    MetadataTruncated {
+        offset: usize,
+        declared: usize,
+        remaining: usize,
+    },
+
+    #[error("TTB metadata ETF decode at offset {offset}: {source}")]
+    MetadataEtf {
+        offset: usize,
+        #[source]
+        source: rizer_etf::DecodeError,
+    },
+
+    #[error("TTB metadata frame at offset {offset} has unrecognised shape: {detail}")]
+    MetadataFrameShape { offset: usize, detail: String },
+
+    #[error("TTB metadata at {path:?} did not record a `node` key")]
+    NodeKeyMissing { path: PathBuf },
+
+    #[error("trace decode for node `{node}`: {source}")]
+    Trace {
+        node: Atom,
+        // Boxed: rizer_trace_events::TraceError is a large enum
+        // (>128 bytes); inlining inflates every Result<T, TtbError>
+        // for clippy::result_large_err.
+        #[source]
+        source: Box<rizer_trace_events::TraceError>,
+    },
+
+    #[error("unknown node: `{name}`")]
+    UnknownNode { name: Atom },
+}

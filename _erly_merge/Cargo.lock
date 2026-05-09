@@ -1497,6 +1497,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "rizer-ttb"
+version = "0.0.0"
+dependencies = [
+ "proptest",
+ "rizer-etf",
+ "rizer-symbols",
+ "rizer-trace-events",
+ "serde",
+ "tempfile",
+ "thiserror",
+ "toml 0.8.23",
+]
+
+[[package]]
 name = "rowan"
 version = "0.16.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

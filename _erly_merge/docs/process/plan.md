@@ -21,21 +21,19 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**`rizer-ttb` (phase 9, layer 4).** Trace Tool Builder format
-reader. TTB wraps the binary trace frames (which
-rizer-trace-events already reads) in a higher-level envelope:
-metadata file plus per-node trace files plus a merge/filter
-step. Anyone building production trace analysis tooling works
-with TTB sessions, not raw dbg bytes. Reuses `TraceEvent`
-types from rizer-trace-events directly.
+**`rizer-fprof` (phase 9, layer 3).** Fprof profiler dump
+reader. fprof writes a self-described profile file via
+`fprof:profile/1` + `fprof:analyse/1`; consumers building
+performance dashboards or post-mortem analysis tools want the
+parsed shape (per-function timing, call-graph deltas) rather
+than driving fprof through a subprocess. Reference:
+`~/github/erlang/otp/lib/tools/src/fprof.erl`.
 
 Definition of done:
 - Scope doc written and reviewed (ADR 0005).
-- TTB metadata-file parser (per `ttb:tracer/2` output shape).
-- Per-node trace-file reader composing rizer-trace-events.
-- Multi-node merge ordering by timestamp.
-- Differential oracle (ADR 0008) against `ttb:format/1`
-  output on a recorded session fixture.
+- Profile-file term grammar parser.
+- Differential oracle (ADR 0008) against `fprof:analyse/1`
+  output on a recorded profile fixture.
 - Layer check, clippy, fmt, tests green.
 
 ## Up next
@@ -44,10 +42,9 @@ Next chunk:
 
 Remaining candidates: rizer-tracer-client (live streaming
 trace consumer over `dbg:trace_client(ip, ...)`),
-rizer-fprof (profiler dump reader), rizer-project-probe
-(directory-shape introspection), Core Erlang text parser
-(in-crate rizer-core-erlang completion), rizer-types (after
-diagnostics + callgraph). See roadmap.
+rizer-project-probe (directory-shape introspection), Core
+Erlang text parser (in-crate rizer-core-erlang completion),
+rizer-types (after diagnostics + callgraph). See roadmap.
 
 ## Eventually
 
@@ -106,6 +103,24 @@ runs.
   variant is per-function. Per-position exposure lands when
   `rizer-types` provides typed-lattice support. Details in
   `docs/crates/rizer-spec-diff.md` Deferred section.
+
+- **`Pid` creation==0 rejection in rizer-symbols.** Discovered
+  while landing rizer-ttb v0.1: real OTP nodes that have not
+  started `net_kernel` produce pids with `creation==0`. Our
+  rizer-symbols `Pid::new` rejects them as
+  `ConstructionError::ReservedCreation`, citing the OTP doc
+  reservation. The reality is that the distribution layer
+  populates a non-zero creation only after `net_kernel:start`;
+  short-lived non-distributed nodes (escripts, single-node
+  TTB recordings, isolated dev shells) emit creation==0 pids
+  routinely. Two options: (a) relax `Pid::new` to accept
+  creation==0 with a marker on `Pid` (e.g.
+  `is_pre_distribution`); (b) keep the strict invariant and
+  document the workaround (start net_kernel before recording).
+  v0.1 of rizer-ttb takes (b) and starts net_kernel in the
+  fixture generator. ADR earned when a second consumer
+  surfaces the same issue or when relaxing the invariant
+  would simplify a real workload.
 Crate-specific open questions live in the *Open questions*
 section of each crate's scope doc under `docs/crates/`. Pull
 the relevant scope doc when working on that crate; the

@@ -935,7 +935,7 @@ crates. See that section for scope and consumer profiles.
 | `rizer-ets-snapshot`           | 2    | 9     | anticipated |
 | `rizer-disk-log`               | 2    | 9     | v0.1 ready  |
 | `rizer-mnesia`                 | 3    | 9     | v0.1 ready  |
-| `rizer-ttb`                    | 4    | 9     | anticipated |
+| `rizer-ttb`                    | 4    | 9     | v0.1 ready  |
 | `rizer-tracer-client`          | 6    | 9     | anticipated |
 | `rizer-profiling`              | 3    | 9     | anticipated |
 | `rizer-project-probe`          | 4    | 9     | anticipated |
