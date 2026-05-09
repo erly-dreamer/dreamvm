@@ -21,26 +21,23 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**`rizer-dets` (phase 9, layer 2).** DETS table reader.
+**`rizer-disk-log` (phase 9, layer 2).** disk_log segment
+reader, including mnesia `.DCL` transaction-log files which
+share the disk_log on-disk shape.
 
 Definition of done:
 - Scope doc written and reviewed (ADR 0005).
-- Open / read / close for `.DCD` and `.DCL` file formats.
-- Differential oracle against `dets:to_ets/2`.
-- Committed binary fixtures from OTP.
+- Chunk reader for wrap-log and halt-log formats.
+- Differential oracle (ADR 0008) against `disk_log:chunk/2`.
+- Committed binary fixtures.
 - Layer check, clippy, fmt, tests green.
 
 ## Up next
 
 Next chunk:
 
-1. **`rizer-disk-log` (phase 9, layer 2).** disk_log segment
-   reader. DoD: scope doc, chunk reader for wrap-log and halt-log
-   formats, differential oracle against `disk_log:chunk/2`,
-   committed binary fixtures.
-
-Remaining candidates after these two: rizer-mnesia (after dets
-+ disk-log), rizer-ttb + rizer-tracer-client (after
+Remaining candidates after disk-log: rizer-mnesia (after
+disk-log; dets done), rizer-ttb + rizer-tracer-client (after
 trace-events, already done), rizer-fprof, rizer-project-probe,
 Core Erlang text parser (in-crate rizer-core-erlang completion),
 rizer-types (after diagnostics + callgraph). See roadmap.

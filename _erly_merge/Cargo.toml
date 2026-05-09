@@ -36,6 +36,7 @@ members = [
     "crates/rizer-diagnostics",
     "crates/rizer-callgraph",
     "crates/rizer-config",
+    "crates/rizer-dets",
     # All crates -- foundation, application, and build-time tooling --
     # live in `crates/` and are added here as they come online. Each
     # runtime crate must also appear in the xtask layer map; build-time

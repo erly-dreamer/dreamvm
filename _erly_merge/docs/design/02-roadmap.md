@@ -610,16 +610,19 @@ offline.
 
 ### `rizer-dets`
 
-DETS (Disk Erlang Term Storage) table reader. Used by Mnesia for
-per-table .DCD and .DCL data files; also used directly by OTP
-applications for persistent key/value storage. Forensic tools
-need to read these files without a running node. Differential
-oracle against `dets:to_ets/2`. Reference:
-`lib/stdlib/src/dets_utils.erl`, `dets.hrl`.
+DETS (Disk Erlang Term Storage) v9 read-only reader. Used by
+Mnesia for `.DCD` data files (mnesia's `.DCL` is disk_log
+format and lives in `rizer-disk-log`); also used directly by
+OTP applications for persistent key/value storage. Forensic
+tools need to read these files without a running node.
+Differential oracle against `dets:traverse/2` over committed
+set / bag / duplicate_bag fixtures. Reference:
+`lib/stdlib/src/dets_v9.erl`, `dets.hrl`.
 
-**Depends on:** `rizer-etf`, `rizer-symbols`.
+**Depends on:** `rizer-etf` (transitively brings
+`rizer-symbols`).
 
-**Consumer profile:** forensic and data migration tools, Mnesia
+**Consumer profile:** forensic and data migration tools, mnesia
 introspection tooling.
 
 ### `rizer-ets-snapshot`
@@ -924,7 +927,7 @@ crates. See that section for scope and consumer profiles.
 | `rizer-crashdump`              | 3    | 7.5   | ready (v0.1)                |
 | `rizer-trace-events`           | 3    | 9     | ready (v0.1) |
 | `rizer-config`                 | 3    | 9     | v0.1 ready  |
-| `rizer-dets`                   | 2    | 9     | anticipated |
+| `rizer-dets`                   | 2    | 9     | v0.1 ready  |
 | `rizer-ets-snapshot`           | 2    | 9     | anticipated |
 | `rizer-disk-log`               | 2    | 9     | anticipated |
 | `rizer-mnesia`                 | 3    | 9     | anticipated |

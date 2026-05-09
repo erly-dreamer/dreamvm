@@ -1,0 +1,45 @@
+# dets_oracle.toml -- committed differential oracle for rizer-dets
+#
+# DO NOT HAND-EDIT. Regenerate with:
+#   cargo xtask gen-dets-fixtures
+#   cargo xtask gen-dets-oracle
+#
+# OTP release: 28
+# Probe:       crates/xtask/oracles/dets/probe.erl
+# Fixtures:    crates/rizer-dets/tests/fixtures/
+#
+# Schema:
+#   [[entry]]
+#   fixture     -- fixture filename
+#   table_type  -- "set" / "bag" / "duplicate_bag"
+#   keypos      -- 1-indexed key position within stored tuples
+#   no_objects  -- header.size value
+#   no_keys     -- header.no_keys value
+#   objects_hex -- term_to_binary(Object) per object, hex-encoded,
+#                  sorted lexicographically. Rust encodes its own
+#                  decoded objects via rizer_etf::encode_with_prefix
+#                  and asserts the sorted hex sequences match.
+
+[[entry]]
+fixture = "set-typical.dets"
+table_type = "set"
+keypos = 1
+no_objects = 15
+no_keys = 15
+objects_hex = ["836803610077076f6d6963726f6e6a", "83680361017705616c7068616c000000037701617701627701636a", "83680361027704626574616a", "8368036103770567616d6d616c000000017701646a", "8368036104770564656c74616c00000001680277066e65737465646b000576616c75656a", "83680361057707657073696c6f6e6200003039", "836803610677047a6574616d0000000e62696e617279207061796c6f6164", "83680361077703657461740000000277026b317702763177026b3277027632", "83680361087705746865746146400921f9f01b866e", "83680361097704696f7461770474727565", "836803610a77056b617070617709756e646566696e6564", "83680362ffffffff770278696e05000010a5d4e8", "83680368027708636f6d706f756e6477036b657977026e756b0003010203", "8368036d000000076b65795f62696e77026d75770566616c7365", "83680377086b65795f61746f6d77066c616d6264616b000e737472696e6720636f6e74656e74"]
+
+[[entry]]
+fixture = "bag-typical.dets"
+table_type = "bag"
+keypos = 1
+no_objects = 8
+no_keys = 4
+objects_hex = ["83680277036f6e65770462657461", "83680277036f6e657705616c706861", "83680277036f6e65770567616d6d61", "836802770374776f770462657461", "836802770374776f7705616c706861", "8368027704666f7572770161", "8368027704666f7572770162", "8368027705746872656577046f6e6c79"]
+
+[[entry]]
+fixture = "duplicate-bag-typical.dets"
+table_type = "duplicate_bag"
+keypos = 1
+no_objects = 7
+no_keys = 3
+objects_hex = ["83680277046b657931770776616c75655f61", "83680277046b657931770776616c75655f61", "83680277046b657931770776616c75655f62", "83680277046b65793277086f6e6c795f6f6e65", "83680277046b657933770464757065", "83680277046b657933770464757065", "83680277046b657933770464757065"]

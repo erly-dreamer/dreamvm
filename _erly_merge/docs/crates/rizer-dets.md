@@ -1,0 +1,607 @@
+# rizer-dets
+
+Status: ready
+Release: v0.1
+Layer: 2 (see xtask layer map; depends on `rizer-etf`, which
+transitively brings `rizer-symbols`)
+
+## What this crate is
+
+A read-only parser and typed reader for OTP's DETS (Disk-based
+Erlang Term Storage) v9 file format. Input is raw bytes; output
+is a typed `DetsFile` value carrying the file header plus a
+lazy iterator over decoded `(key, object)` pairs. Mnesia
+`disc_copies` `.DCD` files are DETS v9 under another extension
+and parse identically; mnesia `.DCL` transaction-log files are
+disk_log format and belong to `rizer-disk-log`.
+
+This is the second crate of phase 9's storage slice, pairing
+with the deferred `rizer-disk-log`. Forcing function: anyone
+inspecting an OTP node's persistent state -- crashdump
+analysers, cluster explorers, mnesia migration validators,
+forensic tools -- reaches for "open this file, give me the
+tuples" as the first hour of work. The OTP-side path is
+`dets:open_file/2` followed by `dets:traverse/2`; programmatic
+Rust consumers want a value-shaped iterator, not a subprocess.
+
+References:
+`~/github/erlang/otp/lib/stdlib/src/dets_v9.erl` (the v9 layout
+ASCII art at lines 50-110 is the canonical layout reference;
+`read_file_header/2` at lines 470-519 is the canonical header
+parse; `check_file_header/2` at lines 522-574 is the canonical
+validity predicate);
+`~/github/erlang/otp/lib/stdlib/src/dets.hrl` (constants:
+`?MAGIC = 16#0abcdef`, `?ACTIVE = 16#12345678`,
+`?FREE = 16#3abcdef`, type codes 1=set, 2=bag, 3=duplicate_bag);
+`~/github/erlang/otp/lib/stdlib/src/dets.erl` (public API
+surface: `open_file`, `lookup`, `traverse`, `info`, `to_ets`).
+
+Oracle posture follows ADR 0008 (differential testing not
+optional for format crates). The probe drives `dets:open_file`
++ `dets:traverse` against committed DETS binaries built from
+the `mise.toml`-pinned OTP toolchain; the digest is a
+sorted-by-key TOML of decoded tuples per fixture.
+
+## Scope
+
+A single crate exposing one parser entry point and one typed
+value with a small set of accessors. The parser is sans-io:
+byte slice in, typed value out. Random-access patterns over
+multi-gigabyte DETS files are served by the consumer mmap'ing
+the file and passing a slice; the crate itself performs no I/O.
+
+### Public API
+
+```text
+/// Parse a DETS v9 file's header and prepare it for object
+/// enumeration. Returns a typed [`DetsFile`] borrowing the
+/// supplied bytes for the duration of iteration. Total over
+/// the input shape; never panics. Errors are recoverable
+/// (typed [`DetsError`]).
+pub fn parse(bytes: &[u8]) -> Result<DetsFile<'_>, DetsError>;
+
+/// A parsed DETS v9 file. Header is eagerly parsed; objects
+/// are iterated lazily on demand.
+#[derive(Debug, Clone)]
+pub struct DetsFile<'a> {
+    bytes: &'a [u8],
+    header: DetsHeader,
+}
+
+impl<'a> DetsFile<'a> {
+    /// Parsed file header fields. See [`DetsHeader`].
+    pub fn header(&self) -> &DetsHeader;
+
+    /// The underlying byte slice, returned at the original
+    /// borrow lifetime. Consumers that want to render raw
+    /// regions alongside parsed values (forensic tools,
+    /// hex-dumpers, region annotators) reach for this.
+    pub fn bytes(&self) -> &'a [u8];
+
+    /// Iterate every active object as a decoded
+    /// [`rizer_etf::Term`] in slot order. Free collections
+    /// are skipped silently. Iterator yields `Err` per object
+    /// for malformed payloads (the iterator does not stop on
+    /// the first error; consumers decide whether to halt).
+    pub fn objects(&self)
+        -> impl Iterator<Item = Result<DetsObject, DetsError>> + '_;
+}
+
+/// One DETS object plus its key. The key is the tuple element
+/// at `header.keypos` (1-indexed); for a `set` type with a
+/// single field, key and object may coincide.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetsObject {
+    pub key: rizer_etf::Term,
+    pub object: rizer_etf::Term,
+}
+
+/// Parsed DETS v9 file-header fields. All fields surfaced; no
+/// computed accessors at v0.1.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetsHeader {
+    /// On-disk position of the free-lists section.
+    pub freelist_pos: u32,
+    /// Magic cookie. `MAGIC` (`0x0abcdef`) for a valid file;
+    /// any other value is rejected as `NotADetsFile`.
+    pub cookie: u32,
+    /// Closed-properly flag. See [`ClosedStatus`].
+    pub closed_properly: ClosedStatus,
+    /// Table type. `Set`, `Bag`, or `DuplicateBag`.
+    pub table_type: TableType,
+    /// File-format version. Always `9`; any other value is
+    /// rejected as `BadVersion`.
+    pub version: u32,
+    /// Current hash-table size (slot count).
+    pub m: u32,
+    /// Linear-hashing growth boundary.
+    pub next: u32,
+    /// 1-based position of the key within stored tuples.
+    pub keypos: u32,
+    /// Total number of objects on file.
+    pub no_objects: u32,
+    /// Distinct keys on file.
+    pub no_keys: u32,
+    /// Configured slot floor.
+    pub min_no_slots: u32,
+    /// Configured slot ceiling.
+    pub max_no_slots: u32,
+    /// Hash function. See [`HashMethod`].
+    pub hash_method: HashMethod,
+    /// Linear-hashing split counter.
+    pub n: u32,
+    /// 28-entry buddy-system size counters; zero in v9(a),
+    /// populated in v9(b) and later.
+    pub buddy_counters: [u32; 28],
+    /// MD5 digest of the digested header span; zero in v9(a),
+    /// populated in v9(c) and later.
+    pub md5: [u8; 16],
+    /// Buddy-system base offset; `0` means use the default
+    /// `BASE = HEADEND + 4 * SEGARRSZ = 1336`.
+    pub fl_base: u32,
+}
+
+/// Closed-properly flag from the header. The file is rejected
+/// at parse time when `NotProperlyClosed`; consumers that want
+/// to inspect a possibly-corrupt file call
+/// [`parse_permissive`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClosedStatus {
+    /// `?CLOSED_PROPERLY = 1`. File closed cleanly.
+    ClosedProperly,
+    /// `?NOT_PROPERLY_CLOSED = 0`. File open or process
+    /// crashed; OTP would auto-repair on open.
+    NotProperlyClosed,
+}
+
+/// DETS table type. The on-disk codes are 1, 2, 3
+/// respectively per `dets.hrl`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TableType {
+    Set,
+    Bag,
+    DuplicateBag,
+}
+
+/// Hash function recorded in the file header. v0.1 surfaces
+/// the value but does not implement the function; lookup by
+/// key requires reproducing the hash and is deferred.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HashMethod {
+    /// `0`. R8 / R9 portable-hash. Deprecated; rare in modern
+    /// files but still produced when a table is upgraded from
+    /// older OTP.
+    Phash,
+    /// `1`. R10+ portable-hash-2. The default for files
+    /// created by OTP 17 onward.
+    Phash2,
+}
+
+/// Permissive variant of [`parse`] that accepts headers with
+/// `closed_properly = NotProperlyClosed` and trailer-mismatch
+/// conditions. Returns the same [`DetsFile`] shape; consumer
+/// inspects `header().closed_properly` to discover the
+/// condition. Iteration may surface partial collections at
+/// the tail.
+pub fn parse_permissive(bytes: &[u8])
+    -> Result<DetsFile<'_>, DetsError>;
+
+/// DETS parse / decode error.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum DetsError {
+    /// Input is shorter than the v9 header (312 bytes plus the
+    /// 4-byte trailer the strict parser also requires).
+    #[error("input is too short for a v9 header ({len} bytes; need at least {needed})")]
+    HeaderTruncated { len: usize, needed: usize },
+    /// Magic cookie did not match `?MAGIC`. Either the bytes
+    /// are not a DETS file or the file is some other format
+    /// (mnesia `.DCL` log, disk_log, ...).
+    #[error("not a DETS file (cookie 0x{cookie:08x} \
+             != 0x0abcdef)")]
+    NotADetsFile { cookie: u32 },
+    /// File-format version was not 9. v8 was a different
+    /// on-disk shape and is not supported.
+    #[error("unsupported DETS version {version} (only \
+             version 9 is supported)")]
+    BadVersion { version: u32 },
+    /// Table-type byte was not 1, 2, or 3.
+    #[error("invalid DETS table-type code {code}")]
+    InvalidTableType { code: u32 },
+    /// Hash-method byte was not 0 or 1.
+    #[error("invalid DETS hash-method code {code}")]
+    InvalidHashMethod { code: u32 },
+    /// `closed_properly` flag was neither 0 nor 1. OTP rejects
+    /// this as `not_a_dets_file` (header corruption); we follow.
+    #[error("invalid DETS closed_properly code {code} (must be 0 or 1)")]
+    InvalidClosedFlag { code: u32 },
+    /// `closed_properly` flag was zero. Strict parser rejects;
+    /// permissive parser surfaces.
+    #[error("DETS file was not closed properly (consumer \
+             may retry with parse_permissive)")]
+    NotClosed,
+    /// Header trailer self-consistency check failed: the
+    /// 4-byte trailer at end-of-file did not match
+    /// `eof - fl_base`. Strict parser rejects; permissive
+    /// parser silently accepts (no separate warning is
+    /// surfaced at v0.1 -- see the deferred
+    /// surface-permissive-warnings entry).
+    #[error("DETS trailer mismatch (trailer={trailer}, \
+             eof={eof}, fl_base={fl_base})")]
+    TrailerMismatch { trailer: u32, eof: u64, fl_base: u32 },
+    /// A segment-array part pointer or slot pointer pointed
+    /// outside the byte slice.
+    #[error("DETS pointer 0x{offset:08x} exceeds input \
+             length {len}")]
+    PointerOutOfRange { offset: u32, len: usize },
+    /// An object collection's declared size exceeded its
+    /// container.
+    #[error("DETS collection size {declared} at \
+             0x{offset:08x} exceeds container")]
+    CollectionOverflow { declared: u32, offset: u32 },
+    /// An object's declared size exceeded its collection.
+    #[error("DETS object size {declared} at 0x{offset:08x} \
+             exceeds collection")]
+    ObjectOverflow { declared: u32, offset: u32 },
+    /// ETF decode of a stored object failed.
+    #[error("ETF decode at 0x{offset:08x}: {source}")]
+    Etf { offset: u32, #[source] source: rizer_etf::DecodeError },
+    /// A stored object was an atom or other non-tuple shape;
+    /// DETS object semantics require tuples (the key is a
+    /// tuple element at `keypos`).
+    #[error("DETS object at 0x{offset:08x} is not a tuple \
+             (got: {kind})")]
+    ObjectNotTuple { offset: u32, kind: &'static str },
+    /// `keypos` was outside the tuple's arity.
+    #[error("DETS keypos {keypos} out of range for arity \
+             {arity} at 0x{offset:08x}")]
+    KeyposOutOfRange { keypos: u32, arity: usize, offset: u32 },
+}
+```
+
+### Format details (precise)
+
+**File header.** 312 bytes total, all big-endian unsigned
+integers (Erlang's `<<X:32>>` produces big-endian). The layout
+mirrors `dets_v9.erl` lines 50-93 verbatim:
+
+```
+offset  size  field
+------  ----  -----
+0       4     freelist_pos
+4       4     cookie         (?MAGIC = 0x0abcdef)
+8       4     closed_properly  (0 or 1)
+12      4     type           (1=set, 2=bag, 3=duplicate_bag)
+16      4     version        (9)
+20      4     m
+24      4     next
+28      4     keypos
+32      4     no_objects
+36      4     no_keys
+40      4     min_no_slots
+44      4     max_no_slots
+48      4     hash_method    (0=phash, 1=phash2)
+52      4     n
+56      112   buddy_counters (28 x u32; zero in 9(a))
+168     16    md5            (zero in 9(a) and 9(b))
+184     4     fl_base        (0 means use BASE = 1336;
+                              non-zero in 9(d))
+188     124   reserved
+312     ----- end of header ------
+```
+
+Endianness: `<<FreeList:32, ..., FlBase:32>>` in `dets_v9.erl`
+line 472-476 is the Erlang big-endian default. This crate
+parses big-endian throughout.
+
+**Trailer.** The last 4 bytes of the file are a `u32` file-size
+trailer. `check_file_header/2` rejects when
+`trailer != eof - fl_base` (`dets_v9.erl` line 535-536); we
+follow.
+
+**Segment-array layout.** After the 312-byte header:
+
+```
+HEADEND        4 * 256 = 1024 bytes  SegmentArray Pointers
+HEADEND+1024   ...                    Variable region:
+                                      SegmentArray Parts (4 x 512
+                                      bytes each), Segments (8 x
+                                      256 bytes each), and object
+                                      collections, interleaved.
+```
+
+A slot index `s` (`0 <= s < m`) maps to a disk offset by:
+
+1. `seg_no = s >> 8` (each segment holds 256 slots).
+2. `part_no = seg_no >> 9` (each part holds 512 segment
+   pointers).
+3. `part_ptr_offset = HEADEND + 4 * part_no`. Read u32 there;
+   that's the file offset of the SegmentArray Part.
+4. `seg_ptr_offset = part_base + 4 * (seg_no mod 512)`. Read
+   u32 there; that's the file offset of the Segment.
+5. `slot_offset = seg_base + 8 * (s mod 256)`. Read 8 bytes
+   there: a 4-byte size and a 4-byte pointer to the object
+   collection (zero pointer = empty slot).
+
+For pure traversal (the v0.1 capability), we walk slots `0..m`
+in order, skip zero pointers, and parse each pointed-to
+collection.
+
+**Object collection.** At the pointed-to offset:
+
+```
++0   4   total_size  (header + body; body = total_size - 8)
++4   4   status      (?ACTIVE = 0x12345678; ?FREE = 0x3abcdef)
++8   ...  body       (variable; layout depends on table_type)
+```
+
+`FREE` collections are skipped during traversal. `ACTIVE`
+collections are decoded.
+
+**Object collection body.** Per `dets_v9.erl` lines 119-156:
+
+- For `set` tables, the body is a sequence of one
+  `[u32 size | object_bytes]` per key, where each `object_bytes`
+  is a 131-prefixed ETF term (a tuple with the key at
+  `keypos`). `size` includes the 4-byte size prefix
+  (`size = 4 + len(object_bytes)`).
+- For `bag` and `duplicate_bag` tables, the body is a
+  sequence per key: each key has a `[u32 group_size]` header
+  followed by `group_size - 4` bytes of
+  `[u32 obj_size | object_bytes]` entries. A key may map to
+  multiple objects; v0.1 surfaces each object as a separate
+  `DetsObject` with the same key.
+
+**Object encoding.** Stored objects are `term_to_binary/1`
+output with the 131 prefix preserved (`dets_v9.erl` lines 656,
+1252, 2344). Decoded via `rizer_etf::decode_with_prefix`.
+
+## Out of scope
+
+### Out of domain
+
+- **Writing.** v0.1 is read-only. Writing DETS files requires
+  buddy-system allocation and incremental flushes that have
+  no consumer in this toolbox; rebuilding via OTP and re-
+  reading is the right shape for analysis tools.
+- **Repair.** OTP rewrites `NOT_PROPERLY_CLOSED` files in
+  place. Sans-io discipline forbids in-place rewrites.
+  Consumers wanting repair drive `dets:open_file/2` against
+  a real OTP node (which performs the repair) and re-read
+  the cleaned file with this crate.
+- **DETS v8 file-format version.** No code path in OTP 24+
+  produces v8; v9 has been the on-disk shape since R8.
+  Reading legacy v8 files belongs to a forensic-archeology
+  follow-on, not v0.1.
+- **The bchunk format.** `dets:bchunk/2` is a streaming
+  inter-node format used for table copies between live
+  nodes; not an on-disk format.
+- **Hash-function reproduction.** `phash` and `phash2` are
+  Erlang-emulator-internal functions; reproducing them
+  faithfully is non-trivial. v0.1 enumerates all objects;
+  consumers needing key lookup either filter the iterator or
+  reach for `dets:lookup/2` against a live OTP node.
+  Deferred entry below carries the engineering reason.
+- **Mnesia `.DCL` files.** Disk-log on-disk format. Belongs
+  to `rizer-disk-log`.
+- **Mnesia `.DAT` schema files.** Mnesia-specific structural
+  layer above DETS; belongs to a hypothetical `rizer-mnesia`
+  crate.
+- **Mnesia `.LOG` / `.BUP` files.** Disk-log and backup
+  formats; not DETS.
+- **DoS hardening.** Per stewardship trust model, this crate
+  trusts user-supplied bytes from the user's own toolchain.
+  Pointer bounds-checking and declared-size guards keep us
+  panic-free on any input; we do not harden against
+  attacker-tuned inputs.
+- **Salsa and async.** ADRs 0002 / 0003. A `rizer-dets-salsa`
+  adapter ships when its scope doc earns its place.
+- **Logging.** Foundation crates return data; they do not
+  log.
+
+### Deferred (with engineering reason)
+
+- **Surface permissive-mode warnings.** When
+  `parse_permissive` accepts a `NotProperlyClosed` flag or a
+  trailer mismatch, v0.1 silently allows iteration without
+  flagging the condition through the iterator surface.
+  Consumers that want to know whether the parse was strict
+  vs permissive inspect `header().closed_properly` and
+  recompute the trailer themselves. *Engineering reason:*
+  emitting warnings via the iterator requires either (a)
+  injecting an extra `Result::Err` item at iteration start,
+  which mixes cardinality of "objects" with "diagnostics", or
+  (b) a parallel `warnings()` accessor on `DetsFile`.
+  Choosing between them needs a real consumer's read pattern;
+  v0.1 keeps the surface tight.
+- **Lookup by key.** A `lookup(&self, key: &Term)
+  -> Result<Vec<Term>, DetsError>` API is in domain. v0.1
+  defers it. *Engineering reason:* faithful lookup requires
+  reproducing both `phash` (R8/R9) and `phash2` (R10+) byte-
+  for-byte, plus the linear-hashing slot-derivation logic
+  with the `n` / `m` split semantics. The work is bounded
+  but non-trivial (Erlang's phash2 is a fast non-cryptographic
+  hash with specific mixing constants;
+  `dets_v9.erl::slot_position` is the canonical slot
+  derivation). v0.1 ships full traversal which covers every
+  consumer use case at correctness cost; lookup is a
+  performance optimisation that earns its place when a
+  consumer surfaces a workload where iteration is too slow.
+- **MD5 header verification.** v9(c) and later record an MD5
+  digest over a specific header span. v0.1 surfaces the
+  recorded digest in `DetsHeader.md5` but does not verify it.
+  *Engineering reason:* adding an MD5 dependency to a
+  foundation crate is a real cost. The recorded digest is
+  available for consumers that want to verify it themselves;
+  a future `verify_md5(&self) -> Result<(), DetsError>`
+  method against `md-5` or `ring` lands when a forensic
+  consumer asks for it.
+- **Free-list parsing.** The buddy-system free-lists section
+  (between the segment region and the trailer) carries the
+  allocator state. v0.1 ignores it -- traversal does not
+  need it. *Engineering reason:* free-list interpretation is
+  a write-side concern; readers care only about active
+  collections, which the slot table reaches directly.
+- **Streaming `parse(&mut Read)`.** A streaming-read variant
+  that does not require the file to fit in memory has clear
+  shape but no v0.1 consumer. *Engineering reason:* the
+  layout requires random access (header at front, slots in
+  the middle, trailer at end); streaming is implementable
+  via a buffered reader with seeking but adds an I/O API to
+  a sans-io crate. Consumers with > RAM files mmap; a
+  read-from-stream variant lands when a consumer cannot mmap
+  (e.g. piped input) and articulates a workload.
+- **Criterion benchmarks.** Per the stewardship deferred-
+  benchmark pattern. *Engineering reason:* DETS reads are
+  a cold path in the consuming tools (cluster explorer
+  inspecting state once, forensic snapshot import once per
+  case). Workload-budget framing in *Performance budget*
+  below establishes the bar; benchmarks land when a
+  consumer's workload says they need to.
+
+## Definition of done for v0.1
+
+- `parse`, `parse_permissive`, `DetsFile`, `DetsObject`,
+  `DetsHeader`, `ClosedStatus`, `TableType`, `HashMethod`,
+  `DetsError` implemented as documented.
+- Header parse rejects truncation, bad cookie, bad version,
+  invalid type / hash-method codes, mismatched trailer, and
+  (in strict mode) `NotProperlyClosed`.
+- Slot-table walk + collection decode for `set`, `bag`, and
+  `duplicate_bag`.
+- Real-fixture corpus: at minimum three committed binary
+  files under `crates/rizer-dets/tests/fixtures/`:
+  - **set-typical.dets**: a `set` table with ~30 entries
+    using a mix of tuple sizes and value shapes.
+  - **bag-typical.dets**: a `bag` table with multiple objects
+    per key.
+  - **duplicate-bag-typical.dets**: a `duplicate_bag` table
+    with both unique and duplicated entries.
+- Differential oracle (ADR 0008) at
+  `crates/rizer-dets/tests/fixtures/dets_oracle.toml`. Generated
+  by `cargo xtask gen-dets-oracle` driving
+  `crates/xtask/oracles/dets/probe.erl` over the committed
+  fixtures. Each entry pins (fixture-name, table-type, keypos,
+  no_objects, no_keys, sorted list of decoded tuples). Test
+  asserts: parse + iterate + sort matches oracle.
+- Per-error-variant unit tests for each `DetsError` variant
+  (header truncation, bad cookie, bad version, etc.) using
+  hand-corrupted bytes.
+- Property test (proptest): never panics on arbitrary bytes
+  (`parse` returns `Err` or a `DetsFile` whose iterator returns
+  bounded results without panicking).
+- Layer 2 entry in `crates/xtask/src/main.rs::layer_map`.
+- All five gates green (build, test, clippy, fmt,
+  check-layers).
+- Scope-doc Status set to `ready` (Release: v0.1) and the
+  per-crate at-a-glance row in `02-roadmap.md` updated.
+
+## Trust model
+
+Inputs are user-supplied bytes from the user's own toolchain
+(DETS files an OTP node wrote, mnesia disc-copies dumps).
+Same-access caveat applies. Parser is total; a malformed input
+returns `Err`, never panics. The 312-byte header is bounds-
+checked; every dereferenced segment / part / slot pointer is
+bounds-checked against the slice length; declared collection
+and object sizes are bounds-checked against their containers.
+A maliciously crafted segment graph cannot induce unbounded
+recursion (the slot walk is `0..m` linear; collection decode
+is bounded by declared sizes; ETF decode inherits
+`rizer-etf`'s depth cap).
+
+## Performance budget
+
+- Workload: the consuming pattern is "read once, iterate"
+  for a forensic snapshot or cluster-inspector pass. Typical
+  DETS sizes range from a few KB (a config-flag table) to
+  hundreds of MB (a mnesia disc-copy of an event log).
+- Budget:
+  - Header parse: O(1), well under 1 microsecond.
+  - Iteration: linear in `no_objects`. Per-object cost is
+    dominated by ETF decode, which `rizer-etf` measures.
+    Slot-table walk overhead is O(m) reads of 8 bytes each
+    plus a small constant.
+  - Memory: O(1) per object during iteration; the `DetsFile`
+    value itself borrows the input slice (no copies).
+- "Don't be embarrassing" target: traversal of a 100MB DETS
+  file with 1M small objects completes in well under 30
+  seconds on a modern host. Cold path; benchmarks deferred.
+
+## Test strategy
+
+- **Unit tests.** Per-error-variant tests for each
+  `DetsError` variant using hand-corrupted minimal headers.
+- **Real fixtures.** Three committed binary files (see DoD)
+  generated by `oracles/dets/probe.erl` against the OTP
+  toolchain pinned in `mise.toml`.
+- **Differential oracle.** Per ADR 0008. Probe drives
+  `dets:open_file/2` + `dets:traverse/2` and emits a TOML
+  digest pinning (table_type, keypos, no_objects, no_keys,
+  sorted decoded tuples). Test asserts: our parse + iterate
+  + sort matches oracle, byte-for-byte after Erlang-source
+  rendering.
+- **Property tests.** `proptest`: arbitrary bytes never
+  panic (`parse` returns either `Ok` or `Err`; if `Ok`, the
+  iterator yields a bounded sequence of `Result<DetsObject,
+  DetsError>` without panicking).
+
+## Runtime stance
+
+Sans-io per ADR 0002. Pure data + parser. No salsa
+(ADR 0003). Std-only at the public surface plus
+`rizer-symbols`, `rizer-etf`, `thiserror`. `#![forbid(unsafe_code)]`.
+
+## Open questions
+
+1. **Strict vs permissive default.** v0.1 makes `parse`
+   strict (rejects `NotProperlyClosed`) and offers
+   `parse_permissive` as the opt-in. The alternative is
+   `parse` always returns `Ok` with the status surfaced and
+   consumers branch. The strict default mirrors OTP's
+   `dets:open_file/2`, which refuses to open a not-properly-
+   closed file without `repair => force`. If a real consumer
+   surfaces a workload where most files in their corpus are
+   in-progress writes (e.g. crash-snapshot inspection), we
+   loosen to surface-by-default.
+2. **`DetsObject` shape vs raw `Term` iterator.** v0.1
+   surfaces a `(key, object)` pair extracted via `keypos`.
+   A simpler alternative is to return the raw `Term` and let
+   the consumer extract. The pair shape is ergonomic for the
+   common "filter by key" pattern; the raw shape is one
+   less abstraction. This is reversible -- promoting
+   `DetsObject` to public-only or demoting to a `terms()`
+   method as well -- and lands when a second consumer
+   surfaces.
+3. **Linear hashing's `n`/`m`/`next` exposure.** v0.1
+   surfaces all three on `DetsHeader` since they're free
+   information consumers may want for correctness checks
+   (e.g. "does this file's slot count match the configured
+   minimum?"). If a future API takes a higher-level
+   `slot_count() -> u32` accessor, we keep the raw fields
+   for compatibility.
+
+## Notes on design choices
+
+Four load-bearing decisions:
+
+- **Big-endian on-disk parse.** OTP's `<<X:32>>` is big-endian
+  by default; DETS files written on any host are big-endian on
+  disk regardless of BEAM's native-endian in-memory term
+  representation. We parse big-endian throughout. Pinning this
+  decision here so a future "should we follow host endianness"
+  proposal has the prior reasoning at hand.
+- **Read-only, traversal-only.** The toolbox-test for DETS
+  reads is "give me the tuples". Lookup, repair, write, and
+  bchunk are write-shape concerns or live-node concerns
+  that don't fit a sans-io reader. v0.1 ships the read
+  shape complete and surfaces deferred entries with concrete
+  engineering reasons.
+- **Pair `(key, object)` instead of raw tuples.** DETS's
+  on-disk model already separates the key-prefixed
+  collection from the per-object body; surfacing the pair
+  matches the on-disk shape. Consumers that want the raw
+  tuple call `obj.object` directly.
+- **Strict default + permissive opt-in.** Mirrors OTP's
+  default. `parse_permissive` is named the same way OTP
+  names its `repair => force` opt-in: explicit, asks the
+  consumer to acknowledge the risk.
