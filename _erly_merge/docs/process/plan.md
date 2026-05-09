@@ -21,11 +21,34 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Phase 5, item 3: `rizer-explorer` scope doc.**
+**Phase 5, item 4: `rizer-explorer` skeleton + body.**
+
+Scope doc landed at `docs/crates/rizer-explorer.md`. Layer 9 binary
+crate; clap-derived subcommand tree (5 groups: `nodes`, `process`,
+`app`, `ets`, `system`; 14 verbs total) wrapping `rizer-cluster::
+Session` over the `blocking` feature. `cli::run(argv, stdout,
+stderr) -> ExitCode` library entry point so integration tests
+drive the CLI in-process.
+
+Definition of done:
+- `crates/rizer-explorer/` crate (binary + thin lib); workspace
+  + xtask layer_map updated.
+- Every subcommand listed in the scope doc's Subcommand surface
+  section implemented and exercised by a unit test.
+- Real-OTP integration test at
+  `crates/rizer-explorer/tests/realotp.rs` (`#[ignore]`-gated)
+  walks every subcommand via `cli::run` against a live OTP
+  node, asserting on captured stdout / stderr / exit code.
+- All five gates green.
+- Scope-doc Status moves to `ready (v0.1)` and per-crate row
+  in `02-roadmap.md` flips to `ready (v0.1)`.
+- Friction encountered while wiring the CLI lands as a
+  scope-doc amendment / Open question on `rizer-cluster.md`,
+  not as a local hack here.
 
 ## Up next
 
-- Phase 5, item 4: `rizer-explorer` skeleton + body.
+(Phase 5 closes when item 4 lands.)
 
 ## Eventually
 
