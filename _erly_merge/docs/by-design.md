@@ -350,6 +350,54 @@ The `gen-gleam-cache-fixtures` xtask regenerates the fixture corpus
 when the pinned Gleam version bumps. This is the analog of
 `gen-<crate>-oracle` for this crate.
 
+## `rizer-dets` rejects unclosed files; `rizer-disk-log` accepts them
+
+Both crates are sans-io readers for OTP storage formats and both
+detect a "this log was not cleanly closed" condition. Why does
+`rizer-dets` split into `parse` (strict, rejects
+`NotProperlyClosed`) plus `parse_permissive`, while
+`rizer-disk-log` exposes only `parse_segment` and surfaces
+`SegmentStatus::Opened` as a header field for the consumer to
+branch on?
+
+**Answer.** OTP itself sets the bar differently for the two
+formats:
+
+- `dets:open_file/2` refuses to open a `NOT_PROPERLY_CLOSED`
+  table without an explicit `repair => force`
+  (`dets_v9.erl::check_file_header/2` returns `{error, not_closed}`
+  on the unclosed flag). Mirroring this requires a strict default
+  and an opt-in permissive mode.
+- `disk_log:open/1` in `read_only` mode accepts an `?OPENED`-flagged
+  segment without ceremony (`disk_log_1.erl:384-387`); the read
+  path is the same regardless of the close status. A single
+  `parse_segment` that surfaces the flag matches OTP's posture.
+
+The asymmetry is faithful to canonical OTP rather than an
+accident. A future consumer that wants strict-on-disk-log lands a
+`parse_segment_strict` follow-on; a future consumer that wants
+permissive-on-dets-by-default reaches for `parse_permissive`.
+
+## Format crates expose `bytes()` accessors at the original borrow lifetime
+
+Why do `rizer-dets::DetsFile` and `rizer-disk-log::DiskLogSegment`
+both expose `pub fn bytes(&self) -> &'a [u8]`?
+
+**Answer.** Sans-io format crates take a byte slice at parse and
+borrow from it for the duration of iteration. Forensic and
+hex-dump tools want the same slice back so they can render raw
+regions alongside parsed values: highlighting the bytes a
+particular entry came from, displaying the hex of a corrupt
+chunk, correlating disk offsets with consumer-facing structures.
+Returning the slice at the *original* borrow lifetime (`&'a [u8]`,
+not `&self`-derived) preserves the consumer's ability to hold
+the byte view independently of the parsed value.
+
+This is the canonical shape across format crates that take a
+slice at parse: `rizer-dets`, `rizer-disk-log`. Future format
+crates with the same shape (single-shot parse over a complete
+slice) inherit the convention.
+
 ## Why does `rizer-source` emit `"$gap"` entries in `kind_strings`?
 
 A consumer walking `kind_strings` from a `ParsedSource` encounters

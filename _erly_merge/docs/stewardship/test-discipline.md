@@ -25,6 +25,21 @@ sources, against the BEAM-side toolchain pinned in
 `mise.toml`. BEAM bytes shift across toolchain versions and we
 want committed fixtures stable between runs of `cargo test`.
 
+For format crates whose oracle digests are computed *over* the
+fixture binaries (rather than alongside them), the canonical
+shape is **two xtask commands**: `gen-<crate>-fixtures` writes
+the binary blobs into `tests/fixtures/`, then
+`gen-<crate>-oracle` drives the probe over those blobs and
+writes the oracle TOML. Both outputs are committed.
+`rizer-trace-events`, `rizer-dets`, and `rizer-disk-log` follow
+this shape. The split lets you regenerate fixtures alone
+(when the toolchain bumps) without re-running the probe, and
+re-run the oracle (when the probe shape evolves) without
+disturbing the binary corpus. When fixture and oracle are
+genuinely co-derived in one step (no separate probe stage),
+a single `gen-<crate>-oracle` is fine -- but if the probe
+reads back what the fixture writer just wrote, split.
+
 ## Differential testing against OTP
 
 ADR 0008 is the discipline. Format and protocol crates validate

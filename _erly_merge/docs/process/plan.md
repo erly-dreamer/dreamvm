@@ -85,6 +85,18 @@ runs.
   measure at first release because a consumer's latency
   budget forces it) is the contrast point that earns the
   ADR.
+- **MD5-deferral / hash-crate ADR.** `rizer-dets` defers v9(c)
+  header MD5 verification; `rizer-disk-log` defers per-entry
+  MD5 verification on entries >=65528 bytes. Both with the
+  same engineering reason: no rizer foundation crate has
+  adopted a hash-crate dependency yet, so picking one
+  unilaterally would commit the workspace to a default
+  without evidence. ADR earned when a third crate cannot
+  defer (e.g. a forensic-integrity consumer that needs MD5
+  on first ship), at which point we name the consensus
+  hash crate (md-5 / sha2 / ring / blake3) in an ADR and
+  retroactively wire it into the deferred crates. Same
+  shape as the deferred-benchmark question above.
 
 - **rizer-spec-diff per-position consumer-facing data.** The
   internal classification compares per-position to produce

@@ -93,24 +93,21 @@ pub fn parse_index(bytes: &[u8]) -> Result<DiskLogIndex, DiskLogError> {
     })
 }
 
+/// Read a 4-byte big-endian u32. Mirror of `segment.rs::read_u32`:
+/// the caller has already bounds-checked the slice, but we
+/// re-assert via `try_into` so a future refactor that touches one
+/// helper without checking call sites does not open a panic path.
 fn read_u32(bytes: &[u8], offset: usize) -> u32 {
-    u32::from_be_bytes([
-        bytes[offset],
-        bytes[offset + 1],
-        bytes[offset + 2],
-        bytes[offset + 3],
-    ])
+    let slice: [u8; 4] = bytes[offset..offset + 4]
+        .try_into()
+        .expect("caller guarded bytes.len() >= offset + 4");
+    u32::from_be_bytes(slice)
 }
 
+/// Read an 8-byte big-endian u64. Same posture as [`read_u32`].
 fn read_u64(bytes: &[u8], offset: usize) -> u64 {
-    u64::from_be_bytes([
-        bytes[offset],
-        bytes[offset + 1],
-        bytes[offset + 2],
-        bytes[offset + 3],
-        bytes[offset + 4],
-        bytes[offset + 5],
-        bytes[offset + 6],
-        bytes[offset + 7],
-    ])
+    let slice: [u8; 8] = bytes[offset..offset + 8]
+        .try_into()
+        .expect("caller guarded bytes.len() >= offset + 8");
+    u64::from_be_bytes(slice)
 }
