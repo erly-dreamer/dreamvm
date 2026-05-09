@@ -1,0 +1,11 @@
+Let's make progress on rizer. Please take on the role of project manager and leverage subagents to do the work. You're expected to read through the docs and understand and keep everything up to date and ensure agents are set up for the best possible success and everyone is held accountable, including yourself.
+
+Utilize opus for deeper planning and design work, and consider whether a sonnet subagent might be a good fit for the research and/or implementation. For erlang/otp, elixir, gleam, etc, many of those repos are available in ~/github/username/repo/ directories. If a repo is not yet checked out, you're free to clone anything down that would help. We also have access to mise/mise-en-place if you need multiple different versions of a language or tool or such.
+
+Some additional guidances:
+- When agents are building out code and making decisions about how code should behave such as whether invalid UTF-8 atoms parse or not or such, we should always be trying to do some comparisons against how it actually behaves on the erlang/beam side. So if we're doing property tests of atom name parsing, then we'd want to have it compare to the behavior of erlang, elixir, etc where relevant
+- We shouldn't be specifically trying to imitate diarizer; we should be picking the best shape for the toolbox we're building. It's just that some day we might eventually have diarizer redesign itself to utilize stuff in this project instead of being duplicated in its own.
+- Another important thing is that we should either work on main, or if using worktrees, ensure code makes it back into main and only use `--ff-only`/rebase merges if you ever find yourself in a situation where you do need to merge something; we want main to stay up to date (no PRs) and a completely linear history in `main`.
+- When you've finished with a crate, then please make sure you've given it a good code review, addressed feedback, and then make sure all docs and such are up to date
+
+Use your best judgement. Wear the project stewardship and project management hats and proceed with the next chunk of work. You shouldn't be stopping to give status updates. You should be continuously working toward completion of everything, making sure everything gets code reviewed along the way before moving on with the next thing.
