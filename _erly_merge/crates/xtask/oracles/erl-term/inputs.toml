@@ -54,6 +54,32 @@ source = "'\\x41'"
 description = "atom: quoted with octal escape"
 source = "'\\101'"
 
+# Reserved keywords: must be parsed as atoms when single-quoted, and
+# must round-trip through our printer back into the quoted form.
+# Locks the bug-fix from the atom-quoting consolidation (commit 43d653c)
+# at the differential-against-OTP level. Pre-consolidation rizer-erl-term
+# would have emitted these bare and produced un-reparseable output.
+
+[[input]]
+description = "atom: reserved keyword 'case'"
+source = "'case'"
+
+[[input]]
+description = "atom: reserved keyword 'xor'"
+source = "'xor'"
+
+[[input]]
+description = "atom: reserved keyword 'end'"
+source = "'end'"
+
+[[input]]
+description = "atom: reserved keyword 'fun'"
+source = "'fun'"
+
+[[input]]
+description = "atom: reserved keyword 'maybe'"
+source = "'maybe'"
+
 # ---------------------------------------------------------------------------
 # Integers
 # ---------------------------------------------------------------------------

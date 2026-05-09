@@ -74,6 +74,31 @@ source = ''''\101''''
 encoded_hex = "83770141"
 
 [[entry]]
+description = "atom: reserved keyword 'case'"
+source = "'case'"
+encoded_hex = "83770463617365"
+
+[[entry]]
+description = "atom: reserved keyword 'xor'"
+source = "'xor'"
+encoded_hex = "837703786F72"
+
+[[entry]]
+description = "atom: reserved keyword 'end'"
+source = "'end'"
+encoded_hex = "837703656E64"
+
+[[entry]]
+description = "atom: reserved keyword 'fun'"
+source = "'fun'"
+encoded_hex = "83770366756E"
+
+[[entry]]
+description = "atom: reserved keyword 'maybe'"
+source = "'maybe'"
+encoded_hex = "8377056D61796265"
+
+[[entry]]
 description = "integer: 0"
 source = "0"
 encoded_hex = "836100"
