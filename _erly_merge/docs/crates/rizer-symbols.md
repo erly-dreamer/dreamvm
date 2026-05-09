@@ -87,6 +87,24 @@ Identity types and their construction / conversion helpers:
   Accessors: `name() -> &str`, `host() -> &str`, `as_str() -> &str`.
   `NodeNameError` variants: `BadAtCount`, `EmptyName`, `EmptyHost`,
   `Whitespace`.
+- **`FunctionRef`** -- an `M:F/A` triple naming an
+  Erlang/Elixir/Gleam function. Fields private; construct via
+  `FunctionRef::new(module: ModuleRef, name: Atom, arity: u8)`.
+  Accessors: `module() -> &ModuleRef`, `name() -> &Atom`,
+  `arity() -> u8`. Derives `Debug + Clone + PartialEq + Eq + Hash
+  + PartialOrd + Ord`; `Display` renders the canonical OTP MFA
+  form `module:name/arity`. `arity` is `u8` to match OTP's
+  documented bound (`erlang:fun_info/2`'s `arity` field, 255 max).
+- **`TypeRef`** -- an `M:T/A` triple naming an Erlang `-type`,
+  `-opaque`, or `-nominal` declaration. Fields private; construct
+  via `TypeRef::new(module: ModuleRef, name: Atom, arity: u8)`.
+  Accessors and derives match `FunctionRef`. Distinct type from
+  `FunctionRef` even though the surface is identical: functions
+  and types share neither namespace nor lookup semantics in OTP
+  (no two-table collision risk; the type system prevents
+  cross-namespace lookups). Source-form rendering of type
+  references (`module:name(Arg1, Arg2)`) is the pretty-printer's
+  job in `rizer-spec`; this layer carries the identity form.
 
 Public surface beyond the types: `Atom::as_str`, `Atom::as_bytes`,
 the typed `AtomError`, `NodeNameError`, and `ConstructionError`
@@ -112,10 +130,15 @@ of `rizer-erldist` (see `02-roadmap.md` phase 3).
   and is dereferenced before an `Atom` reaches here. Construction
   helpers in `rizer-symbols` accept only resolved bytes. Different
   layer, different concern.
-- **Source-language identities** (function names, type names,
-  record names, variable names). Those live with the source crate
-  that produces them, keyed on `Atom` where they need cross-crate
-  equality. Not BEAM runtime identity; different domain.
+- **Source-language identities other than `FunctionRef` and
+  `TypeRef`** (record names, variable names, behaviour names).
+  Those live with the source crate that produces them, keyed on
+  `Atom` where they need cross-crate equality. Function and type
+  references earn their place here because two known consumers
+  (`rizer-spec`, `rizer-spec-diff`) are in flight, satisfying ADR
+  0004's identity-once trigger. Other source-language names
+  remain out of domain unless and until the same identity-once
+  trigger fires for them.
 - **File ids and source-position types.** These are analysis and
   source-crate concerns, not runtime identity types. A tool builder
   reaching for `rizer-symbols` to carry BEAM identity types would not
@@ -142,9 +165,9 @@ implemented or classified as out-of-domain above.
 
 ## Definition of done for v0.1
 
-- All seven types (`Atom`, `ModuleRef`, `Pid`, `Port`, `Ref`,
-  `NodeName`, plus the `AtomError` / `NodeNameError`) implemented
-  with the surface described above.
+- All nine types (`Atom`, `ModuleRef`, `Pid`, `Port`, `Ref`,
+  `NodeName`, `FunctionRef`, `TypeRef`, plus the `AtomError` /
+  `NodeNameError`) implemented with the surface described above.
 - All four module conversion helpers implemented and verified
   against the committed Elixir oracle: `elixir_module_to_erlang_atom`,
   `erlang_atom_to_elixir_module`, `gleam_module_to_erlang_atom`,
@@ -185,6 +208,12 @@ implemented or classified as out-of-domain above.
 - Public API has no `unsafe`, no panics on user input (`panic!`
   reserved for invariant violations per stewardship), no `unwrap`
   in non-test code.
+- `FunctionRef` and `TypeRef` derive `Ord` (consumers like
+  `rizer-spec` use them as `BTreeMap` keys for deterministic
+  iteration); `ModuleRef` and `ModuleParts` derive `PartialOrd +
+  Ord` to support that. Lexicographic ordering: variant order,
+  then component-wise (atom or parts vector). Unit tests verify
+  ordering stability and `BTreeMap` / `BTreeSet` membership.
 - `ModuleRef` variant construction bypasses are closed: `Elixir` and `Gleam`
   variants wrap their parts in `ModuleParts`, a public struct with a private
   constructor, so direct variant construction from outside the crate is

@@ -13,14 +13,17 @@
 
 mod atom;
 mod error;
+mod function_ref;
 mod module_ref;
 mod node_name;
 mod pid;
 mod port;
 mod reference;
+mod type_ref;
 
 pub use atom::{Atom, AtomError};
 pub use error::ConstructionError;
+pub use function_ref::FunctionRef;
 pub use module_ref::{
     ModuleParts, ModuleRef, elixir_module_to_erlang_atom, erlang_atom_to_elixir_module,
     erlang_atom_to_gleam_module, gleam_module_to_erlang_atom,
@@ -29,3 +32,4 @@ pub use node_name::{NodeName, NodeNameError};
 pub use pid::Pid;
 pub use port::Port;
 pub use reference::{REF_MAX_IDS, Ref};
+pub use type_ref::TypeRef;

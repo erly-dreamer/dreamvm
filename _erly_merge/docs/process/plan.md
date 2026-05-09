@@ -21,28 +21,22 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Phase 6, item 1: `rizer-spec` scope doc.**
+**Phase 6, item 2: `rizer-spec` skeleton + body.**
 
-Phase 5 closed with `rizer-cluster` and `rizer-explorer` both at
-`ready (v0.1)`. Phase-boundary checkpoint walked (loop.md step 6,
-five questions); findings routed: feedback memory captured the
-PM-skipped-review lesson; no ADRs earned this phase; roadmap
-unchanged. Validation-app forcing-function contract held twice
-(`rizer-cluster::system_info` plural -> singular,
-`garbage_collection` field type widened for OTP 28+).
+Phase 6 item 1.5 (`rizer-symbols` extension with `FunctionRef`
+and `TypeRef`) landed; the identity-types prerequisite from
+`rizer-spec.md` is now satisfied. Skeleton + body implements the
+scope doc surface: `from_forms`, `SpecDb`, `Spec`, `TypeDecl`,
+`Callback`, `OptionalCallback`, `SpecError`, and the source-level
+pretty-printer. Real fixtures regenerated via `cargo xtask
+gen-spec-fixtures` against the `mise.toml`-pinned OTP toolchain
+(lists.erl, gen_server.erl, erlang.erl per the scope doc).
+Round-trip oracle uses structural equivalence after re-parse via
+OTP's `erl_parse` -- not byte-for-byte equality with `erl_pp`.
 
-Phase 6 starts with `rizer-spec`: an Erlang `-spec` / `-type` /
-`-opaque` / `-nominal` / `-callback` view over `rizer-erl-ast`
-forms, plus a source-level pretty-printer. Output is a per-module
-spec database keyed on `rizer-symbols` identities. Tier 3 per the
-roadmap (consumes `rizer-erl-ast` and `rizer-symbols`).
-
-Definition of done for this scope-doc-only chunk:
-- `docs/crates/rizer-spec.md` lands with surface, out-of-scope
-  classification (out-of-domain vs deferred), test strategy,
-  performance budget, runtime stance, open questions.
-- Roadmap row flips from `not started` to `scope doc landed`.
-- No code yet; skeleton + body is item 2.
+Definition of done is the rizer-spec scope doc's "Definition of
+done for v0.1" verbatim; `docs/crates/rizer-spec.md` lines
+261-288 are the contract.
 
 ## Up next
 

@@ -31,7 +31,7 @@ use crate::{Atom, AtomError};
 /// The field is private to this module so direct variant construction
 /// (e.g. `ModuleRef::Elixir(ElixirParts(...))`) is not possible from outside;
 /// callers must use `ModuleRef::elixir(...)` or `ModuleRef::gleam(...)`.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ModuleParts(Vec<Arc<str>>);
 
 impl ModuleParts {
@@ -57,7 +57,7 @@ impl ModuleParts {
 /// `Gleam` variants directly. The `ModuleParts` inner type is public for
 /// pattern-matching, but its only constructor is private to this module,
 /// so `ModuleRef::Elixir(ModuleParts(...))` will not compile from outside.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum ModuleRef {
     /// Erlang module: the source name is the BEAM atom verbatim.
     Erlang(Atom),
