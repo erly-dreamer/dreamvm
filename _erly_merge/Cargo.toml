@@ -5,6 +5,7 @@
 resolver = "3"
 members = [
     "crates/xtask",
+    "crates/rizer-appup",
     "crates/rizer-symbols",
     "crates/rizer-etf",
     "crates/rizer-beam-format",

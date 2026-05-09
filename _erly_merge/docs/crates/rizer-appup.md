@@ -1,6 +1,6 @@
 # rizer-appup
 
-Status: design (skeleton + body land next)
+Status: ready
 Release: v0.1
 Layer: 3 (see xtask layer map; depends on `rizer-symbols` and
 `rizer-etf`)
@@ -239,7 +239,6 @@ pub enum AppupError {
     UnknownInstructionTag { tag: String },
     UnsupportedInstructionShape { tag: String, expected_arity: u8, actual_arity: u8 },
     BadInstructionField { tag: &'static str, field: &'static str, detail: String },
-    BadAtom { detail: String },
     EtfShapeMismatch { expected: &'static str, found: &'static str },
 }
 
@@ -356,10 +355,16 @@ consumers pattern-match programmatically.
   `AppupError::UnknownInstructionTag`.
 - All `AppupError` variants reachable; each has a unit test
   triggering it on a constructed input.
-- Pretty-printer round-trip property: for every `Instruction`
-  variant, `print_instruction -> from_term(parse-of-the-print)
-  == original`. Implemented via a `proptest` generator over
-  `Instruction` shapes.
+- Round-trip property: for every `Instruction` variant,
+  `from_term(to_term(instr)) == Ok(original)` -- the parser is
+  inverse to a typed-to-Term builder used by the proptest.
+  The full pretty-printer round-trip
+  (`from_term(parse-of-print(instr)) == original`) requires a
+  real Erlang-source-text parser to consume our printed output
+  and is deferred to v0.2 when `rizer-erl-term` lands. Until
+  then, `print_instruction` is exercised by per-variant unit
+  tests asserting the printed form is structurally what we
+  expect.
 - Real-fixture corpus: at minimum
   - the four OTP-shipped `*.appup.src` files most representative
     of the corpus (kernel, stdlib, sasl, plus one of asn1 /
@@ -425,12 +430,15 @@ parsing their own appups.
   `rizer-spec`'s -- a TOML index naming the fixture path and the
   expected structural digest.
 - **Property tests.** A `proptest` generator over `Instruction`
-  shapes; assert `from_term(to_term(print(instr))) ==
-  Ok(original)`. Constraints: no `Term::Map` inside `Apply.args`
-  for v0.1 (deterministic key ordering through ETF round-trip
-  is `rizer-etf`'s problem; we just verify our slice is faithful
-  for the shapes appups commonly carry -- atoms, integers, lists,
-  tuples, binaries).
+  shapes; assert `from_term(to_term(instr)) == Ok(original)` --
+  parser is inverse to the typed-to-Term builder. The full
+  print-then-parse round trip cannot be tested at v0.1 because
+  rizer has no Erlang-source-text parser; that leg lands in
+  v0.2 alongside `rizer-erl-term`. Constraints: no `Term::Map`
+  inside `Apply.args` for v0.1 (deterministic key ordering
+  through ETF round-trip is `rizer-etf`'s problem; we just
+  verify our slice is faithful for the shapes appups commonly
+  carry -- atoms, integers, lists, tuples, binaries).
 - **No fuzz target.** Input space is bounded by `rizer-etf`'s
   `Term`, which already has fuzz coverage at its layer. Adding
   one here would re-test the same surface.

@@ -560,7 +560,7 @@ application surfaces.
 | `rizer-spec`                   | 3    | 6     | ready (v0.1) |
 | `rizer-beam-diff`              | 3    | 6     | ready (v0.1) |
 | `rizer-spec-diff`              | 4    | 6     | ready (v0.1) |
-| `rizer-appup`                  | 3    | 6     | designed (scope doc landed) |
+| `rizer-appup`                  | 3    | 6     | ready (v0.1) |
 | `rizer-relup`                  | 3    | 6     | not started |
 | `rizer-release`                | 3    | 6     | not started |
 | `rizer-code-server-model`      | 5    | 7     | not started |

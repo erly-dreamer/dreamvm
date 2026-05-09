@@ -1,0 +1,38 @@
+# appup oracle inputs -- consumed by `cargo xtask gen-appup-fixtures`.
+#
+# Each entry names a .appup source file (workspace-relative path).
+# The probe calls file:consult/1 on each and emits the term as ETF.
+#
+# OTP-shipped entries:
+#   - kernel, stdlib, sasl: representative restart_new_emulator corpus.
+#   - ssh: exercises load_module with non-default purge kinds.
+#
+# Handcrafted entries cover instruction variants the OTP corpus does not:
+#   - handcrafted_high_level: all 8 update arities, load_module variants,
+#     add/delete module, add/remove/restart application.
+#   - handcrafted_low_level: all 14 low-level instructions including
+#     bare-atom forms (point_of_no_return, restart_emulator).
+
+[[input]]
+description = "kernel"
+path = "crates/xtask/oracles/appup/src/kernel.appup"
+
+[[input]]
+description = "stdlib"
+path = "crates/xtask/oracles/appup/src/stdlib.appup"
+
+[[input]]
+description = "sasl"
+path = "crates/xtask/oracles/appup/src/sasl.appup"
+
+[[input]]
+description = "ssh"
+path = "crates/xtask/oracles/appup/src/ssh.appup"
+
+[[input]]
+description = "handcrafted_high_level"
+path = "crates/xtask/oracles/appup/src/handcrafted_high_level.appup"
+
+[[input]]
+description = "handcrafted_low_level"
+path = "crates/xtask/oracles/appup/src/handcrafted_low_level.appup"

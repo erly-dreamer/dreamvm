@@ -21,20 +21,27 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-Phase 6 item 7 (`rizer-appup` scope doc) is in flight. Layer 3
-view crate over `.appup` term shape; v0.1 ships `from_term`
-only -- end-to-end source-bytes parsing waits for the future
-`rizer-erl-term` foundation crate (open question 1 in the scope
-doc). Definition of done: scope doc landed, skeleton + body
-under `crates/rizer-appup/`, real-fixture corpus regenerable
-via `cargo xtask gen-appup-fixtures`, all five gates green,
-chunk-boundary review passed, roadmap row flipped to
-`ready (v0.1)`.
+Phase 6 item 9 (`rizer-relup` scope doc) is the next chunk.
+Layer 3 view crate over `.relup` term shape (compiled release-
+upgrade scripts produced by `systools:make_relup/3`); inherits
+the rizer-appup pattern (`from_term`-only at v0.1, source-bytes
+deferred to rizer-erl-term v0.2). Definition of done: scope
+doc landed, skeleton + body under `crates/rizer-relup/`,
+real-fixture corpus regenerable via `cargo xtask
+gen-relup-fixtures`, all five gates green, chunk-boundary
+review passed, roadmap row flipped to `ready (v0.1)`.
+
+`rizer-appup` v0.1 closed: 70 tests, fresh-eyes review verdict
+"ship after small fixes" addressed in same commit (BadAtom
+variant deleted as dead code, bignum overflow / delete_module
+3-tuple / ApplicationStartType::Temporary unit tests added,
+parse_suspend_target unwrap removed). Every documented
+Instruction variant exercised in unit + real-fixture corpus
+(kernel/stdlib/sasl/ssh OTP-shipped + handcrafted high-level
++ handcrafted low-level).
 
 ## Up next
 
-- Phase 6, item 8: `rizer-appup` skeleton + body.
-- Phase 6, item 9: `rizer-relup` scope doc.
 - Phase 6, item 10: `rizer-relup` skeleton + body.
 - Phase 6, item 11: `rizer-release` scope doc.
 - Phase 6, item 12: `rizer-release` skeleton + body.

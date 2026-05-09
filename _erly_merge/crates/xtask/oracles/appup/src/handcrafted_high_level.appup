@@ -1,0 +1,32 @@
+{"2.0",
+ [
+  {"1.9", [
+    {update, gen_server_mod},
+    {update, supervisor_mod, supervisor},
+    {update, advanced_mod, {advanced, state_v2}},
+    {update, dep_mod, [other_mod]},
+    {update, full_mod, {advanced, extra}, [dep_a, dep_b]},
+    {update, purge_mod, soft, soft_purge, brutal_purge, []},
+    {update, timed_mod, 5000, soft, brutal_purge, brutal_purge, []},
+    {update, static_mod, static, default, {advanced, v2}, soft_purge, soft_purge, [dep_c]},
+    {load_module, new_helper},
+    {load_module, helper_with_dep, [dep_a]},
+    {load_module, helper_full, soft_purge, brutal_purge, [dep_a, dep_b]},
+    {add_module, brand_new_module},
+    {add_module, brand_new_module_with_dep, [dep_x]},
+    {delete_module, old_module},
+    {delete_module, old_module_with_dep, [dep_x]},
+    {add_application, my_new_app},
+    {add_application, my_load_app, load},
+    {remove_application, my_old_app},
+    {restart_application, my_restarting_app}
+  ]},
+  {<<"^1\\.8\\..*">>, [{restart_application, myapp}]}
+ ],
+ [
+  {"1.9", [
+    {update, gen_server_mod},
+    {load_module, new_helper, soft_purge, soft_purge, []},
+    {delete_module, brand_new_module}
+  ]}
+ ]}.
