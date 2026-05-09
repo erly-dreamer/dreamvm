@@ -21,50 +21,42 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**`rizer-diagnostics` (phase 10, layer 2).** Shared diagnostic
-data model. Infrastructure that makes all analysis-shaped outputs
-composable; lands before rizer-callgraph so the pattern is
-established.
+**`rizer-callgraph` (phase 10, layer 5).** Call graph from
+Core Erlang ASTs. rizer-core-erlang is done; this is the first
+static analysis primitive built on rizer-diagnostics.
 
 Definition of done:
 - Scope doc written and reviewed (ADR 0005).
-- `Diagnostic`, `DiagnosticCode`, `Span`, `Severity`, and at
-  least one plain-text renderer implemented.
-- rizer-hcr-safety refactored to emit `Diagnostic` values (or a
-  clear migration shim if the refactor scope is too large for
-  one commit).
+- Inter- and intra-module call graph builder over
+  `rizer_core_erlang::Expr`.
+- Reachability query surface (which-callees, which-callers,
+  reachable-from-roots).
+- Findings emitted as `rizer_diagnostics::Diagnostic` values
+  under namespace `"callgraph"`.
+- Real fixtures from the rizer-core-erlang oracle corpus.
 - Layer check, clippy, fmt, tests green.
-- No salsa, no tokio, no I/O (ADR 0002); depends on
-  `rizer-symbols` only.
 
 ## Up next
 
-Next four chosen chunks (in dependency order):
+Next three chosen chunks (in dependency order):
 
-1. **`rizer-callgraph` (phase 10, layer 5).** Call graph from
-   Core Erlang ASTs. rizer-core-erlang is done; this is the
-   first static analysis primitive. DoD: scope doc, inter- and
-   intra-module call graph builder over `rizer_core_erlang::Expr`,
-   reachability query surface, findings via rizer-diagnostics,
-   real fixtures from the rizer-core-erlang oracle corpus.
-
-2. **`rizer-config` (phase 9, layer 3).** sys.config /
+1. **`rizer-config` (phase 9, layer 3).** sys.config /
    app.config / vm.args parser and structural validator. Sits
    above rizer-erl-term. DoD: scope doc, parse + validate entry
    points, differential oracle against OTP `config` module,
    real fixture from an OTP release tarball.
 
-3. **`rizer-dets` (phase 9, layer 2).** DETS table reader.
+2. **`rizer-dets` (phase 9, layer 2).** DETS table reader.
    DoD: scope doc, open/read/close for `.DCD` and `.DCL` file
    formats, differential oracle against `dets:to_ets/2`,
    committed binary fixtures from OTP.
 
-4. **`rizer-disk-log` (phase 9, layer 2).** disk_log segment
+3. **`rizer-disk-log` (phase 9, layer 2).** disk_log segment
    reader. DoD: scope doc, chunk reader for wrap-log and halt-log
    formats, differential oracle against `disk_log:chunk/2`,
    committed binary fixtures.
 
-Remaining candidates after these five: rizer-mnesia (after dets
+Remaining candidates after these four: rizer-mnesia (after dets
 + disk-log), rizer-ttb + rizer-tracer-client (after
 trace-events, already done), rizer-fprof, rizer-project-probe,
 Core Erlang text parser (in-crate rizer-core-erlang completion),

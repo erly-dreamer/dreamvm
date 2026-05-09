@@ -3,7 +3,7 @@
 Status: ready
 Release: v0.1
 Layer: 7 (see xtask layer map; depends on `rizer-symbols`,
-`rizer-beam-format`, `rizer-erl-ast`,
+`rizer-diagnostics`, `rizer-beam-format`, `rizer-erl-ast`,
 `rizer-spec`, `rizer-beam-diff`, `rizer-spec-diff`,
 `rizer-appup`, `rizer-relup`, `rizer-release`,
 `rizer-code-server-model`, and optionally `rizer-cluster`;
@@ -69,6 +69,20 @@ a typed `HcrSafetyInput` and returns a typed
 `SafetyReport`. The crate is the consumer-facing surface for
 HCR analysis; the supporting types (`Verdict`, `Finding`,
 `FindingKind`, `Severity`) form the report vocabulary.
+
+`SafetyReport` also exposes a `to_diagnostics()` projection
+producing `rizer_diagnostics::Diagnostic` values for consumers
+that want the cross-analyzer wire shape (CLI renderers, LSP
+bridges, CI tooling). The typed `FindingKind` enum stays the
+canonical structured shape -- it carries crate-specific payload
+data (`BTreeSet<Pid>`, `ChangeConfidence`, embedded
+`FunctionSpecDiff`) that the uniform `Diagnostic` projection
+does not generalise. Severity mapping: `Info` and `Safe`
+collapse onto `Diagnostic`'s `Note` (both non-promoting),
+`Risky` -> `Warning`, `Unsafe` -> `Error`. Each `FindingKind`
+variant projects to a stable `DiagnosticCode` slug under
+namespace `"hcr-safety"`. The diagnostic projection is lossy
+by design.
 
 ### Entry point
 

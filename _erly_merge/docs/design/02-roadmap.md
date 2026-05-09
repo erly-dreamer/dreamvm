@@ -750,14 +750,19 @@ diagnostics arriving first.
 Shared diagnostic data model. `Diagnostic`, `DiagnosticCode`,
 `Span`, `Severity`, and renderer types used by every
 analysis-shaped crate. Without this, each analyser invents its
-own shape and composition between them is painful. See the open
-question on LSP overlap below.
+own shape and composition between them is painful. v0.1 ready;
+the LSP-overlap question resolved at scope-doc time in favour of
+a rizer-native shape (byte ranges, opaque `FileId`, four-level
+severity). LSP projection lives in a future bridge crate.
 
-**Depends on:** `rizer-symbols` (for span source references).
+**Depends on:** `std` (no rizer crate deps at v0.1; the layer
+rule permits adding `rizer-symbols` if a future shape needs an
+identity type).
 
 **Consumer profile:** every crate that produces findings --
 rizer-hcr-safety, rizer-callgraph, future linters and checkers.
-Infrastructure that pays compound interest.
+Infrastructure that pays compound interest. Already wired into
+rizer-hcr-safety via `SafetyReport::to_diagnostics()`.
 
 ### `rizer-callgraph`
 
@@ -927,7 +932,7 @@ crates. See that section for scope and consumer profiles.
 | `rizer-tracer-client`          | 6    | 9     | anticipated |
 | `rizer-profiling`              | 3    | 9     | anticipated |
 | `rizer-project-probe`          | 4    | 9     | anticipated |
-| `rizer-diagnostics`            | 2    | 10    | anticipated |
+| `rizer-diagnostics`            | 2    | 10    | v0.1 ready  |
 | `rizer-callgraph`              | 5    | 10    | anticipated |
 | `rizer-xref`                   | 5    | 10    | anticipated |
 | `rizer-types`                  | 5    | 10    | anticipated |
@@ -947,16 +952,14 @@ the relevant phase begins.
 1. **`rizer-rpc` shape.** Mirror `rpc:call` exactly, or expose
    the underlying gen-server cast pattern and let consumers
    build their own RPC shapes? Decide during phase 3.
-2. **`rizer-diagnostics` vs LSP types.** Two diagnostic shapes vs
-   one. Decide when rizer-diagnostics scope doc is written.
-3. **Set-theoretic lattice ownership.** When rizer-types begins,
+2. **Set-theoretic lattice ownership.** When rizer-types begins,
    do we copy the BDD core out of diarizer or share a crate?
    Probably copy until the design stabilises across both; decide
    at the start of that work.
-4. **Async adapter timing.** What consumer first forces tokio?
+3. **Async adapter timing.** What consumer first forces tokio?
    The CLI explorer is fine sync. A long-running server might
    not be. Decide if and when that consumer appears.
-5. **Cluster crate granularity.** One `rizer-cluster` with
+4. **Cluster crate granularity.** One `rizer-cluster` with
    submodules vs N separate crates (`rizer-cluster-process`
    etc.). Start as one, split if it grows. Decide during phase 5.
 
@@ -971,6 +974,11 @@ the relevant phase begins.
   ADR 0008: oracles are committed files; OTP is needed only for
   regeneration. Contributors without OTP run all gates against
   the committed oracles.
+- ~~`rizer-diagnostics` vs LSP types.~~ Resolved at scope-doc
+  time (phase 10): rizer-native shape (byte-range spans, opaque
+  `FileId`, four-level severity, two-part stable code). LSP
+  projection deferred to a future bridge crate. See
+  `docs/crates/rizer-diagnostics.md`.
 
 ## When to revisit this doc
 

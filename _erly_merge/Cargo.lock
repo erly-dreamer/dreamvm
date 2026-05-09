@@ -1212,6 +1212,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "rizer-diagnostics"
+version = "0.0.0"
+dependencies = [
+ "proptest",
+]
+
+[[package]]
 name = "rizer-epmd"
 version = "0.0.0"
 dependencies = [
@@ -1317,6 +1324,7 @@ dependencies = [
  "rizer-beam-diff",
  "rizer-beam-format",
  "rizer-code-server-model",
+ "rizer-diagnostics",
  "rizer-erl-ast",
  "rizer-etf",
  "rizer-release",

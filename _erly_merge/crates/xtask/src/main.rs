@@ -270,12 +270,14 @@ fn cmd_preflight() -> Result<(), String> {
 ///   Layer 1: identity foundation (`rizer-symbols`).
 ///   Layer 2: format readers (`rizer-etf`, `rizer-beam-format`,
 ///            `rizer-erl-ast`, `rizer-cookie`, `rizer-source`)
-///            and their salsa/runtime adapters. Same-layer DAGs
-///            are allowed per ADR 0009.
+///            and shared data models (`rizer-diagnostics`).
+///            Same-layer DAGs are allowed per ADR 0009.
 ///   Layer 3: project introspection, EPMD client.
 ///   Layer 4: distribution state machine, RPC, runtime adapters.
-///   Layer 5+: analysis (types, callgraph, dataflow, ...).
-///   Layer 9: applications (HCR safety, observer, ...).
+///   Layer 5+: blocking adapters and analysis-tier model crates.
+///   Layer 6+: cluster introspection.
+///   Layer 7: applications such as HCR safety.
+///   Layer 9: end-user applications (`rizer-explorer`).
 ///
 /// Layer numbers are conventional but stable; renumbering
 /// invalidates docs. Sibling splits within a layer are explicit
@@ -284,10 +286,12 @@ fn layer_map() -> HashMap<&'static str, u32> {
     let entries: &[(&str, u32)] = &[
         // Layer 1: identity foundation.
         ("rizer-symbols", 1),
-        // Layer 2: format / auth readers (same-layer DAGs allowed
-        // per ADR 0009; rizer-beam-format consumes rizer-etf).
+        // Layer 2: format / auth readers and shared data models
+        // (same-layer DAGs allowed per ADR 0009;
+        // rizer-beam-format consumes rizer-etf).
         ("rizer-beam-format", 2),
         ("rizer-cookie", 2),
+        ("rizer-diagnostics", 2),
         ("rizer-erl-ast", 2),
         ("rizer-erl-term", 2),
         ("rizer-etf", 2),

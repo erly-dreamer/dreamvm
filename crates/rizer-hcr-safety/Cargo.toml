@@ -13,6 +13,7 @@ description = "Hot-code-reload safety analyzer for the rizer toolbox."
 
 [dependencies]
 rizer-symbols = { path = "../rizer-symbols" }
+rizer-diagnostics = { path = "../rizer-diagnostics" }
 rizer-erl-ast = { path = "../rizer-erl-ast" }
 rizer-beam-format = { path = "../rizer-beam-format" }
 rizer-beam-diff = { path = "../rizer-beam-diff" }

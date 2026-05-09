@@ -23,6 +23,7 @@ mod analyze;
 mod detect;
 mod input;
 mod report;
+mod to_diagnostic;
 
 pub use analyze::{aggregate_verdict, analyze};
 pub use input::HcrSafetyInput;
