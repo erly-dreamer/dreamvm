@@ -219,6 +219,8 @@ pub enum ReleaseError {
     /// A path in the tarball escaped the archive root via `..` or
     /// absolute paths. Always rejected.
     PathTraversal { path: String },
+    /// `from_rel_source_bytes` failed at the rizer-erl-term layer.
+    SourceParse { detail: String },
 }
 ```
 
@@ -433,8 +435,9 @@ no panics on user input.
 Std-only plus `rizer-symbols`, `rizer-etf`, `rizer-beam-
 format` (re-exported `ParsedBeam` for consumers wanting to
 parse our `beams.values()` further), `rizer-appup`
-(re-exported `ApplicationStartType`), `flate2`, `tar`,
-`thiserror`.
+(re-exported `ApplicationStartType`), `rizer-erl-term`
+(for the `from_rel_source_bytes` entry composed with
+`from_rel_term`), `flate2`, `tar`, `thiserror`.
 
 ## Open questions
 
@@ -477,7 +480,7 @@ parse our `beams.values()` further), `rizer-appup`
 
 ## Notes on design choices
 
-Three load-bearing decisions:
+Four load-bearing decisions:
 
 - **Borrowed `Release<'a>` over owned.** Tarballs are tens
   to hundreds of MB; cloning every BEAM payload into an
@@ -504,3 +507,10 @@ Three load-bearing decisions:
   per the trust model -- not because we expect malicious
   input, but because the fail-clean contract for downstream
   consumers is worth pennies.
+- **Flat-string `SourceParse { detail }` over structured
+  `SourceParse(rizer_erl_term::ParseError)`.** Same trade-off
+  as `rizer-appup` and `rizer-relup`: `from_rel_source_bytes`
+  keeps `ReleaseError` decoupled from `rizer-erl-term`'s
+  internal error type. Position info is in the message;
+  consumers wanting structured access call
+  `rizer_erl_term::parse_term` directly.

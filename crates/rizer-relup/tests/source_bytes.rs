@@ -37,9 +37,13 @@ fn rejects_high_level_instruction_in_source() {
 fn surfaces_lex_error_as_source_parse() {
     let src = b"{\"unterminated.\n";
     let err = from_source_bytes(src).unwrap_err();
+    let detail = match &err {
+        RelupError::SourceParse { detail } => detail.clone(),
+        other => panic!("expected SourceParse, got {other:?}"),
+    };
     assert!(
-        matches!(err, RelupError::SourceParse { .. }),
-        "expected SourceParse, got {err:?}"
+        detail.starts_with("parse error at "),
+        "expected detail to start with 'parse error at ', got: {detail}"
     );
 }
 

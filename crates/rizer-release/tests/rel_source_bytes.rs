@@ -21,9 +21,13 @@ fn parses_minimal_rel_source() {
 fn surfaces_lex_error_as_source_parse() {
     let src = b"{release, {\"unterminated string\n";
     let err = from_rel_source_bytes(src).unwrap_err();
+    let detail = match &err {
+        ReleaseError::SourceParse { detail } => detail.clone(),
+        other => panic!("expected SourceParse, got {other:?}"),
+    };
     assert!(
-        matches!(err, ReleaseError::SourceParse { .. }),
-        "expected SourceParse, got {err:?}"
+        detail.starts_with("parse error at "),
+        "expected detail to start with 'parse error at ', got: {detail}"
     );
 }
 
@@ -38,4 +42,35 @@ fn surfaces_missing_core_app_unchanged() {
         matches!(err, ReleaseError::RelMissingCoreApp { .. }),
         "expected RelMissingCoreApp, got {err:?}"
     );
+}
+
+#[test]
+fn parses_rel_with_application_start_types() {
+    // Exercises the four .rel application arities through the source path:
+    // 2-tuple (default Permanent), 3-tuple with Type, 3-tuple with IncApps,
+    // 4-tuple with Type + IncApps.
+    let src = r#"{release, {"my_release", "1.0"}, {erts, "14.0"},
+ [{kernel, "9.0"},
+  {stdlib, "5.0"},
+  {sasl, "4.3", transient},
+  {my_app, "0.1.0", [helper]},
+  {other_app, "0.2.0", load, [util]}]}.
+"#;
+    let rel = from_rel_source_bytes(src.as_bytes()).expect("source parses");
+    assert_eq!(rel.applications.len(), 5);
+    // Find the entries by name and check the start types.
+    let by_name: std::collections::BTreeMap<_, _> = rel
+        .applications
+        .iter()
+        .map(|a| (a.name.as_str().to_string(), a))
+        .collect();
+    assert!(matches!(
+        by_name["sasl"].start_type,
+        rizer_release::ApplicationStartType::Transient
+    ));
+    assert!(matches!(
+        by_name["other_app"].start_type,
+        rizer_release::ApplicationStartType::Load
+    ));
+    assert_eq!(by_name["my_app"].included_apps.len(), 1);
 }

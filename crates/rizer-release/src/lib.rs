@@ -75,7 +75,9 @@ pub use walk::{decompress_if_gzip, from_tarball_bytes};
 ///
 /// Composes [`rizer_erl_term::parse_term`] with [`from_rel_term`].
 /// Source-position errors from the term parser surface as
-/// [`ReleaseError::SourceParse`].
+/// [`ReleaseError::SourceParse`]; structural errors from the .rel-shape
+/// validation surface as the existing `Rel*` variants without source
+/// positions.
 pub fn from_rel_source_bytes(bytes: &[u8]) -> Result<RelSpec, ReleaseError> {
     let term = rizer_erl_term::parse_term(bytes).map_err(|e| ReleaseError::SourceParse {
         detail: e.to_string(),

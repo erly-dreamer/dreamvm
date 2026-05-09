@@ -235,6 +235,7 @@ pub enum AppupError {
     UnsupportedInstructionShape { tag: String, expected_arity: u8, actual_arity: u8 },
     BadInstructionField { tag: &'static str, field: &'static str, detail: String },
     EtfShapeMismatch { expected: &'static str, found: &'static str },
+    SourceParse { detail: String },     // from from_source_bytes only
 }
 
 pub enum VersionSide { Up, Down }
@@ -346,12 +347,13 @@ consumers pattern-match programmatically.
   `from_term(to_term(instr)) == Ok(original)` -- the parser is
   inverse to a typed-to-Term builder used by the proptest.
   The full pretty-printer round-trip
-  (`from_term(parse-of-print(instr)) == original`) requires a
-  real Erlang-source-text parser to consume our printed output
-  and is deferred until `rizer-erl-term` lands. Until
-  then, `print_instruction` is exercised by per-variant unit
-  tests asserting the printed form is structurally what we
-  expect.
+  (`from_term(parse-of-print(instr)) == original`) is now
+  unblocked by `rizer-erl-term` and tractable via
+  `from_source_bytes(print_instruction(...).as_bytes())`;
+  per-variant unit tests of `print_instruction` cover the
+  current discipline. Promoting the print round-trip into
+  the proptest is a small follow-on enhancement, not a v0.1
+  closure bullet.
 - Real-fixture corpus: at minimum
   - the four OTP-shipped `*.appup.src` files most representative
     of the corpus (kernel, stdlib, sasl, plus one of asn1 /
@@ -419,9 +421,10 @@ parsing their own appups.
 - **Property tests.** A `proptest` generator over `Instruction`
   shapes; assert `from_term(to_term(instr)) == Ok(original)` --
   parser is inverse to the typed-to-Term builder. The full
-  print-then-parse round trip cannot be tested at v0.1 because
-  rizer has no Erlang-source-text parser; that leg lands
-  alongside `rizer-erl-term`. Constraints: no `Term::Map`
+  print-then-parse round trip is now tractable via
+  `from_source_bytes(print_instruction(...))` and is a
+  small follow-on enhancement; v0.1 covers print correctness
+  via per-variant unit tests. Constraints: no `Term::Map`
   inside `Apply.args` for v0.1 (deterministic key ordering
   through ETF round-trip is `rizer-etf`'s problem; we just
   verify our slice is faithful for the shapes appups commonly
@@ -434,58 +437,63 @@ parsing their own appups.
 
 Sans-io per ADR 0002. Pure data + parser + pretty-printer.
 `Send + Sync + 'static` at the public surface. Std-only plus
-`rizer-symbols` and `rizer-etf`. No `unsafe`, no panics on user
-input.
+`rizer-symbols`, `rizer-etf`, and `rizer-erl-term` (the latter
+for the `from_source_bytes` entry composed with `from_term`).
+No `unsafe`, no panics on user input.
 
 ## Open questions
 
-1. **`rizer-erl-term` foundation crate.** v0.1 ships
-   `from_term`-only because rizer has no Erlang term-source
-   parser. The foundation case for `rizer-erl-term` (a
-   shared layer-2 parser of the `file:consult/1`-acceptable
-   subset of Erlang source) earns its place when the third
-   in-phase consumer (this crate, `rizer-relup`,
-   `rizer-release`) confirms the demand. By the close of phase 6
-   the case is closed; the follow-on sweep across these three
-   crates adds `from_source_bytes` once `rizer-erl-term` lands.
-   Track in `plan.md` *Open questions*.
-2. **`Version` shape.** v0.1 uses `String`. OTP says
+1. **`Version` shape.** v0.1 uses `String`. OTP says
    `string()`, which is an Erlang charlist (typically ASCII
    bytes). If a real-world appup carries a non-ASCII version
    identifier (unlikely; semver-style is universal), revisit.
-3. **`SuspendTimeout::Millis(u64)`.** OTP says `int() > 0`;
+2. **`SuspendTimeout::Millis(u64)`.** OTP says `int() > 0`;
    the upper bound of a positive Erlang integer is unbounded
    (bignum). v0.1 uses `u64`, which holds ~584 million years
    of milliseconds. If a future appup carries a literal bigint
    timeout (preposterous in practice), surface as
    `AppupError::BadInstructionField` rather than truncating.
-4. **`Apply.args` term equality.** Property test round-trips
+3. **`Apply.args` term equality.** Property test round-trips
    args as `Vec<Term>`. Map-keyed terms inside args have
    non-deterministic insertion order through some ETF
    encoders; we exclude them from the property generator
    for v0.1. If a consumer surfaces a real `apply(M, F,
    [Map])` appup, revisit.
-5. **Comment-preserving CST.** The `from_term` shape loses
+4. **Comment-preserving CST.** The `from_term` shape loses
    comments by construction (terms have none). When
    `rizer-erl-term` lands and a consumer wants comment-
    preserving edits, a separate CST view is the right shape;
    not this crate's surface.
-6. **Fixture regeneration toolchain.** The xtask
+5. **Fixture regeneration toolchain.** The xtask
    `gen-appup-fixtures` runs an escript identical in pattern to
    `gen-spec-fixtures`. It pins to the same `mise.toml` OTP
    toolchain. No new infrastructure earned.
 
 ## Notes on design choices
 
-Three load-bearing decisions:
+Four load-bearing decisions:
 
-- **`from_term` only at v0.1.** End-to-end source-bytes
-  parsing belongs in a shared foundation (`rizer-erl-term`),
-  not duplicated across three view crates. Surfacing the gap
-  now -- with a typed `from_term` that the future source path
-  will compose with -- is honest and prevents the duplication
-  trap. Three known consumers in this same phase justify the
-  crate; we just do not ship it inside this one.
+- **Two-entry input shape.** `from_term` accepts a parsed
+  `rizer_etf::Term`; `from_source_bytes` composes
+  `rizer_erl_term::parse_term` with `from_term`. Source-
+  parsing logic lives in a shared foundation (`rizer-erl-term`),
+  not duplicated across three view crates -- this crate, plus
+  `rizer-relup` and `rizer-release`. Both entries surface
+  the same `AppupError` so consumers can hand off to a single
+  error handler regardless of which entry they used.
+- **Flat-string `SourceParse { detail }` over structured
+  `SourceParse(rizer_erl_term::ParseError)`.** The source-
+  bytes path could expose `rizer-erl-term`'s `ParseError`
+  type as a variant field, preserving line/col fields for
+  programmatic extraction. The flat-string shape was chosen
+  to keep this crate's public error surface decoupled from
+  rizer-erl-term's internals -- if rizer-erl-term's error
+  type evolves, this crate's surface stays stable. Position
+  information is still available as text in the message
+  (`"at line N, col M: ..."`). Consumers wanting structured
+  position access call `rizer_erl_term::parse_term` directly,
+  route the typed error themselves, then call `from_term`
+  on success.
 - **Source-order preservation in `upgrades` / `downgrades`.**
   OTP's `appup_search_for_version/2` is a linear walk; the
   matcher's behaviour for two overlapping regex entries

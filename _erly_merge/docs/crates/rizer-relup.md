@@ -167,6 +167,7 @@ pub enum RelupError {
     BadInstructionField { tag: &'static str, field: &'static str, detail: String },
     HighLevelInstructionInRelup { tag: String },
     EtfShapeMismatch { expected: &'static str, found: &'static str },
+    SourceParse { detail: String },     // from from_source_bytes only
 }
 
 pub enum ToplevelDetail {
@@ -260,8 +261,10 @@ Errors carry no `Anno` -- relup terms have no source positions.
   Ok(original)` for every `LowLevelInstruction` variant.
   Print correctness is exercised by per-variant unit tests
   asserting the printed form is structurally what we expect.
-  Full print-then-parse loop deferred until `rizer-erl-term`
-  lands.
+  The full print-then-parse loop is now tractable via
+  `from_source_bytes(print_low_level_instruction(...))`
+  (rizer-erl-term has shipped) and is a small follow-on
+  enhancement.
 - Real-fixture corpus: at minimum two hand-crafted `.relup`
   files committed under `crates/rizer-relup/tests/fixtures/`:
   - one minimal relup (a single `restart_new_emulator` script,
@@ -321,8 +324,10 @@ caveat applies.
 
 Sans-io per ADR 0002. Pure data + parser + pretty-printer.
 `Send + Sync + 'static` at the public surface. Std-only plus
-`rizer-symbols`, `rizer-etf`, and `rizer-appup`. No `unsafe`,
-no panics on user input.
+`rizer-symbols`, `rizer-etf`, `rizer-appup`, and
+`rizer-erl-term` (the latter for the `from_source_bytes`
+entry composed with `from_term`). No `unsafe`, no panics on
+user input.
 
 ## Open questions
 
@@ -358,7 +363,7 @@ no panics on user input.
 
 ## Notes on design choices
 
-Three load-bearing decisions:
+Four load-bearing decisions:
 
 - **Re-use `rizer-appup`'s per-variant struct types via a
   same-layer dependency.** ADR 0009 explicitly allows this.
@@ -382,3 +387,10 @@ Three load-bearing decisions:
   separate variant is one match arm; the benefit is a clear
   diagnostic for a real failure mode (build pipeline
   bypassed `systools:make_relup`).
+- **Flat-string `SourceParse { detail }` over structured
+  `SourceParse(rizer_erl_term::ParseError)`.** Same trade-off
+  as `rizer-appup`: the source-bytes path keeps `RelupError`
+  decoupled from `rizer-erl-term`'s internal error type.
+  Position information is in the message; consumers wanting
+  structured access call `rizer_erl_term::parse_term`
+  directly and route the typed error themselves.

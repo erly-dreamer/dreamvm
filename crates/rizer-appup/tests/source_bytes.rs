@@ -56,9 +56,17 @@ fn surfaces_rizer_erl_term_lex_error_as_source_parse() {
     // Mismatched quote -- tokeniser-level error.
     let src = b"{\"unterminated string.\n";
     let err = from_source_bytes(src).unwrap_err();
+    let detail = match &err {
+        AppupError::SourceParse { detail } => detail.clone(),
+        other => panic!("expected SourceParse, got {other:?}"),
+    };
+    // Lock the contract that source positions are surfaced in the
+    // detail string. rizer-erl-term's Display format is
+    // "parse error at L:C: kind" -- if that format ever changes,
+    // this test gives a clear diagnostic.
     assert!(
-        matches!(err, AppupError::SourceParse { .. }),
-        "expected SourceParse, got {err:?}"
+        detail.starts_with("parse error at "),
+        "expected detail to start with 'parse error at ', got: {detail}"
     );
 }
 
