@@ -1783,6 +1783,120 @@ pub fn gen_relup_fixtures() -> Result<(), String> {
 // A future revision will replace this with an escript probe that calls
 // `systools:make_tar/2` against a real OTP installation.
 
+// ===========================================================================
+// Erl-term oracle (rizer-erl-term vs OTP erl_parse:parse_term/1)
+// ===========================================================================
+//
+// The probe calls erl_parse:parse_term/1 on each curated Erlang source snippet
+// and emits the resulting term as ETF hex. The Rust oracle test parses the
+// snippet with our parser, encodes the result via rizer_etf::encode_with_prefix,
+// and compares byte-for-byte.
+//
+// Map entries get a structural-equality variant since ETF map encoding key
+// order is non-deterministic (OTP may reorder keys).
+
+const ERL_TERM_PROBE_REL: &str = "oracles/erl-term/probe.erl";
+const ERL_TERM_INPUTS_REL: &str = "oracles/erl-term/inputs.toml";
+const ERL_TERM_ORACLE_REL: &str = "../rizer-erl-term/tests/fixtures/erl_term_oracle.toml";
+
+#[derive(Debug, Deserialize)]
+struct ErlTermInput {
+    description: String,
+    source: String,
+}
+
+#[derive(Serialize)]
+struct ErlTermEntry {
+    description: String,
+    source: String,
+    encoded_hex: String,
+}
+
+fn parse_erl_term_line(input: &ErlTermInput, line: &str) -> Result<ErlTermEntry, String> {
+    let (echo, rest) = line
+        .split_once('\t')
+        .ok_or_else(|| format!("probe output line missing tab: {line:?}"))?;
+    if echo != input.description {
+        return Err(format!(
+            "description echo mismatch for {:?}: got {:?}",
+            input.description, echo
+        ));
+    }
+    if rest.starts_with("error:") {
+        return Err(format!(
+            "probe returned error for {:?} (source={:?}): {rest}",
+            input.description, input.source
+        ));
+    }
+    Ok(ErlTermEntry {
+        description: input.description.clone(),
+        source: input.source.clone(),
+        encoded_hex: rest.to_string(),
+    })
+}
+
+/// Regenerate the rizer-erl-term differential oracle by driving
+/// `oracles/erl-term/probe.erl` over the curated Erlang source snippets in
+/// `oracles/erl-term/inputs.toml`.
+///
+/// Requires OTP (`escript`) on `PATH` (pinned via `mise.toml`).
+/// See ADR 0008.
+pub fn gen_erl_term_oracle() -> Result<(), String> {
+    let dir = xtask_dir();
+    let probe = dir.join(ERL_TERM_PROBE_REL);
+    let output = dir.join(ERL_TERM_ORACLE_REL);
+
+    let inputs: Vec<ErlTermInput> = load_inputs(&dir.join(ERL_TERM_INPUTS_REL))?;
+
+    // The probe expects `<description>\t<source>` per line.
+    let stdin_lines: Vec<String> = inputs
+        .iter()
+        .map(|i| format!("{}\t{}", i.description, i.source))
+        .collect();
+
+    let release = otp_release()?;
+
+    let mut probe_cmd = Command::new("escript");
+    probe_cmd.arg(&probe);
+    let lines = run_probe(probe_cmd, &stdin_lines)?;
+
+    let entries: Vec<ErlTermEntry> = inputs
+        .iter()
+        .zip(&lines)
+        .map(|(input, line)| parse_erl_term_line(input, line))
+        .collect::<Result<_, _>>()?;
+
+    let header = format!(
+        "# erl_term_oracle.toml -- committed differential oracle for rizer-erl-term\n\
+         #\n\
+         # DO NOT HAND-EDIT. Regenerate with:\n\
+         #   cargo xtask gen-erl-term-oracle\n\
+         #\n\
+         # OTP release: {release}\n\
+         # Probe:       crates/xtask/oracles/erl-term/probe.erl\n\
+         # Inputs:      crates/xtask/oracles/erl-term/inputs.toml\n\
+         #\n\
+         # Schema:\n\
+         #   [[entry]]\n\
+         #   description  -- human-readable label for the input case\n\
+         #   source       -- Erlang source text fed to erl_parse:parse_term/1\n\
+         #   encoded_hex  -- hex of term_to_binary(Term) (includes 131 prefix)\n\
+         #\n\
+         # Note: entries whose source contains a map literal are asserted\n\
+         # structurally (decode both sides, compare Term values) rather than\n\
+         # byte-for-byte, since OTP may emit map keys in a different order than\n\
+         # our encoder.\n",
+    );
+    let count = entries.len();
+    let body = render_body(entries)?;
+    write_oracle_file(&output, &header, &body)?;
+    eprintln!(
+        "wrote {count} erl-term oracle entries to {} (OTP {release})",
+        output.display()
+    );
+    Ok(())
+}
+
 /// Regenerate the rizer-release test fixture tarballs.
 ///
 /// At v0.1 this invokes `cargo build -p rizer-release` after deleting the

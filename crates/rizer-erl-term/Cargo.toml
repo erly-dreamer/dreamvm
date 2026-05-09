@@ -1,0 +1,21 @@
+[package]
+name = "rizer-erl-term"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Parser for the file:consult/1-acceptable subset of Erlang source text into rizer_etf::Term values."
+
+# Layer 2: format reader (see crates/xtask/src/main.rs::layer_map).
+# Sans-io per ADR 0002. Depends on rizer-symbols (identity types) and
+# rizer-etf (Term). Public surface declared in docs/crates/rizer-erl-term.md.
+
+[dependencies]
+rizer-symbols = { path = "../rizer-symbols" }
+rizer-etf = { path = "../rizer-etf" }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+proptest = "1"
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"

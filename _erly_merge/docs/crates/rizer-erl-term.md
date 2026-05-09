@@ -1,6 +1,6 @@
 # rizer-erl-term
 
-Status: design (skeleton + body land next)
+Status: ready
 Release: v0.1
 Layer: 2 (see xtask layer map; depends on `rizer-symbols` for
 `Atom` and `rizer-etf` for the `Term` value type)
@@ -84,13 +84,18 @@ The `Term` variants this crate produces:
   the small-integer range.
 - `Term::BigInt(BigInt)` for integers outside `i32` range
   (positive and negative).
-- `Term::EtfFloat(EtfFloat)` for finite floats; non-finite
+- `Term::Float(EtfFloat)` for finite floats; non-finite
   literals (`inf`, `nan`) are not Erlang term syntax and
   surface as parse errors.
-- `Term::String(Vec<u8>)` for double-quoted strings (the
-  charlist form, materialised as `Vec<u8>` bytes -- ETF's
-  STRING_EXT shape; also see the list-of-integers fallback
-  below).
+- Double-quoted strings ("hello") materialise as `Term::List`
+  of `Term::SmallInteger` codepoints with a `Term::Nil` tail
+  (the charlist form). The `rizer-etf` encoder applies the
+  STRING_EXT optimisation at encode time when every element
+  fits in a byte and the list is shorter than 65535 entries.
+  Source-level distinction between `"abc"` and
+  `[$a, $b, $c]` is not preserved (both produce the same
+  charlist shape) -- this matches OTP's `erl_parse:parse_term/1`
+  semantics.
 - `Term::List { elements, tail }` for `[...]` and `[... | tail]`
   proper and improper lists.
 - `Term::Nil` for the empty list `[]`.
@@ -142,6 +147,7 @@ pub enum ParseErrorKind {
     BadFloat { detail: String },
     BadBinarySegment { detail: String },
     BadMapKeyDuplicate { detail: String },  // strict for v0.1; see Open Q
+    AtomTooLong { detail: String },         // OTP's 255-byte cap (erlang:atom_length/1)
     UnsupportedSyntax { shape: &'static str },  // records, variables, expressions
     TrailingContent,                // for parse_term only
     InvalidUtf8 { detail: String },

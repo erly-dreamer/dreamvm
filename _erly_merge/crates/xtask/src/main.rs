@@ -81,6 +81,12 @@
 //!                              envelope for each curated rpc:call / rpc:cast
 //!                              scenario. Requires OTP (`escript`, `erl`, `epmd`)
 //!                              on PATH (pinned via `mise.toml`). See ADR 0008.
+//!   gen-erl-term-oracle        Regenerate the rizer-erl-term differential oracle by
+//!                              driving `oracles/erl-term/probe.erl` over the curated
+//!                              Erlang source snippets in `oracles/erl-term/inputs.toml`.
+//!                              The probe calls erl_parse:parse_term/1 on each snippet
+//!                              and emits term_to_binary/1 as ETF hex. Requires OTP
+//!                              (`escript`) on PATH (pinned via `mise.toml`). See ADR 0008.
 
 #![forbid(unsafe_code)]
 
@@ -107,6 +113,7 @@ fn main() {
         Some("gen-erldist-oracle") => exit_on_err(oracle::gen_erldist_oracle()),
         Some("gen-rpc-oracle") => exit_on_err(oracle::gen_rpc_oracle()),
         Some("gen-spec-oracle") => exit_on_err(oracle::gen_spec_oracle()),
+        Some("gen-erl-term-oracle") => exit_on_err(oracle::gen_erl_term_oracle()),
         Some("gen-appup-fixtures") => exit_on_err(oracle::gen_appup_fixtures()),
         Some("gen-relup-fixtures") => exit_on_err(oracle::gen_relup_fixtures()),
         Some("gen-release-fixtures") => exit_on_err(oracle::gen_release_fixtures()),
@@ -135,7 +142,7 @@ fn usage() {
         "available: preflight, check-layers, gen-atom-oracle, gen-elixir-module-oracle, \
          gen-etf-oracle, gen-beam-format-oracle, gen-cookie-oracle, gen-erl-ast-oracle, \
          gen-epmd-oracle, gen-erldist-oracle, gen-rpc-oracle, gen-spec-oracle, \
-         gen-appup-fixtures, gen-relup-fixtures, gen-release-fixtures"
+         gen-appup-fixtures, gen-relup-fixtures, gen-release-fixtures, gen-erl-term-oracle"
     );
 }
 
@@ -219,6 +226,7 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("rizer-beam-format", 2),
         ("rizer-cookie", 2),
         ("rizer-erl-ast", 2),
+        ("rizer-erl-term", 2),
         // Layer 3: project introspection, EPMD client, spec view,
         // structural BEAM-module diff, appup view, release walker.
         ("rizer-appup", 3),

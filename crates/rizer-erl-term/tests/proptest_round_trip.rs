@@ -1,0 +1,148 @@
+//! Property tests: `parse_term(print_term(t)) == Ok(t)` for parser-producible
+//! terms, excluding `Term::Map` (see scope doc Open Q on map equality).
+//!
+//! The generator produces the `Term` variants our parser can output:
+//! SmallInteger, Integer, BigInt, Float, Atom, Nil, List, Tuple, Binary.
+//!
+//! Maps are excluded because `Term::Map(Vec<(Term, Term)>)` uses order-
+//! sensitive equality in rizer-etf but OTP maps are order-insensitive.
+//! The round-trip for maps is covered by per-shape unit tests instead.
+
+use proptest::prelude::*;
+use rizer_erl_term::{Term, parse_term, print_term};
+use rizer_etf::{BigInt, EtfFloat, Sign};
+use rizer_symbols::Atom;
+
+// ---------------------------------------------------------------------------
+// Term generator
+// ---------------------------------------------------------------------------
+
+/// Maximum nesting depth to avoid stack overflows in recursive generators.
+const MAX_DEPTH: u32 = 4;
+
+/// Maximum collection size.
+const MAX_SIZE: usize = 8;
+
+fn atom_strategy() -> impl Strategy<Value = Term> {
+    // Generate valid unquoted atoms (lowercase start, alphanumeric body).
+    "[a-z][a-z0-9_]{0,10}".prop_map(|s| Term::Atom(Atom::from_utf8(s.as_bytes()).unwrap()))
+}
+
+fn small_integer_strategy() -> impl Strategy<Value = Term> {
+    (0u8..=255u8).prop_map(Term::SmallInteger)
+}
+
+fn integer_strategy() -> impl Strategy<Value = Term> {
+    // i32 range outside 0..=255
+    prop_oneof![
+        (256i32..=i32::MAX).prop_map(Term::Integer),
+        (i32::MIN..=-1i32).prop_map(Term::Integer),
+    ]
+}
+
+fn bigint_strategy() -> impl Strategy<Value = Term> {
+    // Positive and negative bignums: values i32::MAX + 1 up to 2^40.
+    prop_oneof![
+        (2_147_483_648i64..=1_099_511_627_775i64).prop_map(|v| {
+            let mut digits = Vec::new();
+            let mut mag = v as u64;
+            while mag > 0 {
+                digits.push((mag & 0xFF) as u8);
+                mag >>= 8;
+            }
+            Term::BigInt(BigInt {
+                sign: Sign::Positive,
+                digits,
+            })
+        }),
+        (-1_099_511_627_775i64..=-2_147_483_649i64).prop_map(|v| {
+            let mut digits = Vec::new();
+            let mut mag = (-v) as u64;
+            while mag > 0 {
+                digits.push((mag & 0xFF) as u8);
+                mag >>= 8;
+            }
+            Term::BigInt(BigInt {
+                sign: Sign::Negative,
+                digits,
+            })
+        }),
+    ]
+}
+
+fn float_strategy() -> impl Strategy<Value = Term> {
+    // Only finite floats; avoid NaN/Inf which EtfFloat rejects.
+    // Use a range that avoids pathological formatting.
+    (-1e15f64..=1e15f64)
+        .prop_filter("must be finite", |f| f.is_finite())
+        .prop_map(|f| Term::Float(EtfFloat::try_from(f).unwrap()))
+}
+
+fn binary_strategy() -> impl Strategy<Value = Term> {
+    proptest::collection::vec(any::<u8>(), 0..MAX_SIZE).prop_map(Term::Binary)
+}
+
+fn nil_strategy() -> impl Strategy<Value = Term> {
+    Just(Term::Nil)
+}
+
+/// Leaf term (no recursion).
+fn leaf_strategy() -> impl Strategy<Value = Term> {
+    prop_oneof![
+        atom_strategy(),
+        small_integer_strategy(),
+        integer_strategy(),
+        bigint_strategy(),
+        float_strategy(),
+        binary_strategy(),
+        nil_strategy(),
+    ]
+}
+
+/// Recursive term strategy with bounded depth.
+fn term_strategy() -> impl Strategy<Value = Term> {
+    leaf_strategy().prop_recursive(MAX_DEPTH, 64, MAX_SIZE as u32, |inner| {
+        prop_oneof![
+            // Tuple
+            proptest::collection::vec(inner.clone(), 0..MAX_SIZE).prop_map(Term::Tuple),
+            // Proper list
+            proptest::collection::vec(inner.clone(), 1..MAX_SIZE).prop_map(|elements| {
+                Term::List {
+                    elements,
+                    tail: Box::new(Term::Nil),
+                }
+            }),
+            // Improper list
+            (
+                proptest::collection::vec(inner.clone(), 1..MAX_SIZE),
+                inner.clone()
+            )
+                .prop_map(|(elements, tail)| Term::List {
+                    elements,
+                    tail: Box::new(tail),
+                }),
+        ]
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Round-trip property
+// ---------------------------------------------------------------------------
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(500))]
+
+    #[test]
+    fn round_trip(term in term_strategy()) {
+        let printed = print_term(&term);
+        // Append period so parse_term can consume it.
+        let source = format!("{printed}.");
+        let parsed = parse_term(source.as_bytes());
+        prop_assert!(
+            parsed.as_ref() == Ok(&term),
+            "round-trip failed: printed={:?} parsed={:?}",
+            printed,
+            parsed,
+        );
+    }
+}

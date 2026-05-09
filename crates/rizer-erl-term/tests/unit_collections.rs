@@ -1,0 +1,223 @@
+//! Unit tests for tuples, lists (proper/improper/nested), and maps.
+
+use rizer_erl_term::{ParseErrorKind, Term, parse_term};
+use rizer_symbols::Atom;
+
+fn atom(s: &str) -> Term {
+    Term::Atom(Atom::from_utf8(s.as_bytes()).unwrap())
+}
+
+fn int(v: u8) -> Term {
+    Term::SmallInteger(v)
+}
+
+// ---------------------------------------------------------------------------
+// Tuples
+// ---------------------------------------------------------------------------
+
+#[test]
+fn tuple_empty() {
+    assert_eq!(parse_term(b"{}."), Ok(Term::Tuple(vec![])));
+}
+
+#[test]
+fn tuple_one_element() {
+    assert_eq!(parse_term(b"{ok}."), Ok(Term::Tuple(vec![atom("ok")])));
+}
+
+#[test]
+fn tuple_two_elements() {
+    assert_eq!(
+        parse_term(b"{ok, 42}."),
+        Ok(Term::Tuple(vec![atom("ok"), int(42)]))
+    );
+}
+
+#[test]
+fn tuple_four_elements() {
+    assert_eq!(
+        parse_term(b"{a, b, c, d}."),
+        Ok(Term::Tuple(vec![
+            atom("a"),
+            atom("b"),
+            atom("c"),
+            atom("d")
+        ]))
+    );
+}
+
+#[test]
+fn tuple_nested() {
+    let inner1 = Term::Tuple(vec![int(1), int(2)]);
+    let inner2 = Term::Tuple(vec![int(3), int(4)]);
+    assert_eq!(
+        parse_term(b"{{1, 2}, {3, 4}}."),
+        Ok(Term::Tuple(vec![inner1, inner2]))
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Lists
+// ---------------------------------------------------------------------------
+
+#[test]
+fn list_empty() {
+    assert_eq!(parse_term(b"[]."), Ok(Term::Nil));
+}
+
+#[test]
+fn list_single_element() {
+    assert_eq!(
+        parse_term(b"[1]."),
+        Ok(Term::List {
+            elements: vec![int(1)],
+            tail: Box::new(Term::Nil),
+        })
+    );
+}
+
+#[test]
+fn list_three_elements() {
+    assert_eq!(
+        parse_term(b"[1, 2, 3]."),
+        Ok(Term::List {
+            elements: vec![int(1), int(2), int(3)],
+            tail: Box::new(Term::Nil),
+        })
+    );
+}
+
+#[test]
+fn list_improper() {
+    assert_eq!(
+        parse_term(b"[1 | 2]."),
+        Ok(Term::List {
+            elements: vec![int(1)],
+            tail: Box::new(int(2)),
+        })
+    );
+}
+
+#[test]
+fn list_two_elements_improper() {
+    assert_eq!(
+        parse_term(b"[a, b | c]."),
+        Ok(Term::List {
+            elements: vec![atom("a"), atom("b")],
+            tail: Box::new(atom("c")),
+        })
+    );
+}
+
+#[test]
+fn list_nested() {
+    // [1, [2, [3]]] parses as [1, [2, [3]]] where [3] is a proper list.
+    let innermost = Term::List {
+        elements: vec![int(3)],
+        tail: Box::new(Term::Nil),
+    };
+    let middle = Term::List {
+        elements: vec![int(2), innermost],
+        tail: Box::new(Term::Nil),
+    };
+    assert_eq!(
+        parse_term(b"[1, [2, [3]]]."),
+        Ok(Term::List {
+            elements: vec![int(1), middle],
+            tail: Box::new(Term::Nil),
+        })
+    );
+}
+
+#[test]
+fn list_proper_with_nil_tail() {
+    // [a, b | []] is the same as [a, b]
+    let t = parse_term(b"[a, b | []].").unwrap();
+    assert_eq!(
+        t,
+        Term::List {
+            elements: vec![atom("a"), atom("b")],
+            tail: Box::new(Term::Nil),
+        }
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Maps
+// ---------------------------------------------------------------------------
+
+#[test]
+fn map_empty() {
+    assert_eq!(parse_term(b"#{}."), Ok(Term::Map(vec![])));
+}
+
+#[test]
+fn map_single_entry() {
+    assert_eq!(
+        parse_term(b"#{foo => 1}."),
+        Ok(Term::Map(vec![(atom("foo"), int(1))]))
+    );
+}
+
+#[test]
+fn map_two_entries() {
+    assert_eq!(
+        parse_term(b"#{1 => 2, 3 => 4}."),
+        Ok(Term::Map(vec![(int(1), int(2)), (int(3), int(4))]))
+    );
+}
+
+#[test]
+fn map_atom_keys() {
+    assert_eq!(
+        parse_term(b"#{a => b, c => d}."),
+        Ok(Term::Map(vec![
+            (atom("a"), atom("b")),
+            (atom("c"), atom("d"))
+        ]))
+    );
+}
+
+#[test]
+fn map_nested_value() {
+    assert_eq!(
+        parse_term(b"#{ok => {1, 2}}."),
+        Ok(Term::Map(vec![(
+            atom("ok"),
+            Term::Tuple(vec![int(1), int(2)])
+        )]))
+    );
+}
+
+#[test]
+fn map_duplicate_key_rejected() {
+    let err = parse_term(b"#{a => 1, a => 2}.").unwrap_err();
+    assert!(
+        matches!(err.kind, ParseErrorKind::BadMapKeyDuplicate { .. }),
+        "expected BadMapKeyDuplicate, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Mixed nested
+// ---------------------------------------------------------------------------
+
+#[test]
+fn mixed_tuple_list_binary() {
+    let t = parse_term(b"{[1, 2], #{a => b}, <<\"binary\">>}.").unwrap();
+    assert!(matches!(t, Term::Tuple(_)));
+}
+
+#[test]
+fn list_of_tuples() {
+    assert_eq!(
+        parse_term(b"[{ok, 1}, {error, 2}]."),
+        Ok(Term::List {
+            elements: vec![
+                Term::Tuple(vec![atom("ok"), int(1)]),
+                Term::Tuple(vec![atom("error"), int(2)]),
+            ],
+            tail: Box::new(Term::Nil),
+        })
+    );
+}

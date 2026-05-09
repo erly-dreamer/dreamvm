@@ -1,0 +1,321 @@
+# inputs.toml -- curated erl-term oracle inputs.
+#
+# Each entry provides a source-text snippet that OTP's erl_parse:parse_term/1
+# can handle. The probe runs each snippet through OTP and emits ETF hex.
+#
+# Adding an input here, then running `cargo xtask gen-erl-term-oracle`, is
+# the only sanctioned way to grow the committed oracle. See ADR 0008.
+
+# ---------------------------------------------------------------------------
+# Atoms: bare and quoted
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "atom: foo"
+source = "foo"
+
+[[input]]
+description = "atom: ok"
+source = "ok"
+
+[[input]]
+description = "atom: empty"
+source = "''"
+
+[[input]]
+description = "atom: quoted with space"
+source = "'Hello World'"
+
+[[input]]
+description = "atom: true"
+source = "true"
+
+[[input]]
+description = "atom: false"
+source = "false"
+
+[[input]]
+description = "atom: quoted with backslash"
+source = "'a\\\\b'"
+
+[[input]]
+description = "atom: quoted with newline escape"
+source = "'a\\nb'"
+
+[[input]]
+description = "atom: quoted with single-quote escape"
+source = "'it\\'s'"
+
+[[input]]
+description = "atom: quoted with hex escape"
+source = "'\\x41'"
+
+[[input]]
+description = "atom: quoted with octal escape"
+source = "'\\101'"
+
+# ---------------------------------------------------------------------------
+# Integers
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "integer: 0"
+source = "0"
+
+[[input]]
+description = "integer: 42"
+source = "42"
+
+[[input]]
+description = "integer: 255 (SmallInteger max)"
+source = "255"
+
+[[input]]
+description = "integer: 256 (Integer, first above small)"
+source = "256"
+
+[[input]]
+description = "integer: -1"
+source = "-1"
+
+[[input]]
+description = "integer: i32::MAX"
+source = "2147483647"
+
+[[input]]
+description = "integer: i32::MIN"
+source = "-2147483648"
+
+[[input]]
+description = "integer: i32::MAX+1 (BigInt)"
+source = "2147483648"
+
+[[input]]
+description = "integer: i32::MIN-1 (BigInt negative)"
+source = "-2147483649"
+
+[[input]]
+description = "integer: large positive bignum"
+source = "5000000000"
+
+[[input]]
+description = "integer: large negative bignum"
+source = "-5000000000"
+
+[[input]]
+description = "integer: base 16 upper"
+source = "16#FF"
+
+[[input]]
+description = "integer: base 16 lower"
+source = "16#ff"
+
+[[input]]
+description = "integer: base 16 256"
+source = "16#100"
+
+[[input]]
+description = "integer: base 2"
+source = "2#101010"
+
+[[input]]
+description = "integer: base 8"
+source = "8#377"
+
+[[input]]
+description = "integer: base 36"
+source = "36#z"
+
+[[input]]
+description = "integer: negative hex"
+source = "-16#FF"
+
+# ---------------------------------------------------------------------------
+# Floats
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "float: 3.14"
+source = "3.14"
+
+[[input]]
+description = "float: 0.0"
+source = "0.0"
+
+[[input]]
+description = "float: -1.5"
+source = "-1.5"
+
+[[input]]
+description = "float: -0.0"
+source = "-0.0"
+
+[[input]]
+description = "float: 1.0e-300"
+source = "1.0e-300"
+
+[[input]]
+description = "float: scientific 1.5e10"
+source = "1.5e10"
+
+# ---------------------------------------------------------------------------
+# Strings (charlists)
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "string: empty"
+source = "\"\""
+
+[[input]]
+description = "string: hello"
+source = "\"hello\""
+
+[[input]]
+description = "string: with newline escape"
+source = "\"a\\nb\""
+
+[[input]]
+description = "string: with tab escape"
+source = "\"a\\tb\""
+
+[[input]]
+description = "string: hex escape \\x41"
+source = "\"\\x41\""
+
+[[input]]
+description = "string: octal escape \\101"
+source = "\"\\101\""
+
+# ---------------------------------------------------------------------------
+# Char literals
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "char: $a"
+source = "$a"
+
+[[input]]
+description = "char: $\\n"
+source = "$\\n"
+
+[[input]]
+description = "char: $\\t"
+source = "$\\t"
+
+[[input]]
+description = "char: $\\377 (255)"
+source = "$\\377"
+
+# ---------------------------------------------------------------------------
+# Binaries
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "binary: empty"
+source = "<<>>"
+
+[[input]]
+description = "binary: single byte"
+source = "<<255>>"
+
+[[input]]
+description = "binary: multiple bytes"
+source = "<<1,2,3>>"
+
+[[input]]
+description = "binary: string form"
+source = "<<\"hello\">>"
+
+[[input]]
+description = "binary: string /utf8"
+source = "<<\"hello\"/utf8>>"
+
+[[input]]
+description = "binary: explicit 16-bit size"
+source = "<<256:16>>"
+
+# ---------------------------------------------------------------------------
+# Tuples
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "tuple: empty"
+source = "{}"
+
+[[input]]
+description = "tuple: {ok}"
+source = "{ok}"
+
+[[input]]
+description = "tuple: {ok, 42}"
+source = "{ok, 42}"
+
+[[input]]
+description = "tuple: nested"
+source = "{{1, 2}, {3, 4}}"
+
+# ---------------------------------------------------------------------------
+# Lists
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "list: empty"
+source = "[]"
+
+[[input]]
+description = "list: single element"
+source = "[1]"
+
+[[input]]
+description = "list: three elements"
+source = "[1, 2, 3]"
+
+[[input]]
+description = "list: improper"
+source = "[1 | 2]"
+
+[[input]]
+description = "list: nested"
+source = "[1, [2, [3]]]"
+
+# ---------------------------------------------------------------------------
+# Maps
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "map: empty"
+source = "#{}"
+
+[[input]]
+description = "map: single entry"
+source = "#{foo => 1}"
+
+[[input]]
+description = "map: two entries"
+source = "#{1 => 2, 3 => 4}"
+
+[[input]]
+description = "map: atom keys"
+source = "#{a => b, c => d}"
+
+# ---------------------------------------------------------------------------
+# Comments
+# ---------------------------------------------------------------------------
+# Note: multi-line sources with embedded newlines cannot be passed via the
+# single-line probe protocol. Comment tests are covered by unit tests in Rust.
+# The probe verifies comment-stripping with a single-token source that has
+# no comments (comments in erl_scan are stripped before parse_term).
+
+# (no comment oracle entries -- covered by unit tests)
+
+# ---------------------------------------------------------------------------
+# Multi-element tuples (the appup/relup shape)
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "tuple: 3-element vsn tuple"
+source = "{\"1.0\", [], []}"
+
+[[input]]
+description = "tuple: appup-like nested"
+source = "{\"1.0\", [{\"0.9\", []}], [{\"0.9\", []}]}"

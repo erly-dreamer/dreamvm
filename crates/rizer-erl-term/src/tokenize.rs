@@ -1,0 +1,753 @@
+//! Lexer: produces a `Vec<Token>` from Erlang source bytes.
+//!
+//! Covers only the token shapes that appear in `file:consult/1`-acceptable
+//! source: atoms, integers (decimal and base-prefixed), floats, strings,
+//! char literals, punctuation (`{`, `}`, `[`, `]`, `<<`, `>>`, `#`, `=>`,
+//! `,`, `|`, `.`), and the `fun` keyword (for export-form detection).
+//! Comments (`%...` to EOL) are stripped during tokenisation.
+//!
+//! Position tracking: `line` and `col` are 1-indexed byte offsets.
+//! Newlines (`\n`, `\r\n`, `\r`) advance `line` and reset `col` to 1.
+//!
+//! Reference: `lib/stdlib/src/erl_scan.erl` in the OTP source tree.
+
+use crate::error::{ParseError, ParseErrorKind};
+
+/// A single lexical token with source position.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Token {
+    pub kind: TokenKind,
+    pub line: u32,
+    pub col: u32,
+}
+
+/// The shape of a token.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TokenKind {
+    /// An unquoted atom or keyword (lowercase start, `[a-zA-Z0-9_@]*`).
+    Atom(String),
+    /// A single-quoted atom (already unescaped).
+    QuotedAtom(String),
+    /// An integer literal (decimal or base-prefixed). Stored as raw string
+    /// so the parser can choose the right `Term` variant.
+    Integer(String),
+    /// A negative integer literal (`-NNN` or `-BASE#DIGITS`). Stored with
+    /// the minus sign included.
+    NegativeInteger(String),
+    /// A float literal. Stored as the raw source string.
+    Float(String),
+    /// A negative float literal (minus included).
+    NegativeFloat(String),
+    /// A double-quoted string (already unescaped, as Unicode codepoints).
+    ///
+    /// Each `u32` is a character's codepoint value. The parser converts
+    /// each one to `Term::SmallInteger` (0..=255) or `Term::Integer` (> 255).
+    StringLit(Vec<u32>),
+    /// A char literal (`$x`, `$\n`, etc.). Stored as the codepoint value.
+    CharLit(u32),
+    /// `{`
+    LBrace,
+    /// `}`
+    RBrace,
+    /// `[`
+    LBracket,
+    /// `]`
+    RBracket,
+    /// `<<`
+    LtLt,
+    /// `>>`
+    GtGt,
+    /// `#`
+    Hash,
+    /// `=>`
+    FatArrow,
+    /// `,`
+    Comma,
+    /// `|`
+    Pipe,
+    /// `.` (top-level term terminator)
+    Dot,
+    /// `:` (used in `fun M:F/A`)
+    Colon,
+    /// `/` (used in `fun M:F/A` and binary size specs)
+    Slash,
+    /// `fun`
+    Fun,
+    /// `>` (used in bit-size specs after `:`)
+    Gt,
+    /// `:=` (map update, not supported but tokenised to give a better error)
+    ColonEq,
+}
+
+/// Tokenise `source` into a list of tokens.
+///
+/// Returns `Err(ParseError)` on the first unrecoverable lex error.
+pub fn tokenize(source: &[u8]) -> Result<Vec<Token>, ParseError> {
+    let text = core::str::from_utf8(source).map_err(|e| ParseError {
+        line: 1,
+        col: 1,
+        kind: ParseErrorKind::InvalidUtf8 {
+            detail: e.to_string(),
+        },
+    })?;
+
+    let mut lex = Lexer::new(text);
+    lex.run()
+}
+
+// ---------------------------------------------------------------------------
+// Lexer internals
+// ---------------------------------------------------------------------------
+
+struct Lexer {
+    pos: usize,
+    line: u32,
+    col: u32,
+    char_vec: Vec<char>,
+}
+
+impl Lexer {
+    fn new(text: &str) -> Self {
+        let char_vec: Vec<char> = text.chars().collect();
+        Lexer {
+            pos: 0,
+            line: 1,
+            col: 1,
+            char_vec,
+        }
+    }
+
+    fn peek(&self) -> Option<char> {
+        self.char_vec.get(self.pos).copied()
+    }
+
+    fn peek2(&self) -> Option<char> {
+        self.char_vec.get(self.pos + 1).copied()
+    }
+
+    fn advance(&mut self) -> Option<char> {
+        let c = self.char_vec.get(self.pos).copied()?;
+        self.pos += 1;
+        if c == '\n' {
+            self.line += 1;
+            self.col = 1;
+        } else if c == '\r' {
+            // \r\n is treated as one newline; bare \r also advances line.
+            self.line += 1;
+            self.col = 1;
+            // consume the \n of \r\n if present
+            if self.char_vec.get(self.pos) == Some(&'\n') {
+                self.pos += 1;
+            }
+        } else {
+            self.col += 1;
+        }
+        Some(c)
+    }
+
+    fn cur_pos(&self) -> (u32, u32) {
+        (self.line, self.col)
+    }
+
+    fn err(&self, kind: ParseErrorKind) -> ParseError {
+        let (line, col) = self.cur_pos();
+        ParseError { line, col, kind }
+    }
+
+    fn err_at(&self, line: u32, col: u32, kind: ParseErrorKind) -> ParseError {
+        ParseError { line, col, kind }
+    }
+
+    fn run(&mut self) -> Result<Vec<Token>, ParseError> {
+        let mut tokens = Vec::new();
+        loop {
+            self.skip_whitespace_and_comments();
+            let Some(c) = self.peek() else { break };
+            let (line, col) = self.cur_pos();
+            let kind = self.lex_one(c)?;
+            tokens.push(Token { kind, line, col });
+        }
+        Ok(tokens)
+    }
+
+    fn skip_whitespace_and_comments(&mut self) {
+        loop {
+            match self.peek() {
+                Some('%') => {
+                    // comment: skip to end of line
+                    while let Some(c) = self.advance() {
+                        if c == '\n' || c == '\r' {
+                            break;
+                        }
+                    }
+                }
+                Some(c) if c.is_ascii_whitespace() || c == '\n' || c == '\r' => {
+                    self.advance();
+                }
+                _ => break,
+            }
+        }
+    }
+
+    fn lex_one(&mut self, c: char) -> Result<TokenKind, ParseError> {
+        match c {
+            '{' => {
+                self.advance();
+                Ok(TokenKind::LBrace)
+            }
+            '}' => {
+                self.advance();
+                Ok(TokenKind::RBrace)
+            }
+            '[' => {
+                self.advance();
+                Ok(TokenKind::LBracket)
+            }
+            ']' => {
+                self.advance();
+                Ok(TokenKind::RBracket)
+            }
+            '#' => {
+                self.advance();
+                Ok(TokenKind::Hash)
+            }
+            ',' => {
+                self.advance();
+                Ok(TokenKind::Comma)
+            }
+            '|' => {
+                self.advance();
+                Ok(TokenKind::Pipe)
+            }
+            '/' => {
+                self.advance();
+                Ok(TokenKind::Slash)
+            }
+            '>' => {
+                self.advance();
+                if self.peek() == Some('>') {
+                    self.advance();
+                    Ok(TokenKind::GtGt)
+                } else {
+                    Ok(TokenKind::Gt)
+                }
+            }
+            '<' => {
+                self.advance();
+                if self.peek() == Some('<') {
+                    self.advance();
+                    Ok(TokenKind::LtLt)
+                } else {
+                    let (line, col) = self.cur_pos();
+                    Err(self.err_at(
+                        line,
+                        col,
+                        ParseErrorKind::UnexpectedToken {
+                            expected: "<<",
+                            found: "<".to_string(),
+                        },
+                    ))
+                }
+            }
+            '.' => {
+                self.advance();
+                Ok(TokenKind::Dot)
+            }
+            ':' => {
+                self.advance();
+                if self.peek() == Some('=') {
+                    self.advance();
+                    Ok(TokenKind::ColonEq)
+                } else {
+                    Ok(TokenKind::Colon)
+                }
+            }
+            '=' => {
+                self.advance();
+                if self.peek() == Some('>') {
+                    self.advance();
+                    Ok(TokenKind::FatArrow)
+                } else {
+                    let (line, col) = self.cur_pos();
+                    Err(self.err_at(
+                        line,
+                        col,
+                        ParseErrorKind::UnexpectedToken {
+                            expected: "=>",
+                            found: "=".to_string(),
+                        },
+                    ))
+                }
+            }
+            '-' => self.lex_negative(),
+            '"' => self.lex_string(),
+            '\'' => self.lex_quoted_atom(),
+            '$' => self.lex_char(),
+            '0'..='9' => self.lex_number(),
+            c if c.is_ascii_lowercase() => self.lex_atom(),
+            c if c.is_ascii_uppercase() || c == '_' => {
+                // Variable or _ -- surface as UnsupportedSyntax
+                self.advance();
+                // consume rest of ident
+                while let Some(c) = self.peek() {
+                    if c.is_alphanumeric() || c == '_' || c == '@' {
+                        self.advance();
+                    } else {
+                        break;
+                    }
+                }
+                Err(self.err(ParseErrorKind::UnsupportedSyntax { shape: "variable" }))
+            }
+            other => {
+                self.advance();
+                Err(self.err(ParseErrorKind::UnexpectedToken {
+                    expected: "term",
+                    found: other.to_string(),
+                }))
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Negative numbers
+    // -----------------------------------------------------------------------
+
+    fn lex_negative(&mut self) -> Result<TokenKind, ParseError> {
+        self.advance(); // consume '-'
+        match self.peek() {
+            Some(c) if c.is_ascii_digit() => {
+                let inner = self.lex_number_raw()?;
+                let with_sign = format!("-{inner}");
+                if inner.contains('.') || inner.contains('e') || inner.contains('E') {
+                    Ok(TokenKind::NegativeFloat(with_sign))
+                } else {
+                    Ok(TokenKind::NegativeInteger(with_sign))
+                }
+            }
+            _ => {
+                // bare '-' is not a valid term token in this context
+                Err(self.err(ParseErrorKind::UnexpectedToken {
+                    expected: "integer or float after -",
+                    found: "-".to_string(),
+                }))
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Numbers
+    // -----------------------------------------------------------------------
+
+    fn lex_number(&mut self) -> Result<TokenKind, ParseError> {
+        let raw = self.lex_number_raw()?;
+        if raw.contains('.') || raw.contains('e') || raw.contains('E') {
+            Ok(TokenKind::Float(raw))
+        } else {
+            Ok(TokenKind::Integer(raw))
+        }
+    }
+
+    /// Scan the raw text of an integer or float literal (no leading `-`).
+    fn lex_number_raw(&mut self) -> Result<String, ParseError> {
+        let mut s = String::new();
+        // Collect leading digits.
+        while let Some(c) = self.peek() {
+            if c.is_ascii_digit() {
+                s.push(c);
+                self.advance();
+            } else {
+                break;
+            }
+        }
+        // Check for base-prefixed integer: NNN#DIGITS
+        if self.peek() == Some('#') {
+            s.push('#');
+            self.advance();
+            // Collect base digits (alphanumeric).
+            let mut has_digits = false;
+            while let Some(c) = self.peek() {
+                if c.is_alphanumeric() {
+                    s.push(c);
+                    self.advance();
+                    has_digits = true;
+                } else {
+                    break;
+                }
+            }
+            if !has_digits {
+                return Err(self.err(ParseErrorKind::BadInteger {
+                    detail: format!("base-prefixed integer missing digits: {s}"),
+                }));
+            }
+            return Ok(s);
+        }
+        // Check for float: decimal point followed by digit.
+        if self.peek() == Some('.') && self.peek2().is_some_and(|c| c.is_ascii_digit()) {
+            s.push('.');
+            self.advance();
+            while let Some(c) = self.peek() {
+                if c.is_ascii_digit() {
+                    s.push(c);
+                    self.advance();
+                } else {
+                    break;
+                }
+            }
+            // Optional exponent.
+            if matches!(self.peek(), Some('e') | Some('E')) {
+                s.push(self.advance().unwrap());
+                if matches!(self.peek(), Some('+') | Some('-')) {
+                    s.push(self.advance().unwrap());
+                }
+                let mut has_exp_digits = false;
+                while let Some(c) = self.peek() {
+                    if c.is_ascii_digit() {
+                        s.push(c);
+                        self.advance();
+                        has_exp_digits = true;
+                    } else {
+                        break;
+                    }
+                }
+                if !has_exp_digits {
+                    return Err(self.err(ParseErrorKind::BadFloat {
+                        detail: format!("float exponent missing digits: {s}"),
+                    }));
+                }
+            }
+        }
+        Ok(s)
+    }
+
+    // -----------------------------------------------------------------------
+    // Atoms
+    // -----------------------------------------------------------------------
+
+    fn lex_atom(&mut self) -> Result<TokenKind, ParseError> {
+        let mut s = String::new();
+        while let Some(c) = self.peek() {
+            if c.is_alphanumeric() || c == '_' || c == '@' {
+                s.push(c);
+                self.advance();
+            } else {
+                break;
+            }
+        }
+        // 'fun' is the only keyword we need to distinguish.
+        if s == "fun" {
+            return Ok(TokenKind::Fun);
+        }
+        Ok(TokenKind::Atom(s))
+    }
+
+    fn lex_quoted_atom(&mut self) -> Result<TokenKind, ParseError> {
+        let (start_line, start_col) = self.cur_pos();
+        self.advance(); // consume opening '
+        let mut s = Vec::<u8>::new();
+        loop {
+            match self.advance() {
+                None => {
+                    return Err(self.err_at(
+                        start_line,
+                        start_col,
+                        ParseErrorKind::UnterminatedAtom,
+                    ));
+                }
+                Some('\'') => break,
+                Some('\\') => {
+                    let byte = self.parse_escape().map_err(|e| ParseError {
+                        line: e.line,
+                        col: e.col,
+                        kind: match e.kind {
+                            ParseErrorKind::BadStringEscape { detail } => {
+                                ParseErrorKind::BadAtomEscape { detail }
+                            }
+                            other => other,
+                        },
+                    })?;
+                    // Escape may produce multi-byte UTF-8 for high codepoints.
+                    encode_codepoint(byte, &mut s);
+                }
+                Some(c) => {
+                    encode_char_utf8(c, &mut s);
+                }
+            }
+        }
+        let name = String::from_utf8(s).map_err(|e| ParseError {
+            line: start_line,
+            col: start_col,
+            kind: ParseErrorKind::InvalidUtf8 {
+                detail: e.to_string(),
+            },
+        })?;
+        // OTP: atom length is capped at 255 bytes (UTF-8).
+        if name.len() > 255 {
+            return Err(self.err_at(
+                start_line,
+                start_col,
+                ParseErrorKind::AtomTooLong {
+                    detail: format!("atom '{name}' is {} bytes, max 255", name.len()),
+                },
+            ));
+        }
+        Ok(TokenKind::QuotedAtom(name))
+    }
+
+    // -----------------------------------------------------------------------
+    // Strings
+    // -----------------------------------------------------------------------
+
+    fn lex_string(&mut self) -> Result<TokenKind, ParseError> {
+        let (start_line, start_col) = self.cur_pos();
+        self.advance(); // consume opening "
+        let mut codepoints = Vec::<u32>::new();
+        loop {
+            match self.advance() {
+                None => {
+                    return Err(self.err_at(
+                        start_line,
+                        start_col,
+                        ParseErrorKind::UnterminatedString,
+                    ));
+                }
+                Some('"') => break,
+                Some('\\') => {
+                    let cp = self.parse_escape()?;
+                    codepoints.push(cp);
+                }
+                Some(c) => {
+                    codepoints.push(c as u32);
+                }
+            }
+        }
+        Ok(TokenKind::StringLit(codepoints))
+    }
+
+    // -----------------------------------------------------------------------
+    // Char literals
+    // -----------------------------------------------------------------------
+
+    fn lex_char(&mut self) -> Result<TokenKind, ParseError> {
+        let (start_line, start_col) = self.cur_pos();
+        self.advance(); // consume '$'
+        match self.advance() {
+            None => Err(self.err_at(
+                start_line,
+                start_col,
+                ParseErrorKind::BadCharEscape {
+                    detail: "$ at end of input".to_string(),
+                },
+            )),
+            Some('\\') => {
+                let cp = self.parse_escape().map_err(|e| ParseError {
+                    line: e.line,
+                    col: e.col,
+                    kind: match e.kind {
+                        ParseErrorKind::BadStringEscape { detail } => {
+                            ParseErrorKind::BadCharEscape { detail }
+                        }
+                        other => other,
+                    },
+                })?;
+                Ok(TokenKind::CharLit(cp))
+            }
+            Some(c) => Ok(TokenKind::CharLit(c as u32)),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Escape sequences (shared by strings, atoms, chars)
+    // -----------------------------------------------------------------------
+
+    /// Parse an escape sequence after `\` has been consumed.
+    /// Returns the Unicode codepoint value.
+    fn parse_escape(&mut self) -> Result<u32, ParseError> {
+        let (line, col) = self.cur_pos();
+        match self.advance() {
+            None => Err(self.err_at(
+                line,
+                col,
+                ParseErrorKind::BadStringEscape {
+                    detail: "\\ at end of input".to_string(),
+                },
+            )),
+            Some('n') => Ok(b'\n' as u32),
+            Some('t') => Ok(b'\t' as u32),
+            Some('r') => Ok(b'\r' as u32),
+            Some('b') => Ok(8u32),   // backspace
+            Some('f') => Ok(12u32),  // form feed
+            Some('v') => Ok(11u32),  // vertical tab
+            Some('e') => Ok(27u32),  // escape (ESC) -- erl_scan.erl::escape_char/1
+            Some('s') => Ok(32u32),  // space (SPC) -- erl_scan.erl::escape_char/1
+            Some('d') => Ok(127u32), // delete (DEL) -- erl_scan.erl::escape_char/1
+            Some('\\') => Ok(b'\\' as u32),
+            Some('\'') => Ok(b'\'' as u32),
+            Some('"') => Ok(b'"' as u32),
+            Some('^') => {
+                // Control character: \^X where X is '@'..='_' or 'a'..='z'
+                match self.advance() {
+                    None => Err(self.err_at(
+                        line,
+                        col,
+                        ParseErrorKind::BadStringEscape {
+                            detail: "\\^ at end of input".to_string(),
+                        },
+                    )),
+                    Some(c) if ('@'..='_').contains(&c) => Ok((c as u32) - ('@' as u32)),
+                    Some(c) if c.is_ascii_lowercase() => Ok((c as u32) - ('a' as u32) + 1),
+                    Some(c) => Err(self.err_at(
+                        line,
+                        col,
+                        ParseErrorKind::BadStringEscape {
+                            detail: format!("invalid control character in \\^{c}"),
+                        },
+                    )),
+                }
+            }
+            Some('x') => {
+                // \xhh or \x{HHHH}
+                match self.peek() {
+                    Some('{') => {
+                        self.advance(); // consume '{'
+                        let mut hex = String::new();
+                        loop {
+                            match self.peek() {
+                                Some('}') => {
+                                    self.advance();
+                                    break;
+                                }
+                                Some(c) if c.is_ascii_hexdigit() => {
+                                    hex.push(c);
+                                    self.advance();
+                                }
+                                Some(c) => {
+                                    return Err(self.err_at(
+                                        line,
+                                        col,
+                                        ParseErrorKind::BadStringEscape {
+                                            detail: format!(
+                                                "invalid hex digit '{c}' in \\x{{...}}"
+                                            ),
+                                        },
+                                    ));
+                                }
+                                None => {
+                                    return Err(self.err_at(
+                                        line,
+                                        col,
+                                        ParseErrorKind::BadStringEscape {
+                                            detail: "unterminated \\x{...} escape".to_string(),
+                                        },
+                                    ));
+                                }
+                            }
+                        }
+                        if hex.is_empty() {
+                            return Err(self.err_at(
+                                line,
+                                col,
+                                ParseErrorKind::BadStringEscape {
+                                    detail: "empty \\x{} escape".to_string(),
+                                },
+                            ));
+                        }
+                        u32::from_str_radix(&hex, 16).map_err(|_| {
+                            self.err_at(
+                                line,
+                                col,
+                                ParseErrorKind::BadStringEscape {
+                                    detail: format!("\\x{{{hex}}} is not a valid codepoint"),
+                                },
+                            )
+                        })
+                    }
+                    _ => {
+                        // \xhh -- exactly 2 hex digits
+                        let mut hex = String::new();
+                        for _ in 0..2 {
+                            match self.peek() {
+                                Some(c) if c.is_ascii_hexdigit() => {
+                                    hex.push(c);
+                                    self.advance();
+                                }
+                                Some(c) => {
+                                    return Err(self.err_at(
+                                        line,
+                                        col,
+                                        ParseErrorKind::BadStringEscape {
+                                            detail: format!(
+                                                "expected hex digit in \\xhh, got '{c}'"
+                                            ),
+                                        },
+                                    ));
+                                }
+                                None => {
+                                    return Err(self.err_at(
+                                        line,
+                                        col,
+                                        ParseErrorKind::BadStringEscape {
+                                            detail: "\\xhh escape truncated at EOF".to_string(),
+                                        },
+                                    ));
+                                }
+                            }
+                        }
+                        Ok(u8::from_str_radix(&hex, 16).unwrap() as u32)
+                    }
+                }
+            }
+            Some(c) if ('0'..='7').contains(&c) => {
+                // Octal: 1-3 digits
+                let mut octal = String::new();
+                octal.push(c);
+                for _ in 0..2 {
+                    match self.peek() {
+                        Some(d) if ('0'..='7').contains(&d) => {
+                            octal.push(d);
+                            self.advance();
+                        }
+                        _ => break,
+                    }
+                }
+                let val = u32::from_str_radix(&octal, 8).map_err(|_| {
+                    self.err_at(
+                        line,
+                        col,
+                        ParseErrorKind::BadStringEscape {
+                            detail: format!("octal escape \\{octal} out of range"),
+                        },
+                    )
+                })?;
+                Ok(val)
+            }
+            Some(c) => {
+                // Unknown escape -- Erlang is lenient and treats \c as c.
+                // We follow the same rule for printable ASCII.
+                Ok(c as u32)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+/// Encode a Unicode codepoint into UTF-8 bytes.
+fn encode_codepoint(cp: u32, out: &mut Vec<u8>) {
+    if let Some(c) = char::from_u32(cp) {
+        let mut buf = [0u8; 4];
+        let s = c.encode_utf8(&mut buf);
+        out.extend_from_slice(s.as_bytes());
+    } else {
+        // Invalid codepoint: write the raw low byte (best-effort).
+        out.push((cp & 0xFF) as u8);
+    }
+}
+
+/// Encode a `char` into UTF-8 bytes appended to `out`.
+fn encode_char_utf8(c: char, out: &mut Vec<u8>) {
+    let mut buf = [0u8; 4];
+    let s = c.encode_utf8(&mut buf);
+    out.extend_from_slice(s.as_bytes());
+}

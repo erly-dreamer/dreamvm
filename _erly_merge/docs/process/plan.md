@@ -21,34 +21,35 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-`rizer-erl-term` skeleton + body. Layer 2 foundation crate
-parsing the `file:consult/1`-acceptable subset of Erlang
-source text into `rizer_etf::Term` values; serves rizer-
-appup, rizer-relup, rizer-release (and the anticipated
-rizer-app-resource) as the term-source-text foundation.
-Format-crate per ADR 0008/0010 -- ships its own oracle.
-Definition of done: scope doc landed, skeleton + body under
-`crates/rizer-erl-term/`, oracle regenerable via
-`cargo xtask gen-erl-term-oracle`, all five gates green,
-chunk-boundary review passed, roadmap row flipped to
-`ready (v0.1)`.
+`from_source_bytes` sweep across rizer-appup, rizer-relup,
+rizer-release. Each gains a `from_source_bytes(&[u8]) ->
+Result<Self, ...>` entry composing `rizer_erl_term::parse_term`
+with the existing `from_term`. Each consumer's scope doc
+updates the deferred source-bytes bullet to "shipped" and the
+print-then-parse proptest leg lights up where applicable.
+Definition of done: each of the three consumer crates exposes
+`from_source_bytes`, has a unit test exercising it on a real
+fixture's source text, and has its scope-doc deferred bullet
+removed (the deferral is no longer accurate).
+
+`rizer-erl-term` v0.1 closed: 138 tests, fresh-eyes review
+verdict "ship after small fixes" addressed in the same commit
+(OTP-defined `\e` / `\s` / `\d` escapes producing 27 / 32 / 127
+per `erl_scan.erl::escape_char/1`; `fun M:F/A` parsing removed
+since `Term::Export` is spec-prohibited; tests added for
+BadAtomEscape / BadStringEscape / BadCharEscape /
+BadFloat variants; spec doc tightened to reference the actual
+`rizer_etf::Term` variant names and `AtomTooLong` listed as a
+documented error variant).
 
 ## Up next
 
-- **`from_source_bytes` sweep across rizer-appup, rizer-relup,
-  rizer-release.** Each gains a `from_source_bytes(&[u8]) ->
-  Result<Self, ...>` entry that composes
-  `rizer_erl_term::parse_term` with the existing `from_term`.
-  Lands as a separate commit after rizer-erl-term v0.1
-  closes. Each consumer's scope doc updates the deferred
-  source-bytes bullet to "shipped" and the print-then-parse
-  proptest leg lights up.
 - **Atom-quoting predicate consolidation.** Four crates
   (rizer-erl-ast, rizer-spec, rizer-appup, rizer-erl-term)
   now ship an atom-quoting helper. Extracting to
-  rizer-symbols is the natural next step once rizer-erl-term
-  v0.1 lands. ADR 0004 territory (identity-types-live-once
-  applies to identity-related predicates as well).
+  rizer-symbols is the natural next step. ADR 0004 territory
+  (identity-types-live-once applies to identity-related
+  predicates as well).
 - **Phase 7 kickoff** -- `rizer-code-server-model` scope doc
   (paused; do not start without explicit go-ahead).
 

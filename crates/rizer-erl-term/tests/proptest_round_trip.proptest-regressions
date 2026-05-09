@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc cbeec57ff6560bfd17bd6441ad42155a08d64da644ac0ea67c89852a5fc45b80 # shrinks to term = List { elements: [List { elements: [Float(EtfFloat(-28285888404196.504))], tail: Atom(Atom { inner: "a" }) }], tail: Nil }

@@ -564,7 +564,7 @@ application surfaces.
 | `rizer-appup`                  | 3    | 6     | ready (v0.1) |
 | `rizer-relup`                  | 3    | 6     | ready (v0.1) |
 | `rizer-release`                | 3    | 6     | ready (v0.1) |
-| `rizer-erl-term`               | 2    | 6.5   | designed (scope doc landed) |
+| `rizer-erl-term`               | 2    | 6.5   | ready (v0.1) |
 | `rizer-code-server-model`      | 5    | 7     | not started |
 | `rizer-hcr-safety`             | 7    | 7     | not started |
 | `rizer-source`                 | 2    | 8     | anticipated |
