@@ -697,15 +697,34 @@ frame parsing), `rizer-erldist-blocking` (transport).
 **Consumer profile:** live monitoring tools, CI test-failure
 trace inspectors, interactive post-mortem tools.
 
+### `rizer-fprof`
+
+Read-only reader for fprof binary trace files
+(`fprof.trace` and peers). Composes
+`rizer-trace-events::frames` for the `dbg` binary framing
+and decodes the fprof-dialect terms (the 6-tuple call record
+carrying `{cp, CP}` is fprof-specific) locally.
+
+**Depends on:** `rizer-trace-events`, `rizer-etf`,
+`rizer-symbols`.
+
+**Consumer profile:** flamegraph exporters, custom timing
+dashboards, post-mortem profilers, per-MFA aggregations
+that want the parsed event stream rather than driving fprof
+through a subprocess.
+
+The aggregator (replicating `fprof:analyse/1`'s `(cnt, acc,
+own)` callgraph computation) and the analysis-text reader
+are deferred to a follow-on release with engineering
+reasons; see `docs/crates/rizer-fprof.md` Out-of-scope.
+
 ### `rizer-profiling`
 
-Output format readers for OTP's three profilers. Each produces
-structured Erlang terms; this crate parses those shapes into
-typed values.
+Output format readers for OTP's text-output profilers --
+`eprof` and `cprof`. fprof's analysis text (and its trace
+binary) live under `rizer-fprof`; this crate covers the
+remaining two.
 
-- **fprof:** `fprof:analyse([{dest, FileName}])` writes an
-  Erlang-term file; parsed into typed call-graph, process, and
-  entry values. Reference: `lib/tools/src/fprof.erl`.
 - **eprof:** `eprof:analyze(procs, [{dest, File}])` writes per-
   process timing data; parsed into typed per-function timing
   values. Reference: `lib/tools/src/eprof.erl`.
@@ -715,8 +734,9 @@ typed values.
 
 **Depends on:** `rizer-erl-term`.
 
-**Consumer profile:** performance analysis tooling, flamegraph
-generators, regression detectors, profiling result aggregators.
+**Consumer profile:** performance analysis tooling, regression
+detectors, profiling result aggregators that want eprof/cprof
+data alongside fprof recordings.
 
 ### `rizer-project-probe`
 
@@ -936,6 +956,7 @@ crates. See that section for scope and consumer profiles.
 | `rizer-disk-log`               | 2    | 9     | v0.1 ready  |
 | `rizer-mnesia`                 | 3    | 9     | v0.1 ready  |
 | `rizer-ttb`                    | 4    | 9     | v0.1 ready  |
+| `rizer-fprof`                  | 3    | 9     | v0.1 ready  |
 | `rizer-tracer-client`          | 6    | 9     | anticipated |
 | `rizer-profiling`              | 3    | 9     | anticipated |
 | `rizer-project-probe`          | 4    | 9     | anticipated |

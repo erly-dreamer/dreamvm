@@ -4373,3 +4373,315 @@ fn parse_ttb_oracle_line(fixture_path: &Path, line: &str) -> Result<TtbOracleEnt
         events_hex,
     })
 }
+
+// ===========================================================================
+// fprof fixtures + oracle (rizer-fprof differential oracle)
+// ===========================================================================
+
+const FPROF_FIXTURE_DIR_REL: &str = "crates/rizer-fprof/tests/fixtures";
+const FPROF_PROBE_REL: &str = "oracles/fprof/probe.erl";
+const FPROF_ORACLE_REL: &str = "../rizer-fprof/tests/fixtures/fprof_oracle.toml";
+
+const FPROF_FIXTURE_NAMES: &[&str] = &["prime-fold-typical"];
+
+/// Erlang escript that drives fprof to produce a trace file at
+/// the given destination path.
+const FPROF_GEN_ERL: &str = r#"#!/usr/bin/env escript
+%%! -noshell
+main([Scenario, DestFile]) ->
+    run(list_to_atom(Scenario), DestFile),
+    ok.
+
+run(prime_fold_typical, DestFile) ->
+    %% Start net_kernel so pids in the trace have creation>0
+    %% (rizer-symbols rejects creation==0 as reserved per OTP
+    %% docs; non-distributed escripts produce creation==0 pids).
+    {ok, _} = net_kernel:start([rizer_fprof_fixture, shortnames]),
+    Stage = filename:dirname(DestFile),
+    StagedTrace = filename:join(Stage, "fprof.trace"),
+    %% Build the worker module dynamically so the fixture is
+    %% reproducible without committing source code separately.
+    Forms = worker_forms(),
+    {ok, fprof_worker, Bin, _Warnings} = compile:forms(Forms, [return]),
+    {module, fprof_worker} = code:load_binary(fprof_worker, "fprof_worker.erl", Bin),
+    %% Trace the worker; fprof:apply runs the function under the
+    %% tracer and waits for it to finish.
+    ok = fprof:trace([start, {file, StagedTrace}, {procs, all}]),
+    Result = fprof_worker:run(),
+    ok = fprof:trace([stop]),
+    %% Sanity: count_if_prime(1..500) yields 95 primes (incl. 2).
+    95 = Result,
+    %% Move into place under the destination basename.
+    case StagedTrace =:= DestFile of
+        true  -> ok;
+        false -> ok = file:rename(StagedTrace, DestFile)
+    end,
+    ok.
+
+worker_forms() ->
+    %% A small recursive computation: count primes in 1..500.
+    %% Hand-written abstract format so the generator does not
+    %% depend on a separate source file.
+    [
+     {attribute, 1, module, fprof_worker},
+     {attribute, 1, export, [{run, 0}]},
+     %% run/0 -> lists:foldl(fun count_if_prime/2, 0, lists:seq(1, 500)).
+     {function, 2, run, 0,
+      [{clause, 2, [], [],
+        [{call, 2,
+          {remote, 2, {atom, 2, lists}, {atom, 2, foldl}},
+          [{'fun', 2, {function, count_if_prime, 2}},
+           {integer, 2, 0},
+           {call, 2,
+            {remote, 2, {atom, 2, lists}, {atom, 2, seq}},
+            [{integer, 2, 1}, {integer, 2, 500}]}]}]}]},
+     %% count_if_prime(X, Acc) -> case is_prime(X) of true -> Acc+1; _ -> Acc end.
+     {function, 3, count_if_prime, 2,
+      [{clause, 3, [{var, 3, 'X'}, {var, 3, 'Acc'}], [],
+        [{'case', 3, {call, 3, {atom, 3, is_prime}, [{var, 3, 'X'}]},
+          [{clause, 3, [{atom, 3, true}], [],
+            [{op, 3, '+', {var, 3, 'Acc'}, {integer, 3, 1}}]},
+           {clause, 3, [{var, 3, '_'}], [],
+            [{var, 3, 'Acc'}]}]}]}]},
+     %% is_prime(X) when X < 2 -> false;
+     %% is_prime(2) -> true;
+     %% is_prime(X) -> is_prime(X, 2).
+     {function, 4, is_prime, 1,
+      [{clause, 4, [{var, 4, 'X'}],
+        [[{op, 4, '<', {var, 4, 'X'}, {integer, 4, 2}}]],
+        [{atom, 4, false}]},
+       {clause, 4, [{integer, 4, 2}], [],
+        [{atom, 4, true}]},
+       {clause, 4, [{var, 4, 'X'}], [],
+        [{call, 4, {atom, 4, is_prime},
+          [{var, 4, 'X'}, {integer, 4, 2}]}]}]},
+     %% is_prime(X, D) when D*D > X -> true;
+     %% is_prime(X, D) when X rem D =:= 0 -> false;
+     %% is_prime(X, D) -> is_prime(X, D + 1).
+     {function, 5, is_prime, 2,
+      [{clause, 5, [{var, 5, 'X'}, {var, 5, 'D'}],
+        [[{op, 5, '>',
+           {op, 5, '*', {var, 5, 'D'}, {var, 5, 'D'}},
+           {var, 5, 'X'}}]],
+        [{atom, 5, true}]},
+       {clause, 5, [{var, 5, 'X'}, {var, 5, 'D'}],
+        [[{op, 5, '=:=',
+           {op, 5, 'rem', {var, 5, 'X'}, {var, 5, 'D'}},
+           {integer, 5, 0}}]],
+        [{atom, 5, false}]},
+       {clause, 5, [{var, 5, 'X'}, {var, 5, 'D'}], [],
+        [{call, 5, {atom, 5, is_prime},
+          [{var, 5, 'X'},
+           {op, 5, '+', {var, 5, 'D'}, {integer, 5, 1}}]}]}]},
+     {eof, 6}
+    ].
+"#;
+
+pub fn gen_fprof_fixtures() -> Result<(), String> {
+    let xtask_dir = xtask_dir();
+    let workspace_root = xtask_dir
+        .parent()
+        .and_then(|p| p.parent())
+        .ok_or_else(|| {
+            "could not determine workspace root from xtask CARGO_MANIFEST_DIR".to_string()
+        })?
+        .to_path_buf();
+
+    let fixtures_dest = workspace_root.join(FPROF_FIXTURE_DIR_REL);
+    fs::create_dir_all(&fixtures_dest)
+        .map_err(|e| format!("creating {}: {e}", fixtures_dest.display()))?;
+
+    let release = otp_release()?;
+    let tmpdir = tempfile::tempdir().map_err(|e| format!("creating temp dir: {e}"))?;
+    let script_path = tmpdir.path().join("gen_fprof_fixtures.erl");
+    fs::write(&script_path, FPROF_GEN_ERL)
+        .map_err(|e| format!("writing fixture gen script: {e}"))?;
+
+    let scenarios: &[(&str, &str)] = &[("prime_fold_typical", "prime-fold-typical")];
+
+    for (scenario, dirname) in scenarios {
+        let dest_dir = fixtures_dest.join(dirname);
+        if dest_dir.exists() {
+            fs::remove_dir_all(&dest_dir)
+                .map_err(|e| format!("removing prior {}: {e}", dest_dir.display()))?;
+        }
+        fs::create_dir_all(&dest_dir)
+            .map_err(|e| format!("creating {}: {e}", dest_dir.display()))?;
+        let dest_file = dest_dir.join("fprof.trace");
+        let dest_str = dest_file
+            .to_str()
+            .ok_or_else(|| format!("non-UTF-8 dest path: {dest_file:?}"))?
+            .to_string();
+        eprintln!("gen-fprof-fixtures: generating {scenario} -> {dirname} ...");
+        let status = Command::new("escript")
+            .arg(&script_path)
+            .arg(scenario)
+            .arg(&dest_str)
+            .current_dir(tmpdir.path())
+            .status()
+            .map_err(|e| format!("spawning escript for {scenario}: {e}"))?;
+        if !status.success() {
+            return Err(format!(
+                "escript exited non-zero for scenario {scenario} (exit {})",
+                status.code().unwrap_or(-1)
+            ));
+        }
+    }
+
+    eprintln!(
+        "gen-fprof-fixtures: wrote {} fixtures to {} (OTP {release})",
+        scenarios.len(),
+        fixtures_dest.display(),
+    );
+    Ok(())
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind")]
+enum FprofOracleEntry {
+    #[serde(rename = "profile")]
+    Profile {
+        fixture: String,
+        event_count: u32,
+        tag_counts: Vec<(String, u32)>,
+        top_mfa_calls: Vec<(String, u32)>,
+    },
+}
+
+pub fn gen_fprof_oracle() -> Result<(), String> {
+    let xtask_dir = xtask_dir();
+    let workspace_root = xtask_dir
+        .parent()
+        .and_then(|p| p.parent())
+        .ok_or_else(|| {
+            "could not determine workspace root from xtask CARGO_MANIFEST_DIR".to_string()
+        })?
+        .to_path_buf();
+    let fixtures_dir = workspace_root.join(FPROF_FIXTURE_DIR_REL);
+    let probe = xtask_dir.join(FPROF_PROBE_REL);
+    let output = xtask_dir.join(FPROF_ORACLE_REL);
+
+    if !probe.exists() {
+        return Err(format!("probe not found at {}", probe.display()));
+    }
+
+    let release = otp_release()?;
+    let fixture_paths: Vec<PathBuf> = FPROF_FIXTURE_NAMES
+        .iter()
+        .map(|name| fixtures_dir.join(name).join("fprof.trace"))
+        .collect();
+    for path in &fixture_paths {
+        if !path.exists() {
+            return Err(format!(
+                "fprof fixture {} missing; run `cargo xtask gen-fprof-fixtures` first",
+                path.display()
+            ));
+        }
+    }
+    let stdin_lines: Vec<String> = fixture_paths
+        .iter()
+        .map(|p| {
+            p.to_str()
+                .ok_or_else(|| format!("non-UTF-8 path: {p:?}"))
+                .map(|s| s.to_string())
+        })
+        .collect::<Result<_, _>>()?;
+    let mut probe_cmd = Command::new("escript");
+    probe_cmd.arg(&probe);
+    let lines = run_probe(probe_cmd, &stdin_lines)?;
+
+    let entries: Vec<FprofOracleEntry> = fixture_paths
+        .iter()
+        .zip(&lines)
+        .map(|(p, line)| parse_fprof_oracle_line(p, line))
+        .collect::<Result<_, _>>()?;
+
+    let header = format!(
+        "# fprof_oracle.toml -- committed differential oracle for rizer-fprof\n\
+         #\n\
+         # DO NOT HAND-EDIT. Regenerate with:\n\
+         #   cargo xtask gen-fprof-fixtures\n\
+         #   cargo xtask gen-fprof-oracle\n\
+         #\n\
+         # OTP release: {release}\n\
+         # Probe:       crates/xtask/oracles/fprof/probe.erl\n\
+         # Fixtures:    crates/rizer-fprof/tests/fixtures/\n\
+         #\n\
+         # Schema:\n\
+         #   kind = \"profile\" -- one per fixture; fields:\n\
+         #     fixture, event_count,\n\
+         #     tag_counts: list of (tag-name, count) sorted by tag,\n\
+         #     top_mfa_calls: top 20 MFAs by call count, sorted lex.\n",
+    );
+
+    let count = entries.len();
+    let body = render_body(entries)?;
+    write_oracle_file(&output, &header, &body)?;
+    eprintln!(
+        "gen-fprof-oracle: wrote {count} oracle entries to {} (OTP {release})",
+        output.display()
+    );
+    Ok(())
+}
+
+fn parse_fprof_oracle_line(fixture_path: &Path, line: &str) -> Result<FprofOracleEntry, String> {
+    let parts: Vec<&str> = line.split('\t').collect();
+    if parts.len() < 2 {
+        return Err(format!(
+            "probe line too short for {}: {line:?}",
+            fixture_path.display()
+        ));
+    }
+    if let Some(rest) = parts[1].strip_prefix("error:") {
+        return Err(format!(
+            "probe error for {}: {rest}",
+            fixture_path.display()
+        ));
+    }
+    // Fixture name is the parent directory's basename, since each
+    // fixture lives at <fixture-name>/fprof.trace.
+    let fixture = fixture_path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .unwrap_or("unknown")
+        .to_string();
+    if parts[1] != "profile" || parts.len() < 5 {
+        return Err(format!(
+            "unrecognised fprof probe line for {}: {line:?}",
+            fixture_path.display()
+        ));
+    }
+    let event_count: u32 = parts[2]
+        .parse()
+        .map_err(|e| format!("event_count for {fixture}: {e}"))?;
+    let tag_counts =
+        parse_kv_list(parts[3]).map_err(|e| format!("tag_counts for {fixture}: {e}"))?;
+    let top_mfa_calls =
+        parse_kv_list(parts[4]).map_err(|e| format!("top_mfa_calls for {fixture}: {e}"))?;
+    Ok(FprofOracleEntry::Profile {
+        fixture,
+        event_count,
+        tag_counts,
+        top_mfa_calls,
+    })
+}
+
+/// Parse "key1=N1,key2=N2,..." into a Vec<(String, u32)> in
+/// the order the probe emitted them (which is already sorted).
+fn parse_kv_list(s: &str) -> Result<Vec<(String, u32)>, String> {
+    if s.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for entry in s.split(',') {
+        let (k, v) = entry
+            .split_once('=')
+            .ok_or_else(|| format!("entry missing `=`: {entry:?}"))?;
+        let n: u32 = v
+            .parse()
+            .map_err(|e| format!("non-integer count for {k:?}: {e}"))?;
+        out.push((k.to_string(), n));
+    }
+    Ok(out)
+}

@@ -1350,6 +1350,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "rizer-fprof"
+version = "0.0.0"
+dependencies = [
+ "proptest",
+ "rizer-etf",
+ "rizer-symbols",
+ "rizer-trace-events",
+ "serde",
+ "thiserror",
+ "toml 0.8.23",
+]
+
+[[package]]
 name = "rizer-gleam-cache"
 version = "0.1.0"
 dependencies = [

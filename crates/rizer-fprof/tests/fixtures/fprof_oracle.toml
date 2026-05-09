@@ -1,0 +1,22 @@
+# fprof_oracle.toml -- committed differential oracle for rizer-fprof
+#
+# DO NOT HAND-EDIT. Regenerate with:
+#   cargo xtask gen-fprof-fixtures
+#   cargo xtask gen-fprof-oracle
+#
+# OTP release: 28
+# Probe:       crates/xtask/oracles/fprof/probe.erl
+# Fixtures:    crates/rizer-fprof/tests/fixtures/
+#
+# Schema:
+#   kind = "profile" -- one per fixture; fields:
+#     fixture, event_count,
+#     tag_counts: list of (tag-name, count) sorted by tag,
+#     top_mfa_calls: top 20 MFAs by call count, sorted lex.
+
+[[entry]]
+kind = "profile"
+fixture = "prime-fold-typical"
+event_count = 4910
+tag_counts = [["call", 3855], ["gc_minor_end", 16], ["gc_minor_start", 16], ["in", 5], ["out", 5], ["return_to", 1013]]
+top_mfa_calls = [["erlang:demonitor/1", 1], ["erlang:ensure_tracer_module_loaded/2", 1], ["erlang:monitor/2", 1], ["erlang:put/2", 3], ["erlang:trace/3", 1], ["erlang:trace_delivered/1", 1], ["erlang:whereis/1", 1], ["erts_internal:trace/3", 1], ["fprof:call/1", 1], ["fprof:handle_req/3", 1], ["fprof:just_call/2", 1], ["fprof:reply/2", 1], ["fprof:server_loop/1", 1], ["fprof:trace/1", 1], ["fprof:trace_off/0", 1], ["fprof_worker:count_if_prime/2", 500], ["fprof_worker:is_prime/1", 500], ["fprof_worker:is_prime/2", 2207], ["lists:foldl_1/3", 500], ["lists:seq_loop/3", 126]]

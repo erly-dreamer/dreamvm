@@ -1,0 +1,841 @@
+//! Term -> [`FprofEvent`] decoder.
+//!
+//! Mirrors the tag vocabulary in `fprof:trace_handler/4`
+//! (`fprof.erl:2345-2547`). The fprof dialect's distinctive
+//! shape is the 6-tuple call record carrying a `{cp, CP}`
+//! annotation; everything else is a standard `trace_ts` shape.
+
+use rizer_etf::Term;
+use rizer_symbols::{Atom, Pid};
+use rizer_trace_events::Timestamp;
+
+use crate::error::FprofError;
+use crate::event::{FprofEvent, FprofMfa, FprofMfaArgs, GcKind};
+
+/// Decode one ETF term into a typed [`FprofEvent`]. Unknown
+/// `trace_ts` tags surface as [`FprofEvent::Unknown`] (preserving
+/// the term verbatim) rather than producing an error -- a
+/// recording that mostly contains recognised tags should still
+/// be readable when one frame happens to carry a tag we do not
+/// model.
+pub(crate) fn parse_event(term: Term, frame_index: usize) -> Result<FprofEvent, FprofError> {
+    let tuple = match &term {
+        Term::Tuple(els) => els,
+        _ => return Ok(FprofEvent::Unknown { term }),
+    };
+    if tuple.is_empty() {
+        return Err(FprofError::FrameShape {
+            frame_index,
+            detail: "empty tuple".into(),
+        });
+    }
+    let tag = match &tuple[0] {
+        Term::Atom(a) => a.as_str(),
+        _ => {
+            return Err(FprofError::FrameShape {
+                frame_index,
+                detail: "tag slot is not an atom".into(),
+            });
+        }
+    };
+
+    match tag {
+        "trace" => parse_trace(&term, tuple, frame_index, false),
+        "trace_ts" => parse_trace(&term, tuple, frame_index, true),
+        "drop" => parse_drop_term(&term, tuple, frame_index),
+        _ => Ok(FprofEvent::Unknown { term }),
+    }
+}
+
+fn parse_drop_term(
+    term: &Term,
+    tuple: &[Term],
+    frame_index: usize,
+) -> Result<FprofEvent, FprofError> {
+    // {drop, N}
+    if tuple.len() == 2
+        && let Some(n) = term_to_u32(&tuple[1])
+    {
+        return Ok(FprofEvent::Drop { dropped: n });
+    }
+    Err(FprofError::FrameShape {
+        frame_index,
+        detail: format!("`drop` tuple shape: {term:?}"),
+    })
+}
+
+fn parse_trace(
+    term: &Term,
+    tuple: &[Term],
+    frame_index: usize,
+    has_ts: bool,
+) -> Result<FprofEvent, FprofError> {
+    // Minimum payload: {trace[_ts], Pid, Tag, ...} = 3 + at least
+    // one payload slot. With `_ts`, timestamp is the last element.
+    if tuple.len() < 4 {
+        return Err(FprofError::FrameShape {
+            frame_index,
+            detail: format!("trace tuple has only {} elements", tuple.len()),
+        });
+    }
+
+    let pid = match &tuple[1] {
+        Term::Pid(p) => p.clone(),
+        _ => {
+            // Not a pid -- might be a port-related event we
+            // do not model. Surface as Unknown.
+            return Ok(FprofEvent::Unknown { term: term.clone() });
+        }
+    };
+    let inner_tag = match &tuple[2] {
+        Term::Atom(a) => a.as_str(),
+        _ => {
+            return Err(FprofError::FrameShape {
+                frame_index,
+                detail: "trace event tag is not an atom".into(),
+            });
+        }
+    };
+
+    let timestamp = if has_ts {
+        parse_timestamp(&tuple[tuple.len() - 1], frame_index)?
+    } else {
+        // Plain `trace` without timestamp: synthesise a
+        // NowStyle zero so consumer code that sorts by
+        // timestamp does not break. The same convention
+        // rizer-trace-events uses (no_ts -> Optional<Timestamp>);
+        // here we always carry a Timestamp because the
+        // `{cp, CP}` shape is never seen without timestamps in
+        // practice (fprof always sets the timestamp flag,
+        // `fprof.erl:2143-2148`).
+        Timestamp::NowStyle {
+            mega_seconds: 0,
+            seconds: 0,
+            micro_seconds: 0,
+        }
+    };
+
+    // Payload index range: [3, payload_end). For has_ts, the
+    // last element is the timestamp; otherwise the whole tail
+    // is payload.
+    let payload_end = if has_ts { tuple.len() - 1 } else { tuple.len() };
+    let payload = &tuple[3..payload_end];
+
+    match inner_tag {
+        "call" => parse_call(pid, payload, timestamp, frame_index, term),
+        "return_to" => parse_single_mfa_or_undefined(payload, frame_index, term, |target| {
+            FprofEvent::ReturnTo {
+                pid: pid.clone(),
+                target,
+                timestamp: timestamp.clone(),
+            }
+        }),
+        "in" => parse_single_mfa_or_zero(payload, frame_index, term, |mfa| FprofEvent::In {
+            pid: pid.clone(),
+            mfa,
+            timestamp: timestamp.clone(),
+        }),
+        "out" => parse_single_mfa_or_zero(payload, frame_index, term, |mfa| FprofEvent::Out {
+            pid: pid.clone(),
+            mfa,
+            timestamp: timestamp.clone(),
+        }),
+        "gc_minor_start" => parse_gc(pid, GcKind::Minor, true, payload, timestamp, frame_index),
+        "gc_minor_end" => parse_gc(pid, GcKind::Minor, false, payload, timestamp, frame_index),
+        "gc_major_start" => parse_gc(pid, GcKind::Major, true, payload, timestamp, frame_index),
+        "gc_major_end" => parse_gc(pid, GcKind::Major, false, payload, timestamp, frame_index),
+        "gc_start" => parse_gc(
+            pid,
+            GcKind::Unspecified,
+            true,
+            payload,
+            timestamp,
+            frame_index,
+        ),
+        "gc_end" => parse_gc(
+            pid,
+            GcKind::Unspecified,
+            false,
+            payload,
+            timestamp,
+            frame_index,
+        ),
+        "spawned" => parse_spawn(
+            pid,
+            payload,
+            timestamp,
+            frame_index,
+            term,
+            SpawnDirection::New,
+        ),
+        "spawn" => parse_spawn(
+            pid,
+            payload,
+            timestamp,
+            frame_index,
+            term,
+            SpawnDirection::Old,
+        ),
+        "exit" => parse_exit(pid, payload, timestamp, frame_index, term),
+        _ => Ok(FprofEvent::Unknown { term: term.clone() }),
+    }
+}
+
+fn parse_call(
+    pid: Pid,
+    payload: &[Term],
+    timestamp: Timestamp,
+    frame_index: usize,
+    term: &Term,
+) -> Result<FprofEvent, FprofError> {
+    // fprof's call payload: [MFA-or-MFArgs, {cp, CP_or_undefined}].
+    // Plain (non-fprof) traces would have only [MFA] without the
+    // cp annotation; surface those as Unknown so consumers can
+    // tell the file isn't actually an fprof recording.
+    if payload.len() != 2 {
+        return Ok(FprofEvent::Unknown { term: term.clone() });
+    }
+    let callee = match parse_mfa_or_args(&payload[0]) {
+        Some(FprofMfaArgs::Arity(mfa)) => mfa,
+        Some(FprofMfaArgs::Args {
+            module,
+            function,
+            args,
+        }) => {
+            // Reduce arg-list form to arity form. The arg list
+            // is dropped for the typed `Call` variant; consumers
+            // that need argument values can read the arg-list
+            // form by enabling fprof's `arity=false` flag and
+            // walking the raw events directly. For v0.1 the
+            // typed callee carries arity only.
+            FprofMfa {
+                module,
+                function,
+                arity: args.len() as u32,
+            }
+        }
+        None => {
+            return Err(FprofError::FieldShape {
+                frame_index,
+                field: "call.MFA",
+                detail: format!("{:?}", payload[0]),
+            });
+        }
+    };
+    let caller = parse_cp(&payload[1]).map_err(|detail| FprofError::FieldShape {
+        frame_index,
+        field: "call.cp",
+        detail,
+    })?;
+
+    Ok(FprofEvent::Call {
+        pid,
+        callee,
+        caller,
+        timestamp,
+    })
+}
+
+fn parse_single_mfa_or_undefined<F>(
+    payload: &[Term],
+    frame_index: usize,
+    term: &Term,
+    build: F,
+) -> Result<FprofEvent, FprofError>
+where
+    F: FnOnce(Option<FprofMfa>) -> FprofEvent,
+{
+    if payload.len() != 1 {
+        return Ok(FprofEvent::Unknown { term: term.clone() });
+    }
+    if matches!(&payload[0], Term::Atom(a) if a.as_str() == "undefined") {
+        return Ok(build(None));
+    }
+    // Accept both arity form `{M, F, A}` and arg-list form
+    // `{M, F, ArgList}`. fprof's `mfarity/1` (`fprof.erl:1402`)
+    // collapses both at handler time; we mirror that by reducing
+    // arg-list to arity here.
+    match parse_mfa_or_args(&payload[0]) {
+        Some(FprofMfaArgs::Arity(mfa)) => Ok(build(Some(mfa))),
+        Some(FprofMfaArgs::Args {
+            module,
+            function,
+            args,
+        }) => Ok(build(Some(FprofMfa {
+            module,
+            function,
+            arity: args.len() as u32,
+        }))),
+        None => Err(FprofError::FieldShape {
+            frame_index,
+            field: "return_to.MFA",
+            detail: format!("{:?}", payload[0]),
+        }),
+    }
+}
+
+fn parse_single_mfa_or_zero<F>(
+    payload: &[Term],
+    frame_index: usize,
+    term: &Term,
+    build: F,
+) -> Result<FprofEvent, FprofError>
+where
+    F: FnOnce(Option<FprofMfa>) -> FprofEvent,
+{
+    if payload.len() != 1 {
+        return Ok(FprofEvent::Unknown { term: term.clone() });
+    }
+    if matches!(&payload[0], Term::SmallInteger(0) | Term::Integer(0)) {
+        return Ok(build(None));
+    }
+    match parse_mfa_or_args(&payload[0]) {
+        Some(FprofMfaArgs::Arity(mfa)) => Ok(build(Some(mfa))),
+        Some(FprofMfaArgs::Args {
+            module,
+            function,
+            args,
+        }) => Ok(build(Some(FprofMfa {
+            module,
+            function,
+            arity: args.len() as u32,
+        }))),
+        None => Err(FprofError::FieldShape {
+            frame_index,
+            field: "in_out.MFA",
+            detail: format!("{:?}", payload[0]),
+        }),
+    }
+}
+
+fn parse_gc(
+    pid: Pid,
+    kind: GcKind,
+    is_start: bool,
+    payload: &[Term],
+    timestamp: Timestamp,
+    frame_index: usize,
+) -> Result<FprofEvent, FprofError> {
+    if payload.len() != 1 {
+        return Err(FprofError::FrameShape {
+            frame_index,
+            detail: format!("gc payload has {} elements, expected 1", payload.len()),
+        });
+    }
+    let info = payload[0].clone();
+    Ok(if is_start {
+        FprofEvent::GcStart {
+            pid,
+            kind,
+            info,
+            timestamp,
+        }
+    } else {
+        FprofEvent::GcEnd {
+            pid,
+            kind,
+            info,
+            timestamp,
+        }
+    })
+}
+
+#[derive(Copy, Clone)]
+enum SpawnDirection {
+    /// `spawned` (OTP >= 19): `pid` slot is the new process,
+    /// payload[0] is the parent.
+    New,
+    /// `spawn` (pre-OTP 19): `pid` slot is the parent, payload[0]
+    /// is the new process.
+    Old,
+}
+
+fn parse_spawn(
+    tracee_pid: Pid,
+    payload: &[Term],
+    timestamp: Timestamp,
+    frame_index: usize,
+    term: &Term,
+    dir: SpawnDirection,
+) -> Result<FprofEvent, FprofError> {
+    if payload.len() != 2 {
+        return Ok(FprofEvent::Unknown { term: term.clone() });
+    }
+    let other = match &payload[0] {
+        Term::Pid(p) => p.clone(),
+        _ => {
+            return Err(FprofError::FieldShape {
+                frame_index,
+                field: "spawn.peer",
+                detail: format!("{:?}", payload[0]),
+            });
+        }
+    };
+    let init = parse_mfa_or_args(&payload[1]).ok_or(FprofError::FieldShape {
+        frame_index,
+        field: "spawn.MFArgs",
+        detail: format!("{:?}", payload[1]),
+    })?;
+    let (pid, parent) = match dir {
+        SpawnDirection::New => (tracee_pid, other),
+        SpawnDirection::Old => (other, tracee_pid),
+    };
+    Ok(FprofEvent::Spawned {
+        pid,
+        parent,
+        init,
+        timestamp,
+    })
+}
+
+fn parse_exit(
+    pid: Pid,
+    payload: &[Term],
+    timestamp: Timestamp,
+    _frame_index: usize,
+    term: &Term,
+) -> Result<FprofEvent, FprofError> {
+    if payload.len() != 1 {
+        return Ok(FprofEvent::Unknown { term: term.clone() });
+    }
+    Ok(FprofEvent::Exit {
+        pid,
+        reason: payload[0].clone(),
+        timestamp,
+    })
+}
+
+// ---------------------------------------------------------------------
+// Field decoders
+// ---------------------------------------------------------------------
+
+fn parse_mfa(term: &Term) -> Option<FprofMfa> {
+    let els = match term {
+        Term::Tuple(t) if t.len() == 3 => t,
+        _ => return None,
+    };
+    let module = atom_of(&els[0])?;
+    let function = atom_of(&els[1])?;
+    let arity = term_to_u32(&els[2])?;
+    Some(FprofMfa {
+        module,
+        function,
+        arity,
+    })
+}
+
+fn parse_mfa_or_args(term: &Term) -> Option<FprofMfaArgs> {
+    let els = match term {
+        Term::Tuple(t) if t.len() == 3 => t,
+        _ => return None,
+    };
+    let module = atom_of(&els[0])?;
+    let function = atom_of(&els[1])?;
+    // The third element is either an integer arity or a list of args.
+    if let Some(arity) = term_to_u32(&els[2]) {
+        return Some(FprofMfaArgs::Arity(FprofMfa {
+            module,
+            function,
+            arity,
+        }));
+    }
+    // List form (proper list).
+    if let Term::List { elements, tail } = &els[2]
+        && matches!(tail.as_ref(), Term::Nil)
+    {
+        return Some(FprofMfaArgs::Args {
+            module,
+            function,
+            args: elements.clone(),
+        });
+    }
+    if matches!(&els[2], Term::Nil) {
+        return Some(FprofMfaArgs::Args {
+            module,
+            function,
+            args: Vec::new(),
+        });
+    }
+    None
+}
+
+/// `{cp, MFA | undefined}` -> `Option<FprofMfa>`.
+fn parse_cp(term: &Term) -> Result<Option<FprofMfa>, String> {
+    let els = match term {
+        Term::Tuple(t) if t.len() == 2 => t,
+        _ => return Err(format!("expected {{cp, _}}, got {term:?}")),
+    };
+    if !matches!(&els[0], Term::Atom(a) if a.as_str() == "cp") {
+        return Err(format!("expected first element `cp`, got {:?}", els[0]));
+    }
+    if matches!(&els[1], Term::Atom(a) if a.as_str() == "undefined") {
+        return Ok(None);
+    }
+    parse_mfa(&els[1])
+        .map(Some)
+        .ok_or_else(|| format!("expected MFA tuple, got {:?}", els[1]))
+}
+
+fn parse_timestamp(term: &Term, frame_index: usize) -> Result<Timestamp, FprofError> {
+    if let Term::Tuple(els) = term
+        && els.len() == 3
+        && let Some(mega) = term_to_u32(&els[0])
+        && let Some(sec) = term_to_u32(&els[1])
+        && let Some(us) = term_to_u32(&els[2])
+    {
+        return Ok(Timestamp::NowStyle {
+            mega_seconds: mega,
+            seconds: sec,
+            micro_seconds: us,
+        });
+    }
+    if let Some(n) = term_to_i64(term) {
+        return Ok(Timestamp::Monotonic(n));
+    }
+    Err(FprofError::FieldShape {
+        frame_index,
+        field: "timestamp",
+        detail: format!("{term:?}"),
+    })
+}
+
+fn atom_of(term: &Term) -> Option<Atom> {
+    match term {
+        Term::Atom(a) => Some(a.clone()),
+        _ => None,
+    }
+}
+
+fn term_to_u32(term: &Term) -> Option<u32> {
+    match term {
+        Term::SmallInteger(n) => Some(*n as u32),
+        Term::Integer(n) if *n >= 0 => Some(*n as u32),
+        _ => None,
+    }
+}
+
+fn term_to_i64(term: &Term) -> Option<i64> {
+    match term {
+        Term::SmallInteger(n) => Some(*n as i64),
+        Term::Integer(n) => Some(*n as i64),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rizer_symbols::Atom;
+
+    fn atom(s: &str) -> Term {
+        Term::Atom(Atom::from_utf8(s.as_bytes()).unwrap())
+    }
+
+    fn pid() -> Term {
+        Term::Pid(
+            rizer_symbols::Pid::new(Atom::from_utf8(b"node@host").unwrap(), 42, 0, 1).unwrap(),
+        )
+    }
+
+    fn ts() -> Term {
+        // {0, 1, 2}
+        Term::Tuple(vec![
+            Term::SmallInteger(0),
+            Term::SmallInteger(1),
+            Term::SmallInteger(2),
+        ])
+    }
+
+    fn mfa(m: &str, f: &str, a: u32) -> Term {
+        // Use Integer (i32) so callers passing arity > 255 are
+        // not silently truncated by the SmallInteger u8.
+        Term::Tuple(vec![atom(m), atom(f), Term::Integer(a as i32)])
+    }
+
+    #[test]
+    fn decodes_call_with_cp_undefined() {
+        // {trace_ts, Pid, call, {m,f,1}, {cp, undefined}, TS}
+        let term = Term::Tuple(vec![
+            atom("trace_ts"),
+            pid(),
+            atom("call"),
+            mfa("m", "f", 1),
+            Term::Tuple(vec![atom("cp"), atom("undefined")]),
+            ts(),
+        ]);
+        let ev = parse_event(term, 0).unwrap();
+        match ev {
+            FprofEvent::Call { callee, caller, .. } => {
+                assert_eq!(callee.module.as_str(), "m");
+                assert_eq!(callee.function.as_str(), "f");
+                assert_eq!(callee.arity, 1);
+                assert!(caller.is_none());
+            }
+            other => panic!("expected Call, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn decodes_call_with_cp_mfa() {
+        let term = Term::Tuple(vec![
+            atom("trace_ts"),
+            pid(),
+            atom("call"),
+            mfa("a", "b", 0),
+            Term::Tuple(vec![atom("cp"), mfa("c", "d", 2)]),
+            ts(),
+        ]);
+        let ev = parse_event(term, 0).unwrap();
+        match ev {
+            FprofEvent::Call {
+                caller: Some(cp), ..
+            } => {
+                assert_eq!(cp.module.as_str(), "c");
+                assert_eq!(cp.function.as_str(), "d");
+                assert_eq!(cp.arity, 2);
+            }
+            other => panic!("expected Call w/ caller, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn decodes_return_to_undefined() {
+        let term = Term::Tuple(vec![
+            atom("trace_ts"),
+            pid(),
+            atom("return_to"),
+            atom("undefined"),
+            ts(),
+        ]);
+        match parse_event(term, 0).unwrap() {
+            FprofEvent::ReturnTo { target: None, .. } => {}
+            other => panic!("expected ReturnTo undefined, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn decodes_in_zero() {
+        let term = Term::Tuple(vec![
+            atom("trace_ts"),
+            pid(),
+            atom("in"),
+            Term::SmallInteger(0),
+            ts(),
+        ]);
+        match parse_event(term, 0).unwrap() {
+            FprofEvent::In { mfa: None, .. } => {}
+            other => panic!("expected In(None), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn decodes_out_with_mfa() {
+        let term = Term::Tuple(vec![
+            atom("trace_ts"),
+            pid(),
+            atom("out"),
+            mfa("m", "f", 0),
+            ts(),
+        ]);
+        match parse_event(term, 0).unwrap() {
+            FprofEvent::Out { mfa: Some(m), .. } => assert_eq!(m.function.as_str(), "f"),
+            other => panic!("expected Out, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn decodes_gc_minor() {
+        let term = Term::Tuple(vec![
+            atom("trace_ts"),
+            pid(),
+            atom("gc_minor_start"),
+            Term::Nil,
+            ts(),
+        ]);
+        match parse_event(term, 0).unwrap() {
+            FprofEvent::GcStart {
+                kind: GcKind::Minor,
+                ..
+            } => {}
+            other => panic!("expected GcStart Minor, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn decodes_gc_major_end() {
+        let term = Term::Tuple(vec![
+            atom("trace_ts"),
+            pid(),
+            atom("gc_major_end"),
+            Term::Nil,
+            ts(),
+        ]);
+        match parse_event(term, 0).unwrap() {
+            FprofEvent::GcEnd {
+                kind: GcKind::Major,
+                ..
+            } => {}
+            other => panic!("expected GcEnd Major, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn decodes_gc_unspecified() {
+        let term = Term::Tuple(vec![
+            atom("trace_ts"),
+            pid(),
+            atom("gc_start"),
+            Term::Nil,
+            ts(),
+        ]);
+        match parse_event(term, 0).unwrap() {
+            FprofEvent::GcStart {
+                kind: GcKind::Unspecified,
+                ..
+            } => {}
+            other => panic!("expected GcStart Unspecified, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn decodes_spawned_otp19() {
+        // {trace_ts, NewPid, spawned, ParentPid, {m,f,2}, TS}
+        let parent = Term::Pid(
+            rizer_symbols::Pid::new(Atom::from_utf8(b"node@host").unwrap(), 100, 0, 1).unwrap(),
+        );
+        let term = Term::Tuple(vec![
+            atom("trace_ts"),
+            pid(),
+            atom("spawned"),
+            parent,
+            mfa("m", "f", 2),
+            ts(),
+        ]);
+        match parse_event(term, 0).unwrap() {
+            FprofEvent::Spawned {
+                pid,
+                parent,
+                init: FprofMfaArgs::Arity(m),
+                ..
+            } => {
+                assert_eq!(pid.id(), 42);
+                assert_eq!(parent.id(), 100);
+                assert_eq!(m.function.as_str(), "f");
+            }
+            other => panic!("expected Spawned, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn decodes_spawn_pre_otp19_swaps_pid_and_child() {
+        // pre-19: {trace_ts, ParentPid, spawn, ChildPid, MFArgs, TS}
+        // Our typed shape: pid = Child, parent = Parent.
+        let child = Term::Pid(
+            rizer_symbols::Pid::new(Atom::from_utf8(b"node@host").unwrap(), 500, 0, 1).unwrap(),
+        );
+        let term = Term::Tuple(vec![
+            atom("trace_ts"),
+            pid(), // parent (id=42)
+            atom("spawn"),
+            child,
+            mfa("m", "f", 0),
+            ts(),
+        ]);
+        match parse_event(term, 0).unwrap() {
+            FprofEvent::Spawned { pid, parent, .. } => {
+                assert_eq!(pid.id(), 500);
+                assert_eq!(parent.id(), 42);
+            }
+            other => panic!("expected Spawned, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn decodes_exit() {
+        let term = Term::Tuple(vec![
+            atom("trace_ts"),
+            pid(),
+            atom("exit"),
+            atom("normal"),
+            ts(),
+        ]);
+        match parse_event(term, 0).unwrap() {
+            FprofEvent::Exit { reason, .. } => match reason {
+                Term::Atom(a) => assert_eq!(a.as_str(), "normal"),
+                other => panic!("expected atom reason, got {other:?}"),
+            },
+            other => panic!("expected Exit, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn decodes_drop_term() {
+        let term = Term::Tuple(vec![atom("drop"), Term::SmallInteger(42)]);
+        match parse_event(term, 0).unwrap() {
+            FprofEvent::Drop { dropped: 42 } => {}
+            other => panic!("expected Drop(42), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unknown_tag_surfaces_unknown_variant() {
+        let term = Term::Tuple(vec![
+            atom("trace_ts"),
+            pid(),
+            atom("send"),
+            atom("msg"),
+            ts(),
+        ]);
+        match parse_event(term, 0).unwrap() {
+            FprofEvent::Unknown { .. } => {}
+            other => panic!("expected Unknown, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn empty_tuple_errors() {
+        let term = Term::Tuple(vec![]);
+        let err = parse_event(term, 7).unwrap_err();
+        match err {
+            FprofError::FrameShape { frame_index: 7, .. } => {}
+            other => panic!("expected FrameShape, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn non_atom_tag_errors() {
+        let term = Term::Tuple(vec![Term::SmallInteger(0)]);
+        let err = parse_event(term, 0).unwrap_err();
+        assert!(matches!(err, FprofError::FrameShape { .. }));
+    }
+
+    #[test]
+    fn non_tuple_term_surfaces_unknown() {
+        let term = Term::SmallInteger(5);
+        match parse_event(term, 0).unwrap() {
+            FprofEvent::Unknown { .. } => {}
+            other => panic!("expected Unknown, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn call_with_unrecognised_cp_errors() {
+        // {cp, ...} field has wrong shape (not undefined, not MFA)
+        let term = Term::Tuple(vec![
+            atom("trace_ts"),
+            pid(),
+            atom("call"),
+            mfa("m", "f", 1),
+            Term::Tuple(vec![atom("cp"), Term::SmallInteger(0)]),
+            ts(),
+        ]);
+        let err = parse_event(term, 0).unwrap_err();
+        assert!(matches!(
+            err,
+            FprofError::FieldShape {
+                field: "call.cp",
+                ..
+            }
+        ));
+    }
+}

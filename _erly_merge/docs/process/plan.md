@@ -21,19 +21,22 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**`rizer-fprof` (phase 9, layer 3).** Fprof profiler dump
-reader. fprof writes a self-described profile file via
-`fprof:profile/1` + `fprof:analyse/1`; consumers building
-performance dashboards or post-mortem analysis tools want the
-parsed shape (per-function timing, call-graph deltas) rather
-than driving fprof through a subprocess. Reference:
-`~/github/erlang/otp/lib/tools/src/fprof.erl`.
+**`rizer-project-probe` (phase 9, layer 4).** Subprocess
+adapter for `rizer-project`. rizer-project discovers project
+layout via filesystem heuristics with no subprocess;
+rizer-project-probe shells out to `mix deps.tree`,
+`rebar3 tree`, and `gleam deps list` for authoritative
+dependency resolution and exact versions. Separate crate
+keeps rizer-project clean and sans-subprocess. References:
+`mix.erl` (Elixir), `rebar3` source, `gleam` CLI.
 
 Definition of done:
 - Scope doc written and reviewed (ADR 0005).
-- Profile-file term grammar parser.
-- Differential oracle (ADR 0008) against `fprof:analyse/1`
-  output on a recorded profile fixture.
+- Per-tool subprocess wrappers with typed parsed outputs.
+- Real-fixture corpus driving each tool through `mise.toml`-
+  pinned toolchains.
+- Differential oracle (ADR 0008) where applicable -- compare
+  parsed outputs to the canonical text the tool emits.
 - Layer check, clippy, fmt, tests green.
 
 ## Up next
@@ -41,10 +44,12 @@ Definition of done:
 Next chunk:
 
 Remaining candidates: rizer-tracer-client (live streaming
-trace consumer over `dbg:trace_client(ip, ...)`),
-rizer-project-probe (directory-shape introspection), Core
-Erlang text parser (in-crate rizer-core-erlang completion),
-rizer-types (after diagnostics + callgraph). See roadmap.
+trace consumer over `dbg:trace_client(ip, ...)`, layer 6
+once rizer-erldist-blocking is wired in), Core Erlang text
+parser (in-crate rizer-core-erlang completion; v0.2),
+fprof aggregator follow-on (in-crate rizer-fprof
+completion; v0.2), rizer-types (after diagnostics +
+callgraph). See roadmap.
 
 ## Eventually
 

@@ -1,0 +1,23 @@
+[package]
+name = "rizer-fprof"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Read-only reader for OTP fprof binary trace files (`fprof.trace`): typed event stream in the fprof dialect."
+
+# Layer 3 (see crates/xtask/src/main.rs::layer_map). Composes
+# rizer-trace-events::frames for binary framing and decodes the
+# fprof-dialect terms locally. `parse` is sans-io; `open` uses std::fs.
+# Public surface declared in docs/crates/rizer-fprof.md.
+
+[dependencies]
+rizer-trace-events = { path = "../rizer-trace-events" }
+rizer-etf = { path = "../rizer-etf" }
+rizer-symbols = { path = "../rizer-symbols" }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+proptest = "1"
+toml = { workspace = true }
+serde = { version = "1", features = ["derive"] }

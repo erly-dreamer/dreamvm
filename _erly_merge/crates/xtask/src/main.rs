@@ -214,6 +214,8 @@ fn main() {
         Some("gen-mnesia-oracle") => exit_on_err(oracle::gen_mnesia_oracle()),
         Some("gen-ttb-fixtures") => exit_on_err(oracle::gen_ttb_fixtures()),
         Some("gen-ttb-oracle") => exit_on_err(oracle::gen_ttb_oracle()),
+        Some("gen-fprof-fixtures") => exit_on_err(oracle::gen_fprof_fixtures()),
+        Some("gen-fprof-oracle") => exit_on_err(oracle::gen_fprof_oracle()),
         Some(unknown) => {
             eprintln!("unknown subcommand: {unknown}");
             usage();
@@ -242,7 +244,9 @@ fn usage() {
          gen-appup-fixtures, gen-relup-fixtures, gen-release-fixtures, gen-erl-term-oracle, \
          gen-hcr-safety-fixtures, gen-app-resource-fixtures, gen-crashdump-fixtures, \
          gen-core-erlang-oracle, gen-crashdump-oracle, gen-gleam-cache-fixtures, \
-         gen-trace-events-fixtures, gen-trace-events-oracle"
+         gen-trace-events-fixtures, gen-trace-events-oracle, \
+         gen-mnesia-fixtures, gen-mnesia-oracle, gen-ttb-fixtures, gen-ttb-oracle, \
+         gen-fprof-fixtures, gen-fprof-oracle"
     );
 }
 
@@ -349,6 +353,7 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("rizer-crashdump", 3),
         ("rizer-trace-events", 3),
         ("rizer-mnesia", 3),
+        ("rizer-fprof", 3),
         // Layer 4: distribution state machine and application-protocol crates.
         // rizer-rpc is a same-layer DAG above rizer-erldist per ADR 0009.
         // rizer-spec-diff is a same-layer sibling: signature-level diff over
