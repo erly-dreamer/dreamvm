@@ -95,6 +95,15 @@ Identity types and their construction / conversion helpers:
   + PartialOrd + Ord`; `Display` renders the canonical OTP MFA
   form `module:name/arity`. `arity` is `u8` to match OTP's
   documented bound (`erlang:fun_info/2`'s `arity` field, 255 max).
+- **`MonitorTarget`** -- the canonical target of a monitor operation:
+  `Pid(Pid)` for a direct process, `Name(Atom)` for a registered name.
+  Used by both wire-protocol consumers (`rizer-erldist`: `MONITOR_P`,
+  `DEMONITOR_P`, `MONITOR_P_EXIT` control messages) and static-dump
+  consumers (`rizer-crashdump`: `Link list` monitor entries). Note:
+  `rizer-cluster`'s `MonitorInfo` extends this shape with a `node`
+  identity in its `Name` variant for the live-introspection case; that
+  extension is a legitimate divergence that lives in `rizer-cluster`.
+  Derives `Debug + Clone + PartialEq + Eq + Hash + PartialOrd + Ord`.
 - **`TypeRef`** -- an `M:T/A` triple naming an Erlang `-type`,
   `-opaque`, or `-nominal` declaration. Fields private; construct
   via `TypeRef::new(module: ModuleRef, name: Atom, arity: u8)`.
@@ -181,9 +190,10 @@ implemented or classified as out-of-domain above.
 
 ## Definition of done for v0.1
 
-- All nine types (`Atom`, `ModuleRef`, `Pid`, `Port`, `Ref`,
-  `NodeName`, `FunctionRef`, `TypeRef`, plus the `AtomError` /
-  `NodeNameError`) implemented with the surface described above.
+- All ten types (`Atom`, `ModuleRef`, `Pid`, `Port`, `Ref`,
+  `NodeName`, `FunctionRef`, `TypeRef`, `MonitorTarget`, plus the
+  `AtomError` / `NodeNameError`) implemented with the surface
+  described above.
 - All four module conversion helpers implemented and verified
   against the committed Elixir oracle: `elixir_module_to_erlang_atom`,
   `erlang_atom_to_elixir_module`, `gleam_module_to_erlang_atom`,

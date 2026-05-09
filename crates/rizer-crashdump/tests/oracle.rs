@@ -27,15 +27,10 @@ struct OracleEntry {
     not_connected_count: i64,
     total_memory: Option<i64>,
     processes_memory: Option<i64>,
-    #[allow(dead_code)]
     system_memory: Option<i64>,
-    #[allow(dead_code)]
     atom_memory: Option<i64>,
-    #[allow(dead_code)]
     binary_memory: Option<i64>,
-    #[allow(dead_code)]
     code_memory: Option<i64>,
-    #[allow(dead_code)]
     ets_memory: Option<i64>,
     loaded_module_count: i64,
     truncated: bool,
@@ -179,6 +174,61 @@ fn check_entry(entry: &OracleEntry) {
             cd.memory.processes.unwrap_or(0) as i64,
             expected_procs,
             "fixture {:?}: processes_memory mismatch",
+            entry.fixture
+        );
+    }
+
+    if let Some(expected_system) = entry.system_memory
+        && expected_system >= 0
+    {
+        assert_eq!(
+            cd.memory.system.unwrap_or(0) as i64,
+            expected_system,
+            "fixture {:?}: system_memory mismatch",
+            entry.fixture
+        );
+    }
+
+    if let Some(expected_atom) = entry.atom_memory
+        && expected_atom >= 0
+    {
+        assert_eq!(
+            cd.memory.atom.unwrap_or(0) as i64,
+            expected_atom,
+            "fixture {:?}: atom_memory mismatch",
+            entry.fixture
+        );
+    }
+
+    if let Some(expected_binary) = entry.binary_memory
+        && expected_binary >= 0
+    {
+        assert_eq!(
+            cd.memory.binary.unwrap_or(0) as i64,
+            expected_binary,
+            "fixture {:?}: binary_memory mismatch",
+            entry.fixture
+        );
+    }
+
+    if let Some(expected_code) = entry.code_memory
+        && expected_code >= 0
+    {
+        assert_eq!(
+            cd.memory.code.unwrap_or(0) as i64,
+            expected_code,
+            "fixture {:?}: code_memory mismatch",
+            entry.fixture
+        );
+    }
+
+    if let Some(expected_ets) = entry.ets_memory
+        && expected_ets >= 0
+    {
+        assert_eq!(
+            cd.memory.ets.unwrap_or(0) as i64,
+            expected_ets,
+            "fixture {:?}: ets_memory mismatch",
             entry.fixture
         );
     }

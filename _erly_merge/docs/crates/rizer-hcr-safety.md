@@ -3,10 +3,11 @@
 Status: ready
 Release: v0.1
 Layer: 7 (see xtask layer map; depends on `rizer-symbols`,
-`rizer-etf`, `rizer-beam-format`, `rizer-erl-ast`,
+`rizer-beam-format`, `rizer-erl-ast`,
 `rizer-spec`, `rizer-beam-diff`, `rizer-spec-diff`,
 `rizer-appup`, `rizer-relup`, `rizer-release`,
-`rizer-code-server-model`, and optionally `rizer-cluster`)
+`rizer-code-server-model`, and optionally `rizer-cluster`;
+`rizer-etf` is a dev-dependency only)
 
 ## What this crate is
 
@@ -443,8 +444,9 @@ or add new variants (per the additive-evolution discipline).
   `Module` is the module being upgraded, the supervisor
   needs to be told. Detecting this requires walking the
   release's `.app` files for child specs and is a layer of
-  release-shape interpretation we defer until
-  `rizer-app-resource` (anticipated) ships.
+  release-shape interpretation. `rizer-app-resource` now ships at
+  v0.1; the external blocker is resolved. This finding is deferred
+  pending rizer-hcr-safety's own follow-on work to wire it in.
 - **Records-with-typed-fields lifting into spec-diff.** A
   `-record(point, {x :: integer(), y :: float()})` change
   to `{x :: float(), y :: integer()}` is a state-shape

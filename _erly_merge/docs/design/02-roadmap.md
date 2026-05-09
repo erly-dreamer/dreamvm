@@ -414,6 +414,27 @@ optionally `rizer-cluster`. If the analysis ends up wanting
 proper subtyping over set-theoretic types, that is the forcing
 function for `rizer-types`.
 
+## Phase 7.5 -- focused-toolbox follow-on
+
+Crates that earned their place through immediate consumer demand
+during phase 7, shipped as a focused-toolbox follow-on before
+phase 8 scoping begins.
+
+### `rizer-app-resource` (v0.1 ready)
+
+`.app` and `.app.src` parser. `ApplicationResource` struct with
+five field extractors (`application`, `description`, `vsn`,
+`modules`, `applications`). Real-fixture oracle against the
+pinned OTP toolchain. See `docs/crates/rizer-app-resource.md`.
+
+### `rizer-crashdump` (v0.1 ready)
+
+Parser for `erl_crash.dump` files. Full section index, typed
+projections for header, atoms, processes, ports, ETS tables,
+distribution, and memory (all seven fields). Differential oracle
+(`gen-crashdump-oracle`) against `crashdump_viewer` running the
+pinned OTP. See `docs/crates/rizer-crashdump.md`.
+
 ## Phase 8 -- source analysis foundations
 
 Lands when a static-analyzer-shaped consumer in rizer (the
@@ -440,7 +461,7 @@ diarizer's loader.
 
 ### `rizer-app-resource`
 
-`.app` and `.app.src` parsers. Tiny crate; format is well-defined.
+Shipped in phase 7.5. See that section above.
 
 ### `rizer-gleam-cache`
 
@@ -463,9 +484,7 @@ here because they are obvious things tools want.
 
 ### `rizer-crashdump`
 
-Parser for `erl_crash.dump` files. Reference:
-`erts/doc/guides/crash_dump.md`. Forensic introspection without
-needing the cluster up.
+Shipped in phase 7.5. See that section above.
 
 ### `rizer-trace-events`
 

@@ -268,3 +268,50 @@ module had never been seen. Removing the entry would require a
 "normalize to absent" pass after each operation and would not
 change observable behaviour. The entry is harmless; the operations
 are total over it.
+
+## Format-crate oracle precedes Status: ready, not the other way around
+
+Why is the oracle required to exist and pass *before* a format crate's scope-doc
+status flips to `ready`, rather than being completed as a follow-on?
+
+**Answer.** The oracle pins correctness against the canonical OTP reference. A
+scope-doc status of `ready` means "complete and fit for production use within
+its declared domain." Without the oracle, the parser could carry fabricated or
+biased field values that happen to pass our own property tests -- tests that can
+only catch errors our model anticipated. `rizer-crashdump` v0.1 is the case
+study: fabricated memory-field values slipped in during development; they were
+caught only because the oracle was eventually wired up. If the oracle had
+remained skipping-on-absent-TOML, the fabricated fields would have shipped.
+
+The rule: for any format or protocol crate, the differential oracle
+infrastructure (probe + committed fixture + assertion) must be in place and
+passing before the scope-doc Status flips to `ready`. Regenerating the oracle
+after the flip and finding fabrication is not acceptable; at that point the
+crate is already tagged ready. Per ADR 0008 the oracle is not optional and not
+substitutable by property tests against our own model.
+
+## Oracle fields parsed but unasserted are dead coverage
+
+Why is `#[allow(dead_code)]` on an oracle struct field a smell?
+
+**Answer.** An oracle struct deserializes the oracle TOML into typed fields.
+If a field is deserialized but never asserted, the test is generating work
+(parsing the TOML field, populating the struct) that produces no verification.
+Worse, it creates the illusion of coverage: a reader sees a field named
+`system_memory` in the oracle struct and assumes the test asserts it. They may
+not notice that `#[allow(dead_code)]` is the only thing suppressing a warning
+rather than an assertion.
+
+`rizer-crashdump` v0.1 shipped with five of seven memory fields tagged
+`#[allow(dead_code)]` in the oracle test struct. The fields had real OTP-
+extracted values in the TOML; the oracle was never comparing them against the
+parser's output. The fix is straightforward: either assert the field (using the
+same `-1 -> skip` sentinel pattern the other fields use) or -- if the field
+genuinely cannot be grounded against OTP for this fixture -- leave a comment
+explaining why, not a dead-code suppression.
+
+The rule: any field present in a committed oracle TOML and deserialized into
+the test struct must be either asserted in the test body or explicitly
+accompanied by a comment stating why it cannot be grounded. `#[allow(dead_code)]`
+on an oracle field is always a smell; it means the test has future-intent that
+never materialised.

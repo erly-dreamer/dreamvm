@@ -97,13 +97,10 @@ pub struct ProcessSummary<'a> {
 /// `{to,<pid>,#Ref<...>}` entries become `Pid`; `{to_atom,name,#Ref<...>}`
 /// entries become `Name` (the pid is unavailable without querying the live
 /// node's name table).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum MonitorTarget {
-    /// Monitor addressed by pid.
-    Pid(rizer_symbols::Pid),
-    /// Monitor addressed by registered name.
-    Name(rizer_symbols::Atom),
-}
+///
+/// Defined once in `rizer-symbols` per ADR 0004; re-exported here for
+/// consumers of this crate.
+pub use rizer_symbols::MonitorTarget;
 
 /// Summary fields extracted from a single `=proc:Pid` section.
 #[derive(Debug)]

@@ -21,53 +21,44 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Phase 7 complete.** Both crates shipped at v0.1 ready
-and the cumulative review pass is done.
+**Phase 7.5 complete.** Focused-toolbox follow-on ships: two new
+crates, their cumulative review, and the review followups.
 
-What landed in phase 7:
-- `rizer-code-server-model` (layer 5): static, sans-io
-  model of the BEAM code-server load/purge/age state
-  machine. Four `would_*` pure operations, predicate
-  queries, `Snapshot::validate`, property tests over the
-  two-version invariant.
-- `rizer-hcr-safety` (layer 7): the HCR safety analyzer.
-  Multi-input `HcrSafetyInput`, `SafetyReport` with typed
-  `FindingKind` variants covering spec, export, behaviour,
-  gen_server state-shape, code-server-state, appup
-  alignment, and attribute findings.
-- Fixture infrastructure: `cargo xtask gen-hcr-safety-fixtures`
-  compiles five BEAM-pair fixture categories (safe-recompile,
-  export-removed, spec-narrowed, gen-server-state-shape,
-  callback-added) against the `mise.toml`-pinned OTP.
-- ADR and by-design entries earned by phase-7 consumer
-  validation.
-
-Cumulative-review followups also landed: plan.md rolled
-forward, relup/release input-shape docstring aligned with
-v0.1 deferral, GenServerStateShapeChange severity-confidence
-mapping documented, rizer-spec-diff per-parameter granularity
-corrected, rizer-beam-diff BehavioursDiff membership gap
-recorded.
+What landed in phase 7.5:
+- `rizer-app-resource` (layer 3): `.app` / `.app.src` parser.
+  ApplicationResource struct, five field extractors, real-fixture
+  oracle against the pinned OTP toolchain.
+- `rizer-crashdump` (layer 3): `erl_crash.dump` reader. Full
+  section index, typed projections for header, atoms, processes,
+  ports, ETS tables, distribution, memory. Differential oracle
+  (`gen-crashdump-oracle`) against crashdump_viewer. Seven memory
+  fields asserted.
+- `BehavioursDiff` per-side membership fields recorded as deferred
+  in rizer-beam-diff scope doc.
+- Phase-7.5 cumulative review followups: `MonitorTarget`
+  consolidated into rizer-symbols (ADR 0004); oracle test asserts
+  all 7 memory fields; with-distribution.dump self-referential
+  oracle limitation documented; rizer-hcr-safety layer line
+  corrected; architecture and roadmap docs updated; discipline
+  lessons in by-design and ADR 0011 amendment.
 
 ## Up next
 
-- **Phase 8 scoping.** Phase 8 (`rizer-source`,
-  `rizer-project`, `rizer-app-resource`, `rizer-core-erlang`,
-  optionally `rizer-gleam-cache`) stays anticipated until a
-  static-analyzer-shaped consumer surfaces the need. No
-  implementation without a scope doc and a clear consumer
+- **Phase 8 scoping.** `rizer-source`, `rizer-project`,
+  `rizer-core-erlang`, and optionally `rizer-gleam-cache` stay
+  anticipated until a static-analyzer-shaped consumer surfaces the
+  need. No implementation without a scope doc and a clear consumer
   profile per the stewardship discipline.
 - **Phase-6 scope-doc gap follow-on** (small): the
   rizer-spec-diff per-position consumer-facing data and the
   rizer-beam-diff BehavioursDiff per-side membership fields
-  are now recorded as deferred in their scope docs with
+  are recorded as deferred in their scope docs with
   engineering-trigger language. These land when an additional
   consumer surfaces the need; no action required now.
 - *No active follow-on chunks queued.* Phase 8 stays
   anticipated (no consumer profile yet) and the two phase-6
-  scope-doc gaps wait for forcing functions per the deferred
-  framing. Move items into *Now* when something earns
-  promotion.
+  scope-doc gaps wait for forcing functions. Move items into
+  *Now* when something earns promotion.
 
 ## Eventually
 

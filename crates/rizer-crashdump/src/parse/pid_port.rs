@@ -15,9 +15,7 @@
 
 use std::str::FromStr;
 
-use rizer_symbols::{Atom, Pid, Port};
-
-use crate::types::MonitorTarget;
+use rizer_symbols::{Atom, MonitorTarget, Pid, Port};
 
 /// Crashdump-internal creation sentinel.
 const CRASHDUMP_CREATION: u32 = 1;

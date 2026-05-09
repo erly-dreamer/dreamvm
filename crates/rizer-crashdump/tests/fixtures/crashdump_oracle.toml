@@ -1,7 +1,13 @@
 # crashdump_oracle.toml -- committed differential oracle for rizer-crashdump
 #
-# DO NOT HAND-EDIT. Regenerate with:
+# DO NOT HAND-EDIT for minimal.dump and with-many-processes.dump entries.
+# Regenerate with:
 #   cargo xtask gen-crashdump-oracle
+#
+# NOTE: the with-distribution entry is hand-curated (not OTP-extracted).
+# crashdump_viewer cannot meaningfully read the hand-crafted synthetic fixture.
+# Its numeric fields are plausible round numbers that exercise the parser, not
+# values extracted from a real OTP node. See tests/fixtures/README.md.
 #
 # OTP release: 28
 # Probe:       crates/xtask/oracles/crashdump/probe.erl

@@ -45,10 +45,13 @@ rizer-beam-diff   rizer-epmd   rizer-appup          <- layer 3: small diffs /
                           rizer-explorer            <- layer 9: validation app
                           rizer-rollout                         (rollout deferred)
 
+rizer-app-resource                                  <- layer 3: .app/.app.src
+rizer-crashdump                                                  crash dump reader
+
 (anticipated; land when shape and purpose are clear)
    rizer-source, rizer-gleam-cache                  <- layer 2
-   rizer-project, rizer-app-resource                <- layer 3
-   rizer-crashdump, rizer-trace-events              <- layer 3
+   rizer-project                                    <- layer 3
+   rizer-trace-events                               <- layer 3
    rizer-core-erlang                                <- layer 4
    rizer-types, rizer-callgraph, rizer-typesig,     <- layer 5+ (analysis,
    rizer-dataflow, rizer-rules, rizer-diagnostics,           deferred until

@@ -2,11 +2,11 @@
 
 use std::str::FromStr;
 
-use rizer_symbols::Atom;
+use rizer_symbols::{Atom, MonitorTarget};
 
 use super::pid_port::{parse_link_list, parse_mfa, parse_pid};
 use crate::error::CrashDumpError;
-use crate::types::{MonitorTarget, ProcessEntry, ProcessState, ProcessSummary};
+use crate::types::{ProcessEntry, ProcessState, ProcessSummary};
 
 /// Build a `ProcessSummary` from the section list.
 pub fn parse_processes<'a>(

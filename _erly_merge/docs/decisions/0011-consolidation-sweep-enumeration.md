@@ -131,3 +131,40 @@ It does not retroactively require auditing past consolidations.
 Both surfaced cases (`ModuleDiff` rename, `rizer-relup`
 atom-quoting) have been resolved. Future consolidations follow
 this rule going forward.
+
+## Amendment: applies to all duplicated cross-crate types, not just atom-quoting helpers
+
+The phase-7.5 cumulative review surfaced `MonitorTarget` defined
+byte-for-byte identically in `rizer-erldist::message` and
+`rizer-crashdump::types`. The consolidation-sweep enumeration
+discipline in this ADR initially described the pattern in terms
+of atom-quoting helpers (the concrete case that earned it).
+
+The enumeration discipline applies equally to **identity types**
+and any other duplicated cross-crate type, not just predicate or
+printer helpers. The `MonitorTarget` incident is the case study:
+a workspace-wide grep before consolidation is the correct first
+step; the commit message enumerates every crate touched and their
+pre-consolidation state; partial sweeps (e.g. consolidating only
+the erldist copy and leaving crashdump's copy in place) are not
+allowed.
+
+`rizer-cluster`'s `MonitorInfo` was also reviewed during the
+sweep. Its `Name { name, node }` extension is a legitimate
+divergence from the base shape: the live-introspection case
+resolves the registered name to a specific node, which is not
+a field that the wire-protocol or crash-dump cases can populate.
+Reviewing extended shapes during a sweep and explicitly accepting
+or rejecting the divergence is part of the enumeration discipline.
+
+The pre-consolidation state for the phase-7.5 sweep:
+- `rizer-erldist::message::MonitorTarget` -- `{ Pid(Pid), Name(Atom) }`,
+  derived `Debug + Clone + PartialEq` only (missing `Eq + Hash + Ord`).
+- `rizer-crashdump::types::MonitorTarget` -- identical shape,
+  derived `Debug + Clone + PartialEq + Eq` (missing `Hash + Ord`).
+- `rizer-cluster::process::MonitorInfo` -- extended shape
+  `{ Pid(Pid), Name { name: Atom, node: Atom } }`, legitimate
+  divergence, left untouched.
+Both copies consolidated into `rizer-symbols::MonitorTarget`
+(derives `Debug + Clone + PartialEq + Eq + Hash + PartialOrd + Ord`)
+and re-exported from each crate's public surface.

@@ -16,6 +16,7 @@ mod atom_quoting;
 mod error;
 mod function_ref;
 mod module_ref;
+mod monitor_target;
 mod node_name;
 mod pid;
 mod port;
@@ -30,6 +31,7 @@ pub use module_ref::{
     ModuleParts, ModuleRef, elixir_module_to_erlang_atom, erlang_atom_to_elixir_module,
     erlang_atom_to_gleam_module, gleam_module_to_erlang_atom,
 };
+pub use monitor_target::MonitorTarget;
 pub use node_name::{NodeName, NodeNameError};
 pub use pid::Pid;
 pub use port::Port;

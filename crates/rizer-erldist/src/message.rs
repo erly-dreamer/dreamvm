@@ -8,18 +8,8 @@
 use rizer_etf::Term;
 use rizer_symbols::{Atom, Pid, Ref};
 
-/// A target for a monitor operation.
-///
-/// `MONITOR_P`, `DEMONITOR_P`, and `MONITOR_P_EXIT` accept either a
-/// `Pid` (direct process) or a registered `Atom` name as the target.
-/// Reference: `erl_dist_protocol.md` control-message section.
-#[derive(Debug, Clone, PartialEq)]
-pub enum MonitorTarget {
-    /// A direct process identifier.
-    Pid(Pid),
-    /// A registered process name.
-    Name(Atom),
-}
+// MonitorTarget is defined once in rizer-symbols per ADR 0004.
+pub use rizer_symbols::MonitorTarget;
 
 /// A typed distribution control message.
 ///
