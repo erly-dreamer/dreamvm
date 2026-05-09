@@ -71,6 +71,18 @@ runs.
   consumer that wants the SemVer / Hyrum's Law contract
   ADR 0007 names. No such consumer exists yet; revisit
   when one appears.
+- **View-/diff-crate oracle-inheritance pattern.** Three
+  view-style crates (`rizer-spec`, `rizer-beam-diff`,
+  `rizer-spec-diff`) shipped this phase. Two (rizer-beam-diff,
+  rizer-spec-diff) ship without their own differential
+  oracle, inheriting upstream coverage from
+  `rizer-beam-format` / `rizer-spec` and supplementing with
+  property tests + real-fixture pairs over their own surface.
+  rizer-spec itself ships an oracle because its absform-decode
+  path is structurally non-trivial. The pattern is documented
+  per-scope-doc but not yet in ADR 0008. If a fourth view
+  crate lands without an oracle, the ADR amendment earns its
+  place. Until then, the per-scope-doc reasoning is sufficient.
 - **Deferred-benchmark ADR.** All three protocol crates
   (`rizer-epmd`, `rizer-erldist`, `rizer-rpc`) v0.1-readied
   with workload-described performance budgets and Criterion
@@ -118,12 +130,4 @@ Crate-specific open questions live in the relevant scope doc:
 
 ## Recent discoveries
 
-(empty -- rizer-cluster v0.1 landed. Scope-doc adjustments
-documented in Notes on design choices: `system_info` takes a
-single key per call (not a list + fun-passing) to avoid
-unverified `Term::Export` wiring; `Session::system_info`
-assembles N round trips. OTP 28+ returns `max_heap_size` as a
-map in `garbage_collection` process_info; field type widened to
-`Vec<(Atom, Term)>` to match reality -- the OTP spec says
-`[{atom(), non_neg_integer()}]` but practice differs in OTP 28.
-These are recorded in the scope doc.)
+(empty)

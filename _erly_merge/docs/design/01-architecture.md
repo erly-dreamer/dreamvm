@@ -25,8 +25,9 @@ rizer-beam-diff   rizer-epmd   rizer-appup          <- layer 3: small diffs /
                                 rizer-release                   resource readers
                           |
                           v
-                  rizer-erldist  rizer-rpc          <- layer 4: distribution
-                          |          (sans-io)                 protocol + RPC
+                  rizer-spec-diff   rizer-erldist   <- layer 4: signature diff
+                                    rizer-rpc                  / distribution
+                                    (sans-io)                  protocol + RPC
                           |
                           +-- rizer-epmd-blocking   <- layer 4: sync adapter
                           |
