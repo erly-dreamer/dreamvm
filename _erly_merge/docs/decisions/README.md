@@ -36,6 +36,10 @@ one that links the old.
   selection over already-validated inputs; they own an oracle
   when they perform domain-specific interpretation with
   format-decoder-equivalent bias risk.
+- [0011](0011-consolidation-sweep-enumeration.md) -- Amends
+  ADR 0004. Consolidation sweeps enumerate every crate with
+  a local copy, not just the crates the sweep happens to be
+  touching for other reasons. Partial sweeps are not allowed.
 
 ## Format
 

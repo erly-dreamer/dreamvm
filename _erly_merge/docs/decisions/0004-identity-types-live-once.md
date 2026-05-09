@@ -1,6 +1,6 @@
 # 0004: Identity types live in one foundation crate
 
-Status: Accepted
+Status: Accepted (amended by ADR 0011 for consolidation sweeps)
 Date: 2026-05-07
 
 ## Context
