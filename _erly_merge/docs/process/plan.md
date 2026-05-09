@@ -21,26 +21,25 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**(Pause point.)** Phase 6 item 6 (rizer-spec-diff v0.1)
-landed at `ready`. Eleven crates now at v0.1 across the
-foundation tier (rizer-symbols, rizer-etf, rizer-beam-format,
-rizer-cookie, rizer-erl-ast, rizer-epmd, rizer-erldist,
-rizer-rpc, rizer-spec, rizer-beam-diff, rizer-spec-diff) plus
-rizer-cluster / rizer-explorer on the application side.
-
-Phase 6 still has `rizer-appup`, `rizer-relup`, `rizer-release`
-(items 7-12). Resume with phase 6 item 7 (`rizer-appup` scope
-doc) when work continues.
+Phase 6 item 7 (`rizer-appup` scope doc) is in flight. Layer 3
+view crate over `.appup` term shape; v0.1 ships `from_term`
+only -- end-to-end source-bytes parsing waits for the future
+`rizer-erl-term` foundation crate (open question 1 in the scope
+doc). Definition of done: scope doc landed, skeleton + body
+under `crates/rizer-appup/`, real-fixture corpus regenerable
+via `cargo xtask gen-appup-fixtures`, all five gates green,
+chunk-boundary review passed, roadmap row flipped to
+`ready (v0.1)`.
 
 ## Up next
 
-- Phase 6, item 6: `rizer-spec-diff` skeleton + body.
-- Phase 6, item 7: `rizer-appup` scope doc.
 - Phase 6, item 8: `rizer-appup` skeleton + body.
-- Phase 6 continues with `rizer-relup`, `rizer-release`
-  (see `02-roadmap.md`).
-- Pre-batch the next two scope docs before any skeletons land
-  if cross-cutting decisions surface.
+- Phase 6, item 9: `rizer-relup` scope doc.
+- Phase 6, item 10: `rizer-relup` skeleton + body.
+- Phase 6, item 11: `rizer-release` scope doc.
+- Phase 6, item 12: `rizer-release` skeleton + body.
+- Phase 6 close-out: cumulative review, doc audit, phase-
+  boundary reflection (loop.md's five questions).
 
 ## Eventually
 
@@ -83,6 +82,21 @@ runs.
   per-scope-doc but not yet in ADR 0008. If a fourth view
   crate lands without an oracle, the ADR amendment earns its
   place. Until then, the per-scope-doc reasoning is sufficient.
+- **`rizer-erl-term` foundation crate.** `rizer-appup`,
+  `rizer-relup`, and `rizer-release` all parse Erlang term-
+  source-text files (`.appup`, `.relup`, `.rel` -- consumed by
+  `file:consult/1`). v0.1 of each ships `from_term` only,
+  taking `&rizer_etf::Term` and leaving the source-bytes-to-
+  term step to consumers. The foundation case for a shared
+  layer-2 `rizer-erl-term` (the `file:consult/1`-acceptable
+  subset of Erlang source: literal terms with `'` quoting,
+  binaries, lists, tuples, maps, comments stripped) earns
+  its place once all three crates have shipped at v0.1
+  confirming the demand. Future `rizer-app-resource` (.app
+  files, anticipated) is the fourth consumer. Land
+  `rizer-erl-term` plus a v0.2 sweep adding
+  `from_source_bytes` to the three crates as the next phase
+  of this work.
 - **Deferred-benchmark ADR.** All three protocol crates
   (`rizer-epmd`, `rizer-erldist`, `rizer-rpc`) v0.1-readied
   with workload-described performance budgets and Criterion
