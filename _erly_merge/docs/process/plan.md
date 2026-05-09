@@ -21,26 +21,31 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**`rizer-disk-log` (phase 9, layer 2).** disk_log segment
-reader, including mnesia `.DCL` transaction-log files which
-share the disk_log on-disk shape.
+**`rizer-mnesia` (phase 9, layer 3).** Mnesia introspection
+for committed disc-copies state. Builds on rizer-dets (for
+`.DCD` data files) and rizer-disk-log (for `.DCL`
+transaction-log files). Walks a mnesia data directory and
+produces a typed view of schema + per-table state without a
+running node.
 
 Definition of done:
 - Scope doc written and reviewed (ADR 0005).
-- Chunk reader for wrap-log and halt-log formats.
-- Differential oracle (ADR 0008) against `disk_log:chunk/2`.
-- Committed binary fixtures.
+- Schema parsing (the `schema.DAT` mnesia bootstrap file).
+- Per-table data via rizer-dets; transaction-log replay via
+  rizer-disk-log.
+- Differential oracle (ADR 0008) against a real mnesia
+  fixture directory.
 - Layer check, clippy, fmt, tests green.
 
 ## Up next
 
 Next chunk:
 
-Remaining candidates after disk-log: rizer-mnesia (after
-disk-log; dets done), rizer-ttb + rizer-tracer-client (after
-trace-events, already done), rizer-fprof, rizer-project-probe,
-Core Erlang text parser (in-crate rizer-core-erlang completion),
-rizer-types (after diagnostics + callgraph). See roadmap.
+Remaining candidates after mnesia: rizer-ttb +
+rizer-tracer-client (after trace-events, already done),
+rizer-fprof, rizer-project-probe, Core Erlang text parser
+(in-crate rizer-core-erlang completion), rizer-types (after
+diagnostics + callgraph). See roadmap.
 
 ## Eventually
 

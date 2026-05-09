@@ -1,0 +1,42 @@
+//! Wrap-log `.siz` sidecar parser.
+//!
+//! Reference: `disk_log_1.erl:1423-1462` (the canonical
+//! decoder). Only two on-disk versions exist; length is the
+//! discriminator.
+
+use crate::error::DiskLogError;
+
+/// `?VERSION = 2` (`disk_log.hrl:27`). The current `.siz` shape.
+const VERSION_TWO: u8 = 2;
+
+/// Parsed `.siz` content.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiskLogSize {
+    /// On-disk format version (1 or 2).
+    pub version: u8,
+    /// Maximum bytes per segment file.
+    pub max_size: u64,
+    /// Total segment count.
+    pub max_files: u32,
+}
+
+/// Parse a wrap-log `.siz` sidecar.
+pub fn parse_size(bytes: &[u8]) -> Result<DiskLogSize, DiskLogError> {
+    match bytes.len() {
+        // v2: <<Version:8, MaxSize:64, MaxFiles:32>>.
+        13 if bytes[0] == VERSION_TWO => Ok(DiskLogSize {
+            version: 2,
+            max_size: u64::from_be_bytes([
+                bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7], bytes[8],
+            ]),
+            max_files: u32::from_be_bytes([bytes[9], bytes[10], bytes[11], bytes[12]]),
+        }),
+        // v1: <<MaxSize:32, MaxFiles:32>>.
+        8 => Ok(DiskLogSize {
+            version: 1,
+            max_size: u64::from(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])),
+            max_files: u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
+        }),
+        len => Err(DiskLogError::SizeWrongLength { len }),
+    }
+}

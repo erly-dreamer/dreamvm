@@ -641,13 +641,17 @@ without a running node.
 
 ### `rizer-disk-log`
 
-disk_log segment reader. Reads the segment files and wrap-log
-format produced by `disk_log:open/1`. Used by Mnesia's
-write-ahead log, SASL event logs, and applications that log
-terms directly to disk. Differential oracle against
-`disk_log:chunk/2`. Reference: `lib/kernel/src/disk_log_1.erl`.
+disk_log internal-format reader (halt-logs, wrap-log segments,
+plus the `.idx` and `.siz` sidecars). Mnesia transaction-log
+files (`.DCL`) are halt-logs in this format and parse
+identically. Used by mnesia's write-ahead log, SASL event
+logs, and applications that log terms directly to disk.
+Differential oracle against `disk_log:chunk/2` over committed
+halt / wrap / DCL fixtures. Reference:
+`lib/kernel/src/disk_log_1.erl`, `disk_log.hrl`.
 
-**Depends on:** `rizer-etf`, `rizer-symbols`.
+**Depends on:** `rizer-etf` (transitively brings
+`rizer-symbols`).
 
 **Consumer profile:** forensic and debugging tools that need to
 inspect disk_log files without a running node.
@@ -929,7 +933,7 @@ crates. See that section for scope and consumer profiles.
 | `rizer-config`                 | 3    | 9     | v0.1 ready  |
 | `rizer-dets`                   | 2    | 9     | v0.1 ready  |
 | `rizer-ets-snapshot`           | 2    | 9     | anticipated |
-| `rizer-disk-log`               | 2    | 9     | anticipated |
+| `rizer-disk-log`               | 2    | 9     | v0.1 ready  |
 | `rizer-mnesia`                 | 3    | 9     | anticipated |
 | `rizer-ttb`                    | 4    | 9     | anticipated |
 | `rizer-tracer-client`          | 6    | 9     | anticipated |

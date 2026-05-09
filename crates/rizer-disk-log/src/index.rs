@@ -1,0 +1,116 @@
+//! Wrap-log `.idx` sidecar parser.
+//!
+//! Reference: `disk_log_1.erl:1396-1421` (the canonical decoder).
+//! Three on-disk versions exist; the leading bytes discriminate.
+
+use crate::error::DiskLogError;
+
+/// `?VERSION = 2` (`disk_log.hrl:27`). The current `.idx` shape.
+const VERSION_TWO: u8 = 2;
+
+/// Parsed `.idx` content. The `cur_file` field names the currently
+/// being-written segment; the oldest segment to read from is
+/// `(cur_file mod max_files) + 1` per
+/// `disk_log_1::find_first_file/1` (which is consumer-side
+/// orchestration).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiskLogIndex {
+    /// On-disk format version (0, 1, or 2).
+    pub version: u8,
+    /// 1-based current-file number.
+    pub cur_file: u32,
+    /// Per-segment entry-count counters in segment-number order.
+    /// In v0 / v1 these are `u32`s on disk; in v2 they are `u64`s.
+    /// Surfaced as `u64` regardless to keep the public API
+    /// version-agnostic.
+    pub file_counters: Vec<u64>,
+}
+
+/// Parse a wrap-log `.idx` sidecar.
+pub fn parse_index(bytes: &[u8]) -> Result<DiskLogIndex, DiskLogError> {
+    // v2 discriminator: `<<0:8, 0:32, 2:8, CurF:32, [Sz:64 ...]>>`.
+    // 6-byte fixed prefix + 4-byte CurF = 10-byte minimum header.
+    if bytes.len() >= 10 && bytes[0] == 0 && bytes[1..5] == [0, 0, 0, 0] && bytes[5] == VERSION_TWO
+    {
+        let cur_file = read_u32(bytes, 6);
+        let mut file_counters = Vec::new();
+        let mut cursor = 10usize;
+        while cursor + 8 <= bytes.len() {
+            file_counters.push(read_u64(bytes, cursor));
+            cursor += 8;
+        }
+        // Trailing bytes shorter than a u64 are ignored, matching
+        // OTP's `loop_index/3` final clause.
+        return Ok(DiskLogIndex {
+            version: 2,
+            cur_file,
+            file_counters,
+        });
+    }
+
+    // v1 discriminator: `<<0:8, CurF:32, [Sz:32 ...]>>`. 5 bytes
+    // minimum.
+    if bytes.len() >= 5 && bytes[0] == 0 {
+        let cur_file = read_u32(bytes, 1);
+        let mut file_counters = Vec::new();
+        let mut cursor = 5usize;
+        while cursor + 4 <= bytes.len() {
+            file_counters.push(u64::from(read_u32(bytes, cursor)));
+            cursor += 4;
+        }
+        return Ok(DiskLogIndex {
+            version: 1,
+            cur_file,
+            file_counters,
+        });
+    }
+
+    // v0 discriminator: `<<CurF:8, [Sz:32 ...]>>`. 1 byte minimum
+    // (with a non-zero first byte; an all-zero leading byte was
+    // already classified as v1).
+    if !bytes.is_empty() {
+        let cur_file = u32::from(bytes[0]);
+        let mut file_counters = Vec::new();
+        let mut cursor = 1usize;
+        while cursor + 4 <= bytes.len() {
+            file_counters.push(u64::from(read_u32(bytes, cursor)));
+            cursor += 4;
+        }
+        return Ok(DiskLogIndex {
+            version: 0,
+            cur_file,
+            file_counters,
+        });
+    }
+
+    // An empty .idx is genuinely ambiguous; we follow OTP's
+    // fallback in `read_index_file/1` (an empty file is treated
+    // as "no current file" with version 0).
+    Ok(DiskLogIndex {
+        version: 0,
+        cur_file: 0,
+        file_counters: Vec::new(),
+    })
+}
+
+fn read_u32(bytes: &[u8], offset: usize) -> u32 {
+    u32::from_be_bytes([
+        bytes[offset],
+        bytes[offset + 1],
+        bytes[offset + 2],
+        bytes[offset + 3],
+    ])
+}
+
+fn read_u64(bytes: &[u8], offset: usize) -> u64 {
+    u64::from_be_bytes([
+        bytes[offset],
+        bytes[offset + 1],
+        bytes[offset + 2],
+        bytes[offset + 3],
+        bytes[offset + 4],
+        bytes[offset + 5],
+        bytes[offset + 6],
+        bytes[offset + 7],
+    ])
+}

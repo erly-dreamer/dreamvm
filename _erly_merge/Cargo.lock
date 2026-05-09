@@ -1251,6 +1251,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "rizer-disk-log"
+version = "0.0.0"
+dependencies = [
+ "proptest",
+ "rizer-etf",
+ "serde",
+ "thiserror",
+ "toml 0.8.23",
+]
+
+[[package]]
 name = "rizer-epmd"
 version = "0.0.0"
 dependencies = [

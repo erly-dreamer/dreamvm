@@ -146,6 +146,12 @@
 //!                              `crates/rizer-dets/tests/fixtures/`. Drives `erl`
 //!                              with a deterministic insert script; the resulting
 //!                              .dets bytes are committed alongside the oracle.
+//!   gen-disk-log-fixtures      Regenerate disk_log fixtures (halt-log,
+//!                              mnesia .DCL, wrap-log + .idx + .siz)
+//!                              under crates/rizer-disk-log/tests/fixtures/.
+//!   gen-disk-log-oracle        Regenerate the rizer-disk-log differential
+//!                              oracle by driving oracles/disk-log/probe.erl
+//!                              over each fixture. See ADR 0008.
 //!   gen-dets-oracle            Regenerate the rizer-dets differential oracle by
 //!                              driving `oracles/dets/probe.erl` against each
 //!                              fixture. Emits a per-fixture TOML digest of
@@ -192,6 +198,8 @@ fn main() {
         Some("gen-trace-events-oracle") => exit_on_err(oracle::gen_trace_events_oracle()),
         Some("gen-dets-fixtures") => exit_on_err(oracle::gen_dets_fixtures()),
         Some("gen-dets-oracle") => exit_on_err(oracle::gen_dets_oracle()),
+        Some("gen-disk-log-fixtures") => exit_on_err(oracle::gen_disk_log_fixtures()),
+        Some("gen-disk-log-oracle") => exit_on_err(oracle::gen_disk_log_oracle()),
         Some(unknown) => {
             eprintln!("unknown subcommand: {unknown}");
             usage();
@@ -306,6 +314,7 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("rizer-cookie", 2),
         ("rizer-dets", 2),
         ("rizer-diagnostics", 2),
+        ("rizer-disk-log", 2),
         ("rizer-erl-ast", 2),
         ("rizer-erl-term", 2),
         ("rizer-etf", 2),
