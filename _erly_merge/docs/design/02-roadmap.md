@@ -933,7 +933,7 @@ crates. See that section for scope and consumer profiles.
 | `rizer-profiling`              | 3    | 9     | anticipated |
 | `rizer-project-probe`          | 4    | 9     | anticipated |
 | `rizer-diagnostics`            | 2    | 10    | v0.1 ready  |
-| `rizer-callgraph`              | 5    | 10    | anticipated |
+| `rizer-callgraph`              | 5    | 10    | v0.1 ready  |
 | `rizer-xref`                   | 5    | 10    | anticipated |
 | `rizer-types`                  | 5    | 10    | anticipated |
 | `rizer-typesig` ...            | 5+   | 10    | anticipated |

@@ -1,0 +1,175 @@
+//! Property tests for rizer-callgraph.
+//!
+//! Asserts the structural invariants the scope doc commits to:
+//! every defined function appears in the graph; reachable_from is a
+//! superset of direct_callees; reverse_reachable_from is a superset
+//! of direct_callers.
+
+use std::collections::BTreeSet;
+
+use proptest::prelude::*;
+use rizer_callgraph::{build, build_program};
+use rizer_core_erlang::{Anno, CApply, CLiteral, CVar, Cerl, FunctionName, Module, VarName};
+use rizer_etf::Term;
+use rizer_symbols::{Atom, ModuleRef};
+
+fn arb_atom_letter() -> impl Strategy<Value = String> {
+    "[a-z][a-z0-9_]{0,5}".prop_map(|s| s.to_string())
+}
+
+fn atom(s: &str) -> Atom {
+    s.parse().expect("atom")
+}
+
+fn lit_atom(s: &str) -> Cerl {
+    Cerl::Literal(CLiteral {
+        anno: Anno::default(),
+        val: Term::Atom(atom(s)),
+    })
+}
+
+fn var_fname(name: &str, arity: u32) -> Cerl {
+    Cerl::Var(CVar {
+        anno: Anno::default(),
+        name: VarName::FunctionName(FunctionName {
+            name: atom(name),
+            arity,
+        }),
+    })
+}
+
+/// Generate a small synthetic single-module call graph.
+///
+/// Each module defines N=1..=5 functions named `f0/0..fN/0`. For
+/// each function body we sprinkle in some local Apply calls (always
+/// to other locally-defined functions) and a small number of remote
+/// Call sites to literal `(erlang, plus, 2)`. The result has known
+/// edge sets the property tests can verify against.
+fn arb_module() -> impl Strategy<Value = (Module, BTreeSet<(usize, usize)>)> {
+    (1usize..=5, arb_atom_letter()).prop_flat_map(|(n_funs, mod_name)| {
+        // Each function f_i may call any subset of f_0..f_{n_funs-1};
+        // edge_flags is a flat n_funs * n_funs adjacency bitmap.
+        proptest::collection::vec(any::<bool>(), n_funs * n_funs).prop_map(move |edge_flags| {
+            let mut defs: Vec<(FunctionName, Cerl)> = Vec::new();
+            let mut expected_edges: BTreeSet<(usize, usize)> = BTreeSet::new();
+            for i in 0..n_funs {
+                let mut body_seq: Vec<Cerl> = Vec::new();
+                for j in 0..n_funs {
+                    if edge_flags[i * n_funs + j] {
+                        body_seq.push(Cerl::Apply(CApply {
+                            anno: Anno::default(),
+                            op: Box::new(var_fname(&format!("f{j}"), 0)),
+                            args: Vec::new(),
+                        }));
+                        expected_edges.insert((i, j));
+                    }
+                }
+                let body = if body_seq.is_empty() {
+                    lit_atom("ok")
+                } else if body_seq.len() == 1 {
+                    body_seq.pop().expect("len 1")
+                } else {
+                    // Wrap in nested CSeq nodes to keep all calls.
+                    body_seq
+                        .into_iter()
+                        .reduce(|a, b| {
+                            Cerl::Seq(rizer_core_erlang::CSeq {
+                                anno: Anno::default(),
+                                arg: Box::new(a),
+                                body: Box::new(b),
+                            })
+                        })
+                        .expect("at least one")
+                };
+                defs.push((
+                    FunctionName {
+                        name: atom(&format!("f{i}")),
+                        arity: 0,
+                    },
+                    body,
+                ));
+            }
+            let module = Module {
+                anno: Anno::default(),
+                name: atom(&mod_name),
+                exports: defs.iter().map(|(f, _)| f.clone()).collect(),
+                attrs: Vec::new(),
+                defs,
+            };
+            (module, expected_edges)
+        })
+    })
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 64, ..ProptestConfig::default() })]
+
+    /// Every function in `Module.defs` appears in `defined`.
+    #[test]
+    fn every_def_appears_in_defined((module, _) in arb_module()) {
+        let graph = build(&module);
+        for (fname, _) in &module.defs {
+            let arity_u8 = u8::try_from(fname.arity).expect("test arities fit");
+            let fref = rizer_symbols::FunctionRef::new(
+                ModuleRef::Erlang(module.name.clone()),
+                fname.name.clone(),
+                arity_u8,
+            );
+            prop_assert!(
+                graph.defined.contains(&fref),
+                "{fref:?} missing from defined set",
+            );
+        }
+    }
+
+    /// `reachable_from` is a superset of `direct_callees`.
+    #[test]
+    fn reachable_superset_of_direct((module, _) in arb_module()) {
+        let pg = build_program(vec![module]);
+        for caller in pg.all_defined().cloned().collect::<Vec<_>>() {
+            let direct: BTreeSet<_> =
+                pg.direct_callees(&caller).cloned().collect();
+            let reachable: BTreeSet<_> =
+                pg.reachable_from(&caller).into_iter().collect();
+            for c in &direct {
+                prop_assert!(
+                    reachable.contains(c),
+                    "direct callee {c:?} of {caller:?} missing from reachable set",
+                );
+            }
+        }
+    }
+
+    /// `reverse_reachable_from` is a superset of `direct_callers`.
+    #[test]
+    fn reverse_reachable_superset_of_direct_callers((module, _) in arb_module()) {
+        let pg = build_program(vec![module]);
+        for callee in pg.all_defined().cloned().collect::<Vec<_>>() {
+            let direct: BTreeSet<_> =
+                pg.direct_callers(&callee).cloned().collect();
+            let reverse: BTreeSet<_> =
+                pg.reverse_reachable_from(&callee).into_iter().collect();
+            for c in &direct {
+                prop_assert!(
+                    reverse.contains(c),
+                    "direct caller {c:?} of {callee:?} missing from reverse-reachable set",
+                );
+            }
+        }
+    }
+
+    /// Generated edges match the expected edge set exactly.
+    #[test]
+    fn local_edges_match_generator((module, expected) in arb_module()) {
+        let graph = build(&module);
+        let mut actual: BTreeSet<(usize, usize)> = BTreeSet::new();
+        for (caller, targets) in &graph.local_calls {
+            let i: usize = caller.name().as_str()[1..].parse().expect("f<i>");
+            for t in targets {
+                let j: usize = t.name().as_str()[1..].parse().expect("f<j>");
+                actual.insert((i, j));
+            }
+        }
+        prop_assert_eq!(actual, expected);
+    }
+}

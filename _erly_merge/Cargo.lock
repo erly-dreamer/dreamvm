@@ -1161,6 +1161,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "rizer-callgraph"
+version = "0.0.0"
+dependencies = [
+ "proptest",
+ "rizer-core-erlang",
+ "rizer-etf",
+ "rizer-symbols",
+]
+
+[[package]]
 name = "rizer-cluster"
 version = "0.0.0"
 dependencies = [

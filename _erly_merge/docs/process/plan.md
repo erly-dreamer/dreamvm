@@ -21,42 +21,35 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**`rizer-callgraph` (phase 10, layer 5).** Call graph from
-Core Erlang ASTs. rizer-core-erlang is done; this is the first
-static analysis primitive built on rizer-diagnostics.
+**`rizer-config` (phase 9, layer 3).** sys.config / app.config /
+vm.args parser and structural validator. Sits above
+rizer-erl-term.
 
 Definition of done:
 - Scope doc written and reviewed (ADR 0005).
-- Inter- and intra-module call graph builder over
-  `rizer_core_erlang::Expr`.
-- Reachability query surface (which-callees, which-callers,
-  reachable-from-roots).
-- Findings emitted as `rizer_diagnostics::Diagnostic` values
-  under namespace `"callgraph"`.
-- Real fixtures from the rizer-core-erlang oracle corpus.
+- Parse + validate entry points covering sys.config (Erlang
+  term consult-style), app.config, and vm.args (key/value
+  flag pairs).
+- Differential oracle against OTP `init` / `application_master`
+  config-loading semantics.
+- Real fixture from an OTP release tarball.
 - Layer check, clippy, fmt, tests green.
 
 ## Up next
 
-Next three chosen chunks (in dependency order):
+Next two chosen chunks (in dependency order):
 
-1. **`rizer-config` (phase 9, layer 3).** sys.config /
-   app.config / vm.args parser and structural validator. Sits
-   above rizer-erl-term. DoD: scope doc, parse + validate entry
-   points, differential oracle against OTP `config` module,
-   real fixture from an OTP release tarball.
-
-2. **`rizer-dets` (phase 9, layer 2).** DETS table reader.
+1. **`rizer-dets` (phase 9, layer 2).** DETS table reader.
    DoD: scope doc, open/read/close for `.DCD` and `.DCL` file
    formats, differential oracle against `dets:to_ets/2`,
    committed binary fixtures from OTP.
 
-3. **`rizer-disk-log` (phase 9, layer 2).** disk_log segment
+2. **`rizer-disk-log` (phase 9, layer 2).** disk_log segment
    reader. DoD: scope doc, chunk reader for wrap-log and halt-log
    formats, differential oracle against `disk_log:chunk/2`,
    committed binary fixtures.
 
-Remaining candidates after these four: rizer-mnesia (after dets
+Remaining candidates after these three: rizer-mnesia (after dets
 + disk-log), rizer-ttb + rizer-tracer-client (after
 trace-events, already done), rizer-fprof, rizer-project-probe,
 Core Erlang text parser (in-crate rizer-core-erlang completion),

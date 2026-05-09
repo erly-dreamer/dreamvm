@@ -321,6 +321,7 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("rizer-epmd-blocking", 5),
         ("rizer-erldist-blocking", 5),
         ("rizer-code-server-model", 5),
+        ("rizer-callgraph", 5),
         // Layer 6: cluster introspection toolkit.
         ("rizer-cluster", 6),
         // Layer 7: HCR safety analyzer.
