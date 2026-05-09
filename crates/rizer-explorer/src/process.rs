@@ -43,6 +43,12 @@ pub fn run_list(args: &ProcessListArgs, stdout: &mut dyn Write, stderr: &mut dyn
                 // OTP pid_to_list/1 emits <NodeIdTag.Id.Serial>; from the remote
                 // node's frame these pids are local (NodeIdTag = 0). Creation
                 // lives on the connection, not in the textual form.
+                //
+                // The `@node` suffix is unique to this verb: process list is a
+                // flat dump with no surrounding context, so the node has to be
+                // spelled out per-line. Other renderers (process info, app
+                // tree, ets info owner/heir) drop the suffix because the
+                // surrounding output already names the node.
                 writeln!(stdout, "<0.{id}.{serial}>@{node}").ok();
             }
             Ok(EXIT_SUCCESS)

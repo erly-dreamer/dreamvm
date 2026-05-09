@@ -22,12 +22,13 @@ pub fn run_nodes(args: &NodesArgs, stdout: &mut dyn Write, stderr: &mut dyn Writ
         }
     };
 
+    // Pre-resolve the host as an IP literal when possible. A non-literal
+    // host (e.g. a DNS name) leaves `address: None` so the EPMD adapter
+    // performs DNS resolution itself rather than silently coercing to
+    // localhost on parse failure.
     let opts = ConnectOptions {
         port,
-        address: Some(
-            host.parse()
-                .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
-        ),
+        address: host.parse::<std::net::IpAddr>().ok(),
         ..ConnectOptions::default()
     };
 

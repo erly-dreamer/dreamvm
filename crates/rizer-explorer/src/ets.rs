@@ -58,28 +58,27 @@ fn format_ref_words(r: &rizer_symbols::Ref) -> String {
 
 /// Run `ets info`.
 pub fn run_info(args: &EtsInfoArgs, stdout: &mut dyn Write, stderr: &mut dyn Write) -> u8 {
-    with_session(
-        &args.conn,
-        stderr,
-        |session, _peer_creation, rpc_timeout| {
-            let table_ref = resolve_table_ref(&args.table, &args.conn.node)?;
-            let keys = resolve_ets_info_keys(args.keys.as_deref())?;
-            let info: EtsInfo = session
-                .ets_info(table_ref, keys, rpc_timeout)
-                .map_err(session_error_to_cli)?;
+    with_session(&args.conn, stderr, |session, peer_creation, rpc_timeout| {
+        let table_ref = resolve_table_ref(&args.table, &args.conn.node, peer_creation)?;
+        let keys = resolve_ets_info_keys(args.keys.as_deref())?;
+        let info: EtsInfo = session
+            .ets_info(table_ref, keys, rpc_timeout)
+            .map_err(session_error_to_cli)?;
 
-            render_ets_info(&info, stdout);
-            Ok(EXIT_SUCCESS)
-        },
-    )
+        render_ets_info(&info, stdout);
+        Ok(EXIT_SUCCESS)
+    })
 }
 
-fn resolve_table_ref(s: &str, node: &str) -> Result<EtsTableRef, CliError> {
+fn resolve_table_ref(s: &str, node: &str, peer_creation: u32) -> Result<EtsTableRef, CliError> {
     if s.starts_with("#Ref<") {
-        // Parse the ref against the target node's creation (use 1 for now;
-        // the remote side will resolve it).
+        // Bind the parsed ref to the negotiated peer creation. ets:info/2
+        // looks up the table by the reference's full identity (node atom +
+        // creation + id words); a creation mismatch makes the ref invalid
+        // on the remote side, so we MUST use the live peer creation here
+        // (mirroring how parse_pid threads peer_creation in process.rs).
         let node_atom = str_to_atom(node)?;
-        let r = crate::parse::parse_ref(s, node_atom, 1)?;
+        let r = crate::parse::parse_ref(s, node_atom, peer_creation)?;
         Ok(EtsTableRef::Reference(r))
     } else {
         let atom = str_to_atom(s)?;
