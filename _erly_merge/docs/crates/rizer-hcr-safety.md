@@ -102,14 +102,18 @@ pub struct HcrSafetyInput<'a> {
     pub appup: Option<&'a rizer_appup::Appup>,
 
     /// The compiled release upgrade script, if available.
-    /// Surfaces release-handler-side findings (e.g. a relup
-    /// instruction sequence missing a `code_change` for a
-    /// gen_server module that needs one).
+    /// Accepted for forward compatibility. v0.1 emits only a
+    /// `CheckSkippedMissingInput` finding on absence and does
+    /// not extract additional findings from a present `Relup`
+    /// value; relup-instruction-vs-code_change alignment is
+    /// deferred.
     pub relup: Option<&'a rizer_relup::Relup>,
 
-    /// The release tarball context, if available. Provides
-    /// cross-application data (which apps + versions are
-    /// included; supervision-tree shape via `.app` files).
+    /// The release tarball context, if available.
+    /// Accepted for forward compatibility. v0.1 emits only a
+    /// `CheckSkippedMissingInput` finding on absence and does
+    /// not extract additional findings from a present `Release`
+    /// value; cross-application supervision data is deferred.
     pub release: Option<&'a rizer_release::Release<'a>>,
 
     /// A snapshot of a live cluster's code server state, if
@@ -453,7 +457,13 @@ or add new variants (per the additive-evolution discipline).
   confidence levels (High / Medium / Low) are heuristic
   v0.1 buckets. Tuning them requires real-world false-
   positive / false-negative data from a real consumer. Lands
-  as a follow-on once consumer feedback exists.
+  as a follow-on once consumer feedback exists. The severity
+  mapping is also deferred: v0.1 uses a conservative-
+  aggressive rule -- any `has_code_change=false` finding maps
+  to `Severity::Unsafe` regardless of `ChangeConfidence`,
+  including `Low`. Confidence-to-severity mapping (e.g. Low
+  -> Risky, High -> Unsafe) is a follow-on once the
+  confidence heuristics are tuned.
 - **Multi-version-skip relup analysis.** OTP supports
   upgrading a release directly across multiple version
   jumps; the analyzer treats the relup as a single
@@ -574,8 +584,11 @@ upstream rizer crates declared in Cargo.toml. No
    a sibling `rizer-hcr-safety-render` crate or a
    binary-only formatter; not v0.1.
 2. **Confidence-tuning for `GenServerStateShapeChange`.**
-   See Out of scope / Deferred. Tracked here for
-   visibility.
+   See Out of scope / Deferred. Tracked here for visibility.
+   Includes the severity mapping: v0.1 maps any
+   `has_code_change=false` finding to `Unsafe` regardless
+   of confidence level. Confidence-to-severity tuning is
+   part of the same follow-on.
 3. **`analyze_release` multi-module entry.** See Out of
    scope / Deferred. The single-module entry is the
    primitive; multi-module is bookkeeping.

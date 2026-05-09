@@ -2057,6 +2057,7 @@ pub fn gen_hcr_safety_fixtures() -> Result<(), String> {
 
     let release = otp_release()?;
 
+    let mut count = 0usize;
     for pair in HCR_SAFETY_PAIRS {
         let pair_dir = fixtures_root.join(pair.name);
         fs::create_dir_all(&pair_dir)
@@ -2099,13 +2100,12 @@ pub fn gen_hcr_safety_fixtures() -> Result<(), String> {
         fs::write(&manifest_path, manifest)
             .map_err(|e| format!("writing {}: {e}", manifest_path.display()))?;
 
-        eprintln!(
-            "wrote fixture pair `{}` to {} (OTP {})",
-            pair.name,
-            pair_dir.display(),
-            release
-        );
+        count += 1;
     }
 
+    eprintln!(
+        "wrote {count} hcr-safety fixture pairs to {} (OTP {release})",
+        fixtures_root.display()
+    );
     Ok(())
 }

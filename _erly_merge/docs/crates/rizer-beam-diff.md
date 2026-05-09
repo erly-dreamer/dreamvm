@@ -300,6 +300,18 @@ practice but typed instead of panicked.
   `compile_info.otp_release_changed` axis is exercised by
   hand-constructed `CompiledModule` unit tests, not by a real
   fixture.
+- **Stable per-side membership sets in `BehavioursDiff`.**
+  Tool-builder test: a consumer checking gen_server membership
+  for both old and new sides wants `BehavioursDiff::old_members`
+  / `new_members` directly. Engineering reason: v0.1 exposes
+  only deltas (`added` / `removed`); per-side membership is
+  reconstructable but requires a workaround. rizer-hcr-safety's
+  `detect::gen_server_state` module hit this in phase 7 and
+  worked around it by re-extracting `gen_server` membership
+  from `CompiledModule.attributes` (raw ETF) on both sides.
+  Stable `old_members` / `new_members` fields land when an
+  additional consumer surfaces the need -- the phase-7
+  workaround is the forcing-function exemplar.
 
 ## Definition of done for v0.1
 

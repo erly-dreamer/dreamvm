@@ -249,6 +249,17 @@ per the most-pessimistic rule (one `Ambiguous` -> overall
   rename a type variable (`A` -> `T`), v0.1 surfaces a
   structural change. Alpha-equivalence canonicalisation lifts
   later.
+- **Per-position consumer-facing data in `ParameterNarrowed`
+  and related variants.** Tool-builder test: an HCR consumer
+  wants to know *which* parameter narrowed, not just that some
+  parameter narrowed. Engineering reason: the internal
+  classification already compares per-position; exposing the
+  per-position vector in the variant requires a `rizer-types`
+  typed-lattice representation to carry the position/type pair
+  meaningfully. Until that crate exists, the consumer-facing
+  verdict is per-function. Lands when `rizer-types` provides
+  typed-lattice support. The rizer-hcr-safety `SpecParameterNarrowed`
+  finding documents this boundary explicitly.
 
 ## Definition of done for v0.1
 
@@ -374,11 +385,18 @@ Three load-bearing decisions:
   consumers can route ambiguous verdicts to a manual review
   pipeline. This is the predicate's contract: "yes / no /
   don't know," not "yes / no / guessed-yes."
-- **Per-position aggregation, not whole-shape comparison.**
-  Classifying each parameter position independently gives the
-  consumer enough granularity to identify *which* parameter
-  changed how. Whole-shape "left <: right" verdicts collapse
-  that information.
+- **Per-position aggregation drives the verdict, not whole-shape
+  comparison.** The internal classification compares each
+  parameter position independently and aggregates the results
+  into the `FunctionSpecDiff` variant. The consumer-facing
+  verdict is per-function, not per-position: `ParameterNarrowed`
+  tells the consumer that some parameter narrowed but does not
+  expose which position. Per-position consumer-facing data is
+  deferred until `rizer-types` provides typed-lattice support
+  (see Deferred section). Whole-shape "left <: right" verdicts
+  would collapse even the aggregated signal; the per-position
+  internal classification preserves it up to the per-function
+  boundary.
 - **No alias resolution.** v0.1 keeps types structural at the
   surface level (one `Call { module, name, args }` node per
   reference). This means consumers can clearly attribute a
