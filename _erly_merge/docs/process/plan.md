@@ -21,29 +21,54 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**No active Now item.** Phases 8 and 9 complete; no chunk has
-been promoted from *Up next*. See roadmap for phase 10 candidates.
+**`rizer-diagnostics` (phase 10, layer 2).** Shared diagnostic
+data model. Infrastructure that makes all analysis-shaped outputs
+composable; lands before rizer-callgraph so the pattern is
+established.
+
+Definition of done:
+- Scope doc written and reviewed (ADR 0005).
+- `Diagnostic`, `DiagnosticCode`, `Span`, `Severity`, and at
+  least one plain-text renderer implemented.
+- rizer-hcr-safety refactored to emit `Diagnostic` values (or a
+  clear migration shim if the refactor scope is too large for
+  one commit).
+- Layer check, clippy, fmt, tests green.
+- No salsa, no tokio, no I/O (ADR 0002); depends on
+  `rizer-symbols` only.
 
 ## Up next
 
-Phases 9 and 10 expanded in the roadmap with 15 candidate
-chunks. Dependency order for picking:
+Next four chosen chunks (in dependency order):
 
-- rizer-dets + rizer-disk-log (independent; prerequisites for
-  rizer-mnesia)
-- rizer-config (independent; sits above rizer-erl-term)
-- rizer-diagnostics (cross-cutting infrastructure; benefits
-  everything that produces findings)
-- rizer-callgraph (depends on rizer-core-erlang, already done)
-- rizer-ttb + rizer-tracer-client (depend on rizer-trace-events,
-  already done)
-- rizer-fprof, rizer-mnesia, rizer-project-probe (independent
-  modulo rizer-dets/rizer-disk-log for mnesia)
-- Core Erlang text parser (in-crate completion of rizer-core-erlang)
-- rizer-types (after rizer-diagnostics + rizer-callgraph)
+1. **`rizer-callgraph` (phase 10, layer 5).** Call graph from
+   Core Erlang ASTs. rizer-core-erlang is done; this is the
+   first static analysis primitive. DoD: scope doc, inter- and
+   intra-module call graph builder over `rizer_core_erlang::Expr`,
+   reachability query surface, findings via rizer-diagnostics,
+   real fixtures from the rizer-core-erlang oracle corpus.
 
-Also pending: rizer-epmd v0.2 in-crate enhancements;
-rizer-beam-format encode path. See scope docs for each.
+2. **`rizer-config` (phase 9, layer 3).** sys.config /
+   app.config / vm.args parser and structural validator. Sits
+   above rizer-erl-term. DoD: scope doc, parse + validate entry
+   points, differential oracle against OTP `config` module,
+   real fixture from an OTP release tarball.
+
+3. **`rizer-dets` (phase 9, layer 2).** DETS table reader.
+   DoD: scope doc, open/read/close for `.DCD` and `.DCL` file
+   formats, differential oracle against `dets:to_ets/2`,
+   committed binary fixtures from OTP.
+
+4. **`rizer-disk-log` (phase 9, layer 2).** disk_log segment
+   reader. DoD: scope doc, chunk reader for wrap-log and halt-log
+   formats, differential oracle against `disk_log:chunk/2`,
+   committed binary fixtures.
+
+Remaining candidates after these five: rizer-mnesia (after dets
++ disk-log), rizer-ttb + rizer-tracer-client (after
+trace-events, already done), rizer-fprof, rizer-project-probe,
+Core Erlang text parser (in-crate rizer-core-erlang completion),
+rizer-types (after diagnostics + callgraph). See roadmap.
 
 ## Eventually
 
