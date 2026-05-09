@@ -1,0 +1,64 @@
+# release_fixtures.toml -- structural digest index for rizer-release real-fixture tests.
+#
+# Each [[fixture]] entry describes one committed tarball and its expected structural
+# summary. Tests assert the walker produces values matching these expectations.
+#
+# Fixture tarballs are hand-built via build.rs using the Rust `tar` and `flate2` crates.
+# See tests/fixtures/README.md for the rationale.
+#
+# Regenerate with: cargo xtask gen-release-fixtures
+#   (once the escript-based probe is wired up; until then, build.rs regenerates
+#    on first build if the files are absent)
+#
+# Schema:
+#   [[fixture]]
+#   description   -- human-readable label
+#   tarball       -- filename relative to tests/fixtures/
+#   gzip          -- true if the tarball is gzip-compressed
+#   release_name  -- expected Release.name
+#   release_vsn   -- expected Release.vsn (and releases/<vsn>/ dir)
+#   erts_vsn      -- expected RelSpec.erts_vsn
+#   app_names     -- expected application names (sorted, matching BTreeMap order)
+#   beam_counts   -- [{app, count}] expected BEAM count per application
+#   has_*         -- presence flags for optional release fields
+
+[[fixture]]
+description = "minimal"
+tarball = "minimal_release.tar"
+gzip = false
+release_name = "myapp"
+release_vsn = "1.0.0"
+erts_vsn = "14.0"
+app_names = ["kernel", "myapp", "sasl", "stdlib"]
+beam_counts = [
+  { app = "kernel", count = 1 },
+  { app = "myapp",  count = 2 },
+  { app = "sasl",   count = 2 },
+  { app = "stdlib", count = 1 },
+]
+has_relup = false
+has_script = false
+has_boot = false
+has_sys_config = false
+has_vm_args = false
+
+[[fixture]]
+description = "comprehensive"
+tarball = "comprehensive_release.tar.gz"
+gzip = true
+release_name = "myapp"
+release_vsn = "2.0.0"
+erts_vsn = "14.0"
+app_names = ["kernel", "myapp", "mylib", "sasl", "stdlib"]
+beam_counts = [
+  { app = "kernel", count = 1 },
+  { app = "myapp",  count = 3 },
+  { app = "mylib",  count = 2 },
+  { app = "sasl",   count = 2 },
+  { app = "stdlib", count = 1 },
+]
+has_relup = true
+has_script = true
+has_boot = true
+has_sys_config = true
+has_vm_args = true

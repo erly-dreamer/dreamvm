@@ -21,31 +21,41 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-Phase 6 item 11 (`rizer-release` scope doc) is the next chunk.
-Layer 3 reader over OTP release artefacts -- `.rel` resource
-files (Erlang term files), `.script` / `.boot` (term files
-holding boot-script instructions), and possibly release tarball
-walking. Open design questions to resolve in the scope doc:
-which artefacts ship at v0.1 vs deferred; whether tarball
-walking lands in v0.1 or stays an explicit deferred entry; how
-this crate composes with `rizer-appup` and `rizer-relup` for
-release-handler-side analysis.
+Phase 6 close-out is the next chunk: cumulative cross-crate
+review across the appup/relup/release trio, doc audit
+(architecture diagram, roadmap, plan.md drained), and phase-
+boundary reflection answering loop.md's five questions
+(what did this phase teach us; does the roadmap still feel
+right; axes-of-growth observations; any ADRs earned/amended;
+anything in *Eventually* sharp enough to promote).
 
-`rizer-relup` v0.1 closed: 55 tests, fresh-eyes review verdict
-"ship after small fixes" addressed in same commit (test_fixture
-_coverage extended to assert all 14 low-level variants, proptest
-generator extended to exercise both 2-tuple and 3-tuple
-code_change forms). Re-uses rizer-appup's per-variant struct
-types via same-layer DAG (ADR 0009); strict-subset
-`LowLevelInstruction` enum enforces the relup invariant by
-construction. `HighLevelInstructionInRelup` distinct error
-variant surfaces a real build-pipeline failure mode.
+`rizer-release` v0.1 closed: 43 tests, fresh-eyes review
+verdict "ship after small fixes" addressed in same commit
+(redundant `Atom::from_utf8`-with-`expect` collapsed into
+`name_atom.clone()`; `sys.config.src` co-classification with
+`sys.config` documented inline as rebar3 build-time
+substitution variant; `AmbiguousReleaseVsn.vsns` doc tightened
+to "first two distinct versions encountered"; tests added for
+both-core-apps-absent (kernel reported first) +
+`BadBeamPath` empty module name + hyphenated app names in
+`parse_app_vsn_dir`). Tarball walker over OTP release
+artefacts via flate2 + tar; `.rel` term shape parsed; raw
+bytes for relup / .script / .boot / sys.config / vm.args.
+Path-traversal rejection at the parser boundary as the one
+resilience-axis check the trust model justified at v0.1.
 
 ## Up next
 
-- Phase 6, item 12: `rizer-release` skeleton + body.
-- Phase 6 close-out: cumulative review, doc audit, phase-
-  boundary reflection (loop.md's five questions).
+- Update `01-architecture.md` with the three new crates at
+  layer 3 (rizer-appup, rizer-relup, rizer-release).
+- Drain *Recent discoveries* if non-empty after the close-out
+  commit.
+- Close out the rizer-erl-term forcing-function open question
+  with concrete v0.2 scope (now confirmed by all three
+  consumers having shipped at v0.1).
+- Phase 7 not started -- HCR safety primitives consumer
+  (rizer-code-server-model + rizer-hcr-safety) is the next
+  phase. Pull into *Now* when that work begins.
 
 ## Eventually
 

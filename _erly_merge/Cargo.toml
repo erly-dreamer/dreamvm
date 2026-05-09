@@ -22,6 +22,7 @@ members = [
     "crates/rizer-erldist-blocking",
     "crates/rizer-cluster",
     "crates/rizer-explorer",
+    "crates/rizer-release",
     # All crates -- foundation, application, and build-time tooling --
     # live in `crates/` and are added here as they come online. Each
     # runtime crate must also appear in the xtask layer map; build-time
@@ -40,3 +41,8 @@ license = "Apache-2.0"
 # in an ADR.
 cargo_metadata = "0.22"
 thiserror = "2.0"
+# flate2 is used by rizer-beam-format (LitT decompression) and rizer-release
+# (gzip tarball decompression). Pure-Rust miniz_oxide backend by default.
+flate2 = "1"
+# tar is used by rizer-release for OTP release tarball walking.
+tar = "0.4"

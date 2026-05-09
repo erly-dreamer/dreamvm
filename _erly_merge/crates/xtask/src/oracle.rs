@@ -1769,3 +1769,60 @@ pub fn gen_relup_fixtures() -> Result<(), String> {
     );
     Ok(())
 }
+
+// ===========================================================================
+// Release fixtures (rizer-release tarball corpus)
+// ===========================================================================
+//
+// At v0.1 the fixtures are hand-built in Rust via `build.rs` in
+// `crates/rizer-release`. There is no escript-based systools probe yet.
+// This command re-triggers the build.rs logic by deleting the committed
+// fixture files and running `cargo build -p rizer-release`, which causes
+// `build.rs` to regenerate them.
+//
+// A future revision will replace this with an escript probe that calls
+// `systools:make_tar/2` against a real OTP installation.
+
+/// Regenerate the rizer-release test fixture tarballs.
+///
+/// At v0.1 this invokes `cargo build -p rizer-release` after deleting the
+/// existing fixture files so that `build.rs` regenerates them. No OTP
+/// required. See `crates/rizer-release/tests/fixtures/README.md`.
+pub fn gen_release_fixtures() -> Result<(), String> {
+    let xtask_dir = xtask_dir();
+    let workspace_root = xtask_dir
+        .parent()
+        .and_then(|p| p.parent())
+        .ok_or_else(|| {
+            "could not determine workspace root from xtask CARGO_MANIFEST_DIR".to_string()
+        })?
+        .to_path_buf();
+
+    let fixtures_dir = workspace_root.join("crates/rizer-release/tests/fixtures");
+
+    // Delete existing fixture tarballs so build.rs regenerates them.
+    for name in &["minimal_release.tar", "comprehensive_release.tar.gz"] {
+        let path = fixtures_dir.join(name);
+        if path.exists() {
+            std::fs::remove_file(&path).map_err(|e| format!("removing {}: {e}", path.display()))?;
+            eprintln!("removed {}", path.display());
+        }
+    }
+
+    // Trigger a build of rizer-release; build.rs will regenerate the fixtures.
+    let status = std::process::Command::new("cargo")
+        .args(["build", "-p", "rizer-release"])
+        .current_dir(&workspace_root)
+        .status()
+        .map_err(|e| format!("spawning cargo build: {e}"))?;
+
+    if !status.success() {
+        return Err(format!(
+            "cargo build -p rizer-release failed (exit {})",
+            status.code().unwrap_or(-1)
+        ));
+    }
+
+    eprintln!("release fixtures regenerated in {}", fixtures_dir.display());
+    Ok(())
+}

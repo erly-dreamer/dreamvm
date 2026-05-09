@@ -68,6 +68,11 @@
 //!                              curated `.relup` source files in
 //!                              `oracles/relup/inputs.toml`. Requires OTP on PATH
 //!                              (pinned via `mise.toml`). See ADR 0008.
+//!   gen-release-fixtures       Regenerate the rizer-release test fixture tarballs.
+//!                              At v0.1 the fixtures are hand-built in Rust (no OTP
+//!                              required). Future revisions will drive a probe escript
+//!                              that calls `systools:make_tar/2` for real OTP tarballs.
+//!                              See `crates/rizer-release/tests/fixtures/README.md`.
 //!   gen-rpc-oracle             Regenerate the rizer-rpc differential oracle by
 //!                              driving `oracles/rpc/probe.erl` against real OTP
 //!                              `erl` subprocesses. The probe reuses the erldist
@@ -104,6 +109,7 @@ fn main() {
         Some("gen-spec-oracle") => exit_on_err(oracle::gen_spec_oracle()),
         Some("gen-appup-fixtures") => exit_on_err(oracle::gen_appup_fixtures()),
         Some("gen-relup-fixtures") => exit_on_err(oracle::gen_relup_fixtures()),
+        Some("gen-release-fixtures") => exit_on_err(oracle::gen_release_fixtures()),
         Some(unknown) => {
             eprintln!("unknown subcommand: {unknown}");
             usage();
@@ -126,7 +132,10 @@ fn exit_on_err(result: Result<(), String>) {
 fn usage() {
     eprintln!("usage: cargo xtask <subcommand>");
     eprintln!(
-        "available: preflight, check-layers, gen-atom-oracle, gen-elixir-module-oracle, gen-etf-oracle, gen-beam-format-oracle, gen-cookie-oracle, gen-erl-ast-oracle, gen-epmd-oracle, gen-erldist-oracle, gen-rpc-oracle, gen-spec-oracle, gen-appup-fixtures, gen-relup-fixtures"
+        "available: preflight, check-layers, gen-atom-oracle, gen-elixir-module-oracle, \
+         gen-etf-oracle, gen-beam-format-oracle, gen-cookie-oracle, gen-erl-ast-oracle, \
+         gen-epmd-oracle, gen-erldist-oracle, gen-rpc-oracle, gen-spec-oracle, \
+         gen-appup-fixtures, gen-relup-fixtures, gen-release-fixtures"
     );
 }
 
@@ -211,9 +220,10 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("rizer-cookie", 2),
         ("rizer-erl-ast", 2),
         // Layer 3: project introspection, EPMD client, spec view,
-        // structural BEAM-module diff, appup view.
+        // structural BEAM-module diff, appup view, release walker.
         ("rizer-appup", 3),
         ("rizer-relup", 3),
+        ("rizer-release", 3),
         ("rizer-beam-diff", 3),
         ("rizer-epmd", 3),
         ("rizer-spec", 3),

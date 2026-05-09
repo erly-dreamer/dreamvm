@@ -20,7 +20,7 @@ rizer-etf = { path = "../rizer-etf" }
 # Default features give us the miniz_oxide backend -- pure-Rust, no
 # system libz. LitT compression is OTP <=27 territory; decoding is
 # default-on per the scope doc to match `rizer-etf`'s stance.
-flate2 = "1"
+flate2 = { workspace = true }
 
 [dev-dependencies]
 serde = { version = "1", features = ["derive"] }
