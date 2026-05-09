@@ -1,0 +1,408 @@
+//! `ets` submodule -- ETS table introspection verbs.
+//!
+//! Wraps:
+//! - `ets:all/0` (list all ETS tables)
+//! - `ets:info/1` (full info proplist for a table)
+//!
+//! Note: `ets:info/2` takes a single key. To avoid N round trips for N keys,
+//! this submodule calls `ets:info/1` (returns the full proplist) and
+//! filters client-side to the keys the caller requested. This keeps the
+//! wire interface at one round trip per `info` call regardless of how many
+//! keys are requested.
+//!
+//! Reference: `lib/stdlib/src/ets.erl::all/0`, `ets:info/1`.
+
+use rizer_etf::Term;
+use rizer_rpc::{PendingId, Rpc};
+use rizer_symbols::{Atom, Pid, Ref};
+
+use crate::{
+    ReplyParser,
+    error::{ClusterError, ReplyParseError, TermDescription, describe_term},
+    parsers::{
+        expect_atom, expect_bool, expect_list, expect_nonneg_integer, expect_pid, expect_tuple,
+    },
+};
+
+use rizer_erldist::DistMessage;
+
+// ---------------------------------------------------------------------------
+// EtsTableId
+// ---------------------------------------------------------------------------
+
+/// The identifier of an ETS table as returned by `ets:all/0`.
+///
+/// In OTP 23+, the identifier is a `reference()`. Names are the
+/// registered atom names for named tables.
+/// Reference: `lib/stdlib/src/ets.erl::all/0`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EtsTableId {
+    /// A table identified by reference (unnamed or internally-named tables).
+    Reference(Ref),
+    /// A table identified by atom name (named tables).
+    Name(Atom),
+}
+
+// ---------------------------------------------------------------------------
+// EtsTableRef
+// ---------------------------------------------------------------------------
+
+/// A reference to an ETS table for use in `info` calls.
+///
+/// Accepts both the reference and the atom-name shapes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EtsTableRef {
+    /// Reference-typed identifier.
+    Reference(Ref),
+    /// Atom name.
+    Name(Atom),
+}
+
+impl EtsTableRef {
+    /// Convert to the ETF term shape OTP expects.
+    pub(crate) fn to_term(&self) -> Term {
+        match self {
+            Self::Reference(r) => Term::Reference(r.clone()),
+            Self::Name(a) => Term::Atom(a.clone()),
+        }
+    }
+}
+
+impl From<EtsTableId> for EtsTableRef {
+    fn from(id: EtsTableId) -> Self {
+        match id {
+            EtsTableId::Reference(r) => Self::Reference(r),
+            EtsTableId::Name(a) => Self::Name(a),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// EtsInfoKeys / EtsInfo
+// ---------------------------------------------------------------------------
+
+/// The set of ETS table info keys to query.
+///
+/// `EtsInfoKeys::ALL` is the full v0.1-supported set.
+#[derive(Debug, Clone)]
+pub struct EtsInfoKeys(pub Vec<EtsInfoKey>);
+
+impl EtsInfoKeys {
+    /// All v0.1-supported keys.
+    pub fn all() -> Self {
+        Self(EtsInfoKey::ALL.to_vec())
+    }
+}
+
+/// A single ETS info key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EtsInfoKey {
+    /// Table name atom.
+    Name,
+    /// Table type: `set | ordered_set | bag | duplicate_bag`.
+    Type,
+    /// Number of objects.
+    Size,
+    /// Memory usage in words.
+    Memory,
+    /// Owner pid.
+    Owner,
+    /// Protection level: `public | protected | private`.
+    Protection,
+    /// Key position (1-based).
+    Keypos,
+    /// Heir pid or `none`.
+    Heir,
+    /// Read concurrency flag.
+    ReadConcurrency,
+    /// Write concurrency flag or `auto`.
+    WriteConcurrency,
+    /// Whether the table is compressed.
+    Compressed,
+}
+
+impl EtsInfoKey {
+    /// All v0.1-supported keys.
+    pub const ALL: &'static [EtsInfoKey] = &[
+        EtsInfoKey::Name,
+        EtsInfoKey::Type,
+        EtsInfoKey::Size,
+        EtsInfoKey::Memory,
+        EtsInfoKey::Owner,
+        EtsInfoKey::Protection,
+        EtsInfoKey::Keypos,
+        EtsInfoKey::Heir,
+        EtsInfoKey::ReadConcurrency,
+        EtsInfoKey::WriteConcurrency,
+        EtsInfoKey::Compressed,
+    ];
+
+    /// The atom name OTP expects for this key.
+    pub fn atom_name(self) -> &'static str {
+        match self {
+            Self::Name => "name",
+            Self::Type => "type",
+            Self::Size => "size",
+            Self::Memory => "memory",
+            Self::Owner => "owner",
+            Self::Protection => "protection",
+            Self::Keypos => "keypos",
+            Self::Heir => "heir",
+            Self::ReadConcurrency => "read_concurrency",
+            Self::WriteConcurrency => "write_concurrency",
+            Self::Compressed => "compressed",
+        }
+    }
+}
+
+/// ETS table type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EtsType {
+    /// Unique keys, unordered.
+    Set,
+    /// Unique keys, ordered.
+    OrderedSet,
+    /// Multiple objects per key.
+    Bag,
+    /// Multiple identical objects per key allowed.
+    DuplicateBag,
+}
+
+/// ETS table protection level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EtsProtection {
+    /// Any process can read and write.
+    Public,
+    /// Any process can read; only the owner can write.
+    Protected,
+    /// Only the owner can read and write.
+    Private,
+}
+
+/// Write concurrency setting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EtsWriteConcurrency {
+    /// Write concurrency disabled.
+    False,
+    /// Write concurrency enabled.
+    True,
+    /// Write concurrency adaptive.
+    Auto,
+}
+
+/// Typed output of `ets:info/1` filtered to the requested keys.
+///
+/// Every field is `Option<T>` because the caller may not request all keys,
+/// and some fields may not be present for all table types.
+#[derive(Debug, Clone, Default)]
+pub struct EtsInfo {
+    /// Table name.
+    pub name: Option<Atom>,
+    /// Table type.
+    pub table_type: Option<EtsType>,
+    /// Number of objects.
+    pub size: Option<u64>,
+    /// Memory usage in words.
+    pub memory: Option<u64>,
+    /// Owner pid.
+    pub owner: Option<Pid>,
+    /// Protection level.
+    pub protection: Option<EtsProtection>,
+    /// Key position.
+    pub keypos: Option<u64>,
+    /// Heir pid (None means `none`).
+    pub heir: Option<Pid>,
+    /// Read concurrency flag.
+    pub read_concurrency: Option<bool>,
+    /// Write concurrency setting.
+    pub write_concurrency: Option<EtsWriteConcurrency>,
+    /// Compression flag.
+    pub compressed: Option<bool>,
+}
+
+// ---------------------------------------------------------------------------
+// Public verb functions
+// ---------------------------------------------------------------------------
+
+/// Build a request for `ets:all/0`.
+///
+/// Reply is a list of table identifiers (references or atom names).
+/// Reference: `lib/stdlib/src/ets.erl::all/0`.
+pub fn all(
+    rpc: &mut Rpc,
+) -> Result<(PendingId, DistMessage, ReplyParser<Vec<EtsTableId>>), ClusterError> {
+    let ets = known_atom("ets");
+    let all_f = known_atom("all");
+    let (id, msg) = rpc.call(ets, all_f, Term::Nil);
+    let parser = ReplyParser::new(parse_all);
+    Ok((id, msg, parser))
+}
+
+fn parse_all(t: Term) -> Result<Vec<EtsTableId>, ReplyParseError> {
+    let items = expect_list(&t, "ets:all reply")?;
+    let mut ids = Vec::with_capacity(items.len());
+    for item in items {
+        let id = match item {
+            Term::Reference(r) => EtsTableId::Reference(r.clone()),
+            Term::Atom(a) => EtsTableId::Name(a.clone()),
+            other => {
+                return Err(ReplyParseError::UnexpectedShape {
+                    context: "ets:all item",
+                    got: describe_term(other),
+                });
+            }
+        };
+        ids.push(id);
+    }
+    Ok(ids)
+}
+
+/// Build a request for `ets:info/1` (full proplist), filtered to `keys`.
+///
+/// `ets:info/1` returns the full info proplist in one round trip. We filter
+/// client-side to the keys the caller requested, which avoids the N-round-
+/// trips alternative of calling `ets:info/2` per key.
+///
+/// If the table does not exist, OTP returns the atom `undefined`.
+/// In that case all fields in `EtsInfo` are `None`.
+///
+/// Reference: `lib/stdlib/src/ets.erl::info/1`.
+pub fn info(
+    rpc: &mut Rpc,
+    table: EtsTableRef,
+    keys: EtsInfoKeys,
+) -> Result<(PendingId, DistMessage, ReplyParser<EtsInfo>), ClusterError> {
+    let ets = known_atom("ets");
+    let info_f = known_atom("info");
+    let args = Term::List {
+        elements: vec![table.to_term()],
+        tail: Box::new(Term::Nil),
+    };
+    let (id, msg) = rpc.call(ets, info_f, args);
+    let requested = keys.0.clone();
+    let parser = ReplyParser::new(move |t| parse_info(t, &requested));
+    Ok((id, msg, parser))
+}
+
+fn parse_info(t: Term, keys: &[EtsInfoKey]) -> Result<EtsInfo, ReplyParseError> {
+    // Table not found.
+    if let Term::Atom(ref a) = t
+        && a.as_str() == "undefined"
+    {
+        return Ok(EtsInfo::default());
+    }
+
+    let items = expect_list(&t, "ets:info reply")?;
+    // Build a map from key-atom -> value for O(n) lookup.
+    let mut prop: std::collections::HashMap<String, &Term> =
+        std::collections::HashMap::with_capacity(items.len());
+    for item in &items {
+        let elems = expect_tuple(item, 2, "ets:info proplist entry")?;
+        let key_atom = expect_atom(&elems[0], "ets:info key")?;
+        prop.insert(key_atom.as_str().to_owned(), &elems[1]);
+    }
+
+    let mut info = EtsInfo::default();
+    for key in keys {
+        let Some(value) = prop.get(key.atom_name()) else {
+            continue;
+        };
+        apply_ets_info_key(&mut info, *key, value)?;
+    }
+    Ok(info)
+}
+
+fn apply_ets_info_key(
+    info: &mut EtsInfo,
+    key: EtsInfoKey,
+    value: &Term,
+) -> Result<(), ReplyParseError> {
+    match key {
+        EtsInfoKey::Name => {
+            info.name = Some(expect_atom(value, "ets:info name")?);
+        }
+        EtsInfoKey::Type => {
+            let a = expect_atom(value, "ets:info type")?;
+            info.table_type = Some(match a.as_str() {
+                "set" => EtsType::Set,
+                "ordered_set" => EtsType::OrderedSet,
+                "bag" => EtsType::Bag,
+                "duplicate_bag" => EtsType::DuplicateBag,
+                other => {
+                    return Err(ReplyParseError::UnexpectedShape {
+                        context: "ets:info type",
+                        got: TermDescription::Atom(other.to_owned()),
+                    });
+                }
+            });
+        }
+        EtsInfoKey::Size => {
+            info.size = Some(expect_nonneg_integer(value, "ets:info size")?);
+        }
+        EtsInfoKey::Memory => {
+            info.memory = Some(expect_nonneg_integer(value, "ets:info memory")?);
+        }
+        EtsInfoKey::Owner => {
+            info.owner = Some(expect_pid(value, "ets:info owner")?);
+        }
+        EtsInfoKey::Protection => {
+            let a = expect_atom(value, "ets:info protection")?;
+            info.protection = Some(match a.as_str() {
+                "public" => EtsProtection::Public,
+                "protected" => EtsProtection::Protected,
+                "private" => EtsProtection::Private,
+                other => {
+                    return Err(ReplyParseError::UnexpectedShape {
+                        context: "ets:info protection",
+                        got: TermDescription::Atom(other.to_owned()),
+                    });
+                }
+            });
+        }
+        EtsInfoKey::Keypos => {
+            info.keypos = Some(expect_nonneg_integer(value, "ets:info keypos")?);
+        }
+        EtsInfoKey::Heir => match value {
+            Term::Atom(a) if a.as_str() == "none" => {
+                info.heir = None;
+            }
+            Term::Pid(_) => {
+                info.heir = Some(expect_pid(value, "ets:info heir")?);
+            }
+            other => {
+                return Err(ReplyParseError::UnexpectedShape {
+                    context: "ets:info heir",
+                    got: describe_term(other),
+                });
+            }
+        },
+        EtsInfoKey::ReadConcurrency => {
+            info.read_concurrency = Some(expect_bool(value, "ets:info read_concurrency")?);
+        }
+        EtsInfoKey::WriteConcurrency => {
+            info.write_concurrency = Some(match value {
+                Term::Atom(a) if a.as_str() == "false" => EtsWriteConcurrency::False,
+                Term::Atom(a) if a.as_str() == "true" => EtsWriteConcurrency::True,
+                Term::Atom(a) if a.as_str() == "auto" => EtsWriteConcurrency::Auto,
+                other => {
+                    return Err(ReplyParseError::UnexpectedShape {
+                        context: "ets:info write_concurrency",
+                        got: describe_term(other),
+                    });
+                }
+            });
+        }
+        EtsInfoKey::Compressed => {
+            info.compressed = Some(expect_bool(value, "ets:info compressed")?);
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+fn known_atom(s: &str) -> Atom {
+    Atom::from_utf8(s.as_bytes()).expect("statically-known atom fits the OTP cap")
+}

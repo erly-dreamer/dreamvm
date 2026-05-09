@@ -1,0 +1,278 @@
+//! Error types for `rizer-cluster`.
+//!
+//! Three error enumerations cover the three failure domains:
+//! - [`ClusterError`]: failures building an RPC request (encode-side).
+//! - [`ReplyParseError`]: failures decoding an OTP reply term.
+//! - [`SessionError`]: failures in the [`crate::Session`] drive loop
+//!   (adapter, timeout, nodedown, plus both of the above).
+
+use std::fmt;
+
+use rizer_rpc::RpcEncodeError;
+
+/// A lightweight printable summary of an unexpected ETF term.
+///
+/// Keeps error messages readable: `UnexpectedShape` carries a
+/// `TermDescription` rather than the full decoded term, which may be
+/// arbitrarily large.
+///
+/// Mirrors the convention used in `rizer-erl-ast`, defined locally
+/// to avoid a cross-layer dependency.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TermDescription {
+    /// An atom, with its string value.
+    Atom(String),
+    /// A small unsigned integer (SmallInteger / Integer variants).
+    Integer,
+    /// A floating-point value.
+    Float,
+    /// A tuple with the given arity.
+    Tuple {
+        /// Number of elements in the tuple.
+        arity: usize,
+    },
+    /// A list with the given number of elements in its head.
+    List {
+        /// Number of elements in the list head.
+        length: usize,
+    },
+    /// The empty list `[]`.
+    Nil,
+    /// A map with the given number of entries.
+    Map {
+        /// Number of key-value pairs in the map.
+        entries: usize,
+    },
+    /// A binary with the given byte count.
+    Binary {
+        /// Number of bytes in the binary.
+        bytes: usize,
+    },
+    /// A process identifier.
+    Pid,
+    /// A reference.
+    Reference,
+    /// A port.
+    Port,
+    /// A big integer.
+    BigInt,
+    /// A fun / export reference.
+    Fun,
+    /// A bit binary.
+    BitBinary,
+    /// Something else not listed above.
+    Other,
+}
+
+impl fmt::Display for TermDescription {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Atom(s) => write!(f, "atom({s:?})"),
+            Self::Integer => write!(f, "integer"),
+            Self::Float => write!(f, "float"),
+            Self::Tuple { arity } => write!(f, "tuple/{arity}"),
+            Self::List { length } => write!(f, "list({length})"),
+            Self::Nil => write!(f, "nil"),
+            Self::Map { entries } => write!(f, "map({entries})"),
+            Self::Binary { bytes } => write!(f, "binary({bytes})"),
+            Self::Pid => write!(f, "pid"),
+            Self::Reference => write!(f, "reference"),
+            Self::Port => write!(f, "port"),
+            Self::BigInt => write!(f, "bigint"),
+            Self::Fun => write!(f, "fun"),
+            Self::BitBinary => write!(f, "bitbinary"),
+            Self::Other => write!(f, "other"),
+        }
+    }
+}
+
+/// Convert a reference to a `Term` into a `TermDescription` for error messages.
+pub(crate) fn describe_term(t: &rizer_etf::Term) -> TermDescription {
+    use rizer_etf::Term;
+    match t {
+        Term::Atom(a) => TermDescription::Atom(a.as_str().to_owned()),
+        Term::SmallInteger(_) | Term::Integer(_) => TermDescription::Integer,
+        Term::BigInt(_) => TermDescription::BigInt,
+        Term::Float(_) => TermDescription::Float,
+        Term::Tuple(elems) => TermDescription::Tuple { arity: elems.len() },
+        Term::List { elements, .. } => TermDescription::List {
+            length: elements.len(),
+        },
+        Term::Nil => TermDescription::Nil,
+        Term::Map(pairs) => TermDescription::Map {
+            entries: pairs.len(),
+        },
+        Term::Binary(bytes) => TermDescription::Binary { bytes: bytes.len() },
+        Term::Pid(_) => TermDescription::Pid,
+        Term::Reference(_) => TermDescription::Reference,
+        Term::Port(_) => TermDescription::Port,
+        Term::BitBinary(_) => TermDescription::BitBinary,
+        Term::Export(_) | Term::NewFun(_) => TermDescription::Fun,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ClusterError
+// ---------------------------------------------------------------------------
+
+/// Errors returned when building a cluster RPC request.
+///
+/// This covers only the encode side: invalid arguments or an `Rpc::call`
+/// encode failure. Wire-level and application-level errors live in
+/// [`SessionError`].
+#[derive(Debug)]
+pub enum ClusterError {
+    /// A caller-supplied argument failed validation.
+    ///
+    /// `reason` is a human-readable static string naming the constraint.
+    InvalidArgument {
+        /// Human-readable explanation of what was invalid.
+        reason: &'static str,
+    },
+    /// The `rizer-rpc` state machine failed to encode the request.
+    Encode {
+        /// The underlying encode error.
+        source: RpcEncodeError,
+    },
+}
+
+impl fmt::Display for ClusterError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidArgument { reason } => {
+                write!(f, "invalid argument: {reason}")
+            }
+            Self::Encode { source } => {
+                write!(f, "RPC encode failed: {source}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ClusterError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Encode { source } => Some(source),
+            Self::InvalidArgument { .. } => None,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ReplyParseError
+// ---------------------------------------------------------------------------
+
+/// Errors returned when decoding an OTP reply term.
+///
+/// Every variant carries a `context: &'static str` naming the
+/// parser + field that failed, so the caller can produce useful
+/// diagnostics without including full term dumps.
+#[derive(Debug)]
+pub enum ReplyParseError {
+    /// The reply had a shape we did not expect (wrong arity, wrong
+    /// atom key, missing field, etc.).
+    UnexpectedShape {
+        /// Human-readable description of what we were parsing when the
+        /// unexpected shape was encountered.
+        context: &'static str,
+        /// A lightweight description of the term that was actually seen.
+        got: TermDescription,
+    },
+    /// An atom in the reply could not be constructed from its bytes.
+    ///
+    /// Surfaced when the reply contains an atom whose byte representation
+    /// violates `rizer-symbols`' invariants (length > 255, invalid UTF-8).
+    BadAtomConstruction {
+        /// The underlying atom construction error.
+        source: rizer_symbols::AtomError,
+    },
+    /// A byte sequence that should decode as UTF-8 or Latin-1 text did
+    /// not decode cleanly.
+    EncodingMismatch {
+        /// Human-readable description of the field that failed to decode.
+        context: &'static str,
+    },
+}
+
+impl fmt::Display for ReplyParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnexpectedShape { context, got } => {
+                write!(f, "unexpected reply shape in {context}: got {got}")
+            }
+            Self::BadAtomConstruction { source } => {
+                write!(f, "bad atom in reply: {source}")
+            }
+            Self::EncodingMismatch { context } => {
+                write!(f, "encoding mismatch in {context}: expected valid UTF-8")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ReplyParseError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::BadAtomConstruction { source } => Some(source),
+            _ => None,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SessionError
+// ---------------------------------------------------------------------------
+
+/// Errors returned by [`crate::Session`] drive methods.
+///
+/// Wraps all three failure domains: cluster (encode), adapter (transport),
+/// and reply parse (decode). Adds `Timeout` and `NodeDown` for the
+/// drive-loop's own failure modes.
+#[derive(Debug)]
+pub enum SessionError<E> {
+    /// An error building the cluster request.
+    Cluster(ClusterError),
+    /// The transport adapter returned an error.
+    Adapter(E),
+    /// The per-call timeout elapsed before a reply arrived.
+    Timeout,
+    /// A reply arrived but the parser rejected it.
+    BadReply {
+        /// The underlying parse error.
+        reason: ReplyParseError,
+    },
+    /// The remote call returned `{badrpc, Reason}`.
+    ///
+    /// Carries the `Reason` term verbatim. Surfaces when the remote node's
+    /// `rex` process could not execute the call (node not reachable,
+    /// function not found, exception in the callee, etc.).
+    BadRpc(rizer_etf::Term),
+    /// The RPC state machine returned `Status::Unknown` for a pending id
+    /// that should still be in flight; this indicates the underlying
+    /// connection was lost.
+    NodeDown,
+}
+
+impl<E: fmt::Display> fmt::Display for SessionError<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Cluster(e) => write!(f, "cluster request error: {e}"),
+            Self::Adapter(e) => write!(f, "adapter error: {e}"),
+            Self::Timeout => write!(f, "timeout waiting for RPC reply"),
+            Self::BadReply { reason } => write!(f, "reply parse error: {reason}"),
+            Self::BadRpc(term) => write!(f, "remote RPC error: {{badrpc, {term:?}}}"),
+            Self::NodeDown => write!(f, "node down: pending RPC id became unknown"),
+        }
+    }
+}
+
+impl<E: std::error::Error + 'static> std::error::Error for SessionError<E> {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Cluster(e) => Some(e),
+            Self::Adapter(e) => Some(e),
+            Self::BadReply { reason } => Some(reason),
+            _ => None,
+        }
+    }
+}

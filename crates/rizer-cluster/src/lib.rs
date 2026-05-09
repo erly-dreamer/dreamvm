@@ -1,0 +1,417 @@
+//! Read-only BEAM-cluster introspection toolkit.
+//!
+//! A single crate with four submodules (`process`, `app`, `ets`, `system`)
+//! plus a `Session` ergonomics layer. Each submodule exposes typed functions
+//! that build `rpc:call` requests and supply the corresponding reply parser.
+//!
+//! ## Sans-io contract
+//!
+//! Every submodule entry point returns a
+//! `(PendingId, DistMessage, ReplyParser<T>)` triple:
+//!
+//! 1. Call the cluster-side verb to get the triple.
+//! 2. Send the `DistMessage` over your connection.
+//! 3. Poll until `Rpc::poll(pending_id)` is `Ready(reply)`.
+//! 4. Hand the `reply` to `ReplyParser::parse` to get the typed result.
+//!
+//! The `Session` ergonomics layer collapses these four steps into one call
+//! for the synchronous case (enabled by the `blocking` feature).
+//!
+//! ## Features
+//!
+//! - `blocking`: gates `impl Adapter for rizer_erldist_blocking::DistConnection`
+//!   and the `Session` convenience wrapper.
+//!
+//! See `docs/crates/rizer-cluster.md` for full scope, performance budget,
+//! test strategy, and open questions.
+//!
+//! Layer 6 per `crates/xtask/src/main.rs::layer_map`. Sans-io per ADR 0002.
+
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+mod error;
+mod parsers;
+
+pub mod app;
+pub mod ets;
+pub mod process;
+pub mod system;
+
+pub use error::{ClusterError, ReplyParseError, SessionError, TermDescription};
+
+pub use rizer_erldist::{DistEvent, DistMessage};
+pub use rizer_rpc::{PendingId, Status};
+
+// ---------------------------------------------------------------------------
+// ReplyParser<T>
+// ---------------------------------------------------------------------------
+
+/// A one-shot parser that converts a raw ETF `Term` into a typed value.
+///
+/// Returned as part of the `(PendingId, DistMessage, ReplyParser<T>)` triple
+/// by every submodule verb. Call [`ReplyParser::parse`] with the `Term`
+/// retrieved from `Rpc::poll` to get the typed result.
+///
+/// The inner function is `Box<dyn FnOnce(Term) -> ...>` so each verb can
+/// capture per-call state (e.g. the requested key list for proplist parsing)
+/// without a per-verb concrete type explosion.
+/// `Box<dyn FnOnce>` is appropriate at this perf budget: the crate's own
+/// work is microseconds, dwarfed by the RPC round trip.
+pub struct ReplyParser<T> {
+    parse_fn:
+        Box<dyn FnOnce(rizer_etf::Term) -> Result<T, ReplyParseError> + Send + Sync + 'static>,
+}
+
+impl<T> ReplyParser<T> {
+    /// Construct a `ReplyParser` from a parsing closure.
+    pub(crate) fn new<F>(f: F) -> Self
+    where
+        F: FnOnce(rizer_etf::Term) -> Result<T, ReplyParseError> + Send + Sync + 'static,
+    {
+        ReplyParser {
+            parse_fn: Box::new(f),
+        }
+    }
+
+    /// Consume the parser and decode `reply` into the typed result.
+    ///
+    /// This is the final step in the sans-io contract: after `Rpc::poll`
+    /// returns `Status::Ready(term)`, call `parser.parse(term)` to get the
+    /// typed value.
+    pub fn parse(self, reply: rizer_etf::Term) -> Result<T, ReplyParseError> {
+        (self.parse_fn)(reply)
+    }
+}
+
+impl<T> std::fmt::Debug for ReplyParser<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ReplyParser<{}>", std::any::type_name::<T>())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Adapter trait
+// ---------------------------------------------------------------------------
+
+/// Transport adapter for the `Session` ergonomics layer.
+///
+/// Abstracts over `rizer-erldist-blocking::DistConnection` (and future async
+/// adapters). v0.1 ships only the `blocking` feature impl.
+///
+/// The trait is object-safe: both methods take `&mut self` and use concrete
+/// types, so `dyn Adapter<Error = E>` is sound.
+pub trait Adapter {
+    /// The error type returned by this adapter.
+    type Error;
+
+    /// Encode and send a distribution message.
+    fn send(&mut self, msg: DistMessage) -> Result<(), Self::Error>;
+
+    /// Receive available events, blocking for at most `timeout`.
+    ///
+    /// Returns an empty `Vec` if no events arrived within `timeout`. The
+    /// caller is responsible for enforcing overall deadlines.
+    fn poll(&mut self, timeout: std::time::Duration) -> Result<Vec<DistEvent>, Self::Error>;
+}
+
+// ---------------------------------------------------------------------------
+// blocking feature: impl Adapter for DistConnection
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "blocking")]
+mod blocking_adapter {
+    use std::time::Duration;
+
+    use rizer_erldist_blocking::{DistBlockingError, DistConnection, DistEvent, DistMessage};
+
+    use super::Adapter;
+
+    impl Adapter for DistConnection {
+        type Error = DistBlockingError;
+
+        fn send(&mut self, msg: DistMessage) -> Result<(), DistBlockingError> {
+            DistConnection::send(self, msg)
+        }
+
+        fn poll(&mut self, timeout: Duration) -> Result<Vec<DistEvent>, DistBlockingError> {
+            DistConnection::poll(self, timeout)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Session<'a, A>
+// ---------------------------------------------------------------------------
+
+use std::time::{Duration, Instant};
+
+use rizer_rpc::Rpc;
+
+/// Ergonomics layer that collapses the (build, send, poll, parse) dance
+/// into a single method call.
+///
+/// A `Session` borrows both the `Rpc` state machine and the transport adapter.
+/// Each method drives the full round trip: builds the request, sends it,
+/// polls until a reply arrives (or the timeout fires), and parses the reply.
+///
+/// Tools that need to multiplex trace events or other non-RPC work with
+/// RPC calls should use the bare submodule APIs and drive the round trip
+/// themselves.
+///
+/// See `docs/crates/rizer-cluster.md` scope doc for design notes.
+pub struct Session<'a, A> {
+    rpc: &'a mut Rpc,
+    adapter: &'a mut A,
+}
+
+impl<'a, A: Adapter> Session<'a, A> {
+    /// Create a new `Session` borrowing the RPC state machine and adapter.
+    pub fn new(rpc: &'a mut Rpc, adapter: &'a mut A) -> Self {
+        Session { rpc, adapter }
+    }
+
+    /// Drive one RPC round trip.
+    ///
+    /// Sends `msg`, polls the adapter until the reply for `pending_id`
+    /// arrives, then applies `parser` to decode the reply.
+    ///
+    /// Internal method shared by all Session::* wrappers.
+    fn drive<T>(
+        &mut self,
+        pending_id: PendingId,
+        msg: DistMessage,
+        parser: ReplyParser<T>,
+        timeout: Duration,
+    ) -> Result<T, SessionError<A::Error>> {
+        self.adapter.send(msg).map_err(SessionError::Adapter)?;
+
+        let deadline = Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(SessionError::Timeout);
+            }
+
+            let events = self
+                .adapter
+                .poll(remaining.min(Duration::from_millis(200)))
+                .map_err(SessionError::Adapter)?;
+
+            for event in &events {
+                self.rpc.on_event(event);
+            }
+
+            match self.rpc.poll(pending_id) {
+                Status::Ready(reply) => {
+                    // Check for {badrpc, Reason} before handing to the parser.
+                    if let Some(reason) = parsers::is_badrpc(&reply) {
+                        return Err(SessionError::BadRpc(reason));
+                    }
+                    return parser
+                        .parse(reply)
+                        .map_err(|reason| SessionError::BadReply { reason });
+                }
+                Status::Pending => {
+                    if Instant::now() >= deadline {
+                        return Err(SessionError::Timeout);
+                    }
+                }
+                Status::Unknown => {
+                    return Err(SessionError::NodeDown);
+                }
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------
+    // process verbs
+    // -------------------------------------------------------------------
+
+    /// Call `erlang:processes/0` and return the list of all pids.
+    pub fn process_list(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<Vec<rizer_symbols::Pid>, SessionError<A::Error>> {
+        let (id, msg, parser) = process::list(self.rpc).map_err(SessionError::Cluster)?;
+        self.drive(id, msg, parser, timeout)
+    }
+
+    /// Call `erlang:process_info/2` for `pid` with `keys`.
+    pub fn process_info(
+        &mut self,
+        pid: rizer_symbols::Pid,
+        keys: process::ProcessInfoKeys,
+        timeout: Duration,
+    ) -> Result<process::ProcessInfo, SessionError<A::Error>> {
+        let (id, msg, parser) =
+            process::info(self.rpc, pid, keys).map_err(SessionError::Cluster)?;
+        self.drive(id, msg, parser, timeout)
+    }
+
+    /// Call `erlang:registered/0` and return the registered names.
+    pub fn registered(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<Vec<process::RegisteredEntry>, SessionError<A::Error>> {
+        let (id, msg, parser) = process::registered(self.rpc).map_err(SessionError::Cluster)?;
+        self.drive(id, msg, parser, timeout)
+    }
+
+    /// Call `erlang:whereis/1` for `name`.
+    pub fn whereis(
+        &mut self,
+        name: rizer_symbols::Atom,
+        timeout: Duration,
+    ) -> Result<Option<rizer_symbols::Pid>, SessionError<A::Error>> {
+        let (id, msg, parser) = process::whereis(self.rpc, name).map_err(SessionError::Cluster)?;
+        self.drive(id, msg, parser, timeout)
+    }
+
+    /// Call `erlang:is_process_alive/1` for `pid`.
+    pub fn is_alive(
+        &mut self,
+        pid: rizer_symbols::Pid,
+        timeout: Duration,
+    ) -> Result<bool, SessionError<A::Error>> {
+        let (id, msg, parser) = process::is_alive(self.rpc, pid).map_err(SessionError::Cluster)?;
+        self.drive(id, msg, parser, timeout)
+    }
+
+    // -------------------------------------------------------------------
+    // app verbs
+    // -------------------------------------------------------------------
+
+    /// Call `application:which_applications/0`.
+    pub fn which_applications(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<Vec<app::ApplicationEntry>, SessionError<A::Error>> {
+        let (id, msg, parser) = app::which_applications(self.rpc).map_err(SessionError::Cluster)?;
+        self.drive(id, msg, parser, timeout)
+    }
+
+    /// Call `application:loaded_applications/0`.
+    pub fn loaded_applications(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<Vec<app::ApplicationEntry>, SessionError<A::Error>> {
+        let (id, msg, parser) =
+            app::loaded_applications(self.rpc).map_err(SessionError::Cluster)?;
+        self.drive(id, msg, parser, timeout)
+    }
+
+    /// Call `supervisor:which_children/1` for `root` (one level only).
+    pub fn supervision_tree(
+        &mut self,
+        root: app::SupervisorRef,
+        timeout: Duration,
+    ) -> Result<app::SupervisionTree, SessionError<A::Error>> {
+        let (id, msg, parser) =
+            app::supervision_tree(self.rpc, root).map_err(SessionError::Cluster)?;
+        self.drive(id, msg, parser, timeout)
+    }
+
+    /// Call `application_controller:get_master/1` for `app`.
+    pub fn application_master(
+        &mut self,
+        app_name: rizer_symbols::Atom,
+        timeout: Duration,
+    ) -> Result<Option<rizer_symbols::Pid>, SessionError<A::Error>> {
+        let (id, msg, parser) =
+            app::application_master(self.rpc, app_name).map_err(SessionError::Cluster)?;
+        self.drive(id, msg, parser, timeout)
+    }
+
+    // -------------------------------------------------------------------
+    // ets verbs
+    // -------------------------------------------------------------------
+
+    /// Call `ets:all/0`.
+    pub fn ets_all(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<Vec<ets::EtsTableId>, SessionError<A::Error>> {
+        let (id, msg, parser) = ets::all(self.rpc).map_err(SessionError::Cluster)?;
+        self.drive(id, msg, parser, timeout)
+    }
+
+    /// Call `ets:info/1` for `table`, filtered to `keys`.
+    pub fn ets_info(
+        &mut self,
+        table: ets::EtsTableRef,
+        keys: ets::EtsInfoKeys,
+        timeout: Duration,
+    ) -> Result<ets::EtsInfo, SessionError<A::Error>> {
+        let (id, msg, parser) = ets::info(self.rpc, table, keys).map_err(SessionError::Cluster)?;
+        self.drive(id, msg, parser, timeout)
+    }
+
+    // -------------------------------------------------------------------
+    // system verbs
+    // -------------------------------------------------------------------
+
+    /// Call `erlang:system_info/1` for a single key.
+    pub fn system_info_one(
+        &mut self,
+        key: system::SystemInfoKey,
+        timeout: Duration,
+    ) -> Result<system::SystemInfoValue, SessionError<A::Error>> {
+        let (id, msg, parser) =
+            system::system_info(self.rpc, key).map_err(SessionError::Cluster)?;
+        self.drive(id, msg, parser, timeout)
+    }
+
+    /// Call `erlang:system_info/1` for each key in `keys`, assembling a
+    /// `SystemInfo`.
+    ///
+    /// Issues N sequential round trips (one per key). The per-call perf
+    /// budget is "don't be embarrassing" -- see scope doc.
+    pub fn system_info(
+        &mut self,
+        keys: &[system::SystemInfoKey],
+        timeout: Duration,
+    ) -> Result<system::SystemInfo, SessionError<A::Error>> {
+        let mut info = system::SystemInfo::default();
+        for &key in keys {
+            let value = self.system_info_one(key, timeout)?;
+            info.apply(key, value);
+        }
+        Ok(info)
+    }
+
+    /// Call `erlang:memory/0`.
+    pub fn memory(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<system::MemorySnapshot, SessionError<A::Error>> {
+        let (id, msg, parser) = system::memory(self.rpc).map_err(SessionError::Cluster)?;
+        self.drive(id, msg, parser, timeout)
+    }
+
+    /// Call `erlang:statistics/1` for `key`.
+    pub fn statistics(
+        &mut self,
+        key: system::StatisticsKey,
+        timeout: Duration,
+    ) -> Result<system::StatisticsValue, SessionError<A::Error>> {
+        let (id, msg, parser) = system::statistics(self.rpc, key).map_err(SessionError::Cluster)?;
+        self.drive(id, msg, parser, timeout)
+    }
+
+    /// Call `erlang:system_info(schedulers_online)`.
+    pub fn schedulers_online(&mut self, timeout: Duration) -> Result<u32, SessionError<A::Error>> {
+        let (id, msg, parser) =
+            system::schedulers_online(self.rpc).map_err(SessionError::Cluster)?;
+        self.drive(id, msg, parser, timeout)
+    }
+
+    /// Call `erlang:nodes/0`.
+    pub fn nodes(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<Vec<rizer_symbols::NodeName>, SessionError<A::Error>> {
+        let (id, msg, parser) = system::nodes(self.rpc).map_err(SessionError::Cluster)?;
+        self.drive(id, msg, parser, timeout)
+    }
+}

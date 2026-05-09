@@ -1,6 +1,6 @@
 # rizer-cluster
 
-Status: in-progress (scope doc only)
+Status: ready (v0.1)
 Release: v0.1
 Layer: 6 (see xtask layer map; depends on `rizer-symbols`,
 `rizer-etf`, `rizer-rpc`)
@@ -189,7 +189,7 @@ returns later if the explorer needs it.
 ### `system` submodule
 
 ```text
-pub fn system_info(rpc: &mut Rpc, keys: SystemInfoKeys) -> Result<(PendingId, DistMessage, ReplyParser<SystemInfo>), ClusterError>;
+pub fn system_info(rpc: &mut Rpc, key: SystemInfoKey) -> Result<(PendingId, DistMessage, ReplyParser<SystemInfoValue>), ClusterError>;
 
 pub fn memory(rpc: &mut Rpc) -> Result<(PendingId, DistMessage, ReplyParser<MemorySnapshot>), ClusterError>;
 
@@ -200,11 +200,19 @@ pub fn schedulers_online(rpc: &mut Rpc) -> Result<(PendingId, DistMessage, Reply
 pub fn nodes(rpc: &mut Rpc) -> Result<(PendingId, DistMessage, ReplyParser<Vec<NodeName>>), ClusterError>;
 ```
 
-`SystemInfoKeys` is a typed enum of the v0.1-supported
+`SystemInfoKey` is a typed enum of the v0.1-supported
 `erlang:system_info/1` keys: `system_version`, `otp_release`,
 `process_count`, `process_limit`, `port_count`, `port_limit`,
 `schedulers`, `schedulers_online`, `logical_processors`,
 `atom_count`, `atom_limit`.
+
+**Design note**: `system_info` takes a single key per call. Batching
+would require passing an external fun reference across the wire
+(`Term::Export`), which was not verified to be correctly wired for all
+OTP versions. The `Session::system_info` method issues N sequential
+round trips and assembles `SystemInfo`. This is the simpler, correct
+choice for v0.1; fun-passing batching can be revisited if the N-call
+latency becomes a problem in practice.
 
 `MemorySnapshot` mirrors `erlang:memory/0`'s keylist:
 `total`, `processes`, `processes_used`, `system`, `atom`,

@@ -21,29 +21,10 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Phase 5, item 2: `rizer-cluster` skeleton + body.**
-
-Scope doc landed at `docs/crates/rizer-cluster.md`. Layer 6;
-sans-io triple-return shape `(PendingId, DistMessage,
-ReplyParser)` per submodule verb; `Session` ergonomics layer
-abstracts over a small `Adapter` trait with a `blocking`
-feature impl over `rizer-erldist-blocking::DistConnection`.
-
-Definition of done:
-- `crates/rizer-cluster/` Cargo crate at layer 6; workspace
-  + xtask layer_map updated.
-- `process`, `app`, `ets`, `system` submodules implemented
-  per scope doc; trace deferred.
-- `Session` + `Adapter` trait + `blocking` feature wiring.
-- Unit tests over constructed reply terms + `tests/realotp.rs`
-  (`#[ignore]`-gated) walks every verb against a real OTP node.
-- All five gates green.
-- Scope-doc Status moves to `ready (v0.1)` and per-crate row
-  in `02-roadmap.md` flips to `ready (v0.1)`.
+**Phase 5, item 3: `rizer-explorer` scope doc.**
 
 ## Up next
 
-- Phase 5, item 3: `rizer-explorer` scope doc.
 - Phase 5, item 4: `rizer-explorer` skeleton + body.
 
 ## Eventually
@@ -121,7 +102,12 @@ Crate-specific open questions live in the relevant scope doc:
 
 ## Recent discoveries
 
-(distilled into Now: the realotp cross-adapter test
-discovered OTP 28.3 sends `rpc:call` replies via
-`ALIAS_SEND`/op 33, not via plain `Send`. Our v0.1 OOD
-classification was wrong; surfaced as the current Now item.)
+(empty -- rizer-cluster v0.1 landed. Scope-doc adjustments
+documented in Notes on design choices: `system_info` takes a
+single key per call (not a list + fun-passing) to avoid
+unverified `Term::Export` wiring; `Session::system_info`
+assembles N round trips. OTP 28+ returns `max_heap_size` as a
+map in `garbage_collection` process_info; field type widened to
+`Vec<(Atom, Term)>` to match reality -- the OTP spec says
+`[{atom(), non_neg_integer()}]` but practice differs in OTP 28.
+These are recorded in the scope doc.)

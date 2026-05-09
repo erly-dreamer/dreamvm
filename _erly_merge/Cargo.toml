@@ -15,6 +15,7 @@ members = [
     "crates/rizer-rpc",
     "crates/rizer-epmd-blocking",
     "crates/rizer-erldist-blocking",
+    "crates/rizer-cluster",
     # All crates -- foundation, application, and build-time tooling --
     # live in `crates/` and are added here as they come online. Each
     # runtime crate must also appear in the xtask layer map; build-time

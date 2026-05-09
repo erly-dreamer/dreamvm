@@ -200,6 +200,8 @@ fn layer_map() -> HashMap<&'static str, u32> {
         // machines they drive.
         ("rizer-epmd-blocking", 5),
         ("rizer-erldist-blocking", 5),
+        // Layer 6: cluster introspection toolkit.
+        ("rizer-cluster", 6),
     ];
     entries.iter().copied().collect()
 }

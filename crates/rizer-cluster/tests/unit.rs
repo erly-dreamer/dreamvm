@@ -1,0 +1,921 @@
+//! Unit tests for `rizer-cluster` parsers.
+//!
+//! Every test hand-constructs the OTP reply term and feeds it through the
+//! relevant `ReplyParser`, then asserts the typed result. Tests are grouped
+//! by submodule.
+//!
+//! For `ReplyParseError` variants: each variant is exercised via a
+//! deliberately malformed reply term.
+//!
+//! For `ClusterError` variants: each variant is exercised by triggering
+//! the encode-side path.
+//!
+//! No I/O. No `#[ignore]`. These run in every `cargo test` invocation.
+
+use rizer_cluster::{
+    ClusterError, ReplyParseError, TermDescription,
+    app::{ChildKind, SupervisorRef},
+    ets::{EtsInfoKey, EtsInfoKeys, EtsTableId, EtsTableRef},
+    process::{MonitorInfo, ProcessInfoKey, ProcessInfoKeys, ProcessPriority, ProcessStatus},
+    system::{StatisticsKey, StatisticsValue, SystemInfoKey, SystemInfoValue},
+};
+use rizer_etf::Term;
+use rizer_rpc::{LocalCaller, Rpc};
+use rizer_symbols::{Atom, NodeName, Pid, Ref};
+
+// ---------------------------------------------------------------------------
+// Test helpers
+// ---------------------------------------------------------------------------
+
+fn test_node() -> NodeName {
+    NodeName::parse("rizer@host").expect("valid node name")
+}
+
+fn test_rpc() -> Rpc {
+    let caller = LocalCaller {
+        node: test_node(),
+        creation: 7,
+    };
+    Rpc::new(caller).expect("creation is non-zero")
+}
+
+fn atom(s: &str) -> Atom {
+    Atom::from_utf8(s.as_bytes()).expect("test atom fits the OTP cap")
+}
+
+fn test_pid() -> Pid {
+    let node = atom("rizer@host");
+    Pid::new(node, 1, 0, 1).expect("creation non-zero")
+}
+
+fn test_ref() -> Ref {
+    let node = atom("rizer@host");
+    Ref::new(node, 1, &[42, 1]).expect("valid ref")
+}
+
+fn int(n: i64) -> Term {
+    if (0..=255).contains(&n) {
+        Term::SmallInteger(n as u8)
+    } else if (i32::MIN as i64..=i32::MAX as i64).contains(&n) {
+        Term::Integer(n as i32)
+    } else {
+        // BigInt for large values (not needed in tests).
+        Term::Integer(n as i32)
+    }
+}
+
+fn make_list(items: Vec<Term>) -> Term {
+    if items.is_empty() {
+        Term::Nil
+    } else {
+        Term::List {
+            elements: items,
+            tail: Box::new(Term::Nil),
+        }
+    }
+}
+
+fn tuple2(a: Term, b: Term) -> Term {
+    Term::Tuple(vec![a, b])
+}
+
+fn tuple3(a: Term, b: Term, c: Term) -> Term {
+    Term::Tuple(vec![a, b, c])
+}
+
+fn tuple4(a: Term, b: Term, c: Term, d: Term) -> Term {
+    Term::Tuple(vec![a, b, c, d])
+}
+
+// ---------------------------------------------------------------------------
+// ClusterError
+// ---------------------------------------------------------------------------
+
+#[test]
+fn cluster_error_invalid_argument_displays() {
+    let err = ClusterError::InvalidArgument {
+        reason: "test reason",
+    };
+    let s = format!("{err}");
+    assert!(s.contains("test reason"), "display: {s}");
+}
+
+#[test]
+fn cluster_error_encode_displays() {
+    let source = rizer_rpc::RpcEncodeError::InvalidLocalCreation { creation: 0 };
+    let err = ClusterError::Encode { source };
+    let s = format!("{err}");
+    assert!(s.contains("RPC encode"), "display: {s}");
+}
+
+// ---------------------------------------------------------------------------
+// ReplyParseError
+// ---------------------------------------------------------------------------
+
+#[test]
+fn reply_parse_error_unexpected_shape_displays() {
+    let err = ReplyParseError::UnexpectedShape {
+        context: "test context",
+        got: TermDescription::Atom("foo".to_owned()),
+    };
+    let s = format!("{err}");
+    assert!(s.contains("test context"), "display: {s}");
+    assert!(s.contains("foo"), "display: {s}");
+}
+
+#[test]
+fn reply_parse_error_encoding_mismatch_displays() {
+    let err = ReplyParseError::EncodingMismatch {
+        context: "test field",
+    };
+    let s = format!("{err}");
+    assert!(s.contains("test field"), "display: {s}");
+}
+
+#[test]
+fn reply_parse_error_bad_atom_construction_displays() {
+    // An overlong atom string (> 255 bytes) triggers AtomError.
+    let long_name: String = "a".repeat(256);
+    let err_result = Atom::from_utf8(long_name.as_bytes());
+    assert!(err_result.is_err(), "255+ byte atom should be rejected");
+    let atom_err = err_result.unwrap_err();
+    let err = ReplyParseError::BadAtomConstruction { source: atom_err };
+    let s = format!("{err}");
+    assert!(s.contains("bad atom"), "display: {s}");
+}
+
+// ---------------------------------------------------------------------------
+// process::list
+// ---------------------------------------------------------------------------
+
+#[test]
+fn process_list_parses_pid_list() {
+    let mut rpc = test_rpc();
+    let (id, msg, parser) = rizer_cluster::process::list(&mut rpc).expect("list");
+    let _ = (id, msg); // We only care about parsing here.
+    let pid1 = test_pid();
+    let pid2 = test_pid();
+    let reply = make_list(vec![Term::Pid(pid1.clone()), Term::Pid(pid2.clone())]);
+    let result = parser.parse(reply).expect("parse pid list");
+    assert_eq!(result.len(), 2);
+    assert_eq!(result[0], pid1);
+    assert_eq!(result[1], pid2);
+}
+
+#[test]
+fn process_list_parses_empty_list() {
+    let mut rpc = test_rpc();
+    let (_, _, parser) = rizer_cluster::process::list(&mut rpc).expect("list");
+    let result = parser.parse(Term::Nil).expect("parse empty list");
+    assert!(result.is_empty());
+}
+
+#[test]
+fn process_list_rejects_non_list() {
+    let mut rpc = test_rpc();
+    let (_, _, parser) = rizer_cluster::process::list(&mut rpc).expect("list");
+    let err = parser
+        .parse(Term::Atom(atom("not_a_list")))
+        .expect_err("should fail");
+    assert!(
+        matches!(err, ReplyParseError::UnexpectedShape { .. }),
+        "expected UnexpectedShape, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// process::info
+// ---------------------------------------------------------------------------
+
+#[test]
+fn process_info_parses_undefined_for_dead_process() {
+    let mut rpc = test_rpc();
+    let pid = test_pid();
+    let (_, _, parser) =
+        rizer_cluster::process::info(&mut rpc, pid, ProcessInfoKeys::all()).expect("info");
+    let result = parser
+        .parse(Term::Atom(atom("undefined")))
+        .expect("parse undefined");
+    assert!(result.undefined);
+}
+
+#[test]
+fn process_info_parses_status_waiting() {
+    let mut rpc = test_rpc();
+    let pid = test_pid();
+    let keys = ProcessInfoKeys(vec![ProcessInfoKey::Status]);
+    let (_, _, parser) = rizer_cluster::process::info(&mut rpc, pid, keys).expect("info");
+    let reply = make_list(vec![tuple2(
+        Term::Atom(atom("status")),
+        Term::Atom(atom("waiting")),
+    )]);
+    let result = parser.parse(reply).expect("parse status");
+    assert_eq!(result.status, Some(ProcessStatus::Waiting));
+}
+
+#[test]
+fn process_info_parses_priority_normal() {
+    let mut rpc = test_rpc();
+    let pid = test_pid();
+    let keys = ProcessInfoKeys(vec![ProcessInfoKey::Priority]);
+    let (_, _, parser) = rizer_cluster::process::info(&mut rpc, pid, keys).expect("info");
+    let reply = make_list(vec![tuple2(
+        Term::Atom(atom("priority")),
+        Term::Atom(atom("normal")),
+    )]);
+    let result = parser.parse(reply).expect("parse priority");
+    assert_eq!(result.priority, Some(ProcessPriority::Normal));
+}
+
+#[test]
+fn process_info_parses_trap_exit_false() {
+    let mut rpc = test_rpc();
+    let pid = test_pid();
+    let keys = ProcessInfoKeys(vec![ProcessInfoKey::TrapExit]);
+    let (_, _, parser) = rizer_cluster::process::info(&mut rpc, pid, keys).expect("info");
+    let reply = make_list(vec![tuple2(
+        Term::Atom(atom("trap_exit")),
+        Term::Atom(atom("false")),
+    )]);
+    let result = parser.parse(reply).expect("parse trap_exit");
+    assert_eq!(result.trap_exit, Some(false));
+}
+
+#[test]
+fn process_info_parses_message_queue_len() {
+    let mut rpc = test_rpc();
+    let pid = test_pid();
+    let keys = ProcessInfoKeys(vec![ProcessInfoKey::MessageQueueLen]);
+    let (_, _, parser) = rizer_cluster::process::info(&mut rpc, pid, keys).expect("info");
+    let reply = make_list(vec![tuple2(Term::Atom(atom("message_queue_len")), int(42))]);
+    let result = parser.parse(reply).expect("parse message_queue_len");
+    assert_eq!(result.message_queue_len, Some(42));
+}
+
+#[test]
+fn process_info_parses_reductions() {
+    let mut rpc = test_rpc();
+    let pid = test_pid();
+    let keys = ProcessInfoKeys(vec![ProcessInfoKey::Reductions]);
+    let (_, _, parser) = rizer_cluster::process::info(&mut rpc, pid, keys).expect("info");
+    let reply = make_list(vec![tuple2(Term::Atom(atom("reductions")), int(1000))]);
+    let result = parser.parse(reply).expect("parse reductions");
+    assert_eq!(result.reductions, Some(1000));
+}
+
+#[test]
+fn process_info_parses_registered_name_empty_list() {
+    // OTP returns `[]` when the process has no registered name.
+    let mut rpc = test_rpc();
+    let pid = test_pid();
+    let keys = ProcessInfoKeys(vec![ProcessInfoKey::RegisteredName]);
+    let (_, _, parser) = rizer_cluster::process::info(&mut rpc, pid, keys).expect("info");
+    let reply = make_list(vec![tuple2(Term::Atom(atom("registered_name")), Term::Nil)]);
+    let result = parser.parse(reply).expect("parse registered_name nil");
+    assert_eq!(result.registered_name, None);
+}
+
+#[test]
+fn process_info_parses_registered_name_atom() {
+    let mut rpc = test_rpc();
+    let pid = test_pid();
+    let keys = ProcessInfoKeys(vec![ProcessInfoKey::RegisteredName]);
+    let (_, _, parser) = rizer_cluster::process::info(&mut rpc, pid, keys).expect("info");
+    let reply = make_list(vec![tuple2(
+        Term::Atom(atom("registered_name")),
+        Term::Atom(atom("my_server")),
+    )]);
+    let result = parser.parse(reply).expect("parse registered_name atom");
+    assert_eq!(result.registered_name, Some(atom("my_server")));
+}
+
+#[test]
+fn process_info_parses_group_leader() {
+    let mut rpc = test_rpc();
+    let pid = test_pid();
+    let keys = ProcessInfoKeys(vec![ProcessInfoKey::GroupLeader]);
+    let (_, _, parser) = rizer_cluster::process::info(&mut rpc, pid.clone(), keys).expect("info");
+    let reply = make_list(vec![tuple2(
+        Term::Atom(atom("group_leader")),
+        Term::Pid(pid.clone()),
+    )]);
+    let result = parser.parse(reply).expect("parse group_leader");
+    assert_eq!(result.group_leader, Some(pid));
+}
+
+#[test]
+fn process_info_undefined_key_becomes_none() {
+    // When OTP returns the atom `undefined` for a specific key in the proplist.
+    let mut rpc = test_rpc();
+    let pid = test_pid();
+    let keys = ProcessInfoKeys(vec![ProcessInfoKey::Status, ProcessInfoKey::Reductions]);
+    let (_, _, parser) = rizer_cluster::process::info(&mut rpc, pid, keys).expect("info");
+    // status returns `undefined` for some reason, reductions returns 0.
+    let reply = make_list(vec![
+        Term::Atom(atom("undefined")),
+        tuple2(Term::Atom(atom("reductions")), int(0)),
+    ]);
+    let result = parser.parse(reply).expect("parse with undefined key");
+    assert_eq!(
+        result.status, None,
+        "status should be None when key is undefined"
+    );
+    assert_eq!(result.reductions, Some(0));
+}
+
+#[test]
+fn process_info_parses_links() {
+    let mut rpc = test_rpc();
+    let pid = test_pid();
+    let keys = ProcessInfoKeys(vec![ProcessInfoKey::Links]);
+    let (_, _, parser) = rizer_cluster::process::info(&mut rpc, pid.clone(), keys).expect("info");
+    let reply = make_list(vec![tuple2(
+        Term::Atom(atom("links")),
+        make_list(vec![Term::Pid(pid.clone())]),
+    )]);
+    let result = parser.parse(reply).expect("parse links");
+    assert_eq!(result.links, Some(vec![pid]));
+}
+
+#[test]
+fn process_info_parses_monitors_pid() {
+    let mut rpc = test_rpc();
+    let pid = test_pid();
+    let keys = ProcessInfoKeys(vec![ProcessInfoKey::Monitors]);
+    let (_, _, parser) = rizer_cluster::process::info(&mut rpc, pid.clone(), keys).expect("info");
+    let reply = make_list(vec![tuple2(
+        Term::Atom(atom("monitors")),
+        make_list(vec![tuple2(
+            Term::Atom(atom("process")),
+            Term::Pid(pid.clone()),
+        )]),
+    )]);
+    let result = parser.parse(reply).expect("parse monitors");
+    assert_eq!(result.monitors, Some(vec![MonitorInfo::Pid(pid)]));
+}
+
+#[test]
+fn process_info_parses_current_function() {
+    let mut rpc = test_rpc();
+    let pid = test_pid();
+    let keys = ProcessInfoKeys(vec![ProcessInfoKey::CurrentFunction]);
+    let (_, _, parser) = rizer_cluster::process::info(&mut rpc, pid, keys).expect("info");
+    let mfa = tuple3(
+        Term::Atom(atom("erlang")),
+        Term::Atom(atom("hibernate")),
+        int(3),
+    );
+    let reply = make_list(vec![tuple2(Term::Atom(atom("current_function")), mfa)]);
+    let result = parser.parse(reply).expect("parse current_function");
+    let mfa = result
+        .current_function
+        .expect("should have current_function");
+    assert_eq!(mfa.module.as_str(), "erlang");
+    assert_eq!(mfa.function.as_str(), "hibernate");
+    assert_eq!(mfa.arity, 3);
+}
+
+#[test]
+fn process_info_bad_status_atom_returns_unexpected_shape() {
+    let mut rpc = test_rpc();
+    let pid = test_pid();
+    let keys = ProcessInfoKeys(vec![ProcessInfoKey::Status]);
+    let (_, _, parser) = rizer_cluster::process::info(&mut rpc, pid, keys).expect("info");
+    let reply = make_list(vec![tuple2(
+        Term::Atom(atom("status")),
+        Term::Atom(atom("not_a_real_status")),
+    )]);
+    let err = parser.parse(reply).expect_err("bad status should fail");
+    assert!(
+        matches!(
+            err,
+            ReplyParseError::UnexpectedShape {
+                context: "status",
+                ..
+            }
+        ),
+        "expected UnexpectedShape{{status}}, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// process::whereis
+// ---------------------------------------------------------------------------
+
+#[test]
+fn whereis_parses_pid() {
+    let mut rpc = test_rpc();
+    let (_, _, parser) = rizer_cluster::process::whereis(&mut rpc, atom("init")).expect("whereis");
+    let pid = test_pid();
+    let result = parser.parse(Term::Pid(pid.clone())).expect("parse pid");
+    assert_eq!(result, Some(pid));
+}
+
+#[test]
+fn whereis_parses_undefined() {
+    let mut rpc = test_rpc();
+    let (_, _, parser) =
+        rizer_cluster::process::whereis(&mut rpc, atom("no_such_process")).expect("whereis");
+    let result = parser
+        .parse(Term::Atom(atom("undefined")))
+        .expect("parse undefined");
+    assert_eq!(result, None);
+}
+
+#[test]
+fn whereis_rejects_bad_reply() {
+    let mut rpc = test_rpc();
+    let (_, _, parser) = rizer_cluster::process::whereis(&mut rpc, atom("init")).expect("whereis");
+    let err = parser.parse(int(42)).expect_err("bad reply should fail");
+    assert!(matches!(err, ReplyParseError::UnexpectedShape { .. }));
+}
+
+// ---------------------------------------------------------------------------
+// process::is_alive
+// ---------------------------------------------------------------------------
+
+#[test]
+fn is_alive_parses_true() {
+    let mut rpc = test_rpc();
+    let pid = test_pid();
+    let (_, _, parser) = rizer_cluster::process::is_alive(&mut rpc, pid).expect("is_alive");
+    let result = parser.parse(Term::Atom(atom("true"))).expect("parse true");
+    assert!(result);
+}
+
+#[test]
+fn is_alive_parses_false() {
+    let mut rpc = test_rpc();
+    let pid = test_pid();
+    let (_, _, parser) = rizer_cluster::process::is_alive(&mut rpc, pid).expect("is_alive");
+    let result = parser
+        .parse(Term::Atom(atom("false")))
+        .expect("parse false");
+    assert!(!result);
+}
+
+#[test]
+fn is_alive_rejects_non_boolean() {
+    let mut rpc = test_rpc();
+    let pid = test_pid();
+    let (_, _, parser) = rizer_cluster::process::is_alive(&mut rpc, pid).expect("is_alive");
+    let err = parser.parse(int(1)).expect_err("bad reply");
+    assert!(matches!(err, ReplyParseError::UnexpectedShape { .. }));
+}
+
+// ---------------------------------------------------------------------------
+// process::registered
+// ---------------------------------------------------------------------------
+
+#[test]
+fn registered_parses_atom_list() {
+    let mut rpc = test_rpc();
+    let (_, _, parser) = rizer_cluster::process::registered(&mut rpc).expect("registered");
+    let reply = make_list(vec![
+        Term::Atom(atom("init")),
+        Term::Atom(atom("kernel_sup")),
+    ]);
+    let result = parser.parse(reply).expect("parse registered");
+    assert_eq!(result.len(), 2);
+    assert_eq!(result[0].name.as_str(), "init");
+    assert_eq!(result[1].name.as_str(), "kernel_sup");
+}
+
+// ---------------------------------------------------------------------------
+// app::which_applications
+// ---------------------------------------------------------------------------
+
+#[test]
+fn which_applications_parses_3_tuple_list() {
+    let mut rpc = test_rpc();
+    let (_, _, parser) = rizer_cluster::app::which_applications(&mut rpc).expect("which_apps");
+    let entry = tuple3(
+        Term::Atom(atom("kernel")),
+        Term::Binary(b"ERTS  CXC 138 10".to_vec()),
+        Term::Binary(b"9.0".to_vec()),
+    );
+    let reply = make_list(vec![entry]);
+    let result = parser.parse(reply).expect("parse which_applications");
+    assert_eq!(result.len(), 1);
+    assert_eq!(result[0].name.as_str(), "kernel");
+    assert_eq!(result[0].description, "ERTS  CXC 138 10");
+    assert_eq!(result[0].version, "9.0");
+}
+
+#[test]
+fn which_applications_charlist_description() {
+    // Description as charlist (list of small integers).
+    let mut rpc = test_rpc();
+    let (_, _, parser) = rizer_cluster::app::which_applications(&mut rpc).expect("which_apps");
+    let desc_chars: Vec<Term> = "hi".bytes().map(Term::SmallInteger).collect();
+    let entry = tuple3(
+        Term::Atom(atom("stdlib")),
+        make_list(desc_chars),
+        Term::Binary(b"5.0".to_vec()),
+    );
+    let reply = make_list(vec![entry]);
+    let result = parser.parse(reply).expect("parse charlist description");
+    assert_eq!(result[0].description, "hi");
+}
+
+#[test]
+fn which_applications_rejects_wrong_tuple_arity() {
+    let mut rpc = test_rpc();
+    let (_, _, parser) = rizer_cluster::app::which_applications(&mut rpc).expect("which_apps");
+    let bad_entry = tuple2(Term::Atom(atom("kernel")), Term::Atom(atom("bad")));
+    let reply = make_list(vec![bad_entry]);
+    let err = parser.parse(reply).expect_err("wrong arity should fail");
+    assert!(matches!(err, ReplyParseError::UnexpectedShape { .. }));
+}
+
+// ---------------------------------------------------------------------------
+// app::supervision_tree
+// ---------------------------------------------------------------------------
+
+#[test]
+fn supervision_tree_parses_children() {
+    let mut rpc = test_rpc();
+    let root = SupervisorRef::Name(atom("kernel_sup"));
+    let (_, _, parser) = rizer_cluster::app::supervision_tree(&mut rpc, root).expect("sup_tree");
+    let pid = test_pid();
+    let child = tuple4(
+        int(1),                                           // id
+        Term::Pid(pid.clone()),                           // child pid
+        Term::Atom(atom("worker")),                       // type
+        make_list(vec![Term::Atom(atom("some_module"))]), // modules
+    );
+    let reply = make_list(vec![child]);
+    let result = parser.parse(reply).expect("parse supervision_tree");
+    assert_eq!(result.children.len(), 1);
+    assert_eq!(result.children[0].pid, Some(pid));
+    assert_eq!(result.children[0].kind, ChildKind::Worker);
+    assert_eq!(result.children[0].modules.len(), 1);
+}
+
+#[test]
+fn supervision_tree_child_restarting() {
+    let mut rpc = test_rpc();
+    let root = SupervisorRef::Pid(test_pid());
+    let (_, _, parser) = rizer_cluster::app::supervision_tree(&mut rpc, root).expect("sup_tree");
+    let child = tuple4(
+        Term::Atom(atom("worker_id")),
+        Term::Atom(atom("restarting")),
+        Term::Atom(atom("worker")),
+        Term::Atom(atom("dynamic")),
+    );
+    let reply = make_list(vec![child]);
+    let result = parser.parse(reply).expect("parse restarting child");
+    assert_eq!(result.children[0].pid, None);
+    assert!(
+        result.children[0].modules.is_empty(),
+        "dynamic -> empty modules"
+    );
+}
+
+#[test]
+fn supervision_tree_child_bad_type_returns_error() {
+    let mut rpc = test_rpc();
+    let root = SupervisorRef::Name(atom("sup"));
+    let (_, _, parser) = rizer_cluster::app::supervision_tree(&mut rpc, root).expect("sup_tree");
+    let child = tuple4(
+        int(1),
+        Term::Atom(atom("undefined")),
+        Term::Atom(atom("not_a_type")),
+        Term::Nil,
+    );
+    let reply = make_list(vec![child]);
+    let err = parser.parse(reply).expect_err("bad child type should fail");
+    assert!(matches!(
+        err,
+        ReplyParseError::UnexpectedShape {
+            context: "which_children type",
+            ..
+        }
+    ));
+}
+
+// ---------------------------------------------------------------------------
+// app::application_master
+// ---------------------------------------------------------------------------
+
+#[test]
+fn application_master_parses_pid() {
+    let mut rpc = test_rpc();
+    let (_, _, parser) =
+        rizer_cluster::app::application_master(&mut rpc, atom("kernel")).expect("get_master");
+    let pid = test_pid();
+    let result = parser.parse(Term::Pid(pid.clone())).expect("parse pid");
+    assert_eq!(result, Some(pid));
+}
+
+#[test]
+fn application_master_parses_undefined() {
+    let mut rpc = test_rpc();
+    let (_, _, parser) =
+        rizer_cluster::app::application_master(&mut rpc, atom("noapp")).expect("get_master");
+    let result = parser
+        .parse(Term::Atom(atom("undefined")))
+        .expect("parse undefined");
+    assert_eq!(result, None);
+}
+
+// ---------------------------------------------------------------------------
+// ets::all
+// ---------------------------------------------------------------------------
+
+#[test]
+fn ets_all_parses_reference_ids() {
+    let mut rpc = test_rpc();
+    let (_, _, parser) = rizer_cluster::ets::all(&mut rpc).expect("ets:all");
+    let r = test_ref();
+    let reply = make_list(vec![Term::Reference(r.clone())]);
+    let result = parser.parse(reply).expect("parse ets all refs");
+    assert_eq!(result.len(), 1);
+    assert!(matches!(result[0], EtsTableId::Reference(_)));
+}
+
+#[test]
+fn ets_all_parses_named_tables() {
+    let mut rpc = test_rpc();
+    let (_, _, parser) = rizer_cluster::ets::all(&mut rpc).expect("ets:all");
+    let reply = make_list(vec![Term::Atom(atom("my_table"))]);
+    let result = parser.parse(reply).expect("parse ets all names");
+    assert_eq!(result.len(), 1);
+    assert!(matches!(&result[0], EtsTableId::Name(a) if a.as_str() == "my_table"));
+}
+
+#[test]
+fn ets_all_rejects_pid_in_list() {
+    let mut rpc = test_rpc();
+    let (_, _, parser) = rizer_cluster::ets::all(&mut rpc).expect("ets:all");
+    let reply = make_list(vec![Term::Pid(test_pid())]);
+    let err = parser.parse(reply).expect_err("pid in ets:all should fail");
+    assert!(matches!(
+        err,
+        ReplyParseError::UnexpectedShape {
+            context: "ets:all item",
+            ..
+        }
+    ));
+}
+
+// ---------------------------------------------------------------------------
+// ets::info
+// ---------------------------------------------------------------------------
+
+#[test]
+fn ets_info_parses_full_proplist() {
+    let mut rpc = test_rpc();
+    let table = EtsTableRef::Name(atom("ac_tab"));
+    let keys = EtsInfoKeys::all();
+    let (_, _, parser) = rizer_cluster::ets::info(&mut rpc, table, keys).expect("ets:info");
+    let reply = make_list(vec![
+        tuple2(Term::Atom(atom("name")), Term::Atom(atom("ac_tab"))),
+        tuple2(Term::Atom(atom("type")), Term::Atom(atom("set"))),
+        tuple2(Term::Atom(atom("size")), int(100)),
+        tuple2(Term::Atom(atom("memory")), int(2048)),
+        tuple2(Term::Atom(atom("owner")), Term::Pid(test_pid())),
+        tuple2(Term::Atom(atom("protection")), Term::Atom(atom("public"))),
+        tuple2(Term::Atom(atom("keypos")), int(1)),
+        tuple2(Term::Atom(atom("heir")), Term::Atom(atom("none"))),
+        tuple2(
+            Term::Atom(atom("read_concurrency")),
+            Term::Atom(atom("false")),
+        ),
+        tuple2(
+            Term::Atom(atom("write_concurrency")),
+            Term::Atom(atom("auto")),
+        ),
+        tuple2(Term::Atom(atom("compressed")), Term::Atom(atom("false"))),
+    ]);
+    let result = parser.parse(reply).expect("parse ets info");
+    assert_eq!(result.name, Some(atom("ac_tab")));
+    assert_eq!(result.size, Some(100));
+    assert_eq!(result.memory, Some(2048));
+    assert_eq!(result.keypos, Some(1));
+    assert_eq!(result.heir, None); // `none` maps to None
+}
+
+#[test]
+fn ets_info_undefined_returns_default() {
+    let mut rpc = test_rpc();
+    let table = EtsTableRef::Name(atom("no_such_table"));
+    let keys = EtsInfoKeys::all();
+    let (_, _, parser) = rizer_cluster::ets::info(&mut rpc, table, keys).expect("ets:info");
+    let result = parser
+        .parse(Term::Atom(atom("undefined")))
+        .expect("parse undefined");
+    assert_eq!(result.name, None);
+    assert_eq!(result.size, None);
+}
+
+#[test]
+fn ets_info_bad_type_atom_returns_error() {
+    let mut rpc = test_rpc();
+    let table = EtsTableRef::Name(atom("t"));
+    let keys = EtsInfoKeys(vec![EtsInfoKey::Type]);
+    let (_, _, parser) = rizer_cluster::ets::info(&mut rpc, table, keys).expect("ets:info");
+    let reply = make_list(vec![tuple2(
+        Term::Atom(atom("type")),
+        Term::Atom(atom("not_a_type")),
+    )]);
+    let err = parser.parse(reply).expect_err("bad type should fail");
+    assert!(matches!(
+        err,
+        ReplyParseError::UnexpectedShape {
+            context: "ets:info type",
+            ..
+        }
+    ));
+}
+
+// ---------------------------------------------------------------------------
+// system::system_info
+// ---------------------------------------------------------------------------
+
+#[test]
+fn system_info_parses_string_value() {
+    let mut rpc = test_rpc();
+    let (_, _, parser) = rizer_cluster::system::system_info(&mut rpc, SystemInfoKey::OtpRelease)
+        .expect("system_info");
+    let result = parser
+        .parse(Term::Binary(b"28".to_vec()))
+        .expect("parse otp_release");
+    assert_eq!(result, SystemInfoValue::String("28".to_owned()));
+}
+
+#[test]
+fn system_info_parses_integer_value() {
+    let mut rpc = test_rpc();
+    let (_, _, parser) = rizer_cluster::system::system_info(&mut rpc, SystemInfoKey::ProcessCount)
+        .expect("system_info");
+    let result = parser.parse(int(42)).expect("parse process_count");
+    assert_eq!(result, SystemInfoValue::Integer(42));
+}
+
+// ---------------------------------------------------------------------------
+// system::memory
+// ---------------------------------------------------------------------------
+
+#[test]
+fn memory_parses_proplist() {
+    let mut rpc = test_rpc();
+    let (_, _, parser) = rizer_cluster::system::memory(&mut rpc).expect("memory");
+    let reply = make_list(vec![
+        tuple2(Term::Atom(atom("total")), int(100_000)),
+        tuple2(Term::Atom(atom("processes")), int(10_000)),
+        tuple2(Term::Atom(atom("ets")), int(5_000)),
+    ]);
+    let result = parser.parse(reply).expect("parse memory");
+    assert_eq!(result.total, Some(100_000));
+    assert_eq!(result.processes, Some(10_000));
+    assert_eq!(result.ets, Some(5_000));
+    assert_eq!(result.system, None); // not in reply
+}
+
+#[test]
+fn memory_rejects_non_list() {
+    let mut rpc = test_rpc();
+    let (_, _, parser) = rizer_cluster::system::memory(&mut rpc).expect("memory");
+    let err = parser
+        .parse(Term::Atom(atom("oops")))
+        .expect_err("bad reply");
+    assert!(matches!(err, ReplyParseError::UnexpectedShape { .. }));
+}
+
+// ---------------------------------------------------------------------------
+// system::statistics
+// ---------------------------------------------------------------------------
+
+#[test]
+fn statistics_run_queue_parses_integer() {
+    let mut rpc = test_rpc();
+    let (_, _, parser) =
+        rizer_cluster::system::statistics(&mut rpc, StatisticsKey::RunQueue).expect("statistics");
+    let result = parser.parse(int(3)).expect("parse run_queue");
+    assert_eq!(result, StatisticsValue::Integer(3));
+}
+
+#[test]
+fn statistics_reductions_parses_pair() {
+    let mut rpc = test_rpc();
+    let (_, _, parser) =
+        rizer_cluster::system::statistics(&mut rpc, StatisticsKey::Reductions).expect("statistics");
+    let reply = tuple2(int(1000), int(50));
+    let result = parser.parse(reply).expect("parse reductions");
+    assert_eq!(result, StatisticsValue::Pair(1000, 50));
+}
+
+#[test]
+fn statistics_garbage_collection_parses_tuple() {
+    let mut rpc = test_rpc();
+    let (_, _, parser) =
+        rizer_cluster::system::statistics(&mut rpc, StatisticsKey::GarbageCollection)
+            .expect("statistics");
+    let reply = tuple3(int(10), int(500), int(0));
+    let result = parser.parse(reply).expect("parse gc stats");
+    assert_eq!(
+        result,
+        StatisticsValue::GarbageCollection {
+            number_gcs: 10,
+            words_reclaimed: 500,
+        }
+    );
+}
+
+#[test]
+fn statistics_io_parses_nested_tuples() {
+    let mut rpc = test_rpc();
+    let (_, _, parser) =
+        rizer_cluster::system::statistics(&mut rpc, StatisticsKey::Io).expect("statistics");
+    let reply = tuple2(
+        tuple2(Term::Atom(atom("input")), int(1024)),
+        tuple2(Term::Atom(atom("output")), int(2048)),
+    );
+    let result = parser.parse(reply).expect("parse io stats");
+    assert_eq!(
+        result,
+        StatisticsValue::Io {
+            input: 1024,
+            output: 2048,
+        }
+    );
+}
+
+// ---------------------------------------------------------------------------
+// system::schedulers_online
+// ---------------------------------------------------------------------------
+
+#[test]
+fn schedulers_online_parses_u32() {
+    let mut rpc = test_rpc();
+    let (_, _, parser) = rizer_cluster::system::schedulers_online(&mut rpc).expect("schedulers");
+    let result = parser.parse(int(4)).expect("parse schedulers_online");
+    assert_eq!(result, 4u32);
+}
+
+// ---------------------------------------------------------------------------
+// system::nodes
+// ---------------------------------------------------------------------------
+
+#[test]
+fn nodes_parses_empty_list() {
+    let mut rpc = test_rpc();
+    let (_, _, parser) = rizer_cluster::system::nodes(&mut rpc).expect("nodes");
+    let result = parser.parse(Term::Nil).expect("parse empty nodes");
+    assert!(result.is_empty());
+}
+
+#[test]
+fn nodes_parses_node_name_atoms() {
+    let mut rpc = test_rpc();
+    let (_, _, parser) = rizer_cluster::system::nodes(&mut rpc).expect("nodes");
+    let reply = make_list(vec![Term::Atom(atom("peer@127.0.0.1"))]);
+    let result = parser.parse(reply).expect("parse nodes");
+    assert_eq!(result.len(), 1);
+    assert_eq!(result[0].as_str(), "peer@127.0.0.1");
+}
+
+#[test]
+fn nodes_rejects_invalid_node_name() {
+    let mut rpc = test_rpc();
+    let (_, _, parser) = rizer_cluster::system::nodes(&mut rpc).expect("nodes");
+    // Atom "noat" doesn't contain "@" so it's not a valid node name.
+    let reply = make_list(vec![Term::Atom(atom("not_a_nodename"))]);
+    let err = parser.parse(reply).expect_err("bad node name should fail");
+    assert!(matches!(
+        err,
+        ReplyParseError::UnexpectedShape {
+            context: "nodes item",
+            ..
+        }
+    ));
+}
+
+// ---------------------------------------------------------------------------
+// String decoder (charlist edge cases)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn decode_string_handles_binary() {
+    let mut rpc = test_rpc();
+    // which_applications uses decode_string; use it as proxy.
+    let (_, _, parser) = rizer_cluster::app::which_applications(&mut rpc).expect("which_apps");
+    let entry = tuple3(
+        Term::Atom(atom("k")),
+        Term::Binary(b"hello".to_vec()),
+        Term::Binary(b"1.0".to_vec()),
+    );
+    let result = parser.parse(make_list(vec![entry])).expect("binary string");
+    assert_eq!(result[0].description, "hello");
+}
+
+#[test]
+fn decode_string_handles_empty_nil() {
+    let mut rpc = test_rpc();
+    let (_, _, parser) = rizer_cluster::app::which_applications(&mut rpc).expect("which_apps");
+    let entry = tuple3(Term::Atom(atom("k")), Term::Nil, Term::Nil);
+    let result = parser.parse(make_list(vec![entry])).expect("nil strings");
+    assert_eq!(result[0].description, "");
+    assert_eq!(result[0].version, "");
+}
