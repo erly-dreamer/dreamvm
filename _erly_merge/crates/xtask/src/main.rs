@@ -283,6 +283,7 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("rizer-release", 3),
         ("rizer-beam-diff", 3),
         ("rizer-epmd", 3),
+        ("rizer-project", 3),
         ("rizer-spec", 3),
         ("rizer-app-resource", 3),
         ("rizer-core-erlang", 3),

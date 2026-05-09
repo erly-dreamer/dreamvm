@@ -1327,6 +1327,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "rizer-project"
+version = "0.0.0"
+dependencies = [
+ "tempfile",
+ "thiserror",
+ "toml 0.8.23",
+]
+
+[[package]]
 name = "rizer-release"
 version = "0.0.0"
 dependencies = [

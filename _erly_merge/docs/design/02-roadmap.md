@@ -457,12 +457,16 @@ nodes. Nine committed fixtures (3 per language); real-fixture smoke,
 round-trip, determinism, line-map, and language-detection tests.
 See `docs/crates/rizer-source.md`.
 
-### `rizer-project`
+### `rizer-project` (v0.1 ready)
 
-Mix / rebar3 / Gleam project layout discovery. Probe-tool
-approach (per ADR 0018 in diarizer) where the build tool is
-asked rather than path conventions reimplemented. Modeled on
-diarizer's loader.
+Mix / rebar3 / Gleam project layout discovery via filesystem +
+heuristic scan of build config files (`mix.exs`, `rebar.config`,
+`gleam.toml`). No subprocess invocation. Unified `detect` entry
+point (gleam.toml -> mix.exs -> rebar.config precedence) plus
+per-tool detectors. Five committed fixture trees; per-fixture
+and negative tests; per-error-variant and edge-case unit tests.
+Probe-tool adapter deferred to `rizer-project-probe`. See
+`docs/crates/rizer-project.md`.
 
 ### `rizer-app-resource`
 
@@ -603,7 +607,7 @@ application surfaces.
 | `rizer-code-server-model`      | 5    | 7     | ready (v0.1) |
 | `rizer-hcr-safety`             | 7    | 7     | ready (v0.1) |
 | `rizer-source`                 | 2    | 8     | ready (v0.1) |
-| `rizer-project`                | 3    | 8     | anticipated |
+| `rizer-project`                | 3    | 8     | ready (v0.1) |
 | `rizer-app-resource`           | 3    | 7.5   | ready (v0.1)                |
 | `rizer-gleam-cache`            | 2    | 8     | ready (v0.1) |
 | `rizer-core-erlang`            | 3    | 8     | ready (v0.1) |

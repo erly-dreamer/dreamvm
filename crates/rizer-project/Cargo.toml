@@ -1,0 +1,19 @@
+[package]
+name = "rizer-project"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Mix / rebar3 / Gleam project layout discovery for BEAM tool builders."
+
+# Layer 3: project introspection (see crates/xtask/src/main.rs::layer_map).
+# I/O-allowed at this layer; no subprocess invocation. No async, no salsa.
+# Sans-io at the foundation layers is preserved: this crate consumes only
+# std + toml + thiserror. Public surface declared in docs/crates/rizer-project.md.
+
+[dependencies]
+toml = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"

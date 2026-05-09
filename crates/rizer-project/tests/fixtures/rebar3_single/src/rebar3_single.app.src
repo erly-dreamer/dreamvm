@@ -1,0 +1,6 @@
+{application, rebar3_single,
+ [{description, "A single-app rebar3 project fixture."},
+  {vsn, "0.1.0"},
+  {modules, []},
+  {applications, [kernel, stdlib]}
+ ]}.

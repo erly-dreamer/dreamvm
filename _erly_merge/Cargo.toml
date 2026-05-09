@@ -30,6 +30,7 @@ members = [
     "crates/rizer-crashdump",
     "crates/rizer-core-erlang",
     "crates/rizer-gleam-cache",
+    "crates/rizer-project",
     "crates/rizer-source",
     # All crates -- foundation, application, and build-time tooling --
     # live in `crates/` and are added here as they come online. Each
@@ -63,3 +64,5 @@ tree-sitter-elixir = "0.3.5"
 tree-sitter-gleam = "1.0.0"
 # rowan lossless syntax tree library for rizer-source.
 rowan = "0.16.1"
+# toml is used by rizer-project for gleam.toml parsing.
+toml = "0.8"

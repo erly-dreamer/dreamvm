@@ -1,0 +1,42 @@
+//! Error type for `rizer-project`.
+
+use std::io;
+use std::path::PathBuf;
+
+/// Errors returned by project detection.
+///
+/// `ProjectError` implements `std::error::Error` (via `thiserror`) and
+/// `Display`. Callers never need to downcast; every variant carries enough
+/// context for a useful error message.
+#[derive(Debug, thiserror::Error)]
+pub enum ProjectError {
+    /// I/O error reading a project file or directory.
+    #[error("I/O error reading `{path}`: {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+
+    /// `gleam.toml` did not parse as TOML or was missing required keys.
+    #[error("failed to parse gleam.toml: {detail}")]
+    GleamConfigParse { detail: String },
+
+    /// `mix.exs` heuristic scan could not find an `app:` key AND the
+    /// directory name was non-UTF-8 (so the directory-name fallback failed).
+    #[error("could not determine Mix app name at `{root}`")]
+    MixAppNameUnknown { root: PathBuf },
+
+    /// `rebar.config` heuristic scan could not find an `app_name` AND no
+    /// `.app.src` was readable AND the directory name was non-UTF-8.
+    #[error("could not determine rebar3 app name at `{root}`")]
+    Rebar3AppNameUnknown { root: PathBuf },
+}
+
+/// Convenience constructor: wrap an [`std::io::Error`] with a path.
+pub(crate) fn io_err(path: impl Into<PathBuf>, source: io::Error) -> ProjectError {
+    ProjectError::Io {
+        path: path.into(),
+        source,
+    }
+}

@@ -1,0 +1,6 @@
+{application, foo,
+ [{description, "Foo app in multi-app rebar3 fixture."},
+  {vsn, "0.1.0"},
+  {modules, []},
+  {applications, [kernel, stdlib]}
+ ]}.

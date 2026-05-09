@@ -53,8 +53,12 @@ Phase-8 crates to land:
   whitespace bytes between named tree-sitter nodes. Three
   fixtures per language; FxHash-based `SyntaxKind` for
   cross-process determinism. See `docs/crates/rizer-source.md`.
-- `rizer-project` (layer 3). Mix / rebar3 / Gleam project layout
-  discovery via probe-tool approach. Depends on `rizer-source`.
+- `rizer-project` (layer 3): **shipped.** Mix / rebar3 / Gleam
+  project layout discovery via filesystem-and-heuristics (NOT
+  subprocess-driven; probe-tool adapter deferred). Detects single-
+  app, umbrella / multi-app, and Gleam packages. Five committed
+  fixture trees; 63 tests. No rizer workspace deps. See
+  `docs/crates/rizer-project.md`.
 
 Cadence per crate: PM-written scope doc, Sonnet implementation,
 fresh-eyes chunk-boundary review, followups in the same commit,
