@@ -24,30 +24,24 @@ use crate::report::{ChangeConfidence, Finding, FindingKind, Severity};
 /// - a `code_change/3` function is present on the new side with an
 ///   apparent body change (non-stub).
 pub(crate) fn check(
-    old: &CompiledModule,
+    _old: &CompiledModule,
     new: &CompiledModule,
     absform_diff: &AbsformDiff,
     beh_diff: &BehavioursDiff,
     spec_diff: &SpecDiff,
 ) -> Option<Finding> {
-    // Only fire when both sides declare gen_server behaviour.
     let gen_server_atom: Atom = "gen_server".parse().expect("static atom");
-    let old_behaviours = extract_behaviour_set(old);
-    let new_behaviours = extract_behaviour_set(new);
-
-    let old_is_gen_server = old_behaviours.contains(&gen_server_atom);
-    let new_is_gen_server = new_behaviours.contains(&gen_server_atom);
+    let old_is_gen_server = beh_diff.old_members.contains(&gen_server_atom);
+    let new_is_gen_server = beh_diff.new_members.contains(&gen_server_atom);
 
     if !old_is_gen_server || !new_is_gen_server {
         return None;
     }
 
-    // Ignore gen_server being added or removed from the behaviour list --
-    // BehaviourMembershipChanged covers that. We only care about the case
-    // where both sides are gen_server.
-    if beh_diff.added.contains(&gen_server_atom) || beh_diff.removed.contains(&gen_server_atom) {
-        return None;
-    }
+    // Both sides claim gen_server. The membership-changed case is handled
+    // separately by BehaviourMembershipChanged; the added/removed sets
+    // here are by construction empty for gen_server when both sides claim
+    // it, so no further guard is needed.
 
     // Determine whether code_change/3 is present on the new side.
     let code_change_atom: Atom = "code_change".parse().expect("static atom");
@@ -119,32 +113,6 @@ fn gen_server_finding(has_code_change: bool, confidence: ChangeConfidence) -> Fi
              the upgrade if the state is not migrated"
         ),
     }
-}
-
-/// Extract the behaviour set from a `CompiledModule`'s attribute list.
-///
-/// `rizer-beam-diff`'s `BehavioursDiff` only exposes `added` and `removed`
-/// deltas, not the per-side membership sets. This detector needs per-side
-/// sets to guard "both sides claim gen_server", so it reads the raw ETF
-/// attributes directly rather than routing through the diff surface. If
-/// `BehavioursDiff` ever grows `old_members` / `new_members` fields, this
-/// function should be replaced by those fields.
-fn extract_behaviour_set(module: &CompiledModule) -> std::collections::BTreeSet<Atom> {
-    let mut set = std::collections::BTreeSet::new();
-    let behaviour_key: Atom = "behaviour".parse().expect("static atom");
-    let behavior_key: Atom = "behavior".parse().expect("static atom");
-    for (key, val) in &module.attributes {
-        if (key == &behaviour_key || key == &behavior_key)
-            && let rizer_etf::Term::List { elements, .. } = val
-        {
-            for elem in elements {
-                if let rizer_etf::Term::Atom(a) = elem {
-                    set.insert(a.clone());
-                }
-            }
-        }
-    }
-    set
 }
 
 /// Check whether `init/1` changed at the body or spec level.

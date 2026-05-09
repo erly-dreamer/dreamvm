@@ -198,6 +198,11 @@ pub struct AttributeValueDiff {
 /// extraction time.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct BehavioursDiff {
+    /// Behaviours declared on the left side. Includes both `added`-side
+    /// removed names and the unchanged set.
+    pub old_members: BTreeSet<Atom>,
+    /// Behaviours declared on the right side.
+    pub new_members: BTreeSet<Atom>,
     /// Behaviours declared on the right but not on the left.
     pub added: BTreeSet<Atom>,
     /// Behaviours declared on the left but not on the right.
@@ -205,7 +210,8 @@ pub struct BehavioursDiff {
 }
 
 impl BehavioursDiff {
-    /// Returns `true` when both sets are empty.
+    /// Returns `true` when no membership change exists between the two
+    /// sides. Per-side membership sets may still be non-empty.
     pub fn is_empty(&self) -> bool {
         self.added.is_empty() && self.removed.is_empty()
     }

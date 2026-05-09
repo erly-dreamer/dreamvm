@@ -114,14 +114,6 @@ runs.
   variant is per-function. Per-position exposure lands when
   `rizer-types` provides typed-lattice support. Details in
   `docs/crates/rizer-spec-diff.md` Deferred section.
-- **rizer-beam-diff BehavioursDiff per-side membership.**
-  `BehavioursDiff` exposes only deltas (added / removed).
-  rizer-hcr-safety's gen_server state detector worked
-  around this by re-extracting from `CompiledModule.attributes`.
-  Stable `old_members` / `new_members` fields land when an
-  additional consumer surfaces the need. Details in
-  `docs/crates/rizer-beam-diff.md` Deferred section.
-
 Crate-specific open questions live in the *Open questions*
 section of each crate's scope doc under `docs/crates/`. Pull
 the relevant scope doc when working on that crate; the

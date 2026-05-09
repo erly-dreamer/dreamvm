@@ -13,7 +13,6 @@ description = "Hot-code-reload safety analyzer for the rizer toolbox."
 
 [dependencies]
 rizer-symbols = { path = "../rizer-symbols" }
-rizer-etf = { path = "../rizer-etf" }
 rizer-erl-ast = { path = "../rizer-erl-ast" }
 rizer-beam-format = { path = "../rizer-beam-format" }
 rizer-beam-diff = { path = "../rizer-beam-diff" }
@@ -26,3 +25,5 @@ rizer-code-server-model = { path = "../rizer-code-server-model" }
 
 [dev-dependencies]
 proptest = "1.11.0"
+# Tests construct synthetic Term values for AttributesDiff inputs.
+rizer-etf = { path = "../rizer-etf" }

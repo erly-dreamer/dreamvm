@@ -202,9 +202,13 @@ fn behaviours_from_attributes(entries: &[(Atom, Term)]) -> BTreeSet<Atom> {
 fn diff_behaviours(left: &[(Atom, Term)], right: &[(Atom, Term)]) -> BehavioursDiff {
     let l = behaviours_from_attributes(left);
     let r = behaviours_from_attributes(right);
+    let added = r.difference(&l).cloned().collect();
+    let removed = l.difference(&r).cloned().collect();
     BehavioursDiff {
-        added: r.difference(&l).cloned().collect(),
-        removed: l.difference(&r).cloned().collect(),
+        old_members: l,
+        new_members: r,
+        added,
+        removed,
     }
 }
 
@@ -697,6 +701,24 @@ mod tests {
         right.attributes = vec![(atom("behavior"), Term::Atom(atom("gen_server")))];
         let d = diff_modules(&left, &right);
         assert!(d.behaviours.is_empty());
+    }
+
+    #[test]
+    fn behaviours_per_side_membership_tracks_both_sides() {
+        let mut left = empty_module();
+        left.attributes = vec![(atom("behaviour"), Term::Atom(atom("gen_server")))];
+        let mut right = empty_module();
+        right.attributes = vec![
+            (atom("behaviour"), Term::Atom(atom("gen_server"))),
+            (atom("behaviour"), Term::Atom(atom("supervisor"))),
+        ];
+        let d = diff_modules(&left, &right);
+        assert!(d.behaviours.old_members.contains(&atom("gen_server")));
+        assert!(!d.behaviours.old_members.contains(&atom("supervisor")));
+        assert!(d.behaviours.new_members.contains(&atom("gen_server")));
+        assert!(d.behaviours.new_members.contains(&atom("supervisor")));
+        assert!(d.behaviours.added.contains(&atom("supervisor")));
+        assert!(d.behaviours.removed.is_empty());
     }
 
     #[test]
