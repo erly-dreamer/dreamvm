@@ -1,0 +1,1099 @@
+//! Event parsing: `rizer_etf::Term` -> `TraceEvent`.
+
+use rizer_etf::Term;
+use rizer_symbols::{Atom, NodeName, Pid};
+
+use crate::error::TraceError;
+use crate::event::{
+    ExceptionClass, GcInfo, Mfa, MfaArgs, PortRunningWhat, SendTarget, SeqEndpoint, SeqLabel,
+    SeqSerial, SeqTraceInfo, SeqTraceMessage, Timestamp, TraceEvent, TraceEventKind, TraceMessage,
+    Tracee,
+};
+
+/// Decode a single `rizer_etf::Term` into a typed `TraceEvent`.
+pub fn parse_event(term: Term) -> Result<TraceEvent, TraceError> {
+    let tuple = match &term {
+        Term::Tuple(els) => els,
+        _ => return Err(TraceError::UnknownTraceShape { term }),
+    };
+
+    if tuple.is_empty() {
+        return Err(TraceError::UnknownTraceShape { term });
+    }
+
+    let tag_atom = match &tuple[0] {
+        Term::Atom(a) => a.as_str(),
+        _ => return Err(TraceError::UnknownTraceShape { term }),
+    };
+
+    match tag_atom {
+        "trace" => parse_trace(term, false),
+        "trace_ts" => parse_trace(term, true),
+        "drop" => parse_drop(term),
+        "seq_trace" => parse_seq_trace(term),
+        _ => Err(TraceError::UnknownTraceShape { term }),
+    }
+}
+
+fn parse_drop(term: Term) -> Result<TraceEvent, TraceError> {
+    // {drop, N}
+    if let Term::Tuple(ref els) = term
+        && els.len() == 2
+        && let Some(n) = term_to_u32(&els[1])
+    {
+        return Ok(TraceEvent::Drop(n));
+    }
+    Err(TraceError::UnknownTraceShape { term })
+}
+
+fn parse_trace(term: Term, has_ts: bool) -> Result<TraceEvent, TraceError> {
+    let tuple = match term {
+        Term::Tuple(els) => els,
+        t => return Err(TraceError::UnknownTraceShape { term: t }),
+    };
+
+    // Minimum: {trace[_ts], Tracee, Tag, ...payload...} = 4 elements;
+    // trace_ts adds one more for the timestamp so the minimum remains 4
+    // (tag + tracee + tag-atom + at least 0 payload, plus timestamp last).
+    if tuple.len() < 4 {
+        return Err(TraceError::InvalidTagPayload {
+            tag: if has_ts { "trace_ts" } else { "trace" },
+            detail: "tuple too short",
+        });
+    }
+
+    // element[1]: tracee (pid or port)
+    let tracee = term_to_tracee(&tuple[1])?;
+
+    // element[2]: tag atom
+    let tag = match &tuple[2] {
+        Term::Atom(a) => a.clone(),
+        _ => {
+            return Err(TraceError::InvalidTagPayload {
+                tag: if has_ts { "trace_ts" } else { "trace" },
+                detail: "element[2] is not an atom",
+            });
+        }
+    };
+
+    // Timestamp is the last element when has_ts is true.
+    let timestamp = if has_ts {
+        let ts_term = &tuple[tuple.len() - 1];
+        Some(parse_timestamp(ts_term)?)
+    } else {
+        None
+    };
+
+    // Payload elements: tuple[3..] (excluding last if has_ts).
+    // payload_end is the exclusive upper bound of payload indices.
+    let payload_end = if has_ts { tuple.len() - 1 } else { tuple.len() };
+    // payload slice: elements at indices 3..payload_end
+    let payload_len = payload_end.saturating_sub(3);
+
+    let event = parse_tag_payload(&tag, &tuple, &tracee, payload_len, payload_end, has_ts)?;
+
+    Ok(TraceEvent::Trace(TraceMessage {
+        tracee,
+        timestamp,
+        event,
+    }))
+}
+
+fn parse_timestamp(term: &Term) -> Result<Timestamp, TraceError> {
+    match term {
+        Term::SmallInteger(n) => Ok(Timestamp::Monotonic(*n as i64)),
+        Term::Integer(n) => Ok(Timestamp::Monotonic(*n as i64)),
+        Term::BigInt(b) => {
+            // Convert BigInt to i64 for Monotonic. Reasonable for monotonic
+            // timestamps in practice (unlikely to exceed i64 range).
+            let val = bigint_to_i64(b);
+            Ok(Timestamp::Monotonic(val))
+        }
+        Term::Tuple(els) if els.len() == 3 => {
+            // {MegaSec, Sec, MicroSec} -- NowStyle
+            let mega = term_to_u32(&els[0]).ok_or(TraceError::InvalidTagPayload {
+                tag: "timestamp",
+                detail: "MegaSec not an integer",
+            })?;
+            let sec = term_to_u32(&els[1]).ok_or(TraceError::InvalidTagPayload {
+                tag: "timestamp",
+                detail: "Sec not an integer",
+            })?;
+            let micro = term_to_u32(&els[2]).ok_or(TraceError::InvalidTagPayload {
+                tag: "timestamp",
+                detail: "MicroSec not an integer",
+            })?;
+            Ok(Timestamp::NowStyle {
+                mega_seconds: mega,
+                seconds: sec,
+                micro_seconds: micro,
+            })
+        }
+        Term::Tuple(els) if els.len() == 2 => {
+            // {MonotonicTime, UniqueInteger} -- StrictMonotonic
+            let mono = term_to_i64(&els[0]).ok_or(TraceError::InvalidTagPayload {
+                tag: "timestamp",
+                detail: "monotonic component not an integer",
+            })?;
+            let unique = term_to_i64(&els[1]).ok_or(TraceError::InvalidTagPayload {
+                tag: "timestamp",
+                detail: "unique component not an integer",
+            })?;
+            Ok(Timestamp::StrictMonotonic {
+                monotonic: mono,
+                unique,
+            })
+        }
+        _ => Err(TraceError::InvalidTagPayload {
+            tag: "timestamp",
+            detail: "unrecognised timestamp shape",
+        }),
+    }
+}
+
+fn parse_tag_payload(
+    tag: &Atom,
+    tuple: &[Term],
+    tracee: &Tracee,
+    payload_len: usize,
+    payload_end: usize,
+    _has_ts: bool,
+) -> Result<TraceEventKind, TraceError> {
+    // Helper to get element at index, already bounds-checked against payload_end.
+    let el = |idx: usize| -> Option<&Term> {
+        if idx < payload_end {
+            Some(&tuple[idx])
+        } else {
+            None
+        }
+    };
+
+    match tag.as_str() {
+        // -- send group --
+        "send" => {
+            // {trace, Pid, send, Msg, To}  -> indices 3=Msg, 4=To
+            if payload_len < 2 {
+                return Err(TraceError::InvalidTagPayload {
+                    tag: "send",
+                    detail: "expected at least 2 payload elements",
+                });
+            }
+            let message = el(3).unwrap().clone();
+            let to = parse_send_target(el(4).unwrap())?;
+            Ok(TraceEventKind::Send { message, to })
+        }
+
+        "send_to_non_existing_process" => {
+            if payload_len < 2 {
+                return Err(TraceError::InvalidTagPayload {
+                    tag: "send_to_non_existing_process",
+                    detail: "expected at least 2 payload elements",
+                });
+            }
+            let message = el(3).unwrap().clone();
+            let to = parse_send_target(el(4).unwrap())?;
+            Ok(TraceEventKind::SendToNonExistingProcess { message, to })
+        }
+
+        // -- receive group --
+        "receive" => {
+            if payload_len < 1 {
+                return Err(TraceError::InvalidTagPayload {
+                    tag: "receive",
+                    detail: "expected at least 1 payload element",
+                });
+            }
+            let message = el(3).unwrap().clone();
+            Ok(TraceEventKind::Receive { message })
+        }
+
+        // -- call group --
+        "call" => {
+            // {trace, Pid, call, MFA} or {trace, Pid, call, MFA, Extra}
+            if payload_len < 1 {
+                return Err(TraceError::InvalidTagPayload {
+                    tag: "call",
+                    detail: "expected at least 1 payload element",
+                });
+            }
+            let mfa = parse_mfa_with_args(el(3).unwrap(), "call")?;
+            let extra = if payload_len >= 2 {
+                Some(el(4).unwrap().clone())
+            } else {
+                None
+            };
+            Ok(TraceEventKind::Call { mfa, extra })
+        }
+
+        "return_to" => {
+            if payload_len < 1 {
+                return Err(TraceError::InvalidTagPayload {
+                    tag: "return_to",
+                    detail: "expected at least 1 payload element",
+                });
+            }
+            let mfa_term = el(3).unwrap();
+            // integer 0 means "port boundary"
+            let mfa = if is_integer_zero(mfa_term) {
+                None
+            } else {
+                Some(parse_mfa_arity_only(mfa_term, "return_to")?)
+            };
+            Ok(TraceEventKind::ReturnTo { mfa })
+        }
+
+        "return_from" => {
+            if payload_len < 2 {
+                return Err(TraceError::InvalidTagPayload {
+                    tag: "return_from",
+                    detail: "expected at least 2 payload elements",
+                });
+            }
+            let mfa = parse_mfa_arity_only(el(3).unwrap(), "return_from")?;
+            let return_value = el(4).unwrap().clone();
+            Ok(TraceEventKind::ReturnFrom { mfa, return_value })
+        }
+
+        "exception_from" => {
+            if payload_len < 2 {
+                return Err(TraceError::InvalidTagPayload {
+                    tag: "exception_from",
+                    detail: "expected at least 2 payload elements",
+                });
+            }
+            let mfa = parse_mfa_arity_only(el(3).unwrap(), "exception_from")?;
+            let class_val = el(4).unwrap();
+            let (class, value) = parse_exception_class_val(class_val)?;
+            Ok(TraceEventKind::ExceptionFrom { mfa, class, value })
+        }
+
+        // -- procs / ports group: link, unlink, getting_linked, getting_unlinked
+        // Dispatch on tracee type.
+        "link" => match tracee {
+            Tracee::Pid(_) => {
+                if payload_len < 1 {
+                    return Err(TraceError::InvalidTagPayload {
+                        tag: "link",
+                        detail: "expected at least 1 payload element",
+                    });
+                }
+                let to = term_to_pid(el(3).unwrap())?;
+                Ok(TraceEventKind::Link { to })
+            }
+            Tracee::Port(_) => {
+                if payload_len < 1 {
+                    return Err(TraceError::InvalidTagPayload {
+                        tag: "link",
+                        detail: "expected at least 1 payload element",
+                    });
+                }
+                let to = term_to_pid(el(3).unwrap())?;
+                Ok(TraceEventKind::PortLink { to })
+            }
+        },
+
+        "unlink" => match tracee {
+            Tracee::Pid(_) => {
+                if payload_len < 1 {
+                    return Err(TraceError::InvalidTagPayload {
+                        tag: "unlink",
+                        detail: "expected at least 1 payload element",
+                    });
+                }
+                let to = term_to_pid(el(3).unwrap())?;
+                Ok(TraceEventKind::Unlink { to })
+            }
+            Tracee::Port(_) => {
+                if payload_len < 1 {
+                    return Err(TraceError::InvalidTagPayload {
+                        tag: "unlink",
+                        detail: "expected at least 1 payload element",
+                    });
+                }
+                let to = term_to_pid(el(3).unwrap())?;
+                Ok(TraceEventKind::PortUnlink { to })
+            }
+        },
+
+        "getting_linked" => match tracee {
+            Tracee::Pid(_) => {
+                if payload_len < 1 {
+                    return Err(TraceError::InvalidTagPayload {
+                        tag: "getting_linked",
+                        detail: "expected at least 1 payload element",
+                    });
+                }
+                let from = term_to_pid(el(3).unwrap())?;
+                Ok(TraceEventKind::GettingLinked { from })
+            }
+            Tracee::Port(_) => {
+                if payload_len < 1 {
+                    return Err(TraceError::InvalidTagPayload {
+                        tag: "getting_linked",
+                        detail: "expected at least 1 payload element",
+                    });
+                }
+                let from = term_to_pid(el(3).unwrap())?;
+                Ok(TraceEventKind::PortGettingLinked { from })
+            }
+        },
+
+        "getting_unlinked" => match tracee {
+            Tracee::Pid(_) => {
+                if payload_len < 1 {
+                    return Err(TraceError::InvalidTagPayload {
+                        tag: "getting_unlinked",
+                        detail: "expected at least 1 payload element",
+                    });
+                }
+                let from = term_to_pid(el(3).unwrap())?;
+                Ok(TraceEventKind::GettingUnlinked { from })
+            }
+            Tracee::Port(_) => {
+                if payload_len < 1 {
+                    return Err(TraceError::InvalidTagPayload {
+                        tag: "getting_unlinked",
+                        detail: "expected at least 1 payload element",
+                    });
+                }
+                let from = term_to_pid(el(3).unwrap())?;
+                Ok(TraceEventKind::PortGettingUnlinked { from })
+            }
+        },
+
+        // -- procs group --
+        "spawn" => {
+            if payload_len < 2 {
+                return Err(TraceError::InvalidTagPayload {
+                    tag: "spawn",
+                    detail: "expected at least 2 payload elements",
+                });
+            }
+            let child = term_to_pid(el(3).unwrap())?;
+            let mfa = parse_mfa_with_args(el(4).unwrap(), "spawn")?;
+            Ok(TraceEventKind::Spawn { child, mfa })
+        }
+
+        "spawned" => {
+            if payload_len < 2 {
+                return Err(TraceError::InvalidTagPayload {
+                    tag: "spawned",
+                    detail: "expected at least 2 payload elements",
+                });
+            }
+            let parent = term_to_pid(el(3).unwrap())?;
+            let mfa = parse_mfa_with_args(el(4).unwrap(), "spawned")?;
+            Ok(TraceEventKind::Spawned { parent, mfa })
+        }
+
+        "exit" => {
+            if payload_len < 1 {
+                return Err(TraceError::InvalidTagPayload {
+                    tag: "exit",
+                    detail: "expected at least 1 payload element",
+                });
+            }
+            let reason = el(3).unwrap().clone();
+            Ok(TraceEventKind::Exit { reason })
+        }
+
+        "register" => {
+            if payload_len < 1 {
+                return Err(TraceError::InvalidTagPayload {
+                    tag: "register",
+                    detail: "expected at least 1 payload element",
+                });
+            }
+            let name = term_to_atom(el(3).unwrap()).ok_or(TraceError::InvalidTagPayload {
+                tag: "register",
+                detail: "name element is not an atom",
+            })?;
+            Ok(TraceEventKind::Register { name })
+        }
+
+        "unregister" => {
+            if payload_len < 1 {
+                return Err(TraceError::InvalidTagPayload {
+                    tag: "unregister",
+                    detail: "expected at least 1 payload element",
+                });
+            }
+            let name = term_to_atom(el(3).unwrap()).ok_or(TraceError::InvalidTagPayload {
+                tag: "unregister",
+                detail: "name element is not an atom",
+            })?;
+            Ok(TraceEventKind::Unregister { name })
+        }
+
+        // -- ports group --
+        "open" => {
+            if payload_len < 2 {
+                return Err(TraceError::InvalidTagPayload {
+                    tag: "open",
+                    detail: "expected at least 2 payload elements",
+                });
+            }
+            let connected_pid = term_to_pid(el(3).unwrap())?;
+            let driver = term_to_atom(el(4).unwrap()).ok_or(TraceError::InvalidTagPayload {
+                tag: "open",
+                detail: "driver element is not an atom",
+            })?;
+            Ok(TraceEventKind::PortOpen {
+                connected_pid,
+                driver,
+            })
+        }
+
+        "closed" => {
+            if payload_len < 1 {
+                return Err(TraceError::InvalidTagPayload {
+                    tag: "closed",
+                    detail: "expected at least 1 payload element",
+                });
+            }
+            let reason = el(3).unwrap().clone();
+            Ok(TraceEventKind::PortClosed { reason })
+        }
+
+        // -- running_procs / running_ports group: in, out, in_exiting, out_exiting, out_exited
+        "in" => match tracee {
+            Tracee::Pid(_) => {
+                if payload_len < 1 {
+                    return Err(TraceError::InvalidTagPayload {
+                        tag: "in",
+                        detail: "expected at least 1 payload element",
+                    });
+                }
+                let mfa = parse_optional_mfa(el(3).unwrap(), "in")?;
+                Ok(TraceEventKind::ProcIn { mfa })
+            }
+            Tracee::Port(_) => {
+                if payload_len < 1 {
+                    return Err(TraceError::InvalidTagPayload {
+                        tag: "in",
+                        detail: "expected at least 1 payload element",
+                    });
+                }
+                let what = parse_port_running_what(el(3).unwrap())?;
+                Ok(TraceEventKind::PortIn { what })
+            }
+        },
+
+        "out" => match tracee {
+            Tracee::Pid(_) => {
+                if payload_len < 1 {
+                    return Err(TraceError::InvalidTagPayload {
+                        tag: "out",
+                        detail: "expected at least 1 payload element",
+                    });
+                }
+                let mfa = parse_optional_mfa(el(3).unwrap(), "out")?;
+                Ok(TraceEventKind::ProcOut { mfa })
+            }
+            Tracee::Port(_) => {
+                if payload_len < 1 {
+                    return Err(TraceError::InvalidTagPayload {
+                        tag: "out",
+                        detail: "expected at least 1 payload element",
+                    });
+                }
+                let what = parse_port_running_what(el(3).unwrap())?;
+                Ok(TraceEventKind::PortOut { what })
+            }
+        },
+
+        "in_exiting" => match tracee {
+            Tracee::Pid(_) => {
+                if payload_len < 1 {
+                    return Err(TraceError::InvalidTagPayload {
+                        tag: "in_exiting",
+                        detail: "expected at least 1 payload element",
+                    });
+                }
+                let mfa = parse_optional_mfa(el(3).unwrap(), "in_exiting")?;
+                Ok(TraceEventKind::ProcInExiting { mfa })
+            }
+            Tracee::Port(_) => {
+                if payload_len < 1 {
+                    return Err(TraceError::InvalidTagPayload {
+                        tag: "in_exiting",
+                        detail: "expected at least 1 payload element",
+                    });
+                }
+                let what = parse_port_running_what(el(3).unwrap())?;
+                Ok(TraceEventKind::PortInExiting { what })
+            }
+        },
+
+        "out_exiting" => match tracee {
+            Tracee::Pid(_) => {
+                if payload_len < 1 {
+                    return Err(TraceError::InvalidTagPayload {
+                        tag: "out_exiting",
+                        detail: "expected at least 1 payload element",
+                    });
+                }
+                let mfa = parse_optional_mfa(el(3).unwrap(), "out_exiting")?;
+                Ok(TraceEventKind::ProcOutExiting { mfa })
+            }
+            Tracee::Port(_) => {
+                if payload_len < 1 {
+                    return Err(TraceError::InvalidTagPayload {
+                        tag: "out_exiting",
+                        detail: "expected at least 1 payload element",
+                    });
+                }
+                let what = parse_port_running_what(el(3).unwrap())?;
+                Ok(TraceEventKind::PortOutExiting { what })
+            }
+        },
+
+        "out_exited" => match tracee {
+            Tracee::Pid(_) => {
+                if payload_len < 1 {
+                    return Err(TraceError::InvalidTagPayload {
+                        tag: "out_exited",
+                        detail: "expected at least 1 payload element",
+                    });
+                }
+                let mfa = parse_optional_mfa(el(3).unwrap(), "out_exited")?;
+                Ok(TraceEventKind::ProcOutExited { mfa })
+            }
+            Tracee::Port(_) => {
+                if payload_len < 1 {
+                    return Err(TraceError::InvalidTagPayload {
+                        tag: "out_exited",
+                        detail: "expected at least 1 payload element",
+                    });
+                }
+                let what = parse_port_running_what(el(3).unwrap())?;
+                Ok(TraceEventKind::PortOutExited { what })
+            }
+        },
+
+        // -- gc group --
+        "gc_minor_start" => {
+            if payload_len < 1 {
+                return Err(TraceError::InvalidTagPayload {
+                    tag: "gc_minor_start",
+                    detail: "expected at least 1 payload element",
+                });
+            }
+            let info = parse_gc_info(el(3).unwrap(), "gc_minor_start")?;
+            Ok(TraceEventKind::GcMinorStart { info })
+        }
+
+        "gc_minor_end" => {
+            if payload_len < 1 {
+                return Err(TraceError::InvalidTagPayload {
+                    tag: "gc_minor_end",
+                    detail: "expected at least 1 payload element",
+                });
+            }
+            let info = parse_gc_info(el(3).unwrap(), "gc_minor_end")?;
+            Ok(TraceEventKind::GcMinorEnd { info })
+        }
+
+        "gc_major_start" => {
+            if payload_len < 1 {
+                return Err(TraceError::InvalidTagPayload {
+                    tag: "gc_major_start",
+                    detail: "expected at least 1 payload element",
+                });
+            }
+            let info = parse_gc_info(el(3).unwrap(), "gc_major_start")?;
+            Ok(TraceEventKind::GcMajorStart { info })
+        }
+
+        "gc_major_end" => {
+            if payload_len < 1 {
+                return Err(TraceError::InvalidTagPayload {
+                    tag: "gc_major_end",
+                    detail: "expected at least 1 payload element",
+                });
+            }
+            let info = parse_gc_info(el(3).unwrap(), "gc_major_end")?;
+            Ok(TraceEventKind::GcMajorEnd { info })
+        }
+
+        _ => Err(TraceError::UnknownTraceTag {
+            tag: tag.as_str().to_string(),
+        }),
+    }
+}
+
+fn parse_seq_trace(term: Term) -> Result<TraceEvent, TraceError> {
+    // {seq_trace, Label, Info} or {seq_trace, Label, Info, Timestamp}
+    let tuple = match term {
+        Term::Tuple(els) => els,
+        t => return Err(TraceError::UnknownTraceShape { term: t }),
+    };
+
+    if tuple.len() < 3 {
+        return Err(TraceError::InvalidTagPayload {
+            tag: "seq_trace",
+            detail: "tuple too short",
+        });
+    }
+
+    let label_val = term_to_i64(&tuple[1]).ok_or(TraceError::InvalidTagPayload {
+        tag: "seq_trace",
+        detail: "label is not an integer",
+    })?;
+    let label = SeqLabel(label_val);
+
+    let timestamp = if tuple.len() >= 4 {
+        Some(parse_timestamp(&tuple[3])?)
+    } else {
+        None
+    };
+
+    let info = parse_seq_trace_info(&tuple[2])?;
+
+    Ok(TraceEvent::SeqTrace(SeqTraceMessage {
+        label,
+        timestamp,
+        info,
+    }))
+}
+
+fn parse_seq_trace_info(term: &Term) -> Result<SeqTraceInfo, TraceError> {
+    // {send | receive | print, Serial, From, To, Msg}
+    // print: {print, Serial, From, _, Info}
+    let els = match term {
+        Term::Tuple(els) => els,
+        _ => {
+            return Err(TraceError::InvalidTagPayload {
+                tag: "seq_trace_info",
+                detail: "info is not a tuple",
+            });
+        }
+    };
+
+    if els.is_empty() {
+        return Err(TraceError::InvalidTagPayload {
+            tag: "seq_trace_info",
+            detail: "info tuple is empty",
+        });
+    }
+
+    let kind = match &els[0] {
+        Term::Atom(a) => a.as_str().to_string(),
+        _ => {
+            return Err(TraceError::InvalidTagPayload {
+                tag: "seq_trace_info",
+                detail: "info kind is not an atom",
+            });
+        }
+    };
+
+    match kind.as_str() {
+        "send" | "receive" => {
+            if els.len() < 5 {
+                return Err(TraceError::InvalidTagPayload {
+                    tag: "seq_trace_info",
+                    detail: "send/receive info tuple too short",
+                });
+            }
+            let serial = parse_seq_serial(&els[1])?;
+            let from = parse_seq_endpoint(&els[2])?;
+            let to = parse_seq_endpoint(&els[3])?;
+            let message = els[4].clone();
+            if kind == "send" {
+                Ok(SeqTraceInfo::Send {
+                    serial,
+                    from,
+                    to,
+                    message,
+                })
+            } else {
+                Ok(SeqTraceInfo::Receive {
+                    serial,
+                    from,
+                    to,
+                    message,
+                })
+            }
+        }
+        "print" => {
+            if els.len() < 5 {
+                return Err(TraceError::InvalidTagPayload {
+                    tag: "seq_trace_info",
+                    detail: "print info tuple too short",
+                });
+            }
+            let serial = parse_seq_serial(&els[1])?;
+            let from = parse_seq_endpoint(&els[2])?;
+            // els[3] is unused per dbg.erl
+            let info = els[4].clone();
+            Ok(SeqTraceInfo::Print { serial, from, info })
+        }
+        _ => Err(TraceError::InvalidTagPayload {
+            tag: "seq_trace_info",
+            detail: "unknown seq_trace info kind",
+        }),
+    }
+}
+
+fn parse_seq_serial(term: &Term) -> Result<SeqSerial, TraceError> {
+    // {PreviousSerial, ThisSerial}
+    match term {
+        Term::Tuple(els) if els.len() == 2 => {
+            let previous = term_to_u64(&els[0]).ok_or(TraceError::InvalidTagPayload {
+                tag: "seq_serial",
+                detail: "previous serial is not an integer",
+            })?;
+            let current = term_to_u64(&els[1]).ok_or(TraceError::InvalidTagPayload {
+                tag: "seq_serial",
+                detail: "current serial is not an integer",
+            })?;
+            Ok(SeqSerial { previous, current })
+        }
+        _ => Err(TraceError::InvalidTagPayload {
+            tag: "seq_serial",
+            detail: "serial is not a 2-tuple",
+        }),
+    }
+}
+
+fn parse_seq_endpoint(term: &Term) -> Result<SeqEndpoint, TraceError> {
+    match term {
+        Term::Pid(p) => Ok(SeqEndpoint::Pid(p.clone())),
+        Term::Port(p) => Ok(SeqEndpoint::Port(p.clone())),
+        Term::Atom(a) => Ok(SeqEndpoint::RegisteredName(a.clone())),
+        Term::Tuple(els) if els.len() == 2 => {
+            let name = term_to_atom(&els[0]).ok_or(TraceError::InvalidTagPayload {
+                tag: "seq_endpoint",
+                detail: "name element is not an atom",
+            })?;
+            let node = parse_node_name_from_atom(&els[1]).ok_or(TraceError::InvalidTagPayload {
+                tag: "seq_endpoint",
+                detail: "node element is not a valid node name",
+            })?;
+            Ok(SeqEndpoint::RegisteredOnNode { name, node })
+        }
+        _ => Err(TraceError::InvalidTagPayload {
+            tag: "seq_endpoint",
+            detail: "unrecognised endpoint shape",
+        }),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Term helpers
+// ---------------------------------------------------------------------------
+
+fn term_to_tracee(term: &Term) -> Result<Tracee, TraceError> {
+    match term {
+        Term::Pid(p) => Ok(Tracee::Pid(p.clone())),
+        Term::Port(p) => Ok(Tracee::Port(p.clone())),
+        _ => Err(TraceError::InvalidTracee),
+    }
+}
+
+fn term_to_pid(term: &Term) -> Result<Pid, TraceError> {
+    match term {
+        Term::Pid(p) => Ok(p.clone()),
+        _ => Err(TraceError::InvalidTagPayload {
+            tag: "pid",
+            detail: "expected a pid term",
+        }),
+    }
+}
+
+fn term_to_atom(term: &Term) -> Option<Atom> {
+    match term {
+        Term::Atom(a) => Some(a.clone()),
+        _ => None,
+    }
+}
+
+fn term_to_u32(term: &Term) -> Option<u32> {
+    match term {
+        Term::SmallInteger(n) => Some(*n as u32),
+        Term::Integer(n) => Some(*n as u32),
+        Term::BigInt(b) => Some(bigint_to_i64(b) as u32),
+        _ => None,
+    }
+}
+
+fn term_to_i64(term: &Term) -> Option<i64> {
+    match term {
+        Term::SmallInteger(n) => Some(*n as i64),
+        Term::Integer(n) => Some(*n as i64),
+        Term::BigInt(b) => Some(bigint_to_i64(b)),
+        _ => None,
+    }
+}
+
+fn term_to_u64(term: &Term) -> Option<u64> {
+    match term {
+        Term::SmallInteger(n) => Some(*n as u64),
+        Term::Integer(n) => Some(*n as u64),
+        Term::BigInt(b) => Some(bigint_to_i64(b) as u64),
+        _ => None,
+    }
+}
+
+fn bigint_to_i64(b: &rizer_etf::BigInt) -> i64 {
+    use rizer_etf::Sign;
+    let mut val: i64 = 0;
+    for (i, &byte) in b.digits.iter().take(8).enumerate() {
+        val |= (byte as i64) << (8 * i);
+    }
+    if b.sign == Sign::Negative {
+        val = -val;
+    }
+    val
+}
+
+fn is_integer_zero(term: &Term) -> bool {
+    matches!(term, Term::SmallInteger(0) | Term::Integer(0))
+}
+
+fn parse_mfa_arity_only(term: &Term, tag: &'static str) -> Result<Mfa, TraceError> {
+    // {M, F, A} where A is a u32 arity
+    match term {
+        Term::Tuple(els) if els.len() == 3 => {
+            let module = term_to_atom(&els[0]).ok_or(TraceError::InvalidTagPayload {
+                tag,
+                detail: "MFA module is not an atom",
+            })?;
+            let function = term_to_atom(&els[1]).ok_or(TraceError::InvalidTagPayload {
+                tag,
+                detail: "MFA function is not an atom",
+            })?;
+            let arity = term_to_u32(&els[2]).ok_or(TraceError::InvalidTagPayload {
+                tag,
+                detail: "MFA arity is not an integer",
+            })?;
+            Ok(Mfa {
+                module,
+                function,
+                arity_or_args: MfaArgs::Arity(arity),
+            })
+        }
+        _ => Err(TraceError::InvalidTagPayload {
+            tag,
+            detail: "MFA is not a 3-tuple",
+        }),
+    }
+}
+
+fn parse_mfa_with_args(term: &Term, tag: &'static str) -> Result<Mfa, TraceError> {
+    // {M, F, Args} where Args can be a list (call) or an arity integer
+    // (spawn/spawned). We accept both.
+    match term {
+        Term::Tuple(els) if els.len() == 3 => {
+            let module = term_to_atom(&els[0]).ok_or(TraceError::InvalidTagPayload {
+                tag,
+                detail: "MFA module is not an atom",
+            })?;
+            let function = term_to_atom(&els[1]).ok_or(TraceError::InvalidTagPayload {
+                tag,
+                detail: "MFA function is not an atom",
+            })?;
+            let arity_or_args = match &els[2] {
+                Term::Nil => MfaArgs::Args(vec![]),
+                Term::List { elements, tail } => {
+                    if !matches!(tail.as_ref(), Term::Nil) {
+                        return Err(TraceError::InvalidTagPayload {
+                            tag,
+                            detail: "MFA args is an improper list",
+                        });
+                    }
+                    MfaArgs::Args(elements.clone())
+                }
+                // Integer arity (spawn/spawned emit arity when undef MFA)
+                _ => {
+                    let arity = term_to_u32(&els[2]).ok_or(TraceError::InvalidTagPayload {
+                        tag,
+                        detail: "MFA third element is not a list or integer",
+                    })?;
+                    MfaArgs::Arity(arity)
+                }
+            };
+            Ok(Mfa {
+                module,
+                function,
+                arity_or_args,
+            })
+        }
+        _ => Err(TraceError::InvalidTagPayload {
+            tag,
+            detail: "MFA is not a 3-tuple",
+        }),
+    }
+}
+
+// For `in`/`out`/`in_exiting`/`out_exiting`/`out_exited` on pids:
+// MFA is {M,F,A} arity-only or integer 0.
+fn parse_optional_mfa(term: &Term, tag: &'static str) -> Result<Option<Mfa>, TraceError> {
+    if is_integer_zero(term) {
+        return Ok(None);
+    }
+    // Try arity-only first.
+    match term {
+        Term::Tuple(els) if els.len() == 3 => {
+            let mfa = parse_mfa_arity_only(term, tag)?;
+            Ok(Some(mfa))
+        }
+        _ => Err(TraceError::InvalidTagPayload {
+            tag,
+            detail: "expected {M,F,A} tuple or integer 0",
+        }),
+    }
+}
+
+fn parse_port_running_what(term: &Term) -> Result<PortRunningWhat, TraceError> {
+    match term {
+        Term::Atom(a) => Ok(PortRunningWhat::Callback(a.clone())),
+        Term::Port(p) => Ok(PortRunningWhat::Port(p.clone())),
+        _ => Err(TraceError::InvalidTagPayload {
+            tag: "port_running",
+            detail: "expected atom or port for running info",
+        }),
+    }
+}
+
+fn parse_send_target(term: &Term) -> Result<SendTarget, TraceError> {
+    match term {
+        Term::Pid(p) => Ok(SendTarget::Pid(p.clone())),
+        Term::Port(p) => Ok(SendTarget::Port(p.clone())),
+        Term::Atom(a) => Ok(SendTarget::RegisteredName(a.clone())),
+        Term::Tuple(els) if els.len() == 2 => {
+            let name = term_to_atom(&els[0]).ok_or(TraceError::InvalidTagPayload {
+                tag: "send_target",
+                detail: "name element is not an atom",
+            })?;
+            let node = parse_node_name_from_atom(&els[1]).ok_or(TraceError::InvalidTagPayload {
+                tag: "send_target",
+                detail: "node element is not a valid node name atom",
+            })?;
+            Ok(SendTarget::RegisteredOnNode { name, node })
+        }
+        _ => Err(TraceError::InvalidTagPayload {
+            tag: "send_target",
+            detail: "unrecognised send target shape",
+        }),
+    }
+}
+
+fn parse_node_name_from_atom(term: &Term) -> Option<NodeName> {
+    match term {
+        Term::Atom(a) => NodeName::parse(a.as_str()).ok(),
+        _ => None,
+    }
+}
+
+fn parse_exception_class_val(term: &Term) -> Result<(ExceptionClass, rizer_etf::Term), TraceError> {
+    match term {
+        Term::Tuple(els) if els.len() == 2 => {
+            let class = match &els[0] {
+                Term::Atom(a) => match a.as_str() {
+                    "error" => ExceptionClass::Error,
+                    "exit" => ExceptionClass::Exit,
+                    "throw" => ExceptionClass::Throw,
+                    _ => ExceptionClass::Other(a.clone()),
+                },
+                _ => {
+                    return Err(TraceError::InvalidTagPayload {
+                        tag: "exception_from",
+                        detail: "exception class is not an atom",
+                    });
+                }
+            };
+            let value = els[1].clone();
+            Ok((class, value))
+        }
+        _ => Err(TraceError::InvalidTagPayload {
+            tag: "exception_from",
+            detail: "exception class/value is not a 2-tuple",
+        }),
+    }
+}
+
+fn parse_gc_info(term: &Term, tag: &'static str) -> Result<GcInfo, TraceError> {
+    // GC info is a proplist: [{Key, Value}, ...]
+    let items = proplist_items(term).ok_or(TraceError::InvalidTagPayload {
+        tag,
+        detail: "GC info is not a list",
+    })?;
+
+    let mut heap_size = None;
+    let mut old_heap_size = None;
+    let mut stack_size = None;
+    let mut recent_size = None;
+    let mut mbuf_size = None;
+    let mut wordsize = None;
+    let mut extra = Vec::new();
+
+    for (key, val) in items {
+        match key.as_str() {
+            "heap_size" => {
+                heap_size = term_to_u64(&val);
+            }
+            "old_heap_size" => {
+                old_heap_size = term_to_u64(&val);
+            }
+            "stack_size" => {
+                stack_size = term_to_u64(&val);
+            }
+            "recent_size" => {
+                recent_size = term_to_u64(&val);
+            }
+            "mbuf_size" => {
+                mbuf_size = term_to_u64(&val);
+            }
+            "wordsize" => {
+                wordsize = term_to_u32(&val);
+            }
+            _ => {
+                extra.push((key, val));
+            }
+        }
+    }
+
+    Ok(GcInfo {
+        heap_size,
+        old_heap_size,
+        stack_size,
+        recent_size,
+        mbuf_size,
+        wordsize,
+        extra,
+    })
+}
+
+/// Extract `(Atom, Term)` pairs from a proplist term. Returns `None` if the
+/// term is not a proper list of 2-tuples with atom keys.
+fn proplist_items(term: &Term) -> Option<Vec<(Atom, Term)>> {
+    let items = list_elements(term)?;
+    let mut result = Vec::with_capacity(items.len());
+    for item in items {
+        match item {
+            Term::Tuple(ref pair) if pair.len() == 2 => {
+                let key = term_to_atom(&pair[0])?;
+                result.push((key, pair[1].clone()));
+            }
+            _ => return None,
+        }
+    }
+    Some(result)
+}
+
+/// Extract elements from a proper list (Nil-terminated). Returns None for
+/// improper lists or non-list terms.
+fn list_elements(term: &Term) -> Option<Vec<Term>> {
+    match term {
+        Term::Nil => Some(vec![]),
+        Term::List { elements, tail } => {
+            if matches!(tail.as_ref(), Term::Nil) {
+                Some(elements.clone())
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}

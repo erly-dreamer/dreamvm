@@ -21,40 +21,15 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Phase 8 complete.** Source-analysis foundations shipped. Four
-focused crates earned their place via clear shape + purpose +
-notional consumer profile, even without a named external consumer
-in hand:
-
-- `rizer-gleam-cache` (layer 2): Gleam per-module type cache
-  reader. Vendored schema from Gleam 1.15.0 (Cap'n Proto packed
-  framing); five reproducible fixtures.
-- `rizer-core-erlang` (layer 3): typed Core Erlang AST + ETF
-  decoder + best-effort text renderer. Text parser deferred with
-  engineering reason; 8 oracle fixtures via
-  `gen-core-erlang-oracle`.
-- `rizer-source` (layer 2): tree-sitter + rowan source parsing
-  for Erlang / Elixir / Gleam. Lossless round-trip via synthetic
-  `$gap` tokens; FNV-1a-hashed `SyntaxKind` for cross-process
-  determinism (now a `by-design.md` entry).
-- `rizer-project` (layer 3): Mix / rebar3 / Gleam project layout
-  discovery via filesystem-and-heuristics. Probe-tool adapter
-  deferred to a future focused crate.
-
-Phase-8 cumulative review followups: `01-architecture.md`
-promotes the four crates out of the "anticipated" block;
-plan.md and by-design corrected for FNV-1a-vs-FxHash drift and
-the `$gap` token rationale; scope docs flagged for the dep-
-extraction-deferral inconsistency in rizer-project (corrected
-in same commit). No ADR 0004 / 0011 violations found.
+**No active Now item.** Phases 8 and 9 complete; no chunk has
+been promoted from *Up next*. See roadmap for phase 10 candidates.
 
 ## Up next
 
 *No active follow-on chunks queued.* The two phase-6 scope-doc
 deferred items (rizer-spec-diff per-position, rizer-beam-diff
 BehavioursDiff per-side classification) wait for forcing
-functions. Phase 9's `rizer-trace-events` stays anticipated. Move
-items into *Now* when something earns promotion.
+functions. Move items into *Now* when something earns promotion.
 
 ## Eventually
 

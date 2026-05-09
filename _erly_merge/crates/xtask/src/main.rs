@@ -120,6 +120,20 @@
 //!                              `oracles/core-erlang/outputs/`. Requires OTP
 //!                              (`escript`) on PATH (pinned via `mise.toml`).
 //!                              See ADR 0008.
+//!   gen-trace-events-fixtures  Generate the rizer-trace-events test fixture binary trace
+//!                              files. Spins up ephemeral OTP nodes with `-noshell
+//!                              -no_epmd`, runs four known trace scenarios through
+//!                              `dbg:tracer(port, dbg:trace_port(file, _))`, and copies
+//!                              the results into
+//!                              `crates/rizer-trace-events/tests/fixtures/`. Requires OTP
+//!                              (`escript`) on PATH (pinned via `mise.toml`).
+//!   gen-trace-events-oracle    Regenerate the rizer-trace-events differential oracle by
+//!                              driving `oracles/trace-events/probe.erl` against each
+//!                              fixture in `crates/rizer-trace-events/tests/fixtures/`.
+//!                              Emits a per-fixture TOML digest covering frame count,
+//!                              drop count, tag set, and timestamp presence. Requires OTP
+//!                              (`escript`) on PATH (pinned via `mise.toml`).
+//!                              See ADR 0008.
 //!   gen-crashdump-oracle       Regenerate the rizer-crashdump differential oracle by
 //!                              driving `oracles/crashdump/probe.erl` against each
 //!                              fixture in `crates/rizer-crashdump/tests/fixtures/`.
@@ -163,6 +177,8 @@ fn main() {
         Some("gen-core-erlang-oracle") => exit_on_err(oracle::gen_core_erlang_oracle()),
         Some("gen-crashdump-oracle") => exit_on_err(oracle::gen_crashdump_oracle()),
         Some("gen-gleam-cache-fixtures") => exit_on_err(oracle::gen_gleam_cache_fixtures()),
+        Some("gen-trace-events-fixtures") => exit_on_err(oracle::gen_trace_events_fixtures()),
+        Some("gen-trace-events-oracle") => exit_on_err(oracle::gen_trace_events_oracle()),
         Some(unknown) => {
             eprintln!("unknown subcommand: {unknown}");
             usage();
@@ -190,7 +206,8 @@ fn usage() {
          gen-epmd-oracle, gen-erldist-oracle, gen-rpc-oracle, gen-spec-oracle, \
          gen-appup-fixtures, gen-relup-fixtures, gen-release-fixtures, gen-erl-term-oracle, \
          gen-hcr-safety-fixtures, gen-app-resource-fixtures, gen-crashdump-fixtures, \
-         gen-core-erlang-oracle, gen-crashdump-oracle, gen-gleam-cache-fixtures"
+         gen-core-erlang-oracle, gen-crashdump-oracle, gen-gleam-cache-fixtures, \
+         gen-trace-events-fixtures, gen-trace-events-oracle"
     );
 }
 
@@ -288,6 +305,7 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("rizer-app-resource", 3),
         ("rizer-core-erlang", 3),
         ("rizer-crashdump", 3),
+        ("rizer-trace-events", 3),
         // Layer 4: distribution state machine and application-protocol crates.
         // rizer-rpc is a same-layer DAG above rizer-erldist per ADR 0009.
         // rizer-spec-diff is a same-layer sibling: signature-level diff over

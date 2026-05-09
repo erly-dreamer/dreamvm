@@ -1420,6 +1420,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "rizer-trace-events"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "rizer-etf",
+ "rizer-symbols",
+ "serde",
+ "toml 0.8.23",
+]
+
+[[package]]
 name = "rowan"
 version = "0.16.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
