@@ -1,0 +1,21 @@
+# relup oracle inputs -- consumed by `cargo xtask gen-relup-fixtures`.
+#
+# Each entry names a .relup source file (workspace-relative path).
+# The probe calls file:consult/1 on each and emits the term as ETF.
+#
+# Entries:
+#   - minimal: one upgrade entry, one downgrade entry, each with
+#     restart_new_emulator -- the OTP "core-app upgrade" pattern.
+#   - comprehensive: exercises every low-level instruction variant
+#     including bare-atom forms (point_of_no_return, restart_new_emulator,
+#     restart_emulator), variadic suspend with timeout forms, code_change
+#     in both default and explicit mode, sync_nodes in list and MFA form,
+#     apply, load_object_code, load, remove, purge, resume, stop, start.
+
+[[input]]
+description = "minimal"
+path = "crates/xtask/oracles/relup/src/minimal.relup"
+
+[[input]]
+description = "comprehensive"
+path = "crates/xtask/oracles/relup/src/comprehensive.relup"

@@ -21,29 +21,28 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-Phase 6 item 9 (`rizer-relup` scope doc) is the next chunk.
-Layer 3 view crate over `.relup` term shape (compiled release-
-upgrade scripts produced by `systools:make_relup/3`); inherits
-the rizer-appup pattern (`from_term`-only at v0.1, source-bytes
-deferred to rizer-erl-term v0.2). Definition of done: scope
-doc landed, skeleton + body under `crates/rizer-relup/`,
-real-fixture corpus regenerable via `cargo xtask
-gen-relup-fixtures`, all five gates green, chunk-boundary
-review passed, roadmap row flipped to `ready (v0.1)`.
+Phase 6 item 11 (`rizer-release` scope doc) is the next chunk.
+Layer 3 reader over OTP release artefacts -- `.rel` resource
+files (Erlang term files), `.script` / `.boot` (term files
+holding boot-script instructions), and possibly release tarball
+walking. Open design questions to resolve in the scope doc:
+which artefacts ship at v0.1 vs deferred; whether tarball
+walking lands in v0.1 or stays an explicit deferred entry; how
+this crate composes with `rizer-appup` and `rizer-relup` for
+release-handler-side analysis.
 
-`rizer-appup` v0.1 closed: 70 tests, fresh-eyes review verdict
-"ship after small fixes" addressed in same commit (BadAtom
-variant deleted as dead code, bignum overflow / delete_module
-3-tuple / ApplicationStartType::Temporary unit tests added,
-parse_suspend_target unwrap removed). Every documented
-Instruction variant exercised in unit + real-fixture corpus
-(kernel/stdlib/sasl/ssh OTP-shipped + handcrafted high-level
-+ handcrafted low-level).
+`rizer-relup` v0.1 closed: 55 tests, fresh-eyes review verdict
+"ship after small fixes" addressed in same commit (test_fixture
+_coverage extended to assert all 14 low-level variants, proptest
+generator extended to exercise both 2-tuple and 3-tuple
+code_change forms). Re-uses rizer-appup's per-variant struct
+types via same-layer DAG (ADR 0009); strict-subset
+`LowLevelInstruction` enum enforces the relup invariant by
+construction. `HighLevelInstructionInRelup` distinct error
+variant surfaces a real build-pipeline failure mode.
 
 ## Up next
 
-- Phase 6, item 10: `rizer-relup` skeleton + body.
-- Phase 6, item 11: `rizer-release` scope doc.
 - Phase 6, item 12: `rizer-release` skeleton + body.
 - Phase 6 close-out: cumulative review, doc audit, phase-
   boundary reflection (loop.md's five questions).

@@ -1211,6 +1211,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "rizer-relup"
+version = "0.0.0"
+dependencies = [
+ "proptest",
+ "rizer-appup",
+ "rizer-etf",
+ "rizer-symbols",
+ "serde",
+ "thiserror",
+ "toml 0.8.23",
+]
+
+[[package]]
 name = "rizer-rpc"
 version = "0.0.0"
 dependencies = [

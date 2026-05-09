@@ -63,6 +63,11 @@
 //!                              curated `.appup` source files in
 //!                              `oracles/appup/inputs.toml`. Requires OTP on PATH
 //!                              (pinned via `mise.toml`). See ADR 0008.
+//!   gen-relup-fixtures         Regenerate the rizer-relup fixture ETF files by
+//!                              driving `oracles/relup/probe.erl` against the
+//!                              curated `.relup` source files in
+//!                              `oracles/relup/inputs.toml`. Requires OTP on PATH
+//!                              (pinned via `mise.toml`). See ADR 0008.
 //!   gen-rpc-oracle             Regenerate the rizer-rpc differential oracle by
 //!                              driving `oracles/rpc/probe.erl` against real OTP
 //!                              `erl` subprocesses. The probe reuses the erldist
@@ -98,6 +103,7 @@ fn main() {
         Some("gen-rpc-oracle") => exit_on_err(oracle::gen_rpc_oracle()),
         Some("gen-spec-oracle") => exit_on_err(oracle::gen_spec_oracle()),
         Some("gen-appup-fixtures") => exit_on_err(oracle::gen_appup_fixtures()),
+        Some("gen-relup-fixtures") => exit_on_err(oracle::gen_relup_fixtures()),
         Some(unknown) => {
             eprintln!("unknown subcommand: {unknown}");
             usage();
@@ -120,7 +126,7 @@ fn exit_on_err(result: Result<(), String>) {
 fn usage() {
     eprintln!("usage: cargo xtask <subcommand>");
     eprintln!(
-        "available: preflight, check-layers, gen-atom-oracle, gen-elixir-module-oracle, gen-etf-oracle, gen-beam-format-oracle, gen-cookie-oracle, gen-erl-ast-oracle, gen-epmd-oracle, gen-erldist-oracle, gen-rpc-oracle, gen-spec-oracle, gen-appup-fixtures"
+        "available: preflight, check-layers, gen-atom-oracle, gen-elixir-module-oracle, gen-etf-oracle, gen-beam-format-oracle, gen-cookie-oracle, gen-erl-ast-oracle, gen-epmd-oracle, gen-erldist-oracle, gen-rpc-oracle, gen-spec-oracle, gen-appup-fixtures, gen-relup-fixtures"
     );
 }
 
@@ -207,6 +213,7 @@ fn layer_map() -> HashMap<&'static str, u32> {
         // Layer 3: project introspection, EPMD client, spec view,
         // structural BEAM-module diff, appup view.
         ("rizer-appup", 3),
+        ("rizer-relup", 3),
         ("rizer-beam-diff", 3),
         ("rizer-epmd", 3),
         ("rizer-spec", 3),

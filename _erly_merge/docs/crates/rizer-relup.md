@@ -1,6 +1,6 @@
 # rizer-relup
 
-Status: design (skeleton + body land next)
+Status: ready
 Release: v0.1
 Layer: 3 (see xtask layer map; depends on `rizer-symbols`,
 `rizer-etf`, and `rizer-appup` for the low-level instruction
