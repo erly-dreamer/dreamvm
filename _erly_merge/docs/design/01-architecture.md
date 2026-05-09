@@ -48,11 +48,13 @@ rizer-beam-diff   rizer-epmd   rizer-appup          <- layer 3: small diffs /
 rizer-app-resource                                  <- layer 3: .app/.app.src
 rizer-crashdump                                                  crash dump reader
 
+rizer-source           rizer-gleam-cache            <- layer 2: source CST /
+                                                                Gleam cache reader
+rizer-core-erlang      rizer-project                <- layer 3: Core Erlang AST /
+                                                                project layout
+
 (anticipated; land when shape and purpose are clear)
-   rizer-source, rizer-gleam-cache                  <- layer 2
-   rizer-project                                    <- layer 3
    rizer-trace-events                               <- layer 3
-   rizer-core-erlang                                <- layer 4
    rizer-types, rizer-callgraph, rizer-typesig,     <- layer 5+ (analysis,
    rizer-dataflow, rizer-rules, rizer-diagnostics,           deferred until
    rizer-checker                                            2nd consumer)

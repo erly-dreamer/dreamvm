@@ -349,3 +349,28 @@ information beyond what those structural assertions already verify.
 The `gen-gleam-cache-fixtures` xtask regenerates the fixture corpus
 when the pinned Gleam version bumps. This is the analog of
 `gen-<crate>-oracle` for this crate.
+
+## Why does `rizer-source` emit `"$gap"` entries in `kind_strings`?
+
+A consumer walking `kind_strings` from a `ParsedSource` encounters
+`"$gap"` entries alongside grammar-node kind strings (`module_attribute`,
+`function_clause`, etc.). What are these?
+
+**Answer.** Tree-sitter does not assign every source byte to a named
+node. Whitespace and comments between tokens are "extras" that the
+grammar may or may not attach to surrounding nodes; the bytes that
+remain unassigned have no slot in the rowan green tree unless we
+explicitly fill them. A tree with holes would violate the
+lossless round-trip invariant `SyntaxNode::text() == source`,
+which is the contract `rizer-source` guarantees.
+
+The fix is to emit a synthetic rowan token for each contiguous run
+of uncovered bytes. The kind string `"$gap"` names these tokens so
+consumers can distinguish them from real grammar nodes. Consumers
+walking `kind_strings` for grammar-level dispatch should filter
+`"$gap"` entries.
+
+The `$` prefix is intentional: no tree-sitter grammar node uses
+`$`-prefixed names, so there is no collision risk with any
+current or future grammar variant. Documented in the field doc on
+`ParsedSource::kind_strings` and in `docs/crates/rizer-source.md`.
