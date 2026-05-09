@@ -21,26 +21,38 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Phase 5 close-out / phase-boundary reflection.**
+**Phase 6, item 1: `rizer-spec` scope doc.**
 
-Phase 5 ships with `rizer-cluster` and `rizer-explorer` both at
-`ready (v0.1)`. The forcing-function contract held: friction
-discovered while wiring the explorer landed as scope-doc
-adjustments to `rizer-cluster` (e.g. `system_info` plural ->
-singular, `garbage_collection` field type widened for OTP 28+
-map-shaped values), not as local explorer hacks.
+Phase 5 closed with `rizer-cluster` and `rizer-explorer` both at
+`ready (v0.1)`. Phase-boundary checkpoint walked (loop.md step 6,
+five questions); findings routed: feedback memory captured the
+PM-skipped-review lesson; no ADRs earned this phase; roadmap
+unchanged. Validation-app forcing-function contract held twice
+(`rizer-cluster::system_info` plural -> singular,
+`garbage_collection` field type widened for OTP 28+).
 
-Loop step 6 phase-boundary checkpoint pending: walk the five
-phase-boundary questions in `loop.md` before pulling phase 6
-into Now.
+Phase 6 starts with `rizer-spec`: an Erlang `-spec` / `-type` /
+`-opaque` / `-nominal` / `-callback` view over `rizer-erl-ast`
+forms, plus a source-level pretty-printer. Output is a per-module
+spec database keyed on `rizer-symbols` identities. Tier 3 per the
+roadmap (consumes `rizer-erl-ast` and `rizer-symbols`).
+
+Definition of done for this scope-doc-only chunk:
+- `docs/crates/rizer-spec.md` lands with surface, out-of-scope
+  classification (out-of-domain vs deferred), test strategy,
+  performance budget, runtime stance, open questions.
+- Roadmap row flips from `not started` to `scope doc landed`.
+- No code yet; skeleton + body is item 2.
 
 ## Up next
 
-- Phase 6, item 1: `rizer-spec` scope doc (Erlang `-spec` /
-  `-type` / `-callback` parser + pretty-printer over
-  `rizer-erl-ast` forms). See `02-roadmap.md` phase 6.
-- Phase 6 in general: HCR safety primitives. Per-crate scope
-  docs land before skeletons.
+- Phase 6, item 2: `rizer-spec` skeleton + body.
+- Phase 6, item 3: `rizer-beam-diff` scope doc.
+- Phase 6, item 4: `rizer-beam-diff` skeleton + body.
+- Phase 6 continues with `rizer-spec-diff`, `rizer-appup`,
+  `rizer-relup`, `rizer-release` (see `02-roadmap.md`).
+- Pre-batch the next two scope docs before any skeletons land
+  if cross-cutting decisions surface.
 
 ## Eventually
 
