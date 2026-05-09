@@ -559,7 +559,7 @@ application surfaces.
 | `rizer-explorer`               | 9    | 5     | ready (v0.1) |
 | `rizer-spec`                   | 3    | 6     | ready (v0.1) |
 | `rizer-beam-diff`              | 3    | 6     | ready (v0.1) |
-| `rizer-spec-diff`              | 4    | 6     | not started |
+| `rizer-spec-diff`              | 4    | 6     | scope doc landed |
 | `rizer-appup`                  | 3    | 6     | not started |
 | `rizer-relup`                  | 3    | 6     | not started |
 | `rizer-release`                | 3    | 6     | not started |

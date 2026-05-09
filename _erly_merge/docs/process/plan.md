@@ -21,31 +21,19 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Phase 6, item 5: `rizer-spec-diff` scope doc.**
+**Phase 6, item 6: `rizer-spec-diff` skeleton + body.**
 
-`rizer-beam-diff` v0.1 landed at `ready`: full surface
-(`CompiledModule`, `from_parsed_beam`, `diff_modules`, all 13
-diff types, `BeamDiffError`), 24 inline + 3 real-fixture + 1
-proptest = 28 tests. Two real-fixture pairs (no-change +
-intentional-surface-deltas); third pair (OTP-version-bump)
-deferred to v0.2 with engineering reason. xtask
-`gen-beam-diff-fixtures` automation deferred to v0.2 (manual
-recipe in tests/fixtures/README.md).
+Phase 6 item 5 (rizer-spec-diff scope doc) is committed.
+Skeleton + body implements the scope doc surface: `diff_specs`,
+the per-axis diff types (`FunctionSpecDiff`, `TypeDeclDiff`,
+`CallbackDiff`, `OptionalCallbacksDiff`, `ExportedTypesDiff`),
+the simple subtyping predicate, and the classification matrix.
+Real-fixture corpus reuses `rizer-spec`'s OTP extracts plus
+synthetic deltas to exercise each diff variant.
 
-Phase 6 item 5 starts the signature-level diff:
-`rizer-spec-diff` consumes a `SpecDb` from each side of an
-upgrade and classifies each public function's signature change
-(unchanged, parameter-narrowed, parameter-widened,
-return-narrowed, return-widened, removed, added). Layer 4 per
-the roadmap (depends on `rizer-spec`). This chunk is the scope
-doc only -- skeleton + body lands as item 6.
-
-Definition of done for this scope-doc-only chunk:
-- `docs/crates/rizer-spec-diff.md` lands with surface,
-  out-of-scope classification (out-of-domain vs deferred), test
-  strategy, performance budget, runtime stance, open questions.
-- Roadmap row flips from `not started` to `scope doc landed`.
-- No code yet; skeleton + body is item 6.
+Definition of done is the rizer-spec-diff scope doc's
+"Definition of done for v0.1" verbatim;
+`docs/crates/rizer-spec-diff.md` is the contract.
 
 ## Up next
 
