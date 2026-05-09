@@ -1,0 +1,490 @@
+//! Unit tests: per-error-variant coverage and per-property happy-path tests.
+
+use rizer_app_resource::{AppResourceError, from_source_bytes, from_term};
+use rizer_etf::Term;
+use rizer_symbols::Atom;
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn atom(s: &str) -> Term {
+    Term::Atom(Atom::from_utf8(s.as_bytes()).unwrap())
+}
+
+fn charlist(s: &str) -> Term {
+    let elements: Vec<Term> = s.bytes().map(Term::SmallInteger).collect();
+    if elements.is_empty() {
+        Term::Nil
+    } else {
+        Term::List {
+            elements,
+            tail: Box::new(Term::Nil),
+        }
+    }
+}
+
+fn atom_list(names: &[&str]) -> Term {
+    let elements: Vec<Term> = names.iter().map(|s| atom(s)).collect();
+    if elements.is_empty() {
+        Term::Nil
+    } else {
+        Term::List {
+            elements,
+            tail: Box::new(Term::Nil),
+        }
+    }
+}
+
+fn tuple(elems: Vec<Term>) -> Term {
+    Term::Tuple(elems)
+}
+
+fn nil() -> Term {
+    Term::Nil
+}
+
+/// Build a minimal well-formed `{application, Name, []}` 3-tuple.
+fn minimal_app_tuple(name: &str) -> Term {
+    tuple(vec![atom("application"), atom(name), nil()])
+}
+
+/// Build a `{application, Name, Properties}` 3-tuple with specific properties.
+fn app_tuple(name: &str, props: Vec<Term>) -> Term {
+    let prop_list = if props.is_empty() {
+        nil()
+    } else {
+        Term::List {
+            elements: props,
+            tail: Box::new(Term::Nil),
+        }
+    };
+    tuple(vec![atom("application"), atom(name), prop_list])
+}
+
+fn kv(key: &str, val: Term) -> Term {
+    tuple(vec![atom(key), val])
+}
+
+// ---------------------------------------------------------------------------
+// Error variant: NotApplicationTuple
+// ---------------------------------------------------------------------------
+
+#[test]
+fn err_not_application_tuple_bare_atom() {
+    let term = atom("whatever");
+    assert_eq!(from_term(&term), Err(AppResourceError::NotApplicationTuple));
+}
+
+#[test]
+fn err_not_application_tuple_wrong_arity() {
+    let term = tuple(vec![atom("application"), atom("foo")]);
+    assert_eq!(from_term(&term), Err(AppResourceError::NotApplicationTuple));
+}
+
+#[test]
+fn err_not_application_tuple_wrong_tag() {
+    // First element is not the atom `application`.
+    let term = tuple(vec![atom("release"), atom("foo"), nil()]);
+    assert_eq!(from_term(&term), Err(AppResourceError::NotApplicationTuple));
+}
+
+#[test]
+fn err_not_application_tuple_integer_tag() {
+    let term = tuple(vec![Term::SmallInteger(1), atom("foo"), nil()]);
+    assert_eq!(from_term(&term), Err(AppResourceError::NotApplicationTuple));
+}
+
+// ---------------------------------------------------------------------------
+// Error variant: NameNotAtom
+// ---------------------------------------------------------------------------
+
+#[test]
+fn err_name_not_atom_string() {
+    let term = tuple(vec![atom("application"), charlist("foo"), nil()]);
+    assert_eq!(from_term(&term), Err(AppResourceError::NameNotAtom));
+}
+
+#[test]
+fn err_name_not_atom_integer() {
+    let term = tuple(vec![atom("application"), Term::SmallInteger(42), nil()]);
+    assert_eq!(from_term(&term), Err(AppResourceError::NameNotAtom));
+}
+
+// ---------------------------------------------------------------------------
+// Error variant: PropertiesNotList
+// ---------------------------------------------------------------------------
+
+#[test]
+fn err_properties_not_list_atom() {
+    let term = tuple(vec![atom("application"), atom("foo"), atom("bad")]);
+    assert_eq!(from_term(&term), Err(AppResourceError::PropertiesNotList));
+}
+
+#[test]
+fn err_properties_not_list_improper() {
+    let term = tuple(vec![
+        atom("application"),
+        atom("foo"),
+        Term::List {
+            elements: vec![kv("vsn", charlist("1.0"))],
+            tail: Box::new(atom("improper_tail")),
+        },
+    ]);
+    assert_eq!(from_term(&term), Err(AppResourceError::PropertiesNotList));
+}
+
+// ---------------------------------------------------------------------------
+// Error variant: PropertyNotKeyValue
+// ---------------------------------------------------------------------------
+
+#[test]
+fn err_property_not_key_value_bare_atom() {
+    let term = app_tuple("foo", vec![atom("not_a_kv")]);
+    assert_eq!(from_term(&term), Err(AppResourceError::PropertyNotKeyValue));
+}
+
+#[test]
+fn err_property_not_key_value_triple() {
+    let term = app_tuple(
+        "foo",
+        vec![tuple(vec![atom("k"), atom("v"), atom("extra")])],
+    );
+    assert_eq!(from_term(&term), Err(AppResourceError::PropertyNotKeyValue));
+}
+
+#[test]
+fn err_property_not_key_value_key_not_atom() {
+    // Key is an integer, not an atom.
+    let term = app_tuple("foo", vec![tuple(vec![Term::SmallInteger(1), nil()])]);
+    assert_eq!(from_term(&term), Err(AppResourceError::PropertyNotKeyValue));
+}
+
+// ---------------------------------------------------------------------------
+// Error variant: PropertyValueShape
+// ---------------------------------------------------------------------------
+
+#[test]
+fn err_modules_not_list() {
+    let term = app_tuple("foo", vec![kv("modules", charlist("not_a_list"))]);
+    match from_term(&term) {
+        Err(AppResourceError::PropertyValueShape { property, .. }) => {
+            assert_eq!(property, "modules");
+        }
+        other => panic!("expected PropertyValueShape for modules, got {other:?}"),
+    }
+}
+
+#[test]
+fn err_modules_non_atom_element() {
+    let bad_list = Term::List {
+        elements: vec![Term::SmallInteger(99)],
+        tail: Box::new(nil()),
+    };
+    let term = app_tuple("foo", vec![kv("modules", bad_list)]);
+    match from_term(&term) {
+        Err(AppResourceError::PropertyValueShape { property, .. }) => {
+            assert_eq!(property, "modules");
+        }
+        other => panic!("expected PropertyValueShape for modules, got {other:?}"),
+    }
+}
+
+#[test]
+fn err_description_not_charlist() {
+    let term = app_tuple("foo", vec![kv("description", atom("not_a_string"))]);
+    match from_term(&term) {
+        Err(AppResourceError::PropertyValueShape { property, .. }) => {
+            assert_eq!(property, "description");
+        }
+        other => panic!("expected PropertyValueShape for description, got {other:?}"),
+    }
+}
+
+#[test]
+fn err_vsn_not_charlist() {
+    let term = app_tuple("foo", vec![kv("vsn", Term::SmallInteger(1))]);
+    match from_term(&term) {
+        Err(AppResourceError::PropertyValueShape { property, .. }) => {
+            assert_eq!(property, "vsn");
+        }
+        other => panic!("expected PropertyValueShape for vsn, got {other:?}"),
+    }
+}
+
+#[test]
+fn err_mod_callback_not_tuple() {
+    let term = app_tuple("foo", vec![kv("mod", charlist("not_a_tuple"))]);
+    match from_term(&term) {
+        Err(AppResourceError::PropertyValueShape { property, .. }) => {
+            assert_eq!(property, "mod");
+        }
+        other => panic!("expected PropertyValueShape for mod, got {other:?}"),
+    }
+}
+
+#[test]
+fn err_api_funs_arity_overflow() {
+    // Arity 256 does not fit in u8.
+    let bad_entry = tuple(vec![atom("foo"), Term::Integer(256)]);
+    let api_list = Term::List {
+        elements: vec![bad_entry],
+        tail: Box::new(nil()),
+    };
+    let term = app_tuple("bar", vec![kv("api_funs", api_list)]);
+    match from_term(&term) {
+        Err(AppResourceError::PropertyValueShape { property, .. }) => {
+            assert_eq!(property, "api_funs");
+        }
+        other => panic!("expected PropertyValueShape for api_funs, got {other:?}"),
+    }
+}
+
+#[test]
+fn err_start_phases_not_list() {
+    let term = app_tuple("foo", vec![kv("start_phases", atom("not_a_list"))]);
+    match from_term(&term) {
+        Err(AppResourceError::PropertyValueShape { property, .. }) => {
+            assert_eq!(property, "start_phases");
+        }
+        other => panic!("expected PropertyValueShape for start_phases, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Error variant: SourceParse
+// ---------------------------------------------------------------------------
+
+#[test]
+fn err_source_parse_garbage() {
+    let result = from_source_bytes(b"this is not valid erlang !@#$");
+    match result {
+        Err(AppResourceError::SourceParse { detail }) => {
+            assert!(!detail.is_empty(), "SourceParse detail must not be empty");
+        }
+        other => panic!("expected SourceParse, got {other:?}"),
+    }
+}
+
+#[test]
+fn err_source_parse_empty() {
+    let result = from_source_bytes(b"");
+    assert!(
+        matches!(result, Err(AppResourceError::SourceParse { .. })),
+        "empty input should fail with SourceParse"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Happy-path: minimal app with empty property list
+// ---------------------------------------------------------------------------
+
+#[test]
+fn happy_minimal_empty_props() {
+    let term = minimal_app_tuple("myapp");
+    let app = from_term(&term).expect("minimal empty app parses");
+    assert_eq!(app.name.as_str(), "myapp");
+    assert!(app.description.is_none());
+    assert!(app.vsn.is_none());
+    assert!(app.modules.is_empty());
+    assert!(app.registered.is_empty());
+    assert!(app.applications.is_empty());
+    assert!(app.env.is_empty());
+    assert!(app.mod_callback.is_none());
+    assert!(app.start_phases.is_none());
+    assert!(app.included_applications.is_empty());
+    assert!(app.runtime_dependencies.is_empty());
+    assert!(app.api_funs.is_empty());
+    assert!(app.other.is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Happy-path: each typed property
+// ---------------------------------------------------------------------------
+
+#[test]
+fn happy_description() {
+    let term = app_tuple("foo", vec![kv("description", charlist("a test app"))]);
+    let app = from_term(&term).expect("description parses");
+    assert_eq!(app.description, Some("a test app".to_string()));
+}
+
+#[test]
+fn happy_vsn_placeholder() {
+    let term = app_tuple("foo", vec![kv("vsn", charlist("%VSN%"))]);
+    let app = from_term(&term).expect("vsn placeholder parses");
+    assert_eq!(app.vsn, Some("%VSN%".to_string()));
+}
+
+#[test]
+fn happy_modules_list() {
+    let term = app_tuple(
+        "foo",
+        vec![kv("modules", atom_list(&["foo_core", "foo_api"]))],
+    );
+    let app = from_term(&term).expect("modules list parses");
+    assert_eq!(app.modules.len(), 2);
+    assert_eq!(app.modules[0].as_str(), "foo_core");
+    assert_eq!(app.modules[1].as_str(), "foo_api");
+}
+
+#[test]
+fn happy_registered() {
+    let term = app_tuple("foo", vec![kv("registered", atom_list(&["foo_server"]))]);
+    let app = from_term(&term).expect("registered parses");
+    assert_eq!(app.registered.len(), 1);
+    assert_eq!(app.registered[0].as_str(), "foo_server");
+}
+
+#[test]
+fn happy_applications() {
+    let term = app_tuple(
+        "foo",
+        vec![kv("applications", atom_list(&["kernel", "stdlib"]))],
+    );
+    let app = from_term(&term).expect("applications parses");
+    assert_eq!(app.applications.len(), 2);
+}
+
+#[test]
+fn happy_env_proplist() {
+    let kv_entry = tuple(vec![atom("log_level"), atom("info")]);
+    let env_list = Term::List {
+        elements: vec![kv_entry],
+        tail: Box::new(nil()),
+    };
+    let term = app_tuple("foo", vec![kv("env", env_list)]);
+    let app = from_term(&term).expect("env proplist parses");
+    assert_eq!(app.env.len(), 1);
+    assert_eq!(app.env[0].0.as_str(), "log_level");
+}
+
+#[test]
+fn happy_mod_callback() {
+    let mod_val = tuple(vec![atom("foo_app"), nil()]);
+    let term = app_tuple("foo", vec![kv("mod", mod_val)]);
+    let app = from_term(&term).expect("mod callback parses");
+    let cb = app.mod_callback.expect("mod_callback should be Some");
+    assert_eq!(cb.module.as_str(), "foo_app");
+    assert!(cb.args.is_empty());
+}
+
+#[test]
+fn happy_mod_empty_list_is_none() {
+    // {mod, []} is the degenerate library shape -> mod_callback: None
+    let term = app_tuple("foo", vec![kv("mod", nil())]);
+    let app = from_term(&term).expect("{mod, []} parses");
+    assert!(
+        app.mod_callback.is_none(),
+        "{{mod, []}} should yield mod_callback: None"
+    );
+}
+
+#[test]
+fn happy_start_phases_undefined() {
+    let term = app_tuple("foo", vec![kv("start_phases", atom("undefined"))]);
+    let app = from_term(&term).expect("start_phases undefined parses");
+    assert!(app.start_phases.is_none());
+}
+
+#[test]
+fn happy_start_phases_list() {
+    let phase_entry = tuple(vec![atom("crypto"), nil()]);
+    let phases_list = Term::List {
+        elements: vec![phase_entry],
+        tail: Box::new(nil()),
+    };
+    let term = app_tuple("foo", vec![kv("start_phases", phases_list)]);
+    let app = from_term(&term).expect("start_phases list parses");
+    let phases = app.start_phases.expect("start_phases should be Some");
+    assert_eq!(phases.len(), 1);
+    assert_eq!(phases[0].phase.as_str(), "crypto");
+    assert!(phases[0].args.is_empty());
+}
+
+#[test]
+fn happy_included_applications() {
+    let term = app_tuple(
+        "foo",
+        vec![kv("included_applications", atom_list(&["bar"]))],
+    );
+    let app = from_term(&term).expect("included_applications parses");
+    assert_eq!(app.included_applications.len(), 1);
+    assert_eq!(app.included_applications[0].as_str(), "bar");
+}
+
+#[test]
+fn happy_runtime_dependencies() {
+    let dep_list = Term::List {
+        elements: vec![charlist("stdlib-4.0")],
+        tail: Box::new(nil()),
+    };
+    let term = app_tuple("foo", vec![kv("runtime_dependencies", dep_list)]);
+    let app = from_term(&term).expect("runtime_dependencies parses");
+    assert_eq!(app.runtime_dependencies, vec!["stdlib-4.0".to_string()]);
+}
+
+#[test]
+fn happy_api_funs() {
+    let entry = tuple(vec![atom("my_fun"), Term::SmallInteger(3)]);
+    let list = Term::List {
+        elements: vec![entry],
+        tail: Box::new(nil()),
+    };
+    let term = app_tuple("foo", vec![kv("api_funs", list)]);
+    let app = from_term(&term).expect("api_funs parses");
+    assert_eq!(app.api_funs.len(), 1);
+    assert_eq!(app.api_funs[0].0.as_str(), "my_fun");
+    assert_eq!(app.api_funs[0].1, 3);
+}
+
+#[test]
+fn happy_api_funs_arity_255() {
+    let entry = tuple(vec![atom("big"), Term::Integer(255)]);
+    let list = Term::List {
+        elements: vec![entry],
+        tail: Box::new(nil()),
+    };
+    let term = app_tuple("foo", vec![kv("api_funs", list)]);
+    let app = from_term(&term).expect("api_funs arity 255 parses");
+    assert_eq!(app.api_funs[0].1, 255);
+}
+
+#[test]
+fn happy_other_property() {
+    let term = app_tuple("foo", vec![kv("licenses", atom_list(&["apache2"]))]);
+    let app = from_term(&term).expect("other property parses");
+    assert_eq!(app.other.len(), 1);
+    assert_eq!(app.other[0].0.as_str(), "licenses");
+}
+
+// ---------------------------------------------------------------------------
+// Hand-crafted invalid fixture exercises PropertyValueShape
+// ---------------------------------------------------------------------------
+
+#[test]
+fn minimal_invalid_fixture_triggers_property_value_shape() {
+    let bytes = include_bytes!("fixtures/minimal_invalid.app.src");
+    let err = from_source_bytes(bytes).expect_err("invalid fixture must fail");
+    match err {
+        AppResourceError::PropertyValueShape { property, .. } => {
+            assert_eq!(
+                property, "modules",
+                "expected modules to be the bad property"
+            );
+        }
+        other => panic!("expected PropertyValueShape, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// source_bytes happy-path: parses a well-formed in-memory .app source
+// ---------------------------------------------------------------------------
+
+#[test]
+fn from_source_bytes_minimal() {
+    let src = b"{application, myapp, [{vsn, \"1.0\"}]}.";
+    let app = from_source_bytes(src).expect("minimal source parses");
+    assert_eq!(app.name.as_str(), "myapp");
+    assert_eq!(app.vsn, Some("1.0".to_string()));
+}

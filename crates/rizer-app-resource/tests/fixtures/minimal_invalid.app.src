@@ -1,0 +1,12 @@
+%% Hand-crafted fixture exercising AppResourceError::PropertyValueShape.
+%% The `modules` property is a string (charlist) rather than a list of atoms,
+%% which the parser must reject with a typed error.
+%%
+%% DO NOT edit without updating the corresponding unit test in tests/unit.rs.
+{application, bad_modules,
+ [{description, "invalid fixture"},
+  {vsn, "1.0"},
+  {modules, "not a list of atoms"},
+  {registered, []},
+  {applications, [kernel, stdlib]}
+ ]}.

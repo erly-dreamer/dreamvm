@@ -93,6 +93,10 @@
 //!                              exercises one finding category; regenerate when the
 //!                              OTP toolchain is bumped. Requires OTP (`erlc`) on PATH
 //!                              (pinned via `mise.toml`).
+//!   gen-app-resource-fixtures  Copy the curated OTP `.app.src` files into
+//!                              `crates/rizer-app-resource/tests/fixtures/`. Source
+//!                              paths come from `~/github/erlang/otp/lib/*/src/`. No
+//!                              OTP toolchain required -- the command copies text files.
 
 #![forbid(unsafe_code)]
 
@@ -124,6 +128,7 @@ fn main() {
         Some("gen-relup-fixtures") => exit_on_err(oracle::gen_relup_fixtures()),
         Some("gen-release-fixtures") => exit_on_err(oracle::gen_release_fixtures()),
         Some("gen-hcr-safety-fixtures") => exit_on_err(oracle::gen_hcr_safety_fixtures()),
+        Some("gen-app-resource-fixtures") => exit_on_err(oracle::gen_app_resource_fixtures()),
         Some(unknown) => {
             eprintln!("unknown subcommand: {unknown}");
             usage();
@@ -150,7 +155,7 @@ fn usage() {
          gen-etf-oracle, gen-beam-format-oracle, gen-cookie-oracle, gen-erl-ast-oracle, \
          gen-epmd-oracle, gen-erldist-oracle, gen-rpc-oracle, gen-spec-oracle, \
          gen-appup-fixtures, gen-relup-fixtures, gen-release-fixtures, gen-erl-term-oracle, \
-         gen-hcr-safety-fixtures"
+         gen-hcr-safety-fixtures, gen-app-resource-fixtures"
     );
 }
 
@@ -243,6 +248,7 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("rizer-beam-diff", 3),
         ("rizer-epmd", 3),
         ("rizer-spec", 3),
+        ("rizer-app-resource", 3),
         // Layer 4: distribution state machine and application-protocol crates.
         // rizer-rpc is a same-layer DAG above rizer-erldist per ADR 0009.
         // rizer-spec-diff is a same-layer sibling: signature-level diff over

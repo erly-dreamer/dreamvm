@@ -569,7 +569,7 @@ application surfaces.
 | `rizer-hcr-safety`             | 7    | 7     | ready (v0.1) |
 | `rizer-source`                 | 2    | 8     | anticipated |
 | `rizer-project`                | 3    | 8     | anticipated |
-| `rizer-app-resource`           | 3    | 8     | anticipated |
+| `rizer-app-resource`           | 3    | 7.5   | ready (v0.1)                |
 | `rizer-gleam-cache`            | 2    | 8     | anticipated |
 | `rizer-core-erlang`            | 4    | 8     | anticipated |
 | `rizer-crashdump`              | 3    | 9     | anticipated |

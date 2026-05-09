@@ -1,0 +1,322 @@
+//! Pretty-printer for `.app` resource values.
+//!
+//! Emits source-level Erlang -- the same shape OTP's `file:consult/1` would
+//! parse back. The output is a single period-terminated Erlang term suitable
+//! for writing to a `.app` or `.app.src` file.
+//!
+//! Contract: structural equivalence after re-parse (`from_source_bytes`
+//! on the output equals the input `App`), not byte-for-byte reproduction
+//! of any OTP-generated file.
+
+use rizer_etf::Term;
+use rizer_symbols::Atom;
+
+use crate::types::{App, ModCallback, StartPhase};
+
+// ---------------------------------------------------------------------------
+// Public entry point
+// ---------------------------------------------------------------------------
+
+/// Pretty-print an [`App`] as source-level Erlang.
+///
+/// The output is a single Erlang term
+/// `{application, Name, [Properties]}` terminated by a period, suitable
+/// for writing to a `.app` or `.app.src` file.
+///
+/// Rendering is total: every valid `App` produces well-formed output.
+/// Atom quoting follows `rizer_symbols::push_atom_name` (ADR 0004).
+/// Strings (description, vsn, runtime_dependencies) render as charlist
+/// string literals (`"text"`).
+pub fn render(app: &App) -> String {
+    let mut out = String::new();
+    out.push_str("{application, ");
+    push_atom(&mut out, &app.name);
+    out.push_str(",\n [\n");
+
+    let mut first = true;
+
+    macro_rules! sep {
+        () => {
+            if !first {
+                out.push_str(",\n");
+            }
+            first = false;
+        };
+    }
+
+    if let Some(desc) = &app.description {
+        sep!();
+        out.push_str("  {description, ");
+        push_string(&mut out, desc);
+        out.push('}');
+    }
+
+    if let Some(vsn) = &app.vsn {
+        sep!();
+        out.push_str("  {vsn, ");
+        push_string(&mut out, vsn);
+        out.push('}');
+    }
+
+    sep!();
+    out.push_str("  {modules, [");
+    push_atom_list_inner(&mut out, &app.modules);
+    out.push_str("]}");
+
+    sep!();
+    out.push_str("  {registered, [");
+    push_atom_list_inner(&mut out, &app.registered);
+    out.push_str("]}");
+
+    sep!();
+    out.push_str("  {applications, [");
+    push_atom_list_inner(&mut out, &app.applications);
+    out.push_str("]}");
+
+    sep!();
+    out.push_str("  {env, [");
+    push_proplist_inner(&mut out, &app.env);
+    out.push_str("]}");
+
+    if let Some(cb) = &app.mod_callback {
+        sep!();
+        push_mod_callback(&mut out, cb);
+    }
+
+    if let Some(phases) = &app.start_phases {
+        sep!();
+        push_start_phases(&mut out, phases);
+    }
+
+    if !app.included_applications.is_empty() {
+        sep!();
+        out.push_str("  {included_applications, [");
+        push_atom_list_inner(&mut out, &app.included_applications);
+        out.push_str("]}");
+    }
+
+    if !app.runtime_dependencies.is_empty() {
+        sep!();
+        out.push_str("  {runtime_dependencies, [");
+        push_string_list_inner(&mut out, &app.runtime_dependencies);
+        out.push_str("]}");
+    }
+
+    if !app.api_funs.is_empty() {
+        sep!();
+        out.push_str("  {api_funs, [");
+        push_api_funs_inner(&mut out, &app.api_funs);
+        out.push_str("]}");
+    }
+
+    for (key, val) in &app.other {
+        sep!();
+        out.push_str("  {");
+        push_atom(&mut out, key);
+        out.push_str(", ");
+        push_term(&mut out, val);
+        out.push('}');
+    }
+
+    out.push_str("\n ]}.");
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Property renderers
+// ---------------------------------------------------------------------------
+
+fn push_mod_callback(out: &mut String, cb: &ModCallback) {
+    out.push_str("  {mod, {");
+    push_atom(out, &cb.module);
+    out.push_str(", [");
+    push_term_list_inner(out, &cb.args);
+    out.push_str("]}}");
+}
+
+fn push_start_phases(out: &mut String, phases: &[StartPhase]) {
+    out.push_str("  {start_phases, [");
+    let mut first = true;
+    for phase in phases {
+        if !first {
+            out.push_str(", ");
+        }
+        first = false;
+        out.push('{');
+        push_atom(out, &phase.phase);
+        out.push_str(", [");
+        push_term_list_inner(out, &phase.args);
+        out.push_str("]}");
+    }
+    out.push_str("]}");
+}
+
+fn push_proplist_inner(out: &mut String, pairs: &[(Atom, Term)]) {
+    let mut first = true;
+    for (k, v) in pairs {
+        if !first {
+            out.push_str(", ");
+        }
+        first = false;
+        out.push('{');
+        push_atom(out, k);
+        out.push_str(", ");
+        push_term(out, v);
+        out.push('}');
+    }
+}
+
+fn push_atom_list_inner(out: &mut String, atoms: &[Atom]) {
+    let mut first = true;
+    for atom in atoms {
+        if !first {
+            out.push_str(", ");
+        }
+        first = false;
+        push_atom(out, atom);
+    }
+}
+
+fn push_term_list_inner(out: &mut String, terms: &[Term]) {
+    let mut first = true;
+    for term in terms {
+        if !first {
+            out.push_str(", ");
+        }
+        first = false;
+        push_term(out, term);
+    }
+}
+
+fn push_string_list_inner(out: &mut String, strings: &[String]) {
+    let mut first = true;
+    for s in strings {
+        if !first {
+            out.push_str(", ");
+        }
+        first = false;
+        push_string(out, s);
+    }
+}
+
+fn push_api_funs_inner(out: &mut String, funs: &[(Atom, u8)]) {
+    let mut first = true;
+    for (name, arity) in funs {
+        if !first {
+            out.push_str(", ");
+        }
+        first = false;
+        out.push('{');
+        push_atom(out, name);
+        out.push_str(", ");
+        out.push_str(&arity.to_string());
+        out.push('}');
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Atom printing
+// ---------------------------------------------------------------------------
+
+fn push_atom(out: &mut String, atom: &Atom) {
+    rizer_symbols::push_atom_name(out, atom.as_str());
+}
+
+// ---------------------------------------------------------------------------
+// String (charlist) printing
+// ---------------------------------------------------------------------------
+
+/// Emit `s` as an Erlang double-quoted string literal (charlist).
+fn push_string(out: &mut String, s: &str) {
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+}
+
+// ---------------------------------------------------------------------------
+// Generic Term printer
+//
+// Covers the shapes that realistically appear in .app property values:
+// atoms, integers, lists, tuples, binaries. For term shapes that cannot
+// appear in a well-formed .app file (Pid, Port, Ref, Export, NewFun, Map,
+// BitBinary), falls back to a placeholder that will cause a re-parse error
+// (round-trip property test will catch any regression here).
+// ---------------------------------------------------------------------------
+
+fn push_term(out: &mut String, term: &Term) {
+    match term {
+        Term::Atom(a) => push_atom(out, a),
+        Term::SmallInteger(n) => out.push_str(&n.to_string()),
+        Term::Integer(n) => out.push_str(&n.to_string()),
+        Term::BigInt(big) => {
+            use rizer_etf::Sign;
+            if big.sign == Sign::Negative {
+                out.push('-');
+            }
+            let mut val: u128 = 0;
+            for (i, &b) in big.digits.iter().enumerate() {
+                val |= (b as u128) << (8 * i);
+            }
+            out.push_str(&val.to_string());
+        }
+        Term::Float(f) => out.push_str(&f.value().to_string()),
+        Term::Nil => out.push_str("[]"),
+        Term::List { elements, tail } => {
+            out.push('[');
+            let mut first = true;
+            for elem in elements {
+                if !first {
+                    out.push_str(", ");
+                }
+                first = false;
+                push_term(out, elem);
+            }
+            if !matches!(tail.as_ref(), Term::Nil) {
+                out.push_str(" | ");
+                push_term(out, tail);
+            }
+            out.push(']');
+        }
+        Term::Tuple(elems) => {
+            out.push('{');
+            let mut first = true;
+            for elem in elems {
+                if !first {
+                    out.push_str(", ");
+                }
+                first = false;
+                push_term(out, elem);
+            }
+            out.push('}');
+        }
+        Term::Binary(bytes) => {
+            out.push_str("<<\"");
+            for &byte in bytes {
+                match byte {
+                    b'"' => out.push_str("\\\""),
+                    b'\\' => out.push_str("\\\\"),
+                    b'\n' => out.push_str("\\n"),
+                    b'\r' => out.push_str("\\r"),
+                    b'\t' => out.push_str("\\t"),
+                    32..=126 => out.push(byte as char),
+                    other => out.push_str(&format!("\\x{other:02X}")),
+                }
+            }
+            out.push_str("\">>");
+        }
+        other => {
+            out.push_str("<non-printable:");
+            out.push_str(crate::parse::term_type_name(other));
+            out.push('>');
+        }
+    }
+}
