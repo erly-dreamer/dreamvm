@@ -1,6 +1,6 @@
 # 0008: Differential testing and committed oracles
 
-Status: Accepted
+Status: Accepted (amended by ADR 0010 for view crates)
 Date: 2026-05-07
 
 ## Context

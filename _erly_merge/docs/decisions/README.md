@@ -30,6 +30,12 @@ one that links the old.
 - [0009](0009-same-layer-dags.md) -- Amends ADR 0001's sibling
   rule: same-layer DAGs are allowed; only upward deps are
   forbidden. Cargo already prevents cycles.
+- [0010](0010-view-crate-oracle-inheritance.md) -- Amends
+  ADR 0008. View crates inherit their oracle from upstream
+  format/protocol crates when their logic is structural
+  selection over already-validated inputs; they own an oracle
+  when they perform domain-specific interpretation with
+  format-decoder-equivalent bias risk.
 
 ## Format
 
