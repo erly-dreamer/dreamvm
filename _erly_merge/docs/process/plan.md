@@ -63,13 +63,11 @@ recorded.
   are now recorded as deferred in their scope docs with
   engineering-trigger language. These land when an additional
   consumer surfaces the need; no action required now.
-- **ADR 0010 pattern write-up.** Five view-crate exemplars
-  now carry the oracle-inheritance pattern (rizer-beam-diff,
-  rizer-spec-diff, rizer-appup, rizer-relup, rizer-release).
-  The ADR amendment was tracked in Open questions; still
-  pending a focused commit to elevate it from per-scope-doc
-  prose to a first-class ADR amendment. Earns its place when
-  the next view crate enters the roadmap.
+- *No active follow-on chunks queued.* Phase 8 stays
+  anticipated (no consumer profile yet) and the two phase-6
+  scope-doc gaps wait for forcing functions per the deferred
+  framing. Move items into *Now* when something earns
+  promotion.
 
 ## Eventually
 
@@ -93,14 +91,6 @@ runs.
   gaps across phases 3, 6, and 7. Trigger is a consumer that
   wants the SemVer / Hyrum's Law contract ADR 0007 names; none
   exists yet. Revisit when one appears.
-- **View-/diff-crate oracle-inheritance pattern (ADR 0008
-  amendment, now earned).** Five view-style crates shipped
-  without a dedicated differential oracle (rizer-beam-diff,
-  rizer-spec-diff, rizer-appup, rizer-relup, rizer-release),
-  each inheriting from oracle-backed upstream crates. Pattern
-  documented per-scope-doc only; ADR amendment earns its place
-  when the next view crate enters the roadmap. Tracked in
-  *Up next*.
 - **`LowLevelInstruction` consolidation.** rizer-relup
   defines a strict-subset enum to type-enforce the relup
   invariant; rizer-appup defines a unified enum carrying
