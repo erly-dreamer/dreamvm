@@ -1,0 +1,572 @@
+//! Unit tests for rizer-crashdump.
+//!
+//! Per-error-variant tests with hand-constructed invalid inputs,
+//! and per-typed-projection happy-path tests with hand-crafted
+//! minimal dump fragments.
+
+use rizer_crashdump::{CrashDumpError, from_bytes};
+
+// ===========================================================================
+// Error variant: InvalidUtf8
+// ===========================================================================
+
+#[test]
+fn invalid_utf8_returns_error() {
+    let mut bytes = b"=erl_crash_dump:0.5\n".to_vec();
+    bytes.push(0xFF); // invalid UTF-8 start byte
+    bytes.extend_from_slice(b"rest\n");
+    match from_bytes(&bytes) {
+        Err(CrashDumpError::InvalidUtf8 { offset }) => {
+            assert_eq!(
+                offset, 20,
+                "UTF-8 error should be at byte 20 (after the header line)"
+            );
+        }
+        other => panic!("expected InvalidUtf8, got: {:?}", other),
+    }
+}
+
+// ===========================================================================
+// Error variant: MissingHeader
+// ===========================================================================
+
+#[test]
+fn missing_header_when_no_crash_dump_tag() {
+    let bytes = b"This is not a crash dump\n=end\n";
+    match from_bytes(bytes) {
+        Err(CrashDumpError::MissingHeader) => {}
+        other => panic!("expected MissingHeader, got: {:?}", other),
+    }
+}
+
+#[test]
+fn empty_input_returns_missing_header() {
+    match from_bytes(b"") {
+        Err(CrashDumpError::MissingHeader) => {}
+        other => panic!("expected MissingHeader on empty input, got: {:?}", other),
+    }
+}
+
+// ===========================================================================
+// Error variant: MissingHeaderField
+// ===========================================================================
+
+#[test]
+fn missing_slogan_returns_error() {
+    let dump = b"=erl_crash_dump:0.5\n\
+                 Mon Jan  1 00:00:00 2025\n\
+                 System version: Erlang/OTP 28 [erts-16.2]\n\
+                 Atoms: 5\n\
+                 Calling Thread: scheduler:1\n\
+                 =end\n";
+    match from_bytes(dump) {
+        Err(CrashDumpError::MissingHeaderField { field: "slogan" }) => {}
+        other => panic!("expected MissingHeaderField{{slogan}}, got: {:?}", other),
+    }
+}
+
+#[test]
+fn missing_system_version_returns_error() {
+    let dump = b"=erl_crash_dump:0.5\n\
+                 Mon Jan  1 00:00:00 2025\n\
+                 Slogan: test\n\
+                 Atoms: 5\n\
+                 Calling Thread: scheduler:1\n\
+                 =end\n";
+    match from_bytes(dump) {
+        Err(CrashDumpError::MissingHeaderField {
+            field: "system_version",
+        }) => {}
+        other => panic!(
+            "expected MissingHeaderField{{system_version}}, got: {:?}",
+            other
+        ),
+    }
+}
+
+#[test]
+fn missing_atom_count_returns_error() {
+    let dump = b"=erl_crash_dump:0.5\n\
+                 Mon Jan  1 00:00:00 2025\n\
+                 Slogan: test\n\
+                 System version: Erlang/OTP 28\n\
+                 Calling Thread: scheduler:1\n\
+                 =end\n";
+    match from_bytes(dump) {
+        Err(CrashDumpError::MissingHeaderField {
+            field: "atom_count",
+        }) => {}
+        other => panic!(
+            "expected MissingHeaderField{{atom_count}}, got: {:?}",
+            other
+        ),
+    }
+}
+
+#[test]
+fn missing_triggering_thread_returns_error() {
+    let dump = b"=erl_crash_dump:0.5\n\
+                 Mon Jan  1 00:00:00 2025\n\
+                 Slogan: test\n\
+                 System version: Erlang/OTP 28\n\
+                 Atoms: 5\n\
+                 =end\n";
+    match from_bytes(dump) {
+        Err(CrashDumpError::MissingHeaderField {
+            field: "triggering_thread",
+        }) => {}
+        other => panic!(
+            "expected MissingHeaderField{{triggering_thread}}, got: {:?}",
+            other
+        ),
+    }
+}
+
+// ===========================================================================
+// Error variant: SectionShape
+// ===========================================================================
+
+#[test]
+fn invalid_atom_count_returns_section_shape() {
+    let dump = b"=erl_crash_dump:0.5\n\
+                 Mon Jan  1 00:00:00 2025\n\
+                 Slogan: test\n\
+                 System version: Erlang/OTP 28\n\
+                 Atoms: not_a_number\n\
+                 Calling Thread: scheduler:1\n\
+                 =end\n";
+    match from_bytes(dump) {
+        Err(CrashDumpError::SectionShape {
+            tag: "erl_crash_dump",
+            ..
+        }) => {}
+        other => panic!("expected SectionShape, got: {:?}", other),
+    }
+}
+
+#[test]
+fn invalid_memory_value_returns_section_shape() {
+    let dump = b"=erl_crash_dump:0.5\n\
+                 Mon Jan  1 00:00:00 2025\n\
+                 Slogan: test\n\
+                 System version: Erlang/OTP 28\n\
+                 Atoms: 5\n\
+                 Calling Thread: scheduler:1\n\
+                 =memory\n\
+                 total: not_a_number\n\
+                 =end\n";
+    match from_bytes(dump) {
+        Err(CrashDumpError::SectionShape { tag: "memory", .. }) => {}
+        other => panic!("expected SectionShape{{memory}}, got: {:?}", other),
+    }
+}
+
+// ===========================================================================
+// Error variant: TruncatedAtRequiredField
+// ===========================================================================
+
+#[test]
+fn truncated_dump_missing_slogan_returns_truncated_error() {
+    // Truncated: no =end marker, and slogan is absent.
+    let dump = b"=erl_crash_dump:0.5\n\
+                 Mon Jan  1 00:00:00 2025\n\
+                 System version: Erlang/OTP 28\n\
+                 Atoms: 5\n\
+                 Calling Thread: scheduler:1\n";
+    match from_bytes(dump) {
+        Err(CrashDumpError::TruncatedAtRequiredField { tag: "slogan" }) => {}
+        other => panic!(
+            "expected TruncatedAtRequiredField{{slogan}}, got: {:?}",
+            other
+        ),
+    }
+}
+
+// ===========================================================================
+// Happy-path: minimal valid dump
+// ===========================================================================
+
+fn minimal_dump() -> Vec<u8> {
+    b"=erl_crash_dump:0.5\n\
+      Mon Jan  1 00:00:00 2025\n\
+      Slogan: test crash\n\
+      System version: Erlang/OTP 28 [erts-16.2]\n\
+      Taints: \n\
+      Atoms: 5\n\
+      Calling Thread: scheduler:1\n\
+      =no_distribution\n\
+      =memory\n\
+      total: 100000\n\
+      processes: 20000\n\
+      system: 80000\n\
+      atom: 1000\n\
+      binary: 500\n\
+      code: 5000\n\
+      ets: 2000\n\
+      =atoms\n\
+      nonode@nohost\n\
+      erlang\n\
+      init\n\
+      test\n\
+      crash\n\
+      =end\n"
+        .to_vec()
+}
+
+#[test]
+fn minimal_dump_parses_header() {
+    let dump = minimal_dump();
+    let cd = from_bytes(&dump).expect("minimal dump should parse");
+    assert_eq!(cd.header.slogan, "test crash");
+    assert!(cd.header.system_version.contains("Erlang/OTP 28"));
+    assert_eq!(cd.header.atom_count, 5);
+    assert_eq!(cd.header.triggering_thread, "scheduler:1");
+    assert!(!cd.header.created.is_empty());
+}
+
+#[test]
+fn minimal_dump_is_not_truncated() {
+    let dump = minimal_dump();
+    let cd = from_bytes(&dump).expect("minimal dump should parse");
+    assert!(!cd.is_truncated());
+}
+
+#[test]
+fn dump_without_end_marker_is_truncated() {
+    let dump = b"=erl_crash_dump:0.5\n\
+                 Mon Jan  1 00:00:00 2025\n\
+                 Slogan: test\n\
+                 System version: Erlang/OTP 28\n\
+                 Atoms: 1\n\
+                 Calling Thread: scheduler:1\n\
+                 =no_distribution\n\
+                 =atoms\n\
+                 nonode@nohost\n";
+    let cd = from_bytes(dump).expect("truncated dump should still parse if header complete");
+    assert!(cd.is_truncated());
+}
+
+#[test]
+fn minimal_dump_memory_info() {
+    let dump = minimal_dump();
+    let cd = from_bytes(&dump).expect("minimal dump should parse");
+    assert_eq!(cd.memory.total, Some(100000));
+    assert_eq!(cd.memory.processes, Some(20000));
+    assert_eq!(cd.memory.system, Some(80000));
+    assert_eq!(cd.memory.atom, Some(1000));
+    assert_eq!(cd.memory.binary, Some(500));
+    assert_eq!(cd.memory.code, Some(5000));
+    assert_eq!(cd.memory.ets, Some(2000));
+}
+
+#[test]
+fn minimal_dump_atoms() {
+    let dump = minimal_dump();
+    let cd = from_bytes(&dump).expect("minimal dump should parse");
+    assert_eq!(cd.atoms.atoms.len(), 5);
+    assert_eq!(cd.atoms.atoms[0].as_str(), "nonode@nohost");
+    assert_eq!(cd.atoms.atoms[1].as_str(), "erlang");
+}
+
+#[test]
+fn minimal_dump_no_distribution() {
+    let dump = minimal_dump();
+    let cd = from_bytes(&dump).expect("minimal dump should parse");
+    assert!(cd.distribution.no_distribution);
+    assert!(cd.distribution.visible_nodes.is_empty());
+    assert!(cd.distribution.hidden_nodes.is_empty());
+}
+
+// ===========================================================================
+// Happy-path: distribution sections
+// ===========================================================================
+
+#[test]
+fn distribution_dump_parses_nodes() {
+    let dump = b"=erl_crash_dump:0.5\n\
+                 Mon Jan  1 00:00:00 2025\n\
+                 Slogan: dist test\n\
+                 System version: Erlang/OTP 28\n\
+                 Atoms: 2\n\
+                 Calling Thread: scheduler:1\n\
+                 =node:mynode@host1\n\
+                 =visible_node:peer1@host2\n\
+                 =visible_node:peer2@host3\n\
+                 =hidden_node:hidden1@host4\n\
+                 =not_connected:old1@host5\n\
+                 =atoms\n\
+                 mynode@host1\n\
+                 peer1@host2\n\
+                 =end\n";
+    let cd = from_bytes(dump).expect("distribution dump should parse");
+    assert!(!cd.distribution.no_distribution);
+    assert!(cd.distribution.local_node.is_some());
+    assert_eq!(cd.distribution.visible_nodes.len(), 2);
+    assert_eq!(cd.distribution.hidden_nodes.len(), 1);
+    assert_eq!(cd.distribution.not_connected_nodes.len(), 1);
+    assert_eq!(
+        cd.distribution.local_node.as_ref().unwrap().as_str(),
+        "mynode@host1"
+    );
+}
+
+// ===========================================================================
+// Happy-path: process section
+// ===========================================================================
+
+#[test]
+fn single_process_parses() {
+    let dump = b"=erl_crash_dump:0.5\n\
+                 Mon Jan  1 00:00:00 2025\n\
+                 Slogan: test\n\
+                 System version: Erlang/OTP 28\n\
+                 Atoms: 2\n\
+                 Calling Thread: scheduler:1\n\
+                 =no_distribution\n\
+                 =proc:<0.0.0>\n\
+                 State: Waiting\n\
+                 Name: init\n\
+                 Spawned as: erl_init:start/2\n\
+                 Message queue length: 0\n\
+                 Reductions: 1234\n\
+                 Stack+heap: 987\n\
+                 OldHeap: 233\n\
+                 =atoms\n\
+                 nonode@nohost\n\
+                 init\n\
+                 =end\n";
+    let cd = from_bytes(dump).expect("process dump should parse");
+    assert_eq!(cd.processes.processes.len(), 1);
+    let proc = &cd.processes.processes[0];
+    assert_eq!(
+        proc.registered_name.as_ref().map(|a| a.as_str()),
+        Some("init")
+    );
+    assert_eq!(proc.reductions, 1234);
+    assert_eq!(proc.heap_total_words, 987);
+    assert_eq!(proc.old_heap_words, Some(233));
+    assert_eq!(proc.message_queue_length, 0);
+
+    use rizer_crashdump::ProcessState;
+    assert_eq!(proc.state, ProcessState::Waiting);
+}
+
+// ===========================================================================
+// Happy-path: ETS section
+// ===========================================================================
+
+#[test]
+fn ets_table_parses() {
+    let dump = b"=erl_crash_dump:0.5\n\
+                 Mon Jan  1 00:00:00 2025\n\
+                 Slogan: test\n\
+                 System version: Erlang/OTP 28\n\
+                 Atoms: 2\n\
+                 Calling Thread: scheduler:1\n\
+                 =no_distribution\n\
+                 =ets:<0.10.0>\n\
+                 Slot: 1234\n\
+                 Table: my_table\n\
+                 Name: my_table\n\
+                 Objects: 42\n\
+                 Words: 1000\n\
+                 Type: set\n\
+                 Protection: public\n\
+                 =atoms\n\
+                 nonode@nohost\n\
+                 my_table\n\
+                 =end\n";
+    let cd = from_bytes(dump).expect("ETS dump should parse");
+    assert_eq!(cd.ets_tables.tables.len(), 1);
+    let tbl = &cd.ets_tables.tables[0];
+    assert_eq!(tbl.size, 42);
+    assert_eq!(tbl.memory_bytes, 8000); // 1000 words * 8
+    assert_eq!(tbl.table_type, "set");
+    assert_eq!(tbl.protection, "public");
+}
+
+// ===========================================================================
+// Happy-path: loaded modules
+// ===========================================================================
+
+#[test]
+fn loaded_modules_parse() {
+    let dump = b"=erl_crash_dump:0.5\n\
+                 Mon Jan  1 00:00:00 2025\n\
+                 Slogan: test\n\
+                 System version: Erlang/OTP 28\n\
+                 Atoms: 2\n\
+                 Calling Thread: scheduler:1\n\
+                 =no_distribution\n\
+                 =loaded_modules\n\
+                 Current code: 99999\n\
+                 Old code: 0\n\
+                 =mod:kernel\n\
+                 Current size: 50000\n\
+                 =mod:stdlib\n\
+                 Current size: 49999\n\
+                 =atoms\n\
+                 nonode@nohost\n\
+                 erlang\n\
+                 =end\n";
+    let cd = from_bytes(dump).expect("loaded modules dump should parse");
+    assert_eq!(cd.loaded_modules.total_bytes, 99999);
+    assert_eq!(cd.loaded_modules.modules.len(), 2);
+    assert_eq!(cd.loaded_modules.modules[0].module.as_str(), "kernel");
+    assert_eq!(cd.loaded_modules.modules[0].current_code_size, 50000);
+    assert_eq!(cd.loaded_modules.modules[0].old_code_size, None);
+}
+
+// ===========================================================================
+// Happy-path: port section
+// ===========================================================================
+
+#[test]
+fn port_parses() {
+    let dump = b"=erl_crash_dump:0.5\n\
+                 Mon Jan  1 00:00:00 2025\n\
+                 Slogan: test\n\
+                 System version: Erlang/OTP 28\n\
+                 Atoms: 2\n\
+                 Calling Thread: scheduler:1\n\
+                 =no_distribution\n\
+                 =port:#Port<0.5>\n\
+                 State: CONNECTED\n\
+                 Connected: <0.0.0>\n\
+                 Port controls forker process: forker\n\
+                 =atoms\n\
+                 nonode@nohost\n\
+                 erlang\n\
+                 =end\n";
+    let cd = from_bytes(dump).expect("port dump should parse");
+    assert_eq!(cd.ports.ports.len(), 1);
+    let port = &cd.ports.ports[0];
+    use rizer_crashdump::PortState;
+    assert_eq!(port.state, PortState::Connected);
+    assert!(port.connected_pid.is_some());
+}
+
+// ===========================================================================
+// Section index
+// ===========================================================================
+
+#[test]
+fn section_index_covers_all_tags() {
+    let dump = minimal_dump();
+    let cd = from_bytes(&dump).expect("minimal dump should parse");
+    let tags: Vec<&str> = cd
+        .sections
+        .sections
+        .iter()
+        .map(|s| s.tag.as_str())
+        .collect();
+    assert!(
+        tags.contains(&"erl_crash_dump"),
+        "should have erl_crash_dump section"
+    );
+    assert!(
+        tags.contains(&"no_distribution"),
+        "should have no_distribution section"
+    );
+    assert!(tags.contains(&"memory"), "should have memory section");
+    assert!(tags.contains(&"atoms"), "should have atoms section");
+    // =end is the termination sentinel and is intentionally excluded from
+    // the section list; `is_truncated()` is the consumer surface for it.
+    assert!(
+        !tags.contains(&"end"),
+        "=end sentinel must not appear in section list"
+    );
+}
+
+#[test]
+fn iter_sections_by_tag() {
+    let dump = minimal_dump();
+    let cd = from_bytes(&dump).expect("minimal dump should parse");
+    let memory_sections: Vec<_> = cd.sections.iter_sections("memory").collect();
+    assert_eq!(memory_sections.len(), 1);
+}
+
+#[test]
+fn body_at_returns_correct_bytes() {
+    let dump = minimal_dump();
+    let cd = from_bytes(&dump).expect("minimal dump should parse");
+    let mem_section = cd.sections.iter_sections("memory").next().unwrap();
+    let body = cd.sections.body_at(mem_section);
+    let body_str = std::str::from_utf8(body).unwrap();
+    assert!(
+        body_str.contains("total: 100000"),
+        "body should contain total memory line"
+    );
+}
+
+// ===========================================================================
+// Process state mapping
+// ===========================================================================
+
+#[test]
+fn process_state_running() {
+    use rizer_crashdump::ProcessState;
+    let dump = build_proc_dump("Running");
+    let cd = from_bytes(&dump).expect("should parse");
+    assert_eq!(cd.processes.processes[0].state, ProcessState::Running);
+}
+
+#[test]
+fn process_state_garbing() {
+    use rizer_crashdump::ProcessState;
+    let dump = build_proc_dump("Garbing");
+    let cd = from_bytes(&dump).expect("should parse");
+    assert_eq!(cd.processes.processes[0].state, ProcessState::Garbing);
+}
+
+#[test]
+fn process_state_other() {
+    use rizer_crashdump::ProcessState;
+    let dump = build_proc_dump("Futuristic");
+    let cd = from_bytes(&dump).expect("should parse");
+    match &cd.processes.processes[0].state {
+        ProcessState::Other(s) => assert_eq!(s, "Futuristic"),
+        other => panic!("expected Other, got {:?}", other),
+    }
+}
+
+fn build_proc_dump(state: &str) -> Vec<u8> {
+    format!(
+        "=erl_crash_dump:0.5\n\
+         Mon Jan  1 00:00:00 2025\n\
+         Slogan: test\n\
+         System version: Erlang/OTP 28\n\
+         Atoms: 1\n\
+         Calling Thread: scheduler:1\n\
+         =no_distribution\n\
+         =proc:<0.0.0>\n\
+         State: {state}\n\
+         =atoms\n\
+         nonode@nohost\n\
+         =end\n"
+    )
+    .into_bytes()
+}
+
+// ===========================================================================
+// CrashDumpError Display
+// ===========================================================================
+
+#[test]
+fn error_display_is_non_empty() {
+    let errs = [
+        CrashDumpError::InvalidUtf8 { offset: 42 },
+        CrashDumpError::MissingHeader,
+        CrashDumpError::MissingHeaderField { field: "slogan" },
+        CrashDumpError::SectionShape {
+            tag: "memory",
+            line: 3,
+            detail: "bad value".to_string(),
+        },
+        CrashDumpError::TruncatedAtRequiredField { tag: "slogan" },
+    ];
+    for err in &errs {
+        let msg = err.to_string();
+        assert!(!msg.is_empty(), "Display for {:?} should be non-empty", err);
+    }
+}

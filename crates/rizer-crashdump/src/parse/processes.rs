@@ -1,0 +1,131 @@
+//! Parser for `=proc:Pid` sections.
+
+use std::str::FromStr;
+
+use rizer_symbols::Atom;
+
+use super::pid_port::{parse_link_list, parse_mfa, parse_pid};
+use crate::error::CrashDumpError;
+use crate::types::{MonitorTarget, ProcessEntry, ProcessState, ProcessSummary};
+
+/// Build a `ProcessSummary` from the section list.
+pub fn parse_processes<'a>(
+    sections: &[crate::index::SectionRef],
+    source: &'a [u8],
+    local_node: &Atom,
+) -> Result<ProcessSummary<'a>, CrashDumpError> {
+    let mut processes: Vec<ProcessEntry<'a>> = Vec::new();
+
+    for section in sections.iter().filter(|s| s.tag == "proc") {
+        let Some(ref pid_str) = section.id else {
+            continue;
+        };
+
+        let pid = match parse_pid(pid_str, local_node) {
+            Some(p) => p,
+            None => continue,
+        };
+
+        let body_bytes = &source[section.body_offset..section.body_offset + section.body_len];
+        let body = std::str::from_utf8(body_bytes).expect("sub-slice of validated source");
+
+        let entry = parse_proc_body(pid, body, local_node)?;
+        processes.push(entry);
+    }
+
+    Ok(ProcessSummary { processes })
+}
+
+fn parse_proc_body<'a>(
+    pid: rizer_symbols::Pid,
+    body: &'a str,
+    local_node: &Atom,
+) -> Result<ProcessEntry<'a>, CrashDumpError> {
+    let mut registered_name: Option<Atom> = None;
+    let mut state = ProcessState::Other(String::new());
+    let mut spawned_as: Option<crate::types::MfaArgs<'a>> = None;
+    let mut message_queue_length: u32 = 0;
+    let mut heap_total_words: u64 = 0;
+    let mut old_heap_words: Option<u64> = None;
+    let mut links: Vec<rizer_symbols::Pid> = Vec::new();
+    let mut monitors: Vec<MonitorTarget> = Vec::new();
+    let mut reductions: u64 = 0;
+
+    // Walk raw lines to keep borrowed slices tied to `body`'s lifetime.
+    let mut remaining = body;
+    while !remaining.is_empty() {
+        let (line, rest) = match remaining.find('\n') {
+            Some(pos) => (&remaining[..pos], &remaining[pos + 1..]),
+            None => (remaining, ""),
+        };
+        remaining = rest;
+
+        let line = line.trim_end_matches('\r');
+        if line.starts_with('=') {
+            break;
+        }
+        let Some(colon_pos) = line.find(": ") else {
+            continue;
+        };
+        let key = &line[..colon_pos];
+        let val = &line[colon_pos + 2..];
+
+        match key {
+            "Name" => {
+                registered_name = Atom::from_str(val.trim_end()).ok();
+            }
+            "State" => {
+                state = parse_process_state(val.trim_end());
+            }
+            "Spawned as" => {
+                spawned_as = parse_mfa(val.trim_end(), local_node);
+            }
+            "Message queue length" => {
+                message_queue_length = val.trim_end().parse().unwrap_or(0);
+            }
+            "Stack+heap" => {
+                heap_total_words = val.trim_end().parse().unwrap_or(0);
+            }
+            "OldHeap" => {
+                old_heap_words = val.trim_end().parse().ok();
+            }
+            "Reductions" => {
+                reductions = val.trim_end().parse().unwrap_or(0);
+            }
+            "Link list" => {
+                let (l, m) = parse_link_list(val.trim_end(), local_node);
+                links = l;
+                monitors = m;
+            }
+            _ => {}
+        }
+    }
+
+    Ok(ProcessEntry {
+        pid,
+        registered_name,
+        state,
+        spawned_as,
+        message_queue_length,
+        heap_total_words,
+        old_heap_words,
+        links,
+        monitors,
+        reductions,
+    })
+}
+
+fn parse_process_state(s: &str) -> ProcessState {
+    // OTP emits "Garbing\n(limited info)" for Garbing in some versions;
+    // strip at first newline.
+    let s = s.split('\n').next().unwrap_or(s).trim();
+    match s {
+        "Running" => ProcessState::Running,
+        "Runnable" => ProcessState::Runnable,
+        "Waiting" => ProcessState::Waiting,
+        "Suspended" => ProcessState::Suspended,
+        "Garbing" => ProcessState::Garbing,
+        "Exiting" => ProcessState::Exiting,
+        other => ProcessState::Other(other.to_string()),
+    }
+}

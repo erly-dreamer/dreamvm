@@ -1,0 +1,48 @@
+=erl_crash_dump:0.5
+Sat May  9 12:00:00 2026
+Slogan: distribution test
+System version: Erlang/OTP 28 [erts-16.2] [source] [64-bit] [smp:4:4] [ds:4:4:10] [async-threads:1] [jit:ns]
+Taints:
+Atoms: 10
+Calling Thread: scheduler:1
+=node:testnode@localhost
+=visible_node:1
+Name: peer1@host1
+Controller: <0.10.0>
+=visible_node:2
+Name: peer2@host2
+Controller: <0.11.0>
+=hidden_node:3
+Name: hidden1@host3
+Controller: <0.12.0>
+=not_connected:4
+Name: old1@host4
+=memory
+total: 10000000
+processes: 2000000
+processes_used: 1900000
+system: 8000000
+atom: 100000
+atom_used: 90000
+binary: 5000
+code: 500000
+ets: 50000
+=loaded_modules
+Current code: 450000
+Old code: 0
+=mod:kernel
+Current size: 200000
+=mod:stdlib
+Current size: 250000
+=atoms
+testnode@localhost
+erlang
+init
+kernel
+stdlib
+lists
+io
+test
+distribution
+check
+=end

@@ -1,0 +1,26 @@
+[package]
+name = "rizer-crashdump"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "OTP erl_crash.dump reader for the rizer toolbox."
+
+# Layer 3: format reader, project-introspection tier (see
+# crates/xtask/src/main.rs::layer_map). Depends only on
+# `rizer-symbols` for identity types per ADR 0004. Sans-io per
+# ADR 0002. No salsa per ADR 0003. Surface declared in
+# `docs/crates/rizer-crashdump.md`.
+
+[dependencies]
+rizer-symbols = { path = "../rizer-symbols" }
+
+[dev-dependencies]
+proptest = "1.11.0"
+criterion = { version = "0.8.2", features = ["html_reports"] }
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+
+[[bench]]
+name = "from_bytes"
+harness = false

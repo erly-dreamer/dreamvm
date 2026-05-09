@@ -1,0 +1,160 @@
+//! Real-fixture tests for rizer-crashdump.
+//!
+//! Each test reads one of the committed crash dump fixtures and asserts
+//! shape invariants. These tests exercise the parser against real OTP output.
+
+use rizer_crashdump::from_bytes;
+
+fn read_fixture(name: &str) -> Vec<u8> {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(name);
+    std::fs::read(&path).unwrap_or_else(|e| panic!("failed to read fixture {:?}: {e}", path))
+}
+
+// ===========================================================================
+// minimal.dump
+// ===========================================================================
+
+#[test]
+fn minimal_dump_parses_without_error() {
+    let bytes = read_fixture("minimal.dump");
+    let cd = from_bytes(&bytes).expect("minimal.dump should parse without error");
+    assert_eq!(cd.header.slogan, "test crash", "slogan mismatch");
+    assert!(
+        cd.header.system_version.contains("OTP"),
+        "system_version should mention OTP"
+    );
+    assert!(cd.header.atom_count > 0, "atom_count should be positive");
+    assert!(
+        !cd.header.triggering_thread.is_empty(),
+        "triggering_thread should be non-empty"
+    );
+    assert!(!cd.header.created.is_empty(), "created should be non-empty");
+}
+
+#[test]
+fn minimal_dump_not_truncated() {
+    let bytes = read_fixture("minimal.dump");
+    let cd = from_bytes(&bytes).expect("minimal.dump should parse");
+    assert!(!cd.is_truncated(), "minimal.dump should have =end marker");
+}
+
+#[test]
+fn minimal_dump_has_processes() {
+    let bytes = read_fixture("minimal.dump");
+    let cd = from_bytes(&bytes).expect("minimal.dump should parse");
+    assert!(
+        !cd.processes.processes.is_empty(),
+        "minimal.dump should have at least one process"
+    );
+}
+
+#[test]
+fn minimal_dump_has_atoms() {
+    let bytes = read_fixture("minimal.dump");
+    let cd = from_bytes(&bytes).expect("minimal.dump should parse");
+    assert!(!cd.atoms.atoms.is_empty(), "minimal.dump should have atoms");
+}
+
+#[test]
+fn minimal_dump_memory_total_is_positive() {
+    let bytes = read_fixture("minimal.dump");
+    let cd = from_bytes(&bytes).expect("minimal.dump should parse");
+    assert!(
+        cd.memory.total.unwrap_or(0) > 0,
+        "memory.total should be positive"
+    );
+}
+
+#[test]
+fn minimal_dump_no_distribution() {
+    let bytes = read_fixture("minimal.dump");
+    let cd = from_bytes(&bytes).expect("minimal.dump should parse");
+    assert!(
+        cd.distribution.no_distribution,
+        "minimal.dump should have =no_distribution"
+    );
+    assert!(cd.distribution.visible_nodes.is_empty());
+    assert!(cd.distribution.hidden_nodes.is_empty());
+}
+
+#[test]
+fn minimal_dump_section_index_has_all_sections() {
+    let bytes = read_fixture("minimal.dump");
+    let cd = from_bytes(&bytes).expect("minimal.dump should parse");
+    let tags: std::collections::HashSet<&str> = cd
+        .sections
+        .sections
+        .iter()
+        .map(|s| s.tag.as_str())
+        .collect();
+    assert!(tags.contains("erl_crash_dump"));
+    assert!(tags.contains("atoms"));
+    assert!(tags.contains("memory"));
+}
+
+// ===========================================================================
+// with-many-processes.dump
+// ===========================================================================
+
+#[test]
+fn many_processes_dump_has_over_1000_processes() {
+    let bytes = read_fixture("with-many-processes.dump");
+    let cd = from_bytes(&bytes).expect("with-many-processes.dump should parse");
+    assert!(
+        cd.processes.processes.len() > 1000,
+        "expected > 1000 processes, got {}",
+        cd.processes.processes.len()
+    );
+}
+
+#[test]
+fn many_processes_dump_slogan() {
+    let bytes = read_fixture("with-many-processes.dump");
+    let cd = from_bytes(&bytes).expect("with-many-processes.dump should parse");
+    assert_eq!(cd.header.slogan, "many processes");
+}
+
+// ===========================================================================
+// with-distribution.dump (hand-crafted)
+// ===========================================================================
+
+#[test]
+fn distribution_dump_visible_nodes() {
+    let bytes = read_fixture("with-distribution.dump");
+    let cd = from_bytes(&bytes).expect("with-distribution.dump should parse");
+    assert!(
+        !cd.distribution.no_distribution,
+        "with-distribution.dump should NOT have =no_distribution"
+    );
+    assert_eq!(
+        cd.distribution.visible_nodes.len(),
+        2,
+        "expected 2 visible nodes"
+    );
+    assert_eq!(
+        cd.distribution.hidden_nodes.len(),
+        1,
+        "expected 1 hidden node"
+    );
+    assert_eq!(
+        cd.distribution.not_connected_nodes.len(),
+        1,
+        "expected 1 not_connected node"
+    );
+}
+
+#[test]
+fn distribution_dump_local_node() {
+    let bytes = read_fixture("with-distribution.dump");
+    let cd = from_bytes(&bytes).expect("with-distribution.dump should parse");
+    assert!(
+        cd.distribution.local_node.is_some(),
+        "local_node should be present"
+    );
+    assert_eq!(
+        cd.distribution.local_node.as_ref().unwrap().as_str(),
+        "testnode@localhost"
+    );
+}

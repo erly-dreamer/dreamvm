@@ -1,0 +1,97 @@
+# crashdump_oracle.toml -- committed differential oracle for rizer-crashdump
+#
+# DO NOT HAND-EDIT. Regenerate with:
+#   cargo xtask gen-crashdump-oracle
+#
+# OTP release: 28
+# Probe:       crates/xtask/oracles/crashdump/probe.erl
+# Fixtures:    crates/rizer-crashdump/tests/fixtures/
+#
+# Schema:
+#   [[entry]]
+#   fixture              -- fixture filename
+#   slogan               -- crash reason
+#   system_version       -- OTP system version string
+#   atom_count           -- number of atoms at crash time
+#   process_count        -- number of processes
+#   port_count           -- number of ports
+#   ets_table_count      -- number of ETS tables
+#   no_distribution      -- true if node was not in a cluster
+#   visible_node_count   -- visible peer nodes
+#   hidden_node_count    -- hidden peer nodes
+#   not_connected_count  -- not-connected peer nodes
+#   total_memory         -- total memory in bytes
+#   processes_memory     -- process heap memory in bytes
+#   system_memory        -- system memory in bytes
+#   atom_memory          -- atom table memory in bytes
+#   binary_memory        -- binary heap memory in bytes
+#   code_memory          -- code memory in bytes
+#   ets_memory           -- ETS memory in bytes
+#   loaded_module_count  -- number of loaded modules
+#   truncated            -- whether the dump lacks =end
+
+[[entry]]
+fixture = "minimal.dump"
+slogan = "test crash"
+system_version = "Erlang/OTP 28 [erts-16.2] [source] [64-bit] [smp:32:32] [ds:32:32:10] [async-threads:1] [jit:ns]"
+atom_count = 9984
+process_count = 43
+port_count = 1
+ets_table_count = 19
+no_distribution = true
+visible_node_count = 0
+hidden_node_count = 0
+not_connected_count = 0
+total_memory = 48916176
+processes_memory = 13785480
+system_memory = 35130696
+atom_memory = 277323
+binary_memory = 31968
+code_memory = 5531935
+ets_memory = 415880
+loaded_module_count = 107
+truncated = false
+
+[[entry]]
+fixture = "with-many-processes.dump"
+slogan = "many processes"
+system_version = "Erlang/OTP 28 [erts-16.2] [source] [64-bit] [smp:32:32] [ds:32:32:10] [async-threads:1] [jit:ns]"
+atom_count = 9984
+process_count = 1543
+port_count = 1
+ets_table_count = 19
+no_distribution = true
+visible_node_count = 0
+hidden_node_count = 0
+not_connected_count = 0
+total_memory = 53051552
+processes_memory = 17838648
+system_memory = 35212904
+atom_memory = 277323
+binary_memory = 8744
+code_memory = 5531935
+ets_memory = 415880
+loaded_module_count = 107
+truncated = false
+
+[[entry]]
+fixture = "with-distribution.dump"
+slogan = "distribution test"
+system_version = "Erlang/OTP 28 [erts-16.2] [source] [64-bit] [smp:4:4] [ds:4:4:10] [async-threads:1] [jit:ns]"
+atom_count = -1
+process_count = 0
+port_count = 0
+ets_table_count = 0
+no_distribution = false
+visible_node_count = 2
+hidden_node_count = 1
+not_connected_count = 1
+total_memory = 10000000
+processes_memory = 2000000
+system_memory = 8000000
+atom_memory = 100000
+binary_memory = 5000
+code_memory = 500000
+ets_memory = 50000
+loaded_module_count = 2
+truncated = false

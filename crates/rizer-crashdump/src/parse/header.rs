@@ -1,0 +1,111 @@
+//! Parser for the `=erl_crash_dump` header section.
+
+use crate::error::CrashDumpError;
+use crate::index::SectionRef;
+use crate::types::CrashDumpHeader;
+
+/// Extract header fields from the `=erl_crash_dump` section body.
+///
+/// The body starts with the creation-time line, then has `Key: Value`
+/// pairs for the remaining required fields.
+pub fn parse_header(
+    section: &SectionRef,
+    body: &str,
+    truncated: bool,
+) -> Result<CrashDumpHeader, CrashDumpError> {
+    let mut lines = body.lines();
+
+    // First line is the creation timestamp.
+    let created = lines
+        .next()
+        .map(|l| l.trim_end().to_string())
+        .filter(|l| !l.is_empty())
+        .ok_or(if truncated {
+            CrashDumpError::TruncatedAtRequiredField { tag: "created" }
+        } else {
+            CrashDumpError::MissingHeaderField { field: "created" }
+        })?;
+
+    let mut slogan_parts: Vec<&str> = Vec::new();
+    let mut system_version: Option<String> = None;
+    let mut atom_count_str: Option<String> = None;
+    let mut triggering_thread: Option<String> = None;
+
+    for line in lines {
+        if let Some(val) = line.strip_prefix("System version: ") {
+            system_version = Some(val.trim_end().to_string());
+        } else if let Some(val) = line.strip_prefix("Slogan: ") {
+            slogan_parts.push(val);
+        } else if line.starts_with("Compiled: ") || line.starts_with("Taints: ") {
+            // Older OTP fields; skip.
+        } else if let Some(val) = line.strip_prefix("Atoms: ") {
+            atom_count_str = Some(val.trim_end().to_string());
+        } else if let Some(val) = line.strip_prefix("Calling Thread: ") {
+            triggering_thread = Some(val.trim_end().to_string());
+        } else if line.starts_with('=') {
+            break;
+        } else if system_version.is_none() && !slogan_parts.is_empty() {
+            // Continuation of a multi-line slogan.
+            slogan_parts.push(line);
+        }
+    }
+
+    let slogan = slogan_parts.join("\n");
+
+    let slogan = if slogan.is_empty() {
+        return Err(if truncated {
+            CrashDumpError::TruncatedAtRequiredField { tag: "slogan" }
+        } else {
+            CrashDumpError::MissingHeaderField { field: "slogan" }
+        });
+    } else {
+        slogan
+    };
+
+    let system_version = system_version.ok_or(if truncated {
+        CrashDumpError::TruncatedAtRequiredField {
+            tag: "system_version",
+        }
+    } else {
+        CrashDumpError::MissingHeaderField {
+            field: "system_version",
+        }
+    })?;
+
+    let atom_count = match atom_count_str {
+        Some(ref s) => s.parse::<u32>().map_err(|_| CrashDumpError::SectionShape {
+            tag: "erl_crash_dump",
+            line: 0,
+            detail: format!("Atoms field is not a valid u32: {:?}", s),
+        })?,
+        None => {
+            return Err(if truncated {
+                CrashDumpError::TruncatedAtRequiredField { tag: "atom_count" }
+            } else {
+                CrashDumpError::MissingHeaderField {
+                    field: "atom_count",
+                }
+            });
+        }
+    };
+
+    let triggering_thread = triggering_thread.ok_or(if truncated {
+        CrashDumpError::TruncatedAtRequiredField {
+            tag: "triggering_thread",
+        }
+    } else {
+        CrashDumpError::MissingHeaderField {
+            field: "triggering_thread",
+        }
+    })?;
+
+    let _ = section; // section.id carries the version string; not needed here.
+
+    Ok(CrashDumpHeader {
+        created,
+        slogan,
+        system_version,
+        atom_count,
+        triggering_thread,
+    })
+}

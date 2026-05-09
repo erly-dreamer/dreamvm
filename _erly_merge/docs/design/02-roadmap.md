@@ -572,7 +572,7 @@ application surfaces.
 | `rizer-app-resource`           | 3    | 7.5   | ready (v0.1)                |
 | `rizer-gleam-cache`            | 2    | 8     | anticipated |
 | `rizer-core-erlang`            | 4    | 8     | anticipated |
-| `rizer-crashdump`              | 3    | 9     | anticipated |
+| `rizer-crashdump`              | 3    | 7.5   | ready (v0.1)                |
 | `rizer-trace-events`           | 3    | 9     | anticipated |
 | `rizer-types`                  | 5    | 10    | anticipated (deferred until 2nd consumer) |
 | `rizer-callgraph` ...          | 5+   | 10    | anticipated (deferred until 2nd consumer) |

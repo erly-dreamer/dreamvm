@@ -97,6 +97,18 @@
 //!                              `crates/rizer-app-resource/tests/fixtures/`. Source
 //!                              paths come from `~/github/erlang/otp/lib/*/src/`. No
 //!                              OTP toolchain required -- the command copies text files.
+//!   gen-crashdump-fixtures     Generate the rizer-crashdump test fixture crash dumps.
+//!                              Spins up ephemeral OTP nodes with `-noshell`, triggers
+//!                              `erlang:halt/1`, and copies the resulting erl_crash.dump
+//!                              files into `crates/rizer-crashdump/tests/fixtures/`.
+//!                              Requires OTP (`erl`) on PATH (pinned via `mise.toml`).
+//!   gen-crashdump-oracle       Regenerate the rizer-crashdump differential oracle by
+//!                              driving `oracles/crashdump/probe.erl` against each
+//!                              fixture in `crates/rizer-crashdump/tests/fixtures/`.
+//!                              Emits a TOML digest of per-fixture header, process,
+//!                              port, ETS, distribution, and memory fields. Requires
+//!                              OTP (`escript`) on PATH (pinned via `mise.toml`).
+//!                              See ADR 0008.
 
 #![forbid(unsafe_code)]
 
@@ -129,6 +141,8 @@ fn main() {
         Some("gen-release-fixtures") => exit_on_err(oracle::gen_release_fixtures()),
         Some("gen-hcr-safety-fixtures") => exit_on_err(oracle::gen_hcr_safety_fixtures()),
         Some("gen-app-resource-fixtures") => exit_on_err(oracle::gen_app_resource_fixtures()),
+        Some("gen-crashdump-fixtures") => exit_on_err(oracle::gen_crashdump_fixtures()),
+        Some("gen-crashdump-oracle") => exit_on_err(oracle::gen_crashdump_oracle()),
         Some(unknown) => {
             eprintln!("unknown subcommand: {unknown}");
             usage();
@@ -155,7 +169,8 @@ fn usage() {
          gen-etf-oracle, gen-beam-format-oracle, gen-cookie-oracle, gen-erl-ast-oracle, \
          gen-epmd-oracle, gen-erldist-oracle, gen-rpc-oracle, gen-spec-oracle, \
          gen-appup-fixtures, gen-relup-fixtures, gen-release-fixtures, gen-erl-term-oracle, \
-         gen-hcr-safety-fixtures, gen-app-resource-fixtures"
+         gen-hcr-safety-fixtures, gen-app-resource-fixtures, gen-crashdump-fixtures, \
+         gen-crashdump-oracle"
     );
 }
 
@@ -249,6 +264,7 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("rizer-epmd", 3),
         ("rizer-spec", 3),
         ("rizer-app-resource", 3),
+        ("rizer-crashdump", 3),
         // Layer 4: distribution state machine and application-protocol crates.
         // rizer-rpc is a same-layer DAG above rizer-erldist per ADR 0009.
         // rizer-spec-diff is a same-layer sibling: signature-level diff over

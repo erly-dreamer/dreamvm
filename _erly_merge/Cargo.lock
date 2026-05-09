@@ -1165,6 +1165,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "rizer-crashdump"
+version = "0.1.0"
+dependencies = [
+ "criterion 0.8.2",
+ "proptest",
+ "rizer-symbols",
+ "serde",
+ "toml 0.8.23",
+]
+
+[[package]]
 name = "rizer-epmd"
 version = "0.0.0"
 dependencies = [
