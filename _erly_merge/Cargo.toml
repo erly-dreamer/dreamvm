@@ -28,6 +28,7 @@ members = [
     "crates/rizer-hcr-safety",
     "crates/rizer-app-resource",
     "crates/rizer-crashdump",
+    "crates/rizer-gleam-cache",
     # All crates -- foundation, application, and build-time tooling --
     # live in `crates/` and are added here as they come online. Each
     # runtime crate must also appear in the xtask layer map; build-time
@@ -51,3 +52,5 @@ thiserror = "2.0"
 flate2 = "1"
 # tar is used by rizer-release for OTP release tarball walking.
 tar = "0.4"
+# capnp is the Cap'n Proto Rust runtime used by rizer-gleam-cache.
+capnp = "0.25"

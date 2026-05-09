@@ -463,11 +463,13 @@ diarizer's loader.
 
 Shipped in phase 7.5. See that section above.
 
-### `rizer-gleam-cache`
+### `rizer-gleam-cache` (v0.1 ready)
 
-Parser for Gleam's build cache files. Modeled on diarizer's
-`GleamCacheFile`. Lands only if a Gleam-targeting consumer needs
-it; otherwise stays anticipated.
+Parser for Gleam per-module type cache files (`.cache`, Cap'n Proto
+packed framing). Surfaces `ModuleInterface` with types, values,
+accessors, and cross-module references. Vendored schema from Gleam
+1.15.0; five committed fixtures; determinism property tests.
+See `docs/crates/rizer-gleam-cache.md`.
 
 ### `rizer-core-erlang`
 
@@ -589,7 +591,7 @@ application surfaces.
 | `rizer-source`                 | 2    | 8     | anticipated |
 | `rizer-project`                | 3    | 8     | anticipated |
 | `rizer-app-resource`           | 3    | 7.5   | ready (v0.1)                |
-| `rizer-gleam-cache`            | 2    | 8     | anticipated |
+| `rizer-gleam-cache`            | 2    | 8     | ready (v0.1) |
 | `rizer-core-erlang`            | 4    | 8     | anticipated |
 | `rizer-crashdump`              | 3    | 7.5   | ready (v0.1)                |
 | `rizer-trace-events`           | 3    | 9     | anticipated |

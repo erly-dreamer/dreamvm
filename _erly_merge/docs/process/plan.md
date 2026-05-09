@@ -21,44 +21,46 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Phase 7.5 complete.** Focused-toolbox follow-on ships: two new
-crates, their cumulative review, and the review followups.
+**Phase 8 in progress.** Source-analysis foundations: focused
+crates with clear shape, purpose, and notional consumer profile
+(language servers, static analyzers, deployment tooling, forensic
+inspectors). Per `docs/stewardship/scope-and-completeness.md`,
+the bar for adding a crate is clear shape + purpose + notional
+consumer profile -- a *named* external consumer is not required.
+All four phase-8 candidates clear that bar and have stayed
+anticipated long enough; building them out now.
 
-What landed in phase 7.5:
-- `rizer-app-resource` (layer 3): `.app` / `.app.src` parser.
-  ApplicationResource struct, five field extractors, real-fixture
-  oracle against the pinned OTP toolchain.
-- `rizer-crashdump` (layer 3): `erl_crash.dump` reader. Full
-  section index, typed projections for header, atoms, processes,
-  ports, ETS tables, distribution, memory. Differential oracle
-  (`gen-crashdump-oracle`) against crashdump_viewer. Seven memory
-  fields asserted.
-- `BehavioursDiff` per-side membership fields recorded as deferred
-  in rizer-beam-diff scope doc.
-- Phase-7.5 cumulative review followups: `MonitorTarget`
-  consolidated into rizer-symbols (ADR 0004); oracle test asserts
-  all 7 memory fields; with-distribution.dump self-referential
-  oracle limitation documented; rizer-hcr-safety layer line
-  corrected; architecture and roadmap docs updated; discipline
-  lessons in by-design and ADR 0011 amendment.
+Phase-8 crates to land:
+- `rizer-gleam-cache` (layer 2): **shipped.** Parser for Gleam
+  per-module type cache files (Cap'n Proto packed framing).
+  Vendored schema from Gleam 1.15.0; five reproducible fixtures
+  built from committed `.gleam` sources; nested-shape and field-
+  presence assertions; parse-path InvalidUtf8 trigger test. See
+  `docs/crates/rizer-gleam-cache.md`.
+- `rizer-core-erlang` (layer 4). Core Erlang AST plus lifter
+  from `rizer-erl-ast`. Bounded by OTP `cerl.erl`.
+- `rizer-source` (layer 2). Tree-sitter wrappers + rowan trees
+  for Erlang / Elixir / Gleam. Substrate for spans and editor
+  responsiveness; not the analysis substrate (BEAM bytes are).
+- `rizer-project` (layer 3). Mix / rebar3 / Gleam project layout
+  discovery via probe-tool approach. Depends on `rizer-source`.
+
+Cadence per crate: PM-written scope doc, Sonnet implementation,
+fresh-eyes chunk-boundary review, followups in the same commit,
+status flip to ready. Phase-8 cumulative review at the end.
 
 ## Up next
 
-- **Phase 8 scoping.** `rizer-source`, `rizer-project`,
-  `rizer-core-erlang`, and optionally `rizer-gleam-cache` stay
-  anticipated until a static-analyzer-shaped consumer surfaces the
-  need. No implementation without a scope doc and a clear consumer
-  profile per the stewardship discipline.
-- **Phase-6 scope-doc gap follow-on** (small): the
+- **Phase 8 cumulative review.** Cross-chunk audit after the
+  four crates land. Same discipline as phase-7.5: ADR 0004
+  consolidation candidates, doc drift, by-design candidates,
+  ADR amendments earned.
+- **Phase-6 scope-doc deferred follow-ons** (small): the
   rizer-spec-diff per-position consumer-facing data and the
-  rizer-beam-diff BehavioursDiff per-side membership fields
-  are recorded as deferred in their scope docs with
-  engineering-trigger language. These land when an additional
-  consumer surfaces the need; no action required now.
-- *No active follow-on chunks queued.* Phase 8 stays
-  anticipated (no consumer profile yet) and the two phase-6
-  scope-doc gaps wait for forcing functions. Move items into
-  *Now* when something earns promotion.
+  rizer-beam-diff BehavioursDiff per-side classification.
+  These wait for a typing-lattice consumer (rizer-spec-diff)
+  and additional rizer-beam-diff consumers respectively. No
+  action this phase.
 
 ## Eventually
 

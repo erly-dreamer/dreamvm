@@ -102,6 +102,13 @@
 //!                              `erlang:halt/1`, and copies the resulting erl_crash.dump
 //!                              files into `crates/rizer-crashdump/tests/fixtures/`.
 //!                              Requires OTP (`erl`) on PATH (pinned via `mise.toml`).
+//!   gen-gleam-cache-fixtures   Regenerate the rizer-gleam-cache real-fixture corpus.
+//!                              Copies gleam_stdlib_option.cache and gleam_stdlib_result.cache
+//!                              from kess-gleam's build artefacts, then builds the three
+//!                              hand-crafted fixture projects (external, internal, records)
+//!                              via `gleam build` in /tmp and copies the resulting .cache
+//!                              files into `crates/rizer-gleam-cache/tests/fixtures/`.
+//!                              Requires Gleam 1.15.x on PATH (mise-pinned).
 //!   gen-crashdump-oracle       Regenerate the rizer-crashdump differential oracle by
 //!                              driving `oracles/crashdump/probe.erl` against each
 //!                              fixture in `crates/rizer-crashdump/tests/fixtures/`.
@@ -143,6 +150,7 @@ fn main() {
         Some("gen-app-resource-fixtures") => exit_on_err(oracle::gen_app_resource_fixtures()),
         Some("gen-crashdump-fixtures") => exit_on_err(oracle::gen_crashdump_fixtures()),
         Some("gen-crashdump-oracle") => exit_on_err(oracle::gen_crashdump_oracle()),
+        Some("gen-gleam-cache-fixtures") => exit_on_err(oracle::gen_gleam_cache_fixtures()),
         Some(unknown) => {
             eprintln!("unknown subcommand: {unknown}");
             usage();
@@ -170,7 +178,7 @@ fn usage() {
          gen-epmd-oracle, gen-erldist-oracle, gen-rpc-oracle, gen-spec-oracle, \
          gen-appup-fixtures, gen-relup-fixtures, gen-release-fixtures, gen-erl-term-oracle, \
          gen-hcr-safety-fixtures, gen-app-resource-fixtures, gen-crashdump-fixtures, \
-         gen-crashdump-oracle"
+         gen-crashdump-oracle, gen-gleam-cache-fixtures"
     );
 }
 
@@ -250,11 +258,12 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("rizer-symbols", 1),
         // Layer 2: format / auth readers (same-layer DAGs allowed
         // per ADR 0009; rizer-beam-format consumes rizer-etf).
-        ("rizer-etf", 2),
         ("rizer-beam-format", 2),
         ("rizer-cookie", 2),
         ("rizer-erl-ast", 2),
         ("rizer-erl-term", 2),
+        ("rizer-etf", 2),
+        ("rizer-gleam-cache", 2),
         // Layer 3: project introspection, EPMD client, spec view,
         // structural BEAM-module diff, appup view, release walker.
         ("rizer-appup", 3),
