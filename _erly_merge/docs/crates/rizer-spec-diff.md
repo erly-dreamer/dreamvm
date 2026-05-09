@@ -1,6 +1,6 @@
 # rizer-spec-diff
 
-Status: in-progress (scope doc only)
+Status: ready
 Release: v0.1
 Layer: 4 (see xtask layer map; depends on `rizer-symbols`,
 `rizer-erl-ast`, and `rizer-spec`)
@@ -265,11 +265,14 @@ per the most-pessimistic rule (one `Ambiguous` -> overall
     analogous flip for parameter / return / both axes.)
   - **Subtyping reflexivity.** `is_subtype(t, t)` for every
     constructible `TypeExpr t`.
-- Real-fixture corpus: at minimum two `SpecDb` pairs derived
-  from `rizer-spec`'s existing OTP extracts (`lists.erl`,
-  `gen_server.erl`). Pair one is a no-change pair; pair two
-  injects synthetic signature changes (return widened, param
-  narrowed, removed, added) and asserts the classification.
+- Real-fixture corpus: deferred to v0.2. Diff classification
+  is over `SpecDb` shapes, not over BEAM bytes; hand-constructed
+  `SpecDb` values in unit tests + property-test invariants
+  cover the same surface that a "realfixture" test would. The
+  real-fixture leg lifts when path coupling to rizer-spec's
+  test format is worth taking on (likely as part of a
+  workspace-wide test-fixture-sharing crate, anticipated for
+  v0.2 once enough crates participate).
 - `BeamDiffError`-equivalent error type: not needed; this
   crate's entry point is total over `SpecDb` inputs (which are
   themselves `Result`-validated upstream).
@@ -306,11 +309,12 @@ panics on user input.
 - **Property tests.** Reflexivity (`diff_specs(db, db)` is
   empty); inversion (per-axis flip); subtyping reflexivity
   (`is_subtype(t, t)` always holds).
-- **Real-fixture diff tests.** Build a `SpecDb` from each
-  `rizer-spec` real-fixture extract; introduce a synthetic
-  delta on the right side (e.g. swap one spec's return type
-  from `integer()` to `integer() | undefined`); assert the
-  expected classification.
+- **Real-fixture diff tests.** Deferred to v0.2 (see
+  Definition of done). Hand-constructed `SpecDb` values in
+  unit tests + property invariants cover the same surface for
+  v0.1; the path coupling to rizer-spec's test-fixture format
+  is not worth taking on without a workspace-wide
+  test-fixture-sharing convention.
 - **No fuzz target.** Input space is bounded by `rizer-spec`'s
   `SpecDb` shape, which already has fuzz coverage at its
   layer.

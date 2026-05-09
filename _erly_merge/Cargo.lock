@@ -1222,6 +1222,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "rizer-spec-diff"
+version = "0.0.0"
+dependencies = [
+ "proptest",
+ "rizer-erl-ast",
+ "rizer-spec",
+ "rizer-symbols",
+]
+
+[[package]]
 name = "rizer-symbols"
 version = "0.0.0"
 dependencies = [

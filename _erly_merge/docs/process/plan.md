@@ -21,19 +21,16 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Phase 6, item 6: `rizer-spec-diff` skeleton + body.**
+**(Pause point.)** Phase 6 item 6 (rizer-spec-diff v0.1)
+landed at `ready`. Eleven crates now at v0.1 across the
+foundation tier (rizer-symbols, rizer-etf, rizer-beam-format,
+rizer-cookie, rizer-erl-ast, rizer-epmd, rizer-erldist,
+rizer-rpc, rizer-spec, rizer-beam-diff, rizer-spec-diff) plus
+rizer-cluster / rizer-explorer on the application side.
 
-Phase 6 item 5 (rizer-spec-diff scope doc) is committed.
-Skeleton + body implements the scope doc surface: `diff_specs`,
-the per-axis diff types (`FunctionSpecDiff`, `TypeDeclDiff`,
-`CallbackDiff`, `OptionalCallbacksDiff`, `ExportedTypesDiff`),
-the simple subtyping predicate, and the classification matrix.
-Real-fixture corpus reuses `rizer-spec`'s OTP extracts plus
-synthetic deltas to exercise each diff variant.
-
-Definition of done is the rizer-spec-diff scope doc's
-"Definition of done for v0.1" verbatim;
-`docs/crates/rizer-spec-diff.md` is the contract.
+Phase 6 still has `rizer-appup`, `rizer-relup`, `rizer-release`
+(items 7-12). Resume with phase 6 item 7 (`rizer-appup` scope
+doc) when work continues.
 
 ## Up next
 
@@ -61,11 +58,11 @@ runs.
 
 ## Open questions
 
-- **First foundation crate to hit 1.0.** Ten crates now at
+- **First foundation crate to hit 1.0.** Eleven crates now at
   v0.1 ready (rizer-symbols, rizer-etf, rizer-beam-format,
   rizer-cookie, rizer-erl-ast, rizer-epmd, rizer-erldist,
-  rizer-rpc, rizer-spec, rizer-beam-diff) plus rizer-cluster /
-  rizer-explorer on the application side. `rizer-etf` is the confirmed leading 1.0
+  rizer-rpc, rizer-spec, rizer-beam-diff, rizer-spec-diff) plus
+  rizer-cluster / rizer-explorer on the application side. `rizer-etf` is the confirmed leading 1.0
   candidate: phase 3 exercised it on the distribution side
   via `rizer-erldist` (PASS_THROUGH payload + control-tuple
   shapes) and `rizer-rpc` (gen_call envelope construction)

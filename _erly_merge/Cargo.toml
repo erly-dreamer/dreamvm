@@ -11,6 +11,7 @@ members = [
     "crates/rizer-cookie",
     "crates/rizer-erl-ast",
     "crates/rizer-spec",
+    "crates/rizer-spec-diff",
     "crates/rizer-beam-diff",
     "crates/rizer-epmd",
     "crates/rizer-erldist",

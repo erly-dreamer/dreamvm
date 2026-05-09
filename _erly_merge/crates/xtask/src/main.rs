@@ -205,8 +205,11 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("rizer-spec", 3),
         // Layer 4: distribution state machine and application-protocol crates.
         // rizer-rpc is a same-layer DAG above rizer-erldist per ADR 0009.
+        // rizer-spec-diff is a same-layer sibling: signature-level diff over
+        // rizer-spec (layer 3) values.
         ("rizer-erldist", 4),
         ("rizer-rpc", 4),
+        ("rizer-spec-diff", 4),
         // Layer 5: blocking adapter crates; sit above the sans-io state
         // machines they drive.
         ("rizer-epmd-blocking", 5),
