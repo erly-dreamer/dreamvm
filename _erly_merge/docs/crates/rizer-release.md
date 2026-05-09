@@ -329,10 +329,18 @@ but semantically invalid per OTP.
     `start_type`s; with `.rel`, `.script`, `.boot`,
     `relup`, `sys.config`, plus rebar3 / Mix-style
     extras).
-  Fixtures regenerate via `cargo xtask gen-release-fixtures`
-  (probe escript builds the apps, generates the .rel,
-  invokes `systools:make_tar/2,3`, commits the resulting
-  tarball bytes).
+  Fixtures regenerate via the crate's `build.rs`, which
+  hand-builds tarball bytes via the `tar` crate's writer.
+  This is a deliberate v0.1 simplification over the
+  systools-make_tar escript path: driving the OTP build
+  toolchain reproducibly from an escript probe requires a
+  full multi-app release build pipeline that is not
+  earned at v0.1. The xtask `gen-release-fixtures`
+  subcommand is registered for the future escript-based
+  path; v0.1 hand-built tarballs exercise the same
+  classification logic (path roles, .rel parsing,
+  per-application BEAM indexing) as systools-generated
+  ones.
 - Unit tests for hand-constructed `RelSpec` term shapes
   (the four `RelApplication` arities: `{App, Vsn}`,
   `{App, Vsn, Type}`, `{App, Vsn, IncApps}`, `{App, Vsn,

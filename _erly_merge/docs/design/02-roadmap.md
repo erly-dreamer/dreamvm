@@ -360,14 +360,15 @@ rizer.
 ### `rizer-appup`
 
 Parser and validator for `.appup` files. Reference:
-`lib/sasl/doc/appup.md`. Operations: `update`, `load_module`,
-`add_module`, `delete_module`, `apply`, `restart_application`.
+`lib/sasl/doc/references/appup.md`. Operations: `update`,
+`load_module`, `add_module`, `delete_module`, `apply`,
+`restart_application`.
 
 ### `rizer-relup`
 
 Parser and validator for `.relup` files. Reference:
-`lib/sasl/doc/relup.md`. Cross-application upgrade orchestration
-shape.
+`lib/sasl/doc/references/relup.md`. Cross-application upgrade
+orchestration shape.
 
 ### `rizer-release`
 

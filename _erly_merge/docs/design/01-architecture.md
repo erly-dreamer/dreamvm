@@ -108,6 +108,15 @@ timers. Replacing the runtime is a one-crate swap.
 ```
 old.beam, new.beam --[rizer-beam-format]--> two ParsedBeams
                                             |
+                                  [rizer-beam-diff]   structural diff
+                                            |
+                                  [rizer-spec] x2 -> [rizer-spec-diff]
+                                            |        signature diff
+                                            |
+appup terms      --[rizer-appup]--> Appup --+        intent
+relup terms      --[rizer-relup]--> Relup --+        compiled script
+release.tar.gz   --[rizer-release]-> Release-+       app graph + .rel
+                                            |
                                             v
                                     [rizer-hcr-safety]
                                             |
