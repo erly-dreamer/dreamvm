@@ -453,23 +453,18 @@ pinned OTP plus per-section counts for the term sections.
 Optional `serde` feature per ADR 0014. See
 `docs/crates/rizer-crashdump.md`.
 
-### `rizer-crashdump-resolver` (candidate)
+### `rizer-crashdump-resolver` (v0.1 ready)
 
 Cross-process heap resolver. Builds a global
 `addr -> HeapEntry` map across every process heap and the
 literal area, then resolves `TermValue::HeapPointer(addr)`
-recursively into concrete `TermValue`. The same primitive any
-crash-analysis tool reaches for after the format-reader pass:
-without it, consumers see "this term references heap address
-0xDEADBEEF" but cannot follow the pointer. Currently lives
-embedded in `rizer-crashdump-inspector`'s engine; promoting it
-to a focused sibling crate lets the next tool-builder reuse it.
-View-crate per ADR 0010 (structural computation over already-
-validated heap data); inherits the crashdump oracle. Layer 4
-(consumes `rizer-crashdump`'s `ProcessHeap` / `LiteralArea` /
-`BinaryData`). Scope doc landed; see
-`docs/crates/rizer-crashdump-resolver.md`. Trigger:
-implementation chunks per the *Now* item in `plan.md`.
+recursively into concrete `ResolvedTerm`. Typed markers for
+cycles, dangling addresses, and depth cuts. View-crate per
+ADR 0010 (structural computation over already-validated heap
+data); inherits the crashdump oracle. Layer 4 (consumes
+`rizer-crashdump`'s `ProcessHeap` / `LiteralArea` /
+`BinaryData`). Scope doc and implementation at
+`docs/crates/rizer-crashdump-resolver.md`.
 
 ### `rizer-crashdump-diff` (candidate)
 

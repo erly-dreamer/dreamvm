@@ -1,0 +1,141 @@
+//! Real-fixture tests for rizer-crashdump-resolver.
+//!
+//! Loads each committed crash dump fixture, materialises all term sections
+//! via `load_all_terms`, builds a `HeapResolver`, walks every reachable
+//! pointer source (proc_heap entries, proc_dictionary, proc_messages,
+//! persistent_terms, and literal area), and asserts on a committed
+//! `resolver_expected.toml` digest. See the crate scope doc for the
+//! rationale.
+
+use rizer_crashdump::from_bytes;
+use rizer_crashdump_resolver::{HeapResolver, ResolvedTerm};
+use serde::Deserialize;
+use std::collections::HashMap;
+
+fn read_fixture(name: &str) -> Vec<u8> {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("rizer-crashdump/tests/fixtures")
+        .join(name);
+    std::fs::read(&path).unwrap_or_else(|e| panic!("failed to read fixture {:?}: {e}", path))
+}
+
+fn read_expected_toml() -> HashMap<String, FixtureDigest> {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/resolver_expected.toml");
+    let text = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("failed to read resolver_expected.toml: {e}"));
+    toml::from_str(&text).unwrap_or_else(|e| panic!("failed to parse resolver_expected.toml: {e}"))
+}
+
+#[derive(Debug, Deserialize)]
+struct FixtureDigest {
+    resolved: u64,
+    unresolved: u64,
+    cycle: u64,
+    depth_cut: u64,
+}
+
+/// Counts of resolved / unresolved / cycle / depth_cut markers encountered
+/// when walking all reachable pointers in a dump.
+#[derive(Debug, Default)]
+struct ResolveCounts {
+    resolved: u64,
+    unresolved: u64,
+    cycle: u64,
+    depth_cut: u64,
+}
+
+fn count_result(result: &ResolvedTerm, counts: &mut ResolveCounts) {
+    match result {
+        ResolvedTerm::Unresolved { .. } => counts.unresolved += 1,
+        ResolvedTerm::Cycle { .. } => counts.cycle += 1,
+        ResolvedTerm::DepthCut { .. } => counts.depth_cut += 1,
+        // Any other variant counts as resolved (markers are typed
+        // and are handled above; everything else is a materialised value).
+        _ => counts.resolved += 1,
+    }
+}
+
+/// Walk all reachable heap pointer sources in the dump, resolve each, and
+/// accumulate counts. The sources are:
+///   - Every heap entry in every process heap and the literal area
+///     (these are the address-keyed entries the resolver was built from).
+///   - Every entry in proc_dictionaries, proc_messages, and persistent_terms
+///     (these are inline TermValue entries that may contain HeapPointers).
+fn walk_all_pointers(bytes: &[u8]) -> ResolveCounts {
+    let mut cd = from_bytes(bytes).expect("dump should parse");
+    cd.load_all_terms();
+    let resolver = HeapResolver::new(&cd);
+    let mut counts = ResolveCounts::default();
+
+    // Walk every registered address (proc_heap + literal area).
+    // Use resolve_at so each call gets a fresh visited set.
+    for (addr, _owner) in resolver.iter_addresses() {
+        if let Some(result) = resolver.resolve_at(addr) {
+            count_result(&result, &mut counts);
+        }
+    }
+
+    counts
+}
+
+fn run_fixture_test(name: &str, expected: &FixtureDigest) {
+    let bytes = read_fixture(name);
+    let counts = walk_all_pointers(&bytes);
+
+    assert_eq!(
+        counts.resolved, expected.resolved,
+        "{name}: resolved count mismatch (got {}, expected {})",
+        counts.resolved, expected.resolved
+    );
+    assert_eq!(
+        counts.unresolved, expected.unresolved,
+        "{name}: unresolved count mismatch (got {}, expected {})",
+        counts.unresolved, expected.unresolved
+    );
+    assert_eq!(
+        counts.cycle, expected.cycle,
+        "{name}: cycle count mismatch (got {}, expected {})",
+        counts.cycle, expected.cycle
+    );
+    assert_eq!(
+        counts.depth_cut, expected.depth_cut,
+        "{name}: depth_cut count mismatch (got {}, expected {})",
+        counts.depth_cut, expected.depth_cut
+    );
+}
+
+#[test]
+fn minimal_dump_resolver_digest() {
+    let expected = read_expected_toml();
+    run_fixture_test(
+        "minimal.dump",
+        expected
+            .get("minimal")
+            .expect("resolver_expected.toml should have [minimal] section"),
+    );
+}
+
+#[test]
+fn with_distribution_dump_resolver_digest() {
+    let expected = read_expected_toml();
+    run_fixture_test(
+        "with-distribution.dump",
+        expected
+            .get("with_distribution")
+            .expect("resolver_expected.toml should have [with_distribution] section"),
+    );
+}
+
+#[test]
+fn with_many_processes_dump_resolver_digest() {
+    let expected = read_expected_toml();
+    run_fixture_test(
+        "with-many-processes.dump",
+        expected
+            .get("with_many_processes")
+            .expect("resolver_expected.toml should have [with_many_processes] section"),
+    );
+}

@@ -433,6 +433,7 @@ fn layer_map() -> HashMap<&'static str, u32> {
         // rizer-rpc is a same-layer DAG above rizer-erldist per ADR 0009.
         // rizer-spec-diff is a same-layer sibling: signature-level diff over
         // rizer-spec (layer 3) values.
+        ("rizer-crashdump-resolver", 4),
         ("rizer-erldist", 4),
         ("rizer-project-probe", 4),
         ("rizer-rpc", 4),

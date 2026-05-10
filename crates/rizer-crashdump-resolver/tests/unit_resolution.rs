@@ -1,0 +1,746 @@
+//! Unit tests for rizer-crashdump-resolver.
+//!
+//! Per-marker tests (Cycle, Unresolved, DepthCut) and per-shape happy-path
+//! tests for each HeapEntry variant. Inputs are constructed via
+//! `rizer_crashdump::from_bytes` from minimal hand-crafted dump fragments.
+//!
+//! Dump encoding reference: OTP erts/emulator/beam/erl_process_dump.c.
+//!
+//! Heap entry encoding:
+//!   <hex_addr>:l<head>|<tail>      -- cons cell
+//!   <hex_addr>:t<hex_arity>:<e1,e2,...>  -- tuple
+//!   <hex_addr>:F<hex_len>:<text>   -- float
+//!   <hex_addr>:B<text>             -- bigint
+//!   <hex_addr>:Yh<hex_size>:<b64>  -- heap binary
+//!   <hex_addr>:Yc<hex_ptr>:<hex_offset>:<hex_size>  -- refc binary
+//!   <hex_addr>:Ys<hex_ptr>:<hex_offset>:<hex_size>  -- sub-binary
+//!   <hex_addr>:Mf<size>:<keys>:<v1>,...  -- flat map
+//!   <hex_addr>:P<a.b.c>            -- external pid
+//!   <hex_addr>:p<n.id>             -- external port
+//!   <hex_addr>:E<hex_size>:<b64>   -- external format
+//!
+//! Inline term values:
+//!   I<decimal>    -- small int
+//!   A<hex_len>:<utf8>  -- atom
+//!   N             -- nil
+//!   H<hex_addr>   -- heap pointer
+//!   B<text>       -- bigint
+//!   F<hex_len>:<text>  -- float
+
+use rizer_crashdump::from_bytes;
+use rizer_crashdump_resolver::{HeapResolver, ResolveOptions, ResolvedTerm};
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+/// Minimal crashdump header that produces a parseable dump. The proc_heap
+/// section and =binary sections are appended by each test.
+fn dump_prefix() -> String {
+    concat!(
+        "=erl_crash_dump:0.5\n",
+        "Mon Jan  1 00:00:00 2025\n",
+        "Slogan: test crash\n",
+        "System version: Erlang/OTP 28 [erts-16.2]\n",
+        "Taints: \n",
+        "Atoms: 3\n",
+        "Calling Thread: scheduler:1\n",
+        "=no_distribution\n",
+        "=memory\n",
+        "total: 1000\n",
+        "processes: 100\n",
+        "=atoms\n",
+        "nonode@nohost\n",
+        "test\n",
+        "ok\n",
+    )
+    .to_string()
+}
+
+fn dump_suffix() -> &'static str {
+    "=end\n"
+}
+
+fn build_dump(body: &str) -> Vec<u8> {
+    format!("{}{}{}", dump_prefix(), body, dump_suffix()).into_bytes()
+}
+
+// ---------------------------------------------------------------------------
+// Marker: Unresolved
+// ---------------------------------------------------------------------------
+
+#[test]
+fn unresolved_when_pointer_not_in_map() {
+    // A process dictionary entry that is a heap pointer to an address that
+    // is not registered in the proc_heap section.
+    let body = concat!(
+        "=proc_dictionary:<0.1.0>\n",
+        "HDEADBEEF\n",
+        "=proc:<0.1.0>\n",
+        "State: Waiting\n",
+        "Message queue length: 0\n",
+        "Spawned as: test:go/0\n",
+        "=proc_heap:<0.1.0>\n",
+        // No entry at 0xDEADBEEF
+    );
+    let bytes = build_dump(body);
+    let mut cd = from_bytes(&bytes).expect("dump should parse");
+    cd.load_all_terms();
+    let resolver = HeapResolver::new(&cd);
+
+    // resolve the HeapPointer(0xDEADBEEF) directly
+    let term = rizer_crashdump::TermValue::HeapPointer(0xDEAD_BEEF);
+    let result = resolver.resolve(&term);
+    assert_eq!(
+        result,
+        ResolvedTerm::Unresolved { addr: 0xDEAD_BEEF },
+        "pointer to unregistered address should produce Unresolved"
+    );
+}
+
+#[test]
+fn resolve_at_returns_none_for_unregistered_address() {
+    let body = "=proc_heap:<0.1.0>\n";
+    let bytes = build_dump(body);
+    let mut cd = from_bytes(&bytes).expect("dump should parse");
+    cd.load_all_terms();
+    let resolver = HeapResolver::new(&cd);
+
+    assert!(
+        resolver.resolve_at(0xABCD_1234).is_none(),
+        "resolve_at on unregistered address should return None"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Marker: Cycle (follow_shared = false)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn cycle_on_second_occurrence_with_follow_shared_false() {
+    // Tuple whose two elements are both pointers to the same atom.
+    // With follow_shared = false, the second occurrence is Cycle.
+    // 100: tuple {H200, H200}
+    // 200: atom "ok"  (HeapBinary is not meaningful here, use a tuple
+    //      trick: 200:t1:A2:ok to get a resolvable atom at address 200)
+    let body = concat!(
+        "=proc_heap:<0.1.0>\n",
+        "100:t2:H200,H200\n",
+        "200:t1:A2:ok\n",
+    );
+    let bytes = build_dump(body);
+    let mut cd = from_bytes(&bytes).expect("dump should parse");
+    cd.load_all_terms();
+
+    let opts = ResolveOptions {
+        follow_shared: false,
+        max_depth: 64,
+    };
+    let resolver = HeapResolver::with_options(&cd, opts);
+
+    let result = resolver
+        .resolve_at(0x100)
+        .expect("0x100 should be registered");
+    // Under follow_shared = false, second H200 hit produces Cycle.
+    match &result {
+        ResolvedTerm::Tuple(elems) if elems.len() == 2 => {
+            // First element resolves normally.
+            assert!(
+                !matches!(&elems[0], ResolvedTerm::Cycle { .. }),
+                "first occurrence should not be Cycle"
+            );
+            // Second element becomes Cycle.
+            assert!(
+                matches!(&elems[1], ResolvedTerm::Cycle { addr: 0x200 }),
+                "second occurrence with follow_shared=false should be Cycle(0x200), got: {:?}",
+                elems[1]
+            );
+        }
+        other => panic!("expected Tuple(2), got: {:?}", other),
+    }
+}
+
+#[test]
+fn no_cycle_on_second_occurrence_with_follow_shared_true() {
+    // Same setup; with follow_shared = true, both pointers materialise fully.
+    let body = concat!(
+        "=proc_heap:<0.1.0>\n",
+        "100:t2:H200,H200\n",
+        "200:t1:A2:ok\n",
+    );
+    let bytes = build_dump(body);
+    let mut cd = from_bytes(&bytes).expect("dump should parse");
+    cd.load_all_terms();
+
+    let opts = ResolveOptions {
+        follow_shared: true,
+        max_depth: 64,
+    };
+    let resolver = HeapResolver::with_options(&cd, opts);
+
+    let result = resolver
+        .resolve_at(0x100)
+        .expect("0x100 should be registered");
+    match &result {
+        ResolvedTerm::Tuple(elems) if elems.len() == 2 => {
+            assert_eq!(
+                elems[0],
+                ResolvedTerm::Tuple(vec![ResolvedTerm::Atom("ok".to_string())]),
+                "first occurrence should materialise"
+            );
+            assert_eq!(
+                elems[1],
+                ResolvedTerm::Tuple(vec![ResolvedTerm::Atom("ok".to_string())]),
+                "second occurrence with follow_shared=true should also materialise"
+            );
+        }
+        other => panic!("expected Tuple(2), got: {:?}", other),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Marker: DepthCut
+// ---------------------------------------------------------------------------
+
+#[test]
+fn depth_cut_at_max_depth() {
+    // A chain of cons cells: 100 -> 200 -> 300 -> ...
+    // With max_depth=2, the chain will be cut.
+    // 100: lH200|N
+    // 200: lH300|N
+    // 300: lH400|N
+    // 400: t1:A2:ok  (never reached)
+    let body = concat!(
+        "=proc_heap:<0.1.0>\n",
+        "100:lH200|N\n",
+        "200:lH300|N\n",
+        "300:lH400|N\n",
+        "400:t1:A2:ok\n",
+    );
+    let bytes = build_dump(body);
+    let mut cd = from_bytes(&bytes).expect("dump should parse");
+    cd.load_all_terms();
+
+    let opts = ResolveOptions {
+        max_depth: 2,
+        follow_shared: true,
+    };
+    let resolver = HeapResolver::with_options(&cd, opts);
+
+    // resolve_at enters at 0x100 (depth 0 -> 1 for the entry). The Cons entry
+    // resolve_term on H200 hits depth 1 -> resolve_addr with depth=2 which is
+    // >= max_depth -> DepthCut.
+    let result = resolver
+        .resolve_at(0x100)
+        .expect("0x100 should be registered");
+    // We expect the chain to be cut somewhere within max_depth=2.
+    fn has_depth_cut(t: &ResolvedTerm) -> bool {
+        match t {
+            ResolvedTerm::DepthCut { .. } => true,
+            ResolvedTerm::Cons(h, t) => has_depth_cut(h) || has_depth_cut(t),
+            ResolvedTerm::Tuple(elems) => elems.iter().any(has_depth_cut),
+            _ => false,
+        }
+    }
+    assert!(
+        has_depth_cut(&result),
+        "expected a DepthCut somewhere in the chain, got: {:?}",
+        result
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Happy-path: simple pointer chase to a tuple
+// ---------------------------------------------------------------------------
+
+#[test]
+fn pointer_chase_to_tuple() {
+    // proc_dictionary has H100; 100: t2:I1,I2
+    let body = concat!(
+        "=proc_dictionary:<0.1.0>\n",
+        "H100\n",
+        "=proc_heap:<0.1.0>\n",
+        "100:t2:I1,I2\n",
+    );
+    let bytes = build_dump(body);
+    let mut cd = from_bytes(&bytes).expect("dump should parse");
+    cd.load_all_terms();
+    let resolver = HeapResolver::new(&cd);
+
+    let result = resolver
+        .resolve_at(0x100)
+        .expect("0x100 should be registered");
+    assert_eq!(
+        result,
+        ResolvedTerm::Tuple(vec![ResolvedTerm::SmallInt(1), ResolvedTerm::SmallInt(2)]),
+        "should resolve to Tuple(1, 2)"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Happy-path: cons-list traversal
+// ---------------------------------------------------------------------------
+
+#[test]
+fn cons_list_traversal() {
+    // 100: lI1|H200
+    // 200: lI2|N
+    let body = concat!("=proc_heap:<0.1.0>\n", "100:lI1|H200\n", "200:lI2|N\n",);
+    let bytes = build_dump(body);
+    let mut cd = from_bytes(&bytes).expect("dump should parse");
+    cd.load_all_terms();
+    let resolver = HeapResolver::new(&cd);
+
+    let result = resolver
+        .resolve_at(0x100)
+        .expect("0x100 should be registered");
+    assert_eq!(
+        result,
+        ResolvedTerm::Cons(
+            Box::new(ResolvedTerm::SmallInt(1)),
+            Box::new(ResolvedTerm::Cons(
+                Box::new(ResolvedTerm::SmallInt(2)),
+                Box::new(ResolvedTerm::Nil),
+            )),
+        ),
+        "should build a cons list [1, 2]"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Happy-path: atom
+// ---------------------------------------------------------------------------
+
+#[test]
+fn atom_in_tuple() {
+    // 100: t2:A4:test,A2:ok
+    let body = concat!("=proc_heap:<0.1.0>\n", "100:t2:A4:test,A2:ok\n",);
+    let bytes = build_dump(body);
+    let mut cd = from_bytes(&bytes).expect("dump should parse");
+    cd.load_all_terms();
+    let resolver = HeapResolver::new(&cd);
+
+    let result = resolver
+        .resolve_at(0x100)
+        .expect("0x100 should be registered");
+    assert_eq!(
+        result,
+        ResolvedTerm::Tuple(vec![
+            ResolvedTerm::Atom("test".to_string()),
+            ResolvedTerm::Atom("ok".to_string()),
+        ]),
+        "should resolve atoms in tuple"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Happy-path: float
+// ---------------------------------------------------------------------------
+
+#[test]
+fn float_heap_entry() {
+    // 100: F8:3.14e+00   (F<hex_len>:<text>)
+    let body = concat!("=proc_heap:<0.1.0>\n", "100:F8:3.14e+00\n",);
+    let bytes = build_dump(body);
+    let mut cd = from_bytes(&bytes).expect("dump should parse");
+    cd.load_all_terms();
+    let resolver = HeapResolver::new(&cd);
+
+    let result = resolver
+        .resolve_at(0x100)
+        .expect("0x100 should be registered");
+    assert!(
+        matches!(result, ResolvedTerm::Float(_)),
+        "expected Float, got: {:?}",
+        result
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Happy-path: bigint
+// ---------------------------------------------------------------------------
+
+#[test]
+fn bigint_heap_entry() {
+    // 100: B123456789012345678901234567890
+    let body = concat!(
+        "=proc_heap:<0.1.0>\n",
+        "100:B123456789012345678901234567890\n",
+    );
+    let bytes = build_dump(body);
+    let mut cd = from_bytes(&bytes).expect("dump should parse");
+    cd.load_all_terms();
+    let resolver = HeapResolver::new(&cd);
+
+    let result = resolver
+        .resolve_at(0x100)
+        .expect("0x100 should be registered");
+    assert!(
+        matches!(&result, ResolvedTerm::BigInt(s) if s.contains("123456789012345678901234567890")),
+        "expected BigInt with the large value, got: {:?}",
+        result
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Happy-path: HeapBinary
+// ---------------------------------------------------------------------------
+
+#[test]
+fn heap_binary_entry() {
+    // 100: Yh3:AQID   (3 bytes: 0x01 0x02 0x03 in base64: AQID)
+    let body = concat!("=proc_heap:<0.1.0>\n", "100:Yh3:AQID\n",);
+    let bytes = build_dump(body);
+    let mut cd = from_bytes(&bytes).expect("dump should parse");
+    cd.load_all_terms();
+    let resolver = HeapResolver::new(&cd);
+
+    let result = resolver
+        .resolve_at(0x100)
+        .expect("0x100 should be registered");
+    assert_eq!(
+        result,
+        ResolvedTerm::Binary(vec![0x01, 0x02, 0x03]),
+        "expected Binary([1, 2, 3])"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Happy-path: RefcBinary
+// ---------------------------------------------------------------------------
+
+#[test]
+fn refc_binary_resolves_via_binary_section() {
+    // 100: Yc200:0:3  (ptr=0x200, offset=0, size=3)
+    // =binary:200
+    // 3:AQID
+    let body = concat!(
+        "=proc_heap:<0.1.0>\n",
+        "100:Yc200:0:3\n",
+        "=binary:200\n",
+        "3:AQID\n",
+    );
+    let bytes = build_dump(body);
+    let mut cd = from_bytes(&bytes).expect("dump should parse");
+    cd.load_all_terms();
+    let resolver = HeapResolver::new(&cd);
+
+    let result = resolver
+        .resolve_at(0x100)
+        .expect("0x100 should be registered");
+    assert_eq!(
+        result,
+        ResolvedTerm::Binary(vec![0x01, 0x02, 0x03]),
+        "expected Binary([1, 2, 3]) via refc binary"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Happy-path: SubBinary -> SubBinary -> HeapBinary chain
+// ---------------------------------------------------------------------------
+
+#[test]
+fn sub_binary_chain_to_heap_binary() {
+    // 300: Yh5:AQIDBA==  (5 bytes: 1,2,3,4,5 but we only need the first 3)
+    // -- wait, we'll use a simpler setup:
+    // 300: heap binary, 5 bytes [10,20,30,40,50] -> base64: ChQeKDI=
+    // 200: SubBinary ptr=300, offset=1, size=3  -> bytes [20,30,40]
+    // 100: SubBinary ptr=200, offset=0, size=2  -> bytes [20,30] (offset accumulates to 1+0=1, size=2)
+    let body = concat!(
+        "=proc_heap:<0.1.0>\n",
+        "100:Ys200:0:2\n",
+        "200:Ys300:1:3\n",
+        "300:Yh5:ChQeKDI=\n",
+    );
+    let bytes = build_dump(body);
+    let mut cd = from_bytes(&bytes).expect("dump should parse");
+    cd.load_all_terms();
+    let resolver = HeapResolver::new(&cd);
+
+    // SubBinary at 0x100: ptr=0x200, offset=0, size=2
+    // SubBinary at 0x200: ptr=0x300, offset=1, size=3
+    // HeapBinary at 0x300: [10, 20, 30, 40, 50]
+    // Chain: combined offset = 0+1 = 1, size from outermost = 2
+    // -> bytes[1..3] = [20, 30]
+    let result = resolver
+        .resolve_at(0x100)
+        .expect("0x100 should be registered");
+    assert_eq!(
+        result,
+        ResolvedTerm::Binary(vec![20, 30]),
+        "sub-binary chain should produce the correct byte slice"
+    );
+}
+
+#[test]
+fn sub_binary_chain_exceeds_depth_produces_depth_cut() {
+    // 5-deep SubBinary chain with max_depth=2
+    // Each entry chains to the next.
+    let body = concat!(
+        "=proc_heap:<0.1.0>\n",
+        "10:Ys20:0:1\n",
+        "20:Ys30:0:1\n",
+        "30:Ys40:0:1\n",
+        "40:Ys50:0:1\n",
+        "50:Yh3:AQID\n",
+    );
+    let bytes = build_dump(body);
+    let mut cd = from_bytes(&bytes).expect("dump should parse");
+    cd.load_all_terms();
+
+    let opts = ResolveOptions {
+        max_depth: 2,
+        follow_shared: true,
+    };
+    let resolver = HeapResolver::with_options(&cd, opts);
+
+    let result = resolver
+        .resolve_at(0x10)
+        .expect("0x10 should be registered");
+    assert!(
+        matches!(result, ResolvedTerm::DepthCut { .. }),
+        "deep sub-binary chain should produce DepthCut, got: {:?}",
+        result
+    );
+}
+
+#[test]
+fn sub_binary_unregistered_intermediate_produces_unresolved() {
+    // 100: SubBinary ptr=0xDEAD, offset=0, size=1
+    // 0xDEAD is not in the heap.
+    let body = concat!("=proc_heap:<0.1.0>\n", "100:YsDEAD:0:1\n",);
+    let bytes = build_dump(body);
+    let mut cd = from_bytes(&bytes).expect("dump should parse");
+    cd.load_all_terms();
+    let resolver = HeapResolver::new(&cd);
+
+    let result = resolver
+        .resolve_at(0x100)
+        .expect("0x100 should be registered");
+    assert!(
+        matches!(result, ResolvedTerm::Unresolved { addr: 0xDEAD }),
+        "sub-binary with unregistered intermediate should produce Unresolved(0xDEAD), got: {:?}",
+        result
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Happy-path: flat Map
+// ---------------------------------------------------------------------------
+
+#[test]
+fn flat_map_resolves_key_value_pairs() {
+    // Mf<hex_size>:<keys_term>:<value1,...>
+    // keys_term must be an inline term (H<addr> pointer to the key tuple).
+    // Real OTP always emits a H<addr> pointer for keys, never an inline tuple.
+    //
+    // 200: t2:A1:a,A1:b  -- the key tuple at address 0x200
+    // 100: Mf2:H200:I1,I2  -- flat map with keys at 0x200, values I1 I2
+    let body = concat!(
+        "=proc_heap:<0.1.0>\n",
+        "100:Mf2:H200:I1,I2\n",
+        "200:t2:A1:a,A1:b\n",
+    );
+    let bytes = build_dump(body);
+    let mut cd = from_bytes(&bytes).expect("dump should parse");
+    cd.load_all_terms();
+    let resolver = HeapResolver::new(&cd);
+
+    // The keys tuple is at 0x200 (a Tuple(["a", "b"])).
+    // The map at 0x100 has keys=H200, values=[I1, I2].
+    // Our resolver resolves H200 -> Tuple(["a", "b"]), then pairs
+    // with the values using zip. But the keys inline term in the
+    // parsed HeapEntry::Map is TermValue::HeapPointer(0x200), and the
+    // resolver's resolve_map handles Flat by resolving keys then values.
+    let result = resolver
+        .resolve_at(0x100)
+        .expect("0x100 should be registered");
+    match &result {
+        ResolvedTerm::Map(pairs) => {
+            assert_eq!(pairs.len(), 2, "expected 2 map pairs, got: {:?}", pairs);
+            // keys came from H200 -> Tuple(["a", "b"]) so after resolve,
+            // pairs[0].0 = Atom("a"), pairs[0].1 = SmallInt(1).
+            assert_eq!(pairs[0].0, ResolvedTerm::Atom("a".to_string()));
+            assert_eq!(pairs[0].1, ResolvedTerm::SmallInt(1));
+            assert_eq!(pairs[1].0, ResolvedTerm::Atom("b".to_string()));
+            assert_eq!(pairs[1].1, ResolvedTerm::SmallInt(2));
+        }
+        other => panic!("expected Map, got: {:?}", other),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Happy-path: ExternalPid
+// ---------------------------------------------------------------------------
+
+#[test]
+fn external_pid_heap_entry() {
+    // P<node.id.serial> -- angle brackets are part of the format.
+    let body = concat!("=proc_heap:<0.1.0>\n", "100:P<0.42.0>\n",);
+    let bytes = build_dump(body);
+    let mut cd = from_bytes(&bytes).expect("dump should parse");
+    cd.load_all_terms();
+    let resolver = HeapResolver::new(&cd);
+
+    let result = resolver
+        .resolve_at(0x100)
+        .expect("0x100 should be registered");
+    assert_eq!(
+        result,
+        ResolvedTerm::Pid {
+            node: 0,
+            id: 42,
+            serial: 0,
+        },
+        "expected Pid(0, 42, 0)"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Happy-path: ExternalPort
+// ---------------------------------------------------------------------------
+
+#[test]
+fn external_port_heap_entry() {
+    // p<node.id> -- angle brackets are part of the format.
+    let body = concat!("=proc_heap:<0.1.0>\n", "100:p<0.1>\n",);
+    let bytes = build_dump(body);
+    let mut cd = from_bytes(&bytes).expect("dump should parse");
+    cd.load_all_terms();
+    let resolver = HeapResolver::new(&cd);
+
+    let result = resolver
+        .resolve_at(0x100)
+        .expect("0x100 should be registered");
+    assert_eq!(
+        result,
+        ResolvedTerm::Port { node: 0, id: 1 },
+        "expected Port(0, 1)"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Happy-path: multi-process same atom from two processes
+// ---------------------------------------------------------------------------
+
+#[test]
+fn same_atom_referenced_from_two_processes() {
+    // Two processes each have a heap tuple containing an atom "test".
+    // Both should resolve independently.
+    let body = concat!(
+        "=proc_heap:<0.1.0>\n",
+        "100:t1:A4:test\n",
+        "=proc_heap:<0.2.0>\n",
+        "200:t1:A4:test\n",
+    );
+    let bytes = build_dump(body);
+    let mut cd = from_bytes(&bytes).expect("dump should parse");
+    cd.load_all_terms();
+    let resolver = HeapResolver::new(&cd);
+
+    let r1 = resolver
+        .resolve_at(0x100)
+        .expect("0x100 should be registered");
+    let r2 = resolver
+        .resolve_at(0x200)
+        .expect("0x200 should be registered");
+
+    assert_eq!(
+        r1,
+        ResolvedTerm::Tuple(vec![ResolvedTerm::Atom("test".to_string())])
+    );
+    assert_eq!(
+        r2,
+        ResolvedTerm::Tuple(vec![ResolvedTerm::Atom("test".to_string())])
+    );
+}
+
+// ---------------------------------------------------------------------------
+// owner_of
+// ---------------------------------------------------------------------------
+
+#[test]
+fn owner_of_returns_correct_pid() {
+    let body = concat!("=proc_heap:<0.1.0>\n", "100:t1:I42\n",);
+    let bytes = build_dump(body);
+    let mut cd = from_bytes(&bytes).expect("dump should parse");
+    cd.load_all_terms();
+    let resolver = HeapResolver::new(&cd);
+
+    let owner = resolver.owner_of(0x100);
+    assert!(owner.is_some(), "address 0x100 should have an owner");
+    // id=1, serial=0 -- check that the pid id field matches the section tag.
+    let pid = owner.unwrap();
+    assert_eq!(pid.id(), 1, "owner pid id should be 1 (from <0.1.0>)");
+}
+
+#[test]
+fn owner_of_literal_is_none() {
+    // Put an entry in the =literals section.
+    let body = concat!("=literals\n", "100:t1:I7\n",);
+    let bytes = build_dump(body);
+    let mut cd = from_bytes(&bytes).expect("dump should parse");
+    cd.load_all_terms();
+    let resolver = HeapResolver::new(&cd);
+
+    let owner = resolver.owner_of(0x100);
+    assert!(
+        owner.is_none(),
+        "literal-area address should have None owner"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// iter_addresses
+// ---------------------------------------------------------------------------
+
+#[test]
+fn iter_addresses_covers_heap_and_literals() {
+    let body = concat!(
+        "=proc_heap:<0.1.0>\n",
+        "100:t1:I1\n",
+        "200:t1:I2\n",
+        "=literals\n",
+        "300:t1:I3\n",
+    );
+    let bytes = build_dump(body);
+    let mut cd = from_bytes(&bytes).expect("dump should parse");
+    cd.load_all_terms();
+    let resolver = HeapResolver::new(&cd);
+
+    let mut addrs: Vec<u64> = resolver.iter_addresses().map(|(a, _)| a).collect();
+    addrs.sort();
+    assert_eq!(
+        addrs,
+        vec![0x100, 0x200, 0x300],
+        "expected all three addresses"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Nil and inline SmallInt via resolve (not resolve_at)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn resolve_nil_term_value() {
+    let body = "=proc_heap:<0.1.0>\n";
+    let bytes = build_dump(body);
+    let mut cd = from_bytes(&bytes).expect("dump should parse");
+    cd.load_all_terms();
+    let resolver = HeapResolver::new(&cd);
+
+    let result = resolver.resolve(&rizer_crashdump::TermValue::Nil);
+    assert_eq!(result, ResolvedTerm::Nil);
+}
+
+#[test]
+fn resolve_small_int_term_value() {
+    let body = "=proc_heap:<0.1.0>\n";
+    let bytes = build_dump(body);
+    let mut cd = from_bytes(&bytes).expect("dump should parse");
+    cd.load_all_terms();
+    let resolver = HeapResolver::new(&cd);
+
+    let result = resolver.resolve(&rizer_crashdump::TermValue::SmallInt(42));
+    assert_eq!(result, ResolvedTerm::SmallInt(42));
+}

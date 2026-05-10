@@ -28,6 +28,7 @@ members = [
     "crates/rizer-hcr-safety",
     "crates/rizer-app-resource",
     "crates/rizer-crashdump",
+    "crates/rizer-crashdump-resolver",
     "crates/rizer-core-erlang",
     "crates/rizer-gleam-cache",
     "crates/rizer-project",

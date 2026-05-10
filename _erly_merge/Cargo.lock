@@ -1254,6 +1254,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "rizer-crashdump-resolver"
+version = "0.0.0"
+dependencies = [
+ "proptest",
+ "rizer-crashdump",
+ "rizer-symbols",
+ "serde",
+ "toml 0.8.23",
+]
+
+[[package]]
 name = "rizer-dets"
 version = "0.0.0"
 dependencies = [
