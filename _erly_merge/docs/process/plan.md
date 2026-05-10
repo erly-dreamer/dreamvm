@@ -21,29 +21,24 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Candidate-tier ship: rizer-crashdump-resolver (Phase 7.5).**
-Promotes the cross-process heap-address resolver from
-`rizer-tools/rizer-crashdump-inspector`'s engine to a focused
-crate. Forcing function: `HeapResolver` is already written and
-exercised in rizer-tools; pulling it out prevents drift, lets
-cluster explorers and forensic tools depend on it without
-pulling the whole inspector, and matches the toolbox philosophy
-(focused crate, clear shape). Scope doc landed
-(`docs/crates/rizer-crashdump-resolver.md`); implementation
-chunks follow.
+(empty -- pull next item from *Up next* when work begins)
 
-**Cleanup sweep (mechanical, parallel to crate work).**
-Reclassify "deferred until consumer surfaces" language in
-existing scope docs for live / control adapters that are now
-`candidate` under the toolbox philosophy
-(rizer-cprof-control, rizer-eprof-control, rizer-fprof-trace,
-etc). Cross-reference phase 9.5 entries.
+Recently shipped:
 
-The MD5 retrofits per ADR 0013 are landed:
-- `8993d57` rizer-dets v9(c) header MD5 verification.
+- `8993d57` rizer-dets v9(c) header MD5 verification (ADR 0013).
 - `be4a875` rizer-beam-format `module_md5` per
   `beam_lib:md5/1` (significant-chunk digest, FunT OldUniq
-  zeroing matches `filter_funtab/1`).
+  zeroing matches `filter_funtab/1`; ADR 0013).
+- `09881fe` cleanup sweep -- reclassified
+  deferred-until-consumer entries across rizer-ttb,
+  rizer-crashdump, rizer-gleam-cache.
+- `4255c77` -> `648b342` rizer-crashdump-resolver v0.1
+  (scope doc + impl + HashMapNode followup). Layer 4
+  view-crate per ADR 0010, borrowed-from-CrashDump shape,
+  typed `ResolvedTerm` enum with Cycle / Unresolved /
+  DepthCut / HashMapNode markers, fixes the inspector's
+  shared-pointer-collapses-to-cycle bug via per-call
+  visited set with post-order pop. Status: ready.
 
 ## Up next
 
@@ -63,11 +58,10 @@ rizer-elixir-ast, rizer-project-lock.
   rizer-app-src (.app.src), rizer-beam-disasm (BEAM Code
   chunk -- the largest single gap, multi-week chunk),
   rizer-msacc, rizer-instrument.
-- Crashdump tier (Phase 7.5): rizer-crashdump-resolver
-  (cross-process heap address resolution; promotes the
-  HeapResolver from `rizer-crashdump-inspector`'s engine),
-  rizer-crashdump-diff (compare two CrashDump values --
-  process / memory / ETS deltas; mirrors rizer-beam-diff).
+- Crashdump tier (Phase 7.5): rizer-crashdump-diff
+  (compare two CrashDump values -- process / memory / ETS
+  deltas; mirrors rizer-beam-diff). rizer-crashdump-resolver
+  is shipped (v0.1, see *Now* recent activity).
 - Phase 9.5 live family: redbug-style live tracing
   (rizer-trace-live), live profiler triggers
   (rizer-{c,e,f}prof-live, rizer-msacc-live,
@@ -77,13 +71,6 @@ rizer-elixir-ast, rizer-project-lock.
   rizer-app-runtime, rizer-persistent-term),
   rizer-crashdump-trigger (live trigger + capture, pairs
   with the resolver).
-
-**Cleanup sweep:** existing scope docs use "deferred until
-a consumer surfaces" language for live / control adapters
-that are now `candidate` under the toolbox philosophy
-(rizer-cprof-control, rizer-eprof-control,
-rizer-fprof-trace, etc). Reclassify and cross-reference
-phase 9.5 entries.
 
 **Serde adoption follow-ons** (per ADR 0014). The
 crashdump expansion landed `serde` features on
