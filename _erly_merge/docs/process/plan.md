@@ -97,10 +97,17 @@ rizer-elixir-ast, rizer-project-lock.
 
 **Candidates** (well-shaped, deps ready, sequencing open):
 
-- Static format coverage: rizer-app-src (.app.src),
-  rizer-beam-disasm (BEAM Code chunk -- the largest single
-  gap, multi-week chunk). rizer-cover, rizer-msacc, and
-  rizer-instrument shipped at v0.1.
+- Static format coverage: rizer-beam-disasm (BEAM Code chunk
+  -- the largest single gap, multi-week chunk). rizer-cover,
+  rizer-msacc, and rizer-instrument shipped at v0.1.
+- rizer-app-resource rebar3-directive `vsn` extension. The
+  current `vsn: Option<String>` rejects rebar3 directive
+  tuples (`{cmd, _}`, `{file, _}`, `{git, short|long}`, bare
+  VCS atoms); a typed `Vsn` enum (`Literal | Vcs | Cmd | File`)
+  covers both Mix-style placeholder strings and rebar3
+  directives. Pre-1.0 -- the field-typing widening is fine
+  per ADR 0007. Reference:
+  `~/github/erlang/rebar3/apps/rebar/src/rebar_utils.erl::vcs_vsn_cmd/3`.
 - Phase 9.5 live family: redbug-style live tracing
   (rizer-trace-live), live profiler triggers
   (rizer-{c,e,f}prof-live, rizer-msacc-live,

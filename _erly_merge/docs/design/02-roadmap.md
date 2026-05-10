@@ -837,22 +837,21 @@ Reference: `lib/tools/src/cover.erl`.
 **Consumer profile:** CI integrations, coverage dashboards,
 regression-detection harnesses, coverage-trend analysers.
 
-### `rizer-app-src` (candidate)
+### `rizer-app-src` (declined)
 
-Reader for `.app.src` source-form application resource files.
-The source counterpart to `rizer-app-resource` (which reads
-the compiled `.app` form). `.app.src` carries unevaluated
-references the build tool resolves at compile time
-(`{vsn, "git"}`, `{modules, []}` filled in by rebar3 / mix
-during compilation). Reading the unresolved form is a
-build-tool concern.
-
-**Depends on:** `rizer-erl-term`, shared types with
-`rizer-app-resource`.
-
-**Consumer profile:** rebar3-ecosystem audit tools, release
-construction utilities, build-reproducibility checkers that
-compare source form to compiled form.
+Originally proposed as a source-form `.app.src` reader
+distinct from `rizer-app-resource`. Declined after surveying
+the gap: `rizer-app-resource` already parses `.app.src`
+source bytes via `from_source_bytes` and ships fixtures from
+the OTP `.app.src` corpus. The genuine gap is rebar3
+ecosystem `.app.src` files where the `vsn` slot carries a
+directive tuple (`{cmd, _}`, `{file, _}`, `{git, short|long}`,
+bare VCS atoms `git` / `hg` / `semver` per
+`~/github/erlang/rebar3/apps/rebar/src/rebar_utils.erl::vcs_vsn_cmd/3`)
+rather than a literal string. That is a typed-field-widening
+extension to `rizer-app-resource`'s `vsn` field, not a
+separate crate. Pre-1.0, the breaking-change extension is
+fine per ADR 0007. Tracked as an *Up next* item in plan.md.
 
 ### `rizer-beam-disasm` (candidate)
 
@@ -1210,7 +1209,7 @@ crates. See that section for scope and consumer profiles.
 | `rizer-cprof`                  | 3    | 9     | v0.1 ready  |
 | `rizer-project-probe`          | 4    | 9     | v0.1 ready  |
 | `rizer-cover`                  | 3    | 9     | shipped     |
-| `rizer-app-src`                | 3    | 9     | candidate   |
+| `rizer-app-src`                | --   | 9     | declined    |
 | `rizer-beam-disasm`            | 2    | 9     | candidate   |
 | `rizer-msacc`                  | 3    | 9     | shipped     |
 | `rizer-instrument`             | 3    | 9     | shipped     |
