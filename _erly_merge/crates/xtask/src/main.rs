@@ -446,6 +446,7 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("rizer-eprof", 3),
         ("rizer-cprof", 3),
         ("rizer-ets-snapshot", 3),
+        ("rizer-cover", 3),
         // Layer 4: distribution state machine and application-protocol crates.
         // rizer-rpc is a same-layer DAG above rizer-erldist per ADR 0009.
         // rizer-spec-diff is a same-layer sibling: signature-level diff over
