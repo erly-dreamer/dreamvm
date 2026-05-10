@@ -87,10 +87,11 @@ pub struct App {
     /// surface as `None`.
     pub description: Option<String>,
 
-    /// Application version string. `.app.src` files often
-    /// carry the literal `"%VSN%"` placeholder pre-substitution;
-    /// the parser preserves whatever bytes are present.
-    pub vsn: Option<String>,
+    /// Application version. Mix-style `.app.src` files use a
+    /// literal string (often `"%VSN%"` pre-substitution);
+    /// rebar3 ecosystem files use directive shapes that rebar3
+    /// resolves at build time. See [`Vsn`].
+    pub vsn: Option<Vsn>,
 
     /// Modules the application owns. Order is preserved from
     /// the source. Duplicate detection is *not* performed at
@@ -158,6 +159,22 @@ pub struct StartPhase {
     pub phase: rizer_symbols::Atom,
     /// Phase arguments passed to `Mod:start_phase/3`.
     pub args: Vec<rizer_etf::Term>,
+}
+
+/// Application `vsn` slot. Mix-style files use [`Vsn::Literal`];
+/// rebar3 ecosystem files use directive shapes per
+/// `~/github/erlang/rebar3/apps/rebar/src/rebar_utils.erl::vcs_vsn_cmd/3`.
+pub enum Vsn {
+    Literal(String),
+    /// Bare VCS atom (`git`, `hg`, `semver`, ...).
+    Vcs(rizer_symbols::Atom),
+    /// `{cmd, ShellCommand}` -- rebar3 runs the command at build time.
+    Cmd(String),
+    /// `{file, FileName}` -- rebar3 reads the file at build time.
+    File(String),
+    /// `{VCS, Args}` -- arbitrary VCS resource directive
+    /// (e.g. `{git, short}`, `{git, long}`).
+    VcsTagged { vcs: rizer_symbols::Atom, args: rizer_etf::Term },
 }
 ```
 

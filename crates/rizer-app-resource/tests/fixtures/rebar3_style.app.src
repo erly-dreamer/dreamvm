@@ -1,0 +1,17 @@
+%% Synthetic rebar3-style .app.src fixture.
+%%
+%% Exercises the rebar3 directive shapes for the `vsn` slot per
+%% ~/github/erlang/rebar3/apps/rebar/src/rebar_utils.erl::vcs_vsn_cmd/3:
+%%   - bare VCS atom (`git`)
+%% Real rebar3 projects often use `{vsn, git}`, `{vsn, {cmd, "..."}}`,
+%% or `{vsn, {file, "VSN"}}`. This fixture pins one shape; the
+%% remaining shapes are exercised by hand-built unit-test terms.
+{application, my_rebar3_app,
+ [{description, "rebar3-style synthetic fixture"},
+  {vsn, git},
+  {modules, []},
+  {registered, []},
+  {applications, [kernel, stdlib]},
+  {env, []},
+  {mod, {my_rebar3_app, []}}
+ ]}.

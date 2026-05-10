@@ -11,7 +11,7 @@
 use rizer_etf::Term;
 use rizer_symbols::Atom;
 
-use crate::types::{App, ModCallback, StartPhase};
+use crate::types::{App, ModCallback, StartPhase, Vsn};
 
 // ---------------------------------------------------------------------------
 // Public entry point
@@ -54,7 +54,7 @@ pub fn render(app: &App) -> String {
     if let Some(vsn) = &app.vsn {
         sep!();
         out.push_str("  {vsn, ");
-        push_string(&mut out, vsn);
+        push_vsn(&mut out, vsn);
         out.push('}');
     }
 
@@ -217,6 +217,30 @@ fn push_api_funs_inner(out: &mut String, funs: &[(Atom, u8)]) {
 // ---------------------------------------------------------------------------
 // Atom printing
 // ---------------------------------------------------------------------------
+
+fn push_vsn(out: &mut String, vsn: &Vsn) {
+    match vsn {
+        Vsn::Literal(s) => push_string(out, s),
+        Vsn::Vcs(a) => push_atom(out, a),
+        Vsn::Cmd(s) => {
+            out.push_str("{cmd, ");
+            push_string(out, s);
+            out.push('}');
+        }
+        Vsn::File(s) => {
+            out.push_str("{file, ");
+            push_string(out, s);
+            out.push('}');
+        }
+        Vsn::VcsTagged { vcs, args } => {
+            out.push('{');
+            push_atom(out, vcs);
+            out.push_str(", ");
+            push_term(out, args);
+            out.push('}');
+        }
+    }
+}
 
 fn push_atom(out: &mut String, atom: &Atom) {
     rizer_symbols::push_atom_name(out, atom.as_str());

@@ -1,6 +1,6 @@
 //! Unit tests: per-error-variant coverage and per-property happy-path tests.
 
-use rizer_app_resource::{AppResourceError, from_source_bytes, from_term};
+use rizer_app_resource::{AppResourceError, Vsn, from_source_bytes, from_term};
 use rizer_etf::Term;
 use rizer_symbols::Atom;
 
@@ -313,7 +313,90 @@ fn happy_description() {
 fn happy_vsn_placeholder() {
     let term = app_tuple("foo", vec![kv("vsn", charlist("%VSN%"))]);
     let app = from_term(&term).expect("vsn placeholder parses");
-    assert_eq!(app.vsn, Some("%VSN%".to_string()));
+    assert_eq!(app.vsn, Some(Vsn::Literal("%VSN%".to_string())));
+}
+
+#[test]
+fn happy_vsn_vcs_atom() {
+    // rebar3 `{vsn, git}` -- bare VCS directive atom.
+    let term = app_tuple(
+        "foo",
+        vec![kv(
+            "vsn",
+            Term::Atom(rizer_symbols::Atom::from_utf8(b"git").unwrap()),
+        )],
+    );
+    let app = from_term(&term).expect("bare VCS atom vsn parses");
+    match app.vsn {
+        Some(Vsn::Vcs(a)) => assert_eq!(a.as_str(), "git"),
+        other => panic!("expected Vcs, got {other:?}"),
+    }
+}
+
+#[test]
+fn happy_vsn_cmd_directive() {
+    // rebar3 `{vsn, {cmd, "git describe --tags"}}` directive.
+    let inner = Term::Tuple(vec![
+        Term::Atom(rizer_symbols::Atom::from_utf8(b"cmd").unwrap()),
+        charlist("git describe --tags"),
+    ]);
+    let term = app_tuple("foo", vec![kv("vsn", inner)]);
+    let app = from_term(&term).expect("cmd directive vsn parses");
+    match app.vsn {
+        Some(Vsn::Cmd(s)) => assert_eq!(s, "git describe --tags"),
+        other => panic!("expected Cmd, got {other:?}"),
+    }
+}
+
+#[test]
+fn happy_vsn_file_directive() {
+    let inner = Term::Tuple(vec![
+        Term::Atom(rizer_symbols::Atom::from_utf8(b"file").unwrap()),
+        charlist("VSN"),
+    ]);
+    let term = app_tuple("foo", vec![kv("vsn", inner)]);
+    let app = from_term(&term).expect("file directive vsn parses");
+    match app.vsn {
+        Some(Vsn::File(s)) => assert_eq!(s, "VSN"),
+        other => panic!("expected File, got {other:?}"),
+    }
+}
+
+#[test]
+fn happy_vsn_vcs_tagged() {
+    // rebar3 `{vsn, {git, short}}` -- VCS resource directive.
+    let inner = Term::Tuple(vec![
+        Term::Atom(rizer_symbols::Atom::from_utf8(b"git").unwrap()),
+        Term::Atom(rizer_symbols::Atom::from_utf8(b"short").unwrap()),
+    ]);
+    let term = app_tuple("foo", vec![kv("vsn", inner)]);
+    let app = from_term(&term).expect("VCS-tagged vsn parses");
+    match app.vsn {
+        Some(Vsn::VcsTagged { vcs, args }) => {
+            assert_eq!(vcs.as_str(), "git");
+            match args {
+                Term::Atom(a) => assert_eq!(a.as_str(), "short"),
+                other => panic!("expected Atom args, got {other:?}"),
+            }
+        }
+        other => panic!("expected VcsTagged, got {other:?}"),
+    }
+}
+
+#[test]
+fn err_vsn_cmd_with_non_charlist_payload() {
+    // `{cmd, 42}` is malformed; second slot must be a charlist.
+    let inner = Term::Tuple(vec![
+        Term::Atom(rizer_symbols::Atom::from_utf8(b"cmd").unwrap()),
+        Term::SmallInteger(42),
+    ]);
+    let term = app_tuple("foo", vec![kv("vsn", inner)]);
+    match from_term(&term) {
+        Err(AppResourceError::PropertyValueShape { property, .. }) => {
+            assert_eq!(property, "vsn");
+        }
+        other => panic!("expected PropertyValueShape, got {other:?}"),
+    }
 }
 
 #[test]
@@ -486,5 +569,5 @@ fn from_source_bytes_minimal() {
     let src = b"{application, myapp, [{vsn, \"1.0\"}]}.";
     let app = from_source_bytes(src).expect("minimal source parses");
     assert_eq!(app.name.as_str(), "myapp");
-    assert_eq!(app.vsn, Some("1.0".to_string()));
+    assert_eq!(app.vsn, Some(Vsn::Literal("1.0".to_string())));
 }

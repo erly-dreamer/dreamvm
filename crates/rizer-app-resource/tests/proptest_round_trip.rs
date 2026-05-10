@@ -11,7 +11,7 @@
 //! property tests are the load-bearing coverage complement.
 
 use proptest::prelude::*;
-use rizer_app_resource::{App, ModCallback, StartPhase, from_source_bytes, render};
+use rizer_app_resource::{App, ModCallback, StartPhase, Vsn, from_source_bytes, render};
 use rizer_etf::Term;
 use rizer_symbols::Atom;
 
@@ -53,6 +53,19 @@ fn arb_term_vec() -> impl Strategy<Value = Vec<Term>> {
 
 fn arb_version_string() -> impl Strategy<Value = String> {
     "[0-9]{1,3}\\.[0-9]{1,3}"
+}
+
+fn arb_vsn() -> impl Strategy<Value = Vsn> {
+    prop_oneof![
+        arb_version_string().prop_map(Vsn::Literal),
+        arb_atom().prop_map(Vsn::Vcs),
+        "[a-zA-Z0-9 _.-]{1,20}".prop_map(Vsn::Cmd),
+        "[a-zA-Z0-9_./-]{1,20}".prop_map(Vsn::File),
+        (arb_atom(), arb_atom()).prop_map(|(vcs, args_atom)| Vsn::VcsTagged {
+            vcs,
+            args: Term::Atom(args_atom),
+        }),
+    ]
 }
 
 fn arb_description() -> impl Strategy<Value = String> {
@@ -154,7 +167,7 @@ fn arb_app() -> impl Strategy<Value = App> {
     let base = (
         arb_atom(),
         prop_oneof![Just(None), arb_description().prop_map(Some)],
-        prop_oneof![Just(None), arb_version_string().prop_map(Some)],
+        prop_oneof![Just(None), arb_vsn().prop_map(Some)],
         arb_atom_vec(),
         arb_atom_vec(),
         arb_atom_vec(),

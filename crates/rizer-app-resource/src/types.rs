@@ -26,10 +26,11 @@ pub struct App {
     /// but not required by the parser; missing entries surface as `None`.
     pub description: Option<String>,
 
-    /// Application version string. `.app.src` files often carry the
-    /// literal `"%VSN%"` placeholder pre-substitution; the parser preserves
-    /// whatever bytes are present.
-    pub vsn: Option<String>,
+    /// Application version. Mix-style `.app.src` files carry literal
+    /// strings (often the `"%VSN%"` placeholder pre-substitution).
+    /// rebar3 `.app.src` files may carry directive shapes that rebar3
+    /// resolves at compile time -- see [`Vsn`].
+    pub vsn: Option<Vsn>,
 
     /// Modules the application owns. Order is preserved from the source.
     /// Duplicate detection is not performed at parse time.
@@ -93,6 +94,43 @@ pub struct ModCallback {
     /// Start arguments passed to `Module:start/2`. Arbitrary terms; the
     /// parser does not interpret them.
     pub args: Vec<Term>,
+}
+
+/// Application `vsn` slot.
+///
+/// Mix-style `.app.src` files use [`Vsn::Literal`] (often the
+/// `"%VSN%"` placeholder pre-substitution). rebar3 ecosystem
+/// `.app.src` files use directive shapes per
+/// `~/github/erlang/rebar3/apps/rebar/src/rebar_utils.erl::vcs_vsn_cmd/3`
+/// that rebar3 resolves at build time -- the parser preserves the
+/// directive verbatim so a build-tool consumer can interpret it
+/// without re-parsing the source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Vsn {
+    /// A literal version string (or Mix-style placeholder like
+    /// `"%VSN%"` -- the parser does not interpret placeholders).
+    Literal(String),
+    /// A bare VCS directive atom (`git`, `hg`, `semver`, ...).
+    /// rebar3 resolves these by querying the VCS at build time.
+    Vcs(Atom),
+    /// A `{cmd, ShellCommand}` directive. rebar3 runs the command
+    /// at build time and uses its trimmed stdout as the version.
+    Cmd(String),
+    /// A `{file, FileName}` directive. rebar3 reads the named file
+    /// at build time and uses its trimmed contents as the version.
+    File(String),
+    /// A `{VCS, Args}` 2-tuple where `VCS` is an atom other than
+    /// `cmd` / `file`. Carries the args term verbatim since rebar3
+    /// resource plugins interpret the second element freely
+    /// (e.g. `{git, short}` -> args=`Atom("short")`,
+    /// `{git, long}` -> args=`Atom("long")`, custom resources may
+    /// pass arbitrary terms).
+    VcsTagged {
+        /// VCS atom (`git`, `hg`, ...).
+        vcs: Atom,
+        /// Tail term passed to the resource plugin.
+        args: Term,
+    },
 }
 
 /// A single `{Phase, PhaseArgs}` pair from the `start_phases` property.

@@ -8,7 +8,7 @@ use rizer_etf::Term;
 use rizer_symbols::Atom;
 
 use crate::error::AppResourceError;
-use crate::types::{App, ModCallback, StartPhase};
+use crate::types::{App, ModCallback, StartPhase, Vsn};
 
 // ---------------------------------------------------------------------------
 // Public entry points
@@ -66,7 +66,7 @@ pub fn from_source_bytes(bytes: &[u8]) -> Result<App, AppResourceError> {
 
 fn parse_properties(name: Atom, props: Vec<&Term>) -> Result<App, AppResourceError> {
     let mut description: Option<String> = None;
-    let mut vsn: Option<String> = None;
+    let mut vsn: Option<Vsn> = None;
     let mut modules: Vec<Atom> = Vec::new();
     let mut registered: Vec<Atom> = Vec::new();
     let mut applications: Vec<Atom> = Vec::new();
@@ -100,12 +100,7 @@ fn parse_properties(name: Atom, props: Vec<&Term>) -> Result<App, AppResourceErr
                 description = Some(s);
             }
             "vsn" => {
-                let s =
-                    parse_charlist(val).ok_or_else(|| AppResourceError::PropertyValueShape {
-                        property: "vsn",
-                        detail: "expected a charlist (list of integer codepoints)".to_string(),
-                    })?;
-                vsn = Some(s);
+                vsn = Some(parse_vsn(val)?);
             }
             "modules" => {
                 modules = parse_atom_list(val, "modules")?;
@@ -160,6 +155,62 @@ fn parse_properties(name: Atom, props: Vec<&Term>) -> Result<App, AppResourceErr
 // ---------------------------------------------------------------------------
 // Per-property decoders
 // ---------------------------------------------------------------------------
+
+/// Parse the `vsn` property.
+///
+/// Accepts the Mix-style charlist (e.g. `"%VSN%"`, `"1.0"`) and the
+/// rebar3 directive shapes documented in
+/// `~/github/erlang/rebar3/apps/rebar/src/rebar_utils.erl::vcs_vsn_cmd/3`:
+///
+/// - bare VCS atom: `git`, `hg`, `semver`, ...
+/// - `{cmd, ShellCommand}`: command run at build time
+/// - `{file, FileName}`: file read at build time
+/// - `{VCS, Args}`: arbitrary VCS resource directive (e.g.
+///   `{git, short}`, `{git, long}`)
+fn parse_vsn(val: &Term) -> Result<Vsn, AppResourceError> {
+    if let Some(s) = parse_charlist(val) {
+        return Ok(Vsn::Literal(s));
+    }
+    match val {
+        Term::Atom(a) => Ok(Vsn::Vcs(a.clone())),
+        Term::Tuple(elems) if elems.len() == 2 => {
+            let head = match &elems[0] {
+                Term::Atom(a) => a,
+                _ => {
+                    return Err(AppResourceError::PropertyValueShape {
+                        property: "vsn",
+                        detail: "expected atom in first slot of `{Vcs, Args}` tuple".to_string(),
+                    });
+                }
+            };
+            match head.as_str() {
+                "cmd" => parse_charlist(&elems[1]).map(Vsn::Cmd).ok_or(
+                    AppResourceError::PropertyValueShape {
+                        property: "vsn",
+                        detail: "expected charlist as second element of `{cmd, _}`".to_string(),
+                    },
+                ),
+                "file" => parse_charlist(&elems[1]).map(Vsn::File).ok_or(
+                    AppResourceError::PropertyValueShape {
+                        property: "vsn",
+                        detail: "expected charlist as second element of `{file, _}`".to_string(),
+                    },
+                ),
+                _ => Ok(Vsn::VcsTagged {
+                    vcs: head.clone(),
+                    args: elems[1].clone(),
+                }),
+            }
+        }
+        _ => Err(AppResourceError::PropertyValueShape {
+            property: "vsn",
+            detail: format!(
+                "expected charlist, atom, or `{{Vcs, Args}}` tuple, found {}",
+                term_type_name(val)
+            ),
+        }),
+    }
+}
 
 /// Parse an atom list property: `[Atom, ...]`.
 fn parse_atom_list(val: &Term, property: &'static str) -> Result<Vec<Atom>, AppResourceError> {

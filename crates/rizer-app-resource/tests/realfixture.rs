@@ -11,7 +11,7 @@
 //! oracle file. Real-fixture corpus + property round-trip + per-error
 //! unit tests are the discipline.
 
-use rizer_app_resource::from_source_bytes;
+use rizer_app_resource::{Vsn, from_source_bytes};
 
 fn fixture(name: &str) -> Vec<u8> {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -29,7 +29,7 @@ fn kernel_parses() {
     let bytes = fixture("kernel.app.src");
     let app = from_source_bytes(&bytes).expect("kernel.app.src must parse");
     assert_eq!(app.name.as_str(), "kernel");
-    assert_eq!(app.vsn, Some("%VSN%".to_string()));
+    assert_eq!(app.vsn, Some(Vsn::Literal("%VSN%".to_string())));
     // kernel has a large modules list.
     assert!(
         app.modules.len() > 50,
@@ -61,7 +61,7 @@ fn stdlib_parses() {
     let bytes = fixture("stdlib.app.src");
     let app = from_source_bytes(&bytes).expect("stdlib.app.src must parse");
     assert_eq!(app.name.as_str(), "stdlib");
-    assert_eq!(app.vsn, Some("%VSN%".to_string()));
+    assert_eq!(app.vsn, Some(Vsn::Literal("%VSN%".to_string())));
     assert!(
         app.modules.len() > 30,
         "stdlib should have many modules, got {}",
@@ -130,6 +130,25 @@ fn runtime_tools_parses() {
 // All four OTP fixtures: sanity pass
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// rebar3_style.app.src -- exercises rebar3 vsn directive shapes
+// ---------------------------------------------------------------------------
+
+#[test]
+fn rebar3_style_parses() {
+    let bytes = fixture("rebar3_style.app.src");
+    let app = from_source_bytes(&bytes).expect("rebar3_style.app.src must parse");
+    assert_eq!(app.name.as_str(), "my_rebar3_app");
+    match app.vsn {
+        Some(Vsn::Vcs(ref a)) => assert_eq!(a.as_str(), "git"),
+        ref other => panic!("expected Vsn::Vcs(git), got {other:?}"),
+    }
+    assert!(
+        app.mod_callback.is_some(),
+        "rebar3_style fixture has a mod callback"
+    );
+}
+
 #[test]
 fn all_otp_fixtures_have_vsn_placeholder() {
     for name in &[
@@ -142,7 +161,7 @@ fn all_otp_fixtures_have_vsn_placeholder() {
         let app = from_source_bytes(&bytes).unwrap_or_else(|e| panic!("{name} must parse: {e}"));
         assert_eq!(
             app.vsn,
-            Some("%VSN%".to_string()),
+            Some(Vsn::Literal("%VSN%".to_string())),
             "{name} should have %VSN% placeholder"
         );
     }
