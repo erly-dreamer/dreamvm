@@ -7272,3 +7272,340 @@ fn parse_msacc_oracle_line(path: &Path, line: &str) -> Result<MsaccOracleEntry, 
         state_keys,
     })
 }
+
+// ===========================================================================
+// rizer-instrument
+// ===========================================================================
+
+const INSTRUMENT_FIXTURE_DIR_REL: &str = "crates/rizer-instrument/tests/fixtures";
+const INSTRUMENT_PROBE_REL: &str = "oracles/instrument/probe.erl";
+const INSTRUMENT_ORACLE_REL: &str = "../rizer-instrument/tests/fixtures/instrument_oracle.toml";
+
+/// (scenario_name, kind, options-erl-source) tuples driving the
+/// fixture-gen escript. The Erlang source for `Options` is spliced
+/// directly into the call -- intentional, the values come from this
+/// trusted const, never user input.
+const INSTRUMENT_FIXTURES: &[(&str, &str, &str)] = &[
+    (
+        "allocations-default",
+        "allocations",
+        "#{histogram_start => 128, histogram_width => 18}",
+    ),
+    (
+        "allocations-narrow",
+        "allocations",
+        "#{histogram_start => 64, histogram_width => 8}",
+    ),
+    (
+        "carriers-default",
+        "carriers",
+        "#{histogram_start => 512, histogram_width => 14}",
+    ),
+];
+
+const INSTRUMENT_GEN_ERL: &str = r##"#!/usr/bin/env escript
+%%! +Muatags true
+%%
+%% gen_instrument_fixtures.erl -- generate instrument fixture ETF files.
+%%
+%% Invoked as: escript <script> <scenario> <kind> <options_erl> <dest_dir>
+%%
+%% `<options_erl>` is an Erlang map literal (e.g.
+%% "#{histogram_start => 128, histogram_width => 18}") that is parsed
+%% via erl_scan/erl_parse/erl_eval. The escript sets `+Muatags true`
+%% via the leading `%%!` line so the alloc_util allocators tag blocks
+%% with origin atoms; without that flag instrument:allocations/1
+%% returns {error, not_enabled}.
+
+main([Scenario, Kind, OptionsSrc, DestDir]) ->
+    ok = filelib:ensure_dir(DestDir ++ "/"),
+    Options = parse_options(OptionsSrc),
+    %% Brief workload to exercise allocators.
+    workload(),
+    Term = call_instrument(list_to_atom(Kind), Options),
+    Path = filename:join(DestDir, "instrument.etf"),
+    ok = file:write_file(Path, term_to_binary(Term)),
+    io:format("scenario ~s kind ~s wrote ~s~n", [Scenario, Kind, Path]),
+    ok.
+
+call_instrument(allocations, Options) -> instrument:allocations(Options);
+call_instrument(carriers, Options) -> instrument:carriers(Options).
+
+parse_options(Src) ->
+    {ok, Tokens, _} = erl_scan:string(Src ++ "."),
+    {ok, ExprList} = erl_parse:parse_exprs(Tokens),
+    {value, Value, _} = erl_eval:exprs(ExprList, []),
+    Value.
+
+workload() ->
+    %% Spawn a handful of workers that allocate binaries and ETS
+    %% tables briefly. Aim is enough variety to populate per-origin
+    %% block-type histograms; counter values are not compared.
+    Self = self(),
+    Pids = [spawn(fun() -> worker(Self, N) end) || N <- lists:seq(1, 8)],
+    [receive {done, P} -> ok end || P <- Pids],
+    ok.
+
+worker(Parent, _N) ->
+    Bins = [crypto:strong_rand_bytes(256) || _ <- lists:seq(1, 32)],
+    Tab = ets:new(rizer_instrument_workload, [set, public]),
+    [ets:insert(Tab, {K, B}) || {K, B} <- lists:zip(lists:seq(1, length(Bins)), Bins)],
+    ets:delete(Tab),
+    erlang:garbage_collect(),
+    _ = length(Bins),
+    Parent ! {done, self()}.
+"##;
+
+pub fn gen_instrument_fixtures() -> Result<(), String> {
+    let xtask_dir = xtask_dir();
+    let workspace_root = xtask_dir
+        .parent()
+        .and_then(|p| p.parent())
+        .ok_or_else(|| {
+            "could not determine workspace root from xtask CARGO_MANIFEST_DIR".to_string()
+        })?
+        .to_path_buf();
+
+    let fixtures_dest = workspace_root.join(INSTRUMENT_FIXTURE_DIR_REL);
+    fs::create_dir_all(&fixtures_dest)
+        .map_err(|e| format!("creating {}: {e}", fixtures_dest.display()))?;
+
+    let release = otp_release()?;
+    let tmpdir = tempfile::tempdir().map_err(|e| format!("creating temp dir: {e}"))?;
+    let script_path = tmpdir.path().join("gen_instrument_fixtures.erl");
+    fs::write(&script_path, INSTRUMENT_GEN_ERL)
+        .map_err(|e| format!("writing fixture gen script: {e}"))?;
+
+    for (scenario, kind, options_src) in INSTRUMENT_FIXTURES {
+        let dest_dir = fixtures_dest.join(scenario);
+        if dest_dir.exists() {
+            fs::remove_dir_all(&dest_dir)
+                .map_err(|e| format!("removing prior {}: {e}", dest_dir.display()))?;
+        }
+        fs::create_dir_all(&dest_dir)
+            .map_err(|e| format!("creating {}: {e}", dest_dir.display()))?;
+        let dest_str = dest_dir
+            .to_str()
+            .ok_or_else(|| format!("non-UTF-8 dest path: {dest_dir:?}"))?
+            .to_string();
+        eprintln!("gen-instrument-fixtures: generating {scenario} ({kind}) ...");
+        let status = Command::new("escript")
+            .arg(&script_path)
+            .arg(scenario)
+            .arg(kind)
+            .arg(options_src)
+            .arg(&dest_str)
+            .current_dir(tmpdir.path())
+            .status()
+            .map_err(|e| format!("spawning escript for {scenario}: {e}"))?;
+        if !status.success() {
+            return Err(format!(
+                "escript exited non-zero for scenario {scenario} (exit {})",
+                status.code().unwrap_or(-1)
+            ));
+        }
+    }
+
+    eprintln!(
+        "gen-instrument-fixtures: wrote {} fixtures to {} (OTP {release})",
+        INSTRUMENT_FIXTURES.len(),
+        fixtures_dest.display(),
+    );
+    Ok(())
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind")]
+enum InstrumentOracleEntry {
+    #[serde(rename = "instrument_allocations")]
+    Allocations {
+        fixture: String,
+        histogram_start: u64,
+        histogram_width: u32,
+        origin_count: u32,
+        unscanned_size: u64,
+        block_types: Vec<String>,
+    },
+    #[serde(rename = "instrument_carriers")]
+    Carriers {
+        fixture: String,
+        histogram_start: u64,
+        histogram_width: u32,
+        carrier_count: u32,
+        allocator_types: Vec<String>,
+        block_types: Vec<String>,
+    },
+}
+
+pub fn gen_instrument_oracle() -> Result<(), String> {
+    let xtask_dir = xtask_dir();
+    let workspace_root = xtask_dir
+        .parent()
+        .and_then(|p| p.parent())
+        .ok_or_else(|| {
+            "could not determine workspace root from xtask CARGO_MANIFEST_DIR".to_string()
+        })?
+        .to_path_buf();
+    let fixtures_dir = workspace_root.join(INSTRUMENT_FIXTURE_DIR_REL);
+    let probe = xtask_dir.join(INSTRUMENT_PROBE_REL);
+    let output = xtask_dir.join(INSTRUMENT_ORACLE_REL);
+
+    if !probe.exists() {
+        return Err(format!("probe not found at {}", probe.display()));
+    }
+
+    let release = otp_release()?;
+
+    let etf_paths: Vec<PathBuf> = INSTRUMENT_FIXTURES
+        .iter()
+        .map(|(name, _, _)| fixtures_dir.join(name).join("instrument.etf"))
+        .collect();
+
+    for path in &etf_paths {
+        if !path.exists() {
+            return Err(format!(
+                "instrument fixture {} missing; run `cargo xtask gen-instrument-fixtures` first",
+                path.display()
+            ));
+        }
+    }
+
+    let stdin_lines: Vec<String> = etf_paths
+        .iter()
+        .map(|p| {
+            p.to_str()
+                .ok_or_else(|| format!("non-UTF-8 path: {p:?}"))
+                .map(|s| s.to_string())
+        })
+        .collect::<Result<_, _>>()?;
+
+    let mut probe_cmd = Command::new("escript");
+    probe_cmd.arg(&probe);
+    let lines = run_probe(probe_cmd, &stdin_lines)?;
+
+    let entries: Vec<InstrumentOracleEntry> = etf_paths
+        .iter()
+        .zip(&lines)
+        .map(|(p, line)| parse_instrument_oracle_line(p, line))
+        .collect::<Result<_, _>>()?;
+
+    let header = format!(
+        "# instrument_oracle.toml -- committed differential oracle for rizer-instrument\n\
+         #\n\
+         # DO NOT HAND-EDIT. Regenerate with:\n\
+         #   cargo xtask gen-instrument-fixtures\n\
+         #   cargo xtask gen-instrument-oracle\n\
+         #\n\
+         # OTP release: {release}\n\
+         # Probe:       crates/xtask/oracles/instrument/probe.erl\n\
+         # Fixtures:    crates/rizer-instrument/tests/fixtures/\n\
+         #\n\
+         # Schema:\n\
+         #   kind = \"instrument_allocations\":\n\
+         #     fixture, histogram_start, histogram_width, origin_count,\n\
+         #     unscanned_size, block_types (lex-sorted distinct atoms).\n\
+         #   kind = \"instrument_carriers\":\n\
+         #     fixture, histogram_start, histogram_width, carrier_count,\n\
+         #     allocator_types (lex-sorted), block_types (lex-sorted).\n\
+         #   Counter / size VALUES are not compared (run-to-run drift); the\n\
+         #   oracle compares structural shape only.\n",
+    );
+
+    let count = entries.len();
+    let body = render_body(entries)?;
+    write_oracle_file(&output, &header, &body)?;
+    eprintln!(
+        "gen-instrument-oracle: wrote {count} oracle entries to {} (OTP {release})",
+        output.display()
+    );
+    Ok(())
+}
+
+fn parse_instrument_oracle_line(path: &Path, line: &str) -> Result<InstrumentOracleEntry, String> {
+    let parts: Vec<&str> = line.splitn(7, '\t').collect();
+    if parts.len() < 2 {
+        return Err(format!(
+            "probe line too short for {}: {line:?}",
+            path.display()
+        ));
+    }
+    if let Some(rest) = parts[1].strip_prefix("error:") {
+        return Err(format!("probe error for {}: {rest}", path.display()));
+    }
+
+    let fixture = path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .unwrap_or("unknown")
+        .to_string();
+
+    if parts.len() < 7 {
+        return Err(format!(
+            "instrument probe line missing columns for {}: {line:?}",
+            path.display()
+        ));
+    }
+
+    let histogram_start: u64 = parts[2].parse().map_err(|e| {
+        format!(
+            "histogram_start parse for {}: {e} -- value was {:?}",
+            path.display(),
+            parts[2]
+        )
+    })?;
+    let histogram_width: u32 = parts[3].parse().map_err(|e| {
+        format!(
+            "histogram_width parse for {}: {e} -- value was {:?}",
+            path.display(),
+            parts[3]
+        )
+    })?;
+    let count_field: u32 = parts[4].parse().map_err(|e| {
+        format!(
+            "count parse for {}: {e} -- value was {:?}",
+            path.display(),
+            parts[4]
+        )
+    })?;
+
+    let split_atoms = |s: &str| -> Vec<String> {
+        if s.is_empty() {
+            Vec::new()
+        } else {
+            s.split(',').map(|x| x.to_string()).collect()
+        }
+    };
+
+    match parts[1] {
+        "instrument_allocations" => {
+            let unscanned_size: u64 = parts[5].parse().map_err(|e| {
+                format!(
+                    "unscanned_size parse for {}: {e} -- value was {:?}",
+                    path.display(),
+                    parts[5]
+                )
+            })?;
+            Ok(InstrumentOracleEntry::Allocations {
+                fixture,
+                histogram_start,
+                histogram_width,
+                origin_count: count_field,
+                unscanned_size,
+                block_types: split_atoms(parts[6]),
+            })
+        }
+        "instrument_carriers" => Ok(InstrumentOracleEntry::Carriers {
+            fixture,
+            histogram_start,
+            histogram_width,
+            carrier_count: count_field,
+            allocator_types: split_atoms(parts[5]),
+            block_types: split_atoms(parts[6]),
+        }),
+        other => Err(format!(
+            "unrecognised instrument probe kind for {}: {other:?}",
+            path.display()
+        )),
+    }
+}

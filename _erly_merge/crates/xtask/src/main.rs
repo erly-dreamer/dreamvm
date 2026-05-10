@@ -268,6 +268,19 @@
 //!                              VALUES drift run-to-run and are not compared. Writes
 //!                              `msacc_oracle.toml` under `crates/rizer-msacc/tests/fixtures/`.
 //!                              Requires OTP (`escript`) on PATH. See ADR 0008.
+//!   gen-instrument-fixtures    Regenerate the rizer-instrument fixture ETF files. Drives an
+//!                              `erl +Muatags true` runtime to enable allocator-block tagging,
+//!                              then captures `term_to_binary` of
+//!                              `instrument:allocations(#{...})` (allocations-default,
+//!                              allocations-narrow) or `instrument:carriers(#{...})`
+//!                              (carriers-default). Requires OTP (`escript`) on PATH.
+//!   gen-instrument-oracle      Regenerate the rizer-instrument differential oracle by driving
+//!                              `oracles/instrument/probe.erl` against each fixture. Emits
+//!                              structural shape (histogram dimensions, atom sets, counts);
+//!                              counter / size VALUES are not compared. Writes
+//!                              `instrument_oracle.toml` under
+//!                              `crates/rizer-instrument/tests/fixtures/`. Requires OTP
+//!                              (`escript`) on PATH. See ADR 0008.
 
 #![forbid(unsafe_code)]
 
@@ -333,6 +346,8 @@ fn main() {
         Some("gen-cover-oracle") => exit_on_err(oracle::gen_cover_oracle()),
         Some("gen-msacc-fixtures") => exit_on_err(oracle::gen_msacc_fixtures()),
         Some("gen-msacc-oracle") => exit_on_err(oracle::gen_msacc_oracle()),
+        Some("gen-instrument-fixtures") => exit_on_err(oracle::gen_instrument_fixtures()),
+        Some("gen-instrument-oracle") => exit_on_err(oracle::gen_instrument_oracle()),
         Some(unknown) => {
             eprintln!("unknown subcommand: {unknown}");
             usage();
@@ -370,6 +385,7 @@ fn usage() {
          gen-ets-snapshot-fixtures, gen-ets-snapshot-oracle, \
          gen-cover-fixtures, gen-cover-oracle, \
          gen-msacc-fixtures, gen-msacc-oracle, \
+         gen-instrument-fixtures, gen-instrument-oracle, \
          gen-crashdump-diff-fixtures, \
          gen-crashdump-resolver-fixtures"
     );
