@@ -21,6 +21,9 @@ Target: <=200 lines. Content over budget is a smell, not a victory.
 6. **Route findings.** Distill answers into the right destinations
    (see step 6 routing table).
 7. **Commit.** Work and plan update together.
+8. **Repeat.** Return to step 2. If the *Now* item is complete,
+   update `plan.md` and advance to the next item. If the session
+   has run long or context is stale, return to step 1.
 
 If the plan is stale (the *Now* item's definition of done is
 already met, sections do not match reality, or *Recent
