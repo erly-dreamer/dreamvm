@@ -128,7 +128,7 @@ impl CoverItemIter<'_> {
         })?;
 
         // Step 3: check for {'$size', Size2} indirection.
-        let item_term = match decode_size_indirection(&term1)? {
+        let item_term = match decode_size_indirection(&term1, prefix_offset)? {
             Some(size2) => {
                 let bin2_start = self.cursor;
                 let bin2_end =
@@ -169,7 +169,11 @@ impl CoverItemIter<'_> {
 /// The arity check has to be exact -- we do not want to misclassify
 /// a future cover-extension item that happens to start with the atom
 /// `'$size'` followed by something else.
-fn decode_size_indirection(term: &Term) -> Result<Option<usize>, CoverError> {
+///
+/// `prefix_offset` is the byte offset of the first-stage 1-byte
+/// prefix in the input; threaded through so framing errors carry
+/// a real, useful position.
+fn decode_size_indirection(term: &Term, prefix_offset: usize) -> Result<Option<usize>, CoverError> {
     let elems = match term {
         Term::Tuple(v) if v.len() == 2 => v,
         _ => return Ok(None),
@@ -181,10 +185,7 @@ fn decode_size_indirection(term: &Term) -> Result<Option<usize>, CoverError> {
         return Ok(None);
     }
     let n = term_to_usize(&elems[1]).ok_or_else(|| CoverError::Framing {
-        // The offset is fuzzy here; the framing is malformed because
-        // the indirection wrapper had a non-integer second element.
-        // We do not have the prefix offset in scope; report 0.
-        offset: 0,
+        offset: prefix_offset,
         detail: format!(
             "$size indirection: second element is not a non-negative integer: {:?}",
             elems[1]

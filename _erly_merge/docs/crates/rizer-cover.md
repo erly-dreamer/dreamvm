@@ -435,11 +435,16 @@ Std-only at the public surface plus `rizer-etf`,
 
 1. **`FilePath` representation.** `cover.erl` writes
    `term_to_binary({file, Module, File}, [compressed])` where
-   `File` is whatever string the BEAM file's compile_info
-   recorded -- typically an absolute path on the build host.
-   Rizer surfaces this as a `String`; consumers that want to
-   normalise (relativise, strip build prefixes) do so
-   themselves. Documented; no parser-side action.
+   `File` is whatever string the BEAM file's `compile_info`
+   recorded. The compiler stores the source as a charlist (a
+   `list()` per `erl_compile.hrl`'s `#compile.source` field),
+   so cover always emits an Erlang string -- never a binary --
+   for `File`. The parser accepts `Term::Nil` and a proper
+   `Term::List` of small integers and rejects every other
+   shape (including `Term::Binary`) as
+   `CoverError::InvalidItemShape`. Consumers that want to
+   normalise the path (relativise, strip build prefixes) do
+   so themselves on the resulting `String`.
 2. **Bump-record schema drift.** The `#bump{}` record has
    carried five fields (`module, function, arity, clause,
    line`) since OTP 17. If a future OTP version adds or
