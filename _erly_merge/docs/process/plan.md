@@ -23,21 +23,38 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Build out rizer-msacc-live v0.1.** Layer 5 trigger-and-collect
-adapter: typed wrapper over `msacc:available/0`, `msacc:start/1`
-(windowed), and `msacc:stats/0`. RPC over `rizer-erldist-blocking`,
-results parsed via `rizer-msacc`. Closest analogue to
-instrument-live: pure read-only `available` / `stats`, plus a
-windowed `sample(duration)` that delegates to OTP's self-cleaning
-`msacc:start(Tmo)` BIF (always ends in `stop()` on the BEAM side,
-no Rust-side lifecycle ownership). Standalone `start` / `stop` /
-`reset` primitives deferred -- they flip a global system flag
-without per-instance ownership; the deferred entry calls out the
-shape that earns its place when a consumer surfaces. Buildout
-mirrors instrument-live: scope doc + single-commit code +
-chunk-boundary review + status flip.
+**Pull the next phase-9.5 candidate.** Two trigger-and-collect
+crates shipped (rizer-instrument-live, rizer-msacc-live); the
+template is solid. Remaining live profilers
+(rizer-{c,e,f}prof-live) all need start / stop / collect
+lifecycle ownership -- they flip per-process or per-MFA tracing
+state that requires Rust-side cleanup on Drop. Runtime-only
+query crates (rizer-process-info, rizer-system-info, rizer-pg,
+rizer-global, rizer-net-kernel, rizer-supervisor,
+rizer-app-runtime, rizer-persistent-term) are stateless reads
+and follow the instrument-live pattern almost unchanged.
+Picking a runtime-only query likely ships breadth fastest;
+profiler lifecycles are the deeper chunk.
 
 Recently shipped:
+
+- rizer-msacc-live v0.1 (Layer 5 typed wrapper over
+  `msacc:available/0`, `msacc:start/1`, `msacc:stats/0`).
+  Composes rizer-rpc + rizer-erldist-blocking feeding
+  rizer-msacc's static parser. `sample(duration)` delegates
+  to OTP's self-cleaning `msacc:start(Tmo)` BIF; standalone
+  `start`/`stop`/`reset` deferred since they flip a global
+  system flag without per-instance ownership. Window-timeout
+  arithmetic baked into `sample` (`DEFAULT_RPC_TIMEOUT +
+  duration`) so windows above 5s do not trip the default
+  envelope. 8 unit + 11 wire-encoding + 13 reply-unwrapping
+  + 4 mock-adapter + 10 window-timeout tests; 1 real-OTP
+  integration test (77 threads / 6 thread types observed
+  against mise-pinned OTP 28). Chunk-boundary review caught
+  two BLOCKERs: `duration_to_ms` truncating sub-ms windows
+  to zero (silently bypassing the InvalidWindow guard), and
+  the window-timeout test exercising a helper not on the
+  production path. Both fixed.
 
 - rizer-instrument-live v0.1 (Layer 5 typed wrapper over
   `instrument:allocations/0,1` and `instrument:carriers/0,1`).
@@ -115,11 +132,11 @@ rizer-elixir-ast, rizer-project-lock.
   -- the largest single gap, multi-week chunk). rizer-cover,
   rizer-msacc, and rizer-instrument shipped at v0.1.
 - Phase 9.5 live family: rizer-trace-live v0.1 (bedrock
-  primitive) and rizer-instrument-live v0.1 (trigger-and-
-  collect template) shipped. Remaining: rizer-msacc-live
-  (single-call analogue of instrument-live, just a
-  statistics window), rizer-{c,e,f}prof-live (start /
-  stop / collect lifecycle over the static parser),
+  primitive), rizer-instrument-live v0.1 (trigger-and-
+  collect template), and rizer-msacc-live v0.1 (windowed
+  sample analogue) shipped. Remaining:
+  rizer-{c,e,f}prof-live (start / stop / collect lifecycle
+  over the static parser, requires Rust-side Drop cleanup),
   runtime-only queries (rizer-process-info,
   rizer-system-info, rizer-pg, rizer-global,
   rizer-net-kernel, rizer-supervisor, rizer-app-runtime,

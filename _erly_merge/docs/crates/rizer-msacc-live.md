@@ -1,7 +1,7 @@
 # rizer-msacc-live
 
-Status: candidate
-Release: v0.1 (target)
+Status: ready
+Release: v0.1
 Layer: 5 (depends on `rizer-symbols`, `rizer-etf`,
 `rizer-msacc`, `rizer-rpc`, `rizer-erldist-blocking`)
 Peer-OTP: 19.0+ (per `msacc:available/0` `since` doc; default
@@ -401,6 +401,19 @@ tokio, no async-std, no salsa, no logging. `Send`; not
    `msacc:stats/2` analyses round-trip-style. Neither earns
    its place at v0.1; the consumer can transform `MsaccData`
    client-side.
+4. **Cross-instance `sample` interleaving.** Behavioural
+   guarantee 4 covers reentrant-in-sequence on a single
+   `MsaccLive`. `sample` issues two RPCs (`msacc:start(Tmo)`
+   then `msacc:stats/0`); two callers running `sample`
+   concurrently against the same node could see their start
+   windows overlap. The BIF's `stop, reset, start, sleep,
+   stop` sequence is not atomic across operators -- this is
+   a remote-side property, not something we can fix in the
+   wrapper. Lands as a documented constraint when an
+   observability tool surfaces a workload where two
+   independent processes might sample the same node
+   simultaneously; the deferred standalone-primitives entry
+   covers the same coordination question.
 
 ## Notes on design choices
 
