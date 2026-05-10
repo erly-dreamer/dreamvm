@@ -12,8 +12,18 @@ description = "Test-only harness for spawning ephemeral epmd + erl pairs in rize
 # See docs/crates/rizer-otp-harness.md for scope, behavioural guarantees,
 # and open questions.
 
+[features]
+# The `mock` feature pulls in rizer-etf + rizer-rpc to build the
+# `mock` module's `MockAdapter` and friends. Consumers that only use
+# the live-OTP fixture (epmd + erl spawn) leave it off; consumers
+# whose unit tests want a recording adapter set it on the dev-dep
+# line: `rizer-otp-harness = { path = "..", features = ["mock"] }`.
+mock = ["dep:rizer-etf", "dep:rizer-rpc"]
+
 [dependencies]
 rizer-symbols = { path = "../rizer-symbols" }
 rizer-erldist = { path = "../rizer-erldist" }
 rizer-erldist-blocking = { path = "../rizer-erldist-blocking" }
 rizer-epmd-blocking = { path = "../rizer-epmd-blocking" }
+rizer-etf = { path = "../rizer-etf", optional = true }
+rizer-rpc = { path = "../rizer-rpc", optional = true }

@@ -1,0 +1,209 @@
+//! Mock-adapter scaffolding for unit tests of the phase-9.5 live
+//! wrapper crates.
+//!
+//! Six crates (`rizer-process-info`, `rizer-system-info`,
+//! `rizer-app-runtime`, `rizer-trace-live`, `rizer-instrument-live`,
+//! `rizer-msacc-live`) each drove an `Adapter`-generic `Live`
+//! connection type and unit-tested it with a `RecordingAdapter` that
+//! captured outgoing envelopes and returned canned reply terms. The
+//! shape was mechanical: extract the alias-reply tag from each
+//! `RegSend`, then deliver a follow-up `AliasSend` carrying the canned
+//! reply.
+//!
+//! This module hoists that shape behind the `mock` feature so consumers
+//! drop the per-crate duplicate. A consumer's per-test wiring looks
+//! roughly like:
+//!
+//! ```ignore
+//! use rizer_otp_harness::mock::{mock_peer_info, mock_rpc, MockAdapter};
+//!
+//! fn build_live(replies: Vec<Term>) -> (MyLive<MockAdapter>, _) {
+//!     let (adapter, sent) = MockAdapter::new(replies);
+//!     let live = MyLive::with_adapter(adapter, mock_rpc(), mock_peer_info());
+//!     (live, sent)
+//! }
+//! ```
+//!
+//! The harness intentionally does not construct the `Live` type itself:
+//! that constructor is consumer-specific (one per crate) and the rest
+//! of the scaffolding is what every crate was duplicating.
+
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::fmt;
+use std::rc::Rc;
+use std::time::Duration;
+
+use rizer_erldist::{DistEvent, DistMessage, PeerInfo};
+use rizer_erldist_blocking::Adapter;
+use rizer_etf::Term;
+use rizer_rpc::{LocalCaller, Rpc};
+use rizer_symbols::{Atom, NodeName, Pid, Ref};
+
+// ---------------------------------------------------------------------------
+// MockError
+// ---------------------------------------------------------------------------
+
+/// Adapter error type for [`MockAdapter`].
+///
+/// Wraps a static string slice; tests that want to assert a particular
+/// failure path construct it directly.
+#[derive(Debug)]
+pub struct MockError(pub &'static str);
+
+impl fmt::Display for MockError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "mock: {}", self.0)
+    }
+}
+
+impl std::error::Error for MockError {}
+
+// ---------------------------------------------------------------------------
+// MockAdapter
+// ---------------------------------------------------------------------------
+
+/// Recording control-plane adapter for unit tests.
+///
+/// Records every `DistMessage` sent through `send` into a shared
+/// `Rc<RefCell<Vec<_>>>` the consumer can inspect, and returns one
+/// canned reply per outgoing `RegSend` from its `replies` queue,
+/// re-using the outgoing alias for the inbound `AliasSend` so the
+/// upstream `Rpc` state machine pairs the request with the reply.
+///
+/// Implements [`rizer_erldist_blocking::Adapter`] (which the
+/// phase-9.5 live-wrapper crates are generic over via
+/// `Live<A: Adapter>`).
+pub struct MockAdapter {
+    sent: Rc<RefCell<Vec<DistMessage>>>,
+    pending_alias: Option<(Ref, Pid)>,
+    replies: VecDeque<Term>,
+}
+
+impl MockAdapter {
+    /// Build a `MockAdapter` and return a shared handle to the
+    /// recorded-sends vector.
+    ///
+    /// Each subsequent `send` call appends one entry to `sent`; each
+    /// subsequent `poll` pops one reply from `replies` and delivers it
+    /// as an `AliasSend` carrying the alias extracted from the most
+    /// recent `RegSend`. If the queue is empty, `poll` returns `[]`.
+    pub fn new(replies: Vec<Term>) -> (Self, Rc<RefCell<Vec<DistMessage>>>) {
+        let sent = Rc::new(RefCell::new(Vec::new()));
+        let adapter = Self {
+            sent: sent.clone(),
+            pending_alias: None,
+            replies: VecDeque::from(replies),
+        };
+        (adapter, sent)
+    }
+}
+
+impl Adapter for MockAdapter {
+    type Error = MockError;
+
+    fn send(&mut self, msg: DistMessage) -> Result<(), MockError> {
+        self.pending_alias = extract_alias(&msg);
+        self.sent.borrow_mut().push(msg);
+        Ok(())
+    }
+
+    fn poll(&mut self, _timeout: Duration) -> Result<Vec<DistEvent>, MockError> {
+        let Some(reply_term) = self.replies.pop_front() else {
+            return Ok(vec![]);
+        };
+        let Some((alias, from)) = self.pending_alias.take() else {
+            return Ok(vec![]);
+        };
+        let tag = Term::List {
+            elements: vec![Term::Atom(atom("alias"))],
+            tail: Box::new(Term::Reference(alias.clone())),
+        };
+        let message = Term::Tuple(vec![tag, reply_term]);
+        Ok(vec![DistEvent::Message(DistMessage::AliasSend {
+            from,
+            alias,
+            message,
+        })])
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Alias extraction
+// ---------------------------------------------------------------------------
+
+/// Extract the alias-reply tag and originating pid from an outgoing
+/// `RegSend` envelope produced by `rizer-rpc`.
+///
+/// `rizer-rpc` encodes outgoing calls as a `RegSend` whose payload
+/// `{label, {From, [Tag | AliasRef]}, Request}` carries the
+/// alias-reference at the tail of an improper list. Returns `None`
+/// for any other shape (so an envelope this helper does not
+/// understand is dropped silently and `poll` returns `[]`, mirroring
+/// the original per-crate helper's behaviour).
+pub fn extract_alias(msg: &DistMessage) -> Option<(Ref, Pid)> {
+    let DistMessage::RegSend { from, message, .. } = msg else {
+        return None;
+    };
+    let Term::Tuple(elems) = message else {
+        return None;
+    };
+    let Term::Tuple(from_with_alias) = elems.get(1)? else {
+        return None;
+    };
+    let Term::List { elements, tail } = from_with_alias.get(1)? else {
+        return None;
+    };
+    if elements.len() != 1 {
+        return None;
+    }
+    let Term::Reference(alias_ref) = tail.as_ref() else {
+        return None;
+    };
+    Some((alias_ref.clone(), from.clone()))
+}
+
+// ---------------------------------------------------------------------------
+// Test-fixture builders
+// ---------------------------------------------------------------------------
+
+/// Canonical test [`LocalCaller`] -- `rizer@127.0.0.1`, creation = 1.
+///
+/// Matches what every per-crate duplicate used. A consumer that needs
+/// a different identity for a specific test constructs one inline; the
+/// canonical default is plenty for the lifecycle and reply-unwrapping
+/// suites every live-wrapper crate ships.
+pub fn mock_local_caller() -> LocalCaller {
+    LocalCaller {
+        node: NodeName::parse("rizer@127.0.0.1").expect("valid node name"),
+        creation: 1,
+    }
+}
+
+/// Canonical test [`Rpc`] state built from [`mock_local_caller`].
+pub fn mock_rpc() -> Rpc {
+    Rpc::new(mock_local_caller()).expect("Rpc::new with creation=1")
+}
+
+/// Canonical test [`PeerInfo`] -- `target@127.0.0.1`, creation = 7.
+pub fn mock_peer_info() -> PeerInfo {
+    PeerInfo {
+        name: NodeName::parse("target@127.0.0.1").expect("valid node name"),
+        creation: 7,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Atom helpers
+// ---------------------------------------------------------------------------
+
+/// Build a UTF-8 atom from a `&str`. Panics if the atom would exceed
+/// the OTP atom cap; statically-known test atoms always fit.
+pub fn atom(s: &str) -> Atom {
+    Atom::from_utf8(s.as_bytes()).expect("test atom fits the OTP cap")
+}
+
+/// Build a `Term::Atom` from a `&str`.
+pub fn atom_term(s: &str) -> Term {
+    Term::Atom(atom(s))
+}

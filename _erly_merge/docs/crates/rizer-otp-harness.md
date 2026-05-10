@@ -1,7 +1,6 @@
 # rizer-otp-harness
 
 Status: ready
-Release: v0.1
 Layer: not in the layer map (test-only, like `xtask` and the
 planned `rizer-fixtures`; excluded via the `cmd_check_layers`
 exclusion set)
@@ -9,23 +8,43 @@ exclusion set)
 ## What this crate is
 
 A test-only support library for rizer's real-OTP integration
-tests. It owns the boilerplate that every `tests/realotp.rs`
-file in the workspace was duplicating: locate a pair of free
-TCP ports, spawn an ephemeral `epmd`, spawn an `erl` node
-pinned to that EPMD instance, **poll EPMD until the node has
-registered** (replacing the fixed `thread::sleep(800ms)` that
-five crates copied), and expose typed guards that tear the
-processes down on `Drop`.
+and unit tests. It owns the two flavours of boilerplate that
+every consumer's tests were duplicating:
 
-Consumers are the `tests/realotp.rs` files of the phase-9.5
+1. **Live-OTP fixture (default surface).** Locate a pair of free
+   TCP ports, spawn an ephemeral `epmd`, spawn an `erl` node
+   pinned to that EPMD instance, **poll EPMD until the node has
+   registered** (replacing the fixed `thread::sleep(800ms)`
+   that five crates copied), and expose typed guards that tear
+   the processes down on `Drop`. Plus the
+   [`EXPECTED_OTP_RELEASE`] constant / [`expected_otp_release`]
+   accessor so realotp assertions do not duplicate the
+   mise.toml-pinned major-release string.
+
+2. **Mock-adapter scaffolding (`mock` feature).** The
+   `RecordingAdapter` / `extract_alias` /
+   `build_live_with_replies` pattern that the phase-9.5
+   live-wrapper crates each duplicated across two-to-three
+   unit-test files (~270 LOC per crate). Lifted as
+   [`mock::MockAdapter`] (implementing
+   `rizer_erldist_blocking::Adapter`) plus
+   [`mock::extract_alias`], [`mock::mock_rpc`],
+   [`mock::mock_peer_info`], and [`mock::mock_local_caller`].
+   Opt-in via the `mock` cargo feature so production realotp
+   tests do not pull `rizer-etf` / `rizer-rpc` into their
+   dev-dep graphs.
+
+Consumers are the `tests/` directories of the phase-9.5
 adapter and live-wrapper crates that drive `rizer-erldist-
 blocking` against a real BEAM node:
 
-- `rizer-cluster`
+- `rizer-cluster` (live fixture only)
+- `rizer-process-info`
+- `rizer-system-info`
+- `rizer-app-runtime`
 - `rizer-trace-live`
 - `rizer-instrument-live`
 - `rizer-msacc-live`
-- `rizer-process-info`
 
 The crate is consumed exclusively as a `[dev-dependencies]`
 entry. It ships no public types intended for production use,
@@ -130,7 +149,56 @@ impl OtpFixture {
     /// Parsed `NodeName` for the spawned peer.
     pub fn peer_node_name(&self) -> rizer_symbols::NodeName;
 }
+
+/// The OTP major-release prefix the mise.toml-pinned toolchain
+/// reports via `erlang:system_info(otp_release)`.
+pub const EXPECTED_OTP_RELEASE: &str;
+
+pub fn expected_otp_release() -> &'static str;
 ```
+
+### `mock` module (feature-gated)
+
+Enabled via `features = ["mock"]` on the consumer's dev-dep
+line. Pulls in `rizer-etf` and `rizer-rpc` (both already in
+the workspace; no new external dep).
+
+```text
+pub struct MockAdapter { /* private */ }
+
+impl MockAdapter {
+    pub fn new(replies: Vec<Term>) -> (Self, Rc<RefCell<Vec<DistMessage>>>);
+}
+
+impl rizer_erldist_blocking::Adapter for MockAdapter { /* records sends, drives alias replies */ }
+
+pub struct MockError(pub &'static str);
+
+pub fn extract_alias(msg: &DistMessage) -> Option<(Ref, Pid)>;
+pub fn mock_local_caller() -> rizer_rpc::LocalCaller;
+pub fn mock_rpc() -> rizer_rpc::Rpc;
+pub fn mock_peer_info() -> rizer_erldist::PeerInfo;
+pub fn atom(s: &str) -> rizer_symbols::Atom;
+pub fn atom_term(s: &str) -> rizer_etf::Term;
+```
+
+Per-consumer test wiring shrinks to a thin `build_live`
+helper around the harness primitives:
+
+```text
+use rizer_otp_harness::mock::{MockAdapter, mock_peer_info, mock_rpc};
+
+fn build_live(replies: Vec<Term>) -> (MyLive<MockAdapter>, _) {
+    let (adapter, sent) = MockAdapter::new(replies);
+    let live = MyLive::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    (live, sent)
+}
+```
+
+The harness deliberately does not construct the `Live` type
+itself: that constructor is consumer-specific (one per crate)
+and the rest of the scaffolding is what every crate was
+duplicating.
 
 ### Behavioural guarantees
 
@@ -182,9 +250,9 @@ impl OtpFixture {
   owns the BEAM-byte / ETF-capture / dist-recording
   regeneration tooling. This crate spawns *live* nodes
   consumers query directly.
-- **Distributed clusters / multi-node setup.** v0.1 boots
-  exactly one `erl` node per fixture. The single-node
-  shape covers every existing consumer.
+- **Distributed clusters / multi-node setup.** The fixture
+  boots exactly one `erl` node. The single-node shape covers
+  every existing consumer.
 - **Async / tokio.** This is integration-test scaffolding;
   the consumers are blocking by construction (every adapter
   is layer 5+ blocking).
@@ -215,35 +283,47 @@ impl OtpFixture {
   needs a custom workload today; canned helpers earn their
   place at the third consumer.
 
-## Definition of done for v0.1
+## Definition of done
 
 - `OtpFixture::start`, `OtpNodeSpec`, `EpmdGuard`,
   `OtpNodeGuard`, `free_port`, `epmd_available`,
   `erl_available` implemented per the shapes above.
+- `EXPECTED_OTP_RELEASE` constant and `expected_otp_release()`
+  accessor present; bumped in lock-step with `mise.toml`'s
+  `erlang` entry.
+- `mock` cargo feature gates a `mock` module with
+  `MockAdapter` (impl `rizer_erldist_blocking::Adapter`),
+  `MockError`, `extract_alias`, `mock_local_caller`,
+  `mock_rpc`, `mock_peer_info`, `atom`, `atom_term`. The
+  feature is off by default; consumers opt in on their
+  dev-dep line.
 - Workspace registration:
-  - `crates/rizer-otp-harness` added to root
+  - `crates/rizer-otp-harness` in root
     `Cargo.toml::workspace.members`.
-  - Added to `excluded` set in
+  - In `excluded` set in
     `crates/xtask/src/main.rs::cmd_check_layers` (test-only
     crate, not in `layer_map`).
-- Per-consumer migration:
-  - `rizer-cluster`, `rizer-trace-live`,
-    `rizer-instrument-live`, `rizer-msacc-live`, and
-    `rizer-process-info` each gain a `[dev-dependencies]`
-    entry on `rizer-otp-harness` and replace their inline
-    `EpmdGuard` / `OtpNodeGuard` / `start_otp_node` /
-    `epmd_available` / `erl_available` / `free_port` /
-    `connect_options` helpers with calls into the harness.
-  - The fixed `thread::sleep(Duration::from_millis(...))` in
-    each `start_otp_node` becomes the harness's `port_please`
-    backoff loop.
+- Per-consumer adoption:
+  - The realotp consumers (`rizer-cluster`,
+    `rizer-trace-live`, `rizer-instrument-live`,
+    `rizer-msacc-live`, `rizer-process-info`,
+    `rizer-system-info`, `rizer-app-runtime`) depend on this
+    crate as a `[dev-dependencies]` entry.
+  - The phase-9.5 wrapper crates that unit-tested with a
+    recording mock (`rizer-process-info`, `rizer-system-info`,
+    `rizer-app-runtime`, `rizer-trace-live`,
+    `rizer-instrument-live`, `rizer-msacc-live`) depend with
+    `features = ["mock"]` and use `mock::MockAdapter` rather
+    than inline duplicates.
+  - The `s.starts_with("28")` literal in each realotp suite
+    is replaced with `expected_otp_release()`.
 - All five gates green
   (`cargo build --workspace`, `cargo test --workspace`,
   `cargo clippy --workspace --all-targets -- -D warnings`,
   `cargo fmt --check --all`, `cargo xtask check-layers`).
-- All five `tests/realotp.rs` suites pass under
-  `cargo test -p <crate> --test realotp [--features blocking]
-  -- --ignored` against the mise-pinned OTP toolchain.
+- All consumer `tests/realotp.rs` suites pass under
+  `cargo test -p <crate> --test realotp -- --ignored` against
+  the mise-pinned OTP toolchain.
 
 ## Trust model
 
@@ -263,22 +343,27 @@ completes within one or two iterations (50-100ms).
 ## Test strategy
 
 - **No `tests/` directory of its own.** This crate's
-  contract is exercised by every consumer's
-  `tests/realotp.rs`. A failure of the harness surfaces as
-  a failure of all five consumer suites; that signal is
-  louder than a synthetic harness unit test.
+  contract is exercised by every consumer's `tests/` --
+  realotp suites for the live fixture, lifecycle / reply-
+  unwrapping suites for the `mock` feature. A failure of
+  the harness surfaces as a failure across the consumer
+  suites; that signal is louder than a synthetic harness
+  unit test.
 - **No oracle.** Per ADR 0008's adapter-crate carve-out
   (ADR 0016), differential testing belongs to the consumer.
 - **`cargo build` covers compile-time correctness.** The
-  harness compiles only when its dependents compile; the
-  layer-rule check confirms the dev-dep graph stays sane.
+  harness compiles only when its dependents compile (both
+  with and without the `mock` feature); the layer-rule
+  check confirms the dev-dep graph stays sane.
 
 ## Runtime stance
 
 I/O-allowed (test-only). Std + `rizer-symbols`,
 `rizer-erldist`, `rizer-erldist-blocking`,
-`rizer-epmd-blocking`. No tokio, no async-std, no salsa,
-no logging. `Send`; not `Sync` (one fixture per test).
+`rizer-epmd-blocking`, plus `rizer-etf` and `rizer-rpc`
+under the `mock` feature. No tokio, no async-std, no
+salsa, no logging. `Send`; not `Sync` (one fixture per
+test).
 
 ## Open questions
 
@@ -287,8 +372,8 @@ no logging. `Send`; not `Sync` (one fixture per test).
    / ETF-capture regeneration. If both crates end up in the
    same layer-exclusion bucket, a future restructure may
    collapse them under a `crates/test-infra/` directory.
-   v0.1 keeps the flat `crates/rizer-otp-harness` layout
-   to match every other crate; the regroup earns its place
+   The current flat `crates/rizer-otp-harness` layout
+   matches every other crate; the regroup earns its place
    when the second test-only crate lands.
 2. **Dev-dep filter in `cmd_check_layers`?** The xtask
    currently iterates `package.dependencies` of every kind

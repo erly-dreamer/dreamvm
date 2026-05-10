@@ -35,6 +35,30 @@ use rizer_erldist::{DFlags, HandshakeIdentity, HandshakeRole};
 use rizer_erldist_blocking::{AddressFamily, ConnectOptions};
 use rizer_symbols::NodeName;
 
+#[cfg(feature = "mock")]
+pub mod mock;
+
+/// The OTP major-release prefix the mise.toml-pinned toolchain
+/// reports via `erlang:system_info(otp_release)`.
+///
+/// Consumers that need to assert "remote BEAM matches the pinned
+/// toolchain" in a realotp suite do
+/// `assert!(s.starts_with(EXPECTED_OTP_RELEASE))`. The constant lives
+/// here so the assertion does not duplicate the literal across six
+/// crates' realotp tests; bump it in lock-step with `mise.toml`'s
+/// `erlang` entry.
+pub const EXPECTED_OTP_RELEASE: &str = "28";
+
+/// Convenience accessor for [`EXPECTED_OTP_RELEASE`].
+///
+/// Returns the same string the constant carries. Exposed as a function
+/// for symmetry with future variants (e.g. a per-crate override) and so
+/// `use rizer_otp_harness::expected_otp_release;` lets test code read
+/// naturally as `assert!(s.starts_with(expected_otp_release()));`.
+pub fn expected_otp_release() -> &'static str {
+    EXPECTED_OTP_RELEASE
+}
+
 const DEFAULT_COOKIE: &str = "rizer_testcookie";
 const DEFAULT_EVAL: &str = "timer:sleep(infinity).";
 const DEFAULT_READINESS_TIMEOUT: Duration = Duration::from_secs(5);
