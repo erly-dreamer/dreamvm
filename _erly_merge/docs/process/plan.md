@@ -23,8 +23,8 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**rizer-otp-harness v0.2 -- shared `MockAdapter` test module
-(plus `expected_otp_release()` ride-along).** Lift the
+**Shared `MockAdapter` for `rizer-otp-harness` (plus
+`expected_otp_release()` ride-along).** Lift the
 `RecordingAdapter` / `extract_alias` / `build_live_with_replies`
 helper that six phase-9.5 crates (rizer-process-info,
 rizer-system-info, rizer-app-runtime, rizer-trace-live,
@@ -33,8 +33,8 @@ two-to-three test files (~270 LOC per crate, ~1620 LOC total)
 into a `mock` module on `rizer-otp-harness`, gated behind a
 `mock` cargo feature so production realotp tests do not pull
 it. Also lift the `expected_otp_release()` helper that three
-crates hardcode as `s.starts_with("28")` -- same harness bump,
-same feature gate.
+crates hardcode as `s.starts_with("28")` -- same change, same
+feature gate.
 
 Why now (not after rizer-pg): the trigger fired with
 rizer-app-runtime's landing. Doing this before `rizer-pg`
@@ -44,15 +44,15 @@ infrastructure to delete.
 
 Approach:
 
-- Scope-doc bump for `rizer-otp-harness` (Release: v0.2).
-  Document the `mock` feature, the public surface
-  (`MockAdapter` trait-or-struct, helpers), and the
-  per-consumer migration recipe.
+- Update `rizer-otp-harness`'s scope doc to document the
+  `mock` feature, the public surface (`MockAdapter`
+  trait-or-struct, helpers), and the per-consumer migration
+  recipe.
 - Land the harness changes in one commit.
 - Sweep the six consumers in a second commit (or one
   consumer per commit if the changes diverge -- judgment
   call when implementing).
-- Status flip + plan sync in a third commit.
+- Plan sync in a third commit.
 
 Behavioural invariant: the helpers must be precisely
 equivalent across consumers -- if a real difference surfaces
@@ -111,9 +111,9 @@ Per-crate scope and consumer profiles live in
 Currently-active threads worth knowing about beyond the
 table:
 
-- **Phase 9.5 sequence.** `rizer-otp-harness` v0.2 is *Now*
-  (shared `MockAdapter`). `rizer-pg` follows as the first
-  consumer of the new shared module, then the remaining
+- **Phase 9.5 sequence.** The shared `MockAdapter` lift on
+  `rizer-otp-harness` is *Now*. `rizer-pg` follows as the
+  first consumer of the new shared module, then the remaining
   runtime-only queries (rizer-global, rizer-net-kernel,
   rizer-supervisor, rizer-persistent-term). The
   `-{c,e,f}prof-live` trigger-and-collect crates and
@@ -185,7 +185,7 @@ runs.
   test added a polling helper (`wait_for_kernel_and_stdlib`)
   to close the window. If a fourth crate needs it, lift to
   `OtpFixture::wait_for_applications(&[atom,...])` -- could
-  ride along in a future `rizer-otp-harness` bump if the
+  ride along in a future `rizer-otp-harness` change if the
   trigger fires.
 
 Crate-specific open questions live in the *Open questions*
