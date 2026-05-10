@@ -28,21 +28,24 @@ crate of phase 9.5 (live runtime adapters). Layer 5; composes
 `rizer-trace-events` (typing). Wraps OTP `dbg` with redbug-style
 safety guardrails: bounded sessions (`max_events` /
 `max_duration`), recipe-builder API, typed match-spec patterns.
-Cleanup story is **anchor-process-driven**: a remote long-lived
-spawned fun owns `dbg`'s monitored Parent, is linked over dist
-to the local `TraceLive`, so a TCP drop or `kill -9` of the
-local Rust process triggers `dbg:session_destroy` via dist exit
-signal within `net_ticktime`. Targets the legacy `dbg` path
-that works against the full supported OTP range (incl. OTP 26
-LTS); OTP 27+ session-based `trace:*` BIFs deferred-with-
-engineering-reason -- lands as v0.2 follow-on when
-cross-operator isolation earns it. Test strategy: golden-ETF
-recipe-encoding unit tests + integration test pair against
-mise-pinned OTP 28 (happy path + drop-the-dist-socket scenario);
-no separate oracle file per ADR 0008 adapter-crate carve-out
-(format-decoder bias risk lives upstream in `rizer-trace-events`
-/ `rizer-etf`). Implementation queued; next session pulls v0.1
-buildout into Now per ADR 0005.
+Cleanup story is **naive RPC + graceful Drop**: empirical
+verification against mise-pinned OTP 28 confirmed the legacy
+`dbg:start/1` path does not install a parent monitor (only the
+OTP 27+ `session_create/1` path does), so naive
+`rpc:call(Target, dbg, tracer/tp/p, ...)` followed by Drop-time
+`dbg:stop_clear()` is sufficient for the dominant graceful-exit
+case. `kill -9` of the local process leaks remote trace state
+(documented limitation, falls under same-access caveat); a
+linked-anchor pattern that propagates dist-EXIT into
+`dbg:stop_clear()` is queued as a deferred enhancement when an
+unattended consumer surfaces. Targets legacy `dbg` for the full
+supported OTP range (incl. OTP 26 LTS); OTP 27+ session-based
+`trace:*` BIFs deferred-with-engineering-reason. Test strategy:
+golden-ETF recipe-encoding unit tests + integration test pair
+against mise-pinned OTP 28 (iterate-to-completion + explicit
+stop scenarios); no separate oracle file per ADR 0008
+adapter-crate carve-out. Implementation queued; next session
+pulls v0.1 buildout into Now per ADR 0005.
 
 Recently shipped:
 

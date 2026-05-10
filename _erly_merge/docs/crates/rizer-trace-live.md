@@ -294,31 +294,37 @@ pub enum TraceLiveError {
 
 ### Behavioural guarantees
 
-1. **No leaked tracer state on graceful exit or dist drop.**
-   v0.1 owns cleanup via a remote *anchor process* (the
-   shape redbug uses for its safety story). On
-   `TraceLive::trace`, we spawn a long-lived gen-server-style
-   loop on the remote node that:
-   - Calls `dbg:tracer/2`, `dbg:tp/3`, `dbg:p/2` itself
-     (so it -- not a transient `rpc:call` worker -- is the
-     `Parent` that `dbg`'s server monitors at
-     `dbg.erl:1944`);
-   - Stays alive in a `receive` so `dbg`'s monitor on it
-     never fires DOWN spuriously;
-   - Is *linked* from our local side over dist (`erlang:link/1`
-     on the returned Pid), so when our TCP dist channel
-     drops -- whether due to graceful shutdown, panic,
-     `kill -9`, or NIC failure -- the BEAM dist controller
-     emits an exit signal to the anchor, which propagates
-     to `dbg` (because the anchor is `dbg`'s monitored
-     parent), which calls `session_destroy` and exits.
-   The anchor is a tiny inline `fun()` shipped via
-   `rpc:call(Node, erlang, spawn, [Fun])` -- no remote
-   bytecode load, no version skew, no permanent state.
-   Cleanup is guaranteed up to a dist-tick latency
-   (`net_ticktime`, default ~60s) after the local process
-   dies; cleanup is immediate on graceful Drop.
-2. **`TraceLive` survives `TraceSession` errors.** A
+1. **No leaked tracer state on graceful exit.** On
+   `Drop` of `TraceSession` -- whether the consumer ran
+   to a limit-hit, called `stop()`, panicked with the
+   session live, or just let it fall out of scope -- the
+   destructor issues `dbg:stop_clear()` over RPC and
+   closes the tracer-port TCP. On `Drop` of `TraceLive`,
+   the dist socket closes. Naive RPC drives `dbg:tracer`
+   / `dbg:tp` / `dbg:p` directly: the legacy `dbg:start/1`
+   code path (`dbg.erl:1798`) does not install a monitor
+   on the calling process, so the transient RPC worker
+   dying does not tear down the tracer (verified
+   empirically against the mise-pinned OTP 28; see
+   *Notes on design choices*). The DOWN handler at
+   `dbg.erl:1944` only fires for the OTP 27+
+   `session_create/1` path, which v0.1 does not use.
+2. **`kill -9` of the local process leaks remote trace
+   state.** Documented limitation. If the Rust process
+   running `TraceLive` is hard-killed without Drop
+   running, the remote retains its trace patterns and
+   process flags; the ip-tracer port closes when the TCP
+   socket on our side dies, so trace events flow nowhere
+   and stop accumulating, but the global trace flags
+   persist until any operator on the remote runs
+   `dbg:stop_clear()`. This falls under the trust
+   model's same-access caveat (the operator hard-killing
+   their own tracer client is acting against themselves).
+   A linked-anchor-process pattern that would propagate a
+   dist-EXIT signal into a remote `dbg:stop_clear()` is
+   the principled fix and is queued (see
+   *Out of scope - Deferred*).
+3. **`TraceLive` survives `TraceSession` errors.** A
    transient error mid-session (a malformed event in the
    stream, a remote `RemoteRefused` on a follow-up
    pattern call) ends the session and yields the error to
@@ -327,7 +333,7 @@ pub enum TraceLiveError {
    spawns a fresh anchor and starts cleanly. Errors at the
    dist control plane (`Dist(_)`, `Connect(_)`) *do*
    invalidate `TraceLive`; the consumer must reconnect.
-3. **Limits are mandatory in spirit.** `Limits::default()`
+4. **Limits are mandatory in spirit.** `Limits::default()`
    sets `read_timeout: Some(Duration::from_secs(5))` (not
    `None`); `max_events` and `max_duration` default to
    `None`. The crate documentation states "an unbounded
@@ -340,18 +346,18 @@ pub enum TraceLiveError {
    set, returning `InvalidRecipe` otherwise -- a quiet
    stream cannot block the iterator past the wall-clock
    cap.
-4. **Iterator is fused.** After `Iterator::next` yields
+5. **Iterator is fused.** After `Iterator::next` yields
    `None` or `Some(Err(_))`, subsequent `.next()` calls
    return `None` (matching `rizer-tracer-client`).
    `next_event` returns `Ok(None)` after stop, never
    recovering. No resync.
-5. **Match-spec opacity.** We do not implement Erlang's
+6. **Match-spec opacity.** We do not implement Erlang's
    match-spec compiler. Consumers that want
    `dbg:fun2ms`-style ergonomics build their own helper, or
    we ship a separate `rizer-match-spec` crate when a consumer
    demands it. v0.1's `PatternAction::Raw(Term)` is the
    escape valve.
-6. **One concurrent session per `TraceLive`.** The borrow on
+7. **One concurrent session per `TraceLive`.** The borrow on
    `TraceSession<'a>` makes this a compile-time constraint.
    Multiplexed sessions land if a consumer surfaces the need;
    single-session is the right starting shape (matches `dbg`
@@ -421,6 +427,21 @@ pub enum TraceLiveError {
   cleanup; the session-based path lands as a v0.2 follow-on
   (likely a `Recipe::session_aware()` builder option) when
   the cross-operator-isolation case earns it.
+- **Linked-anchor cleanup for `kill -9` recovery.** A
+  long-lived process spawned on the remote (`rpc:call(Node,
+  erlang, spawn, [Fun])`), linked over dist from local, that
+  traps EXIT and runs `dbg:stop_clear()` when the dist channel
+  drops. Closes the kill-9 leak documented in Behavioural
+  guarantee #2 within `net_ticktime` (~60s default).
+  *Engineering reason:* the v0.1 same-access caveat already
+  covers this case; the verification experiment (see *Notes on
+  design choices*) showed naive RPC is sufficient for graceful
+  exit, which is the dominant case. The anchor adds remote-side
+  process management plus dist-EXIT handling complexity for a
+  case that is real but bounded. Lands when an unattended
+  long-running tracer consumer surfaces (e.g. CI soak harness),
+  or alongside the OTP 27+ session-based path which provides a
+  cleaner mechanism for the same property.
 - **Multiple concurrent sessions per `TraceLive`.** v0.1 is
   one session at a time (compile-time enforced by the
   borrow). *Engineering reason:* multiplexing requires a
@@ -486,9 +507,6 @@ pub enum TraceLiveError {
   - `Drop` path issues the cleanup RPC: assertion via a
     fake control-plane `Adapter` (the `rizer-cluster`
     pattern -- mock adapter that records sent envelopes).
-  - Anchor-process spawn shape: golden ETF for the
-    `erlang:spawn/3` envelope, golden ETF for the
-    teardown signal, link-on-spawn confirmed.
   - Recipe validation: `Pattern::Raw(Term)` with non-list
     body returns `InvalidRecipe`.
 - Integration test against the mise-pinned OTP 28
@@ -498,10 +516,8 @@ pub enum TraceLiveError {
   events of the expected shape, then assert the node has
   no residual trace state (RPC `erlang:trace_info({lists,
   seq, 2}, traced)` returns `{traced, false}`). Second
-  scenario: drop the dist socket mid-session and assert
-  trace state clears within `net_ticktime + 5s` via a
-  reconnect-and-poll check (the anchor-process cleanup
-  guarantee).
+  scenario: explicit `stop()` mid-session clears trace
+  state within one RPC round-trip (graceful path).
 - No separate oracle file. Per ADR 0008's adapter-crate
   carve-out (cited in `docs/crates/rizer-tracer-client.md`
   test-strategy section), the wire-format oracle is owned
@@ -566,20 +582,22 @@ opportunity, but per the trust model that is out of scope.
 - **Unit tests** for recipe encoding (ETF golden blobs),
   limits enforcement (including the `read_timeout >
   max_duration` constructor rejection), error-variant
-  coverage, the anchor-process spawn envelope, and the
-  `Drop`-cleanup path via a mock control-plane adapter.
+  coverage, and the `Drop`-cleanup path via a mock
+  control-plane adapter (records the
+  `dbg:stop_clear/0` envelope).
 - **Real-fixture integration test pair** against the
   mise-pinned OTP 28:
-  1. *Happy path*: escript boots a named node and a small
-     workload; the test connects, runs a recipe, asserts
-     the event stream and post-condition (no residual
-     trace state on the remote).
-  2. *Drop-the-dist-socket mid-session*: connect, start a
-     recipe, force-close the local TCP, then reconnect via
-     a fresh `TraceLive` and poll
-     `erlang:trace_info(MFA, traced)` until it returns
-     `{traced, false}` (bounded by `net_ticktime + 5s`).
-     Verifies the anchor-process cleanup guarantee.
+  1. *Happy path + iterate-to-completion*: escript boots
+     a named node and a small workload; the test connects,
+     runs a recipe with `max_events = N`, asserts the
+     event stream matches the expected per-tag/per-MFA
+     shape and post-condition `trace_info` returns
+     `{traced, false}` after `Drop`.
+  2. *Explicit stop mid-session*: connect, start a recipe,
+     consume a few events, call `stop()`, assert
+     `TraceSummary::stop_reason == UserStop` and
+     post-condition trace state is clear within one RPC
+     round-trip.
 - **No separate oracle file.** Per ADR 0008's adapter-crate
   carve-out and the `rizer-tracer-client` precedent: the
   wire-format and event-shape oracles are owned by
@@ -649,6 +667,27 @@ session, by design).
   owns the lifecycle in Rust. Tradeoff: less robust to
   `kill -9`; gain: zero remote-state shipping, zero
   version-skew risk against the supported OTP range.
+- **Naive RPC is sufficient for graceful cleanup
+  (verified empirically).** An earlier draft of this
+  scope doc proposed a remote anchor-process pattern on
+  the theory that `dbg.erl:1944`'s parent-DOWN handler
+  would tear down tracing as soon as the transient RPC
+  worker exited. A direct experiment against the
+  mise-pinned OTP 28 (escript driving naive
+  `rpc:call(Target, dbg, tracer/tp/p, ...)`,
+  inspecting `whereis(dbg)`, `trace:info/3`, and forced
+  trace events afterward) showed the dbg server stays
+  alive, the session stays in dbg's process dictionary,
+  and trace events flow normally. Source-code
+  verification confirms the cause: legacy
+  `dbg:start/1` (`dbg.erl:1798`) does *not* call
+  `erlang:monitor(process, Parent)` -- only the OTP 27+
+  `session_create/1` path (line 251) installs that
+  monitor, and `dbg:tracer/0,2` does not go through it.
+  The line-1944 DOWN clause is unreachable on the
+  legacy path. v0.1 ships the naive design; the
+  linked-anchor pattern is queued as a deferred
+  enhancement for the kill-9 case (see *Out of scope*).
 - **Iterator over callback.** `dbg`'s tracer-process model
   is callback-driven; redbug's UX is callback-driven. We
   picked iterator-pull because it composes with Rust's
