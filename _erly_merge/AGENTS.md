@@ -303,6 +303,19 @@ expensive mistakes.
 - **Defining a parallel atom / module / term type.** Identity
   types live in `rizer-symbols`. If yours does not fit, update
   `rizer-symbols`.
+- **Redefining the blocking `Adapter` trait per crate.** The
+  trait is canonical at `rizer-erldist-blocking` next to its
+  `DistConnection` impl. New phase-9.5 wrappers should
+  `pub use rizer_erldist_blocking::Adapter;` rather than
+  redefining the same shape locally.
+- **Duplicating the `RecordingAdapter` test-mock pattern.** The
+  shared mock lives at `rizer_otp_harness::mock::MockAdapter`
+  behind `features = ["mock"]`. New phase-9.5 wrappers depend
+  on it from day one for their lifecycle / reply-unwrapping
+  unit tests. Only keep a local adapter if the test exercises a
+  failure shape (`send_error`, `fail_send`) the harness does
+  not yet model -- at which point `MockAdapter::failing()`
+  earns its place.
 - **Declaring "complete" without a scope doc.** Without a written
   scope, "complete" is a vibe.
 - **Treating "out of scope" as code for "no internal consumer
@@ -363,9 +376,6 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo xtask check-layers
 ```
-
-Fallbacks without `just`: `cargo fmt --check --all && cargo xtask check-layers`
-(gate), `cargo xtask preflight` (preflight).
 
 The BEAM-side toolchain (Erlang, Elixir, Gleam) is pinned in
 `mise.toml` so differential tests, fixture regeneration, and
