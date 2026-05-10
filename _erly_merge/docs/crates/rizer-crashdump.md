@@ -427,7 +427,11 @@ truncated in the header.
 - **Hash-table / index-table internal counts.** `=hash_table:Name`
   and `=index_table:Name` carry emulator-internal hash bucket
   fill rates. v0.1 surfaces them via the section index; typed
-  projection is deferred until a consumer surfaces the need.
+  projection is deferred. *Engineering reason:* the bucket-fill
+  semantics are emulator-internal implementation details with
+  no OTP-side accessor to differential-test against; modelling
+  the fields without a consumer to validate the shape risks
+  encoding the emulator's private invariants incorrectly.
 - **Per-term differential oracle.** The differential oracle
   validates section counts (heap entries, message counts,
   dictionary counts, etc.) but not the per-term decoded shape.
@@ -440,8 +444,12 @@ truncated in the header.
   case the constructed-input tests miss.
 - **Older-than-OTP-26 dumps.** v0.1 targets OTP 26+ crash dump
   format. Older OTP versions emit subtly different fields;
-  back-compat surfaces as deferred until a consumer surfaces
-  the need (per the `mise.toml`-pinned toolchain discipline).
+  back-compat is deferred. *Engineering reason:* multi-toolchain
+  fixture infrastructure (the `cargo xtask gen-<crate>-fixtures
+  --otp <vsn>` pipeline) is not yet in the workspace; fixtures
+  against pre-26 OTP cannot be generated or committed until that
+  xtask chunk lands (same blocker as rizer-trace-events and
+  rizer-beam-format multi-version fixtures).
 - **Differential oracle for older OTP versions.** The oracle
   runs against the `mise.toml`-pinned OTP. Cross-version
   validation is deferred per the `rizer-beam-diff` precedent

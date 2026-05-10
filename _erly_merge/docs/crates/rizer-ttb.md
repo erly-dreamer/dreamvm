@@ -264,9 +264,10 @@ clock-skew correction (TTB does not do it either).
 
 - **Live TTB control.** `ttb:tracer/2`, `ttb:p/2`,
   `ttb:stop/1` set up tracing on a live node; this crate
-  reads what they write. The control surface belongs to a
-  hypothetical `rizer-trace-control` (deferred until a
-  consumer surfaces).
+  reads what they write. The control surface belongs to
+  `rizer-trace-live` (phase 9.5, status: candidate); it
+  composes `rizer-rpc` for the wire layer and surfaces
+  BEAM-aware tracing semantics on top.
 - **Format handler module.** TTB's `format_handler` callback
   is a customisation point for emit-time formatting. Reading
   the recorded events does not need it.

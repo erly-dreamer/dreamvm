@@ -489,18 +489,16 @@ fixtures regenerate against the new version.
   the `_gleam_artefacts/` directory lives, which target
   subdirectory applies, and how to enumerate caches across a
   project belong in `rizer-project`.
+- **Bit-array shortForm interpretation.** Cap'n Proto's
+  `BitArraySegmentOption.unit.shortForm` and `size.shortForm`
+  bools are surfaced verbatim. The semantic interpretation
+  (`shortForm` selects between two valid Gleam syntaxes for the
+  same bit-array option) belongs in a presentation layer above
+  this crate; the crate carries the raw bool faithfully and
+  leaves the canonical-form decision to the consumer.
 
 ### Deferred (with engineering reason)
 
-- **Coverage of bit-array unit shortForm encoding.** Cap'n
-  Proto's `BitArraySegmentOption.unit.shortForm` and `size.shortForm`
-  bools are surfaced verbatim. The semantic interpretation
-  (`shortForm` selects between two valid Gleam syntaxes for the
-  same bit-array option) belongs in a presentation layer; v0.1
-  carries the bool, and a future presentation-aware consumer
-  uses it. Engineering reason: no consumer currently needs the
-  presentation-aware projection, and the canonical-form work
-  lives one layer up.
 - **Constants graph.** `ValueVariant::ModuleConstant::literal`
   carries the full `Constant` AST including nested record /
   list / bit-array literals. v0.1 surfaces the value shape as
