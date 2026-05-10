@@ -23,7 +23,8 @@ Target: <=200 lines. Content over budget is a smell, not a victory.
 7. **Commit.** Work and plan update together.
 8. **Repeat.** Return to step 2. If the *Now* item is complete,
    update `plan.md` and advance to the next item. If the session
-   has run long or context is stale, return to step 1.
+   has run long or your understanding of the current task has
+   faded, return to step 1 and re-ground before continuing.
 
 If the plan is stale (the *Now* item's definition of done is
 already met, sections do not match reality, or *Recent
@@ -35,6 +36,11 @@ gates pass and a logical unit is complete, and move on. Do not
 stop to ask permission for decisions that are within scope. When
 something is ambiguous, research and form a judgment rather than
 escalating.
+
+**Weak context signal.** If you are unsure about a type signature,
+a convention, or the reasoning behind a design decision that you
+should know, re-read the relevant scope doc and design docs before
+continuing. See the Re-grounding section in AGENTS.md.
 
 ## Why this exists
 

@@ -282,6 +282,16 @@ For deeper orientation (when designing or evaluating proposals):
     proposed crates.
 11. `git log --oneline -50` -> recent activity.
 
+## Re-grounding
+
+Context fades during long sessions or after compaction. When you
+catch yourself unsure about a type signature, a convention, or
+why a decision was made, re-read the relevant doc rather than
+guessing. Use the reading order above, focused on the active
+crate's scope doc and the specific design doc or source file you
+are about to touch. A few seconds of re-reading prevents
+expensive mistakes.
+
 ## Common pitfalls
 
 - **Adding salsa to a foundation crate.** Salsa is opt-in via
