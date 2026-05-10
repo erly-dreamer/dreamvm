@@ -15,7 +15,9 @@
 %%   taints \t scheduler_count \t dirty_cpu_scheduler_count \t
 %%   dirty_io_scheduler_count \t dirty_cpu_run_queue \t
 %%   dirty_io_run_queue \t allocator_count \t timer_count \t
-%%   proc_stack_count \t fun_count
+%%   proc_stack_count \t fun_count \t proc_heap_count \t
+%%   proc_messages_count \t proc_dictionary_count \t
+%%   persistent_terms_present \t literals_present \t binary_count
 %%
 %% Fields whose value is unavailable are emitted as -1.
 %% taints is the empty string when absent (older OTP, or no native code
@@ -203,6 +205,12 @@ process_fixture(Path) ->
     AllocCount = count_section_tag(DumpBytes, <<"\n=allocator:">>),
     TimerCount = count_section_tag(DumpBytes, <<"\n=timer:">>),
     ProcStackCount = count_section_tag(DumpBytes, <<"\n=proc_stack:">>),
+    ProcHeapCount = count_section_tag(DumpBytes, <<"\n=proc_heap:">>),
+    ProcMessagesCount = count_section_tag(DumpBytes, <<"\n=proc_messages:">>),
+    ProcDictionaryCount = count_section_tag(DumpBytes, <<"\n=proc_dictionary:">>),
+    PersistentTermsPresent = has_section(DumpBytes, <<"\n=persistent_terms\n">>),
+    LiteralsPresent = has_section(DumpBytes, <<"\n=literals\n">>),
+    BinaryCount = count_section_tag(DumpBytes, <<"\n=binary:">>),
 
     %% Funs via crashdump_viewer:funs/0 (returns #fu{} records list).
     FunCount = case crashdump_viewer:funs() of
@@ -242,7 +250,13 @@ process_fixture(Path) ->
         integer_to_list(AllocCount),
         integer_to_list(TimerCount),
         integer_to_list(ProcStackCount),
-        integer_to_list(FunCount)
+        integer_to_list(FunCount),
+        integer_to_list(ProcHeapCount),
+        integer_to_list(ProcMessagesCount),
+        integer_to_list(ProcDictionaryCount),
+        bool_to_str(PersistentTermsPresent),
+        bool_to_str(LiteralsPresent),
+        integer_to_list(BinaryCount)
     ], "\t"),
     io:format("~s~n", [Line]),
     catch crashdump_viewer:stop(),
@@ -251,7 +265,7 @@ process_fixture(Path) ->
 emit_error_line(Path) ->
     %% Emit a sentinel line so the oracle generator gets the right number
     %% of lines even if this fixture fails to parse.
-    io:format("~s\terror\terror\t-1\t-1\t-1\t-1\tfalse\t0\t0\t0\t-1\t-1\t-1\t-1\t-1\t-1\t-1\t-1\tfalse\t\t-1\t-1\t-1\tfalse\tfalse\t-1\t-1\t-1\t-1~n",
+    io:format("~s\terror\terror\t-1\t-1\t-1\t-1\tfalse\t0\t0\t0\t-1\t-1\t-1\t-1\t-1\t-1\t-1\t-1\tfalse\t\t-1\t-1\t-1\tfalse\tfalse\t-1\t-1\t-1\t-1\t-1\t-1\t-1\tfalse\tfalse\t-1~n",
               [Path]).
 
 to_str(undefined) -> "";

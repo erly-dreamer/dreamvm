@@ -57,6 +57,18 @@ struct OracleEntry {
     proc_stack_count: i64,
     #[serde(default = "default_neg_one")]
     fun_count: i64,
+    #[serde(default = "default_neg_one")]
+    proc_heap_count: i64,
+    #[serde(default = "default_neg_one")]
+    proc_messages_count: i64,
+    #[serde(default = "default_neg_one")]
+    proc_dictionary_count: i64,
+    #[serde(default)]
+    persistent_terms_present: bool,
+    #[serde(default)]
+    literals_present: bool,
+    #[serde(default = "default_neg_one")]
+    binary_count: i64,
 }
 
 fn default_neg_one() -> i64 {
@@ -362,6 +374,55 @@ fn check_entry(entry: &OracleEntry) {
             cd.funs.len() as i64,
             entry.fun_count,
             "fixture {:?}: fun_count mismatch",
+            entry.fixture
+        );
+    }
+    if entry.proc_heap_count >= 0 {
+        assert_eq!(
+            cd.proc_heaps.len() as i64,
+            entry.proc_heap_count,
+            "fixture {:?}: proc_heap_count mismatch",
+            entry.fixture
+        );
+    }
+    if entry.proc_messages_count >= 0 {
+        assert_eq!(
+            cd.proc_messages_list.len() as i64,
+            entry.proc_messages_count,
+            "fixture {:?}: proc_messages_count mismatch",
+            entry.fixture
+        );
+    }
+    if entry.proc_dictionary_count >= 0 {
+        assert_eq!(
+            cd.proc_dictionaries.len() as i64,
+            entry.proc_dictionary_count,
+            "fixture {:?}: proc_dictionary_count mismatch",
+            entry.fixture
+        );
+    }
+    assert_eq!(
+        !cd.persistent_terms.is_empty()
+            || cd
+                .sections
+                .sections
+                .iter()
+                .any(|s| s.tag == "persistent_terms"),
+        entry.persistent_terms_present,
+        "fixture {:?}: persistent_terms_present mismatch",
+        entry.fixture
+    );
+    assert_eq!(
+        cd.literals.is_some(),
+        entry.literals_present,
+        "fixture {:?}: literals_present mismatch",
+        entry.fixture
+    );
+    if entry.binary_count >= 0 {
+        assert_eq!(
+            cd.binaries.len() as i64,
+            entry.binary_count,
+            "fixture {:?}: binary_count mismatch",
             entry.fixture
         );
     }

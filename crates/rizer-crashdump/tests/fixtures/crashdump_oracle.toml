@@ -45,6 +45,12 @@
 #   timer_count          -- number of =timer:Pid sections
 #   proc_stack_count     -- number of =proc_stack:Pid sections
 #   fun_count            -- number of =fun sections
+#   proc_heap_count      -- number of =proc_heap:Pid sections
+#   proc_messages_count  -- number of =proc_messages:Pid sections
+#   proc_dictionary_count -- number of =proc_dictionary:Pid sections
+#   persistent_terms_present -- whether =persistent_terms is present
+#   literals_present     -- whether =literals is present
+#   binary_count         -- number of =binary:HexAddr sections
 
 [[entry]]
 fixture = "minimal.dump"
@@ -77,6 +83,12 @@ allocator_count = 337
 timer_count = 4
 proc_stack_count = 43
 fun_count = 716
+proc_heap_count = 43
+proc_messages_count = 1
+proc_dictionary_count = 25
+persistent_terms_present = true
+literals_present = true
+binary_count = 4
 
 [[entry]]
 fixture = "with-many-processes.dump"
@@ -109,6 +121,12 @@ allocator_count = 337
 timer_count = 4
 proc_stack_count = 1543
 fun_count = 716
+proc_heap_count = 1543
+proc_messages_count = 0
+proc_dictionary_count = 25
+persistent_terms_present = true
+literals_present = true
+binary_count = 25
 
 [[entry]]
 fixture = "with-distribution.dump"
@@ -141,3 +159,9 @@ allocator_count = 0
 timer_count = 0
 proc_stack_count = 0
 fun_count = 0
+proc_heap_count = 0
+proc_messages_count = 0
+proc_dictionary_count = 0
+persistent_terms_present = false
+literals_present = false
+binary_count = 0

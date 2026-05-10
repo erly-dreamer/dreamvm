@@ -2363,6 +2363,18 @@ struct CrashdumpOracleEntry {
     proc_stack_count: i64,
     /// Number of `=fun` sections.
     fun_count: i64,
+    /// Number of `=proc_heap:Pid` sections.
+    proc_heap_count: i64,
+    /// Number of `=proc_messages:Pid` sections.
+    proc_messages_count: i64,
+    /// Number of `=proc_dictionary:Pid` sections.
+    proc_dictionary_count: i64,
+    /// Whether the dump has a `=persistent_terms` section.
+    persistent_terms_present: bool,
+    /// Whether the dump has a `=literals` section.
+    literals_present: bool,
+    /// Number of `=binary:HexAddr` sections.
+    binary_count: i64,
 }
 
 /// Regenerate the crashdump differential oracle.
@@ -2468,7 +2480,13 @@ pub fn gen_crashdump_oracle() -> Result<(), String> {
          #   allocator_count      -- number of =allocator:Name sections\n\
          #   timer_count          -- number of =timer:Pid sections\n\
          #   proc_stack_count     -- number of =proc_stack:Pid sections\n\
-         #   fun_count            -- number of =fun sections\n",
+         #   fun_count            -- number of =fun sections\n\
+         #   proc_heap_count      -- number of =proc_heap:Pid sections\n\
+         #   proc_messages_count  -- number of =proc_messages:Pid sections\n\
+         #   proc_dictionary_count -- number of =proc_dictionary:Pid sections\n\
+         #   persistent_terms_present -- whether =persistent_terms is present\n\
+         #   literals_present     -- whether =literals is present\n\
+         #   binary_count         -- number of =binary:HexAddr sections\n",
     );
 
     let count = entries.len();
@@ -2492,9 +2510,9 @@ fn parse_crashdump_oracle_line(
     line: &str,
 ) -> Result<CrashdumpOracleEntry, String> {
     let parts: Vec<&str> = line.split('\t').collect();
-    if parts.len() < 30 {
+    if parts.len() < 36 {
         return Err(format!(
-            "probe output for {} has {} fields, expected >=30: {line:?}",
+            "probe output for {} has {} fields, expected >=36: {line:?}",
             fixture_path.display(),
             parts.len()
         ));
@@ -2551,6 +2569,12 @@ fn parse_crashdump_oracle_line(
         timer_count: parse_i64(parts[27]),
         proc_stack_count: parse_i64(parts[28]),
         fun_count: parse_i64(parts[29]),
+        proc_heap_count: parse_i64(parts[30]),
+        proc_messages_count: parse_i64(parts[31]),
+        proc_dictionary_count: parse_i64(parts[32]),
+        persistent_terms_present: parse_bool(parts[33]),
+        literals_present: parse_bool(parts[34]),
+        binary_count: parse_i64(parts[35]),
     })
 }
 

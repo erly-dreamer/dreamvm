@@ -63,11 +63,11 @@ pub fn from_bytes(bytes: &[u8]) -> Result<CrashDump<'_>, CrashDumpError>;
 
 Crash dumps are UTF-8 text. Bytes that are not valid UTF-8
 surface as `CrashDumpError::InvalidUtf8 { offset }`; the
-emulator emits ASCII or Latin-1 in nearly all sections, but the
-`=binary:` and `=literals` sections may carry hex-encoded
-binary values that include arbitrary bytes after decoding.
-Decoding those is deferred; the section bodies remain available
-as raw bytes via the section index.
+emulator emits ASCII (with non-printable bytes encoded as hex
+or base64 in the `=binary:` section bodies). The `=binary:`
+section's payload is base64-decoded into `BinaryData::data` so
+consumers see the original bytes; the `=literals` section is
+parsed into a `LiteralArea` of typed heap entries.
 
 The returned `CrashDump<'a>` borrows from `bytes` to keep the
 allocation profile flat; consumers wanting an owned value
@@ -94,6 +94,12 @@ pub struct CrashDump<'a> {
     pub timers: Vec<TimerEntry>,
     pub stacks: Vec<ProcessStack>,
     pub funs: Vec<FunEntry>,
+    pub proc_heaps: Vec<ProcessHeap>,
+    pub proc_messages_list: Vec<ProcessMessages>,
+    pub proc_dictionaries: Vec<ProcessDictionary>,
+    pub persistent_terms: Vec<PersistentTermEntry>,
+    pub literals: Option<LiteralArea>,
+    pub binaries: Vec<BinaryData>,
     pub sections: SectionIndex<'a>,
 }
 
@@ -387,22 +393,20 @@ truncated in the header.
 
 ### Deferred (with engineering reason)
 
-- **Term decoding for `=proc_heap`, `=proc_stack`,
-  `=proc_dictionary`, `=proc_messages`, `=persistent_terms`,
-  `=literals`, `=binary` sections.** These sections carry term
-  values rendered in the emulator's external term-text format
-  (a custom encoding distinct from ETF and from canonical
-  Erlang source). v0.1 surfaces the section bodies as raw bytes
-  via the section index; consumers needing typed extraction
-  decode the bodies themselves. Engineering reason: the
-  term-text format is undocumented outside `crashdump_viewer.erl`'s
-  source; reverse-engineering it correctly requires a separate
-  focused commit with its own oracle. Lands when a consumer
-  needs typed extraction.
 - **Hash-table / index-table internal counts.** `=hash_table:Name`
   and `=index_table:Name` carry emulator-internal hash bucket
   fill rates. v0.1 surfaces them via the section index; typed
   projection is deferred until a consumer surfaces the need.
+- **Per-term differential oracle.** The differential oracle
+  validates section counts (heap entries, message counts,
+  dictionary counts, etc.) but not the per-term decoded shape.
+  Term-tag correctness is validated via constructed-input unit
+  tests cited to `erl_process_dump.c`'s encoding rules. A
+  fuller per-value differential against `crashdump_viewer.erl`'s
+  `expand_proc_heap_dump` paths is engineering-bounded: it
+  needs a probe that emits stable resolved-value digests, which
+  is its own focused chunk. Lands when a consumer surfaces a
+  case the constructed-input tests miss.
 - **Older-than-OTP-26 dumps.** v0.1 targets OTP 26+ crash dump
   format. Older OTP versions emit subtly different fields;
   back-compat surfaces as deferred until a consumer surfaces

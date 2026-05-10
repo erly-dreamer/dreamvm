@@ -87,3 +87,7 @@ tree-sitter-gleam = "1.0.0"
 rowan = "0.16.1"
 # toml is used by rizer-project for gleam.toml parsing.
 toml = "0.8"
+# base64 is used by rizer-crashdump for decoding heap binaries and the
+# crash dump's distributed-external (`E`) term encoding -- both use
+# standard base64. RustCrypto-equivalent crate; pure Rust, std-only.
+base64 = "0.22"

@@ -1,0 +1,68 @@
+//! Parser for the `=persistent_terms` section.
+//!
+//! Each line is one entry: `<key>|<value>` where each side is an inline
+//! term. `HeapPointer` is the most common shape; consumers resolve via
+//! the literal area or process heaps.
+
+use super::term::parse_inline_term;
+use crate::index::SectionRef;
+use crate::types::PersistentTermEntry;
+
+/// Parse the `=persistent_terms` section.
+///
+/// Returns an empty vec when no `=persistent_terms` section is present.
+pub fn parse_persistent_terms(
+    sections: &[SectionRef<'_>],
+    source: &[u8],
+) -> Vec<PersistentTermEntry> {
+    let mut result = Vec::new();
+    for section in sections.iter().filter(|s| s.tag == "persistent_terms") {
+        let body_bytes = &source[section.body_offset..section.body_offset + section.body_len];
+        let body = std::str::from_utf8(body_bytes).unwrap_or("");
+
+        for line in body.lines() {
+            let line = line.trim_end_matches('\r');
+            if line.starts_with('=') || line.is_empty() {
+                break;
+            }
+            if let Some(entry) = parse_persistent_term_line(line) {
+                result.push(entry);
+            }
+        }
+    }
+    result
+}
+
+fn parse_persistent_term_line(line: &str) -> Option<PersistentTermEntry> {
+    let (key, rest) = parse_inline_term(line)?;
+    let rest = rest.strip_prefix('|')?;
+    let (value, _) = parse_inline_term(rest)?;
+    Some(PersistentTermEntry { key, value })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::TermValue;
+
+    #[test]
+    fn parses_heap_pointer_pair() {
+        let entry = parse_persistent_term_line("H7F993F698EA8|H7F993F698EC0").unwrap();
+        assert_eq!(entry.key, TermValue::HeapPointer(0x7F993F698EA8));
+        assert_eq!(entry.value, TermValue::HeapPointer(0x7F993F698EC0));
+    }
+
+    #[test]
+    fn parses_atom_key() {
+        let entry = parse_persistent_term_line("AC:logger_proxy|H7F993F6FC558").unwrap();
+        assert_eq!(entry.key, TermValue::Atom("logger_proxy".to_string()));
+        assert_eq!(entry.value, TermValue::HeapPointer(0x7F993F6FC558));
+    }
+
+    #[test]
+    fn parses_integer_pair() {
+        let entry = parse_persistent_term_line("I5|I10").unwrap();
+        assert_eq!(entry.key, TermValue::SmallInt(5));
+        assert_eq!(entry.value, TermValue::SmallInt(10));
+    }
+}

@@ -31,11 +31,12 @@ mod types;
 pub use error::CrashDumpError;
 pub use index::{SectionIndex, SectionRef};
 pub use types::{
-    AllocatorInfo, AtomTable, CrashDump, CrashDumpHeader, DirtyRunQueue, DirtySchedulerInfo,
-    DirtySchedulerType, DistributionSummary, EtsTableEntry, EtsTableSummary, FunEntry,
-    LoadedModuleEntry, LoadedModulesSummary, MemoryInfo, MfaArgs, MfaArgsKind, MonitorTarget,
-    PortEntry, PortState, PortSummary, ProcessEntry, ProcessStack, ProcessState, ProcessSummary,
-    SchedulerInfo, StackFrame, TimerEntry,
+    AllocatorInfo, AtomTable, BinaryData, CrashDump, CrashDumpHeader, DirtyRunQueue,
+    DirtySchedulerInfo, DirtySchedulerType, DistributionSummary, EtsTableEntry, EtsTableSummary,
+    FunEntry, HeapEntry, LiteralArea, LoadedModuleEntry, LoadedModulesSummary, MapData, MemoryInfo,
+    MfaArgs, MfaArgsKind, MonitorTarget, PersistentTermEntry, PortEntry, PortState, PortSummary,
+    ProcessDictionary, ProcessEntry, ProcessHeap, ProcessMessages, ProcessStack, ProcessState,
+    ProcessSummary, SchedulerInfo, StackFrame, TermValue, TimerEntry,
 };
 
 use std::str::FromStr;
@@ -144,6 +145,19 @@ pub fn from_bytes(bytes: &[u8]) -> Result<CrashDump<'_>, CrashDumpError> {
     let stacks =
         parse::proc_stack::parse_proc_stacks(&section_index.sections, bytes, &local_node_atom);
     let funs = parse::fun::parse_funs(&section_index.sections, bytes);
+    let proc_heaps =
+        parse::proc_heap::parse_proc_heaps(&section_index.sections, bytes, &local_node_atom);
+    let proc_messages_list =
+        parse::proc_messages::parse_proc_messages(&section_index.sections, bytes, &local_node_atom);
+    let proc_dictionaries = parse::proc_dictionary::parse_proc_dictionaries(
+        &section_index.sections,
+        bytes,
+        &local_node_atom,
+    );
+    let persistent_terms =
+        parse::persistent_terms::parse_persistent_terms(&section_index.sections, bytes);
+    let literals = parse::proc_heap::parse_literals(&section_index.sections, bytes);
+    let binaries = parse::binary::parse_binaries(&section_index.sections, bytes);
 
     Ok(CrashDump {
         header,
@@ -162,6 +176,12 @@ pub fn from_bytes(bytes: &[u8]) -> Result<CrashDump<'_>, CrashDumpError> {
         timers,
         stacks,
         funs,
+        proc_heaps,
+        proc_messages_list,
+        proc_dictionaries,
+        persistent_terms,
+        literals,
+        binaries,
         sections: section_index,
         truncated,
     })

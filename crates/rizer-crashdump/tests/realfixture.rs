@@ -183,6 +183,61 @@ fn minimal_dump_processes_have_extra_fields() {
 }
 
 #[test]
+fn minimal_dump_has_proc_heaps_with_entries() {
+    let bytes = read_fixture("minimal.dump");
+    let cd = from_bytes(&bytes).expect("minimal.dump should parse");
+    assert!(
+        !cd.proc_heaps.is_empty(),
+        "minimal.dump should have proc_heap sections"
+    );
+    let with_entries = cd
+        .proc_heaps
+        .iter()
+        .filter(|h| !h.entries.is_empty())
+        .count();
+    assert!(
+        with_entries > 0,
+        "at least one proc_heap should have entries"
+    );
+}
+
+#[test]
+fn minimal_dump_has_literals() {
+    let bytes = read_fixture("minimal.dump");
+    let cd = from_bytes(&bytes).expect("minimal.dump should parse");
+    let lit = cd.literals.expect("minimal.dump should have literals");
+    assert!(!lit.entries.is_empty(), "literals should have entries");
+}
+
+#[test]
+fn minimal_dump_has_binaries() {
+    let bytes = read_fixture("minimal.dump");
+    let cd = from_bytes(&bytes).expect("minimal.dump should parse");
+    assert!(
+        !cd.binaries.is_empty(),
+        "minimal.dump should have binary sections"
+    );
+    let first = &cd.binaries[0];
+    // Decoded data should match the size header (assertion catches a
+    // base64-decode regression).
+    assert_eq!(
+        first.data.len() as u64,
+        first.size,
+        "binary decoded size mismatch"
+    );
+}
+
+#[test]
+fn minimal_dump_has_persistent_terms() {
+    let bytes = read_fixture("minimal.dump");
+    let cd = from_bytes(&bytes).expect("minimal.dump should parse");
+    assert!(
+        !cd.persistent_terms.is_empty(),
+        "minimal.dump should have persistent term entries"
+    );
+}
+
+#[test]
 fn minimal_dump_section_index_has_all_sections() {
     let bytes = read_fixture("minimal.dump");
     let cd = from_bytes(&bytes).expect("minimal.dump should parse");

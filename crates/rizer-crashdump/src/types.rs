@@ -36,6 +36,18 @@ pub struct CrashDump<'a> {
     pub stacks: Vec<ProcessStack>,
     /// Anonymous-fun entries from `=fun` sections.
     pub funs: Vec<FunEntry>,
+    /// Process heaps from `=proc_heap:Pid` sections.
+    pub proc_heaps: Vec<ProcessHeap>,
+    /// Process message queues from `=proc_messages:Pid` sections.
+    pub proc_messages_list: Vec<ProcessMessages>,
+    /// Process dictionaries from `=proc_dictionary:Pid` sections.
+    pub proc_dictionaries: Vec<ProcessDictionary>,
+    /// Persistent-term entries from the `=persistent_terms` section.
+    pub persistent_terms: Vec<PersistentTermEntry>,
+    /// Literal area from the `=literals` section, when present.
+    pub literals: Option<LiteralArea>,
+    /// Refc binary data from `=binary:HexAddr` sections.
+    pub binaries: Vec<BinaryData>,
     /// Index of every `=tag` section encountered, in source order.
     pub sections: crate::index::SectionIndex<'a>,
     pub(crate) truncated: bool,
@@ -503,4 +515,244 @@ pub struct FunEntry {
     pub native_address: Option<String>,
     /// Reference count.
     pub refc: Option<u64>,
+}
+
+/// One inline term value as encoded in a crash dump.
+///
+/// Inline terms appear directly on the line they describe: in
+/// `=proc_messages` lines, `=proc_dictionary` lines, the leaves of
+/// heap entries, and elsewhere. The encoding is the custom text
+/// format produced by `erts/emulator/beam/erl_process_dump.c`,
+/// distinct from ETF and from canonical Erlang source. See the
+/// scope doc for the tag-to-variant table.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TermValue {
+    /// Atom (`A<hex_len>:<utf8_bytes>`).
+    Atom(String),
+    /// Small integer (`I<decimal>`), fits in `i64`.
+    SmallInt(i64),
+    /// Bignum carried verbatim because the dump may emit it in
+    /// either decimal or hex form (e.g. `B16#FF`, `B-12345`).
+    /// Kept as a string so consumers preserve the source form.
+    BigInt(String),
+    /// Float carried verbatim as the dump's textual representation.
+    Float(String),
+    /// `nil` / empty list (`N`).
+    Nil,
+    /// Cons cell (`l<head>|<tail>` heap entry, or used in nested
+    /// term structures).
+    Cons(Box<TermValue>, Box<TermValue>),
+    /// Tuple (`t<hex_arity>:<elem,...>`).
+    Tuple(Vec<TermValue>),
+    /// Map represented as a flat list of `(key, value)` pairs --
+    /// the form used when the dump emits the map's contents
+    /// inline rather than via heap entries.
+    Map(Vec<(TermValue, TermValue)>),
+    /// External-encoding pid (`P<a.b.c>`). The crash dump strips
+    /// the creation field; consumers needing a `rizer_symbols::Pid`
+    /// supply the local node atom.
+    Pid {
+        /// Node-id integer (a-component of `<a.b.c>`).
+        node: u32,
+        /// Pid id integer (b-component).
+        id: u32,
+        /// Pid serial integer (c-component).
+        serial: u32,
+    },
+    /// External-encoding port (`p<n.id>`).
+    Port {
+        /// Node-id integer.
+        node: u64,
+        /// Port id.
+        id: u64,
+    },
+    /// Inline-decoded binary (e.g. `Yh<size>:<b64>` heap entry).
+    Binary(Vec<u8>),
+    /// External-format payload that is not further decoded
+    /// (`E<size>:<b64>` heap entry, or `D` distributed-external
+    /// term). Contents are the raw bytes after base64 decode.
+    ExternalFormat(Vec<u8>),
+    /// Heap pointer (`H<hex_addr>`) -- a reference to an addressed
+    /// entry elsewhere in the dump's heap. Resolution is the
+    /// consumer's responsibility (see `ProcessHeap::entries`).
+    HeapPointer(u64),
+    /// Diagnostic info string (`S...`) emitted by the dump in
+    /// place of a term it could not encode.
+    InfoString(String),
+}
+
+/// One addressed heap entry: a value living at a hex address in
+/// the dump's heap.
+///
+/// Heap entries are emitted as `<hex_addr>:<payload>` lines in
+/// `=proc_heap` and `=literals` sections. The address is preserved
+/// in the enclosing `Vec<(u64, HeapEntry)>` so consumers can build
+/// an address-to-entry map for `HeapPointer` resolution.
+#[derive(Debug, Clone, PartialEq)]
+pub enum HeapEntry {
+    /// Cons cell heap entry (`l<head>|<tail>`).
+    Cons(TermValue, TermValue),
+    /// Tuple heap entry (`t<hex_arity>:<elem,...>`).
+    Tuple(Vec<TermValue>),
+    /// Float heap entry (`F<hex_len>:<text>`).
+    Float(String),
+    /// Bignum heap entry (`B<text>`).
+    BigInt(String),
+    /// On-heap binary (`Yh<hex_size>:<b64>`).
+    HeapBinary(Vec<u8>),
+    /// Reference-counted off-heap binary
+    /// (`Yc<hex_ptr>:<hex_offset>:<hex_size>`). Resolution to the
+    /// underlying bytes happens via `BinaryData` keyed by `ptr`.
+    RefcBinary {
+        /// Address of the underlying refc binary in the dump.
+        ptr: u64,
+        /// Byte offset into the underlying binary.
+        offset: u64,
+        /// Number of bytes referenced.
+        size: u64,
+    },
+    /// Sub-binary slice (`Ys<hex_ptr>:<hex_offset>:<hex_size>`).
+    SubBinary {
+        /// Address of the parent binary or refc binary.
+        ptr: u64,
+        /// Byte offset into the parent.
+        offset: u64,
+        /// Number of bytes in the sub-binary.
+        size: u64,
+    },
+    /// Map heap entry, in one of three on-disk shapes -- see
+    /// [`MapData`].
+    Map(MapData),
+    /// External-encoding pid heap entry.
+    ExternalPid {
+        /// Node-id integer.
+        node: u32,
+        /// Pid id integer.
+        id: u32,
+        /// Pid serial integer.
+        serial: u32,
+    },
+    /// External-encoding port heap entry.
+    ExternalPort {
+        /// Node-id integer.
+        node: u64,
+        /// Port id.
+        id: u64,
+    },
+    /// External-format payload (`E<hex_size>:<b64>` or fun-ref
+    /// `Rf<hex_bytes>`). Contents are the raw bytes after decode.
+    ExternalFormat(Vec<u8>),
+}
+
+/// On-disk shape of a map heap entry.
+///
+/// OTP's crash dump emits maps in one of three forms depending on
+/// representation: flat (small maps), hash-head (large map root),
+/// or hash-node (large map internal node). All three are surfaced
+/// verbatim; consumers needing a normalized `(key, value)` view
+/// reconstruct it themselves from `Flat::keys` / `Flat::values`
+/// or by walking the hash trie.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MapData {
+    /// Flat-map shape (`Mf<size>:<keys>:<values>`).
+    Flat {
+        /// Number of key-value pairs.
+        size: u64,
+        /// Inline term carrying the keys (often a tuple).
+        keys: TermValue,
+        /// Values in the same order as the keys.
+        values: Vec<TermValue>,
+    },
+    /// Hash-map root node (`Mh<size>:<node_arity>:<elements>`).
+    HashHead {
+        /// Total number of pairs in the map.
+        size: u64,
+        /// Number of elements at this node.
+        node_arity: u64,
+        /// Elements in source order.
+        elements: Vec<TermValue>,
+    },
+    /// Hash-map internal node (`Mn<node_arity>:<elements>`).
+    HashNode {
+        /// Number of elements at this node.
+        node_arity: u64,
+        /// Elements in source order.
+        elements: Vec<TermValue>,
+    },
+}
+
+/// One process's heap from a `=proc_heap:Pid` section.
+///
+/// Heap entries are stored as `(address, entry)` pairs so consumers
+/// can build a global `addr -> entry` map for `HeapPointer`
+/// resolution.
+#[derive(Debug, Clone)]
+pub struct ProcessHeap {
+    /// Process whose heap this is.
+    pub pid: rizer_symbols::Pid,
+    /// `(address, entry)` pairs in source order.
+    pub entries: Vec<(u64, HeapEntry)>,
+}
+
+/// One process's message queue from a `=proc_messages:Pid` section.
+#[derive(Debug, Clone)]
+pub struct ProcessMessages {
+    /// Process whose mailbox this is.
+    pub pid: rizer_symbols::Pid,
+    /// Messages in queue order.
+    pub messages: Vec<TermValue>,
+}
+
+/// One process's process dictionary from a `=proc_dictionary:Pid`
+/// section.
+///
+/// Each entry is the term that was put with `erlang:put/2`. OTP
+/// emits the entries as standalone terms; the dump does not encode
+/// the dictionary's `(key, value)` pairing inline, only the values
+/// (and consumers can find the keys via the heap entries the
+/// `HeapPointer` values point to).
+#[derive(Debug, Clone)]
+pub struct ProcessDictionary {
+    /// Process whose dictionary this is.
+    pub pid: rizer_symbols::Pid,
+    /// Dictionary entries in source order.
+    pub entries: Vec<TermValue>,
+}
+
+/// One persistent-term entry from the `=persistent_terms` section.
+///
+/// Each entry is a `key | value` pair. Both sides may be heap
+/// pointers; consumers resolve via the literal area or process
+/// heaps as appropriate.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PersistentTermEntry {
+    /// Persistent term key.
+    pub key: TermValue,
+    /// Persistent term value.
+    pub value: TermValue,
+}
+
+/// The literal area from the `=literals` section.
+///
+/// Literals are heap entries shared across the whole node. The
+/// section uses the same encoding as `=proc_heap`.
+#[derive(Debug, Clone, Default)]
+pub struct LiteralArea {
+    /// `(address, entry)` pairs in source order.
+    pub entries: Vec<(u64, HeapEntry)>,
+}
+
+/// One refc binary's contents from a `=binary:HexAddr` section.
+///
+/// Body format is `<hex_size>:<base64_bytes>` on a single line.
+#[derive(Debug, Clone)]
+pub struct BinaryData {
+    /// Address of the binary in the dump's heap (the section id).
+    pub address: u64,
+    /// Size of the binary in bytes (matches `data.len()` for
+    /// well-formed dumps; carried separately because the on-disk
+    /// `<size>:` header is the authoritative shape).
+    pub size: u64,
+    /// Decoded bytes.
+    pub data: Vec<u8>,
 }
