@@ -377,32 +377,39 @@ fn check_entry(entry: &OracleEntry) {
             entry.fixture
         );
     }
+    // Term-section counts: validate via the lazy iterators rather than
+    // requiring `load_all_terms`, so the test exercises the on-demand
+    // path consumers use for big dumps.
     if entry.proc_heap_count >= 0 {
+        let mut count: i64 = 0;
+        cd.iter_proc_heaps(|_| count += 1);
         assert_eq!(
-            cd.proc_heaps.len() as i64,
-            entry.proc_heap_count,
+            count, entry.proc_heap_count,
             "fixture {:?}: proc_heap_count mismatch",
             entry.fixture
         );
     }
     if entry.proc_messages_count >= 0 {
+        let mut count: i64 = 0;
+        cd.iter_proc_messages(|_| count += 1);
         assert_eq!(
-            cd.proc_messages_list.len() as i64,
-            entry.proc_messages_count,
+            count, entry.proc_messages_count,
             "fixture {:?}: proc_messages_count mismatch",
             entry.fixture
         );
     }
     if entry.proc_dictionary_count >= 0 {
+        let mut count: i64 = 0;
+        cd.iter_proc_dictionaries(|_| count += 1);
         assert_eq!(
-            cd.proc_dictionaries.len() as i64,
-            entry.proc_dictionary_count,
+            count, entry.proc_dictionary_count,
             "fixture {:?}: proc_dictionary_count mismatch",
             entry.fixture
         );
     }
+    let persistent_terms = cd.parse_persistent_terms();
     assert_eq!(
-        !cd.persistent_terms.is_empty()
+        !persistent_terms.is_empty()
             || cd
                 .sections
                 .sections
@@ -413,15 +420,16 @@ fn check_entry(entry: &OracleEntry) {
         entry.fixture
     );
     assert_eq!(
-        cd.literals.is_some(),
+        cd.parse_literals().is_some(),
         entry.literals_present,
         "fixture {:?}: literals_present mismatch",
         entry.fixture
     );
     if entry.binary_count >= 0 {
+        let mut count: i64 = 0;
+        cd.iter_binaries(|_| count += 1);
         assert_eq!(
-            cd.binaries.len() as i64,
-            entry.binary_count,
+            count, entry.binary_count,
             "fixture {:?}: binary_count mismatch",
             entry.fixture
         );

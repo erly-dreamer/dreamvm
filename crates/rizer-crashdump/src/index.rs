@@ -1,6 +1,127 @@
 //! Section index: first-pass scan over crash dump bytes, building a
 //! directory of every `=tag` or `=tag:id` section and its byte range.
 
+use std::collections::HashMap;
+
+/// Bloom-filter-based hints recording which atom names appear in each
+/// term-decoded section.
+///
+/// Built during [`build_index`] at near-zero cost (one byte-scan per
+/// section body for `A<hex_len>:<name>` tokens). Used by
+/// [`crate::CrashDump::sections_containing_atom`] to skip sections
+/// that provably do not contain a target atom: false positives are
+/// possible (any bloom filter), false negatives are not.
+///
+/// The filter is fixed-width: 256 bits per section
+/// (4 x u64 = 32 bytes). For a dump with 10k term sections this is
+/// 320KB total, dominated by the dump's own size. The hash is FNV-ish
+/// (mul-by-31 + add-byte); collisions reduce skip effectiveness but
+/// do not affect correctness.
+#[derive(Debug, Clone, Default)]
+pub struct AtomHints {
+    /// Maps section `body_offset` to a fixed-width bloom filter.
+    filters: HashMap<usize, [u64; BLOOM_WORDS]>,
+}
+
+const BLOOM_WORDS: usize = 4;
+
+/// Hash an atom name into a bloom-filter bit index 0..255.
+///
+/// FNV-ish: `(31 * h + b) mod 256` per byte. The mod-256 truncation
+/// folds the `u32` into the bit space; the bloom filter has 256 bits.
+fn atom_hint_hash(name: &str) -> u8 {
+    let mut h: u32 = 0;
+    for b in name.bytes() {
+        h = h.wrapping_mul(31).wrapping_add(b as u32);
+    }
+    (h % 256) as u8
+}
+
+impl AtomHints {
+    /// Create empty hints.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record atoms found in the section body at `body_offset`.
+    ///
+    /// Scans the body for `A<hex_len>:<name>` tokens and ORs each
+    /// name's hash into the section's filter. Sections whose filter
+    /// stays all-zero (no atoms found) are not stored, saving the
+    /// HashMap entry and signalling "no atom hint -- assume present"
+    /// at lookup time (false-positive bias is correctness-safe).
+    pub fn scan_section(&mut self, body_offset: usize, body: &[u8]) {
+        let mut filter = [0u64; BLOOM_WORDS];
+        let text = std::str::from_utf8(body).unwrap_or("");
+        for line in text.lines() {
+            let line = line.trim_end_matches('\r');
+            if line.starts_with('=') || line.is_empty() {
+                break;
+            }
+            scan_atoms_in_line(line, &mut filter);
+        }
+        if filter != [0u64; BLOOM_WORDS] {
+            self.filters.insert(body_offset, filter);
+        }
+    }
+
+    /// Return `true` if `section` may contain an atom whose hash is
+    /// `hint_hash`. Returns `true` (false-positive bias) when no
+    /// filter was recorded for the section.
+    pub(crate) fn may_contain(&self, section: &SectionRef<'_>, hint_hash: u8) -> bool {
+        let Some(filter) = self.filters.get(&section.body_offset) else {
+            return true;
+        };
+        let word_idx = (hint_hash as usize) / 64;
+        let bit_idx = (hint_hash as usize) % 64;
+        if word_idx < BLOOM_WORDS {
+            filter[word_idx] & (1u64 << bit_idx) != 0
+        } else {
+            true
+        }
+    }
+
+    /// Return the hash bit index for an atom name. Used by
+    /// [`crate::CrashDump::sections_containing_atom`].
+    pub(crate) fn hash(name: &str) -> u8 {
+        atom_hint_hash(name)
+    }
+}
+
+/// Scan one line for `A<hex_len>:<name>` atom tokens, ORing each
+/// found name's hash into `filter`.
+fn scan_atoms_in_line(line: &str, filter: &mut [u64; BLOOM_WORDS]) {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'A' && i + 1 < bytes.len() {
+            let rest = &bytes[i + 1..];
+            if let Some(colon_pos) = rest.iter().position(|&b| b == b':') {
+                let len = std::str::from_utf8(&rest[..colon_pos])
+                    .ok()
+                    .and_then(|s| usize::from_str_radix(s, 16).ok());
+                if let Some(len) = len {
+                    let name_start = i + 1 + colon_pos + 1;
+                    let name_end = name_start + len;
+                    if name_end <= bytes.len()
+                        && let Ok(name) = std::str::from_utf8(&bytes[name_start..name_end])
+                    {
+                        let h = atom_hint_hash(name);
+                        let word_idx = (h as usize) / 64;
+                        let bit_idx = (h as usize) % 64;
+                        if word_idx < BLOOM_WORDS {
+                            filter[word_idx] |= 1u64 << bit_idx;
+                        }
+                    }
+                    i = name_end;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+}
+
 /// Reference to a single `=tag` section in the crash dump source.
 ///
 /// The tag name and id are slices borrowed from the source bytes.
@@ -44,13 +165,28 @@ impl<'a> SectionIndex<'a> {
     }
 }
 
+/// Set of section tags whose bodies should be scanned into [`AtomHints`].
+///
+/// Term-decoded sections are the ones consumers want to atom-search;
+/// scanning header / atoms / memory etc. is wasted work because their
+/// shape is already typed.
+const TERM_SECTION_TAGS: &[&str] = &[
+    "proc_heap",
+    "proc_messages",
+    "proc_dictionary",
+    "persistent_terms",
+    "literals",
+];
+
 /// Build the section index from a validated UTF-8 string.
 ///
-/// Returns the index and whether `=end` was found (the complement of
-/// `is_truncated`).
-pub fn build_index<'a>(source: &'a [u8], text: &'a str) -> (SectionIndex<'a>, bool) {
+/// Returns the index, whether `=end` was found (the complement of
+/// `is_truncated`), and the [`AtomHints`] bloom filters for term
+/// sections.
+pub fn build_index<'a>(source: &'a [u8], text: &'a str) -> (SectionIndex<'a>, bool, AtomHints) {
     let mut sections: Vec<SectionRef<'a>> = Vec::new();
     let mut found_end = false;
+    let mut atom_hints = AtomHints::new();
 
     // Walk lines. For each `=tag` or `=tag:id` line at column 0, record
     // the tag + id and compute the body range as everything up to (but not
@@ -135,6 +271,10 @@ pub fn build_index<'a>(source: &'a [u8], text: &'a str) -> (SectionIndex<'a>, bo
 
         let body_len = body_end.saturating_sub(body_start);
 
+        if TERM_SECTION_TAGS.contains(&tag) {
+            atom_hints.scan_section(body_start, &source[body_start..body_start + body_len]);
+        }
+
         sections.push(SectionRef {
             tag,
             id,
@@ -143,5 +283,5 @@ pub fn build_index<'a>(source: &'a [u8], text: &'a str) -> (SectionIndex<'a>, bo
         });
     }
 
-    (SectionIndex { sections, source }, found_end)
+    (SectionIndex { sections, source }, found_end, atom_hints)
 }

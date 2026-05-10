@@ -29,7 +29,7 @@ mod parse;
 mod types;
 
 pub use error::CrashDumpError;
-pub use index::{SectionIndex, SectionRef};
+pub use index::{AtomHints, SectionIndex, SectionRef};
 pub use types::{
     AllocatorInfo, AtomTable, BinaryData, CrashDump, CrashDumpHeader, DirtyRunQueue,
     DirtySchedulerInfo, DirtySchedulerType, DistributionSummary, EtsTableEntry, EtsTableSummary,
@@ -66,8 +66,8 @@ pub fn from_bytes(bytes: &[u8]) -> Result<CrashDump<'_>, CrashDumpError> {
         return Err(CrashDumpError::MissingHeader);
     }
 
-    // Step 3: build section index.
-    let (section_index, found_end) = index::build_index(bytes, text);
+    // Step 3: build section index plus atom hints for term sections.
+    let (section_index, found_end, atom_hints) = index::build_index(bytes, text);
     let truncated = !found_end;
 
     // Step 4: parse header.
@@ -145,19 +145,11 @@ pub fn from_bytes(bytes: &[u8]) -> Result<CrashDump<'_>, CrashDumpError> {
     let stacks =
         parse::proc_stack::parse_proc_stacks(&section_index.sections, bytes, &local_node_atom);
     let funs = parse::fun::parse_funs(&section_index.sections, bytes);
-    let proc_heaps =
-        parse::proc_heap::parse_proc_heaps(&section_index.sections, bytes, &local_node_atom);
-    let proc_messages_list =
-        parse::proc_messages::parse_proc_messages(&section_index.sections, bytes, &local_node_atom);
-    let proc_dictionaries = parse::proc_dictionary::parse_proc_dictionaries(
-        &section_index.sections,
-        bytes,
-        &local_node_atom,
-    );
-    let persistent_terms =
-        parse::persistent_terms::parse_persistent_terms(&section_index.sections, bytes);
-    let literals = parse::proc_heap::parse_literals(&section_index.sections, bytes);
-    let binaries = parse::binary::parse_binaries(&section_index.sections, bytes);
+
+    // Term-decoded sections stay lazy: the fields below start empty
+    // and consumers materialise on demand via the methods on
+    // `CrashDump` (see `parse_proc_heap`, `iter_proc_heaps`, etc.) or
+    // populate them in one pass with `load_all_terms`.
 
     Ok(CrashDump {
         header,
@@ -176,13 +168,15 @@ pub fn from_bytes(bytes: &[u8]) -> Result<CrashDump<'_>, CrashDumpError> {
         timers,
         stacks,
         funs,
-        proc_heaps,
-        proc_messages_list,
-        proc_dictionaries,
-        persistent_terms,
-        literals,
-        binaries,
+        proc_heaps: Vec::new(),
+        proc_messages_list: Vec::new(),
+        proc_dictionaries: Vec::new(),
+        persistent_terms: Vec::new(),
+        literals: None,
+        binaries: Vec::new(),
         sections: section_index,
+        atom_hints,
+        local_node_atom,
         truncated,
     })
 }

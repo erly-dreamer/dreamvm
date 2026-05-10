@@ -94,6 +94,9 @@ pub struct CrashDump<'a> {
     pub timers: Vec<TimerEntry>,
     pub stacks: Vec<ProcessStack>,
     pub funs: Vec<FunEntry>,
+    // Term-decoded sections: empty after `from_bytes` (lazy by
+    // default). Populate per-section via methods or all at once via
+    // `load_all_terms`.
     pub proc_heaps: Vec<ProcessHeap>,
     pub proc_messages_list: Vec<ProcessMessages>,
     pub proc_dictionaries: Vec<ProcessDictionary>,
@@ -101,6 +104,34 @@ pub struct CrashDump<'a> {
     pub literals: Option<LiteralArea>,
     pub binaries: Vec<BinaryData>,
     pub sections: SectionIndex<'a>,
+}
+
+impl<'a> CrashDump<'a> {
+    pub fn is_truncated(&self) -> bool;
+    pub fn local_node(&self) -> &rizer_symbols::Atom;
+
+    /// Lazy term-section access. Each `parse_*` decodes one section
+    /// on demand; each `iter_*` streams every matching section via
+    /// callback. `load_all_terms` populates every term-section field.
+    pub fn parse_proc_heap(&self, pid_str: &str) -> Option<ProcessHeap>;
+    pub fn iter_proc_heaps<F: FnMut(ProcessHeap)>(&self, f: F);
+    pub fn parse_proc_messages(&self, pid_str: &str) -> Option<ProcessMessages>;
+    pub fn iter_proc_messages<F: FnMut(ProcessMessages)>(&self, f: F);
+    pub fn parse_proc_dictionary(&self, pid_str: &str) -> Option<ProcessDictionary>;
+    pub fn iter_proc_dictionaries<F: FnMut(ProcessDictionary)>(&self, f: F);
+    pub fn parse_persistent_terms(&self) -> Vec<PersistentTermEntry>;
+    pub fn parse_literals(&self) -> Option<LiteralArea>;
+    pub fn parse_binary(&self, addr_str: &str) -> Option<BinaryData>;
+    pub fn iter_binaries<F: FnMut(BinaryData)>(&self, f: F);
+    pub fn load_all_terms(&mut self);
+
+    /// Atom-search skip. Returns sections whose bloom filter says the
+    /// named atom may be present. False positives possible; false
+    /// negatives are not.
+    pub fn sections_containing_atom(
+        &self,
+        name: &str,
+    ) -> impl Iterator<Item = &SectionRef<'a>>;
 }
 
 pub struct CrashDumpHeader {
@@ -565,7 +596,7 @@ user input.
 
 ## Notes on design choices
 
-Three load-bearing decisions:
+Five load-bearing decisions:
 
 - **Section index + typed projections, not "everything typed."**
   The crashdump format has 25+ section tags, several of which
@@ -593,3 +624,27 @@ Three load-bearing decisions:
   oracle pins this: any divergence between our parser and
   `crashdump_viewer`'s output surfaces as a failed differential
   test.
+- **Lazy term-section decode.** `from_bytes` parses cheap
+  sections eagerly (header, atoms, processes, ports, ETS,
+  schedulers, allocators, timers, stacks, funs, memory,
+  distribution) but skips term-decoded sections (`=proc_heap`,
+  `=proc_messages`, `=proc_dictionary`, `=persistent_terms`,
+  `=literals`, `=binary`). The corresponding fields on
+  `CrashDump` start empty; consumers materialise on demand via
+  `parse_proc_heap` / `iter_proc_heaps` / friends, or populate
+  every field at once with `load_all_terms`. The split keeps the
+  upfront parse cost flat (sub-second on multi-GB dumps for the
+  cheap-section tier) without forcing two entry points; a TUI
+  can open a 2GB dump fast and decode heap data only when the
+  user clicks a process.
+- **Atom-search hint bloom filter.** During the index pass we
+  scan term-section bodies for `A<hex_len>:<name>` tokens and OR
+  each name's hash into a 256-bit per-section bloom filter
+  (`AtomHints`). `cd.sections_containing_atom(name)` consults
+  the filter to skip sections whose hint says the atom is
+  definitely absent. False positives are possible by design;
+  false negatives are not. Width and hash were chosen for
+  near-zero build cost (single byte-scan during index) at
+  acceptable per-section memory (32 bytes); a dump with 10k
+  term sections costs 320KB total, dominated by the dump's own
+  size.

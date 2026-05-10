@@ -1,37 +1,17 @@
-//! Parser for `=binary:HexAddr` sections.
+//! Parser for `=binary:HexAddr` section bodies.
 //!
-//! Body shape is a single line: `<hex_size>:<base64_bytes>`.
+//! Body shape is a single line: `<hex_size>:<base64_bytes>`. Sections
+//! are walked lazily via [`crate::CrashDump::parse_binary`] and
+//! [`crate::CrashDump::iter_binaries`]; this module contains the
+//! shared decode helper.
 
 use base64::Engine;
 
-use crate::index::SectionRef;
 use crate::types::BinaryData;
 
-/// Parse all `=binary:HexAddr` sections in source order.
-///
-/// Sections that lack a hex address id, or whose body cannot be base64
-/// decoded, are skipped silently.
-pub fn parse_binaries(sections: &[SectionRef<'_>], source: &[u8]) -> Vec<BinaryData> {
-    let mut result = Vec::new();
-    for section in sections.iter().filter(|s| s.tag == "binary") {
-        let Some(addr_str) = section.id else {
-            continue;
-        };
-        let Ok(address) = u64::from_str_radix(addr_str.trim(), 16) else {
-            continue;
-        };
-
-        let body_bytes = &source[section.body_offset..section.body_offset + section.body_len];
-        let body = std::str::from_utf8(body_bytes).unwrap_or("");
-
-        if let Some(data) = parse_binary_body(body, address) {
-            result.push(data);
-        }
-    }
-    result
-}
-
-fn parse_binary_body(body: &str, address: u64) -> Option<BinaryData> {
+/// Decode one binary section body. Returns `None` when the body is
+/// malformed (missing colon, non-hex size, base64 decode failure).
+pub(crate) fn decode_binary_body(body: &str, address: u64) -> Option<BinaryData> {
     let first_line = body.lines().next()?.trim_end_matches('\r');
     let colon_pos = first_line.find(':')?;
     let size = u64::from_str_radix(&first_line[..colon_pos], 16).ok()?;
@@ -53,7 +33,7 @@ mod tests {
     #[test]
     fn decodes_base64_body() {
         let body = "44:L2hvbWUvZGV2dXNlci8=\n";
-        let data = parse_binary_body(body, 0x55EAA4C901C0).unwrap();
+        let data = decode_binary_body(body, 0x55EAA4C901C0).unwrap();
         assert_eq!(data.address, 0x55EAA4C901C0);
         assert_eq!(data.size, 0x44);
         assert_eq!(data.data, b"/home/devuser/".to_vec());

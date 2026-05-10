@@ -37,19 +37,37 @@ pub struct CrashDump<'a> {
     /// Anonymous-fun entries from `=fun` sections.
     pub funs: Vec<FunEntry>,
     /// Process heaps from `=proc_heap:Pid` sections.
+    ///
+    /// **Empty after [`crate::from_bytes`].** Term-decoded sections
+    /// stay lazy by default to keep the upfront parse cost flat for
+    /// multi-GB dumps. Materialise on demand via
+    /// [`CrashDump::parse_proc_heap`] / [`CrashDump::iter_proc_heaps`],
+    /// or populate this field with [`CrashDump::load_all_terms`].
     pub proc_heaps: Vec<ProcessHeap>,
     /// Process message queues from `=proc_messages:Pid` sections.
+    /// Empty after [`crate::from_bytes`]; see `proc_heaps`.
     pub proc_messages_list: Vec<ProcessMessages>,
     /// Process dictionaries from `=proc_dictionary:Pid` sections.
+    /// Empty after [`crate::from_bytes`]; see `proc_heaps`.
     pub proc_dictionaries: Vec<ProcessDictionary>,
     /// Persistent-term entries from the `=persistent_terms` section.
+    /// Empty after [`crate::from_bytes`]; see `proc_heaps`.
     pub persistent_terms: Vec<PersistentTermEntry>,
     /// Literal area from the `=literals` section, when present.
+    /// `None` after [`crate::from_bytes`]; see `proc_heaps`.
     pub literals: Option<LiteralArea>,
     /// Refc binary data from `=binary:HexAddr` sections.
+    /// Empty after [`crate::from_bytes`]; see `proc_heaps`.
     pub binaries: Vec<BinaryData>,
     /// Index of every `=tag` section encountered, in source order.
     pub sections: crate::index::SectionIndex<'a>,
+    /// Atom presence hints per term section, used by
+    /// [`CrashDump::sections_containing_atom`]. Built during the
+    /// index pass at near-zero cost.
+    pub(crate) atom_hints: crate::index::AtomHints,
+    /// Local-node atom for constructing pids during lazy term decode.
+    /// `nonode@nohost` when distribution is not active.
+    pub(crate) local_node_atom: rizer_symbols::Atom,
     pub(crate) truncated: bool,
 }
 
@@ -62,7 +80,305 @@ impl<'a> CrashDump<'a> {
     pub fn is_truncated(&self) -> bool {
         self.truncated
     }
+
+    /// The local-node atom used to construct pids during lazy term
+    /// decode. `nonode@nohost` when distribution is not active.
+    pub fn local_node(&self) -> &rizer_symbols::Atom {
+        &self.local_node_atom
+    }
+
+    /// Decode one process heap by section id, on demand.
+    ///
+    /// `pid_str` is the literal id of the `=proc_heap:<id>` section
+    /// (e.g. `"<0.42.0>"`). Returns `None` if no such section exists
+    /// or the body is unparsable.
+    pub fn parse_proc_heap(&self, pid_str: &str) -> Option<ProcessHeap> {
+        let section = self
+            .sections
+            .sections
+            .iter()
+            .find(|s| s.tag == "proc_heap" && s.id == Some(pid_str))?;
+        let pid = crate::parse::pid_port::parse_pid(pid_str.trim(), &self.local_node_atom)?;
+        let body = self.sections.body_at(section);
+        let body_str = std::str::from_utf8(body).ok()?;
+        Some(decode_proc_heap(pid, body_str))
+    }
+
+    /// Stream every `=proc_heap:Pid` section, calling `f` with each
+    /// decoded heap.
+    ///
+    /// Streaming via callback rather than returning an iterator keeps
+    /// peak memory bounded to one heap at a time -- callers that need
+    /// every heap in memory call [`Self::load_all_terms`] instead.
+    pub fn iter_proc_heaps<F>(&self, mut f: F)
+    where
+        F: FnMut(ProcessHeap),
+    {
+        for section in self
+            .sections
+            .sections
+            .iter()
+            .filter(|s| s.tag == "proc_heap")
+        {
+            let Some(id) = section.id else {
+                continue;
+            };
+            let Some(pid) = crate::parse::pid_port::parse_pid(id.trim(), &self.local_node_atom)
+            else {
+                continue;
+            };
+            let body = self.sections.body_at(section);
+            let Ok(body_str) = std::str::from_utf8(body) else {
+                continue;
+            };
+            f(decode_proc_heap(pid, body_str));
+        }
+    }
+
+    /// Decode one process mailbox by section id, on demand.
+    pub fn parse_proc_messages(&self, pid_str: &str) -> Option<ProcessMessages> {
+        let section = self
+            .sections
+            .sections
+            .iter()
+            .find(|s| s.tag == "proc_messages" && s.id == Some(pid_str))?;
+        let pid = crate::parse::pid_port::parse_pid(pid_str.trim(), &self.local_node_atom)?;
+        let body = self.sections.body_at(section);
+        let body_str = std::str::from_utf8(body).ok()?;
+        Some(decode_proc_messages(pid, body_str))
+    }
+
+    /// Stream every `=proc_messages:Pid` section.
+    pub fn iter_proc_messages<F>(&self, mut f: F)
+    where
+        F: FnMut(ProcessMessages),
+    {
+        for section in self
+            .sections
+            .sections
+            .iter()
+            .filter(|s| s.tag == "proc_messages")
+        {
+            let Some(id) = section.id else {
+                continue;
+            };
+            let Some(pid) = crate::parse::pid_port::parse_pid(id.trim(), &self.local_node_atom)
+            else {
+                continue;
+            };
+            let body = self.sections.body_at(section);
+            let Ok(body_str) = std::str::from_utf8(body) else {
+                continue;
+            };
+            f(decode_proc_messages(pid, body_str));
+        }
+    }
+
+    /// Decode one process dictionary by section id, on demand.
+    pub fn parse_proc_dictionary(&self, pid_str: &str) -> Option<ProcessDictionary> {
+        let section = self
+            .sections
+            .sections
+            .iter()
+            .find(|s| s.tag == "proc_dictionary" && s.id == Some(pid_str))?;
+        let pid = crate::parse::pid_port::parse_pid(pid_str.trim(), &self.local_node_atom)?;
+        let body = self.sections.body_at(section);
+        let body_str = std::str::from_utf8(body).ok()?;
+        Some(decode_proc_dictionary(pid, body_str))
+    }
+
+    /// Stream every `=proc_dictionary:Pid` section.
+    pub fn iter_proc_dictionaries<F>(&self, mut f: F)
+    where
+        F: FnMut(ProcessDictionary),
+    {
+        for section in self
+            .sections
+            .sections
+            .iter()
+            .filter(|s| s.tag == "proc_dictionary")
+        {
+            let Some(id) = section.id else {
+                continue;
+            };
+            let Some(pid) = crate::parse::pid_port::parse_pid(id.trim(), &self.local_node_atom)
+            else {
+                continue;
+            };
+            let body = self.sections.body_at(section);
+            let Ok(body_str) = std::str::from_utf8(body) else {
+                continue;
+            };
+            f(decode_proc_dictionary(pid, body_str));
+        }
+    }
+
+    /// Decode the persistent-terms section on demand.
+    ///
+    /// Returns an empty vec when no `=persistent_terms` section is
+    /// present.
+    pub fn parse_persistent_terms(&self) -> Vec<PersistentTermEntry> {
+        crate::parse::persistent_terms::parse_persistent_terms(
+            &self.sections.sections,
+            self.sections.source,
+        )
+    }
+
+    /// Decode the literals section on demand.
+    ///
+    /// Returns `None` when no `=literals` section is present.
+    pub fn parse_literals(&self) -> Option<LiteralArea> {
+        crate::parse::proc_heap::parse_literals(&self.sections.sections, self.sections.source)
+    }
+
+    /// Decode one refc binary by section address (hex string), on
+    /// demand.
+    pub fn parse_binary(&self, addr_str: &str) -> Option<BinaryData> {
+        let section = self
+            .sections
+            .sections
+            .iter()
+            .find(|s| s.tag == "binary" && s.id == Some(addr_str))?;
+        let address = u64::from_str_radix(addr_str.trim(), 16).ok()?;
+        let body = self.sections.body_at(section);
+        let body_str = std::str::from_utf8(body).ok()?;
+        crate::parse::binary::decode_binary_body(body_str, address)
+    }
+
+    /// Stream every `=binary:HexAddr` section.
+    pub fn iter_binaries<F>(&self, mut f: F)
+    where
+        F: FnMut(BinaryData),
+    {
+        for section in self.sections.sections.iter().filter(|s| s.tag == "binary") {
+            let Some(addr_str) = section.id else {
+                continue;
+            };
+            let Ok(address) = u64::from_str_radix(addr_str.trim(), 16) else {
+                continue;
+            };
+            let body = self.sections.body_at(section);
+            let Ok(body_str) = std::str::from_utf8(body) else {
+                continue;
+            };
+            if let Some(b) = crate::parse::binary::decode_binary_body(body_str, address) {
+                f(b);
+            }
+        }
+    }
+
+    /// Populate every term-decoded section field on `self`.
+    ///
+    /// Convenience for consumers that want every term parsed up
+    /// front. Subsequent reads of `proc_heaps` / `proc_messages_list`
+    /// / etc. see the materialised data. Idempotent.
+    pub fn load_all_terms(&mut self) {
+        if self.proc_heaps.is_empty() {
+            let mut heaps = Vec::new();
+            self.iter_proc_heaps(|h| heaps.push(h));
+            self.proc_heaps = heaps;
+        }
+        if self.proc_messages_list.is_empty() {
+            let mut msgs = Vec::new();
+            self.iter_proc_messages(|m| msgs.push(m));
+            self.proc_messages_list = msgs;
+        }
+        if self.proc_dictionaries.is_empty() {
+            let mut dicts = Vec::new();
+            self.iter_proc_dictionaries(|d| dicts.push(d));
+            self.proc_dictionaries = dicts;
+        }
+        if self.persistent_terms.is_empty() {
+            self.persistent_terms = self.parse_persistent_terms();
+        }
+        if self.literals.is_none() {
+            self.literals = self.parse_literals();
+        }
+        if self.binaries.is_empty() {
+            let mut bins = Vec::new();
+            self.iter_binaries(|b| bins.push(b));
+            self.binaries = bins;
+        }
+    }
+
+    /// Iterate every section that may contain the named atom,
+    /// according to per-section bloom-filter hints.
+    ///
+    /// Returns sections whose hint says the atom is *possibly*
+    /// present. False positives (atom not present despite the hint)
+    /// are possible by design; false negatives (atom present but not
+    /// reported) are not. Sections without a recorded hint are
+    /// always returned. Use this to skip sections during
+    /// search-by-atom-name workloads on large dumps.
+    pub fn sections_containing_atom(
+        &self,
+        name: &str,
+    ) -> impl Iterator<Item = &crate::index::SectionRef<'a>> + '_ {
+        let h = AtomHints::hash(name);
+        let hints = &self.atom_hints;
+        self.sections
+            .sections
+            .iter()
+            .filter(move |s| {
+                matches!(
+                    s.tag,
+                    "proc_heap"
+                        | "proc_messages"
+                        | "proc_dictionary"
+                        | "persistent_terms"
+                        | "literals"
+                )
+            })
+            .filter(move |s| hints.may_contain(s, h))
+    }
 }
+
+fn decode_proc_heap(pid: rizer_symbols::Pid, body: &str) -> ProcessHeap {
+    use crate::parse::term::parse_heap_entry;
+    let mut entries = Vec::new();
+    for line in body.lines() {
+        let line = line.trim_end_matches('\r');
+        if line.starts_with('=') || line.is_empty() {
+            break;
+        }
+        if let Some((addr, entry)) = parse_heap_entry(line) {
+            entries.push((addr, entry));
+        }
+    }
+    ProcessHeap { pid, entries }
+}
+
+fn decode_proc_messages(pid: rizer_symbols::Pid, body: &str) -> ProcessMessages {
+    use crate::parse::term::parse_inline_term;
+    let mut messages = Vec::new();
+    for line in body.lines() {
+        let line = line.trim_end_matches('\r');
+        if line.starts_with('=') || line.is_empty() {
+            break;
+        }
+        if let Some((msg, _)) = parse_inline_term(line) {
+            messages.push(msg);
+        }
+    }
+    ProcessMessages { pid, messages }
+}
+
+fn decode_proc_dictionary(pid: rizer_symbols::Pid, body: &str) -> ProcessDictionary {
+    use crate::parse::term::parse_inline_term;
+    let mut entries = Vec::new();
+    for line in body.lines() {
+        let line = line.trim_end_matches('\r');
+        if line.starts_with('=') || line.is_empty() {
+            break;
+        }
+        if let Some((term, _)) = parse_inline_term(line) {
+            entries.push(term);
+        }
+    }
+    ProcessDictionary { pid, entries }
+}
+
+use crate::index::AtomHints;
 
 /// Metadata extracted from the `=erl_crash_dump` header section.
 #[derive(Debug, Clone)]

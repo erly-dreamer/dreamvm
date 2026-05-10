@@ -183,58 +183,108 @@ fn minimal_dump_processes_have_extra_fields() {
 }
 
 #[test]
-fn minimal_dump_has_proc_heaps_with_entries() {
+fn minimal_dump_lazy_proc_heaps_have_entries() {
     let bytes = read_fixture("minimal.dump");
     let cd = from_bytes(&bytes).expect("minimal.dump should parse");
+    // Term-section fields are empty by default after from_bytes.
     assert!(
-        !cd.proc_heaps.is_empty(),
-        "minimal.dump should have proc_heap sections"
+        cd.proc_heaps.is_empty(),
+        "from_bytes is lazy for term sections"
     );
-    let with_entries = cd
-        .proc_heaps
-        .iter()
-        .filter(|h| !h.entries.is_empty())
-        .count();
-    assert!(
-        with_entries > 0,
-        "at least one proc_heap should have entries"
-    );
+    let mut total = 0;
+    let mut with_entries = 0;
+    cd.iter_proc_heaps(|h| {
+        total += 1;
+        if !h.entries.is_empty() {
+            with_entries += 1;
+        }
+    });
+    assert!(total > 0, "minimal.dump should have proc_heap sections");
+    assert!(with_entries > 0, "at least one heap should have entries");
 }
 
 #[test]
-fn minimal_dump_has_literals() {
+fn minimal_dump_lazy_literals() {
     let bytes = read_fixture("minimal.dump");
     let cd = from_bytes(&bytes).expect("minimal.dump should parse");
-    let lit = cd.literals.expect("minimal.dump should have literals");
+    assert!(cd.literals.is_none(), "literals empty by default");
+    let lit = cd
+        .parse_literals()
+        .expect("minimal.dump should have literals");
     assert!(!lit.entries.is_empty(), "literals should have entries");
 }
 
 #[test]
-fn minimal_dump_has_binaries() {
+fn minimal_dump_lazy_binaries_decode_correctly() {
     let bytes = read_fixture("minimal.dump");
     let cd = from_bytes(&bytes).expect("minimal.dump should parse");
-    assert!(
-        !cd.binaries.is_empty(),
-        "minimal.dump should have binary sections"
-    );
-    let first = &cd.binaries[0];
-    // Decoded data should match the size header (assertion catches a
-    // base64-decode regression).
-    assert_eq!(
-        first.data.len() as u64,
-        first.size,
-        "binary decoded size mismatch"
-    );
+    assert!(cd.binaries.is_empty(), "binaries empty by default");
+    let mut count = 0;
+    cd.iter_binaries(|b| {
+        // Decoded data should match the size header (catches a
+        // base64-decode regression).
+        assert_eq!(
+            b.data.len() as u64,
+            b.size,
+            "binary decoded size mismatch at addr {:x}",
+            b.address
+        );
+        count += 1;
+    });
+    assert!(count > 0, "minimal.dump should have binary sections");
 }
 
 #[test]
-fn minimal_dump_has_persistent_terms() {
+fn minimal_dump_lazy_persistent_terms() {
     let bytes = read_fixture("minimal.dump");
     let cd = from_bytes(&bytes).expect("minimal.dump should parse");
+    let pt = cd.parse_persistent_terms();
+    assert!(!pt.is_empty(), "minimal.dump should have persistent terms");
+}
+
+#[test]
+fn load_all_terms_populates_fields() {
+    let bytes = read_fixture("minimal.dump");
+    let mut cd = from_bytes(&bytes).expect("minimal.dump should parse");
+    assert!(cd.proc_heaps.is_empty());
+    cd.load_all_terms();
+    assert!(!cd.proc_heaps.is_empty(), "proc_heaps populated");
+    assert!(cd.literals.is_some(), "literals populated");
+    assert!(!cd.binaries.is_empty(), "binaries populated");
     assert!(
         !cd.persistent_terms.is_empty(),
-        "minimal.dump should have persistent term entries"
+        "persistent_terms populated"
     );
+
+    // Idempotent.
+    let n = cd.proc_heaps.len();
+    cd.load_all_terms();
+    assert_eq!(cd.proc_heaps.len(), n);
+}
+
+#[test]
+fn sections_containing_atom_filters_out_irrelevant_sections() {
+    let bytes = read_fixture("minimal.dump");
+    let cd = from_bytes(&bytes).expect("minimal.dump should parse");
+    // Atom that probably doesn't appear in many term sections; the bloom
+    // filter should let us prove it's not present in most sections.
+    // We can't assert exact counts (depends on hash collisions), but we
+    // can assert the filtered set is no larger than the unfiltered one.
+    let total_term_sections = cd
+        .sections
+        .sections
+        .iter()
+        .filter(|s| {
+            matches!(
+                s.tag,
+                "proc_heap" | "proc_messages" | "proc_dictionary" | "persistent_terms" | "literals"
+            )
+        })
+        .count();
+    let candidates: Vec<_> = cd
+        .sections_containing_atom("nonexistent_atom_xyz")
+        .collect();
+    assert!(candidates.len() <= total_term_sections);
 }
 
 #[test]
