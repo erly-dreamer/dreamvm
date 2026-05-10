@@ -23,27 +23,47 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**rizer-pg v0.1 (fourth phase-9.5 runtime-only-query crate).**
-Typed live wrapper over the `pg` (process groups) introspection
-surface: `pg:which_groups/0,1`, `pg:get_members/1,2`,
-`pg:get_local_members/1,2`, `pg:which_local_groups/0,1`.
-Two consumer profiles pull hardest:
+**rizer-otp-harness v0.2 -- shared `MockAdapter` test module
+(plus `expected_otp_release()` ride-along).** Lift the
+`RecordingAdapter` / `extract_alias` / `build_live_with_replies`
+helper that six phase-9.5 crates (rizer-process-info,
+rizer-system-info, rizer-app-runtime, rizer-trace-live,
+rizer-instrument-live, rizer-msacc-live) duplicate across
+two-to-three test files (~270 LOC per crate, ~1620 LOC total)
+into a `mock` module on `rizer-otp-harness`, gated behind a
+`mock` cargo feature so production realotp tests do not pull
+it. Also lift the `expected_otp_release()` helper that three
+crates hardcode as `s.starts_with("28")` -- same harness bump,
+same feature gate.
 
-- The cluster explorer wants a one-stop view of which process
-  groups exist on a node and who is in them, with per-scope
-  filtering.
-- A diagnostic that maps misbehaving traffic to its pg-group
-  members (e.g. for distributed broadcast / pub-sub bugs).
+Why now (not after rizer-pg): the trigger fired with
+rizer-app-runtime's landing. Doing this before `rizer-pg`
+keeps the sweep at six consumers; doing it after means seven
+consumers and an extra ~270 LOC of duplicated test
+infrastructure to delete.
 
-Compose rizer-rpc plus rizer-erldist-blocking; follow the
-rizer-app-runtime / rizer-system-info / rizer-process-info
-template (Adapter trait, `connect` / `peer` / `close`
-lifecycle, closed key/value enums where applicable,
-per-error-variant unit tests, real-OTP integration test via
-`rizer-otp-harness`). pg's scope argument is the wrinkle: the
-default scope is the atom `pg`, but consumers may pass any
-atom -- a closed `Scope::{Default, Named(Atom)}` shape covers
-both ergonomically.
+Approach:
+
+- Scope-doc bump for `rizer-otp-harness` (Release: v0.2).
+  Document the `mock` feature, the public surface
+  (`MockAdapter` trait-or-struct, helpers), and the
+  per-consumer migration recipe.
+- Land the harness changes in one commit.
+- Sweep the six consumers in a second commit (or one
+  consumer per commit if the changes diverge -- judgment
+  call when implementing).
+- Status flip + plan sync in a third commit.
+
+Behavioural invariant: the helpers must be precisely
+equivalent across consumers -- if a real difference surfaces
+during migration, that is signal the divergent crate needed
+its own shape, and the helper should stay generic in
+`rizer-otp-harness`. Do not bake one consumer's idioms into
+the shared module.
+
+Up next: rizer-pg (typed live wrapper over the `pg` process-
+groups introspection surface, consuming the new shared
+`MockAdapter`). See the "Up next" section.
 
 Recently shipped:
 
@@ -91,11 +111,13 @@ Per-crate scope and consumer profiles live in
 Currently-active threads worth knowing about beyond the
 table:
 
-- **Phase 9.5 sequence.** `rizer-pg` is *Now*; the
-  remaining runtime-only queries (rizer-global,
-  rizer-net-kernel, rizer-supervisor, rizer-persistent-term)
-  follow. The `-{c,e,f}prof-live` trigger-and-collect crates
-  and `rizer-crashdump-trigger` round out the phase.
+- **Phase 9.5 sequence.** `rizer-otp-harness` v0.2 is *Now*
+  (shared `MockAdapter`). `rizer-pg` follows as the first
+  consumer of the new shared module, then the remaining
+  runtime-only queries (rizer-global, rizer-net-kernel,
+  rizer-supervisor, rizer-persistent-term). The
+  `-{c,e,f}prof-live` trigger-and-collect crates and
+  `rizer-crashdump-trigger` round out the phase.
 - **Multi-OTP fixture infrastructure** -- shared helpers
   landed; adoption is opt-in per crate via the `--otp <vsn>`
   pattern documented in `docs/stewardship/multi-otp-fixtures.md`.
@@ -143,17 +165,6 @@ runs.
   variant is per-function. Per-position exposure lands when
   `rizer-types` provides typed-lattice support. Details in
   `docs/crates/rizer-spec-diff.md` Deferred section.
-- **Mock-adapter boilerplate consolidation.** Six phase-9.5
-  crates (rizer-process-info, rizer-system-info,
-  rizer-app-runtime, rizer-trace-live, rizer-instrument-live,
-  rizer-msacc-live) each duplicate a `RecordingAdapter` /
-  `extract_alias` / `build_live_with_replies` helper across
-  two-to-three test files (~270 lines per crate). The trigger
-  to act (sixth phase-9.5 crate) has now fired. Lift to a
-  `MockAdapter` module on `rizer-otp-harness` (gated behind a
-  `mock` feature so production realotp tests do not pull it)
-  before `rizer-pg` lands, or accept it lands first and the
-  sweep covers seven crates.
 - **Cluster consolidation now ripe.** All three pairs are
   shipped: cluster::process / -process-info,
   cluster::system / -system-info, cluster::app /
@@ -165,21 +176,17 @@ runs.
   surface (`loaded_applications`, `supervision_tree`,
   `application_master`) stays in cluster -- it is
   supervision/master territory that does not move with the
-  application BIFs.
-- **OTP-version assertions in realotp tests.** Three phase-9.5
-  crates (rizer-process-info, rizer-system-info,
-  rizer-app-runtime) hardcode `s.starts_with("28")` against
-  `system_info(otp_release)` or equivalent. Third copy has
-  landed -- the shared `expected_otp_release()` helper in
-  rizer-otp-harness now earns its place (not blocking; bumped
-  intentionally with `mise.toml`).
+  application BIFs. Separable from the harness v0.2 *Now*
+  item; queued for its own focused session.
 - **`OtpFixture` boot race for application-controller state.**
   The harness's EPMD readiness probe confirms net_kernel is
   listening, but the application_controller's "running" set
   is populated slightly later. `rizer-app-runtime`'s realotp
   test added a polling helper (`wait_for_kernel_and_stdlib`)
   to close the window. If a fourth crate needs it, lift to
-  `OtpFixture::wait_for_applications(&[atom,...])`.
+  `OtpFixture::wait_for_applications(&[atom,...])` -- could
+  ride along in a future `rizer-otp-harness` bump if the
+  trigger fires.
 
 Crate-specific open questions live in the *Open questions*
 section of each crate's scope doc under `docs/crates/`. Pull
