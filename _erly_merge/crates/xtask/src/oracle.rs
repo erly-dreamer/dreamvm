@@ -6546,3 +6546,34 @@ fn parse_ets_snapshot_oracle_line(
         trailer_md5_hex,
     })
 }
+
+/// Regenerate the rizer-crashdump-diff digest fixture.
+///
+/// Runs the `gen_digest` test binary's `generate` case (marked `#[ignore]`)
+/// which writes `crates/rizer-crashdump-diff/tests/fixtures/diff_expected.toml`.
+/// No OTP toolchain required; uses the already-committed dump fixtures.
+pub fn gen_crashdump_diff_fixtures() -> Result<(), String> {
+    let status = Command::new("cargo")
+        .args([
+            "test",
+            "--package",
+            "rizer-crashdump-diff",
+            "--test",
+            "gen_digest",
+            "--",
+            "generate",
+            "--ignored",
+        ])
+        .status()
+        .map_err(|e| format!("failed to spawn cargo: {e}"))?;
+
+    if !status.success() {
+        return Err(format!(
+            "gen_crashdump_diff_fixtures failed (exit {})",
+            status.code().unwrap_or(-1)
+        ));
+    }
+
+    eprintln!("gen-crashdump-diff-fixtures: ok");
+    Ok(())
+}

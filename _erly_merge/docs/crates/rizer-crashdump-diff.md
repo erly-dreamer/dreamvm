@@ -1,7 +1,7 @@
 # rizer-crashdump-diff
 
-Status: planned
-Release: not yet
+Status: ready
+Release: v0.1
 Layer: 4 (see xtask layer map; depends on `rizer-symbols` and
 `rizer-crashdump`)
 

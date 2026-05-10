@@ -102,6 +102,11 @@
 //!                              `erlang:halt/1`, and copies the resulting erl_crash.dump
 //!                              files into `crates/rizer-crashdump/tests/fixtures/`.
 //!                              Requires OTP (`erl`) on PATH (pinned via `mise.toml`).
+//!   gen-crashdump-diff-fixtures  Regenerate the rizer-crashdump-diff digest fixture.
+//!                              Runs `cargo test --test gen_digest -- generate --ignored`
+//!                              inside the rizer-crashdump-diff crate, writing
+//!                              `crates/rizer-crashdump-diff/tests/fixtures/diff_expected.toml`.
+//!                              No OTP required (uses already-committed dump fixtures).
 //!   gen-gleam-cache-fixtures   Regenerate the rizer-gleam-cache real-fixture corpus.
 //!                              Copies gleam_stdlib_option.cache and gleam_stdlib_result.cache
 //!                              from kess-gleam's build artefacts, then builds the three
@@ -260,6 +265,7 @@ fn main() {
         Some("gen-hcr-safety-fixtures") => exit_on_err(oracle::gen_hcr_safety_fixtures()),
         Some("gen-app-resource-fixtures") => exit_on_err(oracle::gen_app_resource_fixtures()),
         Some("gen-crashdump-fixtures") => exit_on_err(oracle::gen_crashdump_fixtures()),
+        Some("gen-crashdump-diff-fixtures") => exit_on_err(oracle::gen_crashdump_diff_fixtures()),
         Some("gen-core-erlang-oracle") => exit_on_err(oracle::gen_core_erlang_oracle()),
         Some("gen-crashdump-oracle") => exit_on_err(oracle::gen_crashdump_oracle()),
         Some("gen-gleam-cache-fixtures") => exit_on_err(oracle::gen_gleam_cache_fixtures()),
@@ -318,7 +324,8 @@ fn usage() {
          gen-cprof-fixtures, gen-cprof-oracle, \
          gen-project-probe-oracle, \
          gen-xref-fixtures, gen-xref-oracle, \
-         gen-ets-snapshot-fixtures, gen-ets-snapshot-oracle"
+         gen-ets-snapshot-fixtures, gen-ets-snapshot-oracle, \
+         gen-crashdump-diff-fixtures"
     );
 }
 

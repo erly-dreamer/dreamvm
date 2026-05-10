@@ -466,7 +466,7 @@ data); inherits the crashdump oracle. Layer 4 (consumes
 `BinaryData`). Scope doc and implementation at
 `docs/crates/rizer-crashdump-resolver.md`.
 
-### `rizer-crashdump-diff` (candidate)
+### `rizer-crashdump-diff` (v0.1 ready)
 
 Compare two `CrashDump` values and emit a `CrashDumpDiff`:
 header deltas, per-bucket memory deltas, process-count delta,
@@ -477,10 +477,8 @@ grew / shrunk). Mirrors `rizer-beam-diff`'s shape and pairs
 with `rizer-crashdump-resolver` as the second member of the
 Phase 7.5 view-crate cluster. View-crate per ADR 0010
 (structural computation over already-validated upstream data);
-inherits the crashdump oracle. Layer 4. Scope doc at
-`docs/crates/rizer-crashdump-diff.md`. Trigger: a consumer
-that wants "compare a healthy dump with a crash dump" or
-rolling diffs across a node's lifetime.
+inherits the crashdump oracle. Layer 4. Scope doc and
+implementation at `docs/crates/rizer-crashdump-diff.md`.
 
 ## Phase 8 -- source analysis foundations
 
@@ -1166,7 +1164,7 @@ crates. See that section for scope and consumer profiles.
 | `rizer-project-lock`           | 4    | 8     | anticipated |
 | `rizer-crashdump`              | 3    | 7.5   | ready (v0.1)                |
 | `rizer-crashdump-resolver`     | 4    | 7.5   | candidate   |
-| `rizer-crashdump-diff`         | 4    | 7.5   | candidate   |
+| `rizer-crashdump-diff`         | 4    | 7.5   | ready (v0.1)                |
 | `rizer-crashdump-trigger`      | 5    | 9.5   | candidate   |
 | `rizer-trace-events`           | 3    | 9     | ready (v0.1) |
 | `rizer-config`                 | 3    | 9     | v0.1 ready  |
