@@ -32,6 +32,16 @@ moves it as we learn.
   precisely so each piece stays focused on one
   responsibility. They land when their shape is clear,
   not strictly when an external consumer asks.
+- **Static parsing is not the whole toolbox.** Static parsers
+  read what BEAM tools wrote; live-node adapters trigger
+  BEAM functionality and surface the result. Both are
+  toolbox primitives. The live family (phase 9.5) wraps
+  RPC calls with typed shapes, safety guardrails, and
+  BEAM-aware semantics so tool builders writing redbug-style
+  ad-hoc tracers, automated profiling harnesses, observability
+  dashboards, and cluster control planes have the building
+  blocks they need. Live crates compose `rizer-rpc` and
+  `rizer-erldist-blocking` for the wire layer.
 - **Follow the OTP reference, not memory.** Format and protocol
   crates cite the OTP docs (`erts/doc/guides/erl_ext_dist.md`,
   `erl_dist_protocol.md`) and `erts/preloaded/src/` /
@@ -770,6 +780,87 @@ sans-subprocess.
 **Consumer profile:** dependency analysis tools, security
 auditors, build-reproducibility checkers.
 
+### `rizer-cover` (candidate)
+
+Reader for `.coverdata` files written by OTP's `cover` tool.
+`cover` instruments BEAM modules with line-coverage counters
+and dumps state to `.coverdata` via `cover:export/1`. Same
+disk_log halt-log framing as `.ets` snapshots, with
+cover-specific item shapes layered on top. CI tools and
+coverage dashboards aggregate coverage data across builds
+without re-running `cover`. Sibling of `rizer-ets-snapshot`.
+Reference: `lib/tools/src/cover.erl`.
+
+**Depends on:** `rizer-disk-log`, `rizer-etf`, `rizer-symbols`.
+
+**Consumer profile:** CI integrations, coverage dashboards,
+regression-detection harnesses, coverage-trend analysers.
+
+### `rizer-app-src` (candidate)
+
+Reader for `.app.src` source-form application resource files.
+The source counterpart to `rizer-app-resource` (which reads
+the compiled `.app` form). `.app.src` carries unevaluated
+references the build tool resolves at compile time
+(`{vsn, "git"}`, `{modules, []}` filled in by rebar3 / mix
+during compilation). Reading the unresolved form is a
+build-tool concern.
+
+**Depends on:** `rizer-erl-term`, shared types with
+`rizer-app-resource`.
+
+**Consumer profile:** rebar3-ecosystem audit tools, release
+construction utilities, build-reproducibility checkers that
+compare source form to compiled form.
+
+### `rizer-beam-disasm` (candidate)
+
+BEAM bytecode disassembler over the `Code` chunk that
+`rizer-beam-format` exposes as raw bytes. Decodes opcodes and
+their argument-encoding rules into typed instruction values.
+OTP's `beam_disasm` is the canonical reference. The single
+biggest gap in the workspace's BEAM-format coverage today.
+
+Sized as a multi-week chunk: hundreds of opcodes, non-trivial
+argument encoding (compact terms with tag bits + variable-
+length integers), and OTP version drift is real (instructions
+change between major OTP versions). Differential oracle
+against `beam_disasm:file/1`. Layer-2 sibling of
+`rizer-beam-format`.
+
+**Depends on:** `rizer-beam-format`, `rizer-symbols`,
+`rizer-etf` (literals).
+
+**Consumer profile:** forensic / security audit tools,
+dead-code analyzers operating below the AST level,
+hot-path inspection tools, anyone reverse-engineering a
+.beam without source.
+
+### `rizer-msacc` (candidate)
+
+Reader for `erlang:statistics(microstate_accounting)` output.
+Returns a structured proplist of per-thread / per-state
+counters; this crate decodes that into typed values. Static
+parser; pairs with `rizer-msacc-live` (phase 9.5) which
+triggers and collects.
+
+**Depends on:** `rizer-etf`, `rizer-symbols`.
+
+**Consumer profile:** VM-internals observability tools,
+scheduler-analysis dashboards.
+
+### `rizer-instrument` (candidate)
+
+Reader for `instrument:allocations/0` and
+`instrument:carriers/0` outputs. Allocator profiling data;
+forensic-tool relevant for memory-pressure investigations.
+Static parser; pairs with `rizer-instrument-live` (phase 9.5).
+
+**Depends on:** `rizer-etf`, `rizer-symbols`.
+
+**Consumer profile:** memory profilers, allocator-tuning
+tools, forensic memory-leak investigators.
+
 ## Phase 10 -- static analysis pipeline
 
 Foundational primitives for static program analysis on BEAM
@@ -867,6 +958,63 @@ Further pipeline stages. Not yet scoped individually; they earn
 scope docs when rizer-callgraph and rizer-types are in place and
 their consumer profiles sharpen. `rizer-checker` is the
 application that pulls the pipeline together.
+
+## Phase 9.5 -- live runtime adapters
+
+The static parsers in phase 9 read what BEAM tools wrote.
+Phase 9.5 covers the dual: typed wrappers around live-node
+queries and triggers. Each crate composes `rizer-rpc` and
+`rizer-erldist-blocking` for the wire layer and surfaces
+BEAM-aware semantics on top: typed argument shapes, typed
+result values, safety guardrails (match limits, time bounds,
+automatic cleanup on consumer disconnect), and recipe-style
+APIs where the underlying BIFs are easy to misuse.
+
+The live family pairs naturally with the static parsers from
+phase 9: each profiler-output reader gets a live counterpart
+that triggers profiling on a remote node, collects the result,
+and feeds it through the static parser. Plus the runtime-only
+crates whose state has no on-disk shape -- process info,
+system info, process groups, supervisor trees.
+
+These earn their place under the toolbox philosophy: tool
+builders writing live diagnostics, observability dashboards,
+redbug-style ad-hoc tracers, automated profiling harnesses,
+and cluster control planes need these primitives. Waiting for
+a named consumer is the wrong gate; the toolbox grows by
+shipping focused primitives with clear shape and purpose.
+
+### Live profiler adapters
+
+- **`rizer-cprof-live`**, **`rizer-eprof-live`**, **`rizer-fprof-live`**:
+  start / stop / collect via RPC; result feeds through the
+  matching static parser.
+- **`rizer-msacc-live`**: `erlang:statistics(microstate_accounting)`
+  trigger + collect; static parser is `rizer-msacc`.
+- **`rizer-instrument-live`**: allocator profiling
+  (`instrument:allocations/0`, `instrument:carriers/0`); static
+  parser is `rizer-instrument`.
+- **`rizer-trace-live`**: safe live tracing API. Wraps
+  `dbg`/`erlang:trace/3` with automatic match-limit setting,
+  tracer-process supervision, automatic disable on consumer
+  disconnect, redbug-style recipe interface. Pairs with
+  `rizer-tracer-client` for the wire layer.
+
+### Runtime-only queries (no static counterpart)
+
+- **`rizer-process-info`** -- typed wrapper over `process_info/2`
+  with batched and streaming variants ("info on every process
+  matching X").
+- **`rizer-system-info`** -- typed wrapper over
+  `erlang:system_info/1` and `system_flag/2`.
+- **`rizer-pg`** -- process-groups query.
+- **`rizer-global`** -- global name registration table.
+- **`rizer-net-kernel`** -- distribution kernel state.
+- **`rizer-supervisor`** -- supervisor tree walk
+  (`supervisor:which_children/1` recursive).
+- **`rizer-app-runtime`** -- `application:which_applications/0`,
+  env, ancestry.
+- **`rizer-persistent-term`** -- read-only persistent_term query.
 
 ## Phase 11 -- rollout orchestration
 
@@ -981,6 +1129,25 @@ crates. See that section for scope and consumer profiles.
 | `rizer-eprof`                  | 3    | 9     | v0.1 ready  |
 | `rizer-cprof`                  | 3    | 9     | v0.1 ready  |
 | `rizer-project-probe`          | 4    | 9     | v0.1 ready  |
+| `rizer-cover`                  | 3    | 9     | candidate   |
+| `rizer-app-src`                | 3    | 9     | candidate   |
+| `rizer-beam-disasm`            | 2    | 9     | candidate   |
+| `rizer-msacc`                  | 3    | 9     | candidate   |
+| `rizer-instrument`             | 3    | 9     | candidate   |
+| `rizer-cprof-live`             | 5    | 9.5   | candidate   |
+| `rizer-eprof-live`             | 5    | 9.5   | candidate   |
+| `rizer-fprof-live`             | 5    | 9.5   | candidate   |
+| `rizer-msacc-live`             | 5    | 9.5   | candidate   |
+| `rizer-instrument-live`        | 5    | 9.5   | candidate   |
+| `rizer-trace-live`             | 5    | 9.5   | candidate   |
+| `rizer-process-info`           | 5    | 9.5   | candidate   |
+| `rizer-system-info`            | 5    | 9.5   | candidate   |
+| `rizer-pg`                     | 5    | 9.5   | candidate   |
+| `rizer-global`                 | 5    | 9.5   | candidate   |
+| `rizer-net-kernel`             | 5    | 9.5   | candidate   |
+| `rizer-supervisor`             | 5    | 9.5   | candidate   |
+| `rizer-app-runtime`            | 5    | 9.5   | candidate   |
+| `rizer-persistent-term`        | 5    | 9.5   | candidate   |
 | `rizer-diagnostics`            | 2    | 10    | v0.1 ready  |
 | `rizer-callgraph`              | 5    | 10    | v0.1 ready  |
 | `rizer-xref`                   | 5    | 10    | v0.1 ready  |
@@ -991,6 +1158,18 @@ crates. See that section for scope and consumer profiles.
 Tier numbers above are planning estimates. The authoritative
 layer map lives in `crates/xtask/src/main.rs` and is updated when the
 crate actually lands.
+
+**Status values.** `ready` / `v0.1 ready` -- shipped per
+ADR 0005's release-readiness checklist. `anticipated` --
+named on the roadmap with a clear consumer profile, deps
+known, sequencing in mind; will land when its turn comes.
+`candidate` -- well-shaped enough to know it earns its place
+under the toolbox philosophy, deps shipped or near-shipped,
+but no specific commitment to sequencing yet. Candidates can
+move to anticipated when a sequencing decision is made, and
+to ready when the work lands. The three values are meant to
+make it visible what is on the table without forcing premature
+sequencing.
 
 ## Open questions
 

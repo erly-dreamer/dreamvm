@@ -45,33 +45,36 @@ response, so the workspace precedent is set. The chunk:
 
 ## Up next
 
-Pick the next item to promote based on consumer pull. The
-roadmap at-a-glance table at the bottom of `02-roadmap.md`
-is the source of truth for "is X shipped?" -- grep it before
-adding tasks.
+The roadmap at-a-glance table at the bottom of `02-roadmap.md`
+is the source of truth for shipped / anticipated / candidate.
 
-In-crate v0.2 follow-ons (deferred at v0.1 with named
-engineering reasons):
+**v0.2 follow-ons:** rizer-core-erlang (text parser),
+rizer-fprof (aggregator), rizer-xref (functions-mode).
 
-- **rizer-core-erlang v0.2** -- Core Erlang text parser
-  (port of `core_parse.yrl`/`core_scan.erl`).
-- **rizer-fprof v0.2** -- the `(cnt, acc, own)` aggregator
-  replicating `fprof:analyse/1`.
-- **rizer-xref v0.2** -- functions-mode (depends on
-  `rizer-erl-ast` walking).
+**Anticipated:** rizer-types (the BDD lattice), plus the
+phase 8 batch -- rizer-behaviours, rizer-edoc, rizer-exdoc,
+rizer-elixir-ast, rizer-project-lock.
 
-Anticipated crates with deps already shipped:
+**Candidates** (well-shaped, deps ready, sequencing open):
 
-- **rizer-types** -- BDD-based set-theoretic lattice
-  (the most complex foundation crate; unblocks
-  `rizer-spec-diff` per-position and `rizer-hcr-safety`
-  rigorous spec-narrowing).
-- **rizer-behaviours**, **rizer-edoc**, **rizer-exdoc**,
-  **rizer-elixir-ast**, **rizer-project-lock** -- phase 8
-  format-coverage; clean v0.1 chunks.
+- Static format coverage: rizer-cover (.coverdata),
+  rizer-app-src (.app.src), rizer-beam-disasm (BEAM Code
+  chunk -- the largest single gap, multi-week chunk),
+  rizer-msacc, rizer-instrument.
+- Phase 9.5 live family: redbug-style live tracing
+  (rizer-trace-live), live profiler triggers
+  (rizer-{c,e,f}prof-live, rizer-msacc-live,
+  rizer-instrument-live), runtime-only queries
+  (rizer-process-info, rizer-system-info, rizer-pg,
+  rizer-global, rizer-net-kernel, rizer-supervisor,
+  rizer-app-runtime, rizer-persistent-term).
 
-See `docs/design/02-roadmap.md` phases 8-11 for the longer
-horizon.
+**Cleanup sweep:** existing scope docs use "deferred until
+a consumer surfaces" language for live / control adapters
+that are now `candidate` under the toolbox philosophy
+(rizer-cprof-control, rizer-eprof-control,
+rizer-fprof-trace, etc). Reclassify and cross-reference
+phase 9.5 entries.
 
 ## Eventually
 

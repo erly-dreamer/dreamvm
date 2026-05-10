@@ -233,6 +233,48 @@ without a notional consumer profile. Those are the
 shapeless-crate failure mode, distinct from the
 focused-but-not-yet-consumed shape we welcome.
 
+## Live-node adapters are toolbox primitives
+
+Static parsers read what BEAM tools wrote; live-node adapters
+trigger BEAM functionality and surface the result. Both are
+toolbox primitives. The live family of crates wraps RPC calls
+with typed argument shapes, typed result values, safety
+guardrails (match limits, time bounds, automatic cleanup on
+consumer disconnect), and BEAM-aware semantics so tool
+builders writing redbug-style ad-hoc tracers, automated
+profiling harnesses, observability dashboards, and cluster
+control planes have building blocks rather than hand-rolled
+RPC plumbing.
+
+The shape applies at two levels:
+
+1. **Live counterparts to static parsers.** `rizer-cprof-live`
+   triggers + collects what `rizer-cprof` parses;
+   `rizer-trace-live` triggers what `rizer-tracer-client` /
+   `rizer-trace-events` consume. The static and live crates
+   share the typed result shapes; the static crate is the
+   parser, the live crate is the trigger + collect harness.
+
+2. **Runtime-only queries.** State that has no on-disk shape:
+   `process_info/2`, `erlang:system_info/1`, `pg`, `global`,
+   `net_kernel`, supervisor trees, `application` runtime
+   state, `persistent_term`. The live crate is the only home
+   for these.
+
+Phase 9.5 of the roadmap names the current candidate set.
+
+### Drift: "deferred until a consumer surfaces" language
+
+Some pre-existing scope docs say "this control / runner
+adapter is deferred until a consumer surfaces" (e.g.
+`rizer-cprof::rizer-cprof-control`,
+`rizer-eprof::rizer-eprof-control`). Under the toolbox
+philosophy this is too conservative for clean live-adapter
+shapes; they are candidates, not "waiting on a consumer."
+A future cleanup sweep should walk the existing scope docs
+and reclassify the runner / control / live entries as
+`candidate` per the roadmap status tier.
+
 ## When the bar gets contested
 
 The tool-builder test is judgement, and judgement is litigable.
