@@ -21,31 +21,49 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**MD5 retrofit per ADR 0013.** ADR 0013 lands the workspace
-hash policy (`md-5 = "0.10"`, the `RustCrypto/hashes`
-precedent already in use by `rizer-erldist`). The remaining
-chunk is the retrofit:
+**MD5 retrofit per ADR 0013, remaining crates.** ADR 0013
+landed the workspace hash policy (`md-5 = "0.10"` from
+RustCrypto). The retrofit shipped for two of the three
+deferring crates in commit `14724d7`:
 
-1. Promote `md-5` to the workspace `Cargo.toml` so consumers
-   share a version. Update `rizer-erldist`'s declaration to
-   `{ workspace = true }`.
-2. **`rizer-disk-log`** -- per-large-entry MD5 verification
-   (entries `>= 65528` bytes carry a 16-byte MD5 in the item
-   header; v0.1 extracts but does not verify). Add a
-   `verify_entry_md5` shape; update the scope-doc Deferred
-   entry.
-3. **`rizer-dets`** -- v9(c) header MD5 verification over
-   the documented header span. Update the scope-doc Deferred
-   entry.
-4. **`rizer-ets-snapshot`** -- trailer MD5 verification.
-   `EtsSnapshot::verify_md5(&self) -> Result<bool, _>`
-   re-feeds the raw header + objects ETF bytes through
-   `md-5` and compares to the trailer digest. Update scope
-   doc to remove the deferred entry.
-5. **`rizer-beam-format`** (candidate) -- the `Attr` chunk's
-   module-checksum attribute can be verified against
-   `md5(forms_list_etf_bytes)`. Whether this lands in the
-   same chunk is the scope-doc author's judgement.
+- ~~`rizer-disk-log`~~ -- shipped: `DiskLogEntry` exposes
+  `payload_offset` / `payload_size` / `stored_md5`,
+  `DiskLogSegment::verify_entry_md5` verifies against
+  recomputed digest. Note: per OTP's `disk_log_1.erl:96-104`
+  the per-large-item MD5 covers the 4-byte size word only,
+  not the payload -- documented as a load-bearing surprise
+  in the scope doc.
+- ~~`rizer-ets-snapshot`~~ -- shipped: `EtsSnapshot::verify_md5`
+  returns `Option<bool>`; real-fixture differential proof
+  against `ordered-set-typical` (OTP-generated digest)
+  returns `Some(true)`.
+
+Remaining work:
+
+1. **`rizer-dets`** -- v9(c) header MD5 verification over
+   the documented header span. Different format from
+   disk_log / ets-snapshot; held back from the previous
+   chunk for due care. Reference:
+   `~/github/erlang/otp/lib/stdlib/src/dets_v9.erl` -- find
+   the `header_md5` / `md5_check` paths and the byte span
+   the digest covers. Add `md-5 = { workspace = true }` to
+   the dets crate, surface `verify_header_md5` (or similar
+   shape per the format), update scope-doc Deferred entry
+   to remove the v9(c) MD5 deferral, add unit tests.
+
+2. **`rizer-beam-format`** (candidate, separate from the
+   above) -- the BEAM module's `Attr` chunk records an MD5
+   attribute (`vsn`) that OTP uses for module-version
+   identity. Whether to verify it requires understanding
+   what bytes OTP hashes (`compile.erl` -- the digest is
+   computed over the forms list, not arbitrary; spec at
+   `lib/compiler/src/compile.erl` `module_md5/1` or
+   similar). Currently exposed as raw bytes by
+   rizer-beam-format. Verification lands as a sibling
+   `verify_module_md5` method or a free function. Lower
+   priority than rizer-dets because no deferring open
+   question; this is a "make-the-toolbox-richer" follow-on
+   rather than a deferred-work-completion follow-on.
 
 ## Up next
 
