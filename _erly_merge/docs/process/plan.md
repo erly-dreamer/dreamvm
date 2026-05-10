@@ -23,104 +23,94 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**rizer-system-info v0.1 (next phase-9.5 runtime-only-query
-crate).** Typed live wrapper over `erlang:system_info/1`,
-`erlang:system_flag/2`, `erlang:statistics/1`, and the
-adjacent VM-wide BIFs (`erlang:memory/0,1`, `erlang:nodes/0,1`,
-`erlang:schedulers_online/0`). Two consumer profiles pull
-hardest:
+**rizer-app-runtime v0.1 (third phase-9.5 runtime-only-query
+crate).** Typed live wrapper over `application:which_applications/0`,
+`application:get_all_env/1`, `application:get_all_key/1`,
+`application:get_application/1`, and `application:get_key/2`.
+Two consumer profiles pull hardest:
 
-- The cluster explorer wants a one-stop typed snapshot of
-  scheduler-online count, memory breakdown, and
-  run-queue / context-switch counters so the dashboard
-  does not assemble these by hand.
-- `rizer-process-info`'s *Open question 2* names this crate
-  as the prerequisite for per-item peer-OTP gating
-  (querying `otp_release` on connect cheaply tells the
-  caller which `process_info` items will surface `badarg`).
+- The cluster explorer wants a one-stop typed view of which
+  applications are running on a peer node and at what
+  versions, plus per-app environment so deploy diffs can
+  highlight config drift.
+- A pre-deploy probe that wants to confirm an application
+  named in a release is loaded on a target before triggering
+  HCR: `application:get_key(App, vsn)` on the live node
+  paired with the release's expected `vsn` from
+  `rizer-release`.
 
-Borrow the typed shape from `rizer-cluster::system` (eight
-verbs already in production: `system_info_one`, `memory`,
-`statistics`, `schedulers_online`, `nodes`, plus the
-`SystemInfoKey` / `SystemInfoValue` / `StatisticsKey` /
-`StatisticsValue` enums). Composes rizer-rpc plus
-rizer-erldist-blocking exactly like rizer-process-info;
-follow that crate's template (Adapter trait, `connect` /
-`peer` / `close` lifecycle, per-error-variant unit tests,
-real-OTP integration test using the fresh
-`rizer-otp-harness`).
+Borrow the typed shape from `rizer-cluster::app` (existing
+prior art covers `which_applications`, `get_all_env`,
+`get_all_key`). Composes rizer-rpc plus rizer-erldist-blocking;
+follow the rizer-system-info / rizer-process-info template
+(Adapter trait, `connect` / `peer` / `close` lifecycle,
+closed key / value enums where applicable, per-error-variant
+unit tests, real-OTP integration test via `rizer-otp-harness`).
 
 Recently shipped:
+
+- rizer-system-info v0.1 (Layer 5 typed wrapper over
+  `erlang:system_info/1`, `erlang:system_flag/2`,
+  `erlang:statistics/1`, `erlang:memory/0,1`, and
+  `erlang:nodes/0,1,2`; second runtime-only-query phase-9.5
+  crate). Composes rizer-rpc + rizer-erldist-blocking.
+  `SystemInfoLive` connection type with `system_info` /
+  `system_info_many` / `statistics` / `memory` / `memory_one`
+  / `nodes` / `nodes_filtered` / `nodes_with_info` /
+  `system_flag` / `schedulers_online`. Closed key enums
+  (~38 SystemInfoKey variants, ~18 StatisticsKey, 9
+  MemoryType, 5 NodeFilter, 8 SystemFlag) per the
+  scope doc; `Custom(Atom)` escape hatch deferred. Typed
+  value enums (`SystemInfoValue`, `StatisticsValue`,
+  `SystemFlagPrevious`) and result structs (`SystemInfo`,
+  `MemorySnapshot`, `NodeInfo`, `SchedulerWallTime`).
+  Per-error-variant unit tests; mock-adapter lifecycle
+  test; 91 decoder tests; real-OTP integration test
+  exercises every public method against mise-pinned OTP 28.
+  Chunk-boundary review caught two BLOCKERs (nodes/2
+  InfoOpts encoded as proplist instead of map per spec
+  line 11630; connection_id BigInt arm missing for
+  values > i32::MAX since ERTS uses Uint32) and several
+  MAJORs/MINORs (missing nodes_with_info decoder tests,
+  realotp not exercising nodes_with_info, ErrorKey::Nodes
+  copy-paste in memory parser, duplicate decode-recovery
+  test). All fixed; flag `scheduler_wall_time` reply-shape
+  divergence (gen_server trap returns 2-tuple instead of
+  documented `boolean()`) recorded as Open question 3 with
+  realotp swapped to `BacktraceDepth` (a direct flag).
+  No separate oracle file per ADR 0016. Borrowed type
+  shapes from `rizer-cluster::system` (8 verbs prior art);
+  cluster's module stays as-is for now -- consolidation
+  tracked as Open question 1.
 
 - rizer-otp-harness v0.1 (test-only crate; not in the
   layer map). Consolidates EpmdGuard / OtpNodeGuard /
   free_port / epmd_available / erl_available / OtpFixture +
-  OtpNodeSpec helpers across the five phase-9.5 realotp
-  suites (rizer-cluster, rizer-trace-live,
-  rizer-instrument-live, rizer-msacc-live,
-  rizer-process-info). Fixed `thread::sleep(800ms)`
-  replaced by `rizer_epmd_blocking::port_please` polled
-  every 50ms with a 5s default budget; the obsolete 200ms
-  post-spawn epmd sleep was caught and dropped during
-  fresh-eyes review. Drop order is load-bearing
-  (`_node` before `_epmd`). Net diff: +87 lines / -821
-  lines across the five consumers; realotp wallclock
-  shaved by ~500-700ms per suite on the fast path. xtask
-  exclusion set used to keep the crate out of the layer
-  map (open question records the cleaner dev-dep-kind
-  filter as deferred until a second test-only crate
-  surfaces).
+  OtpNodeSpec helpers across the phase-9.5 realotp
+  suites. Drop order is load-bearing (`_node` before
+  `_epmd`). xtask exclusion set used to keep the crate
+  out of the layer map.
 
 - rizer-process-info v0.1 (Layer 5 typed wrapper over
   `erlang:process_info/1,2` and `erlang:processes/0`; first
-  runtime-only-query phase-9.5 crate). Composes rizer-rpc +
-  rizer-erldist-blocking. `ProcessInfoLive` connection type
-  with `info` / `info_items` / `list_processes`; closed `Item`
-  enum covering all 41 entries from `pi_args[]`
-  (`erl_bif_info.c:813-855`) including the `{dictionary, Key}`
-  tuple-form. Typed `ProcessInfo` struct of `Option<TypedShape>`
-  fields with typed sub-shapes for ProcessStatus,
-  ProcessPriority, MessageQueueData, Mfa / MfaLocation,
-  StackFrame (distinct from MfaLocation -- per
-  `erlang.erl::stack_item/0` lines 8440-8445 the third element
-  may be arity OR captured arglist), LinkTarget, MonitorTarget
-  (with PortName variant per `erlang.erl:8420-8422` shared inner
-  union), GarbageCollection, MaxHeapSize, BinaryRef, LastCalls,
-  Suspending. Per-item decoder dispatch by atom name (unknown
-  atoms ignored for forward-compat). 12 + 105 + 47 + 3 + 15 + 1
-  unit / decoding / encoding / lifecycle / reply-unwrapping /
-  doctest tests; 1 real-OTP integration test against mise-pinned
-  OTP 28 (51 pids enumerated, status / priority /
-  message_queue_len / memory / reductions / label decoded;
-  dead-pid -> `Ok(None)`). No separate oracle file per ADR 0016.
-  Chunk-boundary review caught one BLOCKER (stack_item arglist
-  form silently failed to decode) and one MAJOR (port-by-name
-  monitors silently dropped). Both fixed; M2/M3/NIT folded in.
-  Borrowed type shapes and per-item parsers from
-  `rizer-cluster::process` (existing 23-item prior art);
-  cluster's module stays as-is for now -- consolidation tracked
-  as an open question in the scope doc.
+  runtime-only-query phase-9.5 crate). Closed `Item` enum
+  covering all 41 entries from `pi_args[]`
+  (`erl_bif_info.c:813-855`) including `{dictionary, Key}`.
+  Typed `ProcessInfo` struct of `Option<TypedShape>` fields;
+  StackFrame distinct from MfaLocation per
+  `erlang.erl::stack_item/0` lines 8440-8445 (third element
+  may be arity OR captured arglist); MonitorTarget PortName
+  variant per `erlang.erl:8420-8422` shared inner union.
+  Real-OTP integration against mise-pinned OTP 28. Review
+  caught one BLOCKER (stack_item arglist silent-fail) and
+  one MAJOR (port-by-name monitor drop); both fixed.
 
-- rizer-msacc-live v0.1 (Layer 5 windowed-sample analogue over
-  msacc BIFs; `sample(duration)` delegates to OTP's self-cleaning
-  `msacc:start(Tmo)`. Window-timeout arithmetic baked into the
-  per-call deadline so long windows do not trip the default
-  envelope. Standalone `start`/`stop`/`reset` deferred -- they
-  flip a global system flag without per-instance ownership.
-  Review caught a sub-ms truncation BLOCKER in `duration_to_ms`).
-
-- rizer-instrument-live v0.1 (Layer 5 trigger-and-collect
-  template wrapping `instrument:allocations/0,1` and
-  `:carriers/0,1`; sets the pre-check + pass-through-to-static-
-  parser pattern subsequent live crates follow).
-- rizer-trace-live v0.1 (Layer 5 live tracer wrapping `dbg` with
-  redbug-style guardrails; review caught the dbg shorthand-atom
-  expansion trap per `dbg.erl:2790-2811`).
-
-Older entries pruned (rizer-app-resource Vsn widening,
-rizer-instrument / rizer-msacc / rizer-cover Layer 3 readers,
-rizer-crashdump-resolver / -diff Layer 4 view-crates,
-ADR 0013 MD5 retrofits) -- see `git log` for detail.
+Older entries pruned (rizer-msacc-live / rizer-instrument-live
+/ rizer-trace-live phase-9.5 trigger crates;
+rizer-app-resource Vsn widening; rizer-instrument / rizer-msacc
+/ rizer-cover Layer 3 readers; rizer-crashdump-resolver /
+-diff Layer 4 view-crates; ADR 0013 MD5 retrofits) -- see
+`git log` for detail.
 
 ## Up next
 
@@ -139,19 +129,15 @@ rizer-elixir-ast, rizer-project-lock.
 - Static format coverage: rizer-beam-disasm (BEAM Code chunk
   -- the largest single gap, multi-week chunk). rizer-cover,
   rizer-msacc, and rizer-instrument shipped at v0.1.
-- Phase 9.5 live family: rizer-trace-live v0.1 (bedrock
-  primitive), rizer-instrument-live v0.1 (trigger-and-
-  collect template), rizer-msacc-live v0.1 (windowed
-  sample analogue), and rizer-process-info v0.1 (first
-  runtime-only-query crate, sets the template for the
-  remaining queries) shipped. Remaining:
-  rizer-{c,e,f}prof-live (start / stop / collect lifecycle
-  over the static parser, requires Rust-side Drop cleanup),
-  runtime-only queries (rizer-system-info, rizer-pg,
+- Phase 9.5 live family: rizer-trace-live, rizer-instrument-live,
+  rizer-msacc-live, rizer-process-info, and rizer-system-info
+  v0.1 shipped. Remaining: rizer-{c,e,f}prof-live (start / stop
+  / collect lifecycle over the static parser, requires
+  Rust-side Drop cleanup), runtime-only queries (rizer-pg,
   rizer-global, rizer-net-kernel, rizer-supervisor,
-  rizer-app-runtime, rizer-persistent-term),
-  rizer-crashdump-trigger (live trigger + capture, pairs
-  with the resolver).
+  rizer-persistent-term -- rizer-app-runtime is the *Now*
+  pick), rizer-crashdump-trigger (live trigger + capture,
+  pairs with the resolver).
 
 **Multi-OTP fixture infrastructure** -- design and plumbing
 landed in `docs/stewardship/multi-otp-fixtures.md` plus the

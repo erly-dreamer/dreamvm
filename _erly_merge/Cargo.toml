@@ -56,6 +56,7 @@ members = [
     "crates/rizer-instrument-live",
     "crates/rizer-msacc-live",
     "crates/rizer-process-info",
+    "crates/rizer-system-info",
     "crates/rizer-otp-harness",
     # All crates -- foundation, application, and build-time tooling --
     # live in `crates/` and are added here as they come online. Each

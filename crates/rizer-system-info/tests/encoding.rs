@@ -1,0 +1,855 @@
+//! Golden-ETF encoding tests for all system-info BIF encoders.
+//!
+//! Per the scope doc DoD: every key enum variant has its wire-atom
+//! mapping verified, and every public method's encoder produces the
+//! right `(module, function, args)` tuple.
+
+use rizer_etf::Term;
+use rizer_symbols::Atom;
+use rizer_system_info::{
+    _internals::{
+        RpcEnvelope, encode_memory_call, encode_memory_one_call, encode_nodes_call,
+        encode_nodes_filtered_call, encode_nodes_with_info_call, encode_statistics_call,
+        encode_system_flag_call, encode_system_info_call,
+    },
+    MemoryType, MicrostateAccountingAction, MultiSchedulingBlockState, NodeFilter,
+    NodesInfoOptions, StatisticsKey, SystemFlag, SystemInfoKey,
+};
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn atom(s: &str) -> Atom {
+    Atom::from_utf8(s.as_bytes()).unwrap()
+}
+
+fn atom_term(s: &str) -> Term {
+    Term::Atom(atom(s))
+}
+
+/// Extract the single argument from a one-arg call list.
+fn single_arg(env: &RpcEnvelope) -> &Term {
+    match &env.args {
+        Term::List { elements, .. } => {
+            assert_eq!(
+                elements.len(),
+                1,
+                "expected one arg, got {}",
+                elements.len()
+            );
+            &elements[0]
+        }
+        other => panic!("expected list args, got {other:?}"),
+    }
+}
+
+/// Extract two args from a two-arg call list.
+fn two_args(env: &RpcEnvelope) -> (&Term, &Term) {
+    match &env.args {
+        Term::List { elements, .. } => {
+            assert_eq!(elements.len(), 2, "expected two args");
+            (&elements[0], &elements[1])
+        }
+        other => panic!("expected list args, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// system_info encoder
+// ---------------------------------------------------------------------------
+
+fn system_info_wire(key: SystemInfoKey) -> Term {
+    let env = encode_system_info_call(key);
+    assert_eq!(env.module.as_str(), "erlang");
+    assert_eq!(env.function.as_str(), "system_info");
+    assert_eq!(env.label, "erlang:system_info");
+    single_arg(&env).clone()
+}
+
+#[test]
+fn system_info_key_system_version() {
+    assert_eq!(
+        system_info_wire(SystemInfoKey::SystemVersion),
+        atom_term("system_version")
+    );
+}
+
+#[test]
+fn system_info_key_otp_release() {
+    assert_eq!(
+        system_info_wire(SystemInfoKey::OtpRelease),
+        atom_term("otp_release")
+    );
+}
+
+#[test]
+fn system_info_key_version() {
+    assert_eq!(
+        system_info_wire(SystemInfoKey::Version),
+        atom_term("version")
+    );
+}
+
+#[test]
+fn system_info_key_system_architecture() {
+    assert_eq!(
+        system_info_wire(SystemInfoKey::SystemArchitecture),
+        atom_term("system_architecture")
+    );
+}
+
+#[test]
+fn system_info_key_machine() {
+    assert_eq!(
+        system_info_wire(SystemInfoKey::Machine),
+        atom_term("machine")
+    );
+}
+
+#[test]
+fn system_info_key_driver_version() {
+    assert_eq!(
+        system_info_wire(SystemInfoKey::DriverVersion),
+        atom_term("driver_version")
+    );
+}
+
+#[test]
+fn system_info_key_nif_version() {
+    assert_eq!(
+        system_info_wire(SystemInfoKey::NifVersion),
+        atom_term("nif_version")
+    );
+}
+
+#[test]
+fn system_info_key_emu_flavor() {
+    assert_eq!(
+        system_info_wire(SystemInfoKey::EmuFlavor),
+        atom_term("emu_flavor")
+    );
+}
+
+#[test]
+fn system_info_key_emu_type() {
+    assert_eq!(
+        system_info_wire(SystemInfoKey::EmuType),
+        atom_term("emu_type")
+    );
+}
+
+#[test]
+fn system_info_key_build_type() {
+    assert_eq!(
+        system_info_wire(SystemInfoKey::BuildType),
+        atom_term("build_type")
+    );
+}
+
+#[test]
+fn system_info_key_process_count() {
+    assert_eq!(
+        system_info_wire(SystemInfoKey::ProcessCount),
+        atom_term("process_count")
+    );
+}
+
+#[test]
+fn system_info_key_process_limit() {
+    assert_eq!(
+        system_info_wire(SystemInfoKey::ProcessLimit),
+        atom_term("process_limit")
+    );
+}
+
+#[test]
+fn system_info_key_port_count() {
+    assert_eq!(
+        system_info_wire(SystemInfoKey::PortCount),
+        atom_term("port_count")
+    );
+}
+
+#[test]
+fn system_info_key_port_limit() {
+    assert_eq!(
+        system_info_wire(SystemInfoKey::PortLimit),
+        atom_term("port_limit")
+    );
+}
+
+#[test]
+fn system_info_key_atom_count() {
+    assert_eq!(
+        system_info_wire(SystemInfoKey::AtomCount),
+        atom_term("atom_count")
+    );
+}
+
+#[test]
+fn system_info_key_atom_limit() {
+    assert_eq!(
+        system_info_wire(SystemInfoKey::AtomLimit),
+        atom_term("atom_limit")
+    );
+}
+
+#[test]
+fn system_info_key_ets_count() {
+    assert_eq!(
+        system_info_wire(SystemInfoKey::EtsCount),
+        atom_term("ets_count")
+    );
+}
+
+#[test]
+fn system_info_key_ets_limit() {
+    assert_eq!(
+        system_info_wire(SystemInfoKey::EtsLimit),
+        atom_term("ets_limit")
+    );
+}
+
+#[test]
+fn system_info_key_schedulers() {
+    assert_eq!(
+        system_info_wire(SystemInfoKey::Schedulers),
+        atom_term("schedulers")
+    );
+}
+
+#[test]
+fn system_info_key_schedulers_online() {
+    assert_eq!(
+        system_info_wire(SystemInfoKey::SchedulersOnline),
+        atom_term("schedulers_online")
+    );
+}
+
+#[test]
+fn system_info_key_logical_processors() {
+    assert_eq!(
+        system_info_wire(SystemInfoKey::LogicalProcessors),
+        atom_term("logical_processors")
+    );
+}
+
+#[test]
+fn system_info_key_logical_processors_online() {
+    assert_eq!(
+        system_info_wire(SystemInfoKey::LogicalProcessorsOnline),
+        atom_term("logical_processors_online")
+    );
+}
+
+#[test]
+fn system_info_key_logical_processors_available() {
+    assert_eq!(
+        system_info_wire(SystemInfoKey::LogicalProcessorsAvailable),
+        atom_term("logical_processors_available")
+    );
+}
+
+#[test]
+fn system_info_key_dirty_cpu_schedulers() {
+    assert_eq!(
+        system_info_wire(SystemInfoKey::DirtyCpuSchedulers),
+        atom_term("dirty_cpu_schedulers")
+    );
+}
+
+#[test]
+fn system_info_key_dirty_cpu_schedulers_online() {
+    assert_eq!(
+        system_info_wire(SystemInfoKey::DirtyCpuSchedulersOnline),
+        atom_term("dirty_cpu_schedulers_online")
+    );
+}
+
+#[test]
+fn system_info_key_dirty_io_schedulers() {
+    assert_eq!(
+        system_info_wire(SystemInfoKey::DirtyIoSchedulers),
+        atom_term("dirty_io_schedulers")
+    );
+}
+
+#[test]
+fn system_info_key_smp_support() {
+    assert_eq!(
+        system_info_wire(SystemInfoKey::SmpSupport),
+        atom_term("smp_support")
+    );
+}
+
+#[test]
+fn system_info_key_wordsize() {
+    assert_eq!(
+        system_info_wire(SystemInfoKey::Wordsize),
+        atom_term("wordsize")
+    );
+}
+
+#[test]
+fn system_info_key_heap_sizes() {
+    assert_eq!(
+        system_info_wire(SystemInfoKey::HeapSizes),
+        atom_term("heap_sizes")
+    );
+}
+
+#[test]
+fn system_info_key_creation() {
+    assert_eq!(
+        system_info_wire(SystemInfoKey::Creation),
+        atom_term("creation")
+    );
+}
+
+#[test]
+fn system_info_key_start_time() {
+    assert_eq!(
+        system_info_wire(SystemInfoKey::StartTime),
+        atom_term("start_time")
+    );
+}
+
+#[test]
+fn system_info_key_end_time() {
+    assert_eq!(
+        system_info_wire(SystemInfoKey::EndTime),
+        atom_term("end_time")
+    );
+}
+
+#[test]
+fn system_info_key_time_correction() {
+    assert_eq!(
+        system_info_wire(SystemInfoKey::TimeCorrection),
+        atom_term("time_correction")
+    );
+}
+
+#[test]
+fn system_info_key_time_offset() {
+    assert_eq!(
+        system_info_wire(SystemInfoKey::TimeOffset),
+        atom_term("time_offset")
+    );
+}
+
+#[test]
+fn system_info_key_time_warp_mode() {
+    assert_eq!(
+        system_info_wire(SystemInfoKey::TimeWarpMode),
+        atom_term("time_warp_mode")
+    );
+}
+
+#[test]
+fn system_info_key_async_dist() {
+    assert_eq!(
+        system_info_wire(SystemInfoKey::AsyncDist),
+        atom_term("async_dist")
+    );
+}
+
+#[test]
+fn system_info_key_kernel_poll() {
+    assert_eq!(
+        system_info_wire(SystemInfoKey::KernelPoll),
+        atom_term("kernel_poll")
+    );
+}
+
+#[test]
+fn system_info_key_debug_compiled() {
+    assert_eq!(
+        system_info_wire(SystemInfoKey::DebugCompiled),
+        atom_term("debug_compiled")
+    );
+}
+
+#[test]
+fn system_info_key_thread_pool_size() {
+    assert_eq!(
+        system_info_wire(SystemInfoKey::ThreadPoolSize),
+        atom_term("thread_pool_size")
+    );
+}
+
+// ---------------------------------------------------------------------------
+// statistics encoder
+// ---------------------------------------------------------------------------
+
+fn statistics_wire(key: StatisticsKey) -> Term {
+    let env = encode_statistics_call(key);
+    assert_eq!(env.module.as_str(), "erlang");
+    assert_eq!(env.function.as_str(), "statistics");
+    assert_eq!(env.label, "erlang:statistics");
+    single_arg(&env).clone()
+}
+
+#[test]
+fn statistics_key_context_switches() {
+    assert_eq!(
+        statistics_wire(StatisticsKey::ContextSwitches),
+        atom_term("context_switches")
+    );
+}
+
+#[test]
+fn statistics_key_exact_reductions() {
+    assert_eq!(
+        statistics_wire(StatisticsKey::ExactReductions),
+        atom_term("exact_reductions")
+    );
+}
+
+#[test]
+fn statistics_key_garbage_collection() {
+    assert_eq!(
+        statistics_wire(StatisticsKey::GarbageCollection),
+        atom_term("garbage_collection")
+    );
+}
+
+#[test]
+fn statistics_key_io() {
+    assert_eq!(statistics_wire(StatisticsKey::Io), atom_term("io"));
+}
+
+#[test]
+fn statistics_key_reductions() {
+    assert_eq!(
+        statistics_wire(StatisticsKey::Reductions),
+        atom_term("reductions")
+    );
+}
+
+#[test]
+fn statistics_key_run_queue() {
+    assert_eq!(
+        statistics_wire(StatisticsKey::RunQueue),
+        atom_term("run_queue")
+    );
+}
+
+#[test]
+fn statistics_key_run_queue_lengths() {
+    assert_eq!(
+        statistics_wire(StatisticsKey::RunQueueLengths),
+        atom_term("run_queue_lengths")
+    );
+}
+
+#[test]
+fn statistics_key_run_queue_lengths_all() {
+    assert_eq!(
+        statistics_wire(StatisticsKey::RunQueueLengthsAll),
+        atom_term("run_queue_lengths_all")
+    );
+}
+
+#[test]
+fn statistics_key_total_active_tasks() {
+    assert_eq!(
+        statistics_wire(StatisticsKey::TotalActiveTasks),
+        atom_term("total_active_tasks")
+    );
+}
+
+#[test]
+fn statistics_key_total_active_tasks_all() {
+    assert_eq!(
+        statistics_wire(StatisticsKey::TotalActiveTasksAll),
+        atom_term("total_active_tasks_all")
+    );
+}
+
+#[test]
+fn statistics_key_total_run_queue_lengths() {
+    assert_eq!(
+        statistics_wire(StatisticsKey::TotalRunQueueLengths),
+        atom_term("total_run_queue_lengths")
+    );
+}
+
+#[test]
+fn statistics_key_total_run_queue_lengths_all() {
+    assert_eq!(
+        statistics_wire(StatisticsKey::TotalRunQueueLengthsAll),
+        atom_term("total_run_queue_lengths_all")
+    );
+}
+
+#[test]
+fn statistics_key_runtime() {
+    assert_eq!(
+        statistics_wire(StatisticsKey::Runtime),
+        atom_term("runtime")
+    );
+}
+
+#[test]
+fn statistics_key_scheduler_wall_time() {
+    assert_eq!(
+        statistics_wire(StatisticsKey::SchedulerWallTime),
+        atom_term("scheduler_wall_time")
+    );
+}
+
+#[test]
+fn statistics_key_scheduler_wall_time_all() {
+    assert_eq!(
+        statistics_wire(StatisticsKey::SchedulerWallTimeAll),
+        atom_term("scheduler_wall_time_all")
+    );
+}
+
+#[test]
+fn statistics_key_wall_clock() {
+    assert_eq!(
+        statistics_wire(StatisticsKey::WallClock),
+        atom_term("wall_clock")
+    );
+}
+
+#[test]
+fn statistics_key_active_tasks() {
+    assert_eq!(
+        statistics_wire(StatisticsKey::ActiveTasks),
+        atom_term("active_tasks")
+    );
+}
+
+#[test]
+fn statistics_key_active_tasks_all() {
+    assert_eq!(
+        statistics_wire(StatisticsKey::ActiveTasksAll),
+        atom_term("active_tasks_all")
+    );
+}
+
+// ---------------------------------------------------------------------------
+// memory encoders
+// ---------------------------------------------------------------------------
+
+#[test]
+fn memory_call_has_nil_args() {
+    let env = encode_memory_call();
+    assert_eq!(env.module.as_str(), "erlang");
+    assert_eq!(env.function.as_str(), "memory");
+    assert_eq!(env.label, "erlang:memory");
+    assert_eq!(env.args, Term::Nil);
+}
+
+fn memory_one_wire(ty: MemoryType) -> Term {
+    let env = encode_memory_one_call(ty);
+    assert_eq!(env.module.as_str(), "erlang");
+    assert_eq!(env.function.as_str(), "memory");
+    single_arg(&env).clone()
+}
+
+#[test]
+fn memory_type_total() {
+    assert_eq!(memory_one_wire(MemoryType::Total), atom_term("total"));
+}
+
+#[test]
+fn memory_type_processes() {
+    assert_eq!(
+        memory_one_wire(MemoryType::Processes),
+        atom_term("processes")
+    );
+}
+
+#[test]
+fn memory_type_processes_used() {
+    assert_eq!(
+        memory_one_wire(MemoryType::ProcessesUsed),
+        atom_term("processes_used")
+    );
+}
+
+#[test]
+fn memory_type_system() {
+    assert_eq!(memory_one_wire(MemoryType::System), atom_term("system"));
+}
+
+#[test]
+fn memory_type_atom() {
+    assert_eq!(memory_one_wire(MemoryType::Atom), atom_term("atom"));
+}
+
+#[test]
+fn memory_type_atom_used() {
+    assert_eq!(
+        memory_one_wire(MemoryType::AtomUsed),
+        atom_term("atom_used")
+    );
+}
+
+#[test]
+fn memory_type_binary() {
+    assert_eq!(memory_one_wire(MemoryType::Binary), atom_term("binary"));
+}
+
+#[test]
+fn memory_type_code() {
+    assert_eq!(memory_one_wire(MemoryType::Code), atom_term("code"));
+}
+
+#[test]
+fn memory_type_ets() {
+    assert_eq!(memory_one_wire(MemoryType::Ets), atom_term("ets"));
+}
+
+// ---------------------------------------------------------------------------
+// nodes encoders
+// ---------------------------------------------------------------------------
+
+#[test]
+fn nodes_call_has_nil_args() {
+    let env = encode_nodes_call();
+    assert_eq!(env.module.as_str(), "erlang");
+    assert_eq!(env.function.as_str(), "nodes");
+    assert_eq!(env.label, "erlang:nodes");
+    assert_eq!(env.args, Term::Nil);
+}
+
+#[test]
+fn nodes_filtered_visible() {
+    let env = encode_nodes_filtered_call(&NodeFilter::Visible);
+    assert_eq!(single_arg(&env), &atom_term("visible"));
+}
+
+#[test]
+fn nodes_filtered_hidden() {
+    let env = encode_nodes_filtered_call(&NodeFilter::Hidden);
+    assert_eq!(single_arg(&env), &atom_term("hidden"));
+}
+
+#[test]
+fn nodes_filtered_connected() {
+    let env = encode_nodes_filtered_call(&NodeFilter::Connected);
+    assert_eq!(single_arg(&env), &atom_term("connected"));
+}
+
+#[test]
+fn nodes_filtered_this() {
+    let env = encode_nodes_filtered_call(&NodeFilter::This);
+    assert_eq!(single_arg(&env), &atom_term("this"));
+}
+
+#[test]
+fn nodes_filtered_known() {
+    let env = encode_nodes_filtered_call(&NodeFilter::Known);
+    assert_eq!(single_arg(&env), &atom_term("known"));
+}
+
+#[test]
+fn nodes_filtered_multi_produces_list() {
+    let env = encode_nodes_filtered_call(&NodeFilter::Multi(vec![
+        NodeFilter::Visible,
+        NodeFilter::Hidden,
+    ]));
+    let arg = single_arg(&env);
+    match arg {
+        Term::List { elements, .. } => {
+            assert_eq!(elements.len(), 2);
+            assert_eq!(elements[0], atom_term("visible"));
+            assert_eq!(elements[1], atom_term("hidden"));
+        }
+        other => panic!("expected list, got {other:?}"),
+    }
+}
+
+#[test]
+fn nodes_with_info_encodes_opts_as_map() {
+    // Per the OTP spec at erlang.erl:11630, InfoOpts is a map
+    // `#{connection_id => boolean(), node_type => boolean()}`,
+    // not a proplist. Encoding as a list surfaces as `badarg`.
+    let opts = NodesInfoOptions {
+        connection_id: true,
+        node_type: true,
+    };
+    let env = encode_nodes_with_info_call(&NodeFilter::Visible, &opts);
+    let (filter_arg, opts_arg) = two_args(&env);
+    assert_eq!(filter_arg, &atom_term("visible"));
+    match opts_arg {
+        Term::Map(pairs) => {
+            assert_eq!(pairs.len(), 2);
+            assert!(
+                pairs.iter().any(|(k, v)| matches!(
+                    (k, v),
+                    (Term::Atom(a), Term::Atom(b))
+                        if a.as_str() == "connection_id" && b.as_str() == "true"
+                )),
+                "missing connection_id => true entry: {pairs:?}"
+            );
+            assert!(
+                pairs.iter().any(|(k, v)| matches!(
+                    (k, v),
+                    (Term::Atom(a), Term::Atom(b))
+                        if a.as_str() == "node_type" && b.as_str() == "true"
+                )),
+                "missing node_type => true entry: {pairs:?}"
+            );
+        }
+        other => panic!("expected Map opts, got {other:?}"),
+    }
+}
+
+#[test]
+fn nodes_with_info_no_opts_produces_empty_map() {
+    let opts = NodesInfoOptions::default();
+    let env = encode_nodes_with_info_call(&NodeFilter::Visible, &opts);
+    let (_, opts_arg) = two_args(&env);
+    match opts_arg {
+        Term::Map(pairs) => assert!(pairs.is_empty(), "expected empty map, got {pairs:?}"),
+        other => panic!("expected empty Map, got {other:?}"),
+    }
+}
+
+#[test]
+fn nodes_with_info_only_connection_id() {
+    let opts = NodesInfoOptions {
+        connection_id: true,
+        node_type: false,
+    };
+    let env = encode_nodes_with_info_call(&NodeFilter::Connected, &opts);
+    let (_, opts_arg) = two_args(&env);
+    match opts_arg {
+        Term::Map(pairs) => {
+            assert_eq!(pairs.len(), 1);
+            assert!(matches!(&pairs[0].0, Term::Atom(a) if a.as_str() == "connection_id"));
+        }
+        other => panic!("expected Map opts, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// system_flag encoder
+// ---------------------------------------------------------------------------
+
+#[test]
+fn system_flag_backtrace_depth() {
+    let env = encode_system_flag_call(&SystemFlag::BacktraceDepth(20));
+    let (flag, val) = two_args(&env);
+    assert_eq!(flag, &atom_term("backtrace_depth"));
+    assert_eq!(val, &Term::Integer(20));
+}
+
+#[test]
+fn system_flag_fullsweep_after() {
+    let env = encode_system_flag_call(&SystemFlag::FullsweepAfter(65535));
+    let (flag, val) = two_args(&env);
+    assert_eq!(flag, &atom_term("fullsweep_after"));
+    assert_eq!(val, &Term::Integer(65535));
+}
+
+#[test]
+fn system_flag_scheduler_wall_time_true() {
+    let env = encode_system_flag_call(&SystemFlag::SchedulerWallTime(true));
+    let (flag, val) = two_args(&env);
+    assert_eq!(flag, &atom_term("scheduler_wall_time"));
+    assert_eq!(val, &atom_term("true"));
+}
+
+#[test]
+fn system_flag_scheduler_wall_time_false() {
+    let env = encode_system_flag_call(&SystemFlag::SchedulerWallTime(false));
+    let (_, val) = two_args(&env);
+    assert_eq!(val, &atom_term("false"));
+}
+
+#[test]
+fn system_flag_microstate_accounting_true() {
+    let env = encode_system_flag_call(&SystemFlag::MicrostateAccounting(
+        MicrostateAccountingAction::TrueAction,
+    ));
+    let (flag, val) = two_args(&env);
+    assert_eq!(flag, &atom_term("microstate_accounting"));
+    assert_eq!(val, &atom_term("true"));
+}
+
+#[test]
+fn system_flag_microstate_accounting_false() {
+    let env = encode_system_flag_call(&SystemFlag::MicrostateAccounting(
+        MicrostateAccountingAction::FalseAction,
+    ));
+    let (_, val) = two_args(&env);
+    assert_eq!(val, &atom_term("false"));
+}
+
+#[test]
+fn system_flag_microstate_accounting_reset() {
+    let env = encode_system_flag_call(&SystemFlag::MicrostateAccounting(
+        MicrostateAccountingAction::Reset,
+    ));
+    let (_, val) = two_args(&env);
+    assert_eq!(val, &atom_term("reset"));
+}
+
+#[test]
+fn system_flag_schedulers_online() {
+    let env = encode_system_flag_call(&SystemFlag::SchedulersOnline(4));
+    let (flag, val) = two_args(&env);
+    assert_eq!(flag, &atom_term("schedulers_online"));
+    assert_eq!(val, &Term::Integer(4));
+}
+
+#[test]
+fn system_flag_dirty_cpu_schedulers_online() {
+    let env = encode_system_flag_call(&SystemFlag::DirtyCpuSchedulersOnline(2));
+    let (flag, val) = two_args(&env);
+    assert_eq!(flag, &atom_term("dirty_cpu_schedulers_online"));
+    assert_eq!(val, &Term::Integer(2));
+}
+
+#[test]
+fn system_flag_multi_scheduling_block() {
+    let env = encode_system_flag_call(&SystemFlag::MultiScheduling(
+        MultiSchedulingBlockState::Block,
+    ));
+    let (flag, val) = two_args(&env);
+    assert_eq!(flag, &atom_term("multi_scheduling"));
+    assert_eq!(val, &atom_term("block"));
+}
+
+#[test]
+fn system_flag_multi_scheduling_unblock() {
+    let env = encode_system_flag_call(&SystemFlag::MultiScheduling(
+        MultiSchedulingBlockState::Unblock,
+    ));
+    let (_, val) = two_args(&env);
+    assert_eq!(val, &atom_term("unblock"));
+}
+
+#[test]
+fn system_flag_multi_scheduling_block_normal() {
+    let env = encode_system_flag_call(&SystemFlag::MultiScheduling(
+        MultiSchedulingBlockState::BlockNormal,
+    ));
+    let (_, val) = two_args(&env);
+    assert_eq!(val, &atom_term("block_normal"));
+}
+
+#[test]
+fn system_flag_multi_scheduling_unblock_normal() {
+    let env = encode_system_flag_call(&SystemFlag::MultiScheduling(
+        MultiSchedulingBlockState::UnblockNormal,
+    ));
+    let (_, val) = two_args(&env);
+    assert_eq!(val, &atom_term("unblock_normal"));
+}
+
+#[test]
+fn system_flag_outstanding_system_requests_limit() {
+    let env = encode_system_flag_call(&SystemFlag::OutstandingSystemRequestsLimit(100));
+    let (flag, val) = two_args(&env);
+    assert_eq!(flag, &atom_term("outstanding_system_requests_limit"));
+    assert_eq!(val, &Term::Integer(100));
+}
