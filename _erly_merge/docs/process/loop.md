@@ -27,6 +27,12 @@ already met, sections do not match reality, or *Recent
 discoveries* is non-empty from a prior iteration), **stop and
 reconcile before doing more work.**
 
+This is an autonomous loop. Work through the steps, commit when
+gates pass and a logical unit is complete, and move on. Do not
+stop to ask permission for decisions that are within scope. When
+something is ambiguous, research and form a judgment rather than
+escalating.
+
 ## Why this exists
 
 Agents (and humans) drop discoveries when the task is "done."

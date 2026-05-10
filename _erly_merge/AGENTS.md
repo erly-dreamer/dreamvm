@@ -239,8 +239,11 @@ docs and bumped deliberately with regenerated fixtures. See
 - "Bump a crate to ready without walking the release-readiness
   checklist" -> decline; ADR 0005 mandates it for every
   release, not just the first.
-- Novel question that doesn't map -> surface to maintainer; do
-  not improvise a category.
+- Novel question that doesn't map -> research, form a judgment,
+  and proceed. Document the reasoning in the relevant design doc
+  or plan. Only escalate to the maintainer when the question has
+  material consequences beyond the current crate's scope and
+  cannot be reasonably reversed later.
 
 ## Reading order for an agent
 
@@ -348,6 +351,12 @@ verifies what is active.
 
 ## Genuine ambiguity
 
-Where docs are silent or contradict, surface the gap rather than
-guessing. Design debt at this stage is more expensive than
-application debt.
+Where docs are silent or contradict, research the gap (check OTP
+source, read existing patterns, trace the code) and form a
+judgment. Document the reasoning in the relevant design doc or
+plan. Design debt at this stage is more expensive than application
+debt, so do not guess lightly, but also do not stop to ask
+permission. The project expects autonomous decisions backed by
+evidence. Escalate to the maintainer only when a decision has
+material consequences beyond the current crate's scope and cannot
+be reasonably reversed later.
