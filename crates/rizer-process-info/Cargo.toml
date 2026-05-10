@@ -1,0 +1,24 @@
+[package]
+name = "rizer-process-info"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Typed live wrapper over erlang:process_info/1,2 and erlang:processes/0 (phase-9.5 runtime-only-query adapter)."
+
+# Layer 5 per crates/xtask/src/main.rs::layer_map. Same-layer DAG over
+# rizer-erldist-blocking (also layer 5) per ADR 0009. Sans-io rule: this
+# crate is I/O-allowed; std::net only, no tokio, no async-std.
+# See docs/crates/rizer-process-info.md for scope, behavioural guarantees,
+# and open questions.
+
+[dependencies]
+rizer-symbols = { path = "../rizer-symbols" }
+rizer-etf = { path = "../rizer-etf" }
+rizer-rpc = { path = "../rizer-rpc" }
+rizer-erldist = { path = "../rizer-erldist" }
+rizer-erldist-blocking = { path = "../rizer-erldist-blocking" }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+rizer-epmd-blocking = { path = "../rizer-epmd-blocking" }

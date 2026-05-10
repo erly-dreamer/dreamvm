@@ -1,0 +1,180 @@
+//! The `Item` enum: all 41 entries from OTP's `pi_args[]` table.
+//!
+//! Declaration order matches `erts/emulator/beam/erl_bif_info.c:813-855`.
+//! Each variant documents its wire atom and return shape.
+
+use rizer_etf::Term;
+
+// ---------------------------------------------------------------------------
+// Item enum
+// ---------------------------------------------------------------------------
+
+/// A single `process_info` query item.
+///
+/// Covers all 41 entries in OTP's `pi_args[]` table
+/// (`erts/emulator/beam/erl_bif_info.c:813-855`), in declaration order.
+///
+/// Most variants are unit variants encoded as a bare atom on the wire.
+/// `DictionaryKey(Term)` is the one parameterized variant -- it encodes as
+/// the tuple `{dictionary, Key}` and is used to query a single key from
+/// the process dictionary.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Item {
+    /// `registered_name` -- `atom() | []` (unregistered processes).
+    RegisteredName,
+    /// `current_function` -- `{M, F, A} | undefined`.
+    CurrentFunction,
+    /// `initial_call` -- `{M, F, A}`.
+    InitialCall,
+    /// `status` -- `exiting | garbage_collecting | waiting | running | runnable | suspended`.
+    Status,
+    /// `messages` -- `[Term]` (mailbox snapshot; potentially expensive).
+    Messages,
+    /// `message_queue_len` -- `non_neg_integer()`.
+    MessageQueueLen,
+    /// `links` -- `[Pid | Port]`.
+    Links,
+    /// `monitors` -- `[{process | port, Pid | {Name, Node}}]`.
+    Monitors,
+    /// `monitored_by` -- `[Pid | Port | NifResource]`.
+    MonitoredBy,
+    /// `dictionary` -- `[{Term, Term}]` (process dictionary; potentially expensive).
+    Dictionary,
+    /// `trap_exit` -- `boolean()`.
+    TrapExit,
+    /// `error_handler` -- `atom()` (module name).
+    ErrorHandler,
+    /// `heap_size` -- `non_neg_integer()` (words).
+    HeapSize,
+    /// `stack_size` -- `non_neg_integer()` (words).
+    StackSize,
+    /// `memory` -- `non_neg_integer()` (bytes).
+    Memory,
+    /// `garbage_collection` -- `[{atom(), Term}]`.
+    GarbageCollection,
+    /// `group_leader` -- `Pid`.
+    GroupLeader,
+    /// `reductions` -- `non_neg_integer()`.
+    Reductions,
+    /// `priority` -- `low | normal | high | max`.
+    Priority,
+    /// `trace` -- `integer()` (internal trace flag bitmask).
+    Trace,
+    /// `binary` -- `[{Id, Size, RefCount}]` (potentially expensive).
+    Binary,
+    /// `sequential_trace_token` -- `[] | token()`.
+    SequentialTraceToken,
+    /// `catchlevel` -- `non_neg_integer()` (internal).
+    Catchlevel,
+    /// `backtrace` -- `binary()` (raw call stack; potentially expensive).
+    Backtrace,
+    /// `last_calls` -- `false | [{M, F, A}]`.
+    LastCalls,
+    /// `total_heap_size` -- `non_neg_integer()` (words; includes off-heap).
+    TotalHeapSize,
+    /// `suspending` -- `[{Pid, ActiveCount, OutstandingCount}]`.
+    Suspending,
+    /// `min_heap_size` -- `non_neg_integer()` (words).
+    MinHeapSize,
+    /// `min_bin_vheap_size` -- `non_neg_integer()` (words).
+    MinBinVheapSize,
+    /// `max_heap_size` -- `#{size, kill, error_logger, include_shared_binaries}`.
+    MaxHeapSize,
+    /// `current_location` -- `{M, F, A, [{file, F}, {line, L}]}`.
+    CurrentLocation,
+    /// `current_stacktrace` -- `[{M, F, A, [{file, F}, {line, L}]}]`.
+    CurrentStacktrace,
+    /// `message_queue_data` -- `off_heap | on_heap`.
+    MessageQueueData,
+    /// `garbage_collection_info` -- proplist (raw `Term` in v0.1; deferred typed).
+    GarbageCollectionInfo,
+    /// `magic_ref` -- `[binary()]` (opaque NIF reference terms; deferred typed).
+    MagicRef,
+    /// `fullsweep_after` -- `non_neg_integer()`.
+    FullsweepAfter,
+    /// `parent` -- `Pid | undefined` (OTP 25+).
+    Parent,
+    /// `async_dist` -- `boolean()` (OTP 25.3+).
+    AsyncDist,
+    /// Per-key process-dictionary query.
+    ///
+    /// Encodes as the tuple `{dictionary, Key}` on the wire. The BIF returns
+    /// the value associated with `Key` in the process dictionary, or `undefined`
+    /// if the key is absent. Multiple `DictionaryKey` items in one `info_items`
+    /// call each deposit one `DictionaryEntry` into `ProcessInfo::dictionary_keys`.
+    DictionaryKey(Term),
+    /// `label` -- `Term | undefined` (OTP 27.2+).
+    Label,
+    /// `priority_messages` -- `boolean()` (OTP 28+).
+    PriorityMessages,
+}
+
+impl Item {
+    /// The wire atom name for this item.
+    ///
+    /// For `DictionaryKey`, returns `"dictionary"` (the atom portion of the
+    /// `{dictionary, Key}` tuple form). Callers that need to build the full
+    /// wire form should use [`Item::to_term`] instead.
+    pub fn atom_name(&self) -> &'static str {
+        match self {
+            Self::RegisteredName => "registered_name",
+            Self::CurrentFunction => "current_function",
+            Self::InitialCall => "initial_call",
+            Self::Status => "status",
+            Self::Messages => "messages",
+            Self::MessageQueueLen => "message_queue_len",
+            Self::Links => "links",
+            Self::Monitors => "monitors",
+            Self::MonitoredBy => "monitored_by",
+            Self::Dictionary => "dictionary",
+            Self::TrapExit => "trap_exit",
+            Self::ErrorHandler => "error_handler",
+            Self::HeapSize => "heap_size",
+            Self::StackSize => "stack_size",
+            Self::Memory => "memory",
+            Self::GarbageCollection => "garbage_collection",
+            Self::GroupLeader => "group_leader",
+            Self::Reductions => "reductions",
+            Self::Priority => "priority",
+            Self::Trace => "trace",
+            Self::Binary => "binary",
+            Self::SequentialTraceToken => "sequential_trace_token",
+            Self::Catchlevel => "catchlevel",
+            Self::Backtrace => "backtrace",
+            Self::LastCalls => "last_calls",
+            Self::TotalHeapSize => "total_heap_size",
+            Self::Suspending => "suspending",
+            Self::MinHeapSize => "min_heap_size",
+            Self::MinBinVheapSize => "min_bin_vheap_size",
+            Self::MaxHeapSize => "max_heap_size",
+            Self::CurrentLocation => "current_location",
+            Self::CurrentStacktrace => "current_stacktrace",
+            Self::MessageQueueData => "message_queue_data",
+            Self::GarbageCollectionInfo => "garbage_collection_info",
+            Self::MagicRef => "magic_ref",
+            Self::FullsweepAfter => "fullsweep_after",
+            Self::Parent => "parent",
+            Self::AsyncDist => "async_dist",
+            Self::DictionaryKey(_) => "dictionary",
+            Self::Label => "label",
+            Self::PriorityMessages => "priority_messages",
+        }
+    }
+
+    /// Convert this item to its wire `Term` representation.
+    ///
+    /// Unit variants produce `Term::Atom(atom_name)`. `DictionaryKey(key)`
+    /// produces `Term::Tuple(vec![Atom("dictionary"), key.clone()])`.
+    pub fn to_term(&self) -> Term {
+        match self {
+            Self::DictionaryKey(key) => {
+                Term::Tuple(vec![Term::Atom(known_atom("dictionary")), key.clone()])
+            }
+            _ => Term::Atom(known_atom(self.atom_name())),
+        }
+    }
+}
+
+pub(crate) fn known_atom(s: &str) -> rizer_symbols::Atom {
+    rizer_symbols::Atom::from_utf8(s.as_bytes()).expect("statically-known atom fits the OTP cap")
+}

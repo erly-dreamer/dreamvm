@@ -55,6 +55,7 @@ members = [
     "crates/rizer-trace-live",
     "crates/rizer-instrument-live",
     "crates/rizer-msacc-live",
+    "crates/rizer-process-info",
     # All crates -- foundation, application, and build-time tooling --
     # live in `crates/` and are added here as they come online. Each
     # runtime crate must also appear in the xtask layer map; build-time

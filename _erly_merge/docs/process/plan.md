@@ -23,18 +23,29 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Pull the next phase-9.5 candidate.** Two trigger-and-collect
-crates shipped (rizer-instrument-live, rizer-msacc-live); the
-template is solid. Remaining live profilers
-(rizer-{c,e,f}prof-live) all need start / stop / collect
-lifecycle ownership -- they flip per-process or per-MFA tracing
-state that requires Rust-side cleanup on Drop. Runtime-only
-query crates (rizer-process-info, rizer-system-info, rizer-pg,
-rizer-global, rizer-net-kernel, rizer-supervisor,
-rizer-app-runtime, rizer-persistent-term) are stateless reads
-and follow the instrument-live pattern almost unchanged.
-Picking a runtime-only query likely ships breadth fastest;
-profiler lifecycles are the deeper chunk.
+**rizer-process-info v0.1 -- chunk-boundary review and status flip.**
+Layer 5 typed wrapper over `erlang:process_info/1,2` and
+`erlang:processes/0` covering all 41 items from
+`pi_args[]` (`erts/emulator/beam/erl_bif_info.c:813-855`).
+Buildout commit landed: `ProcessInfoLive` connection type with
+`info` / `info_items` / `list_processes`; `Item` enum (closed,
+parameterized only at `DictionaryKey(Term)`); typed
+`ProcessInfo` struct of `Option<TypedShape>` fields; per-item
+decoder dispatch by atom name (forward-compat: unknown atoms
+ignored). 12 + 102 + 47 + 3 + 15 + 1 unit / decoding /
+encoding / lifecycle / reply-unwrapping / doctest tests; 1
+real-OTP integration test against mise-pinned OTP 28 (51 pids
+enumerated, status / priority / message_queue_len / memory /
+reductions / label decoded; dead-pid -> `Ok(None)`). No
+separate oracle file per ADR 0016. Borrowed shapes and parser
+patterns from `rizer-cluster::process` (the existing 23-item
+prior art); cluster's process module stays as-is for now.
+Consolidation tracked as an open question in the scope doc.
+
+Next: dispatch the chunk-boundary code-review agent on the
+buildout diff with the v0.1 DoD; address BLOCKERs in a fix
+commit; then walk ADR 0005's release-readiness checklist and
+flip Status to ready in the status-sync commit.
 
 Recently shipped:
 
