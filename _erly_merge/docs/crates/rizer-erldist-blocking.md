@@ -31,11 +31,11 @@ for the wire-protocol spec. Default `net_ticktime` is 60
 seconds (`kernel.app.src` default); default `tick_intensity`
 is 4 (so a tick fires every 15 s by default).
 
-Per the adapter-crate-cadence note in `02-roadmap.md`, the
-discipline is *scope-doc -> skeleton -> implementation ->
-integration test against a real OTP node*. The wire-format
-oracle lives one layer down in `rizer-erldist`; the adapter's
-job is only to drive bytes through it.
+Per ADR 0016 (adapter-crate oracle carve-out), the discipline
+is *scope-doc -> skeleton -> implementation -> integration
+test against a real OTP node*. The wire-format oracle lives
+one layer down in `rizer-erldist`; the adapter's job is only
+to drive bytes through it.
 
 ## Scope
 
@@ -367,8 +367,8 @@ deferred for concrete engineering reasons.
   to `rex` (a minimal `rpc:call`-shaped envelope),
   receives the reply, asserts shape. The test owns the
   daemon and node lifecycles via RAII guards. The
-  integration test is the live differential per ADR
-  0008's adapter carve-out.
+  integration test is the live differential per ADR 0016
+  (adapter-crate oracle carve-out).
 - Unit tests against an in-process scripted-dist harness
   (a `TcpListener` thread that emits canonical
   handshake bytes captured from a real OTP node, pins
@@ -450,7 +450,7 @@ deferred for concrete engineering reasons.
   closed port; dist-side errors by feeding the harness
   malformed bytes; lifecycle errors by manipulating the
   harness timing.
-- **Real-OTP integration test (ADR 0008 adapter
+- **Real-OTP integration test (ADR 0016 adapter
   posture).** `tests/realotp.rs` -- `#[ignore]` by
   default. Starts a real `epmd` daemon plus a real OTP
   node, performs `connect`, runs an
@@ -461,11 +461,10 @@ deferred for concrete engineering reasons.
   cross-adapter test (this scope doc declares the
   per-crate test; the cross-adapter integration is its
   own deliverable).
-- **No oracle file.** Per the adapter-crate cadence in
-  `02-roadmap.md`'s phase-4 prose, adapters do not commit
-  oracle TOMLs -- the wire-format oracle lives in
-  `rizer-erldist`. The integration test is the live
-  differential.
+- **No oracle file.** Per ADR 0016 (adapter-crate oracle
+  carve-out), adapters do not commit oracle TOMLs -- the
+  wire-format oracle lives in `rizer-erldist`. The
+  integration test is the live differential.
 
 ## Runtime stance
 

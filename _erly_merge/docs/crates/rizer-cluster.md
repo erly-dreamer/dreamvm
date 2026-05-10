@@ -402,7 +402,7 @@ messages do not embed entire decoded terms.
   assert the typed result. Per `ReplyParseError` variant:
   hand-construct a malformed reply, assert the specific
   error.
-- **Real-OTP integration test (ADR 0008 adapter posture).**
+- **Real-OTP integration test (ADR 0016 adapter posture).**
   `tests/realotp.rs` -- `#[ignore]` by default. Walks every
   v0.1 verb against a real `erl` node; asserts the typed
   shape of each result. The integration test is the live

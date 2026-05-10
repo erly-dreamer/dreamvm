@@ -542,10 +542,9 @@ pub enum TraceLiveError {
   mid-session clears trace state within one RPC
   round-trip (graceful path). Reference experiments at
   `crates/xtask/oracles/trace-live/dbg-lifecycle-*.erl`.
-- No separate oracle file. Per ADR 0008's adapter-crate
-  carve-out (cited in `docs/crates/rizer-tracer-client.md`
-  test-strategy section), the wire-format oracle is owned
-  by `rizer-trace-events` and `rizer-etf`. This crate's
+- No separate oracle file. Per ADR 0016 (adapter-crate
+  oracle carve-out), the wire-format oracle is owned by
+  `rizer-trace-events` and `rizer-etf`. This crate's
   added value over those is recipe encoding (covered by
   the golden-ETF unit tests) and lifecycle wrapping
   (covered by the integration test pair). Format-decoder

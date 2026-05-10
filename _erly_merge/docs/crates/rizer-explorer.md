@@ -371,7 +371,7 @@ argv use `RIZER_COOKIE` or the on-disk default.
   rizer-cluster `Adapter` (a small in-memory fake that returns
   scripted replies) and assert on the exit code + captured
   stdout / stderr.
-- **Real-OTP integration test (ADR 0008 adapter posture).**
+- **Real-OTP integration test (ADR 0016 adapter posture).**
   `tests/realotp.rs` -- `#[ignore]` by default. Walks every
   subcommand against a real `erl` node. Mirrors the
   `rizer-cluster::tests::realotp` pattern.

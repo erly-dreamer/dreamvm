@@ -26,12 +26,11 @@ This is the smaller of the two blocking adapters and ships
 first per the phase-4 cadence in `docs/design/02-roadmap.md`.
 Together with `rizer-erldist-blocking` (phase 4 item 19) it
 forms the sync I/O surface that `rizer-explorer` (phase 5)
-will reach for. Per the adapter-crate-cadence note in the
-roadmap, the discipline is *scope-doc -> skeleton ->
-implementation -> integration test against a real OTP node*
-(no oracle: the wire-shape oracle lives one layer down in
-`rizer-epmd`, and the adapter's job is only to drive bytes
-through it).
+will reach for. Per ADR 0016 (adapter-crate oracle carve-out),
+the discipline is *scope-doc -> skeleton -> implementation ->
+integration test against a real OTP node* (no oracle: the
+wire-shape oracle lives one layer down in `rizer-epmd`, and
+the adapter's job is only to drive bytes through it).
 
 ## Scope
 
@@ -365,8 +364,9 @@ crate does not pick these up.
   every entry point against it, asserts structural shape.
   The test is `#[ignore]`-gated by default if the toolchain is
   unavailable so contributors without OTP get green local
-  gates; the live-differential posture per ADR 0008's
-  adapter-crate carve-out is the discipline (no oracle file).
+  gates; the live-differential posture per ADR 0016
+  (adapter-crate oracle carve-out) is the discipline (no
+  oracle file).
 - Unit tests against a hand-rolled in-process EPMD test
   harness (a `TcpListener` thread that emits canonical
   bytes) covering: register success, register rejected,
@@ -429,7 +429,7 @@ crate does not pick these up.
   malformed reply -- the state machine's typed error
   surfaces), `RegistrationRejected` (peer emits non-zero
   result), `InvalidEnv` (parse failure).
-- **Real-OTP integration test (ADR 0008 adapter posture).**
+- **Real-OTP integration test (ADR 0016 adapter posture).**
   `tests/realotp.rs` -- `#[ignore]` by default; when run with
   `cargo test -p rizer-epmd-blocking --test realotp -- --ignored`
   it spins up an `epmd` from the `mise.toml`-pinned OTP
@@ -437,18 +437,17 @@ crate does not pick these up.
   / names / kill against it, and asserts structural results.
   The test owns the `epmd` lifecycle (`Child::kill` on
   drop). This is the live-differential surface for the
-  adapter; the adapter-crate-cadence note in the roadmap
-  explicitly allows it in lieu of an oracle.
+  adapter; ADR 0016 explicitly allows it in lieu of an
+  oracle.
 - **`Drop` semantics test.** The integration test creates an
   `EpmdRegistration`, drops it, then runs `names` against
   the same EPMD and asserts the registered name is gone.
   This is the test that pins the load-bearing
   socket-closure-unregisters contract.
-- **No oracle file.** Per the adapter-crate cadence in
-  `02-roadmap.md`'s phase-4 prose, adapters do not commit
-  oracle TOMLs -- the wire-format truth lives in
-  `rizer-epmd`'s oracle one layer down. The integration
-  test is the live differential.
+- **No oracle file.** Per ADR 0016 (adapter-crate oracle
+  carve-out), adapters do not commit oracle TOMLs -- the
+  wire-format truth lives in `rizer-epmd`'s oracle one
+  layer down. The integration test is the live differential.
 
 ## Runtime stance
 

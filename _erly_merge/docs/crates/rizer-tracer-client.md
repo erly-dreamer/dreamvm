@@ -38,10 +38,9 @@ This crate is an **adapter crate** (the same shape as
 `rizer-epmd-blocking` / `rizer-erldist-blocking`): the wire
 format and event shape are validated by the underlying
 sans-io crate's oracle, and this crate's job is to drive
-bytes from a `Read` source through that decoder. Per ADR
-0008's adapter-crate carve-out (also referenced in
-`rizer-epmd-blocking.md`'s test-strategy section), this crate
-does not own a separate oracle file; the trace-events oracle
+bytes from a `Read` source through that decoder. Per
+ADR 0016 (adapter-crate oracle carve-out), this crate does
+not own a separate oracle file; the trace-events oracle
 covers the wire shape.
 
 The transport is plain `gen_tcp:connect(Host, Port,
@@ -247,12 +246,10 @@ time which fits cleanest.
   thread running a `TcpListener` on `127.0.0.1:0`, accept
   the connection, write fixture bytes, then wait for the
   client to read them. Assert event stream matches.
-- **No oracle file.** Per ADR 0008's adapter-crate
-  carve-out: the wire-format oracle is owned by
-  `rizer-trace-events`; this crate's value-add is
-  buffered framing from a Read source, which has no
-  format-decoder bias risk to verify. Adapter-crate
-  cadence is the discipline.
+- **No oracle file.** Per ADR 0016: the wire-format
+  oracle is owned by `rizer-trace-events`; this crate's
+  value-add is buffered framing from a Read source,
+  which has no format-decoder bias risk to verify.
 - **No fuzz target.** Frame format is well-bounded; the
   underlying parser already handles malformed inputs
   cleanly. Fuzzing earns its place if a real-world live
