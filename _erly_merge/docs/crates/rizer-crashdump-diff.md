@@ -86,9 +86,11 @@ pub struct CrashDumpDiff {
     /// strings; the diff carries both sides verbatim.
     pub header: HeaderDelta,
 
-    /// Per-bucket memory deltas, one entry per memory category
-    /// present in either dump. Raw bytes and percent change;
-    /// no thresholding -- consumers filter to taste.
+    /// Per-bucket memory deltas: one entry per memory category
+    /// whose value differs between the two dumps. Categories
+    /// with `bytes_a == bytes_b` are omitted so `diff(x, x)` is
+    /// structurally empty. Raw bytes and percent change; no
+    /// thresholding -- consumers filter to taste.
     pub memory: Vec<MemoryCategoryDelta>,
 
     /// Net change in process count (b - a). Negative when
