@@ -23,78 +23,69 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**rizer-process-info v0.1 -- chunk-boundary review and status flip.**
-Layer 5 typed wrapper over `erlang:process_info/1,2` and
-`erlang:processes/0` covering all 41 items from
-`pi_args[]` (`erts/emulator/beam/erl_bif_info.c:813-855`).
-Buildout commit landed: `ProcessInfoLive` connection type with
-`info` / `info_items` / `list_processes`; `Item` enum (closed,
-parameterized only at `DictionaryKey(Term)`); typed
-`ProcessInfo` struct of `Option<TypedShape>` fields; per-item
-decoder dispatch by atom name (forward-compat: unknown atoms
-ignored). 12 + 102 + 47 + 3 + 15 + 1 unit / decoding /
-encoding / lifecycle / reply-unwrapping / doctest tests; 1
-real-OTP integration test against mise-pinned OTP 28 (51 pids
-enumerated, status / priority / message_queue_len / memory /
-reductions / label decoded; dead-pid -> `Ok(None)`). No
-separate oracle file per ADR 0016. Borrowed shapes and parser
-patterns from `rizer-cluster::process` (the existing 23-item
-prior art); cluster's process module stays as-is for now.
-Consolidation tracked as an open question in the scope doc.
-
-Next: dispatch the chunk-boundary code-review agent on the
-buildout diff with the v0.1 DoD; address BLOCKERs in a fix
-commit; then walk ADR 0005's release-readiness checklist and
-flip Status to ready in the status-sync commit.
+**Pull the next phase-9.5 candidate.** Three trigger-and-collect
+adapters shipped (rizer-trace-live, rizer-instrument-live,
+rizer-msacc-live) plus the first runtime-only-query crate
+(rizer-process-info). Remaining live profilers
+(rizer-{c,e,f}prof-live) need start / stop / collect lifecycle
+ownership -- they flip per-process or per-MFA tracing state that
+requires Rust-side cleanup on Drop. Remaining runtime-only
+queries (rizer-system-info, rizer-pg, rizer-global,
+rizer-net-kernel, rizer-supervisor, rizer-app-runtime,
+rizer-persistent-term) follow process-info's pattern almost
+unchanged. The cluster-explorer pulls hardest on
+rizer-system-info next (VM-wide counters / scheduler load /
+memory breakdown); rizer-supervisor is the natural pairing for
+the cluster crate's existing tree-walk shape. Profiler
+lifecycles remain the deeper chunk.
 
 Recently shipped:
 
-- rizer-msacc-live v0.1 (Layer 5 typed wrapper over
-  `msacc:available/0`, `msacc:start/1`, `msacc:stats/0`).
-  Composes rizer-rpc + rizer-erldist-blocking feeding
-  rizer-msacc's static parser. `sample(duration)` delegates
-  to OTP's self-cleaning `msacc:start(Tmo)` BIF; standalone
-  `start`/`stop`/`reset` deferred since they flip a global
-  system flag without per-instance ownership. Window-timeout
-  arithmetic baked into `sample` (`DEFAULT_RPC_TIMEOUT +
-  duration`) so windows above 5s do not trip the default
-  envelope. 8 unit + 11 wire-encoding + 13 reply-unwrapping
-  + 4 mock-adapter + 10 window-timeout tests; 1 real-OTP
-  integration test (77 threads / 6 thread types observed
-  against mise-pinned OTP 28). Chunk-boundary review caught
-  two BLOCKERs: `duration_to_ms` truncating sub-ms windows
-  to zero (silently bypassing the InvalidWindow guard), and
-  the window-timeout test exercising a helper not on the
-  production path. Both fixed.
+- rizer-process-info v0.1 (Layer 5 typed wrapper over
+  `erlang:process_info/1,2` and `erlang:processes/0`; first
+  runtime-only-query phase-9.5 crate). Composes rizer-rpc +
+  rizer-erldist-blocking. `ProcessInfoLive` connection type
+  with `info` / `info_items` / `list_processes`; closed `Item`
+  enum covering all 41 entries from `pi_args[]`
+  (`erl_bif_info.c:813-855`) including the `{dictionary, Key}`
+  tuple-form. Typed `ProcessInfo` struct of `Option<TypedShape>`
+  fields with typed sub-shapes for ProcessStatus,
+  ProcessPriority, MessageQueueData, Mfa / MfaLocation,
+  StackFrame (distinct from MfaLocation -- per
+  `erlang.erl::stack_item/0` lines 8440-8445 the third element
+  may be arity OR captured arglist), LinkTarget, MonitorTarget
+  (with PortName variant per `erlang.erl:8420-8422` shared inner
+  union), GarbageCollection, MaxHeapSize, BinaryRef, LastCalls,
+  Suspending. Per-item decoder dispatch by atom name (unknown
+  atoms ignored for forward-compat). 12 + 105 + 47 + 3 + 15 + 1
+  unit / decoding / encoding / lifecycle / reply-unwrapping /
+  doctest tests; 1 real-OTP integration test against mise-pinned
+  OTP 28 (51 pids enumerated, status / priority /
+  message_queue_len / memory / reductions / label decoded;
+  dead-pid -> `Ok(None)`). No separate oracle file per ADR 0016.
+  Chunk-boundary review caught one BLOCKER (stack_item arglist
+  form silently failed to decode) and one MAJOR (port-by-name
+  monitors silently dropped). Both fixed; M2/M3/NIT folded in.
+  Borrowed type shapes and per-item parsers from
+  `rizer-cluster::process` (existing 23-item prior art);
+  cluster's module stays as-is for now -- consolidation tracked
+  as an open question in the scope doc.
 
-- rizer-instrument-live v0.1 (Layer 5 typed wrapper over
-  `instrument:allocations/0,1` and `instrument:carriers/0,1`).
-  Composes rizer-rpc + rizer-erldist-blocking (control plane)
-  feeding rizer-instrument's static parser. Pure read-only,
-  no remote cleanup needed; sets the template for the rest of
-  the trigger-and-collect family (msacc-live, {c,e,f}prof-live)
-  and runtime-only queries (process-info, system-info,
-  supervisor, ...). 28 unit + 19 golden-ETF + 9 reply-unwrapping
-  + 3 mock-adapter tests; 1 real-OTP integration test (4 origins
-  + 314 carriers observed against mise-pinned OTP 28). No
-  separate oracle file per ADR 0016. Chunk-boundary review
-  found no BLOCKERs; review fixes dropped an unused test seam
-  and clarified the two-step envelope-handling design note for
-  template followers.
+- rizer-msacc-live v0.1 (Layer 5 windowed-sample analogue over
+  msacc BIFs; `sample(duration)` delegates to OTP's self-cleaning
+  `msacc:start(Tmo)`. Window-timeout arithmetic baked into the
+  per-call deadline so long windows do not trip the default
+  envelope. Standalone `start`/`stop`/`reset` deferred -- they
+  flip a global system flag without per-instance ownership.
+  Review caught a sub-ms truncation BLOCKER in `duration_to_ms`).
 
-- rizer-trace-live v0.1 (Layer 5 live tracer wrapping OTP `dbg`
-  with redbug-style guardrails: bounded sessions, recipe
-  builder, naive RPC + graceful Drop cleanup). Composes
-  rizer-rpc + rizer-erldist-blocking (control plane) +
-  rizer-tracer-client + rizer-trace-events (event stream).
-  31 unit + 20 golden-ETF + 3 mock-adapter Drop tests; 2
-  real-OTP integration tests against mise-pinned OTP 28. No
-  separate oracle file per ADR 0016 (adapter-crate carve-out).
-  Chunk-boundary review caught a critical encoding bug:
-  PatternAction was emitting dbg's shorthand atoms (`c`/`x`/`cx`)
-  whose expansions in `dbg.erl:2790-2811` are not what consumers
-  expect (`c` is `caller_trace`, not "count call only"). Fix
-  emits explicit match-spec lists.
+- rizer-instrument-live v0.1 (Layer 5 trigger-and-collect
+  template wrapping `instrument:allocations/0,1` and
+  `:carriers/0,1`; sets the pre-check + pass-through-to-static-
+  parser pattern subsequent live crates follow).
+- rizer-trace-live v0.1 (Layer 5 live tracer wrapping `dbg` with
+  redbug-style guardrails; review caught the dbg shorthand-atom
+  expansion trap per `dbg.erl:2790-2811`).
 
 - rizer-app-resource `vsn` typing widened from
   `Option<String>` to a typed `Vsn` enum
@@ -144,15 +135,17 @@ rizer-elixir-ast, rizer-project-lock.
   rizer-msacc, and rizer-instrument shipped at v0.1.
 - Phase 9.5 live family: rizer-trace-live v0.1 (bedrock
   primitive), rizer-instrument-live v0.1 (trigger-and-
-  collect template), and rizer-msacc-live v0.1 (windowed
-  sample analogue) shipped. Remaining:
+  collect template), rizer-msacc-live v0.1 (windowed
+  sample analogue), and rizer-process-info v0.1 (first
+  runtime-only-query crate, sets the template for the
+  remaining queries) shipped. Remaining:
   rizer-{c,e,f}prof-live (start / stop / collect lifecycle
   over the static parser, requires Rust-side Drop cleanup),
-  runtime-only queries (rizer-process-info,
-  rizer-system-info, rizer-pg, rizer-global,
-  rizer-net-kernel, rizer-supervisor, rizer-app-runtime,
-  rizer-persistent-term), rizer-crashdump-trigger (live
-  trigger + capture, pairs with the resolver).
+  runtime-only queries (rizer-system-info, rizer-pg,
+  rizer-global, rizer-net-kernel, rizer-supervisor,
+  rizer-app-runtime, rizer-persistent-term),
+  rizer-crashdump-trigger (live trigger + capture, pairs
+  with the resolver).
 
 **Multi-OTP fixture infrastructure** -- design and plumbing
 landed in `docs/stewardship/multi-otp-fixtures.md` plus the

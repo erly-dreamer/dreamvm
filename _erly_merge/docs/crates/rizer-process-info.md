@@ -1,7 +1,7 @@
 # rizer-process-info
 
-Status: candidate
-Release: v0.1 (in flight)
+Status: ready
+Release: v0.1
 Layer: 5 (depends on `rizer-symbols`, `rizer-etf`, `rizer-rpc`,
 `rizer-erldist`, `rizer-erldist-blocking`)
 Peer-OTP: 26.0+ (per `docs/stewardship/peer-otp-range.md`
