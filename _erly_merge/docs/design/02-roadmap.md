@@ -274,16 +274,16 @@ Typed `rpc:call(Node, Mod, Fun, Args)` shape on top of
 Per ADR 0002, the state machines are useless without a runner.
 Land one runtime adapter; add others only when forced.
 
-A note on the adapter-crate cadence. Adapter crates do not
-follow the format-crate "scope doc -> skeleton -> body ->
-ADR 0008 oracle -> close" rhythm: there is no wire format to
-pin against OTP at this layer (the state machine already does
-that). The discipline is scope-doc -> skeleton ->
-implementation -> integration test against a real OTP node
-(the live-differential posture ADR 0008 explicitly allows for
-ad-hoc correctness work). The phase-2 reflex of "where is the
-oracle?" does not apply here; the oracle lives one layer down,
-and the adapter's job is only to drive bytes through it.
+A note on the adapter-crate cadence (codified by ADR 0016).
+Adapter crates do not follow the format-crate "scope doc ->
+skeleton -> body -> ADR 0008 oracle -> close" rhythm: there is
+no wire format to pin against OTP at this layer (the state
+machine already does that). The discipline is scope-doc ->
+skeleton -> implementation -> integration test against a real
+OTP node. The phase-2 reflex of "where is the oracle?" does
+not apply here; the oracle lives one layer down, and the
+adapter's job is only to drive bytes through it. ADR 0016 is
+the durable rule; this paragraph is the process aid.
 
 ### `rizer-epmd-blocking`
 
@@ -1092,6 +1092,22 @@ shipping focused primitives with clear shape and purpose.
   resolution. Trigger: a tool that needs "snapshot a misbehaving
   node and analyse" without manual operator intervention.
 
+### Cross-cutting helpers
+
+- **`rizer-anchor`** -- a long-lived "anchor process" primitive
+  for live-family crates that need cleanup tied to dist-channel
+  lifetime. Spawns a tiny supervised loop on a remote BEAM via
+  `rpc:call(Node, erlang, spawn, [Fun])`, links it from the
+  local side over dist, and provides a typed handle the
+  consumer holds to keep remote state alive only as long as
+  the consumer is alive. Closes the kill-9 cleanup gap that
+  `rizer-trace-live` documents as deferred (see that crate's
+  *Out of scope - Deferred* section). Earns its place when a
+  second consumer surfaces -- one consumer (trace-live) is a
+  costume; two is a primitive. Likely consumers: any phase 9.5
+  crate that benefits from "cleanup on dist disconnect" without
+  the OTP 27+ session-based machinery.
+
 ## Phase 11 -- rollout orchestration
 
 ### `rizer-rollout`
@@ -1219,6 +1235,7 @@ crates. See that section for scope and consumer profiles.
 | `rizer-msacc-live`             | 5    | 9.5   | candidate   |
 | `rizer-instrument-live`        | 5    | 9.5   | candidate   |
 | `rizer-trace-live`             | 5    | 9.5   | anticipated |
+| `rizer-anchor`                 | 5    | 9.5   | candidate   |
 | `rizer-process-info`           | 5    | 9.5   | candidate   |
 | `rizer-system-info`            | 5    | 9.5   | candidate   |
 | `rizer-pg`                     | 5    | 9.5   | candidate   |
