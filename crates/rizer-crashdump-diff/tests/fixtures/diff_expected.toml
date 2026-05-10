@@ -1,0 +1,98 @@
+# diff_expected.toml -- per-pair count digest for regression catching.
+# Regenerate via: cargo test --test gen_digest -- generate --nocapture --ignored
+
+[minimal_self]
+memory_count = 0
+process_count_delta = 0
+heap_deltas = 0
+modules_added = 0
+modules_removed = 0
+modules_version_changed = 0
+modules_hot_code_load = 0
+spawned_as_count = 0
+ets_added = 0
+ets_removed = 0
+ets_grew = 0
+ets_shrunk = 0
+slogan_changed = false
+system_version_changed = false
+
+[with_distribution_self]
+memory_count = 0
+process_count_delta = 0
+heap_deltas = 0
+modules_added = 0
+modules_removed = 0
+modules_version_changed = 0
+modules_hot_code_load = 0
+spawned_as_count = 0
+ets_added = 0
+ets_removed = 0
+ets_grew = 0
+ets_shrunk = 0
+slogan_changed = false
+system_version_changed = false
+
+[with_many_processes_self]
+memory_count = 0
+process_count_delta = 0
+heap_deltas = 0
+modules_added = 0
+modules_removed = 0
+modules_version_changed = 0
+modules_hot_code_load = 0
+spawned_as_count = 0
+ets_added = 0
+ets_removed = 0
+ets_grew = 0
+ets_shrunk = 0
+slogan_changed = false
+system_version_changed = false
+
+[minimal_vs_with_distribution]
+memory_count = 9
+process_count_delta = -43
+heap_deltas = 0
+modules_added = 1
+modules_removed = 106
+modules_version_changed = 1
+modules_hot_code_load = 0
+spawned_as_count = 10
+ets_added = 0
+ets_removed = 19
+ets_grew = 0
+ets_shrunk = 0
+slogan_changed = true
+system_version_changed = true
+
+[minimal_vs_with_many_processes]
+memory_count = 5
+process_count_delta = 1500
+heap_deltas = 1
+modules_added = 0
+modules_removed = 0
+modules_version_changed = 6
+modules_hot_code_load = 0
+spawned_as_count = 1
+ets_added = 0
+ets_removed = 0
+ets_grew = 0
+ets_shrunk = 0
+slogan_changed = true
+system_version_changed = false
+
+[with_distribution_vs_with_many_processes]
+memory_count = 9
+process_count_delta = 1543
+heap_deltas = 0
+modules_added = 106
+modules_removed = 1
+modules_version_changed = 1
+modules_hot_code_load = 0
+spawned_as_count = 10
+ets_added = 19
+ets_removed = 0
+ets_grew = 0
+ets_shrunk = 0
+slogan_changed = true
+system_version_changed = true
