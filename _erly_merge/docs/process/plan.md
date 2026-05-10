@@ -28,8 +28,9 @@ crate. Forcing function: `HeapResolver` is already written and
 exercised in rizer-tools; pulling it out prevents drift, lets
 cluster explorers and forensic tools depend on it without
 pulling the whole inspector, and matches the toolbox philosophy
-(focused crate, clear shape). Scope doc lands first per ADR
-0005 readiness; implementation chunks follow.
+(focused crate, clear shape). Scope doc landed
+(`docs/crates/rizer-crashdump-resolver.md`); implementation
+chunks follow.
 
 **Cleanup sweep (mechanical, parallel to crate work).**
 Reclassify "deferred until consumer surfaces" language in

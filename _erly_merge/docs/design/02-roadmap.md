@@ -467,9 +467,9 @@ to a focused sibling crate lets the next tool-builder reuse it.
 View-crate per ADR 0010 (structural computation over already-
 validated heap data); inherits the crashdump oracle. Layer 4
 (consumes `rizer-crashdump`'s `ProcessHeap` / `LiteralArea` /
-`BinaryData`). Trigger: a second consumer outside
-`rizer-crashdump-inspector`, or a tool-builder argues the shape
-is clear enough to ship as focused-but-not-yet-consumed.
+`BinaryData`). Scope doc landed; see
+`docs/crates/rizer-crashdump-resolver.md`. Trigger:
+implementation chunks per the *Now* item in `plan.md`.
 
 ### `rizer-crashdump-diff` (candidate)
 
