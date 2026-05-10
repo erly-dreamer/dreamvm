@@ -6577,3 +6577,35 @@ pub fn gen_crashdump_diff_fixtures() -> Result<(), String> {
     eprintln!("gen-crashdump-diff-fixtures: ok");
     Ok(())
 }
+
+/// Regenerate the rizer-crashdump-resolver digest fixture.
+///
+/// Runs the `gen_digest` test binary's `generate` case (marked
+/// `#[ignore]`) which writes
+/// `crates/rizer-crashdump-resolver/tests/fixtures/resolver_expected.toml`.
+/// No OTP toolchain required; uses the already-committed dump fixtures.
+pub fn gen_crashdump_resolver_fixtures() -> Result<(), String> {
+    let status = Command::new("cargo")
+        .args([
+            "test",
+            "--package",
+            "rizer-crashdump-resolver",
+            "--test",
+            "gen_digest",
+            "--",
+            "generate",
+            "--ignored",
+        ])
+        .status()
+        .map_err(|e| format!("failed to spawn cargo: {e}"))?;
+
+    if !status.success() {
+        return Err(format!(
+            "gen_crashdump_resolver_fixtures failed (exit {})",
+            status.code().unwrap_or(-1)
+        ));
+    }
+
+    eprintln!("gen-crashdump-resolver-fixtures: ok");
+    Ok(())
+}

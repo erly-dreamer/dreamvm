@@ -1,8 +1,8 @@
 //! Digest generator for rizer-crashdump-diff fixture regression tests.
 //!
-//! Run via `cargo xtask gen-crashdump-diff-fixtures` (not yet wired into
-//! xtask -- use `cargo test --test gen_digest -- generate --nocapture`
-//! to regenerate `tests/fixtures/diff_expected.toml`).
+//! Run via `cargo xtask gen-crashdump-diff-fixtures` to regenerate
+//! `tests/fixtures/diff_expected.toml`. The xtask command shells out
+//! to `cargo test --test gen_digest -- generate --ignored`.
 //!
 //! This test is marked `#[ignore]` so it does not run in CI; invoke
 //! explicitly to regenerate the committed digest.
