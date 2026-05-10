@@ -380,6 +380,38 @@ fields is valid per ADR 0012). `Ref` round-trips through a private
 `RefRepr` shape so the `1..=REF_MAX_IDS` invariant on `ids` is
 enforced on deserialize.
 
+## Open questions
+
+1. **Language-aware Pid / Port / Ref display formatting.** The
+   default `Display` for `Pid` writes `<node.id.serial>` with
+   the node atom included; the OTP shell shows local pids as
+   `<0.id.serial>` and Elixir's iex shows `#PID<0.id.serial.0>`.
+   Operators expect their language's format. Today consumers
+   that need this carry their own dialect logic
+   (`rizer-crashdump-inspector`'s engine has a `Dialect` trait
+   doing exactly this, duplicated across every pid-printing
+   tool). Options when a second consumer surfaces:
+   (a) per-dialect format methods on each identity type
+   (`pid.format_erlang()`, `pid.format_elixir()`); (b) a
+   `Dialect` enum + `format` method; (c) a separate
+   `rizer-symbols-display` adapter crate per ADR 0014 (heavier,
+   but matches the adapter pattern when serialization opinions
+   pile up). No commitment yet; the foundation crate stays
+   neutral. Tracked upstream as
+   `~/projects/rizer-tools/docs/design/upstream-wishlist.md`
+   SYM-001.
+2. **Pid construction from crash-dump text.** Crash dumps emit
+   pids as `<0.id.serial>` with no node atom and no creation;
+   `rizer-crashdump` synthesises `creation = 1` and uses the
+   detected `=node:Name` (or `nonode@nohost`) for the node.
+   Whether to expose a `Pid::from_crashdump_text(s, local_node)`
+   convenience constructor here, or keep the parsing inside
+   `rizer-crashdump`'s pid_port module, is open. Today the
+   convention is documented inside `rizer-crashdump`; lifting
+   it to `rizer-symbols` would commit `rizer-symbols` to a
+   crashdump-specific shape that doesn't necessarily belong
+   in a foundation crate. Tracked as wishlist SYM-002.
+
 ## Notes on design choices
 
 Three load-bearing decisions, surfaced briefly because the

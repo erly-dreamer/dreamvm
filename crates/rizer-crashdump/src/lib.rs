@@ -30,6 +30,7 @@ mod types;
 
 pub use error::CrashDumpError;
 pub use index::{AtomHints, SectionIndex, SectionRef};
+pub use parse::term::{parse_heap_entry, parse_inline_term};
 pub use types::{
     AllocatorInfo, AtomTable, BinaryData, CrashDump, CrashDumpHeader, DirtyRunQueue,
     DirtySchedulerInfo, DirtySchedulerType, DistributionSummary, EtsTableEntry, EtsTableSummary,

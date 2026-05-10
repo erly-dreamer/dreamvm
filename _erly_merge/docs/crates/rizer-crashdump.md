@@ -601,6 +601,28 @@ returned at the call site, not persisted.
    without a regeneration recipe (a precedent rizer has
    declined elsewhere). v0.1 ships with regeneration; if
    problems surface, revisit.
+5. **Cross-process heap resolution as a sibling crate.** The
+   rizer-crashdump-inspector engine has a `HeapResolver` that
+   walks every process heap and the literal area to build a
+   global `addr -> HeapEntry` map, then resolves
+   `TermValue::HeapPointer(addr)` recursively. This is genuinely
+   a toolbox primitive -- any tool reading process state needs
+   it -- and is queued as `rizer-crashdump-resolver` (Phase 7.5
+   candidate, see `docs/design/02-roadmap.md`). Whether it lives
+   in this crate or a sibling is the open question. Sibling is
+   the leading shape: per ADR 0010 it's a view crate (structural
+   computation over already-validated heap data), inherits the
+   crashdump oracle, and keeps the format-reader's surface narrow.
+6. **Per-term differential oracle.** The current oracle digests
+   section counts but does not validate per-term decoded shape
+   against `crashdump_viewer:expand_proc_heap_dump/2` (or
+   equivalent). Tag-shape correctness is exercised by 32
+   constructed-input unit tests cited to `erl_process_dump.c`'s
+   encoding rules. A test-only round-trip property (encode a
+   `TermValue` / `HeapEntry`, decode, assert equality) lands as
+   a small follow-on; a fuller per-value differential against
+   `crashdump_viewer` is engineering-bounded and tracked in
+   *Out of scope, Deferred*.
 
 ## Notes on design choices
 

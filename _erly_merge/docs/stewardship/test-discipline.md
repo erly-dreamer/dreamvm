@@ -124,6 +124,27 @@ doc's *Test strategy* section says so explicitly and the *Open
 questions* section names what is needed (typically a probe
 script and a curated scenario list).
 
+## Discipline survives delegated upstream work
+
+When a sister project's agent is told "if blocked, change the
+upstream rizer crate directly to unblock," the deliverable still
+goes through ADR 0005's per-crate readiness checklist before it
+counts as landed. The rizer-crashdump expansion driven by
+`rizer-crashdump-inspector` (the
+`docs/design/upstream-wishlist.md` process) shipped on a feature
+branch with correct *shape* (term decoder, typed projections,
+serde, lazy-parse) but skipped the *discipline*: no scope-doc
+update, no oracle digest extension for the new fields, no
+real-fixture assertions for the new typed projections, and a
+`#![allow(missing_docs)]` shortcut in the term decoder that
+would have failed the readiness checklist. The re-landing on
+main (commits `e94d773` -> `9aca8a4`) walked the full
+checklist per chunk: scope doc updated, oracle extended,
+real-fixture assertions added, public items documented. The
+lesson for future delegated upstream work: the unblocking
+freedom does not waive the readiness bar. A landed-on-feature-
+branch chunk is a draft; main is where the discipline applies.
+
 ## When constructed-input tests are acceptable
 
 A constructed-input test that builds the in-memory shape

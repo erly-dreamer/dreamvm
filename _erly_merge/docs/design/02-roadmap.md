@@ -441,9 +441,47 @@ pinned OTP toolchain. See `docs/crates/rizer-app-resource.md`.
 
 Parser for `erl_crash.dump` files. Full section index, typed
 projections for header, atoms, processes, ports, ETS tables,
-distribution, and memory (all seven fields). Differential oracle
+distribution, memory, schedulers (regular + dirty), allocators,
+timers, proc-stacks, funs, and the term-decoded sections
+(proc-heaps, proc-messages, proc-dictionaries, persistent-terms,
+literals, binary). The term-decoded fields stay lazy by default
+on `from_bytes`; consumers materialise on demand via
+`parse_proc_heap` / `iter_proc_heaps` / friends, or all at once
+with `load_all_terms`. Differential oracle
 (`gen-crashdump-oracle`) against `crashdump_viewer` running the
-pinned OTP. See `docs/crates/rizer-crashdump.md`.
+pinned OTP plus per-section counts for the term sections.
+Optional `serde` feature per ADR 0014. See
+`docs/crates/rizer-crashdump.md`.
+
+### `rizer-crashdump-resolver` (candidate)
+
+Cross-process heap resolver. Builds a global
+`addr -> HeapEntry` map across every process heap and the
+literal area, then resolves `TermValue::HeapPointer(addr)`
+recursively into concrete `TermValue`. The same primitive any
+crash-analysis tool reaches for after the format-reader pass:
+without it, consumers see "this term references heap address
+0xDEADBEEF" but cannot follow the pointer. Currently lives
+embedded in `rizer-crashdump-inspector`'s engine; promoting it
+to a focused sibling crate lets the next tool-builder reuse it.
+View-crate per ADR 0010 (structural computation over already-
+validated heap data); inherits the crashdump oracle. Layer 4
+(consumes `rizer-crashdump`'s `ProcessHeap` / `LiteralArea` /
+`BinaryData`). Trigger: a second consumer outside
+`rizer-crashdump-inspector`, or a tool-builder argues the shape
+is clear enough to ship as focused-but-not-yet-consumed.
+
+### `rizer-crashdump-diff` (candidate)
+
+Compare two `CrashDump` values and emit a delta type:
+process-table diff (added / removed / state-changed processes),
+memory-bucket deltas, ETS-table diff, port diff, atom-table
+diff. Mirrors `rizer-beam-diff`'s shape. Lower priority than
+the resolver because it's two-input and consumers must argue
+why diff is the right primitive vs. timeseries / aggregation.
+View-crate per ADR 0010. Trigger: a consumer that wants
+"compare a healthy dump with a crash dump" or rolling diffs
+across a node's lifetime.
 
 ## Phase 8 -- source analysis foundations
 
@@ -1016,6 +1054,17 @@ shipping focused primitives with clear shape and purpose.
   env, ancestry.
 - **`rizer-persistent-term`** -- read-only persistent_term query.
 
+### Live crash-capture
+
+- **`rizer-crashdump-trigger`** -- safe trigger + capture for
+  remote crash dumps. Connects via `rizer-erldist-blocking`,
+  optionally requests `erlang:halt/1` (operator-controlled
+  scenario), or reads an in-progress dump file by path. Result
+  feeds through `rizer-crashdump` for parsing. Pairs with
+  `rizer-crashdump-resolver` (Phase 7.5) for cross-process
+  resolution. Trigger: a tool that needs "snapshot a misbehaving
+  node and analyse" without manual operator intervention.
+
 ## Phase 11 -- rollout orchestration
 
 ### `rizer-rollout`
@@ -1117,6 +1166,9 @@ crates. See that section for scope and consumer profiles.
 | `rizer-elixir-ast`             | 3    | 8     | anticipated |
 | `rizer-project-lock`           | 4    | 8     | anticipated |
 | `rizer-crashdump`              | 3    | 7.5   | ready (v0.1)                |
+| `rizer-crashdump-resolver`     | 4    | 7.5   | candidate   |
+| `rizer-crashdump-diff`         | 4    | 7.5   | candidate   |
+| `rizer-crashdump-trigger`      | 5    | 9.5   | candidate   |
 | `rizer-trace-events`           | 3    | 9     | ready (v0.1) |
 | `rizer-config`                 | 3    | 9     | v0.1 ready  |
 | `rizer-dets`                   | 2    | 9     | v0.1 ready  |

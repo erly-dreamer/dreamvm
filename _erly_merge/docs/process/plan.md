@@ -90,13 +90,20 @@ rizer-elixir-ast, rizer-project-lock.
   rizer-app-src (.app.src), rizer-beam-disasm (BEAM Code
   chunk -- the largest single gap, multi-week chunk),
   rizer-msacc, rizer-instrument.
+- Crashdump tier (Phase 7.5): rizer-crashdump-resolver
+  (cross-process heap address resolution; promotes the
+  HeapResolver from `rizer-crashdump-inspector`'s engine),
+  rizer-crashdump-diff (compare two CrashDump values --
+  process / memory / ETS deltas; mirrors rizer-beam-diff).
 - Phase 9.5 live family: redbug-style live tracing
   (rizer-trace-live), live profiler triggers
   (rizer-{c,e,f}prof-live, rizer-msacc-live,
   rizer-instrument-live), runtime-only queries
   (rizer-process-info, rizer-system-info, rizer-pg,
   rizer-global, rizer-net-kernel, rizer-supervisor,
-  rizer-app-runtime, rizer-persistent-term).
+  rizer-app-runtime, rizer-persistent-term),
+  rizer-crashdump-trigger (live trigger + capture, pairs
+  with the resolver).
 
 **Cleanup sweep:** existing scope docs use "deferred until
 a consumer surfaces" language for live / control adapters
