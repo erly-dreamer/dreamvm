@@ -278,18 +278,22 @@ Ok(app.clone())`. Atom quoting follows `rizer_symbols::push_atom_name`.
   (rendering is total).
 - `AppResourceError` with all six variants reachable via unit
   tests.
-- Real-fixture corpus: at minimum five committed `.app.src`
-  fixtures under `crates/rizer-app-resource/tests/fixtures/`,
-  each from a different OTP application class:
+- Real-fixture corpus: committed `.app.src` fixtures under
+  `crates/rizer-app-resource/tests/fixtures/`, each exercising
+  a distinct shape:
   - `kernel.app.src` (the most-used application; large
     `modules` list; explicit `mod` callback).
   - `stdlib.app.src` (library application; no `mod`
     callback).
   - `sasl.app.src` (uses `start_phases`).
   - `runtime_tools.app.src` (small, recent).
-  - A hand-crafted minimal fixture exercising every
-    `AppResourceError` variant that the OTP corpus does not
-    hit.
+  - `minimal_invalid.app.src` (hand-crafted; exercises
+    `AppResourceError` variants the OTP corpus does not hit).
+  - `rebar3_style.app.src` (synthetic; exercises the rebar3
+    `vsn` directive shapes -- `Vsn::Vcs` is the variant
+    pinned by the fixture's `{vsn, git}`. The remaining
+    directive shapes -- `Cmd`, `File`, `VcsTagged` --
+    are exercised by hand-built unit-test terms).
   Fixtures regenerate via `cargo xtask gen-app-resource-fixtures`
   copying from `~/github/erlang/otp/lib/*/src/*.app.src` against
   the `mise.toml`-pinned OTP toolchain.

@@ -317,6 +317,19 @@ fn happy_vsn_placeholder() {
 }
 
 #[test]
+fn happy_vsn_charlist_form_routes_to_literal() {
+    // rebar3 accepts `{vsn, "git"}` (charlist form) and resolves
+    // it as the atom `git` via list_to_existing_atom/1. The parser
+    // cannot disambiguate from "literal version string" without the
+    // atom table; both shapes surface as Vsn::Literal. This test
+    // pins the deliberate behaviour so a future change has to
+    // confront the design choice.
+    let term = app_tuple("foo", vec![kv("vsn", charlist("git"))]);
+    let app = from_term(&term).expect("charlist-form vsn parses as Literal");
+    assert_eq!(app.vsn, Some(Vsn::Literal("git".to_string())));
+}
+
+#[test]
 fn happy_vsn_vcs_atom() {
     // rebar3 `{vsn, git}` -- bare VCS directive atom.
     let term = app_tuple(

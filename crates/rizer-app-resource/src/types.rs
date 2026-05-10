@@ -109,6 +109,17 @@ pub struct ModCallback {
 pub enum Vsn {
     /// A literal version string (or Mix-style placeholder like
     /// `"%VSN%"` -- the parser does not interpret placeholders).
+    ///
+    /// Note: rebar3 also accepts a charlist like `"git"` in the
+    /// `vsn` slot and resolves it as the VCS directive atom `git`
+    /// via `list_to_existing_atom/1` (per
+    /// `~/github/erlang/rebar3/apps/rebar/src/rebar_utils.erl::vcs_vsn_cmd/3`
+    /// lines 787-797). The parser cannot distinguish "literal
+    /// version string that happens to look like a VCS name" from
+    /// "VCS directive in charlist form" without the atom table; it
+    /// surfaces both as [`Vsn::Literal`]. Tool builders that need
+    /// VCS-directive awareness should treat short literals matching
+    /// known VCS names as ambiguous.
     Literal(String),
     /// A bare VCS directive atom (`git`, `hg`, `semver`, ...).
     /// rebar3 resolves these by querying the VCS at build time.
