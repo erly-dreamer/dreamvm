@@ -34,6 +34,11 @@ pub use event::{
 };
 pub use frame::{Frame, Frames};
 
+// Re-export the ETF decode error so consumers matching on
+// `TraceError::Etf(e)` can name the inner type without a direct dep on
+// `rizer-etf`.
+pub use rizer_etf::DecodeError as EtfDecodeError;
+
 /// Iterate the binary file framing without ETF decoding.
 ///
 /// Errors are per-frame: a malformed frame returns `Err(TraceError)` and the
@@ -47,6 +52,17 @@ pub fn frames(bytes: &[u8]) -> Frames<'_> {
 /// Pure; never panics on user input. All error cases surface as
 /// `Err(TraceError)`.
 pub fn parse_event(term: rizer_etf::Term) -> Result<TraceEvent, TraceError> {
+    parse::parse_event(term)
+}
+
+/// Decode a single Op==0 frame body (raw ETF bytes including the 131
+/// version prefix) directly into a typed `TraceEvent`.
+///
+/// Convenience for streaming consumers (`rizer-tracer-client` and friends)
+/// that have already framed the body and would otherwise have to call
+/// `rizer_etf::decode_with_prefix` themselves and re-wrap the error.
+pub fn decode_event(body: &[u8]) -> Result<TraceEvent, TraceError> {
+    let term = rizer_etf::decode_with_prefix(body)?;
     parse::parse_event(term)
 }
 

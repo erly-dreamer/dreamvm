@@ -30,14 +30,10 @@ pub use client::{TracerClient, connect};
 pub use error::TracerError;
 
 // Re-export the event types from rizer-trace-events so consumers do not need
-// to depend on that crate directly.
+// to depend on that crate directly. `EtfDecodeError` is also re-exported
+// for consumers matching on `TraceError::Etf(e)`.
 pub use rizer_trace_events::{
-    ExceptionClass, GcInfo, Mfa, MfaArgs, PortRunningWhat, SendTarget, SeqEndpoint, SeqLabel,
-    SeqSerial, SeqTraceInfo, SeqTraceMessage, Timestamp, TraceError, TraceEvent, TraceEventKind,
-    TraceMessage, Tracee,
+    EtfDecodeError, ExceptionClass, GcInfo, Mfa, MfaArgs, PortRunningWhat, SendTarget, SeqEndpoint,
+    SeqLabel, SeqSerial, SeqTraceInfo, SeqTraceMessage, Timestamp, TraceError, TraceEvent,
+    TraceEventKind, TraceMessage, Tracee,
 };
-
-// Re-export the ETF decode error so consumers matching on
-// `TraceError::Etf(e)` can name the inner error without taking a direct
-// dep on `rizer-etf`.
-pub use rizer_etf::DecodeError as EtfDecodeError;

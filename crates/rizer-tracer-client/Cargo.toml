@@ -12,5 +12,4 @@ description = "Live streaming adapter over rizer-trace-events for dbg:trace_clie
 
 [dependencies]
 rizer-trace-events = { path = "../rizer-trace-events" }
-rizer-etf = { path = "../rizer-etf" }
 thiserror = { workspace = true }

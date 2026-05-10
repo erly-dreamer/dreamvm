@@ -95,9 +95,7 @@ impl<R: Read> TracerClient<R> {
                     )));
                 }
 
-                let term = rizer_etf::decode_with_prefix(&self.body_buf[..size_usize])
-                    .map_err(|e| TracerError::Trace(rizer_trace_events::TraceError::Etf(e)))?;
-                rizer_trace_events::parse_event(term)
+                rizer_trace_events::decode_event(&self.body_buf[..size_usize])
                     .map(Some)
                     .map_err(TracerError::Trace)
             }

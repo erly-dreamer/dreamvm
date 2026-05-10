@@ -314,18 +314,10 @@ panics on user input or socket bytes.
   slice-mode iterator belongs in rizer-trace-events;
   consumers that want it depend on that crate directly.
   This crate exposes only the streaming surface.
-- **Direct `rizer-etf` dep despite trace-events being the
-  primary upstream.** rizer-trace-events exposes
-  `parse_event(Term)` (post-decode) and `frames(&[u8])`
-  (pre-decode iterator over slices), but no mid-level
-  "decode this body slice into an event" helper. After
-  reading a frame body from the streaming source we need
-  to call `rizer_etf::decode_with_prefix` then
-  `parse_event`. We could lobby for a
-  `decode_and_parse(bytes: &[u8]) -> Result<TraceEvent,
-  TraceError>` helper in trace-events; for v0.1 the direct
-  ETF dep is the cleanest cut. Layer 4 -> Layer 2 is
-  permitted (ADR 0009 same-layer-DAGs amends ADR 0001 to
-  allow non-cyclic descents). `EtfDecodeError` is re-
-  exported so consumers do not need to add a direct
-  rizer-etf dep of their own.
+- **Single upstream (rizer-trace-events).**
+  `rizer-trace-events::decode_event(body: &[u8])` is the
+  mid-level helper this crate uses to turn a framed body
+  into a typed event. The crate has no direct `rizer-etf`
+  dep; `EtfDecodeError` is re-exported transitively so
+  consumers matching on `TraceError::Etf(e)` can still
+  name the inner type without their own ETF dep.
