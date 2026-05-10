@@ -4852,3 +4852,357 @@ pub fn gen_project_probe_oracle() -> Result<(), String> {
     eprintln!("gen-project-probe-oracle: done");
     Ok(())
 }
+
+// ===========================================================================
+// xref fixtures + oracle (rizer-xref)
+// ===========================================================================
+//
+// gen-xref-fixtures  -- erlc-compiles three demo modules to .beam files.
+// gen-xref-oracle    -- runs OTP xref:m/1 via an escript, emits xref_oracle.toml.
+
+const XREF_FIXTURE_DIR_REL: &str = "crates/rizer-xref/tests/fixtures";
+const XREF_ORACLE_REL: &str = "crates/rizer-xref/tests/fixtures/xref_oracle.toml";
+
+/// Erlang escript that compiles the demo modules to .beam files.
+///
+/// Arguments: DestDir
+/// It writes xref_demo_main.beam, xref_demo_util.beam, xref_demo_dep.beam
+/// into DestDir.
+const XREF_FIXTURE_GEN_ERL: &str = r#"#!/usr/bin/env escript
+%%! -noshell
+main([DestDir]) ->
+    Sources = [
+        {"xref_demo_main.erl",    demo_main_src()},
+        {"xref_demo_util.erl",    demo_util_src()},
+        {"xref_demo_dep.erl",     demo_dep_src()}
+    ],
+    lists:foreach(fun({Name, Src}) ->
+        SrcPath = filename:join(DestDir, Name),
+        ok = file:write_file(SrcPath, Src),
+        case compile:file(SrcPath, [debug_info, {outdir, DestDir}]) of
+            {ok, _Mod} ->
+                io:format("compiled ~s~n", [Name]);
+            error ->
+                io:format(standard_error, "compile failed: ~s~n", [Name]),
+                halt(1);
+            {error, Errors, _Warnings} ->
+                io:format(standard_error, "compile errors ~s: ~p~n", [Name, Errors]),
+                halt(1)
+        end
+    end, Sources).
+
+demo_main_src() ->
+    "-module(xref_demo_main).\n"
+    "-export([start/0, helper/1, unused_export/0]).\n"
+    "\n"
+    "start() ->\n"
+    "    R = xref_demo_util:double(21),\n"
+    "    xref_demo_dep:run(),\n"
+    "    xref_demo_dep:legacy(),\n"
+    "    L = lists:reverse([1,2,3]),\n"
+    "    A = erlang:atom_to_list(foo),\n"
+    "    {R, L, A}.\n"
+    "\n"
+    "helper(X) ->\n"
+    "    xref_demo_main:does_not_exist(X, bar).\n"
+    "\n"
+    "unused_export() ->\n"
+    "    ok.\n".
+
+demo_util_src() ->
+    "-module(xref_demo_util).\n"
+    "-export([double/1, triple/1, quadruple/1]).\n"
+    "\n"
+    "double(X)    -> X * 2.\n"
+    "triple(X)    -> X * 3.\n"
+    "quadruple(X) -> X * 4.\n".
+
+demo_dep_src() ->
+    "-module(xref_demo_dep).\n"
+    "-export([run/0, legacy/0]).\n"
+    "-deprecated([{legacy, 0}]).\n"
+    "\n"
+    "run()    -> ok.\n"
+    "legacy() -> ok.\n".
+"#;
+
+/// Erlang escript that loads all three fixture .beam files into one xref
+/// session and runs the analysis queries that correspond to what our
+/// Rust analyze() function computes. Emits one tab-separated line per module:
+///   module\tdeprecated_mfas\tundefined_mfas\tunused_export_mfas
+///
+/// Each mfa list is semicolon-separated, each mfa is "M:F/A".
+///
+/// Note: we add the three analysed modules into xref and treat no code path
+/// as the "library" (so calls to lists:reverse etc. appear as undefined in
+/// the oracle). The Rust test supplies a LibraryModule for lists/1 which
+/// filters those out. The oracle therefore records the raw xref output; the
+/// Rust test only asserts that oracle undefined entries appear in our output
+/// (subset check), not exact equality, which accommodates the library filter.
+const XREF_ORACLE_ERL: &str = r#"#!/usr/bin/env escript
+%%! -noshell
+main([FixtureDir]) ->
+    Modules = ["xref_demo_main", "xref_demo_util", "xref_demo_dep"],
+    BeamPaths = [filename:join(FixtureDir, M ++ ".beam") || M <- Modules],
+
+    {ok, XS} = xref:start([]),
+    try
+        xref:set_default(XS, [{warnings, false}]),
+        lists:foreach(fun(P) ->
+            {ok, _} = xref:add_module(XS, P, [{warnings, false}])
+        end, BeamPaths),
+
+        %% Collect per-analysis results for the whole set.
+        {ok, UndefinedRaw}    = xref:analyze(XS, undefined_functions),
+        {ok, UnusedExports}   = xref:analyze(XS, exports_not_used),
+        {ok, DeprecatedRaw}   = xref:analyze(XS, deprecated_functions),
+
+        lists:foreach(fun(ModName) ->
+            ModAtom = list_to_atom(ModName),
+            Undefined  = [MFA || {M,_,_} = MFA <- UndefinedRaw,  M =:= ModAtom],
+            Unused     = [MFA || {M,_,_} = MFA <- UnusedExports,  M =:= ModAtom],
+            Deprecated = [MFA || {M,_,_} = MFA <- DeprecatedRaw, M =:= ModAtom],
+            io:format("~s\t~s\t~s\t~s~n", [
+                ModName,
+                encode_mfa_list(Deprecated),
+                encode_mfa_list(Undefined),
+                encode_mfa_list(Unused)
+            ])
+        end, Modules)
+    after
+        xref:stop(XS)
+    end.
+
+encode_mfa_list([]) -> "";
+encode_mfa_list(MFAs) ->
+    Parts = lists:map(fun({M, F, A}) ->
+        lists:flatten(io_lib:format("~w:~w/~w", [M, F, A]))
+    end, MFAs),
+    string:join(Parts, ";").
+"#;
+
+/// Compile the three xref demo modules to .beam files.
+pub fn gen_xref_fixtures() -> Result<(), String> {
+    let xtask_dir = xtask_dir();
+    let workspace_root = xtask_dir
+        .parent()
+        .and_then(|p| p.parent())
+        .ok_or("could not determine workspace root from xtask CARGO_MANIFEST_DIR")?
+        .to_path_buf();
+
+    let fixtures_dir = workspace_root.join(XREF_FIXTURE_DIR_REL);
+    fs::create_dir_all(&fixtures_dir)
+        .map_err(|e| format!("creating {}: {e}", fixtures_dir.display()))?;
+
+    let release = otp_release()?;
+    let tmpdir = tempfile::tempdir().map_err(|e| format!("creating temp dir: {e}"))?;
+
+    let script_path = tmpdir.path().join("gen_xref_fixtures.erl");
+    fs::write(&script_path, XREF_FIXTURE_GEN_ERL)
+        .map_err(|e| format!("writing fixture gen script: {e}"))?;
+
+    let fixtures_str = fixtures_dir
+        .to_str()
+        .ok_or("non-UTF-8 fixtures path")?
+        .to_string();
+
+    eprintln!(
+        "gen-xref-fixtures: compiling demo modules to {} ...",
+        fixtures_dir.display()
+    );
+
+    let status = Command::new("escript")
+        .arg(&script_path)
+        .arg(&fixtures_str)
+        .current_dir(tmpdir.path())
+        .status()
+        .map_err(|e| format!("spawning escript: {e}"))?;
+
+    if !status.success() {
+        return Err(format!(
+            "escript exited non-zero (exit {})",
+            status.code().unwrap_or(-1)
+        ));
+    }
+
+    let beams = [
+        "xref_demo_main.beam",
+        "xref_demo_util.beam",
+        "xref_demo_dep.beam",
+    ];
+    for b in &beams {
+        let path = fixtures_dir.join(b);
+        if !path.exists() {
+            return Err(format!("expected fixture not produced: {}", path.display()));
+        }
+        eprintln!("  wrote {}", path.display());
+    }
+
+    eprintln!("gen-xref-fixtures: done (OTP {release})");
+    Ok(())
+}
+
+/// Regenerate the rizer-xref differential oracle.
+///
+/// Runs OTP `xref:m/1` via an escript against each fixture .beam and
+/// writes `xref_oracle.toml`.
+///
+/// Oracle TOML schema:
+///   [[entry]]
+///   module        -- module name (string)
+///   deprecated    -- [["M", "F", A], ...]  (xmfa triples)
+///   undefined     -- [["M", "F", A], ...]
+///   unused_exports -- [["M", "F", A], ...]
+pub fn gen_xref_oracle() -> Result<(), String> {
+    let xtask_dir = xtask_dir();
+    let workspace_root = xtask_dir
+        .parent()
+        .and_then(|p| p.parent())
+        .ok_or("could not determine workspace root from xtask CARGO_MANIFEST_DIR")?
+        .to_path_buf();
+
+    let fixtures_dir = workspace_root.join(XREF_FIXTURE_DIR_REL);
+    let oracle_path = workspace_root.join(XREF_ORACLE_REL);
+
+    let modules = ["xref_demo_main", "xref_demo_util", "xref_demo_dep"];
+
+    for m in &modules {
+        let beam = fixtures_dir.join(format!("{m}.beam"));
+        if !beam.exists() {
+            return Err(format!(
+                "fixture {} missing; run `cargo xtask gen-xref-fixtures` first",
+                beam.display()
+            ));
+        }
+    }
+
+    let release = otp_release()?;
+    let tmpdir = tempfile::tempdir().map_err(|e| format!("creating temp dir: {e}"))?;
+
+    let script_path = tmpdir.path().join("gen_xref_oracle.erl");
+    fs::write(&script_path, XREF_ORACLE_ERL)
+        .map_err(|e| format!("writing oracle gen script: {e}"))?;
+
+    let fixtures_str = fixtures_dir
+        .to_str()
+        .ok_or("non-UTF-8 fixtures path")?
+        .to_string();
+
+    let out = Command::new("escript")
+        .arg(&script_path)
+        .arg(&fixtures_str)
+        .current_dir(tmpdir.path())
+        .output()
+        .map_err(|e| format!("spawning escript: {e}"))?;
+
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("oracle escript exited non-zero: {}", stderr.trim()));
+    }
+
+    let stdout =
+        String::from_utf8(out.stdout).map_err(|e| format!("oracle output not UTF-8: {e}"))?;
+
+    let mut entries: Vec<XrefOracleEntry> = Vec::new();
+
+    for line in stdout.lines().filter(|l| !l.is_empty()) {
+        let parts: Vec<&str> = line.split('\t').collect();
+        if parts.len() != 4 {
+            return Err(format!(
+                "oracle output line has {} fields, expected 4: {line:?}",
+                parts.len()
+            ));
+        }
+        let module = parts[0].to_string();
+        let deprecated = parse_mfa_list(parts[1])?;
+        let undefined = parse_mfa_list(parts[2])?;
+        let unused_exports = parse_mfa_list(parts[3])?;
+        entries.push(XrefOracleEntry {
+            module,
+            deprecated,
+            undefined,
+            unused_exports,
+        });
+    }
+
+    if entries.len() != modules.len() {
+        return Err(format!(
+            "expected {} oracle entries, got {} -- stdout: {}",
+            modules.len(),
+            entries.len(),
+            stdout.trim()
+        ));
+    }
+
+    let header = format!(
+        "# xref_oracle.toml -- committed differential oracle for rizer-xref\n\
+         #\n\
+         # DO NOT HAND-EDIT. Regenerate with:\n\
+         #   cargo xtask gen-xref-fixtures\n\
+         #   cargo xtask gen-xref-oracle\n\
+         #\n\
+         # OTP release: {release}\n\
+         # Fixtures:    crates/rizer-xref/tests/fixtures/\n\
+         #\n\
+         # Schema:\n\
+         #   [[entry]]\n\
+         #   module        -- module name\n\
+         #   deprecated    -- [[M, F, A], ...] xmfa triples deprecated and called\n\
+         #   undefined     -- [[M, F, A], ...] xmfa triples that are undefined\n\
+         #   unused_exports -- [[M, F, A], ...] exports not used by any analysed module\n",
+    );
+
+    let count = entries.len();
+    let body = toml::to_string(&XrefOracleFile { entry: entries })
+        .map_err(|e| format!("serialising oracle TOML: {e}"))?;
+    write_oracle_file(&oracle_path, &header, &body)?;
+
+    eprintln!(
+        "gen-xref-oracle: wrote {count} oracle entries to {} (OTP {release})",
+        oracle_path.display()
+    );
+    Ok(())
+}
+
+#[derive(Serialize)]
+struct XrefOracleFile {
+    entry: Vec<XrefOracleEntry>,
+}
+
+#[derive(Serialize)]
+struct XrefOracleEntry {
+    /// Module name.
+    module: String,
+    /// [M, F, A] triples that are deprecated and called.
+    deprecated: Vec<Vec<String>>,
+    /// [M, F, A] triples that are undefined (not in analysed set, library, or BIFs).
+    undefined: Vec<Vec<String>>,
+    /// [M, F, A] triples that are exported but not imported by any analysed module.
+    unused_exports: Vec<Vec<String>>,
+}
+
+/// Parse a semicolon-separated list of "M:F/A" strings into [[M, F, A]] triples.
+/// Empty string returns empty vec.
+fn parse_mfa_list(s: &str) -> Result<Vec<Vec<String>>, String> {
+    if s.is_empty() {
+        return Ok(Vec::new());
+    }
+    s.split(';')
+        .map(|mfa| {
+            // Format: "M:F/A"
+            let colon = mfa
+                .rfind(':')
+                .ok_or_else(|| format!("no ':' in mfa {mfa:?}"))?;
+            let slash = mfa
+                .rfind('/')
+                .ok_or_else(|| format!("no '/' in mfa {mfa:?}"))?;
+            if slash <= colon {
+                return Err(format!("bad mfa format {mfa:?}"));
+            }
+            let m = mfa[..colon].to_string();
+            let f = mfa[colon + 1..slash].to_string();
+            let a = mfa[slash + 1..].to_string();
+            Ok(vec![m, f, a])
+        })
+        .collect()
+}

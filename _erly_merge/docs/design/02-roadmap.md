@@ -821,24 +821,26 @@ shapes the graph is built over.
 **Consumer profile:** dead-code finders, reachability checkers,
 HCR impact tools, the entry point into any dataflow analysis.
 
-### `rizer-xref`
+### `rizer-xref` (v0.1 ready, modules-mode)
 
-Cross-reference analysis: undefined function calls, unused
-exports, module dependency graph. OTP's built-in `xref` module
-does this but is awkward to drive programmatically and requires
-a running OTP node. A clean Rust implementation on top of
-rizer-beam-format gives the same results statically. Can be
-fully functional without rizer-types; rizer-callgraph provides
-a richer traversal basis when available. Reference:
-`lib/tools/src/xref.erl`, `xref_base.erl`.
+Cross-reference analysis. v0.1 ships modules-mode (the
+NoDebugInfoResult path of OTP `xref:m/1`): undefined functions,
+unused exports, deprecated-and-called functions, module call
+graph -- all from `ExpT` / `ImpT` / `Attr` chunks alone, no
+AST walking. Functions-mode (per-call-site analysis with
+locals_not_used, undefined_function_calls with caller info,
+etc.) is deferred to v0.2 once `rizer-erl-ast` walking is
+wired in. Differential oracle drives OTP `xref:analyze/2`
+against committed multi-module BEAM fixtures. See
+`docs/crates/rizer-xref.md`.
 
 **Depends on:** `rizer-beam-format`, `rizer-symbols`,
-`rizer-diagnostics`. Optionally layers on `rizer-callgraph`
-for richer traversal.
+`rizer-etf` (for the deprecated attribute term). v0.2 will
+add `rizer-erl-ast`.
 
 **Consumer profile:** build tools, CI quality gates, linters,
-anyone who wants to know what calls what across a codebase
-without spinning up an OTP node.
+release-readiness gates, anyone who wants to know what calls
+what across a codebase without spinning up an OTP node.
 
 ### `rizer-types`
 
@@ -977,7 +979,7 @@ crates. See that section for scope and consumer profiles.
 | `rizer-project-probe`          | 4    | 9     | v0.1 ready  |
 | `rizer-diagnostics`            | 2    | 10    | v0.1 ready  |
 | `rizer-callgraph`              | 5    | 10    | v0.1 ready  |
-| `rizer-xref`                   | 5    | 10    | anticipated |
+| `rizer-xref`                   | 5    | 10    | v0.1 ready  |
 | `rizer-types`                  | 5    | 10    | anticipated |
 | `rizer-typesig` ...            | 5+   | 10    | anticipated |
 | `rizer-rollout`                | 9    | 11    | anticipated |

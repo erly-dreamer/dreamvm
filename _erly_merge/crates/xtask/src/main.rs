@@ -168,6 +168,17 @@
 //!                              against each fixture directory. Emits a
 //!                              per-table TOML digest plus a directory
 //!                              summary. See ADR 0008 / 0010.
+//!   gen-xref-fixtures          Compile the rizer-xref demo Erlang modules
+//!                              (xref_demo_main, xref_demo_util, xref_demo_dep)
+//!                              to .beam files under
+//!                              `crates/rizer-xref/tests/fixtures/`. Requires
+//!                              OTP (`erlc`) on PATH (pinned via `mise.toml`).
+//!   gen-xref-oracle            Regenerate the rizer-xref differential oracle
+//!                              by running OTP `xref:m/1` against each fixture
+//!                              .beam. Writes `xref_oracle.toml` under
+//!                              `crates/rizer-xref/tests/fixtures/`. Requires
+//!                              OTP (`escript`) on PATH (pinned via `mise.toml`).
+//!                              See ADR 0008.
 //!   gen-project-probe-oracle   Regenerate the rizer-project-probe differential
 //!                              oracle by running `mix deps.tree --format=plain`,
 //!                              `rebar3 tree`, `gleam deps tree`, and
@@ -226,6 +237,8 @@ fn main() {
         Some("gen-fprof-fixtures") => exit_on_err(oracle::gen_fprof_fixtures()),
         Some("gen-fprof-oracle") => exit_on_err(oracle::gen_fprof_oracle()),
         Some("gen-project-probe-oracle") => exit_on_err(oracle::gen_project_probe_oracle()),
+        Some("gen-xref-fixtures") => exit_on_err(oracle::gen_xref_fixtures()),
+        Some("gen-xref-oracle") => exit_on_err(oracle::gen_xref_oracle()),
         Some(unknown) => {
             eprintln!("unknown subcommand: {unknown}");
             usage();
@@ -256,7 +269,8 @@ fn usage() {
          gen-core-erlang-oracle, gen-crashdump-oracle, gen-gleam-cache-fixtures, \
          gen-trace-events-fixtures, gen-trace-events-oracle, \
          gen-mnesia-fixtures, gen-mnesia-oracle, gen-ttb-fixtures, gen-ttb-oracle, \
-         gen-fprof-fixtures, gen-fprof-oracle, gen-project-probe-oracle"
+         gen-fprof-fixtures, gen-fprof-oracle, gen-project-probe-oracle, \
+         gen-xref-fixtures, gen-xref-oracle"
     );
 }
 
@@ -379,6 +393,7 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("rizer-erldist-blocking", 5),
         ("rizer-code-server-model", 5),
         ("rizer-callgraph", 5),
+        ("rizer-xref", 5),
         // Layer 6: cluster introspection toolkit.
         ("rizer-cluster", 6),
         // Layer 7: HCR safety analyzer.

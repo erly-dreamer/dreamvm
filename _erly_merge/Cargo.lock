@@ -1541,6 +1541,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "rizer-xref"
+version = "0.0.0"
+dependencies = [
+ "rizer-beam-format",
+ "rizer-etf",
+ "rizer-symbols",
+ "serde",
+ "thiserror",
+ "toml 0.8.23",
+]
+
+[[package]]
 name = "rowan"
 version = "0.16.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
