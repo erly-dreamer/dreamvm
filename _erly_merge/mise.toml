@@ -1,3 +1,4 @@
+# vim: ft=toml.jinja2
 # mise project config: pins the BEAM-side toolchain versions so
 # differential tests, fixture regeneration, and oracle generation
 # all run against a known reference implementation.
