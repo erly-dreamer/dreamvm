@@ -567,26 +567,37 @@ I/O). Std-only plus `rizer-symbols`, `rizer-etf`,
 ## Open questions
 
 1. **Consolidation with `rizer-cluster::process`.** The
-   cluster crate's `process.rs` currently typed 23 of the
-   41 items in a sans-io shape (returns
+   cluster crate's `process.rs` typed 23 of the 41 items in
+   a sans-io shape (returns
    `(PendingId, DistMessage, ReplyParser<T>)` triples for
    composition with cluster's other introspection verbs).
    This crate ships a focused, I/O-driving wrapper covering
-   all 41 items. Consolidation is desirable -- having two
-   `ProcessInfo` types in the workspace is a smell -- but
-   not at v0.1: cluster's surface is in active use, the
-   sans-io vs I/O-driving shapes serve different consumer
-   profiles, and the layer rule (`rizer-cluster` is layer 6,
-   this crate is layer 5) means cluster could depend on us
-   when consolidation lands. Earns its place when a
-   consumer pushes back on the duplication, or when
-   cluster's process module needs a feature that exists
-   only here. The likely shape: cluster's process module
-   becomes a thin re-export + sans-io builder layer over
-   `rizer-process-info`.
+   all 41 items. The naming asymmetry alone signals where
+   the consolidation goes: this crate's `MonitorTarget`,
+   `Mfa` + `MfaLocation` (split for the
+   integer-arity-vs-located-frame distinction surfaced by
+   the chunk-boundary review), `LinkTarget`, and typed
+   `GarbageCollection` / `MaxHeapSize` are sharper than
+   cluster's `MonitorInfo` / `ProcessInfoMfa` / raw-Term
+   garbage_collection. Cluster's `process.rs` also covers
+   `registered/0`, `whereis/1`, and `is_process_alive/1`,
+   which the scope decision here intentionally declined --
+   their natural home is `rizer-global` / cluster-name-
+   services per the roadmap. Trigger to act:
+   `rizer-system-info` lands (next phase-9.5 pick) and
+   reuses the same Adapter / encoder / decoder pattern,
+   making the duplicated-shape cost visible to a third
+   consumer; at that point the consolidation is a focused
+   refactor (cluster delegates to `rizer-process-info`
+   for the typed shapes and per-item parsers) rather than
+   a "someday" item. Layer rule already permits the move
+   (cluster is layer 6, this crate is layer 5).
 2. **Per-item peer-OTP guards.** See *Deferred* section.
    Worth the extra round-trip-free check? Lands when
-   `rizer-system-info` exists.
+   `rizer-system-info` exists -- which is the next
+   phase-9.5 pick per `docs/process/plan.md` *Now*, so
+   this question becomes implementable rather than blocked
+   on the sibling crate's existence.
 3. **`processes/0` filter / paginated variants.** A
    100k-process node returns a 100k-element list, often
    only to be discarded after one client-side filter pass.

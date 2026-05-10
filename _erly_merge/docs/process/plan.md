@@ -222,16 +222,19 @@ runs.
   variant is per-function. Per-position exposure lands when
   `rizer-types` provides typed-lattice support. Details in
   `docs/crates/rizer-spec-diff.md` Deferred section.
-- **Real-OTP test-fixture readiness check.** Both
-  `rizer-cluster/tests/realotp.rs` and
-  `rizer-trace-live/tests/realotp.rs` use a fixed
-  `thread::sleep` (500-800ms) to wait for the spawned `erl`
-  node to register with EPMD before connecting. Brittle on CI
-  under load. A workspace-wide helper that polls
-  `epmd -names` or attempts a TCP connect with backoff would
-  be more robust. Earns its place when CI flakes on the
-  current pattern, or when a third realotp fixture surfaces
-  the same shape.
+- **Real-OTP test-fixture readiness helper.** Five crates now
+  use a fixed `thread::sleep` (500-800ms) waiting for the
+  spawned `erl` node to register with EPMD before connecting:
+  `rizer-cluster`, `rizer-trace-live`, `rizer-instrument-live`,
+  `rizer-msacc-live`, `rizer-process-info`. The
+  third-realotp-fixture trigger documented earlier has cleared
+  twice over; the duplicated `EpmdGuard` / `OtpNodeGuard`
+  pattern is the larger smell. Promoted from open-question to
+  active work: a workspace-wide test-only helper crate (likely
+  `rizer-otp-test-harness` or similar) consolidates the boot +
+  poll-until-ready + cleanup primitives. Earns the focused
+  chunk before the next phase-9.5 crate copies the pattern a
+  sixth time.
 
 Crate-specific open questions live in the *Open questions*
 section of each crate's scope doc under `docs/crates/`. Pull
