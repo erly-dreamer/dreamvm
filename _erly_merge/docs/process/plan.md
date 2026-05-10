@@ -23,83 +23,73 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Shared `MockAdapter` for `rizer-otp-harness` (plus
-`expected_otp_release()` ride-along).** Lift the
-`RecordingAdapter` / `extract_alias` / `build_live_with_replies`
-helper that six phase-9.5 crates (rizer-process-info,
-rizer-system-info, rizer-app-runtime, rizer-trace-live,
-rizer-instrument-live, rizer-msacc-live) duplicate across
-two-to-three test files (~270 LOC per crate, ~1620 LOC total)
-into a `mock` module on `rizer-otp-harness`, gated behind a
-`mock` cargo feature so production realotp tests do not pull
-it. Also lift the `expected_otp_release()` helper that three
-crates hardcode as `s.starts_with("28")` -- same change, same
-feature gate.
+**rizer-pg v0.1 (fourth phase-9.5 runtime-only-query crate).**
+Typed live wrapper over the `pg` (process groups) introspection
+surface: `pg:which_groups/0,1`, `pg:get_members/1,2`,
+`pg:get_local_members/1,2`, `pg:which_local_groups/0,1`.
+Two consumer profiles pull hardest:
 
-Why now (not after rizer-pg): the trigger fired with
-rizer-app-runtime's landing. Doing this before `rizer-pg`
-keeps the sweep at six consumers; doing it after means seven
-consumers and an extra ~270 LOC of duplicated test
-infrastructure to delete.
+- The cluster explorer wants a one-stop view of which process
+  groups exist on a node and who is in them, with per-scope
+  filtering.
+- A diagnostic that maps misbehaving traffic to its pg-group
+  members (e.g. for distributed broadcast / pub-sub bugs).
 
-Approach:
-
-- Update `rizer-otp-harness`'s scope doc to document the
-  `mock` feature, the public surface (`MockAdapter`
-  trait-or-struct, helpers), and the per-consumer migration
-  recipe.
-- Land the harness changes in one commit.
-- Sweep the six consumers in a second commit (or one
-  consumer per commit if the changes diverge -- judgment
-  call when implementing).
-- Plan sync in a third commit.
-
-Behavioural invariant: the helpers must be precisely
-equivalent across consumers -- if a real difference surfaces
-during migration, that is signal the divergent crate needed
-its own shape, and the helper should stay generic in
-`rizer-otp-harness`. Do not bake one consumer's idioms into
-the shared module.
-
-Up next: rizer-pg (typed live wrapper over the `pg` process-
-groups introspection surface, consuming the new shared
-`MockAdapter`). See the "Up next" section.
+Compose rizer-rpc plus rizer-erldist-blocking; follow the
+rizer-app-runtime / rizer-system-info / rizer-process-info
+template (`use rizer_erldist_blocking::Adapter;` -- the
+trait is now canonical there, no per-crate redefinition),
+`connect` / `peer` / `close` lifecycle, closed key/value enums
+where applicable, per-error-variant unit tests, real-OTP
+integration test via `rizer-otp-harness`. Lifecycle / reply-
+unwrapping tests use `rizer_otp_harness::mock::MockAdapter`
+under `features = ["mock"]`. pg's scope argument is the
+wrinkle: the default scope is the atom `pg`, but consumers may
+pass any atom -- a closed `Scope::{Default, Named(Atom)}`
+shape covers both ergonomically.
 
 Recently shipped:
 
-- rizer-app-runtime v0.1 (Layer 5 typed wrapper over the OTP
-  `application` runtime-only-query surface: `which_applications/0`,
-  `get_all_env/1`, `get_all_key/1`, `get_application/1`,
-  `get_key/2`; third runtime-only-query phase-9.5 crate).
-  `AppRuntimeLive` connection type with the five methods,
-  closed `ApplicationKey` enum (13 variants), typed
-  `ApplicationKeyValue` union, `AppKeys` struct with typed
-  fields plus `other: Vec<(Atom, Term)>` for vendor/long-tail
-  keys (`runtime_dependencies` lands here, since the
-  application_controller does not store it -- per
-  `application_controller.erl`). 113 unit/integration tests;
-  mock-adapter lifecycle test; real-OTP integration test
-  exercises every public method against mise-pinned OTP 28.
-  Chunk-boundary review caught one BLOCKER (`maxP`/`maxT`
-  encoded as `max_p`/`max_t` -- the OTP wire atoms are
-  camelCase per `application_controller.erl:387-390` and
-  `lib/kernel/doc/references/app.md:51-52`; consequence was
-  silent `Ok(None)` instead of typed value and `maxP`/`maxT`
-  leaking into `AppKeys::other`) and one MAJOR (`UnexpectedReply`
-  carrying only `t[0]` rather than the full reply for
-  `get_application`/`get_key` outer-shape errors). Several
-  MINOR test-coverage gaps closed (per-key malformed-input
-  tests for Id/MaxT/Registered/Included/Optional/Applications).
-  Realotp test added an explicit `maxT` typed-field probe to
-  prevent regression. No separate oracle file per ADR 0016.
-  Cluster consolidation deferred per the plan-wide open
-  question (now ready to land all three pairs at once).
+- **`rizer-otp-harness` mock module + `expected_otp_release`
+  helper.** Six phase-9.5 crates each duplicated ~270 LOC of
+  `RecordingAdapter` / `extract_alias` /
+  `build_live_with_replies` scaffolding. Lifted as
+  `rizer_otp_harness::mock::MockAdapter` (impl
+  `rizer_erldist_blocking::Adapter`) plus `extract_alias`,
+  `mock_local_caller`, `mock_rpc`, `mock_peer_info`,
+  `atom`, `atom_term`. Behind the `mock` cargo feature so
+  realotp-only consumers (rizer-cluster) keep a lean dev-dep
+  graph. Hardcoded `"28"` OTP-release literal lifted to
+  `EXPECTED_OTP_RELEASE` constant +
+  `expected_otp_release()` accessor. Net ~-825 LOC across
+  the workspace. Two adapter shapes intentionally stayed
+  local (rizer-trace-live's fire-and-forget Drop-cleanup
+  adapter; rizer-{process,system}-info's send-failure
+  ReplyAdapter); when a third consumer needs a failing
+  adapter, add `MockAdapter::failing()` to the harness.
 
-Older entries pruned (rizer-system-info, rizer-otp-harness,
-rizer-process-info, rizer-msacc-live, rizer-instrument-live,
-rizer-trace-live, rizer-app-resource Vsn widening, layer 3
-readers, layer 4 view-crates, ADR 0013 MD5 retrofits).
-Detail in scope docs and `git log`.
+- **Adapter trait hoist to `rizer-erldist-blocking`.** The
+  blocking control-plane `Adapter` trait was redefined byte-
+  for-byte in six phase-9.5 crates. Moved to
+  `rizer-erldist-blocking` next to `DistConnection` (the
+  canonical production impl); each consumer's `lib.rs` now
+  re-exports `pub use rizer_erldist_blocking::Adapter;`.
+  Public API unchanged from each consumer's perspective.
+
+- **rizer-app-runtime** (Layer 5 typed wrapper over the OTP
+  `application` runtime-only-query surface:
+  `which_applications/0`, `get_all_env/1`, `get_all_key/1`,
+  `get_application/1`, `get_key/2`; third runtime-only-query
+  phase-9.5 crate). 113 unit/integration tests; closed
+  `ApplicationKey` enum (13 variants), typed
+  `ApplicationKeyValue` union, `AppKeys` struct with typed
+  fields plus `other: Vec<(Atom, Term)>` for vendor keys.
+  Chunk-boundary review caught one BLOCKER (`maxP`/`maxT`
+  wire atoms are camelCase per
+  `application_controller.erl:387-390`, not `max_p`/`max_t`)
+  plus one MAJOR + several MINORs.
+
+Older entries pruned. Detail in scope docs and `git log`.
 
 ## Up next
 
@@ -111,11 +101,10 @@ Per-crate scope and consumer profiles live in
 Currently-active threads worth knowing about beyond the
 table:
 
-- **Phase 9.5 sequence.** The shared `MockAdapter` lift on
-  `rizer-otp-harness` is *Now*. `rizer-pg` follows as the
-  first consumer of the new shared module, then the remaining
-  runtime-only queries (rizer-global, rizer-net-kernel,
-  rizer-supervisor, rizer-persistent-term). The
+- **Phase 9.5 sequence.** `rizer-pg` is *Now* (first consumer
+  of the shared `mock` module). The remaining runtime-only
+  queries follow: rizer-global, rizer-net-kernel,
+  rizer-supervisor, rizer-persistent-term. The
   `-{c,e,f}prof-live` trigger-and-collect crates and
   `rizer-crashdump-trigger` round out the phase.
 - **Multi-OTP fixture infrastructure** -- shared helpers
