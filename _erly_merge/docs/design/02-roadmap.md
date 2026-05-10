@@ -979,7 +979,7 @@ crates. See that section for scope and consumer profiles.
 | `rizer-fprof`                  | 3    | 9     | v0.1 ready  |
 | `rizer-tracer-client`          | 4    | 9     | v0.1 ready  |
 | `rizer-eprof`                  | 3    | 9     | v0.1 ready  |
-| `rizer-cprof`                  | 3    | 9     | anticipated |
+| `rizer-cprof`                  | 3    | 9     | v0.1 ready  |
 | `rizer-project-probe`          | 4    | 9     | v0.1 ready  |
 | `rizer-diagnostics`            | 2    | 10    | v0.1 ready  |
 | `rizer-callgraph`              | 5    | 10    | v0.1 ready  |

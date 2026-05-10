@@ -1,0 +1,22 @@
+[package]
+name = "rizer-cprof"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Read-only decoder for the structured term returned by OTP cprof:analyse/0,1,2: typed per-module and per-function call-count data."
+
+# Layer 3 (see crates/xtask/src/main.rs::layer_map). Pure ETF-term decoder;
+# `parse_bytes` is sans-io, `parse_term` is pure. Uses rizer-etf for the
+# wire decode and rizer-symbols for Atom. Public surface declared in
+# docs/crates/rizer-cprof.md.
+
+[dependencies]
+rizer-etf = { path = "../rizer-etf" }
+rizer-symbols = { path = "../rizer-symbols" }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+proptest = "1"
+toml = { workspace = true }
+serde = { version = "1", features = ["derive"] }

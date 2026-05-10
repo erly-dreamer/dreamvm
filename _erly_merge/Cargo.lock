@@ -1222,6 +1222,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "rizer-cprof"
+version = "0.0.0"
+dependencies = [
+ "proptest",
+ "rizer-etf",
+ "rizer-symbols",
+ "serde",
+ "thiserror",
+ "toml 0.8.23",
+]
+
+[[package]]
 name = "rizer-crashdump"
 version = "0.1.0"
 dependencies = [
