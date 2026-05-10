@@ -45,6 +45,11 @@ one that links the old.
   `Ref::new`) accept `creation = 0`; OTP emits it
   deliberately for local-encoding fast paths and
   non-distributed nodes, so decoders must accept it.
+- [0013](0013-hash-crate-adoption.md) -- Workspace consensus
+  for hash crates: `md-5` (already in use by `rizer-erldist`)
+  for MD5; `sha1` / `sha2` from RustCrypto when SHA surfaces;
+  `blake3` for internal caching; `ring` declined. Includes
+  the selection rule for new use sites.
 
 ## Format
 

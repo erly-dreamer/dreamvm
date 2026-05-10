@@ -465,6 +465,46 @@ var and relies on `--format=plain` (locale-independent ASCII)
 plus stderr separation (Mix routes locale warnings and Hex
 resolution chatter to stderr).
 
+## Why does `rizer-ets-snapshot` keep `id` and `owner` in `extras` rather than typing them?
+
+ETS snapshots written by `ets:tab2file/2` carry the full
+`ets:info/1` proplist as the file header. That proplist
+includes runtime-coupled fields:
+
+- `id` -- a `reference()` identifying the in-memory ETS
+  table at write time. Has no meaning to a static reader;
+  the table is gone, the reference is dangling.
+- `owner` -- the `pid()` of the owning process at write
+  time. Same observation.
+- `heir` -- `none` or a `pid()`. Same.
+
+`EtsHeader` surfaces the meaningful, stable fields as typed
+slots (`name`, `kind`, `protection`, `named_table`, `keypos`,
+`size`, `major_version`, `minor_version`, `extended_info`)
+and collects everything else into `extras: Vec<(Atom,
+rizer_etf::Term)>`. The runtime-coupled fields land in
+`extras` because:
+
+1. Promoting them to typed fields would imply meaning they
+   do not have on the read side. A `Pid` constructed from
+   the owner field can be compared, displayed, hashed -- but
+   none of those operations refer to anything real.
+2. The reproducibility property the differential oracle
+   needs survives: `id`/`owner`/`heir` are non-deterministic
+   across regenerations (a fresh ETS table gets a fresh
+   reference; a fresh escript gets a fresh pid), but the
+   typed fields are stable. The oracle pins the typed
+   fields and ignores `extras`.
+3. Forward compatibility: future OTP versions add runtime-
+   coupled keys (e.g. `decentralized_counters` was added in
+   OTP 22+). The `extras` map carries them without forcing
+   a parser update.
+
+A consumer who explicitly wants the runtime-coupled fields
+can walk `extras` themselves. The header type does not
+hide the data; it just refuses to type it as if it were
+meaningful identity.
+
 ## Why do BEAM fixture generators build a stable worker module via `compile:forms`?
 
 `rizer-fprof`, `rizer-eprof`, and `rizer-cprof` all generate

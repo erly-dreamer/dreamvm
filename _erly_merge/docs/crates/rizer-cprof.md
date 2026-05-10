@@ -203,8 +203,10 @@ cprof never produces fun-form MFAs.
 
 - **Profile control.** `cprof:start/0..3`, `cprof:stop/0..3`,
   `cprof:pause/0..3`, `cprof:restart/0..3`. This crate is
-  read-only; control belongs to a hypothetical
-  `rizer-cprof-control` (deferred until a consumer surfaces).
+  read-only; control belongs to a sibling `rizer-cprof-live`
+  crate at layer 5 (phase 9.5 of the roadmap, status:
+  candidate). The live crate composes `rizer-rpc` for the
+  wire layer and feeds results back through this parser.
 - **Salsa, async.** ADR 0002 / 0003.
 - **Logging.** Foundation crates return data; they do not log.
 

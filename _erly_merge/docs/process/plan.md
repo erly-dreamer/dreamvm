@@ -21,27 +21,31 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Hash-crate ADR + retrofit.** Three crates now defer MD5
-verification for the same reason -- `rizer-dets`,
-`rizer-disk-log`, `rizer-ets-snapshot`. The "third deferring
-crate" trigger named below has fired. `rizer-erldist` already
-uses `md-5 = "0.10"` for the dist-handshake challenge
-response, so the workspace precedent is set. The chunk:
+**MD5 retrofit per ADR 0013.** ADR 0013 lands the workspace
+hash policy (`md-5 = "0.10"`, the `RustCrypto/hashes`
+precedent already in use by `rizer-erldist`). The remaining
+chunk is the retrofit:
 
-1. Audit current hash usage across the workspace
-   (`rizer-erldist` confirmed; check `rizer-beam-format` for
-   BEAM module checksums; check anything else surfacing).
-2. Write an ADR (next number after 0012) ratifying `md-5`
-   from `RustCrypto/hashes` as the workspace consensus for
-   MD5, naming when SHA / blake3 / ring would or would not
-   be appropriate, and the policy for how new hash-using
-   crates pick.
-3. Retrofit MD5 verification into the three deferring
-   crates. For each: surface a `verify_md5` method, document
-   the digest scope (what bytes are hashed, which items are
-   excluded), wire unit tests using known-good fixtures.
-4. Update the corresponding scope-doc Deferred entries to
-   point at the ADR rather than the open question.
+1. Promote `md-5` to the workspace `Cargo.toml` so consumers
+   share a version. Update `rizer-erldist`'s declaration to
+   `{ workspace = true }`.
+2. **`rizer-disk-log`** -- per-large-entry MD5 verification
+   (entries `>= 65528` bytes carry a 16-byte MD5 in the item
+   header; v0.1 extracts but does not verify). Add a
+   `verify_entry_md5` shape; update the scope-doc Deferred
+   entry.
+3. **`rizer-dets`** -- v9(c) header MD5 verification over
+   the documented header span. Update the scope-doc Deferred
+   entry.
+4. **`rizer-ets-snapshot`** -- trailer MD5 verification.
+   `EtsSnapshot::verify_md5(&self) -> Result<bool, _>`
+   re-feeds the raw header + objects ETF bytes through
+   `md-5` and compares to the trailer digest. Update scope
+   doc to remove the deferred entry.
+5. **`rizer-beam-format`** (candidate) -- the `Attr` chunk's
+   module-checksum attribute can be verified against
+   `md5(forms_list_etf_bytes)`. Whether this lands in the
+   same chunk is the scope-doc author's judgement.
 
 ## Up next
 
@@ -114,12 +118,11 @@ runs.
   measure at first release because a consumer's latency
   budget forces it) is the contrast point that earns the
   ADR.
-- ~~**MD5-deferral / hash-crate ADR.**~~ Earned and pulled
-  into *Now* (above). Three deferring crates trip the
-  trigger: `rizer-dets` (v9(c) header MD5), `rizer-disk-log`
-  (per-large-entry MD5), `rizer-ets-snapshot` (trailer MD5).
-  `rizer-erldist` already uses `md-5 = "0.10"` for the dist
-  handshake -- the precedent the ADR ratifies.
+- ~~**MD5-deferral / hash-crate ADR.**~~ Resolved by ADR 0013.
+  Workspace consensus: `md-5 = "0.10"` for MD5, `sha1` /
+  `sha2` from RustCrypto when SHA surfaces, `blake3` for
+  internal caching, `ring` declined. Retrofit chunk in
+  *Now* above.
 
 - **rizer-spec-diff per-position consumer-facing data.** The
   internal classification compares per-position to produce

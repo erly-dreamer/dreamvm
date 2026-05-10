@@ -355,8 +355,10 @@ Decoded via `rizer_trace_events::Timestamp::NowStyle`.
 - **Trace recording / control.** `fprof:trace/2`,
   `fprof:profile/1` start tracing on a live node; this crate
   reads what they write. The control surface belongs to a
-  hypothetical `rizer-fprof-trace` (deferred until a consumer
-  surfaces).
+  sibling `rizer-fprof-live` crate at layer 5 (phase 9.5 of
+  the roadmap, status: candidate). The live crate composes
+  `rizer-rpc` for the wire layer and feeds captured trace
+  files back through this parser.
 - **`fprof.profile` (intermediate ETS dump).** Written by
   `fprof:save_profile/1` via `ets:tab2file/2`; an opaque,
   undocumented, OTP-version-coupled ETS dets format. Not a

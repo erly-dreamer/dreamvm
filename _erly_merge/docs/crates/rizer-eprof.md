@@ -297,8 +297,11 @@ enforce that -- a `-` parses as a normal signed integer / float.
 
 - **Profile control.** `eprof:start/0`, `eprof:profile/1..6`,
   `eprof:start_profiling/1..3`, `eprof:stop/0`. This crate is
-  read-only; control belongs to a hypothetical
-  `rizer-eprof-control` (deferred until a consumer surfaces).
+  read-only; control belongs to a sibling `rizer-eprof-live`
+  crate at layer 5 (phase 9.5 of the roadmap, status:
+  candidate). The live crate composes `rizer-rpc` for the
+  wire layer, drives `eprof:start_profiling`/`analyze`,
+  and feeds the captured text back through this parser.
 - **The `bpd` record.** eprof's accumulated state lives in the
   gen_server. `eprof:dump_data/0` returns it as an Erlang
   term, but reading text after the fact is the public surface
@@ -308,13 +311,13 @@ enforce that -- a `-` parses as a normal signed integer / float.
 
 ### Deferred (with engineering reason)
 
-- **Re-running eprof to capture analysis.** A consumer may
-  want to invoke eprof, capture its log, then parse. That is
-  a layer-4 adapter (eprof control + this parser composed)
-  named `rizer-eprof-runner`. *Engineering reason:* requires
-  driving an Erlang node lifecycle, choosing process roots,
-  and propagating eprof's gen_server errors. Lands when a
-  consumer surfaces.
+- **Re-running eprof to capture analysis.** Lands as
+  `rizer-eprof-live` (phase 9.5, candidate -- not deferred).
+  *Engineering reason for being a separate crate, not part
+  of v0.1 here:* requires driving an Erlang node lifecycle
+  via RPC, choosing process roots, and propagating eprof's
+  gen_server errors. The crate split keeps this v0.1 reader
+  layer-3 and sans-io.
 - **Stdout / `analyze/0` console capture.** `eprof:analyze/0`
   prints to stdout when no log file is set. v0.1 reads files
   only. *Engineering reason:* stdout capture is a runner

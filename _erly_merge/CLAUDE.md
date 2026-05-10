@@ -259,12 +259,15 @@ For deeper orientation (when designing or evaluating proposals):
    self-evident.
 5. `docs/by-design.md` for specific callouts.
 6. `docs/decisions/README.md` -> ADR index, then any ADRs
-   touching the area you are working on. ADRs 0001-0011 are the
+   touching the area you are working on. ADRs 0001-0013 are the
    current set; 0008 is the differential-testing / oracle
    discipline; 0009 amends ADR 0001's sibling clause to allow
    same-layer DAGs; 0010 amends ADR 0008 with the view-crate
    oracle-inheritance criterion; 0011 amends ADR 0004 with the
-   consolidation-sweep enumeration discipline.
+   consolidation-sweep enumeration discipline; 0012 amends
+   ADR 0004 to accept creation=0 in identity types; 0013
+   adopts `md-5` (workspace) plus the selection rule for SHA
+   / blake3 when they surface.
 7. `docs/design/00-overview.md` -> ecosystem vision, planned
    tiers.
 8. `docs/design/01-architecture.md` -> crate map and dataflow.
