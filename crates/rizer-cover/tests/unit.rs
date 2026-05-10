@@ -1,10 +1,10 @@
 //! Unit tests for rizer-cover.
 //!
-//! Real-fixture tests live in `tests/fixtures.rs` (added in the
-//! oracle chunk). These tests exercise the parser with hand-built
-//! byte sequences: error variants, the `'$size'` indirection (which
-//! cover never produces in real workloads but the format permits),
-//! truncation modes, and proptest panic-freeness.
+//! Real-fixture differential tests live in `tests/oracle.rs`. These
+//! tests exercise the parser with hand-built byte sequences: error
+//! variants, the `'$size'` indirection (which cover never produces in
+//! real workloads but the format permits), truncation modes, and
+//! proptest panic-freeness.
 //!
 //! All test fixtures are constructed via rizer-etf's encoder so they
 //! stay in lockstep with whatever ETF-version compatibility the

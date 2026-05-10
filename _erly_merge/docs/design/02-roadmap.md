@@ -815,18 +815,24 @@ sans-subprocess.
 **Consumer profile:** dependency analysis tools, security
 auditors, build-reproducibility checkers.
 
-### `rizer-cover` (candidate)
+### `rizer-cover` (shipped, v0.1)
 
 Reader for `.coverdata` files written by OTP's `cover` tool.
 `cover` instruments BEAM modules with line-coverage counters
-and dumps state to `.coverdata` via `cover:export/1`. Same
-disk_log halt-log framing as `.ets` snapshots, with
-cover-specific item shapes layered on top. CI tools and
-coverage dashboards aggregate coverage data across builds
-without re-running `cover`. Sibling of `rizer-ets-snapshot`.
+and dumps state to `.coverdata` via `cover:export/1`. The
+on-disk format is a custom 1-byte-prefix framing carrying
+compressed `term_to_binary` blobs, with a `{'$size', N}`
+overflow indirection for blobs above the 255-byte threshold
+(per `cover.erl::write/2` and `get_term/1`). Two item shapes:
+`{file, Module, FilePath}` and
+`{#bump{module, function, arity, clause, line}, Count}`. CI
+tools and coverage dashboards aggregate coverage data across
+builds without re-running `cover`. Sibling of
+`rizer-ets-snapshot` (different framing -- ets-snapshot is
+disk_log halt-log; cover is its own format).
 Reference: `lib/tools/src/cover.erl`.
 
-**Depends on:** `rizer-disk-log`, `rizer-etf`, `rizer-symbols`.
+**Depends on:** `rizer-etf`, `rizer-symbols`.
 
 **Consumer profile:** CI integrations, coverage dashboards,
 regression-detection harnesses, coverage-trend analysers.
@@ -1178,7 +1184,7 @@ crates. See that section for scope and consumer profiles.
 | `rizer-eprof`                  | 3    | 9     | v0.1 ready  |
 | `rizer-cprof`                  | 3    | 9     | v0.1 ready  |
 | `rizer-project-probe`          | 4    | 9     | v0.1 ready  |
-| `rizer-cover`                  | 3    | 9     | candidate   |
+| `rizer-cover`                  | 3    | 9     | shipped     |
 | `rizer-app-src`                | 3    | 9     | candidate   |
 | `rizer-beam-disasm`            | 2    | 9     | candidate   |
 | `rizer-msacc`                  | 3    | 9     | candidate   |

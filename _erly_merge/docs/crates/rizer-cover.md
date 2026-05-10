@@ -1,7 +1,7 @@
 # rizer-cover
 
-Status: proposal
-Release: v0.1 (planned)
+Status: ready
+Release: v0.1
 Layer: 3 (see xtask layer map; depends on `rizer-etf` and
 `rizer-symbols`)
 

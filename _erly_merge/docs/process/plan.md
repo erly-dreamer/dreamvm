@@ -21,49 +21,36 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**rizer-cover v0.1** -- read-only `.coverdata` parser. Static-
-format counterpart to `rizer-cover-live` (a future phase 9.5
-candidate, not yet on the roadmap). Layer 3 sibling of the
-`rizer-cprof` / `rizer-fprof` / `rizer-eprof` profiler-format
-trio. Format is custom 1-byte-prefix-with-`{'$size',N}`-overflow
-framing carrying compressed `term_to_binary` blobs (NOT
-`disk_log` halt-log -- corrects a stale claim in roadmap prose).
-Two item shapes: `{file, Module, FilePath}` and
-`{#bump{module=M, function=F, arity=A, clause=C, line=L}, Count}`.
-Definition of done: scope doc bumped to ready, three real
-fixtures, `cover:import/1`-driven differential oracle (ADR 0008),
-xtask `gen-cover-fixtures` / `gen-cover-oracle` commands, all
-five gates green, roadmap prose corrected.
+(empty -- pull next item from *Up next* when work begins)
 
 Recently shipped:
 
-- `8993d57` rizer-dets v9(c) header MD5 verification (ADR 0013).
-- `be4a875` rizer-beam-format `module_md5` per
-  `beam_lib:md5/1` (significant-chunk digest, FunT OldUniq
-  zeroing matches `filter_funtab/1`; ADR 0013).
-- `09881fe` cleanup sweep -- reclassified
-  deferred-until-consumer entries across rizer-ttb,
-  rizer-crashdump, rizer-gleam-cache.
-- `4255c77` -> `648b342` rizer-crashdump-resolver v0.1
-  (scope doc + impl + HashMapNode followup). Layer 4
-  view-crate per ADR 0010, borrowed-from-CrashDump shape,
-  typed `ResolvedTerm` enum with Cycle / Unresolved /
-  DepthCut / HashMapNode markers, fixes the inspector's
-  shared-pointer-collapses-to-cycle bug via per-call
-  visited set with post-order pop. Status: ready.
-- `6a675ac` -> `275782e` rizer-crashdump-diff v0.1
-  (scope doc + impl + memory-semantics doc fix). Layer 4
-  view-crate per ADR 0010. Borrowed `&CrashDump<'a>` inputs;
-  emits raw deltas (no 10% threshold -- presentation
-  policy lives at the consumer); deterministic ordering;
-  identity (`diff(x, x)` is empty); reflexivity-of-counts
-  under swap. Six axes covered (header, memory, processes,
-  modules, spawned-as MFAs, ETS). Status: ready. Phase 7.5
-  view-crate cluster now complete.
-- `2696ebb` rizer-crashdump docstring tightening
-  (EtsTableEntry.memory_bytes calls out the Words*8
-  conversion; LoadedModuleEntry.old_code_size spells out
-  the OTP "Old size:" hot-code-load semantics).
+- `9e490aa` -> `c2204cc` rizer-cover v0.1 (.coverdata
+  reader). Layer 3 view-crate; depends on rizer-etf and
+  rizer-symbols only. Custom 1-byte-prefix-with-`{'$size',
+  N}`-overflow framing carrying compressed `term_to_binary`
+  blobs (NOT `disk_log` halt-log; that claim in earlier
+  roadmap prose was stale and is now corrected). Two item
+  shapes: `{file, Module, FilePath}` and the on-the-wire
+  `{{bump, M, F, A, C, L}, Count}`. open/parse/parse_iter
+  surface; streaming iterator added beyond the
+  rizer-ets-snapshot pattern for large exports. ADR 0008
+  differential oracle (oracles/cover/probe.erl is a
+  faithful reimplementation of cover.erl::get_term/1) over
+  three real fixtures (empty / single-module / multi-module)
+  generated against the mise-pinned OTP 28 toolchain. 27
+  unit tests + 2 oracle tests, all green; all five gates
+  green. Status: ready.
+
+- `4255c77` -> `648b342` rizer-crashdump-resolver v0.1.
+  Layer 4 view-crate per ADR 0010; cross-process heap
+  address resolution with typed `ResolvedTerm` enum.
+- `6a675ac` -> `275782e` rizer-crashdump-diff v0.1.
+  Layer 4 view-crate; six-axes structural delta. Phase 7.5
+  view-crate cluster complete.
+- `8993d57` / `be4a875` ADR 0013 MD5 retrofits across
+  rizer-dets (v9(c) header) and rizer-beam-format
+  (module_md5 per beam_lib:md5/1).
 
 ## Up next
 
@@ -79,14 +66,10 @@ rizer-elixir-ast, rizer-project-lock.
 
 **Candidates** (well-shaped, deps ready, sequencing open):
 
-- Static format coverage: rizer-cover (.coverdata),
-  rizer-app-src (.app.src), rizer-beam-disasm (BEAM Code
-  chunk -- the largest single gap, multi-week chunk),
-  rizer-msacc, rizer-instrument.
-- Crashdump tier (Phase 7.5): both shipped at v0.1.
-  rizer-crashdump-resolver (cross-process heap address
-  resolution) and rizer-crashdump-diff (two-input
-  structural delta). See *Now* recent activity above.
+- Static format coverage: rizer-app-src (.app.src),
+  rizer-beam-disasm (BEAM Code chunk -- the largest single
+  gap, multi-week chunk), rizer-msacc, rizer-instrument.
+  rizer-cover shipped at v0.1.
 - Phase 9.5 live family: redbug-style live tracing
   (rizer-trace-live), live profiler triggers
   (rizer-{c,e,f}prof-live, rizer-msacc-live,
