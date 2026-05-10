@@ -37,11 +37,11 @@ list and reply shape this crate normalises into typed values.
 
 A single crate with four submodules (`process`, `app`, `ets`,
 `system`) plus a small `Session` ergonomics layer. Trace
-streaming (`erlang:trace/3` event subscription) is deferred
-with engineering reason -- it is a meaningfully different
-shape (asynchronous, multi-event, requires a tracer-pid
-abstraction) and lands when its design has settled. See Out
-of scope.
+streaming (`erlang:trace/3` event subscription) lives in
+`rizer-trace-live` (phase 9.5), not here -- the asynchronous
+multi-event tracer-pid shape does not fit the
+`(DistMessage, ReplyParser)` triple this crate is built around.
+See Out of scope.
 
 ### Crate-wide shape
 
@@ -321,16 +321,15 @@ messages do not embed entire decoded terms.
 
 ### Deferred (with engineering reason)
 
-- **Trace event streaming.** Tool-builder test: an
-  observability tool that wants `dbg`-style trace data over
-  the cluster needs `erlang:trace/3` + a tracer-pid receiver.
-  Engineering reason: the trace surface is asynchronous and
-  multi-event (not a request/reply pair), so it cannot reuse
-  the `(DistMessage, ReplyParser)` triple shape. A
-  `TraceSubscription` state machine that filters
-  `DistEvent::Message(Send { to: tracer_pid, ... })` events
-  into typed `TraceEvent`s is a separate design pass. Lands
-  when `rizer-explorer`'s phase-5 surface needs it.
+- **Trace event streaming.** Lives in `rizer-trace-live`
+  (phase 9.5), not here. Tool-builder test: an observability
+  tool that wants `dbg`-style trace data over the cluster
+  needs `erlang:trace/3` + a tracer-pid receiver. Engineering
+  reason: the trace surface is asynchronous and multi-event
+  (not a request/reply pair), so it cannot reuse the
+  `(DistMessage, ReplyParser)` triple shape. The
+  `rizer-trace-live` scope doc owns the design (recipe
+  builder, ip-port tracer, lifecycle).
 - **`ets::first_keys` and key iteration.** Tool-builder test:
   an explorer that wants ETS key dumps would expect this.
   Engineering reason: the simplest implementation requires a
