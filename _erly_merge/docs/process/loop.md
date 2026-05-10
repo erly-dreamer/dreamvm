@@ -154,7 +154,11 @@ Phase-boundary findings go through the same routing.
 ## Anti-rot
 
 - **Length budget.** loop.md targets <=200 lines; plan.md targets
-  <=150. If a doc is approaching budget, prune before adding.
+  <=250. If a doc is approaching budget, prune before adding.
+  The budget is a guardrail against using these docs as dumping
+  grounds for long/neverending lists, not a hard ceiling on
+  detail. Losing genuinely useful detail to make a number is the
+  wrong trade.
 - **Stale plan = stop.** A stale plan is worse than no plan.
   Reconcile first; do not work against it.
 - **Routine answers = skipping.** If reflection answers start
