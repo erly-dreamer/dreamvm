@@ -514,11 +514,15 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("rizer-tracer-client", 4),
         ("rizer-ttb", 4),
         // Layer 5: blocking adapter crates and analysis-tier model crates.
+        // rizer-trace-live is a same-layer sibling of rizer-erldist-blocking
+        // per ADR 0009: it owns a DistConnection directly and drives the
+        // trace lifecycle in lockstep with the dist control plane.
         ("rizer-epmd-blocking", 5),
         ("rizer-erldist-blocking", 5),
         ("rizer-code-server-model", 5),
         ("rizer-callgraph", 5),
         ("rizer-xref", 5),
+        ("rizer-trace-live", 5),
         // Layer 6: cluster introspection toolkit.
         ("rizer-cluster", 6),
         // Layer 7: HCR safety analyzer.

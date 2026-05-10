@@ -1,0 +1,465 @@
+//! Recipe types and ETF-encoding helpers.
+//!
+//! A `Recipe` is a declarative description of a trace session: which
+//! MFA patterns to enable, which processes to flag, what limits to
+//! apply. The encoding helpers turn it into the `(Module, Function,
+//! Args)` triples we feed to `rizer-rpc` for each remote `dbg:tp` /
+//! `dbg:tpl` / `dbg:p` call.
+//!
+//! Reference: `lib/runtime_tools/src/dbg.erl`:
+//! - `tp/4`, `tpl/4` (lines ~534, ~631) -- pattern install.
+//! - `p/2` (line ~1647) -- per-process flags.
+
+use std::time::Duration;
+
+use rizer_etf::Term;
+use rizer_symbols::{Atom, Pid};
+
+use crate::error::TraceLiveError;
+
+/// A trace recipe.
+///
+/// See `docs/crates/rizer-trace-live.md` for the design rationale and
+/// the rationale for which fields are mandatory vs defaulted.
+#[derive(Debug, Clone)]
+pub struct Recipe {
+    /// MFA patterns to enable call-tracing on. An empty list means
+    /// "do not enable call tracing"; the recipe might still be useful
+    /// for `send` / `receive` flag tracing only.
+    pub patterns: Vec<Pattern>,
+
+    /// Process selector. Maps to `dbg:p(PidSpec, Flags)`.
+    pub processes: ProcessSelector,
+
+    /// Per-process trace flags (call, send, receive, procs, running,
+    /// garbage_collection, ...). An empty `flags` paired with a
+    /// non-empty `patterns` defaults to `[call]` at encode time.
+    pub flags: ProcessFlags,
+
+    /// Hard limits. Enforced client-side: the session stops on the
+    /// first to fire.
+    pub limits: Limits,
+}
+
+/// A trace pattern.
+#[derive(Debug, Clone)]
+pub enum Pattern {
+    /// `dbg:tp(M, F, A, [{'_', [], Action}])` shape.
+    Mfa {
+        /// Module to match.
+        module: Atom,
+        /// Function to match.
+        function: Atom,
+        /// Arity to match.
+        arity: u32,
+        /// What action the match spec runs on call.
+        action: PatternAction,
+        /// Whether this targets exported only (`tp`) or local +
+        /// exported (`tpl`).
+        scope: PatternScope,
+    },
+    /// `dbg:tp(M, '_', '_', ...)`-style wildcard on functions.
+    ModuleWildcard {
+        /// Module to wildcard within.
+        module: Atom,
+        /// Action to run for every matching call.
+        action: PatternAction,
+        /// Whether wildcards over exported only (`tp`) or local +
+        /// exported (`tpl`).
+        scope: PatternScope,
+    },
+}
+
+/// Trace-pattern scope: whether wildcards target exported only
+/// (`dbg:tp`) or also local call sites (`dbg:tpl`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PatternScope {
+    /// `dbg:tp` -- only globally callable functions.
+    Exported,
+    /// `dbg:tpl` -- both local and exported call sites.
+    Local,
+}
+
+/// Match-spec action carried by a [`Pattern`].
+#[derive(Debug, Clone)]
+pub enum PatternAction {
+    /// `[{'_', [], []}]` -- count call only.
+    Default,
+    /// `[{'_', [], [{return_trace}]}]` -- emit return value.
+    ReturnTrace,
+    /// `[{'_', [], [{exception_trace}]}]` -- emit on exception.
+    ExceptionTrace,
+    /// User-supplied raw match spec as an ETF term. Caller is
+    /// responsible for shape; encoded and forwarded verbatim.
+    Raw(Term),
+}
+
+/// Process selector: maps to the first argument of `dbg:p/2`.
+#[derive(Debug, Clone)]
+pub enum ProcessSelector {
+    /// Atom `all`.
+    All,
+    /// Atom `existing`.
+    Existing,
+    /// Atom `new`.
+    New,
+    /// A specific list of pids. Each pid is included as a separate
+    /// `dbg:p(Pid, Flags)` call (this matches what redbug does for
+    /// per-pid sets and avoids surprising aggregate semantics).
+    Pids(Vec<Pid>),
+}
+
+/// Per-process trace flag set; maps to the second argument of
+/// `dbg:p/2`. Empty plus non-empty `Recipe::patterns` defaults to
+/// `[call]` at encode time.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ProcessFlags {
+    /// `c` -- enable call tracing for the selected processes.
+    pub call: bool,
+    /// `s` -- emit `send` events for messages sent.
+    pub send: bool,
+    /// `r` -- emit `receive` events for messages received.
+    pub recv: bool,
+    /// `p` -- emit `spawn` / `link` / `exit` events.
+    pub procs: bool,
+    /// `running` -- emit `in` / `out` events for scheduling.
+    pub running: bool,
+    /// `garbage_collection` -- emit GC start/end events.
+    pub garbage_collection: bool,
+    /// `timestamp` -- attach a timestamp tuple to every event.
+    pub timestamp: bool,
+}
+
+impl ProcessFlags {
+    /// Encode the flag set as the list expected by `dbg:p/2`.
+    pub fn to_term(self, patterns_present: bool) -> Term {
+        let mut atoms: Vec<Term> = Vec::new();
+        if self.call {
+            atoms.push(atom_term("c"));
+        } else if patterns_present && self.is_empty() {
+            // Empty + non-empty patterns defaults to [call] per
+            // scope-doc behaviour.
+            atoms.push(atom_term("c"));
+        }
+        if self.send {
+            atoms.push(atom_term("s"));
+        }
+        if self.recv {
+            atoms.push(atom_term("r"));
+        }
+        if self.procs {
+            atoms.push(atom_term("p"));
+        }
+        if self.running {
+            atoms.push(atom_term("running"));
+        }
+        if self.garbage_collection {
+            atoms.push(atom_term("garbage_collection"));
+        }
+        if self.timestamp {
+            atoms.push(atom_term("timestamp"));
+        }
+        list_or_nil(atoms)
+    }
+
+    fn is_empty(self) -> bool {
+        !(self.call
+            || self.send
+            || self.recv
+            || self.procs
+            || self.running
+            || self.garbage_collection
+            || self.timestamp)
+    }
+}
+
+/// Bounded-session limits. See scope doc *Behavioural guarantee #4*.
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    /// Maximum number of trace events before auto-stop. `None` is
+    /// unbounded; not recommended.
+    pub max_events: Option<u64>,
+    /// Wall-clock cap. `None` is unbounded.
+    pub max_duration: Option<Duration>,
+    /// Read timeout per `next_event` call. Bounded so a quiet node
+    /// does not hang the iterator past `max_duration`. `None` is
+    /// allowed for advanced consumers; pairing `max_duration: Some(_)`
+    /// with `read_timeout: None` is permitted but `read_timeout` MUST
+    /// NOT exceed `max_duration` when both are set (see
+    /// [`Limits::validate`]).
+    pub read_timeout: Option<Duration>,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_events: None,
+            max_duration: None,
+            read_timeout: Some(Duration::from_secs(5)),
+        }
+    }
+}
+
+impl Limits {
+    /// Validate cross-field invariants.
+    ///
+    /// Returns `InvalidRecipe` when `read_timeout` exceeds
+    /// `max_duration` (a quiet stream cannot block the iterator past
+    /// the wall-clock cap).
+    pub fn validate(&self) -> Result<(), TraceLiveError> {
+        if let (Some(max_dur), Some(rt)) = (self.max_duration, self.read_timeout)
+            && rt > max_dur
+        {
+            return Err(TraceLiveError::InvalidRecipe(
+                "Limits::read_timeout must not exceed Limits::max_duration",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Per-call envelope ready to feed to `rizer_rpc::Rpc::call`.
+///
+/// The encoder produces these as a sequence; the runtime sends them
+/// in order and waits for each reply.
+#[derive(Debug, Clone)]
+pub struct RpcEnvelope {
+    /// Module name (e.g. `dbg`).
+    pub module: Atom,
+    /// Function name (e.g. `tp`).
+    pub function: Atom,
+    /// Call arguments as a proper Erlang list.
+    pub args: Term,
+    /// A short label used in error messages and reply parsing.
+    pub label: &'static str,
+}
+
+/// Encode all RPC envelopes a recipe needs, in dispatch order:
+///
+/// 1. One `dbg:tp` / `dbg:tpl` call per pattern.
+/// 2. One `dbg:p` call per process selector entry.
+///
+/// `dbg:tracer/2` is encoded separately by [`encode_tracer_call`]
+/// because it depends on the trace-port spec returned by the prior
+/// `dbg:trace_port` round trip.
+pub fn encode_recipe_envelopes(recipe: &Recipe) -> Result<Vec<RpcEnvelope>, TraceLiveError> {
+    recipe.limits.validate()?;
+    let mut out = Vec::with_capacity(recipe.patterns.len() + 1);
+
+    let dbg = atom("dbg");
+    for pat in &recipe.patterns {
+        out.push(encode_pattern(dbg.clone(), pat)?);
+    }
+
+    let flags_term = recipe.flags.to_term(!recipe.patterns.is_empty());
+    match &recipe.processes {
+        ProcessSelector::All => out.push(p_envelope(dbg.clone(), atom_term("all"), &flags_term)),
+        ProcessSelector::Existing => {
+            out.push(p_envelope(dbg.clone(), atom_term("existing"), &flags_term))
+        }
+        ProcessSelector::New => out.push(p_envelope(dbg.clone(), atom_term("new"), &flags_term)),
+        ProcessSelector::Pids(pids) => {
+            for pid in pids {
+                out.push(p_envelope(dbg.clone(), Term::Pid(pid.clone()), &flags_term));
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+/// Encode the `dbg:tracer(port, PortFun)` call.
+///
+/// `port_fun` is the Term returned by a prior
+/// `dbg:trace_port(ip, 0)` RPC call. `dbg:tracer/2` invokes it on the
+/// remote node to actually open the IP-port driver and start
+/// listening.
+pub fn encode_tracer_call(port_fun: Term) -> RpcEnvelope {
+    RpcEnvelope {
+        module: atom("dbg"),
+        function: atom("tracer"),
+        args: list_or_nil(vec![atom_term("port"), port_fun]),
+        label: "dbg:tracer",
+    }
+}
+
+/// Encode the `dbg:trace_port(ip, 0)` call -- the first round trip
+/// used to obtain the port-spec fun.
+///
+/// Wire shape: `dbg:trace_port(ip, 0)` returns a fun the remote node
+/// can call to open a fresh trace-ip-driver port.
+pub fn encode_trace_port_spec_call() -> RpcEnvelope {
+    RpcEnvelope {
+        module: atom("dbg"),
+        function: atom("trace_port"),
+        args: list_or_nil(vec![atom_term("ip"), Term::SmallInteger(0)]),
+        label: "dbg:trace_port",
+    }
+}
+
+/// Encode the `dbg:trace_port_control(Node, get_listen_port)` call --
+/// asks the remote dbg server which TCP port the trace-ip driver is
+/// listening on.
+///
+/// `node` is the remote node atom (the `peer.name` of the established
+/// dist connection); the call is invoked over RPC against that same
+/// node, but `dbg:trace_port_control/2` is keyed on the node where the
+/// trace port lives.
+pub fn encode_trace_port_control_call(node: Atom) -> RpcEnvelope {
+    RpcEnvelope {
+        module: atom("dbg"),
+        function: atom("trace_port_control"),
+        args: list_or_nil(vec![Term::Atom(node), atom_term("get_listen_port")]),
+        label: "dbg:trace_port_control",
+    }
+}
+
+/// Encode the `dbg:stop_clear()` cleanup call.
+pub fn encode_stop_clear_call() -> RpcEnvelope {
+    RpcEnvelope {
+        module: atom("dbg"),
+        function: atom("stop_clear"),
+        args: Term::Nil,
+        label: "dbg:stop_clear",
+    }
+}
+
+fn encode_pattern(dbg: Atom, pat: &Pattern) -> Result<RpcEnvelope, TraceLiveError> {
+    let (function_atom, args, label) = match pat {
+        Pattern::Mfa {
+            module,
+            function,
+            arity,
+            action,
+            scope,
+        } => {
+            let action_term = encode_action(action)?;
+            let func_atom = match scope {
+                PatternScope::Exported => atom("tp"),
+                PatternScope::Local => atom("tpl"),
+            };
+            let label: &'static str = match scope {
+                PatternScope::Exported => "dbg:tp",
+                PatternScope::Local => "dbg:tpl",
+            };
+            (
+                func_atom,
+                list_or_nil(vec![
+                    Term::Atom(module.clone()),
+                    Term::Atom(function.clone()),
+                    integer_term(*arity),
+                    action_term,
+                ]),
+                label,
+            )
+        }
+        Pattern::ModuleWildcard {
+            module,
+            action,
+            scope,
+        } => {
+            let action_term = encode_action(action)?;
+            let func_atom = match scope {
+                PatternScope::Exported => atom("tp"),
+                PatternScope::Local => atom("tpl"),
+            };
+            let label: &'static str = match scope {
+                PatternScope::Exported => "dbg:tp",
+                PatternScope::Local => "dbg:tpl",
+            };
+            (
+                func_atom,
+                list_or_nil(vec![
+                    Term::Atom(module.clone()),
+                    atom_term("_"),
+                    atom_term("_"),
+                    action_term,
+                ]),
+                label,
+            )
+        }
+    };
+    Ok(RpcEnvelope {
+        module: dbg,
+        function: function_atom,
+        args,
+        label,
+    })
+}
+
+fn p_envelope(dbg: Atom, selector: Term, flags: &Term) -> RpcEnvelope {
+    RpcEnvelope {
+        module: dbg,
+        function: atom("p"),
+        args: list_or_nil(vec![selector, flags.clone()]),
+        label: "dbg:p",
+    }
+}
+
+/// Encode a [`PatternAction`] into the match-spec atom expected by
+/// `dbg:tp/4`.
+///
+/// `dbg:tp/4` accepts a small set of atom shorthands (`x`, `c`, `cx`,
+/// `caller_trace`, ...). v0.1 maps:
+/// - `Default` -> atom `c` (count call only)
+/// - `ReturnTrace` -> atom `x` (call + return trace)
+/// - `ExceptionTrace` -> atom `cx` (call + exception trace)
+/// - `Raw(Term)` -> the term verbatim (must be a list of match-spec
+///   tuples; we validate it is a proper list).
+fn encode_action(action: &PatternAction) -> Result<Term, TraceLiveError> {
+    match action {
+        PatternAction::Default => Ok(atom_term("c")),
+        PatternAction::ReturnTrace => Ok(atom_term("x")),
+        PatternAction::ExceptionTrace => Ok(atom_term("cx")),
+        PatternAction::Raw(term) => {
+            if !is_proper_list_or_nil_or_atom(term) {
+                return Err(TraceLiveError::InvalidRecipe(
+                    "Pattern::Raw must be a proper list of match-spec tuples or an atom shorthand",
+                ));
+            }
+            Ok(term.clone())
+        }
+    }
+}
+
+fn is_proper_list_or_nil_or_atom(t: &Term) -> bool {
+    match t {
+        Term::Nil => true,
+        Term::Atom(_) => true,
+        Term::List { tail, .. } => matches!(tail.as_ref(), Term::Nil),
+        _ => false,
+    }
+}
+
+/// Build a small atom term (panics only if the static string fails
+/// `Atom::from_utf8` -- impossible for the literals we use here).
+pub(crate) fn atom_term(s: &str) -> Term {
+    Term::Atom(atom(s))
+}
+
+/// Build an `Atom` from a static string; panics only on the
+/// statically-impossible failure of `Atom::from_utf8`.
+pub(crate) fn atom(s: &str) -> Atom {
+    Atom::from_utf8(s.as_bytes()).expect("statically-known atom fits the OTP cap")
+}
+
+/// Build either `Term::Nil` or a proper list with `Term::Nil` tail.
+pub(crate) fn list_or_nil(elements: Vec<Term>) -> Term {
+    if elements.is_empty() {
+        Term::Nil
+    } else {
+        Term::List {
+            elements,
+            tail: Box::new(Term::Nil),
+        }
+    }
+}
+
+/// Pick the smallest ETF integer encoding that fits `n`.
+fn integer_term(n: u32) -> Term {
+    if n <= 255 {
+        Term::SmallInteger(n as u8)
+    } else {
+        Term::Integer(n as i32)
+    }
+}

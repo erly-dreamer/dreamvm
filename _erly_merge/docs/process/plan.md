@@ -23,31 +23,28 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**rizer-trace-live scope doc landed** (anticipated). First
-crate of phase 9.5 (live runtime adapters). Layer 5; composes
-`rizer-rpc` (control plane) + `rizer-erldist-blocking`
-(transport) + `rizer-tracer-client` (event stream) +
-`rizer-trace-events` (typing). Wraps OTP `dbg` with redbug-style
-safety guardrails: bounded sessions (`max_events` /
-`max_duration`), recipe-builder API, typed match-spec patterns.
-Cleanup story is **naive RPC + graceful Drop**: empirical
-verification against mise-pinned OTP 28 confirmed the legacy
-`dbg:start/1` path does not install a parent monitor (only the
-OTP 27+ `session_create/1` path does), so naive
-`rpc:call(Target, dbg, tracer/tp/p, ...)` followed by Drop-time
-`dbg:stop_clear()` is sufficient for the dominant graceful-exit
-case. `kill -9` of the local process leaks remote trace state
-(documented limitation, falls under same-access caveat); a
-linked-anchor pattern that propagates dist-EXIT into
-`dbg:stop_clear()` is queued as a deferred enhancement when an
-unattended consumer surfaces. Targets legacy `dbg` for the full
-supported OTP range (incl. OTP 26 LTS); OTP 27+ session-based
-`trace:*` BIFs deferred-with-engineering-reason. Test strategy:
-golden-ETF recipe-encoding unit tests + integration test pair
-against mise-pinned OTP 28 (iterate-to-completion + explicit
-stop scenarios); no separate oracle file per ADR 0016
-(adapter-crate oracle carve-out). Implementation queued; next session
-pulls v0.1 buildout into Now per ADR 0005.
+**rizer-trace-live v0.1 buildout.** First crate of phase 9.5
+(live runtime adapters). Layer 5; composes `rizer-rpc`
+(control plane) + `rizer-erldist-blocking` (transport) +
+`rizer-tracer-client` (event stream) + `rizer-trace-events`
+(typing). Scope doc landed; this session pulls the buildout
+into Now per ADR 0005.
+
+DoD per `docs/crates/rizer-trace-live.md` (Definition of done
+for v0.1): public API shape (TraceLive, TraceSession, Recipe,
+Pattern, PatternAction, ProcessSelector, ProcessFlags, Limits,
+TraceSummary, StopReason, TraceLiveError); layer-5 entry in
+xtask layer_map; golden-ETF recipe-encoding unit tests, limits
+enforcement tests, Drop-cleanup mock-adapter test, error-variant
+tests; integration test pair against mise-pinned OTP 28
+(iterate-to-completion + explicit stop); no separate oracle
+file per ADR 0016 (adapter-crate carve-out). Cleanup story is
+naive RPC + graceful Drop, empirically verified against OTP 28
+(`dbg:start/1` does not install parent monitor on the legacy
+path). `kill -9` of local process leaks remote trace state
+(documented limitation, same-access caveat); linked-anchor
+pattern queued deferred. OTP 27+ session-based `trace:*` BIFs
+deferred-with-engineering-reason.
 
 Recently shipped:
 

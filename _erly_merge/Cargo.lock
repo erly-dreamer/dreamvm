@@ -1626,6 +1626,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "rizer-trace-live"
+version = "0.0.0"
+dependencies = [
+ "rizer-epmd-blocking",
+ "rizer-erldist",
+ "rizer-erldist-blocking",
+ "rizer-etf",
+ "rizer-rpc",
+ "rizer-symbols",
+ "rizer-trace-events",
+ "rizer-tracer-client",
+ "thiserror",
+]
+
+[[package]]
 name = "rizer-tracer-client"
 version = "0.0.0"
 dependencies = [

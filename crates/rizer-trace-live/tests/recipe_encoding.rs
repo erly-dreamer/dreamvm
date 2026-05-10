@@ -1,0 +1,493 @@
+//! Golden ETF recipe-encoding tests.
+//!
+//! Drives [`rizer_trace_live::encode_recipe_envelopes`] for each
+//! [`PatternAction`] / [`PatternScope`] / [`ProcessSelector`] variant
+//! and asserts the resulting `(Module, Function, Args)` triples are
+//! exactly what `dbg:tp` / `dbg:tpl` / `dbg:p` expect.
+//!
+//! Per the scope doc: "no separate oracle file" -- this crate's
+//! wire-format risk is owned upstream by `rizer-etf`. These tests
+//! verify the recipe-to-RPC mapping (the actual value-add of
+//! rizer-trace-live), not ETF round-trips.
+
+use std::time::Duration;
+
+use rizer_etf::Term;
+use rizer_symbols::{Atom, Pid};
+use rizer_trace_live::{
+    Limits, Pattern, PatternAction, PatternScope, ProcessFlags, ProcessSelector, Recipe,
+    encode_recipe_envelopes, encode_stop_clear_call, encode_trace_port_control_call,
+    encode_trace_port_spec_call, encode_tracer_call,
+};
+
+fn atom(s: &str) -> Atom {
+    Atom::from_utf8(s.as_bytes()).unwrap()
+}
+
+fn atom_term(s: &str) -> Term {
+    Term::Atom(atom(s))
+}
+
+fn list(elements: Vec<Term>) -> Term {
+    Term::List {
+        elements,
+        tail: Box::new(Term::Nil),
+    }
+}
+
+fn dummy_pid() -> Pid {
+    // `creation` non-zero per ADR 0012; `id`/`serial` arbitrary.
+    Pid::new(atom("dist@127.0.0.1"), 1, 0, 1)
+}
+
+#[test]
+fn encodes_mfa_pattern_default_action_exported() {
+    let recipe = Recipe {
+        patterns: vec![Pattern::Mfa {
+            module: atom("lists"),
+            function: atom("seq"),
+            arity: 2,
+            action: PatternAction::Default,
+            scope: PatternScope::Exported,
+        }],
+        processes: ProcessSelector::All,
+        flags: ProcessFlags::default(),
+        limits: Limits {
+            max_events: None,
+            max_duration: None,
+            read_timeout: None,
+        },
+    };
+    let envs = encode_recipe_envelopes(&recipe).expect("encode");
+    assert_eq!(envs.len(), 2, "one tp + one p envelope");
+
+    // First envelope: dbg:tp(lists, seq, 2, c)
+    let tp = &envs[0];
+    assert_eq!(tp.module.as_str(), "dbg");
+    assert_eq!(tp.function.as_str(), "tp");
+    assert_eq!(tp.label, "dbg:tp");
+    assert_eq!(
+        tp.args,
+        list(vec![
+            atom_term("lists"),
+            atom_term("seq"),
+            Term::SmallInteger(2),
+            atom_term("c"),
+        ])
+    );
+
+    // Second envelope: dbg:p(all, [c]) (call default applied because
+    // patterns_present and flags is empty)
+    let p = &envs[1];
+    assert_eq!(p.module.as_str(), "dbg");
+    assert_eq!(p.function.as_str(), "p");
+    assert_eq!(p.label, "dbg:p");
+    assert_eq!(
+        p.args,
+        list(vec![atom_term("all"), list(vec![atom_term("c")])])
+    );
+}
+
+#[test]
+fn encodes_return_trace_action() {
+    let recipe = Recipe {
+        patterns: vec![Pattern::Mfa {
+            module: atom("m"),
+            function: atom("f"),
+            arity: 1,
+            action: PatternAction::ReturnTrace,
+            scope: PatternScope::Exported,
+        }],
+        processes: ProcessSelector::All,
+        flags: ProcessFlags::default(),
+        limits: Limits {
+            max_events: None,
+            max_duration: None,
+            read_timeout: None,
+        },
+    };
+    let envs = encode_recipe_envelopes(&recipe).unwrap();
+    assert_eq!(
+        envs[0].args,
+        list(vec![
+            atom_term("m"),
+            atom_term("f"),
+            Term::SmallInteger(1),
+            atom_term("x"),
+        ])
+    );
+}
+
+#[test]
+fn encodes_exception_trace_action() {
+    let recipe = Recipe {
+        patterns: vec![Pattern::Mfa {
+            module: atom("m"),
+            function: atom("f"),
+            arity: 0,
+            action: PatternAction::ExceptionTrace,
+            scope: PatternScope::Exported,
+        }],
+        processes: ProcessSelector::All,
+        flags: ProcessFlags::default(),
+        limits: Limits {
+            max_events: None,
+            max_duration: None,
+            read_timeout: None,
+        },
+    };
+    let envs = encode_recipe_envelopes(&recipe).unwrap();
+    assert_eq!(
+        envs[0].args,
+        list(vec![
+            atom_term("m"),
+            atom_term("f"),
+            Term::SmallInteger(0),
+            atom_term("cx"),
+        ])
+    );
+}
+
+#[test]
+fn encodes_local_scope_uses_tpl() {
+    let recipe = Recipe {
+        patterns: vec![Pattern::Mfa {
+            module: atom("m"),
+            function: atom("f"),
+            arity: 1,
+            action: PatternAction::Default,
+            scope: PatternScope::Local,
+        }],
+        processes: ProcessSelector::All,
+        flags: ProcessFlags::default(),
+        limits: Limits {
+            max_events: None,
+            max_duration: None,
+            read_timeout: None,
+        },
+    };
+    let envs = encode_recipe_envelopes(&recipe).unwrap();
+    assert_eq!(envs[0].function.as_str(), "tpl");
+    assert_eq!(envs[0].label, "dbg:tpl");
+}
+
+#[test]
+fn encodes_module_wildcard_pattern() {
+    let recipe = Recipe {
+        patterns: vec![Pattern::ModuleWildcard {
+            module: atom("foo"),
+            action: PatternAction::Default,
+            scope: PatternScope::Exported,
+        }],
+        processes: ProcessSelector::All,
+        flags: ProcessFlags::default(),
+        limits: Limits {
+            max_events: None,
+            max_duration: None,
+            read_timeout: None,
+        },
+    };
+    let envs = encode_recipe_envelopes(&recipe).unwrap();
+    // dbg:tp(foo, '_', '_', c)
+    assert_eq!(
+        envs[0].args,
+        list(vec![
+            atom_term("foo"),
+            atom_term("_"),
+            atom_term("_"),
+            atom_term("c"),
+        ])
+    );
+}
+
+#[test]
+fn encodes_raw_action_verbatim() {
+    let raw = list(vec![Term::Tuple(vec![
+        atom_term("_"),
+        Term::Nil,
+        list(vec![Term::Tuple(vec![atom_term("return_trace")])]),
+    ])]);
+    let recipe = Recipe {
+        patterns: vec![Pattern::Mfa {
+            module: atom("m"),
+            function: atom("f"),
+            arity: 1,
+            action: PatternAction::Raw(raw.clone()),
+            scope: PatternScope::Exported,
+        }],
+        processes: ProcessSelector::All,
+        flags: ProcessFlags::default(),
+        limits: Limits {
+            max_events: None,
+            max_duration: None,
+            read_timeout: None,
+        },
+    };
+    let envs = encode_recipe_envelopes(&recipe).unwrap();
+    let action = match &envs[0].args {
+        Term::List { elements, .. } => elements.last().cloned().unwrap(),
+        _ => panic!("expected list args"),
+    };
+    assert_eq!(action, raw);
+}
+
+#[test]
+fn rejects_raw_action_with_non_list_body() {
+    let raw = Term::SmallInteger(42); // bare integer is not a match spec
+    let recipe = Recipe {
+        patterns: vec![Pattern::Mfa {
+            module: atom("m"),
+            function: atom("f"),
+            arity: 1,
+            action: PatternAction::Raw(raw),
+            scope: PatternScope::Exported,
+        }],
+        processes: ProcessSelector::All,
+        flags: ProcessFlags::default(),
+        limits: Limits {
+            max_events: None,
+            max_duration: None,
+            read_timeout: None,
+        },
+    };
+    let err = encode_recipe_envelopes(&recipe).unwrap_err();
+    assert!(matches!(
+        err,
+        rizer_trace_live::TraceLiveError::InvalidRecipe(_)
+    ));
+}
+
+#[test]
+fn encodes_existing_and_new_process_selectors() {
+    for (selector, expected_atom) in [
+        (ProcessSelector::Existing, "existing"),
+        (ProcessSelector::New, "new"),
+    ] {
+        let recipe = Recipe {
+            patterns: vec![Pattern::Mfa {
+                module: atom("m"),
+                function: atom("f"),
+                arity: 0,
+                action: PatternAction::Default,
+                scope: PatternScope::Exported,
+            }],
+            processes: selector,
+            flags: ProcessFlags::default(),
+            limits: Limits {
+                max_events: None,
+                max_duration: None,
+                read_timeout: None,
+            },
+        };
+        let envs = encode_recipe_envelopes(&recipe).unwrap();
+        let p_args = &envs[1].args;
+        match p_args {
+            Term::List { elements, .. } => {
+                assert_eq!(elements[0], atom_term(expected_atom));
+            }
+            _ => panic!("expected list"),
+        }
+    }
+}
+
+#[test]
+fn encodes_pid_selector_as_one_p_call_per_pid() {
+    let pid_a = dummy_pid();
+    let pid_b = Pid::new(atom("dist@127.0.0.1"), 2, 0, 1);
+    let recipe = Recipe {
+        patterns: vec![Pattern::Mfa {
+            module: atom("m"),
+            function: atom("f"),
+            arity: 0,
+            action: PatternAction::Default,
+            scope: PatternScope::Exported,
+        }],
+        processes: ProcessSelector::Pids(vec![pid_a.clone(), pid_b.clone()]),
+        flags: ProcessFlags::default(),
+        limits: Limits {
+            max_events: None,
+            max_duration: None,
+            read_timeout: None,
+        },
+    };
+    let envs = encode_recipe_envelopes(&recipe).unwrap();
+    // 1 tp + 2 p calls
+    assert_eq!(envs.len(), 3);
+    assert_eq!(envs[0].function.as_str(), "tp");
+    assert_eq!(envs[1].function.as_str(), "p");
+    assert_eq!(envs[2].function.as_str(), "p");
+    let p1_args = match &envs[1].args {
+        Term::List { elements, .. } => elements.clone(),
+        _ => panic!("expected list"),
+    };
+    assert_eq!(p1_args[0], Term::Pid(pid_a));
+    let p2_args = match &envs[2].args {
+        Term::List { elements, .. } => elements.clone(),
+        _ => panic!("expected list"),
+    };
+    assert_eq!(p2_args[0], Term::Pid(pid_b));
+}
+
+#[test]
+fn process_flags_emit_full_atom_set() {
+    let flags = ProcessFlags {
+        call: true,
+        send: true,
+        recv: true,
+        procs: true,
+        running: true,
+        garbage_collection: true,
+        timestamp: true,
+    };
+    let term = flags.to_term(true);
+    let elements = match term {
+        Term::List { elements, .. } => elements,
+        other => panic!("expected list, got {other:?}"),
+    };
+    let strs: Vec<String> = elements
+        .iter()
+        .map(|t| match t {
+            Term::Atom(a) => a.as_str().to_string(),
+            other => panic!("expected atom, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        strs,
+        vec![
+            "c",
+            "s",
+            "r",
+            "p",
+            "running",
+            "garbage_collection",
+            "timestamp"
+        ]
+    );
+}
+
+#[test]
+fn empty_flags_with_no_patterns_is_nil() {
+    let recipe = Recipe {
+        patterns: vec![],
+        processes: ProcessSelector::All,
+        flags: ProcessFlags::default(),
+        limits: Limits {
+            max_events: None,
+            max_duration: None,
+            read_timeout: None,
+        },
+    };
+    let envs = encode_recipe_envelopes(&recipe).unwrap();
+    // Just one p envelope; no tp.
+    assert_eq!(envs.len(), 1);
+    let p = &envs[0];
+    assert_eq!(
+        p.args,
+        list(vec![atom_term("all"), Term::Nil /* empty flags */])
+    );
+}
+
+#[test]
+fn encodes_trace_port_spec_call() {
+    let env = encode_trace_port_spec_call();
+    assert_eq!(env.module.as_str(), "dbg");
+    assert_eq!(env.function.as_str(), "trace_port");
+    assert_eq!(env.args, list(vec![atom_term("ip"), Term::SmallInteger(0)]));
+}
+
+#[test]
+fn encodes_trace_port_control_call() {
+    let env = encode_trace_port_control_call(atom("target@host"));
+    assert_eq!(env.function.as_str(), "trace_port_control");
+    assert_eq!(
+        env.args,
+        list(vec![atom_term("target@host"), atom_term("get_listen_port")])
+    );
+}
+
+#[test]
+fn encodes_tracer_call_carries_port_fun_verbatim() {
+    // We treat the port-fun term opaquely; an atom suffices for the test.
+    let port_fun = atom_term("opaque_port_fun");
+    let env = encode_tracer_call(port_fun.clone());
+    assert_eq!(env.module.as_str(), "dbg");
+    assert_eq!(env.function.as_str(), "tracer");
+    assert_eq!(env.args, list(vec![atom_term("port"), port_fun]));
+}
+
+#[test]
+fn encodes_stop_clear_call() {
+    let env = encode_stop_clear_call();
+    assert_eq!(env.module.as_str(), "dbg");
+    assert_eq!(env.function.as_str(), "stop_clear");
+    assert_eq!(env.args, Term::Nil);
+}
+
+#[test]
+fn limits_constructor_rejects_read_timeout_above_max_duration() {
+    let limits = Limits {
+        max_events: None,
+        max_duration: Some(Duration::from_secs(5)),
+        read_timeout: Some(Duration::from_secs(10)),
+    };
+    let err = limits.validate().unwrap_err();
+    assert!(matches!(
+        err,
+        rizer_trace_live::TraceLiveError::InvalidRecipe(_)
+    ));
+}
+
+#[test]
+fn limits_constructor_accepts_read_timeout_equal_to_max_duration() {
+    let limits = Limits {
+        max_events: None,
+        max_duration: Some(Duration::from_secs(5)),
+        read_timeout: Some(Duration::from_secs(5)),
+    };
+    limits.validate().unwrap();
+}
+
+#[test]
+fn limits_constructor_accepts_max_duration_with_no_read_timeout() {
+    let limits = Limits {
+        max_events: None,
+        max_duration: Some(Duration::from_secs(5)),
+        read_timeout: None,
+    };
+    limits.validate().unwrap();
+}
+
+#[test]
+fn limits_default_is_safe_pull_with_no_caps() {
+    let d = Limits::default();
+    assert!(d.read_timeout.is_some());
+    assert_eq!(d.max_events, None);
+    assert_eq!(d.max_duration, None);
+    d.validate().unwrap();
+}
+
+#[test]
+fn arity_above_255_uses_integer_encoding() {
+    let recipe = Recipe {
+        patterns: vec![Pattern::Mfa {
+            module: atom("m"),
+            function: atom("f"),
+            arity: 256,
+            action: PatternAction::Default,
+            scope: PatternScope::Exported,
+        }],
+        processes: ProcessSelector::All,
+        flags: ProcessFlags::default(),
+        limits: Limits {
+            max_events: None,
+            max_duration: None,
+            read_timeout: None,
+        },
+    };
+    let envs = encode_recipe_envelopes(&recipe).unwrap();
+    let arity_term = match &envs[0].args {
+        Term::List { elements, .. } => elements[2].clone(),
+        _ => panic!("expected list"),
+    };
+    assert!(matches!(arity_term, Term::Integer(256)));
+}
