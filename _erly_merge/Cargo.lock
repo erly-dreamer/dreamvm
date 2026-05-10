@@ -1122,7 +1122,7 @@ checksum = "dc897dd8d9e8bd1ed8cdad82b5966c3e0ecae09fb1907d58efaa013543185d0a"
 
 [[package]]
 name = "rizer-app-resource"
-version = "0.1.0"
+version = "0.0.0"
 dependencies = [
  "proptest",
  "rizer-erl-term",
@@ -1191,7 +1191,7 @@ dependencies = [
 
 [[package]]
 name = "rizer-code-server-model"
-version = "0.1.0"
+version = "0.0.0"
 dependencies = [
  "proptest",
  "rizer-symbols",
@@ -1254,7 +1254,7 @@ dependencies = [
 
 [[package]]
 name = "rizer-crashdump"
-version = "0.1.0"
+version = "0.0.0"
 dependencies = [
  "base64",
  "criterion 0.8.2",
@@ -1446,7 +1446,7 @@ dependencies = [
 
 [[package]]
 name = "rizer-gleam-cache"
-version = "0.1.0"
+version = "0.0.0"
 dependencies = [
  "capnp",
  "proptest",
@@ -1455,7 +1455,7 @@ dependencies = [
 
 [[package]]
 name = "rizer-hcr-safety"
-version = "0.1.0"
+version = "0.0.0"
 dependencies = [
  "proptest",
  "rizer-appup",
@@ -1572,7 +1572,7 @@ dependencies = [
 
 [[package]]
 name = "rizer-source"
-version = "0.1.0"
+version = "0.0.0"
 dependencies = [
  "proptest",
  "rowan",
@@ -1616,7 +1616,7 @@ dependencies = [
 
 [[package]]
 name = "rizer-trace-events"
-version = "0.1.0"
+version = "0.0.0"
 dependencies = [
  "proptest",
  "rizer-etf",

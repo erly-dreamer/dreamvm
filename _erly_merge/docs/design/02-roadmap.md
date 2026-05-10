@@ -1246,8 +1246,14 @@ known, sequencing in mind; will land when its turn comes.
 under the toolbox philosophy, deps shipped or near-shipped,
 but no specific commitment to sequencing yet. Candidates can
 move to anticipated when a sequencing decision is made, and
-to ready when the work lands. The three values are meant to
-make it visible what is on the table without forcing premature
+to ready when the work lands. `declined` -- a previously
+listed candidate where stewardship review concluded the
+shape is wrong (typically because the work belongs in an
+adjacent crate, or because the gap that motivated the
+candidate is illusory). Declined entries stay in the
+at-a-glance table for the audit trail; the section body
+describes the reasoning. The four values are meant to make
+it visible what is on the table without forcing premature
 sequencing.
 
 ## Open questions
