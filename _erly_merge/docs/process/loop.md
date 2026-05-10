@@ -123,11 +123,22 @@ silently is the failure mode this loop exists to prevent.
    wrong -- it produced harder-to-read history without
    improving review quality.
 
+**Step back**
+
+10. Forget the structure for a moment. If a colleague asked
+    "anything else worth knowing before I move on?" -- what
+    would you say? Infrastructure annoyances, test-harness
+    ergonomics, surprising tooling, peripheral observations
+    that did not fit any question above, or observations about
+    the process itself. "Nothing" requires an explicit reason;
+    "I covered everything in Q1-Q9" is not it -- those are
+    scoped, this one is unbounded.
+
 **Closure**
 
-10. Are all answers above routed to a durable destination?
+11. Are all answers above routed to a durable destination?
     Anything still floating?
-11. Is the plan now in a state where another agent could pick up
+12. Is the plan now in a state where another agent could pick up
     cold and continue?
 
 ## Step 6: Route findings to destinations
@@ -143,6 +154,7 @@ silently is the failure mode this loop exists to prevent.
 | Forward-looking insights             | Refine *Up next* / *Soon*, or *Open questions*           |
 | New ideas (tactical)                 | *Open questions*                                         |
 | New ideas (strategic)                | New ADR or stewardship update; reference from *Open Qs*  |
+| Step-back peripheral observations    | Scope-doc *Open questions*, *Up next*, or loop revision  |
 
 After routing, *Recent discoveries* in `plan.md` should be
 empty. A non-empty discoveries section after a loop step means

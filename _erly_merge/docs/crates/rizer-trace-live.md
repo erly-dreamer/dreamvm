@@ -676,6 +676,26 @@ session, by design).
    composition over `rizer_cluster::process_info` is
    open. v0.1 stays composable; revisit when the explorer
    or a similar tool surfaces the need.
+5. **Per-call refresh of the tracer-port read timeout.**
+   `LimitTracker::effective_read_timeout` computes the right
+   per-`next_event` budget (capped at the remaining
+   `max_duration`), but `TraceSession` cannot apply it to the
+   underlying `TcpStream`: `TracerClient<R>` does not expose a
+   mutable handle to its reader. The wall-clock cap is still
+   enforced before each read via `check_duration`, so the
+   practical impact is one extra `read_timeout` of waiting on
+   a quiet stream after `max_duration` elapses. Resolution
+   needs an upstream `TracerClient::set_read_timeout(Duration)`
+   or `inner_mut() -> &mut R` API; lands when a consumer
+   surfaces a workload that pressures the gap.
+6. **`stop()` summary lost on cleanup error.**
+   `TraceSession::stop` returns
+   `Result<TraceSummary, TraceLiveError>`, so a cleanup-RPC
+   failure discards the partial summary (`events_seen`,
+   `duration`) the consumer might still want. Candidates for a
+   future API: return `(TraceSummary, Result<(), _>)`, or split
+   into `into_summary` + `cleanup`. Not earned at v0.1; revisit
+   when a consumer needs the partial summary on the error path.
 
 ## Notes on design choices
 
