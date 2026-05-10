@@ -1,0 +1,163 @@
+//! Error type for the live instrument wrapper.
+
+use std::error::Error as StdError;
+
+use rizer_erldist_blocking::DistBlockingError;
+use rizer_etf::Term;
+use rizer_instrument::InstrumentError;
+use rizer_rpc::RpcEncodeError;
+
+/// Errors returned by [`InstrumentLive`](crate::InstrumentLive).
+#[derive(Debug, thiserror::Error)]
+pub enum InstrumentLiveError {
+    /// Connect / dist-handshake failure during
+    /// [`InstrumentLive::connect`](crate::InstrumentLive::connect).
+    #[error("dist connect failed: {0}")]
+    Connect(#[source] DistBlockingError),
+
+    /// Mid-call control-plane error from the underlying [`Adapter`].
+    /// For the default [`DistConnection`] adapter this wraps a
+    /// [`DistBlockingError`]; tests may surface their mock's own error
+    /// type through the same variant.
+    ///
+    /// [`Adapter`]: crate::Adapter
+    /// [`DistConnection`]: rizer_erldist_blocking::DistConnection
+    #[error("control-plane adapter failed: {0}")]
+    Adapter(#[source] Box<dyn StdError + Send + Sync>),
+
+    /// RPC reply was an unexpected shape (not `{{ok, _}}` or
+    /// `{{error, not_enabled}}`).
+    #[error("unexpected reply to {call}: {term:?}")]
+    UnexpectedReply {
+        /// The remote function whose reply was malformed
+        /// (e.g. `instrument:allocations`).
+        call: &'static str,
+        /// The reply term as received. Boxed so error variants stay
+        /// small (the [`Term`] graph can be arbitrarily large).
+        term: Box<Term>,
+    },
+
+    /// Remote BIF returned `{{error, not_enabled}}` -- no allocator
+    /// instances responded with histograms for the requested types.
+    /// Operationally expected; the caller toggles `+M<S>atags` (or
+    /// equivalent) and retries.
+    #[error("instrument BIF not enabled for {call}")]
+    NotEnabled {
+        /// The remote function that returned not_enabled.
+        call: &'static str,
+    },
+
+    /// `{{ok, Term}}` reply could not be decoded by `rizer-instrument`.
+    /// Wraps the upstream error so the consumer can match on the
+    /// underlying decode failure.
+    #[error("decode failed for {call}: {source}")]
+    Decode {
+        /// The remote function whose reply could not be decoded.
+        call: &'static str,
+        /// The upstream decode error.
+        #[source]
+        source: InstrumentError,
+    },
+
+    /// Local `Rpc` state machine refused the encoding (only fires for
+    /// `creation == 0`, which the wire layer never produces).
+    #[error("rpc encode failed: {0}")]
+    RpcEncode(#[source] RpcEncodeError),
+
+    /// Round-trip exceeded the per-call timeout.
+    #[error("rpc round-trip timed out for {call}")]
+    RpcTimeout {
+        /// The remote function whose reply we were waiting for.
+        call: &'static str,
+    },
+
+    /// Dist channel closed before the reply arrived.
+    #[error("dist channel went down before {call} completed")]
+    NodeDown {
+        /// The remote function whose reply we were waiting for.
+        call: &'static str,
+    },
+}
+
+impl From<RpcEncodeError> for InstrumentLiveError {
+    fn from(e: RpcEncodeError) -> Self {
+        InstrumentLiveError::RpcEncode(e)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn known_atom(s: &str) -> rizer_symbols::Atom {
+        rizer_symbols::Atom::from_utf8(s.as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn unexpected_reply_displays_call_name() {
+        let err = InstrumentLiveError::UnexpectedReply {
+            call: "instrument:allocations",
+            term: Box::new(Term::Atom(known_atom("nope"))),
+        };
+        let msg = err.to_string();
+        assert!(msg.contains("instrument:allocations"), "{msg}");
+    }
+
+    #[test]
+    fn not_enabled_displays_call_name() {
+        let err = InstrumentLiveError::NotEnabled {
+            call: "instrument:allocations",
+        };
+        let msg = err.to_string();
+        assert!(msg.contains("instrument:allocations"), "{msg}");
+    }
+
+    #[test]
+    fn decode_wraps_upstream_source() {
+        let source = InstrumentError::NotEnabled;
+        let err = InstrumentLiveError::Decode {
+            call: "instrument:carriers",
+            source,
+        };
+        let msg = err.to_string();
+        assert!(msg.contains("instrument:carriers"), "{msg}");
+    }
+
+    #[test]
+    fn rpc_encode_from_impl() {
+        let inner = RpcEncodeError::InvalidLocalCreation { creation: 0 };
+        let err = InstrumentLiveError::from(inner);
+        assert!(matches!(err, InstrumentLiveError::RpcEncode(_)));
+    }
+
+    #[test]
+    fn rpc_timeout_displays_call_name() {
+        let err = InstrumentLiveError::RpcTimeout {
+            call: "instrument:allocations",
+        };
+        assert!(err.to_string().contains("instrument:allocations"));
+    }
+
+    #[test]
+    fn node_down_displays_call_name() {
+        let err = InstrumentLiveError::NodeDown {
+            call: "instrument:carriers",
+        };
+        assert!(err.to_string().contains("instrument:carriers"));
+    }
+
+    #[test]
+    fn adapter_error_wraps_box() {
+        #[derive(Debug)]
+        struct MockErr;
+        impl std::fmt::Display for MockErr {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "mock")
+            }
+        }
+        impl std::error::Error for MockErr {}
+
+        let err = InstrumentLiveError::Adapter(Box::new(MockErr));
+        assert!(err.to_string().contains("mock"));
+    }
+}

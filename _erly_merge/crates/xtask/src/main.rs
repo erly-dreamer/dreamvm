@@ -523,6 +523,7 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("rizer-callgraph", 5),
         ("rizer-xref", 5),
         ("rizer-trace-live", 5),
+        ("rizer-instrument-live", 5),
         // Layer 6: cluster introspection toolkit.
         ("rizer-cluster", 6),
         // Layer 7: HCR safety analyzer.

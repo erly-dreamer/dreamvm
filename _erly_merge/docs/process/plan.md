@@ -23,19 +23,22 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Pull the next phase-9.5 candidate.** With rizer-trace-live
-shipped, the live family has its bedrock primitive. The next
-buildout candidate per the at-a-glance table is one of: a
-trigger-and-collect adapter (rizer-{c,e,f}prof-live,
-rizer-msacc-live, rizer-instrument-live -- each a thin layer
-over the static parser), a runtime-only query crate
-(rizer-process-info, rizer-system-info, rizer-pg,
-rizer-global, rizer-net-kernel, rizer-supervisor,
-rizer-app-runtime, rizer-persistent-term), or
-rizer-crashdump-trigger (live trigger + capture, pairs with
-the resolver). Confirm the next-up choice and pull it into Now;
-the trigger-and-collect adapters are the smallest individual
-chunks and would let the live family ship breadth quickly.
+**Build out rizer-instrument-live v0.1.** Layer 5 trigger-and-
+collect adapter: typed wrapper over `instrument:allocations/0,1`
+and `instrument:carriers/0,1`, RPC over `rizer-erldist-blocking`,
+results parsed via `rizer-instrument`. Picked first among the
+phase-9.5 candidates because it is the smallest single chunk
+(pure read-only RPC, no profile lifecycle, no window) and it
+sets the template for the remaining trigger-and-collect family
+(`rizer-msacc-live`, `rizer-{c,e,f}prof-live`) and the runtime-
+only queries (`rizer-process-info`, `rizer-system-info`,
+`rizer-pg`, `rizer-global`, `rizer-net-kernel`,
+`rizer-supervisor`, `rizer-app-runtime`,
+`rizer-persistent-term`). DoD mirrors trace-live's pattern:
+scope doc, single-commit buildout (skeleton + types + RPC
+encoding + golden-ETF unit tests + mock-adapter Drop test +
+real-OTP integration tests), chunk-boundary review, status
+flip + roadmap sync.
 
 Recently shipped:
 
