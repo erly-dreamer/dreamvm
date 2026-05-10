@@ -53,6 +53,40 @@ mid-write recovery path silently end up exercising only the
 post-checkpoint path, and the differential oracle has nothing
 to catch when the mid-write decoder regresses.
 
+## Reproducibility under wall-clock noise
+
+Some BEAM tools record wall-clock measurements as part of
+their output: `eprof` captures microsecond timings,
+`ttb` / `dbg` traces carry `now()` timestamps, anything
+profile-shaped that uses `erlang:monotonic_time` is in the
+same family. The bytes those tools write are not byte-stable
+across regenerations, even with a fully deterministic
+workload, because the timestamps themselves vary.
+
+The reproducibility property ADR 0008 needs is *not* "the
+fixture file's bytes are identical between two
+regenerations" -- that is impossible for time-based outputs.
+The property is "within one
+`gen-<crate>-fixtures` + `gen-<crate>-oracle` cycle, the
+fixture and the oracle derive from the same
+canonical-implementation snapshot, so the parser's reading
+of the fixture matches the oracle's reading of the same
+underlying state." The two outputs are committed together
+and updated together; the diff at regeneration time is
+expected to be noisy in time slots and stable in everything
+else.
+
+What *must* be reproducible across cycles, even for
+time-based fixtures: the structural shape of the output
+(field order, separator placement, header values), the
+identifiers (MFA strings, table names), and the integer
+counts (call counts, object counts). If any of those drift
+across cycles, the workload is non-deterministic in a way
+that is not load-bearing for the oracle, and that drift
+should be eliminated. `rizer-eprof` documents this pattern
+in its scope doc; future time-based-profiler crates should
+adopt the same posture and call it out explicitly.
+
 ## Differential testing against OTP
 
 ADR 0008 is the discipline. Format and protocol crates validate
@@ -71,6 +105,19 @@ bias. The oracle is the discipline that catches it. Skipping
 the oracle for "property tests cover this" is misframing:
 property tests verify internal consistency; the oracle verifies
 the canonical wire shape.
+
+The discipline catches research-note errors too. During
+`rizer-ets-snapshot` v0.1 the implementer's research note
+described the on-disk header as a "flat alternating
+`{k1, v1, k2, v2, ...}` tuple"; the unit tests built around
+that claim would have passed; the parser would have shipped
+wrong. The real fixture + oracle caught it on the first run --
+the actual format is a tuple of 2-tuples
+(`list_to_tuple/1` over a proplist of pairs). This is the
+canonical example of why a research note is not a substitute
+for the oracle: the note is what we *think* the format is;
+the oracle is what OTP actually produces. When the two
+disagree, the oracle wins.
 
 When a format or protocol crate has no oracle yet, the scope
 doc's *Test strategy* section says so explicitly and the *Open

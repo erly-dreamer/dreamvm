@@ -464,3 +464,41 @@ captured an empty body. The wrapper in
 var and relies on `--format=plain` (locale-independent ASCII)
 plus stderr separation (Mix routes locale warnings and Hex
 resolution chatter to stderr).
+
+## Why do BEAM fixture generators build a stable worker module via `compile:forms`?
+
+`rizer-fprof`, `rizer-eprof`, and `rizer-cprof` all generate
+their fixtures by driving an Erlang escript that runs a small
+workload through the corresponding profiler. The workload
+needs to be a real BEAM function so the profiler can attribute
+calls to it; the natural reach is for an inline lambda inside
+the escript:
+
+```erlang
+%% the trap
+lists:foldl(fun(X, A) -> A + X end, 0, lists:seq(1, 10000))
+```
+
+This compiles successfully but the lambda lives in the
+escript's synthetic wrapper module, whose name embeds wall-
+clock timestamps and a sequence number:
+`gen_eprof_fixtures_erl__escript__1778__379250__223187__8`.
+Every regeneration produces a different module name, so the
+captured `module:function/arity` strings in the profiler
+output are non-reproducible -- a hard violation of ADR 0008's
+oracle-reproducibility expectation.
+
+The workaround all three crates settled on: build a stable
+worker module via `compile:forms` with a hand-written
+abstract format, load it via `code:load_binary`, and call
+into the *named* module from the workload. The synthetic
+escript module name still appears in non-profiled positions
+(e.g. profile control), but the workload's MFAs are stable
+across regenerations.
+
+This pattern is the established discipline for any future
+BEAM fixture generator that needs to attribute calls to user
+code. Inline lambdas in escripts are the trap; the named
+worker module is the answer. See
+`crates/xtask/src/oracle.rs`'s `FPROF_GEN_ERL` /
+`EPROF_GEN_ERL` / `CPROF_GEN_ERL` for the canonical shape.

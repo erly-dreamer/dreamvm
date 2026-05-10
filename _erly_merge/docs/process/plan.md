@@ -21,25 +21,56 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-(open) -- ready to pull from *Up next*. The eprof / fprof /
-cprof trio is complete (phase 9 profiler-format layer).
+**Hash-crate ADR + retrofit.** Three crates now defer MD5
+verification for the same reason -- `rizer-dets`,
+`rizer-disk-log`, `rizer-ets-snapshot`. The "third deferring
+crate" trigger named below has fired. `rizer-erldist` already
+uses `md-5 = "0.10"` for the dist-handshake challenge
+response, so the workspace precedent is set. The chunk:
+
+1. Audit current hash usage across the workspace
+   (`rizer-erldist` confirmed; check `rizer-beam-format` for
+   BEAM module checksums; check anything else surfacing).
+2. Write an ADR (next number after 0012) ratifying `md-5`
+   from `RustCrypto/hashes` as the workspace consensus for
+   MD5, naming when SHA / blake3 / ring would or would not
+   be appropriate, and the policy for how new hash-using
+   crates pick.
+3. Retrofit MD5 verification into the three deferring
+   crates. For each: surface a `verify_md5` method, document
+   the digest scope (what bytes are hashed, which items are
+   excluded), wire unit tests using known-good fixtures.
+4. Update the corresponding scope-doc Deferred entries to
+   point at the ADR rather than the open question.
 
 ## Up next
 
-Pick the next item to promote based on consumer pull:
+Pick the next item to promote based on consumer pull. The
+roadmap at-a-glance table at the bottom of `02-roadmap.md`
+is the source of truth for "is X shipped?" -- grep it before
+adding tasks.
 
-- **Core Erlang text parser** (in-crate `rizer-core-erlang`
-  completion; v0.2). Out-of-domain entries already named in
-  the scope doc; v0.2 lifts them in.
-- **fprof aggregator follow-on** (in-crate `rizer-fprof`
-  v0.2 -- the `(cnt, acc, own)` callgraph computation
-  deferred at v0.1).
-- **rizer-xref v0.2 functions-mode** (layer 5; depends on
-  `rizer-erl-ast` -- functions-mode AST walking).
-- **rizer-types** (after xref; the typed-lattice base for
-  spec-diff per-position consumer-facing data).
+In-crate v0.2 follow-ons (deferred at v0.1 with named
+engineering reasons):
 
-See `docs/design/02-roadmap.md` phases 9-11 for the longer
+- **rizer-core-erlang v0.2** -- Core Erlang text parser
+  (port of `core_parse.yrl`/`core_scan.erl`).
+- **rizer-fprof v0.2** -- the `(cnt, acc, own)` aggregator
+  replicating `fprof:analyse/1`.
+- **rizer-xref v0.2** -- functions-mode (depends on
+  `rizer-erl-ast` walking).
+
+Anticipated crates with deps already shipped:
+
+- **rizer-types** -- BDD-based set-theoretic lattice
+  (the most complex foundation crate; unblocks
+  `rizer-spec-diff` per-position and `rizer-hcr-safety`
+  rigorous spec-narrowing).
+- **rizer-behaviours**, **rizer-edoc**, **rizer-exdoc**,
+  **rizer-elixir-ast**, **rizer-project-lock** -- phase 8
+  format-coverage; clean v0.1 chunks.
+
+See `docs/design/02-roadmap.md` phases 8-11 for the longer
 horizon.
 
 ## Eventually
@@ -80,18 +111,12 @@ runs.
   measure at first release because a consumer's latency
   budget forces it) is the contrast point that earns the
   ADR.
-- **MD5-deferral / hash-crate ADR.** `rizer-dets` defers v9(c)
-  header MD5 verification; `rizer-disk-log` defers per-entry
-  MD5 verification on entries >=65528 bytes. Both with the
-  same engineering reason: no rizer foundation crate has
-  adopted a hash-crate dependency yet, so picking one
-  unilaterally would commit the workspace to a default
-  without evidence. ADR earned when a third crate cannot
-  defer (e.g. a forensic-integrity consumer that needs MD5
-  on first ship), at which point we name the consensus
-  hash crate (md-5 / sha2 / ring / blake3) in an ADR and
-  retroactively wire it into the deferred crates. Same
-  shape as the deferred-benchmark question above.
+- ~~**MD5-deferral / hash-crate ADR.**~~ Earned and pulled
+  into *Now* (above). Three deferring crates trip the
+  trigger: `rizer-dets` (v9(c) header MD5), `rizer-disk-log`
+  (per-large-entry MD5), `rizer-ets-snapshot` (trailer MD5).
+  `rizer-erldist` already uses `md-5 = "0.10"` for the dist
+  handshake -- the precedent the ADR ratifies.
 
 - **rizer-spec-diff per-position consumer-facing data.** The
   internal classification compares per-position to produce
