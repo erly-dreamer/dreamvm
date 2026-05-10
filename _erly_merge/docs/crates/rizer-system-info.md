@@ -688,12 +688,25 @@ connection).
    crate's `system.rs` typed 11 of these keys in a sans-io
    shape (`(PendingId, DistMessage, ReplyParser<T>)` triples).
    This crate ships a focused, I/O-driving wrapper covering
-   broader surface. Trigger to act: this crate ships v0.1 (the
-   second runtime-only-query phase-9.5 crate after
-   `rizer-process-info`), making the cluster duplication
-   visible to a third consumer at which point the consolidation
-   is a focused refactor. Cluster is layer 6 above this crate
-   at layer 5; the move is layer-rule-clean.
+   broader surface.
+
+   **Status (2026-05-10).** Same situation as
+   `rizer-process-info`'s open question 1: the
+   infrastructure trigger fired, but the shape divergence
+   (different SystemInfoKey variant set, different value
+   enum shape) and the layer boundary (sans-io triples vs
+   I/O-driving) make the work bigger than "focused
+   refactor." `rizer-explorer` consumes cluster's types.
+
+   **Revised trigger to act.** Defer until
+   `rizer-app-runtime` ships, then consolidate all three
+   duplicated pairs (`-process-info` /
+   `cluster::process`, `-system-info` /
+   `cluster::system`, `-app-runtime` / `cluster::app`)
+   in one focused refactor. One canonical-shape decision
+   for all three pairs is cleaner than three incremental
+   moves. Layer rule permits the move now (cluster is
+   layer 6, this crate is layer 5).
 2. **`Custom(Atom)` escape hatch.** See *Deferred*. Worth
    surfacing for v0.2? Trigger: a tool builder surfaces a key
    that does not warrant inclusion in the typed enum yet

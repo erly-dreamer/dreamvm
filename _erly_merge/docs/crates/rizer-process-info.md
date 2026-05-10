@@ -583,15 +583,35 @@ I/O). Std-only plus `rizer-symbols`, `rizer-etf`,
    `registered/0`, `whereis/1`, and `is_process_alive/1`,
    which the scope decision here intentionally declined --
    their natural home is `rizer-global` / cluster-name-
-   services per the roadmap. Trigger to act:
-   `rizer-system-info` lands (next phase-9.5 pick) and
-   reuses the same Adapter / encoder / decoder pattern,
-   making the duplicated-shape cost visible to a third
-   consumer; at that point the consolidation is a focused
-   refactor (cluster delegates to `rizer-process-info`
-   for the typed shapes and per-item parsers) rather than
-   a "someday" item. Layer rule already permits the move
-   (cluster is layer 6, this crate is layer 5).
+   services per the roadmap.
+
+   **Status (2026-05-10).** The infrastructure trigger
+   (a second runtime-only-query crate -- `rizer-system-info`
+   -- shipping with the same Adapter pattern) fired, but
+   investigation showed the work is bigger than the prior
+   "focused refactor" framing implied. The shape divergence
+   is not just naming: cluster has different abstractions
+   (`ProcessInfoMfa` conflates what we split into `Mfa` +
+   `MfaLocation`; cluster's `MonitorInfo` has a different
+   inner union than `MonitorTarget`), and the API contracts
+   differ at the layer boundary (sans-io triples vs
+   I/O-driving connection). `rizer-explorer` (Layer 9)
+   pulls cluster's types directly, so moving cluster
+   forces explorer follow-up.
+
+   **Revised trigger to act.** Wait for `rizer-app-runtime`
+   to ship (the next phase-9.5 runtime-only-query crate),
+   at which point we will have three duplicated pairs
+   (cluster::process / -process-info; cluster::system /
+   -system-info; cluster::app / -app-runtime). Consolidate
+   all three in one focused refactor that makes a single
+   canonical-shape decision (probably: live-wrapper crates
+   own the canonical types; cluster delegates and adapts
+   its sans-io return shapes via thin wrappers). One
+   refactor with one decision lands cleaner than three
+   incremental moves with re-decisions in flight. Layer
+   rule already permits the move (cluster is layer 6,
+   this crate is layer 5).
 2. **Per-item peer-OTP guards.** See *Deferred* section.
    Worth the extra round-trip-free check? Lands when
    `rizer-system-info` exists -- which is the next

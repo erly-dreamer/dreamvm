@@ -226,6 +226,16 @@ runs.
   its place as a `MockAdapter` module on `rizer-otp-harness`
   (gated behind a `mock` feature so production realotp tests
   do not pull it). Trigger to act: a sixth phase-9.5 crate.
+- **Cluster consolidation after rizer-app-runtime.** Per
+  `rizer-process-info` and `rizer-system-info` Open Q1
+  (revised 2026-05-10): defer the cluster::process /
+  cluster::system delegation refactor until
+  `rizer-app-runtime` lands, then consolidate all three
+  pairs (cluster::{process, system, app} delegating to
+  the live-wrapper crates) in one focused refactor with a
+  single canonical-shape decision. `rizer-explorer` is on
+  the migration path. Layer rule already permits the moves
+  (cluster is layer 6).
 - **OTP-version assertions in realotp tests.** Both
   rizer-process-info and rizer-system-info hardcode
   `s.starts_with("28")` against `system_info(otp_release)`.
