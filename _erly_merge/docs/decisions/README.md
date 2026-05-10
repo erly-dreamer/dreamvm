@@ -50,6 +50,12 @@ one that links the old.
   for MD5; `sha1` / `sha2` from RustCrypto when SHA surfaces;
   `blake3` for internal caching; `ring` declined. Includes
   the selection rule for new use sites.
+- [0014](0014-serde-adoption.md) -- Workspace consensus for
+  serde derives on public types: optional `serde` feature per
+  crate (off by default), `try_from` deserialize for types
+  with construction invariants, no adapter crates for
+  serializer choices. Selection rule for which crates adopt
+  and how validation is preserved.
 
 ## Format
 
