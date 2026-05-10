@@ -116,4 +116,14 @@ pub enum DetsError {
         /// The object's offset.
         offset: u32,
     },
+    /// The v9(c) header MD5 digest did not match the recomputed value.
+    /// v9(a) and v9(b) files (where the stored digest is all-zero) never
+    /// trigger this error; `verify_header_md5` is a no-op for them.
+    #[error("DETS header MD5 mismatch")]
+    Md5Mismatch {
+        /// The 16-byte digest as stored in the file header (offset 168).
+        stored: [u8; 16],
+        /// The 16-byte digest recomputed over the digested header span.
+        computed: [u8; 16],
+    },
 }

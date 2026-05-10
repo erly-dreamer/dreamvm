@@ -4,7 +4,15 @@
 use crate::error::DetsError;
 use crate::header::{ClosedStatus, DetsHeader, parse_header, read_trailer};
 use crate::iter::ObjectIter;
+use md5::{Digest as _, Md5};
 use rizer_etf::Term;
+
+// Constants from dets.hrl. ?HEADSZ = 56 + 28*4 + 16 + 4 = 188;
+// ?MD5SZ = 16; ?FL_BASE = 4. Digested span per dets_v9.erl line 477:
+//   <<_:12/binary, MD5DigestedPart:(?HEADSZ-?MD5SZ-?FL_BASE-12)/binary, _/binary>> = Bin
+// Span start: 12; length: 188 - 16 - 4 - 12 = 156.
+const MD5_DIGEST_SPAN_START: usize = 12;
+const MD5_DIGEST_SPAN_LEN: usize = 156; // HEADSZ(188) - MD5SZ(16) - FL_BASE(4) - 12
 
 /// One DETS object plus its key. The key is the tuple element at
 /// `header.keypos` (1-indexed).
@@ -45,6 +53,38 @@ impl<'a> DetsFile<'a> {
     /// stop on the first error; consumers decide).
     pub fn objects(&self) -> impl Iterator<Item = Result<DetsObject, DetsError>> + '_ {
         ObjectIter::new(self)
+    }
+
+    /// Verify the v9(c) header MD5 digest.
+    ///
+    /// v9(a) and v9(b) files store all-zero bytes at the MD5 field.
+    /// OTP short-circuits on `has_md5 = false` (`dets_v9.erl` line 515)
+    /// and so do we: if `header.md5 == [0; 16]` this returns `Ok(())`
+    /// immediately without computing anything.
+    ///
+    /// For v9(c) and later files the digest covers the byte span
+    /// `bytes[12..168]` (156 bytes), which excludes the leading
+    /// `FreelistsPointer`, `Cookie`, and `ClosedProperly` fields as well
+    /// as the MD5 field itself and the trailing `FlBase` word --
+    /// per `dets_v9.erl` line 477 and `dets.hrl` defines:
+    /// `?HEADSZ(188) - ?MD5SZ(16) - ?FL_BASE(4) - 12 = 156`.
+    ///
+    /// Returns `Err(DetsError::Md5Mismatch { stored, computed })` when
+    /// the stored and recomputed digests differ; callers format the byte
+    /// arrays as needed for diagnostics.
+    pub fn verify_header_md5(&self) -> Result<(), DetsError> {
+        let stored = self.header.md5;
+        if stored == [0u8; 16] {
+            // v9(a) or v9(b): no digest recorded. OTP's has_md5 = false.
+            return Ok(());
+        }
+        let span = &self.bytes[MD5_DIGEST_SPAN_START..MD5_DIGEST_SPAN_START + MD5_DIGEST_SPAN_LEN];
+        let computed: [u8; 16] = Md5::digest(span).into();
+        if stored == computed {
+            Ok(())
+        } else {
+            Err(DetsError::Md5Mismatch { stored, computed })
+        }
     }
 }
 

@@ -1,9 +1,12 @@
 //! Per-error-variant unit tests using hand-corrupted minimal headers.
 //!
 //! Each test builds the smallest byte sequence that exercises one
-//! `DetsError` variant, then asserts the error matches.
+//! `DetsError` variant, then asserts the error matches. Also contains
+//! real-fixture and corruption tests for `verify_header_md5`.
 
 use rizer_dets::{DetsError, parse, parse_permissive};
+use std::fs;
+use std::path::PathBuf;
 
 /// A v9 header is 312 bytes; we set every field to the smallest
 /// valid value and then point the trailer at EOF so the parsed
@@ -143,4 +146,73 @@ fn permissive_parser_accepts_trailer_mismatch() {
     let total = bytes.len();
     bytes[total - 4..].copy_from_slice(&999u32.to_be_bytes());
     parse_permissive(&bytes).expect("permissive accepts trailer mismatch");
+}
+
+// --- verify_header_md5 tests ------------------------------------------------
+
+fn fixture_path(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(name)
+}
+
+/// Real-fixture test: load each committed v9(c) fixture and assert that
+/// `verify_header_md5()` returns `Ok(())`. These fixtures were produced by
+/// the OTP toolchain pinned in `mise.toml` and are confirmed v9(c) (non-zero
+/// MD5 at offset 168). This exercises the actual recompute path.
+#[test]
+fn verify_header_md5_real_fixtures_ok() {
+    for name in &[
+        "set-typical.dets",
+        "bag-typical.dets",
+        "duplicate-bag-typical.dets",
+    ] {
+        let bytes = fs::read(fixture_path(name)).expect("read fixture");
+        let dets = parse(&bytes).expect("parse fixture");
+        dets.verify_header_md5()
+            .unwrap_or_else(|e| panic!("{name}: expected Ok(()), got {e:?}"));
+    }
+}
+
+/// v9(a)/v9(b) short-circuit: a header with all-zero MD5 must return
+/// `Ok(())` without attempting to compute or compare anything. We use the
+/// `minimal_header()` helper which leaves the MD5 field zeroed.
+#[test]
+fn verify_header_md5_all_zero_is_noop() {
+    let bytes = minimal_header();
+    // Confirm the MD5 field is zero in the minimal header (offset 168).
+    assert_eq!(
+        &bytes[168..184],
+        &[0u8; 16],
+        "minimal_header md5 field must be zero"
+    );
+    let dets = parse(&bytes).expect("parse");
+    dets.verify_header_md5().expect("all-zero md5 is always Ok");
+}
+
+/// Corruption test: corrupt one byte inside the digested span (bytes 12..168)
+/// of a real fixture, re-parse with `parse_permissive` (bypassing the trailer
+/// check since the md5 field is still present), and assert `verify_header_md5`
+/// returns `Err(Md5Mismatch)` with `stored != computed`.
+#[test]
+fn verify_header_md5_detects_corruption() {
+    let mut bytes = fs::read(fixture_path("set-typical.dets")).expect("read fixture");
+
+    // Corrupt a byte at offset 20 (inside the digested span bytes[12..168]).
+    let original = bytes[20];
+    bytes[20] = original.wrapping_add(1);
+
+    // Use parse_permissive: the MD5 field itself is untouched but the digest
+    // won't match. The trailer is still valid so strict parse would also work,
+    // but permissive is explicit about bypassing any other condition.
+    let dets = parse_permissive(&bytes).expect("parse with corruption");
+    let err = dets
+        .verify_header_md5()
+        .expect_err("corrupted span must fail md5");
+    match err {
+        DetsError::Md5Mismatch { stored, computed } => {
+            assert_ne!(stored, computed, "stored and computed must differ");
+        }
+        other => panic!("expected Md5Mismatch, got {other:?}"),
+    }
 }

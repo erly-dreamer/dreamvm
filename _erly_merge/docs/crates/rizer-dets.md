@@ -85,6 +85,18 @@ impl<'a> DetsFile<'a> {
     /// the first error; consumers decide whether to halt).
     pub fn objects(&self)
         -> impl Iterator<Item = Result<DetsObject, DetsError>> + '_;
+
+    /// Verify the v9(c) header MD5 digest over the 156-byte
+    /// digested span (bytes 12..168 of the on-disk header).
+    /// Returns `Ok(())` immediately for v9(a) and v9(b) files
+    /// where `header.md5 == [0; 16]` (mirrors OTP's `has_md5
+    /// = false` short-circuit in `dets_v9.erl` line 515).
+    /// Returns `Err(DetsError::Md5Mismatch { stored, computed
+    /// })` when the stored and recomputed digests differ;
+    /// callers format the byte arrays for diagnostics as
+    /// needed. Per ADR 0013, uses `md-5` (RustCrypto).
+    pub fn verify_header_md5(&self)
+        -> Result<(), DetsError>;
 }
 
 /// One DETS object plus its key. The key is the tuple element
@@ -255,6 +267,11 @@ pub enum DetsError {
     #[error("DETS keypos {keypos} out of range for arity \
              {arity} at 0x{offset:08x}")]
     KeyposOutOfRange { keypos: u32, arity: usize, offset: u32 },
+    /// The v9(c) header MD5 digest did not match the
+    /// recomputed value. v9(a)/v9(b) files (all-zero stored
+    /// digest) never trigger this.
+    #[error("DETS header MD5 mismatch")]
+    Md5Mismatch { stored: [u8; 16], computed: [u8; 16] },
 }
 ```
 
@@ -426,15 +443,6 @@ output with the 131 prefix preserved (`dets_v9.erl` lines 656,
   consumer use case at correctness cost; lookup is a
   performance optimisation that earns its place when a
   consumer surfaces a workload where iteration is too slow.
-- **MD5 header verification.** v9(c) and later record an MD5
-  digest over a specific header span. v0.1 surfaces the
-  recorded digest in `DetsHeader.md5` but does not verify it.
-  *Engineering reason:* adding an MD5 dependency to a
-  foundation crate is a real cost. The recorded digest is
-  available for consumers that want to verify it themselves;
-  a future `verify_md5(&self) -> Result<(), DetsError>`
-  method against `md-5` or `ring` lands when a forensic
-  consumer asks for it.
 - **Free-list parsing.** The buddy-system free-lists section
   (between the segment region and the trailer) carries the
   allocator state. v0.1 ignores it -- traversal does not
@@ -549,7 +557,9 @@ is bounded by declared sizes; ETF decode inherits
 
 Sans-io per ADR 0002. Pure data + parser. No salsa
 (ADR 0003). Std-only at the public surface plus
-`rizer-symbols`, `rizer-etf`, `thiserror`. `#![forbid(unsafe_code)]`.
+`rizer-symbols`, `rizer-etf`, `thiserror`, `md-5`
+(RustCrypto, workspace dep, per ADR 0013).
+`#![forbid(unsafe_code)]`.
 
 ## Open questions
 
