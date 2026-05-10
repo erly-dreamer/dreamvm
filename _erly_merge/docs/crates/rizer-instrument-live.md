@@ -482,14 +482,33 @@ logging. `Send` (the underlying adapters are `Send`); not
   ...). Rather than re-type those locally, we propagate the
   upstream variant in `Decode { source }` so consumers can
   match on the same set of errors regardless of whether
-  the source was a saved file or a live snapshot. Note
-  that `InstrumentError::NotEnabled` (parser-side, only
-  applies if the parser sees an `{error, not_enabled}`
-  term it shouldn't decode) is distinct from
-  `InstrumentLiveError::NotEnabled` (wrapper-side, the
-  expected operational signal); the wrapper unwraps
-  `{error, not_enabled}` *before* feeding the bytes to the
-  parser, so the parser never sees that shape.
+  the source was a saved file or a live snapshot.
+- **Two-step envelope handling.** `rizer-instrument`'s
+  `parse_allocations_term` / `parse_carriers_term` already
+  strip the `{ok, Inner}` envelope and map `{error,
+  not_enabled}` to `InstrumentError::NotEnabled`. The
+  wrapper would double-strip if it tried to unwrap the
+  envelope first. Instead the wrapper does a *pre-check*
+  on the reply:
+  - `{error, not_enabled}` -> short-circuit to
+    `InstrumentLiveError::NotEnabled` (the operationally-
+    expected signal -- consumers want a typed variant
+    independent of the static parser's shape decisions).
+  - Anything that is not a 2-tuple starting with `ok` or
+    `error` -> `UnexpectedReply` (catches `{badrpc, _}`
+    and similar shapes upstream of any decode attempt).
+  - Otherwise, hand the *full* `{ok, Inner}` 2-tuple to
+    the static parser, which strips the envelope and
+    decodes `Inner`. Decode failures map to
+    `Decode { call, source }` -- a parser-side
+    `InstrumentError::NotEnabled` cannot reach this branch
+    because the `{error, not_enabled}` shape is intercepted
+    upstream.
+  This shape recurs when adapting this crate's pattern to
+  another phase-9.5 live crate whose static parser also
+  unwraps `{ok, _}` (the rule of thumb: pre-check for
+  operationally-typed error shapes, otherwise pass through
+  to the static parser unchanged).
 - **Layer 5 vs layer 6.** Same reasoning as trace-live:
   this crate owns a `DistConnection` directly and is
   adapter-flavoured. Layer 6 (`rizer-cluster`) is the

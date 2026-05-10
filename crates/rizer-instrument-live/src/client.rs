@@ -73,15 +73,6 @@ impl<A: Adapter> InstrumentLive<A> {
         }
     }
 
-    /// Borrow the underlying adapter.
-    ///
-    /// Test-only access used to inspect the recording mock.
-    /// Production consumers should not depend on this.
-    #[doc(hidden)]
-    pub fn _adapter_for_test(&self) -> &A {
-        &self.adapter
-    }
-
     /// The validated identity of the remote peer.
     pub fn peer(&self) -> &PeerInfo {
         &self.peer_info
