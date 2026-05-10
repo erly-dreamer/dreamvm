@@ -23,15 +23,19 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Pull the next phase-9.5 candidate.** With rizer-instrument-live
-shipped, the trigger-and-collect template is established. Next-up
-candidates are the remaining live profilers (rizer-msacc-live,
-rizer-{c,e,f}prof-live -- msacc-live is the closest analogue to
-instrument-live since it has no start/stop lifecycle, just a
-single statistics call) or the runtime-only query crates
-(rizer-process-info / rizer-system-info typically the highest-
-demand among tool builders). Pick one and pull it into Now;
-the trigger-and-collect adapters keep shipping breadth.
+**Build out rizer-msacc-live v0.1.** Layer 5 trigger-and-collect
+adapter: typed wrapper over `msacc:available/0`, `msacc:start/1`
+(windowed), and `msacc:stats/0`. RPC over `rizer-erldist-blocking`,
+results parsed via `rizer-msacc`. Closest analogue to
+instrument-live: pure read-only `available` / `stats`, plus a
+windowed `sample(duration)` that delegates to OTP's self-cleaning
+`msacc:start(Tmo)` BIF (always ends in `stop()` on the BEAM side,
+no Rust-side lifecycle ownership). Standalone `start` / `stop` /
+`reset` primitives deferred -- they flip a global system flag
+without per-instance ownership; the deferred entry calls out the
+shape that earns its place when a consumer surfaces. Buildout
+mirrors instrument-live: scope doc + single-commit code +
+chunk-boundary review + status flip.
 
 Recently shipped:
 
