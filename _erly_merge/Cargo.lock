@@ -1278,6 +1278,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "rizer-eprof"
+version = "0.0.0"
+dependencies = [
+ "proptest",
+ "rizer-symbols",
+ "serde",
+ "thiserror",
+ "toml 0.8.23",
+]
+
+[[package]]
 name = "rizer-erl-ast"
 version = "0.0.0"
 dependencies = [

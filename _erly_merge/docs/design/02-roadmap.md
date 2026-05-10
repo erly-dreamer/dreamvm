@@ -728,12 +728,16 @@ reasons; see `docs/crates/rizer-fprof.md` Out-of-scope.
 
 ### `rizer-eprof`
 
-Reader for `eprof:analyze(procs, [{dest, File}])` text output.
+Reader for `eprof:log/1` + `eprof:analyze/1,2` text output.
 `eprof` writes per-process, per-function timing data to a text
-file; this crate parses that output into typed per-function
-timing values. Reference: `lib/tools/src/eprof.erl`.
+file; this crate parses that output into typed `EprofAnalysis`
+values surfacing per-process and total-aggregate rows.
+Reference: `lib/tools/src/eprof.erl`. Sibling of `rizer-fprof`:
+same role (third-party tool consumes profiler output),
+different format (eprof writes pre-aggregated text; fprof
+writes a binary trace stream consumers aggregate themselves).
 
-**Depends on:** `rizer-erl-term`.
+**Depends on:** `rizer-symbols`.
 
 **Consumer profile:** performance analysis tooling, regression
 detectors, profiling result aggregators that want eprof data
@@ -974,7 +978,7 @@ crates. See that section for scope and consumer profiles.
 | `rizer-ttb`                    | 4    | 9     | v0.1 ready  |
 | `rizer-fprof`                  | 3    | 9     | v0.1 ready  |
 | `rizer-tracer-client`          | 4    | 9     | v0.1 ready  |
-| `rizer-eprof`                  | 3    | 9     | anticipated |
+| `rizer-eprof`                  | 3    | 9     | v0.1 ready  |
 | `rizer-cprof`                  | 3    | 9     | anticipated |
 | `rizer-project-probe`          | 4    | 9     | v0.1 ready  |
 | `rizer-diagnostics`            | 2    | 10    | v0.1 ready  |

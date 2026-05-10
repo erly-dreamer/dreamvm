@@ -179,6 +179,19 @@
 //!                              `crates/rizer-xref/tests/fixtures/`. Requires
 //!                              OTP (`escript`) on PATH (pinned via `mise.toml`).
 //!                              See ADR 0008.
+//!   gen-eprof-fixtures         Regenerate the rizer-eprof test fixture analysis text
+//!                              files. Drives eprof against five curated workloads
+//!                              (procs-typical, total-typical, multi-process, empty,
+//!                              filtered-empty) and writes `eprof.log` + `oracle.term`
+//!                              into `crates/rizer-eprof/tests/fixtures/`. Requires
+//!                              OTP (`escript`) on PATH (pinned via `mise.toml`).
+//!   gen-eprof-oracle           Regenerate the rizer-eprof differential oracle by
+//!                              driving `oracles/eprof/probe.erl` against the
+//!                              `oracle.term` files in each fixture directory.
+//!                              Writes `eprof_oracle.toml` under
+//!                              `crates/rizer-eprof/tests/fixtures/`. Requires OTP
+//!                              (`escript`) on PATH (pinned via `mise.toml`).
+//!                              See ADR 0008.
 //!   gen-project-probe-oracle   Regenerate the rizer-project-probe differential
 //!                              oracle by running `mix deps.tree --format=plain`,
 //!                              `rebar3 tree`, `gleam deps tree`, and
@@ -236,6 +249,8 @@ fn main() {
         Some("gen-ttb-oracle") => exit_on_err(oracle::gen_ttb_oracle()),
         Some("gen-fprof-fixtures") => exit_on_err(oracle::gen_fprof_fixtures()),
         Some("gen-fprof-oracle") => exit_on_err(oracle::gen_fprof_oracle()),
+        Some("gen-eprof-fixtures") => exit_on_err(oracle::gen_eprof_fixtures()),
+        Some("gen-eprof-oracle") => exit_on_err(oracle::gen_eprof_oracle()),
         Some("gen-project-probe-oracle") => exit_on_err(oracle::gen_project_probe_oracle()),
         Some("gen-xref-fixtures") => exit_on_err(oracle::gen_xref_fixtures()),
         Some("gen-xref-oracle") => exit_on_err(oracle::gen_xref_oracle()),
@@ -269,7 +284,8 @@ fn usage() {
          gen-core-erlang-oracle, gen-crashdump-oracle, gen-gleam-cache-fixtures, \
          gen-trace-events-fixtures, gen-trace-events-oracle, \
          gen-mnesia-fixtures, gen-mnesia-oracle, gen-ttb-fixtures, gen-ttb-oracle, \
-         gen-fprof-fixtures, gen-fprof-oracle, gen-project-probe-oracle, \
+         gen-fprof-fixtures, gen-fprof-oracle, gen-eprof-fixtures, gen-eprof-oracle, \
+         gen-project-probe-oracle, \
          gen-xref-fixtures, gen-xref-oracle"
     );
 }
@@ -378,6 +394,7 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("rizer-trace-events", 3),
         ("rizer-mnesia", 3),
         ("rizer-fprof", 3),
+        ("rizer-eprof", 3),
         // Layer 4: distribution state machine and application-protocol crates.
         // rizer-rpc is a same-layer DAG above rizer-erldist per ADR 0009.
         // rizer-spec-diff is a same-layer sibling: signature-level diff over

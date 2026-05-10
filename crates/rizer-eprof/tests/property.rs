@@ -1,0 +1,36 @@
+//! Property tests for `rizer_eprof::parse`.
+//!
+//! Goal: confirm `parse` does not panic on arbitrary string input.
+//! Either an `Ok(EprofAnalysis)` or a typed `EprofError` is acceptable.
+//! A panic is not.
+
+use proptest::prelude::*;
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(500))]
+
+    /// `parse` never panics on arbitrary string input.
+    #[test]
+    fn parse_never_panics_on_arbitrary_string(s in ".*") {
+        let _ = rizer_eprof::parse(&s);
+    }
+
+    /// `parse` never panics on strings that look vaguely eprof-like
+    /// (contain stars, colons, angle brackets, and numbers).
+    #[test]
+    fn parse_never_panics_on_eprof_like_strings(
+        pid_num in 0u32..100000,
+        pct in 0.0f64..100.0,
+        calls in 0u64..1000000,
+        time in 0u64..1000000,
+    ) {
+        let s = format!(
+            "\n****** Process <0.{pid_num}.0>    -- {pct:.2} % of profiled time *** \n\
+             FUNCTION  CALLS  %  TIME  [uS / CALLS]\n\
+             --------  -----  -------  ----  [----------]\n\
+             --------  -----  -------  ----  [----------]\n\
+             Total:  {calls}  100.00%  {time}  [0.00]\n"
+        );
+        let _ = rizer_eprof::parse(&s);
+    }
+}
