@@ -364,9 +364,8 @@ cargo test --workspace
 cargo xtask check-layers
 ```
 
-`just` is pinned via `mise.toml`. Without `just`, the equivalents
-are `cargo fmt --check --all && cargo xtask check-layers` (gate)
-and `cargo xtask preflight` (preflight).
+Fallbacks without `just`: `cargo fmt --check --all && cargo xtask check-layers`
+(gate), `cargo xtask preflight` (preflight).
 
 The BEAM-side toolchain (Erlang, Elixir, Gleam) is pinned in
 `mise.toml` so differential tests, fixture regeneration, and
