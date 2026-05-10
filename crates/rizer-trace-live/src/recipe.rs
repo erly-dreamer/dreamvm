@@ -81,16 +81,25 @@ pub enum PatternScope {
 }
 
 /// Match-spec action carried by a [`Pattern`].
+///
+/// The named variants encode explicit single-clause match specs of
+/// the form `[{'_', [], Body}]` rather than dbg's shorthand atoms.
+/// See [`encode_action`] for the rationale.
 #[derive(Debug, Clone)]
 pub enum PatternAction {
-    /// `[{'_', [], []}]` -- count call only.
+    /// `[{'_', [], []}]` -- bare call event, no extra metadata.
     Default,
-    /// `[{'_', [], [{return_trace}]}]` -- emit return value.
+    /// `[{'_', [], [{return_trace}]}]` -- call event plus a follow-on
+    /// `return_from` event carrying the return value.
     ReturnTrace,
-    /// `[{'_', [], [{exception_trace}]}]` -- emit on exception.
+    /// `[{'_', [], [{exception_trace}]}]` -- call event plus a
+    /// follow-on `return_from` (on normal return) or `exception_from`
+    /// (when the call raises). Strict superset of `ReturnTrace`.
     ExceptionTrace,
     /// User-supplied raw match spec as an ETF term. Caller is
-    /// responsible for shape; encoded and forwarded verbatim.
+    /// responsible for shape; encoded and forwarded verbatim. Useful
+    /// for `caller_trace`, `caller_line`, message-action specs, or
+    /// any spec the named variants do not cover.
     Raw(Term),
 }
 
@@ -396,21 +405,31 @@ fn p_envelope(dbg: Atom, selector: Term, flags: &Term) -> RpcEnvelope {
     }
 }
 
-/// Encode a [`PatternAction`] into the match-spec atom expected by
+/// Encode a [`PatternAction`] into the match-spec list expected by
 /// `dbg:tp/4`.
 ///
-/// `dbg:tp/4` accepts a small set of atom shorthands (`x`, `c`, `cx`,
-/// `caller_trace`, ...). v0.1 maps:
-/// - `Default` -> atom `c` (count call only)
-/// - `ReturnTrace` -> atom `x` (call + return trace)
-/// - `ExceptionTrace` -> atom `cx` (call + exception trace)
-/// - `Raw(Term)` -> the term verbatim (must be a list of match-spec
-///   tuples; we validate it is a proper list).
+/// We deliberately emit explicit match-spec lists rather than dbg's
+/// shorthand atoms (`c`, `x`, `cx`). dbg's atoms have surprising
+/// expansions: per `dbg.erl:2790-2811` (OTP 28),
+///
+/// - `c` -> `[{'_',[],[{message,{caller_line}}]}]` (caller_trace)
+/// - `x` -> `[{'_',[],[{exception_trace}]}]`
+/// - `cx` -> caller_line + exception_trace combined
+///
+/// None of those map cleanly to "just a call event with no extra
+/// metadata," which is what consumers expect from `Default`.
+/// Encoding the literal match spec removes the ambiguity.
 fn encode_action(action: &PatternAction) -> Result<Term, TraceLiveError> {
     match action {
-        PatternAction::Default => Ok(atom_term("c")),
-        PatternAction::ReturnTrace => Ok(atom_term("x")),
-        PatternAction::ExceptionTrace => Ok(atom_term("cx")),
+        PatternAction::Default => Ok(match_spec_with_body(Vec::new())),
+        PatternAction::ReturnTrace => Ok(match_spec_with_body(vec![Term::Tuple(vec![atom_term(
+            "return_trace",
+        )])])),
+        PatternAction::ExceptionTrace => {
+            Ok(match_spec_with_body(vec![Term::Tuple(vec![atom_term(
+                "exception_trace",
+            )])]))
+        }
         PatternAction::Raw(term) => {
             if !is_proper_list_or_nil_or_atom(term) {
                 return Err(TraceLiveError::InvalidRecipe(
@@ -420,6 +439,16 @@ fn encode_action(action: &PatternAction) -> Result<Term, TraceLiveError> {
             Ok(term.clone())
         }
     }
+}
+
+/// Build `[{'_', [], <body>}]` -- the canonical single-clause match
+/// spec used by all three named [`PatternAction`] variants.
+fn match_spec_with_body(body: Vec<Term>) -> Term {
+    list_or_nil(vec![Term::Tuple(vec![
+        atom_term("_"),    // head pattern: match any args
+        Term::Nil,         // guards: none
+        list_or_nil(body), // body: action calls
+    ])])
 }
 
 fn is_proper_list_or_nil_or_atom(t: &Term) -> bool {

@@ -1,6 +1,6 @@
 //! `TraceLive` and `TraceSession` runtime.
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
+use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
 use rizer_erldist::{DistEvent, DistMessage, HandshakeIdentity, PeerInfo};
@@ -252,18 +252,19 @@ impl<'a, A: Adapter> TraceSession<'a, A> {
             }
         };
 
-        // The TracerClient's underlying TcpStream sets read timeout
-        // via the TraceLive setup; but we may want to refresh it
-        // with the effective remaining budget so the read does not
-        // outlive max_duration.
-        if let Some(rt) = read_timeout {
-            // SAFETY: TracerClient owns the TcpStream but does not
-            // expose a mutable reference. We do not have direct
-            // access from this layer; rely on the read_timeout set
-            // when the stream was constructed. This is a known
-            // v0.1 limitation -- see scope doc Open question #1.
-            let _ = rt;
-        }
+        // The TracerClient's underlying TcpStream has a read timeout
+        // set at connect_tracer_port time. v0.1 does not refresh it
+        // per-call from the LimitTracker's effective budget --
+        // TracerClient does not expose a mutable handle to the
+        // socket, so we cannot tighten the timeout from here without
+        // a new upstream API. The wall-clock cap is still enforced
+        // before each read via `check_duration`, which short-circuits
+        // to `Ok(None)` when expired, so the practical impact is
+        // bounded to one extra `read_timeout` worth of waiting on a
+        // quiet stream after `max_duration` elapses. Tracking this
+        // as an Open question to revisit when a consumer's workload
+        // exposes the gap.
+        let _ = read_timeout;
 
         match tracer.next_event() {
             Ok(Some(event)) => {
@@ -510,12 +511,12 @@ fn parse_listen_port_reply(reply: &Term) -> Result<u16, TraceLiveError> {
 }
 
 fn connect_tracer_port(host: &str, port: u16) -> Result<TracerClient<TcpStream>, TraceLiveError> {
-    // Try DNS resolution first; fall back to localhost. The remote
-    // node reports its hostname in `peer.name`; on a single-machine
-    // dev setup that is usually a hostname or 127.0.0.1.
-    let stream = TcpStream::connect((host, port))
-        .or_else(|_| TcpStream::connect(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)))
-        .map_err(TraceLiveError::TracerListen)?;
+    // The remote node reports its hostname in `peer.name`. We
+    // connect there directly; v0.1 does not silently rewrite the
+    // host to localhost on failure, since on remote-node deployments
+    // that would mask a misconfiguration by connecting to a
+    // potentially-unrelated local port.
+    let stream = TcpStream::connect((host, port)).map_err(TraceLiveError::TracerListen)?;
     // Reasonable default; the LimitTracker enforces the real
     // wall-clock cap independently.
     stream

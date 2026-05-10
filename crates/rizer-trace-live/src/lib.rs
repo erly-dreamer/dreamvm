@@ -70,10 +70,21 @@ pub use adapter::Adapter;
 pub use error::TraceLiveError;
 pub use recipe::{
     Limits, Pattern, PatternAction, PatternScope, ProcessFlags, ProcessSelector, Recipe,
-    encode_recipe_envelopes, encode_stop_clear_call, encode_trace_port_control_call,
-    encode_trace_port_spec_call, encode_tracer_call,
 };
 pub use session::{StopReason, TraceLive, TraceSession, TraceSummary};
+
+/// Internal recipe-encoding helpers, exposed for tests only.
+///
+/// Production consumers should not depend on this module: shape and
+/// signatures may change without notice. The integration tests under
+/// `tests/recipe_encoding.rs` exercise the encoders here.
+#[doc(hidden)]
+pub mod _recipe_internals {
+    pub use crate::recipe::{
+        RpcEnvelope, encode_recipe_envelopes, encode_stop_clear_call,
+        encode_trace_port_control_call, encode_trace_port_spec_call, encode_tracer_call,
+    };
+}
 
 // Re-export upstream types consumers compose with.
 pub use rizer_erldist::{DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};

@@ -14,10 +14,12 @@ use std::time::Duration;
 
 use rizer_etf::Term;
 use rizer_symbols::{Atom, Pid};
-use rizer_trace_live::{
-    Limits, Pattern, PatternAction, PatternScope, ProcessFlags, ProcessSelector, Recipe,
+use rizer_trace_live::_recipe_internals::{
     encode_recipe_envelopes, encode_stop_clear_call, encode_trace_port_control_call,
     encode_trace_port_spec_call, encode_tracer_call,
+};
+use rizer_trace_live::{
+    Limits, Pattern, PatternAction, PatternScope, ProcessFlags, ProcessSelector, Recipe,
 };
 
 fn atom(s: &str) -> Atom {
@@ -33,6 +35,21 @@ fn list(elements: Vec<Term>) -> Term {
         elements,
         tail: Box::new(Term::Nil),
     }
+}
+
+/// Build the canonical single-clause match spec `[{'_', [], <body>}]`
+/// shape used by every named [`PatternAction`] variant.
+fn match_spec_with_body(body: Vec<Term>) -> Term {
+    let body_term = if body.is_empty() {
+        Term::Nil
+    } else {
+        list(body)
+    };
+    list(vec![Term::Tuple(vec![
+        atom_term("_"),
+        Term::Nil,
+        body_term,
+    ])])
 }
 
 fn dummy_pid() -> Pid {
@@ -61,7 +78,7 @@ fn encodes_mfa_pattern_default_action_exported() {
     let envs = encode_recipe_envelopes(&recipe).expect("encode");
     assert_eq!(envs.len(), 2, "one tp + one p envelope");
 
-    // First envelope: dbg:tp(lists, seq, 2, c)
+    // First envelope: dbg:tp(lists, seq, 2, [{'_', [], []}])
     let tp = &envs[0];
     assert_eq!(tp.module.as_str(), "dbg");
     assert_eq!(tp.function.as_str(), "tp");
@@ -72,7 +89,7 @@ fn encodes_mfa_pattern_default_action_exported() {
             atom_term("lists"),
             atom_term("seq"),
             Term::SmallInteger(2),
-            atom_term("c"),
+            match_spec_with_body(Vec::new()),
         ])
     );
 
@@ -113,7 +130,7 @@ fn encodes_return_trace_action() {
             atom_term("m"),
             atom_term("f"),
             Term::SmallInteger(1),
-            atom_term("x"),
+            match_spec_with_body(vec![Term::Tuple(vec![atom_term("return_trace")])]),
         ])
     );
 }
@@ -143,7 +160,7 @@ fn encodes_exception_trace_action() {
             atom_term("m"),
             atom_term("f"),
             Term::SmallInteger(0),
-            atom_term("cx"),
+            match_spec_with_body(vec![Term::Tuple(vec![atom_term("exception_trace")])]),
         ])
     );
 }
@@ -188,14 +205,14 @@ fn encodes_module_wildcard_pattern() {
         },
     };
     let envs = encode_recipe_envelopes(&recipe).unwrap();
-    // dbg:tp(foo, '_', '_', c)
+    // dbg:tp(foo, '_', '_', [{'_', [], []}])
     assert_eq!(
         envs[0].args,
         list(vec![
             atom_term("foo"),
             atom_term("_"),
             atom_term("_"),
-            atom_term("c"),
+            match_spec_with_body(Vec::new()),
         ])
     );
 }
