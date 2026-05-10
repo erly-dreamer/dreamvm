@@ -8,8 +8,9 @@ use rizer_etf::Term;
 use rizer_rpc::{LocalCaller, PendingId, Rpc, Status};
 use rizer_symbols::{NodeName, Pid};
 
+use rizer_erldist_blocking::Adapter;
+
 use crate::Item;
-use crate::adapter::Adapter;
 use crate::decoding::{parse_process_info_reply, parse_processes_reply};
 use crate::encoding::{
     RpcEnvelope, encode_process_info_call, encode_process_info_items_call, encode_processes_call,

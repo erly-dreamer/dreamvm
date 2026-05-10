@@ -8,7 +8,6 @@ use rizer_etf::Term;
 use rizer_rpc::{LocalCaller, PendingId, Rpc, Status};
 use rizer_symbols::{Atom, NodeName, Pid};
 
-use crate::adapter::Adapter;
 use crate::decoding::{
     parse_get_all_env_reply, parse_get_all_key_reply, parse_get_application_reply,
     parse_get_key_reply, parse_which_applications_reply,
@@ -20,6 +19,7 @@ use crate::encoding::{
 use crate::error::AppRuntimeLiveError;
 use crate::keys::ApplicationKey;
 use crate::types::{AppKeys, ApplicationEntry, ApplicationKeyValue};
+use rizer_erldist_blocking::Adapter;
 
 pub(crate) const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(5);
 

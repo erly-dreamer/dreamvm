@@ -49,7 +49,6 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-mod adapter;
 mod client;
 mod decoding;
 mod encoding;
@@ -57,10 +56,10 @@ mod error;
 mod keys;
 mod types;
 
-pub use adapter::Adapter;
 pub use client::AppRuntimeLive;
 pub use error::{AppRuntimeLiveError, ErrorKey, TermDescription};
 pub use keys::ApplicationKey;
+pub use rizer_erldist_blocking::Adapter;
 pub use types::{
     AppKeys, ApplicationEntry, ApplicationKeyValue, IntegerOrInfinity, ModCallback, StartPhase,
 };

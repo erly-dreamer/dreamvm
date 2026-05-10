@@ -44,7 +44,6 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-mod adapter;
 mod client;
 mod decoding;
 mod encoding;
@@ -52,13 +51,13 @@ mod error;
 mod keys;
 mod types;
 
-pub use adapter::Adapter;
 pub use client::SystemInfoLive;
 pub use error::{SystemInfoLiveError, TermDescription};
 pub use keys::{
     MemoryType, MicrostateAccountingAction, MultiSchedulingBlockState, MultiSchedulingState,
     NodeFilter, NodesInfoOptions, StatisticsKey, SystemFlag, SystemFlagPrevious, SystemInfoKey,
 };
+pub use rizer_erldist_blocking::Adapter;
 pub use types::{
     BuildKind, EmuFlavor, MemorySnapshot, NodeInfo, NodeTypeInfo, SchedulerWallTime,
     StatisticsValue, SystemInfo, SystemInfoValue, TimeOffset, TimeWarpMode,

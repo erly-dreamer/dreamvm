@@ -10,7 +10,8 @@ use rizer_rpc::{LocalCaller, PendingId, Rpc, Status};
 use rizer_symbols::{Atom, NodeName};
 use rizer_tracer_client::{TraceEvent, TracerClient};
 
-use crate::adapter::Adapter;
+use rizer_erldist_blocking::Adapter;
+
 use crate::error::TraceLiveError;
 use crate::limits::{LimitDecision, LimitTracker};
 use crate::recipe::{

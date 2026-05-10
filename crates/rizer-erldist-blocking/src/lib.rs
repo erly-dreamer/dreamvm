@@ -648,6 +648,44 @@ impl Drop for DistConnection {
 }
 
 // ---------------------------------------------------------------------------
+// Adapter
+// ---------------------------------------------------------------------------
+
+/// A blocking control-plane adapter for dist-channel I/O.
+///
+/// Abstracts over [`DistConnection`] so the live-wrapper crates that drive
+/// `rizer-rpc` can be exercised in unit tests with a recording mock instead
+/// of a real TCP socket. The trait surface is the minimum each wrapper needs:
+/// encode-and-send one [`DistMessage`], then poll for inbound [`DistEvent`]s
+/// with a bounded timeout.
+///
+/// Production code uses the canonical impl for [`DistConnection`] below;
+/// tests typically use `rizer_otp_harness::mock::MockAdapter` (gated behind
+/// the `mock` feature on that crate).
+pub trait Adapter {
+    /// Errors this adapter can produce.
+    type Error: std::error::Error + Send + Sync + 'static;
+
+    /// Encode and send a distribution message.
+    fn send(&mut self, msg: DistMessage) -> Result<(), Self::Error>;
+
+    /// Receive available events, blocking for at most `timeout`.
+    fn poll(&mut self, timeout: Duration) -> Result<Vec<DistEvent>, Self::Error>;
+}
+
+impl Adapter for DistConnection {
+    type Error = DistBlockingError;
+
+    fn send(&mut self, msg: DistMessage) -> Result<(), DistBlockingError> {
+        DistConnection::send(self, msg)
+    }
+
+    fn poll(&mut self, timeout: Duration) -> Result<Vec<DistEvent>, DistBlockingError> {
+        DistConnection::poll(self, timeout)
+    }
+}
+
+// ---------------------------------------------------------------------------
 // connect
 // ---------------------------------------------------------------------------
 

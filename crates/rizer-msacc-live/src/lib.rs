@@ -47,14 +47,13 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-mod adapter;
 mod client;
 mod error;
 mod wire;
 
-pub use adapter::Adapter;
 pub use client::MsaccLive;
 pub use error::MsaccLiveError;
+pub use rizer_erldist_blocking::Adapter;
 
 // Re-export rizer-msacc public types so consumers get the full typed
 // output without needing a direct dep on rizer-msacc.

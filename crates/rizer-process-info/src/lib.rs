@@ -61,7 +61,6 @@
 // so the size is acceptable. The lint is suppressed crate-wide.
 #![allow(clippy::result_large_err)]
 
-mod adapter;
 mod client;
 mod decoding;
 mod encoding;
@@ -69,10 +68,10 @@ mod error;
 mod items;
 mod types;
 
-pub use adapter::Adapter;
 pub use client::ProcessInfoLive;
 pub use error::{ProcessInfoLiveError, TermDescription};
 pub use items::Item;
+pub use rizer_erldist_blocking::Adapter;
 pub use types::{
     BinaryRef, DictionaryEntry, GarbageCollection, LastCalls, LinkTarget, MaxHeapSize,
     MessageQueueData, Mfa, MfaLocation, MonitorBy, MonitorTarget, ProcessInfo, ProcessPriority,

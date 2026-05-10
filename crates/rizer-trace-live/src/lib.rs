@@ -60,17 +60,16 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-mod adapter;
 mod error;
 mod limits;
 mod recipe;
 mod session;
 
-pub use adapter::Adapter;
 pub use error::TraceLiveError;
 pub use recipe::{
     Limits, Pattern, PatternAction, PatternScope, ProcessFlags, ProcessSelector, Recipe,
 };
+pub use rizer_erldist_blocking::Adapter;
 pub use session::{StopReason, TraceLive, TraceSession, TraceSummary};
 
 /// Internal recipe-encoding helpers, exposed for tests only.

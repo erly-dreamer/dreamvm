@@ -46,15 +46,14 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-mod adapter;
 mod client;
 mod error;
 mod options;
 
-pub use adapter::Adapter;
 pub use client::InstrumentLive;
 pub use error::InstrumentLiveError;
 pub use options::{AllocationFlags, AllocationsOptions, CarriersOptions};
+pub use rizer_erldist_blocking::Adapter;
 
 // Re-export rizer-instrument public types so consumers get the full
 // typed output without needing a direct dep on rizer-instrument.

@@ -9,11 +9,11 @@ use rizer_instrument::{Allocations, Carriers, parse_allocations_term, parse_carr
 use rizer_rpc::{LocalCaller, PendingId, Rpc, Status};
 use rizer_symbols::NodeName;
 
-use crate::adapter::Adapter;
 use crate::error::InstrumentLiveError;
 use crate::options::{
     AllocationsOptions, CarriersOptions, RpcEnvelope, encode_allocations_call, encode_carriers_call,
 };
+use rizer_erldist_blocking::Adapter;
 
 const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(5);
 

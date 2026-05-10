@@ -8,7 +8,6 @@ use rizer_etf::Term;
 use rizer_rpc::{LocalCaller, PendingId, Rpc, Status};
 use rizer_symbols::NodeName;
 
-use crate::adapter::Adapter;
 use crate::decoding::{
     apply_system_info_value, parse_memory_one_reply, parse_memory_reply, parse_nodes_reply,
     parse_nodes_with_info_reply, parse_statistics_reply, parse_system_flag_reply,
@@ -25,6 +24,7 @@ use crate::keys::{
     MemoryType, NodeFilter, NodesInfoOptions, StatisticsKey, SystemFlag, SystemInfoKey,
 };
 use crate::types::{MemorySnapshot, NodeInfo, StatisticsValue, SystemInfo, SystemInfoValue};
+use rizer_erldist_blocking::Adapter;
 
 pub(crate) const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(5);
 

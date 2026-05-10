@@ -9,9 +9,9 @@ use rizer_msacc::{MsaccData, parse_term};
 use rizer_rpc::{LocalCaller, PendingId, Rpc, Status};
 use rizer_symbols::NodeName;
 
-use crate::adapter::Adapter;
 use crate::error::MsaccLiveError;
 use crate::wire::{RpcEnvelope, encode_available_call, encode_start_call, encode_stats_call};
+use rizer_erldist_blocking::Adapter;
 
 /// Default envelope timeout for `available` and `stats` calls.
 ///
