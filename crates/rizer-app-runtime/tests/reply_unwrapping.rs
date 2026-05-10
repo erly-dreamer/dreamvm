@@ -5,7 +5,9 @@
 //! for all five BIF families, as well as malformed reply handling.
 
 use rizer_etf::Term;
-use rizer_otp_harness::mock::{MockAdapter, atom, atom_term, mock_peer_info, mock_rpc};
+use rizer_otp_harness::mock::{
+    MockAdapter, atom, atom_term, charlist, mock_peer_info, mock_rpc, ok_reply, proper_list,
+};
 use rizer_symbols::Pid;
 
 use rizer_app_runtime::{
@@ -15,33 +17,6 @@ use rizer_app_runtime::{
 fn build_live(replies: Vec<Term>) -> AppRuntimeLive<MockAdapter> {
     let (adapter, _sent) = MockAdapter::new(replies);
     AppRuntimeLive::with_adapter(adapter, mock_rpc(), mock_peer_info())
-}
-
-fn ok_reply(val: Term) -> Term {
-    Term::Tuple(vec![atom_term("ok"), val])
-}
-
-fn proper_list(elems: Vec<Term>) -> Term {
-    if elems.is_empty() {
-        Term::Nil
-    } else {
-        Term::List {
-            elements: elems,
-            tail: Box::new(Term::Nil),
-        }
-    }
-}
-
-fn charlist(s: &str) -> Term {
-    let elements: Vec<Term> = s.chars().map(|c| Term::SmallInteger(c as u8)).collect();
-    if elements.is_empty() {
-        Term::Nil
-    } else {
-        Term::List {
-            elements,
-            tail: Box::new(Term::Nil),
-        }
-    }
 }
 
 fn make_pid() -> Pid {

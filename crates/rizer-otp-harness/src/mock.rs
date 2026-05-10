@@ -219,3 +219,51 @@ pub fn atom(s: &str) -> Atom {
 pub fn atom_term(s: &str) -> Term {
     Term::Atom(atom(s))
 }
+
+/// Wrap `val` in a `{ok, Val}` 2-tuple. The canonical OTP envelope
+/// for "successful reply carrying a payload" -- ubiquitous across
+/// the BIFs the live-wrapper crates wrap.
+pub fn ok_reply(val: Term) -> Term {
+    Term::Tuple(vec![atom_term("ok"), val])
+}
+
+/// Build a proper Erlang list term from a `Vec<Term>`. Returns
+/// `Term::Nil` for an empty input; otherwise a `Term::List` with
+/// a `Nil` tail (i.e. an actually-proper list).
+///
+/// Improper lists (lists with a non-nil tail, e.g. the alias-reply
+/// envelope `[Tag | AliasRef]`) are constructed inline by callers
+/// that need them; this helper covers the common case.
+pub fn proper_list(elems: Vec<Term>) -> Term {
+    if elems.is_empty() {
+        Term::Nil
+    } else {
+        Term::List {
+            elements: elems,
+            tail: Box::new(Term::Nil),
+        }
+    }
+}
+
+/// Encode `s` as an Erlang charlist (list of codepoint integers).
+///
+/// Each character is emitted as `Term::Integer(c as i32)` so the
+/// full Unicode range round-trips (the previous per-crate variant
+/// truncated to `u8`, which silently corrupted any non-ASCII test
+/// data). Empty strings produce `Term::Nil`.
+pub fn charlist(s: &str) -> Term {
+    let elements: Vec<Term> = s.chars().map(|c| Term::Integer(c as i32)).collect();
+    if elements.is_empty() {
+        Term::Nil
+    } else {
+        Term::List {
+            elements,
+            tail: Box::new(Term::Nil),
+        }
+    }
+}
+
+/// Encode `s` as an Erlang binary (`Term::Binary`).
+pub fn binary_str(s: &str) -> Term {
+    Term::Binary(s.as_bytes().to_vec())
+}
