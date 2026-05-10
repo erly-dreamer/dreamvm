@@ -1218,7 +1218,7 @@ crates. See that section for scope and consumer profiles.
 | `rizer-fprof-live`             | 5    | 9.5   | candidate   |
 | `rizer-msacc-live`             | 5    | 9.5   | candidate   |
 | `rizer-instrument-live`        | 5    | 9.5   | candidate   |
-| `rizer-trace-live`             | 5    | 9.5   | candidate   |
+| `rizer-trace-live`             | 5    | 9.5   | anticipated |
 | `rizer-process-info`           | 5    | 9.5   | candidate   |
 | `rizer-system-info`            | 5    | 9.5   | candidate   |
 | `rizer-pg`                     | 5    | 9.5   | candidate   |

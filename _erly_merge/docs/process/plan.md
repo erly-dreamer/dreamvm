@@ -21,7 +21,28 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-(empty -- pull next item from *Up next* when work begins)
+**rizer-trace-live scope doc landed** (anticipated). First
+crate of phase 9.5 (live runtime adapters). Layer 5; composes
+`rizer-rpc` (control plane) + `rizer-erldist-blocking`
+(transport) + `rizer-tracer-client` (event stream) +
+`rizer-trace-events` (typing). Wraps OTP `dbg` with redbug-style
+safety guardrails: bounded sessions (`max_events` /
+`max_duration`), recipe-builder API, typed match-spec patterns.
+Cleanup story is **anchor-process-driven**: a remote long-lived
+spawned fun owns `dbg`'s monitored Parent, is linked over dist
+to the local `TraceLive`, so a TCP drop or `kill -9` of the
+local Rust process triggers `dbg:session_destroy` via dist exit
+signal within `net_ticktime`. Targets the legacy `dbg` path
+that works against the full supported OTP range (incl. OTP 26
+LTS); OTP 27+ session-based `trace:*` BIFs deferred-with-
+engineering-reason -- lands as v0.2 follow-on when
+cross-operator isolation earns it. Test strategy: golden-ETF
+recipe-encoding unit tests + integration test pair against
+mise-pinned OTP 28 (happy path + drop-the-dist-socket scenario);
+no separate oracle file per ADR 0008 adapter-crate carve-out
+(format-decoder bias risk lives upstream in `rizer-trace-events`
+/ `rizer-etf`). Implementation queued; next session pulls v0.1
+buildout into Now per ADR 0005.
 
 Recently shipped:
 
@@ -40,62 +61,19 @@ Recently shipped:
   `Vsn` variants.
 
 - rizer-instrument v0.1 (`instrument:allocations/0,1` and
-  `instrument:carriers/0,1` ETF reader). Layer 3; depends on
-  rizer-etf and rizer-symbols. Two parser entry points
-  (allocations vs carriers); `NotEnabled` surfaced as a typed
-  error for the documented `{error, not_enabled}` path.
-  `AllocationOrigin` four-arm union (atom / mfa / pid / port)
-  covering all `flags` combinations from `instrument.erl:172`.
-  Open-set Atom for block_type and allocator_type per the
-  `erl_alloc.types` reality. Three real fixtures captured under
-  `+Muatags true` against the mise-pinned OTP 28; ADR 0008
-  oracle is drift-tolerant: histogram dimensions exact,
-  histogram-width uniformity asserted across every tuple,
-  block-type / allocator-type atom sets exact, counts compared
-  as lower bound (NIF lazy-load + carrier churn drift them),
-  `unscanned_seen` boolean rather than absolute bytes. 29 unit
-  tests + oracle. Status: ready.
-
+  `instrument:carriers/0,1` ETF reader). Layer 3.
+  Drift-tolerant ADR 0008 oracle (histogram dimensions
+  exact, counts compared as lower bound). 29 unit tests.
 - rizer-msacc v0.1 (`erlang:statistics(microstate_accounting)`
-  / `msacc:stats/0,2` ETF reader). Layer 3; depends on rizer-etf
-  and rizer-symbols. Two-form acceptance (`msacc_data` raw +
-  `msacc_stats` percentages) on the `'$type'` map key; rejects
-  the lower-level BIF's unwrapped form (canonical input is
-  through `msacc:stats/0,2`). Forward-compat: unknown state
-  atoms preserved as `MsaccState::Unknown(Atom)`; unknown
-  thread types rejected as InvalidShape (closed enum, 6
-  categories stable for years). ADR 0008 oracle compares
-  structural shape (kind, thread_count, type_histogram,
-  state_keys) -- counter values drift run-to-run; the unit
-  suite covers per-counter parsing with hand-built terms.
-  Status: ready.
-
-- `9e490aa` -> `c2204cc` rizer-cover v0.1 (.coverdata
-  reader). Layer 3 view-crate; depends on rizer-etf and
-  rizer-symbols only. Custom 1-byte-prefix-with-`{'$size',
-  N}`-overflow framing carrying compressed `term_to_binary`
-  blobs (NOT `disk_log` halt-log; that claim in earlier
-  roadmap prose was stale and is now corrected). Two item
-  shapes: `{file, Module, FilePath}` and the on-the-wire
-  `{{bump, M, F, A, C, L}, Count}`. open/parse/parse_iter
-  surface; streaming iterator added beyond the
-  rizer-ets-snapshot pattern for large exports. ADR 0008
-  differential oracle (oracles/cover/probe.erl is a
-  faithful reimplementation of cover.erl::get_term/1) over
-  three real fixtures (empty / single-module / multi-module)
-  generated against the mise-pinned OTP 28 toolchain. 27
-  unit tests + 2 oracle tests, all green; all five gates
-  green. Status: ready.
-
-- `4255c77` -> `648b342` rizer-crashdump-resolver v0.1.
-  Layer 4 view-crate per ADR 0010; cross-process heap
-  address resolution with typed `ResolvedTerm` enum.
-- `6a675ac` -> `275782e` rizer-crashdump-diff v0.1.
-  Layer 4 view-crate; six-axes structural delta. Phase 7.5
-  view-crate cluster complete.
-- `8993d57` / `be4a875` ADR 0013 MD5 retrofits across
-  rizer-dets (v9(c) header) and rizer-beam-format
-  (module_md5 per beam_lib:md5/1).
+  / `msacc:stats/0,2` ETF reader). Layer 3. Two-form
+  acceptance, structural-shape oracle (counters drift).
+- rizer-cover v0.1 (.coverdata reader). Layer 3 view-crate;
+  custom 1-byte-prefix-with-`{'$size', N}`-overflow framing.
+  ADR 0008 oracle reimplementing `cover.erl::get_term/1`.
+- rizer-crashdump-resolver v0.1 + rizer-crashdump-diff v0.1
+  (Layer 4 view-crates; phase 7.5 cluster complete).
+- ADR 0013 MD5 retrofits across rizer-dets (v9(c) header)
+  and rizer-beam-format (module_md5 per beam_lib:md5/1).
 
 ## Up next
 
@@ -114,16 +92,14 @@ rizer-elixir-ast, rizer-project-lock.
 - Static format coverage: rizer-beam-disasm (BEAM Code chunk
   -- the largest single gap, multi-week chunk). rizer-cover,
   rizer-msacc, and rizer-instrument shipped at v0.1.
-- Phase 9.5 live family: now unblocked -- every static-side
-  parser the live family pairs with has shipped (msacc,
-  instrument, fprof, eprof, cprof, trace-events) and so have
-  rizer-rpc + rizer-erldist-blocking. Natural first crate is
-  rizer-trace-live (redbug-style tracing -- highest tool-builder
-  demand). After that: rizer-{c,e,f}prof-live, rizer-msacc-live,
-  rizer-instrument-live (each a thin trigger-and-collect over
-  the static parser), runtime-only queries (rizer-process-info,
-  rizer-system-info, rizer-pg, rizer-global, rizer-net-kernel,
-  rizer-supervisor, rizer-app-runtime, rizer-persistent-term),
+- Phase 9.5 live family: rizer-trace-live scope doc landed
+  (see *Now*); v0.1 implementation is the next-up
+  buildout. After that: rizer-{c,e,f}prof-live,
+  rizer-msacc-live, rizer-instrument-live (each a thin
+  trigger-and-collect over the static parser), runtime-only
+  queries (rizer-process-info, rizer-system-info, rizer-pg,
+  rizer-global, rizer-net-kernel, rizer-supervisor,
+  rizer-app-runtime, rizer-persistent-term),
   rizer-crashdump-trigger (live trigger + capture, pairs
   with the resolver).
 
@@ -196,17 +172,6 @@ runs.
   HighLevel + LowLevel + a sum) earns its place when
   rizer-hcr-safety confirms which representation
   consumers prefer. Not earned at v0.1.
-- ~~**Deferred-benchmark ADR.**~~ Resolved by ADR 0015.
-  Deferred-with-trigger Criterion benchmarks are accepted
-  for v0.1 readiness across cold paths and hot paths
-  without a consumer pressing the budget; the trigger has
-  to be specifically named in the scope doc.
-- ~~**MD5-deferral / hash-crate ADR.**~~ Resolved by ADR 0013.
-  Workspace consensus: `md-5 = "0.10"` for MD5, `sha1` /
-  `sha2` from RustCrypto when SHA surfaces, `blake3` for
-  internal caching, `ring` declined. Retrofit chunk in
-  *Now* above.
-
 - **rizer-spec-diff per-position consumer-facing data.** The
   internal classification compares per-position to produce
   the `ParameterNarrowed` verdict, but the consumer-facing

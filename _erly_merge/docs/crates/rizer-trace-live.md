@@ -1,0 +1,690 @@
+# rizer-trace-live
+
+Status: anticipated
+Release: --
+Layer: 5 (planned; depends on `rizer-symbols`, `rizer-etf`,
+`rizer-trace-events`, `rizer-rpc`, `rizer-tracer-client`,
+`rizer-erldist-blocking`)
+
+## What this crate is
+
+A safe, recipe-driven live tracer for BEAM nodes. Wraps the
+OTP `dbg` API and `erlang:trace/3` so a tool builder can say
+"trace these MFA patterns on these processes for this long,
+emit events to me, then stop and clean up" without having to
+hand-assemble RPC calls, run a TCP listener, manage a tracer
+process, and remember to `dbg:stop_clear()` on every exit
+path.
+
+The component pieces already exist in the toolbox:
+
+- `rizer-rpc` builds `rpc:call` envelopes (start / configure /
+  stop the remote tracer).
+- `rizer-erldist-blocking` carries those envelopes over
+  distribution.
+- `rizer-tracer-client` reads the live trace stream from the
+  IP-mode tracer port.
+- `rizer-trace-events` types the event stream.
+
+Today, gluing them together is the consumer's problem -- and
+the failure modes (forgotten cleanup leaving a node tracing
+indefinitely, runaway match specs drowning the tracer,
+unbounded buffer growth, broken-pipe leaks) are the reason
+ad-hoc dbg use is dangerous in production. `rizer-trace-live`
+is the layer that owns the lifecycle: start, stream, bound,
+stop, regardless of how the consumer exits.
+
+Tool builders reach for this crate when they need:
+
+- A redbug-style ad-hoc tracer for live incident inspection
+  ("show me everything `my_app:handler/2` returns for the next
+  60 seconds or 1000 calls, whichever comes first, then stop").
+- A scripted tracer for CI / soak-test harnesses that captures
+  evidence without operator hand-holding.
+- A building block under interactive observability tools
+  (CLI explorer, web dashboards, IDE hooks) that need a
+  bounded, safe live-tracing primitive.
+
+This is the natural first crate of phase 9.5 (live runtime
+adapters): every static-side parser its profiler siblings will
+use has shipped (`rizer-trace-events`, `rizer-fprof`,
+`rizer-eprof`, `rizer-cprof`, `rizer-msacc`,
+`rizer-instrument`), and live tracing has the highest
+tool-builder demand of the family.
+
+References:
+
+- `~/github/erlang/otp/lib/runtime_tools/src/dbg.erl`:
+  - `tracer/0,1,2,3` (line ~1010), the tracer-process model
+  - `tp/2,3,4`, `tpl/2,3,4` (lines 534, 631), call-trace
+    pattern setup
+  - `p/1,2` (lines 1554, 1647), per-process flags
+  - `stop/0`, `stop_clear/0` (lines 1723, 1756)
+  - `trace_port/2` (file / ip / port tracers)
+  - `read_term/2` (line 2667), wire framing covered by
+    `rizer-trace-events`.
+- `~/github/erlang/otp/erts/preloaded/src/erlang.erl`:
+  - `trace/3` (line 6672), `trace_pattern/3` (line 10286).
+- `~/github/erlang/otp/lib/kernel/src/trace.erl`: the OTP 27+
+  session-based BIFs (`session_create`, `process`, `function`,
+  `session_destroy`); deferred for v0.1, see Out of scope.
+- redbug (Mats Cronqvist): public reference for the safety
+  features that motivate this crate -- message-count limits,
+  time bounds, automatic cleanup. We do not depend on or
+  imitate redbug's API; we adopt the same safety posture.
+
+## Scope
+
+A single crate exposing one connection type, one trace-session
+type, a recipe builder, and a typed error.
+
+### Crate-wide shape
+
+```text
+pub struct TraceLive { /* private */ }
+
+impl TraceLive {
+    /// Connect to a remote BEAM node and prepare for tracing.
+    /// Owns a `DistConnection` (control plane) and is ready to
+    /// open trace sessions on demand. Multiple sequential
+    /// sessions per `TraceLive` are supported; concurrent
+    /// sessions are not (one tracer port per TraceLive in v0.1).
+    pub fn connect(
+        local: &HandshakeIdentity,
+        peer: &NodeName,
+        cookie: &str,
+        options: &ConnectOptions,
+    ) -> Result<Self, TraceLiveError>;
+
+    /// Start a trace session per the recipe. The returned
+    /// `TraceSession` is an iterator of typed events.
+    /// Dropping it issues the cleanup RPC and tears down
+    /// the tracer port. No-op cleanup is acceptable; double
+    /// cleanup is harmless.
+    pub fn trace<'a>(
+        &'a mut self,
+        recipe: &Recipe,
+    ) -> Result<TraceSession<'a>, TraceLiveError>;
+
+    /// Peer info / negotiated dist flags, mirrored from the
+    /// underlying `DistConnection` for diagnostic output.
+    pub fn peer(&self) -> &PeerInfo;
+
+    /// Explicit close. Equivalent to letting `TraceLive` drop;
+    /// surfaced for symmetry with `rizer-erldist-blocking`.
+    pub fn close(self);
+}
+
+pub struct TraceSession<'a> { /* private; borrows TraceLive */ }
+
+impl<'a> TraceSession<'a> {
+    /// Pull the next typed event. Blocks on the trace stream
+    /// up to the recipe's `read_timeout` (defaulted in v0.1).
+    /// Returns `Ok(None)` on clean stop (limit reached, time
+    /// up, or remote tracer closed); `Err(_)` on framing,
+    /// transport, or RPC failure.
+    pub fn next_event(&mut self) -> Result<Option<TraceEvent>, TraceLiveError>;
+
+    /// Stop early. Issues the cleanup RPC immediately;
+    /// subsequent `next_event()` returns `Ok(None)`.
+    pub fn stop(self) -> Result<TraceSummary, TraceLiveError>;
+}
+
+impl<'a> Iterator for TraceSession<'a> {
+    type Item = Result<TraceEvent, TraceLiveError>;
+    fn next(&mut self) -> Option<Self::Item>;
+}
+
+impl<'a> Drop for TraceSession<'a> {
+    /// Best-effort cleanup: RPC `dbg:stop_clear()`, close the
+    /// TCP tracer connection, log nothing (foundation rule).
+    /// Errors during Drop are swallowed; explicit `stop()`
+    /// is the way to surface them.
+    fn drop(&mut self);
+}
+```
+
+### Recipe shape
+
+```text
+pub struct Recipe {
+    /// MFA patterns to enable call-tracing on. Empty means
+    /// "do not enable call tracing"; the recipe might still
+    /// be useful for `send` / `'receive'` flag tracing only.
+    pub patterns: Vec<Pattern>,
+
+    /// Process selector. Maps to `dbg:p(PidSpec, Flags)`.
+    pub processes: ProcessSelector,
+
+    /// Per-process trace flags (call, send, receive, procs,
+    /// running, garbage_collection, ...). Empty + non-empty
+    /// `patterns` defaults to `[call]`; documented behaviour.
+    pub flags: ProcessFlags,
+
+    /// Hard limits. v0.1 enforces these client-side: the
+    /// session stops on the first to fire.
+    pub limits: Limits,
+}
+
+pub enum Pattern {
+    /// `dbg:tp(M, F, A, [{'_', [], Action}])` shape.
+    Mfa {
+        module: Atom,
+        function: Atom,
+        arity: Arity,
+        action: PatternAction,
+        scope: PatternScope,
+    },
+    /// `dbg:tp(M, '_', '_', ...)`-style wildcard on functions.
+    ModuleWildcard {
+        module: Atom,
+        action: PatternAction,
+        scope: PatternScope,
+    },
+}
+
+/// Trace-pattern scope: maps to `dbg:tp` (Exported) vs
+/// `dbg:tpl` (Local). Independent of the pattern's action.
+pub enum PatternScope {
+    /// `dbg:tp` -- only globally callable functions.
+    Exported,
+    /// `dbg:tpl` -- both local and exported call sites.
+    Local,
+}
+
+pub enum PatternAction {
+    /// `[{'_', [], []}]` -- count call only.
+    Default,
+    /// `[{'_', [], [{return_trace}]}]` -- emit return value.
+    ReturnTrace,
+    /// `[{'_', [], [{exception_trace}]}]` -- emit on exception.
+    ExceptionTrace,
+    /// User-supplied raw match spec as an ETF term. Caller is
+    /// responsible for shape; we encode and forward verbatim.
+    Raw(Term),
+}
+
+pub enum ProcessSelector {
+    All,
+    Existing,
+    New,
+    Pids(Vec<Pid>),
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct ProcessFlags {
+    pub call: bool,
+    pub send: bool,
+    pub recv: bool,
+    pub procs: bool,
+    pub running: bool,
+    pub garbage_collection: bool,
+    pub timestamp: bool,
+}
+
+#[derive(Clone, Copy)]
+pub struct Limits {
+    /// Maximum number of trace events before auto-stop.
+    /// `None` is unbounded; not recommended.
+    pub max_events: Option<u64>,
+    /// Wall-clock cap. `None` is unbounded.
+    pub max_duration: Option<Duration>,
+    /// Read timeout per `next_event` call. Bounded so a
+    /// quiet node does not hang the iterator past
+    /// `max_duration`. `None` is allowed for advanced
+    /// consumers; `trace()` rejects an all-`None` `Limits`
+    /// where `max_duration` is set without `read_timeout`
+    /// (see *Behavioural guarantees*).
+    pub read_timeout: Option<Duration>,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_events: None,
+            max_duration: None,
+            read_timeout: Some(Duration::from_secs(5)),
+        }
+    }
+}
+
+pub struct TraceSummary {
+    pub events_seen: u64,
+    pub stop_reason: StopReason,
+    pub duration: Duration,
+}
+
+pub enum StopReason {
+    /// `max_events` reached.
+    MaxEvents,
+    /// `max_duration` elapsed.
+    MaxDuration,
+    /// Remote tracer closed the TCP socket (orderly).
+    RemoteClosed,
+    /// Caller invoked `stop()`.
+    UserStop,
+    /// Transport or RPC error; see `TraceLiveError`.
+    Error,
+}
+```
+
+### Error type
+
+```text
+#[derive(Debug)]
+pub enum TraceLiveError {
+    /// Connect / dist-handshake failure.
+    Connect(DistBlockingError),
+    /// RPC reply was an unexpected shape.
+    UnexpectedReply { call: &'static str, term: Term },
+    /// Remote `dbg:tp` / `dbg:p` returned `{error, _}`.
+    RemoteRefused { call: &'static str, reason: Term },
+    /// Tracer-port TCP setup failed (ip/port not yet
+    /// listening, or address allocation failed remotely).
+    TracerListen(io::Error),
+    /// Transport on the trace stream.
+    TraceStream(TracerError),
+    /// I/O on the dist control plane.
+    Dist(DistBlockingError),
+    /// Caller supplied a recipe we cannot serialise (e.g.
+    /// `Pattern::Raw` with a non-list term).
+    InvalidRecipe(&'static str),
+}
+```
+
+### Behavioural guarantees
+
+1. **No leaked tracer state on graceful exit or dist drop.**
+   v0.1 owns cleanup via a remote *anchor process* (the
+   shape redbug uses for its safety story). On
+   `TraceLive::trace`, we spawn a long-lived gen-server-style
+   loop on the remote node that:
+   - Calls `dbg:tracer/2`, `dbg:tp/3`, `dbg:p/2` itself
+     (so it -- not a transient `rpc:call` worker -- is the
+     `Parent` that `dbg`'s server monitors at
+     `dbg.erl:1944`);
+   - Stays alive in a `receive` so `dbg`'s monitor on it
+     never fires DOWN spuriously;
+   - Is *linked* from our local side over dist (`erlang:link/1`
+     on the returned Pid), so when our TCP dist channel
+     drops -- whether due to graceful shutdown, panic,
+     `kill -9`, or NIC failure -- the BEAM dist controller
+     emits an exit signal to the anchor, which propagates
+     to `dbg` (because the anchor is `dbg`'s monitored
+     parent), which calls `session_destroy` and exits.
+   The anchor is a tiny inline `fun()` shipped via
+   `rpc:call(Node, erlang, spawn, [Fun])` -- no remote
+   bytecode load, no version skew, no permanent state.
+   Cleanup is guaranteed up to a dist-tick latency
+   (`net_ticktime`, default ~60s) after the local process
+   dies; cleanup is immediate on graceful Drop.
+2. **`TraceLive` survives `TraceSession` errors.** A
+   transient error mid-session (a malformed event in the
+   stream, a remote `RemoteRefused` on a follow-up
+   pattern call) ends the session and yields the error to
+   the consumer, but does not invalidate the parent
+   `TraceLive`. The next `trace()` on the same `TraceLive`
+   spawns a fresh anchor and starts cleanly. Errors at the
+   dist control plane (`Dist(_)`, `Connect(_)`) *do*
+   invalidate `TraceLive`; the consumer must reconnect.
+3. **Limits are mandatory in spirit.** `Limits::default()`
+   sets `read_timeout: Some(Duration::from_secs(5))` (not
+   `None`); `max_events` and `max_duration` default to
+   `None`. The crate documentation states "an unbounded
+   session is dangerous; provide at least one of
+   `max_events` or `max_duration`." We do not refuse
+   construction for an all-`None` recipe -- escape valve
+   for advanced consumers -- but the rustdoc on `Limits`
+   calls it out plainly. Construction enforces the
+   invariant `read_timeout <= max_duration` when both are
+   set, returning `InvalidRecipe` otherwise -- a quiet
+   stream cannot block the iterator past the wall-clock
+   cap.
+4. **Iterator is fused.** After `Iterator::next` yields
+   `None` or `Some(Err(_))`, subsequent `.next()` calls
+   return `None` (matching `rizer-tracer-client`).
+   `next_event` returns `Ok(None)` after stop, never
+   recovering. No resync.
+5. **Match-spec opacity.** We do not implement Erlang's
+   match-spec compiler. Consumers that want
+   `dbg:fun2ms`-style ergonomics build their own helper, or
+   we ship a separate `rizer-match-spec` crate when a consumer
+   demands it. v0.1's `PatternAction::Raw(Term)` is the
+   escape valve.
+6. **One concurrent session per `TraceLive`.** The borrow on
+   `TraceSession<'a>` makes this a compile-time constraint.
+   Multiplexed sessions land if a consumer surfaces the need;
+   single-session is the right starting shape (matches `dbg`
+   on a single-tracer node).
+
+## Out of scope
+
+### Out of domain
+
+- **Match-spec compilation (`dbg:fun2ms` shape).** Erlang's
+  match-spec compiler is a parse_transform; replicating it
+  in Rust is a separate language-tooling crate, and a poor
+  fit for "live tracing". Consumers compose
+  `PatternAction::Default` / `ReturnTrace` /
+  `ExceptionTrace` for the common cases or hand a `Raw(Term)`
+  for anything bespoke.
+- **Multi-node fan-out.** "Trace this MFA across all nodes
+  in the cluster" composes `rizer-cluster` for membership
+  with one `TraceLive` per node. This crate stays
+  single-node.
+- **Cooperative tracing across other operators.** If another
+  shell on the same node is already running `dbg:tracer/0`,
+  our `dbg:tracer/2` call returns
+  `{error, already_started}` and we surface that as
+  `RemoteRefused`. We do not multiplex across operators;
+  that is the OTP 27+ session-based API's job (deferred).
+- **Salsa, async.** ADR 0002 / 0003. Foundation crates do
+  not log; protocol crates stay sans-io. This crate is
+  Layer 5 (I/O-allowed, sync) -- async wrapper lands as a
+  sibling adapter when a consumer demands.
+- **Logging.** Foundation rule: return data, don't log.
+  Diagnostic info is in `TraceSummary` and `TraceLiveError`.
+- **Authentication / TLS for the tracer-port channel.** dbg's
+  IP transport is plain TCP. Same treatment as
+  `rizer-tracer-client`: consumer layers TLS in front of
+  the Read source if a deployment shape needs it. We do
+  not bake it in.
+- **Active-mode TCP for the tracer port.** Passive reads
+  are sufficient and align with `rizer-tracer-client`.
+- **Drop-frame as fatal.** OTP's `dbg` IP tracer emits drop
+  frames (Op==1) when its internal queue overflows.
+  `rizer-trace-events` types those as `TraceEvent::Drop(N)`;
+  this crate forwards them to the consumer rather than
+  treating them as fatal. Drop frames are evidence of
+  recipe overload; the consumer decides whether to stop.
+
+### Deferred (with engineering reason)
+
+- **OTP 27+ session-based `trace:*/N` BIFs.** rizer's pinned
+  toolchain is OTP 28, but rizer-trace-live's *consumers*
+  are tool builders writing tools that connect to whichever
+  BEAM their users run. The named consumer profile that
+  forces legacy support is "ad-hoc tracer for live incident
+  inspection" (see *What this crate is*): the operator
+  reaching for this in production rarely controls the
+  target's OTP version, and the LTS BEAM in long-running
+  shops is still pre-OTP-27 in 2026 (Erlang OTP 26 LTS,
+  EOL 2027). Session-based `trace:*` would also give us
+  cleaner isolation from other operators sharing the node
+  -- a real win for the tool-builder story -- but at the
+  cost of a node-version detection layer and a dual
+  encoding inside Recipe. *Engineering reason:* dual
+  encoding pulls the version-detection plumbing into v0.1
+  for a feature that the v0.1 anchor-process cleanup
+  story already covers (see Behavioural guarantee #1).
+  v0.1 ships the legacy `dbg` path with anchor-process
+  cleanup; the session-based path lands as a v0.2 follow-on
+  (likely a `Recipe::session_aware()` builder option) when
+  the cross-operator-isolation case earns it.
+- **Multiple concurrent sessions per `TraceLive`.** v0.1 is
+  one session at a time (compile-time enforced by the
+  borrow). *Engineering reason:* multiplexing requires a
+  tracer-process-per-session pattern that the OTP 27+
+  session-based API was designed for; doing it under
+  legacy `dbg` is fighting the model. Lands with the
+  session-based path.
+- **Built-in match-spec helpers (capture-arg-N, count-only,
+  rate-limit-action).** Convenience builders that emit raw
+  match specs for common idioms. *Engineering reason:*
+  earns its place when a recipe shape recurs across
+  consumers. v0.1 leaves it to `PatternAction::Raw`.
+- **`rizer-trace-live-async`.** Async sibling adapter. ADR
+  0002 deferral; lands when an async consumer demands.
+- **Active-mode follow / push-style consumer callback.**
+  v0.1's iterator pull model is what `rizer-tracer-client`
+  exposes. A push-style API (`on_event(closure)`) is a
+  trivial wrapper, deferred until a consumer surfaces a
+  workload that strictly needs it.
+- **Capture remote `process_info` snapshot at session
+  start.** Useful for cross-referencing pids in the trace
+  stream against process names. v0.1 leaves this to the
+  consumer composing `rizer_cluster::process_info`.
+- **Reconnection / backoff.** If the dist channel drops
+  mid-session, the session ends. Reconnection is the
+  consumer's concern. Same posture as
+  `rizer-erldist-blocking`.
+- **Criterion benchmarks.** Per the deferred-benchmark
+  pattern (ADR 0015). The hot path here is per-event
+  framing, owned by `rizer-trace-events` /
+  `rizer-tracer-client` and benchmarked when their first
+  consumer surfaces a budget pressure.
+
+## Definition of done for v0.1
+
+- `TraceLive::connect`, `TraceLive::trace`, `TraceLive::peer`,
+  `TraceLive::close` implemented as documented.
+- `TraceSession` with `next_event`, `stop`, `Iterator`, and
+  `Drop` impls; `Drop` issues best-effort cleanup RPC.
+- `Recipe`, `Pattern`, `PatternAction`, `ProcessSelector`,
+  `ProcessFlags`, `Limits`, `TraceSummary`, `StopReason`,
+  `TraceLiveError` defined.
+- Layer 5 entry in `crates/xtask/src/main.rs::layer_map`,
+  with explicit edges to `rizer-rpc` (4),
+  `rizer-erldist-blocking` (5), `rizer-tracer-client` (4),
+  `rizer-trace-events` (3), `rizer-symbols` (1),
+  `rizer-etf` (2). Same-layer edge to
+  `rizer-erldist-blocking` per ADR 0009. The cookie value
+  flows through `connect()`'s `cookie: &str` parameter
+  (matching `rizer-erldist-blocking::connect`); no direct
+  dep on `rizer-cookie` -- consumers that read cookies
+  from disk wire `rizer-cookie` themselves.
+- Unit tests:
+  - Recipe -> `dbg:tp` / `dbg:p` argument encoding (golden
+    ETF blobs covering each `PatternAction` variant, each
+    `PatternScope` variant, and each `ProcessSelector`
+    variant).
+  - Limits enforcement: `max_events` stops after exactly N;
+    `max_duration` stops within tolerance; `read_timeout`
+    yields `Ok(None)` (or `MaxDuration` when paired) on a
+    quiet stream; constructor rejects
+    `read_timeout > max_duration`.
+  - `Drop` path issues the cleanup RPC: assertion via a
+    fake control-plane `Adapter` (the `rizer-cluster`
+    pattern -- mock adapter that records sent envelopes).
+  - Anchor-process spawn shape: golden ETF for the
+    `erlang:spawn/3` envelope, golden ETF for the
+    teardown signal, link-on-spawn confirmed.
+  - Recipe validation: `Pattern::Raw(Term)` with non-list
+    body returns `InvalidRecipe`.
+- Integration test against the mise-pinned OTP 28
+  toolchain: spawn an Erlang escript that boots a small
+  named node, run a recipe (`{lists, seq, 2}` with
+  `ReturnTrace`, max_events=10), assert we receive 10
+  events of the expected shape, then assert the node has
+  no residual trace state (RPC `erlang:trace_info({lists,
+  seq, 2}, traced)` returns `{traced, false}`). Second
+  scenario: drop the dist socket mid-session and assert
+  trace state clears within `net_ticktime + 5s` via a
+  reconnect-and-poll check (the anchor-process cleanup
+  guarantee).
+- No separate oracle file. Per ADR 0008's adapter-crate
+  carve-out (cited in `docs/crates/rizer-tracer-client.md`
+  test-strategy section), the wire-format oracle is owned
+  by `rizer-trace-events` and `rizer-etf`. This crate's
+  added value over those is recipe encoding (covered by
+  the golden-ETF unit tests) and lifecycle wrapping
+  (covered by the integration test pair). Format-decoder
+  bias risk is upstream; lifecycle correctness is exercised
+  end-to-end.
+- Per-error-variant unit tests (`UnexpectedReply`,
+  `RemoteRefused`, `InvalidRecipe`).
+- All five gates green (build, test, clippy, fmt,
+  check-layers).
+- Scope-doc Status set to `ready` (Release: v0.1) and the
+  per-crate at-a-glance row in `02-roadmap.md` updated
+  from `candidate` to `v0.1 ready` (or `shipped`).
+
+## Trust model
+
+The remote node is a BEAM the user has chosen to connect to,
+authenticated via cookie at the dist layer. Same-access
+caveat applies: the user can already break their own node;
+this crate is not tuned to defeat a malicious peer. RPC
+replies are typed-error-mapped (no panics on malformed
+remote responses). Trace-stream bytes inherit
+`rizer-tracer-client`'s framing trust model. The
+`PatternAction::Raw(Term)` escape valve is operator-trusted
+input -- a malformed match spec produces
+`RemoteRefused { call: "trace_pattern", .. }`, surfaced as a
+typed error, not a panic.
+
+The `dbg:tracer/2` call we use to start the IP tracer
+allocates a port locally on the remote node and reports it
+back. We trust the reported port and immediately connect to
+it; in a hostile network this would be a man-in-the-middle
+opportunity, but per the trust model that is out of scope.
+
+## Performance budget
+
+- Workload: live tracing of a running node. Per-event
+  steady-state throughput is bounded by:
+  1. The traced workload's call rate (the consumer-controlled
+     dimension).
+  2. `rizer-trace-events` per-frame ETF decode cost.
+  3. The TCP-socket buffer pressure on the tracer port.
+- Budget: per-event overhead from this crate (limits check
+  + iterator state) under 10 microseconds; the dominant
+  cost is the inherited per-event framing.
+- Memory: O(in-flight TCP buffer); the iterator does not
+  buffer events. `Limits::max_events` does not retain past
+  events; it just counts.
+- "Don't be embarrassing": a recipe targeting
+  `lists:foldl/3` on a workload doing 10000 calls/sec
+  delivers events without the iterator becoming the
+  bottleneck.
+- Benchmarks: deferred per ADR 0015. Trigger: a consumer
+  with a sustained-throughput workload that pressures
+  iterator overhead.
+
+## Test strategy
+
+- **Unit tests** for recipe encoding (ETF golden blobs),
+  limits enforcement (including the `read_timeout >
+  max_duration` constructor rejection), error-variant
+  coverage, the anchor-process spawn envelope, and the
+  `Drop`-cleanup path via a mock control-plane adapter.
+- **Real-fixture integration test pair** against the
+  mise-pinned OTP 28:
+  1. *Happy path*: escript boots a named node and a small
+     workload; the test connects, runs a recipe, asserts
+     the event stream and post-condition (no residual
+     trace state on the remote).
+  2. *Drop-the-dist-socket mid-session*: connect, start a
+     recipe, force-close the local TCP, then reconnect via
+     a fresh `TraceLive` and poll
+     `erlang:trace_info(MFA, traced)` until it returns
+     `{traced, false}` (bounded by `net_ticktime + 5s`).
+     Verifies the anchor-process cleanup guarantee.
+- **No separate oracle file.** Per ADR 0008's adapter-crate
+  carve-out and the `rizer-tracer-client` precedent: the
+  wire-format and event-shape oracles are owned by
+  `rizer-trace-events` (which inherits `rizer-etf`'s
+  oracle); rizer-trace-live's value-add is recipe encoding
+  and lifecycle ownership, neither of which carries the
+  format-decoder bias risk that motivated ADR 0008. The
+  golden-ETF unit tests exercise recipe encoding
+  exhaustively; the integration test pair exercises
+  lifecycle end-to-end.
+- **No fuzz target.** The wire-format fuzzing risk is owned
+  by `rizer-trace-events` and `rizer-etf`; this crate adds
+  recipe encoding (a fixed enumeration the unit tests
+  cover) and lifecycle wrapping (covered by the
+  integration test pair).
+- **No proptest at v0.1.** Recipe combinatorics are small
+  enough to enumerate in unit tests; the hot path's
+  per-byte property tests live in the upstream parsers.
+  Lands when a recipe surface gap surfaces.
+
+## Runtime stance
+
+I/O-allowed (Layer 5): owns a `DistConnection` and a
+`TracerClient`, both blocking-I/O. Std-only plus
+`rizer-symbols`, `rizer-etf`, `rizer-trace-events`,
+`rizer-rpc`, `rizer-erldist-blocking`,
+`rizer-tracer-client`, and `thiserror`. No tokio, no
+async-std, no salsa, no logging. `Send` (the underlying
+adapters are `Send`); not `Sync` (one consumer per
+session, by design).
+
+## Open questions
+
+1. **Recipe-level vs session-level limits.** `Limits` is on
+   `Recipe`. An alternative is a builder on `TraceSession`
+   so the same recipe can be reused with different limits.
+   v0.1 keeps it on `Recipe` for symmetry with redbug;
+   revisit if a consumer's pattern demands the split.
+2. **Auto-stop on first drop frame.** A drop frame is
+   evidence of overload. Should `TraceSession` auto-stop on
+   the first drop, or surface drops to the consumer and let
+   them decide? v0.1 forwards to the consumer (least
+   surprising); if a tool builder regularly wants
+   "stop-on-first-drop", a `Limits::max_drops: Option<u64>`
+   knob is the natural addition.
+3. **Naming of the OTP 27+ session-based path.** When that
+   path lands, the name `Recipe::session_aware()` collides
+   with the `TraceSession` type. Rename one of them at
+   that point; not worth pre-deciding.
+4. **`process_info` snapshot integration.** Cross-referencing
+   pids in the event stream against names is a recurring
+   need; whether this lands inside this crate as a
+   convenience method or stays as a consumer-side
+   composition over `rizer_cluster::process_info` is
+   open. v0.1 stays composable; revisit when the explorer
+   or a similar tool surfaces the need.
+
+## Notes on design choices
+
+- **Lifecycle ownership in Rust, not on the BEAM.** The
+  natural temptation is to build a small Erlang gen_server
+  on the remote that owns trace lifecycle and reports back.
+  We deliberately do not: that would require shipping
+  bytecode on the remote, which is its own trust decision
+  and version-skew problem. Instead, the Rust side issues
+  primitive `dbg:tp` / `dbg:p` / `dbg:tracer` calls and
+  owns the lifecycle in Rust. Tradeoff: less robust to
+  `kill -9`; gain: zero remote-state shipping, zero
+  version-skew risk against the supported OTP range.
+- **Iterator over callback.** `dbg`'s tracer-process model
+  is callback-driven; redbug's UX is callback-driven. We
+  picked iterator-pull because it composes with Rust's
+  borrow-checked lifetimes and `Drop` cleanup, and a
+  callback wrapper is trivial to layer on. The opposite
+  layering (iterator on top of callback) requires an
+  extra channel.
+- **`dbg`-level primitives, not `erlang:trace/3`-level
+  primitives.** `dbg` is itself a layer above
+  `erlang:trace/3`; using `dbg` gives us the file/port
+  tracer for free. We do not surface raw `trace/3` for
+  v0.1; if a consumer needs the lower-level API for
+  meta-tracing, they can add it as a sibling crate. ADR
+  0008's view-crate inheritance does not strictly apply
+  (this is a wrapper, not a view), but the same logic
+  motivates: the canonical reference is `dbg.erl`, not
+  `erlang.erl::trace/3`, for the recipe-style use case.
+- **Match-spec terms rather than match-spec strings.** We
+  accept `Pattern::Raw(Term)` -- already-encoded ETF -- so
+  consumers building patterns programmatically (e.g. from
+  a UI) skip a string-parse round-trip. The `dbg:fun2ms`
+  shape (Erlang fun -> match spec at compile time) is not
+  available to us; declining match-spec compilation is the
+  larger out-of-scope decision.
+- **Layer 5 vs layer 6.** `rizer-tracer-client` and
+  `rizer-rpc` are layer 4; `rizer-erldist-blocking` is
+  layer 5. We sit at 5 with a same-layer edge to
+  `rizer-erldist-blocking` (per ADR 0009) because this
+  crate is adapter-flavoured: it owns a `DistConnection`
+  directly, drives the trace lifecycle in lockstep with
+  the dist control plane, and surfaces dist-level errors
+  to the consumer. Layer 6 (where `rizer-cluster` sits)
+  is the analysis-and-toolkit tier that *consumes*
+  adapters; bumping `rizer-trace-live` there would
+  require an indirection (a trait abstraction over the
+  blocking and any future async dist adapter) without
+  gaining any layering hygiene -- the trait shape
+  already exists for `rizer-cluster` and would be the
+  right home if a future async path forces it.
