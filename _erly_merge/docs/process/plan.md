@@ -21,26 +21,31 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**`rizer-tracer-client` (phase 9, layer 6).** Live streaming
-trace consumer over `dbg:trace_client(ip, ...)`. Connects to
-a remote `dbg`-driven IP port on a live BEAM node, ingests
-the streaming binary frame format, and surfaces typed
-`TraceEvent` values in real time. Layer 6 because it sits
-above `rizer-erldist-blocking` (synchronous TCP client) and
-reuses `rizer-trace-events`'s frame decoder. References:
-`~/github/erlang/otp/lib/runtime_tools/src/dbg.erl`
-(`trace_client/2,3`), the existing rizer-trace-events crate.
+**`rizer-xref` (phase 10, layer 5).** Cross-reference
+analysis on top of `rizer-beam-format`: undefined function
+calls, unused exports, module dependency graph. OTP's
+`xref` does this but requires a running OTP node; a static
+Rust implementation gives the same results from BEAM bytes
+alone. References: `~/github/erlang/otp/lib/tools/src/xref.erl`,
+`xref_base.erl`, `xref_compiler.erl`. Can layer on
+`rizer-callgraph` (already shipped) for richer traversal,
+but works standalone via beam-format export/import-table
+walks.
 
 Definition of done:
 - Scope doc written and reviewed (ADR 0005).
-- Subprocess-free streaming adapter; sans-io connection
-  driven by a synchronous reader on `rizer-erldist-blocking`
-  (or a bare std::net::TcpStream if the dist handshake is
-  not part of the protocol -- TBD in scope doc).
-- Real-fixture corpus: trace-port-recorded session captured
-  via xtask, replayed against the parser.
-- Differential oracle: same `dbg:trace_client(file, ...)`
-  digest pattern as rizer-trace-events.
+- Public surface: typed `XrefReport` with
+  `undefined_functions`, `unused_exports`, `module_deps`
+  collections; entry point taking a slice of beam-format
+  modules.
+- Sans-io: pure analysis over already-decoded
+  rizer-beam-format values.
+- Differential oracle (ADR 0008): xtask escript runs OTP's
+  `xref:m(M)` and `xref:analyze(S, undefined_function_calls)`
+  against captured fixtures; our analysis must match.
+- Real-fixture corpus: small multi-module BEAM set with
+  known undefined-call patterns (typo, deleted module,
+  wrong arity).
 - Layer check, clippy, fmt, tests green.
 
 ## Up next
@@ -48,8 +53,8 @@ Definition of done:
 Remaining candidates: Core Erlang text parser (in-crate
 rizer-core-erlang completion; v0.2), fprof aggregator
 follow-on (in-crate rizer-fprof completion; v0.2),
-rizer-xref (layer 5, OTP xref re-implementation),
-rizer-types (after diagnostics + callgraph). See roadmap.
+rizer-eprof / rizer-cprof (layer 3 sibling profilers),
+rizer-types (after xref). See roadmap.
 
 ## Eventually
 

@@ -1,0 +1,168 @@
+//! Unit tests for `TracerClient` using `Cursor<Vec<u8>>` sources.
+//!
+//! These tests drive existing rizer-trace-events fixtures through the Read
+//! interface to verify that the streaming reader yields identical events to the
+//! slice-mode `rizer_trace_events::events()` iterator.
+
+use std::io::Cursor;
+
+use rizer_tracer_client::{TraceEvent, TracerClient, TracerError};
+
+// ---------------------------------------------------------------------------
+// Helper
+// ---------------------------------------------------------------------------
+
+/// Load a fixture, collect events via both paths, assert they match.
+fn assert_fixture_matches(fixture_path: &str) {
+    let bytes = std::fs::read(fixture_path)
+        .unwrap_or_else(|e| panic!("could not read fixture {fixture_path}: {e}"));
+
+    // Slice-mode reference.
+    let expected: Vec<TraceEvent> = rizer_trace_events::events(&bytes)
+        .map(|r| r.expect("slice-mode reader failed on fixture"))
+        .collect();
+
+    // Streaming-mode under test.
+    let client = TracerClient::new(Cursor::new(bytes));
+    let got: Vec<TraceEvent> = client
+        .map(|r| r.expect("TracerClient failed on fixture"))
+        .collect();
+
+    assert_eq!(
+        expected.len(),
+        got.len(),
+        "event count mismatch for {fixture_path}: expected {}, got {}",
+        expected.len(),
+        got.len()
+    );
+    // Compare via Debug repr since TraceEvent may not derive PartialEq uniformly.
+    for (i, (exp, act)) in expected.iter().zip(got.iter()).enumerate() {
+        assert_eq!(
+            format!("{exp:?}"),
+            format!("{act:?}"),
+            "event {i} mismatch in {fixture_path}"
+        );
+    }
+}
+
+const FIXTURES: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../crates/rizer-trace-events/tests/fixtures"
+);
+
+// ---------------------------------------------------------------------------
+// Round-trip tests against real fixtures
+// ---------------------------------------------------------------------------
+
+#[test]
+fn cursor_round_trip_basic_procs() {
+    assert_fixture_matches(&format!("{FIXTURES}/basic-procs.trc"));
+}
+
+#[test]
+fn cursor_round_trip_call_return() {
+    assert_fixture_matches(&format!("{FIXTURES}/call-return.trc"));
+}
+
+#[test]
+fn cursor_round_trip_send_recv() {
+    assert_fixture_matches(&format!("{FIXTURES}/send-recv.trc"));
+}
+
+#[test]
+fn cursor_round_trip_gc_events() {
+    assert_fixture_matches(&format!("{FIXTURES}/gc-events.trc"));
+}
+
+// ---------------------------------------------------------------------------
+// Error-path unit tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn truncated_header_returns_io_error() {
+    // Only 3 bytes -- not enough for a 5-byte header.
+    let data: &[u8] = &[0x00, 0x00, 0x01];
+    let mut client = TracerClient::new(Cursor::new(data));
+    let result = client.next_event();
+    match result {
+        Err(TracerError::Io(_)) => {}
+        other => panic!("expected Io error, got {other:?}"),
+    }
+}
+
+#[test]
+fn unknown_frame_op_returns_unknown_op_error() {
+    // Op==42, size==0.
+    let data: &[u8] = &[42, 0, 0, 0, 0];
+    let mut client = TracerClient::new(Cursor::new(data));
+    let result = client.next_event();
+    match result {
+        Err(TracerError::UnknownFrameOp { op: 42 }) => {}
+        other => panic!("expected UnknownFrameOp {{op: 42}}, got {other:?}"),
+    }
+}
+
+#[test]
+fn oversized_frame_returns_oversized_error() {
+    // Op==0, size==u32::MAX (4 GB -- far above the 64 MiB cap).
+    let size = u32::MAX;
+    let mut data = vec![0u8; 5];
+    data[0] = 0;
+    data[1..5].copy_from_slice(&size.to_be_bytes());
+    let mut client = TracerClient::new(Cursor::new(data));
+    let result = client.next_event();
+    match result {
+        Err(TracerError::OversizedFrame { size: s }) if s == u32::MAX => {}
+        other => panic!("expected OversizedFrame, got {other:?}"),
+    }
+}
+
+#[test]
+fn clean_eof_at_frame_boundary() {
+    // A valid Op==1 drop frame followed by nothing -- clean EOF.
+    let mut data = vec![0u8; 5];
+    data[0] = 1; // Op==1
+    data[1..5].copy_from_slice(&7u32.to_be_bytes()); // drop count = 7
+
+    let client = TracerClient::new(Cursor::new(data));
+    let events: Vec<_> = client.collect();
+    assert_eq!(events.len(), 1);
+    match &events[0] {
+        Ok(TraceEvent::Drop(7)) => {}
+        other => panic!("expected Drop(7), got {other:?}"),
+    }
+}
+
+#[test]
+fn iterator_stops_after_error() {
+    // Frame 1: valid Op==1 drop frame.
+    // Frame 2: Op==42 (unknown).
+    // Frame 3: another valid drop frame (should never be reached).
+    let mut data = Vec::new();
+    // Frame 1: Op==1, drop=1
+    data.push(1);
+    data.extend_from_slice(&1u32.to_be_bytes());
+    // Frame 2: Op==42, size==0
+    data.push(42);
+    data.extend_from_slice(&0u32.to_be_bytes());
+    // Frame 3: Op==1, drop=2 (should not be yielded)
+    data.push(1);
+    data.extend_from_slice(&2u32.to_be_bytes());
+
+    let mut client = TracerClient::new(Cursor::new(data));
+
+    // First event: Drop(1).
+    match client.next() {
+        Some(Ok(TraceEvent::Drop(1))) => {}
+        other => panic!("expected first event Drop(1), got {other:?}"),
+    }
+
+    // Second event: error.
+    match client.next() {
+        Some(Err(TracerError::UnknownFrameOp { op: 42 })) => {}
+        other => panic!("expected UnknownFrameOp, got {other:?}"),
+    }
+
+    // Third call: None (finished flag set).
+    assert!(client.next().is_none(), "iterator should stop after error");
+}

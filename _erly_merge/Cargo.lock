@@ -1518,6 +1518,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "rizer-tracer-client"
+version = "0.0.0"
+dependencies = [
+ "rizer-etf",
+ "rizer-trace-events",
+ "thiserror",
+]
+
+[[package]]
 name = "rizer-ttb"
 version = "0.0.0"
 dependencies = [

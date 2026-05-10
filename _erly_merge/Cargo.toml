@@ -33,6 +33,7 @@ members = [
     "crates/rizer-project",
     "crates/rizer-source",
     "crates/rizer-trace-events",
+    "crates/rizer-tracer-client",
     "crates/rizer-diagnostics",
     "crates/rizer-project-probe",
     "crates/rizer-callgraph",

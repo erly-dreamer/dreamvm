@@ -683,16 +683,24 @@ Reference: `lib/observer/src/ttb.erl`.
 **Consumer profile:** trace analysis tools, post-mortem
 inspectors, profiling tooling built on `ttb:tracer/2`.
 
-### `rizer-tracer-client`
+### `rizer-tracer-client` (v0.1 ready)
 
-Live streaming trace consumer. Connects to the IP port exposed
-by `dbg:trace_client(ip, Port, Handler)`, reads the same Op/Size
-binary framing as rizer-trace-events, and yields the same typed
-`TraceEvent` stream. Different source (TCP socket vs file),
-identical output. Uses rizer-erldist-blocking for the transport.
+Live streaming trace consumer. Reads the IP port exposed by
+`dbg:trace_port(ip, Port)` on a remote BEAM node, frames the
+streaming `dbg` Op/Size binary format, and yields the same
+typed `TraceEvent` stream as `rizer-trace-events` does for
+captured files. Generic over any `Read` source so tests use
+in-memory cursors and consumers can wrap `BufReader`/`TcpStream`
+or alternative transports. The transport is plain
+`gen_tcp:connect` (verified against
+`~/github/erlang/otp/lib/runtime_tools/src/dbg.erl:2592`) -- no
+distribution handshake, no cookie auth, so the dep chain is
+just rizer-trace-events without rizer-erldist-blocking. See
+`docs/crates/rizer-tracer-client.md`.
 
 **Depends on:** `rizer-trace-events` (shared event types and
-frame parsing), `rizer-erldist-blocking` (transport).
+parser), `rizer-etf` (mid-level body decode -- see scope doc
+notes on the design choice).
 
 **Consumer profile:** live monitoring tools, CI test-failure
 trace inspectors, interactive post-mortem tools.
@@ -963,7 +971,7 @@ crates. See that section for scope and consumer profiles.
 | `rizer-mnesia`                 | 3    | 9     | v0.1 ready  |
 | `rizer-ttb`                    | 4    | 9     | v0.1 ready  |
 | `rizer-fprof`                  | 3    | 9     | v0.1 ready  |
-| `rizer-tracer-client`          | 6    | 9     | anticipated |
+| `rizer-tracer-client`          | 4    | 9     | v0.1 ready  |
 | `rizer-eprof`                  | 3    | 9     | anticipated |
 | `rizer-cprof`                  | 3    | 9     | anticipated |
 | `rizer-project-probe`          | 4    | 9     | v0.1 ready  |
