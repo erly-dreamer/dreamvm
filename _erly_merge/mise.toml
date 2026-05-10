@@ -24,3 +24,9 @@ elixir = "1.19.4-otp-28"
 # Gleam release. Bumped deliberately when a fixture or analysis
 # question needs a newer compiler.
 gleam = "1.15.0"
+
+# Rust-side task runner. `just gate` (fast pre-commit) and
+# `just preflight` (full local CI sweep) are the canonical
+# entry points; see `justfile` and the
+# `feedback_workspace_gates_per_commit` memory rule.
+just = "1.51.0"

@@ -346,13 +346,27 @@ expensive mistakes.
 
 ## Build and test
 
+The justfile recipes are the canonical entry points:
+
 ```bash
-cargo build --workspace
-cargo test --workspace
-cargo clippy --workspace --all-targets -- -D warnings
+just gate        # fmt-check + check-layers (~3s) -- run before every commit
+just preflight   # full local CI sweep -- run before push or when in doubt
+```
+
+`just preflight` delegates to `cargo xtask preflight`, which runs
+the five workspace gates in order:
+
+```bash
 cargo fmt --check --all
+cargo build --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
 cargo xtask check-layers
 ```
+
+`just` is pinned via `mise.toml`. Without `just`, the equivalents
+are `cargo fmt --check --all && cargo xtask check-layers` (gate)
+and `cargo xtask preflight` (preflight).
 
 The BEAM-side toolchain (Erlang, Elixir, Gleam) is pinned in
 `mise.toml` so differential tests, fixture regeneration, and
