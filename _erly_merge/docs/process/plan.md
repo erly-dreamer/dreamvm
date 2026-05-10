@@ -23,175 +23,91 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Cluster consolidation -- delegate cluster::{process,system,app}
-to the live-wrapper crates.** All three pairs are shipped and
-the trigger fired. Verification against OTP source + cross-read
-of the live-wrapper shapes refined the design call below;
-substantial but bounded.
+**ADR 0017 (phase-9.5 sans-io / -live split) and the three
+retroactive splits, then resume cluster consolidation chunks 2
+and 3 against the new shape.**
 
-### Canonical-shape decision (verified against OTP source)
+Chunk 1 of cluster consolidation landed (commit `9f3031d`)
+under the old conflated shape: cluster::app now delegates to
+`rizer-app-runtime::_internals` for the application-BIF
+codec. During the chunk-1 review, the dep-graph footprint of
+that approach surfaced as M1 (cluster transitively pulls
+`rizer-erldist-blocking` even for sans-io consumers). Stepping
+back: the right fix is the architectural split, not a feature
+flag. ADR 0017 captures the decision.
 
-The premise "types are canonical at the live-wrapper, cluster
-re-exports them all" holds only for the types that are exact
-shape matches. Cross-reading the live-wrappers showed three
-distinct categories:
+### Sequencing
 
-**Category A -- exact duplicates, `pub use` re-export:**
-- `ApplicationEntry` (cluster::app vs rizer-app-runtime).
+1. **ADR 0017 + roadmap + AGENTS.md / CLAUDE.md updates.**
+   The durable record describing the sans-io / -live pair
+   pattern. Run a fresh-eyes review on the ADR before any
+   code moves.
+2. **Split `rizer-app-runtime`.** Codec content stays in
+   `rizer-app-runtime` (moves to layer 4, drops the
+   `rizer-erldist-blocking` dep, encoders + decoders become
+   ordinary public API, retire the `_internals` module). New
+   `rizer-app-runtime-live` at layer 5 carries the
+   `AppRuntimeLive` client and the `rizer-erldist-blocking`
+   dep. `rizer-cluster::app` delegates to the public sans-io
+   API directly (no `_internals`). Smallest of the three; the
+   proving ground.
+3. **Split `rizer-process-info`.** Same shape.
+4. **Split `rizer-system-info`.** Same shape.
+5. **Resume cluster consolidation chunks 2 and 3** -- delegate
+   `cluster::process::info` and `cluster::system`'s verbs to
+   the new sans-io codecs. Re-export the codecs' typed
+   shapes per the chunk-1 design call (Category A/B/C below).
+   No feature flag needed; sans-io property preserved by
+   construction.
+6. **rizer-explorer migration** -- verify still compiles
+   against the re-exported types from the sans-io crates.
+
+### Canonical-shape decision (verified against OTP source, chunks 2-3)
+
+Type-shape categories carry over to the post-split crates --
+the codec content does not change, only the home crate.
+
+**Category A -- exact duplicates, `pub use` re-export from
+cluster:**
+- `ApplicationEntry` (already shipped in chunk 1).
 - `ProcessStatus`, `ProcessPriority` (cluster::process vs
-  rizer-process-info, same 6 / 4 variants per OTP `erlang.erl`
-  status / priority specs).
+  rizer-process-info, same 6 / 4 variants per OTP
+  `erlang.erl` status / priority specs).
 
 **Category B -- live-wrapper shape is wider AND more correct,
 cluster's narrower shape gets deleted in favor of re-export:**
 - `ProcessInfo` (cluster 24 fields with `links: Vec<Pid>`;
   rizer-process-info 41 fields with `links: Vec<LinkTarget>`
-  -- correct for linked ports per OTP `process_info/2` spec
-  for `links` returning `[Pid | Port]`).
-- `ProcessInfoKey` (cluster's flat 23 variants) → `Item`
+  -- correct for linked ports per OTP `process_info/2` spec).
+- `ProcessInfoKey` (cluster flat 23 variants) → `Item`
   (rizer-process-info's 41 variants, one parameterized for
   `{dictionary, Key}` per-key queries).
 - `Mfa`, `MfaLocation`, `StackFrame` (rizer-process-info's
-  shape is more accurate -- e.g. distinguishes integer arity
-  from captured args in stacktrace frames per
-  `erts/preloaded/src/erlang.erl::stack_item/0`).
-- `MonitorInfo` → `MonitorTarget` (rizer-process-info handles
-  pid + port + name-on-node forms).
+  shape is more accurate -- distinguishes integer arity from
+  captured args per `erts/preloaded/src/erlang.erl::stack_item/0`).
+- `MonitorInfo` → `MonitorTarget` (handles pid + port +
+  name-on-node forms).
 - `SystemInfoKey`, `SystemInfoValue`, `MemorySnapshot`,
-  `StatisticsKey`, `StatisticsValue` (cluster has narrow
-  subsets; rizer-system-info covers OTP 28+ fully).
+  `StatisticsKey`, `StatisticsValue` (cluster's subsets
+  replaced by rizer-system-info's OTP 28+ coverage).
 
 **Category C -- not consolidated:**
 - `TermDescription`: cluster's 14-variant flavor is tied to
   `ReplyParseError`'s display contract; live-wrappers'
-  9-variant flavors are tied to their typed errors. Different
-  error contexts; consolidation would force a lossy mapping
-  in one direction or the other. Each crate keeps its own.
+  9-variant flavors are tied to their typed errors. Each
+  crate keeps its own.
 
-2. **Verbs delegate where the live-wrapper covers them.** For
-   `which_applications` / `loaded_applications` (cluster::app),
-   `info` (cluster::process), and `system_info` / `memory` /
-   `statistics` / `schedulers_online` (cluster::system),
-   cluster's verb becomes a shim that calls the live-wrapper's
-   encoder, builds the triple via `Rpc::call`, and wraps the
-   live-wrapper's decoder in a `ReplyParser`. Sketch:
+### Non-overlapping verbs stay in cluster
 
-   ```text
-   pub fn which_applications(rpc: &mut Rpc)
-       -> Result<(PendingId, DistMessage, ReplyParser<Vec<ApplicationEntry>>), ClusterError>
-   {
-       let env = rizer_app_runtime::_internals::encode_which_applications_call();
-       let label = env.label;
-       let (id, msg) = rpc.call(env.module, env.function, env.args);
-       let parser = ReplyParser::new(move |t| {
-           rizer_app_runtime::_internals::parse_which_applications_reply(t, label)
-               .map_err(reply_parse_error_from_app_runtime)
-       });
-       Ok((id, msg, parser))
-   }
-   ```
-
-2. **Verbs delegate.** cluster's sans-io verb becomes a thin
-   shim that calls the live-wrapper's encoder, builds the
-   triple via `Rpc::call`, and wraps the live-wrapper's
-   decoder in a `ReplyParser`. Sketch:
-
-   ```text
-   pub fn which_applications(rpc: &mut Rpc)
-       -> Result<(PendingId, DistMessage, ReplyParser<Vec<ApplicationEntry>>), ClusterError>
-   {
-       let env = rizer_app_runtime::_internals::encode_which_applications_call();
-       let (id, msg) = rpc.call(env.module, env.function, env.args);
-       let parser = ReplyParser::new(move |t| {
-           rizer_app_runtime::_internals::parse_which_applications_reply(t, env.label)
-               .map_err(reply_parse_error_from_app_runtime)
-       });
-       Ok((id, msg, parser))
-   }
-   ```
-
-3. **Decoder exposure.** Each live-wrapper currently exposes
-   only encoders via its `_internals` module. The decoders
-   (e.g. `parse_which_applications_reply`) need to be added
-   to `_internals` (or a sibling public-but-internal module)
-   so cluster can call them.
-
-4. **Error mapping.** Each live-wrapper's typed error (e.g.
-   `AppRuntimeLiveError`) maps to cluster's
-   `ReplyParseError`. One `fn` per pair on the cluster side
-   (don't add `From` impls on the live-wrapper -- that
-   couples upward).
-
-5. **Non-overlapping verbs stay in cluster:**
-   - `cluster::app`: `supervision_tree`,
-     `application_master` (not in rizer-app-runtime).
-     `loaded_applications` IS in rizer-app-runtime scope, so
-     delegates alongside `which_applications`.
-   - `cluster::process`: `list` (`erlang:processes/0`),
-     `registered`, `whereis`, `is_alive` (rizer-process-info
-     only wraps `process_info`).
-   - `cluster::system`: `nodes` (partial overlap; the
-     `nodes_with_info` superset is in system-info but
-     cluster's narrower `nodes()` shape is fine to keep
-     locally).
-   - `cluster::ets`: untouched.
-
-6. **`Session` ergonomics layer:** keeps its current shape;
-   its delegation methods (`process_info`, `which_applications`,
-   etc.) call through unchanged.
-
-### Scope
-
-- cluster's three modules: ~1560 LOC total → drops the duplicate
-  type definitions and inline decoders; gains thin shims and
-  error-mapping fns. Net deletion expected.
-- Each live-wrapper: expose decoders publicly (via `_internals`
-  is acceptable; that module is "internal to rizer workspace,
-  shape may change" -- which is what we want for cross-crate
-  use without committing to API stability).
-- rizer-explorer: ~850 LOC across 5 files. Imports of
-  `rizer_cluster::ApplicationEntry` etc. keep working via
-  cluster's re-exports; no functional change required.
-  Verify gates green.
-- Cluster scope doc + the three live-wrapper scope docs:
-  update the cross-references and the "prior art" notes that
-  currently say "cluster's module stays as-is for now --
-  consolidation tracked as Open question 1." Those OQs close.
-
-### What's load-bearing about this design
-
-The live-wrapper crates own the canonical wire/decoder shape
-(they have the broadest BIF coverage and the typed error
-surfaces). Cluster owns the sans-io triple shape (its
-distinguishing API for tool builders that want to multiplex
-RPC with trace events). Delegation cleans up the type
-duplication without flipping the layering. The `Adapter`
-trait hoist already shipped this session covers the
-mock-layer story so cluster's tests can use the harness's
-`MockAdapter` too once it's clear no cluster-specific
-adapter shape is wanted.
-
-### Open questions for the implementing session
-
-- Should cluster's `Session` methods that delegate now also
-  expose a fast path that hands a `DistConnection` directly
-  to the live-wrapper's `Live` type? Probably not (different
-  ownership model: `Session<'a, A>` borrows the adapter;
-  `<Wrapper>Live<A>` owns it). But worth flagging.
-- The `_internals` module is currently `#[doc(hidden)]`. Is
-  that still appropriate when cluster consumes it? Probably
-  rename to `pub mod wire` or similar without the hidden
-  marker, since it's now load-bearing for a workspace
-  consumer.
-
-Once the cluster work lands, **rizer-pg v0.1** is next:
-typed live wrapper over the `pg` process-groups
-introspection surface (`pg:which_groups/0,1`,
-`pg:get_members/1,2`, `pg:get_local_members/1,2`,
-`pg:which_local_groups/0,1`). Composes rizer-rpc +
-rizer-erldist-blocking; consumes
-`rizer_otp_harness::mock::MockAdapter` from day one. Scope
-sketch lives in the per-crate doc when it gets written.
+- `cluster::app`: `supervision_tree`, `application_master`
+  (not in rizer-app-runtime's scope; already left local in
+  chunk 1).
+- `cluster::process`: `list` (`erlang:processes/0`),
+  `registered`, `whereis`, `is_alive` (rizer-process-info
+  only wraps `process_info`).
+- `cluster::system`: `nodes` (cluster's narrower shape
+  preserved).
+- `cluster::ets`: untouched.
 
 Recently shipped:
 
@@ -213,26 +129,21 @@ Recently shipped:
   ReplyAdapter); when a third consumer needs a failing
   adapter, add `MockAdapter::failing()` to the harness.
 
+- **Cluster consolidation chunk 1: cluster::app delegates to
+  rizer-app-runtime.** ApplicationEntry becomes a `pub use`
+  re-export; `which_applications` / `loaded_applications` are
+  thin shims around the wrapper's `_internals` encoder +
+  decoder. Surfaced M1 (sans-io cluster consumers
+  transitively pull `rizer-erldist-blocking`); the right fix
+  is ADR 0017 (split phase-9.5 wrappers into sans-io + -live
+  pairs), not a feature flag. Chunk 1 stays standing; chunks
+  2-3 land against the post-split shape.
+
 - **Adapter trait hoist to `rizer-erldist-blocking`.** The
   blocking control-plane `Adapter` trait was redefined byte-
   for-byte in six phase-9.5 crates. Moved to
-  `rizer-erldist-blocking` next to `DistConnection` (the
-  canonical production impl); each consumer's `lib.rs` now
-  re-exports `pub use rizer_erldist_blocking::Adapter;`.
-  Public API unchanged from each consumer's perspective.
-
-- **rizer-app-runtime** (Layer 5 typed wrapper over the OTP
-  `application` runtime-only-query surface:
-  `which_applications/0`, `get_all_env/1`, `get_all_key/1`,
-  `get_application/1`, `get_key/2`; third runtime-only-query
-  phase-9.5 crate). 113 unit/integration tests; closed
-  `ApplicationKey` enum (13 variants), typed
-  `ApplicationKeyValue` union, `AppKeys` struct with typed
-  fields plus `other: Vec<(Atom, Term)>` for vendor keys.
-  Chunk-boundary review caught one BLOCKER (`maxP`/`maxT`
-  wire atoms are camelCase per
-  `application_controller.erl:387-390`, not `max_p`/`max_t`)
-  plus one MAJOR + several MINORs.
+  `rizer-erldist-blocking`; consumers `pub use` it. Public
+  API unchanged.
 
 Older entries pruned. Detail in scope docs and `git log`.
 

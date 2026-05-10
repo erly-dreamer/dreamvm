@@ -70,6 +70,15 @@ one that links the old.
   own wire format or behavioural divergence from upstream.
   Promotes a pattern that lived in scope-doc precedent and a
   roadmap note into the durable record.
+- [0017](0017-phase-9.5-sans-io-live-split.md) -- Phase-9.5
+  BIF-query wrappers ship as a sans-io codec crate plus a
+  `-live` sibling that adds the I/O drive loop. Preserves the
+  sans-io property of consumers (e.g. `rizer-cluster`) by
+  construction at the dep-graph level rather than by feature
+  flag. Mirrors the `rizer-erldist` / `rizer-erldist-blocking`
+  split. In scope: BIF-query wrappers whose codec serves a
+  sans-io consumer; out of scope: lifecycle-oriented `-live`
+  crates (`rizer-trace-live`, `rizer-msacc-live`, etc.).
 
 ## Format
 

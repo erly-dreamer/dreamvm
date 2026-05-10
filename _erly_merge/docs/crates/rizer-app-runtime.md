@@ -1,9 +1,13 @@
 # rizer-app-runtime
 
-Status: ready
+Status: ready (pre-ADR-0017 shape; sans-io / -live split anticipated)
 Release: v0.1
-Layer: 5 (depends on `rizer-symbols`, `rizer-etf`, `rizer-rpc`,
-`rizer-erldist`, `rizer-erldist-blocking`)
+Layer: 5 (current shape, depends on `rizer-symbols`, `rizer-etf`,
+`rizer-rpc`, `rizer-erldist`, `rizer-erldist-blocking`).
+Post-ADR-0017 split: sans-io codec stays at this crate name and
+moves to layer 4 (drops `rizer-erldist-blocking`); a new
+`rizer-app-runtime-live` sibling at layer 5 carries the
+`AppRuntimeLive` client.
 Peer-OTP: 26.0+ (per `docs/stewardship/peer-otp-range.md` default;
 `optional_applications` is OTP-26+ but absence on older peers
 surfaces as a missing key, not an error)

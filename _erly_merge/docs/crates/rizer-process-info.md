@@ -1,9 +1,13 @@
 # rizer-process-info
 
-Status: ready
+Status: ready (pre-ADR-0017 shape; sans-io / -live split anticipated)
 Release: v0.1
-Layer: 5 (depends on `rizer-symbols`, `rizer-etf`, `rizer-rpc`,
-`rizer-erldist`, `rizer-erldist-blocking`)
+Layer: 5 (current shape, depends on `rizer-symbols`, `rizer-etf`,
+`rizer-rpc`, `rizer-erldist`, `rizer-erldist-blocking`).
+Post-ADR-0017 split: sans-io codec stays at this crate name and
+moves to layer 4 (drops `rizer-erldist-blocking`); a new
+`rizer-process-info-live` sibling at layer 5 carries the
+`ProcessInfoLive` client.
 Peer-OTP: 26.0+ (per `docs/stewardship/peer-otp-range.md`
 default; items `parent` (OTP 25+), `async_dist` (OTP 25.3+),
 `label` (OTP 27.2+), and `priority_messages` (OTP 28+) raise

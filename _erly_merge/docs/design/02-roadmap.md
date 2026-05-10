@@ -1067,19 +1067,31 @@ shipping focused primitives with clear shape and purpose.
 
 ### Runtime-only queries (no static counterpart)
 
-- **`rizer-process-info`** -- typed wrapper over `process_info/2`
-  with batched and streaming variants ("info on every process
-  matching X").
-- **`rizer-system-info`** -- typed wrapper over
-  `erlang:system_info/1` and `system_flag/2`.
-- **`rizer-pg`** -- process-groups query.
-- **`rizer-global`** -- global name registration table.
-- **`rizer-net-kernel`** -- distribution kernel state.
-- **`rizer-supervisor`** -- supervisor tree walk
-  (`supervisor:which_children/1` recursive).
-- **`rizer-app-runtime`** -- `application:which_applications/0`,
-  env, ancestry.
-- **`rizer-persistent-term`** -- read-only persistent_term query.
+Per ADR 0017, each BIF-query wrapper in this group ships as a
+**sans-io codec crate + `-live` sibling**. The sans-io crate owns
+the wire encoders/decoders, typed reply shapes, and typed error
+enum; the `-live` crate owns the connection-driving client. This
+pattern preserves the sans-io property of consumers like
+`rizer-cluster` by construction at the dep-graph level.
+
+- **`rizer-process-info`** + **`rizer-process-info-live`** --
+  typed codec / live wrapper over `process_info/2` with batched
+  and streaming variants ("info on every process matching X").
+- **`rizer-system-info`** + **`rizer-system-info-live`** --
+  typed codec / live wrapper over `erlang:system_info/1` and
+  `system_flag/2`.
+- **`rizer-app-runtime`** + **`rizer-app-runtime-live`** --
+  `application:which_applications/0`, env, ancestry.
+- **`rizer-pg`** + **`rizer-pg-live`** -- process-groups query.
+- **`rizer-global`** + **`rizer-global-live`** -- global name
+  registration table.
+- **`rizer-net-kernel`** + **`rizer-net-kernel-live`** --
+  distribution kernel state.
+- **`rizer-supervisor`** + **`rizer-supervisor-live`** --
+  supervisor tree walk (`supervisor:which_children/1`
+  recursive).
+- **`rizer-persistent-term`** + **`rizer-persistent-term-live`**
+  -- read-only persistent_term query.
 
 ### Live crash-capture
 
@@ -1240,14 +1252,14 @@ crates. See that section for scope and consumer profiles.
 | `rizer-instrument-live`        | 5    | 9.5   | v0.1 ready  |
 | `rizer-trace-live`             | 5    | 9.5   | v0.1 ready  |
 | `rizer-anchor`                 | 5    | 9.5   | candidate   |
-| `rizer-process-info`           | 5    | 9.5   | v0.1 ready  |
-| `rizer-system-info`            | 5    | 9.5   | v0.1 ready  |
-| `rizer-pg`                     | 5    | 9.5   | candidate   |
-| `rizer-global`                 | 5    | 9.5   | candidate   |
-| `rizer-net-kernel`             | 5    | 9.5   | candidate   |
-| `rizer-supervisor`             | 5    | 9.5   | candidate   |
-| `rizer-app-runtime`            | 5    | 9.5   | v0.1 ready  |
-| `rizer-persistent-term`        | 5    | 9.5   | candidate   |
+| `rizer-process-info` + `-live` | 4+5  | 9.5   | ready-pre-split (v0.1, ADR 0017) |
+| `rizer-system-info` + `-live`  | 4+5  | 9.5   | ready-pre-split (v0.1, ADR 0017) |
+| `rizer-app-runtime` + `-live`  | 4+5  | 9.5   | ready-pre-split (v0.1, ADR 0017) |
+| `rizer-pg` + `-live`           | 4+5  | 9.5   | candidate (ADR 0017 pair)        |
+| `rizer-global` + `-live`       | 4+5  | 9.5   | candidate (ADR 0017 pair)        |
+| `rizer-net-kernel` + `-live`   | 4+5  | 9.5   | candidate (ADR 0017 pair)        |
+| `rizer-supervisor` + `-live`   | 4+5  | 9.5   | candidate (ADR 0017 pair)        |
+| `rizer-persistent-term` + `-live` | 4+5 | 9.5  | candidate (ADR 0017 pair)        |
 | `rizer-diagnostics`            | 2    | 10    | v0.1 ready  |
 | `rizer-callgraph`              | 5    | 10    | v0.1 ready  |
 | `rizer-xref`                   | 5    | 10    | v0.1 ready  |
@@ -1267,15 +1279,27 @@ known, sequencing in mind; will land when its turn comes.
 under the toolbox philosophy, deps shipped or near-shipped,
 but no specific commitment to sequencing yet. Candidates can
 move to anticipated when a sequencing decision is made, and
-to ready when the work lands. `declined` -- a previously
-listed candidate where stewardship review concluded the
-shape is wrong (typically because the work belongs in an
-adjacent crate, or because the gap that motivated the
-candidate is illusory). Declined entries stay in the
-at-a-glance table for the audit trail; the section body
-describes the reasoning. The four values are meant to make
-it visible what is on the table without forcing premature
+to ready when the work lands. `ready-pre-split` -- a crate
+that shipped per ADR 0005 but stands in front of a structural
+split (e.g. ADR 0017's sans-io / -live split for phase-9.5
+BIF wrappers). The current shape is correct and released;
+the split is anticipated as a structural refactor without
+behavioural change. Flips back to `ready` post-split.
+`declined` -- a previously listed candidate where stewardship
+review concluded the shape is wrong (typically because the
+work belongs in an adjacent crate, or because the gap that
+motivated the candidate is illusory). Declined entries stay
+in the at-a-glance table for the audit trail; the section
+body describes the reasoning. The five values are meant to
+make it visible what is on the table without forcing premature
 sequencing.
+
+**Pair rows.** Some rows list two crate names separated by
+`+` (e.g. `rizer-app-runtime` + `-live`). These are ADR-0017
+sans-io / -live pairs: the bare-named crate is the sans-io
+codec, the `-live` sibling is the live client. The pair is
+the planning unit; tracking them as separate rows would
+double the table without adding signal.
 
 ## Open questions
 

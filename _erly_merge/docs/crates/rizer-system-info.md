@@ -1,9 +1,13 @@
 # rizer-system-info
 
-Status: ready
+Status: ready (pre-ADR-0017 shape; sans-io / -live split anticipated)
 Release: v0.1
-Layer: 5 (depends on `rizer-symbols`, `rizer-etf`, `rizer-rpc`,
-`rizer-erldist`, `rizer-erldist-blocking`)
+Layer: 5 (current shape, depends on `rizer-symbols`, `rizer-etf`,
+`rizer-rpc`, `rizer-erldist`, `rizer-erldist-blocking`).
+Post-ADR-0017 split: sans-io codec stays at this crate name and
+moves to layer 4 (drops `rizer-erldist-blocking`); a new
+`rizer-system-info-live` sibling at layer 5 carries the
+`SystemInfoLive` client.
 Peer-OTP: 26.0+ (per `docs/stewardship/peer-otp-range.md` default;
 `Item::EmbeddedThirdParty` (OTP 28+) and any newer keys raise
 `badarg` on older peers and surface as `UnexpectedReply`)

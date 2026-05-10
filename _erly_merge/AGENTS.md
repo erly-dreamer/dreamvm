@@ -223,6 +223,11 @@ docs and bumped deliberately with regenerated fixtures. See
 - "Drop the `rizer-` prefix" -> decline. ADR 0006.
 - "Skip the differential oracle, property tests cover it"
   -> decline for format / protocol crates. ADR 0008.
+- "Add the live `XLive::connect` client to a sans-io BIF
+  codec crate" -> decline; the codec and the live client live
+  in separate crates per ADR 0017. (Applies to phase-9.5
+  BIF-query wrapper pairs; lifecycle-oriented `-live` crates
+  like `rizer-trace-live` stay single-crate.)
 - "This out-of-scope item is just because no rizer crate
   consumes it" -> wrong reason; run the tool-builder test.
 - "Add a new crate without a named external consumer"
@@ -262,7 +267,7 @@ For deeper orientation (when designing or evaluating proposals):
    self-evident.
 5. `docs/by-design.md` for specific callouts.
 6. `docs/decisions/README.md` -> ADR index, then any ADRs
-   touching the area you are working on. ADRs 0001-0016 are the
+   touching the area you are working on. ADRs 0001-0017 are the
    current set; 0008 is the differential-testing / oracle
    discipline; 0009 amends ADR 0001's sibling clause to allow
    same-layer DAGs; 0010 amends ADR 0008 with the view-crate
@@ -274,7 +279,8 @@ For deeper orientation (when designing or evaluating proposals):
    feature pattern with `try_from`-validating deserialize for
    identity types; 0015 ratifies deferred-with-trigger
    benchmarks at v0.1; 0016 amends ADR 0008 with the adapter-
-   crate oracle carve-out.
+   crate oracle carve-out; 0017 mandates the phase-9.5 BIF-
+   wrapper sans-io / -live split.
 7. `docs/design/00-overview.md` -> ecosystem vision, planned
    tiers.
 8. `docs/design/01-architecture.md` -> crate map and dataflow.
@@ -308,6 +314,18 @@ expensive mistakes.
   `DistConnection` impl. New phase-9.5 wrappers should
   `pub use rizer_erldist_blocking::Adapter;` rather than
   redefining the same shape locally.
+- **Putting a live-client surface into a sans-io BIF-codec
+  crate.** Phase-9.5 BIF-query wrappers ship as a pair per
+  ADR 0017: `rizer-<family>` (sans-io codec + types) and
+  `rizer-<family>-live` (live client). The sans-io sibling has
+  no `rizer-erldist-blocking` dep; that lives in `-live`. Adding
+  `XLive::connect` (or the blocking dep that comes with it) to
+  the sans-io crate collapses the two surfaces that the split
+  is designed to keep separate. The phase-9.5 crates whose
+  value-add is *lifecycle* (`rizer-trace-live`,
+  `rizer-msacc-live`, etc.) are out of ADR 0017's scope and stay
+  single-crate -- the rule is "split when the seam is load-
+  bearing," not "split everything."
 - **Duplicating the `RecordingAdapter` test-mock pattern.** The
   shared mock lives at `rizer_otp_harness::mock::MockAdapter`
   behind `features = ["mock"]`. New phase-9.5 wrappers depend
