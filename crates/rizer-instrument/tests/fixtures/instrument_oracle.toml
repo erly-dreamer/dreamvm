@@ -10,13 +10,19 @@
 #
 # Schema:
 #   kind = "instrument_allocations":
-#     fixture, histogram_start, histogram_width, origin_count,
-#     unscanned_size, block_types (lex-sorted distinct atoms).
+#     fixture, histogram_start, histogram_width,
+#     origin_count_min (lower bound; absolute drifts with NIF lazy-load),
+#     unscanned_seen (boolean -- absolute byte value drifts),
+#     block_types (lex-sorted distinct atoms across all origins).
 #   kind = "instrument_carriers":
-#     fixture, histogram_start, histogram_width, carrier_count,
-#     allocator_types (lex-sorted), block_types (lex-sorted).
-#   Counter / size VALUES are not compared (run-to-run drift); the
-#   oracle compares structural shape only.
+#     fixture, histogram_start, histogram_width,
+#     carrier_count_min (lower bound; absolute drifts with allocator state),
+#     allocator_types (lex-sorted),
+#     block_types (lex-sorted; per OTP convention these come from the
+#                  alloc_num_atoms table so they overlap with allocator_types).
+#   The probe also asserts every histogram tuple in a fixture has the same
+#   width; mismatches raise rather than silently sample one slot.
+#   Counter / size VALUES are not compared.
 
 [[entry]]
 kind = "instrument_allocations"
