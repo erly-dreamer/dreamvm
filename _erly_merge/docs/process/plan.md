@@ -114,13 +114,16 @@ rizer-elixir-ast, rizer-project-lock.
 - Static format coverage: rizer-beam-disasm (BEAM Code chunk
   -- the largest single gap, multi-week chunk). rizer-cover,
   rizer-msacc, and rizer-instrument shipped at v0.1.
-- Phase 9.5 live family: redbug-style live tracing
-  (rizer-trace-live), live profiler triggers
-  (rizer-{c,e,f}prof-live, rizer-msacc-live,
-  rizer-instrument-live), runtime-only queries
-  (rizer-process-info, rizer-system-info, rizer-pg,
-  rizer-global, rizer-net-kernel, rizer-supervisor,
-  rizer-app-runtime, rizer-persistent-term),
+- Phase 9.5 live family: now unblocked -- every static-side
+  parser the live family pairs with has shipped (msacc,
+  instrument, fprof, eprof, cprof, trace-events) and so have
+  rizer-rpc + rizer-erldist-blocking. Natural first crate is
+  rizer-trace-live (redbug-style tracing -- highest tool-builder
+  demand). After that: rizer-{c,e,f}prof-live, rizer-msacc-live,
+  rizer-instrument-live (each a thin trigger-and-collect over
+  the static parser), runtime-only queries (rizer-process-info,
+  rizer-system-info, rizer-pg, rizer-global, rizer-net-kernel,
+  rizer-supervisor, rizer-app-runtime, rizer-persistent-term),
   rizer-crashdump-trigger (live trigger + capture, pairs
   with the resolver).
 
