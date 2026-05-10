@@ -696,6 +696,16 @@ session, by design).
    future API: return `(TraceSummary, Result<(), _>)`, or split
    into `into_summary` + `cleanup`. Not earned at v0.1; revisit
    when a consumer needs the partial summary on the error path.
+7. **`DEFAULT_RPC_TIMEOUT` test seam.** The 5-second per-RPC
+   timeout is a private constant in `session.rs`. The
+   `dropping_after_stop_does_not_resend` mock-adapter test
+   takes 5 seconds because `stop()` drives the cleanup RPC to
+   completion against a mock that never replies. A
+   `pub(crate) fn with_rpc_timeout(_)` test seam (or making
+   the timeout part of `ConnectOptions`) would let unit tests
+   run faster without exposing config to production consumers.
+   Worth doing if the test-suite duration becomes painful or
+   if a deployment surfaces a need to tune the timeout.
 
 ## Notes on design choices
 
