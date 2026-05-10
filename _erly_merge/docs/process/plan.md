@@ -127,18 +127,17 @@ rizer-elixir-ast, rizer-project-lock.
   rizer-crashdump-trigger (live trigger + capture, pairs
   with the resolver).
 
-**Multi-OTP fixture infrastructure** (xtask + CI lane).
-Shared engineering blocker for several deferred entries:
-rizer-trace-events / rizer-beam-format / rizer-crashdump
-pre-OTP-26 fixtures, rizer-crashdump-diff cross-OTP-version
-diff. Solution shape: `cargo xtask gen-<crate>-fixtures
---otp <vsn>` driving `mise` toolchain switching, plus a
-multi-OTP CI lane that runs the fixture-regen probes
-against each pinned version. Single piece of infra unlocks
-multiple deferred entries simultaneously. Trigger: any one
-of the dependent deferred entries surfacing a real consumer
-need, or the maintainer deciding the cross-version coverage
-is overdue.
+**Multi-OTP fixture infrastructure** -- design and plumbing
+landed in `docs/stewardship/multi-otp-fixtures.md` plus the
+`oracle::shared::mise_exec` / `otp_release_for` xtask
+helpers. Per-crate rollouts (rizer-trace-events /
+rizer-beam-format / rizer-crashdump pre-OTP-26 fixtures,
+rizer-crashdump-diff cross-OTP-version diff) are opt-in via
+the documented `--otp <vsn>` pattern; each crate adopts the
+layout under its `tests/fixtures/multi-otp/otp-<major>/`
+subdirectory when the deferred entry's consumer surfaces.
+The CI lane earns its place when the second crate adopts
+multi-OTP fixtures (single-crate regen runs locally).
 
 **Serde adoption follow-ons** (per ADR 0014). The
 crashdump expansion landed `serde` features on

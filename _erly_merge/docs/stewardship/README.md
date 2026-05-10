@@ -52,6 +52,10 @@ below are the authority on each axis when an axis is in play.
 - `ecosystem-citizenship.md` -- filing OTP issues upstream,
   citing OTP source as authority, staying compatible with what
   tools expect, no silent OTP-version drift.
+- `multi-otp-fixtures.md` -- when a crate earns multi-OTP
+  fixture coverage, where the version-tagged fixtures live,
+  the `--otp <vsn>` xtask interface and `mise exec` plumbing,
+  the CI lane shape.
 - `triage.md` -- consolidated routing logic for evaluating
   proposed work. The underlying docs remain the authority on
   each axis.

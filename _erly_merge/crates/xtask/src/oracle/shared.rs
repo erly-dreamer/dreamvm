@@ -177,3 +177,43 @@ pub(super) fn otp_release() -> Result<String, String> {
     ]);
     Ok(run_command(&mut cmd, "erl")?.trim().to_string())
 }
+
+/// Build a `Command` that runs `program` (e.g. `escript`, `erl`) under
+/// the requested mise-managed Erlang version via `mise exec
+/// erlang@<vsn> -- <program>`.
+///
+/// Used by gen commands that opt into multi-OTP fixture support per
+/// `docs/stewardship/multi-otp-fixtures.md`. The returned `Command`
+/// is preconfigured with the right binary and a partial argv (the
+/// caller appends scenario / dest-dir / per-call args after).
+///
+/// `vsn` is a full mise version spec like `"28.3"` or `"27.2"`. The
+/// caller is responsible for ensuring the version is installed
+/// locally (`mise install` reads `mise.toml`).
+pub(super) fn mise_exec(vsn: &str, program: &str) -> Command {
+    let mut cmd = Command::new("mise");
+    cmd.arg("exec")
+        .arg(format!("erlang@{vsn}"))
+        .arg("--")
+        .arg(program);
+    cmd
+}
+
+/// Resolve the OTP major-release string for a mise version.
+///
+/// Runs `mise exec erlang@<vsn> -- erl -noshell -eval 'io:format("~s~n", [erlang:system_info(otp_release)]), init:stop().'`
+/// and returns the trimmed stdout. The major-release form (`"28"`,
+/// `"27"`) is what `otp-<major>/` fixture subdirectories use per
+/// the multi-otp-fixtures stewardship doc.
+#[allow(dead_code)] // used by future multi-OTP gen commands
+pub(super) fn otp_release_for(vsn: &str) -> Result<String, String> {
+    let mut cmd = mise_exec(vsn, "erl");
+    cmd.args([
+        "-noshell",
+        "-eval",
+        "io:format(\"~s~n\", [erlang:system_info(otp_release)]), init:stop().",
+    ]);
+    Ok(run_command(&mut cmd, &format!("erl@{vsn}"))?
+        .trim()
+        .to_string())
+}
