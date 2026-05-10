@@ -1246,7 +1246,7 @@ crates. See that section for scope and consumer profiles.
 | `rizer-global`                 | 5    | 9.5   | candidate   |
 | `rizer-net-kernel`             | 5    | 9.5   | candidate   |
 | `rizer-supervisor`             | 5    | 9.5   | candidate   |
-| `rizer-app-runtime`            | 5    | 9.5   | candidate   |
+| `rizer-app-runtime`            | 5    | 9.5   | v0.1 ready  |
 | `rizer-persistent-term`        | 5    | 9.5   | candidate   |
 | `rizer-diagnostics`            | 2    | 10    | v0.1 ready  |
 | `rizer-callgraph`              | 5    | 10    | v0.1 ready  |

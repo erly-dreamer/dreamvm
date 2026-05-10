@@ -132,7 +132,10 @@ fn app_runtime_live_against_real_otp() {
         .as_ref()
         .expect("kernel maxT should be present and typed");
     assert!(
-        matches!(max_t, IntegerOrInfinity::Infinity | IntegerOrInfinity::Integer(_)),
+        matches!(
+            max_t,
+            IntegerOrInfinity::Infinity | IntegerOrInfinity::Integer(_)
+        ),
         "kernel maxT should decode to IntegerOrInfinity, got {max_t:?}"
     );
     assert!(

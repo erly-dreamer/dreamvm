@@ -23,72 +23,63 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**rizer-app-runtime v0.1 (third phase-9.5 runtime-only-query
-crate).** Typed live wrapper over `application:which_applications/0`,
-`application:get_all_env/1`, `application:get_all_key/1`,
-`application:get_application/1`, and `application:get_key/2`.
+**rizer-pg v0.1 (fourth phase-9.5 runtime-only-query crate).**
+Typed live wrapper over the `pg` (process groups) introspection
+surface: `pg:which_groups/0,1`, `pg:get_members/1,2`,
+`pg:get_local_members/1,2`, `pg:which_local_groups/0,1`.
 Two consumer profiles pull hardest:
 
-- The cluster explorer wants a one-stop typed view of which
-  applications are running on a peer node and at what
-  versions, plus per-app environment so deploy diffs can
-  highlight config drift.
-- A pre-deploy probe that wants to confirm an application
-  named in a release is loaded on a target before triggering
-  HCR: `application:get_key(App, vsn)` on the live node
-  paired with the release's expected `vsn` from
-  `rizer-release`.
+- The cluster explorer wants a one-stop view of which process
+  groups exist on a node and who is in them, with per-scope
+  filtering.
+- A diagnostic that maps misbehaving traffic to its pg-group
+  members (e.g. for distributed broadcast / pub-sub bugs).
 
-Borrow the typed shape from `rizer-cluster::app` (existing
-prior art covers `which_applications`, `get_all_env`,
-`get_all_key`). Composes rizer-rpc plus rizer-erldist-blocking;
-follow the rizer-system-info / rizer-process-info template
-(Adapter trait, `connect` / `peer` / `close` lifecycle,
-closed key / value enums where applicable, per-error-variant
-unit tests, real-OTP integration test via `rizer-otp-harness`).
+Compose rizer-rpc plus rizer-erldist-blocking; follow the
+rizer-app-runtime / rizer-system-info / rizer-process-info
+template (Adapter trait, `connect` / `peer` / `close`
+lifecycle, closed key/value enums where applicable,
+per-error-variant unit tests, real-OTP integration test via
+`rizer-otp-harness`). pg's scope argument is the wrinkle: the
+default scope is the atom `pg`, but consumers may pass any
+atom -- a closed `Scope::{Default, Named(Atom)}` shape covers
+both ergonomically.
 
 Recently shipped:
 
-- rizer-system-info v0.1 (Layer 5 typed wrapper over
-  `erlang:system_info/1`, `erlang:system_flag/2`,
-  `erlang:statistics/1`, `erlang:memory/0,1`, and
-  `erlang:nodes/0,1,2`; second runtime-only-query phase-9.5
-  crate). Composes rizer-rpc + rizer-erldist-blocking.
-  `SystemInfoLive` connection type with `system_info` /
-  `system_info_many` / `statistics` / `memory` / `memory_one`
-  / `nodes` / `nodes_filtered` / `nodes_with_info` /
-  `system_flag` / `schedulers_online`. Closed key enums
-  (~38 SystemInfoKey variants, ~18 StatisticsKey, 9
-  MemoryType, 5 NodeFilter, 8 SystemFlag) per the
-  scope doc; `Custom(Atom)` escape hatch deferred. Typed
-  value enums (`SystemInfoValue`, `StatisticsValue`,
-  `SystemFlagPrevious`) and result structs (`SystemInfo`,
-  `MemorySnapshot`, `NodeInfo`, `SchedulerWallTime`).
-  Per-error-variant unit tests; mock-adapter lifecycle
-  test; 91 decoder tests; real-OTP integration test
+- rizer-app-runtime v0.1 (Layer 5 typed wrapper over the OTP
+  `application` runtime-only-query surface: `which_applications/0`,
+  `get_all_env/1`, `get_all_key/1`, `get_application/1`,
+  `get_key/2`; third runtime-only-query phase-9.5 crate).
+  `AppRuntimeLive` connection type with the five methods,
+  closed `ApplicationKey` enum (13 variants), typed
+  `ApplicationKeyValue` union, `AppKeys` struct with typed
+  fields plus `other: Vec<(Atom, Term)>` for vendor/long-tail
+  keys (`runtime_dependencies` lands here, since the
+  application_controller does not store it -- per
+  `application_controller.erl`). 113 unit/integration tests;
+  mock-adapter lifecycle test; real-OTP integration test
   exercises every public method against mise-pinned OTP 28.
-  Chunk-boundary review caught two BLOCKERs (nodes/2
-  InfoOpts encoded as proplist instead of map per spec
-  line 11630; connection_id BigInt arm missing for
-  values > i32::MAX since ERTS uses Uint32) and several
-  MAJORs/MINORs (missing nodes_with_info decoder tests,
-  realotp not exercising nodes_with_info, ErrorKey::Nodes
-  copy-paste in memory parser, duplicate decode-recovery
-  test). All fixed; flag `scheduler_wall_time` reply-shape
-  divergence (gen_server trap returns 2-tuple instead of
-  documented `boolean()`) recorded as Open question 3 with
-  realotp swapped to `BacktraceDepth` (a direct flag).
-  No separate oracle file per ADR 0016. Borrowed type
-  shapes from `rizer-cluster::system` (8 verbs prior art);
-  cluster's module stays as-is for now -- consolidation
-  tracked as Open question 1.
+  Chunk-boundary review caught one BLOCKER (`maxP`/`maxT`
+  encoded as `max_p`/`max_t` -- the OTP wire atoms are
+  camelCase per `application_controller.erl:387-390` and
+  `lib/kernel/doc/references/app.md:51-52`; consequence was
+  silent `Ok(None)` instead of typed value and `maxP`/`maxT`
+  leaking into `AppKeys::other`) and one MAJOR (`UnexpectedReply`
+  carrying only `t[0]` rather than the full reply for
+  `get_application`/`get_key` outer-shape errors). Several
+  MINOR test-coverage gaps closed (per-key malformed-input
+  tests for Id/MaxT/Registered/Included/Optional/Applications).
+  Realotp test added an explicit `maxT` typed-field probe to
+  prevent regression. No separate oracle file per ADR 0016.
+  Cluster consolidation deferred per the plan-wide open
+  question (now ready to land all three pairs at once).
 
-Older entries pruned (rizer-otp-harness, rizer-process-info,
-rizer-msacc-live, rizer-instrument-live, rizer-trace-live,
-rizer-app-resource Vsn widening, rizer-instrument /
-rizer-msacc / rizer-cover Layer 3 readers,
-rizer-crashdump-resolver / -diff Layer 4 view-crates,
-ADR 0013 MD5 retrofits). Detail in scope docs and `git log`.
+Older entries pruned (rizer-system-info, rizer-otp-harness,
+rizer-process-info, rizer-msacc-live, rizer-instrument-live,
+rizer-trace-live, rizer-app-resource Vsn widening, layer 3
+readers, layer 4 view-crates, ADR 0013 MD5 retrofits).
+Detail in scope docs and `git log`.
 
 ## Up next
 
@@ -100,8 +91,8 @@ Per-crate scope and consumer profiles live in
 Currently-active threads worth knowing about beyond the
 table:
 
-- **Phase 9.5 sequence.** `rizer-app-runtime` is *Now*; the
-  remaining runtime-only queries (rizer-pg, rizer-global,
+- **Phase 9.5 sequence.** `rizer-pg` is *Now*; the
+  remaining runtime-only queries (rizer-global,
   rizer-net-kernel, rizer-supervisor, rizer-persistent-term)
   follow. The `-{c,e,f}prof-live` trigger-and-collect crates
   and `rizer-crashdump-trigger` round out the phase.
@@ -152,33 +143,43 @@ runs.
   variant is per-function. Per-position exposure lands when
   `rizer-types` provides typed-lattice support. Details in
   `docs/crates/rizer-spec-diff.md` Deferred section.
-- **Mock-adapter boilerplate consolidation.** Five phase-9.5
-  crates (rizer-process-info, rizer-system-info, rizer-trace-live,
-  rizer-instrument-live, rizer-msacc-live) each duplicate a
-  `RecordingAdapter` / `extract_alias` / `build_live_with_replies`
-  helper across two-to-three test files (~270 lines per crate).
-  The shape is mechanical -- record sent envelopes, return canned
-  replies, drive the alias-reply tag from each `RegSend`. Earns
-  its place as a `MockAdapter` module on `rizer-otp-harness`
-  (gated behind a `mock` feature so production realotp tests
-  do not pull it). Trigger to act: a sixth phase-9.5 crate.
-- **Cluster consolidation after rizer-app-runtime.** Per
-  `rizer-process-info` and `rizer-system-info` Open Q1
-  (revised 2026-05-10): defer the cluster::process /
-  cluster::system delegation refactor until
-  `rizer-app-runtime` lands, then consolidate all three
-  pairs (cluster::{process, system, app} delegating to
-  the live-wrapper crates) in one focused refactor with a
-  single canonical-shape decision. `rizer-explorer` is on
-  the migration path. Layer rule already permits the moves
-  (cluster is layer 6).
-- **OTP-version assertions in realotp tests.** Both
-  rizer-process-info and rizer-system-info hardcode
-  `s.starts_with("28")` against `system_info(otp_release)`.
-  Will break on `mise.toml` toolchain bump. Not blocking; the
-  realotp suite is bumped intentionally with the toolchain
-  pin. Worth a shared `expected_otp_release()` helper in
-  rizer-otp-harness if a third copy lands.
+- **Mock-adapter boilerplate consolidation.** Six phase-9.5
+  crates (rizer-process-info, rizer-system-info,
+  rizer-app-runtime, rizer-trace-live, rizer-instrument-live,
+  rizer-msacc-live) each duplicate a `RecordingAdapter` /
+  `extract_alias` / `build_live_with_replies` helper across
+  two-to-three test files (~270 lines per crate). The trigger
+  to act (sixth phase-9.5 crate) has now fired. Lift to a
+  `MockAdapter` module on `rizer-otp-harness` (gated behind a
+  `mock` feature so production realotp tests do not pull it)
+  before `rizer-pg` lands, or accept it lands first and the
+  sweep covers seven crates.
+- **Cluster consolidation now ripe.** All three pairs are
+  shipped: cluster::process / -process-info,
+  cluster::system / -system-info, cluster::app /
+  -app-runtime. Trigger to act has fired. Land the
+  delegation refactor as one focused change with a single
+  canonical-shape decision. `rizer-explorer` is on the
+  migration path. Layer rule permits (cluster is layer 6,
+  the wrappers are layer 5). The remaining cluster::app
+  surface (`loaded_applications`, `supervision_tree`,
+  `application_master`) stays in cluster -- it is
+  supervision/master territory that does not move with the
+  application BIFs.
+- **OTP-version assertions in realotp tests.** Three phase-9.5
+  crates (rizer-process-info, rizer-system-info,
+  rizer-app-runtime) hardcode `s.starts_with("28")` against
+  `system_info(otp_release)` or equivalent. Third copy has
+  landed -- the shared `expected_otp_release()` helper in
+  rizer-otp-harness now earns its place (not blocking; bumped
+  intentionally with `mise.toml`).
+- **`OtpFixture` boot race for application-controller state.**
+  The harness's EPMD readiness probe confirms net_kernel is
+  listening, but the application_controller's "running" set
+  is populated slightly later. `rizer-app-runtime`'s realotp
+  test added a polling helper (`wait_for_kernel_and_stdlib`)
+  to close the window. If a fourth crate needs it, lift to
+  `OtpFixture::wait_for_applications(&[atom,...])`.
 
 Crate-specific open questions live in the *Open questions*
 section of each crate's scope doc under `docs/crates/`. Pull
