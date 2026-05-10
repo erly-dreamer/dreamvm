@@ -1185,6 +1185,7 @@ dependencies = [
  "rizer-erldist",
  "rizer-erldist-blocking",
  "rizer-etf",
+ "rizer-otp-harness",
  "rizer-rpc",
  "rizer-symbols",
 ]
@@ -1493,6 +1494,7 @@ dependencies = [
  "rizer-erldist-blocking",
  "rizer-etf",
  "rizer-instrument",
+ "rizer-otp-harness",
  "rizer-rpc",
  "rizer-symbols",
  "thiserror",
@@ -1534,9 +1536,20 @@ dependencies = [
  "rizer-erldist-blocking",
  "rizer-etf",
  "rizer-msacc",
+ "rizer-otp-harness",
  "rizer-rpc",
  "rizer-symbols",
  "thiserror",
+]
+
+[[package]]
+name = "rizer-otp-harness"
+version = "0.0.0"
+dependencies = [
+ "rizer-epmd-blocking",
+ "rizer-erldist",
+ "rizer-erldist-blocking",
+ "rizer-symbols",
 ]
 
 [[package]]
@@ -1547,6 +1560,7 @@ dependencies = [
  "rizer-erldist",
  "rizer-erldist-blocking",
  "rizer-etf",
+ "rizer-otp-harness",
  "rizer-rpc",
  "rizer-symbols",
  "thiserror",
@@ -1674,6 +1688,7 @@ dependencies = [
  "rizer-erldist",
  "rizer-erldist-blocking",
  "rizer-etf",
+ "rizer-otp-harness",
  "rizer-rpc",
  "rizer-symbols",
  "rizer-trace-events",

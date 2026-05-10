@@ -4,8 +4,8 @@
 //!   cargo test -p rizer-trace-live --test realotp -- --ignored
 //!
 //! Requires `epmd` and `erl` on PATH (from the `mise.toml`-pinned OTP
-//! toolchain). If either binary is absent the test prints a hint and
-//! returns without failing.
+//! toolchain). If either binary is absent the harness skips the test
+//! gracefully.
 //!
 //! Per the scope doc Definition of done: two scenarios:
 //! 1. *Happy path + iterate-to-completion*: connect, run a recipe
@@ -15,201 +15,49 @@
 //! 2. *Explicit stop mid-session*: connect, start a recipe, consume
 //!    a few events, call `stop()`, assert the trace state is clear
 //!    within one RPC round-trip.
-//!
-//! Mirrors `crates/rizer-cluster/tests/realotp.rs` in structure.
 
-use std::net::{IpAddr, Ipv4Addr, TcpListener};
-use std::process::{Child, Command};
 use std::thread;
 use std::time::Duration;
 
-use rizer_erldist::{DFlags, HandshakeIdentity, HandshakeRole};
-use rizer_erldist_blocking::{AddressFamily, ConnectOptions};
 use rizer_etf::Term;
+use rizer_otp_harness::{OtpFixture, OtpNodeSpec};
 use rizer_rpc::{LocalCaller, Rpc, Status};
-use rizer_symbols::{Atom, NodeName};
+use rizer_symbols::Atom;
 use rizer_trace_events::TraceEvent;
 use rizer_trace_live::{
     Limits, Pattern, PatternAction, PatternScope, ProcessFlags, ProcessSelector, Recipe,
     StopReason, TraceLive,
 };
 
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
-fn free_port() -> u16 {
-    let l = TcpListener::bind("127.0.0.1:0").expect("bind 0");
-    l.local_addr().expect("local_addr").port()
-}
-
-struct EpmdGuard {
-    child: Child,
-    port: u16,
-}
-
-impl EpmdGuard {
-    fn start(port: u16) -> Option<Self> {
-        let child = Command::new("epmd")
-            .arg("-daemon")
-            .arg("-port")
-            .arg(port.to_string())
-            .spawn()
-            .ok()?;
-        thread::sleep(Duration::from_millis(200));
-        Some(Self { child, port })
-    }
-}
-
-impl Drop for EpmdGuard {
-    fn drop(&mut self) {
-        let _ = Command::new("epmd")
-            .arg("-port")
-            .arg(self.port.to_string())
-            .arg("-kill")
-            .output();
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-struct OtpNodeGuard {
-    child: Child,
-}
-
-impl Drop for OtpNodeGuard {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-fn epmd_available() -> bool {
-    match Command::new("epmd").arg("-version").output() {
-        Ok(out) => out.status.success() || !out.stderr.is_empty() || !out.stdout.is_empty(),
-        Err(_) => {
-            eprintln!("hint: `epmd` not found on PATH; install OTP via `mise install`");
-            false
-        }
-    }
-}
-
-fn erl_available() -> bool {
-    match Command::new("erl")
-        .arg("-noshell")
-        .arg("-eval")
-        .arg("halt().")
-        .output()
-    {
-        Ok(_) => true,
-        Err(_) => {
-            eprintln!("hint: `erl` not found on PATH; install OTP via `mise install`");
-            false
-        }
-    }
-}
-
 fn atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).unwrap()
 }
 
-/// Build a connected TraceLive against a fresh OTP node, returning
-/// the node guard, the live tracer, and the local-caller / RPC pair
-/// for follow-up post-condition probes.
-struct OtpFixture {
-    _epmd: EpmdGuard,
-    _node: OtpNodeGuard,
-    epmd_port: u16,
-    node_name: String,
-    cookie: &'static str,
-}
+/// `-eval` workload for the spawned node: drive `lists:seq/2` every
+/// 20ms so the trace pattern has steady traffic.
+const TRACE_WORKLOAD: &str = "spawn(fun Loop() -> _ = lists:seq(1, 5), \
+                              timer:sleep(20), Loop() end), timer:sleep(infinity)";
 
-fn start_otp_node() -> Option<OtpFixture> {
-    if !epmd_available() || !erl_available() {
-        return None;
-    }
-    let epmd_port = free_port();
-    let dist_port = free_port();
-    let epmd = EpmdGuard::start(epmd_port)?;
-    let node_name = "tracelivetest@127.0.0.1";
-    let cookie = "rizer_testcookie";
-
-    // -kernel + dist port pinning + workload script: spawn a small
-    // process that calls lists:seq/2 in a loop so the trace pattern
-    // has steady traffic.
-    let workload = "spawn(fun Loop() -> _ = lists:seq(1, 5), \
-                   timer:sleep(20), Loop() end), timer:sleep(infinity)";
-    let erl_child = Command::new("erl")
-        .env("ERL_EPMD_PORT", epmd_port.to_string())
-        .arg("-name")
-        .arg(node_name)
-        .arg("-setcookie")
-        .arg(cookie)
-        .arg("-noshell")
-        .arg("-noinput")
-        .arg("-kernel")
-        .arg("inet_dist_listen_min")
-        .arg(dist_port.to_string())
-        .arg("-kernel")
-        .arg("inet_dist_listen_max")
-        .arg(dist_port.to_string())
-        .arg("-epmd_port")
-        .arg(epmd_port.to_string())
-        .arg("-eval")
-        .arg(workload)
-        .spawn()
-        .ok()?;
-
-    thread::sleep(Duration::from_millis(800));
-
-    Some(OtpFixture {
-        _epmd: epmd,
-        _node: OtpNodeGuard { child: erl_child },
-        epmd_port,
-        node_name: node_name.to_string(),
-        cookie,
-    })
-}
-
-fn connect_options(epmd_port: u16) -> ConnectOptions {
-    ConnectOptions {
-        epmd: rizer_epmd_blocking::ConnectOptions {
-            port: epmd_port,
-            address: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
-            address_family: AddressFamily::V4,
-            connect_timeout: Duration::from_secs(5),
-            read_timeout: Duration::from_secs(5),
-            write_timeout: Duration::from_secs(5),
-        },
-        address: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
-        address_family: AddressFamily::V4,
-        connect_timeout: Duration::from_secs(10),
-        ..Default::default()
-    }
+fn start_trace_node() -> Option<OtpFixture> {
+    OtpFixture::start(&OtpNodeSpec::new("tracelivetest").eval(TRACE_WORKLOAD))
 }
 
 fn connect_to_fixture(fixture: &OtpFixture) -> TraceLive {
-    let local_node = NodeName::parse("tlclient@127.0.0.1").expect("valid local");
-    let local = HandshakeIdentity::new(local_node, 1, HandshakeRole::Initiator, DFlags::default());
-    let peer = NodeName::parse(&fixture.node_name).expect("valid peer");
-    let opts = connect_options(fixture.epmd_port);
-    TraceLive::connect(&local, &peer, fixture.cookie, &opts).expect("TraceLive::connect")
+    let local = fixture.local_identity("tlclient");
+    let peer = fixture.peer_node_name();
+    let opts = fixture.connect_options();
+    TraceLive::connect(&local, &peer, fixture.cookie(), &opts).expect("TraceLive::connect")
 }
 
 /// Probe the remote node via a fresh dist connection: returns true
 /// iff `erlang:whereis(dbg)` returns the atom `undefined` (indicating
 /// the dbg server is gone, i.e. `dbg:stop_clear()` ran).
 fn dbg_is_clear(fixture: &OtpFixture) -> bool {
-    let local_node = NodeName::parse("tlprobe@127.0.0.1").expect("valid probe");
-    let local = HandshakeIdentity::new(
-        local_node.clone(),
-        1,
-        HandshakeRole::Initiator,
-        DFlags::default(),
-    );
-    let peer = NodeName::parse(&fixture.node_name).expect("valid peer");
-    let opts = connect_options(fixture.epmd_port);
-    let mut conn = match rizer_erldist_blocking::connect(&local, &peer, fixture.cookie, &opts) {
+    let local = fixture.local_identity("tlprobe");
+    let local_node = local.node_name.clone();
+    let peer = fixture.peer_node_name();
+    let opts = fixture.connect_options();
+    let mut conn = match rizer_erldist_blocking::connect(&local, &peer, fixture.cookie(), &opts) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("probe connect failed: {e:?}");
@@ -270,7 +118,7 @@ fn dbg_is_clear(fixture: &OtpFixture) -> bool {
 #[test]
 #[ignore]
 fn iterate_to_completion_clears_trace_state() {
-    let fixture = match start_otp_node() {
+    let fixture = match start_trace_node() {
         Some(f) => f,
         None => return,
     };
@@ -325,7 +173,7 @@ fn iterate_to_completion_clears_trace_state() {
 #[test]
 #[ignore]
 fn explicit_stop_clears_trace_state() {
-    let fixture = match start_otp_node() {
+    let fixture = match start_trace_node() {
         Some(f) => f,
         None => return,
     };

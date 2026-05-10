@@ -1,0 +1,19 @@
+[package]
+name = "rizer-otp-harness"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Test-only harness for spawning ephemeral epmd + erl pairs in rizer's real-OTP integration tests."
+
+# Test-only crate; not in `crates/xtask/src/main.rs::layer_map`. Excluded
+# in `cmd_check_layers`'s exclusion set alongside `xtask`. Consumers depend
+# on this crate via `[dev-dependencies]` only.
+# See docs/crates/rizer-otp-harness.md for scope, behavioural guarantees,
+# and open questions.
+
+[dependencies]
+rizer-symbols = { path = "../rizer-symbols" }
+rizer-erldist = { path = "../rizer-erldist" }
+rizer-erldist-blocking = { path = "../rizer-erldist-blocking" }
+rizer-epmd-blocking = { path = "../rizer-epmd-blocking" }

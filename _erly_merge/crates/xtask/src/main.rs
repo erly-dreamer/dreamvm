@@ -543,8 +543,11 @@ fn cmd_check_layers() -> Result<(), String> {
 
     let layers = layer_map();
 
-    // Build-time crates are exempt from layer enforcement.
-    let excluded: HashSet<&str> = ["xtask"].iter().copied().collect();
+    // Build-time crates and test-only crates are exempt from layer
+    // enforcement. `xtask` is the build-time runner; `rizer-otp-harness`
+    // is a test-only support crate consumed exclusively as a
+    // `[dev-dependencies]` entry of phase-9.5 realotp suites.
+    let excluded: HashSet<&str> = ["xtask", "rizer-otp-harness"].iter().copied().collect();
 
     let workspace_names: HashSet<String> = metadata
         .workspace_packages()

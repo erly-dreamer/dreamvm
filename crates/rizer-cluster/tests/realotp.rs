@@ -7,22 +7,17 @@
 //! `impl Adapter for DistConnection` used here).
 //!
 //! Requires `epmd` and `erl` on PATH (from the `mise.toml`-pinned OTP
-//! toolchain). If either binary is absent the test prints a hint and
-//! returns without failing.
+//! toolchain). If either binary is absent the harness skips the test
+//! gracefully.
 //!
 //! Per ADR 0008's adapter-crate carve-out: adapters do not commit oracle
 //! files. The live-differential surface is this test.
-//!
-//! Mirrors `crates/rizer-erldist-blocking/tests/realotp.rs` in structure.
 
 // This test file only compiles when the `blocking` feature is enabled.
 // Without it, `DistConnection: Adapter` is not implemented and the
 // Session ergonomics layer cannot be driven.
 #![cfg(feature = "blocking")]
 
-use std::net::{IpAddr, Ipv4Addr, TcpListener};
-use std::process::{Child, Command};
-use std::thread;
 use std::time::Duration;
 
 use rizer_cluster::{
@@ -32,93 +27,14 @@ use rizer_cluster::{
     process::ProcessInfoKeys,
     system::{StatisticsKey, SystemInfoKey},
 };
-use rizer_erldist::{DFlags, HandshakeIdentity, HandshakeRole};
-use rizer_erldist_blocking::{AddressFamily, ConnectOptions, connect};
+use rizer_erldist_blocking::connect;
+use rizer_otp_harness::{OtpFixture, OtpNodeSpec};
 use rizer_rpc::{LocalCaller, Rpc};
-use rizer_symbols::{Atom, NodeName};
-
-// ---------------------------------------------------------------------------
-// Helpers (mirrors realotp.rs from rizer-erldist-blocking)
-// ---------------------------------------------------------------------------
-
-fn free_port() -> u16 {
-    let l = TcpListener::bind("127.0.0.1:0").expect("bind 0");
-    l.local_addr().expect("local_addr").port()
-}
-
-struct EpmdGuard {
-    child: Child,
-    port: u16,
-}
-
-impl EpmdGuard {
-    fn start(port: u16) -> Option<Self> {
-        let child = Command::new("epmd")
-            .arg("-daemon")
-            .arg("-port")
-            .arg(port.to_string())
-            .spawn()
-            .ok()?;
-        thread::sleep(Duration::from_millis(200));
-        Some(Self { child, port })
-    }
-}
-
-impl Drop for EpmdGuard {
-    fn drop(&mut self) {
-        let _ = Command::new("epmd")
-            .arg("-port")
-            .arg(self.port.to_string())
-            .arg("-kill")
-            .output();
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-struct OtpNodeGuard {
-    child: Child,
-}
-
-impl Drop for OtpNodeGuard {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-fn epmd_available() -> bool {
-    match Command::new("epmd").arg("-version").output() {
-        Ok(out) => out.status.success() || !out.stderr.is_empty() || !out.stdout.is_empty(),
-        Err(_) => {
-            eprintln!("hint: `epmd` not found on PATH; install OTP via `mise install`");
-            false
-        }
-    }
-}
-
-fn erl_available() -> bool {
-    match Command::new("erl")
-        .arg("-noshell")
-        .arg("-eval")
-        .arg("halt().")
-        .output()
-    {
-        Ok(_) => true,
-        Err(_) => {
-            eprintln!("hint: `erl` not found on PATH; install OTP via `mise install`");
-            false
-        }
-    }
-}
+use rizer_symbols::Atom;
 
 fn atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).expect("test atom fits the OTP cap")
 }
-
-// ---------------------------------------------------------------------------
-// Integration test
-// ---------------------------------------------------------------------------
 
 /// Walk every v0.1 cluster verb against a real OTP node.
 ///
@@ -128,81 +44,17 @@ fn atom(s: &str) -> Atom {
 #[test]
 #[ignore]
 fn cluster_verbs_against_real_otp() {
-    if !epmd_available() || !erl_available() {
-        return;
-    }
-
-    let epmd_port = free_port();
-    let dist_port = free_port();
-
-    let _epmd = match EpmdGuard::start(epmd_port) {
-        Some(d) => d,
-        None => {
-            eprintln!("hint: could not start epmd on port {epmd_port}; skipping");
-            return;
-        }
+    let fixture = match OtpFixture::start(&OtpNodeSpec::new("clustertest")) {
+        Some(f) => f,
+        None => return,
     };
 
-    let node_name = "clustertest@127.0.0.1";
-    let cookie = "rizer_testcookie";
+    let local = fixture.local_identity("rizer");
+    let local_node = local.node_name.clone();
+    let peer = fixture.peer_node_name();
+    let opts = fixture.connect_options();
 
-    let erl_child = Command::new("erl")
-        .env("ERL_EPMD_PORT", epmd_port.to_string())
-        .arg("-name")
-        .arg(node_name)
-        .arg("-setcookie")
-        .arg(cookie)
-        .arg("-noshell")
-        .arg("-noinput")
-        .arg("-kernel")
-        .arg("inet_dist_listen_min")
-        .arg(dist_port.to_string())
-        .arg("-kernel")
-        .arg("inet_dist_listen_max")
-        .arg(dist_port.to_string())
-        .arg("-epmd_port")
-        .arg(epmd_port.to_string())
-        .arg("-eval")
-        .arg("timer:sleep(infinity)")
-        .spawn();
-
-    let erl_child = match erl_child {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("hint: could not start erl: {e}; skipping");
-            return;
-        }
-    };
-    let _node_guard = OtpNodeGuard { child: erl_child };
-
-    thread::sleep(Duration::from_millis(500));
-
-    let local_node = NodeName::parse("rizer@127.0.0.1").expect("valid node name");
-    let local = HandshakeIdentity::new(
-        local_node.clone(),
-        1,
-        HandshakeRole::Initiator,
-        DFlags::default(),
-    );
-
-    let peer = NodeName::parse(node_name).expect("valid node name");
-
-    let opts = ConnectOptions {
-        epmd: rizer_epmd_blocking::ConnectOptions {
-            port: epmd_port,
-            address: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
-            address_family: AddressFamily::V4,
-            connect_timeout: Duration::from_secs(5),
-            read_timeout: Duration::from_secs(5),
-            write_timeout: Duration::from_secs(5),
-        },
-        address: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
-        address_family: AddressFamily::V4,
-        connect_timeout: Duration::from_secs(10),
-        ..Default::default()
-    };
-
-    let mut conn = match connect(&local, &peer, cookie, &opts) {
+    let mut conn = match connect(&local, &peer, fixture.cookie(), &opts) {
         Ok(c) => c,
         Err(e) => panic!("connect failed: {e}"),
     };

@@ -1149,9 +1149,13 @@ sources to BEAMs and captures real ETF blobs and real distribution
 sessions, then commits the bytes. Lands alongside phase 1 because
 every subsequent crate depends on it.
 
-A `rizer-otp-harness` (test-only feature, not a published crate)
-spins up an OTP subprocess for differential tests. Lands alongside
-the first crate that wants differential testing (`rizer-etf`).
+`rizer-otp-harness` (test-only crate, not in the layer map; v0.1
+shipped) spins up an ephemeral epmd + erl pair for the phase-9.5
+realotp suites, polling EPMD for node registration in place of a
+fixed sleep. Consumed exclusively as a `[dev-dependencies]` entry
+of the realotp tests in `rizer-cluster`, `rizer-trace-live`,
+`rizer-instrument-live`, `rizer-msacc-live`, and
+`rizer-process-info`. See `docs/crates/rizer-otp-harness.md`.
 
 **Multi-OTP version fixture support.** Several crates defer
 fixtures against OTP versions other than the pinned `mise.toml`

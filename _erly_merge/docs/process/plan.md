@@ -23,25 +23,53 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Real-OTP test-fixture readiness helper crate (workspace
-test-only infra).** Five phase-9.5 / cluster crates now
-duplicate the EpmdGuard / OtpNodeGuard + fixed
-`thread::sleep(800ms)` pattern; the trigger to consolidate
-cleared two crates ago. The promoted *Open questions* entry
-calls this out -- land the helper before the next phase-9.5
-crate copies the pattern a sixth time. Test-only crate (not
-in the layer map; xtask-flavoured, like the planned
-`rizer-fixtures`); spawns / polls EPMD readiness via
-`epmd -names` or TCP connect with backoff; provides typed
-guards consumable from each crate's `tests/realotp.rs`.
+**rizer-system-info v0.1 (next phase-9.5 runtime-only-query
+crate).** Typed live wrapper over `erlang:system_info/1`,
+`erlang:system_flag/2`, `erlang:statistics/1`, and the
+adjacent VM-wide BIFs (`erlang:memory/0,1`, `erlang:nodes/0,1`,
+`erlang:schedulers_online/0`). Two consumer profiles pull
+hardest:
 
-After the helper lands, pull the next phase-9.5 candidate;
-`rizer-system-info` is the natural pick (cluster-explorer
-pulls hardest on VM-wide counters / scheduler load / memory
-breakdown, and `rizer-process-info`'s *Open question* 2 names
-it as the prerequisite for per-item peer-OTP gating).
+- The cluster explorer wants a one-stop typed snapshot of
+  scheduler-online count, memory breakdown, and
+  run-queue / context-switch counters so the dashboard
+  does not assemble these by hand.
+- `rizer-process-info`'s *Open question 2* names this crate
+  as the prerequisite for per-item peer-OTP gating
+  (querying `otp_release` on connect cheaply tells the
+  caller which `process_info` items will surface `badarg`).
+
+Borrow the typed shape from `rizer-cluster::system` (eight
+verbs already in production: `system_info_one`, `memory`,
+`statistics`, `schedulers_online`, `nodes`, plus the
+`SystemInfoKey` / `SystemInfoValue` / `StatisticsKey` /
+`StatisticsValue` enums). Composes rizer-rpc plus
+rizer-erldist-blocking exactly like rizer-process-info;
+follow that crate's template (Adapter trait, `connect` /
+`peer` / `close` lifecycle, per-error-variant unit tests,
+real-OTP integration test using the fresh
+`rizer-otp-harness`).
 
 Recently shipped:
+
+- rizer-otp-harness v0.1 (test-only crate; not in the
+  layer map). Consolidates EpmdGuard / OtpNodeGuard /
+  free_port / epmd_available / erl_available / OtpFixture +
+  OtpNodeSpec helpers across the five phase-9.5 realotp
+  suites (rizer-cluster, rizer-trace-live,
+  rizer-instrument-live, rizer-msacc-live,
+  rizer-process-info). Fixed `thread::sleep(800ms)`
+  replaced by `rizer_epmd_blocking::port_please` polled
+  every 50ms with a 5s default budget; the obsolete 200ms
+  post-spawn epmd sleep was caught and dropped during
+  fresh-eyes review. Drop order is load-bearing
+  (`_node` before `_epmd`). Net diff: +87 lines / -821
+  lines across the five consumers; realotp wallclock
+  shaved by ~500-700ms per suite on the fast path. xtask
+  exclusion set used to keep the crate out of the layer
+  map (open question records the cleaner dev-dep-kind
+  filter as deferred until a second test-only crate
+  surfaces).
 
 - rizer-process-info v0.1 (Layer 5 typed wrapper over
   `erlang:process_info/1,2` and `erlang:processes/0`; first
@@ -89,34 +117,10 @@ Recently shipped:
   redbug-style guardrails; review caught the dbg shorthand-atom
   expansion trap per `dbg.erl:2790-2811`).
 
-- rizer-app-resource `vsn` typing widened from
-  `Option<String>` to a typed `Vsn` enum
-  (`Literal | Vcs | Cmd | File | VcsTagged`) so rebar3
-  ecosystem `.app.src` files parse cleanly. Mix-style
-  fixtures continue to work via `Vsn::Literal`; rebar3
-  directives (`{cmd, _}`, `{file, _}`, `{git, short|long}`,
-  bare VCS atoms per `rebar_utils:vcs_vsn_cmd/3`) now decode
-  to typed variants. Pre-1.0 breaking-change extension per
-  ADR 0007; pairs with declining rizer-app-src as a separate
-  crate (the gap that would have justified it). Synthetic
-  `rebar3_style.app.src` fixture committed; 5 new unit tests
-  for the directive shapes; proptest extended over the new
-  `Vsn` variants.
-
-- rizer-instrument v0.1 (`instrument:allocations/0,1` and
-  `instrument:carriers/0,1` ETF reader). Layer 3.
-  Drift-tolerant ADR 0008 oracle (histogram dimensions
-  exact, counts compared as lower bound). 29 unit tests.
-- rizer-msacc v0.1 (`erlang:statistics(microstate_accounting)`
-  / `msacc:stats/0,2` ETF reader). Layer 3. Two-form
-  acceptance, structural-shape oracle (counters drift).
-- rizer-cover v0.1 (.coverdata reader). Layer 3 view-crate;
-  custom 1-byte-prefix-with-`{'$size', N}`-overflow framing.
-  ADR 0008 oracle reimplementing `cover.erl::get_term/1`.
-- rizer-crashdump-resolver v0.1 + rizer-crashdump-diff v0.1
-  (Layer 4 view-crates; phase 7.5 cluster complete).
-- ADR 0013 MD5 retrofits across rizer-dets (v9(c) header)
-  and rizer-beam-format (module_md5 per beam_lib:md5/1).
+Older entries pruned (rizer-app-resource Vsn widening,
+rizer-instrument / rizer-msacc / rizer-cover Layer 3 readers,
+rizer-crashdump-resolver / -diff Layer 4 view-crates,
+ADR 0013 MD5 retrofits) -- see `git log` for detail.
 
 ## Up next
 
@@ -224,19 +228,8 @@ runs.
   variant is per-function. Per-position exposure lands when
   `rizer-types` provides typed-lattice support. Details in
   `docs/crates/rizer-spec-diff.md` Deferred section.
-- **Real-OTP test-fixture readiness helper.** Five crates now
-  use a fixed `thread::sleep` (500-800ms) waiting for the
-  spawned `erl` node to register with EPMD before connecting:
-  `rizer-cluster`, `rizer-trace-live`, `rizer-instrument-live`,
-  `rizer-msacc-live`, `rizer-process-info`. The
-  third-realotp-fixture trigger documented earlier has cleared
-  twice over; the duplicated `EpmdGuard` / `OtpNodeGuard`
-  pattern is the larger smell. Promoted from open-question to
-  active work: a workspace-wide test-only helper crate (likely
-  `rizer-otp-test-harness` or similar) consolidates the boot +
-  poll-until-ready + cleanup primitives. Earns the focused
-  chunk before the next phase-9.5 crate copies the pattern a
-  sixth time.
+- ~~**Real-OTP test-fixture readiness helper.**~~ Resolved
+  by `rizer-otp-harness` v0.1.
 
 Crate-specific open questions live in the *Open questions*
 section of each crate's scope doc under `docs/crates/`. Pull

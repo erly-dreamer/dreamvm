@@ -31,3 +31,4 @@ rizer-erldist-blocking = { path = "../rizer-erldist-blocking" }
 rizer-rpc = { path = "../rizer-rpc" }
 rizer-epmd-blocking = { path = "../rizer-epmd-blocking" }
 rizer-symbols = { path = "../rizer-symbols" }
+rizer-otp-harness = { path = "../rizer-otp-harness" }

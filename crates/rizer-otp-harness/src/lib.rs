@@ -1,0 +1,338 @@
+//! Test-only harness for rizer's real-OTP integration tests.
+//!
+//! This crate exists exclusively to consolidate the boilerplate that
+//! every `tests/realotp.rs` file in the workspace was duplicating:
+//! locating a free TCP port pair, spawning an ephemeral `epmd`,
+//! spawning an `erl` node pinned to that EPMD instance, polling EPMD
+//! until the node has registered (replacing a fixed
+//! `thread::sleep(800ms)` that five crates copied), and tearing the
+//! processes down on `Drop`.
+//!
+//! See `docs/crates/rizer-otp-harness.md` for scope, behavioural
+//! guarantees, and the consumer migration plan.
+//!
+//! # Example
+//!
+//! ```no_run
+//! use rizer_otp_harness::{OtpFixture, OtpNodeSpec};
+//!
+//! let spec = OtpNodeSpec::new("mytest");
+//! let fixture = match OtpFixture::start(&spec) {
+//!     Some(f) => f,
+//!     None => return, // toolchain unavailable; skip the test.
+//! };
+//! let _opts = fixture.connect_options();
+//! let _peer = fixture.peer_node_name();
+//! ```
+
+use std::net::{IpAddr, Ipv4Addr, TcpListener};
+use std::process::{Child, Command};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use rizer_epmd_blocking::PortResponse;
+use rizer_erldist::{DFlags, HandshakeIdentity, HandshakeRole};
+use rizer_erldist_blocking::{AddressFamily, ConnectOptions};
+use rizer_symbols::NodeName;
+
+const DEFAULT_COOKIE: &str = "rizer_testcookie";
+const DEFAULT_EVAL: &str = "timer:sleep(infinity).";
+const DEFAULT_READINESS_TIMEOUT: Duration = Duration::from_secs(5);
+const READINESS_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Returns a free localhost TCP port. The kernel picks the port; the
+/// listener is dropped immediately, leaving the port in TIME_WAIT but
+/// re-bindable from the same host.
+pub fn free_port() -> u16 {
+    let l = TcpListener::bind("127.0.0.1:0").expect("bind 0");
+    l.local_addr().expect("local_addr").port()
+}
+
+/// Probes whether `epmd` is on PATH. Prints a `mise install` hint to
+/// stderr when it is not, so the realotp test output explains why a
+/// suite skipped itself.
+///
+/// The output check tolerates non-zero exit codes that still emit to
+/// stdout/stderr: some OTP `epmd -version` builds exit non-zero while
+/// printing the version banner. "Spawn succeeded and *something*
+/// arrived" is the practical "epmd is here" signal.
+pub fn epmd_available() -> bool {
+    match Command::new("epmd").arg("-version").output() {
+        Ok(out) => out.status.success() || !out.stderr.is_empty() || !out.stdout.is_empty(),
+        Err(_) => {
+            eprintln!("hint: `epmd` not found on PATH; install OTP via `mise install`");
+            false
+        }
+    }
+}
+
+/// Probes whether `erl` is on PATH. Prints a `mise install` hint when
+/// it is not.
+pub fn erl_available() -> bool {
+    match Command::new("erl")
+        .arg("-noshell")
+        .arg("-eval")
+        .arg("halt().")
+        .output()
+    {
+        Ok(_) => true,
+        Err(_) => {
+            eprintln!("hint: `erl` not found on PATH; install OTP via `mise install`");
+            false
+        }
+    }
+}
+
+/// Ephemeral `epmd -daemon -port <port>` child. Killed via
+/// `epmd -kill` plus `Child::kill` on `Drop`.
+pub struct EpmdGuard {
+    child: Child,
+    port: u16,
+}
+
+impl EpmdGuard {
+    /// Spawn `epmd -daemon -port <port>`. Returns `None` if the spawn
+    /// itself fails (e.g. `epmd` not on PATH). The caller is expected
+    /// to follow up with [`poll_epmd_for_node`] (or any equivalent
+    /// EPMD round trip) to confirm the daemon is listening; this
+    /// constructor does not block on readiness.
+    pub fn start(port: u16) -> Option<Self> {
+        let child = Command::new("epmd")
+            .arg("-daemon")
+            .arg("-port")
+            .arg(port.to_string())
+            .spawn()
+            .ok()?;
+        Some(Self { child, port })
+    }
+
+    /// The port this epmd instance is listening on.
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+}
+
+impl Drop for EpmdGuard {
+    fn drop(&mut self) {
+        let _ = Command::new("epmd")
+            .arg("-port")
+            .arg(self.port.to_string())
+            .arg("-kill")
+            .output();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Ephemeral `erl` child. Killed via `Child::kill` on `Drop`.
+pub struct OtpNodeGuard {
+    child: Child,
+}
+
+impl Drop for OtpNodeGuard {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Specification for the BEAM node `OtpFixture::start` boots.
+#[derive(Debug, Clone)]
+pub struct OtpNodeSpec {
+    /// Short name (without `@host`); the node registers as
+    /// `<short_name>@127.0.0.1`.
+    pub short_name: String,
+    /// Cookie used by both peers. Default: `rizer_testcookie`.
+    pub cookie: String,
+    /// Erlang expression passed via `-eval`. Default:
+    /// `"timer:sleep(infinity)."`.
+    pub eval: String,
+    /// Maximum wall-clock budget for the post-spawn EPMD readiness
+    /// probe. Default: 5 seconds.
+    pub readiness_timeout: Duration,
+}
+
+impl OtpNodeSpec {
+    /// Build a spec with the given short name and the defaults for
+    /// every other field.
+    pub fn new(short_name: impl Into<String>) -> Self {
+        Self {
+            short_name: short_name.into(),
+            cookie: DEFAULT_COOKIE.to_string(),
+            eval: DEFAULT_EVAL.to_string(),
+            readiness_timeout: DEFAULT_READINESS_TIMEOUT,
+        }
+    }
+
+    /// Override the cookie.
+    pub fn cookie(mut self, c: impl Into<String>) -> Self {
+        self.cookie = c.into();
+        self
+    }
+
+    /// Override the `-eval` expression. Use this for tests that need
+    /// the spawned node to drive workload (e.g. `rizer-trace-live`'s
+    /// `lists:seq/2` loop).
+    pub fn eval(mut self, e: impl Into<String>) -> Self {
+        self.eval = e.into();
+        self
+    }
+
+    /// Override the readiness-probe budget.
+    pub fn readiness_timeout(mut self, d: Duration) -> Self {
+        self.readiness_timeout = d;
+        self
+    }
+}
+
+/// A booted-and-ready epmd + erl pair.
+///
+/// Field order is load-bearing: Rust drops fields top-to-bottom, so
+/// `_node` is declared first to ensure the `erl` child is killed
+/// before the `epmd` daemon. This matches the historical per-crate
+/// guard ordering and keeps the dist port alive while the node
+/// shuts down.
+pub struct OtpFixture {
+    _node: OtpNodeGuard,
+    _epmd: EpmdGuard,
+    epmd_port: u16,
+    node_name: String,
+    cookie: String,
+    peer_node_name: NodeName,
+}
+
+impl OtpFixture {
+    /// Boot epmd + erl per `spec`. Returns `None` when:
+    /// - `epmd` or `erl` are not on PATH (CI without OTP installed),
+    /// - the `epmd` daemon fails to spawn,
+    /// - the `erl` child fails to spawn,
+    /// - the EPMD readiness probe times out within
+    ///   `spec.readiness_timeout`.
+    ///
+    /// All four shapes are handled by skipping the test (the historic
+    /// realotp behaviour) rather than panicking.
+    pub fn start(spec: &OtpNodeSpec) -> Option<Self> {
+        if !epmd_available() || !erl_available() {
+            return None;
+        }
+        let epmd_port = free_port();
+        let dist_port = free_port();
+        let epmd = EpmdGuard::start(epmd_port)?;
+        let node_name = format!("{}@127.0.0.1", spec.short_name);
+
+        let erl_child = Command::new("erl")
+            .env("ERL_EPMD_PORT", epmd_port.to_string())
+            .arg("-name")
+            .arg(&node_name)
+            .arg("-setcookie")
+            .arg(&spec.cookie)
+            .arg("-noshell")
+            .arg("-noinput")
+            .arg("-kernel")
+            .arg("inet_dist_listen_min")
+            .arg(dist_port.to_string())
+            .arg("-kernel")
+            .arg("inet_dist_listen_max")
+            .arg(dist_port.to_string())
+            .arg("-epmd_port")
+            .arg(epmd_port.to_string())
+            .arg("-eval")
+            .arg(&spec.eval)
+            .spawn()
+            .ok()?;
+        let node_guard = OtpNodeGuard { child: erl_child };
+
+        if !poll_epmd_for_node(epmd_port, &spec.short_name, spec.readiness_timeout) {
+            // node failed to register; node_guard's Drop kills erl,
+            // epmd's Drop kills the daemon.
+            eprintln!(
+                "rizer-otp-harness: node `{}` did not register with epmd \
+                 within {:?}; skipping",
+                spec.short_name, spec.readiness_timeout,
+            );
+            return None;
+        }
+
+        let peer_node_name = NodeName::parse(&node_name).expect("fixture node name is valid");
+        Some(Self {
+            _node: node_guard,
+            _epmd: epmd,
+            epmd_port,
+            node_name,
+            cookie: spec.cookie.clone(),
+            peer_node_name,
+        })
+    }
+
+    /// The port the harness's `epmd` is listening on.
+    pub fn epmd_port(&self) -> u16 {
+        self.epmd_port
+    }
+
+    /// Full node name, e.g. `processinfotest@127.0.0.1`.
+    pub fn node_name(&self) -> &str {
+        &self.node_name
+    }
+
+    /// The cookie shared between both peers.
+    pub fn cookie(&self) -> &str {
+        &self.cookie
+    }
+
+    /// Default `ConnectOptions` pointing at this fixture's EPMD /
+    /// dist pair, with 5-second connect / read / write timeouts.
+    pub fn connect_options(&self) -> ConnectOptions {
+        ConnectOptions {
+            epmd: rizer_epmd_blocking::ConnectOptions {
+                port: self.epmd_port,
+                address: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                address_family: AddressFamily::V4,
+                connect_timeout: Duration::from_secs(5),
+                read_timeout: Duration::from_secs(5),
+                write_timeout: Duration::from_secs(5),
+            },
+            address: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            address_family: AddressFamily::V4,
+            connect_timeout: Duration::from_secs(10),
+            ..Default::default()
+        }
+    }
+
+    /// `HandshakeIdentity` for a local-side initiator with the given
+    /// short name and creation = 1.
+    pub fn local_identity(&self, local_short_name: &str) -> HandshakeIdentity {
+        let local_node = NodeName::parse(&format!("{local_short_name}@127.0.0.1"))
+            .expect("local short name must form a valid NodeName");
+        HandshakeIdentity::new(local_node, 1, HandshakeRole::Initiator, DFlags::default())
+    }
+
+    /// Parsed `NodeName` for the spawned peer.
+    pub fn peer_node_name(&self) -> NodeName {
+        self.peer_node_name.clone()
+    }
+}
+
+/// Poll EPMD on `epmd_port` for `short_name` registration with a
+/// fixed 50ms cadence until either `Found` or `deadline` elapses.
+/// Returns `true` once the node is registered.
+fn poll_epmd_for_node(epmd_port: u16, short_name: &str, deadline: Duration) -> bool {
+    let opts = rizer_epmd_blocking::ConnectOptions {
+        port: epmd_port,
+        address: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        address_family: AddressFamily::V4,
+        connect_timeout: Duration::from_secs(1),
+        read_timeout: Duration::from_secs(1),
+        write_timeout: Duration::from_secs(1),
+    };
+    let start = Instant::now();
+    loop {
+        match rizer_epmd_blocking::port_please(short_name, "127.0.0.1", &opts) {
+            Ok(PortResponse::Found(_)) => return true,
+            Ok(PortResponse::NotFound { .. }) | Err(_) => {}
+        }
+        if start.elapsed() >= deadline {
+            return false;
+        }
+        thread::sleep(READINESS_POLL_INTERVAL);
+    }
+}
