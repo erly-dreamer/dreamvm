@@ -14,6 +14,8 @@
 //! `lib/compiler/src/beam_asm.erl::build_chunks/1` in the OTP source
 //! tree.
 
+use md5::{Digest, Md5};
+
 use crate::chunk::{
     decode_dbgi, decode_etf_blob, decode_expt, decode_impt, decode_line, decode_litt, decode_loct,
 };
@@ -334,6 +336,102 @@ impl<'a> ParsedBeam<'a> {
 
         Ok(out)
     }
+
+    /// Compute the module's MD5 identity, matching `beam_lib:md5/1` and
+    /// `code:module_md5/1`.
+    ///
+    /// The digest covers the raw payload bytes of a fixed set of
+    /// "significant" chunks present in the file (absent chunks are skipped
+    /// silently). Chunks are fed into a single MD5 accumulator in the
+    /// order defined by the list below; the result is identical to what
+    /// `beam_lib:md5/1` returns for the same file.
+    ///
+    /// Chunk list (from `beam_lib:md5_chunks/0`, `lib/stdlib/src/beam_lib.erl:1385`):
+    /// `Atom`, `AtU8`, `Code`, `StrT`, `ImpT`, `ExpT`, `FunT`, `LitT`,
+    /// `Meta`, `Recs`, `DbgB`.
+    ///
+    /// The `FunT` chunk is fed with the `OldUniq` field zeroed in each
+    /// entry (4 bytes at offset 20 within every 24-byte entry after the
+    /// leading 4-byte count header) -- this mirrors `beam_lib:filter_funtab/1`.
+    /// Modern OTP-compiled BEAMs already have zeros there; the zeroing
+    /// maintains cross-version stability with old BEAMs on disk.
+    ///
+    /// `vsn` (the MD5 stored in the `Attr` chunk as a module attribute) is
+    /// **not** the same value: `vsn` is computed by the compiler from
+    /// abstract-code essentials before the BEAM file is written and digests
+    /// the source-derived forms, not the chunk bytes. Consumers wanting a
+    /// stable module-identity digest derived from the *file* should use
+    /// `module_md5`; consumers wanting the compiler-assigned `vsn` should
+    /// call `attributes()` and extract the `vsn` key from the resulting
+    /// `Term::Map`.
+    pub fn module_md5(&self) -> [u8; 16] {
+        module_md5_from_chunks(&self.chunks)
+    }
+}
+
+/// Compute the module MD5 per `beam_lib:md5/1` from a slice of raw chunks.
+///
+/// Useful for callers that hold a `&[RawChunk<'_>]` directly (e.g. in
+/// tests or pipeline steps that have already sliced the chunk index)
+/// without constructing a full [`ParsedBeam`].
+///
+/// See [`ParsedBeam::module_md5`] for the full contract.
+pub fn module_md5_from_chunks(chunks: &[RawChunk<'_>]) -> [u8; 16] {
+    // Significant chunks in declaration order.
+    // Source: beam_lib:md5_chunks/0, lib/stdlib/src/beam_lib.erl:1385.
+    const SIGNIFICANT_CHUNKS: [&[u8; 4]; 11] = [
+        b"Atom", b"AtU8", b"Code", b"StrT", b"ImpT", b"ExpT", b"FunT", b"LitT", b"Meta", b"Recs",
+        b"DbgB",
+    ];
+
+    let mut h = Md5::new();
+    for id in &SIGNIFICANT_CHUNKS {
+        if let Some(chunk) = chunks.iter().find(|c| &&c.id == id) {
+            if *id == b"FunT" {
+                // beam_lib:filter_funtab/1 zeroes the OldUniq field (4 bytes
+                // at offset 20 within each 24-byte lambda entry) before
+                // hashing. Modern OTP already writes zeros there, but old
+                // BEAMs on disk may not.
+                // FunT layout: <<NumLambdas:32, entries:...>>, each entry 24
+                // bytes: <<Important:20/binary, OldUniq:32, ...>>.
+                h.update(funt_for_md5(chunk.data));
+            } else {
+                h.update(chunk.data);
+            }
+        }
+    }
+    h.finalize().into()
+}
+
+/// Return the FunT payload with each OldUniq field zeroed, as
+/// `beam_lib:filter_funtab/1` does before hashing.
+///
+/// Layout: leading 4-byte `NumLambdas` word, then N * 24-byte entries.
+/// Each entry: 20 bytes of identifying fields, 4 bytes of `OldUniq`.
+/// The 4-byte header is included verbatim; only the OldUniq slots are
+/// zeroed. If the payload is shorter than the declared entry count
+/// allows, the trailing partial entry is passed through unchanged
+/// (mirrors beam_lib's `filter_funtab_1` catch-all on tail).
+fn funt_for_md5(data: &[u8]) -> Vec<u8> {
+    if data.len() < 4 {
+        return data.to_vec();
+    }
+    let mut out = Vec::with_capacity(data.len());
+    // The 4-byte count header is copied verbatim.
+    out.extend_from_slice(&data[..4]);
+    let mut pos = 4;
+    while pos + 24 <= data.len() {
+        // Important: first 20 bytes of the entry.
+        out.extend_from_slice(&data[pos..pos + 20]);
+        // OldUniq: zeroed.
+        out.extend_from_slice(&[0u8; 4]);
+        pos += 24;
+    }
+    // Trailing partial entry (if any) copied verbatim.
+    if pos < data.len() {
+        out.extend_from_slice(&data[pos..]);
+    }
+    out
 }
 
 /// Decode the atom table from the chunk index.

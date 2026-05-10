@@ -23,4 +23,4 @@ mod iff;
 
 pub use chunk::{DebugInfo, Export, Import, LineEntry, LineTable, Local};
 pub use error::{BeamError, EncodeError};
-pub use iff::{ChunkId, ParsedBeam, RawChunk};
+pub use iff::{ChunkId, ParsedBeam, RawChunk, module_md5_from_chunks};

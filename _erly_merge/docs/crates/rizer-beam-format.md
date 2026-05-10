@@ -111,6 +111,29 @@ that carry typed shape:
     27 and earlier). Decompression via `flate2`. The literal table
     body is a `u32` count followed by `<<N:32, Term:N/binary>>`
     pairs of ETF-encoded terms.
+- **Module identity digest.** `ParsedBeam::module_md5(&self) ->
+  [u8; 16]` computes the module's MD5 identity per `beam_lib:md5/1`
+  and `code:module_md5/1`. The digest covers the raw payload bytes of
+  a fixed list of "significant" chunks present in the file (absent
+  chunks silently skipped), in declaration order:
+  `Atom`, `AtU8`, `Code`, `StrT`, `ImpT`, `ExpT`, `FunT`, `LitT`,
+  `Meta`, `Recs`, `DbgB`
+  (source: `beam_lib:md5_chunks/0`, `lib/stdlib/src/beam_lib.erl:1385`).
+  The `FunT` chunk is fed with the `OldUniq` field zeroed in each entry
+  (mirroring `beam_lib:filter_funtab/1`); modern OTP compiles with
+  zeros there already, but old BEAMs on disk may not.
+  The free function `module_md5_from_chunks(chunks: &[RawChunk<'_>]) ->
+  [u8; 16]` is also exported for callers that hold a raw chunk slice
+  without a full `ParsedBeam`.
+
+  `vsn` (the MD5 stored in the `Attr` chunk under the `vsn` key) is
+  **not** the same value: `vsn` is computed by the compiler from
+  abstract-code essentials (post-compile filtered forms) before the
+  BEAM file is written, and digests source-derived structure rather
+  than chunk bytes. Consumers wanting a stable file-level module
+  identity should use `module_md5`; consumers wanting the
+  compiler-assigned `vsn` attribute should call `attributes()` and
+  extract the `vsn` key from the resulting term.
 - **Opaque chunks.** `Code`, `StrT`, `FunT`, `Type`, `Spec`,
   `Meta`, `Recs`, `DbgB`, and any unknown chunk id are exposed
   via `chunk(&ChunkId) -> Option<&RawChunk<'a>>` (returns the

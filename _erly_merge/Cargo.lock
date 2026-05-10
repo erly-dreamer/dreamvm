@@ -1160,6 +1160,7 @@ name = "rizer-beam-format"
 version = "0.0.0"
 dependencies = [
  "flate2",
+ "md-5",
  "rizer-etf",
  "rizer-symbols",
  "serde",

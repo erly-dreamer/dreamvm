@@ -19,6 +19,10 @@ process(Path) ->
     {ok, {_Mod, Chunks}} = beam_lib:chunks(Path,
         [atoms, labeled_exports, imports, labeled_locals,
          attributes, compile_info]),
+    %% beam_lib:md5/1 computes the module identity digest from significant
+    %% chunk bytes. The digest is stable across compilers; two builds of the
+    %% same source agree on this value. Reference: beam_lib:md5_chunks/0.
+    {ok, {_Mod2, MD5}} = beam_lib:md5(Path),
     %% Build a digest term and emit as ETF hex on a single line.
     Digest = #{
         chunk_ids => list_chunk_ids(Path),
@@ -27,7 +31,8 @@ process(Path) ->
         imports => proplists:get_value(imports, Chunks, []),
         locals => proplists:get_value(labeled_locals, Chunks, []),
         attributes => proplists:get_value(attributes, Chunks, []),
-        compile_info_present => proplists:get_value(compile_info, Chunks, undefined) =/= undefined
+        compile_info_present => proplists:get_value(compile_info, Chunks, undefined) =/= undefined,
+        module_md5 => bin_to_hex(MD5)
     },
     Bin = term_to_binary(Digest),
     io:format("~s~n", [bin_to_hex(Bin)]).

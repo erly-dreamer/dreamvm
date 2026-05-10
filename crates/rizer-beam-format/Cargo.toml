@@ -21,6 +21,8 @@ rizer-etf = { path = "../rizer-etf" }
 # system libz. LitT compression is OTP <=27 territory; decoding is
 # default-on per the scope doc to match `rizer-etf`'s stance.
 flate2 = { workspace = true }
+# RustCrypto MD5 for module_md5 (beam_lib:md5/1 identity). ADR 0013.
+md-5 = { workspace = true }
 
 [dev-dependencies]
 serde = { version = "1", features = ["derive"] }

@@ -8,6 +8,10 @@
 //! a count-only oracle cannot catch the class of bugs differential
 //! testing exists to surface (wrong UTF-8 slicing, atom-index misread,
 //! arity extraction off-by-one).
+//!
+//! `module_md5` assertion: the oracle encodes the `beam_lib:md5/1` digest
+//! as a hex string under the `module_md5` key. We assert our
+//! `ParsedBeam::module_md5()` produces the same 16 bytes.
 
 use rizer_beam_format::ParsedBeam;
 use rizer_etf::Term;
@@ -248,6 +252,50 @@ fn beam_oracle_matches_our_decoder() {
             assert_eq!(
                 our_id_strings, oracle_id_strings,
                 "[{desc}] chunk-id set mismatch: ours {our_id_strings:?}, oracle {oracle_id_strings:?}"
+            );
+        }
+
+        // -----------------------------------------------------------------
+        // module_md5: oracle records beam_lib:md5/1 as a hex string.
+        // Assert our ParsedBeam::module_md5() produces the same 16 bytes.
+        // -----------------------------------------------------------------
+        if let Some(md5_term) = get("module_md5") {
+            // bin_to_hex/1 in the probe emits each byte as a 2-char list
+            // [HiNibble, LoNibble], so the MD5 arrives as a list of 16
+            // 2-char charlists. Flatten the outer list -> inner charlists
+            // -> chars to reconstruct the full 32-char hex string.
+            let oracle_hex = match &md5_term {
+                Term::List { elements, tail } if matches!(**tail, Term::Nil) => {
+                    let mut hex = String::with_capacity(32);
+                    for byte_pair in elements {
+                        match byte_pair {
+                            Term::List {
+                                elements: pair,
+                                tail,
+                            } if matches!(**tail, Term::Nil) && pair.len() == 2 => {
+                                for ch_term in pair {
+                                    match ch_term {
+                                        Term::SmallInteger(n) => hex.push(*n as char),
+                                        _ => panic!(
+                                            "[{desc}] module_md5 nibble not SmallInt: {ch_term:?}"
+                                        ),
+                                    }
+                                }
+                            }
+                            _ => panic!(
+                                "[{desc}] module_md5 byte pair has unexpected shape: {byte_pair:?}"
+                            ),
+                        }
+                    }
+                    hex
+                }
+                _ => panic!("[{desc}] module_md5 term has unexpected shape: {md5_term:?}"),
+            };
+            let our_bytes = parsed.module_md5();
+            let our_hex: String = our_bytes.iter().map(|b| format!("{b:02x}")).collect();
+            assert_eq!(
+                our_hex, oracle_hex,
+                "[{desc}] module_md5 mismatch: ours {our_hex}, oracle {oracle_hex}"
             );
         }
     }
