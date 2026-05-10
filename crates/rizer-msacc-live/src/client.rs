@@ -17,7 +17,7 @@ use crate::wire::{RpcEnvelope, encode_available_call, encode_start_call, encode_
 ///
 /// For `sample(duration)` the per-call deadline is
 /// `DEFAULT_RPC_TIMEOUT + duration`.
-const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(5);
+pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// A live connection to a remote BEAM node that snapshots microstate
 /// accounting via `msacc:available/0`, `msacc:start/1`, and
@@ -124,9 +124,7 @@ impl<A: Adapter> MsaccLive<A> {
         let duration_ms = duration_to_ms(duration);
         let start_env = encode_start_call(duration_ms);
 
-        // The deadline for start/1 must cover the blocking window.
-        let start_deadline = DEFAULT_RPC_TIMEOUT + duration;
-        let start_reply = self.run_rpc(start_env, start_deadline)?;
+        let start_reply = self.run_rpc(start_env, sample_start_timeout(duration))?;
         match &start_reply {
             Term::Atom(a) if a.as_str() == "true" => {}
             _ => {
@@ -200,24 +198,34 @@ fn decode_stats_reply(reply: Term) -> Result<MsaccData, MsaccLiveError> {
 // Internal helpers
 // ---------------------------------------------------------------------------
 
-/// Convert a `Duration` to milliseconds, saturating at `u64::MAX`.
-fn duration_to_ms(d: Duration) -> u64 {
-    // subsec_millis() truncates; add one if there are leftover nanos so we
-    // do not pass a shorter window than the consumer requested.
-    let ms = d.as_millis();
-    if ms > u64::MAX as u128 {
-        u64::MAX
-    } else {
-        ms as u64
-    }
+/// Compute the per-call `run_rpc` timeout for the `msacc:start/1` leg
+/// of a `sample(duration)` call. The remote BIF blocks for `duration`,
+/// so the deadline must include it on top of the base envelope budget;
+/// otherwise any window above `DEFAULT_RPC_TIMEOUT` would always trip
+/// `RpcTimeout`.
+///
+/// Used both by `sample()` (production) and by the window-arithmetic
+/// tests via `_internals`.
+pub fn sample_start_timeout(duration: Duration) -> Duration {
+    DEFAULT_RPC_TIMEOUT + duration
 }
 
-/// Compute the per-call deadline for a `sample` call.
+/// Convert a `Duration` to milliseconds, rounding up so any non-zero
+/// duration produces a non-zero ms value.
 ///
-/// The deadline is `now + DEFAULT_RPC_TIMEOUT + duration`. Exposed via
-/// `_internals` for the window-arithmetic unit test.
-pub fn sample_deadline(now: Instant, duration: Duration) -> Instant {
-    now + DEFAULT_RPC_TIMEOUT + duration
+/// `as_millis` truncates, which would silently turn a sub-millisecond
+/// window into a 0 ms `msacc:start(0)` call -- a useless measurement
+/// that bypasses the [`MsaccLiveError::InvalidWindow`] guard. Ceiling
+/// rounding keeps `sample(any_nonzero_duration)` consistent with the
+/// guard's intent.
+pub fn duration_to_ms(d: Duration) -> u64 {
+    let nanos = d.as_nanos();
+    let ms_u128 = nanos.div_ceil(1_000_000);
+    if ms_u128 > u64::MAX as u128 {
+        u64::MAX
+    } else {
+        ms_u128 as u64
+    }
 }
 
 fn send_msg<A: Adapter>(adapter: &mut A, msg: DistMessage) -> Result<(), MsaccLiveError> {
