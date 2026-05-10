@@ -1,0 +1,407 @@
+//! fprof fixtures + oracle + project-probe oracle (rizer-fprof,
+//! rizer-project-probe differential oracles)
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use serde::Serialize;
+
+use super::shared::{
+    otp_release, render_body, run_command, run_probe, write_oracle_file, xtask_dir,
+};
+
+// ===========================================================================
+// fprof fixtures + oracle (rizer-fprof differential oracle)
+// ===========================================================================
+
+const FPROF_FIXTURE_DIR_REL: &str = "crates/rizer-fprof/tests/fixtures";
+const FPROF_PROBE_REL: &str = "oracles/fprof/probe.erl";
+const FPROF_ORACLE_REL: &str = "../rizer-fprof/tests/fixtures/fprof_oracle.toml";
+
+const FPROF_FIXTURE_NAMES: &[&str] = &["prime-fold-typical"];
+
+/// Erlang escript that drives fprof to produce a trace file at
+/// the given destination path.
+const FPROF_GEN_ERL: &str = include_str!("../../oracles/fprof/gen.erl");
+
+pub fn gen_fprof_fixtures() -> Result<(), String> {
+    let xtask_dir = xtask_dir();
+    let workspace_root = xtask_dir
+        .parent()
+        .and_then(|p| p.parent())
+        .ok_or_else(|| {
+            "could not determine workspace root from xtask CARGO_MANIFEST_DIR".to_string()
+        })?
+        .to_path_buf();
+
+    let fixtures_dest = workspace_root.join(FPROF_FIXTURE_DIR_REL);
+    fs::create_dir_all(&fixtures_dest)
+        .map_err(|e| format!("creating {}: {e}", fixtures_dest.display()))?;
+
+    let release = otp_release()?;
+    let tmpdir = tempfile::tempdir().map_err(|e| format!("creating temp dir: {e}"))?;
+    let script_path = tmpdir.path().join("gen_fprof_fixtures.erl");
+    fs::write(&script_path, FPROF_GEN_ERL)
+        .map_err(|e| format!("writing fixture gen script: {e}"))?;
+
+    let scenarios: &[(&str, &str)] = &[("prime_fold_typical", "prime-fold-typical")];
+
+    for (scenario, dirname) in scenarios {
+        let dest_dir = fixtures_dest.join(dirname);
+        if dest_dir.exists() {
+            fs::remove_dir_all(&dest_dir)
+                .map_err(|e| format!("removing prior {}: {e}", dest_dir.display()))?;
+        }
+        fs::create_dir_all(&dest_dir)
+            .map_err(|e| format!("creating {}: {e}", dest_dir.display()))?;
+        let dest_file = dest_dir.join("fprof.trace");
+        let dest_str = dest_file
+            .to_str()
+            .ok_or_else(|| format!("non-UTF-8 dest path: {dest_file:?}"))?
+            .to_string();
+        eprintln!("gen-fprof-fixtures: generating {scenario} -> {dirname} ...");
+        let status = Command::new("escript")
+            .arg(&script_path)
+            .arg(scenario)
+            .arg(&dest_str)
+            .current_dir(tmpdir.path())
+            .status()
+            .map_err(|e| format!("spawning escript for {scenario}: {e}"))?;
+        if !status.success() {
+            return Err(format!(
+                "escript exited non-zero for scenario {scenario} (exit {})",
+                status.code().unwrap_or(-1)
+            ));
+        }
+    }
+
+    eprintln!(
+        "gen-fprof-fixtures: wrote {} fixtures to {} (OTP {release})",
+        scenarios.len(),
+        fixtures_dest.display(),
+    );
+    Ok(())
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind")]
+enum FprofOracleEntry {
+    #[serde(rename = "profile")]
+    Profile {
+        fixture: String,
+        event_count: u32,
+        tag_counts: Vec<(String, u32)>,
+        top_mfa_calls: Vec<(String, u32)>,
+    },
+}
+
+pub fn gen_fprof_oracle() -> Result<(), String> {
+    let xtask_dir = xtask_dir();
+    let workspace_root = xtask_dir
+        .parent()
+        .and_then(|p| p.parent())
+        .ok_or_else(|| {
+            "could not determine workspace root from xtask CARGO_MANIFEST_DIR".to_string()
+        })?
+        .to_path_buf();
+    let fixtures_dir = workspace_root.join(FPROF_FIXTURE_DIR_REL);
+    let probe = xtask_dir.join(FPROF_PROBE_REL);
+    let output = xtask_dir.join(FPROF_ORACLE_REL);
+
+    if !probe.exists() {
+        return Err(format!("probe not found at {}", probe.display()));
+    }
+
+    let release = otp_release()?;
+    let fixture_paths: Vec<PathBuf> = FPROF_FIXTURE_NAMES
+        .iter()
+        .map(|name| fixtures_dir.join(name).join("fprof.trace"))
+        .collect();
+    for path in &fixture_paths {
+        if !path.exists() {
+            return Err(format!(
+                "fprof fixture {} missing; run `cargo xtask gen-fprof-fixtures` first",
+                path.display()
+            ));
+        }
+    }
+    let stdin_lines: Vec<String> = fixture_paths
+        .iter()
+        .map(|p| {
+            p.to_str()
+                .ok_or_else(|| format!("non-UTF-8 path: {p:?}"))
+                .map(|s| s.to_string())
+        })
+        .collect::<Result<_, _>>()?;
+    let mut probe_cmd = Command::new("escript");
+    probe_cmd.arg(&probe);
+    let lines = run_probe(probe_cmd, &stdin_lines)?;
+
+    let entries: Vec<FprofOracleEntry> = fixture_paths
+        .iter()
+        .zip(&lines)
+        .map(|(p, line)| parse_fprof_oracle_line(p, line))
+        .collect::<Result<_, _>>()?;
+
+    let header = format!(
+        "# fprof_oracle.toml -- committed differential oracle for rizer-fprof\n\
+         #\n\
+         # DO NOT HAND-EDIT. Regenerate with:\n\
+         #   cargo xtask gen-fprof-fixtures\n\
+         #   cargo xtask gen-fprof-oracle\n\
+         #\n\
+         # OTP release: {release}\n\
+         # Probe:       crates/xtask/oracles/fprof/probe.erl\n\
+         # Fixtures:    crates/rizer-fprof/tests/fixtures/\n\
+         #\n\
+         # Schema:\n\
+         #   kind = \"profile\" -- one per fixture; fields:\n\
+         #     fixture, event_count,\n\
+         #     tag_counts: list of (tag-name, count) sorted by tag,\n\
+         #     top_mfa_calls: top 20 MFAs by call count, sorted lex.\n",
+    );
+
+    let count = entries.len();
+    let body = render_body(entries)?;
+    write_oracle_file(&output, &header, &body)?;
+    eprintln!(
+        "gen-fprof-oracle: wrote {count} oracle entries to {} (OTP {release})",
+        output.display()
+    );
+    Ok(())
+}
+
+fn parse_fprof_oracle_line(fixture_path: &Path, line: &str) -> Result<FprofOracleEntry, String> {
+    let parts: Vec<&str> = line.split('\t').collect();
+    if parts.len() < 2 {
+        return Err(format!(
+            "probe line too short for {}: {line:?}",
+            fixture_path.display()
+        ));
+    }
+    if let Some(rest) = parts[1].strip_prefix("error:") {
+        return Err(format!(
+            "probe error for {}: {rest}",
+            fixture_path.display()
+        ));
+    }
+    // Fixture name is the parent directory's basename, since each
+    // fixture lives at <fixture-name>/fprof.trace.
+    let fixture = fixture_path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .unwrap_or("unknown")
+        .to_string();
+    if parts[1] != "profile" || parts.len() < 5 {
+        return Err(format!(
+            "unrecognised fprof probe line for {}: {line:?}",
+            fixture_path.display()
+        ));
+    }
+    let event_count: u32 = parts[2]
+        .parse()
+        .map_err(|e| format!("event_count for {fixture}: {e}"))?;
+    let tag_counts =
+        parse_kv_list(parts[3]).map_err(|e| format!("tag_counts for {fixture}: {e}"))?;
+    let top_mfa_calls =
+        parse_kv_list(parts[4]).map_err(|e| format!("top_mfa_calls for {fixture}: {e}"))?;
+    Ok(FprofOracleEntry::Profile {
+        fixture,
+        event_count,
+        tag_counts,
+        top_mfa_calls,
+    })
+}
+
+/// Parse "key1=N1,key2=N2,..." into a Vec<(String, u32)> in
+/// the order the probe emitted them (which is already sorted).
+fn parse_kv_list(s: &str) -> Result<Vec<(String, u32)>, String> {
+    if s.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for entry in s.split(',') {
+        let (k, v) = entry
+            .split_once('=')
+            .ok_or_else(|| format!("entry missing `=`: {entry:?}"))?;
+        let n: u32 = v
+            .parse()
+            .map_err(|e| format!("non-integer count for {k:?}: {e}"))?;
+        out.push((k.to_string(), n));
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// gen-project-probe-oracle
+// ---------------------------------------------------------------------------
+
+/// Regenerate the rizer-project-probe differential oracle.
+///
+/// Runs `mix deps.tree --format=plain`, `rebar3 tree`, `gleam deps tree`, and
+/// `gleam deps list` against the fixture projects in
+/// `crates/rizer-project-probe/tests/fixtures/projects/` and writes verbatim
+/// stdout to the corresponding oracle files under
+/// `crates/rizer-project-probe/tests/fixtures/oracle/`.
+///
+/// Requires mix, rebar3, and gleam on PATH (pinned via `mise.toml`).
+pub fn gen_project_probe_oracle() -> Result<(), String> {
+    let xtask = xtask_dir();
+    let workspace_root = xtask
+        .parent()
+        .and_then(|p| p.parent())
+        .ok_or_else(|| {
+            "could not determine workspace root from xtask CARGO_MANIFEST_DIR".to_string()
+        })?
+        .to_path_buf();
+    let probe_dir = workspace_root.join("crates").join("rizer-project-probe");
+    let fixtures_dir = probe_dir.join("tests").join("fixtures");
+    let projects_dir = fixtures_dir.join("projects");
+    let oracle_dir = fixtures_dir.join("oracle");
+
+    std::fs::create_dir_all(&oracle_dir)
+        .map_err(|e| format!("could not create oracle dir: {e}"))?;
+
+    // Capture tool versions for provenance. Each tool prints version on its
+    // first line; we trim and embed it so a reviewer reading an oracle file
+    // can see exactly which tool produced the body.
+    let mix_version = run_command(Command::new("mix").arg("--version"), "mix")
+        .map(|s| s.lines().last().unwrap_or("unknown").trim().to_string())
+        .unwrap_or_else(|_| "unknown".into());
+    let rebar3_version = run_command(Command::new("rebar3").arg("--version"), "rebar3")
+        .map(|s| s.lines().next().unwrap_or("unknown").trim().to_string())
+        .unwrap_or_else(|_| "unknown".into());
+    let gleam_version = run_command(Command::new("gleam").arg("--version"), "gleam")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| "unknown".into());
+
+    // --- mix deps.tree ---
+    {
+        let mix_root = projects_dir.join("mix_demo");
+        eprintln!(
+            "gen-project-probe-oracle: running mix deps.tree in {}",
+            mix_root.display()
+        );
+        let out = std::process::Command::new("mix")
+            .args(["deps.tree", "--format=plain"])
+            .current_dir(&mix_root)
+            .output()
+            .map_err(|e| format!("failed to spawn mix: {e}"))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(format!("mix deps.tree failed: {stderr}"));
+        }
+        let body = String::from_utf8_lossy(&out.stdout);
+        let header = format!(
+            "# rizer-project-probe oracle: mix::deps.tree\n\
+# Tool: {mix_version}\n\
+# Captured against fixtures/projects/mix_demo/\n\
+# Regenerate via: cargo xtask gen-project-probe-oracle\n\
+#\n\
+# Body below is verbatim stdout (--format=plain).\n"
+        );
+        let contents = format!("{header}{body}");
+        std::fs::write(oracle_dir.join("mix_demo.deps_tree.txt"), contents)
+            .map_err(|e| format!("could not write mix oracle: {e}"))?;
+        eprintln!("gen-project-probe-oracle: wrote mix_demo.deps_tree.txt");
+    }
+
+    // --- rebar3 tree ---
+    {
+        let rebar3_root = projects_dir.join("rebar3_demo");
+        eprintln!(
+            "gen-project-probe-oracle: running rebar3 tree in {}",
+            rebar3_root.display()
+        );
+        let out = std::process::Command::new("rebar3")
+            .arg("tree")
+            .current_dir(&rebar3_root)
+            .output()
+            .map_err(|e| format!("failed to spawn rebar3: {e}"))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(format!("rebar3 tree failed: {stderr}"));
+        }
+        let body = String::from_utf8_lossy(&out.stdout);
+        let header = format!(
+            "# rizer-project-probe oracle: rebar3::tree\n\
+# Tool: {rebar3_version}\n\
+# Captured against fixtures/projects/rebar3_demo/\n\
+# Regenerate via: cargo xtask gen-project-probe-oracle\n\
+#\n\
+# Body below is verbatim stdout (ANSI codes and \\x{{NNNN}} Latin-1\n\
+# escapes preserved; the parser handles both).\n"
+        );
+        let contents = format!("{header}{body}");
+        std::fs::write(oracle_dir.join("rebar3_demo.tree.txt"), contents)
+            .map_err(|e| format!("could not write rebar3 oracle: {e}"))?;
+        eprintln!("gen-project-probe-oracle: wrote rebar3_demo.tree.txt");
+    }
+
+    // --- gleam deps tree ---
+    {
+        let gleam_root = projects_dir.join("gleam_demo");
+        eprintln!(
+            "gen-project-probe-oracle: running gleam deps tree in {}",
+            gleam_root.display()
+        );
+        let out = std::process::Command::new("gleam")
+            .args(["deps", "tree"])
+            .current_dir(&gleam_root)
+            .output()
+            .map_err(|e| format!("failed to spawn gleam (deps tree): {e}"))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(format!("gleam deps tree failed: {stderr}"));
+        }
+        let body = String::from_utf8_lossy(&out.stdout);
+        let header = format!(
+            "# rizer-project-probe oracle: gleam::deps tree\n\
+# Tool: {gleam_version}\n\
+# Captured against fixtures/projects/gleam_demo/\n\
+# Regenerate via: cargo xtask gen-project-probe-oracle\n\
+#\n\
+# Body below is verbatim stdout (real UTF-8 box-drawing characters).\n"
+        );
+        let contents = format!("{header}{body}");
+        std::fs::write(oracle_dir.join("gleam_demo.deps_tree.txt"), contents)
+            .map_err(|e| format!("could not write gleam tree oracle: {e}"))?;
+        eprintln!("gen-project-probe-oracle: wrote gleam_demo.deps_tree.txt");
+    }
+
+    // --- gleam deps list ---
+    {
+        let gleam_root = projects_dir.join("gleam_demo");
+        eprintln!(
+            "gen-project-probe-oracle: running gleam deps list in {}",
+            gleam_root.display()
+        );
+        let out = std::process::Command::new("gleam")
+            .args(["deps", "list"])
+            .current_dir(&gleam_root)
+            .output()
+            .map_err(|e| format!("failed to spawn gleam (deps list): {e}"))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(format!("gleam deps list failed: {stderr}"));
+        }
+        let body = String::from_utf8_lossy(&out.stdout);
+        let header = format!(
+            "# rizer-project-probe oracle: gleam::deps list\n\
+# Tool: {gleam_version}\n\
+# Captured against fixtures/projects/gleam_demo/\n\
+# Regenerate via: cargo xtask gen-project-probe-oracle\n\
+#\n\
+# Body below is verbatim stdout.\n"
+        );
+        let contents = format!("{header}{body}");
+        std::fs::write(oracle_dir.join("gleam_demo.deps_list.txt"), contents)
+            .map_err(|e| format!("could not write gleam list oracle: {e}"))?;
+        eprintln!("gen-project-probe-oracle: wrote gleam_demo.deps_list.txt");
+    }
+
+    eprintln!("gen-project-probe-oracle: done");
+    Ok(())
+}

@@ -1,0 +1,83 @@
+//! Oracle generation: drives canonical implementations against
+//! curated input sets and writes the committed oracle files.
+//!
+//! See ADR 0008 for the discipline. Per-language probe sources
+//! (`oracles/<crate>/probe.erl`, `probe.exs`, etc.) and curated
+//! input lists (`oracles/<crate>/inputs.toml`) live alongside this
+//! module so each language's logic stays in its own file.
+//!
+//! ## Structure
+//!
+//! Three things are genuinely shared across every oracle:
+//! generic input-TOML loading, probe-process orchestration
+//! (spawn + pipe stdin + collect stdout + check exit), and
+//! oracle-file writing (provenance header + serde TOML body +
+//! mkdir + write). Those live in `shared`. Each oracle module
+//! then has its own input schema, output schema, per-line parser,
+//! and provenance text -- the bits that genuinely differ.
+
+pub mod shared;
+
+mod app_resource;
+mod appup;
+mod atom;
+mod beam_format;
+mod cookie;
+mod core_erlang;
+mod cover;
+mod cprof;
+mod crashdump;
+mod dets;
+mod disk_log;
+mod elixir_module;
+mod epmd;
+mod eprof;
+mod erl_ast;
+mod erl_term;
+mod erldist;
+mod etf;
+mod ets_snapshot;
+mod fprof;
+mod gleam_cache;
+mod hcr_safety;
+mod instrument;
+mod mnesia;
+mod msacc;
+mod relup;
+mod rpc;
+mod spec;
+mod trace_events;
+mod ttb;
+mod xref;
+
+pub use app_resource::*;
+pub use appup::*;
+pub use atom::*;
+pub use beam_format::*;
+pub use cookie::*;
+pub use core_erlang::*;
+pub use cover::*;
+pub use cprof::*;
+pub use crashdump::*;
+pub use dets::*;
+pub use disk_log::*;
+pub use elixir_module::*;
+pub use epmd::*;
+pub use eprof::*;
+pub use erl_ast::*;
+pub use erl_term::*;
+pub use erldist::*;
+pub use etf::*;
+pub use ets_snapshot::*;
+pub use fprof::*;
+pub use gleam_cache::*;
+pub use hcr_safety::*;
+pub use instrument::*;
+pub use mnesia::*;
+pub use msacc::*;
+pub use relup::*;
+pub use rpc::*;
+pub use spec::*;
+pub use trace_events::*;
+pub use ttb::*;
+pub use xref::*;
