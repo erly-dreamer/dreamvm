@@ -94,16 +94,19 @@ silently is the failure mode this loop exists to prevent.
    chunk-boundary review is the discipline that drifts most
    easily; this question forces it to the surface every commit.
 
-   **Sub-agent briefs must require the chunked workflow
-   explicitly.** A brief that says "ship in chunks" without
-   spelling out *why* tends to collapse to a single feat
-   commit when the work is well-bounded. The collapse
-   forfeits chunk-boundary review entirely (Q9 only fires
-   between chunks; a single commit gives Q9 nothing to fire
-   between). When dispatching an implementation agent,
-   include the rationale: "ship in chunks even if the work
-   is bounded; loop.md Q9 is what catches design drift, and
-   it cannot fire on a single-commit landing."
+   **Crate buildouts ship as one commit, not many.** A new
+   crate's v0.1 (skeleton + parser + types + unit tests +
+   fixtures + oracle) is one commit -- it is easier to read
+   end-to-end than four-to-five fragmented chunks each
+   landing one slice. The chunk-boundary review still fires
+   correctly: it runs between the buildout commit and the
+   review-fix commit, and again between the review-fix and
+   the status-flip / docs-sync commit. Three distinct
+   commits, three Q9 transitions, one cohesive diff per
+   commit. Earlier guidance to fragment the buildout into
+   per-slice commits to give Q9 more transitions was
+   wrong -- it produced harder-to-read history without
+   improving review quality.
 
 **Closure**
 
