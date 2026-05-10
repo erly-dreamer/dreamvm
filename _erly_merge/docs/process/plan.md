@@ -274,10 +274,12 @@ runs.
   listening, but the application_controller's "running" set
   is populated slightly later. `rizer-app-runtime`'s realotp
   test added a polling helper (`wait_for_kernel_and_stdlib`)
-  to close the window. If a fourth crate needs it, lift to
-  `OtpFixture::wait_for_applications(&[atom,...])` -- could
-  ride along in a future `rizer-otp-harness` change if the
-  trigger fires.
+  to close the window. Lift to
+  `OtpFixture::wait_for_applications(&[atom,...])` on the
+  second crate that hits the application_controller running-
+  set race specifically -- not a generic "fourth realotp
+  consumer" trigger. The race is app-controller-specific;
+  unrelated harness flakes do not count.
 
 Crate-specific open questions live in the *Open questions*
 section of each crate's scope doc under `docs/crates/`. Pull

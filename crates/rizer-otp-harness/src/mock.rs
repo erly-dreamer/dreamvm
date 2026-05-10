@@ -108,6 +108,18 @@ impl Adapter for MockAdapter {
         Ok(())
     }
 
+    /// Diverges from real `Adapter` impls: never blocks. When the reply
+    /// queue is empty (or no `RegSend` has been seen yet), returns
+    /// `Ok(vec![])` immediately rather than waiting for `timeout` to
+    /// elapse. Consumers' `drive_pending`-style loops are expected to
+    /// enforce their own deadlines via `Instant::now()` checks; this
+    /// matches how the consumers already use the trait against a real
+    /// `DistConnection` (where `poll` *does* block).
+    ///
+    /// Tests that want to assert "no reply" behaviour should still pass
+    /// a small `timeout` and rely on the consumer's deadline accounting
+    /// to surface the timeout error; the adapter itself returning early
+    /// is a feature, not a contract violation.
     fn poll(&mut self, _timeout: Duration) -> Result<Vec<DistEvent>, MockError> {
         let Some(reply_term) = self.replies.pop_front() else {
             return Ok(vec![]);
