@@ -173,3 +173,50 @@ proptest! {
         }
     }
 }
+
+proptest! {
+    /// AtomHints must have no false negatives: if an atom appears in a
+    /// term-decoded section's body, `sections_containing_atom(name)`
+    /// must return that section. False positives are acceptable per the
+    /// bloom-filter design; a regression in the hash function or scan
+    /// logic would surface here as a missing hit.
+    ///
+    /// We construct a dump that injects a known atom name into a
+    /// `=proc_dictionary` body using the crash-dump's text format
+    /// (`A<hex_len>:<name>`), parse it, and assert the section is
+    /// returned by `sections_containing_atom`.
+    #[test]
+    fn atom_hints_no_false_negatives(
+        atom_name in "[a-zA-Z][a-zA-Z0-9_]{0,30}"
+    ) {
+        let dump = format!(
+            "=erl_crash_dump:0.5\n\
+             Mon Jan  1 00:00:00 2025\n\
+             Slogan: test\n\
+             System version: Erlang/OTP 28\n\
+             Atoms: 1\n\
+             Calling Thread: scheduler:1\n\
+             =no_distribution\n\
+             =memory\n\
+             total: 100\n\
+             =atoms\n\
+             nonode@nohost\n\
+             =proc_dictionary:<0.42.0>\n\
+             A{len:X}:{name}\n\
+             =end\n",
+            len = atom_name.len(),
+            name = atom_name,
+        );
+        let bytes = dump.as_bytes();
+        let cd = from_bytes(bytes).expect("constructed dump should parse");
+        let candidates: Vec<_> = cd.sections_containing_atom(&atom_name).collect();
+        // The proc_dictionary section's body contains the atom token; the
+        // bloom filter must include it.
+        prop_assert!(
+            candidates.iter().any(|s| s.tag == "proc_dictionary"),
+            "sections_containing_atom({:?}) missed the proc_dictionary that \
+             contains it -- false negative regression",
+            atom_name,
+        );
+    }
+}

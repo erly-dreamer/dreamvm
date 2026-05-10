@@ -542,3 +542,43 @@ code. Inline lambdas in escripts are the trap; the named
 worker module is the answer. See
 `crates/xtask/src/oracle.rs`'s `FPROF_GEN_ERL` /
 `EPROF_GEN_ERL` / `CPROF_GEN_ERL` for the canonical shape.
+
+## Why are `CrashDump`'s term-section fields empty by default?
+
+A reader looking at `dump.proc_heaps` after a successful
+`rizer_crashdump::from_bytes` and seeing an empty `Vec` will
+reasonably suspect the parse silently dropped the
+`=proc_heap:Pid` sections. It did not. Per `rizer-crashdump`'s
+*Notes on design choices* item 4 (lazy term-section decode),
+`from_bytes` does the cheap parse pass (header, atoms,
+processes, ports, ETS, schedulers, allocators, timers,
+stacks, funs, memory, distribution) and **deliberately skips**
+the term-decoded sections. The corresponding fields --
+`proc_heaps`, `proc_messages_list`, `proc_dictionaries`,
+`persistent_terms`, `binaries`, plus `literals: Option<...>`
+-- start empty as a "lazy by default" signal.
+
+The forcing function: a multi-GB crash dump on a memory-limited
+operator's machine. Eager term decoding can take seconds and
+multiply RAM use; lazy keeps `from_bytes` flat-cost so a TUI
+can open the dump and show a dashboard before deciding which
+heap the user wants to drill into.
+
+To populate, consumers call the matching method:
+- `cd.parse_proc_heap("<0.42.0>")` decodes one heap on demand.
+- `cd.iter_proc_heaps(|h| ...)` streams every heap via
+  callback (peak memory bounded to one heap at a time).
+- `cd.parse_persistent_terms()`, `cd.parse_literals()` decode
+  the singletons.
+- `cd.parse_binary("ADDR")`, `cd.iter_binaries(|b| ...)` for
+  refc binaries.
+- `cd.load_all_terms()` populates every field at once.
+
+The shape -- field-typed but empty-by-default -- chose
+field-on-struct over a separate `LoadedTerms` companion type
+because the engine in `rizer-crashdump-inspector` already
+constructs `CrashDump` literals with empty term fields and
+passes them through its conversion pipeline. Keeping the
+fields lets that consumer's pattern stay direct; the `parse_*`
+and `iter_*` methods lazily fill them when the consumer
+chooses.
