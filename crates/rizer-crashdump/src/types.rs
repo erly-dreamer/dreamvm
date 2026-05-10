@@ -437,7 +437,10 @@ pub struct LoadedModuleEntry {
     pub module: rizer_symbols::Atom,
     /// Bytes in the current version of the module's code.
     pub current_code_size: u64,
-    /// Bytes in the old version of the module's code, when present.
+    /// Bytes retained in the *old* code version when a module is mid hot
+    /// code load (the OTP "Old size:" line). `None` when the dump emitted
+    /// no `Old size:` line, which is the steady-state case for a module
+    /// without retained old code.
     pub old_code_size: Option<u64>,
 }
 
@@ -559,7 +562,9 @@ pub struct EtsTableEntry<'a> {
     pub table_type: &'a str,
     /// Number of objects in the table.
     pub size: u64,
-    /// Bytes consumed by the table.
+    /// Bytes consumed by the table. The dump emits this as `Words: <N>`;
+    /// we multiply by 8 (the BEAM's word size on every supported
+    /// platform) so consumers do not have to know the conversion.
     pub memory_bytes: u64,
     /// Protection level: "public", "protected", "private".
     pub protection: &'a str,

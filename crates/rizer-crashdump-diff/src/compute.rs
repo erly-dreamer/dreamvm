@@ -68,22 +68,27 @@ fn compute_memory_deltas<'a>(a: &CrashDump<'a>, b: &CrashDump<'a>) -> Vec<Memory
 
     all_keys
         .into_iter()
-        .map(|name| {
+        .filter_map(|name| {
             let bytes_a = a_map.get(name.as_str()).copied().unwrap_or(0);
             let bytes_b = b_map.get(name.as_str()).copied().unwrap_or(0);
             let delta = bytes_b as i64 - bytes_a as i64;
+            // Omit unchanged buckets so the identity property holds:
+            // diff(x, x).memory is empty.
+            if delta == 0 {
+                return None;
+            }
             let pct_change = if bytes_a > 0 {
                 Some((delta as f64 / bytes_a as f64) * 100.0)
             } else {
                 None
             };
-            MemoryCategoryDelta {
+            Some(MemoryCategoryDelta {
                 name,
                 bytes_a,
                 bytes_b,
                 delta,
                 pct_change,
-            }
+            })
         })
         .collect()
 }
@@ -141,6 +146,11 @@ fn compute_heap_deltas<'a>(a: &CrashDump<'a>, b: &CrashDump<'a>) -> Vec<HeapDelt
         let heap_a = proc_a.heap_total_words;
         let heap_b = proc_b.heap_total_words;
         let delta = heap_b as i64 - heap_a as i64;
+        // Only surface processes whose heap actually changed. Zero-delta
+        // matched pairs are uninteresting and would break the identity property.
+        if delta == 0 {
+            continue;
+        }
         let pct_change = if heap_a > 0 {
             Some((delta as f64 / heap_a as f64) * 100.0)
         } else {
