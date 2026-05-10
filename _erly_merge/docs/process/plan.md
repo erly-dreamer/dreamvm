@@ -23,21 +23,23 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Pull the next phase-9.5 candidate.** Three trigger-and-collect
-adapters shipped (rizer-trace-live, rizer-instrument-live,
-rizer-msacc-live) plus the first runtime-only-query crate
-(rizer-process-info). Remaining live profilers
-(rizer-{c,e,f}prof-live) need start / stop / collect lifecycle
-ownership -- they flip per-process or per-MFA tracing state that
-requires Rust-side cleanup on Drop. Remaining runtime-only
-queries (rizer-system-info, rizer-pg, rizer-global,
-rizer-net-kernel, rizer-supervisor, rizer-app-runtime,
-rizer-persistent-term) follow process-info's pattern almost
-unchanged. The cluster-explorer pulls hardest on
-rizer-system-info next (VM-wide counters / scheduler load /
-memory breakdown); rizer-supervisor is the natural pairing for
-the cluster crate's existing tree-walk shape. Profiler
-lifecycles remain the deeper chunk.
+**Real-OTP test-fixture readiness helper crate (workspace
+test-only infra).** Five phase-9.5 / cluster crates now
+duplicate the EpmdGuard / OtpNodeGuard + fixed
+`thread::sleep(800ms)` pattern; the trigger to consolidate
+cleared two crates ago. The promoted *Open questions* entry
+calls this out -- land the helper before the next phase-9.5
+crate copies the pattern a sixth time. Test-only crate (not
+in the layer map; xtask-flavoured, like the planned
+`rizer-fixtures`); spawns / polls EPMD readiness via
+`epmd -names` or TCP connect with backoff; provides typed
+guards consumable from each crate's `tests/realotp.rs`.
+
+After the helper lands, pull the next phase-9.5 candidate;
+`rizer-system-info` is the natural pick (cluster-explorer
+pulls hardest on VM-wide counters / scheduler load / memory
+breakdown, and `rizer-process-info`'s *Open question* 2 names
+it as the prerequisite for per-item peer-OTP gating).
 
 Recently shipped:
 
