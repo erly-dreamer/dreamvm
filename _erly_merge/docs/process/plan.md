@@ -3,8 +3,10 @@
 The rolling-resolution plan. Detail decreases with distance from
 *Now*. Past items are pruned; the doc is forward-looking.
 
-Target: <=150 lines. Far-term sections stay short by design --
-detail in *Eventually* is a smell.
+Target: <=250 lines. Far-term sections stay short by design --
+detail in *Eventually* is a smell. The budget guards against
+dumping-ground use; losing genuinely useful detail to make a
+number is the wrong trade.
 
 See `loop.md` for how to update this file.
 
@@ -43,8 +45,8 @@ supported OTP range (incl. OTP 26 LTS); OTP 27+ session-based
 `trace:*` BIFs deferred-with-engineering-reason. Test strategy:
 golden-ETF recipe-encoding unit tests + integration test pair
 against mise-pinned OTP 28 (iterate-to-completion + explicit
-stop scenarios); no separate oracle file per ADR 0008
-adapter-crate carve-out. Implementation queued; next session
+stop scenarios); no separate oracle file per ADR 0016
+(adapter-crate oracle carve-out). Implementation queued; next session
 pulls v0.1 buildout into Now per ADR 0005.
 
 Recently shipped:

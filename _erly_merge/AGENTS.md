@@ -262,7 +262,7 @@ For deeper orientation (when designing or evaluating proposals):
    self-evident.
 5. `docs/by-design.md` for specific callouts.
 6. `docs/decisions/README.md` -> ADR index, then any ADRs
-   touching the area you are working on. ADRs 0001-0015 are the
+   touching the area you are working on. ADRs 0001-0016 are the
    current set; 0008 is the differential-testing / oracle
    discipline; 0009 amends ADR 0001's sibling clause to allow
    same-layer DAGs; 0010 amends ADR 0008 with the view-crate
@@ -273,7 +273,8 @@ For deeper orientation (when designing or evaluating proposals):
    / blake3 when they surface; 0014 adopts the optional-`serde`-
    feature pattern with `try_from`-validating deserialize for
    identity types; 0015 ratifies deferred-with-trigger
-   benchmarks at v0.1.
+   benchmarks at v0.1; 0016 amends ADR 0008 with the adapter-
+   crate oracle carve-out.
 7. `docs/design/00-overview.md` -> ecosystem vision, planned
    tiers.
 8. `docs/design/01-architecture.md` -> crate map and dataflow.
