@@ -1,7 +1,7 @@
 # rizer-instrument
 
-Status: anticipated
-Release: v0.1 (in flight)
+Status: ready
+Release: v0.1
 Layer: 3 (see xtask layer map; depends on `rizer-etf` and
 `rizer-symbols`)
 

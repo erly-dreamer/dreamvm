@@ -897,12 +897,30 @@ are accepted. Static parser; pairs with `rizer-msacc-live`
 **Consumer profile:** VM-internals observability tools,
 scheduler-analysis dashboards.
 
-### `rizer-instrument` (candidate)
+### `rizer-instrument` (shipped, v0.1)
 
-Reader for `instrument:allocations/0` and
-`instrument:carriers/0` outputs. Allocator profiling data;
-forensic-tool relevant for memory-pressure investigations.
-Static parser; pairs with `rizer-instrument-live` (phase 9.5).
+Reader for `instrument:allocations/0,1` and
+`instrument:carriers/0,1` outputs. Two parser entry points
+(`parse_allocations_*` / `parse_carriers_*`) since the BIFs
+return distinct shapes; `NotEnabled` surfaced as a typed error
+variant for the documented `{error, not_enabled}` path so
+callers enable allocator types and retry rather than string-
+matching detail fields. `AllocationOrigin` is a four-arm union
+(atom / mfa / pid / port) covering every `flags` combination
+documented at `instrument.erl:172`. Block-type and allocator-
+type atoms are open-set `Atom` (new entries land in nearly
+every OTP minor release per `erl_alloc.types`). Three real
+fixtures generated under `+Muatags true` against the mise-
+pinned OTP 28: `allocations-default`, `allocations-narrow`
+(narrower histogram width), `carriers-default`. Differential
+oracle (ADR 0008) compares structural shape -- histogram
+dimensions (uniform-width-asserted), block-type / allocator-
+type atom sets, lower-bounded counts, unscanned-bytes
+presence flag -- since absolute counter / size values drift
+run-to-run with NIF lazy-load and allocator carrier churn.
+29 unit tests across happy paths, every error variant, ETF
+round-trip, Pid / Port / Mfa origin variants, and proptest-
+driven arbitrary-bytes-never-panic.
 
 **Depends on:** `rizer-etf`, `rizer-symbols`.
 
@@ -1195,7 +1213,7 @@ crates. See that section for scope and consumer profiles.
 | `rizer-app-src`                | 3    | 9     | candidate   |
 | `rizer-beam-disasm`            | 2    | 9     | candidate   |
 | `rizer-msacc`                  | 3    | 9     | shipped     |
-| `rizer-instrument`             | 3    | 9     | candidate   |
+| `rizer-instrument`             | 3    | 9     | shipped     |
 | `rizer-cprof-live`             | 5    | 9.5   | candidate   |
 | `rizer-eprof-live`             | 5    | 9.5   | candidate   |
 | `rizer-fprof-live`             | 5    | 9.5   | candidate   |

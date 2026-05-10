@@ -25,6 +25,23 @@ See `loop.md` for how to update this file.
 
 Recently shipped:
 
+- rizer-instrument v0.1 (`instrument:allocations/0,1` and
+  `instrument:carriers/0,1` ETF reader). Layer 3; depends on
+  rizer-etf and rizer-symbols. Two parser entry points
+  (allocations vs carriers); `NotEnabled` surfaced as a typed
+  error for the documented `{error, not_enabled}` path.
+  `AllocationOrigin` four-arm union (atom / mfa / pid / port)
+  covering all `flags` combinations from `instrument.erl:172`.
+  Open-set Atom for block_type and allocator_type per the
+  `erl_alloc.types` reality. Three real fixtures captured under
+  `+Muatags true` against the mise-pinned OTP 28; ADR 0008
+  oracle is drift-tolerant: histogram dimensions exact,
+  histogram-width uniformity asserted across every tuple,
+  block-type / allocator-type atom sets exact, counts compared
+  as lower bound (NIF lazy-load + carrier churn drift them),
+  `unscanned_seen` boolean rather than absolute bytes. 29 unit
+  tests + oracle. Status: ready.
+
 - rizer-msacc v0.1 (`erlang:statistics(microstate_accounting)`
   / `msacc:stats/0,2` ETF reader). Layer 3; depends on rizer-etf
   and rizer-symbols. Two-form acceptance (`msacc_data` raw +
@@ -82,8 +99,8 @@ rizer-elixir-ast, rizer-project-lock.
 
 - Static format coverage: rizer-app-src (.app.src),
   rizer-beam-disasm (BEAM Code chunk -- the largest single
-  gap, multi-week chunk), rizer-instrument. rizer-cover and
-  rizer-msacc shipped at v0.1.
+  gap, multi-week chunk). rizer-cover, rizer-msacc, and
+  rizer-instrument shipped at v0.1.
 - Phase 9.5 live family: redbug-style live tracing
   (rizer-trace-live), live profiler triggers
   (rizer-{c,e,f}prof-live, rizer-msacc-live,
