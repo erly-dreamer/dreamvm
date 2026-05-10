@@ -43,7 +43,7 @@ pub fn analyze<'a>(
     for parsed in modules {
         // beam-format's parse gate guarantees a non-empty atom table; an
         // empty one would be a framework-invariant violation, which per
-        // CLAUDE.md is a panic, not a typed error to the consumer.
+        // AGENTS.md is a panic, not a typed error to the consumer.
         let name = parsed
             .atoms()
             .first()

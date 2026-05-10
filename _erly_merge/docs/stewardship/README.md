@@ -15,7 +15,7 @@ directions that are explicitly out of scope. They should outlive
 any particular finding, proposal, or working pass.
 
 A dense summary of every doc in this directory lives in the
-project's top-level `CLAUDE.md` "Stewardship" section. The files
+project's top-level `AGENTS.md` "Stewardship" section. The files
 below are the authority on each axis when an axis is in play.
 
 ## Layout

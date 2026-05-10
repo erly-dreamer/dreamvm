@@ -113,7 +113,7 @@ each crate adapts the schema to its domain.
   commit both changes. This keeps the oracle and the test driver in
   sync.
 - New crates do not ship without an oracle if they touch a format
-  or protocol. The common pitfalls section in `CLAUDE.md` names
+  or protocol. The common pitfalls section in `AGENTS.md` names
   this explicitly.
 
 ## What this does not say
