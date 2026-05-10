@@ -197,14 +197,11 @@ runs.
   HighLevel + LowLevel + a sum) earns its place when
   rizer-hcr-safety confirms which representation
   consumers prefer. Not earned at v0.1.
-- **Deferred-benchmark ADR.** All three protocol crates and
-  most format crates v0.1-readied with workload-described
-  performance budgets and Criterion benchmarks deferred.
-  Pattern is consistent across most crates. ADR not yet
-  earned -- a future crate that breaks the pattern (must
-  measure at first release because a consumer's latency
-  budget forces it) is the contrast point that earns the
-  ADR.
+- ~~**Deferred-benchmark ADR.**~~ Resolved by ADR 0015.
+  Deferred-with-trigger Criterion benchmarks are accepted
+  for v0.1 readiness across cold paths and hot paths
+  without a consumer pressing the budget; the trigger has
+  to be specifically named in the scope doc.
 - ~~**MD5-deferral / hash-crate ADR.**~~ Resolved by ADR 0013.
   Workspace consensus: `md-5 = "0.10"` for MD5, `sha1` /
   `sha2` from RustCrypto when SHA surfaces, `blake3` for

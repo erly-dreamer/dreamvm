@@ -56,6 +56,13 @@ one that links the old.
   with construction invariants, no adapter crates for
   serializer choices. Selection rule for which crates adopt
   and how validation is preserved.
+- [0015](0015-deferred-benchmarks-at-v0.1.md) -- Criterion
+  benchmarks are not required for v0.1 readiness when the
+  deferral has an engineering reason that names the trigger.
+  Three shapes for the `Benchmarks:` field of a scope doc:
+  cold-path "don't be embarrassing", hot-path-deferred-with-
+  trigger, or measured. Trigger discipline is what
+  distinguishes principled deferral from "we forgot."
 
 ## Format
 
