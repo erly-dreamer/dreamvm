@@ -398,7 +398,7 @@ enforced on deserialize.
    but matches the adapter pattern when serialization opinions
    pile up). No commitment yet; the foundation crate stays
    neutral. Tracked upstream as
-   `~/projects/rizer-tools/docs/design/upstream-wishlist.md`
+   `~/projects/rizer-tools/docs/tools/rizer-crashdump/upstream-wishlist.md`
    SYM-001.
 2. **Pid construction from crash-dump text.** Crash dumps emit
    pids as `<0.id.serial>` with no node atom and no creation;

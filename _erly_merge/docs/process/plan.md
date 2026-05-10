@@ -85,6 +85,19 @@ rizer-elixir-ast, rizer-project-lock.
   rizer-crashdump-trigger (live trigger + capture, pairs
   with the resolver).
 
+**Multi-OTP fixture infrastructure** (xtask + CI lane).
+Shared engineering blocker for several deferred entries:
+rizer-trace-events / rizer-beam-format / rizer-crashdump
+pre-OTP-26 fixtures, rizer-crashdump-diff cross-OTP-version
+diff. Solution shape: `cargo xtask gen-<crate>-fixtures
+--otp <vsn>` driving `mise` toolchain switching, plus a
+multi-OTP CI lane that runs the fixture-regen probes
+against each pinned version. Single piece of infra unlocks
+multiple deferred entries simultaneously. Trigger: any one
+of the dependent deferred entries surfacing a real consumer
+need, or the maintainer deciding the cross-version coverage
+is overdue.
+
 **Serde adoption follow-ons** (per ADR 0014). The
 crashdump expansion landed `serde` features on
 rizer-symbols and rizer-crashdump. Cross-crate audit

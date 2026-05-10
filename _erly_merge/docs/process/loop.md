@@ -94,6 +94,17 @@ silently is the failure mode this loop exists to prevent.
    chunk-boundary review is the discipline that drifts most
    easily; this question forces it to the surface every commit.
 
+   **Sub-agent briefs must require the chunked workflow
+   explicitly.** A brief that says "ship in chunks" without
+   spelling out *why* tends to collapse to a single feat
+   commit when the work is well-bounded. The collapse
+   forfeits chunk-boundary review entirely (Q9 only fires
+   between chunks; a single commit gives Q9 nothing to fire
+   between). When dispatching an implementation agent,
+   include the rationale: "ship in chunks even if the work
+   is bounded; loop.md Q9 is what catches design drift, and
+   it cannot fire on a single-commit landing."
+
 **Closure**
 
 10. Are all answers above routed to a durable destination?

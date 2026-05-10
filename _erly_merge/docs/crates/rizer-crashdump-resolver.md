@@ -278,6 +278,16 @@ revisit triggers.
   on this single resolve") is engineering-bounded: the
   benchmark needed to set a sensible default does not exist
   yet. Lands when a UI consumer surfaces the need.
+- **Criterion benchmark suite.** Per the workspace deferred-
+  benchmark pattern. The performance budget above is
+  workload-described and the rizer-tools sibling bench
+  exercises a comparable workload at a comparable shape.
+  *Engineering reason:* a measured budget belongs in this
+  crate when the first UI consumer surfaces a render-latency
+  regression; adding the bench now risks committing to
+  numbers that diverge from the consumer's actual cost
+  surface. Lands when a UI consumer surfaces a measured
+  budget.
 - **Faithful hash-map trie reconstruction.** v0.1 surfaces
   `MapData::HashHead` / `MapData::HashNode` as the typed
   `ResolvedTerm::HashMapNode { elements }` marker -- consumers
@@ -362,12 +372,18 @@ own node's dump.
   HeapResolver bench in
   `rizer-tools/crates/rizer-crashdump-engine/benches/bench.rs`,
   which exercises a comparable workload at a comparable shape.
-- Benchmarks: a `criterion` bench against the
-  `with-many-processes` fixture earned at v0.1, measuring both
-  construction cost and per-resolve cost. The construction
-  bench asserts under 50ms for that fixture; the resolve bench
-  measures the median resolve latency across every
-  proc-dictionary entry in the dump.
+- Benchmarks: deferred at v0.1 per the workspace deferred-
+  benchmark pattern. The budget above is workload-described;
+  the comparable shape in
+  `rizer-tools/crates/rizer-crashdump-engine/benches/bench.rs`
+  serves as a sanity reference. *Engineering reason:* the
+  budget number (5ms construction, 1ms resolve) is defensible
+  from comparable workloads, but the right measured budget
+  comes from the first UI consumer that surfaces a render-
+  latency regression. Adding a `criterion` bench now without
+  a measured consumer budget would commit to numbers that
+  may not match the consumer's actual cost surface. Deferred
+  entry (below) carries the trigger.
 
 The resolver is on the UI-display path for crash-triage tools
 (cluster explorers rendering a process's mailbox); cold-path

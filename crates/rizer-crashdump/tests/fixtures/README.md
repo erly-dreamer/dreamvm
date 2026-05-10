@@ -56,3 +56,19 @@ fields in its oracle entry are plausible round numbers, not OTP-extracted values
 This limitation is a deliberate v0.1 trade-off. If a genuine cluster-dump
 fixture is substituted in the future (see above), regenerate the oracle to
 replace the hand-curated entry with an OTP-extracted one.
+
+## Heap-section coverage matrix
+
+Sibling crates that exercise heap-related sections (`=proc_heap`,
+`=literals`, `=binary`) -- `rizer-crashdump-resolver` and
+`rizer-crashdump-diff` -- get useful fixture coverage from
+`minimal.dump` and `with-many-processes.dump` only. `with-distribution.dump`
+has zero `=proc_heap` / `=literals` / `=binary` sections by construction
+(it is a synthetic distribution-only fixture, see above), so heap-related
+self-tests against it are vacuous (`diff(x, x)` is empty trivially because
+both sides have no heap data; resolver counts are 0/0/0/0).
+
+Future agents adding heap-shape tests must use `minimal.dump` or
+`with-many-processes.dump`. Adding heap data to `with-distribution.dump`
+requires either regenerating against a real cluster (steps above) or
+hand-extending the synthetic sections, neither of which is queued.
