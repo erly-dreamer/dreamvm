@@ -1,0 +1,135 @@
+//! Public value types: [`MsaccData`], [`MsaccThread`],
+//! [`MsaccKind`], [`MsaccThreadType`], [`MsaccState`],
+//! [`MsaccCounter`].
+
+use rizer_symbols::Atom;
+
+/// A parsed msacc result.
+///
+/// One [`MsaccThread`] per thread the runtime accounted for. Order
+/// follows the source term (which is the order
+/// `erlang:statistics(microstate_accounting)` returned).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MsaccData {
+    pub(crate) kind: MsaccKind,
+    pub(crate) threads: Vec<MsaccThread>,
+}
+
+impl MsaccData {
+    /// Form of the data: raw counters or percentage stats.
+    pub fn kind(&self) -> MsaccKind {
+        self.kind
+    }
+
+    /// All threads in source order.
+    pub fn threads(&self) -> &[MsaccThread] {
+        &self.threads
+    }
+}
+
+/// Which msacc form produced the data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MsaccKind {
+    /// Raw `erlang:statistics(microstate_accounting)` form. Counter
+    /// values are microseconds-since-reset.
+    Data,
+    /// Computed `msacc:stats/0,2` form. Counter values are
+    /// percentages, with a per-thread `system` field.
+    Stats,
+}
+
+/// One thread's accounting entry.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MsaccThread {
+    /// Thread category (scheduler, async, ...).
+    pub thread_type: MsaccThreadType,
+    /// Thread / scheduler identifier.
+    pub id: u32,
+    /// Per-thread system percentage. `Some` only when
+    /// [`MsaccData::kind`] is [`MsaccKind::Stats`].
+    pub system_percent: Option<f64>,
+    /// Per-state counter cells. Order follows the source map's
+    /// iteration order (which is hash-bucket order in OTP, not
+    /// guaranteed lex; consumers that want lex order sort
+    /// themselves).
+    pub counters: Vec<(MsaccState, MsaccCounter)>,
+}
+
+/// Thread categories per
+/// `lib/runtime_tools/src/msacc.erl::msacc_type/0` (line 130).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MsaccThreadType {
+    /// Auxiliary thread.
+    Aux,
+    /// Async thread (used by drivers and NIFs that opt into the
+    /// async thread pool).
+    Async,
+    /// Dirty CPU scheduler.
+    DirtyCpuScheduler,
+    /// Dirty I/O scheduler.
+    DirtyIoScheduler,
+    /// Poll thread.
+    Poll,
+    /// Normal scheduler.
+    Scheduler,
+}
+
+/// Microstates per
+/// `lib/runtime_tools/src/msacc.erl::msacc_state/0` (line 138).
+///
+/// Forward-compatible: state atoms not in the OTP 28 catalogue
+/// are preserved as [`MsaccState::Unknown`] rather than rejected.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum MsaccState {
+    /// Time spent inside the memory allocator.
+    Alloc,
+    /// Time inside the auxiliary thread.
+    Aux,
+    /// Time inside a built-in function.
+    Bif,
+    /// Time spent busy-waiting before going to sleep.
+    BusyWait,
+    /// Time inside the I/O check (poll) routines.
+    CheckIo,
+    /// Time executing emulator instructions outside other states.
+    Emulator,
+    /// Time inside ETS operations.
+    Ets,
+    /// Time spent in incremental garbage collection.
+    Gc,
+    /// Time spent in a fullsweep garbage collection.
+    GcFullsweep,
+    /// Time inside a NIF (native implemented function).
+    Nif,
+    /// Time the runtime could not classify into another state.
+    Other,
+    /// Time spent driving port operations.
+    Port,
+    /// Time spent sending messages.
+    Send,
+    /// Time the thread was sleeping.
+    Sleep,
+    /// Time spent processing timer events.
+    Timers,
+    /// State atom not in the OTP 28 catalogue. Preserved verbatim
+    /// for forward compatibility with future runtime additions.
+    Unknown(Atom),
+}
+
+/// One counter cell. The variant carried matches the surrounding
+/// [`MsaccData::kind`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum MsaccCounter {
+    /// Raw microseconds-since-reset for the state, from
+    /// `erlang:statistics(microstate_accounting)`.
+    Microseconds(u64),
+    /// `(thread_percent, system_percent)` from `msacc:stats/2`.
+    Percent {
+        /// Percent of the thread's accounted time spent in the
+        /// state.
+        thread: f64,
+        /// Percent of the entire system's accounted time spent in
+        /// the state on this thread.
+        system: f64,
+    },
+}

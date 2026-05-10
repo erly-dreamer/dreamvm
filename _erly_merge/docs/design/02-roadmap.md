@@ -877,13 +877,20 @@ dead-code analyzers operating below the AST level,
 hot-path inspection tools, anyone reverse-engineering a
 .beam without source.
 
-### `rizer-msacc` (candidate)
+### `rizer-msacc` (shipped, v0.1)
 
-Reader for `erlang:statistics(microstate_accounting)` output.
-Returns a structured proplist of per-thread / per-state
-counters; this crate decodes that into typed values. Static
-parser; pairs with `rizer-msacc-live` (phase 9.5) which
-triggers and collects.
+Reader for `msacc:stats/0,2` output (or any equivalent ETF
+blob). Note: `erlang:statistics(microstate_accounting)` (the
+lower-level BIF) returns threads without the `'$type'` wrapper
+the canonical type spec declares; callers serializing for this
+crate go through the `msacc:stats/_` public API per
+`lib/runtime_tools/src/msacc.erl` lines 100-102. Decodes the
+list-of-maps shape into typed `MsaccData` containing one
+`MsaccThread` per thread (scheduler / async / dirty CPU /
+dirty IO / aux / poll). Both raw (microsecond counters) and
+stats (percentage counters with per-thread system field) forms
+are accepted. Static parser; pairs with `rizer-msacc-live`
+(phase 9.5) which triggers and collects.
 
 **Depends on:** `rizer-etf`, `rizer-symbols`.
 
@@ -1187,7 +1194,7 @@ crates. See that section for scope and consumer profiles.
 | `rizer-cover`                  | 3    | 9     | shipped     |
 | `rizer-app-src`                | 3    | 9     | candidate   |
 | `rizer-beam-disasm`            | 2    | 9     | candidate   |
-| `rizer-msacc`                  | 3    | 9     | candidate   |
+| `rizer-msacc`                  | 3    | 9     | shipped     |
 | `rizer-instrument`             | 3    | 9     | candidate   |
 | `rizer-cprof-live`             | 5    | 9.5   | candidate   |
 | `rizer-eprof-live`             | 5    | 9.5   | candidate   |

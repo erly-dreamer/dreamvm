@@ -25,6 +25,20 @@ See `loop.md` for how to update this file.
 
 Recently shipped:
 
+- rizer-msacc v0.1 (`erlang:statistics(microstate_accounting)`
+  / `msacc:stats/0,2` ETF reader). Layer 3; depends on rizer-etf
+  and rizer-symbols. Two-form acceptance (`msacc_data` raw +
+  `msacc_stats` percentages) on the `'$type'` map key; rejects
+  the lower-level BIF's unwrapped form (canonical input is
+  through `msacc:stats/0,2`). Forward-compat: unknown state
+  atoms preserved as `MsaccState::Unknown(Atom)`; unknown
+  thread types rejected as InvalidShape (closed enum, 6
+  categories stable for years). ADR 0008 oracle compares
+  structural shape (kind, thread_count, type_histogram,
+  state_keys) -- counter values drift run-to-run; the unit
+  suite covers per-counter parsing with hand-built terms.
+  Status: ready.
+
 - `9e490aa` -> `c2204cc` rizer-cover v0.1 (.coverdata
   reader). Layer 3 view-crate; depends on rizer-etf and
   rizer-symbols only. Custom 1-byte-prefix-with-`{'$size',
@@ -68,8 +82,8 @@ rizer-elixir-ast, rizer-project-lock.
 
 - Static format coverage: rizer-app-src (.app.src),
   rizer-beam-disasm (BEAM Code chunk -- the largest single
-  gap, multi-week chunk), rizer-msacc, rizer-instrument.
-  rizer-cover shipped at v0.1.
+  gap, multi-week chunk), rizer-instrument. rizer-cover and
+  rizer-msacc shipped at v0.1.
 - Phase 9.5 live family: redbug-style live tracing
   (rizer-trace-live), live profiler triggers
   (rizer-{c,e,f}prof-live, rizer-msacc-live,

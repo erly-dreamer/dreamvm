@@ -254,6 +254,20 @@
 //!                              line). Writes `cover_oracle.toml` under
 //!                              `crates/rizer-cover/tests/fixtures/`. Requires OTP
 //!                              (`escript`) on PATH (pinned via `mise.toml`). See ADR 0008.
+//!   gen-msacc-fixtures         Regenerate the rizer-msacc fixture ETF files. Drives
+//!                              `erlang:system_flag(microstate_accounting, _)` plus a
+//!                              deterministic 16-process workload, then captures
+//!                              `term_to_binary` of either
+//!                              `erlang:statistics(microstate_accounting)` (typical-data)
+//!                              or `msacc:stats(realtime, msacc:stats())` (typical-stats).
+//!                              Requires OTP (`escript`) on PATH.
+//!   gen-msacc-oracle           Regenerate the rizer-msacc differential oracle by driving
+//!                              `oracles/msacc/probe.erl` against each fixture. The probe
+//!                              decodes via `binary_to_term/1` and emits structural shape
+//!                              (kind, thread_count, type_histogram, state_keys) -- counter
+//!                              VALUES drift run-to-run and are not compared. Writes
+//!                              `msacc_oracle.toml` under `crates/rizer-msacc/tests/fixtures/`.
+//!                              Requires OTP (`escript`) on PATH. See ADR 0008.
 
 #![forbid(unsafe_code)]
 
@@ -317,6 +331,8 @@ fn main() {
         Some("gen-ets-snapshot-oracle") => exit_on_err(oracle::gen_ets_snapshot_oracle()),
         Some("gen-cover-fixtures") => exit_on_err(oracle::gen_cover_fixtures()),
         Some("gen-cover-oracle") => exit_on_err(oracle::gen_cover_oracle()),
+        Some("gen-msacc-fixtures") => exit_on_err(oracle::gen_msacc_fixtures()),
+        Some("gen-msacc-oracle") => exit_on_err(oracle::gen_msacc_oracle()),
         Some(unknown) => {
             eprintln!("unknown subcommand: {unknown}");
             usage();
@@ -353,6 +369,7 @@ fn usage() {
          gen-xref-fixtures, gen-xref-oracle, \
          gen-ets-snapshot-fixtures, gen-ets-snapshot-oracle, \
          gen-cover-fixtures, gen-cover-oracle, \
+         gen-msacc-fixtures, gen-msacc-oracle, \
          gen-crashdump-diff-fixtures, \
          gen-crashdump-resolver-fixtures"
     );
@@ -466,6 +483,7 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("rizer-cprof", 3),
         ("rizer-ets-snapshot", 3),
         ("rizer-cover", 3),
+        ("rizer-msacc", 3),
         // Layer 4: distribution state machine and application-protocol crates.
         // rizer-rpc is a same-layer DAG above rizer-erldist per ADR 0009.
         // rizer-spec-diff is a same-layer sibling: signature-level diff over

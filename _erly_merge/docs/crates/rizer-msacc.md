@@ -1,0 +1,347 @@
+# rizer-msacc
+
+Status: ready
+Release: v0.1
+Layer: 3 (see xtask layer map; depends on `rizer-etf` and
+`rizer-symbols`)
+
+## What this crate is
+
+A read-only decoder for the structured terms returned by
+`msacc:stats/0` (wrapped raw form) and `msacc:stats/2`
+(percentage form). msacc is OTP's microstate-
+accounting profiler: a built-in BEAM facility that counts
+microseconds each scheduler / async / poll / aux thread spends
+in named states (alloc, gc, sleep, port, ...). Like cprof, it
+returns its result in-process as an Erlang term -- there is no
+on-disk file format. To consume it post-mortem, callers
+serialise the term via `term_to_binary/1` and persist the bytes;
+this crate decodes those bytes (or any equivalent ETF-encoded
+term, or a pre-decoded `rizer_etf::Term`) into typed
+[`MsaccData`] values.
+
+This is the fourth profiler-format crate, completing the
+eprof / fprof / cprof / msacc family. Forcing function:
+consumers building thread-state regression detectors,
+scheduler-pressure dashboards, or per-state busy-wait audits
+want to read archived msacc outputs without re-running msacc or
+driving an Erlang shell.
+
+References:
+`~/github/erlang/otp/lib/runtime_tools/src/msacc.erl` (lines
+98-140 are the canonical type definitions: `msacc_data`,
+`msacc_data_thread`, `msacc_data_counters`, `msacc_stats`,
+`msacc_stats_thread`, `msacc_stats_counters`, `msacc_type`,
+`msacc_id`, `msacc_state`).
+
+Oracle posture follows ADR 0008. The differential oracle pins
+the parser's output for a curated set of fixtures. The probe
+escript drives msacc against deterministic workloads, captures
+`term_to_binary(Result)` bytes, decodes them via OTP's
+`binary_to_term/1`, and emits a TOML reduction the parser is
+collapsed against. Comparison is exact-equal on integer counts
+(raw form is microseconds-since-reset; for a fixed workload the
+values are not bit-stable across runs, so the oracle compares
+*shape* -- thread count by type, state-key set, all-counters-
+non-negative -- rather than absolute counter values).
+
+## Scope
+
+Two surfaces: an ETF-bytes parser and a pre-decoded
+`rizer_etf::Term` parser. Both forms (`msacc_data` and
+`msacc_stats`) are accepted; the parser disambiguates on the
+`'$type'` map key.
+
+### Public API
+
+```text
+// ----- entry points ------------------------------------------------
+
+/// Parse ETF-encoded bytes (with the 131 version prefix) of an
+/// msacc result term. Same as decoding the bytes into a
+/// [`rizer_etf::Term`] and calling [`parse_term`]. Pure;
+/// never panics on user input.
+pub fn parse_bytes(bytes: &[u8]) -> Result<MsaccData, MsaccError>;
+
+/// Parse a pre-decoded [`rizer_etf::Term`]. Suitable for callers
+/// who already drove `rizer-etf` themselves.
+pub fn parse_term(term: rizer_etf::Term) -> Result<MsaccData, MsaccError>;
+
+// ----- types -------------------------------------------------------
+
+/// A parsed msacc result.
+///
+/// One [`MsaccThread`] per thread the runtime accounted for.
+/// Order follows the source term (which is the order
+/// `erlang:statistics/1` returned).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MsaccData {
+    /// Form of the data: raw counters or percentage stats.
+    kind: MsaccKind,
+    /// One entry per thread.
+    threads: Vec<MsaccThread>,
+}
+
+impl MsaccData {
+    pub fn kind(&self) -> MsaccKind;
+    pub fn threads(&self) -> &[MsaccThread];
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MsaccKind {
+    /// Raw `erlang:statistics(microstate_accounting)` form;
+    /// counters are microseconds.
+    Data,
+    /// Computed `msacc:stats/0,2` form; counters are
+    /// percentages with a per-thread system field.
+    Stats,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MsaccThread {
+    pub thread_type: MsaccThreadType,
+    pub id: u32,
+    /// Present only when `kind == Stats`. The per-thread system
+    /// percentage, computed by `msacc:stats/2`.
+    pub system_percent: Option<f64>,
+    /// Per-state counters. The value type carries either raw
+    /// microseconds (`Data` kind) or the `(thread, system)`
+    /// percentage pair (`Stats` kind).
+    pub counters: Vec<(MsaccState, MsaccCounter)>,
+}
+
+/// Thread categories per `msacc:msacc_type/0` (lib/runtime_tools/
+/// src/msacc.erl line 130).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MsaccThreadType {
+    Aux,
+    Async,
+    DirtyCpuScheduler,
+    DirtyIoScheduler,
+    Poll,
+    Scheduler,
+}
+
+/// Microstate per `msacc:msacc_state/0` (lib/runtime_tools/
+/// src/msacc.erl line 138). Forward-compatible: unknown states
+/// are preserved as `Other(Atom)` rather than rejected.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum MsaccState {
+    Alloc,
+    Aux,
+    Bif,
+    BusyWait,
+    CheckIo,
+    Emulator,
+    Ets,
+    Gc,
+    GcFullsweep,
+    Nif,
+    Other,
+    Port,
+    Send,
+    Sleep,
+    Timers,
+    /// State name not in the OTP 28 catalogue. Preserved for
+    /// forward-compatibility with future runtime additions.
+    Unknown(Atom),
+}
+
+/// One counter cell. Type depends on which msacc form produced
+/// the term.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MsaccCounter {
+    /// Raw microseconds, from `erlang:statistics(microstate_accounting)`.
+    Microseconds(u64),
+    /// `(thread_percent, system_percent)` from `msacc:stats/2`.
+    Percent { thread: f64, system: f64 },
+}
+
+// ----- error type --------------------------------------------------
+
+#[derive(Debug, thiserror::Error)]
+pub enum MsaccError {
+    #[error("ETF decode failed: {0}")]
+    Etf(rizer_etf::DecodeError),
+
+    #[error("invalid msacc shape: {detail}")]
+    InvalidShape { detail: String },
+
+    #[error("invalid integer in {field}: {detail}")]
+    InvalidInteger { field: &'static str, detail: String },
+
+    #[error("invalid float in {field}: {detail}")]
+    InvalidFloat { field: &'static str, detail: String },
+}
+```
+
+### Format details (precise)
+
+**Top-level shape.** A proper list of maps. Each map carries:
+
+- `'$type'`: atom `msacc_data` or `msacc_stats`. **Required;**
+  `erlang:statistics(microstate_accounting)` (the lower-level
+  BIF) does *not* emit this key -- callers serializing for this
+  crate must go through `msacc:stats/0,2` (the documented public
+  API per `lib/runtime_tools/src/msacc.erl` lines 100-102) to
+  get the canonical wrapped form. Determines
+  the counter shape across the rest of the map.
+- `type`: atom -- one of `aux`, `async`, `dirty_cpu_scheduler`,
+  `dirty_io_scheduler`, `poll`, `scheduler`.
+- `id`: non-negative integer (thread / scheduler ID).
+- `counters`: map of state-atom to counter-value. State atoms
+  are drawn from the OTP 28 catalogue (15 entries); unknown
+  atoms are preserved as `MsaccState::Unknown(Atom)`.
+- `system` (only when `'$type'` is `msacc_stats`): float. The
+  per-thread system percentage.
+
+The parser mixes `msacc_data` and `msacc_stats` *threads*
+within the same list permissively only if every thread agrees
+on `'$type'` -- a heterogeneous list is rejected as
+`MsaccError::InvalidShape` since it has no defined OTP origin.
+
+**Counter shape (`msacc_data`).** Each `counters` value is a
+non-negative integer (microseconds). Values may exceed
+`u32::MAX` over a long-running workload; we use `u64`.
+
+**Counter shape (`msacc_stats`).** Each `counters` value is a
+2-key map `#{thread => float, system => float}`. Floats may
+fall slightly outside `[0.0, 100.0]` due to rounding; the
+parser does not range-check them.
+
+## Out of scope
+
+### Out of domain
+
+- **msacc runtime control.** `msacc:start/0,1`, `msacc:stop/0`,
+  `msacc:reset/0`, `erlang:system_flag(microstate_accounting, _)`.
+  Read-only crate; control belongs to `rizer-msacc-live` (phase
+  9.5 candidate).
+- **Pretty-printing.** msacc's own `print/1,2,3` produces a
+  tabular representation; that is presentation work and lives
+  at the consumer.
+- **`msacc:to_file/1` text format.** msacc's text dump uses
+  `io_lib:format("~p.~n", ...)` and `file:consult/1` for
+  read-back. Decoding requires an Erlang term-text parser
+  (`rizer-erl-term` could be added as a dep), and the format
+  is rarely persisted -- ETF is the dominant carry-on-wire
+  shape. Out-of-domain at v0.1; may revisit if a consumer
+  surfaces.
+- **Salsa, async.** ADR 0002 / 0003.
+- **Logging.** Foundation crates return data; they do not log.
+
+### Deferred (with engineering reason)
+
+- **Cross-msacc-snapshot diffing.** Computing a delta between
+  two msacc captures (per-state delta-microseconds, per-thread
+  busy-wait drift) is the natural follow-on. *Engineering
+  reason:* not earned at v0.1; a `rizer-msacc-diff` view-crate
+  is the right shape but waits for a consumer's diff semantics
+  (paired-by-id vs aggregated-across-types) to be concrete.
+- **Criterion benchmarks.** Per the deferred-benchmark pattern.
+  *Engineering reason:* parse cost is dominated by ETF decode
+  of small terms; sibling profiler crates establish the
+  workload-described budget.
+
+## Definition of done for v0.1
+
+- `parse_bytes`, `parse_term`, `MsaccData`, `MsaccThread`,
+  `MsaccKind`, `MsaccThreadType`, `MsaccState`, `MsaccCounter`,
+  `MsaccError` implemented as documented.
+- Real-fixture corpus committed under
+  `crates/rizer-msacc/tests/fixtures/`:
+  - **typical-data/**: ETF bytes of
+    `erlang:statistics(microstate_accounting)` after a
+    deterministic workload exercising each scheduler.
+  - **typical-stats/**: ETF bytes of
+    `msacc:stats(realtime, msacc:stats())` for the same
+    workload.
+- Differential oracle (ADR 0008) at
+  `crates/rizer-msacc/tests/fixtures/msacc_oracle.toml`,
+  generated by `cargo xtask gen-msacc-oracle` driving
+  `crates/xtask/oracles/msacc/probe.erl`. The probe decodes
+  each fixture's ETF bytes via OTP's `binary_to_term/1` and
+  emits a TOML reduction: per-fixture `kind`, `thread_count`,
+  thread-type histogram, state-key set, and (for `Data` kind)
+  total microseconds across all threads. Counter-value-stable
+  comparison is not in scope (microseconds drift run-to-run);
+  the oracle compares shape and totals.
+- Per-error-variant unit tests using hand-built
+  `rizer_etf::Term` values.
+- Property test (proptest): `parse_bytes` never panics on
+  arbitrary bytes.
+- Layer 3 entry in `crates/xtask/src/main.rs::layer_map`.
+- xtask subcommands `gen-msacc-fixtures`, `gen-msacc-oracle`
+  with usage strings.
+- All five gates green.
+- Scope-doc Status set to `ready` and the per-crate at-a-
+  glance row in `02-roadmap.md` updated.
+
+## Trust model
+
+Same as the other profiler crates: user-supplied ETF bytes from
+the user's own msacc recording. Same-access caveat. ETF decode
+errors map to `MsaccError::Etf` without panicking.
+
+## Performance budget
+
+Workload: post-mortem inspection of an msacc snapshot. Typical
+sizes range from a few KB (small system, single-scheduler) to
+~50KB (multi-core box). Budget: linear in input bytes; memory
+is O(threads * states) which is bounded by the runtime's
+thread count times 15 states. "Don't be embarrassing": a 50KB
+ETF blob parses in under 10ms on a modern host. Cold path;
+benchmarks deferred.
+
+## Test strategy
+
+- **Unit tests.** Per-error-variant tests using hand-built
+  `rizer_etf::Term` values; per-shape tests for `Data` vs
+  `Stats`; mixed-shape rejection; unknown-state preservation
+  via `MsaccState::Unknown`.
+- **Real fixtures.** Two committed ETF blobs generated by
+  `oracles/msacc/probe.erl` against the pinned OTP toolchain
+  (two-step `gen-msacc-fixtures` / `gen-msacc-oracle`).
+- **Differential oracle.** Per ADR 0008. Probe decodes ETF via
+  `binary_to_term/1` and emits the same comparison shape as
+  the parser produces.
+- **Property tests.** `proptest`: arbitrary bytes never panic
+  for `parse_bytes`.
+
+## Runtime stance
+
+Layer 3 composition crate. `parse_bytes` is sans-io;
+`parse_term` is pure. No tokio, no async-std, no salsa. Std-
+only at the public surface plus `rizer-etf`, `rizer-symbols`,
+`thiserror`. `#![forbid(unsafe_code)]`.
+
+## Open questions
+
+1. **State-name forward compatibility.** OTP 28 declares 15
+   states; OTP 21 declared 13. The parser preserves unknown
+   atoms as `MsaccState::Unknown(Atom)` for forward-compat;
+   this means a consumer iterating known states will silently
+   skip new ones. Documented; consumers wanting full
+   visibility iterate the entire `counters` vector.
+2. **Heterogeneous-list rejection.** Mixing `msacc_data` and
+   `msacc_stats` threads in one list is rejected. OTP itself
+   never produces such a list; the rejection is a sanity gate,
+   not a permissive forward-compat path.
+
+## Notes on design choices
+
+- **Separate enum variants for Data vs Stats counter values.**
+  The two forms share metadata but differ in counter shape;
+  forcing a single counter type would either lose precision
+  (truncating microseconds to f64) or lose semantics (wrapping
+  percentages in a microseconds-shaped field). The
+  `MsaccCounter` enum keeps the shapes honest.
+- **`Vec<(MsaccState, MsaccCounter)>` rather than HashMap.**
+  Order from the source term is preserved. A consumer that
+  needs constant-time lookup builds a HashMap themselves.
+- **`u64` for microseconds.** `non_neg_integer()` has no upper
+  bound in Erlang; `u64` accommodates a thread that has been
+  in one state for >584 millennia. Practical headroom.
+- **`f64` for percentages.** OTP's float representation is
+  64-bit IEEE 754 throughout; matching here avoids precision
+  loss on round-trip.

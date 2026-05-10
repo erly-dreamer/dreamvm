@@ -1,0 +1,303 @@
+//! Unit tests for rizer-msacc.
+
+use std::str::FromStr;
+
+use rizer_etf::{EtfFloat, Term, encode_with_prefix};
+use rizer_msacc::{MsaccCounter, MsaccData, MsaccError, MsaccKind, MsaccState, MsaccThreadType};
+use rizer_symbols::Atom;
+
+fn atom(s: &str) -> Atom {
+    Atom::from_str(s).expect("valid atom")
+}
+
+fn map(pairs: Vec<(Term, Term)>) -> Term {
+    Term::Map(pairs)
+}
+
+fn data_thread_term(thread_type: &str, id: i32, counters: Vec<(&str, i32)>) -> Term {
+    let counter_pairs: Vec<(Term, Term)> = counters
+        .into_iter()
+        .map(|(k, v)| (Term::Atom(atom(k)), Term::Integer(v)))
+        .collect();
+    map(vec![
+        (Term::Atom(atom("$type")), Term::Atom(atom("msacc_data"))),
+        (Term::Atom(atom("type")), Term::Atom(atom(thread_type))),
+        (Term::Atom(atom("id")), Term::Integer(id)),
+        (Term::Atom(atom("counters")), map(counter_pairs)),
+    ])
+}
+
+fn stats_thread_term(
+    thread_type: &str,
+    id: i32,
+    system_pct: f64,
+    counters: Vec<(&str, f64, f64)>,
+) -> Term {
+    let counter_pairs: Vec<(Term, Term)> = counters
+        .into_iter()
+        .map(|(k, t, s)| {
+            (
+                Term::Atom(atom(k)),
+                map(vec![
+                    (
+                        Term::Atom(atom("thread")),
+                        Term::Float(EtfFloat::try_from(t).unwrap()),
+                    ),
+                    (
+                        Term::Atom(atom("system")),
+                        Term::Float(EtfFloat::try_from(s).unwrap()),
+                    ),
+                ]),
+            )
+        })
+        .collect();
+    map(vec![
+        (Term::Atom(atom("$type")), Term::Atom(atom("msacc_stats"))),
+        (Term::Atom(atom("type")), Term::Atom(atom(thread_type))),
+        (Term::Atom(atom("id")), Term::Integer(id)),
+        (
+            Term::Atom(atom("system")),
+            Term::Float(EtfFloat::try_from(system_pct).unwrap()),
+        ),
+        (Term::Atom(atom("counters")), map(counter_pairs)),
+    ])
+}
+
+fn proper_list(elements: Vec<Term>) -> Term {
+    if elements.is_empty() {
+        Term::Nil
+    } else {
+        Term::List {
+            elements,
+            tail: Box::new(Term::Nil),
+        }
+    }
+}
+
+#[test]
+fn empty_list_decodes_to_empty_data() {
+    let term = Term::Nil;
+    let data = rizer_msacc::parse_term(term).unwrap();
+    assert!(data.threads().is_empty());
+    // Default kind for an empty list is Data; documented in parse.rs.
+    assert_eq!(data.kind(), MsaccKind::Data);
+}
+
+#[test]
+fn single_data_thread_decodes() {
+    let term = proper_list(vec![data_thread_term(
+        "scheduler",
+        0,
+        vec![("emulator", 12345), ("sleep", 67890)],
+    )]);
+    let data = rizer_msacc::parse_term(term).unwrap();
+    assert_eq!(data.kind(), MsaccKind::Data);
+    assert_eq!(data.threads().len(), 1);
+    let t = &data.threads()[0];
+    assert_eq!(t.thread_type, MsaccThreadType::Scheduler);
+    assert_eq!(t.id, 0);
+    assert_eq!(t.system_percent, None);
+    assert_eq!(t.counters.len(), 2);
+    let by_state: std::collections::HashMap<&MsaccState, &MsaccCounter> =
+        t.counters.iter().map(|(s, c)| (s, c)).collect();
+    assert_eq!(
+        by_state.get(&MsaccState::Emulator),
+        Some(&&MsaccCounter::Microseconds(12345))
+    );
+    assert_eq!(
+        by_state.get(&MsaccState::Sleep),
+        Some(&&MsaccCounter::Microseconds(67890))
+    );
+}
+
+#[test]
+fn single_stats_thread_decodes() {
+    let term = proper_list(vec![stats_thread_term(
+        "scheduler",
+        1,
+        25.0,
+        vec![("emulator", 50.0, 12.5), ("sleep", 50.0, 12.5)],
+    )]);
+    let data = rizer_msacc::parse_term(term).unwrap();
+    assert_eq!(data.kind(), MsaccKind::Stats);
+    let t = &data.threads()[0];
+    assert_eq!(t.system_percent, Some(25.0));
+    let emulator = t
+        .counters
+        .iter()
+        .find(|(s, _)| matches!(s, MsaccState::Emulator))
+        .unwrap();
+    match &emulator.1 {
+        MsaccCounter::Percent { thread, system } => {
+            assert_eq!(*thread, 50.0);
+            assert_eq!(*system, 12.5);
+        }
+        other => panic!("expected Percent, got {other:?}"),
+    }
+}
+
+#[test]
+fn multiple_threads_preserve_order() {
+    let term = proper_list(vec![
+        data_thread_term("scheduler", 0, vec![("emulator", 10)]),
+        data_thread_term("scheduler", 1, vec![("emulator", 20)]),
+        data_thread_term("aux", 0, vec![("aux", 30)]),
+    ]);
+    let data = rizer_msacc::parse_term(term).unwrap();
+    assert_eq!(data.threads().len(), 3);
+    assert_eq!(data.threads()[0].id, 0);
+    assert_eq!(data.threads()[0].thread_type, MsaccThreadType::Scheduler);
+    assert_eq!(data.threads()[1].id, 1);
+    assert_eq!(data.threads()[2].thread_type, MsaccThreadType::Aux);
+}
+
+#[test]
+fn heterogeneous_kinds_rejected() {
+    let term = proper_list(vec![
+        data_thread_term("scheduler", 0, vec![("emulator", 10)]),
+        stats_thread_term("scheduler", 1, 50.0, vec![("emulator", 100.0, 10.0)]),
+    ]);
+    let err = rizer_msacc::parse_term(term).unwrap_err();
+    match err {
+        MsaccError::InvalidShape { detail } => {
+            assert!(
+                detail.contains("heterogeneous"),
+                "unexpected detail: {detail}"
+            );
+        }
+        other => panic!("expected InvalidShape, got {other:?}"),
+    }
+}
+
+#[test]
+fn unknown_state_atom_preserved() {
+    let term = proper_list(vec![data_thread_term(
+        "scheduler",
+        0,
+        vec![("future_state_atom_42", 99)],
+    )]);
+    let data = rizer_msacc::parse_term(term).unwrap();
+    let t = &data.threads()[0];
+    match &t.counters[0].0 {
+        MsaccState::Unknown(a) => assert_eq!(a.as_str(), "future_state_atom_42"),
+        other => panic!("expected Unknown, got {other:?}"),
+    }
+}
+
+#[test]
+fn unknown_thread_type_rejected() {
+    let term = proper_list(vec![data_thread_term(
+        "future_thread_type",
+        0,
+        vec![("emulator", 1)],
+    )]);
+    let err = rizer_msacc::parse_term(term).unwrap_err();
+    match err {
+        MsaccError::InvalidShape { detail } => {
+            assert!(detail.contains("future_thread_type"), "{detail}");
+        }
+        other => panic!("expected InvalidShape, got {other:?}"),
+    }
+}
+
+#[test]
+fn missing_dollar_type_key_rejected() {
+    let term = proper_list(vec![map(vec![
+        (Term::Atom(atom("type")), Term::Atom(atom("scheduler"))),
+        (Term::Atom(atom("id")), Term::Integer(0)),
+        (Term::Atom(atom("counters")), Term::Map(vec![])),
+    ])]);
+    let err = rizer_msacc::parse_term(term).unwrap_err();
+    assert!(matches!(err, MsaccError::InvalidShape { .. }));
+}
+
+#[test]
+fn stats_missing_system_key_rejected() {
+    // msacc_stats thread without the top-level `system` key.
+    let term = proper_list(vec![map(vec![
+        (Term::Atom(atom("$type")), Term::Atom(atom("msacc_stats"))),
+        (Term::Atom(atom("type")), Term::Atom(atom("scheduler"))),
+        (Term::Atom(atom("id")), Term::Integer(0)),
+        (Term::Atom(atom("counters")), Term::Map(vec![])),
+    ])]);
+    let err = rizer_msacc::parse_term(term).unwrap_err();
+    match err {
+        MsaccError::InvalidShape { detail } => {
+            assert!(detail.contains("system"), "{detail}");
+        }
+        other => panic!("expected InvalidShape, got {other:?}"),
+    }
+}
+
+#[test]
+fn negative_id_rejected() {
+    let term = proper_list(vec![map(vec![
+        (Term::Atom(atom("$type")), Term::Atom(atom("msacc_data"))),
+        (Term::Atom(atom("type")), Term::Atom(atom("scheduler"))),
+        (Term::Atom(atom("id")), Term::Integer(-1)),
+        (Term::Atom(atom("counters")), Term::Map(vec![])),
+    ])]);
+    let err = rizer_msacc::parse_term(term).unwrap_err();
+    assert!(matches!(
+        err,
+        MsaccError::InvalidInteger {
+            field: "thread.id",
+            ..
+        }
+    ));
+}
+
+#[test]
+fn parse_bytes_round_trip_via_etf() {
+    // Encode a single-thread Data list, parse_bytes, verify shape.
+    let term = proper_list(vec![data_thread_term(
+        "scheduler",
+        0,
+        vec![("emulator", 100), ("sleep", 200)],
+    )]);
+    let bytes = encode_with_prefix(&term);
+    let data = rizer_msacc::parse_bytes(&bytes).unwrap();
+    assert_eq!(data.threads().len(), 1);
+}
+
+#[test]
+fn parse_bytes_etf_error_surfaces_typed() {
+    let bytes = vec![0xff, 0xff, 0xff]; // bogus; no version byte
+    let err = rizer_msacc::parse_bytes(&bytes).unwrap_err();
+    assert!(matches!(err, MsaccError::Etf(_)));
+}
+
+#[test]
+fn improper_top_list_rejected() {
+    let term = Term::List {
+        elements: vec![data_thread_term("scheduler", 0, vec![])],
+        tail: Box::new(Term::Atom(atom("not_nil"))),
+    };
+    let err = rizer_msacc::parse_term(term).unwrap_err();
+    assert!(matches!(err, MsaccError::InvalidShape { .. }));
+}
+
+mod prop {
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            cases: 1024,
+            ..ProptestConfig::default()
+        })]
+
+        #[test]
+        fn parse_bytes_does_not_panic(bytes in prop::collection::vec(any::<u8>(), 0..512)) {
+            let _ = rizer_msacc::parse_bytes(&bytes);
+        }
+    }
+}
+
+/// `MsaccData` is constructed; demonstrate `MsaccData::default`-
+/// equivalent expectations on the empty path.
+#[test]
+fn data_accessors_smoke_test() {
+    let data: MsaccData = rizer_msacc::parse_term(Term::Nil).unwrap();
+    assert!(data.threads().is_empty());
+    assert_eq!(data.kind(), MsaccKind::Data);
+}
