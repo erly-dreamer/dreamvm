@@ -34,6 +34,7 @@ members = [
     "crates/rizer-source",
     "crates/rizer-trace-events",
     "crates/rizer-diagnostics",
+    "crates/rizer-project-probe",
     "crates/rizer-callgraph",
     "crates/rizer-config",
     "crates/rizer-dets",

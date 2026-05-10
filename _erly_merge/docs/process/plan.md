@@ -21,35 +21,35 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**`rizer-project-probe` (phase 9, layer 4).** Subprocess
-adapter for `rizer-project`. rizer-project discovers project
-layout via filesystem heuristics with no subprocess;
-rizer-project-probe shells out to `mix deps.tree`,
-`rebar3 tree`, and `gleam deps list` for authoritative
-dependency resolution and exact versions. Separate crate
-keeps rizer-project clean and sans-subprocess. References:
-`mix.erl` (Elixir), `rebar3` source, `gleam` CLI.
+**`rizer-tracer-client` (phase 9, layer 6).** Live streaming
+trace consumer over `dbg:trace_client(ip, ...)`. Connects to
+a remote `dbg`-driven IP port on a live BEAM node, ingests
+the streaming binary frame format, and surfaces typed
+`TraceEvent` values in real time. Layer 6 because it sits
+above `rizer-erldist-blocking` (synchronous TCP client) and
+reuses `rizer-trace-events`'s frame decoder. References:
+`~/github/erlang/otp/lib/runtime_tools/src/dbg.erl`
+(`trace_client/2,3`), the existing rizer-trace-events crate.
 
 Definition of done:
 - Scope doc written and reviewed (ADR 0005).
-- Per-tool subprocess wrappers with typed parsed outputs.
-- Real-fixture corpus driving each tool through `mise.toml`-
-  pinned toolchains.
-- Differential oracle (ADR 0008) where applicable -- compare
-  parsed outputs to the canonical text the tool emits.
+- Subprocess-free streaming adapter; sans-io connection
+  driven by a synchronous reader on `rizer-erldist-blocking`
+  (or a bare std::net::TcpStream if the dist handshake is
+  not part of the protocol -- TBD in scope doc).
+- Real-fixture corpus: trace-port-recorded session captured
+  via xtask, replayed against the parser.
+- Differential oracle: same `dbg:trace_client(file, ...)`
+  digest pattern as rizer-trace-events.
 - Layer check, clippy, fmt, tests green.
 
 ## Up next
 
-Next chunk:
-
-Remaining candidates: rizer-tracer-client (live streaming
-trace consumer over `dbg:trace_client(ip, ...)`, layer 6
-once rizer-erldist-blocking is wired in), Core Erlang text
-parser (in-crate rizer-core-erlang completion; v0.2),
-fprof aggregator follow-on (in-crate rizer-fprof
-completion; v0.2), rizer-types (after diagnostics +
-callgraph). See roadmap.
+Remaining candidates: Core Erlang text parser (in-crate
+rizer-core-erlang completion; v0.2), fprof aggregator
+follow-on (in-crate rizer-fprof completion; v0.2),
+rizer-xref (layer 5, OTP xref re-implementation),
+rizer-types (after diagnostics + callgraph). See roadmap.
 
 ## Eventually
 

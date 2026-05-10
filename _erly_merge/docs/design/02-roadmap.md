@@ -966,7 +966,7 @@ crates. See that section for scope and consumer profiles.
 | `rizer-tracer-client`          | 6    | 9     | anticipated |
 | `rizer-eprof`                  | 3    | 9     | anticipated |
 | `rizer-cprof`                  | 3    | 9     | anticipated |
-| `rizer-project-probe`          | 4    | 9     | anticipated |
+| `rizer-project-probe`          | 4    | 9     | v0.1 ready  |
 | `rizer-diagnostics`            | 2    | 10    | v0.1 ready  |
 | `rizer-callgraph`              | 5    | 10    | v0.1 ready  |
 | `rizer-xref`                   | 5    | 10    | anticipated |

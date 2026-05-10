@@ -1,0 +1,12 @@
+# rizer-project-probe oracle: rebar3::tree
+# Tool: rebar 3.25.1 on Erlang/OTP 28 Erts 16.2
+# Captured against fixtures/projects/rebar3_demo/
+# Regenerate via: cargo xtask gen-project-probe-oracle
+#
+# Body below is verbatim stdout (ANSI codes and \x{NNNN} Latin-1
+# escapes preserved; the parser handles both).
+[0;32m===> Verifying dependencies...
+[0m\x{2514}\x{2500} probe_demo\x{2500}0.1.0 (project app)
+   \x{2514}\x{2500} cowboy\x{2500}2.12.0 (hex package)
+      \x{251C}\x{2500} cowlib\x{2500}2.13.0 (hex package)
+      \x{2514}\x{2500} ranch\x{2500}1.8.0 (hex package)

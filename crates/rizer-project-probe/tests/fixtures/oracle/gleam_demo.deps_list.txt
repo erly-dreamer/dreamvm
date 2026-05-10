@@ -1,0 +1,31 @@
+# rizer-project-probe oracle: gleam::deps list
+# Tool: gleam 1.15.0
+# Captured against fixtures/projects/gleam_demo/
+# Regenerate via: cargo xtask gen-project-probe-oracle
+#
+# Body below is verbatim stdout.
+Package        Version
+-------        -------
+directories    1.2.0
+envoy          1.2.0
+exception      2.1.0
+filepath       1.1.2
+gleam_crypto   1.5.2
+gleam_erlang   1.3.0
+gleam_http     4.3.0
+gleam_json     3.1.0
+gleam_otp      1.2.0
+gleam_stdlib   0.71.0
+gleam_yielder  1.1.0
+gleeunit       1.9.0
+glisten        8.0.3
+gramps         6.0.0
+houdini        1.2.1
+hpack_erl      0.3.0
+logging        1.5.0
+marceau        1.3.0
+mist           5.0.4
+platform       1.0.0
+simplifile     2.4.0
+telemetry      1.4.1
+wisp           1.8.0

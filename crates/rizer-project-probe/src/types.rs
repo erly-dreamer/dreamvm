@@ -1,0 +1,103 @@
+//! Public data types for `rizer-project-probe`.
+//!
+//! All types are plain data (`Send + Sync + 'static`). No live handles,
+//! no async, no salsa.
+
+use std::path::PathBuf;
+
+/// The resolved dependency tree returned by each build-tool wrapper.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DepTree {
+    /// The project's own root entry. For a single-app Mix or Gleam project
+    /// this is the project itself. For umbrella Mix or multi-app rebar3,
+    /// the root may be a synthetic container with one child per app.
+    pub root: DepNode,
+}
+
+/// A single node in the dependency tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DepNode {
+    pub name: String,
+    pub version: VersionSpec,
+    pub source: SourceTag,
+    pub children: Vec<DepNode>,
+}
+
+/// What kind of version string the tool reported.
+///
+/// Mix `deps.tree` reports the *requirement* declared in `mix.exs` (e.g.
+/// `~> 1.4`), not the resolved/pinned version -- the latter requires reading
+/// `mix.lock`, which is out of scope for this crate. rebar3 and gleam report
+/// the resolved pinned version. The Mix root line and Mix path-deps emit no
+/// version at all; those cases use `None`. Consumers must handle all three
+/// shapes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VersionSpec {
+    /// The tool emitted no version for this node. Mix's root line and
+    /// path-dep lines that omit a version specifier land here.
+    None,
+    /// A version requirement spec (Mix only): `~> 1.4`, `>= 1.0 and < 2.0`,
+    /// etc.
+    Requirement(String),
+    /// A resolved pinned version: `1.4.2`, `2.12.0`, etc.
+    Pinned(String),
+}
+
+/// What the build tool said about where the dep came from.
+///
+/// `Unknown` is forward-compat: any tag the build tool introduces post-pin
+/// shows up here rather than as a parse error, so a future tool release does
+/// not break consumers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SourceTag {
+    /// Hex package (default for Mix and rebar3 hex deps).
+    Hex,
+    /// Git dep. URL/ref populated when the tool emits them (rebar3 verbose
+    /// mode for git/hg, Mix git deps).
+    Git {
+        url: Option<String>,
+        ref_: Option<String>,
+    },
+    /// Local path dep.
+    Path(PathBuf),
+    /// Mercurial dep (rebar3 `hg` source). Distinct from `Git` because some
+    /// downstream consumers will dispatch differently on VCS kind.
+    Hg {
+        url: Option<String>,
+        ref_: Option<String>,
+    },
+    /// rebar3 `_checkouts` dep.
+    CheckoutApp,
+    /// The project app itself. rebar3 emits `(project app)` explicitly;
+    /// Mix's root line emits no source tag and the parser synthesises this
+    /// to keep the root-node shape uniform across tools.
+    ProjectApp,
+    /// Verbatim tag string (forward-compat for tags we don't classify yet,
+    /// e.g. a future Mix `"hex package, override"`).
+    Unknown(String),
+}
+
+/// Flat resolved-package entry for `gleam deps list`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedDep {
+    pub name: String,
+    pub version: String,
+}
+
+/// Which build tool a subprocess wrapper targets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolKind {
+    Mix,
+    Rebar3,
+    Gleam,
+}
+
+impl std::fmt::Display for ToolKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ToolKind::Mix => write!(f, "mix"),
+            ToolKind::Rebar3 => write!(f, "rebar3"),
+            ToolKind::Gleam => write!(f, "gleam"),
+        }
+    }
+}

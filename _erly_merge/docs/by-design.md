@@ -453,3 +453,14 @@ separate parsing lift. That lift is deferred to v0.2 with an
 engineering reason in `docs/crates/rizer-fprof.md`. The spirit
 (differential correctness against OTP behaviour) was met; the
 literal target changed because the format reality demanded it.
+
+## Why does `mix deps.tree` not get `MIX_QUIET=1`?
+
+`MIX_QUIET=1` does not just suppress progress messages; it
+suppresses `mix deps.tree`'s actual tree output as well. We
+discovered this when `cargo xtask gen-project-probe-oracle`
+captured an empty body. The wrapper in
+`crates/rizer-project-probe/src/mix.rs` therefore omits the env
+var and relies on `--format=plain` (locale-independent ASCII)
+plus stderr separation (Mix routes locale warnings and Hex
+resolution chatter to stderr).

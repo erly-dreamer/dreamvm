@@ -1,0 +1,75 @@
+# rizer-project-probe oracle: gleam::deps tree
+# Tool: gleam 1.15.0
+# Captured against fixtures/projects/gleam_demo/
+# Regenerate via: cargo xtask gen-project-probe-oracle
+#
+# Body below is verbatim stdout (real UTF-8 box-drawing characters).
+probe_demo v1.0.0
+├── gleam_stdlib v0.71.0
+├── gleeunit v1.9.0
+│   └── gleam_stdlib v0.71.0
+└── wisp v1.8.0
+    ├── directories v1.2.0
+    │   ├── envoy v1.2.0
+    │   │   └── gleam_stdlib v0.71.0
+    │   ├── gleam_stdlib v0.71.0
+    │   ├── platform v1.0.0
+    │   └── simplifile v2.4.0
+    │       ├── filepath v1.1.2
+    │       │   └── gleam_stdlib v0.71.0
+    │       └── gleam_stdlib v0.71.0
+    ├── exception v2.1.0
+    │   └── gleam_stdlib v0.71.0
+    ├── gleam_crypto v1.5.2
+    │   └── gleam_stdlib v0.71.0
+    ├── gleam_erlang v1.3.0
+    │   └── gleam_stdlib v0.71.0
+    ├── gleam_http v4.3.0
+    │   └── gleam_stdlib v0.71.0
+    ├── gleam_json v3.1.0
+    │   └── gleam_stdlib v0.71.0
+    ├── gleam_stdlib v0.71.0
+    ├── houdini v1.2.1
+    ├── logging v1.5.0
+    │   └── gleam_stdlib v0.71.0
+    ├── marceau v1.3.0
+    ├── mist v5.0.4
+    │   ├── exception v2.1.0
+    │   │   └── gleam_stdlib v0.71.0
+    │   ├── gleam_erlang v1.3.0
+    │   │   └── gleam_stdlib v0.71.0
+    │   ├── gleam_http v4.3.0
+    │   │   └── gleam_stdlib v0.71.0
+    │   ├── gleam_otp v1.2.0
+    │   │   ├── gleam_erlang v1.3.0
+    │   │   │   └── gleam_stdlib v0.71.0
+    │   │   └── gleam_stdlib v0.71.0
+    │   ├── gleam_stdlib v0.71.0
+    │   ├── gleam_yielder v1.1.0
+    │   │   └── gleam_stdlib v0.71.0
+    │   ├── glisten v8.0.3
+    │   │   ├── gleam_erlang v1.3.0
+    │   │   │   └── gleam_stdlib v0.71.0
+    │   │   ├── gleam_otp v1.2.0
+    │   │   │   ├── gleam_erlang v1.3.0
+    │   │   │   │   └── gleam_stdlib v0.71.0
+    │   │   │   └── gleam_stdlib v0.71.0
+    │   │   ├── gleam_stdlib v0.71.0
+    │   │   ├── logging v1.5.0
+    │   │   │   └── gleam_stdlib v0.71.0
+    │   │   └── telemetry v1.4.1
+    │   ├── gramps v6.0.0
+    │   │   ├── gleam_crypto v1.5.2
+    │   │   │   └── gleam_stdlib v0.71.0
+    │   │   ├── gleam_erlang v1.3.0
+    │   │   │   └── gleam_stdlib v0.71.0
+    │   │   ├── gleam_http v4.3.0
+    │   │   │   └── gleam_stdlib v0.71.0
+    │   │   └── gleam_stdlib v0.71.0
+    │   ├── hpack_erl v0.3.0
+    │   └── logging v1.5.0
+    │       └── gleam_stdlib v0.71.0
+    └── simplifile v2.4.0
+        ├── filepath v1.1.2
+        │   └── gleam_stdlib v0.71.0
+        └── gleam_stdlib v0.71.0

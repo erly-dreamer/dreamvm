@@ -4680,3 +4680,175 @@ fn parse_kv_list(s: &str) -> Result<Vec<(String, u32)>, String> {
     }
     Ok(out)
 }
+
+// ---------------------------------------------------------------------------
+// gen-project-probe-oracle
+// ---------------------------------------------------------------------------
+
+/// Regenerate the rizer-project-probe differential oracle.
+///
+/// Runs `mix deps.tree --format=plain`, `rebar3 tree`, `gleam deps tree`, and
+/// `gleam deps list` against the fixture projects in
+/// `crates/rizer-project-probe/tests/fixtures/projects/` and writes verbatim
+/// stdout to the corresponding oracle files under
+/// `crates/rizer-project-probe/tests/fixtures/oracle/`.
+///
+/// Requires mix, rebar3, and gleam on PATH (pinned via `mise.toml`).
+pub fn gen_project_probe_oracle() -> Result<(), String> {
+    let xtask = xtask_dir();
+    let workspace_root = xtask
+        .parent()
+        .and_then(|p| p.parent())
+        .ok_or_else(|| {
+            "could not determine workspace root from xtask CARGO_MANIFEST_DIR".to_string()
+        })?
+        .to_path_buf();
+    let probe_dir = workspace_root.join("crates").join("rizer-project-probe");
+    let fixtures_dir = probe_dir.join("tests").join("fixtures");
+    let projects_dir = fixtures_dir.join("projects");
+    let oracle_dir = fixtures_dir.join("oracle");
+
+    std::fs::create_dir_all(&oracle_dir)
+        .map_err(|e| format!("could not create oracle dir: {e}"))?;
+
+    // Capture tool versions for provenance. Each tool prints version on its
+    // first line; we trim and embed it so a reviewer reading an oracle file
+    // can see exactly which tool produced the body.
+    let mix_version = run_command(Command::new("mix").arg("--version"), "mix")
+        .map(|s| s.lines().last().unwrap_or("unknown").trim().to_string())
+        .unwrap_or_else(|_| "unknown".into());
+    let rebar3_version = run_command(Command::new("rebar3").arg("--version"), "rebar3")
+        .map(|s| s.lines().next().unwrap_or("unknown").trim().to_string())
+        .unwrap_or_else(|_| "unknown".into());
+    let gleam_version = run_command(Command::new("gleam").arg("--version"), "gleam")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| "unknown".into());
+
+    // --- mix deps.tree ---
+    {
+        let mix_root = projects_dir.join("mix_demo");
+        eprintln!(
+            "gen-project-probe-oracle: running mix deps.tree in {}",
+            mix_root.display()
+        );
+        let out = std::process::Command::new("mix")
+            .args(["deps.tree", "--format=plain"])
+            .current_dir(&mix_root)
+            .output()
+            .map_err(|e| format!("failed to spawn mix: {e}"))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(format!("mix deps.tree failed: {stderr}"));
+        }
+        let body = String::from_utf8_lossy(&out.stdout);
+        let header = format!(
+            "# rizer-project-probe oracle: mix::deps.tree\n\
+# Tool: {mix_version}\n\
+# Captured against fixtures/projects/mix_demo/\n\
+# Regenerate via: cargo xtask gen-project-probe-oracle\n\
+#\n\
+# Body below is verbatim stdout (--format=plain).\n"
+        );
+        let contents = format!("{header}{body}");
+        std::fs::write(oracle_dir.join("mix_demo.deps_tree.txt"), contents)
+            .map_err(|e| format!("could not write mix oracle: {e}"))?;
+        eprintln!("gen-project-probe-oracle: wrote mix_demo.deps_tree.txt");
+    }
+
+    // --- rebar3 tree ---
+    {
+        let rebar3_root = projects_dir.join("rebar3_demo");
+        eprintln!(
+            "gen-project-probe-oracle: running rebar3 tree in {}",
+            rebar3_root.display()
+        );
+        let out = std::process::Command::new("rebar3")
+            .arg("tree")
+            .current_dir(&rebar3_root)
+            .output()
+            .map_err(|e| format!("failed to spawn rebar3: {e}"))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(format!("rebar3 tree failed: {stderr}"));
+        }
+        let body = String::from_utf8_lossy(&out.stdout);
+        let header = format!(
+            "# rizer-project-probe oracle: rebar3::tree\n\
+# Tool: {rebar3_version}\n\
+# Captured against fixtures/projects/rebar3_demo/\n\
+# Regenerate via: cargo xtask gen-project-probe-oracle\n\
+#\n\
+# Body below is verbatim stdout (ANSI codes and \\x{{NNNN}} Latin-1\n\
+# escapes preserved; the parser handles both).\n"
+        );
+        let contents = format!("{header}{body}");
+        std::fs::write(oracle_dir.join("rebar3_demo.tree.txt"), contents)
+            .map_err(|e| format!("could not write rebar3 oracle: {e}"))?;
+        eprintln!("gen-project-probe-oracle: wrote rebar3_demo.tree.txt");
+    }
+
+    // --- gleam deps tree ---
+    {
+        let gleam_root = projects_dir.join("gleam_demo");
+        eprintln!(
+            "gen-project-probe-oracle: running gleam deps tree in {}",
+            gleam_root.display()
+        );
+        let out = std::process::Command::new("gleam")
+            .args(["deps", "tree"])
+            .current_dir(&gleam_root)
+            .output()
+            .map_err(|e| format!("failed to spawn gleam (deps tree): {e}"))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(format!("gleam deps tree failed: {stderr}"));
+        }
+        let body = String::from_utf8_lossy(&out.stdout);
+        let header = format!(
+            "# rizer-project-probe oracle: gleam::deps tree\n\
+# Tool: {gleam_version}\n\
+# Captured against fixtures/projects/gleam_demo/\n\
+# Regenerate via: cargo xtask gen-project-probe-oracle\n\
+#\n\
+# Body below is verbatim stdout (real UTF-8 box-drawing characters).\n"
+        );
+        let contents = format!("{header}{body}");
+        std::fs::write(oracle_dir.join("gleam_demo.deps_tree.txt"), contents)
+            .map_err(|e| format!("could not write gleam tree oracle: {e}"))?;
+        eprintln!("gen-project-probe-oracle: wrote gleam_demo.deps_tree.txt");
+    }
+
+    // --- gleam deps list ---
+    {
+        let gleam_root = projects_dir.join("gleam_demo");
+        eprintln!(
+            "gen-project-probe-oracle: running gleam deps list in {}",
+            gleam_root.display()
+        );
+        let out = std::process::Command::new("gleam")
+            .args(["deps", "list"])
+            .current_dir(&gleam_root)
+            .output()
+            .map_err(|e| format!("failed to spawn gleam (deps list): {e}"))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(format!("gleam deps list failed: {stderr}"));
+        }
+        let body = String::from_utf8_lossy(&out.stdout);
+        let header = format!(
+            "# rizer-project-probe oracle: gleam::deps list\n\
+# Tool: {gleam_version}\n\
+# Captured against fixtures/projects/gleam_demo/\n\
+# Regenerate via: cargo xtask gen-project-probe-oracle\n\
+#\n\
+# Body below is verbatim stdout.\n"
+        );
+        let contents = format!("{header}{body}");
+        std::fs::write(oracle_dir.join("gleam_demo.deps_list.txt"), contents)
+            .map_err(|e| format!("could not write gleam list oracle: {e}"))?;
+        eprintln!("gen-project-probe-oracle: wrote gleam_demo.deps_list.txt");
+    }
+
+    eprintln!("gen-project-probe-oracle: done");
+    Ok(())
+}

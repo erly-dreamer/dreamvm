@@ -1,0 +1,5 @@
+{application, probe_demo,
+ [{description, "rizer-project-probe rebar3 fixture"},
+  {vsn, "0.1.0"},
+  {registered, []},
+  {applications, [kernel, stdlib]}]}.

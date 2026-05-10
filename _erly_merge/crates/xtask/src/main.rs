@@ -168,6 +168,15 @@
 //!                              against each fixture directory. Emits a
 //!                              per-table TOML digest plus a directory
 //!                              summary. See ADR 0008 / 0010.
+//!   gen-project-probe-oracle   Regenerate the rizer-project-probe differential
+//!                              oracle by running `mix deps.tree --format=plain`,
+//!                              `rebar3 tree`, `gleam deps tree`, and
+//!                              `gleam deps list` against each fixture project
+//!                              under `crates/rizer-project-probe/tests/fixtures/projects/`.
+//!                              Writes verbatim stdout to the corresponding oracle
+//!                              file under `crates/rizer-project-probe/tests/fixtures/oracle/`.
+//!                              Requires mix, rebar3, and gleam on PATH (mise-pinned).
+//!                              See ADR 0008.
 
 #![forbid(unsafe_code)]
 
@@ -216,6 +225,7 @@ fn main() {
         Some("gen-ttb-oracle") => exit_on_err(oracle::gen_ttb_oracle()),
         Some("gen-fprof-fixtures") => exit_on_err(oracle::gen_fprof_fixtures()),
         Some("gen-fprof-oracle") => exit_on_err(oracle::gen_fprof_oracle()),
+        Some("gen-project-probe-oracle") => exit_on_err(oracle::gen_project_probe_oracle()),
         Some(unknown) => {
             eprintln!("unknown subcommand: {unknown}");
             usage();
@@ -246,7 +256,7 @@ fn usage() {
          gen-core-erlang-oracle, gen-crashdump-oracle, gen-gleam-cache-fixtures, \
          gen-trace-events-fixtures, gen-trace-events-oracle, \
          gen-mnesia-fixtures, gen-mnesia-oracle, gen-ttb-fixtures, gen-ttb-oracle, \
-         gen-fprof-fixtures, gen-fprof-oracle"
+         gen-fprof-fixtures, gen-fprof-oracle, gen-project-probe-oracle"
     );
 }
 
@@ -359,6 +369,7 @@ fn layer_map() -> HashMap<&'static str, u32> {
         // rizer-spec-diff is a same-layer sibling: signature-level diff over
         // rizer-spec (layer 3) values.
         ("rizer-erldist", 4),
+        ("rizer-project-probe", 4),
         ("rizer-rpc", 4),
         ("rizer-spec-diff", 4),
         ("rizer-ttb", 4),

@@ -1,0 +1,12 @@
+# rizer-project-probe oracle: mix::deps.tree
+# Tool: Mix 1.19.4 (compiled with Erlang/OTP 28)
+# Captured against fixtures/projects/mix_demo/
+# Regenerate via: cargo xtask gen-project-probe-oracle
+#
+# Body below is verbatim stdout (--format=plain).
+mix_demo
+|-- jason ~> 1.4 (Hex package)
+`-- plug ~> 1.16 (Hex package)
+    |-- mime ~> 1.0 or ~> 2.0 (Hex package)
+    |-- plug_crypto ~> 1.1.1 or ~> 1.2 or ~> 2.0 (Hex package)
+    `-- telemetry ~> 0.4.3 or ~> 1.0 (Hex package)
