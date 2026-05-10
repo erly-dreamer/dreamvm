@@ -1358,6 +1358,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "rizer-ets-snapshot"
+version = "0.0.0"
+dependencies = [
+ "proptest",
+ "rizer-disk-log",
+ "rizer-etf",
+ "rizer-symbols",
+ "serde",
+ "thiserror",
+ "toml 0.8.23",
+]
+
+[[package]]
 name = "rizer-explorer"
 version = "0.0.0"
 dependencies = [

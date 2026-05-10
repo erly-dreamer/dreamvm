@@ -46,6 +46,7 @@ members = [
     "crates/rizer-fprof",
     "crates/rizer-eprof",
     "crates/rizer-cprof",
+    "crates/rizer-ets-snapshot",
     # All crates -- foundation, application, and build-time tooling --
     # live in `crates/` and are added here as they come online. Each
     # runtime crate must also appear in the xtask layer map; build-time

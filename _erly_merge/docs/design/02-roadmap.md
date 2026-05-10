@@ -972,7 +972,7 @@ crates. See that section for scope and consumer profiles.
 | `rizer-trace-events`           | 3    | 9     | ready (v0.1) |
 | `rizer-config`                 | 3    | 9     | v0.1 ready  |
 | `rizer-dets`                   | 2    | 9     | v0.1 ready  |
-| `rizer-ets-snapshot`           | 2    | 9     | anticipated |
+| `rizer-ets-snapshot`           | 3    | 9     | v0.1 ready  |
 | `rizer-disk-log`               | 2    | 9     | v0.1 ready  |
 | `rizer-mnesia`                 | 3    | 9     | v0.1 ready  |
 | `rizer-ttb`                    | 4    | 9     | v0.1 ready  |

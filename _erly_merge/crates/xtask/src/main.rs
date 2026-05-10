@@ -213,6 +213,20 @@
 //!                              file under `crates/rizer-project-probe/tests/fixtures/oracle/`.
 //!                              Requires mix, rebar3, and gleam on PATH (mise-pinned).
 //!                              See ADR 0008.
+//!   gen-ets-snapshot-fixtures  Regenerate the rizer-ets-snapshot test fixture binary
+//!                              files. Drives ets:new + ets:insert + ets:tab2file for
+//!                              five curated scenarios (set-typical, ordered-set-typical,
+//!                              bag-typical, empty-set, named-table) and writes
+//!                              snapshot.ets into each fixture directory under
+//!                              `crates/rizer-ets-snapshot/tests/fixtures/`. Requires
+//!                              OTP (`escript`) on PATH (pinned via `mise.toml`).
+//!   gen-ets-snapshot-oracle    Regenerate the rizer-ets-snapshot differential oracle by
+//!                              driving `oracles/ets-snapshot/probe.erl` against each
+//!                              fixture. The probe calls `ets:tabfile_info/1` and reads
+//!                              the trailer via disk_log. Writes `ets_oracle.toml` under
+//!                              `crates/rizer-ets-snapshot/tests/fixtures/`. Requires OTP
+//!                              (`escript`) on PATH (pinned via `mise.toml`).
+//!                              See ADR 0008.
 
 #![forbid(unsafe_code)]
 
@@ -268,6 +282,8 @@ fn main() {
         Some("gen-project-probe-oracle") => exit_on_err(oracle::gen_project_probe_oracle()),
         Some("gen-xref-fixtures") => exit_on_err(oracle::gen_xref_fixtures()),
         Some("gen-xref-oracle") => exit_on_err(oracle::gen_xref_oracle()),
+        Some("gen-ets-snapshot-fixtures") => exit_on_err(oracle::gen_ets_snapshot_fixtures()),
+        Some("gen-ets-snapshot-oracle") => exit_on_err(oracle::gen_ets_snapshot_oracle()),
         Some(unknown) => {
             eprintln!("unknown subcommand: {unknown}");
             usage();
@@ -301,7 +317,8 @@ fn usage() {
          gen-fprof-fixtures, gen-fprof-oracle, gen-eprof-fixtures, gen-eprof-oracle, \
          gen-cprof-fixtures, gen-cprof-oracle, \
          gen-project-probe-oracle, \
-         gen-xref-fixtures, gen-xref-oracle"
+         gen-xref-fixtures, gen-xref-oracle, \
+         gen-ets-snapshot-fixtures, gen-ets-snapshot-oracle"
     );
 }
 
@@ -411,6 +428,7 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("rizer-fprof", 3),
         ("rizer-eprof", 3),
         ("rizer-cprof", 3),
+        ("rizer-ets-snapshot", 3),
         // Layer 4: distribution state machine and application-protocol crates.
         // rizer-rpc is a same-layer DAG above rizer-erldist per ADR 0009.
         // rizer-spec-diff is a same-layer sibling: signature-level diff over

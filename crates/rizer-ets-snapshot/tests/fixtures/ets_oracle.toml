@@ -1,0 +1,86 @@
+# ets_oracle.toml -- committed differential oracle for rizer-ets-snapshot
+#
+# DO NOT HAND-EDIT. Regenerate with:
+#   cargo xtask gen-ets-snapshot-fixtures
+#   cargo xtask gen-ets-snapshot-oracle
+#
+# OTP release: 28
+# Probe:       crates/xtask/oracles/ets-snapshot/probe.erl
+# Fixtures:    crates/rizer-ets-snapshot/tests/fixtures/
+#
+# Schema:
+#   [[entry]]
+#   fixture        -- fixture directory name
+#   name           -- table name atom string
+#   kind           -- "set" | "bag" | "duplicate_bag" | "ordered_set"
+#   protection     -- "public" | "protected" | "private"
+#   named_table    -- true | false
+#   keypos         -- 1-based key position
+#   size           -- object count at dump start
+#   major_version  -- file format major version
+#   minor_version  -- file format minor version
+#   extended_info  -- list of "object_count" / "md5sum" strings
+#   trailer_count  -- count from trailer (optional)
+#   trailer_md5_hex -- md5 hex from trailer (optional)
+
+[[entry]]
+fixture = "set-typical"
+name = "set_typical_table"
+kind = "set"
+protection = "protected"
+named_table = false
+keypos = 1
+size = 3
+major_version = 1
+minor_version = 0
+extended_info = []
+
+[[entry]]
+fixture = "ordered-set-typical"
+name = "ordered_set_typical_table"
+kind = "ordered_set"
+protection = "protected"
+named_table = false
+keypos = 1
+size = 3
+major_version = 1
+minor_version = 0
+extended_info = ["object_count", "md5sum"]
+trailer_count = 3
+trailer_md5_hex = "cf9e5722739022612af16b01832d42b0"
+
+[[entry]]
+fixture = "bag-typical"
+name = "bag_typical_table"
+kind = "bag"
+protection = "protected"
+named_table = false
+keypos = 1
+size = 4
+major_version = 1
+minor_version = 0
+extended_info = []
+
+[[entry]]
+fixture = "empty-set"
+name = "empty_set_table"
+kind = "set"
+protection = "protected"
+named_table = false
+keypos = 1
+size = 0
+major_version = 1
+minor_version = 0
+extended_info = []
+
+[[entry]]
+fixture = "named-table"
+name = "named_snapshot_table"
+kind = "set"
+protection = "protected"
+named_table = true
+keypos = 1
+size = 2
+major_version = 1
+minor_version = 0
+extended_info = []
