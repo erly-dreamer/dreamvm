@@ -1,0 +1,145 @@
+# Live-family buildout shape
+
+Phase 9.5 introduces a cluster of "live" crates -- typed
+wrappers around live-node queries and triggers, paired with
+the static-output parsers from phase 9. The first crate
+(`rizer-trace-live`) lands with a full scope doc; subsequent
+crates (`rizer-{c,e,f}prof-live`, `rizer-msacc-live`,
+`rizer-instrument-live`, runtime-only queries) follow the
+same shape. ADR 0005 still requires a scope doc per crate,
+but the shape is repetitive enough that scope docs that walk
+the same ground from scratch end up drifting from each other.
+
+This doc names the shape so each new live-family scope doc
+starts from the same reference points. It is not a template
+to copy verbatim: every crate has its own surface, its own
+trust call, its own out-of-scope cuts. The shape is what
+recurs.
+
+## What every live-family scope doc declares
+
+**Header.** Layer 5 (or 6 if it depends on `rizer-cluster`).
+`Peer-OTP:` line per `peer-otp-range.md`.
+
+**What this crate is.** Three-paragraph shape:
+1. The wrapped BIF / module on the BEAM side.
+2. The static-output parser this pairs with (or "no static
+   counterpart" for runtime-only queries).
+3. The tool-builder consumer profile -- who reaches for this
+   crate, what tool are they building, why a layer-5 wrapper
+   instead of hand-rolling RPC over `rizer-cluster`.
+
+**Wire-layer composition.** Every live crate threads four
+crates: `rizer-symbols` (identity), `rizer-etf` (term),
+`rizer-rpc` (control plane), `rizer-erldist-blocking`
+(transport). Crates that consume a bytestream over a
+separate channel (trace events over `{ip, Port}`,
+crashdump over a file path) add the relevant adapter:
+`rizer-tracer-client`, `rizer-crashdump`. Each scope doc
+names its dependencies explicitly in the layer-map entry.
+
+**Public API shape.** Two patterns:
+
+1. **Trigger-and-collect** (most live profilers + queries).
+   One synchronous call returns the typed result:
+   `pub fn collect(&mut self, args: Args) -> Result<Output, Error>`.
+   The crate composes RPC calls under the hood, parses
+   replies into the static-output type via the paired
+   parser crate, and returns. No streaming, no lifecycle.
+   Examples: `rizer-msacc-live`, `rizer-instrument-live`,
+   `rizer-process-info`, `rizer-system-info`,
+   `rizer-pg`, `rizer-global`, `rizer-net-kernel`,
+   `rizer-supervisor`, `rizer-app-runtime`,
+   `rizer-persistent-term`, the various `*-live` profilers
+   that drive a one-shot run.
+
+2. **Lifecycle-and-stream** (live tracing, live crash
+   capture). A connection type owns the dist channel; a
+   session type owns one operation's lifecycle. The session
+   is `Iterator<Item = Result<Event, Error>>` and `Drop`
+   issues cleanup over the connection. Examples:
+   `rizer-trace-live`, `rizer-crashdump-trigger` (the
+   in-progress-dump-file path).
+
+A scope doc declares which pattern its crate follows in
+the *Crate-wide shape* section.
+
+**Cleanup story.** Even trigger-and-collect crates issue
+cleanup RPCs (e.g. `cprof:stop()` after `cprof:analyse()`).
+The scope doc states what cleanup runs and on which
+condition. Lifecycle-and-stream crates state the
+guarantee class:
+- *Best-effort on graceful exit* -- naive RPC pattern
+  (per the `rizer-trace-live` verification record at
+  `dbg.erl:1798`'s `start/init` not installing a parent
+  monitor on the legacy path); covers Drop / panic /
+  graceful shutdown.
+- *Bounded-by-net-ticktime on hard kill* -- requires the
+  linked-anchor pattern; declared deferred unless an
+  unattended consumer earns it.
+- *Auto-cleanup via session machinery* -- requires OTP
+  27+ session-based APIs; declared deferred for the
+  legacy path.
+
+**Test strategy.**
+
+- Unit tests for argument encoding (golden ETF blobs per
+  documented arg shape).
+- Integration test against the mise-pinned OTP toolchain:
+  spawn a named node via `mise exec -- erl -sname ...`,
+  drive the wrapped BIF, assert the typed output matches
+  what the static-side parser would have produced. The
+  experiment shape from
+  `~/projects/rizer/docs/crates/rizer-trace-live.md`
+  *Notes on design choices* (and the
+  `experiment_final.erl` reference in the trace-live oracle
+  directory) is the canonical pattern.
+- No new oracle file. Per ADR 0016: live crates compose
+  oracle-backed parts (the static parser + the wire
+  format); the lifecycle layer is exercised by the
+  integration test, not by a committed oracle.
+- Per-error-variant unit tests for the typed error enum.
+
+**Trust model.** Same-access caveat from `trust-model.md`.
+The remote node is one the consumer chose to connect to;
+authentication is at the dist layer. RPC replies are
+typed-error-mapped without panics. No defence against a
+hostile peer.
+
+## Out of scope, common to most live crates
+
+These show up over and over. Naming them once here keeps
+each scope doc shorter:
+
+- **Async / tokio.** ADR 0002 deferral. Each crate may
+  reference back here.
+- **Salsa.** ADR 0003.
+- **Logging.** Foundation rule -- live crates return
+  data + errors, not log lines.
+- **Multi-node fan-out.** Use `rizer-cluster` for membership;
+  one live-crate-instance per node.
+- **TLS / cookie reading.** Cookie value flows through
+  `connect()`'s `cookie: &str` parameter (matching
+  `rizer-erldist-blocking::connect`); reading from disk is
+  the consumer's job (or `rizer-cookie`).
+- **Reconnection / backoff.** Same posture as
+  `rizer-erldist-blocking`.
+- **Active-mode TCP.** Passive reads + explicit polls.
+
+Crate-specific out-of-scope still belongs in the crate's
+scope doc. This list is the floor, not a ceiling.
+
+## What this doc is not
+
+Not a template. A scope doc that boilerplates these
+sections without adapting them to the crate is failing
+ADR 0005. The shape exists so each scope doc can spend its
+length on the crate's *unique* surface (recipe shape,
+collection-result type, BIF semantics, error variants),
+not on re-deriving the cross-cutting structure.
+
+Not a relaxation of ADR 0005. Every live-family crate
+still ships a scope doc; the scope doc still walks the
+release-readiness checklist; status still flips to ready
+only on completion. This stewardship note saves
+re-derivation, not work.

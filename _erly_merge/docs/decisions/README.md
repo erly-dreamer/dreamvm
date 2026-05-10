@@ -63,6 +63,13 @@ one that links the old.
   cold-path "don't be embarrassing", hot-path-deferred-with-
   trigger, or measured. Trigger discipline is what
   distinguishes principled deferral from "we forgot."
+- [0016](0016-adapter-crate-oracle-carve-out.md) -- Amends
+  ADR 0008. Adapter crates that thread bytes through an
+  already-oracle-backed sans-io decoder inherit the oracle
+  discipline; they own an oracle when they introduce their
+  own wire format or behavioural divergence from upstream.
+  Promotes a pattern that lived in scope-doc precedent and a
+  roadmap note into the durable record.
 
 ## Format
 

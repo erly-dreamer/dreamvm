@@ -1,0 +1,156 @@
+# Supported peer-OTP range
+
+The OTP version range a rizer crate connects to or parses
+output from is distinct from the version pinned in
+`mise.toml`. The mise pin is **what we generate fixtures
+and oracles against**; the peer-OTP range is **what
+consumers can target with a tool built on rizer**.
+
+This doc is the policy on declaring, upholding, and
+bumping the peer-OTP range.
+
+## The two axes
+
+- **Canonical reference** -- exactly one OTP version, named
+  in `mise.toml`. Used by `cargo xtask gen-<crate>-oracle`,
+  `gen-<crate>-fixtures`, and integration tests that spawn
+  a real BEAM. Single version, deliberately bumped.
+- **Peer-OTP range** -- the range of OTP versions a tool
+  built on rizer can target. Declared per crate in the
+  scope doc when it matters. Wider than the mise pin.
+
+The mise pin is the *proof*; the peer-OTP range is the
+*claim*. Both have to be honest.
+
+## Per-crate-tier policy
+
+**Format crates** (BEAM file format, ETF, chunk readers).
+The wire format is largely stable across OTP versions. The
+declared range is "all OTP versions whose wire shape we have
+verified equivalent to the mise-pinned version." A scope doc
+without a stated range defaults to "OTP 26 LTS through the
+mise pin, inclusive." A wider range is permitted only with
+fixture coverage to back it (see
+`docs/stewardship/multi-otp-fixtures.md`).
+
+**Protocol crates** (epmd, erldist, distribution flag
+negotiation). Distribution-protocol changes happen at major
+OTP releases; the dist controller's flag set grows. The
+declared range is the explicit set of OTP versions for which
+the negotiated capability set is honoured by the crate. New
+flags surfaced in a newer OTP either land in the crate
+(widening the range) or are gated.
+
+**Adapter crates**. Inherit the underlying foundation
+crate's range. Their I/O strategy is OTP-version-agnostic.
+
+**Analysis / application crates**. Inherit the strictest
+range of any crate they consume. State the inherited range
+explicitly in the scope doc rather than leaving it implicit.
+
+**Live-family crates** (phase 9.5). The declared range is
+the OTP versions on which the wrapped BIFs and modules
+exist with the documented shape. Live crates that depend on
+OTP 27+ session-based APIs (e.g. `trace:session_create/1`)
+must say so; live crates that target the legacy
+`erlang:trace/3` / `dbg` shape and work on the full
+supported range say so. The peer-OTP question gets sharpest
+here, because BIF / module surface drift fastest.
+
+## The lower bound
+
+The default lower bound is **the most recent OTP LTS still
+under upstream maintenance**. As of 2026-05-10:
+
+- OTP 26 LTS -- maintained until 2027-05.
+- OTP 27 -- regular release, maintained ~2026-05.
+- OTP 28 -- regular release (`mise.toml` pin), maintained
+  ~2027-05.
+
+A crate that supports the default range supports OTP 26
+through the mise pin (currently OTP 28). A crate that needs
+to drop OTP 26 names the engineering reason in its scope
+doc and surfaces a deferred entry: "support OTP 26 -- lands
+when X." A crate that goes wider than the default (OTP 25 /
+24) earns it through committed multi-OTP fixtures.
+
+Pre-LTS-EOL OTPs are out of scope by default. A consumer
+running a BEAM older than the LTS floor is operating
+unsupported regardless of rizer; we do not extend our floor
+below upstream's.
+
+## When to bump
+
+The lower bound moves up when:
+
+1. The most recent LTS hits upstream EOL. The crate's
+   default range steps to the next LTS. Multi-OTP fixtures
+   for the dropped version stay (audit trail), but the
+   declared range narrows.
+2. A consumer profile that drove keeping the older version
+   has moved on. "We dropped OTP 26 because no consumer is
+   on it anymore" is a valid reason; it has to be stated,
+   not assumed.
+3. An upstream behavioural change in the older version
+   conflicts with new work in a way that can be captured
+   only by branching the implementation. At that point the
+   cost of supporting both versions exceeds the value;
+   drop, document, move on.
+
+The mise pin moves up when:
+
+1. A new OTP release introduces a feature we want to use
+   (a new BIF, a behavioural change we depend on).
+2. A bug we are working around in the pinned version is
+   fixed upstream.
+3. Routine -- once per LTS cycle is reasonable; we are not
+   chasing the very latest non-LTS as a default.
+
+Bumping the mise pin always regenerates oracles, which are
+reviewed in PRs (per ADR 0008). Bumping the peer-OTP range
+is a scope-doc edit + fixture work; the oracle for the
+mise pin stays.
+
+## What scope docs declare
+
+Every crate whose peer-OTP range is non-default declares
+it. The scope doc header gets a `Peer-OTP:` line:
+
+```
+Peer-OTP: 26.0+ (the default range)
+```
+
+or, when narrower:
+
+```
+Peer-OTP: 27.0+ (uses session-based trace API)
+```
+
+or, when wider:
+
+```
+Peer-OTP: 25.0+ (multi-OTP fixtures committed for 25 and 26)
+```
+
+Scope docs that do not declare a `Peer-OTP:` line implicitly
+claim the default range. A reviewer noticing a behavioural
+dependency on a feature newer than the floor flags it as a
+scope-doc gap.
+
+## Anti-patterns
+
+- **"Supports the full supported OTP range" without naming
+  what that means.** The phrase is acceptable in narrative
+  prose only when the doc also names a `Peer-OTP:` line or
+  cites this stewardship doc.
+- **Designing for OTP versions older than the LTS floor.**
+  No engineering reason wins against "upstream stopped
+  maintaining it." If a real consumer surfaces using a
+  pre-LTS BEAM, multi-OTP fixtures earn their place
+  case-by-case; do not pre-extend.
+- **Letting the mise pin drift quietly.** Per
+  `ecosystem-citizenship.md`, OTP-version bumps are a
+  deliberate change with implications for fixtures and
+  oracles. The mise pin gets bumped via a focused commit
+  with regenerated artefacts, not as a side-effect of
+  unrelated work.
