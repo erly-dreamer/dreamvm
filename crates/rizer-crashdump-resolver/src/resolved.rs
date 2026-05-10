@@ -33,6 +33,17 @@ pub enum ResolvedTerm {
     Tuple(Vec<ResolvedTerm>),
     /// Map as a flat list of resolved `(key, value)` pairs.
     Map(Vec<(ResolvedTerm, ResolvedTerm)>),
+    /// Hash-map trie node (`MapData::HashHead` / `MapData::HashNode`).
+    /// Each element is a resolved sub-term -- either a leaf k/v pair, a
+    /// nested sub-node pointer that the resolver chased, or a depth/cycle
+    /// marker if the chase terminated. Faithful trie reconstruction (the
+    /// bitmap-driven walk in `crashdump_viewer.erl::expand_term/3`) is
+    /// deferred; consumers wanting flat `(key, value)` semantics walk the
+    /// elements themselves.
+    HashMapNode {
+        /// Resolved elements in source order.
+        elements: Vec<ResolvedTerm>,
+    },
     /// External-encoding pid.
     Pid {
         /// Node-id integer (a-component of `<a.b.c>`).

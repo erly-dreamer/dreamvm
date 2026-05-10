@@ -744,3 +744,53 @@ fn resolve_small_int_term_value() {
     let result = resolver.resolve(&rizer_crashdump::TermValue::SmallInt(42));
     assert_eq!(result, ResolvedTerm::SmallInt(42));
 }
+
+// ---------------------------------------------------------------------------
+// Hash-map trie nodes (MapData::HashHead and MapData::HashNode)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn resolve_hashmap_head_surfaces_as_hash_map_node() {
+    // Mh<hex_size>:<hex_arity>:<elements> per erl_process_dump.c.
+    // Faithful trie reconstruction is deferred (see scope doc); the resolver
+    // surfaces a typed HashMapNode marker so consumers can distinguish a
+    // hash-map node from a tuple. Regression net for that contract.
+    let body = concat!("=proc_heap:<0.1.0>\n", "100:Mh4:2:A3:key,I1\n");
+    let bytes = build_dump(body);
+    let mut cd = from_bytes(&bytes).expect("dump should parse");
+    cd.load_all_terms();
+    let resolver = HeapResolver::new(&cd);
+
+    let result = resolver.resolve_at(0x100).expect("entry at 0x100");
+    match result {
+        ResolvedTerm::HashMapNode { elements } => {
+            assert_eq!(elements.len(), 2, "two elements in this fixture");
+            assert_eq!(elements[0], ResolvedTerm::Atom("key".to_string()));
+            assert_eq!(elements[1], ResolvedTerm::SmallInt(1));
+        }
+        other => panic!(
+            "expected HashMapNode, got {:?} -- a regression to Tuple would lose \
+             the hash-map-vs-tuple distinction",
+            other
+        ),
+    }
+}
+
+#[test]
+fn resolve_hashmap_node_surfaces_as_hash_map_node() {
+    let body = concat!("=proc_heap:<0.1.0>\n", "200:Mn2:A3:foo,I99\n");
+    let bytes = build_dump(body);
+    let mut cd = from_bytes(&bytes).expect("dump should parse");
+    cd.load_all_terms();
+    let resolver = HeapResolver::new(&cd);
+
+    let result = resolver.resolve_at(0x200).expect("entry at 0x200");
+    match result {
+        ResolvedTerm::HashMapNode { elements } => {
+            assert_eq!(elements.len(), 2);
+            assert_eq!(elements[0], ResolvedTerm::Atom("foo".to_string()));
+            assert_eq!(elements[1], ResolvedTerm::SmallInt(99));
+        }
+        other => panic!("expected HashMapNode, got {:?}", other),
+    }
+}

@@ -125,6 +125,10 @@ pub enum ResolvedTerm {
     Cons(Box<ResolvedTerm>, Box<ResolvedTerm>),
     Tuple(Vec<ResolvedTerm>),
     Map(Vec<(ResolvedTerm, ResolvedTerm)>),
+    /// Hash-map trie node (`MapData::HashHead` / `HashNode`).
+    /// Consumers wanting flat key/value pairs walk the elements
+    /// themselves; faithful trie reconstruction is deferred.
+    HashMapNode { elements: Vec<ResolvedTerm> },
     Pid { node: u32, id: u32, serial: u32 },
     Port { node: u64, id: u64 },
     Binary(Vec<u8>),
@@ -274,6 +278,19 @@ revisit triggers.
   on this single resolve") is engineering-bounded: the
   benchmark needed to set a sensible default does not exist
   yet. Lands when a UI consumer surfaces the need.
+- **Faithful hash-map trie reconstruction.** v0.1 surfaces
+  `MapData::HashHead` / `MapData::HashNode` as the typed
+  `ResolvedTerm::HashMapNode { elements }` marker -- consumers
+  see "this was a hash-map node, here are the resolved
+  children" and walk the elements themselves. A reconstruction
+  to flat `(key, value)` pairs requires the bitmap-driven trie
+  walk in `crashdump_viewer.erl::expand_term/3` (header word
+  parse + sub-node descent + leaf k/v extraction), which is
+  non-trivial. *Engineering reason:* the toolbox-builder
+  primitive consumers reach for first is "tell me what was
+  here, in source order"; the flat-pairs reconstruction is a
+  display-layer concern best solved when a consumer (likely a
+  TUI map-renderer) surfaces a concrete shape requirement.
 
 ## Definition of done for v0.1
 

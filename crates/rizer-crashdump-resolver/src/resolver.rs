@@ -399,17 +399,18 @@ impl<'cd, 'a> HeapResolver<'cd, 'a> {
                 ResolvedTerm::Map(pairs)
             }
             MapData::HashHead { elements, .. } | MapData::HashNode { elements, .. } => {
-                // Hash-map nodes: elements are heap pointers to sub-nodes or
-                // key-value pairs. Resolve each element and wrap as a Tuple to
-                // carry structural information through. A proper reconstruction
-                // of the hash trie is out of scope for v0.1 (the tool-builder
-                // test does not require it; the consumer can walk the Tuple
-                // elements and re-resolve from the addresses).
-                let relems: Vec<_> = elements
+                // Hash-map trie nodes: elements are heap pointers to sub-nodes
+                // or to key-value pairs. v0.1 resolves each element and
+                // surfaces them as `ResolvedTerm::HashMapNode { elements }`
+                // so consumers can distinguish a hash-map node from a tuple.
+                // Faithful trie reconstruction (the bitmap-driven walk in
+                // crashdump_viewer.erl::expand_term/3) is deferred -- see
+                // the scope doc Deferred section.
+                let elements: Vec<_> = elements
                     .iter()
                     .map(|e| self.resolve_term(e, visited, depth))
                     .collect();
-                ResolvedTerm::Tuple(relems)
+                ResolvedTerm::HashMapNode { elements }
             }
         }
     }
