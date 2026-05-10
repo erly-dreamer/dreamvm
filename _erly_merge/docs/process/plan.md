@@ -39,6 +39,19 @@ Recently shipped:
   DepthCut / HashMapNode markers, fixes the inspector's
   shared-pointer-collapses-to-cycle bug via per-call
   visited set with post-order pop. Status: ready.
+- `6a675ac` -> `275782e` rizer-crashdump-diff v0.1
+  (scope doc + impl + memory-semantics doc fix). Layer 4
+  view-crate per ADR 0010. Borrowed `&CrashDump<'a>` inputs;
+  emits raw deltas (no 10% threshold -- presentation
+  policy lives at the consumer); deterministic ordering;
+  identity (`diff(x, x)` is empty); reflexivity-of-counts
+  under swap. Six axes covered (header, memory, processes,
+  modules, spawned-as MFAs, ETS). Status: ready. Phase 7.5
+  view-crate cluster now complete.
+- `2696ebb` rizer-crashdump docstring tightening
+  (EtsTableEntry.memory_bytes calls out the Words*8
+  conversion; LoadedModuleEntry.old_code_size spells out
+  the OTP "Old size:" hot-code-load semantics).
 
 ## Up next
 
@@ -58,10 +71,10 @@ rizer-elixir-ast, rizer-project-lock.
   rizer-app-src (.app.src), rizer-beam-disasm (BEAM Code
   chunk -- the largest single gap, multi-week chunk),
   rizer-msacc, rizer-instrument.
-- Crashdump tier (Phase 7.5): rizer-crashdump-diff
-  (compare two CrashDump values -- process / memory / ETS
-  deltas; mirrors rizer-beam-diff). rizer-crashdump-resolver
-  is shipped (v0.1, see *Now* recent activity).
+- Crashdump tier (Phase 7.5): both shipped at v0.1.
+  rizer-crashdump-resolver (cross-process heap address
+  resolution) and rizer-crashdump-diff (two-input
+  structural delta). See *Now* recent activity above.
 - Phase 9.5 live family: redbug-style live tracing
   (rizer-trace-live), live profiler triggers
   (rizer-{c,e,f}prof-live, rizer-msacc-live,
