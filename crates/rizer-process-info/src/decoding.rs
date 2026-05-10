@@ -21,7 +21,7 @@ use crate::error::{TermDescription, describe_term};
 use crate::types::{
     BinaryRef, DictionaryEntry, GarbageCollection, LastCalls, LinkTarget, MaxHeapSize,
     MessageQueueData, Mfa, MfaLocation, MonitorBy, MonitorTarget, ProcessInfo, ProcessPriority,
-    ProcessStatus, Suspending,
+    ProcessStatus, StackFrame, StackFrameArity, Suspending,
 };
 use crate::{Item, ProcessInfoLiveError};
 
@@ -221,7 +221,7 @@ pub(crate) fn apply_proplist_entry(
             info.priority = Some(decode_priority(value, call)?);
         }
         "trace" => {
-            info.trace = Some(expect_integer_signed(value, Item::Trace, call)?);
+            info.trace = Some(expect_nonneg_integer(value, Item::Trace, call)?);
         }
         "binary" => {
             info.binary = Some(decode_binary_refs(value, call)?);
@@ -268,7 +268,7 @@ pub(crate) fn apply_proplist_entry(
             let frames = expect_list(value, Item::CurrentStacktrace, call)?;
             let mut v = Vec::with_capacity(frames.len());
             for f in frames {
-                v.push(decode_mfa_with_location(f, Item::CurrentStacktrace, call)?);
+                v.push(decode_stack_frame(f, call)?);
             }
             info.current_stacktrace = Some(v);
         }
@@ -360,6 +360,59 @@ fn decode_mfa(t: &Term, item: Item, call: &'static str) -> Result<Mfa, ProcessIn
         function,
         arity,
     })
+}
+
+/// `current_stacktrace` frame: `{M, F, Arity | Args, Location}` (4-tuple)
+/// or `{M, F, Arity | Args}` (3-tuple).
+///
+/// Per `erts/preloaded/src/erlang.erl::stack_item/0` (lines 8440-8445), the
+/// third element may be either an integer arity OR a list of captured argument
+/// terms (the latter for frames produced by argument-preserving raises like
+/// `try ... catch`). Both variants surface through [`StackFrameArity`].
+fn decode_stack_frame(t: &Term, call: &'static str) -> Result<StackFrame, ProcessInfoLiveError> {
+    let item = Item::CurrentStacktrace;
+    match t {
+        Term::Tuple(elems) if elems.len() == 3 => {
+            let module = expect_atom(&elems[0], item.clone(), call)?;
+            let function = expect_atom(&elems[1], item.clone(), call)?;
+            let arity = decode_stack_frame_arity(&elems[2], call)?;
+            Ok(StackFrame {
+                module,
+                function,
+                arity,
+                file: None,
+                line: None,
+            })
+        }
+        Term::Tuple(elems) if elems.len() == 4 => {
+            let module = expect_atom(&elems[0], item.clone(), call)?;
+            let function = expect_atom(&elems[1], item.clone(), call)?;
+            let arity = decode_stack_frame_arity(&elems[2], call)?;
+            let (file, line) = decode_location_info(&elems[3], item, call)?;
+            Ok(StackFrame {
+                module,
+                function,
+                arity,
+                file,
+                line,
+            })
+        }
+        other => Err(decode_error(item, other, call)),
+    }
+}
+
+/// Decode the third slot of a stack-trace frame: integer arity or arglist.
+fn decode_stack_frame_arity(
+    t: &Term,
+    call: &'static str,
+) -> Result<StackFrameArity, ProcessInfoLiveError> {
+    match t {
+        Term::SmallInteger(n) => Ok(StackFrameArity::Arity(*n)),
+        Term::Integer(n) if *n >= 0 && *n <= 255 => Ok(StackFrameArity::Arity(*n as u8)),
+        Term::Nil => Ok(StackFrameArity::Args(Vec::new())),
+        Term::List { elements, .. } => Ok(StackFrameArity::Args(elements.clone())),
+        other => Err(decode_error(Item::CurrentStacktrace, other, call)),
+    }
 }
 
 /// `{M, F, A}` or `{M, F, A, [{file, F}, {line, L}]}` location variant.
@@ -493,16 +546,16 @@ fn decode_monitors(
                 out.push(target);
             }
             "port" => {
-                match &tup[1] {
-                    Term::Port(p) => out.push(MonitorTarget::Port(p.clone())),
-                    // Port monitors by name produce {port, {Name, Node}} shapes
-                    // that we surface as Other (deferred typed).
-                    _ => {
-                        // Skip port-by-name shapes; the typed Port variant covers
-                        // the common case. Falling through to ignore is acceptable
-                        // for v0.1.
+                let target = match &tup[1] {
+                    Term::Port(p) => MonitorTarget::Port(p.clone()),
+                    Term::Tuple(t) if t.len() == 2 => {
+                        let name = expect_atom(&t[0], Item::Monitors, call)?;
+                        let node = expect_atom(&t[1], Item::Monitors, call)?;
+                        MonitorTarget::PortName { name, node }
                     }
-                }
+                    other => return Err(decode_error(Item::Monitors, other, call)),
+                };
+                out.push(target);
             }
             _ => {
                 // Unknown monitor type tag: ignore for forward-compatibility.
@@ -763,28 +816,10 @@ pub(crate) fn expect_nonneg_integer(
     match t {
         Term::SmallInteger(n) => Ok(*n as u64),
         Term::Integer(n) if *n >= 0 => Ok(*n as u64),
-        Term::BigInt(_) => {
-            // For process_info values, u64 is sufficient; any BigInt
-            // here would be pathological. Real OTP never returns BigInt
-            // for the numeric process-info items (heap_size, reductions,
-            // etc.) because the values are bounded by the ERTS allocator.
-            // Treat as 0 to avoid a hard error; this path is effectively
-            // unreachable in practice.
-            Ok(0)
-        }
-        other => Err(decode_error(item, other, call)),
-    }
-}
-
-/// Expect any integer (signed).
-fn expect_integer_signed(
-    t: &Term,
-    item: Item,
-    call: &'static str,
-) -> Result<i64, ProcessInfoLiveError> {
-    match t {
-        Term::SmallInteger(n) => Ok(*n as i64),
-        Term::Integer(n) => Ok(*n as i64),
+        // BigInt values do not fit in u64; numeric process-info items
+        // (heap_size, reductions, etc.) are bounded by the ERTS allocator
+        // so the real BIF never produces this shape -- but if it does, we
+        // surface a typed error rather than silently truncating.
         other => Err(decode_error(item, other, call)),
     }
 }

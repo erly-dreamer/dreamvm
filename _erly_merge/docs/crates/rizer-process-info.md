@@ -210,7 +210,7 @@ pub struct ProcessInfo {
     pub group_leader: Option<Pid>,
     pub reductions: Option<u64>,
     pub priority: Option<ProcessPriority>,
-    pub trace: Option<i64>,
+    pub trace: Option<u64>,
     pub binary: Option<Vec<BinaryRef>>,
     pub sequential_trace_token: Option<Term>,
     pub catchlevel: Option<u32>,
@@ -222,7 +222,7 @@ pub struct ProcessInfo {
     pub min_bin_vheap_size: Option<u64>,
     pub max_heap_size: Option<MaxHeapSize>,
     pub current_location: Option<MfaLocation>,
-    pub current_stacktrace: Option<Vec<MfaLocation>>,
+    pub current_stacktrace: Option<Vec<StackFrame>>,
     pub message_queue_data: Option<MessageQueueData>,
     pub garbage_collection_info: Option<Term>,   // deferred: typed proplist
     pub magic_ref: Option<Vec<Term>>,
@@ -245,12 +245,22 @@ pub struct Mfa { pub module: Atom, pub function: Atom, pub arity: u8 }
 pub struct MfaLocation { pub mfa: Mfa, pub file: Option<String>,
     pub line: Option<u64> }
 
+// Distinct from MfaLocation: stack-trace frames carry arity OR a
+// captured arglist per `erlang.erl::stack_item/0` (lines 8440-8445).
+pub enum StackFrameArity { Arity(u8), Args(Vec<Term>) }
+pub struct StackFrame { pub module: Atom, pub function: Atom,
+    pub arity: StackFrameArity, pub file: Option<String>,
+    pub line: Option<u64> }
+
 pub enum LinkTarget { Pid(Pid), Port(Port) }
 
+// Per `erlang.erl:8420-8422`, the inner union is shared across both
+// `process` and `port` tags: `pid() | port() | {RegName, Node}`.
 pub enum MonitorTarget {
     Process(Pid),
     ProcessName { name: Atom, node: Atom },
     Port(Port),
+    PortName { name: Atom, node: Atom },
 }
 
 pub enum MonitorBy { Pid(Pid), Port(Port), Other(Term) }
@@ -456,9 +466,13 @@ pub enum ProcessInfoLiveError {
     path + at least one malformed input -> `DecodeItem`.
   - Reply unwrapping: `undefined` -> `Ok(None)`, list ->
     decoded `ProcessInfo`, anything else -> `UnexpectedReply`.
-  - `registered_name` quirk: single-call `[]` -> `None`,
-    single-call atom -> `Some(atom)`, list-form `{registered_name, []}`
-    -> `None`, list-form `{registered_name, atom}` -> `Some(atom)`.
+  - `registered_name` quirk: list-form `{registered_name, []}` ->
+    `None`, list-form `{registered_name, atom}` -> `Some(atom)`.
+    The wrapper always sends list-form on the wire (even
+    single-element queries), so the bare-atom / bare-`[]`
+    single-call return shapes from `erl_bif_info.c:1605-1620`
+    are unreachable through the public API. The internal
+    decoder still tolerates both for completeness.
   - Per-error-variant unit tests (`UnexpectedReply`,
     `DecodeItem`, `RpcEncode`, `RpcTimeout`, `NodeDown`,
     `Adapter`).

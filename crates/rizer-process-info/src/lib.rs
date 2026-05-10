@@ -76,7 +76,7 @@ pub use items::Item;
 pub use types::{
     BinaryRef, DictionaryEntry, GarbageCollection, LastCalls, LinkTarget, MaxHeapSize,
     MessageQueueData, Mfa, MfaLocation, MonitorBy, MonitorTarget, ProcessInfo, ProcessPriority,
-    ProcessStatus, Suspending,
+    ProcessStatus, StackFrame, StackFrameArity, Suspending,
 };
 
 // Re-export upstream dist / connection types consumers compose with.

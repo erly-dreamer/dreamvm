@@ -482,6 +482,29 @@ fn monitors_process_by_name() {
 }
 
 #[test]
+fn monitors_port_by_name_decoded() {
+    // {port, {RegName, Node}} -- per `erlang.erl:8420-8422` the inner union
+    // covers `pid() | port() | {RegName, Node}` for both `process` and
+    // `port` tags.
+    let entry = Term::Tuple(vec![
+        atom_term("port"),
+        Term::Tuple(vec![atom_term("my_port"), atom_term("remote@host")]),
+    ]);
+    let mon_list = Term::List {
+        elements: vec![entry],
+        tail: Box::new(Term::Nil),
+    };
+    let reply = proplist_reply("monitors", mon_list);
+    let info = query_one(Item::Monitors, reply).unwrap();
+    let monitors = info.monitors.unwrap();
+    assert_eq!(monitors.len(), 1);
+    assert!(matches!(
+        &monitors[0],
+        rizer_process_info::MonitorTarget::PortName { .. }
+    ));
+}
+
+#[test]
 fn monitors_bad_entry_arity() {
     let bad = Term::List {
         elements: vec![Term::Tuple(vec![atom_term("process")])],
@@ -845,6 +868,27 @@ fn trace_bad() {
     ));
 }
 
+#[test]
+fn nonneg_integer_bigint_surfaces_decode_item() {
+    // Pathological BigInt for a numeric process-info field returns a typed
+    // DecodeItem rather than silently truncating. Real OTP never produces
+    // BigInt for these fields (allocator-bounded), but if it did, a loud
+    // error beats a misleading 0.
+    let big_value = Term::BigInt(rizer_etf::BigInt {
+        sign: rizer_etf::Sign::Positive,
+        digits: vec![0xFF; 16],
+    });
+    let reply = proplist_reply("reductions", big_value);
+    let err = query_one(Item::Reductions, reply).unwrap_err();
+    assert!(matches!(
+        err,
+        ProcessInfoLiveError::DecodeItem {
+            item: Item::Reductions,
+            ..
+        }
+    ));
+}
+
 // ---------------------------------------------------------------------------
 // binary
 // ---------------------------------------------------------------------------
@@ -1186,7 +1230,43 @@ fn current_stacktrace_with_frame() {
     };
     let reply = proplist_reply("current_stacktrace", list);
     let info = query_one(Item::CurrentStacktrace, reply).unwrap();
-    assert_eq!(info.current_stacktrace.unwrap().len(), 1);
+    let frames = info.current_stacktrace.unwrap();
+    assert_eq!(frames.len(), 1);
+    assert!(matches!(
+        frames[0].arity,
+        rizer_process_info::StackFrameArity::Arity(1)
+    ));
+}
+
+#[test]
+fn current_stacktrace_with_arglist_frame() {
+    // Per `erts/preloaded/src/erlang.erl::stack_item/0` (lines 8440-8445),
+    // the third element of a stack-trace frame may be an argument list
+    // rather than an integer arity. This is what try ... catch and
+    // argument-preserving raise produce.
+    let frame = Term::Tuple(vec![
+        atom_term("erlang"),
+        atom_term("error"),
+        Term::List {
+            elements: vec![atom_term("boom"), Term::SmallInteger(42)],
+            tail: Box::new(Term::Nil),
+        },
+        Term::Nil,
+    ]);
+    let list = Term::List {
+        elements: vec![frame],
+        tail: Box::new(Term::Nil),
+    };
+    let reply = proplist_reply("current_stacktrace", list);
+    let info = query_one(Item::CurrentStacktrace, reply).unwrap();
+    let frames = info.current_stacktrace.unwrap();
+    assert_eq!(frames.len(), 1);
+    match &frames[0].arity {
+        rizer_process_info::StackFrameArity::Args(args) => {
+            assert_eq!(args.len(), 2);
+        }
+        other => panic!("expected Args, got {other:?}"),
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -103,6 +103,42 @@ pub struct MfaLocation {
 }
 
 // ---------------------------------------------------------------------------
+// StackFrameArity / StackFrame
+// ---------------------------------------------------------------------------
+
+/// Arity slot of a stack-trace frame.
+///
+/// Per `erts/preloaded/src/erlang.erl::stack_item/0` (lines 8440-8445), the
+/// third element of a `current_stacktrace` frame is `arity() | (Args :: [term()])`.
+/// Frames captured from `try ... catch` or argument-preserving raises carry
+/// the arglist; frames from ordinary call traces carry the integer arity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StackFrameArity {
+    /// Integer arity (the common case).
+    Arity(u8),
+    /// Argument list (preserved when the frame captured arguments).
+    Args(Vec<Term>),
+}
+
+/// A `current_stacktrace` frame: MFA-or-args plus optional source location.
+///
+/// Distinct from [`MfaLocation`] (used by `current_location`) because the
+/// stack-frame third element may be an arglist rather than an integer arity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StackFrame {
+    /// Module atom.
+    pub module: Atom,
+    /// Function atom.
+    pub function: Atom,
+    /// Integer arity or captured argument list.
+    pub arity: StackFrameArity,
+    /// Source file path, if available.
+    pub file: Option<String>,
+    /// Source line number, if available.
+    pub line: Option<u64>,
+}
+
+// ---------------------------------------------------------------------------
 // LinkTarget
 // ---------------------------------------------------------------------------
 
@@ -136,8 +172,19 @@ pub enum MonitorTarget {
         /// Node name atom.
         node: Atom,
     },
-    /// Monitoring a port.
+    /// Monitoring a port by direct port reference.
     Port(Port),
+    /// Monitoring a port by registered name on a node.
+    ///
+    /// Per `erts/preloaded/src/erlang.erl:8420-8422`, monitor targets share
+    /// the union `pid() | port() | {RegName, Node}`; the registered-name form
+    /// applies to both `process` and `port` tags.
+    PortName {
+        /// Registered name.
+        name: Atom,
+        /// Node name atom.
+        node: Atom,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -337,8 +384,9 @@ pub struct ProcessInfo {
     pub reductions: Option<u64>,
     /// `priority`: scheduling priority.
     pub priority: Option<ProcessPriority>,
-    /// `trace`: trace flag bitmask (internal).
-    pub trace: Option<i64>,
+    /// `trace`: trace flag bitmask (internal). Non-negative integer per
+    /// `erts/preloaded/src/erlang.erl:8437`.
+    pub trace: Option<u64>,
     /// `binary`: reference-counted binaries held by this process.
     pub binary: Option<Vec<BinaryRef>>,
     /// `sequential_trace_token`: the sequential trace token, or `[]` if none.
@@ -361,8 +409,9 @@ pub struct ProcessInfo {
     pub max_heap_size: Option<MaxHeapSize>,
     /// `current_location`: `{M, F, A}` with source location info.
     pub current_location: Option<MfaLocation>,
-    /// `current_stacktrace`: stack frames with source location info.
-    pub current_stacktrace: Option<Vec<MfaLocation>>,
+    /// `current_stacktrace`: stack frames; per-frame third element may be
+    /// integer arity or argument list (see [`StackFrameArity`]).
+    pub current_stacktrace: Option<Vec<StackFrame>>,
     /// `message_queue_data`: mailbox storage strategy.
     pub message_queue_data: Option<MessageQueueData>,
     /// `garbage_collection_info`: raw GC info proplist (deferred typed).
