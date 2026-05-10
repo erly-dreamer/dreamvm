@@ -238,6 +238,22 @@
 //!                              `crates/rizer-ets-snapshot/tests/fixtures/`. Requires OTP
 //!                              (`escript`) on PATH (pinned via `mise.toml`).
 //!                              See ADR 0008.
+//!   gen-cover-fixtures         Regenerate the rizer-cover .coverdata fixtures. Drives
+//!                              `cover:start` + `cover:compile` on hand-built worker
+//!                              modules with deterministic workloads, then `cover:export/1`.
+//!                              Three scenarios: empty (no compiled modules; expected
+//!                              0-byte file), single-module (one worker, deterministic
+//!                              recursion), multi-module (two workers). Requires OTP
+//!                              (`escript`) on PATH (pinned via `mise.toml`).
+//!   gen-cover-oracle           Regenerate the rizer-cover differential oracle by driving
+//!                              `oracles/cover/probe.erl` against each .coverdata fixture.
+//!                              The probe is a faithful reimplementation of
+//!                              `cover.erl::get_term/1` (1-byte prefix + optional `$size`
+//!                              indirection + `binary_to_term/1`); it emits per-fixture
+//!                              bump rows lex-sorted by (module, function, arity, clause,
+//!                              line). Writes `cover_oracle.toml` under
+//!                              `crates/rizer-cover/tests/fixtures/`. Requires OTP
+//!                              (`escript`) on PATH (pinned via `mise.toml`). See ADR 0008.
 
 #![forbid(unsafe_code)]
 
@@ -299,6 +315,8 @@ fn main() {
         Some("gen-xref-oracle") => exit_on_err(oracle::gen_xref_oracle()),
         Some("gen-ets-snapshot-fixtures") => exit_on_err(oracle::gen_ets_snapshot_fixtures()),
         Some("gen-ets-snapshot-oracle") => exit_on_err(oracle::gen_ets_snapshot_oracle()),
+        Some("gen-cover-fixtures") => exit_on_err(oracle::gen_cover_fixtures()),
+        Some("gen-cover-oracle") => exit_on_err(oracle::gen_cover_oracle()),
         Some(unknown) => {
             eprintln!("unknown subcommand: {unknown}");
             usage();
@@ -334,6 +352,7 @@ fn usage() {
          gen-project-probe-oracle, \
          gen-xref-fixtures, gen-xref-oracle, \
          gen-ets-snapshot-fixtures, gen-ets-snapshot-oracle, \
+         gen-cover-fixtures, gen-cover-oracle, \
          gen-crashdump-diff-fixtures, \
          gen-crashdump-resolver-fixtures"
     );

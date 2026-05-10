@@ -1,0 +1,135 @@
+# cover_oracle.toml -- committed differential oracle for rizer-cover
+#
+# DO NOT HAND-EDIT. Regenerate with:
+#   cargo xtask gen-cover-fixtures
+#   cargo xtask gen-cover-oracle
+#
+# OTP release: 28
+# Probe:       crates/xtask/oracles/cover/probe.erl
+# Fixtures:    crates/rizer-cover/tests/fixtures/
+#
+# Schema:
+#   kind = "cover" -- one per fixture; fields:
+#     fixture, bump_count,
+#     bumps: list of {module, function, arity, clause, line, count}
+#     bumps are sorted lex by (module, function, arity, clause, line)
+
+[[entry]]
+kind = "cover"
+fixture = "empty"
+bump_count = 0
+bumps = []
+
+[[entry]]
+kind = "cover"
+fixture = "single-module"
+bump_count = 5
+
+[[entry.bumps]]
+module = "worker_a"
+function = "double"
+arity = 1
+clause = 1
+line = 8
+count = 30
+
+[[entry.bumps]]
+module = "worker_a"
+function = "run"
+arity = 1
+clause = 1
+line = 3
+count = 5
+
+[[entry.bumps]]
+module = "worker_a"
+function = "run"
+arity = 1
+clause = 2
+line = 5
+count = 15
+
+[[entry.bumps]]
+module = "worker_a"
+function = "run"
+arity = 1
+clause = 2
+line = 6
+count = 15
+
+[[entry.bumps]]
+module = "worker_a"
+function = "run"
+arity = 1
+clause = 2
+line = 7
+count = 15
+
+[[entry]]
+kind = "cover"
+fixture = "multi-module"
+bump_count = 8
+
+[[entry.bumps]]
+module = "worker_a"
+function = "double"
+arity = 1
+clause = 1
+line = 8
+count = 12
+
+[[entry.bumps]]
+module = "worker_a"
+function = "run"
+arity = 1
+clause = 1
+line = 3
+count = 3
+
+[[entry.bumps]]
+module = "worker_a"
+function = "run"
+arity = 1
+clause = 2
+line = 5
+count = 6
+
+[[entry.bumps]]
+module = "worker_a"
+function = "run"
+arity = 1
+clause = 2
+line = 6
+count = 6
+
+[[entry.bumps]]
+module = "worker_a"
+function = "run"
+arity = 1
+clause = 2
+line = 7
+count = 6
+
+[[entry.bumps]]
+module = "worker_b"
+function = "greet"
+arity = 1
+clause = 1
+line = 3
+count = 4
+
+[[entry.bumps]]
+module = "worker_b"
+function = "greet"
+arity = 1
+clause = 2
+line = 4
+count = 0
+
+[[entry.bumps]]
+module = "worker_b"
+function = "say"
+arity = 1
+clause = 1
+line = 5
+count = 4
