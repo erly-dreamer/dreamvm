@@ -23,30 +23,35 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**rizer-trace-live v0.1 buildout.** First crate of phase 9.5
-(live runtime adapters). Layer 5; composes `rizer-rpc`
-(control plane) + `rizer-erldist-blocking` (transport) +
-`rizer-tracer-client` (event stream) + `rizer-trace-events`
-(typing). Scope doc landed; this session pulls the buildout
-into Now per ADR 0005.
-
-DoD per `docs/crates/rizer-trace-live.md` (Definition of done
-for v0.1): public API shape (TraceLive, TraceSession, Recipe,
-Pattern, PatternAction, ProcessSelector, ProcessFlags, Limits,
-TraceSummary, StopReason, TraceLiveError); layer-5 entry in
-xtask layer_map; golden-ETF recipe-encoding unit tests, limits
-enforcement tests, Drop-cleanup mock-adapter test, error-variant
-tests; integration test pair against mise-pinned OTP 28
-(iterate-to-completion + explicit stop); no separate oracle
-file per ADR 0016 (adapter-crate carve-out). Cleanup story is
-naive RPC + graceful Drop, empirically verified against OTP 28
-(`dbg:start/1` does not install parent monitor on the legacy
-path). `kill -9` of local process leaks remote trace state
-(documented limitation, same-access caveat); linked-anchor
-pattern queued deferred. OTP 27+ session-based `trace:*` BIFs
-deferred-with-engineering-reason.
+**Pull the next phase-9.5 candidate.** With rizer-trace-live
+shipped, the live family has its bedrock primitive. The next
+buildout candidate per the at-a-glance table is one of: a
+trigger-and-collect adapter (rizer-{c,e,f}prof-live,
+rizer-msacc-live, rizer-instrument-live -- each a thin layer
+over the static parser), a runtime-only query crate
+(rizer-process-info, rizer-system-info, rizer-pg,
+rizer-global, rizer-net-kernel, rizer-supervisor,
+rizer-app-runtime, rizer-persistent-term), or
+rizer-crashdump-trigger (live trigger + capture, pairs with
+the resolver). Confirm the next-up choice and pull it into Now;
+the trigger-and-collect adapters are the smallest individual
+chunks and would let the live family ship breadth quickly.
 
 Recently shipped:
+
+- rizer-trace-live v0.1 (Layer 5 live tracer wrapping OTP `dbg`
+  with redbug-style guardrails: bounded sessions, recipe
+  builder, naive RPC + graceful Drop cleanup). Composes
+  rizer-rpc + rizer-erldist-blocking (control plane) +
+  rizer-tracer-client + rizer-trace-events (event stream).
+  31 unit + 20 golden-ETF + 3 mock-adapter Drop tests; 2
+  real-OTP integration tests against mise-pinned OTP 28. No
+  separate oracle file per ADR 0016 (adapter-crate carve-out).
+  Chunk-boundary review caught a critical encoding bug:
+  PatternAction was emitting dbg's shorthand atoms (`c`/`x`/`cx`)
+  whose expansions in `dbg.erl:2790-2811` are not what consumers
+  expect (`c` is `caller_trace`, not "count call only"). Fix
+  emits explicit match-spec lists.
 
 - rizer-app-resource `vsn` typing widened from
   `Option<String>` to a typed `Vsn` enum
@@ -94,9 +99,8 @@ rizer-elixir-ast, rizer-project-lock.
 - Static format coverage: rizer-beam-disasm (BEAM Code chunk
   -- the largest single gap, multi-week chunk). rizer-cover,
   rizer-msacc, and rizer-instrument shipped at v0.1.
-- Phase 9.5 live family: rizer-trace-live scope doc landed
-  (see *Now*); v0.1 implementation is the next-up
-  buildout. After that: rizer-{c,e,f}prof-live,
+- Phase 9.5 live family: rizer-trace-live v0.1 shipped (the
+  bedrock primitive). Remaining: rizer-{c,e,f}prof-live,
   rizer-msacc-live, rizer-instrument-live (each a thin
   trigger-and-collect over the static parser), runtime-only
   queries (rizer-process-info, rizer-system-info, rizer-pg,

@@ -1,8 +1,8 @@
 # rizer-trace-live
 
-Status: anticipated
-Release: --
-Layer: 5 (planned; depends on `rizer-symbols`, `rizer-etf`,
+Status: ready
+Release: v0.1
+Layer: 5 (depends on `rizer-symbols`, `rizer-etf`,
 `rizer-trace-events`, `rizer-rpc`, `rizer-tracer-client`,
 `rizer-erldist-blocking`)
 Peer-OTP: 26.0+ (legacy `dbg` API; default range per
