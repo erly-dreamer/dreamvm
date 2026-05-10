@@ -34,6 +34,11 @@ struct OracleEntry {
     ets_memory: Option<i64>,
     loaded_module_count: i64,
     truncated: bool,
+    /// Empty string means absent in the dump (older OTP, or no native code
+    /// loaded). Non-empty means present, with verbatim contents from the
+    /// `Taints:` line.
+    #[serde(default)]
+    taints: String,
 }
 
 #[derive(Deserialize)]
@@ -247,5 +252,13 @@ fn check_entry(entry: &OracleEntry) {
         entry.truncated,
         "fixture {:?}: truncated mismatch",
         entry.fixture
+    );
+
+    // Taints: empty oracle string means absent; otherwise must match.
+    let parsed_taints = cd.header.taints.as_deref().unwrap_or("");
+    assert_eq!(
+        parsed_taints, entry.taints,
+        "fixture {:?}: taints mismatch (parsed={:?}, oracle={:?})",
+        entry.fixture, parsed_taints, entry.taints
     );
 }

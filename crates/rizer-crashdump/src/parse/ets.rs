@@ -17,7 +17,7 @@ pub fn parse_ets_tables<'a>(
     let mut tables: Vec<EtsTableEntry<'a>> = Vec::new();
 
     for section in sections.iter().filter(|s| s.tag == "ets") {
-        let owner_pid = section.id.as_deref().and_then(|s| parse_pid(s, local_node));
+        let owner_pid = section.id.and_then(|s| parse_pid(s, local_node));
 
         let body_bytes = &source[section.body_offset..section.body_offset + section.body_len];
         let body = std::str::from_utf8(body_bytes).unwrap_or("");

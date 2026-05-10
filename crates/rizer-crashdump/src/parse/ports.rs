@@ -15,7 +15,7 @@ pub fn parse_ports<'a>(
     let mut ports: Vec<PortEntry<'a>> = Vec::new();
 
     for section in sections.iter().filter(|s| s.tag == "port") {
-        let Some(ref port_str) = section.id else {
+        let Some(port_str) = section.id else {
             continue;
         };
 

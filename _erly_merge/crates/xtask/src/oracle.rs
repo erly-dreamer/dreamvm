@@ -2340,6 +2340,11 @@ struct CrashdumpOracleEntry {
     ets_memory: Option<i64>,
     loaded_module_count: i64,
     truncated: bool,
+    /// Verbatim contents of the `Taints:` line (NIFs / drivers with
+    /// loaded native code). Empty string when absent. Kept as a String
+    /// so `serde` writes an empty string in the TOML rather than
+    /// omitting the field entirely.
+    taints: String,
 }
 
 /// Regenerate the crashdump differential oracle.
@@ -2433,7 +2438,10 @@ pub fn gen_crashdump_oracle() -> Result<(), String> {
          #   code_memory          -- code memory in bytes\n\
          #   ets_memory           -- ETS memory in bytes\n\
          #   loaded_module_count  -- number of loaded modules\n\
-         #   truncated            -- whether the dump lacks =end\n",
+         #   truncated            -- whether the dump lacks =end\n\
+         #   taints               -- verbatim Taints: line contents (NIFs /\n\
+         #                           drivers with loaded native code), empty\n\
+         #                           string when absent\n",
     );
 
     let count = entries.len();
@@ -2457,9 +2465,9 @@ fn parse_crashdump_oracle_line(
     line: &str,
 ) -> Result<CrashdumpOracleEntry, String> {
     let parts: Vec<&str> = line.split('\t').collect();
-    if parts.len() < 20 {
+    if parts.len() < 21 {
         return Err(format!(
-            "probe output for {} has {} fields, expected >=20: {line:?}",
+            "probe output for {} has {} fields, expected >=21: {line:?}",
             fixture_path.display(),
             parts.len()
         ));
@@ -2506,6 +2514,7 @@ fn parse_crashdump_oracle_line(
         ets_memory: parse_i64_opt(parts[17]),
         loaded_module_count: parse_i64(parts[18]),
         truncated: parse_bool(parts[19]),
+        taints: parts[20].to_string(),
     })
 }
 

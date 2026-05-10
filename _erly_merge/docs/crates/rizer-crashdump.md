@@ -105,6 +105,13 @@ pub struct CrashDumpHeader {
     /// Thread that triggered the dump (e.g. "Scheduler 3", or
     /// "ERTS_INTERNAL_THREAD").
     pub triggering_thread: String,
+    /// Verbatim contents of the `Taints:` line (NIFs and drivers
+    /// that have loaded native code). `None` when the line is
+    /// absent (older OTP, or a node that loaded no NIFs and no
+    /// native drivers); `Some("")` when the line is present but
+    /// empty. Operationally useful: a crash in a tainted node
+    /// points triage at the named NIF / driver as a suspect.
+    pub taints: Option<String>,
 }
 
 pub struct AtomTable {
@@ -236,16 +243,19 @@ pub struct SectionIndex<'a> {
     /// order, with byte offsets into the original input. Use
     /// `body_at` to retrieve the raw section body for sections
     /// the typed projections do not handle.
-    pub sections: Vec<SectionRef>,
+    pub sections: Vec<SectionRef<'a>>,
     pub source: &'a [u8],
 }
 
-pub struct SectionRef {
+#[derive(Copy, Clone)]
+pub struct SectionRef<'a> {
     /// The literal tag name, e.g. "proc", "ets", "binary".
-    pub tag: String,
+    /// Borrowed from the source bytes; no heap allocation.
+    pub tag: &'a str,
     /// The post-colon identifier, when the section's tag has
     /// one (e.g. for `=proc:<0.42.0>`, the id is `<0.42.0>`).
-    pub id: Option<String>,
+    /// Borrowed from the source bytes.
+    pub id: Option<&'a str>,
     /// Byte range in the source for the section's body
     /// (everything between this section's `=tag` line and the
     /// next `=tag` line or end-of-file).
@@ -254,8 +264,8 @@ pub struct SectionRef {
 }
 
 impl<'a> SectionIndex<'a> {
-    pub fn body_at(&self, section: &SectionRef) -> &'a [u8];
-    pub fn iter_sections(&self, tag: &str) -> impl Iterator<Item = &SectionRef>;
+    pub fn body_at(&self, section: &SectionRef<'a>) -> &'a [u8];
+    pub fn iter_sections(&self, tag: &str) -> impl Iterator<Item = &SectionRef<'a>>;
 }
 
 pub enum ProcessState {

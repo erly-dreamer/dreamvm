@@ -30,14 +30,17 @@ pub fn parse_header(
     let mut system_version: Option<String> = None;
     let mut atom_count_str: Option<String> = None;
     let mut triggering_thread: Option<String> = None;
+    let mut taints: Option<String> = None;
 
     for line in lines {
         if let Some(val) = line.strip_prefix("System version: ") {
             system_version = Some(val.trim_end().to_string());
         } else if let Some(val) = line.strip_prefix("Slogan: ") {
             slogan_parts.push(val);
-        } else if line.starts_with("Compiled: ") || line.starts_with("Taints: ") {
-            // Older OTP fields; skip.
+        } else if let Some(val) = line.strip_prefix("Taints: ") {
+            taints = Some(val.trim_end().to_string());
+        } else if line.starts_with("Compiled: ") {
+            // Older OTP field; skip.
         } else if let Some(val) = line.strip_prefix("Atoms: ") {
             atom_count_str = Some(val.trim_end().to_string());
         } else if let Some(val) = line.strip_prefix("Calling Thread: ") {
@@ -107,5 +110,6 @@ pub fn parse_header(
         system_version,
         atom_count,
         triggering_thread,
+        taints,
     })
 }

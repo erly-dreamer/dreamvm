@@ -454,12 +454,7 @@ fn port_parses() {
 fn section_index_covers_all_tags() {
     let dump = minimal_dump();
     let cd = from_bytes(&dump).expect("minimal dump should parse");
-    let tags: Vec<&str> = cd
-        .sections
-        .sections
-        .iter()
-        .map(|s| s.tag.as_str())
-        .collect();
+    let tags: Vec<&str> = cd.sections.sections.iter().map(|s| s.tag).collect();
     assert!(
         tags.contains(&"erl_crash_dump"),
         "should have erl_crash_dump section"

@@ -11,9 +11,12 @@
 %%   process_count \t port_count \t ets_count \t no_distribution \t
 %%   visible_count \t hidden_count \t not_connected_count \t
 %%   total_memory \t procs_memory \t sys_memory \t atom_memory \t
-%%   bin_memory \t code_memory \t ets_memory \t module_count \t truncated
+%%   bin_memory \t code_memory \t ets_memory \t module_count \t truncated \t
+%%   taints
 %%
 %% Fields whose value is unavailable are emitted as -1.
+%% taints is the empty string when absent (older OTP, or no native code
+%% loaded), non-empty otherwise.
 %%
 %% The probe uses crashdump_viewer's internal parse functions directly,
 %% bypassing the gen_server / wx GUI stack. It starts the crashdump_viewer
@@ -84,6 +87,9 @@ process_fixture(Path) ->
     Slogan = to_str(GIResult#general_info.slogan),
     SysVsn = to_str(GIResult#general_info.system_vsn),
     NumAtoms = parse_int(to_str(GIResult#general_info.num_atoms), -1),
+    %% Taints: empty string means absent (older OTP, or no NIFs / drivers
+    %% with native code loaded). Non-empty means present.
+    Taints = to_str(GIResult#general_info.taints),
 
     %% Derive truncation by scanning the raw dump bytes for the =end marker.
     %% crashdump_viewer stores truncation in the process dictionary via
@@ -196,7 +202,8 @@ process_fixture(Path) ->
         integer_to_list(CodeMem),
         integer_to_list(EtsMem),
         integer_to_list(ModCount),
-        Truncated
+        Truncated,
+        Taints
     ], "\t"),
     io:format("~s~n", [Line]),
     catch crashdump_viewer:stop(),
@@ -205,7 +212,7 @@ process_fixture(Path) ->
 emit_error_line(Path) ->
     %% Emit a sentinel line so the oracle generator gets the right number
     %% of lines even if this fixture fails to parse.
-    io:format("~s\terror\terror\t-1\t-1\t-1\t-1\tfalse\t0\t0\t0\t-1\t-1\t-1\t-1\t-1\t-1\t-1\t-1\tfalse~n",
+    io:format("~s\terror\terror\t-1\t-1\t-1\t-1\tfalse\t0\t0\t0\t-1\t-1\t-1\t-1\t-1\t-1\t-1\t-1\tfalse\t~n",
               [Path]).
 
 to_str(undefined) -> "";

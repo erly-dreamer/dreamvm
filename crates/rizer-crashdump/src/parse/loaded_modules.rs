@@ -34,7 +34,7 @@ pub fn parse_loaded_modules(
     let mut modules: Vec<LoadedModuleEntry> = Vec::new();
 
     for section in sections.iter().filter(|s| s.tag == "mod") {
-        let Some(ref mod_name) = section.id else {
+        let Some(mod_name) = section.id else {
             continue;
         };
         let atom = Atom::from_str(mod_name).map_err(|e| CrashDumpError::SectionShape {

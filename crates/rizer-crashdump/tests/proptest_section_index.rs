@@ -91,11 +91,11 @@ proptest! {
     fn iter_sections_matches_manual_filter(data in prop::collection::vec(any::<u8>(), 0..=65536)) {
         if let Ok(cd) = from_bytes(&data) {
             // Collect all unique tags.
-            let tags: std::collections::HashSet<String> = cd
+            let tags: std::collections::HashSet<&str> = cd
                 .sections
                 .sections
                 .iter()
-                .map(|s| s.tag.clone())
+                .map(|s| s.tag)
                 .collect();
 
             for tag in &tags {
@@ -104,7 +104,7 @@ proptest! {
                     .sections
                     .sections
                     .iter()
-                    .filter(|s| &s.tag == tag)
+                    .filter(|s| s.tag == *tag)
                     .collect();
                 prop_assert_eq!(
                     via_iter.len(),

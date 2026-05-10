@@ -2,13 +2,18 @@
 //! directory of every `=tag` or `=tag:id` section and its byte range.
 
 /// Reference to a single `=tag` section in the crash dump source.
-#[derive(Debug, Clone)]
-pub struct SectionRef {
-    /// The literal tag name, e.g. "proc", "ets", "binary".
-    pub tag: String,
+///
+/// The tag name and id are slices borrowed from the source bytes.
+/// `SectionRef` is `Copy`: it is two `&'a str` fields and two `usize`
+/// fields with no heap allocation.
+#[derive(Debug, Clone, Copy)]
+pub struct SectionRef<'a> {
+    /// The literal tag name, e.g. `"proc"`, `"ets"`, `"binary"`.
+    pub tag: &'a str,
     /// The post-colon identifier for sections whose tag carries one
-    /// (e.g. for `=proc:<0.42.0>` the id is `<0.42.0>`).
-    pub id: Option<String>,
+    /// (e.g. for `=proc:<0.42.0>` the id is `"<0.42.0>"`). `None`
+    /// for tags without an id (e.g. `=memory`, `=atoms`).
+    pub id: Option<&'a str>,
     /// Byte offset into the source where the section body starts
     /// (the line immediately after the `=tag` line).
     pub body_offset: usize,
@@ -22,19 +27,19 @@ pub struct SectionRef {
 #[derive(Debug)]
 pub struct SectionIndex<'a> {
     /// All sections found in the crash dump, in source order.
-    pub sections: Vec<SectionRef>,
+    pub sections: Vec<SectionRef<'a>>,
     /// The original source bytes; used by `body_at` to return body slices.
     pub source: &'a [u8],
 }
 
 impl<'a> SectionIndex<'a> {
     /// Return the raw bytes of `section`'s body.
-    pub fn body_at(&self, section: &SectionRef) -> &'a [u8] {
+    pub fn body_at(&self, section: &SectionRef<'a>) -> &'a [u8] {
         &self.source[section.body_offset..section.body_offset + section.body_len]
     }
 
     /// Iterate over all sections with the given tag name, in source order.
-    pub fn iter_sections(&self, tag: &str) -> impl Iterator<Item = &SectionRef> {
+    pub fn iter_sections(&self, tag: &str) -> impl Iterator<Item = &SectionRef<'a>> {
         self.sections.iter().filter(move |s| s.tag == tag)
     }
 }
@@ -44,7 +49,7 @@ impl<'a> SectionIndex<'a> {
 /// Returns the index and whether `=end` was found (the complement of
 /// `is_truncated`).
 pub fn build_index<'a>(source: &'a [u8], text: &'a str) -> (SectionIndex<'a>, bool) {
-    let mut sections: Vec<SectionRef> = Vec::new();
+    let mut sections: Vec<SectionRef<'a>> = Vec::new();
     let mut found_end = false;
 
     // Walk lines. For each `=tag` or `=tag:id` line at column 0, record
@@ -55,7 +60,7 @@ pub fn build_index<'a>(source: &'a [u8], text: &'a str) -> (SectionIndex<'a>, bo
     // already-validated UTF-8 slice for line iteration.
 
     // Collect (byte_offset_of_line_start, line_content) for every line.
-    let mut line_offsets: Vec<(usize, &str)> = Vec::new();
+    let mut line_offsets: Vec<(usize, &'a str)> = Vec::new();
     let mut pos = 0usize;
     for line in text.lines() {
         line_offsets.push((pos, line));
@@ -88,20 +93,21 @@ pub fn build_index<'a>(source: &'a [u8], text: &'a str) -> (SectionIndex<'a>, bo
         let tag_line = line_offsets[tag_line_idx].1;
 
         // Parse `=tag` or `=tag:id` from the line (strip leading `=`).
+        // Slices borrow from `text`, which has lifetime `'a`.
         let rest = &tag_line[1..]; // after the '='
         let (tag, id) = if let Some(colon_pos) = rest.find(':') {
             let tag_part = &rest[..colon_pos];
             let id_part = &rest[colon_pos + 1..];
             (
-                tag_part.to_string(),
+                tag_part,
                 if id_part.is_empty() {
                     None
                 } else {
-                    Some(id_part.to_string())
+                    Some(id_part)
                 },
             )
         } else {
-            (rest.to_string(), None)
+            (rest, None)
         };
 
         if tag == "end" {

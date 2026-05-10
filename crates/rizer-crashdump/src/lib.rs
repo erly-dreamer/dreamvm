@@ -84,7 +84,7 @@ pub fn from_bytes(bytes: &[u8]) -> Result<CrashDump<'_>, CrashDumpError> {
     let local_node_atom = {
         let mut atom = rizer_symbols::Atom::from_str("nonode@nohost").unwrap();
         for section in section_index.sections.iter().filter(|s| s.tag == "node") {
-            if let Some(ref id) = section.id {
+            if let Some(id) = section.id {
                 let stripped = id.trim_matches('\'');
                 if !stripped.is_empty()
                     && let Ok(a) = rizer_symbols::Atom::from_str(stripped)

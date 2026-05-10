@@ -52,6 +52,12 @@ pub struct CrashDumpHeader {
     /// Thread that triggered the dump (e.g. "scheduler:1" or
     /// "ERTS_INTERNAL_THREAD").
     pub triggering_thread: String,
+    /// Comma-separated list of NIF and driver names that have loaded
+    /// native code, verbatim from the `Taints:` line. `None` when the
+    /// line is absent (older OTP, or a node that loaded no NIFs and
+    /// no native drivers). Operationally useful: a crash in a tainted
+    /// node points triage at the named NIF / driver as a suspect.
+    pub taints: Option<String>,
 }
 
 /// The atom table from the `=atoms` section.

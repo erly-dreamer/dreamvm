@@ -26,12 +26,12 @@ pub fn parse_distribution_with_source(
     let mut summary = DistributionSummary::default();
 
     for section in sections {
-        match section.tag.as_str() {
+        match section.tag {
             "no_distribution" => {
                 summary.no_distribution = true;
             }
             "node" => {
-                if let Some(ref id) = section.id {
+                if let Some(id) = section.id {
                     summary.local_node = parse_node_name(id, "node")?;
                 }
             }
@@ -69,7 +69,7 @@ fn extract_peer_name(
     source: &[u8],
     tag: &'static str,
 ) -> Result<Option<NodeName>, CrashDumpError> {
-    let Some(ref id) = section.id else {
+    let Some(id) = section.id else {
         return Ok(None);
     };
 

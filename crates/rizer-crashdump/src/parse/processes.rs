@@ -17,7 +17,7 @@ pub fn parse_processes<'a>(
     let mut processes: Vec<ProcessEntry<'a>> = Vec::new();
 
     for section in sections.iter().filter(|s| s.tag == "proc") {
-        let Some(ref pid_str) = section.id else {
+        let Some(pid_str) = section.id else {
             continue;
         };
 

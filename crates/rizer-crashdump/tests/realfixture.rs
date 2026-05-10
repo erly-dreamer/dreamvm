@@ -80,15 +80,24 @@ fn minimal_dump_no_distribution() {
 }
 
 #[test]
+fn minimal_dump_has_taints_field() {
+    // OTP 26+ always emits a Taints: line. The fixture's line is empty
+    // (no NIFs / drivers with native code), so we expect Some("") not None.
+    let bytes = read_fixture("minimal.dump");
+    let cd = from_bytes(&bytes).expect("minimal.dump should parse");
+    assert_eq!(
+        cd.header.taints.as_deref(),
+        Some(""),
+        "minimal.dump should expose the empty Taints line as Some(\"\")"
+    );
+}
+
+#[test]
 fn minimal_dump_section_index_has_all_sections() {
     let bytes = read_fixture("minimal.dump");
     let cd = from_bytes(&bytes).expect("minimal.dump should parse");
-    let tags: std::collections::HashSet<&str> = cd
-        .sections
-        .sections
-        .iter()
-        .map(|s| s.tag.as_str())
-        .collect();
+    let tags: std::collections::HashSet<&str> =
+        cd.sections.sections.iter().map(|s| s.tag).collect();
     assert!(tags.contains("erl_crash_dump"));
     assert!(tags.contains("atoms"));
     assert!(tags.contains("memory"));
