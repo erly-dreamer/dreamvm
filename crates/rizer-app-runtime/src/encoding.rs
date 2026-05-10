@@ -49,6 +49,25 @@ pub fn encode_which_applications_call() -> RpcEnvelope {
     }
 }
 
+/// Encode an `application:loaded_applications()` envelope.
+///
+/// No args; reply is a list of `{Name, Description, Vsn}` 3-tuples
+/// (identical wire shape to `which_applications/0`, per the OTP spec
+/// at `lib/kernel/src/application.erl:746-749`).
+///
+/// Not used by [`AppRuntimeLive`] itself -- exposed for the sans-io
+/// `rizer-cluster::app` consumer that delegates here.
+///
+/// [`AppRuntimeLive`]: crate::AppRuntimeLive
+pub fn encode_loaded_applications_call() -> RpcEnvelope {
+    RpcEnvelope {
+        module: known_atom("application"),
+        function: known_atom("loaded_applications"),
+        args: Term::Nil,
+        label: "application:loaded_applications",
+    }
+}
+
 /// Encode an `application:get_all_env(App)` envelope.
 ///
 /// Reply is a list of `{atom(), term()}` 2-tuples (the full env proplist).

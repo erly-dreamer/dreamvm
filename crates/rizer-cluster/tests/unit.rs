@@ -519,6 +519,39 @@ fn which_applications_charlist_description() {
 }
 
 #[test]
+fn which_applications_accepts_unicode_codepoints_above_latin1() {
+    // After delegating cluster::app to rizer-app-runtime's decoder
+    // (cluster-consolidation chunk 1), charlists may carry any valid
+    // Unicode codepoint, not just Latin-1 (bytes 0-255). The previous
+    // local decoder restricted charlist elements to that byte range,
+    // which was a latent bug -- Erlang `string() :: [char()]` permits
+    // any codepoint. This test pins the upgraded behaviour so the next
+    // refactor cannot silently regress it.
+    let mut rpc = test_rpc();
+    let (_, _, parser) = rizer_cluster::app::which_applications(&mut rpc).expect("which_apps");
+    // Charlist with one codepoint above Latin-1: U+4E2D '中'.
+    // (The previous local decoder rejected any element > 0xFF.)
+    let desc_chars = vec![
+        Term::SmallInteger(b't'),
+        Term::SmallInteger(b'e'),
+        Term::SmallInteger(b's'),
+        Term::SmallInteger(b't'),
+        Term::Integer(0x4E2D),
+    ];
+    let entry = tuple3(
+        Term::Atom(atom("kernel")),
+        Term::List {
+            elements: desc_chars,
+            tail: Box::new(Term::Nil),
+        },
+        Term::Binary(b"9.0".to_vec()),
+    );
+    let reply = make_list(vec![entry]);
+    let result = parser.parse(reply).expect("parse unicode charlist");
+    assert_eq!(result[0].description, "test\u{4E2D}");
+}
+
+#[test]
 fn which_applications_rejects_wrong_tuple_arity() {
     let mut rpc = test_rpc();
     let (_, _, parser) = rizer_cluster::app::which_applications(&mut rpc).expect("which_apps");

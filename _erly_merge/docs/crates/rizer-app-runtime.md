@@ -60,13 +60,17 @@ References:
   is where the BIF-side state lives; `which_applications` /
   `get_all_env` / `get_all_key` / `get_application` / `get_key`
   all route through the application_controller gen_server.
-- `rizer-cluster::app` (`crates/rizer-cluster/src/app.rs`) is
-  prior art: it ships `which_applications` /
-  `loaded_applications` / `supervision_tree` /
-  `application_master` in a sans-io shape for the
-  cluster-toolkit consumer profile. The `ApplicationEntry`
-  shape is borrowed wholesale; consolidation with cluster's
-  `app` module is tracked in *Open questions* below.
+- `rizer-cluster::app` (`crates/rizer-cluster/src/app.rs`)
+  ships `which_applications` / `loaded_applications` /
+  `supervision_tree` / `application_master` in a sans-io shape
+  for the cluster-toolkit consumer profile.
+  `ApplicationEntry` is now a `pub use` re-export from this
+  crate; `cluster::app::which_applications` and
+  `loaded_applications` delegate to this crate's `_internals`
+  for both the wire envelope (encoders) and the reply
+  decoder, so the two crates cannot drift.
+  `supervision_tree` and `application_master` stay
+  cluster-local (out of this crate's BIF scope).
 - `rizer-app-resource::App` (`crates/rizer-app-resource/src/types.rs`)
   is the static-file analogue: a typed view of `.app` /
   `.app.src` resource files. This crate produces the same key
@@ -525,26 +529,11 @@ connection).
 
 ## Open questions
 
-1. **Cluster consolidation after this crate lands.** Per the
-   process-info / system-info open-question 1 thread (revised
-   2026-05-10): defer the cluster::process / cluster::system /
-   cluster::app delegation refactor until this crate ships,
-   then consolidate all three pairs (cluster::{process,
-   system, app} delegating to the live-wrapper crates) in one
-   focused refactor with a single canonical-shape decision.
-   `rizer-explorer` is on the migration path. Layer rule
-   already permits the moves (cluster is layer 6, this crate
-   is layer 5). The shape divergence to reconcile: cluster
-   uses sans-io triples for which_applications;
-   loaded_applications / supervision_tree / application_master
-   are owned by cluster only at this point and must remain
-   there or get split (supervision_tree is supervisor-module,
-   not application-module; out of scope for this crate).
-2. **`Custom(Atom)` escape hatch.** See *Deferred*. Worth
+1. **`Custom(Atom)` escape hatch.** See *Deferred*. Worth
    surfacing for v0.2? Trigger: a tool builder surfaces a
    vendor key they want to fetch via `get_key` rather than
    pulling the whole `get_all_key` and walking `other`.
-3. **`get_application(Module)` module form.** See *Deferred*.
+2. **`get_application(Module)` module form.** See *Deferred*.
    Trigger: a static-analysis consumer wants to map a module
    reference to its owning application at runtime (e.g. for an
    xref bridge that resolves to-app at runtime).

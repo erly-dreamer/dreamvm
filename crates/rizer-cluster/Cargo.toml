@@ -18,6 +18,10 @@ rizer-etf = { path = "../rizer-etf" }
 rizer-erldist = { path = "../rizer-erldist" }
 rizer-rpc = { path = "../rizer-rpc" }
 rizer-erldist-blocking = { path = "../rizer-erldist-blocking", optional = true }
+# Live-wrapper crates whose encoders + decoders this crate's submodules
+# delegate to. Sans-io subset is reachable via each wrapper's `_internals`
+# module; the wrappers' own I/O surfaces are unused here.
+rizer-app-runtime = { path = "../rizer-app-runtime" }
 
 [features]
 default = []

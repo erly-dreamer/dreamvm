@@ -68,15 +68,26 @@ pub use types::{
 pub use rizer_erldist::{DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};
 pub use rizer_erldist_blocking::ConnectOptions;
 
-/// Internal encoding helpers, exposed for tests only.
+/// Internal encoding / decoding helpers.
 ///
-/// Production consumers should not depend on this module: shape and
-/// signatures may change without notice. The integration tests under
-/// `tests/encoding.rs` exercise the encoders here.
+/// - Encoders: reachable only here.
+/// - Decoders: also reachable transparently via `AppRuntimeLive::*`.
+/// - In-workspace consumer of the sans-io subset: `rizer-cluster::app`,
+///   which delegates its `which_applications` / `loaded_applications`
+///   verbs here so the decoder logic is owned in one place.
+///
+/// External production consumers should not depend on this module:
+/// shape and signatures may change without notice. Within-workspace
+/// consumers (currently `rizer-cluster`) are updated in lockstep when
+/// shapes change.
 #[doc(hidden)]
 pub mod _internals {
+    pub use crate::decoding::{
+        parse_get_all_env_reply, parse_get_all_key_reply, parse_get_application_reply,
+        parse_get_key_reply, parse_which_applications_reply,
+    };
     pub use crate::encoding::{
         RpcEnvelope, encode_get_all_env_call, encode_get_all_key_call, encode_get_application_call,
-        encode_get_key_call, encode_which_applications_call,
+        encode_get_key_call, encode_loaded_applications_call, encode_which_applications_call,
     };
 }

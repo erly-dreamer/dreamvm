@@ -12,6 +12,13 @@
 //!
 //! The recursive supervision-tree walk lives in [`crate::Session`]; the
 //! bare submodule API is one RPC at a time.
+//!
+//! `which_applications` and `loaded_applications` delegate to
+//! `rizer-app-runtime`'s encoders and decoders via its `_internals`
+//! module so the wire shape lives in one place. `supervision_tree`
+//! and `application_master` stay local: neither verb is in
+//! `rizer-app-runtime`'s scope (the live wrapper covers only the
+//! `application` BIF family).
 
 use rizer_etf::Term;
 use rizer_rpc::{PendingId, Rpc};
@@ -20,31 +27,21 @@ use rizer_symbols::{Atom, Pid};
 use crate::{
     ReplyParser,
     error::{ClusterError, ReplyParseError},
-    parsers::{decode_string, expect_atom, expect_list, expect_tuple},
+    parsers::{expect_atom, expect_list, expect_tuple},
 };
 
 use rizer_erldist::DistMessage;
 
 // ---------------------------------------------------------------------------
-// ApplicationEntry
+// ApplicationEntry (re-exported from rizer-app-runtime)
 // ---------------------------------------------------------------------------
 
 /// One entry from `application:which_applications/0` or
 /// `application:loaded_applications/0`.
 ///
-/// Wire shape: `{Name, Description, Vsn}` where `Description` and `Vsn`
-/// arrive as charlists (list of integers) or binaries.
-///
-/// Reference: `lib/kernel/src/application.erl::which_applications/0` spec.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ApplicationEntry {
-    /// Application name atom.
-    pub name: Atom,
-    /// Human-readable description string.
-    pub description: String,
-    /// Version string.
-    pub version: String,
-}
+/// Wire shape and field set are owned by `rizer-app-runtime`; this is a
+/// re-export so the two crates cannot drift.
+pub use rizer_app_runtime::ApplicationEntry;
 
 // ---------------------------------------------------------------------------
 // SupervisorRef
@@ -126,45 +123,40 @@ pub struct SupervisionTree {
 ///
 /// Reply is a list of `{Name, Description, Vsn}` 3-tuples.
 /// Reference: `lib/kernel/src/application.erl::which_applications/0`.
+///
+/// Delegates to `rizer-app-runtime` for both the wire envelope and the
+/// reply decoder so the two crates cannot drift on the application
+/// BIF shape.
 pub fn which_applications(
     rpc: &mut Rpc,
 ) -> Result<(PendingId, DistMessage, ReplyParser<Vec<ApplicationEntry>>), ClusterError> {
-    let application = known_atom("application");
-    let which_applications = known_atom("which_applications");
-    let (id, msg) = rpc.call(application, which_applications, Term::Nil);
-    let parser = ReplyParser::new(parse_application_list);
+    let env = rizer_app_runtime::_internals::encode_which_applications_call();
+    let label = env.label;
+    let (id, msg) = rpc.call(env.module, env.function, env.args);
+    let parser = ReplyParser::new(move |t| {
+        rizer_app_runtime::_internals::parse_which_applications_reply(t, label)
+            .map_err(|e| reply_parse_error_from_app_runtime(e, label))
+    });
     Ok((id, msg, parser))
 }
 
 /// Build a request for `application:loaded_applications/0`.
 ///
-/// Reply is a list of `{Name, Description, Vsn}` 3-tuples.
-/// Reference: `lib/kernel/src/application.erl::loaded_applications/0`.
+/// Reply is a list of `{Name, Description, Vsn}` 3-tuples (same wire
+/// shape as `which_applications/0`, per the OTP spec at
+/// `lib/kernel/src/application.erl:746-749`), so the same decoder
+/// applies.
 pub fn loaded_applications(
     rpc: &mut Rpc,
 ) -> Result<(PendingId, DistMessage, ReplyParser<Vec<ApplicationEntry>>), ClusterError> {
-    let application = known_atom("application");
-    let loaded_applications = known_atom("loaded_applications");
-    let (id, msg) = rpc.call(application, loaded_applications, Term::Nil);
-    let parser = ReplyParser::new(parse_application_list);
+    let env = rizer_app_runtime::_internals::encode_loaded_applications_call();
+    let label = env.label;
+    let (id, msg) = rpc.call(env.module, env.function, env.args);
+    let parser = ReplyParser::new(move |t| {
+        rizer_app_runtime::_internals::parse_which_applications_reply(t, label)
+            .map_err(|e| reply_parse_error_from_app_runtime(e, label))
+    });
     Ok((id, msg, parser))
-}
-
-fn parse_application_list(t: Term) -> Result<Vec<ApplicationEntry>, ReplyParseError> {
-    let items = expect_list(&t, "application list reply")?;
-    let mut entries = Vec::with_capacity(items.len());
-    for item in items {
-        let elems = expect_tuple(item, 3, "application entry")?;
-        let name = expect_atom(&elems[0], "application name")?;
-        let description = decode_string(&elems[1], "application description")?;
-        let version = decode_string(&elems[2], "application version")?;
-        entries.push(ApplicationEntry {
-            name,
-            description,
-            version,
-        });
-    }
-    Ok(entries)
 }
 
 /// Build a request for `supervisor:which_children/1`.
@@ -275,6 +267,68 @@ fn parse_master_reply(t: Term) -> Result<Option<Pid>, ReplyParseError> {
             context: "application_master reply",
             got: crate::error::describe_term(&other),
         }),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Error mapping
+// ---------------------------------------------------------------------------
+
+/// Map `rizer-app-runtime`'s typed error onto cluster's `ReplyParseError`.
+///
+/// The decoders in `rizer_app_runtime::_internals` only ever produce the
+/// `UnexpectedReply` and `DecodeKey` variants -- the other variants
+/// (`Connect`, `Adapter`, `RpcTimeout`, `NodeDown`, `RpcEncode`) are
+/// produced by the live wrapper's drive loop, which cluster does not use.
+/// Any other variant would be a contract violation; we surface it as
+/// `UnexpectedShape` carrying `fallback_label` so the verb that called us
+/// is still identifiable in error messages.
+///
+/// Lossy mapping note: the source `TermDescription` discards list /
+/// map / binary lengths; cluster's variants carry counts that we set
+/// to 0. Reading "list(0)" in an error message means "the term was a
+/// list of unknown length" here, not "the term was an empty list".
+/// Tracked as a follow-up in `docs/crates/rizer-cluster.md::Open
+/// questions` (optional-count variants).
+fn reply_parse_error_from_app_runtime(
+    err: rizer_app_runtime::AppRuntimeLiveError,
+    fallback_label: &'static str,
+) -> ReplyParseError {
+    use crate::error::TermDescription as Cluster;
+    use rizer_app_runtime::AppRuntimeLiveError as Src;
+    use rizer_app_runtime::TermDescription as SrcTd;
+
+    fn map_td(td: SrcTd) -> Cluster {
+        match td {
+            SrcTd::Atom(s) => Cluster::Atom(s),
+            SrcTd::Integer(_) => Cluster::Integer,
+            SrcTd::Tuple(n) => Cluster::Tuple { arity: n },
+            SrcTd::List => Cluster::List { length: 0 },
+            SrcTd::Pid => Cluster::Pid,
+            SrcTd::Port => Cluster::Port,
+            SrcTd::Map => Cluster::Map { entries: 0 },
+            SrcTd::Binary => Cluster::Binary { bytes: 0 },
+            SrcTd::OtherShape => Cluster::Other,
+        }
+    }
+
+    match err {
+        Src::UnexpectedReply { call, term } => ReplyParseError::UnexpectedShape {
+            context: call,
+            got: crate::error::describe_term(&term),
+        },
+        Src::DecodeKey { call, key: _, got } => ReplyParseError::UnexpectedShape {
+            context: call,
+            got: map_td(got),
+        },
+        Src::Connect(_)
+        | Src::Adapter(_)
+        | Src::RpcEncode(_)
+        | Src::RpcTimeout { .. }
+        | Src::NodeDown { .. } => ReplyParseError::UnexpectedShape {
+            context: fallback_label,
+            got: Cluster::Other,
+        },
     }
 }
 

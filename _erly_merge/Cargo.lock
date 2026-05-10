@@ -1195,6 +1195,7 @@ dependencies = [
 name = "rizer-cluster"
 version = "0.0.0"
 dependencies = [
+ "rizer-app-runtime",
  "rizer-epmd-blocking",
  "rizer-erldist",
  "rizer-erldist-blocking",

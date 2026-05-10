@@ -2,8 +2,12 @@
 
 Status: ready (v0.1)
 Release: v0.1
-Layer: 6 (see xtask layer map; depends on `rizer-symbols`,
-`rizer-etf`, `rizer-rpc`)
+Layer: 6 (see xtask layer map)
+Dependencies: `rizer-symbols`, `rizer-etf`, `rizer-rpc`,
+`rizer-erldist`; `rizer-app-runtime` (and, when chunks 2-3 of
+cluster consolidation land, `rizer-process-info` +
+`rizer-system-info`) for verbs that delegate their wire shape
+to a sibling live-wrapper crate.
 
 ## What this crate is
 
@@ -128,8 +132,14 @@ pub fn supervision_tree(rpc: &mut Rpc, root: SupervisorRef) -> Result<(PendingId
 pub fn application_master(rpc: &mut Rpc, app: Atom) -> Result<(PendingId, DistMessage, ReplyParser<Option<Pid>>), ClusterError>;
 ```
 
-`ApplicationEntry { name: Atom, description: String, version:
-String }` mirrors `application:which_applications/0`'s 3-tuple.
+`ApplicationEntry` is `pub use rizer_app_runtime::ApplicationEntry`
+-- the live-wrapper crate owns the canonical type. The shape
+(`name: Atom, description: String, version: String`) mirrors
+`application:which_applications/0`'s 3-tuple. `which_applications`
+and `loaded_applications` delegate to
+`rizer_app_runtime::_internals` for both the envelope and the
+decoder so the two crates cannot drift on wire shape;
+`supervision_tree` and `application_master` stay local.
 
 `SupervisorRef` is `Pid(Pid) | Name(Atom)` (the same shape OTP
 accepts for `supervisor:which_children/1`).
@@ -449,6 +459,28 @@ adapter.
    per-session default (with per-call override) is more
    ergonomic for long-running tools. Lands when the
    ergonomics surface tightens after `rizer-explorer` lands.
+6. **`TermDescription` list / map / binary lengths optional.**
+   `reply_parse_error_from_*` mapping fns (in submodules that
+   delegate to live wrappers) hit a lossy edge: the source
+   wrapper's `TermDescription::List | Map | Binary` variants
+   discard counts, but cluster's variants carry them and the
+   mapping defaults to 0. Reading "list(0)" in an error
+   message currently means "list of unknown length" via that
+   path. Trigger to act: when this fires in practice and
+   debuggers find the message misleading; lift counts to
+   `Option<usize>` and display "list(?)" when absent. Not
+   earned yet.
+7. **Default-feature footprint of live-wrapper delegation.**
+   `rizer-app-runtime` (and the next two wrappers cluster
+   delegates to) pull `rizer-erldist-blocking` unconditionally
+   because they expose live `Adapter`-driven clients. Cluster
+   now inherits that compile-time cost even for sans-io
+   consumers. Resolution before chunks 2-3 land: feature-gate
+   each live wrapper's I/O surface behind a default-on `live`
+   feature so cluster can take the dep with
+   `default-features = false`. Tracked as the immediate
+   follow-up to chunk 1 (cluster::app pair) of the
+   consolidation.
 
 ## Notes on design choices
 
