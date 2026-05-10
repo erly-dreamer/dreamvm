@@ -27,6 +27,7 @@ members = [
     "crates/rizer-code-server-model",
     "crates/rizer-hcr-safety",
     "crates/rizer-app-resource",
+    "crates/rizer-app-runtime",
     "crates/rizer-crashdump",
     "crates/rizer-crashdump-resolver",
     "crates/rizer-crashdump-diff",
