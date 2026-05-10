@@ -4,7 +4,7 @@ use std::str::FromStr;
 
 use rizer_etf::{Term, encode_with_prefix};
 use rizer_instrument::{AllocationOrigin, InstrumentError};
-use rizer_symbols::Atom;
+use rizer_symbols::{Atom, Pid, Port};
 
 fn atom(s: &str) -> Atom {
     Atom::from_str(s).expect("valid atom")
@@ -99,6 +99,52 @@ fn allocations_mfa_origin_decodes() {
         }
         other => panic!("expected Mfa, got {other:?}"),
     }
+}
+
+#[test]
+fn allocations_pid_origin_decodes() {
+    // `flags => [per_process]` produces unregistered pids as map
+    // keys (registered pids are substituted upstream). Hand-built
+    // since the default fixtures stay simple.
+    let pid = Pid::new(atom("rizer@host"), 42, 0, 0);
+    let term = ok_envelope(Term::Tuple(vec![
+        small_int(128),
+        small_int(0),
+        Term::Map(vec![(Term::Pid(pid.clone()), Term::Map(vec![]))]),
+    ]));
+    let allocs = rizer_instrument::parse_allocations_term(term).unwrap();
+    let origin = &allocs.origins()[0].origin;
+    match origin {
+        AllocationOrigin::Pid(p) => assert_eq!(p, &pid),
+        other => panic!("expected Pid, got {other:?}"),
+    }
+}
+
+#[test]
+fn allocations_port_origin_decodes() {
+    let port = Port::new(atom("rizer@host"), 7, 0);
+    let term = ok_envelope(Term::Tuple(vec![
+        small_int(128),
+        small_int(0),
+        Term::Map(vec![(Term::Port(port.clone()), Term::Map(vec![]))]),
+    ]));
+    let allocs = rizer_instrument::parse_allocations_term(term).unwrap();
+    let origin = &allocs.origins()[0].origin;
+    match origin {
+        AllocationOrigin::Port(p) => assert_eq!(p, &port),
+        other => panic!("expected Port, got {other:?}"),
+    }
+}
+
+#[test]
+fn allocations_unscanned_size_round_trips() {
+    let term = ok_envelope(Term::Tuple(vec![
+        small_int(128),
+        small_int(4096),
+        Term::Map(vec![]),
+    ]));
+    let allocs = rizer_instrument::parse_allocations_term(term).unwrap();
+    assert_eq!(allocs.unscanned_size(), 4096);
 }
 
 #[test]

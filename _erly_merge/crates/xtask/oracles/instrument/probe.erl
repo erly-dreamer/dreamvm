@@ -10,12 +10,22 @@
 %% Decodes via OTP's `binary_to_term/1` and emits one TSV line per
 %% input. Two shapes:
 %%
-%%   <fixture>\tinstrument_allocations\t<histogram_start>\t<histogram_width>\t<origin_count>\t<unscanned_size>\t<block_types>
+%%   <fixture>\tinstrument_allocations\t<histogram_start>\t<histogram_width>\t<origin_count>\t<unscanned_seen>\t<block_types>
 %%   <fixture>\tinstrument_carriers\t<histogram_start>\t<histogram_width>\t<carrier_count>\t<allocator_types>\t<block_types>
 %%
-%% where <block_types> and <allocator_types> are comma-joined,
-%% lex-sorted distinct atom names. Counter / size *values* are not
-%% compared (run-to-run drift) -- structural shape is.
+%% Counts (origin_count, carrier_count) drift run-to-run with NIF /
+%% driver lazy-loading and allocator carrier churn; the rizer-side
+%% oracle compares them as a lower bound, not an exact match. The
+%% `histogram_width` value is asserted equal across every histogram
+%% tuple in the term -- if the BIF ever produced asymmetric widths
+%% the probe raises so the maintainer notices.
+%%
+%% `unscanned_seen` is a boolean (`true` iff any
+%% `UnscannedSize > 0` was observed) so the absolute byte value
+%% does not drift the oracle.
+%%
+%% `<block_types>` and `<allocator_types>` are comma-joined,
+%% lex-sorted distinct atom names.
 %%
 %% Both fixtures are expected to be the `{ok, ...}` form. A captured
 %% `{error, not_enabled}` would surface here as `error:ok_envelope`
@@ -65,40 +75,52 @@ reduce({ok, {HistStart, Unscanned, OriginsMap}})
     when is_integer(HistStart), is_integer(Unscanned), is_map(OriginsMap) ->
     Origins = maps:to_list(OriginsMap),
     OriginCount = length(Origins),
-    HistogramWidth = first_histogram_width_alloc(Origins),
+    Width = uniform_histogram_width_alloc(Origins),
+    UnscannedSeen = Unscanned > 0,
     BlockTypes = collect_block_types_alloc(Origins),
-    {allocations, HistStart, HistogramWidth, OriginCount, Unscanned, BlockTypes};
+    {allocations, HistStart, Width, OriginCount, UnscannedSeen, BlockTypes};
 %% Carriers: {ok, {HistStart, [Carrier...]}}.
 reduce({ok, {HistStart, Carriers}})
     when is_integer(HistStart), is_list(Carriers) ->
     CarrierCount = length(Carriers),
-    HistogramWidth = first_histogram_width_carrier(Carriers),
+    Width = uniform_histogram_width_carrier(Carriers),
     AllocatorTypes = collect_allocator_types(Carriers),
     BlockTypes = collect_block_types_carrier(Carriers),
-    {carriers, HistStart, HistogramWidth, CarrierCount, AllocatorTypes, BlockTypes};
+    {carriers, HistStart, Width, CarrierCount, AllocatorTypes, BlockTypes};
 reduce(Other) ->
     erlang:error({ok_envelope, Other}).
 
-format_line(Fixture, {allocations, HistStart, Width, OriginCount, Unscanned, BlockTypes}) ->
+format_line(Fixture, {allocations, HistStart, Width, OriginCount, UnscannedSeen, BlockTypes}) ->
     io_lib:format("~s\tinstrument_allocations\t~w\t~w\t~w\t~w\t~s",
-                  [Fixture, HistStart, Width, OriginCount, Unscanned, BlockTypes]);
+                  [Fixture, HistStart, Width, OriginCount, UnscannedSeen, BlockTypes]);
 format_line(Fixture, {carriers, HistStart, Width, CarrierCount, AllocatorTypes, BlockTypes}) ->
     io_lib:format("~s\tinstrument_carriers\t~w\t~w\t~w\t~s\t~s",
                   [Fixture, HistStart, Width, CarrierCount, AllocatorTypes, BlockTypes]).
 
-first_histogram_width_alloc([]) -> 0;
-first_histogram_width_alloc([{_Origin, TypesMap} | Rest]) ->
-    case maps:to_list(TypesMap) of
-        [] -> first_histogram_width_alloc(Rest);
-        [{_Type, Hist} | _] when is_tuple(Hist) -> tuple_size(Hist);
-        _ -> first_histogram_width_alloc(Rest)
+%% Walk every (origin, type) histogram tuple and assert all have
+%% the same arity. If they ever differ the probe raises so the
+%% maintainer regenerating the oracle sees the asymmetry, rather
+%% than the parser silently disagreeing on a partial sample.
+uniform_histogram_width_alloc(Origins) ->
+    Widths = [tuple_size(Hist)
+              || {_Origin, TypesMap} <- Origins,
+                 {_Type, Hist} <- maps:to_list(TypesMap),
+                 is_tuple(Hist)],
+    case lists:usort(Widths) of
+        [] -> 0;
+        [W] -> W;
+        Distinct -> erlang:error({allocations_histogram_width_drift, Distinct})
     end.
 
-first_histogram_width_carrier([]) -> 0;
-first_histogram_width_carrier([{_, _, _, _, _, FreeBlocks} | _])
-    when is_tuple(FreeBlocks) ->
-    tuple_size(FreeBlocks);
-first_histogram_width_carrier(_) -> 0.
+uniform_histogram_width_carrier(Carriers) ->
+    Widths = [tuple_size(FreeBlocks)
+              || {_, _, _, _, _, FreeBlocks} <- Carriers,
+                 is_tuple(FreeBlocks)],
+    case lists:usort(Widths) of
+        [] -> 0;
+        [W] -> W;
+        Distinct -> erlang:error({carriers_histogram_width_drift, Distinct})
+    end.
 
 collect_block_types_alloc(Origins) ->
     Set = lists:foldl(

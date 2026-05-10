@@ -7320,6 +7320,15 @@ const INSTRUMENT_GEN_ERL: &str = r##"#!/usr/bin/env escript
 main([Scenario, Kind, OptionsSrc, DestDir]) ->
     ok = filelib:ensure_dir(DestDir ++ "/"),
     Options = parse_options(OptionsSrc),
+    %% Smoke-check the runtime actually has allocator tagging enabled.
+    %% Without `+Muatags true` (set via the `%%!` line above) the BIF
+    %% returns {error, not_enabled} and the captured fixture would be
+    %% useless. Fail loudly here so a future maintainer regenerating
+    %% on a non-tagging build does not silently commit an empty oracle.
+    case instrument:allocations() of
+        {ok, _} -> ok;
+        Err -> erlang:error({instrument_not_tagged, Err})
+    end,
     %% Brief workload to exercise allocators.
     workload(),
     Term = call_instrument(list_to_atom(Kind), Options),
@@ -7422,8 +7431,18 @@ enum InstrumentOracleEntry {
         fixture: String,
         histogram_start: u64,
         histogram_width: u32,
-        origin_count: u32,
-        unscanned_size: u64,
+        // Lower bound -- absolute origin count drifts run-to-run
+        // since which NIFs have lazy-loaded varies. Parser is
+        // expected to surface at least this many origins.
+        origin_count_min: u32,
+        // Whether the BIF reported any unscanned bytes. Absolute
+        // value drifts; the bool only flips when the scanner had
+        // to bail out, which is presence-flag information the
+        // parser must round-trip.
+        unscanned_seen: bool,
+        // Set of distinct block-type atoms observed across all
+        // origins. Stable for a given OTP version; new entries
+        // appear in nearly every minor release.
         block_types: Vec<String>,
     },
     #[serde(rename = "instrument_carriers")]
@@ -7431,8 +7450,18 @@ enum InstrumentOracleEntry {
         fixture: String,
         histogram_start: u64,
         histogram_width: u32,
-        carrier_count: u32,
+        // Lower bound; absolute carrier count drifts with
+        // allocator state at scan time.
+        carrier_count_min: u32,
+        // Set of allocator atoms observed. For a non-trivial
+        // workload on a default OTP build this matches the full
+        // alloc_util_allocators set.
         allocator_types: Vec<String>,
+        // Block-type atom set extracted from each carrier's
+        // per-type Allocations list. By OTP convention these
+        // atoms come from the alloc_num_atoms table (allocator
+        // names), so they overlap with `allocator_types` by
+        // design (see instrument.erl:280 type spec).
         block_types: Vec<String>,
     },
 }
@@ -7502,13 +7531,19 @@ pub fn gen_instrument_oracle() -> Result<(), String> {
          #\n\
          # Schema:\n\
          #   kind = \"instrument_allocations\":\n\
-         #     fixture, histogram_start, histogram_width, origin_count,\n\
-         #     unscanned_size, block_types (lex-sorted distinct atoms).\n\
+         #     fixture, histogram_start, histogram_width,\n\
+         #     origin_count_min (lower bound; absolute drifts with NIF lazy-load),\n\
+         #     unscanned_seen (boolean -- absolute byte value drifts),\n\
+         #     block_types (lex-sorted distinct atoms across all origins).\n\
          #   kind = \"instrument_carriers\":\n\
-         #     fixture, histogram_start, histogram_width, carrier_count,\n\
-         #     allocator_types (lex-sorted), block_types (lex-sorted).\n\
-         #   Counter / size VALUES are not compared (run-to-run drift); the\n\
-         #   oracle compares structural shape only.\n",
+         #     fixture, histogram_start, histogram_width,\n\
+         #     carrier_count_min (lower bound; absolute drifts with allocator state),\n\
+         #     allocator_types (lex-sorted),\n\
+         #     block_types (lex-sorted; per OTP convention these come from the\n\
+         #                  alloc_num_atoms table so they overlap with allocator_types).\n\
+         #   The probe also asserts every histogram tuple in a fixture has the same\n\
+         #   width; mismatches raise rather than silently sample one slot.\n\
+         #   Counter / size VALUES are not compared.\n",
     );
 
     let count = entries.len();
@@ -7579,19 +7614,22 @@ fn parse_instrument_oracle_line(path: &Path, line: &str) -> Result<InstrumentOra
 
     match parts[1] {
         "instrument_allocations" => {
-            let unscanned_size: u64 = parts[5].parse().map_err(|e| {
-                format!(
-                    "unscanned_size parse for {}: {e} -- value was {:?}",
-                    path.display(),
-                    parts[5]
-                )
-            })?;
+            let unscanned_seen = match parts[5] {
+                "true" => true,
+                "false" => false,
+                other => {
+                    return Err(format!(
+                        "unscanned_seen parse for {}: not true/false -- value was {other:?}",
+                        path.display(),
+                    ));
+                }
+            };
             Ok(InstrumentOracleEntry::Allocations {
                 fixture,
                 histogram_start,
                 histogram_width,
-                origin_count: count_field,
-                unscanned_size,
+                origin_count_min: count_field,
+                unscanned_seen,
                 block_types: split_atoms(parts[6]),
             })
         }
@@ -7599,7 +7637,7 @@ fn parse_instrument_oracle_line(path: &Path, line: &str) -> Result<InstrumentOra
             fixture,
             histogram_start,
             histogram_width,
-            carrier_count: count_field,
+            carrier_count_min: count_field,
             allocator_types: split_atoms(parts[5]),
             block_types: split_atoms(parts[6]),
         }),

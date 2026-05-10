@@ -23,24 +23,24 @@ kind = "instrument_allocations"
 fixture = "allocations-default"
 histogram_start = 128
 histogram_width = 18
-origin_count = 6
-unscanned_size = 0
-block_types = ["atom_entry", "atom_tab", "beam_register", "bif_timer", "binary", "block_poll_thread_data", "catches", "cpu_data", "cpu_groups_map", "crash_dump", "db_match_pseudo_proc", "db_segment", "db_tab", "db_tabs", "db_term", "dist_entry", "dist_tab", "driver", "driver_event_state", "driver_lock", "driver_mutex", "driver_select_data_state", "driver_tsd", "drv_binary", "enif_select_data_state", "ethread_long_lived", "ethread_standard", "export_entry", "export_tab", "fd_status", "heap", "heap_frag", "internal_async_data", "link", "ll_migration_paths", "magic_indirection", "magic_ref_table", "magic_ref_table_buckets", "message", "microstate_accounting", "misc_aux_work_q", "module_entry", "module_refs", "module_tab", "monitor", "monitor_extended", "nfunc_trap_wrapper", "nif_internal", "node_entry", "node_tab", "old_heap", "persistent_term", "poll_fds", "pollset", "port", "port_tab", "pre_alloc_data", "prepared_code", "proc", "proc_dict", "proc_tab", "process_specific_data", "re_init", "re_precompile", "receive_marker_block", "reg_proc", "reg_tab", "release_literal_area_block_counters", "run_queue_balancing", "run_queues", "scheduler_data", "scheduler_sleep_info", "sl_thr_q_element", "taint_list", "thr_prgr_data", "thr_prgr_internal_data", "timer_service", "timer_wheel", "tracer_nif"]
+origin_count_min = 6
+unscanned_seen = false
+block_types = ["atom_entry", "atom_tab", "beam_register", "bif_timer", "binary", "block_poll_thread_data", "catches", "cpu_data", "cpu_groups_map", "crash_dump", "db_match_pseudo_proc", "db_segment", "db_tab", "db_tabs", "db_term", "dist_entry", "dist_tab", "driver", "driver_event_state", "driver_lock", "driver_mutex", "driver_select_data_state", "driver_tsd", "drv_binary", "enif_select_data_state", "ethread_long_lived", "ethread_standard", "export_entry", "export_tab", "fd_status", "heap", "heap_frag", "internal_async_data", "link", "ll_migration_paths", "magic_indirection", "magic_ref_table", "magic_ref_table_buckets", "message", "microstate_accounting", "misc_aux_work", "misc_aux_work_q", "module_entry", "module_refs", "module_tab", "monitor", "monitor_extended", "nfunc_trap_wrapper", "nif_internal", "node_entry", "node_tab", "old_heap", "persistent_term", "poll_fds", "pollset", "port", "port_tab", "pre_alloc_data", "prepared_code", "proc", "proc_dict", "proc_tab", "process_specific_data", "re_init", "re_precompile", "receive_marker_block", "reg_proc", "reg_tab", "release_literal_area_block_counters", "run_queue_balancing", "run_queues", "scheduler_data", "scheduler_sleep_info", "sl_thr_q_element", "taint_list", "thr_prgr_data", "thr_prgr_internal_data", "timer_service", "timer_wheel", "tracer_nif"]
 
 [[entry]]
 kind = "instrument_allocations"
 fixture = "allocations-narrow"
 histogram_start = 64
 histogram_width = 8
-origin_count = 6
-unscanned_size = 0
-block_types = ["atom_entry", "atom_tab", "beam_register", "bif_timer", "binary", "block_poll_thread_data", "catches", "cpu_data", "cpu_groups_map", "crash_dump", "db_match_pseudo_proc", "db_segment", "db_tab", "db_tabs", "db_term", "dist_entry", "dist_tab", "driver", "driver_event_state", "driver_lock", "driver_mutex", "driver_select_data_state", "driver_tsd", "drv_binary", "enif_select_data_state", "ethread_long_lived", "ethread_standard", "export_entry", "export_tab", "fd_status", "heap", "heap_frag", "internal_async_data", "link", "ll_migration_paths", "magic_indirection", "magic_ref_table", "magic_ref_table_buckets", "message", "microstate_accounting", "misc_aux_work_q", "module_entry", "module_refs", "module_tab", "monitor", "monitor_extended", "nfunc_trap_wrapper", "nif_internal", "node_entry", "node_tab", "old_heap", "persistent_term", "poll_fds", "pollset", "port", "port_tab", "pre_alloc_data", "prepared_code", "proc", "proc_dict", "proc_tab", "process_specific_data", "re_init", "re_precompile", "receive_marker_block", "reg_proc", "reg_tab", "release_literal_area_block_counters", "run_queue_balancing", "run_queues", "scheduler_data", "scheduler_sleep_info", "sl_thr_q_element", "taint_list", "thr_prgr_data", "thr_prgr_internal_data", "timer_service", "timer_wheel", "tracer_nif"]
+origin_count_min = 6
+unscanned_seen = false
+block_types = ["atom_entry", "atom_tab", "beam_register", "bif_timer", "binary", "block_poll_thread_data", "catches", "cpu_data", "cpu_groups_map", "crash_dump", "db_match_pseudo_proc", "db_segment", "db_tab", "db_tabs", "db_term", "dist_entry", "dist_tab", "driver", "driver_event_state", "driver_lock", "driver_mutex", "driver_select_data_state", "driver_tsd", "enif_select_data_state", "ethread_long_lived", "ethread_standard", "export_entry", "export_tab", "fd_status", "heap", "heap_frag", "internal_async_data", "link", "ll_migration_paths", "magic_indirection", "magic_ref_table", "magic_ref_table_buckets", "message", "microstate_accounting", "misc_aux_work_q", "module_entry", "module_refs", "module_tab", "monitor", "monitor_extended", "nfunc_trap_wrapper", "nif_internal", "node_entry", "node_tab", "old_heap", "persistent_term", "poll_fds", "pollset", "port", "port_tab", "pre_alloc_data", "prepared_code", "proc", "proc_dict", "proc_tab", "process_specific_data", "re_init", "re_precompile", "receive_marker_block", "reg_proc", "reg_tab", "release_literal_area_block_counters", "run_queue_balancing", "run_queues", "scheduler_data", "scheduler_sleep_info", "sl_thr_q_element", "taint_list", "thr_prgr_data", "thr_prgr_internal_data", "timer_service", "timer_wheel", "tracer_nif"]
 
 [[entry]]
 kind = "instrument_carriers"
 fixture = "carriers-default"
 histogram_start = 512
 histogram_width = 14
-carrier_count = 319
+carrier_count_min = 320
 allocator_types = ["binary_alloc", "driver_alloc", "eheap_alloc", "ets_alloc", "fix_alloc", "literal_alloc", "ll_alloc", "sl_alloc", "std_alloc", "temp_alloc"]
 block_types = ["binary_alloc", "driver_alloc", "eheap_alloc", "ets_alloc", "fix_alloc", "literal_alloc", "ll_alloc", "sl_alloc", "std_alloc"]

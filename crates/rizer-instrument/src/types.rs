@@ -68,7 +68,7 @@ pub struct TypeHistogram {
 
 /// Origin of an allocation set. Default options to
 /// `instrument:allocations/0,1` produce [`Named`] origins;
-/// `flags => [per_pid | per_port | per_mfa]` produce the other
+/// `flags => [per_process | per_port | per_mfa]` produce the other
 /// variants. Registered processes are substituted for their
 /// registered name atom upstream.
 ///
@@ -88,7 +88,7 @@ pub enum AllocationOrigin {
         /// Arity.
         arity: u32,
     },
-    /// From `flags => [per_pid]`. Registered pids are substituted
+    /// From `flags => [per_process]`. Registered pids are substituted
     /// for their registered-name atom upstream; this variant only
     /// carries unregistered pids.
     Pid(Pid),

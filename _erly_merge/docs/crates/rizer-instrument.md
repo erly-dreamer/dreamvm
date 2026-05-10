@@ -142,7 +142,7 @@ pub struct TypeHistogram {
 
 /// Origin of an allocation set. Default options to
 /// `instrument:allocations/0,1` produce `Atom`-only origins;
-/// `flags => [per_pid | per_port | per_mfa]` produce the
+/// `flags => [per_process | per_port | per_mfa]` produce the
 /// other variants. Registered processes are substituted for
 /// their registered name atom upstream.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -153,7 +153,7 @@ pub enum AllocationOrigin {
     Named(Atom),
     /// `{Module, Function, Arity}` from `flags => [per_mfa]`.
     Mfa { module: Atom, function: Atom, arity: u32 },
-    /// From `flags => [per_pid]`. Note: registered pids are
+    /// From `flags => [per_process]`. Note: registered pids are
     /// substituted upstream; this variant only carries
     /// unregistered pids.
     Pid(rizer_symbols::Pid),
@@ -249,7 +249,7 @@ since the arity is dynamic.
 
 **Allocations origin shape.** `allocation_origin() =
 atom() | mfa() | pid() | port()`
-(`instrument.erl:87`). With default options (no `per_pid` /
+(`instrument.erl:87`). With default options (no `per_process` /
 `per_port` / `per_mfa` flags) on OTP 28, only atoms appear --
 the variant union is for the flagged forms. Registered pids
 are replaced by their registered name atom by
@@ -417,7 +417,7 @@ Std-only at the public surface plus `rizer-etf`,
 2. **Origin variant union.** Default `instrument:allocations/0`
    options (no flags) only produce atom origins. The
    `Mfa`/`Pid`/`Port` variants exist for `flags =>
-   [per_mfa | per_pid | per_port]` callers and are
+   [per_mfa | per_process | per_port]` callers and are
    exercised by hand-built unit-test terms rather than real
    fixtures (the default fixtures stay simple). Consider
    adding a flagged-allocations fixture if a tool builder
