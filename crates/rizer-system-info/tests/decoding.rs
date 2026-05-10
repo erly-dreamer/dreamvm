@@ -481,6 +481,27 @@ fn memory_proplist_ignores_unknown_keys() {
 }
 
 #[test]
+fn memory_proplist_bad_key_unexpected_reply_carries_full_entry() {
+    // Regression: when a proplist entry's key position is not an atom,
+    // UnexpectedReply.term should carry the full {Key, Value} entry, not
+    // just the bad key term. Otherwise the diagnostic loses context.
+    let bad_key = uint(42); // integer where an atom was expected
+    let bad_entry = Term::Tuple(vec![bad_key.clone(), uint(123)]);
+    let reply = Term::List {
+        elements: vec![bad_entry.clone()],
+        tail: Box::new(Term::Nil),
+    };
+    let mut live = build_live(vec![reply]);
+    let err = live.memory().unwrap_err();
+    match err {
+        SystemInfoLiveError::UnexpectedReply { term, .. } => {
+            assert_eq!(*term, bad_entry, "should carry full entry, not just key");
+        }
+        other => panic!("expected UnexpectedReply, got {other:?}"),
+    }
+}
+
+#[test]
 fn memory_one_returns_u64() {
     let mut live = build_live(vec![uint(12345)]);
     let val = live.memory_one(MemoryType::Total).unwrap();

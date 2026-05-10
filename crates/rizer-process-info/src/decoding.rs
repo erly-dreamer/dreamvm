@@ -71,10 +71,10 @@ pub fn parse_process_info_reply(
             Term::Tuple(elems) if elems.len() == 2 => {
                 let key_atom = match &elems[0] {
                     Term::Atom(a) => a.as_str().to_owned(),
-                    other => {
+                    _ => {
                         return Err(ProcessInfoLiveError::UnexpectedReply {
                             call,
-                            term: Box::new(other.clone()),
+                            term: Box::new(element.clone()),
                         });
                     }
                 };

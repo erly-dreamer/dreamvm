@@ -1426,3 +1426,25 @@ fn unknown_atom_key_is_ignored() {
     let info = live.info_items(&pid, &[]).unwrap().unwrap();
     let _ = info; // All fields remain None.
 }
+
+#[test]
+fn proplist_entry_bad_key_unexpected_reply_carries_full_entry() {
+    // Regression: when a proplist entry's key position is not an atom,
+    // UnexpectedReply.term should carry the full {Key, Value} entry, not
+    // just the bad key term. Otherwise the diagnostic loses context.
+    let bad_key = Term::Integer(42); // integer where an atom was expected
+    let bad_entry = Term::Tuple(vec![bad_key, Term::Integer(123)]);
+    let reply = Term::List {
+        elements: vec![bad_entry.clone()],
+        tail: Box::new(Term::Nil),
+    };
+    let mut live = build_live(vec![reply]);
+    let pid = synthetic_pid();
+    let err = live.info_items(&pid, &[]).unwrap_err();
+    match err {
+        ProcessInfoLiveError::UnexpectedReply { term, .. } => {
+            assert_eq!(*term, bad_entry, "should carry full entry, not just key");
+        }
+        other => panic!("expected UnexpectedReply, got {other:?}"),
+    }
+}

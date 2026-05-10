@@ -516,10 +516,10 @@ pub fn parse_memory_reply(
             })?;
         let key_atom = match &tup[0] {
             Term::Atom(a) => a.as_str().to_owned(),
-            other => {
+            _ => {
                 return Err(SystemInfoLiveError::UnexpectedReply {
                     call,
-                    term: Box::new(other.clone()),
+                    term: Box::new(e.clone()),
                 });
             }
         };
