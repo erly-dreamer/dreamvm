@@ -135,6 +135,19 @@ fn runtime_tools_parses() {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn rebar3_cmd_vsn_parses() {
+    let bytes = fixture("rebar3_cmd_vsn.app.src");
+    let app = from_source_bytes(&bytes).expect("rebar3_cmd_vsn.app.src must parse");
+    assert_eq!(app.name.as_str(), "my_cmd_vsn_app");
+    match app.vsn {
+        Some(Vsn::Cmd(ref s)) => assert_eq!(s, "git describe --tags --always"),
+        ref other => panic!("expected Vsn::Cmd, got {other:?}"),
+    }
+    // Library application: no mod callback.
+    assert!(app.mod_callback.is_none());
+}
+
+#[test]
 fn rebar3_style_parses() {
     let bytes = fixture("rebar3_style.app.src");
     let app = from_source_bytes(&bytes).expect("rebar3_style.app.src must parse");

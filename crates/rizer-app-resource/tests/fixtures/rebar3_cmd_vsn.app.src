@@ -1,0 +1,13 @@
+%% Synthetic rebar3-style .app.src fixture exercising the
+%% `{cmd, ShellCommand}` vsn directive shape per
+%% ~/github/erlang/rebar3/apps/rebar/src/rebar_utils.erl::vcs_vsn_cmd/3
+%% lines 777-778 (the {cmd, Custom} clause that hands the command
+%% through to the resource handler verbatim).
+{application, my_cmd_vsn_app,
+ [{description, "rebar3-style fixture: {cmd, _} vsn directive"},
+  {vsn, {cmd, "git describe --tags --always"}},
+  {modules, []},
+  {registered, []},
+  {applications, [kernel, stdlib]},
+  {env, []}
+ ]}.

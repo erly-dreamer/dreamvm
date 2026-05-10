@@ -289,11 +289,15 @@ Ok(app.clone())`. Atom quoting follows `rizer_symbols::push_atom_name`.
   - `runtime_tools.app.src` (small, recent).
   - `minimal_invalid.app.src` (hand-crafted; exercises
     `AppResourceError` variants the OTP corpus does not hit).
-  - `rebar3_style.app.src` (synthetic; exercises the rebar3
-    `vsn` directive shapes -- `Vsn::Vcs` is the variant
-    pinned by the fixture's `{vsn, git}`. The remaining
-    directive shapes -- `Cmd`, `File`, `VcsTagged` --
-    are exercised by hand-built unit-test terms).
+  - `rebar3_style.app.src` (synthetic; pins `Vsn::Vcs` via
+    `{vsn, git}`).
+  - `rebar3_cmd_vsn.app.src` (synthetic; pins `Vsn::Cmd`
+    via `{vsn, {cmd, "git describe --tags --always"}}`).
+    The remaining directive shapes -- `File`, `VcsTagged`
+    -- are exercised by hand-built unit-test terms (no
+    fixture earned: `{file, "..."}` is rare in published
+    projects and `{git, short|long}` is well-covered by
+    unit tests).
   Fixtures regenerate via `cargo xtask gen-app-resource-fixtures`
   copying from `~/github/erlang/otp/lib/*/src/*.app.src` against
   the `mise.toml`-pinned OTP toolchain.
