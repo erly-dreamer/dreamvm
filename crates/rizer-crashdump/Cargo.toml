@@ -12,17 +12,28 @@ description = "OTP erl_crash.dump reader for the rizer toolbox."
 # ADR 0002. No salsa per ADR 0003. Surface declared in
 # `docs/crates/rizer-crashdump.md`.
 
+[features]
+# Optional serde derives on public types per ADR 0014. Off by
+# default. Enables the matching feature on rizer-symbols so the
+# identity types in CrashDump's projections (Atom, Pid, Port,
+# NodeName, MonitorTarget, Ref) round-trip correctly.
+serde = ["dep:serde", "rizer-symbols/serde"]
+
 [dependencies]
 rizer-symbols = { path = "../rizer-symbols" }
 # base64 is used by the term decoder for heap binaries (`Yh<size>:<b64>`)
 # and the distributed-external term encoding (`E<size>:<b64>`).
 base64 = { workspace = true }
+# Optional, gated by the `serde` feature per ADR 0014.
+serde = { workspace = true, optional = true }
 
 [dev-dependencies]
 proptest = "1.11.0"
 criterion = { version = "0.8.2", features = ["html_reports"] }
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
+# serde_json drives the serde-feature round-trip tests.
+serde_json = "1"
 
 [[bench]]
 name = "from_bytes"

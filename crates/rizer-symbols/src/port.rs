@@ -16,6 +16,7 @@ use crate::Atom;
 ///   `creation = 0` for local-encoding fast paths (see ADR
 ///   0012); rejecting it would recast a valid wire-format
 ///   value as corruption.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Port {
     /// The originating node's atom.

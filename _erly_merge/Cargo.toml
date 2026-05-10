@@ -91,3 +91,8 @@ toml = "0.8"
 # crash dump's distributed-external (`E`) term encoding -- both use
 # standard base64. RustCrypto-equivalent crate; pure Rust, std-only.
 base64 = "0.22"
+# serde is the workspace serialization framework. Per ADR 0014,
+# crates that publish Serialize / Deserialize on their public types
+# expose an optional `serde` feature that pulls in this dep with
+# the `derive` (and `rc` for `Arc<str>`) features.
+serde = { version = "1", features = ["derive", "rc"] }

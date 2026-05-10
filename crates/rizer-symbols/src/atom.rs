@@ -9,9 +9,31 @@ use std::sync::Arc;
 /// Cheap to clone (one atomic increment); equality and hashing
 /// are content-based. See the crate scope doc for construction
 /// rules and the performance budget.
+///
+/// With the `serde` feature, an `Atom` serializes as a plain
+/// string and deserializes via [`Atom::from_str`] so the
+/// 255-character cap (per ADR 0014's validation rule) is honoured.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(into = "String", try_from = "String"))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Atom {
     inner: Arc<str>,
+}
+
+#[cfg(feature = "serde")]
+impl From<Atom> for String {
+    fn from(a: Atom) -> Self {
+        a.as_str().to_string()
+    }
+}
+
+#[cfg(feature = "serde")]
+impl TryFrom<String> for Atom {
+    type Error = AtomError;
+
+    fn try_from(s: String) -> Result<Self, Self::Error> {
+        Self::from_str(&s)
+    }
 }
 
 /// Errors returned when constructing an [`Atom`].

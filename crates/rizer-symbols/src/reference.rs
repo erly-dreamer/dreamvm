@@ -29,6 +29,12 @@ pub const REF_MAX_IDS: usize = 5;
 ///   the zero-padded tail contributes nothing distinct.
 ///
 /// The fixed-size `[u32; REF_MAX_IDS]` array keeps the type allocation-free.
+///
+/// With the `serde` feature, `Ref` round-trips through [`RefRepr`] so the
+/// `1..=REF_MAX_IDS` invariant on `ids.len()` is enforced via
+/// [`Ref::new`] on deserialize -- per ADR 0014.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(into = "RefRepr", try_from = "RefRepr"))]
 pub struct Ref {
     /// The originating node's atom.
     node: Atom,
@@ -40,6 +46,38 @@ pub struct Ref {
     ids: [u32; REF_MAX_IDS],
     /// Number of significant words in `ids`, in `1..=REF_MAX_IDS`.
     len: u8,
+}
+
+/// Wire shape for [`Ref`] (de)serialization. Private to the `serde`
+/// feature so consumers see a flat JSON view with the significant
+/// `ids` slice; deserialize routes through [`Ref::new`] to enforce
+/// the `1..=REF_MAX_IDS` length invariant.
+#[cfg(feature = "serde")]
+#[derive(serde::Serialize, serde::Deserialize)]
+struct RefRepr {
+    node: Atom,
+    creation: u32,
+    ids: Vec<u32>,
+}
+
+#[cfg(feature = "serde")]
+impl From<Ref> for RefRepr {
+    fn from(r: Ref) -> Self {
+        Self {
+            ids: r.ids[..r.len as usize].to_vec(),
+            node: r.node,
+            creation: r.creation,
+        }
+    }
+}
+
+#[cfg(feature = "serde")]
+impl TryFrom<RefRepr> for Ref {
+    type Error = ConstructionError;
+
+    fn try_from(r: RefRepr) -> Result<Self, Self::Error> {
+        Self::new(r.node, r.creation, &r.ids)
+    }
 }
 
 impl Ref {

@@ -1248,6 +1248,7 @@ dependencies = [
  "proptest",
  "rizer-symbols",
  "serde",
+ "serde_json",
  "toml 0.8.23",
 ]
 
@@ -1549,6 +1550,8 @@ version = "0.0.0"
 dependencies = [
  "criterion 0.8.2",
  "proptest",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

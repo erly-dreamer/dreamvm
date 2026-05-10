@@ -33,11 +33,32 @@ use std::sync::Arc;
 /// Structural host parsing (RFC 952, RFC 5952) is out of scope: the
 /// distribution protocol carries node names as atoms with no structural
 /// constraint beyond "it was a valid atom." See the crate scope doc.
+/// With the `serde` feature, `NodeName` serializes as the raw
+/// `name@host` string and deserializes via [`NodeName::parse`] so
+/// the `name@host` invariant is enforced -- per ADR 0014.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(into = "String", try_from = "String"))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct NodeName {
     raw: Arc<str>,
     /// Byte position of the `@` separator in `raw`.
     at: usize,
+}
+
+#[cfg(feature = "serde")]
+impl From<NodeName> for String {
+    fn from(n: NodeName) -> Self {
+        n.as_str().to_string()
+    }
+}
+
+#[cfg(feature = "serde")]
+impl TryFrom<String> for NodeName {
+    type Error = NodeNameError;
+
+    fn try_from(s: String) -> Result<Self, Self::Error> {
+        Self::parse(&s)
+    }
 }
 
 /// Errors returned when constructing a [`NodeName`].

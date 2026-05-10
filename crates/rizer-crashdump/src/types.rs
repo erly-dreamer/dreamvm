@@ -1,6 +1,8 @@
 //! Typed projection structs and enums for crash dump sections.
 
 /// Parsed crash dump: the top-level value returned by [`crate::from_bytes`].
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(bound(deserialize = "'de: 'a")))]
 #[derive(Debug)]
 pub struct CrashDump<'a> {
     /// Header metadata extracted from the `=erl_crash_dump` section.
@@ -381,6 +383,7 @@ fn decode_proc_dictionary(pid: rizer_symbols::Pid, body: &str) -> ProcessDiction
 use crate::index::AtomHints;
 
 /// Metadata extracted from the `=erl_crash_dump` header section.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone)]
 pub struct CrashDumpHeader {
     /// Creation time as the literal string the emulator wrote
@@ -406,6 +409,7 @@ pub struct CrashDumpHeader {
 }
 
 /// The atom table from the `=atoms` section.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Default)]
 pub struct AtomTable {
     /// Atoms in the order the emulator emitted them (atom-table index
@@ -414,6 +418,7 @@ pub struct AtomTable {
 }
 
 /// Summary of loaded modules from `=loaded_modules` and `=mod:Name` sections.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Default)]
 pub struct LoadedModulesSummary {
     /// One entry per loaded module.
@@ -425,6 +430,7 @@ pub struct LoadedModulesSummary {
 }
 
 /// A single loaded-module entry from a `=mod:Name` section.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone)]
 pub struct LoadedModuleEntry {
     /// The module atom.
@@ -436,6 +442,8 @@ pub struct LoadedModuleEntry {
 }
 
 /// Summary of all process sections (`=proc:Pid`).
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(bound(deserialize = "'de: 'a")))]
 #[derive(Debug, Default)]
 pub struct ProcessSummary<'a> {
     /// One entry per `=proc:Pid` section.
@@ -454,6 +462,8 @@ pub struct ProcessSummary<'a> {
 pub use rizer_symbols::MonitorTarget;
 
 /// Summary fields extracted from a single `=proc:Pid` section.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(bound(deserialize = "'de: 'a")))]
 #[derive(Debug)]
 pub struct ProcessEntry<'a> {
     /// Process identifier.
@@ -501,6 +511,8 @@ pub struct ProcessEntry<'a> {
 }
 
 /// Summary of all port sections (`=port:Id`).
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(bound(deserialize = "'de: 'a")))]
 #[derive(Debug, Default)]
 pub struct PortSummary<'a> {
     /// One entry per `=port:Id` section.
@@ -508,6 +520,8 @@ pub struct PortSummary<'a> {
 }
 
 /// Summary fields extracted from a single `=port:Id` section.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(bound(deserialize = "'de: 'a")))]
 #[derive(Debug)]
 pub struct PortEntry<'a> {
     /// Port identifier.
@@ -523,6 +537,8 @@ pub struct PortEntry<'a> {
 }
 
 /// Summary of all ETS table sections (`=ets:Pid`).
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(bound(deserialize = "'de: 'a")))]
 #[derive(Debug, Default)]
 pub struct EtsTableSummary<'a> {
     /// One entry per `=ets:Pid` section.
@@ -530,6 +546,8 @@ pub struct EtsTableSummary<'a> {
 }
 
 /// Summary fields extracted from a single `=ets:Pid` section.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(bound(deserialize = "'de: 'a")))]
 #[derive(Debug)]
 pub struct EtsTableEntry<'a> {
     /// The pid that owns the table, when applicable.
@@ -575,6 +593,7 @@ pub struct EtsTableEntry<'a> {
 }
 
 /// Distribution topology extracted from distribution-related sections.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Default)]
 pub struct DistributionSummary {
     /// Local node name, when distribution was active.
@@ -591,6 +610,7 @@ pub struct DistributionSummary {
 }
 
 /// Memory statistics from the `=memory` section.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Default)]
 pub struct MemoryInfo {
     /// Total memory in bytes.
@@ -612,6 +632,7 @@ pub struct MemoryInfo {
 }
 
 /// Process lifecycle state from the "State:" line of a `=proc` section.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProcessState {
     /// Process is currently executing on a scheduler.
@@ -631,6 +652,7 @@ pub enum ProcessState {
 }
 
 /// Port state from the "State:" line of a `=port` section.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PortState {
     /// Port is open and connected.
@@ -642,6 +664,8 @@ pub enum PortState {
 }
 
 /// Module:function/args triple as parsed from "Spawned as:" lines.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(bound(deserialize = "'de: 'a")))]
 #[derive(Debug)]
 pub struct MfaArgs<'a> {
     /// The module atom.
@@ -653,6 +677,8 @@ pub struct MfaArgs<'a> {
 }
 
 /// The args portion of a spawned-as MFA.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(bound(deserialize = "'de: 'a")))]
 #[derive(Debug)]
 pub enum MfaArgsKind<'a> {
     /// The emulator emitted the spawn args in source form.
@@ -667,6 +693,7 @@ pub enum MfaArgsKind<'a> {
 /// are captured per priority class; the current-process fields are
 /// populated only when the scheduler was running a process at the time
 /// the dump was taken.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone)]
 pub struct SchedulerInfo {
     /// Scheduler number from the section tag (e.g. `1` for `=scheduler:1`).
@@ -706,6 +733,7 @@ pub struct SchedulerInfo {
 
 /// State of one dirty scheduler (CPU or IO) from a
 /// `=dirty_cpu_scheduler:N` or `=dirty_io_scheduler:N` section.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone)]
 pub struct DirtySchedulerInfo {
     /// Scheduler number from the section tag.
@@ -721,6 +749,7 @@ pub struct DirtySchedulerInfo {
 }
 
 /// Discriminator for dirty schedulers and their run queues.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DirtySchedulerType {
     /// Dirty CPU scheduler (long-running CPU-bound work).
@@ -731,6 +760,7 @@ pub enum DirtySchedulerType {
 
 /// Dirty run-queue state from `=dirty_cpu_run_queue` or
 /// `=dirty_io_run_queue`.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone)]
 pub struct DirtyRunQueue {
     /// Whether this is the dirty CPU or dirty IO queue.
@@ -756,6 +786,7 @@ pub struct DirtyRunQueue {
 /// internals vary across versions; this type carries the option,
 /// version, and stat lines as `(key, value)` pairs of strings rather
 /// than imposing a typed schema that would skew across OTP versions.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone)]
 pub struct AllocatorInfo {
     /// Allocator instance name, verbatim from the section tag id.
@@ -772,6 +803,7 @@ pub struct AllocatorInfo {
 ///
 /// Emitted per-process by the emulator for each pending BIF timer
 /// (`erlang:send_after`, `erlang:start_timer`).
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone)]
 pub struct TimerEntry {
     /// Process that owns the timer (the section tag id).
@@ -784,6 +816,7 @@ pub struct TimerEntry {
 }
 
 /// Stack frames from a `=proc_stack:Pid` section.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone)]
 pub struct ProcessStack {
     /// Process whose stack this is.
@@ -798,6 +831,7 @@ pub struct ProcessStack {
 /// The crash dump emits each frame as `<HexAddr>:SReturn addr <HexAddr>
 /// (mod:fun/arity + offset)` (or `SCall` variants). Register lines
 /// (`y0:`, `y1:`, ...) interleaved with frames are skipped.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone)]
 pub struct StackFrame {
     /// Frame address, verbatim (e.g. `"0x00007fa9f8181f08"`).
@@ -817,6 +851,7 @@ pub struct StackFrame {
 /// The emulator emits one section per loaded fun, with module + uniq +
 /// index identifying the fun, plus addresses and a refcount for
 /// diagnostics.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone)]
 pub struct FunEntry {
     /// Module that defined the fun.
@@ -841,6 +876,7 @@ pub struct FunEntry {
 /// format produced by `erts/emulator/beam/erl_process_dump.c`,
 /// distinct from ETF and from canonical Erlang source. See the
 /// scope doc for the tag-to-variant table.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq)]
 pub enum TermValue {
     /// Atom (`A<hex_len>:<utf8_bytes>`).
@@ -904,6 +940,7 @@ pub enum TermValue {
 /// `=proc_heap` and `=literals` sections. The address is preserved
 /// in the enclosing `Vec<(u64, HeapEntry)>` so consumers can build
 /// an address-to-entry map for `HeapPointer` resolution.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq)]
 pub enum HeapEntry {
     /// Cons cell heap entry (`l<head>|<tail>`).
@@ -968,6 +1005,7 @@ pub enum HeapEntry {
 /// verbatim; consumers needing a normalized `(key, value)` view
 /// reconstruct it themselves from `Flat::keys` / `Flat::values`
 /// or by walking the hash trie.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq)]
 pub enum MapData {
     /// Flat-map shape (`Mf<size>:<keys>:<values>`).
@@ -1002,6 +1040,7 @@ pub enum MapData {
 /// Heap entries are stored as `(address, entry)` pairs so consumers
 /// can build a global `addr -> entry` map for `HeapPointer`
 /// resolution.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone)]
 pub struct ProcessHeap {
     /// Process whose heap this is.
@@ -1011,6 +1050,7 @@ pub struct ProcessHeap {
 }
 
 /// One process's message queue from a `=proc_messages:Pid` section.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone)]
 pub struct ProcessMessages {
     /// Process whose mailbox this is.
@@ -1027,6 +1067,7 @@ pub struct ProcessMessages {
 /// the dictionary's `(key, value)` pairing inline, only the values
 /// (and consumers can find the keys via the heap entries the
 /// `HeapPointer` values point to).
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone)]
 pub struct ProcessDictionary {
     /// Process whose dictionary this is.
@@ -1040,6 +1081,7 @@ pub struct ProcessDictionary {
 /// Each entry is a `key | value` pair. Both sides may be heap
 /// pointers; consumers resolve via the literal area or process
 /// heaps as appropriate.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq)]
 pub struct PersistentTermEntry {
     /// Persistent term key.
@@ -1052,6 +1094,7 @@ pub struct PersistentTermEntry {
 ///
 /// Literals are heap entries shared across the whole node. The
 /// section uses the same encoding as `=proc_heap`.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Default)]
 pub struct LiteralArea {
     /// `(address, entry)` pairs in source order.
@@ -1061,6 +1104,7 @@ pub struct LiteralArea {
 /// One refc binary's contents from a `=binary:HexAddr` section.
 ///
 /// Body format is `<hex_size>:<base64_bytes>` on a single line.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone)]
 pub struct BinaryData {
     /// Address of the binary in the dump's heap (the section id).

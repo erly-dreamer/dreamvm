@@ -19,6 +19,7 @@ use crate::Atom;
 ///   recast a valid wire-format value as corruption. Consumers
 ///   that care about the distinction can inspect
 ///   `pid.creation() == 0`.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Pid {
     /// The originating node's atom.

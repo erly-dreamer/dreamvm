@@ -17,6 +17,7 @@ use std::collections::HashMap;
 /// 320KB total, dominated by the dump's own size. The hash is FNV-ish
 /// (mul-by-31 + add-byte); collisions reduce skip effectiveness but
 /// do not affect correctness.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Default)]
 pub struct AtomHints {
     /// Maps section `body_offset` to a fixed-width bloom filter.
@@ -127,13 +128,17 @@ fn scan_atoms_in_line(line: &str, filter: &mut [u64; BLOOM_WORDS]) {
 /// The tag name and id are slices borrowed from the source bytes.
 /// `SectionRef` is `Copy`: it is two `&'a str` fields and two `usize`
 /// fields with no heap allocation.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(bound(deserialize = "'de: 'a")))]
 #[derive(Debug, Clone, Copy)]
 pub struct SectionRef<'a> {
     /// The literal tag name, e.g. `"proc"`, `"ets"`, `"binary"`.
+    #[cfg_attr(feature = "serde", serde(borrow))]
     pub tag: &'a str,
     /// The post-colon identifier for sections whose tag carries one
     /// (e.g. for `=proc:<0.42.0>` the id is `"<0.42.0>"`). `None`
     /// for tags without an id (e.g. `=memory`, `=atoms`).
+    #[cfg_attr(feature = "serde", serde(borrow))]
     pub id: Option<&'a str>,
     /// Byte offset into the source where the section body starts
     /// (the line immediately after the `=tag` line).
@@ -145,12 +150,23 @@ pub struct SectionRef<'a> {
 /// Index of every `=tag` section found in the crash dump source, in
 /// source order. The source bytes are retained as a slice borrow so
 /// `body_at` can return body slices without copying.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(bound(deserialize = "'de: 'a")))]
 #[derive(Debug)]
 pub struct SectionIndex<'a> {
     /// All sections found in the crash dump, in source order.
     pub sections: Vec<SectionRef<'a>>,
-    /// The original source bytes; used by `body_at` to return body slices.
+    /// The original source bytes; used by `body_at` to return body
+    /// slices. Skipped during serialization -- the bytes are already
+    /// the input the consumer holds, and including them would
+    /// quadruple typical JSON output.
+    #[cfg_attr(feature = "serde", serde(skip, default = "empty_bytes"))]
     pub source: &'a [u8],
+}
+
+#[cfg(feature = "serde")]
+fn empty_bytes<'a>() -> &'a [u8] {
+    &[]
 }
 
 impl<'a> SectionIndex<'a> {

@@ -368,10 +368,17 @@ implemented or classified as out-of-domain above.
 ## Runtime stance
 
 Sans-io. Pure data + parsers. `Send + Sync + 'static`. No salsa,
-no tokio, no async-std, no logging dependency, no `serde` (a
-serde adapter crate is a focused crate with clear shape and
-purpose; it ships when its scope is nailed down, not on consumer
-demand).
+no tokio, no async-std, no logging dependency.
+
+Serde is opt-in via the `serde` feature per ADR 0014. The feature
+is off by default. `Atom` and `NodeName` deserialize via their
+validating constructors (`Atom::from_str`, `NodeName::parse`) so
+the OTP 255-character cap and `name@host` form are honoured on
+deserialize. `Pid`, `Port`, and `MonitorTarget` deserialize directly
+because their only invariant is structural (any combination of
+fields is valid per ADR 0012). `Ref` round-trips through a private
+`RefRepr` shape so the `1..=REF_MAX_IDS` invariant on `ids` is
+enforced on deserialize.
 
 ## Notes on design choices
 

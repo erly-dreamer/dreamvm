@@ -15,6 +15,7 @@ use crate::{Atom, Pid};
 /// divergence from this base type; it lives in `rizer-cluster`, not here.
 ///
 /// Per ADR 0004: identity types live once in `rizer-symbols`.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum MonitorTarget {
     /// A direct process identifier.

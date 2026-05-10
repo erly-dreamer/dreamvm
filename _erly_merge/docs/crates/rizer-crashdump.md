@@ -553,11 +553,19 @@ via `is_truncated()`.
 Sans-io per ADR 0002. Pure data + pure parser. The borrowed
 `CrashDump<'a>` shape is intentional: zero-copy where the
 input is already in memory, with the consumer choosing whether
-to materialise owned data. Std-only plus `rizer-symbols`.
-`rizer-etf` is *not* a direct dep at v0.1: term-text decoding
-for `=proc_heap` etc. is deferred, and the emulator's internal
-text format differs from ETF anyway. No `unsafe`, no panics on
-user input.
+to materialise owned data. Std-only plus `rizer-symbols` and
+`base64` (used by the term decoder for heap-binary and
+distributed-external term payloads). `rizer-etf` is not a direct
+dep: the emulator's crash-dump term-text format differs from ETF.
+No `unsafe`, no panics on user input.
+
+Serde is opt-in via the `serde` feature per ADR 0014. The feature
+is off by default and pulls in the matching feature on
+`rizer-symbols`. `SectionIndex::source` is skipped during
+serialization (the bytes are the input the consumer holds; including
+them would dominate the output). `CrashDumpError` is intentionally
+**not** serde-derived -- errors are produced during parsing and
+returned at the call site, not persisted.
 
 ## Open questions
 

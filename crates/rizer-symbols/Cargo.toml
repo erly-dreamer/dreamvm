@@ -11,8 +11,16 @@ description = "Cross-cutting BEAM identity types for the rizer toolbox."
 # defined once per ADR 0004; surface declared in
 # `docs/crates/rizer-symbols.md`.
 
+[features]
+# Optional serde derives on public types per ADR 0014. Off by
+# default; foundation crates stay dep-light by default. Identity
+# types with construction invariants deserialize via `try_from` so
+# validating constructors run -- see ADR 0014 for the policy.
+serde = ["dep:serde"]
+
 [dependencies]
-# Empty by design. Std-only per ADR 0001.
+# Optional, gated by the `serde` feature per ADR 0014.
+serde = { workspace = true, optional = true }
 
 [dev-dependencies]
 # proptest and criterion are scoped to this crate as dev-deps only.
@@ -20,6 +28,9 @@ description = "Cross-cutting BEAM identity types for the rizer toolbox."
 # currently needs them; revisit when a second crate adds tests.
 proptest = "1.11.0"
 criterion = { version = "0.8.2", features = ["html_reports"] }
+# serde_json drives the serde-feature round-trip tests in
+# tests/serde_roundtrip.rs.
+serde_json = "1"
 
 [[bench]]
 name = "atom"
