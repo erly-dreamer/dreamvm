@@ -23,30 +23,125 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**rizer-pg v0.1 (fourth phase-9.5 runtime-only-query crate).**
-Typed live wrapper over the `pg` (process groups) introspection
-surface: `pg:which_groups/0,1`, `pg:get_members/1,2`,
-`pg:get_local_members/1,2`, `pg:which_local_groups/0,1`.
-Two consumer profiles pull hardest:
+**Cluster consolidation -- delegate cluster::{process,system,app}
+to the live-wrapper crates.** All three pairs are shipped and
+the trigger fired. Design call already made (see below); the
+work is bounded but substantial. Pick this up first after the
+next context compaction.
 
-- The cluster explorer wants a one-stop view of which process
-  groups exist on a node and who is in them, with per-scope
-  filtering.
-- A diagnostic that maps misbehaving traffic to its pg-group
-  members (e.g. for distributed broadcast / pub-sub bugs).
+### Canonical-shape decision
 
-Compose rizer-rpc plus rizer-erldist-blocking; follow the
-rizer-app-runtime / rizer-system-info / rizer-process-info
-template (`use rizer_erldist_blocking::Adapter;` -- the
-trait is now canonical there, no per-crate redefinition),
-`connect` / `peer` / `close` lifecycle, closed key/value enums
-where applicable, per-error-variant unit tests, real-OTP
-integration test via `rizer-otp-harness`. Lifecycle / reply-
-unwrapping tests use `rizer_otp_harness::mock::MockAdapter`
-under `features = ["mock"]`. pg's scope argument is the
-wrinkle: the default scope is the atom `pg`, but consumers may
-pass any atom -- a closed `Scope::{Default, Named(Atom)}`
-shape covers both ergonomically.
+For each (cluster::X, rizer-X-info / -app-runtime) pair where
+they overlap:
+
+1. **Types are canonical at the live-wrapper.** Cluster
+   re-exports: `pub use rizer_app_runtime::ApplicationEntry;`,
+   `pub use rizer_process_info::{ProcessInfo, ProcessInfoKey,
+   ...};`, `pub use rizer_system_info::{SystemInfoKey,
+   StatisticsKey, MemorySnapshot, ...};`. Cluster's own
+   definitions get deleted. cluster's `SystemInfoKey` was an
+   11-variant subset; the live-wrapper's 38-variant superset
+   becomes canonical -- existing cluster consumers that
+   pattern-match only on the subset still compile.
+
+2. **Verbs delegate.** cluster's sans-io verb becomes a thin
+   shim that calls the live-wrapper's encoder, builds the
+   triple via `Rpc::call`, and wraps the live-wrapper's
+   decoder in a `ReplyParser`. Sketch:
+
+   ```text
+   pub fn which_applications(rpc: &mut Rpc)
+       -> Result<(PendingId, DistMessage, ReplyParser<Vec<ApplicationEntry>>), ClusterError>
+   {
+       let env = rizer_app_runtime::_internals::encode_which_applications_call();
+       let (id, msg) = rpc.call(env.module, env.function, env.args);
+       let parser = ReplyParser::new(move |t| {
+           rizer_app_runtime::_internals::parse_which_applications_reply(t, env.label)
+               .map_err(reply_parse_error_from_app_runtime)
+       });
+       Ok((id, msg, parser))
+   }
+   ```
+
+3. **Decoder exposure.** Each live-wrapper currently exposes
+   only encoders via its `_internals` module. The decoders
+   (e.g. `parse_which_applications_reply`) need to be added
+   to `_internals` (or a sibling public-but-internal module)
+   so cluster can call them.
+
+4. **Error mapping.** Each live-wrapper's typed error (e.g.
+   `AppRuntimeLiveError`) maps to cluster's
+   `ReplyParseError`. One `fn` per pair on the cluster side
+   (don't add `From` impls on the live-wrapper -- that
+   couples upward).
+
+5. **Non-overlapping verbs stay in cluster:**
+   - `cluster::app`: `loaded_applications`,
+     `supervision_tree`, `application_master`.
+   - `cluster::process`: `list` (`erlang:processes/0`),
+     `registered`, `whereis`, `is_alive`.
+   - `cluster::system`: `nodes` (partial overlap; the
+     `nodes_with_info` superset is in system-info but
+     cluster's narrower `nodes()` shape is fine to keep
+     locally).
+   - `cluster::ets`: untouched.
+
+6. **`Session` ergonomics layer:** keeps its current shape;
+   its delegation methods (`process_info`, `which_applications`,
+   etc.) call through unchanged.
+
+### Scope
+
+- cluster's three modules: ~1560 LOC total → drops the duplicate
+  type definitions and inline decoders; gains thin shims and
+  error-mapping fns. Net deletion expected.
+- Each live-wrapper: expose decoders publicly (via `_internals`
+  is acceptable; that module is "internal to rizer workspace,
+  shape may change" -- which is what we want for cross-crate
+  use without committing to API stability).
+- rizer-explorer: ~850 LOC across 5 files. Imports of
+  `rizer_cluster::ApplicationEntry` etc. keep working via
+  cluster's re-exports; no functional change required.
+  Verify gates green.
+- Cluster scope doc + the three live-wrapper scope docs:
+  update the cross-references and the "prior art" notes that
+  currently say "cluster's module stays as-is for now --
+  consolidation tracked as Open question 1." Those OQs close.
+
+### What's load-bearing about this design
+
+The live-wrapper crates own the canonical wire/decoder shape
+(they have the broadest BIF coverage and the typed error
+surfaces). Cluster owns the sans-io triple shape (its
+distinguishing API for tool builders that want to multiplex
+RPC with trace events). Delegation cleans up the type
+duplication without flipping the layering. The `Adapter`
+trait hoist already shipped this session covers the
+mock-layer story so cluster's tests can use the harness's
+`MockAdapter` too once it's clear no cluster-specific
+adapter shape is wanted.
+
+### Open questions for the implementing session
+
+- Should cluster's `Session` methods that delegate now also
+  expose a fast path that hands a `DistConnection` directly
+  to the live-wrapper's `Live` type? Probably not (different
+  ownership model: `Session<'a, A>` borrows the adapter;
+  `<Wrapper>Live<A>` owns it). But worth flagging.
+- The `_internals` module is currently `#[doc(hidden)]`. Is
+  that still appropriate when cluster consumes it? Probably
+  rename to `pub mod wire` or similar without the hidden
+  marker, since it's now load-bearing for a workspace
+  consumer.
+
+Once the cluster work lands, **rizer-pg v0.1** is next:
+typed live wrapper over the `pg` process-groups
+introspection surface (`pg:which_groups/0,1`,
+`pg:get_members/1,2`, `pg:get_local_members/1,2`,
+`pg:which_local_groups/0,1`). Composes rizer-rpc +
+rizer-erldist-blocking; consumes
+`rizer_otp_harness::mock::MockAdapter` from day one. Scope
+sketch lives in the per-crate doc when it gets written.
 
 Recently shipped:
 
@@ -154,19 +249,26 @@ runs.
   variant is per-function. Per-position exposure lands when
   `rizer-types` provides typed-lattice support. Details in
   `docs/crates/rizer-spec-diff.md` Deferred section.
-- **Cluster consolidation now ripe.** All three pairs are
-  shipped: cluster::process / -process-info,
-  cluster::system / -system-info, cluster::app /
-  -app-runtime. Trigger to act has fired. Land the
-  delegation refactor as one focused change with a single
-  canonical-shape decision. `rizer-explorer` is on the
-  migration path. Layer rule permits (cluster is layer 6,
-  the wrappers are layer 5). The remaining cluster::app
-  surface (`loaded_applications`, `supervision_tree`,
-  `application_master`) stays in cluster -- it is
-  supervision/master territory that does not move with the
-  application BIFs. Separable from the harness v0.2 *Now*
-  item; queued for its own focused session.
+- **Cluster consolidation -- ripe, deferred to focused
+  session.** All three pairs are shipped: cluster::process
+  / -process-info, cluster::system / -system-info,
+  cluster::app / -app-runtime. Trigger to act has fired but
+  the scope is bigger than fits alongside other work: ~1560
+  LOC across cluster's three modules, ~850 LOC across
+  rizer-explorer's consumers, decoder-exposure changes on
+  each live-wrapper, and a per-pair error-type mapping.
+  Canonical-shape draft for the session that takes this on:
+  cluster delegates type definitions to the live-wrappers
+  (`pub use rizer_app_runtime::ApplicationEntry;` etc.) and
+  decoder logic via each live-wrapper's `_internals` module
+  (decoders may need to be exposed there alongside the
+  encoders). Non-overlapping verbs stay in cluster:
+  `loaded_applications`, `supervision_tree`,
+  `application_master` (app); `list`, `registered`,
+  `whereis`, `is_alive` (process); `nodes` (system, partial
+  overlap). Layer rule permits (cluster is layer 6, the
+  wrappers are layer 5). `rizer-explorer` migration is the
+  tail of the work.
 - **`OtpFixture` boot race for application-controller state.**
   The harness's EPMD readiness probe confirms net_kernel is
   listening, but the application_controller's "running" set
