@@ -86,6 +86,14 @@ pub struct CrashDump<'a> {
     pub ets_tables: EtsTableSummary<'a>,
     pub distribution: DistributionSummary,
     pub memory: MemoryInfo,
+    pub schedulers: Vec<SchedulerInfo>,
+    pub dirty_schedulers: Vec<DirtySchedulerInfo>,
+    pub dirty_cpu_run_queue: Option<DirtyRunQueue>,
+    pub dirty_io_run_queue: Option<DirtyRunQueue>,
+    pub allocators: Vec<AllocatorInfo>,
+    pub timers: Vec<TimerEntry>,
+    pub stacks: Vec<ProcessStack>,
+    pub funs: Vec<FunEntry>,
     pub sections: SectionIndex<'a>,
 }
 
@@ -391,24 +399,10 @@ truncated in the header.
   source; reverse-engineering it correctly requires a separate
   focused commit with its own oracle. Lands when a consumer
   needs typed extraction.
-- **Allocator details (`=allocator:Name`).** The per-allocator
-  sections carry deeply nested allocator-implementation-specific
-  state. v0.1 surfaces them via the section index without
-  typed projection; allocator analysis lands when a consumer
-  needs it. The seven OTP standard memory buckets in `MemoryInfo`
-  cover the common cases.
-- **Scheduler / run-queue typed projections.** v0.1 surfaces
-  these via the section index; typed projections (per-scheduler
-  state, run-queue depths, dirty-CPU-scheduler info) land when
-  a consumer surfaces the need.
 - **Hash-table / index-table internal counts.** `=hash_table:Name`
   and `=index_table:Name` carry emulator-internal hash bucket
   fill rates. v0.1 surfaces them via the section index; typed
-  projection is deferred.
-- **Fun-table extraction.** `=fun` sections list anonymous funs.
-  v0.1 surfaces them via the section index.
-- **Timer extraction.** `=timer:Pid` sections list pending
-  timers. v0.1 surfaces them via the section index.
+  projection is deferred until a consumer surfaces the need.
 - **Older-than-OTP-26 dumps.** v0.1 targets OTP 26+ crash dump
   format. Older OTP versions emit subtly different fields;
   back-compat surfaces as deferred until a consumer surfaces

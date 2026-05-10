@@ -50,6 +50,15 @@ fn parse_proc_body<'a>(
     let mut links: Vec<rizer_symbols::Pid> = Vec::new();
     let mut monitors: Vec<MonitorTarget> = Vec::new();
     let mut reductions: u64 = 0;
+    let mut memory_bytes: Option<u64> = None;
+    let mut program_counter: Option<String> = None;
+    let mut cp: Option<String> = None;
+    let mut spawned_by: Option<String> = None;
+    let mut internal_state: Option<String> = None;
+    let mut heap_unused: Option<u64> = None;
+    let mut old_heap_unused: Option<u64> = None;
+    let mut bin_vheap: Option<u64> = None;
+    let mut old_bin_vheap: Option<u64> = None;
 
     // Walk raw lines to keep borrowed slices tied to `body`'s lifetime.
     let mut remaining = body;
@@ -71,32 +80,29 @@ fn parse_proc_body<'a>(
         let val = &line[colon_pos + 2..];
 
         match key {
-            "Name" => {
-                registered_name = Atom::from_str(val.trim_end()).ok();
-            }
-            "State" => {
-                state = parse_process_state(val.trim_end());
-            }
-            "Spawned as" => {
-                spawned_as = parse_mfa(val.trim_end(), local_node);
-            }
+            "Name" => registered_name = Atom::from_str(val.trim_end()).ok(),
+            "State" => state = parse_process_state(val.trim_end()),
+            "Spawned as" => spawned_as = parse_mfa(val.trim_end(), local_node),
             "Message queue length" => {
                 message_queue_length = val.trim_end().parse().unwrap_or(0);
             }
-            "Stack+heap" => {
-                heap_total_words = val.trim_end().parse().unwrap_or(0);
-            }
-            "OldHeap" => {
-                old_heap_words = val.trim_end().parse().ok();
-            }
-            "Reductions" => {
-                reductions = val.trim_end().parse().unwrap_or(0);
-            }
+            "Stack+heap" => heap_total_words = val.trim_end().parse().unwrap_or(0),
+            "OldHeap" => old_heap_words = val.trim_end().parse().ok(),
+            "Reductions" => reductions = val.trim_end().parse().unwrap_or(0),
             "Link list" => {
                 let (l, m) = parse_link_list(val.trim_end(), local_node);
                 links = l;
                 monitors = m;
             }
+            "Memory" => memory_bytes = val.trim_end().parse().ok(),
+            "Program counter" => program_counter = Some(val.trim_end().to_string()),
+            "CP" => cp = Some(val.trim_end().to_string()),
+            "Spawned by" => spawned_by = Some(val.trim_end().to_string()),
+            "Internal State" => internal_state = Some(val.trim_end().to_string()),
+            "Heap unused" => heap_unused = val.trim_end().parse().ok(),
+            "OldHeap unused" => old_heap_unused = val.trim_end().parse().ok(),
+            "BinVHeap" => bin_vheap = val.trim_end().parse().ok(),
+            "OldBinVHeap" => old_bin_vheap = val.trim_end().parse().ok(),
             _ => {}
         }
     }
@@ -112,6 +118,15 @@ fn parse_proc_body<'a>(
         links,
         monitors,
         reductions,
+        memory_bytes,
+        program_counter,
+        cp,
+        spawned_by,
+        internal_state,
+        heap_unused,
+        old_heap_unused,
+        bin_vheap,
+        old_bin_vheap,
     })
 }
 

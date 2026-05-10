@@ -2345,6 +2345,24 @@ struct CrashdumpOracleEntry {
     /// so `serde` writes an empty string in the TOML rather than
     /// omitting the field entirely.
     taints: String,
+    /// Number of `=scheduler:N` sections in the dump.
+    scheduler_count: i64,
+    /// Number of `=dirty_cpu_scheduler:N` sections.
+    dirty_cpu_scheduler_count: i64,
+    /// Number of `=dirty_io_scheduler:N` sections.
+    dirty_io_scheduler_count: i64,
+    /// Whether the dump has a `=dirty_cpu_run_queue` section.
+    dirty_cpu_run_queue: bool,
+    /// Whether the dump has a `=dirty_io_run_queue` section.
+    dirty_io_run_queue: bool,
+    /// Number of `=allocator:Name` sections.
+    allocator_count: i64,
+    /// Number of `=timer:Pid` sections.
+    timer_count: i64,
+    /// Number of `=proc_stack:Pid` sections.
+    proc_stack_count: i64,
+    /// Number of `=fun` sections.
+    fun_count: i64,
 }
 
 /// Regenerate the crashdump differential oracle.
@@ -2441,7 +2459,16 @@ pub fn gen_crashdump_oracle() -> Result<(), String> {
          #   truncated            -- whether the dump lacks =end\n\
          #   taints               -- verbatim Taints: line contents (NIFs /\n\
          #                           drivers with loaded native code), empty\n\
-         #                           string when absent\n",
+         #                           string when absent\n\
+         #   scheduler_count      -- number of =scheduler:N sections\n\
+         #   dirty_cpu_scheduler_count -- =dirty_cpu_scheduler:N count\n\
+         #   dirty_io_scheduler_count  -- =dirty_io_scheduler:N count\n\
+         #   dirty_cpu_run_queue  -- whether =dirty_cpu_run_queue is present\n\
+         #   dirty_io_run_queue   -- whether =dirty_io_run_queue is present\n\
+         #   allocator_count      -- number of =allocator:Name sections\n\
+         #   timer_count          -- number of =timer:Pid sections\n\
+         #   proc_stack_count     -- number of =proc_stack:Pid sections\n\
+         #   fun_count            -- number of =fun sections\n",
     );
 
     let count = entries.len();
@@ -2465,9 +2492,9 @@ fn parse_crashdump_oracle_line(
     line: &str,
 ) -> Result<CrashdumpOracleEntry, String> {
     let parts: Vec<&str> = line.split('\t').collect();
-    if parts.len() < 21 {
+    if parts.len() < 30 {
         return Err(format!(
-            "probe output for {} has {} fields, expected >=21: {line:?}",
+            "probe output for {} has {} fields, expected >=30: {line:?}",
             fixture_path.display(),
             parts.len()
         ));
@@ -2515,6 +2542,15 @@ fn parse_crashdump_oracle_line(
         loaded_module_count: parse_i64(parts[18]),
         truncated: parse_bool(parts[19]),
         taints: parts[20].to_string(),
+        scheduler_count: parse_i64(parts[21]),
+        dirty_cpu_scheduler_count: parse_i64(parts[22]),
+        dirty_io_scheduler_count: parse_i64(parts[23]),
+        dirty_cpu_run_queue: parse_bool(parts[24]),
+        dirty_io_run_queue: parse_bool(parts[25]),
+        allocator_count: parse_i64(parts[26]),
+        timer_count: parse_i64(parts[27]),
+        proc_stack_count: parse_i64(parts[28]),
+        fun_count: parse_i64(parts[29]),
     })
 }
 

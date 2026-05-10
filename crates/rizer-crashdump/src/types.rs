@@ -19,6 +19,23 @@ pub struct CrashDump<'a> {
     pub distribution: DistributionSummary,
     /// Memory statistics from the `=memory` section.
     pub memory: MemoryInfo,
+    /// Per-scheduler state from `=scheduler:N` sections.
+    pub schedulers: Vec<SchedulerInfo>,
+    /// Per-dirty-scheduler state from `=dirty_cpu_scheduler:N` and
+    /// `=dirty_io_scheduler:N` sections.
+    pub dirty_schedulers: Vec<DirtySchedulerInfo>,
+    /// Dirty CPU run queue from `=dirty_cpu_run_queue`, when present.
+    pub dirty_cpu_run_queue: Option<DirtyRunQueue>,
+    /// Dirty IO run queue from `=dirty_io_run_queue`, when present.
+    pub dirty_io_run_queue: Option<DirtyRunQueue>,
+    /// Allocator instances from `=allocator:Name` sections.
+    pub allocators: Vec<AllocatorInfo>,
+    /// Timer entries from `=timer:Pid` sections.
+    pub timers: Vec<TimerEntry>,
+    /// Process stacks from `=proc_stack:Pid` sections.
+    pub stacks: Vec<ProcessStack>,
+    /// Anonymous-fun entries from `=fun` sections.
+    pub funs: Vec<FunEntry>,
     /// Index of every `=tag` section encountered, in source order.
     pub sections: crate::index::SectionIndex<'a>,
     pub(crate) truncated: bool,
@@ -131,6 +148,28 @@ pub struct ProcessEntry<'a> {
     pub monitors: Vec<MonitorTarget>,
     /// Reduction count at crash time.
     pub reductions: u64,
+    /// Memory consumed by this process in bytes (the emulator's `Memory:`
+    /// line). `None` when the line is absent.
+    pub memory_bytes: Option<u64>,
+    /// Program counter, verbatim from the `Program counter:` line
+    /// (e.g. `"0x... (mod:fun/arity + offset)"`).
+    pub program_counter: Option<String>,
+    /// Continuation pointer, verbatim from the `CP:` line.
+    pub cp: Option<String>,
+    /// Pid of the process that spawned this one, verbatim from the
+    /// `Spawned by:` line. Carried as a string because OTP emits
+    /// non-pid sentinels here for system processes (e.g. `"<>"`).
+    pub spawned_by: Option<String>,
+    /// Internal state, verbatim from the `Internal State:` line.
+    pub internal_state: Option<String>,
+    /// Unused words on the young heap (from `Heap unused:`).
+    pub heap_unused: Option<u64>,
+    /// Unused words on the old heap (from `OldHeap unused:`).
+    pub old_heap_unused: Option<u64>,
+    /// Virtual heap size for off-heap binaries (from `BinVHeap:`).
+    pub bin_vheap: Option<u64>,
+    /// Old virtual heap size for off-heap binaries (from `OldBinVHeap:`).
+    pub old_bin_vheap: Option<u64>,
 }
 
 /// Summary of all port sections (`=port:Id`).
@@ -178,6 +217,33 @@ pub struct EtsTableEntry<'a> {
     pub memory_bytes: u64,
     /// Protection level: "public", "protected", "private".
     pub protection: &'a str,
+    /// Table identifier, verbatim from the `Table:` line. Either an
+    /// atom name (named table) or a `#Ref<...>` reference. Carried as
+    /// a string because the format mixes both shapes.
+    pub table_id: Option<String>,
+    /// Number of hash buckets in the table (from `Buckets:`).
+    pub buckets: Option<u64>,
+    /// Average chain length across all buckets (from `Chain Length Avg:`).
+    pub chain_length_avg: Option<f64>,
+    /// Maximum chain length (from `Chain Length Max:`).
+    pub chain_length_max: Option<u64>,
+    /// Minimum chain length (from `Chain Length Min:`).
+    pub chain_length_min: Option<u64>,
+    /// Standard deviation of chain lengths
+    /// (from `Chain Length Std Dev:`).
+    pub chain_length_std_dev: Option<f64>,
+    /// Expected standard deviation of chain lengths
+    /// (from `Chain Length Expected Std Dev:`).
+    pub chain_length_expected_std_dev: Option<f64>,
+    /// Whether the table is currently fixed (from `Fixed:`).
+    pub fixed: Option<bool>,
+    /// Whether the table uses object compression (from `Compressed:`).
+    pub compressed: Option<bool>,
+    /// Write-concurrency setting verbatim: `"true"`, `"false"`, or
+    /// `"auto"` (from `Write Concurrency:`).
+    pub write_concurrency: Option<String>,
+    /// Whether read concurrency is enabled (from `Read Concurrency:`).
+    pub read_concurrency: Option<bool>,
 }
 
 /// Distribution topology extracted from distribution-related sections.
@@ -265,4 +331,176 @@ pub enum MfaArgsKind<'a> {
     Source(&'a str),
     /// The emulator emitted only the arity.
     Arity(u8),
+}
+
+/// Scheduler state from a single `=scheduler:N` section.
+///
+/// Each regular (non-dirty) scheduler emits one section. Run-queue lengths
+/// are captured per priority class; the current-process fields are
+/// populated only when the scheduler was running a process at the time
+/// the dump was taken.
+#[derive(Debug, Clone)]
+pub struct SchedulerInfo {
+    /// Scheduler number from the section tag (e.g. `1` for `=scheduler:1`).
+    pub scheduler_id: u32,
+    /// Sleep info flags verbatim
+    /// (e.g. `"SLEEPING | TSE_SLEEPING | WAITING"`). Empty string when
+    /// the scheduler was running.
+    pub sleep_info_flags: String,
+    /// Aux-work flags verbatim
+    /// (e.g. `"DELAYED_AW_WAKEUP | DD_THR_PRGR"`).
+    pub sleep_info_aux_work: String,
+    /// Current port the scheduler is handling, verbatim. `None` when
+    /// the scheduler is not handling a port.
+    pub current_port: Option<String>,
+    /// Maximum run-queue length observed.
+    pub run_queue_max_length: u32,
+    /// High-priority run-queue length.
+    pub run_queue_high_length: u32,
+    /// Normal-priority run-queue length.
+    pub run_queue_normal_length: u32,
+    /// Low-priority run-queue length.
+    pub run_queue_low_length: u32,
+    /// Port run-queue length.
+    pub run_queue_port_length: u32,
+    /// Run-queue flags verbatim
+    /// (e.g. `"OUT_OF_WORK | HALFTIME_OUT_OF_WORK"`).
+    pub run_queue_flags: String,
+    /// Process currently executing on this scheduler. `None` when the
+    /// scheduler was idle.
+    pub current_process: Option<rizer_symbols::Pid>,
+    /// Lifecycle state of the current process, verbatim
+    /// (e.g. `"Running"`).
+    pub current_process_state: Option<String>,
+    /// Program counter of the current process, verbatim.
+    pub current_process_program_counter: Option<String>,
+}
+
+/// State of one dirty scheduler (CPU or IO) from a
+/// `=dirty_cpu_scheduler:N` or `=dirty_io_scheduler:N` section.
+#[derive(Debug, Clone)]
+pub struct DirtySchedulerInfo {
+    /// Scheduler number from the section tag.
+    pub scheduler_id: u32,
+    /// Whether this is a dirty CPU or dirty IO scheduler.
+    pub scheduler_type: DirtySchedulerType,
+    /// Sleep info flags verbatim.
+    pub sleep_info_flags: String,
+    /// Aux-work flags verbatim.
+    pub sleep_info_aux_work: String,
+    /// Process currently executing on this scheduler. `None` when idle.
+    pub current_process: Option<rizer_symbols::Pid>,
+}
+
+/// Discriminator for dirty schedulers and their run queues.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DirtySchedulerType {
+    /// Dirty CPU scheduler (long-running CPU-bound work).
+    DirtyCpu,
+    /// Dirty IO scheduler (long-running IO-bound work).
+    DirtyIo,
+}
+
+/// Dirty run-queue state from `=dirty_cpu_run_queue` or
+/// `=dirty_io_run_queue`.
+#[derive(Debug, Clone)]
+pub struct DirtyRunQueue {
+    /// Whether this is the dirty CPU or dirty IO queue.
+    pub queue_type: DirtySchedulerType,
+    /// Maximum run-queue length observed.
+    pub run_queue_max_length: u32,
+    /// High-priority run-queue length.
+    pub run_queue_high_length: u32,
+    /// Normal-priority run-queue length.
+    pub run_queue_normal_length: u32,
+    /// Low-priority run-queue length.
+    pub run_queue_low_length: u32,
+    /// Port run-queue length.
+    pub run_queue_port_length: u32,
+    /// Run-queue flags verbatim.
+    pub run_queue_flags: String,
+}
+
+/// Allocator instance from an `=allocator:Name` section.
+///
+/// The emulator emits one section per allocator instance (e.g.
+/// `sys_alloc`, `temp_alloc[0]`, `binary_alloc[3]`). Allocator
+/// internals vary across versions; this type carries the option,
+/// version, and stat lines as `(key, value)` pairs of strings rather
+/// than imposing a typed schema that would skew across OTP versions.
+#[derive(Debug, Clone)]
+pub struct AllocatorInfo {
+    /// Allocator instance name, verbatim from the section tag id.
+    pub name: String,
+    /// `option Key: Value` lines as `(key, value)` pairs.
+    pub options: Vec<(String, String)>,
+    /// `versions:` line verbatim, when present.
+    pub versions: Option<String>,
+    /// Block, carrier, and call statistic lines as `(key, value)` pairs.
+    pub stats: Vec<(String, String)>,
+}
+
+/// One pending timer entry from a `=timer:Pid` section.
+///
+/// Emitted per-process by the emulator for each pending BIF timer
+/// (`erlang:send_after`, `erlang:start_timer`).
+#[derive(Debug, Clone)]
+pub struct TimerEntry {
+    /// Process that owns the timer (the section tag id).
+    pub owner: rizer_symbols::Pid,
+    /// Timer message verbatim. Often a bare atom
+    /// (e.g. `"refresh_timeout"`) or a tuple.
+    pub message: String,
+    /// Milliseconds remaining until the timer fires.
+    pub time_left: u64,
+}
+
+/// Stack frames from a `=proc_stack:Pid` section.
+#[derive(Debug, Clone)]
+pub struct ProcessStack {
+    /// Process whose stack this is.
+    pub pid: rizer_symbols::Pid,
+    /// Stack frames in emission order (bottom-of-stack first per OTP's
+    /// `dump_proc_stack` -- see `erts/emulator/beam/erl_process_dump.c`).
+    pub frames: Vec<StackFrame>,
+}
+
+/// One frame from a process stack section.
+///
+/// The crash dump emits each frame as `<HexAddr>:SReturn addr <HexAddr>
+/// (mod:fun/arity + offset)` (or `SCall` variants). Register lines
+/// (`y0:`, `y1:`, ...) interleaved with frames are skipped.
+#[derive(Debug, Clone)]
+pub struct StackFrame {
+    /// Frame address, verbatim (e.g. `"0x00007fa9f8181f08"`).
+    pub address: String,
+    /// Raw return-info annotation before the parenthesised MFA
+    /// (e.g. `"SReturn addr 0xF036CC40"`). `None` when the line lacks
+    /// this prefix.
+    pub return_info: Option<String>,
+    /// `module:function/arity [+ offset]` extracted from the
+    /// parenthesised portion, when present and not a sentinel like
+    /// `"<terminate process normally>"`.
+    pub mfa: Option<String>,
+}
+
+/// One anonymous-fun entry from a `=fun` section.
+///
+/// The emulator emits one section per loaded fun, with module + uniq +
+/// index identifying the fun, plus addresses and a refcount for
+/// diagnostics.
+#[derive(Debug, Clone)]
+pub struct FunEntry {
+    /// Module that defined the fun.
+    pub module: Option<rizer_symbols::Atom>,
+    /// Uniqueness integer.
+    pub uniq: Option<u64>,
+    /// Function-table index.
+    pub index: Option<u32>,
+    /// Code address verbatim (e.g. `"0x00007f9936806d28"`).
+    pub address: Option<String>,
+    /// JIT-native address verbatim, when present.
+    pub native_address: Option<String>,
+    /// Reference count.
+    pub refc: Option<u64>,
 }

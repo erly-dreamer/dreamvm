@@ -35,6 +35,16 @@
 #   ets_memory           -- ETS memory in bytes
 #   loaded_module_count  -- number of loaded modules
 #   truncated            -- whether the dump lacks =end
+#   taints               -- verbatim Taints: line; "" when absent
+#   scheduler_count      -- number of =scheduler:N sections
+#   dirty_cpu_scheduler_count -- =dirty_cpu_scheduler:N count
+#   dirty_io_scheduler_count  -- =dirty_io_scheduler:N count
+#   dirty_cpu_run_queue  -- whether =dirty_cpu_run_queue is present
+#   dirty_io_run_queue   -- whether =dirty_io_run_queue is present
+#   allocator_count      -- number of =allocator:Name sections
+#   timer_count          -- number of =timer:Pid sections
+#   proc_stack_count     -- number of =proc_stack:Pid sections
+#   fun_count            -- number of =fun sections
 
 [[entry]]
 fixture = "minimal.dump"
@@ -57,6 +67,16 @@ code_memory = 5531935
 ets_memory = 415880
 loaded_module_count = 107
 truncated = false
+taints = ""
+scheduler_count = 32
+dirty_cpu_scheduler_count = 32
+dirty_io_scheduler_count = 10
+dirty_cpu_run_queue = true
+dirty_io_run_queue = true
+allocator_count = 337
+timer_count = 4
+proc_stack_count = 43
+fun_count = 716
 
 [[entry]]
 fixture = "with-many-processes.dump"
@@ -79,6 +99,16 @@ code_memory = 5531935
 ets_memory = 415880
 loaded_module_count = 107
 truncated = false
+taints = ""
+scheduler_count = 32
+dirty_cpu_scheduler_count = 32
+dirty_io_scheduler_count = 10
+dirty_cpu_run_queue = true
+dirty_io_run_queue = true
+allocator_count = 337
+timer_count = 4
+proc_stack_count = 1543
+fun_count = 716
 
 [[entry]]
 fixture = "with-distribution.dump"
@@ -101,3 +131,13 @@ code_memory = 500000
 ets_memory = 50000
 loaded_module_count = 2
 truncated = false
+taints = ""
+scheduler_count = 0
+dirty_cpu_scheduler_count = 0
+dirty_io_scheduler_count = 0
+dirty_cpu_run_queue = false
+dirty_io_run_queue = false
+allocator_count = 0
+timer_count = 0
+proc_stack_count = 0
+fun_count = 0

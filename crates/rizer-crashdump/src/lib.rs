@@ -31,9 +31,11 @@ mod types;
 pub use error::CrashDumpError;
 pub use index::{SectionIndex, SectionRef};
 pub use types::{
-    AtomTable, CrashDump, CrashDumpHeader, DistributionSummary, EtsTableEntry, EtsTableSummary,
+    AllocatorInfo, AtomTable, CrashDump, CrashDumpHeader, DirtyRunQueue, DirtySchedulerInfo,
+    DirtySchedulerType, DistributionSummary, EtsTableEntry, EtsTableSummary, FunEntry,
     LoadedModuleEntry, LoadedModulesSummary, MemoryInfo, MfaArgs, MfaArgsKind, MonitorTarget,
-    PortEntry, PortState, PortSummary, ProcessEntry, ProcessState, ProcessSummary,
+    PortEntry, PortState, PortSummary, ProcessEntry, ProcessStack, ProcessState, ProcessSummary,
+    SchedulerInfo, StackFrame, TimerEntry,
 };
 
 use std::str::FromStr;
@@ -131,6 +133,18 @@ pub fn from_bytes(bytes: &[u8]) -> Result<CrashDump<'_>, CrashDumpError> {
     let ets_tables =
         parse::ets::parse_ets_tables(&section_index.sections, bytes, &local_node_atom)?;
 
+    let schedulers =
+        parse::scheduler::parse_schedulers(&section_index.sections, bytes, &local_node_atom);
+    let dirty_schedulers =
+        parse::scheduler::parse_dirty_schedulers(&section_index.sections, bytes, &local_node_atom);
+    let (dirty_cpu_run_queue, dirty_io_run_queue) =
+        parse::scheduler::parse_dirty_run_queues(&section_index.sections, bytes);
+    let allocators = parse::allocator::parse_allocators(&section_index.sections, bytes);
+    let timers = parse::timer::parse_timers(&section_index.sections, bytes, &local_node_atom);
+    let stacks =
+        parse::proc_stack::parse_proc_stacks(&section_index.sections, bytes, &local_node_atom);
+    let funs = parse::fun::parse_funs(&section_index.sections, bytes);
+
     Ok(CrashDump {
         header,
         atoms,
@@ -140,6 +154,14 @@ pub fn from_bytes(bytes: &[u8]) -> Result<CrashDump<'_>, CrashDumpError> {
         ets_tables,
         distribution,
         memory,
+        schedulers,
+        dirty_schedulers,
+        dirty_cpu_run_queue,
+        dirty_io_run_queue,
+        allocators,
+        timers,
+        stacks,
+        funs,
         sections: section_index,
         truncated,
     })

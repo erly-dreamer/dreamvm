@@ -93,6 +93,96 @@ fn minimal_dump_has_taints_field() {
 }
 
 #[test]
+fn minimal_dump_has_schedulers() {
+    let bytes = read_fixture("minimal.dump");
+    let cd = from_bytes(&bytes).expect("minimal.dump should parse");
+    assert!(
+        !cd.schedulers.is_empty(),
+        "minimal.dump should have at least one scheduler"
+    );
+    let first = &cd.schedulers[0];
+    // OTP fixture: scheduler 1 was running when the dump was taken
+    // (Current Process Program counter: erts_internal:gc/...).
+    let any_running = cd.schedulers.iter().any(|s| s.current_process.is_some());
+    assert!(any_running, "at least one scheduler should be running");
+    let _ = first;
+}
+
+#[test]
+fn minimal_dump_has_allocators() {
+    let bytes = read_fixture("minimal.dump");
+    let cd = from_bytes(&bytes).expect("minimal.dump should parse");
+    assert!(
+        !cd.allocators.is_empty(),
+        "minimal.dump should have allocator sections"
+    );
+    let sys = cd.allocators.iter().find(|a| a.name == "sys_alloc");
+    assert!(sys.is_some(), "expected sys_alloc allocator");
+    let sys = sys.unwrap();
+    assert!(
+        !sys.options.is_empty(),
+        "sys_alloc should have option lines"
+    );
+}
+
+#[test]
+fn minimal_dump_has_funs() {
+    let bytes = read_fixture("minimal.dump");
+    let cd = from_bytes(&bytes).expect("minimal.dump should parse");
+    assert!(
+        !cd.funs.is_empty(),
+        "minimal.dump should have =fun sections"
+    );
+    // At least one fun should have a module set.
+    let with_module = cd.funs.iter().filter(|f| f.module.is_some()).count();
+    assert!(with_module > 0, "at least one fun should have a module");
+}
+
+#[test]
+fn minimal_dump_has_proc_stacks() {
+    let bytes = read_fixture("minimal.dump");
+    let cd = from_bytes(&bytes).expect("minimal.dump should parse");
+    assert!(
+        !cd.stacks.is_empty(),
+        "minimal.dump should have proc_stack sections"
+    );
+    // At least one stack should have a frame with an MFA extracted.
+    let with_mfa = cd
+        .stacks
+        .iter()
+        .flat_map(|s| s.frames.iter())
+        .any(|f| f.mfa.is_some());
+    assert!(with_mfa, "at least one stack frame should have an MFA");
+}
+
+#[test]
+fn minimal_dump_processes_have_extra_fields() {
+    let bytes = read_fixture("minimal.dump");
+    let cd = from_bytes(&bytes).expect("minimal.dump should parse");
+    // At least one process should expose Memory bytes and a program counter.
+    let with_memory = cd
+        .processes
+        .processes
+        .iter()
+        .filter(|p| p.memory_bytes.is_some())
+        .count();
+    let with_pc = cd
+        .processes
+        .processes
+        .iter()
+        .filter(|p| p.program_counter.is_some())
+        .count();
+    assert!(
+        with_memory > 0,
+        "at least one process should have memory_bytes parsed"
+    );
+    assert!(
+        with_pc > 0,
+        "at least one process should have program_counter parsed"
+    );
+}
+
+#[test]
 fn minimal_dump_section_index_has_all_sections() {
     let bytes = read_fixture("minimal.dump");
     let cd = from_bytes(&bytes).expect("minimal.dump should parse");

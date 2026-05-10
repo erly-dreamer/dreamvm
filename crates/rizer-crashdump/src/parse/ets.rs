@@ -39,6 +39,17 @@ fn parse_ets_body<'a>(
     let mut size: u64 = 0;
     let mut memory_bytes: u64 = 0;
     let mut protection: &'a str = "";
+    let mut table_id: Option<String> = None;
+    let mut buckets: Option<u64> = None;
+    let mut chain_length_avg: Option<f64> = None;
+    let mut chain_length_max: Option<u64> = None;
+    let mut chain_length_min: Option<u64> = None;
+    let mut chain_length_std_dev: Option<f64> = None;
+    let mut chain_length_expected_std_dev: Option<f64> = None;
+    let mut fixed: Option<bool> = None;
+    let mut compressed: Option<bool> = None;
+    let mut write_concurrency: Option<String> = None;
+    let mut read_concurrency: Option<bool> = None;
 
     // Walk raw lines to keep borrowed slices tied to `body`'s lifetime.
     let mut remaining = body;
@@ -60,22 +71,27 @@ fn parse_ets_body<'a>(
         let val = &line[colon_pos + 2..];
 
         match key {
-            "Name" => {
-                registered_name = Atom::from_str(val.trim_end()).ok();
-            }
-            "Type" => {
-                table_type = val.trim_end();
-            }
-            "Objects" => {
-                size = val.trim_end().parse().unwrap_or(0);
-            }
+            "Name" => registered_name = Atom::from_str(val.trim_end()).ok(),
+            "Type" => table_type = val.trim_end(),
+            "Objects" => size = val.trim_end().parse().unwrap_or(0),
             "Words" => {
                 let words: u64 = val.trim_end().parse().unwrap_or(0);
                 memory_bytes = words * 8;
             }
-            "Protection" => {
-                protection = val.trim_end();
+            "Protection" => protection = val.trim_end(),
+            "Table" => table_id = Some(val.trim_end().to_string()),
+            "Buckets" => buckets = val.trim_end().parse().ok(),
+            "Chain Length Avg" => chain_length_avg = val.trim_end().parse().ok(),
+            "Chain Length Max" => chain_length_max = val.trim_end().parse().ok(),
+            "Chain Length Min" => chain_length_min = val.trim_end().parse().ok(),
+            "Chain Length Std Dev" => chain_length_std_dev = val.trim_end().parse().ok(),
+            "Chain Length Expected Std Dev" => {
+                chain_length_expected_std_dev = val.trim_end().parse().ok();
             }
+            "Fixed" => fixed = Some(val.trim_end() == "true"),
+            "Compressed" => compressed = Some(val.trim_end() == "true"),
+            "Write Concurrency" => write_concurrency = Some(val.trim_end().to_string()),
+            "Read Concurrency" => read_concurrency = Some(val.trim_end() == "true"),
             _ => {}
         }
     }
@@ -87,5 +103,16 @@ fn parse_ets_body<'a>(
         size,
         memory_bytes,
         protection,
+        table_id,
+        buckets,
+        chain_length_avg,
+        chain_length_max,
+        chain_length_min,
+        chain_length_std_dev,
+        chain_length_expected_std_dev,
+        fixed,
+        compressed,
+        write_concurrency,
+        read_concurrency,
     })
 }

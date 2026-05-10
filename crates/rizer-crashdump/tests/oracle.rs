@@ -39,6 +39,28 @@ struct OracleEntry {
     /// `Taints:` line.
     #[serde(default)]
     taints: String,
+    #[serde(default = "default_neg_one")]
+    scheduler_count: i64,
+    #[serde(default = "default_neg_one")]
+    dirty_cpu_scheduler_count: i64,
+    #[serde(default = "default_neg_one")]
+    dirty_io_scheduler_count: i64,
+    #[serde(default)]
+    dirty_cpu_run_queue: bool,
+    #[serde(default)]
+    dirty_io_run_queue: bool,
+    #[serde(default = "default_neg_one")]
+    allocator_count: i64,
+    #[serde(default = "default_neg_one")]
+    timer_count: i64,
+    #[serde(default = "default_neg_one")]
+    proc_stack_count: i64,
+    #[serde(default = "default_neg_one")]
+    fun_count: i64,
+}
+
+fn default_neg_one() -> i64 {
+    -1
 }
 
 #[derive(Deserialize)]
@@ -261,4 +283,86 @@ fn check_entry(entry: &OracleEntry) {
         "fixture {:?}: taints mismatch (parsed={:?}, oracle={:?})",
         entry.fixture, parsed_taints, entry.taints
     );
+
+    // New typed-projection counts. -1 in the oracle means "skip this check"
+    // (e.g. older oracles that pre-date the field, or fixtures where OTP
+    // could not extract the value).
+    if entry.scheduler_count >= 0 {
+        assert_eq!(
+            cd.schedulers.len() as i64,
+            entry.scheduler_count,
+            "fixture {:?}: scheduler_count mismatch",
+            entry.fixture
+        );
+    }
+    if entry.dirty_cpu_scheduler_count >= 0 || entry.dirty_io_scheduler_count >= 0 {
+        let cpu = cd
+            .dirty_schedulers
+            .iter()
+            .filter(|s| s.scheduler_type == rizer_crashdump::DirtySchedulerType::DirtyCpu)
+            .count() as i64;
+        let io = cd
+            .dirty_schedulers
+            .iter()
+            .filter(|s| s.scheduler_type == rizer_crashdump::DirtySchedulerType::DirtyIo)
+            .count() as i64;
+        if entry.dirty_cpu_scheduler_count >= 0 {
+            assert_eq!(
+                cpu, entry.dirty_cpu_scheduler_count,
+                "fixture {:?}: dirty_cpu_scheduler_count mismatch",
+                entry.fixture
+            );
+        }
+        if entry.dirty_io_scheduler_count >= 0 {
+            assert_eq!(
+                io, entry.dirty_io_scheduler_count,
+                "fixture {:?}: dirty_io_scheduler_count mismatch",
+                entry.fixture
+            );
+        }
+    }
+    assert_eq!(
+        cd.dirty_cpu_run_queue.is_some(),
+        entry.dirty_cpu_run_queue,
+        "fixture {:?}: dirty_cpu_run_queue mismatch",
+        entry.fixture
+    );
+    assert_eq!(
+        cd.dirty_io_run_queue.is_some(),
+        entry.dirty_io_run_queue,
+        "fixture {:?}: dirty_io_run_queue mismatch",
+        entry.fixture
+    );
+    if entry.allocator_count >= 0 {
+        assert_eq!(
+            cd.allocators.len() as i64,
+            entry.allocator_count,
+            "fixture {:?}: allocator_count mismatch",
+            entry.fixture
+        );
+    }
+    if entry.timer_count >= 0 {
+        assert_eq!(
+            cd.timers.len() as i64,
+            entry.timer_count,
+            "fixture {:?}: timer_count mismatch",
+            entry.fixture
+        );
+    }
+    if entry.proc_stack_count >= 0 {
+        assert_eq!(
+            cd.stacks.len() as i64,
+            entry.proc_stack_count,
+            "fixture {:?}: proc_stack_count mismatch",
+            entry.fixture
+        );
+    }
+    if entry.fun_count >= 0 {
+        assert_eq!(
+            cd.funs.len() as i64,
+            entry.fun_count,
+            "fixture {:?}: fun_count mismatch",
+            entry.fixture
+        );
+    }
 }

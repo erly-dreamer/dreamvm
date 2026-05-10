@@ -12,7 +12,10 @@
 %%   visible_count \t hidden_count \t not_connected_count \t
 %%   total_memory \t procs_memory \t sys_memory \t atom_memory \t
 %%   bin_memory \t code_memory \t ets_memory \t module_count \t truncated \t
-%%   taints
+%%   taints \t scheduler_count \t dirty_cpu_scheduler_count \t
+%%   dirty_io_scheduler_count \t dirty_cpu_run_queue \t
+%%   dirty_io_run_queue \t allocator_count \t timer_count \t
+%%   proc_stack_count \t fun_count
 %%
 %% Fields whose value is unavailable are emitted as -1.
 %% taints is the empty string when absent (older OTP, or no native code
@@ -180,6 +183,33 @@ process_fixture(Path) ->
         _ -> -1
     end,
 
+    %% Schedulers. crashdump_viewer:schedulers/0 returns regular schedulers
+    %% only; dirty schedulers and run-queue sections are counted by scanning
+    %% the dump bytes for the section tag, since the typed API does not
+    %% expose them as a list.
+    SchedCount = case crashdump_viewer:schedulers() of
+        {ok, Scheds, _} when is_list(Scheds) -> length(Scheds);
+        _ -> -1
+    end,
+
+    DumpBytes = case file:read_file(Path) of
+        {ok, B} -> B;
+        _ -> <<>>
+    end,
+    DirtyCpuSchedCount = count_section_tag(DumpBytes, <<"\n=dirty_cpu_scheduler:">>),
+    DirtyIoSchedCount = count_section_tag(DumpBytes, <<"\n=dirty_io_scheduler:">>),
+    DirtyCpuRq = has_section(DumpBytes, <<"\n=dirty_cpu_run_queue\n">>),
+    DirtyIoRq = has_section(DumpBytes, <<"\n=dirty_io_run_queue\n">>),
+    AllocCount = count_section_tag(DumpBytes, <<"\n=allocator:">>),
+    TimerCount = count_section_tag(DumpBytes, <<"\n=timer:">>),
+    ProcStackCount = count_section_tag(DumpBytes, <<"\n=proc_stack:">>),
+
+    %% Funs via crashdump_viewer:funs/0 (returns #fu{} records list).
+    FunCount = case crashdump_viewer:funs() of
+        {ok, Funs, _} when is_list(Funs) -> length(Funs);
+        _ -> -1
+    end,
+
     NoDist2 = case NoDist of true -> "true"; _ -> "false" end,
 
     Line = string:join([
@@ -203,7 +233,16 @@ process_fixture(Path) ->
         integer_to_list(EtsMem),
         integer_to_list(ModCount),
         Truncated,
-        Taints
+        Taints,
+        integer_to_list(SchedCount),
+        integer_to_list(DirtyCpuSchedCount),
+        integer_to_list(DirtyIoSchedCount),
+        bool_to_str(DirtyCpuRq),
+        bool_to_str(DirtyIoRq),
+        integer_to_list(AllocCount),
+        integer_to_list(TimerCount),
+        integer_to_list(ProcStackCount),
+        integer_to_list(FunCount)
     ], "\t"),
     io:format("~s~n", [Line]),
     catch crashdump_viewer:stop(),
@@ -212,7 +251,7 @@ process_fixture(Path) ->
 emit_error_line(Path) ->
     %% Emit a sentinel line so the oracle generator gets the right number
     %% of lines even if this fixture fails to parse.
-    io:format("~s\terror\terror\t-1\t-1\t-1\t-1\tfalse\t0\t0\t0\t-1\t-1\t-1\t-1\t-1\t-1\t-1\t-1\tfalse\t~n",
+    io:format("~s\terror\terror\t-1\t-1\t-1\t-1\tfalse\t0\t0\t0\t-1\t-1\t-1\t-1\t-1\t-1\t-1\t-1\tfalse\t\t-1\t-1\t-1\tfalse\tfalse\t-1\t-1\t-1\t-1~n",
               [Path]).
 
 to_str(undefined) -> "";
@@ -225,4 +264,26 @@ parse_int(S, Default) ->
     case string:to_integer(S) of
         {I, _} when is_integer(I) -> I;
         _ -> Default
+    end.
+
+bool_to_str(true) -> "true";
+bool_to_str(_) -> "false".
+
+%% Count occurrences of a section tag prefix in the dump bytes.
+%% Tag must be the literal `\n=tagname:` or `\n=tagname\n` form.
+count_section_tag(Bytes, Tag) ->
+    count_section_tag(Bytes, Tag, 0).
+
+count_section_tag(Bytes, Tag, Acc) ->
+    case binary:match(Bytes, Tag) of
+        nomatch -> Acc;
+        {Pos, Len} ->
+            Rest = binary:part(Bytes, Pos + Len, byte_size(Bytes) - Pos - Len),
+            count_section_tag(Rest, Tag, Acc + 1)
+    end.
+
+has_section(Bytes, Tag) ->
+    case binary:match(Bytes, Tag) of
+        nomatch -> false;
+        _ -> true
     end.
