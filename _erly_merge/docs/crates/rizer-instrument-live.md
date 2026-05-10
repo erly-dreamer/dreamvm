@@ -1,7 +1,7 @@
 # rizer-instrument-live
 
-Status: candidate
-Release: v0.1 (target)
+Status: ready
+Release: v0.1
 Layer: 5 (depends on `rizer-symbols`, `rizer-etf`,
 `rizer-instrument`, `rizer-rpc`, `rizer-erldist-blocking`)
 Peer-OTP: 21.0+ (per `instrument:allocations/0,1` and

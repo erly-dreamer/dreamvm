@@ -1233,7 +1233,7 @@ crates. See that section for scope and consumer profiles.
 | `rizer-eprof-live`             | 5    | 9.5   | candidate   |
 | `rizer-fprof-live`             | 5    | 9.5   | candidate   |
 | `rizer-msacc-live`             | 5    | 9.5   | candidate   |
-| `rizer-instrument-live`        | 5    | 9.5   | candidate   |
+| `rizer-instrument-live`        | 5    | 9.5   | v0.1 ready  |
 | `rizer-trace-live`             | 5    | 9.5   | v0.1 ready  |
 | `rizer-anchor`                 | 5    | 9.5   | candidate   |
 | `rizer-process-info`           | 5    | 9.5   | candidate   |

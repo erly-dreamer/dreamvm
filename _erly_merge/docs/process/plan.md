@@ -23,24 +23,32 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Build out rizer-instrument-live v0.1.** Layer 5 trigger-and-
-collect adapter: typed wrapper over `instrument:allocations/0,1`
-and `instrument:carriers/0,1`, RPC over `rizer-erldist-blocking`,
-results parsed via `rizer-instrument`. Picked first among the
-phase-9.5 candidates because it is the smallest single chunk
-(pure read-only RPC, no profile lifecycle, no window) and it
-sets the template for the remaining trigger-and-collect family
-(`rizer-msacc-live`, `rizer-{c,e,f}prof-live`) and the runtime-
-only queries (`rizer-process-info`, `rizer-system-info`,
-`rizer-pg`, `rizer-global`, `rizer-net-kernel`,
-`rizer-supervisor`, `rizer-app-runtime`,
-`rizer-persistent-term`). DoD mirrors trace-live's pattern:
-scope doc, single-commit buildout (skeleton + types + RPC
-encoding + golden-ETF unit tests + mock-adapter Drop test +
-real-OTP integration tests), chunk-boundary review, status
-flip + roadmap sync.
+**Pull the next phase-9.5 candidate.** With rizer-instrument-live
+shipped, the trigger-and-collect template is established. Next-up
+candidates are the remaining live profilers (rizer-msacc-live,
+rizer-{c,e,f}prof-live -- msacc-live is the closest analogue to
+instrument-live since it has no start/stop lifecycle, just a
+single statistics call) or the runtime-only query crates
+(rizer-process-info / rizer-system-info typically the highest-
+demand among tool builders). Pick one and pull it into Now;
+the trigger-and-collect adapters keep shipping breadth.
 
 Recently shipped:
+
+- rizer-instrument-live v0.1 (Layer 5 typed wrapper over
+  `instrument:allocations/0,1` and `instrument:carriers/0,1`).
+  Composes rizer-rpc + rizer-erldist-blocking (control plane)
+  feeding rizer-instrument's static parser. Pure read-only,
+  no remote cleanup needed; sets the template for the rest of
+  the trigger-and-collect family (msacc-live, {c,e,f}prof-live)
+  and runtime-only queries (process-info, system-info,
+  supervisor, ...). 28 unit + 19 golden-ETF + 9 reply-unwrapping
+  + 3 mock-adapter tests; 1 real-OTP integration test (4 origins
+  + 314 carriers observed against mise-pinned OTP 28). No
+  separate oracle file per ADR 0016. Chunk-boundary review
+  found no BLOCKERs; review fixes dropped an unused test seam
+  and clarified the two-step envelope-handling design note for
+  template followers.
 
 - rizer-trace-live v0.1 (Layer 5 live tracer wrapping OTP `dbg`
   with redbug-style guardrails: bounded sessions, recipe
@@ -102,15 +110,17 @@ rizer-elixir-ast, rizer-project-lock.
 - Static format coverage: rizer-beam-disasm (BEAM Code chunk
   -- the largest single gap, multi-week chunk). rizer-cover,
   rizer-msacc, and rizer-instrument shipped at v0.1.
-- Phase 9.5 live family: rizer-trace-live v0.1 shipped (the
-  bedrock primitive). Remaining: rizer-{c,e,f}prof-live,
-  rizer-msacc-live, rizer-instrument-live (each a thin
-  trigger-and-collect over the static parser), runtime-only
-  queries (rizer-process-info, rizer-system-info, rizer-pg,
-  rizer-global, rizer-net-kernel, rizer-supervisor,
-  rizer-app-runtime, rizer-persistent-term),
-  rizer-crashdump-trigger (live trigger + capture, pairs
-  with the resolver).
+- Phase 9.5 live family: rizer-trace-live v0.1 (bedrock
+  primitive) and rizer-instrument-live v0.1 (trigger-and-
+  collect template) shipped. Remaining: rizer-msacc-live
+  (single-call analogue of instrument-live, just a
+  statistics window), rizer-{c,e,f}prof-live (start /
+  stop / collect lifecycle over the static parser),
+  runtime-only queries (rizer-process-info,
+  rizer-system-info, rizer-pg, rizer-global,
+  rizer-net-kernel, rizer-supervisor, rizer-app-runtime,
+  rizer-persistent-term), rizer-crashdump-trigger (live
+  trigger + capture, pairs with the resolver).
 
 **Multi-OTP fixture infrastructure** -- design and plumbing
 landed in `docs/stewardship/multi-otp-fixtures.md` plus the
