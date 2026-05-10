@@ -216,6 +216,23 @@ runs.
   `docs/crates/rizer-spec-diff.md` Deferred section.
 - ~~**Real-OTP test-fixture readiness helper.**~~ Resolved
   by `rizer-otp-harness` v0.1.
+- **Mock-adapter boilerplate consolidation.** Five phase-9.5
+  crates (rizer-process-info, rizer-system-info, rizer-trace-live,
+  rizer-instrument-live, rizer-msacc-live) each duplicate a
+  `RecordingAdapter` / `extract_alias` / `build_live_with_replies`
+  helper across two-to-three test files (~270 lines per crate).
+  The shape is mechanical -- record sent envelopes, return canned
+  replies, drive the alias-reply tag from each `RegSend`. Earns
+  its place as a `MockAdapter` module on `rizer-otp-harness`
+  (gated behind a `mock` feature so production realotp tests
+  do not pull it). Trigger to act: a sixth phase-9.5 crate.
+- **OTP-version assertions in realotp tests.** Both
+  rizer-process-info and rizer-system-info hardcode
+  `s.starts_with("28")` against `system_info(otp_release)`.
+  Will break on `mise.toml` toolchain bump. Not blocking; the
+  realotp suite is bumped intentionally with the toolchain
+  pin. Worth a shared `expected_otp_release()` helper in
+  rizer-otp-harness if a third copy lands.
 
 Crate-specific open questions live in the *Open questions*
 section of each crate's scope doc under `docs/crates/`. Pull
