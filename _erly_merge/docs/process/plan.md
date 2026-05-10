@@ -21,7 +21,19 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-(empty -- pull next item from *Up next* when work begins)
+**rizer-cover v0.1** -- read-only `.coverdata` parser. Static-
+format counterpart to `rizer-cover-live` (a future phase 9.5
+candidate, not yet on the roadmap). Layer 3 sibling of the
+`rizer-cprof` / `rizer-fprof` / `rizer-eprof` profiler-format
+trio. Format is custom 1-byte-prefix-with-`{'$size',N}`-overflow
+framing carrying compressed `term_to_binary` blobs (NOT
+`disk_log` halt-log -- corrects a stale claim in roadmap prose).
+Two item shapes: `{file, Module, FilePath}` and
+`{#bump{module=M, function=F, arity=A, clause=C, line=L}, Count}`.
+Definition of done: scope doc bumped to ready, three real
+fixtures, `cover:import/1`-driven differential oracle (ADR 0008),
+xtask `gen-cover-fixtures` / `gen-cover-oracle` commands, all
+five gates green, roadmap prose corrected.
 
 Recently shipped:
 
