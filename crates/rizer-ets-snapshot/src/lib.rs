@@ -23,6 +23,9 @@
 //! if snapshot.verify_count() {
 //!     println!("object count verified");
 //! }
+//! if let Some(ok) = snapshot.verify_md5() {
+//!     println!("MD5 trailer: {}", if ok { "ok" } else { "MISMATCH" });
+//! }
 //! ```
 
 #![forbid(unsafe_code)]

@@ -94,9 +94,23 @@ impl EtsSnapshot {
     pub fn trailer(&self) -> Option<&EtsTrailer>;
 
     /// Verify the trailer's `{count, N}` against the actual
-    /// object count. Returns `Ok(true)` on match, `Ok(false)`
-    /// if no count trailer was recorded.
+    /// object count. Returns `true` on match, `false` if no
+    /// count trailer was recorded.
     pub fn verify_count(&self) -> bool;
+
+    /// Verify the trailer's `{md5, Digest}` against the raw ETF
+    /// bytes of the header item and each object item, in file
+    /// order (the trailer item is excluded, per ets.erl lines
+    /// 2958-2963). Returns:
+    /// - `Some(true)` if the trailer carries an md5 and the
+    ///   recomputed digest matches.
+    /// - `Some(false)` if the trailer carries an md5 but the
+    ///   digest does not match.
+    /// - `None` if no md5 was recorded in the trailer.
+    ///
+    /// Per ADR 0013 (workspace hash-crate policy): uses `md-5 =
+    /// "0.10"` from RustCrypto/hashes.
+    pub fn verify_md5(&self) -> Option<bool>;
 }
 
 /// Header metadata, parsed from the first item.
@@ -265,24 +279,6 @@ major=0/minor=0 and parse as best-effort.
 
 ### Deferred (with engineering reason)
 
-- **MD5 trailer verification.** The trailer's `{md5, Digest}`
-  value is exposed via [`EtsTrailer::md5`] but the parser
-  does not verify it. *Engineering reason:* same as the
-  rizer-dets / rizer-disk-log MD5-deferral pattern -- no
-  rizer crate has adopted a hash dependency yet, so picking
-  one unilaterally would commit the workspace to a default
-  without evidence. Consumers who care can re-walk the
-  source bytes themselves (the disk_log framing is public)
-  and feed them through their hash of choice. Lands together
-  with the workspace-wide hash-crate adoption when the third
-  deferring crate forces the ADR (see plan.md open question).
-- **Per-large-item MD5 verification.** disk_log items >=
-  65528 bytes carry a per-item MD5 inserted between the
-  magic and the ETF payload. Verifying that hash is the
-  disk_log layer's job, not ours; v0.1 trusts
-  rizer-disk-log here. Same posture rizer-disk-log v0.1
-  takes for its own per-item MD5 (deferred there per the
-  hash-crate ADR question).
 - **Streaming object iterator.** v0.1 returns
   `Vec<rizer_etf::Term>`. *Engineering reason:* ETS
   snapshots fit comfortably in memory for typical
@@ -378,25 +374,17 @@ Layer 3 composition crate. `parse` is sans-io; `open` uses
 `std::fs` synchronously. No tokio, no async-std, no salsa
 (ADR 0003). Std-only at the public surface plus
 `rizer-disk-log`, `rizer-etf`, `rizer-symbols`,
-`thiserror`. `#![forbid(unsafe_code)]`.
+`thiserror`, `md-5` (ADR 0013). `#![forbid(unsafe_code)]`.
 
 ## Open questions
 
-1. **MD5 verification deferral.** v0.1 exposes the
-   trailer's `{md5, Digest}` value but does not verify
-   it -- same posture rizer-dets and rizer-disk-log
-   already take. This is now the third crate deferring
-   for the same engineering reason; per the open
-   question on plan.md, this should trigger the
-   workspace-wide hash-crate adoption ADR. Done as a
-   follow-on, not v0.1.
-2. **Header `id` and `owner` opacity.** The on-disk
+1. **Header `id` and `owner` opacity.** The on-disk
    header contains a `reference()` (`id`) and `pid()`
    (`owner`) that are runtime-coupled and not meaningful
    on the reading side. v0.1 stores both verbatim in
    `extras`; consumers ignore them. Exposing them as
    typed fields would imply meaning they do not have.
-3. **Mid-dump `size` mismatch reporting.** A `public`
+2. **Mid-dump `size` mismatch reporting.** A `public`
    table modified during dump may report `size != actual
    object count`. v0.1 surfaces both via the API and lets
    consumers decide; we do not promote the mismatch to an
@@ -419,10 +407,11 @@ Layer 3 composition crate. `parse` is sans-io; `open` uses
   decentralized counters). The canonical keys we name
   cover the v0.1 contract; the rest stays accessible
   without us claiming to understand them.
-- **MD5 surfaced but not verified.** `parse` always
-  succeeds when the bytes decode; the trailer's md5
-  digest is exposed as a `[u8; 16]` value but verifying
-  it requires a hash crate the workspace has not yet
-  adopted (rizer-dets and rizer-disk-log are deferring
-  for the same reason). Consumers who care can hash
-  themselves.
+- **MD5 verified via `verify_md5`.** The trailer's md5
+  digest is exposed as a `[u8; 16]` value via
+  `EtsTrailer::md5` and verified on demand via
+  `EtsSnapshot::verify_md5`. The crate stores a copy of
+  the raw input bytes alongside the (payload_offset,
+  payload_size) ranges for header + object items so
+  verification does not need external state from the
+  caller. Uses `md-5 = "0.10"` per ADR 0013.

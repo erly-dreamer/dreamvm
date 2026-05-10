@@ -4,6 +4,8 @@
 //! Reference: `disk_log.hrl:31-49` (constants), `disk_log_1.erl:230-310`
 //! (the `handle_chunk_ro` scanner this iterator follows).
 
+use md5::{Digest as _, Md5};
+
 use crate::entry::DiskLogEntry;
 use crate::error::DiskLogError;
 
@@ -75,6 +77,30 @@ impl<'a> DiskLogSegment<'a> {
             bytes: self.bytes,
             cursor: HEADER_LEN as u64,
         }
+    }
+
+    /// Verify the stored MD5 for a large entry against the raw payload bytes.
+    ///
+    /// Per `disk_log.hrl:38-39` and `disk_log_1.erl:265-306`, large entries
+    /// (declared size >= `MIN_MD5_TERM = 65528`) carry a 16-byte
+    /// `md5(<<Size:32/big>>)` digest inserted between the frame header and
+    /// the ETF payload -- a digest over the 4-byte size word, not the payload
+    /// itself.
+    ///
+    /// Returns:
+    /// - `Some(true)` if `entry.stored_md5` is present and matches the
+    ///   recomputed digest.
+    /// - `Some(false)` if `entry.stored_md5` is present but the digest
+    ///   does not match.
+    /// - `None` if `entry.stored_md5` is `None` (small or legacy entry;
+    ///   no digest to verify against).
+    pub fn verify_entry_md5(&self, entry: &DiskLogEntry) -> Option<bool> {
+        let stored = entry.stored_md5?;
+        // The size word is the 4-byte big-endian u32 at the entry offset.
+        // It equals entry.payload_size for large entries.
+        let size_bytes = entry.payload_size.to_be_bytes();
+        let computed: [u8; 16] = Md5::digest(size_bytes).into();
+        Some(computed == stored)
     }
 }
 
@@ -177,17 +203,23 @@ impl EntryIter<'_> {
         term.map(|term| DiskLogEntry {
             term,
             offset: entry_offset,
+            payload_offset: payload_start,
+            payload_size: size,
+            stored_md5: None,
         })
     }
 
     /// Consume an entry whose frame is
-    /// `[size:32, magic:32, md5:16, payload]`. MD5 verification
-    /// is deferred at v0.1 (no hash crate dependency); we read
-    /// past the digest and trust the size.
+    /// `[size:32, magic:32, md5:16, payload]`. The 16-byte MD5
+    /// is the digest of the 4-byte big-endian size word
+    /// (`md5(<<Size:32>>)`); we read and store it, and verify on
+    /// demand via `DiskLogSegment::verify_entry_md5`.
     fn consume_large(&mut self, size: u32) -> Result<DiskLogEntry, DiskLogError> {
         let entry_offset = self.cursor;
         let total = self.bytes.len() as u64;
-        let payload_start = entry_offset + (FRAME_HEADER_LEN + MD5_LEN) as u64;
+        // The MD5 sits between the frame header and the payload.
+        let md5_start = entry_offset + FRAME_HEADER_LEN as u64;
+        let payload_start = md5_start + MD5_LEN as u64;
         let payload_end = match payload_start.checked_add(u64::from(size)) {
             Some(v) if v <= total => v,
             _ => {
@@ -200,6 +232,14 @@ impl EntryIter<'_> {
                 });
             }
         };
+        // Read the 16-byte stored MD5. The bounds are guaranteed: md5_start
+        // = entry_offset + 8, payload_start = md5_start + 16; we only reach
+        // here when payload_end <= total, so md5_start + 16 <= payload_end
+        // <= total.
+        let md5_slice = &self.bytes[md5_start as usize..payload_start as usize];
+        let mut stored_md5 = [0u8; 16];
+        stored_md5.copy_from_slice(md5_slice);
+
         let payload = &self.bytes[payload_start as usize..payload_end as usize];
         let term = rizer_etf::decode_with_prefix(payload).map_err(|source| DiskLogError::Etf {
             offset: payload_start,
@@ -209,6 +249,9 @@ impl EntryIter<'_> {
         term.map(|term| DiskLogEntry {
             term,
             offset: entry_offset,
+            payload_offset: payload_start,
+            payload_size: size,
+            stored_md5: Some(stored_md5),
         })
     }
 }

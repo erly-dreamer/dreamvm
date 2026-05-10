@@ -14,8 +14,12 @@ description = "Read-only parser for OTP disk_log internal-format halt-logs and w
 # we depend only on rizer-etf at the public surface.
 rizer-etf = { path = "../rizer-etf" }
 thiserror = { workspace = true }
+# MD5 verification for large entries (>= MIN_MD5_TERM = 65528 bytes),
+# per ADR 0013 (workspace hash-crate policy).
+md-5 = { workspace = true }
 
 [dev-dependencies]
 proptest = "1"
 toml = { workspace = true }
 serde = { version = "1", features = ["derive"] }
+md-5 = { workspace = true }

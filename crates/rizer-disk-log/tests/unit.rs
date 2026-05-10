@@ -4,6 +4,55 @@ use rizer_disk_log::{
     DiskLogError, DiskLogIndex, DiskLogSize, SegmentStatus, parse_index, parse_segment, parse_size,
 };
 
+// ---------------------------------------------------------------------------
+// MD5 verification helpers and tests
+// ---------------------------------------------------------------------------
+
+/// Compute the correct MD5 for a given size word (big-endian u32), matching
+/// OTP's `md5(<<Size:32>>)` formula for large entry frames.
+fn correct_md5_for_size(size: u32) -> [u8; 16] {
+    use md5::{Digest, Md5};
+    Md5::digest(size.to_be_bytes()).into()
+}
+
+/// Build a valid ETF-encoded binary payload of exactly `total_len` bytes.
+///
+/// Layout: `<<131, 109, Len:32be, [Len zero bytes]>>` where Len is chosen
+/// so that the total encoding length equals `total_len`. Returns `None` when
+/// `total_len` is too small to fit the 6-byte prefix (version + tag + length).
+///
+/// This is the cheapest valid ETF payload we can build at a given size,
+/// needed because the iterator bounds-checks size against remaining bytes and
+/// the ETF decoder must succeed.
+fn etf_binary_payload(total_len: usize) -> Option<Vec<u8>> {
+    // 1 (version 131) + 1 (tag 109 = binary) + 4 (length u32be) = 6 byte overhead.
+    if total_len < 6 {
+        return None;
+    }
+    let data_len = total_len - 6;
+    let mut buf = Vec::with_capacity(total_len);
+    buf.push(131); // ETF version tag
+    buf.push(109); // binary tag
+    buf.extend_from_slice(&(data_len as u32).to_be_bytes());
+    buf.extend(std::iter::repeat_n(0u8, data_len));
+    Some(buf)
+}
+
+/// Build a closed-status disk_log segment file containing a single large
+/// entry. The frame layout is `[size:4be][BIGMAGIC:4be][md5:16][payload]`.
+/// `md5_bytes` is injected directly so callers can supply correct or wrong digests.
+fn segment_with_large_entry(payload: &[u8], md5_bytes: [u8; 16]) -> Vec<u8> {
+    let bigmagic: u32 = 1_649_888_321; // BIGMAGICHEAD
+    let size = payload.len() as u32;
+    // File header: LOGMAGIC + CLOSED.
+    let mut file: Vec<u8> = vec![0x01, 0x02, 0x03, 0x04, 0x63, 0x58, 0x4d, 0x0b];
+    file.extend_from_slice(&size.to_be_bytes());
+    file.extend_from_slice(&bigmagic.to_be_bytes());
+    file.extend_from_slice(&md5_bytes);
+    file.extend_from_slice(payload);
+    file
+}
+
 fn segment_header(status: [u8; 4]) -> Vec<u8> {
     let mut v = vec![1, 2, 3, 4];
     v.extend_from_slice(&status);
@@ -172,4 +221,78 @@ fn siz_v1_parses() {
 fn siz_wrong_length_errors() {
     let err = parse_size(&[1, 2, 3]).unwrap_err();
     assert!(matches!(err, DiskLogError::SizeWrongLength { len: 3 }));
+}
+
+// ---------------------------------------------------------------------------
+// verify_entry_md5 tests
+// ---------------------------------------------------------------------------
+
+// MIN_MD5_TERM = 65528. A payload of this length triggers the large-entry path.
+const MIN_MD5_PAYLOAD_LEN: usize = 65528;
+
+#[test]
+fn large_entry_correct_md5_returns_some_true() {
+    // Build a large-entry file whose MD5 is the correct md5(<<Size:32>>).
+    let payload = etf_binary_payload(MIN_MD5_PAYLOAD_LEN).expect("large enough");
+    assert_eq!(payload.len(), MIN_MD5_PAYLOAD_LEN);
+    let size = payload.len() as u32;
+    let md5_bytes = correct_md5_for_size(size);
+    let file = segment_with_large_entry(&payload, md5_bytes);
+
+    let seg = parse_segment(&file).expect("valid segment");
+    let entry = seg.entries().next().expect("one entry").expect("entry ok");
+
+    assert!(
+        entry.stored_md5.is_some(),
+        "large entry must carry a stored MD5"
+    );
+    assert_eq!(
+        seg.verify_entry_md5(&entry),
+        Some(true),
+        "correct MD5 must verify as Some(true)"
+    );
+}
+
+#[test]
+fn large_entry_wrong_md5_returns_some_false() {
+    let payload = etf_binary_payload(MIN_MD5_PAYLOAD_LEN).expect("large enough");
+    let size = payload.len() as u32;
+    let mut md5_bytes = correct_md5_for_size(size);
+    // Flip one bit to corrupt the stored digest.
+    md5_bytes[0] ^= 0xff;
+    let file = segment_with_large_entry(&payload, md5_bytes);
+
+    let seg = parse_segment(&file).expect("valid segment");
+    let entry = seg.entries().next().expect("one entry").expect("entry ok");
+
+    assert_eq!(
+        seg.verify_entry_md5(&entry),
+        Some(false),
+        "corrupted MD5 must verify as Some(false)"
+    );
+}
+
+#[test]
+fn small_entry_verify_returns_none() {
+    // Build a small entry (size < MIN_MD5_TERM): the Erlang nil term,
+    // <<131, 106>> (2 bytes).
+    let nil_etf: &[u8] = &[131, 106];
+    let bigmagic: u32 = 1_649_888_321;
+    let mut file: Vec<u8> = vec![0x01, 0x02, 0x03, 0x04, 0x63, 0x58, 0x4d, 0x0b];
+    file.extend_from_slice(&(nil_etf.len() as u32).to_be_bytes());
+    file.extend_from_slice(&bigmagic.to_be_bytes());
+    file.extend_from_slice(nil_etf);
+
+    let seg = parse_segment(&file).expect("valid segment");
+    let entry = seg.entries().next().expect("one entry").expect("entry ok");
+
+    assert!(
+        entry.stored_md5.is_none(),
+        "small entry must have stored_md5 = None"
+    );
+    assert_eq!(
+        seg.verify_entry_md5(&entry),
+        None,
+        "small entry must return None from verify_entry_md5"
+    );
 }

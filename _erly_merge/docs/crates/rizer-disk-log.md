@@ -101,6 +101,38 @@ impl<'a> DiskLogSegment<'a> {
     /// `read_only` mode that increments `Bad` and continues).
     pub fn entries(&self)
         -> impl Iterator<Item = Result<DiskLogEntry, DiskLogError>> + '_;
+
+    /// Verify the stored MD5 for a large entry against the
+    /// recomputed digest. Per `disk_log.hrl:39` and the OTP write
+    /// path at `disk_log_1.erl:96-104`, large entries (declared
+    /// size >= `MIN_MD5_TERM = 65528`) carry a 16-byte
+    /// `md5(<<Size:32>>)` digest between the frame header and the
+    /// ETF payload.
+    ///
+    /// **What this digest actually covers.** The MD5 is computed
+    /// over the 4-byte size word ONLY -- *not* the payload bytes.
+    /// This is what OTP itself does; the digest protects the size
+    /// header from silent corruption (a corrupted size would
+    /// cascade into framing failures for every following entry)
+    /// but does NOT protect the ETF payload from corruption. A
+    /// consumer that wants payload-integrity verification must
+    /// hash the payload bytes themselves and compare against an
+    /// out-of-band digest. This crate's `verify_entry_md5` matches
+    /// OTP's verification semantics exactly; it is not a
+    /// payload-integrity check.
+    ///
+    /// Returns:
+    /// - `Some(true)` if `entry.stored_md5` is present and the
+    ///   recomputed digest matches.
+    /// - `Some(false)` if `entry.stored_md5` is present but the
+    ///   digest does not match (indicates disk corruption or
+    ///   truncation of the size word).
+    /// - `None` if `entry.stored_md5` is `None` (small or legacy
+    ///   frame; no digest to verify against).
+    ///
+    /// Per ADR 0013 (workspace hash-crate policy): uses `md-5 =
+    /// "0.10"` from RustCrypto/hashes.
+    pub fn verify_entry_md5(&self, entry: &DiskLogEntry) -> Option<bool>;
 }
 
 /// Parsed segment-file header.
@@ -129,6 +161,16 @@ pub struct DiskLogEntry {
     /// word). Useful for forensic tools that want to correlate
     /// entries with raw byte regions.
     pub offset: u64,
+    /// File-absolute start offset of the raw ETF payload bytes.
+    /// Immediately follows the frame header (and MD5 bytes, for
+    /// large entries).
+    pub payload_offset: u64,
+    /// Byte length of the raw ETF payload.
+    pub payload_size: u32,
+    /// The 16-byte MD5 stored in the frame header, present only
+    /// for large entries (declared size >= `MIN_MD5_TERM = 65528`).
+    /// `None` for small entries and legacy frames.
+    pub stored_md5: Option<[u8; 16]>,
 }
 
 // ----- index sidecar (wrap-log `.idx`) -----------------------------
@@ -331,21 +373,6 @@ call `parse_segment` on them.
 
 ### Deferred (with engineering reason)
 
-- **MD5 verification on large entries.** Entries with a
-  declared size >= `?MIN_MD5_TERM` (65528 bytes) carry a
-  16-byte `md5(<<Size:32>>)` digest after the entry header.
-  v0.1 reads past the 16 bytes and trusts the declared size
-  without verifying the digest. *Engineering reason:* MD5
-  verification needs a hash-crate dependency, and no rizer
-  foundation crate has adopted one yet (`rizer-dets` defers
-  the same way for header MD5). The trust model says we
-  trust user-supplied bytes from their own toolchain; a
-  corrupt MD5 will most often cascade into an ETF decode
-  failure on the malformed payload that follows, surfacing
-  as a per-entry `Etf { .. }` error. When the workspace
-  picks an MD5 crate (followed by an ADR), this lands as a
-  per-entry verification step that can re-introduce a
-  dedicated error variant.
 - **Byte-walk performance on adversarial inputs.** A
   pathological segment file (random bytes inside a valid
   header) can cause the bad-byte scanner to perform
@@ -452,7 +479,8 @@ caps work at the remaining-bytes count. ETF decode inherits
 
 Sans-io per ADR 0002. Pure data + parser. No salsa
 (ADR 0003). Std-only at the public surface plus
-`rizer-etf`, `thiserror`. `#![forbid(unsafe_code)]`.
+`rizer-etf`, `thiserror`, `md-5` (ADR 0013).
+`#![forbid(unsafe_code)]`.
 
 ## Open questions
 

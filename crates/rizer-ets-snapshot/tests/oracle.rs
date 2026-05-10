@@ -73,6 +73,34 @@ fn extended_info_str(e: EtsExtendedInfo) -> &'static str {
     }
 }
 
+/// Test that `verify_md5` returns `Some(true)` for the `ordered-set-typical`
+/// fixture, which has `extended_info=[object_count, md5sum]` and a real
+/// OTP-generated trailer digest. Also confirms `verify_md5` returns `None`
+/// for a fixture without `md5sum` in `extended_info`.
+#[test]
+fn verify_md5_real_fixtures() {
+    let fixtures_dir = fixtures_dir();
+
+    // ordered-set-typical has an OTP-computed md5sum trailer.
+    let path_with_md5 = fixtures_dir.join("ordered-set-typical/snapshot.ets");
+    let snap_with_md5 =
+        open(&path_with_md5).unwrap_or_else(|e| panic!("opening ordered-set-typical: {e}"));
+    assert_eq!(
+        snap_with_md5.verify_md5(),
+        Some(true),
+        "ordered-set-typical md5 must verify as Some(true)"
+    );
+
+    // set-typical has no extended_info -> no md5 trailer.
+    let path_no_md5 = fixtures_dir.join("set-typical/snapshot.ets");
+    let snap_no_md5 = open(&path_no_md5).unwrap_or_else(|e| panic!("opening set-typical: {e}"));
+    assert_eq!(
+        snap_no_md5.verify_md5(),
+        None,
+        "set-typical has no md5sum -> verify_md5 must return None"
+    );
+}
+
 #[test]
 fn oracle_matches_every_fixture() {
     let oracle = load_oracle();

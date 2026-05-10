@@ -16,8 +16,11 @@ rizer-disk-log = { path = "../rizer-disk-log" }
 rizer-etf = { path = "../rizer-etf" }
 rizer-symbols = { path = "../rizer-symbols" }
 thiserror = { workspace = true }
+# MD5 trailer verification per ADR 0013 (workspace hash-crate policy).
+md-5 = { workspace = true }
 
 [dev-dependencies]
 proptest = "1"
 toml = { workspace = true }
 serde = { version = "1", features = ["derive"] }
+md-5 = { workspace = true }

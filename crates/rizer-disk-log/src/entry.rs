@@ -11,4 +11,14 @@ pub struct DiskLogEntry {
     /// word). Useful for forensic tools that want to correlate
     /// entries with raw byte regions.
     pub offset: u64,
+    /// File-absolute start offset of the raw ETF payload bytes.
+    /// Immediately follows the frame header (and MD5 bytes, for
+    /// large entries).
+    pub payload_offset: u64,
+    /// Byte length of the raw ETF payload.
+    pub payload_size: u32,
+    /// The 16-byte MD5 stored in the frame header, present only
+    /// for large entries (declared size >= `MIN_MD5_TERM = 65528`).
+    /// `None` for small entries and legacy frames.
+    pub stored_md5: Option<[u8; 16]>,
 }

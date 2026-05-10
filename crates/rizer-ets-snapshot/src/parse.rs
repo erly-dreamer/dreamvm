@@ -32,7 +32,8 @@ pub(crate) fn parse_bytes(bytes: &[u8]) -> Result<EtsSnapshot, EtsSnapshotError>
     let mut iter = segment.entries().enumerate();
 
     // Step 3: first entry must be the header tuple.
-    let header_term = match iter.next() {
+    // Record its (payload_offset, payload_size) for MD5 coverage.
+    let (header_term, header_range) = match iter.next() {
         None => {
             return Err(EtsSnapshotError::InvalidHeader {
                 detail: "file is empty -- no header item".to_string(),
@@ -42,7 +43,10 @@ pub(crate) fn parse_bytes(bytes: &[u8]) -> Result<EtsSnapshot, EtsSnapshotError>
             // disk_log or ETF decode error on the header item.
             return Err(map_entry_error(e, idx));
         }
-        Some((_, Ok(entry))) => entry.term,
+        Some((_, Ok(entry))) => {
+            let range = (entry.payload_offset, entry.payload_size);
+            (entry.term, range)
+        }
     };
 
     let header = decode_header(header_term)?;
@@ -57,9 +61,14 @@ pub(crate) fn parse_bytes(bytes: &[u8]) -> Result<EtsSnapshot, EtsSnapshotError>
     }
 
     // Step 4: collect objects and detect the trailer.
+    // item_ranges collects (payload_offset, payload_size) for header +
+    // each object, in file order. The trailer entry is excluded per the
+    // OTP MD5 formula (ets.erl lines 2958-2963).
     let expects_trailer = !header.extended_info.is_empty();
     let mut objects: Vec<Term> = Vec::new();
     let mut trailer: Option<EtsTrailer> = None;
+    let mut item_ranges: Vec<(u64, u32)> = Vec::new();
+    item_ranges.push(header_range);
 
     // item_index tracks the item number across the whole file (header = 0).
     for (raw_idx, result) in iter {
@@ -74,10 +83,12 @@ pub(crate) fn parse_bytes(bytes: &[u8]) -> Result<EtsSnapshot, EtsSnapshotError>
         // the permissive "last entry is $end_of_table even without
         // extended_info" case.
         if is_end_of_table(&entry.term) {
+            // Trailer is excluded from item_ranges (not part of MD5 input).
             trailer = Some(decode_trailer(entry.term)?);
             // Consume remaining entries (should be none, but be defensive).
             break;
         } else {
+            item_ranges.push((entry.payload_offset, entry.payload_size));
             objects.push(entry.term);
         }
     }
@@ -94,6 +105,8 @@ pub(crate) fn parse_bytes(bytes: &[u8]) -> Result<EtsSnapshot, EtsSnapshotError>
         header,
         objects,
         trailer,
+        raw_bytes: bytes.to_vec(),
+        item_ranges,
     })
 }
 

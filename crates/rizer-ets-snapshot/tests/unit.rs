@@ -470,3 +470,174 @@ fn header_element_not_a_2_tuple() {
         "expected InvalidHeader, got: {err:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// verify_md5 tests
+// ---------------------------------------------------------------------------
+
+/// Compute MD5 over a sequence of byte slices (concatenated), replicating
+/// OTP's `md5(HeaderBytes ++ Obj1Bytes ++ ...)` formula.
+fn md5_of_slices(slices: &[&[u8]]) -> [u8; 16] {
+    use md5::{Digest, Md5};
+    let mut h = Md5::new();
+    for s in slices {
+        h.update(s);
+    }
+    h.finalize().into()
+}
+
+#[test]
+fn verify_md5_returns_none_when_no_md5_trailer() {
+    // A set table with no md5sum in extended_info -- verify_md5 returns None.
+    let header = minimal_header_term(); // extended_info = []
+    let row = Term::Tuple(vec![Term::SmallInteger(1), atom("x")]);
+    let bytes = multi_item_file(&header, &[row]);
+    let snap = parse(&bytes).expect("parses");
+    assert_eq!(snap.verify_md5(), None, "no md5 trailer -> None");
+}
+
+#[test]
+fn verify_md5_returns_some_true_for_correct_digest() {
+    // Build a snapshot with extended_info=[md5sum] and a correctly computed
+    // MD5 over the header + object ETF payloads.
+    //
+    // We use frame_term() to get the framed bytes, but the MD5 input is just
+    // the raw ETF payload (the frame header is NOT part of the hash). We
+    // re-encode the terms to get the payload bytes.
+    let header_term = Term::Tuple(vec![
+        kv("name", atom("t")),
+        kv("type", atom("set")),
+        kv("protection", atom("protected")),
+        kv("named_table", atom("true")),
+        kv("keypos", Term::SmallInteger(1)),
+        kv("size", Term::SmallInteger(1)),
+        kv("major_version", Term::SmallInteger(1)),
+        kv("minor_version", Term::SmallInteger(0)),
+        kv(
+            "extended_info",
+            Term::List {
+                elements: vec![atom("md5sum")],
+                tail: Box::new(Term::Nil),
+            },
+        ),
+    ]);
+    let object_term = Term::Tuple(vec![Term::SmallInteger(1), atom("val")]);
+
+    // ETF-encode each term (with the 131 version prefix) to compute the MD5.
+    let header_etf = encode_with_prefix(&header_term);
+    let object_etf = encode_with_prefix(&object_term);
+    let digest = md5_of_slices(&[&header_etf, &object_etf]);
+
+    // Build the trailer with the correct digest.
+    let trailer = end_of_table_trailer(vec![Term::Tuple(vec![
+        atom("md5"),
+        Term::Binary(digest.to_vec()),
+    ])]);
+
+    let bytes = multi_item_file(&header_term, &[object_term, trailer]);
+    let snap = parse(&bytes).expect("parses");
+    assert_eq!(
+        snap.verify_md5(),
+        Some(true),
+        "correct MD5 must verify as Some(true)"
+    );
+}
+
+#[test]
+fn verify_md5_returns_some_false_for_corrupted_body() {
+    // Build a well-formed snapshot with md5sum, then corrupt one payload byte
+    // before parsing, so the stored digest no longer matches.
+    let header_term = Term::Tuple(vec![
+        kv("name", atom("t")),
+        kv("type", atom("set")),
+        kv("protection", atom("protected")),
+        kv("named_table", atom("true")),
+        kv("keypos", Term::SmallInteger(1)),
+        kv("size", Term::SmallInteger(1)),
+        kv("major_version", Term::SmallInteger(1)),
+        kv("minor_version", Term::SmallInteger(0)),
+        kv(
+            "extended_info",
+            Term::List {
+                elements: vec![atom("md5sum")],
+                tail: Box::new(Term::Nil),
+            },
+        ),
+    ]);
+    let object_term = Term::Tuple(vec![Term::SmallInteger(1), atom("original")]);
+
+    let header_etf = encode_with_prefix(&header_term);
+    let object_etf = encode_with_prefix(&object_term);
+    let digest = md5_of_slices(&[&header_etf, &object_etf]);
+
+    let trailer = end_of_table_trailer(vec![Term::Tuple(vec![
+        atom("md5"),
+        Term::Binary(digest.to_vec()),
+    ])]);
+
+    let mut bytes = multi_item_file(&header_term, &[object_term, trailer]);
+
+    // Corrupt one byte inside the object's ETF payload region. The object
+    // frame starts at offset 8 (file header) + frame_term(header).len().
+    // Flip a byte deep enough to not corrupt the frame header magic or size.
+    let header_frame_len = frame_term(&header_term).len();
+    let object_frame_start = 8 + header_frame_len;
+    // Corrupt the last byte of the object's ETF payload (safely inside the
+    // object frame's payload).
+    let corrupt_idx = object_frame_start + 8 + object_etf.len() - 1;
+    bytes[corrupt_idx] ^= 0xff;
+
+    // The segment might fail to ETF-decode the corrupted object, or it may
+    // decode a different term. Either way, parse may return Ok with a
+    // different object or Err -- we only care about the verify_md5 result
+    // when parse succeeds.
+    if let Ok(snap) = parse(&bytes) {
+        assert_eq!(
+            snap.verify_md5(),
+            Some(false),
+            "corrupted body must verify as Some(false)"
+        );
+    }
+    // If parse returns Err (corrupted ETF), the test passes trivially --
+    // the goal is to ensure verify_md5 returns Some(false) when the bytes
+    // differ from what the digest was computed over.
+}
+
+#[test]
+fn verify_md5_returns_some_false_for_wrong_stored_digest() {
+    // Build a snapshot with an explicitly wrong stored digest (all zeros) so
+    // the mismatch is guaranteed even if the payload happens to decode fine.
+    let header_term = Term::Tuple(vec![
+        kv("name", atom("t")),
+        kv("type", atom("set")),
+        kv("protection", atom("protected")),
+        kv("named_table", atom("true")),
+        kv("keypos", Term::SmallInteger(1)),
+        kv("size", Term::SmallInteger(1)),
+        kv("major_version", Term::SmallInteger(1)),
+        kv("minor_version", Term::SmallInteger(0)),
+        kv(
+            "extended_info",
+            Term::List {
+                elements: vec![atom("md5sum")],
+                tail: Box::new(Term::Nil),
+            },
+        ),
+    ]);
+    let object_term = Term::Tuple(vec![Term::SmallInteger(42), atom("val")]);
+
+    // Stored digest is all zeros -- definitely wrong for any real content.
+    let wrong_digest = [0u8; 16];
+    let trailer = end_of_table_trailer(vec![Term::Tuple(vec![
+        atom("md5"),
+        Term::Binary(wrong_digest.to_vec()),
+    ])]);
+
+    let bytes = multi_item_file(&header_term, &[object_term, trailer]);
+    let snap = parse(&bytes).expect("parses");
+    assert_eq!(
+        snap.verify_md5(),
+        Some(false),
+        "wrong stored digest must verify as Some(false)"
+    );
+}

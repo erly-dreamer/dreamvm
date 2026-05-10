@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
+use md5::{Digest as _, Md5};
 use rizer_etf::Term;
 use rizer_symbols::Atom;
 
@@ -23,6 +24,15 @@ pub struct EtsSnapshot {
     pub(crate) objects: Vec<Term>,
     /// Trailer parsed from the last item when `extended_info` was non-empty.
     pub(crate) trailer: Option<EtsTrailer>,
+    /// Raw input bytes, retained for MD5 verification. Stored as `Vec<u8>` so
+    /// `EtsSnapshot` is self-contained; the copy is bounded by the file size,
+    /// which is typically small for ETS snapshots.
+    pub(crate) raw_bytes: Vec<u8>,
+    /// (payload_offset, payload_size) for the header item followed by each
+    /// object item, in file order. Used by `verify_md5` to reconstruct the
+    /// byte ranges that OTP feeds to md5/1 when computing the trailer digest.
+    /// The trailer item itself is excluded, per ets.erl lines 2958-2963.
+    pub(crate) item_ranges: Vec<(u64, u32)>,
 }
 
 impl EtsSnapshot {
@@ -58,6 +68,35 @@ impl EtsSnapshot {
             Some(n) => n == self.objects.len() as u64,
             None => false,
         }
+    }
+
+    /// Verify the trailer's `{md5, Digest}` against the raw ETF bytes of the
+    /// header item and each object item.
+    ///
+    /// OTP computes `md5(HeaderEtfBytes ++ Object1EtfBytes ++ ... ++ ObjectNEtfBytes)`.
+    /// The trailer item itself is excluded from the digest (ets.erl lines
+    /// 2958-2963).
+    ///
+    /// Returns:
+    /// - `Some(true)` if the trailer carries an md5 and the recomputed digest
+    ///   matches.
+    /// - `Some(false)` if the trailer carries an md5 but the digest does not
+    ///   match.
+    /// - `None` if no md5 was recorded in the trailer (either no trailer at
+    ///   all, or `md5sum` was not in `extended_info`).
+    pub fn verify_md5(&self) -> Option<bool> {
+        let stored = self.trailer.as_ref()?.md5?;
+        let mut hasher = Md5::new();
+        for &(offset, size) in &self.item_ranges {
+            let start = offset as usize;
+            let end = start + size as usize;
+            // Bounds are recorded at parse time from the segment's byte
+            // slice. The raw_bytes copy is identical in length; the slice
+            // is always valid.
+            hasher.update(&self.raw_bytes[start..end]);
+        }
+        let computed: [u8; 16] = hasher.finalize().into();
+        Some(computed == stored)
     }
 }
 
