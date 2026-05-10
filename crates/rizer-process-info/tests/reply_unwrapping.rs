@@ -4,56 +4,24 @@
 //! malformed shape -> `UnexpectedReply`, and per-error-variant coverage.
 
 use std::cell::RefCell;
-use std::collections::VecDeque;
-use std::fmt;
 use std::rc::Rc;
 use std::time::Duration;
 
-use rizer_erldist::{DistEvent, DistMessage, PeerInfo};
+use rizer_erldist::{DistEvent, DistMessage};
 use rizer_etf::Term;
+use rizer_otp_harness::mock::{
+    MockError, atom, atom_term, extract_alias, mock_peer_info, mock_rpc,
+};
 use rizer_process_info::{Adapter, Item, ProcessInfoLive, ProcessInfoLiveError};
 use rizer_rpc::{LocalCaller, Rpc};
-use rizer_symbols::{Atom, NodeName, Pid, Ref};
+use rizer_symbols::{NodeName, Pid, Ref};
 
 // ---------------------------------------------------------------------------
 // Mock adapter infrastructure
 // ---------------------------------------------------------------------------
 
-#[derive(Debug)]
-struct MockError(&'static str);
-
-impl fmt::Display for MockError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "mock: {}", self.0)
-    }
-}
-
-impl std::error::Error for MockError {}
-
-fn extract_alias(msg: &DistMessage) -> Option<(Ref, Pid)> {
-    let DistMessage::RegSend { from, message, .. } = msg else {
-        return None;
-    };
-    let Term::Tuple(elems) = message else {
-        return None;
-    };
-    let Term::Tuple(from_with_alias) = elems.get(1)? else {
-        return None;
-    };
-    let Term::List { elements, tail } = from_with_alias.get(1)? else {
-        return None;
-    };
-    if elements.len() != 1 {
-        return None;
-    }
-    let Term::Reference(alias_ref) = tail.as_ref() else {
-        return None;
-    };
-    Some((alias_ref.clone(), from.clone()))
-}
-
 struct ReplyAdapter {
-    replies: Rc<RefCell<VecDeque<Term>>>,
+    replies: Rc<RefCell<std::collections::VecDeque<Term>>>,
     pending_alias: Option<(Ref, Pid)>,
     send_error: bool,
 }
@@ -61,7 +29,7 @@ struct ReplyAdapter {
 impl ReplyAdapter {
     fn new(replies: Vec<Term>) -> Self {
         Self {
-            replies: Rc::new(RefCell::new(VecDeque::from(replies))),
+            replies: Rc::new(RefCell::new(std::collections::VecDeque::from(replies))),
             pending_alias: None,
             send_error: false,
         }
@@ -69,7 +37,7 @@ impl ReplyAdapter {
 
     fn failing() -> Self {
         Self {
-            replies: Rc::new(RefCell::new(VecDeque::new())),
+            replies: Rc::new(RefCell::new(std::collections::VecDeque::new())),
             pending_alias: None,
             send_error: true,
         }
@@ -95,7 +63,7 @@ impl Adapter for ReplyAdapter {
             return Ok(vec![]);
         };
         let tag = Term::List {
-            elements: vec![Term::Atom(atom("alias"))],
+            elements: vec![atom_term("alias")],
             tail: Box::new(Term::Reference(alias.clone())),
         };
         let message = Term::Tuple(vec![tag, reply_term]);
@@ -116,21 +84,7 @@ fn build_failing_live() -> ProcessInfoLive<ReplyAdapter> {
 }
 
 fn make_live(adapter: ReplyAdapter) -> ProcessInfoLive<ReplyAdapter> {
-    let local_node = NodeName::parse("rizer@127.0.0.1").expect("valid node name");
-    let local_caller = LocalCaller {
-        node: local_node,
-        creation: 1,
-    };
-    let rpc = Rpc::new(local_caller).expect("Rpc::new");
-    let peer_info = PeerInfo {
-        name: NodeName::parse("target@127.0.0.1").expect("valid node name"),
-        creation: 7,
-    };
-    ProcessInfoLive::with_adapter(adapter, rpc, peer_info)
-}
-
-fn atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).unwrap()
+    ProcessInfoLive::with_adapter(adapter, mock_rpc(), mock_peer_info())
 }
 
 fn synthetic_pid() -> Pid {
@@ -286,7 +240,7 @@ fn rpc_encode_fires_for_creation_zero() {
 fn decode_item_error_surfaces_for_malformed_item_value() {
     let bad_proplist = Term::List {
         elements: vec![Term::Tuple(vec![
-            Term::Atom(atom("status")),
+            atom_term("status"),
             Term::SmallInteger(99), // expected an atom
         ])],
         tail: Box::new(Term::Nil),
@@ -362,7 +316,7 @@ fn list_processes_non_pid_element_is_unexpected() {
 fn decode_error_leaves_connection_usable() {
     let bad = Term::List {
         elements: vec![Term::Tuple(vec![
-            Term::Atom(atom("status")),
+            atom_term("status"),
             Term::SmallInteger(99),
         ])],
         tail: Box::new(Term::Nil),

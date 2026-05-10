@@ -1563,6 +1563,8 @@ dependencies = [
  "rizer-epmd-blocking",
  "rizer-erldist",
  "rizer-erldist-blocking",
+ "rizer-etf",
+ "rizer-rpc",
  "rizer-symbols",
 ]
 

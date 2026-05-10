@@ -4,125 +4,17 @@
 //! Verifies the `undefined` -> `None` and `{ok, Value}` -> `Some(...)` paths
 //! for all five BIF families, as well as malformed reply handling.
 
-use std::cell::RefCell;
-use std::collections::VecDeque;
-use std::fmt;
-use std::rc::Rc;
-use std::time::Duration;
-
-use rizer_erldist::{DistEvent, DistMessage, PeerInfo};
 use rizer_etf::Term;
-use rizer_rpc::{LocalCaller, Rpc};
-use rizer_symbols::{Atom, NodeName, Pid, Ref};
+use rizer_otp_harness::mock::{MockAdapter, atom, atom_term, mock_peer_info, mock_rpc};
+use rizer_symbols::Pid;
 
 use rizer_app_runtime::{
-    Adapter, AppRuntimeLive, AppRuntimeLiveError, ApplicationKey, ApplicationKeyValue,
-    IntegerOrInfinity,
+    AppRuntimeLive, AppRuntimeLiveError, ApplicationKey, ApplicationKeyValue, IntegerOrInfinity,
 };
 
-// ---------------------------------------------------------------------------
-// RecordingAdapter (minimal copy -- shared between test files)
-// ---------------------------------------------------------------------------
-
-#[derive(Debug)]
-struct MockError;
-
-impl fmt::Display for MockError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "mock error")
-    }
-}
-
-impl std::error::Error for MockError {}
-
-fn extract_alias(msg: &DistMessage) -> Option<(Ref, Pid)> {
-    let DistMessage::RegSend { from, message, .. } = msg else {
-        return None;
-    };
-    let Term::Tuple(elems) = message else {
-        return None;
-    };
-    let Term::Tuple(from_with_alias) = elems.get(1)? else {
-        return None;
-    };
-    let Term::List { elements, tail } = from_with_alias.get(1)? else {
-        return None;
-    };
-    if elements.len() != 1 {
-        return None;
-    }
-    let Term::Reference(alias_ref) = tail.as_ref() else {
-        return None;
-    };
-    Some((alias_ref.clone(), from.clone()))
-}
-
-struct RecordingAdapter {
-    sent: Rc<RefCell<Vec<DistMessage>>>,
-    pending_alias: Option<(Ref, Pid)>,
-    replies: VecDeque<Term>,
-}
-
-impl RecordingAdapter {
-    fn new(replies: Vec<Term>) -> Self {
-        Self {
-            sent: Rc::new(RefCell::new(Vec::new())),
-            replies: VecDeque::from(replies),
-            pending_alias: None,
-        }
-    }
-}
-
-impl Adapter for RecordingAdapter {
-    type Error = MockError;
-
-    fn send(&mut self, msg: DistMessage) -> Result<(), MockError> {
-        self.pending_alias = extract_alias(&msg);
-        self.sent.borrow_mut().push(msg);
-        Ok(())
-    }
-
-    fn poll(&mut self, _timeout: Duration) -> Result<Vec<DistEvent>, MockError> {
-        let Some(reply_term) = self.replies.pop_front() else {
-            return Ok(vec![]);
-        };
-        let Some((alias, from)) = self.pending_alias.take() else {
-            return Ok(vec![]);
-        };
-        let tag = Term::List {
-            elements: vec![Term::Atom(atom("alias"))],
-            tail: Box::new(Term::Reference(alias.clone())),
-        };
-        let message = Term::Tuple(vec![tag, reply_term]);
-        Ok(vec![DistEvent::Message(DistMessage::AliasSend {
-            from,
-            alias,
-            message,
-        })])
-    }
-}
-
-fn build_live(replies: Vec<Term>) -> AppRuntimeLive<RecordingAdapter> {
-    let local_node = NodeName::parse("rizer@127.0.0.1").unwrap();
-    let local_caller = LocalCaller {
-        node: local_node,
-        creation: 1,
-    };
-    let rpc = Rpc::new(local_caller).unwrap();
-    let peer_info = PeerInfo {
-        name: NodeName::parse("target@127.0.0.1").unwrap(),
-        creation: 7,
-    };
-    let adapter = RecordingAdapter::new(replies);
-    AppRuntimeLive::with_adapter(adapter, rpc, peer_info)
-}
-
-fn atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).unwrap()
-}
-
-fn atom_term(s: &str) -> Term {
-    Term::Atom(atom(s))
+fn build_live(replies: Vec<Term>) -> AppRuntimeLive<MockAdapter> {
+    let (adapter, _sent) = MockAdapter::new(replies);
+    AppRuntimeLive::with_adapter(adapter, mock_rpc(), mock_peer_info())
 }
 
 fn ok_reply(val: Term) -> Term {

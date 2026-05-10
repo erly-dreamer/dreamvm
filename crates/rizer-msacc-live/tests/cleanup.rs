@@ -8,124 +8,20 @@
 //!   goes through (connection remains usable, BG 5).
 
 use std::cell::RefCell;
-use std::fmt;
 use std::rc::Rc;
 use std::time::Duration;
 
-use rizer_erldist::{DistEvent, DistMessage, PeerInfo};
+use rizer_erldist::DistMessage;
 use rizer_etf::Term;
-use rizer_msacc_live::{Adapter, MsaccLive, MsaccLiveError};
-use rizer_rpc::{LocalCaller, Rpc};
-use rizer_symbols::{Atom, NodeName, Ref};
-
-// ---------------------------------------------------------------------------
-// RecordingAdapter
-// ---------------------------------------------------------------------------
-
-#[derive(Debug)]
-struct MockError(&'static str);
-
-impl fmt::Display for MockError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "mock: {}", self.0)
-    }
-}
-
-impl std::error::Error for MockError {}
-
-fn extract_alias(msg: &DistMessage) -> Option<(Ref, rizer_symbols::Pid)> {
-    let DistMessage::RegSend { from, message, .. } = msg else {
-        return None;
-    };
-    let Term::Tuple(elems) = message else {
-        return None;
-    };
-    let Term::Tuple(from_with_alias) = elems.get(1)? else {
-        return None;
-    };
-    let Term::List { elements, tail } = from_with_alias.get(1)? else {
-        return None;
-    };
-    if elements.len() != 1 {
-        return None;
-    }
-    let Term::Reference(alias_ref) = tail.as_ref() else {
-        return None;
-    };
-    Some((alias_ref.clone(), from.clone()))
-}
-
-#[derive(Default)]
-struct RecordingAdapter {
-    sent: Rc<RefCell<Vec<DistMessage>>>,
-    pending_alias: Option<(Ref, rizer_symbols::Pid)>,
-    replies: std::collections::VecDeque<Term>,
-}
-
-impl RecordingAdapter {
-    fn with_replies(replies: Vec<Term>, sent: Rc<RefCell<Vec<DistMessage>>>) -> Self {
-        Self {
-            sent,
-            replies: std::collections::VecDeque::from(replies),
-            ..Default::default()
-        }
-    }
-}
-
-impl Adapter for RecordingAdapter {
-    type Error = MockError;
-
-    fn send(&mut self, msg: DistMessage) -> Result<(), MockError> {
-        self.pending_alias = extract_alias(&msg);
-        self.sent.borrow_mut().push(msg);
-        Ok(())
-    }
-
-    fn poll(&mut self, _timeout: Duration) -> Result<Vec<DistEvent>, MockError> {
-        let Some(reply_term) = self.replies.pop_front() else {
-            return Ok(vec![]);
-        };
-        let Some((alias, from)) = self.pending_alias.take() else {
-            return Ok(vec![]);
-        };
-        let tag = Term::List {
-            elements: vec![atom_term("alias")],
-            tail: Box::new(Term::Reference(alias.clone())),
-        };
-        let message = Term::Tuple(vec![tag, reply_term]);
-        Ok(vec![DistEvent::Message(DistMessage::AliasSend {
-            from,
-            alias,
-            message,
-        })])
-    }
-}
+use rizer_msacc_live::{MsaccLive, MsaccLiveError};
+use rizer_otp_harness::mock::{MockAdapter, atom_term, mock_peer_info, mock_rpc};
 
 fn build_live_with_replies(
     replies: Vec<Term>,
-) -> (MsaccLive<RecordingAdapter>, Rc<RefCell<Vec<DistMessage>>>) {
-    let local_node = NodeName::parse("rizer@127.0.0.1").expect("valid node name");
-    let local_caller = LocalCaller {
-        node: local_node,
-        creation: 1,
-    };
-    let rpc = Rpc::new(local_caller).expect("Rpc::new");
-    let peer_info = PeerInfo {
-        name: NodeName::parse("target@127.0.0.1").expect("valid node name"),
-        creation: 7,
-    };
-    let sent = Rc::new(RefCell::new(Vec::new()));
-    let adapter = RecordingAdapter::with_replies(replies, sent.clone());
-    let live = MsaccLive::with_adapter(adapter, rpc, peer_info);
+) -> (MsaccLive<MockAdapter>, Rc<RefCell<Vec<DistMessage>>>) {
+    let (adapter, sent) = MockAdapter::new(replies);
+    let live = MsaccLive::with_adapter(adapter, mock_rpc(), mock_peer_info());
     (live, sent)
-}
-
-fn atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).unwrap()
-}
-
-fn atom_term(s: &str) -> Term {
-    Term::Atom(atom(s))
 }
 
 fn valid_msacc_data_list() -> Term {

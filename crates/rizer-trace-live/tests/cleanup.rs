@@ -5,27 +5,17 @@
 //! pattern -- mock adapter that records sent envelopes)."
 
 use std::cell::RefCell;
-use std::fmt;
 use std::rc::Rc;
 use std::time::Duration;
 
-use rizer_erldist::{DistEvent, DistMessage, PeerInfo};
+use rizer_erldist::{DistEvent, DistMessage};
 use rizer_etf::Term;
-use rizer_rpc::{LocalCaller, Rpc};
-use rizer_symbols::{Atom, NodeName};
+use rizer_otp_harness::mock::{MockError, mock_peer_info, mock_rpc};
 use rizer_trace_live::{Adapter, Limits, TraceLive};
 
-#[derive(Debug)]
-struct MockError(&'static str);
-
-impl fmt::Display for MockError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "mock adapter error: {}", self.0)
-    }
-}
-
-impl std::error::Error for MockError {}
-
+// The trace-live cleanup adapter is fire-and-forget (no reply queue, no alias
+// extraction) and carries a `fail_send` flag. This shape differs from
+// MockAdapter in the harness, so it stays local.
 #[derive(Default, Clone)]
 struct MockAdapter {
     sent: Rc<RefCell<Vec<DistMessage>>>,
@@ -49,19 +39,9 @@ impl Adapter for MockAdapter {
 }
 
 fn build_test_trace_live() -> (TraceLive<MockAdapter>, Rc<RefCell<Vec<DistMessage>>>) {
-    let local_node = NodeName::parse("rizer@127.0.0.1").expect("valid node name");
-    let local_caller = LocalCaller {
-        node: local_node,
-        creation: 1,
-    };
-    let rpc = Rpc::new(local_caller).expect("Rpc::new");
-    let peer_info = PeerInfo {
-        name: NodeName::parse("target@127.0.0.1").expect("valid node name"),
-        creation: 7,
-    };
     let adapter = MockAdapter::default();
     let sent = adapter.sent.clone();
-    let trace_live = TraceLive::with_adapter(adapter, rpc, peer_info);
+    let trace_live = TraceLive::with_adapter(adapter, mock_rpc(), mock_peer_info());
     (trace_live, sent)
 }
 
@@ -159,31 +139,14 @@ fn dropping_after_stop_does_not_resend() {
 
 #[test]
 fn drop_swallows_send_errors() {
-    let local_node = NodeName::parse("rizer@127.0.0.1").unwrap();
-    let local_caller = LocalCaller {
-        node: local_node,
-        creation: 1,
-    };
-    let rpc = Rpc::new(local_caller).unwrap();
-    let peer_info = PeerInfo {
-        name: NodeName::parse("target@127.0.0.1").unwrap(),
-        creation: 7,
-    };
     let adapter = MockAdapter {
         fail_send: true,
         ..Default::default()
     };
-    let mut trace_live = TraceLive::with_adapter(adapter, rpc, peer_info);
+    let mut trace_live = TraceLive::with_adapter(adapter, mock_rpc(), mock_peer_info());
 
     // Drop must not panic even when the adapter refuses every send.
     let session = trace_live._test_session(Limits::default());
     drop(session);
     // Reaching here without panicking is the assertion.
-}
-
-// Ensure the unused atom helper does not trigger a warning if a
-// future test deletes its only use.
-#[allow(dead_code)]
-fn atom(s: &str) -> Atom {
-    Atom::from_utf8(s.as_bytes()).unwrap()
 }

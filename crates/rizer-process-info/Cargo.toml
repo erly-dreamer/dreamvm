@@ -22,4 +22,4 @@ thiserror = { workspace = true }
 
 [dev-dependencies]
 rizer-epmd-blocking = { path = "../rizer-epmd-blocking" }
-rizer-otp-harness = { path = "../rizer-otp-harness" }
+rizer-otp-harness = { path = "../rizer-otp-harness", features = ["mock"] }

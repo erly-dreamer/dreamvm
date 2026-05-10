@@ -21,7 +21,7 @@
 //!   are direct and stable.)
 //! - `statistics(RunQueue)` -> assert `Integer(_)`.
 
-use rizer_otp_harness::{OtpFixture, OtpNodeSpec};
+use rizer_otp_harness::{OtpFixture, OtpNodeSpec, expected_otp_release};
 use rizer_system_info::{
     NodeFilter, NodesInfoOptions, StatisticsKey, StatisticsValue, SystemFlag, SystemFlagPrevious,
     SystemInfoKey, SystemInfoLive, SystemInfoValue,
@@ -54,8 +54,9 @@ fn system_info_live_against_real_otp() {
         SystemInfoValue::String(s) => {
             eprintln!("otp_release: {s}");
             assert!(
-                s.starts_with("28"),
-                "expected OTP release starting with '28', got: {s}"
+                s.starts_with(expected_otp_release()),
+                "expected OTP release starting with '{}', got: {s}",
+                expected_otp_release()
             );
         }
         other => panic!("expected String for OtpRelease, got {other:?}"),
