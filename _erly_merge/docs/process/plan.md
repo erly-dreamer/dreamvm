@@ -21,56 +21,28 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**rizer-crashdump consumer-driven expansion landed.** Driven by
-`~/projects/rizer-tools/`'s wishlist; replaces the
-`lila/upstream-reqs` branch with properly-disciplined commits.
-Six chunks shipped:
+**Candidate-tier ship: rizer-crashdump-resolver (Phase 7.5).**
+Promotes the cross-process heap-address resolver from
+`rizer-tools/rizer-crashdump-inspector`'s engine to a focused
+crate. Forcing function: `HeapResolver` is already written and
+exercised in rizer-tools; pulling it out prevents drift, lets
+cluster explorers and forensic tools depend on it without
+pulling the whole inspector, and matches the toolbox philosophy
+(focused crate, clear shape). Scope doc lands first per ADR
+0005 readiness; implementation chunks follow.
 
-1. ~~ADR 0014 serde adoption policy~~ (`e94d773`).
-2. ~~SectionRef borrowed + Copy, Taints field~~ (`4043b29`).
-3. ~~Typed projections: scheduler, allocator, timer,
-   proc_stack, fun + extra ProcessEntry/EtsTableEntry
-   fields~~ (`28251f5`).
-4. ~~Term decoder + section parsers (proc_heap,
-   proc_messages, proc_dictionary, persistent_terms,
-   literals, binary)~~ (`c355eb7`).
-5. ~~Lazy term-section decode + atom-search hints~~
-   (`2834001`).
-6. ~~Optional serde feature on rizer-symbols and
-   rizer-crashdump per ADR 0014~~ (`9aca8a4`).
+**Cleanup sweep (mechanical, parallel to crate work).**
+Reclassify "deferred until consumer surfaces" language in
+existing scope docs for live / control adapters that are now
+`candidate` under the toolbox philosophy
+(rizer-cprof-control, rizer-eprof-control, rizer-fprof-trace,
+etc). Cross-reference phase 9.5 entries.
 
-Remaining work:
-
-1. **Update rizer-tools** to consume the new APIs. The
-   redesign is API-compatible enough that
-   `rizer-crashdump-engine`'s `convert_shallow` shape
-   already matches (term-section fields default empty;
-   lazy methods populate). Verify build / tests green
-   against new rizer-crashdump. Once green, delete
-   the `lila/upstream-reqs` branch from origin and clear
-   the resolved entries from
-   `docs/design/upstream-wishlist.md` (CRASH-001 through
-   CRASH-011 are all addressed; SYM-001 / SYM-002 remain
-   open and stay in the wishlist).
-
-2. **MD5 retrofit per ADR 0013 -- rizer-dets v9(c) header
-   MD5 verification** (deferred-work-completion). Reference:
-   `~/github/erlang/otp/lib/stdlib/src/dets_v9.erl` --
-   find the `header_md5` / `md5_check` paths and the byte
-   span the digest covers. Add `md-5 = { workspace = true }`
-   to the dets crate, surface `verify_header_md5` (or
-   similar shape per the format), update scope-doc
-   Deferred entry, add unit tests.
-
-3. **MD5 retrofit per ADR 0013 -- rizer-beam-format module
-   checksum** (candidate, lower priority). The BEAM
-   module's `Attr` chunk records an MD5 attribute (`vsn`)
-   that OTP uses for module-version identity.
-   `compile.erl` computes the digest over the forms list;
-   verification lands as a sibling `verify_module_md5`
-   method or a free function. Lower priority than dets
-   because no deferring open question -- this is
-   toolbox-enrichment, not deferred-work-completion.
+The MD5 retrofits per ADR 0013 are landed:
+- `8993d57` rizer-dets v9(c) header MD5 verification.
+- `be4a875` rizer-beam-format `module_md5` per
+  `beam_lib:md5/1` (significant-chunk digest, FunT OldUniq
+  zeroing matches `filter_funtab/1`).
 
 ## Up next
 
