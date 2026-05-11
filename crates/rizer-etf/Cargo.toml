@@ -12,6 +12,14 @@ description = "Erlang external term format encode and decode for the rizer toolb
 # `rizer-symbols` per ADR 0004. Surface declared in
 # `docs/crates/rizer-etf.md`.
 
+[features]
+# Optional serde derives on public types per ADR 0014. Off by
+# default; format crates stay dep-light by default. Types with
+# construction invariants (EtfFloat, BitBinary) deserialize via
+# manual impls that call their validating constructors -- see ADR
+# 0014 for the policy.
+serde = ["dep:serde", "rizer-symbols/serde"]
+
 [dependencies]
 rizer-symbols = { path = "../rizer-symbols" }
 # Default features give us the miniz_oxide backend -- pure-Rust, no system
@@ -19,10 +27,15 @@ rizer-symbols = { path = "../rizer-symbols" }
 # doc's open-question lean (Dbgi blobs observed in real BEAMs use tag 80).
 flate2 = "1"
 thiserror.workspace = true
+# Optional, gated by the `serde` feature per ADR 0014.
+serde = { workspace = true, optional = true }
 
 [dev-dependencies]
 proptest = "1"
 criterion = { version = "0.5", features = ["html_reports"] }
+# serde_json drives the serde-feature round-trip tests in
+# tests/serde_roundtrip.rs.
+serde_json = "1"
 
 [[bench]]
 name = "etf"

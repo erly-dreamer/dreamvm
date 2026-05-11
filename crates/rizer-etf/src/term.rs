@@ -14,6 +14,7 @@ use rizer_symbols::{Atom, Pid, Port, Ref};
 /// doc. Legacy tags are widened at decode time so consumers see only
 /// canonical OTP-26+ shapes.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Term {
     /// `SMALL_INTEGER_EXT` (97). Unsigned byte value.
     SmallInteger(u8),
@@ -82,6 +83,8 @@ pub enum Term {
 /// `f64`; an infallible [`From<f64>`] is intentionally absent so
 /// non-finite values cannot enter the `Term` graph.
 #[derive(Debug, Clone, Copy)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[cfg_attr(feature = "serde", serde(into = "f64"))]
 pub struct EtfFloat(pub(crate) f64);
 
 impl EtfFloat {
@@ -136,6 +139,14 @@ impl From<EtfFloat> for f64 {
     }
 }
 
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for EtfFloat {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let f = f64::deserialize(deserializer)?;
+        EtfFloat::try_from(f).map_err(serde::de::Error::custom)
+    }
+}
+
 /// Error returned when attempting to construct a [`BitBinary`] with
 /// an invalid `bits_in_last_byte` value.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -155,6 +166,7 @@ impl std::error::Error for InvalidBitCountError {}
 
 /// Sign of a [`BigInt`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Sign {
     /// Positive (`Sign` byte 0 in the wire format).
     Positive,
@@ -170,6 +182,8 @@ pub enum Sign {
 /// `bytes` is empty (empty bitstring). Use [`BitBinary::new`] to
 /// construct.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[cfg_attr(feature = "serde", serde(into = "BitBinaryParts"))]
 pub struct BitBinary {
     bytes: Vec<u8>,
     bits_in_last_byte: u8,
@@ -216,6 +230,34 @@ impl BitBinary {
     }
 }
 
+/// Shadow type for serde: the flat struct form that `BitBinary`
+/// serializes into and deserializes from. Construction invariants
+/// on `BitBinary` are enforced by [`BitBinary::new`] on deserialize.
+#[cfg(feature = "serde")]
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct BitBinaryParts {
+    bytes: Vec<u8>,
+    bits_in_last_byte: u8,
+}
+
+#[cfg(feature = "serde")]
+impl From<BitBinary> for BitBinaryParts {
+    fn from(bb: BitBinary) -> Self {
+        BitBinaryParts {
+            bytes: bb.bytes,
+            bits_in_last_byte: bb.bits_in_last_byte,
+        }
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for BitBinary {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let parts = BitBinaryParts::deserialize(deserializer)?;
+        BitBinary::new(parts.bytes, parts.bits_in_last_byte).map_err(serde::de::Error::custom)
+    }
+}
+
 /// A multi-precision integer in ETF wire shape.
 ///
 /// `digits` are little-endian base-256 (`d[0]` is least significant).
@@ -223,6 +265,7 @@ impl BitBinary {
 /// value as data. Consumers that need arithmetic convert to
 /// `num-bigint` (or similar) at the boundary.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct BigInt {
     /// Sign of the value.
     pub sign: Sign,
@@ -232,6 +275,7 @@ pub struct BigInt {
 
 /// A `fun M:F/A` reference, the `EXPORT_EXT` (113) shape.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Export {
     /// Module the function lives in.
     pub module: Atom,
@@ -255,6 +299,7 @@ pub struct Export {
 /// inconsistency where a manually-constructed `NewFun` could carry
 /// `num_free != free_vars.len()`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct NewFun {
     /// Total byte size of the encoded fun, including the size field
     /// itself. Populated on decode; **the encoder ignores this value

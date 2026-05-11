@@ -171,9 +171,6 @@ introduced silent divergence (some local copies mis-described
   written, not on consumer demand. This crate stays sans-io and
   `Send + Sync + 'static`.
 - **Logging.** Foundation crates return data; they do not log.
-- **`serde::{Serialize, Deserialize}` impls.** The Term enum maps
-  to ETF, not to serde's data model. A bridge crate is the right
-  home for this; not in v0.1.
 - **Big-integer arithmetic.** `BigInt` here is a wire-format value,
   not a number. A `num-bigint` adapter is the right home; not in
   v0.1.
@@ -302,6 +299,20 @@ compressed-term wrapper. `flate2` is a default dependency (no
 feature flag) since real Dbgi blobs land compressed; a future
 `no-flate2` feature for size-constrained consumers can be added
 when one materialises.
+
+Serde is opt-in via the `serde` feature per ADR 0014. The feature
+is off by default and pulls in the matching feature on
+`rizer-symbols`. Types with construction invariants use manual
+`Deserialize` impls so their validating constructors run during
+deserialization: `EtfFloat` deserializes via `EtfFloat::try_from`
+to preserve the finite-only invariant (NaN and Infinity are
+rejected); `BitBinary` deserializes via a `BitBinaryParts` shadow
+struct through `BitBinary::new` to enforce the `bits_in_last_byte`
+range rule. All other types (`Term`, `Sign`, `BigInt`, `Export`,
+`NewFun`) direct-derive -- their only invariant is structural shape.
+`DecodeError`, `NonFiniteFloatError`, and `InvalidBitCountError` are
+intentionally **not** serde-derived -- errors are produced at the
+call site, not persisted.
 
 ## Notes on design choices
 
