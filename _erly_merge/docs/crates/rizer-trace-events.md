@@ -55,12 +55,13 @@ domain; emulator-side tracers do that).
 
 ## Scope
 
-A single crate exposing two entry points: `frames(bytes)`
-iterates the binary file framing and yields raw `Frame` values
-(either a term-carrying frame with the still-undecoded ETF
-payload borrowed from the input, or a `Drop` frame from an
-Op == 1 header), and `parse_event(term)` consumes a single
-`rizer_etf::Term` and returns a typed `TraceEvent`. Together
+A single crate exposing three entry points: `probe(bytes)` is a
+cheap structural check for format detection (per ADR 0018);
+`frames(bytes)` iterates the binary file framing and yields raw
+`Frame` values (either a term-carrying frame with the
+still-undecoded ETF payload borrowed from the input, or a `Drop`
+frame from an Op == 1 header); and `parse_event(term)` consumes a
+single `rizer_etf::Term` and returns a typed `TraceEvent`. Together
 they cover the two consumer shapes: replay tools that want
 event-by-event semantics, and lower-level tools that want to
 inspect the framing (drop counts, raw ETF bodies for unknown
@@ -69,6 +70,12 @@ tags, byte offsets) without committing to per-tag decoding.
 ### Input shape
 
 ```text
+/// Cheap structural probe for format detection (ADR 0018).
+/// Returns `true` for Op-framed bytes that are NOT fprof-shaped
+/// (mutual exclusion: any bytes rizer_fprof::probe accepts are
+/// rejected here). Never panics, never allocates, never parses.
+pub fn probe(bytes: &[u8]) -> bool;
+
 /// Iterate the binary file framing without ETF decoding.
 /// Errors are per-frame; the iterator stops on the first error.
 /// Use `iter_frames` for the resilient iterator with resync.

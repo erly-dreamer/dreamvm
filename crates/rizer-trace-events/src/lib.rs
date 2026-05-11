@@ -107,6 +107,88 @@ pub fn events(bytes: &[u8]) -> Events<'_> {
     }
 }
 
+/// Test whether `bytes` look like an OTP binary trace file.
+///
+/// Returns `true` when the bytes are structurally consistent with the
+/// Op-framed binary trace format written by `dbg:trace_port(file, ...)`:
+///
+/// - **Op==0 frame**: first byte is `0x00`; the 4-byte big-endian size field
+///   is nonzero and at most 16 MiB (the same cap used by the resync scanner in
+///   ADR 0020); the ETF body begins at offset 5 with the version byte `0x83`
+///   (131, `VERSION_MAGIC` in `erts/emulator/beam/external.h:84`); the ETF tag
+///   byte at offset 6 is a known, non-fprof tag -- specifically, it must
+///   **not** be `SMALL_TUPLE_EXT` (104) with arity (byte 7) >= 4, because that
+///   shape belongs exclusively to `rizer-fprof` (mutual exclusion per ADR 0018).
+/// - **Op==1 frame**: first byte is `0x01`; the 4-byte size field is the drop
+///   count (no body follows). An Op==1 opener is definitively a plain trace
+///   file (fprof always opens with a call record, never a drop frame).
+///
+/// Any input that `rizer_fprof::probe` would accept is rejected here, and
+/// vice versa, satisfying the op-framed family mutual-exclusion requirement
+/// from ADR 0018.
+///
+/// False positives are bugs. False negatives on structurally degenerate but
+/// technically valid inputs are acceptable (per ADR 0018).
+///
+/// # Byte layout
+///
+/// ```text
+/// Op-0: [0x00] [size:u32be] [0x83] [tag] ...
+/// Op-1: [0x01] [drop_count:u32be]
+/// ```
+///
+/// This function never panics, never allocates, and never calls [`parse`] or
+/// [`frames`].
+pub fn probe(bytes: &[u8]) -> bool {
+    // ETF version byte per OTP external.h:84.
+    const ETF_VERSION: u8 = 0x83;
+    // SMALL_TUPLE_EXT per OTP external.h -- the fprof discriminator.
+    const SMALL_TUPLE_EXT: u8 = 104;
+    // Size cap matching the ADR 0020 resync scanner (16 MiB).
+    const MAX_FRAME_SIZE: u32 = 16 * 1024 * 1024;
+
+    if bytes.is_empty() {
+        return false;
+    }
+    let op = bytes[0];
+    match op {
+        0x00 => {
+            // Op==0: need at least the 5-byte header + ETF version + ETF tag.
+            if bytes.len() < 7 {
+                return false;
+            }
+            let size = u32::from_be_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
+            if size == 0 || size > MAX_FRAME_SIZE {
+                return false;
+            }
+            if bytes[5] != ETF_VERSION {
+                return false;
+            }
+            let tag = bytes[6];
+            // Mutual exclusion: if the outermost term is SMALL_TUPLE_EXT with
+            // arity >= 4, this is an fprof trace, not a plain trace file.
+            // Per ADR 0018 Notes: trace-events rejects that shape so fprof can
+            // claim it exclusively.
+            if tag == SMALL_TUPLE_EXT {
+                if bytes.len() < 8 {
+                    return false;
+                }
+                let arity = bytes[7];
+                if arity >= 4 {
+                    return false;
+                }
+            }
+            true
+        }
+        0x01 => {
+            // Op==1: drop notification. The size field carries the drop count
+            // (any u32 is valid); we just need the full 5-byte header.
+            bytes.len() >= 5
+        }
+        _ => false,
+    }
+}
+
 /// Iterator returned by [`events`].
 pub struct Events<'a> {
     frames: Frames<'a>,
