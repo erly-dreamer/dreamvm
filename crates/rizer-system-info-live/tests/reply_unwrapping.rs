@@ -10,9 +10,10 @@
 //! - `schedulers_online_returns_u32`: a thin convenience wrapper around
 //!   `system_info(SchedulersOnline)` -- the cast / convenience path is a
 //!   live-wrapper concern, not a codec one.
-//! - `unexpected_reply_memory_non_list`: the codec's `tests/decoding.rs`
-//!   does not currently exercise a bare-atom reply for `erlang:memory/0`;
-//!   keep the live-side guard until the codec covers it.
+//! - `unexpected_reply_memory_non_list`: the codec covers the non-list
+//!   shape directly in `rizer-system-info/tests/decoding.rs`; the live
+//!   test stays as the one site exercising `From<SystemInfoError>` for
+//!   the `UnexpectedReply` arm end-to-end through the drive loop.
 
 use rizer_etf::Term;
 use rizer_otp_harness::mock::{MockAdapter, atom_term, mock_peer_info, mock_rpc};
@@ -99,9 +100,12 @@ fn adapter_send_error_surfaces_as_adapter_variant() {
 // Live-wrapper sanity
 // ---------------------------------------------------------------------------
 
-/// The codec covers `parse_memory_reply` against proplist shapes but does
-/// not exercise a bare-atom reply for `erlang:memory/0`. Keep the
-/// live-side guard until the codec covers it.
+/// The codec covers the non-list shape directly
+/// (`memory_non_list_is_unexpected` in `rizer-system-info`). This test
+/// stays as the one site exercising `From<SystemInfoError>` for the
+/// `UnexpectedReply` arm end-to-end through the drive loop -- i.e. that
+/// `call` survives the conversion and surfaces as
+/// `SystemInfoLiveError::UnexpectedReply`.
 #[test]
 fn unexpected_reply_memory_non_list() {
     let mut live = build_live(vec![atom_term("garbage")]);

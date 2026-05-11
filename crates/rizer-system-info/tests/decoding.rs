@@ -530,6 +530,17 @@ fn memory_proplist_bad_key_unexpected_reply_carries_full_entry() {
 }
 
 #[test]
+fn memory_non_list_is_unexpected() {
+    // A bare-atom reply for `erlang:memory/0` is not a proplist; the decoder
+    // surfaces `UnexpectedReply` rather than recursing into per-key decoding.
+    let err = parse_memory_reply(atom_term("garbage"), MEMORY).unwrap_err();
+    assert!(
+        matches!(err, SystemInfoError::UnexpectedReply { .. }),
+        "{err:?}"
+    );
+}
+
+#[test]
 fn memory_one_returns_u64() {
     let val = parse_memory_one_reply(uint(12345), MemoryType::Total, MEMORY).unwrap();
     assert_eq!(val, 12345);

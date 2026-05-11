@@ -1,22 +1,40 @@
-//! Lifecycle-shape sanity tests: the live wrapper's encode -> send -> decode
-//! chain connects end-to-end for the two reply envelopes the BIFs use --
-//! `undefined` -> `None` and `{ok, Value}` -> `Some(...)`.
+//! Lifecycle-shape sanity tests and live-only failure-path coverage.
 //!
-//! Per-decoder edge cases live in `rizer-app-runtime`'s `tests/decoding.rs`;
-//! the drive-loop reentrancy and decode-error-recovery guarantees live in
-//! `tests/lifecycle.rs`. This file is intentionally short.
+//! The live wrapper's encode -> send -> decode chain connects end-to-end for
+//! the two reply envelopes the BIFs use -- `undefined` -> `None` and
+//! `{ok, Value}` -> `Some(...)`. Per-decoder edge cases live in
+//! `rizer-app-runtime`'s `tests/decoding.rs`; the drive-loop reentrancy and
+//! decode-error-recovery guarantees live in `tests/lifecycle.rs`. What stays
+//! here:
+//!
+//! - Two happy-path "envelope through drive loop" sanity tests
+//!   (`get_all_key_undefined_returns_none`, `get_all_key_ok_returns_some_app_keys`).
+//! - The four live-only error variants that the codec cannot exercise:
+//!   `Adapter`, `RpcTimeout`, `NodeDown`, and `RpcEncode` (which surface
+//!   adapter failures and the `From<RpcEncodeError>` conversion).
 
 use rizer_etf::Term;
 use rizer_otp_harness::mock::{
     MockAdapter, atom, atom_term, charlist, mock_peer_info, mock_rpc, ok_reply, proper_list,
 };
+use rizer_rpc::{LocalCaller, Rpc};
+use rizer_symbols::NodeName;
 
-use rizer_app_runtime_live::AppRuntimeLive;
+use rizer_app_runtime_live::{AppRuntimeLive, AppRuntimeLiveError};
 
 fn build_live(replies: Vec<Term>) -> AppRuntimeLive<MockAdapter> {
     let (adapter, _sent) = MockAdapter::new(replies);
     AppRuntimeLive::with_adapter(adapter, mock_rpc(), mock_peer_info())
 }
+
+fn build_failing_live() -> AppRuntimeLive<MockAdapter> {
+    let (adapter, _sent) = MockAdapter::failing();
+    AppRuntimeLive::with_adapter(adapter, mock_rpc(), mock_peer_info())
+}
+
+// ---------------------------------------------------------------------------
+// Lifecycle sanity: reply envelopes flow end-to-end
+// ---------------------------------------------------------------------------
 
 /// `undefined` envelope flows through the drive loop and surfaces as `None`.
 #[test]
@@ -38,4 +56,63 @@ fn get_all_key_ok_returns_some_app_keys() {
     let result = live.get_all_key(atom("myapp")).expect("get_all_key");
     let keys = result.expect("should be Some");
     assert_eq!(keys.vsn.as_deref(), Some("1.0.0"));
+}
+
+// ---------------------------------------------------------------------------
+// Live-only failure paths
+// ---------------------------------------------------------------------------
+
+/// `Adapter` error: the adapter's `send` returns an Err.
+#[test]
+fn adapter_send_error_surfaces_as_adapter_variant() {
+    let mut live = build_failing_live();
+    let err = live.which_applications().unwrap_err();
+    assert!(
+        matches!(err, AppRuntimeLiveError::Adapter(_)),
+        "expected Adapter error, got {err:?}"
+    );
+}
+
+/// `RpcTimeout`: the adapter never returns events so the poll loop times out.
+#[test]
+#[ignore = "slow: waits for the 5-second RPC timeout to elapse"]
+fn rpc_timeout_surfaces_on_no_reply() {
+    let mut live = build_live(vec![]); // No replies queued; poll always returns empty.
+    let err = live.which_applications().unwrap_err();
+    assert!(
+        matches!(err, AppRuntimeLiveError::RpcTimeout { .. }),
+        "expected RpcTimeout, got {err:?}"
+    );
+}
+
+/// `NodeDown` fires in practice when the dist channel closes mid-call.
+/// Construct the variant directly to assert its `Display` carries the call name.
+#[test]
+fn node_down_error_displays_call_name() {
+    let err = AppRuntimeLiveError::NodeDown {
+        call: "application:which_applications",
+    };
+    let msg = err.to_string();
+    assert!(
+        msg.contains("application:which_applications"),
+        "NodeDown should display the call name: {msg}"
+    );
+}
+
+/// `RpcEncode`: `LocalCaller { creation: 0 }` makes `Rpc::new` return
+/// `RpcEncodeError::InvalidLocalCreation`. The `From` impl wraps it.
+#[test]
+fn rpc_encode_fires_for_creation_zero() {
+    let local_node = NodeName::parse("rizer@127.0.0.1").unwrap();
+    let local_caller = LocalCaller {
+        node: local_node,
+        creation: 0,
+    };
+    let result = Rpc::new(local_caller);
+    let rpc_err = result.unwrap_err();
+    let wrapped: AppRuntimeLiveError = rpc_err.into();
+    assert!(
+        matches!(wrapped, AppRuntimeLiveError::RpcEncode(_)),
+        "expected RpcEncode, got {wrapped:?}"
+    );
 }
