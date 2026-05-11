@@ -10,6 +10,7 @@ use rizer_symbols::Atom;
 /// accepts both: the 3-tuple form lifts to a single-module
 /// analysis with `total_call_count == ModCallCount`.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct CprofAnalysis {
     /// `AllCallCount` from `analyse/1` -- sum of `ModCallCount`
     /// across every entry in `modules`.
@@ -39,6 +40,7 @@ impl CprofAnalysis {
 
 /// One module's call-count entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct CprofModule {
     /// Module name as the source term carried it.
     pub module: Atom,
@@ -55,6 +57,7 @@ pub struct CprofModule {
 
 /// One function's call-count entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct CprofFunction {
     /// MFA in arity form. cprof always supplies arity (it
     /// instruments at the BEAM-function level via call-count
@@ -73,6 +76,7 @@ pub struct CprofFunction {
 /// terms are small non-negative integers decoded as `u8`; storing as
 /// `u32` avoids truncation surprises).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct CprofMfa {
     /// The module this function belongs to.
     pub module: Atom,

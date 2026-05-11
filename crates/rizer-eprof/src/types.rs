@@ -4,6 +4,7 @@ use rizer_symbols::{Atom, Pid, push_atom_name};
 
 /// A parsed eprof analysis file.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct EprofAnalysis {
     pub(crate) path: Option<PathBuf>,
     pub(crate) mode: EprofMode,
@@ -45,6 +46,7 @@ impl EprofAnalysis {
 
 /// Which `eprof:analyze/1,2` mode produced the file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum EprofMode {
     /// `eprof:analyze(procs, _)`: one block per pid with a
     /// `****** Process <Pid> ...` header.
@@ -57,6 +59,7 @@ pub enum EprofMode {
 /// One process block (Procs mode) or the single aggregate block
 /// (Total mode).
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct EprofProcess {
     /// `Some(pid)` for Procs mode; `None` for Total mode.
     pub(crate) pid: Option<EprofPid>,
@@ -95,6 +98,7 @@ impl EprofProcess {
 
 /// One data row in an eprof block.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct EprofRow {
     /// The MFA this row describes.
     pub mfa: EprofMfa,
@@ -112,6 +116,7 @@ pub struct EprofRow {
 /// is always the literal `100.00%` in eprof output; this type
 /// omits it (consumers do not need to read it).
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct EprofTotalRow {
     /// Total call count across all rows in this block.
     pub calls: u64,
@@ -127,6 +132,7 @@ pub struct EprofTotalRow {
 /// integer 0..=255 (Erlang arity range; the type uses `u32` to
 /// keep the parser permissive on unusual input).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct EprofMfa {
     /// The module atom as printed. Quotes stripped.
     pub module: Atom,
@@ -159,6 +165,7 @@ impl EprofMfa {
 /// is surfaced; callers that know the local node atom can
 /// assemble a [`rizer_symbols::Pid`] via [`EprofPid::with_node`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct EprofPid {
     /// Node index (always 0 for local non-distributed runs).
     pub node_index: u32,

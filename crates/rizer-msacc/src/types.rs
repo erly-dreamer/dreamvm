@@ -10,6 +10,7 @@ use rizer_symbols::Atom;
 /// follows the source term (which is the order
 /// `erlang:statistics(microstate_accounting)` returned).
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct MsaccData {
     pub(crate) kind: MsaccKind,
     pub(crate) threads: Vec<MsaccThread>,
@@ -29,6 +30,7 @@ impl MsaccData {
 
 /// Which msacc form produced the data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum MsaccKind {
     /// Raw `erlang:statistics(microstate_accounting)` form. Counter
     /// values are microseconds-since-reset.
@@ -40,6 +42,7 @@ pub enum MsaccKind {
 
 /// One thread's accounting entry.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct MsaccThread {
     /// Thread category (scheduler, async, ...).
     pub thread_type: MsaccThreadType,
@@ -58,6 +61,7 @@ pub struct MsaccThread {
 /// Thread categories per
 /// `lib/runtime_tools/src/msacc.erl::msacc_type/0` (line 130).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum MsaccThreadType {
     /// Auxiliary thread.
     Aux,
@@ -80,6 +84,7 @@ pub enum MsaccThreadType {
 /// Forward-compatible: state atoms not in the OTP 28 catalogue
 /// are preserved as [`MsaccState::Unknown`] rather than rejected.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum MsaccState {
     /// Time spent inside the memory allocator.
     Alloc,
@@ -119,6 +124,7 @@ pub enum MsaccState {
 /// One counter cell. The variant carried matches the surrounding
 /// [`MsaccData::kind`].
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum MsaccCounter {
     /// Raw microseconds-since-reset for the state, from
     /// `erlang:statistics(microstate_accounting)`.

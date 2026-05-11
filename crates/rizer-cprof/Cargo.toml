@@ -11,10 +11,18 @@ description = "Read-only decoder for the structured term returned by OTP cprof:a
 # wire decode and rizer-symbols for Atom. Public surface declared in
 # docs/crates/rizer-cprof.md.
 
+[features]
+# Optional serde derives on public types per ADR 0014. Off by
+# default; foundation crates stay dep-light by default. Tool builders
+# that need to serialize cprof analyses (e.g. for cross-process
+# transport or on-disk caching) opt in.
+serde = ["dep:serde", "rizer-symbols/serde"]
+
 [dependencies]
 rizer-etf = { path = "../rizer-etf" }
 rizer-symbols = { path = "../rizer-symbols" }
 thiserror = { workspace = true }
+serde = { workspace = true, optional = true }
 
 [dev-dependencies]
 proptest = "1"
