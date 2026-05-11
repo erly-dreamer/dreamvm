@@ -16,12 +16,14 @@
 mod decode;
 mod encode;
 mod error;
+mod probe;
 mod term;
 mod term_shape;
 
 pub use decode::{decode_term, decode_with_prefix};
 pub use encode::{encode_term, encode_with_prefix};
 pub use error::DecodeError;
+pub use probe::probe;
 pub use term::{
     BigInt, BitBinary, EtfFloat, Export, InvalidBitCountError, NewFun, NonFiniteFloatError, Sign,
     Term,
