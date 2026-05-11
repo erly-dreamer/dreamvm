@@ -100,6 +100,12 @@ one that links the old.
   `rizer-fprof`). Three-variant `StreamItem<E>` enum; byte-level
   resync scanner on framing loss; convenience eager APIs unchanged;
   async composition remains the caller's concern.
+- [0021](0021-rizer-dialect-crate.md) -- New `rizer-dialect` crate
+  at layer 3 consolidates language-dialect rendering (Erlang,
+  Elixir, Gleam). `Dialect` is a `Copy` enum; formatter methods
+  live on the enum and return `impl Display + '_` wrappers; per-call
+  `local_node` for Pid / Port / Ref; term depth cap 10; foundation
+  types unchanged.
 
 ## Format
 
