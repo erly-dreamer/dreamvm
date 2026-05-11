@@ -360,3 +360,71 @@ fn poll_epmd_for_node(epmd_port: u16, short_name: &str, deadline: Duration) -> b
         thread::sleep(READINESS_POLL_INTERVAL);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Generic polling helper for realotp boot-race waits
+// ---------------------------------------------------------------------------
+
+/// One step of a [`poll_until`] iteration.
+pub enum PollStep<T> {
+    /// Probe succeeded; return `T` from `poll_until` as `Ok(T)`.
+    Found(T),
+    /// Probe is not yet ready (a transient empty / not-found / known-
+    /// retryable error). Sleep one tick and try again.
+    NotYet,
+    /// Probe hit a non-recoverable error. Abort the loop; `poll_until`
+    /// returns `Err(message)`.
+    Fatal(String),
+}
+
+/// Poll `probe` at 50ms cadence until it returns
+/// [`PollStep::Found`], the budget elapses, or it returns
+/// [`PollStep::Fatal`].
+///
+/// Designed for realotp tests that need to wait out a boot race
+/// between EPMD port registration and the peer's `-eval` boot
+/// expression finishing its setup work (registering a name in
+/// `global`, starting `pg`, etc.). The probe closure encapsulates
+/// the per-test "are we there yet?" check and the error-vs-retry
+/// classification; this helper provides the timing and the
+/// fatal-vs-transient dispatch.
+///
+/// Returns `Ok(t)` on `Found(t)`. Returns `Err(msg)` on `Fatal(msg)`
+/// or on budget exhaustion (with a formatted deadline message).
+/// Callers typically `unwrap_or_else(|m| panic!("..."))` to fail
+/// the test with context.
+///
+/// Example:
+///
+/// ```ignore
+/// use rizer_otp_harness::{PollStep, poll_until};
+/// poll_until(
+///     || match live.registered_names() {
+///         Ok(names) if names.iter().any(|n| matches!(n, Term::Atom(a) if a.as_str() == "my_name")) => {
+///             PollStep::Found(())
+///         }
+///         Ok(_) => PollStep::NotYet,
+///         Err(GlobalLiveError::UnexpectedReply { .. }) => PollStep::NotYet,
+///         Err(e) => PollStep::Fatal(format!("{e:?}")),
+///     },
+///     Duration::from_secs(5),
+/// )
+/// .unwrap_or_else(|msg| panic!("wait_for_my_name: {msg}"));
+/// ```
+pub fn poll_until<T>(
+    mut probe: impl FnMut() -> PollStep<T>,
+    budget: Duration,
+) -> Result<T, String> {
+    let deadline = Instant::now() + budget;
+    loop {
+        match probe() {
+            PollStep::Found(t) => return Ok(t),
+            PollStep::NotYet => {}
+            PollStep::Fatal(msg) => return Err(msg),
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("poll_until exceeded budget {budget:?}"));
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}

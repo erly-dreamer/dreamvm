@@ -21,12 +21,11 @@
 //! stays alive for the duration of the test; `global` cleans up the
 //! registration automatically on process exit.
 
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use rizer_etf::Term;
 use rizer_global_live::{GlobalLive, GlobalLiveError};
-use rizer_otp_harness::{OtpFixture, OtpNodeSpec};
+use rizer_otp_harness::{OtpFixture, OtpNodeSpec, PollStep, poll_until};
 use rizer_symbols::Atom;
 
 /// The name atom used by the realotp test.
@@ -64,34 +63,28 @@ fn atom(s: &str) -> Atom {
 ///   issue during boot. Treated as "not yet ready"; we retry.
 ///
 /// Any other error variant (Adapter, RpcTimeout, NodeDown) propagates
-/// immediately since it indicates an infrastructure fault, not a transient
-/// race.
+/// immediately since it indicates an infrastructure fault, not a
+/// transient race.
 fn wait_for_test_name(live: &mut GlobalLive, budget: Duration) {
     let target = TEST_NAME;
-    let deadline = Instant::now() + budget;
-    loop {
-        match live.registered_names() {
+    poll_until(
+        || match live.registered_names() {
             Ok(names) => {
-                let found = names
+                if names
                     .iter()
-                    .any(|n| matches!(n, Term::Atom(a) if a.as_str() == target));
-                if found {
-                    return;
+                    .any(|n| matches!(n, Term::Atom(a) if a.as_str() == target))
+                {
+                    PollStep::Found(())
+                } else {
+                    PollStep::NotYet
                 }
             }
-            Err(GlobalLiveError::UnexpectedReply { .. }) => {
-                // transient; retry after a short sleep.
-            }
-            Err(e) => panic!("wait_for_test_name: unexpected live error: {e:?}"),
-        }
-        if Instant::now() >= deadline {
-            panic!(
-                "registered_names did not contain `{target}` within {budget:?}; \
-                 deadline elapsed"
-            );
-        }
-        thread::sleep(Duration::from_millis(50));
-    }
+            Err(GlobalLiveError::UnexpectedReply { .. }) => PollStep::NotYet,
+            Err(e) => PollStep::Fatal(format!("unexpected live error: {e:?}")),
+        },
+        budget,
+    )
+    .unwrap_or_else(|msg| panic!("wait_for_test_name `{target}`: {msg}"));
 }
 
 /// End-to-end test: `registered_names` / `whereis_name` against a real OTP

@@ -21,11 +21,10 @@
 //!    duration of the test; the pg scope removes it automatically on
 //!    process exit.
 
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use rizer_etf::Term;
-use rizer_otp_harness::{OtpFixture, OtpNodeSpec};
+use rizer_otp_harness::{OtpFixture, OtpNodeSpec, PollStep, poll_until};
 use rizer_pg_live::{PgLive, default_scope};
 use rizer_symbols::Atom;
 
@@ -63,37 +62,31 @@ fn atom(s: &str) -> Atom {
 ///   returned. Treated as "not yet ready"; we retry.
 ///
 /// Any other error variant (Adapter, RpcTimeout, NodeDown) propagates
-/// immediately since it indicates an infrastructure fault, not a transient
-/// race.
+/// immediately since it indicates an infrastructure fault, not a
+/// transient race.
 fn wait_for_test_group(live: &mut PgLive, budget: Duration) {
     use rizer_pg_live::PgLiveError;
 
     let scope = default_scope();
     let target = TEST_GROUP;
-    let deadline = Instant::now() + budget;
-    loop {
-        match live.which_groups(scope.clone()) {
+    poll_until(
+        || match live.which_groups(scope.clone()) {
             Ok(groups) => {
-                let found = groups
+                if groups
                     .iter()
-                    .any(|g| matches!(g, Term::Atom(a) if a.as_str() == target));
-                if found {
-                    return;
+                    .any(|g| matches!(g, Term::Atom(a) if a.as_str() == target))
+                {
+                    PollStep::Found(())
+                } else {
+                    PollStep::NotYet
                 }
             }
-            Err(PgLiveError::UnexpectedReply { .. }) => {
-                // pg ETS table not created yet; retry after a short sleep.
-            }
-            Err(e) => panic!("wait_for_test_group: unexpected live error: {e:?}"),
-        }
-        if Instant::now() >= deadline {
-            panic!(
-                "which_groups did not contain `{target}` within {budget:?}; \
-                 deadline elapsed"
-            );
-        }
-        thread::sleep(Duration::from_millis(50));
-    }
+            Err(PgLiveError::UnexpectedReply { .. }) => PollStep::NotYet,
+            Err(e) => PollStep::Fatal(format!("unexpected live error: {e:?}")),
+        },
+        budget,
+    )
+    .unwrap_or_else(|msg| panic!("wait_for_test_group `{target}`: {msg}"));
 }
 
 /// End-to-end test: which_groups / get_members / get_local_members against
