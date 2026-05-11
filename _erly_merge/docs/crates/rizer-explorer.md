@@ -91,8 +91,9 @@ rizer-explorer process info           [conn flags] --node N
     in two-column "key: value" form. --keys defaults to a
     curated subset (status, current_function, message_queue_len,
     memory, reductions, registered_name, group_leader,
-    total_heap_size, links). The full ProcessInfoKeys::ALL
-    surface is available via --keys all.
+    total_heap_size, links). The cluster-crate-curated 23-key
+    default set is available via --keys default; every unit
+    variant of Item (40 keys) via --keys all.
 
 rizer-explorer process registered     [conn flags] --node N
     erlang:registered/0; prints "Name -> Pid" lines (uses an

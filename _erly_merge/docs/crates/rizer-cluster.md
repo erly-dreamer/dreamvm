@@ -89,9 +89,12 @@ pub fn whereis(rpc: &mut Rpc, name: Atom) -> Result<(PendingId, DistMessage, Rep
 pub fn is_alive(rpc: &mut Rpc, pid: Pid) -> Result<(PendingId, DistMessage, ReplyParser<bool>), ClusterError>;
 ```
 
-`ProcessInfoKeys` is a typed bitset over the OTP-supported
-process_info key atoms, plus a `ProcessInfoKeys::ALL` shortcut
-that names the v0.1-supported subset:
+`ProcessInfoKeys` is a typed set over the OTP-supported
+process_info key atoms, with two named constructors:
+`ProcessInfoKeys::default_set()` (the curated 23-key subset listed
+below, also available as the `ProcessInfoKeys::DEFAULT` constant)
+and `ProcessInfoKeys::all()` (every unit variant of `Item`; the
+parameterized `DictionaryKey(Term)` is excluded). The default set:
 
 - `current_function`, `current_location`, `current_stacktrace`
 - `status`, `priority`, `trap_exit`

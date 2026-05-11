@@ -84,10 +84,19 @@ pub fn run_info(args: &ProcessInfoArgs, stdout: &mut dyn Write, stderr: &mut dyn
 }
 
 /// Resolve `--keys` into `ProcessInfoKeys`.
+///
+/// CLI keyword mapping:
+/// - omitted: a small CLI-curated subset suitable for terminal display.
+/// - `"all"`: every unit variant of `Item` (40 keys) -- the genuine
+///   "give me everything" set, via [`ProcessInfoKeys::all`].
+/// - `"default"`: the cluster-crate-curated 23-key default subset, via
+///   [`ProcessInfoKeys::default_set`].
+/// - otherwise: a comma-separated list of key names.
 fn resolve_process_info_keys(keys_arg: Option<&str>) -> Result<ProcessInfoKeys, CliError> {
     match keys_arg {
         None => {
-            // Curated default subset.
+            // CLI-curated default subset (smaller than ProcessInfoKeys::DEFAULT
+            // -- tuned for two-column terminal output).
             Ok(ProcessInfoKeys(vec![
                 Item::Status,
                 Item::CurrentFunction,
@@ -101,6 +110,7 @@ fn resolve_process_info_keys(keys_arg: Option<&str>) -> Result<ProcessInfoKeys, 
             ]))
         }
         Some("all") => Ok(ProcessInfoKeys::all()),
+        Some("default") => Ok(ProcessInfoKeys::default_set()),
         Some(s) => {
             let mut keys = Vec::new();
             for part in s.split(',') {

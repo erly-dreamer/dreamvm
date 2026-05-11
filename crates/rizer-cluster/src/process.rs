@@ -15,6 +15,17 @@
 //! `info` delegates to `rizer-process-info`'s public encoders and
 //! decoders (per ADR 0017). The other four verbs stay cluster-local
 //! because they are not in `rizer-process-info`'s scope.
+//!
+//! # `ProcessInfoKeys` naming
+//!
+//! `ProcessInfoKeys::DEFAULT` (constant) and
+//! `ProcessInfoKeys::default_set()` (constructor) name the curated
+//! 23-key subset that mirrors the v0.1 pre-consolidation default.
+//! `ProcessInfoKeys::all()` returns every unit variant of
+//! `rizer_process_info::Item` (40 keys) -- the parameterized
+//! `DictionaryKey(Term)` is excluded because it requires a
+//! per-call key argument; consumers wanting dictionary-key queries
+//! mix them into a custom `Vec<Item>`.
 
 use rizer_etf::Term;
 use rizer_process_info::{
@@ -65,23 +76,28 @@ pub use rizer_process_info::{
 
 /// A typed request set for `erlang:process_info/2`.
 ///
-/// Thin wrapper over `Vec<Item>` carrying a stable `ALL` constant for
-/// "the full set this crate's `info` verb supports."
+/// Thin wrapper over `Vec<Item>` carrying two stable named sets:
+/// [`ProcessInfoKeys::DEFAULT`] (the curated 23-key subset that
+/// mirrors the v0.1 pre-consolidation default) and the every-unit-
+/// variant set returned by [`ProcessInfoKeys::all`] (40 keys; the
+/// parameterized `DictionaryKey(Term)` is excluded).
 ///
-/// Construct with [`ProcessInfoKeys::all`] or wrap an existing
-/// `Vec<Item>` directly. The set is ordered: OTP returns the result
-/// list in the same order as the keys passed in.
+/// Construct with [`ProcessInfoKeys::default_set`],
+/// [`ProcessInfoKeys::all`], or wrap an existing `Vec<Item>`
+/// directly. The set is ordered: OTP returns the result list in the
+/// same order as the keys passed in.
 #[derive(Debug, Clone)]
 pub struct ProcessInfoKeys(pub Vec<Item>);
 
 impl ProcessInfoKeys {
-    /// The full set of keys the `info` verb supports, in a stable order.
+    /// The curated default subset, in a stable order.
     ///
-    /// Mirrors the v0.1 pre-consolidation set. Consumers that want
-    /// items beyond this set (`InitialCall`, `Binary`, `Backtrace`,
-    /// `MaxHeapSize`, ...) construct a custom `ProcessInfoKeys` with
-    /// `Vec<Item>` directly.
-    pub const ALL: &'static [Item] = &[
+    /// Mirrors the v0.1 pre-consolidation set: 23 of the most useful
+    /// `process_info` keys for general introspection. Consumers that
+    /// want the full unit-variant surface use [`ProcessInfoKeys::all`];
+    /// consumers that want a different mix construct a custom
+    /// `ProcessInfoKeys` from a `Vec<Item>` directly.
+    pub const DEFAULT: &'static [Item] = &[
         Item::CurrentFunction,
         Item::CurrentLocation,
         Item::CurrentStacktrace,
@@ -107,9 +123,60 @@ impl ProcessInfoKeys {
         Item::ErrorHandler,
     ];
 
-    /// Build a `ProcessInfoKeys` from the full default set.
+    /// Build a `ProcessInfoKeys` from the curated default subset.
+    pub fn default_set() -> Self {
+        Self(Self::DEFAULT.to_vec())
+    }
+
+    /// Build a `ProcessInfoKeys` containing every unit variant of
+    /// [`Item`] (40 keys).
+    ///
+    /// The parameterized [`Item::DictionaryKey`] is excluded because
+    /// it requires a per-call `Term` argument. Consumers wanting
+    /// dictionary-key queries mix them into a custom `Vec<Item>`.
     pub fn all() -> Self {
-        Self(Self::ALL.to_vec())
+        Self(vec![
+            Item::RegisteredName,
+            Item::CurrentFunction,
+            Item::InitialCall,
+            Item::Status,
+            Item::Messages,
+            Item::MessageQueueLen,
+            Item::Links,
+            Item::Monitors,
+            Item::MonitoredBy,
+            Item::Dictionary,
+            Item::TrapExit,
+            Item::ErrorHandler,
+            Item::HeapSize,
+            Item::StackSize,
+            Item::Memory,
+            Item::GarbageCollection,
+            Item::GroupLeader,
+            Item::Reductions,
+            Item::Priority,
+            Item::Trace,
+            Item::Binary,
+            Item::SequentialTraceToken,
+            Item::Catchlevel,
+            Item::Backtrace,
+            Item::LastCalls,
+            Item::TotalHeapSize,
+            Item::Suspending,
+            Item::MinHeapSize,
+            Item::MinBinVheapSize,
+            Item::MaxHeapSize,
+            Item::CurrentLocation,
+            Item::CurrentStacktrace,
+            Item::MessageQueueData,
+            Item::GarbageCollectionInfo,
+            Item::MagicRef,
+            Item::FullsweepAfter,
+            Item::Parent,
+            Item::AsyncDist,
+            Item::Label,
+            Item::PriorityMessages,
+        ])
     }
 }
 

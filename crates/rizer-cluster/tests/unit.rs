@@ -192,7 +192,7 @@ fn process_info_parses_undefined_for_dead_process() {
     let mut rpc = test_rpc();
     let pid = test_pid();
     let (_, _, parser) =
-        rizer_cluster::process::info(&mut rpc, pid, ProcessInfoKeys::all()).expect("info");
+        rizer_cluster::process::info(&mut rpc, pid, ProcessInfoKeys::default_set()).expect("info");
     let result = parser
         .parse(Term::Atom(atom("undefined")))
         .expect("parse undefined");

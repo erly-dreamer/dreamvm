@@ -78,7 +78,7 @@ fn cluster_verbs_against_real_otp() {
     // process::info -- structural shape on first pid.
     // -----------------------------------------------------------------------
     let info = session
-        .process_info(self_pid.clone(), ProcessInfoKeys::all(), timeout)
+        .process_info(self_pid.clone(), ProcessInfoKeys::default_set(), timeout)
         .expect("process_info");
     // The process should be alive (the BIF returns `Some(info)` for live
     // processes; `None` only when the pid has exited).
