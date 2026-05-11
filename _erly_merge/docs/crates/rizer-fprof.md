@@ -87,6 +87,9 @@ impl FprofProfile {
 
     /// The decoded event stream in file order.
     pub fn events(&self) -> &[FprofEvent];
+
+    /// Consume the profile and yield the owned event stream.
+    pub fn into_events(self) -> Vec<FprofEvent>;
 }
 
 // ----- event shape --------------------------------------------------

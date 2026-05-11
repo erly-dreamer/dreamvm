@@ -26,6 +26,13 @@ impl FprofProfile {
     pub fn events(&self) -> &[FprofEvent] {
         &self.events
     }
+
+    /// Consume the profile and yield the owned event stream.
+    /// Useful for aggregating engines that want to take ownership of
+    /// the `Vec` without cloning what `events()` borrows out.
+    pub fn into_events(self) -> Vec<FprofEvent> {
+        self.events
+    }
 }
 
 /// Open an fprof trace file. Returns a typed [`FprofProfile`].
