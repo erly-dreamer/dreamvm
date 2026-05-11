@@ -79,8 +79,9 @@ pub use rizer_process_info::{
 /// Thin wrapper over `Vec<Item>` carrying two stable named sets:
 /// [`ProcessInfoKeys::DEFAULT`] (the curated 23-key subset that
 /// mirrors the v0.1 pre-consolidation default) and the every-unit-
-/// variant set returned by [`ProcessInfoKeys::all`] (40 keys; the
-/// parameterized `DictionaryKey(Term)` is excluded).
+/// variant set returned by [`ProcessInfoKeys::all`] (every unit
+/// variant of `Item`; the parameterized `DictionaryKey(Term)` is
+/// excluded).
 ///
 /// Construct with [`ProcessInfoKeys::default_set`],
 /// [`ProcessInfoKeys::all`], or wrap an existing `Vec<Item>`

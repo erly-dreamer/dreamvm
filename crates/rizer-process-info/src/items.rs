@@ -241,19 +241,12 @@ mod tests {
     /// Exhaustive-match guard: when a new `Item` variant is added, the
     /// `match item` below becomes non-exhaustive and this test fails to
     /// compile, forcing the maintainer to update both the variant list
-    /// here AND the slice returned by [`Item::all_unit_variants`].
-    ///
-    /// The count assertion is a secondary belt-and-braces check: if the
-    /// new variant is listed in the match but forgotten in the slice
-    /// (or vice versa), the counts drift and this test fails at runtime.
+    /// here AND the slice returned by [`Item::all_unit_variants`]. The
+    /// match arms are the load-bearing guarantee; the loop just walks
+    /// the slice so the exhaustiveness check sees every variant.
     #[test]
     fn all_unit_variants_is_exhaustive() {
-        let slice = Item::all_unit_variants();
-
-        // Sanity: every entry in the slice is a unit variant we can match.
-        // The exhaustive match is the load-bearing guarantee.
-        let mut counted = 0usize;
-        for item in slice {
+        for item in Item::all_unit_variants() {
             match item {
                 Item::RegisteredName
                 | Item::CurrentFunction
@@ -294,19 +287,11 @@ mod tests {
                 | Item::Parent
                 | Item::AsyncDist
                 | Item::Label
-                | Item::PriorityMessages => counted += 1,
+                | Item::PriorityMessages => {}
                 Item::DictionaryKey(_) => {
                     panic!("DictionaryKey is parameterized; must not appear in all_unit_variants")
                 }
             }
         }
-
-        assert_eq!(
-            counted,
-            slice.len(),
-            "all_unit_variants count mismatch: slice has {} entries, match counted {}",
-            slice.len(),
-            counted
-        );
     }
 }

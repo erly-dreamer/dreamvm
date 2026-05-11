@@ -374,6 +374,14 @@ expensive mistakes.
   Property tests against our own model cannot catch
   implementation bias. Oracle-backed differential tests are the
   discipline. ADR 0008 is the pattern; not optional.
+- **Self-referential commit SHAs in a single commit.** A doc
+  note that says "(commit `<SHA>`)" pointing at its own commit
+  cannot be written in a single commit -- it requires `--amend`
+  to embed the real hash. Split into two commits: the work
+  commit, then a follow-up doc commit that names its SHA. The
+  "always create NEW commits rather than amending" rule
+  applies; the self-reference is the giveaway you've slipped
+  into amend territory.
 
 ## Build and test
 

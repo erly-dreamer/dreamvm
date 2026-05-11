@@ -24,8 +24,7 @@ See `loop.md` for how to update this file.
 ## Now
 
 **Cluster consolidation complete; ADR 0017 splits complete.**
-Next up: `rizer-pg` (first new BIF-wrapper pair under the
-post-ADR-0017 shape) and the rest of the phase-9.5 sequence.
+See *Up next* for the phase-9.5 sequence.
 
 This session shipped eight commits closing the cluster
 consolidation: ADR 0017 (`05b9103`), the three retroactive
@@ -36,17 +35,6 @@ clean sans-io codec + live-client pairs for the three
 phase-9.5 BIF wrappers; `rizer-cluster` consumes the sans-io
 codecs by construction (no feature flag); `rizer-explorer`
 migrated to the wider canonical types.
-
-Open follow-ups (deferred with explicit triggers; each named
-in the relevant scope-doc Open questions):
-
-- **Re-home decoder unit tests into codec crates.** Per ADR
-  0017's Test allocation section, the per-term decoder unit
-  tests in `rizer-{app-runtime,process-info,system-info}-live::
-  tests::decoding` ideally call `parse_*_reply` directly in
-  the codec crate's `tests/decoding.rs`. The current
-  mock-driven shape works; the re-home is deferred until a
-  third codec consumer surfaces.
 
 Recently shipped:
 
@@ -96,7 +84,7 @@ Recently shipped:
   one. `_internals` doc-hidden modules retired; encoders +
   decoders are first-class public API. Test allocation
   follows the codec-vs-live boundary, with decoder-test
-  re-home deferred per ADR 0017 §Test allocation.
+  allocation per ADR 0017 §Test allocation.
 
 - **Adapter trait hoist to `rizer-erldist-blocking`.** The
   blocking control-plane `Adapter` trait was redefined byte-

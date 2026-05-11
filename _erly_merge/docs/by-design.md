@@ -582,16 +582,3 @@ passes them through its conversion pipeline. Keeping the
 fields lets that consumer's pattern stay direct; the `parse_*`
 and `iter_*` methods lazily fill them when the consumer
 chooses.
-
-## Self-referential commit SHAs are a code smell
-
-A doc note that says "(commit `<SHA>`)" pointing at its own
-commit cannot be written in a single commit -- it requires an
-`--amend` to embed the real hash after the work commit lands.
-The cleaner pattern: land the work in commit A, then land a
-follow-up doc commit B that names commit A's SHA. Agents
-writing resolved-OQ notes, ADR amendments, or migration audit
-trails should split this into two commits. The "always create
-NEW commits rather than amending" rule in CLAUDE.md applies;
-the self-reference is the giveaway that you've slipped into
-amend territory.
