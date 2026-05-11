@@ -1,0 +1,192 @@
+//! Unit tests for core scanning behaviour.
+
+use rizer_edoc::{TagName, extract_docs};
+
+#[test]
+fn empty_source_yields_no_sections() {
+    let sections = extract_docs("");
+    assert!(sections.sections.is_empty());
+}
+
+#[test]
+fn source_with_no_comments_yields_no_sections() {
+    let src = "foo() -> ok.\nbar() -> baz.\n";
+    let sections = extract_docs(src);
+    assert!(sections.sections.is_empty());
+}
+
+#[test]
+fn source_with_double_percent_but_no_tags_yields_no_sections() {
+    let src = "%% This is a comment with no EDoc tags.\n%% Just prose.\nfoo() -> ok.\n";
+    let sections = extract_docs(src);
+    assert!(sections.sections.is_empty(), "expected empty: {sections:?}");
+}
+
+#[test]
+fn single_doc_tag() {
+    let src = "%% @doc Does the thing.\nfoo() -> ok.\n";
+    let sections = extract_docs(src);
+    assert_eq!(sections.sections.len(), 1);
+    let sec = &sections.sections[0];
+    assert_eq!(sec.start_line, 1);
+    assert_eq!(sec.end_line, 1);
+    assert_eq!(sec.tags.len(), 1);
+    assert_eq!(sec.tags[0].name, TagName::Doc);
+    assert_eq!(sec.tags[0].body, "Does the thing.");
+    assert_eq!(sec.tags[0].line, 1);
+}
+
+#[test]
+fn multiline_doc_tag_body_joined_with_newline() {
+    let src = "%% @doc First line.\n%% continued here.\nfoo() -> ok.\n";
+    let sections = extract_docs(src);
+    assert_eq!(sections.sections.len(), 1);
+    let tag = &sections.sections[0].tags[0];
+    assert_eq!(tag.name, TagName::Doc);
+    assert_eq!(tag.body, "First line.\ncontinued here.");
+}
+
+#[test]
+fn triple_percent_banner_is_skipped() {
+    // A %%% line closes any open block (it's not EDoc).
+    let src = "%%% @author Nobody\n%%% @copyright 2024\n";
+    let sections = extract_docs(src);
+    assert!(
+        sections.sections.is_empty(),
+        "triple-% lines must not produce sections: {sections:?}"
+    );
+}
+
+#[test]
+fn function_header_with_two_tags_gives_one_section() {
+    let src = "%% @doc foo\n%% @spec foo() -> ok\nfoo() -> ok.\n";
+    let sections = extract_docs(src);
+    assert_eq!(sections.sections.len(), 1);
+    let sec = &sections.sections[0];
+    assert_eq!(sec.tags.len(), 2);
+    assert_eq!(sec.tags[0].name, TagName::Doc);
+    assert_eq!(sec.tags[1].name, TagName::Spec);
+}
+
+#[test]
+fn two_blocks_separated_by_blank_line_give_two_sections() {
+    let src = "%% @doc block one\n\n%% @doc block two\n";
+    let sections = extract_docs(src);
+    assert_eq!(sections.sections.len(), 2, "{sections:?}");
+}
+
+#[test]
+fn two_blocks_separated_by_code_give_two_sections() {
+    let src = "%% @doc block one\nfoo() -> ok.\n%% @doc block two\n";
+    let sections = extract_docs(src);
+    assert_eq!(sections.sections.len(), 2, "{sections:?}");
+}
+
+#[test]
+fn alias_return_normalises() {
+    let src = "%% @return the value\n";
+    let sections = extract_docs(src);
+    assert_eq!(sections.sections.len(), 1);
+    assert_eq!(sections.sections[0].tags[0].name, TagName::Returns);
+}
+
+#[test]
+fn alias_todo_uppercase_normalises() {
+    let src = "%% @TODO clean this up\n";
+    let sections = extract_docs(src);
+    assert_eq!(sections.sections.len(), 1);
+    assert_eq!(sections.sections[0].tags[0].name, TagName::Todo);
+}
+
+#[test]
+fn leading_whitespace_stripped_from_body() {
+    let src = "%% @doc   body with leading spaces\n";
+    let sections = extract_docs(src);
+    // `parse_tag_marker` strips the first separator char (space/tab/:).
+    // Additional spaces stay because they are body text.
+    let body = &sections.sections[0].tags[0].body;
+    // After @doc there's three spaces; the first is the separator, so body
+    // starts with two spaces.
+    assert_eq!(body, "  body with leading spaces");
+}
+
+#[test]
+fn tag_with_no_body_has_empty_body() {
+    let src = "%% @hidden\n";
+    let sections = extract_docs(src);
+    assert_eq!(sections.sections.len(), 1);
+    let tag = &sections.sections[0].tags[0];
+    assert_eq!(tag.name, TagName::Hidden);
+    assert_eq!(tag.body, "");
+}
+
+#[test]
+fn latin1_body_characters_preserved() {
+    // U+00E9 is `e` with acute (latin-1 0xE9), valid UTF-8 2-byte sequence.
+    let src = "%% @doc Caf\u{00E9} au lait\n";
+    let sections = extract_docs(src);
+    let body = &sections.sections[0].tags[0].body;
+    assert!(body.contains('\u{00E9}'), "expected latin-1 char in body");
+}
+
+#[test]
+fn leading_body_before_first_tag() {
+    let src = "%% Some prose before the first tag.\n%% @doc the doc\n";
+    let sections = extract_docs(src);
+    assert_eq!(sections.sections.len(), 1);
+    let sec = &sections.sections[0];
+    assert_eq!(sec.leading_body, "Some prose before the first tag.");
+    assert_eq!(sec.tags.len(), 1);
+    assert_eq!(sec.tags[0].name, TagName::Doc);
+}
+
+#[test]
+fn single_percent_lines_are_ignored() {
+    // A single-% line in the middle of a block closes it.
+    let src = "%% @doc block one\n% single percent\n%% @doc block two\n";
+    let sections = extract_docs(src);
+    assert_eq!(sections.sections.len(), 2, "{sections:?}");
+}
+
+#[test]
+fn span_lines_tracked_correctly() {
+    let src = "foo() -> ok.\n%% @doc spans\n%% two lines\nbar() -> ok.\n";
+    let sections = extract_docs(src);
+    assert_eq!(sections.sections.len(), 1);
+    let sec = &sections.sections[0];
+    assert_eq!(sec.start_line, 2);
+    assert_eq!(sec.end_line, 3);
+}
+
+#[test]
+fn tag_at_end_of_file_without_trailing_newline() {
+    let src = "%% @doc no trailing newline";
+    let sections = extract_docs(src);
+    assert_eq!(sections.sections.len(), 1);
+    assert_eq!(sections.sections[0].tags[0].body, "no trailing newline");
+}
+
+#[test]
+fn colon_separator_after_tag_name() {
+    // OTP `scan_tag_2` accepts ':' as a separator after the tag name.
+    let src = "%% @since:1.0\n";
+    let sections = extract_docs(src);
+    assert_eq!(sections.sections.len(), 1);
+    let tag = &sections.sections[0].tags[0];
+    assert_eq!(tag.name, TagName::Since);
+    assert_eq!(tag.body, "1.0");
+}
+
+#[test]
+fn at_sign_not_followed_by_valid_name_char_is_not_a_tag() {
+    // `@` followed by a digit (not valid initial) should NOT produce a tag.
+    let src = "%% @1nvalid tag name\n%% plain prose\n%% @doc real tag\n";
+    let sections = extract_docs(src);
+    // The block contains `@doc` so it has a section.
+    assert_eq!(sections.sections.len(), 1);
+    // `@1nvalid` is treated as body text (in leading_body or current tag body),
+    // `@doc` starts the actual tag.
+    let sec = &sections.sections[0];
+    assert_eq!(sec.tags.len(), 1);
+    assert_eq!(sec.tags[0].name, TagName::Doc);
+}

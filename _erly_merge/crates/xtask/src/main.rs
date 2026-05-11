@@ -298,6 +298,11 @@
 //!                              `instrument_oracle.toml` under
 //!                              `crates/rizer-instrument/tests/fixtures/`. Requires OTP
 //!                              (`escript`) on PATH. See ADR 0008.
+//!   gen-edoc-fixtures          Copy OTP stdlib `lists.erl` and `gen_server.erl` from
+//!                              `~/github/erlang/otp/lib/stdlib/src/` into
+//!                              `crates/rizer-edoc/tests/fixtures/`. No OTP toolchain
+//!                              required -- text files are copied directly. The hand-crafted
+//!                              `simple_edoc.erl` fixture is not overwritten.
 
 #![forbid(unsafe_code)]
 
@@ -368,6 +373,7 @@ fn main() {
         Some("gen-msacc-oracle") => exit_on_err(oracle::gen_msacc_oracle()),
         Some("gen-instrument-fixtures") => exit_on_err(oracle::gen_instrument_fixtures()),
         Some("gen-instrument-oracle") => exit_on_err(oracle::gen_instrument_oracle()),
+        Some("gen-edoc-fixtures") => exit_on_err(oracle::gen_edoc_fixtures()),
         Some(unknown) => {
             eprintln!("unknown subcommand: {unknown}");
             usage();
@@ -409,7 +415,8 @@ fn usage() {
          gen-instrument-fixtures, gen-instrument-oracle, \
          gen-behaviours-fixtures, \
          gen-crashdump-diff-fixtures, \
-         gen-crashdump-resolver-fixtures"
+         gen-crashdump-resolver-fixtures, \
+         gen-edoc-fixtures"
     );
 }
 
@@ -513,6 +520,7 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("rizer-spec", 3),
         ("rizer-app-resource", 3),
         ("rizer-config", 3),
+        ("rizer-edoc", 3),
         ("rizer-core-erlang", 3),
         ("rizer-crashdump", 3),
         ("rizer-trace-events", 3),

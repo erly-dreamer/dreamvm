@@ -49,6 +49,7 @@ members = [
     "crates/rizer-gleam-cache",
     "crates/rizer-project",
     "crates/rizer-project-lock",
+    "crates/rizer-edoc",
     "crates/rizer-source",
     "crates/rizer-trace-events",
     "crates/rizer-tracer-client",

@@ -61,9 +61,9 @@ References:
 ### Crate-wide shape
 
 ```text
-// One entry point. Input is raw source bytes; output is a
-// typed list of doc sections.
-pub fn extract_docs(source: &str) -> Result<DocSections, EdocError>;
+// One entry point. Input is a UTF-8 source string; output is a
+// typed list of doc sections. The function is total (no Result).
+pub fn extract_docs(source: &str) -> DocSections;
 
 pub struct DocSections {
     /// Each contiguous comment block that contained at least
@@ -143,22 +143,16 @@ impl TagName {
 
 ### Error type
 
-```text
-pub enum EdocError {
-    /// Source bytes are not valid UTF-8. EDoc itself
-    /// works on the byte stream and tolerates latin-1;
-    /// we accept any UTF-8 string slice and surface
-    /// invalid-UTF-8 callers via a separate decode
-    /// error.
-    NotUtf8 { detail: String },
-}
-```
+`extract_docs` takes `&str`, which is already valid UTF-8. The entry
+point is total: it returns `DocSections` directly with no `Result`
+wrapper. The scanner does not fail on malformed tag content (an
+unknown tag name surfaces as `TagName::Unknown(..)`; a tag with no
+body surfaces as `EdocTag { body: "", .. }`). EDoc itself does not
+fail on these either (it warns and continues).
 
-The variant set is intentionally small. The scanner does
-not fail on malformed tag content (an unknown tag name
-surfaces as `TagName::Unknown(..)`; a tag with no body
-surfaces as `EdocTag { body: "", .. }`). EDoc itself does
-not fail on these either (it warns and continues).
+No public error type at v0.1. If a `parse_bytes(&[u8])` entry point
+is added in a future release (to match the format-crate pattern), an
+`EdocError::NotUtf8` variant earns its place then.
 
 ### Behavioural guarantees
 
@@ -246,7 +240,8 @@ not fail on these either (it warns and continues).
   types with the documented fields.
 - `extract_docs` entry point implemented; total over
   its input.
-- `EdocError::NotUtf8` reachable.
+- `extract_docs` entry point is total (no `Result`; `&str` input
+  is already valid UTF-8 -- see error-type notes above).
 - `TagName::as_str` returns the canonical lowercase
   name for each known variant.
 - Aliases (`@return` -> `Returns`, `@TODO` -> `Todo`)
@@ -274,10 +269,11 @@ not fail on these either (it warns and continues).
   - latin-1 / non-ASCII body characters preserved
 - Real-fixture tests against committed `.erl` files
   under `crates/rizer-edoc/tests/fixtures/`:
-  - `lists.erl` (large stdlib module with extensive
-    EDoc comments; copied from OTP stdlib)
-  - `gen_server.erl` (mid-size; module-level + per-
-    function tags)
+  - `lists.erl` and `gen_server.erl` (copied from OTP
+    stdlib; the pinned OTP version has migrated these
+    to `-doc` attributes, so the scanner correctly
+    returns 0 sections -- tests verify no crash and
+    no empty-tag invariant violations)
   - hand-rolled `simple_edoc.erl` exercising the
     full tag vocabulary
   Fixtures regenerate via `cargo xtask gen-edoc-fixtures`.
