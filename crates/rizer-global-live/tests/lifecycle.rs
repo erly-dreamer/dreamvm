@@ -15,7 +15,7 @@ use std::rc::Rc;
 
 use rizer_erldist::DistMessage;
 use rizer_etf::Term;
-use rizer_otp_harness::mock::{MockAdapter, atom, atom_term, mock_peer_info, mock_rpc};
+use rizer_otp_harness::mock::{MockAdapter, atom_term, mock_peer_info, mock_rpc};
 
 use rizer_global_live::{GlobalLive, GlobalLiveError};
 
@@ -168,29 +168,6 @@ fn whereis_name_send_failure_surfaces_as_adapter_variant() {
         matches!(err, GlobalLiveError::Adapter(_)),
         "expected Adapter error, got {err:?}"
     );
-}
-
-/// `undefined`-atom reply from `whereis_name` decodes cleanly to `None`.
-#[test]
-fn whereis_name_undefined_decodes_cleanly() {
-    let (mut live, _sent) = build_live_with_replies(vec![whereis_name_undefined_reply()]);
-    let result = live
-        .whereis_name(atom_term("no_such_name"))
-        .expect("whereis_name");
-    assert!(result.is_none(), "undefined reply should decode to None");
-}
-
-/// `whereis_name` with a pid reply decodes to `Some(pid)`.
-#[test]
-fn whereis_name_pid_decodes_to_some() {
-    use rizer_symbols::Pid;
-    let pid = Pid::new(atom("nonode@nohost"), 0, 0, 1);
-    let reply = Term::Pid(pid.clone());
-    let (mut live, _sent) = build_live_with_replies(vec![reply]);
-    let result = live
-        .whereis_name(atom_term("my_server"))
-        .expect("whereis_name");
-    assert_eq!(result, Some(pid));
 }
 
 /// `Status::Unknown` -> `GlobalLiveError::NodeDown` routing path.

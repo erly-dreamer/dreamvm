@@ -132,16 +132,6 @@ runs.
   variant is per-function. Per-position exposure lands when
   `rizer-types` provides typed-lattice support. Details in
   `docs/crates/rizer-spec-diff.md` Deferred section.
-- **`lifecycle.rs` / `reply_unwrapping.rs` happy-path
-  overlap.** Across the phase-9.5 live crates, the lifecycle
-  suite tests `decodes_cleanly` shapes for each BIF that the
-  reply_unwrapping suite also covers. The distinction
-  (lifecycle = full send-then-decode path, reply_unwrapping
-  = decode-side) is defensible but the duplication creates
-  noise. A one-line comment in each lifecycle test
-  explaining the lifecycle-coverage angle would close it; or
-  trim the overlap. Not urgent.
-
 - **Enrich `DistEvent::Closed` with a reason payload.** Today
   the variant is payload-free; consumers wanting the
   closure reason (missed-tick / EOF / I/O error / decode
