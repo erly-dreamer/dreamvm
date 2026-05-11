@@ -25,11 +25,13 @@
 
 mod error;
 mod event;
+mod flags;
 mod parse;
 mod profile;
 
 pub use error::FprofError;
 pub use event::{FprofEvent, FprofMfa, FprofMfaArgs, GcKind};
+pub use flags::ObservedFlags;
 pub use profile::{FprofProfile, open, parse};
 
 // Re-export canonical types from rizer-trace-events so consumers do

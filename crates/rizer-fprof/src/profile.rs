@@ -7,6 +7,7 @@ use rizer_trace_events::Frame;
 
 use crate::error::FprofError;
 use crate::event::FprofEvent;
+use crate::flags::ObservedFlags;
 use crate::parse::parse_event;
 
 /// A parsed fprof profile.
@@ -32,6 +33,19 @@ impl FprofProfile {
     /// the `Vec` without cloning what `events()` borrows out.
     pub fn into_events(self) -> Vec<FprofEvent> {
         self.events
+    }
+
+    /// Infer which trace-flag categories were active when the recording
+    /// was made by walking the decoded event stream.
+    ///
+    /// This is pure inference: the trace file carries no flag sidecar.
+    /// Presence of an event type implies the corresponding flag was on;
+    /// absence does not guarantee it was off (the traced code may simply
+    /// not have reached the relevant path during the session).
+    ///
+    /// See [`ObservedFlags`] for per-field documentation.
+    pub fn observed_flags(&self) -> ObservedFlags {
+        ObservedFlags::from_events(&self.events)
     }
 }
 
