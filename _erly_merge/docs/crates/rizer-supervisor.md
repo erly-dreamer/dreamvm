@@ -213,9 +213,6 @@ without cloning sub-trees.
   without a running supervisor. Out of domain for a live-query codec;
   a future `rizer-supervisor-validate` if a static-analysis consumer
   surfaces.
-- **`get_callback_module/1`.** Returns the supervisor's callback module;
-  out of scope for the query surface at v0.1. Low consumer value vs
-  the three primary query BIFs.
 - **Supervision tree walk.** Recursive `which_children` traversal across
   nested supervisor trees is live-tier composition out of scope for the
   codec. Design only when a consumer profile surfaces.
@@ -242,6 +239,14 @@ without cloning sub-trees.
   cleanly, which is non-trivial to test without committed fixtures from
   both OTP generations. Earns its place when a consumer profile
   surfaces that needs structured spec fields.
+- **`supervisor:get_callback_module/1`.** Returns `{ok, atom() |
+  undefined}` for the callback module of a running supervisor by pid.
+  *Engineering reason:* takes a `pid()` argument (different calling
+  convention than the other three `sup_ref`-based BIFs), and the typed
+  shape shares no machinery with `which_children` / `count_children` /
+  `get_childspec`. Earns its place when a consumer profile surfaces
+  that wants to identify the callback module of a running supervisor
+  for runtime introspection.
 
 ## Definition of done for v0.1
 
@@ -323,6 +328,14 @@ the `supervisor` codec.
    supervisor verbs; the codec ships ready for that delegation when
    cluster's surface widens. Trigger is a `Session::which_children()` /
    `Session::count_children()` consumer profile.
+3. **`which_child/2` error-shape prediction is untested.** The Deferred
+   section says calling a BIF absent on the peer surfaces as
+   `UnexpectedReply` ({badrpc, ...}) at best or undecodeable at worst.
+   Nobody has actually run `which_child/2` against an OTP-26 peer to
+   confirm. When multi-OTP fixture CI graduates to mandatory (per
+   `docs/stewardship/multi-otp-fixtures.md`), the first regression test
+   in the matrix should call `which_child/2` against an OTP-26 peer and
+   pin the actual error shape.
 
 ## Notes on design choices
 

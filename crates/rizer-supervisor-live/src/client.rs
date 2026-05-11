@@ -7,14 +7,13 @@ use rizer_erldist_blocking::{Adapter, ConnectOptions, DistConnection};
 use rizer_etf::Term;
 use rizer_rpc::{LocalCaller, PendingId, Rpc, Status};
 use rizer_supervisor::{
-    RpcEnvelope, encode_count_children_call, encode_get_childspec_call, encode_which_children_call,
-    parse_count_children_reply, parse_get_childspec_reply, parse_which_children_reply,
+    ChildCounts, ChildInfo, RpcEnvelope, encode_count_children_call, encode_get_childspec_call,
+    encode_which_children_call, parse_count_children_reply, parse_get_childspec_reply,
+    parse_which_children_reply,
 };
 use rizer_symbols::NodeName;
 
 use crate::error::SupervisorLiveError;
-
-pub(crate) use rizer_supervisor::{ChildCounts, ChildInfo};
 
 pub(crate) const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -99,7 +98,7 @@ impl<A: Adapter> SupervisorLive<A> {
     /// or [`rizer_supervisor::sup_pid`] for the two most common forms.
     ///
     /// Reference: `lib/stdlib/src/supervisor.erl::which_children/1` spec,
-    /// lines 784-800.
+    /// lines 777-784.
     pub fn which_children(&mut self, sup_ref: Term) -> Result<Vec<ChildInfo>, SupervisorLiveError> {
         let env = encode_which_children_call(sup_ref);
         let reply = self.run_rpc(env)?;

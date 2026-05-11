@@ -186,7 +186,10 @@ pub fn parse_count_children_reply(
 ) -> Result<ChildCounts, SupervisorError> {
     let elements = match term {
         Term::List { elements, .. } => elements,
-        Term::Nil => elements_from_nil(),
+        // OTP never returns an empty list for `count_children` (always 4
+        // entries), but handle it so the right error is `MissingCountKey`
+        // rather than `UnexpectedReply`.
+        Term::Nil => vec![],
         other => {
             return Err(SupervisorError::UnexpectedReply {
                 call,
@@ -235,13 +238,6 @@ pub fn parse_count_children_reply(
             key: "workers",
         })?,
     })
-}
-
-/// OTP never returns an empty list for `count_children` (always 4 entries),
-/// but we handle it to produce the correct `MissingCountKey` errors rather
-/// than an `UnexpectedReply`.
-fn elements_from_nil() -> Vec<Term> {
-    vec![]
 }
 
 /// Extract a `u64` from an integer `Term`.

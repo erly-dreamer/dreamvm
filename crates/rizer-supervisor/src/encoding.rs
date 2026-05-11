@@ -50,7 +50,7 @@ pub struct RpcEnvelope {
 /// Use [`sup_local`] or [`sup_pid`] for the two most common forms.
 ///
 /// Reference: `lib/stdlib/src/supervisor.erl::which_children/1` spec,
-/// lines 784-800.
+/// lines 777-784.
 pub fn encode_which_children_call(sup_ref: Term) -> RpcEnvelope {
     RpcEnvelope {
         module: known_atom("supervisor"),

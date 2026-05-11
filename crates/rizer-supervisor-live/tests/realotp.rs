@@ -93,12 +93,14 @@ fn supervisor_live_against_real_otp() {
         );
     }
 
-    // Verify child states are all valid (exhaustiveness check).
-    for child in &children {
-        match &child.child {
-            ChildState::Pid(_) | ChildState::Restarting | ChildState::Undefined => {}
-        }
-    }
+    // kernel_sup has standard supervised workers; at least one child must be
+    // alive (ChildState::Pid) once boot has settled.
+    assert!(
+        children
+            .iter()
+            .any(|c| matches!(c.child, ChildState::Pid(_))),
+        "kernel_sup should have at least one alive child; got {children:?}"
+    );
 
     // -- count_children(kernel_sup) -> specs >= 1 --
     let counts = live.count_children(sup.clone()).expect("count_children");
