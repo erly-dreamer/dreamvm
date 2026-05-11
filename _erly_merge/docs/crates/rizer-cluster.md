@@ -470,17 +470,14 @@ adapter.
    debuggers find the message misleading; lift counts to
    `Option<usize>` and display "list(?)" when absent. Not
    earned yet.
-7. **Default-feature footprint of live-wrapper delegation.**
-   `rizer-app-runtime` (and the next two wrappers cluster
-   delegates to) pull `rizer-erldist-blocking` unconditionally
-   because they expose live `Adapter`-driven clients. Cluster
-   now inherits that compile-time cost even for sans-io
-   consumers. Resolution before chunks 2-3 land: feature-gate
-   each live wrapper's I/O surface behind a default-on `live`
-   feature so cluster can take the dep with
-   `default-features = false`. Tracked as the immediate
-   follow-up to chunk 1 (cluster::app pair) of the
-   consolidation.
+7. ~~**Default-feature footprint of live-wrapper delegation.**~~
+   *Resolved by ADR 0017 (phase-9.5 sans-io / -live split).*
+   The three live-wrapper crates (`rizer-app-runtime`,
+   `rizer-process-info`, `rizer-system-info`) each split into a
+   sans-io codec at layer 4 + a `-live` companion at layer 5.
+   Cluster depends on the sans-io codecs directly; the
+   `rizer-erldist-blocking` transitive bloat dissolves by
+   construction. Kept here for the audit trail.
 
 ## Notes on design choices
 

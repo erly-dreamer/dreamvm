@@ -23,91 +23,35 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**ADR 0017 (phase-9.5 sans-io / -live split) and the three
-retroactive splits, then resume cluster consolidation chunks 2
-and 3 against the new shape.**
+**Cluster consolidation complete; ADR 0017 splits complete.**
+Next up: `rizer-pg` (first new BIF-wrapper pair under the
+post-ADR-0017 shape) and the rest of the phase-9.5 sequence.
 
-Chunk 1 of cluster consolidation landed (commit `9f3031d`)
-under the old conflated shape: cluster::app now delegates to
-`rizer-app-runtime::_internals` for the application-BIF
-codec. During the chunk-1 review, the dep-graph footprint of
-that approach surfaced as M1 (cluster transitively pulls
-`rizer-erldist-blocking` even for sans-io consumers). Stepping
-back: the right fix is the architectural split, not a feature
-flag. ADR 0017 captures the decision.
+This session shipped eight commits closing the cluster
+consolidation: ADR 0017 (`05b9103`), the three retroactive
+splits (`ba3549b`, `4e6eab5`, `15030d1`), the roadmap status
+flip (`8b7e164`), and the three cluster delegation chunks
+(`9f3031d`, `3fede30`, `e121001`). The architecture now has
+clean sans-io codec + live-client pairs for the three
+phase-9.5 BIF wrappers; `rizer-cluster` consumes the sans-io
+codecs by construction (no feature flag); `rizer-explorer`
+migrated to the wider canonical types.
 
-### Sequencing
+Open follow-ups (deferred with explicit triggers; each named
+in the relevant scope-doc Open questions):
 
-1. **ADR 0017 + roadmap + AGENTS.md / CLAUDE.md updates.**
-   The durable record describing the sans-io / -live pair
-   pattern. Run a fresh-eyes review on the ADR before any
-   code moves.
-2. **Split `rizer-app-runtime`.** Codec content stays in
-   `rizer-app-runtime` (moves to layer 4, drops the
-   `rizer-erldist-blocking` dep, encoders + decoders become
-   ordinary public API, retire the `_internals` module). New
-   `rizer-app-runtime-live` at layer 5 carries the
-   `AppRuntimeLive` client and the `rizer-erldist-blocking`
-   dep. `rizer-cluster::app` delegates to the public sans-io
-   API directly (no `_internals`). Smallest of the three; the
-   proving ground.
-3. **Split `rizer-process-info`.** Same shape.
-4. **Split `rizer-system-info`.** Same shape.
-5. **Resume cluster consolidation chunks 2 and 3** -- delegate
-   `cluster::process::info` and `cluster::system`'s verbs to
-   the new sans-io codecs. Re-export the codecs' typed
-   shapes per the chunk-1 design call (Category A/B/C below).
-   No feature flag needed; sans-io property preserved by
-   construction.
-6. **rizer-explorer migration** -- verify still compiles
-   against the re-exported types from the sans-io crates.
-
-### Canonical-shape decision (verified against OTP source, chunks 2-3)
-
-Type-shape categories carry over to the post-split crates --
-the codec content does not change, only the home crate.
-
-**Category A -- exact duplicates, `pub use` re-export from
-cluster:**
-- `ApplicationEntry` (already shipped in chunk 1).
-- `ProcessStatus`, `ProcessPriority` (cluster::process vs
-  rizer-process-info, same 6 / 4 variants per OTP
-  `erlang.erl` status / priority specs).
-
-**Category B -- live-wrapper shape is wider AND more correct,
-cluster's narrower shape gets deleted in favor of re-export:**
-- `ProcessInfo` (cluster 24 fields with `links: Vec<Pid>`;
-  rizer-process-info 41 fields with `links: Vec<LinkTarget>`
-  -- correct for linked ports per OTP `process_info/2` spec).
-- `ProcessInfoKey` (cluster flat 23 variants) → `Item`
-  (rizer-process-info's 41 variants, one parameterized for
-  `{dictionary, Key}` per-key queries).
-- `Mfa`, `MfaLocation`, `StackFrame` (rizer-process-info's
-  shape is more accurate -- distinguishes integer arity from
-  captured args per `erts/preloaded/src/erlang.erl::stack_item/0`).
-- `MonitorInfo` → `MonitorTarget` (handles pid + port +
-  name-on-node forms).
-- `SystemInfoKey`, `SystemInfoValue`, `MemorySnapshot`,
-  `StatisticsKey`, `StatisticsValue` (cluster's subsets
-  replaced by rizer-system-info's OTP 28+ coverage).
-
-**Category C -- not consolidated:**
-- `TermDescription`: cluster's 14-variant flavor is tied to
-  `ReplyParseError`'s display contract; live-wrappers'
-  9-variant flavors are tied to their typed errors. Each
-  crate keeps its own.
-
-### Non-overlapping verbs stay in cluster
-
-- `cluster::app`: `supervision_tree`, `application_master`
-  (not in rizer-app-runtime's scope; already left local in
-  chunk 1).
-- `cluster::process`: `list` (`erlang:processes/0`),
-  `registered`, `whereis`, `is_alive` (rizer-process-info
-  only wraps `process_info`).
-- `cluster::system`: `nodes` (cluster's narrower shape
-  preserved).
-- `cluster::ets`: untouched.
+- **Re-home decoder unit tests into codec crates.** Per ADR
+  0017's Test allocation section, the per-term decoder unit
+  tests in `rizer-{app-runtime,process-info,system-info}-live::
+  tests::decoding` ideally call `parse_*_reply` directly in
+  the codec crate's `tests/decoding.rs`. The current
+  mock-driven shape works; the re-home is deferred until a
+  third codec consumer surfaces.
+- **`TermDescription` list / map / binary length recovery.**
+  Cluster scope-doc OQ 6. The mapping fns from codec errors
+  to `ReplyParseError` flatten lengths to 0; "list(0)" in an
+  error message currently means "unknown length" via that
+  path. Lift to optional counts when a debugger trips on it.
 
 Recently shipped:
 
@@ -129,15 +73,35 @@ Recently shipped:
   ReplyAdapter); when a third consumer needs a failing
   adapter, add `MockAdapter::failing()` to the harness.
 
-- **Cluster consolidation chunk 1: cluster::app delegates to
-  rizer-app-runtime.** ApplicationEntry becomes a `pub use`
-  re-export; `which_applications` / `loaded_applications` are
-  thin shims around the wrapper's `_internals` encoder +
-  decoder. Surfaced M1 (sans-io cluster consumers
-  transitively pull `rizer-erldist-blocking`); the right fix
-  is ADR 0017 (split phase-9.5 wrappers into sans-io + -live
-  pairs), not a feature flag. Chunk 1 stays standing; chunks
-  2-3 land against the post-split shape.
+- **Cluster consolidation, end to end.** Three chunks of
+  cluster delegation against the post-ADR-0017 codec shape:
+  `cluster::app` → `rizer-app-runtime`,
+  `cluster::process` → `rizer-process-info`,
+  `cluster::system` → `rizer-system-info`. The non-overlapping
+  verbs (`supervision_tree`, `application_master`, `list`,
+  `registered`, `whereis`, `is_alive`, `nodes`) stay
+  cluster-local. `rizer-explorer` migrated to the wider
+  canonical types (`LinkTarget`, `MonitorTarget`, `MonitorBy`,
+  `GarbageCollection`, the 10-variant `SystemInfoValue`, etc.).
+  `Session::process_info` returns `Option<ProcessInfo>` now --
+  dead-process detection is type-honest. Pre-consolidation
+  decode_string's strict-Latin-1 restriction was a latent bug
+  per Erlang `string() :: [char()]`; the wider Unicode shape
+  ships with the consolidation.
+
+- **ADR 0017: phase-9.5 BIF-wrapper sans-io / -live split.**
+  Each BIF-query wrapper splits into a sans-io codec at
+  layer 4 + a `-live` client at layer 5. Pattern mirrors the
+  existing `rizer-erldist` / `rizer-erldist-blocking` split.
+  Retroactive splits done: `rizer-app-runtime`,
+  `rizer-process-info`, `rizer-system-info`. Future
+  phase-9.5 wrappers (`rizer-pg`, `rizer-global`,
+  `rizer-net-kernel`, `rizer-supervisor`,
+  `rizer-persistent-term`) land in the pair shape from day
+  one. `_internals` doc-hidden modules retired; encoders +
+  decoders are first-class public API. Test allocation
+  follows the codec-vs-live boundary, with decoder-test
+  re-home deferred per ADR 0017 §Test allocation.
 
 - **Adapter trait hoist to `rizer-erldist-blocking`.** The
   blocking control-plane `Adapter` trait was redefined byte-
