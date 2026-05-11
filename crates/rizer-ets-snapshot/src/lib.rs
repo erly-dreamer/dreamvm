@@ -33,9 +33,11 @@
 
 mod error;
 mod parse;
+mod probe;
 mod types;
 
 pub use error::EtsSnapshotError;
+pub use probe::probe;
 pub use types::{EtsExtendedInfo, EtsHeader, EtsKind, EtsProtection, EtsSnapshot, EtsTrailer};
 
 use std::path::Path;

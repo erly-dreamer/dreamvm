@@ -60,6 +60,13 @@ file and a sans-io byte-slice parser.
 ```text
 // ----- entry points ------------------------------------------------
 
+/// Returns true if bytes look like an ETS snapshot file. Checks
+/// bytes[0..4] == [0x01, 0x02, 0x03, 0x04] (?LOGMAGIC from
+/// disk_log.hrl:47). ETS snapshots are disk_log halt-logs; both
+/// rizer-disk-log::probe and this probe return true for ETS
+/// bytes. Minimum probe length: 4 bytes. Never panics. Per ADR 0018.
+pub fn probe(bytes: &[u8]) -> bool;
+
 /// Open an ETS snapshot file. Returns a typed [`EtsSnapshot`]
 /// with the header, objects, and (when present) the trailer.
 /// Total over the file shape; never panics. Errors are
