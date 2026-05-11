@@ -45,6 +45,40 @@ impl Pid {
         }
     }
 
+    /// Parse a [`Pid`] from the textual form found in `erl_crash.dump` files:
+    /// `<NodeIndex.Id.Serial>`, e.g. `<0.42.0>`.
+    ///
+    /// The crash-dump text shape has no node atom and no creation field; this
+    /// constructor supplies the rizer-crashdump convention:
+    /// - The `NodeIndex` slot (first component) is discarded: for local
+    ///   non-distributed runs it is always `0`; for distributed nodes the
+    ///   dump's node table maps index -> atom, which the caller resolves before
+    ///   calling this function.
+    /// - `node` is supplied by the caller (typically the `=node:Name` atom or
+    ///   `nonode@nohost` for non-distributed nodes).
+    /// - `creation = 1` (not 0): the dump records post-restart pids; using 1
+    ///   keeps crashdump-origin pids distinguishable from live local-encoding
+    ///   pids (which carry `creation = 0` on OTP's
+    ///   `DFLAG_LOCAL_EXT`/`DFLAG_ETS_COMPRESSED` fast path). ADR 0012
+    ///   permits any creation value.
+    ///
+    /// Returns `None` if `text` does not match the expected shape
+    /// (`<digits.digits.digits>`, no whitespace, no extra content).
+    pub fn from_crashdump_text(text: &str, local_node: Atom) -> Option<Self> {
+        // Must start with '<' and end with '>'.
+        let inner = text.strip_prefix('<')?.strip_suffix('>')?;
+        // Split on '.', expect exactly three components.
+        let mut parts = inner.splitn(4, '.');
+        let _node_index: u32 = parts.next()?.parse().ok()?;
+        let id: u32 = parts.next()?.parse().ok()?;
+        let serial: u32 = parts.next()?.parse().ok()?;
+        // Ensure there is no fourth component (no extra dots).
+        if parts.next().is_some() {
+            return None;
+        }
+        Some(Self::new(local_node, id, serial, 1))
+    }
+
     /// The originating node's atom.
     pub fn node(&self) -> &Atom {
         &self.node

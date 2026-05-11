@@ -104,6 +104,99 @@ fn pid_ord_equal_fields_equal() {
 }
 
 // ---------------------------------------------------------------------------
+// Pid::from_crashdump_text tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn from_crashdump_text_valid_typical() {
+    // Canonical local pid form from erl_crash.dump: <0.42.0>
+    let node = atom("nonode@nohost");
+    let pid = Pid::from_crashdump_text("<0.42.0>", node.clone()).expect("valid pid text");
+    assert_eq!(pid.node(), &node);
+    assert_eq!(pid.id(), 42);
+    assert_eq!(pid.serial(), 0);
+    // creation = 1 per the rizer-crashdump convention (post-restart sentinel).
+    assert_eq!(pid.creation(), 1);
+}
+
+#[test]
+fn from_crashdump_text_non_zero_node_index_discarded() {
+    // Node index slot is discarded regardless of its value.
+    let node = atom("somenode@host");
+    let pid = Pid::from_crashdump_text("<5.100.3>", node.clone()).expect("valid pid text");
+    assert_eq!(pid.id(), 100);
+    assert_eq!(pid.serial(), 3);
+    assert_eq!(pid.node(), &node);
+}
+
+#[test]
+fn from_crashdump_text_max_u32_components() {
+    let node = atom("nonode@nohost");
+    let text = format!("<0.{}.{}>", u32::MAX, u32::MAX);
+    let pid = Pid::from_crashdump_text(&text, node.clone()).expect("max u32 components accepted");
+    assert_eq!(pid.id(), u32::MAX);
+    assert_eq!(pid.serial(), u32::MAX);
+}
+
+#[test]
+fn from_crashdump_text_missing_angle_brackets_rejected() {
+    let node = atom("nonode@nohost");
+    assert!(Pid::from_crashdump_text("0.42.0", node).is_none());
+}
+
+#[test]
+fn from_crashdump_text_only_open_bracket_rejected() {
+    let node = atom("nonode@nohost");
+    assert!(Pid::from_crashdump_text("<0.42.0", node).is_none());
+}
+
+#[test]
+fn from_crashdump_text_only_close_bracket_rejected() {
+    let node = atom("nonode@nohost");
+    assert!(Pid::from_crashdump_text("0.42.0>", node).is_none());
+}
+
+#[test]
+fn from_crashdump_text_wrong_segment_count_two_rejected() {
+    let node = atom("nonode@nohost");
+    assert!(Pid::from_crashdump_text("<0.42>", node).is_none());
+}
+
+#[test]
+fn from_crashdump_text_wrong_segment_count_four_rejected() {
+    // Four dot-separated components is too many.
+    let node = atom("nonode@nohost");
+    assert!(Pid::from_crashdump_text("<0.42.0.1>", node).is_none());
+}
+
+#[test]
+fn from_crashdump_text_non_numeric_component_rejected() {
+    let node = atom("nonode@nohost");
+    assert!(Pid::from_crashdump_text("<0.abc.0>", node).is_none());
+}
+
+#[test]
+fn from_crashdump_text_with_whitespace_rejected() {
+    let node = atom("nonode@nohost");
+    assert!(Pid::from_crashdump_text("<0. 42.0>", node.clone()).is_none());
+    assert!(Pid::from_crashdump_text("<0.42.0> ", node).is_none());
+}
+
+#[test]
+fn from_crashdump_text_empty_string_rejected() {
+    let node = atom("nonode@nohost");
+    assert!(Pid::from_crashdump_text("", node).is_none());
+}
+
+#[test]
+fn from_crashdump_text_overflow_component_rejected() {
+    // Value exceeding u32::MAX should fail.
+    let node = atom("nonode@nohost");
+    let text = format!("<0.{}.0>", u64::from(u32::MAX) + 1);
+    assert!(Pid::from_crashdump_text(&text, node).is_none());
+}
+
+// ---------------------------------------------------------------------------
 // Port tests
 // ---------------------------------------------------------------------------
 

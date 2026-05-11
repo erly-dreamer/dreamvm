@@ -60,6 +60,11 @@ Identity types and their construction / conversion helpers:
   `id() -> u32`, `serial() -> u32`, `creation() -> u32`. Producer
   crates widen narrower legacy encodings (`PID_EXT` tag 103) before
   constructing; this crate carries only the canonical form.
+  Crash-dump constructor: `Pid::from_crashdump_text(text: &str,
+  local_node: Atom) -> Option<Self>` parses `<NodeIndex.Id.Serial>`
+  text from `erl_crash.dump` files; discards the node-index slot,
+  uses the caller-supplied `local_node` atom, and sets `creation = 1`
+  (the rizer-crashdump convention -- see Notes section).
 - **`Port`** -- canonical OTP-26 `V4_PORT_EXT` shape (tag 120).
   Fields private; construct via `Port::new(node: Atom, id: u64,
   creation: u32) -> Self`. All creation values including 0 are
@@ -400,17 +405,18 @@ enforced on deserialize.
    neutral. Tracked upstream as
    `~/projects/rizer-tools/docs/tools/rizer-crashdump/upstream-wishlist.md`
    SYM-001.
-2. **Pid construction from crash-dump text.** Crash dumps emit
-   pids as `<0.id.serial>` with no node atom and no creation;
-   `rizer-crashdump` synthesises `creation = 1` and uses the
-   detected `=node:Name` (or `nonode@nohost`) for the node.
-   Whether to expose a `Pid::from_crashdump_text(s, local_node)`
-   convenience constructor here, or keep the parsing inside
-   `rizer-crashdump`'s pid_port module, is open. Today the
-   convention is documented inside `rizer-crashdump`; lifting
-   it to `rizer-symbols` would commit `rizer-symbols` to a
-   crashdump-specific shape that doesn't necessarily belong
-   in a foundation crate. Tracked as wishlist SYM-002.
+2. **Pid construction from crash-dump text.** Resolved:
+   `Pid::from_crashdump_text(text, local_node)` added. Parses
+   `<NodeIndex.Id.Serial>` from crash-dump text; discards the
+   node-index slot; sets `creation = 1`. Rationale for
+   `creation = 1` (not 0): crash dumps record post-restart
+   pids; using 1 keeps crashdump-origin pids distinguishable
+   from live local-encoding pids (OTP emits `creation = 0` on
+   its `DFLAG_LOCAL_EXT`/`DFLAG_ETS_COMPRESSED` fast path).
+   The convention is now documented in code rather than as
+   tribal knowledge inside `rizer-crashdump`'s pid_port module.
+   ADR 0012 permits any creation value. Original question
+   tracked as SYM-002 in the rizer-tools wishlist.
 
 ## Notes on design choices
 
