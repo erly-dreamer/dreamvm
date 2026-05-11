@@ -1,3 +1,5 @@
+//! Criterion benchmarks for `rizer_crashdump::from_bytes`.
+
 use criterion::{Criterion, criterion_group, criterion_main};
 
 /// Build a synthetic crash dump of approximately the requested size.

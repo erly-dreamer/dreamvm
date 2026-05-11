@@ -42,6 +42,21 @@ pub use types::{
 
 use std::str::FromStr;
 
+/// Return `true` if `bytes` looks like an OTP crash dump.
+///
+/// Checks that the input starts with the mandatory `=erl_crash_dump:`
+/// section tag that the emitter writes unconditionally
+/// (`erts/emulator/beam/erl_init.c`). The check is byte-level and
+/// never allocates; it inspects only the first 16 bytes.
+///
+/// False positives are bugs. False negatives on edge inputs (e.g. a
+/// dump whose first bytes were corrupted) are acceptable.
+///
+/// This function never panics, even on empty input.
+pub fn probe(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"=erl_crash_dump:")
+}
+
 /// Parse a crash dump from raw bytes.
 ///
 /// Returns a [`CrashDump`] value whose lifetime is bound to `bytes`. The

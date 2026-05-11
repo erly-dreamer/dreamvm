@@ -55,9 +55,14 @@ index of all other sections (with raw bodies for consumer
 post-processing), and a typed `CrashDumpError` for malformed
 input.
 
-### Input shape
+### Public API
 
 ```text
+/// Cheap format probe per ADR 0018. Returns `true` when `bytes`
+/// starts with the mandatory `=erl_crash_dump:` sentinel. Never
+/// allocates; inspects only the first 16 bytes.
+pub fn probe(bytes: &[u8]) -> bool;
+
 pub fn from_bytes(bytes: &[u8]) -> Result<CrashDump<'_>, CrashDumpError>;
 ```
 

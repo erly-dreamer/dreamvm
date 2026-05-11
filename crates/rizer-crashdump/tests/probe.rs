@@ -1,0 +1,64 @@
+//! Tests for `rizer_crashdump::probe`.
+//!
+//! Covers: positive (real fixture), negative (bytes from a different
+//! format family), and edge (empty / too short).
+
+const MINIMAL_DUMP: &[u8] = include_bytes!("fixtures/minimal.dump");
+
+/// A snippet of ETF bytes (ETF version magic 0x83 followed by a
+/// SMALL_TUPLE_EXT tag 0x68). These are the opening bytes of an
+/// ETF-family file (e.g. rizer-cprof output).
+const ETF_HEADER: &[u8] = &[0x83, 0x68, 0x02];
+
+/// Opening bytes of an eprof analysis file (column header line).
+const EPROF_HEADER: &[u8] = b"FUNCTION   CALLS        %  TIME  [uS / CALLS]\n";
+
+// ---------------------------------------------------------------------------
+// Positive
+// ---------------------------------------------------------------------------
+
+#[test]
+fn probe_returns_true_for_real_crashdump_fixture() {
+    assert!(rizer_crashdump::probe(MINIMAL_DUMP));
+}
+
+// ---------------------------------------------------------------------------
+// Negative -- different format families
+// ---------------------------------------------------------------------------
+
+#[test]
+fn probe_returns_false_for_etf_bytes() {
+    assert!(!rizer_crashdump::probe(ETF_HEADER));
+}
+
+#[test]
+fn probe_returns_false_for_eprof_column_header() {
+    assert!(!rizer_crashdump::probe(EPROF_HEADER));
+}
+
+#[test]
+fn probe_returns_false_for_beam_iff_magic() {
+    // IFF BEAM magic: FOR1....BEAM
+    let beam_magic = b"FOR1\x00\x00\x00\x10BEAM";
+    assert!(!rizer_crashdump::probe(beam_magic));
+}
+
+// ---------------------------------------------------------------------------
+// Edge
+// ---------------------------------------------------------------------------
+
+#[test]
+fn probe_returns_false_for_empty_bytes() {
+    assert!(!rizer_crashdump::probe(b""));
+}
+
+#[test]
+fn probe_returns_false_for_prefix_shorter_than_magic() {
+    // Only the first 8 bytes of the magic -- not the full sentinel.
+    assert!(!rizer_crashdump::probe(b"=erl_cra"));
+}
+
+#[test]
+fn probe_returns_false_for_wrong_sentinel() {
+    assert!(!rizer_crashdump::probe(b"=erl_crash_dump_WRONG:"));
+}
