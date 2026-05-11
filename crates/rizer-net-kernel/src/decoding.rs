@@ -8,7 +8,7 @@
 //!
 //! All three BIFs have distinct wire shapes; no decoder aliasing.
 
-use rizer_etf::{Term, describe_term};
+use rizer_etf::{Term, etf_map_get_atom_strict};
 use rizer_symbols::Atom;
 
 use crate::error::NetKernelError;
@@ -72,10 +72,16 @@ pub fn parse_get_state_reply(term: Term, call: &'static str) -> Result<DistState
         }
     };
 
-    let started = map_get_atom(&pairs, "started").ok_or(NetKernelError::MissingStateKey {
-        call,
-        key: "started",
-    })?;
+    let started = etf_map_get_atom_strict(&pairs, "started")
+        .map_err(|got| NetKernelError::DecodeState {
+            call,
+            field: "started",
+            got,
+        })?
+        .ok_or(NetKernelError::MissingStateKey {
+            call,
+            key: "started",
+        })?;
 
     let started_kind = match started.as_str() {
         "static" => StartedKind::Static,
@@ -85,7 +91,7 @@ pub fn parse_get_state_reply(term: Term, call: &'static str) -> Result<DistState
             return Err(NetKernelError::DecodeState {
                 call,
                 field: "started",
-                got: describe_term(&Term::Atom(started)),
+                got: rizer_etf::describe_term(&Term::Atom(started)),
             });
         }
     };
@@ -107,28 +113,20 @@ pub fn parse_get_state_reply(term: Term, call: &'static str) -> Result<DistState
     // has connected yet, OTP puts the atom `undefined` in the map; we
     // preserve it as-is (net_kernel.erl lines 1330-1332). Non-atom values
     // are a decoder error -- we do not coerce them.
-    let name = map_get_atom(&pairs, "name")
-        .map(Ok)
-        .or_else(|| {
-            // Key is present but not an atom: look up the raw term and fail.
-            pairs.iter().find_map(|(k, v)| {
-                if let Term::Atom(ka) = k
-                    && ka.as_str() == "name"
-                {
-                    Some(Err(NetKernelError::DecodeState {
-                        call,
-                        field: "name",
-                        got: describe_term(v),
-                    }))
-                } else {
-                    None
-                }
-            })
-        })
-        .transpose()?;
+    let name =
+        etf_map_get_atom_strict(&pairs, "name").map_err(|got| NetKernelError::DecodeState {
+            call,
+            field: "name",
+            got,
+        })?;
 
-    let name_type_atom =
-        map_get_atom(&pairs, "name_type").ok_or(NetKernelError::MissingStateKey {
+    let name_type_atom = etf_map_get_atom_strict(&pairs, "name_type")
+        .map_err(|got| NetKernelError::DecodeState {
+            call,
+            field: "name_type",
+            got,
+        })?
+        .ok_or(NetKernelError::MissingStateKey {
             call,
             key: "name_type",
         })?;
@@ -139,13 +137,18 @@ pub fn parse_get_state_reply(term: Term, call: &'static str) -> Result<DistState
             return Err(NetKernelError::DecodeState {
                 call,
                 field: "name_type",
-                got: describe_term(&Term::Atom(name_type_atom)),
+                got: rizer_etf::describe_term(&Term::Atom(name_type_atom)),
             });
         }
     };
 
-    let name_domain_atom =
-        map_get_atom(&pairs, "name_domain").ok_or(NetKernelError::MissingStateKey {
+    let name_domain_atom = etf_map_get_atom_strict(&pairs, "name_domain")
+        .map_err(|got| NetKernelError::DecodeState {
+            call,
+            field: "name_domain",
+            got,
+        })?
+        .ok_or(NetKernelError::MissingStateKey {
             call,
             key: "name_domain",
         })?;
@@ -156,7 +159,7 @@ pub fn parse_get_state_reply(term: Term, call: &'static str) -> Result<DistState
             return Err(NetKernelError::DecodeState {
                 call,
                 field: "name_domain",
-                got: describe_term(&Term::Atom(name_domain_atom)),
+                got: rizer_etf::describe_term(&Term::Atom(name_domain_atom)),
             });
         }
     };
@@ -220,22 +223,4 @@ pub fn parse_get_net_ticktime_reply(
         call,
         term: Box::new(term),
     })
-}
-
-// ---------------------------------------------------------------------------
-// Internal helpers
-// ---------------------------------------------------------------------------
-
-/// Look up a key in an ETF map by atom name, returning the atom value if
-/// both the key and value are atoms.
-fn map_get_atom(pairs: &[(Term, Term)], key: &str) -> Option<Atom> {
-    for (k, v) in pairs {
-        if let Term::Atom(ka) = k
-            && ka.as_str() == key
-            && let Term::Atom(va) = v
-        {
-            return Some(va.clone());
-        }
-    }
-    None
 }

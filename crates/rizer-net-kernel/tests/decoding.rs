@@ -248,6 +248,53 @@ fn get_state_non_atom_name_value_is_decode_state() {
     );
 }
 
+#[test]
+fn get_state_non_atom_started_value_is_decode_state() {
+    // started => SmallInteger(42) must surface as DecodeState, not
+    // MissingStateKey. Previously, map_get_atom collapsed absent and
+    // wrong-type into None, so a non-atom value was misclassified.
+    let reply = Term::Map(vec![(atom_term("started"), Term::SmallInteger(42))]);
+    let err = parse_get_state_reply(reply, GET_STATE).expect_err("should fail");
+    assert!(
+        matches!(err, NetKernelError::DecodeState { field, .. } if field == "started"),
+        "expected DecodeState(started), got {err:?}"
+    );
+}
+
+#[test]
+fn get_state_non_atom_name_type_value_is_decode_state() {
+    // name_type => SmallInteger(42) must surface as DecodeState, not
+    // MissingStateKey. Regression for the absent-vs-wrong-type conflation.
+    let reply = Term::Map(vec![
+        (atom_term("started"), atom_term("static")),
+        (atom_term("name"), atom_term("peer@host")),
+        (atom_term("name_type"), Term::SmallInteger(42)),
+        (atom_term("name_domain"), atom_term("shortnames")),
+    ]);
+    let err = parse_get_state_reply(reply, GET_STATE).expect_err("should fail");
+    assert!(
+        matches!(err, NetKernelError::DecodeState { field, .. } if field == "name_type"),
+        "expected DecodeState(name_type), got {err:?}"
+    );
+}
+
+#[test]
+fn get_state_non_atom_name_domain_value_is_decode_state() {
+    // name_domain => SmallInteger(42) must surface as DecodeState, not
+    // MissingStateKey. Regression for the absent-vs-wrong-type conflation.
+    let reply = Term::Map(vec![
+        (atom_term("started"), atom_term("static")),
+        (atom_term("name"), atom_term("peer@host")),
+        (atom_term("name_type"), atom_term("static")),
+        (atom_term("name_domain"), Term::SmallInteger(42)),
+    ]);
+    let err = parse_get_state_reply(reply, GET_STATE).expect_err("should fail");
+    assert!(
+        matches!(err, NetKernelError::DecodeState { field, .. } if field == "name_domain"),
+        "expected DecodeState(name_domain), got {err:?}"
+    );
+}
+
 // ===========================================================================
 // get_net_ticktime
 // ===========================================================================

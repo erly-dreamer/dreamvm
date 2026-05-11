@@ -6,6 +6,7 @@
 //! rule in `docs/stewardship/simplicity.md`.
 
 use crate::term::{BigInt, Sign, Term};
+use rizer_symbols::Atom;
 
 // ---------------------------------------------------------------------------
 // TermDescription
@@ -91,6 +92,37 @@ pub fn describe_term(t: &Term) -> TermDescription {
         },
         _ => TermDescription::OtherShape,
     }
+}
+
+// ---------------------------------------------------------------------------
+// etf_map_get_atom_strict
+// ---------------------------------------------------------------------------
+
+/// Look up `key` in an atom-keyed ETF map, distinguishing key-absent from
+/// wrong-type-value.
+///
+/// - `Ok(None)` -- no pair whose key is an atom matching `key`.
+/// - `Ok(Some(atom))` -- key present and value is an atom.
+/// - `Err(TermDescription)` -- key present but value is not an atom.
+///   Carries `describe_term(value)` for diagnostic messages.
+///
+/// Non-atom keys in `pairs` are skipped; only `Term::Atom(k)` with
+/// `k.as_str() == key` is considered a match.
+pub fn etf_map_get_atom_strict(
+    pairs: &[(Term, Term)],
+    key: &str,
+) -> Result<Option<Atom>, TermDescription> {
+    for (k, v) in pairs {
+        if let Term::Atom(ka) = k
+            && ka.as_str() == key
+        {
+            return match v {
+                Term::Atom(va) => Ok(Some(va.clone())),
+                other => Err(describe_term(other)),
+            };
+        }
+    }
+    Ok(None)
 }
 
 // ---------------------------------------------------------------------------
@@ -253,6 +285,65 @@ mod tests {
         assert_eq!(TermDescription::Pid.to_string(), "pid");
         assert_eq!(TermDescription::Port.to_string(), "port");
         assert_eq!(TermDescription::OtherShape.to_string(), "other term shape");
+    }
+
+    // ---- etf_map_get_atom_strict ----
+
+    #[test]
+    fn map_get_atom_strict_empty_pairs_is_ok_none() {
+        let result = etf_map_get_atom_strict(&[], "started");
+        assert_eq!(result, Ok(None));
+    }
+
+    #[test]
+    fn map_get_atom_strict_key_absent_other_keys_present_is_ok_none() {
+        let pairs = vec![
+            (
+                Term::Atom(known_atom("name")),
+                Term::Atom(known_atom("peer@host")),
+            ),
+            (
+                Term::Atom(known_atom("name_type")),
+                Term::Atom(known_atom("static")),
+            ),
+        ];
+        let result = etf_map_get_atom_strict(&pairs, "started");
+        assert_eq!(result, Ok(None));
+    }
+
+    #[test]
+    fn map_get_atom_strict_key_present_value_atom_is_ok_some() {
+        let pairs = vec![(
+            Term::Atom(known_atom("started")),
+            Term::Atom(known_atom("static")),
+        )];
+        let result = etf_map_get_atom_strict(&pairs, "started");
+        assert_eq!(result, Ok(Some(known_atom("static"))));
+    }
+
+    #[test]
+    fn map_get_atom_strict_key_present_value_integer_is_err() {
+        let pairs = vec![(Term::Atom(known_atom("started")), Term::SmallInteger(42))];
+        let result = etf_map_get_atom_strict(&pairs, "started");
+        assert_eq!(result, Err(TermDescription::Integer(42)));
+    }
+
+    #[test]
+    fn map_get_atom_strict_key_present_value_pid_is_err() {
+        let node = known_atom("nonode@nohost");
+        let pid = Pid::new(node, 0, 0, 1);
+        let pairs = vec![(Term::Atom(known_atom("started")), Term::Pid(pid))];
+        let result = etf_map_get_atom_strict(&pairs, "started");
+        assert_eq!(result, Err(TermDescription::Pid));
+    }
+
+    #[test]
+    fn map_get_atom_strict_non_atom_key_in_pairs_is_skipped() {
+        // Integer key that happens to have a matching-looking value must not
+        // be returned; only Term::Atom keys are considered.
+        let pairs = vec![(Term::SmallInteger(99), Term::Atom(known_atom("static")))];
+        let result = etf_map_get_atom_strict(&pairs, "99");
+        assert_eq!(result, Ok(None));
     }
 
     // ---- term_to_u64 ----

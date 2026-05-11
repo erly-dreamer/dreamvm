@@ -26,4 +26,4 @@ pub use term::{
     BigInt, BitBinary, EtfFloat, Export, InvalidBitCountError, NewFun, NonFiniteFloatError, Sign,
     Term,
 };
-pub use term_shape::{TermDescription, describe_term, term_to_u64};
+pub use term_shape::{TermDescription, describe_term, etf_map_get_atom_strict, term_to_u64};
