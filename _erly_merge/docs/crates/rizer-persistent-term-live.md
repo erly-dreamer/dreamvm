@@ -58,9 +58,10 @@ What this crate adds on top of the codec:
 - **Sans-io codec.** Encoders, decoders, typed shapes, and the codec error
   type all live in `rizer-persistent-term`. Adding any of those here would
   re-introduce the conflation ADR 0017 split apart.
-- **Mutating operations.** `put/2`, `erase/0`, `erase/1` are out of domain
-  for a read-only query crate. A future `rizer-persistent-term-control`
-  earns its place when a consumer profile surfaces.
+- **Mutating operations.** `put/2` and `erase/1` are out of domain for a
+  read-only query crate. A future `rizer-persistent-term-control` earns its
+  place when a consumer profile surfaces.
+- **`put_new/2`.** OTP-28.4+ only; mutating. Out of domain on both axes.
 - **Wire-format hardening / DoS resistance.** Per the trust model: this crate
   trusts its peer is cookie-authenticated. Adversarial-input handling is not
   a goal.

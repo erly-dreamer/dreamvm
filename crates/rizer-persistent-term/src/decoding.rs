@@ -70,9 +70,9 @@ pub fn parse_get_all_reply(
 /// Decode one `{Key, Value}` 2-tuple from the `get/0` reply list.
 fn decode_kv_tuple(elem: Term, call: &'static str) -> Result<(Term, Term), PersistentTermError> {
     match elem {
-        Term::Tuple(ref fields) if fields.len() == 2 => {
-            let key = fields[0].clone();
-            let value = fields[1].clone();
+        Term::Tuple(mut fields) if fields.len() == 2 => {
+            let value = fields.pop().unwrap(); // safe: len == 2 guard above
+            let key = fields.pop().unwrap();
             Ok((key, value))
         }
         other => Err(PersistentTermError::UnexpectedReply {

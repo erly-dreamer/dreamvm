@@ -165,8 +165,8 @@ re-surfaces all three variants verbatim and adds four live-only variants
   the four live-only error variants live in `rizer-persistent-term-live`.
   ADR 0017 split that surface out so the sans-io property is preserved by
   construction.
-- **Mutating operations.** `put/2`, `erase/1`, and `erase/0` are mutating
-  operations. This is a read-only query crate; mutations belong to a future
+- **Mutating operations.** `put/2` and `erase/1` are mutating operations.
+  This is a read-only query crate; mutations belong to a future
   `rizer-persistent-term-control` earned by a consumer profile that does not
   yet exist.
 - **`put_new/2`.** OTP-28.4+ only; mutating. Out of domain on both axes.
