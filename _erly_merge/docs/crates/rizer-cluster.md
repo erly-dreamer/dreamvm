@@ -477,6 +477,15 @@ adapter.
    Cluster depends on the sans-io codecs directly; the
    `rizer-erldist-blocking` transitive bloat dissolves by
    construction. Kept here for the audit trail.
+8. **`cluster::ets` is the unconsolidated tail.** The other three
+   cluster submodules (`app`, `process`, `system`) delegate to
+   sans-io codec siblings per ADR 0017. `cluster::ets` still
+   carries its own `EtsInfoKey` / `EtsTableId` / `EtsInfo` types
+   and decoders because no `rizer-ets` codec crate exists yet.
+   **Trigger to act:** when `rizer-ets` lands as a phase-9.5 pair
+   (sans-io codec + `-live`), `cluster::ets` joins the same
+   delegation pattern and consolidates the type duplication.
+   Until then, the local types stand.
 
 ## Notes on design choices
 
