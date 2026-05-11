@@ -269,17 +269,18 @@ is added in a future release (to match the format-crate pattern), an
   - latin-1 / non-ASCII body characters preserved
 - Real-fixture tests against committed `.erl` files
   under `crates/rizer-edoc/tests/fixtures/`:
-  - `recon_recon.erl` (copied from ferd/recon via
-    `cargo xtask gen-edoc-fixtures`): a production
-    Erlang library that uses legacy `%% @tag` EDoc
-    throughout -- @doc, @deprecated, @equiv, @private,
-    @todo across 35 sections / 37 tags. Exercises the
-    scanner against real production-shaped comment
-    blocks and verifies the triple-percent module
-    banner is correctly skipped.
+  - hand-rolled `comprehensive_edoc.erl`: ~38 sections,
+    153 tags across 17 distinct tag names -- @doc,
+    @deprecated, @equiv, @private, @todo, @spec, @param,
+    @returns/@return (alias), @author, @since, @see,
+    @throws, @hidden, @version, @made_up (Unknown),
+    bare TODO: shorthand. Verifies triple-percent banner
+    is correctly skipped. Maintain manually.
   - hand-rolled `simple_edoc.erl` exercising the
     full tag vocabulary
-  Fixtures regenerate via `cargo xtask gen-edoc-fixtures`.
+  Both fixtures are committed and maintained manually;
+  `cargo xtask gen-edoc-fixtures` reports this and exits
+  cleanly (no ~/github/ deps needed).
 - Layer 3 entry in `crates/xtask/src/main.rs::layer_map`.
 - All five workspace gates green.
 - Scope-doc Status set to `ready`; per-crate at-a-glance

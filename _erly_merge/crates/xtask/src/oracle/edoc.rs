@@ -1,91 +1,35 @@
 //! EDoc fixtures (rizer-edoc source corpus)
 //!
-//! Copies third-party Erlang source files into
-//! `crates/rizer-edoc/tests/fixtures/`. No OTP toolchain invocation required
-//! -- the command copies text files directly from local clones under ~/github/.
+//! All rizer-edoc fixtures are hand-rolled and committed directly under
+//! `crates/rizer-edoc/tests/fixtures/`:
 //!
-//! - `~/github/ferd/recon/src/recon.erl` -> `recon_recon.erl`
-//!   Fred Hebert's recon library. Uses legacy `%% @tag` EDoc throughout:
-//!   @doc, @deprecated, @equiv, @private, @todo across 35 comment blocks.
+//!   - `simple_edoc.erl`: covers the full tag vocabulary; maintain manually.
+//!   - `comprehensive_edoc.erl`: broad tag coverage across ~38 sections;
+//!     includes @doc, @deprecated, @equiv, @private, @todo, @spec, @type,
+//!     @param, @returns/@return, @author, @since, @see, @throws, @hidden,
+//!     @version, one @made_up Unknown, and a bare TODO: shorthand.
+//!     Maintain manually.
 //!
-//! - Hand-rolled `simple_edoc.erl` is committed under
-//!   `crates/rizer-edoc/tests/fixtures/` and is NOT overwritten by this
-//!   command; it lives only in the repo and must be maintained manually.
+//! The former third-party fixture (recon_recon.erl from ferd/recon) was
+//! replaced with the hand-rolled comprehensive_edoc.erl. External ~/github/
+//! directory deps are not acceptable for example fixtures.
 //!
-//! Note: the former OTP stdlib fixtures (lists.erl, gen_server.erl) were
-//! dropped because OTP 27+ migrated those files to `-doc` attributes, leaving
-//! zero legacy EDoc tags and making them empty-result non-tests.
-
-use std::fs;
-
-use super::shared::xtask_dir;
-
-struct EdocFixture {
-    dest_name: &'static str,
-    /// Path relative to ~/github/.
-    github_rel_path: &'static str,
-}
-
-const EDOC_FIXTURES: &[EdocFixture] = &[EdocFixture {
-    dest_name: "recon_recon.erl",
-    github_rel_path: "ferd/recon/src/recon.erl",
-}];
+//! The former OTP stdlib fixtures (lists.erl, gen_server.erl) were dropped:
+//! OTP 27+ migrated those files to `-doc` attributes, so the scanner returns
+//! 0 sections for them -- no tag content to assert against.
 
 /// Copy third-party `.erl` fixtures into the rizer-edoc test fixtures
 /// directory.
 ///
-/// The hand-crafted `simple_edoc.erl` fixture is not touched.
+/// All rizer-edoc fixtures are now hand-rolled and committed; there is nothing
+/// to auto-regenerate. This command is kept for symmetry with other `gen-*`
+/// xtask commands.
 pub fn gen_edoc_fixtures() -> Result<(), String> {
-    let xtask_dir = xtask_dir();
-    let workspace_root = xtask_dir
-        .parent()
-        .and_then(|p| p.parent())
-        .ok_or_else(|| {
-            "could not determine workspace root from xtask CARGO_MANIFEST_DIR".to_string()
-        })?
-        .to_path_buf();
-
-    let fixtures_dest = workspace_root.join("crates/rizer-edoc/tests/fixtures");
-
-    let home =
-        std::env::var("HOME").map_err(|_| "HOME environment variable not set".to_string())?;
-    let github_root = std::path::PathBuf::from(home).join("github");
-
-    if !github_root.exists() {
-        return Err(format!(
-            "~/github/ not found at {}; ensure repo clones are present",
-            github_root.display()
-        ));
-    }
-
-    fs::create_dir_all(&fixtures_dest)
-        .map_err(|e| format!("creating {}: {e}", fixtures_dest.display()))?;
-
-    let mut count = 0usize;
-    for fixture in EDOC_FIXTURES {
-        let src = github_root.join(fixture.github_rel_path);
-        let dest = fixtures_dest.join(fixture.dest_name);
-
-        if !src.exists() {
-            return Err(format!(
-                "fixture source not found: {}; clone ferd/recon into ~/github/",
-                src.display()
-            ));
-        }
-
-        let content =
-            fs::read_to_string(&src).map_err(|e| format!("reading {}: {e}", src.display()))?;
-
-        fs::write(&dest, &content).map_err(|e| format!("writing {}: {e}", dest.display()))?;
-
-        eprintln!("copied {} -> {}", src.display(), dest.display());
-        count += 1;
-    }
-
+    eprintln!("rizer-edoc: no auto-regenerated fixtures.");
     eprintln!(
-        "wrote {count} edoc fixture(s) to {}",
-        fixtures_dest.display()
+        "All rizer-edoc fixtures are hand-rolled and committed: \
+         simple_edoc.erl, comprehensive_edoc.erl."
     );
-    eprintln!("note: simple_edoc.erl is hand-crafted and not regenerated here");
+    eprintln!("Edit them directly under crates/rizer-edoc/tests/fixtures/.");
     Ok(())
 }
