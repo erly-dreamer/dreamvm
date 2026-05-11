@@ -70,11 +70,6 @@ one that links the old.
   own wire format or behavioural divergence from upstream.
   Promotes a pattern that lived in scope-doc precedent and a
   roadmap note into the durable record.
-- [0020](0020-streaming-resync-iterators.md) -- Streaming resync
-  iterators for binary-framed trace crates (`rizer-trace-events`,
-  `rizer-fprof`). Three-variant `StreamItem<E>` enum; byte-level
-  resync scanner on framing loss; convenience eager APIs unchanged;
-  async composition remains the caller's concern.
 - [0017](0017-phase-9.5-sans-io-live-split.md) -- Phase-9.5
   BIF-query wrappers ship as a sans-io codec crate plus a
   `-live` sibling that adds the I/O drive loop. Preserves the
@@ -92,6 +87,11 @@ one that links the old.
   `rizer-trace-events::Mfa`, `rizer-process-info::Mfa`) into
   `pub use` aliases. `MfaArgs` stays in `rizer-trace-events`;
   boot-script and crashdump MFA shapes are out of domain.
+- [0020](0020-streaming-resync-iterators.md) -- Streaming resync
+  iterators for binary-framed trace crates (`rizer-trace-events`,
+  `rizer-fprof`). Three-variant `StreamItem<E>` enum; byte-level
+  resync scanner on framing loss; convenience eager APIs unchanged;
+  async composition remains the caller's concern.
 
 ## Format
 
