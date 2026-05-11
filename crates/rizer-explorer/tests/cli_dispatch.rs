@@ -1,18 +1,16 @@
-//! Dispatch-layer tests using `FakeAdapter`.
+//! Dispatch-layer tests using the harness `MockAdapter`.
 //!
-//! Uses the `test-helpers` feature to access `rizer_explorer::testing`.
 //! Run with:
-//!   cargo test -p rizer-explorer --test cli_dispatch --features test-helpers
+//!   cargo test -p rizer-explorer --test cli_dispatch
 
 use std::io::Write;
 use std::time::Duration;
 
 use rizer_cluster::Session;
 use rizer_etf::Term;
+use rizer_otp_harness::mock::MockAdapter;
 use rizer_rpc::{LocalCaller, Rpc};
 use rizer_symbols::{Atom, NodeName, Pid};
-
-use rizer_explorer::testing::FakeAdapter;
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -75,7 +73,7 @@ fn process_list_renders_pids() {
     let pid = test_pid();
     let reply = make_list(vec![Term::Pid(pid)]);
 
-    let mut fake = FakeAdapter::new(vec![reply]);
+    let (mut fake, _sent) = MockAdapter::new(vec![reply]);
     let mut rpc = make_rpc();
     let mut out: Vec<u8> = Vec::new();
 
@@ -99,7 +97,7 @@ fn process_whereis_found() {
     let pid = test_pid();
     let reply = Term::Pid(pid);
 
-    let mut fake = FakeAdapter::new(vec![reply]);
+    let (mut fake, _sent) = MockAdapter::new(vec![reply]);
     let mut rpc = make_rpc();
     let mut out: Vec<u8> = Vec::new();
 
@@ -121,7 +119,7 @@ fn process_whereis_found() {
 fn process_whereis_not_found_maps_to_exit_3() {
     let reply = Term::Atom(atom("undefined"));
 
-    let mut fake = FakeAdapter::new(vec![reply]);
+    let (mut fake, _sent) = MockAdapter::new(vec![reply]);
     let mut rpc = make_rpc();
 
     let mut session = Session::new(&mut rpc, &mut fake);
@@ -140,7 +138,7 @@ fn process_whereis_not_found_maps_to_exit_3() {
 fn process_is_alive_true_exits_success() {
     let reply = Term::Atom(atom("true"));
 
-    let mut fake = FakeAdapter::new(vec![reply]);
+    let (mut fake, _sent) = MockAdapter::new(vec![reply]);
     let mut rpc = make_rpc();
     let mut session = Session::new(&mut rpc, &mut fake);
     let alive = session.is_alive(test_pid(), timeout()).expect("is_alive");
@@ -151,7 +149,7 @@ fn process_is_alive_true_exits_success() {
 fn process_is_alive_false_maps_to_exit_3() {
     let reply = Term::Atom(atom("false"));
 
-    let mut fake = FakeAdapter::new(vec![reply]);
+    let (mut fake, _sent) = MockAdapter::new(vec![reply]);
     let mut rpc = make_rpc();
     let mut session = Session::new(&mut rpc, &mut fake);
     let alive = session.is_alive(test_pid(), timeout()).expect("is_alive");
@@ -172,7 +170,7 @@ fn app_list_returns_entries() {
     );
     let reply = make_list(vec![entry]);
 
-    let mut fake = FakeAdapter::new(vec![reply]);
+    let (mut fake, _sent) = MockAdapter::new(vec![reply]);
     let mut rpc = make_rpc();
     let mut session = Session::new(&mut rpc, &mut fake);
     let apps = session.which_applications(timeout()).expect("which_apps");
@@ -194,7 +192,7 @@ fn system_memory_renders_bytes_format() {
         tuple2(Term::Atom(atom("processes")), int(10_000)),
     ]);
 
-    let mut fake = FakeAdapter::new(vec![reply]);
+    let (mut fake, _sent) = MockAdapter::new(vec![reply]);
     let mut rpc = make_rpc();
     let mut out: Vec<u8> = Vec::new();
     let mut session = Session::new(&mut rpc, &mut fake);
@@ -222,7 +220,7 @@ fn system_memory_renders_bytes_format() {
 fn system_schedulers_value() {
     let reply = int(8);
 
-    let mut fake = FakeAdapter::new(vec![reply]);
+    let (mut fake, _sent) = MockAdapter::new(vec![reply]);
     let mut rpc = make_rpc();
     let mut session = Session::new(&mut rpc, &mut fake);
     let n = session.schedulers_online(timeout()).expect("schedulers");
@@ -240,7 +238,7 @@ fn ets_list_names() {
         Term::Atom(atom("ac_tab")),
     ]);
 
-    let mut fake = FakeAdapter::new(vec![reply]);
+    let (mut fake, _sent) = MockAdapter::new(vec![reply]);
     let mut rpc = make_rpc();
     let mut out: Vec<u8> = Vec::new();
     let mut session = Session::new(&mut rpc, &mut fake);
@@ -270,7 +268,7 @@ fn bad_reply_maps_to_exit_4() {
     // Send a term that should fail the pid-list parser (non-list).
     let reply = Term::Atom(atom("oops_not_a_list"));
 
-    let mut fake = FakeAdapter::new(vec![reply]);
+    let (mut fake, _sent) = MockAdapter::new(vec![reply]);
     let mut rpc = make_rpc();
     let mut session = Session::new(&mut rpc, &mut fake);
     let result = session.process_list(timeout());
@@ -289,7 +287,7 @@ fn timeout_maps_to_exit_1() {
     use rizer_cluster::SessionError;
 
     // No replies in the fake adapter -> poll always returns empty -> timeout.
-    let mut fake = FakeAdapter::new(vec![]);
+    let (mut fake, _sent) = MockAdapter::new(vec![]);
     let mut rpc = make_rpc();
     let mut session = Session::new(&mut rpc, &mut fake);
     // Use a very short timeout so the test doesn't drag.

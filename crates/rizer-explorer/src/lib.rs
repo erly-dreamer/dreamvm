@@ -25,5 +25,3 @@ mod app;
 mod ets;
 mod process;
 mod system;
-
-pub mod testing;

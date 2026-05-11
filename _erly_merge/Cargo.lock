@@ -1457,6 +1457,7 @@ dependencies = [
  "rizer-erldist",
  "rizer-erldist-blocking",
  "rizer-etf",
+ "rizer-otp-harness",
  "rizer-rpc",
  "rizer-symbols",
 ]
