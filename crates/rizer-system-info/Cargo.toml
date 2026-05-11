@@ -7,13 +7,12 @@ publish.workspace = true
 description = "Sans-io codec over erlang:system_info/1, system_flag/2, statistics/1, memory/0,1, and nodes/0,1,2. Pairs with rizer-system-info-live per ADR 0017."
 
 # Layer 4 per crates/xtask/src/main.rs::layer_map. Same-layer DAG over
-# rizer-rpc and rizer-erldist per ADR 0009. Sans-io per ADR 0002.
+# rizer-rpc per ADR 0009. Sans-io per ADR 0002.
 
 [dependencies]
 rizer-symbols = { path = "../rizer-symbols" }
 rizer-etf = { path = "../rizer-etf" }
 rizer-rpc = { path = "../rizer-rpc" }
-rizer-erldist = { path = "../rizer-erldist" }
 thiserror = { workspace = true }
 
 [dev-dependencies]

@@ -21,7 +21,7 @@
 //! behavioural guarantees, performance budget, and test strategy.
 //!
 //! Layer 4 per `crates/xtask/src/main.rs::layer_map`. Same-layer DAG
-//! over `rizer-rpc` and `rizer-erldist` per ADR 0009. Sans-io per
+//! over `rizer-rpc` per ADR 0009. Sans-io per
 //! ADR 0002 (this crate is foundation-tier for the application-BIF
 //! codec).
 

@@ -7,8 +7,8 @@ publish.workspace = true
 description = "Sans-io codec over the application BIF family (which_applications, get_all_env, get_all_key, get_application, get_key). Pairs with rizer-app-runtime-live per ADR 0017."
 
 # Layer 4 per crates/xtask/src/main.rs::layer_map. Same-layer DAG over
-# rizer-rpc and rizer-erldist per ADR 0009. Sans-io per ADR 0002 (this
-# crate is foundation-tier for the application-BIF codec).
+# rizer-rpc per ADR 0009. Sans-io per ADR 0002 (this crate is
+# foundation-tier for the application-BIF codec).
 # See docs/crates/rizer-app-runtime.md for scope, behavioural guarantees,
 # and open questions.
 
@@ -16,7 +16,6 @@ description = "Sans-io codec over the application BIF family (which_applications
 rizer-symbols = { path = "../rizer-symbols" }
 rizer-etf = { path = "../rizer-etf" }
 rizer-rpc = { path = "../rizer-rpc" }
-rizer-erldist = { path = "../rizer-erldist" }
 thiserror = { workspace = true }
 
 [dev-dependencies]
