@@ -30,34 +30,22 @@ See `loop.md` for how to update this file.
 - *Eventually* mostly points at the roadmap; do not duplicate
   the roadmap here.
 
-## Now
+**Tools-unblocking sweep, finishing.** The four ADRs
+(0018 probe / 0019 canonical Mfa / 0020 streaming
+resync / 0021 rizer-dialect) landed; their executions
+shipped across 30+ rizer commits + 5+ rizer-tools
+commits. F-series cleanup tasks (delete dead MfaArgs,
+align dialect rendering, fprof exception test, wishlist
+polish, remaining-6 probes) are the closeout.
 
-**Tools-unblocking sweep, ADR-first.** First non-test
-consumer (`rizer-tools`) surfaced enough cross-cutting
-asks to warrant four ADRs before execution:
-
-- ADR 0018 `probe(bytes: &[u8]) -> bool` convention on
-  every file-reading crate. Bounded cost, mutual
-  exclusion within format families, no full parse.
-- ADR 0019 canonical `rizer-symbols::Mfa` enforcing
-  ADR 0004 retroactively. `FprofMfa` / `EprofMfa` /
-  `CprofMfa` / `rizer-trace-events::Mfa` consolidate.
-- ADR 0020 streaming + resync iterator pattern.
-  `Result<Event, _>` iteration, byte-level resync on
-  framing error, corruption marker as yielded value.
-  Applies to fprof + trace-events parse paths.
-- ADR 0021 new `rizer-dialect` crate (layer 3).
-  `Dialect` enum (`Erlang | Elixir | Gleam`) with
-  formatters for `Pid` / `Port` / `Ref` / `Atom` /
-  `ModuleRef` / `FunctionRef` / `Term`. Replaces
-  per-tool `Dialect` traits (rizer-tools already has
-  one in `rizer-crashdump-engine`).
-
-ADRs draft in parallel as sonnet subagents. Independent
-A-bucket items ship alongside: Hash on rizer-trace-events,
-fprof `exception_from`, `Timestamp::delta_to` + `Ord`,
-`TraceEvent::new(...)` constructors, `CprofModule::hidden_call_count`,
-MSACC-008 (OTP 28 Stats-form) investigation.
+After those land, advance to **`rizer-exdoc`** -- the
+phase-8 Elixir analogue of `rizer-edoc`. Scan `@doc` /
+`@moduledoc` / `@typedoc` / `@spec` module-attribute
+calls via tree-sitter-elixir; produce a typed
+`DocSections` value mirroring `rizer-edoc`'s surface.
+**Deps:** `rizer-source` (Elixir tree-sitter walking).
+**Consumer profile:** Elixir doc generators, LSP hover,
+doc-completeness linters.
 
 ## Last completed
 
@@ -118,16 +106,14 @@ table:
   rizer-dets, rizer-ets-snapshot) still wait for a
   non-test consumer.
 
-- **Post-ADR follow-on chunks.** A1 probe sweep (~14
-  crates); trace-events bundle (`delta_to` + `Ord` +
-  `TraceEvent::new` + `TimestampUnit`); symbols additions
-  (`Pid::from_crashdump_text`); fprof `observed_flags`;
-  crashdump `sections_by_tag`; B1 Mfa migration; B2
-  streaming + resync; B3 rizer-dialect buildout; rizer-tools
-  migration. Bullets are reminders, not ordering claims.
-
-- **rizer-exdoc** stays the next phase-8 candidate
-  once the tools sweep clears.
+- **Tools-unblocking sweep follow-ups.** F-series:
+  delete dead `rizer-trace-events::MfaArgs`; align
+  `dialect.function` and `dialect.mfa` Erlang
+  rendering; fprof-engine `ExceptionFrom` test
+  coverage; wishlist file structure polish across
+  the six tool docs; probe() for the remaining six
+  file-reading crates (erl-ast / erl-term / dets /
+  disk-log / ets-snapshot / gleam-cache).
 
 ## Eventually
 
@@ -240,33 +226,4 @@ questions are not duplicated here.
 
 ## Recent discoveries
 
-(empty -- the post-edoc work cleared:
-
-- Knockout sweep (pkg_hash parsing in rizer-project-lock;
-  hand-rolled comprehensive_edoc.erl replacing the
-  external recon dep; `cargo xtask check-roadmap-status`
-  mechanical gate; cached-sync OTP-fixture infrastructure;
-  `rizer-erl-ast::Expr::LocalFun` widening + rizer-
-  behaviours fixture cleanup) -- all landed.
-
-- Receive-trace footgun investigation: confirmed OTP's
-  after-N timeout-branch emits identical `'receive'` events
-  to real `timeout` consumption (since OTP 21, not a 28
-  regression). Absorbed into the foundation:
-  `rizer-trace-events::ReceiveMessage` is now a typed
-  3-variant enum (`Consumed` / `TimeoutBranch` /
-  `UndiscriminatedTimeoutAtom`); `rizer-trace-live`
-  auto-installs a bind-Node match spec when the `'receive'`
-  flag is enabled so the decoder classifies on
-  `Node == clock_service AND Msg == atom("timeout")`.
-  100% precise when our match-spec is installed, explicit
-  ambiguity preserved by type otherwise. No "likely"
-  anywhere in the public surface.
-
-- Two new project-wide collection docs landed:
-  `docs/upstream-issues.md` (outward-facing -- things to
-  file with upstream) gained the receive-trace entry;
-  `docs/upstream-footguns.md` (new; inward-facing audit
-  checklist) seeded with 11 entries from this development
-  arc. AGENTS.md and ecosystem-citizenship.md cross-
-  reference both.)
+(empty)
