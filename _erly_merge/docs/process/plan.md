@@ -178,11 +178,14 @@ runs.
   consumer" trigger. The race is app-controller-specific;
   unrelated harness flakes do not count.
 
-- **`which_child/2` deferral couples to multi-OTP CI
-  graduation.** `rizer-supervisor` is the first phase-9.5
-  crate with a peer-version-absent BIF, so it is itself the
-  natural graduation trigger for the multi-OTP fixture CI
-  lane. Detail in `docs/crates/rizer-supervisor.md` Deferred
+- **`which_child/2` deferral has two unblock triggers.**
+  Either (a) the supported peer-OTP floor moves from 26+ to
+  28+, or (b) the multi-OTP fixture CI lane graduates to
+  mandatory. `rizer-supervisor` is the first phase-9.5 crate
+  with a peer-version-absent BIF, so it is itself the natural
+  graduation trigger for the multi-OTP CI lane under (b);
+  under (a) the deferral unblocks without infrastructure
+  work. Detail in `docs/crates/rizer-supervisor.md` Deferred
   + Open questions.
 
 Crate-specific open questions live in the *Open questions*

@@ -283,13 +283,20 @@ to a coarser error type may treat it as
   belongs next to `rizer-cluster::app::supervision_tree` -- it
   walks into supervision-tree introspection, which is owned
   there.
-- **`info/0`.** Unspecified return type per the OTP spec; out
-  of domain until a consumer profile types its shape.
 - **Salsa, async, logging.** ADRs 0002 / 0003 / foundation
   rule. Sans-io foundation tier; no runtime, no log calls.
 
 ### Deferred (with engineering reason)
 
+- **`info/0`.** OTP spec leaves the return type unspecified
+  ("the actual returned value is not documented and may change
+  between releases"). *Engineering reason:* typing a value
+  whose shape OTP explicitly does not promise commits the
+  scope doc to a shape that may drift across OTP versions.
+  Earns its place when an OTP release pins the shape OR when
+  a consumer profile surfaces that needs the (currently
+  opaque) information enough to accept the per-OTP-version
+  decoder maintenance cost.
 - **`get_application(Module)` module form.** The BIF accepts a
   module atom (returning `get_application_module`); the
   encoder restricts to pid for v0.1. *Engineering reason:*

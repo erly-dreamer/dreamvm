@@ -106,6 +106,33 @@ of scope), removed `FUN_EXT` encountered, duplicate map key, invalid
 big-integer sign byte, zlib decompression failure, compressed size
 exceeding the 32 MiB cap, and so on. No `panic!` on user input.
 
+Two cross-cutting helpers live alongside the codec because every
+consumer of `Term` needs them and duplicating each across N crates
+introduced silent divergence (some local copies mis-described
+`BigInt` as `Integer(0)` in error messages):
+
+- `TermDescription` -- a small diagnostic enum that names the
+  shape of a `Term` without cloning its sub-trees. Used in error
+  messages by every codec crate that surfaces "I got this unexpected
+  shape." Variants cover Atom, Integer, Tuple { arity }, List { length },
+  Pid, Port, Map { size }, Binary { size }, OtherShape (the catch-all
+  for `BigInt`, `Float`, `Nil`, `BitBinary`, `Reference`, `Export`,
+  `NewFun`). Wider local variants -- e.g. `rizer-erl-ast` and
+  `rizer-cluster` distinguishing `BitBinary`, `Reference`, etc. --
+  stay local to those crates because their absform / cluster decoders
+  need the discrimination.
+- `describe_term(&Term) -> TermDescription` -- the canonical
+  conversion. Maps `BigInt` to `OtherShape` (never to `Integer(0)`,
+  which actively lies in error messages).
+- `term_to_u64(&Term) -> Option<u64>` -- non-negative integer
+  extraction across all three integer wire shapes:
+  `SmallInteger(u8)` (always non-negative), `Integer(i32)` (rejects
+  negatives via `u64::try_from`), and `BigInt` (rejects negative
+  sign; rejects digit lists wider than 8 bytes; little-endian
+  accumulation otherwise). Returns `None` for any non-integer
+  variant. Decoders that need a typed error wrap the `None` at
+  the call site.
+
 ## Out of scope
 
 ### Out of domain
@@ -165,8 +192,10 @@ exceeding the 32 MiB cap, and so on. No `panic!` on user input.
 ## Definition of done for v0.1
 
 - The `Term` enum, the two decode entry points, the two encode entry
-  points, and the `DecodeError` enum implemented per the surface
-  above. No `panic!` on user input; no `unwrap` outside tests.
+  points, the `DecodeError` enum, plus the diagnostic / integer-
+  extraction helpers (`TermDescription`, `describe_term`,
+  `term_to_u64`) implemented per the surface above. No `panic!` on
+  user input; no `unwrap` outside tests.
 - Round-trip property test: arbitrary `Term` -> encode -> decode
   -> equals original, for every variant in scope. Variant-local
   generators in proptest, composed at the top level.

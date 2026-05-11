@@ -294,15 +294,11 @@ orders re-sort the slice.
   two process heaps is a future
   `rizer-erl-term-diff` (anticipated; consumes
   `rizer-crashdump-resolver`). Not this crate.
-- **Stack-trace diff.** Process stack-trace comparison is
-  heuristic (the same logical bug surfaces with different
-  reduction counts and different mid-call frames between
-  dumps); a useful diff requires a normalisation policy that no
-  consumer has surfaced yet.
 - **Three-way diff.** Surfacing the diff of `(a, b)` is in
   scope; resolving `(a, b, c)` for a multi-dump correlation
   consumer is not. That's a `rizer-crashdump-diff-set` shape
-  (anticipated, no consumer yet).
+  (different aggregation -- pairwise vs. set-of-states),
+  carrying different invariants.
 - **Live-runtime diff.** Comparing a dump against a live node's
   state is `rizer-rpc` plus a hypothetical
   `rizer-process-info` adapter -- different protocol, different
@@ -311,6 +307,15 @@ orders re-sort the slice.
 
 ### Deferred (with engineering reason)
 
+- **Stack-trace diff.** Process stack-trace comparison is
+  heuristic: the same logical bug surfaces with different
+  reduction counts and different mid-call frames between
+  dumps. *Engineering reason:* a useful diff requires a
+  normalisation policy (which frames are noise, which signal)
+  and that policy is design-undefined without concrete dump
+  pairs to study. Earns its place when a consumer profile
+  surfaces with representative dump pairs to anchor the
+  normalisation.
 - **Persistent-term diff.** Tool-builder test: a consumer
   comparing two dumps from the same long-running node wants to
   see "this persistent-term key was added / changed / removed
