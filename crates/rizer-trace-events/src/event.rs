@@ -3,7 +3,13 @@
 use std::fmt;
 
 use rizer_etf::Term;
-use rizer_symbols::{Atom, NodeName, Pid, Port, push_atom_name};
+use rizer_symbols::{Atom, NodeName, Pid, Port};
+
+/// Canonical `{Module, Function, Arity}` identity triple. Re-exported from
+/// `rizer-symbols` per ADR 0019. The args-vs-arity discriminator for call
+/// events lives in [`MfaArgs`], which is a trace-events concept distinct from
+/// the identity type.
+pub use rizer_symbols::Mfa;
 
 /// A decoded trace event.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -292,9 +298,18 @@ pub enum TraceEventKind {
     // -- call group --
     /// `{trace, Pid, call, {M,F,Args}}` or with an extra value from a match
     /// spec `message` action.
+    ///
+    /// `mfa` carries the arity-only identity (module, function, arity count).
+    /// `args` is `Some` when the trace flag captured the actual argument list;
+    /// `None` when only the arity was recorded (the common case). The
+    /// separation reflects the ADR 0019 split: `Mfa` is an identity type,
+    /// `MfaArgs` is a trace concept.
     Call {
-        /// The module:function(args) called.
+        /// The module:function/arity identity.
         mfa: Mfa,
+        /// Captured argument list, when the trace flag produced args rather
+        /// than arity. `None` means the call was recorded in arity-only mode.
+        args: Option<Vec<Term>>,
         /// Extra value from a match spec `message` action, if any.
         extra: Option<Term>,
     },
@@ -326,15 +341,21 @@ pub enum TraceEventKind {
     Spawn {
         /// The newly spawned process.
         child: Pid,
-        /// The function the child was started with.
+        /// The function the child was started with (arity-only identity).
         mfa: Mfa,
+        /// Captured argument list when spawn was recorded with args form;
+        /// `None` in arity form.
+        args: Option<Vec<Term>>,
     },
     /// `{trace, ChildPid, spawned, ParentPid, {M,F,Args}}`.
     Spawned {
         /// The parent that spawned this process.
         parent: Pid,
-        /// The function this process was started with.
+        /// The function this process was started with (arity-only identity).
         mfa: Mfa,
+        /// Captured argument list when spawned was recorded with args form;
+        /// `None` in arity form.
+        args: Option<Vec<Term>>,
     },
     /// `{trace, Pid, exit, Reason}`.
     Exit {
@@ -563,19 +584,17 @@ pub enum ReceiveMessage {
     UndiscriminatedTimeoutAtom,
 }
 
-/// `M:F/A` (arity-only) or `M:F(Args)` (call group).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct Mfa {
-    /// The module atom.
-    pub module: Atom,
-    /// The function atom.
-    pub function: Atom,
-    /// Arity integer or argument list, depending on the trace tag.
-    pub arity_or_args: MfaArgs,
-}
-
-/// Arity-only or args-list form of the MFA.
+/// Arity-only or args-list discriminator for call-group trace events.
+///
+/// This is a trace-events concept, not an identity-type concept.
+/// `rizer_symbols::Mfa` (re-exported as `Mfa`) carries the identity
+/// part (`module`, `function`, `arity`); `MfaArgs` names the arg-vs-arity
+/// distinction in call/spawn contexts where the trace flag may supply
+/// actual argument terms.
+///
+/// Used by `rizer_trace_events::TraceEventKind::Call` (via the separate
+/// `args: Option<Vec<Term>>` field) and by downstream consumers that
+/// need to distinguish whether args were captured.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum MfaArgs {
@@ -821,32 +840,6 @@ impl fmt::Display for Tracee {
         match self {
             Self::Pid(pid) => write!(f, "{pid}"),
             Self::Port(port) => write!(f, "{port}"),
-        }
-    }
-}
-
-impl fmt::Display for Mfa {
-    /// Format as `module:function/arity` (arity-only) or `module:function(arg1, ...)`
-    /// (args form). Atom names are properly quoted per Erlang syntax: bare where
-    /// possible, single-quoted otherwise (e.g. `'hello world':foo/1`).
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut s = String::new();
-        push_atom_name(&mut s, self.module.as_str());
-        s.push(':');
-        push_atom_name(&mut s, self.function.as_str());
-        f.write_str(&s)?;
-        match &self.arity_or_args {
-            MfaArgs::Arity(a) => write!(f, "/{a}"),
-            MfaArgs::Args(args) => {
-                f.write_str("(")?;
-                for (i, arg) in args.iter().enumerate() {
-                    if i > 0 {
-                        f.write_str(", ")?;
-                    }
-                    write!(f, "{arg:?}")?;
-                }
-                f.write_str(")")
-            }
         }
     }
 }

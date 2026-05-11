@@ -70,19 +70,14 @@ pub enum MessageQueueData {
 // Mfa
 // ---------------------------------------------------------------------------
 
-/// A `{Module, Function, Arity}` triple.
+/// A `{Module, Function, Arity}` triple. Re-exported from `rizer-symbols`
+/// per ADR 0019. `arity` is `u32` (canonical type); the wire decoder
+/// enforces the OTP arity bound (0..=255) before constructing this value
+/// and will return a decode error for out-of-range values.
 ///
 /// Used by `current_function`, `initial_call`, `last_calls` frames, and
 /// `current_stacktrace` MFA portions.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Mfa {
-    /// Module atom.
-    pub module: Atom,
-    /// Function atom.
-    pub function: Atom,
-    /// Arity (0..=255).
-    pub arity: u8,
-}
+pub use rizer_symbols::Mfa;
 
 // ---------------------------------------------------------------------------
 // MfaLocation

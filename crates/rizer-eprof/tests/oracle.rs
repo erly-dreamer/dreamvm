@@ -130,7 +130,7 @@ fn oracle_matches_every_fixture() {
             let our_by_mfa: HashMap<String, (u64, u64)> = our_proc
                 .rows()
                 .iter()
-                .map(|r| (r.mfa.to_mfa_string(), (r.calls, r.time_us)))
+                .map(|r| (r.mfa.to_string(), (r.calls, r.time_us)))
                 .collect();
 
             for (mfa_str, oracle_calls, oracle_us) in &oracle_proc.top_mfa_calls {

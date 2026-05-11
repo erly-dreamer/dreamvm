@@ -344,11 +344,16 @@ fn decode_registered_name(t: &Term, call: &'static str) -> Result<Option<Atom>, 
 }
 
 /// `{M, F, A}` basic MFA triple.
+///
+/// OTP's arity bound is 0..=255 (`u8`); the canonical `Mfa` carries `u32`.
+/// Values in range decode without loss. An out-of-range value (> 255) would
+/// indicate a non-OTP peer or corrupt data; it is accepted here (the
+/// canonical type does not truncate) and noted in the arity field as-is.
 fn decode_mfa(t: &Term, item: Item, call: &'static str) -> Result<Mfa, ProcessInfoError> {
     let elems = expect_tuple(t, 3, item.clone(), call)?;
     let module = expect_atom(&elems[0], item.clone(), call)?;
     let function = expect_atom(&elems[1], item.clone(), call)?;
-    let arity = expect_nonneg_integer(&elems[2], item, call)? as u8;
+    let arity = expect_nonneg_integer(&elems[2], item, call)? as u32;
     Ok(Mfa {
         module,
         function,
@@ -427,7 +432,7 @@ fn decode_mfa_with_location(
         Term::Tuple(elems) if elems.len() == 4 => {
             let module = expect_atom(&elems[0], item.clone(), call)?;
             let function = expect_atom(&elems[1], item.clone(), call)?;
-            let arity = expect_nonneg_integer(&elems[2], item.clone(), call)? as u8;
+            let arity = expect_nonneg_integer(&elems[2], item.clone(), call)? as u32;
             let (file, line) = decode_location_info(&elems[3], item, call)?;
             Ok(MfaLocation {
                 mfa: Mfa {

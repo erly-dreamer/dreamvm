@@ -5,10 +5,11 @@ use rizer_symbols::{Atom, NodeName, Pid};
 
 use crate::error::TraceError;
 use crate::event::{
-    ExceptionClass, GcInfo, Mfa, MfaArgs, PortRunningWhat, ReceiveMessage, SendTarget, SeqEndpoint,
-    SeqLabel, SeqSerial, SeqTraceInfo, SeqTraceMessage, Timestamp, TraceEvent, TraceEventKind,
-    TraceMessage, Tracee,
+    ExceptionClass, GcInfo, PortRunningWhat, ReceiveMessage, SendTarget, SeqEndpoint, SeqLabel,
+    SeqSerial, SeqTraceInfo, SeqTraceMessage, Timestamp, TraceEvent, TraceEventKind, TraceMessage,
+    Tracee,
 };
+use rizer_symbols::Mfa;
 
 /// Decode a single `rizer_etf::Term` into a typed `TraceEvent`.
 pub fn parse_event(term: Term) -> Result<TraceEvent, TraceError> {
@@ -252,13 +253,13 @@ fn parse_tag_payload(
                     detail: "expected at least 1 payload element",
                 });
             }
-            let mfa = parse_mfa_with_args(el(3).unwrap(), "call")?;
+            let (mfa, args) = parse_mfa_with_args(el(3).unwrap(), "call")?;
             let extra = if payload_len >= 2 {
                 Some(el(4).unwrap().clone())
             } else {
                 None
             };
-            Ok(TraceEventKind::Call { mfa, extra })
+            Ok(TraceEventKind::Call { mfa, args, extra })
         }
 
         "return_to" => {
@@ -409,8 +410,8 @@ fn parse_tag_payload(
                 });
             }
             let child = term_to_pid(el(3).unwrap())?;
-            let mfa = parse_mfa_with_args(el(4).unwrap(), "spawn")?;
-            Ok(TraceEventKind::Spawn { child, mfa })
+            let (mfa, args) = parse_mfa_with_args(el(4).unwrap(), "spawn")?;
+            Ok(TraceEventKind::Spawn { child, mfa, args })
         }
 
         "spawned" => {
@@ -421,8 +422,8 @@ fn parse_tag_payload(
                 });
             }
             let parent = term_to_pid(el(3).unwrap())?;
-            let mfa = parse_mfa_with_args(el(4).unwrap(), "spawned")?;
-            Ok(TraceEventKind::Spawned { parent, mfa })
+            let (mfa, args) = parse_mfa_with_args(el(4).unwrap(), "spawned")?;
+            Ok(TraceEventKind::Spawned { parent, mfa, args })
         }
 
         "exit" => {
@@ -900,7 +901,7 @@ fn parse_mfa_arity_only(term: &Term, tag: &'static str) -> Result<Mfa, TraceErro
             Ok(Mfa {
                 module,
                 function,
-                arity_or_args: MfaArgs::Arity(arity),
+                arity,
             })
         }
         _ => Err(TraceError::InvalidTagPayload {
@@ -910,7 +911,17 @@ fn parse_mfa_arity_only(term: &Term, tag: &'static str) -> Result<Mfa, TraceErro
     }
 }
 
-fn parse_mfa_with_args(term: &Term, tag: &'static str) -> Result<Mfa, TraceError> {
+/// Parse `{M, F, Args | Arity}` and return `(Mfa, Option<Vec<Term>>)`.
+///
+/// `Mfa.arity` is always the arity count. When the third element is a list
+/// (args form), `args` is `Some(arg_list)` and `arity` is set to the list
+/// length. When the third element is an integer, `args` is `None` and
+/// `arity` is that integer. This separates the identity type concern
+/// (`Mfa`) from the trace-events concern (whether actual args were captured).
+fn parse_mfa_with_args(
+    term: &Term,
+    tag: &'static str,
+) -> Result<(Mfa, Option<Vec<Term>>), TraceError> {
     // {M, F, Args} where Args can be a list (call) or an arity integer
     // (spawn/spawned). We accept both.
     match term {
@@ -923,8 +934,8 @@ fn parse_mfa_with_args(term: &Term, tag: &'static str) -> Result<Mfa, TraceError
                 tag,
                 detail: "MFA function is not an atom",
             })?;
-            let arity_or_args = match &els[2] {
-                Term::Nil => MfaArgs::Args(vec![]),
+            let (arity, args) = match &els[2] {
+                Term::Nil => (0u32, Some(vec![])),
                 Term::List { elements, tail } => {
                     if !matches!(tail.as_ref(), Term::Nil) {
                         return Err(TraceError::InvalidTagPayload {
@@ -932,22 +943,27 @@ fn parse_mfa_with_args(term: &Term, tag: &'static str) -> Result<Mfa, TraceError
                             detail: "MFA args is an improper list",
                         });
                     }
-                    MfaArgs::Args(elements.clone())
+                    let elems = elements.clone();
+                    let len = elems.len() as u32;
+                    (len, Some(elems))
                 }
                 // Integer arity (spawn/spawned emit arity when undef MFA)
                 _ => {
-                    let arity = term_to_u32(&els[2]).ok_or(TraceError::InvalidTagPayload {
+                    let a = term_to_u32(&els[2]).ok_or(TraceError::InvalidTagPayload {
                         tag,
                         detail: "MFA third element is not a list or integer",
                     })?;
-                    MfaArgs::Arity(arity)
+                    (a, None)
                 }
             };
-            Ok(Mfa {
-                module,
-                function,
-                arity_or_args,
-            })
+            Ok((
+                Mfa {
+                    module,
+                    function,
+                    arity,
+                },
+                args,
+            ))
         }
         _ => Err(TraceError::InvalidTagPayload {
             tag,

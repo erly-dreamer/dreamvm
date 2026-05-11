@@ -493,7 +493,8 @@ fn zero_time_row() {
 }
 
 // ---------------------------------------------------------------------------
-// EprofMfa::to_mfa_string
+// EprofMfa Display (canonical Mfa via ADR 0019; to_mfa_string replaced by
+// to_string / Display).
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -505,5 +506,5 @@ fn mfa_to_string() {
         function: Atom::from_utf8(b"sum").unwrap(),
         arity: 2,
     };
-    assert_eq!(mfa.to_mfa_string(), "lists:sum/2");
+    assert_eq!(mfa.to_string(), "lists:sum/2");
 }

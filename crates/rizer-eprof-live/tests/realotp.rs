@@ -56,12 +56,7 @@ fn sample_all_returns_nonempty_analysis() {
     );
     for proc in analysis.processes() {
         for row in proc.rows().iter().take(5) {
-            eprintln!(
-                "  {}: {} calls, {}us",
-                row.mfa.to_mfa_string(),
-                row.calls,
-                row.time_us,
-            );
+            eprintln!("  {}: {} calls, {}us", row.mfa, row.calls, row.time_us,);
         }
     }
 

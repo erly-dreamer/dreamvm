@@ -7,6 +7,11 @@ use rizer_etf::Term;
 use rizer_symbols::{Atom, Pid};
 use rizer_trace_events::{ExceptionClass, Timestamp};
 
+/// MFA in arity form. Source-compatible alias for [`rizer_symbols::Mfa`]
+/// during the transition window per ADR 0019. Consumers can migrate to
+/// `rizer_symbols::Mfa` directly; this alias will be removed once they do.
+pub use rizer_symbols::Mfa as FprofMfa;
+
 /// One event from an fprof trace file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FprofEvent {
@@ -128,14 +133,6 @@ pub enum GcKind {
     /// `gc_start` / `gc_end` (OTP < 20, or non-generational
     /// runtimes).
     Unspecified,
-}
-
-/// MFA in arity form.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct FprofMfa {
-    pub module: Atom,
-    pub function: Atom,
-    pub arity: u32,
 }
 
 /// MFA-or-MFArgs. fprof's recording flags include `arity`

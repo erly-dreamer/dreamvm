@@ -15,6 +15,7 @@ mod atom;
 mod atom_quoting;
 mod error;
 mod function_ref;
+mod mfa;
 mod module_ref;
 mod monitor_target;
 mod node_name;
@@ -27,6 +28,7 @@ pub use atom::{Atom, AtomError};
 pub use atom_quoting::{is_bare_atom_name, is_reserved_word, push_atom_name};
 pub use error::ConstructionError;
 pub use function_ref::FunctionRef;
+pub use mfa::Mfa;
 pub use module_ref::{
     ModuleParts, ModuleRef, elixir_module_to_erlang_atom, erlang_atom_to_elixir_module,
     erlang_atom_to_gleam_module, gleam_module_to_erlang_atom,

@@ -1,6 +1,4 @@
-use std::fmt;
-
-use rizer_symbols::{Atom, push_atom_name};
+use rizer_symbols::Atom;
 
 /// A parsed cprof analysis result.
 ///
@@ -98,41 +96,11 @@ pub struct CprofFunction {
     pub call_count: u64,
 }
 
-/// MFA in arity form.
-///
-/// cprof's term carries `{Module, FunctionName, Arity}` with arity as
-/// a non-negative integer. The type uses `u32` to keep the parser
-/// permissive on unusual input (Erlang arity fits in `u8` but real OTP
-/// terms are small non-negative integers decoded as `u8`; storing as
-/// `u32` avoids truncation surprises).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct CprofMfa {
-    /// The module this function belongs to.
-    pub module: Atom,
-    /// The function name.
-    pub function: Atom,
-    /// The function arity.
-    pub arity: u32,
-}
-
-impl CprofMfa {
-    /// Format as `module:function/arity` (cprof-printed shape). Atom names
-    /// are single-quoted when they contain non-bare characters, per Erlang
-    /// convention, delegating to [`rizer_symbols::push_atom_name`].
-    pub fn to_mfa_string(&self) -> String {
-        let mut out = String::new();
-        push_atom_name(&mut out, self.module.as_str());
-        out.push(':');
-        push_atom_name(&mut out, self.function.as_str());
-        out.push('/');
-        out.push_str(&self.arity.to_string());
-        out
-    }
-}
-
-impl fmt::Display for CprofMfa {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.to_mfa_string())
-    }
-}
+/// MFA in arity form. Source-compatible alias for [`rizer_symbols::Mfa`]
+/// per ADR 0019. cprof's term carries `{Module, FunctionName, Arity}` as
+/// a non-negative integer; the canonical type uses `u32` for parser
+/// permissiveness. `Display` formats as `module:function/arity` with
+/// Erlang-convention atom quoting. `to_mfa_string()` is no longer
+/// available; use `mfa.to_string()` instead.
+/// Consumers can migrate to `rizer_symbols::Mfa` directly.
+pub use rizer_symbols::Mfa as CprofMfa;

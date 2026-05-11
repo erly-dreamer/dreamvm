@@ -1,7 +1,7 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use rizer_symbols::{Atom, Pid, push_atom_name};
+use rizer_symbols::{Atom, Pid};
 
 /// A parsed eprof analysis file.
 #[derive(Debug, Clone, PartialEq)]
@@ -154,44 +154,13 @@ pub struct EprofTotalRow {
     pub us_per_call: f64,
 }
 
-/// MFA as eprof renders it: `module:function/arity`. eprof
-/// formats with `"~w:~tw/~w"`, so `module` and `function` are
-/// atom strings (possibly single-quoted) and `arity` is an
-/// integer 0..=255 (Erlang arity range; the type uses `u32` to
-/// keep the parser permissive on unusual input).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct EprofMfa {
-    /// The module atom as printed. Quotes stripped.
-    pub module: Atom,
-    /// The function atom as printed. Quotes stripped. May
-    /// contain Unicode codepoints when the file was written
-    /// with `{encoding, utf8}` (always true for `eprof:log/1`).
-    pub function: Atom,
-    /// Function arity.
-    pub arity: u32,
-}
-
-impl EprofMfa {
-    /// Format as `module:function/arity`, matching eprof's printed
-    /// representation (`~w:~tw/~w`): atoms that require quoting are
-    /// wrapped in single quotes, bare atoms are unquoted.
-    pub fn to_mfa_string(&self) -> String {
-        let mut out = String::new();
-        push_atom_name(&mut out, self.module.as_str());
-        out.push(':');
-        push_atom_name(&mut out, self.function.as_str());
-        out.push('/');
-        out.push_str(&self.arity.to_string());
-        out
-    }
-}
-
-impl fmt::Display for EprofMfa {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.to_mfa_string())
-    }
-}
+/// MFA as eprof renders it: `module:function/arity`. Source-compatible
+/// alias for [`rizer_symbols::Mfa`] per ADR 0019. The canonical type
+/// carries `Display` formatting as `module:function/arity` with
+/// Erlang-convention atom quoting, matching eprof's `"~w:~tw/~w"` format.
+/// `to_mfa_string()` is no longer available; use `mfa.to_string()` instead.
+/// Consumers can migrate to `rizer_symbols::Mfa` directly.
+pub use rizer_symbols::Mfa as EprofMfa;
 
 /// Pid as eprof prints it: `<NodeIndex.Id.Serial>` via `~w`.
 /// eprof's text loses the node atom (only the local node index
