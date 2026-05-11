@@ -334,6 +334,39 @@ expensive mistakes.
   failure shape (`send_error`, `fail_send`) the harness does
   not yet model -- at which point `MockAdapter::failing()`
   earns its place.
+- **Coercing malformed input at a format boundary.** Decoders
+  fail loud on unexpected shapes. Never reach for
+  debug-stringify, "fallback to unknown," atom synthesis from a
+  malformed value, or any pattern that fabricates a typed value
+  from an untyped one to "keep going." If the wire shape is not
+  what the decoder expects, surface a typed error (`DecodeX`,
+  `UnexpectedReply`, etc.) carrying a `TermDescription` for
+  diagnostic. The argument "this can't actually happen given
+  what OTP sends today" is irrelevant -- the cost of being
+  wrong if OTP changes is silent fabricated data; the cost of
+  being right is a typed error. See
+  `docs/stewardship/resilience.md`.
+- **Treating a self-flag as a reviewer's problem.** If during
+  implementation you write a comment like "this is defensive
+  for an unlikely shape," "might be wrong but probably fine,"
+  or "reserved for future use" -- and you cannot justify the
+  decision against the relevant stewardship doc -- resolve it
+  *before* commit, not after. The self-flag is the signal that
+  you already disagree with what you wrote. Pushing it to the
+  fresh-eyes reviewer is real cost (the reviewer has to
+  reconstruct the same reasoning you abandoned) and the loop's
+  self-review step (loop.md Q2 / Q3) exists precisely to catch
+  these before they reach review.
+- **Defining a local `TermDescription` in a new phase-9.5 BIF
+  codec crate.** The canonical type lives in `rizer-etf`; new
+  BIF-wrapper codec crates do `pub use rizer_etf::TermDescription;`
+  in their `error.rs`. The older `rizer-erl-ast` and
+  `rizer-cluster` local types are domain-specific and predate
+  the consolidation -- they stay. The recurring pitfall is
+  newly-built phase-9.5 codecs reintroducing a six-variant
+  local copy because the buildout template's `error.rs` is
+  read selectively; check `rizer-supervisor` for the canonical
+  idiom before shipping a sibling.
 - **Declaring "complete" without a scope doc.** Without a written
   scope, "complete" is a vibe.
 - **Treating "out of scope" as code for "no internal consumer

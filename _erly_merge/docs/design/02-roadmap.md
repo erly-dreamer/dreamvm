@@ -181,6 +181,21 @@ Tiny crate (a single file's worth). Justified because it has two
 distinct consumers and centralising the path / permission rules
 prevents drift.
 
+### `rizer-boot-script` (candidate)
+
+`.boot` files are ETF-encoded
+`{script, {Name, Vsn}, Instructions}` where `Instructions` is
+a typed list of `apply`, `primLoad`, `kernelProcess`,
+`progress`, etc. They are the load-time program the BEAM
+emulator executes. Foundation-tier format crate: parse + typed
+instruction enum + round-trip property tests against committed
+fixtures generated from `systools:make_script/1,2`. Pairs
+naturally with the existing release-toolkit cluster
+(`rizer-release`, `rizer-relup`, `rizer-appup` generate boot
+scripts; this reads them). Likely consumers: release
+validators, hot-swap orchestrators, custom bootloader
+builders. **Depends on:** `rizer-etf`, `rizer-symbols`.
+
 ## Phase 3 -- wire protocol (sans-io)
 
 The piece that unlocks everything cluster-side. Per ADR 0002,
@@ -1092,6 +1107,20 @@ pattern preserves the sans-io property of consumers like
   recursive).
 - **`rizer-persistent-term`** + **`rizer-persistent-term-live`**
   -- read-only persistent_term query.
+- **`rizer-sys`** + **`rizer-sys-live`** -- introspection
+  surface of the OTP `sys` module: `sys:get_status/1,2`,
+  `sys:get_state/1`, `sys:log/2`, `sys:statistics/2`. The
+  canonical way to probe a stuck or misbehaving OTP
+  callback process (gen_server / gen_statem / gen_event):
+  state, callback module, last messages, internal queue
+  stats. Every gen_server-inhabiting process is reachable
+  through this surface; the existing phase-9.5 pairs cover
+  the registries (`supervisor`, `pg`, `global`,
+  `persistent_term`) but not the gen_server inhabitants
+  themselves. Mutating verbs (`sys:replace_state`,
+  `sys:install`, etc.) are out-of-domain (read-only query
+  crate). Likely consumers: cluster-explorer,
+  HCR-safety, operational-debugging tool builders.
 
 ### Live crash-capture
 
@@ -1198,6 +1227,7 @@ crates. See that section for scope and consumer profiles.
 | `rizer-beam-format`            | 2    | 2     | ready (v0.1) |
 | `rizer-erl-ast`                | 2    | 2     | ready (v0.1) |
 | `rizer-cookie`                 | 2    | 2     | ready (v0.1) |
+| `rizer-boot-script`            | 2    | 2     | candidate   |
 | `rizer-epmd`                   | 3    | 3     | ready (v0.1) |
 | `rizer-erldist`                | 4    | 3     | ready (v0.1) |
 | `rizer-rpc`                    | 4    | 3     | ready (v0.1) |
@@ -1260,6 +1290,7 @@ crates. See that section for scope and consumer profiles.
 | `rizer-net-kernel` + `-live`   | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair)      |
 | `rizer-supervisor` + `-live`   | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair)      |
 | `rizer-persistent-term` + `-live` | 4+5 | 9.5  | ready (v0.1, ADR 0017 pair)      |
+| `rizer-sys` + `-live`          | 4+5  | 9.5   | candidate (ADR 0017 pair)        |
 | `rizer-diagnostics`            | 2    | 10    | v0.1 ready  |
 | `rizer-callgraph`              | 5    | 10    | v0.1 ready  |
 | `rizer-xref`                   | 5    | 10    | v0.1 ready  |

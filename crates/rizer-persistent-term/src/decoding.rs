@@ -104,6 +104,15 @@ fn decode_kv_tuple(elem: Term, call: &'static str) -> Result<(Term, Term), Persi
 /// that nested form to trigger a false positive -- an effectively impossible
 /// collision in practice.
 ///
+/// **Channel-down handling:** other `{badrpc, _}` shapes (notably
+/// `{badrpc, nodedown}` and `{badrpc, {'EXIT', {undef, _}}}`) reach this
+/// decoder only when the remote `rex` process actually delivers them as a
+/// reply payload. Dist-channel closure mid-call surfaces upstream as
+/// `Status::Unknown` -> `NodeDown` (in the live wrapper's `drive_pending`)
+/// before the decoder is invoked, not here. The catch-all `Ok(Some(term))`
+/// path is therefore reachable only for genuine values that just happen
+/// to be `{badrpc, _}` tuples in user data.
+///
 /// Reference: `erts/preloaded/src/persistent_term.erl::get/1` spec,
 /// lines 192-196.
 pub fn parse_get_reply(

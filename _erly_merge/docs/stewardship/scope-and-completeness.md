@@ -128,6 +128,36 @@ contributor (and a tool builder reading the scope doc) that
 this is a known gap with a real reason, not a deliberate cut
 and not a soft "maybe later."
 
+#### Exemplars
+
+Concrete deferred entries that pass the bar cleanly, kept here
+for calibration:
+
+- **`rizer-net-kernel::nodes_info/0`.** Returns
+  `{ok, [{Node, [NodeInfo]}]} | ignored` where each
+  `NodeInfo` includes `{address, NetAddress}`. `NetAddress`
+  is defined in `~/github/erlang/otp/lib/kernel/include/net_address.hrl`
+  and the `address` field is explicitly annotated
+  "`%% opaque address`" in the record definition. Decoding
+  the opaque field without committed fixtures from a peer
+  whose `NetAddress` shape we have observed would be
+  fabrication. *Engineering reason:* OTP labels the field
+  opaque; committing to a wire shape inferred from one peer
+  version risks shipping a decoder that doesn't generalize.
+- **`rizer-supervisor::which_child/2`.** OTP-28+ only; the
+  supported peer-OTP floor is 26+. *Engineering reason:*
+  calling a BIF absent on the peer surfaces as a `badrpc`
+  shape that varies by OTP version; shipping the wrapper
+  without the multi-OTP CI lane to pin actual behaviour
+  across peer versions is wrong. Unblocks when (a) the peer
+  floor moves to 28+, or (b) multi-OTP CI graduates to
+  mandatory.
+
+Both are in-domain (tool builders would expect them) and
+both carry a concrete engineering blocker, not a soft
+"later." Use them as templates for the shape of a new
+deferral.
+
 If a candidate Out-of-scope entry is in-domain *and* has no
 concrete engineering reason to defer, the right move is to
 implement it before the crate ships. Pre-release is when the

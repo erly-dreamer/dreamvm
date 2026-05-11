@@ -12,8 +12,17 @@ See `loop.md` for how to update this file.
 
 ## Update protocol
 
-- Work moves *out* of *Now* when complete (deleted, not struck
-  through).
+- *Now* is **only** in-progress work plus the immediately-next
+  item. Not a running history of the phase. Once a chunk reaches
+  DoD, its narrative moves to *Last completed*.
+- *Last completed* is **capped at one item** and overwritten
+  on each chunk completion -- not appended to. The git log is
+  the canonical history; this section is just the most-recent
+  hand-off for an agent picking up cold.
+- A "chunk" is the DoD-reaching unit, not the commit -- a
+  buildout that ships across buildout + review-fix +
+  status-flip commits is one chunk; replace *Last completed*
+  when the chunk lands, not after each commit within it.
 - Items move *into* *Now* from *Up next* when work begins.
 - *Recent discoveries* gets distilled and emptied at each loop
   step. A non-empty discoveries section after a commit means the
@@ -23,71 +32,29 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Five phase-9.5 BIF-wrapper pairs shipped** (`rizer-pg`,
-`rizer-global`, `rizer-supervisor`, `rizer-net-kernel`,
-`rizer-persistent-term`). All follow the post-consolidation
-ADR-0017 template. Remaining phase-9.5 work: the
-`-{c,e,f}prof-live` trigger-and-collect crates and
-`rizer-crashdump-trigger`.
+Pilot `rizer-cprof-live` as the first of the `-prof-live`
+trio (cprof = call-count profiler; simplest of the three).
+Establish the lifecycle-wrapper template for the trio, then
+eprof-live + fprof-live build in parallel against that
+template. Single-crate per ADR 0017's lifecycle carve-out;
+sans-io codec (`rizer-cprof`) already shipped.
 
-The most recent additions:
+## Last completed
 
-- **`rizer-net-kernel` + `-live`**: four query BIFs scoped,
-  three included (`nodename/0`, `get_state/0`,
-  `get_net_ticktime/0`). `nodes_info/0` deferred because each
-  entry carries an OTP-internal `net_address` record whose
-  `address` field is explicitly opaque per
-  `~/github/erlang/otp/lib/kernel/include/net_address.hrl` --
-  decoding without committed fixtures would be fabrication.
-- **`rizer-persistent-term` + `-live`**: four read-only BIFs
-  (`get/0`, `get/1`, `get/2`, `info/0`). `get/1`'s key-absent
-  path is the BIF raising `error:badarg`, which `rpc:call/4`
-  delivers as `{badrpc, {'EXIT', {badarg, Stacktrace}}}` --
-  the codec recognises that exact three-level shape and maps
-  to `Ok(None)`; any other reply term passes through as
-  `Ok(Some(value))`. Channel-down conditions surface earlier
-  via `Status::Unknown` -> `NodeDown` and never reach this
-  decoder.
-
-Earlier shipped pairs and the cross-cutting infrastructure
-sweep that preceded them:
-
-- **Peer-drop signaling end-to-end wired**: added
-  `DistEvent::Closed` to `rizer-erldist`; `DistConnection::poll`
-  emits it once at every peer-drop / channel-fault detection
-  site; `Rpc::on_event` handles `Closed` by calling
-  `on_disconnect` internally. The 8 phase-9.5 `drive_pending`
-  loops' existing `Status::Unknown -> NodeDown` arms are now
-  reachable for free; each crate gets a `MockAdapter::
-  dropping_after_send`-driven routing test. The investigation
-  caught what looked like dead code (`Rpc::on_disconnect` + the
-  `NodeDown` variants) but turned out to be intentional-but-
-  unwired -- a documented contract whose adapter side was
-  never built.
-- **`Adapter` trait consolidated to the sans-io tier**: the
-  trait now lives in `rizer-erldist` (was duplicated between
-  `rizer-erldist-blocking` and `rizer-cluster`). Cluster's
-  `blocking` feature retired; one canonical trait, one mock
-  family (`rizer_otp_harness::mock::MockAdapter`). ADR 0017
-  amended.
-- **`MockAdapter` refactored to a `Mode` enum**: three behaviour
-  modes (`Replies`, `Failing`, `DroppingAfterSend`) now carry
-  inline state instead of growing the struct field count.
-- **Audit for documented-but-unwired contracts**: found two
-  beyond the peer-drop case. `MsaccLiveError::NotAvailable`
-  deleted (speculative variant explicitly marked "reserved for
-  future"); `rizer-project::Project.deps` always-empty field
-  captured in that crate's scope-doc Open questions.
-- `OtpFixture::poll_until` + `PollStep` hoisted to
-  `rizer-otp-harness`; pg-live + global-live realotp tests use
-  it. `docs/upstream-issues.md` register started with the OTP
-  `pg` non-empty-groups-invariant finding. Dead `rizer-erldist`
-  deps dropped from the three shipped-earlier codec
-  Cargo.tomls.
-
-Per-crate detail (scope docs, OTP coverage, review findings)
-lives in scope docs and `git log`; this section is intentionally
-narrative-only.
+**`rizer-net-kernel` + `rizer-persistent-term` ADR-0017
+pairs shipped, plus a docs-and-discipline sweep.** Both
+pairs ship with codec + `-live` siblings, scope docs,
+realotp tests, and fresh-eyes review fixes applied. The
+sweep added Common-Pitfalls entries (format-boundary
+discipline, self-flag-is-blocker, `TermDescription` drift),
+an `etf_map_get_atom_strict` helper that distinguishes
+absent vs wrong-type field lookups (with a fix for three
+fields in `parse_get_state_reply` that previously
+misclassified non-atom values as "missing key"), and
+exemplar deferred-with-engineering-reason entries in
+`scope-and-completeness.md` (`nodes_info/0`,
+`which_child/2`). Plan.md update protocol switched to
+cap-of-one `Last completed` overwrite per chunk.
 
 ## Up next
 
@@ -99,7 +66,7 @@ Per-crate scope and consumer profiles live in
 Currently-active threads worth knowing about beyond the
 table:
 
-- **Phase 9.5 sequence.** Seven ADR-0017 BIF-query pairs
+- **Phase 9.5 sequence.** Eight ADR-0017 BIF-query pairs
   shipped (`rizer-process-info`, `rizer-system-info`,
   `rizer-app-runtime`, `rizer-pg`, `rizer-global`,
   `rizer-supervisor`, `rizer-net-kernel`,
@@ -108,9 +75,12 @@ table:
   (OTP-28+ only, multi-OTP CI graduation under one branch
   or peer-floor bump under another) and
   `net_kernel:nodes_info/0` (opaque OTP-internal
-  `net_address` record). Remaining: the
-  `-{c,e,f}prof-live` trigger-and-collect crates and
-  `rizer-crashdump-trigger` round out the phase.
+  `net_address` record). Remaining phase-9.5 work: the
+  `-{c,e,f}prof-live` lifecycle wrappers (next, in *Now*),
+  the `rizer-sys` + `-live` query pair (newly added
+  candidate), and `rizer-crashdump-trigger` (parked
+  pending design conversation about peer crashdump
+  retrieval channel).
 - **Multi-OTP fixture infrastructure** -- shared helpers
   landed; adoption is opt-in per crate via the `--otp <vsn>`
   pattern documented in `docs/stewardship/multi-otp-fixtures.md`.
@@ -214,6 +184,30 @@ runs.
   work. Detail in `docs/crates/rizer-supervisor.md` Deferred
   + Open questions.
 
+- **`rizer-logger-events` shape.** Candidate phase-9 crate
+  for parsing OTP `logger` event maps + SASL crash / progress
+  / error reports + legacy `error_logger` formats. Real gap
+  -- tool builders writing log shippers, alerting systems,
+  and post-mortem analyzers roll their own today. The shape
+  question: just the event-shape parsers (sans-io foundation;
+  in scope), or a streaming-ingestion abstraction layered
+  on top (out of scope -- consumer choice). Lean parsers-
+  only at v0.1; ingestion belongs to a future consumer crate.
+  Earns its place when the boundary is settled; add to
+  roadmap at-a-glance as `candidate` once the scope is named.
+
+- **Phase-9.5 `-live` struct convergence.** Eight crates
+  now ship a near-identical `XLive<A: Adapter = DistConnection>`
+  shape with `connect()`, `with_adapter()`, `run_rpc()`, and
+  the same four live-only error variants (`Connect`, `Adapter`,
+  `RpcTimeout`, `NodeDown`). Per simplicity.md, "third use
+  earns consideration not commitment" -- we are well past
+  the third use. The phase-9.5 boundary reflection is the
+  natural moment to ask: is a shared `LiveClient<F:
+  BifFamily, A: Adapter>` core load-bearing enough to extract,
+  or does per-crate readability still pay rent? Don't decide
+  pre-trio; revisit at the post-`-prof-live` reflection.
+
 Crate-specific open questions live in the *Open questions*
 section of each crate's scope doc under `docs/crates/`. Pull
 the relevant scope doc when working on that crate; the
@@ -221,7 +215,8 @@ questions are not duplicated here.
 
 ## Recent discoveries
 
-(empty -- review findings for the rizer-net-kernel and
-rizer-persistent-term pairs were routed into review-fix
-commits; the canonical-`TermDescription` drift was fixed in
-both crates as part of those fixes.)
+(empty -- the docs-and-discipline sweep distilled findings
+into CLAUDE.md Common-Pitfalls, an `etf_map_get_atom_strict`
+helper, an exemplar deferred-with-engineering-reason cluster
+in `scope-and-completeness.md`, and the new open questions
+above. Nothing left floating.)
