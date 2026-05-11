@@ -1,20 +1,25 @@
-//! Reply-shape unwrapping tests.
+//! Live-only failure-path coverage and a small lifecycle-wrapper sanity test.
 //!
-//! Per-error-variant coverage: `UnexpectedReply`, `DecodeKey`, `RpcEncode`,
-//! `RpcTimeout` (marked slow/ignore), `NodeDown`, `Adapter`.
+//! Per-decoder edge cases live in `rizer-system-info`'s `tests/decoding.rs`;
+//! drive-loop reentrancy and decode-error recovery live in
+//! `tests/lifecycle.rs`. What stays here:
+//!
+//! - The four live-only error variants the codec cannot exercise:
+//!   `Adapter`, `RpcTimeout`, `NodeDown`, and `RpcEncode` (the
+//!   `From<RpcEncodeError>` conversion).
+//! - `schedulers_online_returns_u32`: a thin convenience wrapper around
+//!   `system_info(SchedulersOnline)` -- the cast / convenience path is a
+//!   live-wrapper concern, not a codec one.
+//! - `unexpected_reply_memory_non_list`: the codec's `tests/decoding.rs`
+//!   does not currently exercise a bare-atom reply for `erlang:memory/0`;
+//!   keep the live-side guard until the codec covers it.
 
 use rizer_etf::Term;
 use rizer_otp_harness::mock::{MockAdapter, atom_term, mock_peer_info, mock_rpc};
 use rizer_rpc::{LocalCaller, Rpc};
 use rizer_symbols::NodeName;
 
-use rizer_system_info_live::{
-    StatisticsKey, SystemFlag, SystemInfoKey, SystemInfoLive, SystemInfoLiveError,
-};
-
-// ---------------------------------------------------------------------------
-// Mock adapter infrastructure
-// ---------------------------------------------------------------------------
+use rizer_system_info_live::{SystemInfoKey, SystemInfoLive, SystemInfoLiveError};
 
 fn build_live(replies: Vec<Term>) -> SystemInfoLive<MockAdapter> {
     let (adapter, _sent) = MockAdapter::new(replies);
@@ -31,90 +36,12 @@ fn uint(n: i32) -> Term {
 }
 
 // ---------------------------------------------------------------------------
-// UnexpectedReply
+// Live-only failure paths
 // ---------------------------------------------------------------------------
 
-/// nodes() with a non-list reply should produce UnexpectedReply.
-#[test]
-fn unexpected_reply_nodes_non_list() {
-    let mut live = build_live(vec![atom_term("garbage")]);
-    let err = live.nodes().unwrap_err();
-    assert!(
-        matches!(
-            err,
-            SystemInfoLiveError::UnexpectedReply {
-                call: "erlang:nodes",
-                ..
-            }
-        ),
-        "expected UnexpectedReply, got {err:?}"
-    );
-}
-
-/// memory() with a non-list reply should produce UnexpectedReply.
-#[test]
-fn unexpected_reply_memory_non_list() {
-    let mut live = build_live(vec![atom_term("garbage")]);
-    let err = live.memory().unwrap_err();
-    assert!(
-        matches!(
-            err,
-            SystemInfoLiveError::UnexpectedReply {
-                call: "erlang:memory",
-                ..
-            }
-        ),
-        "expected UnexpectedReply, got {err:?}"
-    );
-}
-
-// ---------------------------------------------------------------------------
-// DecodeKey
-// ---------------------------------------------------------------------------
-
-/// system_info with a wrong-shape reply produces DecodeKey.
-#[test]
-fn decode_key_system_info_wrong_shape() {
-    let mut live = build_live(vec![Term::Tuple(vec![atom_term("a"), atom_term("b")])]); // not an integer
-    let err = live
-        .system_info(SystemInfoKey::SchedulersOnline)
-        .unwrap_err();
-    assert!(
-        matches!(err, SystemInfoLiveError::DecodeKey { .. }),
-        "expected DecodeKey, got {err:?}"
-    );
-}
-
-/// statistics with wrong shape produces DecodeKey.
-#[test]
-fn decode_key_statistics_wrong_shape() {
-    let mut live = build_live(vec![atom_term("nope")]);
-    let err = live.statistics(StatisticsKey::RunQueue).unwrap_err();
-    assert!(
-        matches!(err, SystemInfoLiveError::DecodeKey { .. }),
-        "expected DecodeKey, got {err:?}"
-    );
-}
-
-/// system_flag with wrong-shape previous value produces DecodeKey.
-#[test]
-fn decode_key_system_flag_wrong_previous() {
-    let mut live = build_live(vec![Term::Tuple(vec![atom_term("x")])]);
-    let err = live
-        .system_flag(SystemFlag::BacktraceDepth(10))
-        .unwrap_err();
-    assert!(
-        matches!(err, SystemInfoLiveError::DecodeKey { .. }),
-        "expected DecodeKey, got {err:?}"
-    );
-}
-
-// ---------------------------------------------------------------------------
-// RpcEncode
-// ---------------------------------------------------------------------------
-
-/// `Rpc::new` with creation=0 produces `RpcEncodeError::InvalidLocalCreation`.
-/// Converting it wraps into `SystemInfoLiveError::RpcEncode`.
+/// `RpcEncode`: `LocalCaller { creation: 0 }` makes `Rpc::new` return
+/// `RpcEncodeError::InvalidLocalCreation`. The `From` impl wraps it into
+/// `SystemInfoLiveError::RpcEncode`.
 #[test]
 fn rpc_encode_fires_for_creation_zero() {
     let local_node = NodeName::parse("rizer@127.0.0.1").unwrap();
@@ -131,12 +58,8 @@ fn rpc_encode_fires_for_creation_zero() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// NodeDown
-// ---------------------------------------------------------------------------
-
-/// Constructing a NodeDown error directly and checking its display.
-/// The variant fires in practice when the dist channel closes mid-call.
+/// `NodeDown` fires in practice when the dist channel closes mid-call.
+/// Construct the variant directly to assert its `Display` carries the call name.
 #[test]
 fn node_down_error_displays_call_name() {
     let err = SystemInfoLiveError::NodeDown {
@@ -149,10 +72,7 @@ fn node_down_error_displays_call_name() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// RpcTimeout
-// ---------------------------------------------------------------------------
-
+/// `RpcTimeout`: the adapter never returns events so the poll loop times out.
 #[test]
 #[ignore = "slow: waits for the 5-second RPC timeout to elapse"]
 fn rpc_timeout_surfaces_on_no_reply() {
@@ -164,11 +84,7 @@ fn rpc_timeout_surfaces_on_no_reply() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// Adapter
-// ---------------------------------------------------------------------------
-
-/// Adapter `send` failure surfaces as `SystemInfoLiveError::Adapter`.
+/// `Adapter` `send` failure surfaces as `SystemInfoLiveError::Adapter`.
 #[test]
 fn adapter_send_error_surfaces_as_adapter_variant() {
     let mut live = build_failing_live();
@@ -179,32 +95,32 @@ fn adapter_send_error_surfaces_as_adapter_variant() {
     );
 }
 
-// Behavioural guarantee 4 (DecodeKey leaves the connection usable) is
-// covered by `decode_error_connection_remains_usable` in
-// `tests/lifecycle.rs`, which additionally asserts two envelopes were
-// sent. Not duplicated here.
-
 // ---------------------------------------------------------------------------
-// nodes_with_info: non-list reply is unexpected
+// Live-wrapper sanity
 // ---------------------------------------------------------------------------
 
+/// The codec covers `parse_memory_reply` against proplist shapes but does
+/// not exercise a bare-atom reply for `erlang:memory/0`. Keep the
+/// live-side guard until the codec covers it.
 #[test]
-fn nodes_with_info_non_list_unexpected() {
-    let mut live = build_live(vec![atom_term("bad")]);
-    let opts = rizer_system_info::NodesInfoOptions::default();
-    let err = live
-        .nodes_with_info(rizer_system_info::NodeFilter::Visible, opts)
-        .unwrap_err();
+fn unexpected_reply_memory_non_list() {
+    let mut live = build_live(vec![atom_term("garbage")]);
+    let err = live.memory().unwrap_err();
     assert!(
-        matches!(err, SystemInfoLiveError::UnexpectedReply { .. }),
+        matches!(
+            err,
+            SystemInfoLiveError::UnexpectedReply {
+                call: "erlang:memory",
+                ..
+            }
+        ),
         "expected UnexpectedReply, got {err:?}"
     );
 }
 
-// ---------------------------------------------------------------------------
-// schedulers_online convenience
-// ---------------------------------------------------------------------------
-
+/// `schedulers_online()` is a thin convenience wrapper that casts the
+/// `system_info(SchedulersOnline)` result to `u32`. The cast is a live-wrapper
+/// concern, not a codec one.
 #[test]
 fn schedulers_online_returns_u32() {
     let mut live = build_live(vec![uint(8)]);

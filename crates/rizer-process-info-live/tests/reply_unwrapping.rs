@@ -1,17 +1,20 @@
-//! Reply-shape unwrapping tests.
+//! Lifecycle-shape sanity test and live-only failure-path coverage.
 //!
-//! Exercises `undefined` -> `Ok(None)`, list -> decoded `ProcessInfo`,
-//! malformed shape -> `UnexpectedReply`, and per-error-variant coverage.
+//! Per-item decoder edge cases live in `rizer-process-info`'s
+//! `tests/decoding.rs`; the drive-loop reentrancy and decode-error-recovery
+//! guarantees live in `tests/lifecycle.rs`. What stays here:
+//!
+//! - One happy-path "envelope through drive loop" sanity test
+//!   (`undefined_reply_returns_ok_none`).
+//! - The four live-only error variants that the codec cannot exercise:
+//!   `Adapter`, `RpcTimeout`, `NodeDown`, and `RpcEncode` (which surface
+//!   adapter failures and the `From<RpcEncodeError>` conversion).
 
 use rizer_etf::Term;
-use rizer_otp_harness::mock::{MockAdapter, atom, atom_term, mock_peer_info, mock_rpc};
-use rizer_process_info_live::{Item, ProcessInfoLive, ProcessInfoLiveError};
+use rizer_otp_harness::mock::{MockAdapter, atom, mock_peer_info, mock_rpc};
+use rizer_process_info_live::{ProcessInfoLive, ProcessInfoLiveError};
 use rizer_rpc::{LocalCaller, Rpc};
 use rizer_symbols::{NodeName, Pid};
-
-// ---------------------------------------------------------------------------
-// Mock adapter infrastructure
-// ---------------------------------------------------------------------------
 
 fn build_live(replies: Vec<Term>) -> ProcessInfoLive<MockAdapter> {
     let (adapter, _sent) = MockAdapter::new(replies);
@@ -28,7 +31,7 @@ fn synthetic_pid() -> Pid {
 }
 
 // ---------------------------------------------------------------------------
-// Dead process: `undefined` -> `Ok(None)`
+// Lifecycle sanity: `undefined` envelope flows end-to-end
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -42,74 +45,8 @@ fn undefined_reply_returns_ok_none() {
     );
 }
 
-#[test]
-fn info_items_undefined_returns_ok_none() {
-    let mut live = build_live(vec![Term::Atom(atom("undefined"))]);
-    let pid = synthetic_pid();
-    let result = live.info_items(&pid, &[Item::Memory]);
-    assert!(matches!(result, Ok(None)));
-}
-
 // ---------------------------------------------------------------------------
-// Empty list -> Ok(Some(default ProcessInfo))
-// ---------------------------------------------------------------------------
-
-#[test]
-fn empty_list_reply_returns_ok_some_default() {
-    let mut live = build_live(vec![Term::Nil]);
-    let pid = synthetic_pid();
-    let result = live.info(&pid);
-    assert!(matches!(result, Ok(Some(_))));
-}
-
-// ---------------------------------------------------------------------------
-// Malformed shape -> `UnexpectedReply`
-// ---------------------------------------------------------------------------
-
-#[test]
-fn bare_non_undefined_atom_is_unexpected() {
-    let mut live = build_live(vec![Term::Atom(atom("something_else"))]);
-    let pid = synthetic_pid();
-    let err = live.info(&pid).unwrap_err();
-    assert!(
-        matches!(
-            err,
-            ProcessInfoLiveError::UnexpectedReply {
-                call: "erlang:process_info",
-                ..
-            }
-        ),
-        "expected UnexpectedReply, got {err:?}"
-    );
-}
-
-#[test]
-fn tuple_reply_is_unexpected() {
-    let t = Term::Tuple(vec![Term::SmallInteger(1), Term::SmallInteger(2)]);
-    let mut live = build_live(vec![t]);
-    let pid = synthetic_pid();
-    let err = live.info(&pid).unwrap_err();
-    assert!(matches!(err, ProcessInfoLiveError::UnexpectedReply { .. }));
-}
-
-#[test]
-fn processes_non_list_reply_is_unexpected() {
-    let mut live = build_live(vec![Term::Atom(atom("garbage"))]);
-    let err = live.list_processes().unwrap_err();
-    assert!(
-        matches!(
-            err,
-            ProcessInfoLiveError::UnexpectedReply {
-                call: "erlang:processes",
-                ..
-            }
-        ),
-        "expected UnexpectedReply for processes, got {err:?}"
-    );
-}
-
-// ---------------------------------------------------------------------------
-// Per-error-variant coverage
+// Live-only failure paths
 // ---------------------------------------------------------------------------
 
 /// `Adapter` error: the adapter's `send` returns an Err.
@@ -125,7 +62,6 @@ fn adapter_send_error_surfaces_as_adapter_variant() {
 }
 
 /// `RpcTimeout`: the adapter never returns events so the poll loop times out.
-/// We use a special no-reply adapter that always returns empty on poll.
 #[test]
 #[ignore = "slow: waits for the 5-second RPC timeout to elapse"]
 fn rpc_timeout_surfaces_on_no_reply() {
@@ -138,8 +74,8 @@ fn rpc_timeout_surfaces_on_no_reply() {
     );
 }
 
-/// `NodeDown`: surface the error variant directly by constructing it.
-/// The variant fires in practice when the dist channel closes mid-call.
+/// `NodeDown` fires in practice when the dist channel closes mid-call.
+/// Construct the variant directly to assert its `Display` carries the call name.
 #[test]
 fn node_down_error_displays_call_name() {
     let err = ProcessInfoLiveError::NodeDown {
@@ -152,15 +88,14 @@ fn node_down_error_displays_call_name() {
     );
 }
 
-/// `RpcEncode`: creation == 0 causes `Rpc::new` to fail but we bypass that.
-/// Instead, build a `Rpc` with creation=1, then check `from` for the error.
-/// The real trigger is `LocalCaller { creation: 0 }` -- verify it rejects.
+/// `RpcEncode`: `LocalCaller { creation: 0 }` makes `Rpc::new` return
+/// `RpcEncodeError::InvalidLocalCreation`. The `From` impl wraps it.
 #[test]
 fn rpc_encode_fires_for_creation_zero() {
     let local_node = NodeName::parse("rizer@127.0.0.1").unwrap();
     let local_caller = LocalCaller {
         node: local_node,
-        creation: 0, // triggers RpcEncodeError::InvalidLocalCreation
+        creation: 0,
     };
     let result = Rpc::new(local_caller);
     let rpc_err = result.unwrap_err();
@@ -168,108 +103,5 @@ fn rpc_encode_fires_for_creation_zero() {
     assert!(
         matches!(wrapped, ProcessInfoLiveError::RpcEncode(_)),
         "expected RpcEncode, got {wrapped:?}"
-    );
-}
-
-/// `DecodeItem`: proplist arrives but a specific item's value is malformed.
-#[test]
-fn decode_item_error_surfaces_for_malformed_item_value() {
-    let bad_proplist = Term::List {
-        elements: vec![Term::Tuple(vec![
-            atom_term("status"),
-            Term::SmallInteger(99), // expected an atom
-        ])],
-        tail: Box::new(Term::Nil),
-    };
-    let mut live = build_live(vec![bad_proplist]);
-    let pid = synthetic_pid();
-    let err = live.info_items(&pid, &[Item::Status]).unwrap_err();
-    assert!(
-        matches!(
-            err,
-            ProcessInfoLiveError::DecodeItem {
-                item: Item::Status,
-                ..
-            }
-        ),
-        "expected DecodeItem for status, got {err:?}"
-    );
-}
-
-/// `UnexpectedReply`: a malformed proplist element (not a 2-tuple) inside a list.
-#[test]
-fn unexpected_reply_for_malformed_proplist_element() {
-    let bad_proplist = Term::List {
-        elements: vec![Term::SmallInteger(42)], // not a {key, value} tuple
-        tail: Box::new(Term::Nil),
-    };
-    let mut live = build_live(vec![bad_proplist]);
-    let pid = synthetic_pid();
-    let err = live.info(&pid).unwrap_err();
-    assert!(matches!(err, ProcessInfoLiveError::UnexpectedReply { .. }));
-}
-
-// ---------------------------------------------------------------------------
-// list_processes: empty list and pid list
-// ---------------------------------------------------------------------------
-
-#[test]
-fn list_processes_empty() {
-    let mut live = build_live(vec![Term::Nil]);
-    let pids = live.list_processes().unwrap();
-    assert!(pids.is_empty());
-}
-
-#[test]
-fn list_processes_with_pids() {
-    let p = synthetic_pid();
-    let pid_list = Term::List {
-        elements: vec![Term::Pid(p.clone())],
-        tail: Box::new(Term::Nil),
-    };
-    let mut live = build_live(vec![pid_list]);
-    let pids = live.list_processes().unwrap();
-    assert_eq!(pids.len(), 1);
-    assert_eq!(pids[0], p);
-}
-
-#[test]
-fn list_processes_non_pid_element_is_unexpected() {
-    let bad = Term::List {
-        elements: vec![Term::SmallInteger(1)],
-        tail: Box::new(Term::Nil),
-    };
-    let mut live = build_live(vec![bad]);
-    let err = live.list_processes().unwrap_err();
-    assert!(matches!(err, ProcessInfoLiveError::UnexpectedReply { .. }));
-}
-
-// ---------------------------------------------------------------------------
-// Decode error does not invalidate connection (behavioural guarantee 7)
-// ---------------------------------------------------------------------------
-
-#[test]
-fn decode_error_leaves_connection_usable() {
-    let bad = Term::List {
-        elements: vec![Term::Tuple(vec![
-            atom_term("status"),
-            Term::SmallInteger(99),
-        ])],
-        tail: Box::new(Term::Nil),
-    };
-    let good = Term::Atom(atom("undefined")); // dead process -> Ok(None)
-    let mut live = build_live(vec![bad, good]);
-    let pid = synthetic_pid();
-
-    let first = live.info_items(&pid, &[Item::Status]);
-    assert!(
-        matches!(first, Err(ProcessInfoLiveError::DecodeItem { .. })),
-        "first call: expected DecodeItem, got {first:?}"
-    );
-
-    let second = live.info(&pid);
-    assert!(
-        matches!(second, Ok(None)),
-        "second call: expected Ok(None), got {second:?}"
     );
 }
