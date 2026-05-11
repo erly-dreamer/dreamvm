@@ -132,6 +132,17 @@ introduced silent divergence (some local copies mis-described
   accumulation otherwise). Returns `None` for any non-integer
   variant. Decoders that need a typed error wrap the `None` at
   the call site.
+- `etf_map_get_atom_strict(&[(Term, Term)], &str) -> Result<Option<Atom>, TermDescription>`
+  -- atom-keyed map lookup that distinguishes the three relevant
+  cases: `Ok(None)` for key absent, `Ok(Some(atom))` for key
+  present with an atom value, and `Err(describe_term(v))` for
+  key present with a non-atom value. Used by phase-9.5 BIF
+  decoders that need to surface `Field is wrong type` as a
+  typed `DecodeX` error rather than collapsing it to
+  `MissingKey`. Plain "key absent or wrong type both return
+  None" lookups should stay local to the caller; the strict
+  helper earns its place when the absent-vs-wrong-type
+  distinction is load-bearing.
 
 ## Out of scope
 

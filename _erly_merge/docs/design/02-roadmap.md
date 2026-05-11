@@ -1103,8 +1103,10 @@ pattern preserves the sans-io property of consumers like
 - **`rizer-net-kernel`** + **`rizer-net-kernel-live`** --
   distribution kernel state.
 - **`rizer-supervisor`** + **`rizer-supervisor-live`** --
-  supervisor tree walk (`supervisor:which_children/1`
-  recursive).
+  single-level supervisor query: `which_children/1`,
+  `count_children/1`, `get_childspec/2`. Recursive tree
+  walk is live-tier composition, out of scope for the
+  codec.
 - **`rizer-persistent-term`** + **`rizer-persistent-term-live`**
   -- read-only persistent_term query.
 - **`rizer-sys`** + **`rizer-sys-live`** -- introspection
