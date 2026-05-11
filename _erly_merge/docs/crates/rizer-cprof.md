@@ -108,6 +108,17 @@ pub struct CprofModule {
     pub functions: Vec<CprofFunction>,
 }
 
+impl CprofModule {
+    /// Calls attributed to functions filtered out by
+    /// `cprof:analyse(_, Limit)`. Computed as
+    /// `mod_call_count - sum(functions[*].call_count)`. Returns `0`
+    /// when no filtering occurred (i.e. when `Limit = 0` or all
+    /// functions survived). Uses `saturating_sub` to defend against
+    /// fabricated `CprofAnalysis::new()` data where the OTP
+    /// invariant `mod_call_count >= sum(functions)` might not hold.
+    pub fn hidden_call_count(&self) -> u64;
+}
+
 /// One function's call-count entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CprofFunction {

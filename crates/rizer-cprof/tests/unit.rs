@@ -8,7 +8,7 @@
 use rizer_etf::{BigInt, Sign, Term};
 use rizer_symbols::Atom;
 
-use rizer_cprof::{CprofError, parse_term};
+use rizer_cprof::{CprofError, CprofFunction, CprofMfa, CprofModule, parse_term};
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -453,4 +453,73 @@ fn module_entry_not_tuple_rejected() {
         matches!(err, CprofError::InvalidShape { .. }),
         "expected InvalidShape for non-tuple module entry, got {err:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// CprofModule::hidden_call_count
+// ---------------------------------------------------------------------------
+
+fn make_atom(s: &str) -> Atom {
+    Atom::from_utf8(s.as_bytes()).expect("valid atom")
+}
+
+fn make_module(module: &str, mod_call_count: u64, funcs: &[(&str, &str, u32, u64)]) -> CprofModule {
+    let functions = funcs
+        .iter()
+        .map(|(m, f, a, c)| CprofFunction {
+            mfa: CprofMfa {
+                module: make_atom(m),
+                function: make_atom(f),
+                arity: *a,
+            },
+            call_count: *c,
+        })
+        .collect();
+    CprofModule {
+        module: make_atom(module),
+        mod_call_count,
+        functions,
+    }
+}
+
+#[test]
+fn hidden_call_count_with_filtered_functions() {
+    // mod_call_count 1000, functions sum to 700 -> hidden = 300.
+    let m = make_module(
+        "mymod",
+        1000,
+        &[("mymod", "foo", 0, 400), ("mymod", "bar", 1, 300)],
+    );
+    assert_eq!(m.hidden_call_count(), 300);
+}
+
+#[test]
+fn hidden_call_count_all_visible_is_zero() {
+    // mod_call_count == sum(functions) -> no filtering -> hidden = 0.
+    let m = make_module(
+        "mymod",
+        500,
+        &[("mymod", "foo", 0, 300), ("mymod", "bar", 1, 200)],
+    );
+    assert_eq!(m.hidden_call_count(), 0);
+}
+
+#[test]
+fn hidden_call_count_empty_functions_is_mod_count() {
+    // Empty function list (Limit filtered everything) -> hidden = mod_call_count.
+    let m = make_module("mymod", 42, &[]);
+    assert_eq!(m.hidden_call_count(), 42);
+}
+
+#[test]
+fn hidden_call_count_saturates_on_fabricated_data() {
+    // Fabricated data where sum(functions) > mod_call_count -> saturate to 0.
+    let m = make_module("mymod", 10, &[("mymod", "foo", 0, 20)]);
+    assert_eq!(m.hidden_call_count(), 0);
+}
+
+#[test]
+fn hidden_call_count_zero_mod_count() {
+    let m = make_module("mymod", 0, &[]);
+    assert_eq!(m.hidden_call_count(), 0);
 }
