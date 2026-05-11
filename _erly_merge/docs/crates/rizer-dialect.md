@@ -44,6 +44,7 @@ output. `rizer-dialect` is where they converge.
       pub fn atom<'a>(&self, atom: &'a Atom) -> AtomDisplay<'a>;
       pub fn module<'a>(&self, module: &'a ModuleRef) -> ModuleDisplay<'a>;
       pub fn function<'a>(&self, func: &'a FunctionRef) -> FunctionDisplay<'a>;
+      pub fn mfa<'a>(&self, mfa: &'a Mfa) -> MfaDisplay<'a>;
       pub fn pid<'a>(&self, pid: &'a Pid, local_node: Option<&'a NodeName>)
           -> PidDisplay<'a>;
       pub fn port<'a>(&self, port: &'a Port, local_node: Option<&'a NodeName>)
@@ -55,9 +56,9 @@ output. `rizer-dialect` is where they converge.
   ```
 
   Wrapper types (`AtomDisplay`, `ModuleDisplay`, `FunctionDisplay`,
-  `PidDisplay`, `PortDisplay`, `RefDisplay`, `TermDisplay`) are public so
-  consumers can store them in struct fields or `Vec`s without re-calling the
-  method.
+  `MfaDisplay`, `PidDisplay`, `PortDisplay`, `RefDisplay`, `TermDisplay`) are
+  public so consumers can store them in struct fields or `Vec`s without
+  re-calling the method.
 
 - **`local_node` is per-call** -- not stored on `Dialect`. Tools that format
   identifiers from multiple nodes in the same output pass the correct local
@@ -81,6 +82,9 @@ output. `rizer-dialect` is where they converge.
 | Erlang module `lists` | `lists` | `:lists` | `lists` |
 | Elixir module `Elixir.Foo.Bar` (as FunctionRef) | `Elixir.Foo.Bar:f/1` | `Foo.Bar.f/1` | `Elixir.Foo.Bar:f/1` |
 | Gleam module `mod@sub` (as FunctionRef) | `mod@sub:f/1` | `:mod@sub.f/1` | `mod/sub.f/1` |
+| Erlang module MFA (`lists:reverse/1`) | `lists:reverse/1` | `:lists.reverse/1` | `lists:reverse/1` |
+| Elixir module MFA (`Elixir.Foo.Bar:baz/0`) | `'Elixir.Foo.Bar':baz/0` | `Foo.Bar.baz/0` | `'Elixir.Foo.Bar':baz/0` |
+| Gleam module MFA (`mod@sub:init/1`) | `mod@sub:init/1` | `:mod@sub.init/1` | `mod/sub.init/1` |
 | Local pid (`nonode@nohost` or node matches) | `<0.42.0>` | `#PID<0.42.0>` | `<0.42.0>` |
 | Remote pid | `<node.42.0>` | `#PID<node.42.0>` | `<node.42.0>` |
 | Port | `#Port<node.id>` | `#Port<node.id>` | `#Port<node.id>` |
@@ -97,7 +101,20 @@ Notes:
   in Elixir, not `:'mod@sub'`.
 - **Elixir MFA separator** is `.` (dot), not `:` (colon). Erlang and Gleam
   non-Gleam-module MFAs use `:`. Gleam-module MFAs in the Gleam dialect use
-  `.` with the slash-joined module name (`mod/sub.f/1`).
+  `.` with the slash-joined module name (`mod/sub.f/1`). This applies to both
+  `dialect.function(&FunctionRef)` and `dialect.mfa(&Mfa)`.
+- **Mfa Erlang-dialect output is byte-equal to `Mfa::Display`.** Both use
+  `push_atom_name` on module and function atoms. Note that Elixir module atoms
+  (e.g. `Elixir.Foo.Bar`) start with uppercase and therefore get single-quoted
+  by `push_atom_name` in Erlang dialect: `'Elixir.Foo.Bar':baz/0`. This
+  differs from `dialect.function(&FunctionRef)` where `module_fmt` renders the
+  BEAM atom verbatim without quoting; the two methods are not byte-equal for
+  Elixir modules. The `mfa` method uses `Mfa::Display`-compatible quoting as
+  the correct behaviour for an `Atom`-typed module field.
+- **Mfa module classification** uses `ModuleRef::from_atom` at format time.
+  `Mfa` carries only an `Atom` for the module field; the dialect formatter
+  classifies it on the fly (Erlang / Elixir / Gleam) to apply the appropriate
+  per-dialect rendering.
 - **Gleam primitive fallbacks** (Pid, Port, Ref, atom, list, tuple, map) are
   Erlang-form at v0.1. No widely-established Gleam runtime shell convention
   exists. The deferred entry below covers the revisit trigger.
@@ -139,11 +156,6 @@ Notes:
   point the enum is amended and the rendering matrix updated. v0.1 ships
   Erlang-form fallbacks for Gleam primitives rather than returning `None` /
   an error, which would impose an unnecessary match on all callers.
-- **`dialect.mfa(&Mfa)` method.** ADR 0021 notes this as the natural
-  complement to `dialect.function(&FunctionRef)` once ADR 0019's
-  `rizer-symbols::Mfa` type lands. Not implemented at v0.1 because the `Mfa`
-  type is not yet in the workspace; adding a `todo!()` stub would be dead
-  API. Deferred until `rizer-symbols::Mfa` ships.
 - **Differential oracle** (`cargo xtask gen-dialect-oracle`). The Erlang and
   Elixir dialects' pid and MFA renderings can be oracle-tested against OTP-
   shell output and `iex inspect/1` respectively, following ADR 0008 /
@@ -157,7 +169,7 @@ Notes:
 - `Dialect` enum with `Erlang`, `Elixir`, `Gleam` variants. Derives per
   spec. `FromStr` (case-insensitive), `Display` (lowercase). `UnknownDialect`
   error type.
-- Seven formatter methods (`atom`, `module`, `function`, `pid`, `port`,
+- Eight formatter methods (`atom`, `module`, `function`, `mfa`, `pid`, `port`,
   `reference`, `term`) returning public wrapper types. All wrapper types
   implement `Display`.
 - `MAX_TERM_DEPTH = 10`. Depth cap enforced in `term` formatter.

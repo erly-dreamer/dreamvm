@@ -6,7 +6,7 @@
 
 use rizer_dialect::Dialect;
 use rizer_etf::Term;
-use rizer_symbols::{Atom, FunctionRef, ModuleRef, NodeName, Pid, Port, Ref};
+use rizer_symbols::{Atom, FunctionRef, Mfa, ModuleRef, NodeName, Pid, Port, Ref};
 
 fn elx() -> Dialect {
     Dialect::Elixir
@@ -108,6 +108,55 @@ fn elixir_mfa_gleam_module() {
     // `mod@sub` is a bare atom (no quoting needed); Elixir form is `:mod@sub.init/1`.
     let f = FunctionRef::new(ModuleRef::gleam(&["mod", "sub"]), atom("init"), 1);
     assert_eq!(elx().function(&f).to_string(), ":mod@sub.init/1");
+}
+
+// ---------------------------------------------------------------------------
+// Mfa formatting
+// ---------------------------------------------------------------------------
+
+fn mfa(m: &str, f: &str, a: u32) -> Mfa {
+    Mfa {
+        module: atom(m),
+        function: atom(f),
+        arity: a,
+    }
+}
+
+#[test]
+fn elixir_dialect_mfa_bare_erlang_module() {
+    // Erlang module rendered as Elixir atom: `:lists.reverse/1`.
+    assert_eq!(
+        elx().mfa(&mfa("lists", "reverse", 1)).to_string(),
+        ":lists.reverse/1"
+    );
+}
+
+#[test]
+fn elixir_dialect_mfa_elixir_module() {
+    // Elixir prefix stripped: `Foo.Bar.baz/0`.
+    assert_eq!(
+        elx().mfa(&mfa("Elixir.Foo.Bar", "baz", 0)).to_string(),
+        "Foo.Bar.baz/0"
+    );
+}
+
+#[test]
+fn elixir_dialect_mfa_gleam_module() {
+    // Gleam module rendered as bare atom (no Elixir mapping): `:mod@sub.init/1`.
+    // `mod@sub` is a valid bare atom in Erlang; `push_atom_name` does not quote it.
+    assert_eq!(
+        elx().mfa(&mfa("mod@sub", "init", 1)).to_string(),
+        ":mod@sub.init/1"
+    );
+}
+
+#[test]
+fn elixir_mfa_quoted_function_name() {
+    // Function names that require atom quoting still get it.
+    assert_eq!(
+        elx().mfa(&mfa("lists", "odd name", 0)).to_string(),
+        ":lists.'odd name'/0"
+    );
 }
 
 // ---------------------------------------------------------------------------

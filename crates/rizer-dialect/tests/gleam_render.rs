@@ -7,7 +7,7 @@
 
 use rizer_dialect::Dialect;
 use rizer_etf::Term;
-use rizer_symbols::{Atom, FunctionRef, ModuleRef, NodeName, Pid, Port, Ref};
+use rizer_symbols::{Atom, FunctionRef, Mfa, ModuleRef, NodeName, Pid, Port, Ref};
 
 fn gleam() -> Dialect {
     Dialect::Gleam
@@ -94,6 +94,55 @@ fn gleam_mfa_erlang_module_erlang_form() {
 fn gleam_mfa_elixir_module_erlang_form() {
     let f = FunctionRef::new(ModuleRef::elixir(&["Foo", "Bar"]), atom("baz"), 0);
     assert_eq!(gleam().function(&f).to_string(), "Elixir.Foo.Bar:baz/0");
+}
+
+// ---------------------------------------------------------------------------
+// Mfa formatting -- Gleam specialisation + Erlang-form fallbacks
+// ---------------------------------------------------------------------------
+
+fn mfa(m: &str, f: &str, a: u32) -> Mfa {
+    Mfa {
+        module: atom(m),
+        function: atom(f),
+        arity: a,
+    }
+}
+
+#[test]
+fn gleam_mfa_bare_erlang_module() {
+    // Erlang module: Erlang-form fallback `lists.reverse/1`.
+    assert_eq!(
+        gleam().mfa(&mfa("lists", "reverse", 1)).to_string(),
+        "lists:reverse/1"
+    );
+}
+
+#[test]
+fn gleam_mfa_elixir_module() {
+    // Elixir module: no Gleam mapping; BEAM atom verbatim with Erlang separator.
+    assert_eq!(
+        gleam().mfa(&mfa("Elixir.Foo.Bar", "baz", 0)).to_string(),
+        "Elixir.Foo.Bar:baz/0"
+    );
+}
+
+#[test]
+fn gleam_mfa_gleam_module() {
+    // Gleam module: `mod/sub.init/1` (Gleam source-ish syntax).
+    assert_eq!(
+        gleam().mfa(&mfa("mod@sub", "init", 1)).to_string(),
+        "mod/sub.init/1"
+    );
+}
+
+#[test]
+fn gleam_mfa_quoted_function_name() {
+    // Function names requiring quoting still get it (Erlang-form fallback,
+    // Gleam has no different atom quoting convention at v0.1).
+    assert_eq!(
+        gleam().mfa(&mfa("lists", "odd name", 0)).to_string(),
+        "lists:'odd name'/0"
+    );
 }
 
 // ---------------------------------------------------------------------------

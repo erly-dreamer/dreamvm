@@ -7,7 +7,7 @@
 
 use rizer_dialect::Dialect;
 use rizer_etf::{BigInt, EtfFloat, Sign, Term};
-use rizer_symbols::{Atom, FunctionRef, ModuleRef, NodeName, Pid, Port, Ref};
+use rizer_symbols::{Atom, FunctionRef, Mfa, ModuleRef, NodeName, Pid, Port, Ref};
 
 fn erl() -> Dialect {
     Dialect::Erlang
@@ -111,6 +111,72 @@ fn erlang_mfa_elixir_module() {
 fn erlang_mfa_gleam_module() {
     let f = FunctionRef::new(ModuleRef::gleam(&["mod", "sub"]), atom("init"), 1);
     assert_eq!(erl().function(&f).to_string(), "mod@sub:init/1");
+}
+
+// ---------------------------------------------------------------------------
+// Mfa formatting
+// ---------------------------------------------------------------------------
+
+fn mfa(m: &str, f: &str, a: u32) -> Mfa {
+    Mfa {
+        module: atom(m),
+        function: atom(f),
+        arity: a,
+    }
+}
+
+#[test]
+fn erlang_dialect_mfa_bare_erlang_module() {
+    // `lists:reverse/1` -- canonical OTP MFA form.
+    assert_eq!(
+        erl().mfa(&mfa("lists", "reverse", 1)).to_string(),
+        "lists:reverse/1"
+    );
+}
+
+#[test]
+fn erlang_dialect_mfa_elixir_module() {
+    // `'Elixir.Foo.Bar':baz/0` -- Elixir module atoms start with uppercase so
+    // `push_atom_name` single-quotes them in Erlang dialect. Byte-equal to
+    // `Mfa::Display` (which also uses `push_atom_name`).
+    assert_eq!(
+        erl().mfa(&mfa("Elixir.Foo.Bar", "baz", 0)).to_string(),
+        "'Elixir.Foo.Bar':baz/0"
+    );
+}
+
+#[test]
+fn erlang_dialect_mfa_gleam_module() {
+    // `mod@sub:init/1` -- BEAM atom verbatim in Erlang dialect.
+    assert_eq!(
+        erl().mfa(&mfa("mod@sub", "init", 1)).to_string(),
+        "mod@sub:init/1"
+    );
+}
+
+#[test]
+fn erlang_mfa_quoted_function_name() {
+    // Function names requiring Erlang quoting are quoted.
+    assert_eq!(
+        erl().mfa(&mfa("mod", "odd name", 0)).to_string(),
+        "mod:'odd name'/0"
+    );
+}
+
+#[test]
+fn erlang_mfa_byte_equal_to_mfa_display() {
+    // Erlang-dialect MfaDisplay must be byte-equal to Mfa::Display.
+    let m = mfa("lists", "reverse", 1);
+    assert_eq!(erl().mfa(&m).to_string(), format!("{}", m));
+
+    let m2 = mfa("Elixir.Foo.Bar", "baz", 0);
+    assert_eq!(erl().mfa(&m2).to_string(), format!("{}", m2));
+
+    let m3 = mfa("mod@sub", "init", 1);
+    assert_eq!(erl().mfa(&m3).to_string(), format!("{}", m3));
+
+    let m4 = mfa("mod", "odd name", 0);
+    assert_eq!(erl().mfa(&m4).to_string(), format!("{}", m4));
 }
 
 // ---------------------------------------------------------------------------

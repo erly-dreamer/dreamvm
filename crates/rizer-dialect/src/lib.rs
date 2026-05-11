@@ -55,6 +55,7 @@
 
 mod atom_fmt;
 mod function_fmt;
+mod mfa_fmt;
 mod module_fmt;
 mod node_fmt;
 mod term_fmt;
@@ -63,7 +64,7 @@ use std::fmt;
 use std::str::FromStr;
 
 pub use rizer_etf::Term;
-pub use rizer_symbols::{Atom, FunctionRef, NodeName, Pid, Port, Ref};
+pub use rizer_symbols::{Atom, FunctionRef, Mfa, NodeName, Pid, Port, Ref};
 
 /// Maximum depth to which [`Dialect::term`] recurses into a [`Term`] tree.
 ///
@@ -198,6 +199,30 @@ impl Dialect {
         }
     }
 
+    /// Render an [`Mfa`] in this dialect.
+    ///
+    /// [`Mfa`] carries a plain `Atom` for the module field (no source-language
+    /// tag). The module atom is classified at format time via
+    /// `ModuleRef::from_atom`, and per-dialect rendering follows the same matrix
+    /// as [`Dialect::function`]:
+    ///
+    /// - **Erlang**: `module:function/arity`. Atom quoting via
+    ///   `push_atom_name` on both module and function. Output is byte-equal to
+    ///   `format!("{}", mfa)` (the `Mfa::Display` impl).
+    /// - **Elixir**: dispatch on the classified module variant:
+    ///   - Erlang module (`lists`) -> `:lists.function/arity`
+    ///   - Elixir module (`Elixir.Foo.Bar`) -> `Foo.Bar.function/arity`
+    ///   - Gleam module (`mod@sub`) -> `:mod@sub.function/arity`
+    /// - **Gleam**: dispatch on the classified module variant:
+    ///   - Gleam module (`mod@sub`) -> `mod/sub.function/arity`
+    ///   - Others -> Erlang-form fallback `module:function/arity`
+    pub fn mfa<'a>(&self, mfa: &'a Mfa) -> MfaDisplay<'a> {
+        MfaDisplay {
+            dialect: *self,
+            mfa,
+        }
+    }
+
     /// Render a [`Pid`] in this dialect.
     ///
     /// `local_node` is matched against the pid's node atom. A pid is
@@ -294,6 +319,18 @@ pub struct FunctionDisplay<'a> {
 impl fmt::Display for FunctionDisplay<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         function_fmt::fmt_function(f, self.dialect, self.func)
+    }
+}
+
+/// Display wrapper returned by [`Dialect::mfa`].
+pub struct MfaDisplay<'a> {
+    dialect: Dialect,
+    mfa: &'a Mfa,
+}
+
+impl fmt::Display for MfaDisplay<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        mfa_fmt::fmt_mfa(f, self.dialect, self.mfa)
     }
 }
 
