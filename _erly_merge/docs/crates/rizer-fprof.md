@@ -90,6 +90,11 @@ impl FprofProfile {
 
     /// Consume the profile and yield the owned event stream.
     pub fn into_events(self) -> Vec<FprofEvent>;
+
+    /// Infer which trace-flag categories were active when the
+    /// recording was made by walking the decoded event stream.
+    /// Pure inference; no metadata sidecar. See [`ObservedFlags`].
+    pub fn observed_flags(&self) -> ObservedFlags;
 }
 
 // ----- event shape --------------------------------------------------
@@ -165,6 +170,21 @@ pub enum FprofEvent {
         pid: Pid,
         parent: Pid,
         init: FprofMfaArgs,
+        timestamp: Timestamp,
+    },
+
+    /// `{trace_ts, Pid, exception_from, {M,F,A}, {Class,Value}, TS}`.
+    /// Class is `error`, `exit`, or `throw`; `value` is the raw
+    /// exception term. Produced when a function is traced with a
+    /// `{exception_trace}` match-spec action. Before this variant
+    /// existed, these events routed to `Unknown`, silently corrupting
+    /// aggregation engines (the function was never popped from the
+    /// call stack).
+    ExceptionFrom {
+        pid: Pid,
+        mfa: FprofMfa,
+        class: rizer_trace_events::ExceptionClass,
+        value: Term,
         timestamp: Timestamp,
     },
 
@@ -278,6 +298,27 @@ pub enum FprofError {
         field: &'static str,
         detail: String,
     },
+}
+
+// ----- observed flags -----------------------------------------------
+
+/// Trace-flag categories inferred from the decoded event stream.
+/// Pure inference; no metadata sidecar. Each field is `true` iff at
+/// least one event of that category appeared in the stream.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ObservedFlags {
+    pub call: bool,
+    pub return_to: bool,
+    /// Implied by `in`/`out` scheduling events.
+    pub running_procs: bool,
+    /// Implied by `spawned` / `spawn` events.
+    pub procs_spawn: bool,
+    /// Implied by `exit` events.
+    pub procs_exit: bool,
+    pub garbage_collection: bool,
+    /// Present when `exception_trace` match-spec actions were active.
+    pub exception_from: bool,
+    pub drop: bool,
 }
 ```
 
@@ -419,6 +460,18 @@ Decoded via `rizer_trace_events::Timestamp::NowStyle`.
   asks for the streaming iterator).
 - **Criterion benchmarks.** Per the deferred-benchmark
   pattern.
+- **Trace metadata sidecar (FPROF-009, deferred, not declined).**
+  The trace file itself carries no active trace-flag set, OTP
+  version, or host details -- that gap is on the OTP side, not
+  ours. `observed_flags()` covers the inference case for flag
+  detection. A richer sidecar format (e.g., a `.meta` file
+  recorded alongside the trace at collection time) would let
+  engines surface precision findings ("OWN time includes
+  scheduler wait because `running_procs` was off"). Deferred
+  until a concrete tool consumer surfaces with the use case;
+  defining a new file format without that demand risks
+  over-fitting. Tracked as FPROF-009 in
+  `rizer-tools/docs/tools/rizer-fprof/upstream-wishlist.md`.
 
 ## Definition of done for v0.1
 
