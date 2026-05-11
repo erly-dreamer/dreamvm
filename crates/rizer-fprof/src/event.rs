@@ -8,12 +8,7 @@ use rizer_symbols::{Atom, Pid};
 use rizer_trace_events::Timestamp;
 
 /// One event from an fprof trace file.
-///
-/// `PartialEq`/`Eq` are not derived because variant payloads
-/// include [`rizer_etf::Term`] (which does not derive them) and
-/// [`rizer_trace_events::Timestamp`] (which does not derive
-/// them at v0.1).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FprofEvent {
     /// `{trace_ts, Pid, call, MFA, {cp, CP}, TS}`. Distinct
     /// from a plain trace-file call record by the `{cp, CP}`
@@ -129,7 +124,7 @@ pub struct FprofMfa {
 /// (default-on for trace recording, default-off for spawn
 /// records); both shapes appear, depending on the call site
 /// and the recording flags.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FprofMfaArgs {
     /// `{Module, Function, Arity}`.
     Arity(FprofMfa),
