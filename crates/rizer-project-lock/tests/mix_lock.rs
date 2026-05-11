@@ -1,0 +1,210 @@
+//! Unit tests for the mix.lock parser.
+//!
+//! All inputs are hand-constructed source bytes covering the shapes
+//! described in the scope doc's Definition of done.
+
+use rizer_project_lock::{LockfileError, PackageSource, parse_mix_lock};
+
+// ---------------------------------------------------------------------------
+// Empty map
+// ---------------------------------------------------------------------------
+
+#[test]
+fn empty_map_parses_to_empty_lockfile() {
+    let lf = parse_mix_lock(b"%{}").expect("should parse");
+    assert_eq!(lf.format_version, None);
+    assert!(lf.packages.is_empty());
+}
+
+#[test]
+fn empty_map_with_whitespace() {
+    let lf = parse_mix_lock(b"%{\n}").expect("should parse");
+    assert!(lf.packages.is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Single hex entry
+// ---------------------------------------------------------------------------
+
+#[test]
+fn single_hex_entry() {
+    let input = br#"%{
+  "decimal": {:hex, :decimal, "2.3.0", "3ad6255aa77b4a3c4f818171b12d237500e63525c2fd056699967a3e7ea20f62", [:mix], [], "hexpm", "a4d66355cb29cb47c3cf30e71329e58361cfcb37c34235ef3bf1d7bf3773aeac"},
+}"#;
+    let lf = parse_mix_lock(input).expect("should parse");
+    assert_eq!(lf.format_version, None);
+    assert_eq!(lf.packages.len(), 1);
+    let pkg = &lf.packages[0];
+    assert_eq!(pkg.name, "decimal");
+    assert!(pkg.level.is_none());
+    assert_eq!(
+        pkg.checksum_outer.as_deref(),
+        Some("3ad6255aa77b4a3c4f818171b12d237500e63525c2fd056699967a3e7ea20f62")
+    );
+    assert_eq!(
+        pkg.checksum_inner.as_deref(),
+        Some("a4d66355cb29cb47c3cf30e71329e58361cfcb37c34235ef3bf1d7bf3773aeac")
+    );
+    match &pkg.source {
+        PackageSource::Hex {
+            package,
+            version,
+            build_tools,
+            repo,
+        } => {
+            assert_eq!(package, "decimal");
+            assert_eq!(version, "2.3.0");
+            assert_eq!(build_tools, &["mix"]);
+            assert_eq!(repo.as_deref(), Some("hexpm"));
+        }
+        other => panic!("expected Hex, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Git entry
+// ---------------------------------------------------------------------------
+
+#[test]
+fn git_entry() {
+    let input = br#"%{
+  "db_connection": {:git, "https://github.com/elixir-ecto/db_connection.git", "ce227e06605b77540c6b27bc94acddaf4e7ae027", [branch: "master"]},
+}"#;
+    let lf = parse_mix_lock(input).expect("should parse");
+    assert_eq!(lf.packages.len(), 1);
+    let pkg = &lf.packages[0];
+    assert_eq!(pkg.name, "db_connection");
+    match &pkg.source {
+        PackageSource::Git {
+            url,
+            reference,
+            sub_dir,
+        } => {
+            assert_eq!(url, "https://github.com/elixir-ecto/db_connection.git");
+            assert_eq!(reference, "ce227e06605b77540c6b27bc94acddaf4e7ae027");
+            assert!(sub_dir.is_none());
+        }
+        other => panic!("expected Git, got {other:?}"),
+    }
+    assert!(pkg.checksum_outer.is_none());
+}
+
+// ---------------------------------------------------------------------------
+// Multiple entries
+// ---------------------------------------------------------------------------
+
+#[test]
+fn multiple_hex_entries() {
+    let input = br#"%{
+  "benchee": {:hex, :benchee, "1.5.0", "4d812c31d54b0ec0167e91278e7de3f596324a78a096fd3d0bea68bb0c513b10", [:mix], [], "hexpm", "5b075393aea81b8ae74eadd1c28b1d87e8a63696c649d8293db7c4df3eb67535"},
+  "decimal": {:hex, :decimal, "2.3.0", "3ad6255aa77b4a3c4f818171b12d237500e63525c2fd056699967a3e7ea20f62", [:mix], [], "hexpm", "a4d66355cb29cb47c3cf30e71329e58361cfcb37c34235ef3bf1d7bf3773aeac"},
+  "telemetry": {:hex, :telemetry, "1.3.0", "fedebbae410d715cf8e7062c96a1ef32ec22e764197f70cda73d82778d61e7a2", [:rebar3], [], "hexpm", "7015fc8919dbe63764f4b4b87a95b7c0996bd539e0d499be6ec9d7f3875b79e6"},
+}"#;
+    let lf = parse_mix_lock(input).expect("should parse");
+    assert_eq!(lf.packages.len(), 3);
+    assert_eq!(lf.packages[0].name, "benchee");
+    assert_eq!(lf.packages[1].name, "decimal");
+    assert_eq!(lf.packages[2].name, "telemetry");
+
+    // Check rebar3 build tool
+    match &lf.packages[2].source {
+        PackageSource::Hex { build_tools, .. } => {
+            assert_eq!(build_tools, &["rebar3"]);
+        }
+        other => panic!("expected Hex, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unknown source tag -- surfaces as Unrecognised, not an error
+// ---------------------------------------------------------------------------
+
+#[test]
+fn unknown_source_tag_tolerated() {
+    let input = br#"%{
+  "local_dep": {:path, "../local_dep"},
+}"#;
+    let lf = parse_mix_lock(input).expect("unknown source tag must not error");
+    assert_eq!(lf.packages.len(), 1);
+    match &lf.packages[0].source {
+        PackageSource::Unrecognised { tag, .. } => {
+            assert_eq!(tag, "path");
+        }
+        other => panic!("expected Unrecognised, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Map with and without trailing comma
+// ---------------------------------------------------------------------------
+
+#[test]
+fn map_with_trailing_comma() {
+    let input = br#"%{
+  "telemetry": {:hex, :telemetry, "1.3.0", "fedebbae410d715cf8e7062c96a1ef32ec22e764197f70cda73d82778d61e7a2", [:rebar3], [], "hexpm", "7015fc8919dbe63764f4b4b87a95b7c0996bd539e0d499be6ec9d7f3875b79e6"},
+}"#;
+    let lf = parse_mix_lock(input).expect("trailing comma must parse");
+    assert_eq!(lf.packages.len(), 1);
+}
+
+#[test]
+fn map_without_trailing_comma() {
+    let input = br#"%{
+  "telemetry": {:hex, :telemetry, "1.3.0", "fedebbae410d715cf8e7062c96a1ef32ec22e764197f70cda73d82778d61e7a2", [:rebar3], [], "hexpm", "7015fc8919dbe63764f4b4b87a95b7c0996bd539e0d499be6ec9d7f3875b79e6"}
+}"#;
+    let lf = parse_mix_lock(input).expect("no trailing comma must also parse");
+    assert_eq!(lf.packages.len(), 1);
+}
+
+// ---------------------------------------------------------------------------
+// Order preservation
+// ---------------------------------------------------------------------------
+
+#[test]
+fn order_is_preserved() {
+    let input = br#"%{
+  "aaa": {:hex, :aaa, "1.0.0", "0000000000000000000000000000000000000000000000000000000000000001", [:mix], [], "hexpm", "0000000000000000000000000000000000000000000000000000000000000002"},
+  "bbb": {:hex, :bbb, "2.0.0", "0000000000000000000000000000000000000000000000000000000000000003", [:mix], [], "hexpm", "0000000000000000000000000000000000000000000000000000000000000004"},
+  "ccc": {:hex, :ccc, "3.0.0", "0000000000000000000000000000000000000000000000000000000000000005", [:mix], [], "hexpm", "0000000000000000000000000000000000000000000000000000000000000006"},
+}"#;
+    let lf = parse_mix_lock(input).expect("should parse");
+    let names: Vec<_> = lf.packages.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(names, ["aaa", "bbb", "ccc"]);
+}
+
+// ---------------------------------------------------------------------------
+// Error variants
+// ---------------------------------------------------------------------------
+
+#[test]
+fn error_not_mix_map_on_plain_string() {
+    // A plain Elixir string is not a map literal.
+    let err = parse_mix_lock(br#""hello""#).expect_err("should error");
+    assert!(
+        matches!(err, LockfileError::NotMixMap { .. }),
+        "expected NotMixMap, got {err:?}"
+    );
+}
+
+#[test]
+fn error_parse_on_invalid_utf8() {
+    // Invalid UTF-8 bytes.
+    let err = parse_mix_lock(b"\xff\xfe").expect_err("should error");
+    assert!(
+        matches!(err, LockfileError::Parse { .. }),
+        "expected Parse, got {err:?}"
+    );
+}
+
+#[test]
+fn error_bad_mix_entry_on_non_tuple_value() {
+    // Map entry whose value is not a tuple.
+    let input = br#"%{
+  "bad": "not_a_tuple",
+}"#;
+    let err = parse_mix_lock(input).expect_err("non-tuple value should error");
+    assert!(
+        matches!(err, LockfileError::BadMixEntry { .. }),
+        "expected BadMixEntry, got {err:?}"
+    );
+}

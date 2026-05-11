@@ -1790,6 +1790,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "rizer-project-lock"
+version = "0.0.0"
+dependencies = [
+ "rizer-erl-term",
+ "rizer-etf",
+ "rizer-source",
+ "rizer-symbols",
+ "thiserror",
+ "tree-sitter",
+]
+
+[[package]]
 name = "rizer-project-probe"
 version = "0.0.0"
 dependencies = [

@@ -228,6 +228,10 @@
 //!                              `crates/rizer-cprof/tests/fixtures/`. Requires OTP
 //!                              (`escript`) on PATH (pinned via `mise.toml`).
 //!                              See ADR 0008.
+//!   gen-project-lock-fixtures  Copy the four lock-file fixtures (rebar.lock and
+//!                              mix.lock from external repos in ~/github/) into
+//!                              `crates/rizer-project-lock/tests/fixtures/`. No
+//!                              toolchain required -- text files are copied directly.
 //!   gen-project-probe-oracle   Regenerate the rizer-project-probe differential
 //!                              oracle by running `mix deps.tree --format=plain`,
 //!                              `rebar3 tree`, `gleam deps tree`, and
@@ -352,6 +356,7 @@ fn main() {
         Some("gen-eprof-oracle") => exit_on_err(oracle::gen_eprof_oracle()),
         Some("gen-cprof-fixtures") => exit_on_err(oracle::gen_cprof_fixtures()),
         Some("gen-cprof-oracle") => exit_on_err(oracle::gen_cprof_oracle()),
+        Some("gen-project-lock-fixtures") => exit_on_err(oracle::gen_project_lock_fixtures()),
         Some("gen-project-probe-oracle") => exit_on_err(oracle::gen_project_probe_oracle()),
         Some("gen-xref-fixtures") => exit_on_err(oracle::gen_xref_fixtures()),
         Some("gen-xref-oracle") => exit_on_err(oracle::gen_xref_oracle()),
@@ -396,7 +401,7 @@ fn usage() {
          gen-mnesia-fixtures, gen-mnesia-oracle, gen-ttb-fixtures, gen-ttb-oracle, \
          gen-fprof-fixtures, gen-fprof-oracle, gen-eprof-fixtures, gen-eprof-oracle, \
          gen-cprof-fixtures, gen-cprof-oracle, \
-         gen-project-probe-oracle, \
+         gen-project-lock-fixtures, gen-project-probe-oracle, \
          gen-xref-fixtures, gen-xref-oracle, \
          gen-ets-snapshot-fixtures, gen-ets-snapshot-oracle, \
          gen-cover-fixtures, gen-cover-oracle, \
@@ -525,6 +530,7 @@ fn layer_map() -> HashMap<&'static str, u32> {
         // rizer-spec (layer 3) values.
         ("rizer-behaviours", 4),
         ("rizer-crashdump-diff", 4),
+        ("rizer-project-lock", 4),
         ("rizer-crashdump-resolver", 4),
         ("rizer-erldist", 4),
         ("rizer-project-probe", 4),

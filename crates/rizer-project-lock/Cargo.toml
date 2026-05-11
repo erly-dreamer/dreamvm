@@ -1,0 +1,21 @@
+[package]
+name = "rizer-project-lock"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Typed view over rebar.lock and mix.lock project lock files."
+
+# Layer 4: project-lock view (see crates/xtask/src/main.rs::layer_map).
+# Sans-io per ADR 0002. Depends on rizer-symbols (identity types),
+# rizer-etf (Term + TermDescription), rizer-erl-term (rebar.lock parser),
+# rizer-source (tree-sitter-elixir for mix.lock).
+# Public surface declared in docs/crates/rizer-project-lock.md.
+
+[dependencies]
+rizer-symbols = { path = "../rizer-symbols" }
+rizer-etf = { path = "../rizer-etf" }
+rizer-erl-term = { path = "../rizer-erl-term" }
+rizer-source = { path = "../rizer-source" }
+tree-sitter = { workspace = true }
+thiserror = { workspace = true }

@@ -1258,7 +1258,7 @@ crates. See that section for scope and consumer profiles.
 | `rizer-edoc`                   | 3    | 8     | anticipated |
 | `rizer-exdoc`                  | 3    | 8     | anticipated |
 | `rizer-elixir-ast`             | 3    | 8     | anticipated |
-| `rizer-project-lock`           | 4    | 8     | anticipated |
+| `rizer-project-lock`           | 4    | 8     | candidate   |
 | `rizer-crashdump`              | 3    | 7.5   | ready (v0.1)                |
 | `rizer-crashdump-resolver`     | 4    | 7.5   | ready (v0.1)                |
 | `rizer-crashdump-diff`         | 4    | 7.5   | ready (v0.1)                |
