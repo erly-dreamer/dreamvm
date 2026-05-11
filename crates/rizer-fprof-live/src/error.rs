@@ -1,0 +1,174 @@
+//! Error type for the live fprof wrapper.
+
+use std::error::Error as StdError;
+
+use rizer_erldist_blocking::DistBlockingError;
+use rizer_etf::Term;
+use rizer_fprof::FprofError;
+use rizer_rpc::RpcEncodeError;
+
+/// Errors returned by [`FprofLive`](crate::FprofLive).
+#[derive(Debug, thiserror::Error)]
+pub enum FprofLiveError {
+    /// Connect / dist-handshake failure during
+    /// [`FprofLive::connect`](crate::FprofLive::connect).
+    #[error("dist connect failed: {0}")]
+    Connect(#[source] DistBlockingError),
+
+    /// Mid-call control-plane error from the underlying [`Adapter`].
+    /// For the default [`DistConnection`] adapter this wraps a
+    /// [`DistBlockingError`]; tests may surface their mock's own error
+    /// type through the same variant.
+    ///
+    /// [`Adapter`]: crate::Adapter
+    /// [`DistConnection`]: rizer_erldist_blocking::DistConnection
+    #[error("control-plane adapter failed: {0}")]
+    Adapter(#[source] Box<dyn StdError + Send + Sync>),
+
+    /// RPC reply was an unexpected shape.
+    ///
+    /// Fired when a call expected to return `ok` (or `{ok, _}` for
+    /// `fprof:start/0`) returns something else. The offending term is
+    /// boxed so the error variant stays small.
+    #[error("unexpected reply to {call}: {term:?}")]
+    UnexpectedReply {
+        /// The remote function whose reply was malformed.
+        call: &'static str,
+        /// The reply term as received. Boxed so error variants stay small.
+        term: Box<Term>,
+    },
+
+    /// `rizer-fprof::parse` could not decode the trace file bytes returned
+    /// by the `rizer_fprof` codec.
+    ///
+    /// Only raised from [`FprofLive::profile_and_decode`] and the
+    /// `sample` sugar when the caller requests a decoded profile.
+    #[error("fprof decode failed: {0}")]
+    Decode(#[source] FprofError),
+
+    /// Caller passed an empty trace filename to `sample` or `trace_start`;
+    /// an empty path is rejected client-side to save a round-trip.
+    #[error("invalid trace filename: {0}")]
+    InvalidFilename(&'static str),
+
+    /// Caller passed a `duration` of zero to `sample`; the profiling
+    /// window would capture nothing useful. Validated client-side to
+    /// save a round-trip.
+    #[error("invalid window for sample: {0}")]
+    InvalidWindow(&'static str),
+
+    /// Local `Rpc` state machine refused the encoding (only fires for
+    /// `creation == 0`, which the wire layer never produces; ADR 0012).
+    #[error("rpc encode failed: {0}")]
+    RpcEncode(#[source] RpcEncodeError),
+
+    /// Round-trip exceeded the per-call timeout (window-aware for `sample`).
+    #[error("rpc round-trip timed out for {call}")]
+    RpcTimeout {
+        /// The remote function whose reply we were waiting for.
+        call: &'static str,
+    },
+
+    /// Dist channel closed before the reply arrived.
+    #[error("dist channel went down before {call} completed")]
+    NodeDown {
+        /// The remote function whose reply we were waiting for.
+        call: &'static str,
+    },
+}
+
+impl From<RpcEncodeError> for FprofLiveError {
+    fn from(e: RpcEncodeError) -> Self {
+        FprofLiveError::RpcEncode(e)
+    }
+}
+
+impl From<FprofError> for FprofLiveError {
+    fn from(e: FprofError) -> Self {
+        FprofLiveError::Decode(e)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rizer_etf::Term;
+    use rizer_symbols::Atom;
+
+    fn known_atom(s: &str) -> Atom {
+        Atom::from_utf8(s.as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn unexpected_reply_displays_call_name() {
+        let err = FprofLiveError::UnexpectedReply {
+            call: "fprof:trace/1",
+            term: Box::new(Term::Atom(known_atom("nope"))),
+        };
+        let msg = err.to_string();
+        assert!(msg.contains("fprof:trace/1"), "{msg}");
+    }
+
+    #[test]
+    fn invalid_window_displays_message() {
+        let err = FprofLiveError::InvalidWindow("sample requires a non-zero window");
+        let msg = err.to_string();
+        assert!(msg.contains("non-zero"), "{msg}");
+    }
+
+    #[test]
+    fn invalid_filename_displays_message() {
+        let err = FprofLiveError::InvalidFilename("trace filename must not be empty");
+        let msg = err.to_string();
+        assert!(msg.contains("trace filename"), "{msg}");
+    }
+
+    #[test]
+    fn rpc_encode_from_impl() {
+        let inner = RpcEncodeError::InvalidLocalCreation { creation: 0 };
+        let err = FprofLiveError::from(inner);
+        assert!(matches!(err, FprofLiveError::RpcEncode(_)));
+    }
+
+    #[test]
+    fn rpc_timeout_displays_call_name() {
+        let err = FprofLiveError::RpcTimeout {
+            call: "fprof:trace/1",
+        };
+        assert!(err.to_string().contains("fprof:trace/1"));
+    }
+
+    #[test]
+    fn node_down_displays_call_name() {
+        let err = FprofLiveError::NodeDown {
+            call: "fprof:profile/0",
+        };
+        assert!(err.to_string().contains("fprof:profile/0"));
+    }
+
+    #[test]
+    fn adapter_error_wraps_box() {
+        #[derive(Debug)]
+        struct MockErr;
+        impl std::fmt::Display for MockErr {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "mock adapter err")
+            }
+        }
+        impl std::error::Error for MockErr {}
+
+        let err = FprofLiveError::Adapter(Box::new(MockErr));
+        assert!(err.to_string().contains("mock adapter err"));
+    }
+
+    #[test]
+    fn connect_error_displays_source_message() {
+        let err = FprofLiveError::Connect(DistBlockingError::Closed);
+        let msg = err.to_string();
+        assert!(msg.contains("dist connect failed"), "{msg}");
+    }
+}

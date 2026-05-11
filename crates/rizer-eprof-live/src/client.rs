@@ -1,0 +1,591 @@
+//! `EprofLive` connection type and BIF wrappers.
+
+use std::time::{Duration, Instant};
+
+use rizer_eprof::{EprofAnalysis, parse};
+use rizer_erldist::{DistEvent, DistMessage, HandshakeIdentity, PeerInfo};
+use rizer_erldist_blocking::{ConnectOptions, DistConnection};
+use rizer_etf::Term;
+use rizer_rpc::{LocalCaller, PendingId, Rpc, Status};
+use rizer_symbols::NodeName;
+
+use crate::error::EprofLiveError;
+use crate::scope::EprofScope;
+use crate::wire::{
+    RpcEnvelope, encode_analyze_call, encode_delete_file_call, encode_eprof_start_call,
+    encode_eprof_stop_call, encode_log_call, encode_read_file_call, encode_sleep_call,
+    encode_start_profiling_call, encode_stop_profiling_call,
+};
+use rizer_erldist_blocking::Adapter;
+
+/// Default envelope timeout for eprof BIF calls.
+///
+/// For `sample(scope, duration)` the per-call sleep deadline is
+/// `DEFAULT_RPC_TIMEOUT + duration`.
+pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Temp file path used for `eprof:log/1` + `file:read_file/1`.
+///
+/// eprof writes analysis output to this file; the live wrapper
+/// reads it back after `analyze/2` completes and parses the text
+/// locally with `rizer_eprof::parse`. The path is fixed per
+/// session -- tool builders run one profiling pass at a time.
+///
+/// The file lives in /tmp which is writable on all target platforms.
+/// A fixed name is used because: (a) constructing a unique remote
+/// path safely requires additional RPCs, (b) the path is known at
+/// connection construction time, and (c) eprof sessions are
+/// single-client (eprof is a singleton gen_server on the remote).
+pub const EPROF_LOG_PATH: &str = "/tmp/rizer_eprof_live.log";
+
+/// A live connection to a remote BEAM node for call-time profiling via
+/// `eprof:start_profiling/1`, `eprof:stop_profiling/0`,
+/// `eprof:analyze/2`, and `eprof:log/1`.
+///
+/// Generic over the control-plane adapter so tests can substitute a
+/// recording mock; production code uses the default [`DistConnection`]
+/// adapter via [`EprofLive::connect`].
+///
+/// ## Lifecycle
+///
+/// The typical profiling session is either the `sample` sugar (start
+/// the gen_server, log to file, start_profiling, sleep remotely,
+/// stop_profiling, analyze, read_file, stop the gen_server, parse)
+/// or the fine-grained sequence: [`start`], [`start_profiling`], do
+/// some work on the remote, [`stop_profiling`], [`analyze`], [`stop`].
+///
+/// eprof is a singleton gen_server: calling `start_profiling` while
+/// already profiling returns `{error, already_profiling}` (surfaced
+/// as `UnexpectedReply`). The caller is responsible for ensuring the
+/// correct sequence.
+///
+/// [`start`]: EprofLive::start
+/// [`start_profiling`]: EprofLive::start_profiling
+/// [`stop_profiling`]: EprofLive::stop_profiling
+/// [`analyze`]: EprofLive::analyze
+/// [`stop`]: EprofLive::stop
+pub struct EprofLive<A: Adapter = DistConnection> {
+    adapter: A,
+    rpc: Rpc,
+    peer_info: PeerInfo,
+}
+
+impl EprofLive<DistConnection> {
+    /// Connect to a remote BEAM node and prepare for call-time profiling.
+    ///
+    /// Performs the full EPMD lookup + dist handshake via
+    /// [`rizer_erldist_blocking::connect`], then synthesises the local
+    /// caller identity for the [`Rpc`] state machine.
+    pub fn connect(
+        local: &HandshakeIdentity,
+        peer: &NodeName,
+        cookie: &str,
+        options: &ConnectOptions,
+    ) -> Result<Self, EprofLiveError> {
+        let conn = rizer_erldist_blocking::connect(local, peer, cookie, options)
+            .map_err(EprofLiveError::Connect)?;
+        let peer_info = conn.peer().clone();
+        let local_caller = LocalCaller {
+            node: local.node_name.clone(),
+            creation: local.creation(),
+        };
+        let rpc = Rpc::new(local_caller)?;
+        Ok(Self {
+            adapter: conn,
+            rpc,
+            peer_info,
+        })
+    }
+}
+
+impl<A: Adapter> EprofLive<A> {
+    /// Build an `EprofLive` from caller-supplied parts.
+    ///
+    /// Test-only entry point used to drive the lifecycle through a
+    /// recording mock adapter; production code calls
+    /// [`EprofLive::connect`].
+    #[doc(hidden)]
+    pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
+        Self {
+            adapter,
+            rpc,
+            peer_info,
+        }
+    }
+
+    /// The validated identity of the remote peer.
+    pub fn peer(&self) -> &PeerInfo {
+        &self.peer_info
+    }
+
+    /// Explicit close. Equivalent to letting `EprofLive` drop;
+    /// surfaced for symmetry with `rizer-erldist-blocking::DistConnection`.
+    pub fn close(self) {
+        drop(self);
+    }
+
+    // -------------------------------------------------------------------------
+    // Fine-grained controls
+    // -------------------------------------------------------------------------
+
+    /// Start the eprof gen_server via `eprof:start/0`.
+    ///
+    /// Must be called before `start_profiling` and `log`. Returns `Ok(())`
+    /// when the server started or was already running.
+    ///
+    /// OTP returns `{ok, Pid}` on fresh start or
+    /// `{error, {already_started, Pid}}` when already running. Both
+    /// indicate the server is available.
+    ///
+    /// Reference: `eprof.erl` `start/0` (line 93).
+    pub fn start(&mut self) -> Result<(), EprofLiveError> {
+        let env = encode_eprof_start_call();
+        let reply = self.run_rpc(env, DEFAULT_RPC_TIMEOUT)?;
+        extract_start_reply(reply)
+    }
+
+    /// Redirect eprof output to a temp file via `eprof:log(Path)`.
+    ///
+    /// Must be called before `analyze`. The path is the same
+    /// `EPROF_LOG_PATH` constant used by `read_file`.
+    ///
+    /// Reference: `eprof.erl` `log/1` (line 323).
+    pub fn log(&mut self) -> Result<(), EprofLiveError> {
+        let env = encode_log_call(EPROF_LOG_PATH.as_bytes());
+        let reply = self.run_rpc(env, DEFAULT_RPC_TIMEOUT)?;
+        extract_ok_reply(reply, "eprof:log/1")
+    }
+
+    /// Enable call-time tracing via `eprof:start_profiling(Rootset)`.
+    ///
+    /// The scope maps to the rootset:
+    /// - `All`          -> `eprof:start_profiling([])`: all processes.
+    /// - `Named(names)` -> `eprof:start_profiling([name1, ...])`.
+    ///
+    /// Returns `Ok(())` when profiling started (`profiling` atom).
+    /// Returns `UnexpectedReply` when OTP responds with an error tuple
+    /// (e.g. `{error, already_profiling}`).
+    ///
+    /// Reference: `eprof.erl` `start_profiling/1` (line 335).
+    pub fn start_profiling(&mut self, scope: &EprofScope) -> Result<(), EprofLiveError> {
+        let env = encode_start_profiling_call(scope);
+        let reply = self.run_rpc(env, DEFAULT_RPC_TIMEOUT)?;
+        extract_profiling_reply(reply)
+    }
+
+    /// Stop call-time tracing via `eprof:stop_profiling/0`.
+    ///
+    /// Returns `Ok(())` for both `profiling_stopped` and
+    /// `profiling_already_stopped`. Both indicate tracing is no longer
+    /// active; the already-stopped case is not treated as an error because
+    /// `stop_profiling` is always called in `sample`'s cleanup step
+    /// regardless of prior state.
+    ///
+    /// Reference: `eprof.erl` `stop_profiling/0` (line 379).
+    pub fn stop_profiling(&mut self) -> Result<(), EprofLiveError> {
+        let env = encode_stop_profiling_call();
+        let reply = self.run_rpc(env, DEFAULT_RPC_TIMEOUT)?;
+        extract_stop_profiling_reply(reply)
+    }
+
+    /// Collect call-time data via `eprof:analyze(total, [])`, read the
+    /// resulting file, and parse it into an `EprofAnalysis`.
+    ///
+    /// Must be called after `stop_profiling` and `log`. The analysis
+    /// is written to `EPROF_LOG_PATH` by eprof and retrieved via
+    /// `file:read_file/1`. Returns `NothingToAnalyze` when eprof
+    /// reports no data (no traced function was called).
+    ///
+    /// The temp file is deleted after a successful parse. Deletion
+    /// errors are ignored (best-effort cleanup).
+    ///
+    /// Reference: `eprof.erl` `analyze/2` (line 145).
+    pub fn analyze(&mut self) -> Result<EprofAnalysis, EprofLiveError> {
+        let env = encode_analyze_call();
+        let reply = self.run_rpc(env, DEFAULT_RPC_TIMEOUT)?;
+        let analyzed = extract_analyze_reply(reply)?;
+        if !analyzed {
+            return Err(EprofLiveError::NothingToAnalyze);
+        }
+        self.read_and_parse_log()
+    }
+
+    /// Stop the eprof gen_server via `eprof:stop/0`.
+    ///
+    /// Returns `Ok(())` when the server acknowledged the stop
+    /// (`stopped` atom). After this call the server is no longer
+    /// running; subsequent `start_profiling` calls require `start`
+    /// to be called again.
+    ///
+    /// Reference: `eprof.erl` `stop/0` (line 98).
+    pub fn stop(&mut self) -> Result<(), EprofLiveError> {
+        let env = encode_eprof_stop_call();
+        let reply = self.run_rpc(env, DEFAULT_RPC_TIMEOUT)?;
+        extract_stopped_reply(reply)
+    }
+
+    // -------------------------------------------------------------------------
+    // Sample sugar
+    // -------------------------------------------------------------------------
+
+    /// Run a controlled measurement window and return call-time data.
+    ///
+    /// This is the ergonomic entry point for the common profiling pattern:
+    /// 1. `eprof:start/0`               -- ensure gen_server is running.
+    /// 2. `eprof:log(EPROF_LOG_PATH)`   -- redirect output to a temp file.
+    /// 3. `eprof:start_profiling(scope)` -- enable call-time tracing.
+    /// 4. `timer:sleep(duration_ms)`    -- let the remote accumulate data.
+    /// 5. `eprof:stop_profiling/0`      -- disable tracing (always).
+    /// 6. `eprof:analyze(total, [])`    -- write data to the log file.
+    /// 7. `file:read_file(path)`        -- retrieve the text.
+    /// 8. Parse locally via `rizer_eprof::parse`.
+    /// 9. `eprof:stop/0`                -- shut down the gen_server.
+    ///
+    /// The remote BEAM blocks for `duration` during the sleep step; the
+    /// per-call RPC timeout for that step is `DEFAULT_RPC_TIMEOUT +
+    /// duration` so the deadline is not exhausted by the window itself.
+    ///
+    /// `duration` must be non-zero; `Duration::ZERO` is rejected with
+    /// [`EprofLiveError::InvalidWindow`] without sending any RPC.
+    ///
+    /// If an error occurs after `start_profiling` has been sent (during
+    /// sleep, stop_profiling, analyze, or file retrieval), `stop_profiling`
+    /// is still attempted before the error is returned, followed by
+    /// `eprof:stop/0`. The first failure is returned; cleanup errors are
+    /// dropped.
+    pub fn sample(
+        &mut self,
+        scope: &EprofScope,
+        duration: Duration,
+    ) -> Result<EprofAnalysis, EprofLiveError> {
+        if duration.is_zero() {
+            return Err(EprofLiveError::InvalidWindow(
+                "sample requires a non-zero window",
+            ));
+        }
+
+        // Step 1: ensure gen_server is running.
+        let start_env = encode_eprof_start_call();
+        self.run_rpc(start_env, DEFAULT_RPC_TIMEOUT)?
+            .pipe(extract_start_reply)?;
+
+        // Step 2: redirect output to temp file.
+        let log_env = encode_log_call(EPROF_LOG_PATH.as_bytes());
+        self.run_rpc(log_env, DEFAULT_RPC_TIMEOUT)?
+            .pipe(|r| extract_ok_reply(r, "eprof:log/1"))?;
+
+        // Step 3: start profiling.
+        let profiling_env = encode_start_profiling_call(scope);
+        self.run_rpc(profiling_env, DEFAULT_RPC_TIMEOUT)?
+            .pipe(extract_profiling_reply)?;
+
+        // Step 4: sleep remotely for the measurement window.
+        let duration_ms = duration_to_ms(duration);
+        let sleep_env = encode_sleep_call(duration_ms);
+        let sleep_result = self.run_rpc(sleep_env, sample_sleep_timeout(duration));
+
+        // Step 5: stop profiling -- always attempted so tracing is removed.
+        let stop_prof_env = encode_stop_profiling_call();
+        let _stop_prof_reply = self.run_rpc(stop_prof_env, DEFAULT_RPC_TIMEOUT);
+        // Ignore stop_profiling errors; the sleep failure is more informative.
+
+        // Propagate sleep error after stop_profiling attempt.
+        sleep_result?;
+
+        // Step 6+7+8: analyze, read file, parse.
+        let analysis_result = self.analyze_and_collect();
+
+        // Step 9: stop gen_server -- always attempted.
+        let stop_env = encode_eprof_stop_call();
+        let _stop_reply = self.run_rpc(stop_env, DEFAULT_RPC_TIMEOUT);
+        // Ignore stop errors; the analysis result is more informative.
+
+        analysis_result
+    }
+
+    // -------------------------------------------------------------------------
+    // Internal helpers
+    // -------------------------------------------------------------------------
+
+    /// Issue `eprof:analyze(total, [])` and collect the result.
+    ///
+    /// Combines the analyze RPC, file:read_file retrieval, and local parse
+    /// into one operation. Does not call stop/0.
+    fn analyze_and_collect(&mut self) -> Result<EprofAnalysis, EprofLiveError> {
+        let env = encode_analyze_call();
+        let reply = self.run_rpc(env, DEFAULT_RPC_TIMEOUT)?;
+        let analyzed = extract_analyze_reply(reply)?;
+        if !analyzed {
+            return Err(EprofLiveError::NothingToAnalyze);
+        }
+        self.read_and_parse_log()
+    }
+
+    /// Retrieve the temp log file and parse it.
+    fn read_and_parse_log(&mut self) -> Result<EprofAnalysis, EprofLiveError> {
+        let read_env = encode_read_file_call(EPROF_LOG_PATH.as_bytes());
+        let read_reply = self.run_rpc(read_env, DEFAULT_RPC_TIMEOUT)?;
+        let text = extract_read_file_reply(read_reply, EPROF_LOG_PATH)?;
+
+        // Best-effort cleanup: delete the temp file.
+        let del_env = encode_delete_file_call(EPROF_LOG_PATH.as_bytes());
+        let _ = self.run_rpc(del_env, DEFAULT_RPC_TIMEOUT);
+
+        parse(&text).map_err(|source| EprofLiveError::Decode {
+            call: "eprof:analyze/2",
+            source,
+        })
+    }
+
+    fn run_rpc(&mut self, env: RpcEnvelope, timeout: Duration) -> Result<Term, EprofLiveError> {
+        let RpcEnvelope {
+            module,
+            function,
+            args,
+            label,
+        } = env;
+        let (pending_id, msg) = self.rpc.call(module, function, args);
+        send_msg(&mut self.adapter, msg)?;
+        drive_pending(&mut self.adapter, &mut self.rpc, pending_id, label, timeout)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reply decoding helpers
+// ---------------------------------------------------------------------------
+
+/// Decode an `eprof:start/0` reply.
+///
+/// OTP returns `{ok, Pid}` (fresh start) or
+/// `{error, {already_started, Pid}}` (already running). Both are
+/// treated as success because the server is available in both cases.
+fn extract_start_reply(reply: Term) -> Result<(), EprofLiveError> {
+    match &reply {
+        Term::Tuple(fields) if fields.len() == 2 => {
+            match &fields[0] {
+                Term::Atom(a) if a.as_str() == "ok" => return Ok(()),
+                Term::Atom(a) if a.as_str() == "error" => {
+                    // {error, {already_started, _}} is a success path.
+                    if let Term::Tuple(inner) = &fields[1]
+                        && let Some(Term::Atom(reason)) = inner.first()
+                        && reason.as_str() == "already_started"
+                    {
+                        return Ok(());
+                    }
+                    // Any other error tuple is unexpected.
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    Err(EprofLiveError::UnexpectedReply {
+        call: "eprof:start/0",
+        term: Box::new(reply),
+    })
+}
+
+/// Decode an `eprof:stop/0` reply.
+///
+/// OTP returns the atom `stopped`.
+fn extract_stopped_reply(reply: Term) -> Result<(), EprofLiveError> {
+    match &reply {
+        Term::Atom(a) if a.as_str() == "stopped" => Ok(()),
+        _ => Err(EprofLiveError::UnexpectedReply {
+            call: "eprof:stop/0",
+            term: Box::new(reply),
+        }),
+    }
+}
+
+/// Decode a reply that must be the atom `ok`.
+fn extract_ok_reply(reply: Term, call: &'static str) -> Result<(), EprofLiveError> {
+    match &reply {
+        Term::Atom(a) if a.as_str() == "ok" => Ok(()),
+        _ => Err(EprofLiveError::UnexpectedReply {
+            call,
+            term: Box::new(reply),
+        }),
+    }
+}
+
+/// Decode an `eprof:start_profiling/1` reply.
+///
+/// OTP returns `profiling` on success or `{error, Reason}` on failure.
+fn extract_profiling_reply(reply: Term) -> Result<(), EprofLiveError> {
+    match &reply {
+        Term::Atom(a) if a.as_str() == "profiling" => Ok(()),
+        _ => Err(EprofLiveError::UnexpectedReply {
+            call: "eprof:start_profiling/1",
+            term: Box::new(reply),
+        }),
+    }
+}
+
+/// Decode an `eprof:stop_profiling/0` reply.
+///
+/// Both `profiling_stopped` and `profiling_already_stopped` are
+/// treated as success: tracing is not active in either case.
+fn extract_stop_profiling_reply(reply: Term) -> Result<(), EprofLiveError> {
+    match &reply {
+        Term::Atom(a)
+            if a.as_str() == "profiling_stopped" || a.as_str() == "profiling_already_stopped" =>
+        {
+            Ok(())
+        }
+        _ => Err(EprofLiveError::UnexpectedReply {
+            call: "eprof:stop_profiling/0",
+            term: Box::new(reply),
+        }),
+    }
+}
+
+/// Decode an `eprof:analyze/2` reply.
+///
+/// Returns `true` when the reply was `ok` (data written to file),
+/// `false` when `nothing_to_analyze`.
+fn extract_analyze_reply(reply: Term) -> Result<bool, EprofLiveError> {
+    match &reply {
+        Term::Atom(a) if a.as_str() == "ok" => Ok(true),
+        Term::Atom(a) if a.as_str() == "nothing_to_analyze" => Ok(false),
+        _ => Err(EprofLiveError::UnexpectedReply {
+            call: "eprof:analyze/2",
+            term: Box::new(reply),
+        }),
+    }
+}
+
+/// Decode a `file:read_file/1` reply and return the file content as a String.
+///
+/// OTP returns `{ok, Binary}` on success or `{error, Reason}` on failure.
+/// The binary is decoded as UTF-8 (eprof writes UTF-8 per `file:open(...,
+/// [{encoding, utf8}])`).
+fn extract_read_file_reply(reply: Term, path: &str) -> Result<String, EprofLiveError> {
+    match reply {
+        Term::Tuple(mut fields) if fields.len() == 2 => match fields.remove(0) {
+            Term::Atom(a) if a.as_str() == "ok" => match fields.remove(0) {
+                Term::Binary(bytes) => {
+                    String::from_utf8(bytes).map_err(|_| EprofLiveError::FileRead {
+                        path: path.to_string(),
+                        reason: "invalid utf-8 in eprof log".to_string(),
+                    })
+                }
+                other => Err(EprofLiveError::UnexpectedReply {
+                    call: "file:read_file/1",
+                    term: Box::new(other),
+                }),
+            },
+            Term::Atom(a) if a.as_str() == "error" => {
+                let reason = match fields.remove(0) {
+                    Term::Atom(r) => r.as_str().to_string(),
+                    other => format!("{other:?}"),
+                };
+                Err(EprofLiveError::FileRead {
+                    path: path.to_string(),
+                    reason,
+                })
+            }
+            other => Err(EprofLiveError::UnexpectedReply {
+                call: "file:read_file/1",
+                term: Box::new(other),
+            }),
+        },
+        other => Err(EprofLiveError::UnexpectedReply {
+            call: "file:read_file/1",
+            term: Box::new(other),
+        }),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+/// Compute the per-call timeout for the `timer:sleep/1` leg of `sample`.
+///
+/// The remote blocks for `duration`; the deadline must include it on top
+/// of the base envelope budget, otherwise any window above 5s would always
+/// trip `RpcTimeout`.
+pub fn sample_sleep_timeout(duration: Duration) -> Duration {
+    DEFAULT_RPC_TIMEOUT + duration
+}
+
+/// Convert a `Duration` to milliseconds, rounding up so any non-zero
+/// duration produces a non-zero ms value.
+///
+/// `as_millis` truncates; ceiling rounding keeps sub-millisecond durations
+/// producing at least a 1ms sleep.
+pub fn duration_to_ms(d: Duration) -> u64 {
+    let nanos = d.as_nanos();
+    let ms_u128 = nanos.div_ceil(1_000_000);
+    if ms_u128 > u64::MAX as u128 {
+        u64::MAX
+    } else {
+        ms_u128 as u64
+    }
+}
+
+fn send_msg<A: Adapter>(adapter: &mut A, msg: DistMessage) -> Result<(), EprofLiveError> {
+    adapter
+        .send(msg)
+        .map_err(|e| EprofLiveError::Adapter(Box::new(e)))
+}
+
+fn poll_events<A: Adapter>(
+    adapter: &mut A,
+    timeout: Duration,
+) -> Result<Vec<DistEvent>, EprofLiveError> {
+    adapter
+        .poll(timeout)
+        .map_err(|e| EprofLiveError::Adapter(Box::new(e)))
+}
+
+fn drive_pending<A: Adapter>(
+    adapter: &mut A,
+    rpc: &mut Rpc,
+    pending_id: PendingId,
+    label: &'static str,
+    total_timeout: Duration,
+) -> Result<Term, EprofLiveError> {
+    let deadline = Instant::now() + total_timeout;
+    loop {
+        let now = Instant::now();
+        let remaining = deadline.saturating_duration_since(now);
+        if remaining.is_zero() {
+            return Err(EprofLiveError::RpcTimeout { call: label });
+        }
+        let events = poll_events(adapter, remaining.min(Duration::from_millis(200)))?;
+        for ev in &events {
+            rpc.on_event(ev);
+        }
+        match rpc.poll(pending_id) {
+            Status::Ready(reply) => return Ok(reply),
+            Status::Pending => {
+                if Instant::now() >= deadline {
+                    return Err(EprofLiveError::RpcTimeout { call: label });
+                }
+            }
+            Status::Unknown => return Err(EprofLiveError::NodeDown { call: label }),
+        }
+    }
+}
+
+/// Trait extension for chaining a closure over a value inline.
+///
+/// Used to keep the `sample` method readable while still chaining
+/// reply extraction into a `?` expression. This is a crate-local
+/// helper; no external visibility.
+trait Pipe: Sized {
+    fn pipe<F, T>(self, f: F) -> T
+    where
+        F: FnOnce(Self) -> T;
+}
+
+impl Pipe for Term {
+    fn pipe<F, T>(self, f: F) -> T
+    where
+        F: FnOnce(Self) -> T,
+    {
+        f(self)
+    }
+}

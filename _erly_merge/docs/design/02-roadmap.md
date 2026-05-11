@@ -1278,8 +1278,8 @@ crates. See that section for scope and consumer profiles.
 | `rizer-msacc`                  | 3    | 9     | shipped     |
 | `rizer-instrument`             | 3    | 9     | shipped     |
 | `rizer-cprof-live`             | 5    | 9.5   | ready (v0.1) |
-| `rizer-eprof-live`             | 5    | 9.5   | candidate   |
-| `rizer-fprof-live`             | 5    | 9.5   | candidate   |
+| `rizer-eprof-live`             | 5    | 9.5   | ready (v0.1) |
+| `rizer-fprof-live`             | 5    | 9.5   | ready (v0.1) |
 | `rizer-msacc-live`             | 5    | 9.5   | v0.1 ready  |
 | `rizer-instrument-live`        | 5    | 9.5   | v0.1 ready  |
 | `rizer-trace-live`             | 5    | 9.5   | v0.1 ready  |

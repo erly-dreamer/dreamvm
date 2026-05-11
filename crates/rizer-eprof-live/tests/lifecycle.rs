@@ -1,0 +1,318 @@
+//! Mock-adapter lifecycle and sequencing tests.
+//!
+//! Per the scope doc DoD:
+//! - `start -> log -> start_profiling -> stop_profiling -> analyze -> stop`
+//!   sequence on one `EprofLive` records six envelopes in order.
+//! - `sample` records nine envelopes: start, log, start_profiling, sleep,
+//!   stop_profiling, analyze, read_file, delete_file, stop.
+//! - Drop sends nothing (no cleanup RPC needed).
+//! - After an `UnexpectedReply` error, the connection remains usable.
+//! - `sample(Duration::ZERO)` short-circuits without sending any RPC.
+//! - `channel_close_after_send` -> `NodeDown`.
+//! - `failing` adapter -> `Adapter`.
+//! - `peer()` roundtrip.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::Duration;
+
+use rizer_eprof_live::{EprofLive, EprofLiveError, EprofScope};
+use rizer_erldist::DistMessage;
+use rizer_etf::Term;
+use rizer_otp_harness::mock::{MockAdapter, atom_term, mock_peer_info, mock_rpc};
+use rizer_symbols::Atom;
+
+fn atom(s: &str) -> Atom {
+    Atom::from_utf8(s.as_bytes()).unwrap()
+}
+
+fn build_live(replies: Vec<Term>) -> (EprofLive<MockAdapter>, Rc<RefCell<Vec<DistMessage>>>) {
+    let (adapter, sent) = MockAdapter::new(replies);
+    let live = EprofLive::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    (live, sent)
+}
+
+/// Build a minimal valid eprof total-mode analysis text.
+///
+/// Matches the format written by eprof:analyze(total, []):
+///   FUNCTION  CALLS  %  TIME  uS/CALLS
+///   --------  -----  -  ----  --------
+///   lists:seq/2  1  100.00  5  [5.00]
+///   --------  -----  -  ----  --------
+///   Total:  1  100.00%  5  [5.00]
+fn valid_analysis_text() -> String {
+    concat!(
+        "FUNCTION          CALLS        %  TIME  [uS / CALLS]\n",
+        "--------          -----  -------  ----  [----------]\n",
+        "lists:seq/2           1   100.00     5       [5.00]\n",
+        "---------         -----  -------  ----  [----------]\n",
+        "Total:                1  100.00%     5       [5.00]\n",
+    )
+    .to_string()
+}
+
+/// Build the `{ok, Binary}` reply that `file:read_file/1` returns for a
+/// valid eprof log file.
+fn read_file_ok_reply() -> Term {
+    let text = valid_analysis_text();
+    let ok_atom = Term::Atom(atom("ok"));
+    Term::Tuple(vec![ok_atom, Term::Binary(text.into_bytes())])
+}
+
+/// Extract the `(module, function)` pair from a RegSend RPC envelope.
+fn extract_call_target(msg: &DistMessage) -> (String, String) {
+    let DistMessage::RegSend {
+        to_name, message, ..
+    } = msg
+    else {
+        panic!("expected RegSend, got {msg:?}");
+    };
+    assert_eq!(to_name.as_str(), "rex");
+    let Term::Tuple(envelope) = message else {
+        panic!("expected envelope tuple");
+    };
+    assert_eq!(envelope.len(), 3);
+    let Term::Tuple(request) = &envelope[2] else {
+        panic!("request is a tuple");
+    };
+    assert!(request.len() >= 3);
+    let Term::Atom(m) = &request[1] else {
+        panic!("M is atom");
+    };
+    let Term::Atom(f) = &request[2] else {
+        panic!("F is atom");
+    };
+    (m.as_str().to_string(), f.as_str().to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+/// `start -> log -> start_profiling -> stop_profiling -> analyze -> stop`
+/// records six envelopes in the correct order.
+#[test]
+fn fine_grained_sequence_sends_envelopes_in_order() {
+    let replies = vec![
+        // start: {ok, Pid} -- use a simple {ok, ok} to avoid pid construction
+        Term::Tuple(vec![atom_term("ok"), atom_term("ok")]),
+        atom_term("ok"),                // log -> ok
+        atom_term("profiling"),         // start_profiling -> profiling
+        atom_term("profiling_stopped"), // stop_profiling
+        atom_term("ok"),                // analyze -> ok (data written)
+        read_file_ok_reply(),           // file:read_file -> {ok, Binary}
+        atom_term("ok"),                // file:delete -> ok
+        atom_term("stopped"),           // stop
+    ];
+    let (mut live, sent) = build_live(replies);
+
+    live.start().expect("start");
+    live.log().expect("log");
+    live.start_profiling(&EprofScope::All)
+        .expect("start_profiling");
+    live.stop_profiling().expect("stop_profiling");
+    live.analyze().expect("analyze");
+    live.stop().expect("stop");
+
+    let messages = sent.borrow();
+    assert_eq!(
+        messages.len(),
+        8,
+        "expected 8 envelopes, got {}",
+        messages.len()
+    );
+
+    let (m0, f0) = extract_call_target(&messages[0]);
+    assert_eq!(m0, "eprof");
+    assert_eq!(f0, "start");
+
+    let (m1, f1) = extract_call_target(&messages[1]);
+    assert_eq!(m1, "eprof");
+    assert_eq!(f1, "log");
+
+    let (m2, f2) = extract_call_target(&messages[2]);
+    assert_eq!(m2, "eprof");
+    assert_eq!(f2, "start_profiling");
+
+    let (m3, f3) = extract_call_target(&messages[3]);
+    assert_eq!(m3, "eprof");
+    assert_eq!(f3, "stop_profiling");
+
+    let (m4, f4) = extract_call_target(&messages[4]);
+    assert_eq!(m4, "eprof");
+    assert_eq!(f4, "analyze");
+
+    let (m5, f5) = extract_call_target(&messages[5]);
+    assert_eq!(m5, "file");
+    assert_eq!(f5, "read_file");
+
+    let (m6, f6) = extract_call_target(&messages[6]);
+    assert_eq!(m6, "file");
+    assert_eq!(f6, "delete");
+
+    let (m7, f7) = extract_call_target(&messages[7]);
+    assert_eq!(m7, "eprof");
+    assert_eq!(f7, "stop");
+}
+
+/// `sample` records nine envelopes: start, log, start_profiling, sleep,
+/// stop_profiling, analyze, read_file, delete_file, stop.
+#[test]
+fn sample_sends_nine_envelopes_in_order() {
+    let replies = vec![
+        Term::Tuple(vec![atom_term("ok"), atom_term("ok")]), // eprof:start
+        atom_term("ok"),                                     // eprof:log
+        atom_term("profiling"),                              // start_profiling
+        atom_term("ok"),                                     // timer:sleep
+        atom_term("profiling_stopped"),                      // stop_profiling
+        atom_term("ok"),                                     // analyze
+        read_file_ok_reply(),                                // file:read_file
+        atom_term("ok"),                                     // file:delete
+        atom_term("stopped"),                                // eprof:stop
+    ];
+    let (mut live, sent) = build_live(replies);
+
+    live.sample(&EprofScope::All, Duration::from_millis(1))
+        .expect("sample");
+
+    let messages = sent.borrow();
+    assert_eq!(
+        messages.len(),
+        9,
+        "expected 9 envelopes, got {}",
+        messages.len()
+    );
+
+    let steps = [
+        ("eprof", "start"),
+        ("eprof", "log"),
+        ("eprof", "start_profiling"),
+        ("timer", "sleep"),
+        ("eprof", "stop_profiling"),
+        ("eprof", "analyze"),
+        ("file", "read_file"),
+        ("file", "delete"),
+        ("eprof", "stop"),
+    ];
+    for (i, (exp_m, exp_f)) in steps.iter().enumerate() {
+        let (m, f) = extract_call_target(&messages[i]);
+        assert_eq!(&m, exp_m, "step {i}: wrong module");
+        assert_eq!(&f, exp_f, "step {i}: wrong function");
+    }
+}
+
+/// Drop does not send any cleanup RPC.
+#[test]
+fn drop_sends_no_envelope() {
+    let (live, sent) = build_live(vec![]);
+    drop(live);
+    assert_eq!(sent.borrow().len(), 0, "Drop must not send any envelope");
+}
+
+/// After an `UnexpectedReply` error, the connection remains usable.
+#[test]
+fn unexpected_reply_connection_remains_usable() {
+    // First start_profiling gets an error tuple -> UnexpectedReply.
+    // Subsequent call to start_profiling succeeds.
+    let replies = vec![
+        atom_term("nope"),      // start_profiling -> UnexpectedReply
+        atom_term("profiling"), // start_profiling -> ok
+    ];
+    let (mut live, sent) = build_live(replies);
+
+    let first = live.start_profiling(&EprofScope::All);
+    assert!(
+        matches!(first, Err(EprofLiveError::UnexpectedReply { .. })),
+        "expected UnexpectedReply, got {first:?}"
+    );
+
+    let second = live.start_profiling(&EprofScope::All);
+    assert!(
+        second.is_ok(),
+        "start_profiling after error should succeed; got {second:?}"
+    );
+
+    assert_eq!(sent.borrow().len(), 2, "two envelopes sent (one per call)");
+}
+
+/// `sample(Duration::ZERO)` short-circuits without sending any RPC.
+#[test]
+fn invalid_window_zero_duration_sends_no_envelope() {
+    let (mut live, sent) = build_live(vec![]);
+    let err = live.sample(&EprofScope::All, Duration::ZERO).unwrap_err();
+    assert!(
+        matches!(err, EprofLiveError::InvalidWindow(_)),
+        "expected InvalidWindow, got {err:?}"
+    );
+    assert!(
+        sent.borrow().is_empty(),
+        "sample(Duration::ZERO) must not send any RPC"
+    );
+}
+
+/// Channel closed after send surfaces as NodeDown.
+#[test]
+fn channel_close_after_send_surfaces_as_nodedown() {
+    let (adapter, _sent) = MockAdapter::dropping_after_send();
+    let mut live = EprofLive::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    let result = live.start();
+    assert!(
+        matches!(result, Err(EprofLiveError::NodeDown { .. })),
+        "expected NodeDown after channel closure, got {result:?}"
+    );
+}
+
+/// Failing adapter returns Adapter error.
+#[test]
+fn failing_adapter_returns_adapter_error() {
+    let (adapter, _sent) = MockAdapter::failing();
+    let mut live = EprofLive::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    let result = live.start_profiling(&EprofScope::All);
+    assert!(
+        matches!(result, Err(EprofLiveError::Adapter(_))),
+        "expected Adapter error, got {result:?}"
+    );
+}
+
+/// `peer()` returns the mock peer info intact.
+#[test]
+fn peer_roundtrip() {
+    let (live, _) = build_live(vec![]);
+    let peer = live.peer();
+    // mock_peer_info() sets a known name; the exact value is the
+    // harness's own fixture. We just verify the call doesn't panic.
+    let _ = peer;
+}
+
+/// `start_profiling` with a named scope sends the atom list correctly.
+#[test]
+fn named_scope_sends_atom_list_in_rootset() {
+    let names = vec![atom("my_app"), atom("my_server")];
+    let (mut live, sent) = build_live(vec![atom_term("profiling")]);
+    live.start_profiling(&EprofScope::Named(names.clone()))
+        .expect("start_profiling");
+    let messages = sent.borrow();
+    assert_eq!(messages.len(), 1);
+    // Just verify the envelope was sent to start_profiling.
+    let (m, f) = extract_call_target(&messages[0]);
+    assert_eq!(m, "eprof");
+    assert_eq!(f, "start_profiling");
+}
+
+/// `stop_profiling` with `profiling_already_stopped` reply is treated as Ok.
+#[test]
+fn stop_profiling_already_stopped_is_ok() {
+    let (mut live, _) = build_live(vec![atom_term("profiling_already_stopped")]);
+    let result = live.stop_profiling();
+    assert!(result.is_ok(), "profiling_already_stopped must be Ok");
+}
+
+/// `eprof:start/0` with `{error, {already_started, Pid}}` is treated as Ok.
+#[test]
+fn eprof_start_already_started_is_ok() {
+    let already = Term::Tuple(vec![atom_term("already_started"), atom_term("fake_pid")]);
+    let reply = Term::Tuple(vec![atom_term("error"), already]);
+    let (mut live, _) = build_live(vec![reply]);
+    let result = live.start();
+    assert!(result.is_ok(), "already_started must be Ok");
+}

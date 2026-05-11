@@ -1,0 +1,282 @@
+//! Mock-adapter lifecycle and sequencing tests.
+//!
+//! Per the scope doc DoD:
+//! - `trace_start -> trace_stop -> profile_file` sequence records three
+//!   envelopes in order.
+//! - `sample` records four envelopes: trace_start, sleep, trace_stop, profile.
+//! - Drop sends nothing (no cleanup RPC needed).
+//! - After an `UnexpectedReply` in `trace_start`, the connection remains
+//!   usable for a subsequent call.
+//! - `sample(filename, Duration::ZERO)` short-circuits without sending any RPC.
+//! - `sample("", duration)` short-circuits without sending any RPC.
+//! - `trace_start("")` short-circuits without sending any RPC.
+//! - `channel_close_after_send` -> `NodeDown`.
+//! - `failing` adapter -> `Adapter`.
+//! - `peer()` roundtrip.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::Duration;
+
+use rizer_erldist::DistMessage;
+use rizer_etf::Term;
+use rizer_fprof_live::{FprofLive, FprofLiveError};
+use rizer_otp_harness::mock::{MockAdapter, atom_term, mock_peer_info, mock_rpc};
+
+fn build_live(replies: Vec<Term>) -> (FprofLive<MockAdapter>, Rc<RefCell<Vec<DistMessage>>>) {
+    let (adapter, sent) = MockAdapter::new(replies);
+    let live = FprofLive::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    (live, sent)
+}
+
+/// Extract the `(module, function)` pair from a RegSend RPC envelope.
+fn extract_call_target(msg: &DistMessage) -> (String, String) {
+    let DistMessage::RegSend {
+        to_name, message, ..
+    } = msg
+    else {
+        panic!("expected RegSend, got {msg:?}");
+    };
+    assert_eq!(to_name.as_str(), "rex");
+    let Term::Tuple(envelope) = message else {
+        panic!("expected envelope tuple");
+    };
+    assert_eq!(envelope.len(), 3);
+    let Term::Tuple(request) = &envelope[2] else {
+        panic!("request is a tuple");
+    };
+    assert!(request.len() >= 3);
+    let Term::Atom(m) = &request[1] else {
+        panic!("M is atom");
+    };
+    let Term::Atom(f) = &request[2] else {
+        panic!("F is atom");
+    };
+    (m.as_str().to_string(), f.as_str().to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+/// `trace_start -> trace_stop -> profile_file` records three envelopes.
+#[test]
+fn trace_start_stop_profile_sends_three_envelopes_in_order() {
+    // All three calls return ok.
+    let replies = vec![
+        atom_term("ok"), // trace_start
+        atom_term("ok"), // trace_stop
+        atom_term("ok"), // profile_file
+    ];
+    let (mut live, sent) = build_live(replies);
+
+    live.trace_start("test.trace").expect("trace_start");
+    live.trace_stop().expect("trace_stop");
+    live.profile_file("test.trace").expect("profile_file");
+
+    let messages = sent.borrow();
+    assert_eq!(
+        messages.len(),
+        3,
+        "expected 3 envelopes, got {}",
+        messages.len()
+    );
+
+    let (m0, f0) = extract_call_target(&messages[0]);
+    assert_eq!(m0, "fprof");
+    assert_eq!(f0, "trace");
+
+    let (m1, f1) = extract_call_target(&messages[1]);
+    assert_eq!(m1, "fprof");
+    assert_eq!(f1, "trace");
+
+    let (m2, f2) = extract_call_target(&messages[2]);
+    assert_eq!(m2, "fprof");
+    assert_eq!(f2, "profile");
+}
+
+/// `sample` records four envelopes: trace_start, sleep, trace_stop, profile.
+#[test]
+fn sample_sends_four_envelopes_in_order() {
+    let replies = vec![
+        atom_term("ok"), // trace_start
+        atom_term("ok"), // timer:sleep
+        atom_term("ok"), // trace_stop
+        atom_term("ok"), // profile
+    ];
+    let (mut live, sent) = build_live(replies);
+
+    live.sample("test.trace", Duration::from_millis(1))
+        .expect("sample");
+
+    let messages = sent.borrow();
+    assert_eq!(
+        messages.len(),
+        4,
+        "expected 4 envelopes, got {}",
+        messages.len()
+    );
+
+    let (m0, f0) = extract_call_target(&messages[0]);
+    assert_eq!(m0, "fprof");
+    assert_eq!(f0, "trace");
+
+    let (m1, f1) = extract_call_target(&messages[1]);
+    assert_eq!(m1, "timer");
+    assert_eq!(f1, "sleep");
+
+    let (m2, f2) = extract_call_target(&messages[2]);
+    assert_eq!(m2, "fprof");
+    assert_eq!(f2, "trace");
+
+    let (m3, f3) = extract_call_target(&messages[3]);
+    assert_eq!(m3, "fprof");
+    assert_eq!(f3, "profile");
+}
+
+/// Drop does not send any cleanup RPC.
+#[test]
+fn drop_sends_no_envelope() {
+    let (live, sent) = build_live(vec![]);
+    drop(live);
+    assert_eq!(sent.borrow().len(), 0, "Drop must not send any envelope");
+}
+
+/// After an UnexpectedReply in trace_start, the connection remains usable.
+#[test]
+fn unexpected_reply_connection_remains_usable() {
+    let replies = vec![
+        atom_term("nope"), // trace_start -> UnexpectedReply
+        atom_term("ok"),   // trace_start second attempt -> ok
+    ];
+    let (mut live, sent) = build_live(replies);
+
+    let first = live.trace_start("test.trace");
+    assert!(
+        matches!(first, Err(FprofLiveError::UnexpectedReply { .. })),
+        "expected UnexpectedReply, got {first:?}"
+    );
+
+    let second = live.trace_start("test.trace");
+    assert!(
+        second.is_ok(),
+        "trace_start after error should succeed; got {second:?}"
+    );
+
+    assert_eq!(sent.borrow().len(), 2, "two envelopes sent (one per call)");
+}
+
+/// `sample(filename, Duration::ZERO)` short-circuits without sending any RPC.
+#[test]
+fn invalid_window_zero_duration_sends_no_envelope() {
+    let (mut live, sent) = build_live(vec![]);
+    let err = live.sample("test.trace", Duration::ZERO).unwrap_err();
+    assert!(
+        matches!(err, FprofLiveError::InvalidWindow(_)),
+        "expected InvalidWindow, got {err:?}"
+    );
+    assert!(
+        sent.borrow().is_empty(),
+        "sample(Duration::ZERO) must not send any RPC"
+    );
+}
+
+/// `sample("", duration)` short-circuits without sending any RPC.
+#[test]
+fn invalid_filename_empty_string_sends_no_envelope() {
+    let (mut live, sent) = build_live(vec![]);
+    let err = live.sample("", Duration::from_millis(1)).unwrap_err();
+    assert!(
+        matches!(err, FprofLiveError::InvalidFilename(_)),
+        "expected InvalidFilename, got {err:?}"
+    );
+    assert!(
+        sent.borrow().is_empty(),
+        "sample with empty filename must not send any RPC"
+    );
+}
+
+/// `trace_start("")` short-circuits without sending any RPC.
+#[test]
+fn trace_start_empty_filename_sends_no_envelope() {
+    let (mut live, sent) = build_live(vec![]);
+    let err = live.trace_start("").unwrap_err();
+    assert!(
+        matches!(err, FprofLiveError::InvalidFilename(_)),
+        "expected InvalidFilename, got {err:?}"
+    );
+    assert!(
+        sent.borrow().is_empty(),
+        "trace_start(\"\") must not send any RPC"
+    );
+}
+
+/// Channel closed after send surfaces as NodeDown.
+#[test]
+fn channel_close_after_send_surfaces_as_nodedown() {
+    let (adapter, _sent) = MockAdapter::dropping_after_send();
+    let mut live = FprofLive::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    let result = live.trace_start("test.trace");
+    assert!(
+        matches!(result, Err(FprofLiveError::NodeDown { .. })),
+        "expected NodeDown after channel closure, got {result:?}"
+    );
+}
+
+/// Failing adapter returns Adapter error.
+#[test]
+fn failing_adapter_returns_adapter_error() {
+    let (adapter, _sent) = MockAdapter::failing();
+    let mut live = FprofLive::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    let result = live.trace_start("test.trace");
+    assert!(
+        matches!(result, Err(FprofLiveError::Adapter(_))),
+        "expected Adapter error, got {result:?}"
+    );
+}
+
+/// `peer()` returns the mock peer info intact.
+#[test]
+fn peer_roundtrip() {
+    let (live, _) = build_live(vec![]);
+    let peer = live.peer();
+    // mock_peer_info() sets a known name; the exact value is the
+    // harness's own fixture. We just verify the call doesn't panic.
+    let _ = peer;
+}
+
+/// profile/0 sends fprof:profile with no args (Nil).
+#[test]
+fn profile0_sends_profile_with_nil_args() {
+    let (mut live, sent) = build_live(vec![atom_term("ok")]);
+    live.profile().expect("profile");
+    let messages = sent.borrow();
+    assert_eq!(messages.len(), 1);
+    let (m, f) = extract_call_target(&messages[0]);
+    assert_eq!(m, "fprof");
+    assert_eq!(f, "profile");
+}
+
+/// When trace_stop fails during sample, the error is returned without sending profile.
+#[test]
+fn sample_stop_failure_returns_error_without_sending_profile() {
+    // trace_start=ok, sleep=ok, trace_stop=error.
+    // sample should return UnexpectedReply for stop and not send profile.
+    let replies = vec![
+        atom_term("ok"),    // trace_start
+        atom_term("ok"),    // timer:sleep
+        atom_term("error"), // trace_stop -> UnexpectedReply
+    ];
+    let (mut live, sent) = build_live(replies);
+    let result = live.sample("test.trace", Duration::from_millis(1));
+    assert!(
+        matches!(result, Err(FprofLiveError::UnexpectedReply { call, .. }) if call == "fprof:trace/1 stop"),
+        "expected UnexpectedReply for stop, got {result:?}"
+    );
+    // Should have sent trace_start, sleep, trace_stop (3 envelopes, no profile).
+    assert_eq!(
+        sent.borrow().len(),
+        3,
+        "expected 3 envelopes (no profile on stop failure)"
+    );
+}

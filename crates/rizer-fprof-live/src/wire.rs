@@ -1,0 +1,214 @@
+//! RPC envelope encoding for the fprof BIF calls.
+//!
+//! Each function returns an `RpcEnvelope` ready to feed to
+//! `rizer_rpc::Rpc::call`. Args follow the OTP wire convention:
+//! a proper Erlang list of the positional arguments.
+//!
+//! References (`~/github/erlang/otp/lib/tools/src/fprof.erl`):
+//! - `trace/1` start form  (line 896): `[{start, [start, {file, Filename}]}]`.
+//! - `trace/1` stop form   (line 882): atom `stop`.
+//! - `profile/0`           (line 958): no args; profiles `fprof.trace`.
+//! - `profile/1` file form (line 1056): one arg -- `{file, Filename}`.
+//! - `timer:sleep/1`       : integer milliseconds; used by the `sample` sugar.
+//!
+//! fprof uses a server process (`?FPROF_SERVER`) that must be running.
+//! `trace/1` and `profile/0,1` start it automatically if absent
+//! (`fprof.erl:1533-1543`). No explicit `start/0` BIF is wrapped here;
+//! the server lifecycle is handled internally.
+//!
+//! All calls return `ok` on success. `trace/1` start may return
+//! `{error, Reason}` or `{EXIT, Pid, Reason}` on failure.
+
+use rizer_etf::Term;
+use rizer_symbols::Atom;
+
+/// Per-call envelope ready to feed to `rizer_rpc::Rpc::call`.
+#[derive(Debug, Clone)]
+pub struct RpcEnvelope {
+    /// Module name (`fprof` or `timer`).
+    pub module: Atom,
+    /// Function name.
+    pub function: Atom,
+    /// Call arguments as a proper Erlang list.
+    pub args: Term,
+    /// A short label used in error messages and reply parsing.
+    pub label: &'static str,
+}
+
+// ---------------------------------------------------------------------------
+// trace/1 start form
+// ---------------------------------------------------------------------------
+
+/// Encode a `fprof:trace([start, {file, Filename}])` RPC envelope.
+///
+/// Starts fprof tracing. All processes spawned by the calling process
+/// (on the remote) are traced. The trace is written to `filename` on
+/// the remote node's filesystem.
+///
+/// Reference: `fprof.erl` `trace/1` (line 896), option `start` (line 947).
+pub fn encode_trace_start_call(filename: &str) -> RpcEnvelope {
+    // Arg list: `[[ start, {file, Filename} ]]`
+    // i.e., trace/1 takes a single argument which is a list of options.
+    let start_atom = atom("start");
+    let file_atom = atom("file");
+    let filename_term = binary_or_list_term(filename);
+    let file_tuple = Term::Tuple(vec![Term::Atom(file_atom), filename_term]);
+    let options_list = Term::List {
+        elements: vec![Term::Atom(start_atom), file_tuple],
+        tail: Box::new(Term::Nil),
+    };
+    RpcEnvelope {
+        module: atom("fprof"),
+        function: atom("trace"),
+        args: one_arg(options_list),
+        label: "fprof:trace/1 start",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// trace/1 stop form
+// ---------------------------------------------------------------------------
+
+/// Encode a `fprof:trace(stop)` RPC envelope.
+///
+/// Stops fprof tracing and clears all tracing from the node.
+/// Returns `ok` on success.
+///
+/// Reference: `fprof.erl` `trace/1` (line 882).
+pub fn encode_trace_stop_call() -> RpcEnvelope {
+    RpcEnvelope {
+        module: atom("fprof"),
+        function: atom("trace"),
+        args: one_arg(Term::Atom(atom("stop"))),
+        label: "fprof:trace/1 stop",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// profile/0
+// ---------------------------------------------------------------------------
+
+/// Encode a `fprof:profile()` RPC envelope.
+///
+/// Reads the default trace file (`fprof.trace` on the remote node) and
+/// creates raw profile data held by the `fprof` server on the remote
+/// node. Returns `ok` on success.
+///
+/// Reference: `fprof.erl` `profile/0` (line 958).
+pub fn encode_profile0_call() -> RpcEnvelope {
+    RpcEnvelope {
+        module: atom("fprof"),
+        function: atom("profile"),
+        args: Term::Nil,
+        label: "fprof:profile/0",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// profile/1 with {file, Filename}
+// ---------------------------------------------------------------------------
+
+/// Encode a `fprof:profile([{file, Filename}])` RPC envelope.
+///
+/// Reads a named trace file and creates raw profile data held by the
+/// `fprof` server on the remote node. Returns `ok` on success.
+///
+/// Reference: `fprof.erl` `profile/1` (line 1056), option `{file, F}`.
+pub fn encode_profile1_call(filename: &str) -> RpcEnvelope {
+    let file_atom = atom("file");
+    let filename_term = binary_or_list_term(filename);
+    let file_tuple = Term::Tuple(vec![Term::Atom(file_atom), filename_term]);
+    let options_list = Term::List {
+        elements: vec![file_tuple],
+        tail: Box::new(Term::Nil),
+    };
+    RpcEnvelope {
+        module: atom("fprof"),
+        function: atom("profile"),
+        args: one_arg(options_list),
+        label: "fprof:profile/1",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// timer:sleep/1 (used by sample sugar)
+// ---------------------------------------------------------------------------
+
+/// Encode a `timer:sleep(Tmo)` RPC envelope.
+///
+/// Blocks the remote process for `duration_ms` milliseconds. Used by the
+/// `sample` sugar to create a trace measurement window between
+/// `trace/1 start` and `trace/1 stop`.
+pub fn encode_sleep_call(duration_ms: u64) -> RpcEnvelope {
+    RpcEnvelope {
+        module: atom("timer"),
+        function: atom("sleep"),
+        args: one_arg(u64_ms_term(duration_ms)),
+        label: "timer:sleep/1",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+pub(crate) fn atom(s: &str) -> Atom {
+    Atom::from_utf8(s.as_bytes()).expect("statically-known atom fits the OTP cap")
+}
+
+fn one_arg(t: Term) -> Term {
+    Term::List {
+        elements: vec![t],
+        tail: Box::new(Term::Nil),
+    }
+}
+
+/// Encode a filename string as a flat Erlang charlist (list of small integers).
+///
+/// fprof uses `file:open/2` with the filename; OTP file functions accept
+/// both binary and charlist. We use charlist (the traditional form) for
+/// compatibility with older OTP versions.
+fn binary_or_list_term(s: &str) -> Term {
+    // Encode as a flat charlist: proper list of SmallInteger codepoints.
+    let elements: Vec<Term> = s
+        .chars()
+        .flat_map(|c| {
+            let mut buf = [0u8; 4];
+            let encoded = c.encode_utf8(&mut buf);
+            encoded.bytes().map(Term::SmallInteger).collect::<Vec<_>>()
+        })
+        .collect();
+    if elements.is_empty() {
+        Term::Nil
+    } else {
+        Term::List {
+            elements,
+            tail: Box::new(Term::Nil),
+        }
+    }
+}
+
+/// Encode a `u64` millisecond count as the smallest fitting integer term.
+///
+/// Values above `i32::MAX` are encoded as `BigInt`; in practice no caller
+/// passes a window longer than ~25 days, but correctness beats a panic.
+fn u64_ms_term(ms: u64) -> Term {
+    if ms <= 255 {
+        Term::SmallInteger(ms as u8)
+    } else if ms <= i32::MAX as u64 {
+        Term::Integer(ms as i32)
+    } else {
+        Term::BigInt(rizer_etf::BigInt {
+            sign: rizer_etf::Sign::Positive,
+            digits: {
+                let mut d = Vec::new();
+                let mut v = ms;
+                while v > 0 {
+                    d.push((v & 0xff) as u8);
+                    v >>= 8;
+                }
+                d
+            },
+        })
+    }
+}

@@ -1,0 +1,386 @@
+//! `FprofLive` connection type and BIF wrappers.
+
+use std::time::{Duration, Instant};
+
+use rizer_erldist::{DistEvent, DistMessage, HandshakeIdentity, PeerInfo};
+use rizer_erldist_blocking::{ConnectOptions, DistConnection};
+use rizer_etf::Term;
+use rizer_rpc::{LocalCaller, PendingId, Rpc, Status};
+use rizer_symbols::NodeName;
+
+use crate::error::FprofLiveError;
+use crate::wire::{
+    RpcEnvelope, encode_profile0_call, encode_profile1_call, encode_sleep_call,
+    encode_trace_start_call, encode_trace_stop_call,
+};
+use rizer_erldist_blocking::Adapter;
+
+/// Default trace filename used by fprof when no `{file, Name}` option
+/// is given. Matches `?TRACE_FILE` in `fprof.erl`.
+pub const DEFAULT_TRACE_FILE: &str = "fprof.trace";
+
+/// Default envelope timeout for fprof BIF calls.
+///
+/// For `sample(filename, duration)` the per-call sleep deadline is
+/// `DEFAULT_RPC_TIMEOUT + duration`.
+pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// A live connection to a remote BEAM node for function-call profiling
+/// via `fprof:trace/1` (start/stop) and `fprof:profile/0,1`.
+///
+/// Generic over the control-plane adapter so tests can substitute a
+/// recording mock; production code uses the default [`DistConnection`]
+/// adapter via [`FprofLive::connect`].
+///
+/// ## Lifecycle
+///
+/// fprof has a two-stage lifecycle:
+///
+/// 1. **Trace stage**: `trace_start(filename)` -> workload runs ->
+///    `trace_stop()`. The remote node writes trace data to `filename`
+///    on its local filesystem.
+///
+/// 2. **Profile stage**: `profile(filename)` reads the trace file and
+///    loads raw profile data into the fprof server's ETS tables on the
+///    remote node.
+///
+/// The trace file remains on the remote node's filesystem. Retrieval is
+/// the operator's concern (NFS, scp, etc.) -- the live wrapper does not
+/// transfer file contents. See `docs/crates/rizer-fprof-live.md` for
+/// the design rationale.
+///
+/// The typical session via the `sample` sugar:
+///
+/// ```text
+/// trace_start(filename) -> sleep(duration) -> trace_stop() -> profile(filename)
+/// ```
+///
+/// Fine-grained access is also available for multi-step profiling passes.
+///
+/// [`trace_start`]: FprofLive::trace_start
+/// [`trace_stop`]: FprofLive::trace_stop
+/// [`profile`]: FprofLive::profile
+pub struct FprofLive<A: Adapter = DistConnection> {
+    adapter: A,
+    rpc: Rpc,
+    peer_info: PeerInfo,
+}
+
+impl FprofLive<DistConnection> {
+    /// Connect to a remote BEAM node and prepare for function-call profiling.
+    ///
+    /// Performs the full EPMD lookup + dist handshake via
+    /// [`rizer_erldist_blocking::connect`], then synthesises the local
+    /// caller identity for the [`Rpc`] state machine.
+    pub fn connect(
+        local: &HandshakeIdentity,
+        peer: &NodeName,
+        cookie: &str,
+        options: &ConnectOptions,
+    ) -> Result<Self, FprofLiveError> {
+        let conn = rizer_erldist_blocking::connect(local, peer, cookie, options)
+            .map_err(FprofLiveError::Connect)?;
+        let peer_info = conn.peer().clone();
+        let local_caller = LocalCaller {
+            node: local.node_name.clone(),
+            creation: local.creation(),
+        };
+        let rpc = Rpc::new(local_caller)?;
+        Ok(Self {
+            adapter: conn,
+            rpc,
+            peer_info,
+        })
+    }
+}
+
+impl<A: Adapter> FprofLive<A> {
+    /// Build a `FprofLive` from caller-supplied parts.
+    ///
+    /// Test-only entry point used to drive the lifecycle through a
+    /// recording mock adapter; production code calls
+    /// [`FprofLive::connect`].
+    #[doc(hidden)]
+    pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
+        Self {
+            adapter,
+            rpc,
+            peer_info,
+        }
+    }
+
+    /// The validated identity of the remote peer.
+    pub fn peer(&self) -> &PeerInfo {
+        &self.peer_info
+    }
+
+    /// Explicit close. Equivalent to letting `FprofLive` drop;
+    /// surfaced for symmetry with `rizer-erldist-blocking::DistConnection`.
+    pub fn close(self) {
+        drop(self);
+    }
+
+    // -------------------------------------------------------------------------
+    // Fine-grained controls
+    // -------------------------------------------------------------------------
+
+    /// Start tracing to a named file via `fprof:trace([start, {file, Filename}])`.
+    ///
+    /// Starts fprof tracing on all processes spawned by the calling
+    /// process on the remote node. The trace data is written to
+    /// `filename` on the remote node's filesystem.
+    ///
+    /// `filename` must not be empty. The default filename fprof uses
+    /// when no `{file, F}` option is given is `"fprof.trace"`; callers
+    /// should name the file explicitly to avoid collisions.
+    ///
+    /// Returns `Ok(())` when fprof acknowledges the start. Any error
+    /// reply from fprof (e.g. `{error, Reason}`) surfaces as
+    /// [`FprofLiveError::UnexpectedReply`].
+    ///
+    /// Reference: `fprof.erl` `trace/1` (line 896), option `start`.
+    pub fn trace_start(&mut self, filename: &str) -> Result<(), FprofLiveError> {
+        if filename.is_empty() {
+            return Err(FprofLiveError::InvalidFilename(
+                "trace filename must not be empty",
+            ));
+        }
+        let env = encode_trace_start_call(filename);
+        let reply = self.run_rpc(env, DEFAULT_RPC_TIMEOUT)?;
+        expect_ok(reply, "fprof:trace/1 start")
+    }
+
+    /// Stop tracing via `fprof:trace(stop)`.
+    ///
+    /// Stops fprof tracing and clears all trace flags from the node.
+    /// Returns `Ok(())` on success.
+    ///
+    /// Reference: `fprof.erl` `trace/1` (line 882).
+    pub fn trace_stop(&mut self) -> Result<(), FprofLiveError> {
+        let env = encode_trace_stop_call();
+        let reply = self.run_rpc(env, DEFAULT_RPC_TIMEOUT)?;
+        expect_ok(reply, "fprof:trace/1 stop")
+    }
+
+    /// Profile the default trace file via `fprof:profile()`.
+    ///
+    /// Reads `fprof.trace` on the remote node's filesystem and loads
+    /// raw profile data into the fprof server's ETS tables. Returns
+    /// `Ok(())` when profiling is complete.
+    ///
+    /// Use [`profile_file`] when the trace was written to a custom
+    /// filename.
+    ///
+    /// Reference: `fprof.erl` `profile/0` (line 958).
+    ///
+    /// [`profile_file`]: FprofLive::profile_file
+    pub fn profile(&mut self) -> Result<(), FprofLiveError> {
+        let env = encode_profile0_call();
+        let reply = self.run_rpc(env, DEFAULT_RPC_TIMEOUT)?;
+        expect_ok(reply, "fprof:profile/0")
+    }
+
+    /// Profile a named trace file via `fprof:profile([{file, Filename}])`.
+    ///
+    /// Reads the trace file at `filename` on the remote node's filesystem
+    /// and loads raw profile data into the fprof server's ETS tables.
+    /// Returns `Ok(())` when profiling is complete.
+    ///
+    /// `filename` must not be empty.
+    ///
+    /// Reference: `fprof.erl` `profile/1` (line 1056), option `{file, F}`.
+    pub fn profile_file(&mut self, filename: &str) -> Result<(), FprofLiveError> {
+        if filename.is_empty() {
+            return Err(FprofLiveError::InvalidFilename(
+                "trace filename must not be empty",
+            ));
+        }
+        let env = encode_profile1_call(filename);
+        let reply = self.run_rpc(env, DEFAULT_RPC_TIMEOUT)?;
+        expect_ok(reply, "fprof:profile/1")
+    }
+
+    // -------------------------------------------------------------------------
+    // Sample sugar
+    // -------------------------------------------------------------------------
+
+    /// Run a controlled trace window and profile the result.
+    ///
+    /// This is the ergonomic entry point for the common profiling pattern:
+    /// 1. `fprof:trace([start, {file, filename}])` -- start tracing.
+    /// 2. `timer:sleep(duration_ms)` -- let the remote accumulate trace.
+    /// 3. `fprof:trace(stop)` -- stop tracing.
+    /// 4. `fprof:profile([{file, filename}])` -- load trace into fprof.
+    ///
+    /// The trace file is written to `filename` on the **remote node's
+    /// filesystem**. This method does not transfer the file; retrieval
+    /// is the operator's concern. See `docs/crates/rizer-fprof-live.md`.
+    ///
+    /// The remote BEAM blocks for `duration` during the sleep step; the
+    /// per-call RPC timeout for that step is `DEFAULT_RPC_TIMEOUT +
+    /// duration` so the deadline is not exhausted by the window itself.
+    ///
+    /// `duration` must be non-zero; `Duration::ZERO` is rejected with
+    /// [`FprofLiveError::InvalidWindow`] without sending any RPC.
+    ///
+    /// `filename` must not be empty; an empty string is rejected with
+    /// [`FprofLiveError::InvalidFilename`] without sending any RPC.
+    ///
+    /// If an error occurs after `trace_start` has been sent, `trace_stop`
+    /// is still attempted before the error is returned so the remote node
+    /// is not left in a tracing state. If both calls fail, the first error
+    /// is returned.
+    pub fn sample(&mut self, filename: &str, duration: Duration) -> Result<(), FprofLiveError> {
+        if duration.is_zero() {
+            return Err(FprofLiveError::InvalidWindow(
+                "sample requires a non-zero window",
+            ));
+        }
+        if filename.is_empty() {
+            return Err(FprofLiveError::InvalidFilename(
+                "trace filename must not be empty",
+            ));
+        }
+
+        // Step 1: trace start.
+        let start_env = encode_trace_start_call(filename);
+        let start_reply = self.run_rpc(start_env, DEFAULT_RPC_TIMEOUT)?;
+        expect_ok(start_reply, "fprof:trace/1 start")?;
+
+        // Step 2: sleep remotely for the measurement window.
+        let duration_ms = duration_to_ms(duration);
+        let sleep_env = encode_sleep_call(duration_ms);
+        let sleep_result = self.run_rpc(sleep_env, sample_sleep_timeout(duration));
+
+        // Step 3: stop -- always attempted so tracing is cleared.
+        let stop_env = encode_trace_stop_call();
+        let stop_result = self.run_rpc(stop_env, DEFAULT_RPC_TIMEOUT);
+
+        // If sleep failed, stop failure is secondary. Return the first error.
+        if let Err(e) = sleep_result {
+            let _ = stop_result; // stop was attempted; ignore its outcome
+            return Err(e);
+        }
+        // Sleep succeeded; surface stop errors.
+        match stop_result {
+            Err(e) => return Err(e),
+            Ok(stop_reply) => expect_ok(stop_reply, "fprof:trace/1 stop")?,
+        }
+
+        // Step 4: profile the trace file.
+        let profile_env = encode_profile1_call(filename);
+        let profile_reply = self.run_rpc(profile_env, DEFAULT_RPC_TIMEOUT)?;
+        expect_ok(profile_reply, "fprof:profile/1")
+    }
+
+    // -------------------------------------------------------------------------
+    // Internal
+    // -------------------------------------------------------------------------
+
+    fn run_rpc(&mut self, env: RpcEnvelope, timeout: Duration) -> Result<Term, FprofLiveError> {
+        let RpcEnvelope {
+            module,
+            function,
+            args,
+            label,
+        } = env;
+        let (pending_id, msg) = self.rpc.call(module, function, args);
+        send_msg(&mut self.adapter, msg)?;
+        drive_pending(&mut self.adapter, &mut self.rpc, pending_id, label, timeout)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reply decoding helpers
+// ---------------------------------------------------------------------------
+
+/// Expect an `ok` atom reply from a BIF call.
+///
+/// fprof's `trace/1` and `profile/0,1` return `ok` on success.
+/// Any other term is `UnexpectedReply`.
+fn expect_ok(reply: Term, call: &'static str) -> Result<(), FprofLiveError> {
+    match &reply {
+        Term::Atom(a) if a.as_str() == "ok" => Ok(()),
+        _ => Err(FprofLiveError::UnexpectedReply {
+            call,
+            term: Box::new(reply),
+        }),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Timing helpers (pub for _internals)
+// ---------------------------------------------------------------------------
+
+/// Compute the per-call timeout for the `timer:sleep/1` leg of `sample`.
+///
+/// The remote blocks for `duration`; the deadline must include it on top
+/// of the base envelope budget, otherwise any window above 30s would always
+/// trip `RpcTimeout`.
+pub fn sample_sleep_timeout(duration: Duration) -> Duration {
+    DEFAULT_RPC_TIMEOUT + duration
+}
+
+/// Convert a `Duration` to milliseconds, rounding up so any non-zero
+/// duration produces a non-zero ms value.
+///
+/// `as_millis` truncates; ceiling rounding keeps sub-millisecond durations
+/// producing at least a 1ms sleep.
+pub fn duration_to_ms(d: Duration) -> u64 {
+    let nanos = d.as_nanos();
+    let ms_u128 = nanos.div_ceil(1_000_000);
+    if ms_u128 > u64::MAX as u128 {
+        u64::MAX
+    } else {
+        ms_u128 as u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Low-level transport helpers
+// ---------------------------------------------------------------------------
+
+fn send_msg<A: Adapter>(adapter: &mut A, msg: DistMessage) -> Result<(), FprofLiveError> {
+    adapter
+        .send(msg)
+        .map_err(|e| FprofLiveError::Adapter(Box::new(e)))
+}
+
+fn poll_events<A: Adapter>(
+    adapter: &mut A,
+    timeout: Duration,
+) -> Result<Vec<DistEvent>, FprofLiveError> {
+    adapter
+        .poll(timeout)
+        .map_err(|e| FprofLiveError::Adapter(Box::new(e)))
+}
+
+fn drive_pending<A: Adapter>(
+    adapter: &mut A,
+    rpc: &mut Rpc,
+    pending_id: PendingId,
+    label: &'static str,
+    total_timeout: Duration,
+) -> Result<Term, FprofLiveError> {
+    let deadline = Instant::now() + total_timeout;
+    loop {
+        let now = Instant::now();
+        let remaining = deadline.saturating_duration_since(now);
+        if remaining.is_zero() {
+            return Err(FprofLiveError::RpcTimeout { call: label });
+        }
+        let events = poll_events(adapter, remaining.min(Duration::from_millis(200)))?;
+        for ev in &events {
+            rpc.on_event(ev);
+        }
+        match rpc.poll(pending_id) {
+            Status::Ready(reply) => return Ok(reply),
+            Status::Pending => {
+                if Instant::now() >= deadline {
+                    return Err(FprofLiveError::RpcTimeout { call: label });
+                }
+            }
+            Status::Unknown => return Err(FprofLiveError::NodeDown { call: label }),
+        }
+    }
+}

@@ -1391,6 +1391,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "rizer-eprof-live"
+version = "0.0.0"
+dependencies = [
+ "rizer-epmd-blocking",
+ "rizer-eprof",
+ "rizer-erldist",
+ "rizer-erldist-blocking",
+ "rizer-etf",
+ "rizer-otp-harness",
+ "rizer-rpc",
+ "rizer-symbols",
+ "thiserror",
+]
+
+[[package]]
 name = "rizer-erl-ast"
 version = "0.0.0"
 dependencies = [
@@ -1489,6 +1504,21 @@ dependencies = [
  "serde",
  "thiserror",
  "toml 0.8.23",
+]
+
+[[package]]
+name = "rizer-fprof-live"
+version = "0.0.0"
+dependencies = [
+ "rizer-epmd-blocking",
+ "rizer-erldist",
+ "rizer-erldist-blocking",
+ "rizer-etf",
+ "rizer-fprof",
+ "rizer-otp-harness",
+ "rizer-rpc",
+ "rizer-symbols",
+ "thiserror",
 ]
 
 [[package]]

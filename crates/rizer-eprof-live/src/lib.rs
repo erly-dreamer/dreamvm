@@ -1,0 +1,100 @@
+//! Typed live wrapper over OTP's call-time profiling API.
+//!
+//! A tool builder calls [`EprofLive::sample`] to run a controlled
+//! measurement window -- start the gen_server, log to file,
+//! start_profiling, sleep remotely, stop_profiling, analyze, read
+//! the file, parse -- and get back an [`EprofAnalysis`] value; or
+//! uses the fine-grained [`EprofLive::start`] /
+//! [`EprofLive::start_profiling`] / [`EprofLive::stop_profiling`] /
+//! [`EprofLive::analyze`] / [`EprofLive::stop`] controls for longer
+//! profiling passes.
+//!
+//! See `docs/crates/rizer-eprof-live.md` for full scope, behavioural
+//! guarantees, performance budget, test strategy, and design notes.
+//!
+//! Layer 5 per `crates/xtask/src/main.rs::layer_map`. Same-layer DAG
+//! over `rizer-erldist-blocking` (also layer 5) per ADR 0009.
+//!
+//! ## Quick start
+//!
+//! ```no_run
+//! use std::time::Duration;
+//! use rizer_eprof_live::{
+//!     ConnectOptions, EprofLive, EprofScope, DFlags, HandshakeIdentity,
+//!     HandshakeRole,
+//! };
+//! use rizer_symbols::{Atom, NodeName};
+//!
+//! let local = HandshakeIdentity::new(
+//!     NodeName::parse("rizer@127.0.0.1").unwrap(),
+//!     1,
+//!     HandshakeRole::Initiator,
+//!     DFlags::default(),
+//! );
+//! let peer = NodeName::parse("target@127.0.0.1").unwrap();
+//! let mut live = EprofLive::connect(
+//!     &local, &peer, "cookie", &ConnectOptions::default()
+//! ).unwrap();
+//!
+//! // Sample: start gen_server, log to file, start_profiling all procs,
+//! // sleep 200ms on remote, stop_profiling, analyze, read file, parse.
+//! let analysis = live.sample(
+//!     &EprofScope::All,
+//!     Duration::from_millis(200),
+//! ).unwrap();
+//! let (total_calls, total_us) = analysis.totals();
+//! println!("total calls: {total_calls}, total time: {total_us}us");
+//!
+//! // Fine-grained: start gen_server, log, start_profiling, let user
+//! // do work, stop_profiling, analyze, stop gen_server.
+//! live.start().unwrap();
+//! live.log().unwrap();
+//! let names = vec![Atom::from_utf8(b"my_server").unwrap()];
+//! live.start_profiling(&EprofScope::Named(names)).unwrap();
+//! // ... trigger work on remote ...
+//! live.stop_profiling().unwrap();
+//! let analysis2 = live.analyze().unwrap();
+//! live.stop().unwrap();
+//! println!("processes: {}", analysis2.processes().len());
+//!
+//! live.close();
+//! ```
+
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+mod client;
+mod error;
+mod scope;
+mod wire;
+
+pub use client::EprofLive;
+pub use error::EprofLiveError;
+pub use rizer_erldist_blocking::Adapter;
+pub use scope::EprofScope;
+
+// Re-export rizer-eprof public types so consumers get the full typed
+// output without needing a direct dep on rizer-eprof.
+pub use rizer_eprof::{
+    EprofAnalysis, EprofError, EprofMfa, EprofMode, EprofPid, EprofProcess, EprofRow, EprofTotalRow,
+};
+
+// Re-export upstream dist / connection types consumers compose with.
+pub use rizer_erldist::{DFlags, HandshakeIdentity, HandshakeRole, PeerInfo};
+pub use rizer_erldist_blocking::ConnectOptions;
+
+/// Internal encoding helpers and probe seams, exposed for tests only.
+///
+/// Production consumers should not depend on this module: shape and
+/// signatures may change without notice.
+#[doc(hidden)]
+pub mod _internals {
+    pub use crate::client::{
+        DEFAULT_RPC_TIMEOUT, EPROF_LOG_PATH, duration_to_ms, sample_sleep_timeout,
+    };
+    pub use crate::wire::{
+        RpcEnvelope, encode_analyze_call, encode_delete_file_call, encode_eprof_start_call,
+        encode_eprof_stop_call, encode_log_call, encode_read_file_call, encode_sleep_call,
+        encode_start_profiling_call, encode_stop_profiling_call,
+    };
+}

@@ -1,0 +1,235 @@
+//! Error type for the live eprof wrapper.
+
+use std::error::Error as StdError;
+
+use rizer_eprof::EprofError;
+use rizer_erldist_blocking::DistBlockingError;
+use rizer_etf::Term;
+use rizer_rpc::RpcEncodeError;
+
+/// Errors returned by [`EprofLive`](crate::EprofLive).
+#[derive(Debug, thiserror::Error)]
+pub enum EprofLiveError {
+    /// Connect / dist-handshake failure during
+    /// [`EprofLive::connect`](crate::EprofLive::connect).
+    #[error("dist connect failed: {0}")]
+    Connect(#[source] DistBlockingError),
+
+    /// Mid-call control-plane error from the underlying [`Adapter`].
+    /// For the default [`DistConnection`] adapter this wraps a
+    /// [`DistBlockingError`]; tests may surface their mock's own error
+    /// type through the same variant.
+    ///
+    /// [`Adapter`]: crate::Adapter
+    /// [`DistConnection`]: rizer_erldist_blocking::DistConnection
+    #[error("control-plane adapter failed: {0}")]
+    Adapter(#[source] Box<dyn StdError + Send + Sync>),
+
+    /// RPC reply was an unexpected shape.
+    ///
+    /// Fired when a call returns a shape that does not match the
+    /// documented OTP return value. The offending term is boxed so
+    /// the error variant stays small for the typical case where
+    /// `Term` is large.
+    #[error("unexpected reply to {call}: {term:?}")]
+    UnexpectedReply {
+        /// The remote function whose reply was malformed.
+        call: &'static str,
+        /// The reply term as received. Boxed so error variants stay small.
+        term: Box<Term>,
+    },
+
+    /// `eprof:analyze/*` output could not be decoded by `rizer-eprof`.
+    ///
+    /// The text was retrieved but did not match the expected eprof
+    /// analysis format.
+    #[error("decode failed for {call}: {source}")]
+    Decode {
+        /// The remote function whose reply could not be decoded.
+        call: &'static str,
+        /// The upstream decode error from `rizer-eprof`.
+        #[source]
+        source: EprofError,
+    },
+
+    /// The file:read_file/1 call returned an error tuple.
+    ///
+    /// `eprof:analyze/2` was called but the resulting temp file
+    /// could not be read. The POSIX error atom is included.
+    #[error("file read failed for {path:?}: {reason}")]
+    FileRead {
+        /// The temp file path we attempted to read.
+        path: String,
+        /// The POSIX error reason returned by `file:read_file/1`.
+        reason: String,
+    },
+
+    /// `eprof:analyze/2` returned `nothing_to_analyze`.
+    ///
+    /// Profiling ran successfully but no call-time data was collected.
+    /// Possible causes: `start_profiling` was called with an empty
+    /// rootset that matched no running processes, or no traced
+    /// function was called during the measurement window.
+    #[error("nothing_to_analyze: profiling window produced no data")]
+    NothingToAnalyze,
+
+    /// Caller passed a `duration` of zero to `sample`; the BIF would
+    /// accept it but the profiling window would capture nothing useful.
+    /// Validated client-side to save a round-trip.
+    #[error("invalid window for sample: {0}")]
+    InvalidWindow(&'static str),
+
+    /// Local `Rpc` state machine refused the encoding (only fires for
+    /// `creation == 0`, which the wire layer never produces; ADR 0012).
+    #[error("rpc encode failed: {0}")]
+    RpcEncode(#[source] RpcEncodeError),
+
+    /// Round-trip exceeded the per-call timeout (window-aware for `sample`).
+    #[error("rpc round-trip timed out for {call}")]
+    RpcTimeout {
+        /// The remote function whose reply we were waiting for.
+        call: &'static str,
+    },
+
+    /// Dist channel closed before the reply arrived.
+    #[error("dist channel went down before {call} completed")]
+    NodeDown {
+        /// The remote function whose reply we were waiting for.
+        call: &'static str,
+    },
+}
+
+impl From<RpcEncodeError> for EprofLiveError {
+    fn from(e: RpcEncodeError) -> Self {
+        EprofLiveError::RpcEncode(e)
+    }
+}
+
+impl From<EprofError> for EprofLiveError {
+    fn from(e: EprofError) -> Self {
+        // EprofError variants map to Decode. Call site supplies the label;
+        // this impl is used in contexts where the call is "eprof:analyze/2".
+        EprofLiveError::Decode {
+            call: "eprof:analyze/2",
+            source: e,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rizer_etf::Term;
+    use rizer_symbols::Atom;
+
+    fn known_atom(s: &str) -> Atom {
+        Atom::from_utf8(s.as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn unexpected_reply_displays_call_name() {
+        let err = EprofLiveError::UnexpectedReply {
+            call: "eprof:start_profiling/1",
+            term: Box::new(Term::Atom(known_atom("nope"))),
+        };
+        let msg = err.to_string();
+        assert!(msg.contains("eprof:start_profiling/1"), "{msg}");
+    }
+
+    #[test]
+    fn decode_wraps_upstream_source() {
+        let source = EprofError::Malformed {
+            line: 1,
+            detail: "test".to_string(),
+        };
+        let err = EprofLiveError::Decode {
+            call: "eprof:analyze/2",
+            source,
+        };
+        let msg = err.to_string();
+        assert!(msg.contains("eprof:analyze/2"), "{msg}");
+    }
+
+    #[test]
+    fn invalid_window_displays_message() {
+        let err = EprofLiveError::InvalidWindow("sample requires a non-zero window");
+        let msg = err.to_string();
+        assert!(msg.contains("non-zero"), "{msg}");
+    }
+
+    #[test]
+    fn rpc_encode_from_impl() {
+        let inner = RpcEncodeError::InvalidLocalCreation { creation: 0 };
+        let err = EprofLiveError::from(inner);
+        assert!(matches!(err, EprofLiveError::RpcEncode(_)));
+    }
+
+    #[test]
+    fn from_eprof_error_becomes_decode() {
+        let inner = EprofError::Malformed {
+            line: 1,
+            detail: "from test".to_string(),
+        };
+        let err = EprofLiveError::from(inner);
+        assert!(matches!(err, EprofLiveError::Decode { .. }));
+    }
+
+    #[test]
+    fn rpc_timeout_displays_call_name() {
+        let err = EprofLiveError::RpcTimeout {
+            call: "eprof:analyze/2",
+        };
+        assert!(err.to_string().contains("eprof:analyze/2"));
+    }
+
+    #[test]
+    fn node_down_displays_call_name() {
+        let err = EprofLiveError::NodeDown {
+            call: "eprof:stop_profiling/0",
+        };
+        assert!(err.to_string().contains("eprof:stop_profiling/0"));
+    }
+
+    #[test]
+    fn adapter_error_wraps_box() {
+        #[derive(Debug)]
+        struct MockErr;
+        impl std::fmt::Display for MockErr {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "mock adapter err")
+            }
+        }
+        impl std::error::Error for MockErr {}
+
+        let err = EprofLiveError::Adapter(Box::new(MockErr));
+        assert!(err.to_string().contains("mock adapter err"));
+    }
+
+    #[test]
+    fn connect_error_displays_source_message() {
+        let err = EprofLiveError::Connect(DistBlockingError::Closed);
+        let msg = err.to_string();
+        assert!(msg.contains("dist connect failed"), "{msg}");
+    }
+
+    #[test]
+    fn nothing_to_analyze_displays() {
+        let err = EprofLiveError::NothingToAnalyze;
+        assert!(err.to_string().contains("nothing_to_analyze"));
+    }
+
+    #[test]
+    fn file_read_displays_path_and_reason() {
+        let err = EprofLiveError::FileRead {
+            path: "/tmp/test.log".to_string(),
+            reason: "enoent".to_string(),
+        };
+        let msg = err.to_string();
+        assert!(msg.contains("test.log"), "{msg}");
+        assert!(msg.contains("enoent"), "{msg}");
+    }
+}

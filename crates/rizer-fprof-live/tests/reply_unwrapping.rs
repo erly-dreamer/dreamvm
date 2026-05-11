@@ -1,0 +1,244 @@
+//! Reply-shape unwrapping tests.
+//!
+//! Exercises all reply paths without going through the network. Uses a
+//! `MockAdapter` that injects canned reply terms so the `Rpc` state
+//! machine can match them.
+//!
+//! Per the scope doc DoD:
+//! - `trace_start` with `ok` reply -> `Ok(())`.
+//! - `trace_start` with non-ok reply -> `UnexpectedReply`.
+//! - `trace_stop` with `ok` reply -> `Ok(())`.
+//! - `trace_stop` with non-ok reply -> `UnexpectedReply`.
+//! - `profile` with `ok` reply -> `Ok(())`.
+//! - `profile` with non-ok reply -> `UnexpectedReply`.
+//! - `profile_file` with `ok` reply -> `Ok(())`.
+//! - `profile_file` with non-ok reply -> `UnexpectedReply`.
+//! - `sample` happy flow: trace_start(ok) + sleep(ok) + trace_stop(ok) + profile(ok).
+//! - `sample` with zero duration -> `InvalidWindow` (no RPC sent).
+//! - `sample` with empty filename -> `InvalidFilename` (no RPC sent).
+//! - `trace_start` with empty filename -> `InvalidFilename` (no RPC sent).
+//! - UnexpectedReply does not invalidate the connection.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::Duration;
+
+use rizer_erldist::DistMessage;
+use rizer_etf::Term;
+use rizer_fprof_live::{FprofLive, FprofLiveError};
+use rizer_otp_harness::mock::{MockAdapter, atom_term, mock_peer_info, mock_rpc};
+
+fn build_live(replies: Vec<Term>) -> (FprofLive<MockAdapter>, Rc<RefCell<Vec<DistMessage>>>) {
+    let (adapter, sent) = MockAdapter::new(replies);
+    let live = FprofLive::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    (live, sent)
+}
+
+// ---------------------------------------------------------------------------
+// trace_start reply paths
+// ---------------------------------------------------------------------------
+
+#[test]
+fn trace_start_ok_reply_returns_unit() {
+    let (mut live, _sent) = build_live(vec![atom_term("ok")]);
+    let result = live.trace_start("test.trace");
+    assert!(matches!(result, Ok(())), "expected Ok(()), got {result:?}");
+}
+
+#[test]
+fn trace_start_error_tuple_is_unexpected() {
+    let bad = Term::Tuple(vec![atom_term("error"), atom_term("noproc")]);
+    let (mut live, _sent) = build_live(vec![bad]);
+    let err = live.trace_start("test.trace").unwrap_err();
+    assert!(
+        matches!(
+            err,
+            FprofLiveError::UnexpectedReply {
+                call: "fprof:trace/1 start",
+                ..
+            }
+        ),
+        "expected UnexpectedReply, got {err:?}"
+    );
+}
+
+#[test]
+fn trace_start_atom_non_ok_is_unexpected() {
+    let (mut live, _sent) = build_live(vec![atom_term("error")]);
+    let err = live.trace_start("test.trace").unwrap_err();
+    assert!(
+        matches!(err, FprofLiveError::UnexpectedReply { .. }),
+        "expected UnexpectedReply, got {err:?}"
+    );
+}
+
+#[test]
+fn trace_start_empty_filename_is_invalid() {
+    let (mut live, _sent) = build_live(vec![]);
+    let err = live.trace_start("").unwrap_err();
+    assert!(
+        matches!(err, FprofLiveError::InvalidFilename(_)),
+        "expected InvalidFilename, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// trace_stop reply paths
+// ---------------------------------------------------------------------------
+
+#[test]
+fn trace_stop_ok_reply_returns_unit() {
+    let (mut live, _sent) = build_live(vec![atom_term("ok")]);
+    let result = live.trace_stop();
+    assert!(matches!(result, Ok(())), "expected Ok(()), got {result:?}");
+}
+
+#[test]
+fn trace_stop_non_ok_atom_is_unexpected() {
+    let (mut live, _sent) = build_live(vec![atom_term("error")]);
+    let err = live.trace_stop().unwrap_err();
+    assert!(
+        matches!(
+            err,
+            FprofLiveError::UnexpectedReply {
+                call: "fprof:trace/1 stop",
+                ..
+            }
+        ),
+        "expected UnexpectedReply for stop, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// profile/0 reply paths
+// ---------------------------------------------------------------------------
+
+#[test]
+fn profile_ok_reply_returns_unit() {
+    let (mut live, _sent) = build_live(vec![atom_term("ok")]);
+    let result = live.profile();
+    assert!(matches!(result, Ok(())), "expected Ok(()), got {result:?}");
+}
+
+#[test]
+fn profile_non_ok_is_unexpected() {
+    let bad = Term::Tuple(vec![atom_term("error"), atom_term("no_profile")]);
+    let (mut live, _sent) = build_live(vec![bad]);
+    let err = live.profile().unwrap_err();
+    assert!(
+        matches!(
+            err,
+            FprofLiveError::UnexpectedReply {
+                call: "fprof:profile/0",
+                ..
+            }
+        ),
+        "expected UnexpectedReply for profile/0, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// profile_file reply paths
+// ---------------------------------------------------------------------------
+
+#[test]
+fn profile_file_ok_reply_returns_unit() {
+    let (mut live, _sent) = build_live(vec![atom_term("ok")]);
+    let result = live.profile_file("test.trace");
+    assert!(matches!(result, Ok(())), "expected Ok(()), got {result:?}");
+}
+
+#[test]
+fn profile_file_non_ok_is_unexpected() {
+    let (mut live, _sent) = build_live(vec![atom_term("error")]);
+    let err = live.profile_file("test.trace").unwrap_err();
+    assert!(
+        matches!(
+            err,
+            FprofLiveError::UnexpectedReply {
+                call: "fprof:profile/1",
+                ..
+            }
+        ),
+        "expected UnexpectedReply for profile_file, got {err:?}"
+    );
+}
+
+#[test]
+fn profile_file_empty_filename_is_invalid() {
+    let (mut live, _sent) = build_live(vec![]);
+    let err = live.profile_file("").unwrap_err();
+    assert!(
+        matches!(err, FprofLiveError::InvalidFilename(_)),
+        "expected InvalidFilename, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// sample happy path
+// ---------------------------------------------------------------------------
+
+#[test]
+fn sample_valid_flow_returns_unit() {
+    let replies = vec![
+        atom_term("ok"), // trace_start
+        atom_term("ok"), // timer:sleep
+        atom_term("ok"), // trace_stop
+        atom_term("ok"), // profile
+    ];
+    let (mut live, _sent) = build_live(replies);
+    let result = live.sample("test.trace", Duration::from_millis(1));
+    assert!(matches!(result, Ok(())), "expected Ok(()), got {result:?}");
+}
+
+#[test]
+fn sample_zero_duration_is_invalid_window() {
+    let (mut live, sent) = build_live(vec![]);
+    let err = live.sample("test.trace", Duration::ZERO).unwrap_err();
+    assert!(
+        matches!(err, FprofLiveError::InvalidWindow(_)),
+        "expected InvalidWindow, got {err:?}"
+    );
+    assert!(
+        sent.borrow().is_empty(),
+        "no RPC must be sent for zero-duration sample"
+    );
+}
+
+#[test]
+fn sample_empty_filename_is_invalid() {
+    let (mut live, sent) = build_live(vec![]);
+    let err = live.sample("", Duration::from_millis(1)).unwrap_err();
+    assert!(
+        matches!(err, FprofLiveError::InvalidFilename(_)),
+        "expected InvalidFilename, got {err:?}"
+    );
+    assert!(
+        sent.borrow().is_empty(),
+        "no RPC must be sent for empty filename"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// UnexpectedReply does not invalidate the connection
+// ---------------------------------------------------------------------------
+
+#[test]
+fn unexpected_reply_does_not_prevent_subsequent_call() {
+    // First trace_start: non-ok reply -> UnexpectedReply.
+    // Second trace_start: ok -> succeeds.
+    let replies = vec![atom_term("error"), atom_term("ok")];
+    let (mut live, _sent) = build_live(replies);
+
+    let first = live.trace_start("test.trace");
+    assert!(
+        matches!(first, Err(FprofLiveError::UnexpectedReply { .. })),
+        "first call should fail with UnexpectedReply, got {first:?}"
+    );
+
+    let second = live.trace_start("test.trace");
+    assert!(
+        second.is_ok(),
+        "second call on same FprofLive should succeed; got {second:?}"
+    );
+}

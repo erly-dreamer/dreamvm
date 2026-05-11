@@ -1,0 +1,372 @@
+# rizer-eprof-live
+
+Status: ready
+Release: v0.1
+Layer: 5 (depends on `rizer-symbols`, `rizer-etf`,
+`rizer-eprof`, `rizer-rpc`, `rizer-erldist-blocking`)
+Peer-OTP: R14B+ (eprof gen_server redesign landed in R14B; the
+`start_profiling/1,2,3` + `stop_profiling/0` + `analyze/2` surface
+wrapped here has been stable since that release; `since` annotation
+on `start_profiling/3` is OTP R16B01)
+
+## What this crate is
+
+A typed live wrapper over OTP's call-time profiling API. A tool
+builder calls `EprofLive::sample(scope, duration)` to run a
+controlled measurement window -- start the eprof gen_server, log to
+a temp file, start_profiling, sleep remotely, stop_profiling, analyze,
+retrieve the file, parse -- and get back an `EprofAnalysis` value.
+Alternatively the fine-grained controls (`start`, `log`,
+`start_profiling`, `stop_profiling`, `analyze`, `stop`) are available
+for longer profiling passes.
+
+The component pieces already exist in the toolbox:
+
+- `rizer-rpc` builds `rpc:call` envelopes targeting
+  `eprof:start/0`, `eprof:log/1`, `eprof:start_profiling/1`,
+  `eprof:stop_profiling/0`, `eprof:analyze/2`, `eprof:stop/0`,
+  `file:read_file/1`, `file:delete/1`, and `timer:sleep/1`.
+- `rizer-erldist-blocking` carries those envelopes over
+  distribution.
+- `rizer-eprof` parses the analysis text written by `eprof:analyze/2`
+  into typed `EprofAnalysis` values.
+
+What this crate adds is the glue: an `EprofScope` enum that maps Rust
+variants to rootset lists, the `sample(scope, duration)` sugar that
+drives the full gen_server-start / log / profiling / analyze /
+file-retrieve / parse sequence with window-aware timeouts and a
+connection type that carries the dist control plane.
+
+eprof differs from cprof in a fundamental way: `eprof:analyze/*`
+does not return a term -- it writes to stdout and to the file set by
+`eprof:log/1` and returns `ok` or `nothing_to_analyze`. To obtain
+typed output, this crate redirects output to a known temp file
+(`/tmp/rizer_eprof_live.log`), calls `analyze(total, [])`, retrieves
+the file via `file:read_file/1`, and parses locally with
+`rizer_eprof::parse`. The temp file is deleted after a successful parse
+(best-effort).
+
+This is a lifecycle-flavoured phase-9.5 wrapper per ADR 0017's
+lifecycle carve-out: the value-add is lifecycle ownership
+(gen_server start / profiling start / stop / analyze / gen_server stop
+orchestration), not a protocol codec split. The crate stays single-crate;
+there is no separate sans-io sibling because `rizer-eprof` already owns
+the codec.
+
+References:
+
+- `~/github/erlang/otp/lib/tools/src/eprof.erl`:
+  - `start/0` (line 93): starts the eprof gen_server.
+  - `stop/0` (line 98): stops the gen_server; returns `stopped`.
+  - `log/1` (line 323): redirect output to file.
+  - `start_profiling/1` (line 335): rootset as `[atom() | pid()]`;
+    returns `profiling` or `{error, Reason}`.
+  - `stop_profiling/0` (line 379): returns `profiling_stopped` or
+    `profiling_already_stopped`.
+  - `analyze/2` (line 145): `analyze(total, [])` writes aggregated
+    data to the log file; returns `ok` or `nothing_to_analyze`.
+
+Tool builders reach for this crate when they need:
+
+- A live call-time profiling primitive that measures what a remote
+  BEAM actually spent time on during a window ("which functions in
+  my_app took the most microseconds during this request burst?").
+- A diagnostic harness that runs start_profiling / analyze / stop
+  against a production-like node without shelling out to `erl` or
+  writing custom RPC glue.
+- A building block for multi-node profiling tools that compose
+  one `EprofLive` per node (via `rizer-cluster` for membership).
+
+## Scope
+
+A single connection type with eight BIF wrappers (`start/0`,
+`log/1`, `start_profiling/1` via `EprofScope`, `stop_profiling/0`,
+`analyze/2`, `stop/0`, plus internal `file:read_file/1` and
+`file:delete/1`), an `EprofScope` enum, one `sample` sugar method,
+and a typed error.
+
+### Crate-wide shape
+
+```text
+pub enum EprofScope {
+    All,
+    Named(Vec<Atom>),
+}
+
+pub struct EprofLive<A: Adapter = DistConnection> { /* private */ }
+
+impl EprofLive<DistConnection> {
+    pub fn connect(
+        local: &HandshakeIdentity,
+        peer: &NodeName,
+        cookie: &str,
+        options: &ConnectOptions,
+    ) -> Result<Self, EprofLiveError>;
+}
+
+impl<A: Adapter> EprofLive<A> {
+    // Sugar: start gen_server, log, start_profiling, sleep,
+    // stop_profiling, analyze, read_file, parse, stop gen_server.
+    pub fn sample(
+        &mut self,
+        scope: &EprofScope,
+        duration: Duration,
+    ) -> Result<EprofAnalysis, EprofLiveError>;
+
+    // Fine-grained controls.
+    pub fn start(&mut self) -> Result<(), EprofLiveError>;
+    pub fn log(&mut self) -> Result<(), EprofLiveError>;
+    pub fn start_profiling(&mut self, scope: &EprofScope)
+        -> Result<(), EprofLiveError>;
+    pub fn stop_profiling(&mut self) -> Result<(), EprofLiveError>;
+    pub fn analyze(&mut self) -> Result<EprofAnalysis, EprofLiveError>;
+    pub fn stop(&mut self) -> Result<(), EprofLiveError>;
+
+    pub fn peer(&self) -> &PeerInfo;
+    pub fn close(self);
+}
+```
+
+### Error type
+
+```text
+#[derive(Debug, thiserror::Error)]
+pub enum EprofLiveError {
+    Connect(DistBlockingError),
+    Adapter(Box<dyn StdError + Send + Sync>),
+    UnexpectedReply { call: &'static str, term: Box<Term> },
+    Decode { call: &'static str, source: EprofError },
+    FileRead { path: String, reason: String },
+    NothingToAnalyze,
+    InvalidWindow(&'static str),
+    RpcEncode(RpcEncodeError),
+    RpcTimeout { call: &'static str },
+    NodeDown { call: &'static str },
+}
+```
+
+`From<EprofError>` implemented (maps to `Decode { call: "eprof:analyze/2", source }`).
+`From<RpcEncodeError>` implemented.
+
+### Behavioural guarantees
+
+1. **`sample` drives a complete lifecycle sequence.** The profiling
+   window is bounded: `start_profiling` and `stop_profiling` are
+   always paired. If an error occurs after `start_profiling`, a
+   `stop_profiling` is attempted before the error is returned.
+   If both sleep and stop_profiling fail, the sleep error is
+   returned. eprof:stop/0 is always attempted at the end.
+2. **`start_profiling` / `stop_profiling` return unit.** eprof's
+   start/stop returns atoms, not counts. The profiling API is
+   process-scoped, not function-scoped; there is no function count
+   to surface.
+3. **`eprof:start/0` `already_started` is treated as success.**
+   eprof is a singleton gen_server; `already_started` means it is
+   available for profiling.
+4. **`stop_profiling`'s `profiling_already_stopped` is treated as
+   success.** The server is not profiling; the consumer's intent
+   is satisfied.
+5. **`analyze` passes the retrieved text verbatim to
+   `rizer_eprof::parse`.** No defensive coercion. `NothingToAnalyze`
+   fires when eprof reports no data. `FileRead` fires when the
+   `file:read_file/1` RPC fails. `Decode` fires when the text
+   does not match the eprof analysis format.
+6. **Sleep timeout is window-aware.** The `timer:sleep/1` RPC
+   deadline is `DEFAULT_RPC_TIMEOUT + duration`.
+7. **Decode errors do not invalidate the connection.** A `Decode`
+   or `UnexpectedReply` error ends the call but leaves `EprofLive`
+   usable for subsequent calls. Errors at the dist layer (`Adapter`,
+   `NodeDown`) do invalidate the connection.
+8. **No Drop cleanup RPC.** `eprof:stop/0` is only called explicitly
+   (by the consumer or by `sample`'s cleanup step). Drop closes the
+   dist socket.
+9. **Temp file path is fixed.** `/tmp/rizer_eprof_live.log` is used
+   for `eprof:log/1` and `file:read_file/1`. Tool builders run one
+   profiling pass at a time; concurrent sessions are not supported.
+
+## Out of scope
+
+### Out of domain
+
+- **`eprof:profile/1..6`.** The `profile/*` family spawns a process
+  and runs a fun/MFA while profiling it. This is a synchronous
+  "profile this specific call" primitive, distinct from the
+  start_profiling / stop_profiling session model. Not wrapped:
+  the session model (start_profiling + stop_profiling) is the
+  preferred tool-builder pattern and profile/* interacts with
+  the same gen_server state. Tool builders that need the profile/*
+  shape use the raw RPC layer.
+- **`eprof:analyze(procs, ...)` mode.** Per-process output depends
+  on the number of traced processes (non-deterministic at
+  construction time). The `total` mode produces a single aggregate
+  block that maps cleanly to the `EprofAnalysis` shape. Procs mode
+  is out-of-domain for this release.
+- **`eprof:dump/0` / `eprof:dump_data/0`.** Internal data-extraction
+  BIFs for the raw `#bpd{}` record. Not part of the public eprof
+  API contract; format is undocumented and subject to change.
+- **File-based analysis with custom paths.** The temp file path is
+  fixed. Custom paths are out-of-domain for the single-session model.
+- **Multi-node fan-out.** Composes `rizer-cluster` for membership
+  with one `EprofLive` per node. This crate stays single-node.
+- **Salsa, async.** ADR 0002 / 0003. Layer 5 (I/O-allowed, sync).
+- **Logging.** Foundation rule: return data, don't log.
+
+### Deferred (with engineering reason)
+
+- **`eprof:analyze(procs, ...)` mode.** The `EprofAnalysis` type
+  already supports both modes (via `rizer-eprof`); exposing procs
+  mode from the live wrapper would require surfacing an
+  `EprofMode` argument or a separate method. Engineering reason:
+  total mode covers the most common tool-builder need (aggregate
+  per-node timing); procs mode surfaces when a consumer needs
+  per-process attribution. Lands when a consumer surfaces it.
+- **`EprofScope` with trace pattern (start_profiling/2,3).** The
+  `start_profiling/2` and `start_profiling/3` variants add a
+  `{M, F, A}` trace pattern to narrow profiling to specific
+  functions. Engineering reason: the most common pattern is full-
+  node profiling (All scope); function-scoped profiling is more
+  naturally served by cprof which has zero overhead for untraced
+  functions. Lands when a consumer surfaces a latency-sensitive
+  workload that needs eprof's per-MFA timing with a narrow pattern.
+- **Configurable temp file path.** Fixed path simplifies the API;
+  a configurable path requires coordination between the consumer
+  and the remote node. Lands if a consumer needs concurrent sessions.
+- **Criterion benchmarks.** Per ADR 0015. Trigger: a consumer with
+  a sustained high-frequency profiling workload.
+- **`rizer-eprof-live-async`.** Async sibling adapter. ADR 0002
+  deferral; lands when an async consumer demands.
+
+## Definition of done for v0.1
+
+- `EprofLive::connect`, `EprofLive::start`, `EprofLive::log`,
+  `EprofLive::start_profiling`, `EprofLive::stop_profiling`,
+  `EprofLive::analyze`, `EprofLive::stop`, `EprofLive::sample`,
+  `EprofLive::peer`, `EprofLive::close` implemented as documented.
+- `EprofScope` enum with `All` and `Named` variants.
+- `EprofLiveError` defined with all listed variants.
+- `From<EprofError>` and `From<RpcEncodeError>` implemented.
+- Layer 5 entry in `crates/xtask/src/main.rs::layer_map`.
+- Workspace `Cargo.toml` member entry.
+- Unit tests:
+  - `tests/wire_encoding.rs`: argument encoding for all nine
+    envelope encoders (eprof:start, eprof:stop, eprof:log,
+    start_profiling All/Named-single/Named-multiple,
+    stop_profiling, analyze, file:read_file, file:delete,
+    timer:sleep). Small/Integer boundary verified for sleep args.
+  - `tests/lifecycle.rs`: mock-adapter sequencing -- fine-grained
+    sequence records eight envelopes in order; sample records nine;
+    drop sends nothing; UnexpectedReply leaves connection usable;
+    zero-duration sample short-circuits; channel close -> NodeDown;
+    failing adapter -> Adapter; peer() roundtrip;
+    stop_profiling already-stopped is Ok;
+    eprof:start already-started is Ok.
+  - `tests/reply_unwrapping.rs`: start/stop/log/start_profiling/
+    stop_profiling happy + error paths; analyze ok + nothing_to_analyze
+    + unexpected + FileRead + Decode; stop happy + error; sample
+    happy flow; zero-duration InvalidWindow; error-then-success
+    connection reuse.
+  - `src/error.rs` inline unit tests: per-variant display, From impls.
+- Real-OTP integration tests (`tests/realotp.rs`, `#[ignore]`):
+  sample(All, 50ms) -> non-empty analysis; fine-grained sequence;
+  named scope (code_server).
+- All five preflight gates green.
+- Roadmap row updated to `ready (v0.1)`.
+
+## Trust model
+
+The remote node is a BEAM the user has chosen to connect to,
+authenticated via cookie at the dist layer. Same-access caveat
+applies. `analyze/*` is read-only in terms of node state.
+`start_profiling` / `stop_profiling` set call-time tracing via
+`erlang:trace_pattern` and `erlang:trace` -- the same operations
+available to any process on the BEAM. No `system_flag` poking
+beyond what eprof itself uses.
+
+The temp file at `/tmp/rizer_eprof_live.log` is written and read
+on the remote node. The path is predictable; in single-tenant
+deployments this is acceptable. Multi-tenant deployments are
+out-of-scope per the stewardship trust model.
+
+## Performance budget
+
+- Workload: one profiling pass per diagnostic run or test iteration.
+  Not a high-frequency polling crate.
+- Budget: per-call wrapper overhead under 200 microseconds at typical
+  reply sizes. eprof-live issues more RPCs per sample than cprof-live
+  (nine vs four), so the budget is wider.
+- Memory: O(analysis file size). The text is retrieved as a single
+  binary and parsed; v0.1 does not stream.
+- Benchmarks: deferred per ADR 0015. Trigger: a consumer with a
+  sustained high-frequency profiling workload.
+
+## Test strategy
+
+- **Unit tests** for argument encoding (golden ETF shapes),
+  lifecycle sequencing, reply unwrapping, and per-error-variant
+  coverage.
+- **Mock-adapter tests** confirm call sequencing and per-call
+  independence.
+- **Real-fixture integration tests** against the mise-pinned OTP
+  toolchain: sample, fine-grained sequence, named scope.
+- **No separate oracle file.** Per ADR 0016 (adapter-crate oracle
+  carve-out), the wire-format oracle lives in `rizer-eprof` and
+  `rizer-etf`. This crate's added value is RPC encoding (covered by
+  golden-ETF unit tests) and lifecycle wrapping (covered by the
+  mock-adapter and real-OTP tests).
+
+## Runtime stance
+
+I/O-allowed (Layer 5): owns a `DistConnection` (blocking I/O).
+Std-only plus `rizer-symbols`, `rizer-etf`, `rizer-eprof`,
+`rizer-rpc`, `rizer-erldist-blocking`, and `thiserror`. No tokio,
+no async-std, no salsa, no logging. `Send`; not `Sync`.
+
+## Open questions
+
+1. **Should `analyze` expose procs mode?** Total mode is the current
+   default. A consumer that wants per-process attribution would need
+   procs mode. If surfaced, an `EprofMode` argument or a separate
+   `analyze_procs()` method would be needed. Same trigger as cprof's
+   deferred scoped-analyse variants: surfaces when a consumer has
+   the need.
+2. **Should the temp file path be configurable?** Fixed path is the
+   simplest design for single-session use. A configurable path
+   complicates the API; a UUID suffix would require an additional
+   RPC to generate. Surfaces when concurrent sessions are needed.
+3. **Should `NothingToAnalyze` be `Ok(None)` instead of `Err`?**
+   v0.1 treats it as an error because "no data" often means the
+   scope was wrong or the window was too short. An `Ok(None)` shape
+   would let consumers distinguish "error" from "valid but empty".
+   Revisit if consumers surface the distinction as actionable.
+
+## Notes on design choices
+
+- **`sample(scope, duration)` calls `timer:sleep/1` remotely.**
+  eprof has no built-in windowed start (unlike `msacc:start/1`).
+  The cleanest way to hold the remote for a measurement window
+  without requiring the consumer to orchestrate a second connection
+  is a single `timer:sleep/1` RPC between start_profiling and
+  stop_profiling. This is the same pattern as cprof-live.
+- **`eprof:analyze(total, [])` always.** Total mode produces a
+  single aggregate block; the `EprofAnalysis` shape handles both
+  modes, but total is the most useful default for tool builders
+  that want a single summary. Procs mode is deferred.
+- **File retrieve via `file:read_file/1`.** eprof's analyze writes
+  to file (stdout and log file); there is no term-returning analyze
+  variant. `file:read_file/1` on the remote is the standard OTP
+  idiom for retrieving a remote file's content over distribution.
+- **`EprofScope` over raw arities.** `Named(Vec<Atom>)` covers the
+  most common non-trivial rootset. Pids are not directly
+  constructable in Rust without knowledge of remote pid IDs;
+  `Named` uses registered process names which are stable handles.
+- **`start` and `stop` return unit.** eprof does not return function
+  counts; the profiling API is process-scoped. There is nothing
+  analogous to cprof's breakpoint count to surface.
+- **Fixed temp file path.** eprof is a singleton gen_server; two
+  concurrent profiling sessions on the same node are not possible.
+  The fixed path simplifies construction and eliminates the need for
+  an additional RPC to generate a unique path.
+- **Layer 5 lifecycle carve-out (ADR 0017).** The codec lives in
+  `rizer-eprof` (layer 3). The live wrapper is single-crate because
+  the value-add is lifecycle orchestration, not a new protocol
+  surface. Same reasoning as `rizer-cprof-live`.
