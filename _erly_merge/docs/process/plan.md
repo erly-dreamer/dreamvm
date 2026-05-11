@@ -205,18 +205,6 @@ runs.
   Earns its place when the boundary is settled; add to
   roadmap at-a-glance as `candidate` once the scope is named.
 
-- **Phase-9.5 `-live` struct convergence.** Eight crates
-  now ship a near-identical `XLive<A: Adapter = DistConnection>`
-  shape with `connect()`, `with_adapter()`, `run_rpc()`, and
-  the same four live-only error variants (`Connect`, `Adapter`,
-  `RpcTimeout`, `NodeDown`). Per simplicity.md, "third use
-  earns consideration not commitment" -- we are well past
-  the third use. The phase-9.5 boundary reflection is the
-  natural moment to ask: is a shared `LiveClient<F:
-  BifFamily, A: Adapter>` core load-bearing enough to extract,
-  or does per-crate readability still pay rent? Don't decide
-  pre-trio; revisit at the post-`-prof-live` reflection.
-
 Crate-specific open questions live in the *Open questions*
 section of each crate's scope doc under `docs/crates/`. Pull
 the relevant scope doc when working on that crate; the

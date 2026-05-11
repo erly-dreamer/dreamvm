@@ -582,3 +582,50 @@ passes them through its conversion pipeline. Keeping the
 fields lets that consumer's pattern stay direct; the `parse_*`
 and `iter_*` methods lazily fill them when the consumer
 chooses.
+
+## Why isn't the phase-9.5 `-live` struct plumbing extracted into a shared `LiveClient<F, A>` core?
+
+Eleven `-live` crates (eight BIF-query pairs plus three
+lifecycle wrappers) ship a near-identical pattern:
+`XLive<A: Adapter = DistConnection>` with `connect()`,
+`with_adapter()`, `run_rpc()`, `drive_pending()`, and the same
+four live-only error variants (`Connect`, `Adapter`,
+`RpcTimeout`, `NodeDown`). Per simplicity.md "third use earns
+consideration, not commitment," we are well past third use.
+Why not extract a shared core?
+
+**Answer.** Considered post-`-prof-live`-trio and declined. The
+convergence is real (~280 lines of identical `drive_pending`
+plumbing across eight query pairs alone), but the cost of
+extracting outweighs the gain at the current size.
+
+Three concrete reasons:
+
+1. **Each crate has its own error type.** A shared
+   `LiveClient<F, A>` would either be generic over the error
+   (every call site still type-acrobats at the boundary) or
+   force a shared error enum (cross-crate coupling and a
+   leaky "live errors are all the same" abstraction that
+   covers up domain differences). Neither is better than
+   the local 35-40 line `drive_pending` per crate.
+2. **Local complexity is cheaper than global complexity here.**
+   Each `-live` crate today is self-contained and readable
+   end-to-end. The plumbing is mature, well-tested by mock-
+   adapter sequencing tests in each crate, and lean. Pulling
+   the plumbing into a shared crate distributes cohesion
+   across boundaries for no reader gain.
+3. **Future variation cost grows.** Today they are all
+   identical. The moment one needs a custom retry policy,
+   a different timeout strategy, or a per-call wrapping
+   (post-trace cleanup, log-file retrieval, etc.) the shared
+   core becomes a constraint. Three of the eleven crates
+   (`-trace-live`, `-fprof-live`, `-eprof-live`) already
+   have visibly different lifecycle shapes that argue against
+   forcing them into a generic core.
+
+The decision is not "never extract" -- it is "the convergence
+does not earn extraction at v0.1." Triggers that would change
+the calculus: a fourteenth `-live` crate that needs a custom
+RPC strategy, a discovered bug fixed in eight places
+mechanically, or a consumer pattern that wants a generic
+`fn for_each_node<L: LiveClient>(...)` driver shape.

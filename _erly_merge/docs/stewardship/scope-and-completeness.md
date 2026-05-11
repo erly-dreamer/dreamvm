@@ -158,6 +158,31 @@ both carry a concrete engineering blocker, not a soft
 "later." Use them as templates for the shape of a new
 deferral.
 
+##### Counter-example: a deferral that did not pass the bar
+
+`rizer-fprof-live` initially listed `{procs, PidSpec}` as a
+deferred option. The reasoning was thin: it noted that
+without the option, `fprof:trace/1` defaults to tracing the
+calling process -- but did not articulate an engineering
+blocker preventing the option from shipping at v0.1.
+Fresh-eyes review caught it. The implication was material:
+the calling process under RPC is the ephemeral `rex` worker
+spawned per `rpc:call`, which lives only for the duration of
+the RPC and runs no application code. Without `{procs, _}`,
+the v0.1 surface produces near-empty traces -- functionally
+useless for the wrapper's stated purpose. The "deferred" entry
+turned out to mean "I haven't built it yet," which the bar
+explicitly rejects. The fix was to promote the option into
+v0.1 scope before the crate's ready-status held.
+
+The lesson: when classifying a candidate as deferred, the
+engineering reason must be a *blocker*, not an absence of
+work. "Needs a benchmark we have not built," "blocked on
+upstream dep," "requires fuzzing infrastructure," "real-world
+fixture set is empty" -- those are blockers. "I have not
+written the encoder yet" is incompleteness wearing a deferral
+costume.
+
 If a candidate Out-of-scope entry is in-domain *and* has no
 concrete engineering reason to defer, the right move is to
 implement it before the crate ships. Pre-release is when the
