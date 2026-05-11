@@ -101,6 +101,14 @@ pub enum DistEvent {
     /// any in-flight call -- the natural signal for "peer went down."
     /// Consumers that drive the wire directly without `Rpc` can match on
     /// this variant themselves.
+    ///
+    /// The variant currently carries no payload. Consumers wanting the
+    /// specific closure reason (missed-tick vs EOF vs I/O error vs
+    /// post-handshake decode failure) call `Adapter::poll` again and
+    /// inspect the canonical `Err(...)` that follows. A `reason`
+    /// payload is captured as a deferred Open question in plan.md;
+    /// it earns its place when a consumer wants the reason without
+    /// the second-poll round trip.
     Closed,
 }
 

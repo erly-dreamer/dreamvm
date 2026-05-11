@@ -976,3 +976,87 @@ fn decode_string_handles_empty_nil() {
     assert_eq!(result[0].description, "");
     assert_eq!(result[0].version, "");
 }
+
+// ---------------------------------------------------------------------------
+// Session::drive -- NodeDown routing path
+// ---------------------------------------------------------------------------
+//
+// `Session::drive` shares the `Status::Unknown -> NodeDown` routing shape
+// with the 8 phase-9.5 live wrappers' `drive_pending` loops. The new
+// `DistEvent::Closed` wiring in `rizer-erldist` + the matching handler in
+// `rizer_rpc::Rpc::on_event` makes that routing reachable transparently:
+// every event feeds through `rpc.on_event`, which on `Closed` calls
+// `on_disconnect()` internally, draining pending state so the next
+// `rpc.poll(pending_id)` returns `Status::Unknown`.
+
+mod drive_loop_routing {
+    use rizer_cluster::{Adapter, Session, SessionError};
+    use rizer_erldist::{DistEvent, DistMessage};
+    use rizer_rpc::{LocalCaller, Rpc};
+    use rizer_symbols::NodeName;
+    use std::convert::Infallible;
+    use std::time::Duration;
+
+    /// Adapter that records one outgoing send, then on the next `poll`
+    /// emits `DistEvent::Closed` -- modelling a dist channel closing
+    /// mid-RPC. Mirrors `rizer_otp_harness::mock::MockAdapter::dropping_after_send`
+    /// for the local `rizer_cluster::Adapter` trait family.
+    struct DroppingAfterSendAdapter {
+        sent: bool,
+        emitted: bool,
+    }
+
+    impl DroppingAfterSendAdapter {
+        fn new() -> Self {
+            Self {
+                sent: false,
+                emitted: false,
+            }
+        }
+    }
+
+    impl Adapter for DroppingAfterSendAdapter {
+        type Error = Infallible;
+
+        fn send(&mut self, _msg: DistMessage) -> Result<(), Self::Error> {
+            self.sent = true;
+            Ok(())
+        }
+
+        fn poll(&mut self, _timeout: Duration) -> Result<Vec<DistEvent>, Self::Error> {
+            if !self.emitted && self.sent {
+                self.emitted = true;
+                Ok(vec![DistEvent::Closed])
+            } else {
+                Ok(Vec::new())
+            }
+        }
+    }
+
+    fn test_rpc() -> Rpc {
+        let caller = LocalCaller {
+            node: NodeName::parse("rizer@host").expect("valid node name"),
+            creation: 7,
+        };
+        Rpc::new(caller).expect("creation is non-zero")
+    }
+
+    /// `Status::Unknown -> SessionError::NodeDown` routing path. The
+    /// adapter records the outgoing call envelope, then on the next
+    /// `poll` emits `DistEvent::Closed`. `Rpc::on_event` handles
+    /// `Closed` by calling `on_disconnect` internally, draining pending
+    /// state; `rpc.poll(pending_id)` then returns `Status::Unknown`,
+    /// which `Session::drive` surfaces as `SessionError::NodeDown`.
+    #[test]
+    fn channel_close_after_send_surfaces_as_node_down() {
+        let mut rpc = test_rpc();
+        let mut adapter = DroppingAfterSendAdapter::new();
+        let mut session = Session::new(&mut rpc, &mut adapter);
+
+        let result = session.process_list(Duration::from_secs(1));
+        assert!(
+            matches!(result, Err(SessionError::NodeDown)),
+            "expected SessionError::NodeDown after channel closure, got {result:?}"
+        );
+    }
+}

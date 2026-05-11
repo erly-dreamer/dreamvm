@@ -43,6 +43,11 @@ pub struct FakeAdapter {
     captured_alias: Option<Ref>,
     /// The local pid extracted from the last sent request (used as `from`).
     captured_pid: Option<rizer_symbols::Pid>,
+    /// When `Some`, the adapter records exactly one outgoing send and then
+    /// emits `DistEvent::Closed` on the next `poll`. The bool inside tracks
+    /// whether the close event has been emitted (`true` once emitted;
+    /// subsequent polls return `Ok(vec![])`).
+    drop_after_send: Option<bool>,
 }
 
 impl FakeAdapter {
@@ -54,6 +59,24 @@ impl FakeAdapter {
             replies: replies.into_iter().rev().collect(),
             captured_alias: None,
             captured_pid: None,
+            drop_after_send: None,
+        }
+    }
+
+    /// Construct a `FakeAdapter` that records one outgoing send and then
+    /// emits [`DistEvent::Closed`] on the next `poll`, modelling a dist
+    /// channel closing mid-RPC. Used to exercise the
+    /// `Status::Unknown -> SessionError::NodeDown` routing path in
+    /// `Session::drive` without a real OTP node.
+    ///
+    /// Mirrors the harness's `MockAdapter::dropping_after_send` for the
+    /// `rizer_erldist_blocking::Adapter` trait family.
+    pub fn dropping_after_send() -> Self {
+        Self {
+            replies: Vec::new(),
+            captured_alias: None,
+            captured_pid: None,
+            drop_after_send: Some(false),
         }
     }
 }
@@ -83,6 +106,16 @@ impl Adapter for FakeAdapter {
     }
 
     fn poll(&mut self, _timeout: Duration) -> Result<Vec<DistEvent>, Self::Error> {
+        // dropping_after_send mode: once a send has been recorded
+        // (captured_pid is `Some`), emit `DistEvent::Closed` exactly
+        // once; subsequent polls return empty (channel "closed").
+        if let Some(emitted) = self.drop_after_send.as_mut() {
+            if !*emitted && self.captured_pid.is_some() {
+                *emitted = true;
+                return Ok(vec![DistEvent::Closed]);
+            }
+            return Ok(Vec::new());
+        }
         let reply_term = match self.replies.pop() {
             Some(t) => t,
             None => return Ok(Vec::new()),
