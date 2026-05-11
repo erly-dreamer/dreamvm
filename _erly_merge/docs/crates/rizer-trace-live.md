@@ -313,6 +313,10 @@ pub enum TraceLiveError {
    `session_create/1` path, which v0.1 does not use.
 2. **`kill -9` of the local process leaks remote trace
    state, with bounded queueing.** Documented limitation.
+   *(Predicted, not exercised in single-node CI; the
+   driver-survives-kill-9 behaviour was verified empirically
+   via xtask oracle experiments, not by a test in this
+   crate.)*
    If the Rust process running `TraceLive` is hard-killed
    without Drop running, the dbg server, the trace-ip-drv
    port, and the active trace patterns all stay alive on

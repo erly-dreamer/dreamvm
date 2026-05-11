@@ -160,7 +160,10 @@ type-system honesty.
    whatever rows the ETS match yields; the decoder does not
    filter. Consumers that need a hard non-empty guarantee
    cross-check `get_members(Scope, Group)` and treat an empty
-   reply as "group not really present" themselves.
+   reply as "group not really present" themselves. *(The
+   multi-node transient-empty behaviour is predicted from
+   the OTP source; not exercised in single-node CI, which
+   cannot create the cross-node timing condition.)*
 3. **Unknown scope / empty table -> `Ok(vec![])`.**
    `get_members` and `get_local_members` catch the ETS
    `badarg` server-side and reply `[]` even when the scope

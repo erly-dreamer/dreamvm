@@ -177,7 +177,12 @@ pub enum MsaccLiveError {
    reaches the remote leaves microstate accounting in the
    same enabled / disabled state it was in before the call
    (the BIF's design, not ours). Drop on `MsaccLive` only
-   closes the dist socket; no cleanup RPC.
+   closes the dist socket; no cleanup RPC. *(The Err-after-
+   the-call-reaches-remote path is predicted from the OTP
+   BIF's documented `stop,reset,start,sleep,stop` shape;
+   single-node CI exercises the happy path but cannot
+   reliably interrupt the BIF mid-window to verify
+   self-cleanup on error.)*
 2. **`stats()` is non-mutating.** The `msacc:stats/0` BIF
    reads `erlang:statistics(microstate_accounting)`, normalises
    counter units, and returns. It does not start, stop, or

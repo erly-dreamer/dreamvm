@@ -283,16 +283,19 @@ process_info codec.
 1. **Streaming `processes_iterator`.** See *Deferred*.
 2. **Typed `garbage_collection_info`.** See *Deferred*.
 3. **OTP-version-gated item error shape is a prediction.**
-   Items `parent` (OTP 25+), `async_dist` (OTP 25.3+), `label`
-   (OTP 27.2+), and `priority_messages` (OTP 28+) are
-   documented as surfacing as `UnexpectedReply` when queried
-   on older peers (the BIF raises `badarg` server-side, the
-   RPC wrapper returns `{badrpc, _}`). Nobody has run that
-   scenario; the actual wire shape against an OTP-26 peer is
-   not pinned by a test. When multi-OTP fixture CI graduates
-   (see `docs/stewardship/multi-otp-fixtures.md`), pin the
-   actual shape per item. Same pattern as
-   `rizer-supervisor.md`'s `which_child/2` open question.
+   Items `label` (OTP 27.2+) and `priority_messages` (OTP 28+)
+   are absent on some supported peers (our floor is 26+);
+   querying either against an older peer raises `badarg`
+   server-side and the RPC wrapper returns `{badrpc, _}`,
+   which we document as surfacing as `UnexpectedReply`.
+   Nobody has run that scenario against a 26.x or 27.0/27.1
+   peer; the actual wire shape is not pinned by a test. When
+   multi-OTP fixture CI graduates (see
+   `docs/stewardship/multi-otp-fixtures.md`), pin the actual
+   shape per item. Same pattern as `rizer-supervisor.md`'s
+   `which_child/2` open question. (`parent` (OTP 25+) and
+   `async_dist` (OTP 25.3+) are present on every supported
+   peer, so no prediction concern there.)
 
 ## Notes on design choices
 
