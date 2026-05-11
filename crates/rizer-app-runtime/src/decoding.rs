@@ -7,10 +7,10 @@
 //! - [`parse_get_application_reply`]: decodes `get_application(Pid)` -- `undefined | {ok, Atom}`
 //! - [`parse_get_key_reply`]: decodes `get_key(App, Key)` -- `undefined | {ok, Value}`
 
-use rizer_etf::Term;
+use rizer_etf::{Term, describe_term};
 use rizer_symbols::Atom;
 
-use crate::error::{AppRuntimeError, ErrorKey, describe_term};
+use crate::error::{AppRuntimeError, ErrorKey};
 use crate::keys::ApplicationKey;
 use crate::types::{
     AppKeys, ApplicationEntry, ApplicationKeyValue, IntegerOrInfinity, ModCallback, StartPhase,

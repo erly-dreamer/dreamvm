@@ -9,7 +9,7 @@
 //! The `{error, not_found}` reply from `get_childspec` maps to `Ok(None)`,
 //! not an error.
 
-use rizer_etf::Term;
+use rizer_etf::{Term, describe_term, term_to_u64};
 
 use crate::error::SupervisorError;
 use crate::types::{ChildCounts, ChildInfo, ChildModules, ChildState, ChildType};
@@ -66,14 +66,14 @@ fn decode_child_tuple(elem: Term, call: &'static str) -> Result<ChildInfo, Super
     let Term::Tuple(fields) = &elem else {
         return Err(SupervisorError::DecodeChild {
             call,
-            got: elem.into(),
+            got: describe_term(&elem),
         });
     };
 
     if fields.len() != 4 {
         return Err(SupervisorError::DecodeChild {
             call,
-            got: elem.into(),
+            got: describe_term(&elem),
         });
     }
 
@@ -111,7 +111,7 @@ fn decode_child_state(
         Term::Atom(a) if a.as_str() == "undefined" => Ok(ChildState::Undefined),
         _ => Err(SupervisorError::DecodeChild {
             call,
-            got: parent.clone().into(),
+            got: describe_term(parent),
         }),
     }
 }
@@ -127,7 +127,7 @@ fn decode_child_type(
         Term::Atom(a) if a.as_str() == "supervisor" => Ok(ChildType::Supervisor),
         _ => Err(SupervisorError::DecodeChild {
             call,
-            got: parent.clone().into(),
+            got: describe_term(parent),
         }),
     }
 }
@@ -149,7 +149,7 @@ fn decode_child_modules(
                     _ => {
                         return Err(SupervisorError::DecodeChild {
                             call,
-                            got: parent.clone().into(),
+                            got: describe_term(parent),
                         });
                     }
                 }
@@ -158,7 +158,7 @@ fn decode_child_modules(
         }
         _ => Err(SupervisorError::DecodeChild {
             call,
-            got: parent.clone().into(),
+            got: describe_term(parent),
         }),
     }
 }
@@ -244,15 +244,14 @@ fn elements_from_nil() -> Vec<Term> {
     vec![]
 }
 
-/// Extract a `u64` from an integer `Term`. Accepts both `SmallInteger` and
-/// `Integer` (which `rizer-etf` uses for larger values). Returns `None` for
-/// any other shape or for negative integers.
+/// Extract a `u64` from an integer `Term`.
+///
+/// Delegates to [`rizer_etf::term_to_u64`] which handles all three
+/// integer variants including `BigInt` (child counts are bounded in
+/// practice, but using the shared helper avoids the crate being the odd
+/// one out and closes the theoretical gap for free).
 fn extract_nonneg_int(t: &Term) -> Option<u64> {
-    match t {
-        Term::SmallInteger(n) => Some(u64::from(*n)),
-        Term::Integer(n) => u64::try_from(*n).ok(),
-        _ => None,
-    }
+    term_to_u64(t)
 }
 
 // ---------------------------------------------------------------------------

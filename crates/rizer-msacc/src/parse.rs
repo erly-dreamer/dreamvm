@@ -1,6 +1,6 @@
 //! ETF / `Term` parser and shape classifier.
 
-use rizer_etf::{Sign, Term};
+use rizer_etf::{Term, term_to_u64};
 use rizer_symbols::Atom;
 
 use crate::error::MsaccError;
@@ -286,26 +286,5 @@ fn decode_float(term: &Term, field: &'static str) -> Result<f64, MsaccError> {
             field,
             detail: format!("not a float: {other:?}"),
         }),
-    }
-}
-
-fn term_to_u64(term: &Term) -> Option<u64> {
-    match term {
-        Term::SmallInteger(n) => Some(u64::from(*n)),
-        Term::Integer(n) => u64::try_from(*n).ok(),
-        Term::BigInt(b) => {
-            if b.sign == Sign::Negative {
-                return None;
-            }
-            if b.digits.len() > 8 {
-                return None;
-            }
-            let mut val: u64 = 0;
-            for (i, &byte) in b.digits.iter().enumerate() {
-                val |= (u64::from(byte)) << (i * 8);
-            }
-            Some(val)
-        }
-        _ => None,
     }
 }

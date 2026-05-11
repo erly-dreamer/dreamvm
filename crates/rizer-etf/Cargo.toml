@@ -18,6 +18,7 @@ rizer-symbols = { path = "../rizer-symbols" }
 # libz. Compressed-wrapper decoding is enabled by default per the scope
 # doc's open-question lean (Dbgi blobs observed in real BEAMs use tag 80).
 flate2 = "1"
+thiserror.workspace = true
 
 [dev-dependencies]
 proptest = "1"

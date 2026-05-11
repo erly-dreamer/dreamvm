@@ -173,7 +173,7 @@ mod tests {
     fn from_supervisor_error_flattens_decode_child() {
         let codec_err = SupervisorError::DecodeChild {
             call: "supervisor:which_children",
-            got: Term::SmallInteger(1).into(),
+            got: rizer_etf::describe_term(&Term::SmallInteger(1)),
         };
         let live_err: SupervisorLiveError = codec_err.into();
         assert!(matches!(live_err, SupervisorLiveError::DecodeChild { .. }));

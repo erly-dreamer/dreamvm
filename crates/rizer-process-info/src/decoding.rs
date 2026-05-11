@@ -14,10 +14,10 @@
 //! consumers running against a newer peer OTP than the crate was built
 //! against.
 
-use rizer_etf::Term;
+use rizer_etf::{Term, describe_term, term_to_u64};
 use rizer_symbols::{Atom, Pid};
 
-use crate::error::{TermDescription, describe_term};
+use crate::error::TermDescription;
 use crate::types::{
     BinaryRef, DictionaryEntry, GarbageCollection, LastCalls, LinkTarget, MaxHeapSize,
     MessageQueueData, Mfa, MfaLocation, MonitorBy, MonitorTarget, ProcessInfo, ProcessPriority,
@@ -790,20 +790,16 @@ fn expect_bool(t: &Term, item: Item, call: &'static str) -> Result<bool, Process
 }
 
 /// Expect a non-negative integer (SmallInteger, Integer, or BigInt).
+///
+/// Uses [`rizer_etf::term_to_u64`] so all three integer variants are handled,
+/// including `BigInt`. Fields like reductions, heap_size, and message_queue_len
+/// can legitimately exceed `i32::MAX` on real nodes under high load.
 pub(crate) fn expect_nonneg_integer(
     t: &Term,
     item: Item,
     call: &'static str,
 ) -> Result<u64, ProcessInfoError> {
-    match t {
-        Term::SmallInteger(n) => Ok(*n as u64),
-        Term::Integer(n) if *n >= 0 => Ok(*n as u64),
-        // BigInt values do not fit in u64; numeric process-info items
-        // (heap_size, reductions, etc.) are bounded by the ERTS allocator
-        // so the real BIF never produces this shape -- but if it does, we
-        // surface a typed error rather than silently truncating.
-        other => Err(decode_error(item, other, call)),
-    }
+    term_to_u64(t).ok_or_else(|| decode_error(item, t, call))
 }
 
 /// Expect a list and return a slice of its elements.

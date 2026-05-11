@@ -171,9 +171,9 @@ all four variants verbatim and adds four live-only variants (`Connect`,
 `Adapter`, `RpcTimeout`, `NodeDown`). `From<SupervisorError>` lets live
 methods `?`-propagate.
 
-`TermDescription` is a local enum (not in `rizer-etf`) carrying a
-lightweight shape description for error messages without cloning
-sub-trees.
+`TermDescription` is defined in `rizer-etf` and re-exported from this
+crate; it carries a lightweight shape description for error messages
+without cloning sub-trees.
 
 `RpcEncode` is theoretically reachable only when `Rpc::call` rejects a
 `creation == 0` local-caller identity, which the wire layer never produces

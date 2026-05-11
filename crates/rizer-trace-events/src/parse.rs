@@ -1,6 +1,6 @@
 //! Event parsing: `rizer_etf::Term` -> `TraceEvent`.
 
-use rizer_etf::Term;
+use rizer_etf::{Term, term_to_u64};
 use rizer_symbols::{Atom, NodeName, Pid};
 
 use crate::error::TraceError;
@@ -822,15 +822,6 @@ fn term_to_i64(term: &Term) -> Option<i64> {
         Term::SmallInteger(n) => Some(*n as i64),
         Term::Integer(n) => Some(*n as i64),
         Term::BigInt(b) => Some(bigint_to_i64(b)),
-        _ => None,
-    }
-}
-
-fn term_to_u64(term: &Term) -> Option<u64> {
-    match term {
-        Term::SmallInteger(n) => Some(*n as u64),
-        Term::Integer(n) => Some(*n as u64),
-        Term::BigInt(b) => Some(bigint_to_i64(b) as u64),
         _ => None,
     }
 }

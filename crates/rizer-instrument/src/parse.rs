@@ -1,7 +1,7 @@
 //! ETF / `Term` parser for `instrument:allocations/0,1` and
 //! `instrument:carriers/0,1` outputs.
 
-use rizer_etf::{Sign, Term};
+use rizer_etf::{Term, term_to_u64};
 use rizer_symbols::Atom;
 
 use crate::error::InstrumentError;
@@ -285,25 +285,4 @@ fn decode_u64(term: &Term, field: &'static str) -> Result<u64, InstrumentError> 
         field,
         detail: format!("not a non-negative integer: {term:?}"),
     })
-}
-
-fn term_to_u64(term: &Term) -> Option<u64> {
-    match term {
-        Term::SmallInteger(n) => Some(u64::from(*n)),
-        Term::Integer(n) => u64::try_from(*n).ok(),
-        Term::BigInt(b) => {
-            if b.sign == Sign::Negative {
-                return None;
-            }
-            if b.digits.len() > 8 {
-                return None;
-            }
-            let mut val: u64 = 0;
-            for (i, &byte) in b.digits.iter().enumerate() {
-                val |= (u64::from(byte)) << (i * 8);
-            }
-            Some(val)
-        }
-        _ => None,
-    }
 }

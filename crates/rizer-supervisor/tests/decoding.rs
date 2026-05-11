@@ -37,9 +37,14 @@ fn child_tuple(id: Term, child: Term, typ: &str, modules: Term) -> Term {
     Term::Tuple(vec![id, child, atom_term(typ), modules])
 }
 
-/// Build a `{atom, NonNegInt}` proplist pair.
+/// Build a `{atom, NonNegInt}` proplist pair using `SmallInteger`.
 fn count_pair(key: &str, val: u8) -> Term {
     Term::Tuple(vec![atom_term(key), Term::SmallInteger(val)])
+}
+
+/// Build a `{atom, Integer}` proplist pair using `Integer` (32-bit).
+fn count_pair_integer(key: &str, val: i32) -> Term {
+    Term::Tuple(vec![atom_term(key), Term::Integer(val)])
 }
 
 /// Build the standard four-counter proplist reply.
@@ -279,6 +284,23 @@ fn count_children_all_zeros() {
             workers: 0
         }
     );
+}
+
+#[test]
+fn count_children_integer_term_accepted() {
+    // Counters may arrive as Term::Integer (i32) rather than SmallInteger
+    // (u8) on nodes with many processes; both shapes must decode correctly.
+    let reply = proper_list(vec![
+        count_pair_integer("specs", 256),
+        count_pair_integer("active", 255),
+        count_pair_integer("supervisors", 10),
+        count_pair_integer("workers", 245),
+    ]);
+    let counts = parse_count_children_reply(reply, COUNT_CHILDREN).expect("count_children");
+    assert_eq!(counts.specs, 256);
+    assert_eq!(counts.active, 255);
+    assert_eq!(counts.supervisors, 10);
+    assert_eq!(counts.workers, 245);
 }
 
 #[test]

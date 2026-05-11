@@ -12,80 +12,7 @@ use rizer_rpc::RpcEncodeError;
 
 use crate::Item;
 
-// ---------------------------------------------------------------------------
-// TermDescription
-// ---------------------------------------------------------------------------
-
-/// A thin, cloneable description of an unexpected `Term` shape.
-///
-/// Avoids boxing the full `Term` graph in `DecodeItem` errors (the payload
-/// is included in `UnexpectedReply` already). The description carries enough
-/// information for a useful error message without cloning potentially-large
-/// sub-trees.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum TermDescription {
-    /// An atom with the given string value.
-    #[error("atom `{0}`")]
-    Atom(String),
-    /// A small integer or integer with the given value.
-    #[error("integer {0}")]
-    Integer(i64),
-    /// A tuple of the given arity.
-    #[error("tuple/{0}")]
-    Tuple(usize),
-    /// A list with the given head length.
-    #[error("list({length})")]
-    List {
-        /// Number of elements in the list head.
-        length: usize,
-    },
-    /// A pid.
-    #[error("pid")]
-    Pid,
-    /// A port.
-    #[error("port")]
-    Port,
-    /// An Erlang map with the given entry count.
-    #[error("map({entries})")]
-    Map {
-        /// Number of key-value pairs in the map.
-        entries: usize,
-    },
-    /// A binary with the given byte count.
-    #[error("binary({bytes})")]
-    Binary {
-        /// Number of bytes in the binary.
-        bytes: usize,
-    },
-    /// Any other shape not categorised above.
-    #[error("other term shape")]
-    OtherShape,
-}
-
-/// Produce a `TermDescription` from any `Term`.
-pub(crate) fn describe_term(t: &Term) -> TermDescription {
-    match t {
-        Term::Atom(a) => TermDescription::Atom(a.as_str().to_owned()),
-        Term::SmallInteger(n) => TermDescription::Integer(*n as i64),
-        Term::Integer(n) => TermDescription::Integer(*n as i64),
-        Term::BigInt(_) => TermDescription::Integer(0),
-        Term::Tuple(elems) => TermDescription::Tuple(elems.len()),
-        Term::List { elements, .. } => TermDescription::List {
-            length: elements.len(),
-        },
-        Term::Nil => TermDescription::List { length: 0 },
-        Term::Pid(_) => TermDescription::Pid,
-        Term::Port(_) => TermDescription::Port,
-        Term::Map(pairs) => TermDescription::Map {
-            entries: pairs.len(),
-        },
-        Term::Binary(bytes) => TermDescription::Binary { bytes: bytes.len() },
-        Term::BitBinary(bb) => TermDescription::Binary {
-            bytes: bb.bytes().len(),
-        },
-        _ => TermDescription::OtherShape,
-    }
-}
+pub use rizer_etf::TermDescription;
 
 // ---------------------------------------------------------------------------
 // ProcessInfoError
@@ -177,48 +104,5 @@ mod tests {
         let inner = RpcEncodeError::InvalidLocalCreation { creation: 0 };
         let err = ProcessInfoError::from(inner);
         assert!(matches!(err, ProcessInfoError::RpcEncode(_)));
-    }
-
-    #[test]
-    fn describe_term_atom() {
-        let t = Term::Atom(known_atom("hello"));
-        assert_eq!(describe_term(&t), TermDescription::Atom("hello".to_owned()));
-    }
-
-    #[test]
-    fn describe_term_small_integer() {
-        let t = Term::SmallInteger(42);
-        assert_eq!(describe_term(&t), TermDescription::Integer(42));
-    }
-
-    #[test]
-    fn describe_term_tuple() {
-        let t = Term::Tuple(vec![Term::SmallInteger(1), Term::SmallInteger(2)]);
-        assert_eq!(describe_term(&t), TermDescription::Tuple(2));
-    }
-
-    #[test]
-    fn describe_term_list() {
-        let t = Term::List {
-            elements: vec![],
-            tail: Box::new(Term::Nil),
-        };
-        assert_eq!(describe_term(&t), TermDescription::List { length: 0 });
-    }
-
-    #[test]
-    fn describe_term_nil() {
-        assert_eq!(
-            describe_term(&Term::Nil),
-            TermDescription::List { length: 0 }
-        );
-    }
-
-    #[test]
-    fn describe_term_pid() {
-        use rizer_symbols::Pid;
-        let a = known_atom("nonode@nohost");
-        let p = Pid::new(a, 1, 0, 1);
-        assert_eq!(describe_term(&Term::Pid(p)), TermDescription::Pid);
     }
 }

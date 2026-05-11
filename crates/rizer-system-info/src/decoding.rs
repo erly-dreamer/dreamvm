@@ -9,10 +9,10 @@
 //! - [`parse_nodes_with_info_reply`]: decodes a `nodes(Filters, Opts)` map-list reply.
 //! - [`parse_system_flag_reply`]: decodes a `system_flag(Flag, Value)` previous-value reply.
 
-use rizer_etf::{BigInt, Sign, Term};
+use rizer_etf::{BigInt, Sign, Term, describe_term, term_to_u64};
 use rizer_symbols::NodeName;
 
-use crate::error::{ErrorKey, SystemInfoError, TermDescription, describe_term};
+use crate::error::{ErrorKey, SystemInfoError, TermDescription};
 use crate::keys::{
     MemoryType, NodeFilter, NodesInfoOptions, StatisticsKey, SystemFlag, SystemInfoKey,
 };
@@ -784,21 +784,15 @@ pub(crate) fn expect_nonneg_integer(
     key: ErrorKey,
     call: &'static str,
 ) -> Result<u64, SystemInfoError> {
-    match t {
-        // SmallInteger is u8, always non-negative.
-        Term::SmallInteger(n) => Ok(*n as u64),
-        Term::Integer(n) if *n >= 0 => Ok(*n as u64),
-        Term::Integer(n) => Err(SystemInfoError::DecodeKey {
-            call,
-            key,
-            got: TermDescription::Integer(*n as i64),
-        }),
-        other => Err(SystemInfoError::DecodeKey {
-            call,
-            key,
-            got: describe_term(other),
-        }),
-    }
+    // term_to_u64 handles SmallInteger, non-negative Integer, and positive
+    // BigInt (I/O byte totals and memory counters can legitimately exceed
+    // i32::MAX on real nodes). Negative Integer and negative BigInt return
+    // None and surface as a typed DecodeKey error.
+    term_to_u64(t).ok_or_else(|| SystemInfoError::DecodeKey {
+        call,
+        key,
+        got: describe_term(t),
+    })
 }
 
 fn expect_integer(t: &Term, key: ErrorKey, call: &'static str) -> Result<i64, SystemInfoError> {

@@ -17,6 +17,7 @@ mod decode;
 mod encode;
 mod error;
 mod term;
+mod term_shape;
 
 pub use decode::{decode_term, decode_with_prefix};
 pub use encode::{encode_term, encode_with_prefix};
@@ -25,3 +26,4 @@ pub use term::{
     BigInt, BitBinary, EtfFloat, Export, InvalidBitCountError, NewFun, NonFiniteFloatError, Sign,
     Term,
 };
+pub use term_shape::{TermDescription, describe_term, term_to_u64};
