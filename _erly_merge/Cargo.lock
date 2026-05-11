@@ -1600,6 +1600,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "rizer-net-kernel"
+version = "0.0.0"
+dependencies = [
+ "rizer-etf",
+ "rizer-otp-harness",
+ "rizer-rpc",
+ "rizer-symbols",
+ "thiserror",
+]
+
+[[package]]
+name = "rizer-net-kernel-live"
+version = "0.0.0"
+dependencies = [
+ "rizer-epmd-blocking",
+ "rizer-erldist",
+ "rizer-erldist-blocking",
+ "rizer-etf",
+ "rizer-net-kernel",
+ "rizer-otp-harness",
+ "rizer-rpc",
+ "rizer-symbols",
+ "thiserror",
+]
+
+[[package]]
 name = "rizer-otp-harness"
 version = "0.0.0"
 dependencies = [

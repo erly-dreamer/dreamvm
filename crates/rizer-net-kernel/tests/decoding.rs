@@ -1,0 +1,304 @@
+//! Unit tests for `net_kernel` BIF RPC reply decoding.
+//!
+//! Covers:
+//! - `nodename` reply: bare atom (happy path), non-atom (UnexpectedReply).
+//! - `get_state` reply: full state (static/dynamic, shortnames/longnames),
+//!   `#{started => no}` (distribution off), unknown atom in `started` field
+//!   (DecodeState), unknown atom in `name_type` field (DecodeState), unknown
+//!   atom in `name_domain` field (DecodeState), missing `started` key
+//!   (MissingStateKey), missing `name_type` when started (MissingStateKey),
+//!   missing `name_domain` when started (MissingStateKey), non-map reply
+//!   (UnexpectedReply).
+//! - `get_net_ticktime` reply: bare pos_integer (Seconds), `{ongoing_change_to,
+//!   pos_integer()}` (ChangingTo), `ignored` atom (Ignored), non-integer bare
+//!   value (UnexpectedReply), wrong tuple tag (UnexpectedReply), non-pos int
+//!   in tuple (UnexpectedReply), atom reply other than ignored (UnexpectedReply).
+//!
+//! Per ADR 0017's test-allocation discipline, these tests are pure-function
+//! sans-io; no `Adapter`, no `NetKernelLive`. Lifecycle, reply-envelope
+//! unwrapping, and real-OTP integration tests live in `rizer-net-kernel-live`.
+
+use rizer_etf::Term;
+use rizer_net_kernel::{
+    DistState, NameDomain, NameType, NetKernelError, NetTicktime, StartedKind,
+    parse_get_net_ticktime_reply, parse_get_state_reply, parse_nodename_reply,
+};
+use rizer_otp_harness::mock::atom_term;
+use rizer_symbols::Atom;
+
+const NODENAME: &str = "net_kernel:nodename";
+const GET_STATE: &str = "net_kernel:get_state";
+const GET_NET_TICKTIME: &str = "net_kernel:get_net_ticktime";
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn atom(s: &str) -> Atom {
+    Atom::from_utf8(s.as_bytes()).expect("valid atom")
+}
+
+/// Build a `#{started => Started, name => Name, name_type => NT,
+/// name_domain => ND}` map term.
+fn full_state_map(started: &str, name: &str, name_type: &str, name_domain: &str) -> Term {
+    Term::Map(vec![
+        (atom_term("started"), atom_term(started)),
+        (atom_term("name"), atom_term(name)),
+        (atom_term("name_type"), atom_term(name_type)),
+        (atom_term("name_domain"), atom_term(name_domain)),
+    ])
+}
+
+/// Build a `#{started => no}` map term.
+fn no_state_map() -> Term {
+    Term::Map(vec![(atom_term("started"), atom_term("no"))])
+}
+
+// ===========================================================================
+// nodename
+// ===========================================================================
+
+#[test]
+fn nodename_atom_reply_returns_atom() {
+    let reply = atom_term("peer@host");
+    let result = parse_nodename_reply(reply, NODENAME).expect("nodename");
+    assert_eq!(result.as_str(), "peer@host");
+}
+
+#[test]
+fn nodename_integer_reply_is_unexpected_reply() {
+    let reply = Term::SmallInteger(42);
+    let err = parse_nodename_reply(reply, NODENAME).expect_err("should fail");
+    assert!(matches!(err, NetKernelError::UnexpectedReply { .. }));
+}
+
+#[test]
+fn nodename_tuple_reply_is_unexpected_reply() {
+    let reply = Term::Tuple(vec![atom_term("badrpc"), atom_term("nodedown")]);
+    let err = parse_nodename_reply(reply, NODENAME).expect_err("should fail");
+    assert!(matches!(err, NetKernelError::UnexpectedReply { .. }));
+}
+
+#[test]
+fn nodename_unexpected_reply_carries_the_bad_term() {
+    let bad = Term::SmallInteger(1);
+    let err = parse_nodename_reply(bad.clone(), NODENAME).expect_err("should fail");
+    if let NetKernelError::UnexpectedReply { term, .. } = err {
+        assert_eq!(*term, bad);
+    } else {
+        panic!("expected UnexpectedReply");
+    }
+}
+
+// ===========================================================================
+// get_state
+// ===========================================================================
+
+#[test]
+fn get_state_full_static_shortnames() {
+    let reply = full_state_map("static", "peer@host", "static", "shortnames");
+    let state = parse_get_state_reply(reply, GET_STATE).expect("get_state");
+    assert_eq!(state.started, StartedKind::Static);
+    assert_eq!(state.name, Some(atom("peer@host")));
+    assert_eq!(state.name_type, Some(NameType::Static));
+    assert_eq!(state.name_domain, Some(NameDomain::Shortnames));
+}
+
+#[test]
+fn get_state_dynamic_longnames() {
+    let reply = full_state_map("dynamic", "peer@fully.qualified", "dynamic", "longnames");
+    let state = parse_get_state_reply(reply, GET_STATE).expect("get_state");
+    assert_eq!(state.started, StartedKind::Dynamic);
+    assert_eq!(state.name_type, Some(NameType::Dynamic));
+    assert_eq!(state.name_domain, Some(NameDomain::Longnames));
+}
+
+#[test]
+fn get_state_started_no_returns_no_state() {
+    let reply = no_state_map();
+    let state = parse_get_state_reply(reply, GET_STATE).expect("get_state");
+    assert_eq!(
+        state,
+        DistState {
+            started: StartedKind::No,
+            name: None,
+            name_type: None,
+            name_domain: None,
+        }
+    );
+}
+
+#[test]
+fn get_state_unknown_started_atom_is_decode_state() {
+    let reply = Term::Map(vec![(atom_term("started"), atom_term("maybe"))]);
+    let err = parse_get_state_reply(reply, GET_STATE).expect_err("should fail");
+    assert!(
+        matches!(err, NetKernelError::DecodeState { field, .. } if field == "started"),
+        "expected DecodeState(started), got {err:?}"
+    );
+}
+
+#[test]
+fn get_state_unknown_name_type_atom_is_decode_state() {
+    let reply = Term::Map(vec![
+        (atom_term("started"), atom_term("static")),
+        (atom_term("name"), atom_term("peer@host")),
+        (atom_term("name_type"), atom_term("future_type")),
+        (atom_term("name_domain"), atom_term("shortnames")),
+    ]);
+    let err = parse_get_state_reply(reply, GET_STATE).expect_err("should fail");
+    assert!(
+        matches!(err, NetKernelError::DecodeState { field, .. } if field == "name_type"),
+        "expected DecodeState(name_type), got {err:?}"
+    );
+}
+
+#[test]
+fn get_state_unknown_name_domain_atom_is_decode_state() {
+    let reply = Term::Map(vec![
+        (atom_term("started"), atom_term("static")),
+        (atom_term("name"), atom_term("peer@host")),
+        (atom_term("name_type"), atom_term("static")),
+        (atom_term("name_domain"), atom_term("future_domain")),
+    ]);
+    let err = parse_get_state_reply(reply, GET_STATE).expect_err("should fail");
+    assert!(
+        matches!(err, NetKernelError::DecodeState { field, .. } if field == "name_domain"),
+        "expected DecodeState(name_domain), got {err:?}"
+    );
+}
+
+#[test]
+fn get_state_missing_started_key_is_missing_state_key() {
+    let reply = Term::Map(vec![
+        (atom_term("name"), atom_term("peer@host")),
+        (atom_term("name_type"), atom_term("static")),
+        (atom_term("name_domain"), atom_term("shortnames")),
+    ]);
+    let err = parse_get_state_reply(reply, GET_STATE).expect_err("should fail");
+    assert!(
+        matches!(err, NetKernelError::MissingStateKey { key, .. } if key == "started"),
+        "expected MissingStateKey(started), got {err:?}"
+    );
+}
+
+#[test]
+fn get_state_missing_name_type_when_started_is_missing_state_key() {
+    let reply = Term::Map(vec![
+        (atom_term("started"), atom_term("static")),
+        (atom_term("name"), atom_term("peer@host")),
+        (atom_term("name_domain"), atom_term("shortnames")),
+    ]);
+    let err = parse_get_state_reply(reply, GET_STATE).expect_err("should fail");
+    assert!(
+        matches!(err, NetKernelError::MissingStateKey { key, .. } if key == "name_type"),
+        "expected MissingStateKey(name_type), got {err:?}"
+    );
+}
+
+#[test]
+fn get_state_missing_name_domain_when_started_is_missing_state_key() {
+    let reply = Term::Map(vec![
+        (atom_term("started"), atom_term("static")),
+        (atom_term("name"), atom_term("peer@host")),
+        (atom_term("name_type"), atom_term("static")),
+    ]);
+    let err = parse_get_state_reply(reply, GET_STATE).expect_err("should fail");
+    assert!(
+        matches!(err, NetKernelError::MissingStateKey { key, .. } if key == "name_domain"),
+        "expected MissingStateKey(name_domain), got {err:?}"
+    );
+}
+
+#[test]
+fn get_state_non_map_reply_is_unexpected_reply() {
+    let reply = atom_term("badrpc");
+    let err = parse_get_state_reply(reply, GET_STATE).expect_err("should fail");
+    assert!(matches!(err, NetKernelError::UnexpectedReply { .. }));
+}
+
+#[test]
+fn get_state_dynamic_name_undefined_preserved() {
+    // When started in dynamic mode but no peer has connected, name = undefined.
+    let reply = Term::Map(vec![
+        (atom_term("started"), atom_term("dynamic")),
+        (atom_term("name"), atom_term("undefined")),
+        (atom_term("name_type"), atom_term("dynamic")),
+        (atom_term("name_domain"), atom_term("shortnames")),
+    ]);
+    let state = parse_get_state_reply(reply, GET_STATE).expect("get_state");
+    assert_eq!(state.started, StartedKind::Dynamic);
+    assert_eq!(state.name, Some(atom("undefined")));
+}
+
+// ===========================================================================
+// get_net_ticktime
+// ===========================================================================
+
+#[test]
+fn get_net_ticktime_small_int_returns_seconds() {
+    let reply = Term::SmallInteger(60);
+    let result = parse_get_net_ticktime_reply(reply, GET_NET_TICKTIME).expect("get_net_ticktime");
+    assert_eq!(result, NetTicktime::Seconds(60));
+}
+
+#[test]
+fn get_net_ticktime_large_int_returns_seconds() {
+    let reply = Term::Integer(120);
+    let result = parse_get_net_ticktime_reply(reply, GET_NET_TICKTIME).expect("get_net_ticktime");
+    assert_eq!(result, NetTicktime::Seconds(120));
+}
+
+#[test]
+fn get_net_ticktime_ignored_atom_returns_ignored() {
+    let reply = atom_term("ignored");
+    let result = parse_get_net_ticktime_reply(reply, GET_NET_TICKTIME).expect("get_net_ticktime");
+    assert_eq!(result, NetTicktime::Ignored);
+}
+
+#[test]
+fn get_net_ticktime_ongoing_change_to_tuple_returns_changing_to() {
+    let reply = Term::Tuple(vec![
+        atom_term("ongoing_change_to"),
+        Term::SmallInteger(120),
+    ]);
+    let result = parse_get_net_ticktime_reply(reply, GET_NET_TICKTIME).expect("get_net_ticktime");
+    assert_eq!(result, NetTicktime::ChangingTo(120));
+}
+
+#[test]
+fn get_net_ticktime_wrong_tuple_tag_is_unexpected_reply() {
+    let reply = Term::Tuple(vec![atom_term("unknown_tag"), Term::SmallInteger(60)]);
+    let err = parse_get_net_ticktime_reply(reply, GET_NET_TICKTIME).expect_err("should fail");
+    assert!(matches!(err, NetKernelError::UnexpectedReply { .. }));
+}
+
+#[test]
+fn get_net_ticktime_non_pos_int_in_tuple_is_unexpected_reply() {
+    // The inner value must be a pos_integer; 0 is not valid.
+    let reply = Term::Tuple(vec![atom_term("ongoing_change_to"), Term::SmallInteger(0)]);
+    let err = parse_get_net_ticktime_reply(reply, GET_NET_TICKTIME).expect_err("should fail");
+    assert!(matches!(err, NetKernelError::UnexpectedReply { .. }));
+}
+
+#[test]
+fn get_net_ticktime_unknown_atom_is_unexpected_reply() {
+    let reply = atom_term("badrpc");
+    let err = parse_get_net_ticktime_reply(reply, GET_NET_TICKTIME).expect_err("should fail");
+    assert!(matches!(err, NetKernelError::UnexpectedReply { .. }));
+}
+
+#[test]
+fn get_net_ticktime_list_reply_is_unexpected_reply() {
+    let reply = Term::Nil;
+    let err = parse_get_net_ticktime_reply(reply, GET_NET_TICKTIME).expect_err("should fail");
+    assert!(matches!(err, NetKernelError::UnexpectedReply { .. }));
+}
+
+#[test]
+fn get_net_ticktime_negative_int_is_unexpected_reply() {
+    // pos_integer() means > 0; negative values are invalid.
+    let reply = Term::Integer(-60);
+    let err = parse_get_net_ticktime_reply(reply, GET_NET_TICKTIME).expect_err("should fail");
+    assert!(matches!(err, NetKernelError::UnexpectedReply { .. }));
+}

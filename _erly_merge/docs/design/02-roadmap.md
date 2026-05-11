@@ -1257,7 +1257,7 @@ crates. See that section for scope and consumer profiles.
 | `rizer-app-runtime` + `-live`  | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair)      |
 | `rizer-pg` + `-live`           | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair)      |
 | `rizer-global` + `-live`       | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair)      |
-| `rizer-net-kernel` + `-live`   | 4+5  | 9.5   | candidate (ADR 0017 pair)        |
+| `rizer-net-kernel` + `-live`   | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair)      |
 | `rizer-supervisor` + `-live`   | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair)      |
 | `rizer-persistent-term` + `-live` | 4+5 | 9.5  | candidate (ADR 0017 pair)        |
 | `rizer-diagnostics`            | 2    | 10    | v0.1 ready  |

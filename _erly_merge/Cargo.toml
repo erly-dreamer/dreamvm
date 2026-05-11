@@ -35,6 +35,8 @@ members = [
     "crates/rizer-global-live",
     "crates/rizer-supervisor",
     "crates/rizer-supervisor-live",
+    "crates/rizer-net-kernel",
+    "crates/rizer-net-kernel-live",
     "crates/rizer-crashdump",
     "crates/rizer-crashdump-resolver",
     "crates/rizer-crashdump-diff",

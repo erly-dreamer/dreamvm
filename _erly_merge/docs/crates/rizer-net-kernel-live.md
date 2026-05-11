@@ -1,0 +1,157 @@
+# rizer-net-kernel-live
+
+Status: ready (ADR 0017 pair)
+Release: v0.1
+Layer: 5 (depends on `rizer-net-kernel`, `rizer-symbols`, `rizer-etf`,
+`rizer-rpc`, `rizer-erldist`, `rizer-erldist-blocking`)
+Peer-OTP: 26.0+ (inherits from `rizer-net-kernel`)
+
+## What this crate is
+
+The live client half of ADR 0017's sans-io / -live pair for the OTP
+`net_kernel` module. Pairs with `rizer-net-kernel` (the sans-io codec,
+layer 4); this crate owns the connection-driving wrapper:
+
+- `NetKernelLive<A: Adapter>` -- a connection-owning client generic over
+  the `rizer-erldist::Adapter` trait (re-exported via
+  `rizer-erldist-blocking`).
+- `NetKernelLive::connect(local, peer, cookie, options)` -- performs
+  the EPMD lookup + dist handshake + local-caller synthesis, returning a
+  ready-to-use client.
+- Three typed methods, one per BIF (`nodename`, `get_state`,
+  `get_net_ticktime`), each of which encodes its arguments via the
+  sans-io sibling's encoder, drives the RPC round trip, and decodes the
+  reply via the sibling's decoder.
+- `NetKernelLiveError` -- the live error type, with seven variants
+  covering both codec-side failures (re-surfaced via
+  `From<NetKernelError>`) and live-only failures (`Connect`, `Adapter`,
+  `RpcTimeout`, `NodeDown`).
+
+Per ADR 0017, the sans-io codec is `rizer-net-kernel`. Tool builders
+that want only the encoders / decoders without the I/O stack compose
+against that crate directly.
+
+Reference: `lib/kernel/src/net_kernel.erl`.
+
+## Scope
+
+This crate adds nothing to the BIF family that `rizer-net-kernel` does
+not already cover -- it is the I/O adapter for the codec, no more. The
+full BIF coverage, behavioural guarantees, type rationale, performance
+budget, test strategy, and design notes live in
+`docs/crates/rizer-net-kernel.md`. The shared content is deliberately
+not duplicated here: the codec doc is the authority.
+
+What this crate adds on top of the codec:
+
+- The `NetKernelLive` type and its `connect` constructor.
+- The three live methods that drive each BIF round trip through an
+  `Adapter`.
+- The four live-only `NetKernelLiveError` variants (`Connect`,
+  `Adapter`, `RpcTimeout`, `NodeDown`).
+- `From<NetKernelError>` so codec errors flatten naturally into the
+  live error during `?` propagation.
+
+## Out of scope
+
+### Out of domain
+
+- **Sans-io codec.** Encoders, decoders, typed shapes, and the codec
+  error type all live in `rizer-net-kernel`. Adding any of those here
+  would re-introduce the conflation ADR 0017 split apart.
+- **Wire-format hardening / DoS resistance.** Per the trust model: this
+  crate trusts its peer is cookie-authenticated. Adversarial-input
+  handling is not a goal.
+- **Subscription / monitoring.** `monitor_nodes/1,2` push events require
+  a different abstraction (event loop or async receive). Out of domain
+  for this synchronous RPC wrapper.
+
+### Deferred (with engineering reason)
+
+- **Async drive loop.** The `Adapter` trait is generic over
+  blocking-vs-async; a future async backend would land as a sibling
+  adapter. *Engineering reason:* a consumer profile that needs
+  non-blocking I/O has not surfaced. The blocking shape is sufficient
+  for the current cluster-toolkit consumers.
+
+## Definition of done for v0.1
+
+- All three methods (`nodename`, `get_state`, `get_net_ticktime`)
+  work end-to-end against a real OTP node (realotp integration test).
+- Mock-adapter lifecycle tests confirm: reentrant in sequence, no extra
+  envelopes on drop, connection remains usable after a decoder error,
+  `MockAdapter::dropping_after_send` surfaces as `NodeDown` (the
+  `Status::Unknown -> NodeDown` routing path is exercised).
+- Reply-unwrapping tests cover the happy and malformed paths for each
+  BIF.
+- `From<NetKernelError>` flattens each codec variant into the matching
+  live variant.
+- All five workspace gates green.
+- Scope-doc Status = `ready`, table row + ADR 0017 reference in
+  `02-roadmap.md`.
+
+## Trust model
+
+Inherits from `rizer-erldist-blocking`'s peer model: the peer has
+presented a valid cookie at handshake time. Same posture as the rest of
+the phase-9.5 live family.
+
+## Performance budget
+
+Per-call overhead dominated by the underlying RPC round trip
+(sub-millisecond on loopback, tens of milliseconds on a typical LAN).
+Crate-local work -- envelope construction (sans-io sibling) + decode
+(sans-io sibling) + drive loop (this crate) -- is microseconds.
+Benchmarks not earned (deferred-with-trigger per ADR 0015).
+
+## Test strategy
+
+- **Mock-adapter unit / lifecycle tests** (`tests/lifecycle.rs`,
+  `tests/reply_unwrapping.rs`): drive each live method through
+  `rizer_otp_harness::mock::MockAdapter` with canned replies; assert
+  lifecycle invariants and reply-shape envelopes. Pure decoder
+  edge-cases live next to the codec in
+  `rizer-net-kernel::tests::decoding`; this crate covers the
+  live-driven surface.
+- **Real-OTP integration test** (`tests/realotp.rs`, `#[ignore]` by
+  default): runs the three BIFs end-to-end against an ephemeral `erl`
+  node from `rizer-otp-harness::OtpFixture`. Assertions:
+  - `nodename()` matches the fixture peer node name.
+  - `get_state()` returns `started = Static` (fixture uses `-sname`,
+    so the `net_sup` supervisor path fires -- `net_kernel.erl`
+    lines 1323-1325).
+  - `get_net_ticktime()` returns `Seconds(n)` with `n > 0`.
+  Per ADR 0016, no separate oracle file.
+
+## Runtime stance
+
+`!Send` (the underlying `DistConnection` is `!Send`); `!Sync`
+(one consumer per connection). Matches the rest of the phase-9.5 live
+family.
+
+## Open questions
+
+1. **Connection re-use across multiple `XLive` families.** A tool
+   builder driving cluster-style queries across multiple BIF families
+   currently builds one `XLive` per family. A shared-connection
+   abstraction earns its place when a consumer surfaces multi-wrapper
+   composition; not earned at v0.1.
+2. **`nodes_info/0` live method.** If the codec crate adds
+   `nodes_info` support (see the codec's Deferred section), a
+   corresponding live method would land here. The codec defers first;
+   this crate inherits the deferral.
+
+## Notes on design choices
+
+- **Connection-owning, not borrowing.** Same call as the rest of the
+  phase-9.5 live family. v0.1 keeps the connection-owning shape for
+  symmetry.
+- **Error wrapping over flattening.** `NetKernelLiveError` has its own
+  variants (`UnexpectedReply`, `MissingStateKey`, `DecodeState`,
+  `RpcEncode`) that mirror the codec's `NetKernelError` rather than
+  carrying a `Codec(NetKernelError)` wrapper. `From<NetKernelError>`
+  flattens at the boundary so call sites use `?` naturally.
+- **realotp test uses a fixture `-sname` node.** The OTP harness starts
+  a short-named ephemeral node, so `get_state` will reliably return
+  `started = Static`. This is the most common production shape and avoids
+  the need to configure a dynamic-name node for the test.
