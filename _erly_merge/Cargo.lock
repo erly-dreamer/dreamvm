@@ -1485,6 +1485,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "rizer-global"
+version = "0.0.0"
+dependencies = [
+ "rizer-etf",
+ "rizer-otp-harness",
+ "rizer-rpc",
+ "rizer-symbols",
+ "thiserror",
+]
+
+[[package]]
+name = "rizer-global-live"
+version = "0.0.0"
+dependencies = [
+ "rizer-epmd-blocking",
+ "rizer-erldist",
+ "rizer-erldist-blocking",
+ "rizer-etf",
+ "rizer-global",
+ "rizer-otp-harness",
+ "rizer-rpc",
+ "rizer-symbols",
+ "thiserror",
+]
+
+[[package]]
 name = "rizer-hcr-safety"
 version = "0.0.0"
 dependencies = [

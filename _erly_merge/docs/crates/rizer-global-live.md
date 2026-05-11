@@ -1,0 +1,163 @@
+# rizer-global-live
+
+Status: ready
+Release: v0.1
+Layer: 5 (depends on `rizer-global`, `rizer-symbols`, `rizer-etf`,
+`rizer-rpc`, `rizer-erldist`, `rizer-erldist-blocking`)
+Peer-OTP: 26.0+ (inherits from `rizer-global`)
+
+## What this crate is
+
+The live client half of ADR 0017's sans-io / -live pair for the
+OTP `global` name-registration module. Pairs with `rizer-global`
+(the sans-io codec, layer 4); this crate owns the
+connection-driving wrapper:
+
+- `GlobalLive<A: Adapter>` -- a connection-owning client generic
+  over the `rizer-erldist-blocking::Adapter` trait.
+- `GlobalLive::connect(local, peer, cookie, options)` --
+  performs the EPMD lookup + dist handshake + local-caller
+  synthesis, returning a ready-to-use client.
+- Two typed methods, one per BIF (`registered_names`,
+  `whereis_name`), each of which encodes its arguments via the
+  sans-io sibling's encoder, drives the RPC round trip, and
+  decodes the reply via the sibling's decoder.
+- `GlobalLiveError` -- the live error type, with six variants
+  covering both codec-side failures (re-surfaced via
+  `From<GlobalError>`) and live-only failures (`Connect`,
+  `Adapter`, `RpcTimeout`, `NodeDown`).
+
+Per ADR 0017, the sans-io codec is `rizer-global`. Tool builders
+that want only the encoders / decoders without the I/O stack
+compose against that crate directly.
+
+Reference: `lib/kernel/src/global.erl`.
+
+## Scope
+
+This crate adds nothing to the BIF family that `rizer-global`
+does not already cover -- it is the I/O adapter for the codec,
+no more. The full BIF coverage, behavioural guarantees, type
+rationale, performance budget, test strategy, and design notes
+live in `docs/crates/rizer-global.md`. The shared content is
+deliberately not duplicated here: the codec doc is the
+authority.
+
+What this crate adds on top of the codec:
+
+- The `GlobalLive` type and its `connect` constructor.
+- The two live methods that drive each BIF round trip through
+  an `Adapter`.
+- The four live-only `GlobalLiveError` variants.
+- `From<GlobalError> for GlobalLiveError` so codec errors
+  flatten naturally into the live error during `?`
+  propagation.
+
+The live methods take their name arguments through the codec's
+wire shape: names are arbitrary `Term` per the OTP type
+definition.
+
+## Out of scope
+
+### Out of domain
+
+- **Sans-io codec.** Encoders, decoders, typed shapes, and the
+  codec error type all live in `rizer-global`. Adding any of
+  those here would re-introduce the conflation ADR 0017 split
+  apart.
+- **Wire-format hardening / DoS resistance.** Per the trust
+  model: this crate trusts its peer is cookie-authenticated.
+  Adversarial-input handling is not a goal.
+
+### Deferred (with engineering reason)
+
+- **Async drive loop.** The `Adapter` trait is generic over
+  blocking-vs-async; a future async backend would land as a
+  sibling adapter. *Engineering reason:* a consumer profile
+  that needs non-blocking I/O has not surfaced. The blocking
+  shape is sufficient for the cluster-toolkit consumers.
+- **Batched `whereis_many`.** A helper that overlaps multiple
+  `whereis_name` calls through a single adapter would
+  amortise RPC round-trip cost for tools that look up dozens
+  of names. *Engineering reason:* OTP exposes no batched BIF;
+  the live-tier composition is straightforward but adds
+  surface that no consumer currently wants. Lands when one
+  does.
+
+## Definition of done for v0.1
+
+- Both methods (`registered_names`, `whereis_name`) work
+  end-to-end against a real OTP node (realotp integration
+  test).
+- Mock-adapter lifecycle tests confirm: reentrant in sequence,
+  no extra envelopes on drop, connection remains usable after
+  a decoder error.
+- Reply-unwrapping tests cover the happy and malformed paths
+  for each BIF (including the `undefined`-atom `whereis_name`
+  case).
+- `From<GlobalError>` flattens each codec variant into the
+  matching live variant.
+- All five workspace gates green.
+- Scope-doc Status = `ready`, table row + ADR 0017 reference
+  in `02-roadmap.md`.
+
+## Trust model
+
+Inherits from `rizer-erldist-blocking`'s peer model: the peer
+has presented a valid cookie at handshake time. Same posture
+as the rest of the phase-9.5 live family.
+
+## Performance budget
+
+Per-call overhead dominated by the underlying RPC round trip
+(sub-millisecond on loopback, tens of milliseconds on a typical
+LAN). Crate-local work -- envelope construction (sans-io
+sibling) + decode (sans-io sibling) + drive loop (this crate)
+-- is microseconds. Benchmarks not earned (deferred-with-
+trigger per ADR 0015).
+
+## Test strategy
+
+- **Mock-adapter unit / lifecycle tests** (`tests/lifecycle.rs`,
+  `tests/reply_unwrapping.rs`): drive each live method through
+  `rizer_otp_harness::mock::MockAdapter` with canned replies;
+  assert lifecycle invariants and reply-shape envelopes. Pure
+  decoder edge-cases live next to the codec in
+  `rizer-global::tests::decoding`; this crate covers the
+  live-driven surface.
+- **Real-OTP integration test** (`tests/realotp.rs`, `#[ignore]`
+  by default): runs the two BIFs end-to-end against an
+  ephemeral `erl` node from `rizer-otp-harness::OtpFixture`.
+  The realotp test boots the peer with an `-eval` expression
+  that spawns a long-lived process and globally-registers it
+  under a known name. The test then queries
+  `whereis_name(known_name)` (expects `Some(pid)`),
+  `registered_names()` (expects the known name to appear),
+  and `whereis_name(no_such_name)` (expects `None`). Per ADR
+  0016, no separate oracle file.
+
+## Runtime stance
+
+`!Send` (the underlying `DistConnection` is `!Send`); `!Sync`
+(one consumer per connection). Match the rest of the phase-9.5
+live family.
+
+## Open questions
+
+1. **Connection re-use across multiple `XLive` families.** A
+   tool builder driving cluster-style queries across multiple
+   BIF families currently builds one `XLive` per family. A
+   shared-connection abstraction earns its place when a
+   consumer surfaces multi-wrapper composition; not earned at
+   v0.1.
+
+## Notes on design choices
+
+- **Connection-owning, not borrowing.** Same call as the rest
+  of the phase-9.5 live family. v0.1 keeps the connection-
+  owning shape for symmetry.
+- **Error wrapping over flattening.** `GlobalLiveError` has
+  its own variants (`UnexpectedReply`, `RpcEncode`) that
+  mirror the codec's `GlobalError` rather than carrying a
+  `Codec(GlobalError)` wrapper. `From<GlobalError>` flattens
+  at the boundary so call sites use `?` naturally.

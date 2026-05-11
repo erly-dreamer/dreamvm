@@ -533,6 +533,8 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("rizer-app-runtime-live", 5),
         ("rizer-pg", 4),
         ("rizer-pg-live", 5),
+        ("rizer-global", 4),
+        ("rizer-global-live", 5),
         ("rizer-process-info", 4),
         ("rizer-process-info-live", 5),
         ("rizer-system-info", 4),
