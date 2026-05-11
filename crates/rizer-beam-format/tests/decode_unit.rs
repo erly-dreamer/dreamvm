@@ -1,8 +1,8 @@
-// IFF container parser unit tests.
-//
-// Each test names the reject case, hand-constructs canonical bytes via the
-// `build_beam` helper, and asserts the specific error variant via pattern
-// matching. One per error path; mirrors the rizer-etf decode_unit.rs style.
+//! IFF container parser unit tests.
+//!
+//! Each test names the reject case, hand-constructs canonical bytes via the
+//! `build_beam` helper, and asserts the specific error variant via pattern
+//! matching. One per error path; mirrors the rizer-etf decode_unit.rs style.
 
 use rizer_beam_format::{BeamError, DebugInfo, ParsedBeam};
 

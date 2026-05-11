@@ -1,26 +1,22 @@
-// Real-fixture tests for the IFF container parser.
-//
-// Fixture provenance (reused from crates/rizer-symbols/tests/fixtures/):
-//
-//   test_simple.beam
-//     Erlang module compiled from test_simple.erl. Uses the OTP 28+
-//     long-form AtU8 encoding (32-bit count word is negative; per-atom
-//     lengths use BEAM's variable-length tag-u encoding).
-//
-//   cross_lang_calls_gleam.beam
-//     Erlang module that calls a Gleam module; contains both Erlang-style
-//     and Gleam-style atoms in its atom table. Also uses OTP 28+ long-form
-//     AtU8 encoding.
-//
-// Local fixtures (crates/rizer-beam-format/tests/fixtures/):
-//
-//   elixir_simple.beam
-//     Elixir module compiled from elixir_simple.ex by Elixir 1.19.4 on
-//     OTP 28. Exercises the :elixir_erl Dbgi backend and the DebugInfo::Elixir
-//     variant. Compiled with `ELIXIR_ERL_OPTIONS=+fnu elixirc elixir_simple.ex`.
-//
-// The fixtures are embedded with include_bytes! rather than opened at runtime
-// so tests stay sans-io and work in any working directory.
+//! Real-fixture tests for the IFF container parser.
+//!
+//! Fixture provenance (reused from crates/rizer-symbols/tests/fixtures/):
+//!
+//! - `test_simple.beam`: Erlang module compiled from test_simple.erl. Uses the
+//!   OTP 28+ long-form AtU8 encoding (32-bit count word is negative; per-atom
+//!   lengths use BEAM's variable-length tag-u encoding).
+//! - `cross_lang_calls_gleam.beam`: Erlang module that calls a Gleam module;
+//!   contains both Erlang-style and Gleam-style atoms in its atom table. Also
+//!   uses OTP 28+ long-form AtU8 encoding.
+//!
+//! Local fixtures (`crates/rizer-beam-format/tests/fixtures/`):
+//!
+//! - `elixir_simple.beam`: Elixir module compiled from elixir_simple.ex by
+//!   Elixir 1.19.4 on OTP 28. Exercises the :elixir_erl Dbgi backend and the
+//!   `DebugInfo::Elixir` variant.
+//!
+//! The fixtures are embedded with `include_bytes!` rather than opened at
+//! runtime so tests stay sans-io and work in any working directory.
 
 use rizer_beam_format::{DebugInfo, Export, ParsedBeam};
 

@@ -26,7 +26,12 @@ ADR 0002 it is sans-io.
 
 A `ParsedBeam` value holding a chunk index plus pre-decoded atom
 table, plus a small surface of structural decoders for the chunks
-that carry typed shape:
+that carry typed shape.
+
+**Format probe (ADR 0018).** `pub fn probe(bytes: &[u8]) -> bool`
+checks `bytes[0..4] == b"FOR1"` AND `bytes[8..12] == b"BEAM"`,
+length-guarded (minimum 12 bytes). Byte-level; never allocates;
+reuses the same two-field guard as `ParsedBeam::parse` step 1.
 
 - **IFF container.** `ParsedBeam::parse(&[u8]) -> Result<ParsedBeam,
   BeamError>` validates the `FOR1 / size / BEAM` header, walks

@@ -24,3 +24,25 @@ mod iff;
 pub use chunk::{DebugInfo, Export, Import, LineEntry, LineTable, Local};
 pub use error::{BeamError, EncodeError};
 pub use iff::{ChunkId, ParsedBeam, RawChunk, module_md5_from_chunks};
+
+/// Return `true` if `bytes` looks like a BEAM IFF container.
+///
+/// Checks `bytes[0..4] == b"FOR1"` AND `bytes[8..12] == b"BEAM"`,
+/// length-guarded (minimum probe length: 12 bytes). These are the
+/// two mandatory magic fields in the EA IFF 1985 form header:
+/// `FOR1` at offsets 0-3 and `BEAM` at offsets 8-11 (after the
+/// 4-byte big-endian declared form size at offsets 4-7).
+///
+/// Reference: `lib/compiler/src/beam_asm.erl::build_chunks/1` and
+/// `lib/stdlib/src/beam_lib.erl` in the OTP source tree.
+///
+/// The check is byte-level and never allocates; it reuses the same
+/// two-field guard that `ParsedBeam::parse` performs at step 1.
+///
+/// Per ADR 0018, false positives are bugs. False negatives on inputs
+/// shorter than 12 bytes are acceptable.
+///
+/// This function never panics, even on empty input.
+pub fn probe(bytes: &[u8]) -> bool {
+    bytes.len() >= 12 && &bytes[0..4] == b"FOR1" && &bytes[8..12] == b"BEAM"
+}
