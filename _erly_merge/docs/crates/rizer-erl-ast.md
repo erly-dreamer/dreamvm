@@ -409,6 +409,15 @@ this is; a future release of this crate does not pick them up.
 - **`serde` impls.** The AST is a domain shape, not a wire
   shape. A `rizer-erl-ast-serde` bridge crate is the right
   home; it ships when its scope is nailed down.
+- **`probe(bytes: &[u8]) -> bool`.** ADR 0018 mandates `probe()`
+  on every *file-reading* crate. This crate is not file-reading:
+  its entry point takes a pre-decoded `rizer_etf::Term`, not raw
+  bytes. There is no meaningful byte-level probe because the crate
+  never sees raw bytes. The file-reading path for Dbgi data is
+  `rizer-beam-format` (which does have `probe()`); consumers call
+  `rizer-beam-format::probe` and `rizer-beam-format::parse`, then
+  pass the extracted abstract-code `Term` to this crate's
+  `parse_forms`. Out of domain permanently.
 
 ### Deferred (with engineering reason)
 
