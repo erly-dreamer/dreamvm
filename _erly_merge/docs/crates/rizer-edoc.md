@@ -1,8 +1,8 @@
 # rizer-edoc
 
-Status: candidate
+Status: ready
 Release: v0.1
-Layer: 3 (depends on `rizer-symbols`, `rizer-source`)
+Layer: 3 (std-only; no workspace dependencies)
 
 ## What this crate is
 

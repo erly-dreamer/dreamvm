@@ -577,16 +577,23 @@ see `docs/crates/rizer-behaviours.md` for full scope.
 want to show callback coverage, HCR safety tools that need to
 know whether a code_change callback is present.
 
-### `rizer-edoc`
+### `rizer-edoc` (v0.1 ready)
 
-EDoc comment parser for Erlang. Extracts `%% @doc`,
-`%% @spec`, `%% @type`, `%% @param`, `%% @returns`, and
-`%% @author` tags from Erlang source text and produces a
-structured per-function / per-module documentation value.
-Reference: `lib/edoc/src/` in OTP.
+Legacy EDoc tag scanner for Erlang. Walks `%%` comment
+blocks, recognises `@<tag>` markers (also bare `TODO:`
+shorthand per OTP), and produces a typed `DocSections`
+value with each tag's name + raw body + source line. Closed
+`TagName` enum covers the 22 known tags + `Unknown(String)`
+catch-all; aliases (`return` -> `Returns`, `TODO` -> `Todo`)
+normalised. v0.1 is a scanner, not a renderer: no XHTML /
+Markdown rendering, no macro expansion, no EDoc-spec-grammar
+parsing, no form correlation (consumers do it via line
+proximity). The OTP 27+ `-doc` attribute system is a
+sibling-crate concern (future `rizer-doc-attribute`).
+Reference: `lib/edoc/src/edoc_tags.erl` in OTP. See
+`docs/crates/rizer-edoc.md` for full scope.
 
-**Depends on:** `rizer-source` (source text and spans),
-`rizer-erl-ast` (for correlating doc comments with forms).
+**Depends on:** none -- std-only at the public surface.
 
 **Consumer profile:** documentation generators, code quality
 tools, LSP hover text, doc-completeness linters.
@@ -1261,7 +1268,7 @@ crates. See that section for scope and consumer profiles.
 | `rizer-gleam-cache`            | 2    | 8     | ready (v0.1) |
 | `rizer-core-erlang`            | 3    | 8     | ready (v0.1) |
 | `rizer-behaviours`             | 4    | 8     | ready (v0.1) |
-| `rizer-edoc`                   | 3    | 8     | candidate   |
+| `rizer-edoc`                   | 3    | 8     | ready (v0.1) |
 | `rizer-exdoc`                  | 3    | 8     | anticipated |
 | `rizer-elixir-ast`             | 3    | 8     | anticipated |
 | `rizer-project-lock`           | 4    | 8     | ready (v0.1) |

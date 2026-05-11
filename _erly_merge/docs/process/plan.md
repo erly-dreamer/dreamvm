@@ -32,45 +32,44 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-Next chunk is `rizer-edoc` (Phase 8 anticipated;
-roadmap narrative at line 580 of `02-roadmap.md`). EDoc
-comment parser for Erlang: extracts `%% @doc`,
-`%% @spec`, `%% @type`, `%% @param`, `%% @returns`,
-`%% @author` tags from Erlang source text and produces
-a structured per-function / per-module documentation
-value. Reference: `lib/edoc/src/` in OTP.
-**Deps:** `rizer-source` (source text + spans),
-`rizer-erl-ast` (correlate doc comments with forms) --
-both shipped. **Consumer profile:** doc generators,
-LSP hover text, doc-completeness linters, code quality
-tools.
+Next chunk candidate is `rizer-exdoc` (Phase 8
+anticipated; the Elixir analogue of rizer-edoc, just
+shipped). Same shape: scan `@doc` / `@moduledoc` /
+`@typedoc` / `@spec` module-attribute calls in Elixir
+source via tree-sitter-elixir; produce a typed
+`DocSections` value mirroring rizer-edoc's surface.
+**Deps:** `rizer-source` (Elixir tree-sitter walking).
+**Consumer profile:** Elixir doc generators, LSP hover,
+doc-completeness linters.
 
-Picked over remaining phase-8 anticipated items
-(`rizer-exdoc` is the Elixir analogue and pairs
-naturally as a follow-on once rizer-edoc establishes
-the shared shape; `rizer-elixir-ast` is a larger
-buildout). Erlang-only at v0.1; Elixir analogue lands
-when rizer-edoc's typed shape is settled.
+Alternative candidates if exdoc's shape question (do
+the typed-output shapes line up with rizer-edoc's, or
+do they need their own?) needs more design first:
+`rizer-elixir-ast` (larger buildout; quoted-AST
+representation paralleling rizer-erl-ast), or one of
+the parked phase-9.5 items if their unblock triggers
+have fired.
+
+(Session paused at this point per maintainer request
+after rizer-edoc landed. The next agent picks up cold
+from this Now item.)
 
 ## Last completed
 
-**`rizer-project-lock` shipped (Phase 8 view crate).**
-mix.lock and rebar.lock parsers producing a shared
-typed `Lockfile` (packages + per-dep `PackageSource`
-enum: `Hex` / `Git` / `Unrecognised`). Both surface
-syntaxes encode the same pinned-deps information.
-
-Fresh-eyes review surfaced 4 BLOCKERs + 2 POLISH, all
-landed: rebar3's git-source `{git, Url, {ref, Sha}}`
-3-tuple shape was originally implemented as bare-binary
-ref (no real rebar3 output matches that); rebar3 also
-writes a beta-format bare-list `[{...}, ...].` (no
-`{Vsn, [Deps]}` wrapper) for git-only / path-only
-projects, originally rejected with `NotLockfileTuple`;
-unused `rizer-symbols` dep dropped per pre-1.0
-simplicity; `lib.rs` and scope-doc had `=>` arrow syntax
-for mix.lock when the actual format is keyword-list `:`.
-See *Recent discoveries* for the durable lesson.
+**`rizer-edoc` shipped (Phase 8 scanner crate).**
+Legacy EDoc tag scanner: walks `%%` comment blocks,
+typed `DocSections` with each tag's `TagName` (closed
+22-variant enum + `Unknown`; aliases `return`/`TODO`
+normalised) + raw body + source line.
+`extract_docs(&str) -> DocSections` is total. Std-only
+public surface after the fix sweep dropped two phantom
+deps. Fresh-eyes review caught 2 BLOCKERs + 4 POLISH:
+phantom deps; bare `TODO:` shorthand missing (real
+OTP behaviour per `edoc_tags.erl` line 142); scope-doc
+numbering / heading; vacuous fixture loops; misleading
+fixture header. Implementer-caught bonus during fix
+sweep: greedy whitespace strip after tag separator
+(matching OTP's `scan_tag_lines/7`).
 
 ## Up next
 
@@ -226,18 +225,24 @@ questions are not duplicated here.
 
 ## Recent discoveries
 
-(empty -- the rizer-project-lock review findings (4
-BLOCKERs + 2 POLISH) all landed in the consolidated fix
-sweep. Two findings worth promoting to project-wide
-practice: (1) **fabricated test inputs are a real risk
-for format crates** -- the git-format bug shipped because
-the unit test used a bare-binary ref that no real rebar3
-output contains; pulling a real-instance fixture into the
-unit tests (not just the realfixture corpus) catches this
-class of bug; (2) **rebar3 writes two top-level lock
-formats** -- versioned `{Vsn, [Deps]}` and beta bare-list
-`[{...}, ...]`. Both surface in the wild; v0.1 supports
-both. The lesson generalises to any format-crate buildout
-where the OTP / ecosystem source has multiple legal output
-shapes -- enumerate them up front via real samples, not
-specification reading alone.)
+(empty -- the rizer-edoc review findings (2 BLOCKERs +
+4 POLISH plus the implementer-caught OTP-fidelity bonus)
+all landed. Two findings worth promoting:
+
+(1) **OTP 27+ has migrated stdlib modules from `%% @doc`
+to `-doc(...)` attributes.** lists.erl and gen_server.erl
+in OTP 27+ contain ZERO legacy EDoc tags; the migration
+to `-doc` is real and broad. A `rizer-doc-attribute`
+sibling crate over `Form::WildAttribute { name: "doc" /
+"moduledoc", value, .. }` is the natural follow-on for
+unified-doc reading; lands when a tool builder needs
+both formats at once.
+
+(2) **Bare `TODO:` at line start is a real OTP EDoc
+shorthand** (per `edoc_tags.erl` line 142, not just
+`@TODO`). The first impl missed it; the fix sweep
+implements it verbatim. The lesson generalises: when a
+scope doc cites an OTP file by line range, walking the
+range to inventory ALL pattern-match arms (not just the
+ones the scope doc happens to mention) catches this
+class of omission.)
