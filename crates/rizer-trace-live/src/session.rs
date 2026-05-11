@@ -15,8 +15,9 @@ use rizer_erldist_blocking::Adapter;
 use crate::error::TraceLiveError;
 use crate::limits::{LimitDecision, LimitTracker};
 use crate::recipe::{
-    Recipe, RpcEnvelope, encode_recipe_envelopes, encode_stop_clear_call,
-    encode_trace_port_control_call, encode_trace_port_spec_call, encode_tracer_call,
+    Recipe, RpcEnvelope, encode_receive_match_spec_call, encode_recipe_envelopes,
+    encode_stop_clear_call, encode_trace_port_control_call, encode_trace_port_spec_call,
+    encode_tracer_call,
 };
 
 /// Default per-RPC round-trip timeout used during `trace()` setup.
@@ -39,6 +40,12 @@ pub struct TraceLive<A: Adapter = DistConnection> {
     adapter: A,
     rpc: Rpc,
     peer_info: PeerInfo,
+    /// Whether the sender-discriminator receive match spec has already
+    /// been installed on the remote node for this session. The match
+    /// spec is global per node and idempotent, so we install it at
+    /// most once per `TraceLive` regardless of how many sequential
+    /// `TraceSession`s enable the `recv` flag.
+    recv_match_spec_installed: bool,
 }
 
 impl TraceLive<DistConnection> {
@@ -65,6 +72,7 @@ impl TraceLive<DistConnection> {
             adapter: conn,
             rpc,
             peer_info,
+            recv_match_spec_installed: false,
         })
     }
 }
@@ -81,6 +89,7 @@ impl<A: Adapter> TraceLive<A> {
             adapter,
             rpc,
             peer_info,
+            recv_match_spec_installed: false,
         }
     }
 
@@ -169,7 +178,22 @@ impl<A: Adapter> TraceLive<A> {
             parse_listen_port_reply(&reply)?
         };
 
-        // Step 4: install patterns and process flags.
+        // Step 4a: install the sender-discriminator receive match spec
+        // when the recipe enables the 'receive' flag and we have not
+        // already done so for this TraceLive. The match spec is global
+        // per node (not per-process) and idempotent, so installing it
+        // once per TraceLive is sufficient even across multiple
+        // sequential sessions. See docs/upstream-issues.md
+        // (receive-trace timeout-path disambiguation) for the
+        // motivation.
+        if recipe.flags.recv && !self.recv_match_spec_installed {
+            let env = encode_receive_match_spec_call();
+            let reply = self.run_rpc(env)?;
+            check_trace_pattern_reply(&reply)?;
+            self.recv_match_spec_installed = true;
+        }
+
+        // Step 4b: install patterns and process flags.
         let envelopes = encode_recipe_envelopes(recipe)?;
         for env in envelopes {
             let label = env.label;
@@ -465,6 +489,28 @@ fn drive_pending<A: Adapter>(
     }
 }
 
+/// Check the reply from `erlang:trace_pattern/3`.
+///
+/// A successful call returns a non-negative integer (the count of
+/// matching modules / function patterns updated; for `'receive'` the
+/// OTP 28 implementation returns `1`). An error reply is a 2-tuple
+/// `{error, Reason}`. Any other shape is unexpected.
+fn check_trace_pattern_reply(reply: &Term) -> Result<(), TraceLiveError> {
+    match reply {
+        Term::SmallInteger(_) | Term::Integer(_) => Ok(()),
+        Term::Tuple(elements) if elements.len() >= 2 && atom_eq(&elements[0], "error") => {
+            Err(TraceLiveError::RemoteRefused {
+                call: "erlang:trace_pattern",
+                reason: Box::new(elements[1].clone()),
+            })
+        }
+        _ => Err(TraceLiveError::UnexpectedReply {
+            call: "erlang:trace_pattern",
+            term: Box::new(reply.clone()),
+        }),
+    }
+}
+
 fn check_setup_reply(label: &'static str, reply: &Term) -> Result<(), TraceLiveError> {
     // dbg:tp / dbg:tpl reply: `{ok, [{matched, _Node, N}]}` or
     //   `{error, Reason}` or `{ok, []}` for no-match.
@@ -545,6 +591,46 @@ mod tests {
 
     fn known_atom(s: &str) -> Atom {
         Atom::from_utf8(s.as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn check_trace_pattern_reply_accepts_small_integer() {
+        // erlang:trace_pattern('receive', ..., []) returns 1 on OTP 28.
+        assert!(check_trace_pattern_reply(&Term::SmallInteger(1)).is_ok());
+    }
+
+    #[test]
+    fn check_trace_pattern_reply_accepts_integer() {
+        assert!(check_trace_pattern_reply(&Term::Integer(42)).is_ok());
+    }
+
+    #[test]
+    fn check_trace_pattern_reply_surfaces_error_tuple() {
+        let reply = Term::Tuple(vec![
+            Term::Atom(known_atom("error")),
+            Term::Atom(known_atom("badarg")),
+        ]);
+        let err = check_trace_pattern_reply(&reply).unwrap_err();
+        assert!(matches!(
+            err,
+            TraceLiveError::RemoteRefused {
+                call: "erlang:trace_pattern",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn check_trace_pattern_reply_unexpected_shape() {
+        let reply = Term::Atom(known_atom("wat"));
+        let err = check_trace_pattern_reply(&reply).unwrap_err();
+        assert!(matches!(
+            err,
+            TraceLiveError::UnexpectedReply {
+                call: "erlang:trace_pattern",
+                ..
+            }
+        ));
     }
 
     #[test]

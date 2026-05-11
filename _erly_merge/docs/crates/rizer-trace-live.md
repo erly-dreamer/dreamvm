@@ -294,6 +294,41 @@ pub enum TraceLiveError {
 }
 ```
 
+### Match-spec defaults
+
+Whenever a recipe enables the `recv` (`'receive'`) flag,
+`TraceLive::trace` automatically installs a node-discriminator
+match spec on the remote node before issuing the `dbg:p` call:
+
+```erlang
+erlang:trace_pattern('receive',
+    [{ ['$1', '_', '_'], [], [{message, '$1'}] }],
+    [])
+```
+
+The head pattern `['$1', '_', '_']` captures `[Node, Sender, Msg]`
+(the three receive-head arguments per `dbg.erl:602` / OTP 28) and
+binds `'$1'` to Node. The body action `{message, '$1'}` appends
+Node as the 5th element of the trace tuple:
+`{trace, Pid, 'receive', Msg, Node}`.
+
+For the after-N timeout branch, ERTS passes `am_clock_service` as
+the from-arg; the Node slot surfaces as the atom `clock_service`.
+For real message consumption, Node is the actual node atom (e.g.
+`nonode@nohost` or `node@host`). Consumers distinguish the two
+cases by checking `Node == clock_service AND Msg == timeout`; the
+AND-Msg condition rules out `time_offset` monitor messages, which
+also originate from clock_service but carry a 5-tuple `'CHANGE'`
+payload, not a bare `timeout` atom.
+
+The match spec is global per node and idempotent; it is installed
+at most once per `TraceLive` regardless of how many sequential
+sessions enable the `recv` flag.
+
+The motivation and OTP-level verification are in
+`docs/upstream-issues.md` (receive-trace timeout-path
+disambiguation).
+
 ### Behavioural guarantees
 
 1. **No leaked tracer state on graceful exit.** On

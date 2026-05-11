@@ -333,6 +333,66 @@ pub fn encode_stop_clear_call() -> RpcEnvelope {
     }
 }
 
+/// Encode the `erlang:trace_pattern('receive', MatchSpec, [])` call
+/// that installs the node-discriminator match spec.
+///
+/// This match spec rewrites every `'receive'` trace event to include
+/// the Node atom as the 5th element:
+///
+/// ```erlang
+/// erlang:trace_pattern('receive',
+///     [{ ['$1', '_', '_'], [], [{message, '$1'}] }],
+///     [])
+/// ```
+///
+/// Head pattern `['$1', '_', '_']` captures `[Node, Sender, Msg]`
+/// per `dbg.erl:602` (OTP 28), binding `'$1'` to Node. The body
+/// action `{message, '$1'}` appends Node as the 5th element of the
+/// trace tuple: `{trace, Pid, 'receive', Msg, Node}`.
+///
+/// For the after-N timeout branch, ERTS passes `am_clock_service` as
+/// the from-arg; Node surfaces as the atom `clock_service`. For real
+/// message consumption, Node is the actual node atom (e.g.
+/// `nonode@nohost` or `node@host`). Consumers distinguish the two
+/// cases by checking `Node == clock_service AND Msg == timeout` (the
+/// AND-Msg condition rules out `time_offset` monitor messages which
+/// also originate from clock_service but carry a 5-tuple `'CHANGE'`
+/// message, not a bare `timeout` atom).
+///
+/// The call is global per node (not per-process) and is idempotent:
+/// installing the same spec twice is harmless. See
+/// `docs/upstream-issues.md` for the receive-trace timeout-path
+/// disambiguation context.
+pub fn encode_receive_match_spec_call() -> RpcEnvelope {
+    // Match spec: [{ ['$1', '_', '_'], [], [{message, '$1'}] }]
+    let wildcard = atom_term("_");
+    let dollar_1 = atom_term("$1");
+
+    // Head pattern: list ['$1', '_', '_'] -- binds Node (args[0])
+    let head = list_or_nil(vec![dollar_1.clone(), wildcard.clone(), wildcard]);
+
+    // Guard: [] (none)
+    let guard = Term::Nil;
+
+    // Body: [{message, '$1'}]
+    let message_action = Term::Tuple(vec![atom_term("message"), dollar_1]);
+    let body = list_or_nil(vec![message_action]);
+
+    // One match-spec clause: {Head, Guard, Body}
+    let clause = Term::Tuple(vec![head, guard, body]);
+    let match_spec = list_or_nil(vec![clause]);
+
+    // Flags: [] (no trace-pattern flags; global is the default)
+    let flags = Term::Nil;
+
+    RpcEnvelope {
+        module: atom("erlang"),
+        function: atom("trace_pattern"),
+        args: list_or_nil(vec![atom_term("receive"), match_spec, flags]),
+        label: "erlang:trace_pattern",
+    }
+}
+
 fn encode_pattern(dbg: Atom, pat: &Pattern) -> Result<RpcEnvelope, TraceLiveError> {
     let (function_atom, args, label) = match pat {
         Pattern::Mfa {

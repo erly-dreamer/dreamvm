@@ -15,8 +15,8 @@ use std::time::Duration;
 use rizer_etf::Term;
 use rizer_symbols::{Atom, Pid};
 use rizer_trace_live::_recipe_internals::{
-    encode_recipe_envelopes, encode_stop_clear_call, encode_trace_port_control_call,
-    encode_trace_port_spec_call, encode_tracer_call,
+    encode_receive_match_spec_call, encode_recipe_envelopes, encode_stop_clear_call,
+    encode_trace_port_control_call, encode_trace_port_spec_call, encode_tracer_call,
 };
 use rizer_trace_live::{
     Limits, Pattern, PatternAction, PatternScope, ProcessFlags, ProcessSelector, Recipe,
@@ -481,6 +481,84 @@ fn limits_default_is_safe_pull_with_no_caps() {
     assert_eq!(d.max_events, None);
     assert_eq!(d.max_duration, None);
     d.validate().unwrap();
+}
+
+#[test]
+fn encode_receive_match_spec_call_shape() {
+    // erlang:trace_pattern('receive',
+    //     [{ ['$1', '_', '_'], [], [{message, '$1'}] }],
+    //     [])
+    // Head pattern binds Node (args[0]); after install, the 5th element
+    // of the receive-trace tuple is the Node atom. For the after-N timeout
+    // branch, Node == clock_service; for real receives, Node is the actual
+    // node atom.
+    let env = encode_receive_match_spec_call();
+    assert_eq!(env.module.as_str(), "erlang");
+    assert_eq!(env.function.as_str(), "trace_pattern");
+    assert_eq!(env.label, "erlang:trace_pattern");
+
+    // Args should be a list of 3: ['receive', MatchSpec, []]
+    let args_elements = match &env.args {
+        Term::List { elements, tail } => {
+            assert!(matches!(tail.as_ref(), Term::Nil));
+            elements.clone()
+        }
+        other => panic!("expected list args, got {other:?}"),
+    };
+    assert_eq!(args_elements.len(), 3, "three args: atom, spec, flags");
+
+    // First arg: atom 'receive'
+    assert_eq!(args_elements[0], atom_term("receive"));
+
+    // Third arg: [] (no flags)
+    assert_eq!(args_elements[2], Term::Nil);
+
+    // Second arg: the match spec -- one-element list
+    let spec_elements = match &args_elements[1] {
+        Term::List { elements, tail } => {
+            assert!(matches!(tail.as_ref(), Term::Nil));
+            elements.clone()
+        }
+        other => panic!("expected spec list, got {other:?}"),
+    };
+    assert_eq!(spec_elements.len(), 1, "one clause in the match spec");
+
+    // The single clause is a 3-tuple {Head, Guard, Body}
+    let clause_elements = match &spec_elements[0] {
+        Term::Tuple(els) => els.clone(),
+        other => panic!("expected tuple clause, got {other:?}"),
+    };
+    assert_eq!(clause_elements.len(), 3);
+
+    // Head: list ['$1', '_', '_'] -- binds Node (args[0])
+    let head_elements = match &clause_elements[0] {
+        Term::List { elements, tail } => {
+            assert!(matches!(tail.as_ref(), Term::Nil));
+            elements.clone()
+        }
+        other => panic!("expected head list, got {other:?}"),
+    };
+    assert_eq!(head_elements.len(), 3);
+    assert_eq!(head_elements[0], atom_term("$1")); // Node bound to '$1'
+    assert_eq!(head_elements[1], atom_term("_")); // Sender (ignored)
+    assert_eq!(head_elements[2], atom_term("_")); // Msg (ignored in head)
+
+    // Guard: []
+    assert_eq!(clause_elements[1], Term::Nil);
+
+    // Body: [{message, '$1'}]
+    let body_elements = match &clause_elements[2] {
+        Term::List { elements, tail } => {
+            assert!(matches!(tail.as_ref(), Term::Nil));
+            elements.clone()
+        }
+        other => panic!("expected body list, got {other:?}"),
+    };
+    assert_eq!(body_elements.len(), 1);
+    assert_eq!(
+        body_elements[0],
+        Term::Tuple(vec![atom_term("message"), atom_term("$1")])
+    );
 }
 
 #[test]

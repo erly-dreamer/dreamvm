@@ -80,8 +80,9 @@ pub use session::{StopReason, TraceLive, TraceSession, TraceSummary};
 #[doc(hidden)]
 pub mod _recipe_internals {
     pub use crate::recipe::{
-        RpcEnvelope, encode_recipe_envelopes, encode_stop_clear_call,
-        encode_trace_port_control_call, encode_trace_port_spec_call, encode_tracer_call,
+        RpcEnvelope, encode_receive_match_spec_call, encode_recipe_envelopes,
+        encode_stop_clear_call, encode_trace_port_control_call, encode_trace_port_spec_call,
+        encode_tracer_call,
     };
 }
 
