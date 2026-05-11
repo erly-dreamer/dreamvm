@@ -14,7 +14,7 @@ use std::rc::Rc;
 use rizer_erldist::DistMessage;
 use rizer_etf::Term;
 use rizer_otp_harness::mock::{MockAdapter, atom_term, mock_peer_info, mock_rpc};
-use rizer_system_info::{
+use rizer_system_info_live::{
     MemoryType, StatisticsKey, SystemFlag, SystemInfoKey, SystemInfoLive, SystemInfoLiveError,
 };
 

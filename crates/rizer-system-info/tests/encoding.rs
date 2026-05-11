@@ -7,13 +7,11 @@
 use rizer_etf::Term;
 use rizer_symbols::Atom;
 use rizer_system_info::{
-    _internals::{
-        RpcEnvelope, encode_memory_call, encode_memory_one_call, encode_nodes_call,
-        encode_nodes_filtered_call, encode_nodes_with_info_call, encode_statistics_call,
-        encode_system_flag_call, encode_system_info_call,
-    },
     MemoryType, MicrostateAccountingAction, MultiSchedulingBlockState, NodeFilter,
-    NodesInfoOptions, StatisticsKey, SystemFlag, SystemInfoKey,
+    NodesInfoOptions, RpcEnvelope, StatisticsKey, SystemFlag, SystemInfoKey, encode_memory_call,
+    encode_memory_one_call, encode_nodes_call, encode_nodes_filtered_call,
+    encode_nodes_with_info_call, encode_statistics_call, encode_system_flag_call,
+    encode_system_info_call,
 };
 
 // ---------------------------------------------------------------------------

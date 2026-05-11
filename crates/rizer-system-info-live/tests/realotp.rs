@@ -22,7 +22,7 @@
 //! - `statistics(RunQueue)` -> assert `Integer(_)`.
 
 use rizer_otp_harness::{OtpFixture, OtpNodeSpec, expected_otp_release};
-use rizer_system_info::{
+use rizer_system_info_live::{
     NodeFilter, NodesInfoOptions, StatisticsKey, StatisticsValue, SystemFlag, SystemFlagPrevious,
     SystemInfoKey, SystemInfoLive, SystemInfoValue,
 };

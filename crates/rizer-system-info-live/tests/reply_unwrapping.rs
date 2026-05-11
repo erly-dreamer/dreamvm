@@ -13,7 +13,7 @@ use rizer_otp_harness::mock::{MockError, atom_term, extract_alias, mock_peer_inf
 use rizer_rpc::{LocalCaller, Rpc};
 use rizer_symbols::{NodeName, Pid, Ref};
 
-use rizer_system_info::{
+use rizer_system_info_live::{
     Adapter, StatisticsKey, SystemFlag, SystemInfoKey, SystemInfoLive, SystemInfoLiveError,
 };
 

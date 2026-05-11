@@ -3,28 +3,21 @@
 use std::time::{Duration, Instant};
 
 use rizer_erldist::{DistEvent, DistMessage, HandshakeIdentity, PeerInfo};
-use rizer_erldist_blocking::{ConnectOptions, DistConnection};
+use rizer_erldist_blocking::{Adapter, ConnectOptions, DistConnection};
 use rizer_etf::Term;
 use rizer_rpc::{LocalCaller, PendingId, Rpc, Status};
 use rizer_symbols::NodeName;
-
-use crate::decoding::{
-    apply_system_info_value, parse_memory_one_reply, parse_memory_reply, parse_nodes_reply,
-    parse_nodes_with_info_reply, parse_statistics_reply, parse_system_flag_reply,
-    parse_system_info_reply,
-};
-use crate::encoding::{
-    RpcEnvelope, encode_memory_call, encode_memory_one_call, encode_nodes_call,
+use rizer_system_info::{
+    MemorySnapshot, MemoryType, NodeFilter, NodeInfo, NodesInfoOptions, RpcEnvelope, StatisticsKey,
+    StatisticsValue, SystemFlag, SystemFlagPrevious, SystemInfo, SystemInfoKey, SystemInfoValue,
+    apply_system_info_value, encode_memory_call, encode_memory_one_call, encode_nodes_call,
     encode_nodes_filtered_call, encode_nodes_with_info_call, encode_statistics_call,
-    encode_system_flag_call, encode_system_info_call,
+    encode_system_flag_call, encode_system_info_call, parse_memory_one_reply, parse_memory_reply,
+    parse_nodes_reply, parse_nodes_with_info_reply, parse_statistics_reply,
+    parse_system_flag_reply, parse_system_info_reply,
 };
+
 use crate::error::SystemInfoLiveError;
-use crate::keys::SystemFlagPrevious;
-use crate::keys::{
-    MemoryType, NodeFilter, NodesInfoOptions, StatisticsKey, SystemFlag, SystemInfoKey,
-};
-use crate::types::{MemorySnapshot, NodeInfo, StatisticsValue, SystemInfo, SystemInfoValue};
-use rizer_erldist_blocking::Adapter;
 
 pub(crate) const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -110,7 +103,7 @@ impl<A: Adapter> SystemInfoLive<A> {
     ) -> Result<SystemInfoValue, SystemInfoLiveError> {
         let env = encode_system_info_call(key);
         let reply = self.run_rpc(env)?;
-        parse_system_info_reply(reply, key, "erlang:system_info")
+        parse_system_info_reply(reply, key, "erlang:system_info").map_err(Into::into)
     }
 
     /// Query `erlang:system_info/1` for multiple keys, assembling a [`SystemInfo`].
@@ -144,7 +137,7 @@ impl<A: Adapter> SystemInfoLive<A> {
     ) -> Result<StatisticsValue, SystemInfoLiveError> {
         let env = encode_statistics_call(key);
         let reply = self.run_rpc(env)?;
-        parse_statistics_reply(reply, key, "erlang:statistics")
+        parse_statistics_reply(reply, key, "erlang:statistics").map_err(Into::into)
     }
 
     // ----- memory -----
@@ -158,7 +151,7 @@ impl<A: Adapter> SystemInfoLive<A> {
     pub fn memory(&mut self) -> Result<MemorySnapshot, SystemInfoLiveError> {
         let env = encode_memory_call();
         let reply = self.run_rpc(env)?;
-        parse_memory_reply(reply, "erlang:memory")
+        parse_memory_reply(reply, "erlang:memory").map_err(Into::into)
     }
 
     /// Query `erlang:memory(Type)` for a single memory category.
@@ -169,7 +162,7 @@ impl<A: Adapter> SystemInfoLive<A> {
     pub fn memory_one(&mut self, ty: MemoryType) -> Result<u64, SystemInfoLiveError> {
         let env = encode_memory_one_call(ty);
         let reply = self.run_rpc(env)?;
-        parse_memory_one_reply(reply, ty, "erlang:memory")
+        parse_memory_one_reply(reply, ty, "erlang:memory").map_err(Into::into)
     }
 
     // ----- nodes -----
@@ -180,7 +173,7 @@ impl<A: Adapter> SystemInfoLive<A> {
     pub fn nodes(&mut self) -> Result<Vec<NodeName>, SystemInfoLiveError> {
         let env = encode_nodes_call();
         let reply = self.run_rpc(env)?;
-        parse_nodes_reply(reply, "erlang:nodes")
+        parse_nodes_reply(reply, "erlang:nodes").map_err(Into::into)
     }
 
     /// Query `erlang:nodes(Filter)` -- filtered node list.
@@ -192,7 +185,7 @@ impl<A: Adapter> SystemInfoLive<A> {
     ) -> Result<Vec<NodeName>, SystemInfoLiveError> {
         let env = encode_nodes_filtered_call(&filter);
         let reply = self.run_rpc(env)?;
-        parse_nodes_reply(reply, "erlang:nodes")
+        parse_nodes_reply(reply, "erlang:nodes").map_err(Into::into)
     }
 
     /// Query `erlang:nodes(Filters, Options)` -- filtered node list with per-node info.
@@ -205,7 +198,7 @@ impl<A: Adapter> SystemInfoLive<A> {
     ) -> Result<Vec<NodeInfo>, SystemInfoLiveError> {
         let env = encode_nodes_with_info_call(&filter, &opts);
         let reply = self.run_rpc(env)?;
-        parse_nodes_with_info_reply(reply, &filter, &opts, "erlang:nodes")
+        parse_nodes_with_info_reply(reply, &filter, &opts, "erlang:nodes").map_err(Into::into)
     }
 
     // ----- system_flag -----
@@ -223,7 +216,7 @@ impl<A: Adapter> SystemInfoLive<A> {
     ) -> Result<SystemFlagPrevious, SystemInfoLiveError> {
         let env = encode_system_flag_call(&flag);
         let reply = self.run_rpc(env)?;
-        parse_system_flag_reply(reply, &flag, "erlang:system_flag")
+        parse_system_flag_reply(reply, &flag, "erlang:system_flag").map_err(Into::into)
     }
 
     // ----- convenience -----
@@ -237,8 +230,8 @@ impl<A: Adapter> SystemInfoLive<A> {
             SystemInfoValue::UnsignedInteger(n) => Ok(n as u32),
             _other => Err(SystemInfoLiveError::DecodeKey {
                 call: "erlang:system_info",
-                key: crate::error::ErrorKey::SystemInfo(SystemInfoKey::SchedulersOnline),
-                got: crate::error::TermDescription::OtherShape,
+                key: rizer_system_info::ErrorKey::SystemInfo(SystemInfoKey::SchedulersOnline),
+                got: rizer_system_info::TermDescription::OtherShape,
             }),
         }
     }

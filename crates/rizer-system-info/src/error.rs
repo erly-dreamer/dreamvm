@@ -1,8 +1,12 @@
-//! Error type for the live system-info wrapper.
+//! Error type for the sans-io system-info codec.
+//!
+//! Per ADR 0017, the sans-io error captures the codec-side failure
+//! modes (decoder shape mismatches, encode-side RPC failures). The
+//! live drive loop's failure modes (Connect, Adapter, RpcTimeout,
+//! NodeDown) live in
+//! `rizer_system_info_live::SystemInfoLiveError`, which wraps this
+//! type via `From<SystemInfoError>`.
 
-use std::error::Error as StdError;
-
-use rizer_erldist_blocking::DistBlockingError;
 use rizer_etf::Term;
 use rizer_rpc::RpcEncodeError;
 
@@ -71,7 +75,9 @@ pub(crate) fn describe_term(t: &Term) -> TermDescription {
 
 /// Identifies which key family produced a decode error.
 ///
-/// Cheap to clone; carried inside `SystemInfoLiveError::DecodeKey`.
+/// Cheap to clone; carried inside `SystemInfoError::DecodeKey`
+/// (and the live wrapping `SystemInfoLiveError::DecodeKey`
+/// downstream in `rizer-system-info-live`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ErrorKey {
     /// Error decoding a `system_info` key.
@@ -87,23 +93,16 @@ pub enum ErrorKey {
 }
 
 // ---------------------------------------------------------------------------
-// SystemInfoLiveError
+// SystemInfoError
 // ---------------------------------------------------------------------------
 
-/// Errors returned by [`SystemInfoLive`](crate::SystemInfoLive).
+/// Errors returned by the sans-io codec for the system-info BIF family.
+///
+/// Covers the three codec-side failure modes. The live drive loop's
+/// failure modes (Connect, Adapter, RpcTimeout, NodeDown) live in
+/// `rizer_system_info_live::SystemInfoLiveError`, which wraps this type.
 #[derive(Debug, thiserror::Error)]
-pub enum SystemInfoLiveError {
-    /// Connect / dist-handshake failure during
-    /// [`SystemInfoLive::connect`](crate::SystemInfoLive::connect).
-    #[error("dist connect failed: {0}")]
-    Connect(#[source] DistBlockingError),
-
-    /// Mid-call control-plane error from the underlying [`Adapter`].
-    ///
-    /// [`Adapter`]: crate::Adapter
-    #[error("control-plane adapter failed: {0}")]
-    Adapter(#[source] Box<dyn StdError + Send + Sync>),
-
+pub enum SystemInfoError {
     /// RPC reply was an unexpected shape (e.g. `{badrpc, {EXIT, _}}` from
     /// a `badarg` for an unknown or unsupported key).
     #[error("unexpected reply to {call}: {term:?}")]
@@ -130,25 +129,11 @@ pub enum SystemInfoLiveError {
     /// `creation == 0`, which the wire layer never produces).
     #[error("rpc encode failed: {0}")]
     RpcEncode(#[source] RpcEncodeError),
-
-    /// Round-trip exceeded the per-call timeout.
-    #[error("rpc round-trip timed out for {call}")]
-    RpcTimeout {
-        /// The remote call we were waiting for.
-        call: &'static str,
-    },
-
-    /// Dist channel closed before the reply arrived.
-    #[error("dist channel went down before {call} completed")]
-    NodeDown {
-        /// The remote call we were waiting for.
-        call: &'static str,
-    },
 }
 
-impl From<RpcEncodeError> for SystemInfoLiveError {
+impl From<RpcEncodeError> for SystemInfoError {
     fn from(e: RpcEncodeError) -> Self {
-        SystemInfoLiveError::RpcEncode(e)
+        SystemInfoError::RpcEncode(e)
     }
 }
 
@@ -167,7 +152,7 @@ mod tests {
 
     #[test]
     fn unexpected_reply_displays_call_name() {
-        let err = SystemInfoLiveError::UnexpectedReply {
+        let err = SystemInfoError::UnexpectedReply {
             call: "erlang:system_info",
             term: Box::new(Term::Atom(known_atom("nope"))),
         };
@@ -177,7 +162,7 @@ mod tests {
 
     #[test]
     fn decode_key_displays_key_and_call() {
-        let err = SystemInfoLiveError::DecodeKey {
+        let err = SystemInfoError::DecodeKey {
             call: "erlang:system_info",
             key: ErrorKey::SystemInfo(SystemInfoKey::OtpRelease),
             got: TermDescription::Atom("garbage".to_owned()),
@@ -190,39 +175,8 @@ mod tests {
     #[test]
     fn rpc_encode_from_impl() {
         let inner = RpcEncodeError::InvalidLocalCreation { creation: 0 };
-        let err = SystemInfoLiveError::from(inner);
-        assert!(matches!(err, SystemInfoLiveError::RpcEncode(_)));
-    }
-
-    #[test]
-    fn rpc_timeout_displays_call_name() {
-        let err = SystemInfoLiveError::RpcTimeout {
-            call: "erlang:statistics",
-        };
-        assert!(err.to_string().contains("erlang:statistics"));
-    }
-
-    #[test]
-    fn node_down_displays_call_name() {
-        let err = SystemInfoLiveError::NodeDown {
-            call: "erlang:memory",
-        };
-        assert!(err.to_string().contains("erlang:memory"));
-    }
-
-    #[test]
-    fn adapter_error_wraps_box() {
-        #[derive(Debug)]
-        struct MockErr;
-        impl std::fmt::Display for MockErr {
-            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                write!(f, "mock adapter failure")
-            }
-        }
-        impl std::error::Error for MockErr {}
-
-        let err = SystemInfoLiveError::Adapter(Box::new(MockErr));
-        assert!(err.to_string().contains("mock adapter failure"));
+        let err = SystemInfoError::from(inner);
+        assert!(matches!(err, SystemInfoError::RpcEncode(_)));
     }
 
     #[test]
@@ -250,7 +204,7 @@ mod tests {
 
     #[test]
     fn decode_key_statistics_displays() {
-        let err = SystemInfoLiveError::DecodeKey {
+        let err = SystemInfoError::DecodeKey {
             call: "erlang:statistics",
             key: ErrorKey::Statistics(StatisticsKey::RunQueue),
             got: TermDescription::Atom("bad".to_owned()),
@@ -262,7 +216,7 @@ mod tests {
 
     #[test]
     fn decode_key_memory_displays() {
-        let err = SystemInfoLiveError::DecodeKey {
+        let err = SystemInfoError::DecodeKey {
             call: "erlang:memory",
             key: ErrorKey::Memory(MemoryType::Total),
             got: TermDescription::OtherShape,

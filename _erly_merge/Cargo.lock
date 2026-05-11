@@ -1714,6 +1714,17 @@ dependencies = [
 name = "rizer-system-info"
 version = "0.0.0"
 dependencies = [
+ "rizer-erldist",
+ "rizer-etf",
+ "rizer-rpc",
+ "rizer-symbols",
+ "thiserror",
+]
+
+[[package]]
+name = "rizer-system-info-live"
+version = "0.0.0"
+dependencies = [
  "rizer-epmd-blocking",
  "rizer-erldist",
  "rizer-erldist-blocking",
@@ -1721,6 +1732,7 @@ dependencies = [
  "rizer-otp-harness",
  "rizer-rpc",
  "rizer-symbols",
+ "rizer-system-info",
  "thiserror",
 ]
 

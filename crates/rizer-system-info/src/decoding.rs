@@ -12,7 +12,7 @@
 use rizer_etf::{BigInt, Sign, Term};
 use rizer_symbols::NodeName;
 
-use crate::error::{ErrorKey, SystemInfoLiveError, TermDescription, describe_term};
+use crate::error::{ErrorKey, SystemInfoError, TermDescription, describe_term};
 use crate::keys::{
     MemoryType, NodeFilter, NodesInfoOptions, StatisticsKey, SystemFlag, SystemInfoKey,
 };
@@ -33,7 +33,7 @@ pub fn parse_system_info_reply(
     term: Term,
     key: SystemInfoKey,
     call: &'static str,
-) -> Result<SystemInfoValue, SystemInfoLiveError> {
+) -> Result<SystemInfoValue, SystemInfoError> {
     match key {
         // String keys
         SystemInfoKey::SystemVersion
@@ -91,7 +91,7 @@ pub fn parse_system_info_reply(
                 "emu" => EmuFlavor::Emu,
                 "jit" => EmuFlavor::Jit,
                 other => {
-                    return Err(SystemInfoLiveError::DecodeKey {
+                    return Err(SystemInfoError::DecodeKey {
                         call,
                         key: ErrorKey::SystemInfo(key),
                         got: TermDescription::Atom(other.to_owned()),
@@ -129,7 +129,7 @@ pub fn parse_system_info_reply(
                 "final" => TimeOffset::Final,
                 "volatile" => TimeOffset::Volatile,
                 other => {
-                    return Err(SystemInfoLiveError::DecodeKey {
+                    return Err(SystemInfoError::DecodeKey {
                         call,
                         key: ErrorKey::SystemInfo(key),
                         got: TermDescription::Atom(other.to_owned()),
@@ -147,7 +147,7 @@ pub fn parse_system_info_reply(
                 "single_time_warp" => TimeWarpMode::SingleTimeWarp,
                 "multi_time_warp" => TimeWarpMode::MultiTimeWarp,
                 other => {
-                    return Err(SystemInfoLiveError::DecodeKey {
+                    return Err(SystemInfoError::DecodeKey {
                         call,
                         key: ErrorKey::SystemInfo(key),
                         got: TermDescription::Atom(other.to_owned()),
@@ -173,7 +173,7 @@ fn decode_build_kind(
     s: &str,
     key: SystemInfoKey,
     call: &'static str,
-) -> Result<BuildKind, SystemInfoLiveError> {
+) -> Result<BuildKind, SystemInfoError> {
     match s {
         "opt" => Ok(BuildKind::Opt),
         "debug" => Ok(BuildKind::Debug),
@@ -182,7 +182,7 @@ fn decode_build_kind(
         "gprof" => Ok(BuildKind::Gprof),
         "lcnt" => Ok(BuildKind::Lcnt),
         "frmptr" => Ok(BuildKind::Frmptr),
-        other => Err(SystemInfoLiveError::DecodeKey {
+        other => Err(SystemInfoError::DecodeKey {
             call,
             key: ErrorKey::SystemInfo(key),
             got: TermDescription::Atom(other.to_owned()),
@@ -191,11 +191,7 @@ fn decode_build_kind(
 }
 
 /// Apply a decoded `SystemInfoValue` to a `SystemInfo` struct.
-pub(crate) fn apply_system_info_value(
-    info: &mut SystemInfo,
-    key: SystemInfoKey,
-    val: SystemInfoValue,
-) {
+pub fn apply_system_info_value(info: &mut SystemInfo, key: SystemInfoKey, val: SystemInfoValue) {
     match key {
         SystemInfoKey::SystemVersion => {
             if let SystemInfoValue::String(s) = val {
@@ -404,7 +400,7 @@ pub fn parse_statistics_reply(
     term: Term,
     key: StatisticsKey,
     call: &'static str,
-) -> Result<StatisticsValue, SystemInfoLiveError> {
+) -> Result<StatisticsValue, SystemInfoError> {
     match key {
         // Single integer
         StatisticsKey::RunQueue
@@ -497,10 +493,10 @@ pub fn parse_statistics_reply(
 pub fn parse_memory_reply(
     term: Term,
     call: &'static str,
-) -> Result<MemorySnapshot, SystemInfoLiveError> {
+) -> Result<MemorySnapshot, SystemInfoError> {
     let elems =
         expect_list_ref(&term, ErrorKey::Memory(MemoryType::Total), call).map_err(|_| {
-            SystemInfoLiveError::UnexpectedReply {
+            SystemInfoError::UnexpectedReply {
                 call,
                 term: Box::new(term.clone()),
             }
@@ -509,7 +505,7 @@ pub fn parse_memory_reply(
     for e in elems {
         let tup =
             expect_tuple_ref(e, 2, ErrorKey::Memory(MemoryType::Total), call).map_err(|_| {
-                SystemInfoLiveError::UnexpectedReply {
+                SystemInfoError::UnexpectedReply {
                     call,
                     term: Box::new(e.clone()),
                 }
@@ -517,7 +513,7 @@ pub fn parse_memory_reply(
         let key_atom = match &tup[0] {
             Term::Atom(a) => a.as_str().to_owned(),
             _ => {
-                return Err(SystemInfoLiveError::UnexpectedReply {
+                return Err(SystemInfoError::UnexpectedReply {
                     call,
                     term: Box::new(e.clone()),
                 });
@@ -545,7 +541,7 @@ pub fn parse_memory_one_reply(
     term: Term,
     ty: MemoryType,
     call: &'static str,
-) -> Result<u64, SystemInfoLiveError> {
+) -> Result<u64, SystemInfoError> {
     expect_nonneg_integer(&term, ErrorKey::Memory(ty), call)
 }
 
@@ -556,15 +552,12 @@ pub fn parse_memory_one_reply(
 /// Parse the reply from `erlang:nodes/0` or `erlang:nodes(Filter)`.
 ///
 /// Returns a list of `NodeName` values.
-pub fn parse_nodes_reply(
-    term: Term,
-    call: &'static str,
-) -> Result<Vec<NodeName>, SystemInfoLiveError> {
+pub fn parse_nodes_reply(term: Term, call: &'static str) -> Result<Vec<NodeName>, SystemInfoError> {
     match &term {
         Term::Nil => return Ok(Vec::new()),
         Term::List { .. } => {}
         _ => {
-            return Err(SystemInfoLiveError::UnexpectedReply {
+            return Err(SystemInfoError::UnexpectedReply {
                 call,
                 term: Box::new(term),
             });
@@ -579,7 +572,7 @@ pub fn parse_nodes_reply(
         let a = match e {
             Term::Atom(a) => a.as_str(),
             other => {
-                return Err(SystemInfoLiveError::DecodeKey {
+                return Err(SystemInfoError::DecodeKey {
                     call,
                     key: ErrorKey::Nodes,
                     got: describe_term(other),
@@ -589,7 +582,7 @@ pub fn parse_nodes_reply(
         match NodeName::parse(a) {
             Ok(n) => names.push(n),
             Err(_) => {
-                return Err(SystemInfoLiveError::DecodeKey {
+                return Err(SystemInfoError::DecodeKey {
                     call,
                     key: ErrorKey::Nodes,
                     got: TermDescription::Atom(a.to_owned()),
@@ -607,12 +600,12 @@ pub fn parse_nodes_with_info_reply(
     _filter: &NodeFilter,
     opts: &NodesInfoOptions,
     call: &'static str,
-) -> Result<Vec<NodeInfo>, SystemInfoLiveError> {
+) -> Result<Vec<NodeInfo>, SystemInfoError> {
     match &term {
         Term::Nil => return Ok(Vec::new()),
         Term::List { .. } => {}
         _ => {
-            return Err(SystemInfoLiveError::UnexpectedReply {
+            return Err(SystemInfoError::UnexpectedReply {
                 call,
                 term: Box::new(term),
             });
@@ -627,7 +620,7 @@ pub fn parse_nodes_with_info_reply(
         let tup = match e {
             Term::Tuple(t) if t.len() == 2 => t,
             other => {
-                return Err(SystemInfoLiveError::UnexpectedReply {
+                return Err(SystemInfoError::UnexpectedReply {
                     call,
                     term: Box::new(other.clone()),
                 });
@@ -636,7 +629,7 @@ pub fn parse_nodes_with_info_reply(
         let node_atom = match &tup[0] {
             Term::Atom(a) => a.as_str(),
             other => {
-                return Err(SystemInfoLiveError::DecodeKey {
+                return Err(SystemInfoError::DecodeKey {
                     call,
                     key: ErrorKey::Nodes,
                     got: describe_term(other),
@@ -646,7 +639,7 @@ pub fn parse_nodes_with_info_reply(
         let name = match NodeName::parse(node_atom) {
             Ok(n) => n,
             Err(_) => {
-                return Err(SystemInfoLiveError::DecodeKey {
+                return Err(SystemInfoError::DecodeKey {
                     call,
                     key: ErrorKey::Nodes,
                     got: TermDescription::Atom(node_atom.to_owned()),
@@ -677,7 +670,7 @@ pub fn parse_nodes_with_info_reply(
                         "this" => NodeTypeInfo::This,
                         "known" => NodeTypeInfo::Known,
                         other => {
-                            return Err(SystemInfoLiveError::DecodeKey {
+                            return Err(SystemInfoError::DecodeKey {
                                 call,
                                 key: ErrorKey::Nodes,
                                 got: TermDescription::Atom(other.to_owned()),
@@ -711,7 +704,7 @@ pub fn parse_system_flag_reply(
     term: Term,
     flag: &SystemFlag,
     call: &'static str,
-) -> Result<SystemFlagPrevious, SystemInfoLiveError> {
+) -> Result<SystemFlagPrevious, SystemInfoError> {
     let flag_name = flag.flag_name();
     match flag {
         SystemFlag::SchedulerWallTime(_) | SystemFlag::MicrostateAccounting(_) => {
@@ -727,7 +720,7 @@ pub fn parse_system_flag_reply(
                 "disabled" => MultiSchedulingState::Disabled,
                 "enabled" => MultiSchedulingState::Enabled,
                 other => {
-                    return Err(SystemInfoLiveError::DecodeKey {
+                    return Err(SystemInfoError::DecodeKey {
                         call,
                         key: ErrorKey::SystemFlag(flag_name),
                         got: TermDescription::Atom(other.to_owned()),
@@ -744,7 +737,7 @@ pub fn parse_system_flag_reply(
             // Previous value is an unsigned integer.
             let n = expect_nonneg_integer(&term, ErrorKey::SystemFlag(flag_name), call)?;
             if n > u32::MAX as u64 {
-                return Err(SystemInfoLiveError::DecodeKey {
+                return Err(SystemInfoError::DecodeKey {
                     call,
                     key: ErrorKey::SystemFlag(flag_name),
                     got: TermDescription::Integer(n as i64),
@@ -763,10 +756,10 @@ fn expect_atom_str<'a>(
     t: &'a Term,
     key: ErrorKey,
     call: &'static str,
-) -> Result<&'a str, SystemInfoLiveError> {
+) -> Result<&'a str, SystemInfoError> {
     match t {
         Term::Atom(a) => Ok(a.as_str()),
-        other => Err(SystemInfoLiveError::DecodeKey {
+        other => Err(SystemInfoError::DecodeKey {
             call,
             key,
             got: describe_term(other),
@@ -774,11 +767,11 @@ fn expect_atom_str<'a>(
     }
 }
 
-fn expect_bool(t: &Term, key: ErrorKey, call: &'static str) -> Result<bool, SystemInfoLiveError> {
+fn expect_bool(t: &Term, key: ErrorKey, call: &'static str) -> Result<bool, SystemInfoError> {
     match t {
         Term::Atom(a) if a.as_str() == "true" => Ok(true),
         Term::Atom(a) if a.as_str() == "false" => Ok(false),
-        other => Err(SystemInfoLiveError::DecodeKey {
+        other => Err(SystemInfoError::DecodeKey {
             call,
             key,
             got: describe_term(other),
@@ -790,17 +783,17 @@ pub(crate) fn expect_nonneg_integer(
     t: &Term,
     key: ErrorKey,
     call: &'static str,
-) -> Result<u64, SystemInfoLiveError> {
+) -> Result<u64, SystemInfoError> {
     match t {
         // SmallInteger is u8, always non-negative.
         Term::SmallInteger(n) => Ok(*n as u64),
         Term::Integer(n) if *n >= 0 => Ok(*n as u64),
-        Term::Integer(n) => Err(SystemInfoLiveError::DecodeKey {
+        Term::Integer(n) => Err(SystemInfoError::DecodeKey {
             call,
             key,
             got: TermDescription::Integer(*n as i64),
         }),
-        other => Err(SystemInfoLiveError::DecodeKey {
+        other => Err(SystemInfoError::DecodeKey {
             call,
             key,
             got: describe_term(other),
@@ -808,7 +801,7 @@ pub(crate) fn expect_nonneg_integer(
     }
 }
 
-fn expect_integer(t: &Term, key: ErrorKey, call: &'static str) -> Result<i64, SystemInfoLiveError> {
+fn expect_integer(t: &Term, key: ErrorKey, call: &'static str) -> Result<i64, SystemInfoError> {
     match t {
         Term::SmallInteger(n) => Ok(*n as i64),
         Term::Integer(n) => Ok(*n as i64),
@@ -817,12 +810,12 @@ fn expect_integer(t: &Term, key: ErrorKey, call: &'static str) -> Result<i64, Sy
         // `erts/emulator/beam/erl_node_tables.h:141`, `Uint32`) encode as
         // BigInt when the magnitude exceeds i32::MAX. Try to fit in i64;
         // surface as DecodeKey if the value is too large.
-        Term::BigInt(b) => bigint_to_i64(b).ok_or_else(|| SystemInfoLiveError::DecodeKey {
+        Term::BigInt(b) => bigint_to_i64(b).ok_or_else(|| SystemInfoError::DecodeKey {
             call,
             key: key.clone(),
             got: describe_term(t),
         }),
-        other => Err(SystemInfoLiveError::DecodeKey {
+        other => Err(SystemInfoError::DecodeKey {
             call,
             key,
             got: describe_term(other),
@@ -862,11 +855,11 @@ fn expect_list_ref<'a>(
     t: &'a Term,
     key: ErrorKey,
     call: &'static str,
-) -> Result<&'a [Term], SystemInfoLiveError> {
+) -> Result<&'a [Term], SystemInfoError> {
     match t {
         Term::Nil => Ok(&[]),
         Term::List { elements, .. } => Ok(elements.as_slice()),
-        other => Err(SystemInfoLiveError::DecodeKey {
+        other => Err(SystemInfoError::DecodeKey {
             call,
             key,
             got: describe_term(other),
@@ -879,10 +872,10 @@ fn expect_tuple_ref<'a>(
     arity: usize,
     key: ErrorKey,
     call: &'static str,
-) -> Result<&'a [Term], SystemInfoLiveError> {
+) -> Result<&'a [Term], SystemInfoError> {
     match t {
         Term::Tuple(elems) if elems.len() == arity => Ok(elems.as_slice()),
-        other => Err(SystemInfoLiveError::DecodeKey {
+        other => Err(SystemInfoError::DecodeKey {
             call,
             key,
             got: describe_term(other),
@@ -891,11 +884,7 @@ fn expect_tuple_ref<'a>(
 }
 
 /// Decode a string from a binary or charlist term.
-fn decode_string(
-    t: &Term,
-    key: ErrorKey,
-    call: &'static str,
-) -> Result<String, SystemInfoLiveError> {
+fn decode_string(t: &Term, key: ErrorKey, call: &'static str) -> Result<String, SystemInfoError> {
     match t {
         Term::Binary(bytes) => Ok(String::from_utf8_lossy(bytes).into_owned()),
         Term::List { elements, .. } => {
@@ -917,7 +906,7 @@ fn decode_string(
             }
             Ok(s)
         }
-        other => Err(SystemInfoLiveError::DecodeKey {
+        other => Err(SystemInfoError::DecodeKey {
             call,
             key,
             got: describe_term(other),

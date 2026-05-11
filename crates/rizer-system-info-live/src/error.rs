@@ -1,0 +1,87 @@
+//! Error type for the live system-info wrapper.
+//!
+//! Wraps `rizer_system_info::SystemInfoError` (the sans-io codec
+//! error) and adds the four live-drive-loop failure modes.
+
+use std::error::Error as StdError;
+
+use rizer_erldist_blocking::DistBlockingError;
+use rizer_etf::Term;
+use rizer_rpc::RpcEncodeError;
+use rizer_system_info::{ErrorKey, SystemInfoError, TermDescription};
+
+// ---------------------------------------------------------------------------
+// SystemInfoLiveError
+// ---------------------------------------------------------------------------
+
+/// Errors returned by [`SystemInfoLive`](crate::SystemInfoLive).
+#[derive(Debug, thiserror::Error)]
+pub enum SystemInfoLiveError {
+    /// Connect / dist-handshake failure during
+    /// [`SystemInfoLive::connect`](crate::SystemInfoLive::connect).
+    #[error("dist connect failed: {0}")]
+    Connect(#[source] DistBlockingError),
+
+    /// Mid-call control-plane error from the underlying [`Adapter`].
+    ///
+    /// [`Adapter`]: rizer_erldist_blocking::Adapter
+    #[error("control-plane adapter failed: {0}")]
+    Adapter(#[source] Box<dyn StdError + Send + Sync>),
+
+    /// RPC reply was an unexpected shape (e.g. `{badrpc, {EXIT, _}}` from
+    /// a `badarg` for an unknown or unsupported key).
+    #[error("unexpected reply to {call}: {term:?}")]
+    UnexpectedReply {
+        /// The remote call whose reply was malformed.
+        call: &'static str,
+        /// The reply term as received. Boxed so error variants stay small.
+        term: Box<Term>,
+    },
+
+    /// Per-key decoder rejected the value -- the reply arrived but a specific
+    /// key's value did not match its declared shape.
+    #[error("decode failed for key {key:?} in {call}: {got}")]
+    DecodeKey {
+        /// The remote call whose reply contained the bad value.
+        call: &'static str,
+        /// Which key family and key produced the error.
+        key: ErrorKey,
+        /// Description of the unexpected term shape.
+        got: TermDescription,
+    },
+
+    /// Local `Rpc` state machine refused the encoding (only fires for
+    /// `creation == 0`, which the wire layer never produces).
+    #[error("rpc encode failed: {0}")]
+    RpcEncode(#[source] RpcEncodeError),
+
+    /// Round-trip exceeded the per-call timeout.
+    #[error("rpc round-trip timed out for {call}")]
+    RpcTimeout {
+        /// The remote call we were waiting for.
+        call: &'static str,
+    },
+
+    /// Dist channel closed before the reply arrived.
+    #[error("dist channel went down before {call} completed")]
+    NodeDown {
+        /// The remote call we were waiting for.
+        call: &'static str,
+    },
+}
+
+impl From<RpcEncodeError> for SystemInfoLiveError {
+    fn from(e: RpcEncodeError) -> Self {
+        SystemInfoLiveError::RpcEncode(e)
+    }
+}
+
+impl From<SystemInfoError> for SystemInfoLiveError {
+    fn from(e: SystemInfoError) -> Self {
+        match e {
+            SystemInfoError::UnexpectedReply { call, term } => Self::UnexpectedReply { call, term },
+            SystemInfoError::DecodeKey { call, key, got } => Self::DecodeKey { call, key, got },
+            SystemInfoError::RpcEncode(e) => Self::RpcEncode(e),
+        }
+    }
+}

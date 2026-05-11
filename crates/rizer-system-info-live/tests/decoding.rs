@@ -7,7 +7,7 @@
 use rizer_etf::Term;
 use rizer_otp_harness::mock::{MockAdapter, atom_term, mock_peer_info, mock_rpc};
 
-use rizer_system_info::{
+use rizer_system_info_live::{
     BuildKind, EmuFlavor, MemoryType, StatisticsKey, SystemFlag, SystemInfoKey, SystemInfoLive,
     SystemInfoLiveError, TimeOffset, TimeWarpMode,
 };
@@ -665,7 +665,7 @@ fn nodes_with_info_node_type_visible() {
 
 #[test]
 fn nodes_with_info_node_type_each_variant() {
-    use rizer_system_info::NodeTypeInfo;
+    use rizer_system_info_live::NodeTypeInfo;
     for (atom_name, expected) in [
         ("visible", NodeTypeInfo::Visible),
         ("hidden", NodeTypeInfo::Hidden),
