@@ -203,7 +203,13 @@ pub enum TraceEventKind {
 
     // -- receive group --
 
-    /// `{trace, Pid, receive, Msg}`.
+    /// `{trace, Pid, receive, Msg}`. ERTS emits this for both
+    /// real message consumption AND the `receive ... after N`
+    /// timeout branch (latter case: `message` is the atom
+    /// `timeout`). Structurally indistinguishable from `Pid !
+    /// timeout` consumption at this layer; see `docs/upstream-
+    /// issues.md` and the variant doc-comment in
+    /// `rizer-trace-events::event::TraceEventKind::Receive`.
     Receive { message: rizer_etf::Term },
 
     // -- call group --
@@ -757,6 +763,26 @@ with no logging; errors are values surfaced through
    directly will see the in-band `{drop, N}` as a Term frame
    and need to decode it themselves if they want it
    normalised. `events()` does the normalisation.
+7. **Typed discriminator for the `Receive` timeout-branch
+   case.** ERTS emits `'receive'` events for both real message
+   consumption and the `receive ... after N` timeout path
+   (latter case: `message = atom("timeout")`). v0.1 surfaces
+   both through the same `Receive { message }` variant; the
+   variant doc-comment names the ambiguity. A typed split
+   (e.g. `Receive(ReceiveKind)` where
+   `ReceiveKind = Message(Term) | TimeoutBranch`) would let
+   consumers pattern-match without a magic `Term::Atom("timeout")`
+   check, but the layer cannot reliably synthesize the
+   discriminator without `c_from`-aware match-spec data
+   (which the trace-file format does not carry). Earns its
+   place when (a) a consumer surfaces the disambiguation as
+   real friction, and (b) we have a path to populate the
+   discriminator -- likely via `rizer-trace-live` setting up
+   match specs at trace-flag-enable time and emitting a
+   distinguished marker through `message`. Until then, the
+   undiscriminated variant matches the on-the-wire shape
+   honestly. See `docs/upstream-issues.md` for the underlying
+   OTP-doc-gap analysis.
 
 ## Notes on design choices
 

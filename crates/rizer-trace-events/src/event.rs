@@ -90,8 +90,34 @@ pub enum TraceEventKind {
 
     // -- receive group --
     /// `{trace, Pid, receive, Msg}`.
+    ///
+    /// **Note:** ERTS emits this event in two distinct cases that
+    /// are structurally indistinguishable at this layer:
+    ///
+    /// 1. A real message was matched and consumed from the mailbox
+    ///    (`message` is the consumed term).
+    /// 2. A `receive ... after N -> ... end` expression took its
+    ///    timeout branch (no message consumed). `message` is the
+    ///    literal atom `timeout` per
+    ///    `erts/emulator/beam/emu/msg_instrs.tab:276`
+    ///    (`trace_receive(c_p, am_clock_service, am_timeout)`).
+    ///
+    /// A sender writing the literal `timeout` atom (`Pid ! timeout`
+    /// followed by `receive timeout -> ... end`) is byte-identical
+    /// to the timeout-branch case in the standard event tuple. The
+    /// `am_clock_service` discriminator is only available to match
+    /// specs via `c_from`, not in the user-facing tuple.
+    ///
+    /// Consumers needing to distinguish the two cases either install
+    /// a `c_from`-aware match spec at trace setup, or accept the
+    /// false-positive risk for the literal-`timeout`-atom case
+    /// (rare in real protocols).
+    ///
+    /// See `docs/upstream-issues.md` for the upstream analysis.
     Receive {
-        /// The message received.
+        /// The message received from the mailbox, OR the literal
+        /// atom `timeout` for a `receive ... after N` timeout
+        /// branch. See the variant doc-comment for disambiguation.
         message: Term,
     },
 
