@@ -29,7 +29,7 @@ use rizer_symbols::NodeName;
 // Re-export rizer-erldist public types so consumers do not need it as a direct
 // dependency.
 pub use rizer_erldist::{
-    AuthStage, CloseReason, Connection, DFlag, DFlags, DistError, DistEvent, DistMessage,
+    Adapter, AuthStage, CloseReason, Connection, DFlag, DFlags, DistError, DistEvent, DistMessage,
     HandshakeIdentity, HandshakeRole, MonitorTarget, PeerInfo,
 };
 
@@ -688,27 +688,10 @@ impl Drop for DistConnection {
 // Adapter
 // ---------------------------------------------------------------------------
 
-/// A blocking control-plane adapter for dist-channel I/O.
-///
-/// Abstracts over [`DistConnection`] so the live-wrapper crates that drive
-/// `rizer-rpc` can be exercised in unit tests with a recording mock instead
-/// of a real TCP socket. The trait surface is the minimum each wrapper needs:
-/// encode-and-send one [`DistMessage`], then poll for inbound [`DistEvent`]s
-/// with a bounded timeout.
-///
-/// Production code uses the canonical impl for [`DistConnection`] below;
-/// tests typically use `rizer_otp_harness::mock::MockAdapter` (gated behind
-/// the `mock` feature on that crate).
-pub trait Adapter {
-    /// Errors this adapter can produce.
-    type Error: std::error::Error + Send + Sync + 'static;
-
-    /// Encode and send a distribution message.
-    fn send(&mut self, msg: DistMessage) -> Result<(), Self::Error>;
-
-    /// Receive available events, blocking for at most `timeout`.
-    fn poll(&mut self, timeout: Duration) -> Result<Vec<DistEvent>, Self::Error>;
-}
+// The canonical `Adapter` trait lives in `rizer-erldist` (sans-io tier) so
+// consumers like `rizer-cluster` can name it without pulling in this
+// crate's I/O machinery. Re-exported above; the canonical
+// `impl Adapter for DistConnection` lives here next to the type it impls.
 
 impl Adapter for DistConnection {
     type Error = DistBlockingError;

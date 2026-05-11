@@ -24,7 +24,7 @@ rizer-erldist = { path = "../rizer-erldist" }
 rizer-epmd-blocking = { path = "../rizer-epmd-blocking" }
 rizer-erldist-blocking = { path = "../rizer-erldist-blocking" }
 rizer-rpc = { path = "../rizer-rpc" }
-rizer-cluster = { path = "../rizer-cluster", features = ["blocking"] }
+rizer-cluster = { path = "../rizer-cluster" }
 # rizer-etf is needed for testing.rs (FakeAdapter uses Term) and for
 # the test-helpers feature. It is also transitively used by rizer-cluster.
 rizer-etf = { path = "../rizer-etf" }

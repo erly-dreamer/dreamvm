@@ -94,51 +94,13 @@ impl<T> std::fmt::Debug for ReplyParser<T> {
 // Adapter trait
 // ---------------------------------------------------------------------------
 
-/// Transport adapter for the `Session` ergonomics layer.
-///
-/// Abstracts over `rizer-erldist-blocking::DistConnection` (and future async
-/// adapters). v0.1 ships only the `blocking` feature impl.
-///
-/// The trait is object-safe: both methods take `&mut self` and use concrete
-/// types, so `dyn Adapter<Error = E>` is sound.
-pub trait Adapter {
-    /// The error type returned by this adapter.
-    type Error;
-
-    /// Encode and send a distribution message.
-    fn send(&mut self, msg: DistMessage) -> Result<(), Self::Error>;
-
-    /// Receive available events, blocking for at most `timeout`.
-    ///
-    /// Returns an empty `Vec` if no events arrived within `timeout`. The
-    /// caller is responsible for enforcing overall deadlines.
-    fn poll(&mut self, timeout: std::time::Duration) -> Result<Vec<DistEvent>, Self::Error>;
-}
-
-// ---------------------------------------------------------------------------
-// blocking feature: impl Adapter for DistConnection
-// ---------------------------------------------------------------------------
-
-#[cfg(feature = "blocking")]
-mod blocking_adapter {
-    use std::time::Duration;
-
-    use rizer_erldist_blocking::{DistBlockingError, DistConnection, DistEvent, DistMessage};
-
-    use super::Adapter;
-
-    impl Adapter for DistConnection {
-        type Error = DistBlockingError;
-
-        fn send(&mut self, msg: DistMessage) -> Result<(), DistBlockingError> {
-            DistConnection::send(self, msg)
-        }
-
-        fn poll(&mut self, timeout: Duration) -> Result<Vec<DistEvent>, DistBlockingError> {
-            DistConnection::poll(self, timeout)
-        }
-    }
-}
+// The canonical `Adapter` trait lives in `rizer-erldist` (sans-io tier) so
+// `cluster::Session` stays generic over any transport without pulling
+// `rizer-erldist-blocking`'s I/O machinery into this crate. The
+// `impl Adapter for DistConnection` lives in `rizer-erldist-blocking`
+// alongside `DistConnection` itself; consumers wanting the blocking
+// shape add `rizer-erldist-blocking` as their own dep.
+pub use rizer_erldist::Adapter;
 
 // ---------------------------------------------------------------------------
 // Session<'a, A>

@@ -1,10 +1,11 @@
 //! Real-OTP integration tests for `rizer-cluster`.
 //!
 //! All tests are `#[ignore]` by default. Run with:
-//!   cargo test -p rizer-cluster --test realotp --features blocking -- --ignored
+//!   cargo test -p rizer-cluster --test realotp -- --ignored
 //!
-//! Requires the `blocking` feature to be enabled (it gates the
-//! `impl Adapter for DistConnection` used here).
+//! Uses `rizer-erldist-blocking::DistConnection` (a dev-dep) for the
+//! `Adapter` impl; the canonical `Adapter` trait now lives in
+//! `rizer-erldist` and is re-exported here.
 //!
 //! Requires `epmd` and `erl` on PATH (from the `mise.toml`-pinned OTP
 //! toolchain). If either binary is absent the harness skips the test
@@ -12,11 +13,6 @@
 //!
 //! Per ADR 0008's adapter-crate carve-out: adapters do not commit oracle
 //! files. The live-differential surface is this test.
-
-// This test file only compiles when the `blocking` feature is enabled.
-// Without it, `DistConnection: Adapter` is not implemented and the
-// Session ergonomics layer cannot be driven.
-#![cfg(feature = "blocking")]
 
 use std::time::Duration;
 

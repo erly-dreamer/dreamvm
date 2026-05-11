@@ -931,6 +931,48 @@ fn monitor_target_to_term(target: MonitorTarget) -> Term {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Adapter trait
+// ---------------------------------------------------------------------------
+
+/// Generic dist-channel I/O contract.
+///
+/// Defines the minimum surface a transport implementation needs to expose so
+/// consumers (live wrappers, `rizer-cluster::Session`, alternate I/O layers)
+/// can drive the distribution protocol over it: encode-and-send one
+/// [`DistMessage`], then poll for inbound [`DistEvent`]s with a bounded
+/// timeout.
+///
+/// The trait lives in `rizer-erldist` (sans-io tier) so it does not couple
+/// consumers to any specific I/O runtime. `rizer-erldist-blocking` provides
+/// the canonical `impl Adapter for DistConnection` over `std::net::TcpStream`;
+/// a hypothetical async sibling crate would implement the same trait against
+/// `tokio::net::TcpStream` etc. Test mocks (e.g.
+/// `rizer_otp_harness::mock::MockAdapter`) implement the trait directly so
+/// unit tests do not need real sockets.
+///
+/// # Closure contract
+///
+/// When an adapter's underlying transport closes (peer EOF, missed-tick
+/// timeout, socket I/O error, post-handshake decode failure), the adapter
+/// MUST emit [`DistEvent::Closed`] exactly once before returning errors on
+/// further `send`/`poll` calls. The companion `Rpc` state machine's
+/// `on_event` handles `Closed` by calling `Rpc::on_disconnect()` internally,
+/// so generic `drive_pending`-style loops surface the closure as
+/// `Status::Unknown` without needing per-adapter closure detection. Adapters
+/// that do not honour this contract leak the peer-drop signal into the
+/// generic `Adapter(_)` error variant of their consumers.
+pub trait Adapter {
+    /// Errors this adapter can produce.
+    type Error: std::error::Error + Send + Sync + 'static;
+
+    /// Encode and send a distribution message.
+    fn send(&mut self, msg: DistMessage) -> Result<(), Self::Error>;
+
+    /// Receive available events, blocking for at most `timeout`.
+    fn poll(&mut self, timeout: std::time::Duration) -> Result<Vec<DistEvent>, Self::Error>;
+}
+
 /// Encode a `u64` as the canonical ETF integer term.
 ///
 /// OTP uses `SMALL_INTEGER_EXT` for 0-255, `INTEGER_EXT` for i32 range,
