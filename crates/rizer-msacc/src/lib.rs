@@ -27,9 +27,11 @@
 
 mod error;
 mod parse;
+mod probe;
 mod types;
 
 pub use error::MsaccError;
+pub use probe::probe;
 pub use types::{MsaccCounter, MsaccData, MsaccKind, MsaccState, MsaccThread, MsaccThreadType};
 
 /// Parse ETF-encoded bytes (with the leading 131 version prefix)
