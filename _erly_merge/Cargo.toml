@@ -67,6 +67,7 @@ members = [
     "crates/rizer-trace-live",
     "crates/rizer-instrument-live",
     "crates/rizer-msacc-live",
+    "crates/rizer-cprof-live",
     "crates/rizer-process-info",
     "crates/rizer-process-info-live",
     "crates/rizer-system-info",

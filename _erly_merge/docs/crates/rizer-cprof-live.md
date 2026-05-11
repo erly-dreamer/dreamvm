@@ -1,0 +1,341 @@
+# rizer-cprof-live
+
+Status: ready
+Release: v0.1
+Layer: 5 (depends on `rizer-symbols`, `rizer-etf`,
+`rizer-cprof`, `rizer-rpc`, `rizer-erldist-blocking`)
+Peer-OTP: 19.0+ (cprof is a long-standing OTP tool; the module-
+level `since` annotation is absent in cprof.erl but the BIF surface
+wrapped here -- `start/*`, `stop/*`, `restart/*`, `analyse/*` -- has
+been stable since at least OTP 19; default range per
+`docs/stewardship/peer-otp-range.md`)
+
+## What this crate is
+
+A typed live wrapper over OTP's call-count profiling API. A tool
+builder calls `CprofLive::sample(scope, duration)` to run a
+controlled measurement window -- start breakpoints, sleep remotely,
+analyse, stop -- and get back a `CprofAnalysis` value. Alternatively
+the fine-grained controls (`start`, `analyse`, `stop`, `restart`)
+are available for longer profiling passes.
+
+The component pieces already exist in the toolbox:
+
+- `rizer-rpc` builds `rpc:call` envelopes targeting
+  `cprof:start/*`, `cprof:analyse/*`, `cprof:stop/0`, and
+  `cprof:restart/0`.
+- `rizer-erldist-blocking` carries those envelopes over
+  distribution.
+- `rizer-cprof` decodes the `analyse/*` reply ETF term into
+  typed `CprofAnalysis` values.
+
+What this crate adds is the glue: a `CprofScope` enum that maps Rust
+variants to the four `start/*` arities, the `sample(scope, duration)`
+sugar that drives the full start-sleep-analyse-stop sequence with
+window-aware timeouts, reply-shape unwrapping, and a connection type
+that carries the dist control plane.
+
+This is a lifecycle-flavoured phase-9.5 wrapper per ADR 0017's
+lifecycle carve-out: the value-add is lifecycle ownership
+(start/analyse/stop/restart orchestration), not a protocol codec
+split. The crate stays single-crate; there is no separate sans-io
+sibling because `rizer-cprof` already owns the codec.
+
+References:
+
+- `~/github/erlang/otp/lib/tools/src/cprof.erl`:
+  - `start/0` (line 70): all modules + on_load.
+  - `start/1` (line 84): single module atom.
+  - `start/2` (line 107): module + function atoms.
+  - `start/3` (line 122): module + function + arity.
+  - `stop/0` (line 136): removes all breakpoints.
+  - `restart/0` (line 185): zeroes counters without removing
+    breakpoints.
+  - `analyse/0` (line 307): delegates to `analyse(1)`.
+  - `analyse/1` (line 327): all modules, configurable limit.
+  - `analyse/2` (line 355): single module, configurable limit.
+
+Tool builders reach for this crate when they need:
+
+- A live call-count profiling primitive that measures what a remote
+  BEAM actually called during a window ("which functions in lists
+  got hot during this request burst?").
+- A diagnostic harness that runs start/analyse/stop against a
+  production-like node without shelling out to `erl` or writing
+  custom RPC glue.
+- A building block for multi-node profiling tools that compose
+  one `CprofLive` per node (via `rizer-cluster` for membership).
+
+## Scope
+
+A single connection type with nine BIF wrappers (four `start/*`
+arities via `CprofScope`, three `analyse/*` arities, one `stop/0`,
+one `restart/0`), a `CprofScope` enum, one `sample` sugar method,
+and a typed error.
+
+### Crate-wide shape
+
+```text
+pub enum CprofScope {
+    All,
+    Module(Atom),
+    Function(Atom, Atom),
+    Mfa(Atom, Atom, u32),
+}
+
+pub struct CprofLive<A: Adapter = DistConnection> { /* private */ }
+
+impl CprofLive<DistConnection> {
+    pub fn connect(
+        local: &HandshakeIdentity,
+        peer: &NodeName,
+        cookie: &str,
+        options: &ConnectOptions,
+    ) -> Result<Self, CprofLiveError>;
+}
+
+impl<A: Adapter> CprofLive<A> {
+    // Sugar: start -> sleep -> analyse -> stop.
+    pub fn sample(
+        &mut self,
+        scope: &CprofScope,
+        duration: Duration,
+    ) -> Result<CprofAnalysis, CprofLiveError>;
+
+    // Fine-grained controls.
+    pub fn start(&mut self, scope: &CprofScope) -> Result<u64, CprofLiveError>;
+    pub fn analyse(&mut self) -> Result<CprofAnalysis, CprofLiveError>;
+    pub fn analyse_limit(&mut self, limit: u32) -> Result<CprofAnalysis, CprofLiveError>;
+    pub fn analyse_module(
+        &mut self,
+        module: &Atom,
+        limit: u32,
+    ) -> Result<CprofAnalysis, CprofLiveError>;
+    pub fn stop(&mut self) -> Result<u64, CprofLiveError>;
+    pub fn restart(&mut self) -> Result<u64, CprofLiveError>;
+
+    pub fn peer(&self) -> &PeerInfo;
+    pub fn close(self);
+}
+```
+
+### Error type
+
+```text
+#[derive(Debug, thiserror::Error)]
+pub enum CprofLiveError {
+    Connect(DistBlockingError),
+    Adapter(Box<dyn StdError + Send + Sync>),
+    UnexpectedReply { call: &'static str, term: Box<Term> },
+    Decode { call: &'static str, source: CprofError },
+    InvalidWindow(&'static str),
+    RpcEncode(RpcEncodeError),
+    RpcTimeout { call: &'static str },
+    NodeDown { call: &'static str },
+}
+```
+
+`From<CprofError>` implemented (maps to `Decode { call: "cprof:analyse", source }`).
+`From<RpcEncodeError>` implemented.
+
+### Behavioural guarantees
+
+1. **`sample` drives a complete start-sleep-analyse-stop sequence.**
+   The remote BIF breakpoints are removed regardless of whether
+   analyse succeeds: `stop` is attempted even when `analyse` returns
+   an error. The first failure is returned; if both analyse and
+   stop fail, the analyse error takes priority.
+2. **`start`/`stop`/`restart` return counts, not unit.** The OTP
+   BIFs return the number of matching instrumented functions as a
+   non-negative integer. This count is surfaced as `u64` so
+   consumers can confirm scope (e.g. `start(Module(m)) == 0` means
+   `m` has no BEAM functions to instrument).
+3. **`analyse/*` passes the reply verbatim to `rizer_cprof::parse_term`.**
+   No defensive coercion. `UnexpectedReply` fires for non-tuple
+   shapes; `Decode` fires for tuple shapes that fail parse.
+4. **Sleep timeout is window-aware.** The `timer:sleep/1` RPC deadline
+   is `DEFAULT_RPC_TIMEOUT + duration` so a consumer-supplied 30-
+   second window does not trip the baseline 5-second timeout.
+5. **Decode errors do not invalidate the connection.** A `Decode` or
+   `UnexpectedReply` error ends the call but leaves `CprofLive`
+   usable for subsequent calls. Errors at the dist layer (`Adapter`,
+   `NodeDown`) do invalidate the connection.
+6. **No Drop cleanup RPC.** `cprof:stop/0` is only called explicitly
+   (by the consumer or by `sample`'s cleanup step). Drop closes the
+   dist socket. This matches msacc-live's and instrument-live's
+   pattern: lifecycle responsibility stays with the caller for the
+   fine-grained API; `sample` handles its own teardown.
+
+## Out of scope
+
+### Out of domain
+
+- **`cprof:pause/*`.** Pauses counters at their current value
+  without removing breakpoints. Not wrapped at v0.1: the fine-
+  grained restart/analyse pattern covers the same "snapshot
+  without reset" use case more clearly for tool builders.
+- **`cprof:stop/1,2,3` / `cprof:restart/1,2,3`.** The scoped
+  stop/restart variants mirror the `start/*` arities. Not wrapped
+  at v0.1 because the common pattern is stop/restart all (matching
+  whatever scope was started). Tool builders that need surgical
+  teardown use the raw RPC layer.
+- **`to_file` / output formatting.** I/O and presentation;
+  out-of-domain for a live RPC adapter.
+- **Multi-node fan-out.** "Profile every node in the cluster"
+  composes `rizer-cluster` for membership with one `CprofLive`
+  per node. This crate stays single-node.
+- **Salsa, async.** ADR 0002 / 0003. Layer 5 (I/O-allowed, sync).
+- **Logging.** Foundation rule: return data, don't log.
+
+### Deferred (with engineering reason)
+
+- **`cprof:pause/*` wrappers.** The use case (suspend counting,
+  read a clean snapshot, resume counting) is real but the "clean
+  snapshot" goal is served better by restart + analyse. Engineering
+  reason: surfacing pause as a separate wrapper invites consumers
+  to build pause/resume state machines that are harder to reason
+  about than a clean start/restart/stop sequence. Lands when a
+  consumer surfaces a workload that specifically needs the pause
+  semantics.
+- **Scoped `stop` / `restart` wrappers.** `stop/1,2,3` and
+  `restart/1,2,3` mirror the `start/*` arity table. Engineering
+  reason: scoped teardown is only useful if multiple overlapping
+  scopes are active simultaneously, which the current single-scope
+  session model does not encourage. Lands when a consumer surfaces
+  multi-scope interleaving.
+- **`sample` with immediate analysis (no sleep).** A variant of
+  `sample` that issues start, triggers a single RPC on the remote
+  (e.g. a user-supplied function call), then analyses. Engineering
+  reason: requires a way to express the "workload RPC" generically,
+  which is a separate API design question. Lands when a consumer
+  surfaces it.
+- **Criterion benchmarks.** Per ADR 0015. Trigger: a consumer
+  with a sustained high-frequency profiling workload.
+- **`rizer-cprof-live-async`.** Async sibling adapter. ADR 0002
+  deferral; lands when an async consumer demands.
+
+## Definition of done for v0.1
+
+- `CprofLive::connect`, `CprofLive::start`, `CprofLive::analyse`,
+  `CprofLive::analyse_limit`, `CprofLive::analyse_module`,
+  `CprofLive::stop`, `CprofLive::restart`, `CprofLive::sample`,
+  `CprofLive::peer`, `CprofLive::close` implemented as documented.
+- `CprofScope` enum with `All`, `Module`, `Function`, `Mfa` variants.
+- `CprofLiveError` defined with all listed variants.
+- `From<CprofError>` and `From<RpcEncodeError>` implemented.
+- Layer 5 entry in `crates/xtask/src/main.rs::layer_map`.
+- Workspace `Cargo.toml` member entry.
+- Unit tests:
+  - `tests/wire_encoding.rs`: argument encoding for all eight
+    envelope encoders (start/0,1,2,3, stop, restart, analyse/0,1,2,
+    sleep). Small/Integer boundary verified for limit and sleep args.
+  - `tests/lifecycle.rs`: mock-adapter sequencing -- start/analyse/stop
+    records three envelopes; sample records four (start, sleep,
+    analyse, stop); drop sends nothing; decode error leaves connection
+    usable; zero-duration sample short-circuits; channel close ->
+    NodeDown; failing adapter -> Adapter; peer() roundtrip; restart
+    envelope.
+  - `tests/reply_unwrapping.rs`: start/stop/restart integer/atom paths;
+    analyse all-form/mod-form; analyse non-tuple/malformed-tuple;
+    analyse_limit/analyse_module happy paths; sample happy flow;
+    zero-duration InvalidWindow; decode-then-start sequence.
+  - `src/error.rs` inline unit tests: per-variant display, From impls.
+- Real-OTP integration tests (`tests/realotp.rs`, `#[ignore]`):
+  sample(All, 50ms) -> non-empty analysis; start/analyse/stop
+  sequence; restart zeroes counters.
+- All five preflight gates green.
+- Roadmap row updated to `ready (v0.1)`.
+
+## Trust model
+
+The remote node is a BEAM the user has chosen to connect to,
+authenticated via cookie at the dist layer. Same-access caveat
+applies. `analyse/*` is read-only. `start` / `restart` / `stop`
+set or remove system-wide call-count breakpoints -- the same
+operations available to any process on the BEAM. No `system_flag`
+poking; no clearing of unrelated profilers.
+
+## Performance budget
+
+- Workload: one profiling pass per diagnostic run or test iteration.
+  Not a high-frequency polling crate.
+- Budget: per-call wrapper overhead under 100 microseconds at typical
+  reply sizes.
+- Memory: O(reply size). The decoder allocates the full `CprofAnalysis`
+  value; v0.1 does not stream.
+- Benchmarks: deferred per ADR 0015. Trigger: a consumer with a
+  sustained high-frequency profiling workload.
+
+## Test strategy
+
+- **Unit tests** for argument encoding (golden ETF shapes),
+  lifecycle sequencing, reply unwrapping, and per-error-variant
+  coverage.
+- **Mock-adapter tests** confirm call sequencing and per-call
+  independence.
+- **Real-fixture integration tests** against the mise-pinned OTP
+  toolchain: sample, start/analyse/stop, restart.
+- **No separate oracle file.** Per ADR 0016 (adapter-crate oracle
+  carve-out), the wire-format oracle lives in `rizer-cprof` and
+  `rizer-etf`. This crate's added value is RPC encoding (covered by
+  golden-ETF unit tests) and lifecycle wrapping (covered by the
+  mock-adapter and real-OTP tests).
+
+## Runtime stance
+
+I/O-allowed (Layer 5): owns a `DistConnection` (blocking I/O).
+Std-only plus `rizer-symbols`, `rizer-etf`, `rizer-cprof`,
+`rizer-rpc`, `rizer-erldist-blocking`, and `thiserror`. No tokio,
+no async-std, no salsa, no logging. `Send`; not `Sync`.
+
+## Open questions
+
+1. **Should `sample` expose a configurable per-call timeout?** v0.1
+   uses `DEFAULT_RPC_TIMEOUT` (5s) plus `duration` for the sleep
+   step and `DEFAULT_RPC_TIMEOUT` for the other steps. A consumer
+   with very large modules (slow `analyse`) or very tight latency
+   budgets may want to tune this. Same trigger as msacc-live and
+   instrument-live: surfaces when a consumer hits the default.
+2. **Scoped `stop/restart`.** `cprof:stop/1,2,3` and `restart/1,2,3`
+   are deferred. If a consumer builds a multi-scope profiling harness,
+   scoped teardown becomes necessary. The `CprofScope` enum is already
+   in place; encoding scoped stop/restart is mechanical once the need
+   surfaces.
+3. **`sample` error handling after stop fails.** Currently: if both
+   analyse and stop fail, analyse's error is returned and stop's is
+   discarded. An alternative would be to return a compound error.
+   v0.1 keeps it simple; revisit if consumers surface the stop-failure
+   signal as actionable.
+
+## Notes on design choices
+
+- **`sample(scope, duration)` calls `timer:sleep/1` remotely.**
+  Unlike `msacc:start(Tmo)` which blocks on the BEAM side
+  internally, cprof has no built-in windowed start. The cleanest
+  way to hold the remote for a measurement window without requiring
+  the consumer to orchestrate a second connection or a process-based
+  timer is a single `timer:sleep/1` RPC between start and analyse.
+  The remote-sleep approach is standard practice in OTP profiling
+  scripts.
+- **`CprofScope` over raw arities.** Exposing `start/0,1,2,3`
+  as separate methods would work, but a single `start(&scope)`
+  entry point is cleaner for consumers building configurable
+  profiling harnesses. The scope enum also makes the intent clear
+  in test code.
+- **`analyse`, `analyse_limit`, `analyse_module` as separate methods.**
+  Three distinct signatures are cleaner than a single overloaded
+  `analyse` that accepts optional parameters. The names directly
+  mirror the OTP BIF arities.
+- **`start` and `stop` return `u64` counts.** The raw OTP return
+  value is the number of functions instrumented. Surfacing it
+  lets consumers detect scope misses (e.g. `start(Module(m)) == 0`
+  means `m` was not loaded or has no instrumentable functions).
+  Discarding it would require a separate probe call.
+- **No Drop cleanup RPC.** Fine-grained lifecycle is the consumer's
+  responsibility. `sample` handles its own stop cleanup. This
+  mirrors instrument-live and msacc-live and avoids surprising
+  network calls during Drop.
+- **Layer 5 lifecycle carve-out (ADR 0017).** The codec lives in
+  `rizer-cprof` (layer 3). The live wrapper is single-crate because
+  the value-add is lifecycle orchestration, not a new protocol
+  surface. Same reasoning as `rizer-trace-live`, `rizer-msacc-live`.

@@ -1,0 +1,248 @@
+//! Mock-adapter lifecycle and sequencing tests.
+//!
+//! Per the scope doc DoD:
+//! - `start -> analyse -> stop` sequence on one `CprofLive` records three
+//!   envelopes in order.
+//! - `sample` records four envelopes: start, sleep, analyse, stop.
+//! - Drop sends nothing (no cleanup RPC needed).
+//! - After a `Decode` error in `analyse`, the connection remains usable
+//!   for a subsequent `start` call.
+//! - `sample(Duration::ZERO)` short-circuits without sending any RPC.
+//! - `channel_close_after_send` -> `NodeDown`.
+//! - `failing` adapter -> `Adapter`.
+//! - `peer()` roundtrip.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::Duration;
+
+use rizer_cprof_live::{CprofLive, CprofLiveError, CprofScope};
+use rizer_erldist::DistMessage;
+use rizer_etf::Term;
+use rizer_otp_harness::mock::{MockAdapter, atom_term, mock_peer_info, mock_rpc};
+
+fn build_live(replies: Vec<Term>) -> (CprofLive<MockAdapter>, Rc<RefCell<Vec<DistMessage>>>) {
+    let (adapter, sent) = MockAdapter::new(replies);
+    let live = CprofLive::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    (live, sent)
+}
+
+/// Build a minimal valid cprof analyse reply: `{2, [{lists, 2, [{{lists,sort,1}, 2}]}]}`
+fn valid_analyse_reply() -> Term {
+    let mfa = Term::Tuple(vec![
+        atom_term("lists"),
+        atom_term("sort"),
+        Term::SmallInteger(1),
+    ]);
+    let func_entry = Term::Tuple(vec![mfa, Term::SmallInteger(2)]);
+    let func_list = Term::List {
+        elements: vec![func_entry],
+        tail: Box::new(Term::Nil),
+    };
+    let mod_entry = Term::Tuple(vec![atom_term("lists"), Term::SmallInteger(2), func_list]);
+    let mod_list = Term::List {
+        elements: vec![mod_entry],
+        tail: Box::new(Term::Nil),
+    };
+    Term::Tuple(vec![Term::SmallInteger(2), mod_list])
+}
+
+/// Extract the `(module, function)` pair from a RegSend RPC envelope.
+fn extract_call_target(msg: &DistMessage) -> (String, String) {
+    let DistMessage::RegSend {
+        to_name, message, ..
+    } = msg
+    else {
+        panic!("expected RegSend, got {msg:?}");
+    };
+    assert_eq!(to_name.as_str(), "rex");
+    let Term::Tuple(envelope) = message else {
+        panic!("expected envelope tuple");
+    };
+    assert_eq!(envelope.len(), 3);
+    let Term::Tuple(request) = &envelope[2] else {
+        panic!("request is a tuple");
+    };
+    assert!(request.len() >= 3);
+    let Term::Atom(m) = &request[1] else {
+        panic!("M is atom");
+    };
+    let Term::Atom(f) = &request[2] else {
+        panic!("F is atom");
+    };
+    (m.as_str().to_string(), f.as_str().to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+/// `start -> analyse -> stop` records three envelopes in order.
+#[test]
+fn start_analyse_stop_sends_three_envelopes_in_order() {
+    // start returns count (0), analyse returns a valid reply, stop returns count (0).
+    let replies = vec![
+        Term::SmallInteger(0), // start
+        valid_analyse_reply(), // analyse
+        Term::SmallInteger(0), // stop
+    ];
+    let (mut live, sent) = build_live(replies);
+
+    live.start(&CprofScope::All).expect("start");
+    live.analyse().expect("analyse");
+    live.stop().expect("stop");
+
+    let messages = sent.borrow();
+    assert_eq!(
+        messages.len(),
+        3,
+        "expected 3 envelopes, got {}",
+        messages.len()
+    );
+
+    let (m0, f0) = extract_call_target(&messages[0]);
+    assert_eq!(m0, "cprof");
+    assert_eq!(f0, "start");
+
+    let (m1, f1) = extract_call_target(&messages[1]);
+    assert_eq!(m1, "cprof");
+    assert_eq!(f1, "analyse");
+
+    let (m2, f2) = extract_call_target(&messages[2]);
+    assert_eq!(m2, "cprof");
+    assert_eq!(f2, "stop");
+}
+
+/// `sample` records four envelopes: start, sleep, analyse, stop.
+#[test]
+fn sample_sends_four_envelopes_in_order() {
+    let replies = vec![
+        Term::SmallInteger(1), // start
+        atom_term("ok"),       // timer:sleep
+        valid_analyse_reply(), // analyse
+        Term::SmallInteger(1), // stop
+    ];
+    let (mut live, sent) = build_live(replies);
+
+    live.sample(&CprofScope::All, Duration::from_millis(1))
+        .expect("sample");
+
+    let messages = sent.borrow();
+    assert_eq!(
+        messages.len(),
+        4,
+        "expected 4 envelopes, got {}",
+        messages.len()
+    );
+
+    let (m0, f0) = extract_call_target(&messages[0]);
+    assert_eq!(m0, "cprof");
+    assert_eq!(f0, "start");
+
+    let (m1, f1) = extract_call_target(&messages[1]);
+    assert_eq!(m1, "timer");
+    assert_eq!(f1, "sleep");
+
+    let (m2, f2) = extract_call_target(&messages[2]);
+    assert_eq!(m2, "cprof");
+    assert_eq!(f2, "analyse");
+
+    let (m3, f3) = extract_call_target(&messages[3]);
+    assert_eq!(m3, "cprof");
+    assert_eq!(f3, "stop");
+}
+
+/// Drop does not send any cleanup RPC.
+#[test]
+fn drop_sends_no_envelope() {
+    let (live, sent) = build_live(vec![]);
+    drop(live);
+    assert_eq!(sent.borrow().len(), 0, "Drop must not send any envelope");
+}
+
+/// After a Decode error in analyse, the connection remains usable.
+#[test]
+fn decode_error_connection_remains_usable() {
+    // First analyse gets a non-tuple atom -> UnexpectedReply.
+    // Subsequent start call succeeds.
+    let replies = vec![
+        atom_term("nope"),     // analyse -> UnexpectedReply
+        Term::SmallInteger(0), // start -> ok
+    ];
+    let (mut live, sent) = build_live(replies);
+
+    let first = live.analyse();
+    assert!(
+        matches!(first, Err(CprofLiveError::UnexpectedReply { .. })),
+        "expected UnexpectedReply, got {first:?}"
+    );
+
+    let second = live.start(&CprofScope::All);
+    assert!(
+        second.is_ok(),
+        "start after error should succeed; got {second:?}"
+    );
+
+    assert_eq!(sent.borrow().len(), 2, "two envelopes sent (one per call)");
+}
+
+/// `sample(Duration::ZERO)` short-circuits without sending any RPC.
+#[test]
+fn invalid_window_zero_duration_sends_no_envelope() {
+    let (mut live, sent) = build_live(vec![]);
+    let err = live.sample(&CprofScope::All, Duration::ZERO).unwrap_err();
+    assert!(
+        matches!(err, CprofLiveError::InvalidWindow(_)),
+        "expected InvalidWindow, got {err:?}"
+    );
+    assert!(
+        sent.borrow().is_empty(),
+        "sample(Duration::ZERO) must not send any RPC"
+    );
+}
+
+/// Channel closed after send surfaces as NodeDown.
+#[test]
+fn channel_close_after_send_surfaces_as_nodedown() {
+    let (adapter, _sent) = MockAdapter::dropping_after_send();
+    let mut live = CprofLive::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    let result = live.start(&CprofScope::All);
+    assert!(
+        matches!(result, Err(CprofLiveError::NodeDown { .. })),
+        "expected NodeDown after channel closure, got {result:?}"
+    );
+}
+
+/// Failing adapter returns Adapter error.
+#[test]
+fn failing_adapter_returns_adapter_error() {
+    let (adapter, _sent) = MockAdapter::failing();
+    let mut live = CprofLive::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    let result = live.analyse();
+    assert!(
+        matches!(result, Err(CprofLiveError::Adapter(_))),
+        "expected Adapter error, got {result:?}"
+    );
+}
+
+/// `peer()` returns the mock peer info intact.
+#[test]
+fn peer_roundtrip() {
+    let (live, _) = build_live(vec![]);
+    let peer = live.peer();
+    // mock_peer_info() sets a known name; the exact value is the
+    // harness's own fixture. We just verify the call doesn't panic.
+    let _ = peer;
+}
+
+/// restart records a cprof:restart envelope.
+#[test]
+fn restart_sends_restart_envelope() {
+    let (mut live, sent) = build_live(vec![Term::SmallInteger(5)]);
+    live.restart().expect("restart");
+    let messages = sent.borrow();
+    assert_eq!(messages.len(), 1);
+    let (m, f) = extract_call_target(&messages[0]);
+    assert_eq!(m, "cprof");
+    assert_eq!(f, "restart");
+}

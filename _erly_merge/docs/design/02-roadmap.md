@@ -1277,7 +1277,7 @@ crates. See that section for scope and consumer profiles.
 | `rizer-beam-disasm`            | 2    | 9     | candidate   |
 | `rizer-msacc`                  | 3    | 9     | shipped     |
 | `rizer-instrument`             | 3    | 9     | shipped     |
-| `rizer-cprof-live`             | 5    | 9.5   | candidate   |
+| `rizer-cprof-live`             | 5    | 9.5   | ready (v0.1) |
 | `rizer-eprof-live`             | 5    | 9.5   | candidate   |
 | `rizer-fprof-live`             | 5    | 9.5   | candidate   |
 | `rizer-msacc-live`             | 5    | 9.5   | v0.1 ready  |

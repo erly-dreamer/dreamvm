@@ -1283,6 +1283,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "rizer-cprof-live"
+version = "0.0.0"
+dependencies = [
+ "rizer-cprof",
+ "rizer-epmd-blocking",
+ "rizer-erldist",
+ "rizer-erldist-blocking",
+ "rizer-etf",
+ "rizer-otp-harness",
+ "rizer-rpc",
+ "rizer-symbols",
+ "thiserror",
+]
+
+[[package]]
 name = "rizer-crashdump"
 version = "0.0.0"
 dependencies = [

@@ -1,0 +1,200 @@
+//! Error type for the live cprof wrapper.
+
+use std::error::Error as StdError;
+
+use rizer_cprof::CprofError;
+use rizer_erldist_blocking::DistBlockingError;
+use rizer_etf::Term;
+use rizer_rpc::RpcEncodeError;
+
+/// Errors returned by [`CprofLive`](crate::CprofLive).
+#[derive(Debug, thiserror::Error)]
+pub enum CprofLiveError {
+    /// Connect / dist-handshake failure during
+    /// [`CprofLive::connect`](crate::CprofLive::connect).
+    #[error("dist connect failed: {0}")]
+    Connect(#[source] DistBlockingError),
+
+    /// Mid-call control-plane error from the underlying [`Adapter`].
+    /// For the default [`DistConnection`] adapter this wraps a
+    /// [`DistBlockingError`]; tests may surface their mock's own error
+    /// type through the same variant.
+    ///
+    /// [`Adapter`]: crate::Adapter
+    /// [`DistConnection`]: rizer_erldist_blocking::DistConnection
+    #[error("control-plane adapter failed: {0}")]
+    Adapter(#[source] Box<dyn StdError + Send + Sync>),
+
+    /// RPC reply was an unexpected shape.
+    ///
+    /// Fired when a call that is expected to return a count integer
+    /// (`start`, `stop`, `restart`) or the typed `analyse` shape
+    /// returns something else. The offending term is boxed so the
+    /// error variant stays small for the typical case where `Term` is
+    /// large.
+    #[error("unexpected reply to {call}: {term:?}")]
+    UnexpectedReply {
+        /// The remote function whose reply was malformed.
+        call: &'static str,
+        /// The reply term as received. Boxed so error variants stay small.
+        term: Box<Term>,
+    },
+
+    /// `cprof:analyse/*` reply could not be decoded by `rizer-cprof`.
+    ///
+    /// The reply was a term (list or tuple) but did not match the
+    /// `{AllCallCount, ModList}` or `{Mod, ModCallCount, FuncList}`
+    /// shape.
+    #[error("decode failed for {call}: {source}")]
+    Decode {
+        /// The remote function whose reply could not be decoded.
+        call: &'static str,
+        /// The upstream decode error from `rizer-cprof`.
+        #[source]
+        source: CprofError,
+    },
+
+    /// Caller passed a `duration` of zero to `sample`; the BIF would
+    /// accept it but the profiling window would capture nothing useful.
+    /// Validated client-side to save a round-trip.
+    #[error("invalid window for sample: {0}")]
+    InvalidWindow(&'static str),
+
+    /// Local `Rpc` state machine refused the encoding (only fires for
+    /// `creation == 0`, which the wire layer never produces; ADR 0012).
+    #[error("rpc encode failed: {0}")]
+    RpcEncode(#[source] RpcEncodeError),
+
+    /// Round-trip exceeded the per-call timeout (window-aware for `sample`).
+    #[error("rpc round-trip timed out for {call}")]
+    RpcTimeout {
+        /// The remote function whose reply we were waiting for.
+        call: &'static str,
+    },
+
+    /// Dist channel closed before the reply arrived.
+    #[error("dist channel went down before {call} completed")]
+    NodeDown {
+        /// The remote function whose reply we were waiting for.
+        call: &'static str,
+    },
+}
+
+impl From<RpcEncodeError> for CprofLiveError {
+    fn from(e: RpcEncodeError) -> Self {
+        CprofLiveError::RpcEncode(e)
+    }
+}
+
+impl From<CprofError> for CprofLiveError {
+    fn from(e: CprofError) -> Self {
+        // CprofError variants map to Decode (call site supplies the label).
+        // Direct From is used only in contexts where the call is known;
+        // callers pass the label explicitly via Decode { call, source }.
+        // This impl satisfies the brief's "From<CprofError>" requirement and
+        // is usable in contexts where the call label is irrelevant.
+        CprofLiveError::Decode {
+            call: "cprof:analyse",
+            source: e,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rizer_etf::Term;
+    use rizer_symbols::Atom;
+
+    fn known_atom(s: &str) -> Atom {
+        Atom::from_utf8(s.as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn unexpected_reply_displays_call_name() {
+        let err = CprofLiveError::UnexpectedReply {
+            call: "cprof:start/0",
+            term: Box::new(Term::Atom(known_atom("nope"))),
+        };
+        let msg = err.to_string();
+        assert!(msg.contains("cprof:start/0"), "{msg}");
+    }
+
+    #[test]
+    fn decode_wraps_upstream_source() {
+        let source = CprofError::InvalidShape {
+            detail: "test".to_string(),
+        };
+        let err = CprofLiveError::Decode {
+            call: "cprof:analyse/0",
+            source,
+        };
+        let msg = err.to_string();
+        assert!(msg.contains("cprof:analyse/0"), "{msg}");
+    }
+
+    #[test]
+    fn invalid_window_displays_message() {
+        let err = CprofLiveError::InvalidWindow("sample requires a non-zero window");
+        let msg = err.to_string();
+        assert!(msg.contains("non-zero"), "{msg}");
+    }
+
+    #[test]
+    fn rpc_encode_from_impl() {
+        let inner = RpcEncodeError::InvalidLocalCreation { creation: 0 };
+        let err = CprofLiveError::from(inner);
+        assert!(matches!(err, CprofLiveError::RpcEncode(_)));
+    }
+
+    #[test]
+    fn from_cprof_error_becomes_decode() {
+        let inner = CprofError::InvalidShape {
+            detail: "from test".to_string(),
+        };
+        let err = CprofLiveError::from(inner);
+        assert!(matches!(err, CprofLiveError::Decode { .. }));
+    }
+
+    #[test]
+    fn rpc_timeout_displays_call_name() {
+        let err = CprofLiveError::RpcTimeout {
+            call: "cprof:analyse/0",
+        };
+        assert!(err.to_string().contains("cprof:analyse/0"));
+    }
+
+    #[test]
+    fn node_down_displays_call_name() {
+        let err = CprofLiveError::NodeDown {
+            call: "cprof:stop/0",
+        };
+        assert!(err.to_string().contains("cprof:stop/0"));
+    }
+
+    #[test]
+    fn adapter_error_wraps_box() {
+        #[derive(Debug)]
+        struct MockErr;
+        impl std::fmt::Display for MockErr {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "mock adapter err")
+            }
+        }
+        impl std::error::Error for MockErr {}
+
+        let err = CprofLiveError::Adapter(Box::new(MockErr));
+        assert!(err.to_string().contains("mock adapter err"));
+    }
+
+    #[test]
+    fn connect_error_displays_source_message() {
+        let err = CprofLiveError::Connect(DistBlockingError::Closed);
+        let msg = err.to_string();
+        assert!(msg.contains("dist connect failed"), "{msg}");
+    }
+}
