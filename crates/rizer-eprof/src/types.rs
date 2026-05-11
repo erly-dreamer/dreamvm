@@ -1,3 +1,4 @@
+use std::fmt;
 use std::path::{Path, PathBuf};
 
 use rizer_symbols::{Atom, Pid, push_atom_name};
@@ -29,6 +30,17 @@ impl EprofAnalysis {
     /// mode: a single synthetic aggregate entry.
     pub fn processes(&self) -> &[EprofProcess] {
         &self.processes
+    }
+
+    /// Programmatic constructor for downstream simulators / test
+    /// harnesses. `path` is set to `None`; for analyses loaded from
+    /// a file, use [`crate::open`].
+    pub fn new(mode: EprofMode, processes: Vec<EprofProcess>) -> Self {
+        Self {
+            path: None,
+            mode,
+            processes,
+        }
     }
 
     /// Total `(call_count, time_us)` summed across all rows in
@@ -93,6 +105,22 @@ impl EprofProcess {
     /// The `Total:` row at the bottom of this block.
     pub fn total(&self) -> &EprofTotalRow {
         &self.total
+    }
+
+    /// Programmatic constructor for downstream simulators / test
+    /// harnesses.
+    pub fn new(
+        pid: Option<EprofPid>,
+        pct_of_total: Option<f64>,
+        rows: Vec<EprofRow>,
+        total: EprofTotalRow,
+    ) -> Self {
+        Self {
+            pid,
+            pct_of_total,
+            rows,
+            total,
+        }
     }
 }
 
@@ -159,6 +187,12 @@ impl EprofMfa {
     }
 }
 
+impl fmt::Display for EprofMfa {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.to_mfa_string())
+    }
+}
+
 /// Pid as eprof prints it: `<NodeIndex.Id.Serial>` via `~w`.
 /// eprof's text loses the node atom (only the local node index
 /// appears -- always 0 for non-distributed runs). The raw triple
@@ -181,5 +215,16 @@ impl EprofPid {
     /// info; ADR 0012 permits creation==0).
     pub fn with_node(self, node: Atom) -> Pid {
         Pid::new(node, self.id, self.serial, 0u32)
+    }
+}
+
+impl fmt::Display for EprofPid {
+    /// Writes the eprof-text shape `<node_index.id.serial>`. This
+    /// is the format eprof uses when printing local pids; `node_index`
+    /// is always 0 for non-distributed runs. Note: this is **not**
+    /// the same as [`rizer_symbols::Pid`]'s `Display`, which includes
+    /// the node atom.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "<{}.{}.{}>", self.node_index, self.id, self.serial)
     }
 }

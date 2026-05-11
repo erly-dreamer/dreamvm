@@ -26,6 +26,13 @@ impl MsaccData {
     pub fn threads(&self) -> &[MsaccThread] {
         &self.threads
     }
+
+    /// Programmatic constructor for downstream simulators / test
+    /// harnesses. For parsed data, prefer [`crate::parse_bytes`] /
+    /// [`crate::parse_term`].
+    pub fn new(kind: MsaccKind, threads: Vec<MsaccThread>) -> Self {
+        Self { kind, threads }
+    }
 }
 
 /// Which msacc form produced the data.

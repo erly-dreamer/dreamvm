@@ -1,4 +1,6 @@
-use rizer_symbols::Atom;
+use std::fmt;
+
+use rizer_symbols::{Atom, push_atom_name};
 
 /// A parsed cprof analysis result.
 ///
@@ -35,6 +37,16 @@ impl CprofAnalysis {
     /// Per-module call-count entries in source-term order.
     pub fn modules(&self) -> &[CprofModule] {
         &self.modules
+    }
+
+    /// Programmatic constructor for downstream simulators / test
+    /// harnesses. For parsed data, prefer [`crate::parse_bytes`] /
+    /// [`crate::parse_term`].
+    pub fn new(total_call_count: u64, modules: Vec<CprofModule>) -> Self {
+        Self {
+            total_call_count,
+            modules,
+        }
     }
 }
 
@@ -84,4 +96,25 @@ pub struct CprofMfa {
     pub function: Atom,
     /// The function arity.
     pub arity: u32,
+}
+
+impl CprofMfa {
+    /// Format as `module:function/arity` (cprof-printed shape). Atom names
+    /// are single-quoted when they contain non-bare characters, per Erlang
+    /// convention, delegating to [`rizer_symbols::push_atom_name`].
+    pub fn to_mfa_string(&self) -> String {
+        let mut out = String::new();
+        push_atom_name(&mut out, self.module.as_str());
+        out.push(':');
+        push_atom_name(&mut out, self.function.as_str());
+        out.push('/');
+        out.push_str(&self.arity.to_string());
+        out
+    }
+}
+
+impl fmt::Display for CprofMfa {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.to_mfa_string())
+    }
 }

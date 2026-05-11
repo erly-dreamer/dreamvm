@@ -85,6 +85,9 @@ pub struct MsaccData {
 impl MsaccData {
     pub fn kind(&self) -> MsaccKind;
     pub fn threads(&self) -> &[MsaccThread];
+    /// Programmatic constructor for downstream simulators / test
+    /// harnesses. For parsed data use `parse_bytes` / `parse_term`.
+    pub fn new(kind: MsaccKind, threads: Vec<MsaccThread>) -> Self;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

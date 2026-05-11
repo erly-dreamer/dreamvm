@@ -89,6 +89,9 @@ impl EprofAnalysis {
     /// Convenience: total `(call_count, time_us)` summed across
     /// all rows in all processes.
     pub fn totals(&self) -> (u64, u64);
+    /// Programmatic constructor; `path` set to `None`. For parsed
+    /// analyses use `open` or `parse`.
+    pub fn new(mode: EprofMode, processes: Vec<EprofProcess>) -> Self;
 }
 
 /// Which `eprof:analyze/1,2` mode produced the file.
@@ -118,6 +121,17 @@ pub struct EprofProcess {
     rows: Vec<EprofRow>,
     /// Total row at the bottom of each block.
     total: EprofTotalRow,
+}
+
+impl EprofProcess {
+    pub fn pid(&self) -> Option<EprofPid>;
+    pub fn pct_of_total(&self) -> Option<f64>;
+    pub fn rows(&self) -> &[EprofRow];
+    pub fn total(&self) -> &EprofTotalRow;
+    /// Programmatic constructor for downstream simulators / test
+    /// harnesses.
+    pub fn new(pid: Option<EprofPid>, pct_of_total: Option<f64>,
+               rows: Vec<EprofRow>, total: EprofTotalRow) -> Self;
 }
 
 /// One data row.
@@ -162,6 +176,16 @@ pub struct EprofMfa {
     pub arity: u32,
 }
 
+impl EprofMfa {
+    /// Format as `module:function/arity`. Atom names are
+    /// single-quoted when required, per Erlang convention
+    /// (delegating to `rizer_symbols::push_atom_name`).
+    pub fn to_mfa_string(&self) -> String;
+}
+
+/// `Display` delegates to `to_mfa_string`.
+impl fmt::Display for EprofMfa { ... }
+
 /// Pid as eprof prints it: `<NodeIndex.Id.Serial>` via `~w`.
 /// eprof's text loses the node atom (only the local node
 /// index appears -- always 0 for non-distributed runs). The
@@ -181,6 +205,11 @@ impl EprofPid {
     /// info; ADR 0012 permits creation==0).
     pub fn with_node(self, node: Atom) -> rizer_symbols::Pid;
 }
+
+/// `Display` writes the eprof-text shape `<node_index.id.serial>`.
+/// This is eprof-specific; it is **not** the same as
+/// `rizer_symbols::Pid`'s `Display` (which includes the node atom).
+impl fmt::Display for EprofPid { ... }
 
 // ----- error type ---------------------------------------------------
 

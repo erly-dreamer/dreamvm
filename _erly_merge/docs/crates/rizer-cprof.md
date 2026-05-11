@@ -88,6 +88,9 @@ pub struct CprofAnalysis {
 impl CprofAnalysis {
     pub fn total_call_count(&self) -> u64;
     pub fn modules(&self) -> &[CprofModule];
+    /// Programmatic constructor for downstream simulators / test
+    /// harnesses. For parsed data use `parse_bytes` / `parse_term`.
+    pub fn new(total_call_count: u64, modules: Vec<CprofModule>) -> Self;
 }
 
 /// One module's call-count entry.
@@ -127,6 +130,16 @@ pub struct CprofMfa {
     pub function: Atom,
     pub arity: u32,
 }
+
+impl CprofMfa {
+    /// Format as `module:function/arity`. Atom names are
+    /// single-quoted when required, per Erlang convention
+    /// (delegating to `rizer_symbols::push_atom_name`).
+    pub fn to_mfa_string(&self) -> String;
+}
+
+/// `Display` delegates to `to_mfa_string`.
+impl fmt::Display for CprofMfa { ... }
 
 // ----- error type --------------------------------------------------
 
