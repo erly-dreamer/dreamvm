@@ -134,49 +134,12 @@ impl ProcessInfoKeys {
     /// The parameterized [`Item::DictionaryKey`] is excluded because
     /// it requires a per-call `Term` argument. Consumers wanting
     /// dictionary-key queries mix them into a custom `Vec<Item>`.
+    ///
+    /// Delegates to [`rizer_process_info::Item::all_unit_variants`],
+    /// which is the authoritative source. Adding a new variant to
+    /// `Item` flows through here automatically.
     pub fn all() -> Self {
-        Self(vec![
-            Item::RegisteredName,
-            Item::CurrentFunction,
-            Item::InitialCall,
-            Item::Status,
-            Item::Messages,
-            Item::MessageQueueLen,
-            Item::Links,
-            Item::Monitors,
-            Item::MonitoredBy,
-            Item::Dictionary,
-            Item::TrapExit,
-            Item::ErrorHandler,
-            Item::HeapSize,
-            Item::StackSize,
-            Item::Memory,
-            Item::GarbageCollection,
-            Item::GroupLeader,
-            Item::Reductions,
-            Item::Priority,
-            Item::Trace,
-            Item::Binary,
-            Item::SequentialTraceToken,
-            Item::Catchlevel,
-            Item::Backtrace,
-            Item::LastCalls,
-            Item::TotalHeapSize,
-            Item::Suspending,
-            Item::MinHeapSize,
-            Item::MinBinVheapSize,
-            Item::MaxHeapSize,
-            Item::CurrentLocation,
-            Item::CurrentStacktrace,
-            Item::MessageQueueData,
-            Item::GarbageCollectionInfo,
-            Item::MagicRef,
-            Item::FullsweepAfter,
-            Item::Parent,
-            Item::AsyncDist,
-            Item::Label,
-            Item::PriorityMessages,
-        ])
+        Self(Item::all_unit_variants().to_vec())
     }
 }
 

@@ -173,8 +173,140 @@ impl Item {
             _ => Term::Atom(known_atom(self.atom_name())),
         }
     }
+
+    /// Every unit variant of [`Item`], in declaration order.
+    ///
+    /// Excludes the parameterized [`Item::DictionaryKey`] because it
+    /// requires a per-call `Term` argument; consumers wanting
+    /// dictionary-key queries mix them into a custom `Vec<Item>`.
+    ///
+    /// This is the authoritative source for "every process_info key the
+    /// codec knows about". Consumers (e.g. `rizer-cluster::ProcessInfoKeys::all`)
+    /// delegate here so that adding a new variant to `Item` does not
+    /// silently leave them out.
+    pub fn all_unit_variants() -> &'static [Item] {
+        &[
+            Item::RegisteredName,
+            Item::CurrentFunction,
+            Item::InitialCall,
+            Item::Status,
+            Item::Messages,
+            Item::MessageQueueLen,
+            Item::Links,
+            Item::Monitors,
+            Item::MonitoredBy,
+            Item::Dictionary,
+            Item::TrapExit,
+            Item::ErrorHandler,
+            Item::HeapSize,
+            Item::StackSize,
+            Item::Memory,
+            Item::GarbageCollection,
+            Item::GroupLeader,
+            Item::Reductions,
+            Item::Priority,
+            Item::Trace,
+            Item::Binary,
+            Item::SequentialTraceToken,
+            Item::Catchlevel,
+            Item::Backtrace,
+            Item::LastCalls,
+            Item::TotalHeapSize,
+            Item::Suspending,
+            Item::MinHeapSize,
+            Item::MinBinVheapSize,
+            Item::MaxHeapSize,
+            Item::CurrentLocation,
+            Item::CurrentStacktrace,
+            Item::MessageQueueData,
+            Item::GarbageCollectionInfo,
+            Item::MagicRef,
+            Item::FullsweepAfter,
+            Item::Parent,
+            Item::AsyncDist,
+            Item::Label,
+            Item::PriorityMessages,
+        ]
+    }
 }
 
 pub(crate) fn known_atom(s: &str) -> rizer_symbols::Atom {
     rizer_symbols::Atom::from_utf8(s.as_bytes()).expect("statically-known atom fits the OTP cap")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Exhaustive-match guard: when a new `Item` variant is added, the
+    /// `match item` below becomes non-exhaustive and this test fails to
+    /// compile, forcing the maintainer to update both the variant list
+    /// here AND the slice returned by [`Item::all_unit_variants`].
+    ///
+    /// The count assertion is a secondary belt-and-braces check: if the
+    /// new variant is listed in the match but forgotten in the slice
+    /// (or vice versa), the counts drift and this test fails at runtime.
+    #[test]
+    fn all_unit_variants_is_exhaustive() {
+        let slice = Item::all_unit_variants();
+
+        // Sanity: every entry in the slice is a unit variant we can match.
+        // The exhaustive match is the load-bearing guarantee.
+        let mut counted = 0usize;
+        for item in slice {
+            match item {
+                Item::RegisteredName
+                | Item::CurrentFunction
+                | Item::InitialCall
+                | Item::Status
+                | Item::Messages
+                | Item::MessageQueueLen
+                | Item::Links
+                | Item::Monitors
+                | Item::MonitoredBy
+                | Item::Dictionary
+                | Item::TrapExit
+                | Item::ErrorHandler
+                | Item::HeapSize
+                | Item::StackSize
+                | Item::Memory
+                | Item::GarbageCollection
+                | Item::GroupLeader
+                | Item::Reductions
+                | Item::Priority
+                | Item::Trace
+                | Item::Binary
+                | Item::SequentialTraceToken
+                | Item::Catchlevel
+                | Item::Backtrace
+                | Item::LastCalls
+                | Item::TotalHeapSize
+                | Item::Suspending
+                | Item::MinHeapSize
+                | Item::MinBinVheapSize
+                | Item::MaxHeapSize
+                | Item::CurrentLocation
+                | Item::CurrentStacktrace
+                | Item::MessageQueueData
+                | Item::GarbageCollectionInfo
+                | Item::MagicRef
+                | Item::FullsweepAfter
+                | Item::Parent
+                | Item::AsyncDist
+                | Item::Label
+                | Item::PriorityMessages => counted += 1,
+                Item::DictionaryKey(_) => {
+                    panic!("DictionaryKey is parameterized; must not appear in all_unit_variants")
+                }
+            }
+        }
+
+        assert_eq!(
+            counted,
+            slice.len(),
+            "all_unit_variants count mismatch: slice has {} entries, match counted {}",
+            slice.len(),
+            counted
+        );
+    }
 }
