@@ -1638,6 +1638,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "rizer-persistent-term"
+version = "0.0.0"
+dependencies = [
+ "rizer-etf",
+ "rizer-otp-harness",
+ "rizer-rpc",
+ "rizer-symbols",
+ "thiserror",
+]
+
+[[package]]
+name = "rizer-persistent-term-live"
+version = "0.0.0"
+dependencies = [
+ "rizer-epmd-blocking",
+ "rizer-erldist",
+ "rizer-erldist-blocking",
+ "rizer-etf",
+ "rizer-otp-harness",
+ "rizer-persistent-term",
+ "rizer-rpc",
+ "rizer-symbols",
+ "thiserror",
+]
+
+[[package]]
 name = "rizer-pg"
 version = "0.0.0"
 dependencies = [

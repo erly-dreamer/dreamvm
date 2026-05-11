@@ -1,0 +1,146 @@
+# rizer-persistent-term-live
+
+Status: ready (ADR 0017 pair)
+Release: v0.1
+Layer: 5 (depends on `rizer-persistent-term`, `rizer-symbols`, `rizer-etf`,
+`rizer-rpc`, `rizer-erldist`, `rizer-erldist-blocking`)
+Peer-OTP: 26.0+ (inherits from `rizer-persistent-term`)
+
+## What this crate is
+
+The live client half of ADR 0017's sans-io / -live pair for the OTP
+`persistent_term` module. Pairs with `rizer-persistent-term` (the sans-io
+codec, layer 4); this crate owns the connection-driving wrapper:
+
+- `PersistentTermLive<A: Adapter>` -- a connection-owning client generic
+  over the `rizer-erldist::Adapter` trait (re-exported via
+  `rizer-erldist-blocking`).
+- `PersistentTermLive::connect(local, peer, cookie, options)` -- performs
+  the EPMD lookup + dist handshake + local-caller synthesis, returning a
+  ready-to-use client.
+- Four typed methods, one per BIF (`get_all`, `get`, `get_with_default`,
+  `info`), each of which encodes its arguments via the sans-io sibling's
+  encoder, drives the RPC round trip, and decodes the reply via the
+  sibling's decoder.
+- `PersistentTermLiveError` -- the live error type, with seven variants
+  covering both codec-side failures (re-surfaced via
+  `From<PersistentTermError>`) and live-only failures (`Connect`, `Adapter`,
+  `RpcTimeout`, `NodeDown`).
+
+Per ADR 0017, the sans-io codec is `rizer-persistent-term`. Tool builders
+that want only the encoders / decoders without the I/O stack compose against
+that crate directly.
+
+Reference: `erts/preloaded/src/persistent_term.erl`.
+
+## Scope
+
+This crate adds nothing to the BIF family that `rizer-persistent-term` does
+not already cover -- it is the I/O adapter for the codec, no more. The full
+BIF coverage, behavioural guarantees, type rationale, performance budget, test
+strategy, and design notes live in `docs/crates/rizer-persistent-term.md`.
+The shared content is deliberately not duplicated here: the codec doc is the
+authority.
+
+What this crate adds on top of the codec:
+
+- The `PersistentTermLive` type and its `connect` constructor.
+- The four live methods that drive each BIF round trip through an `Adapter`.
+- The four live-only `PersistentTermLiveError` variants (`Connect`, `Adapter`,
+  `RpcTimeout`, `NodeDown`).
+- `From<PersistentTermError>` so codec errors flatten naturally into the live
+  error during `?` propagation.
+
+## Out of scope
+
+### Out of domain
+
+- **Sans-io codec.** Encoders, decoders, typed shapes, and the codec error
+  type all live in `rizer-persistent-term`. Adding any of those here would
+  re-introduce the conflation ADR 0017 split apart.
+- **Mutating operations.** `put/2`, `erase/0`, `erase/1` are out of domain
+  for a read-only query crate. A future `rizer-persistent-term-control`
+  earns its place when a consumer profile surfaces.
+- **Wire-format hardening / DoS resistance.** Per the trust model: this crate
+  trusts its peer is cookie-authenticated. Adversarial-input handling is not
+  a goal.
+
+### Deferred (with engineering reason)
+
+- **Async drive loop.** The `Adapter` trait is generic over
+  blocking-vs-async; a future async backend would land as a sibling adapter.
+  *Engineering reason:* a consumer profile that needs non-blocking I/O has
+  not surfaced. The blocking shape is sufficient for the cluster-toolkit
+  consumers.
+
+## Definition of done for v0.1
+
+- All four methods (`get_all`, `get`, `get_with_default`, `info`) work
+  end-to-end against a real OTP node (realotp integration test).
+- Mock-adapter lifecycle tests confirm: reentrant in sequence, no extra
+  envelopes on drop, connection remains usable after a decoder error,
+  `MockAdapter::dropping_after_send` surfaces as `NodeDown`.
+- Reply-unwrapping tests cover the happy and malformed paths for each BIF
+  (including `get/1` absent -> `None` for the badarg EXIT shape).
+- `From<PersistentTermError>` flattens each codec variant into the matching
+  live variant.
+- All five workspace gates green.
+- Scope-doc Status = `ready`, table row + ADR 0017 reference in
+  `02-roadmap.md`.
+
+## Trust model
+
+Inherits from `rizer-erldist-blocking`'s peer model: the peer has presented a
+valid cookie at handshake time. Same posture as the rest of the phase-9.5 live
+family.
+
+## Performance budget
+
+Per-call overhead dominated by the underlying RPC round trip (sub-millisecond
+on loopback, tens of milliseconds on a typical LAN). Crate-local work --
+envelope construction (sans-io sibling) + decode (sans-io sibling) + drive
+loop (this crate) -- is microseconds. Benchmarks not earned
+(deferred-with-trigger per ADR 0015).
+
+## Test strategy
+
+- **Mock-adapter unit / lifecycle tests** (`tests/lifecycle.rs`,
+  `tests/reply_unwrapping.rs`): drive each live method through
+  `rizer_otp_harness::mock::MockAdapter` with canned replies; assert lifecycle
+  invariants and reply-shape envelopes. Pure decoder edge-cases live next to
+  the codec in `rizer-persistent-term::tests::decoding`; this crate covers
+  the live-driven surface.
+- **Real-OTP integration test** (`tests/realotp.rs`, `#[ignore]` by default):
+  runs the four BIFs end-to-end against an ephemeral `erl` node from
+  `rizer-otp-harness::OtpFixture`. The realotp test uses a freshly-started
+  peer with no pre-populated persistent terms. Assertions: `info()` returns
+  count >= 0 and memory > 0; `get_all()` returns a Vec; `get_with_default`
+  for an absent key returns the default; `get/1` for an absent key returns
+  `None`. Per ADR 0016, no separate oracle file.
+
+## Runtime stance
+
+`!Send` (the underlying `DistConnection` is `!Send`); `!Sync` (one consumer
+per connection). Matches the rest of the phase-9.5 live family.
+
+## Open questions
+
+1. **Connection re-use across multiple `XLive` families.** A tool builder
+   driving cluster-style queries across multiple BIF families currently builds
+   one `XLive` per family. A shared-connection abstraction earns its place
+   when a consumer surfaces multi-wrapper composition; not earned at v0.1.
+
+## Notes on design choices
+
+- **Connection-owning, not borrowing.** Same call as the rest of the
+  phase-9.5 live family. v0.1 keeps the connection-owning shape for symmetry.
+- **Error wrapping over flattening.** `PersistentTermLiveError` has its own
+  variants (`UnexpectedReply`, `MissingInfoKey`, `RpcEncode`) that mirror the
+  codec's `PersistentTermError` rather than carrying a
+  `Codec(PersistentTermError)` wrapper. `From<PersistentTermError>` flattens
+  at the boundary so call sites use `?` naturally.
+- **realotp test asserts absent-key behaviour only.** Setting a persistent
+  term for a round-trip present-value test would require calling the mutating
+  `put/2` BIF, which is out of domain. The absent-key path (`get/1` -> `None`,
+  `get/2` -> default) is the strongest end-to-end assertion available within
+  the read-only scope.

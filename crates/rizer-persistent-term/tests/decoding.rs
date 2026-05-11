@@ -1,0 +1,370 @@
+//! Unit tests for `persistent_term` BIF RPC reply decoding.
+//!
+//! Covers:
+//! - `get/0` reply: empty list, single entry, multiple entries, non-list reply,
+//!   non-2-tuple entry.
+//! - `get/1` reply: present (returns Some(term)), absent (badarg EXIT shape
+//!   -> None), non-badarg tuple falls through as Some, wrong EXIT reason.
+//! - `get/2` reply: returns the term unconditionally.
+//! - `info/0` reply: both keys present, missing `count`, missing `memory`,
+//!   unknown extra key tolerated, wrong shape (non-map).
+//!
+//! Per ADR 0017's test-allocation discipline, these tests are pure-function
+//! sans-io; no `Adapter`, no `PersistentTermLive`. Lifecycle, reply-envelope
+//! unwrapping, and real-OTP integration tests live in
+//! `rizer-persistent-term-live`.
+
+use rizer_etf::Term;
+use rizer_otp_harness::mock::{atom_term, proper_list};
+use rizer_persistent_term::{
+    PersistentTermError, PersistentTermInfo, parse_get_all_reply, parse_get_default_reply,
+    parse_get_reply, parse_info_reply,
+};
+
+const GET_ALL: &str = "persistent_term:get/0";
+const GET: &str = "persistent_term:get/1";
+const GET_DEFAULT: &str = "persistent_term:get/2";
+const INFO: &str = "persistent_term:info";
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+/// Build a `{Key, Value}` 2-tuple as returned by `get/0`.
+fn kv_tuple(key: Term, value: Term) -> Term {
+    Term::Tuple(vec![key, value])
+}
+
+/// Build a map term from a list of `(key_atom_str, value)` pairs.
+fn info_map(count: u64, memory: u64) -> Term {
+    Term::Map(vec![
+        (atom_term("count"), integer_term(count)),
+        (atom_term("memory"), integer_term(memory)),
+    ])
+}
+
+fn integer_term(n: u64) -> Term {
+    if n <= u8::MAX as u64 {
+        Term::SmallInteger(n as u8)
+    } else {
+        // Term::Integer holds i32; clamp to i32::MAX for large test values.
+        Term::Integer(n.min(i32::MAX as u64) as i32)
+    }
+}
+
+/// Build the `{badrpc, {'EXIT', {badarg, []}}}` shape that `rpc:call/4`
+/// delivers when `persistent_term:get/1` raises `error:badarg`.
+fn badarg_exit_reply() -> Term {
+    Term::Tuple(vec![
+        atom_term("badrpc"),
+        Term::Tuple(vec![
+            atom_term("EXIT"),
+            Term::Tuple(vec![atom_term("badarg"), Term::Nil]),
+        ]),
+    ])
+}
+
+// ===========================================================================
+// get/0
+// ===========================================================================
+
+#[test]
+fn get_all_empty_list() {
+    let reply = Term::Nil;
+    let result = parse_get_all_reply(reply, GET_ALL).expect("get_all");
+    assert!(result.is_empty());
+}
+
+#[test]
+fn get_all_single_entry() {
+    let key = atom_term("my_key");
+    let value = Term::SmallInteger(42);
+    let entry = kv_tuple(key.clone(), value.clone());
+    let reply = proper_list(vec![entry]);
+    let result = parse_get_all_reply(reply, GET_ALL).expect("get_all");
+    assert_eq!(result.len(), 1);
+    assert_eq!(result[0].0, key);
+    assert_eq!(result[0].1, value);
+}
+
+#[test]
+fn get_all_multiple_entries_preserved_in_order() {
+    let k1 = atom_term("first");
+    let v1 = Term::SmallInteger(1);
+    let k2 = atom_term("second");
+    let v2 = Term::SmallInteger(2);
+    let reply = proper_list(vec![
+        kv_tuple(k1.clone(), v1.clone()),
+        kv_tuple(k2.clone(), v2.clone()),
+    ]);
+    let result = parse_get_all_reply(reply, GET_ALL).expect("get_all");
+    assert_eq!(result.len(), 2);
+    assert_eq!(result[0].0, k1);
+    assert_eq!(result[0].1, v1);
+    assert_eq!(result[1].0, k2);
+    assert_eq!(result[1].1, v2);
+}
+
+#[test]
+fn get_all_tuple_key_is_preserved() {
+    let key = Term::Tuple(vec![atom_term("my_app"), atom_term("cfg")]);
+    let value = atom_term("value");
+    let reply = proper_list(vec![kv_tuple(key.clone(), value.clone())]);
+    let result = parse_get_all_reply(reply, GET_ALL).expect("get_all");
+    assert_eq!(result[0].0, key);
+    assert_eq!(result[0].1, value);
+}
+
+#[test]
+fn get_all_non_list_reply_is_unexpected_reply() {
+    let reply = atom_term("badrpc");
+    let err = parse_get_all_reply(reply, GET_ALL).expect_err("should fail");
+    assert!(matches!(err, PersistentTermError::UnexpectedReply { .. }));
+}
+
+#[test]
+fn get_all_tuple_reply_is_unexpected_reply() {
+    let reply = Term::Tuple(vec![atom_term("badrpc"), atom_term("nodedown")]);
+    let err = parse_get_all_reply(reply, GET_ALL).expect_err("should fail");
+    assert!(matches!(err, PersistentTermError::UnexpectedReply { .. }));
+}
+
+#[test]
+fn get_all_non_tuple_entry_is_unexpected_reply() {
+    // A bare atom in the list is not a valid {Key, Value} pair.
+    let reply = proper_list(vec![atom_term("not_a_tuple")]);
+    let err = parse_get_all_reply(reply, GET_ALL).expect_err("should fail");
+    assert!(matches!(err, PersistentTermError::UnexpectedReply { .. }));
+}
+
+#[test]
+fn get_all_wrong_arity_tuple_entry_is_unexpected_reply() {
+    // A 3-tuple is not a valid {Key, Value} pair.
+    let reply = proper_list(vec![Term::Tuple(vec![
+        atom_term("k"),
+        atom_term("v"),
+        atom_term("extra"),
+    ])]);
+    let err = parse_get_all_reply(reply, GET_ALL).expect_err("should fail");
+    assert!(matches!(err, PersistentTermError::UnexpectedReply { .. }));
+}
+
+// ===========================================================================
+// get/1
+// ===========================================================================
+
+/// Happy path: any term that is not the badarg EXIT shape is returned as
+/// `Some(term)`.
+#[test]
+fn get_present_atom_returns_some() {
+    let value = atom_term("hello");
+    let result = parse_get_reply(value.clone(), GET).expect("get");
+    assert_eq!(result, Some(value));
+}
+
+#[test]
+fn get_present_integer_returns_some() {
+    let value = Term::SmallInteger(99);
+    let result = parse_get_reply(value.clone(), GET).expect("get");
+    assert_eq!(result, Some(value));
+}
+
+#[test]
+fn get_present_tuple_value_returns_some() {
+    let value = Term::Tuple(vec![atom_term("a"), Term::SmallInteger(1)]);
+    let result = parse_get_reply(value.clone(), GET).expect("get");
+    assert_eq!(result, Some(value));
+}
+
+/// Absent key: `{badrpc, {'EXIT', {badarg, []}}}` -> `Ok(None)`.
+#[test]
+fn get_absent_key_badarg_exit_returns_none() {
+    let reply = badarg_exit_reply();
+    let result = parse_get_reply(reply, GET).expect("get (absent)");
+    assert_eq!(result, None, "badarg EXIT shape should decode to None");
+}
+
+/// Verify the full nested structure: `{badrpc, {'EXIT', {badarg, [stackframe, ...]}}}`.
+#[test]
+fn get_absent_key_badarg_exit_with_stacktrace_returns_none() {
+    let stacktrace = proper_list(vec![Term::Tuple(vec![
+        atom_term("persistent_term"),
+        atom_term("get"),
+        Term::SmallInteger(1),
+        Term::Nil,
+    ])]);
+    let reply = Term::Tuple(vec![
+        atom_term("badrpc"),
+        Term::Tuple(vec![
+            atom_term("EXIT"),
+            Term::Tuple(vec![atom_term("badarg"), stacktrace]),
+        ]),
+    ]);
+    let result = parse_get_reply(reply, GET).expect("get (absent with stacktrace)");
+    assert_eq!(result, None);
+}
+
+/// A `{badrpc, nodedown}` is NOT a badarg EXIT -- it is an adapter-level
+/// failure that the live layer routes differently. At the codec level, this
+/// falls through as `Some({badrpc, nodedown})` rather than `None`. The live
+/// client's drive loop does not hand nodedown replies to the decoder at all;
+/// it detects `Status::Unknown` first. This test documents the codec's
+/// conservative pass-through behaviour.
+#[test]
+fn get_badrpc_nodedown_is_some_not_none() {
+    let reply = Term::Tuple(vec![atom_term("badrpc"), atom_term("nodedown")]);
+    let result = parse_get_reply(reply.clone(), GET).expect("get");
+    // Not a badarg EXIT shape; passes through as Some.
+    assert_eq!(result, Some(reply));
+}
+
+/// `{badrpc, {'EXIT', {undef, _}}}` is NOT a badarg EXIT; it should pass
+/// through as Some.
+#[test]
+fn get_badrpc_exit_undef_is_some_not_none() {
+    let reply = Term::Tuple(vec![
+        atom_term("badrpc"),
+        Term::Tuple(vec![
+            atom_term("EXIT"),
+            Term::Tuple(vec![atom_term("undef"), Term::Nil]),
+        ]),
+    ]);
+    let result = parse_get_reply(reply.clone(), GET).expect("get");
+    assert_eq!(result, Some(reply));
+}
+
+// ===========================================================================
+// get/2
+// ===========================================================================
+
+#[test]
+fn get_default_returns_term_unconditionally() {
+    let value = atom_term("stored_value");
+    let result = parse_get_default_reply(value.clone(), GET_DEFAULT);
+    assert_eq!(result, value);
+}
+
+#[test]
+fn get_default_returns_default_term_as_is() {
+    // When the key is absent, OTP returns the default. The codec cannot
+    // distinguish this from "key present with value == default"; it returns
+    // whatever term the BIF returned.
+    let default = atom_term("my_default");
+    let result = parse_get_default_reply(default.clone(), GET_DEFAULT);
+    assert_eq!(result, default);
+}
+
+#[test]
+fn get_default_returns_map_term() {
+    let value = Term::Map(vec![(atom_term("k"), atom_term("v"))]);
+    let result = parse_get_default_reply(value.clone(), GET_DEFAULT);
+    assert_eq!(result, value);
+}
+
+// ===========================================================================
+// info/0
+// ===========================================================================
+
+#[test]
+fn info_happy_path_both_keys() {
+    let reply = info_map(3, 1024);
+    let info = parse_info_reply(reply, INFO).expect("info");
+    assert_eq!(
+        info,
+        PersistentTermInfo {
+            count: 3,
+            memory: 1024
+        }
+    );
+}
+
+#[test]
+fn info_zero_count_and_memory() {
+    let reply = info_map(0, 0);
+    let info = parse_info_reply(reply, INFO).expect("info");
+    assert_eq!(
+        info,
+        PersistentTermInfo {
+            count: 0,
+            memory: 0
+        }
+    );
+}
+
+#[test]
+fn info_large_memory_value() {
+    // Use a value that fits in i32 but exercises the Integer (non-SmallInteger)
+    // branch. Term::Integer holds i32; 1_000_000 is well within range.
+    let large: u64 = 1_000_000;
+    let reply = Term::Map(vec![
+        (atom_term("count"), integer_term(10)),
+        (atom_term("memory"), integer_term(large)),
+    ]);
+    let info = parse_info_reply(reply, INFO).expect("info");
+    assert_eq!(info.memory, large);
+}
+
+#[test]
+fn info_unknown_extra_key_tolerated() {
+    // A hypothetical future OTP version might add a third info field.
+    let reply = Term::Map(vec![
+        (atom_term("count"), integer_term(5)),
+        (atom_term("memory"), integer_term(512)),
+        (atom_term("future_field"), integer_term(0)),
+    ]);
+    let info = parse_info_reply(reply, INFO).expect("info");
+    assert_eq!(info.count, 5);
+    assert_eq!(info.memory, 512);
+}
+
+#[test]
+fn info_missing_count_key_is_missing_info_key() {
+    let reply = Term::Map(vec![(atom_term("memory"), integer_term(256))]);
+    let err = parse_info_reply(reply, INFO).expect_err("should fail");
+    assert!(
+        matches!(err, PersistentTermError::MissingInfoKey { key, .. } if key == "count"),
+        "expected MissingInfoKey(count), got {err:?}"
+    );
+}
+
+#[test]
+fn info_missing_memory_key_is_missing_info_key() {
+    let reply = Term::Map(vec![(atom_term("count"), integer_term(3))]);
+    let err = parse_info_reply(reply, INFO).expect_err("should fail");
+    assert!(
+        matches!(err, PersistentTermError::MissingInfoKey { key, .. } if key == "memory"),
+        "expected MissingInfoKey(memory), got {err:?}"
+    );
+}
+
+#[test]
+fn info_non_map_reply_is_unexpected_reply() {
+    let reply = atom_term("badrpc");
+    let err = parse_info_reply(reply, INFO).expect_err("should fail");
+    assert!(matches!(err, PersistentTermError::UnexpectedReply { .. }));
+}
+
+#[test]
+fn info_list_reply_is_unexpected_reply() {
+    // info/0 returns a map, not a proplist.
+    let reply = proper_list(vec![
+        Term::Tuple(vec![atom_term("count"), integer_term(1)]),
+        Term::Tuple(vec![atom_term("memory"), integer_term(64)]),
+    ]);
+    let err = parse_info_reply(reply, INFO).expect_err("should fail");
+    assert!(matches!(err, PersistentTermError::UnexpectedReply { .. }));
+}
+
+#[test]
+fn info_nil_reply_is_unexpected_reply() {
+    let reply = Term::Nil;
+    let err = parse_info_reply(reply, INFO).expect_err("should fail");
+    assert!(matches!(err, PersistentTermError::UnexpectedReply { .. }));
+}
+
+#[test]
+fn info_empty_map_surfaces_missing_count_key() {
+    let reply = Term::Map(vec![]);
+    let err = parse_info_reply(reply, INFO).expect_err("should fail");
+    assert!(matches!(err, PersistentTermError::MissingInfoKey { .. }));
+}

@@ -539,6 +539,8 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("rizer-supervisor-live", 5),
         ("rizer-net-kernel", 4),
         ("rizer-net-kernel-live", 5),
+        ("rizer-persistent-term", 4),
+        ("rizer-persistent-term-live", 5),
         ("rizer-process-info", 4),
         ("rizer-process-info-live", 5),
         ("rizer-system-info", 4),
