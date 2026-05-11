@@ -4,6 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use rizer_trace_events::Frame;
+use rizer_trace_events::StreamItem;
 
 use crate::error::FprofError;
 use crate::event::FprofEvent;
@@ -62,22 +63,40 @@ pub fn open(path: impl AsRef<Path>) -> Result<FprofProfile, FprofError> {
 
 /// Parse fprof trace bytes (sans-io). Same decode path
 /// [`open`] uses.
+///
+/// Fail-fast: returns the first framing or ETF error encountered.
+/// Use [`crate::iter_events`] for streaming over corrupted or truncated files.
 pub fn parse(bytes: &[u8]) -> Result<Vec<FprofEvent>, FprofError> {
     let mut events = Vec::new();
-    for (i, frame) in rizer_trace_events::frames(bytes).enumerate() {
-        let frame = frame.map_err(|source| FprofError::Framing {
-            frame_index: i,
-            source: Box::new(source),
-        })?;
-        match frame {
-            Frame::Drop { dropped } => events.push(FprofEvent::Drop { dropped }),
-            Frame::Term { payload } => {
+    let mut frame_index = 0usize;
+    for item in rizer_trace_events::iter_frames(bytes) {
+        match item {
+            StreamItem::Event(Frame::Drop { dropped }) => {
+                frame_index += 1;
+                events.push(FprofEvent::Drop { dropped });
+            }
+            StreamItem::Event(Frame::Term { payload }) => {
+                let idx = frame_index;
+                frame_index += 1;
                 let term =
                     rizer_etf::decode_with_prefix(payload).map_err(|source| FprofError::Etf {
-                        frame_index: i,
+                        frame_index: idx,
                         source,
                     })?;
-                events.push(parse_event(term, i)?);
+                events.push(parse_event(term, idx)?);
+            }
+            StreamItem::Error(trace_err) => {
+                return Err(FprofError::Framing {
+                    frame_index,
+                    source: Box::new(trace_err),
+                });
+            }
+            StreamItem::Corruption { cause, .. } => {
+                // parse() is fail-fast; any framing loss is an error.
+                return Err(FprofError::Framing {
+                    frame_index,
+                    source: Box::new(cause),
+                });
             }
         }
     }

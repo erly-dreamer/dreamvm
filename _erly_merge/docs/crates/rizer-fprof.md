@@ -68,11 +68,35 @@ and a sans-io byte-slice parser.
 pub fn open(path: impl AsRef<Path>)
     -> Result<FprofProfile, FprofError>;
 
-/// Parse fprof trace bytes (sans-io). Same decode path
-/// `open` uses; suitable for callers holding the file
-/// contents in memory already.
+/// Parse fprof trace bytes (sans-io). Fail-fast: returns the first
+/// framing or ETF error encountered. For resilient streaming over
+/// corrupted or truncated files use `iter_events`.
 pub fn parse(bytes: &[u8])
     -> Result<Vec<FprofEvent>, FprofError>;
+
+/// Streaming iterator over fprof trace bytes with byte-level resync
+/// (ADR 0020).  Yields `StreamItem<FprofEvent>`:
+/// - `Event(ev)`: a decoded fprof event.
+/// - `Error(e)`: a well-framed Op==0 body that failed ETF decode.
+///   The iterator continues from the next frame.
+/// - `Corruption { bytes_skipped, cause }`: framing was lost; the
+///   scanner found the next candidate frame header.  Treat the gap
+///   as a timing discontinuity.
+///
+/// Per-frame fprof projection failures for unrecognised shapes surface
+/// as `FprofEvent::Unknown` rather than `StreamItem::Error`, consistent
+/// with fprof's forward-compatibility design.
+pub fn iter_events(bytes: &[u8]) -> EventStream<'_>;
+
+pub struct EventStream<'a> { /* private */ }
+
+impl<'a> Iterator for EventStream<'a> {
+    type Item = StreamItem<FprofEvent>;
+    fn next(&mut self) -> Option<Self::Item>;
+}
+
+// Re-exported from rizer-trace-events for consumer ergonomics.
+pub use rizer_trace_events::StreamItem;
 
 /// A parsed fprof profile.
 #[derive(Debug, Clone)]
@@ -445,13 +469,6 @@ Decoded via `rizer_trace_events::Timestamp::NowStyle`.
   `rizer-disk-log`'s `.idx` reader and per-segment
   threading. Lands when a consumer with a multi-segment
   fprof recording surfaces.
-- **Streaming iterator.** v0.1 returns `Vec<FprofEvent>`.
-  *Engineering reason:* the materialised Vec is bounded by
-  total events; for realistic profiling sessions
-  (seconds-to-minutes of execution) this is in the
-  hundred-thousand range, well within memory. A
-  `events_iter() -> impl Iterator<...>` lands when a
-  consumer surfaces with multi-GB recordings.
 - **Typed variants for non-profiling trace tags.** `register`,
   `link`, `send` etc. surface as `FprofEvent::Unknown`. They
   are not consumed by fprof's analyser; modelling them
