@@ -307,6 +307,17 @@ Layer 3 composition crate. `parse_bytes` is sans-io;
 `rizer-etf`, `rizer-symbols`, and `thiserror`.
 `#![forbid(unsafe_code)]`.
 
+Serde is opt-in via the `serde` feature per ADR 0014. The feature
+is off by default and pulls in the matching feature on
+`rizer-symbols` so embedded `Atom` values deserialize through
+their validating constructor. The cprof types themselves derive
+serde directly -- their only invariant is structural shape (any
+combination of fields the parser can produce is valid; the
+`total_call_count == sum(modules.mod_call_count)` relationship is
+documentation of the source term's meaning, not an enforced
+invariant). `CprofError` is intentionally **not** serde-derived --
+errors are returned at the call site, not persisted.
+
 ## Open questions
 
 1. **ImproperList tail.** `cprof.erl:372` carries

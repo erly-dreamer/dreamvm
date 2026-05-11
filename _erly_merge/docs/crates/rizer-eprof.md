@@ -440,6 +440,15 @@ Layer 3 composition crate. `parse` is sans-io; `open` uses
 (ADR 0003). Std-only at the public surface plus `rizer-symbols`
 and `thiserror`. `#![forbid(unsafe_code)]`.
 
+Serde is opt-in via the `serde` feature per ADR 0014. The feature
+is off by default and pulls in the matching feature on
+`rizer-symbols` so embedded `Atom` values deserialize through
+their validating constructor. The eprof types themselves derive
+serde directly -- their only invariant is structural shape (any
+combination of fields the parser can produce is valid).
+`EprofError` is intentionally **not** serde-derived -- errors are
+returned at the call site, not persisted.
+
 ## Open questions
 
 1. **Column truncation.** eprof's `~.Wts` precision-only
