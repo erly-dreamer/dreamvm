@@ -68,12 +68,31 @@ impl DistConnection {
 }
 
 impl Drop for DistConnection { /* graceful shutdown */ }
+
+// Canonical impl of the sans-io `Adapter` trait (defined in
+// `rizer-erldist`) over `std::net::TcpStream`. Consumers naming
+// the trait pull it from `rizer-erldist` (or via this crate's
+// re-export); the impl ships here next to the type.
+impl rizer_erldist::Adapter for DistConnection {
+    type Error = DistBlockingError;
+    fn send(&mut self, msg: DistMessage) -> Result<(), DistBlockingError>;
+    fn poll(&mut self, timeout: Duration) -> Result<Vec<DistEvent>, DistBlockingError>;
+}
 ```
 
 `HandshakeIdentity`, `DistMessage`, `DistEvent`, `Connection`,
-`PeerInfo`, `DFlags` are re-exported from `rizer-erldist`. The
-adapter adds no new wire types; it converts bytes <-> typed
-values purely by delegating to the state machine.
+`PeerInfo`, `DFlags`, and `Adapter` are re-exported from
+`rizer-erldist`. The adapter adds no new wire types; it
+converts bytes <-> typed values purely by delegating to the
+state machine.
+
+`DistConnection::poll` honours the `Adapter` trait's closure
+contract: at the first detection of peer EOF, missed-tick
+timeout, socket I/O error, or post-handshake decode failure,
+it emits `DistEvent::Closed` once before returning the
+canonical `Err(...)` on subsequent calls. See the
+`Adapter` doc-comment in `rizer-erldist` for the full
+contract.
 
 ### `connect` -- initiator flow
 

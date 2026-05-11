@@ -14,7 +14,7 @@ the VM-wide introspection BIFs. Pairs with `rizer-system-info`
 connection-driving wrapper:
 
 - `SystemInfoLive<A: Adapter>` -- a connection-owning client
-  generic over the `rizer-erldist-blocking::Adapter` trait.
+  generic over the `rizer-erldist::Adapter` trait (re-exported via `rizer-erldist-blocking`).
 - `SystemInfoLive::connect(local, peer, cookie, options)`.
 - Typed methods: `system_info`, `system_info_many`,
   `statistics`, `memory`, `memory_one`, `nodes`,

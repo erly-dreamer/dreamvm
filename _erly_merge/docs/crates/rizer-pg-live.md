@@ -14,7 +14,7 @@ sans-io codec, layer 4); this crate owns the
 connection-driving wrapper:
 
 - `PgLive<A: Adapter>` -- a connection-owning client generic
-  over the `rizer-erldist-blocking::Adapter` trait.
+  over the `rizer-erldist::Adapter` trait (re-exported via `rizer-erldist-blocking`).
 - `PgLive::connect(local, peer, cookie, options)` -- performs
   the EPMD lookup + dist handshake + local-caller synthesis,
   returning a ready-to-use client.

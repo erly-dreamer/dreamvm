@@ -14,7 +14,7 @@ OTP `global` name-registration module. Pairs with `rizer-global`
 connection-driving wrapper:
 
 - `GlobalLive<A: Adapter>` -- a connection-owning client generic
-  over the `rizer-erldist-blocking::Adapter` trait.
+  over the `rizer-erldist::Adapter` trait (re-exported via `rizer-erldist-blocking`).
 - `GlobalLive::connect(local, peer, cookie, options)` --
   performs the EPMD lookup + dist handshake + local-caller
   synthesis, returning a ready-to-use client.

@@ -14,7 +14,7 @@ The live client half of ADR 0017's sans-io / -live pair for
 owns the connection-driving wrapper:
 
 - `ProcessInfoLive<A: Adapter>` -- a connection-owning client
-  generic over the `rizer-erldist-blocking::Adapter` trait.
+  generic over the `rizer-erldist::Adapter` trait (re-exported via `rizer-erldist-blocking`).
 - `ProcessInfoLive::connect(local, peer, cookie, options)` --
   performs the EPMD lookup + dist handshake + local-caller
   synthesis, returning a ready-to-use client.

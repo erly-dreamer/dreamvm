@@ -244,11 +244,10 @@ pub struct Session<'a, A> {
     adapter: &'a mut A,
 }
 
-pub trait Adapter {
-    type Error;
-    fn send(&mut self, msg: DistMessage) -> Result<(), Self::Error>;
-    fn poll(&mut self, timeout: Duration) -> Result<Vec<DistEvent>, Self::Error>;
-}
+// Adapter trait is re-exported from rizer-erldist (sans-io tier);
+// see that crate's docs for the trait surface and the
+// DistEvent::Closed-emission contract every adapter must honour.
+pub use rizer_erldist::Adapter;
 
 impl<'a, A: Adapter> Session<'a, A> {
     pub fn new(rpc: &'a mut Rpc, adapter: &'a mut A) -> Self;
@@ -259,11 +258,13 @@ impl<'a, A: Adapter> Session<'a, A> {
 }
 ```
 
-The `Adapter` trait abstracts over `rizer-erldist-blocking::
-DistConnection` and any future async adapters. v0.1 ships an
-`impl Adapter for rizer_erldist_blocking::DistConnection`
-behind the `blocking` feature flag; the trait itself is in the
-core crate.
+The `Adapter` trait lives in `rizer-erldist` (sans-io tier) and
+is re-exported here. The canonical
+`impl Adapter for rizer_erldist_blocking::DistConnection` lives
+in `rizer-erldist-blocking` next to the type it impls;
+consumers wanting the blocking shape add that crate as their
+own dep. Cluster stays runtime-agnostic at the trait level
+without pulling in `rizer-erldist-blocking`'s I/O machinery.
 
 `Session::<verb>` collapses the (build, send, poll, parse)
 dance into one call. This is what tools that don't need to
@@ -363,17 +364,20 @@ messages do not embed entire decoded terms.
   lands later.
 - **Async-adapter bridge (`rizer-cluster-tokio` / similar).**
   The `Adapter` trait makes async adapters straightforward;
-  v0.1 ships only the `blocking` feature wiring. Async lands
-  when its adapter does (per `rizer-erldist-tokio`'s pace).
+  v0.1 ships against `rizer-erldist-blocking`'s
+  `DistConnection` impl (the canonical impl lives in that
+  crate, next to the type). Async lands when its adapter does
+  (per `rizer-erldist-tokio`'s pace).
 
 ## Definition of done for v0.1
 
 - The `process`, `app`, `ets`, `system` submodules implemented
   per the surface above. No `unsafe`, no `panic!` on user
   input, no `unwrap` outside tests.
-- `Session` ergonomics layer with `Adapter` trait and a
-  `blocking` feature gating the
-  `impl Adapter for rizer_erldist_blocking::DistConnection`.
+- `Session` ergonomics layer re-exports the `Adapter` trait
+  from `rizer-erldist`; the canonical
+  `impl Adapter for rizer_erldist_blocking::DistConnection`
+  lives in that crate.
 - Reply parsers are total over the v0.1 OTP surface (every
   documented reply shape decodes; unexpected shapes return
   `BadReply` with a precise `context`).
@@ -420,10 +424,16 @@ messages do not embed entire decoded terms.
   shape of each result. The integration test is the live
   differential surface; no oracle file at this layer (the
   wire-format truth lives in `rizer-rpc` / `rizer-erldist`).
-- **Session-layer tests.** With the `blocking` feature
-  enabled, `tests/session.rs` exercises the `Session`
-  wrapper against the same realotp scaffolding. Verifies
+- **Session-layer tests.** `tests/session.rs` (with
+  `rizer-erldist-blocking` as a dev-dep) exercises the
+  `Session` wrapper against the realotp scaffolding. Verifies
   the (build, send, poll, parse) flow collapses correctly.
+- **Mock-adapter unit tests** (`tests/unit.rs ::
+  drive_loop_routing`) cover the
+  `Status::Unknown -> SessionError::NodeDown` path via
+  `rizer_otp_harness::mock::MockAdapter::dropping_after_send`,
+  the same harness mock the eight phase-9.5 live wrappers
+  use.
 - **No fuzz target.** The reply-shape surface is fully
   enumerated by OTP's documented per-key shapes; fuzzing
   would not surface new shapes. If a regression escapes the
@@ -433,10 +443,12 @@ messages do not embed entire decoded terms.
 
 Sans-io per ADR 0002. Pure data + parsers. `Send + Sync +
 'static`. Std-only at the public surface plus `rizer-symbols`,
-`rizer-etf`, `rizer-rpc`. The optional `blocking` feature adds
-a path dep on `rizer-erldist-blocking` for the `Session`
-adapter impl; default off for consumers that wire their own
-adapter.
+`rizer-etf`, `rizer-rpc`, and `rizer-erldist` (for the
+`Adapter` trait and the `DistMessage` / `DistEvent` types).
+The canonical `impl Adapter for DistConnection` lives in
+`rizer-erldist-blocking`; consumers wanting that wiring add
+the crate as their own dep. Cluster itself stays
+runtime-agnostic at the trait level.
 
 ## Open questions
 
@@ -450,12 +462,15 @@ adapter.
    thousands of supervisors is slow under that pattern. A
    batched variant (single RPC running the full walk via a
    helper module) lands with the same trigger as Open Q1.
-4. **`Session::Adapter` trait shape.** v0.1's trait takes
-   `&mut self`, mirroring `rizer-erldist-blocking::
-   DistConnection`. An async-adapter-friendly variant might
-   want `Pin<&mut Self>` or a different shape entirely. The
-   trait may need to grow when the second adapter
-   (`rizer-erldist-tokio`) lands.
+4. **`Adapter` trait shape for async adapters.** The trait
+   (now living in `rizer-erldist`) takes `&mut self`,
+   mirroring the canonical
+   `rizer-erldist-blocking::DistConnection` impl. An
+   async-adapter-friendly variant might want
+   `Pin<&mut Self>` or a different shape entirely. The trait
+   may need to grow when the second adapter
+   (`rizer-erldist-tokio`) lands; affects every crate that
+   re-exports it (cluster, the 8 phase-9.5 live wrappers).
 5. **Per-call timeout vs per-session timeout.**
    `Session::<verb>` takes `timeout: Duration` per call. A
    per-session default (with per-call override) is more

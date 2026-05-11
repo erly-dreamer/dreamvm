@@ -14,7 +14,7 @@ sans-io codec, layer 4); this crate owns the
 connection-driving wrapper:
 
 - `AppRuntimeLive<A: Adapter>` -- a connection-owning client
-  generic over the `rizer-erldist-blocking::Adapter` trait.
+  generic over the `rizer-erldist::Adapter` trait (re-exported via `rizer-erldist-blocking`).
 - `AppRuntimeLive::connect(local, peer, cookie, options)` --
   performs the EPMD lookup + dist handshake + local-caller
   synthesis, returning a ready-to-use client.

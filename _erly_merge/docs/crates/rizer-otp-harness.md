@@ -27,7 +27,7 @@ every consumer's tests were duplicating:
    live-wrapper crates each duplicated across two-to-three
    unit-test files (~270 LOC per crate). Lifted as
    [`mock::MockAdapter`] (implementing
-   `rizer_erldist_blocking::Adapter`) plus
+   `rizer_erldist::Adapter`, post-consolidation) plus
    [`mock::extract_alias`], [`mock::mock_rpc`],
    [`mock::mock_peer_info`], and [`mock::mock_local_caller`].
    Opt-in via the `mock` cargo feature so production realotp
@@ -155,6 +155,25 @@ impl OtpFixture {
 pub const EXPECTED_OTP_RELEASE: &str;
 
 pub fn expected_otp_release() -> &'static str;
+
+/// One step of a [`poll_until`] iteration.
+pub enum PollStep<T> {
+    Found(T),
+    NotYet,
+    Fatal(String),
+}
+
+/// Poll `probe` at 50ms cadence until it returns
+/// `PollStep::Found`, the budget elapses, or it returns
+/// `PollStep::Fatal`. Designed for realotp tests that need
+/// to wait out a boot race between EPMD port registration
+/// and the peer's `-eval` boot expression finishing its
+/// setup work. Returns `Ok(t)` on `Found(t)`; `Err(msg)` on
+/// `Fatal(msg)` or budget exhaustion.
+pub fn poll_until<T>(
+    probe: impl FnMut() -> PollStep<T>,
+    budget: Duration,
+) -> Result<T, String>;
 ```
 
 ### `mock` module (feature-gated)
@@ -164,13 +183,30 @@ line. Pulls in `rizer-etf` and `rizer-rpc` (both already in
 the workspace; no new external dep).
 
 ```text
-pub struct MockAdapter { /* private */ }
+pub struct MockAdapter { /* private; internal Mode enum */ }
 
 impl MockAdapter {
+    /// Reply-driven mode: each `poll` pops one reply from the
+    /// queue and delivers it as an `AliasSend` carrying the
+    /// captured outgoing alias.
     pub fn new(replies: Vec<Term>) -> (Self, Rc<RefCell<Vec<DistMessage>>>);
+
+    /// Send-fail mode: every `send` returns
+    /// `Err(MockError("send failure"))`. Use for tests of
+    /// `XLiveError::Adapter(_)` routing.
+    pub fn failing() -> (Self, Rc<RefCell<Vec<DistMessage>>>);
+
+    /// Close-after-send mode: records one outgoing send, then
+    /// on the next `poll` emits `DistEvent::Closed` exactly
+    /// once. The companion `Rpc::on_event` handles `Closed` by
+    /// calling `on_disconnect` internally; subsequent
+    /// `Rpc::poll(pending_id)` returns `Status::Unknown` and
+    /// `drive_pending` surfaces `NodeDown`. Use for tests of
+    /// the `Status::Unknown -> NodeDown` routing path.
+    pub fn dropping_after_send() -> (Self, Rc<RefCell<Vec<DistMessage>>>);
 }
 
-impl rizer_erldist_blocking::Adapter for MockAdapter { /* records sends, drives alias replies */ }
+impl rizer_erldist::Adapter for MockAdapter { /* dispatch on internal Mode */ }
 
 pub struct MockError(pub &'static str);
 
@@ -181,6 +217,10 @@ pub fn mock_peer_info() -> rizer_erldist::PeerInfo;
 pub fn atom(s: &str) -> rizer_symbols::Atom;
 pub fn atom_term(s: &str) -> rizer_etf::Term;
 ```
+
+The three constructors back three internal `Mode` enum
+variants; adding a fourth mode adds an enum arm, not a
+struct field with conditional invariants.
 
 Per-consumer test wiring shrinks to a thin `build_live`
 helper around the harness primitives:
@@ -292,11 +332,14 @@ duplicating.
   accessor present; bumped in lock-step with `mise.toml`'s
   `erlang` entry.
 - `mock` cargo feature gates a `mock` module with
-  `MockAdapter` (impl `rizer_erldist_blocking::Adapter`),
-  `MockError`, `extract_alias`, `mock_local_caller`,
-  `mock_rpc`, `mock_peer_info`, `atom`, `atom_term`. The
-  feature is off by default; consumers opt in on their
-  dev-dep line.
+  `MockAdapter` (impl `rizer_erldist::Adapter`, three
+  behaviour modes: replies-queue / failing /
+  dropping-after-send), `MockError`, `extract_alias`,
+  `mock_local_caller`, `mock_rpc`, `mock_peer_info`, `atom`,
+  `atom_term`. Plus the `poll_until` + `PollStep` polling
+  helper at the crate root (not gated; used by realotp tests
+  across the live family). The `mock` feature is off by
+  default; consumers opt in on their dev-dep line.
 - Workspace registration:
   - `crates/rizer-otp-harness` in root
     `Cargo.toml::workspace.members`.

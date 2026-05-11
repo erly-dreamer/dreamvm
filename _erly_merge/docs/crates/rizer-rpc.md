@@ -118,7 +118,7 @@ surfaces matched replies via `poll`, and one lifecycle verb
   match.
 - `pub fn Rpc::on_event(&mut self, event: &DistEvent) -> Option<PendingId>`
   -- inspects an inbound event from `Connection::feed_bytes`
-  and matches against pending calls. Two reply shapes are
+  and matches against pending calls. Three event shapes are
   recognised:
   1. `DistMessage::AliasSend { alias, message: {[alias|Mref],
      Reply}, .. }` -- the canonical OTP path. `gen:reply/2` for
@@ -128,9 +128,15 @@ surfaces matched replies via `poll`, and one lifecycle verb
   2. `DistMessage::Send { to: SelfPid, message: {[alias|Mref],
      Reply} }` -- the legacy path used by older OTP releases or
      tooling that lacks `DFLAG_ALIAS`. Kept for compatibility.
-  In either case the pending transitions to `Ready(Reply)` and
-  the id returns. Other event shapes are ignored (returns
-  `None`); they belong to the consumer.
+  3. `DistEvent::Closed` -- the dist channel has closed. The
+     handler calls `self.on_disconnect()` internally, draining
+     all pending state. Returns `None` (no specific pending id
+     matched; all of them are now drained). Consumers driving
+     `Rpc` through generic `drive_pending`-style loops surface
+     this as `Status::Unknown` on subsequent `poll(id)` calls
+     -- the natural "peer went down" signal.
+  Other event shapes are ignored (returns `None`); they belong
+  to the consumer.
 - `pub fn Rpc::poll(&mut self, id: PendingId) -> Status`
   -- returns the current status of a pending. `Pending` if the
   alias is unmatched; `Ready(Term)` if a matching reply was

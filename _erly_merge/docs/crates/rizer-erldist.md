@@ -328,6 +328,43 @@ Events emerging from `Connection::feed_bytes`:
   closes the socket. EOF / socket closure is the adapter's
   concern, not the state machine's; the state machine sees
   only bytes.
+- `Closed` -- the dist channel has closed. Emitted at most
+  once per connection lifetime, at the moment the adapter
+  detects closure (peer EOF, missed-tick timeout, socket I/O
+  error, post-handshake decode failure). The companion
+  `rizer-rpc::Rpc::on_event` handles `Closed` by calling
+  `Rpc::on_disconnect()` internally, so `drive_pending`-style
+  loops surface it as `Status::Unknown` without per-consumer
+  bridging.
+
+### `Adapter` trait
+
+The contract every transport implementation honours. Lives
+here (sans-io tier) so consumers like `rizer-cluster` and the
+8 phase-9.5 live wrappers can name it without coupling to any
+specific I/O runtime. `rizer-erldist-blocking` provides the
+canonical `impl Adapter for DistConnection` over
+`std::net::TcpStream`; a hypothetical async sibling would
+implement the same trait against `tokio::net::TcpStream` etc.
+
+```text
+pub trait Adapter {
+    type Error: std::error::Error + Send + Sync + 'static;
+    fn send(&mut self, msg: DistMessage) -> Result<(), Self::Error>;
+    fn poll(&mut self, timeout: Duration) -> Result<Vec<DistEvent>, Self::Error>;
+}
+```
+
+**Closure contract.** When the underlying transport closes
+(peer EOF, missed-tick timeout, socket I/O error,
+post-handshake decode failure), the adapter MUST emit
+`DistEvent::Closed` exactly once before returning errors on
+further `send`/`poll` calls. The `Rpc::on_event` handler for
+`Closed` drains pending state; consumers that drive the wire
+without `Rpc` can match on the event themselves. Adapters
+that do not honour this contract leak the peer-drop signal
+into the generic `Adapter(_)` error variant of their
+consumers.
 
 ### `DistError`
 
