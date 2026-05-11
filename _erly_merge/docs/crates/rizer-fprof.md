@@ -53,12 +53,22 @@ parser's output.
 
 ## Scope
 
-Two surfaces: a path entry point that reads a single trace file
-and a sans-io byte-slice parser.
+Three surfaces: a cheap structural probe for format detection, a
+path entry point that reads a single trace file, and a sans-io
+byte-slice parser.
 
 ### Public API
 
 ```text
+// ----- format probe (ADR 0018) --------------------------------------
+
+/// Cheap structural probe for format detection (ADR 0018).
+/// Returns `true` when `bytes` look like an fprof trace file:
+/// Op==0, SMALL_TUPLE_EXT, arity >= 4. Mutually exclusive with
+/// `rizer_trace_events::probe` -- any bytes accepted here are
+/// rejected there. Never panics, never allocates, never parses.
+pub fn probe(bytes: &[u8]) -> bool;
+
 // ----- entry point --------------------------------------------------
 
 /// Open an fprof trace file. Returns a typed [`FprofProfile`]
