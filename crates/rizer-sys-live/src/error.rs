@@ -1,0 +1,219 @@
+//! Error type for the live `sys` wrapper.
+//!
+//! Wraps `rizer_sys::SysError` (the sans-io codec error) and adds the four
+//! live-drive-loop failure modes: `Connect`, `Adapter`, `RpcTimeout`,
+//! `NodeDown`. Per ADR 0017's API-stability commitment, the variant set
+//! mirrors the pre-split shape; `From<SysError>` flattens decoder errors
+//! into the matching variants so call sites can `?`-propagate naturally.
+
+use std::error::Error as StdError;
+
+use rizer_erldist_blocking::DistBlockingError;
+use rizer_etf::Term;
+use rizer_rpc::RpcEncodeError;
+use rizer_sys::{SysError, TermDescription};
+
+// ---------------------------------------------------------------------------
+// SysLiveError
+// ---------------------------------------------------------------------------
+
+/// Errors returned by [`SysLive`](crate::SysLive).
+#[derive(Debug, thiserror::Error)]
+pub enum SysLiveError {
+    /// Connect / dist-handshake failure during
+    /// [`SysLive::connect`](crate::SysLive::connect).
+    #[error("dist connect failed: {0}")]
+    Connect(#[source] DistBlockingError),
+
+    /// Mid-call control-plane error from the underlying [`Adapter`].
+    ///
+    /// [`Adapter`]: rizer_erldist_blocking::Adapter
+    #[error("control-plane adapter failed: {0}")]
+    Adapter(#[source] Box<dyn StdError + Send + Sync>),
+
+    /// RPC reply was an unexpected shape (e.g. not a `{status, ...}` tuple,
+    /// or a non-`ok` atom from `log` / `statistics`).
+    #[error("unexpected reply to {call}: {term:?}")]
+    UnexpectedReply {
+        /// The remote call whose reply was malformed.
+        call: &'static str,
+        /// The reply term as received. Boxed so error variants stay small.
+        term: Box<Term>,
+    },
+
+    /// The `get_status` items list had an unexpected shape.
+    #[error("malformed get_status reply in {call}: got {got:?}")]
+    DecodeStatus {
+        /// The remote call whose reply was malformed.
+        call: &'static str,
+        /// A description of the offending term.
+        got: TermDescription,
+    },
+
+    /// The statistics proplist had an unexpected shape.
+    #[error("malformed statistics reply in {call}: got {got:?}")]
+    DecodeStatistics {
+        /// The remote call whose statistics value was malformed.
+        call: &'static str,
+        /// A description of the offending term.
+        got: TermDescription,
+    },
+
+    /// A required statistics key was absent from the `statistics` proplist.
+    #[error("missing required statistics key `{key}` in {call}")]
+    MissingStatisticsKey {
+        /// The remote call whose reply was missing a key.
+        call: &'static str,
+        /// The key name that was absent.
+        key: &'static str,
+    },
+
+    /// Local `Rpc` state machine refused the encoding (only fires for
+    /// `creation == 0`, which the wire layer never produces; ADR 0012).
+    #[error("rpc encode failed: {0}")]
+    RpcEncode(#[source] RpcEncodeError),
+
+    /// Round-trip exceeded the per-call timeout.
+    #[error("rpc round-trip timed out for {call}")]
+    RpcTimeout {
+        /// The remote call we were waiting for.
+        call: &'static str,
+    },
+
+    /// Dist channel closed before the reply arrived.
+    #[error("dist channel went down before {call} completed")]
+    NodeDown {
+        /// The remote call we were waiting for.
+        call: &'static str,
+    },
+}
+
+impl From<RpcEncodeError> for SysLiveError {
+    fn from(e: RpcEncodeError) -> Self {
+        SysLiveError::RpcEncode(e)
+    }
+}
+
+impl From<SysError> for SysLiveError {
+    fn from(e: SysError) -> Self {
+        match e {
+            SysError::UnexpectedReply { call, term } => Self::UnexpectedReply { call, term },
+            SysError::DecodeStatus { call, got } => Self::DecodeStatus { call, got },
+            SysError::DecodeStatistics { call, got } => Self::DecodeStatistics { call, got },
+            SysError::MissingStatisticsKey { call, key } => {
+                Self::MissingStatisticsKey { call, key }
+            }
+            SysError::RpcEncode(e) => Self::RpcEncode(e),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rizer_etf::Term;
+    use rizer_otp_harness::mock::atom_term;
+
+    #[test]
+    fn rpc_timeout_displays_call_name() {
+        let err = SysLiveError::RpcTimeout {
+            call: "sys:get_status",
+        };
+        assert!(err.to_string().contains("sys:get_status"));
+    }
+
+    #[test]
+    fn node_down_displays_call_name() {
+        let err = SysLiveError::NodeDown {
+            call: "sys:get_state",
+        };
+        assert!(err.to_string().contains("sys:get_state"));
+    }
+
+    #[test]
+    fn adapter_error_wraps_box() {
+        #[derive(Debug)]
+        struct MockErr;
+        impl std::fmt::Display for MockErr {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "mock adapter failure")
+            }
+        }
+        impl std::error::Error for MockErr {}
+
+        let err = SysLiveError::Adapter(Box::new(MockErr));
+        assert!(err.to_string().contains("mock adapter failure"));
+    }
+
+    #[test]
+    fn from_sys_error_flattens_unexpected_reply() {
+        let codec_err = SysError::UnexpectedReply {
+            call: "sys:get_status",
+            term: Box::new(atom_term("badrpc")),
+        };
+        let live_err: SysLiveError = codec_err.into();
+        match live_err {
+            SysLiveError::UnexpectedReply { call, .. } => {
+                assert_eq!(call, "sys:get_status");
+            }
+            other => panic!("expected UnexpectedReply, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn from_sys_error_flattens_decode_status() {
+        let codec_err = SysError::DecodeStatus {
+            call: "sys:get_status",
+            got: rizer_etf::describe_term(&Term::SmallInteger(1)),
+        };
+        let live_err: SysLiveError = codec_err.into();
+        assert!(matches!(live_err, SysLiveError::DecodeStatus { .. }));
+    }
+
+    #[test]
+    fn from_sys_error_flattens_decode_statistics() {
+        let codec_err = SysError::DecodeStatistics {
+            call: "sys:statistics",
+            got: rizer_etf::describe_term(&Term::SmallInteger(0)),
+        };
+        let live_err: SysLiveError = codec_err.into();
+        assert!(matches!(live_err, SysLiveError::DecodeStatistics { .. }));
+    }
+
+    #[test]
+    fn from_sys_error_flattens_missing_statistics_key() {
+        let codec_err = SysError::MissingStatisticsKey {
+            call: "sys:statistics",
+            key: "reductions",
+        };
+        let live_err: SysLiveError = codec_err.into();
+        assert!(
+            matches!(
+                live_err,
+                SysLiveError::MissingStatisticsKey {
+                    key: "reductions",
+                    ..
+                }
+            ),
+            "expected MissingStatisticsKey(reductions), got {live_err:?}"
+        );
+    }
+
+    #[test]
+    fn rpc_encode_from_impl() {
+        let inner = RpcEncodeError::InvalidLocalCreation { creation: 0 };
+        let err = SysLiveError::from(inner);
+        assert!(matches!(err, SysLiveError::RpcEncode(_)));
+    }
+
+    #[test]
+    fn connect_error_displays_source_message() {
+        let err = SysLiveError::Connect(DistBlockingError::Closed);
+        let msg = err.to_string();
+        assert!(msg.contains("dist connect failed"), "{msg}");
+    }
+}

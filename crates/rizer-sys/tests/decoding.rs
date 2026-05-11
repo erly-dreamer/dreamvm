@@ -1,0 +1,579 @@
+//! Unit tests for `sys` BIF RPC reply decoding.
+//!
+//! Covers:
+//! - `get_status` reply: happy path (running), suspended state, missing items,
+//!   wrong status atom, malformed module pair, non-pid pid field, list of wrong
+//!   length.
+//! - `get_state` reply: raw term passthrough, edge case of `{ok, _}` shape that
+//!   should NOT be unwrapped (rex returns the bare value).
+//! - `log` reply: bare ok, get with empty events, get with multiple events, get
+//!   with non-list payload.
+//! - `statistics` reply: bare ok, get with no_statistics, get with full proplist,
+//!   each required key missing, unknown extra key tolerated, non-integer value for
+//!   a numeric key.
+//!
+//! Per ADR 0017's test-allocation discipline, these tests are pure-function
+//! sans-io; no `Adapter`, no `SysLive`. Lifecycle, reply-envelope unwrapping,
+//! and real-OTP integration tests live in `rizer-sys-live`.
+
+use rizer_etf::Term;
+use rizer_otp_harness::mock::{atom, atom_term, proper_list};
+use rizer_symbols::{Atom, Pid};
+use rizer_sys::{
+    LogReply, StatisticsReply, SysError, SysState, parse_get_state_reply, parse_get_status_reply,
+    parse_log_reply, parse_statistics_reply,
+};
+
+const GET_STATUS: &str = "sys:get_status";
+const GET_STATE: &str = "sys:get_state";
+const LOG: &str = "sys:log";
+const STATISTICS: &str = "sys:statistics";
+
+fn make_pid() -> Pid {
+    Pid::new(atom("nonode@nohost"), 0, 0, 1)
+}
+
+fn pid_term() -> Term {
+    Term::Pid(make_pid())
+}
+
+fn module_pair(module: &str) -> Term {
+    Term::Tuple(vec![atom_term("module"), atom_term(module)])
+}
+
+/// Build a valid `get_status` 4-tuple with the given SysState atom.
+fn status_reply(sys_state: &str) -> Term {
+    let pid = pid_term();
+    let parent = pid_term();
+    let pdict = Term::Nil;
+    let debug = Term::Nil;
+    let misc = atom_term("misc_data");
+    let items = proper_list(vec![pdict, atom_term(sys_state), parent, debug, misc]);
+    Term::Tuple(vec![
+        atom_term("status"),
+        pid,
+        module_pair("my_server"),
+        items,
+    ])
+}
+
+fn stat_pair(key: &str, val: u8) -> Term {
+    Term::Tuple(vec![atom_term(key), Term::SmallInteger(val)])
+}
+
+fn time_term() -> Term {
+    // {{2024, 1, 15}, {10, 30, 0}}
+    let date = Term::Tuple(vec![
+        Term::Integer(2024_i32),
+        Term::SmallInteger(1_u8),
+        Term::SmallInteger(15_u8),
+    ]);
+    let time = Term::Tuple(vec![
+        Term::SmallInteger(10_u8),
+        Term::SmallInteger(30_u8),
+        Term::SmallInteger(0_u8),
+    ]);
+    Term::Tuple(vec![date, time])
+}
+
+/// Build a complete statistics proplist reply.
+fn full_stats_reply() -> Term {
+    proper_list(vec![
+        Term::Tuple(vec![atom_term("start_time"), time_term()]),
+        Term::Tuple(vec![atom_term("current_time"), time_term()]),
+        stat_pair("reductions", 100),
+        stat_pair("messages_in", 10),
+        stat_pair("messages_out", 5),
+    ])
+}
+
+// ===========================================================================
+// get_status
+// ===========================================================================
+
+#[test]
+fn get_status_happy_path_running() {
+    let reply = status_reply("running");
+    let status = parse_get_status_reply(reply, GET_STATUS).expect("get_status");
+    assert!(matches!(status.sys_state, SysState::Running));
+    assert_eq!(status.module.as_str(), "my_server");
+}
+
+#[test]
+fn get_status_suspended_state() {
+    let reply = status_reply("suspended");
+    let status = parse_get_status_reply(reply, GET_STATUS).expect("get_status");
+    assert!(matches!(status.sys_state, SysState::Suspended));
+}
+
+#[test]
+fn get_status_pid_fields_decoded() {
+    let pid = Pid::new(Atom::from_utf8(b"target@127.0.0.1").unwrap(), 42, 0, 1);
+    let parent = Pid::new(Atom::from_utf8(b"target@127.0.0.1").unwrap(), 1, 0, 1);
+    let pdict = Term::Nil;
+    let debug = Term::Nil;
+    let misc = atom_term("misc");
+    let items = proper_list(vec![
+        pdict,
+        atom_term("running"),
+        Term::Pid(parent.clone()),
+        debug,
+        misc,
+    ]);
+    let reply = Term::Tuple(vec![
+        atom_term("status"),
+        Term::Pid(pid.clone()),
+        module_pair("mymod"),
+        items,
+    ]);
+    let status = parse_get_status_reply(reply, GET_STATUS).expect("get_status");
+    assert_eq!(status.pid, pid);
+    assert_eq!(status.parent, parent);
+}
+
+#[test]
+fn get_status_non_tuple_reply_is_unexpected_reply() {
+    let reply = atom_term("badrpc");
+    let err = parse_get_status_reply(reply, GET_STATUS).expect_err("should fail");
+    assert!(matches!(err, SysError::UnexpectedReply { .. }));
+}
+
+#[test]
+fn get_status_wrong_tag_is_unexpected_reply() {
+    let items = proper_list(vec![
+        Term::Nil,
+        atom_term("running"),
+        pid_term(),
+        Term::Nil,
+        atom_term("misc"),
+    ]);
+    let reply = Term::Tuple(vec![
+        atom_term("not_status"),
+        pid_term(),
+        module_pair("m"),
+        items,
+    ]);
+    let err = parse_get_status_reply(reply, GET_STATUS).expect_err("should fail");
+    assert!(matches!(err, SysError::UnexpectedReply { .. }));
+}
+
+#[test]
+fn get_status_wrong_outer_arity_is_unexpected_reply() {
+    // 3-tuple instead of 4-tuple.
+    let reply = Term::Tuple(vec![atom_term("status"), pid_term(), module_pair("m")]);
+    let err = parse_get_status_reply(reply, GET_STATUS).expect_err("should fail");
+    assert!(matches!(err, SysError::UnexpectedReply { .. }));
+}
+
+#[test]
+fn get_status_non_pid_pid_field_is_decode_status() {
+    let items = proper_list(vec![
+        Term::Nil,
+        atom_term("running"),
+        pid_term(),
+        Term::Nil,
+        atom_term("misc"),
+    ]);
+    let reply = Term::Tuple(vec![
+        atom_term("status"),
+        atom_term("not_a_pid"),
+        module_pair("m"),
+        items,
+    ]);
+    let err = parse_get_status_reply(reply, GET_STATUS).expect_err("should fail");
+    assert!(matches!(err, SysError::DecodeStatus { .. }));
+}
+
+#[test]
+fn get_status_malformed_module_pair_is_decode_status() {
+    // {module, Atom} but with a non-atom in position 1.
+    let bad_module = Term::Tuple(vec![atom_term("module"), Term::SmallInteger(42)]);
+    let items = proper_list(vec![
+        Term::Nil,
+        atom_term("running"),
+        pid_term(),
+        Term::Nil,
+        atom_term("misc"),
+    ]);
+    let reply = Term::Tuple(vec![atom_term("status"), pid_term(), bad_module, items]);
+    let err = parse_get_status_reply(reply, GET_STATUS).expect_err("should fail");
+    assert!(matches!(err, SysError::DecodeStatus { .. }));
+}
+
+#[test]
+fn get_status_items_list_wrong_length_is_decode_status() {
+    // 4 items instead of 5.
+    let items = proper_list(vec![Term::Nil, atom_term("running"), pid_term(), Term::Nil]);
+    let reply = Term::Tuple(vec![
+        atom_term("status"),
+        pid_term(),
+        module_pair("m"),
+        items,
+    ]);
+    let err = parse_get_status_reply(reply, GET_STATUS).expect_err("should fail");
+    assert!(matches!(err, SysError::DecodeStatus { .. }));
+}
+
+#[test]
+fn get_status_empty_items_list_is_decode_status() {
+    let reply = Term::Tuple(vec![
+        atom_term("status"),
+        pid_term(),
+        module_pair("m"),
+        Term::Nil,
+    ]);
+    let err = parse_get_status_reply(reply, GET_STATUS).expect_err("should fail");
+    assert!(matches!(err, SysError::DecodeStatus { .. }));
+}
+
+#[test]
+fn get_status_unknown_sys_state_atom_is_decode_status() {
+    let items = proper_list(vec![
+        Term::Nil,
+        atom_term("napping"),
+        pid_term(),
+        Term::Nil,
+        atom_term("misc"),
+    ]);
+    let reply = Term::Tuple(vec![
+        atom_term("status"),
+        pid_term(),
+        module_pair("m"),
+        items,
+    ]);
+    let err = parse_get_status_reply(reply, GET_STATUS).expect_err("should fail");
+    assert!(matches!(err, SysError::DecodeStatus { .. }));
+}
+
+#[test]
+fn get_status_non_pid_parent_field_is_decode_status() {
+    let items = proper_list(vec![
+        Term::Nil,
+        atom_term("running"),
+        atom_term("not_a_pid"),
+        Term::Nil,
+        atom_term("misc"),
+    ]);
+    let reply = Term::Tuple(vec![
+        atom_term("status"),
+        pid_term(),
+        module_pair("m"),
+        items,
+    ]);
+    let err = parse_get_status_reply(reply, GET_STATUS).expect_err("should fail");
+    assert!(matches!(err, SysError::DecodeStatus { .. }));
+}
+
+#[test]
+fn get_status_pdict_debug_misc_passed_through_opaque() {
+    let pdict = proper_list(vec![Term::Tuple(vec![atom_term("key"), atom_term("val")])]);
+    let debug = proper_list(vec![atom_term("some_debug_opt")]);
+    let misc = Term::Tuple(vec![atom_term("state"), Term::SmallInteger(42)]);
+    let items = proper_list(vec![
+        pdict.clone(),
+        atom_term("running"),
+        pid_term(),
+        debug.clone(),
+        misc.clone(),
+    ]);
+    let reply = Term::Tuple(vec![
+        atom_term("status"),
+        pid_term(),
+        module_pair("m"),
+        items,
+    ]);
+    let status = parse_get_status_reply(reply, GET_STATUS).expect("get_status");
+    assert_eq!(status.pdict, pdict);
+    assert_eq!(status.debug, debug);
+    assert_eq!(status.misc, misc);
+}
+
+// ===========================================================================
+// get_state
+// ===========================================================================
+
+#[test]
+fn get_state_raw_term_passthrough() {
+    // rex returns the bare state; decoder passes it through unchanged.
+    let state = Term::Tuple(vec![atom_term("idle"), Term::SmallInteger(0)]);
+    let result = parse_get_state_reply(state.clone(), GET_STATE).expect("get_state");
+    assert_eq!(result, state);
+}
+
+#[test]
+fn get_state_nil_passthrough() {
+    let result = parse_get_state_reply(Term::Nil, GET_STATE).expect("get_state");
+    assert_eq!(result, Term::Nil);
+}
+
+#[test]
+fn get_state_ok_tuple_not_unwrapped() {
+    // If rex returned {ok, State} for some reason, the decoder should NOT unwrap it
+    // (sys:get_state/1 does the unwrap internally; rex delivers bare State).
+    // The decoder is a passthrough; it returns whatever it receives.
+    let payload = Term::Tuple(vec![atom_term("ok"), atom_term("some_state")]);
+    let result = parse_get_state_reply(payload.clone(), GET_STATE).expect("get_state");
+    assert_eq!(result, payload, "decoder must not unwrap {{ok, _}} shapes");
+}
+
+#[test]
+fn get_state_atom_passthrough() {
+    let state = atom_term("idle");
+    let result = parse_get_state_reply(state.clone(), GET_STATE).expect("get_state");
+    assert_eq!(result, state);
+}
+
+// ===========================================================================
+// log
+// ===========================================================================
+
+#[test]
+fn log_bare_ok_returns_ok_variant() {
+    let reply = atom_term("ok");
+    let result = parse_log_reply(reply, LOG).expect("log");
+    assert!(matches!(result, LogReply::Ok));
+}
+
+#[test]
+fn log_get_with_empty_events_returns_empty_vec() {
+    let reply = Term::Tuple(vec![atom_term("ok"), Term::Nil]);
+    let result = parse_log_reply(reply, LOG).expect("log");
+    match result {
+        LogReply::Events(evs) => assert!(evs.is_empty()),
+        other => panic!("expected Events([]), got {other:?}"),
+    }
+}
+
+#[test]
+fn log_get_with_multiple_events_returns_vec() {
+    let events = proper_list(vec![
+        Term::Tuple(vec![atom_term("in"), atom_term("some_msg")]),
+        Term::Tuple(vec![
+            atom_term("out"),
+            atom_term("reply"),
+            atom_term("from"),
+        ]),
+    ]);
+    let reply = Term::Tuple(vec![atom_term("ok"), events]);
+    let result = parse_log_reply(reply, LOG).expect("log");
+    match result {
+        LogReply::Events(evs) => assert_eq!(evs.len(), 2),
+        other => panic!("expected Events([_, _]), got {other:?}"),
+    }
+}
+
+#[test]
+fn log_get_with_non_list_payload_is_unexpected_reply() {
+    // {ok, not_a_list} is malformed.
+    let reply = Term::Tuple(vec![atom_term("ok"), atom_term("not_a_list")]);
+    let err = parse_log_reply(reply, LOG).expect_err("should fail");
+    assert!(matches!(err, SysError::UnexpectedReply { .. }));
+}
+
+#[test]
+fn log_non_ok_atom_is_unexpected_reply() {
+    let reply = atom_term("error");
+    let err = parse_log_reply(reply, LOG).expect_err("should fail");
+    assert!(matches!(err, SysError::UnexpectedReply { .. }));
+}
+
+#[test]
+fn log_tuple_with_wrong_tag_is_unexpected_reply() {
+    let reply = Term::Tuple(vec![atom_term("error"), atom_term("reason")]);
+    let err = parse_log_reply(reply, LOG).expect_err("should fail");
+    assert!(matches!(err, SysError::UnexpectedReply { .. }));
+}
+
+#[test]
+fn log_non_tuple_non_ok_atom_is_unexpected_reply() {
+    let reply = Term::SmallInteger(99);
+    let err = parse_log_reply(reply, LOG).expect_err("should fail");
+    assert!(matches!(err, SysError::UnexpectedReply { .. }));
+}
+
+// ===========================================================================
+// statistics
+// ===========================================================================
+
+#[test]
+fn statistics_bare_ok_returns_ok_variant() {
+    let reply = atom_term("ok");
+    let result = parse_statistics_reply(reply, STATISTICS).expect("statistics");
+    assert!(matches!(result, StatisticsReply::Ok));
+}
+
+#[test]
+fn statistics_get_no_statistics() {
+    let reply = Term::Tuple(vec![atom_term("ok"), atom_term("no_statistics")]);
+    let result = parse_statistics_reply(reply, STATISTICS).expect("statistics");
+    assert!(matches!(result, StatisticsReply::NoStatistics));
+}
+
+#[test]
+fn statistics_get_full_proplist_returns_stats() {
+    let reply = Term::Tuple(vec![atom_term("ok"), full_stats_reply()]);
+    let result = parse_statistics_reply(reply, STATISTICS).expect("statistics");
+    match result {
+        StatisticsReply::Stats(s) => {
+            assert_eq!(s.reductions, 100);
+            assert_eq!(s.messages_in, 10);
+            assert_eq!(s.messages_out, 5);
+        }
+        other => panic!("expected Stats, got {other:?}"),
+    }
+}
+
+#[test]
+fn statistics_missing_start_time_is_missing_key() {
+    let reply_payload = proper_list(vec![
+        Term::Tuple(vec![atom_term("current_time"), time_term()]),
+        stat_pair("reductions", 0),
+        stat_pair("messages_in", 0),
+        stat_pair("messages_out", 0),
+    ]);
+    let reply = Term::Tuple(vec![atom_term("ok"), reply_payload]);
+    let err = parse_statistics_reply(reply, STATISTICS).expect_err("should fail");
+    assert!(
+        matches!(
+            err,
+            SysError::MissingStatisticsKey {
+                key: "start_time",
+                ..
+            }
+        ),
+        "expected MissingStatisticsKey(start_time), got {err:?}"
+    );
+}
+
+#[test]
+fn statistics_missing_current_time_is_missing_key() {
+    let reply_payload = proper_list(vec![
+        Term::Tuple(vec![atom_term("start_time"), time_term()]),
+        stat_pair("reductions", 0),
+        stat_pair("messages_in", 0),
+        stat_pair("messages_out", 0),
+    ]);
+    let reply = Term::Tuple(vec![atom_term("ok"), reply_payload]);
+    let err = parse_statistics_reply(reply, STATISTICS).expect_err("should fail");
+    assert!(
+        matches!(
+            err,
+            SysError::MissingStatisticsKey {
+                key: "current_time",
+                ..
+            }
+        ),
+        "expected MissingStatisticsKey(current_time), got {err:?}"
+    );
+}
+
+#[test]
+fn statistics_missing_reductions_is_missing_key() {
+    let reply_payload = proper_list(vec![
+        Term::Tuple(vec![atom_term("start_time"), time_term()]),
+        Term::Tuple(vec![atom_term("current_time"), time_term()]),
+        stat_pair("messages_in", 0),
+        stat_pair("messages_out", 0),
+    ]);
+    let reply = Term::Tuple(vec![atom_term("ok"), reply_payload]);
+    let err = parse_statistics_reply(reply, STATISTICS).expect_err("should fail");
+    assert!(
+        matches!(
+            err,
+            SysError::MissingStatisticsKey {
+                key: "reductions",
+                ..
+            }
+        ),
+        "expected MissingStatisticsKey(reductions), got {err:?}"
+    );
+}
+
+#[test]
+fn statistics_missing_messages_in_is_missing_key() {
+    let reply_payload = proper_list(vec![
+        Term::Tuple(vec![atom_term("start_time"), time_term()]),
+        Term::Tuple(vec![atom_term("current_time"), time_term()]),
+        stat_pair("reductions", 0),
+        stat_pair("messages_out", 0),
+    ]);
+    let reply = Term::Tuple(vec![atom_term("ok"), reply_payload]);
+    let err = parse_statistics_reply(reply, STATISTICS).expect_err("should fail");
+    assert!(
+        matches!(
+            err,
+            SysError::MissingStatisticsKey {
+                key: "messages_in",
+                ..
+            }
+        ),
+        "expected MissingStatisticsKey(messages_in), got {err:?}"
+    );
+}
+
+#[test]
+fn statistics_missing_messages_out_is_missing_key() {
+    let reply_payload = proper_list(vec![
+        Term::Tuple(vec![atom_term("start_time"), time_term()]),
+        Term::Tuple(vec![atom_term("current_time"), time_term()]),
+        stat_pair("reductions", 0),
+        stat_pair("messages_in", 0),
+    ]);
+    let reply = Term::Tuple(vec![atom_term("ok"), reply_payload]);
+    let err = parse_statistics_reply(reply, STATISTICS).expect_err("should fail");
+    assert!(
+        matches!(
+            err,
+            SysError::MissingStatisticsKey {
+                key: "messages_out",
+                ..
+            }
+        ),
+        "expected MissingStatisticsKey(messages_out), got {err:?}"
+    );
+}
+
+#[test]
+fn statistics_unknown_extra_key_tolerated() {
+    let reply_payload = proper_list(vec![
+        Term::Tuple(vec![atom_term("start_time"), time_term()]),
+        Term::Tuple(vec![atom_term("current_time"), time_term()]),
+        stat_pair("reductions", 0),
+        stat_pair("messages_in", 0),
+        stat_pair("messages_out", 0),
+        stat_pair("future_counter", 42),
+    ]);
+    let reply = Term::Tuple(vec![atom_term("ok"), reply_payload]);
+    let result = parse_statistics_reply(reply, STATISTICS).expect("statistics");
+    assert!(matches!(result, StatisticsReply::Stats(_)));
+}
+
+#[test]
+fn statistics_non_list_payload_is_unexpected_reply() {
+    let reply = Term::Tuple(vec![atom_term("ok"), atom_term("bad_payload")]);
+    // "bad_payload" is not "no_statistics" so it falls through to UnexpectedReply.
+    let err = parse_statistics_reply(reply, STATISTICS).expect_err("should fail");
+    assert!(matches!(err, SysError::UnexpectedReply { .. }));
+}
+
+#[test]
+fn statistics_non_ok_atom_is_unexpected_reply() {
+    let reply = atom_term("error");
+    let err = parse_statistics_reply(reply, STATISTICS).expect_err("should fail");
+    assert!(matches!(err, SysError::UnexpectedReply { .. }));
+}
+
+#[test]
+fn statistics_non_integer_reduction_value_is_decode_statistics() {
+    let reply_payload = proper_list(vec![
+        Term::Tuple(vec![atom_term("start_time"), time_term()]),
+        Term::Tuple(vec![atom_term("current_time"), time_term()]),
+        // reductions value is an atom, not an integer
+        Term::Tuple(vec![atom_term("reductions"), atom_term("bad")]),
+        stat_pair("messages_in", 0),
+        stat_pair("messages_out", 0),
+    ]);
+    let reply = Term::Tuple(vec![atom_term("ok"), reply_payload]);
+    let err = parse_statistics_reply(reply, STATISTICS).expect_err("should fail");
+    assert!(matches!(err, SysError::DecodeStatistics { .. }));
+}

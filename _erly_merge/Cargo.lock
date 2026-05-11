@@ -1890,6 +1890,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "rizer-sys"
+version = "0.0.0"
+dependencies = [
+ "rizer-etf",
+ "rizer-otp-harness",
+ "rizer-rpc",
+ "rizer-symbols",
+ "thiserror",
+]
+
+[[package]]
+name = "rizer-sys-live"
+version = "0.0.0"
+dependencies = [
+ "rizer-epmd-blocking",
+ "rizer-erldist",
+ "rizer-erldist-blocking",
+ "rizer-etf",
+ "rizer-otp-harness",
+ "rizer-rpc",
+ "rizer-symbols",
+ "rizer-sys",
+ "thiserror",
+]
+
+[[package]]
 name = "rizer-system-info"
 version = "0.0.0"
 dependencies = [
