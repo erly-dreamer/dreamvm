@@ -47,11 +47,13 @@
 mod error;
 mod parse;
 mod print;
+mod probe;
 mod tokenize;
 
 pub use error::{ParseError, ParseErrorKind};
 pub use parse::{parse_term, parse_terms};
 pub use print::{print_term, print_terms};
+pub use probe::probe;
 
 // Re-export Term so consumers can use it without importing rizer-etf directly.
 pub use rizer_etf::Term;

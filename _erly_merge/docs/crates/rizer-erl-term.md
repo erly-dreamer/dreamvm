@@ -52,9 +52,17 @@ either).
 ### Entry points
 
 ```text
+pub fn probe(bytes: &[u8]) -> bool;
 pub fn parse_terms(bytes: &[u8]) -> Result<Vec<Term>, ParseError>;
 pub fn parse_term(bytes: &[u8]) -> Result<Term, ParseError>;
 ```
+
+`probe` returns `true` if `bytes` look like a `file:consult/1`-compatible
+Erlang term source file: valid UTF-8 whose first non-whitespace character
+(after skipping comments) is a legal term starter (`{`, `[`, `"`, `'`, a
+digit, `$`, `<`, `-`, or a lowercase letter). This is a **weak probe** --
+consumers must run it last, after all binary-format probes. Never panics;
+no allocation. Per ADR 0018.
 
 `parse_terms` is the general form: parses zero or more
 period-terminated terms, ignoring inter-term whitespace and
