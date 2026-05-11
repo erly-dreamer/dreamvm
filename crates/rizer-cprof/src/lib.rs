@@ -29,9 +29,11 @@
 
 mod error;
 mod parse;
+mod probe;
 mod types;
 
 pub use error::CprofError;
+pub use probe::probe;
 pub use types::{CprofAnalysis, CprofFunction, CprofMfa, CprofModule};
 
 /// Parse ETF-encoded bytes (with the 131 version prefix) of a
