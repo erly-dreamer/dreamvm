@@ -23,13 +23,39 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**`rizer-pg` + `rizer-pg-live` shipped.** First new phase-9.5
-BIF-wrapper pair under the post-consolidation ADR-0017 shape;
-the template future pairs (`rizer-global`, `rizer-supervisor`,
-etc.) follow. See *Up next* for the remaining phase-9.5
-sequence.
+**`rizer-pg` + `rizer-pg-live` and `rizer-global` +
+`rizer-global-live` shipped.** Two phase-9.5 BIF-wrapper pairs
+under the post-consolidation ADR-0017 shape; the template the
+remaining pairs (`rizer-supervisor`, `rizer-net-kernel`,
+`rizer-persistent-term`) follow. See *Up next*.
 
 Recently shipped:
+
+- **`rizer-global` + `rizer-global-live`.** Sans-io codec at
+  layer 4 + live client at layer 5, wrapping the query-only
+  surface of OTP `global`: `registered_names/0`,
+  `whereis_name/1`. Names are arbitrary `Term` per OTP's
+  `Name :: term()`. Two-variant codec error (`UnexpectedReply`
+  carrying the full term, `RpcEncode`); six-variant live
+  error. Realotp boots a long-lived globally-registered
+  process via `-eval` and exercises both BIFs end-to-end.
+  Out-of-scope: mutating ops (`register_name`,
+  `unregister_name`, `re_register_name`, external variants),
+  locking primitives (`set_lock`, `del_lock`, `trans`),
+  side-effectful `send/2`, lifecycle / cluster-coordination
+  (`sync`, `disconnect`, start/stop), conflict-resolution
+  callbacks, private `info/0`, sibling modules
+  (`global_group`, `global_search`).
+
+  Initial implementation included a speculative `DecodePid`
+  variant + `TermDescription` carrying a typed shape
+  descriptor "for type-system honesty against future OTP
+  envelope drift". That is precisely the dead-variant smell
+  the simplicity discipline forbids pre-1.0; the OTP wire
+  shape's `pid()` and `undefined` arms are already handled
+  explicitly, and anything else is `UnexpectedReply` with
+  the full term attached. The variant + its scaffolding were
+  deleted before ship; scope docs record the rationale.
 
 - **`rizer-pg` + `rizer-pg-live`.** Sans-io codec at layer 4
   + live client at layer 5, wrapping the query-only surface
@@ -37,13 +63,6 @@ Recently shipped:
   `get_local_members/2`. Groups are arbitrary `Term` per
   OTP's `group() :: term()`. Default scope atom `pg` exposed
   via `default_scope()` so consumers do not type the literal.
-  Mock-adapter lifecycle + reply-unwrapping unit tests via
-  `rizer_otp_harness::mock`; realotp test exercises a
-  long-lived joined process via `-eval` boot expression.
-  Out-of-scope: mutating ops, subscription surface
-  (`monitor_scope`/`monitor`/`demonitor`), private
-  `which_local_groups`, internal `data_publisher` callbacks,
-  legacy `pg2`.
 
   Review found two BLOCKERs caught pre-commit: a dead
   `rizer-erldist` dep in the sans-io crate (template-copy
@@ -52,7 +71,7 @@ Recently shipped:
   guarantee holds for local-side updates only; multi-node
   cluster paths can leave transient empty-membership rows.
   Both fixed; the decoder's pass-through stance was already
-  correct so no implementation change. Routed below.
+  correct so no implementation change.
 
 Older entries pruned. Detail in scope docs and `git log`.
 
@@ -66,13 +85,11 @@ Per-crate scope and consumer profiles live in
 Currently-active threads worth knowing about beyond the
 table:
 
-- **Phase 9.5 sequence.** `rizer-global` is the next pair up --
-  same ADR-0017 codec + `-live` shape, wrapping
-  `global:registered_names/0` / `whereis_name/1` /
-  `whois/1` and related lookup surface. Remaining
-  runtime-only queries follow: rizer-net-kernel,
-  rizer-supervisor, rizer-persistent-term. The
-  `-{c,e,f}prof-live` trigger-and-collect crates and
+- **Phase 9.5 sequence.** `rizer-supervisor` is the next pair
+  up -- recursive `supervisor:which_children/1` walk under
+  the ADR-0017 codec + `-live` shape. Remaining runtime-only
+  queries follow: rizer-net-kernel, rizer-persistent-term.
+  The `-{c,e,f}prof-live` trigger-and-collect crates and
   `rizer-crashdump-trigger` round out the phase.
 - **Multi-OTP fixture infrastructure** -- shared helpers
   landed; adoption is opt-in per crate via the `--otp <vsn>`
@@ -121,6 +138,30 @@ runs.
   variant is per-function. Per-position exposure lands when
   `rizer-types` provides typed-lattice support. Details in
   `docs/crates/rizer-spec-diff.md` Deferred section.
+- **`NodeDown` live-error variant routing untested at mock
+  level.** Across all phase-9.5 live wrappers
+  (`rizer-app-runtime-live`, `rizer-process-info-live`,
+  `rizer-system-info-live`, `rizer-trace-live`,
+  `rizer-instrument-live`, `rizer-msacc-live`,
+  `rizer-pg-live`, `rizer-global-live`), the
+  `Status::Unknown -> NodeDown` path in `drive_pending` is
+  covered only by Display tests that construct the variant
+  directly. The actual routing depends on a `DistEvent` that
+  `MockAdapter` does not currently model. Worth a single
+  follow-up that extends `MockAdapter` with a
+  `drain_unknown` mode or equivalent, then a one-line test
+  in each live crate. Not a forcing function on its own.
+
+- **`lifecycle.rs` / `reply_unwrapping.rs` happy-path
+  overlap.** Across the same set of phase-9.5 live crates,
+  the lifecycle suite tests `decodes_cleanly` shapes for
+  each BIF that the reply_unwrapping suite also covers. The
+  distinction (lifecycle = full send-then-decode path,
+  reply_unwrapping = decode-side) is defensible but the
+  duplication creates noise. A one-line comment in each
+  lifecycle test explaining the lifecycle-coverage angle
+  would close it; or trim the overlap. Not urgent.
+
 - **Dead `rizer-erldist` dep in sans-io codec Cargo.tomls.**
   `rizer-pg`'s review surfaced that the dep was declared but
   never `use`d in source. The same template-copy pattern
@@ -153,10 +194,10 @@ questions are not duplicated here.
 
 ## Recent discoveries
 
-(empty -- the two rizer-pg review BLOCKERs were resolved
-in the same commit; the dead-`rizer-erldist`-dep template
-artefact also exists in `rizer-app-runtime`,
-`rizer-process-info`, `rizer-system-info` Cargo.tomls. Not
-fixed here -- shipped scope docs cleared via ADR 0005 walks
-and the pattern is forward-looking only. Routed to *Open
-questions* below.)
+(empty -- the rizer-global speculative-variant cleanup
+landed in the same commit as the buildout. Two follow-on
+nits from review captured in plan.md *Open questions*:
+NodeDown routing untested at mock-adapter level across all
+phase-9.5 live wrappers; lifecycle/reply_unwrapping happy-
+path overlap is duplicate test surface across the same
+crates.)
