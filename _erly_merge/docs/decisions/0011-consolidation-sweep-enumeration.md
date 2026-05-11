@@ -23,9 +23,8 @@ Two recent failures expose the gap:
    reviewers did not see it because each was scoped to a single
    crate.
 
-2. The atom-quoting consolidation (commit `43d653c`) pulled
-   `is_bare_atom_name`, `is_reserved_word`, and `push_atom_name`
-   into `rizer-symbols`. The pre-consolidation grep enumerated
+2. The atom-quoting consolidation pulled `is_bare_atom_name`,
+   `is_reserved_word`, and `push_atom_name` into `rizer-symbols`. The pre-consolidation grep enumerated
    four crates with local copies (`rizer-erl-ast`, `rizer-spec`,
    `rizer-appup`, `rizer-erl-term`). The cumulative review caught
    that `rizer-relup` was a fifth -- carrying the same drift

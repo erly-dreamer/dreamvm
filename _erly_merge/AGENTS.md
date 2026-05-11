@@ -374,14 +374,14 @@ expensive mistakes.
   Property tests against our own model cannot catch
   implementation bias. Oracle-backed differential tests are the
   discipline. ADR 0008 is the pattern; not optional.
-- **Self-referential commit SHAs in a single commit.** A doc
-  note that says "(commit `<SHA>`)" pointing at its own commit
-  cannot be written in a single commit -- it requires `--amend`
-  to embed the real hash. Split into two commits: the work
-  commit, then a follow-up doc commit that names its SHA. The
-  "always create NEW commits rather than amending" rule
-  applies; the self-reference is the giveaway you've slipped
-  into amend territory.
+- **Naming commit SHAs in durable docs.** Pre-public rebase,
+  commit signing, and rebase merges all rewrite history; SHAs
+  in scope docs, ADRs, plan.md, by-design, stewardship docs,
+  AGENTS.md, and memory files rot the moment a rebase lands.
+  Reference work by what it did ("the cluster-consolidation
+  chunk 1," "the ADR-0017 sans-io / -live split"), not by its
+  current SHA. Commit message bodies are exempt -- those rebase
+  with the work.
 
 ## Build and test
 

@@ -26,11 +26,11 @@ See `loop.md` for how to update this file.
 **Cluster consolidation complete; ADR 0017 splits complete.**
 See *Up next* for the phase-9.5 sequence.
 
-This session shipped eight commits closing the cluster
-consolidation: ADR 0017 (`05b9103`), the three retroactive
-splits (`ba3549b`, `4e6eab5`, `15030d1`), the roadmap status
-flip (`8b7e164`), and the three cluster delegation chunks
-(`9f3031d`, `3fede30`, `e121001`). The architecture now has
+This session closed the cluster consolidation: ADR 0017, the
+three retroactive splits of `rizer-app-runtime`,
+`rizer-process-info`, and `rizer-system-info` into sans-io
+codec + `-live` companion pairs, the roadmap status flip, and
+the three cluster delegation chunks. The architecture now has
 clean sans-io codec + live-client pairs for the three
 phase-9.5 BIF wrappers; `rizer-cluster` consumes the sans-io
 codecs by construction (no feature flag); `rizer-explorer`

@@ -463,7 +463,7 @@ adapter.
    ergonomics surface tightens after `rizer-explorer` lands.
 6. ~~**`TermDescription` list / map / binary lengths optional.**~~
    *Resolved: codec siblings now carry counts; mapping fns
-   preserve them (commit `69a34d2`).*
+   preserve them.*
 7. ~~**Default-feature footprint of live-wrapper delegation.**~~
    *Resolved by ADR 0017 (phase-9.5 sans-io / -live split).*
    The three live-wrapper crates (`rizer-app-runtime`,

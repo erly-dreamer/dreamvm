@@ -138,9 +138,9 @@ update, no oracle digest extension for the new fields, no
 real-fixture assertions for the new typed projections, and a
 `#![allow(missing_docs)]` shortcut in the term decoder that
 would have failed the readiness checklist. The re-landing on
-main (commits `e94d773` -> `9aca8a4`) walked the full
-checklist per chunk: scope doc updated, oracle extended,
-real-fixture assertions added, public items documented. The
+main walked the full checklist per chunk: scope doc updated,
+oracle extended, real-fixture assertions added, public items
+documented. The
 lesson for future delegated upstream work: the unblocking
 freedom does not waive the readiness bar. A landed-on-feature-
 branch chunk is a draft; main is where the discipline applies.
