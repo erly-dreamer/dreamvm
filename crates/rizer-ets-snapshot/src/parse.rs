@@ -17,7 +17,7 @@
 //! (write path) and 3140-3340 (read/verify path).
 
 use rizer_disk_log::parse_segment;
-use rizer_etf::Term;
+use rizer_etf::{Term, term_to_u64};
 use rizer_symbols::Atom;
 
 use crate::error::EtsSnapshotError;
@@ -487,29 +487,4 @@ fn decode_extended_info(term: Term) -> Result<Vec<EtsExtendedInfo>, EtsSnapshotE
         }
     }
     Ok(result)
-}
-
-/// Convert a numeric term to `u64`. Handles `SmallInteger`, `Integer`
-/// (non-negative), and `BigInt` (positive, fits in 8 bytes).
-pub(crate) fn term_to_u64(term: &Term) -> Option<u64> {
-    match term {
-        Term::SmallInteger(n) => Some(u64::from(*n)),
-        Term::Integer(n) => u64::try_from(*n).ok(),
-        Term::BigInt(b) => {
-            use rizer_etf::Sign;
-            if b.sign == Sign::Negative {
-                return None;
-            }
-            // Little-endian base-256 digits.
-            if b.digits.len() > 8 {
-                return None;
-            }
-            let mut val: u64 = 0;
-            for (i, &byte) in b.digits.iter().enumerate() {
-                val |= (u64::from(byte)) << (i * 8);
-            }
-            Some(val)
-        }
-        _ => None,
-    }
 }
