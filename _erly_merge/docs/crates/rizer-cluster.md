@@ -4,10 +4,9 @@ Status: ready (v0.1)
 Release: v0.1
 Layer: 6 (see xtask layer map)
 Dependencies: `rizer-symbols`, `rizer-etf`, `rizer-rpc`,
-`rizer-erldist`; `rizer-app-runtime` (and, when chunks 2-3 of
-cluster consolidation land, `rizer-process-info` +
-`rizer-system-info`) for verbs that delegate their wire shape
-to a sibling live-wrapper crate.
+`rizer-erldist`; `rizer-app-runtime`, `rizer-process-info`,
+`rizer-system-info` for verbs that delegate their wire shape to a
+sibling sans-io codec crate (per ADR 0017).
 
 ## What this crate is
 
