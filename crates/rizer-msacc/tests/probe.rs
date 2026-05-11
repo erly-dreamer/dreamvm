@@ -107,6 +107,28 @@ fn probe_false_for_boot_script_no_dot_erlang() {
 // Negative cases outside the ETF family.
 // ---------------------------------------------------------------------------
 
+// Proprietary binary formats added in the ADR 0018 sweep.
+const DETS_BYTES: &[u8] = include_bytes!("../../rizer-dets/tests/fixtures/set-typical.dets");
+const DISK_LOG_BYTES: &[u8] =
+    include_bytes!("../../rizer-disk-log/tests/fixtures/halt-typical.log");
+const GLEAM_BYTES: &[u8] =
+    include_bytes!("../../rizer-gleam-cache/tests/fixtures/gleam_external.cache");
+
+#[test]
+fn probe_false_for_dets() {
+    assert!(!probe(DETS_BYTES));
+}
+
+#[test]
+fn probe_false_for_disk_log() {
+    assert!(!probe(DISK_LOG_BYTES));
+}
+
+#[test]
+fn probe_false_for_gleam_cache() {
+    assert!(!probe(GLEAM_BYTES));
+}
+
 #[test]
 fn probe_false_for_crash_dump_header() {
     assert!(!probe(b"=erl_crash_dump:\n"));

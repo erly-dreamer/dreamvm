@@ -102,6 +102,29 @@ fn negative_within_family_op0_small_tuple_arity_4() {
 // Outside-family negatives
 // ---------------------------------------------------------------------------
 
+// Proprietary binary formats added in the ADR 0018 sweep.
+const DETS_BYTES: &[u8] = include_bytes!("../../rizer-dets/tests/fixtures/set-typical.dets");
+const GLEAM_BYTES: &[u8] =
+    include_bytes!("../../rizer-gleam-cache/tests/fixtures/gleam_external.cache");
+
+// NOTE: rizer-disk-log bytes are NOT asserted false here. The disk_log segment
+// magic [0x01, 0x02, 0x03, 0x04] starts with Op=1, so the trace-events probe
+// returns true for disk_log bytes (the size field accepts any u32). This is a
+// known probe limitation: consumers run rizer-disk-log::probe first (it fires
+// on the 4-byte magic), so disk_log files are never routed to trace-events in
+// practice. Narrowing the Op=1 check to exclude the disk_log magic is possible
+// but would require hardcoding a non-owned-format constant, which is worse.
+
+#[test]
+fn probe_false_for_dets() {
+    assert!(!probe(DETS_BYTES));
+}
+
+#[test]
+fn probe_false_for_gleam_cache() {
+    assert!(!probe(GLEAM_BYTES));
+}
+
 #[test]
 fn negative_empty() {
     assert!(!probe(&[]), "empty should probe false");
