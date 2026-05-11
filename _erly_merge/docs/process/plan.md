@@ -23,81 +23,48 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**`rizer-pg` + `rizer-pg-live` and `rizer-global` +
-`rizer-global-live` shipped, plus a cross-cutting harness +
-peer-drop-signaling sweep.** Two phase-9.5 BIF-wrapper pairs
-under the post-consolidation ADR-0017 shape; the template the
-remaining pairs follow. Same-session sweep landed:
+**Two phase-9.5 BIF-wrapper pairs (`rizer-pg`, `rizer-global`)
+plus a cross-cutting infrastructure sweep shipped.** The pairs
+follow the post-consolidation ADR-0017 template; future pairs
+(`rizer-supervisor`, `rizer-net-kernel`, `rizer-persistent-term`)
+follow the same shape. The infrastructure sweep landed:
 
-- `OtpFixture::poll_until` + `PollStep` in `rizer-otp-harness`;
-  pg-live + global-live realotp tests use it.
-- **Peer-drop signaling end-to-end wired.** Investigation
-  surfaced that `Rpc::on_disconnect` + the `Status::Unknown ->
-  NodeDown` arms in the 8 phase-9.5 `drive_pending` loops were
-  intentional-but-unwired -- nothing bridged adapter-detected
-  closure into `Rpc::on_disconnect`. New wiring: added
+- **Peer-drop signaling end-to-end wired**: added
   `DistEvent::Closed` to `rizer-erldist`; `DistConnection::poll`
-  emits it once at every peer-drop detection site (missed-tick,
-  EOF, read error, write error, post-handshake decode error)
-  before returning the canonical `Err`; `Rpc::on_event` handles
-  `Closed` by calling `on_disconnect` internally. The 8 live
-  wrappers' existing `Status::Unknown -> NodeDown` arms are now
-  reachable for free -- no per-crate `drive_pending` change.
-  `MockAdapter::dropping_after_send` lets each crate exercise
-  the routing with one ~6-LOC test.
-- Cleaned up dead `rizer-erldist` deps in the three
-  shipped-earlier codec Cargo.tomls (`rizer-app-runtime`,
-  `rizer-process-info`, `rizer-system-info`).
-- Started `docs/upstream-issues.md` register with the OTP `pg`
-  non-empty-groups-invariant finding.
+  emits it once at every peer-drop / channel-fault detection
+  site; `Rpc::on_event` handles `Closed` by calling
+  `on_disconnect` internally. The 8 phase-9.5 `drive_pending`
+  loops' existing `Status::Unknown -> NodeDown` arms are now
+  reachable for free; each crate gets a `MockAdapter::
+  dropping_after_send`-driven routing test. The investigation
+  caught what looked like dead code (`Rpc::on_disconnect` + the
+  `NodeDown` variants) but turned out to be intentional-but-
+  unwired -- a documented contract whose adapter side was
+  never built.
+- **`Adapter` trait consolidated to the sans-io tier**: the
+  trait now lives in `rizer-erldist` (was duplicated between
+  `rizer-erldist-blocking` and `rizer-cluster`). Cluster's
+  `blocking` feature retired; one canonical trait, one mock
+  family (`rizer_otp_harness::mock::MockAdapter`). ADR 0017
+  amended.
+- **`MockAdapter` refactored to a `Mode` enum**: three behaviour
+  modes (`Replies`, `Failing`, `DroppingAfterSend`) now carry
+  inline state instead of growing the struct field count.
+- **Audit for documented-but-unwired contracts**: found two
+  beyond the peer-drop case. `MsaccLiveError::NotAvailable`
+  deleted (speculative variant explicitly marked "reserved for
+  future"); `rizer-project::Project.deps` always-empty field
+  captured in that crate's scope-doc Open questions.
+- `OtpFixture::poll_until` + `PollStep` hoisted to
+  `rizer-otp-harness`; pg-live + global-live realotp tests use
+  it. `docs/upstream-issues.md` register started with the OTP
+  `pg` non-empty-groups-invariant finding. Dead `rizer-erldist`
+  deps dropped from the three shipped-earlier codec
+  Cargo.tomls.
 
-See *Up next* for the next pair.
-
-Recently shipped:
-
-- **`rizer-global` + `rizer-global-live`.** Sans-io codec at
-  layer 4 + live client at layer 5, wrapping the query-only
-  surface of OTP `global`: `registered_names/0`,
-  `whereis_name/1`. Names are arbitrary `Term` per OTP's
-  `Name :: term()`. Two-variant codec error (`UnexpectedReply`
-  carrying the full term, `RpcEncode`); six-variant live
-  error. Realotp boots a long-lived globally-registered
-  process via `-eval` and exercises both BIFs end-to-end.
-  Out-of-scope: mutating ops (`register_name`,
-  `unregister_name`, `re_register_name`, external variants),
-  locking primitives (`set_lock`, `del_lock`, `trans`),
-  side-effectful `send/2`, lifecycle / cluster-coordination
-  (`sync`, `disconnect`, start/stop), conflict-resolution
-  callbacks, private `info/0`, sibling modules
-  (`global_group`, `global_search`).
-
-  Initial implementation included a speculative `DecodePid`
-  variant + `TermDescription` carrying a typed shape
-  descriptor "for type-system honesty against future OTP
-  envelope drift". That is precisely the dead-variant smell
-  the simplicity discipline forbids pre-1.0; the OTP wire
-  shape's `pid()` and `undefined` arms are already handled
-  explicitly, and anything else is `UnexpectedReply` with
-  the full term attached. The variant + its scaffolding were
-  deleted before ship; scope docs record the rationale.
-
-- **`rizer-pg` + `rizer-pg-live`.** Sans-io codec at layer 4
-  + live client at layer 5, wrapping the query-only surface
-  of OTP `pg`: `which_groups/1`, `get_members/2`,
-  `get_local_members/2`. Groups are arbitrary `Term` per
-  OTP's `group() :: term()`. Default scope atom `pg` exposed
-  via `default_scope()` so consumers do not type the literal.
-
-  Review found two BLOCKERs caught pre-commit: a dead
-  `rizer-erldist` dep in the sans-io crate (template-copy
-  artefact), and a `which_groups` "OTP-side non-empty
-  invariant" claim that overstates reality -- the non-empty
-  guarantee holds for local-side updates only; multi-node
-  cluster paths can leave transient empty-membership rows.
-  Both fixed; the decoder's pass-through stance was already
-  correct so no implementation change.
-
-Older entries pruned. Detail in scope docs and `git log`.
+Per-crate detail (scope docs, OTP coverage, review findings)
+lives in scope docs and `git log`; this section is intentionally
+narrative-only.
 
 ## Up next
 
