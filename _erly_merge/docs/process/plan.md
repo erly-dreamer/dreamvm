@@ -30,41 +30,37 @@ See `loop.md` for how to update this file.
 - *Eventually* mostly points at the roadmap; do not duplicate
   the roadmap here.
 
-**Tools-unblocking sweep, finishing.** The four ADRs
-(0018 probe / 0019 canonical Mfa / 0020 streaming
-resync / 0021 rizer-dialect) landed; their executions
-shipped across 30+ rizer commits + 5+ rizer-tools
-commits. F-series cleanup tasks (delete dead MfaArgs,
-align dialect rendering, fprof exception test, wishlist
-polish, remaining-6 probes) are the closeout.
-
-After those land, advance to **`rizer-exdoc`** -- the
-phase-8 Elixir analogue of `rizer-edoc`. Scan `@doc` /
-`@moduledoc` / `@typedoc` / `@spec` module-attribute
-calls via tree-sitter-elixir; produce a typed
-`DocSections` value mirroring `rizer-edoc`'s surface.
+**`rizer-exdoc` buildout.** Phase-8 Elixir analogue of
+`rizer-edoc`. Scan `@doc` / `@moduledoc` / `@typedoc`
+/ `@spec` module-attribute calls via tree-sitter-elixir
+(through `rizer-source`); produce a typed `DocSections`
+value mirroring `rizer-edoc`'s surface where it
+transfers and using an Elixir-specific shape where
+the format differs (attribute calls vs comment blocks).
 **Deps:** `rizer-source` (Elixir tree-sitter walking).
 **Consumer profile:** Elixir doc generators, LSP hover,
-doc-completeness linters.
+doc-completeness linters. **DoD:** scope doc landed,
+real-fixture tests against committed `.ex` files,
+five workspace gates green, scope-doc Status set to
+`ready`, roadmap at-a-glance row flipped.
 
 ## Last completed
 
-**First non-test consumer surface polish.** Six rizer
-commits unblocking `rizer-tools` v0.1: optional `serde`
-on rizer-etf with manual ADR-0014 impls for `EtfFloat`
-and `BitBinary`; `PartialEq/Eq` + `serde` + helper
-`Display` impls on rizer-trace-events; pid-to-port
-`LinkPort` / `UnlinkPort` / `GettingLinkedPort` /
-`GettingUnlinkedPort` variants (real OTP correctness gap
-caught via fixture against `bif.c:142-144`); all four
-`bin_vheap_*` fields lifted into `GcInfo`; programmatic
-`new(...)` constructors on `EprofAnalysis` / `EprofProcess`
-/ `CprofAnalysis` / `MsaccData`; `to_mfa_string` + `Display`
-on `CprofMfa`; `Display` on `EprofMfa` / `EprofPid`;
-`FprofProfile::into_events`; `PartialEq/Eq` on `FprofEvent`
-/ `FprofMfaArgs` (stale-justification follow-up).
-rizer-tools wishlists synced across all six tool docs;
-`origin/lila/wishlist-changes` branch deleted locally.
+**Tools-unblocking sweep closeout.** Four ADRs (0018
+probe / 0019 canonical Mfa / 0020 streaming resync /
+0021 rizer-dialect) executed across 30+ rizer commits
++ 8 rizer-tools commits. F-series follow-ups all
+landed: dead `rizer-trace-events::MfaArgs` deleted,
+`dialect.function` / `dialect.mfa` Erlang rendering
+aligned, fprof-engine `ExceptionFrom` integration
+test in rizer-tools (covers the regression where the
+event was routed to Unknown), upstream-wishlist
+structure normalised across the six tool docs with
+probe() and rizer-dialect / canonical-Mfa items moved
+to Resolved, probe() landed on the remaining six
+file-reading crates (erl-term / dets / disk-log /
+ets-snapshot / gleam-cache shipped; erl-ast
+documented as out-of-domain per AST-shape mandate).
 
 ## Up next
 
@@ -105,15 +101,6 @@ table:
   rizer-spec, rizer-fprof, rizer-beam-format, rizer-disk-log,
   rizer-dets, rizer-ets-snapshot) still wait for a
   non-test consumer.
-
-- **Tools-unblocking sweep follow-ups.** F-series:
-  delete dead `rizer-trace-events::MfaArgs`; align
-  `dialect.function` and `dialect.mfa` Erlang
-  rendering; fprof-engine `ExceptionFrom` test
-  coverage; wishlist file structure polish across
-  the six tool docs; probe() for the remaining six
-  file-reading crates (erl-ast / erl-term / dets /
-  disk-log / ets-snapshot / gleam-cache).
 
 ## Eventually
 
