@@ -32,40 +32,51 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-Next chunk candidate is `rizer-exdoc` (Phase 8
-anticipated; the Elixir analogue of rizer-edoc, just
-shipped). Same shape: scan `@doc` / `@moduledoc` /
-`@typedoc` / `@spec` module-attribute calls in Elixir
-source via tree-sitter-elixir; produce a typed
-`DocSections` value mirroring rizer-edoc's surface.
-**Deps:** `rizer-source` (Elixir tree-sitter walking).
-**Consumer profile:** Elixir doc generators, LSP hover,
-doc-completeness linters.
+**Tools-unblocking sweep, ADR-first.** First non-test
+consumer (`rizer-tools`) surfaced enough cross-cutting
+asks to warrant four ADRs before execution:
 
-Alternative candidates if exdoc's shape question (do
-the typed-output shapes line up with rizer-edoc's, or
-do they need their own?) needs more design first:
-`rizer-elixir-ast` (larger buildout; quoted-AST
-representation paralleling rizer-erl-ast), or one of
-the parked phase-9.5 items if their unblock triggers
-have fired.
+- ADR 0018 `probe(bytes: &[u8]) -> bool` convention on
+  every file-reading crate. Bounded cost, mutual
+  exclusion within format families, no full parse.
+- ADR 0019 canonical `rizer-symbols::Mfa` enforcing
+  ADR 0004 retroactively. `FprofMfa` / `EprofMfa` /
+  `CprofMfa` / `rizer-trace-events::Mfa` consolidate.
+- ADR 0020 streaming + resync iterator pattern.
+  `Result<Event, _>` iteration, byte-level resync on
+  framing error, corruption marker as yielded value.
+  Applies to fprof + trace-events parse paths.
+- ADR 0021 new `rizer-dialect` crate (layer 3).
+  `Dialect` enum (`Erlang | Elixir | Gleam`) with
+  formatters for `Pid` / `Port` / `Ref` / `Atom` /
+  `ModuleRef` / `FunctionRef` / `Term`. Replaces
+  per-tool `Dialect` traits (rizer-tools already has
+  one in `rizer-crashdump-engine`).
+
+ADRs draft in parallel as sonnet subagents. Independent
+A-bucket items ship alongside: Hash on rizer-trace-events,
+fprof `exception_from`, `Timestamp::delta_to` + `Ord`,
+`TraceEvent::new(...)` constructors, `CprofModule::hidden_call_count`,
+MSACC-008 (OTP 28 Stats-form) investigation.
 
 ## Last completed
 
-**`rizer-edoc` shipped (Phase 8 scanner crate).**
-Legacy EDoc tag scanner: walks `%%` comment blocks,
-typed `DocSections` with each tag's `TagName` (closed
-22-variant enum + `Unknown`; aliases `return`/`TODO`
-normalised) + raw body + source line.
-`extract_docs(&str) -> DocSections` is total. Std-only
-public surface after the fix sweep dropped two phantom
-deps. Fresh-eyes review caught 2 BLOCKERs + 4 POLISH:
-phantom deps; bare `TODO:` shorthand missing (real
-OTP behaviour per `edoc_tags.erl` line 142); scope-doc
-numbering / heading; vacuous fixture loops; misleading
-fixture header. Implementer-caught bonus during fix
-sweep: greedy whitespace strip after tag separator
-(matching OTP's `scan_tag_lines/7`).
+**First non-test consumer surface polish.** Six rizer
+commits unblocking `rizer-tools` v0.1: optional `serde`
+on rizer-etf with manual ADR-0014 impls for `EtfFloat`
+and `BitBinary`; `PartialEq/Eq` + `serde` + helper
+`Display` impls on rizer-trace-events; pid-to-port
+`LinkPort` / `UnlinkPort` / `GettingLinkedPort` /
+`GettingUnlinkedPort` variants (real OTP correctness gap
+caught via fixture against `bif.c:142-144`); all four
+`bin_vheap_*` fields lifted into `GcInfo`; programmatic
+`new(...)` constructors on `EprofAnalysis` / `EprofProcess`
+/ `CprofAnalysis` / `MsaccData`; `to_mfa_string` + `Display`
+on `CprofMfa`; `Display` on `EprofMfa` / `EprofPid`;
+`FprofProfile::into_events`; `PartialEq/Eq` on `FprofEvent`
+/ `FprofMfaArgs` (stale-justification follow-up).
+rizer-tools wishlists synced across all six tool docs;
+`origin/lila/wishlist-changes` branch deleted locally.
 
 ## Up next
 
@@ -99,12 +110,24 @@ table:
   fix), and the standing rizer-supervisor `which_child/2`
   deferral (OTP-28+). When a third concrete adopter or a
   real consumer surfaces, lift CI-lane work into *Now*.
-- **Serde adoption (ADR 0014).** Pattern landed on
-  rizer-symbols and rizer-crashdump. Other candidates
-  (rizer-erl-ast, rizer-trace-events, rizer-spec, rizer-fprof,
-  rizer-beam-format, rizer-disk-log, rizer-dets,
-  rizer-ets-snapshot) ship the optional feature when a
-  non-test consumer surfaces. None speculative.
+- **Serde adoption (ADR 0014).** Now shipped on
+  rizer-symbols, rizer-crashdump, rizer-etf,
+  rizer-trace-events, rizer-fprof's siblings (eprof,
+  cprof, msacc). Remaining candidates (rizer-erl-ast,
+  rizer-spec, rizer-fprof, rizer-beam-format, rizer-disk-log,
+  rizer-dets, rizer-ets-snapshot) still wait for a
+  non-test consumer.
+
+- **Post-ADR follow-on chunks.** A1 probe sweep (~14
+  crates); trace-events bundle (`delta_to` + `Ord` +
+  `TraceEvent::new` + `TimestampUnit`); symbols additions
+  (`Pid::from_crashdump_text`); fprof `observed_flags`;
+  crashdump `sections_by_tag`; B1 Mfa migration; B2
+  streaming + resync; B3 rizer-dialect buildout; rizer-tools
+  migration. Bullets are reminders, not ordering claims.
+
+- **rizer-exdoc** stays the next phase-8 candidate
+  once the tools sweep clears.
 
 ## Eventually
 
