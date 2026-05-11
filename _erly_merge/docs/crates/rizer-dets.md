@@ -53,6 +53,11 @@ the file and passing a slice; the crate itself performs no I/O.
 ### Public API
 
 ```text
+/// Returns true if bytes look like a DETS v9 file. Checks the
+/// DETS cookie (?MAGIC = 0x00ab_cdef) at bytes[4..8]. Minimum
+/// probe length: 8 bytes. Never panics. Per ADR 0018.
+pub fn probe(bytes: &[u8]) -> bool;
+
 /// Parse a DETS v9 file's header and prepare it for object
 /// enumeration. Returns a typed [`DetsFile`] borrowing the
 /// supplied bytes for the duration of iteration. Total over

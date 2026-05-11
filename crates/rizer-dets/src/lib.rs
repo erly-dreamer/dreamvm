@@ -11,7 +11,9 @@ mod error;
 mod file;
 mod header;
 mod iter;
+mod probe;
 
 pub use error::DetsError;
 pub use file::{DetsFile, DetsObject, parse, parse_permissive};
 pub use header::{ClosedStatus, DetsHeader, HashMethod, TableType};
+pub use probe::probe;
