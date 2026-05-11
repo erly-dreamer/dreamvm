@@ -14,14 +14,22 @@ handling more lenient can silently change detection behaviour. Full
 parse on a large file (fprof trace, crashdump) is expensive when the
 goal is identification, not analysis.
 
-The toolbox has ~15 file-reading crates today:
+The toolbox has 14 file-reading crates in the bytes-level domain
+this ADR applies to:
 
 - `rizer-beam-format`, `rizer-boot-script`, `rizer-cprof`,
   `rizer-crashdump`, `rizer-dets`, `rizer-disk-log`, `rizer-eprof`,
   `rizer-erl-term`, `rizer-etf`, `rizer-ets-snapshot`, `rizer-fprof`,
-  `rizer-gleam-cache`, `rizer-msacc`, `rizer-trace-events`, `rizer-ttb`
+  `rizer-gleam-cache`, `rizer-msacc`, `rizer-trace-events`
 
-and more are anticipated. Every multi-format tool (TUI viewer, CLI
+Two crates fall outside the bytes-level probe shape and document
+themselves as out-of-domain instead: `rizer-erl-ast` (entry point
+takes `rizer_etf::Term`, not raw bytes -- consumers run `rizer-etf`'s
+probe first, then decode and hand the term to `rizer-erl-ast`) and
+`rizer-ttb` (TTB sessions are directory-based; `open` takes a
+directory path, not a byte slice).
+
+More file-reading crates are anticipated. Every multi-format tool (TUI viewer, CLI
 inspector, forensic script) needs cheap, reliable format detection.
 
 **Format-family collisions** make ad-hoc per-crate probes unreliable
@@ -213,8 +221,10 @@ All check `bytes[0] == 0x83` first. Outermost tag is at `bytes[1]`.
 
 **Proprietary binary with header magic**
 
-- `rizer-dets`: bytes 0-3 == `0x00ab_cdef` big-endian (the `?MAGIC`
-  cookie from `dets.hrl:33`). Minimum probe length: 4 bytes.
+- `rizer-dets`: bytes 4-7 == `0x00ab_cdef` big-endian (the `?MAGIC`
+  cookie from `dets.hrl:33`). The first four bytes are the freelist
+  file-position pointer per `dets_v9.erl:474`; the magic cookie
+  follows. Minimum probe length: 8 bytes.
 - `rizer-disk-log`: bytes 0-3 == `0x0102_0304` big-endian (the
   `?LOGMAGIC` constant from `disk_log.hrl:47`). Minimum probe
   length: 4 bytes.
@@ -234,7 +244,9 @@ All check `bytes[0] == 0x83` first. Outermost tag is at `bytes[1]`.
   plausible given `bytes.len()`. Consumers should run this probe
   after all other binary-format probes.
 
-**TTB** (`rizer-ttb`, if and when added): TTB (Erlang's built-in
-term-to-binary trace wrapper) starts with `0x83` and a specific
-binary-wrapper outer term; it slots into the ETF-based family with
-its own structural disambiguator. Left open until the crate ships.
+**TTB** (`rizer-ttb`): out of domain for the bytes-level probe shape.
+TTB sessions are directory-based -- the `open(path)` entry point takes
+a directory containing metadata + per-node trace data files, not a
+single byte slice. A directory-aware probe is a different shape
+question and is left open for a follow-up if a real consumer surfaces
+the need.

@@ -74,6 +74,12 @@ tags, byte offsets) without committing to per-tag decoding.
 /// Returns `true` for Op-framed bytes that are NOT fprof-shaped
 /// (mutual exclusion: any bytes rizer_fprof::probe accepts are
 /// rejected here). Never panics, never allocates, never parses.
+///
+/// Known cross-family overlap: disk_log files begin with a 5-byte
+/// header that satisfies the Op==1 + 4-byte-size shape this probe
+/// accepts. Consumers should run `rizer-disk-log::probe` before
+/// this one in detection ladders. Hard-coding a disk_log-specific
+/// rejection would couple this crate to an unrelated format.
 pub fn probe(bytes: &[u8]) -> bool;
 
 /// Iterate the binary file framing without ETF decoding.
