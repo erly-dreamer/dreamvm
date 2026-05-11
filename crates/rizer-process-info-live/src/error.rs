@@ -1,0 +1,97 @@
+//! Error type for the live process-info wrapper.
+//!
+//! Wraps `rizer_process_info::ProcessInfoError` (the sans-io codec
+//! error) and adds the four live-drive-loop failure modes:
+//! `Connect`, `Adapter`, `RpcTimeout`, `NodeDown`. Per ADR 0017's
+//! API-stability commitment, the variant set is the same as the
+//! pre-split `ProcessInfoLiveError`; `From<ProcessInfoError>`
+//! flattens decoder errors into the matching variants so call sites
+//! can `?`-propagate without explicit conversion.
+
+use std::error::Error as StdError;
+
+use rizer_erldist_blocking::DistBlockingError;
+use rizer_etf::Term;
+use rizer_process_info::{Item, ProcessInfoError, TermDescription};
+use rizer_rpc::RpcEncodeError;
+
+// ---------------------------------------------------------------------------
+// ProcessInfoLiveError
+// ---------------------------------------------------------------------------
+
+/// Errors returned by [`ProcessInfoLive`](crate::ProcessInfoLive).
+#[derive(Debug, thiserror::Error)]
+pub enum ProcessInfoLiveError {
+    /// Connect / dist-handshake failure during
+    /// [`ProcessInfoLive::connect`](crate::ProcessInfoLive::connect).
+    #[error("dist connect failed: {0}")]
+    Connect(#[source] DistBlockingError),
+
+    /// Mid-call control-plane error from the underlying [`Adapter`].
+    ///
+    /// [`Adapter`]: rizer_erldist_blocking::Adapter
+    #[error("control-plane adapter failed: {0}")]
+    Adapter(#[source] Box<dyn StdError + Send + Sync>),
+
+    /// RPC reply was an unexpected shape (e.g. `{badrpc, {EXIT, _}}` from a
+    /// `badarg` on an unknown item, or a top-level shape that is neither
+    /// `undefined` nor a list).
+    #[error("unexpected reply to {call}: {term:?}")]
+    UnexpectedReply {
+        /// The remote call whose reply was malformed.
+        call: &'static str,
+        /// The reply term as received. Boxed so error variants stay small.
+        term: Box<Term>,
+    },
+
+    /// Per-item decoder rejected the value -- the proplist arrived but a
+    /// specific item's value did not match its declared shape.
+    #[error("decode failed for item {item:?} in {call}: {got}")]
+    DecodeItem {
+        /// The remote call whose reply contained the bad item.
+        call: &'static str,
+        /// The item whose value was malformed.
+        item: Item,
+        /// Description of the unexpected term shape.
+        got: TermDescription,
+    },
+
+    /// Local `Rpc` state machine refused the encoding (only fires for
+    /// `creation == 0`, which the wire layer never produces).
+    #[error("rpc encode failed: {0}")]
+    RpcEncode(#[source] RpcEncodeError),
+
+    /// Round-trip exceeded the per-call timeout.
+    #[error("rpc round-trip timed out for {call}")]
+    RpcTimeout {
+        /// The remote call we were waiting for.
+        call: &'static str,
+    },
+
+    /// Dist channel closed before the reply arrived.
+    #[error("dist channel went down before {call} completed")]
+    NodeDown {
+        /// The remote call we were waiting for.
+        call: &'static str,
+    },
+}
+
+impl From<RpcEncodeError> for ProcessInfoLiveError {
+    fn from(e: RpcEncodeError) -> Self {
+        ProcessInfoLiveError::RpcEncode(e)
+    }
+}
+
+impl From<ProcessInfoError> for ProcessInfoLiveError {
+    fn from(e: ProcessInfoError) -> Self {
+        match e {
+            ProcessInfoError::UnexpectedReply { call, term } => {
+                Self::UnexpectedReply { call, term }
+            }
+            ProcessInfoError::DecodeItem { call, item, got } => {
+                Self::DecodeItem { call, item, got }
+            }
+            ProcessInfoError::RpcEncode(e) => Self::RpcEncode(e),
+        }
+    }
+}

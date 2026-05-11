@@ -11,7 +11,7 @@
 
 use rizer_etf::Term;
 use rizer_otp_harness::mock::{MockAdapter, atom, atom_term, mock_peer_info, mock_rpc};
-use rizer_process_info::{
+use rizer_process_info_live::{
     Item, LastCalls, MessageQueueData, ProcessInfoLive, ProcessInfoLiveError, ProcessPriority,
     ProcessStatus,
 };

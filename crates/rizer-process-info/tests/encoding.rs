@@ -7,11 +7,8 @@
 
 use rizer_etf::Term;
 use rizer_process_info::{
-    _internals::{
-        RpcEnvelope, encode_process_info_call, encode_process_info_items_call,
-        encode_processes_call,
-    },
-    Item,
+    Item, RpcEnvelope, encode_process_info_call, encode_process_info_items_call,
+    encode_processes_call,
 };
 use rizer_symbols::{Atom, Pid};
 

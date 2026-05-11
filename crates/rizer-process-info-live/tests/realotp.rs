@@ -19,7 +19,7 @@
 //!   which decodes to `label: Some(None)`).
 
 use rizer_otp_harness::{OtpFixture, OtpNodeSpec};
-use rizer_process_info::{Item, ProcessInfoLive};
+use rizer_process_info_live::{Item, ProcessInfoLive};
 use rizer_symbols::{Atom, Pid};
 
 fn connect_to_fixture(fixture: &OtpFixture) -> ProcessInfoLive {

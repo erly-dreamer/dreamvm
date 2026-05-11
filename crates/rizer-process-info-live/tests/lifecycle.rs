@@ -15,7 +15,7 @@ use std::rc::Rc;
 use rizer_erldist::DistMessage;
 use rizer_etf::Term;
 use rizer_otp_harness::mock::{MockAdapter, atom, atom_term, mock_peer_info, mock_rpc};
-use rizer_process_info::{Item, ProcessInfoLive, ProcessInfoLiveError};
+use rizer_process_info_live::{Item, ProcessInfoLive, ProcessInfoLiveError};
 use rizer_symbols::Pid;
 
 fn build_live_with_replies(

@@ -531,7 +531,8 @@ fn layer_map() -> HashMap<&'static str, u32> {
         // follow in subsequent commits.
         ("rizer-app-runtime", 4),
         ("rizer-app-runtime-live", 5),
-        ("rizer-process-info", 5),
+        ("rizer-process-info", 4),
+        ("rizer-process-info-live", 5),
         ("rizer-system-info", 5),
         // Layer 6: cluster introspection toolkit.
         ("rizer-cluster", 6),

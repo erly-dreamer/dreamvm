@@ -12,7 +12,7 @@ use rizer_etf::Term;
 use rizer_otp_harness::mock::{
     MockError, atom, atom_term, extract_alias, mock_peer_info, mock_rpc,
 };
-use rizer_process_info::{Adapter, Item, ProcessInfoLive, ProcessInfoLiveError};
+use rizer_process_info_live::{Adapter, Item, ProcessInfoLive, ProcessInfoLiveError};
 use rizer_rpc::{LocalCaller, Rpc};
 use rizer_symbols::{NodeName, Pid, Ref};
 

@@ -1,8 +1,12 @@
-//! Error type for the live process-info wrapper.
+//! Error type for the sans-io process-info codec.
+//!
+//! Per ADR 0017, the sans-io error captures the codec-side failure
+//! modes (decoder shape mismatches, encode-side RPC failures). The
+//! live drive loop's failure modes (Connect, Adapter, RpcTimeout,
+//! NodeDown) live in
+//! `rizer_process_info_live::ProcessInfoLiveError`, which wraps this
+//! type via `From<ProcessInfoError>`.
 
-use std::error::Error as StdError;
-
-use rizer_erldist_blocking::DistBlockingError;
 use rizer_etf::Term;
 use rizer_rpc::RpcEncodeError;
 
@@ -68,27 +72,20 @@ pub(crate) fn describe_term(t: &Term) -> TermDescription {
 }
 
 // ---------------------------------------------------------------------------
-// ProcessInfoLiveError
+// ProcessInfoError
 // ---------------------------------------------------------------------------
 
-/// Errors returned by [`ProcessInfoLive`](crate::ProcessInfoLive).
+/// Errors returned by the sans-io codec for `erlang:process_info/2`
+/// and `erlang:processes/0`.
+///
+/// Covers the three codec-side failure modes: decoder-shape mismatches
+/// (`UnexpectedReply`, `DecodeItem`) and the encode-side `RpcEncode`
+/// from the local `Rpc` state machine. The live-drive-loop failures
+/// (Connect, Adapter, RpcTimeout, NodeDown) live in
+/// `rizer_process_info_live::ProcessInfoLiveError`, which wraps this
+/// type.
 #[derive(Debug, thiserror::Error)]
-pub enum ProcessInfoLiveError {
-    /// Connect / dist-handshake failure during
-    /// [`ProcessInfoLive::connect`](crate::ProcessInfoLive::connect).
-    #[error("dist connect failed: {0}")]
-    Connect(#[source] DistBlockingError),
-
-    /// Mid-call control-plane error from the underlying [`Adapter`].
-    /// For the default [`DistConnection`] adapter this wraps a
-    /// [`DistBlockingError`]; tests may surface their mock's own error
-    /// type through the same variant.
-    ///
-    /// [`Adapter`]: crate::Adapter
-    /// [`DistConnection`]: rizer_erldist_blocking::DistConnection
-    #[error("control-plane adapter failed: {0}")]
-    Adapter(#[source] Box<dyn StdError + Send + Sync>),
-
+pub enum ProcessInfoError {
     /// RPC reply was an unexpected shape (e.g. `{badrpc, {EXIT, _}}` from a
     /// `badarg` on an unknown item, or a top-level shape that is neither
     /// `undefined` nor a list).
@@ -116,25 +113,11 @@ pub enum ProcessInfoLiveError {
     /// `creation == 0`, which the wire layer never produces).
     #[error("rpc encode failed: {0}")]
     RpcEncode(#[source] RpcEncodeError),
-
-    /// Round-trip exceeded the per-call timeout.
-    #[error("rpc round-trip timed out for {call}")]
-    RpcTimeout {
-        /// The remote call we were waiting for.
-        call: &'static str,
-    },
-
-    /// Dist channel closed before the reply arrived.
-    #[error("dist channel went down before {call} completed")]
-    NodeDown {
-        /// The remote call we were waiting for.
-        call: &'static str,
-    },
 }
 
-impl From<RpcEncodeError> for ProcessInfoLiveError {
+impl From<RpcEncodeError> for ProcessInfoError {
     fn from(e: RpcEncodeError) -> Self {
-        ProcessInfoLiveError::RpcEncode(e)
+        ProcessInfoError::RpcEncode(e)
     }
 }
 
@@ -153,7 +136,7 @@ mod tests {
 
     #[test]
     fn unexpected_reply_displays_call_name() {
-        let err = ProcessInfoLiveError::UnexpectedReply {
+        let err = ProcessInfoError::UnexpectedReply {
             call: "erlang:process_info",
             term: Box::new(Term::Atom(known_atom("nope"))),
         };
@@ -163,7 +146,7 @@ mod tests {
 
     #[test]
     fn decode_item_displays_item_and_call() {
-        let err = ProcessInfoLiveError::DecodeItem {
+        let err = ProcessInfoError::DecodeItem {
             call: "erlang:process_info",
             item: Item::Status,
             got: TermDescription::Atom("garbage".to_owned()),
@@ -176,39 +159,8 @@ mod tests {
     #[test]
     fn rpc_encode_from_impl() {
         let inner = RpcEncodeError::InvalidLocalCreation { creation: 0 };
-        let err = ProcessInfoLiveError::from(inner);
-        assert!(matches!(err, ProcessInfoLiveError::RpcEncode(_)));
-    }
-
-    #[test]
-    fn rpc_timeout_displays_call_name() {
-        let err = ProcessInfoLiveError::RpcTimeout {
-            call: "erlang:process_info",
-        };
-        assert!(err.to_string().contains("erlang:process_info"));
-    }
-
-    #[test]
-    fn node_down_displays_call_name() {
-        let err = ProcessInfoLiveError::NodeDown {
-            call: "erlang:processes",
-        };
-        assert!(err.to_string().contains("erlang:processes"));
-    }
-
-    #[test]
-    fn adapter_error_wraps_box() {
-        #[derive(Debug)]
-        struct MockErr;
-        impl std::fmt::Display for MockErr {
-            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                write!(f, "mock adapter failure")
-            }
-        }
-        impl std::error::Error for MockErr {}
-
-        let err = ProcessInfoLiveError::Adapter(Box::new(MockErr));
-        assert!(err.to_string().contains("mock adapter failure"));
+        let err = ProcessInfoError::from(inner);
+        assert!(matches!(err, ProcessInfoError::RpcEncode(_)));
     }
 
     #[test]

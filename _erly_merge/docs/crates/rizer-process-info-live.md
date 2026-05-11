@@ -1,0 +1,119 @@
+# rizer-process-info-live
+
+Status: ready
+Release: v0.1
+Layer: 5 (depends on `rizer-process-info`, `rizer-symbols`,
+`rizer-etf`, `rizer-rpc`, `rizer-erldist`, `rizer-erldist-blocking`)
+Peer-OTP: 26.0+ (inherits from `rizer-process-info`)
+
+## What this crate is
+
+The live client half of ADR 0017's sans-io / -live pair for
+`erlang:process_info/1,2` and `erlang:processes/0`. Pairs with
+`rizer-process-info` (the sans-io codec, layer 4); this crate
+owns the connection-driving wrapper:
+
+- `ProcessInfoLive<A: Adapter>` -- a connection-owning client
+  generic over the `rizer-erldist-blocking::Adapter` trait.
+- `ProcessInfoLive::connect(local, peer, cookie, options)` --
+  performs the EPMD lookup + dist handshake + local-caller
+  synthesis, returning a ready-to-use client.
+- Three typed methods (`info`, `info_items`, `list_processes`)
+  each calling the sans-io sibling's encoder, driving the RPC
+  round trip, and decoding via the sibling's decoder.
+- `ProcessInfoLiveError` -- the live error type, with seven
+  variants covering both codec-side failures (re-surfaced via
+  `From<ProcessInfoError>`) and live-only failures
+  (`Connect`, `Adapter`, `RpcTimeout`, `NodeDown`).
+
+Tool builders that want only the encoders / decoders without
+the I/O stack compose against `rizer-process-info` directly;
+the cluster-toolkit `rizer-cluster::process` (chunk 2 of
+cluster consolidation) is the canonical sans-io consumer.
+
+Reference: `~/github/erlang/otp/erts/preloaded/src/erlang.erl`.
+
+## Scope
+
+This crate adds nothing to the BIF coverage that
+`rizer-process-info` does not already provide -- it is the I/O
+adapter for the codec, no more. The full BIF coverage,
+behavioural guarantees, type rationale, performance budget,
+and test strategy live in `docs/crates/rizer-process-info.md`.
+
+What this crate adds on top of the codec:
+
+- The `ProcessInfoLive` type and its `connect` constructor.
+- The three live methods (`info`, `info_items`,
+  `list_processes`).
+- The four live-only `ProcessInfoLiveError` variants.
+- `From<ProcessInfoError> for ProcessInfoLiveError` so codec
+  errors flatten naturally into the live error.
+
+## Out of scope
+
+### Out of domain
+
+- **Sans-io codec.** Encoders, decoders, typed shapes, `Item`,
+  and the codec error type live in `rizer-process-info`.
+- **Wire-format hardening / DoS resistance.** Per the trust
+  model: this crate trusts its peer is cookie-authenticated.
+
+### Deferred (with engineering reason)
+
+- **Async drive loop.** The `Adapter` trait is generic over
+  blocking-vs-async. *Engineering reason:* no async consumer
+  has surfaced; the blocking shape is sufficient for the
+  cluster-toolkit and `rizer-explorer` consumers. Lands as a
+  sibling adapter when a long-running server consumer needs
+  non-blocking I/O.
+- **Streaming `list_processes`.** Cluster-of-thousands
+  workloads may want sharded enumeration via
+  `erlang:processes_iterator/0`. *Engineering reason:* no
+  consumer profile yet; the all-at-once form is fine for
+  small / medium nodes.
+
+## Definition of done for v0.1
+
+- `info`, `info_items`, `list_processes` work end-to-end
+  against a real OTP node (realotp integration test).
+- Mock-adapter lifecycle tests confirm: reentrant in sequence,
+  no extra envelopes on drop, connection-usable after error.
+- Reply-unwrapping tests cover top-level `undefined` /
+  proplist / malformed paths.
+- Decoder edge-case tests cover all 41 `Item` variants.
+- `From<ProcessInfoError>` flattens each codec variant into
+  the matching live variant.
+- All five workspace gates green.
+
+## Trust model
+
+Inherits from `rizer-erldist-blocking`'s peer model:
+cookie-authenticated handshake.
+
+## Performance budget
+
+Per-call overhead dominated by the underlying RPC round trip.
+Crate-local work (drive loop + codec dispatch) is microseconds.
+Benchmarks deferred-with-trigger per ADR 0015.
+
+## Test strategy
+
+- **Mock-adapter tests** (`tests/lifecycle.rs`,
+  `tests/reply_unwrapping.rs`, `tests/decoding.rs`): drive each
+  live method through `rizer_otp_harness::mock::MockAdapter`.
+- **Real-OTP integration** (`tests/realotp.rs`, `#[ignore]`):
+  end-to-end against an ephemeral `erl` node from
+  `rizer-otp-harness::OtpFixture`. Per ADR 0016, no codec
+  oracle.
+
+## Runtime stance
+
+`!Send` (the underlying `DistConnection` is `!Send`); `!Sync`
+(one consumer per connection).
+
+## Open questions
+
+1. **Connection re-use across `XLive` families.** Same pattern
+   as the rest of the phase-9.5 live family: not earned at
+   v0.1.

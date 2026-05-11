@@ -23,7 +23,7 @@ use crate::types::{
     MessageQueueData, Mfa, MfaLocation, MonitorBy, MonitorTarget, ProcessInfo, ProcessPriority,
     ProcessStatus, StackFrame, StackFrameArity, Suspending,
 };
-use crate::{Item, ProcessInfoLiveError};
+use crate::{Item, ProcessInfoError};
 
 // ---------------------------------------------------------------------------
 // Public entry points
@@ -44,13 +44,13 @@ pub fn parse_process_info_reply(
     term: Term,
     call: &'static str,
     requested_items: &[crate::Item],
-) -> Result<Option<ProcessInfo>, ProcessInfoLiveError> {
+) -> Result<Option<ProcessInfo>, ProcessInfoError> {
     match &term {
         Term::Atom(a) if a.as_str() == "undefined" => return Ok(None),
         Term::Nil => return Ok(Some(ProcessInfo::default())),
         Term::List { .. } => {}
         _ => {
-            return Err(ProcessInfoLiveError::UnexpectedReply {
+            return Err(ProcessInfoError::UnexpectedReply {
                 call,
                 term: Box::new(term),
             });
@@ -72,7 +72,7 @@ pub fn parse_process_info_reply(
                 let key_atom = match &elems[0] {
                     Term::Atom(a) => a.as_str().to_owned(),
                     _ => {
-                        return Err(ProcessInfoLiveError::UnexpectedReply {
+                        return Err(ProcessInfoError::UnexpectedReply {
                             call,
                             term: Box::new(element.clone()),
                         });
@@ -92,7 +92,7 @@ pub fn parse_process_info_reply(
                 apply_proplist_entry(&mut info, &key_atom, value, call)?;
             }
             other => {
-                return Err(ProcessInfoLiveError::UnexpectedReply {
+                return Err(ProcessInfoError::UnexpectedReply {
                     call,
                     term: Box::new(other.clone()),
                 });
@@ -106,15 +106,12 @@ pub fn parse_process_info_reply(
 /// Parse the reply term from `erlang:processes/0`.
 ///
 /// Returns a `Vec<Pid>` or an `UnexpectedReply` if the shape is wrong.
-pub fn parse_processes_reply(
-    term: Term,
-    call: &'static str,
-) -> Result<Vec<Pid>, ProcessInfoLiveError> {
+pub fn parse_processes_reply(term: Term, call: &'static str) -> Result<Vec<Pid>, ProcessInfoError> {
     match &term {
         Term::Nil => return Ok(Vec::new()),
         Term::List { .. } => {}
         _ => {
-            return Err(ProcessInfoLiveError::UnexpectedReply {
+            return Err(ProcessInfoError::UnexpectedReply {
                 call,
                 term: Box::new(term),
             });
@@ -130,7 +127,7 @@ pub fn parse_processes_reply(
         match item {
             Term::Pid(p) => pids.push(p.clone()),
             other => {
-                return Err(ProcessInfoLiveError::UnexpectedReply {
+                return Err(ProcessInfoError::UnexpectedReply {
                     call,
                     term: Box::new(other.clone()),
                 });
@@ -153,7 +150,7 @@ pub(crate) fn apply_proplist_entry(
     key: &str,
     value: &Term,
     call: &'static str,
-) -> Result<(), ProcessInfoLiveError> {
+) -> Result<(), ProcessInfoError> {
     match key {
         "registered_name" => {
             info.registered_name = decode_registered_name(value, call)?;
@@ -337,10 +334,7 @@ pub(crate) fn apply_dictionary_key_entry(
 /// The list-form reply wraps the value in `{registered_name, Value}`, so
 /// we receive the value here. OTP returns `[]` when the process has no
 /// registered name.
-fn decode_registered_name(
-    t: &Term,
-    call: &'static str,
-) -> Result<Option<Atom>, ProcessInfoLiveError> {
+fn decode_registered_name(t: &Term, call: &'static str) -> Result<Option<Atom>, ProcessInfoError> {
     match t {
         Term::Nil => Ok(None),
         Term::List { elements, .. } if elements.is_empty() => Ok(None),
@@ -350,7 +344,7 @@ fn decode_registered_name(
 }
 
 /// `{M, F, A}` basic MFA triple.
-fn decode_mfa(t: &Term, item: Item, call: &'static str) -> Result<Mfa, ProcessInfoLiveError> {
+fn decode_mfa(t: &Term, item: Item, call: &'static str) -> Result<Mfa, ProcessInfoError> {
     let elems = expect_tuple(t, 3, item.clone(), call)?;
     let module = expect_atom(&elems[0], item.clone(), call)?;
     let function = expect_atom(&elems[1], item.clone(), call)?;
@@ -369,7 +363,7 @@ fn decode_mfa(t: &Term, item: Item, call: &'static str) -> Result<Mfa, ProcessIn
 /// third element may be either an integer arity OR a list of captured argument
 /// terms (the latter for frames produced by argument-preserving raises like
 /// `try ... catch`). Both variants surface through [`StackFrameArity`].
-fn decode_stack_frame(t: &Term, call: &'static str) -> Result<StackFrame, ProcessInfoLiveError> {
+fn decode_stack_frame(t: &Term, call: &'static str) -> Result<StackFrame, ProcessInfoError> {
     let item = Item::CurrentStacktrace;
     match t {
         Term::Tuple(elems) if elems.len() == 3 => {
@@ -405,7 +399,7 @@ fn decode_stack_frame(t: &Term, call: &'static str) -> Result<StackFrame, Proces
 fn decode_stack_frame_arity(
     t: &Term,
     call: &'static str,
-) -> Result<StackFrameArity, ProcessInfoLiveError> {
+) -> Result<StackFrameArity, ProcessInfoError> {
     match t {
         Term::SmallInteger(n) => Ok(StackFrameArity::Arity(*n)),
         Term::Integer(n) if *n >= 0 && *n <= 255 => Ok(StackFrameArity::Arity(*n as u8)),
@@ -420,7 +414,7 @@ fn decode_mfa_with_location(
     t: &Term,
     item: Item,
     call: &'static str,
-) -> Result<MfaLocation, ProcessInfoLiveError> {
+) -> Result<MfaLocation, ProcessInfoError> {
     match t {
         Term::Tuple(elems) if elems.len() == 3 => {
             let mfa = decode_mfa(t, item, call)?;
@@ -454,7 +448,7 @@ fn decode_location_info(
     t: &Term,
     item: Item,
     call: &'static str,
-) -> Result<(Option<String>, Option<u64>), ProcessInfoLiveError> {
+) -> Result<(Option<String>, Option<u64>), ProcessInfoError> {
     let items = expect_list(t, item.clone(), call)?;
     let mut file = None;
     let mut line = None;
@@ -475,7 +469,7 @@ fn decode_location_info(
 }
 
 /// `status` atom -> `ProcessStatus`.
-fn decode_status(t: &Term, call: &'static str) -> Result<ProcessStatus, ProcessInfoLiveError> {
+fn decode_status(t: &Term, call: &'static str) -> Result<ProcessStatus, ProcessInfoError> {
     let a = expect_atom(t, Item::Status, call)?;
     match a.as_str() {
         "exiting" => Ok(ProcessStatus::Exiting),
@@ -484,7 +478,7 @@ fn decode_status(t: &Term, call: &'static str) -> Result<ProcessStatus, ProcessI
         "running" => Ok(ProcessStatus::Running),
         "runnable" => Ok(ProcessStatus::Runnable),
         "suspended" => Ok(ProcessStatus::Suspended),
-        other => Err(ProcessInfoLiveError::DecodeItem {
+        other => Err(ProcessInfoError::DecodeItem {
             call,
             item: Item::Status,
             got: TermDescription::Atom(other.to_owned()),
@@ -493,14 +487,14 @@ fn decode_status(t: &Term, call: &'static str) -> Result<ProcessStatus, ProcessI
 }
 
 /// `priority` atom -> `ProcessPriority`.
-fn decode_priority(t: &Term, call: &'static str) -> Result<ProcessPriority, ProcessInfoLiveError> {
+fn decode_priority(t: &Term, call: &'static str) -> Result<ProcessPriority, ProcessInfoError> {
     let a = expect_atom(t, Item::Priority, call)?;
     match a.as_str() {
         "low" => Ok(ProcessPriority::Low),
         "normal" => Ok(ProcessPriority::Normal),
         "high" => Ok(ProcessPriority::High),
         "max" => Ok(ProcessPriority::Max),
-        other => Err(ProcessInfoLiveError::DecodeItem {
+        other => Err(ProcessInfoError::DecodeItem {
             call,
             item: Item::Priority,
             got: TermDescription::Atom(other.to_owned()),
@@ -509,7 +503,7 @@ fn decode_priority(t: &Term, call: &'static str) -> Result<ProcessPriority, Proc
 }
 
 /// `links`: `[Pid | Port]`.
-fn decode_links(t: &Term, call: &'static str) -> Result<Vec<LinkTarget>, ProcessInfoLiveError> {
+fn decode_links(t: &Term, call: &'static str) -> Result<Vec<LinkTarget>, ProcessInfoError> {
     let elems = expect_list(t, Item::Links, call)?;
     let mut out = Vec::with_capacity(elems.len());
     for e in elems {
@@ -523,10 +517,7 @@ fn decode_links(t: &Term, call: &'static str) -> Result<Vec<LinkTarget>, Process
 }
 
 /// `monitors`: `[{process | port, Pid | {Name, Node}}]`.
-fn decode_monitors(
-    t: &Term,
-    call: &'static str,
-) -> Result<Vec<MonitorTarget>, ProcessInfoLiveError> {
+fn decode_monitors(t: &Term, call: &'static str) -> Result<Vec<MonitorTarget>, ProcessInfoError> {
     let elems = expect_list(t, Item::Monitors, call)?;
     let mut out = Vec::with_capacity(elems.len());
     for e in elems {
@@ -566,10 +557,7 @@ fn decode_monitors(
 }
 
 /// `monitored_by`: `[Pid | Port | NifResource]`.
-fn decode_monitored_by(
-    t: &Term,
-    call: &'static str,
-) -> Result<Vec<MonitorBy>, ProcessInfoLiveError> {
+fn decode_monitored_by(t: &Term, call: &'static str) -> Result<Vec<MonitorBy>, ProcessInfoError> {
     let elems = expect_list(t, Item::MonitoredBy, call)?;
     let mut out = Vec::with_capacity(elems.len());
     for e in elems {
@@ -586,7 +574,7 @@ fn decode_monitored_by(
 fn decode_garbage_collection(
     t: &Term,
     call: &'static str,
-) -> Result<GarbageCollection, ProcessInfoLiveError> {
+) -> Result<GarbageCollection, ProcessInfoError> {
     let elems = expect_list(t, Item::GarbageCollection, call)?;
     let mut gc = GarbageCollection::default();
     for e in elems {
@@ -620,10 +608,7 @@ fn decode_garbage_collection(
 }
 
 /// `binary`: `[{Id, Size, RefCount}]`.
-fn decode_binary_refs(
-    t: &Term,
-    call: &'static str,
-) -> Result<Vec<BinaryRef>, ProcessInfoLiveError> {
+fn decode_binary_refs(t: &Term, call: &'static str) -> Result<Vec<BinaryRef>, ProcessInfoError> {
     let elems = expect_list(t, Item::Binary, call)?;
     let mut out = Vec::with_capacity(elems.len());
     for e in elems {
@@ -641,7 +626,7 @@ fn decode_binary_refs(
 }
 
 /// `last_calls`: `false | [{M, F, A}]`.
-fn decode_last_calls(t: &Term, call: &'static str) -> Result<LastCalls, ProcessInfoLiveError> {
+fn decode_last_calls(t: &Term, call: &'static str) -> Result<LastCalls, ProcessInfoError> {
     match t {
         Term::Atom(a) if a.as_str() == "false" => Ok(LastCalls::Disabled),
         _ => {
@@ -656,10 +641,7 @@ fn decode_last_calls(t: &Term, call: &'static str) -> Result<LastCalls, ProcessI
 }
 
 /// `suspending`: `[{Pid, ActiveCount, OutstandingCount}]`.
-fn decode_suspending(
-    t: &Term,
-    call: &'static str,
-) -> Result<Vec<Suspending>, ProcessInfoLiveError> {
+fn decode_suspending(t: &Term, call: &'static str) -> Result<Vec<Suspending>, ProcessInfoError> {
     let elems = expect_list(t, Item::Suspending, call)?;
     let mut out = Vec::with_capacity(elems.len());
     for e in elems {
@@ -678,7 +660,7 @@ fn decode_suspending(
 
 /// `max_heap_size`: `#{size => N, kill => bool, error_logger => bool,
 ///   include_shared_binaries => bool}`.
-fn decode_max_heap_size(t: &Term, call: &'static str) -> Result<MaxHeapSize, ProcessInfoLiveError> {
+fn decode_max_heap_size(t: &Term, call: &'static str) -> Result<MaxHeapSize, ProcessInfoError> {
     let pairs = match t {
         Term::Map(pairs) => pairs,
         other => return Err(decode_error(Item::MaxHeapSize, other, call)),
@@ -720,12 +702,12 @@ fn decode_max_heap_size(t: &Term, call: &'static str) -> Result<MaxHeapSize, Pro
 fn decode_message_queue_data(
     t: &Term,
     call: &'static str,
-) -> Result<MessageQueueData, ProcessInfoLiveError> {
+) -> Result<MessageQueueData, ProcessInfoError> {
     let a = expect_atom(t, Item::MessageQueueData, call)?;
     match a.as_str() {
         "off_heap" => Ok(MessageQueueData::OffHeap),
         "on_heap" => Ok(MessageQueueData::OnHeap),
-        other => Err(ProcessInfoLiveError::DecodeItem {
+        other => Err(ProcessInfoError::DecodeItem {
             call,
             item: Item::MessageQueueData,
             got: TermDescription::Atom(other.to_owned()),
@@ -739,7 +721,7 @@ fn decode_optional_pid(
     t: &Term,
     item: Item,
     call: &'static str,
-) -> Result<Option<Pid>, ProcessInfoLiveError> {
+) -> Result<Option<Pid>, ProcessInfoError> {
     match t {
         Term::Atom(a) if a.as_str() == "undefined" => Ok(None),
         Term::Pid(p) => Ok(Some(p.clone())),
@@ -759,7 +741,7 @@ fn decode_optional_term(t: &Term) -> Option<Term> {
 /// Decode a string from a binary term or a list of characters.
 ///
 /// OTP can return file paths as either `Binary` or a charlist.
-fn decode_string(t: &Term, item: Item, call: &'static str) -> Result<String, ProcessInfoLiveError> {
+fn decode_string(t: &Term, item: Item, call: &'static str) -> Result<String, ProcessInfoError> {
     match t {
         Term::Binary(bytes) => Ok(String::from_utf8_lossy(bytes).into_owned()),
         Term::List { elements, .. } => {
@@ -791,7 +773,7 @@ fn decode_string(t: &Term, item: Item, call: &'static str) -> Result<String, Pro
 // ---------------------------------------------------------------------------
 
 /// Expect the term to be an `Atom` and return it, or produce a `DecodeItem`.
-fn expect_atom(t: &Term, item: Item, call: &'static str) -> Result<Atom, ProcessInfoLiveError> {
+fn expect_atom(t: &Term, item: Item, call: &'static str) -> Result<Atom, ProcessInfoError> {
     match t {
         Term::Atom(a) => Ok(a.clone()),
         other => Err(decode_error(item, other, call)),
@@ -799,7 +781,7 @@ fn expect_atom(t: &Term, item: Item, call: &'static str) -> Result<Atom, Process
 }
 
 /// Expect the term to be `true` or `false` atom.
-fn expect_bool(t: &Term, item: Item, call: &'static str) -> Result<bool, ProcessInfoLiveError> {
+fn expect_bool(t: &Term, item: Item, call: &'static str) -> Result<bool, ProcessInfoError> {
     match t {
         Term::Atom(a) if a.as_str() == "true" => Ok(true),
         Term::Atom(a) if a.as_str() == "false" => Ok(false),
@@ -812,7 +794,7 @@ pub(crate) fn expect_nonneg_integer(
     t: &Term,
     item: Item,
     call: &'static str,
-) -> Result<u64, ProcessInfoLiveError> {
+) -> Result<u64, ProcessInfoError> {
     match t {
         Term::SmallInteger(n) => Ok(*n as u64),
         Term::Integer(n) if *n >= 0 => Ok(*n as u64),
@@ -829,7 +811,7 @@ fn expect_list<'a>(
     t: &'a Term,
     item: Item,
     call: &'static str,
-) -> Result<&'a [Term], ProcessInfoLiveError> {
+) -> Result<&'a [Term], ProcessInfoError> {
     match t {
         Term::Nil => Ok(&[]),
         Term::List { elements, .. } => Ok(elements.as_slice()),
@@ -843,16 +825,16 @@ fn expect_tuple<'a>(
     arity: usize,
     item: Item,
     call: &'static str,
-) -> Result<&'a [Term], ProcessInfoLiveError> {
+) -> Result<&'a [Term], ProcessInfoError> {
     let got = describe_term(t);
     match t {
         Term::Tuple(elems) if elems.len() == arity => Ok(elems.as_slice()),
-        _ => Err(ProcessInfoLiveError::DecodeItem { call, item, got }),
+        _ => Err(ProcessInfoError::DecodeItem { call, item, got }),
     }
 }
 
 /// Expect a `Pid` term.
-fn expect_pid(t: &Term, item: Item, call: &'static str) -> Result<Pid, ProcessInfoLiveError> {
+fn expect_pid(t: &Term, item: Item, call: &'static str) -> Result<Pid, ProcessInfoError> {
     match t {
         Term::Pid(p) => Ok(p.clone()),
         other => Err(decode_error(item, other, call)),
@@ -860,8 +842,8 @@ fn expect_pid(t: &Term, item: Item, call: &'static str) -> Result<Pid, ProcessIn
 }
 
 /// Produce a `DecodeItem` error from the actual term shape.
-fn decode_error(item: Item, actual: &Term, call: &'static str) -> ProcessInfoLiveError {
-    ProcessInfoLiveError::DecodeItem {
+fn decode_error(item: Item, actual: &Term, call: &'static str) -> ProcessInfoError {
+    ProcessInfoError::DecodeItem {
         call,
         item,
         got: describe_term(actual),

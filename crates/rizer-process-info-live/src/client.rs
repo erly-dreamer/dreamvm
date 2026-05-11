@@ -3,20 +3,16 @@
 use std::time::{Duration, Instant};
 
 use rizer_erldist::{DistEvent, DistMessage, HandshakeIdentity, PeerInfo};
-use rizer_erldist_blocking::{ConnectOptions, DistConnection};
+use rizer_erldist_blocking::{Adapter, ConnectOptions, DistConnection};
 use rizer_etf::Term;
+use rizer_process_info::{
+    Item, ProcessInfo, RpcEnvelope, encode_process_info_call, encode_process_info_items_call,
+    encode_processes_call, parse_process_info_reply, parse_processes_reply,
+};
 use rizer_rpc::{LocalCaller, PendingId, Rpc, Status};
 use rizer_symbols::{NodeName, Pid};
 
-use rizer_erldist_blocking::Adapter;
-
-use crate::Item;
-use crate::decoding::{parse_process_info_reply, parse_processes_reply};
-use crate::encoding::{
-    RpcEnvelope, encode_process_info_call, encode_process_info_items_call, encode_processes_call,
-};
 use crate::error::ProcessInfoLiveError;
-use crate::types::ProcessInfo;
 
 pub(crate) const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -97,7 +93,7 @@ impl<A: Adapter> ProcessInfoLive<A> {
     pub fn info(&mut self, pid: &Pid) -> Result<Option<ProcessInfo>, ProcessInfoLiveError> {
         let env = encode_process_info_call(pid);
         let reply = self.run_rpc(env)?;
-        parse_process_info_reply(reply, "erlang:process_info", &[])
+        parse_process_info_reply(reply, "erlang:process_info", &[]).map_err(Into::into)
     }
 
     /// Query `erlang:process_info(Pid, [Items])` for a specific subset.
@@ -114,7 +110,7 @@ impl<A: Adapter> ProcessInfoLive<A> {
     ) -> Result<Option<ProcessInfo>, ProcessInfoLiveError> {
         let env = encode_process_info_items_call(pid, items);
         let reply = self.run_rpc(env)?;
-        parse_process_info_reply(reply, "erlang:process_info", items)
+        parse_process_info_reply(reply, "erlang:process_info", items).map_err(Into::into)
     }
 
     /// Enumerate all live processes via `erlang:processes/0`.
@@ -127,7 +123,7 @@ impl<A: Adapter> ProcessInfoLive<A> {
     pub fn list_processes(&mut self) -> Result<Vec<Pid>, ProcessInfoLiveError> {
         let env = encode_processes_call();
         let reply = self.run_rpc(env)?;
-        parse_processes_reply(reply, "erlang:processes")
+        parse_processes_reply(reply, "erlang:processes").map_err(Into::into)
     }
 
     /// Drive one RPC round-trip through the adapter.

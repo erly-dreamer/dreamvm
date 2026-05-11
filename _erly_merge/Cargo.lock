@@ -1585,11 +1585,23 @@ dependencies = [
 name = "rizer-process-info"
 version = "0.0.0"
 dependencies = [
+ "rizer-erldist",
+ "rizer-etf",
+ "rizer-rpc",
+ "rizer-symbols",
+ "thiserror",
+]
+
+[[package]]
+name = "rizer-process-info-live"
+version = "0.0.0"
+dependencies = [
  "rizer-epmd-blocking",
  "rizer-erldist",
  "rizer-erldist-blocking",
  "rizer-etf",
  "rizer-otp-harness",
+ "rizer-process-info",
  "rizer-rpc",
  "rizer-symbols",
  "thiserror",
