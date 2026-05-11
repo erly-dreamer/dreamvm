@@ -316,6 +316,11 @@
 //!                              `crates/rizer-edoc/tests/fixtures/`. No OTP toolchain
 //!                              required -- text files are copied directly. The hand-crafted
 //!                              `simple_edoc.erl` fixture is not overwritten.
+//!   gen-exdoc-fixtures         Both rizer-exdoc fixtures (`simple_exdoc.ex`,
+//!                              `comprehensive_exdoc.ex`) are hand-rolled and committed
+//!                              under `crates/rizer-exdoc/tests/fixtures/`. This command
+//!                              reports that and exits cleanly. No Elixir toolchain
+//!                              required.
 
 #![forbid(unsafe_code)]
 
@@ -389,6 +394,7 @@ fn main() {
         Some("gen-instrument-fixtures") => exit_on_err(oracle::gen_instrument_fixtures()),
         Some("gen-instrument-oracle") => exit_on_err(oracle::gen_instrument_oracle()),
         Some("gen-edoc-fixtures") => exit_on_err(oracle::gen_edoc_fixtures()),
+        Some("gen-exdoc-fixtures") => exit_on_err(oracle::gen_exdoc_fixtures()),
         Some("sync-fixture-cache") => exit_on_err(oracle::sync_fixture_cache()),
         Some(unknown) => {
             eprintln!("unknown subcommand: {unknown}");
@@ -433,7 +439,7 @@ fn usage() {
          gen-behaviours-fixtures, \
          gen-crashdump-diff-fixtures, \
          gen-crashdump-resolver-fixtures, \
-         gen-edoc-fixtures"
+         gen-edoc-fixtures, gen-exdoc-fixtures"
     );
 }
 
@@ -543,6 +549,7 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("rizer-app-resource", 3),
         ("rizer-config", 3),
         ("rizer-edoc", 3),
+        ("rizer-exdoc", 3),
         ("rizer-core-erlang", 3),
         ("rizer-crashdump", 3),
         ("rizer-trace-events", 3),

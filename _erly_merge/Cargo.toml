@@ -50,6 +50,7 @@ members = [
     "crates/rizer-project",
     "crates/rizer-project-lock",
     "crates/rizer-edoc",
+    "crates/rizer-exdoc",
     "crates/rizer-source",
     "crates/rizer-trace-events",
     "crates/rizer-tracer-client",
