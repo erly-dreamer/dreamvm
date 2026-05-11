@@ -23,74 +23,36 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Cluster consolidation complete; ADR 0017 splits complete.**
-See *Up next* for the phase-9.5 sequence.
-
-This session closed the cluster consolidation: ADR 0017, the
-three retroactive splits of `rizer-app-runtime`,
-`rizer-process-info`, and `rizer-system-info` into sans-io
-codec + `-live` companion pairs, the roadmap status flip, and
-the three cluster delegation chunks. The architecture now has
-clean sans-io codec + live-client pairs for the three
-phase-9.5 BIF wrappers; `rizer-cluster` consumes the sans-io
-codecs by construction (no feature flag); `rizer-explorer`
-migrated to the wider canonical types.
+**`rizer-pg` + `rizer-pg-live` shipped.** First new phase-9.5
+BIF-wrapper pair under the post-consolidation ADR-0017 shape;
+the template future pairs (`rizer-global`, `rizer-supervisor`,
+etc.) follow. See *Up next* for the remaining phase-9.5
+sequence.
 
 Recently shipped:
 
-- **`rizer-otp-harness` mock module + `expected_otp_release`
-  helper.** Six phase-9.5 crates each duplicated ~270 LOC of
-  `RecordingAdapter` / `extract_alias` /
-  `build_live_with_replies` scaffolding. Lifted as
-  `rizer_otp_harness::mock::MockAdapter` (impl
-  `rizer_erldist_blocking::Adapter`) plus `extract_alias`,
-  `mock_local_caller`, `mock_rpc`, `mock_peer_info`,
-  `atom`, `atom_term`. Behind the `mock` cargo feature so
-  realotp-only consumers (rizer-cluster) keep a lean dev-dep
-  graph. Hardcoded `"28"` OTP-release literal lifted to
-  `EXPECTED_OTP_RELEASE` constant +
-  `expected_otp_release()` accessor. Net ~-825 LOC across
-  the workspace. `MockAdapter::failing()` followed once the
-  send-failure shape had two consumers (rizer-process-info,
-  rizer-system-info); rizer-trace-live's fire-and-forget
-  Drop-cleanup adapter still stays local until a second
-  consumer earns its hoist.
+- **`rizer-pg` + `rizer-pg-live`.** Sans-io codec at layer 4
+  + live client at layer 5, wrapping the query-only surface
+  of OTP `pg`: `which_groups/1`, `get_members/2`,
+  `get_local_members/2`. Groups are arbitrary `Term` per
+  OTP's `group() :: term()`. Default scope atom `pg` exposed
+  via `default_scope()` so consumers do not type the literal.
+  Mock-adapter lifecycle + reply-unwrapping unit tests via
+  `rizer_otp_harness::mock`; realotp test exercises a
+  long-lived joined process via `-eval` boot expression.
+  Out-of-scope: mutating ops, subscription surface
+  (`monitor_scope`/`monitor`/`demonitor`), private
+  `which_local_groups`, internal `data_publisher` callbacks,
+  legacy `pg2`.
 
-- **Cluster consolidation, end to end.** Three chunks of
-  cluster delegation against the post-ADR-0017 codec shape:
-  `cluster::app` → `rizer-app-runtime`,
-  `cluster::process` → `rizer-process-info`,
-  `cluster::system` → `rizer-system-info`. The non-overlapping
-  verbs (`supervision_tree`, `application_master`, `list`,
-  `registered`, `whereis`, `is_alive`, `nodes`) stay
-  cluster-local. `rizer-explorer` migrated to the wider
-  canonical types (`LinkTarget`, `MonitorTarget`, `MonitorBy`,
-  `GarbageCollection`, the 10-variant `SystemInfoValue`, etc.).
-  `Session::process_info` returns `Option<ProcessInfo>` now --
-  dead-process detection is type-honest. Pre-consolidation
-  decode_string's strict-Latin-1 restriction was a latent bug
-  per Erlang `string() :: [char()]`; the wider Unicode shape
-  ships with the consolidation.
-
-- **ADR 0017: phase-9.5 BIF-wrapper sans-io / -live split.**
-  Each BIF-query wrapper splits into a sans-io codec at
-  layer 4 + a `-live` client at layer 5. Pattern mirrors the
-  existing `rizer-erldist` / `rizer-erldist-blocking` split.
-  Retroactive splits done: `rizer-app-runtime`,
-  `rizer-process-info`, `rizer-system-info`. Future
-  phase-9.5 wrappers (`rizer-pg`, `rizer-global`,
-  `rizer-net-kernel`, `rizer-supervisor`,
-  `rizer-persistent-term`) land in the pair shape from day
-  one. `_internals` doc-hidden modules retired; encoders +
-  decoders are first-class public API. Test allocation
-  follows the codec-vs-live boundary, with decoder-test
-  allocation per ADR 0017 §Test allocation.
-
-- **Adapter trait hoist to `rizer-erldist-blocking`.** The
-  blocking control-plane `Adapter` trait was redefined byte-
-  for-byte in six phase-9.5 crates. Moved to
-  `rizer-erldist-blocking`; consumers `pub use` it. Public
-  API unchanged.
+  Review found two BLOCKERs caught pre-commit: a dead
+  `rizer-erldist` dep in the sans-io crate (template-copy
+  artefact), and a `which_groups` "OTP-side non-empty
+  invariant" claim that overstates reality -- the non-empty
+  guarantee holds for local-side updates only; multi-node
+  cluster paths can leave transient empty-membership rows.
+  Both fixed; the decoder's pass-through stance was already
+  correct so no implementation change. Routed below.
 
 Older entries pruned. Detail in scope docs and `git log`.
 
@@ -104,11 +66,11 @@ Per-crate scope and consumer profiles live in
 Currently-active threads worth knowing about beyond the
 table:
 
-- **Phase 9.5 sequence.** `rizer-pg` is the next item up --
-  first new ADR-0017 pair (sans-io codec + `-live`) under the
-  post-consolidation shape; first consumer of the harness's
-  shared `mock` module from day one. Remaining runtime-only
-  queries follow: rizer-global, rizer-net-kernel,
+- **Phase 9.5 sequence.** `rizer-global` is the next pair up --
+  same ADR-0017 codec + `-live` shape, wrapping
+  `global:registered_names/0` / `whereis_name/1` /
+  `whois/1` and related lookup surface. Remaining
+  runtime-only queries follow: rizer-net-kernel,
   rizer-supervisor, rizer-persistent-term. The
   `-{c,e,f}prof-live` trigger-and-collect crates and
   `rizer-crashdump-trigger` round out the phase.
@@ -159,6 +121,19 @@ runs.
   variant is per-function. Per-position exposure lands when
   `rizer-types` provides typed-lattice support. Details in
   `docs/crates/rizer-spec-diff.md` Deferred section.
+- **Dead `rizer-erldist` dep in sans-io codec Cargo.tomls.**
+  `rizer-pg`'s review surfaced that the dep was declared but
+  never `use`d in source. The same template-copy pattern
+  also sits in `rizer-app-runtime`, `rizer-process-info`,
+  `rizer-system-info` Cargo.tomls (codec halves only -- the
+  `-live` halves do consume `rizer_erldist` types). Fixed
+  in `rizer-pg` only; the three earlier pairs already
+  shipped per ADR 0005. Worth a cleanup sweep when one of
+  those crates is next touched for substantive work; not a
+  forcing function on its own. Forward-looking: future pair
+  scope docs should drop the `rizer-erldist` line from the
+  sans-io codec's same-layer DAG comment.
+
 - **`OtpFixture` boot race for application-controller state.**
   The harness's EPMD readiness probe confirms net_kernel is
   listening, but the application_controller's "running" set
@@ -178,6 +153,10 @@ questions are not duplicated here.
 
 ## Recent discoveries
 
-(empty -- decode_string Latin-1 vs Unicode codepoint
-divergence routed to cluster::app consolidation commit
-message as a behavioral upgrade.)
+(empty -- the two rizer-pg review BLOCKERs were resolved
+in the same commit; the dead-`rizer-erldist`-dep template
+artefact also exists in `rizer-app-runtime`,
+`rizer-process-info`, `rizer-system-info` Cargo.tomls. Not
+fixed here -- shipped scope docs cleared via ADR 0005 walks
+and the pattern is forward-looking only. Routed to *Open
+questions* below.)
