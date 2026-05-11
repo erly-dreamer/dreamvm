@@ -16,3 +16,6 @@ rizer-etf = { path = "../rizer-etf" }
 rizer-rpc = { path = "../rizer-rpc" }
 rizer-erldist = { path = "../rizer-erldist" }
 thiserror = { workspace = true }
+
+[dev-dependencies]
+rizer-otp-harness = { path = "../rizer-otp-harness", features = ["mock"] }

@@ -1137,6 +1137,7 @@ version = "0.0.0"
 dependencies = [
  "rizer-erldist",
  "rizer-etf",
+ "rizer-otp-harness",
  "rizer-rpc",
  "rizer-symbols",
  "thiserror",
@@ -1589,6 +1590,7 @@ version = "0.0.0"
 dependencies = [
  "rizer-erldist",
  "rizer-etf",
+ "rizer-otp-harness",
  "rizer-rpc",
  "rizer-symbols",
  "thiserror",
@@ -1718,6 +1720,7 @@ version = "0.0.0"
 dependencies = [
  "rizer-erldist",
  "rizer-etf",
+ "rizer-otp-harness",
  "rizer-rpc",
  "rizer-symbols",
  "thiserror",

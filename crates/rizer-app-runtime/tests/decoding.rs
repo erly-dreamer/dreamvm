@@ -14,34 +14,28 @@
 //! - `mod_callback` parsing: `[]` -> `None`; `{M, []}` -> `Some(ModCallback)`.
 //! - `start_phases` parsing: `undefined` -> `None`; list -> `Some(Vec)`.
 //! - `maxP` / `maxT`: integer / atom `infinity`.
+//!
+//! Per ADR 0017's test-allocation discipline, decoder edge-case tests live
+//! in the codec crate and call `parse_*_reply` directly with hand-built
+//! `Term` values. Lifecycle, reply-envelope unwrapping, and real-OTP
+//! integration tests live in `rizer-app-runtime-live`.
 
-use rizer_app_runtime_live::{
-    AppRuntimeLive, AppRuntimeLiveError, ApplicationKey, ApplicationKeyValue, ErrorKey,
-    IntegerOrInfinity, ModCallback, TermDescription,
+use rizer_app_runtime::{
+    AppRuntimeError, ApplicationKey, ApplicationKeyValue, ErrorKey, IntegerOrInfinity, ModCallback,
+    TermDescription, parse_get_all_env_reply, parse_get_all_key_reply, parse_get_application_reply,
+    parse_get_key_reply, parse_which_applications_reply,
 };
 use rizer_etf::Term;
-use rizer_otp_harness::mock::{
-    MockAdapter, atom, atom_term, binary_str, charlist, mock_peer_info, mock_rpc, ok_reply,
-    proper_list,
-};
-use rizer_symbols::Pid;
+use rizer_otp_harness::mock::{atom_term, binary_str, charlist, ok_reply, proper_list};
 
-// Decoder edge-case tests run through the live `AppRuntimeLive` +
-// `MockAdapter` so each assertion exercises the codec under the
-// envelope shape the live drive loop produces. ADR 0017 names a
-// future improvement: re-home the per-term decoder unit tests into
-// the codec crate calling `parse_*_reply` directly. Until that
-// follow-up lands, the mock-driven shape here covers the same
-// invariants without the boilerplate of repeating the `{ok, _}` /
-// `undefined` envelopes in every test.
+const WHICH_APPLICATIONS: &str = "application:which_applications";
+const GET_ALL_ENV: &str = "application:get_all_env";
+const GET_ALL_KEY: &str = "application:get_all_key";
+const GET_APPLICATION: &str = "application:get_application";
+const GET_KEY: &str = "application:get_key";
 
 fn tuple(elems: Vec<Term>) -> Term {
     Term::Tuple(elems)
-}
-
-fn build_live(replies: Vec<Term>) -> AppRuntimeLive<MockAdapter> {
-    let (adapter, _sent) = MockAdapter::new(replies);
-    AppRuntimeLive::with_adapter(adapter, mock_rpc(), mock_peer_info())
 }
 
 // ---------------------------------------------------------------------------
@@ -55,8 +49,8 @@ fn which_applications_charlist_desc_and_vsn() {
         charlist("ERTS  CXC 138 10"),
         charlist("9.2"),
     ])]);
-    let mut live = build_live(vec![reply]);
-    let entries = live.which_applications().expect("which_applications");
+    let entries =
+        parse_which_applications_reply(reply, WHICH_APPLICATIONS).expect("which_applications");
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].name.as_str(), "kernel");
     assert_eq!(entries[0].description, "ERTS  CXC 138 10");
@@ -70,8 +64,8 @@ fn which_applications_binary_desc_and_vsn() {
         binary_str("ERTS  stdlib"),
         binary_str("5.2"),
     ])]);
-    let mut live = build_live(vec![reply]);
-    let entries = live.which_applications().expect("which_applications");
+    let entries =
+        parse_which_applications_reply(reply, WHICH_APPLICATIONS).expect("which_applications");
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].name.as_str(), "stdlib");
     assert_eq!(entries[0].description, "ERTS  stdlib");
@@ -81,8 +75,8 @@ fn which_applications_binary_desc_and_vsn() {
 #[test]
 fn which_applications_empty_list() {
     let reply = Term::Nil;
-    let mut live = build_live(vec![reply]);
-    let entries = live.which_applications().expect("which_applications");
+    let entries =
+        parse_which_applications_reply(reply, WHICH_APPLICATIONS).expect("which_applications");
     assert!(entries.is_empty());
 }
 
@@ -90,12 +84,11 @@ fn which_applications_empty_list() {
 fn which_applications_malformed_entry_not_tuple() {
     // A list containing a non-tuple element.
     let reply = proper_list(vec![atom_term("bad")]);
-    let mut live = build_live(vec![reply]);
-    let err = live.which_applications().expect_err("should fail");
+    let err = parse_which_applications_reply(reply, WHICH_APPLICATIONS).expect_err("should fail");
     assert!(
         matches!(
             err,
-            AppRuntimeLiveError::DecodeKey {
+            AppRuntimeError::DecodeKey {
                 key: ErrorKey::WhichApplications,
                 ..
             }
@@ -108,11 +101,10 @@ fn which_applications_malformed_entry_not_tuple() {
 fn which_applications_malformed_entry_wrong_arity() {
     // A tuple with wrong arity (2 instead of 3).
     let reply = proper_list(vec![tuple(vec![atom_term("kernel"), charlist("desc")])]);
-    let mut live = build_live(vec![reply]);
-    let err = live.which_applications().expect_err("should fail");
+    let err = parse_which_applications_reply(reply, WHICH_APPLICATIONS).expect_err("should fail");
     assert!(matches!(
         err,
-        AppRuntimeLiveError::DecodeKey {
+        AppRuntimeError::DecodeKey {
             key: ErrorKey::WhichApplications,
             ..
         }
@@ -129,8 +121,7 @@ fn get_all_env_returns_proplist() {
         tuple(vec![atom_term("inet_dist_listen_min"), Term::Integer(9100)]),
         tuple(vec![atom_term("error_logger"), atom_term("tty")]),
     ]);
-    let mut live = build_live(vec![reply]);
-    let pairs = live.get_all_env(atom("kernel")).expect("get_all_env");
+    let pairs = parse_get_all_env_reply(reply, GET_ALL_ENV).expect("get_all_env");
     assert_eq!(pairs.len(), 2);
     assert_eq!(pairs[0].0.as_str(), "inet_dist_listen_min");
     assert!(matches!(pairs[0].1, Term::Integer(9100)));
@@ -140,8 +131,7 @@ fn get_all_env_returns_proplist() {
 #[test]
 fn get_all_env_empty_for_unknown_app() {
     let reply = Term::Nil;
-    let mut live = build_live(vec![reply]);
-    let pairs = live.get_all_env(atom("no_such_app")).expect("get_all_env");
+    let pairs = parse_get_all_env_reply(reply, GET_ALL_ENV).expect("get_all_env");
     assert!(pairs.is_empty());
 }
 
@@ -149,11 +139,10 @@ fn get_all_env_empty_for_unknown_app() {
 fn get_all_env_malformed_entry() {
     // An entry that is not a 2-tuple.
     let reply = proper_list(vec![atom_term("not_a_tuple")]);
-    let mut live = build_live(vec![reply]);
-    let err = live.get_all_env(atom("kernel")).expect_err("should fail");
+    let err = parse_get_all_env_reply(reply, GET_ALL_ENV).expect_err("should fail");
     assert!(matches!(
         err,
-        AppRuntimeLiveError::DecodeKey {
+        AppRuntimeError::DecodeKey {
             key: ErrorKey::GetAllEnv,
             ..
         }
@@ -167,8 +156,7 @@ fn get_all_env_malformed_entry() {
 #[test]
 fn get_all_key_undefined_is_none() {
     let reply = atom_term("undefined");
-    let mut live = build_live(vec![reply]);
-    let result = live.get_all_key(atom("no_such_app")).expect("get_all_key");
+    let result = parse_get_all_key_reply(reply, GET_ALL_KEY).expect("get_all_key");
     assert!(result.is_none());
 }
 
@@ -179,8 +167,7 @@ fn get_all_key_ok_with_vsn() {
         tuple(vec![atom_term("description"), binary_str("ERTS CXC")]),
     ]);
     let reply = ok_reply(kv_list);
-    let mut live = build_live(vec![reply]);
-    let result = live.get_all_key(atom("kernel")).expect("get_all_key");
+    let result = parse_get_all_key_reply(reply, GET_ALL_KEY).expect("get_all_key");
     let keys = result.expect("should be Some");
     assert_eq!(keys.vsn.as_deref(), Some("9.2"));
     assert_eq!(keys.description.as_deref(), Some("ERTS CXC"));
@@ -196,8 +183,7 @@ fn get_all_key_unknown_keys_go_to_other() {
         ]),
     ]);
     let reply = ok_reply(kv_list);
-    let mut live = build_live(vec![reply]);
-    let result = live.get_all_key(atom("kernel")).expect("get_all_key");
+    let result = parse_get_all_key_reply(reply, GET_ALL_KEY).expect("get_all_key");
     let keys = result.expect("should be Some");
     assert_eq!(keys.vsn.as_deref(), Some("9.2"));
     assert_eq!(keys.other.len(), 1);
@@ -209,8 +195,7 @@ fn get_all_key_modules_is_atom_list() {
     let mods = proper_list(vec![atom_term("kernel"), atom_term("application")]);
     let kv_list = proper_list(vec![tuple(vec![atom_term("modules"), mods])]);
     let reply = ok_reply(kv_list);
-    let mut live = build_live(vec![reply]);
-    let result = live.get_all_key(atom("kernel")).expect("get_all_key");
+    let result = parse_get_all_key_reply(reply, GET_ALL_KEY).expect("get_all_key");
     let keys = result.expect("should be Some");
     let modules = keys.modules.expect("modules should be Some");
     assert!(modules.iter().any(|a| a.as_str() == "kernel"));
@@ -220,11 +205,10 @@ fn get_all_key_modules_is_atom_list() {
 fn get_all_key_bad_outer_shape() {
     // Not {ok, ...} or undefined.
     let reply = proper_list(vec![atom_term("kernel")]);
-    let mut live = build_live(vec![reply]);
-    let err = live.get_all_key(atom("kernel")).expect_err("should fail");
+    let err = parse_get_all_key_reply(reply, GET_ALL_KEY).expect_err("should fail");
     assert!(matches!(
         err,
-        AppRuntimeLiveError::DecodeKey {
+        AppRuntimeError::DecodeKey {
             key: ErrorKey::GetAllKeyShape,
             ..
         }
@@ -238,18 +222,14 @@ fn get_all_key_bad_outer_shape() {
 #[test]
 fn get_application_undefined_is_none() {
     let reply = atom_term("undefined");
-    let mut live = build_live(vec![reply]);
-    let pid = Pid::new(atom("nonode@nohost"), 0, 0, 1);
-    let result = live.get_application(pid).expect("get_application");
+    let result = parse_get_application_reply(reply, GET_APPLICATION).expect("get_application");
     assert!(result.is_none());
 }
 
 #[test]
 fn get_application_ok_returns_app_name() {
     let reply = ok_reply(atom_term("kernel"));
-    let mut live = build_live(vec![reply]);
-    let pid = Pid::new(atom("nonode@nohost"), 1, 0, 1);
-    let result = live.get_application(pid).expect("get_application");
+    let result = parse_get_application_reply(reply, GET_APPLICATION).expect("get_application");
     let name = result.expect("should be Some");
     assert_eq!(name.as_str(), "kernel");
 }
@@ -258,12 +238,10 @@ fn get_application_ok_returns_app_name() {
 fn get_application_bad_shape_is_unexpected_reply() {
     // A tuple of wrong arity.
     let reply = tuple(vec![atom_term("error"), atom_term("reason")]);
-    let mut live = build_live(vec![reply]);
-    let pid = Pid::new(atom("nonode@nohost"), 2, 0, 1);
-    let err = live.get_application(pid).expect_err("should fail");
+    let err = parse_get_application_reply(reply, GET_APPLICATION).expect_err("should fail");
     // {error, reason} is a 2-tuple but first element is not 'ok'.
     assert!(
-        matches!(err, AppRuntimeLiveError::UnexpectedReply { .. }),
+        matches!(err, AppRuntimeError::UnexpectedReply { .. }),
         "expected UnexpectedReply, got {err:?}"
     );
 }
@@ -272,12 +250,10 @@ fn get_application_bad_shape_is_unexpected_reply() {
 fn get_application_non_atom_inner_is_decode_error() {
     // {ok, 42} -- inner value is not an atom.
     let reply = ok_reply(Term::SmallInteger(42));
-    let mut live = build_live(vec![reply]);
-    let pid = Pid::new(atom("nonode@nohost"), 3, 0, 1);
-    let err = live.get_application(pid).expect_err("should fail");
+    let err = parse_get_application_reply(reply, GET_APPLICATION).expect_err("should fail");
     assert!(matches!(
         err,
-        AppRuntimeLiveError::DecodeKey {
+        AppRuntimeError::DecodeKey {
             key: ErrorKey::GetApplication,
             ..
         }
@@ -291,10 +267,7 @@ fn get_application_non_atom_inner_is_decode_error() {
 #[test]
 fn get_key_undefined_is_none() {
     let reply = atom_term("undefined");
-    let mut live = build_live(vec![reply]);
-    let result = live
-        .get_key(atom("no_such_app"), ApplicationKey::Vsn)
-        .expect("get_key");
+    let result = parse_get_key_reply(reply, ApplicationKey::Vsn, GET_KEY).expect("get_key");
     assert!(result.is_none());
 }
 
@@ -313,10 +286,7 @@ fn get_key_reply(_key: ApplicationKey, value: Term) -> Term {
 #[test]
 fn get_key_description_returns_string() {
     let reply = get_key_reply(ApplicationKey::Description, charlist("ERTS kernel"));
-    let mut live = build_live(vec![reply]);
-    let result = live
-        .get_key(atom("kernel"), ApplicationKey::Description)
-        .expect("get_key");
+    let result = parse_get_key_reply(reply, ApplicationKey::Description, GET_KEY).expect("get_key");
     let val = result.expect("should be Some");
     assert!(
         matches!(val, ApplicationKeyValue::String(ref s) if s == "ERTS kernel"),
@@ -327,10 +297,7 @@ fn get_key_description_returns_string() {
 #[test]
 fn get_key_description_binary_form() {
     let reply = get_key_reply(ApplicationKey::Description, binary_str("ERTS kernel"));
-    let mut live = build_live(vec![reply]);
-    let result = live
-        .get_key(atom("kernel"), ApplicationKey::Description)
-        .expect("get_key");
+    let result = parse_get_key_reply(reply, ApplicationKey::Description, GET_KEY).expect("get_key");
     assert!(matches!(
         result,
         Some(ApplicationKeyValue::String(ref s)) if s == "ERTS kernel"
@@ -340,13 +307,11 @@ fn get_key_description_binary_form() {
 #[test]
 fn get_key_description_malformed() {
     let reply = get_key_reply(ApplicationKey::Description, Term::SmallInteger(42));
-    let mut live = build_live(vec![reply]);
-    let err = live
-        .get_key(atom("kernel"), ApplicationKey::Description)
-        .expect_err("should fail");
+    let err =
+        parse_get_key_reply(reply, ApplicationKey::Description, GET_KEY).expect_err("should fail");
     assert!(matches!(
         err,
-        AppRuntimeLiveError::DecodeKey {
+        AppRuntimeError::DecodeKey {
             key: ErrorKey::GetKey(ApplicationKey::Description),
             ..
         }
@@ -356,23 +321,17 @@ fn get_key_description_malformed() {
 #[test]
 fn get_key_vsn_charlist() {
     let reply = get_key_reply(ApplicationKey::Vsn, charlist("9.2.1"));
-    let mut live = build_live(vec![reply]);
-    let result = live
-        .get_key(atom("kernel"), ApplicationKey::Vsn)
-        .expect("get_key");
+    let result = parse_get_key_reply(reply, ApplicationKey::Vsn, GET_KEY).expect("get_key");
     assert!(matches!(result, Some(ApplicationKeyValue::String(ref s)) if s == "9.2.1"));
 }
 
 #[test]
 fn get_key_vsn_malformed() {
     let reply = get_key_reply(ApplicationKey::Vsn, Term::SmallInteger(0));
-    let mut live = build_live(vec![reply]);
-    let err = live
-        .get_key(atom("kernel"), ApplicationKey::Vsn)
-        .expect_err("should fail");
+    let err = parse_get_key_reply(reply, ApplicationKey::Vsn, GET_KEY).expect_err("should fail");
     assert!(matches!(
         err,
-        AppRuntimeLiveError::DecodeKey {
+        AppRuntimeError::DecodeKey {
             key: ErrorKey::GetKey(ApplicationKey::Vsn),
             ..
         }
@@ -382,23 +341,17 @@ fn get_key_vsn_malformed() {
 #[test]
 fn get_key_id_string() {
     let reply = get_key_reply(ApplicationKey::Id, binary_str("my_id"));
-    let mut live = build_live(vec![reply]);
-    let result = live
-        .get_key(atom("kernel"), ApplicationKey::Id)
-        .expect("get_key");
+    let result = parse_get_key_reply(reply, ApplicationKey::Id, GET_KEY).expect("get_key");
     assert!(matches!(result, Some(ApplicationKeyValue::String(ref s)) if s == "my_id"));
 }
 
 #[test]
 fn get_key_id_malformed() {
     let reply = get_key_reply(ApplicationKey::Id, Term::Integer(42));
-    let mut live = build_live(vec![reply]);
-    let err = live
-        .get_key(atom("kernel"), ApplicationKey::Id)
-        .expect_err("should fail");
+    let err = parse_get_key_reply(reply, ApplicationKey::Id, GET_KEY).expect_err("should fail");
     assert!(matches!(
         err,
-        AppRuntimeLiveError::DecodeKey {
+        AppRuntimeError::DecodeKey {
             key: ErrorKey::GetKey(ApplicationKey::Id),
             ..
         }
@@ -409,10 +362,7 @@ fn get_key_id_malformed() {
 fn get_key_modules_atom_list() {
     let mods = proper_list(vec![atom_term("kernel"), atom_term("code")]);
     let reply = get_key_reply(ApplicationKey::Modules, mods);
-    let mut live = build_live(vec![reply]);
-    let result = live
-        .get_key(atom("kernel"), ApplicationKey::Modules)
-        .expect("get_key");
+    let result = parse_get_key_reply(reply, ApplicationKey::Modules, GET_KEY).expect("get_key");
     let val = result.expect("should be Some");
     match val {
         ApplicationKeyValue::AtomList(atoms) => {
@@ -426,13 +376,11 @@ fn get_key_modules_atom_list() {
 #[test]
 fn get_key_modules_malformed() {
     let reply = get_key_reply(ApplicationKey::Modules, atom_term("not_a_list"));
-    let mut live = build_live(vec![reply]);
-    let err = live
-        .get_key(atom("kernel"), ApplicationKey::Modules)
-        .expect_err("should fail");
+    let err =
+        parse_get_key_reply(reply, ApplicationKey::Modules, GET_KEY).expect_err("should fail");
     assert!(matches!(
         err,
-        AppRuntimeLiveError::DecodeKey {
+        AppRuntimeError::DecodeKey {
             key: ErrorKey::GetKey(ApplicationKey::Modules),
             ..
         }
@@ -442,10 +390,7 @@ fn get_key_modules_malformed() {
 #[test]
 fn get_key_max_p_integer() {
     let reply = get_key_reply(ApplicationKey::MaxP, Term::Integer(1000));
-    let mut live = build_live(vec![reply]);
-    let result = live
-        .get_key(atom("kernel"), ApplicationKey::MaxP)
-        .expect("get_key");
+    let result = parse_get_key_reply(reply, ApplicationKey::MaxP, GET_KEY).expect("get_key");
     assert!(matches!(
         result,
         Some(ApplicationKeyValue::IntegerOrInfinity(
@@ -457,10 +402,7 @@ fn get_key_max_p_integer() {
 #[test]
 fn get_key_max_p_infinity() {
     let reply = get_key_reply(ApplicationKey::MaxP, atom_term("infinity"));
-    let mut live = build_live(vec![reply]);
-    let result = live
-        .get_key(atom("kernel"), ApplicationKey::MaxP)
-        .expect("get_key");
+    let result = parse_get_key_reply(reply, ApplicationKey::MaxP, GET_KEY).expect("get_key");
     assert!(matches!(
         result,
         Some(ApplicationKeyValue::IntegerOrInfinity(
@@ -472,13 +414,10 @@ fn get_key_max_p_infinity() {
 #[test]
 fn get_key_max_p_malformed() {
     let reply = get_key_reply(ApplicationKey::MaxP, binary_str("not_an_int"));
-    let mut live = build_live(vec![reply]);
-    let err = live
-        .get_key(atom("kernel"), ApplicationKey::MaxP)
-        .expect_err("should fail");
+    let err = parse_get_key_reply(reply, ApplicationKey::MaxP, GET_KEY).expect_err("should fail");
     assert!(matches!(
         err,
-        AppRuntimeLiveError::DecodeKey {
+        AppRuntimeError::DecodeKey {
             key: ErrorKey::GetKey(ApplicationKey::MaxP),
             ..
         }
@@ -488,10 +427,7 @@ fn get_key_max_p_malformed() {
 #[test]
 fn get_key_max_t_integer() {
     let reply = get_key_reply(ApplicationKey::MaxT, Term::SmallInteger(100));
-    let mut live = build_live(vec![reply]);
-    let result = live
-        .get_key(atom("kernel"), ApplicationKey::MaxT)
-        .expect("get_key");
+    let result = parse_get_key_reply(reply, ApplicationKey::MaxT, GET_KEY).expect("get_key");
     assert!(matches!(
         result,
         Some(ApplicationKeyValue::IntegerOrInfinity(
@@ -503,13 +439,10 @@ fn get_key_max_t_integer() {
 #[test]
 fn get_key_max_t_malformed() {
     let reply = get_key_reply(ApplicationKey::MaxT, atom_term("nope"));
-    let mut live = build_live(vec![reply]);
-    let err = live
-        .get_key(atom("kernel"), ApplicationKey::MaxT)
-        .expect_err("should fail");
+    let err = parse_get_key_reply(reply, ApplicationKey::MaxT, GET_KEY).expect_err("should fail");
     assert!(matches!(
         err,
-        AppRuntimeLiveError::DecodeKey {
+        AppRuntimeError::DecodeKey {
             key: ErrorKey::GetKey(ApplicationKey::MaxT),
             ..
         }
@@ -519,10 +452,7 @@ fn get_key_max_t_malformed() {
 #[test]
 fn get_key_max_t_infinity() {
     let reply = get_key_reply(ApplicationKey::MaxT, atom_term("infinity"));
-    let mut live = build_live(vec![reply]);
-    let result = live
-        .get_key(atom("kernel"), ApplicationKey::MaxT)
-        .expect("get_key");
+    let result = parse_get_key_reply(reply, ApplicationKey::MaxT, GET_KEY).expect("get_key");
     assert!(matches!(
         result,
         Some(ApplicationKeyValue::IntegerOrInfinity(
@@ -535,10 +465,7 @@ fn get_key_max_t_infinity() {
 fn get_key_registered_atom_list() {
     let names = proper_list(vec![atom_term("kernel_sup"), atom_term("code_server")]);
     let reply = get_key_reply(ApplicationKey::Registered, names);
-    let mut live = build_live(vec![reply]);
-    let result = live
-        .get_key(atom("kernel"), ApplicationKey::Registered)
-        .expect("get_key");
+    let result = parse_get_key_reply(reply, ApplicationKey::Registered, GET_KEY).expect("get_key");
     match result {
         Some(ApplicationKeyValue::AtomList(atoms)) => {
             assert!(atoms.iter().any(|a| a.as_str() == "kernel_sup"));
@@ -550,13 +477,11 @@ fn get_key_registered_atom_list() {
 #[test]
 fn get_key_registered_malformed() {
     let reply = get_key_reply(ApplicationKey::Registered, atom_term("not_a_list"));
-    let mut live = build_live(vec![reply]);
-    let err = live
-        .get_key(atom("kernel"), ApplicationKey::Registered)
-        .expect_err("should fail");
+    let err =
+        parse_get_key_reply(reply, ApplicationKey::Registered, GET_KEY).expect_err("should fail");
     assert!(matches!(
         err,
-        AppRuntimeLiveError::DecodeKey {
+        AppRuntimeError::DecodeKey {
             key: ErrorKey::GetKey(ApplicationKey::Registered),
             ..
         }
@@ -566,10 +491,8 @@ fn get_key_registered_malformed() {
 #[test]
 fn get_key_included_applications() {
     let reply = get_key_reply(ApplicationKey::IncludedApplications, Term::Nil);
-    let mut live = build_live(vec![reply]);
-    let result = live
-        .get_key(atom("kernel"), ApplicationKey::IncludedApplications)
-        .expect("get_key");
+    let result =
+        parse_get_key_reply(reply, ApplicationKey::IncludedApplications, GET_KEY).expect("get_key");
     assert!(matches!(
         result,
         Some(ApplicationKeyValue::AtomList(ref v)) if v.is_empty()
@@ -579,13 +502,11 @@ fn get_key_included_applications() {
 #[test]
 fn get_key_included_applications_malformed() {
     let reply = get_key_reply(ApplicationKey::IncludedApplications, Term::Integer(0));
-    let mut live = build_live(vec![reply]);
-    let err = live
-        .get_key(atom("kernel"), ApplicationKey::IncludedApplications)
+    let err = parse_get_key_reply(reply, ApplicationKey::IncludedApplications, GET_KEY)
         .expect_err("should fail");
     assert!(matches!(
         err,
-        AppRuntimeLiveError::DecodeKey {
+        AppRuntimeError::DecodeKey {
             key: ErrorKey::GetKey(ApplicationKey::IncludedApplications),
             ..
         }
@@ -596,10 +517,8 @@ fn get_key_included_applications_malformed() {
 fn get_key_optional_applications() {
     let apps = proper_list(vec![atom_term("some_opt_app")]);
     let reply = get_key_reply(ApplicationKey::OptionalApplications, apps);
-    let mut live = build_live(vec![reply]);
-    let result = live
-        .get_key(atom("kernel"), ApplicationKey::OptionalApplications)
-        .expect("get_key");
+    let result =
+        parse_get_key_reply(reply, ApplicationKey::OptionalApplications, GET_KEY).expect("get_key");
     match result {
         Some(ApplicationKeyValue::AtomList(atoms)) => {
             assert_eq!(atoms[0].as_str(), "some_opt_app");
@@ -611,13 +530,11 @@ fn get_key_optional_applications() {
 #[test]
 fn get_key_optional_applications_malformed() {
     let reply = get_key_reply(ApplicationKey::OptionalApplications, atom_term("garbage"));
-    let mut live = build_live(vec![reply]);
-    let err = live
-        .get_key(atom("kernel"), ApplicationKey::OptionalApplications)
+    let err = parse_get_key_reply(reply, ApplicationKey::OptionalApplications, GET_KEY)
         .expect_err("should fail");
     assert!(matches!(
         err,
-        AppRuntimeLiveError::DecodeKey {
+        AppRuntimeError::DecodeKey {
             key: ErrorKey::GetKey(ApplicationKey::OptionalApplications),
             ..
         }
@@ -628,10 +545,8 @@ fn get_key_optional_applications_malformed() {
 fn get_key_applications_atom_list() {
     let apps = proper_list(vec![atom_term("erts")]);
     let reply = get_key_reply(ApplicationKey::Applications, apps);
-    let mut live = build_live(vec![reply]);
-    let result = live
-        .get_key(atom("kernel"), ApplicationKey::Applications)
-        .expect("get_key");
+    let result =
+        parse_get_key_reply(reply, ApplicationKey::Applications, GET_KEY).expect("get_key");
     match result {
         Some(ApplicationKeyValue::AtomList(atoms)) => {
             assert_eq!(atoms[0].as_str(), "erts");
@@ -643,13 +558,11 @@ fn get_key_applications_atom_list() {
 #[test]
 fn get_key_applications_malformed() {
     let reply = get_key_reply(ApplicationKey::Applications, Term::Integer(123));
-    let mut live = build_live(vec![reply]);
-    let err = live
-        .get_key(atom("kernel"), ApplicationKey::Applications)
-        .expect_err("should fail");
+    let err =
+        parse_get_key_reply(reply, ApplicationKey::Applications, GET_KEY).expect_err("should fail");
     assert!(matches!(
         err,
-        AppRuntimeLiveError::DecodeKey {
+        AppRuntimeError::DecodeKey {
             key: ErrorKey::GetKey(ApplicationKey::Applications),
             ..
         }
@@ -660,10 +573,7 @@ fn get_key_applications_malformed() {
 fn get_key_env_proplist() {
     let pairs = proper_list(vec![tuple(vec![atom_term("port"), Term::Integer(8080)])]);
     let reply = get_key_reply(ApplicationKey::Env, pairs);
-    let mut live = build_live(vec![reply]);
-    let result = live
-        .get_key(atom("myapp"), ApplicationKey::Env)
-        .expect("get_key");
+    let result = parse_get_key_reply(reply, ApplicationKey::Env, GET_KEY).expect("get_key");
     match result {
         Some(ApplicationKeyValue::Env(kvs)) => {
             assert_eq!(kvs.len(), 1);
@@ -676,13 +586,10 @@ fn get_key_env_proplist() {
 #[test]
 fn get_key_env_malformed() {
     let reply = get_key_reply(ApplicationKey::Env, atom_term("not_a_list"));
-    let mut live = build_live(vec![reply]);
-    let err = live
-        .get_key(atom("myapp"), ApplicationKey::Env)
-        .expect_err("should fail");
+    let err = parse_get_key_reply(reply, ApplicationKey::Env, GET_KEY).expect_err("should fail");
     assert!(matches!(
         err,
-        AppRuntimeLiveError::DecodeKey {
+        AppRuntimeError::DecodeKey {
             key: ErrorKey::GetKey(ApplicationKey::Env),
             ..
         }
@@ -697,10 +604,7 @@ fn get_key_env_malformed() {
 fn get_key_mod_nil_is_library() {
     // mod = [] (library application)
     let reply = get_key_reply(ApplicationKey::Mod, Term::Nil);
-    let mut live = build_live(vec![reply]);
-    let result = live
-        .get_key(atom("stdlib"), ApplicationKey::Mod)
-        .expect("get_key");
+    let result = parse_get_key_reply(reply, ApplicationKey::Mod, GET_KEY).expect("get_key");
     assert!(
         matches!(result, Some(ApplicationKeyValue::Mod(None))),
         "expected Mod(None) for library, got {result:?}"
@@ -711,10 +615,7 @@ fn get_key_mod_nil_is_library() {
 fn get_key_mod_with_callback() {
     let args = proper_list(vec![]);
     let reply = get_key_reply(ApplicationKey::Mod, tuple(vec![atom_term("kernel"), args]));
-    let mut live = build_live(vec![reply]);
-    let result = live
-        .get_key(atom("kernel"), ApplicationKey::Mod)
-        .expect("get_key");
+    let result = parse_get_key_reply(reply, ApplicationKey::Mod, GET_KEY).expect("get_key");
     match result {
         Some(ApplicationKeyValue::Mod(Some(ModCallback { module, args }))) => {
             assert_eq!(module.as_str(), "kernel");
@@ -728,10 +629,7 @@ fn get_key_mod_with_callback() {
 fn get_key_mod_with_args() {
     let args = proper_list(vec![Term::SmallInteger(42)]);
     let reply = get_key_reply(ApplicationKey::Mod, tuple(vec![atom_term("mymod"), args]));
-    let mut live = build_live(vec![reply]);
-    let result = live
-        .get_key(atom("myapp"), ApplicationKey::Mod)
-        .expect("get_key");
+    let result = parse_get_key_reply(reply, ApplicationKey::Mod, GET_KEY).expect("get_key");
     match result {
         Some(ApplicationKeyValue::Mod(Some(ModCallback { module, args }))) => {
             assert_eq!(module.as_str(), "mymod");
@@ -745,13 +643,10 @@ fn get_key_mod_with_args() {
 fn get_key_mod_malformed() {
     // A random atom -- not [] or {atom, list}.
     let reply = get_key_reply(ApplicationKey::Mod, atom_term("garbage"));
-    let mut live = build_live(vec![reply]);
-    let err = live
-        .get_key(atom("kernel"), ApplicationKey::Mod)
-        .expect_err("should fail");
+    let err = parse_get_key_reply(reply, ApplicationKey::Mod, GET_KEY).expect_err("should fail");
     assert!(matches!(
         err,
-        AppRuntimeLiveError::DecodeKey {
+        AppRuntimeError::DecodeKey {
             key: ErrorKey::GetKey(ApplicationKey::Mod),
             ..
         }
@@ -765,10 +660,7 @@ fn get_key_mod_malformed() {
 #[test]
 fn get_key_start_phases_undefined_is_none() {
     let reply = get_key_reply(ApplicationKey::StartPhases, atom_term("undefined"));
-    let mut live = build_live(vec![reply]);
-    let result = live
-        .get_key(atom("kernel"), ApplicationKey::StartPhases)
-        .expect("get_key");
+    let result = parse_get_key_reply(reply, ApplicationKey::StartPhases, GET_KEY).expect("get_key");
     assert!(
         matches!(result, Some(ApplicationKeyValue::StartPhases(None))),
         "expected StartPhases(None), got {result:?}"
@@ -780,10 +672,7 @@ fn get_key_start_phases_list() {
     let phase_args = proper_list(vec![]);
     let phases = proper_list(vec![tuple(vec![atom_term("init"), phase_args])]);
     let reply = get_key_reply(ApplicationKey::StartPhases, phases);
-    let mut live = build_live(vec![reply]);
-    let result = live
-        .get_key(atom("kernel"), ApplicationKey::StartPhases)
-        .expect("get_key");
+    let result = parse_get_key_reply(reply, ApplicationKey::StartPhases, GET_KEY).expect("get_key");
     match result {
         Some(ApplicationKeyValue::StartPhases(Some(v))) => {
             assert_eq!(v.len(), 1);
@@ -797,13 +686,11 @@ fn get_key_start_phases_list() {
 fn get_key_start_phases_malformed() {
     // A tuple is not a valid start_phases shape.
     let reply = get_key_reply(ApplicationKey::StartPhases, tuple(vec![atom_term("bad")]));
-    let mut live = build_live(vec![reply]);
-    let err = live
-        .get_key(atom("kernel"), ApplicationKey::StartPhases)
-        .expect_err("should fail");
+    let err =
+        parse_get_key_reply(reply, ApplicationKey::StartPhases, GET_KEY).expect_err("should fail");
     assert!(matches!(
         err,
-        AppRuntimeLiveError::DecodeKey {
+        AppRuntimeError::DecodeKey {
             key: ErrorKey::GetKey(ApplicationKey::StartPhases),
             ..
         }
@@ -818,12 +705,9 @@ fn get_key_start_phases_malformed() {
 fn get_key_bad_outer_tuple_is_unexpected_reply() {
     // {badrpc, something}
     let reply = tuple(vec![atom_term("badrpc"), atom_term("something")]);
-    let mut live = build_live(vec![reply]);
-    let err = live
-        .get_key(atom("kernel"), ApplicationKey::Vsn)
-        .expect_err("should fail");
+    let err = parse_get_key_reply(reply, ApplicationKey::Vsn, GET_KEY).expect_err("should fail");
     assert!(
-        matches!(err, AppRuntimeLiveError::UnexpectedReply { .. }),
+        matches!(err, AppRuntimeError::UnexpectedReply { .. }),
         "expected UnexpectedReply, got {err:?}"
     );
 }

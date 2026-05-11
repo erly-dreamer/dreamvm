@@ -1,26 +1,28 @@
 //! Per-item decoder tests: happy path and malformed-shape coverage.
-// The `query_one` helper returns `Result<_, ProcessInfoLiveError>` which
-// is large due to `DecodeItem { item: Item }` where Item contains a Term.
+// `parse_process_info_reply` returns `Result<_, ProcessInfoError>` which is
+// large due to `DecodeItem { item: Item }` where Item carries data.
 // Suppressed here; this is test code and the size is acceptable.
 #![allow(clippy::result_large_err)]
 //!
 //! Each of the 41 items has at least one happy-path test and at least one
 //! malformed-input test that surfaces `DecodeItem`. Tests construct proplist
-//! reply terms by hand and run them through `ProcessInfoLive::info_items`
-//! via the mock-adapter harness (same as reply_unwrapping.rs).
+//! reply terms by hand and run them through `parse_process_info_reply`
+//! directly.
+//!
+//! Per ADR 0017's test-allocation discipline, decoder edge-case tests live
+//! in the codec crate and call `parse_*_reply` directly with hand-built
+//! `Term` values. Lifecycle, reply-envelope unwrapping, and real-OTP
+//! integration tests live in `rizer-process-info-live`.
 
 use rizer_etf::Term;
-use rizer_otp_harness::mock::{MockAdapter, atom, atom_term, mock_peer_info, mock_rpc};
-use rizer_process_info_live::{
-    Item, LastCalls, MessageQueueData, ProcessInfoLive, ProcessInfoLiveError, ProcessPriority,
-    ProcessStatus,
+use rizer_otp_harness::mock::{atom, atom_term};
+use rizer_process_info::{
+    Item, LastCalls, MessageQueueData, ProcessInfo, ProcessInfoError, ProcessPriority,
+    ProcessStatus, parse_process_info_reply,
 };
 use rizer_symbols::{Pid, Port};
 
-fn build_live(replies: Vec<Term>) -> ProcessInfoLive<MockAdapter> {
-    let (adapter, _sent) = MockAdapter::new(replies);
-    ProcessInfoLive::with_adapter(adapter, mock_rpc(), mock_peer_info())
-}
+const PROCESS_INFO: &str = "erlang:process_info";
 
 fn synthetic_pid() -> Pid {
     Pid::new(atom("nonode@nohost"), 1, 0, 1)
@@ -38,14 +40,9 @@ fn proplist_reply(key: &str, value: Term) -> Term {
     }
 }
 
-/// Query `info_items` with one item and get the decoded `ProcessInfo`.
-fn query_one(
-    item: Item,
-    reply: Term,
-) -> Result<rizer_process_info::ProcessInfo, ProcessInfoLiveError> {
-    let mut live = build_live(vec![reply]);
-    let pid = synthetic_pid();
-    live.info_items(&pid, &[item])?
+/// Decode a single-item proplist reply and unwrap the `ProcessInfo`.
+fn query_one(item: Item, reply: Term) -> Result<ProcessInfo, ProcessInfoError> {
+    parse_process_info_reply(reply, PROCESS_INFO, &[item])?
         .ok_or_else(|| panic!("expected Some(info)"))
 }
 
@@ -84,7 +81,7 @@ fn registered_name_wrong_shape_is_decode_error() {
     let err = query_one(Item::RegisteredName, reply).unwrap_err();
     assert!(matches!(
         err,
-        ProcessInfoLiveError::DecodeItem {
+        ProcessInfoError::DecodeItem {
             item: Item::RegisteredName,
             ..
         }
@@ -117,7 +114,7 @@ fn current_function_wrong_arity_tuple_is_decode_error() {
     let err = query_one(Item::CurrentFunction, reply).unwrap_err();
     assert!(matches!(
         err,
-        ProcessInfoLiveError::DecodeItem {
+        ProcessInfoError::DecodeItem {
             item: Item::CurrentFunction,
             ..
         }
@@ -148,7 +145,7 @@ fn initial_call_bad_shape() {
     let err = query_one(Item::InitialCall, reply).unwrap_err();
     assert!(matches!(
         err,
-        ProcessInfoLiveError::DecodeItem {
+        ProcessInfoError::DecodeItem {
             item: Item::InitialCall,
             ..
         }
@@ -207,7 +204,7 @@ fn status_unknown_atom_is_decode_error() {
     let err = query_one(Item::Status, reply).unwrap_err();
     assert!(matches!(
         err,
-        ProcessInfoLiveError::DecodeItem {
+        ProcessInfoError::DecodeItem {
             item: Item::Status,
             ..
         }
@@ -243,7 +240,7 @@ fn messages_non_list_is_decode_error() {
     let err = query_one(Item::Messages, reply).unwrap_err();
     assert!(matches!(
         err,
-        ProcessInfoLiveError::DecodeItem {
+        ProcessInfoError::DecodeItem {
             item: Item::Messages,
             ..
         }
@@ -267,7 +264,7 @@ fn message_queue_len_bad_type() {
     let err = query_one(Item::MessageQueueLen, reply).unwrap_err();
     assert!(matches!(
         err,
-        ProcessInfoLiveError::DecodeItem {
+        ProcessInfoError::DecodeItem {
             item: Item::MessageQueueLen,
             ..
         }
@@ -323,7 +320,7 @@ fn links_bad_element_is_decode_error() {
     let err = query_one(Item::Links, reply).unwrap_err();
     assert!(matches!(
         err,
-        ProcessInfoLiveError::DecodeItem {
+        ProcessInfoError::DecodeItem {
             item: Item::Links,
             ..
         }
@@ -411,7 +408,7 @@ fn monitors_bad_entry_arity() {
     let err = query_one(Item::Monitors, reply).unwrap_err();
     assert!(matches!(
         err,
-        ProcessInfoLiveError::DecodeItem {
+        ProcessInfoError::DecodeItem {
             item: Item::Monitors,
             ..
         }
@@ -463,7 +460,7 @@ fn monitored_by_bad_shape() {
     let err = query_one(Item::MonitoredBy, reply).unwrap_err();
     assert!(matches!(
         err,
-        ProcessInfoLiveError::DecodeItem {
+        ProcessInfoError::DecodeItem {
             item: Item::MonitoredBy,
             ..
         }
@@ -507,7 +504,7 @@ fn dictionary_bad_entry_shape() {
     let err = query_one(Item::Dictionary, reply).unwrap_err();
     assert!(matches!(
         err,
-        ProcessInfoLiveError::DecodeItem {
+        ProcessInfoError::DecodeItem {
             item: Item::Dictionary,
             ..
         }
@@ -538,7 +535,7 @@ fn trap_exit_bad_value() {
     let err = query_one(Item::TrapExit, reply).unwrap_err();
     assert!(matches!(
         err,
-        ProcessInfoLiveError::DecodeItem {
+        ProcessInfoError::DecodeItem {
             item: Item::TrapExit,
             ..
         }
@@ -562,7 +559,7 @@ fn error_handler_bad_type() {
     let err = query_one(Item::ErrorHandler, reply).unwrap_err();
     assert!(matches!(
         err,
-        ProcessInfoLiveError::DecodeItem {
+        ProcessInfoError::DecodeItem {
             item: Item::ErrorHandler,
             ..
         }
@@ -586,7 +583,7 @@ fn heap_size_bad() {
     let err = query_one(Item::HeapSize, reply).unwrap_err();
     assert!(matches!(
         err,
-        ProcessInfoLiveError::DecodeItem {
+        ProcessInfoError::DecodeItem {
             item: Item::HeapSize,
             ..
         }
@@ -653,7 +650,7 @@ fn garbage_collection_bad_shape() {
     let err = query_one(Item::GarbageCollection, reply).unwrap_err();
     assert!(matches!(
         err,
-        ProcessInfoLiveError::DecodeItem {
+        ProcessInfoError::DecodeItem {
             item: Item::GarbageCollection,
             ..
         }
@@ -678,7 +675,7 @@ fn group_leader_bad_type() {
     let err = query_one(Item::GroupLeader, reply).unwrap_err();
     assert!(matches!(
         err,
-        ProcessInfoLiveError::DecodeItem {
+        ProcessInfoError::DecodeItem {
             item: Item::GroupLeader,
             ..
         }
@@ -734,7 +731,7 @@ fn priority_unknown() {
     let err = query_one(Item::Priority, reply).unwrap_err();
     assert!(matches!(
         err,
-        ProcessInfoLiveError::DecodeItem {
+        ProcessInfoError::DecodeItem {
             item: Item::Priority,
             ..
         }
@@ -758,7 +755,7 @@ fn trace_bad() {
     let err = query_one(Item::Trace, reply).unwrap_err();
     assert!(matches!(
         err,
-        ProcessInfoLiveError::DecodeItem {
+        ProcessInfoError::DecodeItem {
             item: Item::Trace,
             ..
         }
@@ -779,7 +776,7 @@ fn nonneg_integer_bigint_surfaces_decode_item() {
     let err = query_one(Item::Reductions, reply).unwrap_err();
     assert!(matches!(
         err,
-        ProcessInfoLiveError::DecodeItem {
+        ProcessInfoError::DecodeItem {
             item: Item::Reductions,
             ..
         }
@@ -826,7 +823,7 @@ fn binary_bad_entry() {
     let err = query_one(Item::Binary, reply).unwrap_err();
     assert!(matches!(
         err,
-        ProcessInfoLiveError::DecodeItem {
+        ProcessInfoError::DecodeItem {
             item: Item::Binary,
             ..
         }
@@ -869,7 +866,7 @@ fn catchlevel_bad() {
     let err = query_one(Item::Catchlevel, reply).unwrap_err();
     assert!(matches!(
         err,
-        ProcessInfoLiveError::DecodeItem {
+        ProcessInfoError::DecodeItem {
             item: Item::Catchlevel,
             ..
         }
@@ -894,7 +891,7 @@ fn backtrace_bad() {
     let err = query_one(Item::Backtrace, reply).unwrap_err();
     assert!(matches!(
         err,
-        ProcessInfoLiveError::DecodeItem {
+        ProcessInfoError::DecodeItem {
             item: Item::Backtrace,
             ..
         }
@@ -941,7 +938,7 @@ fn last_calls_bad_frame() {
     let err = query_one(Item::LastCalls, reply).unwrap_err();
     assert!(matches!(
         err,
-        ProcessInfoLiveError::DecodeItem {
+        ProcessInfoError::DecodeItem {
             item: Item::LastCalls,
             ..
         }
@@ -1000,7 +997,7 @@ fn suspending_bad_shape() {
     let err = query_one(Item::Suspending, reply).unwrap_err();
     assert!(matches!(
         err,
-        ProcessInfoLiveError::DecodeItem {
+        ProcessInfoError::DecodeItem {
             item: Item::Suspending,
             ..
         }
@@ -1052,7 +1049,7 @@ fn max_heap_size_bad_shape() {
     let err = query_one(Item::MaxHeapSize, reply).unwrap_err();
     assert!(matches!(
         err,
-        ProcessInfoLiveError::DecodeItem {
+        ProcessInfoError::DecodeItem {
             item: Item::MaxHeapSize,
             ..
         }
@@ -1095,7 +1092,7 @@ fn current_location_bad_shape() {
     let err = query_one(Item::CurrentLocation, reply).unwrap_err();
     assert!(matches!(
         err,
-        ProcessInfoLiveError::DecodeItem {
+        ProcessInfoError::DecodeItem {
             item: Item::CurrentLocation,
             ..
         }
@@ -1190,7 +1187,7 @@ fn message_queue_data_bad_atom() {
     let err = query_one(Item::MessageQueueData, reply).unwrap_err();
     assert!(matches!(
         err,
-        ProcessInfoLiveError::DecodeItem {
+        ProcessInfoError::DecodeItem {
             item: Item::MessageQueueData,
             ..
         }
@@ -1226,7 +1223,7 @@ fn magic_ref_bad_shape() {
     let err = query_one(Item::MagicRef, reply).unwrap_err();
     assert!(matches!(
         err,
-        ProcessInfoLiveError::DecodeItem {
+        ProcessInfoError::DecodeItem {
             item: Item::MagicRef,
             ..
         }
@@ -1269,7 +1266,7 @@ fn parent_bad_type() {
     let err = query_one(Item::Parent, reply).unwrap_err();
     assert!(matches!(
         err,
-        ProcessInfoLiveError::DecodeItem {
+        ProcessInfoError::DecodeItem {
             item: Item::Parent,
             ..
         }
@@ -1293,7 +1290,7 @@ fn async_dist_bad() {
     let err = query_one(Item::AsyncDist, reply).unwrap_err();
     assert!(matches!(
         err,
-        ProcessInfoLiveError::DecodeItem {
+        ProcessInfoError::DecodeItem {
             item: Item::AsyncDist,
             ..
         }
@@ -1336,7 +1333,7 @@ fn priority_messages_bad() {
     let err = query_one(Item::PriorityMessages, reply).unwrap_err();
     assert!(matches!(
         err,
-        ProcessInfoLiveError::DecodeItem {
+        ProcessInfoError::DecodeItem {
             item: Item::PriorityMessages,
             ..
         }
@@ -1355,10 +1352,7 @@ fn dictionary_key_value_decoded() {
         elements: vec![Term::Tuple(vec![atom_term("dictionary"), value.clone()])],
         tail: Box::new(Term::Nil),
     };
-    let mut live = build_live(vec![reply]);
-    let pid = synthetic_pid();
-    let info = live
-        .info_items(&pid, &[Item::DictionaryKey(key.clone())])
+    let info = parse_process_info_reply(reply, PROCESS_INFO, &[Item::DictionaryKey(key.clone())])
         .unwrap()
         .unwrap();
     assert_eq!(info.dictionary_keys.len(), 1);
@@ -1376,10 +1370,7 @@ fn dictionary_key_undefined_value() {
         ])],
         tail: Box::new(Term::Nil),
     };
-    let mut live = build_live(vec![reply]);
-    let pid = synthetic_pid();
-    let info = live
-        .info_items(&pid, &[Item::DictionaryKey(key.clone())])
+    let info = parse_process_info_reply(reply, PROCESS_INFO, &[Item::DictionaryKey(key.clone())])
         .unwrap()
         .unwrap();
     assert_eq!(info.dictionary_keys.len(), 1);
@@ -1398,10 +1389,7 @@ fn bare_undefined_in_proplist_leaves_field_none() {
         elements: vec![Term::Atom(atom("undefined"))],
         tail: Box::new(Term::Nil),
     };
-    let mut live = build_live(vec![reply]);
-    let pid = synthetic_pid();
-    let info = live
-        .info_items(&pid, &[Item::CurrentFunction])
+    let info = parse_process_info_reply(reply, PROCESS_INFO, &[Item::CurrentFunction])
         .unwrap()
         .unwrap();
     assert!(info.current_function.is_none());
@@ -1420,10 +1408,10 @@ fn unknown_atom_key_is_ignored() {
         ])],
         tail: Box::new(Term::Nil),
     };
-    let mut live = build_live(vec![reply]);
-    let pid = synthetic_pid();
     // Should succeed without DecodeItem error.
-    let info = live.info_items(&pid, &[]).unwrap().unwrap();
+    let info = parse_process_info_reply(reply, PROCESS_INFO, &[])
+        .unwrap()
+        .unwrap();
     let _ = info; // All fields remain None.
 }
 
@@ -1438,11 +1426,9 @@ fn proplist_entry_bad_key_unexpected_reply_carries_full_entry() {
         elements: vec![bad_entry.clone()],
         tail: Box::new(Term::Nil),
     };
-    let mut live = build_live(vec![reply]);
-    let pid = synthetic_pid();
-    let err = live.info_items(&pid, &[]).unwrap_err();
+    let err = parse_process_info_reply(reply, PROCESS_INFO, &[]).unwrap_err();
     match err {
-        ProcessInfoLiveError::UnexpectedReply { term, .. } => {
+        ProcessInfoError::UnexpectedReply { term, .. } => {
             assert_eq!(*term, bad_entry, "should carry full entry, not just key");
         }
         other => panic!("expected UnexpectedReply, got {other:?}"),

@@ -1,21 +1,28 @@
 //! Per-key decoder tests: happy path and malformed-shape coverage.
 //!
 //! Each key family has at least one happy-path test and at least one
-//! malformed-input test that surfaces `DecodeKey`. Tests drive
-//! `SystemInfoLive` via the mock-adapter harness.
+//! malformed-input test that surfaces `DecodeKey`. Tests call the codec's
+//! `parse_*_reply` functions directly with hand-built `Term` values.
+//!
+//! Per ADR 0017's test-allocation discipline, decoder edge-case tests live
+//! in the codec crate. Lifecycle, reply-envelope unwrapping, and real-OTP
+//! integration tests live in `rizer-system-info-live`.
 
 use rizer_etf::Term;
-use rizer_otp_harness::mock::{MockAdapter, atom_term, mock_peer_info, mock_rpc};
+use rizer_otp_harness::mock::atom_term;
 
-use rizer_system_info_live::{
-    BuildKind, EmuFlavor, MemoryType, StatisticsKey, SystemFlag, SystemInfoKey, SystemInfoLive,
-    SystemInfoLiveError, TimeOffset, TimeWarpMode,
+use rizer_system_info::{
+    BuildKind, EmuFlavor, MemoryType, NodeFilter, NodesInfoOptions, StatisticsKey, SystemFlag,
+    SystemInfoError, SystemInfoKey, TimeOffset, TimeWarpMode, parse_memory_one_reply,
+    parse_memory_reply, parse_nodes_reply, parse_nodes_with_info_reply, parse_statistics_reply,
+    parse_system_flag_reply, parse_system_info_reply,
 };
 
-fn build_live(replies: Vec<Term>) -> SystemInfoLive<MockAdapter> {
-    let (adapter, _sent) = MockAdapter::new(replies);
-    SystemInfoLive::with_adapter(adapter, mock_rpc(), mock_peer_info())
-}
+const SYSTEM_INFO: &str = "erlang:system_info";
+const STATISTICS: &str = "erlang:statistics";
+const MEMORY: &str = "erlang:memory";
+const NODES: &str = "erlang:nodes";
+const SYSTEM_FLAG: &str = "erlang:system_flag";
 
 fn uint(n: u64) -> Term {
     // Test values are always small enough to fit in i32.
@@ -29,20 +36,15 @@ fn uint(n: u64) -> Term {
 #[test]
 fn system_info_otp_release_string_binary() {
     let reply = Term::Binary(b"28".to_vec());
-    let mut live = build_live(vec![reply]);
-    let val = live.system_info(SystemInfoKey::OtpRelease).unwrap();
+    let val = parse_system_info_reply(reply, SystemInfoKey::OtpRelease, SYSTEM_INFO).unwrap();
     assert!(matches!(val, rizer_system_info::SystemInfoValue::String(s) if s == "28"));
 }
 
 #[test]
 fn system_info_otp_release_malformed() {
     let reply = atom_term("not_a_string");
-    let mut live = build_live(vec![reply]);
-    let err = live.system_info(SystemInfoKey::OtpRelease).unwrap_err();
-    assert!(
-        matches!(err, SystemInfoLiveError::DecodeKey { .. }),
-        "{err:?}"
-    );
+    let err = parse_system_info_reply(reply, SystemInfoKey::OtpRelease, SYSTEM_INFO).unwrap_err();
+    assert!(matches!(err, SystemInfoError::DecodeKey { .. }), "{err:?}");
 }
 
 // ---------------------------------------------------------------------------
@@ -52,8 +54,7 @@ fn system_info_otp_release_malformed() {
 #[test]
 fn system_info_process_count_integer() {
     let reply = uint(42);
-    let mut live = build_live(vec![reply]);
-    let val = live.system_info(SystemInfoKey::ProcessCount).unwrap();
+    let val = parse_system_info_reply(reply, SystemInfoKey::ProcessCount, SYSTEM_INFO).unwrap();
     assert!(matches!(
         val,
         rizer_system_info::SystemInfoValue::UnsignedInteger(42)
@@ -63,9 +64,8 @@ fn system_info_process_count_integer() {
 #[test]
 fn system_info_process_count_malformed() {
     let reply = atom_term("nope");
-    let mut live = build_live(vec![reply]);
-    let err = live.system_info(SystemInfoKey::ProcessCount).unwrap_err();
-    assert!(matches!(err, SystemInfoLiveError::DecodeKey { .. }));
+    let err = parse_system_info_reply(reply, SystemInfoKey::ProcessCount, SYSTEM_INFO).unwrap_err();
+    assert!(matches!(err, SystemInfoError::DecodeKey { .. }));
 }
 
 // ---------------------------------------------------------------------------
@@ -74,8 +74,8 @@ fn system_info_process_count_malformed() {
 
 #[test]
 fn system_info_smp_support_true() {
-    let mut live = build_live(vec![atom_term("true")]);
-    let val = live.system_info(SystemInfoKey::SmpSupport).unwrap();
+    let val =
+        parse_system_info_reply(atom_term("true"), SystemInfoKey::SmpSupport, SYSTEM_INFO).unwrap();
     assert!(matches!(
         val,
         rizer_system_info::SystemInfoValue::Boolean(true)
@@ -84,8 +84,8 @@ fn system_info_smp_support_true() {
 
 #[test]
 fn system_info_smp_support_false() {
-    let mut live = build_live(vec![atom_term("false")]);
-    let val = live.system_info(SystemInfoKey::SmpSupport).unwrap();
+    let val = parse_system_info_reply(atom_term("false"), SystemInfoKey::SmpSupport, SYSTEM_INFO)
+        .unwrap();
     assert!(matches!(
         val,
         rizer_system_info::SystemInfoValue::Boolean(false)
@@ -94,9 +94,8 @@ fn system_info_smp_support_false() {
 
 #[test]
 fn system_info_bool_malformed() {
-    let mut live = build_live(vec![uint(1)]);
-    let err = live.system_info(SystemInfoKey::SmpSupport).unwrap_err();
-    assert!(matches!(err, SystemInfoLiveError::DecodeKey { .. }));
+    let err = parse_system_info_reply(uint(1), SystemInfoKey::SmpSupport, SYSTEM_INFO).unwrap_err();
+    assert!(matches!(err, SystemInfoError::DecodeKey { .. }));
 }
 
 // ---------------------------------------------------------------------------
@@ -105,8 +104,8 @@ fn system_info_bool_malformed() {
 
 #[test]
 fn system_info_emu_flavor_jit() {
-    let mut live = build_live(vec![atom_term("jit")]);
-    let val = live.system_info(SystemInfoKey::EmuFlavor).unwrap();
+    let val =
+        parse_system_info_reply(atom_term("jit"), SystemInfoKey::EmuFlavor, SYSTEM_INFO).unwrap();
     assert!(matches!(
         val,
         rizer_system_info::SystemInfoValue::EmuFlavor(EmuFlavor::Jit)
@@ -115,8 +114,8 @@ fn system_info_emu_flavor_jit() {
 
 #[test]
 fn system_info_emu_flavor_emu() {
-    let mut live = build_live(vec![atom_term("emu")]);
-    let val = live.system_info(SystemInfoKey::EmuFlavor).unwrap();
+    let val =
+        parse_system_info_reply(atom_term("emu"), SystemInfoKey::EmuFlavor, SYSTEM_INFO).unwrap();
     assert!(matches!(
         val,
         rizer_system_info::SystemInfoValue::EmuFlavor(EmuFlavor::Emu)
@@ -125,9 +124,13 @@ fn system_info_emu_flavor_emu() {
 
 #[test]
 fn system_info_emu_flavor_unknown_atom() {
-    let mut live = build_live(vec![atom_term("warp_core")]);
-    let err = live.system_info(SystemInfoKey::EmuFlavor).unwrap_err();
-    assert!(matches!(err, SystemInfoLiveError::DecodeKey { .. }));
+    let err = parse_system_info_reply(
+        atom_term("warp_core"),
+        SystemInfoKey::EmuFlavor,
+        SYSTEM_INFO,
+    )
+    .unwrap_err();
+    assert!(matches!(err, SystemInfoError::DecodeKey { .. }));
 }
 
 // ---------------------------------------------------------------------------
@@ -136,8 +139,8 @@ fn system_info_emu_flavor_unknown_atom() {
 
 #[test]
 fn system_info_build_type_opt() {
-    let mut live = build_live(vec![atom_term("opt")]);
-    let val = live.system_info(SystemInfoKey::BuildType).unwrap();
+    let val =
+        parse_system_info_reply(atom_term("opt"), SystemInfoKey::BuildType, SYSTEM_INFO).unwrap();
     assert!(matches!(
         val,
         rizer_system_info::SystemInfoValue::BuildKind(BuildKind::Opt)
@@ -146,8 +149,8 @@ fn system_info_build_type_opt() {
 
 #[test]
 fn system_info_emu_type_debug() {
-    let mut live = build_live(vec![atom_term("debug")]);
-    let val = live.system_info(SystemInfoKey::EmuType).unwrap();
+    let val =
+        parse_system_info_reply(atom_term("debug"), SystemInfoKey::EmuType, SYSTEM_INFO).unwrap();
     assert!(matches!(
         val,
         rizer_system_info::SystemInfoValue::BuildKind(BuildKind::Debug)
@@ -156,9 +159,13 @@ fn system_info_emu_type_debug() {
 
 #[test]
 fn system_info_build_type_malformed() {
-    let mut live = build_live(vec![atom_term("warp_drive")]);
-    let err = live.system_info(SystemInfoKey::BuildType).unwrap_err();
-    assert!(matches!(err, SystemInfoLiveError::DecodeKey { .. }));
+    let err = parse_system_info_reply(
+        atom_term("warp_drive"),
+        SystemInfoKey::BuildType,
+        SYSTEM_INFO,
+    )
+    .unwrap_err();
+    assert!(matches!(err, SystemInfoError::DecodeKey { .. }));
 }
 
 // ---------------------------------------------------------------------------
@@ -167,8 +174,8 @@ fn system_info_build_type_malformed() {
 
 #[test]
 fn system_info_logical_processors_known() {
-    let mut live = build_live(vec![uint(8)]);
-    let val = live.system_info(SystemInfoKey::LogicalProcessors).unwrap();
+    let val =
+        parse_system_info_reply(uint(8), SystemInfoKey::LogicalProcessors, SYSTEM_INFO).unwrap();
     assert!(
         matches!(
             val,
@@ -180,8 +187,12 @@ fn system_info_logical_processors_known() {
 
 #[test]
 fn system_info_logical_processors_unknown() {
-    let mut live = build_live(vec![atom_term("unknown")]);
-    let val = live.system_info(SystemInfoKey::LogicalProcessors).unwrap();
+    let val = parse_system_info_reply(
+        atom_term("unknown"),
+        SystemInfoKey::LogicalProcessors,
+        SYSTEM_INFO,
+    )
+    .unwrap();
     assert!(
         matches!(
             val,
@@ -197,8 +208,12 @@ fn system_info_logical_processors_unknown() {
 
 #[test]
 fn system_info_time_offset_preliminary() {
-    let mut live = build_live(vec![atom_term("preliminary")]);
-    let val = live.system_info(SystemInfoKey::TimeOffset).unwrap();
+    let val = parse_system_info_reply(
+        atom_term("preliminary"),
+        SystemInfoKey::TimeOffset,
+        SYSTEM_INFO,
+    )
+    .unwrap();
     assert!(matches!(
         val,
         rizer_system_info::SystemInfoValue::TimeOffset(TimeOffset::Preliminary)
@@ -207,8 +222,8 @@ fn system_info_time_offset_preliminary() {
 
 #[test]
 fn system_info_time_offset_final() {
-    let mut live = build_live(vec![atom_term("final")]);
-    let val = live.system_info(SystemInfoKey::TimeOffset).unwrap();
+    let val = parse_system_info_reply(atom_term("final"), SystemInfoKey::TimeOffset, SYSTEM_INFO)
+        .unwrap();
     assert!(matches!(
         val,
         rizer_system_info::SystemInfoValue::TimeOffset(TimeOffset::Final)
@@ -217,8 +232,12 @@ fn system_info_time_offset_final() {
 
 #[test]
 fn system_info_time_offset_volatile() {
-    let mut live = build_live(vec![atom_term("volatile")]);
-    let val = live.system_info(SystemInfoKey::TimeOffset).unwrap();
+    let val = parse_system_info_reply(
+        atom_term("volatile"),
+        SystemInfoKey::TimeOffset,
+        SYSTEM_INFO,
+    )
+    .unwrap();
     assert!(matches!(
         val,
         rizer_system_info::SystemInfoValue::TimeOffset(TimeOffset::Volatile)
@@ -227,9 +246,13 @@ fn system_info_time_offset_volatile() {
 
 #[test]
 fn system_info_time_offset_malformed() {
-    let mut live = build_live(vec![atom_term("sporadic")]);
-    let err = live.system_info(SystemInfoKey::TimeOffset).unwrap_err();
-    assert!(matches!(err, SystemInfoLiveError::DecodeKey { .. }));
+    let err = parse_system_info_reply(
+        atom_term("sporadic"),
+        SystemInfoKey::TimeOffset,
+        SYSTEM_INFO,
+    )
+    .unwrap_err();
+    assert!(matches!(err, SystemInfoError::DecodeKey { .. }));
 }
 
 // ---------------------------------------------------------------------------
@@ -238,8 +261,12 @@ fn system_info_time_offset_malformed() {
 
 #[test]
 fn system_info_time_warp_mode_no_time_warp() {
-    let mut live = build_live(vec![atom_term("no_time_warp")]);
-    let val = live.system_info(SystemInfoKey::TimeWarpMode).unwrap();
+    let val = parse_system_info_reply(
+        atom_term("no_time_warp"),
+        SystemInfoKey::TimeWarpMode,
+        SYSTEM_INFO,
+    )
+    .unwrap();
     assert!(matches!(
         val,
         rizer_system_info::SystemInfoValue::TimeWarpMode(TimeWarpMode::NoTimeWarp)
@@ -248,8 +275,12 @@ fn system_info_time_warp_mode_no_time_warp() {
 
 #[test]
 fn system_info_time_warp_mode_single() {
-    let mut live = build_live(vec![atom_term("single_time_warp")]);
-    let val = live.system_info(SystemInfoKey::TimeWarpMode).unwrap();
+    let val = parse_system_info_reply(
+        atom_term("single_time_warp"),
+        SystemInfoKey::TimeWarpMode,
+        SYSTEM_INFO,
+    )
+    .unwrap();
     assert!(matches!(
         val,
         rizer_system_info::SystemInfoValue::TimeWarpMode(TimeWarpMode::SingleTimeWarp)
@@ -258,8 +289,12 @@ fn system_info_time_warp_mode_single() {
 
 #[test]
 fn system_info_time_warp_mode_multi() {
-    let mut live = build_live(vec![atom_term("multi_time_warp")]);
-    let val = live.system_info(SystemInfoKey::TimeWarpMode).unwrap();
+    let val = parse_system_info_reply(
+        atom_term("multi_time_warp"),
+        SystemInfoKey::TimeWarpMode,
+        SYSTEM_INFO,
+    )
+    .unwrap();
     assert!(matches!(
         val,
         rizer_system_info::SystemInfoValue::TimeWarpMode(TimeWarpMode::MultiTimeWarp)
@@ -276,8 +311,7 @@ fn system_info_heap_sizes_list() {
         elements: vec![uint(233), uint(610), uint(1597)],
         tail: Box::new(Term::Nil),
     };
-    let mut live = build_live(vec![reply]);
-    let val = live.system_info(SystemInfoKey::HeapSizes).unwrap();
+    let val = parse_system_info_reply(reply, SystemInfoKey::HeapSizes, SYSTEM_INFO).unwrap();
     assert!(
         matches!(&val, rizer_system_info::SystemInfoValue::HeapSizes(v) if v == &vec![233, 610, 1597]),
         "{val:?}"
@@ -290,8 +324,7 @@ fn system_info_heap_sizes_list() {
 
 #[test]
 fn statistics_run_queue_integer() {
-    let mut live = build_live(vec![uint(3)]);
-    let val = live.statistics(StatisticsKey::RunQueue).unwrap();
+    let val = parse_statistics_reply(uint(3), StatisticsKey::RunQueue, STATISTICS).unwrap();
     assert!(matches!(
         val,
         rizer_system_info::StatisticsValue::Integer(3)
@@ -300,9 +333,9 @@ fn statistics_run_queue_integer() {
 
 #[test]
 fn statistics_run_queue_malformed() {
-    let mut live = build_live(vec![atom_term("nope")]);
-    let err = live.statistics(StatisticsKey::RunQueue).unwrap_err();
-    assert!(matches!(err, SystemInfoLiveError::DecodeKey { .. }));
+    let err =
+        parse_statistics_reply(atom_term("nope"), StatisticsKey::RunQueue, STATISTICS).unwrap_err();
+    assert!(matches!(err, SystemInfoError::DecodeKey { .. }));
 }
 
 // ---------------------------------------------------------------------------
@@ -312,8 +345,7 @@ fn statistics_run_queue_malformed() {
 #[test]
 fn statistics_runtime_pair() {
     let reply = Term::Tuple(vec![uint(1000), uint(500)]);
-    let mut live = build_live(vec![reply]);
-    let val = live.statistics(StatisticsKey::Runtime).unwrap();
+    let val = parse_statistics_reply(reply, StatisticsKey::Runtime, STATISTICS).unwrap();
     assert!(matches!(
         val,
         rizer_system_info::StatisticsValue::Pair(1000, 500)
@@ -323,9 +355,8 @@ fn statistics_runtime_pair() {
 #[test]
 fn statistics_pair_malformed() {
     let reply = uint(42); // not a tuple
-    let mut live = build_live(vec![reply]);
-    let err = live.statistics(StatisticsKey::Runtime).unwrap_err();
-    assert!(matches!(err, SystemInfoLiveError::DecodeKey { .. }));
+    let err = parse_statistics_reply(reply, StatisticsKey::Runtime, STATISTICS).unwrap_err();
+    assert!(matches!(err, SystemInfoError::DecodeKey { .. }));
 }
 
 // ---------------------------------------------------------------------------
@@ -335,8 +366,7 @@ fn statistics_pair_malformed() {
 #[test]
 fn statistics_gc_triple() {
     let reply = Term::Tuple(vec![uint(50), uint(1_000_000), uint(0)]);
-    let mut live = build_live(vec![reply]);
-    let val = live.statistics(StatisticsKey::GarbageCollection).unwrap();
+    let val = parse_statistics_reply(reply, StatisticsKey::GarbageCollection, STATISTICS).unwrap();
     assert!(
         matches!(
             val,
@@ -358,8 +388,7 @@ fn statistics_io_nested() {
     let input_tup = Term::Tuple(vec![atom_term("input"), uint(8192)]);
     let output_tup = Term::Tuple(vec![atom_term("output"), uint(4096)]);
     let reply = Term::Tuple(vec![input_tup, output_tup]);
-    let mut live = build_live(vec![reply]);
-    let val = live.statistics(StatisticsKey::Io).unwrap();
+    let val = parse_statistics_reply(reply, StatisticsKey::Io, STATISTICS).unwrap();
     assert!(
         matches!(
             val,
@@ -382,8 +411,7 @@ fn statistics_run_queue_lengths_list() {
         elements: vec![uint(1), uint(2), uint(3)],
         tail: Box::new(Term::Nil),
     };
-    let mut live = build_live(vec![reply]);
-    let val = live.statistics(StatisticsKey::RunQueueLengths).unwrap();
+    let val = parse_statistics_reply(reply, StatisticsKey::RunQueueLengths, STATISTICS).unwrap();
     assert!(
         matches!(&val, rizer_system_info::StatisticsValue::IntegerList(v) if *v == vec![1u64, 2, 3]),
         "{val:?}"
@@ -396,8 +424,12 @@ fn statistics_run_queue_lengths_list() {
 
 #[test]
 fn statistics_scheduler_wall_time_undefined() {
-    let mut live = build_live(vec![atom_term("undefined")]);
-    let val = live.statistics(StatisticsKey::SchedulerWallTime).unwrap();
+    let val = parse_statistics_reply(
+        atom_term("undefined"),
+        StatisticsKey::SchedulerWallTime,
+        STATISTICS,
+    )
+    .unwrap();
     assert!(
         matches!(
             val,
@@ -414,8 +446,7 @@ fn statistics_scheduler_wall_time_list() {
         elements: vec![entry],
         tail: Box::new(Term::Nil),
     };
-    let mut live = build_live(vec![reply]);
-    let val = live.statistics(StatisticsKey::SchedulerWallTime).unwrap();
+    let val = parse_statistics_reply(reply, StatisticsKey::SchedulerWallTime, STATISTICS).unwrap();
     match val {
         rizer_system_info::StatisticsValue::SchedulerWallTime(Some(v)) => {
             assert_eq!(v.len(), 1);
@@ -452,8 +483,7 @@ fn memory_proplist_populates_all_known_fields() {
         elements,
         tail: Box::new(Term::Nil),
     };
-    let mut live = build_live(vec![reply]);
-    let snap = live.memory().unwrap();
+    let snap = parse_memory_reply(reply, MEMORY).unwrap();
     assert_eq!(snap.total, Some(100));
     assert_eq!(snap.processes, Some(50));
     assert_eq!(snap.processes_used, Some(45));
@@ -475,8 +505,7 @@ fn memory_proplist_ignores_unknown_keys() {
         ],
         tail: Box::new(Term::Nil),
     };
-    let mut live = build_live(vec![reply]);
-    let snap = live.memory().unwrap();
+    let snap = parse_memory_reply(reply, MEMORY).unwrap();
     assert_eq!(snap.total, Some(42));
 }
 
@@ -491,10 +520,9 @@ fn memory_proplist_bad_key_unexpected_reply_carries_full_entry() {
         elements: vec![bad_entry.clone()],
         tail: Box::new(Term::Nil),
     };
-    let mut live = build_live(vec![reply]);
-    let err = live.memory().unwrap_err();
+    let err = parse_memory_reply(reply, MEMORY).unwrap_err();
     match err {
-        SystemInfoLiveError::UnexpectedReply { term, .. } => {
+        SystemInfoError::UnexpectedReply { term, .. } => {
             assert_eq!(*term, bad_entry, "should carry full entry, not just key");
         }
         other => panic!("expected UnexpectedReply, got {other:?}"),
@@ -503,16 +531,14 @@ fn memory_proplist_bad_key_unexpected_reply_carries_full_entry() {
 
 #[test]
 fn memory_one_returns_u64() {
-    let mut live = build_live(vec![uint(12345)]);
-    let val = live.memory_one(MemoryType::Total).unwrap();
+    let val = parse_memory_one_reply(uint(12345), MemoryType::Total, MEMORY).unwrap();
     assert_eq!(val, 12345);
 }
 
 #[test]
 fn memory_one_malformed() {
-    let mut live = build_live(vec![atom_term("nope")]);
-    let err = live.memory_one(MemoryType::Total).unwrap_err();
-    assert!(matches!(err, SystemInfoLiveError::DecodeKey { .. }));
+    let err = parse_memory_one_reply(atom_term("nope"), MemoryType::Total, MEMORY).unwrap_err();
+    assert!(matches!(err, SystemInfoError::DecodeKey { .. }));
 }
 
 // ---------------------------------------------------------------------------
@@ -521,16 +547,14 @@ fn memory_one_malformed() {
 
 #[test]
 fn nodes_empty_list() {
-    let mut live = build_live(vec![Term::Nil]);
-    let names = live.nodes().unwrap();
+    let names = parse_nodes_reply(Term::Nil, NODES).unwrap();
     assert!(names.is_empty());
 }
 
 #[test]
 fn nodes_non_list_is_unexpected() {
-    let mut live = build_live(vec![atom_term("garbage")]);
-    let err = live.nodes().unwrap_err();
-    assert!(matches!(err, SystemInfoLiveError::UnexpectedReply { .. }));
+    let err = parse_nodes_reply(atom_term("garbage"), NODES).unwrap_err();
+    assert!(matches!(err, SystemInfoError::UnexpectedReply { .. }));
 }
 
 // ---------------------------------------------------------------------------
@@ -561,16 +585,16 @@ fn nodes_with_info_connection_id_present_integer() {
         "peer@127.0.0.1",
         vec![("connection_id", Term::Integer(13_892_108))],
     )]);
-    let mut live = build_live(vec![reply]);
-    let infos = live
-        .nodes_with_info(
-            rizer_system_info::NodeFilter::Connected,
-            rizer_system_info::NodesInfoOptions {
-                connection_id: true,
-                node_type: false,
-            },
-        )
-        .unwrap();
+    let infos = parse_nodes_with_info_reply(
+        reply,
+        &NodeFilter::Connected,
+        &NodesInfoOptions {
+            connection_id: true,
+            node_type: false,
+        },
+        NODES,
+    )
+    .unwrap();
     assert_eq!(infos.len(), 1);
     assert_eq!(infos[0].connection_id, Some(Some(13_892_108)));
     assert_eq!(infos[0].node_type, None);
@@ -582,16 +606,16 @@ fn nodes_with_info_connection_id_undefined() {
         "self@127.0.0.1",
         vec![("connection_id", atom_term("undefined"))],
     )]);
-    let mut live = build_live(vec![reply]);
-    let infos = live
-        .nodes_with_info(
-            rizer_system_info::NodeFilter::This,
-            rizer_system_info::NodesInfoOptions {
-                connection_id: true,
-                node_type: false,
-            },
-        )
-        .unwrap();
+    let infos = parse_nodes_with_info_reply(
+        reply,
+        &NodeFilter::This,
+        &NodesInfoOptions {
+            connection_id: true,
+            node_type: false,
+        },
+        NODES,
+    )
+    .unwrap();
     assert_eq!(infos.len(), 1);
     assert_eq!(infos[0].connection_id, Some(None));
 }
@@ -609,16 +633,16 @@ fn nodes_with_info_connection_id_bigint_within_i64() {
         "peer@127.0.0.1",
         vec![("connection_id", Term::BigInt(big))],
     )]);
-    let mut live = build_live(vec![reply]);
-    let infos = live
-        .nodes_with_info(
-            rizer_system_info::NodeFilter::Connected,
-            rizer_system_info::NodesInfoOptions {
-                connection_id: true,
-                node_type: false,
-            },
-        )
-        .unwrap();
+    let infos = parse_nodes_with_info_reply(
+        reply,
+        &NodeFilter::Connected,
+        &NodesInfoOptions {
+            connection_id: true,
+            node_type: false,
+        },
+        NODES,
+    )
+    .unwrap();
     assert_eq!(infos[0].connection_id, Some(Some(2_147_483_648_i64)));
 }
 
@@ -627,16 +651,16 @@ fn nodes_with_info_connection_id_key_absent() {
     // opts.connection_id requested but the BIF omitted the key from
     // the map (e.g. the node entry has no info for it).
     let reply = nodes_with_info_reply(vec![("peer@127.0.0.1", vec![])]);
-    let mut live = build_live(vec![reply]);
-    let infos = live
-        .nodes_with_info(
-            rizer_system_info::NodeFilter::Connected,
-            rizer_system_info::NodesInfoOptions {
-                connection_id: true,
-                node_type: false,
-            },
-        )
-        .unwrap();
+    let infos = parse_nodes_with_info_reply(
+        reply,
+        &NodeFilter::Connected,
+        &NodesInfoOptions {
+            connection_id: true,
+            node_type: false,
+        },
+        NODES,
+    )
+    .unwrap();
     // Key absent collapses to Some(None) per the current shape.
     assert_eq!(infos[0].connection_id, Some(None));
 }
@@ -647,16 +671,16 @@ fn nodes_with_info_node_type_visible() {
         "peer@127.0.0.1",
         vec![("node_type", atom_term("visible"))],
     )]);
-    let mut live = build_live(vec![reply]);
-    let infos = live
-        .nodes_with_info(
-            rizer_system_info::NodeFilter::Connected,
-            rizer_system_info::NodesInfoOptions {
-                connection_id: false,
-                node_type: true,
-            },
-        )
-        .unwrap();
+    let infos = parse_nodes_with_info_reply(
+        reply,
+        &NodeFilter::Connected,
+        &NodesInfoOptions {
+            connection_id: false,
+            node_type: true,
+        },
+        NODES,
+    )
+    .unwrap();
     assert_eq!(
         infos[0].node_type,
         Some(rizer_system_info::NodeTypeInfo::Visible)
@@ -665,7 +689,7 @@ fn nodes_with_info_node_type_visible() {
 
 #[test]
 fn nodes_with_info_node_type_each_variant() {
-    use rizer_system_info_live::NodeTypeInfo;
+    use rizer_system_info::NodeTypeInfo;
     for (atom_name, expected) in [
         ("visible", NodeTypeInfo::Visible),
         ("hidden", NodeTypeInfo::Hidden),
@@ -676,16 +700,16 @@ fn nodes_with_info_node_type_each_variant() {
             "peer@127.0.0.1",
             vec![("node_type", atom_term(atom_name))],
         )]);
-        let mut live = build_live(vec![reply]);
-        let infos = live
-            .nodes_with_info(
-                rizer_system_info::NodeFilter::Connected,
-                rizer_system_info::NodesInfoOptions {
-                    connection_id: false,
-                    node_type: true,
-                },
-            )
-            .unwrap();
+        let infos = parse_nodes_with_info_reply(
+            reply,
+            &NodeFilter::Connected,
+            &NodesInfoOptions {
+                connection_id: false,
+                node_type: true,
+            },
+            NODES,
+        )
+        .unwrap();
         assert_eq!(infos[0].node_type, Some(expected), "atom: {atom_name}");
     }
 }
@@ -696,17 +720,17 @@ fn nodes_with_info_node_type_unknown_atom_decodes_as_error() {
         "peer@127.0.0.1",
         vec![("node_type", atom_term("not_a_known_variant"))],
     )]);
-    let mut live = build_live(vec![reply]);
-    let err = live
-        .nodes_with_info(
-            rizer_system_info::NodeFilter::Connected,
-            rizer_system_info::NodesInfoOptions {
-                connection_id: false,
-                node_type: true,
-            },
-        )
-        .unwrap_err();
-    assert!(matches!(err, SystemInfoLiveError::DecodeKey { .. }));
+    let err = parse_nodes_with_info_reply(
+        reply,
+        &NodeFilter::Connected,
+        &NodesInfoOptions {
+            connection_id: false,
+            node_type: true,
+        },
+        NODES,
+    )
+    .unwrap_err();
+    assert!(matches!(err, SystemInfoError::DecodeKey { .. }));
 }
 
 #[test]
@@ -718,16 +742,16 @@ fn nodes_with_info_both_keys_populated() {
             ("node_type", atom_term("hidden")),
         ],
     )]);
-    let mut live = build_live(vec![reply]);
-    let infos = live
-        .nodes_with_info(
-            rizer_system_info::NodeFilter::Connected,
-            rizer_system_info::NodesInfoOptions {
-                connection_id: true,
-                node_type: true,
-            },
-        )
-        .unwrap();
+    let infos = parse_nodes_with_info_reply(
+        reply,
+        &NodeFilter::Connected,
+        &NodesInfoOptions {
+            connection_id: true,
+            node_type: true,
+        },
+        NODES,
+    )
+    .unwrap();
     assert_eq!(infos[0].connection_id, Some(Some(42)));
     assert_eq!(
         infos[0].node_type,
@@ -741,8 +765,8 @@ fn nodes_with_info_both_keys_populated() {
 
 #[test]
 fn system_flag_previous_unsigned_integer() {
-    let mut live = build_live(vec![uint(10)]);
-    let prev = live.system_flag(SystemFlag::BacktraceDepth(20)).unwrap();
+    let flag = SystemFlag::BacktraceDepth(20);
+    let prev = parse_system_flag_reply(uint(10), &flag, SYSTEM_FLAG).unwrap();
     assert!(
         matches!(
             prev,
@@ -754,10 +778,8 @@ fn system_flag_previous_unsigned_integer() {
 
 #[test]
 fn system_flag_previous_boolean() {
-    let mut live = build_live(vec![atom_term("false")]);
-    let prev = live
-        .system_flag(SystemFlag::SchedulerWallTime(true))
-        .unwrap();
+    let flag = SystemFlag::SchedulerWallTime(true);
+    let prev = parse_system_flag_reply(atom_term("false"), &flag, SYSTEM_FLAG).unwrap();
     assert!(
         matches!(prev, rizer_system_info::SystemFlagPrevious::Boolean(false)),
         "{prev:?}"
@@ -766,12 +788,8 @@ fn system_flag_previous_boolean() {
 
 #[test]
 fn system_flag_previous_multi_scheduling_enabled() {
-    let mut live = build_live(vec![atom_term("enabled")]);
-    let prev = live
-        .system_flag(SystemFlag::MultiScheduling(
-            rizer_system_info::MultiSchedulingBlockState::Block,
-        ))
-        .unwrap();
+    let flag = SystemFlag::MultiScheduling(rizer_system_info::MultiSchedulingBlockState::Block);
+    let prev = parse_system_flag_reply(atom_term("enabled"), &flag, SYSTEM_FLAG).unwrap();
     assert!(
         matches!(
             prev,
@@ -785,9 +803,7 @@ fn system_flag_previous_multi_scheduling_enabled() {
 
 #[test]
 fn system_flag_previous_malformed() {
-    let mut live = build_live(vec![atom_term("not_an_int")]);
-    let err = live
-        .system_flag(SystemFlag::BacktraceDepth(20))
-        .unwrap_err();
-    assert!(matches!(err, SystemInfoLiveError::DecodeKey { .. }));
+    let flag = SystemFlag::BacktraceDepth(20);
+    let err = parse_system_flag_reply(atom_term("not_an_int"), &flag, SYSTEM_FLAG).unwrap_err();
+    assert!(matches!(err, SystemInfoError::DecodeKey { .. }));
 }
