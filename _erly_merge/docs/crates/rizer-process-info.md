@@ -262,11 +262,10 @@ hardening.
 - **Encoder unit tests** (`tests/encoding.rs`): construct
   expected `RpcEnvelope`s for every `Item` variant including
   `DictionaryKey`; assert wire shape.
-- **Decoder unit tests**: per-item decoders are tested in
-  `rizer-process-info-live::tests::decoding` through the live
-  client + mock adapter for v0.1. ADR 0017 names re-homing
-  these as pure sans-io calls in this crate's
-  `tests/decoding.rs` as a deferred-with-trigger follow-up.
+- **Decoder unit tests** (`tests/decoding.rs`): construct
+  reply `Term` values directly and call `parse_*_reply`
+  functions; assert typed results and per-error-variant shape.
+  Sans-io; no `Adapter`, no `ProcessInfoLive`.
 - **Lifecycle / reply-unwrapping invariants** live in
   `rizer-process-info-live::tests`.
 - **Real-OTP integration** lives in the live crate. Per

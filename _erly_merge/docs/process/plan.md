@@ -116,9 +116,10 @@ Per-crate scope and consumer profiles live in
 Currently-active threads worth knowing about beyond the
 table:
 
-- **Phase 9.5 sequence.** After cluster consolidation
-  lands, `rizer-pg` is the next item up -- first consumer
-  of the shared `mock` module. The remaining runtime-only
+- **Phase 9.5 sequence.** `rizer-pg` is the next item up --
+  first new ADR-0017 pair (sans-io codec + `-live`) under the
+  post-consolidation shape; first consumer of the harness's
+  shared `mock` module from day one. Remaining runtime-only
   queries follow: rizer-global, rizer-net-kernel,
   rizer-supervisor, rizer-persistent-term. The
   `-{c,e,f}prof-live` trigger-and-collect crates and

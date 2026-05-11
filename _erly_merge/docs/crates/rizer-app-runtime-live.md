@@ -114,11 +114,12 @@ thousands of application-runtime queries per second).
 ## Test strategy
 
 - **Mock-adapter unit / lifecycle tests** (`tests/lifecycle.rs`,
-  `tests/reply_unwrapping.rs`, `tests/decoding.rs`): drive each
-  live method through `rizer_otp_harness::mock::MockAdapter`
-  with canned replies; assert typed output. The decoder
-  edge-cases live here rather than in the codec crate because
-  the public surface tool builders consume is the live methods.
+  `tests/reply_unwrapping.rs`): drive each live method through
+  `rizer_otp_harness::mock::MockAdapter` with canned replies;
+  assert lifecycle invariants and reply-shape envelopes. Pure
+  decoder edge-cases live next to the codec in
+  `rizer-app-runtime::tests::decoding` (re-homed post-ADR-0017);
+  this crate covers the live-driven surface.
 - **Real-OTP integration test** (`tests/realotp.rs`, `#[ignore]`
   by default): runs the five BIFs end-to-end against an
   ephemeral `erl` node from `rizer-otp-harness::OtpFixture`.

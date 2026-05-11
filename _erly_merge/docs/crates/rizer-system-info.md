@@ -218,10 +218,10 @@ bytes of a real OTP reply.
 
 - **Encoder unit tests** (`tests/encoding.rs`): verify each
   encoder's wire shape.
-- **Decoder unit tests**: live in
-  `rizer-system-info-live::tests::decoding` through the live
-  client + mock adapter for v0.1 (the same deferred-with-
-  trigger follow-up named in ADR 0017 applies here).
+- **Decoder unit tests** (`tests/decoding.rs`): construct
+  reply `Term` values directly and call `parse_*_reply`
+  functions; assert typed results and per-error-variant shape.
+  Sans-io; no `Adapter`, no `SystemInfoLive`.
 - **Lifecycle / reply-unwrapping invariants** live in
   `rizer-system-info-live::tests`.
 - **Real-OTP integration** lives in the live crate.

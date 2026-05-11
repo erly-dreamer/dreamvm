@@ -91,7 +91,11 @@ trigger per ADR 0015.
 ## Test strategy
 
 - **Mock-adapter tests** (`tests/lifecycle.rs`,
-  `tests/reply_unwrapping.rs`, `tests/decoding.rs`).
+  `tests/reply_unwrapping.rs`): drive each live method through
+  `rizer_otp_harness::mock::MockAdapter`; assert lifecycle
+  invariants and reply-shape envelopes. Pure decoder edge-cases
+  live next to the codec in
+  `rizer-system-info::tests::decoding` (re-homed post-ADR-0017).
 - **Real-OTP integration** (`tests/realotp.rs`, `#[ignore]`):
   end-to-end against an ephemeral `erl` node from
   `rizer-otp-harness::OtpFixture`. Per ADR 0016, no codec
