@@ -1,0 +1,219 @@
+# Upstream footguns
+
+OTP and ecosystem-dependency behaviors that bit us, how we mitigated
+them in code or docs, and what to audit when adding new functionality
+that touches the same surface.
+
+This is an *inward-facing* audit checklist (distinct from
+`docs/upstream-issues.md`, which tracks what we'd file with upstream).
+Read it before writing new code that brushes against trace events,
+file formats, match specs, ETF shapes, or anything else that has a
+historical "this surprised us" entry.
+
+## How to use this doc
+
+- **When adding a new crate or extending an existing one** in any
+  domain listed here, scan that domain's section. Each entry asks a
+  one-line audit question: are you handling this in the new code?
+- **When investigating an unexpected behavior**, search this doc
+  first -- a related footgun may already have a documented mitigation.
+- **When you hit a new footgun**, add an entry. Brief is good; rot is
+  worse than gaps.
+
+Each entry: title, audit question, what bit us, where the mitigation
+lives in our code (or "N/A: documented only").
+
+---
+
+## Trace events and tracing
+
+### Receive trace events fire for the after-N timeout-branch
+
+- **Audit:** when emitting / consuming `'receive'` trace events, are
+  you classifying via `rizer_trace_events::ReceiveMessage` (typed
+  enum) instead of pattern-matching on the raw `Term`?
+- **What bit us:** ERTS emits `{trace, Pid, 'receive', timeout}` for
+  both real consumption of the literal `timeout` atom AND the
+  `receive ... after N -> ... end` timeout-branch. Structurally
+  identical at the wire layer. Long-standing OTP behavior since
+  OTP 21.0.
+- **Mitigation:** `rizer-trace-events::ReceiveMessage` enum
+  (`Consumed` / `TimeoutBranch` / `UndiscriminatedTimeoutAtom`).
+  `rizer-trace-live` installs a bind-Node match spec
+  (`[{['$1','_','_'],[],[{message,'$1'}]}]`) at trace-flag-enable
+  time so the decoder can classify on
+  `Node == clock_service AND Msg == atom("timeout")`.
+- **Filed upstream?** Yes -- `docs/upstream-issues.md` (OTP doc
+  clarification candidate).
+
+### Receive match-spec head is `[Node, Sender, Msg]`, not the obvious shapes
+
+- **Audit:** writing a new receive match spec? Confirm head shape and
+  that you're binding the right element.
+- **What bit us:** Receive match specs match `[Node, Sender, Msg]`
+  per `dbg.erl:602`. When `from` is an atom (e.g. `am_clock_service`),
+  ERTS sets `args[0] = atom`, `args[1] = undefined`. So binding
+  `Sender` to discriminate timeout-branch is wrong (`undefined` fires
+  for ALL ERTS-internal-source messages, not just timeouts). Bind
+  `Node` instead.
+- **Mitigation:** documented in the `rizer-trace-live` match-spec
+  recipe and in `crates/rizer-trace-live/src/recipe.rs`.
+
+### `am_clock_service` has TWO source paths, not one
+
+- **Audit:** if you condition on `Node == clock_service` for receive
+  events, also condition on `Msg == atom("timeout")`.
+- **What bit us:** ERTS calls `trace_receive(c_p, am_clock_service,
+  ...)` from two places: (1) `msg_instrs.tab:276` for the after-N
+  timeout (msg = `timeout`), (2)
+  `erl_proc_sig_queue.c:2497` (`erts_proc_sig_send_monitor_time_offset_msg`)
+  for `monitor(time_offset, clock_service)` notifications (msg =
+  `{'CHANGE', Ref, time_offset, ..., NewOffset}`). The AND-Msg
+  condition is required to discriminate.
+- **Mitigation:** `rizer-trace-events::parse.rs` decoder uses both
+  conditions.
+
+---
+
+## File formats
+
+### `start.boot` == `start_clean.boot` byte-identity at current OTP
+
+- **Audit:** sourcing `.boot` files from OTP for fixtures? Confirm
+  they're not byte-identical to existing fixtures before adding.
+- **What bit us:** OTP's `erts/start_scripts/Makefile` line 209
+  installs `start.boot` as a renamed copy of `start_clean.boot` --
+  both come from the same `start_clean.rel.src`. Picking both as
+  separate fixtures gives no additional shape coverage.
+- **Mitigation:** `crates/rizer-boot-script/tests/fixtures/` ships
+  `start.boot` + `no_dot_erlang.boot` only (`start_clean.boot`
+  dropped); xtask source-list explains the rationale.
+
+### rebar3 lock has TWO top-level shapes
+
+- **Audit:** parsing `rebar.lock`? Handle both versioned `{Vsn,
+  [Deps]}` AND beta bare-list `[{Name, Source, Level}, ...]`.
+- **What bit us:** rebar3's `write_lock_file/2` (line 143) writes the
+  beta format when there are no hash attrs (git-only / path-only
+  projects). The first impl rejected this with `NotLockfileTuple`.
+- **Mitigation:** `crates/rizer-project-lock/src/rebar.rs::parse_rebar_lock`
+  accepts both shapes.
+
+### rebar3 git-source format is `{git, Url, {ref, Sha}}` (nested 2-tuple)
+
+- **Audit:** decoding rebar3 source-tuple variants? Confirm git
+  variants extract from the nested `{ref|tag|branch, Inner}` shape,
+  not a bare binary.
+- **What bit us:** Per `rebar_git_resource.erl:55`, rebar3 always
+  resolves git deps to `{ref, Sha}` (via `git rev-parse HEAD`). Bare
+  binaries are not the format. Fabricated test inputs hid this.
+- **Mitigation:** `crates/rizer-project-lock/src/rebar.rs::parse_git_ref`
+  handles all three sub-forms (`ref` / `tag` / `branch`).
+
+### mix.lock uses keyword-list `:` syntax, not `=>`
+
+- **Audit:** parsing mix.lock? Confirm tree-sitter walk targets
+  `quoted_keyword` keys, not arrow-syntax map entries.
+- **What bit us:** Per `Mix.Dep.Lock.write/2` in
+  `lib/mix/lib/mix/dep/lock.ex`, mix writes `%{ "name": Tuple, ... }`
+  (keyword-list colon), not `%{ "name" => Tuple }`. tree-sitter-elixir
+  parses these as `map -> map_content -> keywords -> pair` with
+  `quoted_keyword` keys. The first impl assumed `string` keys with
+  `=>`, broke 8/12 tests.
+- **Mitigation:** `crates/rizer-project-lock/src/mix.rs` walks the
+  correct tree-sitter shape.
+
+### EDoc accepts bare `TODO:` at line start as `@TODO` shorthand
+
+- **Audit:** scanning `%%`-style EDoc comments? Confirm the bare
+  `TODO:` shorthand fires alongside the `@<tag>` recognition.
+- **What bit us:** Per `edoc_tags.erl:142`,
+  `scan_lines(("TODO:"++_)=Cs, Ss, L, As)` treats the bare `TODO:`
+  prefix as equivalent to `@TODO`. The first impl missed this; it
+  appears in real OTP modules.
+- **Mitigation:** `crates/rizer-edoc/src/scanner.rs` handles both.
+
+### EDoc tag body greedily strips ALL leading whitespace, not one separator
+
+- **Audit:** scanning an EDoc tag body? After the `@<tag>` separator
+  (space/tab/colon), strip ALL further whitespace before body content.
+- **What bit us:** Per `edoc_tags.erl::scan_tag_lines/7` lines
+  197-200, OTP greedily strips all leading whitespace. Stripping just
+  one character produces bodies starting with stray spaces.
+- **Mitigation:** `crates/rizer-edoc/src/scanner.rs::parse_tag_marker`
+  matches OTP behaviour.
+
+---
+
+## Erlang abstract format
+
+### `fun Mod:F/A` variable-module fun references are real OTP source patterns
+
+- **Audit:** designing a typed AST for a function-reference shape?
+  Confirm `module` / `name` / `arity` positions can each be a
+  variable, not just an atom or integer literal.
+- **What bit us:** OTP 28 `lib/stdlib/src/gen_server.erl` constructs
+  `fun Mod:handle_call/3` inside its internal `server_data` record
+  where `Mod` is the callback-module variable.
+  `rizer-erl-ast::Expr::LocalFun` originally typed `module` as
+  `Option<Atom>`, which couldn't represent the variable case. Real
+  OTP code reaches it.
+- **Mitigation:** `crates/rizer-erl-ast/src/expr.rs` widened to
+  `Option<Box<Expr>>` for all three positions.
+
+### OTP 27+ migrated stdlib doc comments from `%% @doc` to `-doc(...)` attributes
+
+- **Audit:** sourcing fixtures from OTP stdlib for EDoc / doc-comment
+  testing? Confirm the source still uses the `%% @<tag>` format.
+- **What bit us:** `lists.erl` and `gen_server.erl` from OTP 27+
+  contain ZERO legacy EDoc tags. Naming them as fixtures gives the
+  scanner empty input.
+- **Mitigation:** `crates/rizer-edoc/tests/fixtures/comprehensive_edoc.erl`
+  is a hand-rolled fixture exercising the full vocabulary;
+  OTP-stdlib sourcing is no longer used for this crate.
+
+---
+
+## Wire formats and ETF
+
+### `STRING_EXT` decodes as `Term::List` of `SmallInteger`s, not a typed string
+
+- **Audit:** extracting an Erlang string from a `Term`? Walk
+  `Term::List` of `SmallInteger(u8)` AND `Integer(i32)` codepoints
+  (latter for non-ASCII).
+- **What bit us:** Per `Term::List` doc-comment in
+  `rizer-etf/src/term.rs`, `STRING_EXT` (107) decodes as a list of
+  `SmallInteger` for byte-for-byte parity with `binary_to_term/1`.
+  Not a typed `String` variant.
+- **Mitigation:** `crates/rizer-boot-script/src/decoding.rs::extract_string`
+  handles both shapes; pattern is reusable for any string-extraction
+  decoder.
+
+---
+
+## Type-system shapes for OTP-derived values
+
+### Use `NonZeroU32` for OTP `pos_integer()` flag arguments
+
+- **Audit:** typing a Rust API mirror of an OTP function whose spec
+  is `pos_integer()`? Use `NonZeroU32` (or wider for unbounded
+  domains), not `u32`.
+- **What bit us:** `LogFlag::OnLast(u32)` originally cast to `i32`
+  silently truncating values > `i32::MAX`. OTP rejects 0 and
+  negatives (per spec); silent truncation produced confusing
+  `UnexpectedReply` errors.
+- **Mitigation:** `crates/rizer-sys/src/types.rs::LogFlag::OnLast`
+  carries `NonZeroU32`. Pattern adopted as project idiom.
+
+---
+
+## Conventions
+
+- Each entry is a level-3 heading under the relevant domain.
+- Sections per entry: Audit (one-line question), What bit us, Mitigation.
+- "Mitigation" cites the specific file path; "N/A: documented only"
+  if the mitigation lives only in this doc or `docs/upstream-issues.md`.
+- When a footgun gets resolved upstream and our mitigation is no
+  longer needed, leave the entry but add a "Resolved upstream:" line
+  with version + link. Do not delete -- the historical context helps
+  future maintainers reading old code.
