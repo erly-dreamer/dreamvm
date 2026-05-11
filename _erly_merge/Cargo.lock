@@ -1135,7 +1135,6 @@ dependencies = [
 name = "rizer-app-runtime"
 version = "0.0.0"
 dependencies = [
- "rizer-erldist",
  "rizer-etf",
  "rizer-otp-harness",
  "rizer-rpc",
@@ -1640,7 +1639,6 @@ dependencies = [
 name = "rizer-process-info"
 version = "0.0.0"
 dependencies = [
- "rizer-erldist",
  "rizer-etf",
  "rizer-otp-harness",
  "rizer-rpc",
@@ -1770,7 +1768,6 @@ dependencies = [
 name = "rizer-system-info"
 version = "0.0.0"
 dependencies = [
- "rizer-erldist",
  "rizer-etf",
  "rizer-otp-harness",
  "rizer-rpc",

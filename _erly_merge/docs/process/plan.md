@@ -24,10 +24,34 @@ See `loop.md` for how to update this file.
 ## Now
 
 **`rizer-pg` + `rizer-pg-live` and `rizer-global` +
-`rizer-global-live` shipped.** Two phase-9.5 BIF-wrapper pairs
+`rizer-global-live` shipped, plus a cross-cutting harness +
+peer-drop-signaling sweep.** Two phase-9.5 BIF-wrapper pairs
 under the post-consolidation ADR-0017 shape; the template the
-remaining pairs (`rizer-supervisor`, `rizer-net-kernel`,
-`rizer-persistent-term`) follow. See *Up next*.
+remaining pairs follow. Same-session sweep landed:
+
+- `OtpFixture::poll_until` + `PollStep` in `rizer-otp-harness`;
+  pg-live + global-live realotp tests use it.
+- **Peer-drop signaling end-to-end wired.** Investigation
+  surfaced that `Rpc::on_disconnect` + the `Status::Unknown ->
+  NodeDown` arms in the 8 phase-9.5 `drive_pending` loops were
+  intentional-but-unwired -- nothing bridged adapter-detected
+  closure into `Rpc::on_disconnect`. New wiring: added
+  `DistEvent::Closed` to `rizer-erldist`; `DistConnection::poll`
+  emits it once at every peer-drop detection site (missed-tick,
+  EOF, read error, write error, post-handshake decode error)
+  before returning the canonical `Err`; `Rpc::on_event` handles
+  `Closed` by calling `on_disconnect` internally. The 8 live
+  wrappers' existing `Status::Unknown -> NodeDown` arms are now
+  reachable for free -- no per-crate `drive_pending` change.
+  `MockAdapter::dropping_after_send` lets each crate exercise
+  the routing with one ~6-LOC test.
+- Cleaned up dead `rizer-erldist` deps in the three
+  shipped-earlier codec Cargo.tomls (`rizer-app-runtime`,
+  `rizer-process-info`, `rizer-system-info`).
+- Started `docs/upstream-issues.md` register with the OTP `pg`
+  non-empty-groups-invariant finding.
+
+See *Up next* for the next pair.
 
 Recently shipped:
 
@@ -86,10 +110,20 @@ Currently-active threads worth knowing about beyond the
 table:
 
 - **Phase 9.5 sequence.** `rizer-supervisor` is the next pair
-  up -- recursive `supervisor:which_children/1` walk under
-  the ADR-0017 codec + `-live` shape. Remaining runtime-only
-  queries follow: rizer-net-kernel, rizer-persistent-term.
-  The `-{c,e,f}prof-live` trigger-and-collect crates and
+  up -- `supervisor:which_children/1`, `count_children/1`,
+  `get_childspec/2` under the ADR-0017 codec + `-live` shape.
+  `which_child/2` is **OTP-28+** (our supported range is
+  26+); first time a phase-9.5 BIF is genuinely absent on
+  older peers rather than just returning a different shape.
+  Likely defer `which_child/2` from v0.1 and document the
+  OTP-version asymmetry, or graduate the multi-OTP fixture
+  CI lane to mandatory for this pair. PM judgment call when
+  starting the crate. Recursive supervision-tree walks
+  (`which_children` traversal) are live-tier composition --
+  out of scope for the v0.1 codec; design only when a
+  consumer profile surfaces. Remaining runtime-only queries
+  follow: rizer-net-kernel, rizer-persistent-term. The
+  `-{c,e,f}prof-live` trigger-and-collect crates and
   `rizer-crashdump-trigger` round out the phase.
 - **Multi-OTP fixture infrastructure** -- shared helpers
   landed; adoption is opt-in per crate via the `--otp <vsn>`
@@ -138,52 +172,26 @@ runs.
   variant is per-function. Per-position exposure lands when
   `rizer-types` provides typed-lattice support. Details in
   `docs/crates/rizer-spec-diff.md` Deferred section.
-- **`NodeDown` live-error variant routing untested at mock
-  level.** Across all phase-9.5 live wrappers
-  (`rizer-app-runtime-live`, `rizer-process-info-live`,
-  `rizer-system-info-live`, `rizer-trace-live`,
-  `rizer-instrument-live`, `rizer-msacc-live`,
-  `rizer-pg-live`, `rizer-global-live`), the
-  `Status::Unknown -> NodeDown` path in `drive_pending` is
-  covered only by Display tests that construct the variant
-  directly. The actual routing depends on a `DistEvent` that
-  `MockAdapter` does not currently model. Worth a single
-  follow-up that extends `MockAdapter` with a
-  `drain_unknown` mode or equivalent, then a one-line test
-  in each live crate. Not a forcing function on its own.
-
 - **`lifecycle.rs` / `reply_unwrapping.rs` happy-path
-  overlap.** Across the same set of phase-9.5 live crates,
-  the lifecycle suite tests `decodes_cleanly` shapes for
-  each BIF that the reply_unwrapping suite also covers. The
-  distinction (lifecycle = full send-then-decode path,
-  reply_unwrapping = decode-side) is defensible but the
-  duplication creates noise. A one-line comment in each
-  lifecycle test explaining the lifecycle-coverage angle
-  would close it; or trim the overlap. Not urgent.
+  overlap.** Across the phase-9.5 live crates, the lifecycle
+  suite tests `decodes_cleanly` shapes for each BIF that the
+  reply_unwrapping suite also covers. The distinction
+  (lifecycle = full send-then-decode path, reply_unwrapping
+  = decode-side) is defensible but the duplication creates
+  noise. A one-line comment in each lifecycle test
+  explaining the lifecycle-coverage angle would close it; or
+  trim the overlap. Not urgent.
 
-- **Dead `rizer-erldist` dep in sans-io codec Cargo.tomls.**
-  `rizer-pg`'s review surfaced that the dep was declared but
-  never `use`d in source. The same template-copy pattern
-  also sits in `rizer-app-runtime`, `rizer-process-info`,
-  `rizer-system-info` Cargo.tomls (codec halves only -- the
-  `-live` halves do consume `rizer_erldist` types). Fixed
-  in `rizer-pg` only; the three earlier pairs already
-  shipped per ADR 0005. Worth a cleanup sweep when one of
-  those crates is next touched for substantive work; not a
-  forcing function on its own. Forward-looking: future pair
-  scope docs should drop the `rizer-erldist` line from the
-  sans-io codec's same-layer DAG comment.
 
 - **`OtpFixture` boot race for application-controller state.**
   The harness's EPMD readiness probe confirms net_kernel is
   listening, but the application_controller's "running" set
   is populated slightly later. `rizer-app-runtime`'s realotp
-  test added a polling helper (`wait_for_kernel_and_stdlib`)
-  to close the window. Lift to
+  test has a polling helper (`wait_for_kernel_and_stdlib`)
+  built on top of the new `poll_until`; lift to a generic
   `OtpFixture::wait_for_applications(&[atom,...])` on the
   second crate that hits the application_controller running-
-  set race specifically -- not a generic "fourth realotp
+  set race specifically -- not a generic "next realotp
   consumer" trigger. The race is app-controller-specific;
   unrelated harness flakes do not count.
 
@@ -194,10 +202,8 @@ questions are not duplicated here.
 
 ## Recent discoveries
 
-(empty -- the rizer-global speculative-variant cleanup
-landed in the same commit as the buildout. Two follow-on
-nits from review captured in plan.md *Open questions*:
-NodeDown routing untested at mock-adapter level across all
-phase-9.5 live wrappers; lifecycle/reply_unwrapping happy-
-path overlap is duplicate test surface across the same
-crates.)
+(empty -- the peer-drop signaling investigation surfaced a
+real wiring gap, not a dead-code smell; finishing it in this
+session is captured under *Now*. The remaining follow-on
+item (lifecycle / reply_unwrapping happy-path overlap) stays
+in *Open questions* as low-priority cleanup.)
