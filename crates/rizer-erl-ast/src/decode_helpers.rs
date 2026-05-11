@@ -219,20 +219,6 @@ pub(crate) fn parse_atom_name_term(term: Term) -> Result<Atom, ParseError> {
     expect_atom(elems.remove(0))
 }
 
-/// Extract an integer value from an `{integer, ANNO, N}` expression node.
-///
-/// Used in positions where the absform wraps a literal integer in an
-/// expression node (e.g., the arity in a remote `fun M:F/A` reference).
-pub(crate) fn parse_integer_node(term: Term, context: &'static str) -> Result<u32, ParseError> {
-    let mut elems = expect_tuple_arity(term, 3, "integer")?;
-    let tag = expect_atom(elems.remove(0))?;
-    if tag.as_str() != "integer" {
-        return Err(ParseError::UnknownFormTag { tag });
-    }
-    elems.remove(0); // discard ANNO
-    expect_u32_arity(elems.remove(0), context)
-}
-
 // ---------------------------------------------------------------------------
 // Tuple helpers
 // ---------------------------------------------------------------------------

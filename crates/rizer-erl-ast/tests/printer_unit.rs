@@ -952,8 +952,8 @@ fn print_expr_local_fun_ref() {
             vec![],
             vec![Expr::LocalFun {
                 module: None,
-                name: a("foo"),
-                arity: 1,
+                name: Box::new(atom_expr("foo")),
+                arity: Box::new(int_expr(1)),
                 anno: anno(),
             }],
         )],
@@ -971,9 +971,9 @@ fn print_expr_remote_fun_ref() {
         clauses: vec![fn_clause(
             vec![],
             vec![Expr::LocalFun {
-                module: Some(a("lists")),
-                name: a("map"),
-                arity: 2,
+                module: Some(Box::new(atom_expr("lists"))),
+                name: Box::new(atom_expr("map")),
+                arity: Box::new(int_expr(2)),
                 anno: anno(),
             }],
         )],
@@ -981,6 +981,27 @@ fn print_expr_remote_fun_ref() {
     };
     let out = print_form(&form);
     assert!(out.contains("fun lists:map/2"), "got: {out}");
+}
+
+#[test]
+fn print_expr_variable_module_fun_ref() {
+    // `fun Mod:handle_call/3` -- variable in module position.
+    let form = Form::Function {
+        name: a("f"),
+        arity: 0,
+        clauses: vec![fn_clause(
+            vec![],
+            vec![Expr::LocalFun {
+                module: Some(Box::new(var_expr("Mod"))),
+                name: Box::new(atom_expr("handle_call")),
+                arity: Box::new(int_expr(3)),
+                anno: anno(),
+            }],
+        )],
+        anno: anno(),
+    };
+    let out = print_form(&form);
+    assert!(out.contains("fun Mod:handle_call/3"), "got: {out}");
 }
 
 #[test]

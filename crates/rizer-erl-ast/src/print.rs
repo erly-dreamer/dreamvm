@@ -665,12 +665,12 @@ impl Printer {
             } => {
                 self.push("fun ");
                 if let Some(m) = module {
-                    print_atom(self, m);
+                    self.print_expr(m);
                     self.push_char(':');
                 }
-                print_atom(self, name);
+                self.print_expr(name);
                 self.push_char('/');
-                self.push(&arity.to_string());
+                self.print_expr(arity);
             }
             Expr::LambdaFun { clauses, .. } => {
                 self.push("fun");

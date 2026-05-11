@@ -20,7 +20,7 @@ use rizer_symbols::Atom;
 use crate::anno::Anno;
 use crate::decode_helpers::{
     decode_anno, describe, expect_atom, expect_integer_i64, expect_list_proper, expect_tuple_arity,
-    expect_u32_arity, parse_atom_name_term, parse_integer_node, tuple_tag,
+    expect_u32_arity, parse_atom_name_term, tuple_tag,
 };
 use crate::error::ParseError;
 use crate::expr::{
@@ -684,7 +684,10 @@ fn parse_fun_expr(term: Term) -> Result<Expr, ParseError> {
     match body {
         Term::Tuple(ref inner) => match inner.len() {
             3 => {
-                // {function, Name, Arity} -- local fun ref
+                // {'fun', ANNO, {function, Name, Arity}} -- local fun ref.
+                // OTP emits bare atoms/integers for Name and Arity in this
+                // two-position form, so we wrap them as Expr::Atom /
+                // Expr::Integer to match the widened LocalFun shape.
                 let mut inner_elems = if let Term::Tuple(e) = body {
                     e
                 } else {
@@ -694,19 +697,26 @@ fn parse_fun_expr(term: Term) -> Result<Expr, ParseError> {
                 if inner_tag.as_str() != "function" {
                     return Err(ParseError::UnknownExpressionTag { tag: inner_tag });
                 }
-                let name = expect_atom(inner_elems.remove(0))?;
-                let arity = expect_u32_arity(inner_elems.remove(0), "fun_arity")?;
+                let name_atom = expect_atom(inner_elems.remove(0))?;
+                let arity_u32 = expect_u32_arity(inner_elems.remove(0), "fun_arity")?;
                 Ok(Expr::LocalFun {
                     module: None,
-                    name,
-                    arity,
+                    name: Box::new(Expr::Atom {
+                        value: name_atom,
+                        anno: anno.clone(),
+                    }),
+                    arity: Box::new(Expr::Integer {
+                        value: arity_u32 as i64,
+                        anno: anno.clone(),
+                    }),
                     anno,
                 })
             }
             4 => {
-                // {function, {atom,_,Module}, {atom,_,Name}, {integer,_,Arity}}
-                // -- remote fun ref (fun M:F/A).
-                // Module, Name, and Arity are expression nodes, not bare scalars.
+                // {'fun', ANNO, {function, Rep(M), Rep(F), Rep(A)}} -- remote
+                // fun ref (`fun M:F/A`). Each of M, F, A is a full expression
+                // node, so any position may be a variable (`fun Mod:f/3` is
+                // valid Erlang when `Mod` is in scope).
                 let mut inner_elems = if let Term::Tuple(e) = body {
                     e
                 } else {
@@ -716,13 +726,13 @@ fn parse_fun_expr(term: Term) -> Result<Expr, ParseError> {
                 if inner_tag.as_str() != "function" {
                     return Err(ParseError::UnknownExpressionTag { tag: inner_tag });
                 }
-                let module_atom = parse_atom_name_term(inner_elems.remove(0))?;
-                let name = parse_atom_name_term(inner_elems.remove(0))?;
-                let arity = parse_integer_node(inner_elems.remove(0), "fun_arity")?;
+                let module_expr = parse_expr(inner_elems.remove(0))?;
+                let name_expr = parse_expr(inner_elems.remove(0))?;
+                let arity_expr = parse_expr(inner_elems.remove(0))?;
                 Ok(Expr::LocalFun {
-                    module: Some(module_atom),
-                    name,
-                    arity,
+                    module: Some(Box::new(module_expr)),
+                    name: Box::new(name_expr),
+                    arity: Box::new(arity_expr),
                     anno,
                 })
             }

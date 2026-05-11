@@ -284,27 +284,12 @@ compile time and never reaches Dbgi. Trust the form list.
     (ignored, not in any output).
 - Real-fixture tests against a curated corpus of OTP
   behaviour modules:
-  - Extract the gen_server callback surface from
-    `gen_server_callbacks.beam` (a stripped fixture
-    declaring exactly the OTP 28 `gen_server` callback
-    surface; committed source under
-    `tests/fixtures/sources/gen_server_callbacks.erl`).
-    Assert 9 callbacks, with `init/1`, `handle_call/3`,
+  - Extract the gen_server callback surface from the real
+    OTP `gen_server.beam` (committed fixture). Assert 9
+    callbacks, with `init/1`, `handle_call/3`,
     `handle_cast/2` required and `handle_info/2`,
     `handle_continue/2`, `terminate/2`, `code_change/3`,
-    `format_status/1,2` optional. **Workaround note:** the
-    full OTP 28 `gen_server.beam` is committed and exercised
-    by an `#[ignore]`d debug helper in `realfixture.rs`
-    pinpointing the parse failure, but cannot be the
-    realfixture source today because `gen_server.erl`
-    contains `fun Mod:handle_call/3` (variable-module fun
-    reference) inside the internal `server_data` record
-    constructor, and `rizer-erl-ast::Expr::LocalFun.module`
-    is `Option<Atom>` rather than `Option<Box<Expr>>`. See
-    the matching Open question in
-    `docs/crates/rizer-erl-ast.md`; when that gap closes,
-    the realfixture switches to the real `gen_server.beam`
-    and the stripped fixture is retired.
+    `format_status/1,2` optional.
   - Same shape for `supervisor.beam` (real OTP module --
     no parse blocker): assert `init/1` is the sole
     callback (and required).

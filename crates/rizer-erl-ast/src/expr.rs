@@ -227,14 +227,29 @@ pub enum Expr {
 
     // -- Funs ------------------------------------------------------
     /// `fun M:F/A` or `fun F/A` reference. `module = None` for the
-    /// local-fun shape.
+    /// local-fun shape (`fun F/A`).
+    ///
+    /// Each position is an `Expr` rather than a bare scalar because the
+    /// absform grammar allows any expression in the `Module`, `Function`,
+    /// and `Arity` slots of `{'fun', ANNO, {function, Rep(M), Rep(F),
+    /// Rep(A)}}`. The common case is `Expr::Atom` / `Expr::Integer`
+    /// (constant fun refs); the variable case (`fun Mod:handle_call/3`
+    /// where `Mod` is a variable) appears in real OTP stdlib code and
+    /// surfaces as `Expr::Var` in the module slot.
+    ///
+    /// For the two-position form (`{'fun', ANNO, {function, Name, Arity}}`),
+    /// OTP emits bare atoms and integers (not wrapped expression nodes),
+    /// so `name` and `arity` are constructed directly as `Expr::Atom` and
+    /// `Expr::Integer` by the parser.
     LocalFun {
-        /// Module name (optional for `fun F/A`).
-        module: Option<Atom>,
-        /// Function name.
-        name: Atom,
-        /// Arity.
-        arity: u32,
+        /// Module expression (optional; `None` for the `fun F/A` form).
+        /// Typically `Expr::Atom` for `fun mod:f/n`; `Expr::Var` for
+        /// `fun Mod:f/n`.
+        module: Option<Box<Expr>>,
+        /// Function name expression. Typically `Expr::Atom`.
+        name: Box<Expr>,
+        /// Arity expression. Typically `Expr::Integer`.
+        arity: Box<Expr>,
         /// Source position.
         anno: Anno,
     },

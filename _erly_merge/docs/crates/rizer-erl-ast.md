@@ -198,8 +198,17 @@ absform shape per `absform.md`; the typed shape is this crate's:
   for `M:F` resolved via tuple match, etc.). We do not
   materialise BIF calls specially; consumers classify by atom
   name as needed.
-- **Anonymous funs.** `LocalFun { module: Option<Atom>, name:
-  Atom, arity: u32 }` for `fun M:F/A` and `fun F/A`,
+- **Anonymous funs.** `LocalFun { module: Option<Box<Expr>>,
+  name: Box<Expr>, arity: Box<Expr> }` for `fun M:F/A` and
+  `fun F/A`. Each position is an `Expr` because the absform
+  grammar admits any expression -- most commonly `Expr::Atom`
+  / `Expr::Integer` for constant fun refs, but `Expr::Var` for
+  dynamic cases such as `fun Mod:handle_call/3` where `Mod` is
+  a variable (real OTP stdlib code reaches this). `module` is
+  `None` for the two-position `fun F/A` form; in that form OTP
+  emits bare atoms/integers (not wrapped expression nodes) and
+  the parser constructs `Expr::Atom` / `Expr::Integer` values
+  directly.
   `LambdaFun { clauses: Vec<Clause> }` for
   `fun(...) -> ... end`, `NamedFun { name: Atom, clauses }`
   for `fun Name(...) -> ... end`.
@@ -693,28 +702,6 @@ done rather than removed silently.
     real compiler output. Engineering reason: no such committed
     fixture exists yet. Triggers when a consumer needs that
     ANNO variant validated against real output.
-11. **Variable-module fun references (`fun Mod:F/A`).** The
-    grammar admits `fun Module:Function/Arity` where any of the
-    three positions can be a variable: `fun Mod:Func/Arity`,
-    `fun Mod:handle_call/3`, etc. v0.1's `Expr::LocalFun {
-    module: Option<Atom>, name: Atom, arity: u32 }` only carries
-    atom-typed positions, so a variable in any slot fails to
-    parse. Real OTP code reaches this -- OTP 28
-    `lib/stdlib/src/gen_server.erl` constructs
-    `fun Mod:handle_call/3` inside its internal `server_data`
-    record where `Mod` is the callback module variable.
-    Engineering reason: requires a `LocalFun` shape carrying
-    `module` (and possibly `name` / `arity`) as
-    `Option<Box<Expr>>` rather than `Option<Atom>`, which
-    propagates through the parser, pretty-printer, and
-    every consumer pattern-matching the variant. The grammar
-    is fixed; the typed enum needs widening. Triggers when a
-    consumer surfaces a parse failure on real OTP source --
-    `rizer-behaviours` is the first such consumer (see
-    `docs/crates/rizer-behaviours.md` realfixture workaround
-    note: it ships a stripped `gen_server_callbacks.beam`
-    fixture today and switches to the full `gen_server.beam`
-    when this gap closes).
 
 ## Notes on design choices
 
@@ -741,6 +728,21 @@ alternatives are tempting:
   `Display` for individual `Expr` variants because the
   contextual rules (operator precedence, parentheses, line
   continuations) only make sense at the form level.
+- **`LocalFun` carries `Box<Expr>` positions, not bare
+  scalars.** The absform grammar (`absform.md` lines 206-208)
+  specifies `{'fun', ANNO, {function, Rep(M), Rep(F), Rep(A)}}`
+  for the four-position (remote) form, where each of M, F, A is
+  a full expression representation. Real OTP stdlib code uses
+  this with a variable in the module slot: `fun Mod:handle_call/3`
+  in `gen_server.erl`. Using `Box<Expr>` rather than `Atom` /
+  `u32` directly models the grammar correctly and avoids a second
+  widening pass if name or arity positions are ever variable. For
+  the two-position `fun F/A` form, OTP emits bare atoms/integers
+  (not wrapped expression nodes); the parser synthesises
+  `Expr::Atom` / `Expr::Integer` to keep the variant shape
+  uniform. Consumers that only care about the common constant
+  case pattern-match `Expr::Atom` / `Expr::Integer` on the
+  inner `Box`.
 
 ## Notes on shape
 

@@ -763,6 +763,8 @@ fn expr_remote() {
 #[test]
 fn expr_local_fun_ref() {
     // {'fun', 1, {function, foo, 2}}
+    // OTP emits bare atom/integer for the two-position form; the parser
+    // wraps them as Expr::Atom / Expr::Integer.
     let body = tuple(vec![term_atom("function"), term_atom("foo"), small_int(2)]);
     let term = tuple(vec![term_atom("fun"), small_int(1), body]);
     let expr = parse_expr(term).unwrap();
@@ -774,8 +776,14 @@ fn expr_local_fun_ref() {
             ..
         } => {
             assert!(module.is_none());
-            assert_eq!(name.as_str(), "foo");
-            assert_eq!(arity, 2);
+            assert!(
+                matches!(*name, Expr::Atom { ref value, .. } if value.as_str() == "foo"),
+                "expected Atom(foo), got {name:?}"
+            );
+            assert!(
+                matches!(*arity, Expr::Integer { value: 2, .. }),
+                "expected Integer(2), got {arity:?}"
+            );
         }
         other => panic!("expected LocalFun, got {other:?}"),
     }
@@ -784,7 +792,8 @@ fn expr_local_fun_ref() {
 #[test]
 fn expr_remote_fun_ref() {
     // {'fun', 1, {function, {atom,1,lists}, {atom,1,map}, {integer,1,2}}}
-    // OTP wraps module, function, and arity in expression nodes for remote fun refs.
+    // OTP wraps module, function, and arity as full expression nodes for
+    // the four-position (remote) form.
     let body = tuple(vec![
         term_atom("function"),
         atom_expr(1, "lists"),
@@ -800,11 +809,60 @@ fn expr_remote_fun_ref() {
             arity,
             ..
         } => {
-            assert_eq!(module.as_ref().map(|a| a.as_str()), Some("lists"));
-            assert_eq!(name.as_str(), "map");
-            assert_eq!(arity, 2);
+            let m = module.expect("module should be Some for remote fun ref");
+            assert!(
+                matches!(*m, Expr::Atom { ref value, .. } if value.as_str() == "lists"),
+                "expected Atom(lists), got {m:?}"
+            );
+            assert!(
+                matches!(*name, Expr::Atom { ref value, .. } if value.as_str() == "map"),
+                "expected Atom(map), got {name:?}"
+            );
+            assert!(
+                matches!(*arity, Expr::Integer { value: 2, .. }),
+                "expected Integer(2), got {arity:?}"
+            );
         }
         other => panic!("expected LocalFun (remote), got {other:?}"),
+    }
+}
+
+#[test]
+fn expr_variable_module_fun_ref() {
+    // {'fun', 1, {function, {var,1,'Mod'}, {atom,1,handle_call}, {integer,1,3}}}
+    // Real OTP code: `fun Mod:handle_call/3` where Mod is a variable.
+    // Previously failed with UnknownExpressionTag; now parses as LocalFun
+    // with module=Some(Var(Mod)).
+    let body = tuple(vec![
+        term_atom("function"),
+        var_expr(1, "Mod"),
+        atom_expr(1, "handle_call"),
+        integer_expr(1, 3),
+    ]);
+    let term = tuple(vec![term_atom("fun"), small_int(1), body]);
+    let expr = parse_expr(term).unwrap();
+    match expr {
+        Expr::LocalFun {
+            module,
+            name,
+            arity,
+            ..
+        } => {
+            let m = module.expect("module should be Some for variable-module fun ref");
+            assert!(
+                matches!(*m, Expr::Var { ref name, .. } if name.as_str() == "Mod"),
+                "expected Var(Mod), got {m:?}"
+            );
+            assert!(
+                matches!(*name, Expr::Atom { ref value, .. } if value.as_str() == "handle_call"),
+                "expected Atom(handle_call), got {name:?}"
+            );
+            assert!(
+                matches!(*arity, Expr::Integer { value: 3, .. }),
+                "expected Integer(3), got {arity:?}"
+            );
+        }
+        other => panic!("expected LocalFun (variable-module), got {other:?}"),
     }
 }
 

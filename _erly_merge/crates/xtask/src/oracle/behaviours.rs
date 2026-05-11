@@ -6,19 +6,15 @@
 //! `tests/fixtures/sources/` (using `erlc +debug_info`) into the same
 //! destination directory.
 //!
-//! Hand-written sources (`gen_server_callbacks.erl`, `minimal_gen_server.erl`,
-//! and `incomplete_gen_server.erl`) are committed under
+//! Hand-written sources (`minimal_gen_server.erl` and
+//! `incomplete_gen_server.erl`) are committed under
 //! `crates/rizer-behaviours/tests/fixtures/sources/` and are not overwritten
 //! by this command; only the compiled `.beam` outputs are regenerated.
 //!
-//! `gen_server_callbacks.erl` is a stripped-down behaviour module declaring
-//! the same 9 callbacks and 6-entry optional set as OTP 28 gen_server.erl.
-//! It exists because the full OTP 28 gen_server.beam contains
-//! `fun Mod:F/A` (variable-module fun reference) expressions that
-//! rizer-erl-ast does not yet decode (Expr::LocalFun.module is
-//! Option<Atom>, not Option<Box<Expr>>). The callbacks-only fixture lets
-//! rizer-behaviours' surface-extraction tests run end-to-end against a real
-//! .beam without requiring an rizer-erl-ast extension.
+//! The full OTP `gen_server.beam` is now the authoritative source for
+//! surface-extraction tests. The former `gen_server_callbacks.erl` workaround
+//! (a stripped fixture that avoided `fun Mod:F/A` variable-module expressions)
+//! is retired now that `Expr::LocalFun` carries `Box<Expr>` positions.
 
 use std::fs;
 use std::path::Path;
@@ -62,11 +58,7 @@ pub fn gen_behaviours_fixtures() -> Result<(), String> {
     }
 
     // --- 3. Compile hand-written Erlang source fixtures. ---
-    let hand_sources = [
-        "gen_server_callbacks.erl",
-        "minimal_gen_server.erl",
-        "incomplete_gen_server.erl",
-    ];
+    let hand_sources = ["minimal_gen_server.erl", "incomplete_gen_server.erl"];
     for src_name in &hand_sources {
         let src = sources_dir.join(src_name);
         if !src.exists() {

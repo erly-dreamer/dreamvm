@@ -5,34 +5,16 @@
 // entry points against the resulting Module value.
 //
 // Fixture provenance:
-//   gen_server.beam           -- copied from OTP stdlib ebin by gen-behaviours-fixtures.
-//                                NOTE: the full gen_server.beam (OTP 28) contains a
-//                                `fun Mod:handle_call/3` expression (variable-module fun
-//                                reference) in the internal server_data record constructor.
-//                                rizer-erl-ast does not yet handle Expr::LocalFun with a
-//                                variable module (module field is Option<Atom>, not an
-//                                expression). This fixture is included for completeness and
-//                                tested via the debug_gen_server_parse test below, but
-//                                surface-extraction and validation tests use the stripped
-//                                gen_server_callbacks.beam instead.
-//   gen_server_callbacks.beam -- compiled from tests/fixtures/sources/gen_server_callbacks.erl.
-//                                Declares the same 9 callbacks and optional set as OTP 28
-//                                gen_server.erl but without the internal implementation that
-//                                triggers the rizer-erl-ast limitation.
-//   supervisor.beam           -- copied from OTP stdlib ebin by gen-behaviours-fixtures
-//   minimal_gen_server.beam   -- compiled from tests/fixtures/sources/
+//   gen_server.beam            -- copied from OTP stdlib ebin by gen-behaviours-fixtures.
+//   supervisor.beam            -- copied from OTP stdlib ebin by gen-behaviours-fixtures.
+//   minimal_gen_server.beam    -- compiled from tests/fixtures/sources/
 //   incomplete_gen_server.beam -- compiled from tests/fixtures/sources/
 
 use rizer_beam_format::{DebugInfo, ParsedBeam};
 use rizer_behaviours::{FunRef, discover_behaviours, extract_callback_surface, validate};
-use rizer_erl_ast::{parse_form, parse_forms};
-use rizer_etf::Term;
+use rizer_erl_ast::parse_forms;
 
-// Path resolution: tests live in tests/, fixtures are tests/fixtures/.
-// gen_server.beam is kept for the debug test; surface tests use gen_server_callbacks.beam.
-#[allow(dead_code)]
 const GEN_SERVER_BEAM: &[u8] = include_bytes!("fixtures/gen_server.beam");
-const GEN_SERVER_CALLBACKS_BEAM: &[u8] = include_bytes!("fixtures/gen_server_callbacks.beam");
 const SUPERVISOR_BEAM: &[u8] = include_bytes!("fixtures/supervisor.beam");
 const MINIMAL_GEN_SERVER_BEAM: &[u8] = include_bytes!("fixtures/minimal_gen_server.beam");
 const INCOMPLETE_GEN_SERVER_BEAM: &[u8] = include_bytes!("fixtures/incomplete_gen_server.beam");
@@ -63,24 +45,19 @@ fn load_module(bytes: &[u8], name: &str) -> rizer_erl_ast::Module {
 // ----------------------------------------------------------------
 // gen_server surface extraction
 //
-// Tests use gen_server_callbacks.beam (compiled from
-// tests/fixtures/sources/gen_server_callbacks.erl) rather than the
-// OTP-installed gen_server.beam. Both carry the same 9 callbacks and
-// 6-entry optional set (OTP 28). The full gen_server.beam is not
-// parseable by rizer-erl-ast because it contains `fun Mod:handle_call/3`
-// expressions (variable-module external fun references) which require
-// `Expr::LocalFun.module` to be an `Option<Box<Expr>>` rather than
-// `Option<Atom>` -- a rizer-erl-ast design gap, not a rizer-behaviours
-// gap. See the debug_gen_server_forms_parse_individually test below.
+// Tests use the real OTP gen_server.beam. The full gen_server.erl
+// contains `fun Mod:handle_call/3` expressions (variable-module fun
+// references), which previously failed to parse; that gap is closed by
+// widening Expr::LocalFun to carry Box<Expr> positions.
 // ----------------------------------------------------------------
 
 #[test]
 fn gen_server_surface_callback_count() {
-    let m = load_module(GEN_SERVER_CALLBACKS_BEAM, "gen_server_callbacks");
+    let m = load_module(GEN_SERVER_BEAM, "gen_server");
     let surface = extract_callback_surface(&m);
     assert_eq!(
         surface.behaviour.as_str(),
-        "gen_server_callbacks",
+        "gen_server",
         "surface behaviour name should match module name"
     );
     // OTP 28 gen_server declares 9 callbacks:
@@ -96,7 +73,7 @@ fn gen_server_surface_callback_count() {
 
 #[test]
 fn gen_server_required_callbacks() {
-    let m = load_module(GEN_SERVER_CALLBACKS_BEAM, "gen_server_callbacks");
+    let m = load_module(GEN_SERVER_BEAM, "gen_server");
     let surface = extract_callback_surface(&m);
 
     let optional_names: Vec<&str> = surface.optional.iter().map(|fr| fr.name.as_str()).collect();
@@ -129,7 +106,7 @@ fn gen_server_required_callbacks() {
 
 #[test]
 fn gen_server_optional_callbacks() {
-    let m = load_module(GEN_SERVER_CALLBACKS_BEAM, "gen_server_callbacks");
+    let m = load_module(GEN_SERVER_BEAM, "gen_server");
     let surface = extract_callback_surface(&m);
 
     let opt_names: Vec<&str> = surface.optional.iter().map(|fr| fr.name.as_str()).collect();
@@ -182,7 +159,7 @@ fn supervisor_sole_callback_is_init() {
 
 #[test]
 fn minimal_gen_server_is_complete() {
-    let gen_server_m = load_module(GEN_SERVER_CALLBACKS_BEAM, "gen_server_callbacks");
+    let gen_server_m = load_module(GEN_SERVER_BEAM, "gen_server");
     let surface = extract_callback_surface(&gen_server_m);
 
     let impl_m = load_module(MINIMAL_GEN_SERVER_BEAM, "minimal_gen_server");
@@ -201,7 +178,7 @@ fn minimal_gen_server_is_complete() {
 
 #[test]
 fn minimal_gen_server_present_required() {
-    let gen_server_m = load_module(GEN_SERVER_CALLBACKS_BEAM, "gen_server_callbacks");
+    let gen_server_m = load_module(GEN_SERVER_BEAM, "gen_server");
     let surface = extract_callback_surface(&gen_server_m);
 
     let impl_m = load_module(MINIMAL_GEN_SERVER_BEAM, "minimal_gen_server");
@@ -235,7 +212,7 @@ fn minimal_gen_server_behaviour_declared() {
 
 #[test]
 fn incomplete_gen_server_is_not_complete() {
-    let gen_server_m = load_module(GEN_SERVER_CALLBACKS_BEAM, "gen_server_callbacks");
+    let gen_server_m = load_module(GEN_SERVER_BEAM, "gen_server");
     let surface = extract_callback_surface(&gen_server_m);
 
     let impl_m = load_module(INCOMPLETE_GEN_SERVER_BEAM, "incomplete_gen_server");
@@ -249,7 +226,7 @@ fn incomplete_gen_server_is_not_complete() {
 
 #[test]
 fn incomplete_gen_server_missing_init() {
-    let gen_server_m = load_module(GEN_SERVER_CALLBACKS_BEAM, "gen_server_callbacks");
+    let gen_server_m = load_module(GEN_SERVER_BEAM, "gen_server");
     let surface = extract_callback_surface(&gen_server_m);
 
     let impl_m = load_module(INCOMPLETE_GEN_SERVER_BEAM, "incomplete_gen_server");
@@ -264,34 +241,4 @@ fn incomplete_gen_server_missing_init() {
         "init/1 should be in missing_required; missing={:?}",
         validation.missing_required
     );
-}
-
-// Debug helper: parse each form in gen_server.beam individually to find
-// which one fails. This test is left here to help diagnose parse failures
-// if rizer-erl-ast is updated to handle new OTP constructs.
-#[test]
-#[ignore = "debug helper; not part of normal test suite"]
-fn debug_gen_server_forms_parse_individually() {
-    let parsed =
-        ParsedBeam::parse(GEN_SERVER_BEAM).expect("ParsedBeam::parse failed on gen_server.beam");
-    let dbgi = parsed
-        .dbgi()
-        .expect("no Dbgi chunk")
-        .expect("Dbgi decode error");
-    let abstract_code = match dbgi {
-        DebugInfo::Erlang { abstract_code, .. } => abstract_code,
-        other => panic!("expected DebugInfo::Erlang, got {other:?}"),
-    };
-    let forms_list = match abstract_code {
-        Term::List { elements, .. } => elements,
-        other => panic!("expected List, got {other:?}"),
-    };
-    for (i, form) in forms_list.into_iter().enumerate() {
-        match parse_form(form.clone()) {
-            Ok(_) => {}
-            Err(e) => {
-                panic!("Form {i} failed: {e} -- form: {form:?}");
-            }
-        }
-    }
 }
