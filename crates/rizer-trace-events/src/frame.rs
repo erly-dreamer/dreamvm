@@ -10,10 +10,12 @@ use crate::error::TraceError;
 
 /// One frame from the binary trace file.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Frame<'a> {
     /// Op==0: the body is `Size` bytes of ETF.
     Term {
         /// The raw ETF payload bytes, borrowed from the input.
+        #[cfg_attr(feature = "serde", serde(borrow))]
         payload: &'a [u8],
     },
     /// Op==1: a drop-count notification. No body.

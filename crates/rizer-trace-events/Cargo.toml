@@ -10,9 +10,13 @@ description = "OTP binary trace-event file reader for the rizer toolbox."
 # Sans-io per ADR 0002. No salsa per ADR 0003. Identity types from rizer-symbols
 # per ADR 0004. Surface declared in docs/crates/rizer-trace-events.md.
 
+[features]
+serde = ["dep:serde", "rizer-etf/serde", "rizer-symbols/serde"]
+
 [dependencies]
 rizer-symbols = { path = "../rizer-symbols" }
 rizer-etf = { path = "../rizer-etf" }
+serde = { workspace = true, optional = true }
 
 [dev-dependencies]
 proptest = "1"

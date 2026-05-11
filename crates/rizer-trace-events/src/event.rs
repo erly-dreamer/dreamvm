@@ -1,10 +1,13 @@
 //! Decoded trace event types.
 
+use std::fmt;
+
 use rizer_etf::Term;
-use rizer_symbols::{Atom, NodeName, Pid, Port};
+use rizer_symbols::{Atom, NodeName, Pid, Port, push_atom_name};
 
 /// A decoded trace event.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum TraceEvent {
     /// A normal `{trace, ...}` or `{trace_ts, ...}` message.
     Trace(TraceMessage),
@@ -15,7 +18,8 @@ pub enum TraceEvent {
 }
 
 /// A normal `{trace, ...}` or `{trace_ts, ...}` message.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct TraceMessage {
     /// The process or port that was traced.
     pub tracee: Tracee,
@@ -26,7 +30,8 @@ pub struct TraceMessage {
 }
 
 /// A `{seq_trace, Label, SeqInfo}` or `{seq_trace, Label, SeqInfo, Timestamp}`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SeqTraceMessage {
     /// The sequential trace label.
     pub label: SeqLabel,
@@ -37,7 +42,8 @@ pub struct SeqTraceMessage {
 }
 
 /// Either a process pid or a port.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Tracee {
     /// A process.
     Pid(Pid),
@@ -46,7 +52,8 @@ pub enum Tracee {
 }
 
 /// A timestamp as it appeared on the wire.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Timestamp {
     /// `{MegaSec, Sec, MicroSec}` -- emitted under the `timestamp` flag.
     NowStyle {
@@ -70,7 +77,8 @@ pub enum Timestamp {
 }
 
 /// Per-tag trace event payload, one variant per `erl_tracer:trace_tag()`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum TraceEventKind {
     // -- send group --
     /// `{trace, Pid, send, Msg, To}`.
@@ -317,7 +325,8 @@ pub enum TraceEventKind {
 /// structured 5-tuple, not the bare `timeout` atom.
 ///
 /// This enum encodes the result of that three-way decode.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum ReceiveMessage {
     /// Confirmed real consumption from the mailbox. Either:
     /// - the wire shape carried a 5th-element PAM Node that is NOT the
@@ -344,7 +353,8 @@ pub enum ReceiveMessage {
 }
 
 /// `M:F/A` (arity-only) or `M:F(Args)` (call group).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Mfa {
     /// The module atom.
     pub module: Atom,
@@ -355,7 +365,8 @@ pub struct Mfa {
 }
 
 /// Arity-only or args-list form of the MFA.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum MfaArgs {
     /// Arity-only form: the integer arity of the function.
     Arity(u32),
@@ -364,7 +375,8 @@ pub enum MfaArgs {
 }
 
 /// Target of a `send` or `send_to_non_existing_process` event.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum SendTarget {
     /// A live process.
     Pid(Pid),
@@ -382,7 +394,8 @@ pub enum SendTarget {
 }
 
 /// What a port was running when the `in`/`out` event fired.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum PortRunningWhat {
     /// A driver-callback atom (e.g. `command`, `output`).
     Callback(Atom),
@@ -391,7 +404,8 @@ pub enum PortRunningWhat {
 }
 
 /// Exception class from `exception_from`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum ExceptionClass {
     /// An `error` exception.
     Error,
@@ -404,7 +418,8 @@ pub enum ExceptionClass {
 }
 
 /// Heap/stack accounting from `gc_*` events.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct GcInfo {
     /// Current heap size in words.
     pub heap_size: Option<u64>,
@@ -423,22 +438,13 @@ pub struct GcInfo {
 }
 
 /// Sequential trace label.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SeqLabel(pub i64);
 
-impl std::fmt::Debug for SeqLabel {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "SeqLabel({})", self.0)
-    }
-}
-
-impl Clone for SeqLabel {
-    fn clone(&self) -> Self {
-        SeqLabel(self.0)
-    }
-}
-
 /// Body of a sequential trace event.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum SeqTraceInfo {
     /// `{send, Serial, From, To, Msg}`.
     Send {
@@ -474,7 +480,8 @@ pub enum SeqTraceInfo {
 }
 
 /// `{PreviousSerial, ThisSerial}` -- the seq_trace serial pair.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SeqSerial {
     /// The previous (incoming) serial.
     pub previous: u64,
@@ -483,7 +490,8 @@ pub struct SeqSerial {
 }
 
 /// A seq_trace From/To endpoint.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum SeqEndpoint {
     /// A process.
     Pid(Pid),
@@ -498,4 +506,129 @@ pub enum SeqEndpoint {
         /// The node.
         node: NodeName,
     },
+}
+
+// -- Display impls --
+
+impl fmt::Display for TraceEventKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Send { .. } => f.write_str("send"),
+            Self::SendToNonExistingProcess { .. } => f.write_str("send_to_non_existing_process"),
+            Self::Receive { .. } => f.write_str("receive"),
+            Self::Call { .. } => f.write_str("call"),
+            Self::ReturnTo { .. } => f.write_str("return_to"),
+            Self::ReturnFrom { .. } => f.write_str("return_from"),
+            Self::ExceptionFrom { .. } => f.write_str("exception_from"),
+            Self::Spawn { .. } => f.write_str("spawn"),
+            Self::Spawned { .. } => f.write_str("spawned"),
+            Self::Exit { .. } => f.write_str("exit"),
+            Self::Link { .. } => f.write_str("link"),
+            Self::Unlink { .. } => f.write_str("unlink"),
+            Self::GettingLinked { .. } => f.write_str("getting_linked"),
+            Self::GettingUnlinked { .. } => f.write_str("getting_unlinked"),
+            Self::Register { .. } => f.write_str("register"),
+            Self::Unregister { .. } => f.write_str("unregister"),
+            Self::PortOpen { .. } => f.write_str("open"),
+            Self::PortClosed { .. } => f.write_str("closed"),
+            Self::PortLink { .. } => f.write_str("port_link"),
+            Self::PortUnlink { .. } => f.write_str("port_unlink"),
+            Self::PortGettingLinked { .. } => f.write_str("port_getting_linked"),
+            Self::PortGettingUnlinked { .. } => f.write_str("port_getting_unlinked"),
+            Self::ProcIn { .. } => f.write_str("in"),
+            Self::ProcOut { .. } => f.write_str("out"),
+            Self::ProcInExiting { .. } => f.write_str("in_exiting"),
+            Self::ProcOutExiting { .. } => f.write_str("out_exiting"),
+            Self::ProcOutExited { .. } => f.write_str("out_exited"),
+            Self::PortIn { .. } => f.write_str("in"),
+            Self::PortOut { .. } => f.write_str("out"),
+            Self::PortInExiting { .. } => f.write_str("in_exiting"),
+            Self::PortOutExiting { .. } => f.write_str("out_exiting"),
+            Self::PortOutExited { .. } => f.write_str("out_exited"),
+            Self::GcMinorStart { .. } => f.write_str("gc_minor_start"),
+            Self::GcMinorEnd { .. } => f.write_str("gc_minor_end"),
+            Self::GcMajorStart { .. } => f.write_str("gc_major_start"),
+            Self::GcMajorEnd { .. } => f.write_str("gc_major_end"),
+        }
+    }
+}
+
+impl fmt::Display for Timestamp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NowStyle {
+                mega_seconds,
+                seconds,
+                micro_seconds,
+            } => {
+                let total_us: u64 = (*mega_seconds as u64) * 1_000_000_000_000
+                    + (*seconds as u64) * 1_000_000
+                    + (*micro_seconds as u64);
+                let secs = total_us / 1_000_000;
+                let frac = total_us % 1_000_000;
+                write!(f, "{secs}.{frac:06}")
+            }
+            Self::Monotonic(v) => write!(f, "mono({v})"),
+            Self::StrictMonotonic { monotonic, unique } => {
+                write!(f, "strict_mono({monotonic}, {unique})")
+            }
+        }
+    }
+}
+
+impl fmt::Display for Tracee {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Pid(pid) => write!(f, "{pid}"),
+            Self::Port(port) => write!(f, "{port}"),
+        }
+    }
+}
+
+impl fmt::Display for Mfa {
+    /// Format as `module:function/arity` (arity-only) or `module:function(arg1, ...)`
+    /// (args form). Atom names are properly quoted per Erlang syntax: bare where
+    /// possible, single-quoted otherwise (e.g. `'hello world':foo/1`).
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut s = String::new();
+        push_atom_name(&mut s, self.module.as_str());
+        s.push(':');
+        push_atom_name(&mut s, self.function.as_str());
+        f.write_str(&s)?;
+        match &self.arity_or_args {
+            MfaArgs::Arity(a) => write!(f, "/{a}"),
+            MfaArgs::Args(args) => {
+                f.write_str("(")?;
+                for (i, arg) in args.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "{arg:?}")?;
+                }
+                f.write_str(")")
+            }
+        }
+    }
+}
+
+impl fmt::Display for ExceptionClass {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Error => f.write_str("error"),
+            Self::Exit => f.write_str("exit"),
+            Self::Throw => f.write_str("throw"),
+            Self::Other(atom) => write!(f, "{atom}"),
+        }
+    }
+}
+
+impl fmt::Display for SendTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Pid(pid) => write!(f, "{pid}"),
+            Self::Port(port) => write!(f, "{port}"),
+            Self::RegisteredName(name) => write!(f, "{name}"),
+            Self::RegisteredOnNode { name, node } => write!(f, "{name}@{node}"),
+        }
+    }
 }

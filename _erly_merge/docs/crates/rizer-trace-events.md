@@ -498,7 +498,11 @@ conversion is needed at this layer.
 - **Trace rendering.** No `Display` for `TraceEvent` that emits
   the `dbg`-style human-readable line. Consumers wanting that
   format render their own; the typed value is the substrate
-  for rendering, not a substitute for it.
+  for rendering, not a substitute for it. Helper `Display` impls
+  are provided on constituent types (`TraceEventKind` tag-name,
+  `Timestamp` formatted, `Tracee`, `Mfa` with proper atom quoting,
+  `ExceptionClass`, `SendTarget`) so consumers can compose their
+  own line renderers without re-implementing atom quoting.
 - **File / stream I/O.** Sans-io per ADR 0002. The crate
   consumes `&[u8]`; consumers own the I/O policy. A streaming
   adapter (`rizer-trace-events-blocking` or similar) lands as
@@ -725,6 +729,16 @@ contract. Std-only plus `rizer-symbols` and `rizer-etf`. No
 salsa. No `unsafe`, no panics on user input. The crate ships
 with no logging; errors are values surfaced through
 `TraceError`.
+
+Serde is opt-in via the `serde` feature per ADR 0014. The feature
+is off by default and enables the matching feature on `rizer-etf`
+and `rizer-symbols` so embedded `Term` and identity-type values
+derive correctly. `Term` direct-derives (structural; the only
+invariant is the type's shape). Embedded identity types (`Atom`,
+`Pid`, `Port`, etc.) validate via their respective crates'
+`serde` features. `TraceError` is intentionally **not**
+serde-derived -- errors are returned at the call site, not
+persisted.
 
 ## Open questions
 
