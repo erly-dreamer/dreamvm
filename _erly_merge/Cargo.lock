@@ -1194,6 +1194,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "rizer-boot-script"
+version = "0.0.0"
+dependencies = [
+ "proptest",
+ "rizer-etf",
+ "rizer-symbols",
+ "thiserror",
+]
+
+[[package]]
 name = "rizer-callgraph"
 version = "0.0.0"
 dependencies = [
