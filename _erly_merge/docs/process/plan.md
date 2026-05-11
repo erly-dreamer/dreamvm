@@ -32,29 +32,34 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-Pilot `rizer-cprof-live` as the first of the `-prof-live`
-trio (cprof = call-count profiler; simplest of the three).
-Establish the lifecycle-wrapper template for the trio, then
-eprof-live + fprof-live build in parallel against that
-template. Single-crate per ADR 0017's lifecycle carve-out;
-sans-io codec (`rizer-cprof`) already shipped.
+Next chunk is the `rizer-sys` + `rizer-sys-live` ADR-0017
+pair (introspection over OTP `sys` module:
+`sys:get_status/1,2`, `sys:get_state/1`, `sys:log/2`,
+`sys:statistics/2`). This closes the gen_server-callback-
+process probing gap left by the eight prior BIF-query
+pairs (which cover registries -- supervisor / pg / global /
+persistent_term -- but not the gen_server inhabitants
+themselves). Roadmap row already lists it as candidate;
+buildout follows the post-cprof-live template (and the
+ADR-0017 sans-io codec + `-live` shape, since `sys` query
+surface is term-returning unlike the profilers).
 
 ## Last completed
 
-**`rizer-net-kernel` + `rizer-persistent-term` ADR-0017
-pairs shipped, plus a docs-and-discipline sweep.** Both
-pairs ship with codec + `-live` siblings, scope docs,
-realotp tests, and fresh-eyes review fixes applied. The
-sweep added Common-Pitfalls entries (format-boundary
-discipline, self-flag-is-blocker, `TermDescription` drift),
-an `etf_map_get_atom_strict` helper that distinguishes
-absent vs wrong-type field lookups (with a fix for three
-fields in `parse_get_state_reply` that previously
-misclassified non-atom values as "missing key"), and
-exemplar deferred-with-engineering-reason entries in
-`scope-and-completeness.md` (`nodes_info/0`,
-`which_child/2`). Plan.md update protocol switched to
-cap-of-one `Last completed` overwrite per chunk.
+**`-prof-live` trio shipped: `rizer-cprof-live`,
+`rizer-eprof-live`, `rizer-fprof-live` (single-crate
+lifecycle wrappers per ADR 0017's carve-out).** Pilot was
+`cprof-live` (call-count profiler, simplest); eprof and
+fprof built in parallel against that template. Fresh-eyes
+reviews surfaced 17 findings across the three; consolidated
+fix sweep landed them all, including the strategic
+promotion of fprof's `{procs, PidSpec}` from deferred to
+v0.1 in-scope (the default of tracing the ephemeral rex
+worker would have made the v0.1 surface near-useless). A
+file-handling asymmetry between eprof-live (retrieve log
+inline; bounded text) and fprof-live (leave trace file on
+remote; unbounded binary) is now cross-documented in both
+scope docs.
 
 ## Up next
 
@@ -66,21 +71,25 @@ Per-crate scope and consumer profiles live in
 Currently-active threads worth knowing about beyond the
 table:
 
-- **Phase 9.5 sequence.** Eight ADR-0017 BIF-query pairs
-  shipped (`rizer-process-info`, `rizer-system-info`,
+- **Phase 9.5 sequence.** Eight ADR-0017 BIF-query pairs +
+  three lifecycle wrappers shipped. The query pairs:
+  `rizer-process-info`, `rizer-system-info`,
   `rizer-app-runtime`, `rizer-pg`, `rizer-global`,
   `rizer-supervisor`, `rizer-net-kernel`,
-  `rizer-persistent-term`). Two deferred BIFs carry
-  documented unblock triggers: `supervisor:which_child/2`
-  (OTP-28+ only, multi-OTP CI graduation under one branch
-  or peer-floor bump under another) and
-  `net_kernel:nodes_info/0` (opaque OTP-internal
-  `net_address` record). Remaining phase-9.5 work: the
-  `-{c,e,f}prof-live` lifecycle wrappers (next, in *Now*),
-  the `rizer-sys` + `-live` query pair (newly added
-  candidate), and `rizer-crashdump-trigger` (parked
-  pending design conversation about peer crashdump
-  retrieval channel).
+  `rizer-persistent-term`. The lifecycle wrappers:
+  `rizer-trace-live`, `rizer-msacc-live`,
+  `rizer-instrument-live`, `rizer-cprof-live`,
+  `rizer-eprof-live`, `rizer-fprof-live`. Two deferred BIFs
+  carry documented unblock triggers:
+  `supervisor:which_child/2` (OTP-28+ only, multi-OTP CI
+  graduation under one branch or peer-floor bump under
+  another) and `net_kernel:nodes_info/0` (opaque
+  OTP-internal `net_address` record). Remaining phase-9.5
+  work: `rizer-sys` + `-live` (next, in *Now*),
+  `rizer-anchor` (anchor-process primitive; earns second
+  consumer), and `rizer-crashdump-trigger` (parked pending
+  design conversation about peer crashdump retrieval
+  channel).
 - **Multi-OTP fixture infrastructure** -- shared helpers
   landed; adoption is opt-in per crate via the `--otp <vsn>`
   pattern documented in `docs/stewardship/multi-otp-fixtures.md`.
@@ -215,8 +224,10 @@ questions are not duplicated here.
 
 ## Recent discoveries
 
-(empty -- the docs-and-discipline sweep distilled findings
-into CLAUDE.md Common-Pitfalls, an `etf_map_get_atom_strict`
-helper, an exemplar deferred-with-engineering-reason cluster
-in `scope-and-completeness.md`, and the new open questions
-above. Nothing left floating.)
+(empty -- the prof-live trio review findings (17 across
+three crates) were all addressed in the consolidated fix
+sweep. The strategic promotion of `fprof:trace`'s
+`{procs, PidSpec}` from deferred to in-scope, and the
+file-handling asymmetry being cross-documented between
+eprof-live and fprof-live, are now baked into the
+respective scope docs.)
