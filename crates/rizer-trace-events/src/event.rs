@@ -6,7 +6,7 @@ use rizer_etf::Term;
 use rizer_symbols::{Atom, NodeName, Pid, Port, push_atom_name};
 
 /// A decoded trace event.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum TraceEvent {
     /// A normal `{trace, ...}` or `{trace_ts, ...}` message.
@@ -18,7 +18,7 @@ pub enum TraceEvent {
 }
 
 /// A normal `{trace, ...}` or `{trace_ts, ...}` message.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct TraceMessage {
     /// The process or port that was traced.
@@ -30,7 +30,7 @@ pub struct TraceMessage {
 }
 
 /// A `{seq_trace, Label, SeqInfo}` or `{seq_trace, Label, SeqInfo, Timestamp}`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SeqTraceMessage {
     /// The sequential trace label.
@@ -42,7 +42,7 @@ pub struct SeqTraceMessage {
 }
 
 /// Either a process pid or a port.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Tracee {
     /// A process.
@@ -52,7 +52,7 @@ pub enum Tracee {
 }
 
 /// A timestamp as it appeared on the wire.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Timestamp {
     /// `{MegaSec, Sec, MicroSec}` -- emitted under the `timestamp` flag.
@@ -77,7 +77,7 @@ pub enum Timestamp {
 }
 
 /// Per-tag trace event payload, one variant per `erl_tracer:trace_tag()`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum TraceEventKind {
     // -- send group --
@@ -359,7 +359,7 @@ pub enum TraceEventKind {
 /// structured 5-tuple, not the bare `timeout` atom.
 ///
 /// This enum encodes the result of that three-way decode.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum ReceiveMessage {
     /// Confirmed real consumption from the mailbox. Either:
@@ -387,7 +387,7 @@ pub enum ReceiveMessage {
 }
 
 /// `M:F/A` (arity-only) or `M:F(Args)` (call group).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Mfa {
     /// The module atom.
@@ -399,7 +399,7 @@ pub struct Mfa {
 }
 
 /// Arity-only or args-list form of the MFA.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum MfaArgs {
     /// Arity-only form: the integer arity of the function.
@@ -409,7 +409,7 @@ pub enum MfaArgs {
 }
 
 /// Target of a `send` or `send_to_non_existing_process` event.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum SendTarget {
     /// A live process.
@@ -433,7 +433,7 @@ pub enum SendTarget {
 }
 
 /// What a port was running when the `in`/`out` event fired.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum PortRunningWhat {
     /// A driver-callback atom (e.g. `command`, `output`).
@@ -443,7 +443,7 @@ pub enum PortRunningWhat {
 }
 
 /// Exception class from `exception_from`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum ExceptionClass {
     /// An `error` exception.
@@ -460,7 +460,7 @@ pub enum ExceptionClass {
 ///
 /// Fields are lifted from the proplist emitted by `erts_process_gc_info` in
 /// `erl_gc.c:3618-3650`. All sizes are in heap words unless otherwise noted.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct GcInfo {
     /// Current (young) heap size in words (`heap_size`).
@@ -497,12 +497,12 @@ pub struct GcInfo {
 }
 
 /// Sequential trace label.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SeqLabel(pub i64);
 
 /// Body of a sequential trace event.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum SeqTraceInfo {
     /// `{send, Serial, From, To, Msg}`.
@@ -539,7 +539,7 @@ pub enum SeqTraceInfo {
 }
 
 /// `{PreviousSerial, ThisSerial}` -- the seq_trace serial pair.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SeqSerial {
     /// The previous (incoming) serial.
@@ -549,7 +549,7 @@ pub struct SeqSerial {
 }
 
 /// A seq_trace From/To endpoint.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum SeqEndpoint {
     /// A process.

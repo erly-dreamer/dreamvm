@@ -7,7 +7,7 @@
 
 use rizer_etf::Term;
 use rizer_symbols::{Atom, Pid};
-use rizer_trace_events::Timestamp;
+use rizer_trace_events::{ExceptionClass, Timestamp};
 
 use crate::error::FprofError;
 use crate::event::{FprofEvent, FprofMfa, FprofMfaArgs, GcKind};
@@ -176,6 +176,7 @@ fn parse_trace(
             term,
             SpawnDirection::Old,
         ),
+        "exception_from" => parse_exception_from(pid, payload, timestamp, frame_index, term),
         "exit" => parse_exit(pid, payload, timestamp, frame_index, term),
         _ => Ok(FprofEvent::Unknown { term: term.clone() }),
     }
@@ -388,6 +389,39 @@ fn parse_spawn(
     })
 }
 
+fn parse_exception_from(
+    pid: Pid,
+    payload: &[Term],
+    timestamp: Timestamp,
+    frame_index: usize,
+    term: &Term,
+) -> Result<FprofEvent, FprofError> {
+    // {trace_ts, Pid, exception_from, {M,F,A}, {Class, Value}, TS}
+    // After stripping the outer trace_ts/Pid/tag and the trailing
+    // timestamp, `payload` is [{M,F,A}, {Class, Value}].
+    if payload.len() != 2 {
+        return Ok(FprofEvent::Unknown { term: term.clone() });
+    }
+    let mfa = parse_mfa(&payload[0]).ok_or_else(|| FprofError::FieldShape {
+        frame_index,
+        field: "exception_from.MFA",
+        detail: format!("{:?}", payload[0]),
+    })?;
+    let (class, value) =
+        parse_exception_class_val(&payload[1]).map_err(|detail| FprofError::FieldShape {
+            frame_index,
+            field: "exception_from.class_value",
+            detail,
+        })?;
+    Ok(FprofEvent::ExceptionFrom {
+        pid,
+        mfa,
+        class,
+        value,
+        timestamp,
+    })
+}
+
 fn parse_exit(
     pid: Pid,
     payload: &[Term],
@@ -457,6 +491,27 @@ fn parse_mfa_or_args(term: &Term) -> Option<FprofMfaArgs> {
         });
     }
     None
+}
+
+/// `{Class, Value}` -> `(ExceptionClass, Term)`.
+/// Mirrors `rizer_trace_events::parse_exception_class_val` but returns
+/// a plain `String` error for embedding in `FprofError::FieldShape`.
+fn parse_exception_class_val(term: &Term) -> Result<(ExceptionClass, Term), String> {
+    match term {
+        Term::Tuple(els) if els.len() == 2 => {
+            let class = match &els[0] {
+                Term::Atom(a) => match a.as_str() {
+                    "error" => ExceptionClass::Error,
+                    "exit" => ExceptionClass::Exit,
+                    "throw" => ExceptionClass::Throw,
+                    _ => ExceptionClass::Other(a.clone()),
+                },
+                _ => return Err(format!("exception class is not an atom: {:?}", els[0])),
+            };
+            Ok((class, els[1].clone()))
+        }
+        _ => Err(format!("expected {{Class, Value}} 2-tuple, got {term:?}")),
+    }
 }
 
 /// `{cp, MFA | undefined}` -> `Option<FprofMfa>`.
@@ -801,6 +856,73 @@ mod tests {
             FprofEvent::Unknown { .. } => {}
             other => panic!("expected Unknown, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn decodes_exception_from_throw() {
+        // {trace_ts, Pid, exception_from, {m,f,1}, {throw, oops}, TS}
+        let term = Term::Tuple(vec![
+            atom("trace_ts"),
+            pid(),
+            atom("exception_from"),
+            mfa("m", "f", 1),
+            Term::Tuple(vec![atom("throw"), atom("oops")]),
+            ts(),
+        ]);
+        let ev = parse_event(term, 0).unwrap();
+        match ev {
+            FprofEvent::ExceptionFrom {
+                mfa,
+                class: rizer_trace_events::ExceptionClass::Throw,
+                ..
+            } => {
+                assert_eq!(mfa.module.as_str(), "m");
+                assert_eq!(mfa.function.as_str(), "f");
+                assert_eq!(mfa.arity, 1);
+            }
+            other => panic!("expected ExceptionFrom(Throw), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn decodes_exception_from_error() {
+        // {trace_ts, Pid, exception_from, {m,f,0}, {error, badarg}, TS}
+        let term = Term::Tuple(vec![
+            atom("trace_ts"),
+            pid(),
+            atom("exception_from"),
+            mfa("m", "f", 0),
+            Term::Tuple(vec![atom("error"), atom("badarg")]),
+            ts(),
+        ]);
+        match parse_event(term, 0).unwrap() {
+            FprofEvent::ExceptionFrom {
+                class: rizer_trace_events::ExceptionClass::Error,
+                ..
+            } => {}
+            other => panic!("expected ExceptionFrom(Error), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn exception_from_bad_class_value_errors() {
+        // {Class, Value} slot has wrong shape (not a 2-tuple)
+        let term = Term::Tuple(vec![
+            atom("trace_ts"),
+            pid(),
+            atom("exception_from"),
+            mfa("m", "f", 1),
+            atom("not_a_tuple"),
+            ts(),
+        ]);
+        let err = parse_event(term, 3).unwrap_err();
+        assert!(matches!(
+            err,
+            FprofError::FieldShape {
+                field: "exception_from.class_value",
+                ..
+            }
+        ));
     }
 
     #[test]

@@ -740,6 +740,16 @@ invariant is the type's shape). Embedded identity types (`Atom`,
 serde-derived -- errors are returned at the call site, not
 persisted.
 
+All public event types derive `Hash` (`TraceEvent`, `TraceMessage`,
+`SeqTraceMessage`, `Tracee`, `Timestamp`, `TraceEventKind`,
+`ReceiveMessage`, `Mfa`, `MfaArgs`, `SendTarget`, `PortRunningWhat`,
+`ExceptionClass`, `GcInfo`, `SeqLabel`, `SeqTraceInfo`, `SeqSerial`,
+`SeqEndpoint`). This cascades cleanly: every embedded type already
+has `Hash` -- `Term` via `EtfFloat`'s `to_bits()`-based manual impl,
+identity types (`Atom`, `Pid`, `Port`, `Ref`, `NodeName`) via their
+own derives or manual impls. `TraceError` does not derive `Hash`
+(errors are transient, not stored).
+
 ## Open questions
 
 1. **`SendTarget::RegisteredName` vs `SendTarget::Pid`
