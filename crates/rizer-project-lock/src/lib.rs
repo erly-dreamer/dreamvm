@@ -30,8 +30,8 @@
 //! because the rebar3 hash terms live in a separate second term; see the scope
 //! doc's Deferred section for the engineering reason.
 //!
-//! Layer 4 per ADR 0001 (depends on `rizer-symbols`, `rizer-etf`,
-//! `rizer-erl-term`, `rizer-source`). Sans-io per ADR 0002. No `unsafe`.
+//! Layer 4 per ADR 0001 (depends on `rizer-etf`, `rizer-erl-term`,
+//! `rizer-source`). Sans-io per ADR 0002. No `unsafe`.
 //!
 //! See `docs/crates/rizer-project-lock.md` for the full scope, performance
 //! budget, test strategy, and open questions.
@@ -50,10 +50,20 @@ pub use types::{LockedPackage, Lockfile, PackageSource};
 /// Parse raw `rebar.lock` bytes into a typed [`Lockfile`].
 ///
 /// Accepts the `file:consult/1`-shaped byte sequence that `rebar3` writes.
-/// The canonical first term is `{Vsn, [DepEntry]}` where each dep is
-/// `{Name, Source, Level}`. An optional second term (the `pkg_hash` /
-/// `pkg_hash_ext` list) is silently ignored at v0.1; `checksum_outer` and
-/// `checksum_inner` are `None` for all returned packages.
+/// Two top-level shapes are supported:
+///
+/// - The canonical versioned form `{Vsn, [DepEntry]}` (hex-only or mixed
+///   projects with `pkg_hash` / `pkg_hash_ext` attrs); `format_version` is
+///   `Some(Vsn)`.
+/// - The "beta" bare-list form `[DepEntry, ...]` (git-only, path-only, or
+///   any project without hash attrs); `format_version` is `None`. Per
+///   `rebar_config:write_lock_file/2`, rebar3 emits whichever shape its
+///   internal `NewLocks` value happens to be.
+///
+/// In both shapes each dep is `{Name, Source, Level}`. An optional second
+/// top-level term (the `pkg_hash` / `pkg_hash_ext` list) is silently
+/// ignored at v0.1; `checksum_outer` and `checksum_inner` are `None` for
+/// all returned packages.
 ///
 /// The degenerate `[].` form (empty dep list) parses to
 /// `Lockfile { format_version: None, packages: vec![] }`.
@@ -66,9 +76,11 @@ pub fn parse_rebar_lock(bytes: &[u8]) -> Result<Lockfile, LockfileError> {
 
 /// Parse raw `mix.lock` bytes into a typed [`Lockfile`].
 ///
-/// Accepts the Elixir map literal that `mix deps.get` writes. The format is
-/// `%{ "name" => {:tag, ...}, ... }`. `format_version` is always `None`
-/// (mix.lock carries no per-file version header).
+/// Accepts the Elixir map literal that `mix deps.get` writes (per
+/// `Mix.Dep.Lock.write/2`). The format is the keyword-list-style
+/// `%{ "name": {:tag, ...}, ... }` -- note the `:` separator, not `=>`.
+/// `format_version` is always `None` (mix.lock carries no per-file
+/// version header).
 ///
 /// Hex entries (`{:hex, ...}`) are decoded into [`PackageSource::Hex`] with
 /// `checksum_outer` (position 3) and `checksum_inner` (position 7) populated.

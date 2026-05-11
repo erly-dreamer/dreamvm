@@ -1796,7 +1796,6 @@ dependencies = [
  "rizer-erl-term",
  "rizer-etf",
  "rizer-source",
- "rizer-symbols",
  "thiserror",
  "tree-sitter",
 ]

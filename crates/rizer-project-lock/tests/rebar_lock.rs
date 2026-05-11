@@ -82,8 +82,10 @@ fn multiple_hex_packages() {
 
 #[test]
 fn git_package() {
+    // Per rebar_git_resource.erl, rebar3 lock-resolves git deps to the
+    // {ref, Sha} tuple form regardless of the original spec.
     let input = br#"{"1.2.0",
-[{<<"mylib">>,{git,<<"https://github.com/example/mylib.git">>,<<"abc1234">>},0}]}."#;
+[{<<"mylib">>,{git,"https://github.com/example/mylib.git",{ref,"abc1234"}},0}]}."#;
     let lf = parse_rebar_lock(input).expect("should parse");
     assert_eq!(lf.packages.len(), 1);
     match &lf.packages[0].source {
@@ -100,14 +102,36 @@ fn git_package() {
     }
 }
 
+#[test]
+fn git_package_with_branch_and_tag_tuple_shapes() {
+    // Defensively support {branch, _} and {tag, _} too -- rebar3's
+    // pre-resolution forms can technically appear in custom workflows.
+    // The wrapper tag is dropped; only the inner string surfaces.
+    let input = br#"{"1.2.0",
+[{<<"a">>,{git,"u1",{branch,"main"}},0},
+ {<<"b">>,{git,"u2",{tag,"v1.0"}},0}]}."#;
+    let lf = parse_rebar_lock(input).expect("should parse");
+    assert_eq!(lf.packages.len(), 2);
+    match &lf.packages[0].source {
+        PackageSource::Git { reference, .. } => assert_eq!(reference, "main"),
+        other => panic!("expected Git, got {other:?}"),
+    }
+    match &lf.packages[1].source {
+        PackageSource::Git { reference, .. } => assert_eq!(reference, "v1.0"),
+        other => panic!("expected Git, got {other:?}"),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // git_subdir package
 // ---------------------------------------------------------------------------
 
 #[test]
 fn git_subdir_package() {
+    // Per rebar_git_subdir_resource.erl, git_subdir locks resolve to
+    // {ref, Sha} as well.
     let input = br#"{"1.2.0",
-[{<<"plug">>,{git_subdir,<<"https://github.com/elixir-plug/plug.git">>,<<"v1.15.0">>,<<"lib">>},0}]}."#;
+[{<<"plug">>,{git_subdir,"https://github.com/elixir-plug/plug.git",{ref,"abc1234"},"lib"},0}]}."#;
     let lf = parse_rebar_lock(input).expect("should parse");
     assert_eq!(lf.packages.len(), 1);
     match &lf.packages[0].source {
@@ -116,7 +140,7 @@ fn git_subdir_package() {
             reference,
             sub_dir,
         } => {
-            assert_eq!(reference, "v1.15.0");
+            assert_eq!(reference, "abc1234");
             assert_eq!(sub_dir.as_deref(), Some("lib"));
         }
         other => panic!("expected Git with sub_dir, got {other:?}"),

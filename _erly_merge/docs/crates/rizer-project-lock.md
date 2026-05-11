@@ -42,7 +42,9 @@ References:
 - `~/github/elixir-lang/elixir/`:
   - `lib/mix/lib/mix/dep/lock.ex` -- canonical write_lock
     shape (the Elixir side reads its own output)
-  - mix.lock is an Elixir map literal `%{ "name" => Tuple, ... }`
+  - mix.lock is an Elixir map literal using keyword-list
+    syntax: `%{ "name": Tuple, ... }` (note `:` separator, not
+    `=>`). Per `Mix.Dep.Lock.write/2`.
 - Sample fixtures:
   - rebar.lock empty: `~/github/erlang/rebar3/rebar.lock`
     (literally `[].`)
@@ -103,9 +105,10 @@ pub enum PackageSource {
         package: String,
         /// Pinned version string (e.g. "1.7.10").
         version: String,
-        /// rebar3 only: the build-tool atoms like `[:mix]`
-        /// that appear in mix.lock entries are surfaced
-        /// here. None for rebar3.
+        /// mix only: the build-tool atoms like `[:mix]` /
+        /// `[:rebar3]` that appear in mix.lock entries are
+        /// surfaced here. Empty for rebar3 (rebar3 does not
+        /// encode build tools in the lock file).
         build_tools: Vec<String>,
         /// mix only: the repository identifier (default
         /// "hexpm"). None for rebar3 (rebar3 stores repo
@@ -190,6 +193,15 @@ pub enum LockfileError {
    mix.lock are compared via their `package` + `version`
    fields; the surrounding `LockedPackage` carries
    format-specific fields (`level` / `repo`) honestly.
+6. **Both rebar3 top-level shapes supported.** rebar3 emits
+   either the versioned tuple `{Vsn, [Deps]}` (hex-only or
+   mixed projects with hash attrs) or the "beta" bare-list
+   `[Deps]` (git-only, path-only, or any project without
+   hash attrs). Per `rebar_config:write_lock_file/2`, the
+   shape depends on whether `NewLocks` carries a version
+   header. Both decode to a `Lockfile`; the bare-list form
+   produces `format_version: None`, the versioned form
+   produces `format_version: Some(Vsn)`.
 
 ## Out of scope
 
@@ -260,6 +272,10 @@ pub enum LockfileError {
     `~/github/zhongwencool/observer_cli/rebar.lock`)
   - `rebar3_empty_rebar.lock` (the degenerate `[].`
     case; copy from `~/github/erlang/rebar3/rebar.lock`)
+  - `rebar3_git_deps_rebar.lock` (beta-format bare-list
+    rebar.lock with 10 git deps in `{git, Url, {ref, Sha}}`
+    shape; copy from `~/github/erlang/rebar3/apps/rebar/test/
+    rebar_unlock_SUITE_data/rebar.lock`)
   - `uniq_mix.lock` (mix.lock with multiple hex deps;
     copy from `~/github/bitwalker/uniq/mix.lock`)
   - `postgrex_mix.lock` (mix.lock with hex + transitive

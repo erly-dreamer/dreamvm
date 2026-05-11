@@ -1,12 +1,14 @@
 //! Project-lock fixtures (rizer-project-lock source corpus)
 //!
-//! Copies four lock files from external repos in `~/github/` into
+//! Copies five lock files from external repos in `~/github/` into
 //! `crates/rizer-project-lock/tests/fixtures/`. No toolchain invocation
 //! required -- the command copies text files directly.
 //!
 //! Sources:
 //! - `~/github/zhongwencool/observer_cli/rebar.lock` -> `observer_cli_rebar.lock`
 //! - `~/github/erlang/rebar3/rebar.lock`             -> `rebar3_empty_rebar.lock`
+//! - `~/github/erlang/rebar3/apps/rebar/test/rebar_unlock_SUITE_data/rebar.lock`
+//!   -> `rebar3_git_deps_rebar.lock`
 //! - `~/github/bitwalker/uniq/mix.lock`              -> `uniq_mix.lock`
 //! - `~/github/elixir-ecto/postgrex/mix.lock`        -> `postgrex_mix.lock`
 
@@ -28,6 +30,10 @@ const PROJECT_LOCK_FIXTURES: &[ProjectLockFixture] = &[
     ProjectLockFixture {
         dest_name: "rebar3_empty_rebar.lock",
         github_rel_path: "erlang/rebar3/rebar.lock",
+    },
+    ProjectLockFixture {
+        dest_name: "rebar3_git_deps_rebar.lock",
+        github_rel_path: "erlang/rebar3/apps/rebar/test/rebar_unlock_SUITE_data/rebar.lock",
     },
     ProjectLockFixture {
         dest_name: "uniq_mix.lock",

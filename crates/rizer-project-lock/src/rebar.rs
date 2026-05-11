@@ -48,15 +48,27 @@ pub fn parse_rebar_lock(bytes: &[u8]) -> Result<Lockfile, LockfileError> {
         });
     }
 
-    // First term: the lock tuple or the legacy bare-list `[].` form.
-    // rebar3 emits `[].` (an empty list) when there are no deps at all.
+    // First term: one of three shapes rebar3 writes.
+    //
+    // - `{Vsn, [DepEntry]}` -- canonical versioned format (hex-only or
+    //   mixed projects with hash attrs).
+    // - `[DepEntry, ...]` -- "beta" bare-list format (git-only, path-only,
+    //   or any non-hexpm-only project where hash attrs do not apply). Per
+    //   `rebar_config:write_lock_file/2` (`io_lib:format("~p.~n", [NewLocks])`),
+    //   the lock file is whatever shape `NewLocks` happens to be.
+    // - `[]` -- the degenerate empty case (no deps).
     let first = &terms[0];
 
-    // Handle the degenerate bare-list form `[].`
-    if matches!(first, Term::Nil) {
+    // Bare-list forms (both the empty and non-empty cases): no version
+    // header is present.
+    if let Some(dep_list) = as_proper_list(first) {
+        let mut packages = Vec::with_capacity(dep_list.len());
+        for dep in dep_list {
+            packages.push(parse_dep_entry(dep)?);
+        }
         return Ok(Lockfile {
             format_version: None,
-            packages: vec![],
+            packages,
         });
     }
 
@@ -233,9 +245,10 @@ fn parse_git_source(
         ),
     })?;
 
-    let reference = parse_string(&tuple[2]).ok_or_else(|| LockfileError::BadDepEntry {
+    let reference = parse_git_ref(&tuple[2]).ok_or_else(|| LockfileError::BadDepEntry {
         detail: format!(
-            "git source for {dep_name:?}: ref is not a binary; got {}",
+            "git source for {dep_name:?}: ref is not a binary or {{ref|tag|branch, _}} \
+             tuple; got {}",
             rizer_etf::describe_term(&tuple[2])
         ),
     })?;
@@ -304,6 +317,30 @@ fn parse_string(term: &Term) -> Option<String> {
                 })
                 .collect()
         }
+        _ => None,
+    }
+}
+
+/// Decode a git ref slot.
+///
+/// Per `rebar_git_resource.erl` (and `rebar_git_subdir_resource.erl`),
+/// rebar3 always lock-resolves git deps to `{ref, Sha}` regardless of
+/// whether the user wrote `{branch, _}`, `{tag, _}`, or just a SHA. We
+/// accept the resolved tuple form (`{ref|tag|branch, Inner}`) and the
+/// bare-binary form for completeness, returning the inner string in both
+/// cases. The wrapper tag is dropped because the locked artefact is
+/// always a fixed commit; preserving the tag would mislead consumers
+/// about whether re-resolution is needed.
+fn parse_git_ref(term: &Term) -> Option<String> {
+    if let Some(s) = parse_string(term) {
+        return Some(s);
+    }
+    let tuple = as_tuple(term)?;
+    if tuple.len() != 2 {
+        return None;
+    }
+    match &tuple[0] {
+        Term::Atom(a) if matches!(a.as_str(), "ref" | "tag" | "branch") => parse_string(&tuple[1]),
         _ => None,
     }
 }

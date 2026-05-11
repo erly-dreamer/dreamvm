@@ -50,6 +50,45 @@ fn observer_cli_rebar_fixture() {
     assert!(recon.checksum_outer.is_none());
 }
 
+#[test]
+fn rebar3_git_deps_fixture() {
+    // The rebar3 unlock test fixture is a beta-format bare-list rebar.lock
+    // (no `{Vsn, [Deps]}` wrapper) with 10 git deps, every one resolved to
+    // `{git, Url, {ref, Sha}}`. Covers BLOCKER 1 (git ref tuple) and
+    // BLOCKER 3 (bare-list top-level format).
+    let bytes = include_bytes!("fixtures/rebar3_git_deps_rebar.lock");
+    let lf = parse_rebar_lock(bytes).expect("rebar3_git_deps_rebar.lock should parse");
+
+    // Bare-list format -> no version header.
+    assert_eq!(lf.format_version, None);
+    assert_eq!(lf.packages.len(), 10);
+
+    // All ten deps must be Git sources.
+    for pkg in &lf.packages {
+        match &pkg.source {
+            PackageSource::Git { .. } => {}
+            other => panic!("expected Git for {}, got {other:?}", pkg.name),
+        }
+    }
+
+    // Spot-check the first entry: `meck` at level 3 with the resolved SHA.
+    let meck = &lf.packages[0];
+    assert_eq!(meck.name, "meck");
+    assert_eq!(meck.level, Some(3));
+    match &meck.source {
+        PackageSource::Git {
+            url,
+            reference,
+            sub_dir,
+        } => {
+            assert_eq!(url, "git://github.com/eproxus/meck");
+            assert_eq!(reference, "69664df5d0e01a0ae27efb62831d6eea45cc1cd4");
+            assert!(sub_dir.is_none());
+        }
+        other => panic!("expected Git, got {other:?}"),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // mix.lock fixtures
 // ---------------------------------------------------------------------------
