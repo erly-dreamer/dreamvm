@@ -16,7 +16,7 @@ use rizer_cluster::{
     ClusterError, ReplyParseError, TermDescription,
     app::{ChildKind, SupervisorRef},
     ets::{EtsInfoKey, EtsInfoKeys, EtsTableId, EtsTableRef},
-    process::{MonitorInfo, ProcessInfoKey, ProcessInfoKeys, ProcessPriority, ProcessStatus},
+    process::{Item, LinkTarget, MonitorTarget, ProcessInfoKeys, ProcessPriority, ProcessStatus},
     system::{StatisticsKey, StatisticsValue, SystemInfoKey, SystemInfoValue},
 };
 use rizer_etf::Term;
@@ -196,20 +196,20 @@ fn process_info_parses_undefined_for_dead_process() {
     let result = parser
         .parse(Term::Atom(atom("undefined")))
         .expect("parse undefined");
-    assert!(result.undefined);
+    assert!(result.is_none(), "dead process should decode to Ok(None)");
 }
 
 #[test]
 fn process_info_parses_status_waiting() {
     let mut rpc = test_rpc();
     let pid = test_pid();
-    let keys = ProcessInfoKeys(vec![ProcessInfoKey::Status]);
+    let keys = ProcessInfoKeys(vec![Item::Status]);
     let (_, _, parser) = rizer_cluster::process::info(&mut rpc, pid, keys).expect("info");
     let reply = make_list(vec![tuple2(
         Term::Atom(atom("status")),
         Term::Atom(atom("waiting")),
     )]);
-    let result = parser.parse(reply).expect("parse status");
+    let result = parser.parse(reply).expect("parse status").expect("alive");
     assert_eq!(result.status, Some(ProcessStatus::Waiting));
 }
 
@@ -217,13 +217,13 @@ fn process_info_parses_status_waiting() {
 fn process_info_parses_priority_normal() {
     let mut rpc = test_rpc();
     let pid = test_pid();
-    let keys = ProcessInfoKeys(vec![ProcessInfoKey::Priority]);
+    let keys = ProcessInfoKeys(vec![Item::Priority]);
     let (_, _, parser) = rizer_cluster::process::info(&mut rpc, pid, keys).expect("info");
     let reply = make_list(vec![tuple2(
         Term::Atom(atom("priority")),
         Term::Atom(atom("normal")),
     )]);
-    let result = parser.parse(reply).expect("parse priority");
+    let result = parser.parse(reply).expect("parse priority").expect("alive");
     assert_eq!(result.priority, Some(ProcessPriority::Normal));
 }
 
@@ -231,13 +231,16 @@ fn process_info_parses_priority_normal() {
 fn process_info_parses_trap_exit_false() {
     let mut rpc = test_rpc();
     let pid = test_pid();
-    let keys = ProcessInfoKeys(vec![ProcessInfoKey::TrapExit]);
+    let keys = ProcessInfoKeys(vec![Item::TrapExit]);
     let (_, _, parser) = rizer_cluster::process::info(&mut rpc, pid, keys).expect("info");
     let reply = make_list(vec![tuple2(
         Term::Atom(atom("trap_exit")),
         Term::Atom(atom("false")),
     )]);
-    let result = parser.parse(reply).expect("parse trap_exit");
+    let result = parser
+        .parse(reply)
+        .expect("parse trap_exit")
+        .expect("alive");
     assert_eq!(result.trap_exit, Some(false));
 }
 
@@ -245,10 +248,13 @@ fn process_info_parses_trap_exit_false() {
 fn process_info_parses_message_queue_len() {
     let mut rpc = test_rpc();
     let pid = test_pid();
-    let keys = ProcessInfoKeys(vec![ProcessInfoKey::MessageQueueLen]);
+    let keys = ProcessInfoKeys(vec![Item::MessageQueueLen]);
     let (_, _, parser) = rizer_cluster::process::info(&mut rpc, pid, keys).expect("info");
     let reply = make_list(vec![tuple2(Term::Atom(atom("message_queue_len")), int(42))]);
-    let result = parser.parse(reply).expect("parse message_queue_len");
+    let result = parser
+        .parse(reply)
+        .expect("parse message_queue_len")
+        .expect("alive");
     assert_eq!(result.message_queue_len, Some(42));
 }
 
@@ -256,10 +262,13 @@ fn process_info_parses_message_queue_len() {
 fn process_info_parses_reductions() {
     let mut rpc = test_rpc();
     let pid = test_pid();
-    let keys = ProcessInfoKeys(vec![ProcessInfoKey::Reductions]);
+    let keys = ProcessInfoKeys(vec![Item::Reductions]);
     let (_, _, parser) = rizer_cluster::process::info(&mut rpc, pid, keys).expect("info");
     let reply = make_list(vec![tuple2(Term::Atom(atom("reductions")), int(1000))]);
-    let result = parser.parse(reply).expect("parse reductions");
+    let result = parser
+        .parse(reply)
+        .expect("parse reductions")
+        .expect("alive");
     assert_eq!(result.reductions, Some(1000));
 }
 
@@ -268,10 +277,13 @@ fn process_info_parses_registered_name_empty_list() {
     // OTP returns `[]` when the process has no registered name.
     let mut rpc = test_rpc();
     let pid = test_pid();
-    let keys = ProcessInfoKeys(vec![ProcessInfoKey::RegisteredName]);
+    let keys = ProcessInfoKeys(vec![Item::RegisteredName]);
     let (_, _, parser) = rizer_cluster::process::info(&mut rpc, pid, keys).expect("info");
     let reply = make_list(vec![tuple2(Term::Atom(atom("registered_name")), Term::Nil)]);
-    let result = parser.parse(reply).expect("parse registered_name nil");
+    let result = parser
+        .parse(reply)
+        .expect("parse registered_name nil")
+        .expect("alive");
     assert_eq!(result.registered_name, None);
 }
 
@@ -279,13 +291,16 @@ fn process_info_parses_registered_name_empty_list() {
 fn process_info_parses_registered_name_atom() {
     let mut rpc = test_rpc();
     let pid = test_pid();
-    let keys = ProcessInfoKeys(vec![ProcessInfoKey::RegisteredName]);
+    let keys = ProcessInfoKeys(vec![Item::RegisteredName]);
     let (_, _, parser) = rizer_cluster::process::info(&mut rpc, pid, keys).expect("info");
     let reply = make_list(vec![tuple2(
         Term::Atom(atom("registered_name")),
         Term::Atom(atom("my_server")),
     )]);
-    let result = parser.parse(reply).expect("parse registered_name atom");
+    let result = parser
+        .parse(reply)
+        .expect("parse registered_name atom")
+        .expect("alive");
     assert_eq!(result.registered_name, Some(atom("my_server")));
 }
 
@@ -293,13 +308,16 @@ fn process_info_parses_registered_name_atom() {
 fn process_info_parses_group_leader() {
     let mut rpc = test_rpc();
     let pid = test_pid();
-    let keys = ProcessInfoKeys(vec![ProcessInfoKey::GroupLeader]);
+    let keys = ProcessInfoKeys(vec![Item::GroupLeader]);
     let (_, _, parser) = rizer_cluster::process::info(&mut rpc, pid.clone(), keys).expect("info");
     let reply = make_list(vec![tuple2(
         Term::Atom(atom("group_leader")),
         Term::Pid(pid.clone()),
     )]);
-    let result = parser.parse(reply).expect("parse group_leader");
+    let result = parser
+        .parse(reply)
+        .expect("parse group_leader")
+        .expect("alive");
     assert_eq!(result.group_leader, Some(pid));
 }
 
@@ -308,14 +326,17 @@ fn process_info_undefined_key_becomes_none() {
     // When OTP returns the atom `undefined` for a specific key in the proplist.
     let mut rpc = test_rpc();
     let pid = test_pid();
-    let keys = ProcessInfoKeys(vec![ProcessInfoKey::Status, ProcessInfoKey::Reductions]);
+    let keys = ProcessInfoKeys(vec![Item::Status, Item::Reductions]);
     let (_, _, parser) = rizer_cluster::process::info(&mut rpc, pid, keys).expect("info");
     // status returns `undefined` for some reason, reductions returns 0.
     let reply = make_list(vec![
         Term::Atom(atom("undefined")),
         tuple2(Term::Atom(atom("reductions")), int(0)),
     ]);
-    let result = parser.parse(reply).expect("parse with undefined key");
+    let result = parser
+        .parse(reply)
+        .expect("parse with undefined key")
+        .expect("alive");
     assert_eq!(
         result.status, None,
         "status should be None when key is undefined"
@@ -327,21 +348,21 @@ fn process_info_undefined_key_becomes_none() {
 fn process_info_parses_links() {
     let mut rpc = test_rpc();
     let pid = test_pid();
-    let keys = ProcessInfoKeys(vec![ProcessInfoKey::Links]);
+    let keys = ProcessInfoKeys(vec![Item::Links]);
     let (_, _, parser) = rizer_cluster::process::info(&mut rpc, pid.clone(), keys).expect("info");
     let reply = make_list(vec![tuple2(
         Term::Atom(atom("links")),
         make_list(vec![Term::Pid(pid.clone())]),
     )]);
-    let result = parser.parse(reply).expect("parse links");
-    assert_eq!(result.links, Some(vec![pid]));
+    let result = parser.parse(reply).expect("parse links").expect("alive");
+    assert_eq!(result.links, Some(vec![LinkTarget::Pid(pid)]));
 }
 
 #[test]
 fn process_info_parses_monitors_pid() {
     let mut rpc = test_rpc();
     let pid = test_pid();
-    let keys = ProcessInfoKeys(vec![ProcessInfoKey::Monitors]);
+    let keys = ProcessInfoKeys(vec![Item::Monitors]);
     let (_, _, parser) = rizer_cluster::process::info(&mut rpc, pid.clone(), keys).expect("info");
     let reply = make_list(vec![tuple2(
         Term::Atom(atom("monitors")),
@@ -350,15 +371,15 @@ fn process_info_parses_monitors_pid() {
             Term::Pid(pid.clone()),
         )]),
     )]);
-    let result = parser.parse(reply).expect("parse monitors");
-    assert_eq!(result.monitors, Some(vec![MonitorInfo::Pid(pid)]));
+    let result = parser.parse(reply).expect("parse monitors").expect("alive");
+    assert_eq!(result.monitors, Some(vec![MonitorTarget::Process(pid)]));
 }
 
 #[test]
 fn process_info_parses_current_function() {
     let mut rpc = test_rpc();
     let pid = test_pid();
-    let keys = ProcessInfoKeys(vec![ProcessInfoKey::CurrentFunction]);
+    let keys = ProcessInfoKeys(vec![Item::CurrentFunction]);
     let (_, _, parser) = rizer_cluster::process::info(&mut rpc, pid, keys).expect("info");
     let mfa = tuple3(
         Term::Atom(atom("erlang")),
@@ -366,7 +387,10 @@ fn process_info_parses_current_function() {
         int(3),
     );
     let reply = make_list(vec![tuple2(Term::Atom(atom("current_function")), mfa)]);
-    let result = parser.parse(reply).expect("parse current_function");
+    let result = parser
+        .parse(reply)
+        .expect("parse current_function")
+        .expect("alive");
     let mfa = result
         .current_function
         .expect("should have current_function");
@@ -379,22 +403,19 @@ fn process_info_parses_current_function() {
 fn process_info_bad_status_atom_returns_unexpected_shape() {
     let mut rpc = test_rpc();
     let pid = test_pid();
-    let keys = ProcessInfoKeys(vec![ProcessInfoKey::Status]);
+    let keys = ProcessInfoKeys(vec![Item::Status]);
     let (_, _, parser) = rizer_cluster::process::info(&mut rpc, pid, keys).expect("info");
     let reply = make_list(vec![tuple2(
         Term::Atom(atom("status")),
         Term::Atom(atom("not_a_real_status")),
     )]);
     let err = parser.parse(reply).expect_err("bad status should fail");
+    // Post-ADR-0017, the decoder lives in rizer-process-info; the
+    // context string carries the codec's call label rather than
+    // cluster's per-key string. Match the variant only.
     assert!(
-        matches!(
-            err,
-            ReplyParseError::UnexpectedShape {
-                context: "status",
-                ..
-            }
-        ),
-        "expected UnexpectedShape{{status}}, got {err:?}"
+        matches!(err, ReplyParseError::UnexpectedShape { .. }),
+        "expected UnexpectedShape, got {err:?}"
     );
 }
 

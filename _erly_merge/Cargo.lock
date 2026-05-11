@@ -1213,8 +1213,10 @@ dependencies = [
  "rizer-erldist-blocking",
  "rizer-etf",
  "rizer-otp-harness",
+ "rizer-process-info",
  "rizer-rpc",
  "rizer-symbols",
+ "rizer-system-info",
 ]
 
 [[package]]

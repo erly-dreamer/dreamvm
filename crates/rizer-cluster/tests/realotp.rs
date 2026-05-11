@@ -80,8 +80,9 @@ fn cluster_verbs_against_real_otp() {
     let info = session
         .process_info(self_pid.clone(), ProcessInfoKeys::all(), timeout)
         .expect("process_info");
-    // The process should be alive (not undefined).
-    assert!(!info.undefined, "first pid should be alive");
+    // The process should be alive (the BIF returns `Some(info)` for live
+    // processes; `None` only when the pid has exited).
+    assert!(info.is_some(), "first pid should be alive");
 
     // -----------------------------------------------------------------------
     // process::registered -- `init` and `kernel_sup` are always registered.

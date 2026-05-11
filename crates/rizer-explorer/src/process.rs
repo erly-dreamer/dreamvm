@@ -8,8 +8,8 @@ use std::io::Write;
 use rizer_cluster::{
     Session,
     process::{
-        MonitorInfo, ProcessInfo, ProcessInfoKey, ProcessInfoKeys, ProcessPriority, ProcessStatus,
-        RegisteredEntry,
+        Item, LinkTarget, MonitorBy, MonitorTarget, ProcessInfo, ProcessInfoKeys, ProcessPriority,
+        ProcessStatus, RegisteredEntry,
     },
 };
 use rizer_erldist_blocking::DistConnection;
@@ -71,12 +71,12 @@ pub fn run_info(args: &ProcessInfoArgs, stdout: &mut dyn Write, stderr: &mut dyn
             .process_info(pid, keys, rpc_timeout)
             .map_err(session_error_to_cli)?;
 
-        if info.undefined {
+        let Some(info) = info else {
             return Err(CliError::not_found(format!(
                 "process {} not found (already exited?)",
                 args.pid
             )));
-        }
+        };
 
         render_process_info(&info, stdout);
         Ok(EXIT_SUCCESS)
@@ -89,15 +89,15 @@ fn resolve_process_info_keys(keys_arg: Option<&str>) -> Result<ProcessInfoKeys, 
         None => {
             // Curated default subset.
             Ok(ProcessInfoKeys(vec![
-                ProcessInfoKey::Status,
-                ProcessInfoKey::CurrentFunction,
-                ProcessInfoKey::MessageQueueLen,
-                ProcessInfoKey::Memory,
-                ProcessInfoKey::Reductions,
-                ProcessInfoKey::RegisteredName,
-                ProcessInfoKey::GroupLeader,
-                ProcessInfoKey::TotalHeapSize,
-                ProcessInfoKey::Links,
+                Item::Status,
+                Item::CurrentFunction,
+                Item::MessageQueueLen,
+                Item::Memory,
+                Item::Reductions,
+                Item::RegisteredName,
+                Item::GroupLeader,
+                Item::TotalHeapSize,
+                Item::Links,
             ]))
         }
         Some("all") => Ok(ProcessInfoKeys::all()),
@@ -113,31 +113,31 @@ fn resolve_process_info_keys(keys_arg: Option<&str>) -> Result<ProcessInfoKeys, 
     }
 }
 
-fn parse_process_info_key(s: &str) -> Result<ProcessInfoKey, CliError> {
+fn parse_process_info_key(s: &str) -> Result<Item, CliError> {
     match s {
-        "current_function" => Ok(ProcessInfoKey::CurrentFunction),
-        "current_location" => Ok(ProcessInfoKey::CurrentLocation),
-        "current_stacktrace" => Ok(ProcessInfoKey::CurrentStacktrace),
-        "status" => Ok(ProcessInfoKey::Status),
-        "priority" => Ok(ProcessInfoKey::Priority),
-        "trap_exit" => Ok(ProcessInfoKey::TrapExit),
-        "message_queue_len" => Ok(ProcessInfoKey::MessageQueueLen),
-        "messages" => Ok(ProcessInfoKey::Messages),
-        "dictionary" => Ok(ProcessInfoKey::Dictionary),
-        "links" => Ok(ProcessInfoKey::Links),
-        "monitored_by" => Ok(ProcessInfoKey::MonitoredBy),
-        "monitors" => Ok(ProcessInfoKey::Monitors),
-        "registered_name" => Ok(ProcessInfoKey::RegisteredName),
-        "group_leader" => Ok(ProcessInfoKey::GroupLeader),
-        "total_heap_size" => Ok(ProcessInfoKey::TotalHeapSize),
-        "heap_size" => Ok(ProcessInfoKey::HeapSize),
-        "stack_size" => Ok(ProcessInfoKey::StackSize),
-        "memory" => Ok(ProcessInfoKey::Memory),
-        "garbage_collection" => Ok(ProcessInfoKey::GarbageCollection),
-        "reductions" => Ok(ProcessInfoKey::Reductions),
-        "last_calls" => Ok(ProcessInfoKey::LastCalls),
-        "trace" => Ok(ProcessInfoKey::Trace),
-        "error_handler" => Ok(ProcessInfoKey::ErrorHandler),
+        "current_function" => Ok(Item::CurrentFunction),
+        "current_location" => Ok(Item::CurrentLocation),
+        "current_stacktrace" => Ok(Item::CurrentStacktrace),
+        "status" => Ok(Item::Status),
+        "priority" => Ok(Item::Priority),
+        "trap_exit" => Ok(Item::TrapExit),
+        "message_queue_len" => Ok(Item::MessageQueueLen),
+        "messages" => Ok(Item::Messages),
+        "dictionary" => Ok(Item::Dictionary),
+        "links" => Ok(Item::Links),
+        "monitored_by" => Ok(Item::MonitoredBy),
+        "monitors" => Ok(Item::Monitors),
+        "registered_name" => Ok(Item::RegisteredName),
+        "group_leader" => Ok(Item::GroupLeader),
+        "total_heap_size" => Ok(Item::TotalHeapSize),
+        "heap_size" => Ok(Item::HeapSize),
+        "stack_size" => Ok(Item::StackSize),
+        "memory" => Ok(Item::Memory),
+        "garbage_collection" => Ok(Item::GarbageCollection),
+        "reductions" => Ok(Item::Reductions),
+        "last_calls" => Ok(Item::LastCalls),
+        "trace" => Ok(Item::Trace),
+        "error_handler" => Ok(Item::ErrorHandler),
         _ => Err(CliError::usage(format!(
             "unknown process_info key {s:?}; valid keys: \
              current_function, current_location, current_stacktrace, status, \
@@ -185,7 +185,13 @@ fn render_process_info(info: &ProcessInfo, out: &mut dyn Write) {
         if links.is_empty() {
             t.push("links", "(none)".to_owned());
         } else {
-            let formatted: Vec<String> = links.iter().map(format_pid).collect();
+            let formatted: Vec<String> = links
+                .iter()
+                .map(|l| match l {
+                    LinkTarget::Pid(p) => format_pid(p),
+                    LinkTarget::Port(p) => format!("port:{:?}", p),
+                })
+                .collect();
             t.push("links", formatted.join(", "));
         }
     }
@@ -195,11 +201,18 @@ fn render_process_info(info: &ProcessInfo, out: &mut dyn Write) {
     if let Some(trap) = info.trap_exit {
         t.push("trap_exit", trap.to_string());
     }
-    if let Some(pids) = &info.monitored_by {
-        if pids.is_empty() {
+    if let Some(entries) = &info.monitored_by {
+        if entries.is_empty() {
             t.push("monitored_by", "(none)".to_owned());
         } else {
-            let formatted: Vec<String> = pids.iter().map(format_pid).collect();
+            let formatted: Vec<String> = entries
+                .iter()
+                .map(|m| match m {
+                    MonitorBy::Pid(p) => format_pid(p),
+                    MonitorBy::Port(p) => format!("port:{:?}", p),
+                    MonitorBy::Other(t) => format!("nif:{t:?}"),
+                })
+                .collect();
             t.push("monitored_by", formatted.join(", "));
         }
     }
@@ -210,9 +223,13 @@ fn render_process_info(info: &ProcessInfo, out: &mut dyn Write) {
             let formatted: Vec<String> = monitors
                 .iter()
                 .map(|m| match m {
-                    MonitorInfo::Pid(p) => format_pid(p),
-                    MonitorInfo::Name { name, node } => {
+                    MonitorTarget::Process(p) => format_pid(p),
+                    MonitorTarget::ProcessName { name, node } => {
                         format!("{}/{}", name.as_str(), node.as_str())
+                    }
+                    MonitorTarget::Port(p) => format!("port:{:?}", p),
+                    MonitorTarget::PortName { name, node } => {
+                        format!("port:{}/{}", name.as_str(), node.as_str())
                     }
                 })
                 .collect();
@@ -220,8 +237,24 @@ fn render_process_info(info: &ProcessInfo, out: &mut dyn Write) {
         }
     }
     if let Some(gc) = &info.garbage_collection {
-        // Render each GC key-value pair on its own row.
-        for (k, v) in gc {
+        // Render each well-known GC field. Vendor / OTP-version-drift
+        // keys land in `gc.extra` (raw term).
+        if let Some(n) = gc.minor_gcs {
+            t.push("gc.minor_gcs", n.to_string());
+        }
+        if let Some(n) = gc.fullsweep_after {
+            t.push("gc.fullsweep_after", n.to_string());
+        }
+        if let Some(n) = gc.min_heap_size {
+            t.push("gc.min_heap_size", n.to_string());
+        }
+        if let Some(n) = gc.min_bin_vheap_size {
+            t.push("gc.min_bin_vheap_size", n.to_string());
+        }
+        if let Some(mhs) = &gc.max_heap_size {
+            t.push("gc.max_heap_size", format!("{mhs:?}"));
+        }
+        for (k, v) in &gc.extra {
             t.push(format!("gc.{}", k.as_str()), format!("{v:?}"));
         }
     }

@@ -22,6 +22,8 @@ rizer-erldist-blocking = { path = "../rizer-erldist-blocking", optional = true }
 # for their wire shapes. The codec siblings live at layer 4 -- no I/O dep
 # bleeds in here.
 rizer-app-runtime = { path = "../rizer-app-runtime" }
+rizer-process-info = { path = "../rizer-process-info" }
+rizer-system-info = { path = "../rizer-system-info" }
 
 [features]
 default = []

@@ -238,12 +238,15 @@ impl<'a, A: Adapter> Session<'a, A> {
     }
 
     /// Call `erlang:process_info/2` for `pid` with `keys`.
+    ///
+    /// Returns `Ok(None)` if the process has exited (the BIF replied
+    /// with the literal atom `undefined`); `Ok(Some(info))` otherwise.
     pub fn process_info(
         &mut self,
         pid: rizer_symbols::Pid,
         keys: process::ProcessInfoKeys,
         timeout: Duration,
-    ) -> Result<process::ProcessInfo, SessionError<A::Error>> {
+    ) -> Result<Option<process::ProcessInfo>, SessionError<A::Error>> {
         let (id, msg, parser) =
             process::info(self.rpc, pid, keys).map_err(SessionError::Cluster)?;
         self.drive(id, msg, parser, timeout)
