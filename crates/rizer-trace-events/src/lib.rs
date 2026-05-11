@@ -28,9 +28,9 @@ mod parse;
 
 pub use error::TraceError;
 pub use event::{
-    ExceptionClass, GcInfo, Mfa, MfaArgs, PortRunningWhat, SendTarget, SeqEndpoint, SeqLabel,
-    SeqSerial, SeqTraceInfo, SeqTraceMessage, Timestamp, TraceEvent, TraceEventKind, TraceMessage,
-    Tracee,
+    ExceptionClass, GcInfo, Mfa, MfaArgs, PortRunningWhat, ReceiveMessage, SendTarget, SeqEndpoint,
+    SeqLabel, SeqSerial, SeqTraceInfo, SeqTraceMessage, Timestamp, TraceEvent, TraceEventKind,
+    TraceMessage, Tracee,
 };
 pub use frame::{Frame, Frames};
 

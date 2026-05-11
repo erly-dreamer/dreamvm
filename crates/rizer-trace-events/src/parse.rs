@@ -5,9 +5,9 @@ use rizer_symbols::{Atom, NodeName, Pid};
 
 use crate::error::TraceError;
 use crate::event::{
-    ExceptionClass, GcInfo, Mfa, MfaArgs, PortRunningWhat, SendTarget, SeqEndpoint, SeqLabel,
-    SeqSerial, SeqTraceInfo, SeqTraceMessage, Timestamp, TraceEvent, TraceEventKind, TraceMessage,
-    Tracee,
+    ExceptionClass, GcInfo, Mfa, MfaArgs, PortRunningWhat, ReceiveMessage, SendTarget, SeqEndpoint,
+    SeqLabel, SeqSerial, SeqTraceInfo, SeqTraceMessage, Timestamp, TraceEvent, TraceEventKind,
+    TraceMessage, Tracee,
 };
 
 /// Decode a single `rizer_etf::Term` into a typed `TraceEvent`.
@@ -203,7 +203,43 @@ fn parse_tag_payload(
                     detail: "expected at least 1 payload element",
                 });
             }
-            let message = el(3).unwrap().clone();
+            let timeout_atom =
+                Term::Atom(Atom::from_utf8(b"timeout").expect("static atom 'timeout'"));
+            let clock_service_atom =
+                Term::Atom(Atom::from_utf8(b"clock_service").expect("static atom 'clock_service'"));
+            let message = match payload_len {
+                1 => {
+                    // 4-element tuple: no PAM discriminator.
+                    let msg = el(3).unwrap().clone();
+                    if msg == timeout_atom {
+                        ReceiveMessage::UndiscriminatedTimeoutAtom
+                    } else {
+                        ReceiveMessage::Consumed(msg)
+                    }
+                }
+                2 => {
+                    // 5-element tuple: PAM result is the Node element from the
+                    // match-spec head [Node, Sender, Msg]. The after-N timeout
+                    // path is uniquely identified by BOTH:
+                    //   Node == atom("clock_service") AND Msg == atom("timeout")
+                    // Using both conditions rules out clock_service-originated
+                    // time-offset monitor messages, which carry a structured
+                    // 5-tuple as Msg, not the bare timeout atom.
+                    let msg = el(3).unwrap().clone();
+                    let pam_node = el(4).unwrap().clone();
+                    if pam_node == clock_service_atom && msg == timeout_atom {
+                        ReceiveMessage::TimeoutBranch
+                    } else {
+                        ReceiveMessage::Consumed(msg)
+                    }
+                }
+                _ => {
+                    return Err(TraceError::InvalidTagPayload {
+                        tag: "receive",
+                        detail: "unexpected payload arity (expected 1 or 2 elements)",
+                    });
+                }
+            };
             Ok(TraceEventKind::Receive { message })
         }
 

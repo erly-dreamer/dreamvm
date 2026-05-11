@@ -203,14 +203,35 @@ pub enum TraceEventKind {
 
     // -- receive group --
 
-    /// `{trace, Pid, receive, Msg}`. ERTS emits this for both
-    /// real message consumption AND the `receive ... after N`
-    /// timeout branch (latter case: `message` is the atom
-    /// `timeout`). Structurally indistinguishable from `Pid !
-    /// timeout` consumption at this layer; see `docs/upstream-
-    /// issues.md` and the variant doc-comment in
-    /// `rizer-trace-events::event::TraceEventKind::Receive`.
-    Receive { message: rizer_etf::Term },
+    /// `{trace, Pid, receive, Msg}` or the 5-element form emitted
+    /// when a `receive`-flag match spec is active. The `message`
+    /// field is a typed `ReceiveMessage` that distinguishes:
+    /// confirmed mailbox consumption, confirmed after-N timeout-
+    /// branch (5th-element PAM Node == `clock_service` AND
+    /// `Msg == timeout`), and the undiscriminated `timeout`-atom
+    /// case from traces without the match-spec setup.
+    /// See `ReceiveMessage` for the full discriminator logic.
+    Receive { message: ReceiveMessage },
+
+    // after the TraceEventKind enum -- supporting type:
+
+    /// Typed classification of a `receive` trace event.
+    pub enum ReceiveMessage {
+        /// Confirmed real consumption from the mailbox. Either the
+        /// 5th-element PAM Node is not `clock_service` (or Msg is
+        /// not `timeout`), or the 4-element form carries a message
+        /// other than the literal atom `timeout`.
+        Consumed(rizer_etf::Term),
+        /// Confirmed `receive ... after N` timeout-branch. The
+        /// 5th-element PAM Node was `atom("clock_service")` AND
+        /// Msg was `atom("timeout")`. Both conditions together
+        /// uniquely identify ERTS's after-N timeout path.
+        TimeoutBranch,
+        /// 4-element wire shape with `Msg == atom("timeout")`.
+        /// Ambiguous: real `Pid ! timeout` or timeout-branch from
+        /// a trace captured without the match-spec setup.
+        UndiscriminatedTimeoutAtom,
+    }
 
     // -- call group --
 
@@ -764,25 +785,21 @@ with no logging; errors are values surfaced through
    and need to decode it themselves if they want it
    normalised. `events()` does the normalisation.
 7. **Typed discriminator for the `Receive` timeout-branch
-   case.** ERTS emits `'receive'` events for both real message
-   consumption and the `receive ... after N` timeout path
-   (latter case: `message = atom("timeout")`). v0.1 surfaces
-   both through the same `Receive { message }` variant; the
-   variant doc-comment names the ambiguity. A typed split
-   (e.g. `Receive(ReceiveKind)` where
-   `ReceiveKind = Message(Term) | TimeoutBranch`) would let
-   consumers pattern-match without a magic `Term::Atom("timeout")`
-   check, but the layer cannot reliably synthesize the
-   discriminator without `c_from`-aware match-spec data
-   (which the trace-file format does not carry). Earns its
-   place when (a) a consumer surfaces the disambiguation as
-   real friction, and (b) we have a path to populate the
-   discriminator -- likely via `rizer-trace-live` setting up
-   match specs at trace-flag-enable time and emitting a
-   distinguished marker through `message`. Until then, the
-   undiscriminated variant matches the on-the-wire shape
-   honestly. See `docs/upstream-issues.md` for the underlying
-   OTP-doc-gap analysis.
+   case.** RESOLVED. `TraceEventKind::Receive` now carries a
+   typed `ReceiveMessage` enum with three variants:
+   `Consumed(Term)`, `TimeoutBranch`, and
+   `UndiscriminatedTimeoutAtom`. The discriminator is the
+   5th-element PAM result (Node, the first match-spec head
+   element) from `[{['$1', '_', '_'], [], [{message, '$1'}]}]`
+   installed by `rizer-trace-live` when the `'receive'` flag is
+   enabled. `TimeoutBranch` requires BOTH: Node ==
+   `atom("clock_service")` AND Msg == `atom("timeout")`. Using
+   both conditions rules out the `clock_service`-originated
+   time-offset monitor messages (which carry a structured
+   5-tuple, not the bare timeout atom). The
+   `UndiscriminatedTimeoutAtom` variant handles the residual
+   4-element `{trace, Pid, 'receive', timeout}` shape from
+   captures without the match-spec setup.
 
 ## Notes on design choices
 

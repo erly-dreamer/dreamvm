@@ -89,36 +89,19 @@ pub enum TraceEventKind {
     },
 
     // -- receive group --
-    /// `{trace, Pid, receive, Msg}`.
+    /// `{trace, Pid, receive, Msg}` or the 5-element form
+    /// `{trace, Pid, receive, Msg, PAM}` emitted when a
+    /// `receive`-flag match spec is active.
     ///
-    /// **Note:** ERTS emits this event in two distinct cases that
-    /// are structurally indistinguishable at this layer:
-    ///
-    /// 1. A real message was matched and consumed from the mailbox
-    ///    (`message` is the consumed term).
-    /// 2. A `receive ... after N -> ... end` expression took its
-    ///    timeout branch (no message consumed). `message` is the
-    ///    literal atom `timeout` per
-    ///    `erts/emulator/beam/emu/msg_instrs.tab:276`
-    ///    (`trace_receive(c_p, am_clock_service, am_timeout)`).
-    ///
-    /// A sender writing the literal `timeout` atom (`Pid ! timeout`
-    /// followed by `receive timeout -> ... end`) is byte-identical
-    /// to the timeout-branch case in the standard event tuple. The
-    /// `am_clock_service` discriminator is only available to match
-    /// specs via `c_from`, not in the user-facing tuple.
-    ///
-    /// Consumers needing to distinguish the two cases either install
-    /// a `c_from`-aware match spec at trace setup, or accept the
-    /// false-positive risk for the literal-`timeout`-atom case
-    /// (rare in real protocols).
-    ///
-    /// See `docs/upstream-issues.md` for the upstream analysis.
+    /// The `message` field carries a typed `ReceiveMessage` that
+    /// distinguishes three cases: confirmed mailbox consumption,
+    /// confirmed after-N timeout-branch (5th-element PAM Node ==
+    /// `clock_service` AND `Msg == timeout`), and the undiscriminated
+    /// `timeout`-atom case from traces without the match-spec setup.
+    /// See `ReceiveMessage` for the full discriminator logic.
     Receive {
-        /// The message received from the mailbox, OR the literal
-        /// atom `timeout` for a `receive ... after N` timeout
-        /// branch. See the variant doc-comment for disambiguation.
-        message: Term,
+        /// Typed receive classification. See `ReceiveMessage`.
+        message: ReceiveMessage,
     },
 
     // -- call group --
@@ -313,6 +296,51 @@ pub enum TraceEventKind {
         /// Heap/stack accounting at the end of major GC.
         info: GcInfo,
     },
+}
+
+/// Typed classification of a `receive` trace event.
+///
+/// ERTS emits `'receive'` events for both real mailbox consumption and the
+/// `receive ... after N` timeout branch. Without a discriminator the two are
+/// structurally ambiguous when `Msg == timeout`.
+///
+/// A match spec installed by `rizer-trace-live` when the `'receive'` flag is
+/// enabled binds the Node element of the match-spec head `[Node, Sender, Msg]`
+/// and emits it as the 5th-element PAM result:
+/// `[{['$1', '_', '_'], [], [{message, '$1'}]}]`.
+///
+/// The reliable discriminator is **both** conditions together:
+/// `Node == atom("clock_service") AND Msg == atom("timeout")`.
+/// `clock_service` is the ERTS-internal origin for the after-N timeout path;
+/// it is distinct from any real node name. `Msg == timeout` additionally rules
+/// out `clock_service`-originated time-offset monitor messages, which carry a
+/// structured 5-tuple, not the bare `timeout` atom.
+///
+/// This enum encodes the result of that three-way decode.
+#[derive(Debug, Clone)]
+pub enum ReceiveMessage {
+    /// Confirmed real consumption from the mailbox. Either:
+    /// - the wire shape carried a 5th-element PAM Node that is NOT the
+    ///   literal atom `clock_service` combined with `Msg == timeout`
+    ///   (match-spec discriminator confirmed real consumption), OR
+    /// - the wire shape was 4-element (no discriminator) and the
+    ///   message is anything other than the literal atom `timeout`
+    ///   (unambiguous by construction -- the timeout-branch always
+    ///   emits the atom `timeout`).
+    Consumed(Term),
+
+    /// Confirmed `receive ... after N` timeout-branch fired. The wire
+    /// shape carried a 5th-element PAM Node of `atom("clock_service")` AND
+    /// `Msg == atom("timeout")`. Both conditions together uniquely identify
+    /// ERTS's after-N timeout path. No message was consumed from the mailbox.
+    TimeoutBranch,
+
+    /// Wire shape was `{trace, Pid, 'receive', timeout}` with no
+    /// 5th-element discriminator. Fundamentally ambiguous: either a real
+    /// `Pid ! timeout` consumption from a trace captured without the
+    /// match-spec setup, OR an after-N timeout branch. Consumer applies
+    /// policy (e.g. count separately, treat as timeout).
+    UndiscriminatedTimeoutAtom,
 }
 
 /// `M:F/A` (arity-only) or `M:F(Args)` (call group).

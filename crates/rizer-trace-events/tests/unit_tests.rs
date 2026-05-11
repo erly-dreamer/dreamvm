@@ -2,7 +2,9 @@
 
 use rizer_etf::{BigInt, Sign, Term};
 use rizer_symbols::{Atom, Pid};
-use rizer_trace_events::{TraceError, TraceEvent, TraceEventKind, Tracee, frames, parse_event};
+use rizer_trace_events::{
+    ReceiveMessage, TraceError, TraceEvent, TraceEventKind, Tracee, frames, parse_event,
+};
 use std::str::FromStr;
 
 // ---------------------------------------------------------------------------
@@ -262,17 +264,135 @@ fn happy_send() {
 }
 
 // ---------------------------------------------------------------------------
-// Happy-path: receive
+// Receive: ReceiveMessage variants
 // ---------------------------------------------------------------------------
 
+// 1. 4-element, non-timeout msg -> Consumed.
 #[test]
-fn happy_receive() {
-    let t = tuple(vec![atom("trace"), pid_term(), atom("receive"), atom("ok")]);
+fn receive_4el_non_timeout_is_consumed() {
+    let t = tuple(vec![
+        atom("trace"),
+        pid_term(),
+        atom("receive"),
+        atom("real_msg"),
+    ]);
     let ev = parse_event(t).unwrap();
-    assert!(matches!(
-        ev,
-        TraceEvent::Trace(ref m) if matches!(m.event, TraceEventKind::Receive { .. })
-    ));
+    match ev {
+        TraceEvent::Trace(ref m) => match &m.event {
+            TraceEventKind::Receive {
+                message: ReceiveMessage::Consumed(inner),
+            } => {
+                assert_eq!(
+                    *inner,
+                    Term::Atom(rizer_symbols::Atom::from_str("real_msg").unwrap())
+                );
+            }
+            other => panic!("expected Consumed, got {other:?}"),
+        },
+        other => panic!("expected Trace, got {other:?}"),
+    }
+}
+
+// 2. 4-element, msg == atom("timeout") -> UndiscriminatedTimeoutAtom.
+#[test]
+fn receive_4el_timeout_atom_is_undiscriminated() {
+    let t = tuple(vec![
+        atom("trace"),
+        pid_term(),
+        atom("receive"),
+        atom("timeout"),
+    ]);
+    let ev = parse_event(t).unwrap();
+    assert!(
+        matches!(
+            ev,
+            TraceEvent::Trace(ref m)
+                if matches!(m.event, TraceEventKind::Receive {
+                    message: ReceiveMessage::UndiscriminatedTimeoutAtom
+                })
+        ),
+        "expected UndiscriminatedTimeoutAtom, got {ev:?}"
+    );
+}
+
+// 3. 5-element, msg = real_msg, PAM Node = nonode@nohost -> Consumed.
+// Node is a real node name, not clock_service.
+#[test]
+fn receive_5el_real_node_pam_is_consumed() {
+    let t = tuple(vec![
+        atom("trace"),
+        pid_term(),
+        atom("receive"),
+        atom("real_msg"),
+        atom("nonode@nohost"), // PAM Node: real node name
+    ]);
+    let ev = parse_event(t).unwrap();
+    assert!(
+        matches!(
+            ev,
+            TraceEvent::Trace(ref m)
+                if matches!(
+                    m.event,
+                    TraceEventKind::Receive {
+                        message: ReceiveMessage::Consumed(_)
+                    }
+                )
+        ),
+        "expected Consumed, got {ev:?}"
+    );
+}
+
+// 4. 5-element, msg = atom("timeout"), PAM Node = atom("clock_service") -> TimeoutBranch.
+// Both conditions: Node == clock_service AND Msg == timeout uniquely identify
+// the after-N timeout path.
+#[test]
+fn receive_5el_clock_service_and_timeout_is_timeout_branch() {
+    let t = tuple(vec![
+        atom("trace"),
+        pid_term(),
+        atom("receive"),
+        atom("timeout"),
+        atom("clock_service"), // PAM Node: ERTS-internal clock_service origin
+    ]);
+    let ev = parse_event(t).unwrap();
+    assert!(
+        matches!(
+            ev,
+            TraceEvent::Trace(ref m)
+                if matches!(m.event, TraceEventKind::Receive {
+                    message: ReceiveMessage::TimeoutBranch
+                })
+        ),
+        "expected TimeoutBranch, got {ev:?}"
+    );
+}
+
+// 5. 5-element, msg = atom("timeout"), PAM Node = real node -> Consumed(timeout).
+// Real `Pid ! timeout` send; Node is not clock_service so condition fails.
+#[test]
+fn receive_5el_real_node_pam_timeout_msg_is_consumed() {
+    let t = tuple(vec![
+        atom("trace"),
+        pid_term(),
+        atom("receive"),
+        atom("timeout"),
+        atom("nonode@nohost"), // PAM Node: real node name, not clock_service
+    ]);
+    let ev = parse_event(t).unwrap();
+    match ev {
+        TraceEvent::Trace(ref m) => match &m.event {
+            TraceEventKind::Receive {
+                message: ReceiveMessage::Consumed(inner),
+            } => {
+                assert_eq!(
+                    *inner,
+                    Term::Atom(rizer_symbols::Atom::from_str("timeout").unwrap())
+                );
+            }
+            other => panic!("expected Consumed(timeout), got {other:?}"),
+        },
+        other => panic!("expected Trace, got {other:?}"),
+    }
 }
 
 // ---------------------------------------------------------------------------
