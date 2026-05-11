@@ -52,7 +52,15 @@ pub enum Tracee {
 }
 
 /// A timestamp as it appeared on the wire.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+///
+/// The three variants correspond to the three timestamp flags of
+/// `erlang:trace/3`. Cross-variant comparison is not defined (the
+/// units and epochs differ), so `PartialOrd`/`Ord` order same-variant
+/// values only; the derived impl orders enum variants by declaration
+/// order (NowStyle < Monotonic < StrictMonotonic) for collections that
+/// need a total order, but mixing variants in a single sorted set is
+/// generally a consumer bug.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Timestamp {
     /// `{MegaSec, Sec, MicroSec}` -- emitted under the `timestamp` flag.
@@ -74,6 +82,65 @@ pub enum Timestamp {
         /// Strictly monotonic unique integer.
         unique: i64,
     },
+}
+
+impl Timestamp {
+    /// Compute the signed delta from `self` to `later`, in the same units as
+    /// the source variant.
+    ///
+    /// The returned `i64` is in the **native unit of the variant**:
+    ///
+    /// - `NowStyle`: microseconds since the Unix epoch (computed as
+    ///   `mega_seconds * 1_000_000_000_000 + seconds * 1_000_000 + micro_seconds`,
+    ///   cast to `i64`; see note on overflow below).
+    /// - `Monotonic`: native time units as returned by
+    ///   `erlang:system_info(time_unit)` on the originating VM. On Linux this
+    ///   is typically nanoseconds but is **not guaranteed** -- the caller must
+    ///   resolve the unit via `TimestampUnit::NativeMonotonic` and a
+    ///   recording-time annotation.
+    /// - `StrictMonotonic`: same native time units as `Monotonic`; the
+    ///   `unique` suffix is ignored for delta purposes.
+    ///
+    /// Returns `None` when `self` and `later` are different variants (they are
+    /// not comparable: different units, different epochs).
+    ///
+    /// Negative results are valid when `later` is before `self`.
+    ///
+    /// ## NowStyle overflow note
+    ///
+    /// `mega_seconds * 1_000_000_000_000` as `i64` is safe for any `u32`
+    /// mega-seconds value: the maximum representable mega-seconds for an `i64`
+    /// microsecond epoch is ~9_223_372 (year ~2262); real OTP traces are far
+    /// below that. Overflow would only occur for timestamps beyond year 2262.
+    pub fn delta_to(&self, later: &Timestamp) -> Option<i64> {
+        match (self, later) {
+            (
+                Timestamp::NowStyle {
+                    mega_seconds: ma,
+                    seconds: sa,
+                    micro_seconds: ua,
+                },
+                Timestamp::NowStyle {
+                    mega_seconds: mb,
+                    seconds: sb,
+                    micro_seconds: ub,
+                },
+            ) => {
+                let to_us = |mega: u32, sec: u32, micro: u32| -> i64 {
+                    (mega as i64) * 1_000_000_000_000_i64
+                        + (sec as i64) * 1_000_000_i64
+                        + (micro as i64)
+                };
+                Some(to_us(*mb, *sb, *ub) - to_us(*ma, *sa, *ua))
+            }
+            (Timestamp::Monotonic(a), Timestamp::Monotonic(b)) => Some(b - a),
+            (
+                Timestamp::StrictMonotonic { monotonic: a, .. },
+                Timestamp::StrictMonotonic { monotonic: b, .. },
+            ) => Some(b - a),
+            _ => None,
+        }
+    }
 }
 
 /// Per-tag trace event payload, one variant per `erl_tracer:trace_tag()`.

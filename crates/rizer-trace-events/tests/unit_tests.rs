@@ -692,6 +692,192 @@ fn happy_exception_from() {
 }
 
 // ---------------------------------------------------------------------------
+// Timestamp::delta_to
+// ---------------------------------------------------------------------------
+
+use rizer_trace_events::Timestamp;
+
+#[test]
+fn delta_to_now_style_positive() {
+    let a = Timestamp::NowStyle {
+        mega_seconds: 0,
+        seconds: 1,
+        micro_seconds: 0,
+    };
+    let b = Timestamp::NowStyle {
+        mega_seconds: 0,
+        seconds: 1,
+        micro_seconds: 500,
+    };
+    assert_eq!(a.delta_to(&b), Some(500));
+}
+
+#[test]
+fn delta_to_now_style_negative() {
+    let a = Timestamp::NowStyle {
+        mega_seconds: 0,
+        seconds: 1,
+        micro_seconds: 500,
+    };
+    let b = Timestamp::NowStyle {
+        mega_seconds: 0,
+        seconds: 1,
+        micro_seconds: 0,
+    };
+    assert_eq!(a.delta_to(&b), Some(-500));
+}
+
+#[test]
+fn delta_to_now_style_zero() {
+    let a = Timestamp::NowStyle {
+        mega_seconds: 1,
+        seconds: 2,
+        micro_seconds: 3,
+    };
+    assert_eq!(a.delta_to(&a), Some(0));
+}
+
+#[test]
+fn delta_to_now_style_large_micro_seconds_crossing_second() {
+    // a = 0 mega, 1 sec, 999_999 us  -- just under the second boundary
+    // b = 0 mega, 2 sec, 0 us        -- just over; delta should be 1 us
+    let a = Timestamp::NowStyle {
+        mega_seconds: 0,
+        seconds: 1,
+        micro_seconds: 999_999,
+    };
+    let b = Timestamp::NowStyle {
+        mega_seconds: 0,
+        seconds: 2,
+        micro_seconds: 0,
+    };
+    assert_eq!(a.delta_to(&b), Some(1));
+}
+
+#[test]
+fn delta_to_now_style_mega_seconds_boundary() {
+    // 1 mega-second = 1_000_000 seconds = 1_000_000_000_000 us
+    let a = Timestamp::NowStyle {
+        mega_seconds: 0,
+        seconds: 0,
+        micro_seconds: 0,
+    };
+    let b = Timestamp::NowStyle {
+        mega_seconds: 1,
+        seconds: 0,
+        micro_seconds: 0,
+    };
+    assert_eq!(a.delta_to(&b), Some(1_000_000_000_000_i64));
+}
+
+#[test]
+fn delta_to_monotonic_positive() {
+    let a = Timestamp::Monotonic(1000);
+    let b = Timestamp::Monotonic(2500);
+    assert_eq!(a.delta_to(&b), Some(1500));
+}
+
+#[test]
+fn delta_to_monotonic_negative() {
+    let a = Timestamp::Monotonic(2500);
+    let b = Timestamp::Monotonic(1000);
+    assert_eq!(a.delta_to(&b), Some(-1500));
+}
+
+#[test]
+fn delta_to_monotonic_zero() {
+    let a = Timestamp::Monotonic(42);
+    assert_eq!(a.delta_to(&a), Some(0));
+}
+
+#[test]
+fn delta_to_strict_monotonic_uses_monotonic_field() {
+    let a = Timestamp::StrictMonotonic {
+        monotonic: 100,
+        unique: 1,
+    };
+    let b = Timestamp::StrictMonotonic {
+        monotonic: 200,
+        unique: 99,
+    };
+    // unique suffix is irrelevant to the time delta
+    assert_eq!(a.delta_to(&b), Some(100));
+}
+
+#[test]
+fn delta_to_strict_monotonic_negative() {
+    let a = Timestamp::StrictMonotonic {
+        monotonic: 500,
+        unique: 10,
+    };
+    let b = Timestamp::StrictMonotonic {
+        monotonic: 300,
+        unique: 20,
+    };
+    assert_eq!(a.delta_to(&b), Some(-200));
+}
+
+#[test]
+fn delta_to_cross_variant_returns_none() {
+    let now = Timestamp::NowStyle {
+        mega_seconds: 0,
+        seconds: 0,
+        micro_seconds: 0,
+    };
+    let mono = Timestamp::Monotonic(0);
+    let strict = Timestamp::StrictMonotonic {
+        monotonic: 0,
+        unique: 0,
+    };
+
+    assert_eq!(now.delta_to(&mono), None);
+    assert_eq!(now.delta_to(&strict), None);
+    assert_eq!(mono.delta_to(&now), None);
+    assert_eq!(mono.delta_to(&strict), None);
+    assert_eq!(strict.delta_to(&now), None);
+    assert_eq!(strict.delta_to(&mono), None);
+}
+
+// ---------------------------------------------------------------------------
+// Timestamp::Ord (same-variant ordering)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn timestamp_ord_now_style() {
+    let earlier = Timestamp::NowStyle {
+        mega_seconds: 0,
+        seconds: 1,
+        micro_seconds: 0,
+    };
+    let later = Timestamp::NowStyle {
+        mega_seconds: 0,
+        seconds: 1,
+        micro_seconds: 500,
+    };
+    assert!(earlier < later);
+    assert!(later > earlier);
+}
+
+#[test]
+fn timestamp_ord_monotonic() {
+    assert!(Timestamp::Monotonic(10) < Timestamp::Monotonic(20));
+    assert!(Timestamp::Monotonic(20) > Timestamp::Monotonic(10));
+}
+
+#[test]
+fn timestamp_ord_strict_monotonic() {
+    let a = Timestamp::StrictMonotonic {
+        monotonic: 100,
+        unique: 1,
+    };
+    let b = Timestamp::StrictMonotonic {
+        monotonic: 200,
+        unique: 1,
+    };
+    assert!(a < b);
+}
+
+// ---------------------------------------------------------------------------
 // BigInt in timestamp
 // ---------------------------------------------------------------------------
 

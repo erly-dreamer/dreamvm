@@ -750,6 +750,21 @@ identity types (`Atom`, `Pid`, `Port`, `Ref`, `NodeName`) via their
 own derives or manual impls. `TraceError` does not derive `Hash`
 (errors are transient, not stored).
 
+`Timestamp` additionally derives `PartialOrd` and `Ord`. Since the
+three variants are not cross-comparable (different units, different
+epochs), the `Ord` impl is primarily useful for same-variant
+ordering inside sorted collections; mixing variants in a sorted set
+is a consumer bug. The variant order is by declaration
+(NowStyle < Monotonic < StrictMonotonic).
+
+`Timestamp::delta_to(&self, later: &Timestamp) -> Option<i64>`:
+returns the signed delta in the same units as the source variant
+(microseconds for `NowStyle`, native time units for `Monotonic` and
+`StrictMonotonic`). Returns `None` when `self` and `later` are
+different variants. Negative results are valid when `later` is before
+`self`. See `TimestampUnit` for the conversion helpers that turn a
+delta into a portable unit.
+
 ## Open questions
 
 1. **`SendTarget::RegisteredName` vs `SendTarget::Pid`
