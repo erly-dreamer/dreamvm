@@ -103,14 +103,12 @@ Notes:
   non-Gleam-module MFAs use `:`. Gleam-module MFAs in the Gleam dialect use
   `.` with the slash-joined module name (`mod/sub.f/1`). This applies to both
   `dialect.function(&FunctionRef)` and `dialect.mfa(&Mfa)`.
-- **Mfa Erlang-dialect output is byte-equal to `Mfa::Display`.** Both use
-  `push_atom_name` on module and function atoms. Note that Elixir module atoms
-  (e.g. `Elixir.Foo.Bar`) start with uppercase and therefore get single-quoted
-  by `push_atom_name` in Erlang dialect: `'Elixir.Foo.Bar':baz/0`. This
-  differs from `dialect.function(&FunctionRef)` where `module_fmt` renders the
-  BEAM atom verbatim without quoting; the two methods are not byte-equal for
-  Elixir modules. The `mfa` method uses `Mfa::Display`-compatible quoting as
-  the correct behaviour for an `Atom`-typed module field.
+- **Erlang-dialect rendering uses `push_atom_name` quoting consistently across
+  all formatter methods**, matching the OTP shell's behaviour. Elixir module
+  atoms (e.g. `Elixir.Foo.Bar`) start with uppercase and therefore get
+  single-quoted: `'Elixir.Foo.Bar':baz/0`. Both `dialect.function(&FunctionRef)`
+  and `dialect.mfa(&Mfa)` produce byte-equal output for equivalent inputs;
+  `Mfa::Display` is also byte-equal to `dialect.mfa` in Erlang dialect.
 - **Mfa module classification** uses `ModuleRef::from_atom` at format time.
   `Mfa` carries only an `Atom` for the module field; the dialect formatter
   classifies it on the fly (Erlang / Elixir / Gleam) to apply the appropriate

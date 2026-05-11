@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use rizer_symbols::{FunctionRef, ModuleRef};
+use rizer_symbols::{FunctionRef, ModuleRef, push_atom_name};
 
 use crate::{Dialect, module_fmt};
 
@@ -14,9 +14,24 @@ pub(crate) fn fmt_function(
 ) -> fmt::Result {
     match dialect {
         Dialect::Erlang => {
-            // Canonical OTP MFA form: `module:name/arity`.
-            module_fmt::fmt_module(f, dialect, func.module())?;
-            write!(f, ":{}/{}", func.name(), func.arity())
+            // Canonical OTP MFA form: `module:name/arity` with `push_atom_name`
+            // quoting on both atoms -- byte-equal to `dialect.mfa` for equivalent
+            // inputs and consistent with the OTP shell's quoting convention.
+            let module_atom = func.module().to_atom();
+            let module_str = match &module_atom {
+                Ok(a) => a.as_str().to_owned(),
+                Err(_) => {
+                    // to_atom() only fails for ModuleRef variants whose atom
+                    // representation is unambiguous; this path is unreachable in
+                    // practice for well-formed ModuleRef values.
+                    return Err(fmt::Error);
+                }
+            };
+            let mut s = String::new();
+            push_atom_name(&mut s, &module_str);
+            s.push(':');
+            push_atom_name(&mut s, func.name().as_str());
+            write!(f, "{}/{}", s, func.arity())
         }
         Dialect::Elixir => {
             // Elixir MFA convention: `Module.function/arity` (dot, not colon).

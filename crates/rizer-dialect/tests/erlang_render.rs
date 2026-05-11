@@ -103,8 +103,10 @@ fn erlang_mfa_erlang_module() {
 
 #[test]
 fn erlang_mfa_elixir_module() {
+    // Elixir module atoms start with uppercase so `push_atom_name` single-quotes
+    // them: `'Elixir.Foo.Bar':baz/0`.  Matches OTP-shell quoting convention.
     let f = FunctionRef::new(ModuleRef::elixir(&["Foo", "Bar"]), atom("baz"), 0);
-    assert_eq!(erl().function(&f).to_string(), "Elixir.Foo.Bar:baz/0");
+    assert_eq!(erl().function(&f).to_string(), "'Elixir.Foo.Bar':baz/0");
 }
 
 #[test]
@@ -177,6 +179,50 @@ fn erlang_mfa_byte_equal_to_mfa_display() {
 
     let m4 = mfa("mod", "odd name", 0);
     assert_eq!(erl().mfa(&m4).to_string(), format!("{}", m4));
+}
+
+// ---------------------------------------------------------------------------
+// dialect.function / dialect.mfa alignment
+// ---------------------------------------------------------------------------
+
+#[test]
+fn erlang_function_and_mfa_byte_equal_for_erlang_module() {
+    // For Erlang modules, dialect.function and dialect.mfa must produce
+    // identical output so callers can use either interchangeably.
+    let fr = FunctionRef::new(ModuleRef::Erlang(atom("lists")), atom("reverse"), 1);
+    let m = mfa("lists", "reverse", 1);
+    assert_eq!(
+        erl().function(&fr).to_string(),
+        erl().mfa(&m).to_string(),
+        "Erlang module: function and mfa rendering must be byte-equal"
+    );
+}
+
+#[test]
+fn erlang_function_and_mfa_byte_equal_for_elixir_module() {
+    // For Elixir modules, dialect.function (via FunctionRef) and dialect.mfa
+    // (via Mfa with the BEAM atom) must produce identical output.
+    // Both should yield `'Elixir.Foo.Bar':baz/0`.
+    let fr = FunctionRef::new(ModuleRef::elixir(&["Foo", "Bar"]), atom("baz"), 0);
+    let m = mfa("Elixir.Foo.Bar", "baz", 0);
+    assert_eq!(
+        erl().function(&fr).to_string(),
+        erl().mfa(&m).to_string(),
+        "Elixir module: function and mfa rendering must be byte-equal"
+    );
+}
+
+#[test]
+fn erlang_function_and_mfa_byte_equal_for_gleam_module() {
+    // `mod@sub` is a valid bare atom (`@` is a continuation character per
+    // erl_scan rules) so no quoting is added; both paths yield `mod@sub:init/1`.
+    let fr = FunctionRef::new(ModuleRef::gleam(&["mod", "sub"]), atom("init"), 1);
+    let m = mfa("mod@sub", "init", 1);
+    assert_eq!(
+        erl().function(&fr).to_string(),
+        erl().mfa(&m).to_string(),
+        "Gleam module: function and mfa rendering must be byte-equal"
+    );
 }
 
 // ---------------------------------------------------------------------------
