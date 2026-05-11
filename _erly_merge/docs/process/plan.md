@@ -50,10 +50,6 @@ representation paralleling rizer-erl-ast), or one of
 the parked phase-9.5 items if their unblock triggers
 have fired.
 
-(Session paused at this point per maintainer request
-after rizer-edoc landed. The next agent picks up cold
-from this Now item.)
-
 ## Last completed
 
 **`rizer-edoc` shipped (Phase 8 scanner crate).**
@@ -221,24 +217,33 @@ questions are not duplicated here.
 
 ## Recent discoveries
 
-(empty -- the rizer-edoc review findings (2 BLOCKERs +
-4 POLISH plus the implementer-caught OTP-fidelity bonus)
-all landed. Two findings worth promoting:
+(empty -- the post-edoc work cleared:
 
-(1) **OTP 27+ has migrated stdlib modules from `%% @doc`
-to `-doc(...)` attributes.** lists.erl and gen_server.erl
-in OTP 27+ contain ZERO legacy EDoc tags; the migration
-to `-doc` is real and broad. A `rizer-doc-attribute`
-sibling crate over `Form::WildAttribute { name: "doc" /
-"moduledoc", value, .. }` is the natural follow-on for
-unified-doc reading; lands when a tool builder needs
-both formats at once.
+- Knockout sweep (pkg_hash parsing in rizer-project-lock;
+  hand-rolled comprehensive_edoc.erl replacing the
+  external recon dep; `cargo xtask check-roadmap-status`
+  mechanical gate; cached-sync OTP-fixture infrastructure;
+  `rizer-erl-ast::Expr::LocalFun` widening + rizer-
+  behaviours fixture cleanup) -- all landed.
 
-(2) **Bare `TODO:` at line start is a real OTP EDoc
-shorthand** (per `edoc_tags.erl` line 142, not just
-`@TODO`). The first impl missed it; the fix sweep
-implements it verbatim. The lesson generalises: when a
-scope doc cites an OTP file by line range, walking the
-range to inventory ALL pattern-match arms (not just the
-ones the scope doc happens to mention) catches this
-class of omission.)
+- Receive-trace footgun investigation: confirmed OTP's
+  after-N timeout-branch emits identical `'receive'` events
+  to real `timeout` consumption (since OTP 21, not a 28
+  regression). Absorbed into the foundation:
+  `rizer-trace-events::ReceiveMessage` is now a typed
+  3-variant enum (`Consumed` / `TimeoutBranch` /
+  `UndiscriminatedTimeoutAtom`); `rizer-trace-live`
+  auto-installs a bind-Node match spec when the `'receive'`
+  flag is enabled so the decoder classifies on
+  `Node == clock_service AND Msg == atom("timeout")`.
+  100% precise when our match-spec is installed, explicit
+  ambiguity preserved by type otherwise. No "likely"
+  anywhere in the public surface.
+
+- Two new project-wide collection docs landed:
+  `docs/upstream-issues.md` (outward-facing -- things to
+  file with upstream) gained the receive-trace entry;
+  `docs/upstream-footguns.md` (new; inward-facing audit
+  checklist) seeded with 11 entries from this development
+  arc. AGENTS.md and ecosystem-citizenship.md cross-
+  reference both.)
