@@ -5,8 +5,11 @@
 //!
 //! - First (always present): `{Vsn :: string(), [DepEntry]}`
 //!   where each `DepEntry` is `{Name :: binary, Source :: tuple, Level :: integer}`.
-//! - Second (optional, not yet parsed at v0.1): hash tuples
-//!   `[{pkg_hash, [...]}, {pkg_hash_ext, [...]}]`.
+//! - Second (optional): hash tuples
+//!   `[{pkg_hash, [{Name, Hash}]}, {pkg_hash_ext, [{Name, HashExt}]}]`.
+//!   When present and well-formed, `checksum_outer` and `checksum_inner` are
+//!   populated from `pkg_hash` and `pkg_hash_ext` respectively. Absent or
+//!   malformed second terms leave checksums as `None` (best-effort enrichment).
 //!
 //! Source variants the first-term parser recognises:
 //! - `{pkg, Name :: binary, Vsn :: binary}` -- hex.pm package
@@ -14,10 +17,8 @@
 //! - `{git_subdir, Url :: binary, Ref :: binary, SubDir :: binary}` -- git in a subdirectory
 //!
 //! Any other source tag surfaces as `PackageSource::Unrecognised`.
-//!
-//! v0.1 defers the second-term `pkg_hash` / `pkg_hash_ext` parsing (see scope
-//! doc Deferred section), so `checksum_outer` and `checksum_inner` are always
-//! `None` for rebar3 input.
+
+use std::collections::HashMap;
 
 use rizer_erl_term::parse_terms;
 use rizer_etf::Term;
@@ -27,10 +28,11 @@ use crate::types::{LockedPackage, Lockfile, PackageSource};
 
 /// Parse raw `rebar.lock` bytes into a typed [`Lockfile`].
 ///
-/// The input must be a `file:consult/1`-shaped byte sequence. An optional
-/// second top-level term (the `pkg_hash` / `pkg_hash_ext` list) is silently
-/// ignored at v0.1; `checksum_outer` and `checksum_inner` are `None` for all
-/// returned packages.
+/// The input must be a `file:consult/1`-shaped byte sequence. When an optional
+/// second top-level term (the `pkg_hash` / `pkg_hash_ext` list) is present and
+/// well-formed, `checksum_outer` and `checksum_inner` are populated from it.
+/// An absent or malformed second term leaves checksums as `None` (best-effort
+/// enrichment, never fails the parse).
 ///
 /// Returns `Ok(Lockfile { packages: vec![], .. })` for the degenerate `[].`
 /// empty-list variant that rebar3 writes when there are no dependencies.
@@ -48,6 +50,12 @@ pub fn parse_rebar_lock(bytes: &[u8]) -> Result<Lockfile, LockfileError> {
         });
     }
 
+    // Second term (optional): `[{pkg_hash, [...]}, {pkg_hash_ext, [...]}]`.
+    // Parse it first so hash lookup is available when building LockedPackage
+    // entries. Silently discard any shape we don't recognise.
+    let hash_map: HashMap<String, HashPair> =
+        terms.get(1).and_then(parse_hash_term).unwrap_or_default();
+
     // First term: one of three shapes rebar3 writes.
     //
     // - `{Vsn, [DepEntry]}` -- canonical versioned format (hex-only or
@@ -64,7 +72,7 @@ pub fn parse_rebar_lock(bytes: &[u8]) -> Result<Lockfile, LockfileError> {
     if let Some(dep_list) = as_proper_list(first) {
         let mut packages = Vec::with_capacity(dep_list.len());
         for dep in dep_list {
-            packages.push(parse_dep_entry(dep)?);
+            packages.push(parse_dep_entry(dep, &hash_map)?);
         }
         return Ok(Lockfile {
             format_version: None,
@@ -95,7 +103,7 @@ pub fn parse_rebar_lock(bytes: &[u8]) -> Result<Lockfile, LockfileError> {
 
     let mut packages = Vec::with_capacity(dep_list.len());
     for dep in dep_list {
-        packages.push(parse_dep_entry(dep)?);
+        packages.push(parse_dep_entry(dep, &hash_map)?);
     }
 
     Ok(Lockfile {
@@ -105,10 +113,94 @@ pub fn parse_rebar_lock(bytes: &[u8]) -> Result<Lockfile, LockfileError> {
 }
 
 // ---------------------------------------------------------------------------
+// Second-term hash parser
+// ---------------------------------------------------------------------------
+
+/// Per-package checksum pair: (outer / archive hash, inner / contents hash).
+type HashPair = (Option<String>, Option<String>);
+
+/// Parse the optional second top-level term of a rebar.lock file.
+///
+/// The expected shape is:
+/// ```erlang
+/// [{pkg_hash,    [{<<"name">>, <<"HEX">>}, ...]},
+///  {pkg_hash_ext,[{<<"name">>, <<"HEX">>}, ...]}]
+/// ```
+///
+/// Returns a map of package name -> (outer_hash, inner_hash). Any element
+/// that does not match the expected shape is silently skipped; the function
+/// itself returns `None` only when the top-level shape is not a proper list.
+fn parse_hash_term(term: &Term) -> Option<HashMap<String, HashPair>> {
+    let entries = as_proper_list(term)?;
+
+    // Collect pkg_hash and pkg_hash_ext proplists from the top-level list.
+    let mut outer: Option<Vec<&Term>> = None;
+    let mut inner: Option<Vec<&Term>> = None;
+
+    for entry in entries {
+        let tuple = match as_tuple(entry) {
+            Some(t) if t.len() == 2 => t,
+            _ => continue,
+        };
+        let key = match &tuple[0] {
+            Term::Atom(a) => a.as_str(),
+            _ => continue,
+        };
+        match key {
+            "pkg_hash" => {
+                outer = as_proper_list(&tuple[1]);
+            }
+            "pkg_hash_ext" => {
+                inner = as_proper_list(&tuple[1]);
+            }
+            _ => {}
+        }
+    }
+
+    // Build name -> hash pairs from one proplist.
+    let extract = |pairs: Vec<&Term>| -> HashMap<String, String> {
+        let mut map = HashMap::new();
+        for pair in pairs {
+            let t = match as_tuple(pair) {
+                Some(t) if t.len() == 2 => t,
+                _ => continue,
+            };
+            let name = match parse_string(&t[0]) {
+                Some(n) => n,
+                None => continue,
+            };
+            let hash = match parse_string(&t[1]) {
+                Some(h) => h,
+                None => continue,
+            };
+            map.insert(name, hash);
+        }
+        map
+    };
+
+    let outer_map = outer.map(extract).unwrap_or_default();
+    let inner_map = inner.map(extract).unwrap_or_default();
+
+    // Merge into a single name -> (outer, inner) map.
+    let mut result: HashMap<String, HashPair> = HashMap::new();
+    for (name, hash) in outer_map {
+        result.entry(name).or_default().0 = Some(hash);
+    }
+    for (name, hash) in inner_map {
+        result.entry(name).or_default().1 = Some(hash);
+    }
+
+    Some(result)
+}
+
+// ---------------------------------------------------------------------------
 // Dep-entry decoder
 // ---------------------------------------------------------------------------
 
-fn parse_dep_entry(dep: &Term) -> Result<LockedPackage, LockfileError> {
+fn parse_dep_entry(
+    dep: &Term,
+    hashes: &HashMap<String, HashPair>,
+) -> Result<LockedPackage, LockfileError> {
     let tuple = as_tuple(dep).ok_or_else(|| LockfileError::BadDepEntry {
         detail: format!(
             "dep entry is not a tuple; got {}",
@@ -141,12 +233,14 @@ fn parse_dep_entry(dep: &Term) -> Result<LockedPackage, LockfileError> {
         ),
     })?;
 
+    let (checksum_outer, checksum_inner) = hashes.get(&name).cloned().unwrap_or((None, None));
+
     Ok(LockedPackage {
         name,
         source,
         level: Some(level),
-        checksum_outer: None,
-        checksum_inner: None,
+        checksum_outer,
+        checksum_inner,
     })
 }
 

@@ -202,6 +202,13 @@ pub enum LockfileError {
    header. Both decode to a `Lockfile`; the bare-list form
    produces `format_version: None`, the versioned form
    produces `format_version: Some(Vsn)`.
+7. **rebar3 `pkg_hash` / `pkg_hash_ext` second-term parsed.**
+   When a second top-level term is present and well-formed
+   (`[{pkg_hash, [{Name, Hash}]}, {pkg_hash_ext, [{Name, Hash}]}]`),
+   `checksum_outer` and `checksum_inner` are populated for
+   each named package. An absent or malformed second term
+   leaves checksums as `None`; the parse never fails due to
+   second-term issues (best-effort enrichment).
 
 ## Out of scope
 
@@ -222,18 +229,6 @@ pub enum LockfileError {
 
 ### Deferred (with engineering reason)
 
-- **`pkg_hash` / `pkg_hash_ext` second-term parsing
-  (rebar.lock).** rebar3 emits a second top-level term
-  carrying SHA-256 hashes per package outside the main
-  dep tuple. v0.1 reads only the first term and surfaces
-  `checksum_outer` / `checksum_inner` as `None` for
-  rebar3 packages. *Engineering reason:* the second term
-  is independently shaped and adds parser surface; lands
-  when a security-audit consumer needs the rebar3
-  hashes. Out-of-scope wording rather than deferred is
-  wrong because the consumer profile (security audit)
-  almost-certainly wants this; engineering-bounded
-  deferral is honest.
 - **Mix `:path` source kind.** Local-path deps in
   mix.lock surface as `Unrecognised { tag: "path", .. }`
   at v0.1. *Engineering reason:* relative-path
@@ -326,12 +321,9 @@ never panics).
 
 ## Open questions
 
-1. **rebar3 `pkg_hash` / `pkg_hash_ext` second-term.**
-   The Deferred section names this. v0.1 omits;
-   security-audit consumer surfaces the trigger.
-2. **Mix `:path` source kind typed variant.** Earns
+1. **Mix `:path` source kind typed variant.** Earns
    its place when a consumer needs local-path resolution.
-3. **Cross-format dep-graph view.** A `DepGraph` view
+2. **Cross-format dep-graph view.** A `DepGraph` view
    over `Vec<Lockfile>` (for monorepos with both
    rebar3 and mix lockfiles) would let consumers see
    the unified picture. v0.1 ships per-file parsing;

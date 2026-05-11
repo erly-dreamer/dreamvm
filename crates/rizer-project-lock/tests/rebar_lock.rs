@@ -40,7 +40,7 @@ fn single_hex_package() {
     assert_eq!(pkg.level, Some(0));
     assert!(
         pkg.checksum_outer.is_none(),
-        "rebar checksums not parsed at v0.1"
+        "no second term present -- checksum_outer must be None"
     );
     match &pkg.source {
         PackageSource::Hex {
@@ -178,6 +178,68 @@ fn order_is_preserved() {
     let lf = parse_rebar_lock(input).expect("should parse");
     let names: Vec<_> = lf.packages.iter().map(|p| p.name.as_str()).collect();
     assert_eq!(names, ["aaa", "bbb", "ccc"]);
+}
+
+// ---------------------------------------------------------------------------
+// pkg_hash / pkg_hash_ext second-term parsing
+// ---------------------------------------------------------------------------
+
+#[test]
+fn second_term_checksums_populated() {
+    // Both terms present: first term has one hex dep, second term has both
+    // pkg_hash and pkg_hash_ext entries for it.
+    let input = br#"{"1.2.0",
+[{<<"recon">>,{pkg,<<"recon">>,<<"2.5.6">>},0}]}.
+[
+ {pkg_hash,[
+  {<<"recon">>, <<"9052588E83BFEDFD9B72E1034532AEE2A5369D9D9343B61AEB7FBCE761010741">>}]},
+ {pkg_hash_ext,[
+  {<<"recon">>, <<"96C6799792D735CC0F0FD0F86267E9D351E63339CBE03DF9D162010CEFC26BB0">>}]}
+]."#;
+    let lf = parse_rebar_lock(input).expect("should parse with second term");
+    assert_eq!(lf.packages.len(), 1);
+    let pkg = &lf.packages[0];
+    assert_eq!(pkg.name, "recon");
+    assert_eq!(
+        pkg.checksum_outer.as_deref(),
+        Some("9052588E83BFEDFD9B72E1034532AEE2A5369D9D9343B61AEB7FBCE761010741")
+    );
+    assert_eq!(
+        pkg.checksum_inner.as_deref(),
+        Some("96C6799792D735CC0F0FD0F86267E9D351E63339CBE03DF9D162010CEFC26BB0")
+    );
+}
+
+#[test]
+fn no_second_term_checksums_are_none() {
+    // Only the first term present: checksums must stay None.
+    let input = br#"{"1.2.0",
+[{<<"recon">>,{pkg,<<"recon">>,<<"2.5.6">>},0}]}."#;
+    let lf = parse_rebar_lock(input).expect("should parse without second term");
+    assert_eq!(lf.packages.len(), 1);
+    let pkg = &lf.packages[0];
+    assert!(
+        pkg.checksum_outer.is_none(),
+        "no second term -- checksum_outer must be None"
+    );
+    assert!(
+        pkg.checksum_inner.is_none(),
+        "no second term -- checksum_inner must be None"
+    );
+}
+
+#[test]
+fn malformed_second_term_is_tolerated() {
+    // Second term is an atom, not a list -- parse must not fail; checksums
+    // must be None (best-effort enrichment).
+    let input = br#"{"1.2.0",
+[{<<"recon">>,{pkg,<<"recon">>,<<"2.5.6">>},0}]}.
+ok."#;
+    let lf = parse_rebar_lock(input).expect("malformed second term must not fail parse");
+    assert_eq!(lf.packages.len(), 1);
+    let pkg = &lf.packages[0];
+    assert!(pkg.checksum_outer.is_none());
+    assert!(pkg.checksum_inner.is_none());
 }
 
 // ---------------------------------------------------------------------------
