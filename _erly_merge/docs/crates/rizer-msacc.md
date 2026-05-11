@@ -340,6 +340,15 @@ returned at the call site, not persisted.
    `msacc_stats` threads in one list is rejected. OTP itself
    never produces such a list; the rejection is a sanity gate,
    not a permissive forward-compat path.
+3. **MSACC-008 resolved: Stats form is live in OTP 28.** Investigated
+   against `msacc.erl`. `msacc:stats/0` (lines 306-319) returns raw
+   `msacc_data`; `msacc:stats(realtime, Stats)` and
+   `msacc:stats(runtime, Stats)` (lines 354-360) call
+   `get_thread_perc/2` (lines 421-434) which converts each `msacc_data`
+   thread map into an `msacc_stats` thread map with percentage counters.
+   The documented `msacc:print(msacc:stats(realtime, msacc:stats()))`
+   call path (line 239) produces the Stats form. The parser's Stats-form
+   branch is correct and reachable. No code change needed.
 
 ## Notes on design choices
 
