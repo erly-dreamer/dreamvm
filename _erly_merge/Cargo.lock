@@ -1372,6 +1372,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "rizer-dialect"
+version = "0.0.0"
+dependencies = [
+ "rizer-etf",
+ "rizer-symbols",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "rizer-disk-log"
 version = "0.0.0"
 dependencies = [

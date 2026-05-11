@@ -1257,6 +1257,7 @@ crates. See that section for scope and consumer profiles.
 | `rizer-beam-diff`              | 3    | 6     | ready (v0.1) |
 | `rizer-spec-diff`              | 4    | 6     | ready (v0.1) |
 | `rizer-appup`                  | 3    | 6     | ready (v0.1) |
+| `rizer-dialect`                | 3    | 9.5   | ready (v0.1) |
 | `rizer-relup`                  | 3    | 6     | ready (v0.1) |
 | `rizer-release`                | 3    | 6     | ready (v0.1) |
 | `rizer-erl-term`               | 2    | 6.5   | ready (v0.1) |

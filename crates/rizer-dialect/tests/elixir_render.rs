@@ -1,0 +1,201 @@
+//! Elixir dialect rendering assertions.
+//!
+//! Hand-curated against known iex and Elixir source conventions. A
+//! differential oracle against iex output is deferred to v0.2
+//! (ADR 0021, ADR 0008).
+
+use rizer_dialect::Dialect;
+use rizer_etf::Term;
+use rizer_symbols::{Atom, FunctionRef, ModuleRef, NodeName, Pid, Port, Ref};
+
+fn elx() -> Dialect {
+    Dialect::Elixir
+}
+
+fn atom(s: &str) -> Atom {
+    s.parse().unwrap()
+}
+
+fn node_name(s: &str) -> NodeName {
+    NodeName::parse(s).unwrap()
+}
+
+// ---------------------------------------------------------------------------
+// Atom formatting
+// ---------------------------------------------------------------------------
+
+#[test]
+fn elixir_bare_atom_gets_colon() {
+    let a = atom("foo");
+    assert_eq!(elx().atom(&a).to_string(), ":foo");
+}
+
+#[test]
+fn elixir_uppercase_atom_gets_colon_and_quotes() {
+    let a = atom("Foo");
+    assert_eq!(elx().atom(&a).to_string(), ":'Foo'");
+}
+
+#[test]
+fn elixir_reserved_keyword_gets_colon_and_quotes() {
+    let a = atom("case");
+    assert_eq!(elx().atom(&a).to_string(), ":'case'");
+}
+
+#[test]
+fn elixir_empty_atom() {
+    let a = atom("");
+    assert_eq!(elx().atom(&a).to_string(), ":''");
+}
+
+// ---------------------------------------------------------------------------
+// Module formatting
+// ---------------------------------------------------------------------------
+
+#[test]
+fn elixir_erlang_module_is_atom() {
+    let m = ModuleRef::Erlang(atom("lists"));
+    assert_eq!(elx().module(&m).to_string(), ":lists");
+}
+
+#[test]
+fn elixir_elixir_module_strips_prefix() {
+    let m = ModuleRef::elixir(&["Foo", "Bar"]);
+    assert_eq!(elx().module(&m).to_string(), "Foo.Bar");
+}
+
+#[test]
+fn elixir_elixir_module_single_part() {
+    let m = ModuleRef::elixir(&["MyApp"]);
+    assert_eq!(elx().module(&m).to_string(), "MyApp");
+}
+
+#[test]
+fn elixir_bare_elixir_module() {
+    // ModuleRef::elixir(&[]) -> ["Elixir"] -> display as "Elixir".
+    let m = ModuleRef::elixir(&[]);
+    assert_eq!(elx().module(&m).to_string(), "Elixir");
+}
+
+#[test]
+fn elixir_gleam_module_is_atom_with_at() {
+    // `mod@sub` is a valid bare atom in Erlang (lowercase first char, `@` is
+    // a valid continuation). `push_atom_name` does not quote it, so the Elixir
+    // rendering is `:mod@sub` (no inner quotes needed).
+    let m = ModuleRef::gleam(&["mod", "sub"]);
+    assert_eq!(elx().module(&m).to_string(), ":mod@sub");
+}
+
+// ---------------------------------------------------------------------------
+// FunctionRef formatting
+// ---------------------------------------------------------------------------
+
+#[test]
+fn elixir_mfa_erlang_module_uses_dot() {
+    // Erlang modules rendered as atom: `:lists.reverse/1`.
+    let f = FunctionRef::new(ModuleRef::Erlang(atom("lists")), atom("reverse"), 1);
+    assert_eq!(elx().function(&f).to_string(), ":lists.reverse/1");
+}
+
+#[test]
+fn elixir_mfa_elixir_module_uses_dot() {
+    let f = FunctionRef::new(ModuleRef::elixir(&["Foo", "Bar"]), atom("baz"), 0);
+    assert_eq!(elx().function(&f).to_string(), "Foo.Bar.baz/0");
+}
+
+#[test]
+fn elixir_mfa_gleam_module() {
+    // `mod@sub` is a bare atom (no quoting needed); Elixir form is `:mod@sub.init/1`.
+    let f = FunctionRef::new(ModuleRef::gleam(&["mod", "sub"]), atom("init"), 1);
+    assert_eq!(elx().function(&f).to_string(), ":mod@sub.init/1");
+}
+
+// ---------------------------------------------------------------------------
+// Pid formatting
+// ---------------------------------------------------------------------------
+
+#[test]
+fn elixir_local_pid_nonode() {
+    let pid = Pid::new(atom("nonode@nohost"), 42, 0, 0);
+    assert_eq!(elx().pid(&pid, None).to_string(), "#PID<0.42.0>");
+}
+
+#[test]
+fn elixir_local_pid_matching_node() {
+    let local = node_name("mynode@myhost");
+    let pid = Pid::new(atom("mynode"), 100, 5, 1);
+    assert_eq!(elx().pid(&pid, Some(&local)).to_string(), "#PID<0.100.5>");
+}
+
+#[test]
+fn elixir_remote_pid() {
+    let local = node_name("mynode@myhost");
+    let pid = Pid::new(atom("othernode"), 10, 0, 1);
+    assert_eq!(
+        elx().pid(&pid, Some(&local)).to_string(),
+        "#PID<othernode.10.0>"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Port formatting
+// ---------------------------------------------------------------------------
+
+#[test]
+fn elixir_port_same_as_erlang() {
+    let port = Port::new(atom("mynode"), 12345, 1);
+    // All dialects: `#Port<node.id>`.
+    assert_eq!(elx().port(&port, None).to_string(), "#Port<mynode.12345>");
+}
+
+// ---------------------------------------------------------------------------
+// Reference formatting
+// ---------------------------------------------------------------------------
+
+#[test]
+fn elixir_reference() {
+    let r = Ref::new(atom("mynode"), 1, &[1, 2, 3]).unwrap();
+    assert_eq!(elx().reference(&r, None).to_string(), "#Ref<mynode.1.2.3>");
+}
+
+// ---------------------------------------------------------------------------
+// Term formatting
+// ---------------------------------------------------------------------------
+
+#[test]
+fn elixir_term_map_uses_percent_brace() {
+    let m = Term::Map(vec![(Term::Atom(atom("key")), Term::SmallInteger(1))]);
+    assert_eq!(elx().term(&m).to_string(), "%{:key => 1}");
+}
+
+#[test]
+fn elixir_term_atom_colon_prefixed() {
+    assert_eq!(elx().term(&Term::Atom(atom("ok"))).to_string(), ":ok");
+}
+
+#[test]
+fn elixir_term_list() {
+    let list = Term::List {
+        elements: vec![Term::SmallInteger(1), Term::SmallInteger(2)],
+        tail: Box::new(Term::Nil),
+    };
+    assert_eq!(elx().term(&list).to_string(), "[1, 2]");
+}
+
+#[test]
+fn elixir_term_tuple() {
+    let t = Term::Tuple(vec![Term::Atom(atom("ok")), Term::SmallInteger(42)]);
+    assert_eq!(elx().term(&t).to_string(), "{:ok, 42}");
+}
+
+#[test]
+fn elixir_term_nested() {
+    // {:ok, [1, %{:a => :b}]}
+    let inner_map = Term::Map(vec![(Term::Atom(atom("a")), Term::Atom(atom("b")))]);
+    let inner_list = Term::List {
+        elements: vec![Term::SmallInteger(1), inner_map],
+        tail: Box::new(Term::Nil),
+    };
+    let outer = Term::Tuple(vec![Term::Atom(atom("ok")), inner_list]);
+    assert_eq!(elx().term(&outer).to_string(), "{:ok, [1, %{:a => :b}]}");
+}

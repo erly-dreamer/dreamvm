@@ -533,6 +533,7 @@ fn layer_map() -> HashMap<&'static str, u32> {
         // Layer 3: project introspection, EPMD client, spec view,
         // structural BEAM-module diff, appup view, release walker.
         ("rizer-appup", 3),
+        ("rizer-dialect", 3),
         ("rizer-relup", 3),
         ("rizer-release", 3),
         ("rizer-beam-diff", 3),

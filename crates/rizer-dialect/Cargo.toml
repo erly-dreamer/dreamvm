@@ -1,0 +1,28 @@
+[package]
+name = "rizer-dialect"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Cross-dialect rendering of BEAM identity types (Erlang / Elixir / Gleam)."
+
+# Layer 3: dialect rendering crate (see crates/xtask/src/main.rs::layer_map).
+# Sans-io per ADR 0002 in spirit -- pure Display impls, no I/O. Depends on
+# rizer-symbols (layer 1) and rizer-etf (layer 2). Foundation crates do not
+# depend on rizer-dialect; the dependency is one-directional. ADR 0021.
+
+[features]
+# Optional serde derives on the Dialect enum per ADR 0014. Off by default.
+# Enables serde on rizer-symbols and rizer-etf transitively so consumers
+# get a fully serializable crate with one feature flag.
+serde = ["dep:serde", "rizer-symbols/serde", "rizer-etf/serde"]
+
+[dependencies]
+rizer-symbols = { path = "../rizer-symbols" }
+rizer-etf = { path = "../rizer-etf" }
+# Optional, gated by the `serde` feature per ADR 0014.
+serde = { workspace = true, optional = true }
+
+[dev-dependencies]
+# serde_json drives the serde-feature round-trip tests.
+serde_json = "1"

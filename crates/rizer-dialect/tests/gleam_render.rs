@@ -1,0 +1,145 @@
+//! Gleam dialect rendering assertions.
+//!
+//! Gleam primitives (Pid, Port, Ref, atoms) use Erlang-form fallbacks at v0.1
+//! per ADR 0021 (no widely-established Gleam runtime shell convention). Module
+//! and function rendering are specialised: `mod@sub` -> `mod/sub`, MFA as
+//! `mod/sub.function/arity`.
+
+use rizer_dialect::Dialect;
+use rizer_etf::Term;
+use rizer_symbols::{Atom, FunctionRef, ModuleRef, NodeName, Pid, Port, Ref};
+
+fn gleam() -> Dialect {
+    Dialect::Gleam
+}
+
+fn atom(s: &str) -> Atom {
+    s.parse().unwrap()
+}
+
+fn node_name(s: &str) -> NodeName {
+    NodeName::parse(s).unwrap()
+}
+
+// ---------------------------------------------------------------------------
+// Atom formatting -- Erlang-form fallback
+// ---------------------------------------------------------------------------
+
+#[test]
+fn gleam_bare_atom_erlang_form() {
+    let a = atom("foo");
+    assert_eq!(gleam().atom(&a).to_string(), "foo");
+}
+
+#[test]
+fn gleam_uppercase_atom_erlang_form_quoted() {
+    let a = atom("Foo");
+    assert_eq!(gleam().atom(&a).to_string(), "'Foo'");
+}
+
+// ---------------------------------------------------------------------------
+// Module formatting -- specialised for Gleam
+// ---------------------------------------------------------------------------
+
+#[test]
+fn gleam_module_gleam_uses_slash() {
+    let m = ModuleRef::gleam(&["mod", "sub"]);
+    assert_eq!(gleam().module(&m).to_string(), "mod/sub");
+}
+
+#[test]
+fn gleam_module_gleam_single_segment() {
+    // Single-segment Gleam module: just the name.
+    let m = ModuleRef::gleam(&["gleam_stdlib"]);
+    assert_eq!(gleam().module(&m).to_string(), "gleam_stdlib");
+}
+
+#[test]
+fn gleam_module_erlang_is_beam_atom_fallback() {
+    let m = ModuleRef::Erlang(atom("lists"));
+    assert_eq!(gleam().module(&m).to_string(), "lists");
+}
+
+#[test]
+fn gleam_module_elixir_is_beam_atom_fallback() {
+    // Elixir modules have no Gleam mapping; display the BEAM atom per ADR 0021.
+    let m = ModuleRef::elixir(&["Foo", "Bar"]);
+    assert_eq!(gleam().module(&m).to_string(), "Elixir.Foo.Bar");
+}
+
+// ---------------------------------------------------------------------------
+// FunctionRef formatting -- Gleam specialisation
+// ---------------------------------------------------------------------------
+
+#[test]
+fn gleam_mfa_gleam_module_uses_dot_slash() {
+    // mod/sub.function/arity
+    let f = FunctionRef::new(ModuleRef::gleam(&["mod", "sub"]), atom("init"), 1);
+    assert_eq!(gleam().function(&f).to_string(), "mod/sub.init/1");
+}
+
+#[test]
+fn gleam_mfa_gleam_module_single_segment() {
+    let f = FunctionRef::new(ModuleRef::gleam(&["gleam_stdlib"]), atom("new"), 0);
+    assert_eq!(gleam().function(&f).to_string(), "gleam_stdlib.new/0");
+}
+
+#[test]
+fn gleam_mfa_erlang_module_erlang_form() {
+    let f = FunctionRef::new(ModuleRef::Erlang(atom("lists")), atom("reverse"), 1);
+    assert_eq!(gleam().function(&f).to_string(), "lists:reverse/1");
+}
+
+#[test]
+fn gleam_mfa_elixir_module_erlang_form() {
+    let f = FunctionRef::new(ModuleRef::elixir(&["Foo", "Bar"]), atom("baz"), 0);
+    assert_eq!(gleam().function(&f).to_string(), "Elixir.Foo.Bar:baz/0");
+}
+
+// ---------------------------------------------------------------------------
+// Pid / Port / Ref -- Erlang-form fallbacks
+// ---------------------------------------------------------------------------
+
+#[test]
+fn gleam_pid_local_erlang_form() {
+    let pid = Pid::new(atom("nonode@nohost"), 42, 0, 0);
+    assert_eq!(gleam().pid(&pid, None).to_string(), "<0.42.0>");
+}
+
+#[test]
+fn gleam_pid_remote_erlang_form() {
+    let local = node_name("mynode@myhost");
+    let pid = Pid::new(atom("othernode"), 10, 0, 1);
+    assert_eq!(
+        gleam().pid(&pid, Some(&local)).to_string(),
+        "<othernode.10.0>"
+    );
+}
+
+#[test]
+fn gleam_port_erlang_form() {
+    let port = Port::new(atom("mynode"), 12345, 1);
+    assert_eq!(gleam().port(&port, None).to_string(), "#Port<mynode.12345>");
+}
+
+#[test]
+fn gleam_reference_erlang_form() {
+    let r = Ref::new(atom("mynode"), 1, &[1, 2]).unwrap();
+    assert_eq!(gleam().reference(&r, None).to_string(), "#Ref<mynode.1.2>");
+}
+
+// ---------------------------------------------------------------------------
+// Term formatting -- map uses Erlang-form brace
+// ---------------------------------------------------------------------------
+
+#[test]
+fn gleam_term_map_uses_hash_brace() {
+    let m = Term::Map(vec![(Term::Atom(atom("key")), Term::SmallInteger(1))]);
+    // Gleam falls back to Erlang form for maps.
+    assert_eq!(gleam().term(&m).to_string(), "#{key => 1}");
+}
+
+#[test]
+fn gleam_term_atom_erlang_form() {
+    assert_eq!(gleam().term(&Term::Atom(atom("ok"))).to_string(), "ok");
+}
