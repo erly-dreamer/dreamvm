@@ -557,16 +557,19 @@ focused commit; ETF-only already covers the primary use case
 inputs with per-fixture structural assertions. See
 `docs/crates/rizer-core-erlang.md`.
 
-### `rizer-behaviours`
+### `rizer-behaviours` (v0.1 ready)
 
-OTP standard behaviour analysis. Given a module's abstract forms
-(from rizer-erl-ast), identifies which behaviour it declares,
-then validates that the implementation satisfies the callback
-surface -- all required callbacks present, arities correct,
-optional callbacks identified. Covers the OTP standard set:
-`gen_server`, `gen_statem`, `gen_event`, `supervisor`,
-`application`. Reference: the `-callback` attributes in each
-behaviour module in OTP stdlib.
+OTP behaviour analysis. Given a module's abstract forms (from
+`rizer-erl-ast`), identifies which behaviours it declares;
+extracts the callback surface from a behaviour module's own
+`-callback` and `-optional_callbacks` attributes; validates an
+implementation against the surface (all required callbacks
+present with correct arities; optional-callback presence
+classified). Generic over any behaviour, not just the OTP
+standard set -- the canonical surface comes from the behaviour
+module's forms, no hardcoded OTP-version table. Reference: the
+`-callback` attributes in each behaviour module in OTP stdlib;
+see `docs/crates/rizer-behaviours.md` for full scope.
 
 **Depends on:** `rizer-erl-ast`, `rizer-spec`.
 
@@ -1251,7 +1254,7 @@ crates. See that section for scope and consumer profiles.
 | `rizer-app-resource`           | 3    | 7.5   | ready (v0.1)                |
 | `rizer-gleam-cache`            | 2    | 8     | ready (v0.1) |
 | `rizer-core-erlang`            | 3    | 8     | ready (v0.1) |
-| `rizer-behaviours`             | 4    | 8     | candidate   |
+| `rizer-behaviours`             | 4    | 8     | ready (v0.1) |
 | `rizer-edoc`                   | 3    | 8     | anticipated |
 | `rizer-exdoc`                  | 3    | 8     | anticipated |
 | `rizer-elixir-ast`             | 3    | 8     | anticipated |

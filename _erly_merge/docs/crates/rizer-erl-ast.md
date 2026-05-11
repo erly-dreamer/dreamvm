@@ -693,6 +693,28 @@ done rather than removed silently.
     real compiler output. Engineering reason: no such committed
     fixture exists yet. Triggers when a consumer needs that
     ANNO variant validated against real output.
+11. **Variable-module fun references (`fun Mod:F/A`).** The
+    grammar admits `fun Module:Function/Arity` where any of the
+    three positions can be a variable: `fun Mod:Func/Arity`,
+    `fun Mod:handle_call/3`, etc. v0.1's `Expr::LocalFun {
+    module: Option<Atom>, name: Atom, arity: u32 }` only carries
+    atom-typed positions, so a variable in any slot fails to
+    parse. Real OTP code reaches this -- OTP 28
+    `lib/stdlib/src/gen_server.erl` constructs
+    `fun Mod:handle_call/3` inside its internal `server_data`
+    record where `Mod` is the callback module variable.
+    Engineering reason: requires a `LocalFun` shape carrying
+    `module` (and possibly `name` / `arity`) as
+    `Option<Box<Expr>>` rather than `Option<Atom>`, which
+    propagates through the parser, pretty-printer, and
+    every consumer pattern-matching the variant. The grammar
+    is fixed; the typed enum needs widening. Triggers when a
+    consumer surfaces a parse failure on real OTP source --
+    `rizer-behaviours` is the first such consumer (see
+    `docs/crates/rizer-behaviours.md` realfixture workaround
+    note: it ships a stripped `gen_server_callbacks.beam`
+    fixture today and switches to the full `gen_server.beam`
+    when this gap closes).
 
 ## Notes on design choices
 

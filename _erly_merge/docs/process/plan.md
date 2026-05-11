@@ -32,54 +32,52 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-Next chunk is `rizer-behaviours` (Phase 8 anticipated;
-roadmap narrative at line 560 of `02-roadmap.md`). OTP
-standard behaviour analysis: given a module's abstract
-forms (from `rizer-erl-ast`), identify which behaviour it
-declares (gen_server / gen_statem / gen_event /
-supervisor / application), then validate the
-implementation against the canonical callback surface --
-all required callbacks present, arities correct, optional
-callbacks identified. Reference: the `-callback`
-attributes on each behaviour module in OTP stdlib.
-**Deps:** `rizer-erl-ast`, `rizer-spec` (both shipped).
-**Consumer profile:** linters, doc generators that show
-callback coverage, `rizer-hcr-safety` (knows whether a
-`code_change` callback is present).
+Next chunk is `rizer-project-lock` (Phase 8 anticipated;
+roadmap narrative at line 603 of `02-roadmap.md`).
+mix.lock and rebar.lock file parsers producing a typed
+dependency graph with pinned versions and checksums --
+purely static parsing, no subprocess. mix.lock is Elixir
+source format; rebar.lock is Erlang terms.
+**Deps:** `rizer-source` (mix.lock), `rizer-erl-term`
+(rebar.lock) -- both shipped. **Consumer profile:**
+security auditors, reproducibility checkers, dependency-
+graph tools that need pinned versions without a running
+build tool. No external blocker.
 
-Picked over the two remaining phase-9.5 candidates
-(`rizer-anchor`, `rizer-crashdump-trigger`, both blocked
-on triggers) and over the multi-week `rizer-beam-disasm`
-chunk. Phase 8 work earns its turn now -- analysis
-foundations consume the format readers we just rounded
-out with `rizer-boot-script`.
+Picked over remaining phase-8 anticipated items
+(`rizer-edoc`, `rizer-exdoc`, `rizer-elixir-ast`,
+`rizer-behaviours` just shipped) and the two parked
+phase-9.5 items. Smaller surface than the doc-comment
+parsers; concrete consumer profile; both deps shipped.
 
 ## Last completed
 
-**`rizer-boot-script` shipped (Phase 2 foundation crate).**
-Typed reader for `.boot` files: ETF-encoded
-`{script, {Name, Vsn}, Instructions}` with seven
-instruction variants matching `init.erl::eval_script/2`'s
-closed set (preLoaded / progress / path / primLoad /
-kernel_load_completed / kernelProcess / apply). Two
-entry-point pairs (`parse_bytes` + `from_term` for input,
-`encode_bytes` + `to_term` for output) plus a typed
-`BootScriptError` and a closed `Instruction` enum.
-Real-fixture corpus: two committed OTP bootstrap `.boot`
-files (`start.boot`, `no_dot_erlang.boot`) -- the third
-candidate (`start_clean.boot`) turned out byte-identical
-to `start.boot` at OTP 29 (Makefile install-time rename
-of the same `start_clean.rel.src` source), surfaced by
-the fresh-eyes review and dropped from the corpus.
-Review also caught a dead `BadAtom` error variant
-(unreachable; deleted per pre-1.0 simplicity discipline)
-and a silent-truncation trap in a test helper. Pairs
-with the release toolkit (`rizer-release`, `rizer-relup`,
-`rizer-appup` generate; this reads).
+**`rizer-behaviours` shipped (Phase 8 analysis crate).**
+OTP behaviour-callback validator: three entry points
+(`discover_behaviours` walks `-behaviour`/`-behavior`
+attrs; `extract_callback_surface` walks `-callback` and
+`-optional_callbacks` from a behaviour module's forms;
+`validate` checks an impl's exports against the surface,
+classifying into present/missing × required/optional).
+Generic over any behaviour, not just the OTP standard
+set -- the canonical surface comes from the behaviour
+module's own forms, so no hardcoded OTP-version table.
 
-Drive-by during status flip: `rizer-crashdump-resolver`
-at-a-glance row was stale (`candidate`); flipped to
-`ready (v0.1)` to match the scope doc and narrative.
+Real-fixture surface extraction uses a stripped
+`gen_server_callbacks.beam` (committed source) plus the
+real `supervisor.beam`. The full OTP 28 `gen_server.beam`
+is committed and exercised by an `#[ignore]`d debug
+helper but cannot be the realfixture today: the source
+contains `fun Mod:handle_call/3` (variable-module fun
+reference) inside the internal `server_data` record,
+which `rizer-erl-ast::Expr::LocalFun` cannot represent
+(its `module` field is `Option<Atom>`, not
+`Option<Box<Expr>>`). The gap is now logged in
+`rizer-erl-ast`'s scope doc as Open question 11; when
+that closes, the realfixture switches to the real
+`gen_server.beam`. Fresh-eyes review also caught the
+DoD bullet describing the original (pre-workaround)
+fixture choice; updated in the same fix sweep.
 
 ## Up next
 
@@ -235,12 +233,13 @@ questions are not duplicated here.
 
 ## Recent discoveries
 
-(empty -- the rizer-boot-script review findings
-(3 BLOCKERs + 1 POLISH) all landed in the consolidated
-fix sweep. The byte-identity of `start.boot` and
-`start_clean.boot` at OTP 29 is now documented in the
-rizer-boot-script scope doc's real-fixture-corpus bullet
-with the OTP Makefile root cause; "two fixtures, not
-three" is the v0.1 baseline, with a third constructed
-fixture earning its place when a tool builder surfaces
-the need.)
+(empty -- the rizer-behaviours review findings (2 doc-side
+BLOCKERs) all landed: the realfixture workaround is now
+documented in both the rizer-behaviours scope doc DoD and
+in rizer-erl-ast's Open questions as the unblock trigger
+(Q11). Variable-module fun references like
+`fun Mod:handle_call/3` are real OTP 28 stdlib code, not
+exotic edge cases; widening `Expr::LocalFun.module` from
+`Option<Atom>` to `Option<Box<Expr>>` is now an
+articulable next-chunk candidate when the parser drift
+surfaces in another consumer.)
