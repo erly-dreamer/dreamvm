@@ -32,34 +32,54 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-Next chunk is the `rizer-sys` + `rizer-sys-live` ADR-0017
-pair (introspection over OTP `sys` module:
-`sys:get_status/1,2`, `sys:get_state/1`, `sys:log/2`,
-`sys:statistics/2`). This closes the gen_server-callback-
-process probing gap left by the eight prior BIF-query
-pairs (which cover registries -- supervisor / pg / global /
-persistent_term -- but not the gen_server inhabitants
-themselves). Roadmap row already lists it as candidate;
-buildout follows the post-cprof-live template (and the
-ADR-0017 sans-io codec + `-live` shape, since `sys` query
-surface is term-returning unlike the profilers).
+Next chunk is `rizer-boot-script` (Phase 2 foundation
+crate; candidate row at line 184 of `02-roadmap.md`).
+`.boot` files are ETF-encoded `{script, {Name, Vsn},
+Instructions}` where `Instructions` is a typed list of
+`apply`, `primLoad`, `kernelProcess`, `progress`, etc.
+The load-time program the BEAM emulator executes; pairs
+naturally with the existing release-toolkit cluster
+(`rizer-release`, `rizer-relup`, `rizer-appup` generate
+boot scripts; this reads them). Foundation-tier shape:
+parser + typed instruction enum + round-trip property
+tests against fixtures generated from
+`systools:make_script/1,2`. Likely consumers: release
+validators, hot-swap orchestrators, custom bootloader
+builders. **Deps:** `rizer-etf`, `rizer-symbols` (both
+shipped). No external blocker.
+
+Picked over the two remaining phase-9.5 candidates
+(`rizer-anchor`, `rizer-crashdump-trigger`) because both
+of those have explicit unblock triggers documented in
+*Up next*: anchor needs a second consumer to earn its
+place ("one consumer is a costume, two is a primitive"),
+and crashdump-trigger is parked pending design
+conversation about peer crashdump retrieval channel.
+boot-script has no such blocker and closes a long-standing
+format-coverage gap.
 
 ## Last completed
 
-**`-prof-live` trio shipped: `rizer-cprof-live`,
-`rizer-eprof-live`, `rizer-fprof-live` (single-crate
-lifecycle wrappers per ADR 0017's carve-out).** Pilot was
-`cprof-live` (call-count profiler, simplest); eprof and
-fprof built in parallel against that template. Fresh-eyes
-reviews surfaced 17 findings across the three; consolidated
-fix sweep landed them all, including the strategic
-promotion of fprof's `{procs, PidSpec}` from deferred to
-v0.1 in-scope (the default of tracing the ephemeral rex
-worker would have made the v0.1 surface near-useless). A
-file-handling asymmetry between eprof-live (retrieve log
-inline; bounded text) and fprof-live (leave trace file on
-remote; unbounded binary) is now cross-documented in both
-scope docs.
+**`rizer-sys` + `rizer-sys-live` shipped (ADR 0017 pair).**
+Closes the gen_server-callback-process probing gap left by
+the eight prior BIF-query pairs (registries: supervisor /
+pg / global / persistent_term; VM state: process-info /
+system-info / app-runtime / net-kernel; this one: the
+gen_server inhabitants themselves). Four BIFs:
+`sys:get_status/1` (status tuple, items list decoded
+positionally per `sys:get_status/5` construction),
+`sys:get_state/1` (bare callback state, opaque Term),
+`sys:log/2` (typed `LogFlag` + `LogReply` enums covering
+all five flag values), `sys:statistics/2` (typed
+`StatisticsFlag` + `StatisticsReply` + `Statistics` struct
+with five guaranteed counter keys). Fresh-eyes review
+surfaced three BLOCKERs (LogFlag::OnLast u32 silent
+truncation to i32 -> NonZeroU32 + try_from with rationale;
+scope-doc divergence on `Stats(Box<Statistics>)`; realotp
+DoD claim about non-empty pdict/debug/misc that test
+didn't assert) and one POLISH (realotp `log(Get)` mental
+model -- only Events ever, never Ok). All landed in the
+consolidated fix sweep.
 
 ## Up next
 
@@ -71,13 +91,13 @@ Per-crate scope and consumer profiles live in
 Currently-active threads worth knowing about beyond the
 table:
 
-- **Phase 9.5 sequence.** Eight ADR-0017 BIF-query pairs +
+- **Phase 9.5 sequence.** Nine ADR-0017 BIF-query pairs +
   three lifecycle wrappers shipped. The query pairs:
   `rizer-process-info`, `rizer-system-info`,
   `rizer-app-runtime`, `rizer-pg`, `rizer-global`,
   `rizer-supervisor`, `rizer-net-kernel`,
-  `rizer-persistent-term`. The lifecycle wrappers:
-  `rizer-trace-live`, `rizer-msacc-live`,
+  `rizer-persistent-term`, `rizer-sys`. The lifecycle
+  wrappers: `rizer-trace-live`, `rizer-msacc-live`,
   `rizer-instrument-live`, `rizer-cprof-live`,
   `rizer-eprof-live`, `rizer-fprof-live`. Two deferred BIFs
   carry documented unblock triggers:
@@ -85,11 +105,14 @@ table:
   graduation under one branch or peer-floor bump under
   another) and `net_kernel:nodes_info/0` (opaque
   OTP-internal `net_address` record). Remaining phase-9.5
-  work: `rizer-sys` + `-live` (next, in *Now*),
-  `rizer-anchor` (anchor-process primitive; earns second
-  consumer), and `rizer-crashdump-trigger` (parked pending
-  design conversation about peer crashdump retrieval
-  channel).
+  work is parked on explicit triggers: `rizer-anchor`
+  (earns its place when a second consumer surfaces beyond
+  trace-live -- "one is a costume, two is a primitive"),
+  and `rizer-crashdump-trigger` (parked pending design
+  conversation about peer crashdump retrieval channel).
+  With both blocked on external triggers, the queue
+  pivots out of phase 9.5 to phase 2's `rizer-boot-script`
+  candidate (in *Now*).
 - **Multi-OTP fixture infrastructure** -- shared helpers
   landed; adoption is opt-in per crate via the `--otp <vsn>`
   pattern documented in `docs/stewardship/multi-otp-fixtures.md`.
@@ -212,10 +235,8 @@ questions are not duplicated here.
 
 ## Recent discoveries
 
-(empty -- the prof-live trio review findings (17 across
-three crates) were all addressed in the consolidated fix
-sweep. The strategic promotion of `fprof:trace`'s
-`{procs, PidSpec}` from deferred to in-scope, and the
-file-handling asymmetry being cross-documented between
-eprof-live and fprof-live, are now baked into the
-respective scope docs.)
+(empty -- the rizer-sys pair's review findings (3 BLOCKERs
++ 1 POLISH) all landed in the consolidated fix sweep.
+NonZeroU32 is now the project's idiom for OTP `pos_integer()`
+flag arguments; the rationale is captured in the rizer-sys
+scope doc's *Notes on design choices*.)

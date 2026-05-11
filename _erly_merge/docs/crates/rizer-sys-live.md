@@ -1,6 +1,6 @@
 # rizer-sys-live
 
-Status: candidate
+Status: ready
 Release: v0.1
 Layer: 5 (depends on `rizer-sys`, `rizer-symbols`, `rizer-etf`,
 `rizer-rpc`, `rizer-erldist`, `rizer-erldist-blocking`)
