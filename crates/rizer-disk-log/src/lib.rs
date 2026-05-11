@@ -12,11 +12,13 @@
 mod entry;
 mod error;
 mod index;
+mod probe;
 mod segment;
 mod size;
 
 pub use entry::DiskLogEntry;
 pub use error::DiskLogError;
 pub use index::{DiskLogIndex, parse_index};
+pub use probe::probe;
 pub use segment::{DiskLogSegment, SegmentHeader, SegmentStatus, parse_segment};
 pub use size::{DiskLogSize, parse_size};

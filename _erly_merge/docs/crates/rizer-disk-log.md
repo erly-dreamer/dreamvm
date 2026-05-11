@@ -68,6 +68,14 @@ take a directory or thread filesystem I/O into the crate.
 ### Public API
 
 ```text
+/// Returns true if bytes look like a disk_log segment file.
+/// Checks bytes[0..4] == [0x01, 0x02, 0x03, 0x04] (?LOGMAGIC).
+/// Minimum probe length: 4 bytes. Never panics. Per ADR 0018.
+/// Note: ETS snapshot files share this magic; both
+/// rizer-disk-log::probe and rizer-ets-snapshot::probe return
+/// true for ETS bytes. Disambiguation is parse territory.
+pub fn probe(bytes: &[u8]) -> bool;
+
 // ----- segment file (halt-log or one wrap-log file) ----------------
 
 /// Parse a single disk_log segment file (halt-log file or one
