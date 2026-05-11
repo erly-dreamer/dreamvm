@@ -1,20 +1,26 @@
 //! App-resource fixtures (rizer-app-resource source corpus)
 //!
-//! Copies OTP-shipped `.app.src` files from `~/github/erlang/otp/lib/` into
+//! Copies OTP-shipped `.app.src` files from the project-local OTP source
+//! cache (`target/fixture-cache/otp/lib/`) into
 //! `crates/rizer-app-resource/tests/fixtures/`. No OTP toolchain invocation
 //! required -- the command copies text files directly.
+//!
+//! The cache is populated on first use via `ensure_otp_cache()`, which clones
+//! `https://github.com/erlang/otp.git`. To update the cache to the latest
+//! remote HEAD, run `cargo xtask sync-fixture-cache`.
 //!
 //! The hand-crafted `minimal_invalid.app.src` fixture is NOT overwritten by
 //! this command; it lives only in the repo and must be maintained manually.
 
 use std::fs;
 
-use super::shared::{otp_release, xtask_dir};
+use super::cache::{ensure_otp_cache, workspace_root};
+use super::shared::otp_release;
 
 struct AppResourceFixture {
     /// Name written to the destination filename.
     dest_name: &'static str,
-    /// Path relative to `~/github/erlang/otp/`.
+    /// Path relative to the OTP source root.
     otp_rel_path: &'static str,
 }
 
@@ -42,27 +48,10 @@ const APP_RESOURCE_FIXTURES: &[AppResourceFixture] = &[
 ///
 /// The hand-crafted `minimal_invalid.app.src` fixture is not touched.
 pub fn gen_app_resource_fixtures() -> Result<(), String> {
-    let xtask_dir = xtask_dir();
-    let workspace_root = xtask_dir
-        .parent()
-        .and_then(|p| p.parent())
-        .ok_or_else(|| {
-            "could not determine workspace root from xtask CARGO_MANIFEST_DIR".to_string()
-        })?
-        .to_path_buf();
-
+    let workspace_root = workspace_root()?;
     let fixtures_dest = workspace_root.join("crates/rizer-app-resource/tests/fixtures");
 
-    let home =
-        std::env::var("HOME").map_err(|_| "HOME environment variable not set".to_string())?;
-    let otp_root = std::path::PathBuf::from(home).join("github/erlang/otp");
-
-    if !otp_root.exists() {
-        return Err(format!(
-            "OTP source tree not found at {}; clone it first",
-            otp_root.display()
-        ));
-    }
+    let otp_root = ensure_otp_cache()?;
 
     fs::create_dir_all(&fixtures_dest)
         .map_err(|e| format!("creating {}: {e}", fixtures_dest.display()))?;

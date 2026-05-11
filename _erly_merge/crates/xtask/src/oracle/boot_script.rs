@@ -1,18 +1,23 @@
 //! Boot-script fixtures (rizer-boot-script real-fixture corpus)
 //!
-//! Copies OTP-shipped `.boot` files from
-//! `~/github/erlang/otp/bootstrap/bin/` into
-//! `crates/rizer-boot-script/tests/fixtures/`. No OTP toolchain
-//! invocation required -- the command copies binary files directly.
+//! Copies OTP-shipped `.boot` files from the project-local OTP source cache
+//! (`target/fixture-cache/otp/bootstrap/bin/`) into
+//! `crates/rizer-boot-script/tests/fixtures/`. No OTP toolchain invocation
+//! required -- the command copies binary files directly.
+//!
+//! The cache is populated on first use via `ensure_otp_cache()`, which clones
+//! `https://github.com/erlang/otp.git`. To update the cache to the latest
+//! remote HEAD, run `cargo xtask sync-fixture-cache`.
 
 use std::fs;
 
-use super::shared::{otp_release, xtask_dir};
+use super::cache::{ensure_otp_cache, workspace_root};
+use super::shared::otp_release;
 
 struct BootScriptFixture {
     /// Destination filename under `tests/fixtures/`.
     dest_name: &'static str,
-    /// Path relative to `~/github/erlang/otp/`.
+    /// Path relative to the OTP source root.
     otp_rel_path: &'static str,
 }
 
@@ -34,30 +39,13 @@ const BOOT_SCRIPT_FIXTURES: &[BootScriptFixture] = &[
 /// Copy OTP-shipped `.boot` fixtures into the rizer-boot-script test
 /// fixtures directory.
 ///
-/// Source: `~/github/erlang/otp/bootstrap/bin/`.
+/// Source: `target/fixture-cache/otp/bootstrap/bin/`.
 /// Destination: `crates/rizer-boot-script/tests/fixtures/`.
 pub fn gen_boot_script_fixtures() -> Result<(), String> {
-    let xtask_dir = xtask_dir();
-    let workspace_root = xtask_dir
-        .parent()
-        .and_then(|p| p.parent())
-        .ok_or_else(|| {
-            "could not determine workspace root from xtask CARGO_MANIFEST_DIR".to_string()
-        })?
-        .to_path_buf();
-
+    let workspace_root = workspace_root()?;
     let fixtures_dest = workspace_root.join("crates/rizer-boot-script/tests/fixtures");
 
-    let home =
-        std::env::var("HOME").map_err(|_| "HOME environment variable not set".to_string())?;
-    let otp_root = std::path::PathBuf::from(home).join("github/erlang/otp");
-
-    if !otp_root.exists() {
-        return Err(format!(
-            "OTP source tree not found at {}; clone it first",
-            otp_root.display()
-        ));
-    }
+    let otp_root = ensure_otp_cache()?;
 
     fs::create_dir_all(&fixtures_dest)
         .map_err(|e| format!("creating {}: {e}", fixtures_dest.display()))?;

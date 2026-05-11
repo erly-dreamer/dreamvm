@@ -16,6 +16,7 @@
 //! then has its own input schema, output schema, per-line parser,
 //! and provenance text -- the bits that genuinely differ.
 
+pub mod cache;
 pub mod shared;
 
 mod app_resource;
@@ -60,6 +61,7 @@ pub use atom::*;
 pub use beam_format::*;
 pub use behaviours::*;
 pub use boot_script::*;
+pub use cache::sync_fixture_cache;
 pub use cookie::*;
 pub use core_erlang::*;
 pub use cover::*;

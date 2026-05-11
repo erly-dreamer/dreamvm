@@ -7,6 +7,9 @@
 //!   check-layers               Verify no crate depends upward on a higher-layer
 //!                              workspace crate. Same-layer DAGs are allowed per
 //!                              ADR 0009. The layer map below is authoritative.
+//!   check-roadmap-status       Verify every scope doc's Status: line matches
+//!                              the at-a-glance table in docs/design/02-roadmap.md.
+//!                              Errors on first mismatch; part of `preflight`.
 //!   gen-atom-oracle            Regenerate the rizer-symbols atom oracle by driving
 //!                              `oracles/atom/probe.erl` against the curated input set
 //!                              in `oracles/atom/inputs.toml`. Requires OTP on PATH
@@ -93,11 +96,19 @@
 //!                              exercises one finding category; regenerate when the
 //!                              OTP toolchain is bumped. Requires OTP (`erlc`) on PATH
 //!                              (pinned via `mise.toml`).
+//!   sync-fixture-cache         Populate or update the project-local OTP source cache
+//!                              at `target/fixture-cache/otp/`. Clones the repo on first
+//!                              use (full clone); runs `git pull --ff-only` on subsequent
+//!                              calls. The gen-app-resource-fixtures and
+//!                              gen-boot-script-fixtures commands call `ensure_otp_cache`
+//!                              automatically, so you only need this command when you want
+//!                              to explicitly refresh the cached clone.
 //!   gen-boot-script-fixtures   Copy the OTP bootstrap `.boot` files into
 //!                              `crates/rizer-boot-script/tests/fixtures/`. Source
-//!                              paths come from `~/github/erlang/otp/bootstrap/bin/`.
-//!                              No OTP toolchain required -- the command copies binary
-//!                              files directly.
+//!                              paths come from the project-local OTP source cache
+//!                              (`target/fixture-cache/otp/`); the cache is populated
+//!                              on first use via `ensure_otp_cache`. No OTP toolchain
+//!                              required -- the command copies binary files directly.
 //!   gen-behaviours-fixtures    Copy OTP stdlib `gen_server.beam` and `supervisor.beam`
 //!                              into `crates/rizer-behaviours/tests/fixtures/`, then
 //!                              compile the hand-written Erlang source fixtures
@@ -108,8 +119,10 @@
 //!                              `mise.toml`).
 //!   gen-app-resource-fixtures  Copy the curated OTP `.app.src` files into
 //!                              `crates/rizer-app-resource/tests/fixtures/`. Source
-//!                              paths come from `~/github/erlang/otp/lib/*/src/`. No
-//!                              OTP toolchain required -- the command copies text files.
+//!                              paths come from the project-local OTP source cache
+//!                              (`target/fixture-cache/otp/`); the cache is populated
+//!                              on first use via `ensure_otp_cache`. No OTP toolchain
+//!                              required -- the command copies text files.
 //!   gen-crashdump-fixtures     Generate the rizer-crashdump test fixture crash dumps.
 //!                              Spins up ephemeral OTP nodes with `-noshell`, triggers
 //!                              `erlang:halt/1`, and copies the resulting erl_crash.dump
@@ -307,6 +320,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::process::{self, Command};
 use std::time::Instant;
 
@@ -319,6 +333,7 @@ fn main() {
     match args.next().as_deref() {
         Some("preflight") => exit_on_err(cmd_preflight()),
         Some("check-layers") => exit_on_err(cmd_check_layers()),
+        Some("check-roadmap-status") => exit_on_err(cmd_check_roadmap_status()),
         Some("gen-atom-oracle") => exit_on_err(oracle::gen_atom_oracle()),
         Some("gen-elixir-module-oracle") => exit_on_err(oracle::gen_elixir_module_oracle()),
         Some("gen-etf-oracle") => exit_on_err(oracle::gen_etf_oracle()),
@@ -374,6 +389,7 @@ fn main() {
         Some("gen-instrument-fixtures") => exit_on_err(oracle::gen_instrument_fixtures()),
         Some("gen-instrument-oracle") => exit_on_err(oracle::gen_instrument_oracle()),
         Some("gen-edoc-fixtures") => exit_on_err(oracle::gen_edoc_fixtures()),
+        Some("sync-fixture-cache") => exit_on_err(oracle::sync_fixture_cache()),
         Some(unknown) => {
             eprintln!("unknown subcommand: {unknown}");
             usage();
@@ -396,7 +412,8 @@ fn exit_on_err(result: Result<(), String>) {
 fn usage() {
     eprintln!("usage: cargo xtask <subcommand>");
     eprintln!(
-        "available: preflight, check-layers, gen-atom-oracle, gen-elixir-module-oracle, \
+        "available: preflight, check-layers, check-roadmap-status, sync-fixture-cache, \
+         gen-atom-oracle, gen-elixir-module-oracle, \
          gen-etf-oracle, gen-beam-format-oracle, gen-cookie-oracle, gen-erl-ast-oracle, \
          gen-epmd-oracle, gen-erldist-oracle, gen-rpc-oracle, gen-spec-oracle, \
          gen-appup-fixtures, gen-relup-fixtures, gen-release-fixtures, gen-erl-term-oracle, \
@@ -440,6 +457,10 @@ fn cmd_preflight() -> Result<(), String> {
         ),
         ("test", &["test", "--workspace"]),
         ("xtask check-layers", &["xtask", "check-layers"]),
+        (
+            "xtask check-roadmap-status",
+            &["xtask", "check-roadmap-status"],
+        ),
     ];
 
     let total_start = Instant::now();
@@ -661,5 +682,205 @@ fn cmd_check_layers() -> Result<(), String> {
             eprintln!("{err}");
         }
         Err(format!("{} layer violation(s)", errors.len()))
+    }
+}
+
+/// Checks that every crate's `Status:` line in `docs/crates/<name>.md`
+/// matches the at-a-glance status column in `docs/design/02-roadmap.md`.
+///
+/// Mismatches are the main drift vector: someone flips a scope-doc status
+/// without updating the table, or vice versa. Running this gate in
+/// `preflight` catches it before it accumulates.
+///
+/// ### Normalisation
+///
+/// Scope-doc status values are normalised to the roadmap table format
+/// before comparison:
+///
+/// - `Status: ready` + `Release: v0.1`                        -> `ready (v0.1)`
+/// - `Status: ready (v0.1)` (legacy form)                     -> `ready (v0.1)`
+/// - `Status: ready (ADR 0017 pair)` + `Release: v0.1`        -> `ready (v0.1, ADR 0017 pair)`
+/// - `Status: ready (post-ADR-0017 split; sans-io codec)` + release
+///   -> `ready (v0.1, ADR 0017 pair)`
+///
+/// Pair rows in the roadmap (`rizer-X + -live`) cover two crates. Each
+/// sibling is normalised to the pair-row status and compared individually.
+///
+/// Scope docs with no corresponding roadmap row are skipped (test-only
+/// crates like `rizer-otp-harness` have scope docs but no roadmap entry).
+/// Roadmap rows with no scope doc are skipped symmetrically.
+fn cmd_check_roadmap_status() -> Result<(), String> {
+    // Locate workspace root via cargo metadata.
+    let metadata = MetadataCommand::new()
+        .exec()
+        .map_err(|e| format!("cargo metadata failed: {e}"))?;
+    let root = Path::new(metadata.workspace_root.as_str());
+
+    // ------------------------------------------------------------------
+    // Step 1: parse scope docs.
+    // ------------------------------------------------------------------
+    // Map from crate name to (raw_status, raw_release).
+    // Normalisation happens during comparison (step 3), where pair
+    // membership is known.
+    let scope_docs_dir = root.join("docs/crates");
+    let mut scope_raw: HashMap<String, (String, Option<String>)> = HashMap::new();
+
+    let entries = std::fs::read_dir(&scope_docs_dir)
+        .map_err(|e| format!("cannot read {}: {e}", scope_docs_dir.display()))?;
+
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("read_dir error: {e}"))?;
+        let path = entry.path();
+        let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !file_name.ends_with(".md") {
+            continue;
+        }
+        let crate_name = file_name.trim_end_matches(".md").to_string();
+        let content = std::fs::read_to_string(&path)
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+
+        let raw_status = content
+            .lines()
+            .find_map(|line| line.strip_prefix("Status:").map(|s| s.trim().to_string()));
+        let raw_release = content
+            .lines()
+            .find_map(|line| line.strip_prefix("Release:").map(|s| s.trim().to_string()));
+
+        let Some(status) = raw_status else {
+            // No Status line -- skip.
+            continue;
+        };
+
+        scope_raw.insert(crate_name, (status, raw_release));
+    }
+
+    // ------------------------------------------------------------------
+    // Step 2: parse the at-a-glance table in 02-roadmap.md.
+    // ------------------------------------------------------------------
+    // Build two maps:
+    //   roadmap_row: crate name -> roadmap status string
+    //   pair_members: set of crate names that appear in pair rows
+    let roadmap_path = root.join("docs/design/02-roadmap.md");
+    let roadmap_content = std::fs::read_to_string(&roadmap_path)
+        .map_err(|e| format!("cannot read {}: {e}", roadmap_path.display()))?;
+
+    let mut roadmap_row: HashMap<String, String> = HashMap::new();
+    let mut pair_members: HashSet<String> = HashSet::new();
+
+    for line in roadmap_content.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('|') {
+            continue;
+        }
+        // Pipe-delimited row: | crate(s) | tier | phase | status |
+        let cols: Vec<&str> = trimmed.split('|').map(str::trim).collect();
+        // Expect at least 5 elements: empty, crate, tier, phase, status, ...
+        if cols.len() < 5 {
+            continue;
+        }
+        let crate_col = cols[1].trim_matches('`');
+        let status_col = cols[4];
+
+        // Skip header and separator rows.
+        if crate_col == "Crate" || crate_col.starts_with('-') || status_col.is_empty() {
+            continue;
+        }
+        // Skip wildcard rows like "rizer-typesig ..."
+        if crate_col.contains("...") {
+            continue;
+        }
+
+        let row_status = status_col.trim().to_string();
+
+        // Pair rows contain " + ": e.g. "`rizer-process-info` + `-live`"
+        if let Some((base, suffix)) = crate_col.split_once(" + ") {
+            let base_name = base.trim_matches('`').to_string();
+            let live_name = if suffix.trim_matches('`') == "-live" {
+                format!("{}-live", base_name)
+            } else {
+                suffix.trim_matches('`').to_string()
+            };
+            pair_members.insert(base_name.clone());
+            pair_members.insert(live_name.clone());
+            roadmap_row.insert(base_name, row_status.clone());
+            roadmap_row.insert(live_name, row_status);
+        } else {
+            let name = crate_col.trim_matches('`').to_string();
+            roadmap_row.insert(name, row_status);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Step 3: compare crates that appear in both maps.
+    // ------------------------------------------------------------------
+    let mut errors: Vec<String> = Vec::new();
+    let mut compared = 0usize;
+
+    let mut all_names: Vec<&String> = scope_raw.keys().collect();
+    all_names.sort();
+    for name in all_names {
+        let Some(roadmap_norm) = roadmap_row.get(name) else {
+            // No roadmap row -- not enforced.
+            continue;
+        };
+        compared += 1;
+        let (raw_status, raw_release) = &scope_raw[name];
+        let is_pair = pair_members.contains(name);
+        let scope_norm = normalise_scope_status(raw_status, raw_release.as_deref(), is_pair);
+        if scope_norm != *roadmap_norm {
+            errors.push(format!(
+                "  {name}: scope doc says {scope_norm:?}, roadmap says {roadmap_norm:?}"
+            ));
+        }
+    }
+
+    if errors.is_empty() {
+        eprintln!("check-roadmap-status: ok ({compared} crates checked)");
+        Ok(())
+    } else {
+        for err in &errors {
+            eprintln!("{err}");
+        }
+        Err(format!(
+            "{} roadmap-status mismatch(es) (of {compared} checked)",
+            errors.len()
+        ))
+    }
+}
+
+/// Normalise a scope-doc `Status:` value (plus optional `Release:`) into
+/// the roadmap table format for comparison.
+///
+/// The roadmap table uses these status strings:
+/// - `ready (v0.1)` for shipped standalone crates
+/// - `ready (v0.1, ADR 0017 pair)` for ADR-0017 pair rows
+/// - `anticipated`, `candidate`, `declined` for unshipped entries
+fn normalise_scope_status(status: &str, release: Option<&str>, is_pair: bool) -> String {
+    let ver = release.unwrap_or("").trim();
+    match status {
+        "ready" => {
+            if ver.is_empty() {
+                "ready".to_string()
+            } else if is_pair {
+                format!("ready ({}, ADR 0017 pair)", ver)
+            } else {
+                format!("ready ({})", ver)
+            }
+        }
+        s if s.starts_with("ready (v") => {
+            // Legacy inline form already in roadmap format.
+            s.to_string()
+        }
+        "ready (ADR 0017 pair)" => {
+            // sans-io crates that declare themselves as ADR 0017 pair members.
+            format!("ready ({}, ADR 0017 pair)", ver)
+        }
+        "ready (post-ADR-0017 split; sans-io codec)" => {
+            // Post-split sans-io codec -- same roadmap row as its -live sibling.
+            format!("ready ({}, ADR 0017 pair)", ver)
+        }
+        other => other.to_string(),
     }
 }

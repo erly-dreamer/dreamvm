@@ -159,6 +159,44 @@ Crates that do not need multi-OTP fixtures continue with the
 single-version default. Migration to the layout is opt-in per
 crate; there is no flag day.
 
+## Where fixture source files come from
+
+Some `gen-*-fixtures` commands need the OTP source tree to copy
+files that are not installed by `mise` (bootstrap `.boot` files,
+`.app.src` templates). These commands use a project-local cache
+rather than relying on an arbitrary user path.
+
+### OTP source cache
+
+`target/fixture-cache/otp/` holds a full clone of
+`https://github.com/erlang/otp.git`. The `target/` directory is
+gitignored, so the cache is machine-local and never committed.
+
+`ensure_otp_cache()` in `crates/xtask/src/oracle/cache.rs`
+populates the clone on first use. Subsequent calls return the
+existing path without a network round-trip. To pull the latest
+changes explicitly:
+
+```
+cargo xtask sync-fixture-cache
+```
+
+`sync-fixture-cache` clones if missing and runs
+`git pull --ff-only` if present. The gen commands
+(`gen-app-resource-fixtures`, `gen-boot-script-fixtures`) call
+`ensure_otp_cache()` automatically, so the cache is transparent
+on first use.
+
+The clone is full-depth (not `--depth=1`) so future history
+analysis and `git log` queries against the cached repo work
+correctly.
+
+### What the cache is not
+
+The cache is for fixture REGENERATION, which is rare. Committed
+fixtures already make `cargo test` work without any cache present.
+The cache is never populated automatically by `cargo test`.
+
 ## What this is not
 
 - This is not a "test against every OTP version" runtime
