@@ -69,12 +69,9 @@ tags, byte offsets) without committing to per-tag decoding.
 ### Input shape
 
 ```text
-/// Iterator over the binary file framing. Each item is a single
-/// frame as written by the trace-port driver's binary file
-/// format. Errors are per-frame and recoverable: a malformed
-/// frame returns an `Err(TraceError)` from the iterator and the
-/// iterator stops (we do not try to resync mid-stream; the
-/// framing has no escape sequence).
+/// Iterate the binary file framing without ETF decoding.
+/// Errors are per-frame; the iterator stops on the first error.
+/// Use `iter_frames` for the resilient iterator with resync.
 pub fn frames(bytes: &[u8]) -> Frames<'_>;
 
 pub struct Frames<'a> { /* private */ }
@@ -84,22 +81,55 @@ impl<'a> Iterator for Frames<'a> {
     fn next(&mut self) -> Option<Self::Item>;
 }
 
-/// Decode a single `rizer_etf::Term` -- typically obtained by
-/// calling `rizer_etf::decode_term` on a `Frame::Term` payload --
-/// into a typed `TraceEvent`. Pure; never panics on user input.
+/// Streaming framing iterator with byte-level resync (ADR 0020).
+/// On framing error the scanner searches for the next candidate
+/// frame header rather than halting.  Yields
+/// `StreamItem::Corruption { bytes_skipped, cause }` when a
+/// candidate is found, or `StreamItem::Error` if none exists
+/// before end-of-input.
+pub fn iter_frames(bytes: &[u8]) -> FrameStream<'_>;
+
+pub struct FrameStream<'a> { /* private */ }
+
+impl<'a> Iterator for FrameStream<'a> {
+    type Item = StreamItem<Frame<'a>>;
+    fn next(&mut self) -> Option<Self::Item>;
+}
+
+/// Decode a single `rizer_etf::Term` into a typed `TraceEvent`.
+/// Pure; never panics on user input.
 pub fn parse_event(term: rizer_etf::Term) -> Result<TraceEvent, TraceError>;
 
 /// Convenience: iterate frames, decode each `Frame::Term`'s
 /// payload via `rizer_etf`, and feed the result through
 /// `parse_event`. `Drop` frames surface as `TraceEvent::Drop`.
 /// Errors at either layer surface as `Err(TraceError)`; the
-/// iterator stops on the first error.
+/// iterator stops on the first error.  Use `event_stream` for
+/// the resilient iterator.
 pub fn events(bytes: &[u8]) -> Events<'_>;
 
 pub struct Events<'a> { /* private */ }
 
 impl<'a> Iterator for Events<'a> {
     type Item = Result<TraceEvent, TraceError>;
+    fn next(&mut self) -> Option<Self::Item>;
+}
+
+/// Streaming event iterator with byte-level resync (ADR 0020).
+/// Yields `StreamItem<TraceEvent>`:
+/// - `Event(ev)`: successfully decoded trace event.
+/// - `Error(e)`: well-framed body that failed ETF decode or
+///   typed-event projection.  Iterator continues from the next
+///   frame.
+/// - `Corruption { bytes_skipped, cause }`: framing was lost;
+///   the scanner found the next candidate frame header.  Caller
+///   should treat the gap as a timing discontinuity.
+pub fn event_stream(bytes: &[u8]) -> EventStream<'_>;
+
+pub struct EventStream<'a> { /* private */ }
+
+impl<'a> Iterator for EventStream<'a> {
+    type Item = StreamItem<TraceEvent>;
     fn next(&mut self) -> Option<Self::Item>;
 }
 ```
@@ -425,6 +455,37 @@ pub enum SeqEndpoint {
 }
 ```
 
+### StreamItem (ADR 0020)
+
+```text
+/// Yielded by `iter_frames` and `event_stream`.  Generic over `E`
+/// so it covers both the framing layer (`StreamItem<Frame<'_>>`)
+/// and the event layer (`StreamItem<TraceEvent>`); re-exported by
+/// `rizer-fprof` for `StreamItem<FprofEvent>`.
+pub enum StreamItem<E> {
+    /// A successfully decoded event.
+    Event(E),
+
+    /// A well-framed body that failed to decode into a typed event.
+    /// The iterator advances past the bad frame and continues.
+    /// **Not** framing loss -- position is known, no bytes are
+    /// unaccounted for.
+    Error(TraceError),
+
+    /// Framing was lost.  The scanner advanced `bytes_skipped`
+    /// bytes to the next candidate frame header.  Treat as a
+    /// timing discontinuity; reset per-process accumulated state.
+    Corruption {
+        bytes_skipped: usize,
+        cause: TraceError,
+    },
+}
+```
+
+The `Error` / `Corruption` distinction is load-bearing for consumers:
+`Error` = well-framed payload that parsed wrong (skip and continue);
+`Corruption` = bytes were lost (gap, reset state).
+
 ### Error type
 
 ```text
@@ -574,10 +635,10 @@ conversion is needed at this layer.
   ADR 0002; lands when a streaming consumer surfaces the need.
 - **Parallel iteration / chunked decode.** The frame format is
   inherently sequential (no synchronisation marker), so
-  parallelism would need a per-byte resync strategy. v0.1 is
-  single-threaded. *Engineering reason:* the format does not
-  permit safe seek-and-resync; a chunked-decode design needs
-  upstream-format support that does not exist.
+  parallelism would need a per-byte resync strategy. Single-
+  threaded. *Engineering reason:* the format does not permit
+  safe seek-and-resync from an arbitrary position without
+  upstream-format support.
 
 ## Definition of done for v0.1
 

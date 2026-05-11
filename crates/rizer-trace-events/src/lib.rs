@@ -25,6 +25,7 @@ mod error;
 mod event;
 mod frame;
 mod parse;
+mod stream;
 
 pub use error::TraceError;
 pub use event::{
@@ -33,6 +34,7 @@ pub use event::{
     TraceEventKind, TraceMessage, Tracee,
 };
 pub use frame::{Frame, Frames};
+pub use stream::{EventStream, FrameStream, StreamItem};
 
 // Re-export the ETF decode error so consumers matching on
 // `TraceError::Etf(e)` can name the inner type without a direct dep on
@@ -42,9 +44,22 @@ pub use rizer_etf::DecodeError as EtfDecodeError;
 /// Iterate the binary file framing without ETF decoding.
 ///
 /// Errors are per-frame: a malformed frame returns `Err(TraceError)` and the
-/// iterator stops (the framing has no resync mechanism).
+/// iterator stops (no resync). Use [`iter_frames`] for the resilient iterator
+/// that scans past framing errors.
 pub fn frames(bytes: &[u8]) -> Frames<'_> {
     Frames::new(bytes)
+}
+
+/// Streaming framing iterator with byte-level resync.
+///
+/// Yields [`StreamItem<Frame<'_>>`].  On any framing error the scanner
+/// searches for the next candidate frame header rather than halting.  Yields
+/// [`StreamItem::Corruption`] with the skipped-byte count when a candidate is
+/// found, or [`StreamItem::Error`] if no candidate exists before end-of-input.
+///
+/// Use [`frames`] for the fail-fast framing iterator.
+pub fn iter_frames(bytes: &[u8]) -> FrameStream<'_> {
+    FrameStream::new(bytes)
 }
 
 /// Decode a single `rizer_etf::Term` into a typed `TraceEvent`.
@@ -64,6 +79,21 @@ pub fn parse_event(term: rizer_etf::Term) -> Result<TraceEvent, TraceError> {
 pub fn decode_event(body: &[u8]) -> Result<TraceEvent, TraceError> {
     let term = rizer_etf::decode_with_prefix(body)?;
     parse::parse_event(term)
+}
+
+/// Streaming event iterator with byte-level resync.
+///
+/// Yields [`StreamItem<TraceEvent>`].
+///
+/// - [`StreamItem::Event`]: successfully decoded trace event.
+/// - [`StreamItem::Error`]: well-framed payload that failed ETF decode or
+///   typed-event projection.  The iterator continues from the next frame.
+/// - [`StreamItem::Corruption`]: framing was lost; the scanner found the next
+///   candidate frame header.  Treat the gap as a timing discontinuity.
+///
+/// Use [`events`] for the fail-fast convenience iterator.
+pub fn event_stream(bytes: &[u8]) -> EventStream<'_> {
+    EventStream::new(bytes)
 }
 
 /// Convenience iterator: frames + ETF decode + typed projection.
