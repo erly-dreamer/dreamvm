@@ -143,6 +143,74 @@ impl Timestamp {
     }
 }
 
+/// The time unit associated with a `Timestamp` delta.
+///
+/// `Timestamp::delta_to` returns a value in the **native unit of the source
+/// variant**. This enum names those units and provides conversion helpers so
+/// tools can render deltas in a portable unit without embedding the conversion
+/// constants themselves.
+///
+/// ## Why units are not stored per-event
+///
+/// A trace file can contain millions of events. Storing a `TimestampUnit` on
+/// every `Timestamp` variant would add 1--2 bytes per event in memory and is
+/// redundant: all events in a single recording share the same unit (the flag
+/// that was active when the trace was started). The unit is a file-level
+/// annotation, not a per-event field. Tools attach it once (from a config flag
+/// or a recording-time annotation) and pass it alongside the event stream.
+///
+/// ## Unit semantics
+///
+/// - `Microsecond`: the unit for `Timestamp::NowStyle` deltas (OTP
+///   convention; `erlang:now()` returns `{MegaSec, Sec, MicroSec}`).
+/// - `Nanosecond`: uncommon but possible for custom recording setups.
+/// - `NativeMonotonic`: the unit for `Timestamp::Monotonic` and
+///   `Timestamp::StrictMonotonic` deltas. The native unit is returned by
+///   `erlang:system_info(time_unit)` on the originating VM; on Linux it is
+///   typically nanoseconds but is **not guaranteed by OTP** -- the VM may
+///   choose a different resolution on other platforms. Conversion to a
+///   portable unit requires a runtime query or recording-time annotation.
+///   `delta_to_microseconds` and `delta_to_nanoseconds` both return `None`
+///   for `NativeMonotonic`; the tool must resolve the unit itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum TimestampUnit {
+    /// Microseconds. Used by `Timestamp::NowStyle`.
+    Microsecond,
+    /// Nanoseconds. Uncommon; may be used by custom recording setups.
+    Nanosecond,
+    /// Native VM monotonic time unit (`erlang:system_info(time_unit)`).
+    /// Platform-specific and not resolvable from the trace file alone.
+    NativeMonotonic,
+}
+
+impl TimestampUnit {
+    /// Convert a delta value (in this unit) to microseconds.
+    ///
+    /// Returns `None` for `NativeMonotonic` because the native unit is
+    /// platform-specific and cannot be resolved from the parse alone --
+    /// the tool must supply it from a config flag or recording-time annotation.
+    pub fn delta_to_microseconds(self, delta: i64) -> Option<i64> {
+        match self {
+            TimestampUnit::Microsecond => Some(delta),
+            TimestampUnit::Nanosecond => Some(delta / 1_000),
+            TimestampUnit::NativeMonotonic => None,
+        }
+    }
+
+    /// Convert a delta value (in this unit) to nanoseconds.
+    ///
+    /// Returns `None` for `NativeMonotonic` for the same reason as
+    /// `delta_to_microseconds`.
+    pub fn delta_to_nanoseconds(self, delta: i64) -> Option<i64> {
+        match self {
+            TimestampUnit::Microsecond => Some(delta * 1_000),
+            TimestampUnit::Nanosecond => Some(delta),
+            TimestampUnit::NativeMonotonic => None,
+        }
+    }
+}
+
 /// Per-tag trace event payload, one variant per `erl_tracer:trace_tag()`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]

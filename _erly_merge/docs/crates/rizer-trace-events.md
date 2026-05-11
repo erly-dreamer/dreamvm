@@ -765,6 +765,18 @@ different variants. Negative results are valid when `later` is before
 `self`. See `TimestampUnit` for the conversion helpers that turn a
 delta into a portable unit.
 
+`TimestampUnit` enum (`Microsecond`, `Nanosecond`, `NativeMonotonic`):
+names the unit associated with a `delta_to` result. Tools attach it
+once at file level (from a config flag or recording-time annotation)
+rather than storing it per event (wasteful for million-event streams
+where all events share the same unit). Conversion helpers:
+- `delta_to_microseconds(delta: i64) -> Option<i64>`: returns `None`
+  for `NativeMonotonic` (platform-specific; tool must resolve from
+  `erlang:system_info(time_unit)` or recording annotation).
+- `delta_to_nanoseconds(delta: i64) -> Option<i64>`: same caveat for
+  `NativeMonotonic`. Derives `Hash, PartialOrd, Ord`; `serde` feature
+  adds `Serialize, Deserialize`.
+
 ## Open questions
 
 1. **`SendTarget::RegisteredName` vs `SendTarget::Pid`

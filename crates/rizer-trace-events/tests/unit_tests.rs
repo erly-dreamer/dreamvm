@@ -985,3 +985,78 @@ fn etf_decode_error_on_invalid_body() {
     let err = events.next().unwrap().unwrap_err();
     assert!(matches!(err, TraceError::Etf(_)), "got {err:?}");
 }
+
+// ---------------------------------------------------------------------------
+// TimestampUnit conversion helpers
+// ---------------------------------------------------------------------------
+
+use rizer_trace_events::TimestampUnit;
+
+#[test]
+fn timestamp_unit_microsecond_to_microseconds() {
+    assert_eq!(
+        TimestampUnit::Microsecond.delta_to_microseconds(1000),
+        Some(1000)
+    );
+    assert_eq!(
+        TimestampUnit::Microsecond.delta_to_microseconds(-42),
+        Some(-42)
+    );
+    assert_eq!(TimestampUnit::Microsecond.delta_to_microseconds(0), Some(0));
+}
+
+#[test]
+fn timestamp_unit_microsecond_to_nanoseconds() {
+    assert_eq!(
+        TimestampUnit::Microsecond.delta_to_nanoseconds(1),
+        Some(1_000)
+    );
+    assert_eq!(
+        TimestampUnit::Microsecond.delta_to_nanoseconds(-5),
+        Some(-5_000)
+    );
+    assert_eq!(TimestampUnit::Microsecond.delta_to_nanoseconds(0), Some(0));
+}
+
+#[test]
+fn timestamp_unit_nanosecond_to_microseconds() {
+    assert_eq!(
+        TimestampUnit::Nanosecond.delta_to_microseconds(1_000),
+        Some(1)
+    );
+    assert_eq!(
+        TimestampUnit::Nanosecond.delta_to_microseconds(999),
+        Some(0)
+    );
+    assert_eq!(
+        TimestampUnit::Nanosecond.delta_to_microseconds(-3_000),
+        Some(-3)
+    );
+}
+
+#[test]
+fn timestamp_unit_nanosecond_to_nanoseconds() {
+    assert_eq!(
+        TimestampUnit::Nanosecond.delta_to_nanoseconds(500),
+        Some(500)
+    );
+    assert_eq!(TimestampUnit::Nanosecond.delta_to_nanoseconds(0), Some(0));
+}
+
+#[test]
+fn timestamp_unit_native_monotonic_returns_none() {
+    assert_eq!(
+        TimestampUnit::NativeMonotonic.delta_to_microseconds(100),
+        None
+    );
+    assert_eq!(
+        TimestampUnit::NativeMonotonic.delta_to_nanoseconds(100),
+        None
+    );
+    // Even zero: None, because the unit is unresolved.
+    assert_eq!(
+        TimestampUnit::NativeMonotonic.delta_to_microseconds(0),
+        None
+    );
+    assert_eq!(TimestampUnit::NativeMonotonic.delta_to_nanoseconds(0), None);
+}
