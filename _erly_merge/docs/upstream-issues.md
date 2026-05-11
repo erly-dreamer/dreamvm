@@ -106,18 +106,38 @@ or `fixed: <release>` (merged + shipped).
   behaviour change requested. Low risk; high clarity benefit for
   tool builders consuming trace events.
 
-  **Tool-side workaround** (consumer concern, not rizer's): for any
-  consumer that classifies receive events by message content,
-  either (a) install a match spec at trace setup that emits a
-  discriminator (via `c_from == clock_service` condition), or
-  (b) accept the false-positive risk for the literal-`timeout`-atom
-  case (rare in real protocols) and treat `'receive'` events with
-  `Msg == timeout` as either the timeout path or a vanishingly-rare
-  real receipt.
+  **Status update (absorbed in foundation):** rizer now handles the
+  disambiguation at the foundation tier. `rizer-trace-events`
+  surfaces a typed `ReceiveMessage` enum with three variants:
+  `Consumed(Term)`, `TimeoutBranch`, and `UndiscriminatedTimeoutAtom`.
+  `rizer-trace-live` installs an `erlang:trace_pattern('receive',
+  [{['$1','_','_'],[],[{message,'$1'}]}], [])` match spec whenever a
+  recipe enables the `'receive'` flag; the spec binds the trace-arg
+  Node and emits it as the 5th element of receive trace events. The
+  decoder classifies any event with `Node == atom("clock_service")
+  AND Msg == atom("timeout")` as the after-N timeout-branch case
+  (100% precise -- the AND-Msg condition rules out the only other
+  `am_clock_service` source path, time_offset monitors at
+  `erts_emulator/beam/erl_proc_sig_queue.c:2497` which emit
+  `{'CHANGE', Ref, time_offset, ..., NewOffset}` messages, never
+  the bare atom `timeout`).
 
-  **Reproduction:** the two test programs are not committed
-  (ephemeral test artifacts under `/tmp/otp-trace-test/`). They are
-  trivial enough to reconstruct from the description above; if a
-  consumer in this repo ever needs to verify the behaviour against
-  a different OTP version, commit a small `tests/realfixture` test
-  along the same lines.
+  Traces captured *without* rizer-trace-live's match-spec setup
+  (external tools using `dbg`, `recon`, or hand-rolled
+  `erlang:trace/3` calls) carry the 4-element wire shape and
+  remain ambiguous when `Msg == atom("timeout")`. The typed
+  `UndiscriminatedTimeoutAtom` variant makes this explicit;
+  consumers apply policy.
+
+  The OTP-side doc patch is still worth filing as a clarification
+  -- this is "the rizer foundation absorbs the footgun for
+  consumers using our tracing path, but the underlying contract
+  remains ambiguous for everyone else."
+
+  **Reproduction:** the verification test programs are not
+  committed (ephemeral artifacts under `/tmp/otp-trace-test/`).
+  Trivial to reconstruct: install the bind-Node match spec and
+  emit Node as PAM; after-N timeout shows `Node == clock_service`,
+  all other receives show the real node atom. See
+  `crates/rizer-trace-events/tests/unit_tests.rs` for the typed
+  decoder coverage that codifies the discriminator.
