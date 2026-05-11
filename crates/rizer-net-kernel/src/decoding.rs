@@ -8,7 +8,7 @@
 //!
 //! All three BIFs have distinct wire shapes; no decoder aliasing.
 
-use rizer_etf::Term;
+use rizer_etf::{Term, describe_term};
 use rizer_symbols::Atom;
 
 use crate::error::NetKernelError;
@@ -46,8 +46,9 @@ pub fn parse_nodename_reply(term: Term, call: &'static str) -> Result<Atom, NetK
 ///
 /// OTP returns a map with the following fields (since OTP 25.0):
 /// - `started => no | static | dynamic`
-/// - `name => atom()` (present when `started != no`; may be `undefined`
-///   if `name_type = dynamic` and no peer has assigned a name yet)
+/// - `name => atom()` (present when `started != no`; is the atom
+///   `undefined` when `name_type = dynamic` and no peer has assigned
+///   a name yet -- surfaces as `Some(atom("undefined"))`, not `None`)
 /// - `name_type => static | dynamic` (present when `started != no`)
 /// - `name_domain => shortnames | longnames` (present when `started != no`)
 ///
@@ -55,7 +56,8 @@ pub fn parse_nodename_reply(term: Term, call: &'static str) -> Result<Atom, NetK
 ///
 /// Unknown atoms in `started`, `name_type`, or `name_domain` fields surface
 /// as `NetKernelError::DecodeState` so future OTP versions that add new
-/// variants do not produce a panic or silent truncation.
+/// variants do not produce a panic or silent truncation. A non-atom value
+/// for the `name` field also surfaces as `NetKernelError::DecodeState`.
 ///
 /// Reference: `lib/kernel/src/net_kernel.erl::get_state/0` lines 328-339;
 /// `handle_call(get_state, ...)` lines 1322-1343.
@@ -83,7 +85,7 @@ pub fn parse_get_state_reply(term: Term, call: &'static str) -> Result<DistState
             return Err(NetKernelError::DecodeState {
                 call,
                 field: "started",
-                got: Term::Atom(started).into(),
+                got: describe_term(&Term::Atom(started)),
             });
         }
     };
@@ -100,17 +102,30 @@ pub fn parse_get_state_reply(term: Term, call: &'static str) -> Result<DistState
 
     // When started, the other three keys are guaranteed by the OTP source
     // (net_kernel.erl lines 1339-1342).
-    let name = map_get_term_opt(&pairs, "name").map(|t| match t {
-        Term::Atom(a) => a,
-        other => Atom::from_utf8(format!("{other:?}").as_bytes())
-            .unwrap_or_else(|_| Atom::from_utf8(b"unknown").expect("fallback atom is valid")),
-    });
-
-    // `name` can be the atom `undefined` when name_type is dynamic and no
-    // peer has connected yet (net_kernel.erl lines 1330-1332). We preserve
-    // the `undefined` atom as-is: the caller sees `Some(atom("undefined"))`.
-    // This is intentional -- the field is present in the map, just holds
-    // the sentinel value.
+    //
+    // `name` is the atom node name. When name_type is dynamic and no peer
+    // has connected yet, OTP puts the atom `undefined` in the map; we
+    // preserve it as-is (net_kernel.erl lines 1330-1332). Non-atom values
+    // are a decoder error -- we do not coerce them.
+    let name = map_get_atom(&pairs, "name")
+        .map(Ok)
+        .or_else(|| {
+            // Key is present but not an atom: look up the raw term and fail.
+            pairs.iter().find_map(|(k, v)| {
+                if let Term::Atom(ka) = k
+                    && ka.as_str() == "name"
+                {
+                    Some(Err(NetKernelError::DecodeState {
+                        call,
+                        field: "name",
+                        got: describe_term(v),
+                    }))
+                } else {
+                    None
+                }
+            })
+        })
+        .transpose()?;
 
     let name_type_atom =
         map_get_atom(&pairs, "name_type").ok_or(NetKernelError::MissingStateKey {
@@ -124,7 +139,7 @@ pub fn parse_get_state_reply(term: Term, call: &'static str) -> Result<DistState
             return Err(NetKernelError::DecodeState {
                 call,
                 field: "name_type",
-                got: Term::Atom(name_type_atom).into(),
+                got: describe_term(&Term::Atom(name_type_atom)),
             });
         }
     };
@@ -141,7 +156,7 @@ pub fn parse_get_state_reply(term: Term, call: &'static str) -> Result<DistState
             return Err(NetKernelError::DecodeState {
                 call,
                 field: "name_domain",
-                got: Term::Atom(name_domain_atom).into(),
+                got: describe_term(&Term::Atom(name_domain_atom)),
             });
         }
     };
@@ -220,18 +235,6 @@ fn map_get_atom(pairs: &[(Term, Term)], key: &str) -> Option<Atom> {
             && let Term::Atom(va) = v
         {
             return Some(va.clone());
-        }
-    }
-    None
-}
-
-/// Look up a key in an ETF map by atom name, returning the value term.
-fn map_get_term_opt(pairs: &[(Term, Term)], key: &str) -> Option<Term> {
-    for (k, v) in pairs {
-        if let Term::Atom(ka) = k
-            && ka.as_str() == key
-        {
-            return Some(v.clone());
         }
     }
     None

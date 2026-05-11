@@ -178,7 +178,7 @@ mod tests {
         let codec_err = NetKernelError::DecodeState {
             call: "net_kernel:get_state",
             field: "started",
-            got: Term::SmallInteger(1).into(),
+            got: rizer_etf::describe_term(&Term::SmallInteger(1)),
         };
         let live_err: NetKernelLiveError = codec_err.into();
         assert!(matches!(live_err, NetKernelLiveError::DecodeState { .. }));

@@ -231,6 +231,23 @@ fn get_state_dynamic_name_undefined_preserved() {
     assert_eq!(state.name, Some(atom("undefined")));
 }
 
+#[test]
+fn get_state_non_atom_name_value_is_decode_state() {
+    // name => SmallInteger(42) is not a valid atom; must surface as a
+    // typed error rather than being coerced or silently truncated.
+    let reply = Term::Map(vec![
+        (atom_term("started"), atom_term("static")),
+        (atom_term("name"), Term::SmallInteger(42)),
+        (atom_term("name_type"), atom_term("static")),
+        (atom_term("name_domain"), atom_term("shortnames")),
+    ]);
+    let err = parse_get_state_reply(reply, GET_STATE).expect_err("should fail");
+    assert!(
+        matches!(err, NetKernelError::DecodeState { field, .. } if field == "name"),
+        "expected DecodeState(name), got {err:?}"
+    );
+}
+
 // ===========================================================================
 // get_net_ticktime
 // ===========================================================================

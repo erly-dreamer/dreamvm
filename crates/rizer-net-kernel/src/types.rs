@@ -30,9 +30,11 @@ pub struct DistState {
     pub started: StartedKind,
     /// The current node name, when distribution is running.
     ///
-    /// `None` when `started = No`. May also be `None` when
-    /// `name_type = Dynamic` and no peer has assigned a name yet
-    /// (`dynamic` start mode before first connection).
+    /// `None` only when `started = No` (the key is absent from the reply
+    /// map). When `name_type = Dynamic` and no peer has assigned a name
+    /// yet, OTP puts the atom `undefined` in the map; this surfaces as
+    /// `Some(atom("undefined"))`, not `None`. Behavioural guarantee #4 in
+    /// the scope doc.
     pub name: Option<Atom>,
     /// Whether the node name is static or dynamic.
     ///

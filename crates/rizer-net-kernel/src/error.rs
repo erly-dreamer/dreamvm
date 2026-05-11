@@ -9,58 +9,7 @@
 use rizer_etf::Term;
 use rizer_rpc::RpcEncodeError;
 
-// ---------------------------------------------------------------------------
-// TermDescription
-// ---------------------------------------------------------------------------
-
-/// A thin, cloneable description of an unexpected `Term` shape.
-///
-/// Carries enough information for a useful error message without cloning
-/// potentially-large sub-trees.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum TermDescription {
-    /// An atom with the given string value.
-    #[error("atom `{0}`")]
-    Atom(String),
-    /// A small integer or integer with the given value.
-    #[error("integer {0}")]
-    Integer(i64),
-    /// A tuple of the given arity.
-    #[error("tuple/{0}")]
-    Tuple(usize),
-    /// A list with the given head length.
-    #[error("list({length})")]
-    List {
-        /// Number of elements in the list head.
-        length: usize,
-    },
-    /// A map with the given number of pairs.
-    #[error("map({pairs} pairs)")]
-    Map {
-        /// Number of key-value pairs in the map.
-        pairs: usize,
-    },
-    /// Any other shape not categorised above.
-    #[error("other term shape")]
-    OtherShape,
-}
-
-impl From<Term> for TermDescription {
-    fn from(t: Term) -> Self {
-        match &t {
-            Term::Atom(a) => TermDescription::Atom(a.as_str().to_owned()),
-            Term::SmallInteger(n) => TermDescription::Integer(*n as i64),
-            Term::Integer(n) => TermDescription::Integer(*n as i64),
-            Term::Tuple(elems) => TermDescription::Tuple(elems.len()),
-            Term::List { elements, .. } => TermDescription::List {
-                length: elements.len(),
-            },
-            Term::Nil => TermDescription::List { length: 0 },
-            Term::Map(pairs) => TermDescription::Map { pairs: pairs.len() },
-            _ => TermDescription::OtherShape,
-        }
-    }
-}
+pub use rizer_etf::TermDescription;
 
 // ---------------------------------------------------------------------------
 // NetKernelError
@@ -162,7 +111,7 @@ mod tests {
         let err = NetKernelError::DecodeState {
             call: "net_kernel:get_state",
             field: "started",
-            got: Term::SmallInteger(99).into(),
+            got: rizer_etf::describe_term(&Term::SmallInteger(99)),
         };
         let msg = err.to_string();
         assert!(msg.contains("started"), "{msg}");
@@ -179,7 +128,7 @@ mod tests {
     #[test]
     fn term_description_from_map() {
         let t = Term::Map(vec![]);
-        let desc: TermDescription = t.into();
-        assert!(matches!(desc, TermDescription::Map { pairs: 0 }));
+        let desc = rizer_etf::describe_term(&t);
+        assert!(matches!(desc, TermDescription::Map { entries: 0 }));
     }
 }
