@@ -190,12 +190,15 @@ fn parse_call(
     term: &Term,
 ) -> Result<FprofEvent, FprofError> {
     // fprof's call payload: [MFA-or-MFArgs, {cp, CP_or_undefined}].
-    // Plain (non-fprof) traces would have only [MFA] without the
-    // cp annotation; surface those as Unknown so consumers can
-    // tell the file isn't actually an fprof recording.
-    if payload.len() != 2 {
+    // Plain trace calls (without the `{cp, CP}` annotation) have
+    // payload.len() == 1. These appear when trace_pattern/3 with a
+    // match spec is active alongside fprof (e.g. `exception_trace`
+    // setups add their own call records). Decode them as `Call` with
+    // `caller: None` -- the same shape as `{cp, undefined}`.
+    if payload.is_empty() || payload.len() > 2 {
         return Ok(FprofEvent::Unknown { term: term.clone() });
     }
+    let plain_call = payload.len() == 1;
     let callee = match parse_mfa_or_args(&payload[0]) {
         Some(FprofMfaArgs::Arity(mfa)) => mfa,
         Some(FprofMfaArgs::Args {
@@ -223,11 +226,17 @@ fn parse_call(
             });
         }
     };
-    let caller = parse_cp(&payload[1]).map_err(|detail| FprofError::FieldShape {
-        frame_index,
-        field: "call.cp",
-        detail,
-    })?;
+    let caller = if plain_call {
+        // Plain call record: no {cp, CP} annotation. Treat as `caller: None`
+        // (indistinguishable from {cp, undefined} at this level).
+        None
+    } else {
+        parse_cp(&payload[1]).map_err(|detail| FprofError::FieldShape {
+            frame_index,
+            field: "call.cp",
+            detail,
+        })?
+    };
 
     Ok(FprofEvent::Call {
         pid,

@@ -5,7 +5,7 @@
 
 use rizer_etf::Term;
 use rizer_symbols::{Atom, Pid};
-use rizer_trace_events::Timestamp;
+use rizer_trace_events::{ExceptionClass, Timestamp};
 
 /// One event from an fprof trace file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,6 +75,24 @@ pub enum FprofEvent {
         pid: Pid,
         parent: Pid,
         init: FprofMfaArgs,
+        timestamp: Timestamp,
+    },
+
+    /// `{trace_ts, Pid, exception_from, {M,F,A}, {Class,Value}, TS}`.
+    /// The process raised an exception while executing `mfa`. `class`
+    /// is one of `error`, `exit`, `throw` (or an unrecognised atom for
+    /// forward-compatibility); `value` is the raw exception term.
+    ///
+    /// Routing to `FprofEvent::Unknown` before this variant existed
+    /// silently corrupted aggregation engines: the function was never
+    /// popped from the call stack, so all subsequent OWN/ACC
+    /// accumulation on that process was wrong. The proper variant lets
+    /// the engine pop the call stack on exception.
+    ExceptionFrom {
+        pid: Pid,
+        mfa: FprofMfa,
+        class: ExceptionClass,
+        value: Term,
         timestamp: Timestamp,
     },
 

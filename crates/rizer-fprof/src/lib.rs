@@ -32,6 +32,6 @@ pub use error::FprofError;
 pub use event::{FprofEvent, FprofMfa, FprofMfaArgs, GcKind};
 pub use profile::{FprofProfile, open, parse};
 
-// Re-export the canonical timestamp type so consumers do not
-// need to pull in rizer-trace-events directly.
-pub use rizer_trace_events::Timestamp;
+// Re-export canonical types from rizer-trace-events so consumers do
+// not need a direct dep on that crate.
+pub use rizer_trace_events::{ExceptionClass, Timestamp};

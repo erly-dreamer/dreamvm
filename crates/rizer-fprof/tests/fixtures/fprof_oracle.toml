@@ -20,3 +20,10 @@ fixture = "prime-fold-typical"
 event_count = 4910
 tag_counts = [["call", 3855], ["gc_minor_end", 16], ["gc_minor_start", 16], ["in", 5], ["out", 5], ["return_to", 1013]]
 top_mfa_calls = [["erlang:demonitor/1", 1], ["erlang:ensure_tracer_module_loaded/2", 1], ["erlang:monitor/2", 1], ["erlang:put/2", 3], ["erlang:trace/3", 1], ["erlang:trace_delivered/1", 1], ["erlang:whereis/1", 1], ["erts_internal:trace/3", 1], ["fprof:call/1", 1], ["fprof:handle_req/3", 1], ["fprof:just_call/2", 1], ["fprof:reply/2", 1], ["fprof:server_loop/1", 1], ["fprof:trace/1", 1], ["fprof:trace_off/0", 1], ["fprof_worker:count_if_prime/2", 500], ["fprof_worker:is_prime/1", 500], ["fprof_worker:is_prime/2", 2207], ["lists:foldl_1/3", 500], ["lists:seq_loop/3", 126]]
+
+[[entry]]
+kind = "profile"
+fixture = "exception-throw"
+event_count = 68
+tag_counts = [["call", 32], ["exception_from", 2], ["in", 6], ["out", 6], ["return_to", 22]]
+top_mfa_calls = [["erlang:demonitor/1", 1], ["erlang:ensure_tracer_module_loaded/2", 3], ["erlang:error/1", 1], ["erlang:monitor/2", 1], ["erlang:put/2", 3], ["erlang:raise/3", 1], ["erlang:trace/3", 1], ["erlang:trace_delivered/1", 1], ["erlang:trace_pattern/3", 2], ["erlang:whereis/1", 1], ["erts_internal:trace/3", 1], ["erts_internal:trace_pattern/3", 2], ["fprof:call/1", 1], ["fprof:handle_req/3", 1], ["fprof:just_call/2", 1], ["fprof:reply/2", 1], ["fprof:server_loop/1", 1], ["fprof:trace/1", 1], ["fprof:trace_off/0", 1], ["lists:keyfind/3", 3]]

@@ -19,7 +19,7 @@ const FPROF_FIXTURE_DIR_REL: &str = "crates/rizer-fprof/tests/fixtures";
 const FPROF_PROBE_REL: &str = "oracles/fprof/probe.erl";
 const FPROF_ORACLE_REL: &str = "../rizer-fprof/tests/fixtures/fprof_oracle.toml";
 
-const FPROF_FIXTURE_NAMES: &[&str] = &["prime-fold-typical"];
+const FPROF_FIXTURE_NAMES: &[&str] = &["prime-fold-typical", "exception-throw"];
 
 /// Erlang escript that drives fprof to produce a trace file at
 /// the given destination path.
@@ -45,7 +45,10 @@ pub fn gen_fprof_fixtures() -> Result<(), String> {
     fs::write(&script_path, FPROF_GEN_ERL)
         .map_err(|e| format!("writing fixture gen script: {e}"))?;
 
-    let scenarios: &[(&str, &str)] = &[("prime_fold_typical", "prime-fold-typical")];
+    let scenarios: &[(&str, &str)] = &[
+        ("prime_fold_typical", "prime-fold-typical"),
+        ("exception_throw", "exception-throw"),
+    ];
 
     for (scenario, dirname) in scenarios {
         let dest_dir = fixtures_dest.join(dirname);
