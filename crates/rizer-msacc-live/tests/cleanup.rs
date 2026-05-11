@@ -171,3 +171,21 @@ fn invalid_window_zero_duration_sends_no_envelope() {
         "sample(Duration::ZERO) must not send any RPC"
     );
 }
+
+/// `Status::Unknown` -> `MsaccLiveError::NodeDown` routing path.
+/// `MockAdapter::dropping_after_send` records the outgoing call
+/// envelope, then on the next `poll` emits `DistEvent::Closed`.
+/// `Rpc::on_event` handles `Closed` by calling `on_disconnect()`
+/// internally, draining pending state; `rpc.poll(pending_id)` then
+/// returns `Status::Unknown`, which `drive_pending` surfaces as
+/// `NodeDown { call }`.
+#[test]
+fn channel_close_after_send_surfaces_as_nodedown() {
+    let (adapter, _sent) = MockAdapter::dropping_after_send();
+    let mut live = MsaccLive::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    let result = live.available();
+    assert!(
+        matches!(result, Err(MsaccLiveError::NodeDown { .. })),
+        "expected NodeDown after channel closure, got {result:?}"
+    );
+}

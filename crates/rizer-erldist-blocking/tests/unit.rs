@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use rizer_erldist::{DFlags, HandshakeIdentity, HandshakeRole};
+use rizer_erldist::{DFlags, DistEvent, HandshakeIdentity, HandshakeRole};
 use rizer_erldist_blocking::connect_at;
 use rizer_erldist_blocking::{
     AddressFamily, AuthStage, ConnectOptions, DistBlockingError, DistMessage, TickConfig,
@@ -558,7 +558,9 @@ fn tick_fires_after_interval() {
 #[test]
 fn dead_peer_detection() {
     // Harness completes the handshake, then stops sending anything.
-    // After net_ticktime (200ms) poll() should return PeerNotResponding.
+    // After net_ticktime (200ms) poll() should emit `DistEvent::Closed`
+    // exactly once, then return `Err(PeerNotResponding)` on subsequent
+    // polls.
     let (addr, _handle) = spawn_harness(|mut stream| {
         do_harness_handshake(&mut stream, "peer@127.0.0.1");
         // Hold the connection open but never send anything.
@@ -570,12 +572,19 @@ fn dead_peer_detection() {
     let mut conn =
         connect_at(addr, &local_identity(), &peer_name(), COOKIE, &opts).expect("connect");
 
-    // Poll with a generous timeout; should error with PeerNotResponding
-    // after net_ticktime (200ms).
-    let err = conn
+    // First poll after net_ticktime expiry emits Closed.
+    let events = conn
         .poll(Duration::from_secs(2))
-        .expect_err("should get PeerNotResponding");
+        .expect("first poll should emit Closed event");
+    assert!(
+        events.iter().any(|e| matches!(e, DistEvent::Closed)),
+        "expected DistEvent::Closed in events; got: {events:?}"
+    );
 
+    // Second poll returns the canonical PeerNotResponding error.
+    let err = conn
+        .poll(Duration::from_millis(50))
+        .expect_err("second poll should return PeerNotResponding");
     assert!(
         matches!(err, DistBlockingError::PeerNotResponding),
         "expected PeerNotResponding, got: {err}"

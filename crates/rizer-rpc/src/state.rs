@@ -245,6 +245,14 @@ impl Rpc {
     /// the [`PendingId`] is returned. All other event shapes are
     /// ignored and `None` is returned; they belong to the consumer.
     pub fn on_event(&mut self, event: &DistEvent) -> Option<PendingId> {
+        // `Closed` carries no per-call match information; it drains all
+        // pending state so subsequent `poll(id)` calls return
+        // `Status::Unknown`. The consumer reads that as "peer went down
+        // mid-call" without needing to inspect the event stream itself.
+        if let DistEvent::Closed = event {
+            let _ = self.on_disconnect();
+            return None;
+        }
         let DistEvent::Message(msg) = event else {
             return None;
         };

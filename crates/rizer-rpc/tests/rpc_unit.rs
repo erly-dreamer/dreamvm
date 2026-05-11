@@ -790,3 +790,33 @@ fn on_disconnect_returns_ids_in_ascending_order() {
     let drained = r.on_disconnect();
     assert_eq!(drained, vec![id_first, id_second, id_third]);
 }
+
+// ---------------------------------------------------------------------------
+// Rpc::on_event with DistEvent::Closed -- drains pending state internally
+// ---------------------------------------------------------------------------
+
+#[test]
+fn on_event_closed_drains_pending_state_and_polls_return_unknown() {
+    let mut r = rpc();
+    let (id_a, _) = r.call(atom("erlang"), atom("node"), Term::Nil);
+    let (id_b, _) = r.call(atom("erlang"), atom("nodes"), Term::Nil);
+
+    let pending = r.on_event(&DistEvent::Closed);
+    assert!(
+        pending.is_none(),
+        "Closed event matches no specific pending id; got {pending:?}"
+    );
+
+    // Both pending ids should now resolve to Unknown -- the natural
+    // signal for "peer went down mid-call" that `drive_pending`-style
+    // loops surface as `NodeDown`.
+    assert_eq!(r.poll(id_a), Status::Unknown);
+    assert_eq!(r.poll(id_b), Status::Unknown);
+}
+
+#[test]
+fn on_event_closed_on_empty_state_is_a_noop_with_unknown_for_unknown_ids() {
+    let mut r = rpc();
+    let pending = r.on_event(&DistEvent::Closed);
+    assert!(pending.is_none());
+}

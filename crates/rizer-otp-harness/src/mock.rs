@@ -79,6 +79,11 @@ pub struct MockAdapter {
     pending_alias: Option<(Ref, Pid)>,
     replies: VecDeque<Term>,
     send_fails: bool,
+    /// When `Some`, the adapter records exactly one outgoing send and
+    /// then emits `DistEvent::Closed` on the next `poll`. The bool
+    /// inside tracks whether the close event has been emitted yet
+    /// (`true` once emitted; subsequent polls return `Ok(vec![])`).
+    drop_after_send: Option<bool>,
 }
 
 impl MockAdapter {
@@ -96,6 +101,7 @@ impl MockAdapter {
             pending_alias: None,
             replies: VecDeque::from(replies),
             send_fails: false,
+            drop_after_send: None,
         };
         (adapter, sent)
     }
@@ -119,6 +125,34 @@ impl MockAdapter {
             pending_alias: None,
             replies: VecDeque::new(),
             send_fails: true,
+            drop_after_send: None,
+        };
+        (adapter, sent)
+    }
+
+    /// Build a `MockAdapter` that records one outgoing send and then
+    /// emits [`DistEvent::Closed`] on the next `poll`, modelling a dist
+    /// channel closing mid-RPC. The companion [`Rpc::on_event`] handles
+    /// `Closed` by calling [`Rpc::on_disconnect`] internally, so the
+    /// consumer's next `Rpc::poll(pending_id)` returns
+    /// [`Status::Unknown`] and `drive_pending`-style loops surface
+    /// `NodeDown`.
+    ///
+    /// Use for per-error-variant tests covering the
+    /// `Status::Unknown -> NodeDown` routing path in each phase-9.5
+    /// live wrapper.
+    ///
+    /// [`Rpc::on_event`]: rizer_rpc::Rpc::on_event
+    /// [`Rpc::on_disconnect`]: rizer_rpc::Rpc::on_disconnect
+    /// [`Status::Unknown`]: rizer_rpc::Status::Unknown
+    pub fn dropping_after_send() -> (Self, Rc<RefCell<Vec<DistMessage>>>) {
+        let sent = Rc::new(RefCell::new(Vec::new()));
+        let adapter = Self {
+            sent: sent.clone(),
+            pending_alias: None,
+            replies: VecDeque::new(),
+            send_fails: false,
+            drop_after_send: Some(false),
         };
         (adapter, sent)
     }
@@ -149,6 +183,16 @@ impl Adapter for MockAdapter {
     /// to surface the timeout error; the adapter itself returning early
     /// is a feature, not a contract violation.
     fn poll(&mut self, _timeout: Duration) -> Result<Vec<DistEvent>, MockError> {
+        // dropping_after_send mode: once a send has been recorded, emit
+        // `DistEvent::Closed` exactly once; subsequent polls return
+        // empty (the channel is "closed" from the adapter's view).
+        if let Some(emitted) = self.drop_after_send.as_mut() {
+            if !*emitted && !self.sent.borrow().is_empty() {
+                *emitted = true;
+                return Ok(vec![DistEvent::Closed]);
+            }
+            return Ok(vec![]);
+        }
         let Some(reply_term) = self.replies.pop_front() else {
             return Ok(vec![]);
         };

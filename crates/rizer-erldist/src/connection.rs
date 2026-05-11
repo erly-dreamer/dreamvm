@@ -85,6 +85,23 @@ pub enum DistEvent {
         /// The typed decode error.
         source: DistError,
     },
+
+    /// The dist channel has closed.
+    ///
+    /// Emitted at most once per connection lifetime, at the moment
+    /// closure is detected (peer EOF, dead-peer timeout, decode failure
+    /// requiring socket shutdown). After this event, the adapter
+    /// returns errors on further `send`/`poll` calls; consumers should
+    /// stop using the connection.
+    ///
+    /// The companion `Rpc` state machine handles this event by calling
+    /// `Rpc::on_disconnect()` internally, so generic `drive_pending`-
+    /// style loops that feed every `DistEvent` to `Rpc::on_event` and
+    /// then check `Rpc::poll(pending_id)` will see `Status::Unknown` for
+    /// any in-flight call -- the natural signal for "peer went down."
+    /// Consumers that drive the wire directly without `Rpc` can match on
+    /// this variant themselves.
+    Closed,
 }
 
 /// The post-handshake distribution connection state machine.

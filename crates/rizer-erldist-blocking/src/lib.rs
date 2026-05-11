@@ -390,6 +390,10 @@ pub struct DistConnection {
     last_read_at: Instant,
     // Events buffered between `poll` calls.
     event_queue: VecDeque<DistEvent>,
+    // True after `DistEvent::Closed` has been emitted to a caller.
+    // Once set, peer-drop detection sites return the canonical
+    // `Err(DistBlockingError::Closed)` instead of re-emitting the event.
+    closed_signaled: bool,
 }
 
 impl DistConnection {
@@ -477,7 +481,7 @@ impl DistConnection {
             // Step 2: dead-peer detection.
             let now = Instant::now();
             if now > self.last_read_at + self.tick.net_ticktime {
-                return Err(DistBlockingError::PeerNotResponding);
+                return self.signal_closed_or_err(DistBlockingError::PeerNotResponding);
             }
 
             // Step 3: flush write buffer opportunistically.
@@ -494,7 +498,9 @@ impl DistConnection {
                         }
                     }
                     Err(e) if is_timeout_error(&e) => {}
-                    Err(e) => return Err(DistBlockingError::Write { source: e }),
+                    Err(e) => {
+                        return self.signal_closed_or_err(DistBlockingError::Write { source: e });
+                    }
                 }
             }
 
@@ -516,7 +522,9 @@ impl DistConnection {
                         // Could not send tick; queue it.
                         self.write_buf.extend_from_slice(&tick_bytes);
                     }
-                    Err(e) => return Err(DistBlockingError::Write { source: e }),
+                    Err(e) => {
+                        return self.signal_closed_or_err(DistBlockingError::Write { source: e });
+                    }
                 }
             }
 
@@ -543,12 +551,17 @@ impl DistConnection {
                 .min(until_dead)
                 .max(Duration::from_millis(1));
 
-            let socket = self.socket.as_mut().ok_or(DistBlockingError::Closed)?;
-            let _ = socket.set_read_timeout(Some(read_timeout));
-
-            let n = match socket.read(&mut self.read_buf) {
+            let read_result = match self.socket.as_mut() {
+                Some(socket) => {
+                    let _ = socket.set_read_timeout(Some(read_timeout));
+                    socket.read(&mut self.read_buf)
+                }
+                None => return Err(DistBlockingError::Closed),
+            };
+            let n = match read_result {
                 Ok(0) => {
-                    return Err(DistBlockingError::Read {
+                    // Peer closed the TCP connection cleanly.
+                    return self.signal_closed_or_err(DistBlockingError::Read {
                         source: io::Error::new(
                             io::ErrorKind::UnexpectedEof,
                             "peer closed the connection",
@@ -562,7 +575,9 @@ impl DistConnection {
                     }
                     continue;
                 }
-                Err(e) => return Err(DistBlockingError::Read { source: e }),
+                Err(e) => {
+                    return self.signal_closed_or_err(DistBlockingError::Read { source: e });
+                }
             };
 
             // Step 6: feed bytes. Bump last_read_at only when feed_bytes
@@ -581,7 +596,8 @@ impl DistConnection {
 
             for event in events {
                 if let DistEvent::BadFrame { source } = event {
-                    return Err(DistBlockingError::DecodeAfterHandshake { source });
+                    return self
+                        .signal_closed_or_err(DistBlockingError::DecodeAfterHandshake { source });
                 }
                 self.event_queue.push_back(event);
             }
@@ -590,6 +606,27 @@ impl DistConnection {
                 return Ok(Vec::new());
             }
         }
+    }
+
+    /// First-time-closure helper used at every peer-drop / channel-fault
+    /// detection site in [`Self::poll`].
+    ///
+    /// On the first invocation, sets `closed_signaled` and returns
+    /// `Ok(vec![..buffered events.., DistEvent::Closed])`, draining any
+    /// events that were already queued so callers see the last batch of
+    /// normal events followed by the close signal. On subsequent calls
+    /// (which can only happen if a caller keeps polling after the close
+    /// event was already delivered) returns the canonical `err`.
+    fn signal_closed_or_err(
+        &mut self,
+        err: DistBlockingError,
+    ) -> Result<Vec<DistEvent>, DistBlockingError> {
+        if self.closed_signaled {
+            return Err(err);
+        }
+        self.closed_signaled = true;
+        self.event_queue.push_back(DistEvent::Closed);
+        Ok(self.event_queue.drain(..).collect())
     }
 
     /// Flush pending writes and close the connection gracefully.
@@ -884,6 +921,7 @@ fn run_handshake(
         last_write_at: now,
         last_read_at: now,
         event_queue: VecDeque::new(),
+        closed_signaled: false,
     })
 }
 

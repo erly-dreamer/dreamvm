@@ -192,3 +192,21 @@ fn whereis_name_pid_decodes_to_some() {
         .expect("whereis_name");
     assert_eq!(result, Some(pid));
 }
+
+/// `Status::Unknown` -> `GlobalLiveError::NodeDown` routing path.
+/// `MockAdapter::dropping_after_send` records the outgoing call
+/// envelope, then on the next `poll` emits `DistEvent::Closed`.
+/// `Rpc::on_event` handles `Closed` by calling `on_disconnect()`
+/// internally, draining pending state; `rpc.poll(pending_id)` then
+/// returns `Status::Unknown`, which `drive_pending` surfaces as
+/// `NodeDown { call }`.
+#[test]
+fn channel_close_after_send_surfaces_as_nodedown() {
+    let (adapter, _sent) = MockAdapter::dropping_after_send();
+    let mut live = GlobalLive::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    let result = live.registered_names();
+    assert!(
+        matches!(result, Err(GlobalLiveError::NodeDown { .. })),
+        "expected NodeDown after channel closure, got {result:?}"
+    );
+}
