@@ -79,6 +79,14 @@ one that links the old.
   split. In scope: BIF-query wrappers whose codec serves a
   sans-io consumer; out of scope: lifecycle-oriented `-live`
   crates (`rizer-trace-live`, `rizer-msacc-live`, etc.).
+- [0018](0018-probe-convention.md) -- Every file-reading crate
+  exports `pub fn probe(bytes: &[u8]) -> bool`. Bounded byte
+  inspection only; no full parse. Mutual exclusion within
+  format families is a discipline rule enforced by cross-fixture
+  tests. ETF-family disambiguation uses raw tag-byte inspection,
+  not the full ETF decoder. Op-framed family (fprof /
+  trace-events) decodes one frame header; their probes are
+  mutually exclusive by tuple-arity check.
 - [0019](0019-canonical-mfa-identity-type.md) -- Applies ADR
   0011's consolidation discipline to the MFA identity type.
   Defines `rizer_symbols::Mfa { module, function, arity: u32 }`
