@@ -1,0 +1,348 @@
+# rizer-project-lock
+
+Status: candidate
+Release: v0.1
+Layer: 4 (depends on `rizer-symbols`, `rizer-etf`,
+`rizer-erl-term`, `rizer-source`)
+
+## What this crate is
+
+A typed view over BEAM-ecosystem project lock files: rebar3's
+`rebar.lock` (Erlang term file) and Mix's `mix.lock` (Elixir
+source map). Both pin transitive dependencies with versions and
+checksums for reproducible builds; both encode the same
+fundamentally-shaped information in different surface syntaxes.
+This crate decodes both into a shared typed `Lockfile` value
+(deps + per-dep source + checksums + lock-format version).
+
+The crate decides nothing about whether the locked deps are
+*reachable* (do they exist on hex.pm? on the configured
+self-hosted hex registry? on the git remote?), whether
+checksums *verify* (cryptographic verification is a downstream
+concern), or whether the dep graph is *acyclic*; it surfaces
+the *shape* of the file. Stewardship matches the other phase-8
+view crates.
+
+The named consumer is security-audit / reproducibility tooling
+that wants to walk pinned deps without invoking rebar3 or mix
+as a subprocess. Beyond that, the standard tool-builder test
+applies: a developer writing a CVE scanner, an SBOM exporter,
+or a "what's actually on the build path" report will reach for
+this without prompting.
+
+References:
+
+- `~/github/erlang/rebar3/`:
+  - `apps/rebar/src/rebar_config.erl` -- canonical
+    consume_lock_file shape (the Erlang side reads its own
+    output)
+  - rebar.lock format documented in rebar3 docs:
+    `{LockVsn :: string(), [DepEntry]}` plus optional
+    `[{pkg_hash, [...]}, {pkg_hash_ext, [...]}]` second term
+- `~/github/elixir-lang/elixir/`:
+  - `lib/mix/lib/mix/dep/lock.ex` -- canonical write_lock
+    shape (the Elixir side reads its own output)
+  - mix.lock is an Elixir map literal `%{ "name" => Tuple, ... }`
+- Sample fixtures:
+  - rebar.lock empty: `~/github/erlang/rebar3/rebar.lock`
+    (literally `[].`)
+  - rebar.lock with hex deps:
+    `~/github/zhongwencool/observer_cli/rebar.lock`
+  - mix.lock with multiple sources:
+    `~/github/bitwalker/uniq/mix.lock`,
+    `~/github/elixir-ecto/postgrex/mix.lock`
+
+## Scope
+
+### Crate-wide shape
+
+```text
+// Two entry points -- one per format. Both produce a Lockfile.
+pub fn parse_rebar_lock(bytes: &[u8]) -> Result<Lockfile, LockfileError>;
+pub fn parse_mix_lock(bytes: &[u8]) -> Result<Lockfile, LockfileError>;
+
+pub struct Lockfile {
+    /// The lock format version string the file declares.
+    /// rebar3: e.g. "1.2.0" from the leading `{Vsn, ...}`
+    /// tuple. mix: there is no top-level version in the
+    /// file; populated as `None`.
+    pub format_version: Option<String>,
+    /// Locked packages in source order.
+    pub packages: Vec<LockedPackage>,
+}
+
+pub struct LockedPackage {
+    /// Package name (e.g. "phoenix"). String, not Atom: the
+    /// names are user-facing and may include characters
+    /// outside the atom-friendly set in principle (though
+    /// in practice they are atom-like).
+    pub name: String,
+    /// Where the package comes from.
+    pub source: PackageSource,
+    /// rebar3-only: the "level" integer (0 = top-level dep,
+    /// 1+ = transitive). mix.lock does not encode level
+    /// per package; populated as `None`.
+    pub level: Option<u32>,
+    /// SHA-256 checksum of the package archive (the "outer"
+    /// hash in hex parlance). Hex-encoded uppercase string
+    /// for rebar3, hex-encoded lowercase for mix; this crate
+    /// preserves the source-file casing without normalising.
+    pub checksum_outer: Option<String>,
+    /// SHA-256 checksum of the package contents (the "inner"
+    /// hash). Same casing notes as `checksum_outer`.
+    pub checksum_inner: Option<String>,
+}
+
+pub enum PackageSource {
+    /// Hex.pm (or a configured hex-format mirror).
+    Hex {
+        /// Package name as recorded in the source field.
+        /// May differ from `LockedPackage::name` in
+        /// principle (e.g. when locked under an alias);
+        /// preserve verbatim.
+        package: String,
+        /// Pinned version string (e.g. "1.7.10").
+        version: String,
+        /// rebar3 only: the build-tool atoms like `[:mix]`
+        /// that appear in mix.lock entries are surfaced
+        /// here. None for rebar3.
+        build_tools: Vec<String>,
+        /// mix only: the repository identifier (default
+        /// "hexpm"). None for rebar3 (rebar3 stores repo
+        /// info in rebar.config, not the lock).
+        repo: Option<String>,
+    },
+    /// Git source.
+    Git {
+        /// Clone URL.
+        url: String,
+        /// The pinned ref (commit SHA, tag, or branch).
+        reference: String,
+        /// Optional sub-directory within the cloned repo
+        /// (rebar3 `git_subdir`; mix has no analogue at
+        /// v0.1 -- subdirectories surface as None).
+        sub_dir: Option<String>,
+    },
+    /// A source kind we recognise the tag of but do not
+    /// model in detail at v0.1. Carries the tag and the
+    /// raw payload for forward-compat.
+    Unrecognised {
+        /// The source-tag atom (e.g. "path", "hg",
+        /// "fossil") preserved verbatim.
+        tag: String,
+        /// The remainder of the source tuple as raw text
+        /// from the source file. Lossy; consumers needing
+        /// structured access prompt this crate to add a
+        /// dedicated variant.
+        payload: String,
+    },
+}
+```
+
+### Error type
+
+```text
+pub enum LockfileError {
+    /// rebar.lock: top-level term is not the canonical
+    /// `{Vsn, [Deps]}` 2-tuple.
+    NotLockfileTuple { got: TermDescription },
+
+    /// rebar.lock: a dep entry is not a 3-tuple
+    /// `{Name, Source, Level}` or its source field is
+    /// malformed.
+    BadDepEntry { detail: String },
+
+    /// mix.lock: top-level shape is not a map literal.
+    NotMixMap { detail: String },
+
+    /// mix.lock: a map entry's value is not a recognised
+    /// tuple shape.
+    BadMixEntry { name: String, detail: String },
+
+    /// ETF / source-text parse failed at the byte boundary.
+    Parse { detail: String },
+}
+```
+
+`TermDescription` is re-exported from `rizer-etf`.
+
+### Behavioural guarantees
+
+1. **Order preservation.** `packages` preserves source order
+   for both formats. mix.lock map iteration follows the
+   parsed entry order from the tree-sitter walk; rebar.lock
+   list order is preserved by `rizer-erl-term::parse_term`.
+2. **Casing preserved.** rebar3 writes hex-checksum strings
+   uppercase; mix writes them lowercase. Neither is wrong;
+   we preserve. Consumers that need a normalised form
+   uppercase / lowercase before comparing.
+3. **Unknown source tags do not fail.** The `PackageSource`
+   enum covers `Hex`, `Git`, and `Unrecognised` (forward-
+   compat catch-all); a new source kind in either tool
+   surfaces as `Unrecognised { tag, payload }` rather than
+   `BadDepEntry` or `BadMixEntry`. Future versions add
+   typed variants when consumers surface them.
+4. **Empty lockfiles parse to empty `packages`.** rebar3's
+   degenerate `[].` and a mix.lock with `%{}` both produce
+   `Lockfile { format_version: ..., packages: vec![] }`.
+5. **No cross-format normalisation.** A `Hex` package
+   parsed from rebar.lock and the same package parsed from
+   mix.lock are compared via their `package` + `version`
+   fields; the surrounding `LockedPackage` carries
+   format-specific fields (`level` / `repo`) honestly.
+
+## Out of scope
+
+### Out of domain
+
+- **Resolving deps to disk paths.** `_build/` resolution,
+  hex cache lookup, git checkout location -- all subprocess /
+  filesystem work outside this crate's mandate.
+- **Checksum verification.** Cryptographic verification
+  against downloaded artefacts is a separate concern;
+  consumers compute SHA-256 and compare.
+- **Dep-graph cycle detection.** A graph view over the
+  locked deps lives in a future `rizer-deps-graph` crate
+  (anticipated; not yet on the roadmap).
+- **Writing lock files.** rebar3 and mix own their own
+  serialisation; we read.
+- **Salsa, async, logging.** Sans-io per ADR 0002.
+
+### Deferred (with engineering reason)
+
+- **`pkg_hash` / `pkg_hash_ext` second-term parsing
+  (rebar.lock).** rebar3 emits a second top-level term
+  carrying SHA-256 hashes per package outside the main
+  dep tuple. v0.1 reads only the first term and surfaces
+  `checksum_outer` / `checksum_inner` as `None` for
+  rebar3 packages. *Engineering reason:* the second term
+  is independently shaped and adds parser surface; lands
+  when a security-audit consumer needs the rebar3
+  hashes. Out-of-scope wording rather than deferred is
+  wrong because the consumer profile (security audit)
+  almost-certainly wants this; engineering-bounded
+  deferral is honest.
+- **Mix `:path` source kind.** Local-path deps in
+  mix.lock surface as `Unrecognised { tag: "path", .. }`
+  at v0.1. *Engineering reason:* relative-path
+  resolution against the lockfile's parent directory is
+  filesystem work; the typed `Path { absolute: PathBuf }`
+  variant lands when a consumer needs it.
+- **Mix `:hex` build-tools shape.** The `[:mix]` /
+  `[:rebar3]` build-tools list in mix entries is parsed
+  and stored in `PackageSource::Hex::build_tools` as a
+  `Vec<String>` (atom names). A typed enum
+  (`BuildTool::Mix | Rebar3 | Make | Custom(String)`)
+  earns its place when a consumer wants to filter by
+  build tool.
+- **Custom hex repos with auth tokens.** Some mix.lock
+  files carry private-repo references. The `repo` field
+  surfaces them by name; auth-token retrieval is consumer
+  responsibility.
+
+## Definition of done for v0.1
+
+- `Lockfile`, `LockedPackage`, `PackageSource`,
+  `LockfileError` types with the documented fields.
+- Two entry points (`parse_rebar_lock`, `parse_mix_lock`)
+  implemented; each total over its input shape.
+- Unit tests cover:
+  - rebar.lock: empty (`[].`); single hex package;
+    multiple hex packages; git package; git_subdir
+    package; unknown source-tag tolerated.
+  - mix.lock: empty `%{}`; single hex entry; git entry;
+    multiple entries; unknown-source-tag entry tolerated;
+    map with trailing comma; map without trailing comma.
+  - Each `LockfileError` variant reachable.
+- Real-fixture corpus under
+  `crates/rizer-project-lock/tests/fixtures/`:
+  - `observer_cli_rebar.lock` (rebar3 hex deps; copy from
+    `~/github/zhongwencool/observer_cli/rebar.lock`)
+  - `rebar3_empty_rebar.lock` (the degenerate `[].`
+    case; copy from `~/github/erlang/rebar3/rebar.lock`)
+  - `uniq_mix.lock` (mix.lock with multiple hex deps;
+    copy from `~/github/bitwalker/uniq/mix.lock`)
+  - `postgrex_mix.lock` (mix.lock with hex + transitive
+    deps; copy from
+    `~/github/elixir-ecto/postgrex/mix.lock`)
+  Fixtures regenerate via
+  `cargo xtask gen-project-lock-fixtures`.
+- Real-fixture tests assert each parses to a `Lockfile`
+  with the expected package count and a spot-check of
+  one package's `name`, `source`, and `checksum_outer`.
+- Layer 4 entry in `crates/xtask/src/main.rs::layer_map`.
+- All five workspace gates green.
+- Scope-doc Status set to `ready`; per-crate at-a-glance
+  row in `02-roadmap.md` updated.
+
+## Trust model
+
+Per format-crate tier. Inputs are user-supplied lock
+files from the user's own toolchain. Same-access caveat.
+Parser fails clean on malformed input (returns `Err`,
+never panics).
+
+## Performance budget
+
+- **Workload.** Per-lockfile. Typical lockfiles are
+  tens to a few hundred entries; reading one at audit
+  time is the realistic upper bound.
+- **Budget.** Under 1 millisecond per parse on a typical
+  ~50-entry lockfile. Bounded by `rizer-erl-term` (for
+  rebar) or `rizer-source` tree-sitter walk (for mix).
+- **Benchmarks.** Deferred per ADR 0015. Trigger is a
+  workload that audits hundreds of lockfiles per second.
+
+## Test strategy
+
+- **Unit tests** (`tests/rebar_lock.rs`,
+  `tests/mix_lock.rs`): per-shape decode tests with
+  hand-constructed source bytes; per-error-variant tests.
+- **Real fixtures** (`tests/realfixture.rs`): four
+  committed lock files, parsed and asserted per the DoD.
+- **No oracle.** Per ADR 0010, this crate is a typed
+  projection over `rizer-erl-term` / `rizer-source`
+  outputs; both have their own oracles.
+
+## Runtime stance
+
+`Send + Sync + 'static`; sans-io per ADR 0002.
+
+## Open questions
+
+1. **rebar3 `pkg_hash` / `pkg_hash_ext` second-term.**
+   The Deferred section names this. v0.1 omits;
+   security-audit consumer surfaces the trigger.
+2. **Mix `:path` source kind typed variant.** Earns
+   its place when a consumer needs local-path resolution.
+3. **Cross-format dep-graph view.** A `DepGraph` view
+   over `Vec<Lockfile>` (for monorepos with both
+   rebar3 and mix lockfiles) would let consumers see
+   the unified picture. v0.1 ships per-file parsing;
+   the graph view earns its place when a monorepo-aware
+   consumer surfaces.
+
+## Notes on design choices
+
+- **Two entry points, one shared `Lockfile` value.** The
+  alternative is `parse(bytes, format: LockFormat)` with
+  the format detected by filename heuristic. We picked
+  separate entry points because the formats are
+  syntactically incompatible and the wrong-format error
+  shape would be ugly; tool builders dispatching by
+  filename pass to the right entry point themselves.
+- **`level` and `repo` as `Option`.** rebar3 has level,
+  mix doesn't; mix has repo, rebar3 doesn't. Carrying
+  both as `Option` honestly surfaces "not present in this
+  format" without the consumer needing to know which
+  format the value came from.
+- **`Unrecognised` source variant.** Both tools may add
+  source kinds in the future. Forward-compat as a
+  catch-all is cheaper than a parse failure; consumers
+  needing a typed variant request one.
+- **Strings, not Atoms, for package names.** Lock-file
+  names are user-facing identifiers; the
+  `rizer-symbols::Atom` cap (255 chars) is unnecessary
+  here, and atom interning costs without benefit since
+  these strings are rarely compared at hot-path
+  frequency.
