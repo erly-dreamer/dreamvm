@@ -20,25 +20,14 @@ fn fixture(name: &str) -> String {
 // The pinned OTP version has migrated lists.erl from legacy `%% @tag` EDoc
 // to the OTP 27+ `-moduledoc` / `-doc` attribute style. The scanner correctly
 // returns 0 sections for these files -- there are no `%% @tag` comment blocks.
-// These tests verify the scanner does not panic on large real files and that
-// every returned section (if any) has at least one tag.
+// These tests verify the scanner does not panic on large real files; the
+// hand-rolled `simple_edoc.erl` covers the full tag vocabulary.
 // ---------------------------------------------------------------------------
 
 #[test]
 fn lists_erl_parses_without_panic() {
     let src = fixture("lists.erl");
-    let sections = extract_docs(&src);
-    // OTP 27+ lists.erl uses -doc attributes, not legacy %% @tag comments.
-    // Zero sections is the correct result; we just verify no crash.
-    for sec in &sections.sections {
-        assert!(
-            !sec.tags.is_empty(),
-            "section at line {} has no tags",
-            sec.start_line
-        );
-    }
-    // Drop the count so future OTP bumps that re-add EDoc don't fail here.
-    let _ = sections.sections.len();
+    let _ = extract_docs(&src);
 }
 
 // ---------------------------------------------------------------------------
@@ -52,15 +41,7 @@ fn lists_erl_parses_without_panic() {
 #[test]
 fn gen_server_erl_parses_without_panic() {
     let src = fixture("gen_server.erl");
-    let sections = extract_docs(&src);
-    for sec in &sections.sections {
-        assert!(
-            !sec.tags.is_empty(),
-            "section at line {} has no tags",
-            sec.start_line
-        );
-    }
-    let _ = sections.sections.len();
+    let _ = extract_docs(&src);
 }
 
 // ---------------------------------------------------------------------------

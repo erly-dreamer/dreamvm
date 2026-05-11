@@ -100,14 +100,12 @@ fn alias_todo_uppercase_normalises() {
 
 #[test]
 fn leading_whitespace_stripped_from_body() {
+    // Per `edoc_tags:scan_tag_lines/7` lines 197-200, OTP greedily strips
+    // leading whitespace from the body's first line after the separator.
     let src = "%% @doc   body with leading spaces\n";
     let sections = extract_docs(src);
-    // `parse_tag_marker` strips the first separator char (space/tab/:).
-    // Additional spaces stay because they are body text.
     let body = &sections.sections[0].tags[0].body;
-    // After @doc there's three spaces; the first is the separator, so body
-    // starts with two spaces.
-    assert_eq!(body, "  body with leading spaces");
+    assert_eq!(body, "body with leading spaces");
 }
 
 #[test]
@@ -175,6 +173,34 @@ fn colon_separator_after_tag_name() {
     let tag = &sections.sections[0].tags[0];
     assert_eq!(tag.name, TagName::Since);
     assert_eq!(tag.body, "1.0");
+}
+
+#[test]
+fn bare_todo_at_line_start_recognised_as_todo() {
+    // Per `edoc_tags:scan_lines/4` line 142 in OTP: a `%%` line whose content
+    // starts with `TODO:` is equivalent to `@TODO`.
+    let src = "%% TODO: clean this up\n";
+    let sections = extract_docs(src);
+    assert_eq!(sections.sections.len(), 1);
+    let tag = &sections.sections[0].tags[0];
+    assert_eq!(tag.name, TagName::Todo);
+    assert_eq!(tag.body, "clean this up");
+}
+
+#[test]
+fn bare_todo_mid_block_starts_new_tag() {
+    // Per `edoc_tags:scan_tag_lines/7` line 210: encountering `TODO:` while
+    // collecting a previous tag's body closes the previous tag and starts a
+    // new TODO tag.
+    let src = "%% @doc the doc body\n%% TODO: follow up\n";
+    let sections = extract_docs(src);
+    assert_eq!(sections.sections.len(), 1);
+    let sec = &sections.sections[0];
+    assert_eq!(sec.tags.len(), 2);
+    assert_eq!(sec.tags[0].name, TagName::Doc);
+    assert_eq!(sec.tags[0].body, "the doc body");
+    assert_eq!(sec.tags[1].name, TagName::Todo);
+    assert_eq!(sec.tags[1].body, "follow up");
 }
 
 #[test]

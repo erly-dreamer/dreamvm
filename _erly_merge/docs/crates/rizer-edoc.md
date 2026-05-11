@@ -166,13 +166,13 @@ is added in a future release (to match the format-crate pattern), an
 2. **Aliases normalised.** `@return` -> `Returns`,
    `@TODO` -> `Todo`. The canonical name is what the
    `TagName` enum carries.
-3. **`%%`, `%`, and `%%%` comment styles all scan.**
-   EDoc itself only walks `%%`-prefixed comments
+3. **Comment styles classified: `%%` parsed, `%` and `%%%`
+   skipped.** EDoc itself only walks `%%`-prefixed comments
    (`edoc_lib.erl` `is_doc_comment/1`); we mirror that.
    Single-`%` and triple-`%` comments are skipped (they
    are line-end annotations / source-control banners,
    never EDoc).
-3. **Comment-block boundaries.** A "block" is a sequence
+4. **Comment-block boundaries.** A "block" is a sequence
    of consecutive `%%` lines with no intervening code,
    blank line, or non-`%%` comment line. EDoc itself
    uses this rule (`edoc_extract.erl::find_doc/_`).

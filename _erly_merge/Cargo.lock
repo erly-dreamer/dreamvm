@@ -1386,10 +1386,6 @@ dependencies = [
 [[package]]
 name = "rizer-edoc"
 version = "0.0.0"
-dependencies = [
- "rizer-source",
- "rizer-symbols",
-]
 
 [[package]]
 name = "rizer-epmd"

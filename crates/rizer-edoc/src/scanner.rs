@@ -72,8 +72,19 @@ pub fn extract_docs(source: &str) -> DocSections {
             }
             block_end = line_no;
 
+            // Per `edoc_tags:scan_lines/4` line 142, a line starting with
+            // `TODO:` (no `@`) is treated as equivalent to `@TODO`. Synthesise
+            // the `@` prefix so the same parser handles both shapes.
+            let tag_input_owned;
+            let tag_input = if after_prefix.starts_with("TODO:") {
+                tag_input_owned = format!("@{after_prefix}");
+                tag_input_owned.as_str()
+            } else {
+                after_prefix
+            };
+
             // Check if this line opens a new tag.
-            if let Some((tag_name, body_start)) = parse_tag_marker(after_prefix) {
+            if let Some((tag_name, body_start)) = parse_tag_marker(tag_input) {
                 // Finalise the previous tag or leading_body entry.
                 // (body_start is the rest of the line after the separator)
                 let tag_line = line_no;
@@ -199,12 +210,15 @@ fn parse_tag_marker(s: &str) -> Option<(TagName, &str)> {
     let rest = &s[name_end..];
 
     // The character after the name must be whitespace, colon, or end-of-line.
-    let body_start = match rest.chars().next() {
-        None => rest,                         // end of line -- body is empty
-        Some(' ') | Some('\t') => &rest[1..], // strip the single separator
-        Some(':') => &rest[1..],
+    // After consuming the separator, OTP's `scan_tag_lines/7` greedily strips
+    // any further leading whitespace from the body's first line (lines 197-200
+    // of edoc_tags.erl), so we mirror that here.
+    let after_sep = match rest.chars().next() {
+        None => rest, // end of line -- body is empty
+        Some(' ') | Some('\t') | Some(':') => &rest[1..],
         _ => return None, // not a valid tag delimiter
     };
+    let body_start = after_sep.trim_start_matches([' ', '\t']);
 
     let tag_name = resolve_tag_name(raw_name);
     Some((tag_name, body_start))

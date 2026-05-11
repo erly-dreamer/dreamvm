@@ -25,8 +25,8 @@
 //! - Correlate tags with their adjacent function or module forms.
 //! - Read OTP 27+ `-doc` attribute forms (a separate crate).
 //!
-//! Layer 3 per ADR 0001 (depends on `rizer-symbols`, `rizer-source`).
-//! Sans-io per ADR 0002. No `unsafe`.
+//! Layer 3 per ADR 0001. Sans-io per ADR 0002. No library dependencies
+//! (std-only). No `unsafe`.
 //!
 //! See `docs/crates/rizer-edoc.md` for the full scope, performance budget,
 //! test strategy, and open questions.
@@ -46,7 +46,7 @@ pub use types::{DocSection, DocSections, EdocTag, TagName};
 /// one [`DocSection`] per comment block that had at least one EDoc tag.
 ///
 /// Blocks with no recognised tag are skipped; consumers wanting raw comment
-/// text should use `rizer-source` directly.
+/// text should walk the source directly (e.g. via `rizer-source`).
 ///
 /// # Tag-name recognition
 ///

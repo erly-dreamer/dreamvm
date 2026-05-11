@@ -4,7 +4,7 @@
 ///
 /// Only comment blocks that contain at least one EDoc tag are included;
 /// blocks with no recognised tag are skipped. Consumers wanting raw comment
-/// text use `rizer-source` directly.
+/// text walk the source themselves (e.g. via `rizer-source`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct DocSections {
     /// EDoc comment blocks, in source order.

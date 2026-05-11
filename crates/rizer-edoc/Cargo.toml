@@ -7,11 +7,9 @@ publish.workspace = true
 description = "Scanner for legacy EDoc comment blocks in Erlang source."
 
 # Layer 3: EDoc tag scanner (see crates/xtask/src/main.rs::layer_map).
-# Sans-io per ADR 0002. Depends on rizer-symbols (canonical tag-name strings)
-# and rizer-source (source-text utilities). No oracle per ADR 0010 (scanner
-# over UTF-8 text; differential alternative conflates scanning with EDoc
-# higher-level semantics). Public surface declared in docs/crates/rizer-edoc.md.
+# Sans-io per ADR 0002. No library dependencies (std-only); the scanner is
+# a self-contained line walker over UTF-8 source text. No oracle per ADR
+# 0010 (the differential alternative conflates scanning with EDoc higher-
+# level semantics). Public surface declared in docs/crates/rizer-edoc.md.
 
 [dependencies]
-rizer-symbols = { path = "../rizer-symbols" }
-rizer-source = { path = "../rizer-source" }
