@@ -182,6 +182,39 @@ runs.
   explaining the lifecycle-coverage angle would close it; or
   trim the overlap. Not urgent.
 
+- **Enrich `DistEvent::Closed` with a reason payload.** Today
+  the variant is payload-free; consumers wanting the
+  closure reason (missed-tick / EOF / I/O error / decode
+  failure) call `Adapter::poll` again and inspect the
+  canonical `Err(...)`. Adding `Closed { reason:
+  ClosedReason }` lets consumers get the reason at event-
+  emission time without the second-poll round trip. Mild
+  naming-clash risk with the existing handshake-tier
+  `CloseReason`; pick distinct names in docs. Earns its
+  place when a consumer wants the reason for logging or
+  retry-policy decisions without paying the extra poll.
+  Touches rizer-erldist, rizer-erldist-blocking,
+  rizer-rpc, rizer-otp-harness mock, rizer-explorer
+  testing, plus the 8 phase-9.5 live wrappers' `NodeDown`
+  variants if they want to surface the reason in turn.
+
+- **Consolidate `DistBlockingError` post-handshake channel-
+  down variants.** `PeerNotResponding`, `Read{UnexpectedEof}`,
+  `Read{other}`, `Write{io_error}`, `DecodeAfterHandshake`,
+  and `Closed` all signal "channel is no longer usable" with
+  different operational reasons. After the `DistEvent::Closed`
+  wiring, the consumer-facing signal is uniformly the event;
+  the Err variants are second-poll fallbacks preserving
+  forensic detail. A `Closed { reason: ClosedReason }`
+  consolidated variant could collapse the post-handshake
+  ones while preserving the discrimination. ADR-tier API
+  change (touches all consumers that match specific
+  variants -- the `dead_peer_detection` test, anyone
+  downcasting an `XLiveError::Adapter(Box<_>)` inner). Earns
+  its place when a consumer pattern surfaces that matches
+  on specific channel-down variants frequently enough that
+  the variant-count surface is friction.
+
 
 - **`OtpFixture` boot race for application-controller state.**
   The harness's EPMD readiness probe confirms net_kernel is
