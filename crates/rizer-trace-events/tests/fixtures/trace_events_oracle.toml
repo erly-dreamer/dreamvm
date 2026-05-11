@@ -11,7 +11,7 @@
 #   [[entry]]
 #   fixture           -- fixture filename
 #   frame_count       -- total frames in the file
-#   drop_frame_count  -- total dropped messages (sum of N for Op==1 frames and in-band {drop, N})
+#   drop_frame_count  -- number of Op==1 or in-band drop frames
 #   event_tags        -- sorted list of distinct trace tag names seen
 #   has_timestamps    -- true if any event carried a timestamp
 
@@ -42,3 +42,10 @@ frame_count = 17
 drop_frame_count = 0
 event_tags = ["receive", "send"]
 has_timestamps = true
+
+[[entry]]
+fixture = "port-link.trc"
+frame_count = 7
+drop_frame_count = 0
+event_tags = ["closed", "getting_linked", "getting_unlinked", "link", "open", "unlink"]
+has_timestamps = false

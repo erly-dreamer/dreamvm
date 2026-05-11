@@ -27,6 +27,28 @@ lives in our code (or "N/A: documented only").
 
 ## Trace events and tracing
 
+### `link` / `unlink` tag fires for both pid-target and port-target; tracee type is a second discriminator
+
+- **Audit:** when handling `link` / `unlink` / `getting_linked` / `getting_unlinked`
+  trace events on a pid-tracee, are you matching on the target term type (pid vs
+  port) and routing to the correct typed variant?
+- **What bit us:** `erlang:link/1` accepts both pids AND ports.  When a traced PID
+  calls `link(Port)`, ERTS calls `trace_proc(c_p, ..., am_link, other)` where
+  `other` is the port (`bif.c:142-144`).  The same `link` tag fires; only the
+  target term shape (`Pid` vs `Port`) discriminates direction.  A parser that calls
+  `term_to_pid` unconditionally on the target will fail on a port-shaped value with
+  a misleading decode error, not an `UnknownTraceTag`.
+- **Mitigation:** `rizer-trace-events` dispatches link/unlink/getting_linked/
+  getting_unlinked on two axes: (1) tracee type (pid-context vs port-context)
+  and (2) target term type (pid vs port) within the pid-context branch.  The four
+  new variants `LinkPort`, `UnlinkPort`, `GettingLinkedPort`, `GettingUnlinkedPort`
+  cover the pid-tracee/port-target combination; the existing `Link` / `Unlink` /
+  `GettingLinked` / `GettingUnlinked` cover pid-tracee/pid-target; `PortLink` etc.
+  cover port-tracee/pid-target (ports never link to other ports).
+- **Filed upstream?** No -- OTP docs for `erlang:link/1` do document that ports are
+  accepted; the surprise is that the same trace tag fires and that naively dispatching
+  on the tag alone loses the target type.
+
 ### Receive trace events fire for the after-N timeout-branch
 
 - **Audit:** when emitting / consuming `'receive'` trace events, are

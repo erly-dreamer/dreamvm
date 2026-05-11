@@ -304,98 +304,101 @@ fn parse_tag_payload(
         }
 
         // -- procs / ports group: link, unlink, getting_linked, getting_unlinked
-        // Dispatch on tracee type.
-        "link" => match tracee {
-            Tracee::Pid(_) => {
-                if payload_len < 1 {
-                    return Err(TraceError::InvalidTagPayload {
+        //
+        // Tracee context determines direction; for pid-tracee branches the target
+        // can be either a pid (process-to-process) or a port (process-to-port).
+        // Port-tracee branches always have a pid target.
+        "link" => {
+            if payload_len < 1 {
+                return Err(TraceError::InvalidTagPayload {
+                    tag: "link",
+                    detail: "expected at least 1 payload element",
+                });
+            }
+            match tracee {
+                Tracee::Pid(_) => match el(3).unwrap() {
+                    Term::Pid(p) => Ok(TraceEventKind::Link { to: p.clone() }),
+                    Term::Port(p) => Ok(TraceEventKind::LinkPort { to: p.clone() }),
+                    _ => Err(TraceError::InvalidTagPayload {
                         tag: "link",
-                        detail: "expected at least 1 payload element",
-                    });
+                        detail: "target is not a pid or port",
+                    }),
+                },
+                Tracee::Port(_) => {
+                    let to = term_to_pid(el(3).unwrap())?;
+                    Ok(TraceEventKind::PortLink { to })
                 }
-                let to = term_to_pid(el(3).unwrap())?;
-                Ok(TraceEventKind::Link { to })
             }
-            Tracee::Port(_) => {
-                if payload_len < 1 {
-                    return Err(TraceError::InvalidTagPayload {
-                        tag: "link",
-                        detail: "expected at least 1 payload element",
-                    });
-                }
-                let to = term_to_pid(el(3).unwrap())?;
-                Ok(TraceEventKind::PortLink { to })
-            }
-        },
+        }
 
-        "unlink" => match tracee {
-            Tracee::Pid(_) => {
-                if payload_len < 1 {
-                    return Err(TraceError::InvalidTagPayload {
+        "unlink" => {
+            if payload_len < 1 {
+                return Err(TraceError::InvalidTagPayload {
+                    tag: "unlink",
+                    detail: "expected at least 1 payload element",
+                });
+            }
+            match tracee {
+                Tracee::Pid(_) => match el(3).unwrap() {
+                    Term::Pid(p) => Ok(TraceEventKind::Unlink { to: p.clone() }),
+                    Term::Port(p) => Ok(TraceEventKind::UnlinkPort { to: p.clone() }),
+                    _ => Err(TraceError::InvalidTagPayload {
                         tag: "unlink",
-                        detail: "expected at least 1 payload element",
-                    });
+                        detail: "target is not a pid or port",
+                    }),
+                },
+                Tracee::Port(_) => {
+                    let to = term_to_pid(el(3).unwrap())?;
+                    Ok(TraceEventKind::PortUnlink { to })
                 }
-                let to = term_to_pid(el(3).unwrap())?;
-                Ok(TraceEventKind::Unlink { to })
             }
-            Tracee::Port(_) => {
-                if payload_len < 1 {
-                    return Err(TraceError::InvalidTagPayload {
-                        tag: "unlink",
-                        detail: "expected at least 1 payload element",
-                    });
-                }
-                let to = term_to_pid(el(3).unwrap())?;
-                Ok(TraceEventKind::PortUnlink { to })
-            }
-        },
+        }
 
-        "getting_linked" => match tracee {
-            Tracee::Pid(_) => {
-                if payload_len < 1 {
-                    return Err(TraceError::InvalidTagPayload {
-                        tag: "getting_linked",
-                        detail: "expected at least 1 payload element",
-                    });
-                }
-                let from = term_to_pid(el(3).unwrap())?;
-                Ok(TraceEventKind::GettingLinked { from })
+        "getting_linked" => {
+            if payload_len < 1 {
+                return Err(TraceError::InvalidTagPayload {
+                    tag: "getting_linked",
+                    detail: "expected at least 1 payload element",
+                });
             }
-            Tracee::Port(_) => {
-                if payload_len < 1 {
-                    return Err(TraceError::InvalidTagPayload {
+            match tracee {
+                Tracee::Pid(_) => match el(3).unwrap() {
+                    Term::Pid(p) => Ok(TraceEventKind::GettingLinked { from: p.clone() }),
+                    Term::Port(p) => Ok(TraceEventKind::GettingLinkedPort { from: p.clone() }),
+                    _ => Err(TraceError::InvalidTagPayload {
                         tag: "getting_linked",
-                        detail: "expected at least 1 payload element",
-                    });
+                        detail: "from is not a pid or port",
+                    }),
+                },
+                Tracee::Port(_) => {
+                    let from = term_to_pid(el(3).unwrap())?;
+                    Ok(TraceEventKind::PortGettingLinked { from })
                 }
-                let from = term_to_pid(el(3).unwrap())?;
-                Ok(TraceEventKind::PortGettingLinked { from })
             }
-        },
+        }
 
-        "getting_unlinked" => match tracee {
-            Tracee::Pid(_) => {
-                if payload_len < 1 {
-                    return Err(TraceError::InvalidTagPayload {
-                        tag: "getting_unlinked",
-                        detail: "expected at least 1 payload element",
-                    });
-                }
-                let from = term_to_pid(el(3).unwrap())?;
-                Ok(TraceEventKind::GettingUnlinked { from })
+        "getting_unlinked" => {
+            if payload_len < 1 {
+                return Err(TraceError::InvalidTagPayload {
+                    tag: "getting_unlinked",
+                    detail: "expected at least 1 payload element",
+                });
             }
-            Tracee::Port(_) => {
-                if payload_len < 1 {
-                    return Err(TraceError::InvalidTagPayload {
+            match tracee {
+                Tracee::Pid(_) => match el(3).unwrap() {
+                    Term::Pid(p) => Ok(TraceEventKind::GettingUnlinked { from: p.clone() }),
+                    Term::Port(p) => Ok(TraceEventKind::GettingUnlinkedPort { from: p.clone() }),
+                    _ => Err(TraceError::InvalidTagPayload {
                         tag: "getting_unlinked",
-                        detail: "expected at least 1 payload element",
-                    });
+                        detail: "from is not a pid or port",
+                    }),
+                },
+                Tracee::Port(_) => {
+                    let from = term_to_pid(el(3).unwrap())?;
+                    Ok(TraceEventKind::PortGettingUnlinked { from })
                 }
-                let from = term_to_pid(el(3).unwrap())?;
-                Ok(TraceEventKind::PortGettingUnlinked { from })
             }
-        },
+        }
 
         // -- procs group --
         "spawn" => {
@@ -988,6 +991,7 @@ fn parse_send_target(term: &Term) -> Result<SendTarget, TraceError> {
         Term::Pid(p) => Ok(SendTarget::Pid(p.clone())),
         Term::Port(p) => Ok(SendTarget::Port(p.clone())),
         Term::Atom(a) => Ok(SendTarget::RegisteredName(a.clone())),
+        Term::Reference(r) => Ok(SendTarget::Alias(r.clone())),
         Term::Tuple(els) if els.len() == 2 => {
             let name = term_to_atom(&els[0]).ok_or(TraceError::InvalidTagPayload {
                 tag: "send_target",

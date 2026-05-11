@@ -53,6 +53,7 @@ pub fn gen_trace_events_fixtures() -> Result<(), String> {
         ("call_return", "call-return.trc"),
         ("gc_events", "gc-events.trc"),
         ("send_recv", "send-recv.trc"),
+        ("port_link", "port-link.trc"),
     ];
 
     for (scenario, filename) in scenarios {
@@ -104,6 +105,7 @@ const TRACE_EVENTS_FIXTURE_NAMES: &[&str] = &[
     "call-return.trc",
     "gc-events.trc",
     "send-recv.trc",
+    "port-link.trc",
 ];
 
 #[derive(Serialize)]

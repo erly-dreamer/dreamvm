@@ -60,4 +60,16 @@ run(send_recv, _OutFile) ->
     Worker ! {ping, Parent},
     receive pong -> ok end,
     timer:sleep(50),
+    dbg:p(all, clear);
+
+run(port_link, _OutFile) ->
+    %% Exercise pid-to-port link/unlink (LinkPort / UnlinkPort variants).
+    %% The emulator fires trace_proc(c_p, ..., am_link, Port) when a traced
+    %% PID calls link/1 with a port target (bif.c:142-144).
+    dbg:p(all, [procs, ports]),
+    Port = erlang:open_port({spawn, "cat"}, []),
+    link(Port),
+    unlink(Port),
+    erlang:port_close(Port),
+    timer:sleep(50),
     dbg:p(all, clear).

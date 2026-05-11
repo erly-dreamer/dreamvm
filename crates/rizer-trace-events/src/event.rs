@@ -208,25 +208,59 @@ pub enum TraceEventKind {
         /// The reason the port was closed.
         reason: Term,
     },
-    /// `{trace, Port, link, ToPid}` (ports context).
+    /// `{trace, Port, link, ToPid}` (port-tracee context -- port linking to a pid).
     PortLink {
         /// The pid that was linked.
         to: Pid,
     },
-    /// `{trace, Port, unlink, ToPid}` (ports context).
+    /// `{trace, Pid, link, ToPort}` (pid-tracee context -- pid linking to a port).
+    ///
+    /// `link/1` in Erlang accepts both pids and ports. When a traced PID calls
+    /// `link(Port)`, the emulator calls `trace_proc(c_p, ..., am_link, other)`
+    /// where `other` is the port (bif.c:142-144). The same OTP tag `link` fires
+    /// regardless of target type; the target term shape is the discriminator.
+    LinkPort {
+        /// The port that was linked.
+        to: Port,
+    },
+    /// `{trace, Port, unlink, ToPid}` (port-tracee context -- port unlinking from a pid).
     PortUnlink {
         /// The pid that was unlinked.
         to: Pid,
     },
-    /// `{trace, Port, getting_linked, FromPid}` (ports context).
+    /// `{trace, Pid, unlink, ToPort}` (pid-tracee context -- pid unlinking from a port).
+    ///
+    /// Symmetric to `LinkPort`: same `unlink` tag, port-shaped target,
+    /// pid-shaped tracee.
+    UnlinkPort {
+        /// The port that was unlinked.
+        to: Port,
+    },
+    /// `{trace, Port, getting_linked, FromPid}` (port-tracee context -- port notified of link).
     PortGettingLinked {
         /// The pid that initiated the link.
         from: Pid,
     },
-    /// `{trace, Port, getting_unlinked, FromPid}` (ports context).
+    /// `{trace, Pid, getting_linked, FromPort}` (pid-tracee context -- pid notified of link from port).
+    ///
+    /// When a port initiates a link to a traced pid, the pid receives a
+    /// `getting_linked` event with the port as the `from` term.
+    GettingLinkedPort {
+        /// The port that initiated the link.
+        from: Port,
+    },
+    /// `{trace, Port, getting_unlinked, FromPid}` (port-tracee context -- port notified of unlink).
     PortGettingUnlinked {
         /// The pid that initiated the unlink.
         from: Pid,
+    },
+    /// `{trace, Pid, getting_unlinked, FromPort}` (pid-tracee context -- pid notified of unlink from port).
+    ///
+    /// Symmetric to `GettingLinkedPort`: same `getting_unlinked` tag,
+    /// port-shaped `from`, pid-shaped tracee.
+    GettingUnlinkedPort {
+        /// The port that initiated the unlink.
+        from: Port,
     },
 
     // -- running_procs group --
@@ -391,6 +425,11 @@ pub enum SendTarget {
         /// The node the name is registered on.
         node: NodeName,
     },
+    /// A process alias (OTP 24+). `erlang:alias/0` returns a reference;
+    /// sending to a reference sends to the alias target process.
+    /// Verified: `erlang:alias/0` spec is `-> Alias :: reference()` per
+    /// `erlang.erl:2129`.
+    Alias(rizer_symbols::Ref),
 }
 
 /// What a port was running when the `in`/`out` event fired.
@@ -532,9 +571,13 @@ impl fmt::Display for TraceEventKind {
             Self::PortOpen { .. } => f.write_str("open"),
             Self::PortClosed { .. } => f.write_str("closed"),
             Self::PortLink { .. } => f.write_str("port_link"),
+            Self::LinkPort { .. } => f.write_str("link_port"),
             Self::PortUnlink { .. } => f.write_str("port_unlink"),
+            Self::UnlinkPort { .. } => f.write_str("unlink_port"),
             Self::PortGettingLinked { .. } => f.write_str("port_getting_linked"),
+            Self::GettingLinkedPort { .. } => f.write_str("getting_linked_port"),
             Self::PortGettingUnlinked { .. } => f.write_str("port_getting_unlinked"),
+            Self::GettingUnlinkedPort { .. } => f.write_str("getting_unlinked_port"),
             Self::ProcIn { .. } => f.write_str("in"),
             Self::ProcOut { .. } => f.write_str("out"),
             Self::ProcInExiting { .. } => f.write_str("in_exiting"),
@@ -629,6 +672,7 @@ impl fmt::Display for SendTarget {
             Self::Port(port) => write!(f, "{port}"),
             Self::RegisteredName(name) => write!(f, "{name}"),
             Self::RegisteredOnNode { name, node } => write!(f, "{name}@{node}"),
+            Self::Alias(r) => write!(f, "alias({r})"),
         }
     }
 }
