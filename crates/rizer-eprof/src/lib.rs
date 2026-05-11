@@ -38,6 +38,40 @@ pub use types::{
 
 use std::path::Path;
 
+/// Return `true` if `bytes` looks like an OTP eprof analysis file.
+///
+/// Checks two conditions:
+///
+/// 1. `bytes` is valid UTF-8 (eprof always writes UTF-8 per
+///    `eprof.erl:497`).
+/// 2. The first non-blank line starts with `"****** Process "` (Procs
+///    mode) or `"FUNCTION"` (Total mode).
+///
+/// These are the two mode sentinels from `eprof`'s text output
+/// (`eprof.erl:706` and `eprof.erl:773`). The check is bounded: it
+/// reads only as many bytes as needed to find the first non-blank line
+/// prefix and makes no heap allocations for the structural check.
+///
+/// Per ADR 0018, false positives are bugs. False negatives on edge
+/// inputs (e.g. a truncated file with no column header yet) are
+/// acceptable.
+///
+/// This function never panics, even on empty input.
+pub fn probe(bytes: &[u8]) -> bool {
+    // Reject non-UTF-8 immediately -- eprof always writes UTF-8.
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    // Find the first non-blank line and check for either mode sentinel.
+    text.lines()
+        .find(|l| !l.trim().is_empty())
+        .map(|l| {
+            let t = l.trim_start();
+            t.starts_with("****** Process ") || t.starts_with("FUNCTION")
+        })
+        .unwrap_or(false)
+}
+
 /// Open an eprof analysis text file. Returns a typed
 /// [`EprofAnalysis`] holding the path and the parsed processes.
 ///

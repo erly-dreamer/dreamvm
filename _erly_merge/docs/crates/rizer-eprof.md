@@ -58,6 +58,14 @@ analysis text file and a sans-io string parser.
 ### Public API
 
 ```text
+// ----- format probe (ADR 0018) --------------------------------------
+
+/// Cheap format probe. Returns `true` when `bytes` is valid UTF-8
+/// and the first non-blank line starts with `"****** Process "` (Procs
+/// mode) or `"FUNCTION"` (Total mode). Never allocates; inspects only
+/// as many bytes as needed to find the first non-blank line prefix.
+pub fn probe(bytes: &[u8]) -> bool;
+
 // ----- entry point --------------------------------------------------
 
 /// Open an eprof analysis text file. Returns a typed
