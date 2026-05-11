@@ -98,6 +98,14 @@
 //!                              paths come from `~/github/erlang/otp/bootstrap/bin/`.
 //!                              No OTP toolchain required -- the command copies binary
 //!                              files directly.
+//!   gen-behaviours-fixtures    Copy OTP stdlib `gen_server.beam` and `supervisor.beam`
+//!                              into `crates/rizer-behaviours/tests/fixtures/`, then
+//!                              compile the hand-written Erlang source fixtures
+//!                              (`gen_server_callbacks.erl`, `minimal_gen_server.erl`,
+//!                              `incomplete_gen_server.erl`) from
+//!                              `tests/fixtures/sources/` with `erlc +debug_info`.
+//!                              Requires OTP (`erl`, `erlc`) on PATH (pinned via
+//!                              `mise.toml`).
 //!   gen-app-resource-fixtures  Copy the curated OTP `.app.src` files into
 //!                              `crates/rizer-app-resource/tests/fixtures/`. Source
 //!                              paths come from `~/github/erlang/otp/lib/*/src/`. No
@@ -318,6 +326,7 @@ fn main() {
         Some("gen-release-fixtures") => exit_on_err(oracle::gen_release_fixtures()),
         Some("gen-hcr-safety-fixtures") => exit_on_err(oracle::gen_hcr_safety_fixtures()),
         Some("gen-boot-script-fixtures") => exit_on_err(oracle::gen_boot_script_fixtures()),
+        Some("gen-behaviours-fixtures") => exit_on_err(oracle::gen_behaviours_fixtures()),
         Some("gen-app-resource-fixtures") => exit_on_err(oracle::gen_app_resource_fixtures()),
         Some("gen-crashdump-fixtures") => exit_on_err(oracle::gen_crashdump_fixtures()),
         Some("gen-crashdump-diff-fixtures") => exit_on_err(oracle::gen_crashdump_diff_fixtures()),
@@ -393,6 +402,7 @@ fn usage() {
          gen-cover-fixtures, gen-cover-oracle, \
          gen-msacc-fixtures, gen-msacc-oracle, \
          gen-instrument-fixtures, gen-instrument-oracle, \
+         gen-behaviours-fixtures, \
          gen-crashdump-diff-fixtures, \
          gen-crashdump-resolver-fixtures"
     );
@@ -513,6 +523,7 @@ fn layer_map() -> HashMap<&'static str, u32> {
         // rizer-rpc is a same-layer DAG above rizer-erldist per ADR 0009.
         // rizer-spec-diff is a same-layer sibling: signature-level diff over
         // rizer-spec (layer 3) values.
+        ("rizer-behaviours", 4),
         ("rizer-crashdump-diff", 4),
         ("rizer-crashdump-resolver", 4),
         ("rizer-erldist", 4),

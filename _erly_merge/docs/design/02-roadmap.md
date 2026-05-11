@@ -1251,7 +1251,7 @@ crates. See that section for scope and consumer profiles.
 | `rizer-app-resource`           | 3    | 7.5   | ready (v0.1)                |
 | `rizer-gleam-cache`            | 2    | 8     | ready (v0.1) |
 | `rizer-core-erlang`            | 3    | 8     | ready (v0.1) |
-| `rizer-behaviours`             | 4    | 8     | anticipated |
+| `rizer-behaviours`             | 4    | 8     | candidate   |
 | `rizer-edoc`                   | 3    | 8     | anticipated |
 | `rizer-exdoc`                  | 3    | 8     | anticipated |
 | `rizer-elixir-ast`             | 3    | 8     | anticipated |

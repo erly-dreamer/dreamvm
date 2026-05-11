@@ -1194,6 +1194,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "rizer-behaviours"
+version = "0.0.0"
+dependencies = [
+ "rizer-beam-format",
+ "rizer-erl-ast",
+ "rizer-etf",
+ "rizer-symbols",
+]
+
+[[package]]
 name = "rizer-boot-script"
 version = "0.0.0"
 dependencies = [

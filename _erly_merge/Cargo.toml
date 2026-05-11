@@ -53,6 +53,7 @@ members = [
     "crates/rizer-tracer-client",
     "crates/rizer-diagnostics",
     "crates/rizer-project-probe",
+    "crates/rizer-behaviours",
     "crates/rizer-callgraph",
     "crates/rizer-xref",
     "crates/rizer-config",
