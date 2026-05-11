@@ -383,7 +383,12 @@ no logging.
    `present_optional` field surfaces presence; whether
    to also surface "absent optional, but a runtime
    default exists" is a richer model that earns its
-   place when a consumer wants it.
+   place when a consumer wants it. *Status:* the realfixture
+   now parses real `gen_server.beam` end-to-end (the prior
+   variable-module fun blocker in `rizer-erl-ast` was
+   resolved), so the inline-default information is
+   accessible to anyone implementing this; the gating
+   constraint dropped without a code change here.
 3. **Cross-behaviour conflict detection.** A module
    declaring multiple behaviours where two behaviours
    define a callback with the same name but different

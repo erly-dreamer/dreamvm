@@ -81,32 +81,28 @@ Per-crate scope and consumer profiles live in
 Currently-active threads worth knowing about beyond the
 table:
 
-- **Phase 9.5 sequence.** Nine ADR-0017 BIF-query pairs +
-  three lifecycle wrappers shipped. The query pairs:
-  `rizer-process-info`, `rizer-system-info`,
-  `rizer-app-runtime`, `rizer-pg`, `rizer-global`,
-  `rizer-supervisor`, `rizer-net-kernel`,
-  `rizer-persistent-term`, `rizer-sys`. The lifecycle
-  wrappers: `rizer-trace-live`, `rizer-msacc-live`,
-  `rizer-instrument-live`, `rizer-cprof-live`,
-  `rizer-eprof-live`, `rizer-fprof-live`. Two deferred BIFs
-  carry documented unblock triggers:
-  `supervisor:which_child/2` (OTP-28+ only, multi-OTP CI
-  graduation under one branch or peer-floor bump under
-  another) and `net_kernel:nodes_info/0` (opaque
-  OTP-internal `net_address` record). Remaining phase-9.5
-  work is parked on explicit triggers: `rizer-anchor`
-  (earns its place when a second consumer surfaces beyond
-  trace-live -- "one is a costume, two is a primitive"),
-  and `rizer-crashdump-trigger` (parked pending design
-  conversation about peer crashdump retrieval channel).
-  With both blocked on external triggers, the queue
-  pivots out of phase 9.5 to phase 2's `rizer-boot-script`
-  candidate (in *Now*).
+- **Phase 9.5 sequence.** Nine ADR-0017 BIF-query pairs
+  + three lifecycle wrappers shipped (see at-a-glance
+  for the full list). Two BIFs deferred with documented
+  unblock triggers (`supervisor:which_child/2` -- OTP-28+
+  only; `net_kernel:nodes_info/0` -- opaque internal
+  record). Remaining phase-9.5 crates parked on explicit
+  triggers: `rizer-anchor` (second-consumer rule);
+  `rizer-crashdump-trigger` (peer-crashdump-channel
+  design conversation). Both still parked; chunks have
+  pivoted into phase 2 / phase 8 (boot-script,
+  behaviours, project-lock, edoc all shipped).
 - **Multi-OTP fixture infrastructure** -- shared helpers
   landed; adoption is opt-in per crate via the `--otp <vsn>`
   pattern documented in `docs/stewardship/multi-otp-fixtures.md`.
-  CI lane earns its place at second adopter.
+  CI lane earns its place at second adopter. *Trigger
+  pressure:* three drift findings accumulated in recent
+  chunks -- rizer-edoc (OTP-27 `-doc` migration emptied
+  realfixtures), rizer-behaviours (OTP-28 `fun Mod:F/A` in
+  real `gen_server.erl`; resolved via `rizer-erl-ast` Q11
+  fix), and the standing rizer-supervisor `which_child/2`
+  deferral (OTP-28+). When a third concrete adopter or a
+  real consumer surfaces, lift CI-lane work into *Now*.
 - **Serde adoption (ADR 0014).** Pattern landed on
   rizer-symbols and rizer-crashdump. Other candidates
   (rizer-erl-ast, rizer-trace-events, rizer-spec, rizer-fprof,
