@@ -32,52 +32,45 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-Next chunk is `rizer-project-lock` (Phase 8 anticipated;
-roadmap narrative at line 603 of `02-roadmap.md`).
-mix.lock and rebar.lock file parsers producing a typed
-dependency graph with pinned versions and checksums --
-purely static parsing, no subprocess. mix.lock is Elixir
-source format; rebar.lock is Erlang terms.
-**Deps:** `rizer-source` (mix.lock), `rizer-erl-term`
-(rebar.lock) -- both shipped. **Consumer profile:**
-security auditors, reproducibility checkers, dependency-
-graph tools that need pinned versions without a running
-build tool. No external blocker.
+Next chunk is `rizer-edoc` (Phase 8 anticipated;
+roadmap narrative at line 580 of `02-roadmap.md`). EDoc
+comment parser for Erlang: extracts `%% @doc`,
+`%% @spec`, `%% @type`, `%% @param`, `%% @returns`,
+`%% @author` tags from Erlang source text and produces
+a structured per-function / per-module documentation
+value. Reference: `lib/edoc/src/` in OTP.
+**Deps:** `rizer-source` (source text + spans),
+`rizer-erl-ast` (correlate doc comments with forms) --
+both shipped. **Consumer profile:** doc generators,
+LSP hover text, doc-completeness linters, code quality
+tools.
 
 Picked over remaining phase-8 anticipated items
-(`rizer-edoc`, `rizer-exdoc`, `rizer-elixir-ast`,
-`rizer-behaviours` just shipped) and the two parked
-phase-9.5 items. Smaller surface than the doc-comment
-parsers; concrete consumer profile; both deps shipped.
+(`rizer-exdoc` is the Elixir analogue and pairs
+naturally as a follow-on once rizer-edoc establishes
+the shared shape; `rizer-elixir-ast` is a larger
+buildout). Erlang-only at v0.1; Elixir analogue lands
+when rizer-edoc's typed shape is settled.
 
 ## Last completed
 
-**`rizer-behaviours` shipped (Phase 8 analysis crate).**
-OTP behaviour-callback validator: three entry points
-(`discover_behaviours` walks `-behaviour`/`-behavior`
-attrs; `extract_callback_surface` walks `-callback` and
-`-optional_callbacks` from a behaviour module's forms;
-`validate` checks an impl's exports against the surface,
-classifying into present/missing × required/optional).
-Generic over any behaviour, not just the OTP standard
-set -- the canonical surface comes from the behaviour
-module's own forms, so no hardcoded OTP-version table.
+**`rizer-project-lock` shipped (Phase 8 view crate).**
+mix.lock and rebar.lock parsers producing a shared
+typed `Lockfile` (packages + per-dep `PackageSource`
+enum: `Hex` / `Git` / `Unrecognised`). Both surface
+syntaxes encode the same pinned-deps information.
 
-Real-fixture surface extraction uses a stripped
-`gen_server_callbacks.beam` (committed source) plus the
-real `supervisor.beam`. The full OTP 28 `gen_server.beam`
-is committed and exercised by an `#[ignore]`d debug
-helper but cannot be the realfixture today: the source
-contains `fun Mod:handle_call/3` (variable-module fun
-reference) inside the internal `server_data` record,
-which `rizer-erl-ast::Expr::LocalFun` cannot represent
-(its `module` field is `Option<Atom>`, not
-`Option<Box<Expr>>`). The gap is now logged in
-`rizer-erl-ast`'s scope doc as Open question 11; when
-that closes, the realfixture switches to the real
-`gen_server.beam`. Fresh-eyes review also caught the
-DoD bullet describing the original (pre-workaround)
-fixture choice; updated in the same fix sweep.
+Fresh-eyes review surfaced 4 BLOCKERs + 2 POLISH, all
+landed: rebar3's git-source `{git, Url, {ref, Sha}}`
+3-tuple shape was originally implemented as bare-binary
+ref (no real rebar3 output matches that); rebar3 also
+writes a beta-format bare-list `[{...}, ...].` (no
+`{Vsn, [Deps]}` wrapper) for git-only / path-only
+projects, originally rejected with `NotLockfileTuple`;
+unused `rizer-symbols` dep dropped per pre-1.0
+simplicity; `lib.rs` and scope-doc had `=>` arrow syntax
+for mix.lock when the actual format is keyword-list `:`.
+See *Recent discoveries* for the durable lesson.
 
 ## Up next
 
@@ -233,13 +226,18 @@ questions are not duplicated here.
 
 ## Recent discoveries
 
-(empty -- the rizer-behaviours review findings (2 doc-side
-BLOCKERs) all landed: the realfixture workaround is now
-documented in both the rizer-behaviours scope doc DoD and
-in rizer-erl-ast's Open questions as the unblock trigger
-(Q11). Variable-module fun references like
-`fun Mod:handle_call/3` are real OTP 28 stdlib code, not
-exotic edge cases; widening `Expr::LocalFun.module` from
-`Option<Atom>` to `Option<Box<Expr>>` is now an
-articulable next-chunk candidate when the parser drift
-surfaces in another consumer.)
+(empty -- the rizer-project-lock review findings (4
+BLOCKERs + 2 POLISH) all landed in the consolidated fix
+sweep. Two findings worth promoting to project-wide
+practice: (1) **fabricated test inputs are a real risk
+for format crates** -- the git-format bug shipped because
+the unit test used a bare-binary ref that no real rebar3
+output contains; pulling a real-instance fixture into the
+unit tests (not just the realfixture corpus) catches this
+class of bug; (2) **rebar3 writes two top-level lock
+formats** -- versioned `{Vsn, [Deps]}` and beta bare-list
+`[{...}, ...]`. Both surface in the wild; v0.1 supports
+both. The lesson generalises to any format-crate buildout
+where the OTP / ecosystem source has multiple legal output
+shapes -- enumerate them up front via real samples, not
+specification reading alone.)

@@ -603,19 +603,25 @@ rizer-edoc's output shape.
 **Consumer profile:** documentation generators for Elixir
 codebases, LSP hover text, doc-completeness linters.
 
-### `rizer-project-lock`
+### `rizer-project-lock` (v0.1 ready)
 
 mix.lock and rebar.lock file parsers. Produces a typed
 dependency graph with pinned versions and checksums without
 invoking a subprocess -- purely static file parsing. mix.lock
-is Elixir source format; rebar.lock is Erlang terms.
+is Elixir source-text (tree-sitter-elixir keyword-list map);
+rebar.lock is Erlang terms (versioned `{Vsn, [Deps]}` and
+beta `[{...}]` bare-list forms both supported). Source
+variants: `Hex`, `Git` (rebar3 `{git, Url, {ref, Sha}}` and
+`git_subdir`; mix `{:git, Url, Ref, Opts}`), and a
+forward-compat `Unrecognised` catch-all.
 
 **Depends on:** `rizer-source` (mix.lock), `rizer-erl-term`
 (rebar.lock).
 
 **Consumer profile:** security auditors, reproducibility
 checkers, dependency-graph tools that need pinned versions
-without a running build tool.
+without a running build tool. See
+`docs/crates/rizer-project-lock.md` for full scope.
 
 ### `rizer-elixir-ast`
 
@@ -1258,7 +1264,7 @@ crates. See that section for scope and consumer profiles.
 | `rizer-edoc`                   | 3    | 8     | anticipated |
 | `rizer-exdoc`                  | 3    | 8     | anticipated |
 | `rizer-elixir-ast`             | 3    | 8     | anticipated |
-| `rizer-project-lock`           | 4    | 8     | candidate   |
+| `rizer-project-lock`           | 4    | 8     | ready (v0.1) |
 | `rizer-crashdump`              | 3    | 7.5   | ready (v0.1)                |
 | `rizer-crashdump-resolver`     | 4    | 7.5   | ready (v0.1)                |
 | `rizer-crashdump-diff`         | 4    | 7.5   | ready (v0.1)                |

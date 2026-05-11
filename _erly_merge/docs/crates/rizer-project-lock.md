@@ -1,9 +1,9 @@
 # rizer-project-lock
 
-Status: candidate
+Status: ready
 Release: v0.1
-Layer: 4 (depends on `rizer-symbols`, `rizer-etf`,
-`rizer-erl-term`, `rizer-source`)
+Layer: 4 (depends on `rizer-etf`, `rizer-erl-term`,
+`rizer-source`)
 
 ## What this crate is
 
