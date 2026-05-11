@@ -61,8 +61,17 @@ typed error type for malformed input.
 ### Input shape
 
 ```text
+pub fn probe(bytes: &[u8]) -> bool;
 pub fn parse(bytes: &[u8]) -> Result<ModuleInterface, GleamCacheError>;
 ```
+
+`probe` returns `true` if `bytes` look like a Gleam `.cache` file.
+Decodes the first Cap'n Proto packed group (the two-word message header)
+and checks: (1) segment count is 1 or 2 (the values observed in real
+caches); (2) segment 0 word count is nonzero and plausible given the
+file's packed size. Consumers run this probe after all other binary-format
+probes -- Cap'n Proto packed has no unique magic byte. Never panics; no
+allocation. Per ADR 0018.
 
 `parse` accepts the raw bytes of a `.cache` file. The function
 decodes the packed Cap'n Proto framing, validates the schema

@@ -66,10 +66,12 @@ pub(crate) mod cache_schema {
 
 pub mod error;
 pub(crate) mod parse;
+pub(crate) mod probe;
 pub mod types;
 
 pub use error::GleamCacheError;
 pub use parse::{SCHEMA_FLOOR, parse};
+pub use probe::probe;
 pub use types::{
     AccessorsMap, BitArraySegment, BitArraySegmentOption, Character, Constant, External, FieldMap,
     Implementations, InferredVariant, LineNumbers, ModuleInterface, Publicity, Purity,
