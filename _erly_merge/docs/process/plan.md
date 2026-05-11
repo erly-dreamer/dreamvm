@@ -23,11 +23,34 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Three phase-9.5 BIF-wrapper pairs (`rizer-pg`, `rizer-global`,
-`rizer-supervisor`) plus a cross-cutting infrastructure sweep
-shipped.** The pairs follow the post-consolidation ADR-0017 template;
-remaining pairs (`rizer-net-kernel`, `rizer-persistent-term`) follow
-the same shape. The infrastructure sweep landed:
+**Five phase-9.5 BIF-wrapper pairs shipped** (`rizer-pg`,
+`rizer-global`, `rizer-supervisor`, `rizer-net-kernel`,
+`rizer-persistent-term`). All follow the post-consolidation
+ADR-0017 template. Remaining phase-9.5 work: the
+`-{c,e,f}prof-live` trigger-and-collect crates and
+`rizer-crashdump-trigger`.
+
+The most recent additions:
+
+- **`rizer-net-kernel` + `-live`**: four query BIFs scoped,
+  three included (`nodename/0`, `get_state/0`,
+  `get_net_ticktime/0`). `nodes_info/0` deferred because each
+  entry carries an OTP-internal `net_address` record whose
+  `address` field is explicitly opaque per
+  `~/github/erlang/otp/lib/kernel/include/net_address.hrl` --
+  decoding without committed fixtures would be fabrication.
+- **`rizer-persistent-term` + `-live`**: four read-only BIFs
+  (`get/0`, `get/1`, `get/2`, `info/0`). `get/1`'s key-absent
+  path is the BIF raising `error:badarg`, which `rpc:call/4`
+  delivers as `{badrpc, {'EXIT', {badarg, Stacktrace}}}` --
+  the codec recognises that exact three-level shape and maps
+  to `Ok(None)`; any other reply term passes through as
+  `Ok(Some(value))`. Channel-down conditions surface earlier
+  via `Status::Unknown` -> `NodeDown` and never reach this
+  decoder.
+
+Earlier shipped pairs and the cross-cutting infrastructure
+sweep that preceded them:
 
 - **Peer-drop signaling end-to-end wired**: added
   `DistEvent::Closed` to `rizer-erldist`; `DistConnection::poll`
@@ -76,13 +99,16 @@ Per-crate scope and consumer profiles live in
 Currently-active threads worth knowing about beyond the
 table:
 
-- **Phase 9.5 sequence.** `rizer-supervisor` shipped: three
-  query BIFs (`which_children/1`, `count_children/1`,
-  `get_childspec/2`) under the ADR-0017 codec + `-live` shape.
-  `which_child/2` is **OTP-28+** only (our supported range
-  starts at OTP-26); deferred from v0.1 with that engineering
-  reason in the scope doc's Deferred section. Next pair:
-  `rizer-net-kernel`, then `rizer-persistent-term`. The
+- **Phase 9.5 sequence.** Seven ADR-0017 BIF-query pairs
+  shipped (`rizer-process-info`, `rizer-system-info`,
+  `rizer-app-runtime`, `rizer-pg`, `rizer-global`,
+  `rizer-supervisor`, `rizer-net-kernel`,
+  `rizer-persistent-term`). Two deferred BIFs carry
+  documented unblock triggers: `supervisor:which_child/2`
+  (OTP-28+ only, multi-OTP CI graduation under one branch
+  or peer-floor bump under another) and
+  `net_kernel:nodes_info/0` (opaque OTP-internal
+  `net_address` record). Remaining: the
   `-{c,e,f}prof-live` trigger-and-collect crates and
   `rizer-crashdump-trigger` round out the phase.
 - **Multi-OTP fixture infrastructure** -- shared helpers
@@ -195,8 +221,7 @@ questions are not duplicated here.
 
 ## Recent discoveries
 
-(empty -- the peer-drop signaling investigation surfaced a
-real wiring gap, not a dead-code smell; finishing it in this
-session is captured under *Now*. The remaining follow-on
-item (lifecycle / reply_unwrapping happy-path overlap) stays
-in *Open questions* as low-priority cleanup.)
+(empty -- review findings for the rizer-net-kernel and
+rizer-persistent-term pairs were routed into review-fix
+commits; the canonical-`TermDescription` drift was fixed in
+both crates as part of those fixes.)
