@@ -125,6 +125,16 @@ impl<'a> CrashDump<'a> {
     pub fn iter_binaries<F: FnMut(BinaryData)>(&self, f: F);
     pub fn load_all_terms(&mut self);
 
+    /// O(1) tag lookup using the secondary index built during
+    /// `from_bytes`. Returns sections with the given tag in source
+    /// order. Empty slice when no sections carry the tag.
+    ///
+    /// Contrast with `sections.iter_sections(tag)` which is O(n)
+    /// per call but does not require the secondary index (e.g.
+    /// after serde deserialisation). Both surfaces are preserved:
+    /// the iterator form is fine for one-off scans.
+    pub fn sections_by_tag(&self, tag: &str) -> &[SectionRef<'_>];
+
     /// Atom-search skip. Returns sections whose bloom filter says the
     /// named atom may be present. False positives possible; false
     /// negatives are not.

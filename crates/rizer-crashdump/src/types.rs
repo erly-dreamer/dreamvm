@@ -303,6 +303,21 @@ impl<'a> CrashDump<'a> {
         }
     }
 
+    /// Sections with the given tag, in source order.
+    ///
+    /// O(1) lookup via a secondary index built once during
+    /// [`crate::from_bytes`] at O(n) total cost. Returns an empty slice
+    /// when no sections carry the tag.
+    ///
+    /// Contrast with `sections.iter_sections(tag)`, which is O(n) per
+    /// call. Both surfaces are preserved: the iterator form is fine for
+    /// one-off scans; this method is the right tool for repeated lookups
+    /// on the same tag (e.g. iterating `"=proc_heap"` sections after
+    /// already having looked up `"=proc"` sections).
+    pub fn sections_by_tag(&self, tag: &str) -> &[crate::index::SectionRef<'a>] {
+        self.sections.sections_by_tag(tag)
+    }
+
     /// Iterate every section that may contain the named atom,
     /// according to per-section bloom-filter hints.
     ///

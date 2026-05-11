@@ -162,6 +162,15 @@ pub struct SectionIndex<'a> {
     /// quadruple typical JSON output.
     #[cfg_attr(feature = "serde", serde(skip, default = "empty_bytes"))]
     pub source: &'a [u8],
+    /// Secondary index: tag name -> sections with that tag, in source
+    /// order. Built once during [`build_index`] at O(n) cost; enables
+    /// O(1) lookup by tag via [`SectionIndex::sections_by_tag`].
+    ///
+    /// Skipped during serialization: the primary `sections` vec is the
+    /// authoritative representation; this is a derived acceleration
+    /// structure that is cheap to rebuild.
+    #[cfg_attr(feature = "serde", serde(skip, default = "HashMap::new"))]
+    pub(crate) by_tag: HashMap<&'a str, Vec<SectionRef<'a>>>,
 }
 
 #[cfg(feature = "serde")]
@@ -176,8 +185,24 @@ impl<'a> SectionIndex<'a> {
     }
 
     /// Iterate over all sections with the given tag name, in source order.
+    ///
+    /// O(n) per call: scans the entire section list. Adequate for one-off
+    /// lookups; use [`SectionIndex::sections_by_tag`] for repeated lookups
+    /// on the same tag.
     pub fn iter_sections(&self, tag: &str) -> impl Iterator<Item = &SectionRef<'a>> {
         self.sections.iter().filter(move |s| s.tag == tag)
+    }
+
+    /// All sections with the given tag, in source order.
+    ///
+    /// O(1) lookup via the secondary index built during [`build_index`].
+    /// Returns an empty slice when no sections carry the tag.
+    ///
+    /// Contrast with [`SectionIndex::iter_sections`] which is O(n) per call
+    /// but does not require the secondary index to be populated (e.g. after
+    /// serde deserialisation).
+    pub fn sections_by_tag(&self, tag: &str) -> &[SectionRef<'a>] {
+        self.by_tag.get(tag).map(Vec::as_slice).unwrap_or_default()
     }
 }
 
@@ -201,6 +226,7 @@ const TERM_SECTION_TAGS: &[&str] = &[
 /// sections.
 pub fn build_index<'a>(source: &'a [u8], text: &'a str) -> (SectionIndex<'a>, bool, AtomHints) {
     let mut sections: Vec<SectionRef<'a>> = Vec::new();
+    let mut by_tag: HashMap<&'a str, Vec<SectionRef<'a>>> = HashMap::new();
     let mut found_end = false;
     let mut atom_hints = AtomHints::new();
 
@@ -291,13 +317,26 @@ pub fn build_index<'a>(source: &'a [u8], text: &'a str) -> (SectionIndex<'a>, bo
             atom_hints.scan_section(body_start, &source[body_start..body_start + body_len]);
         }
 
-        sections.push(SectionRef {
+        let section = SectionRef {
             tag,
             id,
             body_offset: body_start,
             body_len,
-        });
+        };
+        // Populate the secondary tag index. `tag` borrows from `text`
+        // which has lifetime `'a`, so the HashMap key is valid for the
+        // lifetime of the index.
+        by_tag.entry(tag).or_default().push(section);
+        sections.push(section);
     }
 
-    (SectionIndex { sections, source }, found_end, atom_hints)
+    (
+        SectionIndex {
+            sections,
+            source,
+            by_tag,
+        },
+        found_end,
+        atom_hints,
+    )
 }

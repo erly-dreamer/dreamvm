@@ -482,6 +482,46 @@ fn iter_sections_by_tag() {
 }
 
 #[test]
+fn sections_by_tag_returns_matching_sections() {
+    // sections_by_tag should return the same sections as iter_sections.
+    let dump = minimal_dump();
+    let cd = from_bytes(&dump).expect("minimal dump should parse");
+    let by_tag = cd.sections_by_tag("memory");
+    assert!(
+        !by_tag.is_empty(),
+        "at least one memory section in minimal dump"
+    );
+    // count must match iter_sections
+    let iter_count = cd.sections.iter_sections("memory").count();
+    assert_eq!(by_tag.len(), iter_count);
+}
+
+#[test]
+fn sections_by_tag_unknown_tag_returns_empty() {
+    let dump = minimal_dump();
+    let cd = from_bytes(&dump).expect("minimal dump should parse");
+    let result = cd.sections_by_tag("nonexistent_tag_xyz");
+    assert!(
+        result.is_empty(),
+        "unknown tag should return empty slice, got {} sections",
+        result.len()
+    );
+}
+
+#[test]
+fn sections_by_tag_count_matches_iter_sections() {
+    // Verify O(1) accessor gives same result as O(n) iterator for proc sections.
+    let dump = minimal_dump();
+    let cd = from_bytes(&dump).expect("minimal dump should parse");
+    let by_tag_count = cd.sections_by_tag("proc").len();
+    let iter_count = cd.sections.iter_sections("proc").count();
+    assert_eq!(
+        by_tag_count, iter_count,
+        "sections_by_tag and iter_sections must agree"
+    );
+}
+
+#[test]
 fn body_at_returns_correct_bytes() {
     let dump = minimal_dump();
     let cd = from_bytes(&dump).expect("minimal dump should parse");
