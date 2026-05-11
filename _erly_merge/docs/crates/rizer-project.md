@@ -342,6 +342,16 @@ input.
    lands, it likely sits in a separate `rizer-project-probe`
    adapter crate that shells out to `mix` / `rebar3` / `gleam`
    for the cases heuristics cannot cover.
+4. **Public `Project.deps` field always empty at v0.1.** The
+   scope doc's Crate-wide shape includes a `pub deps: Vec<Dep>`
+   field, but no detector populates it. Surfaced by a workspace-
+   wide audit for documented-but-unwired contracts. Two valid
+   resolutions: (a) implement dependency parsing from
+   Mix/rebar3/Gleam configs (real feature, real scope creep),
+   or (b) remove the field from the public surface until the
+   parsing is implemented (pre-1.0 simplicity discipline). Pick
+   one at the next `rizer-project` maintenance pass; the audit
+   does not gate that decision.
 
 ## Notes on design choices
 

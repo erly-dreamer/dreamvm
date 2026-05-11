@@ -46,19 +46,6 @@ pub enum MsaccLiveError {
         source: MsaccError,
     },
 
-    /// `available()` returned false on the remote -- microstate
-    /// accounting is disabled or unsupported. Distinguished from
-    /// `UnexpectedReply` because it is operationally expected on
-    /// nodes that boot without the runtime feature enabled.
-    ///
-    /// Reserved for future ergonomic wrappers that internalise the
-    /// `available()` check; not surfaced from v0.1 public API.
-    #[error("microstate accounting not available for {call}")]
-    NotAvailable {
-        /// The remote function that indicated unavailability.
-        call: &'static str,
-    },
-
     /// Caller passed a `duration` of zero to `sample`; the BIF would
     /// accept it but produce a zero-window snapshot, which is almost
     /// certainly not what the consumer intended. Validated client-side
@@ -108,15 +95,6 @@ mod tests {
         };
         let msg = err.to_string();
         assert!(msg.contains("msacc:available"), "{msg}");
-    }
-
-    #[test]
-    fn not_available_displays_call_name() {
-        let err = MsaccLiveError::NotAvailable {
-            call: "msacc:sample",
-        };
-        let msg = err.to_string();
-        assert!(msg.contains("msacc:sample"), "{msg}");
     }
 
     #[test]
