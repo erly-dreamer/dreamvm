@@ -846,7 +846,7 @@ sans-subprocess.
 **Consumer profile:** dependency analysis tools, security
 auditors, build-reproducibility checkers.
 
-### `rizer-cover` (shipped, v0.1)
+### `rizer-cover` (v0.1 ready)
 
 Reader for `.coverdata` files written by OTP's `cover` tool.
 `cover` instruments BEAM modules with line-coverage counters
@@ -907,7 +907,7 @@ dead-code analyzers operating below the AST level,
 hot-path inspection tools, anyone reverse-engineering a
 .beam without source.
 
-### `rizer-msacc` (shipped, v0.1)
+### `rizer-msacc` (v0.1 ready)
 
 Reader for `msacc:stats/0,2` output (or any equivalent ETF
 blob). Note: `erlang:statistics(microstate_accounting)` (the
@@ -927,7 +927,7 @@ are accepted. Static parser; pairs with `rizer-msacc-live`
 **Consumer profile:** VM-internals observability tools,
 scheduler-analysis dashboards.
 
-### `rizer-instrument` (shipped, v0.1)
+### `rizer-instrument` (v0.1 ready)
 
 Reader for `instrument:allocations/0,1` and
 `instrument:carriers/0,1` outputs. Two parser entry points
@@ -1277,28 +1277,28 @@ crates. See that section for scope and consumer profiles.
 | `rizer-crashdump-diff`         | 4    | 7.5   | ready (v0.1)                |
 | `rizer-crashdump-trigger`      | 5    | 9.5   | candidate   |
 | `rizer-trace-events`           | 3    | 9     | ready (v0.1) |
-| `rizer-config`                 | 3    | 9     | v0.1 ready  |
-| `rizer-dets`                   | 2    | 9     | v0.1 ready  |
-| `rizer-ets-snapshot`           | 3    | 9     | v0.1 ready  |
-| `rizer-disk-log`               | 2    | 9     | v0.1 ready  |
-| `rizer-mnesia`                 | 3    | 9     | v0.1 ready  |
-| `rizer-ttb`                    | 4    | 9     | v0.1 ready  |
-| `rizer-fprof`                  | 3    | 9     | v0.1 ready  |
-| `rizer-tracer-client`          | 4    | 9     | v0.1 ready  |
-| `rizer-eprof`                  | 3    | 9     | v0.1 ready  |
-| `rizer-cprof`                  | 3    | 9     | v0.1 ready  |
-| `rizer-project-probe`          | 4    | 9     | v0.1 ready  |
-| `rizer-cover`                  | 3    | 9     | shipped     |
+| `rizer-config`                 | 3    | 9     | ready (v0.1) |
+| `rizer-dets`                   | 2    | 9     | ready (v0.1) |
+| `rizer-ets-snapshot`           | 3    | 9     | ready (v0.1) |
+| `rizer-disk-log`               | 2    | 9     | ready (v0.1) |
+| `rizer-mnesia`                 | 3    | 9     | ready (v0.1) |
+| `rizer-ttb`                    | 4    | 9     | ready (v0.1) |
+| `rizer-fprof`                  | 3    | 9     | ready (v0.1) |
+| `rizer-tracer-client`          | 4    | 9     | ready (v0.1) |
+| `rizer-eprof`                  | 3    | 9     | ready (v0.1) |
+| `rizer-cprof`                  | 3    | 9     | ready (v0.1) |
+| `rizer-project-probe`          | 4    | 9     | ready (v0.1) |
+| `rizer-cover`                  | 3    | 9     | ready (v0.1) |
 | `rizer-app-src`                | --   | 9     | declined    |
 | `rizer-beam-disasm`            | 2    | 9     | candidate   |
-| `rizer-msacc`                  | 3    | 9     | shipped     |
-| `rizer-instrument`             | 3    | 9     | shipped     |
+| `rizer-msacc`                  | 3    | 9     | ready (v0.1) |
+| `rizer-instrument`             | 3    | 9     | ready (v0.1) |
 | `rizer-cprof-live`             | 5    | 9.5   | ready (v0.1) |
 | `rizer-eprof-live`             | 5    | 9.5   | ready (v0.1) |
 | `rizer-fprof-live`             | 5    | 9.5   | ready (v0.1) |
-| `rizer-msacc-live`             | 5    | 9.5   | v0.1 ready  |
-| `rizer-instrument-live`        | 5    | 9.5   | v0.1 ready  |
-| `rizer-trace-live`             | 5    | 9.5   | v0.1 ready  |
+| `rizer-msacc-live`             | 5    | 9.5   | ready (v0.1) |
+| `rizer-instrument-live`        | 5    | 9.5   | ready (v0.1) |
+| `rizer-trace-live`             | 5    | 9.5   | ready (v0.1) |
 | `rizer-anchor`                 | 5    | 9.5   | candidate   |
 | `rizer-process-info` + `-live` | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair)      |
 | `rizer-system-info` + `-live`  | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair)      |
@@ -1309,9 +1309,9 @@ crates. See that section for scope and consumer profiles.
 | `rizer-supervisor` + `-live`   | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair)      |
 | `rizer-persistent-term` + `-live` | 4+5 | 9.5  | ready (v0.1, ADR 0017 pair)      |
 | `rizer-sys` + `-live`          | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair)      |
-| `rizer-diagnostics`            | 2    | 10    | v0.1 ready  |
-| `rizer-callgraph`              | 5    | 10    | v0.1 ready  |
-| `rizer-xref`                   | 5    | 10    | v0.1 ready  |
+| `rizer-diagnostics`            | 2    | 10    | ready (v0.1) |
+| `rizer-callgraph`              | 5    | 10    | ready (v0.1) |
+| `rizer-xref`                   | 5    | 10    | ready (v0.1) |
 | `rizer-types`                  | 5    | 10    | anticipated |
 | `rizer-typesig` ...            | 5+   | 10    | anticipated |
 | `rizer-rollout`                | 9    | 11    | anticipated |
@@ -1320,7 +1320,7 @@ Tier numbers above are planning estimates. The authoritative
 layer map lives in `crates/xtask/src/main.rs` and is updated when the
 crate actually lands.
 
-**Status values.** `ready` / `v0.1 ready` -- shipped per
+**Status values.** `ready (vX.Y)` -- shipped per
 ADR 0005's release-readiness checklist. `anticipated` --
 named on the roadmap with a clear consumer profile, deps
 known, sequencing in mind; will land when its turn comes.
