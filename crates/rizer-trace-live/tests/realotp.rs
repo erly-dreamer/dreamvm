@@ -168,6 +168,66 @@ fn iterate_to_completion_clears_trace_state() {
     );
 }
 
+/// Scenario 3: RemoteRefused when another dbg:tracer() owner is already
+/// running on the target node.
+///
+/// Pre-starts `dbg:tracer()` on the fixture node via `-eval` before
+/// `TraceLive::trace` attempts to claim the tracer slot. The second
+/// `dbg:tracer/2` call on the node should return `{error, already_started}`,
+/// which surfaces as `TraceLiveError::RemoteRefused`.
+#[test]
+#[ignore]
+fn trace_returns_remote_refused_when_tracer_already_running() {
+    // Boot a node that immediately starts dbg:tracer() so the tracer
+    // slot is claimed before we connect.
+    const PRESTART_EVAL: &str = "dbg:tracer(), timer:sleep(infinity)";
+    let fixture = match OtpFixture::start(&OtpNodeSpec::new("tracerefusetest").eval(PRESTART_EVAL))
+    {
+        Some(f) => f,
+        None => return,
+    };
+
+    let mut trace_live = connect_to_fixture(&fixture);
+
+    let recipe = Recipe {
+        patterns: vec![Pattern::Mfa {
+            module: atom("lists"),
+            function: atom("seq"),
+            arity: 2,
+            action: PatternAction::Default,
+            scope: PatternScope::Exported,
+        }],
+        processes: ProcessSelector::All,
+        flags: ProcessFlags::default(),
+        limits: Limits {
+            max_events: Some(1),
+            max_duration: Some(Duration::from_secs(5)),
+            read_timeout: Some(Duration::from_secs(2)),
+        },
+    };
+
+    let result = trace_live.trace(&recipe);
+    match result {
+        Err(rizer_trace_live::TraceLiveError::RemoteRefused { call, reason }) => {
+            eprintln!("RemoteRefused call: {call:?}");
+            eprintln!("RemoteRefused reason: {reason:?}");
+            // The scope doc claims the reason contains `already_started`.
+            // Verify the shape here so a future reader sees what OTP returns.
+            let reason_str = format!("{reason:?}");
+            assert!(
+                reason_str.contains("already_started"),
+                "expected reason to contain `already_started`, got: {reason_str}"
+            );
+        }
+        Ok(_) => {
+            panic!("expected Err(TraceLiveError::RemoteRefused {{ .. }}), got Ok(_)");
+        }
+        Err(other) => {
+            panic!("expected TraceLiveError::RemoteRefused {{ .. }}, got: {other:?}");
+        }
+    }
+}
+
 /// Scenario 2: explicit stop mid-session. Cleanup happens within
 /// one RPC round-trip (graceful path).
 #[test]

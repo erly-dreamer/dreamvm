@@ -13,7 +13,9 @@
 //! `carriers` with default options, assert at least one carrier is
 //! returned.
 
-use rizer_instrument_live::{AllocationsOptions, CarriersOptions, InstrumentLive};
+use rizer_instrument_live::{
+    AllocationsOptions, CarriersOptions, InstrumentLive, InstrumentLiveError,
+};
 use rizer_otp_harness::{OtpFixture, OtpNodeSpec};
 
 fn connect_to_fixture(fixture: &OtpFixture) -> InstrumentLive {
@@ -59,6 +61,37 @@ fn allocations_and_carriers_default_options() {
         "expected at least one carrier with default OTP 28 config"
     );
     eprintln!("carriers: {} entries", carriers.carriers().len());
+
+    live.close();
+}
+
+/// Negative path: `histogram_width: Some(0)` violates the `>= 1` guard in
+/// the BIF, which returns `{badrpc, {EXIT, _}}`. The scope doc claims this
+/// surfaces as `InstrumentLiveError::UnexpectedReply`.
+#[test]
+#[ignore]
+fn allocations_zero_histogram_width_surfaces_unexpected_reply() {
+    let fixture = match OtpFixture::start(&OtpNodeSpec::new("instrumentbadargtest")) {
+        Some(f) => f,
+        None => return,
+    };
+
+    let mut live = connect_to_fixture(&fixture);
+
+    let opts = AllocationsOptions {
+        histogram_width: Some(0),
+        ..AllocationsOptions::default()
+    };
+    let result = live.allocations(&opts);
+    match result {
+        Err(InstrumentLiveError::UnexpectedReply { call, term }) => {
+            eprintln!("UnexpectedReply call: {call:?}");
+            eprintln!("UnexpectedReply term: {term:?}");
+        }
+        other => {
+            panic!("expected Err(InstrumentLiveError::UnexpectedReply {{ .. }}), got: {other:?}");
+        }
+    }
 
     live.close();
 }
