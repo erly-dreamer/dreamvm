@@ -1,0 +1,168 @@
+# rizer-supervisor-live
+
+Status: ready
+Release: v0.1
+Layer: 5 (depends on `rizer-supervisor`, `rizer-symbols`, `rizer-etf`,
+`rizer-rpc`, `rizer-erldist`, `rizer-erldist-blocking`)
+Peer-OTP: 26.0+ (inherits from `rizer-supervisor`)
+
+## What this crate is
+
+The live client half of ADR 0017's sans-io / -live pair for the OTP
+`supervisor` module. Pairs with `rizer-supervisor` (the sans-io codec,
+layer 4); this crate owns the connection-driving wrapper:
+
+- `SupervisorLive<A: Adapter>` -- a connection-owning client generic
+  over the `rizer-erldist::Adapter` trait (re-exported via
+  `rizer-erldist-blocking`).
+- `SupervisorLive::connect(local, peer, cookie, options)` -- performs
+  the EPMD lookup + dist handshake + local-caller synthesis, returning
+  a ready-to-use client.
+- Three typed methods, one per BIF (`which_children`, `count_children`,
+  `get_childspec`), each of which encodes its arguments via the sans-io
+  sibling's encoder, drives the RPC round trip, and decodes the reply
+  via the sibling's decoder.
+- `SupervisorLiveError` -- the live error type, with eight variants
+  covering both codec-side failures (re-surfaced via
+  `From<SupervisorError>`) and live-only failures (`Connect`, `Adapter`,
+  `RpcTimeout`, `NodeDown`).
+
+Per ADR 0017, the sans-io codec is `rizer-supervisor`. Tool builders
+that want only the encoders / decoders without the I/O stack compose
+against that crate directly.
+
+Reference: `lib/stdlib/src/supervisor.erl`.
+
+## Scope
+
+This crate adds nothing to the BIF family that `rizer-supervisor` does
+not already cover -- it is the I/O adapter for the codec, no more. The
+full BIF coverage, behavioural guarantees, type rationale, performance
+budget, test strategy, and design notes live in
+`docs/crates/rizer-supervisor.md`. The shared content is deliberately
+not duplicated here: the codec doc is the authority.
+
+What this crate adds on top of the codec:
+
+- The `SupervisorLive` type and its `connect` constructor.
+- The three live methods that drive each BIF round trip through an
+  `Adapter`.
+- The four live-only `SupervisorLiveError` variants (`Connect`,
+  `Adapter`, `RpcTimeout`, `NodeDown`).
+- `From<SupervisorError>` so codec errors flatten naturally into the
+  live error during `?` propagation.
+
+The live methods take their `sup_ref` and `id` arguments through the
+codec's wire shape: both are arbitrary `Term` per the OTP type
+definition.
+
+## Out of scope
+
+### Out of domain
+
+- **Sans-io codec.** Encoders, decoders, typed shapes, and the codec
+  error type all live in `rizer-supervisor`. Adding any of those here
+  would re-introduce the conflation ADR 0017 split apart.
+- **Wire-format hardening / DoS resistance.** Per the trust model: this
+  crate trusts its peer is cookie-authenticated. Adversarial-input
+  handling is not a goal.
+
+### Deferred (with engineering reason)
+
+- **Async drive loop.** The `Adapter` trait is generic over
+  blocking-vs-async; a future async backend would land as a sibling
+  adapter. *Engineering reason:* a consumer profile that needs
+  non-blocking I/O has not surfaced. The blocking shape is sufficient
+  for the cluster-toolkit consumers.
+- **`which_children` streaming / batching.** A helper that issues
+  `which_children` across multiple supervisors concurrently through a
+  single adapter would amortise RPC round-trip cost for supervision-tree
+  walkers. *Engineering reason:* OTP exposes no batched BIF; the
+  live-tier composition is straightforward but adds surface that no
+  consumer currently wants. Lands when one does.
+
+## Definition of done for v0.1
+
+- All three methods (`which_children`, `count_children`, `get_childspec`)
+  work end-to-end against a real OTP node (realotp integration test).
+- Mock-adapter lifecycle tests confirm: reentrant in sequence, no extra
+  envelopes on drop, connection remains usable after a decoder error,
+  `MockAdapter::dropping_after_send` surfaces as `NodeDown` (the
+  `Status::Unknown -> NodeDown` routing path is exercised).
+- Reply-unwrapping tests cover the happy and malformed paths for each
+  BIF (including `{error, not_found}` -> `None` for `get_childspec`).
+- `From<SupervisorError>` flattens each codec variant into the matching
+  live variant.
+- All five workspace gates green.
+- Scope-doc Status = `ready`, table row + ADR 0017 reference in
+  `02-roadmap.md`.
+
+## Trust model
+
+Inherits from `rizer-erldist-blocking`'s peer model: the peer has
+presented a valid cookie at handshake time. Same posture as the rest
+of the phase-9.5 live family.
+
+## Performance budget
+
+Per-call overhead dominated by the underlying RPC round trip
+(sub-millisecond on loopback, tens of milliseconds on a typical LAN).
+Crate-local work -- envelope construction (sans-io sibling) + decode
+(sans-io sibling) + drive loop (this crate) -- is microseconds.
+Benchmarks not earned (deferred-with-trigger per ADR 0015).
+
+## Test strategy
+
+- **Mock-adapter unit / lifecycle tests** (`tests/lifecycle.rs`,
+  `tests/reply_unwrapping.rs`): drive each live method through
+  `rizer_otp_harness::mock::MockAdapter` with canned replies; assert
+  lifecycle invariants and reply-shape envelopes. Pure decoder
+  edge-cases live next to the codec in
+  `rizer-supervisor::tests::decoding`; this crate covers the
+  live-driven surface.
+- **Real-OTP integration test** (`tests/realotp.rs`, `#[ignore]` by
+  default): runs the three BIFs end-to-end against an ephemeral `erl`
+  node from `rizer-otp-harness::OtpFixture`. The realotp test queries
+  `kernel_sup`, which is always present on every OTP node (started by
+  the kernel application). The test asserts: `which_children` returns a
+  non-empty list with non-undefined ids; `count_children` returns
+  specs >= 1; `get_childspec(first_child_id)` returns `Some(spec)`;
+  `get_childspec(unknown_id)` returns `None`. Per ADR 0016, no separate
+  oracle file.
+
+## Runtime stance
+
+`!Send` (the underlying `DistConnection` is `!Send`); `!Sync`
+(one consumer per connection). Matches the rest of the phase-9.5 live
+family.
+
+## Open questions
+
+1. **Connection re-use across multiple `XLive` families.** A tool
+   builder driving cluster-style queries across multiple BIF families
+   currently builds one `XLive` per family. A shared-connection
+   abstraction earns its place when a consumer surfaces multi-wrapper
+   composition; not earned at v0.1.
+2. **Supervision tree walk at the live tier.** Recursive traversal
+   (call `which_children`, extract child supervisor pids, recurse)
+   is a live-tier composition that tool builders often want. A typed
+   `tree_walk(sup_ref)` iterator would compose the three query BIFs
+   across a tree. Earns its place when a cluster-explorer or HCR-safety
+   consumer surfaces a concrete traversal need.
+
+## Notes on design choices
+
+- **Connection-owning, not borrowing.** Same call as the rest of the
+  phase-9.5 live family. v0.1 keeps the connection-owning shape for
+  symmetry.
+- **Error wrapping over flattening.** `SupervisorLiveError` has its own
+  variants (`UnexpectedReply`, `DecodeChild`, `MissingCountKey`,
+  `RpcEncode`) that mirror the codec's `SupervisorError` rather than
+  carrying a `Codec(SupervisorError)` wrapper. `From<SupervisorError>`
+  flattens at the boundary so call sites use `?` naturally.
+- **realotp test uses `kernel_sup`, not a custom supervisor.** Starting
+  a custom supervisor would require either a callback module file or a
+  complex inline eval expression. `kernel_sup` is always present and
+  always has children, which is exactly the properties the test needs.
+  The tradeoff is that we cannot assert specific child ids; we assert
+  structural properties instead.

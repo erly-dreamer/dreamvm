@@ -1,0 +1,195 @@
+//! Error type for the live `supervisor` wrapper.
+//!
+//! Wraps `rizer_supervisor::SupervisorError` (the sans-io codec error)
+//! and adds the four live-drive-loop failure modes: `Connect`, `Adapter`,
+//! `RpcTimeout`, `NodeDown`. Per ADR 0017's API-stability commitment, the
+//! variant set mirrors the pre-split shape; `From<SupervisorError>` flattens
+//! decoder errors into the matching variants so call sites can
+//! `?`-propagate naturally.
+
+use std::error::Error as StdError;
+
+use rizer_erldist_blocking::DistBlockingError;
+use rizer_etf::Term;
+use rizer_rpc::RpcEncodeError;
+use rizer_supervisor::{SupervisorError, TermDescription};
+
+// ---------------------------------------------------------------------------
+// SupervisorLiveError
+// ---------------------------------------------------------------------------
+
+/// Errors returned by [`SupervisorLive`](crate::SupervisorLive).
+#[derive(Debug, thiserror::Error)]
+pub enum SupervisorLiveError {
+    /// Connect / dist-handshake failure during
+    /// [`SupervisorLive::connect`](crate::SupervisorLive::connect).
+    #[error("dist connect failed: {0}")]
+    Connect(#[source] DistBlockingError),
+
+    /// Mid-call control-plane error from the underlying [`Adapter`].
+    ///
+    /// [`Adapter`]: rizer_erldist_blocking::Adapter
+    #[error("control-plane adapter failed: {0}")]
+    Adapter(#[source] Box<dyn StdError + Send + Sync>),
+
+    /// RPC reply was an unexpected shape (e.g. a non-list from
+    /// `which_children`, or a non-proplist from `count_children`).
+    #[error("unexpected reply to {call}: {term:?}")]
+    UnexpectedReply {
+        /// The remote call whose reply was malformed.
+        call: &'static str,
+        /// The reply term as received. Boxed so error variants stay small.
+        term: Box<Term>,
+    },
+
+    /// A child entry in the `which_children` reply was malformed.
+    #[error("malformed child entry in {call}: got {got:?}")]
+    DecodeChild {
+        /// The remote call whose child entry was malformed.
+        call: &'static str,
+        /// A description of the offending term.
+        got: TermDescription,
+    },
+
+    /// A required counter key was absent from the `count_children` proplist.
+    #[error("missing required counter key `{key}` in {call}")]
+    MissingCountKey {
+        /// The remote call whose reply was missing a key.
+        call: &'static str,
+        /// The key name that was absent.
+        key: &'static str,
+    },
+
+    /// Local `Rpc` state machine refused the encoding (only fires for
+    /// `creation == 0`, which the wire layer never produces; ADR 0012).
+    #[error("rpc encode failed: {0}")]
+    RpcEncode(#[source] RpcEncodeError),
+
+    /// Round-trip exceeded the per-call timeout.
+    #[error("rpc round-trip timed out for {call}")]
+    RpcTimeout {
+        /// The remote call we were waiting for.
+        call: &'static str,
+    },
+
+    /// Dist channel closed before the reply arrived.
+    #[error("dist channel went down before {call} completed")]
+    NodeDown {
+        /// The remote call we were waiting for.
+        call: &'static str,
+    },
+}
+
+impl From<RpcEncodeError> for SupervisorLiveError {
+    fn from(e: RpcEncodeError) -> Self {
+        SupervisorLiveError::RpcEncode(e)
+    }
+}
+
+impl From<SupervisorError> for SupervisorLiveError {
+    fn from(e: SupervisorError) -> Self {
+        match e {
+            SupervisorError::UnexpectedReply { call, term } => Self::UnexpectedReply { call, term },
+            SupervisorError::DecodeChild { call, got } => Self::DecodeChild { call, got },
+            SupervisorError::MissingCountKey { call, key } => Self::MissingCountKey { call, key },
+            SupervisorError::RpcEncode(e) => Self::RpcEncode(e),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rizer_etf::Term;
+    use rizer_otp_harness::mock::atom_term;
+
+    #[test]
+    fn rpc_timeout_displays_call_name() {
+        let err = SupervisorLiveError::RpcTimeout {
+            call: "supervisor:which_children",
+        };
+        assert!(err.to_string().contains("supervisor:which_children"));
+    }
+
+    #[test]
+    fn node_down_displays_call_name() {
+        let err = SupervisorLiveError::NodeDown {
+            call: "supervisor:count_children",
+        };
+        assert!(err.to_string().contains("supervisor:count_children"));
+    }
+
+    #[test]
+    fn adapter_error_wraps_box() {
+        #[derive(Debug)]
+        struct MockErr;
+        impl std::fmt::Display for MockErr {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "mock adapter failure")
+            }
+        }
+        impl std::error::Error for MockErr {}
+
+        let err = SupervisorLiveError::Adapter(Box::new(MockErr));
+        assert!(err.to_string().contains("mock adapter failure"));
+    }
+
+    #[test]
+    fn from_supervisor_error_flattens_unexpected_reply() {
+        let codec_err = SupervisorError::UnexpectedReply {
+            call: "supervisor:which_children",
+            term: Box::new(atom_term("badrpc")),
+        };
+        let live_err: SupervisorLiveError = codec_err.into();
+        match live_err {
+            SupervisorLiveError::UnexpectedReply { call, .. } => {
+                assert_eq!(call, "supervisor:which_children");
+            }
+            other => panic!("expected UnexpectedReply, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn from_supervisor_error_flattens_missing_count_key() {
+        let codec_err = SupervisorError::MissingCountKey {
+            call: "supervisor:count_children",
+            key: "specs",
+        };
+        let live_err: SupervisorLiveError = codec_err.into();
+        assert!(
+            matches!(
+                live_err,
+                SupervisorLiveError::MissingCountKey { key: "specs", .. }
+            ),
+            "expected MissingCountKey(specs), got {live_err:?}"
+        );
+    }
+
+    #[test]
+    fn from_supervisor_error_flattens_decode_child() {
+        let codec_err = SupervisorError::DecodeChild {
+            call: "supervisor:which_children",
+            got: Term::SmallInteger(1).into(),
+        };
+        let live_err: SupervisorLiveError = codec_err.into();
+        assert!(matches!(live_err, SupervisorLiveError::DecodeChild { .. }));
+    }
+
+    #[test]
+    fn rpc_encode_from_impl() {
+        let inner = RpcEncodeError::InvalidLocalCreation { creation: 0 };
+        let err = SupervisorLiveError::from(inner);
+        assert!(matches!(err, SupervisorLiveError::RpcEncode(_)));
+    }
+
+    #[test]
+    fn connect_error_displays_source_message() {
+        let err = SupervisorLiveError::Connect(DistBlockingError::Closed);
+        let msg = err.to_string();
+        assert!(msg.contains("dist connect failed"), "{msg}");
+    }
+}

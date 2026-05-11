@@ -1,0 +1,301 @@
+//! Decoding of `supervisor` BIF RPC replies.
+//!
+//! Entry points:
+//! - [`parse_which_children_reply`]: decodes `which_children/1` list of 4-tuples.
+//! - [`parse_count_children_reply`]: decodes `count_children/1` proplist.
+//! - [`parse_get_childspec_reply`]: decodes `get_childspec/2` ok/error.
+//!
+//! All three BIFs have distinct wire shapes; no decoder aliasing.
+//! The `{error, not_found}` reply from `get_childspec` maps to `Ok(None)`,
+//! not an error.
+
+use rizer_etf::Term;
+
+use crate::error::SupervisorError;
+use crate::types::{ChildCounts, ChildInfo, ChildModules, ChildState, ChildType};
+
+// ---------------------------------------------------------------------------
+// which_children
+// ---------------------------------------------------------------------------
+
+/// Parse the reply from `supervisor:which_children(SupRef)`.
+///
+/// OTP returns a list of `{Id, Child, Type, Modules}` 4-tuples
+/// (`supervisor.erl` lines 1162-1191 for both the `simple_one_for_one`
+/// and standard-supervisor shapes).
+///
+/// Each entry is decoded into a [`ChildInfo`] struct:
+/// - `Id` is `undefined` (mapped to `None`) for `simple_one_for_one`
+///   supervisors; otherwise preserved verbatim as `Some(Term)`.
+/// - `Child` is decoded as [`ChildState`]: `pid()` -> `Pid(p)`,
+///   `restarting` atom -> `Restarting`, `undefined` atom -> `Undefined`.
+/// - `Type` is decoded as [`ChildType`]: `worker` -> `Worker`,
+///   `supervisor` -> `Supervisor`. Any other value fires `DecodeChild`.
+/// - `Modules` is decoded as [`ChildModules`]: `[atom()]` -> `Static(vec)`,
+///   `dynamic` atom -> `Dynamic`. Any other value fires `DecodeChild`.
+///
+/// Returns `Ok(vec![])` for an empty list. Returns
+/// `Err(SupervisorError::UnexpectedReply)` when the reply is not a list.
+/// Returns `Err(SupervisorError::DecodeChild)` for a malformed child entry.
+///
+/// Reference: `lib/stdlib/src/supervisor.erl::handle_call(which_children, ...)`
+/// lines 1162-1191.
+pub fn parse_which_children_reply(
+    term: Term,
+    call: &'static str,
+) -> Result<Vec<ChildInfo>, SupervisorError> {
+    let elements = match term {
+        Term::Nil => return Ok(vec![]),
+        Term::List { elements, .. } => elements,
+        other => {
+            return Err(SupervisorError::UnexpectedReply {
+                call,
+                term: Box::new(other),
+            });
+        }
+    };
+
+    elements
+        .into_iter()
+        .map(|elem| decode_child_tuple(elem, call))
+        .collect()
+}
+
+/// Decode one `{Id, Child, Type, Modules}` tuple from `which_children`.
+fn decode_child_tuple(elem: Term, call: &'static str) -> Result<ChildInfo, SupervisorError> {
+    let Term::Tuple(fields) = &elem else {
+        return Err(SupervisorError::DecodeChild {
+            call,
+            got: elem.into(),
+        });
+    };
+
+    if fields.len() != 4 {
+        return Err(SupervisorError::DecodeChild {
+            call,
+            got: elem.into(),
+        });
+    }
+
+    let id = decode_child_id(&fields[0]);
+    let child = decode_child_state(&fields[1], call, &elem)?;
+    let child_type = decode_child_type(&fields[2], call, &elem)?;
+    let modules = decode_child_modules(&fields[3], call, &elem)?;
+
+    Ok(ChildInfo {
+        id,
+        child,
+        child_type,
+        modules,
+    })
+}
+
+/// Map the `Id` field to `Option<Term>`: `undefined` atom -> `None`,
+/// anything else -> `Some(term.clone())`.
+fn decode_child_id(id: &Term) -> Option<Term> {
+    match id {
+        Term::Atom(a) if a.as_str() == "undefined" => None,
+        other => Some(other.clone()),
+    }
+}
+
+/// Map the `Child` field to [`ChildState`].
+fn decode_child_state(
+    child: &Term,
+    call: &'static str,
+    parent: &Term,
+) -> Result<ChildState, SupervisorError> {
+    match child {
+        Term::Pid(p) => Ok(ChildState::Pid(p.clone())),
+        Term::Atom(a) if a.as_str() == "restarting" => Ok(ChildState::Restarting),
+        Term::Atom(a) if a.as_str() == "undefined" => Ok(ChildState::Undefined),
+        _ => Err(SupervisorError::DecodeChild {
+            call,
+            got: parent.clone().into(),
+        }),
+    }
+}
+
+/// Map the `Type` field to [`ChildType`].
+fn decode_child_type(
+    type_field: &Term,
+    call: &'static str,
+    parent: &Term,
+) -> Result<ChildType, SupervisorError> {
+    match type_field {
+        Term::Atom(a) if a.as_str() == "worker" => Ok(ChildType::Worker),
+        Term::Atom(a) if a.as_str() == "supervisor" => Ok(ChildType::Supervisor),
+        _ => Err(SupervisorError::DecodeChild {
+            call,
+            got: parent.clone().into(),
+        }),
+    }
+}
+
+/// Map the `Modules` field to [`ChildModules`].
+fn decode_child_modules(
+    modules: &Term,
+    call: &'static str,
+    parent: &Term,
+) -> Result<ChildModules, SupervisorError> {
+    match modules {
+        Term::Atom(a) if a.as_str() == "dynamic" => Ok(ChildModules::Dynamic),
+        Term::Nil => Ok(ChildModules::Static(vec![])),
+        Term::List { elements, .. } => {
+            let mut atoms = Vec::with_capacity(elements.len());
+            for elem in elements {
+                match elem {
+                    Term::Atom(a) => atoms.push(a.clone()),
+                    _ => {
+                        return Err(SupervisorError::DecodeChild {
+                            call,
+                            got: parent.clone().into(),
+                        });
+                    }
+                }
+            }
+            Ok(ChildModules::Static(atoms))
+        }
+        _ => Err(SupervisorError::DecodeChild {
+            call,
+            got: parent.clone().into(),
+        }),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// count_children
+// ---------------------------------------------------------------------------
+
+/// Parse the reply from `supervisor:count_children(SupRef)`.
+///
+/// OTP returns a proplist of the form
+/// `[{specs,N}, {active,N}, {supervisors,N}, {workers,N}]`
+/// (`supervisor.erl` lines 1213-1235). All four keys are guaranteed by the
+/// OTP source; unknown extra keys are silently tolerated (future OTP
+/// versions could add new counters and rejecting them would be brittle).
+///
+/// Returns `Err(SupervisorError::MissingCountKey)` if any of the four
+/// required keys is absent.
+///
+/// Reference: `lib/stdlib/src/supervisor.erl::handle_call(count_children, ...)`
+/// lines 1213-1235.
+pub fn parse_count_children_reply(
+    term: Term,
+    call: &'static str,
+) -> Result<ChildCounts, SupervisorError> {
+    let elements = match term {
+        Term::List { elements, .. } => elements,
+        Term::Nil => elements_from_nil(),
+        other => {
+            return Err(SupervisorError::UnexpectedReply {
+                call,
+                term: Box::new(other),
+            });
+        }
+    };
+
+    let mut specs: Option<u64> = None;
+    let mut active: Option<u64> = None;
+    let mut supervisors: Option<u64> = None;
+    let mut workers: Option<u64> = None;
+
+    for item in elements {
+        let Term::Tuple(pair) = item else {
+            continue;
+        };
+        if pair.len() != 2 {
+            continue;
+        }
+        let Term::Atom(key) = &pair[0] else {
+            continue;
+        };
+        let value = extract_nonneg_int(&pair[1]);
+        match key.as_str() {
+            "specs" => specs = value,
+            "active" => active = value,
+            "supervisors" => supervisors = value,
+            "workers" => workers = value,
+            _ => {} // unknown future key; tolerated
+        }
+    }
+
+    Ok(ChildCounts {
+        specs: specs.ok_or(SupervisorError::MissingCountKey { call, key: "specs" })?,
+        active: active.ok_or(SupervisorError::MissingCountKey {
+            call,
+            key: "active",
+        })?,
+        supervisors: supervisors.ok_or(SupervisorError::MissingCountKey {
+            call,
+            key: "supervisors",
+        })?,
+        workers: workers.ok_or(SupervisorError::MissingCountKey {
+            call,
+            key: "workers",
+        })?,
+    })
+}
+
+/// OTP never returns an empty list for `count_children` (always 4 entries),
+/// but we handle it to produce the correct `MissingCountKey` errors rather
+/// than an `UnexpectedReply`.
+fn elements_from_nil() -> Vec<Term> {
+    vec![]
+}
+
+/// Extract a `u64` from an integer `Term`. Accepts both `SmallInteger` and
+/// `Integer` (which `rizer-etf` uses for larger values). Returns `None` for
+/// any other shape or for negative integers.
+fn extract_nonneg_int(t: &Term) -> Option<u64> {
+    match t {
+        Term::SmallInteger(n) => Some(u64::from(*n)),
+        Term::Integer(n) => u64::try_from(*n).ok(),
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// get_childspec
+// ---------------------------------------------------------------------------
+
+/// Parse the reply from `supervisor:get_childspec(SupRef, Id)`.
+///
+/// OTP returns `{ok, ChildSpec}` when the child exists, or
+/// `{error, not_found}` when it does not
+/// (`supervisor.erl` lines 752-758; `handle_call({get_childspec, Id}, ...)`
+/// around line 1154).
+///
+/// The decoder maps:
+/// - `{ok, Spec}` -> `Ok(Some(Term))` -- spec is returned opaque; deep
+///   parsing of the map form is deferred to a future release.
+/// - `{error, not_found}` -> `Ok(None)`.
+/// - Any other shape -> `Err(SupervisorError::UnexpectedReply)`.
+///
+/// Reference: `lib/stdlib/src/supervisor.erl::get_childspec/2` spec,
+/// lines 752-758.
+pub fn parse_get_childspec_reply(
+    term: Term,
+    call: &'static str,
+) -> Result<Option<Term>, SupervisorError> {
+    match &term {
+        Term::Tuple(fields) if fields.len() == 2 => match &fields[0] {
+            Term::Atom(a) if a.as_str() == "ok" => Ok(Some(fields[1].clone())),
+            Term::Atom(a) if a.as_str() == "error" => match &fields[1] {
+                Term::Atom(b) if b.as_str() == "not_found" => Ok(None),
+                _ => Err(SupervisorError::UnexpectedReply {
+                    call,
+                    term: Box::new(term),
+                }),
+            },
+            _ => Err(SupervisorError::UnexpectedReply {
+                call,
+                term: Box::new(term),
+            }),
+        },
+        _ => Err(SupervisorError::UnexpectedReply {
+            call,
+            term: Box::new(term),
+        }),
+    }
+}

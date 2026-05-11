@@ -23,11 +23,11 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Two phase-9.5 BIF-wrapper pairs (`rizer-pg`, `rizer-global`)
-plus a cross-cutting infrastructure sweep shipped.** The pairs
-follow the post-consolidation ADR-0017 template; future pairs
-(`rizer-supervisor`, `rizer-net-kernel`, `rizer-persistent-term`)
-follow the same shape. The infrastructure sweep landed:
+**Three phase-9.5 BIF-wrapper pairs (`rizer-pg`, `rizer-global`,
+`rizer-supervisor`) plus a cross-cutting infrastructure sweep
+shipped.** The pairs follow the post-consolidation ADR-0017 template;
+remaining pairs (`rizer-net-kernel`, `rizer-persistent-term`) follow
+the same shape. The infrastructure sweep landed:
 
 - **Peer-drop signaling end-to-end wired**: added
   `DistEvent::Closed` to `rizer-erldist`; `DistConnection::poll`
@@ -76,20 +76,13 @@ Per-crate scope and consumer profiles live in
 Currently-active threads worth knowing about beyond the
 table:
 
-- **Phase 9.5 sequence.** `rizer-supervisor` is the next pair
-  up -- `supervisor:which_children/1`, `count_children/1`,
-  `get_childspec/2` under the ADR-0017 codec + `-live` shape.
-  `which_child/2` is **OTP-28+** (our supported range is
-  26+); first time a phase-9.5 BIF is genuinely absent on
-  older peers rather than just returning a different shape.
-  Likely defer `which_child/2` from v0.1 and document the
-  OTP-version asymmetry, or graduate the multi-OTP fixture
-  CI lane to mandatory for this pair. PM judgment call when
-  starting the crate. Recursive supervision-tree walks
-  (`which_children` traversal) are live-tier composition --
-  out of scope for the v0.1 codec; design only when a
-  consumer profile surfaces. Remaining runtime-only queries
-  follow: rizer-net-kernel, rizer-persistent-term. The
+- **Phase 9.5 sequence.** `rizer-supervisor` shipped: three
+  query BIFs (`which_children/1`, `count_children/1`,
+  `get_childspec/2`) under the ADR-0017 codec + `-live` shape.
+  `which_child/2` is **OTP-28+** only (our supported range
+  starts at OTP-26); deferred from v0.1 with that engineering
+  reason in the scope doc's Deferred section. Next pair:
+  `rizer-net-kernel`, then `rizer-persistent-term`. The
   `-{c,e,f}prof-live` trigger-and-collect crates and
   `rizer-crashdump-trigger` round out the phase.
 - **Multi-OTP fixture infrastructure** -- shared helpers

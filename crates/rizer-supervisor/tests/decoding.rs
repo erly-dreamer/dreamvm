@@ -1,0 +1,408 @@
+//! Unit tests for `supervisor` BIF RPC reply decoding.
+//!
+//! Covers:
+//! - `which_children` reply: empty list, worker/supervisor type mix,
+//!   `simple_one_for_one` shape (id = undefined), pid/restarting/undefined
+//!   child states, static/dynamic modules, malformed shapes.
+//! - `count_children` reply: happy path, all-zero, unknown extra keys
+//!   tolerated, missing required key, nil reply.
+//! - `get_childspec` reply: found (ok), not_found (None), unexpected shape.
+//!
+//! Per ADR 0017's test-allocation discipline, these tests are pure-function
+//! sans-io; no `Adapter`, no `SupervisorLive`. Lifecycle, reply-envelope
+//! unwrapping, and real-OTP integration tests live in `rizer-supervisor-live`.
+
+use rizer_etf::Term;
+use rizer_otp_harness::mock::{atom, atom_term, proper_list};
+use rizer_supervisor::{
+    ChildCounts, ChildModules, ChildState, ChildType, SupervisorError, parse_count_children_reply,
+    parse_get_childspec_reply, parse_which_children_reply,
+};
+use rizer_symbols::Pid;
+
+const WHICH_CHILDREN: &str = "supervisor:which_children";
+const COUNT_CHILDREN: &str = "supervisor:count_children";
+const GET_CHILDSPEC: &str = "supervisor:get_childspec";
+
+fn make_pid() -> Pid {
+    Pid::new(atom("nonode@nohost"), 0, 0, 1)
+}
+
+fn pid_term() -> Term {
+    Term::Pid(make_pid())
+}
+
+/// Build a valid `{Id, Child, Type, Modules}` tuple.
+fn child_tuple(id: Term, child: Term, typ: &str, modules: Term) -> Term {
+    Term::Tuple(vec![id, child, atom_term(typ), modules])
+}
+
+/// Build a `{atom, NonNegInt}` proplist pair.
+fn count_pair(key: &str, val: u8) -> Term {
+    Term::Tuple(vec![atom_term(key), Term::SmallInteger(val)])
+}
+
+/// Build the standard four-counter proplist reply.
+fn count_children_reply(specs: u8, active: u8, supervisors: u8, workers: u8) -> Term {
+    proper_list(vec![
+        count_pair("specs", specs),
+        count_pair("active", active),
+        count_pair("supervisors", supervisors),
+        count_pair("workers", workers),
+    ])
+}
+
+// ===========================================================================
+// which_children
+// ===========================================================================
+
+#[test]
+fn which_children_empty_list() {
+    let reply = Term::Nil;
+    let result = parse_which_children_reply(reply, WHICH_CHILDREN).expect("which_children");
+    assert!(result.is_empty());
+}
+
+#[test]
+fn which_children_single_worker_pid() {
+    let pid = make_pid();
+    let entry = child_tuple(
+        atom_term("my_worker"),
+        Term::Pid(pid.clone()),
+        "worker",
+        proper_list(vec![atom_term("my_module")]),
+    );
+    let reply = proper_list(vec![entry]);
+    let result = parse_which_children_reply(reply, WHICH_CHILDREN).expect("which_children");
+    assert_eq!(result.len(), 1);
+    let info = &result[0];
+    assert_eq!(info.id, Some(atom_term("my_worker")));
+    assert_eq!(info.child, ChildState::Pid(pid));
+    assert_eq!(info.child_type, ChildType::Worker);
+    assert_eq!(
+        info.modules,
+        ChildModules::Static(vec![rizer_symbols::Atom::from_utf8(b"my_module").unwrap()])
+    );
+}
+
+#[test]
+fn which_children_supervisor_type() {
+    let entry = child_tuple(
+        atom_term("child_sup"),
+        pid_term(),
+        "supervisor",
+        proper_list(vec![atom_term("child_sup_mod")]),
+    );
+    let reply = proper_list(vec![entry]);
+    let result = parse_which_children_reply(reply, WHICH_CHILDREN).expect("which_children");
+    assert_eq!(result[0].child_type, ChildType::Supervisor);
+}
+
+#[test]
+fn which_children_simple_one_for_one_undefined_id() {
+    // simple_one_for_one supervisors return `undefined` for id.
+    let entry = child_tuple(
+        atom_term("undefined"),
+        pid_term(),
+        "worker",
+        proper_list(vec![atom_term("worker_mod")]),
+    );
+    let reply = proper_list(vec![entry]);
+    let result = parse_which_children_reply(reply, WHICH_CHILDREN).expect("which_children");
+    assert_eq!(result[0].id, None, "undefined id should decode to None");
+}
+
+#[test]
+fn which_children_child_state_restarting() {
+    let entry = child_tuple(
+        atom_term("slow_child"),
+        atom_term("restarting"),
+        "worker",
+        proper_list(vec![atom_term("slow_mod")]),
+    );
+    let reply = proper_list(vec![entry]);
+    let result = parse_which_children_reply(reply, WHICH_CHILDREN).expect("which_children");
+    assert_eq!(result[0].child, ChildState::Restarting);
+}
+
+#[test]
+fn which_children_child_state_undefined() {
+    // Temporary children that have exited show `undefined` for the child pid.
+    let entry = child_tuple(
+        atom_term("temp_child"),
+        atom_term("undefined"),
+        "worker",
+        proper_list(vec![atom_term("temp_mod")]),
+    );
+    let reply = proper_list(vec![entry]);
+    let result = parse_which_children_reply(reply, WHICH_CHILDREN).expect("which_children");
+    assert_eq!(result[0].child, ChildState::Undefined);
+}
+
+#[test]
+fn which_children_dynamic_modules() {
+    // gen_event handlers use `dynamic` for their module list.
+    let entry = child_tuple(
+        atom_term("event_mgr"),
+        pid_term(),
+        "worker",
+        atom_term("dynamic"),
+    );
+    let reply = proper_list(vec![entry]);
+    let result = parse_which_children_reply(reply, WHICH_CHILDREN).expect("which_children");
+    assert_eq!(result[0].modules, ChildModules::Dynamic);
+}
+
+#[test]
+fn which_children_multiple_entries_preserved_in_order() {
+    let e1 = child_tuple(
+        atom_term("child_a"),
+        pid_term(),
+        "worker",
+        atom_term("dynamic"),
+    );
+    let e2 = child_tuple(
+        atom_term("child_b"),
+        atom_term("restarting"),
+        "supervisor",
+        proper_list(vec![atom_term("child_b_mod")]),
+    );
+    let reply = proper_list(vec![e1, e2]);
+    let result = parse_which_children_reply(reply, WHICH_CHILDREN).expect("which_children");
+    assert_eq!(result.len(), 2);
+    assert_eq!(result[0].id, Some(atom_term("child_a")));
+    assert_eq!(result[1].id, Some(atom_term("child_b")));
+}
+
+#[test]
+fn which_children_non_list_reply_is_unexpected_reply() {
+    let reply = atom_term("badrpc");
+    let err = parse_which_children_reply(reply, WHICH_CHILDREN).expect_err("should fail");
+    assert!(matches!(err, SupervisorError::UnexpectedReply { .. }));
+}
+
+#[test]
+fn which_children_tuple_reply_is_unexpected_reply() {
+    let reply = Term::Tuple(vec![atom_term("badrpc"), atom_term("nodedown")]);
+    let err = parse_which_children_reply(reply, WHICH_CHILDREN).expect_err("should fail");
+    assert!(matches!(err, SupervisorError::UnexpectedReply { .. }));
+}
+
+#[test]
+fn which_children_non_tuple_entry_is_decode_child() {
+    let reply = proper_list(vec![atom_term("not_a_tuple")]);
+    let err = parse_which_children_reply(reply, WHICH_CHILDREN).expect_err("should fail");
+    assert!(matches!(err, SupervisorError::DecodeChild { .. }));
+}
+
+#[test]
+fn which_children_wrong_arity_tuple_is_decode_child() {
+    // 3-tuple instead of 4-tuple.
+    let entry = Term::Tuple(vec![atom_term("id"), pid_term(), atom_term("worker")]);
+    let reply = proper_list(vec![entry]);
+    let err = parse_which_children_reply(reply, WHICH_CHILDREN).expect_err("should fail");
+    assert!(matches!(err, SupervisorError::DecodeChild { .. }));
+}
+
+#[test]
+fn which_children_bad_child_type_is_decode_child() {
+    let entry = child_tuple(
+        atom_term("id"),
+        pid_term(),
+        "unknown_type",
+        atom_term("dynamic"),
+    );
+    let reply = proper_list(vec![entry]);
+    let err = parse_which_children_reply(reply, WHICH_CHILDREN).expect_err("should fail");
+    assert!(matches!(err, SupervisorError::DecodeChild { .. }));
+}
+
+#[test]
+fn which_children_bad_child_state_is_decode_child() {
+    // An integer is not a valid Child field.
+    let entry = Term::Tuple(vec![
+        atom_term("id"),
+        Term::SmallInteger(99),
+        atom_term("worker"),
+        atom_term("dynamic"),
+    ]);
+    let reply = proper_list(vec![entry]);
+    let err = parse_which_children_reply(reply, WHICH_CHILDREN).expect_err("should fail");
+    assert!(matches!(err, SupervisorError::DecodeChild { .. }));
+}
+
+#[test]
+fn which_children_modules_non_atom_list_is_decode_child() {
+    // The modules list must contain atoms; an integer inside it is invalid.
+    let bad_modules = proper_list(vec![Term::SmallInteger(1)]);
+    let entry = child_tuple(atom_term("id"), pid_term(), "worker", bad_modules);
+    let reply = proper_list(vec![entry]);
+    let err = parse_which_children_reply(reply, WHICH_CHILDREN).expect_err("should fail");
+    assert!(matches!(err, SupervisorError::DecodeChild { .. }));
+}
+
+#[test]
+fn which_children_unexpected_reply_carries_the_bad_term() {
+    let bad = atom_term("not_a_list");
+    let err = parse_which_children_reply(bad.clone(), WHICH_CHILDREN).expect_err("should fail");
+    if let SupervisorError::UnexpectedReply { term, .. } = err {
+        assert_eq!(*term, bad);
+    } else {
+        panic!("expected UnexpectedReply");
+    }
+}
+
+// ===========================================================================
+// count_children
+// ===========================================================================
+
+#[test]
+fn count_children_happy_path() {
+    let reply = count_children_reply(3, 2, 1, 2);
+    let counts = parse_count_children_reply(reply, COUNT_CHILDREN).expect("count_children");
+    assert_eq!(counts.specs, 3);
+    assert_eq!(counts.active, 2);
+    assert_eq!(counts.supervisors, 1);
+    assert_eq!(counts.workers, 2);
+}
+
+#[test]
+fn count_children_all_zeros() {
+    let reply = count_children_reply(0, 0, 0, 0);
+    let counts = parse_count_children_reply(reply, COUNT_CHILDREN).expect("count_children");
+    assert_eq!(
+        counts,
+        ChildCounts {
+            specs: 0,
+            active: 0,
+            supervisors: 0,
+            workers: 0
+        }
+    );
+}
+
+#[test]
+fn count_children_unknown_extra_key_tolerated() {
+    // A hypothetical future OTP version might add a fifth counter.
+    let reply = proper_list(vec![
+        count_pair("specs", 1),
+        count_pair("active", 1),
+        count_pair("supervisors", 0),
+        count_pair("workers", 1),
+        count_pair("future_counter", 0),
+    ]);
+    let counts = parse_count_children_reply(reply, COUNT_CHILDREN).expect("count_children");
+    assert_eq!(counts.specs, 1);
+    assert_eq!(counts.workers, 1);
+}
+
+#[test]
+fn count_children_missing_specs_key_is_missing_count_key() {
+    // Deliberately omit `specs`.
+    let reply = proper_list(vec![
+        count_pair("active", 1),
+        count_pair("supervisors", 0),
+        count_pair("workers", 1),
+    ]);
+    let err = parse_count_children_reply(reply, COUNT_CHILDREN).expect_err("should fail");
+    assert!(
+        matches!(err, SupervisorError::MissingCountKey { key, .. } if key == "specs"),
+        "expected MissingCountKey(specs), got {err:?}"
+    );
+}
+
+#[test]
+fn count_children_missing_active_key_is_missing_count_key() {
+    let reply = proper_list(vec![
+        count_pair("specs", 1),
+        count_pair("supervisors", 0),
+        count_pair("workers", 1),
+    ]);
+    let err = parse_count_children_reply(reply, COUNT_CHILDREN).expect_err("should fail");
+    assert!(
+        matches!(err, SupervisorError::MissingCountKey { key, .. } if key == "active"),
+        "expected MissingCountKey(active), got {err:?}"
+    );
+}
+
+#[test]
+fn count_children_non_list_reply_is_unexpected_reply() {
+    let reply = atom_term("badrpc");
+    let err = parse_count_children_reply(reply, COUNT_CHILDREN).expect_err("should fail");
+    assert!(matches!(err, SupervisorError::UnexpectedReply { .. }));
+}
+
+#[test]
+fn count_children_nil_reply_surfaces_missing_keys() {
+    // An empty proplist should surface as MissingCountKey, not UnexpectedReply.
+    let reply = Term::Nil;
+    let err = parse_count_children_reply(reply, COUNT_CHILDREN).expect_err("should fail");
+    assert!(matches!(err, SupervisorError::MissingCountKey { .. }));
+}
+
+// ===========================================================================
+// get_childspec
+// ===========================================================================
+
+#[test]
+fn get_childspec_ok_returns_some_spec() {
+    let spec = atom_term("my_spec");
+    let reply = Term::Tuple(vec![atom_term("ok"), spec.clone()]);
+    let result = parse_get_childspec_reply(reply, GET_CHILDSPEC).expect("get_childspec");
+    assert_eq!(result, Some(spec));
+}
+
+#[test]
+fn get_childspec_not_found_returns_none() {
+    let reply = Term::Tuple(vec![atom_term("error"), atom_term("not_found")]);
+    let result = parse_get_childspec_reply(reply, GET_CHILDSPEC).expect("get_childspec");
+    assert_eq!(result, None);
+}
+
+#[test]
+fn get_childspec_spec_is_returned_verbatim() {
+    // The spec term is opaque; any shape should pass through unchanged.
+    let spec = Term::Tuple(vec![atom_term("id"), Term::SmallInteger(1)]);
+    let reply = Term::Tuple(vec![atom_term("ok"), spec.clone()]);
+    let result = parse_get_childspec_reply(reply, GET_CHILDSPEC).expect("get_childspec");
+    assert_eq!(result, Some(spec));
+}
+
+#[test]
+fn get_childspec_non_tuple_reply_is_unexpected_reply() {
+    let reply = atom_term("badrpc");
+    let err = parse_get_childspec_reply(reply, GET_CHILDSPEC).expect_err("should fail");
+    assert!(matches!(err, SupervisorError::UnexpectedReply { .. }));
+}
+
+#[test]
+fn get_childspec_error_non_not_found_is_unexpected_reply() {
+    // {error, simple_one_for_one} is not a valid reply for get_childspec.
+    let reply = Term::Tuple(vec![atom_term("error"), atom_term("simple_one_for_one")]);
+    let err = parse_get_childspec_reply(reply, GET_CHILDSPEC).expect_err("should fail");
+    assert!(matches!(err, SupervisorError::UnexpectedReply { .. }));
+}
+
+#[test]
+fn get_childspec_wrong_tag_is_unexpected_reply() {
+    let reply = Term::Tuple(vec![atom_term("wrong"), atom_term("stuff")]);
+    let err = parse_get_childspec_reply(reply, GET_CHILDSPEC).expect_err("should fail");
+    assert!(matches!(err, SupervisorError::UnexpectedReply { .. }));
+}
+
+#[test]
+fn get_childspec_nil_reply_is_unexpected_reply() {
+    let reply = Term::Nil;
+    let err = parse_get_childspec_reply(reply, GET_CHILDSPEC).expect_err("should fail");
+    assert!(matches!(err, SupervisorError::UnexpectedReply { .. }));
+}
+
+#[test]
+fn get_childspec_ok_map_spec_passes_through() {
+    // OTP-26+ returns ChildSpec as a map; the Term::Map variant should
+    // round-trip through the opaque decoder unchanged.
+    let spec = Term::Map(vec![(atom_term("id"), atom_term("child1"))]);
+    let reply = Term::Tuple(vec![atom_term("ok"), spec.clone()]);
+    let result = parse_get_childspec_reply(reply, GET_CHILDSPEC).expect("get_childspec");
+    assert_eq!(result, Some(spec));
+}

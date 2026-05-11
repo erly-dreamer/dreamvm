@@ -1,0 +1,113 @@
+//! Typed reply shapes for the `supervisor` BIF family.
+//!
+//! - [`ChildInfo`] -- one element of the `which_children/1` reply list.
+//! - [`ChildState`] -- the `Child` field of a `ChildInfo`.
+//! - [`ChildType`] -- the `Type` field of a `ChildInfo` (`worker | supervisor`).
+//! - [`ChildModules`] -- the `Modules` field of a `ChildInfo` (`[module()] | dynamic`).
+//! - [`ChildCounts`] -- the four-counter struct from `count_children/1`.
+//!
+//! These types live in their own module so the codec (encoding.rs) and decoder
+//! (decoding.rs) can both import them without a circular dependency.
+
+use rizer_etf::Term;
+use rizer_symbols::{Atom, Pid};
+
+// ---------------------------------------------------------------------------
+// ChildInfo
+// ---------------------------------------------------------------------------
+
+/// One child entry from `supervisor:which_children/1`.
+///
+/// OTP returns `{Id, Child, Type, Modules}` tuples in a list
+/// (`supervisor.erl` lines 1162-1180 for the `simple_one_for_one` shape;
+/// lines 1182-1191 for the standard case). The four fields map directly.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChildInfo {
+    /// The child specification id.
+    ///
+    /// `None` when the id is the atom `undefined`, which OTP uses for
+    /// `simple_one_for_one` supervisors where children share one spec.
+    pub id: Option<Term>,
+    /// Current state of the child process.
+    pub child: ChildState,
+    /// Whether this child is a worker or a supervisor.
+    pub child_type: ChildType,
+    /// Modules declared in the child spec, or `Dynamic` for the open set.
+    pub modules: ChildModules,
+}
+
+// ---------------------------------------------------------------------------
+// ChildState
+// ---------------------------------------------------------------------------
+
+/// The `Child` field in a `which_children` reply tuple.
+///
+/// Reference: `supervisor.erl` type `child() :: 'undefined' | pid()`;
+/// the `'restarting'` atom is also used when a restart is in progress
+/// (per the `handle_call(which_children, ...)` impl at lines 1162-1180).
+#[derive(Debug, Clone, PartialEq)]
+pub enum ChildState {
+    /// The child is running; its pid is known.
+    Pid(Pid),
+    /// The child is about to be restarted (`restarting` atom on the wire).
+    Restarting,
+    /// No running child process (`undefined` atom on the wire).
+    Undefined,
+}
+
+// ---------------------------------------------------------------------------
+// ChildType
+// ---------------------------------------------------------------------------
+
+/// The `Type` field in a `which_children` reply tuple.
+///
+/// Reference: `supervisor.erl` `-type worker() :: 'worker' | 'supervisor'`
+/// line 355.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChildType {
+    /// A plain worker process (`worker` atom on the wire).
+    Worker,
+    /// A nested supervisor process (`supervisor` atom on the wire).
+    Supervisor,
+}
+
+// ---------------------------------------------------------------------------
+// ChildModules
+// ---------------------------------------------------------------------------
+
+/// The `Modules` field in a `which_children` reply tuple.
+///
+/// Reference: `supervisor.erl` `-type modules() :: 'dynamic' | [module()]`
+/// (implicit in the `child_spec()` type definition around line 171).
+#[derive(Debug, Clone, PartialEq)]
+pub enum ChildModules {
+    /// A static list of module atoms (`[module()]` on the wire).
+    Static(Vec<Atom>),
+    /// The open set (`dynamic` atom on the wire); used for e.g. `gen_event`
+    /// handlers where the module list is not known statically.
+    Dynamic,
+}
+
+// ---------------------------------------------------------------------------
+// ChildCounts
+// ---------------------------------------------------------------------------
+
+/// The four-counter struct returned by `supervisor:count_children/1`.
+///
+/// OTP returns a proplist `[{specs,N}, {active,N}, {supervisors,N}, {workers,N}]`
+/// (per `supervisor.erl` lines 1213-1235). All four keys are guaranteed by the
+/// OTP source; any unknown extra keys are tolerated (future OTP versions
+/// could add new counters, and rejecting them would be brittle).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChildCounts {
+    /// Total count of child specifications, dead or alive.
+    pub specs: u64,
+    /// Count of all actively running child processes.
+    pub active: u64,
+    /// Count of all children marked `child_type = supervisor` regardless of
+    /// whether their process is alive.
+    pub supervisors: u64,
+    /// Count of all children marked `child_type = worker` regardless of
+    /// whether their process is alive.
+    pub workers: u64,
+}

@@ -33,6 +33,8 @@ members = [
     "crates/rizer-pg-live",
     "crates/rizer-global",
     "crates/rizer-global-live",
+    "crates/rizer-supervisor",
+    "crates/rizer-supervisor-live",
     "crates/rizer-crashdump",
     "crates/rizer-crashdump-resolver",
     "crates/rizer-crashdump-diff",

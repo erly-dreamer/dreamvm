@@ -1,0 +1,143 @@
+//! ETF encoding for `supervisor` BIF RPC envelopes.
+//!
+//! One entry point per public `SupervisorLive` method:
+//!
+//! - [`encode_which_children_call`] -- `supervisor:which_children(SupRef)`
+//! - [`encode_count_children_call`] -- `supervisor:count_children(SupRef)`
+//! - [`encode_get_childspec_call`] -- `supervisor:get_childspec(SupRef, Id)`
+//!
+//! Helper constructors:
+//!
+//! - [`sup_local`] -- encode a locally-registered supervisor name.
+//! - [`sup_pid`] -- encode a supervisor by pid.
+//!
+//! All three BIFs always encode the exact arity defined in OTP's
+//! `supervisor` module. `SupRef` is an open `Term` so all five wire
+//! forms (`Name :: atom()`, `{Name, Node}`, `{global, Name}`,
+//! `{via, Mod, Name}`, `pid()`) compose without conversion noise.
+
+use rizer_etf::Term;
+use rizer_symbols::{Atom, Pid};
+
+// ---------------------------------------------------------------------------
+// RpcEnvelope
+// ---------------------------------------------------------------------------
+
+/// Per-call envelope ready to feed to `rizer_rpc::Rpc::call`.
+#[derive(Debug, Clone)]
+pub struct RpcEnvelope {
+    /// Module name (`supervisor`).
+    pub module: Atom,
+    /// Function name.
+    pub function: Atom,
+    /// Call arguments as a proper Erlang list (or `Term::Nil` for no args).
+    pub args: Term,
+    /// A short label used in error messages.
+    pub label: &'static str,
+}
+
+// ---------------------------------------------------------------------------
+// Public entry points
+// ---------------------------------------------------------------------------
+
+/// Encode a `supervisor:which_children(SupRef)` envelope.
+///
+/// Returns `[{Id, Child, Type, Modules}]` where each element describes
+/// one child specification and its current process state.
+///
+/// `SupRef` is an arbitrary `term()` per the OTP type definition
+/// (`sup_ref()` -- `atom() | {Name, Node} | {global, Name} | {via, Mod, Name} | pid()`).
+/// Use [`sup_local`] or [`sup_pid`] for the two most common forms.
+///
+/// Reference: `lib/stdlib/src/supervisor.erl::which_children/1` spec,
+/// lines 784-800.
+pub fn encode_which_children_call(sup_ref: Term) -> RpcEnvelope {
+    RpcEnvelope {
+        module: known_atom("supervisor"),
+        function: known_atom("which_children"),
+        args: list1(sup_ref),
+        label: "supervisor:which_children",
+    }
+}
+
+/// Encode a `supervisor:count_children(SupRef)` envelope.
+///
+/// Returns a proplist `[{specs,N}, {active,N}, {supervisors,N}, {workers,N}]`
+/// with the four guaranteed counter keys.
+///
+/// Reference: `lib/stdlib/src/supervisor.erl::count_children/1` spec,
+/// lines 822-830.
+pub fn encode_count_children_call(sup_ref: Term) -> RpcEnvelope {
+    RpcEnvelope {
+        module: known_atom("supervisor"),
+        function: known_atom("count_children"),
+        args: list1(sup_ref),
+        label: "supervisor:count_children",
+    }
+}
+
+/// Encode a `supervisor:get_childspec(SupRef, Id)` envelope.
+///
+/// Returns `{ok, ChildSpec}` when found or `{error, not_found}` when the
+/// id does not exist. The decoder maps `{error, not_found}` to `Ok(None)`
+/// and `{ok, Spec}` to `Ok(Some(Term))`.
+///
+/// `Id` is an arbitrary `term()` (`child_id() :: term()` per the OTP
+/// type definition).
+///
+/// Reference: `lib/stdlib/src/supervisor.erl::get_childspec/2` spec,
+/// lines 752-758.
+pub fn encode_get_childspec_call(sup_ref: Term, id: Term) -> RpcEnvelope {
+    RpcEnvelope {
+        module: known_atom("supervisor"),
+        function: known_atom("get_childspec"),
+        args: list2(sup_ref, id),
+        label: "supervisor:get_childspec",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Ergonomic sup_ref helpers
+// ---------------------------------------------------------------------------
+
+/// Encode a locally-registered supervisor name as an atom.
+///
+/// This is the most common form: a supervisor registered via
+/// `supervisor:start_link({local, MyName}, ...)` is addressed as
+/// the bare atom `my_name`.
+pub fn sup_local(name: Atom) -> Term {
+    Term::Atom(name)
+}
+
+/// Encode a supervisor pid directly.
+///
+/// Used when a supervisor was started without a registered name, or when
+/// the pid was obtained from `which_children` on a parent supervisor.
+pub fn sup_pid(pid: Pid) -> Term {
+    Term::Pid(pid)
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+/// Build a one-element proper list.
+fn list1(elem: Term) -> Term {
+    Term::List {
+        elements: vec![elem],
+        tail: Box::new(Term::Nil),
+    }
+}
+
+/// Build a two-element proper list.
+fn list2(a: Term, b: Term) -> Term {
+    Term::List {
+        elements: vec![a, b],
+        tail: Box::new(Term::Nil),
+    }
+}
+
+/// Intern a statically-known UTF-8 atom.
+fn known_atom(s: &str) -> Atom {
+    Atom::from_utf8(s.as_bytes()).expect("statically-known atom fits the OTP cap")
+}
