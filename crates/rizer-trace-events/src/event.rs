@@ -457,19 +457,39 @@ pub enum ExceptionClass {
 }
 
 /// Heap/stack accounting from `gc_*` events.
+///
+/// Fields are lifted from the proplist emitted by `erts_process_gc_info` in
+/// `erl_gc.c:3618-3650`. All sizes are in heap words unless otherwise noted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct GcInfo {
-    /// Current heap size in words.
+    /// Current (young) heap size in words (`heap_size`).
     pub heap_size: Option<u64>,
-    /// Old-generation heap size in words.
+    /// Old-generation heap size in words (`old_heap_size`).
     pub old_heap_size: Option<u64>,
-    /// Stack size in words.
+    /// Stack size in words (`stack_size`).
     pub stack_size: Option<u64>,
-    /// Recently allocated data size in words.
+    /// High-water-mark size in words -- recently allocated data
+    /// that survived the last minor GC (`recent_size`).
     pub recent_size: Option<u64>,
-    /// Mbufs (message buffer) size in words.
+    /// Message-buffer (mbuf) size in words (`mbuf_size`).
     pub mbuf_size: Option<u64>,
+    /// Binary virtual heap used in words (`bin_vheap_size`).
+    /// Tracks `MSO(p).overhead`: total off-heap binary bytes referenced
+    /// by this process, in words (erl_gc.c:3640).
+    pub bin_vheap_size: Option<u64>,
+    /// Binary virtual heap limit in words (`bin_vheap_block_size`).
+    /// The threshold at which ERTS triggers a minor GC to reclaim
+    /// off-heap binary references (erl_gc.c:3641, `p->bin_vheap_sz`).
+    pub bin_vheap_block_size: Option<u64>,
+    /// Old-generation binary virtual heap used in words (`bin_old_vheap_size`).
+    /// Off-heap binary bytes referenced by the old heap (erl_gc.c:3642,
+    /// `p->bin_old_vheap`).
+    pub bin_old_vheap_size: Option<u64>,
+    /// Old-generation binary virtual heap limit in words (`bin_old_vheap_block_size`).
+    /// Threshold for triggering a major GC to reclaim old off-heap binary
+    /// references (erl_gc.c:3643, `p->bin_old_vheap_sz`).
+    pub bin_old_vheap_block_size: Option<u64>,
     /// Word size in bytes (present in OTP 26+ GC traces).
     pub wordsize: Option<u32>,
     /// Property-list entries not lifted into typed fields. Order preserved.

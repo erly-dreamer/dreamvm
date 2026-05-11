@@ -1056,6 +1056,10 @@ fn parse_gc_info(term: &Term, tag: &'static str) -> Result<GcInfo, TraceError> {
     let mut stack_size = None;
     let mut recent_size = None;
     let mut mbuf_size = None;
+    let mut bin_vheap_size = None;
+    let mut bin_vheap_block_size = None;
+    let mut bin_old_vheap_size = None;
+    let mut bin_old_vheap_block_size = None;
     let mut wordsize = None;
     let mut extra = Vec::new();
 
@@ -1076,6 +1080,18 @@ fn parse_gc_info(term: &Term, tag: &'static str) -> Result<GcInfo, TraceError> {
             "mbuf_size" => {
                 mbuf_size = term_to_u64(&val);
             }
+            "bin_vheap_size" => {
+                bin_vheap_size = term_to_u64(&val);
+            }
+            "bin_vheap_block_size" => {
+                bin_vheap_block_size = term_to_u64(&val);
+            }
+            "bin_old_vheap_size" => {
+                bin_old_vheap_size = term_to_u64(&val);
+            }
+            "bin_old_vheap_block_size" => {
+                bin_old_vheap_block_size = term_to_u64(&val);
+            }
             "wordsize" => {
                 wordsize = term_to_u32(&val);
             }
@@ -1091,6 +1107,10 @@ fn parse_gc_info(term: &Term, tag: &'static str) -> Result<GcInfo, TraceError> {
         stack_size,
         recent_size,
         mbuf_size,
+        bin_vheap_size,
+        bin_vheap_block_size,
+        bin_old_vheap_size,
+        bin_old_vheap_block_size,
         wordsize,
         extra,
     })
