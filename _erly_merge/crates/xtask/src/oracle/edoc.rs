@@ -1,36 +1,37 @@
 //! EDoc fixtures (rizer-edoc source corpus)
 //!
-//! Copies two OTP stdlib source files and writes one hand-rolled fixture into
+//! Copies third-party Erlang source files into
 //! `crates/rizer-edoc/tests/fixtures/`. No OTP toolchain invocation required
-//! -- the command copies or writes text files directly.
+//! -- the command copies text files directly from local clones under ~/github/.
 //!
-//! - `~/github/erlang/otp/lib/stdlib/src/lists.erl`      -> `lists.erl`
-//! - `~/github/erlang/otp/lib/stdlib/src/gen_server.erl` -> `gen_server.erl`
+//! - `~/github/ferd/recon/src/recon.erl` -> `recon_recon.erl`
+//!   Fred Hebert's recon library. Uses legacy `%% @tag` EDoc throughout:
+//!   @doc, @deprecated, @equiv, @private, @todo across 35 comment blocks.
+//!
 //! - Hand-rolled `simple_edoc.erl` is committed under
 //!   `crates/rizer-edoc/tests/fixtures/` and is NOT overwritten by this
 //!   command; it lives only in the repo and must be maintained manually.
+//!
+//! Note: the former OTP stdlib fixtures (lists.erl, gen_server.erl) were
+//! dropped because OTP 27+ migrated those files to `-doc` attributes, leaving
+//! zero legacy EDoc tags and making them empty-result non-tests.
 
 use std::fs;
 
-use super::shared::{otp_release, xtask_dir};
+use super::shared::xtask_dir;
 
 struct EdocFixture {
     dest_name: &'static str,
-    otp_rel_path: &'static str,
+    /// Path relative to ~/github/.
+    github_rel_path: &'static str,
 }
 
-const EDOC_FIXTURES: &[EdocFixture] = &[
-    EdocFixture {
-        dest_name: "lists.erl",
-        otp_rel_path: "lib/stdlib/src/lists.erl",
-    },
-    EdocFixture {
-        dest_name: "gen_server.erl",
-        otp_rel_path: "lib/stdlib/src/gen_server.erl",
-    },
-];
+const EDOC_FIXTURES: &[EdocFixture] = &[EdocFixture {
+    dest_name: "recon_recon.erl",
+    github_rel_path: "ferd/recon/src/recon.erl",
+}];
 
-/// Copy OTP-shipped `.erl` fixtures into the rizer-edoc test fixtures
+/// Copy third-party `.erl` fixtures into the rizer-edoc test fixtures
 /// directory.
 ///
 /// The hand-crafted `simple_edoc.erl` fixture is not touched.
@@ -48,12 +49,12 @@ pub fn gen_edoc_fixtures() -> Result<(), String> {
 
     let home =
         std::env::var("HOME").map_err(|_| "HOME environment variable not set".to_string())?;
-    let otp_root = std::path::PathBuf::from(home).join("github/erlang/otp");
+    let github_root = std::path::PathBuf::from(home).join("github");
 
-    if !otp_root.exists() {
+    if !github_root.exists() {
         return Err(format!(
-            "OTP source tree not found at {}; clone it first",
-            otp_root.display()
+            "~/github/ not found at {}; ensure repo clones are present",
+            github_root.display()
         ));
     }
 
@@ -62,8 +63,15 @@ pub fn gen_edoc_fixtures() -> Result<(), String> {
 
     let mut count = 0usize;
     for fixture in EDOC_FIXTURES {
-        let src = otp_root.join(fixture.otp_rel_path);
+        let src = github_root.join(fixture.github_rel_path);
         let dest = fixtures_dest.join(fixture.dest_name);
+
+        if !src.exists() {
+            return Err(format!(
+                "fixture source not found: {}; clone ferd/recon into ~/github/",
+                src.display()
+            ));
+        }
 
         let content =
             fs::read_to_string(&src).map_err(|e| format!("reading {}: {e}", src.display()))?;
@@ -74,10 +82,8 @@ pub fn gen_edoc_fixtures() -> Result<(), String> {
         count += 1;
     }
 
-    let release = otp_release()?;
-
     eprintln!(
-        "wrote {count} edoc fixtures to {} (OTP {release})",
+        "wrote {count} edoc fixture(s) to {}",
         fixtures_dest.display()
     );
     eprintln!("note: simple_edoc.erl is hand-crafted and not regenerated here");

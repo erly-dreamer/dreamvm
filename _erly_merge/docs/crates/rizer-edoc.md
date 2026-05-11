@@ -269,11 +269,14 @@ is added in a future release (to match the format-crate pattern), an
   - latin-1 / non-ASCII body characters preserved
 - Real-fixture tests against committed `.erl` files
   under `crates/rizer-edoc/tests/fixtures/`:
-  - `lists.erl` and `gen_server.erl` (copied from OTP
-    stdlib; the pinned OTP version has migrated these
-    to `-doc` attributes, so the scanner correctly
-    returns 0 sections -- tests verify no crash and
-    no empty-tag invariant violations)
+  - `recon_recon.erl` (copied from ferd/recon via
+    `cargo xtask gen-edoc-fixtures`): a production
+    Erlang library that uses legacy `%% @tag` EDoc
+    throughout -- @doc, @deprecated, @equiv, @private,
+    @todo across 35 sections / 37 tags. Exercises the
+    scanner against real production-shaped comment
+    blocks and verifies the triple-percent module
+    banner is correctly skipped.
   - hand-rolled `simple_edoc.erl` exercising the
     full tag vocabulary
   Fixtures regenerate via `cargo xtask gen-edoc-fixtures`.
@@ -304,7 +307,7 @@ text from the user's own toolchain. No DoS hardening.
 - **Unit tests** (`tests/scanning.rs`,
   `tests/tag_names.rs`, `tests/blocks.rs`): per the
   DoD bullet list.
-- **Real fixtures** (`tests/realfixture.rs`): three
+- **Real fixtures** (`tests/realfixture.rs`): two
   committed `.erl` files; assert section count + spot-
   check known-tag presence + assert no parse failures.
 - **No oracle.** Per ADR 0010, this crate is a
