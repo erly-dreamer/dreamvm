@@ -9,10 +9,10 @@
 
 use rizer_etf::Term;
 use rizer_fprof_live::_internals::{
-    encode_profile0_call, encode_profile1_call, encode_sleep_call, encode_trace_start_call,
-    encode_trace_stop_call,
+    FprofProcs, encode_profile0_call, encode_profile1_call, encode_sleep_call,
+    encode_trace_start_call, encode_trace_stop_call,
 };
-use rizer_symbols::Atom;
+use rizer_symbols::{Atom, Pid};
 
 fn atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).unwrap()
@@ -26,14 +26,8 @@ fn atom_term(s: &str) -> Term {
 // trace/1 start form
 // ---------------------------------------------------------------------------
 
-#[test]
-fn trace_start_encodes_fprof_trace_with_start_and_file_option() {
-    let env = encode_trace_start_call("fprof.trace");
-    assert_eq!(env.module.as_str(), "fprof");
-    assert_eq!(env.function.as_str(), "trace");
-    assert_eq!(env.label, "fprof:trace/1 start");
-
-    // Args is a list with one element: the options list.
+/// Helper: extract the options list from a trace_start envelope.
+fn trace_start_options(env: &rizer_fprof_live::_internals::RpcEnvelope) -> &Vec<Term> {
     let outer = match &env.args {
         Term::List { elements, tail } => {
             assert_eq!(elements.len(), 1);
@@ -42,17 +36,26 @@ fn trace_start_encodes_fprof_trace_with_start_and_file_option() {
         }
         other => panic!("expected outer List, got {other:?}"),
     };
-
-    // The options list contains [start, {file, "fprof.trace"}].
-    let options = match outer {
-        Term::List { elements, tail } => {
-            assert_eq!(elements.len(), 2, "options list must have 2 elements");
-            assert!(matches!(tail.as_ref(), Term::Nil));
-            elements
-        }
+    match outer {
+        Term::List { elements, .. } => elements,
         other => panic!("expected options List, got {other:?}"),
-    };
+    }
+}
 
+#[test]
+fn trace_start_caller_spawned_encodes_two_options_no_procs() {
+    // CallerSpawned omits the {procs, _} option entirely.
+    let env = encode_trace_start_call("fprof.trace", &FprofProcs::CallerSpawned);
+    assert_eq!(env.module.as_str(), "fprof");
+    assert_eq!(env.function.as_str(), "trace");
+    assert_eq!(env.label, "fprof:trace/1 start");
+
+    let options = trace_start_options(&env);
+    assert_eq!(
+        options.len(),
+        2,
+        "CallerSpawned: options list must have 2 elements (start + file)"
+    );
     assert_eq!(options[0], atom_term("start"), "first option is `start`");
 
     // Second option is {file, Charlist}.
@@ -60,18 +63,75 @@ fn trace_start_encodes_fprof_trace_with_start_and_file_option() {
         Term::Tuple(t) => {
             assert_eq!(t.len(), 2);
             assert_eq!(t[0], atom_term("file"), "file tuple key");
-            // Charlist for "fprof.trace"
             match &t[1] {
                 Term::List { elements, tail } => {
                     assert!(matches!(tail.as_ref(), Term::Nil));
                     assert!(!elements.is_empty(), "filename charlist is non-empty");
-                    // Verify first char is 'f' (102).
                     assert_eq!(elements[0], Term::SmallInteger(b'f'), "first char is 'f'");
                 }
                 other => panic!("expected charlist, got {other:?}"),
             }
         }
         other => panic!("expected file tuple, got {other:?}"),
+    }
+}
+
+#[test]
+fn trace_start_all_encodes_procs_all() {
+    let env = encode_trace_start_call("fprof.trace", &FprofProcs::All);
+    let options = trace_start_options(&env);
+    assert_eq!(
+        options.len(),
+        3,
+        "All: options list must have 3 elements (start + file + procs)"
+    );
+    // Third element: {procs, all}
+    match &options[2] {
+        Term::Tuple(t) => {
+            assert_eq!(t.len(), 2);
+            assert_eq!(t[0], atom_term("procs"), "key is `procs`");
+            assert_eq!(t[1], atom_term("all"), "value is `all`");
+        }
+        other => panic!("expected {{procs, all}} tuple, got {other:?}"),
+    }
+}
+
+#[test]
+fn trace_start_new_encodes_procs_new() {
+    let env = encode_trace_start_call("fprof.trace", &FprofProcs::New);
+    let options = trace_start_options(&env);
+    assert_eq!(options.len(), 3);
+    match &options[2] {
+        Term::Tuple(t) => {
+            assert_eq!(t[0], atom_term("procs"));
+            assert_eq!(t[1], atom_term("new"));
+        }
+        other => panic!("expected {{procs, new}} tuple, got {other:?}"),
+    }
+}
+
+#[test]
+fn trace_start_listed_encodes_procs_pid_list() {
+    use rizer_symbols::NodeName;
+    let node = NodeName::parse("test@127.0.0.1").unwrap();
+    let node_atom = rizer_symbols::Atom::from_utf8(node.as_str().as_bytes()).unwrap();
+    let pid = Pid::new(node_atom, 42, 0, 1);
+    let env = encode_trace_start_call("fprof.trace", &FprofProcs::Listed(vec![pid.clone()]));
+    let options = trace_start_options(&env);
+    assert_eq!(options.len(), 3);
+    match &options[2] {
+        Term::Tuple(t) => {
+            assert_eq!(t[0], atom_term("procs"));
+            match &t[1] {
+                Term::List { elements, tail } => {
+                    assert!(matches!(tail.as_ref(), Term::Nil));
+                    assert_eq!(elements.len(), 1, "one pid in list");
+                    assert_eq!(elements[0], Term::Pid(pid));
+                }
+                other => panic!("expected pid list, got {other:?}"),
+            }
+        }
+        other => panic!("expected {{procs, [Pid]}} tuple, got {other:?}"),
     }
 }
 
@@ -221,15 +281,8 @@ fn sleep_256ms_is_integer_not_small() {
 #[test]
 fn trace_start_filename_chars_match_ascii_codepoints() {
     let filename = "abc.trace";
-    let env = encode_trace_start_call(filename);
-    let outer_args = match &env.args {
-        Term::List { elements, .. } => &elements[0],
-        other => panic!("{other:?}"),
-    };
-    let options = match outer_args {
-        Term::List { elements, .. } => elements,
-        other => panic!("{other:?}"),
-    };
+    let env = encode_trace_start_call(filename, &FprofProcs::CallerSpawned);
+    let options = trace_start_options(&env);
     let file_charlist = match &options[1] {
         Term::Tuple(t) => &t[1],
         other => panic!("{other:?}"),

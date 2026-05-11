@@ -102,7 +102,7 @@ fn start_atom_reply_is_unexpected() {
         matches!(
             err,
             CprofLiveError::UnexpectedReply {
-                call: "cprof:start",
+                call: "cprof:start/0",
                 ..
             }
         ),

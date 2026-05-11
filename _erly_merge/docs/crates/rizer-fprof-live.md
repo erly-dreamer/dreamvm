@@ -77,6 +77,16 @@ Tool builders reach for this crate when they need:
 ### Public API
 
 ```text
+// ----- process scope type --------------------------------------------
+
+pub enum FprofProcs {
+    CallerSpawned,   // fprof default: remote RPC worker + its spawned children
+    All,             // all processes on the node (most useful for cross-process profiling)
+    Existing,        // only processes alive at trace start
+    New,             // only processes spawned after trace starts
+    Listed(Vec<Pid>), // a specific set of remote pids
+}
+
 // ----- connection type -----------------------------------------------
 
 /// Generic over adapter; default is DistConnection.
@@ -101,8 +111,12 @@ impl<A: Adapter> FprofLive<A> {
 
     // ----- fine-grained controls -------------------------------------
 
-    /// fprof:trace([start, {file, Filename}]) -> ok
-    pub fn trace_start(&mut self, filename: &str) -> Result<(), FprofLiveError>;
+    /// fprof:trace([start, {file, Filename}, {procs, PidSpec}]) -> ok
+    pub fn trace_start(
+        &mut self,
+        filename: &str,
+        procs: &FprofProcs,
+    ) -> Result<(), FprofLiveError>;
 
     /// fprof:trace(stop) -> ok
     pub fn trace_stop(&mut self) -> Result<(), FprofLiveError>;
@@ -121,6 +135,7 @@ impl<A: Adapter> FprofLive<A> {
     pub fn sample(
         &mut self,
         filename: &str,
+        procs: &FprofProcs,
         duration: Duration,
     ) -> Result<(), FprofLiveError>;
 }
@@ -145,12 +160,12 @@ pub enum FprofLiveError {
 
 ```text
 // Common pattern (via sample sugar):
-live.sample("myapp.trace", Duration::from_millis(500))?;
+live.sample("myapp.trace", &FprofProcs::All, Duration::from_millis(500))?;
 // -- retrieve myapp.trace from remote node --
 let profile = rizer_fprof::open("myapp.trace")?;
 
 // Fine-grained:
-live.trace_start("myapp.trace")?;
+live.trace_start("myapp.trace", &FprofProcs::All)?;
 // ... trigger workload on remote ...
 live.trace_stop()?;
 live.profile_file("myapp.trace")?;
@@ -187,12 +202,6 @@ live.profile_file("myapp.trace")?;
   `profile/0,1` start it automatically if absent. Wrapping them
   explicitly provides marginal value in v0.1; add them when a consumer
   surfaces that needs explicit server lifecycle control.
-- **`trace/1` with `{procs, PidSpec}` option.** Scoped tracing to
-  specific PIDs. The current surface traces all processes spawned by
-  the remote RPC caller. *Engineering reason:* the caller has no way
-  to know remote PIDs without a separate discovery step; building a
-  PID-spec API requires a `rizer-symbols::Pid` encoding path. Lands
-  when a consumer surfaces with targeted-tracing requirements.
 - **`cpu_time` option.** Timestamps in CPU time instead of wallclock.
   Deferred until a consumer surfaces with CPU-time measurement needs.
 - **Criterion benchmarks.** Per the deferred-benchmark pattern
@@ -200,14 +209,16 @@ live.profile_file("myapp.trace")?;
 
 ## Definition of done for v0.1
 
-- `FprofLive`, `FprofLiveError` implemented as documented.
-- Fine-grained BIFs: `trace_start`, `trace_stop`, `profile`,
-  `profile_file`.
-- `sample` sugar: trace_start + sleep + trace_stop + profile_file.
+- `FprofLive`, `FprofLiveError`, `FprofProcs` implemented as documented.
+- Fine-grained BIFs: `trace_start(filename, procs)`, `trace_stop`,
+  `profile`, `profile_file`.
+- `sample` sugar: `trace_start(filename, procs)` + sleep +
+  `trace_stop` + `profile_file`.
 - `connect`, `with_adapter` (doc(hidden)), `peer`, `close`.
 - Re-exports: `FprofError`, `FprofEvent`, `FprofMfa`, `FprofMfaArgs`,
   `FprofProfile`, `GcKind` (from `rizer-fprof`); `Adapter`, `DFlags`,
-  `HandshakeIdentity`, `HandshakeRole`, `PeerInfo`, `ConnectOptions`.
+  `HandshakeIdentity`, `HandshakeRole`, `PeerInfo`, `ConnectOptions`;
+  `FprofProcs`.
 - Four test files: `wire_encoding`, `lifecycle`, `reply_unwrapping`,
   `realotp` (all `#[ignore]`).
 - Roadmap row flipped to `ready (v0.1)`.
@@ -248,11 +259,31 @@ never panics on unexpected input from the peer.
 
 ## Open questions
 
-1. **`{procs, PidSpec}` scoped tracing.** Deferred above. Needs a
-   `rizer-symbols::Pid` -> ETF encoding path to be useful.
-2. **`profile` timeout.** The profiling step reads the trace file;
+1. **`profile` timeout.** The profiling step reads the trace file;
    for large traces (hundreds of MB) this could take longer than
    `DEFAULT_RPC_TIMEOUT` (30s). For v0.1 the 30s default is
    sufficient for realistic short-window profiling. A caller-supplied
    timeout override is the natural next step if a consumer surfaces
    with very large trace files.
+
+## Notes on design choices
+
+- **File-handling asymmetry with eprof-live.** fprof leaves its trace
+  file on the remote because fprof traces are unbounded binary streams;
+  transferring them inline would couple this crate to OS/network
+  assumptions incompatible with the single-responsibility principle.
+  eprof-live retrieves its log inline because eprof's output is bounded
+  text and `file:read_file/1` over RPC is reasonable for the sizes
+  involved. The governing rule: when a standard OTP BIF closes the loop
+  over RPC with a bounded payload, do it inline; otherwise leave
+  retrieval as an operator-tier concern. See
+  `docs/crates/rizer-eprof-live.md` for the eprof-live side of this
+  contrast.
+- **`FprofProcs::CallerSpawned` for backwards-compatible default.**
+  When no `{procs, ...}` option is given, fprof traces the remote RPC
+  caller process (a rex worker) and its spawned descendants. This is
+  fprof's built-in default and is preserved as `CallerSpawned` for
+  callers that want explicit backward-compatible behaviour. For most
+  tool-builder use cases, `FprofProcs::All` is the correct choice:
+  it traces all node processes and avoids the trap of profiling only
+  the rex worker.

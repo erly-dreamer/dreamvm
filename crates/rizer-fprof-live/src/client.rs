@@ -9,6 +9,7 @@ use rizer_rpc::{LocalCaller, PendingId, Rpc, Status};
 use rizer_symbols::NodeName;
 
 use crate::error::FprofLiveError;
+use crate::procs::FprofProcs;
 use crate::wire::{
     RpcEnvelope, encode_profile0_call, encode_profile1_call, encode_sleep_call,
     encode_trace_start_call, encode_trace_stop_call,
@@ -21,7 +22,12 @@ pub const DEFAULT_TRACE_FILE: &str = "fprof.trace";
 
 /// Default envelope timeout for fprof BIF calls.
 ///
-/// For `sample(filename, duration)` the per-call sleep deadline is
+/// 30 seconds covers the profile step, which reads potentially large
+/// trace files on the remote node. The sub-second trace start/stop calls
+/// are well within this budget; the profile step is the one that can
+/// take meaningful time on large traces.
+///
+/// For `sample(filename, procs, duration)` the per-call sleep deadline is
 /// `DEFAULT_RPC_TIMEOUT + duration`.
 pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -36,7 +42,7 @@ pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 ///
 /// fprof has a two-stage lifecycle:
 ///
-/// 1. **Trace stage**: `trace_start(filename)` -> workload runs ->
+/// 1. **Trace stage**: `trace_start(filename, procs)` -> workload runs ->
 ///    `trace_stop()`. The remote node writes trace data to `filename`
 ///    on its local filesystem.
 ///
@@ -52,7 +58,7 @@ pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 /// The typical session via the `sample` sugar:
 ///
 /// ```text
-/// trace_start(filename) -> sleep(duration) -> trace_stop() -> profile(filename)
+/// trace_start(filename, procs) -> sleep(duration) -> trace_stop() -> profile(filename)
 /// ```
 ///
 /// Fine-grained access is also available for multi-step profiling passes.
@@ -124,11 +130,21 @@ impl<A: Adapter> FprofLive<A> {
     // Fine-grained controls
     // -------------------------------------------------------------------------
 
-    /// Start tracing to a named file via `fprof:trace([start, {file, Filename}])`.
+    /// Start tracing to a named file via
+    /// `fprof:trace([start, {file, Filename}, {procs, PidSpec}])`.
     ///
-    /// Starts fprof tracing on all processes spawned by the calling
-    /// process on the remote node. The trace data is written to
-    /// `filename` on the remote node's filesystem.
+    /// The trace data is written to `filename` on the remote node's
+    /// filesystem. `procs` controls which processes are traced:
+    ///
+    /// - `FprofProcs::All` -- all processes on the remote node. This is
+    ///   the most useful option for cross-process profiling.
+    /// - `FprofProcs::Existing` -- processes alive at trace start only.
+    /// - `FprofProcs::New` -- only processes spawned after trace starts.
+    /// - `FprofProcs::Listed(pids)` -- a specific set of remote pids.
+    /// - `FprofProcs::CallerSpawned` -- fprof's default: the remote RPC
+    ///   worker process and its spawned descendants. This typically means
+    ///   only the rex worker is traced, which is rarely the target of
+    ///   interest for application profiling.
     ///
     /// `filename` must not be empty. The default filename fprof uses
     /// when no `{file, F}` option is given is `"fprof.trace"`; callers
@@ -138,14 +154,19 @@ impl<A: Adapter> FprofLive<A> {
     /// reply from fprof (e.g. `{error, Reason}`) surfaces as
     /// [`FprofLiveError::UnexpectedReply`].
     ///
-    /// Reference: `fprof.erl` `trace/1` (line 896), option `start`.
-    pub fn trace_start(&mut self, filename: &str) -> Result<(), FprofLiveError> {
+    /// Reference: `fprof.erl` `trace/1` (line 896), option `start`,
+    /// `pid_spec()` type (line 500), `{procs, _}` handling (lines 931-940).
+    pub fn trace_start(
+        &mut self,
+        filename: &str,
+        procs: &FprofProcs,
+    ) -> Result<(), FprofLiveError> {
         if filename.is_empty() {
             return Err(FprofLiveError::InvalidFilename(
                 "trace filename must not be empty",
             ));
         }
-        let env = encode_trace_start_call(filename);
+        let env = encode_trace_start_call(filename, procs);
         let reply = self.run_rpc(env, DEFAULT_RPC_TIMEOUT)?;
         expect_ok(reply, "fprof:trace/1 start")
     }
@@ -207,10 +228,13 @@ impl<A: Adapter> FprofLive<A> {
     /// Run a controlled trace window and profile the result.
     ///
     /// This is the ergonomic entry point for the common profiling pattern:
-    /// 1. `fprof:trace([start, {file, filename}])` -- start tracing.
+    /// 1. `fprof:trace([start, {file, filename}, {procs, procs}])` -- start tracing.
     /// 2. `timer:sleep(duration_ms)` -- let the remote accumulate trace.
     /// 3. `fprof:trace(stop)` -- stop tracing.
     /// 4. `fprof:profile([{file, filename}])` -- load trace into fprof.
+    ///
+    /// `procs` controls which processes are traced. Use `FprofProcs::All`
+    /// for node-wide profiling. See [`trace_start`] for full details.
     ///
     /// The trace file is written to `filename` on the **remote node's
     /// filesystem**. This method does not transfer the file; retrieval
@@ -226,11 +250,17 @@ impl<A: Adapter> FprofLive<A> {
     /// `filename` must not be empty; an empty string is rejected with
     /// [`FprofLiveError::InvalidFilename`] without sending any RPC.
     ///
-    /// If an error occurs after `trace_start` has been sent, `trace_stop`
-    /// is still attempted before the error is returned so the remote node
-    /// is not left in a tracing state. If both calls fail, the first error
-    /// is returned.
-    pub fn sample(&mut self, filename: &str, duration: Duration) -> Result<(), FprofLiveError> {
+    /// If `trace_start` succeeds and an error occurs during the sleep or
+    /// stop step, `trace_stop` is attempted before the error is returned.
+    /// If both calls fail, the first error is returned.
+    ///
+    /// [`trace_start`]: FprofLive::trace_start
+    pub fn sample(
+        &mut self,
+        filename: &str,
+        procs: &FprofProcs,
+        duration: Duration,
+    ) -> Result<(), FprofLiveError> {
         if duration.is_zero() {
             return Err(FprofLiveError::InvalidWindow(
                 "sample requires a non-zero window",
@@ -243,7 +273,7 @@ impl<A: Adapter> FprofLive<A> {
         }
 
         // Step 1: trace start.
-        let start_env = encode_trace_start_call(filename);
+        let start_env = encode_trace_start_call(filename, procs);
         let start_reply = self.run_rpc(start_env, DEFAULT_RPC_TIMEOUT)?;
         expect_ok(start_reply, "fprof:trace/1 start")?;
 

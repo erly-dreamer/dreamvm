@@ -22,7 +22,9 @@
 //!
 //! ```no_run
 //! use std::time::Duration;
-//! use rizer_fprof_live::{ConnectOptions, DFlags, FprofLive, HandshakeIdentity, HandshakeRole};
+//! use rizer_fprof_live::{
+//!     ConnectOptions, DFlags, FprofLive, FprofProcs, HandshakeIdentity, HandshakeRole,
+//! };
 //! use rizer_symbols::NodeName;
 //!
 //! let local = HandshakeIdentity::new(
@@ -36,9 +38,9 @@
 //!     &local, &peer, "cookie", &ConnectOptions::default()
 //! ).unwrap();
 //!
-//! // Sample: trace 200ms, then profile the trace file.
+//! // Sample: trace all processes for 200ms, then profile the trace file.
 //! // The trace file is written to "myapp.trace" on the remote node.
-//! live.sample("myapp.trace", Duration::from_millis(200)).unwrap();
+//! live.sample("myapp.trace", &FprofProcs::All, Duration::from_millis(200)).unwrap();
 //!
 //! // Retrieve "myapp.trace" from the remote node (operator concern)
 //! // then decode locally:
@@ -46,7 +48,7 @@
 //! //   for event in profile.events() { ... }
 //!
 //! // Fine-grained: start trace, run workload, stop, profile.
-//! live.trace_start("myapp2.trace").unwrap();
+//! live.trace_start("myapp2.trace", &FprofProcs::All).unwrap();
 //! // ... trigger work on remote ...
 //! live.trace_stop().unwrap();
 //! live.profile_file("myapp2.trace").unwrap();
@@ -59,10 +61,12 @@
 
 mod client;
 mod error;
+mod procs;
 mod wire;
 
 pub use client::FprofLive;
 pub use error::FprofLiveError;
+pub use procs::FprofProcs;
 pub use rizer_erldist_blocking::Adapter;
 
 // Re-export rizer-fprof public types so consumers get the full typed
@@ -82,6 +86,7 @@ pub mod _internals {
     pub use crate::client::{
         DEFAULT_RPC_TIMEOUT, DEFAULT_TRACE_FILE, duration_to_ms, sample_sleep_timeout,
     };
+    pub use crate::procs::FprofProcs;
     pub use crate::wire::{
         RpcEnvelope, encode_profile0_call, encode_profile1_call, encode_sleep_call,
         encode_trace_start_call, encode_trace_stop_call,

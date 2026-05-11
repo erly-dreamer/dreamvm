@@ -248,11 +248,11 @@ impl<A: Adapter> EprofLive<A> {
     /// `duration` must be non-zero; `Duration::ZERO` is rejected with
     /// [`EprofLiveError::InvalidWindow`] without sending any RPC.
     ///
-    /// If an error occurs after `start_profiling` has been sent (during
-    /// sleep, stop_profiling, analyze, or file retrieval), `stop_profiling`
-    /// is still attempted before the error is returned, followed by
-    /// `eprof:stop/0`. The first failure is returned; cleanup errors are
-    /// dropped.
+    /// `stop_profiling` is attempted if `start_profiling` succeeded.
+    /// `eprof:stop/0` is attempted only if the sleep step also succeeded.
+    /// On sleep failure, the gen_server is left running (idempotent for
+    /// subsequent sessions: `already_started` is treated as Ok). The first
+    /// failure is returned; cleanup errors are dropped.
     pub fn sample(
         &mut self,
         scope: &EprofScope,
@@ -322,14 +322,18 @@ impl<A: Adapter> EprofLive<A> {
     }
 
     /// Retrieve the temp log file and parse it.
+    ///
+    /// `file:delete` is sent unconditionally so the temp file does not
+    /// leak on the remote even when the read RPC fails.
     fn read_and_parse_log(&mut self) -> Result<EprofAnalysis, EprofLiveError> {
         let read_env = encode_read_file_call(EPROF_LOG_PATH.as_bytes());
-        let read_reply = self.run_rpc(read_env, DEFAULT_RPC_TIMEOUT)?;
-        let text = extract_read_file_reply(read_reply, EPROF_LOG_PATH)?;
+        let read_result = self.run_rpc(read_env, DEFAULT_RPC_TIMEOUT);
 
-        // Best-effort cleanup: delete the temp file.
+        // Best-effort cleanup: delete the temp file regardless of read outcome.
         let del_env = encode_delete_file_call(EPROF_LOG_PATH.as_bytes());
         let _ = self.run_rpc(del_env, DEFAULT_RPC_TIMEOUT);
+
+        let text = extract_read_file_reply(read_result?, EPROF_LOG_PATH)?;
 
         parse(&text).map_err(|source| EprofLiveError::Decode {
             call: "eprof:analyze/2",

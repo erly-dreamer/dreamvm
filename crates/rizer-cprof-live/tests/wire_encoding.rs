@@ -111,6 +111,26 @@ fn start_mfa_arity_zero_encodes_small_integer_zero() {
     }
 }
 
+#[test]
+fn start_mfa_arity_255_encodes_small_integer_255() {
+    // 255 is the maximum arity that encodes without truncation.
+    let env = encode_start_call(&CprofScope::Mfa(atom("m"), atom("f"), 255));
+    match &env.args {
+        Term::List { elements, .. } => {
+            assert_eq!(elements[2], Term::SmallInteger(255));
+        }
+        other => panic!("expected List, got {other:?}"),
+    }
+}
+
+#[test]
+#[cfg(debug_assertions)]
+#[should_panic(expected = "arity 256 > 255 truncates silently")]
+fn start_mfa_arity_256_panics_in_debug() {
+    // In debug builds the assert fires; in release it truncates to 0.
+    let _ = encode_start_call(&CprofScope::Mfa(atom("m"), atom("f"), 256));
+}
+
 // ---------------------------------------------------------------------------
 // stop/0
 // ---------------------------------------------------------------------------

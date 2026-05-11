@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use rizer_erldist::DistMessage;
 use rizer_etf::Term;
-use rizer_fprof_live::{FprofLive, FprofLiveError};
+use rizer_fprof_live::{FprofLive, FprofLiveError, FprofProcs};
 use rizer_otp_harness::mock::{MockAdapter, atom_term, mock_peer_info, mock_rpc};
 
 fn build_live(replies: Vec<Term>) -> (FprofLive<MockAdapter>, Rc<RefCell<Vec<DistMessage>>>) {
@@ -70,7 +70,8 @@ fn trace_start_stop_profile_sends_three_envelopes_in_order() {
     ];
     let (mut live, sent) = build_live(replies);
 
-    live.trace_start("test.trace").expect("trace_start");
+    live.trace_start("test.trace", &FprofProcs::CallerSpawned)
+        .expect("trace_start");
     live.trace_stop().expect("trace_stop");
     live.profile_file("test.trace").expect("profile_file");
 
@@ -106,8 +107,12 @@ fn sample_sends_four_envelopes_in_order() {
     ];
     let (mut live, sent) = build_live(replies);
 
-    live.sample("test.trace", Duration::from_millis(1))
-        .expect("sample");
+    live.sample(
+        "test.trace",
+        &FprofProcs::CallerSpawned,
+        Duration::from_millis(1),
+    )
+    .expect("sample");
 
     let messages = sent.borrow();
     assert_eq!(
@@ -151,13 +156,13 @@ fn unexpected_reply_connection_remains_usable() {
     ];
     let (mut live, sent) = build_live(replies);
 
-    let first = live.trace_start("test.trace");
+    let first = live.trace_start("test.trace", &FprofProcs::CallerSpawned);
     assert!(
         matches!(first, Err(FprofLiveError::UnexpectedReply { .. })),
         "expected UnexpectedReply, got {first:?}"
     );
 
-    let second = live.trace_start("test.trace");
+    let second = live.trace_start("test.trace", &FprofProcs::CallerSpawned);
     assert!(
         second.is_ok(),
         "trace_start after error should succeed; got {second:?}"
@@ -170,7 +175,9 @@ fn unexpected_reply_connection_remains_usable() {
 #[test]
 fn invalid_window_zero_duration_sends_no_envelope() {
     let (mut live, sent) = build_live(vec![]);
-    let err = live.sample("test.trace", Duration::ZERO).unwrap_err();
+    let err = live
+        .sample("test.trace", &FprofProcs::CallerSpawned, Duration::ZERO)
+        .unwrap_err();
     assert!(
         matches!(err, FprofLiveError::InvalidWindow(_)),
         "expected InvalidWindow, got {err:?}"
@@ -185,7 +192,9 @@ fn invalid_window_zero_duration_sends_no_envelope() {
 #[test]
 fn invalid_filename_empty_string_sends_no_envelope() {
     let (mut live, sent) = build_live(vec![]);
-    let err = live.sample("", Duration::from_millis(1)).unwrap_err();
+    let err = live
+        .sample("", &FprofProcs::CallerSpawned, Duration::from_millis(1))
+        .unwrap_err();
     assert!(
         matches!(err, FprofLiveError::InvalidFilename(_)),
         "expected InvalidFilename, got {err:?}"
@@ -200,7 +209,9 @@ fn invalid_filename_empty_string_sends_no_envelope() {
 #[test]
 fn trace_start_empty_filename_sends_no_envelope() {
     let (mut live, sent) = build_live(vec![]);
-    let err = live.trace_start("").unwrap_err();
+    let err = live
+        .trace_start("", &FprofProcs::CallerSpawned)
+        .unwrap_err();
     assert!(
         matches!(err, FprofLiveError::InvalidFilename(_)),
         "expected InvalidFilename, got {err:?}"
@@ -216,7 +227,7 @@ fn trace_start_empty_filename_sends_no_envelope() {
 fn channel_close_after_send_surfaces_as_nodedown() {
     let (adapter, _sent) = MockAdapter::dropping_after_send();
     let mut live = FprofLive::with_adapter(adapter, mock_rpc(), mock_peer_info());
-    let result = live.trace_start("test.trace");
+    let result = live.trace_start("test.trace", &FprofProcs::CallerSpawned);
     assert!(
         matches!(result, Err(FprofLiveError::NodeDown { .. })),
         "expected NodeDown after channel closure, got {result:?}"
@@ -228,21 +239,20 @@ fn channel_close_after_send_surfaces_as_nodedown() {
 fn failing_adapter_returns_adapter_error() {
     let (adapter, _sent) = MockAdapter::failing();
     let mut live = FprofLive::with_adapter(adapter, mock_rpc(), mock_peer_info());
-    let result = live.trace_start("test.trace");
+    let result = live.trace_start("test.trace", &FprofProcs::CallerSpawned);
     assert!(
         matches!(result, Err(FprofLiveError::Adapter(_))),
         "expected Adapter error, got {result:?}"
     );
 }
 
-/// `peer()` returns the mock peer info intact.
+/// `peer()` returns the constructed peer info intact.
 #[test]
-fn peer_roundtrip() {
+fn peer_returns_constructed_peer_info() {
     let (live, _) = build_live(vec![]);
     let peer = live.peer();
-    // mock_peer_info() sets a known name; the exact value is the
-    // harness's own fixture. We just verify the call doesn't panic.
-    let _ = peer;
+    // mock_peer_info() builds a PeerInfo with name="target@127.0.0.1".
+    assert_eq!(peer.name.to_string(), "target@127.0.0.1");
 }
 
 /// profile/0 sends fprof:profile with no args (Nil).
@@ -268,7 +278,11 @@ fn sample_stop_failure_returns_error_without_sending_profile() {
         atom_term("error"), // trace_stop -> UnexpectedReply
     ];
     let (mut live, sent) = build_live(replies);
-    let result = live.sample("test.trace", Duration::from_millis(1));
+    let result = live.sample(
+        "test.trace",
+        &FprofProcs::CallerSpawned,
+        Duration::from_millis(1),
+    );
     assert!(
         matches!(result, Err(FprofLiveError::UnexpectedReply { call, .. }) if call == "fprof:trace/1 stop"),
         "expected UnexpectedReply for stop, got {result:?}"

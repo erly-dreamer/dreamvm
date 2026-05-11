@@ -25,7 +25,7 @@ use std::time::Duration;
 
 use rizer_erldist::DistMessage;
 use rizer_etf::Term;
-use rizer_fprof_live::{FprofLive, FprofLiveError};
+use rizer_fprof_live::{FprofLive, FprofLiveError, FprofProcs};
 use rizer_otp_harness::mock::{MockAdapter, atom_term, mock_peer_info, mock_rpc};
 
 fn build_live(replies: Vec<Term>) -> (FprofLive<MockAdapter>, Rc<RefCell<Vec<DistMessage>>>) {
@@ -41,7 +41,7 @@ fn build_live(replies: Vec<Term>) -> (FprofLive<MockAdapter>, Rc<RefCell<Vec<Dis
 #[test]
 fn trace_start_ok_reply_returns_unit() {
     let (mut live, _sent) = build_live(vec![atom_term("ok")]);
-    let result = live.trace_start("test.trace");
+    let result = live.trace_start("test.trace", &FprofProcs::CallerSpawned);
     assert!(matches!(result, Ok(())), "expected Ok(()), got {result:?}");
 }
 
@@ -49,7 +49,9 @@ fn trace_start_ok_reply_returns_unit() {
 fn trace_start_error_tuple_is_unexpected() {
     let bad = Term::Tuple(vec![atom_term("error"), atom_term("noproc")]);
     let (mut live, _sent) = build_live(vec![bad]);
-    let err = live.trace_start("test.trace").unwrap_err();
+    let err = live
+        .trace_start("test.trace", &FprofProcs::CallerSpawned)
+        .unwrap_err();
     assert!(
         matches!(
             err,
@@ -65,7 +67,9 @@ fn trace_start_error_tuple_is_unexpected() {
 #[test]
 fn trace_start_atom_non_ok_is_unexpected() {
     let (mut live, _sent) = build_live(vec![atom_term("error")]);
-    let err = live.trace_start("test.trace").unwrap_err();
+    let err = live
+        .trace_start("test.trace", &FprofProcs::CallerSpawned)
+        .unwrap_err();
     assert!(
         matches!(err, FprofLiveError::UnexpectedReply { .. }),
         "expected UnexpectedReply, got {err:?}"
@@ -75,7 +79,9 @@ fn trace_start_atom_non_ok_is_unexpected() {
 #[test]
 fn trace_start_empty_filename_is_invalid() {
     let (mut live, _sent) = build_live(vec![]);
-    let err = live.trace_start("").unwrap_err();
+    let err = live
+        .trace_start("", &FprofProcs::CallerSpawned)
+        .unwrap_err();
     assert!(
         matches!(err, FprofLiveError::InvalidFilename(_)),
         "expected InvalidFilename, got {err:?}"
@@ -187,14 +193,20 @@ fn sample_valid_flow_returns_unit() {
         atom_term("ok"), // profile
     ];
     let (mut live, _sent) = build_live(replies);
-    let result = live.sample("test.trace", Duration::from_millis(1));
+    let result = live.sample(
+        "test.trace",
+        &FprofProcs::CallerSpawned,
+        Duration::from_millis(1),
+    );
     assert!(matches!(result, Ok(())), "expected Ok(()), got {result:?}");
 }
 
 #[test]
 fn sample_zero_duration_is_invalid_window() {
     let (mut live, sent) = build_live(vec![]);
-    let err = live.sample("test.trace", Duration::ZERO).unwrap_err();
+    let err = live
+        .sample("test.trace", &FprofProcs::CallerSpawned, Duration::ZERO)
+        .unwrap_err();
     assert!(
         matches!(err, FprofLiveError::InvalidWindow(_)),
         "expected InvalidWindow, got {err:?}"
@@ -208,7 +220,9 @@ fn sample_zero_duration_is_invalid_window() {
 #[test]
 fn sample_empty_filename_is_invalid() {
     let (mut live, sent) = build_live(vec![]);
-    let err = live.sample("", Duration::from_millis(1)).unwrap_err();
+    let err = live
+        .sample("", &FprofProcs::CallerSpawned, Duration::from_millis(1))
+        .unwrap_err();
     assert!(
         matches!(err, FprofLiveError::InvalidFilename(_)),
         "expected InvalidFilename, got {err:?}"
@@ -230,13 +244,13 @@ fn unexpected_reply_does_not_prevent_subsequent_call() {
     let replies = vec![atom_term("error"), atom_term("ok")];
     let (mut live, _sent) = build_live(replies);
 
-    let first = live.trace_start("test.trace");
+    let first = live.trace_start("test.trace", &FprofProcs::CallerSpawned);
     assert!(
         matches!(first, Err(FprofLiveError::UnexpectedReply { .. })),
         "first call should fail with UnexpectedReply, got {first:?}"
     );
 
-    let second = live.trace_start("test.trace");
+    let second = live.trace_start("test.trace", &FprofProcs::CallerSpawned);
     assert!(
         second.is_ok(),
         "second call on same FprofLive should succeed; got {second:?}"

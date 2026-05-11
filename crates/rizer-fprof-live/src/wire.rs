@@ -22,6 +22,8 @@
 use rizer_etf::Term;
 use rizer_symbols::Atom;
 
+use crate::procs::FprofProcs;
+
 /// Per-call envelope ready to feed to `rizer_rpc::Rpc::call`.
 #[derive(Debug, Clone)]
 pub struct RpcEnvelope {
@@ -39,22 +41,35 @@ pub struct RpcEnvelope {
 // trace/1 start form
 // ---------------------------------------------------------------------------
 
-/// Encode a `fprof:trace([start, {file, Filename}])` RPC envelope.
+/// Encode a `fprof:trace([start, {file, Filename}, {procs, Procs}])` RPC envelope.
 ///
-/// Starts fprof tracing. All processes spawned by the calling process
-/// (on the remote) are traced. The trace is written to `filename` on
-/// the remote node's filesystem.
+/// Starts fprof tracing on the processes described by `procs` and writes
+/// the trace to `filename` on the remote node's filesystem.
 ///
-/// Reference: `fprof.erl` `trace/1` (line 896), option `start` (line 947).
-pub fn encode_trace_start_call(filename: &str) -> RpcEnvelope {
-    // Arg list: `[[ start, {file, Filename} ]]`
-    // i.e., trace/1 takes a single argument which is a list of options.
+/// `FprofProcs::CallerSpawned` omits the `{procs, ...}` option entirely,
+/// falling back to fprof's default (the remote RPC caller process and
+/// its spawned descendants). For cross-process profiling use
+/// `FprofProcs::All`.
+///
+/// Reference: `fprof.erl` `trace/1` (line 896), `{procs, PidSpec}` option
+/// (lines 931-940), `pid_spec()` type (line 500).
+pub fn encode_trace_start_call(filename: &str, procs: &FprofProcs) -> RpcEnvelope {
+    // Arg list: `[[ start, {file, Filename} [, {procs, PidSpec}] ]]`
+    // trace/1 takes a single argument which is a list of options.
     let start_atom = atom("start");
     let file_atom = atom("file");
     let filename_term = binary_or_list_term(filename);
     let file_tuple = Term::Tuple(vec![Term::Atom(file_atom), filename_term]);
+
+    let mut elements = vec![Term::Atom(start_atom), file_tuple];
+
+    // Append {procs, PidSpec} unless CallerSpawned (fprof's built-in default).
+    if let Some(procs_tuple) = encode_procs_option(procs) {
+        elements.push(procs_tuple);
+    }
+
     let options_list = Term::List {
-        elements: vec![Term::Atom(start_atom), file_tuple],
+        elements,
         tail: Box::new(Term::Nil),
     };
     RpcEnvelope {
@@ -63,6 +78,28 @@ pub fn encode_trace_start_call(filename: &str) -> RpcEnvelope {
         args: one_arg(options_list),
         label: "fprof:trace/1 start",
     }
+}
+
+/// Encode the `{procs, PidSpec}` tuple for the `FprofProcs` variant,
+/// or `None` for `CallerSpawned` (which uses the fprof default).
+fn encode_procs_option(procs: &FprofProcs) -> Option<Term> {
+    let pid_spec: Term = match procs {
+        FprofProcs::CallerSpawned => return None,
+        FprofProcs::All => Term::Atom(atom("all")),
+        FprofProcs::Existing => Term::Atom(atom("existing")),
+        FprofProcs::New => Term::Atom(atom("new")),
+        FprofProcs::Listed(pids) => {
+            if pids.is_empty() {
+                Term::Nil
+            } else {
+                Term::List {
+                    elements: pids.iter().map(|p| Term::Pid(p.clone())).collect(),
+                    tail: Box::new(Term::Nil),
+                }
+            }
+        }
+    };
+    Some(Term::Tuple(vec![Term::Atom(atom("procs")), pid_spec]))
 }
 
 // ---------------------------------------------------------------------------

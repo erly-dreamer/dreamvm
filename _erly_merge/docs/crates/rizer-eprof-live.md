@@ -150,12 +150,12 @@ pub enum EprofLiveError {
 
 ### Behavioural guarantees
 
-1. **`sample` drives a complete lifecycle sequence.** The profiling
-   window is bounded: `start_profiling` and `stop_profiling` are
-   always paired. If an error occurs after `start_profiling`, a
-   `stop_profiling` is attempted before the error is returned.
-   If both sleep and stop_profiling fail, the sleep error is
-   returned. eprof:stop/0 is always attempted at the end.
+1. **`sample` drives a complete lifecycle sequence.** `stop_profiling`
+   is attempted if `start_profiling` succeeded. `eprof:stop/0` is
+   attempted only if the sleep step also succeeded. On sleep failure,
+   the gen_server is left running (idempotent for subsequent sessions:
+   `already_started` is treated as Ok). The first failure is returned;
+   cleanup errors are dropped.
 2. **`start_profiling` / `stop_profiling` return unit.** eprof's
    start/stop returns atoms, not counts. The profiling API is
    process-scoped, not function-scoped; there is no function count
@@ -341,6 +341,17 @@ no async-std, no salsa, no logging. `Send`; not `Sync`.
 
 ## Notes on design choices
 
+- **File-handling asymmetry with fprof-live.** eprof retrieves its log
+  file inline because eprof's output is bounded text and
+  `file:read_file/1` over RPC is reasonable for the sizes involved.
+  fprof-live leaves its trace file on the remote because fprof traces
+  are unbounded binary streams; transferring them inline would couple
+  the live wrapper to OS/network assumptions incompatible with the
+  single-responsibility principle. The governing rule: when a standard
+  OTP BIF closes the loop over RPC with a bounded payload, do it inline;
+  otherwise leave retrieval as an operator-tier concern. See
+  `docs/crates/rizer-fprof-live.md` for the fprof-live side of this
+  contrast.
 - **`sample(scope, duration)` calls `timer:sleep/1` remotely.**
   eprof has no built-in windowed start (unlike `msacc:start/1`).
   The cleanest way to hold the remote for a measurement window

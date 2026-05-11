@@ -44,16 +44,16 @@ sibling because `rizer-cprof` already owns the codec.
 References:
 
 - `~/github/erlang/otp/lib/tools/src/cprof.erl`:
-  - `start/0` (line 70): all modules + on_load.
+  - `start/0` (line 72): all modules + on_load.
   - `start/1` (line 84): single module atom.
   - `start/2` (line 107): module + function atoms.
   - `start/3` (line 122): module + function + arity.
-  - `stop/0` (line 136): removes all breakpoints.
-  - `restart/0` (line 185): zeroes counters without removing
+  - `stop/0` (line 133): removes all breakpoints.
+  - `restart/0` (line 187): zeroes counters without removing
     breakpoints.
-  - `analyse/0` (line 307): delegates to `analyse(1)`.
-  - `analyse/1` (line 327): all modules, configurable limit.
-  - `analyse/2` (line 355): single module, configurable limit.
+  - `analyse/0` (line 310): delegates to `analyse(1)`.
+  - `analyse/1` (line 333): all modules, configurable limit.
+  - `analyse/2` (line 373): single module, configurable limit.
 
 Tool builders reach for this crate when they need:
 
@@ -170,15 +170,6 @@ pub enum CprofLiveError {
 
 ### Out of domain
 
-- **`cprof:pause/*`.** Pauses counters at their current value
-  without removing breakpoints. Not wrapped at v0.1: the fine-
-  grained restart/analyse pattern covers the same "snapshot
-  without reset" use case more clearly for tool builders.
-- **`cprof:stop/1,2,3` / `cprof:restart/1,2,3`.** The scoped
-  stop/restart variants mirror the `start/*` arities. Not wrapped
-  at v0.1 because the common pattern is stop/restart all (matching
-  whatever scope was started). Tool builders that need surgical
-  teardown use the raw RPC layer.
 - **`to_file` / output formatting.** I/O and presentation;
   out-of-domain for a live RPC adapter.
 - **Multi-node fan-out.** "Profile every node in the cluster"
@@ -305,7 +296,11 @@ no async-std, no salsa, no logging. `Send`; not `Sync`.
    analyse and stop fail, analyse's error is returned and stop's is
    discarded. An alternative would be to return a compound error.
    v0.1 keeps it simple; revisit if consumers surface the stop-failure
-   signal as actionable.
+   signal as actionable. The related shape -- analyse succeeded but
+   stop silently failed, leaving breakpoints on the remote -- is
+   intentional: the cleanup intent is documented, and consumers that
+   need to detect this case should call `stop()` explicitly and
+   inspect the result.
 
 ## Notes on design choices
 

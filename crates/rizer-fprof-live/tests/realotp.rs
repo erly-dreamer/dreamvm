@@ -14,7 +14,7 @@
 
 use std::time::Duration;
 
-use rizer_fprof_live::FprofLive;
+use rizer_fprof_live::{FprofLive, FprofProcs};
 use rizer_otp_harness::{OtpFixture, OtpNodeSpec};
 
 fn connect_to_fixture(fixture: &OtpFixture) -> FprofLive {
@@ -27,7 +27,7 @@ fn connect_to_fixture(fixture: &OtpFixture) -> FprofLive {
 /// Sample: trace 50ms to a named file, then profile. Assert ok.
 #[test]
 #[ignore]
-fn sample_returns_ok_and_remote_profile_is_loaded() {
+fn sample_returns_ok() {
     let fixture = match OtpFixture::start(&OtpNodeSpec::new("fproflivetest")) {
         Some(f) => f,
         None => return,
@@ -38,7 +38,7 @@ fn sample_returns_ok_and_remote_profile_is_loaded() {
     // Use a unique filename to avoid collisions with other test runs.
     let trace_file = "rizer_fprof_live_test.trace";
 
-    let result = live.sample(trace_file, Duration::from_millis(50));
+    let result = live.sample(trace_file, &FprofProcs::All, Duration::from_millis(50));
     eprintln!("sample result: {result:?}");
     assert!(
         result.is_ok(),
@@ -61,7 +61,8 @@ fn trace_start_stop_profile_against_real_otp() {
 
     let trace_file = "rizer_fprof_live_test2.trace";
 
-    live.trace_start(trace_file).expect("trace_start");
+    live.trace_start(trace_file, &FprofProcs::All)
+        .expect("trace_start");
     eprintln!("trace_start ok");
 
     // Give the BEAM a moment to accumulate some trace events.
@@ -87,11 +88,19 @@ fn two_sample_cycles_both_succeed() {
 
     let mut live = connect_to_fixture(&fixture);
 
-    let result1 = live.sample("rizer_cycle1.trace", Duration::from_millis(30));
+    let result1 = live.sample(
+        "rizer_cycle1.trace",
+        &FprofProcs::All,
+        Duration::from_millis(30),
+    );
     eprintln!("cycle 1: {result1:?}");
     assert!(result1.is_ok(), "cycle 1 failed: {result1:?}");
 
-    let result2 = live.sample("rizer_cycle2.trace", Duration::from_millis(30));
+    let result2 = live.sample(
+        "rizer_cycle2.trace",
+        &FprofProcs::All,
+        Duration::from_millis(30),
+    );
     eprintln!("cycle 2: {result2:?}");
     assert!(result2.is_ok(), "cycle 2 failed: {result2:?}");
 

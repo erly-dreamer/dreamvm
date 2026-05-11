@@ -5,15 +5,15 @@
 //! a proper Erlang list of the positional arguments.
 //!
 //! References (`~/github/erlang/otp/lib/tools/src/cprof.erl`):
-//! - `start/0`    (line 70): no args; enables all modules + on_load.
+//! - `start/0`    (line 72): no args; enables all modules + on_load.
 //! - `start/1`    (line 84): one arg -- `module()` atom.
 //! - `start/2`    (line 107): two args -- `Mod :: module()`, `Func :: atom()`.
 //! - `start/3`    (line 122): three args -- `Mod`, `Func`, `Arity`.
-//! - `stop/0`     (line 136): no args.
-//! - `restart/0`  (line 185): no args; zero-resets running counters.
-//! - `analyse/0`  (line 307): no args; delegates to `analyse(1)`.
-//! - `analyse/1`  (line 327): one arg -- integer `Limit`.
-//! - `analyse/2`  (line 355): two args -- `Mod :: module()`, `Limit`.
+//! - `stop/0`     (line 133): no args.
+//! - `restart/0`  (line 187): no args; zero-resets running counters.
+//! - `analyse/0`  (line 310): no args; delegates to `analyse(1)`.
+//! - `analyse/1`  (line 333): one arg -- integer `Limit`.
+//! - `analyse/2`  (line 373): two args -- `Mod :: module()`, `Limit`.
 //!
 //! The `CprofScope` argument to the start* encoders maps Rust variants to
 //! OTP arities: `All` -> `start/0`; `Module` -> `start/1`; `Function` ->
@@ -68,16 +68,23 @@ pub fn encode_start_call(scope: &CprofScope) -> RpcEnvelope {
             args: two_args(Term::Atom(m.clone()), Term::Atom(f.clone())),
             label: "cprof:start/2",
         },
-        CprofScope::Mfa(m, f, a) => RpcEnvelope {
-            module: atom("cprof"),
-            function: atom("start"),
-            args: three_args(
-                Term::Atom(m.clone()),
-                Term::Atom(f.clone()),
-                Term::SmallInteger(*a as u8),
-            ),
-            label: "cprof:start/3",
-        },
+        CprofScope::Mfa(m, f, a) => {
+            debug_assert!(
+                *a <= 255,
+                "cprof:start/3 arity encodes as SmallInteger (u8); \
+                 arity {a} > 255 truncates silently in release builds"
+            );
+            RpcEnvelope {
+                module: atom("cprof"),
+                function: atom("start"),
+                args: three_args(
+                    Term::Atom(m.clone()),
+                    Term::Atom(f.clone()),
+                    Term::SmallInteger(*a as u8),
+                ),
+                label: "cprof:start/3",
+            }
+        }
     }
 }
 

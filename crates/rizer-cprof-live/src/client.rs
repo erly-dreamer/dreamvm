@@ -119,12 +119,13 @@ impl<A: Adapter> CprofLive<A> {
     /// Returns the number of matching functions that now have call-count
     /// breakpoints (same semantics as OTP's return value).
     ///
-    /// Reference: `cprof.erl` `start/0` (line 70), `start/1` (line 84),
+    /// Reference: `cprof.erl` `start/0` (line 72), `start/1` (line 84),
     /// `start/2` (line 107), `start/3` (line 122).
     pub fn start(&mut self, scope: &CprofScope) -> Result<u64, CprofLiveError> {
         let env = encode_start_call(scope);
+        let label = env.label;
         let reply = self.run_rpc(env, DEFAULT_RPC_TIMEOUT)?;
-        extract_count(reply, "cprof:start")
+        extract_count(reply, label)
     }
 
     /// Collect call-count data via `cprof:analyse/0`.
@@ -133,7 +134,7 @@ impl<A: Adapter> CprofLive<A> {
     /// at least one call, sorted by descending call count. Equivalent to
     /// `cprof:analyse(1)` on the remote (minimum call count of 1).
     ///
-    /// Reference: `cprof.erl` `analyse/0` (line 307).
+    /// Reference: `cprof.erl` `analyse/0` (line 310).
     pub fn analyse(&mut self) -> Result<CprofAnalysis, CprofLiveError> {
         let env = encode_analyse0_call();
         let reply = self.run_rpc(env, DEFAULT_RPC_TIMEOUT)?;
@@ -146,7 +147,7 @@ impl<A: Adapter> CprofLive<A> {
     /// `limit` calls from the per-module function list (their counts are
     /// still included in `mod_call_count`).
     ///
-    /// Reference: `cprof.erl` `analyse/1` (line 327).
+    /// Reference: `cprof.erl` `analyse/1` (line 333).
     ///
     /// [`analyse`]: CprofLive::analyse
     pub fn analyse_limit(&mut self, limit: u32) -> Result<CprofAnalysis, CprofLiveError> {
@@ -161,7 +162,7 @@ impl<A: Adapter> CprofLive<A> {
     /// `limit` calls are excluded from the function list but included in
     /// `mod_call_count`.
     ///
-    /// Reference: `cprof.erl` `analyse/2` (line 355).
+    /// Reference: `cprof.erl` `analyse/2` (line 373).
     pub fn analyse_module(
         &mut self,
         module: &Atom,
@@ -177,7 +178,7 @@ impl<A: Adapter> CprofLive<A> {
     /// Returns the number of functions that had breakpoints removed
     /// (same semantics as OTP's return value).
     ///
-    /// Reference: `cprof.erl` `stop/0` (line 136).
+    /// Reference: `cprof.erl` `stop/0` (line 133).
     pub fn stop(&mut self) -> Result<u64, CprofLiveError> {
         let env = encode_stop_call();
         let reply = self.run_rpc(env, DEFAULT_RPC_TIMEOUT)?;
@@ -190,7 +191,7 @@ impl<A: Adapter> CprofLive<A> {
     /// between profiling passes when the same scope is being re-profiled.
     /// Returns the number of functions whose counters were reset.
     ///
-    /// Reference: `cprof.erl` `restart/0` (line 185).
+    /// Reference: `cprof.erl` `restart/0` (line 187).
     pub fn restart(&mut self) -> Result<u64, CprofLiveError> {
         let env = encode_restart_call();
         let reply = self.run_rpc(env, DEFAULT_RPC_TIMEOUT)?;
@@ -233,17 +234,19 @@ impl<A: Adapter> CprofLive<A> {
 
         // Step 1: start
         let start_env = encode_start_call(scope);
+        let start_label = start_env.label;
         let start_reply = self.run_rpc(start_env, DEFAULT_RPC_TIMEOUT)?;
         // start/* returns the count of instrumented functions as a non-neg int.
         // Any non-integer reply is unexpected.
-        extract_count(start_reply, "cprof:start")?;
+        extract_count(start_reply, start_label)?;
 
         // Step 2: sleep remotely for the measurement window.
         let duration_ms = duration_to_ms(duration);
         let sleep_env = encode_sleep_call(duration_ms);
         let sleep_result = self.run_rpc(sleep_env, sample_sleep_timeout(duration));
 
-        // Step 3: analyse (even if sleep failed -- best-effort collect).
+        // Step 3: analyse only if sleep succeeded; stop is still attempted
+        // regardless of analyse outcome.
         let analyse_result = match sleep_result {
             Ok(_) => {
                 let env = encode_analyse0_call();
@@ -289,16 +292,27 @@ impl<A: Adapter> CprofLive<A> {
 /// practical ceiling is the total number of loaded functions, which fits
 /// comfortably in `u64`.
 fn extract_count(reply: Term, call: &'static str) -> Result<u64, CprofLiveError> {
+    use rizer_etf::Sign;
     match reply {
         Term::SmallInteger(n) => Ok(n as u64),
         Term::Integer(n) if n >= 0 => Ok(n as u64),
+        Term::BigInt(ref bi) if bi.sign == Sign::Negative => Err(CprofLiveError::UnexpectedReply {
+            call,
+            term: Box::new(reply),
+        }),
         Term::BigInt(ref bi) => {
-            // Unlikely but correct: sum the little-endian digit bytes.
-            let v = bi
-                .digits
-                .iter()
-                .rev()
-                .fold(0u64, |acc, &b| acc.wrapping_shl(8) | b as u64);
+            // Reject digit lists wider than 8 bytes (overflow u64).
+            if bi.digits.len() > 8 {
+                return Err(CprofLiveError::UnexpectedReply {
+                    call,
+                    term: Box::new(reply),
+                });
+            }
+            // Little-endian base-256: shift each byte into position.
+            let mut v: u64 = 0;
+            for (i, &byte) in bi.digits.iter().enumerate() {
+                v |= (byte as u64) << (8 * i);
+            }
             Ok(v)
         }
         other => Err(CprofLiveError::UnexpectedReply {
