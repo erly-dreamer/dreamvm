@@ -1,0 +1,197 @@
+# rizer-sys-live
+
+Status: candidate
+Release: v0.1
+Layer: 5 (depends on `rizer-sys`, `rizer-symbols`, `rizer-etf`,
+`rizer-rpc`, `rizer-erldist`, `rizer-erldist-blocking`)
+Peer-OTP: 26.0+ (inherits from `rizer-sys`)
+
+## What this crate is
+
+The live client half of ADR 0017's sans-io / -live pair for the
+OTP `sys` module. Pairs with `rizer-sys` (the sans-io codec,
+layer 4); this crate owns the connection-driving wrapper:
+
+- `SysLive<A: Adapter>` -- a connection-owning client generic
+  over the `rizer-erldist::Adapter` trait (re-exported via
+  `rizer-erldist-blocking`).
+- `SysLive::connect(local, peer, cookie, options)` -- performs
+  the EPMD lookup + dist handshake + local-caller synthesis,
+  returning a ready-to-use client.
+- Four typed methods, one per BIF (`get_status`, `get_state`,
+  `log`, `statistics`), each of which encodes its arguments via
+  the sans-io sibling's encoder, drives the RPC round trip, and
+  decodes the reply via the sibling's decoder.
+- `SysLiveError` -- the live error type, with nine variants
+  covering both codec-side failures (re-surfaced via
+  `From<SysError>`) and live-only failures (`Connect`,
+  `Adapter`, `RpcTimeout`, `NodeDown`).
+
+Per ADR 0017, the sans-io codec is `rizer-sys`. Tool builders
+that want only the encoders / decoders without the I/O stack
+compose against that crate directly.
+
+Reference: `lib/stdlib/src/sys.erl`.
+
+## Scope
+
+This crate adds nothing to the BIF family that `rizer-sys` does
+not already cover -- it is the I/O adapter for the codec, no
+more. The full BIF coverage, behavioural guarantees, type
+rationale, performance budget, test strategy, and design notes
+live in `docs/crates/rizer-sys.md`. The shared content is
+deliberately not duplicated here: the codec doc is the authority.
+
+What this crate adds on top of the codec:
+
+- The `SysLive` type and its `connect` constructor.
+- The four live methods that drive each BIF round trip through
+  an `Adapter`.
+- The four live-only `SysLiveError` variants (`Connect`,
+  `Adapter`, `RpcTimeout`, `NodeDown`).
+- `From<SysError>` so codec errors flatten naturally into the
+  live error during `?` propagation.
+
+The live methods take their `name`, `flag`, etc. arguments
+through the codec's wire shape: `name` is arbitrary `Term` per
+the OTP type definition; `flag` arguments use the codec's typed
+`LogFlag` and `StatisticsFlag` enums.
+
+## Out of scope
+
+### Out of domain
+
+- **Sans-io codec.** Encoders, decoders, typed shapes, and the
+  codec error type all live in `rizer-sys`. Adding any of those
+  here would re-introduce the conflation ADR 0017 split apart.
+- **Mutating `sys` operations.** Inherited from `rizer-sys` --
+  this crate is the live half of a read-only query pair.
+- **Wire-format hardening / DoS resistance.** Per the trust
+  model: this crate trusts its peer is cookie-authenticated.
+  Adversarial-input handling is not a goal.
+
+### Deferred (with engineering reason)
+
+- **Async drive loop.** The `Adapter` trait is generic over
+  blocking-vs-async; a future async backend would land as a
+  sibling adapter. *Engineering reason:* a consumer profile
+  that needs non-blocking I/O has not surfaced. The blocking
+  shape is sufficient for the cluster-toolkit consumers.
+- **Batched `get_status` across a process set.** A helper that
+  issues `get_status` against every process in a name-registered
+  set (e.g. all children of a supervisor returned by a prior
+  `which_children`) would amortise RPC round-trip cost for
+  process-walking consumers. *Engineering reason:* OTP exposes
+  no batched BIF; the live-tier composition is straightforward
+  but adds surface that no consumer currently wants. Lands when
+  one does.
+
+## Definition of done for v0.1
+
+- All four methods (`get_status`, `get_state`, `log`,
+  `statistics`) work end-to-end against a real OTP node
+  (realotp integration test).
+- Mock-adapter lifecycle tests confirm: reentrant in sequence,
+  no extra envelopes on drop, connection remains usable after a
+  decoder error, `MockAdapter::failing()` surfaces as
+  `SysLiveError::Adapter`, `MockAdapter::dropping_after_send`
+  surfaces as `NodeDown` (the `Status::Unknown -> NodeDown`
+  routing path is exercised).
+- Reply-unwrapping tests cover the happy and malformed paths
+  for each BIF (including `LogReply::Ok` vs
+  `LogReply::Events(_)` and `StatisticsReply::NoStatistics` vs
+  `StatisticsReply::Stats(_)`).
+- `From<SysError>` flattens each codec variant into the
+  matching live variant.
+- All five workspace gates green.
+- Scope-doc Status = `ready`, table row + ADR 0017 reference in
+  `02-roadmap.md`.
+
+## Trust model
+
+Inherits from `rizer-erldist-blocking`'s peer model: the peer
+has presented a valid cookie at handshake time. Same posture as
+the rest of the phase-9.5 live family.
+
+## Performance budget
+
+Per-call overhead dominated by the underlying RPC round trip
+(sub-millisecond on loopback, tens of milliseconds on a typical
+LAN). Crate-local work -- envelope construction (sans-io
+sibling) + decode (sans-io sibling) + drive loop (this crate)
+-- is microseconds. Benchmarks not earned (deferred-with-trigger
+per ADR 0015).
+
+## Test strategy
+
+- **Mock-adapter unit / lifecycle tests** (`tests/lifecycle.rs`,
+  `tests/reply_unwrapping.rs`): drive each live method through
+  `rizer_otp_harness::mock::MockAdapter` with canned replies;
+  assert lifecycle invariants and reply-shape envelopes. Pure
+  decoder edge-cases live next to the codec in
+  `rizer-sys::tests::decoding`; this crate covers the
+  live-driven surface.
+- **Real-OTP integration test** (`tests/realotp.rs`,
+  `#[ignore]` by default): runs the four BIFs end-to-end against
+  an ephemeral `erl` node from `rizer-otp-harness::OtpFixture`.
+  The realotp test queries `code_server`, which is always
+  present on every OTP node (started by the kernel application)
+  and is a gen_server with a non-trivial state. The test
+  asserts: `get_status(code_server)` returns a `SysStatus` with
+  `module = code_server` and `sys_state = Running` (pdict /
+  debug / misc are preserved as opaque `Term` and shape-checked
+  only structurally -- their contents are not pinned because
+  code_server's pdict may legitimately be empty);
+  `get_state(code_server)` returns a non-`Nil` term;
+  `log(code_server, Get)` returns `Events(_)` (the `Get` flag
+  always returns `{ok, [_]}` per sys.erl line 1042; the empty
+  list case is acceptable); `statistics(code_server, Get)`
+  returns either `NoStatistics` or `Stats(_)` depending on
+  whether stats are on. Per ADR 0016, no separate oracle file.
+
+## Runtime stance
+
+`!Send` (the underlying `DistConnection` is `!Send`); `!Sync`
+(one consumer per connection). Matches the rest of the phase-9.5
+live family.
+
+## Open questions
+
+1. **Connection re-use across multiple `XLive` families.** A
+   tool builder driving cluster-style queries across multiple
+   BIF families currently builds one `XLive` per family. A
+   shared-connection abstraction earns its place when a consumer
+   surfaces multi-wrapper composition; not earned at v0.1.
+2. **Process-walk composition.** Given a `which_children` result
+   from `rizer-supervisor-live`, walking each child pid through
+   `SysLive::get_status` is a natural composition. A helper
+   that takes `&[Pid]` and returns `Vec<SysStatus>` would
+   amortise some setup cost. Earns its place when a
+   cluster-explorer or HCR-safety consumer surfaces a concrete
+   walk need.
+3. **Realotp choice of target gen_server.** `code_server` is
+   used because it is always present and has a non-trivial
+   state, but the test cannot assert specific state shape (only
+   structural properties). If a more-deterministic target
+   surfaces (e.g. a freshly-started ephemeral gen_server with
+   known initial state), the test could pin tighter assertions
+   on `get_state`'s payload.
+
+## Notes on design choices
+
+- **Connection-owning, not borrowing.** Same call as the rest
+  of the phase-9.5 live family. v0.1 keeps the
+  connection-owning shape for symmetry.
+- **Error wrapping over flattening.** `SysLiveError` has its
+  own variants (`UnexpectedReply`, `DecodeStatus`,
+  `DecodeStatistics`, `MissingStatisticsKey`, `RpcEncode`)
+  that mirror the codec's `SysError` rather than carrying a
+  `Codec(SysError)` wrapper. `From<SysError>` flattens at the
+  boundary so call sites use `?` naturally.
+- **realotp test uses `code_server`, not a custom gen_server.**
+  Starting a custom gen_server would require either a callback
+  module file or a complex inline eval expression.
+  `code_server` is always present and always has state, which
+  is exactly the properties the test needs. The tradeoff is
+  that we cannot assert specific state values; we assert
+  structural properties instead.

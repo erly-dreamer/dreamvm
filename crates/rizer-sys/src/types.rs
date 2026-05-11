@@ -12,6 +12,8 @@
 //! These types live in their own module so the codec (encoding.rs) and decoder
 //! (decoding.rs) can both import them without a circular dependency.
 
+use std::num::NonZeroU32;
+
 use rizer_etf::Term;
 use rizer_symbols::{Atom, Pid};
 
@@ -143,8 +145,11 @@ pub enum LogFlag {
     /// Enable logging with default buffer size (`true` atom on the wire).
     On,
     /// Enable logging with a custom buffer size N (`{true, N}` tuple on the
-    /// wire). `N` must be positive per the OTP spec.
-    OnLast(u32),
+    /// wire). `N` must be a positive integer per the OTP spec
+    /// (`pos_integer()`); `NonZeroU32` rules out 0 at the type level.
+    /// Values above `i32::MAX` panic in encoding (invariant violation per
+    /// project discipline; OTP's practical N is single/double-digit).
+    OnLast(NonZeroU32),
     /// Disable logging (`false` atom on the wire).
     Off,
     /// Fetch the current log of recorded events (`get` atom on the wire).

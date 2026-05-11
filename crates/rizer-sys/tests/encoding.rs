@@ -7,6 +7,8 @@
 //! sans-io; no `Adapter`, no `SysLive`. Lifecycle and real-OTP integration
 //! tests live in `rizer-sys-live`.
 
+use std::num::NonZeroU32;
+
 use rizer_etf::Term;
 use rizer_otp_harness::mock::{atom, atom_term};
 use rizer_symbols::{Atom, Pid};
@@ -126,7 +128,10 @@ fn log_flag_on_encodes_true() {
 
 #[test]
 fn log_flag_on_last_encodes_tuple() {
-    let env = encode_log_call(atom_term("s"), LogFlag::OnLast(20));
+    let env = encode_log_call(
+        atom_term("s"),
+        LogFlag::OnLast(NonZeroU32::new(20).unwrap()),
+    );
     let elems = extract_list_elements(&env.args);
     match &elems[1] {
         Term::Tuple(fields) => {

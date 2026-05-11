@@ -8,11 +8,15 @@
 //! gracefully.
 //!
 //! Per the scope doc Definition of done:
-//! - `get_status(code_server)` returns a `SysStatus` with `module = code_server`,
-//!   `sys_state = Running`, and a non-empty pdict / debug / misc.
-//! - `get_state(code_server)` returns a non-empty term.
-//! - `log(code_server, Get)` returns either `Ok` or `Events(_)` (server may or
-//!   may not have logged events).
+//! - `get_status(code_server)` returns a `SysStatus` with `module = code_server`
+//!   and `sys_state = Running`. `pdict` / `debug` / `misc` are preserved as
+//!   opaque `Term` and shape-checked only structurally -- their contents are
+//!   not pinned because code_server's pdict may legitimately be empty.
+//! - `get_state(code_server)` returns a non-`Nil` term.
+//! - `log(code_server, Get)` returns `Events(_)` -- the `Get` flag always
+//!   returns `{ok, [_]}` per sys.erl line 1042; the empty list case is
+//!   acceptable. `LogReply::Ok` is exclusively for non-Get flags
+//!   (`On` / `OnLast` / `Off` / `Print`).
 //! - `statistics(code_server, Get)` returns either `NoStatistics` or `Stats(_)`
 //!   depending on whether stats are on.
 //!
@@ -100,18 +104,24 @@ fn sys_live_against_real_otp() {
     );
 
     // -- log(code_server, Get) --
+    // Per sys.erl line 1042, `debug_cmd({log, get}, Debug)` always returns
+    // `{ok, [_]}` -- never bare `ok`. The decoder will only ever produce
+    // `LogReply::Events(_)` for the `Get` flag (possibly with an empty list
+    // when no events have been logged). `LogReply::Ok` is exclusively for
+    // non-Get flags (On / OnLast / Off / Print).
     let log_result = live.log(name.clone(), LogFlag::Get).expect("log");
     eprintln!("log(code_server, Get): {log_result:?}");
     match &log_result {
         LogReply::Ok => {
-            // ok atom means the log query returned without events; valid if
-            // code_server hasn't been queried with `get` before.
+            panic!(
+                "log(_, Get) should always return Events(_) per sys.erl:1042; got Ok. \
+                 OTP behaviour change?"
+            );
         }
         LogReply::Events(evs) => {
             eprintln!("  {} log event(s)", evs.len());
         }
     }
-    // Both variants are acceptable; the test confirms the decoder worked.
 
     // -- statistics(code_server, Get) --
     let stats_result = live

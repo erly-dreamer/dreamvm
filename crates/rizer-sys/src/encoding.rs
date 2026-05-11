@@ -137,7 +137,15 @@ pub fn name_pid(pid: Pid) -> Term {
 fn log_flag_term(flag: LogFlag) -> Term {
     match flag {
         LogFlag::On => known_atom_term("true"),
-        LogFlag::OnLast(n) => Term::Tuple(vec![known_atom_term("true"), Term::Integer(n as i32)]),
+        LogFlag::OnLast(n) => {
+            // OTP's `pos_integer()` is unbounded but practical N is 1-100;
+            // values above i32::MAX are an invariant violation per project
+            // discipline (panic! only for invariant violations).
+            let n = i32::try_from(n.get()).expect(
+                "LogFlag::OnLast holds a value within i32 range; OTP's practical default is 10",
+            );
+            Term::Tuple(vec![known_atom_term("true"), Term::Integer(n)])
+        }
         LogFlag::Off => known_atom_term("false"),
         LogFlag::Get => known_atom_term("get"),
         LogFlag::Print => known_atom_term("print"),
