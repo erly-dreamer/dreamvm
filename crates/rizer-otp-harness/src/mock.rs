@@ -76,14 +76,32 @@ impl std::error::Error for MockError {}
 /// `Live<A: Adapter>`).
 pub struct MockAdapter {
     sent: Rc<RefCell<Vec<DistMessage>>>,
-    pending_alias: Option<(Ref, Pid)>,
-    replies: VecDeque<Term>,
-    send_fails: bool,
-    /// When `Some`, the adapter records exactly one outgoing send and
-    /// then emits `DistEvent::Closed` on the next `poll`. The bool
-    /// inside tracks whether the close event has been emitted yet
-    /// (`true` once emitted; subsequent polls return `Ok(vec![])`).
-    drop_after_send: Option<bool>,
+    mode: Mode,
+}
+
+/// Behaviour modes for [`MockAdapter`].
+///
+/// Each constructor on `MockAdapter` selects one mode; the variants
+/// carry mode-specific state inline rather than as adapter-level
+/// fields, so adding a fourth mode does not grow the struct's field
+/// count.
+enum Mode {
+    /// Standard reply-driven behaviour. Each `poll` pops one reply
+    /// from `replies` and delivers it as an `AliasSend` carrying the
+    /// alias extracted from the most recent `RegSend`. If the queue
+    /// is empty, `poll` returns `[]`.
+    Replies {
+        pending_alias: Option<(Ref, Pid)>,
+        replies: VecDeque<Term>,
+    },
+    /// `send` always returns `Err(MockError("send failure"))`. `poll`
+    /// returns `[]`.
+    Failing,
+    /// `send` records the message but does not capture the alias. The
+    /// next `poll` emits `DistEvent::Closed` exactly once; subsequent
+    /// polls return `[]`. The bool tracks whether the close event has
+    /// already been emitted.
+    DroppingAfterSend { closed_emitted: bool },
 }
 
 impl MockAdapter {
@@ -98,10 +116,10 @@ impl MockAdapter {
         let sent = Rc::new(RefCell::new(Vec::new()));
         let adapter = Self {
             sent: sent.clone(),
-            pending_alias: None,
-            replies: VecDeque::from(replies),
-            send_fails: false,
-            drop_after_send: None,
+            mode: Mode::Replies {
+                pending_alias: None,
+                replies: VecDeque::from(replies),
+            },
         };
         (adapter, sent)
     }
@@ -122,10 +140,7 @@ impl MockAdapter {
         let sent = Rc::new(RefCell::new(Vec::new()));
         let adapter = Self {
             sent: sent.clone(),
-            pending_alias: None,
-            replies: VecDeque::new(),
-            send_fails: true,
-            drop_after_send: None,
+            mode: Mode::Failing,
         };
         (adapter, sent)
     }
@@ -149,10 +164,9 @@ impl MockAdapter {
         let sent = Rc::new(RefCell::new(Vec::new()));
         let adapter = Self {
             sent: sent.clone(),
-            pending_alias: None,
-            replies: VecDeque::new(),
-            send_fails: false,
-            drop_after_send: Some(false),
+            mode: Mode::DroppingAfterSend {
+                closed_emitted: false,
+            },
         };
         (adapter, sent)
     }
@@ -162,12 +176,19 @@ impl Adapter for MockAdapter {
     type Error = MockError;
 
     fn send(&mut self, msg: DistMessage) -> Result<(), MockError> {
-        if self.send_fails {
-            return Err(MockError("send failure"));
+        match &mut self.mode {
+            Mode::Failing => Err(MockError("send failure")),
+            Mode::Replies { pending_alias, .. } => {
+                *pending_alias = extract_alias(&msg);
+                self.sent.borrow_mut().push(msg);
+                Ok(())
+            }
+            Mode::DroppingAfterSend { .. } => {
+                // No alias capture: no reply will be delivered.
+                self.sent.borrow_mut().push(msg);
+                Ok(())
+            }
         }
-        self.pending_alias = extract_alias(&msg);
-        self.sent.borrow_mut().push(msg);
-        Ok(())
     }
 
     /// Diverges from real `Adapter` impls: never blocks. When the reply
@@ -183,32 +204,38 @@ impl Adapter for MockAdapter {
     /// to surface the timeout error; the adapter itself returning early
     /// is a feature, not a contract violation.
     fn poll(&mut self, _timeout: Duration) -> Result<Vec<DistEvent>, MockError> {
-        // dropping_after_send mode: once a send has been recorded, emit
-        // `DistEvent::Closed` exactly once; subsequent polls return
-        // empty (the channel is "closed" from the adapter's view).
-        if let Some(emitted) = self.drop_after_send.as_mut() {
-            if !*emitted && !self.sent.borrow().is_empty() {
-                *emitted = true;
-                return Ok(vec![DistEvent::Closed]);
+        match &mut self.mode {
+            Mode::Failing => Ok(vec![]),
+            Mode::DroppingAfterSend { closed_emitted } => {
+                if !*closed_emitted && !self.sent.borrow().is_empty() {
+                    *closed_emitted = true;
+                    Ok(vec![DistEvent::Closed])
+                } else {
+                    Ok(vec![])
+                }
             }
-            return Ok(vec![]);
+            Mode::Replies {
+                pending_alias,
+                replies,
+            } => {
+                let Some(reply_term) = replies.pop_front() else {
+                    return Ok(vec![]);
+                };
+                let Some((alias, from)) = pending_alias.take() else {
+                    return Ok(vec![]);
+                };
+                let tag = Term::List {
+                    elements: vec![Term::Atom(atom("alias"))],
+                    tail: Box::new(Term::Reference(alias.clone())),
+                };
+                let message = Term::Tuple(vec![tag, reply_term]);
+                Ok(vec![DistEvent::Message(DistMessage::AliasSend {
+                    from,
+                    alias,
+                    message,
+                })])
+            }
         }
-        let Some(reply_term) = self.replies.pop_front() else {
-            return Ok(vec![]);
-        };
-        let Some((alias, from)) = self.pending_alias.take() else {
-            return Ok(vec![]);
-        };
-        let tag = Term::List {
-            elements: vec![Term::Atom(atom("alias"))],
-            tail: Box::new(Term::Reference(alias.clone())),
-        };
-        let message = Term::Tuple(vec![tag, reply_term]);
-        Ok(vec![DistEvent::Message(DistMessage::AliasSend {
-            from,
-            alias,
-            message,
-        })])
     }
 }
 
