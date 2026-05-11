@@ -58,6 +58,17 @@ References:
 ### Crate-wide shape
 
 ```text
+// Format identification (per ADR 0018).
+/// Return true if bytes look like an ETF-encoded .boot file.
+/// Checks: 0x83 version byte, SMALL_TUPLE_EXT (104) outer, arity 3,
+/// first element is an atom tag (any of the four OTP encodings:
+/// ATOM_EXT=100, SMALL_ATOM_EXT=115, ATOM_UTF8_EXT=118,
+/// SMALL_ATOM_UTF8_EXT=119), atom content == "script" (6 bytes).
+/// Mutual exclusion vs rizer-cprof (2-tuple or 3-tuple with integer
+/// second element, not a 3-tuple with atom "script") and rizer-msacc
+/// (LIST_EXT outer). Per ADR 0018. Never panics.
+pub fn probe(bytes: &[u8]) -> bool;
+
 // Entry points -- two for input, two for output.
 pub fn parse_bytes(bytes: &[u8]) -> Result<BootScript, BootScriptError>;
 pub fn encode_bytes(script: &BootScript) -> Vec<u8>;

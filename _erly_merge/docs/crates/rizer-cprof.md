@@ -49,6 +49,15 @@ Two surfaces: an ETF-bytes parser and a pre-decoded
 ```text
 // ----- entry points ------------------------------------------------
 
+/// Return true if bytes look like ETF-encoded cprof:analyse output.
+/// Checks: 0x83 version byte, SMALL_TUPLE_EXT (104) outer, arity 2
+/// or 3. Arity-2: first element is an integer tag. Arity-3: first
+/// element is an atom (any encoding), second element is an integer.
+/// Mutual exclusion vs rizer-msacc (LIST_EXT outer) and
+/// rizer-boot-script (3-tuple, second element is a tuple not int).
+/// Per ADR 0018. Never panics.
+pub fn probe(bytes: &[u8]) -> bool;
+
 /// Parse ETF-encoded bytes (with the 131 version prefix) of a
 /// `cprof:analyse/0,1` return term. Same as decoding the bytes
 /// into a [`rizer_etf::Term`] and calling [`parse_term`]. Pure;

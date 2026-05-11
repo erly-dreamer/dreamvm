@@ -57,6 +57,15 @@ Two surfaces: an ETF-bytes parser and a pre-decoded
 ```text
 // ----- entry points ------------------------------------------------
 
+/// Return true if bytes look like ETF-encoded msacc output.
+/// Checks: 0x83 version byte, LIST_EXT (108) or NIL_EXT (106) outer.
+/// For LIST_EXT: also checks that bytes[6] == MAP_EXT (116),
+/// confirming the "list of thread maps" shape. NIL_EXT (empty list)
+/// probes true directly. Mutual exclusion vs rizer-cprof and
+/// rizer-boot-script (both SMALL_TUPLE_EXT outer). Per ADR 0018.
+/// Never panics.
+pub fn probe(bytes: &[u8]) -> bool;
+
 /// Parse ETF-encoded bytes (with the 131 version prefix) of an
 /// msacc result term. Same as decoding the bytes into a
 /// [`rizer_etf::Term`] and calling [`parse_term`]. Pure;

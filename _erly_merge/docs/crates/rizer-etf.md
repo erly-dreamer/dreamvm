@@ -83,6 +83,15 @@ covering the OTP-28 tag set we need:
   forms in v0.1; a compressed-encode opt-in is deferred (see
   Out of scope).
 
+One format-identification entry point:
+
+- `probe(&[u8]) -> bool` -- returns `true` if `bytes[0] == 0x83` and
+  `bytes[1]` is in the ETF tag range (70..=121). Loosest ETF-family
+  probe per ADR 0018: no outermost-term-shape inspection; cannot
+  distinguish raw ETF from cprof / msacc / boot-script bytes. Useful
+  only when the caller wants "is this any ETF blob?" and has already
+  run the more-specific family probes. Never panics.
+
 Two decode entry points:
 
 - `decode_with_prefix(&[u8]) -> Result<Term, DecodeError>` --
