@@ -44,9 +44,11 @@
 pub(crate) mod decoding;
 pub(crate) mod encoding;
 pub mod error;
+mod probe;
 mod types;
 
 pub use error::{BootScriptError, TermDescription};
+pub use probe::probe;
 pub use types::{BootScript, Instruction, Mfa};
 
 /// Parse raw `.boot` bytes into a typed [`BootScript`].
