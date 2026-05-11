@@ -43,8 +43,9 @@ phase-9.5 crate (after the trigger-and-collect adapters
 `rizer-trace-live`, `rizer-instrument-live`, `rizer-msacc-live`)
 and follows the instrument-live template almost unchanged: the
 `Adapter` trait, `connect()` / `peer()` / `close()` lifecycle,
-the same error-variant taxonomy, and `_internals` exposure of
-encoders for golden-ETF testing.
+and the same error-variant taxonomy. (The current shape exposes
+encoders via a `_internals` module; the post-ADR-0017 split will
+promote them to ordinary public API in a sans-io sibling.)
 
 References:
 

@@ -1,7 +1,7 @@
-//! Real-OTP integration tests for `rizer-app-runtime`.
+//! Real-OTP integration tests for `rizer-app-runtime-live`.
 //!
 //! All tests are `#[ignore]` by default. Run with:
-//!   cargo test -p rizer-app-runtime --test realotp -- --ignored --nocapture
+//!   cargo test -p rizer-app-runtime-live --test realotp -- --ignored --nocapture
 //!
 //! Requires `epmd` and `erl` on PATH (from the `mise.toml`-pinned OTP
 //! toolchain). If either binary is absent the harness skips the test
@@ -22,7 +22,9 @@
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rizer_app_runtime::{AppRuntimeLive, ApplicationKey, ApplicationKeyValue, IntegerOrInfinity};
+use rizer_app_runtime_live::{
+    AppRuntimeLive, ApplicationKey, ApplicationKeyValue, IntegerOrInfinity,
+};
 use rizer_otp_harness::{OtpFixture, OtpNodeSpec};
 use rizer_symbols::{Atom, Pid};
 

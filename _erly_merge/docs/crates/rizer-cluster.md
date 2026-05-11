@@ -133,13 +133,13 @@ pub fn application_master(rpc: &mut Rpc, app: Atom) -> Result<(PendingId, DistMe
 ```
 
 `ApplicationEntry` is `pub use rizer_app_runtime::ApplicationEntry`
--- the live-wrapper crate owns the canonical type. The shape
-(`name: Atom, description: String, version: String`) mirrors
-`application:which_applications/0`'s 3-tuple. `which_applications`
-and `loaded_applications` delegate to
-`rizer_app_runtime::_internals` for both the envelope and the
-decoder so the two crates cannot drift on wire shape;
-`supervision_tree` and `application_master` stay local.
+-- the sans-io codec crate owns the canonical type per
+ADR 0017. The shape (`name: Atom, description: String, version:
+String`) mirrors `application:which_applications/0`'s 3-tuple.
+`which_applications` and `loaded_applications` delegate to
+`rizer_app_runtime`'s public encoders + decoders so the two
+crates cannot drift on wire shape; `supervision_tree` and
+`application_master` stay local.
 
 `SupervisorRef` is `Pid(Pid) | Name(Atom)` (the same shape OTP
 accepts for `supervisor:which_children/1`).

@@ -1,0 +1,156 @@
+//! Error type for the live application-runtime wrapper.
+//!
+//! Wraps `rizer_app_runtime::AppRuntimeError` (the sans-io codec
+//! error) and adds the four live-drive-loop failure modes:
+//! `Connect`, `Adapter`, `RpcTimeout`, `NodeDown`. Per ADR 0017's
+//! API-stability commitment the variant set is the same as the
+//! pre-split `AppRuntimeLiveError`; `From<AppRuntimeError>` flattens
+//! decoder errors into the matching variants so call sites can
+//! `?`-propagate without explicit conversion.
+
+use std::error::Error as StdError;
+
+use rizer_app_runtime::{AppRuntimeError, ErrorKey, TermDescription};
+use rizer_erldist_blocking::DistBlockingError;
+use rizer_etf::Term;
+use rizer_rpc::RpcEncodeError;
+
+// ---------------------------------------------------------------------------
+// AppRuntimeLiveError
+// ---------------------------------------------------------------------------
+
+/// Errors returned by [`AppRuntimeLive`](crate::AppRuntimeLive).
+#[derive(Debug, thiserror::Error)]
+pub enum AppRuntimeLiveError {
+    /// Connect / dist-handshake failure during
+    /// [`AppRuntimeLive::connect`](crate::AppRuntimeLive::connect).
+    #[error("dist connect failed: {0}")]
+    Connect(#[source] DistBlockingError),
+
+    /// Mid-call control-plane error from the underlying [`Adapter`].
+    ///
+    /// [`Adapter`]: rizer_erldist_blocking::Adapter
+    #[error("control-plane adapter failed: {0}")]
+    Adapter(#[source] Box<dyn StdError + Send + Sync>),
+
+    /// RPC reply was an unexpected shape (e.g. `{badrpc, {EXIT, _}}` from
+    /// a `badarg` for an unknown or unsupported key).
+    #[error("unexpected reply to {call}: {term:?}")]
+    UnexpectedReply {
+        /// The remote call whose reply was malformed.
+        call: &'static str,
+        /// The reply term as received. Boxed so error variants stay small.
+        term: Box<Term>,
+    },
+
+    /// Per-key decoder rejected the value -- the reply arrived but a specific
+    /// key's value did not match its declared shape.
+    #[error("decode failed for key {key:?} in {call}: {got}")]
+    DecodeKey {
+        /// The remote call whose reply contained the bad value.
+        call: &'static str,
+        /// Which key family and key produced the error.
+        key: ErrorKey,
+        /// Description of the unexpected term shape.
+        got: TermDescription,
+    },
+
+    /// Local `Rpc` state machine refused the encoding (only fires for
+    /// `creation == 0`, which the wire layer never produces).
+    #[error("rpc encode failed: {0}")]
+    RpcEncode(#[source] RpcEncodeError),
+
+    /// Round-trip exceeded the per-call timeout.
+    #[error("rpc round-trip timed out for {call}")]
+    RpcTimeout {
+        /// The remote call we were waiting for.
+        call: &'static str,
+    },
+
+    /// Dist channel closed before the reply arrived.
+    #[error("dist channel went down before {call} completed")]
+    NodeDown {
+        /// The remote call we were waiting for.
+        call: &'static str,
+    },
+}
+
+impl From<RpcEncodeError> for AppRuntimeLiveError {
+    fn from(e: RpcEncodeError) -> Self {
+        AppRuntimeLiveError::RpcEncode(e)
+    }
+}
+
+impl From<AppRuntimeError> for AppRuntimeLiveError {
+    fn from(e: AppRuntimeError) -> Self {
+        match e {
+            AppRuntimeError::UnexpectedReply { call, term } => Self::UnexpectedReply { call, term },
+            AppRuntimeError::DecodeKey { call, key, got } => Self::DecodeKey { call, key, got },
+            AppRuntimeError::RpcEncode(e) => Self::RpcEncode(e),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rizer_app_runtime::ApplicationKey;
+
+    #[test]
+    fn rpc_timeout_displays_call_name() {
+        let err = AppRuntimeLiveError::RpcTimeout {
+            call: "application:get_key",
+        };
+        assert!(err.to_string().contains("application:get_key"));
+    }
+
+    #[test]
+    fn node_down_displays_call_name() {
+        let err = AppRuntimeLiveError::NodeDown {
+            call: "application:get_all_env",
+        };
+        assert!(err.to_string().contains("application:get_all_env"));
+    }
+
+    #[test]
+    fn adapter_error_wraps_box() {
+        #[derive(Debug)]
+        struct MockErr;
+        impl std::fmt::Display for MockErr {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "mock adapter failure")
+            }
+        }
+        impl std::error::Error for MockErr {}
+
+        let err = AppRuntimeLiveError::Adapter(Box::new(MockErr));
+        assert!(err.to_string().contains("mock adapter failure"));
+    }
+
+    #[test]
+    fn from_app_runtime_error_flattens_decode_key() {
+        let codec_err = AppRuntimeError::DecodeKey {
+            call: "application:get_all_key",
+            key: ErrorKey::GetAllKey(ApplicationKey::Vsn),
+            got: TermDescription::Integer(42),
+        };
+        let live_err: AppRuntimeLiveError = codec_err.into();
+        match live_err {
+            AppRuntimeLiveError::DecodeKey { call, .. } => {
+                assert_eq!(call, "application:get_all_key");
+            }
+            other => panic!("expected DecodeKey, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rpc_encode_from_impl() {
+        let inner = RpcEncodeError::InvalidLocalCreation { creation: 0 };
+        let err = AppRuntimeLiveError::from(inner);
+        assert!(matches!(err, AppRuntimeLiveError::RpcEncode(_)));
+    }
+}

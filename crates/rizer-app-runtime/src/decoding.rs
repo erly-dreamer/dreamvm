@@ -10,7 +10,7 @@
 use rizer_etf::Term;
 use rizer_symbols::Atom;
 
-use crate::error::{AppRuntimeLiveError, ErrorKey, describe_term};
+use crate::error::{AppRuntimeError, ErrorKey, describe_term};
 use crate::keys::ApplicationKey;
 use crate::types::{
     AppKeys, ApplicationEntry, ApplicationKeyValue, IntegerOrInfinity, ModCallback, StartPhase,
@@ -30,7 +30,7 @@ use crate::types::{
 pub fn parse_which_applications_reply(
     term: Term,
     call: &'static str,
-) -> Result<Vec<ApplicationEntry>, AppRuntimeLiveError> {
+) -> Result<Vec<ApplicationEntry>, AppRuntimeError> {
     let elems = expect_list_ref(&term, ErrorKey::WhichApplications, call)?;
     let mut entries = Vec::with_capacity(elems.len());
     for e in elems {
@@ -61,7 +61,7 @@ pub fn parse_which_applications_reply(
 pub fn parse_get_all_env_reply(
     term: Term,
     call: &'static str,
-) -> Result<Vec<(Atom, Term)>, AppRuntimeLiveError> {
+) -> Result<Vec<(Atom, Term)>, AppRuntimeError> {
     let elems = expect_list_ref(&term, ErrorKey::GetAllEnv, call)?;
     let mut pairs = Vec::with_capacity(elems.len());
     for e in elems {
@@ -87,7 +87,7 @@ pub fn parse_get_all_env_reply(
 pub fn parse_get_all_key_reply(
     term: Term,
     call: &'static str,
-) -> Result<Option<AppKeys>, AppRuntimeLiveError> {
+) -> Result<Option<AppKeys>, AppRuntimeError> {
     match &term {
         Term::Atom(a) if a.as_str() == "undefined" => return Ok(None),
         _ => {}
@@ -96,7 +96,7 @@ pub fn parse_get_all_key_reply(
     let tup = match &term {
         Term::Tuple(t) if t.len() == 2 => t,
         other => {
-            return Err(AppRuntimeLiveError::DecodeKey {
+            return Err(AppRuntimeError::DecodeKey {
                 call,
                 key: ErrorKey::GetAllKeyShape,
                 got: describe_term(other),
@@ -106,7 +106,7 @@ pub fn parse_get_all_key_reply(
     match &tup[0] {
         Term::Atom(a) if a.as_str() == "ok" => {}
         other => {
-            return Err(AppRuntimeLiveError::DecodeKey {
+            return Err(AppRuntimeError::DecodeKey {
                 call,
                 key: ErrorKey::GetAllKeyShape,
                 got: describe_term(other),
@@ -118,7 +118,7 @@ pub fn parse_get_all_key_reply(
         Term::List { elements, .. } => elements.as_slice(),
         Term::Nil => &[],
         other => {
-            return Err(AppRuntimeLiveError::DecodeKey {
+            return Err(AppRuntimeError::DecodeKey {
                 call,
                 key: ErrorKey::GetAllKeyShape,
                 got: describe_term(other),
@@ -131,7 +131,7 @@ pub fn parse_get_all_key_reply(
         let key_atom = match &pair[0] {
             Term::Atom(a) => a.clone(),
             other => {
-                return Err(AppRuntimeLiveError::DecodeKey {
+                return Err(AppRuntimeError::DecodeKey {
                     call,
                     key: ErrorKey::GetAllKeyShape,
                     got: describe_term(other),
@@ -243,7 +243,7 @@ pub fn parse_get_all_key_reply(
 pub fn parse_get_application_reply(
     term: Term,
     call: &'static str,
-) -> Result<Option<Atom>, AppRuntimeLiveError> {
+) -> Result<Option<Atom>, AppRuntimeError> {
     match &term {
         Term::Atom(a) if a.as_str() == "undefined" => return Ok(None),
         _ => {}
@@ -251,21 +251,21 @@ pub fn parse_get_application_reply(
     match &term {
         Term::Tuple(t) if t.len() == 2 => {
             if !matches!(&t[0], Term::Atom(a) if a.as_str() == "ok") {
-                return Err(AppRuntimeLiveError::UnexpectedReply {
+                return Err(AppRuntimeError::UnexpectedReply {
                     call,
                     term: Box::new(term),
                 });
             }
             match &t[1] {
                 Term::Atom(a) => Ok(Some(a.clone())),
-                other => Err(AppRuntimeLiveError::DecodeKey {
+                other => Err(AppRuntimeError::DecodeKey {
                     call,
                     key: ErrorKey::GetApplication,
                     got: describe_term(other),
                 }),
             }
         }
-        _ => Err(AppRuntimeLiveError::UnexpectedReply {
+        _ => Err(AppRuntimeError::UnexpectedReply {
             call,
             term: Box::new(term),
         }),
@@ -287,7 +287,7 @@ pub fn parse_get_key_reply(
     term: Term,
     key: ApplicationKey,
     call: &'static str,
-) -> Result<Option<ApplicationKeyValue>, AppRuntimeLiveError> {
+) -> Result<Option<ApplicationKeyValue>, AppRuntimeError> {
     match &term {
         Term::Atom(a) if a.as_str() == "undefined" => return Ok(None),
         _ => {}
@@ -296,7 +296,7 @@ pub fn parse_get_key_reply(
     let inner = match &term {
         Term::Tuple(t) if t.len() == 2 => {
             if !matches!(&t[0], Term::Atom(a) if a.as_str() == "ok") {
-                return Err(AppRuntimeLiveError::UnexpectedReply {
+                return Err(AppRuntimeError::UnexpectedReply {
                     call,
                     term: Box::new(term),
                 });
@@ -304,7 +304,7 @@ pub fn parse_get_key_reply(
             t[1].clone()
         }
         _ => {
-            return Err(AppRuntimeLiveError::UnexpectedReply {
+            return Err(AppRuntimeError::UnexpectedReply {
                 call,
                 term: Box::new(term),
             });
@@ -323,7 +323,7 @@ pub(crate) fn decode_key_value(
     val: Term,
     key: ApplicationKey,
     call: &'static str,
-) -> Result<ApplicationKeyValue, AppRuntimeLiveError> {
+) -> Result<ApplicationKeyValue, AppRuntimeError> {
     let err_key = ErrorKey::GetKey(key);
     match key {
         ApplicationKey::Description | ApplicationKey::Vsn | ApplicationKey::Id => {
@@ -366,7 +366,7 @@ fn decode_atom_list(
     t: &Term,
     key: ErrorKey,
     call: &'static str,
-) -> Result<Vec<Atom>, AppRuntimeLiveError> {
+) -> Result<Vec<Atom>, AppRuntimeError> {
     let elems = expect_list_ref(t, key.clone(), call)?;
     let mut atoms = Vec::with_capacity(elems.len());
     for e in elems {
@@ -380,12 +380,12 @@ fn decode_integer_or_infinity(
     t: &Term,
     key: ErrorKey,
     call: &'static str,
-) -> Result<IntegerOrInfinity, AppRuntimeLiveError> {
+) -> Result<IntegerOrInfinity, AppRuntimeError> {
     match t {
         Term::Atom(a) if a.as_str() == "infinity" => Ok(IntegerOrInfinity::Infinity),
         Term::SmallInteger(n) => Ok(IntegerOrInfinity::Integer(*n as i64)),
         Term::Integer(n) => Ok(IntegerOrInfinity::Integer(*n as i64)),
-        other => Err(AppRuntimeLiveError::DecodeKey {
+        other => Err(AppRuntimeError::DecodeKey {
             call,
             key,
             got: describe_term(other),
@@ -398,7 +398,7 @@ fn decode_env_proplist(
     t: &Term,
     key: ErrorKey,
     call: &'static str,
-) -> Result<Vec<(Atom, Term)>, AppRuntimeLiveError> {
+) -> Result<Vec<(Atom, Term)>, AppRuntimeError> {
     let elems = expect_list_ref(t, key.clone(), call)?;
     let mut pairs = Vec::with_capacity(elems.len());
     for e in elems {
@@ -418,7 +418,7 @@ fn decode_mod_callback(
     t: &Term,
     key: ErrorKey,
     call: &'static str,
-) -> Result<Option<ModCallback>, AppRuntimeLiveError> {
+) -> Result<Option<ModCallback>, AppRuntimeError> {
     match t {
         Term::Nil => Ok(None),
         Term::Tuple(elems) if elems.len() == 2 => {
@@ -427,7 +427,7 @@ fn decode_mod_callback(
                 Term::Nil => Vec::new(),
                 Term::List { elements, .. } => elements.clone(),
                 other => {
-                    return Err(AppRuntimeLiveError::DecodeKey {
+                    return Err(AppRuntimeError::DecodeKey {
                         call,
                         key,
                         got: describe_term(other),
@@ -436,7 +436,7 @@ fn decode_mod_callback(
             };
             Ok(Some(ModCallback { module, args }))
         }
-        other => Err(AppRuntimeLiveError::DecodeKey {
+        other => Err(AppRuntimeError::DecodeKey {
             call,
             key,
             got: describe_term(other),
@@ -452,7 +452,7 @@ fn decode_start_phases(
     t: &Term,
     key: ErrorKey,
     call: &'static str,
-) -> Result<Option<Vec<StartPhase>>, AppRuntimeLiveError> {
+) -> Result<Option<Vec<StartPhase>>, AppRuntimeError> {
     match t {
         Term::Atom(a) if a.as_str() == "undefined" => return Ok(None),
         _ => {}
@@ -466,7 +466,7 @@ fn decode_start_phases(
             Term::Nil => Vec::new(),
             Term::List { elements, .. } => elements.clone(),
             other => {
-                return Err(AppRuntimeLiveError::DecodeKey {
+                return Err(AppRuntimeError::DecodeKey {
                     call,
                     key,
                     got: describe_term(other),
@@ -486,7 +486,7 @@ pub(crate) fn decode_string(
     t: &Term,
     key: ErrorKey,
     call: &'static str,
-) -> Result<String, AppRuntimeLiveError> {
+) -> Result<String, AppRuntimeError> {
     match t {
         Term::Binary(bytes) => Ok(String::from_utf8_lossy(bytes).into_owned()),
         Term::List { elements, .. } => {
@@ -510,7 +510,7 @@ pub(crate) fn decode_string(
         }
         // Empty string can arrive as Nil (empty charlist).
         Term::Nil => Ok(String::new()),
-        other => Err(AppRuntimeLiveError::DecodeKey {
+        other => Err(AppRuntimeError::DecodeKey {
             call,
             key,
             got: describe_term(other),
@@ -518,10 +518,10 @@ pub(crate) fn decode_string(
     }
 }
 
-fn expect_atom(t: &Term, key: ErrorKey, call: &'static str) -> Result<Atom, AppRuntimeLiveError> {
+fn expect_atom(t: &Term, key: ErrorKey, call: &'static str) -> Result<Atom, AppRuntimeError> {
     match t {
         Term::Atom(a) => Ok(a.clone()),
-        other => Err(AppRuntimeLiveError::DecodeKey {
+        other => Err(AppRuntimeError::DecodeKey {
             call,
             key,
             got: describe_term(other),
@@ -533,11 +533,11 @@ pub(crate) fn expect_list_ref<'a>(
     t: &'a Term,
     key: ErrorKey,
     call: &'static str,
-) -> Result<&'a [Term], AppRuntimeLiveError> {
+) -> Result<&'a [Term], AppRuntimeError> {
     match t {
         Term::Nil => Ok(&[]),
         Term::List { elements, .. } => Ok(elements.as_slice()),
-        other => Err(AppRuntimeLiveError::DecodeKey {
+        other => Err(AppRuntimeError::DecodeKey {
             call,
             key,
             got: describe_term(other),
@@ -550,10 +550,10 @@ pub(crate) fn expect_tuple_ref<'a>(
     arity: usize,
     key: ErrorKey,
     call: &'static str,
-) -> Result<&'a [Term], AppRuntimeLiveError> {
+) -> Result<&'a [Term], AppRuntimeError> {
     match t {
         Term::Tuple(elems) if elems.len() == arity => Ok(elems.as_slice()),
-        other => Err(AppRuntimeLiveError::DecodeKey {
+        other => Err(AppRuntimeError::DecodeKey {
             call,
             key,
             got: describe_term(other),

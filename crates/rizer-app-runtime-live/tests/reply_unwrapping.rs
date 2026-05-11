@@ -10,7 +10,7 @@ use rizer_otp_harness::mock::{
 };
 use rizer_symbols::Pid;
 
-use rizer_app_runtime::{
+use rizer_app_runtime_live::{
     AppRuntimeLive, AppRuntimeLiveError, ApplicationKey, ApplicationKeyValue, IntegerOrInfinity,
 };
 

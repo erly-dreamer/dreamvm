@@ -15,71 +15,29 @@
 //! - `start_phases` parsing: `undefined` -> `None`; list -> `Some(Vec)`.
 //! - `maxP` / `maxT`: integer / atom `infinity`.
 
-use rizer_app_runtime::{
-    AppRuntimeLiveError, ApplicationKey, ApplicationKeyValue, ErrorKey, IntegerOrInfinity,
-    ModCallback, TermDescription,
+use rizer_app_runtime_live::{
+    AppRuntimeLive, AppRuntimeLiveError, ApplicationKey, ApplicationKeyValue, ErrorKey,
+    IntegerOrInfinity, ModCallback, TermDescription,
 };
 use rizer_etf::Term;
-use rizer_otp_harness::mock::{atom, atom_term, binary_str, charlist, ok_reply, proper_list};
+use rizer_otp_harness::mock::{
+    MockAdapter, atom, atom_term, binary_str, charlist, mock_peer_info, mock_rpc, ok_reply,
+    proper_list,
+};
+use rizer_symbols::Pid;
 
-// We reach into the internals modules for the parse functions.
-// The public API is tested via lifecycle / reply_unwrapping tests;
-// here we exercise edge cases on parse functions directly by calling
-// them via the crate's exported parsers through the pub(crate) path.
-//
-// Since the parse functions are pub(crate), we test them through the
-// public method surface of AppRuntimeLive with the mock adapter.
-// However, for decoder unit tests we want to call parse functions
-// directly. We expose them via the test-only path below.
-//
-// Pattern from rizer-process-info: decoders are tested by constructing
-// Term values and calling the parse function through integration with
-// the lifecycle mock. For direct unit tests, we use #[path] to reach
-// into the module.
-//
-// Actually, looking at how system-info does it: they test through
-// the client (lifecycle.rs / reply_unwrapping.rs). We do the same here.
-// The per-key decoder tests (happy + malformed) use the mock adapter.
-
-// ---------------------------------------------------------------------------
-// Local helpers (the generic atom / list / charlist / binary / ok_reply
-// helpers are imported from rizer_otp_harness::mock).
-// ---------------------------------------------------------------------------
+// Decoder edge-case tests run through the live `AppRuntimeLive` +
+// `MockAdapter` so each assertion exercises the codec under the
+// envelope shape the live drive loop produces. ADR 0017 names a
+// future improvement: re-home the per-term decoder unit tests into
+// the codec crate calling `parse_*_reply` directly. Until that
+// follow-up lands, the mock-driven shape here covers the same
+// invariants without the boilerplate of repeating the `{ok, _}` /
+// `undefined` envelopes in every test.
 
 fn tuple(elems: Vec<Term>) -> Term {
     Term::Tuple(elems)
 }
-
-// ---------------------------------------------------------------------------
-// which_applications -- direct parser tests via the re-exported internals
-// We need to call internal parse fns. The test module accesses them
-// via the pub(crate) mechanism by declaring a module path.
-// ---------------------------------------------------------------------------
-
-// Pull in the decoding module as a sub-module via #[path] attribute.
-// This pattern lets us call pub(crate) functions from test code
-// without exposing them in the public API. Mirrors how diarizer
-// tests reach into internal modules.
-//
-// We use a separate approach: test the parse functions by having them
-// declared as `pub` only in test builds. Since we cannot change the
-// source just for that, we use the mock-adapter path for all tests
-// (lifecycle / reply_unwrapping). The decoding edge-case tests here
-// will test through the pub _internals encoder to confirm shapes,
-// and the actual decode is exercised via reply_unwrapping.rs.
-//
-// For true unit tests of the decode functions, we re-implement the
-// parse logic here with constructed Term values. This is the accepted
-// pattern in rizer: constructed-input tests for invariants that real
-// fixtures don't exercise directly.
-//
-// We test via AppRuntimeLive + RecordingAdapter (same setup as lifecycle.rs).
-// This is the correct boundary: the decode functions are an implementation
-// detail; we test the contract (what the public method returns).
-
-use rizer_app_runtime::AppRuntimeLive;
-use rizer_otp_harness::mock::{MockAdapter, mock_peer_info, mock_rpc};
-use rizer_symbols::Pid;
 
 fn build_live(replies: Vec<Term>) -> AppRuntimeLive<MockAdapter> {
     let (adapter, _sent) = MockAdapter::new(replies);

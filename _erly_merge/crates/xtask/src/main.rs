@@ -525,7 +525,12 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("rizer-trace-live", 5),
         ("rizer-instrument-live", 5),
         ("rizer-msacc-live", 5),
-        ("rizer-app-runtime", 5),
+        // ADR 0017: phase-9.5 BIF-query wrappers ship as sans-io codec
+        // (layer 4) + -live client (layer 5). rizer-app-runtime has
+        // been split; rizer-process-info / rizer-system-info splits
+        // follow in subsequent commits.
+        ("rizer-app-runtime", 4),
+        ("rizer-app-runtime-live", 5),
         ("rizer-process-info", 5),
         ("rizer-system-info", 5),
         // Layer 6: cluster introspection toolkit.

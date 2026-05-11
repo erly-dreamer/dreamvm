@@ -43,8 +43,10 @@ control plane across many sequential queries.
 This is the second runtime-only-query phase-9.5 crate (after
 `rizer-process-info`); it follows that crate's template almost
 unchanged: the `Adapter` trait, `connect` / `peer` / `close`
-lifecycle, the same error-variant taxonomy, and `_internals`
-exposure of encoders for golden-ETF testing.
+lifecycle, and the same error-variant taxonomy. (The current
+shape exposes encoders via a `_internals` module; the post-ADR-
+0017 split will promote them to ordinary public API in a
+sans-io sibling.)
 
 References:
 

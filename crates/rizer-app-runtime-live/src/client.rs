@@ -2,24 +2,20 @@
 
 use std::time::{Duration, Instant};
 
+use rizer_app_runtime::{
+    AppKeys, ApplicationEntry, ApplicationKey, ApplicationKeyValue, RpcEnvelope,
+    encode_get_all_env_call, encode_get_all_key_call, encode_get_application_call,
+    encode_get_key_call, encode_which_applications_call, parse_get_all_env_reply,
+    parse_get_all_key_reply, parse_get_application_reply, parse_get_key_reply,
+    parse_which_applications_reply,
+};
 use rizer_erldist::{DistEvent, DistMessage, HandshakeIdentity, PeerInfo};
-use rizer_erldist_blocking::{ConnectOptions, DistConnection};
+use rizer_erldist_blocking::{Adapter, ConnectOptions, DistConnection};
 use rizer_etf::Term;
 use rizer_rpc::{LocalCaller, PendingId, Rpc, Status};
 use rizer_symbols::{Atom, NodeName, Pid};
 
-use crate::decoding::{
-    parse_get_all_env_reply, parse_get_all_key_reply, parse_get_application_reply,
-    parse_get_key_reply, parse_which_applications_reply,
-};
-use crate::encoding::{
-    RpcEnvelope, encode_get_all_env_call, encode_get_all_key_call, encode_get_application_call,
-    encode_get_key_call, encode_which_applications_call,
-};
 use crate::error::AppRuntimeLiveError;
-use crate::keys::ApplicationKey;
-use crate::types::{AppKeys, ApplicationEntry, ApplicationKeyValue};
-use rizer_erldist_blocking::Adapter;
 
 pub(crate) const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -104,7 +100,7 @@ impl<A: Adapter> AppRuntimeLive<A> {
     pub fn which_applications(&mut self) -> Result<Vec<ApplicationEntry>, AppRuntimeLiveError> {
         let env = encode_which_applications_call();
         let reply = self.run_rpc(env)?;
-        parse_which_applications_reply(reply, "application:which_applications")
+        parse_which_applications_reply(reply, "application:which_applications").map_err(Into::into)
     }
 
     // ----- get_all_env -----
@@ -120,7 +116,7 @@ impl<A: Adapter> AppRuntimeLive<A> {
     pub fn get_all_env(&mut self, app: Atom) -> Result<Vec<(Atom, Term)>, AppRuntimeLiveError> {
         let env = encode_get_all_env_call(app);
         let reply = self.run_rpc(env)?;
-        parse_get_all_env_reply(reply, "application:get_all_env")
+        parse_get_all_env_reply(reply, "application:get_all_env").map_err(Into::into)
     }
 
     // ----- get_all_key -----
@@ -136,7 +132,7 @@ impl<A: Adapter> AppRuntimeLive<A> {
     pub fn get_all_key(&mut self, app: Atom) -> Result<Option<AppKeys>, AppRuntimeLiveError> {
         let env = encode_get_all_key_call(app);
         let reply = self.run_rpc(env)?;
-        parse_get_all_key_reply(reply, "application:get_all_key")
+        parse_get_all_key_reply(reply, "application:get_all_key").map_err(Into::into)
     }
 
     // ----- get_application -----
@@ -152,7 +148,7 @@ impl<A: Adapter> AppRuntimeLive<A> {
     pub fn get_application(&mut self, pid: Pid) -> Result<Option<Atom>, AppRuntimeLiveError> {
         let env = encode_get_application_call(pid);
         let reply = self.run_rpc(env)?;
-        parse_get_application_reply(reply, "application:get_application")
+        parse_get_application_reply(reply, "application:get_application").map_err(Into::into)
     }
 
     // ----- get_key -----
@@ -172,7 +168,7 @@ impl<A: Adapter> AppRuntimeLive<A> {
     ) -> Result<Option<ApplicationKeyValue>, AppRuntimeLiveError> {
         let env = encode_get_key_call(app, key);
         let reply = self.run_rpc(env)?;
-        parse_get_key_reply(reply, key, "application:get_key")
+        parse_get_key_reply(reply, key, "application:get_key").map_err(Into::into)
     }
 
     // ----- internal -----

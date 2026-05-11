@@ -17,7 +17,7 @@ use rizer_etf::Term;
 use rizer_otp_harness::mock::{MockAdapter, atom, atom_term, mock_peer_info, mock_rpc};
 use rizer_symbols::Pid;
 
-use rizer_app_runtime::{AppRuntimeLive, AppRuntimeLiveError, ApplicationKey};
+use rizer_app_runtime_live::{AppRuntimeLive, AppRuntimeLiveError, ApplicationKey};
 
 fn build_live_with_replies(
     replies: Vec<Term>,

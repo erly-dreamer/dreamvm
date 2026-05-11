@@ -1,8 +1,12 @@
-//! Error type for the live application-runtime wrapper.
+//! Error type for the sans-io application-runtime codec.
+//!
+//! Per ADR 0017, the sans-io error captures the codec-side failure
+//! modes (decoder shape mismatches, encode-side RPC failures). The
+//! live drive loop's failure modes (Connect, Adapter, RpcTimeout,
+//! NodeDown) live in
+//! `rizer_app_runtime_live::AppRuntimeLiveError`, which wraps this
+//! type via `From<AppRuntimeError>`.
 
-use std::error::Error as StdError;
-
-use rizer_erldist_blocking::DistBlockingError;
 use rizer_etf::Term;
 use rizer_rpc::RpcEncodeError;
 
@@ -71,7 +75,9 @@ pub(crate) fn describe_term(t: &Term) -> TermDescription {
 
 /// Identifies which key family produced a decode error.
 ///
-/// Cheap to clone; carried inside `AppRuntimeLiveError::DecodeKey`.
+/// Cheap to clone; carried inside `AppRuntimeError::DecodeKey`
+/// (and the live wrapping `AppRuntimeLiveError::DecodeKey`
+/// downstream in `rizer-app-runtime-live`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ErrorKey {
     /// Error decoding a `which_applications` reply entry.
@@ -90,23 +96,19 @@ pub enum ErrorKey {
 }
 
 // ---------------------------------------------------------------------------
-// AppRuntimeLiveError
+// AppRuntimeError
 // ---------------------------------------------------------------------------
 
-/// Errors returned by [`AppRuntimeLive`](crate::AppRuntimeLive).
+/// Errors returned by the sans-io codec for the application BIF family.
+///
+/// Covers the three failure modes that surface without I/O:
+/// decoder-shape mismatches (`UnexpectedReply`, `DecodeKey`) and the
+/// encode-side `RpcEncode` from the local `Rpc` state machine. The
+/// live-drive-loop failures (Connect, Adapter, RpcTimeout, NodeDown)
+/// live in `rizer_app_runtime_live::AppRuntimeLiveError`, which wraps
+/// this type.
 #[derive(Debug, thiserror::Error)]
-pub enum AppRuntimeLiveError {
-    /// Connect / dist-handshake failure during
-    /// [`AppRuntimeLive::connect`](crate::AppRuntimeLive::connect).
-    #[error("dist connect failed: {0}")]
-    Connect(#[source] DistBlockingError),
-
-    /// Mid-call control-plane error from the underlying [`Adapter`].
-    ///
-    /// [`Adapter`]: crate::Adapter
-    #[error("control-plane adapter failed: {0}")]
-    Adapter(#[source] Box<dyn StdError + Send + Sync>),
-
+pub enum AppRuntimeError {
     /// RPC reply was an unexpected shape (e.g. `{badrpc, {EXIT, _}}` from
     /// a `badarg` for an unknown or unsupported key).
     #[error("unexpected reply to {call}: {term:?}")]
@@ -133,25 +135,11 @@ pub enum AppRuntimeLiveError {
     /// `creation == 0`, which the wire layer never produces).
     #[error("rpc encode failed: {0}")]
     RpcEncode(#[source] RpcEncodeError),
-
-    /// Round-trip exceeded the per-call timeout.
-    #[error("rpc round-trip timed out for {call}")]
-    RpcTimeout {
-        /// The remote call we were waiting for.
-        call: &'static str,
-    },
-
-    /// Dist channel closed before the reply arrived.
-    #[error("dist channel went down before {call} completed")]
-    NodeDown {
-        /// The remote call we were waiting for.
-        call: &'static str,
-    },
 }
 
-impl From<RpcEncodeError> for AppRuntimeLiveError {
+impl From<RpcEncodeError> for AppRuntimeError {
     fn from(e: RpcEncodeError) -> Self {
-        AppRuntimeLiveError::RpcEncode(e)
+        AppRuntimeError::RpcEncode(e)
     }
 }
 
@@ -170,7 +158,7 @@ mod tests {
 
     #[test]
     fn unexpected_reply_displays_call_name() {
-        let err = AppRuntimeLiveError::UnexpectedReply {
+        let err = AppRuntimeError::UnexpectedReply {
             call: "application:which_applications",
             term: Box::new(Term::Atom(known_atom("nope"))),
         };
@@ -180,7 +168,7 @@ mod tests {
 
     #[test]
     fn decode_key_which_applications_displays() {
-        let err = AppRuntimeLiveError::DecodeKey {
+        let err = AppRuntimeError::DecodeKey {
             call: "application:which_applications",
             key: ErrorKey::WhichApplications,
             got: TermDescription::Atom("garbage".to_owned()),
@@ -192,7 +180,7 @@ mod tests {
 
     #[test]
     fn decode_key_get_all_key_displays_variant() {
-        let err = AppRuntimeLiveError::DecodeKey {
+        let err = AppRuntimeError::DecodeKey {
             call: "application:get_all_key",
             key: ErrorKey::GetAllKey(ApplicationKey::Vsn),
             got: TermDescription::Integer(42),
@@ -204,7 +192,7 @@ mod tests {
 
     #[test]
     fn decode_key_get_all_key_shape_displays() {
-        let err = AppRuntimeLiveError::DecodeKey {
+        let err = AppRuntimeError::DecodeKey {
             call: "application:get_all_key",
             key: ErrorKey::GetAllKeyShape,
             got: TermDescription::List,
@@ -215,7 +203,7 @@ mod tests {
 
     #[test]
     fn decode_key_get_application_displays() {
-        let err = AppRuntimeLiveError::DecodeKey {
+        let err = AppRuntimeError::DecodeKey {
             call: "application:get_application",
             key: ErrorKey::GetApplication,
             got: TermDescription::Tuple(3),
@@ -226,7 +214,7 @@ mod tests {
 
     #[test]
     fn decode_key_get_key_displays_variant() {
-        let err = AppRuntimeLiveError::DecodeKey {
+        let err = AppRuntimeError::DecodeKey {
             call: "application:get_key",
             key: ErrorKey::GetKey(ApplicationKey::MaxP),
             got: TermDescription::OtherShape,
@@ -238,39 +226,8 @@ mod tests {
     #[test]
     fn rpc_encode_from_impl() {
         let inner = RpcEncodeError::InvalidLocalCreation { creation: 0 };
-        let err = AppRuntimeLiveError::from(inner);
-        assert!(matches!(err, AppRuntimeLiveError::RpcEncode(_)));
-    }
-
-    #[test]
-    fn rpc_timeout_displays_call_name() {
-        let err = AppRuntimeLiveError::RpcTimeout {
-            call: "application:get_key",
-        };
-        assert!(err.to_string().contains("application:get_key"));
-    }
-
-    #[test]
-    fn node_down_displays_call_name() {
-        let err = AppRuntimeLiveError::NodeDown {
-            call: "application:get_all_env",
-        };
-        assert!(err.to_string().contains("application:get_all_env"));
-    }
-
-    #[test]
-    fn adapter_error_wraps_box() {
-        #[derive(Debug)]
-        struct MockErr;
-        impl std::fmt::Display for MockErr {
-            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                write!(f, "mock adapter failure")
-            }
-        }
-        impl std::error::Error for MockErr {}
-
-        let err = AppRuntimeLiveError::Adapter(Box::new(MockErr));
-        assert!(err.to_string().contains("mock adapter failure"));
+        let err = AppRuntimeError::from(inner);
+        assert!(matches!(err, AppRuntimeError::RpcEncode(_)));
     }
 
     #[test]

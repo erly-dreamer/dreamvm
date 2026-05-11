@@ -18,9 +18,9 @@ rizer-etf = { path = "../rizer-etf" }
 rizer-erldist = { path = "../rizer-erldist" }
 rizer-rpc = { path = "../rizer-rpc" }
 rizer-erldist-blocking = { path = "../rizer-erldist-blocking", optional = true }
-# Live-wrapper crates whose encoders + decoders this crate's submodules
-# delegate to. Sans-io subset is reachable via each wrapper's `_internals`
-# module; the wrappers' own I/O surfaces are unused here.
+# Sans-io codec crates (ADR 0017 pairs) this crate's submodules delegate to
+# for their wire shapes. The codec siblings live at layer 4 -- no I/O dep
+# bleeds in here.
 rizer-app-runtime = { path = "../rizer-app-runtime" }
 
 [features]

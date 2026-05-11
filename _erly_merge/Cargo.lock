@@ -1135,6 +1135,18 @@ dependencies = [
 name = "rizer-app-runtime"
 version = "0.0.0"
 dependencies = [
+ "rizer-erldist",
+ "rizer-etf",
+ "rizer-rpc",
+ "rizer-symbols",
+ "thiserror",
+]
+
+[[package]]
+name = "rizer-app-runtime-live"
+version = "0.0.0"
+dependencies = [
+ "rizer-app-runtime",
  "rizer-epmd-blocking",
  "rizer-erldist",
  "rizer-erldist-blocking",

@@ -3,7 +3,10 @@
 //! Verifies that each encoder produces the correct `(module, function, args)`
 //! `RpcEnvelope`. The args list is decoded to confirm element shape.
 
-use rizer_app_runtime::{_internals::*, ApplicationKey};
+use rizer_app_runtime::{
+    ApplicationKey, encode_get_all_env_call, encode_get_all_key_call, encode_get_application_call,
+    encode_get_key_call, encode_which_applications_call,
+};
 use rizer_etf::Term;
 use rizer_symbols::{Atom, Pid};
 
