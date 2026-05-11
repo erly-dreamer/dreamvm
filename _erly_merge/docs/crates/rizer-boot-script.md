@@ -1,6 +1,6 @@
 # rizer-boot-script
 
-Status: candidate
+Status: ready
 Release: v0.1
 Layer: 2 (depends on `rizer-symbols`, `rizer-etf`)
 

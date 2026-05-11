@@ -181,7 +181,7 @@ Tiny crate (a single file's worth). Justified because it has two
 distinct consumers and centralising the path / permission rules
 prevents drift.
 
-### `rizer-boot-script` (candidate)
+### `rizer-boot-script` (v0.1 ready)
 
 `.boot` files are ETF-encoded
 `{script, {Name, Vsn}, Instructions}` where `Instructions` is
@@ -1229,7 +1229,7 @@ crates. See that section for scope and consumer profiles.
 | `rizer-beam-format`            | 2    | 2     | ready (v0.1) |
 | `rizer-erl-ast`                | 2    | 2     | ready (v0.1) |
 | `rizer-cookie`                 | 2    | 2     | ready (v0.1) |
-| `rizer-boot-script`            | 2    | 2     | candidate   |
+| `rizer-boot-script`            | 2    | 2     | ready (v0.1) |
 | `rizer-epmd`                   | 3    | 3     | ready (v0.1) |
 | `rizer-erldist`                | 4    | 3     | ready (v0.1) |
 | `rizer-rpc`                    | 4    | 3     | ready (v0.1) |
@@ -1257,7 +1257,7 @@ crates. See that section for scope and consumer profiles.
 | `rizer-elixir-ast`             | 3    | 8     | anticipated |
 | `rizer-project-lock`           | 4    | 8     | anticipated |
 | `rizer-crashdump`              | 3    | 7.5   | ready (v0.1)                |
-| `rizer-crashdump-resolver`     | 4    | 7.5   | candidate   |
+| `rizer-crashdump-resolver`     | 4    | 7.5   | ready (v0.1)                |
 | `rizer-crashdump-diff`         | 4    | 7.5   | ready (v0.1)                |
 | `rizer-crashdump-trigger`      | 5    | 9.5   | candidate   |
 | `rizer-trace-events`           | 3    | 9     | ready (v0.1) |

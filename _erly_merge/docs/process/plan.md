@@ -32,54 +32,54 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-Next chunk is `rizer-boot-script` (Phase 2 foundation
-crate; candidate row at line 184 of `02-roadmap.md`).
-`.boot` files are ETF-encoded `{script, {Name, Vsn},
-Instructions}` where `Instructions` is a typed list of
-`apply`, `primLoad`, `kernelProcess`, `progress`, etc.
-The load-time program the BEAM emulator executes; pairs
-naturally with the existing release-toolkit cluster
-(`rizer-release`, `rizer-relup`, `rizer-appup` generate
-boot scripts; this reads them). Foundation-tier shape:
-parser + typed instruction enum + round-trip property
-tests against fixtures generated from
-`systools:make_script/1,2`. Likely consumers: release
-validators, hot-swap orchestrators, custom bootloader
-builders. **Deps:** `rizer-etf`, `rizer-symbols` (both
-shipped). No external blocker.
+Next chunk is `rizer-behaviours` (Phase 8 anticipated;
+roadmap narrative at line 560 of `02-roadmap.md`). OTP
+standard behaviour analysis: given a module's abstract
+forms (from `rizer-erl-ast`), identify which behaviour it
+declares (gen_server / gen_statem / gen_event /
+supervisor / application), then validate the
+implementation against the canonical callback surface --
+all required callbacks present, arities correct, optional
+callbacks identified. Reference: the `-callback`
+attributes on each behaviour module in OTP stdlib.
+**Deps:** `rizer-erl-ast`, `rizer-spec` (both shipped).
+**Consumer profile:** linters, doc generators that show
+callback coverage, `rizer-hcr-safety` (knows whether a
+`code_change` callback is present).
 
 Picked over the two remaining phase-9.5 candidates
-(`rizer-anchor`, `rizer-crashdump-trigger`) because both
-of those have explicit unblock triggers documented in
-*Up next*: anchor needs a second consumer to earn its
-place ("one consumer is a costume, two is a primitive"),
-and crashdump-trigger is parked pending design
-conversation about peer crashdump retrieval channel.
-boot-script has no such blocker and closes a long-standing
-format-coverage gap.
+(`rizer-anchor`, `rizer-crashdump-trigger`, both blocked
+on triggers) and over the multi-week `rizer-beam-disasm`
+chunk. Phase 8 work earns its turn now -- analysis
+foundations consume the format readers we just rounded
+out with `rizer-boot-script`.
 
 ## Last completed
 
-**`rizer-sys` + `rizer-sys-live` shipped (ADR 0017 pair).**
-Closes the gen_server-callback-process probing gap left by
-the eight prior BIF-query pairs (registries: supervisor /
-pg / global / persistent_term; VM state: process-info /
-system-info / app-runtime / net-kernel; this one: the
-gen_server inhabitants themselves). Four BIFs:
-`sys:get_status/1` (status tuple, items list decoded
-positionally per `sys:get_status/5` construction),
-`sys:get_state/1` (bare callback state, opaque Term),
-`sys:log/2` (typed `LogFlag` + `LogReply` enums covering
-all five flag values), `sys:statistics/2` (typed
-`StatisticsFlag` + `StatisticsReply` + `Statistics` struct
-with five guaranteed counter keys). Fresh-eyes review
-surfaced three BLOCKERs (LogFlag::OnLast u32 silent
-truncation to i32 -> NonZeroU32 + try_from with rationale;
-scope-doc divergence on `Stats(Box<Statistics>)`; realotp
-DoD claim about non-empty pdict/debug/misc that test
-didn't assert) and one POLISH (realotp `log(Get)` mental
-model -- only Events ever, never Ok). All landed in the
-consolidated fix sweep.
+**`rizer-boot-script` shipped (Phase 2 foundation crate).**
+Typed reader for `.boot` files: ETF-encoded
+`{script, {Name, Vsn}, Instructions}` with seven
+instruction variants matching `init.erl::eval_script/2`'s
+closed set (preLoaded / progress / path / primLoad /
+kernel_load_completed / kernelProcess / apply). Two
+entry-point pairs (`parse_bytes` + `from_term` for input,
+`encode_bytes` + `to_term` for output) plus a typed
+`BootScriptError` and a closed `Instruction` enum.
+Real-fixture corpus: two committed OTP bootstrap `.boot`
+files (`start.boot`, `no_dot_erlang.boot`) -- the third
+candidate (`start_clean.boot`) turned out byte-identical
+to `start.boot` at OTP 29 (Makefile install-time rename
+of the same `start_clean.rel.src` source), surfaced by
+the fresh-eyes review and dropped from the corpus.
+Review also caught a dead `BadAtom` error variant
+(unreachable; deleted per pre-1.0 simplicity discipline)
+and a silent-truncation trap in a test helper. Pairs
+with the release toolkit (`rizer-release`, `rizer-relup`,
+`rizer-appup` generate; this reads).
+
+Drive-by during status flip: `rizer-crashdump-resolver`
+at-a-glance row was stale (`candidate`); flipped to
+`ready (v0.1)` to match the scope doc and narrative.
 
 ## Up next
 
@@ -235,8 +235,12 @@ questions are not duplicated here.
 
 ## Recent discoveries
 
-(empty -- the rizer-sys pair's review findings (3 BLOCKERs
-+ 1 POLISH) all landed in the consolidated fix sweep.
-NonZeroU32 is now the project's idiom for OTP `pos_integer()`
-flag arguments; the rationale is captured in the rizer-sys
-scope doc's *Notes on design choices*.)
+(empty -- the rizer-boot-script review findings
+(3 BLOCKERs + 1 POLISH) all landed in the consolidated
+fix sweep. The byte-identity of `start.boot` and
+`start_clean.boot` at OTP 29 is now documented in the
+rizer-boot-script scope doc's real-fixture-corpus bullet
+with the OTP Makefile root cause; "two fixtures, not
+three" is the v0.1 baseline, with a third constructed
+fixture earning its place when a tool builder surfaces
+the need.)
