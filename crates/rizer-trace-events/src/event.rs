@@ -17,6 +17,22 @@ pub enum TraceEvent {
     SeqTrace(SeqTraceMessage),
 }
 
+impl TraceEvent {
+    /// Programmatic constructor for test harnesses and simulators.
+    /// Wraps a [`TraceMessage`] in [`TraceEvent::Trace`].
+    /// For parsed data use [`crate::parse_event`] / [`crate::events`].
+    pub fn trace(message: TraceMessage) -> Self {
+        TraceEvent::Trace(message)
+    }
+
+    /// Programmatic constructor for test harnesses and simulators.
+    /// Wraps a [`SeqTraceMessage`] in [`TraceEvent::SeqTrace`].
+    /// For parsed data use [`crate::parse_event`] / [`crate::events`].
+    pub fn seq_trace(message: SeqTraceMessage) -> Self {
+        TraceEvent::SeqTrace(message)
+    }
+}
+
 /// A normal `{trace, ...}` or `{trace_ts, ...}` message.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -29,6 +45,19 @@ pub struct TraceMessage {
     pub event: TraceEventKind,
 }
 
+impl TraceMessage {
+    /// Programmatic constructor for test harnesses and simulators.
+    /// No validation; structural shape only.
+    /// For parsed data use [`crate::parse_event`] / [`crate::events`].
+    pub fn new(tracee: Tracee, event: TraceEventKind, timestamp: Option<Timestamp>) -> Self {
+        Self {
+            tracee,
+            timestamp,
+            event,
+        }
+    }
+}
+
 /// A `{seq_trace, Label, SeqInfo}` or `{seq_trace, Label, SeqInfo, Timestamp}`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -39,6 +68,19 @@ pub struct SeqTraceMessage {
     pub timestamp: Option<Timestamp>,
     /// The sequential trace info payload.
     pub info: SeqTraceInfo,
+}
+
+impl SeqTraceMessage {
+    /// Programmatic constructor for test harnesses and simulators.
+    /// No validation; structural shape only.
+    /// For parsed data use [`crate::parse_event`] / [`crate::events`].
+    pub fn new(label: SeqLabel, info: SeqTraceInfo, timestamp: Option<Timestamp>) -> Self {
+        Self {
+            label,
+            timestamp,
+            info,
+        }
+    }
 }
 
 /// Either a process pid or a port.

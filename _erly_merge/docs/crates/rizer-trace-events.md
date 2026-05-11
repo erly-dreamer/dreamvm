@@ -777,6 +777,13 @@ where all events share the same unit). Conversion helpers:
   `NativeMonotonic`. Derives `Hash, PartialOrd, Ord`; `serde` feature
   adds `Serialize, Deserialize`.
 
+Programmatic constructors for test harnesses and simulators (no
+validation; for parsed data use `parse_event` / `events`):
+- `TraceEvent::trace(message: TraceMessage) -> Self`
+- `TraceEvent::seq_trace(message: SeqTraceMessage) -> Self`
+- `TraceMessage::new(tracee: Tracee, event: TraceEventKind, timestamp: Option<Timestamp>) -> Self`
+- `SeqTraceMessage::new(label: SeqLabel, info: SeqTraceInfo, timestamp: Option<Timestamp>) -> Self`
+
 ## Open questions
 
 1. **`SendTarget::RegisteredName` vs `SendTarget::Pid`

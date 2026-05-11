@@ -1060,3 +1060,95 @@ fn timestamp_unit_native_monotonic_returns_none() {
     );
     assert_eq!(TimestampUnit::NativeMonotonic.delta_to_nanoseconds(0), None);
 }
+
+// ---------------------------------------------------------------------------
+// Programmatic constructors: TraceEvent, TraceMessage, SeqTraceMessage
+// ---------------------------------------------------------------------------
+
+use rizer_trace_events::{
+    SeqEndpoint, SeqLabel, SeqSerial, SeqTraceInfo, SeqTraceMessage, TraceMessage,
+};
+
+fn make_tracee() -> rizer_trace_events::Tracee {
+    let node = Atom::from_str("nonode@nohost").unwrap();
+    rizer_trace_events::Tracee::Pid(Pid::new(node, 1, 0, 1))
+}
+
+#[test]
+fn trace_event_trace_constructor() {
+    let tracee = make_tracee();
+    let event = rizer_trace_events::TraceEventKind::Exit {
+        reason: Term::Atom(Atom::from_str("normal").unwrap()),
+    };
+    let msg = TraceMessage::new(tracee.clone(), event.clone(), None);
+    assert_eq!(msg.tracee, tracee);
+    assert_eq!(msg.timestamp, None);
+    assert!(matches!(
+        msg.event,
+        rizer_trace_events::TraceEventKind::Exit { .. }
+    ));
+
+    let ev = TraceEvent::trace(msg);
+    assert!(matches!(ev, TraceEvent::Trace(_)));
+}
+
+#[test]
+fn trace_event_trace_constructor_with_timestamp() {
+    let tracee = make_tracee();
+    let event = rizer_trace_events::TraceEventKind::Exit {
+        reason: Term::Atom(Atom::from_str("normal").unwrap()),
+    };
+    let ts = Timestamp::Monotonic(12345);
+    let msg = TraceMessage::new(tracee, event, Some(ts.clone()));
+    assert_eq!(msg.timestamp, Some(ts));
+}
+
+#[test]
+fn trace_event_seq_trace_constructor() {
+    let label = SeqLabel(42);
+    let serial = SeqSerial {
+        previous: 0,
+        current: 1,
+    };
+    let node = Atom::from_str("nonode@nohost").unwrap();
+    let from = SeqEndpoint::Pid(Pid::new(node.clone(), 1, 0, 1));
+    let to = SeqEndpoint::Pid(Pid::new(node, 2, 0, 1));
+    let msg_term = Term::Atom(Atom::from_str("hello").unwrap());
+    let info = SeqTraceInfo::Send {
+        serial,
+        from,
+        to,
+        message: msg_term,
+    };
+
+    let seq_msg = SeqTraceMessage::new(label.clone(), info, None);
+    assert_eq!(seq_msg.label, label);
+    assert_eq!(seq_msg.timestamp, None);
+    assert!(matches!(seq_msg.info, SeqTraceInfo::Send { .. }));
+
+    let ev = TraceEvent::seq_trace(seq_msg);
+    assert!(matches!(ev, TraceEvent::SeqTrace(_)));
+}
+
+#[test]
+fn seq_trace_message_new_with_timestamp() {
+    let label = SeqLabel(0);
+    let serial = SeqSerial {
+        previous: 5,
+        current: 6,
+    };
+    let node = Atom::from_str("nonode@nohost").unwrap();
+    let endpoint = SeqEndpoint::Pid(Pid::new(node, 1, 0, 1));
+    let info = SeqTraceInfo::Print {
+        serial,
+        from: endpoint,
+        info: Term::Atom(Atom::from_str("ok").unwrap()),
+    };
+    let ts = Timestamp::NowStyle {
+        mega_seconds: 1,
+        seconds: 2,
+        micro_seconds: 3,
+    };
+    let msg = SeqTraceMessage::new(label, info, Some(ts.clone()));
+    assert_eq!(msg.timestamp, Some(ts));
+}
