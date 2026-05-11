@@ -1,0 +1,227 @@
+//! Unit tests for `pg` BIF RPC reply decoding.
+//!
+//! Covers:
+//! - `which_groups` list: empty, non-empty (atoms + tuples), non-list shape.
+//! - `get_members` / `get_local_members` list: empty, pid elements, non-pid
+//!   elements, non-list shape.
+//! - Shared decoder: `parse_get_local_members_reply` is the same function as
+//!   `parse_get_members_reply` (re-export verified).
+//!
+//! Per ADR 0017's test-allocation discipline, decoder edge-case tests live
+//! in the codec crate and call `parse_*_reply` directly with hand-built
+//! `Term` values. Lifecycle, reply-envelope unwrapping, and real-OTP
+//! integration tests live in `rizer-pg-live`.
+
+use rizer_etf::Term;
+use rizer_otp_harness::mock::{atom, atom_term, proper_list};
+use rizer_pg::{
+    PgError, TermDescription, parse_get_local_members_reply, parse_get_members_reply,
+    parse_which_groups_reply,
+};
+use rizer_symbols::Pid;
+
+const WHICH_GROUPS: &str = "pg:which_groups";
+const GET_MEMBERS: &str = "pg:get_members";
+const GET_LOCAL_MEMBERS: &str = "pg:get_local_members";
+
+fn make_pid() -> Pid {
+    Pid::new(atom("nonode@nohost"), 0, 0, 1)
+}
+
+fn pid_term() -> Term {
+    Term::Pid(make_pid())
+}
+
+// ---------------------------------------------------------------------------
+// which_groups
+// ---------------------------------------------------------------------------
+
+#[test]
+fn which_groups_empty_list() {
+    let reply = Term::Nil;
+    let groups = parse_which_groups_reply(reply, WHICH_GROUPS).expect("which_groups");
+    assert!(groups.is_empty());
+}
+
+#[test]
+fn which_groups_atom_groups() {
+    let reply = proper_list(vec![atom_term("workers"), atom_term("managers")]);
+    let groups = parse_which_groups_reply(reply, WHICH_GROUPS).expect("which_groups");
+    assert_eq!(groups.len(), 2);
+    assert_eq!(groups[0], atom_term("workers"));
+    assert_eq!(groups[1], atom_term("managers"));
+}
+
+#[test]
+fn which_groups_tuple_group() {
+    // Groups are arbitrary terms; tuple groups are legal.
+    let tuple_group = Term::Tuple(vec![atom_term("shard"), Term::SmallInteger(1)]);
+    let reply = proper_list(vec![tuple_group.clone()]);
+    let groups = parse_which_groups_reply(reply, WHICH_GROUPS).expect("which_groups");
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0], tuple_group);
+}
+
+#[test]
+fn which_groups_preserves_order() {
+    let g1 = atom_term("alpha");
+    let g2 = atom_term("beta");
+    let g3 = Term::SmallInteger(99);
+    let reply = proper_list(vec![g1.clone(), g2.clone(), g3.clone()]);
+    let groups = parse_which_groups_reply(reply, WHICH_GROUPS).expect("which_groups");
+    assert_eq!(groups, vec![g1, g2, g3]);
+}
+
+#[test]
+fn which_groups_non_list_is_unexpected_reply() {
+    // {badrpc, nodedown} -- not a list at all.
+    let reply = Term::Tuple(vec![atom_term("badrpc"), atom_term("nodedown")]);
+    let err = parse_which_groups_reply(reply, WHICH_GROUPS).expect_err("should fail");
+    assert!(
+        matches!(err, PgError::UnexpectedReply { .. }),
+        "expected UnexpectedReply, got {err:?}"
+    );
+}
+
+#[test]
+fn which_groups_atom_non_list_is_unexpected_reply() {
+    let reply = atom_term("error");
+    let err = parse_which_groups_reply(reply, WHICH_GROUPS).expect_err("should fail");
+    assert!(matches!(err, PgError::UnexpectedReply { .. }));
+}
+
+// ---------------------------------------------------------------------------
+// get_members
+// ---------------------------------------------------------------------------
+
+#[test]
+fn get_members_empty_list() {
+    let reply = Term::Nil;
+    let pids = parse_get_members_reply(reply, GET_MEMBERS).expect("get_members");
+    assert!(pids.is_empty());
+}
+
+#[test]
+fn get_members_single_pid() {
+    let pid = make_pid();
+    let reply = proper_list(vec![Term::Pid(pid.clone())]);
+    let pids = parse_get_members_reply(reply, GET_MEMBERS).expect("get_members");
+    assert_eq!(pids.len(), 1);
+    assert_eq!(pids[0], pid);
+}
+
+#[test]
+fn get_members_multiple_pids() {
+    let p1 = make_pid();
+    let p2 = make_pid();
+    let reply = proper_list(vec![Term::Pid(p1.clone()), Term::Pid(p2.clone())]);
+    let pids = parse_get_members_reply(reply, GET_MEMBERS).expect("get_members");
+    assert_eq!(pids.len(), 2);
+}
+
+#[test]
+fn get_members_non_pid_element_is_decode_member() {
+    // A list containing an atom instead of a pid.
+    let reply = proper_list(vec![pid_term(), atom_term("not_a_pid")]);
+    let err = parse_get_members_reply(reply, GET_MEMBERS).expect_err("should fail");
+    assert!(
+        matches!(
+            err,
+            PgError::DecodeMember {
+                call: "pg:get_members",
+                ..
+            }
+        ),
+        "expected DecodeMember, got {err:?}"
+    );
+}
+
+#[test]
+fn get_members_non_list_is_unexpected_reply() {
+    let reply = atom_term("badrpc");
+    let err = parse_get_members_reply(reply, GET_MEMBERS).expect_err("should fail");
+    assert!(matches!(err, PgError::UnexpectedReply { .. }));
+}
+
+#[test]
+fn get_members_tuple_is_unexpected_reply() {
+    let reply = Term::Tuple(vec![atom_term("badrpc"), atom_term("nodedown")]);
+    let err = parse_get_members_reply(reply, GET_MEMBERS).expect_err("should fail");
+    assert!(
+        matches!(err, PgError::UnexpectedReply { .. }),
+        "expected UnexpectedReply for tuple shape, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// get_local_members -- shared decoder re-export
+// ---------------------------------------------------------------------------
+
+#[test]
+fn get_local_members_empty_list() {
+    let reply = Term::Nil;
+    let pids = parse_get_local_members_reply(reply, GET_LOCAL_MEMBERS).expect("get_local_members");
+    assert!(pids.is_empty());
+}
+
+#[test]
+fn get_local_members_single_pid() {
+    let pid = make_pid();
+    let reply = proper_list(vec![Term::Pid(pid.clone())]);
+    let pids = parse_get_local_members_reply(reply, GET_LOCAL_MEMBERS).expect("get_local_members");
+    assert_eq!(pids.len(), 1);
+    assert_eq!(pids[0], pid);
+}
+
+#[test]
+fn get_local_members_non_pid_is_decode_member() {
+    let reply = proper_list(vec![Term::SmallInteger(42)]);
+    let err = parse_get_local_members_reply(reply, GET_LOCAL_MEMBERS).expect_err("should fail");
+    assert!(
+        matches!(
+            err,
+            PgError::DecodeMember {
+                call: "pg:get_local_members",
+                ..
+            }
+        ),
+        "expected DecodeMember, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// TermDescription coverage (via DecodeMember paths)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn decode_member_description_for_atom() {
+    let reply = proper_list(vec![atom_term("not_a_pid")]);
+    let err = parse_get_members_reply(reply, GET_MEMBERS).expect_err("should fail");
+    if let PgError::DecodeMember { got, .. } = err {
+        assert!(matches!(got, TermDescription::Atom(_)));
+    } else {
+        panic!("expected DecodeMember");
+    }
+}
+
+#[test]
+fn decode_member_description_for_integer() {
+    let reply = proper_list(vec![Term::SmallInteger(99)]);
+    let err = parse_get_members_reply(reply, GET_MEMBERS).expect_err("should fail");
+    if let PgError::DecodeMember { got, .. } = err {
+        assert!(matches!(got, TermDescription::Integer(99)));
+    } else {
+        panic!("expected DecodeMember");
+    }
+}
+
+#[test]
+fn decode_member_description_for_tuple() {
+    let reply = proper_list(vec![Term::Tuple(vec![atom_term("a"), atom_term("b")])]);
+    let err = parse_get_members_reply(reply, GET_MEMBERS).expect_err("should fail");
+    if let PgError::DecodeMember { got, .. } = err {
+        assert!(matches!(got, TermDescription::Tuple(2)));
+    } else {
+        panic!("expected DecodeMember");
+    }
+}

@@ -29,6 +29,8 @@ members = [
     "crates/rizer-app-resource",
     "crates/rizer-app-runtime",
     "crates/rizer-app-runtime-live",
+    "crates/rizer-pg",
+    "crates/rizer-pg-live",
     "crates/rizer-crashdump",
     "crates/rizer-crashdump-resolver",
     "crates/rizer-crashdump-diff",

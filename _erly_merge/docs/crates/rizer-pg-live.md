@@ -1,0 +1,165 @@
+# rizer-pg-live
+
+Status: ready
+Release: v0.1
+Layer: 5 (depends on `rizer-pg`, `rizer-symbols`, `rizer-etf`,
+`rizer-rpc`, `rizer-erldist`, `rizer-erldist-blocking`)
+Peer-OTP: 26.0+ (inherits from `rizer-pg`)
+
+## What this crate is
+
+The live client half of ADR 0017's sans-io / -live pair for the
+OTP `pg` process-groups module. Pairs with `rizer-pg` (the
+sans-io codec, layer 4); this crate owns the
+connection-driving wrapper:
+
+- `PgLive<A: Adapter>` -- a connection-owning client generic
+  over the `rizer-erldist-blocking::Adapter` trait.
+- `PgLive::connect(local, peer, cookie, options)` -- performs
+  the EPMD lookup + dist handshake + local-caller synthesis,
+  returning a ready-to-use client.
+- Three typed methods, one per BIF (`which_groups`,
+  `get_members`, `get_local_members`), each of which encodes
+  its arguments via the sans-io sibling's encoder, drives the
+  RPC round trip, and decodes the reply via the sibling's
+  decoder.
+- `PgLiveError` -- the live error type, with seven variants
+  covering both codec-side failures (re-surfaced via
+  `From<PgError>`) and live-only failures (`Connect`,
+  `Adapter`, `RpcTimeout`, `NodeDown`).
+
+Per ADR 0017, the sans-io codec is `rizer-pg`. Tool builders
+that want only the encoders / decoders without the I/O stack
+compose against that crate directly.
+
+Reference: `lib/kernel/src/pg.erl`.
+
+## Scope
+
+This crate adds nothing to the BIF family that `rizer-pg` does
+not already cover -- it is the I/O adapter for the codec, no
+more. The full BIF coverage, behavioural guarantees, type
+rationale, performance budget, test strategy, and design notes
+live in `docs/crates/rizer-pg.md`. The shared content is
+deliberately not duplicated here: the codec doc is the
+authority.
+
+What this crate adds on top of the codec:
+
+- The `PgLive` type and its `connect` constructor.
+- The three live methods that drive each BIF round trip
+  through an `Adapter`.
+- The four live-only `PgLiveError` variants.
+- `From<PgError> for PgLiveError` so codec errors flatten
+  naturally into the live error during `?` propagation.
+
+The live methods take their scope and group arguments through
+the codec's wire shape: scopes are atoms, groups are arbitrary
+`Term`. Consumers calling against the default scope use
+`rizer_pg::default_scope()` (re-exported from this crate).
+
+## Out of scope
+
+### Out of domain
+
+- **Sans-io codec.** Encoders, decoders, typed shapes, and the
+  codec error type all live in `rizer-pg`. Adding any of those
+  here would re-introduce the conflation ADR 0017 split apart.
+- **Wire-format hardening / DoS resistance.** Per the trust
+  model: this crate trusts its peer is cookie-authenticated.
+  Adversarial-input handling is not a goal.
+
+### Deferred (with engineering reason)
+
+- **Async drive loop.** The `Adapter` trait is generic over
+  blocking-vs-async; a future async backend would land as a
+  sibling adapter (e.g. via a `rizer-erldist-tokio` adapter
+  crate). *Engineering reason:* a consumer profile that needs
+  non-blocking I/O has not surfaced. The blocking shape is
+  sufficient for the cluster-toolkit consumers; deferred until
+  a long-running server-style consumer surfaces.
+
+## Definition of done for v0.1
+
+- The three methods (`which_groups`, `get_members`,
+  `get_local_members`) work end-to-end against a real OTP node
+  (realotp integration test).
+- Mock-adapter lifecycle tests confirm: reentrant in sequence,
+  no extra envelopes on drop, connection remains usable after
+  a decoder error.
+- Reply-unwrapping tests cover the happy and malformed paths
+  for each BIF.
+- `From<PgError>` flattens each codec variant into the matching
+  live variant.
+- All five workspace gates green.
+- Scope-doc Status = `ready`, table row + ADR 0017 reference
+  in `02-roadmap.md`.
+
+## Trust model
+
+Inherits from `rizer-erldist-blocking`'s peer model: the peer
+has presented a valid cookie at handshake time. Same posture
+as the rest of the phase-9.5 live family.
+
+## Performance budget
+
+Per-call overhead dominated by the underlying RPC round trip
+(sub-millisecond on loopback, tens of milliseconds on a typical
+LAN). Crate-local work -- envelope construction (sans-io
+sibling) + decode (sans-io sibling) + drive loop (this crate)
+-- is microseconds. Benchmarks not earned (deferred-with-
+trigger per ADR 0015: trigger is a workload that issues
+thousands of pg queries per second).
+
+## Test strategy
+
+- **Mock-adapter unit / lifecycle tests** (`tests/lifecycle.rs`,
+  `tests/reply_unwrapping.rs`): drive each live method through
+  `rizer_otp_harness::mock::MockAdapter` with canned replies;
+  assert lifecycle invariants and reply-shape envelopes. Pure
+  decoder edge-cases live next to the codec in
+  `rizer-pg::tests::decoding`; this crate covers the
+  live-driven surface.
+- **Real-OTP integration test** (`tests/realotp.rs`, `#[ignore]`
+  by default): runs the three BIFs end-to-end against an
+  ephemeral `erl` node from `rizer-otp-harness::OtpFixture`.
+  The default `pg` scope is started by the kernel app
+  (`start_pg` setting in `OtpNodeSpec`'s default args). The
+  test joins a transient process into a known group via
+  `erpc:call(Node, pg, join, [...])`, queries
+  `which_groups` / `get_members` / `get_local_members`, and
+  asserts the expected shape. Per ADR 0016, no separate
+  oracle file; the codec sibling's pure-function tests pin
+  the wire shape.
+
+## Runtime stance
+
+`!Send` (the underlying `DistConnection` is `!Send`); `!Sync`
+(one consumer per connection). Match the rest of the phase-9.5
+live family.
+
+## Open questions
+
+1. **Connection re-use across multiple `XLive` families.** A
+   tool builder driving cluster-style queries across multiple
+   BIF families currently builds one `XLive` per family. A
+   shared-connection abstraction earns its place when a
+   consumer surfaces multi-wrapper composition; not earned at
+   v0.1.
+
+## Notes on design choices
+
+- **Connection-owning, not borrowing.** Same call as the rest
+  of the phase-9.5 live family. v0.1 keeps the connection-
+  owning shape for symmetry; a borrowed-connection abstraction
+  earns its place when a consumer surfaces.
+  `rizer-cluster::Session<'a, A>` is the borrowed-adapter
+  alternative for that consumer profile; the two shapes are
+  first-class and coexist.
+- **Error wrapping over flattening.** `PgLiveError` has its
+  own variants (`UnexpectedReply`, `DecodeMember`, `RpcEncode`)
+  that mirror the codec's `PgError` rather than carrying a
+  `Codec(PgError)` wrapper. `From<PgError>` flattens at the
+  boundary so call sites use `?` naturally. Per ADR 0017's
+  API-stability commitment, the shape matches the rest of
+  the phase-9.5 live family.

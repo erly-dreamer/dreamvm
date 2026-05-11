@@ -1,0 +1,330 @@
+# rizer-pg
+
+Status: ready (ADR 0017 pair)
+Release: v0.1
+Layer: 4 (depends on `rizer-symbols`, `rizer-etf`, `rizer-rpc`,
+`rizer-erldist`)
+Peer-OTP: 26.0+ (per `docs/stewardship/peer-otp-range.md` default;
+the `pg` module itself is OTP-23+, so no older-version asymmetry
+within our supported range)
+
+## What this crate is
+
+The sans-io codec for the query-only surface of the OTP `pg`
+process-groups module:
+
+- `pg:which_groups/0,1` -- list of currently-known non-empty
+  groups in a scope.
+- `pg:get_members/1,2` -- list of pids in a group (across the
+  cluster, per the scope's overlay view).
+- `pg:get_local_members/1,2` -- list of pids in a group running
+  on the peer node specifically.
+
+The arity-0 and arity-1 forms differ only in the default-scope
+shortcut on the BEAM side (default scope atom is `pg`). This
+crate always encodes the explicit `(Scope, ...)` form and
+exposes a `default_scope()` helper for the atom `pg`; the
+no-scope shortcut adds no expressive power on the wire.
+
+This crate owns the wire encoders, the reply decoders, the
+typed reply shapes, and the codec error type. Pure functions
+over `rizer_etf::Term`; no I/O, no connection management, no
+`Adapter`.
+
+Two consumer profiles compose against this surface:
+
+- **Live**: `rizer-pg-live::PgLive` owns a
+  `rizer-erldist-blocking` adapter, calls these encoders, drives
+  the RPC round trip, and feeds the reply through these
+  decoders. Tool builders that want a synchronous client use
+  that crate.
+- **Sans-io**: `rizer-cluster` may delegate to these encoders +
+  a `ReplyParser` wrapped around these decoders when the
+  cluster session earns process-groups verbs. Tool builders
+  that need to multiplex RPC with other dist traffic use that
+  path. Not wired at v0.1 -- the codec ships ready for that
+  delegation when cluster's surface widens.
+
+ADR 0017 is the sans-io / -live split this crate follows: each
+phase-9.5 BIF-query wrapper ships as a codec at layer 4 + a
+live client at layer 5.
+
+References:
+
+- `~/github/erlang/otp/lib/kernel/src/pg.erl`:
+  - `which_groups/0,1` spec lines 403-413
+  - `get_members/1,2` spec lines 357-375
+  - `get_local_members/1,2` spec lines 380-398
+  - Group / scope type definitions lines 167-169
+  - Default scope macro line 180 (`?DEFAULT_SCOPE` = `?MODULE`)
+- `~/github/erlang/otp/lib/kernel/doc/references/pg.md` --
+  canonical module documentation.
+
+## Scope
+
+### Crate-wide shape
+
+```text
+// Encoders -- one per BIF. Each returns an RpcEnvelope that the
+// caller hands to rizer_rpc::Rpc::call. Scope is always
+// supplied explicitly; the default is exposed as default_scope().
+pub fn encode_which_groups_call(scope: Atom) -> RpcEnvelope;
+pub fn encode_get_members_call(scope: Atom, group: Term) -> RpcEnvelope;
+pub fn encode_get_local_members_call(scope: Atom, group: Term) -> RpcEnvelope;
+
+pub struct RpcEnvelope {
+    pub module: Atom,
+    pub function: Atom,
+    pub args: Term,            // proper list or Nil
+    pub label: &'static str,   // diagnostic; not on the wire
+}
+
+// Decoders -- one per reply shape.
+pub fn parse_which_groups_reply(
+    term: Term, call: &'static str,
+) -> Result<Vec<Term>, PgError>;
+
+pub fn parse_get_members_reply(
+    term: Term, call: &'static str,
+) -> Result<Vec<Pid>, PgError>;
+
+// `get_local_members` shares the wire shape with `get_members`;
+// the same decoder serves both. The crate re-exports it under
+// a discoverable name and the encoder distinguishes the call
+// at the wire level.
+pub use parse_get_members_reply as parse_get_local_members_reply;
+
+// The default-scope atom. `Atom::from_utf8("pg")` is the
+// statically-known scope name; this helper centralises it.
+pub fn default_scope() -> Atom;
+```
+
+### Group representation
+
+`group() :: term()` per the OTP type definition. Groups are
+arbitrary Erlang terms -- usually atoms in practice, but any
+term is legal (tuples, integers, binaries). Encoders take
+`Term` directly so the consumer is not lossy about non-atom
+groups; decoders return `Vec<Term>` from `which_groups`.
+
+Consumers that statically know their groups are atoms can call
+`Term::Atom(...)` at the call site without an intermediate
+type. Closed-typing groups as `Atom` here would force atoms-
+only consumers and reject the long tail; an open `Group` enum
+adds no value over `Term`.
+
+### Error type
+
+```text
+pub enum PgError {
+    UnexpectedReply { call: &'static str, term: Box<Term> },
+    DecodeMember {
+        call: &'static str,
+        got: TermDescription,
+    },
+    RpcEncode(RpcEncodeError),
+}
+```
+
+The live wrapping (`rizer-pg-live::PgLiveError`) re-surfaces
+these three variants verbatim and adds four live-only variants
+(`Connect`, `Adapter`, `RpcTimeout`, `NodeDown`).
+`From<PgError> for PgLiveError` lets live methods
+`?`-propagate.
+
+`UnexpectedReply` fires when the reply is not a proper list at
+all (e.g. `{badrpc, _}` from an unknown scope causing a server
+crash on older OTP, or a malformed envelope).
+`DecodeMember` fires when an element of the member list is not
+a `Pid`. Neither is expected from a healthy peer.
+
+`RpcEncode` is theoretically reachable only when `Rpc::call`
+rejects a `creation == 0` local-caller identity, which the wire
+layer never produces (ADR 0012). Stays in the enum for
+type-system honesty.
+
+### Behavioural guarantees
+
+1. **Pure functions.** Encoders and decoders are pure; same
+   input always produces same output. No interior mutability,
+   no I/O, no `Adapter` state.
+2. **`which_groups` reply passes through verbatim.** OTP's
+   local-side updates delete the ETS row when membership
+   drops to empty (`pg.erl` lines 478-479), so in
+   single-node use every returned group has at least one
+   member. In multi-node use the non-local update branch
+   (`pg.erl` lines 518-526) does not perform the same empty
+   check; a remote node removing its last member can leave a
+   transient `{Group, [], LocalPids}` row in the ETS table
+   until the next local update. `which_groups` returns
+   whatever rows the ETS match yields; the decoder does not
+   filter. Consumers that need a hard non-empty guarantee
+   cross-check `get_members(Scope, Group)` and treat an empty
+   reply as "group not really present" themselves.
+3. **Unknown scope / empty table -> `Ok(vec![])`.**
+   `get_members` and `get_local_members` catch the ETS
+   `badarg` server-side and reply `[]` even when the scope
+   table does not exist (per `pg.erl` lines 369-375). The
+   decoder treats an empty list as a valid empty reply, not an
+   error.
+4. **Group terms preserved verbatim.** `parse_which_groups_reply`
+   returns `Vec<Term>` without any normalisation -- atoms stay
+   atoms, tuples stay tuples, etc.
+5. **Order is whatever OTP returns.** `pg.erl` documents both
+   `which_groups` and `get_members` as returning processes /
+   groups "in no specific order"; consumers that need a stable
+   ordering sort at the call site.
+
+## Out of scope
+
+### Out of domain
+
+- **Live drive loop.** `PgLive`, `connect`, `peer`, `close`, and
+  the four live-only error variants live in `rizer-pg-live`.
+  ADR 0017 split that surface out so the sans-io property is
+  preserved by construction.
+- **Mutating `pg` operations.** `join/2,3`, `leave/2,3`,
+  `start/1`, `start_link/0,1` are mutating operations that
+  change cluster-wide group membership. This is a *runtime-
+  only-query* crate; mutating membership belongs to a
+  `rizer-pg-control` sibling earned by a consumer profile
+  (deploy automation, controlled fan-out) that does not yet
+  exist.
+- **Subscriptions (`monitor_scope`, `monitor`, `demonitor`).**
+  These return a `reference()` and start sending
+  `{Ref, join|leave, Group, Pids}` messages to the calling
+  process. The wire shape is point-query plus an asynchronous
+  message stream; supporting it requires a different I/O model
+  than the BIF-call envelopes the rest of phase 9.5 follows.
+  Belongs in a future `rizer-pg-monitor` (or a unified
+  `rizer-monitors` if other monitor flavours surface), earned
+  by a consumer profile that wants live group-change
+  notifications without polling.
+- **`which_local_groups/0,1`.** Marked `-doc false` /
+  `@private` in `pg.erl` (lines 416-426). OTP treats this as
+  an internal API; out of domain for a toolbox crate.
+- **`data_publisher` callbacks.** `version/0`,
+  `init_global_view/2`, `update_local_data/2`, etc. (lines
+  151-164) are internal `data_publisher` machinery, not part
+  of the public `pg` API.
+- **`pg2` legacy module.** `pg2` was the OTP-22-and-earlier
+  process-groups module, deprecated in OTP-23 and removed in
+  OTP-27. Out of domain for our supported OTP-26+ range.
+- **Salsa, async, logging.** ADRs 0002 / 0003 / foundation
+  rule. Sans-io foundation tier; no runtime, no log calls.
+
+### Deferred (with engineering reason)
+
+- **`SortedMembers` typed shape.** `get_members` returns pids
+  in arbitrary order; a typed wrapper that sorted on decode
+  would help cluster diff workflows. *Engineering reason:*
+  sort key is consumer-specific (by node, by pid, by group
+  membership); pre-sorting in the decoder would force every
+  consumer to re-sort. Lands when a consumer's preferred sort
+  order is the obvious default.
+
+## Definition of done for v0.1
+
+- All three encoders return correctly-shaped `RpcEnvelope`s per
+  the OTP source citations above.
+- All three decoders implemented (two distinct shapes -- the
+  member-list decoder is re-exported under both names since
+  the wire shape is identical).
+- `default_scope()` exposed and verified to round-trip with the
+  OTP literal atom `pg`.
+- Encoder unit tests pin the module / function / args shape
+  (`tests/encoding.rs`).
+- Decoder unit tests cover happy + malformed paths
+  (`tests/decoding.rs`).
+- Real-fixture / differential oracle: live-side integration
+  tests in `rizer-pg-live::tests::realotp` validate the
+  end-to-end shape against an OTP node; per ADR 0016 the codec
+  itself does not need a separate committed-oracle file at v0.1.
+- Layer 4 entry in `crates/xtask/src/main.rs::layer_map`;
+  same-layer DAG over `rizer-rpc` and `rizer-erldist` per
+  ADR 0009.
+- All five workspace gates green.
+- Scope-doc Status set to `ready` (Release: v0.1); roadmap
+  at-a-glance row reflects the post-split pair and ADR 0017
+  reference.
+
+## Trust model
+
+Per-format crate tier. The decoders trust their input is the
+bytes of a real OTP reply (delivered by an authenticated peer,
+via a verified-cookie dist channel). Malformed bytes surface
+as `PgError::UnexpectedReply` or `PgError::DecodeMember`, not
+panics. No DoS hardening, no adversarial-input expectations.
+
+## Performance budget
+
+- **Workload.** Encoder + decoder calls are microseconds of
+  work each; live consumers serialise many calls per session
+  but the BIF round-trip dominates total cost. `get_members`
+  on a process-heavy group still returns a few KB of pids per
+  KLOC; decoding cost stays linear in the wire size.
+- **Budget.** "Don't be embarrassing." No bench earned.
+- **Benchmarks.** Deferred-with-trigger per ADR 0015: trigger
+  is a workload that issues thousands of `pg` queries per
+  second, or a single query against a group with tens of
+  thousands of members.
+
+## Test strategy
+
+- **Unit tests of decoders** (`tests/decoding.rs`): construct
+  reply `Term` values directly and call `parse_*_reply`
+  functions; assert typed results and per-error-variant shape.
+  Sans-io; no `Adapter`, no `PgLive`.
+- **Unit tests of encoders** (`tests/encoding.rs`): call
+  `encode_*_call` and assert the `(module, function, args)`
+  shape directly. Sans-io.
+- **Live-driven invariants** (in `rizer-pg-live::
+  tests::lifecycle` / `reply_unwrapping`): mock-adapter tests
+  cover lifecycle invariants (reentrant in sequence, no extra
+  envelopes on drop) and reply-shape envelopes for each BIF.
+  These belong with the live client; the codec tests here are
+  pure-function unit tests.
+- **Real-OTP integration** (in `rizer-pg-live::tests::
+  realotp`): end-to-end against an `OtpFixture` ephemeral
+  node. Default scope is started by the kernel app
+  (`start_pg` setting); the realotp test joins a transient
+  pid into a known group, queries it, and leaves. Per ADR
+  0016, no separate codec oracle.
+
+## Runtime stance
+
+`Send` (no interior mutability, no non-`Send` fields); `Sync`
+(pure functions). `!Send + Sync` constraints belong to the
+live client. Sans-io per ADR 0002 -- this crate is
+foundation-tier for the `pg` codec.
+
+## Open questions
+
+1. **Subscription surface.** See *Out of domain*. A
+   `rizer-pg-monitor` (or unified `rizer-monitors`) earns its
+   place when a consumer wants live group-change
+   notifications. Open until a consumer profile surfaces.
+2. **Cluster delegation.** `rizer-cluster` does not currently
+   expose `pg` verbs; the codec ships ready for that
+   delegation when cluster's surface widens. Trigger is a
+   `Session::process_groups()` / `Session::group_members()`
+   consumer profile.
+
+## Notes on design choices
+
+- **Always-explicit scope on the wire.** OTP's default-scope
+  shortcut (`which_groups/0` etc.) is a syntactic convenience
+  on the BEAM side; on the wire we always send the explicit
+  `(Scope, ...)` arg list. `default_scope()` exposes the atom
+  `pg` so consumers do not type the literal at every call
+  site. Two codepaths in the encoder would multiply test
+  surface without expressive gain.
+- **`Group = Term`, not `Group = Atom`.** Per the OTP type
+  definition `group() :: term()`. Closed-typing as `Atom`
+  would reject the long tail (process groups keyed by
+  tuples, integers, etc.); an open `Group` enum adds
+  bookkeeping over plain `Term` with no consumer that wants
+  the discrimination yet.
+- **Shared member-list decoder.** `get_members` and
+  `get_local_members` have identical wire shapes (list of
+  pids). One decoder, re-exported under both names.
