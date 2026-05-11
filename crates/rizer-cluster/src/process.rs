@@ -322,11 +322,11 @@ fn reply_parse_error_from_process_info(
             SrcTd::Atom(s) => Cluster::Atom(s),
             SrcTd::Integer(_) => Cluster::Integer,
             SrcTd::Tuple(n) => Cluster::Tuple { arity: n },
-            SrcTd::List => Cluster::List { length: 0 },
+            SrcTd::List { length } => Cluster::List { length },
             SrcTd::Pid => Cluster::Pid,
             SrcTd::Port => Cluster::Port,
-            SrcTd::Map => Cluster::Map { entries: 0 },
-            SrcTd::Binary => Cluster::Binary { bytes: 0 },
+            SrcTd::Map { entries } => Cluster::Map { entries },
+            SrcTd::Binary { bytes } => Cluster::Binary { bytes },
             SrcTd::OtherShape => Cluster::Other,
         }
     }

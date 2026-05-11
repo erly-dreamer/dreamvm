@@ -461,17 +461,9 @@ adapter.
    per-session default (with per-call override) is more
    ergonomic for long-running tools. Lands when the
    ergonomics surface tightens after `rizer-explorer` lands.
-6. **`TermDescription` list / map / binary lengths optional.**
-   `reply_parse_error_from_*` mapping fns (in submodules that
-   delegate to live wrappers) hit a lossy edge: the source
-   wrapper's `TermDescription::List | Map | Binary` variants
-   discard counts, but cluster's variants carry them and the
-   mapping defaults to 0. Reading "list(0)" in an error
-   message currently means "list of unknown length" via that
-   path. Trigger to act: when this fires in practice and
-   debuggers find the message misleading; lift counts to
-   `Option<usize>` and display "list(?)" when absent. Not
-   earned yet.
+6. ~~**`TermDescription` list / map / binary lengths optional.**~~
+   *Resolved: codec siblings now carry counts; mapping fns
+   preserve them (commit `69a34d2`).*
 7. ~~**Default-feature footprint of live-wrapper delegation.**~~
    *Resolved by ADR 0017 (phase-9.5 sans-io / -live split).*
    The three live-wrapper crates (`rizer-app-runtime`,

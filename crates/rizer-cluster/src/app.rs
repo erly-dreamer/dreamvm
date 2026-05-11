@@ -288,12 +288,9 @@ fn parse_master_reply(t: Term) -> Result<Option<Pid>, ReplyParseError> {
 /// `NodeDown`) live one crate up in `rizer-app-runtime-live` and
 /// never reach this mapping.
 ///
-/// Lossy mapping note: the source `TermDescription` discards list /
-/// map / binary lengths; cluster's variants carry counts that we set
-/// to 0. Reading "list(0)" in an error message means "the term was a
-/// list of unknown length" here, not "the term was an empty list".
-/// Tracked as a follow-up in `docs/crates/rizer-cluster.md::Open
-/// questions` (optional-count variants).
+/// The source codec's `TermDescription` carries list / map / binary
+/// counts (matching cluster's shape), so the mapping is information-
+/// preserving for those variants.
 fn reply_parse_error_from_app_runtime(
     err: AppRuntimeError,
     fallback_label: &'static str,
@@ -306,11 +303,11 @@ fn reply_parse_error_from_app_runtime(
             SrcTd::Atom(s) => Cluster::Atom(s),
             SrcTd::Integer(_) => Cluster::Integer,
             SrcTd::Tuple(n) => Cluster::Tuple { arity: n },
-            SrcTd::List => Cluster::List { length: 0 },
+            SrcTd::List { length } => Cluster::List { length },
             SrcTd::Pid => Cluster::Pid,
             SrcTd::Port => Cluster::Port,
-            SrcTd::Map => Cluster::Map { entries: 0 },
-            SrcTd::Binary => Cluster::Binary { bytes: 0 },
+            SrcTd::Map { entries } => Cluster::Map { entries },
+            SrcTd::Binary { bytes } => Cluster::Binary { bytes },
             SrcTd::OtherShape => Cluster::Other,
         }
     }

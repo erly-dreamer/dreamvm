@@ -724,7 +724,12 @@ fn term_description_display_variants() {
     );
     assert_eq!(TermDescription::Integer(42).to_string(), "integer 42");
     assert_eq!(TermDescription::Tuple(3).to_string(), "tuple/3");
-    assert_eq!(TermDescription::List.to_string(), "list");
+    assert_eq!(TermDescription::List { length: 2 }.to_string(), "list(2)");
+    assert_eq!(TermDescription::Map { entries: 4 }.to_string(), "map(4)");
+    assert_eq!(
+        TermDescription::Binary { bytes: 8 }.to_string(),
+        "binary(8)"
+    );
     assert_eq!(TermDescription::Pid.to_string(), "pid");
     assert_eq!(TermDescription::OtherShape.to_string(), "other term shape");
 }

@@ -47,11 +47,6 @@ in the relevant scope-doc Open questions):
   the codec crate's `tests/decoding.rs`. The current
   mock-driven shape works; the re-home is deferred until a
   third codec consumer surfaces.
-- **`TermDescription` list / map / binary length recovery.**
-  Cluster scope-doc OQ 6. The mapping fns from codec errors
-  to `ReplyParseError` flatten lengths to 0; "list(0)" in an
-  error message currently means "unknown length" via that
-  path. Lift to optional counts when a debugger trips on it.
 
 Recently shipped:
 

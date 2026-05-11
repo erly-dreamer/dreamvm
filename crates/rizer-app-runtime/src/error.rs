@@ -31,21 +31,30 @@ pub enum TermDescription {
     /// A tuple of the given arity.
     #[error("tuple/{0}")]
     Tuple(usize),
-    /// A list.
-    #[error("list")]
-    List,
+    /// A list with the given head length.
+    #[error("list({length})")]
+    List {
+        /// Number of elements in the list head.
+        length: usize,
+    },
     /// A pid.
     #[error("pid")]
     Pid,
     /// A port.
     #[error("port")]
     Port,
-    /// An Erlang map.
-    #[error("map")]
-    Map,
-    /// A binary.
-    #[error("binary")]
-    Binary,
+    /// An Erlang map with the given entry count.
+    #[error("map({entries})")]
+    Map {
+        /// Number of key-value pairs in the map.
+        entries: usize,
+    },
+    /// A binary with the given byte count.
+    #[error("binary({bytes})")]
+    Binary {
+        /// Number of bytes in the binary.
+        bytes: usize,
+    },
     /// Any other shape not categorised above.
     #[error("other term shape")]
     OtherShape,
@@ -59,12 +68,19 @@ pub(crate) fn describe_term(t: &Term) -> TermDescription {
         Term::Integer(n) => TermDescription::Integer(*n as i64),
         Term::BigInt(_) => TermDescription::Integer(0),
         Term::Tuple(elems) => TermDescription::Tuple(elems.len()),
-        Term::List { .. } => TermDescription::List,
-        Term::Nil => TermDescription::List,
+        Term::List { elements, .. } => TermDescription::List {
+            length: elements.len(),
+        },
+        Term::Nil => TermDescription::List { length: 0 },
         Term::Pid(_) => TermDescription::Pid,
         Term::Port(_) => TermDescription::Port,
-        Term::Map(_) => TermDescription::Map,
-        Term::Binary(_) | Term::BitBinary { .. } => TermDescription::Binary,
+        Term::Map(pairs) => TermDescription::Map {
+            entries: pairs.len(),
+        },
+        Term::Binary(bytes) => TermDescription::Binary { bytes: bytes.len() },
+        Term::BitBinary(bb) => TermDescription::Binary {
+            bytes: bb.bytes().len(),
+        },
         _ => TermDescription::OtherShape,
     }
 }
@@ -195,7 +211,7 @@ mod tests {
         let err = AppRuntimeError::DecodeKey {
             call: "application:get_all_key",
             key: ErrorKey::GetAllKeyShape,
-            got: TermDescription::List,
+            got: TermDescription::List { length: 0 },
         };
         let msg = err.to_string();
         assert!(msg.contains("GetAllKeyShape"), "{msg}");
@@ -250,7 +266,10 @@ mod tests {
 
     #[test]
     fn describe_term_nil() {
-        assert_eq!(describe_term(&Term::Nil), TermDescription::List);
+        assert_eq!(
+            describe_term(&Term::Nil),
+            TermDescription::List { length: 0 }
+        );
     }
 
     #[test]
@@ -259,12 +278,12 @@ mod tests {
             elements: vec![Term::SmallInteger(1)],
             tail: Box::new(Term::Nil),
         };
-        assert_eq!(describe_term(&t), TermDescription::List);
+        assert_eq!(describe_term(&t), TermDescription::List { length: 1 });
     }
 
     #[test]
     fn describe_term_binary() {
         let t = Term::Binary(vec![0, 1, 2]);
-        assert_eq!(describe_term(&t), TermDescription::Binary);
+        assert_eq!(describe_term(&t), TermDescription::Binary { bytes: 3 });
     }
 }
