@@ -6,9 +6,9 @@ use rizer_etf::Term;
 use rizer_symbols::{Atom, NodeName, Pid, Port};
 
 /// Canonical `{Module, Function, Arity}` identity triple. Re-exported from
-/// `rizer-symbols` per ADR 0019. The args-vs-arity discriminator for call
-/// events lives in [`MfaArgs`], which is a trace-events concept distinct from
-/// the identity type.
+/// `rizer-symbols` per ADR 0019. For call events that carry actual argument
+/// values (when the trace flag captures args rather than arity), see
+/// [`TraceEventKind::Call`]'s `args: Option<Vec<Term>>` field.
 pub use rizer_symbols::Mfa;
 
 /// A decoded trace event.
@@ -301,9 +301,7 @@ pub enum TraceEventKind {
     ///
     /// `mfa` carries the arity-only identity (module, function, arity count).
     /// `args` is `Some` when the trace flag captured the actual argument list;
-    /// `None` when only the arity was recorded (the common case). The
-    /// separation reflects the ADR 0019 split: `Mfa` is an identity type,
-    /// `MfaArgs` is a trace concept.
+    /// `None` when only the arity was recorded (the common case).
     Call {
         /// The module:function/arity identity.
         mfa: Mfa,
@@ -582,26 +580,6 @@ pub enum ReceiveMessage {
     /// match-spec setup, OR an after-N timeout branch. Consumer applies
     /// policy (e.g. count separately, treat as timeout).
     UndiscriminatedTimeoutAtom,
-}
-
-/// Arity-only or args-list discriminator for call-group trace events.
-///
-/// This is a trace-events concept, not an identity-type concept.
-/// `rizer_symbols::Mfa` (re-exported as `Mfa`) carries the identity
-/// part (`module`, `function`, `arity`); `MfaArgs` names the arg-vs-arity
-/// distinction in call/spawn contexts where the trace flag may supply
-/// actual argument terms.
-///
-/// Used by `rizer_trace_events::TraceEventKind::Call` (via the separate
-/// `args: Option<Vec<Term>>` field) and by downstream consumers that
-/// need to distinguish whether args were captured.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub enum MfaArgs {
-    /// Arity-only form: the integer arity of the function.
-    Arity(u32),
-    /// Args form: the argument list as the emulator emitted it.
-    Args(Vec<Term>),
 }
 
 /// Target of a `send` or `send_to_non_existing_process` event.

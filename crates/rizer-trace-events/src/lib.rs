@@ -29,7 +29,7 @@ mod stream;
 
 pub use error::TraceError;
 pub use event::{
-    ExceptionClass, GcInfo, Mfa, MfaArgs, PortRunningWhat, ReceiveMessage, SendTarget, SeqEndpoint,
+    ExceptionClass, GcInfo, Mfa, PortRunningWhat, ReceiveMessage, SendTarget, SeqEndpoint,
     SeqLabel, SeqSerial, SeqTraceInfo, SeqTraceMessage, Timestamp, TimestampUnit, TraceEvent,
     TraceEventKind, TraceMessage, Tracee,
 };

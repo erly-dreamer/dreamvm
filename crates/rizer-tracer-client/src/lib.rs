@@ -33,7 +33,7 @@ pub use error::TracerError;
 // to depend on that crate directly. `EtfDecodeError` is also re-exported
 // for consumers matching on `TraceError::Etf(e)`.
 pub use rizer_trace_events::{
-    EtfDecodeError, ExceptionClass, GcInfo, Mfa, MfaArgs, PortRunningWhat, SendTarget, SeqEndpoint,
+    EtfDecodeError, ExceptionClass, GcInfo, Mfa, PortRunningWhat, SendTarget, SeqEndpoint,
     SeqLabel, SeqSerial, SeqTraceInfo, SeqTraceMessage, Timestamp, TraceError, TraceEvent,
     TraceEventKind, TraceMessage, Tracee,
 };
