@@ -26,6 +26,21 @@ shape:
 - We do not block a release on upstream; if the OTP behaviour
   is the canonical reference, we match it and note the doc gap.
 
+Two project-wide docs collect findings outside the per-scope-doc
+references:
+
+- `docs/upstream-issues.md` -- outward-facing list of things we'd
+  file (or have filed) with upstream projects. Status per entry:
+  `noted`, `filed: <url>`, or `fixed: <release>`.
+- `docs/upstream-footguns.md` -- inward-facing audit checklist of
+  OTP / ecosystem behaviours that surprised us, with pointers to
+  where we mitigated them in our code. Scanned by reviewer /
+  auditor agents periodically; bar is "really unintuitive," not
+  "every little thing."
+
+Some findings live in both -- the footgun is real on our side AND
+upstream should clarify the contract.
+
 ## Cite OTP source as authority
 
 When an ADR or a scope doc hinges on a behaviour, the local OTP

@@ -416,6 +416,21 @@ expensive mistakes.
   current SHA. Commit message bodies are exempt -- those rebase
   with the work.
 
+## Surfacing new ecosystem footguns
+
+When OTP or ecosystem behaviour genuinely surprises you -- the
+kind of "wait, that's not how it works" that would surprise the
+next person too -- add an entry to `docs/upstream-footguns.md`.
+That doc is an inward-facing audit checklist, scanned by
+reviewer / auditor agents periodically rather than per-commit.
+Bar for inclusion: "really unintuitive," not "every little
+thing." The point is to keep the list signal-rich.
+
+`docs/upstream-issues.md` is the sibling: outward-facing list of
+things we'd file (or have filed) with upstream projects. Some
+findings warrant entries in both -- the footgun was real on our
+side AND upstream should clarify the contract.
+
 ## Build and test
 
 The justfile recipes are the canonical entry points:
