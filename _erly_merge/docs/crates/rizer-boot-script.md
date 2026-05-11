@@ -157,10 +157,6 @@ pub enum BootScriptError {
     /// ETF decode failed at the byte boundary (only fires
     /// from `parse_bytes`).
     DecodeBytes(rizer_etf::DecodeError),
-
-    /// An embedded atom failed `Atom::from_utf8` validation
-    /// (length cap or invalid UTF-8).
-    BadAtom(rizer_symbols::AtomError),
 }
 ```
 
@@ -262,7 +258,7 @@ as `rizer-supervisor` and the rest of the phase-9.5 codecs.
   `to_term`) implemented; `parse_bytes` and `from_term` total
   over their input shapes; `encode_bytes` and `to_term` total
   over a valid `BootScript`.
-- `BootScriptError` with all seven variants reachable via unit
+- `BootScriptError` with all six variants reachable via unit
   tests.
 - Unit tests cover: each `Instruction` variant decode + encode
   + round-trip; each error variant; the empty-instructions case;
@@ -274,10 +270,19 @@ as `rizer-supervisor` and the rest of the phase-9.5 codecs.
   a distinct shape:
   - `start.boot` (the canonical bootstrap; exercises all seven
     instruction tags; ~22 instructions).
-  - `start_clean.boot` (minimal kernel-only boot; smaller
-    instruction count; no SASL).
   - `no_dot_erlang.boot` (variant disabling the user's
-    `.erlang` script; differs in `apply` instructions).
+    `.erlang` script; 21 instructions; differs in `apply`
+    instructions).
+
+  Two fixtures, not three -- at OTP 29 the bootstrap `start.boot`
+  and `start_clean.boot` are byte-identical (Makefile-installed
+  copies of the same `start_clean.rel.src` source per
+  `erts/start_scripts/Makefile`), so the apparent third fixture
+  would be redundant. A third fixture covering a structurally-
+  different shape can be added when a tool builder surfaces the
+  need; the existing two cover all seven instruction tags
+  between them.
+
   Fixtures regenerate via `cargo xtask gen-boot-script-fixtures`
   copying from `~/github/erlang/otp/bootstrap/bin/*.boot`
   against the `mise.toml`-pinned OTP toolchain.

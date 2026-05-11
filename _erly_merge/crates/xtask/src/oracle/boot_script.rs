@@ -16,14 +16,14 @@ struct BootScriptFixture {
     otp_rel_path: &'static str,
 }
 
+// Two fixtures, not three: at OTP 29 `start.boot` and `start_clean.boot`
+// are byte-identical (Makefile-installed copies of the same
+// `start_clean.rel.src` source per `erts/start_scripts/Makefile`), so a
+// `start_clean.boot` fixture would duplicate `start.boot` byte-for-byte.
 const BOOT_SCRIPT_FIXTURES: &[BootScriptFixture] = &[
     BootScriptFixture {
         dest_name: "start.boot",
         otp_rel_path: "bootstrap/bin/start.boot",
-    },
-    BootScriptFixture {
-        dest_name: "start_clean.boot",
-        otp_rel_path: "bootstrap/bin/start_clean.boot",
     },
     BootScriptFixture {
         dest_name: "no_dot_erlang.boot",

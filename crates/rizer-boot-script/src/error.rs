@@ -62,9 +62,4 @@ pub enum BootScriptError {
     /// Only fires from [`crate::parse_bytes`].
     #[error("ETF decode error: {0}")]
     DecodeBytes(rizer_etf::DecodeError),
-
-    /// An embedded atom failed `Atom::from_utf8` validation
-    /// (length cap or invalid UTF-8).
-    #[error("invalid atom: {0}")]
-    BadAtom(rizer_symbols::AtomError),
 }

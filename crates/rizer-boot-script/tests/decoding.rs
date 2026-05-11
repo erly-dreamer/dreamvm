@@ -27,13 +27,28 @@ fn list_term(elements: Vec<Term>) -> Term {
     }
 }
 
-/// Build a string as a list of SmallInteger codepoints (STRING_EXT wire shape
-/// that rizer-etf normalises to LIST_EXT of SmallInteger).
+/// Build a string as a list of codepoints. Mirrors the encoder's mapping:
+/// codepoints <= 255 use `SmallInteger`, larger codepoints use `Integer`.
+/// The `c as u8` shortcut would silently truncate non-ASCII.
 fn str_term(s: &str) -> Term {
     if s.is_empty() {
         return Term::Nil;
     }
-    list_term(s.chars().map(|c| Term::SmallInteger(c as u8)).collect())
+    let elements: Vec<Term> = s
+        .chars()
+        .map(|c| {
+            let cp = c as u32;
+            if cp <= 255 {
+                Term::SmallInteger(cp as u8)
+            } else {
+                Term::Integer(cp as i32)
+            }
+        })
+        .collect();
+    Term::List {
+        elements,
+        tail: Box::new(Term::Nil),
+    }
 }
 
 /// Build the canonical `{script, {Name, Vsn}, Instructions}` 3-tuple.

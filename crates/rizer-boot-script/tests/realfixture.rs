@@ -89,42 +89,6 @@ fn start_boot_round_trip_stable() {
 }
 
 // ---------------------------------------------------------------------------
-// start_clean.boot -- minimal kernel-only boot, 22 insts
-// ---------------------------------------------------------------------------
-
-#[test]
-fn start_clean_boot_parses() {
-    let bytes = fixture("start_clean.boot");
-    let script = parse_bytes(&bytes).expect("start_clean.boot must parse");
-
-    assert_eq!(script.name, "Erlang/OTP");
-    assert!(!script.vsn.is_empty());
-    assert_eq!(script.instructions.len(), 22);
-
-    // All seven tags must appear.
-    for tag in &[
-        "preLoaded",
-        "progress",
-        "path",
-        "primLoad",
-        "kernel_load_completed",
-        "kernelProcess",
-        "apply",
-    ] {
-        assert!(
-            has_instruction_tag(&script.instructions, tag),
-            "start_clean.boot missing instruction tag `{tag}`"
-        );
-    }
-}
-
-#[test]
-fn start_clean_boot_round_trip_stable() {
-    let bytes = fixture("start_clean.boot");
-    assert_round_trip_stable("start_clean.boot", &bytes);
-}
-
-// ---------------------------------------------------------------------------
 // no_dot_erlang.boot -- disables .erlang user script, 21 insts
 // ---------------------------------------------------------------------------
 
@@ -165,12 +129,12 @@ fn no_dot_erlang_boot_round_trip_stable() {
 }
 
 // ---------------------------------------------------------------------------
-// Cross-fixture consistency: all three share the same name and vsn
+// Cross-fixture consistency: both share the same name and vsn
 // ---------------------------------------------------------------------------
 
 #[test]
 fn all_fixtures_same_name_vsn() {
-    for fixture_name in &["start.boot", "start_clean.boot", "no_dot_erlang.boot"] {
+    for fixture_name in &["start.boot", "no_dot_erlang.boot"] {
         let bytes = fixture(fixture_name);
         let script =
             parse_bytes(&bytes).unwrap_or_else(|e| panic!("{fixture_name}: parse failed: {e:?}"));
@@ -182,12 +146,12 @@ fn all_fixtures_same_name_vsn() {
 }
 
 // ---------------------------------------------------------------------------
-// preLoaded list is non-empty in all fixtures
+// preLoaded list is non-empty in both fixtures
 // ---------------------------------------------------------------------------
 
 #[test]
 fn all_fixtures_have_non_empty_preloaded() {
-    for fixture_name in &["start.boot", "start_clean.boot", "no_dot_erlang.boot"] {
+    for fixture_name in &["start.boot", "no_dot_erlang.boot"] {
         let bytes = fixture(fixture_name);
         let script =
             parse_bytes(&bytes).unwrap_or_else(|e| panic!("{fixture_name}: parse failed: {e:?}"));
