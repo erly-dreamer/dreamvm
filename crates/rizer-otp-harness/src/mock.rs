@@ -78,6 +78,7 @@ pub struct MockAdapter {
     sent: Rc<RefCell<Vec<DistMessage>>>,
     pending_alias: Option<(Ref, Pid)>,
     replies: VecDeque<Term>,
+    send_fails: bool,
 }
 
 impl MockAdapter {
@@ -94,6 +95,30 @@ impl MockAdapter {
             sent: sent.clone(),
             pending_alias: None,
             replies: VecDeque::from(replies),
+            send_fails: false,
+        };
+        (adapter, sent)
+    }
+
+    /// Build a `MockAdapter` whose `send` always returns
+    /// `Err(MockError("send failure"))`.
+    ///
+    /// Returned alongside the same `sent`-handle shape as
+    /// [`MockAdapter::new`] so consumers can swap one for the other
+    /// without restructuring their test builders. The handle stays
+    /// empty in practice (sends fail before reaching the recorder),
+    /// but exists so the signatures line up.
+    ///
+    /// Use this for per-error-variant tests that need to assert the
+    /// live wrapper surfaces an adapter-send failure as its own
+    /// `Adapter(_)` error variant.
+    pub fn failing() -> (Self, Rc<RefCell<Vec<DistMessage>>>) {
+        let sent = Rc::new(RefCell::new(Vec::new()));
+        let adapter = Self {
+            sent: sent.clone(),
+            pending_alias: None,
+            replies: VecDeque::new(),
+            send_fails: true,
         };
         (adapter, sent)
     }
@@ -103,6 +128,9 @@ impl Adapter for MockAdapter {
     type Error = MockError;
 
     fn send(&mut self, msg: DistMessage) -> Result<(), MockError> {
+        if self.send_fails {
+            return Err(MockError("send failure"));
+        }
         self.pending_alias = extract_alias(&msg);
         self.sent.borrow_mut().push(msg);
         Ok(())

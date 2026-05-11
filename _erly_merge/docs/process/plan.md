@@ -67,11 +67,11 @@ Recently shipped:
   graph. Hardcoded `"28"` OTP-release literal lifted to
   `EXPECTED_OTP_RELEASE` constant +
   `expected_otp_release()` accessor. Net ~-825 LOC across
-  the workspace. Two adapter shapes intentionally stayed
-  local (rizer-trace-live's fire-and-forget Drop-cleanup
-  adapter; rizer-{process,system}-info's send-failure
-  ReplyAdapter); when a third consumer needs a failing
-  adapter, add `MockAdapter::failing()` to the harness.
+  the workspace. `MockAdapter::failing()` followed once the
+  send-failure shape had two consumers (rizer-process-info,
+  rizer-system-info); rizer-trace-live's fire-and-forget
+  Drop-cleanup adapter still stays local until a second
+  consumer earns its hoist.
 
 - **Cluster consolidation, end to end.** Three chunks of
   cluster delegation against the post-ADR-0017 codec shape:

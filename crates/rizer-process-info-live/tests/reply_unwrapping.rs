@@ -3,87 +3,23 @@
 //! Exercises `undefined` -> `Ok(None)`, list -> decoded `ProcessInfo`,
 //! malformed shape -> `UnexpectedReply`, and per-error-variant coverage.
 
-use std::cell::RefCell;
-use std::rc::Rc;
-use std::time::Duration;
-
-use rizer_erldist::{DistEvent, DistMessage};
 use rizer_etf::Term;
-use rizer_otp_harness::mock::{
-    MockError, atom, atom_term, extract_alias, mock_peer_info, mock_rpc,
-};
-use rizer_process_info_live::{Adapter, Item, ProcessInfoLive, ProcessInfoLiveError};
+use rizer_otp_harness::mock::{MockAdapter, atom, atom_term, mock_peer_info, mock_rpc};
+use rizer_process_info_live::{Item, ProcessInfoLive, ProcessInfoLiveError};
 use rizer_rpc::{LocalCaller, Rpc};
-use rizer_symbols::{NodeName, Pid, Ref};
+use rizer_symbols::{NodeName, Pid};
 
 // ---------------------------------------------------------------------------
 // Mock adapter infrastructure
 // ---------------------------------------------------------------------------
 
-struct ReplyAdapter {
-    replies: Rc<RefCell<std::collections::VecDeque<Term>>>,
-    pending_alias: Option<(Ref, Pid)>,
-    send_error: bool,
+fn build_live(replies: Vec<Term>) -> ProcessInfoLive<MockAdapter> {
+    let (adapter, _sent) = MockAdapter::new(replies);
+    ProcessInfoLive::with_adapter(adapter, mock_rpc(), mock_peer_info())
 }
 
-impl ReplyAdapter {
-    fn new(replies: Vec<Term>) -> Self {
-        Self {
-            replies: Rc::new(RefCell::new(std::collections::VecDeque::from(replies))),
-            pending_alias: None,
-            send_error: false,
-        }
-    }
-
-    fn failing() -> Self {
-        Self {
-            replies: Rc::new(RefCell::new(std::collections::VecDeque::new())),
-            pending_alias: None,
-            send_error: true,
-        }
-    }
-}
-
-impl Adapter for ReplyAdapter {
-    type Error = MockError;
-
-    fn send(&mut self, msg: DistMessage) -> Result<(), MockError> {
-        if self.send_error {
-            return Err(MockError("send failure"));
-        }
-        self.pending_alias = extract_alias(&msg);
-        Ok(())
-    }
-
-    fn poll(&mut self, _timeout: Duration) -> Result<Vec<DistEvent>, MockError> {
-        let Some(reply_term) = self.replies.borrow_mut().pop_front() else {
-            return Ok(vec![]);
-        };
-        let Some((alias, from)) = self.pending_alias.take() else {
-            return Ok(vec![]);
-        };
-        let tag = Term::List {
-            elements: vec![atom_term("alias")],
-            tail: Box::new(Term::Reference(alias.clone())),
-        };
-        let message = Term::Tuple(vec![tag, reply_term]);
-        Ok(vec![DistEvent::Message(DistMessage::AliasSend {
-            from,
-            alias,
-            message,
-        })])
-    }
-}
-
-fn build_live(replies: Vec<Term>) -> ProcessInfoLive<ReplyAdapter> {
-    make_live(ReplyAdapter::new(replies))
-}
-
-fn build_failing_live() -> ProcessInfoLive<ReplyAdapter> {
-    make_live(ReplyAdapter::failing())
-}
-
-fn make_live(adapter: ReplyAdapter) -> ProcessInfoLive<ReplyAdapter> {
+fn build_failing_live() -> ProcessInfoLive<MockAdapter> {
+    let (adapter, _sent) = MockAdapter::failing();
     ProcessInfoLive::with_adapter(adapter, mock_rpc(), mock_peer_info())
 }
 
