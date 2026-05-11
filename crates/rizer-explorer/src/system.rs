@@ -97,6 +97,20 @@ fn format_system_info_value(v: &SystemInfoValue) -> String {
     match v {
         SystemInfoValue::String(s) => s.clone(),
         SystemInfoValue::Integer(n) => n.to_string(),
+        SystemInfoValue::UnsignedInteger(n) => n.to_string(),
+        SystemInfoValue::Boolean(b) => b.to_string(),
+        SystemInfoValue::EmuFlavor(f) => format!("{f:?}").to_lowercase(),
+        SystemInfoValue::BuildKind(b) => format!("{b:?}").to_lowercase(),
+        SystemInfoValue::LogicalProcessors(opt) => match opt {
+            Some(n) => n.to_string(),
+            None => "unknown".to_owned(),
+        },
+        SystemInfoValue::TimeOffset(t) => format!("{t:?}").to_lowercase(),
+        SystemInfoValue::TimeWarpMode(t) => format!("{t:?}").to_lowercase(),
+        SystemInfoValue::HeapSizes(sizes) => {
+            let parts: Vec<String> = sizes.iter().map(|n| n.to_string()).collect();
+            format!("[{}]", parts.join(", "))
+        }
     }
 }
 
@@ -195,10 +209,19 @@ fn render_statistics_value(v: &StatisticsValue, key: StatisticsKey, out: &mut dy
             writeln!(out, "input:  {}", format_bytes(*input)).ok();
             writeln!(out, "output: {}", format_bytes(*output)).ok();
         }
-        StatisticsValue::SchedulerWallTime(terms) => {
-            for t in terms {
-                writeln!(out, "{t:?}").ok();
+        StatisticsValue::SchedulerWallTime(opt) => match opt {
+            Some(samples) => {
+                for s in samples {
+                    writeln!(out, "{s:?}").ok();
+                }
             }
+            None => {
+                writeln!(out, "(scheduler wall-time tracking not enabled)").ok();
+            }
+        },
+        StatisticsValue::IntegerList(ns) => {
+            let parts: Vec<String> = ns.iter().map(|n| n.to_string()).collect();
+            writeln!(out, "{}: [{}]", key.atom_name(), parts.join(", ")).ok();
         }
     }
 }

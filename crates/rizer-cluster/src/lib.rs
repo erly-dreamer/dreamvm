@@ -378,7 +378,7 @@ impl<'a, A: Adapter> Session<'a, A> {
         let mut info = system::SystemInfo::default();
         for &key in keys {
             let value = self.system_info_one(key, timeout)?;
-            info.apply(key, value);
+            rizer_system_info::apply_system_info_value(&mut info, key, value);
         }
         Ok(info)
     }

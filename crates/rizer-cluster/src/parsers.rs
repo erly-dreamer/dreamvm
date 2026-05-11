@@ -73,34 +73,6 @@ pub(crate) fn expect_nonneg_integer(t: &Term, ctx: &'static str) -> Result<u64, 
 /// Extract any integer (signed) from SmallInteger, Integer, or BigInt.
 ///
 /// Returns `i64`. BigInt values that do not fit in i64 are rejected.
-pub(crate) fn expect_integer(t: &Term, ctx: &'static str) -> Result<i64, ReplyParseError> {
-    match t {
-        Term::SmallInteger(n) => Ok(i64::from(*n)),
-        Term::Integer(n) => Ok(i64::from(*n)),
-        Term::BigInt(b) => {
-            use rizer_etf::Sign;
-            if b.digits.len() > 8 {
-                return Err(ReplyParseError::UnexpectedShape {
-                    context: ctx,
-                    got: TermDescription::BigInt,
-                });
-            }
-            let mut val: i64 = 0;
-            for (i, &byte) in b.digits.iter().enumerate() {
-                val |= (byte as i64) << (i * 8);
-            }
-            if b.sign == Sign::Negative {
-                val = -val;
-            }
-            Ok(val)
-        }
-        other => Err(ReplyParseError::UnexpectedShape {
-            context: ctx,
-            got: describe_term(other),
-        }),
-    }
-}
-
 /// Extract a boolean from the atoms `true` or `false`.
 pub(crate) fn expect_bool(t: &Term, ctx: &'static str) -> Result<bool, ReplyParseError> {
     match t {
@@ -154,55 +126,6 @@ pub(crate) fn expect_list<'a>(
                 });
             }
             Ok(elements.iter().collect())
-        }
-        other => Err(ReplyParseError::UnexpectedShape {
-            context: ctx,
-            got: describe_term(other),
-        }),
-    }
-}
-
-// ---------------------------------------------------------------------------
-// String helpers
-// ---------------------------------------------------------------------------
-
-/// Decode an OTP string into a Rust `String`.
-///
-/// OTP strings on the wire arrive as:
-/// - `Term::Binary(bytes)` -- the most common path; UTF-8 bytes.
-/// - `Term::List { elements, tail: Nil }` where each element is
-///   `Term::SmallInteger(byte)` -- the charlist shape (Latin-1 codepoints).
-/// - `Term::Nil` -- an empty string.
-///
-/// Both valid UTF-8 and valid Latin-1 input produce a UTF-8 `String`.
-/// Invalid byte sequences return `ReplyParseError::EncodingMismatch`.
-pub(crate) fn decode_string(t: &Term, ctx: &'static str) -> Result<String, ReplyParseError> {
-    match t {
-        Term::Binary(bytes) => String::from_utf8(bytes.clone())
-            .map_err(|_| ReplyParseError::EncodingMismatch { context: ctx }),
-        Term::Nil => Ok(String::new()),
-        Term::List { elements, tail } => {
-            if !matches!(tail.as_ref(), Term::Nil) {
-                return Err(ReplyParseError::EncodingMismatch { context: ctx });
-            }
-            // Charlist: each element must be a SmallInteger (latin-1 codepoint).
-            let mut bytes = Vec::with_capacity(elements.len());
-            for elem in elements {
-                match elem {
-                    Term::SmallInteger(b) => bytes.push(*b),
-                    Term::Integer(n) if *n >= 0 && *n <= 255 => bytes.push(*n as u8),
-                    _ => {
-                        return Err(ReplyParseError::EncodingMismatch { context: ctx });
-                    }
-                }
-            }
-            // Latin-1 -> UTF-8: each byte <= 127 is the same codepoint;
-            // bytes 128-255 need two UTF-8 bytes.
-            let mut s = String::with_capacity(bytes.len());
-            for b in bytes {
-                s.push(b as char);
-            }
-            Ok(s)
         }
         other => Err(ReplyParseError::UnexpectedShape {
             context: ctx,

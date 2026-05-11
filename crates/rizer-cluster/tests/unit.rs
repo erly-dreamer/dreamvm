@@ -804,7 +804,10 @@ fn system_info_parses_integer_value() {
     let (_, _, parser) = rizer_cluster::system::system_info(&mut rpc, SystemInfoKey::ProcessCount)
         .expect("system_info");
     let result = parser.parse(int(42)).expect("parse process_count");
-    assert_eq!(result, SystemInfoValue::Integer(42));
+    // Post-ADR-0017: count-like keys decode to `UnsignedInteger`;
+    // the signed `Integer` variant is reserved for `Creation` /
+    // `StartTime`.
+    assert_eq!(result, SystemInfoValue::UnsignedInteger(42));
 }
 
 // ---------------------------------------------------------------------------
@@ -940,7 +943,7 @@ fn nodes_rejects_invalid_node_name() {
     assert!(matches!(
         err,
         ReplyParseError::UnexpectedShape {
-            context: "nodes item",
+            context: "nodes reply item",
             ..
         }
     ));
