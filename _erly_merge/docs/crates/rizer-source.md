@@ -346,16 +346,6 @@ across versions used here). Std-only plus `tree-sitter`,
    Bumping is deliberate (regenerate fixtures, re-verify
    structural assertions). Whether bumps need a dedicated xtask
    command is a follow-on decision.
-4. **`parse` panics on empty input.** `rizer_source::parse` panics
-   on `""` via `rowan::GreenNodeBuilder::finish` (rowan 0.16.1,
-   `builder.rs:128`) when the builder has no root node to wrap.
-   Tree-sitter itself produces a one-node tree for empty source;
-   the rowan-side mirror is what fails. Consumers currently guard
-   at their own entry points (`rizer-exdoc` is the first to hit
-   this in production). Earned-when: add a one-line empty-input
-   short-circuit in `parse_with_options` returning an empty
-   `ParsedSource` directly. Tactical; a single-line fix when a
-   second consumer hits it.
 
 ## Notes on design choices
 

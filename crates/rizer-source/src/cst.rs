@@ -99,23 +99,35 @@ pub(crate) fn build_green_tree(
 ) -> (rowan::GreenNode, Vec<String>) {
     let mut builder = rowan::GreenNodeBuilder::new();
     let mut kind_strings: Vec<String> = Vec::new();
-    // Track the current byte position so we can fill gaps between nodes.
-    let mut cursor_byte: usize = 0;
-    walk_node(
-        root,
-        source,
-        &mut builder,
-        &mut kind_strings,
-        &mut cursor_byte,
-    );
-    // Emit any trailing gap after the last tree-sitter node.
-    emit_gap(
-        cursor_byte,
-        source.len(),
-        source,
-        &mut builder,
-        &mut kind_strings,
-    );
+
+    if root.child_count() == 0 && source.is_empty() {
+        // Empty source: tree-sitter produces a zero-child root. Without an
+        // explicit wrap, walk_node would emit only a token via builder.token,
+        // leaving rowan's GreenNodeBuilder::finish to panic for lack of a root.
+        let kind = SyntaxKind(hash_kind(root.kind()));
+        kind_strings.push(root.kind().to_owned());
+        builder.start_node(kind.into());
+        builder.finish_node();
+    } else {
+        // Track the current byte position so we can fill gaps between nodes.
+        let mut cursor_byte: usize = 0;
+        walk_node(
+            root,
+            source,
+            &mut builder,
+            &mut kind_strings,
+            &mut cursor_byte,
+        );
+        // Emit any trailing gap after the last tree-sitter node.
+        emit_gap(
+            cursor_byte,
+            source.len(),
+            source,
+            &mut builder,
+            &mut kind_strings,
+        );
+    }
+
     (builder.finish(), kind_strings)
 }
 

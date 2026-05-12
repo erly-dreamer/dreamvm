@@ -192,3 +192,26 @@ fn span_translation_for_hello_erl() {
     assert_eq!(start_lc, LineColumn { line: 1, column: 1 });
     assert_eq!(end_lc, LineColumn { line: 7, column: 1 });
 }
+
+#[test]
+fn empty_source_parses_for_each_language() {
+    // Regression: rowan's GreenNodeBuilder::finish used to panic on empty
+    // input because build_green_tree emitted a single token for the
+    // zero-child root with no enclosing start_node/finish_node. The
+    // empty-source path now wraps the root explicitly.
+    for language in [Language::Erlang, Language::Elixir, Language::Gleam] {
+        let parsed = parse(language, "");
+        assert!(
+            parsed.errors.is_empty(),
+            "{:?} empty parse had errors",
+            language
+        );
+        let root = SyntaxNode::new_root(parsed.green.clone());
+        assert_eq!(root.text_range().len(), 0.into());
+        assert!(
+            !parsed.kind_strings.is_empty(),
+            "{:?} empty parse produced no kind strings",
+            language
+        );
+    }
+}
