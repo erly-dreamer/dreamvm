@@ -213,4 +213,16 @@ questions are not duplicated here.
 
 ## Recent discoveries
 
-(empty)
+- **rizer-source panics on empty input via rowan.** `rizer_source::parse`
+  panics on empty input through `rowan::GreenNodeBuilder` (rowan 0.16.1,
+  `builder.rs:128`). Both `extract_docs` and `probe` in `rizer-exdoc` guard
+  against this explicitly with a comment citing the rowan panic. The fix
+  properly belongs in `rizer-source` (add an empty-input guard before calling
+  into rowan); that is a `rizer-source` scope-level follow-up, not `rizer-exdoc`
+  work.
+- **rizer-edoc miscites ADR 0010 for its no-oracle decision.** The same
+  miscitation that `rizer-exdoc` carried (now fixed) exists in `rizer-edoc`'s
+  scope doc and/or module-level comment. ADR 0010 is the view-crate oracle-
+  inheritance criterion; `rizer-edoc` is not a view crate. Route: fix the
+  `rizer-edoc` citation in the next edoc-touching chunk; the reasoning is
+  identical to the one now in `rizer-exdoc`.

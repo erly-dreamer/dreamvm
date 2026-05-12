@@ -12,10 +12,10 @@
 //!
 //! ```
 //! # use rizer_exdoc::{extract_docs, AttributeName, AttributeBody};
-//! let src = r#"@doc "Does the thing."\n@spec foo() :: :ok"#;
+//! // Two attributes on separate lines: @doc then @spec.
+//! let src = "@doc \"Does the thing.\"\n@spec foo() :: :ok";
 //! let attrs = extract_docs(src);
-//! // Results depend on the source content; both attributes are in source order.
-//! assert!(attrs.attributes.len() >= 1);
+//! assert_eq!(attrs.attributes.len(), 2);
 //! assert_eq!(attrs.attributes[0].name, AttributeName::Doc);
 //! if let AttributeBody::String(body) = &attrs.attributes[0].body {
 //!     assert_eq!(body, "Does the thing.");
@@ -33,7 +33,11 @@
 //! - Recognise `@callback`, `@type`, `@behaviour`, or other non-doc attributes.
 //!
 //! Layer 3 per ADR 0001. Sans-io per ADR 0002. Depends on `rizer-source` for
-//! `Language::Elixir` and `ByteRange`. No `unsafe`. No oracle per ADR 0010.
+//! `Language::Elixir` and `ByteRange`. No `unsafe`. No differential oracle:
+//! running `Module.get_attribute/2` would conflate scanning with compile-time
+//! evaluation -- the compiler can rewrite `@doc` via `Module.put_attribute/3`
+//! and we surface only what is in source. Per-shape unit tests + real-fixture
+//! spot checks are sufficient.
 //!
 //! See `docs/crates/rizer-exdoc.md` for the full scope, performance budget,
 //! test strategy, and open questions.

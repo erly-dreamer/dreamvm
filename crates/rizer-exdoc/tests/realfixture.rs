@@ -7,8 +7,10 @@
 //! Corpus:
 //!   - `comprehensive_exdoc.ex`: hand-rolled fixture exercising all four
 //!     attribute names, all three AttributeBody variants, heredoc indentation
-//!     stripping, charlist bodies, sigil fall-through, keyword-list bodies,
-//!     nested defmodule scanning, and non-ASCII content.
+//!     stripping, sigil fall-through, keyword-list bodies, nested defmodule
+//!     scanning, and non-ASCII content. All attributes compile under the
+//!     pinned Elixir toolchain (charlist-bodied doc attributes are
+//!     compiler-rejected; that shape is covered by `tests/bodies.rs`).
 //!   - `simple_exdoc.ex`: minimal happy-path fixture -- one of each recognised
 //!     name, all in a single defmodule.
 
@@ -31,9 +33,10 @@ fn fixture(name: &str) -> String {
 fn comprehensive_has_multiple_attributes() {
     let src = fixture("comprehensive_exdoc.ex");
     let attrs = extract_docs(&src);
-    assert!(
-        attrs.attributes.len() >= 10,
-        "expected at least 10 attributes in comprehensive fixture; got {}",
+    assert_eq!(
+        attrs.attributes.len(),
+        30,
+        "expected exactly 30 attributes in comprehensive fixture; got {}",
         attrs.attributes.len()
     );
 }
@@ -183,16 +186,16 @@ fn comprehensive_spot_check_single_line_doc() {
 }
 
 #[test]
-fn comprehensive_charlist_typedoc_recognised() {
+fn comprehensive_string_typedoc_recognised() {
     let src = fixture("comprehensive_exdoc.ex");
     let attrs = extract_docs(&src);
-    let has_charlist = attrs.attributes.iter().any(|a| {
+    let has_typedoc = attrs.attributes.iter().any(|a| {
         a.name == AttributeName::Typedoc
-            && matches!(&a.body, AttributeBody::String(s) if s == "A charlist alias.")
+            && matches!(&a.body, AttributeBody::String(s) if s == "A simple integer alias.")
     });
     assert!(
-        has_charlist,
-        "expected @typedoc 'A charlist alias.' to produce String body"
+        has_typedoc,
+        "expected @typedoc \"A simple integer alias.\" to produce String body"
     );
 }
 

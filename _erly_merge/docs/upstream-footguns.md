@@ -167,6 +167,29 @@ lives in our code (or "N/A: documented only").
 
 ---
 
+## Documentation attributes
+
+### Elixir 1.x rejects charlist values for `@doc` / `@moduledoc` / `@typedoc`
+
+- **Audit:** when emitting or constructing fake Elixir source that exercises
+  documentation attributes, do you produce charlist-bodied attributes
+  (`@doc 'text'`)? If yes, does your fixture compile under the pinned
+  `mise.toml` toolchain?
+- **What bit us:** a `rizer-exdoc` real-fixture `@typedoc 'A charlist alias.'`
+  did not compile under Elixir 1.19.4 + OTP 28 --
+  `Module.preprocess_doc_meta/4` has no function clause for charlists, and
+  the compiler additionally emits a deprecation warning recommending the
+  `~c""` sigil. Single-quoted strings in `@doc`-family attributes are
+  syntactically valid (tree-sitter parses them as `charlist` nodes) but
+  compiler-rejected. The scanner correctly classifies them as
+  `AttributeBody::String`; the shape is reachable in source but unreachable
+  in real codebases.
+- **Mitigation:** `crates/rizer-exdoc/tests/fixtures/comprehensive_exdoc.ex`
+  uses only string-bodied doc attributes; charlist coverage stays in
+  `tests/bodies.rs::string_body_from_charlist` (constructed-input test).
+
+---
+
 ## Erlang abstract format
 
 ### `fun Mod:F/A` variable-module fun references are real OTP source patterns

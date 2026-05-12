@@ -10,8 +10,8 @@ defmodule ComprehensiveExdoc do
   @typedoc "A string alias."
   @type text :: String.t()
 
-  @typedoc 'A charlist alias.'
-  @type charlist_alias :: charlist()
+  @typedoc "A simple integer alias."
+  @type alias_t :: integer()
 
   @doc "Single-line doc."
   @spec single_line(integer()) :: integer()
@@ -46,9 +46,9 @@ defmodule ComprehensiveExdoc do
   @spec sigil_s_func() :: :ok
   def sigil_s_func(), do: :ok
 
-  @doc true
-  @spec true_doc_func() :: :ok
-  def true_doc_func(), do: :ok
+  @doc nil
+  @spec nil_doc_func() :: :ok
+  def nil_doc_func(), do: :ok
 
   @behaviour GenServer
 

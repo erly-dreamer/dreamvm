@@ -162,6 +162,17 @@ is added in a future release (to match the format-crate pattern), an
    Heredoc indentation is removed per Elixir's rule (the
    indentation of the closing `"""` is stripped from each
    line; this is what the Elixir compiler itself does).
+   Sigils (`~S"..."`, `~s"..."`) fall through to `Other` because
+   the sigil modifier may change interpretation.
+   Note: tree-sitter-elixir parses `'...'` charlist literals as
+   `charlist` nodes, which the scanner classifies as
+   `AttributeBody::String`. However, the Elixir compiler (verified
+   against the `mise.toml`-pinned Elixir 1.19.4 / OTP 28) rejects
+   charlist-bodied doc attributes via `Module.preprocess_doc_meta/4`
+   with a `FunctionClauseError`. This shape is syntactically
+   reachable in source but compiler-invalid in practice. The scanner
+   stays honest about what is in the source; the real-fixture does
+   not contain charlist-bodied doc attributes.
 3. **Hidden form classification.** `@doc false` or
    `@moduledoc false` produces `AttributeBody::Hidden`. The
    recognition is by the literal `atom` node with value
@@ -268,7 +279,10 @@ is added in a future release (to match the format-crate pattern), an
     similar -- assert it's an `Other` with the keyword text
   - `@spec foo(integer()) :: integer()` -> `Other` with the
     `::` signature text
-  - charlist `@typedoc 'classic'` -> `String("classic")`
+  - charlist `@typedoc 'classic'` -> `String("classic")` (constructed-
+    input test; charlist-bodied doc attributes are syntactically
+    reachable but compiler-rejected under Elixir 1.19.4 / OTP 28 --
+    see Behavioural guarantee 2)
   - multiple attributes on consecutive lines -> records in
     source order
   - nested `defmodule` -> all attributes surfaced
@@ -281,7 +295,8 @@ is added in a future release (to match the format-crate pattern), an
   `crates/rizer-exdoc/tests/fixtures/`:
   - hand-rolled `comprehensive_exdoc.ex`: a module exercising
     all four attribute names + Hidden + Other variants +
-    nested modules + heredoc + charlist + sigil-falls-through.
+    nested modules + heredoc + sigil-falls-through + non-ASCII.
+    All doc attributes compile under the pinned Elixir toolchain.
     Maintain manually.
   - hand-rolled `simple_exdoc.ex` exercising the minimum
     happy-path shape.
@@ -322,14 +337,12 @@ recovers from syntax errors; the scanner trusts that recovery.
   `.ex` files; assert attribute count + name distribution +
   spot-check known-body presence + assert no recognition
   failures.
-- **No oracle.** Per ADR 0010, this crate is a scanner over
-  UTF-8 source text using a fixed grammar. The "differential"
-  alternative would be running the Elixir compiler's own
-  `Module.get_attribute/2` traversal and comparing, which
-  conflates scanning with compile-time evaluation (the Elixir
-  compiler can rewrite `@doc` via `Module.put_attribute/3`
-  and we surface only what's in source). Per-shape unit tests
-  + real-fixture spot checks are sufficient.
+- **No differential oracle.** Running the Elixir compiler's
+  own `Module.get_attribute/2` traversal would conflate scanning
+  with compile-time evaluation -- the compiler can rewrite `@doc`
+  via `Module.put_attribute/3` and we surface only what is in
+  source. Per-shape unit tests + real-fixture spot checks are
+  sufficient.
 
 ## Runtime stance
 
