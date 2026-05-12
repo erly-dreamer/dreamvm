@@ -30,32 +30,41 @@ See `loop.md` for how to update this file.
 - *Eventually* mostly points at the roadmap; do not duplicate
   the roadmap here.
 
-**Next pickup.** Evaluate phase-8 anticipated `rizer-elixir-ast`
-against the tool-builder test before claiming. Quoted-expression
-AST from `Code.string_to_quoted/2` -- macro-expansion-stage
-output, distinct from Erlang abstract format. **Deps:**
-`rizer-source` and `rizer-etf` (for Dbgi-payload binary AST).
-**Consumer profile:** Elixir-specific analysis tools, macro
-expansion tracers, Elixir-aware linters. Likely heftier than
-exdoc; expect a design pass on shape (`{form, meta, args}`
-representation) before buildout dispatch.
+**Elixir-AST design pass.** The roadmap currently bundles two
+distinct concerns under `rizer-elixir-ast`: source-text quoted
+AST (`Code.string_to_quoted/2`) and Dbgi-payload binary AST.
+Diarizer survey suggests the split should be **by consumer
+profile**, not by AST source: pre-compile tool builders
+(formatters, macro inspectors, refactoring) want the source-text
+path; post-compile analyses (callgraph, type-flow, HCR-safety)
+want Dbgi. Provisional shape: `rizer-elixir-quoted` (source-text
+via `rizer-source`) and Dbgi-payload handling near
+`rizer-beam-format` (or own crate when shape clarifies). Don't
+import diarizer's unified-IR move -- that belongs to a future
+analyser-shaped consumer, not the AST crates themselves.
+**DoD for this chunk:** scope doc(s) landed, roadmap at-a-glance
+updated (split or kept-merged with documented reasoning), plan.md
+*Now* advances to whichever crate is dispatched first.
 
 ## Last completed
 
-**`rizer-exdoc` v0.1.** Phase-8 ExDoc module-attribute scanner;
-Layer 3 (depends on `rizer-source`). Scans `@doc`, `@moduledoc`,
-`@typedoc`, `@spec` via tree-sitter-elixir; produces a flat
-`DocAttributes` list with `AttributeBody` in three variants
-(`String` for string-literal/heredoc/charlist syntactic shapes,
-`Hidden` for `@doc false`, `Other` for keyword lists / spec
-signatures / sigils / complex expressions). 66 tests across
-recognition / bodies / positions / realfixture; two committed
-`.ex` fixtures (`comprehensive_exdoc.ex`, `simple_exdoc.ex`),
-both compile-clean under the pinned Elixir 1.19.4 / OTP 28
-toolchain. probe() per ADR 0018. New upstream-footguns entry:
-Elixir 1.x rejects charlist and `true` values for `@doc`-family
-attributes at compile time (syntactically reachable, compiler-
-invalid).
+**Inter-chunk polish (post-exdoc).** Three small commits closing
+out review-surfaced findings: ADR 0010 miscitation fixed in the
+remaining edoc/exdoc `Cargo.toml` comments (audit across all
+scope docs and crate metadata confirmed no other scanner-shaped
+crates miscite it); `rizer-source` empty-input panic fixed at
+the root in `build_green_tree` (zero-child root now wrapped
+explicitly so rowan's `GreenNodeBuilder::finish` has a node to
+return), regression-tested across all three languages, scope-doc
+Q4 retired, `rizer-exdoc` empty-source workaround dropped;
+dedicated `@doc nil -> Other("nil")` unit test added.
+
+Plus **`cargo xtask check-fixtures-compile`** MVP: walks
+`crates/*/tests/fixtures/` and runs the pinned-toolchain
+compiler against each `.erl` / `.ex` / `.gleam` source fixture,
+catching the class of drift that the rizer-exdoc charlist bug
+exposed. Wired into `just preflight` (15 erl, 8 ex, 1 gleam,
+9 skipped on first run). Skips cleanly when `mise` is absent.
 
 ## Up next
 
@@ -96,6 +105,30 @@ table:
   rizer-spec, rizer-fprof, rizer-beam-format, rizer-disk-log,
   rizer-dets, rizer-ets-snapshot) still wait for a
   non-test consumer.
+
+- **Multi-OTP CI matrix (deferred from check-fixtures-compile
+  MVP).** Single-toolchain compile-check shipped; multi-version
+  matrix is the next step. Dimensions: OTP 26 / 27 / 28
+  (paired with the matching Elixir build via mise's
+  `-otp-NN` suffix); Gleam version axis worth carrying since
+  Gleam's Erlang code-gen depends on specific Erlang APIs.
+  Needs: `.github/workflows/matrix.yml` (no GitHub workflows
+  exist yet), a `just preflight-matrix` recipe iterating via
+  `mise exec erlang@<vsn> --`, and a `oracles/fixture-compile/`
+  per-version compile-result oracle for differential tracking
+  (warnings vs errors differ across versions). Earns its place
+  when the second drift incident lands or when GitHub-side CI
+  becomes load-bearing for contributor onboarding.
+
+- **`rizer-project-probe/gleam_demo` third-party-package
+  drift.** Committed `build/packages/glisten` uses
+  `list.range/2` which no longer exists in `gleam_stdlib`.
+  Currently filtered out by `check-fixtures-compile` via the
+  `gleam_project_is_eligible()` guard (multi-package projects
+  are skipped). Real drift in the fixture corpus; needs an
+  upstream-version-pinned regeneration pass eventually. Not
+  blocking; the project-probe fixture's purpose (test layout
+  detection) is unaffected by the stale Gleam stdlib.
 
 ## Eventually
 
