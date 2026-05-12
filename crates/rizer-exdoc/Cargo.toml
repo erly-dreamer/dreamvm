@@ -8,10 +8,11 @@ description = "Scanner for ExDoc module attributes in Elixir source."
 
 # Layer 3: ExDoc attribute scanner (see crates/xtask/src/main.rs::layer_map).
 # Depends on rizer-source for Language::Elixir and ByteRange.
-# Sans-io per ADR 0002. No oracle per ADR 0010 (scanning UTF-8 source with
-# a fixed grammar; differential alternative would conflate scanning with
-# compile-time module attribute evaluation). Public surface declared in
-# docs/crates/rizer-exdoc.md.
+# Sans-io per ADR 0002. No differential oracle: scanning UTF-8 source with
+# a fixed grammar; the alternative (Module.get_attribute/2) would conflate
+# scanning with compile-time module-attribute evaluation. ADR 0010's
+# view-crate carve-out does not apply (view crates walk already-decoded
+# values). Public surface declared in docs/crates/rizer-exdoc.md.
 
 [dependencies]
 rizer-source = { path = "../rizer-source" }
