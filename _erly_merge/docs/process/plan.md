@@ -30,37 +30,32 @@ See `loop.md` for how to update this file.
 - *Eventually* mostly points at the roadmap; do not duplicate
   the roadmap here.
 
-**`rizer-exdoc` buildout.** Phase-8 Elixir analogue of
-`rizer-edoc`. Scan `@doc` / `@moduledoc` / `@typedoc`
-/ `@spec` module-attribute calls via tree-sitter-elixir
-(through `rizer-source`); produce a typed `DocSections`
-value mirroring `rizer-edoc`'s surface where it
-transfers and using an Elixir-specific shape where
-the format differs (attribute calls vs comment blocks).
-**Deps:** `rizer-source` (Elixir tree-sitter walking).
-**Consumer profile:** Elixir doc generators, LSP hover,
-doc-completeness linters. **DoD:** scope doc landed,
-real-fixture tests against committed `.ex` files,
-five workspace gates green, scope-doc Status set to
-`ready`, roadmap at-a-glance row flipped.
+**Next pickup.** Evaluate phase-8 anticipated `rizer-elixir-ast`
+against the tool-builder test before claiming. Quoted-expression
+AST from `Code.string_to_quoted/2` -- macro-expansion-stage
+output, distinct from Erlang abstract format. **Deps:**
+`rizer-source` and `rizer-etf` (for Dbgi-payload binary AST).
+**Consumer profile:** Elixir-specific analysis tools, macro
+expansion tracers, Elixir-aware linters. Likely heftier than
+exdoc; expect a design pass on shape (`{form, meta, args}`
+representation) before buildout dispatch.
 
 ## Last completed
 
-**Tools-unblocking sweep closeout.** Four ADRs (0018
-probe / 0019 canonical Mfa / 0020 streaming resync /
-0021 rizer-dialect) executed across 30+ rizer commits
-+ 8 rizer-tools commits. F-series follow-ups all
-landed: dead `rizer-trace-events::MfaArgs` deleted,
-`dialect.function` / `dialect.mfa` Erlang rendering
-aligned, fprof-engine `ExceptionFrom` integration
-test in rizer-tools (covers the regression where the
-event was routed to Unknown), upstream-wishlist
-structure normalised across the six tool docs with
-probe() and rizer-dialect / canonical-Mfa items moved
-to Resolved, probe() landed on the remaining six
-file-reading crates (erl-term / dets / disk-log /
-ets-snapshot / gleam-cache shipped; erl-ast
-documented as out-of-domain per AST-shape mandate).
+**`rizer-exdoc` v0.1.** Phase-8 ExDoc module-attribute scanner;
+Layer 3 (depends on `rizer-source`). Scans `@doc`, `@moduledoc`,
+`@typedoc`, `@spec` via tree-sitter-elixir; produces a flat
+`DocAttributes` list with `AttributeBody` in three variants
+(`String` for string-literal/heredoc/charlist syntactic shapes,
+`Hidden` for `@doc false`, `Other` for keyword lists / spec
+signatures / sigils / complex expressions). 66 tests across
+recognition / bodies / positions / realfixture; two committed
+`.ex` fixtures (`comprehensive_exdoc.ex`, `simple_exdoc.ex`),
+both compile-clean under the pinned Elixir 1.19.4 / OTP 28
+toolchain. probe() per ADR 0018. New upstream-footguns entry:
+Elixir 1.x rejects charlist and `true` values for `@doc`-family
+attributes at compile time (syntactically reachable, compiler-
+invalid).
 
 ## Up next
 
@@ -213,16 +208,4 @@ questions are not duplicated here.
 
 ## Recent discoveries
 
-- **rizer-source panics on empty input via rowan.** `rizer_source::parse`
-  panics on empty input through `rowan::GreenNodeBuilder` (rowan 0.16.1,
-  `builder.rs:128`). Both `extract_docs` and `probe` in `rizer-exdoc` guard
-  against this explicitly with a comment citing the rowan panic. The fix
-  properly belongs in `rizer-source` (add an empty-input guard before calling
-  into rowan); that is a `rizer-source` scope-level follow-up, not `rizer-exdoc`
-  work.
-- **rizer-edoc miscites ADR 0010 for its no-oracle decision.** The same
-  miscitation that `rizer-exdoc` carried (now fixed) exists in `rizer-edoc`'s
-  scope doc and/or module-level comment. ADR 0010 is the view-crate oracle-
-  inheritance criterion; `rizer-edoc` is not a view crate. Route: fix the
-  `rizer-edoc` citation in the next edoc-touching chunk; the reasoning is
-  identical to the one now in `rizer-exdoc`.
+(empty)

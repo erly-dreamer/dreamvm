@@ -1270,7 +1270,7 @@ crates. See that section for scope and consumer profiles.
 | `rizer-core-erlang`            | 3    | 8     | ready (v0.1) |
 | `rizer-behaviours`             | 4    | 8     | ready (v0.1) |
 | `rizer-edoc`                   | 3    | 8     | ready (v0.1) |
-| `rizer-exdoc`                  | 3    | 8     | anticipated |
+| `rizer-exdoc`                  | 3    | 8     | ready (v0.1) |
 | `rizer-elixir-ast`             | 3    | 8     | anticipated |
 | `rizer-project-lock`           | 4    | 8     | ready (v0.1) |
 | `rizer-crashdump`              | 3    | 7.5   | ready (v0.1)                |

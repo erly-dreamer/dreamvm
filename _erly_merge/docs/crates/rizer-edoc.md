@@ -311,14 +311,16 @@ text from the user's own toolchain. No DoS hardening.
 - **Real fixtures** (`tests/realfixture.rs`): two
   committed `.erl` files; assert section count + spot-
   check known-tag presence + assert no parse failures.
-- **No oracle.** Per ADR 0010, this crate is a
-  scanner over UTF-8 source text; the "differential"
-  alternative would be running OTP `edoc:files/1` and
-  comparing tag counts, which conflates scanning with
-  EDoc's higher-level semantics (it filters on doc-
-  comment shape and may drop tags we surface as
-  Unknown). Property tests + per-shape unit tests are
-  sufficient.
+- **No differential oracle.** Running OTP `edoc:files/1`
+  and comparing tag counts would conflate scanning with
+  EDoc's higher-level semantics (EDoc filters on doc-
+  comment shape and may drop tags we surface as Unknown).
+  Property tests + per-shape unit tests + the committed
+  real fixtures are sufficient. (ADR 0008 names the
+  differential-oracle discipline for format / protocol
+  crates; this crate is a source-text scanner, outside
+  that domain. ADR 0010's view-crate carve-out does not
+  apply either -- view crates walk already-decoded values.)
 
 ## Runtime stance
 
