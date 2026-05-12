@@ -14,6 +14,15 @@ value carrying the per-node metadata (`.ti` files), the per-node
 trace files (decoded via `rizer-trace-events`), and a
 timestamp-ordered merge across nodes.
 
+Two open paths are provided. The strict `open` gives a clean
+`TtbSession` or a typed error -- the right shape for programmatic
+readers of known-good recordings. The best-effort `open_best_effort`
+gives a `TtbSession` populated with only the readable nodes and
+attaches the full `SessionIntegrity` report (including broken nodes)
+via `TtbSession::integrity()` -- the right shape for forensic tools
+that need to surface what's wrong rather than fail before analysis
+starts. Both paths share one diagnostic walker (`inspect`).
+
 This is the second crate of phase 9's tracing slice (after
 `rizer-trace-events`). Forcing function: anyone analysing a
 production trace recording -- post-mortem inspectors, profiling
@@ -48,14 +57,30 @@ and per-file parsers that take bytes.
 ### Public API
 
 ```text
-// ----- session entry point ------------------------------------------
+// ----- directory entry points ---------------------------------------
 
-/// Open a TTB session directory. Returns a typed [`TtbSession`]
-/// holding the parsed metadata for each node and a deferred
-/// reader for per-node trace events. Total over the directory
-/// shape; never panics. Errors are recoverable
-/// (typed [`TtbError`]).
+/// Open a TTB session directory (strict). Returns a typed
+/// [`TtbSession`] or a typed error on the first per-node issue.
+/// Root-level orphan / wrap-segment files do not block open.
 pub fn open(path: impl AsRef<Path>)
+    -> Result<TtbSession, TtbError>;
+
+/// Diagnostic walk of a TTB session directory. Returns a
+/// structured report of every per-node and root-level issue
+/// without short-circuiting. Only errors on read_dir() failure.
+pub fn inspect(path: impl AsRef<Path>)
+    -> Result<SessionIntegrity, TtbError>;
+
+/// Returns true if the directory is plausibly a TTB session.
+/// False positives are bugs; false negatives on edge inputs are
+/// acceptable. Does not call open.
+pub fn probe(path: impl AsRef<Path>)
+    -> Result<bool, TtbError>;
+
+/// Permissive open: returns a TtbSession with only the readable
+/// nodes. The full integrity report (including broken nodes) is
+/// attached via TtbSession::integrity().
+pub fn open_best_effort(path: impl AsRef<Path>)
     -> Result<TtbSession, TtbError>;
 
 /// A parsed TTB session.
@@ -63,6 +88,7 @@ pub fn open(path: impl AsRef<Path>)
 pub struct TtbSession {
     root: PathBuf,
     nodes: Vec<NodeEntry>,
+    integrity: SessionIntegrity,
 }
 
 impl TtbSession {
@@ -71,6 +97,10 @@ impl TtbSession {
 
     /// Every node detected in the session, in directory order.
     pub fn nodes(&self) -> &[NodeEntry];
+
+    /// The full integrity report. Always present -- both open paths
+    /// walk the directory once and attach the report.
+    pub fn integrity(&self) -> &SessionIntegrity;
 
     /// Read all events for one node, eagerly.
     pub fn read_node(&self, node: &Atom)
@@ -81,6 +111,56 @@ impl TtbSession {
     /// node. Mirrors `ttb:format/1`'s default merge path.
     pub fn read_merged(&self)
         -> Result<Vec<NodeTraceEvent>, TtbError>;
+}
+
+/// Diagnostic report for a TTB session directory. Produced by
+/// inspect() and attached to every TtbSession.
+#[derive(Debug, Clone)]
+pub struct SessionIntegrity {
+    pub root: PathBuf,
+    pub nodes: Vec<NodeIntegrity>,
+    pub orphan_trace_files: Vec<PathBuf>,
+    pub wrap_segment_files: Vec<PathBuf>,
+    /// Root-level issues only (NoMetadataFiles, OrphanTraceFile,
+    /// UnsupportedWrapSegment). Per-node issues live on
+    /// NodeIntegrity::issues. Use all_issues() for both.
+    pub issues: Vec<IntegrityIssue>,
+}
+
+impl SessionIntegrity {
+    /// True iff no root-level issues and no per-node issues.
+    pub fn is_complete(&self) -> bool;
+    /// Iterate root-level + per-node issues in order.
+    pub fn all_issues(&self) -> impl Iterator<Item = &IntegrityIssue>;
+    pub fn metadata_files(&self) -> usize;
+    pub fn readable_metadata_files(&self) -> usize;
+    pub fn readable_nodes(&self) -> usize;
+    pub fn trace_roots(&self) -> usize;
+    pub fn is_ttb_session(&self) -> bool;
+}
+
+/// Per-node diagnostic from inspect().
+#[derive(Debug, Clone)]
+pub struct NodeIntegrity {
+    pub ti_path: PathBuf,
+    pub trace_path: PathBuf,
+    pub node: Option<Atom>,
+    pub metadata: Option<TtbMetadata>,
+    /// Some only when both node key and trace file are present.
+    pub entry: Option<NodeEntry>,
+    pub issues: Vec<IntegrityIssue>,
+}
+
+/// An issue found during inspect().
+#[derive(Debug, Clone)]
+pub enum IntegrityIssue {
+    NoMetadataFiles { root: PathBuf },
+    MetadataReadFailed { path: PathBuf, source: Arc<io::Error> },
+    MetadataParseFailed { path: PathBuf, source: Arc<TtbError> },
+    NodeKeyMissing { path: PathBuf },
+    TraceFileMissing { path: PathBuf },
+    OrphanTraceFile { path: PathBuf },
+    UnsupportedWrapSegment { path: PathBuf },
 }
 
 /// One node's metadata, derived from a single `<root>.ti` file.
@@ -287,13 +367,15 @@ clock-skew correction (TTB does not do it either).
   up split across `<root>.0.wrp`, `<root>.1.wrp`, ...,
   `<root>.<N-1>.wrp` segments rotating through the disk_log
   wrap mechanism. v0.1 reads exactly one segment file per
-  node (the single non-wrap case). *Engineering reason:*
-  wrap-segment ordering requires reading the disk_log `.idx`
-  sidecar (which `rizer-disk-log` already parses) and
-  threading per-segment offsets; the current consumer
-  profile (a forensic snapshot from a single trace
-  recording) doesn't typically use wrap. Lands when a
-  consumer with a multi-segment wrap session surfaces.
+  node (the single non-wrap case). v0.1 surfaces presence
+  as `IntegrityIssue::UnsupportedWrapSegment` on `inspect()`
+  so partial-session tooling can flag the omission.
+  *Engineering reason:* wrap-segment ordering requires reading
+  the disk_log `.idx` sidecar (which `rizer-disk-log` already
+  parses) and threading per-segment offsets; the current
+  consumer profile (a forensic snapshot from a single trace
+  recording) doesn't typically use wrap. Lands when a consumer
+  with a multi-segment wrap session surfaces.
 - **Streaming merge iterator.** v0.1 returns
   `Vec<NodeTraceEvent>` from `read_merged`. *Engineering
   reason:* the merge requires holding one frame from each
@@ -350,6 +432,13 @@ clock-skew correction (TTB does not do it either).
   bytes.
 - Property test (proptest): `parse_metadata` never panics
   on arbitrary bytes.
+- `inspect`, `probe`, `open_best_effort` implemented as
+  documented. `SessionIntegrity`, `NodeIntegrity`,
+  `IntegrityIssue` types exported. `TtbSession::integrity()`
+  accessor present on all sessions (strict and best-effort).
+  Per-variant integrity unit tests cover missing trace file,
+  missing node key, orphan file, wrap segment, and typed-source
+  parse failure assertions.
 - Layer 4 entry in `crates/xtask/src/main.rs::layer_map`.
 - All five gates green (build, test, clippy, fmt,
   check-layers).

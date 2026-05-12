@@ -1,8 +1,10 @@
 //! Per-error-variant + per-shape unit tests for rizer-ttb.
 
+use std::path::Path;
+
 use rizer_etf::Term;
 use rizer_symbols::{Atom, Pid};
-use rizer_ttb::{PidInfo, TtbError, parse_metadata};
+use rizer_ttb::{IntegrityIssue, PidInfo, TtbError, parse_metadata};
 
 fn small_atom(name: &str) -> Term {
     Term::Atom(name.parse().unwrap())
@@ -163,4 +165,228 @@ fn read_node_unknown_returns_typed_error() {
     let nope: Atom = "no_such_node".parse().unwrap();
     let err = session.read_node(&nope).unwrap_err();
     assert!(matches!(err, TtbError::UnknownNode { .. }));
+}
+
+// ------------------------------------------------------------------
+// Helpers shared by integrity tests
+// ------------------------------------------------------------------
+
+/// Write a `.ti` file containing one `{node, node_name}` config frame.
+fn write_ti_with_node(dir: &Path, stem: &str, node_name: &str) {
+    let config_term = Term::Tuple(vec![
+        Term::Atom("node".parse().unwrap()),
+        Term::Atom(node_name.parse().unwrap()),
+    ]);
+    let bytes = frame_short(&config_term);
+    let ti_path = dir.join(format!("{stem}.ti"));
+    std::fs::write(&ti_path, &bytes).expect("write .ti");
+}
+
+/// Write a `.ti` file and its matching empty trace file.
+fn write_node_pair(dir: &Path, stem: &str, node_name: &str) {
+    write_ti_with_node(dir, stem, node_name);
+    let trace_path = dir.join(stem);
+    std::fs::write(&trace_path, b"").expect("write trace");
+}
+
+/// Write a `.ti` file with no `node` key (uses a different key so
+/// the parse succeeds but `extract_node_atom` finds nothing).
+fn write_ti_no_node_key(dir: &Path, stem: &str) {
+    let config_term = Term::Tuple(vec![
+        Term::Atom("file".parse().unwrap()),
+        Term::Atom("some_log".parse().unwrap()),
+    ]);
+    let bytes = frame_short(&config_term);
+    let ti_path = dir.join(format!("{stem}.ti"));
+    std::fs::write(&ti_path, &bytes).expect("write .ti");
+}
+
+// ------------------------------------------------------------------
+// inspect / probe / open_best_effort tests
+// ------------------------------------------------------------------
+
+#[test]
+fn probe_returns_false_for_empty_directory() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let result = rizer_ttb::probe(tmp.path()).expect("probe Ok");
+    assert!(!result, "empty dir should not probe as TTB session");
+}
+
+#[test]
+fn probe_returns_true_for_existing_fixture() {
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/single-node-typical");
+    let result = rizer_ttb::probe(&path).expect("probe Ok");
+    assert!(
+        result,
+        "single-node-typical fixture should probe as TTB session"
+    );
+}
+
+#[test]
+fn inspect_reports_missing_trace_file() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    // Write .ti only; no trace file alongside it.
+    write_ti_with_node(tmp.path(), "mynode@host-log", "mynode@host");
+
+    let report = rizer_ttb::inspect(tmp.path()).expect("inspect Ok");
+    assert_eq!(report.nodes.len(), 1);
+    let node = &report.nodes[0];
+    assert!(
+        node.entry.is_none(),
+        "entry must be None when trace file is absent"
+    );
+    let has_missing = node
+        .issues
+        .iter()
+        .any(|i| matches!(i, IntegrityIssue::TraceFileMissing { .. }));
+    assert!(
+        has_missing,
+        "expected TraceFileMissing issue, got: {:?}",
+        node.issues
+    );
+}
+
+#[test]
+fn inspect_reports_node_key_missing() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let stem = "nodeless@host-log";
+    write_ti_no_node_key(tmp.path(), stem);
+    // Also write the trace file so only the missing-key issue fires.
+    std::fs::write(tmp.path().join(stem), b"").expect("write trace");
+
+    let report = rizer_ttb::inspect(tmp.path()).expect("inspect Ok");
+    assert_eq!(report.nodes.len(), 1);
+    let node = &report.nodes[0];
+    assert!(
+        node.entry.is_none(),
+        "entry must be None when node key is absent"
+    );
+    let has_key_missing = node
+        .issues
+        .iter()
+        .any(|i| matches!(i, IntegrityIssue::NodeKeyMissing { .. }));
+    assert!(
+        has_key_missing,
+        "expected NodeKeyMissing, got: {:?}",
+        node.issues
+    );
+}
+
+#[test]
+fn inspect_reports_orphan_trace_and_wrap_segments() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    // Orphan: a file with no matching .ti
+    std::fs::write(tmp.path().join("lonely-trace"), b"").expect("write orphan");
+    // Wrap segment
+    std::fs::write(tmp.path().join("some.0.wrp"), b"").expect("write wrp");
+
+    let report = rizer_ttb::inspect(tmp.path()).expect("inspect Ok");
+    assert!(
+        !report.orphan_trace_files.is_empty(),
+        "orphan_trace_files should be populated"
+    );
+    assert!(
+        !report.wrap_segment_files.is_empty(),
+        "wrap_segment_files should be populated"
+    );
+    let has_orphan = report
+        .issues
+        .iter()
+        .any(|i| matches!(i, IntegrityIssue::OrphanTraceFile { .. }));
+    let has_wrap = report
+        .issues
+        .iter()
+        .any(|i| matches!(i, IntegrityIssue::UnsupportedWrapSegment { .. }));
+    assert!(has_orphan, "expected OrphanTraceFile in root issues");
+    assert!(has_wrap, "expected UnsupportedWrapSegment in root issues");
+}
+
+#[test]
+fn inspect_reports_metadata_parse_failure_with_typed_source() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    // Write garbage bytes that are not valid ETF frames.
+    let ti_path = tmp.path().join("bad@host-log.ti");
+    // A size byte of 10 but only 2 bytes of garbage body -> MetadataTruncated.
+    std::fs::write(&ti_path, b"\x0aXY").expect("write bad .ti");
+
+    let report = rizer_ttb::inspect(tmp.path()).expect("inspect Ok");
+    assert_eq!(report.nodes.len(), 1);
+    let node = &report.nodes[0];
+    let parse_err = node.issues.iter().find_map(|i| {
+        if let IntegrityIssue::MetadataParseFailed { source, .. } = i {
+            Some(source.clone())
+        } else {
+            None
+        }
+    });
+    let source = parse_err.expect("expected MetadataParseFailed issue");
+    // The source must be a typed TtbError (MetadataTruncated), not a
+    // String-backed error.
+    assert!(
+        matches!(*source, TtbError::MetadataTruncated { .. }),
+        "expected MetadataTruncated inside Arc, got: {:?}",
+        source
+    );
+}
+
+#[test]
+fn open_best_effort_includes_readable_nodes_when_others_broken() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    // Good node: .ti + trace file.
+    write_node_pair(tmp.path(), "good@host-log", "good@host");
+    // Broken node: .ti only, no trace file.
+    write_ti_with_node(tmp.path(), "bad@host-log", "bad@host");
+
+    let session = rizer_ttb::open_best_effort(tmp.path()).expect("best-effort open Ok");
+    assert_eq!(
+        session.nodes().len(),
+        1,
+        "only the readable node should be in the session"
+    );
+    assert!(
+        !session.integrity().is_complete(),
+        "integrity should not be complete when one node is broken"
+    );
+}
+
+#[test]
+fn open_strict_still_fails_on_missing_trace_file() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    write_ti_with_node(tmp.path(), "node@host-log", "node@host");
+
+    let err = rizer_ttb::open(tmp.path()).unwrap_err();
+    // The strict open must fail -- either Io{NotFound} or similar.
+    // We do not assert the exact variant because the trace-missing
+    // mapping goes through TtbError::Io.
+    let _ = err; // just assert it is Err, not Ok
+}
+
+#[test]
+fn open_strict_ignores_orphan_and_wrap_files() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    // Valid node pair.
+    write_node_pair(tmp.path(), "node@host-log", "node@host");
+    // Orphan and wrap files that strict open should tolerate.
+    std::fs::write(tmp.path().join("orphan"), b"").expect("write orphan");
+    std::fs::write(tmp.path().join("wrap.0.wrp"), b"").expect("write wrp");
+
+    let session = rizer_ttb::open(tmp.path()).expect("strict open should succeed despite extras");
+    assert_eq!(session.nodes().len(), 1);
+}
+
+#[test]
+fn session_integrity_is_accessible_after_strict_open() {
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/single-node-typical");
+    let session = rizer_ttb::open(&path).expect("opens");
+    let integrity = session.integrity();
+    assert!(
+        integrity.is_complete(),
+        "single-node-typical fixture should be a complete session"
+    );
+    assert!(
+        integrity.is_ttb_session(),
+        "single-node-typical fixture should identify as a TTB session"
+    );
 }

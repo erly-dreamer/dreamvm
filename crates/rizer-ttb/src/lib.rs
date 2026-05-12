@@ -4,20 +4,37 @@
 //! with a small `.ti` metadata-file parser and a timestamp-merge
 //! pass.
 //!
+//! Two open paths are provided:
+//!
+//! - **Strict** ([`open`]): returns a clean `TtbSession` or a typed
+//!   error. The right shape for programmatic readers of known-good
+//!   recordings.
+//! - **Best-effort** ([`open_best_effort`]): returns a `TtbSession`
+//!   with only the readable nodes; the full [`SessionIntegrity`]
+//!   report (including broken nodes) is attached via
+//!   [`TtbSession::integrity`]. The right shape for forensic tools
+//!   that need to surface what's wrong rather than fail before
+//!   analysis starts.
+//!
+//! Both paths share one walker ([`inspect`]). See
+//! `docs/crates/rizer-ttb.md` for the full scope, format details,
+//! and trust model.
+//!
 //! Layer 4 composition crate. Per-file parsers ([`parse_metadata`])
 //! are sans-io. The session walker ([`open`]) uses `std::fs`
 //! synchronously.
-//!
-//! See `docs/crates/rizer-ttb.md` for the full scope, format
-//! details, and trust model.
 
 #![forbid(unsafe_code)]
 
 mod error;
+pub mod integrity;
 mod metadata;
 mod session;
 
 pub use error::TtbError;
+pub use integrity::{
+    IntegrityIssue, NodeIntegrity, SessionIntegrity, inspect, open_best_effort, probe,
+};
 pub use metadata::{PidInfo, TtbMetadata, parse_metadata};
 pub use session::{NodeEntry, NodeTraceEvent, TtbSession, open};
 

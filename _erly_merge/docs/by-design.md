@@ -423,6 +423,20 @@ The `$` prefix is intentional: no tree-sitter grammar node uses
 current or future grammar variant. Documented in the field doc on
 `ParsedSource::kind_strings` and in `docs/crates/rizer-source.md`.
 
+## Why does rizer-ttb have both strict `open` and `open_best_effort`?
+
+Forensic inspectors are a primary consumer profile. They need to
+load whatever is loadable from a damaged or partial TTB recording
+and surface what's broken as caveats, not fail before analysis
+starts. The strict `open` is the right shape for a programmatic
+reader of clean recordings (its semantics are "give me a clean
+session or tell me precisely why not"). The best-effort `open` is
+the right shape for a tool that has a user looking at the
+diagnostic output. Both paths share one walker (`inspect`); the
+strict path converts the first per-node issue to a typed
+`TtbError`. ADR 0018 anticipated this directory-aware probe
+follow-up and left the shape open for the consumer to drive.
+
 ## Why does the rizer-ttb / rizer-fprof fixture generator not start net_kernel anymore?
 
 Earlier versions of `cargo xtask gen-ttb-fixtures` and

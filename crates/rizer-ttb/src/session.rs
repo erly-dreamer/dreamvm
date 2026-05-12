@@ -4,13 +4,14 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use rizer_etf::Term;
-use rizer_symbols::Atom;
 use rizer_trace_events::{Timestamp, TraceEvent};
 
 use crate::error::TtbError;
-use crate::metadata::{TtbMetadata, parse_metadata};
+use crate::integrity::{IntegrityIssue, SessionIntegrity, inspect};
+use crate::metadata::TtbMetadata;
+use rizer_symbols::Atom;
 
 /// One node's entry in a TTB session.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,6 +38,7 @@ pub struct NodeTraceEvent {
 pub struct TtbSession {
     root: PathBuf,
     nodes: Vec<NodeEntry>,
+    integrity: SessionIntegrity,
 }
 
 impl TtbSession {
@@ -46,6 +48,13 @@ impl TtbSession {
 
     pub fn nodes(&self) -> &[NodeEntry] {
         &self.nodes
+    }
+
+    /// The full integrity report for this session. Always present --
+    /// strict `open` and `open_best_effort` both walk the directory
+    /// once and attach the report.
+    pub fn integrity(&self) -> &SessionIntegrity {
+        &self.integrity
     }
 
     pub fn read_node(&self, node: &Atom) -> Result<Vec<TraceEvent>, TtbError> {
@@ -77,6 +86,22 @@ impl TtbSession {
         // first.
         all.sort_by_key(|nte| event_timestamp(&nte.event));
         Ok(all)
+    }
+
+    /// Construct from an `inspect()` result. Pulls readable `NodeEntry`
+    /// values out of `integrity.nodes` and keeps the integrity inside.
+    pub(crate) fn from_integrity(integrity: SessionIntegrity) -> TtbSession {
+        let root = integrity.root.clone();
+        let nodes: Vec<NodeEntry> = integrity
+            .nodes
+            .iter()
+            .filter_map(|n| n.entry.clone())
+            .collect();
+        TtbSession {
+            root,
+            nodes,
+            integrity,
+        }
     }
 }
 
@@ -132,65 +157,70 @@ fn event_timestamp(ev: &TraceEvent) -> (i128, i128) {
     }
 }
 
-// ---------------------------------------------------------------------
+// ------------------------------------------------------------------
 // Directory open
-// ---------------------------------------------------------------------
+// ------------------------------------------------------------------
 
-/// Open a TTB session directory.
+/// Open a TTB session directory (strict).
+///
+/// Equivalent to `inspect()` followed by failing on the first
+/// per-node issue. Root-level orphan / wrap-segment issues do not
+/// block open (preserving v0.1 behaviour: the strict walker
+/// silently ignored non-`.ti` files). Returns `TtbError::NoNodes`
+/// when the directory has no `.ti` files.
 pub fn open(path: impl AsRef<Path>) -> Result<TtbSession, TtbError> {
-    let root = path.as_ref().to_path_buf();
-    let entries = fs::read_dir(&root).map_err(|source| TtbError::Io {
-        path: root.clone(),
-        source,
-    })?;
-
-    let mut ti_paths: Vec<PathBuf> = Vec::new();
-    for entry in entries {
-        let entry = entry.map_err(|source| TtbError::Io {
-            path: root.clone(),
-            source,
-        })?;
-        let p = entry.path();
-        if p.extension().and_then(|s| s.to_str()) == Some("ti") {
-            ti_paths.push(p);
-        }
-    }
-    if ti_paths.is_empty() {
-        return Err(TtbError::NoNodes { root });
-    }
-    ti_paths.sort();
-
-    let mut nodes = Vec::with_capacity(ti_paths.len());
-    for ti_path in ti_paths {
-        let bytes = fs::read(&ti_path).map_err(|source| TtbError::Io {
-            path: ti_path.clone(),
-            source,
-        })?;
-        let metadata = parse_metadata(&bytes)?;
-        let node = extract_node_atom(&metadata).ok_or_else(|| TtbError::NodeKeyMissing {
-            path: ti_path.clone(),
-        })?;
-
-        // Trace file path: strip `.ti`. Wrap-segment files would
-        // be `<root>.0.wrp` etc.; v0.1 reads only the base
-        // (non-wrap) shape (see scope doc deferred entry).
-        let trace_path = ti_path.with_extension("");
-        nodes.push(NodeEntry {
-            node,
-            trace_path,
-            metadata,
+    let mut integrity = inspect(path)?;
+    if integrity.nodes.is_empty() {
+        return Err(TtbError::NoNodes {
+            root: integrity.root,
         });
     }
-    Ok(TtbSession { root, nodes })
+    // Per-node issues block strict open; root-level issues do not.
+    for node in &mut integrity.nodes {
+        if !node.issues.is_empty() {
+            return Err(issue_to_strict_error(node.issues.remove(0)));
+        }
+    }
+    Ok(TtbSession::from_integrity(integrity))
 }
 
-fn extract_node_atom(metadata: &TtbMetadata) -> Option<Atom> {
-    metadata
-        .config
-        .iter()
-        .find(|(k, _)| k.as_str() == "node")
-        .and_then(|(_, v)| match v {
-            Term::Atom(a) => Some(a.clone()),
-            _ => None,
-        })
+/// Map a per-node `IntegrityIssue` to the corresponding `TtbError`
+/// for strict `open()`.
+fn issue_to_strict_error(issue: IntegrityIssue) -> TtbError {
+    match issue {
+        IntegrityIssue::MetadataReadFailed { path, source } => {
+            // Arc refcount is 1 here (integrity was just constructed).
+            match Arc::try_unwrap(source) {
+                Ok(e) => TtbError::Io { path, source: e },
+                // Unreachable in practice; synthesise a clean error.
+                Err(arc) => TtbError::Io {
+                    path,
+                    source: std::io::Error::new(arc.kind(), arc.to_string()),
+                },
+            }
+        }
+        IntegrityIssue::MetadataParseFailed { source, .. } => {
+            match Arc::try_unwrap(source) {
+                Ok(e) => e,
+                // Unreachable in practice.
+                Err(arc) => TtbError::MetadataFrameShape {
+                    offset: 0,
+                    detail: format!("(reparse needed: {arc})"),
+                },
+            }
+        }
+        IntegrityIssue::NodeKeyMissing { path } => TtbError::NodeKeyMissing { path },
+        IntegrityIssue::TraceFileMissing { path } => TtbError::Io {
+            source: std::io::Error::new(std::io::ErrorKind::NotFound, "trace file missing"),
+            path,
+        },
+        // Root-level issues are never passed to this function; these
+        // arms exist so the match is exhaustive.
+        IntegrityIssue::NoMetadataFiles { root } => TtbError::NoNodes { root },
+        IntegrityIssue::OrphanTraceFile { path }
+        | IntegrityIssue::UnsupportedWrapSegment { path } => TtbError::Io {
+            source: std::io::Error::other("unexpected root issue"),
+            path,
+        },
+    }
 }
