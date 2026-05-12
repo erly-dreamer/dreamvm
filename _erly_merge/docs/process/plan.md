@@ -85,14 +85,14 @@ table:
 - **Multi-OTP fixture infrastructure** -- shared helpers
   landed; adoption is opt-in per crate via the `--otp <vsn>`
   pattern documented in `docs/stewardship/multi-otp-fixtures.md`.
-  CI lane earns its place at second adopter. *Trigger
-  pressure:* three drift findings accumulated in recent
-  chunks -- rizer-edoc (OTP-27 `-doc` migration emptied
-  realfixtures), rizer-behaviours (OTP-28 `fun Mod:F/A` in
-  real `gen_server.erl`; resolved via `rizer-erl-ast` Q11
-  fix), and the standing rizer-supervisor `which_child/2`
-  deferral (OTP-28+). When a third concrete adopter or a
-  real consumer surfaces, lift CI-lane work into *Now*.
+  Drift findings accumulated: rizer-edoc (OTP-27 `-doc`
+  migration emptied realfixtures), rizer-behaviours (OTP-28
+  `fun Mod:F/A` in real `gen_server.erl`), rizer-supervisor
+  `which_child/2` deferral (OTP-28+), and rizer-exdoc's hard
+  pin on Elixir 1.19.4 captured in upstream-footguns. The
+  trigger language ("third concrete adopter lifts CI lane
+  into *Now*") is superseded by the explicit follow-up entry
+  below for the Multi-OTP CI matrix.
 - **Serde adoption (ADR 0014).** Now shipped on
   rizer-symbols, rizer-crashdump, rizer-etf,
   rizer-trace-events, rizer-fprof's siblings (eprof,
