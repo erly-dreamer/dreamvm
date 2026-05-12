@@ -213,6 +213,24 @@ fn other_from_doc_true() {
     }
 }
 
+#[test]
+fn other_from_doc_nil() {
+    // @doc nil is accepted by the Elixir compiler (means "no doc, explicitly")
+    // but is not the canonical "hide" shape -- surfaces as Other("nil"),
+    // distinct from Hidden. The comprehensive fixture exercises this shape;
+    // this is the dedicated unit-level assertion.
+    let src = "@doc nil";
+    let attrs = extract_docs(src);
+    assert!(
+        matches!(&attrs.attributes[0].body, AttributeBody::Other(_)),
+        "@doc nil should be Other, not Hidden; got {:?}",
+        attrs.attributes[0].body
+    );
+    if let AttributeBody::Other(text) = &attrs.attributes[0].body {
+        assert_eq!(text, "nil");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Non-ASCII content preserved
 // ---------------------------------------------------------------------------

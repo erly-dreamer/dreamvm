@@ -35,13 +35,6 @@ use crate::types::{AttributeBody, AttributeName, DocAttribute, DocAttributes};
 /// `MISSING` nodes but the walk still surfaces any complete attribute calls that
 /// were recovered. Empty source returns empty `DocAttributes`.
 pub fn extract_docs(source: &str) -> DocAttributes {
-    // rizer_source::parse panics on empty input via rowan's GreenNodeBuilder;
-    // guard avoids that path. Remove if rizer-source gains an empty-input guard.
-    if source.is_empty() {
-        return DocAttributes {
-            attributes: Vec::new(),
-        };
-    }
     let parsed = parse(Language::Elixir, source);
     let mut attributes: Vec<DocAttribute> = Vec::new();
     walk_node(parsed.tree.root_node(), source, &mut attributes);
@@ -54,11 +47,6 @@ pub fn extract_docs(source: &str) -> DocAttributes {
 /// Implemented as an early-return walk; does not allocate the full result.
 /// Per ADR 0018.
 pub fn probe(source: &str) -> bool {
-    // rizer_source::parse panics on empty input via rowan's GreenNodeBuilder;
-    // guard avoids that path. Remove if rizer-source gains an empty-input guard.
-    if source.is_empty() {
-        return false;
-    }
     let parsed = parse(Language::Elixir, source);
     probe_node(parsed.tree.root_node(), source)
 }
