@@ -321,11 +321,34 @@
 //!                              under `crates/rizer-exdoc/tests/fixtures/`. This command
 //!                              reports that and exits cleanly. No Elixir toolchain
 //!                              required.
+//!   check-fixtures-compile     Compile every hand-rolled source fixture under
+//!                              `crates/*/tests/fixtures/` against the mise.toml-pinned
+//!                              toolchain. Catches drift where a fixture is syntactically
+//!                              valid text but compiler-rejected (the rizer-exdoc charlist
+//!                              regression was exactly this shape).
+//!
+//!                              `.erl` -> `erlc -o <tmpdir> <files...>` (grouped by
+//!                              directory so inter-module references resolve).
+//!                              `.ex`  -> `elixirc -o <tmpdir> <file>` (one at a time;
+//!                              each is a standalone module).
+//!                              `.gleam` -> `gleam check` in the nearest ancestor
+//!                              directory containing `gleam.toml`; skipped when no
+//!                              project root is found (standalone .gleam files such as
+//!                              rizer-gleam-cache fixtures and rizer-source fixtures
+//!                              cannot be compiled without a project context).
+//!                              Build-system artefacts under `build/`, `_build/`, and
+//!                              `deps/` are skipped silently -- they carry inter-module
+//!                              dependencies that require the full project build and are
+//!                              not hand-rolled source under our control.
+//!
+//!                              If `mise` is not on PATH the command prints a clear
+//!                              message and exits 0 so CI environments without mise
+//!                              are not hard-blocked.
 
 #![forbid(unsafe_code)]
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{self, Command};
 use std::time::Instant;
 
@@ -339,6 +362,7 @@ fn main() {
         Some("preflight") => exit_on_err(cmd_preflight()),
         Some("check-layers") => exit_on_err(cmd_check_layers()),
         Some("check-roadmap-status") => exit_on_err(cmd_check_roadmap_status()),
+        Some("check-fixtures-compile") => exit_on_err(cmd_check_fixtures_compile()),
         Some("gen-atom-oracle") => exit_on_err(oracle::gen_atom_oracle()),
         Some("gen-elixir-module-oracle") => exit_on_err(oracle::gen_elixir_module_oracle()),
         Some("gen-etf-oracle") => exit_on_err(oracle::gen_etf_oracle()),
@@ -418,7 +442,8 @@ fn exit_on_err(result: Result<(), String>) {
 fn usage() {
     eprintln!("usage: cargo xtask <subcommand>");
     eprintln!(
-        "available: preflight, check-layers, check-roadmap-status, sync-fixture-cache, \
+        "available: preflight, check-layers, check-roadmap-status, check-fixtures-compile, \
+         sync-fixture-cache, \
          gen-atom-oracle, gen-elixir-module-oracle, \
          gen-etf-oracle, gen-beam-format-oracle, gen-cookie-oracle, gen-erl-ast-oracle, \
          gen-epmd-oracle, gen-erldist-oracle, gen-rpc-oracle, gen-spec-oracle, \
@@ -462,6 +487,10 @@ fn cmd_preflight() -> Result<(), String> {
             ],
         ),
         ("test", &["test", "--workspace"]),
+        (
+            "xtask check-fixtures-compile",
+            &["xtask", "check-fixtures-compile"],
+        ),
         ("xtask check-layers", &["xtask", "check-layers"]),
         (
             "xtask check-roadmap-status",
@@ -494,6 +523,325 @@ fn cmd_preflight() -> Result<(), String> {
     );
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// check-fixtures-compile
+// ---------------------------------------------------------------------------
+
+/// True if the path component contains a build-system artefact directory.
+/// These trees carry inter-module dependencies that require the full project
+/// build and are not hand-rolled source under our control.
+fn is_build_artifact(path: &Path) -> bool {
+    path.components().any(|c| {
+        matches!(
+            c.as_os_str().to_str(),
+            Some("build") | Some("_build") | Some("deps")
+        )
+    })
+}
+
+/// Walk `crates/*/tests/fixtures/` and collect all `.erl`, `.ex`, and
+/// `.gleam` source files, skipping build-system artefacts.
+struct FixtureSources {
+    erls: Vec<PathBuf>,
+    exs: Vec<PathBuf>,
+    gleams: Vec<PathBuf>,
+}
+
+fn collect_fixture_sources(crates_dir: &Path) -> Result<FixtureSources, String> {
+    let mut erls: Vec<PathBuf> = Vec::new();
+    let mut exs: Vec<PathBuf> = Vec::new();
+    let mut gleams: Vec<PathBuf> = Vec::new();
+
+    let entries = std::fs::read_dir(crates_dir)
+        .map_err(|e| format!("read_dir {}: {e}", crates_dir.display()))?;
+
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("read_dir entry: {e}"))?;
+        let crate_dir = entry.path();
+        if !crate_dir.is_dir() {
+            continue;
+        }
+        let fixtures_dir = crate_dir.join("tests/fixtures");
+        if !fixtures_dir.is_dir() {
+            continue;
+        }
+        collect_sources_recursive(&fixtures_dir, &mut erls, &mut exs, &mut gleams);
+    }
+
+    erls.sort();
+    exs.sort();
+    gleams.sort();
+    Ok(FixtureSources { erls, exs, gleams })
+}
+
+fn collect_sources_recursive(
+    dir: &Path,
+    erls: &mut Vec<PathBuf>,
+    exs: &mut Vec<PathBuf>,
+    gleams: &mut Vec<PathBuf>,
+) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_sources_recursive(&path, erls, exs, gleams);
+            continue;
+        }
+        if is_build_artifact(&path) {
+            continue;
+        }
+        match path.extension().and_then(|e| e.to_str()) {
+            Some("erl") => erls.push(path),
+            Some("ex") => exs.push(path),
+            Some("gleam") => gleams.push(path),
+            _ => {} // skip silently
+        }
+    }
+}
+
+/// Check whether `mise` is on PATH and has the required Erlang toolchain.
+/// Returns `Ok(true)` if available, `Ok(false)` if absent (caller should skip
+/// gracefully), `Err` only for unexpected I/O failures.
+fn mise_available() -> bool {
+    // A plain `mise exec -- erlc` with no args exits non-zero but prints usage
+    // to stderr; that is enough to confirm mise + erlc are reachable.
+    Command::new("mise")
+        .args(["exec", "--", "erlc"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok()
+}
+
+/// Compile `.erl` fixtures. Files are grouped by parent directory so
+/// intra-directory cross-module references (e.g. the three xref demo
+/// modules) resolve in a single `erlc` invocation.
+fn compile_erl_fixtures(files: &[PathBuf], tmpdir: &Path) -> Result<usize, String> {
+    // Group by parent directory.
+    let mut by_dir: HashMap<PathBuf, Vec<&PathBuf>> = HashMap::new();
+    for f in files {
+        by_dir
+            .entry(f.parent().unwrap_or(Path::new(".")).to_path_buf())
+            .or_default()
+            .push(f);
+    }
+
+    let mut compiled = 0usize;
+    let mut dirs: Vec<&PathBuf> = by_dir.keys().collect();
+    dirs.sort();
+
+    for dir in dirs {
+        let group = &by_dir[dir];
+        let mut cmd = Command::new("mise");
+        cmd.arg("exec").arg("--").arg("erlc").arg("-o").arg(tmpdir);
+        for f in group.iter() {
+            cmd.arg(f.as_os_str());
+        }
+        let out = cmd.output().map_err(|e| format!("spawning erlc: {e}"))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let stderr_trimmed = stderr.trim();
+            // Report each file in the group.
+            for f in group.iter() {
+                eprintln!("  FAIL  {}", f.display());
+            }
+            return Err(format!(
+                "erlc failed in {}:\n{}",
+                dir.display(),
+                stderr_trimmed
+            ));
+        }
+        compiled += group.len();
+    }
+    Ok(compiled)
+}
+
+/// Compile `.ex` fixtures. Each file is compiled individually; they are
+/// standalone modules with no intra-fixture dependencies.
+fn compile_ex_fixtures(files: &[PathBuf], tmpdir: &Path) -> Result<usize, String> {
+    let mut compiled = 0usize;
+    for f in files {
+        let mut cmd = Command::new("mise");
+        cmd.arg("exec")
+            .arg("--")
+            .arg("elixirc")
+            .arg("-o")
+            .arg(tmpdir)
+            .arg(f.as_os_str())
+            .env("ELIXIR_ERL_OPTIONS", "+fnu");
+        let out = cmd.output().map_err(|e| format!("spawning elixirc: {e}"))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            eprintln!("  FAIL  {}", f.display());
+            return Err(format!(
+                "elixirc failed for {}:\n{}",
+                f.display(),
+                stderr.trim()
+            ));
+        }
+        compiled += 1;
+    }
+    Ok(compiled)
+}
+
+/// True if a Gleam project root is eligible for `gleam check`.
+///
+/// Projects with many external packages committed under `build/packages/`
+/// are fixture snapshots testing project-tree detection (e.g. rizer-project-probe
+/// gleam_demo). Their downloaded third-party packages can drift independently
+/// of our toolchain pin and we do not control them. A project is eligible
+/// when its `build/packages/` directory has at most one entry (gleam_stdlib,
+/// which is part of the toolchain) or is absent entirely.
+fn gleam_project_is_eligible(root: &Path) -> bool {
+    let packages_dir = root.join("build/packages");
+    if !packages_dir.is_dir() {
+        return true;
+    }
+    let count = std::fs::read_dir(&packages_dir)
+        .map(|rd| rd.flatten().filter(|e| e.path().is_dir()).count())
+        .unwrap_or(0);
+    // Allow up to 1 package (gleam_stdlib). Projects with more have
+    // committed third-party trees that may drift.
+    count <= 1
+}
+
+/// Compile `.gleam` fixtures. Files that belong to a Gleam project
+/// (have an ancestor `gleam.toml`) are checked via `gleam check` run
+/// once per unique project root, provided the project is eligible (no
+/// large third-party package tree committed under `build/packages/`).
+///
+/// Files without a project root are skipped -- standalone `.gleam` files
+/// (rizer-gleam-cache and rizer-source fixtures) are snapshot source used
+/// only for cache parsing tests; `gleam check` requires a project context
+/// and cannot operate on individual files.
+///
+/// Projects with multiple committed packages in `build/packages/` are
+/// skipped: those are fixture snapshots of real-world project layouts
+/// (rizer-project-probe); their third-party packages may drift
+/// independently of our toolchain pin.
+fn compile_gleam_fixtures(files: &[PathBuf]) -> Result<(usize, usize), String> {
+    // Find unique project roots for the collected files.
+    let mut project_roots: HashSet<PathBuf> = HashSet::new();
+    let mut skipped = 0usize;
+
+    for f in files {
+        match find_gleam_project_root(f) {
+            Some(root) => {
+                project_roots.insert(root);
+            }
+            None => {
+                skipped += 1;
+            }
+        }
+    }
+
+    let mut checked = 0usize;
+    let mut roots: Vec<PathBuf> = project_roots.into_iter().collect();
+    roots.sort();
+
+    for root in &roots {
+        if !gleam_project_is_eligible(root) {
+            // Count how many of our collected files belong to this project.
+            let count = files
+                .iter()
+                .filter(|f| find_gleam_project_root(f).as_deref() == Some(root))
+                .count();
+            skipped += count;
+            continue;
+        }
+
+        let out = Command::new("mise")
+            .args(["exec", "--", "gleam", "check"])
+            .current_dir(root)
+            .output()
+            .map_err(|e| format!("spawning gleam check: {e}"))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            eprintln!("  FAIL  gleam check in {}", root.display());
+            return Err(format!(
+                "gleam check failed in {}:\n{}",
+                root.display(),
+                stderr.trim()
+            ));
+        }
+        // Count the gleam files in this project root (for the summary).
+        let count = files
+            .iter()
+            .filter(|f| find_gleam_project_root(f).as_deref() == Some(root))
+            .count();
+        checked += count;
+    }
+
+    Ok((checked, skipped))
+}
+
+/// Walk up from `file` looking for an ancestor directory containing
+/// `gleam.toml`. Returns `None` if the fixture tree root
+/// (`tests/fixtures`) is reached without finding one.
+fn find_gleam_project_root(file: &Path) -> Option<PathBuf> {
+    let mut dir = file.parent()?;
+    loop {
+        if dir.join("gleam.toml").is_file() {
+            return Some(dir.to_path_buf());
+        }
+        // Stop if we have left the fixtures tree (i.e., reached or
+        // passed the `tests` directory -- walking further would risk
+        // picking up workspace-level project files).
+        if dir.file_name().map(|n| n == "tests").unwrap_or(false) {
+            return None;
+        }
+        dir = dir.parent()?;
+    }
+}
+
+fn cmd_check_fixtures_compile() -> Result<(), String> {
+    if !mise_available() {
+        eprintln!(
+            "check-fixtures-compile: mise not found; skipping -- \
+             install via https://mise.jdx.dev/"
+        );
+        return Ok(());
+    }
+
+    // Workspace root from the xtask manifest.
+    let xtask_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let workspace_root = xtask_dir
+        .ancestors()
+        .find(|p| p.join("Cargo.toml").is_file() && p.join("crates").is_dir())
+        .ok_or("could not locate workspace root from xtask CARGO_MANIFEST_DIR")?
+        .to_path_buf();
+    let crates_dir = workspace_root.join("crates");
+
+    let sources = collect_fixture_sources(&crates_dir)?;
+
+    let total_erl = sources.erls.len();
+    let total_ex = sources.exs.len();
+
+    // A single tmpdir for all compilation output; cleaned up on drop.
+    let tmpdir = tempfile::tempdir().map_err(|e| format!("creating tmpdir: {e}"))?;
+
+    let compiled_erl = compile_erl_fixtures(&sources.erls, tmpdir.path())?;
+    let compiled_ex = compile_ex_fixtures(&sources.exs, tmpdir.path())?;
+    let (compiled_gleam, skipped_gleam) = compile_gleam_fixtures(&sources.gleams)?;
+
+    let skipped_erl = total_erl - compiled_erl;
+    let skipped_ex = total_ex - compiled_ex;
+
+    eprintln!(
+        "check-fixtures-compile: ok \
+         ({compiled_erl} erl, {compiled_ex} ex, {compiled_gleam} gleam, \
+         {} skipped)",
+        skipped_erl + skipped_ex + skipped_gleam
+    );
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// check-layers
+// ---------------------------------------------------------------------------
 
 /// Layer assignments for runtime crates.
 ///

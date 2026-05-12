@@ -27,6 +27,10 @@ preflight:
 check-layers:
     cargo xtask check-layers
 
+# Compile-check all hand-rolled source fixtures against the pinned toolchain.
+check-fixtures-compile:
+    cargo xtask check-fixtures-compile
+
 # Format the workspace.
 fmt:
     cargo fmt --all
