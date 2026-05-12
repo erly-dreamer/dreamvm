@@ -1,0 +1,340 @@
+# rizer-elixir-dbgi
+
+Status: anticipated
+Release: v0.1
+Layer: 2 (depends on `rizer-symbols`, `rizer-etf`; siblings
+`rizer-erl-ast` at the same layer per ADR 0009)
+
+## What this crate is
+
+The Elixir compiled-AST reader: takes a `Term` carrying the
+Elixir-Dbgi payload (the `metadata` field of
+`rizer-beam-format::DebugInfo::Elixir { version, metadata,
+specs }`) and lifts it into a typed `ElixirDbgi` value covering
+module structure, function definitions, type / spec / callback
+declarations, struct definitions, and module attributes as
+captured by the compiler at compile time.
+
+This crate is the Elixir counterpart of `rizer-erl-ast`: same
+layer, same Term-as-input pattern, same role as substrate for
+analyses that want the post-macro-expansion shape of a module.
+Every consumer that wants more than chunk-level information out
+of an Elixir BEAM enters through this crate. It sits alongside
+`rizer-etf` and `rizer-beam-format` at layer 2 (per ADR 0009);
+consumers do the chunk read first and hand the `metadata` term
+to us.
+
+The crate is the BEAM-binary twin of `rizer-elixir-quoted`:
+both surface "what's in this Elixir module," but at different
+fidelity tiers and from different inputs. `rizer-elixir-dbgi`
+sees the compiler's post-macro-expansion view: resolved module
+names (`Elixir.A.B.C` mangled atoms), expanded macros,
+canonical line metadata, full clause-by-clause definitions.
+`rizer-elixir-quoted` sees the source-text-fidelity view with
+comments, sigils, and pre-expansion shape. A tool builder picks
+the tier they need; consumers wanting both can compose.
+
+### v0.1 scope tier
+
+Module-level and definition-level metadata is in scope:
+
+- The module's mangled name atom (`Elixir.A.B.C`).
+- The `:elixir_v1` Dbgi version atom (forward-compatible: an
+  unknown version surfaces as `DbgiError::UnknownVersion`,
+  preserving the raw payload for consumer inspection).
+- Function-flavored `:definitions` entries: name, arity, kind
+  (`:def` / `:defp` / `:defmacro` / `:defmacrop`), and per-
+  clause metadata (line, original source file, body as raw
+  `Term`).
+- Module attributes captured in `:attributes`.
+- Struct definition from `:struct`.
+- Type / spec / callback declarations from the sibling `specs`
+  term.
+- Compile options from `:compile_opts`.
+
+Deep-typed expression / pattern / guard trees inside each
+clause's body are NOT in v0.1 scope. The body surfaces as raw
+`Term`; consumers wanting deep traversal walk the term shape
+themselves or wait on a future `rizer-elixir-expr` sibling.
+Diarizer's experience suggests this is substantial separable
+work; toolbox philosophy ships small focused crates rather than
+bundling.
+
+References:
+
+- `~/github/elixir-lang/elixir/lib/elixir/lib/code.ex` -- the
+  canonical Elixir-side reference for compiled-AST shape.
+- `~/github/elixir-lang/elixir/lib/elixir/lib/module.ex` --
+  describes the module-metadata map keys (`:definitions`,
+  `:attributes`, `:struct`, `:compile_opts`, ...).
+- `~/github/elixir-lang/elixir/lib/elixir/src/elixir_erl.erl`
+  -- the `:elixir_erl` Dbgi backend; the actual payload
+  shape emitted into BEAM `Dbgi` chunks.
+- `rizer-beam-format::DebugInfo::Elixir` -- the upstream
+  variant we consume.
+
+## Scope (sketch -- detailed during pickup)
+
+### Crate-wide shape (provisional)
+
+```text
+pub fn parse_module(metadata: Term, specs: Term)
+    -> Result<ElixirDbgi, DbgiError>;
+
+pub struct ElixirDbgi {
+    pub module: AtomSymbol,        // e.g. Elixir.A.B.C
+    pub version: AtomSymbol,        // :elixir_v1
+    pub definitions: Vec<Definition>,
+    pub attributes: Vec<Attribute>,
+    pub struct_def: Option<StructDef>,
+    pub specs: Vec<Spec>,
+    pub types: Vec<TypeDef>,
+    pub callbacks: Vec<Callback>,
+    pub compile_opts: Term,
+}
+
+pub struct Definition {
+    pub name: AtomSymbol,
+    pub arity: u32,
+    pub kind: DefinitionKind,
+    pub clauses: Vec<Clause>,
+    pub line: u32,
+    pub source_file: Option<String>,
+}
+
+pub enum DefinitionKind {
+    Def,
+    Defp,
+    Defmacro,
+    Defmacrop,
+}
+
+pub struct Clause {
+    /// Argument patterns as raw Term (v0.1 does NOT type these).
+    pub args: Term,
+    /// Guard sequences as raw Term.
+    pub guards: Term,
+    /// Body expression as raw Term.
+    pub body: Term,
+    pub line: u32,
+}
+
+pub struct Attribute {
+    pub name: AtomSymbol,
+    pub value: Term,
+    pub line: Option<u32>,
+}
+
+pub struct StructDef {
+    pub fields: Vec<StructField>,
+    pub enforce_keys: Vec<AtomSymbol>,
+}
+
+pub struct StructField {
+    pub name: AtomSymbol,
+    pub default: Term,
+}
+
+pub struct Spec {
+    pub name: AtomSymbol,
+    pub arity: u32,
+    pub spec: Term,            // typed-grammar parse deferred
+    pub line: u32,
+}
+
+pub struct TypeDef {
+    pub name: AtomSymbol,
+    pub arity: u32,
+    pub visibility: TypeVisibility,   // Type | Typep | Opaque
+    pub definition: Term,
+    pub line: u32,
+}
+
+pub struct Callback {
+    pub name: AtomSymbol,
+    pub arity: u32,
+    pub spec: Term,
+    pub optional: bool,
+    pub line: u32,
+}
+
+pub enum DbgiError {
+    UnknownVersion { version: AtomSymbol, raw: Term },
+    UnexpectedShape { reason: &'static str, payload: TermDescription },
+    MissingKey { key: &'static str },
+}
+```
+
+`AtomSymbol`, `Term`, `TermDescription` are
+`rizer_symbols::AtomSymbol`, `rizer_etf::Term`,
+`rizer_etf::TermDescription`.
+
+### Error handling
+
+Format-crate-tier resilience: malformed metadata surfaces typed
+errors (`DbgiError`), not panics. Per the resilience discipline
+in CLAUDE.md: never fabricate typed values from untyped ones;
+unknown shapes get a `TermDescription` for diagnostic. The
+diarizer-lifter pattern of silently substituting `Nil` for
+unrecognised forms is explicitly REJECTED here -- diarizer's
+maintainer documented it as a known brittleness, and the rizer
+toolbox philosophy is "fail loud on unexpected shapes." A future
+expression-typing sibling crate can offer a richer recovery
+posture; this one is honest about decode failures.
+
+### Behavioural guarantees (provisional)
+
+Detailed during pickup. Headline guarantees:
+
+1. **Closed `DefinitionKind` set.** Only the four Elixir-
+   recognised definition kinds produce records.
+2. **Unknown version forward-compatible.** A `:elixir_v2` (or
+   any unrecognised version atom) surfaces as
+   `DbgiError::UnknownVersion` carrying the raw payload, not a
+   panic.
+3. **Module-mangled names verbatim.** The module atom is what
+   the compiler emitted (`Elixir.A.B.C`); no demangling at
+   this tier (consumers compose the source-text view via
+   `rizer-elixir-quoted` if they want it).
+4. **Bodies as raw Term.** Per the v0.1 tier; deep typing
+   earns its place in a sibling crate.
+
+## Out of scope
+
+### Out of domain
+
+- **Expression / pattern / guard typing.** A future
+  `rizer-elixir-expr` sibling crate is anticipated when a
+  consumer surfaces the need. v0.1 surfaces bodies as raw
+  `Term` so consumers can walk them.
+- **Macro expansion.** The compiler has already expanded
+  macros by the time the Dbgi chunk is written; this crate
+  reads what's there. Capturing pre-expansion source is
+  rizer-elixir-quoted's domain.
+- **Module-name demangling.** The compiler-emitted atom
+  (`Elixir.A.B.C`) is what we surface; converting back to
+  source dotted-path form is consumer-side work.
+- **Cross-module resolution.** `import` / `alias` / `use` /
+  `require` semantics are reflected in the compiled output's
+  resolved-name shape, but this crate does not synthesise a
+  "what was imported" view -- consumers read attributes /
+  specs / definitions and compose.
+- **Type-grammar typed parsing.** `Spec`, `TypeDef`, and
+  `Callback` carry raw `Term` for their spec / definition
+  fields. A future `rizer-elixir-spec` typed-grammar parser
+  earns its place when needed.
+- **Salsa, async, logging.** Sans-io per ADR 0002.
+
+### Deferred (with engineering reason)
+
+- **Deep expression typing** -- separate crate when needed.
+- **`:elixir_v2`+ schema support** -- *Engineering reason:*
+  forward-compat via `UnknownVersion` is sufficient until a
+  schema change ships. Earns its place then with regenerated
+  fixtures and an explicit schema diff.
+- **`Module.put_attribute/3` post-expansion attribute
+  rewriting** -- the compiler may rewrite `@doc` etc. at
+  compile time; we surface what the Dbgi chunk records, which
+  is the final state. Consumers wanting the original source-
+  written attribute use rizer-exdoc.
+
+## Definition of done for v0.1
+
+- `ElixirDbgi`, `Definition`, `Clause`, `Attribute`,
+  `StructDef`, `StructField`, `Spec`, `TypeDef`, `Callback`,
+  `DefinitionKind`, `TypeVisibility`, `DbgiError` types as
+  sketched.
+- `parse_module(metadata: Term, specs: Term) -> Result<...>`
+  entry point.
+- `probe(metadata: &Term) -> bool` per ADR 0018, returning
+  true when the metadata looks like an Elixir-Dbgi map (has
+  `:definitions` key, etc.).
+- Unit tests cover the documented behavioural guarantees,
+  per-shape decode, per-error-variant negative tests, and
+  forward-compatibility (unknown version) behaviour.
+- Real-fixture tests against committed `.beam` files
+  produced from hand-rolled `.ex` sources. Fixtures live
+  under `tests/fixtures/` with both the `.ex` source and the
+  compiled `.beam` (regenerated via xtask). The xtask uses
+  the `mise.toml`-pinned Elixir to keep regeneration
+  reproducible.
+- **Differential oracle (ADR 0008).** Format-crate tier: an
+  `oracle.toml` generated by `cargo xtask gen-elixir-dbgi-
+  oracle` invoking the pinned Elixir to compile fixtures and
+  emit ground-truth shapes for comparison. Same pattern as
+  rizer-erl-ast's oracle.
+- Layer 2 entry in `crates/xtask/src/main.rs::layer_map`.
+- All five workspace gates green; `check-fixtures-compile`
+  green; `check-roadmap-status` green.
+
+## Trust model
+
+Format-crate tier: inputs are user-supplied bytes from the
+user's own toolchain. Decode errors surface as typed
+`DbgiError`. No DoS hardening beyond what `rizer-etf`'s
+existing caps provide.
+
+## Performance budget
+
+- **Workload.** Per-module. Elixir Dbgi payloads typically
+  10-100 KB compressed, decompressed by `rizer-beam-format`
+  before reaching us.
+- **Budget.** Linear in the metadata term size. Dominated by
+  Term walking; no quadratic structure.
+- **Benchmarks.** Deferred per ADR 0015. Trigger is a
+  workload that processes hundreds of modules per second.
+
+## Runtime stance
+
+`Send + Sync + 'static`; sans-io per ADR 0002. Public surface
+depends on `rizer-symbols` for `AtomSymbol` and `rizer-etf`
+for `Term` / `TermDescription`.
+
+## Open questions
+
+1. **Should `Spec` / `TypeDef` / `Callback` typed-grammar
+   parsing live here or in a sibling?** Erlang side has the
+   choice unified into rizer-erl-ast; Elixir side could
+   either follow that pattern or split. Decide during pickup
+   based on whether the Elixir type-grammar parser is closer
+   to mechanical (live here) or substantial-design (sibling).
+2. **Pickup order vs `rizer-elixir-quoted`.** Both crates are
+   independent; either order works. quoted-first is lighter
+   and validates the structural-scanner pattern; dbgi-first
+   delivers on more downstream consumer pressure (callgraph,
+   HCR safety). Decide when the chunk reaches *Now*.
+3. **Diarizer-style silent-Nil-substitution -- explicit
+   rejection.** Diarizer's lifter substitutes Nil for
+   unrecognised Elixir AST shapes (`lift-elixir/src/clause.rs`);
+   the maintainer documents this as a known brittleness. This
+   crate explicitly rejects that pattern per the rizer
+   resilience discipline. Document the contrast in the
+   project's `by-design.md` (if not already there) so future
+   readers don't reach for the diarizer pattern.
+
+## Notes on design choices
+
+- **Sibling of rizer-erl-ast, not a fork.** Same layer, same
+  Term-input pattern. The shapes diverge per language because
+  Elixir's compiled debug info has a structure distinct from
+  Erlang's abstract-format form list.
+- **Module-level + definition-level scope for v0.1.**
+  Following the rizer-erl-ast precedent would put us at deep-
+  typed AST scope (~ thousands of LOC). The toolbox-
+  philosophy bar argues we ship a smaller, complete v0.1 and
+  let a sibling expression crate earn its place later.
+- **Raw Term in clause bodies.** Honest about what's there
+  without committing to a typed expression enum. Consumers
+  that want typed traversal walk the Term shape themselves
+  (which is fine -- `rizer-etf::Term` is well-typed and
+  ergonomic to walk).
+- **Differential oracle required.** Per ADR 0008, format-
+  crate tier demands a differential oracle. This crate is
+  format-crate-shaped (Term -> typed value with decoder bias
+  risk). No view-crate inheritance carve-out applies.
+- **No shared identity type with rizer-elixir-quoted.** The
+  source-text crate's `ModuleName { parts: Vec<String> }`
+  and this crate's compiler-mangled `AtomSymbol` are
+  legitimately different. Forcing a shared shape creates
+  conversion noise. Consumers that want both compose
+  themselves.

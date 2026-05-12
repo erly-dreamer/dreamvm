@@ -630,22 +630,53 @@ checkers, dependency-graph tools that need pinned versions
 without a running build tool. See
 `docs/crates/rizer-project-lock.md` for full scope.
 
-### `rizer-elixir-ast`
+### Elixir AST -- two crates split by consumer profile
 
-Elixir quoted expression AST. Elixir source compiles through a
-macro-expansion stage that produces `{form, meta, args}` tuples
--- the "quoted" representation from `Code.string_to_quoted/2`.
-This is distinct from Erlang's abstract format: it is Elixir's
-native AST before compilation to Erlang, carrying macro
-provenance and Elixir-specific node shapes. Reference: the
-Elixir `Code` module and `lib/elixir/lib/code/` in the Elixir
-source.
+The earlier roadmap entry `rizer-elixir-ast` bundled two
+distinct concerns: source-text quoted AST and compiled Dbgi
+AST. The two have different inputs, different dependency
+graphs, different fidelity, and different consumer profiles.
+Splitting along consumer profile -- not along AST source --
+gives a cleaner toolbox shape.
 
-**Depends on:** `rizer-source` (source text and spans),
-`rizer-etf` (for binary-encoded AST payloads from Dbgi).
+#### `rizer-elixir-quoted`
 
-**Consumer profile:** Elixir-specific analysis tools, macro
-expansion tracers, Elixir-aware linters and refactoring tools.
+Source-text structural scanner. Parses Elixir source via
+`rizer-source` (tree-sitter-elixir) and surfaces module
+definitions, function / macro / guard definitions, and
+use/import/alias/require calls inside each module. Pre-macro-
+expansion: comments, sigils, syntactic sugar all preserved.
+
+**Depends on:** `rizer-source`. Layer 3.
+
+**Consumer profile:** formatters, refactoring tools, macro
+inspectors, LSP-style analyses, doc-completeness linters --
+anything that runs pre-compile or wants source-text fidelity.
+
+See `docs/crates/rizer-elixir-quoted.md`.
+
+#### `rizer-elixir-dbgi`
+
+Compiled-AST reader. Takes the `Term` carrying the Elixir-Dbgi
+payload (the `metadata` field of `rizer-beam-format::
+DebugInfo::Elixir`) and lifts it into a typed `ElixirDbgi`
+covering module structure, function definitions, attributes,
+struct definitions, and type/spec/callback declarations. Post-
+macro-expansion: resolved module names, compiler-canonical
+line metadata. The Elixir counterpart of `rizer-erl-ast`.
+
+**Depends on:** `rizer-symbols`, `rizer-etf`. Layer 2
+(siblings rizer-erl-ast at the same layer per ADR 0009).
+
+**Consumer profile:** callgraph, type-flow analyses, HCR-
+safety, anything that wants the compiler's post-macro view of
+a module.
+
+See `docs/crates/rizer-elixir-dbgi.md`. Differential oracle
+required per ADR 0008 (format-crate tier).
+
+Pickup order is open at the roadmap level; both crates are
+independent and either can land first.
 
 ## Phase 9 -- format coverage, forensics, and observability
 
@@ -1271,7 +1302,8 @@ crates. See that section for scope and consumer profiles.
 | `rizer-behaviours`             | 4    | 8     | ready (v0.1) |
 | `rizer-edoc`                   | 3    | 8     | ready (v0.1) |
 | `rizer-exdoc`                  | 3    | 8     | ready (v0.1) |
-| `rizer-elixir-ast`             | 3    | 8     | anticipated |
+| `rizer-elixir-quoted`          | 3    | 8     | anticipated |
+| `rizer-elixir-dbgi`            | 2    | 8     | anticipated |
 | `rizer-project-lock`           | 4    | 8     | ready (v0.1) |
 | `rizer-crashdump`              | 3    | 7.5   | ready (v0.1)                |
 | `rizer-crashdump-resolver`     | 4    | 7.5   | ready (v0.1)                |

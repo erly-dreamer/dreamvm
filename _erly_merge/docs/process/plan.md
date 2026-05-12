@@ -30,41 +30,36 @@ See `loop.md` for how to update this file.
 - *Eventually* mostly points at the roadmap; do not duplicate
   the roadmap here.
 
-**Elixir-AST design pass.** The roadmap currently bundles two
-distinct concerns under `rizer-elixir-ast`: source-text quoted
-AST (`Code.string_to_quoted/2`) and Dbgi-payload binary AST.
-Diarizer survey suggests the split should be **by consumer
-profile**, not by AST source: pre-compile tool builders
-(formatters, macro inspectors, refactoring) want the source-text
-path; post-compile analyses (callgraph, type-flow, HCR-safety)
-want Dbgi. Provisional shape: `rizer-elixir-quoted` (source-text
-via `rizer-source`) and Dbgi-payload handling near
-`rizer-beam-format` (or own crate when shape clarifies). Don't
-import diarizer's unified-IR move -- that belongs to a future
-analyser-shaped consumer, not the AST crates themselves.
-**DoD for this chunk:** scope doc(s) landed, roadmap at-a-glance
-updated (split or kept-merged with documented reasoning), plan.md
-*Now* advances to whichever crate is dispatched first.
+**`rizer-elixir-quoted` buildout.** Source-text structural
+scanner for Elixir: module / function / use / import / alias /
+require records via tree-sitter-elixir. Layer 3, depends on
+`rizer-source`. Mirrors the rizer-edoc / rizer-exdoc scanner
+discipline (structural anchors, expression-deep walking left
+to consumers). Picked first over the heavier `rizer-elixir-dbgi`
+because it validates the structural-scanner pattern further
+and ships in a single-commit buildout shape. **DoD:** real-
+fixture tests under pinned-toolchain compile, five workspace
+gates green plus `check-fixtures-compile`, scope-doc Status
+`ready`, roadmap row flipped.
+
+`rizer-elixir-dbgi` follows next: Layer 2 sibling of
+`rizer-erl-ast`, format-crate-tier with differential oracle
+per ADR 0008. Module + definition-level metadata for v0.1;
+deep expression typing deferred to a future
+`rizer-elixir-expr` sibling.
 
 ## Last completed
 
-**Inter-chunk polish (post-exdoc).** Three small commits closing
-out review-surfaced findings: ADR 0010 miscitation fixed in the
-remaining edoc/exdoc `Cargo.toml` comments (audit across all
-scope docs and crate metadata confirmed no other scanner-shaped
-crates miscite it); `rizer-source` empty-input panic fixed at
-the root in `build_green_tree` (zero-child root now wrapped
-explicitly so rowan's `GreenNodeBuilder::finish` has a node to
-return), regression-tested across all three languages, scope-doc
-Q4 retired, `rizer-exdoc` empty-source workaround dropped;
-dedicated `@doc nil -> Other("nil")` unit test added.
-
-Plus **`cargo xtask check-fixtures-compile`** MVP: walks
-`crates/*/tests/fixtures/` and runs the pinned-toolchain
-compiler against each `.erl` / `.ex` / `.gleam` source fixture,
-catching the class of drift that the rizer-exdoc charlist bug
-exposed. Wired into `just preflight` (15 erl, 8 ex, 1 gleam,
-9 skipped on first run). Skips cleanly when `mise` is absent.
+**Elixir-AST design pass.** Two scope docs land: `rizer-elixir-
+quoted` (Layer 3, source-text via rizer-source, structural-
+scanner discipline mirroring edoc/exdoc) and `rizer-elixir-dbgi`
+(Layer 2, `Term`-input format crate, sibling of rizer-erl-ast,
+differential oracle per ADR 0008, module + definition-level
+scope for v0.1). The earlier `rizer-elixir-ast` roadmap row
+split into two rows; phase-8 narrative rewritten to explain
+the split-by-consumer-profile cut and reference both scope
+docs. Diarizer's silent-Nil-substitution pattern is explicitly
+rejected in the dbgi scope doc per the resilience discipline.
 
 ## Up next
 

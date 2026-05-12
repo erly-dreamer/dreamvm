@@ -4,6 +4,12 @@ Cargo.lock.bak
 .DS_Store
 erl_crash.dump
 
+# gleam check writes build artefacts and a manifest.toml into the gleam
+# project root. The fixture sources are committed; the build outputs are
+# not.
+crates/*/tests/fixtures/**/build/
+crates/*/tests/fixtures/**/manifest.toml
+
 # Override global gitignore: this project intentionally tracks CLAUDE.md
 # as project documentation for agents working in the repo.
 !CLAUDE.md
