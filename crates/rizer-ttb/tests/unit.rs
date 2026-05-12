@@ -351,15 +351,25 @@ fn open_best_effort_includes_readable_nodes_when_others_broken() {
 }
 
 #[test]
-fn open_strict_still_fails_on_missing_trace_file() {
+fn open_strict_succeeds_with_missing_trace_file_lazy_read_fails() {
     let tmp = tempfile::tempdir().expect("tempdir");
     write_ti_with_node(tmp.path(), "node@host-log", "node@host");
 
-    let err = rizer_ttb::open(tmp.path()).unwrap_err();
-    // The strict open must fail -- either Io{NotFound} or similar.
-    // We do not assert the exact variant because the trace-missing
-    // mapping goes through TtbError::Io.
-    let _ = err; // just assert it is Err, not Ok
+    // Strict open does not check trace-file existence (matches v0.1
+    // behaviour: trace I/O is deferred). The integrity report still
+    // names the missing trace.
+    let session = rizer_ttb::open(tmp.path()).expect("strict open succeeds");
+    assert_eq!(session.nodes().len(), 1);
+    assert!(
+        !session.integrity().is_complete(),
+        "integrity records TraceFileMissing even though strict open succeeded"
+    );
+    let node_atom: rizer_symbols::Atom = "node@host".parse().unwrap();
+    let err = session.read_node(&node_atom).expect_err("read fails");
+    assert!(
+        matches!(&err, TtbError::Io { source, .. } if source.kind() == std::io::ErrorKind::NotFound),
+        "expected NotFound from fs::read; got {err:?}"
+    );
 }
 
 #[test]

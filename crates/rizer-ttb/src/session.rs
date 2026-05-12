@@ -164,8 +164,11 @@ fn event_timestamp(ev: &TraceEvent) -> (i128, i128) {
 /// Open a TTB session directory (strict).
 ///
 /// Equivalent to `inspect()` followed by failing on the first
-/// per-node issue. Root-level orphan / wrap-segment issues do not
-/// block open (preserving v0.1 behaviour: the strict walker
+/// per-node metadata-shape issue. Trace-file absence is observational
+/// here: strict `open` succeeds if every `.ti` parses and names a
+/// node, regardless of whether the trace files exist -- trace I/O
+/// errors surface at `read_node()` time. Root-level orphan /
+/// wrap-segment issues also do not block (the strict walker on main
 /// silently ignored non-`.ti` files). Returns `TtbError::NoNodes`
 /// when the directory has no `.ti` files.
 pub fn open(path: impl AsRef<Path>) -> Result<TtbSession, TtbError> {
@@ -175,21 +178,48 @@ pub fn open(path: impl AsRef<Path>) -> Result<TtbSession, TtbError> {
             root: integrity.root,
         });
     }
-    // Per-node issues block strict open; root-level issues do not.
+    // Metadata-shape issues block strict open; TraceFileMissing does not.
     for node in &mut integrity.nodes {
-        if !node.issues.is_empty() {
-            return Err(issue_to_strict_error(node.issues.remove(0)));
+        let blocking_idx = node
+            .issues
+            .iter()
+            .position(|i| !matches!(i, IntegrityIssue::TraceFileMissing { .. }));
+        if let Some(idx) = blocking_idx {
+            return Err(issue_to_strict_error(node.issues.remove(idx)));
         }
     }
-    Ok(TtbSession::from_integrity(integrity))
+    // Build session including every node with parsed metadata and a
+    // node atom, regardless of trace_present. Matches v0.1's strict
+    // open: trace errors surface lazily.
+    let root = integrity.root.clone();
+    let nodes: Vec<NodeEntry> = integrity
+        .nodes
+        .iter()
+        .filter_map(|n| match (&n.node, &n.metadata) {
+            (Some(node), Some(metadata)) => Some(NodeEntry {
+                node: node.clone(),
+                trace_path: n.trace_path.clone(),
+                metadata: metadata.clone(),
+            }),
+            _ => None,
+        })
+        .collect();
+    Ok(TtbSession {
+        root,
+        nodes,
+        integrity,
+    })
 }
 
-/// Map a per-node `IntegrityIssue` to the corresponding `TtbError`
-/// for strict `open()`.
+/// Map a per-node metadata-shape `IntegrityIssue` to the
+/// corresponding `TtbError` for strict `open()`. Only called for
+/// blocking variants: `MetadataReadFailed`, `MetadataParseFailed`,
+/// `NodeKeyMissing`. Other variants are filtered out by the caller.
 fn issue_to_strict_error(issue: IntegrityIssue) -> TtbError {
     match issue {
         IntegrityIssue::MetadataReadFailed { path, source } => {
-            // Arc refcount is 1 here (integrity was just constructed).
+            // Arc refcount is 1 here (integrity was just constructed
+            // and the issue moved out of the only Vec that held it).
             match Arc::try_unwrap(source) {
                 Ok(e) => TtbError::Io { path, source: e },
                 // Unreachable in practice; synthesise a clean error.
@@ -210,17 +240,13 @@ fn issue_to_strict_error(issue: IntegrityIssue) -> TtbError {
             }
         }
         IntegrityIssue::NodeKeyMissing { path } => TtbError::NodeKeyMissing { path },
-        IntegrityIssue::TraceFileMissing { path } => TtbError::Io {
-            source: std::io::Error::new(std::io::ErrorKind::NotFound, "trace file missing"),
-            path,
-        },
-        // Root-level issues are never passed to this function; these
-        // arms exist so the match is exhaustive.
-        IntegrityIssue::NoMetadataFiles { root } => TtbError::NoNodes { root },
-        IntegrityIssue::OrphanTraceFile { path }
-        | IntegrityIssue::UnsupportedWrapSegment { path } => TtbError::Io {
-            source: std::io::Error::other("unexpected root issue"),
-            path,
-        },
+        // The caller filters these out before reaching here. A live
+        // call means the filter is broken.
+        IntegrityIssue::TraceFileMissing { .. }
+        | IntegrityIssue::NoMetadataFiles { .. }
+        | IntegrityIssue::OrphanTraceFile { .. }
+        | IntegrityIssue::UnsupportedWrapSegment { .. } => {
+            unreachable!("non-blocking issue reached strict-error map")
+        }
     }
 }

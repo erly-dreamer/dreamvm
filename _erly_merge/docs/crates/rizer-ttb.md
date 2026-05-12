@@ -60,8 +60,10 @@ and per-file parsers that take bytes.
 // ----- directory entry points ---------------------------------------
 
 /// Open a TTB session directory (strict). Returns a typed
-/// [`TtbSession`] or a typed error on the first per-node issue.
-/// Root-level orphan / wrap-segment files do not block open.
+/// [`TtbSession`] or a typed error on the first per-node
+/// metadata-shape issue. Trace-file absence is observational
+/// (`read_node` surfaces it lazily); root-level orphan /
+/// wrap-segment files also do not block open.
 pub fn open(path: impl AsRef<Path>)
     -> Result<TtbSession, TtbError>;
 
@@ -144,6 +146,8 @@ impl SessionIntegrity {
 pub struct NodeIntegrity {
     pub ti_path: PathBuf,
     pub trace_path: PathBuf,
+    /// Cached at inspect time -- no per-call filesystem stat.
+    pub trace_present: bool,
     pub node: Option<Atom>,
     pub metadata: Option<TtbMetadata>,
     /// Some only when both node key and trace file are present.

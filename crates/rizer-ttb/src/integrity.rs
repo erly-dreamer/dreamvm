@@ -68,13 +68,16 @@ impl SessionIntegrity {
         self.nodes.iter().filter(|n| n.entry.is_some()).count()
     }
 
-    /// Nodes whose trace file path exists on disk.
+    /// Nodes whose trace file was present at `inspect()` time.
+    /// Cached at walk time -- no per-call filesystem stat.
     pub fn trace_roots(&self) -> usize {
-        self.nodes.iter().filter(|n| n.trace_path.exists()).count()
+        self.nodes.iter().filter(|n| n.trace_present).count()
     }
 
     /// True if there is at least one `.ti` file and at least one
-    /// readable node or readable metadata file. Used by `probe()`.
+    /// readable node or readable metadata file. A directory whose
+    /// `.ti` files are all malformed returns `false` -- ADR 0018
+    /// allows false negatives on edge inputs.
     pub fn is_ttb_session(&self) -> bool {
         !self.nodes.is_empty() && (self.readable_nodes() > 0 || self.readable_metadata_files() > 0)
     }
@@ -85,6 +88,8 @@ impl SessionIntegrity {
 pub struct NodeIntegrity {
     pub ti_path: PathBuf,
     pub trace_path: PathBuf,
+    /// Whether the per-node trace file was present at inspect time.
+    pub trace_present: bool,
     /// The `node` atom from the `.ti` file, if successfully extracted.
     pub node: Option<Atom>,
     /// The parsed `.ti` metadata, if the file was readable.
@@ -207,6 +212,8 @@ fn inspect_node(ti_path: PathBuf) -> NodeIntegrity {
     let trace_path = ti_path.with_extension("");
     let mut issues: Vec<IntegrityIssue> = Vec::new();
 
+    let trace_present = trace_path.exists();
+
     let bytes = match fs::read(&ti_path) {
         Ok(b) => b,
         Err(e) => {
@@ -217,6 +224,7 @@ fn inspect_node(ti_path: PathBuf) -> NodeIntegrity {
             return NodeIntegrity {
                 ti_path,
                 trace_path,
+                trace_present,
                 node: None,
                 metadata: None,
                 entry: None,
@@ -235,6 +243,7 @@ fn inspect_node(ti_path: PathBuf) -> NodeIntegrity {
             return NodeIntegrity {
                 ti_path,
                 trace_path,
+                trace_present,
                 node: None,
                 metadata: None,
                 entry: None,
@@ -250,7 +259,6 @@ fn inspect_node(ti_path: PathBuf) -> NodeIntegrity {
         });
     }
 
-    let trace_present = trace_path.exists();
     if !trace_present {
         issues.push(IntegrityIssue::TraceFileMissing {
             path: trace_path.clone(),
@@ -269,6 +277,7 @@ fn inspect_node(ti_path: PathBuf) -> NodeIntegrity {
     NodeIntegrity {
         ti_path,
         trace_path,
+        trace_present,
         node,
         metadata: Some(metadata),
         entry,
