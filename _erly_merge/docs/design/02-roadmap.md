@@ -675,8 +675,24 @@ a module.
 See `docs/crates/rizer-elixir-dbgi.md`. Differential oracle
 required per ADR 0008 (format-crate tier).
 
-Pickup order is open at the roadmap level; both crates are
-independent and either can land first.
+Pickup order: `rizer-elixir-quoted` first, then `rizer-elixir-
+dbgi`. Reasoning in the dbgi scope doc's Open Q2.
+
+#### `rizer-elixir-spec` (candidate)
+
+Typed parser for the Elixir typespec mini-grammar (`@spec`,
+`@type`, `@opaque`, `@callback` argument shapes), consuming
+the raw `Term` bodies surfaced by `rizer-elixir-dbgi`. Sibling
+of `rizer-spec` (the Erlang counterpart). Earned-when: a
+consumer asks for typed-spec analysis on the Elixir side, or
+the `rizer-elixir-dbgi` v0.1 ships and a follow-up consumer
+forces the issue.
+
+**Depends on:** `rizer-symbols`, `rizer-etf`,
+`rizer-elixir-dbgi`. Layer 3.
+
+**Consumer profile:** type-flow analyses, spec-completeness
+linters, dialyzer-style consumers.
 
 ## Phase 9 -- format coverage, forensics, and observability
 
@@ -1304,6 +1320,7 @@ crates. See that section for scope and consumer profiles.
 | `rizer-exdoc`                  | 3    | 8     | ready (v0.1) |
 | `rizer-elixir-quoted`          | 3    | 8     | anticipated |
 | `rizer-elixir-dbgi`            | 2    | 8     | anticipated |
+| `rizer-elixir-spec`            | 3    | 8     | candidate   |
 | `rizer-project-lock`           | 4    | 8     | ready (v0.1) |
 | `rizer-crashdump`              | 3    | 7.5   | ready (v0.1)                |
 | `rizer-crashdump-resolver`     | 4    | 7.5   | ready (v0.1)                |

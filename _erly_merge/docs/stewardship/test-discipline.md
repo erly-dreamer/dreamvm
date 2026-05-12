@@ -53,6 +53,35 @@ mid-write recovery path silently end up exercising only the
 post-checkpoint path, and the differential oracle has nothing
 to catch when the mid-write decoder regresses.
 
+## Source-text fixtures must compile under the pinned toolchain
+
+For crates whose real fixtures are `.erl`, `.ex`, or `.gleam`
+source files (rizer-edoc, rizer-exdoc, rizer-behaviours,
+rizer-project-lock, rizer-elixir-quoted, and successors), the
+fixture is not "real" unless the Elixir / Erlang / Gleam
+compiler accepts it under the `mise.toml`-pinned toolchain.
+A fixture that is syntactically valid at the tree-sitter or
+abstract-format level but rejected by the compiler exercises a
+shape that *cannot occur in production code* -- the scanner is
+testing a syntactic vacuum.
+
+`cargo xtask check-fixtures-compile` (wired into `just
+preflight`) enforces this contract. The xtask walks
+`crates/*/tests/fixtures/`, classifies files by extension,
+and dispatches to `mise exec -- erlc` / `elixirc` / `gleam
+check` per file. Non-zero exit on any failure. Build artifacts
+written into fixture directories are gitignored.
+
+Concrete drift this catches: `rizer-exdoc`'s original real
+fixture contained `@typedoc 'A charlist alias.'`, which
+tree-sitter accepts but `Module.preprocess_doc_meta/4`
+rejects in Elixir 1.x. The fixture exercised a shape the
+compiler will never emit. The footgun is recorded in
+`docs/upstream-footguns.md`; the gate prevents recurrence.
+
+For new source-text-fixture-bearing crates, the v0.1 DoD
+should include "fixtures compile under `check-fixtures-compile`."
+
 ## Reproducibility under wall-clock noise
 
 Some BEAM tools record wall-clock measurements as part of

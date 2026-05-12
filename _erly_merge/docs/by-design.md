@@ -629,3 +629,57 @@ the calculus: a fourteenth `-live` crate that needs a custom
 RPC strategy, a discovered bug fixed in eight places
 mechanically, or a consumer pattern that wants a generic
 `fn for_each_node<L: LiveClient>(...)` driver shape.
+
+## Why does `rizer-elixir-dbgi` reject diarizer's silent-Nil substitution pattern?
+
+Why does the Elixir-Dbgi scope doc explicitly call out and reject
+the warn-and-substitute-`Nil` pattern that diarizer's
+`crates/diarizer-lift-elixir/src/clause.rs` uses for unrecognised
+Elixir AST shapes? Diarizer is a working analyser; if the pattern
+works there, why not borrow it?
+
+**Answer.** Diarizer is an analyser; rizer is a toolbox. The two
+projects have different downstream costs for the same recovery
+posture.
+
+In an analyser, an unhandled AST shape at the lifter boundary
+collapses to a placeholder, the analysis continues with reduced
+fidelity, and the maintainer accepts the cost of "this rule
+might silently misfire if the placeholder hit a load-bearing
+branch." Diarizer's own by-design entry (`docs/by-design.md`
+in the diarizer repo) flags this as a known brittleness with
+the trigger "revisit if a real user surfaces a rule misfire
+that traces back to a silent Nil placeholder." The recovery
+posture works because the analyser's tests are exhaustive
+enough to catch the common cases and the small team owns the
+fix when an uncovered shape surfaces.
+
+In a toolbox, the consumer of the format crate is *another tool
+builder* whose tests we cannot see, whose downstream invariants
+we cannot reason about, and whose deployment timeline we do not
+control. A `Nil` placeholder that "keeps going" through the
+decoder fabricates a typed value from an untyped one -- exactly
+the boundary `CLAUDE.md`'s "Coercing malformed input at a
+format boundary" pitfall names. The downstream consumer sees a
+clean `AttributeBody::Hidden` or a present-but-empty
+`Definition` and reasons accordingly. By the time the
+fabrication is detected, the consumer's analysis has already
+returned wrong answers.
+
+The resilience discipline (`docs/stewardship/resilience.md`)
+makes the call explicit: format crates surface typed errors
+carrying a `TermDescription` for diagnostic; they do not
+fabricate. This applies project-wide, not just to elixir-dbgi.
+The diarizer pattern is named explicitly in the elixir-dbgi
+scope doc precisely because a future maintainer reading
+diarizer's lifter code might be tempted to mirror it without
+seeing the trust-model and resilience-tier distinctions that
+make it work there and not work here.
+
+A future `rizer-elixir-expr` (or similar) sibling crate could
+choose to offer a richer recovery posture on top of the format-
+crate-tier surface -- analyser-flavored consumers could wrap
+the typed error with a "best-effort node, plus warning"
+projection. That would be a deliberate adapter-tier decision,
+not a format-tier decision. Earned-when: a concrete consumer
+asks for that recovery posture.

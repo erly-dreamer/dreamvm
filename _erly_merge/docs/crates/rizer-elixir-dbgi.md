@@ -292,25 +292,38 @@ for `Term` / `TermDescription`.
 
 ## Open questions
 
-1. **Should `Spec` / `TypeDef` / `Callback` typed-grammar
-   parsing live here or in a sibling?** Erlang side has the
-   choice unified into rizer-erl-ast; Elixir side could
-   either follow that pattern or split. Decide during pickup
-   based on whether the Elixir type-grammar parser is closer
-   to mechanical (live here) or substantial-design (sibling).
-2. **Pickup order vs `rizer-elixir-quoted`.** Both crates are
-   independent; either order works. quoted-first is lighter
-   and validates the structural-scanner pattern; dbgi-first
-   delivers on more downstream consumer pressure (callgraph,
-   HCR safety). Decide when the chunk reaches *Now*.
-3. **Diarizer-style silent-Nil-substitution -- explicit
-   rejection.** Diarizer's lifter substitutes Nil for
-   unrecognised Elixir AST shapes (`lift-elixir/src/clause.rs`);
-   the maintainer documents this as a known brittleness. This
-   crate explicitly rejects that pattern per the rizer
-   resilience discipline. Document the contrast in the
-   project's `by-design.md` (if not already there) so future
-   readers don't reach for the diarizer pattern.
+1. **Typed-grammar parsing for `Spec` / `TypeDef` / `Callback`
+   lives in a sibling crate `rizer-elixir-spec`, not here.**
+   *Default decided.* Erlang has rizer-spec as a sibling of
+   rizer-erl-ast for the same reason: the type grammar is large
+   enough to warrant its own crate with its own scope doc and
+   its own oracle. Bundling it into rizer-elixir-dbgi would
+   conflate "decode the Dbgi metadata shape" with "parse the
+   Elixir typespec mini-grammar." rizer-elixir-dbgi surfaces
+   `Spec.spec`, `TypeDef.definition`, `Callback.spec` as raw
+   `Term`; rizer-elixir-spec (anticipated) consumes those terms
+   and produces typed parses. Revisit only if the Elixir
+   typespec parser turns out to be small enough (< ~500 LOC)
+   to bundle cleanly *and* a consumer surfaces the need for
+   them together.
+2. **Pickup order: `rizer-elixir-quoted` first, then this
+   crate.** *Default decided.* quoted-first because: (a) it
+   is lighter (structural scanner over tree-sitter output, no
+   typed expression tree, no oracle); (b) it validates the
+   structural-scanner pattern under pinned-toolchain fixture-
+   compile; (c) it ships as a single-commit buildout shape;
+   (d) consumer pressure for the dbgi side (callgraph, HCR
+   safety) does not have a forcing function yet -- those
+   crates are not next on the roadmap. Revisit only if a
+   concrete dbgi consumer surfaces before quoted lands.
+3. **Diarizer-style silent-Nil-substitution -- rejected and
+   documented in `docs/by-design.md`.** Reasoning is captured
+   there ("Why does `rizer-elixir-dbgi` reject diarizer's
+   silent-Nil substitution pattern?"); the short version is
+   that diarizer is an analyser owning its downstream rules,
+   while rizer is a toolbox whose consumers we cannot see.
+   This Open Question is resolved -- the entry stays as an
+   audit trail.
 
 ## Notes on design choices
 

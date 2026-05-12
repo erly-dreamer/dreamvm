@@ -431,3 +431,60 @@ walking primitives, and `ByteRange`.
 - **Nested-module nesting preserved.** Flattening to fully-
   qualified names is a derived view; keeping the source
   structure makes the source-to-name mapping invertible.
+
+## Implementation hints for the buildout dispatcher
+
+These are notes the design pass left behind for whoever
+implements the crate. Not a contract; the contract is
+everything above. These are pre-emptive answers to questions
+that came up during the design and are worth pre-resolving so
+a fresh implementer does not have to rediscover them.
+
+- **Structural template.** `crates/rizer-exdoc/` is the
+  closest sibling -- same layer, same `rizer-source`
+  dependency, same scanner discipline. Mirror its
+  `Cargo.toml`, `src/lib.rs`, `src/scanner.rs`,
+  `src/types.rs`, and tests layout. Do NOT cite ADR 0010 in
+  scope-doc, `lib.rs`, or `Cargo.toml` comments; use the
+  self-contained "no differential oracle because running
+  `Code.string_to_quoted/2` would conflate scanning with
+  macro-expansion-tier semantics" wording (the test-strategy
+  section above already has it).
+- **Probe tree-sitter-elixir node shapes yourself.** A
+  scratch program parsing representative source via
+  `tree_sitter_elixir::LANGUAGE` and printing the tree saved
+  the rizer-exdoc buildout from several misclassifications.
+  Confirm: `defmodule A.B.C` and how the dotted name node is
+  structured; nested `defmodule`; `def name(args), do: body`
+  vs `def name(args) do ... end` (the body shape differs);
+  the six function kinds (`def`, `defp`, `defmacro`,
+  `defmacrop`, `defguard`, `defguardp`) as
+  `call(identifier=...)` shapes; `def f(a, b \\ 0)` default
+  arguments and arity counting; `use Foo`, `import Foo`,
+  `alias Foo.{Bar, Baz}` (multi-entry expansion!), `require
+  Foo`, `alias Foo, as: F` (the `as:` keyword). Clean up the
+  scratch program; do not commit it.
+- **Fixture compile verification.** Real fixtures must pass
+  `cargo xtask check-fixtures-compile` (now part of `just
+  preflight`). Verify each new `.ex` fixture compiles cleanly
+  via `mise exec -- elixirc <fixture> -o /tmp/elixir-out`
+  before commit. The Elixir 1.x charlist + `true` rejections
+  documented in `docs/upstream-footguns.md` apply here too --
+  do not use `@doc 'charlist'` or `@doc true` shapes in
+  fixtures (they exist for testing constructed-input branches
+  but fail at compile time).
+- **Single-commit buildout shape.** Skeleton + parser + tests
+  + fixtures land in one `feat:` commit per
+  `feedback_single_commit_buildout`. Fresh-eyes review fixes
+  (if any surface) go in a separate `refactor(elixir-quoted):
+  fresh-eyes review fixes` commit. Scope-doc Status flip and
+  roadmap row flip go in a third `docs(plan,elixir-quoted):
+  flip to ready` commit per the rizer-exdoc precedent. Stage
+  files explicitly (no `git add -A` / `git commit -a`) per
+  `feedback_parallel_subagent_dispatch`.
+- **xtask integration.** Add a Layer 3 entry to
+  `crates/xtask/src/main.rs::layer_map` alongside the other
+  layer-3 crates. Add to the workspace `members` list in the
+  top-level `Cargo.toml`. No `gen-elixir-quoted-fixtures`
+  xtask needed at v0.1 (fixtures are hand-maintained; mirror
+  rizer-exdoc).
