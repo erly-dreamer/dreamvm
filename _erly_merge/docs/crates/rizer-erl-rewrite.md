@@ -11,9 +11,15 @@ The Erlang abstract-format AST rewriter framework. It takes a
 `rizer_erl_ast::Module` value and produces a new `Module` shaped by
 a sequence of passes -- desugarings, renumberings, instrumentations,
 and the inverse-uninstrumentation of each. Reference precedents in
-OTP source: `lib/compiler/src/erl_expand_records.erl` for the
-boolean-op desugar pattern and `lib/tools/src/cover.erl` for the
-counter-bump instrumentation shape.
+OTP source: `lib/compiler/src/sys_coverage.erl::bool_switch/5` for
+the boolean-op desugar pattern at the abstract-form level
+(`lib/compiler/src/v3_core.erl::make_bool_switch/5` is the same shape
+applied during core lowering -- always on, regardless of cover) and
+`lib/compiler/src/sys_coverage.erl` (modern) plus
+`lib/tools/src/cover.erl::patch_code1/2` for the instrumentation
+shape. `lib/stdlib/src/erl_expand_records.erl` is *not* the
+boolean-op precedent (it keeps `andalso` / `orelse` as `op` nodes);
+that was a misattribution in earlier drafts of this doc.
 
 This crate is the AST-transformation leg of the toolbox. It sits
 downstream of `rizer-erl-ast` (which produces the typed `Module`
@@ -58,7 +64,10 @@ transformation.
 ### `DesugarBooleanOps` pass
 
 Rewrites `A andalso B` and `A orelse B` to `case` expressions
-following the pattern in `lib/compiler/src/erl_expand_records.erl`:
+following the pattern in `lib/compiler/src/sys_coverage.erl::bool_switch/5`
+(the cover-specific pre-lowering rewrite that operates on abstract
+forms; `v3_core.erl::make_bool_switch/5` is the same three-clause
+shape applied during core lowering):
 
 ```text
 A andalso B  =>  case A of
@@ -95,10 +104,26 @@ already proven (via type analysis) the operands are boolean and
 want to elide the third arm; the default matches OTP semantics.
 
 The pass walks every `Expr` position. Annotations on the
-generated `case` and clauses inherit from the original `andalso`
-/ `orelse` annotation; the synthesised `Var` (`X` above) gets a
-fresh name to avoid shadowing. Nested `andalso` / `orelse` are
-handled by recursing into the rewritten operands.
+generated `case` inherit from the original `andalso` / `orelse`
+annotation; the third clause (the `{badarg, X}` arm) carries
+`generated=true` on its annotation, matching OTP's
+`erl_anno:set_generated(true, Anno)` on the synthetic
+catch-all clause in `sys_coverage.erl:207`. The synthesised `Var`
+(`X` above) gets a fresh name via a collision-avoidance scheme
+over the input module's variable set, mirroring OTP's
+`aux_var(AllVars, N)` (it iterates `cov1`, `cov2`, ... and skips
+any name already bound in the surrounding scope). A monotonic
+counter alone is not sufficient: a module that already uses `X1`
+through `Xk` would shadow on naive numbering. Nested `andalso` /
+`orelse` are handled by recursing into the rewritten operands.
+
+The pass skips `andalso` / `orelse` inside guards and inside
+list / bitstring / map comprehension qualifiers that are guard
+tests (per `erl_lint:is_guard_test/1`). OTP's `sys_coverage:expand/3`
+applies the same skip with the rationale that desugaring guard
+boolean-ops into body `case` expressions would turn a guard-style
+silent failure into a raised exception, changing observable
+behaviour. See `sys_coverage.erl:122-187`.
 
 ### `RenumberForBranches` pass
 
@@ -127,6 +152,23 @@ pub enum RenumberStrategy {
 
 impl Pass for RenumberForBranches { ... }
 ```
+
+Multiplier sizing: `multiplier = 1000` is sufficient for any
+file we have seen in practice (a 10,000-line module with 100
+synthetic branches per line is 10^7 -- well inside `u32`'s
+4.29 * 10^9 capacity, and the per-line branch count rarely
+exceeds the low tens). The strategy is configurable rather than
+hardcoded because consumers integrating with existing
+line-number conventions (a tool that expects synthetic lines to
+sit in a specific high range) need to pick. OTP's `sys_coverage`
+takes a different approach -- it does not renumber the abstract
+forms, just attaches `{executable_line, Anno, Index}` markers
+where `Index` is a per-module monotonic counter -- so there is
+no direct OTP precedent for line-number renumbering. The
+`SubLine` shape is the right primitive for tools that want the
+synthetic-to-source relationship encoded in the line number
+itself; the `Fresh` shape is the right primitive for tools that
+key on the `BranchMap` and treat the synthetic line as opaque.
 
 Output is the rewritten `Module` plus a `BranchMap` describing
 the synthetic-to-source mapping. The `BranchMap` is returned via
@@ -193,9 +235,24 @@ pub struct BumpCall {
 }
 
 pub enum BumpArgsTemplate {
-    /// `[Module, Function, Arity, Clause, Line]` per cover.erl.
-    CoverStyle,
-    /// Caller-supplied arg-list builder.
+    /// Modern OTP cover shape: `counters:add(Cref, Index, 1)`
+    /// where `Cref` is supplied by the caller (a literal or
+    /// a `persistent_term:get/1` callsite) and `Index` is a
+    /// per-site counter index. Mirrors
+    /// `cover.erl::patch_code1/2`'s `local_only` /
+    /// `distributed` branches in modern OTP. The historical
+    /// `cover:bump(Module, Function, Arity, Clause, Line)`
+    /// call shape that older drafts of this doc cited is gone
+    /// from modern OTP: cover now emits `{executable_line,
+    /// Anno, Index}` markers in the abstract code and
+    /// post-processes them into `counters:add` calls. A
+    /// rewriter producing the older five-arg call shape is
+    /// inserting a callee that does not exist in modern OTP.
+    CounterAdd,
+    /// Caller-supplied arg-list builder. Use this when the
+    /// counter mechanism is anything other than `counters` --
+    /// `ets:update_counter`, `erlang:put`, a custom
+    /// `application_controller`-style report sink, etc.
     Custom(Arc<dyn Fn(&InstrumentContext) -> Vec<Expr>
         + Send + Sync>),
 }
@@ -227,8 +284,31 @@ selected site's body, returning the original body's value
 unchanged. The bump call's return value is discarded -- the
 counter write is the side effect; the surrounding expression's
 result is the original body's last expression. The shape mirrors
-`lib/tools/src/cover.erl`'s `merge_clauses` / `insert_clauses`
-family.
+`lib/compiler/src/sys_coverage.erl`'s `munge_body` /
+`munge_clauses` family (which emits `{executable_line, Anno, Index}`
+markers; `cover.erl::patch_code1/2` then post-processes those
+markers into `counters:add` calls). This crate emits the final
+`counters:add`-shaped `Call` directly rather than a two-step
+marker-then-patch dance: we have no need to defer counter-mechanism
+choice to a separate pass, and direct emission keeps the
+`Module -> Module` pass shape clean.
+
+One subtlety from OTP's implementation that consumers should
+be aware of (and which `Instrument` does *not* attempt to solve
+at v0.1): when multiple expressions sit on the same source line,
+naive per-line bumping can double-count. `sys_coverage.erl`'s
+`fix_last_expr` / `fix_expr` family rewrites the last expression
+of a case / try / receive clause to bump the *outer* line *after*
+the inner expression evaluates, so the line attribution is
+correct. v0.1 instruments at structurally selected sites
+(`EveryClauseBody`, `EveryBranch`, etc.) without per-line
+deduplication; consumers wanting line-attribution semantics
+identical to OTP cover need either to drive `Instrument` from
+their own per-line dedup analysis or to wait for a follow-up
+pass (see Deferred). The structural-site approach is the right
+v0.1 default because the framework's instrumentation primitive
+is "site, not line"; line attribution belongs in a downstream
+consumer that knows what source-mapping convention it wants.
 
 `Arc<dyn Fn>` (not `Box<dyn Fn>`) carries the custom args builder
 so the `Instrument` struct stays `Send + Sync + Clone`. Closure
@@ -238,7 +318,10 @@ beyond `Send + Sync`.
 Guard positions are skipped at v0.1 -- BIFs allowed in guards are
 restricted to a small set (`erl_internal:guard_bif/2` and the
 type-test guards) and an arbitrary `M:F` call would be illegal
-there. Per-guard instrumentation is an open question (see below).
+there. OTP's `sys_coverage.erl` skips guards on the same grounds
+(see `expand({clause,...})` at line 122 -- "We must not expand
+andalso/orelse in guards"). Per-guard instrumentation is an open
+question (see below).
 
 ### `Uninstrument` pass
 
@@ -338,6 +421,30 @@ this is; a future release of this crate does not pick them up.
   purpose; it ships when its scope doc is nailed down, not on
   consumer demand. This crate stays sans-io and
   `Send + Sync + 'static`.
+- **Receive-expression rewriting (timed receive transforms).**
+  Rewriting `receive ... after T -> B end` into alternative
+  shapes (`receive` with a different timeout, polling loops,
+  selective-receive optimisation hints). Out of domain because
+  receive semantics interact with the scheduler, the process
+  message queue, and selective-receive optimisation in subtle
+  ways that abstract-form rewriting cannot honestly preserve.
+  Consumers wanting receive-shape transformations belong in a
+  domain-specific crate that understands the runtime semantics.
+- **Function inlining.** Inlining a function's body at every
+  callsite within a module. Out of domain because inlining is
+  a substantial analysis (binder freshness, variable capture,
+  guard-safety preservation, recursion detection) that
+  duplicates work already done by OTP's `sys_core_inline`
+  pass at the core-Erlang level. A future `rizer-core` crate
+  operating on core Erlang would be the right home; an
+  abstract-form inliner is the wrong layer.
+- **Macro expansion / preprocessor-aware passes.** `?MODULE`,
+  `?FUNCTION_NAME`, `-include`, `-define`, `-ifdef`. Already
+  listed above; restated here because "rewrite macro use to
+  literal value" surfaces periodically as a feature request.
+  Dbgi gives post-preprocessor abstract forms; there is no
+  macro information to preserve or transform. The crate that
+  works on macros is in source-tree territory.
 
 ### Deferred (with engineering reason)
 
@@ -353,13 +460,16 @@ deferred for a concrete engineering reason.
   the need.
 - **Variable renaming / scope-aware transforms.** Alpha-renaming
   to avoid shadowing, hoisting case scrutinees into let-bindings,
-  any pass that needs a symbol table. Engineering reason: the
-  scope-tracking infrastructure (binder analysis, free-variable
-  computation) is not yet present in `rizer-erl-ast`. The
-  `DesugarBooleanOps` synthesised `X` is fresh by construction
-  (a counter local to the pass invocation), which is sufficient
-  for the v0.1 surface; broader scope-aware passes wait for the
-  infrastructure to land.
+  any pass that needs a general symbol table. Engineering reason:
+  the scope-tracking infrastructure (binder analysis,
+  free-variable computation across all binding forms) is not yet
+  present in `rizer-erl-ast`. The `DesugarBooleanOps` synthesised
+  `X` is made fresh by a targeted free-variable scan of the input
+  module (matching OTP's `sys_coverage.erl::aux_var/2` which
+  iterates `covN` and skips any name in the surrounding scope's
+  variable set), which is sufficient for the v0.1 surface;
+  broader scope-aware passes wait for general-purpose
+  infrastructure to land in `rizer-erl-ast`.
 - **Multi-module passes.** Cross-module transformations
   (renaming a callsite when its callee is renamed, threading
   type info across modules). Engineering reason: requires a
@@ -383,6 +493,57 @@ deferred for a concrete engineering reason.
   today; a builder earns its place when a consumer uses the
   crate enough to surface ergonomic friction. Costume risk
   otherwise.
+- **List / bitstring / map comprehension desugar.**
+  Rewriting `[X || X <- L, P(X)]` into explicit recursion or
+  `lists:filter(P, L)` so coverage / instrumentation passes
+  can hook the per-element step. OTP's `v3_core.erl::lc_tq/5`
+  is the precedent (translates comprehensions into core
+  Erlang lambdas). Engineering reason: the surface needs
+  enough thought (multiple generator kinds, zip generators,
+  bitstring / map / list variants, `into` clauses) that
+  shipping a half-baked version is worse than waiting.
+  Triggers when a consumer instrumenting comprehension bodies
+  surfaces a concrete shape it needs.
+- **`ConstantFold` pass.** Dead-arm elimination after desugar
+  (`true andalso B` collapses to `B`). Engineering reason:
+  blurs the desugar / fold pass boundary if done in
+  `DesugarBooleanOps`; lands as a separate pass when a
+  consumer surfaces the need. See open question 6.
+- **Per-line bump deduplication pass.** Cover-compatible
+  per-line attribution semantics (the
+  `sys_coverage.erl::fix_last_expr` behaviour). Engineering
+  reason: structural-site instrumentation is the right v0.1
+  primitive; line attribution is downstream-consumer concern.
+  See open question 7.
+- **`RenameModule` pass.** Rewriting a module's `-module(_)`
+  attribute and updating any same-module callsites (`?MODULE`
+  is already preprocessor-expanded by the time we see the
+  abstract form, so the only same-module references are
+  `Mod:f(...)` callsites that name the original module
+  literally). Useful for sandboxed-execution shapes (load a
+  renamed copy of a module alongside the original) and
+  selective hot-reload safety scenarios. Engineering reason:
+  the surface needs to decide whether to rewrite literal
+  `{module, OldName}` tuples buried in code (likely no -- a
+  consumer hand-crafting such tuples is using the literal
+  intentionally) and the scope-tracking infrastructure needed
+  to find every literal-atom callsite is the same gap that
+  blocks scope-aware transforms above. Lands when the
+  scope-tracking infrastructure does.
+- **`RenameFunction` pass.** Rewriting a function's name and
+  arity, updating intra-module callsites. Useful for
+  wrapping (rename `f` to `f__inner`, define new `f` that
+  delegates with logging). Engineering reason: same as
+  `RenameModule` -- needs scope-aware callsite identification.
+  Lands with the scope-tracking infrastructure.
+- **Spec-aware transformations.** Rewriting `-spec` attributes
+  alongside function-body changes (narrowing return types
+  after dead-arm elimination, threading spec information
+  through `Instrument` to type the bump-call args). Already
+  listed under type-aware transformations; restated because
+  spec rewriting is the most-likely first consumer pattern.
+  Engineering reason: requires `rizer-spec` integration
+  (phase 6); lands when `rizer-spec` is in the workspace.
 
 ## Definition of done for v0.1
 
@@ -404,10 +565,18 @@ deferred for a concrete engineering reason.
   renumber, run instrument with a no-op bump call
   (`erlang:'+'(0, 0)` or equivalent so the call exists but has
   no observable effect beyond return-value-discard), compile
-  original and rewritten via OTP through
-  `rizer-otp-harness::OtpFixture`, execute both with the same
+  original and rewritten via OTP, execute both with the same
   inputs, assert observed return values match. Confirms
-  semantic preservation against real OTP.
+  semantic preservation against real OTP. The compile-execute
+  step uses an xtask-side oracle probe driving `compile:forms/2`
+  (precedent: `crates/xtask/src/oracle/erl_ast.rs` which already
+  drives `compile:file/2` for the AST oracle). `OtpFixture` is
+  used for the live node when the differential test needs to
+  load and call the rewritten module; the fixture's `eval` knob
+  feeds the compile-and-load step. `OtpFixture` does not own a
+  first-class "compile this Erlang source" surface today, and
+  this crate does not need it to grow one -- the oracle probe
+  shape is the right cut.
 - Fixture-based parse-success tests at
   `crates/rizer-erl-rewrite/tests/fixtures/`: committed sample
   modules exercising each construct (case, if, andalso, orelse,
@@ -514,11 +683,14 @@ done rather than removed silently.
 1. **Guard-position instrumentation.** v0.1 skips guards because
    an arbitrary `M:F` call is illegal there (only the BIF set
    `erl_internal:guard_bif/2` plus type tests are allowed).
-   Per-guard branch coverage would need either a guard-safe
-   counter mechanism (process-dictionary write via an allowed
-   BIF, ETS write through an allowed BIF wrapper) or a rewrite
-   that hoists the guard expression into a `case` so the bump
-   call lands in expression position. Engineering reason for
+   OTP's `sys_coverage.erl` skips guards on the same grounds
+   (`expand({clause,...})` line 122; `expand_qualifiers`
+   lines 167-187 for comprehension guard tests). Per-guard
+   branch coverage would need either a guard-safe counter
+   mechanism (process-dictionary write via an allowed BIF, ETS
+   write through an allowed BIF wrapper) or a rewrite that
+   hoists the guard expression into a `case` so the bump call
+   lands in expression position. Engineering reason for
    deferral: the design space interacts with the runtime
    counter mechanism the consumer chooses (`counters` module,
    ETS, process dictionary); designing without that input is
@@ -536,14 +708,23 @@ done rather than removed silently.
    _>`) and a cross-module index. The per-module shape is the
    right v0.1 default. Triggers when a consumer surfaces the
    need.
-4. **Explicit "synthetic Anno" flag.** A separate boolean (or
-   richer enum) on `Anno` distinguishing original from
-   synthetic nodes without consulting the `BranchMap`.
-   Engineering reason: would widen `rizer_erl_ast::Anno` for one
-   consumer's benefit; the synthetic-line-number signal plus
-   the `BranchMap` carry the distinction adequately today.
-   Triggers when a consumer needs to walk-and-distinguish
-   without the `BranchMap`.
+4. **Per-node "synthetic" flag distinct from `Anno::generated`.**
+   `rizer_erl_ast::Anno` already carries `generated: bool`
+   (matching `erl_anno:generated/1`), and `DesugarBooleanOps`
+   sets it on the third (badarg) clause to mirror OTP's
+   `erl_anno:set_generated(true, Anno)` on `sys_coverage.erl:207`.
+   What is *not* covered today: a separate marker for "this
+   node was inserted by `Instrument` or `RenumberForBranches`,
+   as opposed to compiler-generated from source." Engineering
+   reason: the OTP `generated` flag already conflates "source"
+   vs "synthetic" cleanly for the desugar case; a richer
+   tri-state (source / compiler-generated / rizer-synthetic)
+   would widen the shared `rizer_erl_ast::Anno` for one
+   consumer's benefit when the `BranchMap` already carries the
+   provenance information. Triggers when a consumer needs to
+   walk-and-distinguish rizer-synthetic from
+   compiler-generated without the `BranchMap` and that
+   distinction is load-bearing for their analysis.
 5. **Performance benchmark suite.** The performance-budget
    bullets are workload-described, not measured. Engineering
    reason: the Criterion benches are not yet authored; the
@@ -552,16 +733,32 @@ done rather than removed silently.
    commitment when a consumer surfaces a workload the budget
    needs to be defended against. Deferred-with-trigger per
    ADR 0015.
-6. **Constant-folding desugar simplifications.** When
-   `DesugarBooleanOps` sees `true andalso B` or `false orelse
-   B`, the desugar emits the full three-arm `case` even though
-   the result is statically `B` (or `false` / `true`).
-   Engineering reason: constant-folding is a separate concern
-   from desugaring, and folding inside a desugar pass would
-   blur the pass boundary. Lands as a separate `ConstantFold`
-   pass when a consumer surfaces the need; ordering would be
-   "desugar then fold" so the fold pass sees uniform `case`
-   shape.
+6. **`ConstantFold` pass.** When `DesugarBooleanOps` sees
+   `true andalso B` or `false orelse B`, the desugar emits the
+   full three-arm `case` even though the result is statically
+   `B` (or `false` / `true`). Engineering reason:
+   constant-folding is a separate concern from desugaring, and
+   folding inside a desugar pass would blur the pass boundary.
+   Lands as a separate `ConstantFold` pass when a consumer
+   surfaces the need; ordering would be "desugar then fold" so
+   the fold pass sees uniform `case` shape. OTP's
+   `sys_core_fold` is the precedent (operates on core Erlang,
+   not abstract forms -- a `ConstantFold` pass here would be
+   the abstract-form analogue of the same dead-arm elimination).
+7. **Per-line bump deduplication.** OTP's
+   `sys_coverage.erl::fix_last_expr` family handles the case
+   where multiple expressions share a source line and a naive
+   per-line bump would double-count (case / try / receive
+   clauses whose body's last expression sits on the same line
+   as a later body expression). v0.1 `Instrument` operates on
+   structural sites (`EveryClauseBody`, `EveryBranch`, etc.)
+   without per-line deduplication. Engineering reason:
+   structural-site selection is the right primitive; line
+   attribution is a downstream-consumer concern that depends
+   on what source-mapping convention they're targeting (cover-
+   compatible vs custom). Triggers when a consumer needs the
+   exact cover-compatible per-line semantics and surfaces a
+   specific deduplication rule they want.
 
 ## Notes on design choices
 
@@ -603,13 +800,14 @@ alternatives are tempting:
 
 The public API is designed against OTP's compile-pass and
 cover-instrumentation idioms as references:
-`lib/compiler/src/erl_expand_records.erl` for the boolean-op
-desugar pattern (specifically the three-clause `case` rewrite
-that preserves `badarg` semantics) and `lib/tools/src/cover.erl`
-for the counter-bump instrumentation shape
-(`merge_clauses` / `insert_clauses` for the per-clause-body
-insertion site, the `[Module, Function, Arity, Clause, Line]`
-argument tuple as the `CoverStyle` template). The typed `Pass`
+`lib/compiler/src/sys_coverage.erl::bool_switch/5` for the
+boolean-op desugar pattern (specifically the three-clause `case`
+rewrite that preserves `badarg` semantics, with the third clause
+flagged `generated=true` via `erl_anno:set_generated/2`) and the
+modern OTP cover pipeline -- `sys_coverage.erl::munge_body` /
+`munge_clauses` for the per-clause-body insertion site and
+`cover.erl::patch_code1/2` for the `counters:add(Counter, Index, 1)`
+final call shape (as the `CounterAdd` template). The typed `Pass`
 trait, `BranchMap`, `BumpArgsTemplate`, and `RewriteError`
 enums are this crate's choices. The Elixir line-coverage
 workaround (preprocessing through this crate to normalise
