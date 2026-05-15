@@ -404,14 +404,27 @@ pub enum MailboxOverflowPolicy {
     /// TCP socket. The TCP receive window fills, the peer's
     /// dist port crosses `erts_dist_buf_busy_limit` and reports
     /// `busy_dist_port` (per `dist.c:3650-3653`), peer-side
-    /// senders are suspended by the BEAM. When we drain below
-    /// `low_water`, reading resumes.
+    /// senders are suspended by the BEAM.
+    ///
+    /// Resume condition (multi-mailbox): reads resume only
+    /// when **every** `Backpressure`-policy mailbox on the
+    /// connection has drained below its own `low_water`. A
+    /// single still-saturated mailbox keeps the connection
+    /// paused. This preserves the no-message-lost guarantee
+    /// and avoids the cycling failure mode where resuming on
+    /// "any below low_water" repeatedly bounces the connection
+    /// in and out of backpressure as the still-saturated
+    /// mailbox keeps re-tripping `high_water`. See "Notes on
+    /// design choices" for the rejected alternatives.
     ///
     /// Caveat: stopping reads affects the entire connection,
     /// not just one pid's mailbox. If peer X is flooding our
     /// pid A and we backpressure, peer X's messages to our pid
-    /// B also stop arriving. Per-pid fairness would require
-    /// message-priority routing not fit for v0.1.
+    /// B also stop arriving. A slow mailbox can therefore hold
+    /// up faster ones sharing the same peer connection. Per-pid
+    /// fairness would require message-priority routing not fit
+    /// for v0.1 (covered by the "Per-pid fairness in
+    /// `Backpressure` mode" deferred entry below).
     Backpressure { high_water: usize, low_water: usize },
 
     /// Bounded with subscription death. When the mailbox
@@ -516,6 +529,14 @@ impl Node {
     ) -> Option<Mailbox>;
 
     // -- Sending --
+    /// Send a term to the given target. OTP's `Pid ! Msg` is
+    /// fire-and-forget: a send to a remote pid whose node has
+    /// disconnected delivers nothing and the sender gets no
+    /// notification. `Node::send` matches that posture --
+    /// disconnected peers and dead local pids return `Ok(())`
+    /// after a silent drop. See "Send semantics" below for the
+    /// full per-target behaviour and the patterns consumers use
+    /// when they need delivery confirmation.
     pub fn send(&mut self, target: SendTarget, message: Term) -> Result<(), NodeError>;
 
     // -- gen:call reply helper --
@@ -665,6 +686,65 @@ pub enum NodeEvent {
     /// `pid` was terminated and the configured `reason` was
     /// delivered as EXIT / DOWN to linked / monitoring peers.
     SubscriptionKilled { pid: Pid, reason: Term },
+    /// A consumer-supplied handler callback panicked. The drive
+    /// loop caught the panic, treated the triggering message as
+    /// if the handler returned the documented default refuse for
+    /// its kind, and continued. See "Handler panic semantics"
+    /// below for the per-kind default-refuse behaviour.
+    HandlerPanicked {
+        kind: HandlerKind,
+        context: HandlerContext,
+        payload: String,
+    },
+}
+
+pub enum HandlerKind {
+    Spawn,
+    SystemMessage,
+    Global,
+}
+
+/// Identifies what triggered a handler panic. Each variant
+/// carries enough context to correlate the panic with the
+/// inbound message that fired the handler.
+pub enum HandlerContext {
+    /// `SpawnHandler::handle` panicked on a `SPAWN_REQUEST` /
+    /// `SPAWN_REQUEST_TT` from `from` with the given request
+    /// reference and MFA.
+    Spawn { from: Pid, ref_: Reference, mfa: SpawnMfa },
+    /// `SystemMessageHandler::handle` panicked while dispatching
+    /// a `sys`-protocol message from `from_pid`. The classified
+    /// `SystemMessage` kind is included for diagnostic; the
+    /// payload term is intentionally omitted to keep the event
+    /// cheap to emit.
+    SystemMessage { from_pid: Pid, message_kind: SystemMessageKind },
+    /// `GlobalHandler::handle` panicked while dispatching a
+    /// `global` protocol phase from `peer`.
+    Global { peer: NodeName, phase_kind: GlobalPhaseKind },
+}
+
+/// Classifier for `SystemMessage` variants without the payload
+/// term. Used in `HandlerContext::SystemMessage` so the event
+/// stays a cheap `Copy`-shaped record.
+pub enum SystemMessageKind {
+    GetState,
+    GetStatus,
+    Resume,
+    Suspend,
+    Terminate,
+    ReplaceState,
+    ChangeCode,
+    Other,
+}
+
+/// Classifier for `GlobalPhase` variants without the embedded
+/// terms. Used in `HandlerContext::Global`.
+pub enum GlobalPhaseKind {
+    InitConnect,
+    LockIsSet,
+    Exchange,
+    Resolved,
+    InSync,
 }
 
 pub enum PeerDirection { Inbound, Outbound }
@@ -969,6 +1049,128 @@ single-commit buildout. The seven subsystems are:
    `InboundHandshakeFailed` with the typed error stringified
    into the diagnostic; the inbound socket is closed without
    adding to the registry.
+
+### Handler panic semantics
+
+The three consumer-supplied handler traits -- `SpawnHandler`,
+`SystemMessageHandler`, `GlobalHandler` -- are user-facing input
+at the framework boundary, the same posture that
+`stewardship/resilience.md` describes for parser input: degrade
+gracefully, do not bring the framework down. Real services will
+eventually have a handler bug; rizer-node's job is to keep the
+node serving the rest of its subscriptions and peers while
+surfacing the panic so the operator can fix it.
+
+The drive loop (inside `poll`) wraps each handler invocation in
+`std::panic::catch_unwind`. On a caught panic:
+
+- A `NodeEvent::HandlerPanicked { kind, context, payload }` is
+  enqueued onto the pending-events queue. `payload` is the
+  `to_string()`-rendered panic payload extracted from the
+  `Box<dyn Any + Send>` returned by `catch_unwind` (string-typed
+  payloads pass through; non-string payloads render as
+  `"non-string panic payload"`).
+- The triggering message is treated as if the handler returned
+  the documented default refuse for its kind. The per-kind
+  default-refuse behaviour is:
+  - **`SpawnHandler`.** Replied to with
+    `SpawnResponse::Refused { reason: atom("system_limit") }` --
+    the same default a no-handler-installed node uses, matching
+    OTP's canonical refuse atom (`dist.c:3003`). The peer
+    observes a clean refuse, identical in shape to the
+    no-handler case.
+  - **`SystemMessageHandler`.** Treated as `None` (no reply).
+    The peer's `sys:get_state` / `sys:get_status` call times
+    out, matching the no-handler-installed default. The peer
+    does not observe a malformed reply or a closed connection.
+  - **`GlobalHandler`.** Treated as `GlobalResponse::Disconnect`
+    -- the `global` protocol's "this exchange is unrecoverable"
+    response. Per the global state machine
+    (`global.erl:1302+`), a peer that fails to receive an
+    `in_sync` or other expected reply will time out and treat
+    us as a non-participant; an explicit disconnect surfaces
+    the failure more promptly. This is asymmetric with the
+    other two (which fall through to refuse / drop) because the
+    `global` protocol is the only one of the three where a
+    silent default-refuse keeps the peer's `global_name_server`
+    waiting for us indefinitely. Disconnect ends the wait
+    cleanly.
+
+The Node continues running. Other subscriptions, other peers,
+and other `poll`-driven work are unaffected. A handler that
+panics on *every* invocation will produce a steady stream of
+`HandlerPanicked` events plus default-refuse replies; the
+operator's job is to read the events, find the bug, and ship a
+fix. rizer-node does not rate-limit or suppress repeated
+panics; that policy choice belongs to the consumer's
+observability surface.
+
+This posture follows `stewardship/resilience.md`: fail fast on
+framework-level invariant violations (which a consumer
+handler's bug is not), degrade gracefully on user-facing input
+(which a handler callback's panic is). A handler is consumer
+code crossing the framework boundary; the same forgiveness the
+foundation crates extend to malformed wire bytes applies here.
+
+### Send semantics
+
+OTP's `Pid ! Msg` is fire-and-forget: a send to a remote pid
+whose node has disconnected silently drops; a send to a dead
+local pid silently drops; the sender receives no notification
+in either case unless they explicitly monitor the target.
+`erlang.erl`'s `!` documentation is explicit: "If Dest does not
+refer to an existing process, ... the message is silently
+dropped." rizer-node matches this verbatim.
+
+Per-target disconnected / dead behaviour:
+
+- **`SendTarget::LocalPid(pid)` to an unsubscribed or dead
+  local pid.** Returns `Ok(())`; the message is silently
+  dropped. Matches OTP's local `!` to a dead pid.
+- **`SendTarget::RemotePid(pid)` to a disconnected peer.**
+  Returns `Ok(())`; the message is silently dropped. The peer
+  registry has no entry for the pid's node; rizer-node does
+  not attempt to re-dial. Matches OTP's remote `!` after the
+  peer's node has disconnected.
+- **`SendTarget::RemoteName { node, name }` to a disconnected
+  node.** Returns `Ok(())`; the message is silently dropped.
+  Same as `RemotePid`.
+- **`SendTarget::AliasRef { peer_node, alias_ref }` to a
+  disconnected peer.** Returns `Ok(())`; the message is
+  silently dropped. The alias is opaque to rizer-node beyond
+  routing; the peer's `erlang:unalias/1` or peer disconnection
+  invalidates it.
+- **`SendTarget::LocalName(atom)` resolving to an
+  unregistered atom.** Returns `Err(NodeError::NameNotRegistered)`.
+  This is the one shape where `send` surfaces an error rather
+  than silently dropping: the consumer asked for a name that
+  is not in the registry, and that is a *local lookup
+  failure* (synchronous, fully observable to the consumer),
+  not a delivery failure. Matches OTP's `RegName ! Msg`,
+  which raises a `badarg` when `RegName` is not currently
+  registered on the local node.
+
+Consumers needing delivery or reply confirmation use the
+existing patterns:
+
+- **Peer-down notification.** Call `Node::monitor` against the
+  peer pid or peer node before sending. A peer-down condition
+  fires `MailboxEvent::MonitorDown { reason: NodeDownReason
+  }`; the consumer observes the down event and decides
+  whether to retry, fail the request, or surface the failure
+  upward.
+- **Synchronous reply confirmation.** Use the `rizer-rpc`
+  call / cancel pattern. `rizer-rpc` wraps the
+  send-and-await-reply shape and surfaces a typed error when
+  the reply does not arrive within the consumer's timeout.
+
+This is deliberately the OTP-faithful surface, not the
+"obviously safer" surface. Returning `Err(PeerNotConnected)`
+from `send` would force every consumer to handle a case OTP
+itself does not surface, and would still not solve the
+delivery-confirmation problem (a peer that disconnects *after*
+`send` returns `Ok(())` still drops the message). The right
+shape for "did this message land?" is monitor-or-rpc.
 
 ### `poll`
 
@@ -1785,6 +1987,30 @@ are tempting:
   was rejected: it breaks the dist contract (peers expect
   `!` to deliver, modulo process death), masks problems
   instead of propagating them, and has no OTP analog.
+  - **Backpressure resume rule is "all mailboxes below
+    `low_water`."** When two or more mailboxes on the same
+    peer connection are subscribed under a `Backpressure`
+    policy, the connection is paused as soon as *any* of
+    them crosses its `high_water` and stays paused until
+    *every* `Backpressure`-policy mailbox on that connection
+    has drained below its own `low_water`. The alternative
+    "resume when *any* mailbox is below `low_water`" was
+    rejected because it risks cycling: a still-saturated
+    second mailbox keeps re-tripping `high_water` the moment
+    reads resume, repeatedly bouncing the connection in and
+    out of backpressure. The alternative "resume when the
+    mean / median of mailbox depths is below `low_water`"
+    was rejected because the resume condition becomes opaque
+    to the operator (an inbound flood pattern that targets
+    one mailbox could look fine on average while that one
+    mailbox is buried). The all-below-`low_water` rule is
+    simpler, preserves the no-message-lost guarantee, and
+    makes the "which mailbox is holding up the connection"
+    diagnosis trivial. The cost -- a slow mailbox holds up
+    faster ones sharing the same peer connection -- is the
+    same cost the "Per-pid fairness in `Backpressure` mode"
+    deferred entry covers; the engineering reason there
+    applies here too.
 - **`LocalNodeIdentity` not introduced in `rizer-symbols`.**
   Existing `rizer_symbols::Pid::new` and
   `rizer_symbols::Ref::new` accept the fields we need

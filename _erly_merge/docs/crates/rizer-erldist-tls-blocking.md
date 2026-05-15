@@ -379,6 +379,59 @@ trait impl.
 constraining to a single version, or testing against an older
 OTP that only does TLS 1.2, can override.
 
+### Handler panic semantics
+
+The two consumer-supplied verifier traits -- `ServerCertVerifier`
+on the initiator side and `ClientCertVerifier` on the acceptor
+side -- are user-facing input at the framework boundary, the
+same posture that `stewardship/resilience.md` describes for
+parser input: degrade gracefully, do not bring the listener or
+the in-flight handshake down. Real services will eventually
+have a verifier bug; the adapter's job is to keep the listener
+serving new connections while surfacing the panic so the
+operator can fix it.
+
+The adapter wraps each verifier invocation in
+`std::panic::catch_unwind`. On a caught panic:
+
+- The panic payload is rendered to a `String` (`to_string()` on
+  string-typed payloads; `"non-string panic payload"` for
+  others) and converted into a synthetic `VerifyError`:
+  `VerifyError { reason: format!("verifier panicked: {}", payload) }`.
+- The handshake attempt fails cleanly with
+  `TlsDistBlockingError::TlsCertVerification { source: VerifyError }`,
+  identical in shape to a verifier that returned `Err(VerifyError)`
+  the ordinary way. The connection is dropped before the dist
+  handshake starts; no half-open state lingers.
+- On the acceptor (`TlsListener::accept`), only the in-flight
+  connection is affected. The listener returns the
+  `TlsCertVerification` error from `accept`; the operator's
+  accept loop calls `accept` again and the listener continues
+  serving subsequent connections. The listener's `TcpListener`,
+  the `TlsServerConfig`, and the cached identity are unchanged.
+
+Implementation note: rustls's verifier API expects
+`Result<rustls::client::WebPkiServerVerifier ...>` /
+equivalent from its trait method, not a `panic!`. The adapter
+internally implements rustls's verifier traits with a thin
+shim that wraps the consumer's callback in `catch_unwind`,
+converts a caught panic to a `rustls::Error::General` carrying
+the rendered payload, and lets rustls's normal error path
+surface it. The adapter then translates the
+`rustls::Error::General` back into
+`TlsDistBlockingError::TlsCertVerification` so the consumer
+sees the verifier-shaped error rather than a leaked rustls
+internal error. The two layers exist because rustls and the
+adapter own different error shapes; the round-trip preserves
+both contracts.
+
+This posture follows `stewardship/resilience.md`: fail fast on
+framework-level invariant violations (which a consumer
+verifier's bug is not), degrade gracefully on user-facing input
+(which a verifier callback's panic is). A verifier is consumer
+code crossing the framework boundary; the same forgiveness the
+format crates extend to malformed wire bytes applies here.
+
 ### `tls_config_from_pem_files` helper
 
 ```text
