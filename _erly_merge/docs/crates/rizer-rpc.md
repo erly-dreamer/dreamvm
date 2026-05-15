@@ -7,13 +7,19 @@ depends on `rizer-symbols`, `rizer-etf`, `rizer-erldist`)
 
 ## What this crate is
 
-The OTP `rpc` module's wire shape, as a sans-io state machine
-that sits on top of `rizer-erldist`. Encodes a typed
-`rpc:call(Node, M, F, A)` or `rpc:cast(Node, M, F, A)` into the
+The OTP `rpc` and `erpc` modules' wire shapes, as a sans-io
+state machine that sits on top of `rizer-erldist`. Encodes a
+typed `rpc:call(Node, M, F, A)` / `rpc:cast(Node, M, F, A)` /
+`rpc:server_call(Node, Name, ...)` / `erpc:call(Node, M, F, A)`
+/ `gen_server:call({Name|Pid, Node}, Request)` into the
 `DistMessage` shape `rizer-erldist` already understands, and
 matches inbound `DistEvent` reply messages back to the pending
-caller. Owns no sockets, no timers, no runtime; the synchronous
-adapter (`rizer-erldist-blocking`, phase 4) is what drives the
+caller. The legacy `rpc` family routes through the rex
+`gen_server` via `RegSend`; the modern `erpc` family routes
+through `SpawnRequest` / `SpawnReply` (requires the underlying
+handshake to have negotiated `DFLAG_SPAWN`). Owns no sockets, no
+timers, no runtime; the synchronous adapter
+(`rizer-erldist-blocking`, phase 4) is what drives the
 underlying connection. Per ADR 0002 this is the third
 protocol-crate variant of the foundation cadence, sitting at
 the application-protocol tier above the wire-protocol tier.
@@ -21,8 +27,13 @@ the application-protocol tier above the wire-protocol tier.
 References: `lib/kernel/src/rpc.erl` (the OTP `rex` server; our
 encoded request shape `{call, M, F, A, GroupLeader}` and
 `{cast, M, F, A, GroupLeader}` mirror its `handle_call` /
-`handle_cast` clauses at lines 173 and 215), `lib/stdlib/src/gen.erl`
-(the `gen_server:call` wire shape; the alias-mref tag
+`handle_cast` clauses at lines 173 and 215, and the `server_call`
+surface at line 619), `lib/kernel/src/erpc.erl` (the modern
+`erpc:call` / `erpc:cast` path; `execute_call/4` at lines 95-100
+is the entry the SPAWN_REQUEST opcode targets, and the
+`{result, _} | {throw, _} | {exit, _} | {error, _} | {down, _}`
+reply tags live there too), `lib/stdlib/src/gen.erl` (the
+`gen_server:call` wire shape; the alias-mref tag
 `[alias | Mref]` is constructed at line 254 and the
 `{Label, From, Request}` envelope is sent at line 262, where
 `Label = '$gen_call'`), and `lib/stdlib/src/gen_server.erl` (the
@@ -39,12 +50,16 @@ table; the bytes are someone else's problem.
 ## Scope
 
 A single state machine struct, `Rpc`, that holds per-call
-pending state keyed on a synthesised alias-reference. The
-state machine has five input verbs (`call`, `block_call`,
-`call_with_gleader`, `block_call_with_gleader`, `cast`), one
-event-handling verb
+pending state keyed on a synthesised alias-reference (legacy
+path) or spawn-request reference (erpc path). The state machine
+has eleven input verbs spanning three families: the legacy rex
+path (`call`, `block_call`, `call_with_gleader`,
+`block_call_with_gleader`, `cast`), the custom-target path
+(`server_call`, `gen_server_call`), and the modern erpc path
+(`erpc_call`, `erpc_call_with_options`, `erpc_cast`); one
+cancellation verb (`cancel`); one event-handling verb
 (`on_event`) that consumes `rizer_erldist::DistEvent`s and
-surfaces matched replies via `poll`, and one lifecycle verb
+surfaces matched replies via `poll`; and one lifecycle verb
 (`on_disconnect`) for adapter-driven nodedown handling.
 
 ### Entry points
@@ -116,9 +131,81 @@ surfaces matched replies via `poll`, and one lifecycle verb
   envelope, payload `{'$gen_cast', {cast, M, F, A, SelfPid}}`.
   Returns no `PendingId`; the state machine has nothing to
   match.
+- `pub fn Rpc::server_call(&mut self, server_name: Atom, module: Atom, function: Atom, args: Term) -> Result<(PendingId, DistMessage), RpcEncodeError>`
+  -- a custom-server-name variant of `call`. Same `gen_call`
+  envelope, but `RegSend.to_name = server_name` rather than the
+  literal `atom("rex")`. Used for tools targeting custom-named
+  OTP gen_servers (`rpc.erl:619` documents the `rpc:server_call`
+  surface for the standard library variant; the underlying
+  mechanism is the same `'$gen_call'` envelope to a named
+  process). Wire shape:
+  - `RegSend { from: self_pid, to_name: server_name,
+    message: {'$gen_call', {self_pid, [alias | Mref]},
+                          {call, M, F, A, self_pid}} }`
+  - Returns `(PendingId, DistMessage)` and is polled the same
+    way as `call`.
+- `pub fn Rpc::gen_server_call(&mut self, target: GenServerTarget, request: Term) -> Result<(PendingId, DistMessage), RpcEncodeError>`
+  -- direct `gen_server:call` to a named or pid-targeted process,
+  bypassing the rex `{call, M, F, A, Gleader}` envelope entirely.
+  The caller passes the raw `Request` term that the remote
+  gen_server will receive in its `handle_call/3` callback. Useful
+  for tools that need to talk to ets servers, dbg, or any custom
+  gen_server without routing through rex. Wire shape (per
+  `gen.erl:254-262`):
+  - For `GenServerTarget::Named(name)`:
+    `RegSend { from: self_pid, to_name: name,
+    message: {'$gen_call', {self_pid, [alias | Mref]},
+                          Request} }`
+  - For `GenServerTarget::Pid(pid)`:
+    `Send { from: self_pid, to_pid: pid,
+    message: {'$gen_call', {self_pid, [alias | Mref]},
+                          Request} }`
+  - Returns `(PendingId, DistMessage)` and is polled the same
+    way as `call`.
+- `pub fn Rpc::erpc_call(&mut self, module: Atom, function: Atom, args: Vec<Term>) -> Result<(PendingId, DistMessage), RpcEncodeError>`
+  -- erpc-style call. Routes via `DistMessage::SpawnRequest`
+  instead of the legacy rex gen_server. Lower latency on the
+  happy path and surfaces guaranteed process-creation
+  notification via `SpawnReply`. Requires the underlying
+  connection to have negotiated `DFLAG_SPAWN` at handshake;
+  otherwise returns `RpcEncodeError::SpawnNotNegotiated`. Wire
+  shape (per `~/github/erlang/otp/lib/kernel/src/erpc.erl:95-100`,
+  the `execute_call/4` entry):
+  - `SpawnRequest { request_id: synthesised Reference,
+    from: self_pid, group_leader: self_pid,
+    module: atom("erpc"), function: atom("execute_call"),
+    arity: 4,
+    arg_list: [self_pid, ref_id, module, function, args],
+    options: [] }`
+  - Two-stage match path (see Pending-state shape below): first
+    a `DistMessage::SpawnReply` resolves the spawn outcome, then
+    a subsequent `Send` to `self_pid` carries the
+    `{ResultTag, RequestId, Reply}` envelope from the spawned
+    process.
+- `pub fn Rpc::erpc_call_with_options(&mut self, module: Atom, function: Atom, args: Vec<Term>, options: ErpcOptions) -> Result<(PendingId, DistMessage), RpcEncodeError>`
+  -- as `erpc_call`, with caller-supplied `ErpcOptions` populating
+  the `group_leader`, link / monitor flags, priority, and
+  max-heap-size options on the `SpawnRequest`. `timeout_hint` is
+  recorded for observability only; the sans-io state machine has
+  no clock, and the adapter remains the timeout authority.
+- `pub fn Rpc::erpc_cast(&mut self, module: Atom, function: Atom, args: Vec<Term>) -> Result<DistMessage, RpcEncodeError>`
+  -- fire-and-forget erpc variant. Same `SpawnRequest` envelope
+  with the `no_reply` option set, no pending state recorded.
+  Requires `DFLAG_SPAWN`.
+- `pub fn Rpc::cancel(&mut self, id: PendingId) -> Status`
+  -- mark a pending as cancelled. The state machine stops
+  tracking it and returns its prior status (`Pending` if
+  cancelled mid-flight, `Ready(_)` if a reply already arrived
+  and was queued but not yet polled, `Unknown` otherwise). Per
+  the sans-io principle the state machine cannot prevent the
+  remote response from arriving; a later inbound reply whose
+  alias matches a cancelled id is dropped silently. Cancellation
+  is a consumer-facing book-keeping affordance, not a wire-level
+  action (Erlang's `gen_server` protocol has no "abort this
+  call" message; the alias is the only de-multiplexing key).
 - `pub fn Rpc::on_event(&mut self, event: &DistEvent) -> Option<PendingId>`
   -- inspects an inbound event from `Connection::feed_bytes`
-  and matches against pending calls. Three event shapes are
+  and matches against pending calls. Five event shapes are
   recognised:
   1. `DistMessage::AliasSend { alias, message: {[alias|Mref],
      Reply}, .. }` -- the canonical OTP path. `gen:reply/2` for
@@ -128,7 +215,22 @@ surfaces matched replies via `poll`, and one lifecycle verb
   2. `DistMessage::Send { to: SelfPid, message: {[alias|Mref],
      Reply} }` -- the legacy path used by older OTP releases or
      tooling that lacks `DFLAG_ALIAS`. Kept for compatibility.
-  3. `DistEvent::Closed` -- the dist channel has closed. The
+  3. `DistMessage::SpawnReply { request_id, result, .. }` --
+     the spawn-side resolution of an `erpc_call` / `erpc_cast`.
+     On `SpawnReply::Spawned { pid }` the state machine advances
+     the pending entry from `AwaitingSpawn` to `AwaitingExecute`
+     and returns `None` (no `Ready` yet; the execute reply is
+     still pending). On `SpawnReply::Error { reason }` the
+     entry resolves to `Ready(reason)` and the corresponding
+     `PendingId` is returned (the consumer's `poll` will see the
+     `{exit, Reason}` shape erpc surfaces for spawn failures).
+  4. `DistMessage::Send { to: SelfPid, message:
+     {ResultTag, RequestId, Reply} }` -- the execute-side reply
+     from the spawned `erpc:execute_call/4` worker. Matches an
+     `AwaitingExecute` pending by `RequestId`; resolves to
+     `Ready` with the typed `ErpcReply` term (`{result, _}`,
+     `{throw, _}`, `{exit, _}`, `{error, _}`, or `{down, _}`).
+  5. `DistEvent::Closed` -- the dist channel has closed. The
      handler calls `self.on_disconnect()` internally, draining
      all pending state. Returns `None` (no specific pending id
      matched; all of them are now drained). Consumers driving
@@ -165,12 +267,30 @@ surfaces matched replies via `poll`, and one lifecycle verb
   `Reference` values internally (one Pid per `Rpc`; one
   `Reference` per pending call).
 - `DistMessage` from `rizer-erldist`. The state machine's
-  outputs are `DistMessage::RegSend` values; its inputs are
+  outputs are `DistMessage::RegSend`, `DistMessage::Send`, or
+  `DistMessage::SpawnRequest` values (the latter when erpc is
+  in use); its inputs are
   `DistEvent::Message(DistMessage::AliasSend { .. })` (the
-  canonical OTP-28 reply path) or
+  canonical OTP-28 reply path for legacy `call`),
   `DistEvent::Message(DistMessage::Send { .. })` (the legacy
-  reply path). No raw bytes cross the surface; the underlying
-  `Connection` is what touches the wire.
+  reply path and the erpc execute-reply carrier), and
+  `DistEvent::Message(DistMessage::SpawnReply { .. })` (the
+  erpc spawn outcome). No raw bytes cross the surface; the
+  underlying `Connection` is what touches the wire.
+- `GenServerTarget` -- `Named(Atom) | Pid(Pid)`. Discriminates
+  the wire shape `gen_server_call` produces (`RegSend` vs
+  `Send`).
+- `ErpcOptions { link, monitor, group_leader, priority,
+  max_heap_size, timeout_hint }` -- the options bag passed to
+  `erpc_call_with_options`. `priority` is one of `normal | low
+  | high | max`. `timeout_hint` is observability-only (the state
+  machine has no clock; the adapter enforces).
+- `ErpcReply` -- the typed result-tag surface from the
+  execute-side reply: `Result(Term) | Throw(Term) | Exit(Term)
+  | Error(Term) | Down(Term)`. The `Down` variant covers the
+  case where the spawned worker exited before producing a
+  reply, which erpc surfaces as a `{down, Reason}` envelope
+  rather than a per-class result tag.
 
 ### Pending-state shape
 
@@ -182,11 +302,18 @@ Rpc {
     next_pending_id: u64,
     pending: HashMap<PendingId, PendingEntry>,
     alias_index: HashMap<Reference, PendingId>,
+    spawn_index: HashMap<Reference, PendingId>,  // erpc request_id -> pending
+    spawn_negotiated: bool,                       // DFLAG_SPAWN from handshake
 }
 
 enum PendingEntry {
+    // Legacy gen_server / rex path.
     Awaiting,
+    // erpc two-stage path: SpawnReply -> execute reply.
+    AwaitingSpawn { request_id: Reference },
+    AwaitingExecute { request_id: Reference, worker: Pid },
     Ready { reply: Term },
+    Cancelled,                // tombstone; later replies dropped silently
 }
 
 pub struct PendingId(u64);
@@ -197,6 +324,19 @@ pub enum Status {
     Unknown,
 }
 ```
+
+The erpc state machine tracks two stages per call. After
+`erpc_call` produces a `SpawnRequest`, the entry sits in
+`AwaitingSpawn`. When the matching `SpawnReply::Spawned` arrives
+the entry transitions to `AwaitingExecute`, carrying the worker
+`Pid` for diagnostic value (the wire-level match key remains the
+`request_id` Reference). A subsequent `Send` to `self_pid`
+carrying `{ResultTag, RequestId, Reply}` resolves the entry to
+`Ready`. `SpawnReply::Error` short-circuits straight to `Ready`
+with the failure term. `Cancelled` is a tombstone: the alias /
+spawn indices still resolve to the entry so the inbound reply can
+be recognised and dropped silently, preserving the sans-io
+posture (no out-of-band wire action).
 
 The `self_pid` is synthesised at `Rpc::new` time and reused for
 every call. OTP's rex does not monitor the caller pid (the
@@ -230,10 +370,22 @@ problems) and one tier up (the adapter's timeout / nodedown
 handling). The state machine produces `Pending`-or-`Ready`
 plus a small set of internal validation failures that surface
 as `Result<(PendingId, DistMessage), RpcEncodeError>` on the
-encode path: `RpcEncodeError` covers only "couldn't synthesise
-a valid Pid / Reference" (a programmer error if `creation == 0`
-slipped past `LocalCaller::new`) and is not expected to fire
-in practice.
+encode path: `RpcEncodeError` covers "couldn't synthesise a
+valid Pid / Reference" (a programmer error if `creation == 0`
+slipped past `LocalCaller::new`) and `SpawnNotNegotiated` (the
+erpc entry points fail-fast when the underlying handshake did
+not include `DFLAG_SPAWN`; the legacy `call` / `block_call`
+paths are unaffected and remain interoperable with peers that
+lack the flag).
+
+### Cross-references
+
+- `rizer-cluster-fanout` is the canonical pattern for driving
+  multiple `Rpc` instances over a connection pool (one `Rpc`
+  per peer). Consumers fanning a single logical call across N
+  peers compose `Rpc::call` / `Rpc::erpc_call` from
+  `rizer-rpc` with the pool's per-peer routing in
+  `rizer-dist-pool`; rizer-rpc itself stays per-connection.
 
 ## Out of scope
 
@@ -242,16 +394,13 @@ in practice.
 - **`rpc:multicall`, `rpc:sbcast`, `rpc:abcast`,
   `rpc:eval_everywhere`.** Multi-node orchestration. These
   verbs fan out a single call across multiple nodes and
-  aggregate the results. The current rizer-rpc shape is
+  aggregate the results. The rizer-rpc shape is
   per-connection: one `Rpc` per `Connection`. Multi-connection
-  fan-out is orchestration territory, not per-connection wire
-  shape. The natural home is an anticipated `rizer-cluster`
-  orchestration crate (phase 5) that composes multiple
-  `rizer-erldist` connections; that crate can build
-  `multicall` on top of `rizer-rpc`'s `call` without rizer-rpc
-  needing to know about topology. rizer-rpc owns the
-  per-connection wire shape; multi-connection fan-out is not
-  its concern.
+  fan-out lives in `rizer-cluster-fanout`, which composes
+  multiple `rizer-erldist` connections via `rizer-dist-pool`
+  and drives a per-peer `rizer-rpc::Rpc` instance for each.
+  rizer-rpc owns the per-connection wire shape; multi-
+  connection fan-out is not its concern.
 - **Timeout enforcement.** The state machine has no clock.
   `rpc:call(N, M, F, A, Timeout)` is implemented in OTP by
   `do_srv_call` at `rpc.erl:565-585`, which uses
@@ -269,25 +418,6 @@ in practice.
 
 ### Deferred (with engineering reason)
 
-- **`rpc:server_call`.** Custom server-name plus reply-wrapper
-  pattern (`rpc.erl:619`). Tool-builder test: a tool builder
-  talking to a non-default rex peer would expect it.
-  Engineering reason for deferral: small additive variant;
-  lands together with the next family of `rpc.erl`-surface
-  variants once the `call` / `block_call` pattern has been
-  exercised by a real consumer and the extension shape is
-  clear.
-- **`erpc:call` / `erpc:cast`.** Modern OTP `rpc:call`
-  delegates to `erpc`, which routes through the `spawn_request`
-  BIF and the `SPAWN_REQUEST` / `SPAWN_REPLY` dist opcode
-  family (`DFLAG_SPAWN`). Engineering blocker: `rizer-erldist`
-  v0.1 declares the SPAWN family out of scope; this crate
-  matches by routing exclusively via the rex `gen_server`
-  pattern, which OTP still supports as a fallback path
-  (`rpc.erl:173`). When `DFLAG_SPAWN` lands in a follow-on
-  `rizer-erldist` release, this crate gains an erpc shape
-  additively; v0.1's wire posture is interoperable with all
-  supported OTP versions.
 - **Send-all-then-poll batching.** A consumer firing many
   calls in quick succession could benefit from a
   `Rpc::call_batch(&[(M, F, A)])` returning
@@ -314,10 +444,13 @@ in practice.
 
 - Every entry-point signature in Scope (`Rpc::new`, `call`,
   `block_call`, `call_with_gleader`, `block_call_with_gleader`,
-  `cast`, `on_event`, `poll`, `on_disconnect`) and every type
-  in Identity types /
-  Pending-state shape exists with the documented signature.
-  No `panic!` on user input; no `unwrap` outside tests.
+  `cast`, `server_call`, `gen_server_call`, `erpc_call`,
+  `erpc_call_with_options`, `erpc_cast`, `cancel`, `on_event`,
+  `poll`, `on_disconnect`) and every type in Identity types /
+  Pending-state shape (including `GenServerTarget`,
+  `ErpcOptions`, `ErpcReply`) exists with the documented
+  signature. No `panic!` on user input; no `unwrap` outside
+  tests.
 - Wire-shape parity with what OTP's `rpc:call` / `rpc:cast`
   emit:
   - Outbound `call`: `RegSend { from: self_pid, to_name:
@@ -330,33 +463,69 @@ in practice.
   - Outbound `cast`: `RegSend { from: self_pid, to_name:
     atom("rex"), message: {'$gen_cast', {cast, M, F, A,
     self_pid}} }`.
-  - Inbound match: a `Send { to: self_pid, message:
+  - Outbound `server_call`: same envelope as `call` with
+    `to_name` set to the caller-supplied `server_name`.
+  - Outbound `gen_server_call(Named, _)`: `RegSend { from:
+    self_pid, to_name: name, message: {'$gen_call', {self_pid,
+    [alias | Mref]}, Request} }`.
+  - Outbound `gen_server_call(Pid, _)`: `Send { from: self_pid,
+    to_pid: pid, message: {'$gen_call', {self_pid,
+    [alias | Mref]}, Request} }`.
+  - Outbound `erpc_call`: `SpawnRequest { request_id, from:
+    self_pid, group_leader: self_pid, module: atom("erpc"),
+    function: atom("execute_call"), arity: 4, arg_list:
+    [self_pid, request_id, M, F, A], options: [] }`.
+  - Outbound `erpc_cast`: same as `erpc_call` with the
+    `no_reply` option.
+  - Inbound match (legacy): a `Send { to: self_pid, message:
     {[alias | Mref], Reply} }` where `Mref` matches a
     pending alias.
+  - Inbound match (erpc spawn): a `SpawnReply { request_id,
+    result }` where `request_id` matches an `AwaitingSpawn`
+    pending; on `Spawned` the entry advances to
+    `AwaitingExecute`, on `Error` the entry resolves to
+    `Ready(reason)`.
+  - Inbound match (erpc execute): a `Send { to: self_pid,
+    message: {ResultTag, RequestId, Reply} }` where
+    `RequestId` matches an `AwaitingExecute` pending; resolves
+    to `Ready` with the typed `ErpcReply`.
+  - `cancel`: marks a pending as `Cancelled`, returns its
+    prior status, drops later inbound replies for that id.
   - `on_disconnect`: drains all pending ids, empties state,
     returns ids in ascending order.
 - Captured byte-stream fixtures committed under
-  `crates/rizer-rpc/tests/fixtures/`: 5 entries in
+  `crates/rizer-rpc/tests/fixtures/`: entries in
   `rpc_oracle.toml` covering four `rpc:call` shapes (atom-
   args + empty-list, small-integer arg, nested-list arg,
-  charlist arg) and one `rpc:cast`. The probe captures only
-  the *encode* side -- the fake-node acceptor never sends a
-  reply -- because the reply-parsing path is exercised by
-  unit tests in `rpc_unit.rs` rather than by oracle
-  scenarios. Adding a reply-side oracle scenario is
-  recorded in Open question 5.
+  charlist arg), one `rpc:cast`, one `rpc:server_call` to a
+  custom-named gen_server, and a round-trip `erpc:call`
+  scenario (probe drives `erpc:call(FakeNode, erlang, node,
+  [])` and captures both the outbound `SpawnRequest` and the
+  inbound `SpawnReply` plus execute reply). The legacy `call`
+  scenarios capture only the *encode* side because their
+  reply-parsing path is exercised by unit tests in
+  `rpc_unit.rs`; the erpc scenario captures both directions
+  because the two-stage match path is new wire shape worth
+  pinning against OTP. The server_call scenario captures the
+  encode side. Adding a legacy reply-side oracle scenario
+  remains recorded in Open question 5.
 - Differential oracle (per ADR 0008) at
   `crates/rizer-rpc/tests/fixtures/rpc_oracle.toml`,
   generated by `cargo xtask gen-rpc-oracle` driving
   `oracles/rpc/probe.erl`. The probe runs a real OTP node
   paired with a hand-coded TCP listener (mirroring the
-  `rizer-erldist` oracle's acceptor harness). The probe
-  drives `gen_server:call({rex, FakeNode}, {call, M, F, A,
-  Gleader}, T)` directly rather than `rpc:call/4` because
-  modern `rpc:call` delegates to `erpc:call` and the
-  SPAWN_REQUEST opcode family that is out of scope for
-  v0.1; the legacy gen_server-to-rex path is still present
-  in OTP 28's source (`rpc.erl:173`).
+  `rizer-erldist` oracle's acceptor harness). For the legacy
+  rex scenarios the probe drives `gen_server:call({rex,
+  FakeNode}, {call, M, F, A, Gleader}, T)` directly; for the
+  server_call scenario it drives the same envelope against a
+  custom-named gen_server; for the erpc scenario it drives
+  `erpc:call(FakeNode, M, F, A)` to exercise the
+  SPAWN_REQUEST / SPAWN_REPLY path on a connection where the
+  handshake negotiated `DFLAG_SPAWN`. Both paths are still
+  present in OTP 28's source -- the legacy gen_server-to-rex
+  path at `rpc.erl:173`, the erpc path at `erpc.erl:95-100`
+  -- so the oracle pins both shapes against the same OTP
+  release.
   For each curated scenario the probe records the byte
   stream and emits an oracle entry carrying:
   - `description`: human-readable scenario label.
@@ -365,11 +534,12 @@ in practice.
 
   Structural assertions live in the Rust test
   (`tests/rpc_oracle.rs`): replay the `from_peer` bytes
-  through `Handshake` + `Connection`, find the REG_SEND to
-  rex, walk the gen_call / gen_cast envelope shape, and
-  assert the M/F/A in the envelope match the input. A
-  separate test rebuilds the same shape via `Rpc::call` /
-  `Rpc::cast` and asserts structural equivalence with the
+  through `Handshake` + `Connection`, find the REG_SEND /
+  SPAWN_REQUEST, walk the gen_call / gen_cast / spawn-arg-list
+  envelope shape, and assert the M/F/A in the envelope match
+  the input. A separate test rebuilds the same shape via
+  `Rpc::call` / `Rpc::cast` / `Rpc::server_call` /
+  `Rpc::erpc_call` and asserts structural equivalence with the
   OTP-captured envelope.
 - Layer 4 entry in `crates/xtask/src/main.rs::layer_map`
   (same-layer DAG above `rizer-erldist` per ADR 0009; depends
@@ -397,6 +567,41 @@ in practice.
   the supplied gleader pid appears in the Gleader slot (not
   `self_pid`) and request tag is `block_call`, scope doc Scope
   section describes the entry point.
+- `server_call`: signature lands, encode unit tests confirm
+  the supplied `server_name` appears as the `to_name` (not
+  `atom("rex")`) and the rest of the gen_call envelope matches
+  `call`. Oracle scenario captured against a custom-named
+  gen_server on the probe side.
+- `gen_server_call`: signature lands, encode unit tests cover
+  both `GenServerTarget::Named` (RegSend wire shape) and
+  `GenServerTarget::Pid` (Send wire shape); assert the raw
+  `Request` term appears verbatim in the envelope's third slot
+  (no `{call, _, _, _, _}` wrapping).
+- `erpc_call`: signature lands, encode unit tests cover the
+  `SpawnRequest` shape with the
+  `[self_pid, request_id, M, F, A]` arg-list ordering. Match-
+  path unit tests cover the two-stage transitions:
+  `AwaitingSpawn` -> `AwaitingExecute` on `SpawnReply::Spawned`,
+  `AwaitingSpawn` -> `Ready` on `SpawnReply::Error`,
+  `AwaitingExecute` -> `Ready(ErpcReply::Result(_))` on the
+  execute-reply `Send`. Negative test: calling `erpc_call`
+  on an `Rpc` whose `spawn_negotiated` flag is false returns
+  `RpcEncodeError::SpawnNotNegotiated`. Oracle scenario captures
+  a round-trip `erpc:call` against the probe.
+- `erpc_call_with_options`: signature lands, unit tests confirm
+  each `ErpcOptions` field maps to the documented option in the
+  `SpawnRequest.options` list (link, monitor, group_leader,
+  priority, max_heap_size); `timeout_hint` does not appear on
+  the wire.
+- `erpc_cast`: signature lands, unit tests confirm the
+  `no_reply` option appears and no pending entry is registered.
+- `cancel`: signature lands, unit tests cover the three return
+  cases: `Pending` (mid-flight cancellation, prior status was
+  awaiting), `Ready(_)` (reply already arrived but not polled),
+  `Unknown` (id not registered or already cleared). Negative
+  test: an inbound reply matching a cancelled id is dropped
+  silently (subsequent `poll(id)` returns `Unknown`, not
+  `Ready`).
 
 ## Performance budget
 
@@ -436,7 +641,9 @@ in practice.
   payload as ETF, assert the structural shape matches the
   canonical `{'$gen_call', {Pid, [alias | Ref]}, {call, M,
   F, A, Pid}}`. Same for `cast`, `block_call`,
-  `call_with_gleader`, and `on_disconnect`.
+  `call_with_gleader`, `server_call`, `gen_server_call`
+  (both `Named` and `Pid` variants), `erpc_call`,
+  `erpc_cast`, and `on_disconnect`.
 - **Match-path unit tests.** Hand-construct a `Send` event
   whose first message element is `[alias | Ref]` matching a
   recorded pending alias; assert `on_event` returns the
@@ -444,7 +651,14 @@ in practice.
   Negative tests: a `Send` to a different pid is ignored;
   a `Send` to `self_pid` whose first element is not an
   improper list is ignored; an event for a `Reference`
-  outside the pending map is ignored.
+  outside the pending map is ignored. The erpc two-stage
+  match path gets its own coverage: a `SpawnReply::Spawned`
+  advances the pending to `AwaitingExecute`; a subsequent
+  `Send` with the matching `request_id` resolves it; a
+  `SpawnReply::Error` resolves directly to `Ready` with the
+  failure term. Cancellation: cancel a pending mid-flight,
+  feed a matching reply, assert it is dropped and subsequent
+  `poll(id)` returns `Unknown`.
 - **Per-error unit tests.** One test per `RpcEncodeError`
   variant.
 - **Captured-bytes real fixtures.** Folded into the
@@ -471,16 +685,26 @@ in practice.
     (`[97, 98, 99]`) arg shape.
   - `rpc:cast(Node, erlang, garbage_collect, [])` -- 2-tuple
     `$gen_cast` envelope (no From slot, no alias-mref tag).
+  - `rpc:server_call(Node, my_server, {ping, 1})` -- custom
+    server-name pinned against a probe-side gen_server
+    registered as `my_server`. Validates the `to_name`
+    swap without disturbing the rest of the envelope.
+  - `erpc:call(Node, erlang, node, [])` -- the SPAWN_REQUEST
+    / SPAWN_REPLY round-trip. Captures both directions: the
+    outbound `SpawnRequest` to `erpc:execute_call/4` and the
+    inbound `SpawnReply::Spawned` followed by the execute
+    reply `{result, Node}`.
 
-  The oracle pins the *encode* side only -- it captures the
-  bytes OTP emits when running these calls and asserts our
+  The legacy `rpc:call` / `rpc:cast` / `rpc:server_call`
+  scenarios pin the *encode* side only -- they capture the
+  bytes OTP emits when running these calls and assert our
   state machine decodes them cleanly into the same
-  structural envelope. The *match* side
-  (`Rpc::on_event` consuming an inbound reply) is unit-test
-  coverage in `tests/rpc_unit.rs`; promoting it to an oracle
-  scenario means the probe constructs an inbound `Send` to
-  the OTP node carrying `{[alias|Mref], Reply}`, which is
-  out-of-scope plumbing for v0.1 (Open question 5).
+  structural envelope. The legacy *match* side
+  (`Rpc::on_event` consuming an inbound `[alias|Mref]`
+  reply) is unit-test coverage in `tests/rpc_unit.rs`. The
+  erpc scenario pins both directions because the two-stage
+  match path is new wire shape worth catching upstream
+  drift on.
 - **Round-trip property tests.** Deferred for v0.1 per the
   posture documented in `rizer-erldist` and `rizer-epmd`.
   Open question 5.
@@ -505,29 +729,22 @@ and the connection's lifecycle.
    per-call allocation overhead. Deferred; lands when a
    real workload (probably `rizer-explorer`'s top-N
    process scan) shows the per-call cost matters.
-2. **`erpc` integration.** OTP's modern `rpc:call`
-   delegates to `erpc:call`, which uses the `spawn_request`
-   BIF and the `SPAWN_REQUEST` / `SPAWN_REPLY` dist
-   opcodes. v0.1 omits because `rizer-erldist` v0.1 omits
-   `DFLAG_SPAWN`. When `DFLAG_SPAWN` lands in
-   `rizer-erldist`, this crate gains an `Rpc::erpc_call`
-   variant. The two paths coexist in OTP (the rex
-   gen_server still handles the `{call, ...}` request
-   shape directly when contacted via `gen_server:call`),
-   so v0.1's posture is interoperable with all supported
-   OTP versions.
-3. **Oracle reply-match coverage.** The v0.1 oracle pins
-   the encode side only (the bytes OTP emits when calling
-   into rex). The match path (`Rpc::on_event` consuming an
-   inbound `Send { to: self_pid, message: {[alias|Mref],
-   Reply} }`) is unit-test coverage in `rpc_unit.rs`; an
-   oracle scenario would require the probe to construct
-   and send the reply envelope back, which is plumbing not
-   earned at v0.1 since the unit tests already cover the
-   shape against hand-built inputs. Lands if a regression
-   surfaces that hand-built inputs miss (e.g. an OTP-side
-   shape change to the alias-mref encoding).
-4. **`{badrpc, _}` and `nodes/0` empty-list scenarios.**
+2. **Legacy-reply oracle coverage.** The legacy `call` /
+   `block_call` / `server_call` oracle scenarios pin the
+   encode side only (the bytes OTP emits when calling into
+   rex / a custom gen_server). The match path
+   (`Rpc::on_event` consuming an inbound `Send { to:
+   self_pid, message: {[alias|Mref], Reply} }`) is unit-test
+   coverage in `rpc_unit.rs`; an oracle scenario would
+   require the probe to construct and send the reply
+   envelope back, which is plumbing not earned at v0.1
+   since the unit tests already cover the shape against
+   hand-built inputs. Lands if a regression surfaces that
+   hand-built inputs miss (e.g. an OTP-side shape change to
+   the alias-mref encoding). The erpc scenario already
+   captures both directions, so this gap is narrower than
+   before.
+3. **`{badrpc, _}` and `nodes/0` empty-list scenarios.**
    The earlier scope-doc draft listed these as oracle
    entries; they were dropped from the v0.1 oracle because
    they exercise the *reply-parsing* path, which is unit-
@@ -588,9 +805,11 @@ Five load-bearing decisions:
 
 ## Notes on shape
 
-The public API is designed against `lib/kernel/src/rpc.erl`
-and `lib/stdlib/src/gen.erl` as the canonical references. The
-typed `Rpc` / `LocalCaller` / `PendingId` / `Status` shapes are
-this crate's choices; the wire-format claims (request
-envelope, alias-mref tag, reply envelope) are verbatim from
-the OTP source.
+The public API is designed against `lib/kernel/src/rpc.erl`,
+`lib/kernel/src/erpc.erl`, and `lib/stdlib/src/gen.erl` as the
+canonical references. The typed `Rpc` / `LocalCaller` /
+`PendingId` / `Status` / `ErpcOptions` / `ErpcReply` /
+`GenServerTarget` shapes are this crate's choices; the
+wire-format claims (legacy request envelope, alias-mref tag,
+reply envelope, erpc `execute_call/4` arg-list ordering) are
+verbatim from the OTP source.
