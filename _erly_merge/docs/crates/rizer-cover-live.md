@@ -473,6 +473,92 @@ work begins.
    guarantees. A failed peer does not block the survey; its
    slot in `failures` carries the per-peer error.
 
+### Per-peer anchor disposition in cluster sessions
+
+`ClusterCoverSession::begin_cluster` runs the per-peer
+instrumentation install in parallel across every healthy peer
+in the pool; each peer's instrumentation is independent and
+must be cleaned up independently. The default
+`AnchorPolicy::RequireAnchor` accordingly resolves per-peer,
+not cluster-wide.
+
+1. **One Anchor per peer.** Each peer in the
+   `ClusterCoverSession` gets its own `Anchor` handle. The
+   anchor's actions (`UncoverModule(m)` for each instrumented
+   module on that peer, plus the counter-array / persistent-
+   term cleanup actions) cover only that peer's state.
+   Cleanup is per-peer; there is no cluster-wide rollback.
+2. **Mid-survey peer disconnect.** If a peer drops while a
+   survey is in flight, that peer's anchor fires on the peer
+   side via `monitor_node` -- the documented `{nodedown, _}`
+   path runs the per-peer cleanup actions (uncover modules,
+   drop counter arrays, erase persistent-term entries). The
+   survey continues for every other peer. The `FleetResult`
+   from the in-flight call reflects the disconnect: the
+   peer lands in `failures` (the per-peer cover RPC returned
+   an adapter error mid-call) or `skipped` (fan-out detected
+   the disconnect before dispatching the per-peer call),
+   depending on when the dist layer surfaced the drop.
+3. **End of cluster session.** `ClusterCoverSession::end`
+   iterates every peer in the session and sends an explicit
+   `cleanup_now` to each peer's anchor. The teardown is
+   best-effort per peer: a failed cleanup on one peer
+   (peer already gone, companion-side error) is reported in
+   the returned `FleetResult` but does not prevent cleanups
+   on the remaining peers from running.
+4. **Reconnect during a long cluster session.** A peer that
+   drops and later reconnects mid-session comes back with
+   clean peer-side state (the anchor fired on disconnect,
+   so the previous instrumentation is already gone). The
+   `ClusterCoverSession` does **not** auto-reinstall cover
+   instrumentation on the reconnected peer; the session's
+   per-peer state for that peer is gone and the consumer
+   must rebuild it. The supported pattern is:
+   `cluster_session.end()`, observe the new pool state,
+   start a fresh `ClusterCoverSession::begin_cluster` --
+   which installs per-peer anchors and instrumentation on
+   every currently-healthy peer including the reconnected
+   one.
+5. **`AnchorPolicy::NoAnchor` in cluster mode.** A consumer
+   that opts out of anchors at the cluster level (the
+   `AnchorPolicy` is set once on the `CoverConfig`; it is
+   not a per-peer knob) accepts the trade-off that a mid-
+   survey disconnect leaks instrumentation on the dropped
+   peer's side. The leak is bounded -- the cover-instrumented
+   modules carry counter-bump calls but no further harm --
+   and the operator's recovery path is the OTP-faithful one
+   (manual `cover:stop/0` or a peer restart). Documented as
+   a known consumer trade-off, mirroring the single-peer
+   `NoAnchor` posture in *Notes on design choices*.
+
+### Recipe: production cluster surveys
+
+A long-running service performing periodic cluster-wide
+coverage surveys composes the pool's event stream with the
+cluster session's lifecycle:
+
+```text
+Long-running service performing periodic cluster coverage surveys:
+
+1. Pool subscribes to PoolEvents.
+2. On a timer (or trigger), service starts a ClusterCoverSession
+   with AnchorPolicy::RequireAnchor + path::Auto.
+3. ClusterCoverSession installs per-peer anchors + instrumentation.
+4. Service calls survey() to gather snapshots.
+5. On PoolEvent::PeerDown for any peer: the cluster session's
+   FleetResult will reflect the disconnect on next survey. Service
+   ends the session and starts a new one when ready (the
+   reconnected peer needs fresh instrumentation).
+6. Service calls end() to clean up all per-peer instrumentation
+   when the survey period closes.
+```
+
+See `rizer-dist-pool.md`'s composing-with-anchor section for
+the `PoolEvent` shape this recipe consumes, and
+`rizer-anchor.md`'s re-install recipe for the per-peer
+anchor-install pattern that `ClusterCoverSession::begin_cluster`
+runs internally for every peer.
+
 ## Out of scope
 
 ### Out of domain
