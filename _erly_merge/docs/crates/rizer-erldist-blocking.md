@@ -58,6 +58,11 @@ today.
 
 **Pending implementation (widened scope):**
 
+- `DistConnection::send_blocking`: OTP-faithful sender-suspension
+  variant that loops on the existing `send` + `poll` until the
+  write buffer drains or a `deadline: Instant` expires. Pairs
+  with the existing `send` (error-on-overflow) to cover both
+  Rust idioms.
 - Acceptor flow: `DistListener`, `bind` constructor (with EPMD
   registration), `accept` / `accept_with_timeout`.
 - Lifecycle event stream (`DistConnectionEvent`,
@@ -101,6 +106,7 @@ pub struct DistConnection { /* opaque */ }
 
 impl DistConnection {
     pub fn send(&mut self, msg: DistMessage) -> Result<(), DistBlockingError>;
+    pub fn send_blocking(&mut self, msg: DistMessage, deadline: Instant) -> Result<(), DistBlockingError>;
     pub fn poll(&mut self, timeout: Duration) -> Result<Vec<DistEvent>, DistBlockingError>;
     pub fn peer(&self) -> &PeerInfo;
     pub fn negotiated_flags(&self) -> DFlags;
@@ -309,6 +315,70 @@ around one watermark does not produce an event storm. Consumers
 that care to throttle their `send` rate read the lifecycle
 stream and watch `pending_write_bytes()`; consumers that prefer
 the after-the-fact error continue to receive `WriteBufferFull`.
+
+### Send semantics: blocking vs error-on-overflow
+
+The adapter exposes two send shapes to cover the two Rust idioms
+its audience reaches for. They share encoding and framing; they
+differ only in how they treat a full outbound buffer.
+
+- **`send` (non-blocking).** Encodes, queues, and best-effort
+  flushes. When the internal write buffer would exceed
+  `max_pending_writes_bytes`, returns
+  `Err(WriteBufferFull { pending_bytes })`. Suitable for
+  event-loop-style consumers who want to observe backpressure
+  as a typed error and decide their own policy (drop, retry,
+  surface to caller). Pairs with the lifecycle stream's
+  `BackpressureWarning` / `BackpressureRecovered` events for
+  proactive throttling.
+- **`send_blocking` (blocking).** Same encoding path, but on
+  `WriteBufferFull` the call loops on a short internal
+  `poll` (flushing queued bytes) until the buffer drains or
+  the supplied `deadline` expires. On expiry, returns
+  `Err(Timeout { stage: Write })`. Other I/O failures surface
+  through the same variants `send` uses. Suitable for service
+  consumers who want OTP-faithful "block until peer can
+  receive" semantics -- the Rust analogue of `Pid ! Msg`
+  suspending the sender process when the dist port is busy.
+
+The OTP equivalent is the `busy_dist_port` mechanism: when the
+dist port's outbound buffer crosses `erts_dist_buf_busy_limit`
+(see `~/github/erlang/otp/erts/emulator/beam/dist.c` around the
+`ERTS_DE_QFLG_BUSY` flag handling), the BEAM schedules the
+sender process out until the port drains. `send_blocking`
+mirrors that by blocking the calling thread; backpressure
+propagates to the peer via the TCP receive window, which is
+the same mechanism `busy_dist_port` ultimately rides on.
+
+### `DistConnection::send_blocking`
+
+Send a `DistMessage`, blocking the calling thread until the
+bytes are fully written or `deadline` is reached.
+
+```text
+impl DistConnection {
+    pub fn send_blocking(
+        &mut self,
+        msg: DistMessage,
+        deadline: Instant,
+    ) -> Result<(), DistBlockingError>;
+}
+```
+
+Returns `Ok(())` once the bytes have been fully flushed to the
+socket. Returns `Err(DistBlockingError::Timeout { stage:
+TimeoutStage::Write })` if `deadline` expired before flush
+completed. Other I/O failures surface through the same variants
+`send` uses (`Write { source }`, `Closed`, ...).
+
+Internally, the call loops on the existing `send` + a short
+internal `poll` (capped by `options.tick.poll_interval`) until
+the write buffer drains. `WriteBufferFull` is treated as
+backpressure -- the loop continues until the buffer has room or
+the deadline fires -- rather than as a permanent failure. Tick
+keepalive and inbound event accumulation continue during the
+blocking wait; lifecycle events fire as normal and are drained
+via `lifecycle_events()` after the call returns.
 
 ### `DistConnection::poll`
 
@@ -708,9 +778,10 @@ deferred for concrete engineering reasons.
 ## Definition of done for v0.1
 
 - The `connect` and `bind` entry points, `DistConnection`
-  (with `send`, `poll`, `peer`, `negotiated_flags`,
-  `close`, `into_inner`, `lifecycle_events`,
-  `pending_write_bytes`, `health_check`, `stats`, `Drop`),
+  (with `send`, `send_blocking`, `poll`, `peer`,
+  `negotiated_flags`, `close`, `into_inner`,
+  `lifecycle_events`, `pending_write_bytes`,
+  `health_check`, `stats`, `Drop`),
   `DistListener` (with `accept`, `accept_with_timeout`,
   `local_addr`, `epmd_registered_port`,
   `set_accept_predicate`), `ConnectOptions`,
@@ -785,6 +856,17 @@ deferred for concrete engineering reasons.
     `PeerNotResponding`.
   - `WriteBufferFull` when the harness pauses reads
     and the consumer keeps queueing.
+  - `send_blocking` succeeds within a short deadline
+    when the buffer is empty (harness drains promptly;
+    the call returns `Ok(())` well before the deadline).
+  - `send_blocking` returns `Timeout { stage: Write }`
+    when the peer never reads (scripted harness pauses
+    reads for the full deadline; the call blocks then
+    surfaces the typed timeout).
+  - `send_blocking` succeeds when the peer eventually
+    drains (scripted harness pauses reads then resumes
+    before the deadline; the call returns `Ok(())` after
+    the buffer drains).
   - `close` flushes pending writes and shuts down
     cleanly.
   - `Drop` shuts down without panicking on a connection
@@ -936,7 +1018,7 @@ removed rather than kept for history.
 
 ## Notes on design choices
 
-Four load-bearing decisions, surfaced because the
+Five load-bearing decisions, surfaced because the
 alternatives are tempting:
 
 - **Single-threaded `poll`-driven adapter, not a
@@ -972,6 +1054,24 @@ alternatives are tempting:
   consumers set fields directly. The defaults match
   OTP's defaults so the typical caller writes
   `TickConfig::default()` and never touches the fields.
+- **Two send shapes (`send` and `send_blocking`), not a
+  single unified one.** Collapsing to one method with a
+  `BackpressurePolicy` enum (Error / BlockUntil(deadline))
+  is tempting -- one entry point, one place to extend.
+  v0.1 ships both as distinct methods because the two
+  call shapes have different ergonomics: event-loop
+  consumers want the bare `send` shape that fits a
+  `match` arm; service consumers want a `send_blocking`
+  call site that reads as "send this and wait." A single
+  method with a sentinel `BlockingPolicy::None` for the
+  non-blocking case forces every event-loop caller to
+  carry the policy argument they never use. The two
+  methods share the encoding path internally; the
+  duplication is at the call site, where readability
+  wins. Mirrors the OTP split: the language-level
+  `Pid ! Msg` (suspends on `busy_dist_port`) versus
+  `erlang:send/3` with `[noconnect, nosuspend]` (returns
+  `nosuspend` instead of blocking).
 
 ## Notes on shape
 
