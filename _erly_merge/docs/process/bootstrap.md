@@ -95,11 +95,13 @@ Disciplines and decisions:
 
 ## First implementation steps
 
-When ready to start the foundation buildout, the concrete first
-steps live in `docs/design/02-roadmap.md` "First steps" section.
-Summary:
+When ready to start the foundation buildout, the canonical first
+steps live in `docs/design/02-roadmap.md` "First steps" section
+(under "Foundation buildout (current)"). Summary:
 
-- Add new crates to `crates/xtask/src/main.rs::layer_map`.
+- Add the nine new crates to the workspace `Cargo.toml`
+  `members` list as their skeletons land.
+- Add the new crates to `crates/xtask/src/main.rs::layer_map`.
 - Scaffold the `companion/rizer_companion/` Erlang library.
 - Wave 1: atom cache + SPAWN family on `rizer-erldist`;
   acceptor / lifecycle / backpressure / clock / health / stats /
@@ -110,9 +112,14 @@ Summary:
 - Differential oracle probes for each new wire-format addition.
 - `MockAdapter` feature additions in `rizer-otp-harness` for
   shapes new wrappers need.
-- `OtpFixture` extensions where new boot/shutdown races emerge.
+- `OtpFixture` extensions where new boot / shutdown races emerge.
 - Multi-OTP CI matrix when the second drift incident or
   contributor-onboarding need lands.
+
+Per-crate scope docs are the design contract for each crate;
+read the relevant scope doc before touching the crate. The
+roadmap "First steps" section is the canonical home for the
+sequence above; plan.md and this doc cross-reference it.
 
 Subsequent waves (orchestration, multi-node + TLS, node
 participation, live-coverage capstone) sequence in `plan.md` *Up

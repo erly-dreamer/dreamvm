@@ -111,9 +111,9 @@ all prior waves: existing `rizer-cover` codec plus `rizer-rpc`
 cluster`. Single-crate lifecycle-oriented; ADR 0017's sans-io /
 `-live` split does not apply (codec lives in `rizer-cover`).
 
-First implementation steps (xtask `layer_map` + companion
-scaffold + wave-1 atom cache + oracle probes + harness
-extensions + multi-OTP CI matrix) detailed in
+First implementation steps (workspace `Cargo.toml` + xtask
+`layer_map` + companion scaffold + wave-1 atom cache + oracle
+probes + harness extensions + multi-OTP CI matrix) detailed in
 `docs/design/02-roadmap.md` "First steps" section.
 
 ### Other active threads

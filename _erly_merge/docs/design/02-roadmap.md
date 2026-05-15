@@ -87,6 +87,64 @@ scope doc for the design contract.
 | `rizer-node`                   | 7    | 4    | anticipated                  | `docs/crates/rizer-node.md` |
 | `rizer-cover-live`             | 7    | 5    | anticipated                  | `docs/crates/rizer-cover-live.md` |
 
+### First steps
+
+Concrete first moves once the buildout starts. Plan.md and
+bootstrap.md cross-reference this section rather than restating
+it.
+
+- **Workspace `Cargo.toml`.** Add the nine new crates to the
+  workspace `members` list as their skeletons land. Each crate
+  is added in its own commit alongside its skeleton; do not
+  pre-register empty crates.
+- **Layer map.** Add the new crates to
+  `crates/xtask/src/main.rs::layer_map` at their declared tiers
+  (see the at-a-glance table). `cargo xtask check-layers`
+  refuses to build dependents until each is registered.
+- **Companion library scaffold.** Create
+  `companion/rizer_companion/` -- an Erlang library, not a Rust
+  crate. `rebar.config` + `src/rizer_companion.app.src` plus
+  the helper modules `rizer_companion_anchor` and
+  `rizer_companion_ets`. Required for `rizer-anchor`'s
+  cleanup-on-disconnect path AND `rizer-cluster`'s
+  `ets::first_keys` key iteration helper. Deployment story
+  (rebar3 dep / `mix.exs` dep / raw `.beam`) decides at first
+  consumer.
+- **Wave 1 widening.** Catch up the four widened crates against
+  their scope docs: atom cache + SPAWN family on
+  `rizer-erldist`; acceptor + lifecycle stream + backpressure +
+  clock + health + stats + send_blocking on
+  `rizer-erldist-blocking`; `erpc_call` + `server_call` +
+  `gen_server_call` + cancellation on `rizer-rpc`;
+  `ets::first_keys` + Session-level codec delegation on
+  `rizer-cluster`.
+- **Differential oracle probes.** Each new wire-format addition
+  (atom cache header, SPAWN opcodes, native coverage BIFs, ...)
+  gets an ADR-0008 oracle probe under
+  `crates/xtask/oracles/<crate>/probe.erl` regenerated via
+  `cargo xtask gen-<crate>-oracle` against the `mise.toml`-
+  pinned BEAM toolchain.
+- **`MockAdapter` feature additions.** Extend
+  `rizer-otp-harness::mock::MockAdapter` for the new shapes
+  wrappers need (acceptor-flow events, lifecycle-stream
+  emissions, send-error injection variants). Per the
+  `RecordingAdapter` pitfall in `CLAUDE.md`: extend the shared
+  mock rather than reintroducing local adapters.
+- **`OtpFixture` extensions.** Where new boot / shutdown races
+  emerge in Wave 1+ (acceptor readiness, anchor cleanup
+  completion), add focused helpers on `OtpFixture` rather than
+  per-crate `wait_for_*` reimplementations. See the
+  `application_controller` race note in plan.md *Open
+  questions*.
+- **Multi-OTP CI matrix.** Promote the deferred matrix
+  (`docs/stewardship/multi-otp-fixtures.md`) when the second
+  drift incident lands or contributor onboarding needs it.
+  Atom-cache header shape and TLS dist defaults both vary
+  across OTP versions; the foundation buildout will likely
+  promote this. Needs `.github/workflows/matrix.yml`, a
+  `just preflight-matrix` recipe, and a per-version
+  `oracles/fixture-compile/` oracle.
+
 ## Upcoming (post-buildout)
 
 ### Future foundation work
