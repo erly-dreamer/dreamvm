@@ -155,3 +155,33 @@ family.
   a short-named ephemeral node, so `get_state` will reliably return
   `started = Static`. This is the most common production shape and avoids
   the need to configure a dynamic-name node for the test.
+
+## Cross-references
+
+Foundation primitives this live crate composes with:
+
+- **Adapter trait.** Canonical at `rizer-erldist` (sans-io tier, next to
+  `DistMessage` / `DistEvent`); concrete impls in
+  `rizer-erldist-blocking::DistConnection` (plaintext) and
+  `rizer-erldist-tls-blocking::TlsDistConnection` (TLS). `NetKernelLive`
+  is generic over the trait, so either transport works without code
+  change at the call site.
+- **Multi-peer.** Drive multiple `NetKernelLive` instances from a
+  `rizer-dist-pool::Pool` for cluster-wide `nodename` / `get_state` /
+  `get_net_ticktime` queries. Each peer gets its own live wrapper
+  sharing the pool's connection lifecycle.
+- **Discovery.** `rizer-cluster-strategy` + `rizer-cluster-fanout` for
+  the fan-out pattern when a tool wants "ask every peer at once" rather
+  than sequential per-peer driving.
+- **Connection health.** `DistConnection::health_check` and
+  `DistConnection::stats` (`DistConnectionStats`) for observability
+  around long-running monitoring sessions; `lifecycle_events()` returns
+  a `DistConnectionEvent` stream for reacting to disconnect / reconnect
+  in supervisor-style consumers.
+- **Backpressure.** `DistConnection::send_blocking` for OTP-faithful
+  sender suspension when the dist port is busy. The non-blocking `send`
+  returning `WriteBufferFull` is the right call for event-loop
+  consumers that prefer to surface backpressure to the application.
+
+This crate installs no peer-side state, so the `rizer-anchor`
+cleanup-on-disconnect pattern is not relevant here.

@@ -334,3 +334,31 @@ no async-std, no salsa, no logging. `Send`; not `Sync`.
   `rizer-cprof` (layer 3). The live wrapper is single-crate because
   the value-add is lifecycle orchestration, not a new protocol
   surface. Same reasoning as `rizer-trace-live`, `rizer-msacc-live`.
+
+## Cross-references
+
+Foundation primitives this live crate composes with:
+
+- **Adapter trait.** Canonical at `rizer-erldist` (sans-io tier, next to
+  `DistMessage` / `DistEvent`); concrete impls in
+  `rizer-erldist-blocking::DistConnection` (plaintext) and
+  `rizer-erldist-tls-blocking::TlsDistConnection` (TLS). The `A: Adapter`
+  generic on `CprofLive` accepts either transport without code change
+  at the call site.
+- **Cleanup on disconnect (high relevance).** `cprof:start/*` installs
+  call-count breakpoints on the remote node; if the consumer hard-exits
+  mid-window, those breakpoints persist until an operator runs
+  `cprof:stop/0`. Pair the start with `rizer-anchor` so a remote anchor
+  process trapping EXIT runs `cprof:stop()` when the dist channel drops.
+  `sample()` already wraps `stop` in its drop path for graceful exits;
+  anchor closes the kill-9 gap.
+- **Multi-peer.** Drive multiple `CprofLive` instances from a
+  `rizer-dist-pool::Pool` for cluster-wide call-count profiling.
+- **Discovery + fan-out.** `rizer-cluster-strategy` for peer discovery;
+  `rizer-cluster-fanout` for "sample every cluster member's call counts
+  during this window."
+- **Connection health.** `DistConnection::health_check` / `stats` /
+  `lifecycle_events()` for observability around long-running profiling
+  passes.
+- **Backpressure.** `DistConnection::send_blocking` for OTP-faithful
+  sender suspension when the dist port is busy.

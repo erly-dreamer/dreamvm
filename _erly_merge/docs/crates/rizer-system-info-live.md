@@ -109,3 +109,30 @@ trigger per ADR 0015.
 
 1. **Connection re-use across `XLive` families.** Same as the
    rest of the phase-9.5 live family.
+
+## Cross-references
+
+Foundation primitives this live crate composes with:
+
+- **Adapter trait.** Canonical at `rizer-erldist` (sans-io
+  tier, next to `DistMessage` / `DistEvent`); concrete impls
+  in `rizer-erldist-blocking::DistConnection` (plaintext) and
+  `rizer-erldist-tls-blocking::TlsDistConnection` (TLS).
+  `SystemInfoLive` is generic over the trait, so either
+  transport works without code change at the call site.
+- **Multi-peer.** Drive multiple `SystemInfoLive` instances
+  from a `rizer-dist-pool::Pool` for cluster-wide system-info
+  scans ("how many schedulers does each cluster member have?").
+- **Discovery + fan-out.** `rizer-cluster-strategy` for peer
+  discovery; `rizer-cluster-fanout` for the "ask every peer
+  at once" pattern.
+- **Connection health.** `DistConnection::health_check` and
+  `DistConnection::stats` for observability around long-running
+  monitoring; `lifecycle_events()` returns a
+  `DistConnectionEvent` stream for reacting to disconnect /
+  reconnect.
+- **Backpressure.** `DistConnection::send_blocking` for
+  OTP-faithful sender suspension when the dist port is busy.
+
+This crate installs no peer-side state, so the `rizer-anchor`
+cleanup-on-disconnect pattern is not relevant here.

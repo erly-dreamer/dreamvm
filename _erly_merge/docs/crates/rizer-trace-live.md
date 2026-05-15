@@ -823,3 +823,41 @@ session, by design).
   gaining any layering hygiene -- the trait shape
   already exists for `rizer-cluster` and would be the
   right home if a future async path forces it.
+
+## Cross-references
+
+Foundation primitives this live crate composes with:
+
+- **Adapter trait.** Canonical at `rizer-erldist` (sans-io
+  tier, next to `DistMessage` / `DistEvent`); concrete impls
+  in `rizer-erldist-blocking::DistConnection` (plaintext) and
+  `rizer-erldist-tls-blocking::TlsDistConnection` (TLS). The
+  `Adapter` generic on `TraceLive` accepts either transport
+  without code change at the call site.
+- **Cleanup on disconnect (high relevance).** `dbg`'s peer-side
+  state -- tracer port, trace patterns, per-process flags --
+  outlives a hard-killed consumer (see Behavioural guarantee
+  #2). `rizer-anchor` is the foundation primitive for this:
+  spawn a remote anchor process linked over dist that runs
+  `dbg:stop_clear()` on EXIT, and the kill-9 leak window
+  shrinks to `net_ticktime`. This is the same shape called
+  out under *Out of scope - Deferred* as "linked-anchor
+  cleanup for kill -9 recovery"; the building block now
+  exists, so the integration is no longer blocked on a
+  foundation-side dependency.
+- **Multi-peer.** Drive multiple `TraceLive` instances from a
+  `rizer-dist-pool::Pool` for cluster-wide tracing. The
+  "multi-node fan-out" item that *Out of scope - Out of
+  domain* defers to `rizer-cluster` membership composes
+  naturally with `rizer-dist-pool` for the connection side.
+- **Discovery + fan-out.** `rizer-cluster-strategy` /
+  `rizer-cluster-fanout` for "trace this MFA across every
+  cluster member" once a consumer surfaces it.
+- **Connection health.** `DistConnection::health_check` /
+  `stats` / `lifecycle_events()` for observability around
+  long-running trace sessions; particularly useful for soak
+  harnesses where session duration is measured in hours.
+- **Backpressure.** `DistConnection::send_blocking` for
+  OTP-faithful sender suspension on the control plane; the
+  trace stream itself flows over the tracer port (separate
+  socket owned by `rizer-tracer-client`).

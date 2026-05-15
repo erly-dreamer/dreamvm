@@ -451,3 +451,36 @@ tokio, no async-std, no salsa, no logging. `Send`; not
 - **Layer 5 vs layer 6.** Same reasoning as instrument-live
   / trace-live: this crate owns a `DistConnection` directly
   and is adapter-flavoured.
+
+## Cross-references
+
+Foundation primitives this live crate composes with:
+
+- **Adapter trait.** Canonical at `rizer-erldist` (sans-io tier,
+  next to `DistMessage` / `DistEvent`); concrete impls in
+  `rizer-erldist-blocking::DistConnection` (plaintext) and
+  `rizer-erldist-tls-blocking::TlsDistConnection` (TLS). The
+  `A: Adapter` generic on `MsaccLive` accepts either transport
+  without code change at the call site. (Earlier framing in this
+  doc that referenced "Adapter trait copied from instrument-live"
+  pre-dates the trait moving to `rizer-erldist`; the canonical
+  type lives upstream now -- production wrappers re-export it
+  via `pub use rizer_erldist::Adapter;`.)
+- **Cleanup on disconnect (relevant).** `msacc:start/0,1` toggles
+  the `microstate_accounting` system flag on the remote node;
+  the flag persists until `msacc:stop/0` runs. `sample()` always
+  ends in `stop` on the BEAM side, so graceful exits are clean,
+  but a hard-killed consumer mid-window leaves accounting
+  enabled. Pair the start with `rizer-anchor` so a remote
+  anchor process trapping EXIT runs `msacc:stop()` when the
+  dist channel drops.
+- **Multi-peer.** Drive multiple `MsaccLive` instances from a
+  `rizer-dist-pool::Pool` for cluster-wide microstate snapshots.
+- **Discovery + fan-out.** `rizer-cluster-strategy` for peer
+  discovery; `rizer-cluster-fanout` for "snapshot scheduler
+  microstate on every cluster member during this window."
+- **Connection health.** `DistConnection::health_check` /
+  `stats` / `lifecycle_events()` for observability around
+  long-running monitoring sessions.
+- **Backpressure.** `DistConnection::send_blocking` for
+  OTP-faithful sender suspension when the dist port is busy.

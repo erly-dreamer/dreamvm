@@ -145,3 +145,31 @@ per connection). Matches the rest of the phase-9.5 live family.
   `put/2` BIF, which is out of domain. The absent-key path (`get/1` -> `None`,
   `get/2` -> default) is the strongest end-to-end assertion available within
   the read-only scope.
+
+## Cross-references
+
+Foundation primitives this live crate composes with:
+
+- **Adapter trait.** Canonical at `rizer-erldist` (sans-io tier, next to
+  `DistMessage` / `DistEvent`); concrete impls in
+  `rizer-erldist-blocking::DistConnection` (plaintext) and
+  `rizer-erldist-tls-blocking::TlsDistConnection` (TLS).
+  `PersistentTermLive` is generic over the trait, so either transport
+  works without code change at the call site.
+- **Multi-peer.** Drive multiple `PersistentTermLive` instances from a
+  `rizer-dist-pool::Pool` for cluster-wide config-snapshot scans. Each
+  peer gets its own live wrapper sharing the pool's connection lifecycle.
+- **Discovery + fan-out.** `rizer-cluster-strategy` for peer discovery;
+  `rizer-cluster-fanout` for "snapshot every cluster member's persistent
+  terms at once."
+- **Connection health.** `DistConnection::health_check` and
+  `DistConnection::stats` for observability around long-running scans;
+  `lifecycle_events()` returns a `DistConnectionEvent` stream for
+  reacting to disconnect / reconnect.
+- **Backpressure.** `DistConnection::send_blocking` for OTP-faithful
+  sender suspension when the dist port is busy.
+- **Cleanup (note).** The read-only BIFs in this crate install no
+  peer-side state, so `rizer-anchor` is not needed. If a future
+  consumer surfaces a mutating wrapper (`put/2`, `erase/0,1`), pair the
+  mutation with `rizer-anchor` so the persistent-term store does not
+  retain operator-installed entries past consumer disconnect.

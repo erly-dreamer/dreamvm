@@ -195,3 +195,35 @@ live family.
   is exactly the properties the test needs. The tradeoff is
   that we cannot assert specific state values; we assert
   structural properties instead.
+
+## Cross-references
+
+Foundation primitives this live crate composes with:
+
+- **Adapter trait.** Canonical at `rizer-erldist` (sans-io
+  tier, next to `DistMessage` / `DistEvent`); concrete impls
+  in `rizer-erldist-blocking::DistConnection` (plaintext) and
+  `rizer-erldist-tls-blocking::TlsDistConnection` (TLS).
+  `SysLive` is generic over the trait, so either transport
+  works without code change at the call site.
+- **Multi-peer.** Drive multiple `SysLive` instances from a
+  `rizer-dist-pool::Pool` for cluster-wide gen_server-state
+  snapshots. Each peer gets its own live wrapper sharing the
+  pool's connection lifecycle.
+- **Discovery + fan-out.** `rizer-cluster-strategy` for peer
+  discovery; `rizer-cluster-fanout` for "snapshot
+  `code_server`'s state on every cluster member at once."
+- **Connection health.** `DistConnection::health_check` and
+  `DistConnection::stats` for observability around long-running
+  inspection sessions; `lifecycle_events()` returns a
+  `DistConnectionEvent` stream for reacting to disconnect /
+  reconnect.
+- **Backpressure.** `DistConnection::send_blocking` for
+  OTP-faithful sender suspension when the dist port is busy.
+
+This crate's read-only BIFs install no peer-side state, so the
+`rizer-anchor` cleanup-on-disconnect pattern is not relevant
+for `SysLive` itself. A consumer that wires `sys:log(_, true)`
+or `sys:statistics(_, true)` (currently out of scope -- both
+mutate the target gen_server's debug flags) would want anchor
+to ensure the flag is cleared on disconnect.

@@ -287,3 +287,36 @@ never panics on unexpected input from the peer.
   tool-builder use cases, `FprofProcs::All` is the correct choice:
   it traces all node processes and avoids the trap of profiling only
   the rex worker.
+
+## Cross-references
+
+Foundation primitives this live crate composes with:
+
+- **Adapter trait.** Canonical at `rizer-erldist` (sans-io tier, next to
+  `DistMessage` / `DistEvent`); concrete impls in
+  `rizer-erldist-blocking::DistConnection` (plaintext) and
+  `rizer-erldist-tls-blocking::TlsDistConnection` (TLS). The `A: Adapter`
+  generic on `FprofLive` accepts either transport without code change
+  at the call site.
+- **Cleanup on disconnect (high relevance).** `fprof:trace(start, _)`
+  installs call tracing on the remote node and opens an `fprof` server
+  process that writes to the trace file. If the consumer hard-exits
+  mid-trace, both the tracing and the open file handle persist until
+  an operator runs `fprof:trace(stop)`. Pair the trace start with
+  `rizer-anchor` so a remote anchor process trapping EXIT runs
+  `fprof:trace(stop)` when the dist channel drops. `sample()` already
+  wraps the stop in its drop path for graceful exits; anchor closes
+  the kill-9 gap.
+- **Multi-peer.** Drive multiple `FprofLive` instances from a
+  `rizer-dist-pool::Pool` for cluster-wide fprof trace passes.
+- **Discovery + fan-out.** `rizer-cluster-strategy` for peer discovery;
+  `rizer-cluster-fanout` for "trace every cluster member during this
+  window." File retrieval is still per-peer (out-of-domain) but the
+  driver side fans out naturally.
+- **Connection health.** `DistConnection::health_check` / `stats` /
+  `lifecycle_events()` for observability around long-running fprof
+  passes (fprof traces can run for minutes).
+- **Backpressure.** `DistConnection::send_blocking` for OTP-faithful
+  sender suspension when the dist port is busy. The fprof trace file
+  is written remote-side, so it does not pressure the dist channel
+  during the trace window; only the start / stop / profile RPCs do.

@@ -158,3 +158,32 @@ live family.
   sites use `?` naturally. Per ADR 0017's API-stability
   commitment, the variant set matches the pre-split
   `AppRuntimeLiveError` byte-for-byte.
+
+## Cross-references
+
+Foundation primitives this live crate composes with:
+
+- **Adapter trait.** Canonical at `rizer-erldist` (sans-io
+  tier, next to `DistMessage` / `DistEvent`); concrete impls
+  in `rizer-erldist-blocking::DistConnection` (plaintext) and
+  `rizer-erldist-tls-blocking::TlsDistConnection` (TLS).
+  `AppRuntimeLive` is generic over the trait, so either
+  transport works without code change at the call site.
+- **Multi-peer.** Drive multiple `AppRuntimeLive` instances
+  from a `rizer-dist-pool::Pool` for cluster-wide application
+  / runtime queries. Each peer gets its own live wrapper
+  sharing the pool's connection lifecycle.
+- **Discovery + fan-out.** `rizer-cluster-strategy` for peer
+  discovery; `rizer-cluster-fanout` for the fan-out pattern
+  ("which applications are running on every cluster member?").
+- **Connection health.** `DistConnection::health_check` and
+  `DistConnection::stats` (`DistConnectionStats`) for
+  observability around long-running monitoring sessions;
+  `lifecycle_events()` returns a `DistConnectionEvent` stream
+  for reacting to disconnect / reconnect in supervisor-style
+  consumers.
+- **Backpressure.** `DistConnection::send_blocking` for
+  OTP-faithful sender suspension when the dist port is busy.
+
+This crate installs no peer-side state, so the `rizer-anchor`
+cleanup-on-disconnect pattern is not relevant here.

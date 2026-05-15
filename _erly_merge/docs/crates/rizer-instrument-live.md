@@ -516,3 +516,45 @@ logging. `Send` (the underlying adapters are `Send`); not
   bumping `rizer-instrument-live` there would require a
   trait abstraction over blocking and a future async dist
   adapter without gaining layering hygiene.
+
+## Cross-references
+
+Foundation primitives this live crate composes with:
+
+- **Adapter trait.** Canonical at `rizer-erldist` (sans-io
+  tier, next to `DistMessage` / `DistEvent`); concrete impls
+  in `rizer-erldist-blocking::DistConnection` (plaintext) and
+  `rizer-erldist-tls-blocking::TlsDistConnection` (TLS). The
+  `A: Adapter` generic on `InstrumentLive` accepts either
+  transport without code change at the call site. (Earlier
+  framing in this doc that referenced "mirrors
+  `rizer-trace-live::Adapter`" pre-dates the trait moving to
+  `rizer-erldist`; the canonical type lives upstream now --
+  production wrappers re-export it via
+  `pub use rizer_erldist::Adapter;`.)
+- **Cleanup on disconnect (relevant).** `instrument`'s
+  read-only BIFs (`allocations`, `carriers`) install no
+  peer-side state by themselves -- the histograms they read
+  come from the `+M<S>atags` config baked into the remote
+  emulator. The relevant cleanup story is upstream of this
+  crate (the operator who set `+Muatags` chose to leave it
+  on). `rizer-anchor` is *not* needed for `InstrumentLive`
+  as currently scoped; mentioned here only to spare future
+  readers the search.
+- **Multi-peer.** Drive multiple `InstrumentLive` instances
+  from a `rizer-dist-pool::Pool` for cluster-wide
+  allocator-state snapshots ("how is binary fragmentation
+  trending across the cluster?").
+- **Discovery + fan-out.** `rizer-cluster-strategy` for peer
+  discovery; `rizer-cluster-fanout` for "snapshot allocator
+  histograms on every cluster member at once."
+- **Connection health.** `DistConnection::health_check` /
+  `stats` / `lifecycle_events()` for observability around
+  long-running monitoring sessions; particularly useful
+  for sustained-snapshot workloads (the trigger condition
+  named in the performance budget).
+- **Backpressure.** `DistConnection::send_blocking` for
+  OTP-faithful sender suspension when the dist port is busy.
+  Reply sizes can be large with `per_process` / `per_port`
+  / `per_mfa` flags set, which is the natural pressure
+  point.

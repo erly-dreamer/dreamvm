@@ -161,3 +161,39 @@ live family.
   mirror the codec's `GlobalError` rather than carrying a
   `Codec(GlobalError)` wrapper. `From<GlobalError>` flattens
   at the boundary so call sites use `?` naturally.
+
+## Cross-references
+
+Foundation primitives this live crate composes with:
+
+- **Adapter trait.** Canonical at `rizer-erldist` (sans-io tier,
+  next to `DistMessage` / `DistEvent`); concrete impls in
+  `rizer-erldist-blocking::DistConnection` (plaintext) and
+  `rizer-erldist-tls-blocking::TlsDistConnection` (TLS).
+  `GlobalLive` is generic over the trait, so either transport
+  works without code change at the call site.
+- **Multi-peer.** Drive multiple `GlobalLive` instances from a
+  `rizer-dist-pool::Pool` for cluster-wide name lookups (a
+  cluster-explorer answering "where is `gen_event_X` running?"
+  is the natural shape). Each peer gets its own live wrapper
+  sharing the pool's connection lifecycle.
+- **Discovery + fan-out.** `rizer-cluster-strategy` for peer
+  discovery; `rizer-cluster-fanout` for the fan-out pattern when
+  a tool wants "ask every peer at once" rather than sequential
+  per-peer driving.
+- **Connection health.** `DistConnection::health_check` and
+  `DistConnection::stats` (`DistConnectionStats`) for
+  observability around long-running monitoring sessions;
+  `lifecycle_events()` returns a `DistConnectionEvent` stream
+  for reacting to disconnect / reconnect in supervisor-style
+  consumers.
+- **Backpressure.** `DistConnection::send_blocking` for
+  OTP-faithful sender suspension when the dist port is busy.
+  The non-blocking `send` returning `WriteBufferFull` is the
+  right call for event-loop consumers that prefer to surface
+  backpressure to the application.
+
+This crate installs no peer-side state (name registrations are
+owned by the remote `global` process), so the `rizer-anchor`
+cleanup-on-disconnect pattern is not relevant for `GlobalLive`
+itself.
