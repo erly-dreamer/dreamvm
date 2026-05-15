@@ -3,6 +3,13 @@
 Status: anticipated (widened scope)
 Release: v0.1
   - Wave 1 atom-cache: shipped (encode + decode + 3 oracle scenarios)
+  - Wave 1 SPAWN family + typed handshake errors: shipped
+    (ops 29-32 encode/decode, DFLAG_SPAWN gating via
+    `FeatureNotNegotiated`, `EarlyStatus` /
+    `ChallengeReplyMismatch` / `FlagNegotiationFailed`
+    handshake events, 2 oracle scenarios -- request-side basic
+    and with-options; reply-side scenarios deferred until a
+    consumer demands typed reply-decode coverage)
 Layer: 4 (see xtask layer map; depends on `rizer-symbols`, `rizer-etf`)
 
 ## What this crate is
@@ -63,12 +70,6 @@ today.
 
 **Pending implementation (widened scope):**
 
-- Atom cache (`DFLAG_DIST_HDR_ATOM_CACHE`): bidirectional cache
-  state, header emission and parse, `AtomCacheStats`,
-  `AtomCacheError` variants, populated-`'D'` path.
-- SPAWN family (ops 29-32): `SpawnRequest` / `SpawnReply` plus
-  `_TT` variants, `SpawnOption` enumeration, `SpawnReplyFlags`,
-  `SpawnResult`.
 - Trace-token (`_TT`) opcode coverage across the rest of the
   control-message set (ops 12, 13, 16, 18, 23, 25, 27, 34):
   pass-through `trace_token: Option<Term>` fields on the
@@ -76,15 +77,12 @@ today.
   `_TT` opcode onto the non-TT variant with `Some(token)`;
   encoder picks the `_TT` opcode when `Some`. See the
   control-message section for the per-variant enumeration.
-- Refined typed handshake events: `EarlyStatus`,
-  `ChallengeReplyMismatch`, `FlagNegotiationFailed`.
-- New `DistError` variants: `AtomCache { source }`,
-  `FeatureNotNegotiated { flag }`.
 - Concurrent in-flight RPC interleaving test.
-- Oracle scenarios for atom cache (`atom_cache_cold`,
-  `atom_cache_warm`, `atom_cache_full`) and SPAWN
-  (`spawn_request_basic`, `spawn_request_with_options`,
-  `spawn_reply_success`, `spawn_reply_error`).
+- SPAWN reply-side oracle scenarios (`spawn_reply_success`,
+  `spawn_reply_error`): would require the probe to fabricate
+  SPAWN_REPLY frames in response to OTP's SPAWN_REQUEST.
+  Request-side scenarios shipped in Wave 1; reply-side adds
+  when a consumer demands typed reply-decode coverage.
 
 ## Scope
 
@@ -731,12 +729,15 @@ that the OTP-side `dist_util.erl` distinguishes; v0.1 surfaces
 these as the typed events below rather than collapsing them
 into a single "handshake failed" shape.
 
-- `EarlyStatus { status: rizer_etf::Term }` -- the peer's
-  `recv_status` response was a status atom we do not recognise
+- `EarlyStatus { status: Vec<u8> }` -- the peer's
+  `recv_status` response was a status string we do not recognise
   (i.e. not one of `ok`, `ok_simultaneous`, `nok`,
-  `not_allowed`, `alive`, the `named:` prefix). The `status`
-  carries the raw decoded term for forensics; the state
-  transitions to `Failed`.
+  `not_allowed`, `alive`, the `named:` prefix). The bytes after
+  the `'s'` tag are raw ASCII per `dist_util.erl`, not an ETF
+  term -- the field is `Vec<u8>` and carries the unrecognised
+  payload verbatim for forensics. Paired with the `Closed`
+  event and a `DistError::UnknownStatus { bytes }` close-reason;
+  the state transitions to `Failed`.
 - `ChallengeReplyMismatch { expected: [u8; 16], received: [u8; 16] }`
   -- the MD5 digest we computed locally did not match the
   digest the peer sent in `recv_challenge_reply`. The 16-byte
@@ -878,6 +879,10 @@ bytes; no `unwrap` outside tests.
 - `RequiredFlagMissing { flag: DFlag }` -- the peer's
   flag set lacked a flag we require for the negotiated
   protocol.
+- `UnknownStatus { bytes: Vec<u8> }` -- the peer's
+  `recv_status` body was not one of the recognised status
+  strings. The bytes are raw ASCII (not ETF), carried verbatim;
+  the close pathway pairs this with `EarlyStatus` for forensics.
 
 (There is no `RejectedCapability` variant in v0.1: rejectable
 flags per `dist.h`'s `DFLAG_DIST_REJECTABLE` are masked out via

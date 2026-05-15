@@ -34,49 +34,48 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Wave 1, `rizer-erldist` SPAWN opcode family + typed handshake
-errors.** Second chunk of the foundation buildout's Wave 1.
-Adds the distributed-process-spawn dist control messages
-gated on `DFLAG_SPAWN`: `SPAWN_REQUEST` (29), `SPAWN_REQUEST_TT`
-(30), `SPAWN_REPLY` (31), `SPAWN_REPLY_TT` (32). Alongside,
-tighten the handshake error surface to the typed variants the
-widened scope doc declares (move catch-all `BadHandshakeMessage`
-usages onto specific variants where the wire shape uniquely
-identifies the failure). **DoD:** typed `DistMessage` variants
-for the four SPAWN opcodes with encode/decode + round-trip
-property tests; ADR-0008 oracle probe extended with at least
-one SPAWN scenario; handshake-error widening covered by unit
-tests asserting the new variants on malformed handshake frames;
-five workspace gates green plus `check-fixtures-compile` and
-`check-roadmap-status`; scope-doc Wave 1 sub-bullet updated.
-Scope: `docs/crates/rizer-erldist.md`.
+**Wave 1, `rizer-erldist` trace-token (`_TT`) opcode coverage.**
+Third Wave 1 chunk. Adds `trace_token: Option<Term>` pass-through
+fields to `Send`, `Exit`, `RegSend`, `Exit2`, `SendSender`,
+`PayloadExit`, `PayloadExit2`, `AliasSend`; decoder collapses
+the `_TT` opcode (12, 13, 16, 18, 23, 25, 27, 34) onto the
+non-TT variant with `Some(token)`; encoder picks `_TT` when
+`Some`. Mirrors the SPAWN trace-token plumbing. **DoD:** typed
+fields on the eight variants, encode/decode + round-trip
+property tests, scope-doc Pending-implementation bullet drops
+the `_TT` line, five workspace gates green. No new oracle
+scenario required (the `_TT` shape is structural; existing
+non-TT scenarios cover the wire framing).
 
-After SPAWN lands, the remainder of Wave 1: acceptor +
-lifecycle stream + backpressure + clock + health + stats +
-send_blocking on `rizer-erldist-blocking`; `erpc_call` +
-`server_call` + direct `gen_server_call` + cancellation on
-`rizer-rpc`. Wave 1 reads flush when those three scope docs
-match the code.
+After `_TT` lands, the remainder of Wave 1: `rizer-erldist-
+blocking` widening (acceptor + lifecycle stream + backpressure +
+clock + health + stats + `send_blocking`), then `rizer-rpc`
+widening (`erpc_call` + `server_call` + direct
+`gen_server_call` + cancellation). Wave 1 reads flush when the
+three scope docs match code.
 
 ## Last completed
 
-**`rizer-erldist` atom-cache (`DFLAG_DIST_HDR_ATOM_CACHE`)
-support.** First Wave 1 chunk. Sans-io codec, per-direction
-2048-slot state, prime-2039 hash, `'D'` header with nibble-
-packed flag field (LongAtoms at the post-ref nibble position),
-ADR-0008 oracle scenarios `atom_cache_cold` / `_warm` /
-`_full`, `rizer-etf::Term::AtomCacheRef` variant with match-arm
-propagation across ten non-dist consumers, full typed-error
-fidelity (`Truncated`, `UnknownCacheSlot`, `DuplicateNewEntry`,
-`OverflowEntries`, `InvalidCacheIndex`, `InvalidAtomText` --
-each names a real failure mode), `Cursor` decoder helper.
-Cross-crate consumers handle the variant via `unreachable!()`
-in static-format parsers (rizer_etf::decode rejects tag 82) and
-`<<atom_cache_ref:N>>` markers in display code. Scope-doc
-Status: `anticipated (widened scope)` with Wave 1 sub-bullet;
-full ready flip waits for the rest of Wave 1. Lands as five
-commits: prep Status alignment, buildout, review-fix, PM
-foundation-hardening pass, collect_atoms negative-yield fix.
+**`rizer-erldist` SPAWN family + typed handshake errors.**
+Second Wave 1 chunk. Adds `DistMessage::SpawnRequest` /
+`SpawnReply` for ops 29-32 with `SpawnOption` / `SpawnReplyFlags`
+/ `SpawnResult` supporting types, `_TT` collapsed onto the
+non-TT variants with `trace_token: Option<Term>`. DFLAG_SPAWN
+gating in `Connection::send` returns `FeatureNotNegotiated`.
+Typed handshake events widened: `EarlyStatus { status: Vec<u8> }`
+on unrecognised `recv_status` body (paired with
+`DistError::UnknownStatus`), `ChallengeReplyMismatch { expected,
+received }` alongside `AuthFailed { ChallengeReply }`,
+`FlagNegotiationFailed { missing, peer_offered }` once per
+mandatory-flag check. `DFlag::Spawn` added to
+`DFlags::default()`. ADR-0008 oracle scenarios:
+`spawn_request_basic` + `spawn_request_with_options` (reply-side
+deferred). `DistEvent::Message` boxed to keep cheap variants
+stack-small after the heavy `SpawnRequest` variant. Lands as
+three commits: buildout, fresh-eyes review fix, oracle scenarios
++ default-flag promotion. Scope-doc Status `anticipated (widened
+scope)` with Wave 1 SPAWN sub-bullet; full ready flip waits for
+the rest of Wave 1.
 
 ## Up next
 
