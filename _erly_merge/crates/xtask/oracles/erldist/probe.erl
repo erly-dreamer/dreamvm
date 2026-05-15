@@ -164,7 +164,7 @@ process_scenario(Line, Host) ->
             Cookie = maps:get("cookie", Params),
             AcceptorCookie = maps:get("acceptor_cookie", Params, Cookie),
             {ToPeer, FromPeer} =
-                run_scenario(ScenarioOp, Host, Cookie, AcceptorCookie),
+                run_scenario(ScenarioOp, Desc, Host, Cookie, AcceptorCookie),
             io:format("~s\t~s\t~s~n",
                       [Desc, bin_to_hex(ToPeer), bin_to_hex(FromPeer)]);
         _ ->
@@ -185,34 +185,34 @@ parse_params(Tokens) ->
 %% ---------------------------------------------------------------------------
 
 %% handshake_ok: complete handshake; close cleanly.
-run_scenario("handshake_ok", Host, Cookie, Cookie) ->
-    with_listener(Host, Cookie, "timer:sleep(500)", fun(Sock) ->
+run_scenario("handshake_ok", Desc, Host, Cookie, Cookie) ->
+    with_listener(Desc, Host, Cookie, "timer:sleep(500)", fun(Sock) ->
         do_handshake(Sock, Cookie)
     end);
 
 %% handshake_bad_cookie: OTP uses OtpCookie; probe expects AcceptorCookie.
 %% The digest will mismatch; the probe does not send challenge_ack.
-run_scenario("handshake_bad_cookie", Host, OtpCookie, AcceptorCookie) ->
-    with_listener(Host, OtpCookie, "timer:sleep(500)", fun(Sock) ->
+run_scenario("handshake_bad_cookie", Desc, Host, OtpCookie, AcceptorCookie) ->
+    with_listener(Desc, Host, OtpCookie, "timer:sleep(500)", fun(Sock) ->
         do_handshake(Sock, AcceptorCookie)
     end);
 
 %% post_send: handshake + capture one REG_SEND frame.
 %% OTP client sends {rizer_test_name, FakeNode} ! hello after connecting.
-run_scenario("post_send", Host, Cookie, _AcceptorCookie) ->
+run_scenario("post_send", Desc, Host, Cookie, _AcceptorCookie) ->
     FakeNode = "fake_node@" ++ Host,
     SendEval = "timer:sleep(200),"
                " {rizer_test_name, '" ++ FakeNode ++ "'} ! hello,"
                " timer:sleep(300)",
-    with_listener(Host, Cookie, SendEval, fun(Sock) ->
+    with_listener(Desc, Host, Cookie, SendEval, fun(Sock) ->
         {ToPeer0, FromPeer0} = do_handshake(Sock, Cookie),
         {_, FromPeer1} = recv_dist_frame(Sock),
         {ToPeer0, <<FromPeer0/binary, FromPeer1/binary>>}
     end);
 
 %% post_tick: handshake + probe sends a tick frame, captures from_peer tick reply.
-run_scenario("post_tick", Host, Cookie, _AcceptorCookie) ->
-    with_listener(Host, Cookie, "timer:sleep(1000)", fun(Sock) ->
+run_scenario("post_tick", Desc, Host, Cookie, _AcceptorCookie) ->
+    with_listener(Desc, Host, Cookie, "timer:sleep(1000)", fun(Sock) ->
         {ToPeer0, FromPeer0} = do_handshake(Sock, Cookie),
         TickBytes = <<0:32>>,
         ok = gen_tcp:send(Sock, TickBytes),
@@ -233,7 +233,7 @@ run_scenario("post_tick", Host, Cookie, _AcceptorCookie) ->
 %% links to a Pid on the fake node.  The Pid won't respond so OTP just sends
 %% the link frame.  We then close the connection which will trigger
 %% nothing further from the link perspective.
-run_scenario("post_link_unlink", Host, Cookie, _AcceptorCookie) ->
+run_scenario("post_link_unlink", Desc, Host, Cookie, _AcceptorCookie) ->
     FakeNode = "fake_node@" ++ Host,
     %% Build a Pid for fake_node. We use a well-known internal format.
     %% Pid = <Node, Number, Serial, Creation>.
@@ -244,7 +244,7 @@ run_scenario("post_link_unlink", Host, Cookie, _AcceptorCookie) ->
     LinkEval = "timer:sleep(200),"
                " erlang:monitor(process, {rizer_test_name, '" ++ FakeNode ++ "'}),"
                " timer:sleep(500)",
-    with_listener(Host, Cookie, LinkEval, fun(Sock) ->
+    with_listener(Desc, Host, Cookie, LinkEval, fun(Sock) ->
         {ToPeer0, FromPeer0} = do_handshake(Sock, Cookie),
         %% Expect one MONITOR_P dist frame (monitor to registered name).
         {_, FromPeer1} = recv_dist_frame(Sock),
@@ -254,12 +254,12 @@ run_scenario("post_link_unlink", Host, Cookie, _AcceptorCookie) ->
 %% atom_cache_cold: single REG_SEND after handshake with DFLAG_DIST_HDR_ATOM_CACHE.
 %% OTP uses the 'D' header for this and all subsequent messages; on a cold
 %% cache every atom in the control tuple is a new entry (NewCacheEntryFlag=1).
-run_scenario("atom_cache_cold", Host, Cookie, _AcceptorCookie) ->
+run_scenario("atom_cache_cold", Desc, Host, Cookie, _AcceptorCookie) ->
     FakeNode = "fake_node@" ++ Host,
     SendEval = "timer:sleep(200),"
                " {rizer_test_name, '" ++ FakeNode ++ "'} ! hello,"
                " timer:sleep(300)",
-    with_listener(Host, Cookie, SendEval, fun(Sock) ->
+    with_listener(Desc, Host, Cookie, SendEval, fun(Sock) ->
         {ToPeer0, FromPeer0} = do_handshake_with_atom_cache(Sock, Cookie),
         %% OTP emits a features_request REG_SEND at startup plus our hello.
         %% Drain until timeout to capture all frames.
@@ -271,7 +271,7 @@ run_scenario("atom_cache_cold", Host, Cookie, _AcceptorCookie) ->
 %% atom_cache_warm: three consecutive REG_SENDs with the same atom set.
 %% Message 1 populates the cache (new entries); messages 2 and 3 reuse cached
 %% atoms (NewCacheEntryFlag=0) so the header entries shrink to index-only.
-run_scenario("atom_cache_warm", Host, Cookie, _AcceptorCookie) ->
+run_scenario("atom_cache_warm", Desc, Host, Cookie, _AcceptorCookie) ->
     FakeNode = "fake_node@" ++ Host,
     %% Send the same message three times with a brief delay between each.
     SendEval = "timer:sleep(200),"
@@ -281,7 +281,7 @@ run_scenario("atom_cache_warm", Host, Cookie, _AcceptorCookie) ->
                " timer:sleep(50),"
                " {rizer_test_name, '" ++ FakeNode ++ "'} ! hello,"
                " timer:sleep(300)",
-    with_listener(Host, Cookie, SendEval, fun(Sock) ->
+    with_listener(Desc, Host, Cookie, SendEval, fun(Sock) ->
         {ToPeer0, FromPeer0} = do_handshake_with_atom_cache(Sock, Cookie),
         %% features_request REG_SEND at startup + three hello frames.
         {_, F1} = recv_dist_frame(Sock),
@@ -294,7 +294,7 @@ run_scenario("atom_cache_warm", Host, Cookie, _AcceptorCookie) ->
 %% atom_cache_full: single REG_SEND carrying 255 distinct atoms.
 %% A large tuple of distinct atoms hits the per-message cache-entry cap
 %% (ERTS_MAX_INTERNAL_ATOM_CACHE_ENTRIES = 255).
-run_scenario("atom_cache_full", Host, Cookie, _AcceptorCookie) ->
+run_scenario("atom_cache_full", Desc, Host, Cookie, _AcceptorCookie) ->
     FakeNode = "fake_node@" ++ Host,
     %% Build a 255-atom tuple in the eval string.
     %% erlang:list_to_atom(integer_to_list(N)) yields 'N' as atom for each N.
@@ -305,7 +305,7 @@ run_scenario("atom_cache_full", Host, Cookie, _AcceptorCookie) ->
                " Msg = list_to_tuple([hello | Atoms]),"
                " {rizer_test_name, '" ++ FakeNode ++ "'} ! Msg,"
                " timer:sleep(300)",
-    with_listener(Host, Cookie, SendEval, fun(Sock) ->
+    with_listener(Desc, Host, Cookie, SendEval, fun(Sock) ->
         {ToPeer0, FromPeer0} = do_handshake_with_atom_cache(Sock, Cookie),
         {_, F1} = recv_dist_frame(Sock),
         {_, F2} = recv_dist_frame_timeout(Sock, ?FRAME_TIMEOUT_MS),
@@ -316,13 +316,13 @@ run_scenario("atom_cache_full", Host, Cookie, _AcceptorCookie) ->
 %% OTP also emits a features_request REG_SEND at distribution startup, so we
 %% drain two frames after the handshake.  Occasionally a third frame arrives;
 %% recv_dist_frame_timeout handles the timeout gracefully with an empty binary.
-run_scenario("spawn_request_basic", Host, Cookie, _AcceptorCookie) ->
+run_scenario("spawn_request_basic", Desc, Host, Cookie, _AcceptorCookie) ->
     FakeNode = "fake_node@" ++ Host,
     SendEval = "timer:sleep(200),"
                " erlang:spawn_request('" ++ FakeNode ++ "',"
                " erlang, abs, [1], []),"
                " timer:sleep(500)",
-    with_listener(Host, Cookie, SendEval, fun(Sock) ->
+    with_listener(Desc, Host, Cookie, SendEval, fun(Sock) ->
         {ToPeer0, FromPeer0} = do_handshake(Sock, Cookie),
         {_, F1} = recv_dist_frame(Sock),
         {_, F2} = recv_dist_frame_timeout(Sock, ?FRAME_TIMEOUT_MS),
@@ -333,14 +333,14 @@ run_scenario("spawn_request_basic", Host, Cookie, _AcceptorCookie) ->
 %% spawn_request_with_options: like spawn_request_basic but with a non-empty
 %% Opts list (link, monitor, {priority, normal}) so the SpawnOption variants
 %% are exercised in the decoder.
-run_scenario("spawn_request_with_options", Host, Cookie, _AcceptorCookie) ->
+run_scenario("spawn_request_with_options", Desc, Host, Cookie, _AcceptorCookie) ->
     FakeNode = "fake_node@" ++ Host,
     SendEval = "timer:sleep(200),"
                " erlang:spawn_request('" ++ FakeNode ++ "',"
                " erlang, abs, [1],"
                " [link, monitor, {priority, normal}]),"
                " timer:sleep(500)",
-    with_listener(Host, Cookie, SendEval, fun(Sock) ->
+    with_listener(Desc, Host, Cookie, SendEval, fun(Sock) ->
         {ToPeer0, FromPeer0} = do_handshake(Sock, Cookie),
         {_, F1} = recv_dist_frame(Sock),
         {_, F2} = recv_dist_frame_timeout(Sock, ?FRAME_TIMEOUT_MS),
@@ -348,23 +348,25 @@ run_scenario("spawn_request_with_options", Host, Cookie, _AcceptorCookie) ->
         {ToPeer0, <<FromPeer0/binary, F1/binary, F2/binary, F3/binary>>}
     end);
 
-run_scenario(Other, _Host, _Cookie, _AcceptorCookie) ->
+run_scenario(Other, _Desc, _Host, _Cookie, _AcceptorCookie) ->
     io:format(standard_error, "ERROR: unknown scenario_op: ~s~n", [Other]),
     halt(1).
 
 %% ---------------------------------------------------------------------------
-%% with_listener/4
+%% with_listener/5
 %%
 %% Manages the full lifecycle: listen socket, EPMD registration, OTP
 %% subprocess, TCP accept, body execution, cleanup.
 %%
-%% with_listener(Host, OtpCookie, OtpEval, BodyFun) -> {ToPeer, FromPeer}
+%% with_listener(Desc, Host, OtpCookie, OtpEval, BodyFun) -> {ToPeer, FromPeer}
 %%
+%% Desc is the scenario description string; it is used as the OTP node
+%% sname suffix so names are stable across runs (Layer 1 determinism fix).
 %% OtpEval is the Erlang expression the spawned OTP node evaluates
 %% AFTER net_kernel:connect_node/1.
 %% ---------------------------------------------------------------------------
 
-with_listener(Host, OtpCookie, OtpEval, Body) ->
+with_listener(Desc, Host, OtpCookie, OtpEval, Body) ->
     {ok, LSock} = gen_tcp:listen(0, [binary, {active, false}, {packet, 0},
                                      {reuseaddr, true}]),
     {ok, ListenerPort} = inet:port(LSock),
@@ -372,7 +374,7 @@ with_listener(Host, OtpCookie, OtpEval, Body) ->
     RegSock = epmd_register("fake_node", ListenerPort),
 
     FakeNode = "fake_node@" ++ Host,
-    Pid = spawn_otp_initiator(FakeNode, OtpCookie, OtpEval),
+    Pid = spawn_otp_initiator(Desc, FakeNode, OtpCookie, OtpEval),
 
     Sock = case gen_tcp:accept(LSock, ?HS_TIMEOUT_MS) of
         {ok, S}         -> S;
@@ -547,12 +549,32 @@ gen_digest(Challenge, Cookie) when is_binary(Cookie) ->
 %% OTP subprocess management
 %% ---------------------------------------------------------------------------
 
-spawn_otp_initiator(FakeNode, Cookie, Eval) ->
-    %% Use a unique sname to avoid conflicts between concurrent runs.
-    Seq = integer_to_list(erlang:unique_integer([positive])),
-    SName = "rizer_probe_client_" ++ Seq,
+%% Sanitize a scenario description for use as an OTP sname.
+%% OTP snames must be alphanumeric + hyphen; underscores are also accepted.
+%% Replace any other character with an underscore and truncate to 40 chars
+%% (leaving room for the "rizer_" prefix within the 63-char sname limit).
+sanitize_sname(Desc) ->
+    Sanitized = lists:map(fun(C) ->
+        if C >= $a, C =< $z -> C;
+           C >= $A, C =< $Z -> C;
+           C >= $0, C =< $9 -> C;
+           C =:= $_          -> C;
+           true              -> $_
+        end
+    end, Desc),
+    lists:sublist(Sanitized, 40).
+
+spawn_otp_initiator(Desc, FakeNode, Cookie, Eval) ->
+    %% Use the scenario description as the sname suffix so the OTP node name
+    %% is stable across runs (Layer 1 determinism: replaces unique_integer).
+    SName = "rizer_" ++ sanitize_sname(Desc),
+    %% Seed rand so any OTP-internal rand callers are deterministic.
+    %% (Does not affect crypto:strong_rand_bytes -- that is handled by
+    %% Layer 2 post-processing canonicalization in xtask.)
+    SeedEval = "rand:seed(exsss, {1, 2, 3}),",
     %% The eval: connect to FakeNode then run the scenario-specific code.
-    FullEval = "net_kernel:connect_node('" ++ FakeNode ++ "')," ++
+    FullEval = SeedEval ++
+               "net_kernel:connect_node('" ++ FakeNode ++ "')," ++
                Eval,
     %% ERL_EPMD_PORT tells erl_epmd which daemon to contact.
     Cmd = "ERL_EPMD_PORT=" ++ integer_to_list(?EPMD_PORT) ++
