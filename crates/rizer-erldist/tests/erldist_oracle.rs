@@ -36,7 +36,8 @@
 //!     decode through the resulting `Connection` without erroring.
 
 use rizer_erldist::{
-    DFlags, DistEvent, Handshake, HandshakeEvent, HandshakeIdentity, HandshakeRole,
+    DFlag, DFlags, DistEvent, Handshake, HandshakeEvent, HandshakeIdentity, HandshakeRole,
+    SpawnOption,
 };
 use rizer_symbols::NodeName;
 
@@ -356,6 +357,106 @@ fn check_entry(entry: &Entry) {
             }
         }
 
+        // -------------------------------------------------------------------
+        // spawn_request_basic / spawn_request_with_options:
+        // handshake (with DFLAG_SPAWN negotiated) + OTP emits one
+        // SPAWN_REQUEST (op 29) frame after the features_request REG_SEND.
+        //
+        // The two frames arrive interleaved with the features_request that
+        // OTP's distribution startup always emits. We filter the decoded
+        // events for SpawnRequest rather than relying on positional ordering.
+        // -------------------------------------------------------------------
+        "spawn_request_basic" | "spawn_request_with_options" => {
+            let mut hs = build_acceptor();
+            let events = hs.feed_bytes(&from_peer);
+            let complete_idx = find_handshake_complete(&events).unwrap_or_else(|| {
+                panic!(
+                    "[{}] expected HandshakeComplete; got: {events:?}",
+                    entry.description
+                )
+            });
+
+            let mut conn = hs
+                .into_connection()
+                .expect("handshake completed; into_connection should succeed");
+
+            // DFLAG_SPAWN must have been negotiated; the probe now includes it
+            // in PROBE_FLAGS and OTP always sets it on OTP >= 23.
+            assert!(
+                conn.negotiated_flags().contains(DFlag::Spawn),
+                "[{}] expected DFlag::Spawn in negotiated flags; flags: {:?}",
+                entry.description,
+                conn.negotiated_flags()
+            );
+
+            // The acceptor consumes 2 inbound handshake frames; remaining bytes
+            // are post-handshake traffic (features_request + SPAWN_REQUEST).
+            let (_, residual) = split_handshake_frames(&from_peer, 2);
+            let post_events = conn.feed_bytes(residual);
+
+            assert!(
+                !conn.is_failed(),
+                "[{}] connection failed parsing post-handshake bytes; events: {:?}",
+                entry.description,
+                post_events
+            );
+
+            assert!(
+                !post_events
+                    .iter()
+                    .any(|e| matches!(e, DistEvent::BadFrame { .. })),
+                "[{}] post-handshake decode produced BadFrame: {:?}",
+                entry.description,
+                post_events
+            );
+
+            // Filter for SpawnRequest messages; ordering relative to the
+            // features_request REG_SEND is not pinned.
+            use rizer_erldist::DistMessage;
+            let spawn_requests: Vec<_> = post_events
+                .iter()
+                .filter_map(|e| match e {
+                    DistEvent::Message(m) => match m.as_ref() {
+                        DistMessage::SpawnRequest { options, .. } => Some(options),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .collect();
+
+            assert!(
+                !spawn_requests.is_empty(),
+                "[{}] expected at least one DistMessage::SpawnRequest; got events: {:?}",
+                entry.description,
+                post_events
+            );
+
+            // For the with-options variant, pin specific SpawnOption variants.
+            if entry.description == "spawn_request_with_options" {
+                let opts = spawn_requests[0];
+                assert!(
+                    opts.iter().any(|o| matches!(o, SpawnOption::Link)),
+                    "[spawn_request_with_options] expected SpawnOption::Link; opts: {opts:?}"
+                );
+                assert!(
+                    opts.iter().any(|o| matches!(o, SpawnOption::Monitor)),
+                    "[spawn_request_with_options] expected SpawnOption::Monitor; opts: {opts:?}"
+                );
+                assert!(
+                    opts.iter().any(|o| matches!(o, SpawnOption::Priority(_))),
+                    "[spawn_request_with_options] expected SpawnOption::Priority(_); opts: {opts:?}"
+                );
+            }
+
+            assert!(
+                !events[complete_idx + 1..]
+                    .iter()
+                    .any(|e| matches!(e, HandshakeEvent::AuthFailed { .. })),
+                "[{}] no AuthFailed after HandshakeComplete",
+                entry.description
+            );
+        }
+
         other => panic!("unknown oracle entry description: {other:?}"),
     }
 }
@@ -436,6 +537,8 @@ const REQUIRED_SCENARIOS: &[&str] = &[
     "atom_cache_cold",
     "atom_cache_warm",
     "atom_cache_full",
+    "spawn_request_basic",
+    "spawn_request_with_options",
 ];
 
 /// Main oracle test.

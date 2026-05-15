@@ -2318,11 +2318,70 @@ fn spawn_reply_round_trip() {
     }
 }
 
+/// Build a Connection with DFlag::Spawn explicitly absent from both sides.
+///
+/// Used to test the FeatureNotNegotiated(Spawn) rejection path.
+fn make_connection_without_spawn() -> Connection {
+    use rizer_erldist::{DFlag, Handshake, HandshakeEvent, HandshakeIdentity, HandshakeRole};
+    use rizer_symbols::NodeName;
+
+    // Start from the default set and clear Spawn so both sides agree it is absent.
+    let no_spawn_flags = DFlags::from_bits(DFlags::default().bits() & !DFlag::Spawn.bits());
+
+    let init_id = HandshakeIdentity::new(
+        NodeName::parse("a@localhost").expect("valid"),
+        1,
+        HandshakeRole::Initiator,
+        no_spawn_flags,
+    );
+    let acc_id = HandshakeIdentity::new(
+        NodeName::parse("b@localhost").expect("valid"),
+        2,
+        HandshakeRole::Acceptor,
+        no_spawn_flags,
+    );
+    let peer_name = NodeName::parse("b@localhost").expect("valid");
+    let cookie = "testcookie";
+
+    let (mut initiator, init_bytes) =
+        Handshake::with_initiate_challenge(init_id, peer_name, cookie, 2, 11111111);
+
+    let mut acceptor = Handshake::with_accept_challenge(acc_id, cookie, 22222222);
+
+    let acc_events = acceptor.feed_bytes(&init_bytes);
+    let mut acc_write: Vec<u8> = Vec::new();
+    for evt in &acc_events {
+        if let HandshakeEvent::WriteBytes(b) = evt {
+            acc_write.extend_from_slice(b);
+        }
+    }
+
+    let init_events = initiator.feed_bytes(&acc_write);
+    let mut init_write: Vec<u8> = Vec::new();
+    for evt in &init_events {
+        if let HandshakeEvent::WriteBytes(b) = evt {
+            init_write.extend_from_slice(b);
+        }
+    }
+
+    let acc_events2 = acceptor.feed_bytes(&init_write);
+    let mut ack_write: Vec<u8> = Vec::new();
+    for evt in &acc_events2 {
+        if let HandshakeEvent::WriteBytes(b) = evt {
+            ack_write.extend_from_slice(b);
+        }
+    }
+
+    let _ = initiator.feed_bytes(&ack_write);
+
+    initiator.into_connection().expect("handshake complete")
+}
+
 /// Encode rejection: DFLAG_SPAWN not negotiated -> FeatureNotNegotiated.
 #[test]
 fn spawn_request_encode_rejected_without_dflag_spawn() {
     use rizer_erldist::DFlag;
-    let mut conn = make_connection_via_handshake(); // no DFlag::Spawn
+    let mut conn = make_connection_without_spawn();
     assert!(!conn.negotiated_flags().contains(DFlag::Spawn));
 
     let pid = make_pid("a@localhost", 1, 0, 1);
@@ -2349,7 +2408,7 @@ fn spawn_request_encode_rejected_without_dflag_spawn() {
 #[test]
 fn spawn_reply_encode_rejected_without_dflag_spawn() {
     use rizer_erldist::DFlag;
-    let mut conn = make_connection_via_handshake(); // no DFlag::Spawn
+    let mut conn = make_connection_without_spawn();
     assert!(!conn.negotiated_flags().contains(DFlag::Spawn));
 
     let ref_id = make_ref("a@localhost", 1, 2);

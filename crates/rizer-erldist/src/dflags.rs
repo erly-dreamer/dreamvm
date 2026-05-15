@@ -221,9 +221,9 @@ impl Default for DFlags {
     /// - Included: `PUBLISHED`, `NEW_FUN_TAGS`, `BIG_CREATION`,
     ///   `HANDSHAKE_23`, `UNLINK_ID`, `MANDATORY_25_DIGEST`,
     ///   `EXIT_PAYLOAD`, `SEND_SENDER`, `V4_NC`, `ALIAS`,
-    ///   `DIST_HDR_ATOM_CACHE`.
+    ///   `DIST_HDR_ATOM_CACHE`, `SPAWN`.
     /// - Excluded: `FRAGMENTS` (fragmentation out of scope v0.1),
-    ///   `HIDDEN_ATOM_CACHE`, `SPAWN`, `NAME_ME`.
+    ///   `HIDDEN_ATOM_CACHE`, `NAME_ME`.
     fn default() -> Self {
         let bits = DFlag::Published.bits()
             | DFlag::NewFunTags.bits()
@@ -235,7 +235,8 @@ impl Default for DFlags {
             | DFlag::SendSender.bits()
             | DFlag::V4Nc.bits()
             | DFlag::Alias.bits()
-            | DFlag::DistHdrAtomCache.bits();
+            | DFlag::DistHdrAtomCache.bits()
+            | DFlag::Spawn.bits();
         Self(bits)
     }
 }

@@ -82,6 +82,10 @@
 %% In Erlang hex: 16#400000000  (9 hex digits, ~34 bits)
 -define(DFLAG_V4_NC, 16#400000000).
 
+%% DFLAG_SPAWN = (1 << 32) = 0x0000000100000000
+%% Reference: erts/emulator/beam/dist.h:64
+-define(DFLAG_SPAWN, 16#100000000).
+
 -define(PROBE_FLAGS,
     (16#0000_0001 bor  %% Published
      16#0000_0004 bor  %% ExtendedReferences  (mandatory-25)
@@ -99,6 +103,7 @@
      16#0100_0000 bor  %% Handshake23         (mandatory-25)
      16#0200_0000 bor  %% UnlinkId            (mandatory-26)
      16#0400_0000 bor  %% Mandatory25Digest
+     ?DFLAG_SPAWN bor  %% Spawn
      ?DFLAG_V4_NC)     %% V4Nc                (mandatory-26)
 ).
 
@@ -305,6 +310,42 @@ run_scenario("atom_cache_full", Host, Cookie, _AcceptorCookie) ->
         {_, F1} = recv_dist_frame(Sock),
         {_, F2} = recv_dist_frame_timeout(Sock, ?FRAME_TIMEOUT_MS),
         {ToPeer0, <<FromPeer0/binary, F1/binary, F2/binary>>}
+    end);
+
+%% spawn_request_basic: handshake (with DFLAG_SPAWN) + one SPAWN_REQUEST frame.
+%% OTP also emits a features_request REG_SEND at distribution startup, so we
+%% drain two frames after the handshake.  Occasionally a third frame arrives;
+%% recv_dist_frame_timeout handles the timeout gracefully with an empty binary.
+run_scenario("spawn_request_basic", Host, Cookie, _AcceptorCookie) ->
+    FakeNode = "fake_node@" ++ Host,
+    SendEval = "timer:sleep(200),"
+               " erlang:spawn_request('" ++ FakeNode ++ "',"
+               " erlang, abs, [1], []),"
+               " timer:sleep(500)",
+    with_listener(Host, Cookie, SendEval, fun(Sock) ->
+        {ToPeer0, FromPeer0} = do_handshake(Sock, Cookie),
+        {_, F1} = recv_dist_frame(Sock),
+        {_, F2} = recv_dist_frame_timeout(Sock, ?FRAME_TIMEOUT_MS),
+        {_, F3} = recv_dist_frame_timeout(Sock, ?FRAME_TIMEOUT_MS),
+        {ToPeer0, <<FromPeer0/binary, F1/binary, F2/binary, F3/binary>>}
+    end);
+
+%% spawn_request_with_options: like spawn_request_basic but with a non-empty
+%% Opts list (link, monitor, {priority, normal}) so the SpawnOption variants
+%% are exercised in the decoder.
+run_scenario("spawn_request_with_options", Host, Cookie, _AcceptorCookie) ->
+    FakeNode = "fake_node@" ++ Host,
+    SendEval = "timer:sleep(200),"
+               " erlang:spawn_request('" ++ FakeNode ++ "',"
+               " erlang, abs, [1],"
+               " [link, monitor, {priority, normal}]),"
+               " timer:sleep(500)",
+    with_listener(Host, Cookie, SendEval, fun(Sock) ->
+        {ToPeer0, FromPeer0} = do_handshake(Sock, Cookie),
+        {_, F1} = recv_dist_frame(Sock),
+        {_, F2} = recv_dist_frame_timeout(Sock, ?FRAME_TIMEOUT_MS),
+        {_, F3} = recv_dist_frame_timeout(Sock, ?FRAME_TIMEOUT_MS),
+        {ToPeer0, <<FromPeer0/binary, F1/binary, F2/binary, F3/binary>>}
     end);
 
 run_scenario(Other, _Host, _Cookie, _AcceptorCookie) ->

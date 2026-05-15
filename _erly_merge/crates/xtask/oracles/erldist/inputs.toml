@@ -53,3 +53,18 @@ cookie = "rizer_test_cookie_42"
 description = "atom_cache_full"
 scenario_op = "atom_cache_full"
 cookie = "rizer_test_cookie_42"
+
+[[input]]
+description = "spawn_request_basic"
+scenario_op = "spawn_request_basic"
+cookie = "rizer_test_cookie_42"
+
+[[input]]
+description = "spawn_request_with_options"
+scenario_op = "spawn_request_with_options"
+cookie = "rizer_test_cookie_42"
+
+# Reply scenarios (spawn_reply_success / spawn_reply_error) deferred:
+# would require the probe to fabricate SPAWN_REPLY frames, which is more
+# involved than the request-side scenarios. Add when a consumer demands
+# typed coverage of reply-side decode.
