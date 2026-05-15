@@ -467,6 +467,38 @@ but failed envelope validation in a recoverable way).
   reattached handles. Deferred from v0.1 -- see
   *Out of scope*.
 
+## Recipe: re-installing anchors on reconnect
+
+Anchors are scoped to the dist connection they were installed on.
+When the underlying connection drops, the peer-side anchor process
+fires its cleanup actions and exits; the next connection to the
+same peer is a fresh dist context with no anchor state. Service
+consumers maintaining peer-side cleanup coverage across pool
+reconnections (see `docs/crates/rizer-dist-pool.md`) compose the
+two crates with this loop:
+
+```text
+Service consumers maintaining anchors across pool reconnections:
+
+1. Track per-peer Anchor handles in your service state.
+2. Subscribe to PoolEvent stream (or call Pool::poll_events).
+3. On PeerDown for peer X: the anchor for X is implicitly dead
+   (peer-side process fired cleanup on disconnect). Drop the
+   handle from your service state.
+4. On PeerUp (whether initial connect or reconnect) for peer X:
+   if your service needs anchors for X, call Anchor::install
+   against X's new connection and store the new handle.
+
+Anchors don't auto-resurrect across reconnects; cleanup-on-disconnect
+is the safety mechanism, not session resumption.
+```
+
+The pool's `PeerUp` event fires on every successful `Up`
+transition -- the initial connect and every reconnect; the
+recipe is uniform across both. Consumers that need to distinguish
+"first install" from "re-install" track that themselves (the
+`Anchor` handle alone does not carry the distinction).
+
 ## Companion library contract
 
 The peer-side library is `rizer_companion`, in the
@@ -787,7 +819,7 @@ Matches the rest of the phase-9.5 live family.
 
 ## Notes on design choices
 
-Five load-bearing decisions, surfaced because the
+Six load-bearing decisions, surfaced because the
 alternatives are tempting:
 
 - **`monitor_node`-based detection, not link-to-
@@ -852,6 +884,28 @@ alternatives are tempting:
   the consumer as a typed error so they can choose retry,
   trust-the-orphan, or (eventually) discover-and-adopt;
   the choice is the consumer's, not this crate's.
+- **Anchors are not session-resumable across reconnect.**
+  The natural temptation is to have anchors auto-resurrect
+  when the pool reconnects -- the consumer would not have to
+  re-install on every `PeerUp`, and the cleanup contract
+  would feel "always on" from the consumer's perspective. We
+  deliberately do not. Re-install matches OTP-faithful
+  semantics: a new dist connection is a new context, and the
+  previous connection's `monitor_node` subscription is gone
+  with the peer-side process that owned it. Auto-resurrection
+  would require the pool to know which anchors were
+  registered against which peer, which contradicts the
+  consumer-side anchor-management discipline (the pool
+  surfaces lifecycle, the consumer composes; see
+  `docs/crates/rizer-dist-pool.md`'s *Anchor management*
+  out-of-domain entry). The cleanup-on-disconnect promise
+  is the safety mechanism that bounds peer-side state to the
+  connection's lifetime; session resumption is a different
+  contract the crate does not offer. Re-install on `PeerUp`
+  is cheap (one round-trip plus the version probe; see
+  *Performance budget*) and the recipe is uniform across
+  initial connect and reconnect (see *Recipe: re-installing
+  anchors on reconnect*).
 - **Companion library required; no in-band code load.**
   The natural temptation is to ship a small Erlang
   module from the Rust side via `code:load_binary/3` so

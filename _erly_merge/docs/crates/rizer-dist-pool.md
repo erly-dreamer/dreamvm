@@ -88,6 +88,17 @@ pub enum PoolEvent {
     ReconnectGaveUp { node: NodeName, attempts: u32, at: Instant },
 }
 
+// PeerUp fires on every successful Up transition: the initial
+// connect after `add_peer`, and every subsequent reconnect after
+// a PeerDown -> Reconnecting -> Up sequence. There is no
+// `PeerReconnected` variant at v0.1; consumers that need to
+// distinguish "first connect" from "reconnect" correlate by
+// tracking `PeerSnapshot::failure_count` (zero on the cold-start
+// PeerUp, non-zero on every reconnect PeerUp) or by maintaining
+// their own per-peer "have we seen this peer before" set. See
+// Open question 10 for the trigger to add the discrimination as
+// a first-class variant.
+
 pub enum PeerDownReason {
     PeerNotResponding,    // tick deadline exceeded
     Closed,               // peer closed cleanly
@@ -380,6 +391,25 @@ progress" probe. `poll_events()` is the alternative to taking
 events out of `tick`'s return value for consumers that want to
 drain events from a different code path.
 
+### Composing with rizer-anchor
+
+The canonical service-grade pattern: the pool surfaces lifecycle
+events, the consumer composes anchor management on top. The pool
+itself knows nothing about anchors (see *Out of scope / Out of
+domain*); the seam is `PoolEvent` plus the consumer's per-peer
+anchor handle bookkeeping.
+
+When a peer drops, the previous connection's anchor process
+detects `{nodedown, _}` on the peer side and fires its registered
+cleanup actions per `rizer-anchor`'s contract. The next
+reconnection gives the consumer a fresh dist channel with clean
+peer-side state -- no anchors carry over. A consumer that wants
+anchor coverage across reconnects re-installs on every `PeerUp`
+event (which fires on initial connect *and* on reconnect; see the
+`PoolEvent` note above). The recipe lives in
+`docs/crates/rizer-anchor.md` under *Recipe: re-installing
+anchors on reconnect*.
+
 ## Out of scope
 
 ### Out of domain
@@ -393,10 +423,14 @@ crate does not pick these up.
   trusts the consumer to call `add_peer` with the right set.
 - **Anchor management.** The consumer owns whatever anchors
   (process registration, monitor refs, trace ports) it
-  installed on a peer. When the pool emits `PeerDown`, the
-  consumer is responsible for re-installing anchors on
-  reconnect. The pool does not know what an anchor is; it
-  emits the lifecycle event and lets the consumer react.
+  installed on a peer. The pool surfaces `PeerUp` and
+  `PeerDown` events; the consumer is responsible for
+  re-installing anchors on reconnect. The pool does not know
+  what an anchor is; it emits the lifecycle event and lets
+  the consumer react. See *Composing with rizer-anchor*
+  above for the canonical recipe and
+  `docs/crates/rizer-anchor.md` for the anchor contract
+  itself.
 - **Async runtimes.** `tokio`, `async-std`, `mio` are banned
   in this layer the same way they are banned in the underlying
   adapter. A future `rizer-dist-pool-tokio` (or an async-aware
