@@ -382,6 +382,45 @@ v0.1 supports the following control-message variants
   on a connection where the flag was not agreed, the call
   returns `DistError::FeatureNotNegotiated { flag: DFlag::Spawn }`.
 
+  OTP recognises the following spawn options per
+  `erts_parse_spawn_opts` at
+  `~/github/erlang/otp/erts/emulator/beam/erl_process.c:12222-12420`:
+  `link`, `monitor`, `{priority, low|normal|high|max}`,
+  `{async_dist, true|false}`, `{message_queue_data,
+  on_heap|off_heap}`, `{min_heap_size, _}`, `{max_heap_size, _}`,
+  `{min_bin_vheap_size, _}`, `{fullsweep_after, _}`, and
+  `{scheduler, _}`. v0.1 surfaces the four most commonly used
+  shapes (`Link`, `Monitor`, `Priority(_)`, `GroupLeader(_)`,
+  `MaxHeapSize(_)`) as named variants and routes everything
+  else through `Other(Term)` for forward-compat. Tool builders
+  needing a specific option (e.g. `async_dist` for fire-and-
+  forget cluster control) construct `Other(...)` with the
+  literal term; a future release adds named variants when a
+  consumer surfaces.
+
+  **`_TT` trace-token wire shape** (verified at
+  `dist.c:1873-1879` for the emit side and `dist.c:2884-2890`
+  for the receive side): `DOP_SPAWN_REQUEST_TT` encodes as
+  `{30, Ref, From, GL, MFA, Opts, Token}` -- a 7-tuple where
+  the seventh element is the sequential-trace token. The
+  scope-doc surface treats the token opaquely (`Option<Term>`
+  carrying the decoded ETF term); it is not interpreted at
+  the dist layer. `DOP_SPAWN_REPLY_TT` (op 32) follows the
+  same pattern: `{32, ReqRef, To, Flags, Result, Token}` per
+  the `erts_dsig_send_spawn_reply` emit logic at
+  `dist.c:1881-1928`. The opaque-`Term` treatment is the
+  right shape for v0.1 because the spawn-side consumer (the
+  receiving node's process) treats the token opaquely too;
+  consumers running their own sequential-trace inspector
+  surface the token typed via a future `rizer-seqtrace` shape.
+
+  **`SpawnReply` flags wire encoding** (verified at
+  `dist.h:185-186`): `ERTS_DIST_SPAWN_FLAG_LINK` is bit 0
+  (mask `0x1`), `ERTS_DIST_SPAWN_FLAG_MONITOR` is bit 1
+  (mask `0x2`). `SpawnReplyFlags` carries these two bits as
+  named fields; remaining bits in the flag word are reserved
+  and round-trip as a `u64` to preserve forward-compat.
+
 The following control-message variants are deliberately
 **out of scope** for v0.1 (see Out of scope):
 
@@ -405,11 +444,15 @@ not *emit* unsupported ops.
 When the flag is negotiated, the `Connection` state machine
 maintains two per-peer atom caches: an outbound cache (atoms
 we've taught the peer) and an inbound cache (atoms the peer
-has taught us). The 2048-entry, 8-segment shape mirrors
-OTP's `external.c` (hashing via prime 2039 per
-`ERTS_USE_ATOM_CACHE_SIZE`); per-message cache-update emission
-logic lives at
-`~/github/erlang/otp/erts/emulator/beam/external.c:347-448`.
+has taught us). The 2048-slot cache table mirrors
+`ERTS_ATOM_CACHE_SIZE` at
+`~/github/erlang/otp/erts/emulator/beam/external.h:102`; the
+hash modulus used to map an atom to a slot is the prime
+`ERTS_USE_ATOM_CACHE_SIZE = 2039` per
+`~/github/erlang/otp/erts/emulator/beam/external.c:211`.
+Per-message cache-update emission logic lives at
+`~/github/erlang/otp/erts/emulator/beam/external.c:389-462`
+(see `erts_encode_ext_dist_header_setup`).
 References: `DFLAG_DIST_HDR_ATOM_CACHE` at
 `~/github/erlang/otp/erts/emulator/beam/dist.h:43` (bit
 `0x2000`); on-wire header format at
@@ -419,12 +462,31 @@ Encoder path: before encoding a message containing atoms,
 the state machine scans the message for atoms, populates a
 per-message cache map (up to
 `ERTS_MAX_INTERNAL_ATOM_CACHE_ENTRIES` = 255 entries per
-message), emits the distribution header carrying the
-cache-update entries and flag bits per the half-byte layout
-(high bit = `NewCacheEntryFlag`, low 3 bits = `SegmentIndex`;
-`erl_ext_dist.md:108-189`), and encodes the message body
-using `ATOM_CACHE_REF` (tag 82) for cached atoms and full
-atom encoding for newly-introduced ones.
+message, per `external.h:120`), emits the distribution
+header carrying the cache-update entries and flag bits per
+the half-byte layout, and encodes the message body using
+`ATOM_CACHE_REF` (tag 82) for cached atoms and full atom
+encoding for newly-introduced ones.
+
+**Header flag-byte layout** (verified at
+`external.c:201-208` and the decoder at `external.c:1003-1018`).
+The header carries one half-byte (nibble) per atom cache
+update, packed two-per-byte. Each nibble's layout:
+
+- **Bit 3 (high bit, mask `0x8`): `NewCacheEntryFlag`.** Set
+  if this cache slot is being newly populated by this message;
+  cleared if the slot is being referenced as already populated.
+- **Bits 0-2 (low three bits, mask `0x7`): `SegmentIndex`.**
+  The upper three bits of the 11-bit cache index
+  (`cix = (SegmentIndex << 8) | InternalSegmentIndex`).
+
+After all per-atom nibbles, the *last* nibble of the flag
+byte sequence carries the `LongAtoms` flag in bit 0 (mask
+`0x1`): when set, atom text in this header is prefixed by a
+2-byte length; when clear, by a 1-byte length. The flag is
+per-message (set when any atom in the message has text
+length > 255 bytes). Verified at `external.c:1015-1017`
+(decoder) and `external.c:416` (encoder).
 
 Decoder path: parse the distribution header to extract cache
 updates (populate the inbound cache), then decode the message
@@ -467,6 +529,99 @@ documents. `DFlags::default()` sets `DFLAG_DIST_HDR_ATOM_CACHE`
 in our outgoing flag set; consumers can clear it via
 `DFlags::without(DFlag::DistHdrAtomCache)` for testing or for
 deployments that prefer the simpler pass-through path.
+
+### `DFlag` coverage
+
+Every flag bit in `dist.h` is classified here (verified
+against `~/github/erlang/otp/erts/emulator/beam/dist.h:30-70`):
+
+**Mandatory and asserted in our outgoing set** (failure to
+see in peer's set fires `MissingMandatoryFlag` /
+`FlagNegotiationFailed`):
+
+- `DFLAG_EXTENDED_REFERENCES` (`0x04`), `DFLAG_FUN_TAGS`
+  (`0x10`), `DFLAG_EXTENDED_PIDS_PORTS` (`0x100`),
+  `DFLAG_EXPORT_PTR_TAG` (`0x200`), `DFLAG_BIT_BINARIES`
+  (`0x400`), `DFLAG_NEW_FLOATS` (`0x800`), `DFLAG_UTF8_ATOMS`
+  (`0x10000`), `DFLAG_MAP_TAG` (`0x20000`),
+  `DFLAG_BIG_CREATION` (`0x40000`), `DFLAG_NEW_FUN_TAGS`
+  (`0x80`), `DFLAG_HANDSHAKE_23` (`0x1000000`) -- the
+  `DFLAG_DIST_MANDATORY_25` set per `dist.h:80-90`.
+- `DFLAG_V4_NC` (`(0x4 << 32)`), `DFLAG_UNLINK_ID`
+  (`0x2000000`) -- the `DFLAG_DIST_MANDATORY_26` set per
+  `dist.h:93-94`.
+
+**Asserted in our outgoing set and used opportunistically**
+(disabled in negotiated set if peer clears, no fault):
+
+- `DFLAG_DIST_HDR_ATOM_CACHE` (`0x2000`) -- in scope; the
+  atom-cache path engages when both sides set the flag.
+  Rejectable per `dist.h:129-132`.
+- `DFLAG_SEND_SENDER` (`0x80000`) -- in scope; routes
+  `Send` -> `SendSender` (op 22) when negotiated.
+- `DFLAG_EXIT_PAYLOAD` (`0x400000`) -- in scope; routes
+  `Exit` -> `PayloadExit` (op 24) and friends when
+  negotiated.
+- `DFLAG_SPAWN` (`(0x1 << 32)`) -- in scope; gates the
+  SPAWN family (ops 29-32). `FeatureNotNegotiated` fires on
+  encode if the flag was not agreed.
+- `DFLAG_ALIAS` (`(0x8 << 32)`) -- in scope; routes
+  `gen_server`-reply traffic to `AliasSend` (op 33) when
+  negotiated.
+- `DFLAG_SMALL_ATOM_TAGS` (`0x4000`) -- ETF-layer concern;
+  `rizer-etf` accepts both small and full atom tags
+  unconditionally on decode and emits whichever is shorter
+  on encode.
+- `DFLAG_BIG_SEQTRACE_LABELS` (`0x100000`) -- ETF-layer
+  concern (allows arbitrary terms as seqtrace labels);
+  `rizer-etf` does not constrain the shape.
+- `DFLAG_UNICODE_IO` (`0x1000`) -- I/O-translation concern,
+  set for parity with OTP defaults; no wire-shape impact at
+  the dist layer (consumers translating to/from binary IO
+  handle it).
+- `DFLAG_MANDATORY_25_DIGEST` (`0x4000000`) -- a *signal*
+  that the peer asserts the OTP-25 mandatory set; does not
+  change the MD5 digest algorithm (see "Notes on design
+  choices"). Asserted in our outgoing set.
+
+**Cleared from our outgoing set** (deferred or out of
+domain, see Out of scope):
+
+- `DFLAG_FRAGMENTS` (`0x800000`) -- deferred (large-message
+  fragmentation; reassembler not yet built).
+- `DFLAG_NAME_ME` (`(0x2 << 32)`) -- partially in scope; we
+  honour the acceptor-side `'named:'` reply when a peer
+  initiates with this flag, but do not initiate ourselves
+  (deferred).
+- `DFLAG_ALTACT_SIG` (`(0x20 << 32)`) -- deferred; the
+  OTP-28+ alternate-signal-send family that supersedes
+  `ALIAS_SEND`.
+- `DFLAG_NATIVE_RECORDS` (`(0x40 << 32)`) -- out of domain;
+  OTP-internal forward-compat for unstable `RECORD_EXT`
+  semantics.
+
+**Out of domain / internal-only** (never set; never matched):
+
+- `DFLAG_PUBLISHED` (`0x01`) -- legacy node-publication
+  marker, ignored in modern dist.
+- `DFLAG_ATOM_CACHE` (`0x02`) -- legacy pre-23 atom cache;
+  obsoleted by `DFLAG_DIST_HDR_ATOM_CACHE`. OTP also
+  repurposes the bit as `DFLAG_DETERMINISTIC` for
+  `term_to_binary/2` (per `dist.h:73-77`); no dist-layer
+  meaning.
+- `DFLAG_DIST_MONITOR` (`0x08`), `DFLAG_DIST_MONITOR_NAME`
+  (`0x20`) -- legacy monitor-fanout flags, superseded by
+  per-message ops.
+- `DFLAG_HIDDEN_ATOM_CACHE` (`0x40`) -- internal-only,
+  related to hidden-node atom-cache state.
+- `DFLAG_ETS_COMPRESSED` (`0x8000`) -- internal-only
+  (`/* internal */` in `dist.h:45`).
+- `DFLAG_PENDING_CONNECT` (`0x200000`) -- internal-only
+  (`/* internal */` in `dist.h:51`); used by OTP between
+  `term_to_binary` and dist-output staging.
+- `DFLAG_LOCAL_EXT` (`(0x10 << 32)`) -- internal-only
+  (`/* internal */` in `dist.h:68`).
+- `DFLAG_RESERVED` (`0xf8000000`) -- reserved mask.
 
 ### Per-phase typed handshake errors
 
@@ -732,8 +887,29 @@ the work that makes it honest to ship without it now.
   `DynamicNameAssigned` when a peer grants us a name; we do
   not *initiate* a `DFLAG_NAME_ME` request. Engineering
   reason: initiating requires probe-side fixture capture of
-  the `'named:'` status response from a real OTP acceptor;
-  that concrete capture work is not yet done.
+  the `'named:'` status response from a real OTP acceptor
+  (`dist_util.erl:443` for the publish-flag path,
+  `dist_util.erl:1041` for the `'snamed:'`-status decode);
+  that concrete capture work is not yet done. Tool-builder
+  case: ephemeral analyser nodes that don't need a fixed
+  identity (e.g. a one-shot probe in a CI pipeline) would
+  reach for this.
+- **Inflight protocol traffic capture hook.** A
+  `Connection::on_traffic(Box<dyn Fn(Direction, &[u8])>)` hook
+  (or an `iter_*` accessor) that surfaces every decoded
+  `DistMessage` / `DistEvent` plus the underlying bytes,
+  intended for diagnostic agents recording connection
+  conversations between nodes. Engineering reason: the
+  callback-vs-channel-vs-buffered-Vec design tradeoff needs a
+  concrete consumer to anchor the choice. A passive observer
+  on a saturated connection cannot afford an unbounded buffer;
+  callbacks must be `Send + Sync` if the adapter is multi-
+  threaded; iterator drains require coordination with the
+  warm-path allocation profile. v0.1 surfaces the
+  `DistConnection::into_inner` escape hatch for consumers who
+  need to T-tap the underlying `TcpStream`; the typed
+  observer surface lands when an observability-tool builder
+  surfaces a concrete shape.
 
 ## Definition of done
 
@@ -1029,7 +1205,9 @@ rather than kept for history.
    the adapter to source a real value), confirming the
    argument carries no information. Removal is a follow-on
    surface change because the parameter is `pub` and dropping
-   it is a breaking change.
+   it is a breaking change. (Pre-1.0; the parameter is
+   removed in the next surface-shaping pass and the change
+   does not need to wait on an external trigger.)
 2. **Streaming `into_connection` shape** (deferred; adapter
    friction). The handoff from `Handshake` to `Connection`
    is `into_connection(self)`, which discards any

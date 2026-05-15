@@ -237,19 +237,42 @@ machine driven in the acceptor direction (per
 `dist_util.erl::handshake_other_started` at
 `lib/kernel/src/dist_util.erl:202`), the same `DistConnection`
 emerges, the same `Adapter` impl applies. The state-machine
-sequence is `recv_name` (line 209), `send_status` (line 228),
-`send_challenge` (line 228, detail 711-723),
-`recv_challenge_reply` (line 236, detail 987-1009), then
+sequence is `recv_name` (line 209, detail 741-781 for both old
+`'n'` and new `'N'` shapes), `send_status` (line 228, detail
+1113-1131), `send_challenge` (line 228, detail 711-723),
+`recv_complement` (line 230, detail 966-981 -- a no-op when
+the initiator sent the `'N'` packet, which v0.1 requires),
+`recv_challenge_reply` (line 236, detail 987-1009; the
+challenge-reply digest is verified at line 993 via
+`SumA = gen_digest(ChallengeA, Cookie)`), then
 `send_challenge_ack` (line 241, detail 731-734). Flag negotiation
 is symmetric with the outbound direction.
 
-Status selection follows `mark_pending`
-(`dist_util.erl:224-366`): `Accept` -> `ok`,
-`AllowSimultaneous` -> `ok_simultaneous` (used to break
-simultaneous-connect races), `Refuse` -> `nok`, `NotAllowed` ->
-`not_allowed`. Dynamic-node `named` status is handled internally
-when the local identity is a dynamic node; consumers do not
-select it directly. The default predicate returns `Accept`.
+Status selection follows `dist_util.erl:320-345` (the
+`KernelReply` branch of `handshake_other_started`): `Accept`
+-> `ok`, `AllowSimultaneous` -> `ok_simultaneous`,
+`Refuse` -> `nok`, `NotAllowed` -> `not_allowed`. The
+dynamic-node `named` status (`dist_util.erl:329-333`) is
+handled internally when the local identity is a dynamic node;
+consumers do not select it directly. The default predicate
+returns `Accept`.
+
+**Simultaneous-connect race resolution** (verified at
+`dist_util.erl:320-345`): when this node already has a
+pending outbound handshake to the same peer that the peer is
+now connecting to inbound, OTP's `net_kernel` decides which
+side wins by comparing node names alphabetically and replies
+with `ok_pending` (the local outbound wins; tell the inbound
+peer `ok_simultaneous`) or `nok_pending` (the peer's outbound
+wins; tell the inbound peer `nok` and shut down the local
+outbound). v0.1 surfaces `AcceptDecision::AllowSimultaneous`
+so a consumer running concurrent `connect` and `accept`
+against the same peer can wire the race resolution into the
+predicate; the predicate sees the inbound `NodeName` and
+returns `AllowSimultaneous` if it has its own outbound
+in-flight to that name. Consumers not running concurrent
+connect/accept against the same peer can ignore the variant
+and always return `Accept`.
 
 `max_simultaneous_handshakes` bounds the in-flight handshake
 count so a flood of incoming connections cannot exhaust the
@@ -371,6 +394,23 @@ pub trait ClockSource: Send + Sync {
 }
 ```
 
+The trait is read-only on purpose: `poll` already takes a
+`Duration` timeout and does its own deadline arithmetic against
+`now()`, so a deterministic test advances a `TestClock`'s
+internal timestamp between `poll` calls (each `poll` returns
+immediately when no socket bytes are pending) rather than
+sleeping. There is no `fn sleep(&self, _: Duration)` because
+the adapter never *blocks* on the clock -- it computes
+deadlines and reads from the socket with a short inner timeout
+capped by `poll_interval`. Real-time tests use the default
+(`None` -> `Instant::now()`) with short tick / ticktime
+configurations; deterministic tests pin a `TestClock` and
+advance manually. This matches the testing precedent
+established in `rizer-epmd-blocking` (the EPMD adapter takes
+a timeout but no clock, since EPMD transactions are one-shot)
+and is verified ergonomic against the test plan in
+*Definition of done*.
+
 `AddressFamily` is re-exported from `rizer-epmd-blocking`.
 `address` is the peer's IP if pre-resolved (skips DNS).
 `epmd` is passed through to the EPMD lookup; consumers
@@ -460,12 +500,20 @@ the consumer is driving through `send` / `poll`. Reply mismatch
 surfaces as `DistBlockingError::HealthCheckMismatch`; timeout as
 `DistBlockingError::Timeout { stage: HealthCheck }`.
 
-The probe is intentionally lightweight: `erlang:node/0` returns
-the peer's own node name and exercises no application code, so
-the round-trip measures wire latency plus rex-loop scheduling,
-not consumer-visible BIF cost. Consumers wanting deeper liveness
-checks (specific application processes up, supervisor tree
-healthy) build them on top of `rizer-rpc`.
+The probe targets `erlang:node/0` over the legacy
+`rex`-`RegSend` path rather than the modern `erpc:call` /
+`SPAWN_REQUEST` path. The legacy `RegSend` -> `{$gen_call,
+{From, Tag}, {call, M, F, A, _}}` shape works against any peer
+in the supported OTP range (23+); `erpc` requires `DFLAG_SPAWN`
+to be negotiated, which the v0.1 default flag set asserts but
+a peer can clear. Choosing `RegSend` to `rex` keeps
+`health_check` working in both worlds. The probe is
+intentionally lightweight: `erlang:node/0` returns the peer's
+own node name and exercises no application code, so the
+round-trip measures wire latency plus rex-loop scheduling,
+not consumer-visible BIF cost. Consumers wanting deeper
+liveness checks (specific application processes up,
+supervisor tree healthy) build them on top of `rizer-rpc`.
 
 ### `DistConnection::stats`
 
@@ -484,6 +532,8 @@ pub struct DistConnectionStats {
     pub last_event_at: Option<Instant>,
     pub connected_at: Instant,
     pub current_pending_write_bytes: usize,
+    pub negotiated_flags: rizer_erldist::DFlags,
+    pub atom_cache: Option<rizer_erldist::AtomCacheStats>,
 }
 
 impl DistConnection {
@@ -500,6 +550,15 @@ the most recent inbound event (tick or message) read through
 the configured `ClockSource`. `current_pending_write_bytes`
 duplicates `pending_write_bytes()` so consumers grabbing a
 single snapshot do not have to coordinate two reads.
+`negotiated_flags` mirrors `DistConnection::negotiated_flags()`
+so a single `stats()` snapshot carries the connection's
+capability shape alongside its throughput counters --
+diagnostic agents grading whether `DFLAG_DIST_HDR_ATOM_CACHE`
+engaged on a given peer do not need to coordinate two reads.
+`atom_cache` is `Some(stats)` when the cache is engaged for
+this connection (peer also asserted the flag) and `None`
+otherwise; the inner `AtomCacheStats` comes from
+`rizer-erldist::Connection::atom_cache_stats()`.
 
 ### `DistBlockingError`
 
@@ -611,6 +670,40 @@ deferred for concrete engineering reasons.
   proptest-shaped randomised generation of `DistMessage`
   values would add coverage but is concrete work that lands
   when a regression escapes the curated coverage.
+- **Async sibling adapter (`rizer-erldist-tokio`).** A
+  focused sibling crate following the same shape as this
+  one but driven over `tokio::net::TcpStream`. Engineering
+  reason: a scope doc and per-crate Definition of Done need
+  to be written first per ADR 0005; the crate-add gate is
+  "clear shape and purpose" (the shape mirrors this one,
+  the purpose is the consumer set that already runs a
+  tokio reactor) and the buildout slot has not been
+  scheduled. Lands as its own crate, not as a feature flag.
+- **`DistConnectionEvent::PeerDegraded`** for connections
+  that tick but have poor RTT. The current set carries
+  `BackpressureWarning` for queue depth and
+  `PeerNotResponding` for missed ticks, but a peer that
+  ticks fine yet has measured ms-level latency is invisible
+  to a consumer driving auto-failover. Engineering reason:
+  surfacing this needs a rolling-RTT estimator (EWMA or
+  similar) and a threshold the operator can tune; the right
+  default depends on a deployment profile we have not
+  measured. Tool-builder case: cluster control planes
+  picking a "primary" connection out of a redundant set
+  would reach for this. The minimal v0.1 alternative is
+  `health_check`-on-demand, which the surface already
+  provides.
+- **`DistConnection: Sync`** (concurrent `send` from
+  multiple threads). v0.1 ships `DistConnection: !Sync`
+  intentionally -- see the design-choices note. Engineering
+  reason for considering a future change: an internal
+  `Mutex` plus careful poll/send interleaving would make
+  concurrent producers safe, but the right shape (one
+  `Mutex` vs separate send/recv halves vs a small
+  command-channel) depends on the consumer profile we have
+  not gathered. Consumers needing concurrent send today
+  wrap with their own `Mutex<DistConnection>` in five
+  lines.
 
 ## Definition of done for v0.1
 

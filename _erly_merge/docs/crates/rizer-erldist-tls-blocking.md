@@ -74,6 +74,19 @@ impl TlsDistConnection {
     pub fn negotiated_tls_version(&self) -> rustls::ProtocolVersion;
     pub fn negotiated_cipher_suite(&self) -> rustls::SupportedCipherSuite;
     pub fn close(self) -> Result<(), TlsDistBlockingError>;
+
+    /// Mirrors the plaintext sibling's lifecycle stream.
+    /// `DistConnectionEvent` and `CloseReason` are re-exported from
+    /// `rizer-erldist-blocking`.
+    pub fn lifecycle_events(&mut self) -> Vec<DistConnectionEvent>;
+    pub fn pending_write_bytes(&self) -> usize;
+    /// Same probe as the plaintext sibling: RegSend to rex with
+    /// `erlang:node/0`, round-trip timed.
+    pub fn health_check(&mut self, timeout: Duration) -> Result<Duration, TlsDistBlockingError>;
+    /// Connection counters plus the negotiated TLS surface
+    /// (`tls_version`, `cipher_suite`) so a single snapshot
+    /// covers both layers for diagnostic agents.
+    pub fn stats(&self) -> TlsDistConnectionStats;
 }
 
 impl rizer_erldist::Adapter for TlsDistConnection {
@@ -91,6 +104,43 @@ impl Drop for TlsDistConnection { /* graceful shutdown */ }
 converts bytes <-> typed values purely by delegating to the
 state machine.
 
+`DistConnectionEvent`, `CloseReason`, `TickConfig`,
+`TimeoutStage`, `AcceptDecision`, `ClockSource`, and the
+plaintext sibling's `ConnectOptions::address_family` /
+`AddressFamily` shape are re-exported from
+`rizer-erldist-blocking` so consumers swapping transports do
+not import the same types from two crates. The TLS-specific
+surface adds `TlsConfig`, `TlsServerConfig`, `TlsMode`,
+`ServerCertVerifier`, `ClientCertVerifier`, `VerifyError`,
+`ConfigError`, and `TlsDistConnectionStats`; everything else
+is shared.
+
+```text
+pub struct TlsDistConnectionStats {
+    pub bytes_sent: u64,
+    pub bytes_received: u64,
+    pub messages_sent: u64,
+    pub messages_received: u64,
+    pub ticks_sent: u64,
+    pub ticks_received: u64,
+    pub last_event_at: Option<Instant>,
+    pub connected_at: Instant,
+    pub current_pending_write_bytes: usize,
+    pub negotiated_flags: rizer_erldist::DFlags,
+    pub atom_cache: Option<rizer_erldist::AtomCacheStats>,
+    pub tls_version: rustls::ProtocolVersion,
+    pub cipher_suite: rustls::SupportedCipherSuite,
+}
+```
+
+The TLS variant carries the plaintext sibling's
+`DistConnectionStats` shape plus two TLS-specific fields. A
+separate type rather than a wrapper because `rustls`'s
+`ProtocolVersion` / `SupportedCipherSuite` types are not
+optional and the plaintext sibling cannot meaningfully carry
+them; embedding the extra fields directly is cleaner than a
+`Option<TlsStats>` wrapper.
+
 `TlsDistConnection::poll` honours the `Adapter` trait's closure
 contract identically to the plaintext sibling: at the first
 detection of peer EOF, missed-tick timeout, socket I/O error,
@@ -100,7 +150,9 @@ TLS-stream error, or post-handshake decode failure, it emits
 
 ### `connect` -- initiator flow
 
-A single call performs the full setup:
+A single call performs the full setup. Verified against
+`~/github/erlang/otp/lib/ssl/src/inet_tls_dist.erl:642-694`
+(`do_setup` -- the OTP initiator path):
 
 1. **EPMD port lookup.** Calls
    `rizer_epmd_blocking::port_please(peer.name(), peer.host(),
@@ -117,6 +169,11 @@ A single call performs the full setup:
    completion. Cipher suite, TLS version, and certificate
    negotiation happen here. TLS handshake failures surface as
    `TlsDistBlockingError::TlsHandshake { source: rustls::Error }`.
+   The layering is "TLS first, then dist": OTP's `do_setup`
+   calls `ssl:connect/4` (`inet_tls_dist.erl:664`) and only
+   *after* that succeeds builds the dist `HSData` against
+   the resulting `SslSocket` for `dist_util:handshake_we_started`
+   (lines 686-694). The adapter mirrors that order.
 4. **Additional verification.** After rustls's default X.509
    chain validation passes, if `options.tls.additional_verifier`
    is set, the adapter invokes it with the peer's leaf cert,
@@ -126,8 +183,12 @@ A single call performs the full setup:
    the connection is dropped before the dist handshake starts.
    This is the equivalent of OTP's `verify_fun` hook in
    `lib/ssl/src/ssl.erl`: rustls validates the chain, the
-   operator's callback gets to do anything else (CN/SAN match
-   against node name, pinning, custom trust logic).
+   operator's callback gets to do anything else (extra pinning,
+   custom trust logic, fingerprint match against a config
+   value). See also "Notes on OTP's verification posture"
+   below for the partial CN/SAN check OTP itself performs in
+   the *inbound* direction; the adapter does not replicate it
+   automatically, leaving the policy choice to the operator.
 5. **Dist handshake.** Drives `rizer_erldist::Handshake::initiate`
    over the encrypted stream (the same `Handshake` state
    machine the plaintext sibling uses). Fault events convert
@@ -145,6 +206,15 @@ handles the record-layer chunking. Read chunks are bounded per
 the plaintext sibling's pattern.
 
 ### `TlsListener` -- acceptor flow
+
+Verified against `inet_tls_dist.erl:357-395` (`accept_one`):
+OTP drives the inbound TLS via `ssl:handshake(Socket, Opts,
+Timeout)` (line 367), not the older `ssl:ssl_accept/2`. The
+adapter mirrors that semantic via rustls's
+`rustls::server::Acceptor` / `ServerConnection::accept`
+path: TLS handshake completes against the configured
+`TlsServerConfig`, then the dist acceptor handshake runs
+over the encrypted stream.
 
 ```text
 pub struct TlsListener { /* opaque: TcpListener + server config + identity */ }
@@ -252,17 +322,58 @@ pub struct VerifyError { pub reason: String }
 
 `server_name_override` controls the SNI hostname sent on the
 TLS handshake. By default the adapter uses the peer's host
-name. Operators terminating TLS at a fronting load balancer or
-testing against a self-signed cert may override.
+name -- mirroring OTP's `do_setup` which passes
+`{server_name_indication, Host}` to `ssl:connect/4` per
+`inet_tls_dist.erl:659`. Operators terminating TLS at a
+fronting load balancer or testing against a self-signed cert
+may override.
 
 `additional_verifier` is the equivalent of OTP's `verify_fun`:
 it runs *after* rustls's default chain validation, giving the
 operator a hook to do CN/SAN matching against the expected
 `NodeName`, custom pinning, or other trust logic the operator
 owns. The adapter does not ship a default implementation in
-v0.1 -- OTP itself does not auto-match CN/SAN against node
-names, and inventing that policy is the operator's call. See
-Open question 1.
+v0.1; see "Notes on OTP's verification posture" below for
+what OTP itself does and why we leave the policy choice to
+the operator. See also Open question 1.
+
+#### Notes on OTP's verification posture
+
+OTP's `inet_tls_dist` is asymmetric across the two
+directions, which the doc previously elided:
+
+- **Outbound (initiator).** OTP relies on the operator-
+  configured `verify_fun` plus the standard chain validation
+  rustls already does. No automatic hostname matching against
+  the target node's host portion -- the operator wires their
+  own `verify_fun` if they want it. This adapter's default
+  posture matches: `additional_verifier` is the operator hook,
+  no built-in CN/SAN match.
+- **Inbound (acceptor).** OTP automatically wires its own
+  `verify_client/3` callback per
+  `~/github/erlang/otp/lib/ssl/src/inet_tls_dist.erl:482-499`,
+  which calls `public_key:pkix_verify_hostname/2` against the
+  peer cert and the list of host portions from the kernel's
+  `net_kernel:allowed/0` set. This is partial-by-design:
+  OTP enforces that the inbound peer's cert names one of the
+  hosts the operator has allowed via `-kernel inet_dist_listen_*`
+  or `-kernel start_with_allowed`. The check happens only if
+  `net_kernel:allowed/0` is non-empty (a node accepting all
+  peers, the default, skips the hostname check entirely;
+  `inet_tls_dist.erl:489-491`).
+
+The adapter's `ClientCertVerifier` hook is the place where
+operators replicate this posture if they want it. The
+default-implementation deferral in Open question 1 is for
+*both* directions: the asymmetry above means a single default
+is wrong half the time (outbound has no allow-list, inbound
+has one only when the operator opts in), and the right v0.1
+shape is to ship the hook with no policy baked in. A future
+release lands a `default_verifier::host_match_allowed_nodes`
+helper that mirrors OTP's inbound posture once we have a
+clean way to surface "the allow-list the consumer has
+configured" through the operator's `ClientCertVerifier`
+trait impl.
 
 `allowed_versions` defaults to `[TLSv1_2, TLSv1_3]`. Operators
 constraining to a single version, or testing against an older
@@ -407,20 +518,73 @@ deferred for concrete engineering reasons.
   plaintext sibling: a connection is a `Result`; consumers
   decide whether to reconnect. Hardcoding policy would force
   it on every consumer.
+- **System trust store loading via `rustls-native-certs`.**
+  v0.1 ships `tls_config_from_pem_files` for the file-paths
+  case; system trust store ("trust whatever the OS already
+  trusts") is the natural shape for tools running in a
+  managed enterprise environment where certs come from an
+  internal CA already in the system bundle. Engineering
+  reason: `rustls-native-certs` is an additional dep
+  (additive but non-trivial) and the loader has platform-
+  specific failure modes (keychain access on macOS,
+  CertEnumCertificatesInStore on Windows) that need real
+  fixtures from each platform CI lane to pin behaviour.
+  Lands as an additional constructor
+  (`tls_config_from_native_certs`) when a consumer surfaces;
+  the trait surface stays unchanged.
+- **In-memory PEM loading (`tls_config_from_pem_strings`).**
+  Tools loading PEM material from environment variables,
+  secrets managers, or in-process generated bytes would
+  reach for this. Engineering reason: the parsing path
+  mirrors `tls_config_from_pem_files` (same `rustls-pemfile`
+  call against an `io::Cursor` instead of a `File`); landing
+  it without a consumer-shaped error type would force a
+  rename later. Tool-builder case: deployments that pull
+  certs from HashiCorp Vault / Kubernetes Secrets at startup.
+- **OCSP stapling support.** `rustls` exposes stapled OCSP
+  responses via `Connection::ocsp_response()` once available,
+  and a verifier can require staples to be present. v0.1
+  does not surface stapling on either the
+  `ServerCertVerifier` trait or the `TlsServerConfig` (no
+  per-connection staple supply for the acceptor side either).
+  Engineering reason: stapling-required deployments are a
+  niche with concrete policy choices (cache duration, must-
+  staple cert extension, fallback behaviour on missing
+  staple) that need a consumer to anchor. The trait is
+  additive when the time comes; v0.1 omits to keep the
+  verifier surface minimal.
+- **TLS 1.3 PSK / session resumption.** rustls 0.23+ supports
+  external PSK and resumption tickets; for long-running tool
+  builders maintaining many short-lived connections to the
+  same peer (e.g. a sampling probe that disconnects/reconnects),
+  PSK resumption skips the asymmetric handshake. Engineering
+  reason: rustls's resumption API is non-trivial (session
+  cache trait, ticket lifetime config, PSK identity hint)
+  and the ergonomic right-shape for a tool builder hasn't
+  been worked out. Out-of-domain alternative considered:
+  "use a long-lived `TlsDistConnection` and skip reconnect"
+  -- valid for steady-state RPC but doesn't help probes.
+  Lands when a consumer with the reconnect-loop shape
+  surfaces.
 
 ## Definition of done for v0.1
 
 - The `connect` entry point, `TlsListener::bind` / `accept`,
   `TlsDistConnection` (with `send`, `poll`, `peer`,
   `negotiated_flags`, `negotiated_tls_version`,
-  `negotiated_cipher_suite`, `close`, `Drop`),
-  `TlsConnectOptions`, `TlsAcceptOptions`, `TlsConfig`,
-  `TlsServerConfig`, `TlsMode`, the `ServerCertVerifier` and
+  `negotiated_cipher_suite`, `lifecycle_events`,
+  `pending_write_bytes`, `health_check`, `stats`, `close`,
+  `Drop`), `TlsDistConnectionStats`, `TlsConnectOptions`,
+  `TlsAcceptOptions`, `TlsConfig`, `TlsServerConfig`,
+  `TlsMode`, the `ServerCertVerifier` and
   `ClientCertVerifier` traits, `VerifyError`,
   `tls_config_from_pem_files`, `ConfigError`, and
   `TlsDistBlockingError` implemented per the surface above.
-  No `unsafe`, no `panic!` on user input, no `unwrap` in
-  non-test code.
+  Re-exports of `DistConnectionEvent`, `CloseReason`,
+  `TickConfig`, `TimeoutStage`, `AcceptDecision`,
+  `ClockSource`, and `AddressFamily` from
+  `rizer-erldist-blocking`. No `unsafe`, no `panic!` on user
+  input, no `unwrap` in non-test code.
 - `connect` performs EPMD lookup, TCP connect, TLS handshake
   (with optional `additional_verifier`), and the dist
   initiator handshake, returning a fully established
@@ -599,11 +763,15 @@ trigger for revisiting. Resolved questions are removed.
    rotation shape (rotate-all, drain-then-rotate, blue/green)
    and the right helper becomes visible.
 4. **PEM loading helper coverage.** v0.1 ships
-   `tls_config_from_pem_files` for the file-paths case.
-   Trigger: a consumer needs `rustls-native-certs` (system
-   trust store) or in-memory PEM-string loading; those land
-   as additional constructors (`tls_config_from_native_certs`,
-   `tls_config_from_pem_strings`) at that point.
+   `tls_config_from_pem_files` for the file-paths case. The
+   `tls_config_from_native_certs` and
+   `tls_config_from_pem_strings` constructors are tracked in
+   *Deferred (with engineering reason)* above. This entry
+   stays as an open question for *which* loader becomes the
+   default ergonomic recommendation; the answer depends on
+   consumer profiles we have not gathered yet (managed
+   enterprise -> native-certs; ephemeral CI -> PEM-strings;
+   classic operator -> file paths).
 5. **Iterator-return for `poll`.** v0.1 returns
    `Vec<DistEvent>`, matching the plaintext sibling. Trigger:
    warm-path benchmark shows the per-call allocation cost
@@ -611,9 +779,13 @@ trigger for revisiting. Resolved questions are removed.
 6. **TLS-side stats surface.** v0.1 exposes
    `negotiated_tls_version` and `negotiated_cipher_suite`
    accessors. A future `tls_stats() -> TlsStats` returning
-   bytes-encrypted, records-sent, renegotiations would help
-   long-running consumers diagnose slowdowns. Trigger:
-   `rizer-explorer` or `rizer-cluster` surfaces the need.
+   bytes-encrypted, records-sent, peer-cert-fingerprint
+   would help long-running consumers diagnose slowdowns and
+   confirm cert pinning. Trigger: `rizer-explorer` or
+   `rizer-cluster` surfaces the need. Note: TLS 1.3
+   forbids renegotiation, so a counter for that is
+   permanently zero for TLS 1.3-only deployments; the
+   stats surface omits it.
 
 ## Notes on design choices
 
