@@ -279,7 +279,7 @@ For deeper orientation (when designing or evaluating proposals):
    self-evident.
 6. `docs/by-design.md` for specific callouts.
 7. `docs/decisions/README.md` -> ADR index, then any ADRs
-   touching the area you are working on. ADRs 0001-0017 are the
+   touching the area you are working on. ADRs 0001-0021 are the
    current set; 0008 is the differential-testing / oracle
    discipline; 0009 amends ADR 0001's sibling clause to allow
    same-layer DAGs; 0010 amends ADR 0008 with the view-crate
@@ -292,7 +292,14 @@ For deeper orientation (when designing or evaluating proposals):
    identity types; 0015 ratifies deferred-with-trigger
    benchmarks at v0.1; 0016 amends ADR 0008 with the adapter-
    crate oracle carve-out; 0017 mandates the phase-9.5 BIF-
-   wrapper sans-io / -live split.
+   wrapper sans-io / -live split; 0018 standardises the
+   `probe()` convention for file-reading crates so format
+   detection is cheap and unambiguous; 0019 establishes the
+   canonical MFA identity type in rizer-symbols (consolidation
+   sweep under ADR 0011); 0020 adopts streaming resync iterators
+   for binary-framed trace crates; 0021 establishes
+   `rizer-dialect` as the consolidated language-dialect
+   rendering crate.
 8. `docs/design/00-overview.md` -> ecosystem vision, planned
    tiers; includes the future `erly-` / `rizer-` split
    direction (generic BEAM building blocks vs analysis-
