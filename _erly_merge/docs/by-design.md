@@ -697,3 +697,198 @@ the typed error with a "best-effort node, plus warning"
 projection. That would be a deliberate adapter-tier decision,
 not a format-tier decision. Earned-when: a concrete consumer
 asks for that recovery posture.
+
+## Why is `rizer-cover-live`'s default `AnchorPolicy::RequireAnchor`?
+
+Why does `rizer-cover-live` auto-clean its cover instrumentation
+when the consumer's anchor disconnects, when OTP's `cover` leaves
+instrumentation in place across test-runner death?
+
+**Answer.** Defensive-by-design for the consumer profile cover-
+live serves. OTP `cover` is invoked from a test runner that
+either succeeds, fails loudly, or is killed by a developer who
+will notice; leftover instrumentation is the developer's
+problem to clean up via `cover:stop/0`. Cover-live's consumer
+is a Rust-side service driving a live BEAM whose process model
+makes "did the controller actually die?" non-obvious from the
+peer; `RequireAnchor` ties instrumentation lifetime to the
+anchor, so a crashed controller cannot leave a peer permanently
+instrumented. Documented in `docs/crates/rizer-cover-live.md`
+Notes on design choices.
+
+## Why does `rizer-dist-pool` auto-reconnect when OTP's `net_kernel` does not?
+
+OTP's `net_kernel` is passive on connection drops -- the peer
+that wants the connection back must re-establish. Why does
+`rizer-dist-pool` auto-reconnect with a configurable policy?
+
+**Answer.** Production Rust services consuming the pool sit
+behind a libcluster-style robustness expectation: nodes come
+and go, the pool keeps the cluster view honest. OTP nodes are
+each other's peers and rely on the BEAM's own supervision tree
+to drive reconnection from the application layer; a Rust-side
+pool has no such supervision tree to lean on, so the reconnect
+loop lives in the pool itself. Configurable policy (backoff,
+max attempts, give-up) keeps the shape composable without
+hardcoding a single retry shape. Documented in
+`docs/crates/rizer-dist-pool.md` Notes on design choices.
+
+## Why is `rizer-cluster-fanout::partition_view` snapshot-based, not subscription-based?
+
+OTP exposes `net_kernel:monitor_nodes/1` for live partition
+notifications. Why does `partition_view` sample each node's
+`nodes()` and compute consensus from snapshots?
+
+**Answer.** `net_kernel:monitor_nodes/1` is a BEAM-process-side
+subscription -- the monitor delivers messages to a registered
+pid running inside the BEAM. We run outside the BEAM and have
+no synchronous subscription channel to plug into; the only
+primitive available to a Rust-side observer is a periodic
+`nodes()` poll. Snapshot consensus is therefore the right
+primitive for our position -- not a degraded approximation of
+subscription, but the honest shape of the question we can ask.
+Documented in `docs/crates/rizer-cluster-fanout.md` Notes on
+design choices.
+
+## Why does `rizer-anchor` use `monitor_node`, not link-to-controller?
+
+A natural way to bind a companion-side anchor to its Rust-side
+controller's lifetime is to link to the dist controller pid.
+Why does the anchor process call
+`erlang:monitor_node(LocalNode, true)` instead?
+
+**Answer.** The dist controller pid is `erts_internal`-flavored
+and the API for fetching it has changed shape across OTP
+versions; depending on it ties the anchor to undocumented
+internals. `erlang:monitor_node/2` is a public BIF with stable
+semantics: when the named node goes down, the monitoring
+process receives `{nodedown, Node}`. The anchor watches for
+the local node (its own node, named from the dist handshake)
+going down -- which happens exactly when the Rust-side
+controller drops the connection. Public BIF, stable semantics,
+no internals coupling. Documented in
+`docs/crates/rizer-anchor.md` Notes on design choices.
+
+## Why is `rizer-node`'s mailbox default `Unbounded`?
+
+A subscriber buffer that grows without bound looks dangerous.
+Why not default to drop-oldest, drop-newest, or a hard cap with
+backpressure?
+
+**Answer.** Unbounded matches OTP mailbox semantics. A real BEAM
+process's mailbox is unbounded; pressure propagates back to the
+sender via the TCP receive window, which eventually trips the
+peer's `busy_dist_port` mechanism and suspends the sending
+process. That is the contract dist peers expect from a `!`
+operation -- the message is delivered or the sender blocks.
+Drop-oldest and drop-newest both break this contract silently:
+the sender's `!` returns ok but the message vanishes, and the
+peer has no way to detect the loss. A hard cap with a typed
+error at the consumer is honest but does not match what OTP
+nodes negotiate over dist. The unbounded default keeps the
+contract; consumers who want a cap reach for a wrapped
+subscriber and accept the asymmetry consciously. Documented in
+`docs/crates/rizer-node.md` mailbox pressure section.
+
+## Why is `rizer-node`'s `GlobalStrategy::HonestStub` the default?
+
+`global` is OTP's distributed name registry. A Rust-side node
+could plausibly ignore the global protocol entirely. Why does
+`rizer-node` ship a stub that responds to `init_connect` at all?
+
+**Answer.** Ignoring the global protocol crashes the peer's
+`global_name_server`: the peer waits for our `init_connect`
+reply during the synchronization phase and times out into an
+error path that is not on its tested-path list. The honest-stub
+response -- immediate `in_sync` claiming zero registered names,
+then silently dropping the subsequent consensus phases -- is
+what a Rust-side node can truthfully claim. We serve no global
+names; we cannot vote in the consensus protocol because we do
+not implement it; saying so honestly via the protocol's own
+shape is the cooperative posture. Full global participation
+would require implementing the lock-and-resolve consensus
+protocol, which is out of scope. Documented in
+`docs/crates/rizer-node.md` Notes on design choices.
+
+## Why does `rizer-node`'s default `SpawnHandler` refuse with `system_limit`?
+
+When the default `SpawnHandler` refuses a SPAWN_REQUEST, why
+does it return `system_limit` and not the more familiar
+`noproc`?
+
+**Answer.** `noproc` is the wrong atom. It is what
+`gen_server:call` raises when you call a dead pid -- the
+caller-side "I cannot find a receiver" shape, not the
+receiver-side refuse shape. OTP's actual SPAWN_REPLY error
+atoms (per `erts/preloaded/src/erts_internal.erl` and the
+SPAWN_REPLY codec) are `badopt`, `system_limit`, and
+`argument_list_decode_failure`. Of those, `system_limit` is
+the closest match for "the receiver hit a self-imposed limit
+and is refusing" -- it is the atom an OTP node uses when its
+process table is full. Defaulting to `system_limit` keeps the
+refuse path on OTP's tested error path. Documented in
+`docs/crates/rizer-node.md` SPAWN_REPLY refuse semantics.
+
+## Why does `rizer-erldist-blocking` ship both `send` and `send_blocking`?
+
+Two send variants is more API surface than the apparent
+benefit. Why not pick one shape?
+
+**Answer.** Two distinct consumer profiles want different
+semantics for the same operation. An event-loop consumer (a
+Rust service driving many connections from a single thread)
+wants the non-blocking shape: `send` returns
+`Err(SendError::WouldBlock)` when the socket buffer is full so
+the consumer can yield and try again. A service consumer
+running a thread per connection wants the OTP-faithful shape:
+`send_blocking` suspends the caller until the bytes are
+written, mirroring what an Erlang process sees when its dist
+port goes busy. Collapsing to one shape loses the other; the
+two are call-site-readable (the name distinguishes them), and
+the cost of dual API is small -- a few extra lines of method
+plumbing. Documented in `docs/crates/rizer-erldist-blocking.md`
+Send semantics section.
+
+## Why does `rizer-rpc` expose explicit `cancel` when OTP uses implicit-via-expiry?
+
+OTP's `erpc:send_request` / `wait_response` model lets an
+abandoned request expire by reference. Why does `rizer-rpc`
+ship an explicit `cancel` method?
+
+**Answer.** Sans-io discipline. The state machine in
+`rizer-rpc` has no clock -- it cannot age out a pending request
+on its own because it does not own the passage of time. An
+explicit `cancel` is the correct primitive for a sans-io
+shape: it marks the pending entry as cancelled and ignores any
+subsequent reply, leaving lifecycle decisions to the consumer
+or its adapter. The OTP shape leans on the BEAM's monotonic
+clock and reference-timeout machinery, which we do not have
+access to from a sans-io tier. Explicit `cancel` also composes
+cleanly with any adapter -- a future `rizer-rpc-live` can
+synthesise the OTP shape by tying `cancel` to a timeout in
+its own runtime, but the underlying primitive stays clock-
+free. Documented in `docs/crates/rizer-rpc.md` Notes on design
+choices.
+
+## Why is `rizer-cluster` read-only at v0.1?
+
+Cluster operations like joining a peer, kicking a node, or
+forcing a connection are first-class in the BEAM operator's
+vocabulary (`net_kernel:connect_node/1`,
+`erlang:disconnect_node/1`). Why does `rizer-cluster` stop at
+read-only inspection and route mutation to a sibling
+`rizer-cluster-mutate` crate?
+
+**Answer.** Deliberate separation of concerns, not a tooling-
+only choice. Long-running Rust-side services that mutate
+cluster state -- deployment controllers driving rolling
+restarts, partition-aware caches reacting to topology changes,
+operators driving node lifecycle from a control plane -- are a
+distinct consumer profile from inspection tools. They want a
+focused crate that takes mutation seriously (retry policy,
+idempotency, lifecycle errors) rather than a kitchen-sink
+crate that mixes read and write surfaces. Keeping the read-
+only toolkit focused keeps its scope honest for inspector
+profiles too; the mutation sibling earns its own scope doc and
+its own discipline when it lands. Documented in
+`docs/crates/rizer-cluster.md` Out of domain section.
