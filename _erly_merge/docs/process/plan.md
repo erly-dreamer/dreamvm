@@ -34,24 +34,24 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Foundation buildout kickoff -- Wave 1, `rizer-erldist` atom-
-cache support.** First chunk of the cross-phase foundation
-buildout (see `docs/design/02-roadmap.md` "Foundation buildout").
-Per-direction atom cache header state under
-`DFLAG_DIST_HDR_ATOM_CACHE`: prime-2039 hash distribution, typed
-encode/decode of the header + reference / atom-text segments,
-verified against `erts/emulator/beam/external.c`. The sans-io
-codec lands in `rizer-erldist`; `rizer-erldist-blocking`
-adoption falls under the same wave but ships after.
-**DoD:** typed encode/decode + round-trip property tests;
-ADR-0008 differential oracle probe under
-`crates/xtask/oracles/rizer-erldist/atom-cache/` regenerated
-against the `mise.toml`-pinned BEAM; five workspace gates green;
-`rizer-erldist` scope-doc Status note tracking widening
-progress. Scope: `docs/crates/rizer-erldist.md`.
+**Wave 1, `rizer-erldist` SPAWN opcode family + typed handshake
+errors.** Second chunk of the foundation buildout's Wave 1.
+Adds the distributed-process-spawn dist control messages
+gated on `DFLAG_SPAWN`: `SPAWN_REQUEST` (29), `SPAWN_REQUEST_TT`
+(30), `SPAWN_REPLY` (31), `SPAWN_REPLY_TT` (32). Alongside,
+tighten the handshake error surface to the typed variants the
+widened scope doc declares (move catch-all `BadHandshakeMessage`
+usages onto specific variants where the wire shape uniquely
+identifies the failure). **DoD:** typed `DistMessage` variants
+for the four SPAWN opcodes with encode/decode + round-trip
+property tests; ADR-0008 oracle probe extended with at least
+one SPAWN scenario; handshake-error widening covered by unit
+tests asserting the new variants on malformed handshake frames;
+five workspace gates green plus `check-fixtures-compile` and
+`check-roadmap-status`; scope-doc Wave 1 sub-bullet updated.
+Scope: `docs/crates/rizer-erldist.md`.
 
-After atom-cache lands, the rest of Wave 1: SPAWN opcode family
-+ typed handshake errors on `rizer-erldist`; acceptor +
+After SPAWN lands, the remainder of Wave 1: acceptor +
 lifecycle stream + backpressure + clock + health + stats +
 send_blocking on `rizer-erldist-blocking`; `erpc_call` +
 `server_call` + direct `gen_server_call` + cancellation on
@@ -60,16 +60,24 @@ match the code.
 
 ## Last completed
 
-**Elixir-AST design pass.** Two scope docs land: `rizer-elixir-
-quoted` (Layer 3, source-text via rizer-source, structural-
-scanner discipline mirroring edoc/exdoc) and `rizer-elixir-dbgi`
-(Layer 2, `Term`-input format crate, sibling of rizer-erl-ast,
-differential oracle per ADR 0008, module + definition-level
-scope for v0.1). The earlier `rizer-elixir-ast` roadmap row
-split into two rows; phase-8 narrative rewritten to explain
-the split-by-consumer-profile cut and reference both scope
-docs. Diarizer's silent-Nil-substitution pattern is explicitly
-rejected in the dbgi scope doc per the resilience discipline.
+**`rizer-erldist` atom-cache (`DFLAG_DIST_HDR_ATOM_CACHE`)
+support.** First Wave 1 chunk lands as a three-commit chunk:
+prep-align of five scope-doc Status strings against the
+roadmap, then the atom-cache buildout (708-line `atom_cache.rs`
+codec, per-direction 2048-slot state, prime-2039 hash, four-bit
+nibble flag packing with LongAtoms at the post-ref nibble
+position, ADR-0008 oracle with `atom_cache_cold` / `_warm` /
+`_full` scenarios, `rizer-etf::Term::AtomCacheRef` variant
+with match-arm propagation across ten non-dist consumers),
+then a review-fix commit addressing three Concerns from the
+fresh-eyes review (replacing the speculative `SegmentMismatch`
+variant with the real-missing `InvalidAtomText`, adding
+error-path unit tests, strengthening the warm-cache oracle
+assertion to check `atom_cache_stats().inbound_hits > 0`, and
+deleting the dead `decode_term_with_cache_refs` in
+`rizer-etf`). Scope-doc Status: `anticipated (widened scope)`
+with Wave 1 sub-bullet; full ready flip waits for the rest of
+Wave 1.
 
 ## Up next
 
@@ -157,25 +165,11 @@ extensions, multi-OTP CI matrix) detailed in
 
 ## Recent discoveries
 
-- Atom cache (`DFLAG_DIST_HDR_ATOM_CACHE`) per-direction
-  unidirectional state confirmed against OTP source (`erts/
-  emulator/beam/external.c`, prime-2039 hash distribution);
-  planned wire-format shape matches.
-- `rizer-node` Mode C global participation chosen as
-  `HonestStub`: respond to `init_connect` with immediate
-  `in_sync` claiming zero names, drop subsequent phases
-  silently. Full `global` participation is a separate future
-  undertaking.
-- `rizer_companion` introduces a new artifact type to the
-  repo: an Erlang library, not a Rust crate. Lives at
-  `companion/rizer_companion/`. Required for `rizer-anchor`'s
-  cleanup-on-disconnect AND for `rizer-cluster`'s
-  `ets::first_keys` (key iteration peer-side without dragging
-  the table over the wire).
-- The buildout direction is forward: foundation hardening
-  flows into orchestration, fans into multi-node + TLS, then
-  node participation, then live-coverage capstone -- each
-  wave consumes what the prior wave landed.
+(empty -- distilled into memory + scope docs after the atom-
+cache chunk: atom-cache wire format encoded in
+`rizer-erldist::atom_cache`; `rizer-node` HonestStub / 
+`rizer_companion` Erlang-library artifact / buildout direction
+all live in their respective scope docs and roadmap.)
 
 ## Eventually
 
