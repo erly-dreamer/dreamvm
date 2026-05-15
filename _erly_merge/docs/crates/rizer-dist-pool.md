@@ -16,16 +16,22 @@ event emission, and a fan-out primitive that runs a per-node
 operation across every currently-healthy peer with per-target
 failure isolation.
 
-This is the gap a long-lived multi-peer consumer hits as soon
-as the single-connection `DistConnection` returned by
-`rizer-erldist-blocking::connect` is not enough: a tool talking
-to a cluster needs to maintain N connections, react to peers
-dropping out, retry on a sensible cadence, and broadcast a
-query across the survivors. None of that lives in the adapter
-(by design -- "Reconnection / retry policy" is permanently out
-of scope there) and none of it lives in `rizer-cluster` (whose
-job is the typed RPC verbs over a single `Adapter`). This crate
-is the missing connective tissue.
+This is the building block any long-running Rust process needs
+once it participates as a cluster peer against more than one
+BEAM node. The shape applies whether the process is an
+explorer-style debugging tool, a deployment controller, an
+observability daemon polling a fleet, a Rust-side
+distributed-cache participant, or a Rust-side OTP-application
+equivalent: each maintains N connections, has to react to
+peers dropping out, has to retry on a sensible cadence, and
+typically wants to broadcast a query across the survivors.
+None of that lives in the single-connection adapter (by
+design -- "Reconnection / retry policy" is permanently out of
+scope there) and none of it lives in `rizer-cluster` (whose
+job is the typed RPC verbs over a single `Adapter`). This
+crate is the missing connective tissue, with reconnect
+semantics shaped by what production libcluster-style services
+need rather than what a one-shot tool would accept.
 
 Shape: blocking and tick-driven. The pool spawns no threads;
 the consumer drives state via `tick(timeout)` from whichever
@@ -161,10 +167,10 @@ no-jitter case.
 delays use `ExponentialBackoff { multiplier: 1.0, ... }`.
 
 `max_attempts: None` retries forever. There is no
-"sensible default" here -- a long-lived agent typically wants
-forever (the cluster will eventually come back); a one-shot
-tool typically wants a small bound (fail fast and report).
-Consumers pick deliberately.
+"sensible default" here -- a long-running service typically
+wants forever (the cluster will eventually come back); a
+one-shot tool typically wants a small bound (fail fast and
+report). Consumers pick deliberately.
 
 ### Connector closure (not a trait)
 
@@ -201,9 +207,10 @@ adapter; otherwise drive `tick` internally until the peer is
 `Up`, the configured reconnect attempts are exhausted, or the
 internal deadline elapses. The deadline matches the connector's
 own timeout knob (the pool does not impose a second one). For
-an event-loop-shaped consumer (the explorer, a cluster
-controller), `get` plus `add_peer` plus `tick` is the natural
-pattern; `get_or_connect` is for one-shot tools.
+an event-loop-shaped consumer (a cluster controller, an
+observability daemon, an explorer), `get` plus `add_peer` plus
+`tick` is the natural pattern; `get_or_connect` is for
+imperative call sites and one-shot tools.
 
 ### `add_peer` / `remove_peer`
 
@@ -567,10 +574,13 @@ trigger for revisiting.
    (with internal timeouts). Trigger: a consumer surfaces a
    connector whose own latency profile is awkward.
 7. **Per-peer reconnect policy.** `PoolConfig::reconnect`
-   is one policy for the whole pool. A long-lived agent
+   is one policy for the whole pool. A long-running service
    talking to a heterogeneous cluster may want
    "critical-peer = retry forever, scratch-peer = give up
-   after 3" semantics. The natural shape is an
+   after 3" semantics, and this is one of the more salient
+   gaps once production services are the audience -- a
+   tier-1 peer and an optional sidecar peer rarely warrant
+   the same backoff. The natural shape is an
    `add_peer_with_policy(NodeName, ReconnectPolicy)` builder
    plus a per-peer override that falls back to the pool
    default. Not earned at v0.1; the global-policy shape
@@ -616,9 +626,29 @@ trigger for revisiting.
 
 ## Notes on design choices
 
-Four load-bearing decisions, surfaced because the alternatives
+Five load-bearing decisions, surfaced because the alternatives
 are tempting:
 
+- **Auto-reconnect, not OTP `net_kernel` semantics.** OTP's
+  `net_kernel` does *not* auto-reconnect dist connections: once
+  a peer is gone it is gone, and the surviving node expects the
+  peer (or an operator) to re-establish the link. That is the
+  right posture for a BEAM node, where every node is itself a
+  full participant capable of initiating a connect, and where
+  `global` / `pg` already own the membership state machine. It
+  is the *wrong* posture for a long-running Rust-side service
+  that needs to stay paired with a known fleet across transient
+  network blips and rolling restarts. The auto-reconnect plus
+  `ReconnectPolicy` shape here is the libcluster-style
+  production primitive (its `Strategy` modules wrap
+  reconnection-on-disappearance around `net_kernel` for exactly
+  this reason); we surface it as a first-class option rather
+  than forcing every consumer to rebuild it. This is a tooling-
+  side improvement on raw OTP semantics for production use, not
+  a divergence from OTP that ignores the BEAM contract -- the
+  underlying `DistConnection` honours the same handshake,
+  ticktime, and disconnect protocol; only the *policy of what
+  to do once disconnected* differs.
 - **Closure-based connector, not a typed `PoolConnector`
   trait.** The closure captures whatever per-adapter config
   the consumer needs without forcing every adapter's config
@@ -659,6 +689,8 @@ small process around it; the toolbox primitive stays neutral.
 
 The `(NodeName, Adapter)` map is the canonical cluster-pool
 shape across the BEAM ecosystem; this crate is rizer's
-expression of it for tool builders writing the next generation
-of cluster tools (explorers, deployment systems, observability
-agents) in Rust.
+expression of it for any long-running Rust-side service or
+tool that participates as a BEAM cluster peer -- explorers,
+deployment systems, observability daemons, distributed-cache
+participants, and Rust-side OTP-application equivalents all
+reach for the same primitive.

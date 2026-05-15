@@ -21,16 +21,25 @@ the load-bearing property: a misbehaving peer does not poison
 the survey, it lands in `FleetResult::failures` while the rest
 of the peers continue.
 
-This is the crate that fills the multi-node gap
-`rizer-cluster`'s scope doc explicitly defers. The
-`rizer-cluster.md` *Out of domain* section names
-"Distributed-Erlang-cluster operations" and routes them to
-sibling crates with their own scope. The multicall / sbcast /
-abcast shape -- one query, every peer, collect outcomes --
-belongs above `rizer-cluster`, not inside it; cluster stays
-sans-io and single-adapter, and this crate is the
-multi-adapter composition that runs cluster's verbs against
-every peer the pool currently knows.
+Fan-out across a known peer set is a primitive any cluster-
+wide Rust service needs, not specifically an observability
+concern. A Rust-side distributed cache invalidating keys on
+every peer, an orchestration controller broadcasting a config
+change, a deployment tool gathering per-node version
+fingerprints, a health-aggregation daemon, an explorer
+debugging a misbehaving cluster, or a Rust-side
+OTP-application equivalent fanning a query across siblings all
+want the same shape: one logical operation, every healthy
+peer, per-target failure isolation, structured outcomes. This
+is the crate that fills the multi-node gap `rizer-cluster`'s
+scope doc explicitly defers. The `rizer-cluster.md` *Out of
+domain* section names "Distributed-Erlang-cluster operations"
+and routes them to sibling crates with their own scope. The
+multicall / sbcast / abcast shape -- one query, every peer,
+collect outcomes -- belongs above `rizer-cluster`, not inside
+it; cluster stays sans-io and single-adapter, and this crate
+is the multi-adapter composition that runs cluster's verbs
+against every peer the pool currently knows.
 
 Shape: blocking, generic over `rizer_erldist::Adapter`,
 sequential at v0.1. Each `FleetSession` borrows a mutable
@@ -221,11 +230,16 @@ named entries on the public surface:
   view. Useful as a building block for partition diagnostics;
   consumers usually go straight to `partition_view` instead.
 - **`health_fingerprints`** -- gathers `process_count + memory.total
-  + run_queue` from every node in one pass. The fingerprint
-  shape is small enough to log per-tick during an event-loop
-  driver, big enough to spot a sick peer at a glance. v0.1
-  shape is a fixed three-field struct (plus the captured-at
-  timestamp); a richer configurable variant
+  + run_queue` from every node in one pass. A building block
+  for general cluster-health awareness: small enough to log
+  per-tick during an event-loop driver, big enough to spot a
+  sick peer at a glance. The default four axes (the three
+  counters plus the captured-at timestamp) give every consumer
+  a baseline "is the fleet OK" signal; production services
+  compose this with their own health metrics, SLO budgets, or
+  alerting thresholds rather than relying on the fingerprint
+  as the only health signal. v0.1 shape is a fixed three-field
+  struct (plus the timestamp); a richer configurable variant
   (`HealthFingerprintConfig` selecting from `port_count`,
   `atom_count`, `binary_memory`, `gc_count`,
   `last_gc_at`-equivalent, `scheduler_wall_time`) is a focused
@@ -242,7 +256,26 @@ named entries on the public surface:
   disagreement pairs `(node, observer)` where `observer` does
   not see `node`. v0.1 considers only peers currently in
   `PeerState::Up`; nodes that are named in the pool but not
-  connected do not participate (see Open question 4).
+  connected do not participate (see Open question 4). The
+  audience is any service that needs to detect split-brain
+  scenarios -- a controller that should refuse to commit
+  during a partition, a cache that wants to drop stale
+  shards, a deployment tool that should not roll out into a
+  half-isolated fleet, or a debugging session inspecting
+  cluster health.
+
+  **Snapshot vs subscription, and why.** OTP exposes
+  membership changes through `net_kernel:monitor_nodes/1`, a
+  synchronous subscription that delivers `nodeup` /
+  `nodedown` messages into a subscriber process running
+  *inside* the BEAM. We run outside the BEAM, so we cannot
+  hold that subscription synchronously; the v0.1 surface is
+  snapshot-based instead, polling every peer's `nodes()` on
+  demand. Services or tools that want event-driven detection
+  subscribe to `rizer-dist-pool`'s `PoolEvent` stream and
+  synthesise membership transitions from the
+  `PeerUp` / `PeerDown` flow; `partition_view` is the
+  point-in-time consensus computation layered on top.
 
   **Hidden-node caveat.** `erlang:nodes()` returns only
   *visible* nodes by default; nodes started with `-hidden`
@@ -256,17 +289,19 @@ named entries on the public surface:
   helper is a focused future addition if a consumer surfaces
   the need.
 
-  **Comparison to libcluster / Nervous.** Production cluster-
-  debugging tools tend to use one of three approaches: ETS-
-  table-backed gossip (libcluster's strategy modules),
-  consensus-set computation against `nodes()` (Nervous,
-  observer's "Nodes" tab), or external coordination (etcd /
-  Consul). The fan-out crate sits in the second bucket and
-  matches the observer-tab posture: trust the fleet's own
-  view, surface disagreements as data, do not pretend to be a
-  membership authority. The pool's `PeerState::Up` set is the
-  ground truth for what counts as "participating"; the rest is
-  diagnostics.
+  **Comparison to libcluster / Nervous.** Cluster-membership
+  systems tend to use one of three approaches: ETS-table-
+  backed gossip (libcluster's strategy modules), consensus-
+  set computation against `nodes()` (Nervous, observer's
+  "Nodes" tab), or external coordination (etcd / Consul). The
+  fan-out crate sits in the second bucket and matches the
+  observer-tab posture: trust the fleet's own view, surface
+  disagreements as data, do not pretend to be a membership
+  authority. The pool's `PeerState::Up` set is the ground
+  truth for what counts as "participating"; the rest is
+  diagnostics. Services that *do* need an authoritative
+  membership decision compose this signal with their own
+  quorum / fencing logic on top.
 
 ## Out of scope
 
