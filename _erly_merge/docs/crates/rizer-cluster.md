@@ -5,8 +5,9 @@ Release: v0.1
 Layer: 6 (see xtask layer map)
 Dependencies: `rizer-symbols`, `rizer-etf`, `rizer-rpc`,
 `rizer-erldist`; `rizer-app-runtime`, `rizer-process-info`,
-`rizer-system-info` for verbs that delegate their wire shape to a
-sibling sans-io codec crate (per ADR 0017).
+`rizer-system-info`, `rizer-net-kernel`, `rizer-global` for
+verbs that delegate their wire shape to a sibling sans-io codec
+crate (per ADR 0017).
 
 ## What this crate is
 
@@ -186,17 +187,23 @@ use either an atom name or the reference table id).
 `size`, `memory`, `owner`, `protection`, `keypos`,
 `heir`, `read_concurrency`, `write_concurrency`, `compressed`.
 
-`first_keys` emits a `cluster_first_keys` MFA call to a small
-helper module the consumer must arrange to be present on the
-remote node. **This call is deferred** (see Open question 1):
-v0.1 ships only `all` and `info`; key-iteration lands when the
-helper-module deployment story is settled. Callers who need
-keys today use `rizer-rpc` directly with `ets:first/1` /
-`ets:next/2`.
+`first_keys` calls `rizer_companion:ets_first_keys(Table, Max)`
+on the peer (the same `rizer_companion` library `rizer-anchor`
+installs; see that crate's scope doc for the operator-deployment
+story). Reply shape is `{ok, [Key]} | {error, Reason}`. The
+call requires `rizer_companion` on the peer's code path; absence
+surfaces as `ClusterError::CompanionRequired` (returned at the
+build step when an upfront `code:which/1` probe is used) or as
+a `BadReply` carrying the OTP `undef` error term when the call
+is issued blind. Operator deployment of `rizer_companion`
+mirrors the `rizer-anchor` story exactly.
 
-The roadmap's "dump structure (not contents necessarily)" is
-honoured at v0.1 by exposing `info` only; row-level access
-returns later if the explorer needs it.
+Callers who only want chatty key-by-key iteration without the
+companion library can still drop down to `rizer-rpc` and pair
+`ets:first/1` with `ets:next/2`. The crate's `first_keys`
+verb is the bounded "give me up to `max` keys in one round
+trip" shape; row-level value access remains deferred (see
+Out of scope).
 
 ### `system` submodule
 
@@ -255,6 +262,15 @@ impl<'a, A: Adapter> Session<'a, A> {
     pub fn process_list(&mut self, timeout: Duration) -> Result<Vec<Pid>, SessionError<A::Error>>;
     pub fn process_info(&mut self, pid: Pid, keys: ProcessInfoKeys, timeout: Duration) -> Result<ProcessInfo, SessionError<A::Error>>;
     // ... one method per submodule entry point ...
+
+    // net_kernel / global delegation (sans-io codec siblings;
+    // ADR 0017). Each method builds the RPC via the sibling's
+    // `encode_*_call` and parses the reply via its `parse_*_reply`.
+    pub fn net_kernel_state(&mut self, timeout: Duration) -> Result<rizer_net_kernel::DistState, SessionError<A::Error>>;
+    pub fn peer_node_name(&mut self, timeout: Duration) -> Result<Atom, SessionError<A::Error>>;
+    pub fn net_ticktime(&mut self, timeout: Duration) -> Result<rizer_net_kernel::NetTicktime, SessionError<A::Error>>;
+    pub fn globally_registered_names(&mut self, timeout: Duration) -> Result<Vec<Term>, SessionError<A::Error>>;
+    pub fn whereis_globally(&mut self, name: Term, timeout: Duration) -> Result<Option<Pid>, SessionError<A::Error>>;
 }
 ```
 
@@ -270,12 +286,56 @@ without pulling in `rizer-erldist-blocking`'s I/O machinery.
 dance into one call. This is what tools that don't need to
 multiplex non-RPC work over the same connection use.
 
+### net_kernel / global delegation
+
+Five `Session` methods cover the distribution-layer and
+global-registry queries by delegating their wire shape to
+`rizer-net-kernel` and `rizer-global` (both sans-io codec
+crates at layer 4, per ADR 0017). Cluster owns the typed
+session-level entry point; the codec siblings own the
+RPC envelope encoding and reply parsing. No new I/O surface
+is added at this tier.
+
+References:
+
+- `~/github/erlang/otp/lib/kernel/src/net_kernel.erl`:
+  - `nodename/0` declaration line 282; handler lines 1242-1243.
+  - `get_state/0` spec lines 324-327; function lines 328-339;
+    `since => OTP 25.0` annotation line 323.
+  - `get_net_ticktime/0` spec lines 462-464; function lines
+    465-466; `ticktime_res/1` helper lines 680-682.
+- `~/github/erlang/otp/lib/kernel/src/global.erl`:
+  - `whereis_name/1` spec lines 380-383.
+  - `registered_names/0` spec lines 530-535.
+
+The method bodies are thin: build the envelope via the codec
+sibling, hand the `DistMessage` to the adapter, poll the
+`Rpc`, then parse the reply via the codec sibling. Cluster's
+`SessionError` wraps the codec's typed parse error in the
+existing `BadReply` arm so the surface stays uniform with the
+rest of the session methods. No type-shape duplication; the
+canonical `DistState`, `NetTicktime`, and the
+`registered_names` / `whereis_name` reply types live in the
+codec crates.
+
+The session methods stay single-peer because that is what
+`Session` already wraps. Multi-node fan-out of these same
+queries (e.g. "give me every node's `net_kernel:get_state/0`
+view in parallel") lives in `rizer-cluster-fanout`; see that
+crate's scope doc.
+
 ### `ClusterError` / `SessionError`
 
 ```text
 pub enum ClusterError {
     InvalidArgument { reason: &'static str },
     Encode { source: rizer_rpc::RpcEncodeError },
+    /// `rizer_companion` library is not on the peer's code
+    /// path. Returned by verbs that depend on it (currently
+    /// `ets::first_keys`) when an upfront `code:which/1`
+    /// probe is used. Same operator-deployment story as
+    /// `rizer-anchor`.
+    CompanionRequired,
 }
 
 pub enum SessionError<E> {
@@ -305,9 +365,13 @@ messages do not embed entire decoded terms.
 - **Anything requiring code load on the remote node.** The
   roadmap is explicit: cluster work is read-only at this
   stage. Loading helper modules to enable richer queries is
-  HCR-safety territory and waits for that phase. (`first_keys`
-  in the `ets` submodule is the boundary case; deferred -- see
-  Out of scope / Deferred.)
+  HCR-safety territory and waits for that phase. The one
+  exception is `rizer_companion`, an operator-deployed
+  library this crate (and `rizer-anchor`) calls into via
+  RPC for the few verbs that cannot be expressed against
+  stock OTP BIFs (`ets::first_keys`). The companion is
+  pre-installed by the operator on peer nodes; this crate
+  does not load it.
 - **Bytecode-level introspection.** `code:get_object_code/1`
   and `beam_lib`-equivalent on the remote node is a separate
   concern that uses `rizer-beam-format` + a different RPC
@@ -317,12 +381,21 @@ messages do not embed entire decoded terms.
   read-only by design. A `rizer-cluster-mutate` sibling crate
   is a focused crate with clear shape; it ships when its scope
   doc is nailed down, not on consumer demand.
-- **Distributed Erlang-cluster operations** that need pre-set
-  up infrastructure: `global` registry queries,
-  `pg`/`pg2` group membership, `mnesia` table introspection.
-  Each is a separate-crate sized concern (`rizer-cluster-
-  global`, `rizer-cluster-mnesia`, ...) with its own scope
-  doc.
+- **Distributed Erlang-cluster operations** beyond what the
+  codec siblings already cover. `global` registry queries
+  and `net_kernel` state are now in scope via the
+  `rizer-global` and `rizer-net-kernel` codec sibling
+  delegation (see *net_kernel / global delegation* above);
+  `pg`/`pg2` group membership and `mnesia` table introspection
+  remain separate-crate concerns (`rizer-cluster-pg`,
+  `rizer-cluster-mnesia`, ...) with their own scope docs.
+- **Multi-node fan-out and pool management.** Driving the
+  same cluster verb across N peers in parallel with per-target
+  failure isolation lives in `rizer-cluster-fanout` (the
+  dedicated multi-adapter composition crate). Peer-connection
+  pooling and reconnect lifecycle live in `rizer-dist-pool`.
+  This crate stays single-adapter and single-peer; see the
+  scope docs for the composition shape.
 - **Salsa, async runtimes, logging.** Sans-io per ADR 0002;
   consumers pick their adapter. `rizer-cluster-salsa` (an
   incremental-cache layer over cluster queries) is a focused
@@ -343,15 +416,6 @@ messages do not embed entire decoded terms.
   `(DistMessage, ReplyParser)` triple shape. The
   `rizer-trace-live` scope doc owns the design (recipe
   builder, ip-port tracer, lifecycle).
-- **`ets::first_keys` and key iteration.** Tool-builder test:
-  an explorer that wants ETS key dumps would expect this.
-  Engineering reason: the simplest implementation requires a
-  helper module to be present on the remote node (the
-  `ets:first/1` + `ets:next/2` pair issued one-by-one is too
-  chatty to be useful for non-trivial tables). Helper-module
-  deployment is an explicit no-go for v0.1 (read-only). Lands
-  when the helper-module-deployment story is settled (likely
-  alongside HCR-safety primitives).
 - **Per-process `messages` decode.** Tool-builder test: an
   inspector that wants to see the actual mailbox contents.
   Engineering reason: the mailbox can be unboundedly large and
@@ -372,8 +436,12 @@ messages do not embed entire decoded terms.
 ## Definition of done for v0.1
 
 - The `process`, `app`, `ets`, `system` submodules implemented
-  per the surface above. No `unsafe`, no `panic!` on user
-  input, no `unwrap` outside tests.
+  per the surface above, including `ets::first_keys` against
+  the `rizer_companion` library. The five `Session` methods
+  that delegate to `rizer-net-kernel` and `rizer-global` are
+  implemented and re-export the codec siblings' typed reply
+  shapes verbatim. No `unsafe`, no `panic!` on user input,
+  no `unwrap` outside tests.
 - `Session` ergonomics layer re-exports the `Adapter` trait
   from `rizer-erldist`; the canonical
   `impl Adapter for rizer_erldist_blocking::DistConnection`
@@ -386,10 +454,21 @@ messages do not embed entire decoded terms.
   per the adapter-cadence convention. Spins up `epmd` + an
   OTP node, performs every v0.1 verb against it, asserts
   structural shape. Mirrors the
-  `rizer-erldist-blocking::tests::realotp` pattern.
+  `rizer-erldist-blocking::tests::realotp` pattern. The
+  `OtpFixture` for the `ets::first_keys` and (when present)
+  companion-gated verb tests installs `rizer_companion` on
+  the peer's code path; the
+  `Session::net_kernel_state` / `peer_node_name` /
+  `net_ticktime` / `globally_registered_names` /
+  `whereis_globally` methods are exercised against the live
+  node and asserted on structural shape.
 - Unit tests with constructed reply terms covering: every
   parser's happy path; every `ReplyParseError` variant; every
-  `ClusterError` variant.
+  `ClusterError` variant (including `CompanionRequired`). The
+  net_kernel / global delegation methods are covered at the
+  session level by mock-adapter tests that round-trip
+  representative reply shapes through the codec siblings'
+  parsers.
 - Layer 6 entry in `crates/xtask/src/main.rs::layer_map`
   (depends on `rizer-symbols`, `rizer-etf`, `rizer-rpc`). All
   five gates green.
@@ -443,17 +522,22 @@ messages do not embed entire decoded terms.
 
 Sans-io per ADR 0002. Pure data + parsers. `Send + Sync +
 'static`. Std-only at the public surface plus `rizer-symbols`,
-`rizer-etf`, `rizer-rpc`, and `rizer-erldist` (for the
-`Adapter` trait and the `DistMessage` / `DistEvent` types).
-The canonical `impl Adapter for DistConnection` lives in
-`rizer-erldist-blocking`; consumers wanting that wiring add
-the crate as their own dep. Cluster itself stays
-runtime-agnostic at the trait level.
+`rizer-etf`, `rizer-rpc`, `rizer-erldist` (for the `Adapter`
+trait and the `DistMessage` / `DistEvent` types), and the
+sans-io codec siblings `rizer-app-runtime`, `rizer-process-
+info`, `rizer-system-info`, `rizer-net-kernel`, and
+`rizer-global`. The canonical `impl Adapter for
+DistConnection` lives in `rizer-erldist-blocking`; consumers
+wanting that wiring add the crate as their own dep. Cluster
+itself stays runtime-agnostic at the trait level. Nothing in
+the dependency closure transitively pulls
+`rizer-erldist-blocking` in.
 
 ## Open questions
 
-1. **`first_keys` helper module.** Deferred. See Out of scope.
-   Trigger: HCR-safety helper-module-deployment story.
+1. ~~**`first_keys` helper module.**~~ *Resolved: now in
+   scope via `rizer_companion:ets_first_keys/2`. Same
+   operator-deployment story as `rizer-anchor`.*
 2. **Trace event streaming.** Deferred. See Out of scope.
    Trigger: `rizer-explorer` surfaces the need.
 3. **`Session::supervision_tree` walk strategy.** v0.1 walks
@@ -461,7 +545,9 @@ runtime-agnostic at the trait level.
    `supervisor:which_children/1` per node. A cluster with
    thousands of supervisors is slow under that pattern. A
    batched variant (single RPC running the full walk via a
-   helper module) lands with the same trigger as Open Q1.
+   companion-side helper) is a candidate follow-on once the
+   walk surfaces as a real bottleneck under
+   `rizer-explorer` workloads.
 4. **`Adapter` trait shape for async adapters.** The trait
    (now living in `rizer-erldist`) takes `&mut self`,
    mirroring the canonical
@@ -496,6 +582,12 @@ runtime-agnostic at the trait level.
    (sans-io codec + `-live`), `cluster::ets` joins the same
    delegation pattern and consolidates the type duplication.
    Until then, the local types stand.
+9. ~~**net_kernel / global session-level delegation.**~~
+   *Resolved: `rizer-net-kernel` and `rizer-global` ship as
+   ADR-0017 sans-io codec pairs; cluster's `Session` adds
+   `net_kernel_state` / `peer_node_name` / `net_ticktime` /
+   `globally_registered_names` / `whereis_globally` that
+   delegate the wire shape to those codecs.*
 
 ## Notes on design choices
 

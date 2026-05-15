@@ -42,9 +42,14 @@ to drive bytes through it.
 A `DistConnection` value that owns the post-handshake `TcpStream`
 plus the `Connection` state machine, a `connect` initiator
 function that performs the EPMD lookup, TCP connect, and
-handshake exchange in one call, and a small `TickConfig` for
-keepalive parameters. Acceptor (inbound) flow is **out of
-scope** for v0.1 -- see the Out-of-scope section.
+handshake exchange in one call, a `DistListener` value plus a
+`bind` constructor that mirrors `connect` for the acceptor
+direction, a lifecycle event stream exposing handshake / tick /
+backpressure / close transitions, proactive backpressure
+surfaces with configurable thresholds, a pluggable `ClockSource`
+for tick-timer testing, a `health_check` round-trip probe, and a
+`DistConnectionStats` counters accessor. A small `TickConfig`
+holds keepalive plus backpressure-threshold parameters.
 
 ### Entry points
 
@@ -65,6 +70,19 @@ impl DistConnection {
     pub fn negotiated_flags(&self) -> DFlags;
     pub fn close(self) -> Result<(), DistBlockingError>;
     pub fn into_inner(self) -> (TcpStream, Connection);
+
+    /// Drains lifecycle events accumulated since the previous call.
+    /// Independent of `poll`'s protocol-event stream.
+    pub fn lifecycle_events(&mut self) -> Vec<DistConnectionEvent>;
+    /// Current pending-write buffer occupancy. Pairs with the
+    /// backpressure lifecycle events for proactive flow control.
+    pub fn pending_write_bytes(&self) -> usize;
+    /// Round-trip probe. Encodes an `erlang:node()` RPC via the
+    /// canonical rex path and waits for the reply. Returns the
+    /// observed RTT on success.
+    pub fn health_check(&mut self, timeout: Duration) -> Result<Duration, DistBlockingError>;
+    /// Snapshot of cumulative connection counters.
+    pub fn stats(&self) -> DistConnectionStats;
 }
 
 impl Drop for DistConnection { /* graceful shutdown */ }
@@ -133,6 +151,77 @@ consumes that framing internally, so the adapter just reads a
 chunk and feeds it through. Read chunks are bounded
 (`max(64, peek_size)` bytes per syscall; the buffer reuses).
 
+### Acceptor: `DistListener`
+
+`DistListener` owns a `TcpListener` plus the acceptor
+configuration. `DistListener::bind` registers the listening
+port with EPMD via `rizer-epmd-blocking::register_node`.
+`DistListener::accept` blocks waiting for an inbound connection,
+drives the acceptor handshake to completion, and returns a
+fully-established `DistConnection` ready for `send` / `poll` --
+indistinguishable from one produced by `connect`.
+
+```text
+pub fn bind(
+    addr: SocketAddr,
+    local: HandshakeIdentity,
+    cookie: String,
+    options: AcceptOptions,
+) -> Result<DistListener, DistBlockingError>;
+
+pub struct DistListener { /* opaque */ }
+
+impl DistListener {
+    pub fn accept(&mut self) -> Result<DistConnection, DistBlockingError>;
+    pub fn accept_with_timeout(&mut self, timeout: Duration) -> Result<DistConnection, DistBlockingError>;
+    pub fn local_addr(&self) -> SocketAddr;
+    pub fn epmd_registered_port(&self) -> u16;
+    /// Optional consumer hook to accept / reject by peer
+    /// `NodeName` before the cookie challenge.
+    pub fn set_accept_predicate(&mut self, predicate: Box<dyn Fn(&NodeName) -> AcceptDecision + Send + Sync>);
+}
+
+pub struct AcceptOptions {
+    pub epmd: rizer_epmd_blocking::ConnectOptions,
+    pub handshake_timeout: Duration,
+    pub tick: TickConfig,
+    pub max_simultaneous_handshakes: u32,           // bounded; default 16
+}
+
+pub enum AcceptDecision {
+    Accept,                                         // send status = ok
+    Refuse,                                         // send status = nok
+    AllowSimultaneous,                              // send status = ok_simultaneous
+    NotAllowed,                                     // send status = not_allowed
+}
+```
+
+The acceptor flow mirrors `connect`: the same handshake state
+machine driven in the acceptor direction (per
+`dist_util.erl::handshake_other_started` at
+`lib/kernel/src/dist_util.erl:202`), the same `DistConnection`
+emerges, the same `Adapter` impl applies. The state-machine
+sequence is `recv_name` (line 209), `send_status` (line 228),
+`send_challenge` (line 228, detail 711-723),
+`recv_challenge_reply` (line 236, detail 987-1009), then
+`send_challenge_ack` (line 241, detail 731-734). Flag negotiation
+is symmetric with the outbound direction.
+
+Status selection follows `mark_pending`
+(`dist_util.erl:224-366`): `Accept` -> `ok`,
+`AllowSimultaneous` -> `ok_simultaneous` (used to break
+simultaneous-connect races), `Refuse` -> `nok`, `NotAllowed` ->
+`not_allowed`. Dynamic-node `named` status is handled internally
+when the local identity is a dynamic node; consumers do not
+select it directly. The default predicate returns `Accept`.
+
+`max_simultaneous_handshakes` bounds the in-flight handshake
+count so a flood of incoming connections cannot exhaust the
+listener's working memory; reaching the cap surfaces as
+`DistBlockingError::TooManyPendingHandshakes` from `accept`. The
+bound is a correctness ceiling (per stewardship resilience), not
+a DoS-hardening knob.
+
 ### `DistConnection::send`
 
 Encodes `msg` via `Connection::send`, queues the resulting
@@ -147,6 +236,20 @@ The internal write buffer is bounded by
 Exceeding it returns
 `DistBlockingError::WriteBufferFull { pending_bytes }`. This
 prevents an unconstrained queue when a peer slows down.
+
+Proactive backpressure surfaces ride on the lifecycle event
+stream (see *Lifecycle event stream* below). When the pending-
+write buffer crosses `backpressure_warn_pct` (default 50%) of
+`max_pending_writes_bytes` on its way up, a
+`DistConnectionEvent::BackpressureWarning { pending_bytes,
+threshold }` is queued. When it falls back below
+`backpressure_recover_pct` (default 25%), a
+`DistConnectionEvent::BackpressureRecovered` is queued. The two
+thresholds use a hysteresis gap so a connection oscillating
+around one watermark does not produce an event storm. Consumers
+that care to throttle their `send` rate read the lifecycle
+stream and watch `pending_write_bytes()`; consumers that prefer
+the after-the-fact error continue to receive `WriteBufferFull`.
 
 ### `DistConnection::poll`
 
@@ -177,11 +280,15 @@ The tick deadline tracking owns two timestamps:
 - `last_read_at: Instant` -- bumped on every successful
   decoded inbound event (or tick). If
   `now - last_read_at > net_ticktime` (default 60 s), the
-  peer is considered dead. `poll` emits a synthetic
-  `DistEvent::PeerNotResponding` (a new event variant
-  added by this adapter? *no* -- see Open question 1: we
-  return `Err(DistBlockingError::PeerNotResponding)` to keep
-  the state-machine event surface unmodified).
+  peer is considered dead. The adapter surfaces this in two
+  shapes for either consumer style: it queues a
+  `DistConnectionEvent::PeerNotResponding` on the lifecycle
+  stream *and* returns
+  `Err(DistBlockingError::PeerNotResponding)` from the current
+  `poll` call. The error preserves the original break-out-of-
+  the-loop ergonomic; the lifecycle event lets consumers driving
+  the connection from a multi-source event loop observe the
+  transition without rewriting their error-handling path.
 
 `tick_interval = options.tick.net_ticktime /
 options.tick.tick_intensity` (default 60s / 4 = 15s),
@@ -218,6 +325,13 @@ pub struct TickConfig {
     pub tick_intensity: u32,               // default 4 (so tick every 15 s)
     pub poll_interval: Duration,           // default 1 s (inner-read timeout cap)
     pub max_pending_writes_bytes: usize,   // default 16 MiB
+    pub backpressure_warn_pct: u8,         // default 50; warning fires above this %
+    pub backpressure_recover_pct: u8,      // default 25; recovery fires below this %
+    pub clock_source: Option<Arc<dyn ClockSource>>, // default None (uses Instant::now)
+}
+
+pub trait ClockSource: Send + Sync {
+    fn now(&self) -> Instant;
 }
 ```
 
@@ -233,6 +347,124 @@ defaults. `tick_intensity` must be in `4..=1000` per
 `dist_util.erl`'s spec; values outside the range surface as
 `DistBlockingError::InvalidTickConfig` from `connect`.
 
+`backpressure_warn_pct` must be in `1..=99` and strictly greater
+than `backpressure_recover_pct`; misordering surfaces as
+`DistBlockingError::InvalidTickConfig`. The hysteresis gap
+prevents event flapping near a single watermark.
+
+`clock_source` is the pluggable time source. The default `None`
+falls back to `Instant::now()`. A `Some(Arc<dyn ClockSource>)`
+routes every tick-deadline and backpressure-timestamp read
+through the supplied source, making the tick logic
+deterministically testable without sleeping on real wall-clock
+time. The adapter does not retain any wall-clock dependency in
+its hot path beyond `clock_source.as_ref().map(|c|
+c.now()).unwrap_or_else(Instant::now)`.
+
+### Lifecycle event stream
+
+`DistConnection::poll` returns protocol-level `DistEvent`s as
+before. Lifecycle transitions -- handshake / tick / backpressure
+/ peer-state -- ride on a separate queue, drained via
+`DistConnection::lifecycle_events()`. Keeping the two streams
+distinct preserves the state-machine event surface
+(`rizer-erldist` owns `DistEvent`; lifecycle is an adapter
+concern) and gives consumers a single place to look for "what
+happened to my connection" regardless of whether the cause was
+on the wire.
+
+```text
+pub enum DistConnectionEvent {
+    HandshakeBegin,
+    HandshakeComplete { peer: NodeName, peer_creation: u32 },
+    TickSent,
+    TickReceived,
+    BackpressureWarning { pending_bytes: usize, threshold: usize },
+    BackpressureRecovered,
+    PeerNotResponding,
+    PeerClosed { reason: CloseReason },
+    Closed,
+}
+```
+
+`HandshakeBegin` / `HandshakeComplete` fire once during
+`connect` or `accept`. `TickSent` / `TickReceived` fire each
+keepalive cycle (`tick_intensity` per `net_ticktime`).
+`BackpressureWarning` / `BackpressureRecovered` follow the
+hysteresis rule described above. `PeerNotResponding` is the
+lifecycle twin of the `Err(PeerNotResponding)` return.
+`PeerClosed` fires when the peer closes its side cleanly;
+`Closed` fires when the adapter itself transitions to the
+closed state. Events accumulate in a bounded internal queue;
+`lifecycle_events()` drains and returns them as a `Vec`. The
+queue is bounded by 4096 entries -- overflow drops oldest with
+a `BackpressureWarning`-shaped diagnostic (a future revision
+may expose a richer drop counter, but at v0.1 the queue is
+sized so realistic workloads never approach the cap).
+
+### `DistConnection::health_check`
+
+A round-trip probe for "is this connection still working." The
+adapter encodes a minimal `erlang:node()` RPC via the canonical
+rex path -- the same wire shape `rizer-rpc::Rpc::call` produces
+-- waits up to `timeout` for the reply, and returns the observed
+round-trip duration.
+
+```text
+impl DistConnection {
+    pub fn health_check(&mut self, timeout: Duration) -> Result<Duration, DistBlockingError>;
+}
+```
+
+The probe uses an internal one-shot ref-counted reply slot; it
+does *not* require the consumer to construct a `rizer-rpc::Rpc`
+instance, and it does *not* interfere with other in-flight RPCs
+the consumer is driving through `send` / `poll`. Reply mismatch
+(an unexpected message arriving before the probe's reply)
+surfaces as `DistBlockingError::HealthCheckMismatch`; timeout as
+`DistBlockingError::Timeout { stage: HealthCheck }`.
+
+The probe is intentionally lightweight: `erlang:node/0` returns
+the peer's own node name and exercises no application code, so
+the round-trip measures wire latency plus rex-loop scheduling,
+not consumer-visible BIF cost. Consumers wanting deeper liveness
+checks (specific application processes up, supervisor tree
+healthy) build them on top of `rizer-rpc`.
+
+### `DistConnection::stats`
+
+A snapshot of cumulative counters for long-running consumers
+that want to surface throughput, idle time, or queue depth in
+their own observability surface.
+
+```text
+pub struct DistConnectionStats {
+    pub bytes_sent: u64,
+    pub bytes_received: u64,
+    pub messages_sent: u64,
+    pub messages_received: u64,
+    pub ticks_sent: u64,
+    pub ticks_received: u64,
+    pub last_event_at: Option<Instant>,
+    pub connected_at: Instant,
+    pub current_pending_write_bytes: usize,
+}
+
+impl DistConnection {
+    pub fn stats(&self) -> DistConnectionStats;
+}
+```
+
+Counters are incremented in the same code paths that produce
+the corresponding lifecycle events. `messages_sent` /
+`messages_received` count `DistMessage`-level units, not bytes;
+`bytes_sent` / `bytes_received` count the socket-level totals
+including framing overhead. `last_event_at` is the timestamp of
+the most recent inbound event (tick or message) read through
+the configured `ClockSource`. `current_pending_write_bytes`
+duplicates `pending_write_bytes()` so consumers grabbing a
+single snapshot do not have to coordinate two reads.
+
 ### `DistBlockingError`
 
 Wraps `rizer-erldist::DistError` and `rizer-epmd-blocking::
@@ -243,10 +475,13 @@ and lifecycle variants. No `panic!` on user input; no
 ```text
 pub enum DistBlockingError {
     EpmdLookup { source: rizer_epmd_blocking::EpmdBlockingError },
+    EpmdRegister { source: rizer_epmd_blocking::EpmdBlockingError },
     PeerNotRegistered { name: String },
     Resolve { host: String, source: io::Error },
     NoAddress { host: String, family: AddressFamily },
     Connect { addr: SocketAddr, source: io::Error },
+    Bind { addr: SocketAddr, source: io::Error },
+    Accept { source: io::Error },
     Write { source: io::Error },
     Read { source: io::Error },
     Timeout { stage: TimeoutStage },
@@ -258,23 +493,36 @@ pub enum DistBlockingError {
     WriteBufferFull { pending_bytes: usize },
     PeerNotResponding,
     InvalidTickConfig { reason: &'static str },
+    TooManyPendingHandshakes { limit: u32 },
+    HealthCheckMismatch,
+    AcceptRefused { peer: NodeName, decision: AcceptDecision },
     Closed,
 }
 ```
 
 `TimeoutStage` extends the EPMD adapter's three-variant enum
-with handshake stages where useful (e.g. `HandshakeRead`).
-Distinct enums per crate keep the crate-boundary clean; the
-shared shape is a small `enum` with five variants
-(`Connect`, `Write`, `Read`, `HandshakeWrite`,
-`HandshakeRead`).
+with handshake plus probe stages: `Connect`, `Write`, `Read`,
+`HandshakeWrite`, `HandshakeRead`, `AcceptHandshakeWrite`,
+`AcceptHandshakeRead`, `HealthCheck`. Distinct enums per crate
+keep the crate-boundary clean.
 
 `PeerNotResponding` fires when the deadline at
-`last_read_at + net_ticktime` is exceeded. The adapter does
-*not* emit it as a `DistEvent` because that would require
-extending the state machine's event enum; surfacing it as a
-typed error from `poll` keeps the state-machine surface
-unchanged.
+`last_read_at + net_ticktime` is exceeded. It surfaces both as
+a typed `Err` return from `poll` (preserving the existing
+break-out-of-the-loop ergonomic) and as a
+`DistConnectionEvent::PeerNotResponding` on the lifecycle stream.
+The dual surface lets event-loop-driven and error-driven
+consumers each observe the transition through their preferred
+shape.
+
+`TooManyPendingHandshakes`, `Bind`, `Accept`, `EpmdRegister`,
+and `AcceptRefused` are acceptor-side variants. `AcceptRefused`
+fires when the consumer's accept-predicate returns `Refuse`
+(or `NotAllowed`) for an inbound peer; the adapter still drives
+the protocol-level `send_status` exchange before surfacing the
+error, so the peer learns of the refusal cleanly.
+`HealthCheckMismatch` fires when an unexpected message arrives
+on the probe's reply slot.
 
 ## Out of scope
 
@@ -290,13 +538,20 @@ crate does not pick these up.
   consumer demand. This crate stays std-only.
 - **TLS.** OTP supports TLS dist via `inet_tls_dist` plus
   the `ssl` app. That is a different protocol family
-  layered over TCP, not a variant of this one. A
-  `rizer-erldist-tls-blocking` (or a feature on this crate
-  that adds `rustls`) is a sibling adapter; out of scope
-  here so v0.1 stays focused.
+  layered over TCP, not a variant of this one. The sibling
+  adapter `rizer-erldist-tls-blocking` owns that surface and
+  carries its own scope doc; out of domain here so this
+  crate stays focused on plaintext dist.
 - **Reconnection / retry policy.** A connection is a
   `Result`; the consumer decides whether to reconnect.
   Hardcoding policy here would force it on every consumer.
+  Pool-level reconnection lives in `rizer-dist-pool` -- see
+  its scope doc.
+- **Connection pooling.** Reusing a `DistConnection` across
+  many RPCs is in-domain here (one connection, many `send`
+  calls). Multiplexing many connections across many peers
+  with eviction / refresh / retry policy is `rizer-dist-pool`'s
+  job; see that scope doc.
 - **Cluster membership / node monitoring fanout.**
   "Subscribe to nodes joining and leaving" is `rizer-cluster`
   (phase 5) territory built atop multiple `DistConnection`s.
@@ -314,53 +569,37 @@ crate does not pick these up.
 In-domain features a tool builder would reasonably expect,
 deferred for concrete engineering reasons.
 
-- **Acceptor (inbound) flow.** Tool-builder test: a tool
-  that presents itself as a node in the cluster needs to
-  accept inbound dist connections. Engineering reason for
-  deferral: the acceptor handshake requires probe-side
-  fixture capture of a real OTP initiator's wire bytes (so
-  the unit-test harness can replay them); that capture
-  does not yet exist. The validation app `rizer-explorer`
-  in phase 5 is initiator-only, so the v0.1 surface is
-  sufficient to unblock phase 5. The acceptor lands when
-  the fixture captures are done -- likely concurrently
-  with phase-5 work that needs it.
-- **TLS dist (`inet_tls_dist`-equivalent).** Tool-builder
-  test: a tool connecting to a hardened production cluster
-  needs TLS. Engineering reason for deferral: TLS adds
-  `rustls` plus certificate-handling design (which roots
-  to trust, mTLS or one-way, SNI), and the API shape
-  (feature flag here vs sibling crate vs cargo
-  `[features]`) is not yet decided. v0.1 is plaintext-only.
-  Lands as either a feature on this crate or a sibling
-  crate (`rizer-erldist-tls-blocking`); decided when
-  designed.
 - **Round-trip property tests.** The committed
   `rizer-erldist` oracle plus this adapter's integration
   test against a real OTP node pin the wire shapes;
   proptest-shaped randomised generation of `DistMessage`
   values would add coverage but is concrete work that lands
   when a regression escapes the curated coverage.
-- **Connection pooling for repeat RPC.** Tool-builder test:
-  a tool issuing thousands of RPCs to the same node could
-  benefit from reusing a connection. Engineering reason
-  for deferral: the v0.1 `DistConnection` already supports
-  many RPCs over one connection -- pooling is what
-  `rizer-cluster` would build atop the adapter, not a
-  primitive the adapter itself provides.
 
 ## Definition of done for v0.1
 
-- The `connect` entry point, `DistConnection` (with
-  `send`, `poll`, `peer`, `negotiated_flags`, `close`,
-  `into_inner`, `Drop`), `ConnectOptions`, `TickConfig`,
-  and `DistBlockingError` implemented per the surface
-  above. No `unsafe`, no `panic!` on user input, no
-  `unwrap` in non-test code.
+- The `connect` and `bind` entry points, `DistConnection`
+  (with `send`, `poll`, `peer`, `negotiated_flags`,
+  `close`, `into_inner`, `lifecycle_events`,
+  `pending_write_bytes`, `health_check`, `stats`, `Drop`),
+  `DistListener` (with `accept`, `accept_with_timeout`,
+  `local_addr`, `epmd_registered_port`,
+  `set_accept_predicate`), `ConnectOptions`,
+  `AcceptOptions`, `TickConfig`, `ClockSource`,
+  `DistConnectionEvent`, `DistConnectionStats`,
+  `AcceptDecision`, and `DistBlockingError` implemented per
+  the surface above. No `unsafe`, no `panic!` on user
+  input, no `unwrap` in non-test code.
 - `connect` performs EPMD lookup via
   `rizer-epmd-blocking::port_please`, TCP connect, and
   the full initiator handshake, returning a fully
   established `DistConnection` ready for `send` / `poll`.
+- `bind` registers with EPMD via
+  `rizer-epmd-blocking::register_node`, then `accept`
+  drives the acceptor handshake per
+  `dist_util.erl::handshake_other_started` and returns a
+  `DistConnection` indistinguishable from the initiator
+  shape.
 - Tick keepalive: `poll` sends a tick frame when
   `now - last_write_at >= tick_interval`. Dead-peer
   detection: `poll` returns
@@ -382,12 +621,16 @@ deferred for concrete engineering reasons.
 - Real-OTP integration test at
   `crates/rizer-erldist-blocking/tests/realotp.rs`:
   `#[ignore]`-gated; starts a real `epmd` daemon plus a
-  full OTP node, performs `connect`, sends a `RegSend`
-  to `rex` (a minimal `rpc:call`-shaped envelope),
-  receives the reply, asserts shape. The test owns the
-  daemon and node lifecycles via RAII guards. The
-  integration test is the live differential per ADR 0016
-  (adapter-crate oracle carve-out).
+  full OTP node. Initiator half: performs `connect`,
+  sends a `RegSend` to `rex` (a minimal `rpc:call`-shaped
+  envelope), receives the reply, asserts shape. Acceptor
+  half: calls `bind`, then drives an OTP node to initiate
+  a `net_kernel:connect_node/1` against the registered
+  port; the test accepts, completes the handshake, and
+  verifies the inbound `RegSend` shape end-to-end. Both
+  halves own their daemon and node lifecycles via RAII
+  guards. The integration test is the live differential
+  per ADR 0016 (adapter-crate oracle carve-out).
 - Unit tests against an in-process scripted-dist harness
   (a `TcpListener` thread that emits canonical
   handshake bytes captured from a real OTP node, pins
@@ -417,6 +660,51 @@ deferred for concrete engineering reasons.
     cleanly.
   - `Drop` shuts down without panicking on a connection
     whose peer already closed.
+  - Acceptor handshake: `bind` + `accept` against an
+    in-process initiator-shaped harness that emits the
+    canonical inbound bytes; verifies status / challenge
+    / reply / ack sequence and that the resulting
+    `DistConnection` carries the expected `peer()` and
+    `negotiated_flags()`.
+  - Accept predicate: harness initiates with a `NodeName`
+    the consumer's predicate refuses; the adapter sends
+    `status = nok` and surfaces
+    `AcceptRefused { peer, decision: Refuse }` without
+    establishing the connection. Repeat for `NotAllowed`
+    and `AllowSimultaneous`.
+  - `TooManyPendingHandshakes`: harness opens
+    `max_simultaneous_handshakes + 1` connections without
+    completing them; the cap is enforced.
+  - Lifecycle events: each `DistConnectionEvent` variant
+    (`HandshakeBegin`, `HandshakeComplete`, `TickSent`,
+    `TickReceived`, `BackpressureWarning`,
+    `BackpressureRecovered`, `PeerNotResponding`,
+    `PeerClosed`, `Closed`) fires in the constructed
+    scenario; the lifecycle queue is independent of the
+    `DistEvent` stream.
+  - Backpressure thresholds: scripted slow peer that
+    paces reads; warning fires above
+    `backpressure_warn_pct`, recovery below
+    `backpressure_recover_pct`, and the hysteresis gap
+    prevents flapping when the queue depth oscillates
+    around a single watermark.
+  - `ClockSource`: a `TestClock` impl pinned at a known
+    timestamp drives `tick_interval` and `net_ticktime`
+    deterministically without real-time sleeps; the test
+    advances the clock manually and verifies tick / dead-
+    peer transitions fire at the expected boundaries.
+  - `health_check`: round-trip against the harness
+    completing in well under `timeout` returns
+    `Ok(rtt)`; harness that drops the probe returns
+    `Err(Timeout { stage: HealthCheck })`; unexpected
+    inbound message before the probe reply returns
+    `HealthCheckMismatch`.
+  - `stats` accuracy: scripted scenario sends N messages,
+    receives M, observes K ticks; `stats()` returns the
+    expected counts; `connected_at` is set at handshake
+    completion; `last_event_at` updates on each inbound
+    event; `current_pending_write_bytes` matches the
+    independent `pending_write_bytes()` accessor.
 - Per-`DistBlockingError` variant unit test asserting
   the specific typed error fires for the constructed
   scenario.
@@ -509,41 +797,13 @@ These are deferred design decisions, each with a
 concrete trigger for revisiting. Resolved questions are
 removed rather than kept for history.
 
-1. **`DistEvent::PeerNotResponding` vs typed error.**
-   v0.1 returns `Err(DistBlockingError::PeerNotResponding)`
-   from `poll` because adding a synthetic event variant
-   to `rizer-erldist::DistEvent` would mean the state
-   machine's event enum carries a shape the state
-   machine itself cannot produce. Trigger: a future
-   consumer wants to surface the dead-peer condition
-   alongside other events without breaking out of the
-   `poll` loop -- at which point we add a
-   `DistConnectionEvent` wrapper enum in this crate that
-   carries both `Inner(DistEvent)` and `PeerNotResponding`.
-   The current shape works for the validation app.
-2. **Iterator-return for `poll`.** v0.1 returns
+1. **Iterator-return for `poll`.** v0.1 returns
    `Vec<DistEvent>`. Resolves `rizer-erldist` Open Q4 in
    the affirmative for v0.1 (Vec). Trigger: warm-path
    benchmark shows the per-call allocation cost matters.
-3. **Pluggable timer source.** v0.1 uses `Instant::now()`
-   directly. Tests that exercise the tick timer have to
-   use small `tick_intensity` and short timeouts. A
-   future `Clock` trait would let tests inject a mock
-   timer. Trigger: test flakiness on slow CI hosts or a
-   need to test the tick logic deterministically.
-4. **Acceptor (inbound) flow.** Deferred. See Out of
-   scope / Deferred. Trigger: phase-5 work that needs a
-   tool to receive inbound dist connections.
-5. **Connection introspection (statistics).** v0.1
-   exposes no counters (bytes-sent, bytes-received,
-   ticks-sent, last-event-at). A future
-   `DistConnection::stats() -> DistConnectionStats`
-   surface would help long-running consumers diagnose
-   slowdowns. Trigger: `rizer-explorer` or
-   `rizer-cluster` surfaces the need.
-6. **TLS via feature flag vs sibling crate.** Deferred.
-   See Out of scope / Deferred. Trigger: a consumer
-   needs to talk to a TLS-dist cluster.
+2. **TLS.** Owned by the sibling `rizer-erldist-tls-blocking`
+   crate; see its scope doc for its open design questions.
+   No question lives here.
 
 ## Notes on design choices
 
