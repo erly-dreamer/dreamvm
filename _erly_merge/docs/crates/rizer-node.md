@@ -319,12 +319,23 @@ pub enum GlobalStrategy {
 }
 
 pub enum NetKernelStrategy {
-    /// Respond to nodes() / monitor_nodes / etc. with stubs
-    /// reflecting our actual peer registry. The default for
-    /// Mode C.
+    /// Respond to peer-initiated net_kernel REG_SEND probes
+    /// (e.g. a peer's diagnostic tooling asking about our
+    /// nodes() view) with stubs reflecting our actual peer
+    /// registry. The default for Mode C. Note: monitor_nodes
+    /// subscription is emulator-side on the peer
+    /// (net_kernel.erl:468-481), so no monitor_nodes cast
+    /// reaches us over the wire -- we participate in the
+    /// outbound nodeup/nodedown deliveries to our own local
+    /// Mailbox subscribers, not in the peer's subscription
+    /// bookkeeping.
     Participate,
-    /// Minimal: register dist_ctrlr (mandatory) and ignore
-    /// other net_kernel queries. Suitable for Mode B.
+    /// Minimal: ignore peer-initiated net_kernel queries
+    /// beyond what the handshake already settles. Suitable
+    /// for Mode B. (The peer's dist_ctrlr registration is
+    /// intra-node on the peer -- it does not appear on the
+    /// wire, so neither strategy "registers" it from our
+    /// side.)
     Minimal,
 }
 
@@ -862,7 +873,8 @@ deferred for concrete engineering reasons.
     does *not* include us.
   - Mode C advertises `DFLAG_PUBLISHED = 1`; handshake
     completes; `nodes()` on a Mode C peer *does* include us;
-    `net_kernel` registers our `dist_ctrlr` cleanly.
+    the peer's own `net_kernel` registers its view of our
+    dist controller cleanly (intra-peer; no wire envelope).
 - `SpawnHandler` callback fires on inbound `SPAWN_REQUEST` and
   `SPAWN_REQUEST_TT`; the matching `SPAWN_REPLY` /
   `SPAWN_REPLY_TT` is sent based on the handler's response.

@@ -229,8 +229,8 @@ pub struct Instrument {
 }
 
 pub struct BumpCall {
-    pub module: Atom,                  // e.g. atom("cover")
-    pub function: Atom,                // e.g. atom("bump")
+    pub module: Atom,                  // e.g. atom("counters") for the modern cover shape
+    pub function: Atom,                // e.g. atom("add") for the modern cover shape
     pub args_template: BumpArgsTemplate,
 }
 

@@ -98,13 +98,18 @@ today.
   and alias-mref `From`).
 - Modern erpc path: `erpc_call`, `erpc_call_with_options`,
   `erpc_cast` routing through `DistMessage::SpawnRequest` and
-  matching on `DistMessage::SpawnReply` (requires
-  `DFLAG_SPAWN`, which is in the widened `rizer-erldist`
-  scope).
-- Two-stage erpc reply state (`SpawnReply` -> execute reply
-  carrier via `Send`), including `{result|throw|exit|error|down, _}`
-  reply-tag handling and the `spawn_index: HashMap<Reference,
-  PendingId>` correlation table.
+  matching on `DistMessage::SpawnReply` (error case) plus
+  `DistMessage::MonitorPExit` / `PayloadMonitorPExit` (success
+  / non-spawn-error case; required because the
+  `{reply, error_only}` spawn option suppresses the success
+  `SpawnReply`). Requires `DFLAG_SPAWN`, which is in the
+  widened `rizer-erldist` scope.
+- Erpc reply state machine carrying the spawn `request_id`
+  plus the worker's `result_ref`, including
+  `{return|throw|exit|error|error+stack, _}` reply-tag
+  handling, the `spawn_index: HashMap<Reference, PendingId>`
+  correlation table, and the `noconnection`-as-`ErpcReply::Down`
+  arm.
 - `ErpcOptions` (priority, monitor, link).
 - Fail-fast on erpc entry points when `DFLAG_SPAWN` was not
   negotiated.
@@ -378,10 +383,16 @@ surfaces matched replies via `poll`; and one lifecycle verb
   `DistEvent::Message(DistMessage::AliasSend { .. })` (the
   canonical OTP-28 reply path for legacy `call`),
   `DistEvent::Message(DistMessage::Send { .. })` (the legacy
-  reply path and the erpc execute-reply carrier), and
+  `[alias|Mref]` reply path for older peers and the
+  `rpc:server_call` `{ReplyWrapper, Node, Reply}` arm),
   `DistEvent::Message(DistMessage::SpawnReply { .. })` (the
-  erpc spawn outcome). No raw bytes cross the surface; the
-  underlying `Connection` is what touches the wire.
+  erpc spawn-error outcome; the success path is silent on
+  the wire under `{reply, error_only}`), and
+  `DistEvent::Message(DistMessage::MonitorPExit { .. })` /
+  `DistEvent::Message(DistMessage::PayloadMonitorPExit { .. })`
+  (the erpc execute-reply carrier per ops 21 / 28). No raw
+  bytes cross the surface; the underlying `Connection` is
+  what touches the wire.
 - `GenServerTarget` -- `Named(Atom) | Pid(Pid)`. Discriminates
   the wire shape `gen_server_call` produces (`RegSend` vs
   `Send`).
@@ -444,18 +455,27 @@ pub enum Status {
 }
 ```
 
-The erpc state machine tracks two stages per call. After
-`erpc_call` produces a `SpawnRequest`, the entry sits in
-`AwaitingSpawn`. When the matching `SpawnReply::Spawned` arrives
-the entry transitions to `AwaitingExecute`, carrying the worker
-`Pid` for diagnostic value (the wire-level match key remains the
-`request_id` Reference). A subsequent `Send` to `self_pid`
-carrying `{ResultTag, RequestId, Reply}` resolves the entry to
-`Ready`. `SpawnReply::Error` short-circuits straight to `Ready`
-with the failure term. `Cancelled` is a tombstone: the alias /
-spawn indices still resolve to the entry so the inbound reply can
-be recognised and dropped silently, preserving the sans-io
-posture (no out-of-band wire action).
+The erpc state machine tracks the call across the spawn ->
+worker-exit lifecycle. After `erpc_call` produces a
+`SpawnRequest`, the entry sits in `AwaitingSpawn`. With the
+default `{reply, error_only}` spawn options the success path
+emits no `SpawnReply::Spawned` -- the only wire-visible
+signal is the worker's exit, which arrives as a
+`MonitorPExit` (op 21) or `PayloadMonitorPExit` (op 28)
+carrying the typed `{result_ref, Tag, Reply}` (or 4-tuple
+error+stack) tuple as its reason. That event resolves the
+entry to `Ready` with the matched `ErpcReply`. The
+`AwaitingExecute` state is retained for the case where a
+future caller passes `{reply, yes}` and the spawn-success
+`SpawnReply` does fire (carrying the worker `Pid` for
+diagnostic value). `SpawnReply::Error` short-circuits
+straight to `Ready` with the failure term. A
+`noconnection` exit reason from the monitor arm surfaces
+as `ErpcReply::Down(noconnection)`. `Cancelled` is a
+tombstone: the alias / spawn indices still resolve to the
+entry so the inbound reply can be recognised and dropped
+silently, preserving the sans-io posture (no out-of-band
+wire action).
 
 The `self_pid` is synthesised at `Rpc::new` time and reused for
 every call. OTP's rex does not monitor the caller pid (the
@@ -670,12 +690,16 @@ lack the flag).
   custom-named gen_server, and a round-trip `erpc:call`
   scenario (probe drives `erpc:call(FakeNode, erlang, node,
   [])` and captures both the outbound `SpawnRequest` and the
-  inbound `SpawnReply` plus execute reply). The legacy `call`
+  inbound `MonitorPExit` / `PayloadMonitorPExit` carrying the
+  worker's typed reply tuple; the success path is silent on
+  the `SpawnReply` op under `{reply, error_only}`, so the
+  monitor-exit op is the load-bearing reply carrier). The
+  legacy `call`
   scenarios capture only the *encode* side because their
   reply-parsing path is exercised by unit tests in
   `rpc_unit.rs`; the erpc scenario captures both directions
-  because the two-stage match path is new wire shape worth
-  pinning against OTP. The server_call scenario captures the
+  because the spawn-request -> monitor-exit reply path is
+  new wire shape worth pinning against OTP. The server_call scenario captures the
   encode side. Adding a legacy reply-side oracle scenario
   remains recorded in Open question 5.
 - Differential oracle (per ADR 0008) at
@@ -831,12 +855,16 @@ lack the flag).
   Negative tests: a `Send` to a different pid is ignored;
   a `Send` to `self_pid` whose first element is not an
   improper list is ignored; an event for a `Reference`
-  outside the pending map is ignored. The erpc two-stage
-  match path gets its own coverage: a `SpawnReply::Spawned`
-  advances the pending to `AwaitingExecute`; a subsequent
-  `Send` with the matching `request_id` resolves it; a
+  outside the pending map is ignored. The erpc match path
+  gets its own coverage: a `MonitorPExit` (op 21) or
+  `PayloadMonitorPExit` (op 28) whose `ref` matches the
+  spawn `request_id` and whose reason carries a
+  `{result_ref, Tag, Reply}` tuple resolves the pending
+  directly to `Ready(ErpcReply::Tag(Reply))`; a
   `SpawnReply::Error` resolves directly to `Ready` with the
-  failure term. Cancellation: cancel a pending mid-flight,
+  failure term; a `SpawnReply::Spawned` advances the
+  pending to `AwaitingExecute` (covering the `{reply, yes}`
+  future option). Cancellation: cancel a pending mid-flight,
   feed a matching reply, assert it is dropped and subsequent
   `poll(id)` returns `Unknown`.
 - **Per-error unit tests.** One test per `RpcEncodeError`
@@ -872,10 +900,13 @@ lack the flag).
     Reply}`). Validates both the raw 2-tuple encode shape and
     the `{ReplyWrapper, Node, Reply}` match arm.
   - `erpc:call(Node, erlang, node, [])` -- the SPAWN_REQUEST
-    / SPAWN_REPLY round-trip. Captures both directions: the
-    outbound `SpawnRequest` to `erpc:execute_call/4` and the
-    inbound `SpawnReply::Spawned` followed by the execute
-    reply `{result, Node}`.
+    plus monitor-exit round-trip. Captures both directions:
+    the outbound `SpawnRequest` to `erpc:execute_call/4`
+    (with `[{reply, error_only}, monitor]` options) and the
+    inbound `MonitorPExit` (op 21) / `PayloadMonitorPExit`
+    (op 28) whose reason carries `{result_ref, return,
+    Node}`. The `SpawnReply` op is not on the wire for the
+    success case; only the spawn-error variant produces one.
 
   The legacy `rpc:call` / `rpc:cast` / `rpc:server_call`
   scenarios pin the *encode* side only -- they capture the
@@ -884,9 +915,9 @@ lack the flag).
   structural envelope. The legacy *match* side
   (`Rpc::on_event` consuming an inbound `[alias|Mref]`
   reply) is unit-test coverage in `tests/rpc_unit.rs`. The
-  erpc scenario pins both directions because the two-stage
-  match path is new wire shape worth catching upstream
-  drift on.
+  erpc scenario pins both directions because the spawn-and-
+  monitor-exit reply path is new wire shape worth catching
+  upstream drift on.
 - **Round-trip property tests.** Deferred for v0.1 per the
   posture documented in `rizer-erldist` and `rizer-epmd`.
   Open question 5.
