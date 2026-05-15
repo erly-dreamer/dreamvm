@@ -61,23 +61,22 @@ match the code.
 ## Last completed
 
 **`rizer-erldist` atom-cache (`DFLAG_DIST_HDR_ATOM_CACHE`)
-support.** First Wave 1 chunk lands as a three-commit chunk:
-prep-align of five scope-doc Status strings against the
-roadmap, then the atom-cache buildout (708-line `atom_cache.rs`
-codec, per-direction 2048-slot state, prime-2039 hash, four-bit
-nibble flag packing with LongAtoms at the post-ref nibble
-position, ADR-0008 oracle with `atom_cache_cold` / `_warm` /
-`_full` scenarios, `rizer-etf::Term::AtomCacheRef` variant
-with match-arm propagation across ten non-dist consumers),
-then a review-fix commit addressing three Concerns from the
-fresh-eyes review (replacing the speculative `SegmentMismatch`
-variant with the real-missing `InvalidAtomText`, adding
-error-path unit tests, strengthening the warm-cache oracle
-assertion to check `atom_cache_stats().inbound_hits > 0`, and
-deleting the dead `decode_term_with_cache_refs` in
-`rizer-etf`). Scope-doc Status: `anticipated (widened scope)`
-with Wave 1 sub-bullet; full ready flip waits for the rest of
-Wave 1.
+support.** First Wave 1 chunk. Sans-io codec, per-direction
+2048-slot state, prime-2039 hash, `'D'` header with nibble-
+packed flag field (LongAtoms at the post-ref nibble position),
+ADR-0008 oracle scenarios `atom_cache_cold` / `_warm` /
+`_full`, `rizer-etf::Term::AtomCacheRef` variant with match-arm
+propagation across ten non-dist consumers, full typed-error
+fidelity (`Truncated`, `UnknownCacheSlot`, `DuplicateNewEntry`,
+`OverflowEntries`, `InvalidCacheIndex`, `InvalidAtomText` --
+each names a real failure mode), `Cursor` decoder helper.
+Cross-crate consumers handle the variant via `unreachable!()`
+in static-format parsers (rizer_etf::decode rejects tag 82) and
+`<<atom_cache_ref:N>>` markers in display code. Scope-doc
+Status: `anticipated (widened scope)` with Wave 1 sub-bullet;
+full ready flip waits for the rest of Wave 1. Lands as five
+commits: prep Status alignment, buildout, review-fix, PM
+foundation-hardening pass, collect_atoms negative-yield fix.
 
 ## Up next
 
@@ -165,11 +164,8 @@ extensions, multi-OTP CI matrix) detailed in
 
 ## Recent discoveries
 
-(empty -- distilled into memory + scope docs after the atom-
-cache chunk: atom-cache wire format encoded in
-`rizer-erldist::atom_cache`; `rizer-node` HonestStub / 
-`rizer_companion` Erlang-library artifact / buildout direction
-all live in their respective scope docs and roadmap.)
+(empty -- distilled to memory + scope docs after the atom-cache
+chunk.)
 
 ## Eventually
 
@@ -236,6 +232,22 @@ runs.
   `error_logger` formats. Lean parsers-only at v0.1; ingestion
   belongs to a future consumer crate. Earns its place when the
   boundary is settled; add to roadmap once the scope is named.
+- **`Term::AtomCacheRef` layering.** The variant lives in
+  `rizer-etf::Term`, forcing ten non-dist consumer crates to
+  write match arms for a distribution-only artifact (handled
+  via `unreachable!()` in parsers and marker renders in display
+  code). Cleaner: a separate `DistTerm = Term | AtomCacheRef`,
+  or the resolving decoder returning a Term that by construction
+  cannot contain it. ADR-tier; earns its place when a second
+  consumer pattern hits the same shape, or before 1.0.
+- **Structural-atom substitution inside Pid / Port / Reference /
+  NewFun / Export.** Atom-cache substitutes atoms in `Tuple` /
+  `List` / `Map`, not in structured positions (node atom,
+  module, function). OTP substitutes these; we exclude them in
+  `collect_atoms` since the encoder cannot substitute them yet.
+  Full parity needs threading an atom-encoding hook through
+  `rizer_etf::encode_term`. Trigger: workload where Pid- or
+  Export-heavy dist traffic measurably loses to OTP on hit rate.
 
 Crate-specific open questions live in the *Open questions*
 section of each crate's scope doc under `docs/crates/`. Pull

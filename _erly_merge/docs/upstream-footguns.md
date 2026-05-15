@@ -234,6 +234,34 @@ lives in our code (or "N/A: documented only").
   handles both shapes; pattern is reusable for any string-extraction
   decoder.
 
+### DIST_HEADER LongAtoms flag lives in a flag-nibble at position N, not in a separate byte at offset [2]
+
+- **Audit:** implementing or reading a `DFLAG_DIST_HDR_ATOM_CACHE`
+  distribution header? Do not look for a `dist_hdr_flags` byte at
+  offset `[2]` -- offset `[2]` is `NumberOfAtomCacheRefs (N)`. The
+  LongAtoms bit lives in a 4-bit nibble at *position N* within the
+  flag-nibble field (one nibble past the last ref's nibble),
+  specifically byte `floor(N/2)` bit `(N & 1) * 4 + 0`.
+- **What bit us:** `external.c` has two distinct buffer layouts in
+  the encoder pipeline. `erts_encode_ext_dist_header_setup` writes
+  an *internal* format at offset `[2] = dist_hdr_flags`, intended
+  only for `erts_encode_ext_dist_header_finalize` to consume and
+  rewrite. The finalize function then emits the *wire* format
+  whose offset `[2]` is `N`, with LongAtoms folded into the
+  flag-nibble area via `flgs <<= 4; flgs_buf[...] = flgs`
+  (external.c:558-651). A reader who only reads the setup function
+  (or the line `dist_hdr_flags = ep[2]` at finalize start, which
+  is reading the *internal* format the function is about to
+  consume) walks away with the wrong wire shape. Decoder side at
+  line 1014-1016 confirms the wire reality:
+  `flgsp[ERTS_DIST_HDR_ATOM_CACHE_FLAG_BYTE_IX(no_atoms)]` is the
+  LongAtoms byte, where `BYTE_IX(N) = N >> 1`.
+- **Mitigation:** `crates/rizer-erldist/src/atom_cache.rs::encode_dist_header`
+  and `decode_dist_header` document the flag-nibble layout inline
+  and place LongAtoms at the post-ref nibble position; PM-level
+  source-reading at commit message time is the safety net that
+  caught the misread before it shipped.
+
 ---
 
 ## Type-system shapes for OTP-derived values

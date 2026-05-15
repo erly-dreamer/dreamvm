@@ -581,6 +581,22 @@ pub fn decode_dist_header(
 
 /// Walk a term tree and collect all atoms into `out`, preserving first-seen
 /// order and deduplicating.
+///
+/// Only the term shapes that [`encode_term_with_refs`] can actually
+/// substitute are walked: bare `Atom` plus the recursive containers
+/// `Tuple`, `List`, and `Map`.
+///
+/// `Pid`, `Port`, `Reference`, `NewFun`, and `Export` all carry atoms in
+/// structured positions (node atom, module, function) that OTP does
+/// substitute via the cache, but our encoder does not (yet) -- the
+/// substitution would require interleaving cache-aware atom writes with
+/// the wire-format scaffolding of each tag layout (NEW_PID_EXT,
+/// NEW_FUN_EXT, EXPORT_EXT, ...).  Collecting their atoms here without
+/// matching substitution in `encode_term_with_refs_inner` would produce
+/// strictly *worse* wire output than no cache at all: we would claim a
+/// new-entry slot in the header but emit the full ATOM_EXT in the body.
+/// Treating these terms as opaque keeps the contract honest.  See the
+/// plan.md open question for the planned follow-up that closes the gap.
 pub fn collect_atoms(term: &rizer_etf::Term, out: &mut Vec<Atom>) {
     match term {
         rizer_etf::Term::Atom(a) => {
@@ -605,21 +621,10 @@ pub fn collect_atoms(term: &rizer_etf::Term, out: &mut Vec<Atom>) {
                 collect_atoms(v, out);
             }
         }
-        rizer_etf::Term::NewFun(f) => {
-            if !out.contains(&f.module) {
-                out.push(f.module.clone());
-            }
-        }
-        rizer_etf::Term::Export(e) => {
-            if !out.contains(&e.module) {
-                out.push(e.module.clone());
-            }
-            if !out.contains(&e.function) {
-                out.push(e.function.clone());
-            }
-        }
         // SmallInteger, Integer, BigInt, Float, Nil, Binary, BitBinary,
-        // Pid, Port, Reference, AtomCacheRef -- no atoms contained.
+        // Pid, Port, Reference, NewFun, Export, AtomCacheRef -- see the
+        // doc comment above; atoms in structured positions are intentionally
+        // not collected until the encoder can substitute them.
         _ => {}
     }
 }
@@ -688,5 +693,35 @@ fn encode_term_with_refs_inner(term: &rizer_etf::Term, attab: &[Atom], out: &mut
         other => {
             rizer_etf::encode_term(other, out);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rizer_etf::{Export, Term};
+    use rizer_symbols::Atom;
+
+    /// `collect_atoms` must not collect atoms from `Export` (or `NewFun`,
+    /// or `Pid`/`Port`/`Reference`) because `encode_term_with_refs_inner`
+    /// does not substitute atoms inside those structured shapes.  If we
+    /// collected here, the header would claim a new-entry slot that the
+    /// body cannot use -- strictly worse than no cache.
+    #[test]
+    fn collect_atoms_does_not_walk_export_internals() {
+        let term = Term::Tuple(vec![
+            Term::Atom(Atom::from_utf8(b"hello").unwrap()),
+            Term::Export(Export {
+                module: Atom::from_utf8(b"kernel").unwrap(),
+                function: Atom::from_utf8(b"spawn").unwrap(),
+                arity: 3,
+            }),
+        ]);
+
+        let mut atoms = Vec::new();
+        collect_atoms(&term, &mut atoms);
+
+        assert_eq!(atoms.len(), 1, "expected one atom; got {atoms:?}");
+        assert_eq!(atoms[0].as_str(), "hello");
     }
 }
