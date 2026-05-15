@@ -1462,6 +1462,112 @@ application-tier crate. We will reach for `lsp-server` and
 `rizer-edoc` and `rizer-exdoc` are in phase 8 as anticipated
 crates. See that section for scope and consumer profiles.
 
+## Future foundation work (post-buildout)
+
+Foundation-tier work deliberately out of scope for the current
+buildout (waves 1 through 5 above) but anticipated as next-
+wave work. Each entry names the item, the engineering blocker
+or forcing function gating it, and the trigger that flips it
+into active work. Listing them here keeps the queue visible
+without pre-committing to sequencing.
+
+### `rizer-cluster-mutate`
+
+The mutating sibling of `rizer-cluster`. Same
+`(PendingId, DistMessage, ReplyParser)` triple shape, same
+`Session` ergonomics, covering `erlang:exit/2`,
+`erlang:suspend_process/1`, `code:purge/1`,
+`application:start/1`, `process_flag/2`, `register/2`, and the
+rest of the mutating BIF set. Promoted from "if a consumer
+surfaces" to "next-wave foundation work" given the broader
+service-developer audience -- deployment controllers,
+partition-aware cache eviction services, and code-load-
+coordination services all need the mutation primitives. Stub
+scope doc at `docs/crates/rizer-cluster-mutate.md`.
+**Engineering blocker:** none beyond design (scope-doc
+finalization) and implementation. **Trigger:** a real consumer
+profile drives scope-doc finalization; first candidate is the
+rollout-tooling track once HCR safety lands.
+
+### `rizer-authorization`
+
+Capability-tier gating for tier-2+ operations across the
+toolbox. Capability tiers: 0 (read-only introspection), 1
+(mutate-safe -- e.g. `application:start` for an already-loaded
+app), 2 (mutate-with-risk -- e.g. `exit/2`, `code:purge`,
+`application:stop`), 3 (arbitrary code -- module load, hot-
+code-reload). Subjects include `rizer-cluster-mutate`,
+`rizer-hcr-safety`, and any future crate whose verbs cross
+tier boundaries. **Engineering blocker:** design needs a scope
+doc; the substrate exists at `~/rizer-analysis/trust-model/`
+covering the tier framework and the
+crate-imports-capabilities seam. The seam between this crate
+and its subjects (does the gate live on the Session method,
+on the underlying verb, on a wrapping `AuthorizedSession`?)
+needs to be nailed down with at least one subject crate in
+hand. **Trigger:** likely after `rizer-cluster-mutate` lands
+and a tool-builder profile demands "let some agents read but
+not mutate."
+
+### `rizer-hcr-safety` (completion)
+
+Hot code reload safety primitives. Fun-pinning detection,
+two-version-slot constraints, `code_change/3` safety, appup
+verification. Already a crate in the workspace
+(`docs/crates/rizer-hcr-safety.md`); the v0.1 surface is in
+tree but the differential-analysis story against real HCR
+scenarios is partial -- the OTP fixtures exercise the static-
+analysis paths but not the full live "load new code while
+processes are running" matrix. **Engineering blocker:** the
+`OtpFixture` test scaffolding needs an extension for HCR-
+scenario fixtures (run an old-version module, load a new
+version, exercise the documented and undocumented edges of
+the code-server's two-version slot). Cross-reference to
+`~/rizer-analysis/hcr-rollouts/` substrate for the scenario
+matrix. **Trigger:** deployment tooling (`rizer-rollout`)
+work that needs HCR safety verification at strength-of-claim
+level beyond the v0.1 surface.
+
+### Async sibling adapters (`rizer-erldist-tokio` and friends)
+
+Async-runtime adapter siblings for the blocking foundation
+crates. The sans-io codecs (`rizer-erldist`, `rizer-rpc`,
+`rizer-cluster`, the phase-9.5 codec siblings, all of
+`rizer-cluster-mutate`) work uniformly with async adapters by
+construction: the `Adapter` trait is `&mut self` blocking, so
+an async sibling implements an async variant of the same
+contract. Candidate crates include `rizer-erldist-tokio` (the
+async sibling of `rizer-erldist-blocking`) and
+`rizer-dist-pool-tokio` (the async sibling of
+`rizer-dist-pool`). **Engineering blocker:** design needs to
+settle on the Tokio integration shape -- `impl Adapter for
+async-self` versus a separate async trait family. The choice
+is load-bearing (a separate trait family means every codec
+crate grows a second adapter conformance; a single
+`AsyncAdapter` re-exported from `rizer-erldist` keeps the
+seam thin but pins the design choice early). **Trigger:** a
+real consumer demanding async -- most likely a high-
+concurrency Rust-side service that cannot tolerate per-
+connection thread overhead at hundreds-to-thousands of peers.
+ADR 0002 keeps foundation and protocol crates sans-io
+indefinitely; the async adapters are themselves adapter-tier
+work and obey the same separation.
+
+### `rizer-rollout`
+
+Deployment orchestration. Already on the long-term roadmap
+(phase 11 above). The crate consumes
+`rizer-hcr-safety` (analyse the candidate release for HCR
+safety), `rizer-cluster-mutate` (drive the staged restart),
+`rizer-anchor` (cleanup-on-disconnect for partial rollouts),
+and `rizer-cluster-fanout` (orchestrate across N peers with
+per-target failure isolation). **Engineering blocker:** the
+underlying foundation crates listed above must land first;
+the rollout machinery is the apex consumer, not a foundation
+piece. **Trigger:** when deployment work becomes a forcing
+function for a real consumer profile -- e.g. an operator-
+tooling project pulling rizer in for managed rolling restarts.
+
 ## Per-crate at-a-glance
 
 | Crate                          | Tier | Phase | Status |
