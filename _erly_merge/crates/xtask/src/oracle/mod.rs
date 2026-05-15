@@ -39,6 +39,7 @@ mod eprof;
 mod erl_ast;
 mod erl_term;
 mod erldist;
+mod erldist_canon;
 mod etf;
 mod ets_snapshot;
 mod exdoc;

@@ -9,14 +9,30 @@
 //!
 //! The Rust oracle test drives our Handshake::accept state machine over the
 //! wire_from_peer_hex bytes and asserts the emitted HandshakeEvents match the
-//! expected structural shape per scenario. Because handshake bytes carry
-//! non-deterministic random challenges, the test asserts structural decoding
-//! rather than byte equality on handshake-carrying entries.
+//! expected structural shape per scenario.
+//!
+//! ## Byte stability
+//!
+//! The oracle fixture is byte-stable across regenerations. Two sources of
+//! variance are addressed:
+//!
+//! **Layer 1 (probe-level):** the OTP node sname uses the scenario description
+//! string instead of `erlang:unique_integer` so the node name embedded in
+//! handshake frames is deterministic per scenario.
+//!
+//! **Layer 2 (xtask post-processing):** `erldist_canon::canonicalize` replaces
+//! OTP's `crypto:strong_rand_bytes`-derived challenge, the epmd-assigned
+//! creation, and Pid/Port/Ref creation and serial/id counters with stable
+//! canonical values, recomputing the challenge_ack digest accordingly.
+//!
+//! `'D'` atom-cache frames are not fully canonicalized (see `erldist_canon`
+//! module doc for the known limitation).
 
 use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 
+use super::erldist_canon;
 use super::shared::{
     load_inputs, otp_release, render_body, run_probe, write_oracle_file, xtask_dir,
 };
@@ -117,8 +133,21 @@ pub fn gen_erldist_oracle() -> Result<(), String> {
     let entries: Vec<ErldistEntry> = inputs
         .iter()
         .zip(&lines)
-        .map(|(input, line)| parse_erldist_line(input, line))
-        .collect::<Result<_, _>>()?;
+        .map(|(input, line)| {
+            let entry = parse_erldist_line(input, line)?;
+            let (canon_to, canon_from) = erldist_canon::canonicalize(
+                &entry.wire_to_peer_hex,
+                &entry.wire_from_peer_hex,
+                &input.cookie,
+            )
+            .map_err(|e| format!("canonicalize_entry failed for {:?}: {e}", input.description))?;
+            Ok(ErldistEntry {
+                description: entry.description,
+                wire_to_peer_hex: canon_to,
+                wire_from_peer_hex: canon_from,
+            })
+        })
+        .collect::<Result<Vec<ErldistEntry>, String>>()?;
 
     let header = format!(
         "# erldist_oracle.toml -- committed differential oracle for rizer-erldist\n\
@@ -136,11 +165,15 @@ pub fn gen_erldist_oracle() -> Result<(), String> {
          #   wire_to_peer_hex   -- hex-encoded bytes the probe (acceptor) sent\n\
          #   wire_from_peer_hex -- hex-encoded bytes the OTP node (initiator) sent\n\
          #\n\
-         # Reproducibility caveat: handshake bytes carry a non-deterministic\n\
-         # random challenge, so byte-equality holds only for tick frames and\n\
-         # fully-deterministic post-handshake messages. The Rust oracle test\n\
-         # asserts structural decoding rather than byte-equality on\n\
-         # wire_*_hex for handshake-carrying entries.\n",
+         # Reproducibility: bytes are byte-stable across regenerations.\n\
+         # Layer 1 (probe): OTP node snames derive from the scenario description\n\
+         # so node names in handshake frames are deterministic per scenario.\n\
+         # Layer 2 (xtask): crypto:strong_rand_bytes-derived challenge fields,\n\
+         # epmd-assigned creation, and Pid/Port/Ref counters are replaced with\n\
+         # canonical values; the challenge_ack digest is recomputed accordingly.\n\
+         # Exception: 'D' atom-cache frames retain residual Pid/Port/Ref noise\n\
+         # (see erldist_canon module doc). All entries parse cleanly through\n\
+         # Handshake::accept + Connection::feed_bytes regardless.\n",
     );
     let count = entries.len();
     let body = render_body(entries)?;
