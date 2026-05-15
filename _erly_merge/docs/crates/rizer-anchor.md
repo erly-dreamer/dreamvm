@@ -1,0 +1,584 @@
+# rizer-anchor
+
+Status: ready (v0.1)
+Release: v0.1
+Layer: 6 (depends on `rizer-symbols`, `rizer-erldist`,
+`rizer-erldist-blocking`, `rizer-rpc`)
+Peer-OTP: 26.0+ (default range per
+`docs/stewardship/peer-otp-range.md`)
+
+## What this crate is
+
+A peer-side cleanup-on-disconnect primitive. A tool builder
+installs an `Anchor` on a connected BEAM peer with a list of
+typed cleanup actions; when the dist channel drops -- for any
+reason, including `kill -9` of the consumer, network breakage,
+or orderly shutdown -- a small companion-side process detects
+the loss and runs the registered actions. The class of bug this
+solves is "the consumer died holding cluster state and left
+cover-instrumented modules running / tracers attached / ETS
+tables claimed."
+
+The mechanism is `erlang:monitor_node/2` on the peer side. The
+companion-side anchor process calls `monitor_node(LocalNode,
+true)` for the consumer's claimed local node identity; when the
+distribution connection drops, OTP delivers `{nodedown,
+LocalNode}` to the anchor mailbox, the anchor runs its actions
+synchronously, and exits. No reliance on finding the dist
+controller pid (which is `erts_internal`-flavoured); no link to
+the connection process. The contract is the same one OTP itself
+exposes to user code via `net_kernel`'s `nodedown` notification.
+
+The peer-side companion process is implemented in
+`rizer_companion`, a small Erlang library this crate calls via
+`rizer-rpc`. The companion library is a separate artifact (see
+*Companion library contract* below); it must be on the peer's
+code path before `Anchor::install` will succeed. This crate
+ships the Rust handle and the typed action enum; it does not
+ship the Erlang library and does not load code on the peer.
+
+This is a lifecycle-oriented crate, single-crate per
+CLAUDE.md's "phase-9.5 crates whose value-add is *lifecycle*
+stay single-crate" guidance. ADR 0017's sans-io / -live split
+does not apply -- the value-add is the lifecycle contract with
+the peer-side process, not BIF wrapping. The same shape sits
+alongside `rizer-trace-live` and `rizer-msacc-live`.
+
+Tool builders reach for this crate when they need:
+
+- A safety harness under any of the phase-9.5 live wrappers
+  that mutates peer-side state: cover, tracer, ETS,
+  registered names. The wrapper's `Drop` runs the cleanup
+  RPC on the graceful path; the anchor covers `kill -9`.
+- A long-running tool (CI soak harness, observability agent,
+  cluster control plane) that wants its remote-side
+  footprint to evaporate when the tool dies.
+- A composable cleanup primitive across multiple concurrent
+  remote modifications: each modification registers its own
+  `CleanupAction`, all run if the connection drops.
+
+Reference:
+
+- `~/github/erlang/otp/erts/preloaded/src/erlang.erl`:
+  `monitor_node/2` -- the BIF the companion-side anchor uses
+  to subscribe to `{nodedown, _}` for the consumer's node
+  identity. Documented contract: the receiving process gets
+  `{nodedown, Node}` when the connection closes for any
+  reason.
+- `~/github/erlang/otp/lib/kernel/src/net_kernel.erl`: the
+  reference implementation of `nodedown` delivery; the
+  companion-side mailbox loop mirrors its handler shape.
+
+## Scope
+
+A single connection-owning handle, a typed `CleanupAction`
+enum covering the recurring shapes, four methods (`install`,
+`update`, `ping`, `cleanup_now`), and a typed error. The
+wire-shape protocol with the companion library is fixed at
+v0.1; the companion library's version is checked on install.
+
+### Public surface
+
+```text
+pub struct Anchor<'a, A: rizer_erldist::Adapter> {
+    // Holds the peer-side anchor pid, the (rpc, adapter)
+    // borrows, and the connection's claimed local node name.
+}
+
+pub enum CleanupAction {
+    /// `cover:uncover/1` or `cover:stop/1` for the named
+    /// module. Reverts cover instrumentation.
+    UncoverModule(Atom),
+    /// `dbg:stop/0` plus `erlang:trace(all, false, [...])`.
+    /// Tears down any tracer state regardless of which API
+    /// installed it.
+    StopTracer,
+    /// `erlang:unregister/1` for the named registration.
+    UnregisterName(Atom),
+    /// `ets:delete/1` for the named table.
+    DeleteEtsTable(Atom),
+    /// Generic last-resort MFA. The companion validates
+    /// shape but not semantics; consumers using `Apply`
+    /// own the safety of what they invoke.
+    Apply { module: Atom, function: Atom, args: Vec<Term> },
+}
+
+impl<'a, A: rizer_erldist::Adapter> Anchor<'a, A> {
+    /// Install an anchor on the peer. Spawns a peer-side
+    /// process via `rizer_companion:install_anchor/2` and
+    /// returns a handle. Fails if the companion library is
+    /// not on the peer's code path or its version is
+    /// below the crate's minimum.
+    pub fn install(
+        rpc: &'a mut rizer_rpc::Rpc,
+        adapter: &'a mut A,
+        local_node: NodeName,
+        actions: Vec<CleanupAction>,
+        timeout: Duration,
+    ) -> Result<Self, AnchorError<A::Error>>;
+
+    /// Replace the cleanup actions on the live anchor.
+    /// Sends `{update, NewActions}` to the anchor pid and
+    /// waits for the reply.
+    pub fn update(
+        &mut self,
+        actions: Vec<CleanupAction>,
+        timeout: Duration,
+    ) -> Result<(), AnchorError<A::Error>>;
+
+    /// Verify the peer-side anchor process is alive. RPC
+    /// round-trip; returns `Ok(())` on `pong`.
+    pub fn ping(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<(), AnchorError<A::Error>>;
+
+    /// Run cleanup actions immediately on the peer and
+    /// terminate the anchor process. The handle is
+    /// consumed; the synchronous reply confirms the
+    /// actions completed (or surfaces the typed error).
+    pub fn cleanup_now(
+        self,
+        timeout: Duration,
+    ) -> Result<(), AnchorError<A::Error>>;
+
+    /// Peer-side anchor pid. Introspection only; the
+    /// consumer does not message it directly.
+    pub fn anchor_pid(&self) -> &Pid;
+}
+
+impl<A: rizer_erldist::Adapter> Drop for Anchor<'_, A> {
+    /// Best-effort fire-and-forget. The peer-side process
+    /// will detect `{nodedown, _}` when the connection
+    /// actually closes; an explicit `cleanup_now()` before
+    /// drop is the preferred path because it surfaces
+    /// errors. Drop swallows errors per the foundation
+    /// rule.
+}
+```
+
+### Error type
+
+```text
+pub enum AnchorError<E> {
+    /// Companion library is missing, mismatched, or
+    /// returned its own error.
+    Companion(CompanionError),
+    /// `rizer-rpc` did not complete cleanly (badrpc,
+    /// timeout, node-not-connected).
+    Rpc(rizer_rpc::Status),
+    /// Adapter-level transport failure surfaced verbatim.
+    Adapter(E),
+    /// Argument-encoding failure when building the
+    /// install / update / ping / cleanup RPC.
+    Encode(rizer_rpc::RpcEncodeError),
+    /// Reply term did not match any expected shape.
+    UnexpectedReply {
+        context: &'static str,
+        term: rizer_etf::TermDescription,
+    },
+}
+
+pub enum CompanionError {
+    /// `rizer_companion` is not on the peer's code path.
+    /// `code:which/1` returned `non_existing` or the RPC
+    /// surfaced `undef`.
+    NotInstalled,
+    /// Companion version is older than this crate's
+    /// minimum. Operator action: update the deployed
+    /// `rizer_companion` library.
+    VersionMismatch { peer: u32, expected_min: u32 },
+    /// A `CleanupAction` shape passed the Rust-side type
+    /// check but failed the companion's validation
+    /// (e.g. a malformed `Apply` body).
+    InvalidAction { reason: &'static str },
+    /// Companion returned `{error, Reason}` with a
+    /// reason term we forward verbatim.
+    PeerError { reason: Term },
+}
+```
+
+`TermDescription` is the canonical type from `rizer-etf`
+(`pub use rizer_etf::TermDescription;` in this crate's
+`error.rs`).
+
+### Wire-shape protocol
+
+The Rust side calls into `rizer_companion` via `rizer-rpc`.
+Four RPCs plus a version probe make up the contract; the
+wire shapes are this crate's own protocol (no OTP source
+line citations apply -- they are the companion library's
+exported functions).
+
+- `rizer_companion:install_anchor(LocalNodeName, [Action])`
+  -> `{ok, AnchorPid} | {error, Reason}`. `Action` is one
+  of: `{uncover, Module}`, `stop_tracer`,
+  `{unregister_name, Name}`, `{delete_ets, Table}`,
+  `{apply, M, F, ArgsList}`. The companion spawns a
+  process, has it call `monitor_node(LocalNodeName, true)`,
+  and returns the pid.
+- `rizer_companion:update_anchor(AnchorPid, [Action])`
+  -> `ok | {error, Reason}`. Sends `{update, NewActions,
+  From}` to `AnchorPid`; `AnchorPid` replies with
+  `{anchor_reply, ok}` once the state is swapped. The RPC
+  worker forwards that reply to the consumer.
+- `rizer_companion:ping_anchor(AnchorPid)` -> `pong |
+  {error, Reason}`. Liveness probe.
+- `rizer_companion:cleanup_anchor(AnchorPid)` -> `ok |
+  {error, Reason}`. Runs the registered actions
+  synchronously, then terminates the anchor process.
+- `rizer_companion:version()` -> `Integer`. The companion
+  library's version. Checked once on `Anchor::install`;
+  values below the crate's compile-time minimum surface
+  as `CompanionError::VersionMismatch`.
+
+The companion-side process loop is:
+
+```text
+loop(LocalNodeName, Actions) ->
+    receive
+        {nodedown, LocalNodeName} ->
+            run_actions(Actions);
+        {update, NewActions, From} ->
+            From ! {anchor_reply, ok},
+            loop(LocalNodeName, NewActions);
+        {cleanup, From} ->
+            run_actions(Actions),
+            From ! {anchor_reply, ok}
+    end.
+```
+
+`run_actions/1` walks the action list and applies each in
+turn. Per-action timeout and failure handling are described
+in *Behavioural guarantees* below.
+
+### Behavioural guarantees
+
+1. **`{nodedown, _}` fires on any disconnect.** Per
+   `monitor_node/2`'s contract, the anchor receives
+   `{nodedown, LocalNodeName}` whether the consumer exits
+   cleanly, crashes, gets `kill -9`'d, or the network
+   breaks. The detection latency is bounded by
+   `net_ticktime` (default 60s) for the network-break case
+   and is effectively immediate for process exit.
+2. **Per-action 5-second timeout, skip on failure.** The
+   companion's `run_actions/1` wraps each action in a
+   `try`-with-timeout. An action that hangs for more than
+   5 seconds is skipped and the next runs; an action that
+   throws is logged on the peer side (via the companion's
+   own logger; this crate does not log) and the next runs.
+   The anchor does not retry. Rationale: one bad action
+   should not block the others.
+3. **`Drop` is fire-and-forget; `cleanup_now` is
+   synchronous.** Consumers who care about cleanup errors
+   call `cleanup_now()`. `Drop` issues no RPC of its own
+   -- it relies on `{nodedown, _}` to fire on the peer
+   when the connection actually closes. The Rust handle
+   going out of scope does not by itself drop the dist
+   channel; the consumer's connection lifecycle owns that.
+4. **`install` is idempotent at the per-`Anchor` level,
+   not per-peer.** Multiple `Anchor` handles on the same
+   peer are independent processes with independent action
+   lists. A consumer that wants a single coalesced
+   cleanup set should `update()` rather than installing a
+   second anchor.
+5. **Companion version is checked once on install.**
+   `install_anchor` issues the version probe first. If
+   the version is below the crate's minimum,
+   `Anchor::install` returns
+   `CompanionError::VersionMismatch` without spawning the
+   peer-side process. Subsequent `update` / `ping` /
+   `cleanup_now` calls trust the install-time check.
+
+## Companion library contract
+
+The peer-side library is `rizer_companion`, in the
+top-level `companion/rizer_companion/` directory of this
+repository (sibling of `crates/`). Its scope doc is
+`docs/companion/rizer_companion.md`. The library:
+
+- Is operator-deployed onto the peer's code path. This
+  crate does not load it; consumers do not load it; the
+  operator installs it as part of the BEAM application
+  release alongside their own code.
+- Exports the five functions named in *Wire-shape
+  protocol*. Their signatures are part of the contract
+  this scope doc declares; matching the companion's
+  exported names and arities is a stability obligation
+  for the v0.1 release.
+- Reports its version as an integer (monotonically
+  increasing). This crate's compile-time `MIN_COMPANION_VERSION`
+  is the floor; the companion library may evolve above
+  it, but never below without coordinated bump.
+- Implements the action-runner with the per-action
+  5-second timeout and skip-on-failure semantics from
+  *Behavioural guarantees*.
+
+The Rust side checks the companion is present and
+versioned correctly on `Anchor::install`; absence or
+mismatch surfaces as a typed `CompanionError`. The
+companion's source, build, and deployment story are the
+companion library's scope doc's problem, not this crate's.
+
+## Out of scope
+
+### Out of domain
+
+Permanent, principled scope cuts.
+
+- **Arbitrary code execution on the peer.** The
+  `CleanupAction` enum is closed -- five typed variants
+  cover the recurring shapes plus a typed `Apply` MFA for
+  the long tail. Shipping Erlang source or bytecode for
+  the peer to execute on disconnect is fabrication
+  territory and HCR-safety adjacent. This crate does not
+  do it; consumers needing more flexibility extend the
+  enum upstream (the companion's `run_actions/1` is the
+  closed interpreter).
+- **Async runtimes.** ADR 0002. The blocking surface is
+  the v0.1 shape; an async sibling lands as a separate
+  adapter crate if a consumer demands it.
+- **Salsa.** ADR 0003. This crate is operational, not a
+  query layer.
+- **Logging.** Foundation rule. Errors are typed values
+  surfaced through `AnchorError`.
+- **Reconnection after the connection drops.** Once the
+  dist channel is gone, the `Anchor` is moot -- the
+  peer-side process has either already run cleanup or
+  is about to. Reconnecting is the connection-pool's
+  job (out of this crate's domain).
+- **Discovery of the peer.** Cluster-strategy concern,
+  not this crate's. The consumer brings a `NodeName`
+  for the peer; how they found it is out of scope.
+- **Installing the companion library on the peer.**
+  Operator's job. This crate detects presence and
+  version; it does not deploy code.
+
+### Deferred (with engineering reason)
+
+- **Streaming / closure-style cleanup actions.** "Run
+  this arbitrary Erlang function on disconnect," shipped
+  as serialised bytecode or as a fun reference, is the
+  natural follow-on. *Engineering reason:* serialising
+  funs across the dist channel is fabrication territory
+  and HCR-safety adjacent (the loaded code may not match
+  on the peer side; the binding closure may reference
+  modules absent on the peer). The right home for this
+  is alongside HCR-safety primitives when the
+  `rizer-hcr-safety` work surfaces a safe-fun protocol.
+  Until then, `CleanupAction::Apply { module, function,
+  args }` covers the cases consumers can name in advance.
+
+## Definition of done for v0.1
+
+- The full public surface (`Anchor` + four methods,
+  `CleanupAction` enum, `AnchorError` + `CompanionError`
+  enums) implemented as documented. No `unsafe`, no
+  `panic!` on user input, no `unwrap` in non-test code.
+- The five wire-shape RPCs encode and decode against the
+  declared protocol. The version probe runs on every
+  `install`.
+- Per-action 5-second timeout and skip-on-failure
+  behaviour in the companion library, mirrored in the
+  Rust-side test that exercises a slow action.
+- Mock-adapter unit / lifecycle tests
+  (`tests/lifecycle.rs`, `tests/reply_unwrapping.rs`)
+  via `rizer_otp_harness::mock::MockAdapter`: one test
+  per error variant, install/update/ping/cleanup_now
+  envelope assertions, drop-without-cleanup_now does
+  not RPC.
+- Real-OTP integration test (`tests/realotp.rs`,
+  `#[ignore]` by default) via
+  `rizer_otp_harness::OtpFixture`: loads the
+  `rizer_companion` library onto the ephemeral node,
+  installs an anchor with a `DeleteEtsTable` action,
+  drops the consumer's dist connection, reconnects, and
+  asserts the ETS table is gone. Second scenario:
+  explicit `cleanup_now` runs synchronously and the
+  reply confirms.
+- `pub use rizer_etf::TermDescription;` in `error.rs`;
+  no local `TermDescription` redefinition (canonical
+  type lives in `rizer-etf`).
+- Layer 6 entry in `crates/xtask/src/main.rs::layer_map`
+  with edges to `rizer-symbols` (1), `rizer-erldist` (4),
+  `rizer-erldist-blocking` (5), `rizer-rpc` (4). All
+  five gates green: `cargo build --workspace`,
+  `cargo clippy --workspace --all-targets -- -D
+  warnings`, `cargo test --workspace`, `cargo fmt
+  --check --all`, `cargo xtask check-layers`.
+- Per-`AnchorError` variant unit test asserting the
+  specific typed error fires for the constructed
+  scenario.
+- Scope-doc Status set to `ready (v0.1)` and the
+  per-crate at-a-glance row in `02-roadmap.md` updated
+  accordingly.
+
+## Test strategy
+
+- **Unit tests against constructed reply terms.** One
+  test per `AnchorError` and `CompanionError` variant.
+  `Companion(NotInstalled)` is exercised by feeding the
+  decoder a `{badrpc, {EXIT, {undef, _}}}` shape from a
+  stubbed adapter; `VersionMismatch` by feeding an
+  integer below the minimum; `InvalidAction` by feeding
+  the companion's documented `{error, {invalid_action,
+  _}}` reply.
+- **Mock-adapter lifecycle tests.** `MockAdapter`
+  records sent envelopes and replies with canned terms.
+  Coverage: install -> ping -> update -> cleanup_now
+  happy path; install with version-mismatch reply;
+  drop-without-cleanup_now issues no RPC; cleanup_now
+  consumes the handle (compile-time enforced by
+  `self`).
+- **Real-OTP integration test.** `OtpFixture` boots an
+  ephemeral node with the `rizer_companion` library on
+  its code path. The test installs an anchor that will
+  `DeleteEtsTable(some_table)`; the consumer creates
+  the ETS table, drops the connection, reconnects, and
+  asserts the table is gone. Mirror scenario for
+  `cleanup_now` invokes the cleanup synchronously and
+  asserts the reply confirms.
+- **No separate oracle file.** Per ADR 0016 (adapter-
+  crate oracle carve-out), this crate's wire shapes are
+  the companion library's protocol, not an OTP-defined
+  format. The real-OTP integration test is the live
+  differential. The companion library's own tests
+  (separate artifact) pin its end of the contract.
+
+## Trust model
+
+The peer is cookie-authenticated at the dist layer; same
+posture as the rest of the phase-9.5 live family. The
+consumer trusts the deployed `rizer_companion` library
+is what it claims to be -- the operator deployed it, the
+same operator deployed the rest of the peer's code, and
+the trust boundary is the BEAM node's code path. A
+malicious companion implementation could ignore actions
+or run different ones; that is the same threat model as
+a malicious peer-side `application:start/1` handler,
+out of scope per the project's trust model. Same-access
+caveat applies: the user attacking themselves is out of
+scope.
+
+## Performance budget
+
+- **Cold path.** `install` is one round-trip plus the
+  version probe (two RPCs). Latency dominated by the
+  dist round-trip (sub-millisecond on loopback, tens of
+  milliseconds on a typical LAN). Crate-local work --
+  encode + decode + handle construction -- is
+  microseconds.
+- **Warm path.** `update`, `ping`, `cleanup_now` are each
+  one round-trip. Per-call crate-local overhead in the
+  microseconds. No long-running steady state -- the
+  anchor's job is to wait for `{nodedown, _}`, which has
+  no Rust-side cost.
+- **"Don't be embarrassing".** The crate adds no work
+  beyond what the underlying RPC demands.
+- **Benchmarks.** Deferred-with-trigger per ADR 0015.
+  Trigger: a workload that installs and tears down
+  hundreds of anchors per second (a fan-out tool
+  spraying anchors across a cluster) where the
+  installation overhead becomes visible.
+
+## Runtime stance
+
+Blocking adapter, `!Send` (the underlying `DistConnection`
+is `!Send`); `!Sync` (one consumer per anchor handle).
+Matches the rest of the phase-9.5 live family.
+`std`-only plus `rizer-symbols`, `rizer-erldist`,
+`rizer-erldist-blocking`, `rizer-rpc`, `rizer-etf` (for
+`TermDescription`), and `thiserror`.
+
+## Open questions
+
+1. **Library mode vs spawned mode.** v0.1 requires the
+   `rizer_companion` library on the peer's code path.
+   An alternate "spawn the anchor process from a small
+   built-in function via `erlang:spawn/3` with no
+   peer-side code" mode would lift the deployment
+   requirement, but at the cost of a limited
+   `CleanupAction` set (only what can be expressed
+   without helper modules). Not earned at v0.1; revisit
+   if a consumer profile surfaces where the operator
+   cannot deploy the companion (e.g. a forensic tool
+   reaching into a production node it does not own).
+2. **Multiple-anchor coordination on the same peer.**
+   v0.1 supports it trivially -- each `Anchor` is its
+   own peer-side process with its own action list. A
+   future "coalesced anchor" abstraction that merges
+   multiple consumers' actions into a single peer-side
+   process would reduce the peer-side process count for
+   fan-out tools. Not earned at v0.1; per-`Anchor`
+   isolation is the right default.
+3. **Per-action timeout configurability.** v0.1 hard-
+   codes 5 seconds per action in the companion's
+   `run_actions/1`. A configurable per-action timeout
+   (sent as part of the action tuple) would let
+   consumers tune for known-slow cleanup (e.g. a large
+   `cover:uncover/1` over a big module set). Trigger:
+   a consumer surfaces a workload where 5 seconds is
+   too short. The semantics of "skip on timeout"
+   should be re-examined at the same time -- a long
+   action may still complete; a configurable
+   "best-effort vs strict" mode may earn its place.
+
+## Notes on design choices
+
+Four load-bearing decisions, surfaced because the
+alternatives are tempting:
+
+- **`monitor_node`-based detection, not link-to-
+  controller.** The natural temptation is to find the
+  dist controller pid on the peer side and link the
+  anchor to it: when the controller exits, the anchor's
+  trap-exit handler runs cleanup. We deliberately do
+  not. The dist controller is an `erts_internal`-
+  flavoured implementation detail; its pid is not part
+  of OTP's stable contract, and finding it requires
+  poking at internal data structures. `monitor_node/2`
+  is the documented public BIF for "tell me when the
+  connection to that node goes away," and OTP's own
+  `net_kernel` relies on the same mechanism for its
+  `nodedown` notification. Using the public BIF avoids
+  the version-skew risk and the
+  `erts_internal`-coupling.
+- **Typed `CleanupAction` enum, not free-form MFA.**
+  A single `Apply { M, F, A }` variant would cover
+  every use case the typed variants do; we picked five
+  typed variants plus `Apply` for the long tail. The
+  typed variants document intent (a reviewer reading
+  the call site sees "uncover this module on
+  disconnect" without parsing an MFA), constrain the
+  companion's validation surface (we check shape on
+  each variant rather than trusting a generic MFA), and
+  give the companion's `run_actions/1` a closed set to
+  optimise -- e.g. `StopTracer` runs both `dbg:stop/0`
+  and the trace BIF cleanup in one shot. `Apply` is the
+  escape valve for the cases we did not enumerate.
+- **Single crate, no codec / -live split.** Per ADR
+  0017, the split-crate pattern applies to phase-9.5
+  BIF-query wrappers where the codec is the value-add.
+  This crate's value-add is the lifecycle contract --
+  the peer-side process, the `{nodedown, _}`
+  subscription, the action runner. Splitting into a
+  `rizer-anchor` codec + `rizer-anchor-live` adapter
+  would be ceremony, not separation of concerns: the
+  codec would have nothing to do (the wire shapes are
+  the companion's protocol, which the live half drives
+  end-to-end). The single-crate lifecycle pattern
+  matches `rizer-trace-live` and `rizer-msacc-live`.
+- **Companion library required; no in-band code load.**
+  The natural temptation is to ship a small Erlang
+  module from the Rust side via `code:load_binary/3` so
+  the operator does not have to deploy the companion
+  separately. We deliberately do not. Loading code on a
+  remote node is its own trust decision (the operator
+  who has not authorised that code is now running it);
+  it carries version-skew risk against the supported
+  OTP range; and it makes hot-code-reload semantics on
+  the peer this crate's problem instead of the
+  operator's. Requiring the operator to deploy
+  `rizer_companion` as part of the peer's release keeps
+  the trust boundary at the BEAM's code path, which is
+  where the operator already manages code provenance.
