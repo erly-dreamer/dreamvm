@@ -288,8 +288,13 @@ For deeper orientation (when designing or evaluating proposals):
    crate oracle carve-out; 0017 mandates the phase-9.5 BIF-
    wrapper sans-io / -live split.
 7. `docs/design/00-overview.md` -> ecosystem vision, planned
-   tiers.
-8. `docs/design/01-architecture.md` -> crate map and dataflow.
+   tiers; includes the future `erly-` / `rizer-` split
+   direction (generic BEAM building blocks vs analysis-
+   specific machinery).
+8. `docs/design/01-architecture.md` -> crate map and dataflow;
+   leads with the node-shape spectrum (initiator-only client,
+   hidden cluster member, visible real node) that the
+   foundation crates compose into.
 9. `docs/design/02-roadmap.md` -> per-crate sequence and scope.
 10. `docs/design/03-axes-of-growth.md` -> framework for evaluating
     proposed crates.
