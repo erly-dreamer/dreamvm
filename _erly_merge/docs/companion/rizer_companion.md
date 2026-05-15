@@ -250,6 +250,44 @@ application module that exists only to satisfy `.app.src`'s
   anchors are spawned on-demand by RPC workers and own their
   own lifecycle.
 
+## Peer-OTP compatibility
+
+Minimum peer OTP: 26.0 (matches the project floor in
+docs/stewardship/peer-otp-range.md).
+
+BIFs used by the companion library:
+
+- erlang:monitor_node/2,3 -- stable since early OTP. Used by the
+  anchor process.
+- erlang:spawn_monitor/3 -- stable. Used for per-cleanup-action
+  isolation in the anchor's run_actions/1.
+- erlang:unregister/1, ets:delete/1 -- stable; raise badarg on
+  missing target which run_actions/1 catches.
+- ets:first/1, ets:next/2 -- stable. Used by ets_first_keys/2.
+  Note: dirty reads on tables with concurrent writes; consumers
+  wanting consistency need safe_fixtable/2 (currently NOT used;
+  Open question Q4).
+- cover:uncover/1 -- cover module API; available across the peer-
+  OTP range. The cover:bump/5 instrumentation function used by the
+  classic form-patch path is OTP-version-specific; the modern
+  shape (OTP 27+) uses counters:add(persistent_term:get({cover, Mod}),
+  Index, 1). rizer-erl-rewrite emits the modern shape; older OTP
+  consumers pre-load a shim if needed.
+
+The companion library does NOT use BIFs that have signature drift
+across the supported OTP range. New BIFs introduced after OTP 26
+(e.g., code:set_coverage_mode/1, code:get_coverage/2 in OTP 27)
+are NOT used by the companion; they're called via rizer-cover-live
+on the peer if the peer supports them. The companion's job is
+limited to cleanup + ETS helpers; cover-mode management is the
+caller's concern.
+
+Companion library version vs peer OTP version: independent. Bumping
+the companion library version signals a wire-protocol or function-
+signature change between Rust side and companion side; it does NOT
+imply OTP-version constraints. The peer-OTP floor moves independently
+based on which BIFs the companion's implementation chooses to call.
+
 ## Build and deployment
 
 The library lives at `companion/rizer_companion/` in this

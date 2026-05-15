@@ -191,6 +191,27 @@ wants forever (the cluster will eventually come back); a
 one-shot tool typically wants a small bound (fail fast and
 report). Consumers pick deliberately.
 
+### Jitter randomness source
+
+The `jitter_fraction` field on `ReconnectPolicy::ExponentialBackoff`
+requires a randomness source for the jitter computation. The pool's
+default is `rand::thread_rng()` (thread-local OS-seeded RNG).
+
+For deterministic testing, `PoolConfig::jitter_rng` accepts a custom
+`Box<dyn rand::RngCore + Send>`. Test fixtures can pass a
+`rand::rngs::StdRng::seed_from_u64(test_seed)` for reproducible
+reconnect timing.
+
+```text
+pub struct PoolConfig {
+    // ... existing fields ...
+    pub jitter_rng: Option<Box<dyn rand::RngCore + Send>>,  // None = thread_rng
+}
+```
+
+The default of `None` is correct for production (each Pool gets
+fresh entropy); tests opting in get reproducibility.
+
 ### Connector closure (not a trait)
 
 `Pool::with_connector` takes a boxed `FnMut(&NodeName) ->
