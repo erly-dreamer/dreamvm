@@ -274,6 +274,151 @@ duplicating.
    IPv6-only hosts are out of scope (matches existing
    realotp.rs behaviour).
 
+### Pending implementation (foundation buildout)
+
+The foundation buildout (`docs/process/plan.md` *Up next*)
+introduces test patterns the current harness cannot express.
+Each entry lands when its first consumer wave is queued for
+implementation; this section is the authoritative checklist
+for what the harness owes those consumers.
+
+**MockAdapter modes:**
+
+1. **trap_exit scenarios.** A mode that emits a `DOP_EXIT`
+   `DistEvent` (or the post-consolidation equivalent) so
+   `rizer-node` / `rizer-rpc` subscription tests can verify
+   the `trap_exit = true` vs `trap_exit = false` branch in
+   their consumer logic. Mode shape: `MockAdapter::with_exit
+   (peer_pid, reason)` emits one exit event on next `poll`.
+2. **Inbound `$gen_call` delivery.** A mode that delivers a
+   `RegSend` to a named pid carrying a `$gen_call`
+   envelope, and records the consumer's reply (via
+   `Node::reply_gen_call` once that surface exists) for
+   shape assertion. Shape: `MockAdapter::with_inbound_call
+   (target, payload)`; the recording buffer captures the
+   outbound reply and the test asserts against it.
+3. **Multi-pid mailbox dispatch.** A mode that delivers
+   messages addressed to N distinct local pids in one
+   `poll`, so `rizer-node` mailbox-routing tests can verify
+   each `Mailbox` observes the right subset. Shape:
+   `MockAdapter::with_fanout(Vec<(Pid, Term)>)`.
+4. **Slow-peer / `send_blocking`.** A mode that delays
+   acking outbound writes by N polls, exercising the
+   `send_blocking` blocks-until-drain-or-deadline path
+   on `rizer-erldist-blocking`. Shape:
+   `MockAdapter::with_slow_drain(per_send_polls)`.
+5. **Lifecycle event emission.** A mode that emits
+   `DistConnectionEvent` shapes (connection drop, tick
+   timeout, backpressure threshold crossed) on a scripted
+   schedule, so `rizer-erldist-blocking`'s lifecycle stream
+   tests can assert ordering and content without booting a
+   real peer. Shape: `MockAdapter::with_lifecycle_script
+   (Vec<DistConnectionEvent>)`.
+6. **Multi-peer fan-out.** A `MultiMockAdapter` (or
+   per-peer `MockAdapter` factory) for `rizer-dist-pool`'s
+   pool tests: N peers in one test, each scriptable
+   independently, sharing a single recording buffer keyed
+   by peer. Shape: `MockAdapter::pair(n_peers)` returning
+   `Vec<MockAdapter>` plus a shared `Rc<RefCell<HashMap<
+   PeerInfo, Vec<DistMessage>>>>`.
+7. **TLS cert verifier hooks.** Scenarios that drive
+   consumer-supplied `ServerCertVerifier` /
+   `ClientCertVerifier` callbacks for
+   `rizer-erldist-tls-blocking`. Shape:
+   `MockAdapter::with_handshake_cert(cert_chain)` so the
+   verifier hook fires with a known input; the recording
+   buffer captures the verifier's return value.
+8. **Handler panic injection.** A mode that runs the
+   consumer's event handler under `catch_unwind`, asserts
+   the `NodeEvent::HandlerPanicked` event fires, and
+   verifies the node continues running. Shape:
+   `MockAdapter::with_panicking_handler(panic_at_event_n)`.
+
+**OtpFixture extensions:**
+
+1. **Companion library auto-load.**
+   `OtpFixture::with_companion_library()` builder method
+   that adds `rizer_companion` to the started node's code
+   path. Required for `rizer-anchor`,
+   `rizer-cluster::ets::first_keys`, and
+   `rizer-cover-live`'s form-patch path -- each of which
+   depends on a peer-side BEAM module living in the
+   companion library (see `docs/companion/rizer_companion.md`).
+2. **Multi-OTP version support.**
+   `OtpNodeSpec::otp_release(major)` selecting a non-pinned
+   `erl` via `mise exec erlang@<vsn> -- erl`. Deferred entry
+   below earns its place when the Multi-OTP CI matrix lands
+   (see `docs/process/plan.md`); this is its primary
+   adoption surface.
+3. **TLS dist enablement.**
+   `OtpFixture::with_tls(TlsConfig)` builder method that
+   starts the OTP node with `inet_tls_dist` enabled via the
+   `-proto_dist inet_tls` / `-ssl_dist_optfile <path>`
+   command-line shape. Required for
+   `rizer-erldist-tls-blocking::tests/realotp.rs`.
+4. **Multi-node fixture.** `OtpFixture::start_cluster(n)`
+   returning `Vec<OtpFixture>` with peers pre-connected via
+   `net_kernel:connect_node/1`. The single existing deferral
+   above (`OtpClusterFixture`) is the same axis; the
+   foundation buildout makes this load-bearing for
+   `rizer-cluster-fanout`, `rizer-dist-pool`, and
+   `rizer-node`'s multi-peer tests rather than waiting on
+   `rizer-net-kernel`.
+5. **Coverage mode pre-arming.**
+   `OtpFixture::with_coverage_support()` ensuring the
+   BEAMASM build is the one started so
+   `code:coverage_support/0` returns a non-empty list.
+   Required for `rizer-cover-live`'s native-path realotp
+   tests; without this the fixture defaults to whichever
+   `erl` `mise` resolves first, which may or may not have
+   coverage support compiled in.
+6. **Eval / load helpers.** A way to compile arbitrary
+   Erlang source on the fixture (e.g.
+   `OtpFixture::compile_and_load(module_name, source)`)
+   used by `rizer-erl-rewrite`'s differential tests and by
+   xtask oracle probes that synthesize one-off modules.
+
+### Canonical test patterns
+
+Reference recipes for the patterns the harness supports today
+and will support after the Pending list lands. One paragraph
+each, with `cite` pointing at the implementation.
+
+- **Lifecycle close.** `MockAdapter::dropping_after_send`
+  records one outbound send, then emits
+  `DistEvent::Closed` on the next poll. The companion
+  `Rpc::on_event` handles `Closed` by calling
+  `on_disconnect` internally; the test asserts the
+  consumer's `NodeDown` (or `XLiveError::Adapter`)
+  routing. Used across `rizer-process-info`,
+  `rizer-system-info`, `rizer-app-runtime`,
+  `rizer-trace-live`, `rizer-instrument-live`,
+  `rizer-msacc-live`. Cite: `mock::MockAdapter`
+  `Mode::DroppingAfterSend` arm.
+- **Scripted reply.** `MockAdapter::new(replies)` pops one
+  reply per `send` and delivers it as an `AliasSend`
+  carrying the captured outgoing alias. The test scripts
+  the canned response shape and asserts the consumer
+  parses it correctly. Cite: `mock::MockAdapter`
+  `Mode::Replies` arm + `extract_alias`.
+- **Send failure.** `MockAdapter::failing()` returns
+  `Err(MockError(...))` from every `send` so the test
+  exercises the `XLiveError::Adapter(_)` routing path.
+  Cite: `mock::MockAdapter` `Mode::Failing` arm.
+- **Real-OTP differential.** `OtpFixture::start(spec)`
+  boots epmd + erl; the test connects via
+  `rizer-erldist-blocking`, exercises the verb / feature
+  under test against the real peer, and asserts behaviour
+  matches the consumer crate's model. Cite:
+  `OtpFixture::start` + each consumer's
+  `tests/realotp.rs`.
+- **Multi-node (pending).** `OtpFixture::start_cluster(n)`
+  boots N peers pre-connected; the test exercises
+  cluster-wide verbs against the cluster shape. Lands with
+  the multi-node fixture in Pending; the trigger is
+  `rizer-cluster-fanout` / `rizer-dist-pool` / `rizer-node`
+  multi-peer tests.
+
 ## Out of scope
 
 ### Out of domain

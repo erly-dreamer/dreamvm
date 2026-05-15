@@ -173,6 +173,81 @@ table:
     `-live` split does not apply (the codec already lives in
     `rizer-cover`).
 
+## First implementation steps
+
+When foundation-buildout implementation starts (currently all
+nine new crates are scope-doc-complete with no code), the
+literal first work units are:
+
+1. **xtask `layer_map` + `Cargo.toml` workspace entries.**
+   `crates/xtask/src/main.rs::layer_map` gains the nine new
+   crates: `rizer-anchor` (6), `rizer-dist-pool` (6),
+   `rizer-cluster-strategy` (6), `rizer-cluster-fanout` (7),
+   `rizer-erldist-tls-blocking` (5), `rizer-node` (7),
+   `rizer-erl-rewrite` (3), `rizer-cover-live` (7), plus
+   `rizer-cluster-mutate` (6) when its scope doc lands. The
+   workspace root `Cargo.toml` gains a `members` entry per
+   crate. Without these, `cargo xtask check-layers` will not
+   recognize the new crates and `cargo build --workspace`
+   skips them.
+2. **Companion library scaffold.** Create
+   `companion/rizer_companion/` with a `rebar.config`,
+   `src/rizer_companion.app.src`, and empty initial modules:
+   `rizer_companion`, `rizer_companion_anchor_proc`,
+   `rizer_companion_ets_helper`, `rizer_companion_app`. Per
+   `docs/companion/rizer_companion.md`. The scaffold lands
+   before `rizer-anchor` so anchor's first integration test
+   has a real peer-side module to load.
+3. **Wave 1 starts with `rizer-erldist` atom cache + SPAWN
+   family.** The longest-pole foundation widening: atom
+   cache (`DFLAG_DIST_HDR_ATOM_CACHE`, per-direction
+   unidirectional state, prime-2039 hash) is substantial
+   (~6-8 weeks per the buildout estimates) and gates every
+   downstream consumer that wants the OTP-default header
+   shape. Plan a focused implementation pass; do not
+   interleave with the lifecycle stream / backpressure /
+   stats work in `rizer-erldist-blocking` -- those land
+   sequentially in wave 1 after the atom cache.
+4. **Differential oracle probes.**
+   `crates/rizer-erldist/oracles/` gains new probe Erlang
+   code for atom-cache scenarios (cache hit / miss / flush
+   shapes), SPAWN-family scenarios (`SPAWN_REQUEST` /
+   `SPAWN_REPLY` / `SPAWN_REQUEST_TT`), and concurrent
+   in-flight RPC (interleaved alias sends). The probe
+   builds extend the existing `oracles/erldist/probe.erl`
+   pattern; do not invent a new oracle shape.
+5. **MockAdapter feature additions to `rizer-otp-harness`.**
+   Per the Pending list in
+   `docs/crates/rizer-otp-harness.md`: trap_exit, inbound
+   `$gen_call`, multi-pid fan-out, slow-peer
+   `send_blocking`, lifecycle event scripting, multi-peer
+   `MultiMockAdapter`, TLS cert verifier hooks, handler
+   panic injection. Each lands when its first consumer
+   wave is ready; do not pre-build modes without a
+   consumer.
+6. **OtpFixture extensions.** Per the same Pending list:
+   `with_companion_library()`,
+   `OtpNodeSpec::otp_release(major)`, `with_tls(config)`,
+   `start_cluster(n)`, `with_coverage_support()`,
+   `compile_and_load(...)`. Same first-consumer rule
+   applies.
+7. **Multi-OTP CI matrix.** Already named explicitly in
+   *Up next* (deferred from check-fixtures-compile MVP):
+   `.github/workflows/matrix.yml`, `just preflight-matrix`,
+   per-version `oracles/fixture-compile/` results. The
+   foundation buildout makes this load-bearing for the
+   `rizer-erldist` atom-cache work (header shape varies
+   across OTP versions) and for
+   `rizer-erldist-tls-blocking` (TLS dist defaults shifted
+   in OTP 26).
+
+Each step has a clear handoff: the scope doc owns the
+contract, the implementation lands the code, the tests verify
+against real OTP (via `rizer-otp-harness::OtpFixture` plus
+the oracle probes). Step 1 is mechanical; steps 2 and 5-7 are
+infrastructure-tier; steps 3 and 4 are the substantive
+engineering work that gates the rest of the buildout.
+
 ## Eventually
 
 Phases 7-11 of `docs/design/02-roadmap.md`. Detail there, not
