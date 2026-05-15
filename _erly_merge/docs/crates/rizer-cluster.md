@@ -145,6 +145,30 @@ parameterized `DictionaryKey(Term)` is excluded). The default set:
 - `reductions`, `last_calls` (when enabled)
 - `trace`, `error_handler`
 
+The full OTP-supported `Item` set (`erlang.erl:8348-8386`) is
+larger than the curated default. `ProcessInfoKeys::all()` covers
+every unit variant; consumers reach for it when they want a
+firehose view, but the per-key shapes for several variants are
+size-unsafe or require dedicated parsers. Items in the full set
+but not the default:
+
+- **Size-unsafe / sampling-sensitive**: `backtrace` (full call
+  stack binary), `binary` (per-ref-binary table), `dictionary`
+  with a `{dictionary, Key}` filter (full dict is in the default,
+  but per-key filtering is parameterised), `garbage_collection_info`
+  (GC stats dump), `priority_messages` (priority queue dump,
+  added OTP 27+).
+- **Useful but absent from default**: `async_dist`, `catchlevel`,
+  `initial_call`, `label`, `min_heap_size`, `min_bin_vheap_size`,
+  `message_queue_data`, `parent`, `sequential_trace_token`,
+  `suspending`.
+
+The curated 23-key default is what
+`rizer-explorer`'s top-N process view exercises. A consumer
+wanting `initial_call` or `parent` constructs its own
+`ProcessInfoKeys` set rather than waiting for the default to
+grow; the typed surface accepts every documented variant.
+
 `ProcessInfo` is the typed record the parser produces. Every
 field is `Option<T>` because `process_info/2` returns only the
 keys it could resolve. Field types use `rizer-symbols`
@@ -202,7 +226,11 @@ Tree walks issue one `which_children/1` call per supervisor
 node (a sequence of RPC round trips, not one batch -- the
 adapter polls each in turn). The recursive walk lives in the
 `Session` ergonomics layer; the bare submodule API is one
-RPC at a time.
+RPC at a time. A batched single-round-trip walk via a
+companion-side helper is the natural follow-on once the walk
+surfaces as a bottleneck (see Open question 3); the
+companion-deployment story matches `ets::first_keys` and
+`rizer-anchor`'s already-paved path.
 
 ### `ets` submodule
 
@@ -223,6 +251,28 @@ use either an atom name or the reference table id).
 `EtsInfoKeys` covers the v0.1-supported subset: `name`, `type`,
 `size`, `memory`, `owner`, `protection`, `keypos`,
 `heir`, `read_concurrency`, `write_concurrency`, `compressed`.
+
+OTP's full `ets:info/2` key set (`ets.erl:676-679`) also includes
+`binary`, `decentralized_counters`, `fixed`, `id`, `named_table`,
+`node`, `safe_fixed`, `safe_fixed_monotonic_time`, and `stats`.
+Deferred for v0.1 with the following reasoning:
+
+- `binary` returns the per-ref-binary table on the *owner*
+  process, not the table itself; useful for binary-leak hunts
+  but size-unsafe (deferred as a consumer-driven extension).
+- `decentralized_counters` (added OTP 23+) is a boolean useful
+  when diagnosing scalability-counter overhead; mechanical to
+  add when a consumer asks.
+- `fixed`, `safe_fixed`, `safe_fixed_monotonic_time` describe
+  in-traversal fixation state -- typically transient and only
+  meaningful while a consumer holds a fold open. Out-of-domain
+  for the read-only single-snapshot surface.
+- `id`, `named_table`, `node` are static identity bits already
+  implicit in `EtsTableId`. Adding them is duplication unless a
+  consumer specifically asks.
+- `stats` returns a tuple of internal performance counters
+  whose shape changes across OTP versions. Deferred until the
+  shape stabilises or a consumer wants the volatility.
 
 `first_keys` calls `rizer_companion:ets_first_keys(Table, Max)`
 on the peer (the same `rizer_companion` library `rizer-anchor`
@@ -262,6 +312,38 @@ pub fn nodes(rpc: &mut Rpc) -> Result<(PendingId, DistMessage, ReplyParser<Vec<N
 `schedulers`, `schedulers_online`, `logical_processors`,
 `atom_count`, `atom_limit`.
 
+OTP's `system_info/1` surface (`erlang.erl:10409-10506`) is much
+larger. The v0.1 11-key set is the curated "uniformly-sized,
+predictably-shaped, no allocator dump" subset. Items that *could*
+be added but are not, by category:
+
+- **Scheduler / dirty-scheduler axes**: `dirty_cpu_schedulers`,
+  `dirty_cpu_schedulers_online`, `dirty_io_schedulers`,
+  `logical_processors_available`, `logical_processors_online`,
+  `multi_scheduling`. Adding these is mechanical; deferred as a
+  consumer-driven extension when explorer surfaces the need.
+- **Identity / build axes**: `creation`, `nif_version`,
+  `driver_version`, `system_architecture`, `wordsize`,
+  `emu_flavor`, `emu_type`, `start_time`, `end_time`. Useful for
+  cluster-version diagnostics; deferred for the same reason.
+- **Size-unsafe / allocator-dump shapes**: `allocated_areas`,
+  `allocator`, `{allocator, _}`, `alloc_util_allocators`,
+  `{allocator_sizes, _}`, `procs`, `info`, `loaded`, `dist`,
+  `dist_ctrl`, `check_io`, `cpu_topology`, `scheduler_bindings`,
+  `os_monotonic_time_source`, `os_system_time_source`. These
+  return either large binaries, deeply-nested allocator state, or
+  per-process / per-port dumps; an explicit deferral applies (a
+  consumer wanting these reaches for `rizer-rpc` directly until
+  a typed parser is earned).
+- **Hardware-query / mutating**: `update_cpu_info` (mutates
+  internal state). Out-of-domain for a read-only crate.
+- **Settings introspection** (constant or rarely-changing):
+  `time_correction`, `time_offset`, `time_warp_mode`,
+  `kernel_poll`, `port_parallelism`, `dist_buf_busy_limit`,
+  `outstanding_system_requests_limit`. Useful as a single
+  one-shot at session start; deferred until a consumer surfaces
+  the need.
+
 **Design note**: `system_info` takes a single key per call. Batching
 would require passing an external fun reference across the wire
 (`Term::Export`), which was not verified to be correctly wired for all
@@ -279,6 +361,26 @@ latency becomes a problem in practice.
 `scheduler_wall_time`, `garbage_collection`, `io`. Each
 returns a typed `StatisticsValue` shaped per the OTP source
 (some are 2-tuples, some are lists of per-scheduler values).
+
+The full OTP statistics key set (`erlang.erl:9372-9430`) also
+includes `active_tasks`, `active_tasks_all`, `context_switches`,
+`exact_reductions`, `microstate_accounting`, `run_queue_lengths`,
+`run_queue_lengths_all`, `scheduler_wall_time_all`,
+`total_active_tasks`, `total_active_tasks_all`,
+`total_run_queue_lengths`, `total_run_queue_lengths_all`.
+Deferred for v0.1:
+
+- `microstate_accounting` returns a list of per-thread maps with
+  internal-state-name keys whose set is documented but unstable
+  across OTP versions; the typed shape lives next to
+  `rizer-msacc-live` (phase 9.5), not here.
+- `active_tasks*`, `run_queue_lengths*`, `total_*` are per-
+  scheduler arrays that overlap with `run_queue` for the common
+  "is this node overloaded" question; adding them is mechanical
+  once a consumer wants the per-scheduler breakdown.
+- `context_switches`, `exact_reductions` are extra-resolution
+  axes on existing keys; deferred until a profiling-grade
+  consumer surfaces.
 
 ### `Session` ergonomics layer
 
@@ -412,7 +514,12 @@ messages do not embed entire decoded terms.
 - **Bytecode-level introspection.** `code:get_object_code/1`
   and `beam_lib`-equivalent on the remote node is a separate
   concern that uses `rizer-beam-format` + a different RPC
-  shape; not this crate.
+  shape; not this crate. `code:all_loaded/0` and
+  `code:which/1` (read-only module-table queries) are
+  trivially addable but cleanly belong with the bytecode-
+  introspection crate (a sibling `rizer-cluster-code` that
+  ships when its scope doc is nailed down), not as a
+  fragment in this one.
 - **Mutation operations.** `erlang:exit/2`, `erlang:suspend_
   process/1`, `code:purge/1`, `application:stop/1`. v0.1 is
   read-only by design. A `rizer-cluster-mutate` sibling crate
@@ -425,7 +532,13 @@ messages do not embed entire decoded terms.
   delegation (see *net_kernel / global delegation* above);
   `pg`/`pg2` group membership and `mnesia` table introspection
   remain separate-crate concerns (`rizer-cluster-pg`,
-  `rizer-cluster-mnesia`, ...) with their own scope docs.
+  `rizer-cluster-mnesia`, ...) with their own scope docs. The
+  framing: each is a substantive query surface with its own
+  type-rooted reply shapes (group lists, table replication
+  state, transaction logs) that exceeds the "one verb, one
+  parser" weight `rizer-cluster` keeps per submodule. The
+  sibling-crate split lets each evolve on its own oracle and
+  fixture cadence; cluster stays focused.
 - **Multi-node fan-out and pool management.** Driving the
   same cluster verb across N peers in parallel with per-target
   failure isolation lives in `rizer-cluster-fanout` (the
@@ -441,6 +554,14 @@ messages do not embed entire decoded terms.
 - **DoS hardening.** Per stewardship trust model, we trust the
   authenticated peer at the dist layer. Reply-size bounds
   inherit from `rizer-erldist`'s caps.
+- **`dets` table introspection on a remote node.** The local
+  on-disk file shape is owned by the separate `rizer-dets`
+  crate; remote-node `dets:info/1` queries are mechanically
+  similar to the `ets::info` path but with their own
+  (non-overlapping) typed shapes. A `cluster::dets` submodule
+  is a focused future addition once a `rizer-dets`-codec-pair
+  exists to delegate to per ADR 0017; today's `rizer-dets`
+  scope is file-format only, not RPC.
 
 ### Deferred (with engineering reason)
 
@@ -469,6 +590,32 @@ messages do not embed entire decoded terms.
   `DistConnection` impl (the canonical impl lives in that
   crate, next to the type). Async lands when its adapter does
   (per `rizer-erldist-tokio`'s pace).
+- **Extended `ProcessInfoKeys` / `SystemInfoKey` /
+  `EtsInfoKey` / `StatisticsKey` variants.** The four typed
+  enums cover the curated subsets that `rizer-explorer`'s
+  first views exercise. The full OTP-supported axes (see the
+  per-submodule notes above) include additional variants that
+  are mechanically addable -- the wire shape is one extra
+  atom per key, the parser is one match arm per typed shape.
+  Engineering reason for deferral: each variant addition is a
+  small chunk of type-design work plus reply-parser coverage;
+  shipping the full surface without a forcing function
+  conflicts with the scope-doc-simplicity discipline. Each
+  variant lands when a consumer surfaces the need; the typed
+  enums grow over time without breaking the existing surface.
+- **Companion-side batched `supervision_tree`.** A single
+  `rizer_companion:supervision_tree(Root)` RPC running the
+  recursive walk peer-side would collapse N round trips into
+  one. Engineering reason for deferral: the companion-side
+  helper is small (mirrors `ets_first_keys`'s pattern), but
+  the reply shape needs design work to encode the recursive
+  tree without re-inventing `SupervisionTree` -- either a
+  flat list of `(supervisor_ref, parent_ref, child_spec)`
+  rows with a client-side reassembly pass, or a wire-side
+  nested shape that mirrors the typed struct. The current
+  per-supervisor recursive walk is correct and serviceable;
+  the batched variant earns its place when explorer surfaces
+  a "thousands of supervisors" workload.
 
 ## Definition of done for v0.1
 

@@ -29,15 +29,37 @@ encoded request shape `{call, M, F, A, GroupLeader}` and
 `{cast, M, F, A, GroupLeader}` mirror its `handle_call` /
 `handle_cast` clauses at lines 173 and 215, and the `server_call`
 surface at line 619), `lib/kernel/src/erpc.erl` (the modern
-`erpc:call` / `erpc:cast` path; `execute_call/4` at lines 95-100
-is the entry the SPAWN_REQUEST opcode targets, and the
-`{result, _} | {throw, _} | {exit, _} | {error, _} | {down, _}`
-reply tags live there too), `lib/stdlib/src/gen.erl` (the
-`gen_server:call` wire shape; the alias-mref tag
-`[alias | Mref]` is constructed at line 254 and the
-`{Label, From, Request}` envelope is sent at line 262, where
-`Label = '$gen_call'`), and `lib/stdlib/src/gen_server.erl` (the
-`cast_msg` envelope `{'$gen_cast', Request}` at line 1826).
+`erpc:call` / `erpc:cast` path; the export of `execute_call/4`
+sits at line 95, the body at line 1260 (`execute_call(Ref, M, F,
+A)`), and the typed reply shape `{Ref, return, _} | {Ref, throw,
+_} | {Ref, exit, _} | {Ref, error, _} | {Ref, error, _, Stack}`
+is the worker's `exit(Reply)` value carried back through the
+`DOP_MONITOR_P_EXIT` / `DOP_PAYLOAD_MONITOR_P_EXIT` op (21 / 28)
+that the spawn-request `monitor` option arranges; the
+`spawn_request` invocation at line 305 fixes the arg-list shape
+as `[Res, M, F, A]` with spawn options `[{reply, error_only},
+monitor]`), `lib/stdlib/src/gen.erl` (the `gen_server:call` wire
+shape; the alias-mref tag `[alias | Mref]` is constructed at
+line 254 and the `{Label, From, Request}` envelope is sent at
+line 262, where `Label = '$gen_call'`; the alias reply path
+`Alias ! {Tag, Reply}` lives at lines 549-550), and
+`lib/stdlib/src/gen_server.erl` (the `cast_msg` envelope
+`{'$gen_cast', Request}` at line 1826).
+
+**OTP-23+ rpc-on-erpc note.** From OTP 23 onward `rpc:call/4,5`
+delegates to `erpc:call/4,5` (`rpc.erl:492-493`,
+`?RPCIFY(erpc:call(...))`); only `rpc:block_call/4,5` retains the
+legacy `gen_server:call({rex, Node}, ...)` envelope
+(`rpc.erl:535`). The OTP `rpc:call` *user surface* therefore
+exercises the erpc / SPAWN_REQUEST wire path on modern OTP, not
+the rex gen_server path. The legacy rex path is still reachable
+on the wire (any consumer driving `gen_server:call({rex, Node},
+{call, M, F, A, GL})` produces it, and `block_call` keeps it
+live), so `Rpc::call` keeps the legacy envelope as its primary
+shape and `Rpc::erpc_call` exposes the modern one. Tooling that
+specifically reproduces "what `rpc:call` looks like on the wire
+today" reaches for `erpc_call`; tooling that hand-talks to a
+named rex-like gen_server reaches for `call`.
 
 This crate is the third in the phase-3 sequence and is by far
 the smallest. It does not invent any wire shape: it composes
@@ -171,17 +193,26 @@ surfaces matched replies via `poll`; and one lifecycle verb
   envelope, payload `{'$gen_cast', {cast, M, F, A, SelfPid}}`.
   Returns no `PendingId`; the state machine has nothing to
   match.
-- `pub fn Rpc::server_call(&mut self, server_name: Atom, module: Atom, function: Atom, args: Term) -> Result<(PendingId, DistMessage), RpcEncodeError>`
-  -- a custom-server-name variant of `call`. Same `gen_call`
-  envelope, but `RegSend.to_name = server_name` rather than the
-  literal `atom("rex")`. Used for tools targeting custom-named
-  OTP gen_servers (`rpc.erl:619` documents the `rpc:server_call`
-  surface for the standard library variant; the underlying
-  mechanism is the same `'$gen_call'` envelope to a named
-  process). Wire shape:
+- `pub fn Rpc::server_call(&mut self, server_name: Atom, reply_wrapper: Term, msg: Term) -> Result<(PendingId, DistMessage), RpcEncodeError>`
+  -- direct send to a named process with the OTP `rpc:server_call`
+  shape, *not* a `$gen_call` envelope. Per `rpc.erl:627-641`, the
+  wire shape is the raw send `{Name, Node} ! {self(), Msg}` with
+  the reply matched as `{ReplyWrapper, Node, Reply}`. The remote
+  process is responsible for sending the reply in that form
+  (`rpc:server_call` is OTP's lightweight pattern for talking to a
+  custom server that does not use `gen_server`). The encode-side
+  shape rizer produces is therefore:
   - `RegSend { from: self_pid, to_name: server_name,
-    message: {'$gen_call', {self_pid, [alias | Mref]},
-                          {call, M, F, A, self_pid}} }`
+    message: {self_pid, msg} }`
+  - The match arm watches for `Send { to: self_pid, message:
+    {reply_wrapper, peer_node, reply} }` rather than the
+    alias-mref envelope. The recorded `PendingId` carries the
+    `reply_wrapper` and the expected peer node so the match
+    parser can identify it.
+  - Note: the legacy gen_server / `$gen_call` variant that was
+    previously documented here is *not* what `rpc:server_call`
+    does -- a tool targeting an arbitrary gen_server by name
+    reaches for `gen_server_call` (below) instead.
   - Returns `(PendingId, DistMessage)` and is polled the same
     way as `call`.
 - `pub fn Rpc::gen_server_call(&mut self, target: GenServerTarget, request: Term) -> Result<(PendingId, DistMessage), RpcEncodeError>`
@@ -209,19 +240,32 @@ surfaces matched replies via `poll`; and one lifecycle verb
   notification via `SpawnReply`. Requires the underlying
   connection to have negotiated `DFLAG_SPAWN` at handshake;
   otherwise returns `RpcEncodeError::SpawnNotNegotiated`. Wire
-  shape (per `~/github/erlang/otp/lib/kernel/src/erpc.erl:95-100`,
-  the `execute_call/4` entry):
+  shape (per `erpc.erl:305` -- the `spawn_request(N, ?MODULE,
+  execute_call, [Res, M, F, A], [{reply, error_only}, monitor])`
+  invocation -- and the arity-4 entry at `erpc.erl:1260`):
   - `SpawnRequest { request_id: synthesised Reference,
     from: self_pid, group_leader: self_pid,
     module: atom("erpc"), function: atom("execute_call"),
     arity: 4,
-    arg_list: [self_pid, ref_id, module, function, args],
-    options: [] }`
-  - Two-stage match path (see Pending-state shape below): first
-    a `DistMessage::SpawnReply` resolves the spawn outcome, then
-    a subsequent `Send` to `self_pid` carries the
-    `{ResultTag, RequestId, Reply}` envelope from the spawned
-    process.
+    arg_list: [result_ref, module, function, args],
+    options: [{reply, error_only}, monitor] }`
+  - `result_ref` is a *second* `Reference` distinct from the
+    spawn `request_id`. OTP uses two refs deliberately: the
+    `request_id` correlates `SpawnReply`, the `result_ref`
+    correlates the worker's reply tuple. Both must be tracked
+    locally and matched independently.
+  - Two-stage match path (see Pending-state shape below). The
+    spawn options carry `{reply, error_only}`, so a successful
+    spawn does *not* emit a `SpawnReply::Spawned`; the only
+    success signal is the worker's `exit(Reply)`, surfaced as
+    a monitor-down. A `SpawnReply` only fires for the *error*
+    case (peer rejected the spawn). Failure surfaces via the
+    `monitor` option as a `MonitorPExit` event carrying the
+    worker's exit reason, which is one of the typed reply
+    tuples `{result_ref, return, V}` / `{result_ref, throw, T}`
+    / `{result_ref, exit, R}` / `{result_ref, error, R}` /
+    `{result_ref, error, R, Stack}`. A peer-down `noconnection`
+    also arrives via the monitor path.
 - `pub fn Rpc::erpc_call_with_options(&mut self, module: Atom, function: Atom, args: Vec<Term>, options: ErpcOptions) -> Result<(PendingId, DistMessage), RpcEncodeError>`
   -- as `erpc_call`, with caller-supplied `ErpcOptions` populating
   the `group_leader`, link / monitor flags, priority, and
@@ -243,6 +287,14 @@ surfaces matched replies via `poll`; and one lifecycle verb
   is a consumer-facing book-keeping affordance, not a wire-level
   action (Erlang's `gen_server` protocol has no "abort this
   call" message; the alias is the only de-multiplexing key).
+  Race posture: a reply that arrives *during* the `cancel` call
+  is impossible by construction in a sans-io state machine
+  (single-threaded `&mut self` access); a reply that has already
+  been observed via `on_event` and queued as `Ready` is what
+  cancel returns as `Ready(_)`; a reply that arrives *after*
+  cancel hits the `Cancelled` tombstone arm and is dropped.
+  There is no race window because there is no concurrent
+  observer.
 - `pub fn Rpc::on_event(&mut self, event: &DistEvent) -> Option<PendingId>`
   -- inspects an inbound event from `Connection::feed_bytes`
   and matches against pending calls. Five event shapes are
@@ -257,19 +309,32 @@ surfaces matched replies via `poll`; and one lifecycle verb
      tooling that lacks `DFLAG_ALIAS`. Kept for compatibility.
   3. `DistMessage::SpawnReply { request_id, result, .. }` --
      the spawn-side resolution of an `erpc_call` / `erpc_cast`.
-     On `SpawnReply::Spawned { pid }` the state machine advances
-     the pending entry from `AwaitingSpawn` to `AwaitingExecute`
-     and returns `None` (no `Ready` yet; the execute reply is
-     still pending). On `SpawnReply::Error { reason }` the
-     entry resolves to `Ready(reason)` and the corresponding
-     `PendingId` is returned (the consumer's `poll` will see the
-     `{exit, Reason}` shape erpc surfaces for spawn failures).
-  4. `DistMessage::Send { to: SelfPid, message:
-     {ResultTag, RequestId, Reply} }` -- the execute-side reply
-     from the spawned `erpc:execute_call/4` worker. Matches an
-     `AwaitingExecute` pending by `RequestId`; resolves to
-     `Ready` with the typed `ErpcReply` term (`{result, _}`,
-     `{throw, _}`, `{exit, _}`, `{error, _}`, or `{down, _}`).
+     With `{reply, error_only}` set on the spawn (the OTP
+     default for erpc), the *Spawned* success case is silent on
+     the wire -- only `SpawnReply::Error { reason }` fires here,
+     resolving the entry to `Ready(reason)` and returning the
+     `PendingId` (the consumer's `poll` will see the
+     `{erpc, Reason}` shape erpc surfaces for spawn failures).
+     The successful spawn is observed instead via the
+     monitor-down arm below.
+  4. `DistMessage::MonitorPExit { ref: request_id, reason }`
+     or `DistMessage::PayloadMonitorPExit { ref: request_id,
+     reason }` -- the worker has exited; `reason` carries the
+     `{result_ref, ResultTag, Reply}` (or 4-element error+stack)
+     tuple the worker's `exit(Reply)` produced. Matches an
+     `AwaitingExecute` (or `AwaitingSpawn` when `{reply,
+     error_only}` skipped the spawn-reply success path) pending
+     by `request_id`; the parser destructures `reason`,
+     verifies the embedded `result_ref` matches the entry's
+     stored `result_ref`, and resolves to `Ready` with the
+     typed `ErpcReply` term (`Return(_)`, `Throw(_)`,
+     `Exit(_)`, `Error(_)`, or `Error4(_, Stack)`). A
+     `noconnection` reason (the underlying dist channel broke
+     between spawn and reply) surfaces as `ErpcReply::Down(_)`.
+     OTP-23+ peers can emit either op 21 (plain
+     `MONITOR_P_EXIT` with the reason in the control tuple) or
+     op 28 (`PAYLOAD_MONITOR_P_EXIT` with the reason in a
+     separate payload term); both are handled identically here.
   5. `DistEvent::Closed` -- the dist channel has closed. The
      handler calls `self.on_disconnect()` internally, draining
      all pending state. Returns `None` (no specific pending id
@@ -326,11 +391,17 @@ surfaces matched replies via `poll`; and one lifecycle verb
   | high | max`. `timeout_hint` is observability-only (the state
   machine has no clock; the adapter enforces).
 - `ErpcReply` -- the typed result-tag surface from the
-  execute-side reply: `Result(Term) | Throw(Term) | Exit(Term)
-  | Error(Term) | Down(Term)`. The `Down` variant covers the
-  case where the spawned worker exited before producing a
-  reply, which erpc surfaces as a `{down, Reason}` envelope
-  rather than a per-class result tag.
+  worker's `exit(Reply)` tuple: `Return(Term) | Throw(Term) |
+  Exit(Term) | Error(Term) | Error4 { reason: Term, stack:
+  Term } | Down(Term)`. The five tagged variants mirror the
+  shapes the OTP-side `execute_call/4` constructs at
+  `erpc.erl:1262-1274`: `{Ref, return, V}`, `{Ref, throw, T}`,
+  `{Ref, exit, R}`, `{Ref, error, {erpc, _}}` (arg-error path),
+  and `{Ref, error, R, Stack}` (non-arg-error path; carries the
+  trimmed stack). The `Down` variant covers monitor-down
+  reasons that are *not* a tagged result tuple -- chiefly
+  `noconnection` when the dist channel broke between spawn and
+  reply.
 
 ### Pending-state shape
 
@@ -343,15 +414,23 @@ Rpc {
     pending: HashMap<PendingId, PendingEntry>,
     alias_index: HashMap<Reference, PendingId>,
     spawn_index: HashMap<Reference, PendingId>,  // erpc request_id -> pending
+    result_ref_index: HashMap<Reference, PendingId>, // erpc result_ref -> pending
     spawn_negotiated: bool,                       // DFLAG_SPAWN from handshake
 }
 
 enum PendingEntry {
     // Legacy gen_server / rex path.
     Awaiting,
-    // erpc two-stage path: SpawnReply -> execute reply.
-    AwaitingSpawn { request_id: Reference },
-    AwaitingExecute { request_id: Reference, worker: Pid },
+    // erpc path. With {reply, error_only}, AwaitingSpawn is the
+    // initial state for both spawn-error and spawn-success
+    // outcomes -- the success path skips straight to the
+    // monitor-down reply, so AwaitingExecute is bookkeeping for
+    // "we've observed the worker pid via a SpawnReply::Spawned
+    // (if {reply, yes} was set on the options) or via a future
+    // adapter-side enrichment." The two-state shape stays so the
+    // implementation can grow if {reply, yes} becomes an option.
+    AwaitingSpawn { request_id: Reference, result_ref: Reference },
+    AwaitingExecute { request_id: Reference, result_ref: Reference, worker: Pid },
     Ready { reply: Term },
     Cancelled,                // tombstone; later replies dropped silently
 }
@@ -479,6 +558,46 @@ lack the flag).
   These exercise the reply-parsing path, which is unit-tested
   already. Lands alongside the reply-side oracle extension
   above.
+- **Async request shapes (`rpc:async_call`, `rpc:nb_yield`,
+  `rpc:yield`).** These are thin wrappers over `erpc:send_request`
+  / `erpc:receive_response`: the wire shape is identical to
+  `erpc:call`'s SPAWN_REQUEST envelope, the only difference is
+  on the *consumer* side -- the caller drives the receive
+  manually. The rizer-rpc surface is *already* async by
+  construction (`(PendingId, DistMessage)` / `Status::Pending`);
+  exposing `async_call` as a distinct verb is just a naming
+  alias. Engineering reason for deferral: zero new wire shape,
+  no consumer asking, would only earn its place if a downstream
+  tool wants name-level parity with the OTP `rpc` module. Until
+  then `erpc_call` plus `poll` covers the same workflow.
+- **`erpc:multicall` fan-out.** Multi-node parallel spawn-and-
+  collect via erpc's batch entry. Reasonably classified as
+  out-of-domain at this layer (multi-connection orchestration
+  lives in `rizer-cluster-fanout`), but worth noting that an
+  `rizer-cluster-fanout` consumer wanting erpc semantics over
+  multiple connections composes `Rpc::erpc_call` per peer rather
+  than reaching for a multicall verb on `Rpc` itself.
+- **Streaming / multi-message reply patterns (`gen_statem`
+  partial replies, `gen_server`'s `gen_server:reply/2` from a
+  spawned worker).** Some gen_server-style servers emit
+  multiple `Send`s to the alias for one logical call (typically
+  via `gen_server:reply/2` followed by progress messages on the
+  alias). The current `Status::Ready(Term)` shape collapses to
+  the first matching reply and removes the entry, so subsequent
+  matches return `Unknown`. Engineering reason for deferral: the
+  multi-reply pattern is uncommon in OTP-standard libraries and
+  consumers building against it can reach for `gen_server_call`
+  with the entry left registered manually. Lands if a real
+  consumer surfaces a multi-reply correspondent.
+- **Group-leader inheritance for nested erpc calls.** A nested
+  `erpc:call` inside an `erpc:execute_call/4` worker inherits
+  the worker's group leader, which the caller supplied via the
+  `SpawnRequest.group_leader` field. The rizer-rpc shape exposes
+  `ErpcOptions.group_leader` so a consumer can specify the
+  inherited GL explicitly; OTP itself does not track inherited
+  GL chains beyond what `set_group_leader` configures per
+  spawn. No additional state needed; the surface is already
+  expressive enough.
 
 ## Definition of done for v0.1
 
@@ -503,8 +622,10 @@ lack the flag).
   - Outbound `cast`: `RegSend { from: self_pid, to_name:
     atom("rex"), message: {'$gen_cast', {cast, M, F, A,
     self_pid}} }`.
-  - Outbound `server_call`: same envelope as `call` with
-    `to_name` set to the caller-supplied `server_name`.
+  - Outbound `server_call`: `RegSend { from: self_pid, to_name:
+    server_name, message: {self_pid, Msg} }` per `rpc.erl:633`
+    (the raw `{Name, Node} ! {self(), Msg}` shape, not the
+    `'$gen_call'` envelope).
   - Outbound `gen_server_call(Named, _)`: `RegSend { from:
     self_pid, to_name: name, message: {'$gen_call', {self_pid,
     [alias | Mref]}, Request} }`.
@@ -514,21 +635,29 @@ lack the flag).
   - Outbound `erpc_call`: `SpawnRequest { request_id, from:
     self_pid, group_leader: self_pid, module: atom("erpc"),
     function: atom("execute_call"), arity: 4, arg_list:
-    [self_pid, request_id, M, F, A], options: [] }`.
-  - Outbound `erpc_cast`: same as `erpc_call` with the
-    `no_reply` option.
+    [result_ref, M, F, A], options: [{reply, error_only},
+    monitor] }`. `result_ref` is a fresh `Reference` distinct
+    from the spawn `request_id`; the state machine tracks both.
+  - Outbound `erpc_cast`: `SpawnRequest` driving
+    `erpc:execute_cast/3` (`erpc.erl:1284`); no `result_ref`
+    is allocated and no pending entry is recorded.
   - Inbound match (legacy): a `Send { to: self_pid, message:
     {[alias | Mref], Reply} }` where `Mref` matches a
     pending alias.
-  - Inbound match (erpc spawn): a `SpawnReply { request_id,
-    result }` where `request_id` matches an `AwaitingSpawn`
-    pending; on `Spawned` the entry advances to
-    `AwaitingExecute`, on `Error` the entry resolves to
-    `Ready(reason)`.
-  - Inbound match (erpc execute): a `Send { to: self_pid,
-    message: {ResultTag, RequestId, Reply} }` where
-    `RequestId` matches an `AwaitingExecute` pending; resolves
-    to `Ready` with the typed `ErpcReply`.
+  - Inbound match (erpc spawn-error): a `SpawnReply {
+    request_id, result: Error(reason) }` where `request_id`
+    matches an `AwaitingSpawn` pending; resolves to
+    `Ready(reason)`. With `{reply, error_only}` set, only the
+    error case fires here; the success case skips straight to
+    the monitor-down arm below.
+  - Inbound match (erpc execute): a `MonitorPExit { ref:
+    request_id, reason }` or `PayloadMonitorPExit { ref:
+    request_id, reason }` where `request_id` matches an
+    `AwaitingSpawn` / `AwaitingExecute` pending and `reason`
+    is a `{result_ref, Tag, Reply}` (or `{result_ref, error,
+    Reason, Stack}`) tuple whose `result_ref` matches the
+    entry's stored `result_ref`; resolves to `Ready` with the
+    typed `ErpcReply`.
   - `cancel`: marks a pending as `Cancelled`, returns its
     prior status, drops later inbound replies for that id.
   - `on_disconnect`: drains all pending ids, empties state,
@@ -608,10 +737,13 @@ lack the flag).
   `self_pid`) and request tag is `block_call`, scope doc Scope
   section describes the entry point.
 - `server_call`: signature lands, encode unit tests confirm
-  the supplied `server_name` appears as the `to_name` (not
-  `atom("rex")`) and the rest of the gen_call envelope matches
-  `call`. Oracle scenario captured against a custom-named
-  gen_server on the probe side.
+  the wire shape is the raw `{self_pid, Msg}` 2-tuple to the
+  caller-supplied `server_name` (per `rpc.erl:633`, *not* a
+  `$gen_call` envelope). Match arm correlates inbound `Send`
+  events whose message is `{ReplyWrapper, PeerNode, Reply}`.
+  Oracle scenario captured against a custom-named process on
+  the probe side that mirrors the `rpc:server_call` reply
+  contract.
 - `gen_server_call`: signature lands, encode unit tests cover
   both `GenServerTarget::Named` (RegSend wire shape) and
   `GenServerTarget::Pid` (Send wire shape); assert the raw
@@ -619,22 +751,30 @@ lack the flag).
   (no `{call, _, _, _, _}` wrapping).
 - `erpc_call`: signature lands, encode unit tests cover the
   `SpawnRequest` shape with the
-  `[self_pid, request_id, M, F, A]` arg-list ordering. Match-
-  path unit tests cover the two-stage transitions:
-  `AwaitingSpawn` -> `AwaitingExecute` on `SpawnReply::Spawned`,
-  `AwaitingSpawn` -> `Ready` on `SpawnReply::Error`,
-  `AwaitingExecute` -> `Ready(ErpcReply::Result(_))` on the
-  execute-reply `Send`. Negative test: calling `erpc_call`
-  on an `Rpc` whose `spawn_negotiated` flag is false returns
-  `RpcEncodeError::SpawnNotNegotiated`. Oracle scenario captures
-  a round-trip `erpc:call` against the probe.
+  `[result_ref, M, F, A]` arg-list ordering and the
+  `[{reply, error_only}, monitor]` options. Match-path unit
+  tests cover the transitions: `AwaitingSpawn` -> `Ready` on
+  `SpawnReply::Error`, `AwaitingSpawn` -> `Ready(ErpcReply::
+  Return(_))` on a `MonitorPExit` carrying `{result_ref,
+  return, V}`, parallel arms for `throw` / `exit` / `error` /
+  4-element `error+stack`, and `AwaitingSpawn` ->
+  `Ready(ErpcReply::Down(noconnection))` on a `MonitorPExit`
+  whose reason is the raw atom `noconnection`. Negative test:
+  calling `erpc_call` on an `Rpc` whose `spawn_negotiated`
+  flag is false returns `RpcEncodeError::SpawnNotNegotiated`.
+  Oracle scenario captures a round-trip `erpc:call` against
+  the probe.
 - `erpc_call_with_options`: signature lands, unit tests confirm
   each `ErpcOptions` field maps to the documented option in the
   `SpawnRequest.options` list (link, monitor, group_leader,
   priority, max_heap_size); `timeout_hint` does not appear on
-  the wire.
-- `erpc_cast`: signature lands, unit tests confirm the
-  `no_reply` option appears and no pending entry is registered.
+  the wire. The default options
+  `[{reply, error_only}, monitor]` remain unless overridden by
+  the caller.
+- `erpc_cast`: signature lands. Wire shape drives
+  `erpc:execute_cast/3` (`erpc.erl:1284`), which `apply`s the
+  call and discards the reply; unit tests confirm no pending
+  entry is registered and the spawn carries no monitor.
 - `cancel`: signature lands, unit tests cover the three return
   cases: `Pending` (mid-flight cancellation, prior status was
   awaiting), `Ready(_)` (reply already arrived but not polled),
@@ -725,10 +865,12 @@ lack the flag).
     (`[97, 98, 99]`) arg shape.
   - `rpc:cast(Node, erlang, garbage_collect, [])` -- 2-tuple
     `$gen_cast` envelope (no From slot, no alias-mref tag).
-  - `rpc:server_call(Node, my_server, {ping, 1})` -- custom
-    server-name pinned against a probe-side gen_server
-    registered as `my_server`. Validates the `to_name`
-    swap without disturbing the rest of the envelope.
+  - `rpc:server_call(Node, my_server, my_tag, {ping, 1})` --
+    custom server-name pinned against a probe-side process
+    registered as `my_server` that implements the
+    `rpc:server_call` reply contract (`Pid ! {my_tag, node(),
+    Reply}`). Validates both the raw 2-tuple encode shape and
+    the `{ReplyWrapper, Node, Reply}` match arm.
   - `erpc:call(Node, erlang, node, [])` -- the SPAWN_REQUEST
     / SPAWN_REPLY round-trip. Captures both directions: the
     outbound `SpawnRequest` to `erpc:execute_call/4` and the

@@ -149,6 +149,18 @@ pub struct PartitionView {
    that fail mid-call (timeout, adapter error, decode failure,
    `SessionError::NodeDown` mid-survey) are reported as
    `failures`. Distinct outcomes for distinct causes.
+
+   **Topology-change-mid-survey posture.** `fan_out` snapshots
+   the pool's `PeerState::Up` set once at the start of the
+   survey; peers that leave `Up` after the snapshot but before
+   their turn lands in `failures` (the per-peer call will fail
+   with an adapter error or `NodeDown`). Peers that join `Up`
+   after the snapshot are *not* included in the survey -- they
+   land in neither `skipped` nor `failures`, which is the
+   correct outcome for "the snapshot is the survey unit." A
+   consumer that wants to capture late-joiners runs a second
+   `fan_out` once the first completes; the snapshot semantics
+   keep each survey a clean unit of work.
 4. **Per-peer RPC state caching.** Each `FleetSession`
    maintains one `rizer_rpc::Rpc` per peer it has talked to,
    cached in the `rpcs` field. Subsequent calls to the same
@@ -211,7 +223,19 @@ named entries on the public surface:
 - **`health_fingerprints`** -- gathers `process_count + memory.total
   + run_queue` from every node in one pass. The fingerprint
   shape is small enough to log per-tick during an event-loop
-  driver, big enough to spot a sick peer at a glance.
+  driver, big enough to spot a sick peer at a glance. v0.1
+  shape is a fixed three-field struct (plus the captured-at
+  timestamp); a richer configurable variant
+  (`HealthFingerprintConfig` selecting from `port_count`,
+  `atom_count`, `binary_memory`, `gc_count`,
+  `last_gc_at`-equivalent, `scheduler_wall_time`) is a focused
+  future addition (see Open question 6). The fixed v0.1 shape
+  prioritises "spot a sick peer at a glance" -- a saturated
+  process table, runaway memory, or a wedged scheduler each
+  show up in one of the three numbers. Richer axes are
+  available *today* via `FleetSession::fan_out` plus a custom
+  per-peer closure that calls the cluster verbs the consumer
+  wants; the named verb is for the curated common case.
 - **`partition_view`** -- compares every node's `nodes()`
   view to detect splits. Returns a `PartitionView` describing
   the consensus set (intersection of all views) and the
@@ -219,6 +243,30 @@ named entries on the public surface:
   not see `node`. v0.1 considers only peers currently in
   `PeerState::Up`; nodes that are named in the pool but not
   connected do not participate (see Open question 4).
+
+  **Hidden-node caveat.** `erlang:nodes()` returns only
+  *visible* nodes by default; nodes started with `-hidden`
+  (typically observer instances, deployment tools, and other
+  out-of-band consumers) do not appear in the view used here.
+  This is a deliberate v0.1 cut -- production split-brain
+  diagnostics typically want the visible-node view, and
+  callers who specifically need hidden-node membership can
+  reach for `erlang:nodes(hidden)` or `erlang:nodes(known)`
+  via `rizer-rpc` directly. A `partition_view_with_hidden`
+  helper is a focused future addition if a consumer surfaces
+  the need.
+
+  **Comparison to libcluster / Nervous.** Production cluster-
+  debugging tools tend to use one of three approaches: ETS-
+  table-backed gossip (libcluster's strategy modules),
+  consensus-set computation against `nodes()` (Nervous,
+  observer's "Nodes" tab), or external coordination (etcd /
+  Consul). The fan-out crate sits in the second bucket and
+  matches the observer-tab posture: trust the fleet's own
+  view, surface disagreements as data, do not pretend to be a
+  membership authority. The pool's `PeerState::Up` set is the
+  ground truth for what counts as "participating"; the rest is
+  diagnostics.
 
 ## Out of scope
 
@@ -285,6 +333,43 @@ crate does.
   yield-on-completion shape without entangling the consumer's
   threading or runtime is non-trivial. Lands when a consumer
   surfaces a need to act on partial results.
+- **Per-query peer filter (`fan_out_to`).** Tool-builder test:
+  a targeted debugging session wants to run a query against
+  three specific nodes, not the whole fleet. Engineering
+  reason for deferral: trivially expressible today via a
+  closure that returns `Ok(skip)` for peers outside the set,
+  with the surface "looks like a regular fan-out but skipped
+  most peers." A first-class `fan_out_to(peers: &[NodeName],
+  op, timeout)` helper that drops the closure boilerplate is
+  a thin convenience method earning its place when a consumer
+  surfaces the pattern. The cluster verbs built on `fan_out`
+  would all grow `_to` variants symmetrically; deferring the
+  full set until one is asked for keeps the v0.1 surface
+  small.
+- **Aggregation helpers (`FleetResult::sum`, `max`,
+  `aggregate_with`).** Tool-builder test: a dashboard
+  computing "total process count across the fleet" or "max
+  memory of any node" iterates `FleetResult::successes`
+  manually today. Engineering reason for deferral: the iter
+  is one line for each common pattern; encoding the helper
+  set requires picking which combinators land first (sum,
+  max, min, fold, average?) and which numeric type they
+  return. Lands when a recurring aggregation pattern surfaces
+  across two or more consumer tools (the "3rd use earns
+  consideration" bar). The `FleetResult` value already
+  exposes `successes: Vec<(NodeName, T)>` so consumer code is
+  not blocked.
+- **TTL-cache on `FleetSession`.** Tool-builder test: a
+  refresh-driven UI at 1Hz pulls health fingerprints from a
+  10-second-stale background sweep rather than re-survey on
+  every refresh. Engineering reason for deferral: the
+  cache-invalidation story across reconnects, partition
+  events, and per-peer state changes is non-trivial; getting
+  it wrong means stale data outliving its peer. v0.1 leaves
+  caching to the consumer (a 10-line wrapper that holds the
+  last `FleetResult` plus an `Instant` is straightforward to
+  build externally). Lands when a consumer surfaces a clear
+  staleness contract.
 
 ## Definition of done for v0.1
 
@@ -434,7 +519,26 @@ event loop) needs neither.
    would let a dashboard at 1Hz reuse results from a slower
    underlying sweep at 10Hz. Trigger: a consumer surfaces
    the access pattern (most likely candidate is a
-   refresh-driven UI).
+   refresh-driven UI). See the matching Deferred entry above
+   for engineering reasoning.
+6. **Configurable `HealthFingerprint` axes.** v0.1 ships the
+   fixed three-field shape (`process_count`, `memory_total`,
+   `run_queue`). Production tools sometimes want `port_count`,
+   `atom_count`, `binary_memory`, `gc_count`, or per-
+   scheduler `scheduler_wall_time` in the same one-pass
+   sweep. A `HealthFingerprintConfig` selecting from a typed
+   axis enum would address this without growing the default
+   surface. Trigger: a consumer asks for an axis the fixed
+   shape lacks. Until then the consumer reaches for
+   `FleetSession::fan_out` with a custom closure -- the
+   richer axes are not blocked, just not memoised as a named
+   verb.
+7. **Per-query peer-set filter (`fan_out_to`).** Useful for
+   targeted debugging ("run this only on these three nodes").
+   Expressible today via a closure that skips peers outside
+   the set; the helper surface is a convenience method.
+   Trigger: a consumer asks for it. See the matching
+   Deferred entry above.
 
 ## Notes on design choices
 
