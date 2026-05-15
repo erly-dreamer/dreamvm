@@ -93,9 +93,12 @@ today.
 
 - Group-leader-carrying legacy verbs: `call_with_gleader`,
   `block_call_with_gleader`.
-- Custom-target path: `server_call`, `gen_server_call`
-  (gen_server-style request envelopes with `$gen_call` label
-  and alias-mref `From`).
+- Custom-target path: `server_call` (raw send shape with
+  `{ReplyWrapper, Node, Reply}` match arm, not a `$gen_call`
+  envelope), `gen_server_call` (direct `$gen_call` envelope
+  against any named or pid target).
+- `GenServerTarget` enum (`Named(Atom)` / `Pid(Pid)`)
+  discriminating the wire shape (`RegSend` vs `Send`).
 - Modern erpc path: `erpc_call`, `erpc_call_with_options`,
   `erpc_cast` routing through `DistMessage::SpawnRequest` and
   matching on `DistMessage::SpawnReply` (error case) plus
@@ -108,11 +111,19 @@ today.
   plus the worker's `result_ref`, including
   `{return|throw|exit|error|error+stack, _}` reply-tag
   handling, the `spawn_index: HashMap<Reference, PendingId>`
-  correlation table, and the `noconnection`-as-`ErpcReply::Down`
-  arm.
-- `ErpcOptions` (priority, monitor, link).
-- Fail-fast on erpc entry points when `DFLAG_SPAWN` was not
-  negotiated.
+  and `result_ref_index: HashMap<Reference, PendingId>`
+  correlation tables, the two-stage `AwaitingSpawn` /
+  `AwaitingExecute` pending state, and the
+  `noconnection`-as-`ErpcReply::Down` arm.
+- `ErpcOptions` (link, monitor, group_leader, priority,
+  max_heap_size, timeout_hint).
+- `ErpcReply` typed enum (`Return` / `Throw` / `Exit` /
+  `Error` / `Error4` / `Down`).
+- `RpcEncodeError::SpawnNotNegotiated`: fail-fast on erpc
+  entry points when `DFLAG_SPAWN` was not negotiated.
+- `on_disconnect` lifecycle verb draining all pending state
+  on dist-channel closure; `DistEvent::Closed` arm inside
+  `on_event` invokes it internally.
 
 ## Scope
 

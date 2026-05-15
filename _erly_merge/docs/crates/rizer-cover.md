@@ -7,11 +7,20 @@ Layer: 3 (see xtask layer map; depends on `rizer-etf` and
 
 ## What this crate is
 
-A read-only parser for the `.coverdata` files OTP's `cover` tool
-writes via `cover:export/1,2`. `cover` instruments BEAM modules
-with line-coverage counters; `export/1,2` walks the in-process
-`cover_collected_remote_data_table` ETS table and serialises its
-contents to disk. Consumers re-load via `cover:import/1`.
+Two complementary read-only surfaces for OTP's `cover` machinery:
+
+1. A parser for the `.coverdata` files OTP's `cover` tool writes
+   via `cover:export/1,2`. `cover` instruments BEAM modules with
+   line-coverage counters; `export/1,2` walks the in-process
+   `cover_collected_remote_data_table` ETS table and serialises
+   its contents to disk. Consumers re-load via `cover:import/1`.
+2. A sans-io codec for OTP 27+ native coverage BIFs
+   (`code:set_coverage_mode/1`, `code:get_coverage/2`,
+   `code:reset_coverage/1`, `code:coverage_support/0`). The
+   live-client `rizer-cover-live` (lifecycle-oriented, single-
+   crate per ADR 0017's lifecycle carve-out) composes against
+   this codec when its native path is selected; the form-patch
+   path does not need the BIFs.
 
 Input is a single `.coverdata` file (path or bytes); output is a
 typed [`CoverData`] containing a sequence of file-declaration
@@ -73,6 +82,48 @@ The probe emits a TOML reduction (one row per
 bump count). The rizer-cover output is collapsed to the same
 shape and compared exact-equal: bump counts are deterministic
 for a fixed workload.
+
+## Currently implemented / Pending implementation
+
+The `.coverdata` parser shipped at v0.1. The native coverage
+BIF codec is a foundation-buildout widening so the live-client
+sibling has a typed wire surface to compose against.
+
+**Currently implemented:**
+
+- `open` / `parse` / `parse_iter` entry points over
+  `.coverdata` bytes; `CoverData`, `CoverItem`, `Bump`,
+  `CoverError`, `CoverItemIter` types per the *Public API*
+  section.
+- 1-byte-prefix framing with `{'$size', N}` indirection per
+  `cover.erl::write/2` and `get_term/1`.
+- Differential oracle pinning the parser output against a real
+  OTP node's `cover:import/1` for the curated fixture corpus.
+
+**Pending implementation (widened scope):**
+
+- `CoverageMode` enum matching `code:set_coverage_mode/1`
+  (`None` / `Function` / `FunctionCounters` / `Line` /
+  `LineCounters`).
+- `CoverageLevel` enum matching `code:get_coverage/2`'s level
+  argument (`Function` / `Line` / `CoverIdLine`).
+- `RpcEnvelope`-shaped encoders for the four native BIFs:
+  `encode_set_coverage_mode_call(mode)`,
+  `encode_get_coverage_call(level, module)`,
+  `encode_reset_coverage_call(module)`,
+  `encode_coverage_support_call()`.
+- Typed reply parsers: `parse_set_coverage_mode_reply` (old
+  `CoverageMode`), `parse_get_coverage_reply` (typed
+  coverage-entry list per the requested level),
+  `parse_reset_coverage_reply` (bare `ok`),
+  `parse_coverage_support_reply` (`bool`).
+- `CoverageEntry` typed reply shape covering the three level
+  return shapes (`{Function/Arity, Covered|Counter}`,
+  `{Line, Covered|Counter}`, `{CoverId, Covered|Counter}`).
+- Codec error type (`CoverCodecError`) covering
+  unexpected-shape, bad-mode-atom, and bad-level-atom decode
+  failures, carrying a `TermDescription` re-exported from
+  `rizer-etf`.
 
 ## Scope
 
@@ -295,6 +346,164 @@ exercise it via hand-built byte sequences.
 **Empty file.** `cover:export/1` with no cover-compiled modules
 produces an empty file. The parser yields an empty
 [`CoverData`] / iterator without error.
+
+### Native coverage BIF codec
+
+Encoders for the four native coverage BIFs added in OTP 27.
+Each produces a `RpcEnvelope` ready to feed to
+`rizer_rpc::Rpc::call`; each has a paired reply parser that
+turns the OTP-side return value into a typed Rust shape. The
+codec is sans-io: no `Adapter`, no I/O, no connection state.
+The live-client crate `rizer-cover-live` composes these
+encoders + parsers when its native path is selected.
+
+References:
+
+- `~/github/erlang/otp/lib/kernel/src/code.erl`:
+  - `set_coverage_mode/1` spec lines 2318-2322 (return is the
+    *previous* mode).
+  - `get_coverage/2` spec lines 2220-2232 (return is a list of
+    `{Entity, CoverageInfo}` pairs).
+  - `reset_coverage/1` spec lines 2347-2350 (returns `ok`).
+  - `coverage_support/0` spec lines 2358-2359 (returns
+    `boolean()`).
+  - `coverage_mode/0` type at line 424:
+    `'none' | 'function' | 'function_counters' | 'line' |
+    'line_counters'`.
+- `~/github/erlang/otp/erts/emulator/beam/erl_bif_coverage.c`:
+  the BIF implementations (`code_coverage_support_0` at line
+  40, `code_set_coverage_mode_1` at line 50, get / reset at
+  the surrounding callsites).
+
+```text
+// ----- coverage-mode + level -------------------------------------
+
+/// The `coverage_mode()` set by `code:set_coverage_mode/1` and
+/// returned by `code:get_coverage_mode/0,1`. Mirrors the OTP
+/// `coverage_mode()` type at `code.erl:424`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoverageMode {
+    None,
+    Function,
+    FunctionCounters,
+    Line,
+    LineCounters,
+}
+
+/// The `Level` argument to `code:get_coverage/2`. Mirrors the
+/// type union in the spec at `code.erl:2222-2223`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoverageLevel {
+    Function,
+    Line,
+    CoverIdLine,
+}
+
+// ----- envelopes -------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct RpcEnvelope {
+    pub module: Atom,                // always `code`
+    pub function: Atom,              // BIF name
+    pub args: Term,                  // proper list or Nil
+    pub label: &'static str,         // diagnostic
+}
+
+// ----- encoders --------------------------------------------------
+
+/// `code:set_coverage_mode(Mode)` -- sets the coverage mode for
+/// subsequently-loaded modules; returns the previous mode.
+pub fn encode_set_coverage_mode_call(mode: CoverageMode) -> RpcEnvelope;
+
+/// `code:get_coverage(Level, Module)` -- returns the typed
+/// coverage data for `Module` at the requested resolution.
+pub fn encode_get_coverage_call(level: CoverageLevel, module: Atom) -> RpcEnvelope;
+
+/// `code:reset_coverage(Module)` -- zeroes the counters /
+/// flags for `Module`. Returns `ok` on success; the BIF errors
+/// `badarg` if the module is not loaded with coverage enabled.
+pub fn encode_reset_coverage_call(module: Atom) -> RpcEnvelope;
+
+/// `code:coverage_support()` -- capability probe; returns
+/// `true` if the runtime supports native coverage, `false`
+/// otherwise.
+pub fn encode_coverage_support_call() -> RpcEnvelope;
+
+// ----- typed reply shapes ----------------------------------------
+
+/// One entry from `code:get_coverage/2`'s reply list. The
+/// `Entity` shape depends on the `Level` argument; the
+/// `CoverageInfo` is either a boolean (function / line / counters
+/// off) or a non-negative counter (counters on).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CoverageEntry {
+    /// `Level = function`: `{{Function, Arity}, Covered|Counter}`.
+    Function { function: Atom, arity: u32, info: CoverageInfo },
+    /// `Level = line`: `{Line, Covered|Counter}`.
+    Line { line: u32, info: CoverageInfo },
+    /// `Level = cover_id_line`: `{CoverId, Covered|Counter}`.
+    CoverIdLine { cover_id: u32, info: CoverageInfo },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoverageInfo {
+    /// Boolean shape under `function` / `line` modes.
+    Covered(bool),
+    /// Counter shape under `function_counters` / `line_counters`
+    /// modes.
+    Counter(u64),
+}
+
+// ----- reply parsers ---------------------------------------------
+
+/// Parse the reply to `code:set_coverage_mode/1`; returns the
+/// previous `CoverageMode`.
+pub fn parse_set_coverage_mode_reply(reply: &Term) -> Result<CoverageMode, CoverCodecError>;
+
+/// Parse the reply to `code:get_coverage/2`. The `level` argument
+/// tells the parser which `Entity` shape to expect.
+pub fn parse_get_coverage_reply(level: CoverageLevel, reply: &Term) -> Result<Vec<CoverageEntry>, CoverCodecError>;
+
+/// Parse the reply to `code:reset_coverage/1`; succeeds only on
+/// the bare atom `ok`.
+pub fn parse_reset_coverage_reply(reply: &Term) -> Result<(), CoverCodecError>;
+
+/// Parse the reply to `code:coverage_support/0`; returns the
+/// boolean.
+pub fn parse_coverage_support_reply(reply: &Term) -> Result<bool, CoverCodecError>;
+
+// ----- codec error type ------------------------------------------
+
+#[derive(Debug, thiserror::Error)]
+pub enum CoverCodecError {
+    #[error("unexpected shape in {context}: {got}")]
+    UnexpectedShape { context: &'static str, got: TermDescription },
+    #[error("unknown coverage_mode atom: {got}")]
+    BadMode { got: TermDescription },
+    #[error("unknown coverage_level atom: {got}")]
+    BadLevel { got: TermDescription },
+    #[error("invalid integer in {field}: {detail}")]
+    InvalidInteger { field: &'static str, detail: String },
+}
+```
+
+`TermDescription` is `pub use rizer_etf::TermDescription;`
+per the canonical-type rule (see the pitfalls section in
+`CLAUDE.md`).
+
+**Wire shape details.**
+
+- `set_coverage_mode/1` takes a single atom argument; the
+  encoder emits the appropriate atom (`'none'`, `'function'`,
+  ...) for the requested `CoverageMode`.
+- `get_coverage/2` takes a level atom plus the module atom; the
+  encoder serialises both as a 2-element proper list.
+- `reset_coverage/1` takes a single module atom.
+- `coverage_support/0` is zero-argument; encoder emits
+  `Term::Nil` for the argument list.
+
+All four BIFs live in the `code` module, so every envelope has
+`module = atom("code")`.
 
 ## Out of scope
 

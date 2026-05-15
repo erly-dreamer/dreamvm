@@ -64,14 +64,33 @@ today.
   with the existing `send` (error-on-overflow) to cover both
   Rust idioms.
 - Acceptor flow: `DistListener`, `bind` constructor (with EPMD
-  registration), `accept` / `accept_with_timeout`.
+  registration), `accept`, `accept_with_timeout`,
+  `set_accept_predicate`, `local_addr`, `epmd_registered_port`.
+- `AcceptOptions` (with `epmd`, `handshake_timeout`, `tick`,
+  `max_simultaneous_handshakes`) and `AcceptDecision`
+  (`Accept` / `Refuse` / `AllowSimultaneous` / `NotAllowed`).
 - Lifecycle event stream (`DistConnectionEvent`,
-  `lifecycle_events()`).
-- Proactive backpressure: `pending_write_bytes`, configurable
-  thresholds, lifecycle events for high/low watermarks.
-- Pluggable `ClockSource` for tick-timer testing.
-- `health_check` round-trip probe (uses canonical rex RPC path).
-- `DistConnectionStats` counters accessor.
+  `lifecycle_events()`) with `HandshakeBegin`,
+  `HandshakeComplete`, `TickSent`, `TickReceived`,
+  `BackpressureWarning`, `BackpressureRecovered`,
+  `PeerNotResponding`, `PeerClosed`, `Closed` variants.
+- Proactive backpressure: `pending_write_bytes()` accessor,
+  configurable `backpressure_warn_pct` /
+  `backpressure_recover_pct` thresholds on `TickConfig`,
+  hysteresis-based lifecycle events for high/low watermarks.
+- Pluggable `ClockSource` trait + `clock_source` config slot
+  on `TickConfig` for deterministic tick-timer testing.
+- `health_check` round-trip probe (uses canonical rex RPC path
+  via `erlang:node/0`).
+- `DistConnectionStats` plus `stats()` accessor surfacing
+  bytes / messages / ticks counts, `connected_at`,
+  `last_event_at`, `current_pending_write_bytes`,
+  `negotiated_flags`, and optional `atom_cache` stats.
+- New `DistBlockingError` variants: `EpmdRegister`, `Bind`,
+  `Accept`, `TooManyPendingHandshakes`, `HealthCheckMismatch`,
+  `AcceptRefused`.
+- New `TimeoutStage` variants: `AcceptHandshakeWrite`,
+  `AcceptHandshakeRead`, `HealthCheck`.
 - Canonical `impl rizer_erldist::Adapter for DistConnection`
   (the trait moves to `rizer-erldist` per the foundation
   amendment).

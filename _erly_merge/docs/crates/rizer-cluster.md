@@ -62,12 +62,24 @@ adding the `Session` ergonomics layer plus the
   sans-io codec sibling crates `rizer-process-info`,
   `rizer-app-runtime`, `rizer-system-info` per ADR 0017
   (cluster keeps the orchestration surface; the wire shape
-  moves to the siblings).
-- `net_kernel` and `global` verbs delegating to the new
-  `rizer-net-kernel` and `rizer-global` codec sibling crates.
+  moves to the siblings). New crate-level dependencies on
+  `rizer-net-kernel` and `rizer-global` follow the same
+  pattern.
+- `ets::first_keys`: companion-library-backed bounded
+  iteration via `rizer_companion:ets_first_keys/2`. Same
+  operator-deployment story as `rizer-anchor`.
 - `Session` ergonomics layer collapsing the four-step
   triple-return into a single method against a synchronous
-  adapter.
+  adapter, including per-submodule wrapper methods over
+  every bare verb.
+- Session-level delegation methods routing through the new
+  codec siblings: `net_kernel_state`, `peer_node_name`,
+  `net_ticktime` (via `rizer-net-kernel`);
+  `globally_registered_names`, `whereis_globally` (via
+  `rizer-global`).
+- `ClusterError::CompanionRequired` variant surfaced when an
+  upfront `code:which/1` probe shows `rizer_companion` is
+  absent from the peer's code path.
 - Canonical `impl Adapter for DistConnection` consumption
   patterns now that the `Adapter` trait moved into
   `rizer-erldist`.
@@ -275,9 +287,9 @@ Deferred for v0.1 with the following reasoning:
   shape stabilises or a consumer wants the volatility.
 
 `first_keys` calls `rizer_companion:ets_first_keys(Table, Max)`
-on the peer (the same `rizer_companion` library `rizer-anchor`
-installs; see that crate's scope doc for the operator-deployment
-story). Reply shape is `{ok, [Key]} | {error, Reason}`. The
+on the peer (the same operator-deployed `rizer_companion` library
+`rizer-anchor` calls into; see that crate's scope doc for the
+deployment story). Reply shape is `{ok, [Key]} | {error, Reason}`. The
 call requires `rizer_companion` on the peer's code path; absence
 surfaces as `ClusterError::CompanionRequired` (returned at the
 build step when an upfront `code:which/1` probe is used) or as
