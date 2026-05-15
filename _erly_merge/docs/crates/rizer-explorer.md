@@ -24,6 +24,19 @@ discovered while building `rizer-explorer` lands as scope-doc
 amendments or `Open questions` on `rizer-cluster.md`, not as
 local hacks here.
 
+With the foundation buildout, explorer is also the first
+consumer that exercises the full foundation stack end-to-end:
+`rizer-dist-pool` for multi-peer connections, `rizer-anchor` for
+peer-side cleanup on disconnect, `rizer-cluster-strategy` for
+node discovery, and `rizer-cluster-fanout` for cluster-wide
+queries. Explorer's primary role is still validating
+`rizer-cluster`'s ergonomics; its secondary role -- emerging from
+the broader audience reframing -- is as a reference
+implementation showing tool builders how the foundation crates
+compose. v0.1 leans on the single-connection shape; the
+multi-peer surfaces enter the subcommand tree as they earn their
+place (see Notes on shape).
+
 The CLI is single-shot by design. Long-lived monitoring (a
 `top`-style refresh loop or an observer-grade TUI) is a separate
 concern with separate ergonomics; see Out of scope.
@@ -460,3 +473,49 @@ renderers share a small `KeyValueTable` helper; the `app list`
 and `app tree` renderers share a small `Tabular` helper.
 Renderers do not know about the wire; they take typed values
 from `rizer-cluster` and produce ASCII text.
+
+## Foundation cross-references
+
+Explorer is a reference implementation for the foundation stack.
+The crates below are not v0.1 dependencies (v0.1 ships the
+single-connection shape so the validation forcing function for
+`rizer-cluster` stays sharp), but the surfaces they ship are how
+a tool builder following explorer's lead would scale beyond
+one node:
+
+- **`rizer-dist-pool`** -- when an explorer-shaped consumer needs
+  to hold connections to several nodes at once, the pool owns
+  per-peer lifecycle, reconnect policy, and the
+  `tick(timeout) -> PoolEvent` event loop. A future
+  `rizer-explorer --watch` mode (deferred) is the natural first
+  consumer; until then, the single-connection shape is the
+  pool's degenerate case.
+- **`rizer-anchor`** -- the cleanup-on-disconnect primitive for
+  peer-side state. Explorer's v0.1 verbs are read-only and
+  install no peer-side state, so anchor does not enter the
+  picture yet. A future mutating-explorer sibling
+  (`rizer-explorer-mutate`, see Out of scope) that installs
+  tracers or registers as a peer for the duration of a verb
+  would reach for anchor to guarantee cleanup on dropped
+  connection.
+- **`rizer-cluster-strategy`** -- the discovery half of the
+  dynamic-cluster picture. Explorer's `nodes` subcommand
+  currently calls EPMD directly via `rizer-epmd-blocking::names`;
+  a future `rizer-explorer discover --strategy dns:...` shape
+  would route the same question through a `DiscoveryStrategy`
+  and demonstrate the wiring tool builders adapt for their own
+  long-running services. `EpmdLocalStrategy` is the obvious
+  first-class reference; the strategy trait shapes the surface
+  for `Dns`, `Static`, and consumer-defined variants.
+- **`rizer-cluster-fanout`** -- the multi-node query surface
+  built on `rizer-dist-pool` + `rizer-cluster`. A future
+  `rizer-explorer process list --cluster` (cluster-wide
+  enumeration with per-peer failure isolation) is the natural
+  consumer; the single-node shape is what v0.1 ships.
+
+The foundation crates above let explorer's roadmap expand
+incrementally without restructuring: each subcommand that wants
+multi-peer behaviour picks up the pool / fanout / strategy /
+anchor surface as a focused addition rather than a rewrite. This
+incremental composability is the explicit shape rizer's
+foundation-tier design targets, and explorer is the proof.
