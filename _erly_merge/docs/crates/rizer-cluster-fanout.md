@@ -1,0 +1,493 @@
+# rizer-cluster-fanout
+
+Status: ready (v0.1)
+Release: v0.1
+Layer: 7 (depends on `rizer-cluster` and `rizer-dist-pool`,
+both at layer 6)
+Dependencies: `rizer-symbols`, `rizer-etf`, `rizer-rpc`,
+`rizer-erldist`, `rizer-cluster`, `rizer-dist-pool`
+Peer-OTP: inherits from `rizer-cluster` /
+`rizer-erldist-blocking`
+
+## What this crate is
+
+The cluster-wide query layer. Composes `rizer-dist-pool` (multi-
+connection management) with `rizer-cluster` (per-node typed
+introspection verbs) to produce fleet-level queries: "give me a
+snapshot of every process across all 12 nodes," "where is this
+globally-registered name living right now," "do all my nodes
+agree on cluster membership." Per-target failure isolation is
+the load-bearing property: a misbehaving peer does not poison
+the survey, it lands in `FleetResult::failures` while the rest
+of the peers continue.
+
+This is the crate that fills the multi-node gap
+`rizer-cluster`'s scope doc explicitly defers. The
+`rizer-cluster.md` *Out of domain* section names
+"Distributed-Erlang-cluster operations" and routes them to
+sibling crates with their own scope. The multicall / sbcast /
+abcast shape -- one query, every peer, collect outcomes --
+belongs above `rizer-cluster`, not inside it; cluster stays
+sans-io and single-adapter, and this crate is the
+multi-adapter composition that runs cluster's verbs against
+every peer the pool currently knows.
+
+Shape: blocking, generic over `rizer_erldist::Adapter`,
+sequential at v0.1. Each `FleetSession` borrows a mutable
+reference to a `rizer_dist_pool::Pool` and maintains one
+`rizer_rpc::Rpc` per peer it has talked to (the per-peer RPC
+state caches the pending-id machinery across calls). Parallel
+execution lands when benchmarks warrant; the v0.1 sequential
+shape is correctness-first and matches the
+`rizer-dist-pool::fan_out` precedent.
+
+## Scope
+
+A `FleetSession<'a, A>` value borrowing a mutable `Pool<A>`, a
+single fan-out primitive that runs a per-node closure with
+per-target failure isolation, a typed set of fleet-wide
+introspection verbs built on top of the primitive, a small
+cluster-shape diagnostic suite (partition detection, health
+fingerprints), and three result / error types.
+
+### Public surface
+
+```text
+pub struct FleetSession<'a, A: rizer_erldist::Adapter> {
+    pool: &'a mut rizer_dist_pool::Pool<A>,
+    rpcs: HashMap<NodeName, rizer_rpc::Rpc>,
+}
+
+impl<'a, A: rizer_erldist::Adapter> FleetSession<'a, A> {
+    pub fn new(pool: &'a mut rizer_dist_pool::Pool<A>) -> Self;
+
+    // -- Per-node fan-out primitive --
+
+    pub fn fan_out<F, R>(&mut self, op: F, timeout: Duration) -> FleetResult<R>
+    where
+        F: Fn(&mut rizer_cluster::Session<'_, A>)
+            -> Result<R, rizer_cluster::SessionError<A::Error>>;
+
+    // -- Typed cluster-wide queries built on fan_out --
+
+    pub fn process_count(&mut self, timeout: Duration) -> FleetResult<u64>;
+    pub fn nodes_view(&mut self, timeout: Duration) -> FleetResult<Vec<NodeName>>;
+    pub fn registered_locally(&mut self, timeout: Duration)
+        -> FleetResult<Vec<rizer_cluster::RegisteredEntry>>;
+    pub fn whereis_locally(&mut self, name: Atom, timeout: Duration)
+        -> FleetResult<Option<Pid>>;
+    pub fn applications(&mut self, timeout: Duration)
+        -> FleetResult<Vec<rizer_cluster::ApplicationEntry>>;
+    pub fn system_info(&mut self, key: rizer_cluster::SystemInfoKey, timeout: Duration)
+        -> FleetResult<rizer_cluster::SystemInfoValue>;
+    pub fn memory(&mut self, timeout: Duration)
+        -> FleetResult<rizer_cluster::MemorySnapshot>;
+    pub fn ets_tables(&mut self, timeout: Duration)
+        -> FleetResult<Vec<rizer_cluster::EtsTableId>>;
+
+    // -- Aggregation helpers built on fan_out --
+
+    pub fn whereis_anywhere(&mut self, name: Atom, timeout: Duration)
+        -> Result<Option<(NodeName, Pid)>, FleetError>;
+    pub fn cluster_topology(&mut self, timeout: Duration)
+        -> FleetResult<Vec<NodeName>>;
+    pub fn health_fingerprints(&mut self, timeout: Duration)
+        -> FleetResult<HealthFingerprint>;
+    pub fn partition_view(&mut self, timeout: Duration)
+        -> Result<PartitionView, FleetError>;
+}
+
+pub struct FleetResult<T> {
+    pub successes: Vec<(NodeName, T)>,
+    pub failures: Vec<(NodeName, FleetError)>,
+    pub skipped: Vec<NodeName>,
+}
+
+impl<T> FleetResult<T> {
+    pub fn is_complete(&self) -> bool;
+    pub fn success_count(&self) -> usize;
+    pub fn failure_count(&self) -> usize;
+}
+
+pub enum FleetError {
+    Cluster(String),
+    Adapter(String),
+    Timeout,
+    NoPeers,
+}
+
+pub struct HealthFingerprint {
+    pub process_count: u64,
+    pub memory_total: u64,
+    pub run_queue: u32,
+    pub at: Instant,
+}
+
+pub struct PartitionView {
+    pub views_by_node: HashMap<NodeName, Vec<NodeName>>,
+    pub consensus_set: BTreeSet<NodeName>,
+    pub disagreement: Vec<(NodeName, NodeName)>,
+}
+```
+
+### Behavioral guarantees
+
+1. **Per-target failure isolation.** A failure on peer X
+   (timeout, decode error, `NodeDown`) does *not* prevent the
+   survey from completing on peer Y. Results land in
+   `FleetResult::successes`, `failures`, or `skipped` according
+   to the distinct cause. This is the load-bearing property of
+   the crate; every verb is built on `fan_out` so the same
+   guarantee holds across the public surface.
+2. **Sequential execution at v0.1.** `fan_out` iterates peers
+   in `NodeName` order, one call at a time. Each call is
+   bounded by `timeout`. Total wall time is at most
+   `timeout * healthy_peer_count`. Parallel execution is
+   benchmark-earned future work (see Open question 1).
+3. **Skipped vs failed.** Peers not in `PeerState::Up` at the
+   moment fan-out starts are reported as `skipped`. Peers
+   that fail mid-call (timeout, adapter error, decode failure,
+   `SessionError::NodeDown` mid-survey) are reported as
+   `failures`. Distinct outcomes for distinct causes.
+4. **Per-peer RPC state caching.** Each `FleetSession`
+   maintains one `rizer_rpc::Rpc` per peer it has talked to,
+   cached in the `rpcs` field. Subsequent calls to the same
+   peer reuse the same pending-state machinery. The
+   `FleetSession` cleans up per-peer state via
+   `Rpc::on_disconnect` when a peer transitions to a non-`Up`
+   state observed during fan-out.
+
+### `fan_out`
+
+The primitive every other verb uses. Walks the pool's
+currently-`Up` peers in order; for each one, constructs (or
+reuses) the per-peer `Rpc`, builds a transient
+`rizer_cluster::Session` around the pool's adapter for that
+peer, and invokes the closure with that session. The closure
+gets the full `rizer-cluster` typed-verb surface; the crate
+adds the multi-peer dispatch, the per-target outcome bucket,
+and the timeout enforcement around each call.
+
+A peer that returns `Err(SessionError::Adapter(_))` records in
+`failures` with `FleetError::Adapter`; a `Cluster` /
+`BadReply` / `BadRpc` records as `FleetError::Cluster`; a
+`Timeout` records as `FleetError::Timeout`; a `NodeDown`
+records as `FleetError::Cluster` (the peer is alive enough to
+be in `Up` state but the RPC saw the disconnect mid-call, so
+the per-peer adapter drives toward `Failed` on the next pool
+`tick`).
+
+`FleetError::NoPeers` is reserved for the pool having zero
+peers in `Up` state at the start of the survey, distinguishing
+"the survey ran and everything failed" from "no survey was
+possible." Verbs that return `FleetResult<T>` directly fold
+`NoPeers` into an empty result (every bucket empty);
+single-answer verbs (`whereis_anywhere`, `partition_view`)
+return `Err(FleetError::NoPeers)`.
+
+### Typed cluster-wide queries
+
+The verbs in the second block above mirror `rizer-cluster`'s
+single-node surface one-for-one against every peer. Each is a
+thin wrapper around `fan_out` plus the corresponding
+`rizer_cluster::Session::<verb>` call. Reply types come from
+`rizer_cluster` directly -- this crate does not redefine
+`ApplicationEntry`, `SystemInfoValue`, `MemorySnapshot`,
+`RegisteredEntry`, or `EtsTableId`.
+
+### Aggregation helpers
+
+Three patterns that recur across cluster tools and earn
+named entries on the public surface:
+
+- **`whereis_anywhere`** -- searches every connected peer for
+  a locally-registered name, returns the first match.
+  Equivalent to "where is `my_named_process` actually living"
+  across a cluster where the name is locally registered (the
+  `global` module's territory is a different crate).
+- **`cluster_topology`** -- snapshots every node's `nodes()`
+  view. Useful as a building block for partition diagnostics;
+  consumers usually go straight to `partition_view` instead.
+- **`health_fingerprints`** -- gathers `process_count + memory.total
+  + run_queue` from every node in one pass. The fingerprint
+  shape is small enough to log per-tick during an event-loop
+  driver, big enough to spot a sick peer at a glance.
+- **`partition_view`** -- compares every node's `nodes()`
+  view to detect splits. Returns a `PartitionView` describing
+  the consensus set (intersection of all views) and the
+  disagreement pairs `(node, observer)` where `observer` does
+  not see `node`. v0.1 considers only peers currently in
+  `PeerState::Up`; nodes that are named in the pool but not
+  connected do not participate (see Open question 4).
+
+## Out of scope
+
+### Out of domain
+
+Permanent scope cuts. A future release of this crate does not
+pick these up; either a different focused crate does, or no
+crate does.
+
+- **Cluster-wide mutation.** v0.1 is read-only by design,
+  mirroring `rizer-cluster`. Fleet-wide `application:stop/1`,
+  `code:purge/1`, `erlang:exit/2` belong to a sibling
+  `rizer-cluster-fanout-mutate` if it earns its place; that
+  crate's scope doc lands when a tool builder reaches for it.
+- **Peer discovery.** Knowing which `NodeName`s to add to the
+  pool is `rizer-cluster-strategy`'s job. `FleetSession`
+  consumes whatever peers the pool currently has registered.
+- **Pool management.** Connection lifecycle, reconnect
+  policy, lifecycle events: all `rizer-dist-pool`. The fan-out
+  layer reads `PeerState::Up` from the pool and otherwise does
+  not participate in the lifecycle.
+- **Single-adapter session work.** Per-node typed verbs are
+  `rizer-cluster`. This crate is the multi-adapter wrapper
+  *around* `rizer-cluster`, not an extension *of* it.
+- **Cross-cluster federation.** "Fan a query across two
+  separate clusters and merge the result" is a different
+  abstraction; `FleetSession` borrows one pool, and a federated
+  query borrows N pools with merge semantics that are not
+  obvious. Lives in a different crate if it ever lands.
+- **Async runtimes.** `tokio`, `async-std`, `mio` are banned
+  here the same way they are in `rizer-cluster` and
+  `rizer-dist-pool`. A `rizer-cluster-fanout-tokio` (or
+  async-aware sibling sharing the types) is a focused crate
+  the day its underlying pool / cluster siblings land.
+- **Salsa.** The fan-out shape is "ask every peer, fold the
+  outcomes"; incrementalisation would not obviously help and
+  the cache-invalidation story across reconnects is not
+  worked out. A `rizer-cluster-fanout-salsa` adapter crate is
+  a focused crate if one is ever earned.
+- **Logging.** Outcomes are typed values; the consumer decides
+  whether to log them, count them, or surface them in a UI.
+
+### Deferred (with engineering reason)
+
+- **Parallel fan-out execution.** Tool-builder test: a tool
+  surveying hundreds of peers would expect per-peer calls to
+  overlap rather than serialise. Engineering reason: the same
+  as `rizer-dist-pool::fan_out` -- parallel execution requires
+  either thread-per-call (with cancellation, joining, and
+  panic-isolation complexity per call) or a multiplexing
+  event-loop reshape of the pool's `tick` model. Neither is
+  the right v0.1 work without a workload showing it pays.
+  Deferred-with-trigger per ADR 0015: lands when a benchmark
+  demonstrates fan-out latency dominates a measurable
+  workload. The same benchmark that earns parallel fan-out at
+  the pool layer earns it here.
+- **Streaming results.** Tool-builder test: a long-running
+  dashboard might want to act on partial results (render the
+  first 5 nodes' answers while the 6th is still in flight)
+  rather than wait for `FleetResult` to collect all outcomes.
+  Engineering reason: streaming requires an iterator or
+  `Stream`-shaped abstraction that does not fit the
+  collect-all `FleetResult` shape; designing the
+  yield-on-completion shape without entangling the consumer's
+  threading or runtime is non-trivial. Lands when a consumer
+  surfaces a need to act on partial results.
+
+## Definition of done for v0.1
+
+- Every method on `FleetSession` implemented per the surface
+  above. No `unsafe`, no `panic!` on user input, no `unwrap`
+  outside tests.
+- Per-target failure isolation tested: a `MockAdapter`
+  configured to fail on one peer records in `failures` while
+  other peers' calls land in `successes`; the survey
+  completes.
+- `FleetError` variants discriminate correctly: `Timeout`
+  fires when a per-peer call exceeds the budget; `Adapter`
+  wraps the adapter's error; `Cluster` wraps every
+  cluster-side `SessionError` shape (including `NodeDown` and
+  `BadRpc`); `NoPeers` fires when the pool has zero `Up`
+  peers at survey start.
+- `FleetResult::is_complete`, `success_count`, `failure_count`
+  agree on bookkeeping (`successes.len() + failures.len() +
+  skipped.len()` equals the pool's known-peer count).
+- Real-OTP integration test at
+  `crates/rizer-cluster-fanout/tests/realotp.rs`:
+  `#[ignore]`-gated per the adapter-cadence convention. Spins
+  up `epmd` + a three-node `OtpFixture` cluster, builds a
+  pool connected to all three, exercises:
+  - `process_count` returns a `FleetResult` with three
+    successes; the integer values are within an order of
+    magnitude of each other (sanity check).
+  - Killing one node mid-survey lands one entry in `failures`
+    while the other two land in `successes`.
+  - Registering a name on node 2; `whereis_anywhere` returns
+    `Some((node2, pid))`.
+  - `partition_view` against an artificially-split cluster
+    (block traffic between two pairs of nodes) detects the
+    disagreement; the consensus set is the intersection.
+  - `health_fingerprints` returns a shape per node with all
+    three fields populated.
+- Mock-pool unit tests at
+  `crates/rizer-cluster-fanout/tests/unit.rs` exercise
+  `fan_out` outcome routing against scripted `MockAdapter`s
+  without real I/O.
+- Layer 7 entry in `crates/xtask/src/main.rs::layer_map`
+  (depends on `rizer-symbols`, `rizer-etf`, `rizer-rpc`,
+  `rizer-erldist`, `rizer-cluster`, `rizer-dist-pool`). All
+  five gates green: `cargo fmt --check --all`, `cargo build
+  --workspace`, `cargo clippy --workspace --all-targets --
+  -D warnings`, `cargo test --workspace`, `cargo xtask
+  check-layers`.
+- Scope-doc Status set to `ready` (Release: v0.1) and the
+  per-crate at-a-glance row in `02-roadmap.md` updated.
+
+## Trust model
+
+Inherited from the layers below:
+
+- Per-peer auth is `rizer-dist-pool`'s connector closure
+  (cookie auth via `rizer-erldist-blocking`'s
+  `HandshakeIdentity`, or whatever a future adapter
+  provides). Fan-out does not see credentials.
+- Protocol claims (peer identity, framing) inherit from
+  `rizer-erldist` / `rizer-cluster`'s trust assumptions.
+- Fan-out itself adds *no* trust assumptions. A misbehaving
+  peer is handled at the resilience layer (bucketed as a
+  failure, not propagated as a panic).
+
+Same-access caveat applies: a consumer attacking themselves
+(passing a hostile closure to the pool, registering hostile
+peers) is out of scope.
+
+## Test strategy
+
+- **Unit tests** (`tests/unit.rs`): `FleetResult` bookkeeping
+  invariants; `FleetError` variant construction;
+  `HealthFingerprint` shape; `PartitionView` consensus-set and
+  disagreement computation against constructed
+  `views_by_node` maps.
+- **Mock-pool tests** (`tests/mock_pool.rs`): build a pool
+  with scripted `rizer_otp_harness::mock::MockAdapter`s; drive
+  `fan_out` and verify per-target outcome routing across
+  every `FleetError` variant. Verify that a peer transitioning
+  to `Failed` mid-survey lands in `failures` (not `skipped`)
+  while peers that were never `Up` land in `skipped`.
+- **Real-OTP integration tests** (`tests/realotp.rs`,
+  `#[ignore]`-gated): per the Definition-of-done list above.
+  Owns daemon and node lifecycles via RAII guards mirroring
+  `rizer-erldist-blocking::tests::realotp` and
+  `rizer-dist-pool::tests::realotp`.
+- **No oracle file.** Per ADR 0016, composition / adapter
+  crates inherit oracles from their dependencies. The
+  wire-format truth lives in `rizer-erldist` and
+  `rizer-rpc`; the per-verb reply shapes are exercised by
+  `rizer-cluster`'s tests; the live differential surface is
+  the integration test.
+- **Benchmarks.** Deferred-with-trigger per ADR 0015. Same
+  trigger as the parallel-fan-out deferred entry above.
+
+## Performance budget
+
+"Don't be embarrassing." Total wall time for an N-peer fan-out
+is at most `timeout * healthy_peer_count` at v0.1 (sequential).
+Per-peer overhead is dominated by the cluster verb's own work
+plus the underlying adapter round trip; the fan-out layer's
+own work (per-peer outcome bookkeeping, RPC-state cache
+lookups) is microseconds per call.
+
+The sequential shape's trade-off is explicit: for an N-peer
+cluster with M-millisecond per-peer round trips, a fan-out call
+takes ~N*M milliseconds. Parallel execution would reduce this
+to ~max-of-per-peer at the cost of cancellation and
+panic-isolation complexity; benchmark-earned per the deferred
+entry above.
+
+## Runtime stance
+
+Blocking, sans-runtime, generic over `Adapter`. No async, no
+`tokio` / `async-std` / `mio`. No salsa. No logging.
+`FleetSession: !Sync` because it borrows the pool mutably and
+mutates its per-peer `rpcs` map across calls; concurrent
+access from two threads would race the same way concurrent
+`Pool::tick` does. A consumer that wants concurrent surveys
+wraps the pool itself with `Mutex<Pool<A>>` and rebuilds a
+`FleetSession` per access; the typical case (one tool, one
+event loop) needs neither.
+
+## Open questions
+
+1. **Parallel fan-out.** Same trigger as `rizer-dist-pool`'s
+   identical open question: a benchmark shows fan-out latency
+   dominates a measurable workload. The reshape touches every
+   verb on the public surface; not free.
+2. **Streaming results vs collected.** Trigger: a consumer
+   surfaces a need to act on partial results before the
+   survey completes (most likely candidate is an
+   observability dashboard rendering incrementally).
+3. **Aggregation DSL** (sum across nodes, max, percentile).
+   Consumers iterate `FleetResult::successes` themselves at
+   v0.1. Trigger: a recurring aggregation pattern shows up
+   across multiple consumer tools.
+4. **`partition_view` peer scope.** v0.1 considers only the
+   peers currently in `PeerState::Up`; nodes that are
+   registered in the pool but not connected do not
+   participate in the consensus-set or disagreement
+   computation. A consumer wanting a "missing nodes" axis
+   (registered-but-unreachable as a third partition shape)
+   surfaces the trigger to revisit.
+5. **Per-node caching with TTL.** Every call currently hits
+   every peer. A cache-with-TTL helper on `FleetSession`
+   would let a dashboard at 1Hz reuse results from a slower
+   underlying sweep at 10Hz. Trigger: a consumer surfaces
+   the access pattern (most likely candidate is a
+   refresh-driven UI).
+
+## Notes on design choices
+
+Four load-bearing decisions, surfaced because the alternatives
+are tempting:
+
+- **Composition crate, not an extension of `rizer-cluster`.**
+  Keeping cluster sans-io and single-adapter is load-bearing
+  for the layer cuts below; the multi-adapter wrapping lives
+  here so cluster does not grow a pool dep, and pool does not
+  grow a cluster dep. Two layer-6 crates with one layer-7
+  joiner is the shape that lets both stay focused.
+- **`FleetResult` with three outcome buckets, not two.**
+  Distinguishing `successes` / `failures` / `skipped` is
+  explicit about distinct causes -- "the peer was not in `Up`
+  state at survey start" is a different fact about the
+  cluster than "the call ran and failed." A
+  two-bucket success-or-error shape would force consumers to
+  infer the difference from error variants; three buckets
+  surfaces it as data.
+- **Per-peer `Rpc` cached in `FleetSession`.** Reusing the
+  pending-state machinery across calls to the same peer is
+  cheaper than rebuilding an `Rpc` per call (the
+  pending-id allocator, the request-tracking map). The
+  `FleetSession` is a transient borrow over the pool, so the
+  cache is bounded by the session's lifetime; long-lived
+  consumers either keep the session around or accept rebuilds
+  per query batch.
+- **Sequential at v0.1, parallelism earned.** Correctness
+  first. Per-target failure isolation is the load-bearing
+  property; that is achieved in the sequential shape without
+  the cancellation-and-panic-isolation complexity that
+  parallel execution brings. Parallel fan-out is benchmark-
+  earned future work, not a v0.1 cut. The same posture lives
+  one layer down in `rizer-dist-pool::fan_out`.
+
+## Notes on shape
+
+The crate is the rizer expression of the OTP
+`rpc:multicall/4` / `gen_server:abcast/3` shape, generalised
+to "run any per-node typed verb across every peer with
+isolation." `multicall` itself bakes in the MFA-call shape
+and returns `{ResL, BadNodes}`; `FleetSession::fan_out`
+generalises to any closure over `rizer_cluster::Session` and
+returns the richer three-bucket `FleetResult`. The named
+verbs on `FleetSession` are the common cases that earn a
+dedicated method; consumers building their own multi-node
+queries reach for `fan_out` directly.
+
+Reference: `lib/kernel/src/rpc.erl::multicall/4`,
+`lib/stdlib/src/gen_server.erl::abcast/3`,
+`lib/kernel/src/erlang.erl::nodes/0`. The
+`partition_view` consensus shape borrows from the
+`global_group` and `net_kernel` posture without adopting
+either's membership semantics; this crate is read-only and
+treats the pool's currently-`Up` set as the ground truth.
