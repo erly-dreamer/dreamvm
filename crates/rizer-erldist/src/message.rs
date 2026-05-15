@@ -8,6 +8,81 @@
 use rizer_etf::Term;
 use rizer_symbols::{Atom, Pid, Ref};
 
+/// An option element in a `SPAWN_REQUEST` Opts list.
+///
+/// OTP encodes spawn options as a proper list; each element is either a
+/// bare atom (`link`, `monitor`) or a two-tuple `{Key, Value}`.  Unknown
+/// options are preserved as raw `Term`s for round-trip fidelity.
+///
+/// Reference: `erts/emulator/beam/dist.c` spawn-request encoding and
+/// `spawn_opt/4` option descriptions.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum SpawnOption {
+    /// Spawn with a link established.
+    Link,
+    /// Spawn with a monitor established.
+    Monitor,
+    /// Spawn with a specific scheduling priority.  Valid atoms per OTP:
+    /// `low`, `normal`, `high`, `max`.
+    Priority(Atom),
+    /// Spawn with a specific group-leader pid.
+    GroupLeader(Pid),
+    /// Spawn with a max-heap-size ceiling.
+    MaxHeapSize(u64),
+    /// An option we do not recognise; preserved as-is for round-trip.
+    Other(Term),
+}
+
+/// Flags carried in a `SPAWN_REPLY` / `SPAWN_REPLY_TT` control tuple.
+///
+/// `raw_flags` is the full u64 received from the wire.  Bits 0 and 1 are
+/// named (`link_setup`, `monitor_setup`); the rest are stored opaquely so
+/// future OTP versions that set higher bits round-trip cleanly.
+///
+/// Reference: `erts/emulator/beam/dist.h:185-186`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SpawnReplyFlags {
+    /// Bit 0: a link between the spawned and requesting process was set up.
+    pub link_setup: bool,
+    /// Bit 1: a monitor from the requesting process was set up.
+    pub monitor_setup: bool,
+    /// The full u64 as received / to emit; bits 0-1 are overwritten on
+    /// encode with the values from `link_setup` / `monitor_setup`.
+    pub raw_flags: u64,
+}
+
+impl SpawnReplyFlags {
+    /// Decode from the raw u64 carried in the SPAWN_REPLY control tuple.
+    pub fn from_raw(raw: u64) -> Self {
+        SpawnReplyFlags {
+            link_setup: (raw & 0x1) != 0,
+            monitor_setup: (raw & 0x2) != 0,
+            raw_flags: raw,
+        }
+    }
+
+    /// Encode back to a u64, forcing bits 0-1 from the named fields.
+    pub fn to_raw(self) -> u64 {
+        (self.raw_flags & !0x3) | (self.link_setup as u64) | ((self.monitor_setup as u64) << 1)
+    }
+}
+
+/// The result field of a `SPAWN_REPLY` / `SPAWN_REPLY_TT` message.
+///
+/// A successful spawn carries the new process's `Pid`; a failed spawn
+/// carries an error `Atom` (e.g. `badarg`, `system_limit`).
+///
+/// Reference: `erts/emulator/beam/dist.c` spawn-reply encoding.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum SpawnResult {
+    /// Spawn succeeded; the new process's pid.
+    Spawned(Pid),
+    /// Spawn failed; the error reason as an atom.
+    Error(Atom),
+}
+
 // MonitorTarget is defined once in rizer-symbols per ADR 0004.
 pub use rizer_symbols::MonitorTarget;
 
@@ -248,5 +323,63 @@ pub enum DistMessage {
         /// The message payload (arbitrary ETF term). For OTP-style
         /// alias replies, a 2-tuple `{[alias|AliasRef], Reply}`.
         message: Term,
+    },
+
+    /// Request spawn of a new process on a remote node. Op 29 / 30.
+    ///
+    /// Op 29 (`DOP_SPAWN_REQUEST`) is used when `trace_token` is `None`;
+    /// op 30 (`DOP_SPAWN_REQUEST_TT`) is used when `trace_token` is `Some`.
+    /// The encoder picks the opcode automatically.
+    ///
+    /// Wire shape (op 29): `{29, Ref, From, GL, {Mod, Fun, Arity}, Opts}` + ArgList.
+    /// Wire shape (op 30): `{30, Ref, From, GL, {Mod, Fun, Arity}, Opts, Token}` + ArgList.
+    ///
+    /// Gated on `DFLAG_SPAWN`.
+    ///
+    /// Reference: `erts/emulator/beam/dist.c` spawn-request emit/receive.
+    SpawnRequest {
+        /// The spawn correlation reference (used to match the reply).
+        request_id: Ref,
+        /// The requesting process pid.
+        from: Pid,
+        /// The group leader pid for the new process.
+        group_leader: Pid,
+        /// Module to spawn.
+        module: Atom,
+        /// Function to spawn.
+        function: Atom,
+        /// Arity of the function.
+        arity: u32,
+        /// The argument list as an ETF term (a proper list).
+        arg_list: Term,
+        /// Spawn options list.
+        options: Vec<SpawnOption>,
+        /// Trace token, present when op 30 (`_TT`) is in use.
+        trace_token: Option<Term>,
+    },
+
+    /// Reply to a spawn request. Op 31 / 32.
+    ///
+    /// Op 31 (`DOP_SPAWN_REPLY`) is used when `trace_token` is `None`;
+    /// op 32 (`DOP_SPAWN_REPLY_TT`) is used when `trace_token` is `Some`.
+    /// The encoder picks the opcode automatically.
+    ///
+    /// Wire shape (op 31): `{31, Ref, To, Flags, Result}` (no payload).
+    /// Wire shape (op 32): `{32, Ref, To, Flags, Result, Token}` (no payload).
+    ///
+    /// Gated on `DFLAG_SPAWN`.
+    ///
+    /// Reference: `erts/emulator/beam/dist.c` spawn-reply emit/receive.
+    SpawnReply {
+        /// The spawn correlation reference matching the original request.
+        request_id: Ref,
+        /// The requesting process pid to deliver the reply to.
+        to: Pid,
+        /// Reply flags (link/monitor setup bits + opaque reserved bits).
+        flags: SpawnReplyFlags,
+        /// The spawn result: either the new pid or an error atom.
+        result: SpawnResult,
+        /// Trace token, present when op 32 (`_TT`) is in use.
+        trace_token: Option<Term>,
     },
 }

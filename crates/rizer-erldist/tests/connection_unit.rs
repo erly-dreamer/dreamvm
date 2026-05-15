@@ -1365,10 +1365,12 @@ fn unlink_id_large_u64_encode_roundtrip() {
 
 #[test]
 fn unsupported_op_surfaced() {
-    // Op 29 = DOP_SPAWN_REQUEST, known-but-unsupported.
+    // Op 34 = DOP_ALIAS_SEND_TT, known-but-unsupported (trace-token form;
+    // deferred alongside other *_TT ops).  Previously this test used op 29
+    // (DOP_SPAWN_REQUEST), which is now fully handled by v0.1.
     let pid = make_pid("a@host", 1, 0, 1);
     let control = Term::Tuple(vec![
-        Term::SmallInteger(29),
+        Term::SmallInteger(34),
         Term::Pid(pid),
         Term::Atom(make_atom("anything")),
     ]);
@@ -1379,9 +1381,9 @@ fn unsupported_op_surfaced() {
     assert_eq!(events.len(), 1);
     match &events[0] {
         DistEvent::UnsupportedOp { op, .. } => {
-            assert_eq!(*op, 29u8);
+            assert_eq!(*op, 34u8);
         }
-        other => panic!("expected UnsupportedOp(29), got {other:?}"),
+        other => panic!("expected UnsupportedOp(34), got {other:?}"),
     }
     // Connection must remain open after UnsupportedOp.
     assert!(!conn.is_failed());
@@ -1940,3 +1942,491 @@ fn atom_cache_error_truncated() {
 // MAX_ENTRIES_PER_MSG), and cix is assembled from 3 + 8 bits (max 2047 <
 // CACHE_SIZE=2048).  No fabricated tests; the inline comments on each
 // guard explain the OTP parity rationale.
+
+// ---------------------------------------------------------------------------
+// SPAWN family (OTP 23, ops 29-32)
+// ---------------------------------------------------------------------------
+
+use rizer_erldist::{DistError, SpawnOption, SpawnReplyFlags, SpawnResult};
+
+/// Build a Connection that has DFlag::Spawn in its negotiated flags.
+///
+/// Both sides advertise DFlags::default().set(DFlag::Spawn).
+fn make_spawn_connection() -> Connection {
+    use rizer_erldist::{DFlag, Handshake, HandshakeEvent, HandshakeIdentity, HandshakeRole};
+    use rizer_symbols::NodeName;
+
+    let spawn_flags = DFlags::default().set(DFlag::Spawn);
+
+    let init_id = HandshakeIdentity::new(
+        NodeName::parse("a@localhost").expect("valid"),
+        1,
+        HandshakeRole::Initiator,
+        spawn_flags,
+    );
+    let acc_id = HandshakeIdentity::new(
+        NodeName::parse("b@localhost").expect("valid"),
+        2,
+        HandshakeRole::Acceptor,
+        spawn_flags,
+    );
+    let peer_name = NodeName::parse("b@localhost").expect("valid");
+    let cookie = "testcookie";
+
+    let (mut initiator, init_bytes) =
+        Handshake::with_initiate_challenge(init_id, peer_name, cookie, 2, 11111111);
+    let mut acceptor = Handshake::with_accept_challenge(acc_id, cookie, 22222222);
+
+    let acc_events = acceptor.feed_bytes(&init_bytes);
+    let acc_write: Vec<u8> = acc_events
+        .iter()
+        .filter_map(|e| {
+            if let HandshakeEvent::WriteBytes(b) = e {
+                Some(b.clone())
+            } else {
+                None
+            }
+        })
+        .flatten()
+        .collect();
+
+    let init_events = initiator.feed_bytes(&acc_write);
+    let init_write: Vec<u8> = init_events
+        .iter()
+        .filter_map(|e| {
+            if let HandshakeEvent::WriteBytes(b) = e {
+                Some(b.clone())
+            } else {
+                None
+            }
+        })
+        .flatten()
+        .collect();
+
+    let acc_events2 = acceptor.feed_bytes(&init_write);
+    let acc_write2: Vec<u8> = acc_events2
+        .iter()
+        .filter_map(|e| {
+            if let HandshakeEvent::WriteBytes(b) = e {
+                Some(b.clone())
+            } else {
+                None
+            }
+        })
+        .flatten()
+        .collect();
+
+    let _ = initiator.feed_bytes(&acc_write2);
+    initiator.into_connection().expect("handshake complete")
+}
+
+/// Decode op 29: SPAWN_REQUEST without trace token.
+#[test]
+fn spawn_request_decode_op29() {
+    let pid_from = make_pid("a@localhost", 1, 0, 1);
+    let pid_gl = make_pid("a@localhost", 2, 0, 1);
+    let ref_id = make_ref("a@localhost", 1, 42);
+    let module = make_atom("mymod");
+    let function = make_atom("myfun");
+    let arity: u32 = 2;
+    let arg_list = Term::List {
+        elements: vec![Term::SmallInteger(1), Term::SmallInteger(2)],
+        tail: Box::new(Term::Nil),
+    };
+    // Options: [link]
+    let opts = Term::List {
+        elements: vec![Term::Atom(make_atom("link"))],
+        tail: Box::new(Term::Nil),
+    };
+    let mfa = Term::Tuple(vec![
+        Term::Atom(module.clone()),
+        Term::Atom(function.clone()),
+        Term::SmallInteger(arity as u8),
+    ]);
+    let ctrl = Term::Tuple(vec![
+        Term::SmallInteger(29),
+        Term::Reference(ref_id.clone()),
+        Term::Pid(pid_from.clone()),
+        Term::Pid(pid_gl.clone()),
+        mfa,
+        opts,
+    ]);
+    let frame = make_frame(&ctrl, Some(&arg_list));
+    let mut conn = make_spawn_connection();
+    let events = conn.feed_bytes(&frame);
+
+    assert_eq!(events.len(), 1, "expected one event; got {events:?}");
+    match &events[0] {
+        DistEvent::Message(DistMessage::SpawnRequest {
+            request_id,
+            from,
+            group_leader,
+            module: m,
+            function: f,
+            arity: a,
+            options,
+            trace_token,
+            ..
+        }) => {
+            assert_eq!(request_id, &ref_id);
+            assert_eq!(from, &pid_from);
+            assert_eq!(group_leader, &pid_gl);
+            assert_eq!(m, &module);
+            assert_eq!(f, &function);
+            assert_eq!(*a, arity);
+            assert_eq!(options.len(), 1);
+            assert!(matches!(options[0], SpawnOption::Link));
+            assert!(trace_token.is_none());
+        }
+        other => panic!("expected SpawnRequest; got {other:?}"),
+    }
+}
+
+/// Decode op 30: SPAWN_REQUEST_TT (with trace token).
+#[test]
+fn spawn_request_tt_decode_op30() {
+    let pid_from = make_pid("a@localhost", 1, 0, 1);
+    let pid_gl = make_pid("a@localhost", 2, 0, 1);
+    let ref_id = make_ref("a@localhost", 1, 99);
+    let module = make_atom("mod");
+    let function = make_atom("fun");
+    let token = Term::Atom(make_atom("trace_token_val"));
+    let arg_list = Term::Nil;
+    let opts = Term::Nil;
+    let mfa = Term::Tuple(vec![
+        Term::Atom(module.clone()),
+        Term::Atom(function.clone()),
+        Term::SmallInteger(0),
+    ]);
+    let ctrl = Term::Tuple(vec![
+        Term::SmallInteger(30),
+        Term::Reference(ref_id.clone()),
+        Term::Pid(pid_from.clone()),
+        Term::Pid(pid_gl.clone()),
+        mfa,
+        opts,
+        token.clone(),
+    ]);
+    let frame = make_frame(&ctrl, Some(&arg_list));
+    let mut conn = make_spawn_connection();
+    let events = conn.feed_bytes(&frame);
+
+    assert_eq!(events.len(), 1, "expected one event; got {events:?}");
+    match &events[0] {
+        DistEvent::Message(DistMessage::SpawnRequest { trace_token, .. }) => {
+            assert!(trace_token.is_some(), "trace_token should be Some");
+        }
+        other => panic!("expected SpawnRequest; got {other:?}"),
+    }
+}
+
+/// Decode op 31: SPAWN_REPLY with Spawned(Pid) result.
+#[test]
+fn spawn_reply_decode_op31_spawned() {
+    let ref_id = make_ref("a@localhost", 1, 7);
+    let pid_to = make_pid("a@localhost", 3, 0, 1);
+    let pid_result = make_pid("b@localhost", 10, 0, 2);
+    let flags: u64 = 0b11; // link_setup + monitor_setup
+    let ctrl = Term::Tuple(vec![
+        Term::SmallInteger(31),
+        Term::Reference(ref_id.clone()),
+        Term::Pid(pid_to.clone()),
+        Term::SmallInteger(flags as u8),
+        Term::Pid(pid_result.clone()),
+    ]);
+    let frame = make_frame(&ctrl, None);
+    let mut conn = make_spawn_connection();
+    let events = conn.feed_bytes(&frame);
+
+    assert_eq!(events.len(), 1);
+    match &events[0] {
+        DistEvent::Message(DistMessage::SpawnReply {
+            request_id,
+            to,
+            flags: f,
+            result,
+            trace_token,
+        }) => {
+            assert_eq!(request_id, &ref_id);
+            assert_eq!(to, &pid_to);
+            assert!(f.link_setup);
+            assert!(f.monitor_setup);
+            assert_eq!(result, &SpawnResult::Spawned(pid_result.clone()));
+            assert!(trace_token.is_none());
+        }
+        other => panic!("expected SpawnReply; got {other:?}"),
+    }
+}
+
+/// Decode op 31: SPAWN_REPLY with Error(Atom) result.
+#[test]
+fn spawn_reply_decode_op31_error() {
+    let ref_id = make_ref("a@localhost", 1, 8);
+    let pid_to = make_pid("a@localhost", 3, 0, 1);
+    let err_atom = make_atom("system_limit");
+    let ctrl = Term::Tuple(vec![
+        Term::SmallInteger(31),
+        Term::Reference(ref_id.clone()),
+        Term::Pid(pid_to.clone()),
+        Term::SmallInteger(0),
+        Term::Atom(err_atom.clone()),
+    ]);
+    let frame = make_frame(&ctrl, None);
+    let mut conn = make_spawn_connection();
+    let events = conn.feed_bytes(&frame);
+
+    assert_eq!(events.len(), 1);
+    match &events[0] {
+        DistEvent::Message(DistMessage::SpawnReply { result, .. }) => {
+            assert_eq!(result, &SpawnResult::Error(err_atom.clone()));
+        }
+        other => panic!("expected SpawnReply; got {other:?}"),
+    }
+}
+
+/// Decode op 32: SPAWN_REPLY_TT (with trace token).
+#[test]
+fn spawn_reply_tt_decode_op32() {
+    let ref_id = make_ref("a@localhost", 1, 9);
+    let pid_to = make_pid("a@localhost", 3, 0, 1);
+    let pid_result = make_pid("b@localhost", 11, 0, 2);
+    let token = Term::Atom(make_atom("tok"));
+    let ctrl = Term::Tuple(vec![
+        Term::SmallInteger(32),
+        Term::Reference(ref_id.clone()),
+        Term::Pid(pid_to.clone()),
+        Term::SmallInteger(0),
+        Term::Pid(pid_result.clone()),
+        token,
+    ]);
+    let frame = make_frame(&ctrl, None);
+    let mut conn = make_spawn_connection();
+    let events = conn.feed_bytes(&frame);
+
+    assert_eq!(events.len(), 1);
+    match &events[0] {
+        DistEvent::Message(DistMessage::SpawnReply { trace_token, .. }) => {
+            assert!(
+                trace_token.is_some(),
+                "trace_token should be Some for op 32"
+            );
+        }
+        other => panic!("expected SpawnReply; got {other:?}"),
+    }
+}
+
+/// Round-trip: encode a SpawnRequest then decode it on a second connection.
+#[test]
+fn spawn_request_round_trip() {
+    let pid_from = make_pid("a@localhost", 1, 0, 1);
+    let pid_gl = make_pid("a@localhost", 2, 0, 1);
+    let ref_id = make_ref("a@localhost", 1, 55);
+    let module = make_atom("testmod");
+    let function = make_atom("testfun");
+    let arity: u32 = 1;
+    let arg_list = Term::List {
+        elements: vec![Term::Atom(make_atom("hello"))],
+        tail: Box::new(Term::Nil),
+    };
+    let msg = DistMessage::SpawnRequest {
+        request_id: ref_id.clone(),
+        from: pid_from.clone(),
+        group_leader: pid_gl.clone(),
+        module: module.clone(),
+        function: function.clone(),
+        arity,
+        arg_list: arg_list.clone(),
+        options: vec![SpawnOption::Link, SpawnOption::Monitor],
+        trace_token: None,
+    };
+    let mut encoder = make_spawn_connection();
+    let frame = encoder.send(msg).expect("encode should succeed");
+
+    let mut decoder = make_spawn_connection();
+    let events = decoder.feed_bytes(&frame);
+
+    assert_eq!(events.len(), 1);
+    match &events[0] {
+        DistEvent::Message(DistMessage::SpawnRequest {
+            request_id,
+            from,
+            group_leader,
+            module: m,
+            function: f,
+            arity: a,
+            options,
+            trace_token,
+            ..
+        }) => {
+            assert_eq!(request_id, &ref_id);
+            assert_eq!(from, &pid_from);
+            assert_eq!(group_leader, &pid_gl);
+            assert_eq!(m, &module);
+            assert_eq!(f, &function);
+            assert_eq!(*a, arity);
+            assert_eq!(options.len(), 2);
+            assert!(matches!(options[0], SpawnOption::Link));
+            assert!(matches!(options[1], SpawnOption::Monitor));
+            assert!(trace_token.is_none());
+        }
+        other => panic!("expected SpawnRequest; got {other:?}"),
+    }
+}
+
+/// Round-trip: encode a SpawnReply then decode it.
+#[test]
+fn spawn_reply_round_trip() {
+    let ref_id = make_ref("a@localhost", 1, 66);
+    let pid_to = make_pid("a@localhost", 3, 0, 1);
+    let pid_result = make_pid("b@localhost", 20, 0, 2);
+    let flags = SpawnReplyFlags::from_raw(0b01); // link_setup only
+    let msg = DistMessage::SpawnReply {
+        request_id: ref_id.clone(),
+        to: pid_to.clone(),
+        flags,
+        result: SpawnResult::Spawned(pid_result.clone()),
+        trace_token: None,
+    };
+    let mut encoder = make_spawn_connection();
+    let frame = encoder.send(msg).expect("encode should succeed");
+
+    let mut decoder = make_spawn_connection();
+    let events = decoder.feed_bytes(&frame);
+
+    assert_eq!(events.len(), 1);
+    match &events[0] {
+        DistEvent::Message(DistMessage::SpawnReply {
+            request_id,
+            to,
+            flags: f,
+            result,
+            trace_token,
+        }) => {
+            assert_eq!(request_id, &ref_id);
+            assert_eq!(to, &pid_to);
+            assert!(f.link_setup);
+            assert!(!f.monitor_setup);
+            assert_eq!(result, &SpawnResult::Spawned(pid_result));
+            assert!(trace_token.is_none());
+        }
+        other => panic!("expected SpawnReply; got {other:?}"),
+    }
+}
+
+/// Encode rejection: DFLAG_SPAWN not negotiated -> FeatureNotNegotiated.
+#[test]
+fn spawn_request_encode_rejected_without_dflag_spawn() {
+    use rizer_erldist::DFlag;
+    let mut conn = make_connection_via_handshake(); // no DFlag::Spawn
+    assert!(!conn.negotiated_flags().contains(DFlag::Spawn));
+
+    let pid = make_pid("a@localhost", 1, 0, 1);
+    let ref_id = make_ref("a@localhost", 1, 1);
+    let msg = DistMessage::SpawnRequest {
+        request_id: ref_id,
+        from: pid.clone(),
+        group_leader: pid.clone(),
+        module: make_atom("m"),
+        function: make_atom("f"),
+        arity: 0,
+        arg_list: Term::Nil,
+        options: vec![],
+        trace_token: None,
+    };
+    let result = conn.send(msg);
+    match result {
+        Err(DistError::FeatureNotNegotiated { flag: DFlag::Spawn }) => { /* expected */ }
+        other => panic!("expected FeatureNotNegotiated(Spawn); got {other:?}"),
+    }
+}
+
+/// SpawnOption decoding: all named variants and Other pass-through.
+#[test]
+fn spawn_opts_decode_all_variants() {
+    let pid_from = make_pid("a@localhost", 1, 0, 1);
+    let pid_gl = make_pid("a@localhost", 2, 0, 1);
+    let pid_leader = make_pid("a@localhost", 5, 0, 1);
+    let ref_id = make_ref("a@localhost", 1, 77);
+
+    let opts = Term::List {
+        elements: vec![
+            Term::Atom(make_atom("link")),
+            Term::Atom(make_atom("monitor")),
+            Term::Tuple(vec![
+                Term::Atom(make_atom("priority")),
+                Term::Atom(make_atom("high")),
+            ]),
+            Term::Tuple(vec![
+                Term::Atom(make_atom("group_leader")),
+                Term::Pid(pid_leader.clone()),
+            ]),
+            Term::Tuple(vec![
+                Term::Atom(make_atom("max_heap_size")),
+                Term::SmallInteger(100),
+            ]),
+            Term::Atom(make_atom("unknown_opt")), // -> Other
+        ],
+        tail: Box::new(Term::Nil),
+    };
+    let mfa = Term::Tuple(vec![
+        Term::Atom(make_atom("m")),
+        Term::Atom(make_atom("f")),
+        Term::SmallInteger(0),
+    ]);
+    let ctrl = Term::Tuple(vec![
+        Term::SmallInteger(29),
+        Term::Reference(ref_id.clone()),
+        Term::Pid(pid_from),
+        Term::Pid(pid_gl),
+        mfa,
+        opts,
+    ]);
+    let frame = make_frame(&ctrl, Some(&Term::Nil));
+    let mut conn = make_spawn_connection();
+    let events = conn.feed_bytes(&frame);
+
+    assert_eq!(events.len(), 1);
+    match &events[0] {
+        DistEvent::Message(DistMessage::SpawnRequest { options, .. }) => {
+            assert_eq!(options.len(), 6);
+            assert!(matches!(options[0], SpawnOption::Link));
+            assert!(matches!(options[1], SpawnOption::Monitor));
+            assert!(matches!(&options[2], SpawnOption::Priority(a) if a.as_bytes() == b"high"));
+            assert!(matches!(&options[3], SpawnOption::GroupLeader(p) if p == &pid_leader));
+            assert!(matches!(options[4], SpawnOption::MaxHeapSize(100)));
+            assert!(matches!(options[5], SpawnOption::Other(_)));
+        }
+        other => panic!("expected SpawnRequest; got {other:?}"),
+    }
+}
+
+/// SpawnReply with malformed Result (neither Pid nor Atom) -> BadFrame.
+#[test]
+fn spawn_reply_malformed_result_bad_frame() {
+    let ref_id = make_ref("a@localhost", 1, 88);
+    let pid_to = make_pid("a@localhost", 3, 0, 1);
+    let ctrl = Term::Tuple(vec![
+        Term::SmallInteger(31),
+        Term::Reference(ref_id),
+        Term::Pid(pid_to),
+        Term::SmallInteger(0),
+        Term::SmallInteger(42), // neither Pid nor Atom
+    ]);
+    let frame = make_frame(&ctrl, None);
+    let mut conn = make_spawn_connection();
+    let events = conn.feed_bytes(&frame);
+
+    assert_eq!(events.len(), 1);
+    match &events[0] {
+        DistEvent::BadFrame {
+            source: DistError::BadFraming { reason },
+        } => {
+            assert!(
+                reason.contains("SpawnReply result"),
+                "reason should mention SpawnReply result; got: {reason}"
+            );
+        }
+        other => panic!("expected BadFrame(BadFraming); got {other:?}"),
+    }
+    assert!(conn.is_failed());
+}

@@ -28,4 +28,4 @@ pub use dflags::{DFlag, DFlags};
 pub use error::{AuthStage, CloseReason, DistError, IdentityKind};
 pub use handshake::{Handshake, HandshakeEvent, HandshakeState};
 pub use identity::{HandshakeIdentity, HandshakeRole, PeerInfo};
-pub use message::{DistMessage, MonitorTarget};
+pub use message::{DistMessage, MonitorTarget, SpawnOption, SpawnReplyFlags, SpawnResult};

@@ -1154,3 +1154,165 @@ fn mandatory_25_digest_expands_before_negotiation() {
          negotiated = {neg:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Typed handshake errors: EarlyStatus, ChallengeReplyMismatch,
+// FlagNegotiationFailed
+// ---------------------------------------------------------------------------
+
+/// Feed a status frame with an unknown body; assert EarlyStatus is emitted.
+#[test]
+fn initiator_early_status_unknown_body() {
+    let (mut hs, _) = Handshake::with_initiate_challenge(
+        local_identity("local@host", 1, HandshakeRole::Initiator),
+        node("peer@host"),
+        "cookie",
+        1,
+        42,
+    );
+    // Feed a status with an unrecognised body.
+    let events = hs.feed_bytes(&build_status(b"weird_status"));
+
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            HandshakeEvent::EarlyStatus { status }
+            if status == b"weird_status"
+        )),
+        "expected EarlyStatus with 'weird_status' bytes; got {events:?}"
+    );
+    // A Closed event must also follow.
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, HandshakeEvent::Closed { .. })),
+        "expected Closed event alongside EarlyStatus; got {events:?}"
+    );
+    assert!(
+        matches!(hs.state(), HandshakeState::Failed(_)),
+        "handshake must be Failed after EarlyStatus"
+    );
+}
+
+/// Feed a recv_challenge_reply with the wrong digest (acceptor side);
+/// assert both ChallengeReplyMismatch and AuthFailed are emitted, in that order.
+#[test]
+fn acceptor_challenge_reply_mismatch() {
+    let acceptor_challenge: u32 = 0xDEAD_BEEF;
+    let mut hs = Handshake::with_accept_challenge(
+        local_identity("acc@host", 2, HandshakeRole::Acceptor),
+        "goodcookie",
+        acceptor_challenge,
+    );
+
+    // Feed a valid send_name from the initiator.
+    let init_flags = DFlags::default().bits();
+    let send_name = build_send_name(init_flags, 1, "init@host");
+    let _ = hs.feed_bytes(&send_name);
+
+    // Now feed a challenge_reply with a wrong digest (all-zero instead of real MD5).
+    let wrong_digest = [0u8; 16];
+    let init_challenge: u32 = 0x1234;
+    let reply = build_challenge_reply(init_challenge, &wrong_digest);
+    let events = hs.feed_bytes(&reply);
+
+    // ChallengeReplyMismatch must come before AuthFailed.
+    let mismatch_pos = events
+        .iter()
+        .position(|e| matches!(e, HandshakeEvent::ChallengeReplyMismatch { .. }));
+    let auth_failed_pos = events.iter().position(|e| {
+        matches!(
+            e,
+            HandshakeEvent::AuthFailed {
+                stage: AuthStage::ChallengeReply
+            }
+        )
+    });
+
+    assert!(
+        mismatch_pos.is_some(),
+        "expected ChallengeReplyMismatch; got {events:?}"
+    );
+    assert!(
+        auth_failed_pos.is_some(),
+        "expected AuthFailed(ChallengeReply); got {events:?}"
+    );
+    assert!(
+        mismatch_pos.unwrap() < auth_failed_pos.unwrap(),
+        "ChallengeReplyMismatch must come before AuthFailed"
+    );
+    assert!(matches!(hs.state(), HandshakeState::Failed(_)));
+}
+
+/// Feed a recv_challenge with a missing mandatory flag (initiator side);
+/// assert both MissingMandatoryFlag and FlagNegotiationFailed are emitted.
+#[test]
+fn initiator_flag_negotiation_failed() {
+    let (mut hs, _) = Handshake::with_initiate_challenge(
+        local_identity("local@host", 1, HandshakeRole::Initiator),
+        node("peer@host"),
+        "cookie",
+        1,
+        99,
+    );
+    hs.feed_bytes(&build_status(b"ok"));
+
+    // Peer flags without Handshake23.
+    let bad_flags = DFlags::default().clear(DFlag::Handshake23).bits();
+    let challenge_frame = build_send_challenge(bad_flags, 1, 1, "peer@host");
+    let events = hs.feed_bytes(&challenge_frame);
+
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            HandshakeEvent::MissingMandatoryFlag {
+                flag: DFlag::Handshake23
+            }
+        )),
+        "expected MissingMandatoryFlag(Handshake23); got {events:?}"
+    );
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            HandshakeEvent::FlagNegotiationFailed {
+                missing: DFlag::Handshake23,
+                ..
+            }
+        )),
+        "expected FlagNegotiationFailed(Handshake23); got {events:?}"
+    );
+    assert!(matches!(hs.state(), HandshakeState::Failed(_)));
+}
+
+/// Feed a send_name with a missing mandatory flag (acceptor side);
+/// assert both MissingMandatoryFlag and FlagNegotiationFailed are emitted.
+#[test]
+fn acceptor_flag_negotiation_failed() {
+    let local = local_identity("acc@host", 2, HandshakeRole::Acceptor);
+    let mut hs = Handshake::with_accept_challenge(local, "cookie", 1);
+
+    let bad_flags = DFlags::default().clear(DFlag::UnlinkId).bits();
+    let send_name = build_send_name(bad_flags, 1, "init@host");
+    let events = hs.feed_bytes(&send_name);
+
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            HandshakeEvent::MissingMandatoryFlag {
+                flag: DFlag::UnlinkId
+            }
+        )),
+        "expected MissingMandatoryFlag(UnlinkId); got {events:?}"
+    );
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            HandshakeEvent::FlagNegotiationFailed {
+                missing: DFlag::UnlinkId,
+                ..
+            }
+        )),
+        "expected FlagNegotiationFailed(UnlinkId); got {events:?}"
+    );
+    assert!(matches!(hs.state(), HandshakeState::Failed(_)));
+}

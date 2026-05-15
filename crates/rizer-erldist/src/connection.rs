@@ -11,7 +11,7 @@ use crate::atom_cache::{
     AtomCache, AtomCacheStats, collect_atoms, decode_dist_header, encode_dist_header,
     encode_term_with_refs,
 };
-use crate::message::MonitorTarget;
+use crate::message::{MonitorTarget, SpawnOption, SpawnReplyFlags, SpawnResult};
 use crate::{DFlag, DFlags, DistError, DistMessage, IdentityKind};
 
 // ETF version magic byte.
@@ -36,7 +36,7 @@ const TAG_FRAG_CONT: u8 = b'F'; // 70
 /// state machine surfaces as [`DistEvent::UnsupportedOp`] rather than
 /// treating as a protocol error.
 ///
-/// Ops 1-3, 6-8, 19-22, 24, 26, 28, 35-36 are handled by v0.1.
+/// Ops 1-3, 6-8, 19-22, 24, 26, 28-33, 35-36 are handled by v0.1.
 /// The remainder (listed here) are decoded as no-ops that leave the
 /// connection open.
 pub const UNSUPPORTED_OPS: &[u8] = &[
@@ -49,10 +49,7 @@ pub const UNSUPPORTED_OPS: &[u8] = &[
     23, // DOP_SEND_SENDER_TT
     25, // DOP_PAYLOAD_EXIT_TT
     27, // DOP_PAYLOAD_EXIT2_TT
-    29, // DOP_SPAWN_REQUEST
-    30, // DOP_SPAWN_REQUEST_TT
-    31, // DOP_SPAWN_REPLY
-    32, // DOP_SPAWN_REPLY_TT
+    // 29-32 (DOP_SPAWN_REQUEST, _TT, DOP_SPAWN_REPLY, _TT) are supported.
     // 33 (DOP_ALIAS_SEND) is supported -- see DistMessage::AliasSend.
     34, // DOP_ALIAS_SEND_TT (trace-token form; deferred alongside other *_TT)
     37, // DOP_ALTACT_SIG_SEND
@@ -272,6 +269,13 @@ impl Connection {
     /// Returns `Err(DistError)` if the message cannot be encoded given
     /// the negotiated flags.
     pub fn send(&mut self, msg: DistMessage) -> Result<Vec<u8>, DistError> {
+        // Guard: check that the message's required dflag was negotiated.
+        if let Some(required) = dflag_required(&msg) {
+            if !self.negotiated_flags.contains(required) {
+                return Err(DistError::FeatureNotNegotiated { flag: required });
+            }
+        }
+
         let (control_tuple, payload) = encode_dist_message(msg);
 
         if let Some(ref mut cache) = self.atom_cache {
@@ -870,6 +874,70 @@ fn dispatch_op(
             }))
         }
 
+        // Op 29: SPAWN_REQUEST -- {29, Ref, From, GL, {Mod, Fun, Arity}, Opts} + ArgList
+        // Op 30: SPAWN_REQUEST_TT -- same + Token in the control tuple
+        // Reference: erts/emulator/beam/dist.c spawn-request receive path.
+        29 | 30 => {
+            let expected_arity = if op == 29 { 6 } else { 7 };
+            check_arity(op, elements, expected_arity)?;
+            let request_id = extract_ref(&elements[1])?;
+            let from = extract_pid(&elements[2])?;
+            let group_leader = extract_pid(&elements[3])?;
+            // Element 4 is {Mod, Fun, Arity} tuple.
+            let (module, function, arity) = extract_mfa(&elements[4])?;
+            let options = decode_spawn_opts(&elements[5])?;
+            let trace_token = if op == 30 {
+                Some(elements[6].clone())
+            } else {
+                None
+            };
+            let arg_list = decode_payload(remainder, attab, has_version_prefix)?;
+            Ok(DistEvent::Message(DistMessage::SpawnRequest {
+                request_id,
+                from,
+                group_leader,
+                module,
+                function,
+                arity,
+                arg_list,
+                options,
+                trace_token,
+            }))
+        }
+
+        // Op 31: SPAWN_REPLY -- {31, Ref, To, Flags, Result} (no payload)
+        // Op 32: SPAWN_REPLY_TT -- {32, Ref, To, Flags, Result, Token} (no payload)
+        // Reference: erts/emulator/beam/dist.c spawn-reply receive path.
+        31 | 32 => {
+            let expected_arity = if op == 31 { 5 } else { 6 };
+            check_arity(op, elements, expected_arity)?;
+            let request_id = extract_ref(&elements[1])?;
+            let to = extract_pid(&elements[2])?;
+            let raw_flags = extract_u64(&elements[3])?;
+            let flags = SpawnReplyFlags::from_raw(raw_flags);
+            let result = match &elements[4] {
+                Term::Pid(p) => SpawnResult::Spawned(p.clone()),
+                Term::Atom(a) => SpawnResult::Error(a.clone()),
+                _ => {
+                    return Err(DistError::BadFraming {
+                        reason: "SpawnReply result must be Pid or Atom",
+                    });
+                }
+            };
+            let trace_token = if op == 32 {
+                Some(elements[5].clone())
+            } else {
+                None
+            };
+            Ok(DistEvent::Message(DistMessage::SpawnReply {
+                request_id,
+                to,
+                flags,
+                result,
+                trace_token,
+            }))
+        }
+
         // Op 33: ALIAS_SEND -- {33, FromPid, AliasRef} + payload
         // Reference: erts/emulator/beam/dist.c:1675-1681 (emit) and
         // dist.c:2555-2576 (receive).
@@ -1067,6 +1135,70 @@ fn encode_dist_message(msg: DistMessage) -> (Term, Option<Term>) {
             (tuple, Some(message))
         }
 
+        // Op 29/30: SPAWN_REQUEST / SPAWN_REQUEST_TT
+        // {29, Ref, From, GL, {Mod, Fun, Arity}, Opts} + ArgList
+        // {30, ...same..., Token} + ArgList
+        DistMessage::SpawnRequest {
+            request_id,
+            from,
+            group_leader,
+            module,
+            function,
+            arity,
+            arg_list,
+            options,
+            trace_token,
+        } => {
+            let op = if trace_token.is_some() { 30u8 } else { 29u8 };
+            let mfa = Term::Tuple(vec![
+                Term::Atom(module),
+                Term::Atom(function),
+                encode_u64_as_term(arity as u64),
+            ]);
+            let opts_list = encode_spawn_opts(options);
+            let mut fields = vec![
+                Term::SmallInteger(op),
+                Term::Reference(request_id),
+                Term::Pid(from),
+                Term::Pid(group_leader),
+                mfa,
+                opts_list,
+            ];
+            if let Some(token) = trace_token {
+                fields.push(token);
+            }
+            (Term::Tuple(fields), Some(arg_list))
+        }
+
+        // Op 31/32: SPAWN_REPLY / SPAWN_REPLY_TT  (no payload)
+        // {31, Ref, To, Flags, Result}
+        // {32, Ref, To, Flags, Result, Token}
+        DistMessage::SpawnReply {
+            request_id,
+            to,
+            flags,
+            result,
+            trace_token,
+        } => {
+            let op = if trace_token.is_some() { 32u8 } else { 31u8 };
+            let result_term = match result {
+                SpawnResult::Spawned(pid) => Term::Pid(pid),
+                SpawnResult::Error(atom) => Term::Atom(atom),
+            };
+            let flags_term = encode_u64_as_term(flags.to_raw());
+            let mut fields = vec![
+                Term::SmallInteger(op),
+                Term::Reference(request_id),
+                Term::Pid(to),
+                flags_term,
+                result_term,
+            ];
+            if let Some(token) = trace_token {
+                fields.push(token);
+            }
+            (Term::Tuple(fields), None)
+        }
+
         // Op 35: UNLINK_ID -- {35, Id, FromPid, ToPid}
         DistMessage::UnlinkId { id, from, to } => {
             let id_term = encode_u64_as_term(id);
@@ -1098,6 +1230,122 @@ fn monitor_target_to_term(target: MonitorTarget) -> Term {
     match target {
         MonitorTarget::Pid(p) => Term::Pid(p),
         MonitorTarget::Name(a) => Term::Atom(a),
+    }
+}
+
+/// Extract a `{Module, Function, Arity}` MFA tuple from a term.
+fn extract_mfa(term: &Term) -> Result<(Atom, Atom, u32), DistError> {
+    match term {
+        Term::Tuple(elems) if elems.len() == 3 => {
+            let module = extract_atom(&elems[0])?;
+            let function = extract_atom(&elems[1])?;
+            let arity = match &elems[2] {
+                Term::SmallInteger(v) => *v as u32,
+                Term::Integer(v) if *v >= 0 => *v as u32,
+                _ => {
+                    return Err(DistError::BadFraming {
+                        reason: "MFA arity is not a non-negative integer",
+                    });
+                }
+            };
+            Ok((module, function, arity))
+        }
+        _ => Err(DistError::BadFraming {
+            reason: "MFA field must be a 3-tuple {Module, Function, Arity}",
+        }),
+    }
+}
+
+/// Decode a proper list of spawn options.
+///
+/// Each element is either a bare atom (`link`, `monitor`) or a 2-tuple
+/// `{Key, Value}`. Unknown forms are preserved as `SpawnOption::Other`.
+fn decode_spawn_opts(term: &Term) -> Result<Vec<SpawnOption>, DistError> {
+    match term {
+        Term::Nil => Ok(Vec::new()),
+        Term::List { elements, tail } => {
+            // Require a proper list (tail == Nil).
+            if !matches!(tail.as_ref(), Term::Nil) {
+                return Err(DistError::BadFraming {
+                    reason: "SpawnRequest Opts must be a proper list (improper tail)",
+                });
+            }
+            let mut opts = Vec::with_capacity(elements.len());
+            for elem in elements {
+                opts.push(decode_one_spawn_opt(elem)?);
+            }
+            Ok(opts)
+        }
+        _ => Err(DistError::BadFraming {
+            reason: "SpawnRequest Opts must be a proper list",
+        }),
+    }
+}
+
+fn decode_one_spawn_opt(term: &Term) -> Result<SpawnOption, DistError> {
+    match term {
+        Term::Atom(a) if a.as_bytes() == b"link" => Ok(SpawnOption::Link),
+        Term::Atom(a) if a.as_bytes() == b"monitor" => Ok(SpawnOption::Monitor),
+        Term::Tuple(elems) if elems.len() == 2 => match &elems[0] {
+            Term::Atom(key) if key.as_bytes() == b"priority" => {
+                let p = extract_atom(&elems[1])?;
+                Ok(SpawnOption::Priority(p))
+            }
+            Term::Atom(key) if key.as_bytes() == b"group_leader" => {
+                let pid = extract_pid(&elems[1])?;
+                Ok(SpawnOption::GroupLeader(pid))
+            }
+            Term::Atom(key) if key.as_bytes() == b"max_heap_size" => {
+                let n = extract_u64(&elems[1])?;
+                Ok(SpawnOption::MaxHeapSize(n))
+            }
+            _ => Ok(SpawnOption::Other(term.clone())),
+        },
+        _ => Ok(SpawnOption::Other(term.clone())),
+    }
+}
+
+/// Encode a `Vec<SpawnOption>` back into a proper ETF list term.
+fn encode_spawn_opts(opts: Vec<SpawnOption>) -> Term {
+    if opts.is_empty() {
+        return Term::Nil;
+    }
+    let elements: Vec<Term> = opts.into_iter().map(encode_one_spawn_opt).collect();
+    Term::List {
+        elements,
+        tail: Box::new(Term::Nil),
+    }
+}
+
+fn encode_one_spawn_opt(opt: SpawnOption) -> Term {
+    match opt {
+        SpawnOption::Link => Term::Atom(Atom::from_utf8(b"link").expect("static")),
+        SpawnOption::Monitor => Term::Atom(Atom::from_utf8(b"monitor").expect("static")),
+        SpawnOption::Priority(p) => Term::Tuple(vec![
+            Term::Atom(Atom::from_utf8(b"priority").expect("static")),
+            Term::Atom(p),
+        ]),
+        SpawnOption::GroupLeader(pid) => Term::Tuple(vec![
+            Term::Atom(Atom::from_utf8(b"group_leader").expect("static")),
+            Term::Pid(pid),
+        ]),
+        SpawnOption::MaxHeapSize(n) => Term::Tuple(vec![
+            Term::Atom(Atom::from_utf8(b"max_heap_size").expect("static")),
+            encode_u64_as_term(n),
+        ]),
+        SpawnOption::Other(t) => t,
+    }
+}
+
+/// Return the dflag that a given message requires, or `None` if no
+/// dflag-gating applies.
+///
+/// Used in [`Connection::send`] to reject encode attempts when the
+/// necessary capability was not negotiated during the handshake.
+fn dflag_required(msg: &DistMessage) -> Option<DFlag> {
+    match msg {
+        DistMessage::SpawnRequest { .. } | DistMessage::SpawnReply { .. } => Some(DFlag::Spawn),
+        _ => None,
     }
 }
 

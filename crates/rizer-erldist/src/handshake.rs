@@ -158,6 +158,45 @@ pub enum HandshakeEvent {
         /// The reason the connection closed.
         reason: CloseReason,
     },
+
+    /// The peer's `recv_status` body was not one of the recognised status
+    /// strings (`ok`, `ok_simultaneous`, `nok`, `not_allowed`, `alive`, or
+    /// the `named:` prefix).
+    ///
+    /// Note: the status bytes are raw ASCII, not ETF terms; the scope doc's
+    /// `rizer_etf::Term` field type is incorrect for this wire shape.
+    ///
+    /// The state machine transitions to `Failed` and emits `Closed` as a
+    /// second event in the same call.
+    EarlyStatus {
+        /// The raw status bytes (after the `'s'` tag, before the 2-byte
+        /// length prefix is stripped).
+        status: Vec<u8>,
+    },
+
+    /// The MD5 digest computed locally did not match the digest the peer
+    /// sent in `recv_challenge_reply` (acceptor side).
+    ///
+    /// Emitted alongside `AuthFailed { stage: ChallengeReply }` for
+    /// finer-grained diagnostics.  The `expected` / `received` fields
+    /// carry the actual 16-byte digests for forensics.
+    ChallengeReplyMismatch {
+        /// The digest we expected (computed from our cookie + our challenge).
+        expected: [u8; 16],
+        /// The digest the peer actually sent.
+        received: [u8; 16],
+    },
+
+    /// A required handshake flag was absent from the peer's announced flags.
+    ///
+    /// Emitted once, alongside the per-flag `MissingMandatoryFlag` events,
+    /// carrying the first missing flag and the full peer-offered flag set.
+    FlagNegotiationFailed {
+        /// The first flag that was missing.
+        missing: DFlag,
+        /// The complete flag set the peer announced.
+        peer_offered: DFlags,
+    },
 }
 
 /// The distribution handshake state machine.
@@ -542,17 +581,20 @@ impl Handshake {
                 }
             }
             other => {
-                let err = DistError::BadHandshakeMessage {
-                    tag: TAG_STATUS,
-                    expected: b"ok/nok/alive/not_allowed/named:",
+                // Unrecognised status body; raw ASCII bytes, not an ETF term.
+                let bytes = other.to_vec();
+                let err = DistError::UnknownStatus {
+                    bytes: bytes.clone(),
                 };
-                self.state = HandshakeState::Failed(DistError::BadHandshakeMessage {
-                    tag: other.first().copied().unwrap_or(0),
-                    expected: b"ok/nok/alive/not_allowed/named:",
+                self.state = HandshakeState::Failed(DistError::UnknownStatus {
+                    bytes: bytes.clone(),
                 });
-                vec![HandshakeEvent::Closed {
-                    reason: CloseReason::ProtocolError(Box::new(err)),
-                }]
+                vec![
+                    HandshakeEvent::EarlyStatus { status: bytes },
+                    HandshakeEvent::Closed {
+                        reason: CloseReason::ProtocolError(Box::new(err)),
+                    },
+                ]
             }
         }
     }
@@ -630,6 +672,12 @@ impl Handshake {
         }
 
         if let Some(missing) = first_missing {
+            // Emit FlagNegotiationFailed once as a finer-grained companion to
+            // the per-flag MissingMandatoryFlag events above.
+            events.push(HandshakeEvent::FlagNegotiationFailed {
+                missing,
+                peer_offered: peer_flags,
+            });
             self.state = HandshakeState::Failed(DistError::RequiredFlagMissing { flag: missing });
             return events;
         }
@@ -841,6 +889,12 @@ impl Handshake {
         }
 
         if let Some(missing) = first_missing {
+            // Emit FlagNegotiationFailed once as a finer-grained companion to
+            // the per-flag MissingMandatoryFlag events above.
+            events.push(HandshakeEvent::FlagNegotiationFailed {
+                missing,
+                peer_offered: peer_flags,
+            });
             self.state = HandshakeState::Failed(DistError::RequiredFlagMissing { flag: missing });
             return events;
         }
@@ -942,9 +996,15 @@ impl Handshake {
 
         if received_digest != expected_digest {
             self.state = HandshakeState::Failed(DistError::BadCookieDigest);
-            return vec![HandshakeEvent::AuthFailed {
-                stage: AuthStage::ChallengeReply,
-            }];
+            return vec![
+                HandshakeEvent::ChallengeReplyMismatch {
+                    expected: expected_digest,
+                    received: received_digest,
+                },
+                HandshakeEvent::AuthFailed {
+                    stage: AuthStage::ChallengeReply,
+                },
+            ];
         }
 
         // Valid. Send challenge_ack: MD5(cookie ++ peer_challenge_as_decimal)

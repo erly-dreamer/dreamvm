@@ -170,6 +170,24 @@ pub enum DistError {
         /// The maximum the state machine accepts.
         cap: usize,
     },
+
+    /// The consumer attempted to encode a message whose opcode requires a
+    /// dflag that was not agreed during the handshake.
+    ///
+    /// This is a programmer-error guard: the channel stays open, so the
+    /// caller can attempt a different message.
+    FeatureNotNegotiated {
+        /// The dflag that is required but was not negotiated.
+        flag: DFlag,
+    },
+
+    /// The peer's `recv_status` carried bytes we do not recognise as any
+    /// of the known status responses (`ok`, `ok_simultaneous`, `nok`,
+    /// `not_allowed`, `alive`, or the `named:` prefix).
+    UnknownStatus {
+        /// The raw status bytes from the wire (after the `'s'` tag).
+        bytes: Vec<u8>,
+    },
 }
 
 /// Which Erlang identity type was expected at a control-tuple position.
@@ -178,7 +196,6 @@ pub enum DistError {
 /// failed validation.
 ///
 /// `Port` is absent: no v0.1 control message carries a `Port` identity.
-/// Re-added when `SpawnRequest` or similar variants land.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum IdentityKind {
     /// A `Pid` field.
@@ -279,6 +296,15 @@ impl fmt::Display for DistError {
                     f,
                     "peer declared frame length {declared} bytes; exceeds cap of {cap} bytes"
                 )
+            }
+            Self::FeatureNotNegotiated { flag } => {
+                write!(
+                    f,
+                    "cannot encode message: dflag {flag:?} was not negotiated during the handshake"
+                )
+            }
+            Self::UnknownStatus { bytes } => {
+                write!(f, "peer sent unrecognised recv_status bytes: {:?}", bytes)
             }
         }
     }
