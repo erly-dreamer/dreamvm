@@ -62,6 +62,7 @@ pub struct PoolConfig {
     pub reconnect: ReconnectPolicy,
     pub tick_interval: Duration,
     pub max_pending_events: usize,
+    pub fan_out_wait_connecting: bool,  // default: false
 }
 
 pub enum ReconnectPolicy {
@@ -116,6 +117,13 @@ impl<A: rizer_erldist::Adapter> Pool<A> {
 pub struct FanOutResult<R, E> {
     pub successes: Vec<(NodeName, R)>,
     pub failures: Vec<(NodeName, E)>,
+    pub skipped: Vec<(NodeName, SkipReason)>,
+}
+
+pub enum SkipReason {
+    Connecting,
+    Reconnecting { attempt: u32, next_try_at: Instant },
+    Failed { since: Instant },
 }
 
 pub struct PeerSnapshot {
@@ -288,6 +296,62 @@ to `Failed` and emits a `PeerDown` event (drained on the next
 cluster both surfaces the per-peer failures *and* drives the
 pool's lifecycle bookkeeping forward.
 
+#### `fan_out` per-peer-state semantics
+
+`fan_out` takes a start-of-call snapshot of each known peer's
+`PeerState` and dispatches per-state. The three result buckets
+in `FanOutResult` partition the peer set: `successes` and
+`failures` carry peers whose closure was invoked; `skipped`
+carries peers whose closure was not invoked, with a typed
+reason. Consumers reading the result get a deliberate signal:
+"you asked for these peers but we did not attempt them --
+re-arm or wait for reconnect."
+
+- **`PeerState::Up`.** The peer is currently connected. `fan_out`
+  invokes the closure with the live `&mut A` adapter.
+  `Ok(R)` lands in `successes`; `Err(E)` lands in `failures`.
+- **`PeerState::Connecting`.** The peer's initial connection is
+  in progress (handshake not complete). By default `fan_out`
+  does not block waiting for the connection to finish; the peer
+  lands in `skipped` with `SkipReason::Connecting`. When
+  `PoolConfig::fan_out_wait_connecting` is `true`, `fan_out`
+  blocks (up to the per-call adapter timeout) waiting for
+  `Connecting` peers to reach `Up`, then invokes the closure on
+  whichever made it; peers that did not still land in `skipped`.
+- **`PeerState::Reconnecting { attempt, next_try_at }`.** The
+  peer disconnected and a retry is scheduled. `fan_out` does
+  not block waiting for the reconnect to fire; the peer lands
+  in `skipped` with `SkipReason::Reconnecting { attempt,
+  next_try_at }`. Rationale: a reconnecting peer is observably
+  down. The fan-out result reflects what is accessible right
+  now, not what might be accessible after `next_try_at`.
+- **`PeerState::Failed { since, last_error }`.** The peer has
+  exhausted reconnect attempts (or `ReconnectPolicy::None` was
+  set and the connection dropped). The peer lands in `skipped`
+  with `SkipReason::Failed { since }`. `fan_out` does not
+  auto-re-arm `Failed` peers; the consumer re-arms via
+  `Pool::add_peer(node)` (re-trigger the connect attempt) or
+  drops the peer via `Pool::remove_peer(node)`.
+
+#### During-`fan_out` state changes
+
+The snapshot is taken at the start of the call. Concurrent
+`tick` from another thread is not possible (`Pool: !Sync`), but
+a peer's underlying connection can still drop mid-iteration.
+The rule:
+
+- If the peer was `Up` at start-of-call, the closure is invoked.
+- If the closure returns `Err(E)` because the adapter detected a
+  closed connection mid-call, the entry lands in `failures` per
+  the standard path. The pool's next `tick` will observe the
+  disconnect and transition the peer to `Reconnecting` (or
+  `Failed`, per policy).
+- If the closure succeeds but the adapter has queued a
+  `DistEvent::Closed` afterward, the next `fan_out` will see the
+  peer as `Up`, `Reconnecting`, or `Failed` depending on tick
+  timing. `fan_out` does not re-interrogate state mid-iteration;
+  the lifecycle catches up on the next `tick`.
+
 **Timeout shape.** The `op` closure receives a `&mut A` and is
 responsible for whatever timeout it imposes on the underlying
 adapter call; `fan_out` itself does not cap per-peer wall time
@@ -410,6 +474,16 @@ crate does not pick these up.
   records in `failures` and does not interrupt subsequent
   peers; an erroring peer transitions to `Failed` and emits
   `PeerDown` on the next `tick`.
+- `fan_out` per-peer-state semantics: with one `Up` peer, one
+  `Connecting` peer, one `Reconnecting` peer, and one `Failed`
+  peer in the pool, a single `fan_out` call places only the
+  `Up` peer's outcome in `successes` (or `failures`) and the
+  other three in `skipped` with the matching `SkipReason`
+  variant.
+- `fan_out` mid-call transition: a peer that is `Up` at
+  start-of-call but whose adapter errors during the closure
+  lands in `failures`, and the pool transitions the peer to
+  `Reconnecting` / `Failed` per policy on the next `tick`.
 - Layer 6 entry in `crates/xtask/src/main.rs::layer_map`
   (depends on `rizer-symbols`, `rizer-erldist`,
   `rizer-erldist-blocking`). All five gates green:
@@ -623,10 +697,21 @@ trigger for revisiting.
     cluster-semantics opinion. Trigger: a consumer surfaces
     a workload where the explicit partition-view RPC is the
     bottleneck.
+12. **Concurrent `fan_out` modifications.** `fan_out` uses a
+    start-of-call peer-state snapshot. If a peer transitions
+    during iteration (the underlying adapter detects a close
+    mid-call), the closure either succeeds against the
+    now-stale adapter or returns an `Err` that lands in
+    `failures`; either way the pool's next `tick` reconciles
+    state. A future shape that re-interrogates state per peer
+    just before invoking the closure would tighten the
+    snapshot window but adds bookkeeping no consumer has
+    surfaced as load-bearing. Deferred to consumer-earned
+    shape.
 
 ## Notes on design choices
 
-Five load-bearing decisions, surfaced because the alternatives
+Six load-bearing decisions, surfaced because the alternatives
 are tempting:
 
 - **Auto-reconnect, not OTP `net_kernel` semantics.** OTP's
@@ -674,6 +759,21 @@ are tempting:
   timers) into a single consumer event loop. Callbacks would
   invert control and tie the pool to the consumer's threading
   model; the event shape stays neutral.
+- **`fan_out` is a point-in-time survey, not a guaranteed-
+  delivery operation.** It uses a start-of-call peer-state
+  snapshot. Non-`Up` peers land in `skipped` with a typed
+  reason rather than blocking the call or being silently
+  omitted. Mid-call transitions surface as `failures` (from
+  the closure's adapter errors); the pool's next `tick`
+  reconciles state. The alternative -- blocking until every
+  registered peer is reachable, or papering over non-`Up`
+  peers as `failures` -- would conflate "the peer is not
+  available right now" with "the peer rejected the call,"
+  and the operator-facing distinction is load-bearing for
+  partial-cluster diagnostics. The `fan_out_wait_connecting`
+  knob is the one concession: a consumer that has just called
+  `add_peer` and wants the first `fan_out` to wait for the
+  initial handshake opts in explicitly.
 
 ## Notes on shape
 
