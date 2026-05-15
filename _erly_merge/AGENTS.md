@@ -5,15 +5,21 @@
 `rizer` is the **production-grade Rust toolbox for BEAM tool
 builders.** Primary audience: people writing static analysers,
 deployment systems, observability agents, language servers,
-forensic tools, custom RPC clients. Secondary audiences
-(operators, language implementers, embedders) are served via
-the tools the primary audience builds.
+forensic tools, custom RPC clients, and long-running Rust-side
+services that participate as BEAM cluster peers (distributed
+caches, orchestration controllers, Rust-side OTP-equivalent
+applications). Secondary audiences (operators, language
+implementers, embedders) are served via the tools and services
+the primary audience builds.
 
 The intent is a toolbox: small, focused crates that compose
 cleanly, each ready to be reached for in production-like
-scenarios. Identity types flow without conversion noise;
-foundations do not impose runtime or framework choices on
-consumers; layered architecture is enforced.
+scenarios. The same foundation crates underpin a short-lived
+analyser invocation and a long-running Rust-side OTP-connected
+service; the toolbox does not assume one shape over the other.
+Identity types flow without conversion noise; foundations do not
+impose runtime or framework choices on consumers; layered
+architecture is enforced.
 
 ## To make progress on rizer right now
 

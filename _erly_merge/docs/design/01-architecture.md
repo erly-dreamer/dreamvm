@@ -5,6 +5,56 @@ for crate layering. This doc reflects the intent; if the two
 disagree, the map wins and this doc gets updated. Per-crate scope
 and sequencing live in `02-roadmap.md`.
 
+## Node-shape spectrum
+
+rizer's foundation crates are building blocks for a spectrum of
+Rust-side BEAM-connected processes. The spectrum spans:
+
+### Initiator-only client (Mode A)
+
+A Rust process that opens outbound dist connections to BEAM peers and
+issues RPC calls. No listener; not visible in peers' `nodes()`. The
+canonical shape for static analysers, observability daemons, custom
+RPC clients, deployment tooling.
+
+Stack: `rizer-erldist` (sans-io codec) + `rizer-erldist-blocking`
+(transport adapter) + `rizer-rpc` + `rizer-dist-pool` (multi-peer
+management) + `rizer-cluster` (typed introspection) +
+`rizer-cluster-fanout` (multi-node queries) + `rizer-anchor` (cleanup
+on disconnect).
+
+`rizer-node` is NOT needed for Mode A. A long-running Rust service that
+only initiates connections still benefits from the full stack.
+
+### Hidden cluster member (Mode B)
+
+A Rust process that accepts inbound dist connections from BEAM peers
+and integrates into the cluster mesh, but advertises `DFLAG_PUBLISHED = 0`.
+Doesn't appear in `nodes()`; doesn't participate in `global` or
+`net_kernel` cluster-wide protocols. Suitable for ephemeral debugging
+tools that attach to running clusters.
+
+Stack: Mode A stack + `rizer-node` (listener + peer registry + mailbox
+abstraction) configured with `NodeMode::Hidden`.
+
+### Visible real node (Mode C)
+
+A Rust process that advertises `DFLAG_PUBLISHED = 1`. Appears in
+`nodes()`. Responds to `net_kernel` and `global` protocol messages
+(honest stubs by default). Suitable for production Rust-side services
+that participate as first-class cluster peers.
+
+Stack: Mode B stack + `NodeMode::Visible` configuration. Optional
+custom `SystemMessageHandler`, `SpawnHandler`, `GlobalHandler` for
+deeper participation in OTP protocols.
+
+### Choosing a shape
+
+The shape is a deployment decision; the same code can run as Mode A
+during development (no listener, no EPMD registration) and Mode C in
+production (full peer participation). The foundation crates are mode-
+agnostic; consumers configure the participation level explicitly.
+
 ## Layered structure (planned)
 
 ```
