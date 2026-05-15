@@ -213,6 +213,29 @@ pub enum AnchorError<E> {
         context: &'static str,
         term: rizer_etf::TermDescription,
     },
+    /// The companion accepted `install_anchor` and spawned
+    /// the peer-side process, but the reply path failed
+    /// before the Rust side observed `{ok, AnchorPid}`. The
+    /// peer-side anchor is alive (or has already run its
+    /// cleanup on disconnect) and is untracked from the
+    /// Rust side. See *Install failure semantics*.
+    OrphanedInstall {
+        likely_anchor_pid: Option<Pid>,
+        last_known_state: OrphanState,
+    },
+}
+
+pub enum OrphanState {
+    /// We observed the underlying connection drop before
+    /// timing out the reply receive. The peer-side anchor's
+    /// `{nodedown, _}` has fired (or is about to); the
+    /// registered actions have run (or are running).
+    DisconnectFired,
+    /// We timed out waiting for the reply with no signal
+    /// from the connection. The peer-side anchor may still
+    /// be alive and monitoring `LocalNode`; it will run
+    /// cleanup whenever the connection eventually drops.
+    Unknown,
 }
 
 pub enum CompanionError {
@@ -352,6 +375,98 @@ in *Behavioural guarantees* below.
    disconnect" semantics drop the handle instead of calling
    `cleanup_now`. See Open question 4.
 
+## Install failure semantics
+
+`Anchor::install` does four observable steps: version probe,
+`install_anchor` RPC dispatch, receipt of the `{ok, AnchorPid}`
+reply, handle construction. The recovery posture depends on
+where the failure lands.
+
+### Pre-install failures
+
+Failures before the companion has spawned the peer-side
+process leave no peer-side state. Clean errors, no orphan.
+
+- **Version probe fails.** `code:which/1` returned
+  `non_existing`, the RPC surfaced `undef`, or the version
+  was below `MIN_COMPANION_VERSION`. Returns
+  `Err(AnchorError::Companion(CompanionError::NotInstalled))`
+  or `CompanionError::VersionMismatch`. No `install_anchor`
+  RPC was issued.
+- **`install_anchor` RPC fails before the companion's
+  function body runs.** Encode error, peer rejected the call
+  (e.g. `badrpc`), adapter transport error before the
+  request landed. Returns `Err(AnchorError::Rpc(_))`,
+  `AnchorError::Encode(_)`, or `AnchorError::Adapter(_)`.
+  The peer never spawned the anchor process; nothing to
+  clean up.
+
+### Mid-install failures
+
+Failures *after* the companion has spawned the peer-side
+anchor process but *before* the Rust side has the
+`AnchorPid` are the interesting case. The companion's
+`install_anchor/2` runs `spawn` then sends back
+`{ok, AnchorPid}`; if the reply path fails (adapter
+`Closed` mid-receive, reply timeout, malformed envelope),
+the Rust side returns
+`Err(AnchorError::OrphanedInstall { likely_anchor_pid,
+last_known_state })`.
+
+The peer-side anchor process is *not* leaked. It called
+`monitor_node(LocalNodeName, true)` as the first thing its
+loop did; when the underlying dist connection eventually
+drops (now, soon, or whenever the consumer's lifecycle
+finishes), `{nodedown, LocalNodeName}` lands in its
+mailbox and `run_actions/1` executes per the *Behavioural
+guarantees* contract. The peer-side process is the
+authoritative cleanup mechanism; the Rust-side `Anchor`
+handle is the user-facing API for `update` / `ping` /
+`cleanup_now`. They can decouple under failure; the
+cleanup still runs.
+
+`OrphanState::DisconnectFired` is returned when the Rust
+side observed the adapter close before the receive timed
+out -- the anchor's `{nodedown, _}` has fired (or is
+firing). `OrphanState::Unknown` is returned when the
+receive timed out with no signal from the connection --
+the anchor is most likely still alive on the peer and
+will run cleanup whenever the connection eventually
+drops.
+
+`likely_anchor_pid` carries the spawned pid if it can be
+extracted from a partial reply (e.g. a reply was received
+but failed envelope validation in a recoverable way).
+`None` if the reply never landed in a parseable form.
+
+### Recovery strategies
+
+- **Retry.** Reconnect to the same peer with the same
+  `local_node` identity, then call `Anchor::install`
+  again. The orphan from the previous attempt is
+  independent: it has its own pid, its own
+  `monitor_node` registration, its own action list. The
+  new anchor is a separate process, separately tracked.
+  Two anchors monitoring the same `LocalNode` will both
+  fire their actions on disconnect; this is by design
+  per *Behavioural guarantees* point 4. Consumers who
+  must avoid duplicate-action effects should make their
+  actions idempotent (deleting an already-deleted ETS
+  table is a no-op the runner catches; same for
+  `unregister_name` and `uncover`).
+- **Trust the orphan.** For one-shot Rust processes
+  whose only intent is "make sure peer-side state
+  evaporates if I die," the orphan does the job. The
+  consumer can treat `OrphanedInstall` as a soft
+  success: the cleanup contract is in force on the peer
+  side even though the Rust handle never materialised.
+- **Discover-and-adopt.** A future
+  `Anchor::list_existing(rpc, adapter, local_node) ->
+  Result<Vec<Anchor>, _>` could query the companion for
+  anchors registered against `local_node` and return
+  reattached handles. Deferred from v0.1 -- see
+  *Out of scope*.
+
 ## Companion library contract
 
 The peer-side library is `rizer_companion`, in the
@@ -443,6 +558,25 @@ Permanent, principled scope cuts.
   `rizer-hcr-safety` work surfaces a safe-fun protocol.
   Until then, `CleanupAction::Apply { module, function,
   args }` covers the cases consumers can name in advance.
+- **Discover-and-adopt for orphan anchors.** A future
+  `Anchor::list_existing(rpc, adapter, local_node) ->
+  Result<Vec<Anchor>, _>` would query the companion for
+  anchors already registered against `local_node` and
+  return reattached `Anchor` handles -- the recovery
+  path for the `OrphanedInstall` case described in
+  *Install failure semantics*. *Engineering reason:* the
+  discovery RPC needs a new companion-side export
+  (`rizer_companion:list_anchors/1`) and a story for
+  re-establishing the per-anchor wire contract from the
+  peer side (the Rust handle holds borrows; reattachment
+  has to re-acquire them). The orphan-as-safety-net
+  posture already covers the cleanup contract without
+  the rehandle surface; designing reattachment before
+  a consumer profile that needs to *interact* with the
+  orphan (call `update` or `cleanup_now` on it) is
+  premature. Trigger: a consumer surfaces a workflow
+  where post-failure `update` or explicit `cleanup_now`
+  on the orphan is load-bearing.
 - **Batched install / update.** Installing N anchors on the
   same peer today costs N RPC round trips; a batched
   `install_many(Vec<Vec<CleanupAction>>) -> Vec<Anchor>`
@@ -496,6 +630,19 @@ Permanent, principled scope cuts.
 - Per-`AnchorError` variant unit test asserting the
   specific typed error fires for the constructed
   scenario.
+- Install partial-failure tests:
+  - Pre-install: scripted `MockAdapter` replies to the
+    version probe with a `VersionMismatch` shape; assert
+    no `install_anchor` RPC was sent and the error is
+    `CompanionError::VersionMismatch`.
+  - Mid-install: scripted `MockAdapter` accepts the
+    `install_anchor` request, then drops the reply (close
+    or hang); assert `Err(AnchorError::OrphanedInstall
+    { last_known_state: DisconnectFired | Unknown, .. })`
+    fires with the right state. Under `OtpFixture` the
+    same scenario asserts the peer-side anchor (whose pid
+    is extractable from the trace) ran its cleanup
+    actions when the connection actually closed.
 - Scope-doc Status set to `ready (v0.1)` and the
   per-crate at-a-glance row in `02-roadmap.md` updated
   accordingly.
@@ -640,7 +787,7 @@ Matches the rest of the phase-9.5 live family.
 
 ## Notes on design choices
 
-Four load-bearing decisions, surfaced because the
+Five load-bearing decisions, surfaced because the
 alternatives are tempting:
 
 - **`monitor_node`-based detection, not link-to-
@@ -683,6 +830,28 @@ alternatives are tempting:
   the companion's protocol, which the live half drives
   end-to-end). The single-crate lifecycle pattern
   matches `rizer-trace-live` and `rizer-msacc-live`.
+- **Orphan anchor is a safety feature, not a bug.** When
+  `install`'s reply path fails after the companion has
+  spawned the peer-side process, the natural temptation
+  is to treat the resulting orphan as a leak and design a
+  best-effort kill RPC ("if we can't get the pid, ask the
+  companion to terminate any anchor registered against
+  this `LocalNode`"). We deliberately do not. The peer-
+  side process is the *authoritative* cleanup mechanism;
+  its `monitor_node` subscription is exactly the contract
+  the consumer asked for at `install` time, and it
+  honours that contract regardless of whether the
+  Rust-side handle exists. Killing the orphan would
+  *remove* the cleanup safety net during the very window
+  the consumer needs it most -- the failure path. The
+  Rust-side handle is the user-facing API for `update`
+  / `ping` / `cleanup_now`; its absence after a partial-
+  failure install means those interactive operations are
+  unavailable, but the cleanup-on-disconnect promise is
+  unaffected. `OrphanedInstall` surfaces the situation to
+  the consumer as a typed error so they can choose retry,
+  trust-the-orphan, or (eventually) discover-and-adopt;
+  the choice is the consumer's, not this crate's.
 - **Companion library required; no in-band code load.**
   The natural temptation is to ship a small Erlang
   module from the Rust side via `code:load_binary/3` so
