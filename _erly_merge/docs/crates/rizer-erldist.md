@@ -29,12 +29,13 @@ This crate is the largest and riskiest crate in the foundation
 stack. The cluster-introspection dataflow in
 `docs/design/01-architecture.md` puts it between `rizer-epmd`
 (port lookup before connecting) and `rizer-rpc` (the consumer
-above). Its v0.1 scope is deliberately narrower than `rizer-etf`'s
-was: the validation plateau spans phases 3+4+5, with `rizer-cluster`
-in phase 5 the first non-trivial exerciser. Per the phase-3
-sequencing prose in `docs/design/02-roadmap.md`, oracle plus
-captured fixtures are the v0.1 bar; ergonomic gaps surfaced by
-phase 5 prompt a follow-on release.
+above). The validation plateau spans phases 3+4+5, with
+`rizer-cluster` in phase 5 the first non-trivial exerciser.
+Per the phase-3 sequencing prose in `docs/design/02-roadmap.md`,
+oracle plus captured fixtures are the correctness bar; the
+declared domain covers the handshake, the post-handshake
+control-message family, the atom-cache header path, and the
+SPAWN family that `erpc:call` routes through.
 
 ## Scope
 
@@ -96,13 +97,16 @@ post-handshake state machine.
 - `pub fn Connection::send(&mut self, msg: DistMessage) -> Result<Vec<u8>, DistError>`
   -- encodes a typed control message into a length-prefixed
   frame ready for the adapter to write. The bytes include the
-  4-byte big-endian length, the `'p'` PASS_THROUGH header byte
-  (per `external.c:407-411` real OTP nodes emit `'p'` when
-  neither atom cache nor fragments are negotiated, which is
-  always the v0.1 case), the encoded control tuple, and
+  4-byte big-endian length, the appropriate header byte for
+  the negotiated state -- `'D'` followed by atom-cache update
+  entries when `DFLAG_DIST_HDR_ATOM_CACHE` is on (see the
+  atom-cache section below), or the `'p'` PASS_THROUGH header
+  byte when both cache and fragments are off (per
+  `external.c:407-411`) -- the encoded control tuple, and
   (where applicable) the encoded message payload. The decoder
-  side additionally accepts the `'D' 0x00` no-atom-cache header
-  shape for forward-compat with implementations that emit it.
+  accepts all three pass-through-equivalent shapes: `'D'` with
+  zero cache entries (`'D' 0x00`), `'D'` with non-zero cache
+  entries (atom-cache path), and the legacy `'p'` byte.
 - `pub fn Connection::send_tick(&mut self) -> Vec<u8>`
   -- emits a keepalive tick frame (4 bytes of zero;
   `dist_util.erl`'s tick convention). The adapter's timer
@@ -214,12 +218,14 @@ enum HandshakeState {
   `dist.h`'s `DFLAG_DIST_MANDATORY_25` plus `DFLAG_V4_NC`
   and `DFLAG_UNLINK_ID` from `DFLAG_DIST_MANDATORY_26`. One
   event per missing flag; the state transitions to `Failed`.
-- (No `BadCapabilities` event in v0.1.) The rejectable flags
-  `DFLAG_DIST_HDR_ATOM_CACHE` and `DFLAG_FRAGMENTS` are masked
-  out via the `peer & local` negotiation per `dist.h`'s
-  `DFLAG_DIST_REJECTABLE`, never raised as a fault. A future
-  variant could surface non-rejectable capability faults if any
-  emerge; currently none do.
+- (No `BadCapabilities` event.) Rejectable flags per
+  `dist.h`'s `DFLAG_DIST_REJECTABLE` are masked out via the
+  `peer & local` negotiation, never raised as a fault. With
+  atom cache now in scope, our outgoing flag set includes
+  `DFLAG_DIST_HDR_ATOM_CACHE`, so the cache engages whenever
+  the peer also sets it; if a peer clears the flag, the
+  protocol falls back to pass-through. `DFLAG_FRAGMENTS` is
+  still cleared from our outgoing set (deferred).
 - `StatusAlive { peer: NodeName }` -- the acceptor reports
   that an existing connection from this node is already
   active. v0.1 surfaces this and the adapter decides whether
@@ -291,23 +297,163 @@ v0.1 supports the following control-message variants
   `dist.c:2555-2576` (receive). v0.1 sets `DFLAG_ALIAS` in
   `DFlags::default()` so OTP-side replies route here.
 
+- **OTP-23 SPAWN family** (selected when `DFLAG_SPAWN` is
+  negotiated; bit 32 per `dist.h:64`): `SpawnRequest {
+  request_id: Reference, from: Pid, group_leader: Pid,
+  module: Atom, function: Atom, arity: u32, arg_list: Term,
+  options: Vec<SpawnOption>, trace_token: Option<Term> }`
+  (op 29 `DOP_SPAWN_REQUEST`; the `_TT` form op 30
+  `DOP_SPAWN_REQUEST_TT` decodes to the same variant with
+  `trace_token: Some(_)` populated and encodes as the
+  `_TT` op when `Some`). `SpawnReply { request_id:
+  Reference, to: Pid, flags: SpawnReplyFlags, result:
+  SpawnResult, trace_token: Option<Term> }` (op 31
+  `DOP_SPAWN_REPLY`; op 32 `DOP_SPAWN_REPLY_TT` likewise).
+  Tuple shapes verbatim from
+  `~/github/erlang/otp/erts/emulator/beam/dist.c:1847-1848`
+  (request emit) and `dist.c:1889-1890` (reply emit); the
+  receiving-node validation + spawn dispatch path is
+  `dist.c:2884-3009`. `SpawnReplyFlags` carries the
+  `link_setup` (bit 0) and `monitor_setup` (bit 1) bits
+  from the on-wire flag integer. `SpawnResult` is
+  `Spawned(Pid)` for success or `Error(Atom)` for a typed
+  failure (`'badarg'`, `'noproc'`, `'system_limit'`, etc.
+  per the receiving-node validation paths). `SpawnOption`
+  is the closed enumeration of options the requester
+  passes:
+
+  ```text
+  pub enum SpawnOption {
+      Link,
+      Monitor,
+      Priority(Atom),                              // 'low' | 'normal' | 'high' | 'max'
+      GroupLeader(Pid),
+      MaxHeapSize(u64),
+      Other(Term),                                 // unknown opt; pass-through for forward-compat
+  }
+  ```
+
+  `SpawnOption::Other` carries the raw `Term` for unrecognised
+  options so the encoder can round-trip what the decoder saw,
+  preserving forward-compat with options OTP adds. The encoder
+  only emits these variants when `DFLAG_SPAWN` is negotiated;
+  if a consumer attempts `Connection::send(SpawnRequest { .. })`
+  on a connection where the flag was not agreed, the call
+  returns `DistError::FeatureNotNegotiated { flag: DFlag::Spawn }`.
+
 The following control-message variants are deliberately
 **out of scope** for v0.1 (see Out of scope):
 
 - `Unlink` (op 4, obsolete since OTP 26),
 - `NodeLink` (op 5, ancient),
-- `*_TT` trace-token variants (ops 12, 13, 16, 18,
-  `SEND_SENDER_TT` 23, `ALIAS_SEND_TT` 34, etc.),
-- `SpawnRequest` / `SpawnReply` family (ops 29-32,
-  `DFLAG_SPAWN`),
+- `*_TT` trace-token variants other than `SPAWN_REQUEST_TT`
+  / `SPAWN_REPLY_TT` (ops 12, 13, 16, 18, `SEND_SENDER_TT`
+  23, `PAYLOAD_EXIT_TT` 25, `PAYLOAD_EXIT2_TT` 27,
+  `ALIAS_SEND_TT` 34),
 - `AltactSigSend` (op 37, OTP 28+; the eventual successor to
   `AliasSend` once OTP itself migrates).
 
 The reject list is precise: an unsupported op decodes to
 `DistEvent::UnsupportedOp { op: u8 }` rather than failing the
-connection, so a peer that sends a `SPAWN_REQUEST` to us gets
-the message ignored rather than a closed channel. We do not
-*emit* unsupported ops.
+connection, so a peer that sends an `ALTACT_SIG_SEND` to us
+gets the message ignored rather than a closed channel. We do
+not *emit* unsupported ops.
+
+### Atom cache support (`DFLAG_DIST_HDR_ATOM_CACHE`)
+
+When the flag is negotiated, the `Connection` state machine
+maintains two per-peer atom caches: an outbound cache (atoms
+we've taught the peer) and an inbound cache (atoms the peer
+has taught us). The 2048-entry, 8-segment shape mirrors
+OTP's `external.c` (hashing via prime 2039 per
+`ERTS_USE_ATOM_CACHE_SIZE`); per-message cache-update emission
+logic lives at
+`~/github/erlang/otp/erts/emulator/beam/external.c:347-448`.
+References: `DFLAG_DIST_HDR_ATOM_CACHE` at
+`~/github/erlang/otp/erts/emulator/beam/dist.h:43` (bit
+`0x2000`); on-wire header format at
+`~/github/erlang/otp/erts/doc/guides/erl_ext_dist.md:108-189`.
+
+Encoder path: before encoding a message containing atoms,
+the state machine scans the message for atoms, populates a
+per-message cache map (up to
+`ERTS_MAX_INTERNAL_ATOM_CACHE_ENTRIES` = 255 entries per
+message), emits the distribution header carrying the
+cache-update entries and flag bits per the half-byte layout
+(high bit = `NewCacheEntryFlag`, low 3 bits = `SegmentIndex`;
+`erl_ext_dist.md:108-189`), and encodes the message body
+using `ATOM_CACHE_REF` (tag 82) for cached atoms and full
+atom encoding for newly-introduced ones.
+
+Decoder path: parse the distribution header to extract cache
+updates (populate the inbound cache), then decode the message
+body resolving `ATOM_CACHE_REF` (tag 82) indices to atoms via
+the inbound cache.
+
+The state machine exposes cache observability via
+`Connection::atom_cache_stats() -> AtomCacheStats` (entries
+per direction, hit/miss counts):
+
+```text
+pub struct AtomCacheStats {
+    pub inbound_entries: u16,                      // 0..=2048
+    pub outbound_entries: u16,                     // 0..=2048
+    pub inbound_hits: u64,
+    pub inbound_misses: u64,
+    pub outbound_hits: u64,
+    pub outbound_misses: u64,
+}
+
+pub enum AtomCacheError {
+    UnknownIndex { index: u8 },                    // ATOM_CACHE_REF to slot we have not been taught
+    DuplicateNewEntry { index: u8 },               // header marks slot new twice in one message
+    OverflowEntries { count: u16 },                // > ERTS_MAX_INTERNAL_ATOM_CACHE_ENTRIES
+    SegmentMismatch { index: u8, expected: u8, got: u8 },
+}
+```
+
+`AtomCacheError` surfaces inside `DistError::AtomCache { source }`
+on the decoder side; the state transitions to `Failed` and the
+adapter closes the socket (an atom-cache desync is a protocol
+error the peer cannot reasonably recover from on the same
+channel).
+
+Per `DFLAG_DIST_HDR_ATOM_CACHE` (bit `0x2000`): the flag must
+be present in both directions for the cache to engage. If
+either side clears it, the protocol falls back to the `'p'`
+PASS_THROUGH header path that the rest of this scope doc
+documents. `DFlags::default()` sets `DFLAG_DIST_HDR_ATOM_CACHE`
+in our outgoing flag set; consumers can clear it via
+`DFlags::without(DFlag::DistHdrAtomCache)` for testing or for
+deployments that prefer the simpler pass-through path.
+
+### Per-phase typed handshake errors
+
+`HandshakeEvent` carries refined variants for the failure modes
+that the OTP-side `dist_util.erl` distinguishes; v0.1 surfaces
+these as the typed events below rather than collapsing them
+into a single "handshake failed" shape.
+
+- `EarlyStatus { status: rizer_etf::Term }` -- the peer's
+  `recv_status` response was a status atom we do not recognise
+  (i.e. not one of `ok`, `ok_simultaneous`, `nok`,
+  `not_allowed`, `alive`, the `named:` prefix). The `status`
+  carries the raw decoded term for forensics; the state
+  transitions to `Failed`.
+- `ChallengeReplyMismatch { expected: [u8; 16], received: [u8; 16] }`
+  -- the MD5 digest we computed locally did not match the
+  digest the peer sent in `recv_challenge_reply`. The 16-byte
+  arrays let a consumer log the mismatch for cookie-debugging
+  purposes; the state transitions to `Failed` (refines the
+  previously-coarse `AuthFailed { stage }` event by carrying
+  the bytes when the stage is `ChallengeReply`).
+- `FlagNegotiationFailed { missing: DFlag, peer_offered: DFlags }`
+  -- a finer-grained companion to `MissingMandatoryFlag`. The
+  `peer_offered` field carries the full negotiated set so
+  consumers can diagnose what the peer was prepared to do.
+  Emitted alongside `MissingMandatoryFlag` for callers that
+  want the broader context; the older event stays for
+  compatibility with the existing surface.
 
 ### `DistEvent`
 
@@ -388,8 +534,25 @@ bytes; no `unwrap` outside tests.
   declined; see Out of scope (Deferred) for the fragment
   deferral reasoning.
 - `UnsupportedDistributionHeader { reason: &'static str }`
-  -- a `'D'`-tagged header declared atom-cache entries we
-  cannot honor (`DFLAG_DIST_HDR_ATOM_CACHE` reject path).
+  -- a `'D'`-tagged header that we could not honor for a
+  reason orthogonal to atom-cache desync (e.g. a fragment
+  header arrived but `DFLAG_FRAGMENTS` was not negotiated).
+  The atom-cache reject path that v0.1 documented has moved
+  out of this variant now that the cache is in scope; see
+  `DistError::AtomCache` for cache-decode failures.
+- `AtomCache { source: AtomCacheError }` -- the inbound
+  distribution header referenced an atom-cache slot we have
+  not been taught, marked a slot new twice within the same
+  message, exceeded
+  `ERTS_MAX_INTERNAL_ATOM_CACHE_ENTRIES` = 255, or carried a
+  segment index that disagreed with the slot. Surfaces the
+  cache-specific variant directly so consumers can branch on
+  the particular desync.
+- `FeatureNotNegotiated { flag: DFlag }` -- the consumer
+  attempted to encode a message whose op requires a flag that
+  was not agreed at handshake (e.g. `Connection::send` with a
+  `SpawnRequest` value on a connection where `DFLAG_SPAWN` is
+  off). A programmer-error guard; the channel stays open.
 - `BadOp { op: u8 }` -- the control-tuple's first integer
   was not a known op. Distinct from `UnsupportedOp` (which
   surfaces *known* but out-of-scope ops); this fires for
@@ -484,23 +647,6 @@ In-domain features a tool builder would reasonably expect,
 deferred for concrete engineering reasons. Each entry names
 the work that makes it honest to ship without it now.
 
-- **Atom cache** (`DFLAG_DIST_HDR_ATOM_CACHE`, `'D'`-tagged
-  distribution header with non-zero `NumberOfAtomCacheRefs`,
-  `ATOM_CACHE_REF` tag 82). The encoder currently emits a
-  "no atom cache" header (`'D'` followed by `0x00`); the
-  decoder rejects any header with a non-zero count via
-  `DistError::UnsupportedDistributionHeader`. Per `dist.h`
-  the flag is *rejectable*, so OTP-side acceptors honour our
-  reject and every atom travels as `ATOM_UTF8_EXT` /
-  `SMALL_ATOM_UTF8_EXT`. Engineering reason: requires a
-  per-`Connection` `AtomCacheTable`, integration with
-  `rizer-etf`'s tag-82 handling, and probe-side fixture
-  capture against an OTP node forced to use the cache. Fixture
-  capture work is concrete and not yet done; the
-  implementation is real. The tool-builder test passes
-  (long-running observability agents benefit from reduced
-  bandwidth), making this a deferred entry, not an
-  out-of-domain cut.
 - **Fragmented messages** (`DFLAG_FRAGMENTS`, `'E'` / `'F'`
   tags). The decoder rejects `'E'` and `'F'` headers via
   `DistError::UnknownTag`; we do not declare `DFLAG_FRAGMENTS`
@@ -510,28 +656,28 @@ the work that makes it honest to ship without it now.
   the fragment reassembler state machine plus probe-side
   fixture capture of a peer forced to fragment toward us.
   Real engineering work not yet done; the tool-builder test
-  passes for streaming-large-message consumers.
-- **Trace-token (`*_TT`) message variants.** The complete set
-  per `dist.h:152-167` is `SEND_TT` (12), `EXIT_TT` (13),
-  `REG_SEND_TT` (16), `EXIT2_TT` (18), `SEND_SENDER_TT` (23),
-  `PAYLOAD_EXIT_TT` (25), `PAYLOAD_EXIT2_TT` (27),
-  `SPAWN_REQUEST_TT` (30), `SPAWN_REPLY_TT` (32), and
-  `ALIAS_SEND_TT` (34). The decoder surfaces all of these as
-  `DistEvent::UnsupportedOp`; the encoder provides no variants.
-  Engineering reason: each `*_TT` shape carries a sequential-trace
-  token term whose typed surface needs a `TraceToken` shape
-  designed against real probe output; that capture work from a
-  sequentially-traced OTP run is concrete and not yet done.
-  Tracing-tool builders would expect these.
-- **`SPAWN_REQUEST` / `SPAWN_REPLY` family** (ops 29-32,
-  `DFLAG_SPAWN`). The decoder surfaces these as
-  `DistEvent::UnsupportedOp`; the encoder provides no
-  variants. Engineering reason: `rizer-rpc` v0.1 uses
-  `gen_server` casts to `rex`, which works without spawn
-  opcodes. Switching to `erpc:call` requires the spawn
-  opcodes plus a `rex`-vs-`erpc` routing decision; that
-  design work is a concrete blocker on `rizer-rpc`'s surface
-  direction. A remote-spawn consumer would need these.
+  passes for streaming-large-message consumers. Note: now
+  that atom cache is in scope, the fragment work needs to
+  interact correctly with cache updates spanning fragments;
+  see Open questions.
+- **Trace-token (`*_TT`) message variants other than spawn.**
+  The remaining set per `dist.h:152-167` is `SEND_TT` (12),
+  `EXIT_TT` (13), `REG_SEND_TT` (16), `EXIT2_TT` (18),
+  `SEND_SENDER_TT` (23), `PAYLOAD_EXIT_TT` (25),
+  `PAYLOAD_EXIT2_TT` (27), and `ALIAS_SEND_TT` (34). The
+  decoder surfaces all of these as `DistEvent::UnsupportedOp`;
+  the encoder provides no variants. (`SPAWN_REQUEST_TT` op 30
+  and `SPAWN_REPLY_TT` op 32 are now in scope, handled via
+  `trace_token: Option<Term>` on `SpawnRequest` / `SpawnReply`.)
+  Engineering reason: each remaining `*_TT` shape carries a
+  sequential-trace token term whose typed surface needs a
+  `TraceToken` shape designed against real probe output; that
+  capture work from a sequentially-traced OTP run is concrete
+  and not yet done. The spawn variants get away with
+  `Option<Term>` because their semantic value to the spawn
+  receiver is opaque pass-through; the non-spawn variants
+  flow into trace-event consumers that would expect the
+  typed shape. Tracing-tool builders would expect these.
 - **`ALTACT_SIG_SEND`** (op 37, OTP 28+). The decoder
   surfaces it as `DistEvent::UnsupportedOp`; the encoder
   provides no variant. Engineering reason: this is the latest
@@ -548,19 +694,55 @@ the work that makes it honest to ship without it now.
   the `'named:'` status response from a real OTP acceptor;
   that concrete capture work is not yet done.
 
-## Definition of done for v0.1
+## Definition of done
 
 - The `Handshake` and `Connection` state machines and the
   `HandshakeEvent` / `DistMessage` / `DistEvent` /
-  `DistError` enums implemented per the surface above. No
-  `panic!` on user input; no `unwrap` outside tests.
+  `DistError` enums implemented per the surface above,
+  including the `AtomCacheStats` / `AtomCacheError` types
+  and the `SpawnOption` / `SpawnReplyFlags` / `SpawnResult`
+  types. No `panic!` on user input; no `unwrap` outside
+  tests.
 - Wire-format parity with OTP for every byte in scope:
   the `'N'` send-name shape, the `'s'`-status shape, the
   `'N'`-challenge shape, the `'r'`-challenge-reply shape,
   the `'a'`-challenge-ack shape, the 4-byte-prefixed
-  dist-message frame, the no-atom-cache distribution
-  header, the control-tuple shapes for every variant in
-  scope.
+  dist-message frame, the `'p'` pass-through and `'D'`
+  distribution-header shapes (both the zero-entry and the
+  populated-cache forms), and the control-tuple shapes for
+  every variant in scope (including the SPAWN family).
+- Atom cache: encoder maintains the outbound cache per
+  `external.c:347-448`, emits cache-update entries in the
+  distribution header per `erl_ext_dist.md:108-189`, and
+  uses `ATOM_CACHE_REF` (tag 82) for cached atoms in the
+  body. Decoder maintains the inbound cache, applies
+  cache-update entries from the header, and resolves tag-82
+  references during body decode. Round-trip property test:
+  encode-decode-encode produces byte-identical output when
+  the cache state is reset between encode passes.
+  Differential against a real OTP node running with the
+  cache engaged (oracle scenarios `atom_cache_cold`,
+  `atom_cache_warm`, `atom_cache_full`).
+- SPAWN family: encoder + decoder for ops 29-32
+  (`SPAWN_REQUEST` / `SPAWN_REQUEST_TT` / `SPAWN_REPLY` /
+  `SPAWN_REPLY_TT`). Round-trip for every `SpawnOption`
+  variant including `Other(Term)` pass-through.
+  Differential against an OTP node speaking `erpc:call`
+  (oracle scenarios `spawn_request_basic`,
+  `spawn_request_with_options`, `spawn_reply_success`,
+  `spawn_reply_error`).
+- Concurrent in-flight RPC verification: a multi-call
+  interleaving test that encodes call A, encodes call B,
+  feeds the reply for B through the decoder, feeds the
+  reply for A, and asserts both pending request IDs resolve
+  to their correct typed results without cross-talk.
+  Exercises the request-id correlation that consumers like
+  `rizer-rpc` rely on.
+- Per-phase typed error coverage: one test per refined
+  `HandshakeEvent` variant (`EarlyStatus`,
+  `ChallengeReplyMismatch`, `FlagNegotiationFailed`) plus
+  the new `DistError` variants (`AtomCache`,
+  `FeatureNotNegotiated`).
 - MD5 cookie digest implemented per `dist_util.erl`'s
   `gen_digest` (the digest is `md5(cookie_atom_as_string ++
   challenge_as_string)`). The crate uses the `md-5` crate
@@ -663,9 +845,16 @@ the work that makes it honest to ship without it now.
   status with bad tag, challenge mid-frame truncation, bad
   cookie digest, control tuple with wrong arity, control
   tuple with unknown op, control-tuple identity field with
-  reserved creation, distribution header with non-zero
-  atom-cache count, fragment-tagged frame, control tuple
-  with malformed ETF payload.
+  reserved creation, fragment-tagged frame on a connection
+  that did not negotiate `DFLAG_FRAGMENTS`, control tuple
+  with malformed ETF payload, atom-cache header referencing
+  an untaught slot (`AtomCacheError::UnknownIndex`),
+  atom-cache header marking a slot new twice
+  (`AtomCacheError::DuplicateNewEntry`), atom-cache header
+  exceeding 255 entries (`AtomCacheError::OverflowEntries`),
+  a `Connection::send(SpawnRequest { .. })` call against a
+  connection where `DFLAG_SPAWN` is off
+  (`DistError::FeatureNotNegotiated`).
 - **Captured-bytes real fixtures.** Folded into the
   differential oracle below. Each oracle entry pins both
   directions of a captured exchange.
@@ -692,32 +881,63 @@ the work that makes it honest to ship without it now.
   - Initiator handshake, valid cookie, peer rejects with
     `not_allowed` -> typed event + close.
   - Initiator handshake, *bad* cookie -> auth fail at
-    `recv_challenge_ack` -> `DistError::BadCookieDigest`.
+    `recv_challenge_ack` -> `DistError::BadCookieDigest`
+    plus the refined `HandshakeEvent::ChallengeReplyMismatch
+    { expected, received }` event.
+  - Initiator handshake, peer emits an unrecognised status
+    atom -> `HandshakeEvent::EarlyStatus { status }`.
   - Acceptor handshake, OTP-25 peer with default flags ->
     success.
-  - Peer handshake where the peer sets
+  - Peer handshake where the peer clears
     `DFLAG_DIST_HDR_ATOM_CACHE` -> negotiated set masks the
-    flag out (peer & local AND); handshake completes without
-    fault. The unit-test suite covers this in
-    `initiator_peer_sets_atom_cache_flag_negotiates_off` and
-    `acceptor_peer_sets_fragments_flag_negotiates_off`; the
-    real-OTP-emitted variant is implicit in every oracle
-    scenario because OTP 28 always sets both flags in
-    `send_name`.
-  - Post-handshake `Send` with a small `Term`.
+    flag off (peer & local AND); handshake completes
+    without fault and the connection falls back to the
+    `'p'` PASS_THROUGH path.
+  - Post-handshake `Send` with a small `Term`,
+    `DFLAG_DIST_HDR_ATOM_CACHE` engaged (atom-cache cold:
+    every atom new, header populated with entries).
+  - Post-handshake `Send` sequence that walks the cache from
+    cold to warm (`atom_cache_warm`): three sends that
+    populate, then references the same atoms.
+  - Post-handshake `Send` exercising the 255-entry cache cap
+    (`atom_cache_full`): a single message whose atom set hits
+    `ERTS_MAX_INTERNAL_ATOM_CACHE_ENTRIES`.
   - Post-handshake `RegSend` to a registered name.
   - Post-handshake `Link` then `UnlinkId` / `UnlinkIdAck`
     pair.
   - Post-handshake `MonitorP` then `PayloadMonitorPExit`.
   - Post-handshake `Exit` then `PayloadExit` and
     `PayloadExit2`.
+  - `SpawnRequest` -> `SpawnReply` round-trip with
+    `SpawnResult::Spawned(_)` (`spawn_request_basic`,
+    `spawn_reply_success`).
+  - `SpawnRequest` carrying `SpawnOption::Link`,
+    `SpawnOption::Monitor`, `SpawnOption::Priority(_)`, and
+    `SpawnOption::GroupLeader(_)` -> `SpawnReply` with
+    `flags.link_setup` and `flags.monitor_setup` set
+    (`spawn_request_with_options`).
+  - `SpawnRequest` for a module that does not exist ->
+    `SpawnReply { result: SpawnResult::Error(atom!("badarg"))
+    , .. }` (`spawn_reply_error`).
+  - Concurrent in-flight RPCs: two `SpawnRequest` frames
+    encoded back-to-back, replies arriving in reverse order;
+    each `request_id` resolves to the right reply.
   - A keepalive tick frame.
   - A peer-emitted unsupported op (a hand-crafted
-    `SPAWN_REQUEST`) -> `UnsupportedOp` event, channel
-    stays open.
+    `ALTACT_SIG_SEND` op 37) -> `UnsupportedOp` event,
+    channel stays open.
   - A peer-emitted fragmented header -> `BadFrame` event +
     close (we declined `DFLAG_FRAGMENTS`; if the peer
     emits one anyway, we treat as protocol error).
+
+  These scenarios require new entries in the
+  `cargo xtask gen-erldist-oracle` driver: the atom-cache
+  scenarios need the probe to force-enable the cache on the
+  OTP side (which OTP does by default in `send_name`, so
+  the lift is the harness side accepting cache entries
+  rather than rejecting them); the SPAWN scenarios need the
+  probe to issue `erpc:call` against a worker module that
+  produces the curated success and failure shapes.
 - **Round-trip property tests.** Deferred for v0.1, same
   posture as `rizer-epmd`. The committed oracle plus the
   unit-test enumeration pin the wire shapes; proptest
@@ -805,14 +1025,25 @@ rather than kept for history.
    regressions. Trigger: CI bandwidth and the xtask
    multi-version probe work.
 6. **`Connection` keep-alive semantics on the state-machine
-   side** (deferred; timer-wheel design). v0.1 owns no
-   clock; the adapter's timer wheel emits `send_tick()` and
-   watches its own deadlines. A future refinement could
-   surface `DistEvent::TickDeadline` driven by the state
-   machine's own logical-time input, similar to how `quinn`
-   handles timers. Trigger: an adapter author finds the
-   current split awkward; the timer-wheel layer is the right
-   place until then.
+   side** (deferred; timer-wheel design). The current release
+   owns no clock; the adapter's timer wheel emits
+   `send_tick()` and watches its own deadlines. A future
+   refinement could surface `DistEvent::TickDeadline` driven
+   by the state machine's own logical-time input, similar to
+   how `quinn` handles timers. Trigger: an adapter author
+   finds the current split awkward; the timer-wheel layer is
+   the right place until then.
+7. **Atom cache + fragments interaction** (deferred; gates
+   the fragments work). When `DFLAG_FRAGMENTS` lands (still
+   deferred per Out of scope), cache-update entries in the
+   distribution header can be split across fragments and the
+   inbound cache must stay consistent across reassembly. OTP
+   handles this via the `'E'`-header carrying the cache
+   updates on the *first* fragment only, with continuation
+   `'F'` fragments carrying body bytes; reads against
+   `erts/emulator/beam/external.c` to confirm the
+   fragment-boundary semantics are part of the fragments
+   work-up. Trigger: the fragments deferral closes.
 
 ## Notes on design choices
 
@@ -829,23 +1060,22 @@ alternatives are tempting:
   level; that does not generalise here. The streaming
   `feed_bytes(&[u8]) -> Vec<Event>` shape is the same
   pattern `quinn`, `h2`, and `rustls` use.
-- **Atom cache and fragments deferred.** Tempting
-  alternatives are (a) implement both for parity with
-  OTP's defaults, or (b) implement atom cache only. Both
-  are real engineering and the validation plateau (phase
-  5's `rizer-cluster` / `rizer-explorer`) does not need
-  them: the explorer's workload is dominated by per-RPC
-  overhead, not per-atom bandwidth. Per `dist.h`, both
-  flags are *rejectable*, so a peer that respects our
-  reject emits the un-cached, un-fragmented shape and we
-  are interoperable with every modern OTP. Both are
-  deferred with concrete engineering reasons (see Out of
-  scope above); the fixture capture and implementation
-  work are what gates them, not the absence of a consumer.
-  The reject path is documented at the encoder (we do not
-  declare the flags) and the decoder
-  (`UnsupportedDistributionHeader`, `UnknownTag` for
-  fragment tags).
+- **Atom cache in scope; fragments deferred.** The two
+  rejectable flags per `dist.h`'s `DFLAG_DIST_REJECTABLE`
+  are independent: atom cache is now in scope (the encoder
+  declares `DFLAG_DIST_HDR_ATOM_CACHE` and the state
+  machine maintains the bidirectional cache); fragments
+  stay deferred (we do not declare `DFLAG_FRAGMENTS`, and
+  the decoder rejects `'E'` / `'F'` headers via
+  `DistError::UnknownTag`). The asymmetry is deliberate:
+  atom cache pays back per-atom bandwidth on every message
+  (cheap to enable, immediate value for any peer that
+  sends atoms repeatedly), while fragments only matter for
+  individual messages larger than the dist buffer, which
+  the validation plateau does not exercise. When fragments
+  do land, the cache-update-across-fragment-boundary
+  semantics are the work to figure out (see Open
+  questions, item 7).
 - **MD5 not SHA-256 for cookie digest.** The OTP source
   uses MD5 in OTP 23 through 28: `dist_util.erl:546-547`
   defines `gen_digest(Challenge, Cookie) ->
