@@ -177,17 +177,34 @@ ecosystem follows their lead):
     against source);
   - `MFA` must be a 3-tuple where M / F are atoms and arity is
     a small int.
-  Error atoms emitted on reply:
-  - `badopt` (line 2935) when `erts_parse_spawn_opts` rejects;
-  - `system_limit` (line 3003) when `erl_create_process` fails
-    with `SYSTEM_LIMIT`;
+  Error atoms emitted on reply (the canonical set OTP itself
+  emits; rizer-node's default + supported refuse atoms are
+  chosen from this set, not invented):
+  - `badopt` (`dist.c:2935`) when `erts_parse_spawn_opts`
+    rejects the opts list.
+  - `system_limit` (`dist.c:3003`) when `erl_create_process`
+    fails with `SYSTEM_LIMIT` (process table full, etc.).
+    This is the closest match for a node that *chooses* not
+    to spawn -- we are saying "we hit a self-imposed limit."
+    rizer-node's default refuse atom on a `SpawnHandler::Refused`
+    with no explicit `reason` is `system_limit` for this
+    alignment.
   - `argument_list_decode_failure` (preloaded
     `erts_internal:dist_spawn_init/1` line 1065) when the
-    argument list ETF decode fails on the spawned process side;
-  - any user-supplied refuse reason atom from a custom
-    `SpawnHandler::Refused { reason }` -- semantically
-    equivalent to OTP's `noproc` / `error` / etc. but the
-    consumer picks the atom.
+    argument list ETF decode fails on the spawned process
+    side. This is the OTP-side analog of "we decoded the
+    envelope but could not decode the embedded args." Not a
+    rizer-node default; surfaced as a typed decode error one
+    layer down.
+  rizer-node does **not** emit `noproc`; `noproc` is the
+  `gen_server:call`-against-a-dead-pid atom, not a
+  SPAWN_REPLY refuse atom. The consumer can override the
+  refuse atom via `SpawnHandler::Refused { reason }`; the
+  recommended atoms are the three OTP-canonical ones above
+  plus the catch-all `unsupported` for "this node does not
+  host that function family." Most peer RPC layers handle
+  `{badrpc, _}` flexibly; a non-canonical atom surfaces
+  there.
   Validation failures that hit `invalid_message` (lines 2892,
   2913-2928, 3005) **tear down the dist connection** rather
   than reply -- the peer interprets the close as a protocol
@@ -224,8 +241,13 @@ ecosystem follows their lead):
   favour of `DOP_PAYLOAD_EXIT` / `DOP_PAYLOAD_EXIT2` when
   `DFLAG_EXIT_PAYLOAD` is negotiated; rizer-node accepts
   both forms inbound and emits the payload variants outbound
-  when the negotiation succeeded. `DOP_ALIAS_SEND` /
-  `DOP_ALTACT_SIG_SEND` are deferred (Open question 12).
+  when the negotiation succeeded. `DOP_ALIAS_SEND` is
+  asymmetric: rizer-node *emits* this opcode (to reply to a
+  remote `'$gen_call'` whose tag is `[alias | Mref]`, via
+  `SendTarget::AliasRef`) but does **not** decode it
+  inbound (no analogue of `erlang:alias/0,1` exists on the
+  Rust side). `DOP_ALIAS_SEND_TT` and `DOP_ALTACT_SIG_SEND`
+  are deferred fully (Open question 12).
 - Pid / Reference wire format
   (`~/github/erlang/otp/erts/emulator/beam/external.h`):
   `NEW_PID_EXT = 'X' = 88`, `NEWER_REFERENCE_EXT = 'Z' = 90`,
@@ -256,6 +278,59 @@ ecosystem follows their lead):
   `rizer_symbols::Ref::new(node, creation, &[u32])` (creation
   >= 4 for `BIG_CREATION`-era nodes; creation = 0 surfaces as a
   config error per ADR 0012).
+- `killed` vs `kill` exit reason:
+  `~/github/erlang/otp/erts/preloaded/src/erlang.erl::exit_signal/2`
+  documents the transformation. When the runtime sends an
+  untrappable `kill` exit signal (the shape produced by
+  `process_flag(max_heap_size, #{kill => true})` per the
+  `kill` clause in `process_flag/2`), linked processes
+  observe the EXIT signal with reason `killed`, not `kill`.
+  rizer-node's `KillSubscription` policy targets that
+  observed reason: the OTP-aligned default for `reason` is
+  `atom("killed")`. Consumers can override with a custom
+  term; the default exists so the natural mapping is the
+  zero-config one.
+- `process_info(Pid, Item | ItemList)` key set + return
+  semantics:
+  `~/github/erlang/otp/erts/preloaded/src/erlang.erl` lines
+  8348-8438 (the `process_info_item()` / `process_info_result_item()`
+  type defs) and 8452-8471 (the documented per-key contract).
+  Unknown pid -> `undefined` atom; known pid + unsupported
+  key -> the key is **omitted** from the returned list
+  (NOT `{Key, undefined}`); known pid + supported key ->
+  `{Key, Value}` included. `registered_name` has a special-
+  case: a process with no registered name returns
+  `{registered_name, []}` in the list form (documented
+  "strange behavior is because of historical reasons"),
+  whereas the single-`Item` form returns bare `[]`.
+- `sys` system message wire shape:
+  `~/github/erlang/otp/lib/stdlib/src/sys.erl:748-758`. The
+  module's API (`sys:get_state`, `sys:get_status`, `sys:resume`,
+  `sys:suspend`, `sys:change_code`, `sys:terminate`,
+  `sys:replace_state`, the debug shapes) all funnel through
+  `send_system_msg/2,3`, which calls `gen:call(Name, system,
+  Request)`. The `Label` argument to `gen:call` becomes the
+  first tuple element on the wire: the receiver sees
+  `{system, {FromPid, Tag}, Request}` (where `Tag = [alias
+  | Mref]` for the remote path per `gen.erl:240-282`). The
+  receiver is expected to either handle the message itself
+  or delegate to `sys:handle_system_msg/6`, which never
+  returns and dispatches to module callbacks
+  (`system_continue/3`, `system_terminate/4`,
+  `system_get_state/1`, etc., per `sys.erl:780-826`).
+- `gen_server:call` / `gen:call` reply wire shape:
+  `~/github/erlang/otp/lib/stdlib/src/gen.erl:240-282`
+  (the local + remote `do_call` paths) and `gen.erl:547-553`
+  (`reply/2`). Remote calls use a process-alias monitor: the
+  caller does `erlang:monitor(process, Process,
+  [{alias,demonitor}])`, builds `Tag = [alias | Mref]`, sends
+  `{Label, {self(), Tag}, Request}` to the callee, and waits
+  for `{[alias | Mref], Reply}`. The callee replies via
+  `Pid ! {Tag, Reply}` -- the cons-cell shape on the wire is
+  `[alias | Mref]`, addressed through the alias machinery so
+  the reply remains routable even if the monitor has fired.
+  rizer-node's inbound RPC pattern (below) implements the
+  callee side of this contract.
 
 ## Scope
 
@@ -285,6 +360,7 @@ pub struct Node {
     //   spawn_handler: Option<Box<dyn SpawnHandler>>
     //   global_strategy: GlobalStrategy
     //   net_kernel_strategy: NetKernelStrategy
+    //   system_message_handler: Option<Box<dyn SystemMessageHandler>>
 }
 
 pub struct NodeConfig {
@@ -297,6 +373,14 @@ pub struct NodeConfig {
     pub spawn_handler: Option<Box<dyn SpawnHandler>>,
     pub global_strategy: GlobalStrategy,
     pub net_kernel_strategy: NetKernelStrategy,
+    /// Pluggable handler for inbound `sys`-protocol system
+    /// messages (`sys:get_state`, `sys:get_status`,
+    /// `sys:suspend`, `sys:resume`, etc.). Default `None`:
+    /// system messages are dropped silently and the peer's
+    /// `sys:` call times out. Consumers wanting their hosted
+    /// processes to participate in the standard system-message
+    /// protocol register a handler.
+    pub system_message_handler: Option<Box<dyn SystemMessageHandler>>,
     pub tls: Option<TlsServerConfig>,              // Some -> TLS listener
     /// Default policy used by `subscribe`. Defaults to
     /// `Unbounded` (OTP-faithful).
@@ -337,8 +421,13 @@ pub enum MailboxOverflowPolicy {
     /// mechanism with `kill = true` (per
     /// `erlang.erl:8131-8141` -- runtime sends an untrappable
     /// exit signal `kill` to the process when the limit is
-    /// reached). The `Mailbox` handle becomes dead-letter;
-    /// future `try_recv` / `recv` calls return
+    /// reached; the `kill` -> `killed` transformation per
+    /// `exit_signal/2` means linked peers observe reason
+    /// `killed`). The OTP-aligned default for `reason` is
+    /// `atom("killed")`; consumers wanting an unambiguous
+    /// "rizer-node killed this" reason supply a custom term.
+    /// The `Mailbox` handle becomes dead-letter; future
+    /// `try_recv` / `recv` calls return
     /// `Err(MailboxError::Killed)`.
     KillSubscription { max: usize, reason: Term },
 }
@@ -409,15 +498,37 @@ impl Node {
     /// overflow policy from `NodeConfig::mailbox_overflow_default`.
     pub fn subscribe(&mut self, pid: Pid) -> Option<Mailbox>;
 
-    /// Subscribe with an explicit overflow policy.
+    /// Subscribe with an explicit overflow policy. The
+    /// `trap_exit` flag defaults to false (matching OTP
+    /// process semantics).
     pub fn subscribe_with_policy(
         &mut self,
         pid: Pid,
         policy: MailboxOverflowPolicy,
     ) -> Option<Mailbox>;
 
+    /// Subscribe with full per-pid configuration: overflow
+    /// policy, trap_exit flag, and (future) further knobs.
+    pub fn subscribe_with_options(
+        &mut self,
+        pid: Pid,
+        options: MailboxOptions,
+    ) -> Option<Mailbox>;
+
     // -- Sending --
     pub fn send(&mut self, target: SendTarget, message: Term) -> Result<(), NodeError>;
+
+    // -- gen:call reply helper --
+    /// Reply to a previously-decoded `'$gen_call'` envelope.
+    /// Routes the reply through whichever path the caller used
+    /// (alias tag for the OTP-24+ remote path; bare monitor ref
+    /// for the legacy local path). See `GenCallEnvelope` and
+    /// the "Hosting a service" section in *Notes on shape*.
+    pub fn reply_gen_call(
+        &mut self,
+        envelope: &GenCallEnvelope,
+        reply: Term,
+    ) -> Result<(), NodeError>;
 
     // -- Links + monitors --
     pub fn link(&mut self, from: Pid, to: LinkTarget) -> Result<(), NodeError>;
@@ -461,6 +572,26 @@ pub enum SendTarget {
     RemotePid(Pid),
     LocalName(Atom),
     RemoteName { node: NodeName, name: Atom },
+    /// Send addressed to a process alias on a peer. The
+    /// `Reference` is the alias produced by the peer's
+    /// `erlang:alias/0,1` BIF; the wire envelope uses
+    /// `DOP_ALIAS_SEND` (op 33) per `dist.h:140-183`.
+    /// rizer-node uses this internally to implement
+    /// `reply_gen_call` for `[alias | Mref]`-tagged remote
+    /// calls; consumers may also use it directly when they
+    /// hold an alias handed to them by a peer.
+    AliasRef { peer_node: NodeName, alias_ref: Reference },
+}
+
+/// Full per-pid mailbox configuration. Used by
+/// `subscribe_with_options`. The `subscribe_with_policy`
+/// shorthand is `MailboxOptions { policy, trap_exit: false }`;
+/// the `subscribe` shorthand reads the node-default policy
+/// from `NodeConfig::mailbox_overflow_default` and keeps
+/// `trap_exit: false`.
+pub struct MailboxOptions {
+    pub policy: MailboxOverflowPolicy,
+    pub trap_exit: bool,
 }
 
 pub enum LinkTarget {
@@ -483,6 +614,20 @@ impl Mailbox {
     pub fn try_recv(&mut self) -> Result<Option<MailboxEvent>, MailboxError>;
     /// Number of pending messages currently queued.
     pub fn len(&self) -> usize;
+
+    /// Toggle the OTP `trap_exit` flag at runtime. When
+    /// `true`, incoming EXIT signals are delivered as
+    /// `MailboxEvent::Exit { from, reason }` and the
+    /// subscription survives; onward propagation of the EXIT
+    /// to *this* pid's other linked peers does not happen.
+    /// When `false` (default, matching OTP), an incoming EXIT
+    /// terminates the subscription (dead-letter, like
+    /// `KillSubscription` fired) and the reason propagates
+    /// outward as EXIT signals to linked peers.
+    /// Cites `process_flag(trap_exit, _)` in
+    /// `erlang.erl:8063-8074`.
+    pub fn set_trap_exit(&mut self, trap: bool);
+    pub fn trap_exit(&self) -> bool;
 }
 
 pub enum MailboxError {
@@ -560,8 +705,77 @@ pub enum SpawnResponse {
     /// Accepted: here is the local pid we spawned. Reply
     /// SPAWN_REPLY with the pid plus appropriate flags.
     Accepted { pid: Pid },
-    /// Refused: reply with this error reason atom.
+    /// Refused: reply with this error reason atom. The
+    /// OTP-aligned default (used when the handler returns
+    /// `SpawnResponse::default_refused()` or no handler is
+    /// installed) is `atom("system_limit")` -- "we hit a
+    /// self-imposed limit." Other OTP-canonical atoms are
+    /// `badopt` and `argument_list_decode_failure`; consumers
+    /// may also supply a custom atom such as `unsupported`.
+    /// `noproc` is **not** an OTP SPAWN_REPLY refuse atom
+    /// and rizer-node never emits it on this path.
     Refused { reason: Atom },
+}
+
+impl SpawnResponse {
+    /// `SpawnResponse::Refused { reason: atom("system_limit") }`.
+    pub fn default_refused() -> SpawnResponse;
+}
+
+/// A decoded `'$gen_call'` envelope as it arrives in a
+/// `Mailbox` for a named process. The wire shape, per
+/// `gen.erl:240-282`, is
+/// `{'$gen_call', {FromPid, Tag}, Request}` where `Tag` is
+/// either a bare monitor `Reference` (local path, no alias)
+/// or the cons cell `[alias | Mref]` (remote path, OTP 24+).
+/// `try_from_term` recognises both shapes; `reply_gen_call`
+/// dispatches based on which tag is present.
+pub struct GenCallEnvelope {
+    pub from_pid: Pid,
+    pub tag: GenCallTag,
+    pub request: Term,
+}
+
+pub enum GenCallTag {
+    /// Local path: bare monitor reference.
+    Mref(Reference),
+    /// Remote path (OTP 24+): `[alias | Mref]` cons cell.
+    /// Reply routes via `DOP_ALIAS_SEND` so it survives a
+    /// timed-out monitor.
+    Alias(Reference),
+}
+
+impl GenCallEnvelope {
+    /// Attempt to decode an inbound `MailboxEvent::Message`
+    /// payload as a `'$gen_call'` envelope. Returns `None` if
+    /// the term shape does not match.
+    pub fn try_from_term(term: &Term) -> Option<GenCallEnvelope>;
+}
+
+/// Decoded inbound `sys` system message.
+/// Wire shape per `sys.erl:748-758`: receivers see
+/// `{system, {FromPid, Tag}, Request}`. The `Request` payload
+/// is what this enum classifies; `Other` carries any shape we
+/// did not recognise so consumers can dispatch their own.
+pub enum SystemMessage {
+    GetState,
+    GetStatus,
+    Resume,
+    Suspend,
+    Terminate { reason: Term },
+    ReplaceState(Term),
+    ChangeCode { module: Atom, vsn: Term, extra: Term },
+    /// Pass-through for any shape rizer-node does not match
+    /// (debug variants, third-party extensions, etc.). The
+    /// raw `Request` term is provided verbatim.
+    Other(Term),
+}
+
+pub trait SystemMessageHandler: Send + Sync {
+    /// Return `Some(reply)` to reply to the calling process
+    /// via the embedded `'$gen_call'` tag. `None` drops the
+    /// message silently (peer's `sys:` call times out).
+    fn handle(&self, from_pid: Pid, message: SystemMessage) -> Option<Term>;
 }
 
 pub trait GlobalHandler: Send + Sync {
@@ -739,9 +953,11 @@ single-commit buildout. The seven subsystems are:
    `SpawnOpts { link, monitor }`. On `Refused { reason }`,
    the flags field is `0` (OTP sends `make_small(0)` at
    `dist.c:2974`). With no handler installed, every request is
-   refused with the atom `noproc`. Handler calls are synchronous
-   from the poll loop's thread -- see Open question 4 on
-   long-running handlers.
+   refused with the OTP-canonical atom `system_limit` (the
+   atom OTP itself emits when it cannot spawn -- closest match
+   for "this node chooses not to spawn"). Handler calls are
+   synchronous from the poll loop's thread -- see Open
+   question 4 on long-running handlers.
 
 7. **Acceptor loop.** Each `poll` call drains any pending TCP
    accepts from the listener, drives the inbound handshake (per
@@ -785,6 +1001,254 @@ same way they would with `rizer-erldist-blocking::connect`
 directly. The pool's reconnect logic continues to apply: if the
 returned connection later drops, the next `connect(peer)` call
 triggers a reconnect attempt.
+
+### Dist opcode coverage
+
+The wire opcodes rizer-node decodes and emits as a real cluster
+peer. The list comes verbatim from `dist.h:140-183`; "handled"
+means the opcode flows through the dispatch loop with the
+documented mailbox / responder / handler behaviour at v0.1.
+
+Handled inbound + outbound:
+
+- `DOP_LINK` (1) -- peer links to one of our pids; recorded in
+  our per-pid link set. We emit outbound when `Node::link`
+  targets a remote pid.
+- `DOP_SEND` (2), `DOP_SEND_TT` (12), `DOP_SEND_SENDER` (22),
+  `DOP_SEND_SENDER_TT` (23) -- pid-addressed message
+  delivery. Inbound payload is enqueued on the addressed
+  pid's `Mailbox` as `MailboxEvent::Message`.
+- `DOP_EXIT` (3), `DOP_EXIT_TT` (13), `DOP_PAYLOAD_EXIT` (24),
+  `DOP_PAYLOAD_EXIT_TT` (25) -- exit signal arrived for one
+  of our pids. With `trap_exit = false`, terminates the
+  subscription and propagates outward. With `trap_exit =
+  true`, delivers `MailboxEvent::Exit` and the subscription
+  survives.
+- `DOP_UNLINK` (4) -- only seen inbound when the peer
+  failed to negotiate `DFLAG_UNLINK_ID`; with the 26+
+  mandatory floor we use the `DOP_UNLINK_ID` family
+  outbound but accept the legacy form inbound for
+  defensive reasons.
+- `DOP_REG_SEND` (6), `DOP_REG_SEND_TT` (16) -- atom-
+  addressed message. Routed through the named-process
+  registry; falls through to the `net_kernel` / `global`
+  responders if the atom matches.
+- `DOP_GROUP_LEADER` (7) -- peer asks us to set group
+  leader for one of our pids. Recorded against the pid's
+  group-leader slot; consumer can read via the open-question-12
+  follow-on getter.
+- `DOP_EXIT2` (8), `DOP_EXIT2_TT` (18), `DOP_PAYLOAD_EXIT2` (26),
+  `DOP_PAYLOAD_EXIT2_TT` (27) -- `exit/2` BIF analogue
+  (the form used by `erlang:exit(Pid, kill)`). Same
+  delivery path as `DOP_EXIT`; the `kill` reason is
+  untrappable (delivered as `MailboxEvent::Exit` only when
+  `trap_exit` is set AND the reason is not literal `kill`,
+  matching the `process_flag(trap_exit, _)` contract).
+- `DOP_MONITOR_P` (19), `DOP_DEMONITOR_P` (20) -- peer
+  monitors / cancels monitor of one of our pids. Tracked
+  against the pid's monitor-by set.
+- `DOP_MONITOR_P_EXIT` (21), `DOP_PAYLOAD_MONITOR_P_EXIT` (28)
+  -- our pid received notification that a peer pid we
+  monitored died. Delivered as
+  `MailboxEvent::MonitorDown`.
+- `DOP_SPAWN_REQUEST` (29), `DOP_SPAWN_REQUEST_TT` (30) --
+  peer asks us to spawn. Dispatched through `SpawnHandler`.
+- `DOP_SPAWN_REPLY` (31), `DOP_SPAWN_REPLY_TT` (32) --
+  peer replies to a `SPAWN_REQUEST` we sent. Note: v0.1
+  does not expose an outbound `Node::spawn` (no consumer
+  has surfaced wanting to ask a peer to spawn for us);
+  inbound is the load-bearing direction. Emitting the
+  outbound side is deferred (see Deferred section).
+- `DOP_UNLINK_ID` (35), `DOP_UNLINK_ID_ACK` (36) -- the
+  OTP 26+ monotonic-unlink protocol. Mandatory under
+  `DFLAG_UNLINK_ID`; rizer-node implements the full
+  request/ack roundtrip.
+
+Deferred inbound (typed `DecodeError::UnsupportedOpcode`
+surfaces as `PeerDisconnected { reason: Error(_) }`):
+
+- `DOP_ALIAS_SEND` (33), `DOP_ALIAS_SEND_TT` (34),
+  `DOP_ALTACT_SIG_SEND` (37) -- alias / alternative-action
+  signal receive paths. Deferred per the existing
+  Deferred section; aliases require a parallel registry
+  alongside the per-pid mailboxes that v0.1's surface does
+  not have.
+
+For the outbound side, the `SendTarget::AliasRef` variant is
+the consumer-facing entry point: when rizer-node holds an
+alias `Reference` handed to it by a peer (typically the
+`[alias | Mref]` tag inside a `'$gen_call'` envelope), it
+encodes the outbound message as `DOP_ALIAS_SEND` (op 33).
+This is the *encode* side of the otherwise-deferred opcode;
+the decoder rejects inbound `DOP_ALIAS_SEND` because we have
+no analogue of `erlang:alias/0,1` on the Rust side and
+cannot accept messages addressed to aliases we did not
+create. Asymmetric handling is intentional: replying to a
+peer's gen_call requires the encode path, but receiving on
+an alias requires a richer process model than v0.1 carries.
+
+### DFLAG advertisement set
+
+rizer-node advertises a precise dflag set during the inbound
+handshake; the set per mode is fixed by `dist.hrl`'s
+mandatory macros plus the modes' visibility decision. The
+verbatim definitions live at
+`~/github/erlang/otp/lib/kernel/include/dist.hrl:27-94`.
+
+Mandatory (always set, both modes):
+
+- `DFLAG_EXTENDED_REFERENCES` (16#04)
+- `DFLAG_FUN_TAGS` (16#10)
+- `DFLAG_EXTENDED_PIDS_PORTS` (16#100)
+- `DFLAG_NEW_FUN_TAGS` (16#80)
+- `DFLAG_EXPORT_PTR_TAG` (16#200)
+- `DFLAG_BIT_BINARIES` (16#400)
+- `DFLAG_NEW_FLOATS` (16#800)
+- `DFLAG_UTF8_ATOMS` (16#10000)
+- `DFLAG_MAP_TAG` (16#20000)
+- `DFLAG_BIG_CREATION` (16#40000)
+- `DFLAG_HANDSHAKE_23` (16#01000000)
+
+Mandatory at the OTP 26+ floor (always set under the
+configured peer-OTP range):
+
+- `DFLAG_V4_NC` (16#04 bsl 32)
+- `DFLAG_UNLINK_ID` (16#02000000)
+
+Opportunistic (advertised; the peer chooses to negotiate
+or not):
+
+- `DFLAG_DIST_HDR_ATOM_CACHE` (16#2000) -- atom-cache
+  framing on the wire. Negotiable; rizer-node uses it when
+  the peer does.
+- `DFLAG_FRAGMENTS` (16#00800000) -- large-message
+  fragmentation. Deferred at v0.1; rizer-node does not
+  emit the payload variants for large messages yet, so we
+  do not advertise the flag. (Open question follow-on:
+  promoting once `rizer-erldist` grows fragment encoders.)
+- `DFLAG_SPAWN` (16#01 bsl 32) -- enables the
+  `DOP_SPAWN_REQUEST` family. rizer-node advertises this
+  because we handle inbound SPAWN_REQUEST.
+- `DFLAG_EXIT_PAYLOAD` (16#400000) -- payload variants of
+  exit signals. rizer-node advertises and uses the payload
+  variants outbound when negotiated; accepts both inbound.
+- `DFLAG_SEND_SENDER` (16#80000) -- `DOP_SEND_SENDER`
+  variant for sends that carry an explicit sender pid (so
+  the receiver's `MailboxEvent::Message` can correlate
+  back). rizer-node advertises and uses when negotiated.
+- `DFLAG_BIG_SEQTRACE_LABELS` (16#100000) -- large
+  seq_trace labels. Forwarded verbatim through the
+  decode path; rizer-node does not interpret seq_trace
+  but does not reject it either.
+- `DFLAG_MANDATORY_25_DIGEST` (16#04000000) -- accepted
+  as the shorthand for the OTP-25 mandatory set per
+  `dist.hrl:65-78`. rizer-node advertises.
+
+Mode B vs Mode C difference:
+
+- `DFLAG_PUBLISHED` (16#01) -- set in Mode C, cleared in
+  Mode B per `dist_util.erl:148-158`.
+
+Not advertised:
+
+- `DFLAG_ALIAS` (16#08 bsl 32) -- alias receive surface is
+  deferred per the opcode-coverage section. We advertise
+  this only when we add a process-model analogue that can
+  back the receive side.
+- `DFLAG_ALTACT_SIG` (16#20 bsl 32) -- OTP 27+ alternative-
+  action signal API. Deferred.
+- `DFLAG_NAME_ME` (16#02 bsl 32) -- dynamic node name
+  request. Deferred per Open question 10.
+- `DFLAG_NATIVE_RECORDS` (16#40 bsl 32) -- OTP-side record
+  awareness. Out of domain (we are not Erlang code).
+- `DFLAG_ATOM_CACHE` (16#02), `DFLAG_HIDDEN_ATOM_CACHE` (16#40),
+  `DFLAG_SMALL_ATOM_TAGS` (16#4000), `DFLAG_UNICODE_IO` (16#1000),
+  `DFLAG_DIST_MONITOR` (16#08), `DFLAG_DIST_MONITOR_NAME` (16#20)
+  -- legacy / superseded flags either folded into the
+  mandatory-25 digest or pre-handshake-23 holdovers.
+  Mandatory-25 covers what the peer needs.
+
+### `process_info` responder semantics
+
+When a peer queries `process_info(OurPid, Item | ItemList)`
+across the wire (the call routes through a `rex` worker via
+`erpc:call` or `rpc:call`, encoded as a `'$gen_call'` against
+`rex`, then forwarded as a local `process_info/2` BIF call on
+the peer side that hands back the result), rizer-node's
+responder produces a result matching OTP's documented contract
+in `erlang.erl:8348-8471`.
+
+The shape contract:
+
+- Unknown / dead pid (not in our process registry) -> reply
+  with the atom `undefined`.
+- Single-item form, supported key -> reply with
+  `{Item, Value}`.
+- Single-item form, unsupported key -> reply with the atom
+  `undefined` (the documented behaviour for `process_info/2`
+  on keys the runtime does not recognise for the target).
+- List form, mixed keys -> the result list **includes only
+  the supported keys** as `{Key, Value}` tuples; unsupported
+  keys are *omitted* from the list (NOT `{Key, undefined}`).
+  The exception is `registered_name`, which returns
+  `{registered_name, []}` in the list form when the process
+  has no registered name (the documented historical
+  behaviour).
+
+Per-key support matrix for hosted "processes" (pids allocated
+via `Node::local_pid()` with active mailbox subscriptions):
+
+- **Supported (return the documented value):**
+  - `registered_name` -- looked up in the named-process
+    registry; `[]` if not registered.
+  - `links` -- list of linked pids (local + remote).
+  - `monitors` -- our outbound monitors (`{process, Pid |
+    {RegName, Node}}` tuples).
+  - `monitored_by` -- list of pids whose monitor targets us.
+  - `message_queue_len` -- the `Mailbox::len()` value at
+    response time.
+  - `status` -- always `waiting` for our mailbox
+    subscriptions (we are not "running" in the Erlang sense;
+    we are blocked in `Mailbox::recv`).
+  - `trap_exit` -- mirrors the `Mailbox::trap_exit()`
+    setting; defaults to `false`.
+  - `group_leader` -- the group-leader pid recorded from
+    the spawn request that created the pid, or the node's
+    self pid if the pid was allocated locally without a
+    spawn request.
+  - `parent` -- `undefined` for locally-allocated pids;
+    the spawning peer's pid for spawn-request-created pids.
+  - `initial_call` -- `{erts_internal, dist_spawn_init, 1}`
+    for spawn-request pids (matching OTP's wire fiction);
+    `{undefined, undefined, 0}` for locally-allocated pids.
+  - `current_function` -- `undefined` (we are not Erlang
+    code).
+- **Omitted (the responder leaves these out of the result
+  list):**
+  - `messages`, `dictionary`, `{dictionary, _}` -- we do
+    not expose mailbox contents or process-dict equivalents.
+  - `current_location`, `current_stacktrace`, `backtrace`
+    -- we are not Erlang code; there is no meaningful
+    location.
+  - `heap_size`, `total_heap_size`, `stack_size`, `memory`,
+    `garbage_collection`, `garbage_collection_info`,
+    `min_heap_size`, `min_bin_vheap_size`, `max_heap_size`,
+    `message_queue_data` -- no Erlang heap.
+  - `reductions` -- no scheduler bookkeeping.
+  - `priority`, `priority_messages` -- no scheduler.
+  - `error_handler` -- no code dispatch.
+  - `trace` -- no per-pid trace flags.
+  - `async_dist` -- no per-pid dist signal queueing.
+  - `catchlevel`, `last_calls`, `sequential_trace_token`,
+    `suspending`, `binary`, `label` -- not modelled.
+
+A peer asking for `process_info(OurPid, [registered_name,
+links, message_queue_len, heap_size])` therefore gets
+`[{registered_name, _}, {links, _}, {message_queue_len, _}]`
+with the `heap_size` slot silently absent. This is the
+OTP-documented shape; consumer code on the peer that
+gracefully tolerates absent keys (the way `observer` and
+`recon` do) continues to work.
 
 ## Out of scope
 
@@ -835,15 +1299,6 @@ crate does not pick these up.
   picks the order in which it drains different mailboxes
   itself. Out-of-domain because we are not the BEAM
   scheduler.
-- **`trap_exit`-style mailbox semantics.** OTP processes
-  flagged `trap_exit` receive `{'EXIT', From, Reason}`
-  messages instead of being killed when a link breaks.
-  rizer-node already delivers
-  `MailboxEvent::Exit { from, reason }` for every linked
-  exit (we cannot kill a Rust-side mailbox the way the BEAM
-  kills a process), so the `trap_exit` toggle has no
-  analogue. The consumer ignores the variant if they did
-  not link.
 - **Application controller participation.** OTP's
   `application_controller` handles `application:start/1`,
   config queries, and cluster-wide application lifecycle.
@@ -917,17 +1372,23 @@ deferred for concrete engineering reasons.
   reply lives in `dist_util.erl`'s `recv_status_reply`
   path. Adds non-trivial state-machine complexity to the
   acceptor without an articulated workload at v0.1.
-- **`DOP_ALIAS_SEND` / `DOP_ALTACT_SIG_SEND`.** *Tool-builder
-  test:* a peer using `erlang:alias/1` and addressing us via
-  the resulting alias, or using the OTP 27+ alternative-
-  action signal API. *Engineering reason:* aliases require a
-  parallel registry alongside the per-pid mailboxes, and
-  the alias-creation BIF is peer-side -- a rizer-side process
-  cannot create an alias for itself today since we have no
-  BIF analogue. Receiver-side decoding is straightforward;
-  the deferral is for emitting alias sends and creating
-  aliases ourselves, both of which need a richer process
-  model than v0.1's mailbox-on-a-local-pid surface.
+- **Inbound `DOP_ALIAS_SEND` / `DOP_ALTACT_SIG_SEND`.**
+  *Tool-builder test:* a peer using `erlang:alias/1` to
+  hand us a route that survives a monitor timeout, or
+  using the OTP 27+ alternative-action signal API. v0.1
+  *emits* `DOP_ALIAS_SEND` outbound (via
+  `SendTarget::AliasRef`, used internally by
+  `reply_gen_call` for the `[alias | Mref]` reply path);
+  the deferred piece is *receiving* on an alias addressed
+  to us. *Engineering reason:* receive-side aliases
+  require a parallel registry alongside the per-pid
+  mailboxes plus an analogue of `erlang:alias/0,1` on the
+  Rust side that lets a hosted process mint its own
+  alias. Neither is in v0.1's process model. The
+  asymmetric handling -- emit yes, decode no -- exists
+  because reply-to-gen_call is the load-bearing flow at
+  v0.1 and forces the emit path; nothing in v0.1 needs
+  the decode path.
 - **Payload-vs-control exit framing.** v0.1 emits the
   payload exit variants (`DOP_PAYLOAD_EXIT` /
   `DOP_PAYLOAD_EXIT2`) when `DFLAG_EXIT_PAYLOAD` was
@@ -977,7 +1438,9 @@ deferred for concrete engineering reasons.
 - `SpawnHandler` callback fires on inbound `SPAWN_REQUEST` and
   `SPAWN_REQUEST_TT`; the matching `SPAWN_REPLY` /
   `SPAWN_REPLY_TT` is sent based on the handler's response.
-  No handler => uniformly refused with `noproc`.
+  No handler => uniformly refused with `system_limit` (the
+  OTP-canonical refuse atom for "this node chose not to
+  spawn").
 - `GlobalStrategy::HonestStub`: the `init_connect` ->
   `in_sync` flow works; the peer's `global_name_server` does
   not log errors over the connection lifetime.
@@ -1005,7 +1468,33 @@ deferred for concrete engineering reasons.
     returns `Err(MailboxError::Killed { reason })`.
 - `link` / `monitor` / `exit` flows work between local and
   remote pids. The matching `Mailbox` events (`Exit`,
-  `MonitorDown`) fire.
+  `MonitorDown`) fire. `trap_exit = true` mailboxes survive
+  inbound EXIT signals and observe `MailboxEvent::Exit`
+  instead of being dead-lettered; `trap_exit = false` (the
+  default) mailboxes are dead-lettered on EXIT and propagate
+  the reason outward to linked peers, matching the OTP
+  `process_flag(trap_exit, _)` contract.
+- Inbound RPC pattern works end-to-end. A peer's
+  `gen_server:call({my_service, OurNode}, Request)` lands in
+  the named pid's mailbox as a `'$gen_call'` envelope;
+  `GenCallEnvelope::try_from_term` decodes it;
+  `Node::reply_gen_call(&envelope, reply)` routes the reply
+  through `SendTarget::AliasRef` (for the remote OTP-24+
+  path) or `SendTarget::RemotePid` (legacy). The peer's
+  `gen_server:call` returns `{ok, reply}`.
+- `process_info` responder: a peer's `process_info(OurPid,
+  Item | ItemList)` returns OTP-shape results for the
+  supported keys per the *`process_info` responder
+  semantics* section; unsupported keys are omitted from the
+  list form and return `undefined` from the single-item
+  form.
+- `SystemMessageHandler`: when registered, a peer's
+  `sys:get_state({my_service, OurNode})` reaches the
+  handler, the handler's `Some(reply)` is wired back through
+  the `'$gen_call'` reply mechanism, and the peer's
+  `sys:get_state` returns the handler-supplied state. With
+  no handler registered, the call times out (drop-silent
+  semantics).
 - Real-OTP integration test at
   `crates/rizer-node/tests/realotp.rs`, `#[ignore]`-gated.
   Spins up an `OtpFixture` node, starts a `rizer-node` in Mode
@@ -1213,7 +1702,8 @@ trigger for revisiting.
 12. **`DOP_ALIAS_SEND` receive path.** Deferred to the same
     trigger as alias creation (Deferred section); receive-
     side alone is straightforward but pointless without a
-    way to advertise an alias to a peer.
+    way to advertise an alias to a peer. v0.1 emits the
+    opcode (for `reply_gen_call`) but does not decode it.
 13. **Companion-mediated outbound monitoring.** A consumer
     wanting *peer-side* `nodes()` / `monitor_nodes` views
     can deploy a small process via the companion library
@@ -1251,14 +1741,20 @@ are tempting:
   (the wire shapes are owned by `rizer-erldist` two layers
   down). Matches the `rizer-anchor`, `rizer-trace-live`,
   `rizer-msacc-live` lifecycle-crate shape.
-- **`SpawnHandler` pluggable; default refuses with `noproc`.**
-  Foreign code execution is the consumer's policy decision,
-  not ours. A node that wants to be a real peer for a
-  cooperating cluster wires a permissive handler; a node that
-  wants to be visible but inert (a forensic probe, an
-  observability agent that should not run peer-supplied code)
-  installs no handler and gets uniform refusal. Both shapes
-  are first-class.
+- **`SpawnHandler` pluggable; default refuses with
+  `system_limit`.** Foreign code execution is the consumer's
+  policy decision, not ours. A node that wants to be a real
+  peer for a cooperating cluster wires a permissive handler;
+  a node that wants to be visible but inert (a forensic
+  probe, an observability agent that should not run
+  peer-supplied code) installs no handler and gets uniform
+  refusal. Both shapes are first-class. The default refuse
+  atom is `system_limit` because it is the OTP-canonical
+  atom emitted on the same wire path (`dist.c:3003`) when
+  the runtime cannot spawn -- "we hit a self-imposed limit"
+  is the closest honest framing for a consumer-driven
+  refusal. `noproc` is **not** an OTP SPAWN_REPLY atom and
+  is deliberately not used here.
 - **`GlobalStrategy::HonestStub` default.** Claims zero names,
   the peer's `global_name_server` does not log errors over
   the connection lifetime, but we do not pretend to
@@ -1329,6 +1825,146 @@ expansion* notes) can deploy the companion alongside the
 rizer-node deployment; the integration is loose -- the
 companion exposes a typed RPC surface and rizer-node makes
 ordinary RPC calls through its outbound peer connections.
+
+## Hosting a service: handling inbound RPC
+
+The canonical pattern for a long-running Rust-side service
+that wants to *be reachable as a BEAM-cluster peer*. A peer
+calls `gen_server:call({my_service, OurNode}, Request)` (or
+`erpc:call(OurNode, my_module, my_func, Args)`); rizer-node's
+job is to make the call observe the same wire contract any
+other BEAM node provides, so peer code does not have to
+special-case us. The end-to-end flow:
+
+1. Consumer allocates a local pid:
+   `let pid = node.local_pid();`
+2. Consumer subscribes to the pid's mailbox, choosing whether
+   they want to trap exits:
+   `let mut mailbox = node.subscribe_with_options(pid,
+   MailboxOptions { policy: ..., trap_exit: true })
+   .expect("local pid")`.
+3. Consumer registers a name for the pid so peer code can
+   address us by atom:
+   `node.register_name(atom("my_service"), pid)?;`
+4. Peer-side application code does
+   `gen_server:call({my_service, 'rizer@host'}, Request)`. On
+   the wire this becomes a `DOP_REG_SEND` envelope with `To =
+   my_service` (atom), `Msg = {'$gen_call', {FromPid, Tag},
+   Request}`. The `Tag` shape is `[alias | Mref]` (remote
+   path) per `gen.erl:240-282`.
+5. rizer-node routes the message to `pid`'s mailbox; the
+   consumer's `mailbox.recv()` returns
+   `MailboxEvent::Message(term)` where `term` is the
+   `'$gen_call'` envelope.
+6. Consumer parses the envelope:
+   `let envelope = GenCallEnvelope::try_from_term(&term)
+   .expect("gen_call shape");`
+7. Consumer dispatches the request, produces a reply term,
+   and replies:
+   `node.reply_gen_call(&envelope, reply_term)?;`
+   For the remote path (`GenCallTag::Alias`), rizer-node
+   encodes the reply as `DOP_ALIAS_SEND` (op 33) addressed
+   to the alias reference -- the same shape OTP itself uses
+   for the OTP-24+ alias-tagged remote reply path.
+
+The pattern composes with `trap_exit` for clean shutdown:
+when the calling peer dies, the alias-creating monitor fires
+on the peer side and the caller-pid's mailbox eventually
+gets the DOWN signal; we observe it as
+`MailboxEvent::MonitorDown` if we monitored the caller in
+advance. For `link`-based supervision relationships (peer
+calls `link(OurPid)` on the gen_server pid), `trap_exit =
+true` lets the service degrade gracefully on peer
+disconnect: it gets `MailboxEvent::Exit { from, reason:
+noconnection }` and can clean up state instead of being
+killed.
+
+For `sys`-protocol participation (a peer calls
+`sys:get_state({my_service, OurNode})` or
+`sys:get_status(...)`), register a `SystemMessageHandler` in
+`NodeConfig`. The wire shape is `{system, From, Request}`
+delivered to whichever pid is registered; rizer-node
+recognises the system-message envelope and dispatches to the
+handler rather than enqueuing the raw message. The handler
+returns `Some(reply)` to reply (rizer-node handles the
+`gen:call` reply mechanics) or `None` to drop (peer's `sys:`
+call times out).
+
+## Group leader handling
+
+`SpawnRequest.group_leader: Pid` is passed through to the
+`SpawnHandler` verbatim. The peer set it on the wire (per
+`dist.c:2884-3009`'s `gl` field validation, accepting both
+local-to-peer and external pids); the value identifies "the
+process that should receive IO from this spawn target."
+
+rizer-node itself emits no IO from Rust code, so the
+group-leader pid is *advisory* by default -- we store it
+against the spawned pid's metadata and surface it through
+the `process_info(_, group_leader)` responder, but we do not
+auto-route anything to it.
+
+Consumer patterns that benefit from the value:
+
+- A service that wraps a Rust function exposing logical
+  "stdout" through BEAM tooling. Send formatted output to
+  the group-leader pid via
+  `Node::send(SendTarget::RemotePid(group_leader),
+  io_message)` using the `io_protocol`-style request shape
+  (e.g. `{io_request, From, ReplyAs, {put_chars, unicode,
+  Chars}}`). The peer's group leader processes the request
+  and routes to the cluster-wide IO destination.
+- A service that wants to honour peer-side trace / log
+  routing. Forward log entries to the group leader the same
+  way OTP applications do.
+
+For locally-allocated pids (not created by a spawn request),
+the group leader defaults to the node's own self-pid. This
+mirrors `erlang:spawn/1`'s default of inheriting the caller's
+group leader; rizer-node has no "caller" so the substitute is
+the node itself.
+
+## Composing with the rest of the stack
+
+rizer-node is specifically the surface for *being* a BEAM
+cluster peer -- accepting inbound dist connections, hosting
+named processes, responding to peer protocols, and showing
+up (Mode C) or not (Mode B) in the peer's `nodes()`. It is
+not required for the more common case of a Rust client that
+*calls into* a BEAM cluster.
+
+The line is "do you need to accept inbound dist
+connections?":
+
+- **Mode A (client only).** A Rust process that only needs to
+  call BEAM nodes via RPC, send messages to peers, observe
+  trace events from a peer-side tracer, or interrogate a
+  cluster's state composes the rest of the rizer stack
+  without `rizer-node`. The typical shape:
+  `rizer-erldist-blocking::connect(peer, ...)` for one-shot
+  client work, `rizer-dist-pool` for managed outbound peer
+  pools, `rizer-anchor` for cleanup-on-disconnect coordination,
+  `rizer-rpc` for typed RPC envelopes, `rizer-cluster` and
+  the phase-9.5 BIF wrappers (`rizer-process-info-live`,
+  `rizer-supervisor-live`, etc.) for live queries against the
+  cluster. None of these reach for `rizer-node`.
+- **Mode B / Mode C.** A Rust service that needs to *receive*
+  unsolicited messages from peers (because a peer-side
+  process holds a pid we gave them and sends to it), host
+  named processes peers can address by atom, expose a
+  gen-server-shaped surface, or participate in `nodes()`
+  visibility uses `rizer-node`. The crate composes with the
+  rest of the stack: `connect` returns a
+  `DistConnection` that the consumer can drive through
+  `rizer-rpc` exactly as if it had come from the Mode A
+  path.
+
+The choice is not exclusive: a Mode B node holding a single
+inbound listener can still use `rizer-rpc` for outbound RPC
+through its own peer connections. The point of the
+distinction is to make clear that `rizer-node` is the right
+reach when *being* a peer matters, not when *talking to* a
+peer is enough.
 
 ## Cross-doc reference: rizer_companion
 
