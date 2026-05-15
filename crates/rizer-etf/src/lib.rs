@@ -20,9 +20,7 @@ mod probe;
 mod term;
 mod term_shape;
 
-pub use decode::{
-    decode_term, decode_term_resolving_cache_refs, decode_term_with_cache_refs, decode_with_prefix,
-};
+pub use decode::{decode_term, decode_term_resolving_cache_refs, decode_with_prefix};
 pub use encode::{encode_term, encode_with_prefix};
 pub use error::DecodeError;
 pub use probe::probe;

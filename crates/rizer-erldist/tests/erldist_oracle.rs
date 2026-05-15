@@ -345,6 +345,14 @@ fn check_entry(entry: &Entry) {
                      got {} messages",
                     messages.len()
                 );
+                // Confirm the warm-cache decode path actually fired, not just
+                // that three messages were received.
+                let stats = conn.atom_cache_stats().expect("cache negotiated");
+                assert!(
+                    stats.inbound_hits > 0,
+                    "[atom_cache_warm] expected inbound_hits > 0 after warm-cache decode; \
+                     got stats: {stats:?}"
+                );
             }
         }
 

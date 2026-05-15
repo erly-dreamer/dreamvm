@@ -610,7 +610,7 @@ pub enum AtomCacheError {
     UnknownIndex { index: u8 },                    // ATOM_CACHE_REF to slot we have not been taught
     DuplicateNewEntry { index: u8 },               // header marks slot new twice in one message
     OverflowEntries { count: u16 },                // > ERTS_MAX_INTERNAL_ATOM_CACHE_ENTRIES
-    SegmentMismatch { index: u8, expected: u8, got: u8 },
+    InvalidAtomText { index: u16 },                // new-entry bytes are not valid UTF-8
 }
 ```
 
@@ -626,7 +626,7 @@ either side clears it, the protocol falls back to the `'p'`
 PASS_THROUGH header path that the rest of this scope doc
 documents. `DFlags::default()` sets `DFLAG_DIST_HDR_ATOM_CACHE`
 in our outgoing flag set; consumers can clear it via
-`DFlags::without(DFlag::DistHdrAtomCache)` for testing or for
+`DFlags::default().clear(DFlag::DistHdrAtomCache)` for testing or for
 deployments that prefer the simpler pass-through path.
 
 ### `DFlag` coverage

@@ -92,23 +92,6 @@ pub fn decode_term(bytes: &[u8]) -> Result<(Term, &[u8]), DecodeError> {
     Ok((term, remaining))
 }
 
-/// Decode a single ETF term with no version-byte prefix, surfacing
-/// `ATOM_CACHE_REF` (tag 82) as [`Term::AtomCacheRef`] rather than
-/// returning [`DecodeError::AtomCacheRef`].
-///
-/// Used exclusively by the distribution layer when decoding message
-/// bodies under `DFLAG_DIST_HDR_ATOM_CACHE`. The distribution layer
-/// resolves `AtomCacheRef` variants to concrete `Atom` terms after
-/// decoding via its per-message atom translation table.
-///
-/// All other tags behave identically to [`decode_term`].
-pub fn decode_term_with_cache_refs(bytes: &[u8]) -> Result<(Term, &[u8]), DecodeError> {
-    let mut dec = Decoder::new_with_cache_refs(bytes);
-    let term = dec.read_term(DEPTH_CAP)?;
-    let remaining = dec.remaining();
-    Ok((term, remaining))
-}
-
 /// Decode a single ETF term with no version-byte prefix, resolving
 /// `ATOM_CACHE_REF` (tag 82) inline using the provided per-message
 /// atom translation table (`attab`).
@@ -137,13 +120,8 @@ pub fn decode_term_resolving_cache_refs<'a>(
 struct Decoder<'a, 'b> {
     buf: &'a [u8],
     pos: usize,
-    /// When true, `ATOM_CACHE_REF` (tag 82) is decoded as
-    /// `Term::AtomCacheRef(u8)` rather than returning an error.
-    /// Only set by `decode_term_with_cache_refs`.
-    allow_cache_refs: bool,
     /// When present, `ATOM_CACHE_REF` (tag 82) is resolved inline using
-    /// this per-message atom translation table instead of surfacing as
-    /// `Term::AtomCacheRef`.  Takes precedence over `allow_cache_refs`.
+    /// this per-message atom translation table.
     /// Only set by `decode_term_resolving_cache_refs`.
     attab: Option<&'b [rizer_symbols::Atom]>,
 }
@@ -153,16 +131,6 @@ impl<'a, 'b> Decoder<'a, 'b> {
         Self {
             buf,
             pos: 0,
-            allow_cache_refs: false,
-            attab: None,
-        }
-    }
-
-    fn new_with_cache_refs(buf: &'a [u8]) -> Self {
-        Self {
-            buf,
-            pos: 0,
-            allow_cache_refs: true,
             attab: None,
         }
     }
@@ -171,7 +139,6 @@ impl<'a, 'b> Decoder<'a, 'b> {
         Self {
             buf,
             pos: 0,
-            allow_cache_refs: false,
             attab: Some(attab),
         }
     }
@@ -305,9 +272,6 @@ impl<'a, 'b> Decoder<'a, 'b> {
                         .cloned()
                         .ok_or(DecodeError::InvalidAtomCacheRef { tix: tix as u8 })?;
                     Ok(Term::Atom(atom))
-                } else if self.allow_cache_refs {
-                    let idx = self.read_u8()?;
-                    Ok(Term::AtomCacheRef(idx))
                 } else {
                     Err(DecodeError::AtomCacheRef)
                 }

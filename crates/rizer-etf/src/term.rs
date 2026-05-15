@@ -70,19 +70,14 @@ pub enum Term {
     /// variables.
     NewFun(NewFun),
     /// `ATOM_CACHE_REF` (tag 82). An unresolved atom-cache reference
-    /// as emitted inside distribution-layer message bodies when
+    /// as used inside distribution-layer message bodies when
     /// `DFLAG_DIST_HDR_ATOM_CACHE` is negotiated.
     ///
     /// The payload byte is the per-message internal reference index
-    /// (0..N-1 from the distribution header's ref list). This variant
-    /// is only produced by [`decode_term_with_cache_refs`]; the
-    /// standard [`decode_term`] still returns
-    /// [`DecodeError::AtomCacheRef`] so non-distribution callers
-    /// never see unresolved references.
-    ///
-    /// Consumers in the distribution layer resolve this to a concrete
-    /// [`Term::Atom`] via the per-message atom translation table built
-    /// while parsing the distribution header.
+    /// (0..N-1 from the distribution header's ref list).  The decoders
+    /// ([`decode_term`] and [`decode_term_resolving_cache_refs`]) never
+    /// produce this variant directly; it is available for callers that
+    /// construct or inspect terms containing unresolved cache refs.
     AtomCacheRef(u8),
 }
 

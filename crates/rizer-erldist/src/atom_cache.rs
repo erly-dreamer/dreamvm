@@ -248,6 +248,13 @@ pub enum AtomCacheError {
         /// The count actually declared.
         count: u16,
     },
+    /// A new-entry atom-cache ref carried a byte sequence that is not
+    /// valid UTF-8.  The wire did carry text; the text was corrupt.
+    /// Index is the 11-bit cache slot index (`upper_cix << 8 | lower_cix`).
+    InvalidAtomText {
+        /// The cache slot index for the offending entry.
+        index: u16,
+    },
 }
 
 impl std::fmt::Display for AtomCacheError {
@@ -261,6 +268,9 @@ impl std::fmt::Display for AtomCacheError {
             }
             Self::OverflowEntries { count } => {
                 write!(f, "header declared {count} entries; max is 255")
+            }
+            Self::InvalidAtomText { index } => {
+                write!(f, "new-entry atom at cache slot {index} is not valid UTF-8")
             }
         }
     }
@@ -463,6 +473,8 @@ pub fn decode_dist_header(
         let lower_cix = bytes[pos] as u16;
         pos += 1;
         let cix = (upper_cix << 8) | lower_cix;
+        // Mirrors OTP defense-in-depth at external.c:1073/1084; unreachable
+        // from valid wire bytes (upper_cix <= 7, lower_cix <= 255 => max 2047 < 2048).
         if cix as usize >= CACHE_SIZE {
             return Err(AtomCacheError::OverflowEntries { count: n as u16 });
         }
@@ -492,9 +504,8 @@ pub fn decode_dist_header(
             let text = &bytes[pos..pos + atom_len];
             pos += atom_len;
 
-            let atom = Atom::from_utf8(text).map_err(|_| AtomCacheError::UnknownIndex {
-                index: lower_cix as u8,
-            })?;
+            let atom = Atom::from_utf8(text)
+                .map_err(|_| AtomCacheError::InvalidAtomText { index: cix })?;
 
             // Install in the inbound cache, checking for duplicates.
             cache.install_inbound(cix, atom.clone(), &mut seen_in_msg)?;

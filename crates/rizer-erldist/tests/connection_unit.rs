@@ -1759,3 +1759,146 @@ fn all_unsupported_ops_emit_unsupported_op_event() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// Tests: atom-cache error paths
+//
+// Each test constructs minimal malformed 'D'-header wire bytes that trigger
+// exactly one AtomCacheError variant.  Bytes are hand-computed from the
+// decode_dist_header wire format:
+//   [131]['D'][N][flags: floor(N/2)+1 bytes][entries...][ctrl_etf_no_version]
+//
+// Error fires during header decode, so valid ctrl bytes are not required.
+// ---------------------------------------------------------------------------
+
+/// A 'D' header with N=1 and a cached-reference entry (is_new=0) to slot 5,
+/// which has never been taught, fires AtomCacheError::UnknownIndex { index: 5 }.
+#[test]
+fn atom_cache_error_unknown_index() {
+    use rizer_erldist::{AtomCacheError, DistError};
+
+    // [131, 'D', N=1, flags=0x00, lower_cix=5]
+    // flags[0] bits[3:0]=0x0 (is_new=0, upper_cix=0); bits[7:4]=0x0 (LongAtoms=0).
+    let body: Vec<u8> = vec![131, 68, 1, 0x00, 5];
+    let frame = dist_frame(&body);
+
+    let mut conn = make_connection_via_handshake();
+    let events = conn.feed_bytes(&frame);
+
+    assert_eq!(
+        events.len(),
+        1,
+        "expected one BadFrame event; got {events:?}"
+    );
+    match &events[0] {
+        DistEvent::BadFrame {
+            source: DistError::AtomCache { source },
+        } => {
+            assert_eq!(
+                *source,
+                AtomCacheError::UnknownIndex { index: 5 },
+                "expected UnknownIndex {{index:5}}; got {source:?}"
+            );
+        }
+        other => panic!("expected BadFrame(AtomCache(UnknownIndex)); got {other:?}"),
+    }
+    assert!(
+        conn.is_failed(),
+        "connection must be failed after atom-cache error"
+    );
+}
+
+/// A 'D' header with N=2 and both entries marking slot 0 as new fires
+/// AtomCacheError::DuplicateNewEntry { index: 0 }.
+#[test]
+fn atom_cache_error_duplicate_new_entry() {
+    use rizer_erldist::{AtomCacheError, DistError};
+
+    // N=2, flag_bytes=2.
+    // flags[0]=0x88: nibble for entry0 (bits[3:0])=0x8 (is_new=1, upper=0),
+    //                nibble for entry1 (bits[7:4])=0x8 (is_new=1, upper=0).
+    // flags[1]=0x00: LongAtoms bit=0.
+    // entry0: lower_cix=0, len=4, text=b"test"
+    // entry1: lower_cix=0, len=5, text=b"hello"  <- duplicate slot => error
+    let mut body: Vec<u8> = vec![131, 68, 2, 0x88, 0x00];
+    // entry 0: slot 0, atom "test"
+    body.push(0u8); // lower_cix
+    body.push(4u8); // len
+    body.extend_from_slice(b"test");
+    // entry 1: slot 0 again
+    body.push(0u8); // lower_cix
+    body.push(5u8); // len
+    body.extend_from_slice(b"hello");
+    let frame = dist_frame(&body);
+
+    let mut conn = make_connection_via_handshake();
+    let events = conn.feed_bytes(&frame);
+
+    assert_eq!(
+        events.len(),
+        1,
+        "expected one BadFrame event; got {events:?}"
+    );
+    match &events[0] {
+        DistEvent::BadFrame {
+            source: DistError::AtomCache { source },
+        } => {
+            assert_eq!(
+                *source,
+                AtomCacheError::DuplicateNewEntry { index: 0 },
+                "expected DuplicateNewEntry {{index:0}}; got {source:?}"
+            );
+        }
+        other => panic!("expected BadFrame(AtomCache(DuplicateNewEntry)); got {other:?}"),
+    }
+    assert!(
+        conn.is_failed(),
+        "connection must be failed after atom-cache error"
+    );
+}
+
+/// A 'D' header with N=1, a new-entry marked is_new=1, and atom bytes that
+/// are not valid UTF-8 fires AtomCacheError::InvalidAtomText { index: 0 }.
+#[test]
+fn atom_cache_error_invalid_atom_text() {
+    use rizer_erldist::{AtomCacheError, DistError};
+
+    // N=1, flag_bytes=1.
+    // flags[0]=0x08: bits[3:0]=0x8 (is_new=1, upper_cix=0); bits[7:4]=0x0 (LongAtoms=0).
+    // entry0: lower_cix=0, len=2, text=[0xFF, 0xFE] (not valid UTF-8).
+    let body: Vec<u8> = vec![131, 68, 1, 0x08, 0, 2, 0xFF, 0xFE];
+    let frame = dist_frame(&body);
+
+    let mut conn = make_connection_via_handshake();
+    let events = conn.feed_bytes(&frame);
+
+    assert_eq!(
+        events.len(),
+        1,
+        "expected one BadFrame event; got {events:?}"
+    );
+    match &events[0] {
+        DistEvent::BadFrame {
+            source: DistError::AtomCache { source },
+        } => {
+            assert_eq!(
+                *source,
+                AtomCacheError::InvalidAtomText { index: 0 },
+                "expected InvalidAtomText {{index:0}}; got {source:?}"
+            );
+        }
+        other => panic!("expected BadFrame(AtomCache(InvalidAtomText)); got {other:?}"),
+    }
+    assert!(
+        conn.is_failed(),
+        "connection must be failed after atom-cache error"
+    );
+}
+
+// OverflowEntries: N is read from a u8 byte field (max 255), and
+// MAX_ENTRIES_PER_MSG is 255, so `n > MAX_ENTRIES_PER_MSG` is unreachable
+// from valid wire bytes.  The variant also fires on empty input (count: 0) and
+// on truncated flag/entry sections, which are structural truncations rather
+// than count-overflow.  No fabricated test: the overflow check is a
+// defense-in-depth guard (mirrors OTP's own encoder-side cap) that wire input
+// cannot trigger via the N field alone.
