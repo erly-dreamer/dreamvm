@@ -1,6 +1,6 @@
 # rizer-erldist-blocking
 
-Status: anticipated
+Status: anticipated (widened scope)
 Release: v0.1
 Layer: 5 (see xtask layer map; depends on `rizer-symbols`,
 `rizer-erldist`, `rizer-epmd-blocking`)

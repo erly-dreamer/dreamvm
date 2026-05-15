@@ -1,6 +1,6 @@
 # rizer-cluster
 
-Status: anticipated
+Status: anticipated (widened scope)
 Release: v0.1
 Layer: 6 (see xtask layer map)
 Dependencies: `rizer-symbols`, `rizer-etf`, `rizer-rpc`,

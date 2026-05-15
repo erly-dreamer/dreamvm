@@ -1,6 +1,6 @@
 # rizer-rpc
 
-Status: anticipated
+Status: anticipated (widened scope)
 Release: v0.1
 Layer: 4 (same-layer DAG above `rizer-erldist` per ADR 0009;
 depends on `rizer-symbols`, `rizer-etf`, `rizer-erldist`)

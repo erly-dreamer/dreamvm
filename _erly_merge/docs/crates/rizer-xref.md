@@ -1,6 +1,6 @@
 # rizer-xref
 
-Status: ready
+Status: ready (v0.1, modules-mode)
 Release: v0.1
 Layer: 5 (depends on `rizer-beam-format` at layer 2,
 `rizer-symbols` at layer 1; sibling of `rizer-callgraph` at
