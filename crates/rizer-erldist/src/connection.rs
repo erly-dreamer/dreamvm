@@ -275,7 +275,7 @@ impl Connection {
     /// the negotiated flags.
     pub fn send(&mut self, msg: DistMessage) -> Result<Vec<u8>, DistError> {
         // Guard: check that the message's required dflag was negotiated.
-        if let Some(required) = dflag_required(&msg)
+        if let Some(required) = msg.required_dflag()
             && !self.negotiated_flags.contains(required)
         {
             return Err(DistError::FeatureNotNegotiated { flag: required });
@@ -1364,18 +1364,6 @@ fn encode_one_spawn_opt(opt: SpawnOption) -> Term {
             encode_u64_as_term(n),
         ]),
         SpawnOption::Other(t) => t,
-    }
-}
-
-/// Return the dflag that a given message requires, or `None` if no
-/// dflag-gating applies.
-///
-/// Used in [`Connection::send`] to reject encode attempts when the
-/// necessary capability was not negotiated during the handshake.
-fn dflag_required(msg: &DistMessage) -> Option<DFlag> {
-    match msg {
-        DistMessage::SpawnRequest { .. } | DistMessage::SpawnReply { .. } => Some(DFlag::Spawn),
-        _ => None,
     }
 }
 

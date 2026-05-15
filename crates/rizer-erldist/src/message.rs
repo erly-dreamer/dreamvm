@@ -8,6 +8,8 @@
 use rizer_etf::Term;
 use rizer_symbols::{Atom, Pid, Ref};
 
+use crate::DFlag;
+
 /// An option element in a `SPAWN_REQUEST` Opts list.
 ///
 /// OTP encodes spawn options as a proper list; each element is either a
@@ -36,20 +38,20 @@ pub enum SpawnOption {
 
 /// Flags carried in a `SPAWN_REPLY` / `SPAWN_REPLY_TT` control tuple.
 ///
-/// `raw_flags` is the full u64 received from the wire.  Bits 0 and 1 are
-/// named (`link_setup`, `monitor_setup`); the rest are stored opaquely so
-/// future OTP versions that set higher bits round-trip cleanly.
-///
-/// Reference: `erts/emulator/beam/dist.h:185-186`.
+/// Bits 0 and 1 are named (`link_setup`, `monitor_setup`) per
+/// `erts/emulator/beam/dist.h:185-186`. Bits 2+ are stored opaquely in
+/// `reserved` so future OTP versions that set higher bits round-trip
+/// cleanly. Two `SpawnReplyFlags` values compare equal iff every named
+/// bit AND the opaque tail agree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SpawnReplyFlags {
     /// Bit 0: a link between the spawned and requesting process was set up.
     pub link_setup: bool,
     /// Bit 1: a monitor from the requesting process was set up.
     pub monitor_setup: bool,
-    /// The full u64 as received / to emit; bits 0-1 are overwritten on
-    /// encode with the values from `link_setup` / `monitor_setup`.
-    pub raw_flags: u64,
+    /// Bits 2 and higher of the wire flag word, opaque to v0.1. The low
+    /// two bits of this field are always zero.
+    pub reserved: u64,
 }
 
 impl SpawnReplyFlags {
@@ -58,13 +60,13 @@ impl SpawnReplyFlags {
         SpawnReplyFlags {
             link_setup: (raw & 0x1) != 0,
             monitor_setup: (raw & 0x2) != 0,
-            raw_flags: raw,
+            reserved: raw & !0x3,
         }
     }
 
-    /// Encode back to a u64, forcing bits 0-1 from the named fields.
+    /// Encode back to a u64.
     pub fn to_raw(self) -> u64 {
-        (self.raw_flags & !0x3) | (self.link_setup as u64) | ((self.monitor_setup as u64) << 1)
+        self.reserved | (self.link_setup as u64) | ((self.monitor_setup as u64) << 1)
     }
 }
 
@@ -382,4 +384,20 @@ pub enum DistMessage {
         /// Trace token, present when op 32 (`_TT`) is in use.
         trace_token: Option<Term>,
     },
+}
+
+impl DistMessage {
+    /// The dflag whose negotiation this message requires, or `None` if
+    /// the message does not depend on any optional capability.
+    ///
+    /// Used by adapter `send` implementations to reject encode attempts
+    /// when the necessary capability was not negotiated during the
+    /// handshake. Tool builders writing alternative adapters check this
+    /// before calling the encoder.
+    pub fn required_dflag(&self) -> Option<DFlag> {
+        match self {
+            DistMessage::SpawnRequest { .. } | DistMessage::SpawnReply { .. } => Some(DFlag::Spawn),
+            _ => None,
+        }
+    }
 }
