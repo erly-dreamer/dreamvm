@@ -125,6 +125,42 @@ table:
   blocking; the project-probe fixture's purpose (test layout
   detection) is unaffected by the stale Gleam stdlib.
 
+- **Foundation buildout (scope landed, implementation queued).**
+  Twelve scope-doc changes recorded the full dist / cluster /
+  node foundation end-to-end: eight new crates anticipated
+  (`rizer-anchor`, `rizer-dist-pool`, `rizer-cluster-strategy`,
+  `rizer-cluster-fanout`, `rizer-erldist-tls-blocking`,
+  `rizer-node`, `rizer-erl-rewrite`, plus the `rizer_companion`
+  Erlang library) and four existing crates widened in place
+  (`rizer-erldist`, `rizer-erldist-blocking`, `rizer-rpc`,
+  `rizer-cluster`). Pre-1.0 widening; no version bumps. Per-
+  crate detail in `docs/crates/<name>.md`. Implementation runs
+  in four waves behind the current *Now*:
+
+  - **Wave 1: Foundation hardening.** Catch up the four
+    widened crates whose scope grew past their code -- atom
+    cache + SPAWN opcodes in `rizer-erldist`; acceptor +
+    lifecycle stream + backpressure + clock source + health
+    check + stats in `rizer-erldist-blocking`; `erpc_call` +
+    `server_call` + cancel in `rizer-rpc`.
+  - **Wave 2: Connection orchestration.** `rizer-anchor`
+    (single-crate lifecycle per ADR 0017's "split when the seam
+    is load-bearing"), `rizer-dist-pool` (generic over
+    `Adapter` so plaintext + TLS reuse; sequential fan-out at
+    v0.1, parallel earned by benchmark), `rizer-cluster-
+    strategy`. The companion library ships alongside anchor as
+    its peer-side dependency. With anchor + pool in place,
+    `rizer-cluster`'s `ets::first_keys` + Session-level codec
+    delegation land too.
+  - **Wave 3: Multi-node + TLS.** `rizer-cluster-fanout`
+    (composes pool + cluster) and `rizer-erldist-tls-blocking`
+    (sibling of plaintext, same `Adapter` trait).
+    `rizer-erl-rewrite` can land in parallel; no dist-tier
+    dependency.
+  - **Wave 4: Node participation.** `rizer-node` (Mode B
+    hidden + Mode C visible with honest-stub global).
+    Heaviest single piece; benefits from earlier waves first.
+
 ## Eventually
 
 Phases 7-11 of `docs/design/02-roadmap.md`. Detail there, not
@@ -229,6 +265,15 @@ runs.
   Earns its place when the boundary is settled; add to
   roadmap at-a-glance as `candidate` once the scope is named.
 
+- **Foundation-buildout open questions.** Three load-bearing
+  ones live in the new scope docs: `rizer-node` Mode C
+  concurrency model when `SpawnHandler` is long-running
+  (dedicated executor / per-peer task / block read loop);
+  `rizer-dist-pool` parallel fan-out trigger (which workload
+  makes the benchmark fair); and `rizer_companion`
+  deployment story (rebar3 dep / `mix.exs` dep / raw `.beam` --
+  three options documented, pick at first consumer).
+
 Crate-specific open questions live in the *Open questions*
 section of each crate's scope doc under `docs/crates/`. Pull
 the relevant scope doc when working on that crate; the
@@ -236,4 +281,21 @@ questions are not duplicated here.
 
 ## Recent discoveries
 
-(empty)
+- Foundation-tier scope docs landed (see *Up next* foundation-
+  buildout entry for the full enumeration). Captured here for
+  the loop step; routed to *Up next* + per-crate scope docs.
+- Atom cache (`DFLAG_DIST_HDR_ATOM_CACHE`) per-direction
+  unidirectional state confirmed against OTP source
+  (`erts/emulator/beam/external.c:347-448`, prime-2039 hash
+  distribution); planned wire-format shape matches.
+- `rizer-node` Mode C global participation chosen as
+  `HonestStub`: respond to `init_connect` with immediate
+  `in_sync` claiming zero names, drop subsequent phases
+  silently. Full `global` participation is a separate future
+  undertaking.
+- `rizer_companion` introduces a new artifact type to the
+  repo: an Erlang library, not a Rust crate. Lives at
+  `companion/rizer_companion/`. Required for `rizer-anchor`'s
+  cleanup-on-disconnect AND for `rizer-cluster`'s
+  `ets::first_keys` (key iteration peer-side without
+  dragging the table over the wire).
