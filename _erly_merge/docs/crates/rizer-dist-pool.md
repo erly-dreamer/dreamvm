@@ -1,0 +1,540 @@
+# rizer-dist-pool
+
+Status: ready (v0.1)
+Release: v0.1
+Layer: 6 (same-layer DAG with `rizer-cluster` per ADR 0009;
+depends on `rizer-symbols`, `rizer-erldist`,
+`rizer-erldist-blocking`)
+Peer-OTP: inherits from `rizer-erldist-blocking`
+
+## What this crate is
+
+A connection pool for `rizer-erldist-blocking::DistConnection`
+(and the future TLS sibling) keyed by `NodeName`. Owns the per-
+peer connection lifecycle, the reconnect policy, lifecycle
+event emission, and a fan-out primitive that runs a per-node
+operation across every currently-healthy peer with per-target
+failure isolation.
+
+This is the gap a long-lived multi-peer consumer hits as soon
+as the single-connection `DistConnection` returned by
+`rizer-erldist-blocking::connect` is not enough: a tool talking
+to a cluster needs to maintain N connections, react to peers
+dropping out, retry on a sensible cadence, and broadcast a
+query across the survivors. None of that lives in the adapter
+(by design -- "Reconnection / retry policy" is permanently out
+of scope there) and none of it lives in `rizer-cluster` (whose
+job is the typed RPC verbs over a single `Adapter`). This crate
+is the missing connective tissue.
+
+Shape: blocking and tick-driven. The pool spawns no threads;
+the consumer drives state via `tick(timeout)` from whichever
+thread they prefer, the same shape `DistConnection::poll` uses
+one layer down. Lifecycle changes surface as `PoolEvent`
+values pulled out of the same `tick` call, so the consumer can
+weave pool events into a single event loop alongside other
+sources (anchor cleanup, health monitors, application timers).
+Generic over `rizer_erldist::Adapter` so the same pool wraps
+the plaintext adapter today and the TLS adapter the moment its
+sibling crate lands.
+
+## Scope
+
+A `Pool<A>` value generic over the sans-io `Adapter` trait, a
+`PoolConfig` for reconnect + tick + event-buffer parameters, a
+`PoolEvent` stream describing lifecycle transitions, a
+fan-out primitive that runs a closure against every healthy
+peer with per-target failure isolation, and a small set of
+typed errors.
+
+### Public surface
+
+```text
+pub struct Pool<A: rizer_erldist::Adapter> { /* opaque */ }
+
+pub struct PoolConfig {
+    pub reconnect: ReconnectPolicy,
+    pub tick_interval: Duration,
+    pub max_pending_events: usize,
+}
+
+pub enum ReconnectPolicy {
+    None,
+    FixedDelay {
+        delay: Duration,
+        max_attempts: Option<u32>,
+    },
+    ExponentialBackoff {
+        initial: Duration,
+        max: Duration,
+        multiplier: f32,                // typically 2.0
+        jitter_fraction: f32,           // 0.0..1.0
+        max_attempts: Option<u32>,      // None = forever
+    },
+}
+
+pub enum PoolEvent {
+    PeerUp { node: NodeName, at: Instant },
+    PeerDown { node: NodeName, reason: PeerDownReason, at: Instant },
+    ReconnectAttempt { node: NodeName, attempt: u32, at: Instant },
+    ReconnectFailed { node: NodeName, attempt: u32, error: String, at: Instant },
+    ReconnectGaveUp { node: NodeName, attempts: u32, at: Instant },
+}
+
+pub enum PeerDownReason {
+    PeerNotResponding,    // tick deadline exceeded
+    Closed,               // peer closed cleanly
+    AdapterError(String), // any other adapter-side error
+}
+
+impl<A: rizer_erldist::Adapter> Pool<A> {
+    pub fn with_connector<F>(config: PoolConfig, connector: F) -> Self
+    where F: FnMut(&NodeName) -> Result<A, ConnectError> + 'static;
+
+    pub fn get(&mut self, node: &NodeName) -> Option<&mut A>;
+    pub fn get_or_connect(&mut self, node: &NodeName) -> Result<&mut A, PoolError>;
+
+    pub fn add_peer(&mut self, node: NodeName);
+    pub fn remove_peer(&mut self, node: &NodeName);
+
+    pub fn tick(&mut self, timeout: Duration) -> Vec<PoolEvent>;
+
+    pub fn fan_out<F, R, E>(&mut self, op: F) -> FanOutResult<R, E>
+    where F: FnMut(&NodeName, &mut A) -> Result<R, E>;
+
+    pub fn peers(&self) -> Vec<PeerSnapshot>;
+    pub fn healthy_count(&self) -> usize;
+    pub fn poll_events(&mut self) -> Vec<PoolEvent>;
+}
+
+pub struct FanOutResult<R, E> {
+    pub successes: Vec<(NodeName, R)>,
+    pub failures: Vec<(NodeName, E)>,
+}
+
+pub struct PeerSnapshot {
+    pub node: NodeName,
+    pub state: PeerState,
+    pub connected_at: Option<Instant>,
+    pub failure_count: u32,
+}
+
+pub enum PeerState {
+    Connecting,
+    Up,
+    Reconnecting { attempt: u32, next_try_at: Instant },
+    Failed { since: Instant, last_error: String },
+}
+
+pub enum PoolError {
+    NoSuchPeer { node: NodeName },
+    Connect { source: ConnectError },
+    Timeout,
+}
+
+pub enum ConnectError {
+    Underlying(String),
+}
+```
+
+### Connector closure (not a trait)
+
+`Pool::with_connector` takes a boxed `FnMut(&NodeName) ->
+Result<A, ConnectError>`. Each `Adapter` implementation has a
+different config story -- the plaintext adapter wants a cookie,
+`ConnectOptions`, a `HandshakeIdentity`; a future TLS adapter
+adds certificate roots, SNI, and mTLS knobs; an async adapter
+adds a runtime handle. Threading every adapter's config into
+`PoolConfig` would either leak adapter-specific knobs into the
+pool's surface or force a lowest-common-denominator config that
+no adapter is happy with. A closure captures whatever the
+consumer needs and presents a uniform "given a `NodeName`,
+return an adapter" surface to the pool.
+
+The trade-off: the closure's return type wraps the adapter's
+own connect error as a `String` inside `ConnectError::
+Underlying`. Pool-level diagnostics carry the stringified
+detail; consumers that need the typed error keep their own
+copy in the closure's environment. See Open question 4 for the
+trigger to revisit.
+
+### `get` / `get_or_connect`
+
+`get(&NodeName)` returns the live adapter only if the peer is
+currently `Up`. Other states (`Connecting`, `Reconnecting`,
+`Failed`) return `None`; the consumer chooses whether to wait,
+skip, or retry.
+
+`get_or_connect(&NodeName)` is the blocking variant: if the
+peer is not yet known to the pool, register it and call the
+connector synchronously; if the peer is `Up`, return its
+adapter; otherwise drive `tick` internally until the peer is
+`Up`, the configured reconnect attempts are exhausted, or the
+internal deadline elapses. The deadline matches the connector's
+own timeout knob (the pool does not impose a second one). For
+an event-loop-shaped consumer (the explorer, a cluster
+controller), `get` plus `add_peer` plus `tick` is the natural
+pattern; `get_or_connect` is for one-shot tools.
+
+### `add_peer` / `remove_peer`
+
+`add_peer(NodeName)` registers a peer the pool should manage;
+the actual connect attempt fires on the next `tick`. Idempotent.
+`remove_peer(&NodeName)` shuts the connection down (if any) and
+forgets the peer; no further reconnects are attempted. Both
+operations emit `PoolEvent`s on the next `tick` so the
+consumer's event loop observes the transition.
+
+### `tick`
+
+The drive loop. In one call, `tick(timeout)`:
+
+1. For each peer in `Connecting` state with an elapsed deadline,
+   invokes the connector. On success transitions to `Up` and
+   queues a `PeerUp` event; on failure transitions to
+   `Reconnecting` (per the `ReconnectPolicy`) or `Failed` and
+   queues `ReconnectFailed` / `ReconnectGaveUp` accordingly.
+2. For each peer in `Reconnecting` state whose `next_try_at`
+   has elapsed, queues a `ReconnectAttempt` event and invokes
+   the connector.
+3. For each peer in `Up` state, drives the underlying adapter's
+   `poll` for a slice of the remaining timeout, draining its
+   `DistEvent`s into the pool's lifecycle bookkeeping. An
+   adapter returning `Err` transitions the peer to `Failed`
+   and queues a `PeerDown` event with the typed reason.
+4. Returns the drained `PoolEvent`s.
+
+`tick_interval` is the maximum slice the pool gives any single
+adapter's `poll` call within one `tick` call. Setting it short
+keeps the per-peer fairness tight; setting it long reduces
+syscall overhead. The default targets cluster-scale usage
+(~10 peers, ~100 ms intervals).
+
+The pool does not spawn threads internally. Consumers wanting
+concurrent ticking across peers wrap with their own threading
+shim; the typical case (one event loop, dozens of peers) is
+served by the sequential shape.
+
+### `fan_out`
+
+Runs `op(node, adapter)` against every peer currently in `Up`
+state, collecting per-peer outcomes into `FanOutResult`. Per-
+target failure isolation is the load-bearing property: a
+misbehaving peer (slow, disconnected mid-call, returning an
+adapter error) must not block calls to other peers. The v0.1
+implementation iterates peers sequentially -- one call at a
+time, in `NodeName` order. A peer that returns `Err` is
+recorded in `failures`; the loop continues to the next peer.
+
+A peer whose adapter errors during the fan-out call transitions
+to `Failed` and emits a `PeerDown` event (drained on the next
+`tick`). This means a fan-out call across a partly-broken
+cluster both surfaces the per-peer failures *and* drives the
+pool's lifecycle bookkeeping forward.
+
+Sequential execution at v0.1 is a correctness-first choice;
+parallel fan-out is benchmark-earned future work (see Out of
+scope / Deferred and Open question 1).
+
+### `peers` / `healthy_count` / `poll_events`
+
+Observability surface. `peers()` returns a snapshot of every
+known peer's state for dashboards and diagnostics.
+`healthy_count()` is the quick "are we alive enough to make
+progress" probe. `poll_events()` is the alternative to taking
+events out of `tick`'s return value for consumers that want to
+drain events from a different code path.
+
+## Out of scope
+
+### Out of domain
+
+Permanent, principled scope cuts. A future release of this
+crate does not pick these up.
+
+- **Peer discovery.** Knowing which `NodeName`s to add to the
+  pool is `rizer-cluster-strategy`'s job (a focused crate
+  with clear shape; ships when its scope doc lands). The pool
+  trusts the consumer to call `add_peer` with the right set.
+- **Anchor management.** The consumer owns whatever anchors
+  (process registration, monitor refs, trace ports) it
+  installed on a peer. When the pool emits `PeerDown`, the
+  consumer is responsible for re-installing anchors on
+  reconnect. The pool does not know what an anchor is; it
+  emits the lifecycle event and lets the consumer react.
+- **Async runtimes.** `tokio`, `async-std`, `mio` are banned
+  in this layer the same way they are banned in the underlying
+  adapter. A future `rizer-dist-pool-tokio` (or an async-aware
+  fork sharing the codec / types) is a sibling crate; this one
+  stays blocking and generic-over-`Adapter`.
+- **Salsa.** The pool is not a query system; it is a
+  connection container. A `rizer-dist-pool-salsa` adapter
+  crate would be a focused crate if one is ever earned, but
+  the lifecycle-event shape does not obviously want
+  incrementalisation.
+- **Logging.** The pool emits typed `PoolEvent`s; the consumer
+  decides whether to log them, count them, or surface them in
+  a UI.
+- **Load balancing for a single operation.** "Pick one healthy
+  peer to run this query against" is a different abstraction
+  from "run this query against every healthy peer." A
+  consumer that wants random / round-robin / sticky selection
+  builds it on top of `peers` + `get`; baking a policy in
+  here would force every consumer into the same choice.
+- **Cluster-membership coordination.** Quorum reads, leader
+  election, gossip protocols, partition handling. Those are
+  `rizer-cluster-fanout` or a higher-layer cluster-control
+  crate; the pool is the connection substrate they would
+  build atop.
+- **DoS hardening.** Inherits the protocol crates' trust model
+  (authenticated peers). The pool itself trusts the connector
+  closure and the consumer's `add_peer` calls.
+
+### Deferred (with engineering reason)
+
+- **Parallel fan-out execution.** Tool-builder test: a tool
+  fanning a query across hundreds of peers would expect the
+  per-peer calls to overlap rather than serialise. Engineering
+  reason: parallel execution requires either thread-per-call
+  (with the lifecycle complexity of cancellation, joining,
+  and panic isolation across N threads per call) or a
+  multiplexing event-loop reshape of the pool (which would
+  rewrite the tick model the rest of the surface is built
+  around). Neither is the right v0.1 work without a workload
+  showing it pays. Deferred-with-trigger per ADR 0015: lands
+  when a benchmark demonstrates fan-out latency dominates a
+  measurable workload. The sequential shape is correct;
+  parallelism is an optimisation that earns its complexity.
+
+## Definition of done for v0.1
+
+- The full public surface implemented per the scope above. No
+  `unsafe`, no `panic!` on user input, no `unwrap` outside
+  tests.
+- `ReconnectPolicy` honoured end-to-end: `FixedDelay` fires
+  reconnects at the configured cadence; `ExponentialBackoff`
+  scales delays with jitter and respects `max_attempts`;
+  `None` transitions straight to `Failed` on first error and
+  emits `ReconnectGaveUp` immediately.
+- `PoolEvent` emission ordered consistently with the state
+  transitions (`PeerUp` after a successful `Up` transition;
+  `PeerDown` before any subsequent `ReconnectAttempt`).
+- `PeerDownReason::PeerNotResponding` propagates from the
+  underlying adapter's `PeerNotResponding` error, distinct
+  from `Closed` and `AdapterError`.
+- `fan_out` per-target failure isolation: a failing peer
+  records in `failures` and does not interrupt subsequent
+  peers; an erroring peer transitions to `Failed` and emits
+  `PeerDown` on the next `tick`.
+- Layer 6 entry in `crates/xtask/src/main.rs::layer_map`
+  (depends on `rizer-symbols`, `rizer-erldist`,
+  `rizer-erldist-blocking`). All five gates green:
+  `cargo build --workspace`, `cargo clippy --workspace
+  --all-targets -- -D warnings`, `cargo test --workspace`,
+  `cargo fmt --check --all`, `cargo xtask check-layers`.
+- Real-OTP integration test at
+  `crates/rizer-dist-pool/tests/realotp.rs`: `#[ignore]`-gated;
+  spins up two OTP nodes via `OtpFixture`, builds a pool
+  connected to both, brings one node down, asserts
+  `PeerDown` plus `ReconnectAttempt` events, brings it back,
+  asserts `PeerUp`, runs a fan-out and verifies the down peer
+  is skipped while the up peer succeeds.
+- Mock-connector unit tests exercising state-machine
+  transitions, reconnect timing, `PoolEvent` emission order,
+  and fan-out failure isolation without real I/O.
+- Scope-doc Status set to `ready` (Release: v0.1) and the
+  per-crate at-a-glance row in `02-roadmap.md` updated.
+
+## Trust model
+
+Inherited per-tier:
+
+- The pool trusts the **connector closure** to produce a valid
+  `A: Adapter` for a given `NodeName`. The closure embodies
+  whatever auth the underlying adapter expects (cookies, TLS
+  certs); the pool does not see those credentials.
+- The pool trusts the **underlying adapter's** per-peer trust
+  model -- for `rizer-erldist-blocking` that is cookie auth.
+  An authenticated peer's protocol claims (identity, framing)
+  flow through unchanged.
+- The pool trusts the **consumer's `add_peer` calls** to name
+  peers the consumer wants the pool to manage. The pool does
+  not authenticate the `NodeName` itself; that responsibility
+  is upstream.
+
+Same-access caveat applies: a consumer attacking themselves
+(passing a malicious closure, registering hostile peers) is
+out of scope.
+
+## Test strategy
+
+- **Unit tests against an in-process mock connector.** A
+  `tests/mock_connector.rs` helper supplies scripted
+  `MockAdapter`s (via `rizer_otp_harness::mock::MockAdapter`)
+  to the pool: one script per scenario. Coverage:
+  - State-machine transitions: `Connecting -> Up`,
+    `Up -> Reconnecting -> Up`, `Connecting -> Reconnecting
+    -> Failed -> ReconnectGaveUp`.
+  - Reconnect timing under each `ReconnectPolicy` variant
+    (using a short tick interval and short delays so tests
+    run sub-second).
+  - `PoolEvent` emission order across each transition.
+  - `fan_out` failure isolation: a `MockAdapter` configured
+    to return `Err` on `send` records in `failures` while
+    other peers' calls succeed.
+  - `PeerDownReason` discrimination:
+    `MockAdapter::dropping_after_send` produces
+    `PeerNotResponding` vs `Closed` vs `AdapterError`
+    depending on the underlying error variant.
+  - `get_or_connect` blocking behaviour: returns once the
+    peer transitions to `Up`, returns `Err(PoolError::
+    Connect)` after `ReconnectGaveUp`, returns
+    `Err(PoolError::Timeout)` if the internal deadline
+    elapses.
+- **Real-OTP integration test (ADR 0016 adapter posture).**
+  `tests/realotp.rs` -- `#[ignore]` by default. Starts two
+  real `erl` nodes via the shared `OtpFixture`, builds a
+  pool with the plaintext connector, exercises:
+  - `tick` brings both peers to `Up`; `PeerUp` events fire.
+  - Killing one peer surfaces `PeerDown` with
+    `PeerNotResponding` (after `net_ticktime`); subsequent
+    `ReconnectAttempt` events fire on the configured cadence.
+  - `fan_out` issues a small RPC against both peers when
+    healthy; against one peer when the other is down. The
+    down peer's failure does not interrupt the up peer's
+    call.
+  - Bringing the killed peer back triggers `PeerUp`.
+  The test owns the daemon and node lifecycles via RAII
+  guards mirroring `rizer-erldist-blocking::tests::realotp`.
+- **No oracle file.** Per ADR 0016, adapter crates do not
+  commit oracle TOMLs; the integration test is the live
+  differential. The wire-format truth lives in
+  `rizer-erldist`.
+- **Benchmarks.** Deferred-with-trigger per ADR 0015. Land
+  when a fan-out workload surfaces parallelism as a
+  measurable need; the same benchmark unblocks the
+  parallel-fan-out deferred entry.
+
+## Performance budget
+
+"Don't be embarrassing." Per-call overhead is dominated by the
+underlying adapter round trip plus the pool's bookkeeping
+(state map lookup, event queue push); the pool's own work is
+microseconds per call. The sequential-fan-out trade-off is
+explicit: fan-out latency is the *sum* of per-peer round trips
+plus the pool's per-peer overhead. For an N-peer cluster with
+M-millisecond round trips, a fan-out call takes ~N*M
+milliseconds. Consumers with workloads where that latency
+matters block on the deferred parallel-fan-out work.
+
+Benchmarks deferred-with-trigger per ADR 0015 (see Test
+strategy). The pool is not in any hot loop today; the
+explorer-style cluster tools that drive it issue tens to
+hundreds of pool operations per session, not thousands per
+second.
+
+## Runtime stance
+
+Blocking, sans-runtime, generic over `Adapter`. No async, no
+`tokio` / `async-std` / `mio`. No salsa. No logging. The pool
+itself spawns no threads; the consumer drives via `tick`.
+
+`Pool<A>: Send` if `A: Send` (the typical case --
+`DistConnection` is `Send`). `Pool<A>: !Sync`: concurrent
+`get` and `tick` from two threads would race on the internal
+state map, and the per-peer write coalescing inside each
+adapter's `send` is not Sync either. Consumers wanting
+concurrent access wrap with their own `Mutex<Pool<A>>` or
+build a thread-per-pool shim.
+
+The boxed connector closure is `FnMut + 'static`; the `'static`
+bound lets the pool hold the closure across its own lifetime
+and across thread moves (when `A: Send`).
+
+## Open questions
+
+These are deferred design decisions, each with a concrete
+trigger for revisiting.
+
+1. **Parallel fan-out.** Deferred. Trigger: a benchmark shows
+   fan-out latency dominates a measurable workload. The
+   reshape touches `tick`'s scheduling model; not free.
+2. **Per-peer cookies / options inside the pool.** Today the
+   connector closure owns the entire per-peer config. If
+   multiple cookies / handshake identities / TLS configs
+   need to cross a single pool, a richer API (a
+   `PoolConnector` trait carrying a per-peer config method)
+   would help. Trigger: a consumer surfaces the use case.
+3. **Connection-level health probes beyond tick keepalive.**
+   The adapter's tick is the only liveness signal today.
+   Periodic `erlang:node()` (or similar) calls would catch
+   "tick-passing but otherwise wedged" peers. Trigger: a
+   consumer surfaces flaky-but-tick-passing connections.
+4. **Closure connector vs typed `PoolConnector` trait.** The
+   closure shape is the right v0.1 choice (one adapter to
+   wire; closure captures the config). When the second
+   adapter (TLS, async, whatever lands first) materialises,
+   the right refactor is likely a typed trait with an
+   associated config type. Trigger: the second adapter
+   crate lands and a real consumer pools both.
+5. **Bounded vs unbounded `pending_events`.** `PoolConfig::
+   max_pending_events` is a hard cap; events past the cap
+   are dropped (oldest-first). A consumer that wants
+   guaranteed delivery wraps the pool with their own
+   forwarding loop. Trigger: a consumer surfaces a need for
+   ordered, lossless event delivery (most likely candidate
+   is a remote audit-log target).
+6. **Connector retry semantics.** A connector closure that
+   takes seconds to return blocks the `tick` slice it runs
+   in. Today the consumer chooses a fast-failing connector
+   (with internal timeouts). Trigger: a consumer surfaces a
+   connector whose own latency profile is awkward.
+
+## Notes on design choices
+
+Four load-bearing decisions, surfaced because the alternatives
+are tempting:
+
+- **Closure-based connector, not a typed `PoolConnector`
+  trait.** The closure captures whatever per-adapter config
+  the consumer needs without forcing every adapter's config
+  knobs into `PoolConfig`. The cost is the stringified error
+  in `ConnectError::Underlying`; the benefit is generality
+  across adapter shapes that don't yet exist (TLS, async).
+  Open question 4 names the refactor trigger.
+- **Tick-driven, no internal threads.** Matches the underlying
+  blocking adapter; the consumer owns the threading model.
+  A thread-per-peer shape inside the pool would force a
+  threading choice on every consumer plus shutdown / panic-
+  handling complexity that does not earn its keep at this
+  layer. Consumers that want a thread wrap the `tick` loop
+  themselves in five lines.
+- **Sequential fan-out at v0.1.** Correctness first. Per-
+  target failure isolation is the load-bearing property; that
+  is achieved in the sequential shape without the cancellation-
+  and-panic-isolation complexity that parallel execution
+  brings. Parallel fan-out is benchmark-earned future work,
+  not a v0.1 cut.
+- **`PoolEvent` over callbacks.** Events compose with other
+  event sources (anchor cleanup, health monitors, application
+  timers) into a single consumer event loop. Callbacks would
+  invert control and tie the pool to the consumer's threading
+  model; the event shape stays neutral.
+
+## Notes on shape
+
+The pool's design borrows from the OTP `net_kernel` /
+`dist_util` pattern of "one process per connection, owning
+the lifecycle, emitting messages on transitions" without
+adopting the BEAM-process / message-passing mechanism itself.
+The `tick`-plus-events shape is the sans-process equivalent:
+the pool is the lifecycle-owning value, and `PoolEvent`s are
+the messages it would emit if it were a process. Consumers
+that want gen_server-shaped wrapping over a pool build a
+small process around it; the toolbox primitive stays neutral.
+
+The `(NodeName, Adapter)` map is the canonical cluster-pool
+shape across the BEAM ecosystem; this crate is rizer's
+expression of it for tool builders writing the next generation
+of cluster tools (explorers, deployment systems, observability
+agents) in Rust.
