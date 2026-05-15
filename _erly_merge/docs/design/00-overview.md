@@ -49,6 +49,48 @@ Code may be borrowed from diarizer as a starting point. The two
 repos are not coupled; they are free to evolve independently and
 will diverge.
 
+## Future direction: `erly-` / `rizer-` split
+
+The foundation crates currently ship under the `rizer-` prefix,
+but their audience spans two roles:
+
+- **Generic BEAM building blocks.** Usable by anyone building a
+  Rust-side OTP-connected system: distributed caches,
+  orchestration controllers, observability daemons, Rust-side
+  OTP-equivalent applications. The dist protocol stack, RPC
+  primitives, node participation, connection pool, discovery,
+  anchor lifecycle primitive, cluster introspection toolkit,
+  fan-out -- all domain-agnostic.
+- **rizer / analysis-specific.** Static analysers, coverage
+  live-control, language-server backends, deployment systems,
+  forensic tools. These compose the generic building blocks with
+  analysis-specific machinery.
+
+The eventual direction is to split these into two crate
+families: generic building blocks become `erly-` prefixed
+crates; rizer / analysis-specific machinery stays `rizer-`. The
+exact split (which crates go which way) and the work to rename
+and restructure are out of scope for the current foundation
+buildout. The decision is named here because it influences
+design choices today.
+
+**When in doubt, lean generic.** A design that could go either
+generic-building-block-shaped or analysis-specific-shaped should
+prefer the generic shape. The future split is cheaper if the
+generic-side crates already have a shape that doesn't depend on
+analysis use cases. Recent foundation-buildout work
+(`rizer-anchor`, `rizer-dist-pool`, `rizer-cluster-strategy`,
+`rizer-erldist*`, `rizer-rpc`, `rizer-node`,
+`rizer-cluster-fanout`, and others) was scoped this way -- these
+crates are positioned to become `erly-*` when the time comes,
+without rework.
+
+Forward-looking framing, not a commitment to timing. Pre-1.0,
+renames are cheap; the rename will happen when a clear forcing
+function appears -- a real external consumer of the generic
+side, or a clear demarcation validated through the analysis
+side.
+
 ## Tiers
 
 The tier numbering is conventional. New tiers may be added; the
