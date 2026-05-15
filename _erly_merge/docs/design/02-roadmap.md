@@ -59,6 +59,80 @@ applicable), and the performance budget is met. This is mindset,
 not tooling. The next phase starts when the previous phase's
 crates are actually used by something real and stand up.
 
+## Foundation buildout (cross-phase)
+
+A directed "fully build out the foundations" wave that brings
+forward work which was implicitly phase 5+ and widens four
+existing foundation crates beyond their original narrow scope.
+The buildout does not fit a single phase number: it crosses
+layers 3 through 7 and touches the protocol stack
+(phase 3 / 4), the cluster tier (phase 5), and the source-
+rewriter tier (phase 6). It is tracked here as a cross-phase
+effort rather than renumbered into a new phase, since the
+existing phase scaffolding still describes where each crate
+sits in the dependency graph.
+
+Eight new crates land as part of the buildout:
+`rizer-anchor`, `rizer-dist-pool`, `rizer-cluster-strategy`,
+`rizer-cluster-fanout`, `rizer-erldist-tls-blocking`,
+`rizer-node`, `rizer-erl-rewrite`, plus the peer-side Erlang
+library `rizer_companion` that backs `rizer-anchor` and gives
+`rizer-cluster` the ETS-key helpers it needs to lift the
+`ets::first_keys` deferral. Four existing crates --
+`rizer-erldist`, `rizer-erldist-blocking`, `rizer-rpc`,
+`rizer-cluster` -- widen their declared scope. Each was
+`ready (v0.1)` under its previous narrower domain; the
+already-shipped surface remains in tree, but the at-a-glance
+table flips Status to `anticipated (widened scope)` until the
+new work catches up to the wider declared domain. Per
+project discipline this is not framed as a version bump: pre-
+1.0, scope is declared by the live scope doc and shipped
+against; the previously declared narrow domain stops being a
+release contract the moment the wider scope doc lands.
+
+The buildout proceeds in four waves, sequenced by dependency
+order rather than priority:
+
+- **Wave 1.** Fill out `rizer-erldist`, `rizer-erldist-blocking`,
+  and `rizer-rpc` against their widened scope. `rizer-erldist`
+  gains the atom-cache machinery (DFLAG_DIST_HDR_ATOM_CACHE),
+  the SPAWN family (DFLAG_SPAWN), per-phase typed handshake
+  errors, and concurrent in-flight RPC verification.
+  `rizer-erldist-blocking` gains the acceptor flow (the
+  `DistListener` half of the adapter), the
+  `DistConnectionEvent` lifecycle stream, proactive
+  backpressure, a `ClockSource` trait, `health_check`, and
+  `DistConnectionStats`. `rizer-rpc` gains `erpc_call` (over
+  SPAWN_REQUEST), `server_call`, the direct
+  `gen_server_call` shape, and cancellation. Nothing
+  downstream moves before Wave 1 is solid; the rest of the
+  buildout sits on these.
+- **Wave 2.** `rizer-anchor` (and its peer-side dep
+  `rizer_companion`), `rizer-dist-pool`, and
+  `rizer-cluster-strategy` land together. The companion
+  library also unblocks `rizer-cluster`'s `ets::first_keys`
+  helper (previously deferred for lack of a peer-side
+  primitive) and the `Session` delegation to the net-kernel
+  / global codecs that the widened cluster scope declares.
+- **Wave 3.** `rizer-cluster-fanout` composes the pool +
+  strategy + cluster pieces into multi-node fan-out with per-
+  target failure isolation. `rizer-erldist-tls-blocking`
+  ships rustls-backed TLS dist as the sibling of the
+  plaintext blocking adapter. `rizer-erl-rewrite` lands as
+  the AST-rewriter framework (desugar, renumber, instrument,
+  uninstrument passes) over `rizer-erl-ast` forms.
+- **Wave 4.** `rizer-node` brings Mode B (peer-only node
+  participation) and Mode C (full listener + peer registry +
+  mailbox + process registry), built on the pool, strategy,
+  fanout, and the widened erldist-blocking acceptor flow.
+
+`rizer-cluster` is the phase-5 forcing function for the
+foundation stack; the buildout is what makes the full
+phase-5 surface real. The previous narrower v0.1 was
+sufficient for the explorer plateau; the widened scope is
+what tool builders writing pool-aware, multi-node, or
+node-participating tooling expect to find in the toolbox.
+
 ## Phase 0 -- bootstrap (DONE)
 
 Workspace skeleton, layer enforcement, ADRs, stewardship, design
@@ -317,6 +391,22 @@ in the validation app below, so the two are useful as a pair.
 **Async adapters deferred** until a consumer (say, an LSP-like
 server that wants many connections) demands them.
 
+### `rizer-erldist-tls-blocking`
+
+TLS-dist sibling of `rizer-erldist-blocking`, layered on
+`rustls`. Same adapter shape as the plaintext blocking
+adapter; differs only in the transport layer. Lands as part
+of the foundation-buildout effort (cross-phase section at
+the top of this doc); separate from the plaintext adapter so
+consumers that do not need TLS do not pay the `rustls`
+dependency.
+
+**Depends on:** `rizer-erldist`, `rustls`.
+
+**Consumer profile:** tool builders connecting to TLS-dist-
+configured clusters; deployment tooling against environments
+where plaintext dist is not permitted.
+
 ## Phase 5 -- first validation app
 
 A real cluster-introspection tool that proves the foundation
@@ -353,6 +443,49 @@ GUI but as a CLI.
 This is the validation app. It is not the cool app -- it is the
 proving ground for the foundation. If `rizer-cluster` is awkward
 to use here, fix `rizer-cluster`, not the explorer.
+
+### Foundation-buildout additions (phase 5 surface)
+
+The foundation-buildout effort (see the cross-phase section at
+the top of this doc) lands several phase-5-tier crates that
+extend the cluster surface beyond what `rizer-explorer`
+exercises:
+
+- **`rizer-anchor`** (layer 6). Peer-side cleanup-on-disconnect
+  primitive: spawns and links a tiny supervised loop on a
+  remote BEAM (backed by `rizer_companion`) so remote state
+  is reclaimed when the local handle drops or the dist channel
+  dies. Closes the kill-9 cleanup gap that phase-9.5 live
+  crates would otherwise document as deferred.
+- **`rizer_companion`** (Erlang library, no rizer layer).
+  Peer-side library hosting anchor processes plus ETS-key
+  helpers (the primitive that lets `rizer-cluster` lift its
+  `ets::first_keys` deferral). Lands alongside
+  `rizer-anchor`; deployed to the peer node out-of-band of
+  the rizer crate graph.
+- **`rizer-dist-pool`** (layer 6). Connection pool keyed by
+  `NodeName`: reconnect policy, lifecycle event stream,
+  sequential fan-out over pooled connections. The piece tool
+  builders reach for when they need "one logical connection
+  per node" without rewriting reconnect logic per consumer.
+- **`rizer-cluster-strategy`** (layer 6). Discovery adapter
+  trait with `Static`, `EpmdLocal`, and `Dns` reference
+  implementations. Lets pool / fan-out consumers plug in
+  arbitrary node-set discovery without coupling to a
+  specific transport.
+- **`rizer-cluster-fanout`** (layer 7). Multi-node fan-out
+  composing `rizer-dist-pool` + `rizer-cluster-strategy` +
+  `rizer-cluster`, with per-target failure isolation so one
+  unreachable node does not poison the whole batch.
+- **`rizer-node`** (layer 7). Node-participation surface:
+  Mode B (peer-only) and Mode C (full listener + peer
+  registry + mailbox + process registry). The first crate
+  in the workspace that makes a rizer process *act* as a
+  BEAM node rather than only talking to one.
+
+The widened `rizer-cluster` scope (lifted `ets::first_keys`,
+`Session` delegation to net-kernel and global codecs) is part
+of Wave 2 in the buildout sequence.
 
 ## Phase 6 -- HCR safety primitives
 
@@ -401,6 +534,24 @@ Release tarball introspection: read a `.tar.gz` produced by
 rebar3 / mix release / systools, walk applications, BEAMs, and
 release resource files. Builds on `rizer-beam-format` for
 per-module info.
+
+### `rizer-erl-rewrite`
+
+AST-rewriter framework over `rizer-erl-ast` forms. Ships a
+pass-pipeline shape with desugar, renumber, instrument, and
+uninstrument passes as the v0.1 surface. The crate other
+crates reach for when they need to *transform* abstract
+Erlang rather than just read it: source-level instrumentation
+tooling, syntax-tree refactoring, codegen layered on existing
+modules. Lands as part of the foundation-buildout effort
+(cross-phase section at the top of this doc).
+
+**Depends on:** `rizer-erl-ast`, `rizer-symbols`.
+
+**Consumer profile:** instrumentation tool builders,
+refactoring engines, code-generation tooling that consumes
+existing abstract-form modules, anyone who wants a typed
+rewriter rather than a textual `sed` pipeline.
 
 ## Phase 7 -- HCR safety analyzer
 
@@ -1200,19 +1351,14 @@ pattern preserves the sans-io property of consumers like
 
 ### Cross-cutting helpers
 
-- **`rizer-anchor`** -- a long-lived "anchor process" primitive
-  for live-family crates that need cleanup tied to dist-channel
-  lifetime. Spawns a tiny supervised loop on a remote BEAM via
-  `rpc:call(Node, erlang, spawn, [Fun])`, links it from the
-  local side over dist, and provides a typed handle the
-  consumer holds to keep remote state alive only as long as
-  the consumer is alive. Closes the kill-9 cleanup gap that
-  `rizer-trace-live` documents as deferred (see that crate's
-  *Out of scope - Deferred* section). Earns its place when a
-  second consumer surfaces -- one consumer (trace-live) is a
-  costume; two is a primitive. Likely consumers: any phase 9.5
-  crate that benefits from "cleanup on dist disconnect" without
-  the OTP 27+ session-based machinery.
+- **`rizer-anchor`** -- moved to the foundation-buildout
+  (phase 5, layer 6). See the phase-5
+  *Foundation-buildout additions* section above for scope;
+  phase-9.5 live crates remain a primary consumer. The earlier
+  framing as a phase-9.5 helper still holds at the consumer
+  level: any phase-9.5 crate that benefits from "cleanup on
+  dist disconnect" without the OTP 27+ session-based
+  machinery reaches for it.
 
 ## Phase 11 -- rollout orchestration
 
@@ -1294,11 +1440,19 @@ crates. See that section for scope and consumer profiles.
 | `rizer-cookie`                 | 2    | 2     | ready (v0.1) |
 | `rizer-boot-script`            | 2    | 2     | ready (v0.1) |
 | `rizer-epmd`                   | 3    | 3     | ready (v0.1) |
-| `rizer-erldist`                | 4    | 3     | ready (v0.1) |
-| `rizer-rpc`                    | 4    | 3     | ready (v0.1) |
+| `rizer-erldist`                | 4    | 3     | anticipated (widened scope) |
+| `rizer-rpc`                    | 4    | 3     | anticipated (widened scope) |
 | `rizer-epmd-blocking`          | 5    | 4     | ready (v0.1) |
-| `rizer-erldist-blocking`       | 5    | 4     | ready (v0.1) |
-| `rizer-cluster`                | 6    | 5     | ready (v0.1) |
+| `rizer-erldist-blocking`       | 5    | 4     | anticipated (widened scope) |
+| `rizer-erldist-tls-blocking`   | 5    | 4     | anticipated |
+| `rizer-cluster`                | 6    | 5     | anticipated (widened scope) |
+| `rizer-cluster-strategy`       | 6    | 5     | anticipated |
+| `rizer-dist-pool`              | 6    | 5     | anticipated |
+| `rizer-anchor`                 | 6    | 5     | anticipated |
+| `rizer_companion` (Erlang lib) | --   | 5     | anticipated |
+| `rizer-cluster-fanout`         | 7    | 5     | anticipated |
+| `rizer-node`                   | 7    | 5     | anticipated |
+| `rizer-erl-rewrite`            | 3    | 6     | anticipated |
 | `rizer-explorer`               | 9    | 5     | ready (v0.1) |
 | `rizer-spec`                   | 3    | 6     | ready (v0.1) |
 | `rizer-beam-diff`              | 3    | 6     | ready (v0.1) |
@@ -1349,7 +1503,6 @@ crates. See that section for scope and consumer profiles.
 | `rizer-msacc-live`             | 5    | 9.5   | ready (v0.1) |
 | `rizer-instrument-live`        | 5    | 9.5   | ready (v0.1) |
 | `rizer-trace-live`             | 5    | 9.5   | ready (v0.1) |
-| `rizer-anchor`                 | 5    | 9.5   | candidate   |
 | `rizer-process-info` + `-live` | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair)      |
 | `rizer-system-info` + `-live`  | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair)      |
 | `rizer-app-runtime` + `-live`  | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair)      |
