@@ -246,8 +246,13 @@ ecosystem follows their lead):
   remote `'$gen_call'` whose tag is `[alias | Mref]`, via
   `SendTarget::AliasRef`) but does **not** decode it
   inbound (no analogue of `erlang:alias/0,1` exists on the
-  Rust side). `DOP_ALIAS_SEND_TT` and `DOP_ALTACT_SIG_SEND`
-  are deferred fully (Open question 12).
+  Rust side). `DOP_ALIAS_SEND_TT` inherits the same
+  asymmetry from rizer-erldist: the codec carries the
+  `trace_token: Option<Term>` field on `AliasSend` so a
+  consumer can emit `ALIAS_SEND_TT` outbound when a token
+  is in flight; inbound `ALIAS_SEND_TT` is refused for the
+  same reason as inbound `ALIAS_SEND` (no alias registry).
+  `DOP_ALTACT_SIG_SEND` is deferred fully (Open question 12).
 - Pid / Reference wire format
   (`~/github/erlang/otp/erts/emulator/beam/external.h`):
   `NEW_PID_EXT = 'X' = 88`, `NEWER_REFERENCE_EXT = 'Z' = 90`,
@@ -779,6 +784,7 @@ pub struct SpawnRequest {
     pub mfa: SpawnMfa,
     pub args: Vec<Term>,
     pub opts: SpawnOpts,
+    pub trace_token: Option<Term>,                 // SPAWN_REQUEST_TT (op 30)
 }
 
 pub enum SpawnResponse {
@@ -1269,12 +1275,17 @@ Handled inbound + outbound:
 Deferred inbound (typed `DecodeError::UnsupportedOpcode`
 surfaces as `PeerDisconnected { reason: Error(_) }`):
 
-- `DOP_ALIAS_SEND` (33), `DOP_ALIAS_SEND_TT` (34),
-  `DOP_ALTACT_SIG_SEND` (37) -- alias / alternative-action
-  signal receive paths. Deferred per the existing
-  Deferred section; aliases require a parallel registry
-  alongside the per-pid mailboxes that v0.1's surface does
-  not have.
+- `DOP_ALIAS_SEND` (33), `DOP_ALIAS_SEND_TT` (34) --
+  alias receive paths. The asymmetric handling above
+  explains the encode-only stance: aliases require a
+  parallel registry alongside the per-pid mailboxes that
+  v0.1's surface does not have. The `_TT` form inherits
+  this rejection; the trace token would arrive attached to
+  a message we cannot route.
+- `DOP_ALTACT_SIG_SEND` (37) -- alternative-action signal
+  receive path. Deferred per the existing Deferred section;
+  the priority / alias / flag-driven shape is OTP 28+ and
+  needs its own design pass.
 
 For the outbound side, the `SendTarget::AliasRef` variant is
 the consumer-facing entry point: when rizer-node holds an
@@ -1288,6 +1299,52 @@ cannot accept messages addressed to aliases we did not
 create. Asymmetric handling is intentional: replying to a
 peer's gen_call requires the encode path, but receiving on
 an alias requires a richer process model than v0.1 carries.
+
+### Trace-token (`_TT`) pass-through
+
+rizer-erldist surfaces every `_TT` opcode by collapsing it
+onto the non-TT `DistMessage::*` variant with a
+`trace_token: Option<Term>` field carrying the decoded
+sequential-trace token (see the trace-token enumeration in
+rizer-erldist's scope doc). rizer-node accepts every `_TT`
+opcode the codec accepts -- decoding does not fault on the
+trace-token form -- and routes the message through the
+same dispatch path as its non-TT sibling. The token itself
+is **not interpreted** by rizer-node; the dist layer is
+the canonical source of the typed shape and v0.1 carries
+the term opaquely.
+
+`SpawnRequest` is the one handler surface that surfaces
+the token directly to a consumer: the `SpawnRequest`
+struct carries `trace_token: Option<Term>` so a
+`SpawnHandler` implementing distributed tracing sees it.
+The other inbound paths flow through `MailboxEvent`
+(`Message`, `Exit`, `MonitorDown`) and `MailboxEvent`
+does not carry a trace-token field in v0.1; the token is
+dropped on entry to the mailbox queue. Engineering reason:
+plumbing the token through every mailbox event widens the
+envelope shape for a payload that the typical subscriber
+ignores; the consumers who care (distributed-tracing
+agents) want a different ingestion surface anyway (likely
+a `Node::subscribe_trace_events()` channel that surfaces
+the dist-level event with its token, decoupled from the
+mailbox path). The handler-callback surfaces (`SpawnHandler`)
+do carry the token because the handler is already taking a
+structured request value where adding an `Option<Term>`
+field is free.
+
+For outbound messages, when rizer-node synthesises a
+message on its own (e.g., a `SystemMessage` responder
+reply, a `SpawnReply` from the `SpawnHandler` callback),
+the trace-token field on the outgoing `DistMessage`
+defaults to `None` and the non-TT opcode is emitted. v0.1
+does not auto-propagate inbound tokens through synthesised
+replies; doing so would couple rizer-node to a tracing
+model it does not own. A consumer that wants the inbound
+token echoed in a synthesised reply does it explicitly in
+the handler. Future work: a typed `TraceToken`
+newtype plus a `MailboxEvent` widening would land alongside
+the `Node::subscribe_trace_events()` shape sketched above.
 
 ### DFLAG advertisement set
 

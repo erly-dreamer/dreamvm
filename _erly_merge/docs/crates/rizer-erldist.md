@@ -68,6 +68,13 @@ today.
 - SPAWN family (ops 29-32): `SpawnRequest` / `SpawnReply` plus
   `_TT` variants, `SpawnOption` enumeration, `SpawnReplyFlags`,
   `SpawnResult`.
+- Trace-token (`_TT`) opcode coverage across the rest of the
+  control-message set (ops 12, 13, 16, 18, 23, 25, 27, 34):
+  pass-through `trace_token: Option<Term>` fields on the
+  matching `DistMessage::*` variants. Decoder collapses the
+  `_TT` opcode onto the non-TT variant with `Some(token)`;
+  encoder picks the `_TT` opcode when `Some`. See the
+  control-message section for the per-variant enumeration.
 - Refined typed handshake events: `EarlyStatus`,
   `ChallengeReplyMismatch`, `FlagNegotiationFailed`.
 - New `DistError` variants: `AtomCache { source }`,
@@ -292,51 +299,64 @@ v0.1 supports the following control-message variants
 (grouped by phase in which OTP introduced them):
 
 - **OTP-22-and-earlier baseline.** `Link { from: Pid, to: Pid }`
-  (op 1), `Send { to: Pid, message: Term }` (op 2; the
-  `Unused` slot in `{2, Unused, ToPid}` is sent as `nil` and
-  ignored on decode), `Exit { from: Pid, to: Pid, reason: Term }`
+  (op 1), `Send { to: Pid, message: Term, trace_token:
+  Option<Term> }` (op 2; the `Unused` slot in `{2, Unused,
+  ToPid}` is sent as `nil` and ignored on decode), `Exit {
+  from: Pid, to: Pid, reason: Term, trace_token: Option<Term> }`
   (op 3; pre-`PAYLOAD_EXIT` shape), `RegSend { from: Pid,
-  to_name: Atom, message: Term }` (op 6), `GroupLeader {
-  from: Pid, to: Pid }` (op 7), `Exit2 { from: Pid, to: Pid,
-  reason: Term }` (op 8), `MonitorP { from: Pid, to:
+  to_name: Atom, message: Term, trace_token: Option<Term> }`
+  (op 6), `GroupLeader { from: Pid, to: Pid }` (op 7),
+  `Exit2 { from: Pid, to: Pid, reason: Term, trace_token:
+  Option<Term> }` (op 8), `MonitorP { from: Pid, to:
   MonitorTarget, ref_: Reference }` (op 19), `DemonitorP {
   from: Pid, to: MonitorTarget, ref_: Reference }` (op 20),
   `MonitorPExit { from: MonitorTarget, to: Pid, ref_:
   Reference, reason: Term }` (op 21). `MonitorTarget` is
-  `Pid(Pid)` or `Name(Atom)`.
+  `Pid(Pid)` or `Name(Atom)`. The trace-token fields are
+  populated when the `_TT` opcode form arrived on the wire
+  (ops 12, 13, 16, 18 respectively); see the trace-token
+  subsection below.
 - **OTP-22 PAYLOAD variants** (selected when
   `DFLAG_EXIT_PAYLOAD` is negotiated, which
   `DFLAG_DIST_DEFAULT` includes): `PayloadExit { from: Pid,
-  to: Pid, reason: Term }` (op 24), `PayloadExit2 { from:
-  Pid, to: Pid, reason: Term }` (op 26),
+  to: Pid, reason: Term, trace_token: Option<Term> }`
+  (op 24), `PayloadExit2 { from: Pid, to: Pid, reason: Term,
+  trace_token: Option<Term> }` (op 26),
   `PayloadMonitorPExit { from: MonitorTarget, to: Pid,
   ref_: Reference, reason: Term }` (op 28). v0.1 emits
   these (preferred over the non-PAYLOAD variants when the
   flag is negotiated, per the OTP 22 guidance in
   `erl_dist_protocol.md`); on decode we accept either
-  shape and surface the parsed message.
+  shape and surface the parsed message. The trace-token
+  fields are populated when the `_TT` opcode form arrived
+  (ops 25, 27 respectively); `DOP_PAYLOAD_MONITOR_P_EXIT`
+  has no `_TT` sibling in `dist.h`.
 - **OTP-23 unlink protocol** (`DFLAG_UNLINK_ID`, mandatory
   in OTP 26): `UnlinkId { id: u64, from: Pid, to: Pid }`
   (op 35), `UnlinkIdAck { id: u64, from: Pid, to: Pid }`
   (op 36).
 - **OTP-21 SEND_SENDER** (selected when `DFLAG_SEND_SENDER`
   is negotiated): `SendSender { from: Pid, to: Pid,
-  message: Term }` (op 22). Per the OTP guidance "once a
-  `SEND_SENDER` has been sent, no more `SEND` will be sent
-  in the same direction", v0.1 emits `SendSender`
-  exclusively when the flag is negotiated and accepts both
-  shapes on decode.
+  message: Term, trace_token: Option<Term> }` (op 22). Per
+  the OTP guidance "once a `SEND_SENDER` has been sent, no
+  more `SEND` will be sent in the same direction", v0.1
+  emits `SendSender` exclusively when the flag is
+  negotiated and accepts both shapes on decode. The
+  trace-token field is populated when the `_TT` opcode form
+  arrived (op 23).
 - **OTP-24 alias send** (`DFLAG_ALIAS`): `AliasSend { from:
-  Pid, alias: Reference, message: Term }` (op 33). The
-  canonical OTP `gen_server`-reply path for alias-tagged
-  `From` values: `gen.erl:549-550` does `Alias ! {Tag,
-  Reply}` where `Tag = [alias|Alias]`, so any `gen_call`
-  reply (including `rpc:call`) from a real BEAM peer
-  arrives via this op. Wire shape: `{33, FromPid,
-  AliasRef}` + ETF payload, per
+  Pid, alias: Reference, message: Term, trace_token:
+  Option<Term> }` (op 33). The canonical OTP
+  `gen_server`-reply path for alias-tagged `From` values:
+  `gen.erl:549-550` does `Alias ! {Tag, Reply}` where
+  `Tag = [alias|Alias]`, so any `gen_call` reply (including
+  `rpc:call`) from a real BEAM peer arrives via this op.
+  Wire shape: `{33, FromPid, AliasRef}` + ETF payload, per
   `erts/emulator/beam/dist.c:1675-1681` (emit) and
   `dist.c:2555-2576` (receive). v0.1 sets `DFLAG_ALIAS` in
-  `DFlags::default()` so OTP-side replies route here.
+  `DFlags::default()` so OTP-side replies route here. The
+  trace-token field is populated when the `_TT` opcode
+  form arrived (op 34).
 
 - **OTP-23 SPAWN family** (selected when `DFLAG_SPAWN` is
   negotiated; bit 32 per `dist.h:64`): `SpawnRequest {
@@ -414,6 +434,82 @@ v0.1 supports the following control-message variants
   consumers running their own sequential-trace inspector
   surface the token typed via a future `rizer-seqtrace` shape.
 
+### Trace-token (`_TT`) opcode enumeration
+
+`dist.h:140-183` defines a `_TT` counterpart for several
+control-message opcodes. Each `_TT` shape is the non-TT tuple
+with one extra trailing element: the sequential-trace token
+term. v0.1 handles every `_TT` opcode `dist.h` enumerates;
+the codec collapses each `_TT` opcode onto the same
+`DistMessage::*` variant as its non-TT sibling, with the
+trace token carried as a pass-through `trace_token:
+Option<Term>` field.
+
+- **Decode.** `_TT` opcode -> non-TT variant with
+  `trace_token: Some(decoded_token)`. Non-TT opcode ->
+  non-TT variant with `trace_token: None`. The token term
+  is decoded as opaque ETF; the dist layer never inspects
+  its shape.
+- **Encode.** `trace_token: Some(_)` -> emit the `_TT`
+  opcode form. `trace_token: None` -> emit the non-TT
+  form. The encoder never invents a token; it only honours
+  what the caller supplied.
+
+Per-opcode mapping (all in scope for v0.1):
+
+- `DOP_SEND_TT` (12) -> `DistMessage::Send` with
+  `trace_token: Some(_)`. Wire shape `{12, Unused, ToPid,
+  Token}` + payload, per `dist.c` `dop_send_tt` emit logic.
+- `DOP_EXIT_TT` (13) -> `DistMessage::Exit` with
+  `trace_token: Some(_)`. Wire shape `{13, FromPid, ToPid,
+  Token, Reason}`.
+- `DOP_REG_SEND_TT` (16) -> `DistMessage::RegSend` with
+  `trace_token: Some(_)`. Wire shape `{16, FromPid, Unused,
+  ToName, Token}` + payload.
+- `DOP_EXIT2_TT` (18) -> `DistMessage::Exit2` with
+  `trace_token: Some(_)`. Wire shape `{18, FromPid, ToPid,
+  Token, Reason}`.
+- `DOP_SEND_SENDER_TT` (23) -> `DistMessage::SendSender`
+  with `trace_token: Some(_)`. Wire shape `{23, FromPid,
+  ToPid, Token}` + payload.
+- `DOP_PAYLOAD_EXIT_TT` (25) -> `DistMessage::PayloadExit`
+  with `trace_token: Some(_)`. Wire shape `{25, FromPid,
+  ToPid, Token}` + payload-carried reason.
+- `DOP_PAYLOAD_EXIT2_TT` (27) -> `DistMessage::PayloadExit2`
+  with `trace_token: Some(_)`. Wire shape `{27, FromPid,
+  ToPid, Token}` + payload-carried reason.
+- `DOP_SPAWN_REQUEST_TT` (30) -> `DistMessage::SpawnRequest`
+  with `trace_token: Some(_)`. Wire shape per the SPAWN
+  family entry above.
+- `DOP_SPAWN_REPLY_TT` (32) -> `DistMessage::SpawnReply`
+  with `trace_token: Some(_)`. Wire shape per the SPAWN
+  family entry above.
+- `DOP_ALIAS_SEND_TT` (34) -> `DistMessage::AliasSend`
+  with `trace_token: Some(_)`. Wire shape `{34, FromPid,
+  Alias, Token}` + payload, per `dist.c:1675-1681` emit
+  logic (the trace-token form adds the trailing token
+  element).
+
+`DOP_PAYLOAD_MONITOR_P_EXIT` (28) has no `_TT` sibling per
+`dist.h:169` and so `PayloadMonitorPExit` has no
+`trace_token` field. `DOP_ALTACT_SIG_SEND` (37) carries its
+sequential-trace token via the
+`ERTS_DOP_ALTACT_SIG_FLG_TOKEN` flag bit (`dist.h:189`)
+rather than a separate opcode; the v0.1 surface defers
+`ALTACT_SIG_SEND` entirely (see Out of scope -> Deferred)
+and so this flag is not yet exposed.
+
+The trace token is **pass-through only**: the codec
+preserves what arrived (decode) and emits what the caller
+supplied (encode). The dist layer does not interpret the
+token's contents. A consumer wiring distributed tracing on
+top of rizer-erldist (or rizer-node) extracts the token
+from the `DistMessage` variant and routes it however the
+consumer's tracing model requires; the typed
+`rizer-seqtrace` shape that decodes the canonical token
+tuple `{Flags, Label, Serial, From, LastCnt}` per
+`seq_trace.erl` is a future crate, not v0.1 scope here.
+
   **`SpawnReply` flags wire encoding** (verified at
   `dist.h:185-186`): `ERTS_DIST_SPAWN_FLAG_LINK` is bit 0
   (mask `0x1`), `ERTS_DIST_SPAWN_FLAG_MONITOR` is bit 1
@@ -426,12 +522,14 @@ The following control-message variants are deliberately
 
 - `Unlink` (op 4, obsolete since OTP 26),
 - `NodeLink` (op 5, ancient),
-- `*_TT` trace-token variants other than `SPAWN_REQUEST_TT`
-  / `SPAWN_REPLY_TT` (ops 12, 13, 16, 18, `SEND_SENDER_TT`
-  23, `PAYLOAD_EXIT_TT` 25, `PAYLOAD_EXIT2_TT` 27,
-  `ALIAS_SEND_TT` 34),
 - `AltactSigSend` (op 37, OTP 28+; the eventual successor to
   `AliasSend` once OTP itself migrates).
+
+The full `_TT` trace-token opcode set (ops 12, 13, 16, 18,
+23, 25, 27, 30, 32, 34) is in scope for v0.1, handled as
+pass-through `trace_token: Option<Term>` fields on the
+matching `DistMessage::*` variants per the trace-token
+subsection above.
 
 The reject list is precise: an unsupported op decodes to
 `DistEvent::UnsupportedOp { op: u8 }` rather than failing the
@@ -796,11 +894,6 @@ crate does.
   variant of this one. The blocking adapter
   (`rizer-erldist-blocking`) is the layer that pulls in
   `rustls` if a consumer needs it.
-- **`ALIAS_SEND_TT`** (op 34, trace-token form). The
-  non-trace `ALIAS_SEND` (op 33) is in scope -- see the
-  control-message section above. The trace-token form is
-  deferred alongside the other `*_TT` variants pending the
-  `TraceToken` shape design and probe-side capture work.
 - **Native records (`DFLAG_NATIVE_RECORDS`, OTP 29+).**
   A forward-compat flag for unstable OTP-internal behaviour;
   not part of the supported wire surface. We do not set it
@@ -856,24 +949,23 @@ the work that makes it honest to ship without it now.
   that atom cache is in scope, the fragment work needs to
   interact correctly with cache updates spanning fragments;
   see Open questions.
-- **Trace-token (`*_TT`) message variants other than spawn.**
-  The remaining set per `dist.h:152-167` is `SEND_TT` (12),
-  `EXIT_TT` (13), `REG_SEND_TT` (16), `EXIT2_TT` (18),
-  `SEND_SENDER_TT` (23), `PAYLOAD_EXIT_TT` (25),
-  `PAYLOAD_EXIT2_TT` (27), and `ALIAS_SEND_TT` (34). The
-  decoder surfaces all of these as `DistEvent::UnsupportedOp`;
-  the encoder provides no variants. (`SPAWN_REQUEST_TT` op 30
-  and `SPAWN_REPLY_TT` op 32 are now in scope, handled via
-  `trace_token: Option<Term>` on `SpawnRequest` / `SpawnReply`.)
-  Engineering reason: each remaining `*_TT` shape carries a
-  sequential-trace token term whose typed surface needs a
-  `TraceToken` shape designed against real probe output; that
-  capture work from a sequentially-traced OTP run is concrete
-  and not yet done. The spawn variants get away with
-  `Option<Term>` because their semantic value to the spawn
-  receiver is opaque pass-through; the non-spawn variants
-  flow into trace-event consumers that would expect the
-  typed shape. Tracing-tool builders would expect these.
+- **Typed `TraceToken` shape on the `trace_token: Option<Term>`
+  pass-through fields.** v0.1 carries every `_TT` token as
+  an opaque `Term` so the codec round-trips faithfully
+  without taking a position on the token's internal shape.
+  The canonical wire shape per `seq_trace.erl` is the
+  5-tuple `{Flags, Label, Serial, From, LastCnt}`, but
+  Tracing-tool builders who want that decoded into named
+  fields (rather than re-decoding the `Term` themselves)
+  would reach for a typed `TraceToken` newtype.
+  Engineering reason: the typed surface needs a
+  `TraceToken` shape designed against real probe output
+  from a sequentially-traced OTP run plus a decision about
+  whether it lives here or in a future `rizer-seqtrace`
+  crate (the latter is the natural home given seq_trace
+  has its own subsystem in OTP). The pass-through
+  `Option<Term>` is enough for v0.1: consumers that care
+  decode the term in their own code.
 - **`ALTACT_SIG_SEND`** (op 37, OTP 28+). The decoder
   surfaces it as `DistEvent::UnsupportedOp`; the encoder
   provides no variant. Engineering reason: this is the latest
@@ -948,6 +1040,20 @@ the work that makes it honest to ship without it now.
   (oracle scenarios `spawn_request_basic`,
   `spawn_request_with_options`, `spawn_reply_success`,
   `spawn_reply_error`).
+- Trace-token (`_TT`) opcode round-trip coverage for every
+  `_TT` opcode in `dist.h`: ops 12, 13, 16, 18, 23, 25,
+  27, 30, 32, 34. Decode collapses each `_TT` opcode onto
+  its non-TT `DistMessage::*` variant with `trace_token:
+  Some(_)`; encode picks the `_TT` opcode when
+  `trace_token` is `Some`. Encode-decode-encode is
+  byte-identical when the input has `Some(token)`. The
+  oracle drives a sequentially-traced OTP probe that emits
+  each `_TT` opcode (the probe enables `seq_trace` on the
+  sending process and walks the dist message surface) and
+  pins the captured bytes against the decoded shape. The
+  trace token is asserted as the opaque `Term` the probe
+  produced; rizer-erldist does not interpret its
+  contents.
 - Concurrent in-flight RPC verification: a multi-call
   interleaving test that encodes call A, encodes call B,
   feeds the reply for B through the decoder, feeds the
@@ -1139,6 +1245,23 @@ the work that makes it honest to ship without it now.
   - Concurrent in-flight RPCs: two `SpawnRequest` frames
     encoded back-to-back, replies arriving in reverse order;
     each `request_id` resolves to the right reply.
+  - Trace-token (`_TT`) round-trip per opcode
+    (`trace_token_send_tt`, `trace_token_exit_tt`,
+    `trace_token_reg_send_tt`, `trace_token_exit2_tt`,
+    `trace_token_send_sender_tt`,
+    `trace_token_payload_exit_tt`,
+    `trace_token_payload_exit2_tt`,
+    `trace_token_spawn_request_tt`,
+    `trace_token_spawn_reply_tt`,
+    `trace_token_alias_send_tt`). The probe enables
+    `seq_trace` on the sending process and drives each
+    control-message shape so the OTP side emits the `_TT`
+    opcode. Decode produces the matching `DistMessage::*`
+    variant with `trace_token: Some(_)` carrying the
+    captured token term; encode of the decoded shape
+    reproduces the captured bytes. Pinned alongside the
+    non-TT scenarios above so both opcode forms share
+    coverage for each variant.
   - A keepalive tick frame.
   - A peer-emitted unsupported op (a hand-crafted
     `ALTACT_SIG_SEND` op 37) -> `UnsupportedOp` event,
