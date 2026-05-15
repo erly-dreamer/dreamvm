@@ -126,16 +126,17 @@ table:
   detection) is unaffected by the stale Gleam stdlib.
 
 - **Foundation buildout (scope landed, implementation queued).**
-  Twelve scope-doc changes recorded the full dist / cluster /
-  node foundation end-to-end: eight new crates anticipated
-  (`rizer-anchor`, `rizer-dist-pool`, `rizer-cluster-strategy`,
-  `rizer-cluster-fanout`, `rizer-erldist-tls-blocking`,
-  `rizer-node`, `rizer-erl-rewrite`, plus the `rizer_companion`
-  Erlang library) and four existing crates widened in place
-  (`rizer-erldist`, `rizer-erldist-blocking`, `rizer-rpc`,
-  `rizer-cluster`). Pre-1.0 widening; no version bumps. Per-
-  crate detail in `docs/crates/<name>.md`. Implementation runs
-  in four waves behind the current *Now*:
+  Thirteen scope-doc changes recorded the full dist / cluster /
+  node / live-coverage foundation end-to-end: nine new crates
+  anticipated (`rizer-anchor`, `rizer-dist-pool`,
+  `rizer-cluster-strategy`, `rizer-cluster-fanout`,
+  `rizer-erldist-tls-blocking`, `rizer-node`, `rizer-erl-rewrite`,
+  `rizer-cover-live`, plus the `rizer_companion` Erlang library)
+  and four existing crates widened in place (`rizer-erldist`,
+  `rizer-erldist-blocking`, `rizer-rpc`, `rizer-cluster`). Pre-1.0
+  widening; no version bumps. Per-crate detail in
+  `docs/crates/<name>.md`. Implementation runs in five waves
+  behind the current *Now*:
 
   - **Wave 1: Foundation hardening.** Catch up the four
     widened crates whose scope grew past their code -- atom
@@ -160,6 +161,17 @@ table:
   - **Wave 4: Node participation.** `rizer-node` (Mode B
     hidden + Mode C visible with honest-stub global).
     Heaviest single piece; benefits from earlier waves first.
+  - **Wave 5: Live-coverage capstone.** `rizer-cover-live`, the
+    "last mile" application that motivated the buildout. Depends
+    on the existing `rizer-cover` codec plus everything earlier
+    waves land: `rizer-rpc` (BIF calls), `rizer-erl-rewrite`
+    (form-patch path), `rizer-anchor` (cleanup-on-disconnect),
+    `rizer-dist-pool` + `rizer-cluster-fanout` (fleet-wide
+    surveys), widened `rizer-cluster`. Single-crate lifecycle-
+    oriented per CLAUDE.md's "phase-9.5 crates whose value-add
+    is lifecycle stay single-crate" -- ADR 0017's sans-io /
+    `-live` split does not apply (the codec already lives in
+    `rizer-cover`).
 
 ## Eventually
 

@@ -72,13 +72,13 @@ effort rather than renumbered into a new phase, since the
 existing phase scaffolding still describes where each crate
 sits in the dependency graph.
 
-Eight new crates land as part of the buildout:
+Nine new crates land as part of the buildout:
 `rizer-anchor`, `rizer-dist-pool`, `rizer-cluster-strategy`,
 `rizer-cluster-fanout`, `rizer-erldist-tls-blocking`,
-`rizer-node`, `rizer-erl-rewrite`, plus the peer-side Erlang
-library `rizer_companion` that backs `rizer-anchor` and gives
-`rizer-cluster` the ETS-key helpers it needs to lift the
-`ets::first_keys` deferral. Four existing crates --
+`rizer-node`, `rizer-erl-rewrite`, `rizer-cover-live`, plus the
+peer-side Erlang library `rizer_companion` that backs
+`rizer-anchor` and gives `rizer-cluster` the ETS-key helpers it
+needs to lift the `ets::first_keys` deferral. Four existing crates --
 `rizer-erldist`, `rizer-erldist-blocking`, `rizer-rpc`,
 `rizer-cluster` -- widen their declared scope. Each was
 `ready (v0.1)` under its previous narrower domain; the
@@ -90,7 +90,7 @@ project discipline this is not framed as a version bump: pre-
 against; the previously declared narrow domain stops being a
 release contract the moment the wider scope doc lands.
 
-The buildout proceeds in four waves, sequenced by dependency
+The buildout proceeds in five waves, sequenced by dependency
 order rather than priority:
 
 - **Wave 1.** Fill out `rizer-erldist`, `rizer-erldist-blocking`,
@@ -125,6 +125,17 @@ order rather than priority:
   participation) and Mode C (full listener + peer registry +
   mailbox + process registry), built on the pool, strategy,
   fanout, and the widened erldist-blocking acceptor flow.
+- **Wave 5.** `rizer-cover-live` lands as the live-coverage
+  capstone: a single-crate lifecycle surface that composes
+  `rizer-cover` (sans-io codec, already shipped), `rizer-rpc`
+  (native-path BIF calls), `rizer-erl-rewrite` (form-patch
+  Instrument pass), `rizer-anchor` (cleanup-on-disconnect),
+  `rizer-dist-pool` + `rizer-cluster-fanout` (fleet-wide
+  surveys), and the widened `rizer-cluster` into one
+  consumer-facing handle for live coverage instrumentation
+  and survey. This is the "last mile" application that
+  motivated the buildout; it depends on essentially everything
+  the earlier waves land.
 
 `rizer-cluster` is the phase-5 forcing function for the
 foundation stack; the buildout is what makes the full
@@ -482,6 +493,28 @@ exercises:
   registry + mailbox + process registry). The first crate
   in the workspace that makes a rizer process *act* as a
   BEAM node rather than only talking to one.
+- **`rizer-cover-live`** (layer 7). Live runtime control plane
+  for BEAM coverage and the Wave-5 capstone of the buildout.
+  Two paths sit under one `CoverSession` handle: a **native
+  path** wrapping OTP 27+'s JIT-level coverage BIFs
+  (`code:set_coverage_mode/1`, `code:get_coverage/2`,
+  `code:reset_coverage/1`, `code:coverage_support/0`) via
+  `rizer-rpc`; and a **form-patch path** that reads `Dbgi`
+  forms via `rizer-beam-format` + `rizer-erl-ast`, runs them
+  through `rizer-erl-rewrite`'s `Instrument` pass, recompiles
+  via `compile:forms/2`, and hot-loads the instrumented
+  module. The native path is required for zero-recompile
+  surveys on OTP 27+; the form-patch path is required for
+  branch coverage, selective per-line instrumentation, and
+  Elixir line-level coverage. Cluster-wide surveys go
+  through `rizer-cluster-fanout`; cleanup-on-disconnect is
+  anchored via `rizer-anchor`. Single-crate lifecycle-
+  oriented (same shape as `rizer-trace-live`,
+  `rizer-msacc-live`, `rizer-anchor`); ADR 0017's sans-io /
+  `-live` split does not apply since the codec already lives
+  in `rizer-cover`. See `docs/crates/rizer-cover.md` for the
+  sans-io codec and `docs/crates/rizer-cover-live.md` for
+  the live control plane.
 
 The widened `rizer-cluster` scope (lifted `ets::first_keys`,
 `Session` delegation to net-kernel and global codecs) is part
@@ -1452,6 +1485,7 @@ crates. See that section for scope and consumer profiles.
 | `rizer_companion` (Erlang lib) | --   | 5     | anticipated |
 | `rizer-cluster-fanout`         | 7    | 5     | anticipated |
 | `rizer-node`                   | 7    | 5     | anticipated |
+| `rizer-cover-live`             | 7    | 5     | anticipated |
 | `rizer-erl-rewrite`            | 3    | 6     | anticipated |
 | `rizer-explorer`               | 9    | 5     | ready (v0.1) |
 | `rizer-spec`                   | 3    | 6     | ready (v0.1) |

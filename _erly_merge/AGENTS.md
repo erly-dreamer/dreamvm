@@ -310,10 +310,13 @@ expensive mistakes.
   types live in `rizer-symbols`. If yours does not fit, update
   `rizer-symbols`.
 - **Redefining the blocking `Adapter` trait per crate.** The
-  trait is canonical at `rizer-erldist-blocking` next to its
-  `DistConnection` impl. New phase-9.5 wrappers should
-  `pub use rizer_erldist_blocking::Adapter;` rather than
-  redefining the same shape locally.
+  trait is canonical at `rizer-erldist` (sans-io tier) next to
+  the `DistMessage` / `DistEvent` types it returns. Concrete
+  impls live in `rizer-erldist-blocking::DistConnection`
+  (plaintext) and `rizer-erldist-tls-blocking::TlsDistConnection`
+  (TLS). New phase-9.5 wrappers should
+  `pub use rizer_erldist::Adapter;` rather than redefining the
+  same shape locally.
 - **Putting a live-client surface into a sans-io BIF-codec
   crate.** Phase-9.5 BIF-query wrappers ship as a pair per
   ADR 0017: `rizer-<family>` (sans-io codec + types) and
