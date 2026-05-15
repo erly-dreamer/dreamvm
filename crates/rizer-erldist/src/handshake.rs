@@ -169,8 +169,8 @@ pub enum HandshakeEvent {
     /// The state machine transitions to `Failed` and emits `Closed` as a
     /// second event in the same call.
     EarlyStatus {
-        /// The raw status bytes (after the `'s'` tag, before the 2-byte
-        /// length prefix is stripped).
+        /// The raw status bytes (the body after the `'s'` tag was stripped
+        /// by the framing layer; the 2-byte length prefix is already gone).
         status: Vec<u8>,
     },
 

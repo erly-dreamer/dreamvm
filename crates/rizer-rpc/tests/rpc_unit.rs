@@ -55,10 +55,10 @@ fn reply_event(target: &Pid, alias: &Ref, reply: Term) -> DistEvent {
         elements: vec![Term::Atom(atom("alias"))],
         tail: Box::new(Term::Reference(alias.clone())),
     };
-    DistEvent::Message(DistMessage::Send {
+    DistEvent::Message(Box::new(DistMessage::Send {
         to: target.clone(),
         message: Term::Tuple(vec![alias_tag, reply]),
-    })
+    }))
 }
 
 // ---------------------------------------------------------------------------
@@ -284,11 +284,11 @@ fn alias_send_reply_event(from: &Pid, alias: &Ref, reply: Term) -> DistEvent {
         elements: vec![Term::Atom(atom("alias"))],
         tail: Box::new(Term::Reference(alias.clone())),
     };
-    DistEvent::Message(DistMessage::AliasSend {
+    DistEvent::Message(Box::new(DistMessage::AliasSend {
         from: from.clone(),
         alias: alias.clone(),
         message: Term::Tuple(vec![alias_tag, reply]),
-    })
+    }))
 }
 
 #[test]
@@ -337,11 +337,11 @@ fn on_event_alias_send_ignores_message_with_wrong_alias_atom() {
         elements: vec![Term::Atom(atom("bogus"))],
         tail: Box::new(Term::Reference(alias)),
     };
-    let event = DistEvent::Message(DistMessage::AliasSend {
+    let event = DistEvent::Message(Box::new(DistMessage::AliasSend {
         from: rex_pid,
         alias: extract_alias(&msg).clone(),
         message: Term::Tuple(vec![bad_tag, Term::Nil]),
-    });
+    }));
     assert_eq!(r.on_event(&event), None);
 }
 
@@ -362,11 +362,11 @@ fn on_event_alias_send_rejects_inner_ref_mismatched_with_wire_alias() {
         elements: vec![Term::Atom(atom("alias"))],
         tail: Box::new(Term::Reference(other_ref)),
     };
-    let event = DistEvent::Message(DistMessage::AliasSend {
+    let event = DistEvent::Message(Box::new(DistMessage::AliasSend {
         from: rex_pid,
         alias: real_alias,
         message: Term::Tuple(vec![bad_envelope, Term::Atom(atom("reply"))]),
-    });
+    }));
     assert_eq!(r.on_event(&event), None);
     // Pending must remain unmatched.
     assert_eq!(r.poll(id), Status::Pending);
@@ -422,10 +422,10 @@ fn on_event_ignores_send_with_proper_list_first_element() {
         elements: vec![Term::Atom(atom("alias"))],
         tail: Box::new(Term::Nil),
     };
-    let event = DistEvent::Message(DistMessage::Send {
+    let event = DistEvent::Message(Box::new(DistMessage::Send {
         to: pid,
         message: Term::Tuple(vec![proper_list, Term::Nil]),
-    });
+    }));
     assert_eq!(r.on_event(&event), None);
 }
 
@@ -479,10 +479,10 @@ fn on_event_ignores_message_whose_first_alias_atom_is_wrong() {
         elements: vec![Term::Atom(atom("bogus"))],
         tail: Box::new(Term::Reference(alias)),
     };
-    let event = DistEvent::Message(DistMessage::Send {
+    let event = DistEvent::Message(Box::new(DistMessage::Send {
         to: pid,
         message: Term::Tuple(vec![bad_tag, Term::Nil]),
-    });
+    }));
     assert_eq!(r.on_event(&event), None);
 }
 

@@ -873,6 +873,12 @@ fn run_handshake(
                 HandshakeEvent::StatusAlive { .. } => {}
                 // DynamicNameAssigned: not initiated by us; loop.
                 HandshakeEvent::DynamicNameAssigned { .. } => {}
+                // EarlyStatus: unrecognised status string; Closed follows.
+                HandshakeEvent::EarlyStatus { .. } => {}
+                // ChallengeReplyMismatch: extra diagnostics; AuthFailed follows.
+                HandshakeEvent::ChallengeReplyMismatch { .. } => {}
+                // FlagNegotiationFailed: extra diagnostics; MissingMandatoryFlag follows.
+                HandshakeEvent::FlagNegotiationFailed { .. } => {}
             }
         }
     };

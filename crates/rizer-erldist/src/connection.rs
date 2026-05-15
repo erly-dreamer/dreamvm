@@ -59,7 +59,12 @@ pub const UNSUPPORTED_OPS: &[u8] = &[
 #[derive(Debug)]
 pub enum DistEvent {
     /// A successfully-parsed distribution control message.
-    Message(DistMessage),
+    ///
+    /// [`DistMessage`] is boxed so that the cheap variants (`Tick`,
+    /// `BadFrame`, `Closed`, `UnsupportedOp`) remain stack-small.
+    /// The `SpawnRequest` variant alone is ~400 bytes, which triggered
+    /// `clippy::large_enum_variant` without boxing.
+    Message(Box<DistMessage>),
 
     /// A keepalive tick frame (4 bytes of zero).
     ///
@@ -270,10 +275,10 @@ impl Connection {
     /// the negotiated flags.
     pub fn send(&mut self, msg: DistMessage) -> Result<Vec<u8>, DistError> {
         // Guard: check that the message's required dflag was negotiated.
-        if let Some(required) = dflag_required(&msg) {
-            if !self.negotiated_flags.contains(required) {
-                return Err(DistError::FeatureNotNegotiated { flag: required });
-            }
+        if let Some(required) = dflag_required(&msg)
+            && !self.negotiated_flags.contains(required)
+        {
+            return Err(DistError::FeatureNotNegotiated { flag: required });
         }
 
         let (control_tuple, payload) = encode_dist_message(msg);
@@ -617,10 +622,11 @@ fn extract_monitor_target(term: &Term) -> Result<MonitorTarget, DistError> {
     }
 }
 
-/// Extract a u64 from a Term (for UnlinkId/UnlinkIdAck id field).
+/// Extract a u64 from a Term.
 ///
-/// OTP encodes large u64 values as `SMALL_BIG_EXT` little-endian digits;
-/// small values fit in `SmallInteger` or `Integer`.
+/// Used for integer-typed fields in control tuples (unlink id, spawn-reply
+/// flags). OTP encodes large u64 values as `SMALL_BIG_EXT` little-endian
+/// digits; small values fit in `SmallInteger` or `Integer`.
 fn extract_u64(term: &Term) -> Result<u64, DistError> {
     match term {
         Term::SmallInteger(v) => Ok(*v as u64),
@@ -629,7 +635,7 @@ fn extract_u64(term: &Term) -> Result<u64, DistError> {
                 Ok(*v as u64)
             } else {
                 Err(DistError::BadFraming {
-                    reason: "unlink id is a negative integer",
+                    reason: "value is a negative integer",
                 })
             }
         }
@@ -637,12 +643,12 @@ fn extract_u64(term: &Term) -> Result<u64, DistError> {
             use rizer_etf::Sign;
             if b.sign == Sign::Negative {
                 return Err(DistError::BadFraming {
-                    reason: "unlink id bigint is negative",
+                    reason: "value is a negative bigint",
                 });
             }
             if b.digits.len() > 8 {
                 return Err(DistError::BadFraming {
-                    reason: "unlink id bigint exceeds u64 range",
+                    reason: "value bigint exceeds u64 range",
                 });
             }
             // digits are little-endian base-256.
@@ -653,7 +659,7 @@ fn extract_u64(term: &Term) -> Result<u64, DistError> {
             Ok(val)
         }
         _ => Err(DistError::BadFraming {
-            reason: "unlink id is not an integer",
+            reason: "value is not a small integer or integer or small big",
         }),
     }
 }
@@ -731,7 +737,7 @@ fn dispatch_op(
             check_arity(op, elements, 3)?;
             let from = extract_pid(&elements[1])?;
             let to = extract_pid(&elements[2])?;
-            Ok(DistEvent::Message(DistMessage::Link { from, to }))
+            Ok(DistEvent::Message(Box::new(DistMessage::Link { from, to })))
         }
 
         // Op 2: SEND -- {2, Unused, ToPid} + payload
@@ -740,7 +746,10 @@ fn dispatch_op(
             // elements[1] is Unused (ignored)
             let to = extract_pid(&elements[2])?;
             let message = decode_payload(remainder, attab, has_version_prefix)?;
-            Ok(DistEvent::Message(DistMessage::Send { to, message }))
+            Ok(DistEvent::Message(Box::new(DistMessage::Send {
+                to,
+                message,
+            })))
         }
 
         // Op 3: EXIT -- {3, FromPid, ToPid, Reason}
@@ -749,7 +758,11 @@ fn dispatch_op(
             let from = extract_pid(&elements[1])?;
             let to = extract_pid(&elements[2])?;
             let reason = elements[3].clone();
-            Ok(DistEvent::Message(DistMessage::Exit { from, to, reason }))
+            Ok(DistEvent::Message(Box::new(DistMessage::Exit {
+                from,
+                to,
+                reason,
+            })))
         }
 
         // Op 6: REG_SEND -- {6, FromPid, Unused, ToName} + payload
@@ -759,11 +772,11 @@ fn dispatch_op(
             // elements[2] is Unused (ignored)
             let to_name = extract_atom(&elements[3])?;
             let message = decode_payload(remainder, attab, has_version_prefix)?;
-            Ok(DistEvent::Message(DistMessage::RegSend {
+            Ok(DistEvent::Message(Box::new(DistMessage::RegSend {
                 from,
                 to_name,
                 message,
-            }))
+            })))
         }
 
         // Op 7: GROUP_LEADER -- {7, FromPid, ToPid}
@@ -771,7 +784,10 @@ fn dispatch_op(
             check_arity(op, elements, 3)?;
             let from = extract_pid(&elements[1])?;
             let to = extract_pid(&elements[2])?;
-            Ok(DistEvent::Message(DistMessage::GroupLeader { from, to }))
+            Ok(DistEvent::Message(Box::new(DistMessage::GroupLeader {
+                from,
+                to,
+            })))
         }
 
         // Op 8: EXIT2 -- {8, FromPid, ToPid, Reason}
@@ -780,7 +796,11 @@ fn dispatch_op(
             let from = extract_pid(&elements[1])?;
             let to = extract_pid(&elements[2])?;
             let reason = elements[3].clone();
-            Ok(DistEvent::Message(DistMessage::Exit2 { from, to, reason }))
+            Ok(DistEvent::Message(Box::new(DistMessage::Exit2 {
+                from,
+                to,
+                reason,
+            })))
         }
 
         // Op 19: MONITOR_P -- {19, FromPid, ToProc, Ref}
@@ -789,7 +809,11 @@ fn dispatch_op(
             let from = extract_pid(&elements[1])?;
             let to = extract_monitor_target(&elements[2])?;
             let ref_ = extract_ref(&elements[3])?;
-            Ok(DistEvent::Message(DistMessage::MonitorP { from, to, ref_ }))
+            Ok(DistEvent::Message(Box::new(DistMessage::MonitorP {
+                from,
+                to,
+                ref_,
+            })))
         }
 
         // Op 20: DEMONITOR_P -- {20, FromPid, ToProc, Ref}
@@ -798,11 +822,11 @@ fn dispatch_op(
             let from = extract_pid(&elements[1])?;
             let to = extract_monitor_target(&elements[2])?;
             let ref_ = extract_ref(&elements[3])?;
-            Ok(DistEvent::Message(DistMessage::DemonitorP {
+            Ok(DistEvent::Message(Box::new(DistMessage::DemonitorP {
                 from,
                 to,
                 ref_,
-            }))
+            })))
         }
 
         // Op 21: MONITOR_P_EXIT -- {21, FromProc, ToPid, Ref, Reason}
@@ -812,12 +836,12 @@ fn dispatch_op(
             let to = extract_pid(&elements[2])?;
             let ref_ = extract_ref(&elements[3])?;
             let reason = elements[4].clone();
-            Ok(DistEvent::Message(DistMessage::MonitorPExit {
+            Ok(DistEvent::Message(Box::new(DistMessage::MonitorPExit {
                 from,
                 to,
                 ref_,
                 reason,
-            }))
+            })))
         }
 
         // Op 22: SEND_SENDER -- {22, FromPid, ToPid} + payload
@@ -826,11 +850,11 @@ fn dispatch_op(
             let from = extract_pid(&elements[1])?;
             let to = extract_pid(&elements[2])?;
             let message = decode_payload(remainder, attab, has_version_prefix)?;
-            Ok(DistEvent::Message(DistMessage::SendSender {
+            Ok(DistEvent::Message(Box::new(DistMessage::SendSender {
                 from,
                 to,
                 message,
-            }))
+            })))
         }
 
         // Op 24: PAYLOAD_EXIT -- {24, FromPid, ToPid} + reason payload
@@ -839,11 +863,11 @@ fn dispatch_op(
             let from = extract_pid(&elements[1])?;
             let to = extract_pid(&elements[2])?;
             let reason = decode_payload(remainder, attab, has_version_prefix)?;
-            Ok(DistEvent::Message(DistMessage::PayloadExit {
+            Ok(DistEvent::Message(Box::new(DistMessage::PayloadExit {
                 from,
                 to,
                 reason,
-            }))
+            })))
         }
 
         // Op 26: PAYLOAD_EXIT2 -- {26, FromPid, ToPid} + reason payload
@@ -852,11 +876,11 @@ fn dispatch_op(
             let from = extract_pid(&elements[1])?;
             let to = extract_pid(&elements[2])?;
             let reason = decode_payload(remainder, attab, has_version_prefix)?;
-            Ok(DistEvent::Message(DistMessage::PayloadExit2 {
+            Ok(DistEvent::Message(Box::new(DistMessage::PayloadExit2 {
                 from,
                 to,
                 reason,
-            }))
+            })))
         }
 
         // Op 28: PAYLOAD_MONITOR_P_EXIT -- {28, FromProc, ToPid, Ref} + reason payload
@@ -866,12 +890,14 @@ fn dispatch_op(
             let to = extract_pid(&elements[2])?;
             let ref_ = extract_ref(&elements[3])?;
             let reason = decode_payload(remainder, attab, has_version_prefix)?;
-            Ok(DistEvent::Message(DistMessage::PayloadMonitorPExit {
-                from,
-                to,
-                ref_,
-                reason,
-            }))
+            Ok(DistEvent::Message(Box::new(
+                DistMessage::PayloadMonitorPExit {
+                    from,
+                    to,
+                    ref_,
+                    reason,
+                },
+            )))
         }
 
         // Op 29: SPAWN_REQUEST -- {29, Ref, From, GL, {Mod, Fun, Arity}, Opts} + ArgList
@@ -892,7 +918,7 @@ fn dispatch_op(
                 None
             };
             let arg_list = decode_payload(remainder, attab, has_version_prefix)?;
-            Ok(DistEvent::Message(DistMessage::SpawnRequest {
+            Ok(DistEvent::Message(Box::new(DistMessage::SpawnRequest {
                 request_id,
                 from,
                 group_leader,
@@ -902,7 +928,7 @@ fn dispatch_op(
                 arg_list,
                 options,
                 trace_token,
-            }))
+            })))
         }
 
         // Op 31: SPAWN_REPLY -- {31, Ref, To, Flags, Result} (no payload)
@@ -929,13 +955,13 @@ fn dispatch_op(
             } else {
                 None
             };
-            Ok(DistEvent::Message(DistMessage::SpawnReply {
+            Ok(DistEvent::Message(Box::new(DistMessage::SpawnReply {
                 request_id,
                 to,
                 flags,
                 result,
                 trace_token,
-            }))
+            })))
         }
 
         // Op 33: ALIAS_SEND -- {33, FromPid, AliasRef} + payload
@@ -946,11 +972,11 @@ fn dispatch_op(
             let from = extract_pid(&elements[1])?;
             let alias = extract_ref(&elements[2])?;
             let message = decode_payload(remainder, attab, has_version_prefix)?;
-            Ok(DistEvent::Message(DistMessage::AliasSend {
+            Ok(DistEvent::Message(Box::new(DistMessage::AliasSend {
                 from,
                 alias,
                 message,
-            }))
+            })))
         }
 
         // Op 35: UNLINK_ID -- {35, Id, FromPid, ToPid}
@@ -959,7 +985,11 @@ fn dispatch_op(
             let id = extract_u64(&elements[1])?;
             let from = extract_pid(&elements[2])?;
             let to = extract_pid(&elements[3])?;
-            Ok(DistEvent::Message(DistMessage::UnlinkId { id, from, to }))
+            Ok(DistEvent::Message(Box::new(DistMessage::UnlinkId {
+                id,
+                from,
+                to,
+            })))
         }
 
         // Op 36: UNLINK_ID_ACK -- {36, Id, FromPid, ToPid}
@@ -968,11 +998,11 @@ fn dispatch_op(
             let id = extract_u64(&elements[1])?;
             let from = extract_pid(&elements[2])?;
             let to = extract_pid(&elements[3])?;
-            Ok(DistEvent::Message(DistMessage::UnlinkIdAck {
+            Ok(DistEvent::Message(Box::new(DistMessage::UnlinkIdAck {
                 id,
                 from,
                 to,
-            }))
+            })))
         }
 
         // Totally unknown op (not in OTP's enum dop).

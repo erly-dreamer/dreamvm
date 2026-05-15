@@ -256,7 +256,7 @@ impl Rpc {
         let DistEvent::Message(msg) = event else {
             return None;
         };
-        let (matched_alias, reply): (Ref, Term) = match msg {
+        let (matched_alias, reply): (Ref, Term) = match msg.as_ref() {
             DistMessage::AliasSend { alias, message, .. } => {
                 // Validate the message body is `{[alias|Ref], Reply}` and
                 // cross-check the inner Ref against the wire alias. Per

@@ -66,6 +66,17 @@ fn make_frame(control: &Term, payload: Option<&Term>) -> Vec<u8> {
     dist_frame(&dist_body_with_payload(control, payload))
 }
 
+/// Extract the inner `DistMessage` from a `DistEvent::Message`, panicking otherwise.
+///
+/// Convenience for tests: avoids nested box-deref in match patterns now that
+/// `DistEvent::Message` boxes its payload.
+fn msg_of(event: &DistEvent) -> &DistMessage {
+    match event {
+        DistEvent::Message(m) => m.as_ref(),
+        other => panic!("expected DistEvent::Message, got {other:?}"),
+    }
+}
+
 /// Build a test Pid with the given node name, id, serial, and creation.
 fn make_pid(node: &str, id: u32, serial: u32, creation: u32) -> Pid {
     let atom = Atom::from_utf8(node.as_bytes()).expect("valid atom");
@@ -310,7 +321,7 @@ fn decode_accepts_legacy_d0_header() {
     let events = conn.feed_bytes(&frame);
     assert_eq!(events.len(), 1, "expected one event");
     assert!(
-        matches!(events[0], DistEvent::Message(DistMessage::Link { .. })),
+        matches!(msg_of(&events[0]), DistMessage::Link { .. }),
         "expected Link decoded from legacy 'D' 0x00 frame; got {:?}",
         events[0]
     );
@@ -386,10 +397,7 @@ fn partial_body_buffered() {
     // Feed the rest.
     let events = conn.feed_bytes(&frame[mid..]);
     assert_eq!(events.len(), 1);
-    assert!(matches!(
-        events[0],
-        DistEvent::Message(DistMessage::Link { .. })
-    ));
+    assert!(matches!(msg_of(&events[0]), DistMessage::Link { .. }));
 }
 
 // ---------------------------------------------------------------------------
@@ -410,8 +418,8 @@ fn link_decode() {
     let mut conn = make_connection_via_handshake();
     let events = conn.feed_bytes(&frame);
     assert_eq!(events.len(), 1);
-    match &events[0] {
-        DistEvent::Message(DistMessage::Link { from, to }) => {
+    match msg_of(&events[0]) {
+        DistMessage::Link { from, to } => {
             assert_eq!(from, &pid_a);
             assert_eq!(to, &pid_b);
         }
@@ -435,8 +443,8 @@ fn link_encode() {
     let mut conn2 = make_connection_via_handshake();
     let events = conn2.feed_bytes(&frame_bytes);
     assert_eq!(events.len(), 1);
-    match &events[0] {
-        DistEvent::Message(DistMessage::Link { from, to }) => {
+    match msg_of(&events[0]) {
+        DistMessage::Link { from, to } => {
             assert_eq!(from, &pid_a);
             assert_eq!(to, &pid_b);
         }
@@ -462,8 +470,8 @@ fn send_decode() {
     let mut conn = make_connection_via_handshake();
     let events = conn.feed_bytes(&frame);
     assert_eq!(events.len(), 1);
-    match &events[0] {
-        DistEvent::Message(DistMessage::Send { to, message: msg }) => {
+    match msg_of(&events[0]) {
+        DistMessage::Send { to, message: msg } => {
             assert_eq!(to, &pid);
             assert_eq!(msg, &message);
         }
@@ -486,8 +494,8 @@ fn send_encode() {
     let mut conn2 = make_connection_via_handshake();
     let events = conn2.feed_bytes(&frame_bytes);
     assert_eq!(events.len(), 1);
-    match &events[0] {
-        DistEvent::Message(DistMessage::Send { to, message: m }) => {
+    match msg_of(&events[0]) {
+        DistMessage::Send { to, message: m } => {
             assert_eq!(to, &pid);
             assert_eq!(m, &message);
         }
@@ -515,12 +523,12 @@ fn exit_decode() {
     let mut conn = make_connection_via_handshake();
     let events = conn.feed_bytes(&frame);
     assert_eq!(events.len(), 1);
-    match &events[0] {
-        DistEvent::Message(DistMessage::Exit {
+    match msg_of(&events[0]) {
+        DistMessage::Exit {
             from: f,
             to: t,
             reason: r,
-        }) => {
+        } => {
             assert_eq!(f, &from);
             assert_eq!(t, &to);
             assert_eq!(r, &reason);
@@ -546,12 +554,12 @@ fn exit_encode_roundtrip() {
     let mut conn2 = make_connection_via_handshake();
     let events = conn2.feed_bytes(&frame_bytes);
     assert_eq!(events.len(), 1);
-    match &events[0] {
-        DistEvent::Message(DistMessage::Exit {
+    match msg_of(&events[0]) {
+        DistMessage::Exit {
             from: f,
             to: t,
             reason: r,
-        }) => {
+        } => {
             assert_eq!(f, &from);
             assert_eq!(t, &to);
             assert_eq!(r, &reason);
@@ -580,12 +588,12 @@ fn reg_send_decode() {
     let mut conn = make_connection_via_handshake();
     let events = conn.feed_bytes(&frame);
     assert_eq!(events.len(), 1);
-    match &events[0] {
-        DistEvent::Message(DistMessage::RegSend {
+    match msg_of(&events[0]) {
+        DistMessage::RegSend {
             from: f,
             to_name: t,
             message: m,
-        }) => {
+        } => {
             assert_eq!(f, &from);
             assert_eq!(t, &to_name);
             assert_eq!(m, &message);
@@ -611,12 +619,12 @@ fn reg_send_encode_roundtrip() {
     let mut conn2 = make_connection_via_handshake();
     let events = conn2.feed_bytes(&frame_bytes);
     assert_eq!(events.len(), 1);
-    match &events[0] {
-        DistEvent::Message(DistMessage::RegSend {
+    match msg_of(&events[0]) {
+        DistMessage::RegSend {
             from: f,
             to_name: t,
             message: m,
-        }) => {
+        } => {
             assert_eq!(f, &from);
             assert_eq!(t, &to_name);
             assert_eq!(m, &message);
@@ -643,8 +651,8 @@ fn group_leader_decode() {
     let mut conn = make_connection_via_handshake();
     let events = conn.feed_bytes(&frame);
     assert_eq!(events.len(), 1);
-    match &events[0] {
-        DistEvent::Message(DistMessage::GroupLeader { from: f, to: t }) => {
+    match msg_of(&events[0]) {
+        DistMessage::GroupLeader { from: f, to: t } => {
             assert_eq!(f, &from);
             assert_eq!(t, &to);
         }
@@ -667,8 +675,8 @@ fn group_leader_encode_roundtrip() {
     let mut conn2 = make_connection_via_handshake();
     let events = conn2.feed_bytes(&frame_bytes);
     assert_eq!(events.len(), 1);
-    match &events[0] {
-        DistEvent::Message(DistMessage::GroupLeader { from: f, to: t }) => {
+    match msg_of(&events[0]) {
+        DistMessage::GroupLeader { from: f, to: t } => {
             assert_eq!(f, &from);
             assert_eq!(t, &to);
         }
@@ -696,12 +704,12 @@ fn exit2_decode() {
     let mut conn = make_connection_via_handshake();
     let events = conn.feed_bytes(&frame);
     assert_eq!(events.len(), 1);
-    match &events[0] {
-        DistEvent::Message(DistMessage::Exit2 {
+    match msg_of(&events[0]) {
+        DistMessage::Exit2 {
             from: f,
             to: t,
             reason: r,
-        }) => {
+        } => {
             assert_eq!(f, &from);
             assert_eq!(t, &to);
             assert_eq!(r, &reason);
@@ -727,12 +735,12 @@ fn exit2_encode_roundtrip() {
     let mut conn2 = make_connection_via_handshake();
     let events = conn2.feed_bytes(&frame_bytes);
     assert_eq!(events.len(), 1);
-    match &events[0] {
-        DistEvent::Message(DistMessage::Exit2 {
+    match msg_of(&events[0]) {
+        DistMessage::Exit2 {
             from: f,
             to: t,
             reason: r,
-        }) => {
+        } => {
             assert_eq!(f, &from);
             assert_eq!(t, &to);
             assert_eq!(r, &reason);
@@ -761,12 +769,12 @@ fn monitor_p_pid_target_decode() {
     let mut conn = make_connection_via_handshake();
     let events = conn.feed_bytes(&frame);
     assert_eq!(events.len(), 1);
-    match &events[0] {
-        DistEvent::Message(DistMessage::MonitorP {
+    match msg_of(&events[0]) {
+        DistMessage::MonitorP {
             from: f,
             to: MT::Pid(t),
             ref_: r,
-        }) => {
+        } => {
             assert_eq!(f, &from);
             assert_eq!(t, &to_pid);
             assert_eq!(r, &ref_);
@@ -791,12 +799,12 @@ fn monitor_p_name_target_decode() {
     let mut conn = make_connection_via_handshake();
     let events = conn.feed_bytes(&frame);
     assert_eq!(events.len(), 1);
-    match &events[0] {
-        DistEvent::Message(DistMessage::MonitorP {
+    match msg_of(&events[0]) {
+        DistMessage::MonitorP {
             from: f,
             to: MT::Name(n),
             ref_: r,
-        }) => {
+        } => {
             assert_eq!(f, &from);
             assert_eq!(n, &name);
             assert_eq!(r, &ref_);
@@ -822,12 +830,12 @@ fn monitor_p_encode_roundtrip() {
     let mut conn2 = make_connection_via_handshake();
     let events = conn2.feed_bytes(&frame_bytes);
     assert_eq!(events.len(), 1);
-    match &events[0] {
-        DistEvent::Message(DistMessage::MonitorP {
+    match msg_of(&events[0]) {
+        DistMessage::MonitorP {
             from: f,
             to: MT::Name(n),
             ref_: r,
-        }) => {
+        } => {
             assert_eq!(f, &from);
             assert_eq!(n.as_str(), "server");
             assert_eq!(r, &ref_);
@@ -856,12 +864,12 @@ fn demonitor_p_decode() {
     let mut conn = make_connection_via_handshake();
     let events = conn.feed_bytes(&frame);
     assert_eq!(events.len(), 1);
-    match &events[0] {
-        DistEvent::Message(DistMessage::DemonitorP {
+    match msg_of(&events[0]) {
+        DistMessage::DemonitorP {
             from: f,
             to: MT::Pid(t),
             ref_: r,
-        }) => {
+        } => {
             assert_eq!(f, &from);
             assert_eq!(t, &to_pid);
             assert_eq!(r, &ref_);
@@ -887,10 +895,7 @@ fn demonitor_p_encode_roundtrip() {
     let mut conn2 = make_connection_via_handshake();
     let events = conn2.feed_bytes(&frame_bytes);
     assert_eq!(events.len(), 1);
-    assert!(matches!(
-        events[0],
-        DistEvent::Message(DistMessage::DemonitorP { .. })
-    ));
+    assert!(matches!(msg_of(&events[0]), DistMessage::DemonitorP { .. }));
 }
 
 // ---------------------------------------------------------------------------
@@ -915,13 +920,13 @@ fn monitor_p_exit_decode() {
     let mut conn = make_connection_via_handshake();
     let events = conn.feed_bytes(&frame);
     assert_eq!(events.len(), 1);
-    match &events[0] {
-        DistEvent::Message(DistMessage::MonitorPExit {
+    match msg_of(&events[0]) {
+        DistMessage::MonitorPExit {
             from: MT::Pid(f),
             to: t,
             ref_: r,
             reason: rs,
-        }) => {
+        } => {
             assert_eq!(f, &from_pid);
             assert_eq!(t, &to);
             assert_eq!(r, &ref_);
@@ -950,10 +955,10 @@ fn monitor_p_exit_encode_roundtrip() {
     let mut conn2 = make_connection_via_handshake();
     let events = conn2.feed_bytes(&frame_bytes);
     assert_eq!(events.len(), 1);
-    match &events[0] {
-        DistEvent::Message(DistMessage::MonitorPExit {
+    match msg_of(&events[0]) {
+        DistMessage::MonitorPExit {
             to: t, reason: r, ..
-        }) => {
+        } => {
             assert_eq!(t, &to);
             assert_eq!(r, &reason);
         }
@@ -980,12 +985,12 @@ fn send_sender_decode() {
     let mut conn = make_connection_via_handshake();
     let events = conn.feed_bytes(&frame);
     assert_eq!(events.len(), 1);
-    match &events[0] {
-        DistEvent::Message(DistMessage::SendSender {
+    match msg_of(&events[0]) {
+        DistMessage::SendSender {
             from: f,
             to: t,
             message: m,
-        }) => {
+        } => {
             assert_eq!(f, &from);
             assert_eq!(t, &to);
             assert_eq!(m, &message);
@@ -1011,12 +1016,12 @@ fn send_sender_encode_roundtrip() {
     let mut conn2 = make_connection_via_handshake();
     let events = conn2.feed_bytes(&frame_bytes);
     assert_eq!(events.len(), 1);
-    match &events[0] {
-        DistEvent::Message(DistMessage::SendSender {
+    match msg_of(&events[0]) {
+        DistMessage::SendSender {
             from: f,
             to: t,
             message: m,
-        }) => {
+        } => {
             assert_eq!(f, &from);
             assert_eq!(t, &to);
             assert_eq!(m, &message);
@@ -1044,12 +1049,12 @@ fn payload_exit_decode() {
     let mut conn = make_connection_via_handshake();
     let events = conn.feed_bytes(&frame);
     assert_eq!(events.len(), 1);
-    match &events[0] {
-        DistEvent::Message(DistMessage::PayloadExit {
+    match msg_of(&events[0]) {
+        DistMessage::PayloadExit {
             from: f,
             to: t,
             reason: r,
-        }) => {
+        } => {
             assert_eq!(f, &from);
             assert_eq!(t, &to);
             assert_eq!(r, &reason);
@@ -1075,12 +1080,12 @@ fn payload_exit_encode_roundtrip() {
     let mut conn2 = make_connection_via_handshake();
     let events = conn2.feed_bytes(&frame_bytes);
     assert_eq!(events.len(), 1);
-    match &events[0] {
-        DistEvent::Message(DistMessage::PayloadExit {
+    match msg_of(&events[0]) {
+        DistMessage::PayloadExit {
             from: f,
             to: t,
             reason: r,
-        }) => {
+        } => {
             assert_eq!(f, &from);
             assert_eq!(t, &to);
             assert_eq!(r, &reason);
@@ -1108,12 +1113,12 @@ fn payload_exit2_decode() {
     let mut conn = make_connection_via_handshake();
     let events = conn.feed_bytes(&frame);
     assert_eq!(events.len(), 1);
-    match &events[0] {
-        DistEvent::Message(DistMessage::PayloadExit2 {
+    match msg_of(&events[0]) {
+        DistMessage::PayloadExit2 {
             from: f,
             to: t,
             reason: r,
-        }) => {
+        } => {
             assert_eq!(f, &from);
             assert_eq!(t, &to);
             assert_eq!(r, &reason);
@@ -1140,8 +1145,8 @@ fn payload_exit2_encode_roundtrip() {
     let events = conn2.feed_bytes(&frame_bytes);
     assert_eq!(events.len(), 1);
     assert!(matches!(
-        events[0],
-        DistEvent::Message(DistMessage::PayloadExit2 { .. })
+        msg_of(&events[0]),
+        DistMessage::PayloadExit2 { .. }
     ));
 }
 
@@ -1166,13 +1171,13 @@ fn payload_monitor_p_exit_decode() {
     let mut conn = make_connection_via_handshake();
     let events = conn.feed_bytes(&frame);
     assert_eq!(events.len(), 1);
-    match &events[0] {
-        DistEvent::Message(DistMessage::PayloadMonitorPExit {
+    match msg_of(&events[0]) {
+        DistMessage::PayloadMonitorPExit {
             from: MT::Pid(f),
             to: t,
             ref_: r,
             reason: rs,
-        }) => {
+        } => {
             assert_eq!(f, &from);
             assert_eq!(t, &to);
             assert_eq!(r, &ref_);
@@ -1202,8 +1207,8 @@ fn payload_monitor_p_exit_encode_roundtrip() {
     let events = conn2.feed_bytes(&frame_bytes);
     assert_eq!(events.len(), 1);
     assert!(matches!(
-        events[0],
-        DistEvent::Message(DistMessage::PayloadMonitorPExit { .. })
+        msg_of(&events[0]),
+        DistMessage::PayloadMonitorPExit { .. }
     ));
 }
 
@@ -1227,12 +1232,12 @@ fn unlink_id_decode() {
     let mut conn = make_connection_via_handshake();
     let events = conn.feed_bytes(&frame);
     assert_eq!(events.len(), 1);
-    match &events[0] {
-        DistEvent::Message(DistMessage::UnlinkId {
+    match msg_of(&events[0]) {
+        DistMessage::UnlinkId {
             id: i,
             from: f,
             to: t,
-        }) => {
+        } => {
             assert_eq!(*i, id);
             assert_eq!(f, &from);
             assert_eq!(t, &to);
@@ -1258,12 +1263,12 @@ fn unlink_id_encode_roundtrip() {
     let mut conn2 = make_connection_via_handshake();
     let events = conn2.feed_bytes(&frame_bytes);
     assert_eq!(events.len(), 1);
-    match &events[0] {
-        DistEvent::Message(DistMessage::UnlinkId {
+    match msg_of(&events[0]) {
+        DistMessage::UnlinkId {
             id: i,
             from: f,
             to: t,
-        }) => {
+        } => {
             assert_eq!(*i, id);
             assert_eq!(f, &from);
             assert_eq!(t, &to);
@@ -1292,12 +1297,12 @@ fn unlink_id_ack_decode() {
     let mut conn = make_connection_via_handshake();
     let events = conn.feed_bytes(&frame);
     assert_eq!(events.len(), 1);
-    match &events[0] {
-        DistEvent::Message(DistMessage::UnlinkIdAck {
+    match msg_of(&events[0]) {
+        DistMessage::UnlinkIdAck {
             id: i,
             from: f,
             to: t,
-        }) => {
+        } => {
             assert_eq!(*i, id);
             assert_eq!(f, &from);
             assert_eq!(t, &to);
@@ -1324,8 +1329,8 @@ fn unlink_id_ack_encode_roundtrip() {
     let events = conn2.feed_bytes(&frame_bytes);
     assert_eq!(events.len(), 1);
     assert!(matches!(
-        events[0],
-        DistEvent::Message(DistMessage::UnlinkIdAck { .. })
+        msg_of(&events[0]),
+        DistMessage::UnlinkIdAck { .. }
     ));
 }
 
@@ -1351,8 +1356,8 @@ fn unlink_id_large_u64_encode_roundtrip() {
     let mut conn2 = make_connection_via_handshake();
     let events = conn2.feed_bytes(&frame_bytes);
     assert_eq!(events.len(), 1);
-    match &events[0] {
-        DistEvent::Message(DistMessage::UnlinkId { id: i, .. }) => {
+    match msg_of(&events[0]) {
+        DistMessage::UnlinkId { id: i, .. } => {
             assert_eq!(*i, id);
         }
         other => panic!("expected UnlinkId, got {other:?}"),
@@ -1580,8 +1585,8 @@ fn passthrough_tag_accepted() {
     let mut conn = make_connection_via_handshake();
     let events = conn.feed_bytes(&frame);
     assert_eq!(events.len(), 1);
-    match &events[0] {
-        DistEvent::Message(DistMessage::Link { from, to }) => {
+    match msg_of(&events[0]) {
+        DistMessage::Link { from, to } => {
             assert_eq!(from, &pid_a);
             assert_eq!(to, &pid_b);
         }
@@ -1644,12 +1649,12 @@ fn alias_send_decode() {
     let mut conn = make_connection_via_handshake();
     let events = conn.feed_bytes(&frame);
     assert_eq!(events.len(), 1, "expected one event, got {events:?}");
-    match &events[0] {
-        DistEvent::Message(DistMessage::AliasSend {
+    match msg_of(&events[0]) {
+        DistMessage::AliasSend {
             from: got_from,
             alias: got_alias,
             message: got_message,
-        }) => {
+        } => {
             assert_eq!(got_from, &from);
             assert_eq!(got_alias, &alias);
             assert_eq!(got_message, &message);
@@ -1676,12 +1681,12 @@ fn alias_send_encode_round_trip() {
     let mut conn2 = make_connection_via_handshake();
     let events = conn2.feed_bytes(&frame_bytes);
     assert_eq!(events.len(), 1);
-    match &events[0] {
-        DistEvent::Message(DistMessage::AliasSend {
+    match msg_of(&events[0]) {
+        DistMessage::AliasSend {
             from: got_from,
             alias: got_alias,
             message: got_message,
-        }) => {
+        } => {
             assert_eq!(got_from, &from);
             assert_eq!(got_alias, &alias);
             assert_eq!(got_message, &message);
@@ -2056,8 +2061,8 @@ fn spawn_request_decode_op29() {
     let events = conn.feed_bytes(&frame);
 
     assert_eq!(events.len(), 1, "expected one event; got {events:?}");
-    match &events[0] {
-        DistEvent::Message(DistMessage::SpawnRequest {
+    match msg_of(&events[0]) {
+        DistMessage::SpawnRequest {
             request_id,
             from,
             group_leader,
@@ -2067,7 +2072,7 @@ fn spawn_request_decode_op29() {
             options,
             trace_token,
             ..
-        }) => {
+        } => {
             assert_eq!(request_id, &ref_id);
             assert_eq!(from, &pid_from);
             assert_eq!(group_leader, &pid_gl);
@@ -2112,8 +2117,8 @@ fn spawn_request_tt_decode_op30() {
     let events = conn.feed_bytes(&frame);
 
     assert_eq!(events.len(), 1, "expected one event; got {events:?}");
-    match &events[0] {
-        DistEvent::Message(DistMessage::SpawnRequest { trace_token, .. }) => {
+    match msg_of(&events[0]) {
+        DistMessage::SpawnRequest { trace_token, .. } => {
             assert!(trace_token.is_some(), "trace_token should be Some");
         }
         other => panic!("expected SpawnRequest; got {other:?}"),
@@ -2139,14 +2144,14 @@ fn spawn_reply_decode_op31_spawned() {
     let events = conn.feed_bytes(&frame);
 
     assert_eq!(events.len(), 1);
-    match &events[0] {
-        DistEvent::Message(DistMessage::SpawnReply {
+    match msg_of(&events[0]) {
+        DistMessage::SpawnReply {
             request_id,
             to,
             flags: f,
             result,
             trace_token,
-        }) => {
+        } => {
             assert_eq!(request_id, &ref_id);
             assert_eq!(to, &pid_to);
             assert!(f.link_setup);
@@ -2176,8 +2181,8 @@ fn spawn_reply_decode_op31_error() {
     let events = conn.feed_bytes(&frame);
 
     assert_eq!(events.len(), 1);
-    match &events[0] {
-        DistEvent::Message(DistMessage::SpawnReply { result, .. }) => {
+    match msg_of(&events[0]) {
+        DistMessage::SpawnReply { result, .. } => {
             assert_eq!(result, &SpawnResult::Error(err_atom.clone()));
         }
         other => panic!("expected SpawnReply; got {other:?}"),
@@ -2204,8 +2209,8 @@ fn spawn_reply_tt_decode_op32() {
     let events = conn.feed_bytes(&frame);
 
     assert_eq!(events.len(), 1);
-    match &events[0] {
-        DistEvent::Message(DistMessage::SpawnReply { trace_token, .. }) => {
+    match msg_of(&events[0]) {
+        DistMessage::SpawnReply { trace_token, .. } => {
             assert!(
                 trace_token.is_some(),
                 "trace_token should be Some for op 32"
@@ -2246,8 +2251,8 @@ fn spawn_request_round_trip() {
     let events = decoder.feed_bytes(&frame);
 
     assert_eq!(events.len(), 1);
-    match &events[0] {
-        DistEvent::Message(DistMessage::SpawnRequest {
+    match msg_of(&events[0]) {
+        DistMessage::SpawnRequest {
             request_id,
             from,
             group_leader,
@@ -2257,7 +2262,7 @@ fn spawn_request_round_trip() {
             options,
             trace_token,
             ..
-        }) => {
+        } => {
             assert_eq!(request_id, &ref_id);
             assert_eq!(from, &pid_from);
             assert_eq!(group_leader, &pid_gl);
@@ -2294,14 +2299,14 @@ fn spawn_reply_round_trip() {
     let events = decoder.feed_bytes(&frame);
 
     assert_eq!(events.len(), 1);
-    match &events[0] {
-        DistEvent::Message(DistMessage::SpawnReply {
+    match msg_of(&events[0]) {
+        DistMessage::SpawnReply {
             request_id,
             to,
             flags: f,
             result,
             trace_token,
-        }) => {
+        } => {
             assert_eq!(request_id, &ref_id);
             assert_eq!(to, &pid_to);
             assert!(f.link_setup);
@@ -2331,6 +2336,29 @@ fn spawn_request_encode_rejected_without_dflag_spawn() {
         arity: 0,
         arg_list: Term::Nil,
         options: vec![],
+        trace_token: None,
+    };
+    let result = conn.send(msg);
+    match result {
+        Err(DistError::FeatureNotNegotiated { flag: DFlag::Spawn }) => { /* expected */ }
+        other => panic!("expected FeatureNotNegotiated(Spawn); got {other:?}"),
+    }
+}
+
+/// Encode rejection: DFLAG_SPAWN not negotiated -> FeatureNotNegotiated (SpawnReply).
+#[test]
+fn spawn_reply_encode_rejected_without_dflag_spawn() {
+    use rizer_erldist::DFlag;
+    let mut conn = make_connection_via_handshake(); // no DFlag::Spawn
+    assert!(!conn.negotiated_flags().contains(DFlag::Spawn));
+
+    let ref_id = make_ref("a@localhost", 1, 2);
+    let pid = make_pid("a@localhost", 10, 0, 1);
+    let msg = DistMessage::SpawnReply {
+        request_id: ref_id,
+        to: pid,
+        flags: SpawnReplyFlags::from_raw(0),
+        result: SpawnResult::Error(make_atom("badarg")),
         trace_token: None,
     };
     let result = conn.send(msg);
@@ -2386,8 +2414,8 @@ fn spawn_opts_decode_all_variants() {
     let events = conn.feed_bytes(&frame);
 
     assert_eq!(events.len(), 1);
-    match &events[0] {
-        DistEvent::Message(DistMessage::SpawnRequest { options, .. }) => {
+    match msg_of(&events[0]) {
+        DistMessage::SpawnRequest { options, .. } => {
             assert_eq!(options.len(), 6);
             assert!(matches!(options[0], SpawnOption::Link));
             assert!(matches!(options[1], SpawnOption::Monitor));

@@ -147,7 +147,7 @@ fn find_rex_gen_envelope(events: &[DistEvent]) -> Option<&DistMessage> {
         };
         let DistMessage::RegSend {
             to_name, message, ..
-        } = msg
+        } = msg.as_ref()
         else {
             continue;
         };
@@ -165,7 +165,7 @@ fn find_rex_gen_envelope(events: &[DistEvent]) -> Option<&DistMessage> {
             continue;
         };
         if label.as_str() == "$gen_call" || label.as_str() == "$gen_cast" {
-            return Some(msg);
+            return Some(msg.as_ref());
         }
     }
     None

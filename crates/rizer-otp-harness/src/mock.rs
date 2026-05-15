@@ -229,11 +229,11 @@ impl Adapter for MockAdapter {
                     tail: Box::new(Term::Reference(alias.clone())),
                 };
                 let message = Term::Tuple(vec![tag, reply_term]);
-                Ok(vec![DistEvent::Message(DistMessage::AliasSend {
+                Ok(vec![DistEvent::Message(Box::new(DistMessage::AliasSend {
                     from,
                     alias,
                     message,
-                })])
+                }))])
             }
         }
     }
