@@ -850,5 +850,6 @@ pub(crate) fn term_type_name(term: &Term) -> &'static str {
         Term::Reference(_) => "reference",
         Term::Export(_) => "export",
         Term::NewFun(_) => "new_fun",
+        Term::AtomCacheRef(_) => "atom_cache_ref",
     }
 }

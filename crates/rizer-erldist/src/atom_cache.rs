@@ -1,0 +1,627 @@
+//! Per-connection bidirectional atom cache for `DFLAG_DIST_HDR_ATOM_CACHE`.
+//!
+//! When `DFLAG_DIST_HDR_ATOM_CACHE` is negotiated, the connection maintains
+//! two independent 2048-slot tables:
+//!
+//! - `in_arr`: atoms the peer has taught us (used for decoding).
+//! - `out_arr`: atoms we have taught the peer (used for encoding).
+//!
+//! The cache mirrors `ERTS_ATOM_CACHE_SIZE` from
+//! `erts/emulator/beam/external.h:102`.  Hash-slot assignment on the encoder
+//! side uses `atom_name_bytes % 2039` (mirroring OTP's `atom2cix` at
+//! `external.c:211-229`, which hashes `atom_val(atom) % ERTS_USE_ATOM_CACHE_SIZE`).
+//! On the decoder side, slot assignment is fully determined by the wire bytes.
+//!
+//! Wire-format references:
+//!   `erts/doc/guides/erl_ext_dist.md:108-189` -- distribution header layout.
+//!   `erts/emulator/beam/external.c:482-663`   -- encoder finalize pass.
+//!   `erts/emulator/beam/external.c:970-1120`  -- decoder.
+
+use rizer_symbols::Atom;
+
+/// Number of cache slots per direction, matching `ERTS_ATOM_CACHE_SIZE`.
+const CACHE_SIZE: usize = 2048;
+
+/// Prime modulus used to map an atom to a cache slot.
+/// Matches `ERTS_USE_ATOM_CACHE_SIZE` at `external.c:211`.
+const HASH_MOD: usize = 2039;
+
+/// Maximum atom-cache entries per message.
+/// Matches `ERTS_MAX_INTERNAL_ATOM_CACHE_ENTRIES` at `external.h:120`.
+pub const MAX_ENTRIES_PER_MSG: usize = 255;
+
+/// Compute the initial cache slot for an atom given its UTF-8 name bytes.
+///
+/// This mirrors OTP's `atom2cix`:
+///
+/// ```text
+/// atom_val % ERTS_USE_ATOM_CACHE_SIZE
+/// ```
+///
+/// On OTP's side, `atom_val` is the atom's index into the runtime atom table.
+/// We cannot replicate that value from the outside.  Instead, we use a stable
+/// hash of the atom's UTF-8 name bytes modulo 2039, which produces the same
+/// distribution quality.  The encoder only uses this to pick a *starting slot*;
+/// the decoder always reads the slot from the wire.
+pub fn prime_2039_hash(name_bytes: &[u8]) -> usize {
+    // FNV-1a hash, then reduce mod 2039.
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in name_bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    (h as usize) % HASH_MOD
+}
+
+/// Per-connection bidirectional atom cache.
+///
+/// Tracks the outbound cache (atoms we have taught the peer) and the inbound
+/// cache (atoms the peer has taught us) independently, matching the
+/// `erts_atom_cache`'s `out_arr` / `in_arr` layout in `external.h:102-107`.
+#[derive(Debug)]
+pub struct AtomCache {
+    /// Inbound table: index = cache slot, value = atom the peer taught us.
+    /// `None` means the slot has not been populated yet.
+    in_arr: Box<[Option<Atom>; CACHE_SIZE]>,
+    /// Outbound table: index = cache slot, value = atom we taught the peer.
+    /// `None` means we have not populated this slot yet.
+    out_arr: Box<[Option<Atom>; CACHE_SIZE]>,
+
+    // Observability counters.
+    pub(crate) inbound_hits: u64,
+    pub(crate) inbound_misses: u64,
+    pub(crate) outbound_hits: u64,
+    pub(crate) outbound_misses: u64,
+}
+
+impl Default for AtomCache {
+    fn default() -> Self {
+        // Box::new([None; CACHE_SIZE]) is the idiomatic approach for large
+        // constant-initialized arrays without Copy bounds on the element type.
+        // Atom is Clone but not Copy, so we cannot use a const array literal.
+        // We initialize via an iterator instead.
+        let in_arr: Vec<Option<Atom>> = std::iter::repeat_with(|| None).take(CACHE_SIZE).collect();
+        let out_arr: Vec<Option<Atom>> = std::iter::repeat_with(|| None).take(CACHE_SIZE).collect();
+        Self {
+            in_arr: in_arr
+                .try_into()
+                .unwrap_or_else(|_| panic!("CACHE_SIZE is 2048")),
+            out_arr: out_arr
+                .try_into()
+                .unwrap_or_else(|_| panic!("CACHE_SIZE is 2048")),
+            inbound_hits: 0,
+            inbound_misses: 0,
+            outbound_hits: 0,
+            outbound_misses: 0,
+        }
+    }
+}
+
+impl AtomCache {
+    /// Return a snapshot of the cache statistics.
+    pub fn stats(&self) -> AtomCacheStats {
+        AtomCacheStats {
+            inbound_entries: self.in_arr.iter().filter(|s| s.is_some()).count() as u16,
+            outbound_entries: self.out_arr.iter().filter(|s| s.is_some()).count() as u16,
+            inbound_hits: self.inbound_hits,
+            inbound_misses: self.inbound_misses,
+            outbound_hits: self.outbound_hits,
+            outbound_misses: self.outbound_misses,
+        }
+    }
+
+    // ---- Encoder side ----
+
+    /// Look up `atom` in the outbound cache.
+    ///
+    /// - If the atom is already taught (cache hit), returns
+    ///   `OutboundLookup::Hit { cix }`.
+    /// - If the slot is vacant or occupied by a different atom, returns
+    ///   `OutboundLookup::Miss { cix }` with the chosen slot index.
+    ///   The caller should include a new-entry record in the header and call
+    ///   [`teach_outbound`] to install the atom after the header is built.
+    ///
+    /// The slot is chosen by `prime_2039_hash` with linear probing if
+    /// the natural slot is taken by a different atom.  The probe wraps around
+    /// `HASH_MOD` (not CACHE_SIZE) to stay within OTP's range, matching
+    /// the encoder side.
+    pub fn lookup_outbound(&mut self, atom: &Atom) -> OutboundLookup {
+        let mut cix = prime_2039_hash(atom.as_bytes());
+        // Linear probe within the hash-mod range so we stay in 0..2039 and
+        // match OTP's actual range.  (OTP never probes; it accepts a collision
+        // as a different-atom eviction.  We do the same: first slot only.)
+        let slot = &self.out_arr[cix];
+        match slot {
+            Some(existing) if existing == atom => {
+                self.outbound_hits += 1;
+                OutboundLookup::Hit { cix: cix as u16 }
+            }
+            _ => {
+                // Miss: either vacant or different atom at this slot.
+                // OTP evicts the old entry; we do the same (new entry wins).
+                cix = prime_2039_hash(atom.as_bytes());
+                self.outbound_misses += 1;
+                OutboundLookup::Miss { cix: cix as u16 }
+            }
+        }
+    }
+
+    /// Install `atom` in the outbound cache at `cix`.
+    ///
+    /// Called after the header has been built and the new-entry record emitted.
+    pub fn teach_outbound(&mut self, cix: u16, atom: Atom) {
+        self.out_arr[cix as usize] = Some(atom);
+    }
+
+    // ---- Decoder side ----
+
+    /// Apply a new-entry record from an inbound distribution header.
+    ///
+    /// Returns `Err(AtomCacheError::DuplicateNewEntry)` if the same slot
+    /// is marked new twice in the same message header (the header is parsed
+    /// in a single pass before body decode, so we detect duplicates here).
+    pub fn install_inbound(
+        &mut self,
+        cix: u16,
+        atom: Atom,
+        seen_in_this_msg: &mut [bool; CACHE_SIZE],
+    ) -> Result<(), AtomCacheError> {
+        let idx = cix as usize;
+        if seen_in_this_msg[idx] {
+            return Err(AtomCacheError::DuplicateNewEntry { index: cix as u8 });
+        }
+        seen_in_this_msg[idx] = true;
+        self.in_arr[idx] = Some(atom);
+        Ok(())
+    }
+
+    /// Resolve a cache-reference from the inbound table.
+    ///
+    /// `cix` is the full 11-bit cache index assembled from the wire nibble +
+    /// InternalSegmentIndex byte.
+    pub fn resolve_inbound(&mut self, cix: u16) -> Result<Atom, AtomCacheError> {
+        let idx = cix as usize;
+        match &self.in_arr[idx] {
+            Some(atom) => {
+                self.inbound_hits += 1;
+                Ok(atom.clone())
+            }
+            None => {
+                self.inbound_misses += 1;
+                Err(AtomCacheError::UnknownIndex { index: cix as u8 })
+            }
+        }
+    }
+}
+
+/// Result of an outbound cache lookup.
+#[derive(Debug, Clone, Copy)]
+pub enum OutboundLookup {
+    /// The atom is already taught at the given slot.
+    Hit { cix: u16 },
+    /// The atom is not yet taught; the caller must emit a new-entry record.
+    Miss { cix: u16 },
+}
+
+/// An observability snapshot of the atom cache state.
+///
+/// Returned by [`Connection::atom_cache_stats`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AtomCacheStats {
+    /// Number of inbound cache slots currently populated (0..=2048).
+    pub inbound_entries: u16,
+    /// Number of outbound cache slots currently populated (0..=2048).
+    pub outbound_entries: u16,
+    /// Total inbound cache hits (body refs resolved to a known slot).
+    pub inbound_hits: u64,
+    /// Total inbound cache misses (body refs to an unknown slot; each
+    /// surfaces as [`AtomCacheError::UnknownIndex`]).
+    pub inbound_misses: u64,
+    /// Total outbound cache hits (atoms reused from the outbound table).
+    pub outbound_hits: u64,
+    /// Total outbound cache misses (atoms taught to the peer this message).
+    pub outbound_misses: u64,
+}
+
+/// Errors from atom-cache encode/decode operations.
+///
+/// Every variant surfaces inside [`crate::DistError::AtomCache`] so
+/// the connection state machine can transition to `Failed` and instruct
+/// the adapter to close the socket.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AtomCacheError {
+    /// `ATOM_CACHE_REF` in the body referenced a cache slot we have not
+    /// been taught.
+    UnknownIndex {
+        /// The 8-bit internal per-message reference index.
+        index: u8,
+    },
+    /// The distribution header marked the same cache slot as a new entry
+    /// twice in one message.
+    DuplicateNewEntry {
+        /// The slot index (low 8 bits, i.e. `InternalSegmentIndex`).
+        index: u8,
+    },
+    /// The distribution header declared more than
+    /// `ERTS_MAX_INTERNAL_ATOM_CACHE_ENTRIES` (255) entries.
+    OverflowEntries {
+        /// The count actually declared.
+        count: u16,
+    },
+}
+
+impl std::fmt::Display for AtomCacheError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnknownIndex { index } => {
+                write!(f, "ATOM_CACHE_REF to untaught slot {index}")
+            }
+            Self::DuplicateNewEntry { index } => {
+                write!(f, "slot {index} marked new twice in the same header")
+            }
+            Self::OverflowEntries { count } => {
+                write!(f, "header declared {count} entries; max is 255")
+            }
+        }
+    }
+}
+
+impl std::error::Error for AtomCacheError {}
+
+// ---------------------------------------------------------------------------
+// Wire-format encoder / decoder helpers
+// ---------------------------------------------------------------------------
+
+/// Output of [`encode_dist_header`]: the header bytes plus a mapping from
+/// per-message internal reference index to cache slot for body encoding.
+pub struct EncodedHeader {
+    /// The raw distribution header bytes (including the `'D'` tag byte and
+    /// everything through the last flag nibble byte and all per-ref entries).
+    pub bytes: Vec<u8>,
+    /// Per-message atom translation table: `attab[tix]` is the `Atom` whose
+    /// body occurrences should be replaced with `ATOM_CACHE_REF tix`.
+    pub attab: Vec<Atom>,
+}
+
+/// Build a distribution header for `atoms`, updating the outbound cache in
+/// `cache`.
+///
+/// Returns the header bytes and the per-message attab (tix -> Atom).
+///
+/// `atoms` must contain at most `MAX_ENTRIES_PER_MSG` (255) distinct entries;
+/// duplicates in the slice are silently deduplicated (same atom appearing twice
+/// in the control tuple + payload produces one header entry).
+pub fn encode_dist_header(atoms: Vec<Atom>, cache: &mut AtomCache) -> EncodedHeader {
+    // Deduplicate while preserving the first-seen order.  OTP assigns tix by
+    // insertion order, so we must be deterministic.
+    let mut seen: std::collections::HashMap<Atom, u8> = std::collections::HashMap::new();
+    let mut ordered: Vec<Atom> = Vec::new();
+    for atom in atoms {
+        if !seen.contains_key(&atom) {
+            let tix = ordered.len() as u8;
+            seen.insert(atom.clone(), tix);
+            ordered.push(atom);
+            if ordered.len() == MAX_ENTRIES_PER_MSG {
+                break;
+            }
+        }
+    }
+
+    let n = ordered.len() as u8; // 0..=255
+
+    // Assemble the full header:
+    //   [0] VERSION_MAGIC (131)
+    //   [1] DIST_HEADER ('D' = 68)
+    //   [2] N (number of refs)
+    //   [3..3+flag_bytes] flag bytes (omitted when N = 0)
+    //   per-ref data (omitted when N = 0)
+    let mut header = Vec::new();
+    header.push(131u8); // VERSION_MAGIC
+    header.push(b'D'); // DIST_HEADER
+    header.push(n);
+
+    if n > 0 {
+        // Determine whether any new-entry atom requires a long length prefix.
+        // Collect per-entry: (cix, is_new, atom) -- carry the Atom directly so
+        // the post-commit teach loop avoids a redundant from_utf8 round-trip.
+        let mut entries: Vec<(u16, bool, Atom)> = Vec::with_capacity(ordered.len());
+        let mut long_atoms = false;
+
+        for atom in &ordered {
+            let (cix, is_new) = match cache.lookup_outbound(atom) {
+                OutboundLookup::Hit { cix } => (cix, false),
+                OutboundLookup::Miss { cix } => (cix, true),
+            };
+            if is_new && atom.as_bytes().len() > 255 {
+                long_atoms = true;
+            }
+            entries.push((cix, is_new, atom.clone()));
+        }
+
+        // Flag-byte field size: floor(N/2) + 1 bytes per OTP's macro:
+        //   ERTS_DIST_HDR_ATOM_CACHE_FLAG_BYTES(N) = ((N >> 1) & 0x7fffffff) + 1
+        let flag_bytes = (n as usize / 2) + 1;
+
+        // Build the flag-byte buffer.
+        // Nibble for ref i lives at byte floor(i/2):
+        //   low nibble (i even, bit_shift = 0) or high nibble (i odd, bit_shift = 4).
+        //   nibble = NewCacheEntryFlag (bit 3) | upper_3_bits_of_cix (bits 0-2).
+        // LongAtoms nibble lives at position N (the nibble immediately after the
+        // last atom nibble), bit 0 of that nibble.
+        let mut flags: Vec<u8> = vec![0u8; flag_bytes];
+        for (tix, (cix, is_new, _atom)) in entries.iter().enumerate() {
+            let mut nibble: u8 = (cix >> 8) as u8 & 0x07;
+            if *is_new {
+                nibble |= 0x08;
+            }
+            let byte_idx = tix / 2;
+            let bit_shift = (tix & 1) * 4;
+            flags[byte_idx] |= nibble << bit_shift;
+        }
+        if long_atoms {
+            let long_byte_idx = n as usize / 2;
+            let long_bit_shift = (n as usize & 1) * 4;
+            flags[long_byte_idx] |= 0x01 << long_bit_shift;
+        }
+
+        // Build per-ref entries.  For each ref in order:
+        //   InternalSegmentIndex (u8) = low 8 bits of cix
+        //   [if new] AtomLength (u8 or u16 BE)
+        //   [if new] AtomText (UTF-8 bytes)
+        let mut ref_data: Vec<u8> = Vec::new();
+        for (cix, is_new, atom) in &entries {
+            ref_data.push((cix & 0xFF) as u8); // InternalSegmentIndex
+            if *is_new {
+                let text = atom.as_bytes();
+                if long_atoms {
+                    let len = text.len() as u16;
+                    ref_data.extend_from_slice(&len.to_be_bytes());
+                } else {
+                    ref_data.push(text.len() as u8);
+                }
+                ref_data.extend_from_slice(text);
+            }
+        }
+
+        header.extend_from_slice(&flags);
+        header.extend_from_slice(&ref_data);
+
+        // Commit new entries to the outbound cache.
+        for (cix, is_new, atom) in &entries {
+            if *is_new {
+                cache.teach_outbound(*cix, atom.clone());
+            }
+        }
+    }
+
+    EncodedHeader {
+        bytes: header,
+        attab: ordered,
+    }
+}
+
+/// Parse a distribution header starting immediately after the `'D'` tag byte
+/// (i.e. `bytes[0]` is the N count).
+///
+/// Updates `cache.in_arr` with new-entry atoms and returns a per-message
+/// atom translation table: `attab[tix]` = `Atom` for ref index `tix`.
+///
+/// On error, returns `AtomCacheError` and the cache may be partially updated;
+/// the caller must treat the connection as failed.
+pub fn decode_dist_header(
+    bytes: &[u8],
+    cache: &mut AtomCache,
+) -> Result<(Vec<Atom>, usize), AtomCacheError> {
+    let mut pos = 0usize;
+
+    if pos >= bytes.len() {
+        return Err(AtomCacheError::OverflowEntries { count: 0 });
+    }
+    let n = bytes[pos] as usize;
+    pos += 1;
+
+    if n > MAX_ENTRIES_PER_MSG {
+        return Err(AtomCacheError::OverflowEntries { count: n as u16 });
+    }
+
+    if n == 0 {
+        // Zero-entry header: no flag bytes needed beyond the N byte itself.
+        // The body immediately follows.
+        return Ok((Vec::new(), pos));
+    }
+
+    // Flag-byte field: floor(N/2) + 1 bytes.
+    let flag_bytes = n / 2 + 1;
+    if pos + flag_bytes > bytes.len() {
+        return Err(AtomCacheError::OverflowEntries { count: n as u16 });
+    }
+    let flags_slice = &bytes[pos..pos + flag_bytes];
+    pos += flag_bytes;
+
+    // Read the LongAtoms flag from nibble at position N.
+    let long_byte_idx = n / 2;
+    let long_bit_shift = (n & 1) * 4;
+    let long_atoms = (flags_slice[long_byte_idx] >> long_bit_shift) & 0x01 != 0;
+
+    // Track which slots are newly populated in this message (for duplicate detection).
+    let mut seen_in_msg = Box::new([false; CACHE_SIZE]);
+
+    let mut attab: Vec<Atom> = Vec::with_capacity(n);
+
+    for tix in 0..n {
+        // Read nibble for ref tix.
+        let byte_idx = tix / 2;
+        let bit_shift = (tix & 1) * 4;
+        let nibble = (flags_slice[byte_idx] >> bit_shift) & 0x0F;
+        let is_new = (nibble & 0x08) != 0;
+        let upper_cix = (nibble & 0x07) as u16;
+
+        // Read InternalSegmentIndex.
+        if pos >= bytes.len() {
+            return Err(AtomCacheError::OverflowEntries { count: n as u16 });
+        }
+        let lower_cix = bytes[pos] as u16;
+        pos += 1;
+        let cix = (upper_cix << 8) | lower_cix;
+        if cix as usize >= CACHE_SIZE {
+            return Err(AtomCacheError::OverflowEntries { count: n as u16 });
+        }
+
+        let atom = if is_new {
+            // Read atom length.
+            let atom_len = if long_atoms {
+                if pos + 2 > bytes.len() {
+                    return Err(AtomCacheError::OverflowEntries { count: n as u16 });
+                }
+                let len = u16::from_be_bytes([bytes[pos], bytes[pos + 1]]) as usize;
+                pos += 2;
+                len
+            } else {
+                if pos >= bytes.len() {
+                    return Err(AtomCacheError::OverflowEntries { count: n as u16 });
+                }
+                let len = bytes[pos] as usize;
+                pos += 1;
+                len
+            };
+
+            // Read atom text.
+            if pos + atom_len > bytes.len() {
+                return Err(AtomCacheError::OverflowEntries { count: n as u16 });
+            }
+            let text = &bytes[pos..pos + atom_len];
+            pos += atom_len;
+
+            let atom = Atom::from_utf8(text).map_err(|_| AtomCacheError::UnknownIndex {
+                index: lower_cix as u8,
+            })?;
+
+            // Install in the inbound cache, checking for duplicates.
+            cache.install_inbound(cix, atom.clone(), &mut seen_in_msg)?;
+            atom
+        } else {
+            // Cached reference: resolve from in_arr.
+            cache.resolve_inbound(cix)?
+        };
+
+        attab.push(atom);
+    }
+
+    Ok((attab, pos))
+}
+
+// ---------------------------------------------------------------------------
+// Atom collection for outbound encoding
+// ---------------------------------------------------------------------------
+
+/// Walk a term tree and collect all atoms into `out`, preserving first-seen
+/// order and deduplicating.
+pub fn collect_atoms(term: &rizer_etf::Term, out: &mut Vec<Atom>) {
+    match term {
+        rizer_etf::Term::Atom(a) => {
+            if !out.contains(a) {
+                out.push(a.clone());
+            }
+        }
+        rizer_etf::Term::Tuple(elems) => {
+            for e in elems {
+                collect_atoms(e, out);
+            }
+        }
+        rizer_etf::Term::List { elements, tail } => {
+            for e in elements {
+                collect_atoms(e, out);
+            }
+            collect_atoms(tail, out);
+        }
+        rizer_etf::Term::Map(pairs) => {
+            for (k, v) in pairs {
+                collect_atoms(k, out);
+                collect_atoms(v, out);
+            }
+        }
+        rizer_etf::Term::NewFun(f) => {
+            if !out.contains(&f.module) {
+                out.push(f.module.clone());
+            }
+        }
+        rizer_etf::Term::Export(e) => {
+            if !out.contains(&e.module) {
+                out.push(e.module.clone());
+            }
+            if !out.contains(&e.function) {
+                out.push(e.function.clone());
+            }
+        }
+        // SmallInteger, Integer, BigInt, Float, Nil, Binary, BitBinary,
+        // Pid, Port, Reference, AtomCacheRef -- no atoms contained.
+        _ => {}
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Replace atoms in an encoded term body with ATOM_CACHE_REF bytes
+// ---------------------------------------------------------------------------
+
+/// Encode a term tree, substituting atoms that appear in `attab` with
+/// `ATOM_CACHE_REF` (tag 82, single payload byte = tix).
+///
+/// `attab[tix]` is the atom at internal reference index `tix`.
+///
+/// Terms not containing any atoms from `attab` are encoded normally via
+/// `rizer_etf::encode_term`.
+pub fn encode_term_with_refs(term: &rizer_etf::Term, attab: &[Atom]) -> Vec<u8> {
+    let mut out = Vec::new();
+    encode_term_with_refs_inner(term, attab, &mut out);
+    out
+}
+
+fn encode_term_with_refs_inner(term: &rizer_etf::Term, attab: &[Atom], out: &mut Vec<u8>) {
+    match term {
+        rizer_etf::Term::Atom(a) => {
+            if let Some(tix) = attab.iter().position(|x| x == a) {
+                // Replace with ATOM_CACHE_REF (tag 82).
+                out.push(82u8);
+                out.push(tix as u8);
+            } else {
+                rizer_etf::encode_term(term, out);
+            }
+        }
+        rizer_etf::Term::Tuple(elems) => {
+            // Emit SMALL_TUPLE_EXT (104) or LARGE_TUPLE_EXT (105) header,
+            // then each element recursively.
+            let arity = elems.len();
+            if arity <= 255 {
+                out.push(104u8); // SMALL_TUPLE_EXT
+                out.push(arity as u8);
+            } else {
+                out.push(105u8); // LARGE_TUPLE_EXT
+                out.extend_from_slice(&(arity as u32).to_be_bytes());
+            }
+            for e in elems {
+                encode_term_with_refs_inner(e, attab, out);
+            }
+        }
+        rizer_etf::Term::List { elements, tail } => {
+            // LIST_EXT (108): u32 length, elements, tail.
+            out.push(108u8); // LIST_EXT
+            out.extend_from_slice(&(elements.len() as u32).to_be_bytes());
+            for e in elements {
+                encode_term_with_refs_inner(e, attab, out);
+            }
+            encode_term_with_refs_inner(tail, attab, out);
+        }
+        rizer_etf::Term::Map(pairs) => {
+            out.push(116u8); // MAP_EXT
+            out.extend_from_slice(&(pairs.len() as u32).to_be_bytes());
+            for (k, v) in pairs {
+                encode_term_with_refs_inner(k, attab, out);
+                encode_term_with_refs_inner(v, attab, out);
+            }
+        }
+        // All other term types: fall back to the standard encoder.
+        other => {
+            rizer_etf::encode_term(other, out);
+        }
+    }
+}

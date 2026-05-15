@@ -14,6 +14,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod atom_cache;
 mod connection;
 mod dflags;
 mod error;
@@ -21,6 +22,7 @@ mod handshake;
 mod identity;
 mod message;
 
+pub use atom_cache::{AtomCache, AtomCacheError, AtomCacheStats};
 pub use connection::{Adapter, Connection, DistEvent, UNSUPPORTED_OPS};
 pub use dflags::{DFlag, DFlags};
 pub use error::{AuthStage, CloseReason, DistError, IdentityKind};

@@ -434,75 +434,7 @@ fn closed_during_handshake() {
 }
 
 // ---------------------------------------------------------------------------
-// Test 6: peer_with_atom_cache_flag_negotiates_off
-// ---------------------------------------------------------------------------
-
-#[test]
-fn peer_with_atom_cache_flag_negotiates_off() {
-    // DFLAG_DIST_HDR_ATOM_CACHE = 0x2000 per dist.h. Peer sets it; our
-    // local DFlags::default() does not include it, so negotiated AND
-    // should clear it. This is the "rejectable" flag test from the scope doc.
-    let atom_cache_flag: u64 = 0x0000_2000;
-    let peer_flags = DFlags::default().bits() | atom_cache_flag;
-
-    let (addr, _handle) = spawn_harness(move |mut stream| {
-        // Drain send_name.
-        let mut len_buf = [0u8; 2];
-        stream.read_exact(&mut len_buf).expect("read len");
-        let flen = u16::from_be_bytes(len_buf) as usize;
-        let mut fbuf = vec![0u8; flen];
-        stream.read_exact(&mut fbuf).expect("read frame");
-
-        stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
-        stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
-        stream
-            .write_all(&build_status(b"ok"))
-            .expect("write status");
-        let challenge_bytes = build_send_challenge(
-            peer_flags,
-            HARNESS_CHALLENGE,
-            HARNESS_CREATION,
-            "peer@127.0.0.1",
-        );
-        stream.write_all(&challenge_bytes).expect("write challenge");
-
-        // Read challenge_reply.
-        let mut len_buf2 = [0u8; 2];
-        stream.read_exact(&mut len_buf2).expect("read reply len");
-        let rlen = u16::from_be_bytes(len_buf2) as usize;
-        let mut rbuf = vec![0u8; rlen];
-        stream.read_exact(&mut rbuf).expect("read reply");
-
-        // Extract initiator_challenge from reply.
-        let initiator_challenge = u32::from_be_bytes([rbuf[1], rbuf[2], rbuf[3], rbuf[4]]);
-        let ack_digest = test_digest(COOKIE, initiator_challenge);
-        stream
-            .write_all(&build_challenge_ack(&ack_digest))
-            .expect("write ack");
-        Vec::new()
-    });
-
-    let opts = ConnectOptions {
-        address: Some(addr.ip()),
-        address_family: AddressFamily::V4,
-        connect_timeout: Duration::from_secs(5),
-        ..Default::default()
-    };
-
-    let conn = connect_at(addr, &local_identity(), &peer_name(), COOKIE, &opts)
-        .expect("connect should succeed");
-
-    // Atom cache flag should NOT be in negotiated flags.
-    assert!(
-        (conn.negotiated_flags().bits() & atom_cache_flag) == 0,
-        "atom cache flag should be masked out of negotiated_flags; \
-         got flags: {:#x}",
-        conn.negotiated_flags().bits()
-    );
-}
-
-// ---------------------------------------------------------------------------
-// Test 7: tick_fires_after_interval
+// Test 6: tick_fires_after_interval
 // ---------------------------------------------------------------------------
 
 #[test]

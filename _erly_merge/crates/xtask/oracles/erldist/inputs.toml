@@ -38,3 +38,18 @@ cookie = "rizer_test_cookie_42"
 description = "post_link_then_unlink"
 scenario_op = "post_link_unlink"
 cookie = "rizer_test_cookie_42"
+
+[[input]]
+description = "atom_cache_cold"
+scenario_op = "atom_cache_cold"
+cookie = "rizer_test_cookie_42"
+
+[[input]]
+description = "atom_cache_warm"
+scenario_op = "atom_cache_warm"
+cookie = "rizer_test_cookie_42"
+
+[[input]]
+description = "atom_cache_full"
+scenario_op = "atom_cache_full"
+cookie = "rizer_test_cookie_42"

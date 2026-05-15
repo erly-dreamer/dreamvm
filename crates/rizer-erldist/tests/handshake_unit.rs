@@ -311,8 +311,10 @@ fn initiator_full_handshake_happy_path() {
 
 #[test]
 fn negotiated_flags_are_peer_and_local() {
-    // Local sends DFlags::default(); peer sends a SUPERSET that includes the
-    // rejectable DistHdrAtomCache flag. The negotiated set must drop it.
+    // Local sends DFlags::default(); peer sends a SUPERSET that includes
+    // DFLAG_FRAGMENTS (out of scope v0.1, not in local default).
+    // The negotiated set keeps flags present in both sides and drops what
+    // only the peer has.
     let local = local_identity("local@host", 1, HandshakeRole::Initiator);
     let peer_name = node("peer@host");
     let cookie = "x";
@@ -324,7 +326,8 @@ fn negotiated_flags_are_peer_and_local() {
 
     hs.feed_bytes(&build_status(b"ok"));
 
-    let peer_flags = DFlags::default().set(DFlag::DistHdrAtomCache).bits();
+    // Peer advertises everything including Fragments (not in our default).
+    let peer_flags = DFlags::default().set(DFlag::Fragments).bits();
     let challenge = build_send_challenge(peer_flags, acc_chal, 7, "peer@host");
     hs.feed_bytes(&challenge);
 
@@ -341,8 +344,12 @@ fn negotiated_flags_are_peer_and_local() {
         })
         .expect("HandshakeComplete should fire");
     assert!(
-        !complete.contains(DFlag::DistHdrAtomCache),
-        "rejectable flag must be masked out of negotiated set"
+        !complete.contains(DFlag::Fragments),
+        "Fragments not in local default: must be masked out of negotiated set"
+    );
+    assert!(
+        complete.contains(DFlag::DistHdrAtomCache),
+        "DistHdrAtomCache in both defaults: must survive negotiation"
     );
     assert!(
         complete.contains(DFlag::Handshake23),
@@ -880,15 +887,17 @@ fn acceptor_missing_mandatory_flag_unlink_id() {
 }
 
 // ---------------------------------------------------------------------------
-// Rejectable flags: peer sets DFLAG_DIST_HDR_ATOM_CACHE / DFLAG_FRAGMENTS.
+// Rejectable / out-of-scope flags: DFLAG_FRAGMENTS.
 // Per dist.h DFLAG_DIST_REJECTABLE, these are negotiated as `peer & local`.
-// We don't include them in DFlags::default(), so they are masked out of the
-// negotiated set; the handshake proceeds normally and the connection
-// operates without atom cache or fragments.
+// DFLAG_FRAGMENTS is not in DFlags::default() (out of scope v0.1), so it is
+// masked out of the negotiated set; the handshake proceeds normally.
+// DFLAG_DIST_HDR_ATOM_CACHE IS in DFlags::default() (atom-cache supported),
+// so when both sides advertise it, the negotiated set includes it.
 // ---------------------------------------------------------------------------
 
 #[test]
-fn initiator_peer_sets_atom_cache_flag_negotiates_off() {
+fn initiator_peer_sets_atom_cache_flag_negotiates_on() {
+    // Both local and peer include DistHdrAtomCache; negotiated set keeps it.
     let cookie = "cookie";
     let (mut hs, _) = Handshake::with_initiate_challenge(
         local_identity("local@host", 1, HandshakeRole::Initiator),
@@ -899,9 +908,9 @@ fn initiator_peer_sets_atom_cache_flag_negotiates_off() {
     );
     hs.feed_bytes(&build_status(b"ok"));
 
-    // Peer sets DFLAG_DIST_HDR_ATOM_CACHE; we mask it out via negotiation.
-    let peer_flags_with_extra = DFlags::default().set(DFlag::DistHdrAtomCache).bits();
-    let challenge_frame = build_send_challenge(peer_flags_with_extra, 99, 7, "peer@host");
+    // Peer's default also includes DistHdrAtomCache; both sides have it.
+    let peer_flags = DFlags::default().bits();
+    let challenge_frame = build_send_challenge(peer_flags, 99, 7, "peer@host");
     let _events = hs.feed_bytes(&challenge_frame);
 
     // The state machine proceeds (sends challenge_reply); no fault.

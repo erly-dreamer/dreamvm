@@ -490,6 +490,8 @@ impl Printer {
                 self.push(&e.arity.to_string());
             }
             Term::NewFun(_) => self.push("<fun>"),
+            // Distribution-layer artifact; should not appear in attribute values.
+            Term::AtomCacheRef(_) => self.push("<atom_cache_ref>"),
             Term::BitBinary(bb) => {
                 let bytes = bb.bytes();
                 let bits_in_last_byte = bb.bits_in_last_byte();

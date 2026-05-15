@@ -188,6 +188,12 @@ impl Encoder<'_> {
             }
             Term::Export(e) => self.write_export(e),
             Term::NewFun(f) => self.write_new_fun(f),
+            Term::AtomCacheRef(_) => {
+                // AtomCacheRef is an unresolved distribution-layer reference.
+                // The distribution layer must resolve it to an Atom before
+                // encoding. Reaching this branch is an invariant violation.
+                panic!("Term::AtomCacheRef must be resolved before encoding");
+            }
         }
     }
 

@@ -163,13 +163,21 @@ fn make_connection_via_handshake() -> Connection {
 // Wire-shape assertions: encoder must emit OTP-compatible bytes
 // ---------------------------------------------------------------------------
 
-/// Pin the encoder's output to the OTP-compatible `'p'` PASS_THROUGH wire
-/// shape per `erts/emulator/beam/external.c:407-411`. A regression that
-/// emits `'D' 0x00` (or any other header byte) for the no-cache path would
-/// fail this test.
+/// Pin the encoder's output when `DFLAG_DIST_HDR_ATOM_CACHE` is negotiated:
+/// the encoder must emit the OTP-compatible `[131, 'D', N, ...]` distribution
+/// header per `erts/emulator/beam/external.c:482-663` (finalize pass).
+///
+/// The `make_connection_via_handshake` helper negotiates both sides using
+/// `DFlags::default()`, which includes `DistHdrAtomCache`.  A regression that
+/// emits `'p'` when the cache is active would fail this test.
 #[test]
-fn send_emits_pass_through_header_not_d0() {
+fn send_emits_dist_header_when_cache_negotiated() {
     let mut conn = make_connection_via_handshake();
+    assert!(
+        conn.atom_cache_stats().is_some(),
+        "atom cache should be active after negotiating DFlags::default()"
+    );
+
     let pid_a = make_pid("a@host", 1, 0, 1);
     let pid_b = make_pid("b@host", 2, 0, 1);
     let frame = conn
@@ -179,9 +187,11 @@ fn send_emits_pass_through_header_not_d0() {
         })
         .expect("encode succeeds");
 
-    // Frame layout: [len:u32][body]. body[0] must be 'p' (112), body[1]
-    // must be 131 (ETF VERSION_MAGIC), then the control tuple.
-    assert!(frame.len() >= 6, "frame too short: {}", frame.len());
+    // Frame layout: [len:u32][body].
+    // With atom-cache active, body = [131, 'D', N, (flags), ..., ctrl_term].
+    // Per OTP external.c:500 the ctrl_term is NOT preceded by VERSION_MAGIC (131).
+    // Link has no atoms, so N=0 and the header is [131, 'D', 0, ctrl_bytes].
+    assert!(frame.len() >= 7, "frame too short: {}", frame.len());
     let len = u32::from_be_bytes([frame[0], frame[1], frame[2], frame[3]]) as usize;
     assert_eq!(
         4 + len,
@@ -189,8 +199,89 @@ fn send_emits_pass_through_header_not_d0() {
         "length prefix {len} does not match body size"
     );
     assert_eq!(
+        frame[4], 131,
+        "first body byte must be VERSION_MAGIC (131), got {:#04x}",
+        frame[4]
+    );
+    assert_eq!(
+        frame[5], b'D',
+        "second body byte must be DIST_HEADER ('D' = 68), got {:#04x}",
+        frame[5]
+    );
+    assert_eq!(frame[6], 0u8, "N must be 0 for Link (no atoms)");
+}
+
+/// When the connection was created without `DistHdrAtomCache` in the
+/// negotiated flags, the encoder emits `'p'` PASS_THROUGH per
+/// `erts/emulator/beam/external.c:407-411`.
+#[test]
+fn send_emits_pass_through_when_cache_not_negotiated() {
+    use rizer_erldist::{DFlag, DFlags, HandshakeIdentity, HandshakeRole};
+
+    fn make_no_cache_identity(name: &str, creation: u32, role: HandshakeRole) -> HandshakeIdentity {
+        let flags = DFlags::default().clear(DFlag::DistHdrAtomCache);
+        HandshakeIdentity::new(
+            rizer_symbols::NodeName::parse(name).expect("valid"),
+            creation,
+            role,
+            flags,
+        )
+    }
+
+    let init_id = make_no_cache_identity("a@localhost", 1, HandshakeRole::Initiator);
+    let peer_name = rizer_symbols::NodeName::parse("b@localhost").expect("valid");
+    let cookie = "testcookie";
+
+    let (mut initiator, init_bytes) =
+        Handshake::with_initiate_challenge(init_id, peer_name, cookie, 2, 12345678);
+
+    let acc_id = make_no_cache_identity("b@localhost", 2, HandshakeRole::Acceptor);
+    let mut acceptor = Handshake::with_accept_challenge(acc_id, cookie, 87654321);
+
+    let acc_events = acceptor.feed_bytes(&init_bytes);
+    let mut acc_write: Vec<u8> = Vec::new();
+    for evt in &acc_events {
+        if let HandshakeEvent::WriteBytes(bytes) = evt {
+            acc_write.extend_from_slice(bytes);
+        }
+    }
+    let init_events = initiator.feed_bytes(&acc_write);
+    let mut init_write: Vec<u8> = Vec::new();
+    for evt in &init_events {
+        if let HandshakeEvent::WriteBytes(bytes) = evt {
+            init_write.extend_from_slice(bytes);
+        }
+    }
+    let acc_events2 = acceptor.feed_bytes(&init_write);
+    let mut acc_write2: Vec<u8> = Vec::new();
+    for evt in &acc_events2 {
+        if let HandshakeEvent::WriteBytes(bytes) = evt {
+            acc_write2.extend_from_slice(bytes);
+        }
+    }
+    let _ = initiator.feed_bytes(&acc_write2);
+    let mut conn = initiator.into_connection().expect("handshake complete");
+
+    assert!(
+        conn.atom_cache_stats().is_none(),
+        "atom cache should be inactive when DistHdrAtomCache is not negotiated"
+    );
+
+    let pid_a = make_pid("a@host", 1, 0, 1);
+    let pid_b = make_pid("b@host", 2, 0, 1);
+    let frame = conn
+        .send(DistMessage::Link {
+            from: pid_a,
+            to: pid_b,
+        })
+        .expect("encode succeeds");
+
+    assert!(frame.len() >= 6, "frame too short: {}", frame.len());
+    let len = u32::from_be_bytes([frame[0], frame[1], frame[2], frame[3]]) as usize;
+    assert_eq!(4 + len, frame.len(), "length prefix mismatch");
+    assert_eq!(
         frame[4], b'p',
-        "first body byte must be PASS_THROUGH ('p' = 112), got {:#04x}",
+        "first body byte must be PASS_THROUGH ('p'), got {:#04x}",
         frame[4]
     );
     assert_eq!(
@@ -1364,29 +1455,6 @@ fn wrong_arity_errors() {
             assert_eq!(*got, 2);
         }
         other => panic!("expected BadFrame(BadControlTupleArity), got {other:?}"),
-    }
-    assert!(conn.is_failed());
-}
-
-#[test]
-fn non_zero_atom_cache_rejected() {
-    // Build a frame with a 'D' distribution header claiming 1 atom-cache entry.
-    let pid = make_pid("a@host", 1, 0, 1);
-    let payload = encode_with_prefix(&Term::Pid(pid));
-    let mut body = Vec::new();
-    body.push(b'D');
-    body.push(1u8); // non-zero atom cache count -- rejected
-    body.extend_from_slice(&payload);
-    let frame = dist_frame(&body);
-
-    let mut conn = make_connection_via_handshake();
-    let events = conn.feed_bytes(&frame);
-    assert_eq!(events.len(), 1);
-    match &events[0] {
-        DistEvent::BadFrame {
-            source: rizer_erldist::DistError::UnsupportedDistributionHeader { .. },
-        } => {}
-        other => panic!("expected UnsupportedDistributionHeader, got {other:?}"),
     }
     assert!(conn.is_failed());
 }

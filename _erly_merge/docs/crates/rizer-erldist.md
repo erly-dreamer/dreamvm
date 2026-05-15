@@ -1,7 +1,8 @@
 # rizer-erldist
 
-Status: anticipated
+Status: anticipated (widened scope)
 Release: v0.1
+  - Wave 1 atom-cache: shipped (encode + decode + 3 oracle scenarios)
 Layer: 4 (see xtask layer map; depends on `rizer-symbols`, `rizer-etf`)
 
 ## What this crate is

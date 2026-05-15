@@ -262,6 +262,92 @@ fn check_entry(entry: &Entry) {
             );
         }
 
+        // -------------------------------------------------------------------
+        // atom_cache_*: handshake with DFLAG_DIST_HDR_ATOM_CACHE negotiated.
+        // OTP uses the 'D' header for all post-handshake frames. The
+        // Connection must decode them cleanly and emit DistEvent::Message.
+        //
+        // atom_cache_cold: all atoms new in the first real message.
+        // atom_cache_warm: three sends with shared atoms; msgs 2-3 hit cache.
+        // atom_cache_full: single message carrying 255 distinct atoms.
+        // -------------------------------------------------------------------
+        "atom_cache_cold" | "atom_cache_warm" | "atom_cache_full" => {
+            let mut hs = build_acceptor();
+            let events = hs.feed_bytes(&from_peer);
+            let complete_idx = find_handshake_complete(&events).unwrap_or_else(|| {
+                panic!(
+                    "[{}] expected HandshakeComplete; got: {events:?}",
+                    entry.description
+                )
+            });
+
+            let mut conn = hs
+                .into_connection()
+                .expect("handshake completed; into_connection should succeed");
+
+            // Verify atom-cache was negotiated: the connection should have
+            // atom-cache stats (non-None means the flag was in the negotiated set).
+            assert!(
+                conn.atom_cache_stats().is_some(),
+                "[{}] DFLAG_DIST_HDR_ATOM_CACHE must be in negotiated flags",
+                entry.description
+            );
+
+            // The acceptor consumes 2 inbound handshake frames; everything
+            // after is post-handshake frames using the 'D' atom-cache header.
+            let (_, residual) = split_handshake_frames(&from_peer, 2);
+            let post_events = conn.feed_bytes(residual);
+
+            assert!(
+                !conn.is_failed(),
+                "[{}] connection failed parsing atom-cache frames; events: {:?}",
+                entry.description,
+                post_events
+            );
+
+            let messages: Vec<_> = post_events
+                .iter()
+                .filter_map(|e| match e {
+                    DistEvent::Message(m) => Some(m),
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                !messages.is_empty(),
+                "[{}] expected at least one DistEvent::Message; got: {:?}",
+                entry.description,
+                post_events
+            );
+
+            assert!(
+                !post_events
+                    .iter()
+                    .any(|e| matches!(e, DistEvent::BadFrame { .. })),
+                "[{}] atom-cache decode produced BadFrame: {:?}",
+                entry.description,
+                post_events
+            );
+
+            assert!(
+                !events[complete_idx + 1..]
+                    .iter()
+                    .any(|e| matches!(e, HandshakeEvent::AuthFailed { .. })),
+                "[{}] no AuthFailed after HandshakeComplete",
+                entry.description
+            );
+
+            // atom_cache_warm: expect multiple messages (features_request +
+            // three hello frames) so the warm-cache path is exercised.
+            if entry.description == "atom_cache_warm" {
+                assert!(
+                    messages.len() >= 3,
+                    "[atom_cache_warm] expected >= 3 messages (cache populates then hits); \
+                     got {} messages",
+                    messages.len()
+                );
+            }
+        }
+
         other => panic!("unknown oracle entry description: {other:?}"),
     }
 }
@@ -279,12 +365,12 @@ fn default_dflags_include_mandatory_set() {
         f.contains(DFlag::UnlinkId),
         "default should include DFLAG_UNLINK_ID"
     );
-    // Rejectable flags must NOT be in our default; the natural negotiation
-    // (peer & local) is what masks them out for us.
+    // Atom-cache is supported and negotiated by default.
     assert!(
-        !f.contains(DFlag::DistHdrAtomCache),
-        "default must not include DFLAG_DIST_HDR_ATOM_CACHE"
+        f.contains(DFlag::DistHdrAtomCache),
+        "default should include DFLAG_DIST_HDR_ATOM_CACHE (atom-cache is supported)"
     );
+    // Fragments are still out of scope for v0.1 and must not be in the default.
     assert!(
         !f.contains(DFlag::Fragments),
         "default must not include DFLAG_FRAGMENTS"
@@ -294,6 +380,9 @@ fn default_dflags_include_mandatory_set() {
 /// Cross-entry: OTP 28's `send_name` carries `DFLAG_DIST_HDR_ATOM_CACHE` and
 /// `DFLAG_FRAGMENTS`. This test pins that observation; if a future OTP drops
 /// either flag, this test surfaces the change.
+///
+/// Note: `DFLAG_DIST_HDR_ATOM_CACHE` is now supported (no longer rejected);
+/// `DFLAG_FRAGMENTS` remains out of scope for v0.1.
 #[test]
 fn otp_send_name_carries_rejectable_flags() {
     let oracle: Oracle = toml::from_str(ORACLE_TOML).expect("erldist_oracle.toml parses");
@@ -336,6 +425,9 @@ const REQUIRED_SCENARIOS: &[&str] = &[
     "post_send_atom_message",
     "post_tick",
     "post_link_then_unlink",
+    "atom_cache_cold",
+    "atom_cache_warm",
+    "atom_cache_full",
 ];
 
 /// Main oracle test.

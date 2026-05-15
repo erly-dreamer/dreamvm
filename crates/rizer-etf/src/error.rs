@@ -61,6 +61,12 @@ pub enum DecodeError {
     CompressedTooLarge,
     /// A `COMPRESSED` term's zlib stream was corrupt or invalid.
     Decompress(String),
+    /// An `ATOM_CACHE_REF` reference index was out of range for the
+    /// per-message atom translation table.
+    InvalidAtomCacheRef {
+        /// The out-of-range tix byte.
+        tix: u8,
+    },
 }
 
 impl fmt::Display for DecodeError {
@@ -99,6 +105,9 @@ impl fmt::Display for DecodeError {
             }
             Self::Decompress(msg) => {
                 write!(f, "COMPRESSED zlib decompression failed: {msg}")
+            }
+            Self::InvalidAtomCacheRef { tix } => {
+                write!(f, "ATOM_CACHE_REF index {tix} is out of range for attab")
             }
         }
     }

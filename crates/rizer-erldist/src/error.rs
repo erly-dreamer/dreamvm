@@ -51,15 +51,29 @@ pub enum DistError {
         tag: u8,
     },
 
-    /// A `'D'`-tagged distribution header declared atom-cache entries
-    /// that cannot be honored.
+    /// A `'D'`-tagged distribution header used an unsupported feature.
     ///
-    /// `DFLAG_DIST_HDR_ATOM_CACHE` is declared rejected in v0.1; a peer
-    /// that sends a header with a non-zero atom-cache count despite our
-    /// rejection triggers this error.
+    /// Kept for non-atom-cache header shapes that are still out of scope
+    /// (e.g. fragmentation-related `'E'`/`'F'` bytes inside the `'D'`
+    /// path). Atom-cache-specific failures surface as [`DistError::AtomCache`]
+    /// instead.
     UnsupportedDistributionHeader {
         /// Human-readable description of the unsupported feature.
         reason: &'static str,
+    },
+
+    /// An atom-cache encode or decode operation failed.
+    ///
+    /// Returned when the inbound distribution header references an untaught
+    /// cache slot, marks a slot new twice, overflows the 255-entry cap, or
+    /// the body contains an `ATOM_CACHE_REF` with an out-of-range index.
+    ///
+    /// This is a protocol error: the connection transitions to `Failed` and
+    /// the adapter must close the socket.  An atom-cache desync is not
+    /// recoverable on the same channel.
+    AtomCache {
+        /// The specific cache failure.
+        source: crate::atom_cache::AtomCacheError,
     },
 
     /// The control tuple's first integer was not a recognised opcode.
@@ -215,6 +229,9 @@ impl fmt::Display for DistError {
             Self::UnsupportedDistributionHeader { reason } => {
                 write!(f, "unsupported distribution header: {reason}")
             }
+            Self::AtomCache { source } => {
+                write!(f, "atom-cache error: {source}")
+            }
             Self::BadOp { op } => {
                 write!(f, "unknown control-message opcode {op}")
             }
@@ -271,6 +288,7 @@ impl std::error::Error for DistError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::EtfDecode { source } => Some(source),
+            Self::AtomCache { source } => Some(source),
             _ => None,
         }
     }

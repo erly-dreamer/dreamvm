@@ -224,6 +224,7 @@ fn term_kind(term: &Term) -> &'static str {
         Term::Reference(_) => "reference",
         Term::Export(_) => "export",
         Term::NewFun(_) => "fun",
+        Term::AtomCacheRef(_) => "atom_cache_ref",
     }
 }
 

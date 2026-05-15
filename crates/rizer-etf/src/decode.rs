@@ -92,18 +92,88 @@ pub fn decode_term(bytes: &[u8]) -> Result<(Term, &[u8]), DecodeError> {
     Ok((term, remaining))
 }
 
+/// Decode a single ETF term with no version-byte prefix, surfacing
+/// `ATOM_CACHE_REF` (tag 82) as [`Term::AtomCacheRef`] rather than
+/// returning [`DecodeError::AtomCacheRef`].
+///
+/// Used exclusively by the distribution layer when decoding message
+/// bodies under `DFLAG_DIST_HDR_ATOM_CACHE`. The distribution layer
+/// resolves `AtomCacheRef` variants to concrete `Atom` terms after
+/// decoding via its per-message atom translation table.
+///
+/// All other tags behave identically to [`decode_term`].
+pub fn decode_term_with_cache_refs(bytes: &[u8]) -> Result<(Term, &[u8]), DecodeError> {
+    let mut dec = Decoder::new_with_cache_refs(bytes);
+    let term = dec.read_term(DEPTH_CAP)?;
+    let remaining = dec.remaining();
+    Ok((term, remaining))
+}
+
+/// Decode a single ETF term with no version-byte prefix, resolving
+/// `ATOM_CACHE_REF` (tag 82) inline using the provided per-message
+/// atom translation table (`attab`).
+///
+/// Used by the distribution layer to decode message bodies where atom
+/// references appear inside compound terms (Pid node, Port node, etc.)
+/// as well as at the top level.  `attab[tix]` must contain the `Atom`
+/// for each reference index that may appear in the message.
+///
+/// Returns `DecodeError::InvalidAtomCacheRef { tix }` when a reference
+/// index is out of range for the provided attab.
+pub fn decode_term_resolving_cache_refs<'a>(
+    bytes: &'a [u8],
+    attab: &[rizer_symbols::Atom],
+) -> Result<(Term, &'a [u8]), DecodeError> {
+    let mut dec = Decoder::new_resolving_cache_refs(bytes, attab);
+    let term = dec.read_term(DEPTH_CAP)?;
+    let remaining = dec.remaining();
+    Ok((term, remaining))
+}
+
 // ---------------------------------------------------------------------------
 // Internal decoder
 // ---------------------------------------------------------------------------
 
-struct Decoder<'a> {
+struct Decoder<'a, 'b> {
     buf: &'a [u8],
     pos: usize,
+    /// When true, `ATOM_CACHE_REF` (tag 82) is decoded as
+    /// `Term::AtomCacheRef(u8)` rather than returning an error.
+    /// Only set by `decode_term_with_cache_refs`.
+    allow_cache_refs: bool,
+    /// When present, `ATOM_CACHE_REF` (tag 82) is resolved inline using
+    /// this per-message atom translation table instead of surfacing as
+    /// `Term::AtomCacheRef`.  Takes precedence over `allow_cache_refs`.
+    /// Only set by `decode_term_resolving_cache_refs`.
+    attab: Option<&'b [rizer_symbols::Atom]>,
 }
 
-impl<'a> Decoder<'a> {
+impl<'a, 'b> Decoder<'a, 'b> {
     fn new(buf: &'a [u8]) -> Self {
-        Self { buf, pos: 0 }
+        Self {
+            buf,
+            pos: 0,
+            allow_cache_refs: false,
+            attab: None,
+        }
+    }
+
+    fn new_with_cache_refs(buf: &'a [u8]) -> Self {
+        Self {
+            buf,
+            pos: 0,
+            allow_cache_refs: true,
+            attab: None,
+        }
+    }
+
+    fn new_resolving_cache_refs(buf: &'a [u8], attab: &'b [rizer_symbols::Atom]) -> Self {
+        Self {
+            buf,
+            pos: 0,
+            allow_cache_refs: false,
+            attab: Some(attab),
+        }
     }
 
     fn remaining(&self) -> &'a [u8] {
@@ -176,6 +246,20 @@ impl<'a> Decoder<'a> {
             AtomError::TooLong | AtomError::InvalidUtf8 => DecodeError::InvalidAtom,
         };
         match t {
+            tag::ATOM_CACHE_REF => {
+                // ATOM_CACHE_REF in an atom position inside a compound term
+                // (Pid node, Port node, Ref node, NewFun module/function).
+                // Resolve inline when an attab is available; otherwise error.
+                let tix = self.read_u8()? as usize;
+                if let Some(attab) = self.attab {
+                    attab
+                        .get(tix)
+                        .cloned()
+                        .ok_or(DecodeError::InvalidAtomCacheRef { tix: tix as u8 })
+                } else {
+                    Err(DecodeError::UnknownTag(t))
+                }
+            }
             tag::ATOM_UTF8_EXT => {
                 let len = self.read_u16()? as usize;
                 let bytes = self.read_bytes(len)?;
@@ -212,7 +296,22 @@ impl<'a> Decoder<'a> {
     fn decode_for_tag(&mut self, t: u8, depth: usize) -> Result<Term, DecodeError> {
         match t {
             // ----- rejected / out-of-scope tags -----
-            tag::ATOM_CACHE_REF => Err(DecodeError::AtomCacheRef),
+            tag::ATOM_CACHE_REF => {
+                if let Some(attab) = self.attab {
+                    // Resolving mode: return the concrete atom term.
+                    let tix = self.read_u8()? as usize;
+                    let atom = attab
+                        .get(tix)
+                        .cloned()
+                        .ok_or(DecodeError::InvalidAtomCacheRef { tix: tix as u8 })?;
+                    Ok(Term::Atom(atom))
+                } else if self.allow_cache_refs {
+                    let idx = self.read_u8()?;
+                    Ok(Term::AtomCacheRef(idx))
+                } else {
+                    Err(DecodeError::AtomCacheRef)
+                }
+            }
             tag::LOCAL_EXT => Err(DecodeError::LocalExt),
             tag::FUN_EXT => Err(DecodeError::RemovedFunExt),
 

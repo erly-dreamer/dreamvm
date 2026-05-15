@@ -73,9 +73,11 @@
 %%   DFLAG_EXIT_PAYLOAD           = 16#0040_0000
 %%   DFLAG_MANDATORY_25_DIGEST    = 16#0400_0000
 %%
-%% NOT set (out of scope / rejectable):
-%%   DFLAG_DIST_HDR_ATOM_CACHE   = 16#0000_2000
+%% NOT set in PROBE_FLAGS (out of scope / rejectable for baseline scenarios):
 %%   DFLAG_FRAGMENTS              = 16#0080_0000
+%% DFLAG_DIST_HDR_ATOM_CACHE (16#0000_2000) is included in
+%% PROBE_FLAGS_WITH_ATOM_CACHE for the atom-cache scenarios.
+%%
 %% DFLAG_V4_NC = ((Uint64)0x4) << 32 = 0x0000000400000000
 %% In Erlang hex: 16#400000000  (9 hex digits, ~34 bits)
 -define(DFLAG_V4_NC, 16#400000000).
@@ -98,6 +100,13 @@
      16#0200_0000 bor  %% UnlinkId            (mandatory-26)
      16#0400_0000 bor  %% Mandatory25Digest
      ?DFLAG_V4_NC)     %% V4Nc                (mandatory-26)
+).
+
+%% Same as PROBE_FLAGS but with DFLAG_DIST_HDR_ATOM_CACHE added.
+%% Used for atom-cache oracle scenarios so OTP and the probe both
+%% advertise the flag and OTP's outgoing frames use the 'D' header.
+-define(PROBE_FLAGS_WITH_ATOM_CACHE,
+    (?PROBE_FLAGS bor 16#0000_2000)  %% DistHdrAtomCache
 ).
 
 %% Fixed creation value for the probe (acceptor).
@@ -237,6 +246,67 @@ run_scenario("post_link_unlink", Host, Cookie, _AcceptorCookie) ->
         {ToPeer0, <<FromPeer0/binary, FromPeer1/binary>>}
     end);
 
+%% atom_cache_cold: single REG_SEND after handshake with DFLAG_DIST_HDR_ATOM_CACHE.
+%% OTP uses the 'D' header for this and all subsequent messages; on a cold
+%% cache every atom in the control tuple is a new entry (NewCacheEntryFlag=1).
+run_scenario("atom_cache_cold", Host, Cookie, _AcceptorCookie) ->
+    FakeNode = "fake_node@" ++ Host,
+    SendEval = "timer:sleep(200),"
+               " {rizer_test_name, '" ++ FakeNode ++ "'} ! hello,"
+               " timer:sleep(300)",
+    with_listener(Host, Cookie, SendEval, fun(Sock) ->
+        {ToPeer0, FromPeer0} = do_handshake_with_atom_cache(Sock, Cookie),
+        %% OTP emits a features_request REG_SEND at startup plus our hello.
+        %% Drain until timeout to capture all frames.
+        {_, FromPeer1} = recv_dist_frame(Sock),
+        {_, FromPeer2} = recv_dist_frame_timeout(Sock, ?FRAME_TIMEOUT_MS),
+        {ToPeer0, <<FromPeer0/binary, FromPeer1/binary, FromPeer2/binary>>}
+    end);
+
+%% atom_cache_warm: three consecutive REG_SENDs with the same atom set.
+%% Message 1 populates the cache (new entries); messages 2 and 3 reuse cached
+%% atoms (NewCacheEntryFlag=0) so the header entries shrink to index-only.
+run_scenario("atom_cache_warm", Host, Cookie, _AcceptorCookie) ->
+    FakeNode = "fake_node@" ++ Host,
+    %% Send the same message three times with a brief delay between each.
+    SendEval = "timer:sleep(200),"
+               " {rizer_test_name, '" ++ FakeNode ++ "'} ! hello,"
+               " timer:sleep(50),"
+               " {rizer_test_name, '" ++ FakeNode ++ "'} ! hello,"
+               " timer:sleep(50),"
+               " {rizer_test_name, '" ++ FakeNode ++ "'} ! hello,"
+               " timer:sleep(300)",
+    with_listener(Host, Cookie, SendEval, fun(Sock) ->
+        {ToPeer0, FromPeer0} = do_handshake_with_atom_cache(Sock, Cookie),
+        %% features_request REG_SEND at startup + three hello frames.
+        {_, F1} = recv_dist_frame(Sock),
+        {_, F2} = recv_dist_frame(Sock),
+        {_, F3} = recv_dist_frame(Sock),
+        {_, F4} = recv_dist_frame_timeout(Sock, ?FRAME_TIMEOUT_MS),
+        {ToPeer0, <<FromPeer0/binary, F1/binary, F2/binary, F3/binary, F4/binary>>}
+    end);
+
+%% atom_cache_full: single REG_SEND carrying 255 distinct atoms.
+%% A large tuple of distinct atoms hits the per-message cache-entry cap
+%% (ERTS_MAX_INTERNAL_ATOM_CACHE_ENTRIES = 255).
+run_scenario("atom_cache_full", Host, Cookie, _AcceptorCookie) ->
+    FakeNode = "fake_node@" ++ Host,
+    %% Build a 255-atom tuple in the eval string.
+    %% erlang:list_to_atom(integer_to_list(N)) yields 'N' as atom for each N.
+    AtomListStr = "lists:map(fun(N) -> list_to_atom(\"rizer_ac_\" ++ integer_to_list(N)) end,"
+                  " lists:seq(1, 254))",
+    SendEval = "timer:sleep(200),"
+               " Atoms = " ++ AtomListStr ++ ","
+               " Msg = list_to_tuple([hello | Atoms]),"
+               " {rizer_test_name, '" ++ FakeNode ++ "'} ! Msg,"
+               " timer:sleep(300)",
+    with_listener(Host, Cookie, SendEval, fun(Sock) ->
+        {ToPeer0, FromPeer0} = do_handshake_with_atom_cache(Sock, Cookie),
+        {_, F1} = recv_dist_frame(Sock),
+        {_, F2} = recv_dist_frame_timeout(Sock, ?FRAME_TIMEOUT_MS),
+        {ToPeer0, <<FromPeer0/binary, F1/binary, F2/binary>>}
+    end);
+
 run_scenario(Other, _Host, _Cookie, _AcceptorCookie) ->
     io:format(standard_error, "ERROR: unknown scenario_op: ~s~n", [Other]),
     halt(1).
@@ -336,6 +406,34 @@ try_send_ack(Sock, ReplyBody, OurChallenge, Cookie) ->
             end;
         _ ->
             auth_fail
+    end.
+
+%% Variant of do_handshake/2 that advertises DFLAG_DIST_HDR_ATOM_CACHE in
+%% the send_challenge so OTP will use the 'D' distribution header for its
+%% outgoing frames after the handshake completes.
+do_handshake_with_atom_cache(Sock, Cookie) ->
+    {_NameBody, FromName} = recv_hs_frame(Sock),
+
+    StatusBytes = encode_hs_frame(<<$s, "ok">>),
+    ok = gen_tcp:send(Sock, StatusBytes),
+
+    OurChallenge = ?ACCEPTOR_CHALLENGE,
+    FakeNodeFull = "fake_node@" ++ get_short_hostname(),
+    ChallengeBytes = encode_send_challenge(?PROBE_FLAGS_WITH_ATOM_CACHE, OurChallenge,
+                                           ?PROBE_CREATION, FakeNodeFull),
+    ok = gen_tcp:send(Sock, ChallengeBytes),
+
+    {ReplyBody, FromReply} = recv_hs_frame(Sock),
+
+    ToPeer0   = <<StatusBytes/binary, ChallengeBytes/binary>>,
+    FromPeer0 = <<FromName/binary, FromReply/binary>>,
+
+    case try_send_ack(Sock, ReplyBody, OurChallenge, Cookie) of
+        {ok, AckBytes} ->
+            {<<ToPeer0/binary, AckBytes/binary>>, FromPeer0};
+        auth_fail ->
+            Leftover = drain_until_closed(Sock),
+            {ToPeer0, <<FromPeer0/binary, Leftover/binary>>}
     end.
 
 %% ---------------------------------------------------------------------------

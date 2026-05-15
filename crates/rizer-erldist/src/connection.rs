@@ -4,11 +4,15 @@
 //! once the handshake is complete. Construct via
 //! [`crate::Handshake::into_connection`].
 
-use rizer_etf::{Term, decode_term, encode_with_prefix};
+use rizer_etf::{Term, decode_term, decode_term_resolving_cache_refs, encode_with_prefix};
 use rizer_symbols::{Atom, Pid, Ref};
 
+use crate::atom_cache::{
+    AtomCache, AtomCacheStats, collect_atoms, decode_dist_header, encode_dist_header,
+    encode_term_with_refs,
+};
 use crate::message::MonitorTarget;
-use crate::{DFlags, DistError, DistMessage, IdentityKind};
+use crate::{DFlag, DFlags, DistError, DistMessage, IdentityKind};
 
 // ETF version magic byte.
 const ETF_VERSION: u8 = 131;
@@ -137,6 +141,10 @@ pub struct Connection {
     /// Set to `true` when a fatal decode error has been seen. Subsequent
     /// `feed_bytes` calls return immediately.
     failed: bool,
+    /// Per-connection bidirectional atom cache.
+    /// Populated only when `DFLAG_DIST_HDR_ATOM_CACHE` is in the
+    /// negotiated flag set; `None` when the flag is absent.
+    atom_cache: Option<AtomCache>,
 }
 
 impl Connection {
@@ -149,12 +157,18 @@ impl Connection {
         local_creation: u32,
         peer_creation: u32,
     ) -> Self {
+        let atom_cache = if negotiated_flags.contains(DFlag::DistHdrAtomCache) {
+            Some(AtomCache::default())
+        } else {
+            None
+        };
         Self {
             buffer: Vec::new(),
             negotiated_flags,
             local_creation,
             peer_creation,
             failed: false,
+            atom_cache,
         }
     }
 
@@ -229,7 +243,7 @@ impl Connection {
             // Extract the body bytes.
             let body = self.buffer[4..4 + len].to_vec();
 
-            match parse_dist_frame(&body) {
+            match parse_dist_frame(&body, self.atom_cache.as_mut()) {
                 Ok(evt) => events.push(evt),
                 Err(e) => {
                     events.push(DistEvent::BadFrame { source: e });
@@ -247,47 +261,83 @@ impl Connection {
 
     /// Encode a typed control message into a length-prefixed frame.
     ///
-    /// The returned bytes include the 4-byte big-endian length, the
-    /// "no atom cache" distribution header (`'D'` followed by `0x00`
-    /// per the out-of-scope decision in `docs/crates/rizer-erldist.md`),
-    /// the encoded control tuple, and (where applicable) the encoded
-    /// message payload.
+    /// When `DFLAG_DIST_HDR_ATOM_CACHE` is negotiated the frame uses the
+    /// `'D'` distribution-header path: atoms are assigned cache slots and
+    /// replaced with `ATOM_CACHE_REF` (tag 82) in the encoded body.
+    ///
+    /// When the flag is not negotiated the frame uses the `'p'`
+    /// PASS_THROUGH path, matching what real OTP nodes emit per
+    /// `erts/emulator/beam/external.c:407-411`.
     ///
     /// Returns `Err(DistError)` if the message cannot be encoded given
     /// the negotiated flags.
     pub fn send(&mut self, msg: DistMessage) -> Result<Vec<u8>, DistError> {
         let (control_tuple, payload) = encode_dist_message(msg);
 
-        // Encode control tuple with 131 version prefix.
-        let control_bytes = encode_with_prefix(&control_tuple);
+        if let Some(ref mut cache) = self.atom_cache {
+            // Atom-cache path: collect atoms from control + payload, build
+            // the distribution header, encode the body with ATOM_CACHE_REF.
 
-        // Body: ['p', 131, ...control..., (131, ...payload...)]
-        //
-        // Per `erts/emulator/beam/external.c:407-411` real OTP nodes emit
-        // the `'p'` PASS_THROUGH header when neither atom cache nor
-        // fragments are negotiated. The `'D' 0x00` no-atom-cache header
-        // shape is for OTP-version interop only -- it appears on
-        // unsynchronised dist channels but live OTP-side decoders treat
-        // it as a malformed frame in the no-cache case. The decoder side
-        // (`feed_bytes`) accepts both shapes for forward-compat; the
-        // encoder always emits `'p'`.
-        let payload_bytes: Option<Vec<u8>> = payload.map(|p| encode_with_prefix(&p));
+            let mut atoms: Vec<Atom> = Vec::new();
+            collect_atoms(&control_tuple, &mut atoms);
+            if let Some(ref p) = payload {
+                collect_atoms(p, &mut atoms);
+            }
 
-        let body_capacity = 1 + control_bytes.len() + payload_bytes.as_ref().map_or(0, Vec::len);
-        let mut body = Vec::with_capacity(body_capacity);
-        body.push(TAG_PASSTHROUGH);
-        body.extend_from_slice(&control_bytes);
-        if let Some(ref pb) = payload_bytes {
-            body.extend_from_slice(pb);
+            // encode_dist_header may deduplicate and cap at 255 entries.
+            let header_out = encode_dist_header(atoms, cache);
+            let attab = &header_out.attab;
+
+            // Encode body: control term with ATOM_CACHE_REF substitutions.
+            // Per OTP external.c:500 the wire format is:
+            //   VERSION_MAGIC, DIST_HEADER, ..., CtrlTerm [, MsgTerm]
+            // The CtrlTerm and MsgTerm are NOT preceded by a VERSION_MAGIC byte;
+            // that byte is omitted from all terms following the distribution header.
+            let mut body_payload = encode_term_with_refs(&control_tuple, attab);
+
+            if let Some(ref p) = payload {
+                let pay_body = encode_term_with_refs(p, attab);
+                body_payload.extend_from_slice(&pay_body);
+            }
+
+            // Assemble: header_bytes ++ body_payload
+            let mut body = header_out.bytes;
+            body.extend_from_slice(&body_payload);
+
+            let len = u32::try_from(body.len())
+                .map_err(|_| DistError::FrameTooLarge { len: body.len() })?;
+            let mut frame = Vec::with_capacity(4 + body.len());
+            frame.extend_from_slice(&len.to_be_bytes());
+            frame.extend_from_slice(&body);
+            Ok(frame)
+        } else {
+            // Pass-through path: no atom cache.
+            // Body: ['p', 131, ...control..., (131, ...payload...)]
+            //
+            // Per `erts/emulator/beam/external.c:407-411` real OTP nodes emit
+            // the `'p'` PASS_THROUGH header when neither atom cache nor
+            // fragments are negotiated. The decoder side (`feed_bytes`) accepts
+            // both shapes for forward-compat; the encoder always emits `'p'`
+            // on the no-cache path.
+            let control_bytes = encode_with_prefix(&control_tuple);
+            let payload_bytes: Option<Vec<u8>> = payload.map(|p| encode_with_prefix(&p));
+
+            let body_capacity =
+                1 + control_bytes.len() + payload_bytes.as_ref().map_or(0, Vec::len);
+            let mut body = Vec::with_capacity(body_capacity);
+            body.push(TAG_PASSTHROUGH);
+            body.extend_from_slice(&control_bytes);
+            if let Some(ref pb) = payload_bytes {
+                body.extend_from_slice(pb);
+            }
+
+            let len = u32::try_from(body.len())
+                .map_err(|_| DistError::FrameTooLarge { len: body.len() })?;
+            let mut frame = Vec::with_capacity(4 + body.len());
+            frame.extend_from_slice(&len.to_be_bytes());
+            frame.extend_from_slice(&body);
+            Ok(frame)
         }
-
-        // Frame: [len:u32 big-endian][body]
-        let len =
-            u32::try_from(body.len()).map_err(|_| DistError::FrameTooLarge { len: body.len() })?;
-        let mut frame = Vec::with_capacity(4 + body.len());
-        frame.extend_from_slice(&len.to_be_bytes());
-        frame.extend_from_slice(&body);
-        Ok(frame)
     }
 
     /// Emit a keepalive tick frame.
@@ -322,74 +372,172 @@ impl Connection {
     pub fn peer_creation(&self) -> u32 {
         self.peer_creation
     }
+
+    /// Returns a snapshot of the atom-cache statistics for this connection.
+    ///
+    /// Returns `None` when `DFLAG_DIST_HDR_ATOM_CACHE` was not negotiated
+    /// (i.e. the connection is using the `'p'` pass-through path).
+    pub fn atom_cache_stats(&self) -> Option<AtomCacheStats> {
+        self.atom_cache.as_ref().map(|c| c.stats())
+    }
 }
 
 // ---------------------------------------------------------------------------
 // Frame parser (private)
 // ---------------------------------------------------------------------------
 
+/// Shared implementation for the `'D'` distribution-header body parse.
+///
+/// `hdr_body` points at the N byte (first byte of the atom-cache header
+/// section, i.e. everything after the `'D'` tag byte in the frame).
+/// Returns `(payload_start, attab)` on success.
+fn parse_dist_header_body<'a>(
+    hdr_body: &'a [u8],
+    cache: Option<&mut AtomCache>,
+) -> Result<(&'a [u8], Vec<rizer_symbols::Atom>), DistError> {
+    if hdr_body.is_empty() {
+        return Err(DistError::BadFraming {
+            reason: "distribution header body is empty (missing N byte)",
+        });
+    }
+    let n = hdr_body[0] as usize;
+    if n == 0 {
+        // Zero-entry: body starts immediately after the N byte.
+        return Ok((&hdr_body[1..], Vec::new()));
+    }
+    // Non-zero atoms require the cache.
+    let cache = match cache {
+        Some(c) => c,
+        None => {
+            return Err(DistError::UnsupportedDistributionHeader {
+                reason: "peer sent atom-cache entries but DFLAG_DIST_HDR_ATOM_CACHE was not negotiated",
+            });
+        }
+    };
+    let (attab_atoms, consumed) =
+        decode_dist_header(hdr_body, cache).map_err(|e| DistError::AtomCache { source: e })?;
+    let rest = &hdr_body[consumed..];
+    Ok((rest, attab_atoms))
+}
+
 /// Parse one distribution frame body into a [`DistEvent`].
 ///
 /// `body` is the bytes after the 4-byte length prefix; the tick case
 /// (len == 0) is handled by the caller.
-fn parse_dist_frame(body: &[u8]) -> Result<DistEvent, DistError> {
+///
+/// `cache` is the per-connection atom cache, present when
+/// `DFLAG_DIST_HDR_ATOM_CACHE` was negotiated.
+///
+/// ## Wire format at `body[0]`
+///
+/// OTP encodes distribution frames in two shapes:
+///
+/// - Pass-through (`'p'`):   `['p', 131, ctrl_term, (131, payload_term)]`
+/// - Atom-cache (`'D'`):     `[131, 'D', N, flags, refs, ctrl_term, (payload_term)]`
+///
+/// In the atom-cache path the version byte (131) is omitted before ctrl_term
+/// and payload_term; the OTP ETF spec states: "when a distribution header is
+/// used, the first byte containing the version number (131) is omitted from
+/// the terms that follow the distribution header."
+///
+/// The pass-through path puts `'p'` at position 0.
+/// The atom-cache path puts `131` (VERSION_MAGIC) at position 0 and `'D'` at 1.
+///
+/// This function also accepts:
+/// - `'D'` at position 0 directly (legacy "D0" shape used in tests and
+///   some non-OTP implementations) for the zero-atom case.
+/// - Bare ETF `131` at position 0 with a non-`'D'` byte at position 1
+///   (defensive: implementations that emit the ETF version byte directly
+///   without any distribution header).
+fn parse_dist_frame(body: &[u8], cache: Option<&mut AtomCache>) -> Result<DistEvent, DistError> {
     if body.is_empty() {
         return Err(DistError::BadFraming {
             reason: "distribution frame body is empty",
         });
     }
 
-    let (payload_start, control_start) = match body[0] {
-        TAG_DIST_HEADER => {
-            // 'D' distribution header.
-            if body.len() < 2 {
-                return Err(DistError::BadFraming {
-                    reason: "distribution header truncated (need at least 2 bytes)",
-                });
+    // `attab` holds the per-message atom translation table when the 'D'
+    // atom-cache path is active.  Empty for the 'p' pass-through path.
+    //
+    // `has_version_prefix`: true when the payload bytes start with an ETF
+    // version byte (131) that must be stripped before term decoding.
+    //
+    // Per the OTP ETF spec: "when a distribution header is used, the first
+    // byte containing the version number (131) is omitted from the terms that
+    // follow the distribution header."  This applies to the native OTP 'D'
+    // path (`ETF_VERSION + TAG_DIST_HEADER`).  The 'p' pass-through path and
+    // the legacy bare-131 path both retain the version byte.
+    let (payload_start, attab, has_version_prefix): (&[u8], Vec<rizer_symbols::Atom>, bool) =
+        match body[0] {
+            TAG_PASSTHROUGH => {
+                // 'p' legacy pass-through: skip the tag; body[1] is the 131 prefix.
+                (&body[1..], Vec::new(), true)
             }
-            let atom_cache_count = body[1];
-            if atom_cache_count != 0 {
-                return Err(DistError::UnsupportedDistributionHeader {
-                    reason: "non-zero atom cache count is out of scope for v0.1",
-                });
+            ETF_VERSION if body.len() >= 2 && body[1] == TAG_DIST_HEADER => {
+                // OTP's native atom-cache format: [131, 'D', N, flags, refs, terms...].
+                // Per the OTP spec the control term is NOT preceded by a version byte.
+                let (rest, tab) = parse_dist_header_body(&body[2..], cache)?;
+                (rest, tab, false)
             }
-            // After 'D' + 0 comes the ETF version byte + control tuple.
-            (&body[2..], 2usize)
+            TAG_DIST_HEADER => {
+                // Legacy `'D'` at position 0 (no preceding 131).  Only valid for
+                // N = 0 in our implementation; non-zero atoms without a cache
+                // are a protocol error.
+                if body.len() < 2 {
+                    return Err(DistError::BadFraming {
+                        reason: "distribution header truncated (need at least 2 bytes)",
+                    });
+                }
+                let n = body[1] as usize;
+                if n == 0 {
+                    (&body[2..], Vec::new(), true)
+                } else {
+                    // Non-zero atoms in legacy D0 style: route through normal path.
+                    let (rest, tab) = parse_dist_header_body(&body[1..], cache)?;
+                    (rest, tab, false)
+                }
+            }
+            TAG_FRAG_HEADER | TAG_FRAG_CONT => {
+                return Err(DistError::UnknownTag { tag: body[0] });
+            }
+            ETF_VERSION => {
+                // Bare ETF without a distribution header (non-'D' byte follows).
+                // Some implementations omit the distribution header entirely.
+                // Accept defensively.
+                (&body[0..], Vec::new(), true)
+            }
+            other => {
+                return Err(DistError::UnknownTag { tag: other });
+            }
+        };
+
+    // Strip the ETF version byte (131) when the path includes one.
+    // The native 'D' atom-cache path omits this byte per the OTP ETF spec.
+    let after_version: &[u8] = if has_version_prefix {
+        if payload_start.is_empty() {
+            return Err(DistError::BadFraming {
+                reason: "missing ETF version byte before control tuple",
+            });
         }
-        TAG_PASSTHROUGH => {
-            // 'p' legacy pass-through: skip the tag, control starts at body[1].
-            (&body[1..], 1usize)
+        if payload_start[0] != ETF_VERSION {
+            return Err(DistError::BadFraming {
+                reason: "expected ETF version byte (131) before control tuple",
+            });
         }
-        TAG_FRAG_HEADER | TAG_FRAG_CONT => {
-            return Err(DistError::UnknownTag { tag: body[0] });
-        }
-        ETF_VERSION => {
-            // Some implementations omit the distribution header and emit
-            // the ETF version byte directly. Accept defensively.
-            (&body[0..], 0usize)
-        }
-        other => {
-            return Err(DistError::UnknownTag { tag: other });
-        }
+        &payload_start[1..]
+    } else {
+        payload_start
     };
-    let _ = control_start; // used for documentation only; payload_start is the live ref
 
-    // Expect ETF version magic before the control tuple.
-    if payload_start.is_empty() {
-        return Err(DistError::BadFraming {
-            reason: "missing ETF version byte before control tuple",
-        });
-    }
-    if payload_start[0] != ETF_VERSION {
-        return Err(DistError::BadFraming {
-            reason: "expected ETF version byte (131) before control tuple",
-        });
-    }
-    let after_version = &payload_start[1..];
-
-    // Decode the control tuple.
-    let (control_term, remainder) =
-        decode_term(after_version).map_err(|e| DistError::EtfDecode { source: e })?;
+    // Decode the control tuple.  When an attab is present, use the
+    // resolving decoder so ATOM_CACHE_REF bytes (both top-level and inside
+    // compound terms like Pid.node) are replaced inline with concrete atoms.
+    let (control_term, remainder) = if attab.is_empty() {
+        decode_term(after_version).map_err(|e| DistError::EtfDecode { source: e })?
+    } else {
+        decode_term_resolving_cache_refs(after_version, &attab)
+            .map_err(|e| DistError::EtfDecode { source: e })?
+    };
 
     let elements = match &control_term {
         Term::Tuple(elems) => elems,
@@ -409,8 +557,8 @@ fn parse_dist_frame(body: &[u8]) -> Result<DistEvent, DistError> {
     // Extract the opcode from element 0.
     let op = extract_op_u8(&elements[0])?;
 
-    // Dispatch on opcode.
-    dispatch_op(op, elements, remainder, body)
+    // Dispatch on opcode, passing attab and version-prefix flag for payload resolution.
+    dispatch_op(op, elements, remainder, body, &attab, has_version_prefix)
 }
 
 /// Extract an opcode byte from a Term that should be a small integer.
@@ -508,19 +656,39 @@ fn extract_u64(term: &Term) -> Result<u64, DistError> {
 
 /// Decode the optional payload term from the remainder after the control tuple.
 ///
-/// The payload is prefixed with ETF version magic (131).
-fn decode_payload(remainder: &[u8]) -> Result<Term, DistError> {
+/// When `has_version_prefix` is true the payload is prefixed with ETF version
+/// magic (131) which is stripped before decoding.  The native OTP 'D'
+/// atom-cache path omits the version byte (per the OTP ETF spec); the 'p'
+/// pass-through path includes it.
+///
+/// When `attab` is non-empty, uses the resolving decoder to expand
+/// `ATOM_CACHE_REF` bytes (including inside compound terms) inline.
+fn decode_payload(
+    remainder: &[u8],
+    attab: &[rizer_symbols::Atom],
+    has_version_prefix: bool,
+) -> Result<Term, DistError> {
     if remainder.is_empty() {
         return Err(DistError::BadFraming {
             reason: "expected payload after control tuple but remainder is empty",
         });
     }
-    if remainder[0] != ETF_VERSION {
-        return Err(DistError::BadFraming {
-            reason: "expected ETF version byte (131) before payload term",
-        });
-    }
-    let (term, _) = decode_term(&remainder[1..]).map_err(|e| DistError::EtfDecode { source: e })?;
+    let term_bytes: &[u8] = if has_version_prefix {
+        if remainder[0] != ETF_VERSION {
+            return Err(DistError::BadFraming {
+                reason: "expected ETF version byte (131) before payload term",
+            });
+        }
+        &remainder[1..]
+    } else {
+        remainder
+    };
+    let (term, _) = if attab.is_empty() {
+        decode_term(term_bytes).map_err(|e| DistError::EtfDecode { source: e })?
+    } else {
+        decode_term_resolving_cache_refs(term_bytes, attab)
+            .map_err(|e| DistError::EtfDecode { source: e })?
+    };
     Ok(term)
 }
 
@@ -542,6 +710,8 @@ fn dispatch_op(
     elements: &[Term],
     remainder: &[u8],
     raw_frame: &[u8],
+    attab: &[rizer_symbols::Atom],
+    has_version_prefix: bool,
 ) -> Result<DistEvent, DistError> {
     // Check if this is a known-but-unsupported op.
     if UNSUPPORTED_OPS.contains(&op) {
@@ -565,7 +735,7 @@ fn dispatch_op(
             check_arity(op, elements, 3)?;
             // elements[1] is Unused (ignored)
             let to = extract_pid(&elements[2])?;
-            let message = decode_payload(remainder)?;
+            let message = decode_payload(remainder, attab, has_version_prefix)?;
             Ok(DistEvent::Message(DistMessage::Send { to, message }))
         }
 
@@ -584,7 +754,7 @@ fn dispatch_op(
             let from = extract_pid(&elements[1])?;
             // elements[2] is Unused (ignored)
             let to_name = extract_atom(&elements[3])?;
-            let message = decode_payload(remainder)?;
+            let message = decode_payload(remainder, attab, has_version_prefix)?;
             Ok(DistEvent::Message(DistMessage::RegSend {
                 from,
                 to_name,
@@ -651,7 +821,7 @@ fn dispatch_op(
             check_arity(op, elements, 3)?;
             let from = extract_pid(&elements[1])?;
             let to = extract_pid(&elements[2])?;
-            let message = decode_payload(remainder)?;
+            let message = decode_payload(remainder, attab, has_version_prefix)?;
             Ok(DistEvent::Message(DistMessage::SendSender {
                 from,
                 to,
@@ -664,7 +834,7 @@ fn dispatch_op(
             check_arity(op, elements, 3)?;
             let from = extract_pid(&elements[1])?;
             let to = extract_pid(&elements[2])?;
-            let reason = decode_payload(remainder)?;
+            let reason = decode_payload(remainder, attab, has_version_prefix)?;
             Ok(DistEvent::Message(DistMessage::PayloadExit {
                 from,
                 to,
@@ -677,7 +847,7 @@ fn dispatch_op(
             check_arity(op, elements, 3)?;
             let from = extract_pid(&elements[1])?;
             let to = extract_pid(&elements[2])?;
-            let reason = decode_payload(remainder)?;
+            let reason = decode_payload(remainder, attab, has_version_prefix)?;
             Ok(DistEvent::Message(DistMessage::PayloadExit2 {
                 from,
                 to,
@@ -691,7 +861,7 @@ fn dispatch_op(
             let from = extract_monitor_target(&elements[1])?;
             let to = extract_pid(&elements[2])?;
             let ref_ = extract_ref(&elements[3])?;
-            let reason = decode_payload(remainder)?;
+            let reason = decode_payload(remainder, attab, has_version_prefix)?;
             Ok(DistEvent::Message(DistMessage::PayloadMonitorPExit {
                 from,
                 to,
@@ -707,7 +877,7 @@ fn dispatch_op(
             check_arity(op, elements, 3)?;
             let from = extract_pid(&elements[1])?;
             let alias = extract_ref(&elements[2])?;
-            let message = decode_payload(remainder)?;
+            let message = decode_payload(remainder, attab, has_version_prefix)?;
             Ok(DistEvent::Message(DistMessage::AliasSend {
                 from,
                 alias,

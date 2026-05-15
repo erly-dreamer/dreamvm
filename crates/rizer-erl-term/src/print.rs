@@ -62,7 +62,9 @@ fn write_term(term: &Term, out: &mut String) {
         | Term::Port(_)
         | Term::Reference(_)
         | Term::NewFun(_)
-        | Term::BitBinary(_) => {
+        | Term::BitBinary(_)
+        // Distribution-layer artifact; should not appear in parsed source terms.
+        | Term::AtomCacheRef(_) => {
             out.push_str("'<unsupported>'");
         }
     }

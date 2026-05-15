@@ -122,6 +122,9 @@ pub(crate) fn fmt_term(
             // Compiled fun -- show the module and arity for identification.
             write!(f, "#Fun<{}.{}.{}>", nf.module, nf.index, nf.arity)
         }
+        // ATOM_CACHE_REF is a distribution-layer artifact; it should be
+        // resolved before a term reaches display code.
+        Term::AtomCacheRef(tix) => write!(f, "<<atom_cache_ref:{tix}>>"),
     }
 }
 

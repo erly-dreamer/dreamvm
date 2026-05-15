@@ -35,8 +35,11 @@ pub enum DFlag {
 
     /// Peer wants to use the in-band atom-cache distribution header.
     ///
-    /// v0.1 declares this flag *rejected* (atom cache is out of scope).
-    /// See `docs/crates/rizer-erldist.md` Out of scope.
+    /// Set in [`DFlags::default`]; the cache engages when both peers
+    /// set this flag.  Consumers can clear it via
+    /// `DFlags::default().clear(DFlag::DistHdrAtomCache)` for
+    /// testing or for deployments that prefer the simpler
+    /// `'p'` pass-through path.
     ///
     /// `dist.h`: `DFLAG_DIST_HDR_ATOM_CACHE = 0x2000`
     DistHdrAtomCache,
@@ -217,12 +220,9 @@ impl Default for DFlags {
     /// modern (OTP 23+) peer, minus the flags we explicitly reject:
     /// - Included: `PUBLISHED`, `NEW_FUN_TAGS`, `BIG_CREATION`,
     ///   `HANDSHAKE_23`, `UNLINK_ID`, `MANDATORY_25_DIGEST`,
-    ///   `EXIT_PAYLOAD`, `SEND_SENDER`, `V4_NC`.
-    /// - Included additionally: `ALIAS` (required for receiving
-    ///   `gen_server` replies from real OTP peers; see
-    ///   [`DFlag::Alias`]).
-    /// - Excluded: `DIST_HDR_ATOM_CACHE` (atom cache out of scope v0.1),
-    ///   `FRAGMENTS` (fragmentation out of scope v0.1),
+    ///   `EXIT_PAYLOAD`, `SEND_SENDER`, `V4_NC`, `ALIAS`,
+    ///   `DIST_HDR_ATOM_CACHE`.
+    /// - Excluded: `FRAGMENTS` (fragmentation out of scope v0.1),
     ///   `HIDDEN_ATOM_CACHE`, `SPAWN`, `NAME_ME`.
     fn default() -> Self {
         let bits = DFlag::Published.bits()
@@ -234,7 +234,8 @@ impl Default for DFlags {
             | DFlag::ExitPayload.bits()
             | DFlag::SendSender.bits()
             | DFlag::V4Nc.bits()
-            | DFlag::Alias.bits();
+            | DFlag::Alias.bits()
+            | DFlag::DistHdrAtomCache.bits();
         Self(bits)
     }
 }

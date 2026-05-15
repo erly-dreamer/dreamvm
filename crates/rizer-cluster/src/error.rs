@@ -108,6 +108,8 @@ pub(crate) fn describe_term(t: &rizer_etf::Term) -> TermDescription {
         Term::Port(_) => TermDescription::Port,
         Term::BitBinary(_) => TermDescription::BitBinary,
         Term::Export(_) | Term::NewFun(_) => TermDescription::Fun,
+        // Distribution-layer artifact; should not appear in cluster RPC terms.
+        Term::AtomCacheRef(_) => TermDescription::Atom("atom_cache_ref".to_owned()),
     }
 }
 
