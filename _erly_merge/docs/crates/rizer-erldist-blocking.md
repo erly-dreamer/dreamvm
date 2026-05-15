@@ -1,6 +1,6 @@
 # rizer-erldist-blocking
 
-Status: ready
+Status: anticipated
 Release: v0.1
 Layer: 5 (see xtask layer map; depends on `rizer-symbols`,
 `rizer-erldist`, `rizer-epmd-blocking`)
@@ -36,6 +36,42 @@ is *scope-doc -> skeleton -> implementation -> integration
 test against a real OTP node*. The wire-format oracle lives
 one layer down in `rizer-erldist`; the adapter's job is only
 to drive bytes through it.
+
+## Currently implemented / Pending implementation
+
+The crate has prior implementation work covering the
+previously-narrower scope; the foundation-buildout amendment
+widened the declared domain past what is in the codebase
+today.
+
+**Currently implemented (extant scope):**
+
+- `connect` initiator flow: EPMD port lookup, TCP connect,
+  handshake exchange, returns a `DistConnection`.
+- `DistConnection::send` / `poll` / `peer` / `negotiated_flags`
+  / `close` / `into_inner` surface over `std::net::TcpStream`.
+- 4-byte length-prefix framing buffer, keepalive (tick) timer,
+  write coalescing.
+- `Drop` for graceful shutdown.
+- Integration test against a real OTP node for initiator
+  handshake plus a baseline post-handshake exchange.
+
+**Pending implementation (widened scope):**
+
+- Acceptor flow: `DistListener`, `bind` constructor (with EPMD
+  registration), `accept` / `accept_with_timeout`.
+- Lifecycle event stream (`DistConnectionEvent`,
+  `lifecycle_events()`).
+- Proactive backpressure: `pending_write_bytes`, configurable
+  thresholds, lifecycle events for high/low watermarks.
+- Pluggable `ClockSource` for tick-timer testing.
+- `health_check` round-trip probe (uses canonical rex RPC path).
+- `DistConnectionStats` counters accessor.
+- Canonical `impl rizer_erldist::Adapter for DistConnection`
+  (the trait moves to `rizer-erldist` per the foundation
+  amendment).
+- Acceptor-side integration tests driving an OTP node to
+  initiate against our listener.
 
 ## Scope
 

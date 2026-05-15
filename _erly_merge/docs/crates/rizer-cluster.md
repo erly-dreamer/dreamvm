@@ -1,6 +1,6 @@
 # rizer-cluster
 
-Status: ready (v0.1)
+Status: anticipated
 Release: v0.1
 Layer: 6 (see xtask layer map)
 Dependencies: `rizer-symbols`, `rizer-etf`, `rizer-rpc`,
@@ -36,6 +36,43 @@ statistics, memory), `lib/kernel/src/application.erl`
 `lib/kernel/src/supervisor.erl` (which_children, count_children).
 The OTP Erlang sources are the canonical reference for every key
 list and reply shape this crate normalises into typed values.
+
+## Currently implemented / Pending implementation
+
+The crate has prior implementation work covering the
+previously-narrower scope; the foundation-buildout amendment
+widened the declared domain by routing several submodules
+through new sans-io codec sibling crates (per ADR 0017) and
+adding the `Session` ergonomics layer plus the
+`rizer-net-kernel` / `rizer-global` integration.
+
+**Currently implemented (extant scope):**
+
+- `process`, `app`, `ets`, `system` submodules built directly
+  against the legacy `rpc` path (encoded inline against `rex`).
+- Per-verb `(DistMessage, ReplyParser)` triple shape.
+- Typed `ProcessInfo`, `ApplicationInfo`, `EtsTableInfo`,
+  `SystemInfo` reply values rooted in `rizer-symbols`.
+- Differential oracle for the in-scope verbs against a real
+  OTP node.
+
+**Pending implementation (widened scope):**
+
+- Delegation of `process`, `app`, `system` submodules to the
+  sans-io codec sibling crates `rizer-process-info`,
+  `rizer-app-runtime`, `rizer-system-info` per ADR 0017
+  (cluster keeps the orchestration surface; the wire shape
+  moves to the siblings).
+- `net_kernel` and `global` verbs delegating to the new
+  `rizer-net-kernel` and `rizer-global` codec sibling crates.
+- `Session` ergonomics layer collapsing the four-step
+  triple-return into a single method against a synchronous
+  adapter.
+- Canonical `impl Adapter for DistConnection` consumption
+  patterns now that the `Adapter` trait moved into
+  `rizer-erldist`.
+- Oracle refresh covering the delegated verbs and any
+  cross-crate seam introduced by the split.
 
 ## Scope
 

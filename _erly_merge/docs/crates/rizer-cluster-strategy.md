@@ -1,6 +1,6 @@
 # rizer-cluster-strategy
 
-Status: ready (v0.1)
+Status: anticipated
 Release: v0.1
 Layer: 6 (see xtask layer map)
 Dependencies: `rizer-symbols`, `rizer-epmd-blocking`. The DNS

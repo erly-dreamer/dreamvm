@@ -1,6 +1,6 @@
 # rizer-cluster-fanout
 
-Status: ready (v0.1)
+Status: anticipated
 Release: v0.1
 Layer: 7 (depends on `rizer-cluster` and `rizer-dist-pool`,
 both at layer 6)

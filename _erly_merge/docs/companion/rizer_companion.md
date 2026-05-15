@@ -1,6 +1,6 @@
 # rizer_companion
 
-Status: ready (v0.1)
+Status: anticipated
 Release: v0.1
 Type: Erlang library (OTP application), not a Rust crate
 Location in repo: `companion/rizer_companion/` (sibling of

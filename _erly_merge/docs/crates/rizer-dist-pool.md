@@ -1,6 +1,6 @@
 # rizer-dist-pool
 
-Status: ready (v0.1)
+Status: anticipated
 Release: v0.1
 Layer: 6 (same-layer DAG with `rizer-cluster` per ADR 0009;
 depends on `rizer-symbols`, `rizer-erldist`,

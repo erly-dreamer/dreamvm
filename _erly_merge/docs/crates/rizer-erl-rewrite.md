@@ -1,6 +1,6 @@
 # rizer-erl-rewrite
 
-Status: ready
+Status: anticipated
 Release: v0.1
 Layer: 3 (see xtask layer map; depends on `rizer-symbols`, `rizer-etf`,
 `rizer-erl-ast`)

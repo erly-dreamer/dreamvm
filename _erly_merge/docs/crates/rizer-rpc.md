@@ -1,6 +1,6 @@
 # rizer-rpc
 
-Status: ready
+Status: anticipated
 Release: v0.1
 Layer: 4 (same-layer DAG above `rizer-erldist` per ADR 0009;
 depends on `rizer-symbols`, `rizer-etf`, `rizer-erldist`)
@@ -46,6 +46,46 @@ to the registered atom `rex`, `Send` for the inbound reply) with
 ETF tuples that mirror what gen_server-on-OTP would produce. The
 crate's value is the typed surface and the alias-matching state
 table; the bytes are someone else's problem.
+
+## Currently implemented / Pending implementation
+
+The crate has prior implementation work covering the
+previously-narrower scope; the foundation-buildout amendment
+widened the declared domain past what is in the codebase
+today.
+
+**Currently implemented (extant scope):**
+
+- `Rpc` state machine with the legacy rex path: `call`,
+  `block_call`, `cast` verbs producing `DistMessage::RegSend`
+  to the `rex` registered name.
+- Inbound reply matching via the alias-mref synthesized at
+  `Rpc::call`-time.
+- `cancel` and `on_event` verbs.
+- The typed `PendingId` / `RpcReply` / `RpcEvent` /
+  `RpcEncodeError` surface for the legacy path.
+- Wire-shape parity with `rex` for the `{call, M, F, A, GL}` /
+  `{cast, ...}` request shapes.
+
+**Pending implementation (widened scope):**
+
+- Group-leader-carrying legacy verbs: `call_with_gleader`,
+  `block_call_with_gleader`.
+- Custom-target path: `server_call`, `gen_server_call`
+  (gen_server-style request envelopes with `$gen_call` label
+  and alias-mref `From`).
+- Modern erpc path: `erpc_call`, `erpc_call_with_options`,
+  `erpc_cast` routing through `DistMessage::SpawnRequest` and
+  matching on `DistMessage::SpawnReply` (requires
+  `DFLAG_SPAWN`, which is in the widened `rizer-erldist`
+  scope).
+- Two-stage erpc reply state (`SpawnReply` -> execute reply
+  carrier via `Send`), including `{result|throw|exit|error|down, _}`
+  reply-tag handling and the `spawn_index: HashMap<Reference,
+  PendingId>` correlation table.
+- `ErpcOptions` (priority, monitor, link).
+- Fail-fast on erpc entry points when `DFLAG_SPAWN` was not
+  negotiated.
 
 ## Scope
 

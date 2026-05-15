@@ -1,6 +1,6 @@
 # rizer-node
 
-Status: ready (v0.1)
+Status: anticipated
 Release: v0.1
 Layer: 7 (see xtask layer map)
 Dependencies: `rizer-symbols`, `rizer-etf`, `rizer-rpc`,

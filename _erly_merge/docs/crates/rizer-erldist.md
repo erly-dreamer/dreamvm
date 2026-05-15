@@ -1,6 +1,6 @@
 # rizer-erldist
 
-Status: ready
+Status: anticipated
 Release: v0.1
 Layer: 4 (see xtask layer map; depends on `rizer-symbols`, `rizer-etf`)
 
@@ -36,6 +36,47 @@ oracle plus captured fixtures are the correctness bar; the
 declared domain covers the handshake, the post-handshake
 control-message family, the atom-cache header path, and the
 SPAWN family that `erpc:call` routes through.
+
+## Currently implemented / Pending implementation
+
+The crate has prior implementation work covering the
+previously-narrower scope; the foundation-buildout amendment
+widened the declared domain past what is in the codebase
+today.
+
+**Currently implemented (extant scope):**
+
+- Two-stage state machine: `Handshake` (initiator + acceptor)
+  and `Connection` with `feed_bytes` / `send` / `send_tick` /
+  `into_connection` surface.
+- Post-handshake control-message family for the OTP-22 baseline
+  plus PAYLOAD variants, OTP-23 unlink protocol, OTP-21
+  `SEND_SENDER`, and OTP-24 `ALIAS_SEND`.
+- Handshake events (`HandshakeComplete`, `AuthFailed`,
+  `MissingMandatoryFlag`, `StatusAlive`, `DynamicNameAssigned`
+  acceptance, `Closed`, `UnsupportedVersion`).
+- Pass-through (`'p'`) and zero-entry `'D'` distribution-header
+  paths.
+- Differential oracle for handshake plus baseline control
+  messages.
+
+**Pending implementation (widened scope):**
+
+- Atom cache (`DFLAG_DIST_HDR_ATOM_CACHE`): bidirectional cache
+  state, header emission and parse, `AtomCacheStats`,
+  `AtomCacheError` variants, populated-`'D'` path.
+- SPAWN family (ops 29-32): `SpawnRequest` / `SpawnReply` plus
+  `_TT` variants, `SpawnOption` enumeration, `SpawnReplyFlags`,
+  `SpawnResult`.
+- Refined typed handshake events: `EarlyStatus`,
+  `ChallengeReplyMismatch`, `FlagNegotiationFailed`.
+- New `DistError` variants: `AtomCache { source }`,
+  `FeatureNotNegotiated { flag }`.
+- Concurrent in-flight RPC interleaving test.
+- Oracle scenarios for atom cache (`atom_cache_cold`,
+  `atom_cache_warm`, `atom_cache_full`) and SPAWN
+  (`spawn_request_basic`, `spawn_request_with_options`,
+  `spawn_reply_success`, `spawn_reply_error`).
 
 ## Scope
 
