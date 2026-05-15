@@ -1,0 +1,535 @@
+# rizer-cluster-strategy
+
+Status: ready (v0.1)
+Release: v0.1
+Layer: 6 (see xtask layer map)
+Dependencies: `rizer-symbols`, `rizer-epmd-blocking`. The DNS
+strategy uses `std::net` only (no third-party DNS resolver at
+v0.1; see Open questions).
+
+## What this crate is
+
+A discovery adapter trait plus a small set of reference
+implementations. A tool that needs to drive cluster connectivity
+asks "what nodes should I be talking to right now?" by polling a
+`DiscoveryStrategy`; the trait yields a typed diff
+(`added` / `removed`) against the last poll. The output is
+advisory: the consumer decides whether to act on it (typically by
+calling `add_peer(node)` / `remove_peer(node)` on the connection
+pool the strategy feeds).
+
+The design philosophy is inspired by Elixir's `libcluster`
+(`https://github.com/bitwalker/libcluster`), which pioneered the
+"swappable cluster strategy" shape in the BEAM ecosystem: a
+single trait, a small set of in-tree strategies for the common
+deployments, third-party strategies as separate libraries. We
+adopt the shape because it is the right shape for the problem,
+not because we are matching `libcluster` byte-for-byte; the
+Rust trait surface, the polling cadence, and the typed diff
+shape are this crate's own choices.
+
+This crate is the discovery half of the dynamic-cluster picture.
+The connection-pool half is `rizer-dist-pool`. The two compose:
+a consumer wires a `DiscoveryStrategy` to a pool by polling on
+the strategy's recommended interval and applying each
+`DiscoveryUpdate` to the pool. Neither crate depends on the
+other; the wiring is the consumer's.
+
+## Scope
+
+### The trait
+
+```text
+pub trait DiscoveryStrategy {
+    /// Poll the strategy for cluster membership updates. Should return
+    /// quickly; long-running discovery (DNS lookups, etc.) is the
+    /// strategy's responsibility to bound internally.
+    fn poll(&mut self) -> Result<DiscoveryUpdate, DiscoveryError>;
+
+    /// Recommended interval between polls. Strategies pick what makes
+    /// sense for the underlying source (Static = `Duration::MAX` after
+    /// first poll, EpmdLocal = a few seconds, Dns = TTL-aligned).
+    fn poll_interval(&self) -> Duration;
+}
+```
+
+A strategy is `Send + 'static`; consumers may move it across
+threads but the trait does not require `Sync` -- a strategy is
+polled by one driver at a time.
+
+### `DiscoveryUpdate`
+
+```text
+pub struct DiscoveryUpdate {
+    /// Nodes present in this poll that were absent in the previous
+    /// poll. Empty when nothing changed.
+    pub added: Vec<NodeName>,
+
+    /// Nodes absent in this poll that were present in the previous
+    /// poll. Empty when nothing changed.
+    pub removed: Vec<NodeName>,
+
+    /// True when the strategy reports membership it does not expect
+    /// to change without external configuration. `StaticStrategy`
+    /// flips this on after its first poll. `EpmdLocalStrategy` and
+    /// `DnsStrategy` always leave it false (their sources are
+    /// inherently dynamic).
+    pub steady: bool,
+}
+```
+
+A strategy that has nothing to report returns
+`DiscoveryUpdate { added: vec![], removed: vec![], steady: ... }`,
+not an error. `steady = true` is the strategy telling the driver
+"you can stop polling me until something external prompts a
+reload." Drivers may honour the signal (sleeping until
+SIGHUP / config reload) or ignore it (continuing to poll at the
+interval); the strategy does not enforce.
+
+### `DiscoveryError`
+
+```text
+pub enum DiscoveryError {
+    /// I/O failure reaching the underlying source (TCP connect to
+    /// EPMD failed, DNS query socket failed).
+    Io {
+        source: std::io::Error,
+        context: String,
+    },
+
+    /// Resolution-level failure: the source responded but the
+    /// response did not yield usable hostnames. DNS NXDOMAIN,
+    /// empty A record set, EPMD reachable but daemon-side error.
+    Resolution {
+        target: String,
+        source: std::io::Error,
+    },
+
+    /// The strategy is misconfigured (empty static list, suffix
+    /// produces invalid node names, requested feature not built
+    /// at v0.1). Programmer error or configuration error rather
+    /// than runtime failure.
+    Configuration {
+        reason: String,
+    },
+}
+```
+
+The error variants are intentionally coarse. A discovery error
+is advisory in the same sense the success path is: the consumer
+typically logs and retries on the next poll interval. Fine-
+grained error introspection lives in the underlying crate
+(`rizer-epmd-blocking`'s `EpmdBlockingError`, `std::io::Error`'s
+kind) and is preserved via `source`.
+
+### `StaticStrategy`
+
+A fixed list of nodes from configuration. Emits the full list as
+`added` on the first poll, then `steady = true` with empty
+`added` / `removed` on every subsequent poll.
+
+```text
+pub struct StaticStrategy {
+    nodes: Vec<NodeName>,
+    emitted: bool,
+}
+
+impl StaticStrategy {
+    /// Construct a static strategy over a fixed node list.
+    pub fn new(nodes: Vec<NodeName>) -> Self;
+}
+
+impl DiscoveryStrategy for StaticStrategy {
+    fn poll(&mut self) -> Result<DiscoveryUpdate, DiscoveryError>;
+    fn poll_interval(&self) -> Duration;
+}
+```
+
+`poll_interval` returns `Duration::MAX` after the first poll;
+before the first poll it returns `Duration::from_secs(0)` so a
+driver that polls on interval picks up the initial list
+immediately. An empty list at construction is allowed (a
+deployment with no peers yet); the first poll returns an empty
+update with `steady = true`.
+
+### `EpmdLocalStrategy`
+
+Queries the local EPMD for currently-registered nodes via
+`epmd:names()` (sans-io codec in `rizer-epmd`,
+driven by `rizer-epmd-blocking`). Useful for single-host
+development and small deployments where every node runs on the
+same EPMD host.
+
+```text
+pub struct EpmdLocalStrategy {
+    host: String,
+    port: Option<u16>,
+    poll_interval: Duration,
+    known: BTreeSet<NodeName>,
+    epmd_options: rizer_epmd_blocking::ConnectOptions,
+}
+
+impl EpmdLocalStrategy {
+    /// Construct an EPMD-local strategy targeting `host`.
+    pub fn new(host: impl Into<String>) -> Self;
+
+    /// Override the EPMD port (default 4369 per
+    /// `lib/kernel/src/erl_epmd.erl:47`).
+    pub fn with_port(self, port: u16) -> Self;
+
+    /// Override the poll interval (default 5 seconds).
+    pub fn with_poll_interval(self, interval: Duration) -> Self;
+}
+
+impl DiscoveryStrategy for EpmdLocalStrategy {
+    fn poll(&mut self) -> Result<DiscoveryUpdate, DiscoveryError>;
+    fn poll_interval(&self) -> Duration;
+}
+```
+
+`poll` connects to EPMD, issues `NAMES_REQ`, parses the reply,
+constructs `NodeName::new(name, host)` for each entry, and diffs
+against `self.known`. The diff is `added = new - known`,
+`removed = known - new`; `self.known` is replaced with `new` for
+the next poll. `steady` is always `false` (EPMD's registration
+set is inherently dynamic). Reference:
+`~/github/erlang/otp/lib/kernel/src/erl_epmd.erl:660-721` for
+the `NAMES_REQ` / `NAMES_RESP` semantics.
+
+Each call opens a fresh TCP connection (matches OTP's own
+behaviour: EPMD closes the socket after `NAMES_RESP`). The
+poll's cost is dominated by the round trip; on loopback this is
+sub-millisecond.
+
+### `DnsStrategy`
+
+Resolves a hostname's A / AAAA records and constructs node names
+from the returned host strings plus a configured suffix. Useful
+for Kubernetes headless-Service deployments where the cluster
+membership is whatever pods currently resolve under a stable
+DNS name.
+
+```text
+pub struct DnsStrategy {
+    query: DnsQuery,
+    node_name_prefix: String,
+    suffix: String,
+    poll_interval: Duration,
+    known: BTreeSet<NodeName>,
+}
+
+pub enum DnsQuery {
+    /// Resolve A / AAAA records for the hostname; each resolved
+    /// address is reverse-resolved to a hostname which becomes
+    /// the node name's host portion.
+    AHost { hostname: String },
+}
+
+impl DnsStrategy {
+    /// Construct a DNS strategy. The constructed node name for each
+    /// resolved address is `NodeName::new(node_name_prefix,
+    /// resolved_host + suffix)`. Example: prefix `"my-app"`,
+    /// suffix `".svc.cluster.local"`, resolved host `"pod-3"`
+    /// yields the node name `"my-app@pod-3.svc.cluster.local"`.
+    pub fn new(
+        query: DnsQuery,
+        node_name_prefix: impl Into<String>,
+        suffix: impl Into<String>,
+    ) -> Self;
+
+    /// Override the poll interval (default 10 seconds).
+    pub fn with_poll_interval(self, interval: Duration) -> Self;
+}
+
+impl DiscoveryStrategy for DnsStrategy {
+    fn poll(&mut self) -> Result<DiscoveryUpdate, DiscoveryError>;
+    fn poll_interval(&self) -> Duration;
+}
+```
+
+`poll` resolves the configured hostname via
+`std::net::ToSocketAddrs` (which delegates to the system
+resolver), reverse-resolves each address to a hostname, applies
+the suffix, constructs `NodeName::new(prefix, host + suffix)`
+for each, and diffs against `self.known`. `steady` is always
+`false`. The implementation passes a dummy port (`0`) to
+`ToSocketAddrs` because we only care about the address; the
+port that comes back is discarded.
+
+DNS SRV record lookup is not part of v0.1; the implementation
+requires a real DNS resolver (`trust-dns` or similar) which is
+not a workspace dependency yet. See Out of scope / Deferred and
+Open questions.
+
+## Out of scope
+
+### Out of domain
+
+- **Kubernetes API integration.** A sibling crate
+  `rizer-cluster-strategy-k8s` watches Pod / Service / Endpoint
+  resources via the Kubernetes API. Substantial dependency
+  surface (Kubernetes API client, watch-stream plumbing, RBAC
+  considerations) that does not belong in a foundation crate.
+  A sibling is the right shape; it ships when its scope doc is
+  nailed down.
+- **Consul integration.** A sibling crate
+  `rizer-cluster-strategy-consul` queries the Consul agent for
+  service membership. Same reasoning as the k8s case: heavy
+  external dep, focused responsibility, sibling-crate shape.
+- **Gossip-based discovery.** A sibling crate
+  `rizer-cluster-strategy-gossip` runs a SWIM-style or similar
+  membership protocol among peers. A protocol on top of dist,
+  not a discovery adapter; sibling-crate.
+- **Ad-hoc / custom strategies.** Consumers with deployment-
+  specific discovery (a proprietary registry, a shared database
+  table, a config-file watcher) implement `DiscoveryStrategy`
+  directly. That is the value of the trait shape; the crate is
+  not in the business of growing a strategy for every possible
+  source.
+- **Membership tracking and node liveness.** "Is node X
+  currently up?" is the connection pool's question
+  (`rizer-dist-pool`). Discovery says "node X should be in the
+  cluster"; the pool says "node X is reachable and the dist
+  handshake succeeded." Conflating the two would make this
+  crate responsible for connection state it does not own.
+- **Connection-pool wiring.** The consumer takes the
+  `DiscoveryUpdate` and calls `pool.add_peer` / `pool.remove_peer`
+  themselves. A built-in driver loop that owns both sides would
+  push this crate into application territory.
+- **Salsa, async runtimes, logging.** Sans-io discipline per
+  ADR 0002 applies at the trait level: the trait is blocking,
+  consumers choose their adapter. An async variant of the
+  trait (push-event based) is its own design conversation;
+  see Open questions.
+
+### Deferred (with engineering reason)
+
+- **DNS SRV record lookup.** Tool-builder test: an operations
+  tool deploying BEAM nodes against a Consul-managed DNS
+  service or a Kubernetes Service with SRV records configured
+  would expect this. Engineering reason for deferral: SRV
+  record lookup requires a real DNS resolver crate
+  (`trust-dns-resolver`, `hickory-resolver`, or similar);
+  `std::net::ToSocketAddrs` only resolves A / AAAA via the
+  system resolver. Adding the third-party dep is a deliberate
+  workspace decision worth its own discussion. The `AHost`
+  variant covers the common A-record case, which is what most
+  Kubernetes headless-Service deployments use today. Lands when
+  a consumer surfaces who needs SRV (or when we add the
+  resolver crate for another reason). See Open question 1.
+
+## Definition of done for v0.1
+
+- The `DiscoveryStrategy` trait, the `DiscoveryUpdate` struct,
+  the `DiscoveryError` enum, and the three reference
+  implementations (`StaticStrategy`, `EpmdLocalStrategy`,
+  `DnsStrategy` with `DnsQuery::AHost` only) implemented per
+  the surface above. No `unsafe`, no `panic!` on user input,
+  no `unwrap` outside tests.
+- Unit tests covering each strategy's diff logic:
+  - `StaticStrategy` emits the full list on first poll, then
+    `steady = true` with empty diffs.
+  - `EpmdLocalStrategy` diffs correctly across simulated EPMD
+    responses (added / removed / unchanged combinations).
+  - `DnsStrategy` diffs correctly across simulated resolver
+    output (added / removed / unchanged combinations).
+- One `EpmdError`-variant test per failure mode the strategy
+  surfaces (EPMD unreachable -> `DiscoveryError::Io`; malformed
+  reply -> `DiscoveryError::Resolution`; empty host -> handled
+  via the strategy's `known` set as a no-op).
+- Integration test against a real EPMD daemon
+  (`tests/realepmd.rs`, `#[ignore]`-gated) via
+  `rizer-otp-harness`: start a node, run `EpmdLocalStrategy::
+  poll`, assert the node appears in `added`.
+- Integration test for `DnsStrategy` against `localhost` /
+  `127.0.0.1` (`tests/realdns.rs`): the loopback resolution is
+  stable across hosts and exercises the resolver code path
+  without needing a controlled DNS server.
+- Layer 6 entry in `crates/xtask/src/main.rs::layer_map`
+  (depends on `rizer-symbols`, `rizer-epmd-blocking`). All five
+  gates green: `cargo build --workspace`, `cargo clippy
+  --workspace --all-targets -- -D warnings`, `cargo test
+  --workspace`, `cargo fmt --check --all`, `cargo xtask
+  check-layers`.
+- Scope-doc Status set to `ready` (Release: v0.1) and the
+  per-crate at-a-glance row in `02-roadmap.md` updated.
+
+## Trust model
+
+Discovery output is advisory. The consumer (typically
+`rizer-dist-pool`) decides whether to trust a discovered node by
+attempting the dist handshake; an attacker-controlled DNS
+server returning bogus hostnames causes failed connections, not
+silent attacker traffic. Per stewardship trust model, dist-level
+authentication (the cookie handshake) is the trust boundary;
+discovery sits below that boundary and is not the right layer to
+defend against name forgery.
+
+Concretely:
+
+- A `StaticStrategy` trusts its configuration (no external
+  source to attack).
+- An `EpmdLocalStrategy` trusts the local EPMD daemon. EPMD is
+  unauthenticated by design but is local-only by default; per
+  `rizer-epmd`'s trust model, attacker-tuned EPMD impersonation
+  is out of scope.
+- A `DnsStrategy` trusts the system resolver. A malicious DNS
+  response causes failed dist handshakes (cookie mismatch,
+  unreachable host), not a security breach.
+
+## Performance budget
+
+- Workload: cold path. A strategy is polled on its declared
+  interval (seconds to minutes); the cost per poll is dominated
+  by the external lookup (EPMD round trip, DNS query). The
+  crate's own work -- diff computation against a `BTreeSet` --
+  is microseconds for any realistic cluster size.
+- Budget: "don't be embarrassing." Diff computation is
+  `O(n log n)` over the union of old and new node counts; for
+  clusters in the hundreds this is negligible.
+- Benchmarks: not earned. If a workload surfaces where a
+  strategy is polled at sub-second rates against a wide-cluster
+  source, reconsider; the measurement target would be diff
+  computation for a thousand-node update.
+
+## Test strategy
+
+- **Unit tests** (`tests/unit.rs`). Per strategy, exercise the
+  diff logic against a controlled inner source:
+  - `StaticStrategy`: assert first-poll emits the full list,
+    subsequent polls return empty diffs with `steady = true`,
+    empty list is accepted.
+  - `EpmdLocalStrategy`: hand-construct `NamesResponse` values
+    (the typed shape from `rizer-epmd`), feed via a test
+    constructor that bypasses the live EPMD call, assert
+    correct diffs across a sequence of polls.
+  - `DnsStrategy`: hand-construct resolver output via a test
+    constructor that bypasses the system resolver, assert
+    correct diffs across a sequence of polls.
+- **Integration test against real EPMD** (`tests/realepmd.rs`,
+  `#[ignore]`-gated). Uses `rizer-otp-harness` to start a real
+  EPMD + a peer node; constructs `EpmdLocalStrategy` against
+  `localhost`; polls; asserts the peer appears in `added`.
+  Tears down; asserts a subsequent poll reports the peer in
+  `removed`.
+- **Integration test against system DNS** (`tests/realdns.rs`).
+  Constructs `DnsStrategy` with `DnsQuery::AHost { hostname:
+  "localhost" }`; polls; asserts the resolved loopback address
+  surfaces. Loopback resolution is stable across hosts so this
+  test does not require a controlled DNS server.
+- **No oracle**. Discovery strategies are not parsing a wire
+  format owned by an external authority; the format-crate
+  oracle discipline (ADR 0008) does not apply. The
+  `EpmdLocalStrategy` does parse EPMD wire output, but that
+  parsing lives in `rizer-epmd` which carries its own oracle.
+  This crate consumes the typed `NamesResponse` value.
+
+## Runtime stance
+
+Blocking, `Send + 'static`. Strategies own no state beyond what
+they cache between polls (the `known` set, configuration
+fields). The trait does not require `Sync` because a strategy is
+polled by a single driver at a time; consumers needing
+concurrent polling wrap in a `Mutex` themselves. Std-only at the
+public surface plus `rizer-symbols` and
+`rizer-epmd-blocking`. No async, no salsa, no logging.
+
+## Open questions
+
+1. **DNS SRV record support.** Deferred. Engineering blocker:
+   no DNS resolver crate in the workspace. Trigger: a consumer
+   profile surfaces who needs SRV (most commonly Consul-managed
+   service discovery or Kubernetes Service ports), or an
+   unrelated reason brings a DNS resolver into the workspace.
+   When it lands, the additive change is a new `DnsQuery::Srv
+   { srv: String }` variant on the existing `DnsQuery` enum.
+2. **Change-driven discovery shape.** The current trait is
+   poll-driven: drivers call `poll` on an interval, the
+   strategy returns the current snapshot. Sources with native
+   change-event APIs (etcd watch, Kubernetes watch, Consul
+   blocking queries) fit awkwardly into the poll model -- the
+   strategy ends up doing pseudo-polling against an inherently
+   streaming source. A second trait shape -- `AsyncStrategy`
+   with `next_event() -> impl Future<Output =
+   DiscoveryUpdate>` -- might serve those sources better.
+   Trigger: when the first event-driven sibling crate
+   (`rizer-cluster-strategy-k8s`, most likely) is scoped, the
+   trait shape gets a second look. The split mirrors the
+   pattern elsewhere in rizer (sans-io codec + live client per
+   ADR 0017; blocking adapter + async adapter per ADR 0002).
+3. **`DnsStrategy` debounce / steady-state.** Currently `steady`
+   is always `false` for `DnsStrategy`. A more sophisticated
+   posture would set `steady = true` after N consecutive
+   identical polls, signalling to drivers that the source has
+   stabilised. The trade-off: a transient DNS hiccup that flips
+   one record and back would briefly flip `steady` off, which
+   might be noisier than just leaving it always false. Trigger:
+   a consumer surfaces a load profile where extending the poll
+   interval after steady-state would meaningfully reduce DNS
+   traffic.
+4. **Strategy combinators.** A consumer with both a static
+   bootstrap list and DNS-discovered nodes today instantiates
+   two strategies and merges their updates in their own driver
+   loop. A `CombinedStrategy { inner: Vec<Box<dyn
+   DiscoveryStrategy>> }` would collapse the merge. Trigger: a
+   consumer surfaces the pattern often enough that the
+   ergonomic win is worth the trait-object cost.
+
+## Notes on design choices
+
+Three load-bearing decisions:
+
+- **Trait-based, not enum-based.** A `Strategy::Static(...) |
+  Strategy::EpmdLocal(...) | ...` enum would foreclose
+  third-party strategies (consumers would have to fork the
+  crate to add their own variant). The trait shape lets a
+  consumer implement `DiscoveryStrategy` for their proprietary
+  registry, their config-file watcher, their database-backed
+  membership table -- whatever discovery source their
+  deployment has -- without forking. That extensibility is
+  the value the trait adds over a hard-coded set of variants.
+- **Poll-driven, not push-driven.** Polling matches the
+  sans-io discipline that runs through the rest of the rizer
+  foundation: the driver is in control of when work happens,
+  the strategy does not spawn threads / hold timers /
+  callback. Sources with native streaming APIs are a real
+  shape; they get their own trait (Open question 2) rather
+  than being shoehorned into a callback-shaped variant of
+  this one.
+- **Three reference implementations in-tree, not one.** The
+  tool-builder test: a third-party tool reaching for the
+  discovery crate would expect at least the basics, and any
+  one of `{Static, EpmdLocal, Dns}` alone is incomplete. A
+  static list is the only zero-infrastructure deployment; an
+  EPMD query is the natural fit for single-host development; a
+  DNS lookup is the natural fit for Kubernetes / cloud
+  deployments. Each covers a deployment shape the others do
+  not, and a tool builder shipping against any single shape
+  would bounce off if the crate covered only one of the three.
+- **Sibling crates for heavyweight backends.** Kubernetes,
+  Consul, gossip all have substantial integration surfaces
+  (large external dependencies, deployment-specific
+  configuration, watch-stream plumbing) that do not fit the
+  foundation-crate shape. Sibling crates (`rizer-cluster-
+  strategy-k8s`, `rizer-cluster-strategy-consul`,
+  `rizer-cluster-strategy-gossip`) are the right shape; they
+  ship when their scope docs are nailed down.
+
+## Notes on shape
+
+The public API is designed against:
+
+- Elixir's `libcluster`
+  (`https://github.com/bitwalker/libcluster`) as the
+  acknowledged design influence for the swappable-strategy
+  pattern in the BEAM ecosystem.
+- `lib/kernel/src/erl_epmd.erl:660-721` for the `NAMES_REQ` /
+  `NAMES_RESP` wire shape `EpmdLocalStrategy` consumes (via
+  `rizer-epmd-blocking`).
+- `std::net::ToSocketAddrs` documentation for the system-
+  resolver semantics `DnsStrategy::AHost` uses.
+
+The trait, the `DiscoveryUpdate` shape, the typed error enum,
+and the three reference implementations are this crate's
+choices; the wire-format claims (EPMD reply parsing) come from
+`rizer-epmd`'s own oracle-backed coverage.
