@@ -28,6 +28,24 @@ current *Now* item in `plan.md` may be a different in-flight
 buildout (the loop runs one stream at a time); the foundation
 waves are *Up next*.
 
+## Environment setup
+
+A fresh agent needs the following before driving implementation:
+
+- **BEAM toolchain.** Run `mise install` once in the repo root.
+  `mise.toml` pins Erlang / Elixir / Gleam versions; differential
+  tests, fixture regeneration, and oracle generation all run
+  against these. `mise current` verifies what is active.
+- **OTP source.** Clone `erlang/otp` at full depth to
+  `~/github/erlang/otp/`. Cited throughout for design decisions
+  and oracle probe authoring; full history is useful for "when
+  did this change" questions.
+- **Rust toolchain.** Standard `rustup` install; `Cargo.toml`
+  pins the edition. No nightly features in use.
+- **`just`.** Install via package manager. `just gate` is the
+  pre-commit gate (~3s: fmt-check + check-layers); `just
+  preflight` is the pre-push gate (full five-gate sweep).
+
 ## How to make progress
 
 1. Read `CLAUDE.md` end-to-end (project posture, disciplines,
@@ -95,9 +113,13 @@ Disciplines and decisions:
 
 ## First implementation steps
 
-When ready to start the foundation buildout, the canonical first
-steps live in `docs/design/02-roadmap.md` "First steps" section
-(under "Foundation buildout (current)"). Summary:
+If you are starting implementation of the foundation buildout
+today and `plan.md` *Now* is at DoD, the literal next action is
+to land the first skeleton from Wave 1 (its workspace
+`Cargo.toml` entry, `crates/xtask/src/main.rs::layer_map` entry,
+and skeleton crate together in one commit). The canonical
+sequence lives in `docs/design/02-roadmap.md` "First steps"
+section (under "Foundation buildout (current)"). Summary:
 
 - Add the nine new crates to the workspace `Cargo.toml`
   `members` list as their skeletons land.

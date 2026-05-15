@@ -23,11 +23,13 @@ architecture is enforced.
 
 ## To make progress on rizer right now
 
-Start with `docs/process/loop.md`. It tells you the current state
-of work, the question-driven reflection step, and how findings
-get routed to durable destinations. The rolling plan it operates
-on is `docs/process/plan.md`. Both target tight length budgets so
-they get read end-to-end.
+After this file, read `docs/process/bootstrap.md` for current-
+state orientation: project posture, the foundation-buildout
+state, environment prerequisites, and pointers into the rest of
+the doc tree. Then `docs/process/loop.md` for the working loop
+(question-driven reflection, routing to durable destinations) and
+`docs/process/plan.md` for the current *Now* item. The loop and
+plan target tight length budgets so they get read end-to-end.
 
 Crates target distinct concerns:
 
@@ -261,18 +263,22 @@ docs and bumped deliberately with regenerated fixtures. See
 For execution (most sessions):
 
 1. This file end-to-end.
-2. `docs/process/loop.md` -> the working loop. Then
+2. `docs/process/bootstrap.md` -> current-state orientation for a
+   fresh agent: project posture, the foundation-buildout state,
+   environment prerequisites, and pointers into the rest of the
+   doc tree.
+3. `docs/process/loop.md` -> the working loop. Then
    `docs/process/plan.md` for the current *Now* item.
-3. The scope doc for the crate you are touching:
+4. The scope doc for the crate you are touching:
    `docs/crates/<name>.md`.
 
 For deeper orientation (when designing or evaluating proposals):
 
-4. `docs/stewardship/README.md` -> index, then the relevant axis
+5. `docs/stewardship/README.md` -> index, then the relevant axis
    doc(s). `triage.md` is the routing tool when an answer is not
    self-evident.
-5. `docs/by-design.md` for specific callouts.
-6. `docs/decisions/README.md` -> ADR index, then any ADRs
+6. `docs/by-design.md` for specific callouts.
+7. `docs/decisions/README.md` -> ADR index, then any ADRs
    touching the area you are working on. ADRs 0001-0017 are the
    current set; 0008 is the differential-testing / oracle
    discipline; 0009 amends ADR 0001's sibling clause to allow
@@ -287,18 +293,18 @@ For deeper orientation (when designing or evaluating proposals):
    benchmarks at v0.1; 0016 amends ADR 0008 with the adapter-
    crate oracle carve-out; 0017 mandates the phase-9.5 BIF-
    wrapper sans-io / -live split.
-7. `docs/design/00-overview.md` -> ecosystem vision, planned
+8. `docs/design/00-overview.md` -> ecosystem vision, planned
    tiers; includes the future `erly-` / `rizer-` split
    direction (generic BEAM building blocks vs analysis-
    specific machinery).
-8. `docs/design/01-architecture.md` -> crate map and dataflow;
+9. `docs/design/01-architecture.md` -> crate map and dataflow;
    leads with the node-shape spectrum (initiator-only client,
    hidden cluster member, visible real node) that the
    foundation crates compose into.
-9. `docs/design/02-roadmap.md` -> per-crate sequence and scope.
-10. `docs/design/03-axes-of-growth.md` -> framework for evaluating
+10. `docs/design/02-roadmap.md` -> per-crate sequence and scope.
+11. `docs/design/03-axes-of-growth.md` -> framework for evaluating
     proposed crates.
-11. `git log --oneline -50` -> recent activity.
+12. `git log --oneline -50` -> recent activity.
 
 ## Re-grounding
 

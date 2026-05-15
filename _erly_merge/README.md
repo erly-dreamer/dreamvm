@@ -21,6 +21,16 @@ See `docs/README.md` for navigation,
 `docs/design/00-overview.md` for the planned tier map, and
 `docs/design/02-roadmap.md` for the per-crate sequence and scope.
 
+## For agents and contributors
+
+`CLAUDE.md` / `AGENTS.md` is the project bootstrap loaded
+automatically by agentic tooling -- read it first for project
+posture, disciplines, and common pitfalls. Then
+`docs/process/bootstrap.md` for current-state orientation,
+environment prerequisites, and pointers into the rest of the doc
+tree. `docs/process/loop.md` and `docs/process/plan.md` drive
+day-to-day work.
+
 ## Status
 
 Pre-1.0. No backwards-compatibility commitments. Each crate's
