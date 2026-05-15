@@ -62,11 +62,29 @@ References (load-bearing OTP citations; the rest of the
 ecosystem follows their lead):
 
 - `DFLAG_PUBLISHED` at bit 0:
-  `~/github/erlang/otp/lib/kernel/include/dist.hrl:27`.
+  `~/github/erlang/otp/lib/kernel/include/dist.hrl` -- the
+  `?DFLAG_PUBLISHED` macro definition.
+- Mandatory dflags for peer-OTP 26+:
+  `~/github/erlang/otp/lib/kernel/include/dist.hrl`,
+  the `MANDATORY_DFLAGS_25 / MANDATORY_DFLAGS_26` macros.
+  `DFLAG_UNLINK_ID` and `DFLAG_V4_NC` joined the mandatory set
+  in OTP 26 -- both **must** be advertised by the rizer node
+  on the handshake. `DFLAG_UNLINK_ID` triggers the monotonic-
+  unlink protocol (`DOP_UNLINK_ID` / `DOP_UNLINK_ID_ACK`,
+  opcodes 35 / 36); `DFLAG_V4_NC` enables the 32-bit creation
+  encoding used by `NEW_PID_EXT` / `NEWER_REFERENCE_EXT` /
+  `V4_PORT_EXT`.
 - `publish_flag/3` (the function that masks
   `DFLAG_PUBLISHED` in/out of the local flagset based on the
   hidden / visible decision):
   `~/github/erlang/otp/lib/kernel/src/dist_util.erl:148-158`.
+  The `hidden` clause at lines 150-151 unconditionally sets
+  the flag to 0; the non-hidden clause delegates to
+  `net_kernel:publish_on_node/1`. The `DFLAG_NAME_ME` short-
+  circuit at line 148 returns the dynamic-name flag instead of
+  `DFLAG_PUBLISHED` when the peer requested a dynamic name;
+  rizer-node does not request dynamic names (see Open question
+  10).
 - Inbound handshake flow:
   `dist_util.erl:202` (`handshake_other_started`) calling
   `recv_name` (line 209), `send_status` (224), `mark_pending`
@@ -75,22 +93,164 @@ ecosystem follows their lead):
   `send_challenge_ack` (241).
 - `net_kernel` `{dist_ctrlr, Ctrlr, Node, SetupPid}` handler
   (peer registers the dist controller after setup):
-  `~/github/erlang/otp/lib/kernel/src/net_kernel.erl:1444-1455`.
-- `net_kernel` `{nodeup, ...}` validation:
-  `net_kernel.erl:1456-1465`.
-- `net_kernel` `{badcookie, ...}` disconnection:
-  `net_kernel.erl:1535-1565`.
-- `net_kernel` `monitor_nodes/2` handler:
-  `net_kernel.erl:1463-1505`.
-- `global` cluster-protocol phases (the five `handle_cast`
-  clauses we honour or stub):
-  `init_connect` at `~/github/erlang/otp/lib/kernel/src/global.erl:1163-1185`,
-  `lock_is_set` at 1192-1202, `exchange` at 1209-1218,
-  `resolved` at 1256-1275, `in_sync` at 1293-1308.
+  `~/github/erlang/otp/lib/kernel/src/net_kernel.erl` -- the
+  `handle_info({dist_ctrlr, ...}, ...)` clause. This is an
+  **intra-node** message inside the peer's own VM (peer-side
+  setup-process notifies peer-side net_kernel); rizer-node
+  does not send or receive a `dist_ctrlr` envelope over the
+  wire. The peer's `dist_ctrlr` registration happens entirely
+  on the peer side once our handshake completes.
+- `net_kernel` `{From, registered_send, To, Mess}` handler
+  (`net_kernel.erl` `handle_info` clause): wire-level
+  `REG_SEND` envelopes addressed to any registered atom on
+  the peer flow through this clause when the receiver is
+  net_kernel itself. The rizer-node net_kernel responder
+  participates by **answering REG_SEND envelopes addressed
+  to the atom `net_kernel`** from peers (our local responder).
+- `net_kernel` `{From, badcookie, To, Mess}` disconnection:
+  `net_kernel.erl` `handle_info({_, badcookie, _, _}, ...)`
+  clause near the registered_send handler. Sent inside the
+  peer when its dist receives bad-cookie traffic from us; not
+  a wire message rizer-node emits.
+- **`monitor_nodes` is emulator-side, not net_kernel-side.**
+  `net_kernel.erl:468-481` documents that the feature moved
+  into the emulator and is reached via the
+  (intentionally-undocumented) `process_flag(monitor_nodes, _)`
+  BIF. Subscriber state lives in the VM, not in
+  `net_kernel`'s gen_server state. Net_kernel only emits the
+  `nodeup` / `nodedown` notifications; the emulator handles
+  subscription bookkeeping. Implication for rizer-node: when
+  *we* are the peer being monitored, no `monitor_nodes` cast
+  reaches us over the wire -- the peer's emulator-side
+  bookkeeping is private to that peer. The Mode C
+  `Participate` strategy answers our own outbound
+  `nodeup` / `nodedown` deliveries to local subscribers
+  (consumers using `Mailbox`); it does not implement the
+  outbound emulator-side flag itself.
+- `global` cluster-protocol cast clauses
+  (`~/github/erlang/otp/lib/kernel/src/global.erl`):
+  `init_connect` at lines 1163-1185, `lock_is_set` at 1192-1202,
+  `exchange` at 1209-1218, `exchange_ops` at 1226-1249,
+  `resolved` at 1256-1275, `new_nodes` at 1282-1286,
+  `in_sync` at 1293-1308, `async_del_name` at 1311-1315,
+  `async_del_lock` at 1317-1322, `lock_set` at 1324+. Wire
+  encoding: each is a `gen_server:cast({global_name_server,
+  Node}, Tuple)` -- under the dist protocol that becomes a
+  `DOP_REG_SEND` with `To = global_name_server`, `Msg =
+  {'$gen_cast', Tuple}`. The cast envelope shape is
+  load-bearing for the global responder: it must extract the
+  inner cast tuple from the `'$gen_cast'` wrapper before
+  matching the phase. The five phases the scope doc enumerates
+  cover the externally-initiated steady-state. `exchange_ops`
+  is sent *from* a node's local resolver to its own
+  `global_name_server` (intra-node), so we never receive it
+  over the wire and do not stub it. `new_nodes`,
+  `async_del_name`, `async_del_lock`, `lock_set` are received
+  during steady-state global activity; `HonestStub` drops them
+  silently per the same "we claim zero names" stance.
+- `init_connect` wire shape:
+  `~/github/erlang/otp/lib/kernel/src/global.erl:3015` -- the
+  sender encodes
+  `{init_connect, {?vsn, MyTag}, node(), {locker, _, Known,
+  TheLocker}}` and casts it. `init_connect_ack` (line 1597
+  handler; line 1853 sender) was introduced at
+  `?verify_connect_vsn`; for OTP 26+ the peer **expects an
+  ack** echoing `{init_connect_ack, OurNode, HisTag, MyTag}`
+  before considering us pending. `HonestStub` instead
+  short-circuits with `gen_server:cast({global_name_server,
+  Peer}, {in_sync, OurNode, true})`, which removes us from
+  the peer's `{pending, OurNode}` map at line 1302; the peer
+  treats us as synced without going through the lock /
+  exchange / resolved dance. The init_connect_ack path
+  remains a deferred behaviour (Open question 11) if any peer
+  surfaces that gates on it.
 - `SPAWN_REQUEST` receive flow:
   `~/github/erlang/otp/erts/emulator/beam/dist.c:2884-3009`.
   Opcodes: 29 (`SPAWN_REQUEST`), 30 (`SPAWN_REQUEST_TT`), 31
-  (`SPAWN_REPLY`), 32 (`SPAWN_REPLY_TT`).
+  (`SPAWN_REPLY`), 32 (`SPAWN_REPLY_TT`). Validation steps
+  per `dist.c:2912-2928`:
+  - `Ref` must be external ref (`is_not_external_ref` rejects);
+  - `From` must be external pid (`is_not_external_pid` rejects);
+  - `GL` (group leader) must be a pid -- the check is
+    `is_not_pid`, so local **or** external pids are accepted
+    (the doc previously implied external-pid-only; verified
+    against source);
+  - `MFA` must be a 3-tuple where M / F are atoms and arity is
+    a small int.
+  Error atoms emitted on reply:
+  - `badopt` (line 2935) when `erts_parse_spawn_opts` rejects;
+  - `system_limit` (line 3003) when `erl_create_process` fails
+    with `SYSTEM_LIMIT`;
+  - `argument_list_decode_failure` (preloaded
+    `erts_internal:dist_spawn_init/1` line 1065) when the
+    argument list ETF decode fails on the spawned process side;
+  - any user-supplied refuse reason atom from a custom
+    `SpawnHandler::Refused { reason }` -- semantically
+    equivalent to OTP's `noproc` / `error` / etc. but the
+    consumer picks the atom.
+  Validation failures that hit `invalid_message` (lines 2892,
+  2913-2928, 3005) **tear down the dist connection** rather
+  than reply -- the peer interprets the close as a protocol
+  fault. rizer-node's SPAWN_REQUEST decoder treats wire-shape
+  validation failures the same way: return
+  `DecodeError::InvalidSpawnRequest` and surface a
+  `PeerDisconnected { reason: Error(_) }` event.
+  `SPAWN_REPLY` flags
+  (`~/github/erlang/otp/erts/emulator/beam/dist.h:185-186`):
+  `LINK = 1 << 0`, `MONITOR = 1 << 1`. When the consumer's
+  `SpawnHandler` accepts, the reply flags are derived from
+  the request's `SpawnOpts { link, monitor }` -- the spawning
+  peer asked for link / monitor in the opts list, and the
+  reply echoes which it got.
+- Dist protocol opcodes for link / monitor / exit across nodes
+  (`~/github/erlang/otp/erts/emulator/beam/dist.h:140-183`):
+  `DOP_LINK = 1`, `DOP_SEND = 2`, `DOP_EXIT = 3`, `DOP_UNLINK = 4`,
+  `DOP_REG_SEND = 6`, `DOP_GROUP_LEADER = 7`, `DOP_EXIT2 = 8`,
+  `DOP_SEND_TT = 12`, `DOP_EXIT_TT = 13`, `DOP_REG_SEND_TT = 16`,
+  `DOP_EXIT2_TT = 18`, `DOP_MONITOR_P = 19`, `DOP_DEMONITOR_P = 20`,
+  `DOP_MONITOR_P_EXIT = 21`, `DOP_SEND_SENDER = 22`,
+  `DOP_SEND_SENDER_TT = 23`, `DOP_PAYLOAD_EXIT = 24`,
+  `DOP_PAYLOAD_EXIT_TT = 25`, `DOP_PAYLOAD_EXIT2 = 26`,
+  `DOP_PAYLOAD_EXIT2_TT = 27`, `DOP_PAYLOAD_MONITOR_P_EXIT = 28`,
+  `DOP_SPAWN_REQUEST = 29`, `DOP_SPAWN_REQUEST_TT = 30`,
+  `DOP_SPAWN_REPLY = 31`, `DOP_SPAWN_REPLY_TT = 32`,
+  `DOP_ALIAS_SEND = 33`, `DOP_ALIAS_SEND_TT = 34`,
+  `DOP_UNLINK_ID = 35`, `DOP_UNLINK_ID_ACK = 36`,
+  `DOP_ALTACT_SIG_SEND = 37`. The legacy `DOP_UNLINK`
+  (opcode 4) is only used when the peer fails to negotiate
+  `DFLAG_UNLINK_ID`; with the 26+ mandatory floor we always
+  use `DOP_UNLINK_ID` / `DOP_UNLINK_ID_ACK`. Legacy
+  `DOP_EXIT` / `DOP_EXIT2` (no payload) are deprecated in
+  favour of `DOP_PAYLOAD_EXIT` / `DOP_PAYLOAD_EXIT2` when
+  `DFLAG_EXIT_PAYLOAD` is negotiated; rizer-node accepts
+  both forms inbound and emits the payload variants outbound
+  when the negotiation succeeded. `DOP_ALIAS_SEND` /
+  `DOP_ALTACT_SIG_SEND` are deferred (Open question 12).
+- Pid / Reference wire format
+  (`~/github/erlang/otp/erts/emulator/beam/external.h`):
+  `NEW_PID_EXT = 'X' = 88`, `NEWER_REFERENCE_EXT = 'Z' = 90`,
+  `V4_PORT_EXT = 'x' = 120`. The `creation` field is a u32
+  on the wire under `DFLAG_V4_NC` (mandatory in OTP 26+).
+  Per ADR 0012, rizer-node accepts `creation = 0` only for
+  the initial pre-handshake state; once registered with EPMD,
+  `creation >= 1` is required, and `creation >= 4` is the
+  norm under `DFLAG_BIG_CREATION` (mandatory at the OTP 25
+  floor). The valid ranges:
+  - `creation = 0`: reserved for "uninitialised" identity;
+    rejected on `NodeConfig` per ADR 0012.
+  - `creation = 1, 2, 3`: legacy 8-bit creation values; EPMD's
+    `ALIVE2_RESP` returns one of these for old peers. Under
+    `DFLAG_BIG_CREATION` the value is widened to 32 bits and
+    the legacy range is just the bottom three values of the
+    new space.
+  - `creation >= 4`: typical for OTP 23+ peers and what
+    rizer-node emits; EPMD assigns a fresh creation on each
+    `ALIVE2_REQ` registration, rolling through the range and
+    wrapping.
+  rizer-node trusts EPMD's assigned creation: the EPMD reply
+  carries the value, and rizer-node uses it verbatim. If the
+  consumer pre-supplies `creation` in `NodeConfig` (e.g.,
+  for test fixtures), it overrides EPMD's value.
 - Pid / Reference construction is satisfied by the existing
   `rizer_symbols::Pid::new(node, id, serial, creation)` and
   `rizer_symbols::Ref::new(node, creation, &[u32])` (creation
@@ -404,39 +564,88 @@ single-commit buildout. The seven subsystems are:
    same registry surface to the rest of the node; the
    distinction is internal bookkeeping.
 
-4. **Net_kernel responder.** Matches inbound `RegSend` envelopes
-   addressed to the atom `net_kernel`. For each understood
-   shape, emits a `NodeEvent::NetKernelQuery` and either
-   responds (Participate) or no-ops (Minimal). Citations
-   used for behaviour: `dist_ctrlr` registration
-   (`net_kernel.erl:1444-1455`), `monitor_nodes`
-   (`1463-1505`), `badcookie` (`1535-1565`). The
-   responder always handles the `dist_ctrlr` registration for
-   inbound connections regardless of strategy -- it is a
-   precondition for the peer's view of us being coherent.
+4. **Net_kernel responder.** Matches inbound `REG_SEND`
+   envelopes addressed to the atom `net_kernel`. For each
+   understood shape, emits a `NodeEvent::NetKernelQuery` and
+   either responds (Participate) or no-ops (Minimal). The peer
+   side's `dist_ctrlr` registration is **intra-node on the
+   peer** -- the rizer-node never sees that envelope on the
+   wire (verified against `net_kernel.erl`'s
+   `handle_info({dist_ctrlr, ...}, ...)` clause). Likewise the
+   peer's `monitor_nodes` bookkeeping moved into the emulator
+   (`net_kernel.erl:468-481`); rizer-node does not implement
+   the inbound `monitor_nodes` handler because peers do not
+   send those messages to remote nodes. What the responder
+   **does** answer:
+   - `nodes()`-equivalent queries explicitly cast at us by
+     peer tooling -- a peer's RPC into our `net_kernel` asking
+     about our view of the cluster. Participate returns our
+     peer registry; Minimal returns the empty list.
+   - `get_status` and friends if a peer requests them.
+   Most net_kernel traffic in healthy operation is intra-peer;
+   the responder's job is to not look broken when a peer's
+   diagnostic tools probe us directly.
 
-5. **Global responder.** Matches inbound `RegSend` envelopes
-   addressed to the atom `global_name_server`. Each of the five
-   phases (`init_connect`, `lock_is_set`, `exchange`,
-   `resolved`, `in_sync` per `global.erl:1163-1308`) is parsed
-   into a typed `GlobalPhase` and dispatched per the
-   `GlobalStrategy`:
-   - `HonestStub` responds `InSync` to `InitConnect` (claiming
-     zero names), drops the other four phases silently.
-   - `Refuse` drops every phase.
+5. **Global responder.** Matches inbound `REG_SEND` envelopes
+   addressed to the atom `global_name_server`. The wire shape
+   is `{'$gen_cast', Tuple}` (the standard `gen_server:cast`
+   envelope); the responder strips the `'$gen_cast'` wrapper
+   and matches `Tuple` against the externally-initiated cast
+   clauses in `global.erl:1163-1308+`. The five "phases"
+   exposed in `GlobalPhase` are the externally-driven
+   steady-state surface (`init_connect`, `lock_is_set`,
+   `exchange`, `resolved`, `in_sync`); the additional cast
+   clauses (`new_nodes`, `async_del_name`, `async_del_lock`,
+   `lock_set`) are dropped silently by both `HonestStub` and
+   `Refuse` -- our "zero names, no consensus" stance means
+   we have nothing useful to say about them. The dropped
+   clauses are not enumerated in `GlobalPhase` because
+   surfacing every variant would expand the public API
+   without giving consumers anything actionable; if a use
+   case for observing them surfaces, the right move is to
+   add a `GlobalPhase::Other(Term)` variant rather than
+   enumerate the full set.
+
+   Dispatch per `GlobalStrategy`:
+   - `HonestStub` responds `InSync` to `InitConnect`
+     (immediately casting `{in_sync, OurNode, true}` back to
+     `global_name_server` on the peer, which removes us from
+     the peer's `{pending, OurNode}` map per
+     `global.erl:1302`), drops the other phases silently.
+     The init_connect_ack roundtrip introduced at
+     `?verify_connect_vsn` is short-circuited by the
+     immediate in_sync; peers that gate strictly on the ack
+     are a deferred design question (Open question 11).
+   - `Refuse` drops every phase. The peer's
+     `global_name_server` keeps us in `{pending, OurNode}`
+     until cancellation; some peer-side logging may surface.
    - `Custom` delegates each phase to the consumer-supplied
      `GlobalHandler::handle` and acts on the returned
      `GlobalResponse`.
 
 6. **SPAWN_REQUEST handler.** When inbound bytes are decoded
    into a `SPAWN_REQUEST` / `SPAWN_REQUEST_TT` envelope per
-   `dist.c:2884-3009`, the registered `SpawnHandler` (if any)
-   is called with the parsed request. Its `SpawnResponse`
-   drives the corresponding `SPAWN_REPLY` / `SPAWN_REPLY_TT`
-   reply. With no handler installed, every request is refused
-   with the atom `noproc`. Handler calls are synchronous from
-   the poll loop's thread -- see Open question 4 on long-running
-   handlers.
+   `dist.c:2884-3009`, the decoder enforces the same wire-shape
+   validation OTP enforces (lines 2912-2928):
+   - `Ref` external-ref check;
+   - `From` external-pid check;
+   - `GL` pid check (local **or** external pid accepted);
+   - `MFA` 3-tuple with atom / atom / small-int.
+   Validation failure surfaces as `DecodeError::InvalidSpawnRequest`
+   and tears down the dist connection (OTP does the same via
+   `goto invalid_message`). On a valid request the registered
+   `SpawnHandler` is called with the parsed `SpawnRequest`;
+   its `SpawnResponse` drives the corresponding
+   `SPAWN_REPLY` / `SPAWN_REPLY_TT` reply. The reply tuple
+   carries a `flags` field; the flag bits
+   (`dist.h:185-186`) are `LINK = 1`, `MONITOR = 2`. On
+   `Accepted`, the flags are derived from the request's
+   `SpawnOpts { link, monitor }`. On `Refused { reason }`,
+   the flags field is `0` (OTP sends `make_small(0)` at
+   `dist.c:2974`). With no handler installed, every request is
+   refused with the atom `noproc`. Handler calls are synchronous
+   from the poll loop's thread -- see Open question 4 on
+   long-running handlers.
 
 7. **Acceptor loop.** Each `poll` call drains any pending TCP
    accepts from the listener, drives the inbound handshake (per
@@ -522,6 +731,46 @@ crate does not pick these up.
   trusted to follow the protocol. We bound frame sizes via the
   state machine's caps; we do not harden against attacker-tuned
   dist impersonators.
+- **Process priority semantics.** OTP processes carry a
+  `priority` (low / normal / high / max) honoured by the
+  emulator's scheduler. rizer-node's `Mailbox` is a flat
+  FIFO with bounded depth; it has no scheduler, no
+  priority. A consumer that needs prioritised dispatch
+  picks the order in which it drains different mailboxes
+  itself. Out-of-domain because we are not the BEAM
+  scheduler.
+- **`trap_exit`-style mailbox semantics.** OTP processes
+  flagged `trap_exit` receive `{'EXIT', From, Reason}`
+  messages instead of being killed when a link breaks.
+  rizer-node already delivers
+  `MailboxEvent::Exit { from, reason }` for every linked
+  exit (we cannot kill a Rust-side mailbox the way the BEAM
+  kills a process), so the `trap_exit` toggle has no
+  analogue. The consumer ignores the variant if they did
+  not link.
+- **Application controller participation.** OTP's
+  `application_controller` handles `application:start/1`,
+  config queries, and cluster-wide application lifecycle.
+  A Mode C rizer-node could in principle answer
+  `application_controller`-flavoured probes; we do not.
+  Out-of-domain because rizer-node is a node substrate, not
+  an application framework -- the consumer wires their own
+  surface for these queries if needed.
+- **Code-load instruction handling.** A peer can attempt
+  `code:load_module/1` via RPC against our node. rizer-node
+  has no code path to load into; the RPC fails naturally
+  (no `code` module on our side). Out-of-domain because we
+  do not host Erlang bytecode; the companion library
+  (`rizer_companion`) is the correct surface for any
+  code-load coordination on the peer side.
+- **Tracer destination role.** A peer could call
+  `erlang:trace/3` with a rizer-node-side pid as tracer.
+  Trace messages would arrive as ordinary sends to the
+  mailbox; we deliver them transparently. Acting as a
+  *richer* tracer (with `trace_pattern`, match-spec
+  evaluation, etc.) is out-of-domain because we are not
+  a BEAM trace consumer; `rizer-trace-live` is the home
+  for trace-event consumption.
 
 ### Deferred (with engineering reason)
 
@@ -550,12 +799,47 @@ deferred for concrete engineering reasons.
 - **Outbound `monitor_nodes` subscription.** *Tool-builder
   test:* a tool that wants to *receive* `nodeup` / `nodedown`
   notifications from peers about *their* cluster view.
-  *Engineering reason:* requires implementing the
-  subscription protocol from our side -- the inbound
-  `Participate` strategy answers others' subscriptions, but
-  subscribing outbound is a separate flow.
-  Complementary to Participate; lands when a tool surfaces
-  who needs the cluster-wide view from a peer's perspective.
+  *Engineering reason:* in OTP this is a process-flag
+  feature inside the emulator (`net_kernel.erl:468-481`
+  delegates to `process_flag(monitor_nodes, _)`); from
+  *outside* the BEAM the equivalent is an RPC into a small
+  observer process on the peer that subscribes locally and
+  forwards events to us. The companion library is the
+  natural deployment site (see Open question 13).
+  Complementary to inbound delivery; lands when a tool
+  surfaces that needs the cluster-wide view from a peer's
+  perspective.
+- **Dynamic node names (`DFLAG_NAME_ME`).** *Tool-builder
+  test:* a short-lived rizer-node that wants the peer to
+  assign its name (the way ephemeral observer nodes do).
+  *Engineering reason:* dynamic names require an
+  `unnamed@host`-style identity until the peer's handshake
+  assigns a name, and the resulting name must be threaded
+  through outbound encoding (every `Pid` / `Ref` we emit
+  carries the assigned name once assigned). The
+  request-side flag is at `dist_util.erl:148-149` and the
+  reply lives in `dist_util.erl`'s `recv_status_reply`
+  path. Adds non-trivial state-machine complexity to the
+  acceptor without an articulated workload at v0.1.
+- **`DOP_ALIAS_SEND` / `DOP_ALTACT_SIG_SEND`.** *Tool-builder
+  test:* a peer using `erlang:alias/1` and addressing us via
+  the resulting alias, or using the OTP 27+ alternative-
+  action signal API. *Engineering reason:* aliases require a
+  parallel registry alongside the per-pid mailboxes, and
+  the alias-creation BIF is peer-side -- a rizer-side process
+  cannot create an alias for itself today since we have no
+  BIF analogue. Receiver-side decoding is straightforward;
+  the deferral is for emitting alias sends and creating
+  aliases ourselves, both of which need a richer process
+  model than v0.1's mailbox-on-a-local-pid surface.
+- **Payload-vs-control exit framing.** v0.1 emits the
+  payload exit variants (`DOP_PAYLOAD_EXIT` /
+  `DOP_PAYLOAD_EXIT2`) when `DFLAG_EXIT_PAYLOAD` was
+  negotiated and accepts both payload and legacy forms
+  inbound. Toggling between the two for legacy-OTP
+  compatibility is not exercised at v0.1 because the
+  peer-OTP floor is 26.0; the negotiation is on by default
+  for the supported range.
 - **Per-mailbox bounded-queue configurability.** v0.1
   hardcodes the 10_000-deep mailbox and the drop-oldest
   overflow policy. A `MailboxConfig` per
@@ -764,6 +1048,48 @@ trigger for revisiting.
    peer" and "occasional drops across many peers." A future
    diagnostic surface (drop counts per pid, per peer) would
    help; not earned at v0.1.
+9. **Creation collision on restart.** When a rizer-node
+   starts with a fresh `creation` value, peers with stale
+   references to a *previous* rizer-node at the same name
+   may still hold pids / refs encoded with the prior
+   creation. OTP nodes solve this by having EPMD assign a
+   new `creation` on each `ALIVE2_REQ` registration; we
+   accept EPMD's assignment verbatim and trust the operator
+   not to manually pre-seed colliding values. The
+   alternative -- detecting and refusing
+   creation-matches-old-references on inbound messages --
+   requires tracking historical creations the consumer
+   never told us about. Trigger for revisiting: a consumer
+   surfaces who restarts a rizer-node frequently enough
+   that peer-side stale references become a measurable
+   nuisance.
+10. **Dynamic node names (`DFLAG_NAME_ME`).** Deferred. The
+    peer asks for a dynamic name during the handshake; we
+    do not. Trigger: a consumer surfaces who wants their
+    rizer-node to be ephemeral with peer-assigned identity.
+11. **Strict-init_connect_ack peers.** `HonestStub`
+    short-circuits the global protocol by sending
+    `in_sync` immediately, skipping the
+    `init_connect_ack` echo. The OTP source treats the ack
+    as informational -- the peer's `handle_info` clause
+    only logs misalignment and restarts; it does not gate
+    `in_sync` recognition on a prior ack. A strict peer
+    implementation could still gate; if one surfaces,
+    `HonestStub` grows an "echo the ack then send in_sync"
+    variant.
+12. **`DOP_ALIAS_SEND` receive path.** Deferred to the same
+    trigger as alias creation (Deferred section); receive-
+    side alone is straightforward but pointless without a
+    way to advertise an alias to a peer.
+13. **Companion-mediated outbound monitoring.** A consumer
+    wanting *peer-side* `nodes()` / `monitor_nodes` views
+    can deploy a small process via the companion library
+    (Open question in `rizer_companion`'s scope doc 4):
+    the peer-side process subscribes locally and forwards
+    events to a rizer-node mailbox. v0.1 leaves this as a
+    consumer composition rather than a built-in feature;
+    the trigger is a consumer who would build the same
+    composition more than once.
 
 ## Notes on design choices
 
@@ -854,4 +1180,24 @@ crate consumes it. The companion-library scope doc
 (`docs/companion/rizer_companion.md`) is the sibling artifact
 that some consumers will deploy onto the peers this node talks
 to (for `rizer-anchor`-style cleanup-on-disconnect work);
-`rizer-node` itself does not require it.
+`rizer-node` itself does not require it. Consumers wanting
+peer-side coordination beyond what dist signals can express
+(ETS introspection, peer-side `monitor_nodes` forwarding, the
+broader hook surface listed in the companion's *Future
+expansion* notes) can deploy the companion alongside the
+rizer-node deployment; the integration is loose -- the
+companion exposes a typed RPC surface and rizer-node makes
+ordinary RPC calls through its outbound peer connections.
+
+## Cross-doc reference: rizer_companion
+
+The peer-side library at `docs/companion/rizer_companion.md`
+is intentionally not a dependency: a rizer-node operating
+without the companion is a complete, supported deployment
+shape. The companion earns its place when the consumer wants
+something the dist wire cannot express -- chiefly
+cleanup-on-disconnect (the rizer-anchor flow) and peer-local
+helpers (ETS iteration, future code-load coordination). Both
+docs evolve independently within their own scope; the
+boundary between them is the wire (dist messages,
+cookie-authenticated, defined by the protocol crates).

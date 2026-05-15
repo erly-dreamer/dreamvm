@@ -166,17 +166,61 @@ application module that exists only to satisfy `.app.src`'s
       end.
   ```
 
-  The 30-second after-clause is defensive: if `monitor_node` for
-  any reason misses a `nodedown`, the process eventually notices
-  distribution is down and exits anyway. `run_actions/1` is also
-  the `terminate`-equivalent path -- it runs on the nodedown
-  branch and on `cleanup`.
+  The 30-second after-clause is defensive. `monitor_node/2`
+  is the public OTP BIF for "tell me when the connection to
+  that node goes away" -- the same mechanism `net_kernel` uses
+  internally for its `nodedown` delivery -- so missing a
+  `nodedown` is essentially impossible under healthy
+  distribution semantics. The after-clause exists for the
+  one degenerate case the public BIF cannot detect on its
+  own: the *local* node losing its distribution identity
+  (e.g., operator `net_kernel:stop()`), at which point the
+  monitor reference becomes meaningless and the anchor must
+  exit so it does not linger as an orphan. 30 seconds is a
+  trade-off: short enough that an orphaned anchor does not
+  sit indefinitely after a `net_kernel:stop()`, long enough
+  that the after-clause does not dominate observability on
+  the peer. Operators tracking anchor count via
+  `length(processes())` see a clean drop within half a
+  minute of distribution going down.
 
-  `run_actions/1` walks the action list with a per-action
-  `try`-with-timeout (5 seconds, hard-coded for v0.1, mirrored
-  by the rizer-anchor contract). An action that hangs is
-  skipped; an action that throws is logged via the companion's
-  own logger and the next runs. The anchor does not retry.
+  `run_actions/1` is also the `terminate`-equivalent path
+  -- it runs on the nodedown branch and on `cleanup`. It
+  walks the action list with a per-action `try`-with-timeout
+  (5 seconds, hard-coded for v0.1, mirrored by the
+  rizer-anchor contract). The shape is roughly:
+
+  ```erlang
+  run_actions(Actions) ->
+      lists:foreach(fun run_one/1, Actions).
+
+  run_one(Action) ->
+      try
+          {Pid, Ref} = spawn_monitor(fun() -> do_action(Action) end),
+          receive
+              {'DOWN', Ref, process, Pid, normal} -> ok;
+              {'DOWN', Ref, process, Pid, Reason} ->
+                  logger:warning("rizer_companion action ~p failed: ~p",
+                                 [Action, Reason])
+          after 5000 ->
+              exit(Pid, kill),
+              receive {'DOWN', Ref, process, Pid, _} -> ok end,
+              logger:warning("rizer_companion action ~p timed out",
+                             [Action])
+          end
+      catch
+          Class:Reason:Stack ->
+              logger:warning("rizer_companion action ~p raised ~p:~p~n~p",
+                             [Action, Class, Reason, Stack])
+      end.
+  ```
+
+  The `spawn_monitor` + `kill`-on-timeout pattern is what
+  lets us enforce the timeout cleanly: a hanging action runs
+  in a child process the anchor can shoot, so the anchor
+  itself never blocks past the per-action budget. An action
+  that throws is caught at the outer `try` and logged via
+  `logger`; the next runs. The anchor does not retry.
 
 - **`rizer_companion_ets_helper`** -- functions only, no
   process. `ets_first_keys/2` calls `ets:first/1` then
@@ -184,6 +228,22 @@ application module that exists only to satisfy `.app.src`'s
   Bounded so a misuse on a multi-million-row table cannot hang
   the RPC worker indefinitely. Errors surface as
   `{error, {no_such_table, Tab}}` or `{error, {bad_max, _}}`.
+
+  Concurrency stance: the helper does **not** call
+  `ets:safe_fixtable/2`. Per the `ets` documentation
+  (`~/github/erlang/otp/lib/stdlib/src/ets.erl:172-176,
+  619-654`), concurrent insertions / deletions during
+  unfixed `first/1` + `next/2` traversal can cause objects
+  to appear more than once or to be missed entirely. The
+  helper accepts this -- the use case is "give me a sample
+  of keys for diagnostic purposes," not "give me a
+  perfectly consistent snapshot." Callers needing exact
+  semantics should accept the responsibility of bracketing
+  the call with their own `safe_fixtable(Tab, true)` /
+  `safe_fixtable(Tab, false)` pair via an `{apply, ets,
+  safe_fixtable, [Tab, true]}` companion action -- though
+  a dedicated `ets_first_keys_safe/2` is the cleaner shape
+  if this becomes a recurring ask (Open question 4).
 - **`rizer_companion_app`** -- the OTP application callback
   module. `start/2` returns `{ok, self()}` and `stop/1` returns
   `ok`. The library has no supervised processes by default;
@@ -376,6 +436,57 @@ Permanent, principled scope cuts.
   for the companion's own code lands when HCR-safety
   surfaces. Until then, operators redeploying the companion
   cycle the anchors they care about.
+- **Peer-side `monitor_nodes` forwarder.** *Tool-builder
+  test:* a rizer-side tool that wants to observe a peer's
+  `nodes()` / `monitor_nodes` view -- the cluster as the
+  peer sees it, not as we see it through our own direct
+  connections. *Engineering reason:* the peer-side bit is
+  small (a `gen_server` calling
+  `net_kernel:monitor_nodes(true, [{node_type, all}])` and
+  forwarding the resulting messages to a rizer-side
+  mailbox via direct `Pid ! Msg` over dist). The Rust-side
+  half (subscribing, decoding) lives in rizer-node /
+  rizer-anchor's space. Lands when the rizer-side consumer
+  for this composition surfaces; see `rizer-node`'s Open
+  question 13.
+- **Application controller helpers.** *Tool-builder test:*
+  a tool that needs to query
+  `application:which_applications/0`,
+  `application:get_env/2`, or trigger a controlled
+  `application:start/2` on the peer. *Engineering reason:*
+  the surface is well-defined (these are stable OTP APIs),
+  but the right shape for the wrapper depends on what the
+  consumer wants to *do* with the result -- summarised in
+  one tuple, streamed as separate fields, joined with
+  per-app metadata. Lands when a consumer surfaces with a
+  concrete workload.
+- **Code-load coordination helpers.** *Tool-builder test:*
+  a tool that wants to push a `.beam` to the peer's code
+  path and load it with proper HCR-safety semantics
+  (purge old, load new, suspend / resume processes that
+  use the module). *Engineering reason:* the right
+  surface depends on `rizer-hcr-safety`'s API, which is
+  itself anticipated. Hand-rolling a `code:load_binary/3`
+  helper today would prejudice that design. The companion
+  is the natural deployment surface for these helpers
+  once `rizer-hcr-safety` ships.
+- **Trace setup helpers.** *Tool-builder test:* a tool
+  that wants to install a `dbg`-style tracer with
+  `trace_pattern` match-specs without hand-encoding the
+  match-spec ETF from the Rust side. *Engineering reason:*
+  the match-spec design space is large and the right
+  helper shape depends on what `rizer-trace-live` ends up
+  offering. Premature wrapping here would prejudice that
+  design.
+- **Health-check endpoint.** *Tool-builder test:* a
+  `rizer_companion:health/0` returning peer-side load
+  metrics (run queue length, memory, scheduler usage)
+  for the rizer-side consumer to monitor. *Engineering
+  reason:* small to add, but the right field set depends
+  on the consumer's monitoring stack -- a generic
+  `erlang:statistics/1` dump is the obvious shape, but
+  most consumers want a curated subset. Lands when a
+  consumer surfaces with a concrete monitoring need.
 
 ## Definition of done for v0.1
 
@@ -456,6 +567,28 @@ trust model.
    re-examined at the same time -- a long action may still
    complete; a "best-effort vs strict" mode may earn its
    place alongside the timeout knob.
+4. **`ets_first_keys_safe/2`.** v0.1's `ets_first_keys/2`
+   does not call `ets:safe_fixtable/2`, so concurrent
+   modifications during traversal can cause duplicate or
+   missed keys. A `_safe` variant that brackets the
+   traversal with `safe_fixtable(Tab, true)` /
+   `safe_fixtable(Tab, false)` would give consumers
+   stronger consistency at the cost of holding the table
+   fixed for the call's duration. Trigger: a rizer-side
+   consumer surfaces a workload where the diagnostic-
+   sampling semantics are insufficient.
+5. **`rizer_companion_ets_helper` consolidation.** v0.1
+   carries the ETS helper as its own module. Folding the
+   single function into `rizer_companion.erl` is tempting
+   on simplicity grounds (it is one function plus its
+   error handling), but a dedicated module gives the
+   future ETS helpers (range queries, filter / map, the
+   `_safe` variant from Open question 4) somewhere
+   coherent to land. Keep the module as-is for v0.1; the
+   seam earns its keep when a second helper lands. If we
+   reach a steady state with one helper and no other ones
+   in flight, the consolidation question is worth
+   revisiting.
 
 ## Notes on design choices
 
@@ -510,3 +643,18 @@ are tempting:
   the MFA runs on the peer with whatever permissions the
   companion library has, and consumers using `apply` own the
   safety of what they invoke.
+
+## Cross-doc reference: rizer-node
+
+The companion library is **independent** of `rizer-node`.
+`rizer-anchor` is the main Rust-side consumer today; future
+consumers may include `rizer-node`-based tools that want
+peer-side helpers (ETS introspection, peer-side
+`monitor_nodes` forwarding -- see *Deferred* above and
+`rizer-node`'s Open question 13). Neither side requires the
+other: a rizer-node operating without the companion is
+fully supported, and the companion deployment makes sense
+independent of whether the rizer-side caller uses
+`rizer-node`'s lifecycle surface or `rizer-erldist-blocking`
+directly. The boundary is the wire (dist messages,
+cookie-authenticated, defined by the protocol crates).
