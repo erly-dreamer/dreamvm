@@ -34,22 +34,29 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**`rizer-elixir-quoted` buildout.** Source-text structural
-scanner for Elixir: module / function / use / import / alias /
-require records via tree-sitter-elixir. Layer 3, depends on
-`rizer-source`. Mirrors the rizer-edoc / rizer-exdoc scanner
-discipline (structural anchors, expression-deep walking left
-to consumers). Picked first over the heavier `rizer-elixir-dbgi`
-because it validates the structural-scanner pattern further
-and ships in a single-commit buildout shape. **DoD:** real-
-fixture tests under pinned-toolchain compile, five workspace
-gates green plus `check-fixtures-compile`, scope-doc Status
-`ready`, roadmap row flipped. Scope: `docs/crates/rizer-elixir-
-quoted.md`.
+**Foundation buildout kickoff -- Wave 1, `rizer-erldist` atom-
+cache support.** First chunk of the cross-phase foundation
+buildout (see `docs/design/02-roadmap.md` "Foundation buildout").
+Per-direction atom cache header state under
+`DFLAG_DIST_HDR_ATOM_CACHE`: prime-2039 hash distribution, typed
+encode/decode of the header + reference / atom-text segments,
+verified against `erts/emulator/beam/external.c`. The sans-io
+codec lands in `rizer-erldist`; `rizer-erldist-blocking`
+adoption falls under the same wave but ships after.
+**DoD:** typed encode/decode + round-trip property tests;
+ADR-0008 differential oracle probe under
+`crates/xtask/oracles/rizer-erldist/atom-cache/` regenerated
+against the `mise.toml`-pinned BEAM; five workspace gates green;
+`rizer-erldist` scope-doc Status note tracking widening
+progress. Scope: `docs/crates/rizer-erldist.md`.
 
-`rizer-elixir-dbgi` follows next: Layer 2 sibling of
-`rizer-erl-ast`, format-crate-tier with differential oracle
-per ADR 0008. Scope: `docs/crates/rizer-elixir-dbgi.md`.
+After atom-cache lands, the rest of Wave 1: SPAWN opcode family
++ typed handshake errors on `rizer-erldist`; acceptor +
+lifecycle stream + backpressure + clock + health + stats +
+send_blocking on `rizer-erldist-blocking`; `erpc_call` +
+`server_call` + direct `gen_server_call` + cancellation on
+`rizer-rpc`. Wave 1 reads flush when those three scope docs
+match the code.
 
 ## Last completed
 
@@ -66,7 +73,7 @@ rejected in the dbgi scope doc per the resilience discipline.
 
 ## Up next
 
-### Foundation buildout (5 waves)
+### Foundation buildout, Waves 2-5
 
 Scope docs for nine new crates plus four widened crates landed
 end-to-end: dist / cluster / node / live-coverage foundation.
@@ -76,28 +83,25 @@ strategy`, `rizer-cluster-fanout`, `rizer-erldist-tls-blocking`,
 `rizer_companion` Erlang library. Widened in place: `rizer-
 erldist`, `rizer-erldist-blocking`, `rizer-rpc`, `rizer-cluster`.
 Pre-1.0 widening; no version bumps. Per-crate detail in
-`docs/crates/<name>.md`; implementation runs in five waves
-behind the current *Now*.
+`docs/crates/<name>.md`; implementation runs in five waves with
+Wave 1 in *Now*.
 
-**Wave 1: Foundation hardening.** Catch up the four widened
-crates whose scope grew past their code: atom cache + SPAWN
-opcodes (`rizer-erldist`); acceptor + lifecycle stream +
-backpressure + clock source + health check + stats + send_blocking
-(`rizer-erldist-blocking`); `erpc_call` + `server_call` +
-`gen_server_call` + cancel (`rizer-rpc`); `ets::first_keys` +
-Session-level codec delegation (`rizer-cluster`).
-
-**Wave 2: Connection orchestration.** `rizer-anchor` (single-
+**Wave 2: Anchor and pool primitives.** `rizer-anchor` (single-
 crate lifecycle per ADR 0017's "split when the seam is load-
 bearing") plus the `rizer_companion` Erlang library as anchor's
 peer-side dependency. `rizer-dist-pool` generic over `Adapter`
 so plaintext + TLS reuse (sequential fan-out at v0.1, parallel
 earned by benchmark). `rizer-cluster-strategy` lands alongside.
+The companion library also unblocks `rizer-cluster`'s widened
+scope (`ets::first_keys` + `Session`-level codec delegation),
+which lands in this wave alongside the new wave-2 crates.
 
-**Wave 3: Multi-node + TLS.** `rizer-cluster-fanout` (composes
-pool + cluster) and `rizer-erldist-tls-blocking` (sibling of
-plaintext, same `Adapter` trait). `rizer-erl-rewrite` can land
-in parallel; no dist-tier dependency.
+**Wave 3: Fanout, TLS, rewriter.** `rizer-cluster-fanout`
+composes pool + strategy + cluster into multi-node fan-out with
+per-target failure isolation. `rizer-erldist-tls-blocking`
+ships rustls-backed TLS dist (sibling of plaintext, same
+`Adapter` trait). `rizer-erl-rewrite` lands in parallel; no
+dist-tier dependency.
 
 **Wave 4: Node participation.** `rizer-node` Mode B (hidden) +
 Mode C (visible with honest-stub global). Heaviest single
@@ -111,32 +115,36 @@ all prior waves: existing `rizer-cover` codec plus `rizer-rpc`
 cluster`. Single-crate lifecycle-oriented; ADR 0017's sans-io /
 `-live` split does not apply (codec lives in `rizer-cover`).
 
-First implementation steps (workspace `Cargo.toml` + xtask
-`layer_map` + companion scaffold + wave-1 atom cache + oracle
-probes + harness extensions + multi-OTP CI matrix) detailed in
+Cross-wave first steps (workspace `Cargo.toml` additions, xtask
+`layer_map`, `rizer_companion` scaffold, oracle probes, harness
+extensions, multi-OTP CI matrix) detailed in
 `docs/design/02-roadmap.md` "First steps" section.
 
-### Other active threads
+### Other active threads (parked behind the buildout)
 
+- **`rizer-elixir-quoted` + `rizer-elixir-dbgi` buildout.** Two
+  scope docs landed in the Elixir-AST design pass (see *Last
+  completed*). Both remain `anticipated` and land when the
+  foundation buildout creates breathing room; the split-by-
+  consumer-profile decision is preserved either way. Scope:
+  `docs/crates/rizer-elixir-quoted.md`,
+  `docs/crates/rizer-elixir-dbgi.md`.
 - **Phase 9.5 sequence.** Nine ADR-0017 BIF-query pairs +
   three lifecycle wrappers shipped. Two BIFs deferred with
   documented unblock triggers (`supervisor:which_child/2` --
   OTP-28+ only; `net_kernel:nodes_info/0` -- opaque internal
   record). `rizer-crashdump-trigger` parked on peer-crashdump-
   channel design conversation.
-- **Multi-OTP fixture infrastructure.** Shared helpers landed;
-  adoption opt-in per crate via `--otp <vsn>` pattern in
-  `docs/stewardship/multi-otp-fixtures.md`. Drift findings
-  accumulated across edoc, behaviours, supervisor, exdoc.
-- **Multi-OTP CI matrix (deferred from check-fixtures-compile
-  MVP).** Single-toolchain compile-check shipped; multi-version
-  matrix is next. Needs `.github/workflows/matrix.yml`, a
-  `just preflight-matrix` recipe, and a per-version
-  `oracles/fixture-compile/` oracle. Earns its place when the
-  second drift incident lands or when GitHub-side CI becomes
-  load-bearing for contributor onboarding. The foundation
-  buildout will likely promote this; atom-cache header shape
-  and TLS dist defaults both vary across OTP versions.
+- **Multi-OTP fixture infrastructure + CI matrix.** Shared
+  helpers landed; adoption opt-in per crate via `--otp <vsn>`
+  pattern in `docs/stewardship/multi-otp-fixtures.md`. Drift
+  findings accumulated across edoc, behaviours, supervisor,
+  exdoc. The deferred multi-version CI matrix (needs
+  `.github/workflows/matrix.yml`, a `just preflight-matrix`
+  recipe, a per-version `oracles/fixture-compile/` oracle) is
+  likely to be promoted by the foundation buildout itself --
+  atom-cache header shape and TLS dist defaults both vary
+  across OTP versions.
 - **Serde adoption (ADR 0014).** Shipped on rizer-symbols,
   rizer-crashdump, rizer-etf, rizer-trace-events, plus
   fprof's siblings. Remaining candidates wait for a non-test
