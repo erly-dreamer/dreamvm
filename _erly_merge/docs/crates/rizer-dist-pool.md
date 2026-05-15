@@ -68,7 +68,7 @@ pub enum ReconnectPolicy {
         initial: Duration,
         max: Duration,
         multiplier: f32,                // typically 2.0
-        jitter_fraction: f32,           // 0.0..1.0
+        jitter_fraction: f32,           // 0.0..=1.0, see below
         max_attempts: Option<u32>,      // None = forever
     },
 }
@@ -137,6 +137,35 @@ pub enum ConnectError {
 }
 ```
 
+### Reconnect math
+
+`ExponentialBackoff` computes the delay before attempt `n`
+(zero-indexed, so the first reconnect uses `n = 0`) as:
+
+```text
+base_delay = min(initial * multiplier.powi(n), max)
+jitter     = jitter_fraction * base_delay * (rand::<f32>() * 2.0 - 1.0)
+delay      = max(Duration::ZERO, base_delay + jitter)
+```
+
+`jitter_fraction = 0.0` is deterministic backoff;
+`jitter_fraction = 1.0` is uniform-random jitter in
+`[0, 2 * base_delay]`. The `max` cap applies to the unjittered
+`base_delay`, not the post-jitter result, so the actual delay
+can briefly exceed `max` when jitter is high. This matches the
+"jitter as smoothing, cap as policy" intent: the cap is what
+the operator promised the backoff would not exceed in the
+no-jitter case.
+
+`FixedDelay` adds no jitter. Consumers wanting jittered fixed
+delays use `ExponentialBackoff { multiplier: 1.0, ... }`.
+
+`max_attempts: None` retries forever. There is no
+"sensible default" here -- a long-lived agent typically wants
+forever (the cluster will eventually come back); a one-shot
+tool typically wants a small bound (fail fast and report).
+Consumers pick deliberately.
+
 ### Connector closure (not a trait)
 
 `Pool::with_connector` takes a boxed `FnMut(&NodeName) ->
@@ -185,6 +214,26 @@ forgets the peer; no further reconnects are attempted. Both
 operations emit `PoolEvent`s on the next `tick` so the
 consumer's event loop observes the transition.
 
+### PoolEvent emission timing
+
+All `PoolEvent`s are queued internally and drained by `tick`
+(or `poll_events`); no event is emitted synchronously inside
+`add_peer`, `remove_peer`, `get`, `get_or_connect`, or
+`fan_out`. The contract is "events follow state transitions
+on the next drain," which keeps the API uniform regardless of
+whether the consumer drives via `tick`'s return value or via
+`poll_events`. Concretely:
+
+- `get_or_connect` succeeds by transitioning the peer to
+  `Up` and returning the adapter; the `PeerUp` event is
+  queued for the next drain rather than returned alongside.
+- `fan_out` collects per-peer outcomes into `FanOutResult`
+  synchronously; the `PeerDown` events for peers that
+  errored mid-call are queued for the next drain.
+- `add_peer` queues nothing immediately; the first
+  `Connecting -> Up` transition during a later `tick`
+  produces the `PeerUp` event.
+
 ### `tick`
 
 The drive loop. In one call, `tick(timeout)`:
@@ -231,6 +280,21 @@ to `Failed` and emits a `PeerDown` event (drained on the next
 `tick`). This means a fan-out call across a partly-broken
 cluster both surfaces the per-peer failures *and* drives the
 pool's lifecycle bookkeeping forward.
+
+**Timeout shape.** The `op` closure receives a `&mut A` and is
+responsible for whatever timeout it imposes on the underlying
+adapter call; `fan_out` itself does not cap per-peer wall time
+beyond what the adapter's own timeout knobs enforce. The total
+wall time of a sequential fan-out is therefore the sum of
+per-peer call times, not a shared budget. Worst case: every
+peer's call takes the full per-call timeout, and the survey
+takes `N * per_call_timeout` to complete. Consumers wanting a
+total-survey cap impose one externally (their own surrounding
+`Instant::now()` check, or a coarse wrapping thread shut down
+by another timer). A future `fan_out_with_deadline` that caps
+the survey wallclock and reports remaining-peers-as-failures is
+named in Open questions; not earned at v0.1 (every consumer
+that wants this can build it in five lines today).
 
 Sequential execution at v0.1 is a correctness-first choice;
 parallel fan-out is benchmark-earned future work (see Out of
@@ -305,6 +369,19 @@ crate does not pick these up.
   when a benchmark demonstrates fan-out latency dominates a
   measurable workload. The sequential shape is correct;
   parallelism is an optimisation that earns its complexity.
+- **Total-survey deadline on `fan_out`.** A
+  `fan_out_with_deadline(deadline: Instant, op)` variant
+  would cap the wallclock budget of an entire fan-out call,
+  recording peers that did not complete in time as failures.
+  Engineering reason: with sequential execution at v0.1 the
+  cap is trivially achievable in consumer code (check
+  `Instant::now() < deadline` inside `op`), and the
+  parallel-fan-out reshape will likely change the right
+  shape for the deadline knob (per-peer vs shared budget
+  vs both). Pinning the API before the parallel work would
+  lock us into the wrong shape. Trigger: the parallel
+  fan-out work lands and a deadline knob earns its own
+  design pass.
 
 ## Definition of done for v0.1
 
@@ -489,6 +566,53 @@ trigger for revisiting.
    in. Today the consumer chooses a fast-failing connector
    (with internal timeouts). Trigger: a consumer surfaces a
    connector whose own latency profile is awkward.
+7. **Per-peer reconnect policy.** `PoolConfig::reconnect`
+   is one policy for the whole pool. A long-lived agent
+   talking to a heterogeneous cluster may want
+   "critical-peer = retry forever, scratch-peer = give up
+   after 3" semantics. The natural shape is an
+   `add_peer_with_policy(NodeName, ReconnectPolicy)` builder
+   plus a per-peer override that falls back to the pool
+   default. Not earned at v0.1; the global-policy shape
+   covers the common case. Trigger: a consumer surfaces
+   the heterogeneous-criticality pattern.
+8. **Application-level health probes.** The adapter's tick
+   keepalive proves the dist channel is alive; it does not
+   prove application-level liveness on the peer (a peer
+   whose `gen_server` mailbox is wedged still ticks). A
+   periodic synthetic RPC (e.g. `erlang:node()` or a
+   consumer-supplied closure) would catch
+   tick-passing-but-degraded peers. Open question 3 names
+   the same hole at a different level; this entry is the
+   shape the surface would take if it lands.
+9. **Bounded peer count with eviction policy.** A service-
+   discovery scenario where the candidate set is unbounded
+   wants the pool to hold "at most N healthy peers"
+   with LRU / least-failures / consumer-tagged eviction.
+   Today the consumer manages this externally
+   (`peers()` snapshot + `remove_peer` calls). Trigger: a
+   consumer surfaces the unbounded-candidates pattern;
+   most service-mesh deployments are well-served by the
+   external-eviction shape and do not need this.
+10. **`PeerUp` event after reconnect, distinct from
+    cold-start `PeerUp`.** A consumer that distinguishes
+    "first successful connect" from "successful reconnect"
+    (e.g. to re-install anchors only on the second case)
+    could use a `PeerReconnected` variant. Today both fire
+    `PeerUp` and the consumer correlates by tracking
+    `failure_count` across drains. Trigger: a consumer
+    surfaces the discrimination as load-bearing.
+11. **Pool-level topology consensus.** The pool already
+    drains lifecycle events from every peer's underlying
+    adapter, so it has the raw data to compute "which peers
+    agree on the cluster membership" without an extra round
+    trip. Today that synthesis lives in
+    `rizer-cluster-fanout::partition_view` (which makes
+    explicit RPC calls per peer); a pool-side projection
+    would be cheaper but couples the pool to a
+    cluster-semantics opinion. Trigger: a consumer surfaces
+    a workload where the explicit partition-view RPC is the
+    bottleneck.
 
 ## Notes on design choices
 

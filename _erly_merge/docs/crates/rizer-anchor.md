@@ -29,6 +29,31 @@ controller pid (which is `erts_internal`-flavoured); no link to
 the connection process. The contract is the same one OTP itself
 exposes to user code via `net_kernel`'s `nodedown` notification.
 
+Two precision points on the BIF, both surfaced from
+`erts/preloaded/src/erlang.erl:4812-4842`:
+
+- If the connection to `LocalNode` is not yet established when
+  `monitor_node(LocalNode, true)` is called, the BIF attempts to
+  create the connection. The companion-side `install_anchor`
+  RPC, however, is invoked over the very dist channel that is
+  the monitor target -- so by the time the anchor process runs,
+  the connection is by construction up. The "no connection
+  yet" failure mode is the BIF's general contract, not a path
+  this crate reaches.
+- `{nodedown, Node}` delivery from `monitor_node/2` is **not**
+  ordered with respect to other link or monitor signals from
+  the same node. The companion-side anchor process owns no
+  other links or monitors against the consumer, so the
+  ordering caveat does not materialise here -- the anchor's
+  mailbox sees only `{nodedown, _}` plus its own
+  control-plane messages from `update_anchor` and
+  `cleanup_anchor` (which originate locally, not from the
+  consumer's node). The richer-reason `net_kernel:monitor_nodes/1`
+  surface (which carries `nodedown_reason => connection_closed
+  | net_tick_timeout | ...`) is not used; the anchor does not
+  need to distinguish how the connection died, only that it
+  did.
+
 The peer-side companion process is implemented in
 `rizer_companion`, a small Erlang library this crate calls via
 `rizer-rpc`. The companion library is a separate artifact (see
@@ -261,14 +286,27 @@ in *Behavioural guarantees* below.
    breaks. The detection latency is bounded by
    `net_ticktime` (default 60s) for the network-break case
    and is effectively immediate for process exit.
-2. **Per-action 5-second timeout, skip on failure.** The
-   companion's `run_actions/1` wraps each action in a
-   `try`-with-timeout. An action that hangs for more than
-   5 seconds is skipped and the next runs; an action that
-   throws is logged on the peer side (via the companion's
-   own logger; this crate does not log) and the next runs.
-   The anchor does not retry. Rationale: one bad action
-   should not block the others.
+2. **Per-action 5-second timeout, skip on failure, no
+   short-circuit.** The companion's `run_actions/1` wraps
+   each action in a `try`-with-timeout. An action that hangs
+   for more than 5 seconds is skipped and the next runs; an
+   action that throws is logged on the peer side (via the
+   companion's own logger; this crate does not log) and the
+   next runs. The anchor does not retry. Action ordering is
+   the order the consumer registered them; the runner walks
+   the full list regardless of how many earlier entries
+   failed. Per-action error specifics worth pinning:
+   `cover:uncover/1` is synchronous and bounded by cover's
+   own per-module work (large modules can approach the
+   5-second cap); `dbg:stop/0` is a no-op when dbg is not
+   running and never raises; `erlang:unregister/1` raises
+   `badarg` if the name is not registered, which the runner
+   catches and continues past; `ets:delete/1` raises
+   `badarg` if the table does not exist, same handling;
+   `Apply` inherits whatever the called MFA does. Rationale:
+   one bad action should not block the others, and "name
+   already gone" / "table already gone" is the success state
+   for a cleanup action.
 3. **`Drop` is fire-and-forget; `cleanup_now` is
    synchronous.** Consumers who care about cleanup errors
    call `cleanup_now()`. `Drop` issues no RPC of its own
@@ -289,6 +327,19 @@ in *Behavioural guarantees* below.
    `CompanionError::VersionMismatch` without spawning the
    peer-side process. Subsequent `update` / `ping` /
    `cleanup_now` calls trust the install-time check.
+6. **`cleanup_now` consumes the anchor; `nodedown` after
+   `cleanup_now` is a no-op.** The companion's
+   `cleanup_anchor` RPC sends `{cleanup, From}` to the
+   anchor pid; the anchor runs `run_actions/1` synchronously,
+   replies `{anchor_reply, ok}`, and exits normally. Because
+   the anchor process is gone, any subsequent `{nodedown, _}`
+   that would have been delivered to it is dropped by the
+   OTP mailbox -- the actions do not run twice.
+   `cleanup_now` always runs the actions, including the
+   graceful-shutdown case where the consumer is about to
+   disconnect; consumers who want "only on unexpected
+   disconnect" semantics drop the handle instead of calling
+   `cleanup_now`. See Open question 4.
 
 ## Companion library contract
 
@@ -353,6 +404,19 @@ Permanent, principled scope cuts.
 - **Installing the companion library on the peer.**
   Operator's job. This crate detects presence and
   version; it does not deploy code.
+- **System-level cleanup actions.** `code:purge/1`,
+  `application:stop/1`, `init:stop/0`, `file:close/_`,
+  socket / port close, supervisor-tree teardown. These are
+  application-lifecycle operations, not consumer-scoped
+  cleanup. A tool that walks in and disconnects should not
+  be in the business of stopping the peer's applications or
+  unloading its code; the trust boundary belongs to the
+  operator who deployed the peer. `code:purge/1` is also
+  HCR-safety adjacent (purging code with live processes
+  kills those processes) and belongs in the
+  `rizer-hcr-safety` family if it ships at all. Consumers
+  who genuinely need a system-level operation surface use
+  `CleanupAction::Apply` with explicit eyes-open intent.
 
 ### Deferred (with engineering reason)
 
@@ -368,6 +432,18 @@ Permanent, principled scope cuts.
   `rizer-hcr-safety` work surfaces a safe-fun protocol.
   Until then, `CleanupAction::Apply { module, function,
   args }` covers the cases consumers can name in advance.
+- **Batched install / update.** Installing N anchors on the
+  same peer today costs N RPC round trips; a batched
+  `install_many(Vec<Vec<CleanupAction>>) -> Vec<Anchor>`
+  would amortise. *Engineering reason:* the batched shape
+  needs a partial-success protocol on the companion side
+  (what happens when anchor 3 of 5 fails to spawn?) and a
+  matching error-collation surface in Rust; designing it
+  before a consumer profile that fans out hundreds of
+  anchors against the same peer is premature. Trigger: a
+  fan-out tool whose install latency dominates a measurable
+  workload. The existing per-anchor `install` stays the
+  canonical path; the batch would be an additive convenience.
 
 ## Definition of done for v0.1
 
@@ -522,6 +598,34 @@ Matches the rest of the phase-9.5 live family.
    should be re-examined at the same time -- a long
    action may still complete; a configurable
    "best-effort vs strict" mode may earn its place.
+4. **Conditional cleanup ("only on unexpected
+   disconnect").** Today `cleanup_now` always runs the
+   actions; the only way to install actions that *only*
+   fire on dropped-connection is to drop the handle
+   without calling `cleanup_now`, which works but is
+   indirect. A future `Anchor::dismiss(self)` that exits
+   the peer-side process without running actions, plus
+   `Anchor::cleanup_now` semantics unchanged, would name
+   the two intents directly. Trigger: a consumer profile
+   where the graceful-vs-unexpected distinction is
+   load-bearing (audit-trail tooling that wants different
+   side effects in the two cases). The current
+   drop-or-call surface covers the simpler cases.
+5. **Anchor hierarchy / coalesced anchors.** A consumer
+   building compound peer-side state (cover instrumentation
+   plus a tracer plus an ETS table for the same logical
+   workflow) installs three anchors today. A
+   parent-child shape -- one parent anchor whose cleanup
+   triggers child cleanup, or a single anchor carrying a
+   tagged action set the consumer adds to incrementally --
+   would let the consumer model the compound state as one
+   unit. *Engineering reason for deferral:* the right
+   shape (parent-child vs tagged-set vs neither) depends
+   on a real workflow profile; designing the abstraction
+   ahead of the workflow is the kind of speculative work
+   the stewardship doc warns against. Until then,
+   Open question 2's coalesced-anchor sketch covers the
+   same ground.
 
 ## Notes on design choices
 

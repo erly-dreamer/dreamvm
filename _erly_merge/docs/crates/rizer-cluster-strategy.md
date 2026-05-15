@@ -86,6 +86,16 @@ reload." Drivers may honour the signal (sleeping until
 SIGHUP / config reload) or ignore it (continuing to poll at the
 interval); the strategy does not enforce.
 
+Concretely: `steady` is *advisory*, not authoritative.
+A strategy that flips `steady = true` may still produce
+diffs on a later poll if its underlying state changes (rare
+in `StaticStrategy`, never in the current `EpmdLocal` /
+`Dns` shapes which always leave it `false`). Drivers
+honouring `steady` should reset their polling cadence on
+any external signal (SIGHUP, config reload, consumer
+command) rather than treating the strategy as permanently
+quiescent.
+
 ### `DiscoveryError`
 
 ```text
@@ -187,14 +197,25 @@ impl DiscoveryStrategy for EpmdLocalStrategy {
 }
 ```
 
-`poll` connects to EPMD, issues `NAMES_REQ`, parses the reply,
-constructs `NodeName::new(name, host)` for each entry, and diffs
-against `self.known`. The diff is `added = new - known`,
-`removed = known - new`; `self.known` is replaced with `new` for
-the next poll. `steady` is always `false` (EPMD's registration
-set is inherently dynamic). Reference:
+`poll` connects to EPMD, issues `NAMES_REQ`, parses the reply
+into the typed `NamesResponse { epmd_port, entries:
+Vec<NamesEntry> }` from `rizer-epmd`, constructs
+`NodeName::new(entry.name, self.host)` for each entry, and
+diffs against `self.known`. The diff is `added = new - known`,
+`removed = known - new`; `self.known` is replaced with `new`
+for the next poll. `steady` is always `false` (EPMD's
+registration set is inherently dynamic). Reference:
 `~/github/erlang/otp/lib/kernel/src/erl_epmd.erl:660-721` for
 the `NAMES_REQ` / `NAMES_RESP` semantics.
+
+The host portion of every produced `NodeName` is the
+configured `self.host`, not a per-entry value. This is
+correct by construction: an EPMD daemon answers for exactly
+one host (its own); `NAMES_RESP` carries name + port pairs,
+not name + host pairs. A consumer that wants to survey
+multiple EPMD daemons instantiates one `EpmdLocalStrategy`
+per host and merges the updates externally (or uses a future
+`CombinedStrategy` -- see Open question 4).
 
 Each call opens a fresh TCP connection (matches OTP's own
 behaviour: EPMD closes the socket after `NAMES_RESP`). The
@@ -219,18 +240,23 @@ pub struct DnsStrategy {
 }
 
 pub enum DnsQuery {
-    /// Resolve A / AAAA records for the hostname; each resolved
-    /// address is reverse-resolved to a hostname which becomes
-    /// the node name's host portion.
+    /// Resolve A / AAAA records for the hostname; the
+    /// resolved IP addresses are stringified into the node
+    /// name's host portion (combined with `suffix`).
     AHost { hostname: String },
 }
 
 impl DnsStrategy {
-    /// Construct a DNS strategy. The constructed node name for each
-    /// resolved address is `NodeName::new(node_name_prefix,
-    /// resolved_host + suffix)`. Example: prefix `"my-app"`,
-    /// suffix `".svc.cluster.local"`, resolved host `"pod-3"`
-    /// yields the node name `"my-app@pod-3.svc.cluster.local"`.
+    /// Construct a DNS strategy. The constructed node name
+    /// for each resolved IP is
+    /// `NodeName::new(node_name_prefix, ip.to_string() + suffix)`.
+    /// Example: prefix `"my-app"`, suffix `""`, resolved IP
+    /// `10.0.0.7` yields `my-app@10.0.0.7`. With a non-empty
+    /// suffix the IP becomes a sub-component:
+    /// prefix `"my-app"`, suffix `".cluster"`, IP `10.0.0.7`
+    /// yields `my-app@10.0.0.7.cluster` (rarely useful at
+    /// the IP level; the suffix is more natural with future
+    /// SRV / hostname-yielding queries).
     pub fn new(
         query: DnsQuery,
         node_name_prefix: impl Into<String>,
@@ -249,12 +275,32 @@ impl DiscoveryStrategy for DnsStrategy {
 
 `poll` resolves the configured hostname via
 `std::net::ToSocketAddrs` (which delegates to the system
-resolver), reverse-resolves each address to a hostname, applies
-the suffix, constructs `NodeName::new(prefix, host + suffix)`
-for each, and diffs against `self.known`. `steady` is always
-`false`. The implementation passes a dummy port (`0`) to
-`ToSocketAddrs` because we only care about the address; the
-port that comes back is discarded.
+resolver), takes the *IP addresses* it returns, formats each
+into a string, applies the suffix, constructs `NodeName::new(
+prefix, ip_string + suffix)` for each, and diffs against
+`self.known`. `steady` is always `false`. The implementation
+passes a dummy port (`0`) to `ToSocketAddrs` because we only
+care about the address; the port that comes back is discarded.
+
+**Why IP-as-host, not reverse-resolved hostname.**
+`std::net::ToSocketAddrs` returns `SocketAddr` values --
+IPs plus ports -- with no hostname information; the
+resolution direction is forward only. Reverse-resolving each
+IP to a hostname would be a second DNS round trip per peer
+(N + 1 queries), would fail or stall on hosts without PTR
+records (common in Kubernetes), and would couple the
+strategy's correctness to PTR-record hygiene the operator
+cannot always control. Kubernetes headless-Service
+deployments work fine with IP-as-host because the cookie
+handshake uses the IP-form node name directly. Consumers
+who genuinely need hostname-form node names (because their
+cookie / TLS cert presents a hostname identity) implement
+their own strategy or wait for the SRV variant (which does
+yield hostnames; see Deferred). This is a deliberate scope
+cut, not an oversight: the IP form is correct for the
+common case, and adding optional reverse-resolution would
+trade correctness in the common case for a feature few
+deployments need.
 
 DNS SRV record lookup is not part of v0.1; the implementation
 requires a real DNS resolver (`trust-dns` or similar) which is
@@ -280,6 +326,17 @@ Open questions.
   `rizer-cluster-strategy-gossip` runs a SWIM-style or similar
   membership protocol among peers. A protocol on top of dist,
   not a discovery adapter; sibling-crate.
+- **Multicast / broadcast discovery.** UDP multicast or
+  broadcast announces ("hi, I'm node X at host Y") were a
+  common pre-Kubernetes pattern and are still used in some
+  embedded / lab deployments. A sibling crate
+  `rizer-cluster-strategy-multicast` is the right shape:
+  multicast brings its own socket-management surface
+  (multicast-group join / leave, TTL config, interface
+  selection) and security posture (multicast announces are
+  inherently unauthenticated and trivially spoofable on a
+  shared L2). Foundation-crate scope-cut for the same
+  reasons as gossip; sibling-crate when a consumer needs it.
 - **Ad-hoc / custom strategies.** Consumers with deployment-
   specific discovery (a proprietary registry, a shared database
   table, a config-file watcher) implement `DiscoveryStrategy`
@@ -309,14 +366,42 @@ Open questions.
   service or a Kubernetes Service with SRV records configured
   would expect this. Engineering reason for deferral: SRV
   record lookup requires a real DNS resolver crate
-  (`trust-dns-resolver`, `hickory-resolver`, or similar);
+  (`hickory-resolver` is the current canonical Rust DNS
+  resolver -- it absorbed `trust-dns-resolver` upstream);
   `std::net::ToSocketAddrs` only resolves A / AAAA via the
-  system resolver. Adding the third-party dep is a deliberate
-  workspace decision worth its own discussion. The `AHost`
-  variant covers the common A-record case, which is what most
-  Kubernetes headless-Service deployments use today. Lands when
-  a consumer surfaces who needs SRV (or when we add the
-  resolver crate for another reason). See Open question 1.
+  system resolver and exposes no record-type knob. Adding
+  the third-party dep is a deliberate workspace decision
+  worth its own discussion -- `hickory-resolver` pulls in
+  its own async / tokio surface, so the integration would
+  need a careful sans-io / blocking wrapper to match this
+  crate's posture. The `AHost` variant covers the common
+  A-record case, which is what most Kubernetes
+  headless-Service deployments use today. Lands when a
+  consumer surfaces who needs SRV (or when we add the
+  resolver crate for another reason). The additive change
+  is a new `DnsQuery::Srv { service: String }` variant on
+  the existing enum; the SRV path naturally yields hostnames
+  (the SRV record's target is a hostname, not an IP),
+  closing the "we always have to use IPs" cut documented
+  under `AHost` above. See Open question 1.
+- **`CombinedStrategy { inner: Vec<Box<dyn
+  DiscoveryStrategy>> }`.** Tool-builder test: a deployment
+  with a static bootstrap list *plus* DNS-discovered nodes
+  (the bootstrap nodes seed the cluster, DNS adds new pods
+  as they come up) is a common shape, and instantiating two
+  strategies plus merging their diffs in consumer code is
+  boilerplate. Engineering reason for deferral: the
+  merge semantics need explicit design (additive-only?
+  conflict resolution when two strategies disagree on
+  steady? union vs intersection on `removed`?), and the
+  trait-object cost is real (one heap allocation per inner
+  strategy plus dynamic dispatch on every poll). Designing
+  the shape before a consumer profile names which semantics
+  they want is the kind of speculative work the stewardship
+  doc warns against. Trigger: a consumer surfaces the
+  bootstrap-plus-dynamic pattern often enough that the
+  in-tree shape earns its place. Open question 4 retains
+  the same point at the design level.
 
 ## Definition of done for v0.1
 
@@ -471,9 +556,24 @@ public surface plus `rizer-symbols` and
    bootstrap list and DNS-discovered nodes today instantiates
    two strategies and merges their updates in their own driver
    loop. A `CombinedStrategy { inner: Vec<Box<dyn
-   DiscoveryStrategy>> }` would collapse the merge. Trigger: a
-   consumer surfaces the pattern often enough that the
-   ergonomic win is worth the trait-object cost.
+   DiscoveryStrategy>> }` would collapse the merge. Listed as
+   a deferred-with-trigger entry under Out of scope; the open
+   question that survives is the merge-semantics design (union
+   vs intersection on `removed`, conflict resolution on
+   `steady`, ordering when two strategies report the same
+   `added` node in different polls), which falls due alongside
+   the first consumer profile to need it.
+5. **Per-strategy retry backoff on `DiscoveryError`.** Today a
+   strategy returning `DiscoveryError` is the consumer's
+   problem -- the consumer typically retries on the next
+   poll interval. A built-in backoff (extend the poll
+   interval after consecutive failures, reset on success)
+   would centralise that logic. Trade-off: drivers that
+   already have their own retry / circuit-breaker policy
+   would be fighting the strategy. Trigger: a consumer
+   surfaces a load profile where naive constant-interval
+   polling against a failing source is the operational
+   problem.
 
 ## Notes on design choices
 
