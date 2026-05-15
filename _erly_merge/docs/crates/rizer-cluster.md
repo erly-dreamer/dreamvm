@@ -520,11 +520,20 @@ messages do not embed entire decoded terms.
   introspection crate (a sibling `rizer-cluster-code` that
   ships when its scope doc is nailed down), not as a
   fragment in this one.
-- **Mutation operations.** `erlang:exit/2`, `erlang:suspend_
-  process/1`, `code:purge/1`, `application:stop/1`. v0.1 is
-  read-only by design. A `rizer-cluster-mutate` sibling crate
-  is a focused crate with clear shape; it ships when its scope
-  doc is nailed down, not on consumer demand.
+- **Mutation operations.** `erlang:exit/2`,
+  `erlang:suspend_process/1`, `code:purge/1`,
+  `application:stop/1`, `process_flag/2`, `register/2`. v0.1
+  is read-only by design; mutation primitives are deferred to
+  a focused sibling crate `rizer-cluster-mutate`. This is a
+  v0.1 scope-cut for separation-of-concerns: tools that want
+  a read-only introspection toolkit shouldn't have mutation
+  primitives in the same surface as a side-channel of trust.
+  A long-running Rust-side service that needs to mutate
+  cluster state (e.g., a deployment controller, a partition-
+  aware cache eviction service) reaches for
+  `rizer-cluster-mutate` when it lands -- promoted from "if
+  surfaced" to "next-wave foundation buildout" given the
+  broader audience.
 - **Distributed Erlang-cluster operations** beyond what the
   codec siblings already cover. `global` registry queries
   and `net_kernel` state are now in scope via the

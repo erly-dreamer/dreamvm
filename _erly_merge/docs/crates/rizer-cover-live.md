@@ -794,6 +794,18 @@ alternatives are tempting:
   examples without reading them. Same posture as the
   `rizer-anchor` scope-doc's framing of the second-
   consumer relationship.
+- **Default `AnchorPolicy::RequireAnchor` is defensive-by-
+  design, not OTP-faithful.** OTP's `cover` leaves module
+  instrumentation in place when the test runner dies; an
+  operator must explicitly `cover:stop/0` or restart the
+  node to clean up. We auto-clean on consumer disconnect
+  via the anchor pattern, which is conservative -- it
+  prevents leaked instrumentation from compounding across
+  sessions but breaks the OTP-equivalent expectation that
+  "if I cover_compile a module, it stays covered until I
+  uncover it." Consumers building Rust-side coverage
+  harnesses that want OTP-equivalent persistence opt in to
+  `AnchorPolicy::NoAnchor` and manage cleanup explicitly.
 - **Cluster surveys via `FleetSession` composition.**
   Per-peer fan-out machinery already lives in
   `rizer-cluster-fanout`; `ClusterCoverSession` is a thin

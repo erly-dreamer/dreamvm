@@ -1015,6 +1015,18 @@ Five load-bearing decisions:
   composes with any adapter shape -- blocking, async,
   evented -- without forcing the state machine to know
   which.
+- **`cancel` vs OTP erpc lifecycle.** OTP's
+  `erpc:send_request` + `erpc:wait_response` +
+  `erpc:check_response` pattern separates issuance, polling,
+  and cancellation. Cancellation is implicit: let the request
+  reference expire and ignore late replies. Our `cancel` is
+  more explicit -- mark the pending as cancelled, ignore
+  subsequent replies. The shapes are compatible; consumers
+  building production services that mirror erpc's lifecycle
+  can wrap our primitives in their own typed request handles.
+  The explicit shape matches the sans-io discipline (the
+  state machine has no clock; cancellation is a state-machine
+  input, not a timeout-driven event).
 
 ## Notes on shape
 

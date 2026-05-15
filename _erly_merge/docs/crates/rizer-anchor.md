@@ -69,6 +69,17 @@ does not apply -- the value-add is the lifecycle contract with
 the peer-side process, not BIF wrapping. The same shape sits
 alongside `rizer-trace-live` and `rizer-msacc-live`.
 
+Anchor is a generic building block for any Rust-side process
+that wants peer-side cleanup-on-disconnect semantics, not just
+tools. Examples: a coverage tool that doesn't want orphaned
+instrumentation if it dies; a tracer that wants peer-side
+tracing stopped when it disconnects; a distributed lock holder
+that wants the lock released on connection failure; a cache
+writer that wants its claim cleared on failure. Anywhere a
+long-running Rust-side service holds remote-side state whose
+lifetime should be bounded by the dist channel, anchor is the
+primitive that closes the loop.
+
 Tool builders reach for this crate when they need:
 
 - A safety harness under any of the phase-9.5 live wrappers
