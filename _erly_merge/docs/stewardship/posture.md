@@ -28,16 +28,26 @@ in `../decisions/` before they land in code.
 ## Audience and identity
 
 Rizer is the **production-grade Rust toolbox for BEAM tool
-builders.** That sentence is the load-bearing identity, and it
-shapes who we serve and how we say no.
+builders and service developers.** That sentence is the
+load-bearing identity, and it shapes who we serve and how we
+say no.
 
-**Primary audience: tool builders.** People writing static
-analysers, deployment systems, observability agents, language
-servers, forensic tools, refactoring engines, custom dashboards,
-custom RPC clients. They are first-class users; everything else
-follows from serving them well.
+**Primary audience: tool builders and long-running Rust-side
+services that participate as BEAM cluster peers.** People
+writing static analysers, deployment systems, observability
+agents, language servers, forensic tools, refactoring engines,
+custom dashboards, custom RPC clients -- and people writing
+long-running Rust-side services that participate as BEAM cluster
+peers: distributed caches, orchestration controllers, Rust-side
+OTP-equivalent applications. The same foundation crates underpin
+a short-lived analyser invocation and a long-running OTP-connected
+service; the toolbox does not assume one shape over the other.
+Both are first-class users; everything else follows from serving
+them well. See `docs/design/00-overview.md` for the `erly-` /
+`rizer-` split that this audience framing anticipates.
 
-**Secondary audiences served via the tools others build:**
+**Secondary audiences served via the tools and services others
+build:**
 
 - *Operators and SREs* who run BEAM clusters and want better
   introspection, deployment safety, and forensic tools.
@@ -47,7 +57,7 @@ follows from serving them well.
   (an APM agent, a release-aware platform, a cloud control plane).
 
 We do not build directly for these audiences; we build for the
-tool builders who do.
+tool builders and service developers who do.
 
 **What we are not, and where to look instead:**
 
@@ -57,9 +67,10 @@ tool builders who do.
   languages, we do not compete with them.
 - Not a VM reimplementation. We read and analyse compiled BEAMs;
   we do not run them.
-- Not a complete OTP-application SDK. We cover what *tools* need
-  about the BEAM, not what *applications running on the BEAM*
-  need.
+- Not a complete OTP-application SDK. We cover what tools and
+  Rust-side cluster-peer services need to interact *with* the
+  BEAM, not what *applications running on the BEAM* need from
+  an OTP application framework.
 - Not a Rust LSP for Erlang specifically. ELP from WhatsApp is
   that. We may produce LSP servers for our own analysers; we
   are not an LSP framework.

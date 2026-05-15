@@ -7,8 +7,11 @@ the budget is enforced or honestly named "don't be embarrassing"
 for cold-path crates.
 
 This is not a goal-post-shifted optimization target. It is the
-bar that lets a tool builder hook a rizer crate into a real
-workload without a profile of their own to discover surprises.
+bar that lets a tool builder or service developer hook a rizer
+crate into a real workload without a profile of their own to
+discover surprises. Long-running cluster-peer services may
+declare stricter per-deployment budgets at their application
+layer; foundation-crate budgets are the floor those depend on.
 
 ## Per-crate budget, declared
 

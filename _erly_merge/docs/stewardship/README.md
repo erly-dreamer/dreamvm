@@ -20,9 +20,10 @@ below are the authority on each axis when an axis is in play.
 
 ## Layout
 
-- `posture.md` -- what rizer is, who it is for, the Erlang /
-  Elixir / Gleam asymmetry, the project's stage, and the
-  recurring disciplines that hold it together.
+- `posture.md` -- what rizer is, who it is for (tool builders
+  and long-running Rust-side cluster-peer services), the
+  Erlang / Elixir / Gleam asymmetry, the project's stage, and
+  the recurring disciplines that hold it together.
 - `goals-and-non-goals.md` -- testable shipping criteria the
   project optimizes for, and the explicit non-objectives it
   declines work against.

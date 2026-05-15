@@ -19,9 +19,10 @@ are real work.
   separate crates rather than features on their bases
   precisely so each stays focused on one responsibility.
 - **Toolbox-grade completeness per declared scope.** Each crate
-  covers what a reasonable third-party tool builder in that
-  crate's domain would expect, not just what the next rizer
-  crate on the roadmap needs from it. The discriminator and
+  covers what a reasonable third-party tool builder or service
+  developer in that crate's domain would expect, not just what
+  the next rizer crate on the roadmap needs from it. The
+  discriminator and
   test live in `scope-and-completeness.md`. This is the load-
   bearing goal that distinguishes rizer from "scaffolding for
   our own roadmap."
@@ -90,8 +91,9 @@ lost a priority contest.
 - **Crates without a clear shape or purpose.** A toolbox grows
   by adding focused crates, even when no external user is
   pushing for them yet -- if we waited for outside pressure,
-  tool builders would just write their own one-off thing
-  rather than wait. What we decline is a *shapeless* crate:
+  tool builders and service developers would just write their
+  own one-off thing rather than wait. What we decline is a
+  *shapeless* crate:
   one whose responsibility is unclear, one that overlaps
   meaningfully with an existing crate's domain, or one that
   cannot articulate the kind of consumer it serves and the

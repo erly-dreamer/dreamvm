@@ -95,8 +95,14 @@ are correctness bugs, not security bugs.
 
 Make their own trust decisions per the deployment shape. An
 LSP server consuming editor input has different concerns than
-a CLI consuming a single file. Application-level trust is
-declared in the application crate's own scope doc.
+a CLI consuming a single file, and a long-running Rust-side
+service participating as a BEAM cluster peer has a different
+posture again (continuous uptime, peer churn handled gracefully,
+operator-grade observability) than an ephemeral analysis tool
+(run-to-completion, single-shot input, exit on first error).
+Foundation and protocol crates serve both shapes; the
+application-level trust decisions live in the application or
+service's own scope doc.
 
 ## Same-access caveat
 

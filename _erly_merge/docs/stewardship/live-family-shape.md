@@ -25,9 +25,10 @@ recurs.
 1. The wrapped BIF / module on the BEAM side.
 2. The static-output parser this pairs with (or "no static
    counterpart" for runtime-only queries).
-3. The tool-builder consumer profile -- who reaches for this
-   crate, what tool are they building, why a layer-5 wrapper
-   instead of hand-rolling RPC over `rizer-cluster`.
+3. The consumer profile (tool builder or service developer) --
+   who reaches for this crate, what tool or service are they
+   building, why a layer-5 wrapper instead of hand-rolling RPC
+   over `rizer-cluster`.
 
 **Wire-layer composition.** Every live crate threads four
 crates: `rizer-symbols` (identity), `rizer-etf` (term),

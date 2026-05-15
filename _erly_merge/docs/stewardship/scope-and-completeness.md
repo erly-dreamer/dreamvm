@@ -13,13 +13,14 @@ Two principles pull against each other in every scope decision:
   reason. Ship narrow, ship correct. The general YAGNI posture
   pushes this way.
 - **Toolbox-grade completeness.** A reasonable third-party
-  tool builder reaching for the crate to do tangentially-
-  related work should not bounce off because the surface they
-  expected is missing. The audience in `posture.md` is "people
-  writing static analysers, deployment systems, observability
-  agents, language servers, forensic tools, custom RPC
-  clients" -- not us, and not the next rizer crate on our
-  roadmap.
+  tool builder or service developer reaching for the crate to
+  do tangentially-related work should not bounce off because
+  the surface they expected is missing. The audience in
+  `posture.md` is "people writing static analysers, deployment
+  systems, observability agents, language servers, forensic
+  tools, custom RPC clients, and long-running Rust-side
+  services that participate as BEAM cluster peers" -- not us,
+  and not the next rizer crate on our roadmap.
 
 Without an explicit resolution, the YAGNI side wins silently:
 "out of scope" decisions get made against "does our next crate
@@ -35,9 +36,9 @@ for *every* release we cut, not a milestone we move toward.
 
 Concretely, ready means:
 
-- The public surface covers what a tool builder reaching for
-  this crate's domain would expect. The tool-builder test
-  below is how we check.
+- The public surface covers what a tool builder or service
+  developer reaching for this crate's domain would expect.
+  The tool-builder test below is how we check.
 - No obvious footguns. A reasonable user cannot stumble into
   incorrect behaviour or broken invariants by using the API
   as advertised.
@@ -94,8 +95,9 @@ up; a different crate does, or no crate does.
 
 ### Deferred (engineering-bounded)
 
-In-domain functionality that a reasonable tool builder would
-expect, but which the current release ships without. Each
+In-domain functionality that a reasonable tool builder or
+service developer would expect, but which the current release
+ships without. Each
 entry needs a **specific engineering reason** that makes it
 honest to ship the crate without the feature now while
 acknowledging the gap. The bar:
@@ -124,9 +126,9 @@ The bar a deferred reason does **not** clear:
   belong out of scope.
 
 A deferred entry is honest backlog. It tells a future
-contributor (and a tool builder reading the scope doc) that
-this is a known gap with a real reason, not a deliberate cut
-and not a soft "maybe later."
+contributor (and a tool builder or service developer reading
+the scope doc) that this is a known gap with a real reason,
+not a deliberate cut and not a soft "maybe later."
 
 #### Exemplars
 
@@ -153,8 +155,9 @@ for calibration:
   floor moves to 28+, or (b) multi-OTP CI graduates to
   mandatory.
 
-Both are in-domain (tool builders would expect them) and
-both carry a concrete engineering blocker, not a soft
+Both are in-domain (tool builders and service developers
+would expect them) and both carry a concrete engineering
+blocker, not a soft
 "later." Use them as templates for the shape of a new
 deferral.
 
@@ -192,13 +195,17 @@ gap is cheapest to close.
 
 For any candidate "out of scope" item, the test is:
 
-> Would a reasonable third-party tool builder, writing a tool
-> in this crate's domain, expect to be able to do this?
+> Would a reasonable third-party tool builder or service
+> developer, writing a tool or long-running cluster-peer
+> service in this crate's domain, expect to be able to do
+> this?
 
 If yes, the item is in scope by default unless there is a
 concrete engineering reason it cannot be (a deferred entry
 with a real reason). The internal rizer roadmap does not get
-a vote.
+a vote. (The name "tool-builder test" predates the audience
+broadening; the test applies equally to service developers,
+who have the same expectation of completeness.)
 
 If no, the item is out of domain. Write the reasoning
 explicitly.
@@ -207,9 +214,9 @@ Edge cases:
 
 - *In-domain but rarely used:* Default to in scope. Rare
   in-domain features are exactly where third-party tool
-  builders bounce, because they are specifically the cases
-  not covered by tutorials and not exercised by our own
-  roadmap.
+  builders and service developers bounce, because they are
+  specifically the cases not covered by tutorials and not
+  exercised by our own roadmap.
 - *In-domain but expensive to implement:* Deferred with the
   cost as the engineering reason -- but the cost has to be
   honest. "Six weeks of work we have not budgeted" is
@@ -233,10 +240,11 @@ later." A scope doc that fails this walk does not clear the
 ready bar; the crate is not ready.
 
 When in doubt, the question to ask is: "if `rizer-X` were the
-only crate in its space and a third-party tool builder picked
-it up tomorrow, would the *Out of scope* list look principled
-or would it look like backlog with a marketing veneer?" The
-first shape is what we are aiming for.
+only crate in its space and a third-party tool builder or
+service developer picked it up tomorrow, would the *Out of
+scope* list look principled or would it look like backlog with
+a marketing veneer?" The first shape is what we are aiming
+for.
 
 ## What this does not change
 
@@ -262,20 +270,20 @@ new crate is a different question and follows the same
 toolbox logic. The bar is **clear shape and purpose**, not
 "named external consumer waiting for it."
 
-Tool builders rarely push us to build crates; if a crate they
-need does not exist, they write their own thing rather than
-wait. Treating "no consumer is asking" as the gate would mean
-the toolbox only ever grows around what we ourselves are
-building. That is the failure mode this stewardship axis
-exists to prevent.
+Tool builders and service developers rarely push us to build
+crates; if a crate they need does not exist, they write their
+own thing rather than wait. Treating "no consumer is asking"
+as the gate would mean the toolbox only ever grows around what
+we ourselves are building. That is the failure mode this
+stewardship axis exists to prevent.
 
 A new crate earns its place when it has:
 
 - A focused, single responsibility that is genuinely separate
   from its neighbours.
 - A clear notional consumer profile (the kind of tool builder
-  who would reach for it), even if no specific tool builder
-  has shown up yet.
+  or service developer who would reach for it), even if no
+  specific external consumer has shown up yet.
 - A clean boundary that does not overlap with an existing
   crate's domain.
 - A scope doc that the maintainer can write before the crate
@@ -296,10 +304,11 @@ toolbox primitives. The live family of crates wraps RPC calls
 with typed argument shapes, typed result values, safety
 guardrails (match limits, time bounds, automatic cleanup on
 consumer disconnect), and BEAM-aware semantics so tool
-builders writing redbug-style ad-hoc tracers, automated
-profiling harnesses, observability dashboards, and cluster
-control planes have building blocks rather than hand-rolled
-RPC plumbing.
+builders and service developers writing redbug-style ad-hoc
+tracers, automated profiling harnesses, observability
+dashboards, cluster control planes, and long-running
+cluster-peer services have building blocks rather than
+hand-rolled RPC plumbing.
 
 The shape applies at two levels:
 

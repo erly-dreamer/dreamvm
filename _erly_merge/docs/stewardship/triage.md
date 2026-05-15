@@ -100,9 +100,10 @@ wins.
 
 9. **Toolbox-completeness: in-domain feature missing from a
    release.** Does the proposal add functionality a reasonable
-   third-party tool builder in this crate's domain would
-   expect, currently classified as out of scope? Run the tool-
-   builder test in `scope-and-completeness.md`. If the test
+   third-party tool builder or service developer in this
+   crate's domain would expect, currently classified as out of
+   scope? Run the tool-builder test in
+   `scope-and-completeness.md`. If the test
    passes (in domain, no concrete engineering reason to defer),
    the feature is in scope; classify the existing *Out of
    scope* entry honestly (out-of-domain or deferred with an
