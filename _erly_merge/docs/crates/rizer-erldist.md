@@ -607,10 +607,12 @@ pub struct AtomCacheStats {
 }
 
 pub enum AtomCacheError {
-    UnknownIndex { index: u8 },                    // ATOM_CACHE_REF to slot we have not been taught
-    DuplicateNewEntry { index: u8 },               // header marks slot new twice in one message
-    OverflowEntries { count: u16 },                // > ERTS_MAX_INTERNAL_ATOM_CACHE_ENTRIES
-    InvalidAtomText { index: u16 },                // new-entry bytes are not valid UTF-8
+    Truncated { position: usize, needed: usize }, // short read mid-header
+    UnknownCacheSlot { cix: u16 },                 // header references an untaught slot
+    DuplicateNewEntry { cix: u16 },                // header marks slot new twice in one message
+    OverflowEntries { count: u16 },                // > ERTS_MAX_INTERNAL_ATOM_CACHE_ENTRIES (defense-in-depth)
+    InvalidCacheIndex { cix: u16 },                // cix >= CACHE_SIZE (defense-in-depth)
+    InvalidAtomText { cix: u16 },                  // new-entry bytes are not valid UTF-8
 }
 ```
 
@@ -1172,10 +1174,10 @@ the work that makes it honest to ship without it now.
   reserved creation, fragment-tagged frame on a connection
   that did not negotiate `DFLAG_FRAGMENTS`, control tuple
   with malformed ETF payload, atom-cache header referencing
-  an untaught slot (`AtomCacheError::UnknownIndex`),
+  an untaught slot (`AtomCacheError::UnknownCacheSlot`),
   atom-cache header marking a slot new twice
   (`AtomCacheError::DuplicateNewEntry`), atom-cache header
-  exceeding 255 entries (`AtomCacheError::OverflowEntries`),
+  truncated mid-decode (`AtomCacheError::Truncated`),
   a `Connection::send(SpawnRequest { .. })` call against a
   connection where `DFLAG_SPAWN` is off
   (`DistError::FeatureNotNegotiated`).

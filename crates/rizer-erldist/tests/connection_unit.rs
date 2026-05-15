@@ -1772,9 +1772,9 @@ fn all_unsupported_ops_emit_unsupported_op_event() {
 // ---------------------------------------------------------------------------
 
 /// A 'D' header with N=1 and a cached-reference entry (is_new=0) to slot 5,
-/// which has never been taught, fires AtomCacheError::UnknownIndex { index: 5 }.
+/// which has never been taught, fires AtomCacheError::UnknownCacheSlot { cix: 5 }.
 #[test]
-fn atom_cache_error_unknown_index() {
+fn atom_cache_error_unknown_cache_slot() {
     use rizer_erldist::{AtomCacheError, DistError};
 
     // [131, 'D', N=1, flags=0x00, lower_cix=5]
@@ -1796,11 +1796,11 @@ fn atom_cache_error_unknown_index() {
         } => {
             assert_eq!(
                 *source,
-                AtomCacheError::UnknownIndex { index: 5 },
-                "expected UnknownIndex {{index:5}}; got {source:?}"
+                AtomCacheError::UnknownCacheSlot { cix: 5 },
+                "expected UnknownCacheSlot {{cix:5}}; got {source:?}"
             );
         }
-        other => panic!("expected BadFrame(AtomCache(UnknownIndex)); got {other:?}"),
+        other => panic!("expected BadFrame(AtomCache(UnknownCacheSlot)); got {other:?}"),
     }
     assert!(
         conn.is_failed(),
@@ -1845,8 +1845,8 @@ fn atom_cache_error_duplicate_new_entry() {
         } => {
             assert_eq!(
                 *source,
-                AtomCacheError::DuplicateNewEntry { index: 0 },
-                "expected DuplicateNewEntry {{index:0}}; got {source:?}"
+                AtomCacheError::DuplicateNewEntry { cix: 0 },
+                "expected DuplicateNewEntry {{cix:0}}; got {source:?}"
             );
         }
         other => panic!("expected BadFrame(AtomCache(DuplicateNewEntry)); got {other:?}"),
@@ -1883,8 +1883,8 @@ fn atom_cache_error_invalid_atom_text() {
         } => {
             assert_eq!(
                 *source,
-                AtomCacheError::InvalidAtomText { index: 0 },
-                "expected InvalidAtomText {{index:0}}; got {source:?}"
+                AtomCacheError::InvalidAtomText { cix: 0 },
+                "expected InvalidAtomText {{cix:0}}; got {source:?}"
             );
         }
         other => panic!("expected BadFrame(AtomCache(InvalidAtomText)); got {other:?}"),
@@ -1895,10 +1895,48 @@ fn atom_cache_error_invalid_atom_text() {
     );
 }
 
-// OverflowEntries: N is read from a u8 byte field (max 255), and
-// MAX_ENTRIES_PER_MSG is 255, so `n > MAX_ENTRIES_PER_MSG` is unreachable
-// from valid wire bytes.  The variant also fires on empty input (count: 0) and
-// on truncated flag/entry sections, which are structural truncations rather
-// than count-overflow.  No fabricated test: the overflow check is a
-// defense-in-depth guard (mirrors OTP's own encoder-side cap) that wire input
-// cannot trigger via the N field alone.
+/// A 'D' header that declares N=2 entries but cuts the wire off after the
+/// flag-byte field fires AtomCacheError::Truncated.  Truncation is the
+/// most common decoder failure, so this test pins the variant identity
+/// (any path that consumes bytes uses the Cursor helper that maps short
+/// reads to Truncated).
+#[test]
+fn atom_cache_error_truncated() {
+    use rizer_erldist::{AtomCacheError, DistError};
+
+    // [131, 'D', N=2, flag_byte=0x88, flag_byte=0x00]
+    // -- promises two entries but stops before the InternalSegmentIndex byte.
+    let body: Vec<u8> = vec![131, 68, 2, 0x88, 0x00];
+    let frame = dist_frame(&body);
+
+    let mut conn = make_connection_via_handshake();
+    let events = conn.feed_bytes(&frame);
+
+    assert_eq!(
+        events.len(),
+        1,
+        "expected one BadFrame event; got {events:?}"
+    );
+    match &events[0] {
+        DistEvent::BadFrame {
+            source: DistError::AtomCache { source },
+        } => {
+            assert!(
+                matches!(source, AtomCacheError::Truncated { .. }),
+                "expected Truncated; got {source:?}"
+            );
+        }
+        other => panic!("expected BadFrame(AtomCache(Truncated)); got {other:?}"),
+    }
+    assert!(
+        conn.is_failed(),
+        "connection must be failed after atom-cache error"
+    );
+}
+
+// OverflowEntries, InvalidCacheIndex: both variants are defense-in-depth
+// guards mirroring OTP's checks (external.c:993-994, 1073, 1084).  Neither
+// is reachable from valid wire bytes -- N comes from a u8 byte (max 255 ==
+// MAX_ENTRIES_PER_MSG), and cix is assembled from 3 + 8 bits (max 2047 <
+// CACHE_SIZE=2048).  No fabricated tests; the inline comments on each
+// guard explain the OTP parity rationale.

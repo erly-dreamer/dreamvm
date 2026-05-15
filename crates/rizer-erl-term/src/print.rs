@@ -62,10 +62,14 @@ fn write_term(term: &Term, out: &mut String) {
         | Term::Port(_)
         | Term::Reference(_)
         | Term::NewFun(_)
-        | Term::BitBinary(_)
-        // Distribution-layer artifact; should not appear in parsed source terms.
-        | Term::AtomCacheRef(_) => {
+        | Term::BitBinary(_) => {
             out.push_str("'<unsupported>'");
+        }
+        // Distribution-layer artifact; the marker preserves the per-message
+        // tix so a stray ref is identifiable, and the `<<...>>` shape is
+        // unambiguous (real atoms can't contain unquoted angle brackets).
+        Term::AtomCacheRef(tix) => {
+            out.push_str(&format!("<<atom_cache_ref:{tix}>>"));
         }
     }
 }

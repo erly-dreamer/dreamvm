@@ -224,7 +224,11 @@ fn term_kind(term: &Term) -> &'static str {
         Term::Reference(_) => "reference",
         Term::Export(_) => "export",
         Term::NewFun(_) => "fun",
-        Term::AtomCacheRef(_) => "atom_cache_ref",
+        // Distribution-layer artifact: rizer_etf::decode rejects tag 82 with
+        // UnknownTag, so this variant cannot appear in terms read from disk.
+        Term::AtomCacheRef(_) => {
+            unreachable!("Term::AtomCacheRef in sys.config ETF")
+        }
     }
 }
 

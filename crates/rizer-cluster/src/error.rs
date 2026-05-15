@@ -108,8 +108,13 @@ pub(crate) fn describe_term(t: &rizer_etf::Term) -> TermDescription {
         Term::Port(_) => TermDescription::Port,
         Term::BitBinary(_) => TermDescription::BitBinary,
         Term::Export(_) | Term::NewFun(_) => TermDescription::Fun,
-        // Distribution-layer artifact; should not appear in cluster RPC terms.
-        Term::AtomCacheRef(_) => TermDescription::Atom("atom_cache_ref".to_owned()),
+        // Distribution-layer artifact: cluster RPC calls go through the
+        // erldist Connection, which resolves ATOM_CACHE_REF in the body
+        // against the per-message attab before any term reaches this layer.
+        // If this variant arrives here, a framework invariant is broken.
+        Term::AtomCacheRef(_) => {
+            unreachable!("Term::AtomCacheRef should be resolved by the dist layer")
+        }
     }
 }
 
