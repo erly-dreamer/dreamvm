@@ -298,6 +298,49 @@ pub struct NodeConfig {
     pub global_strategy: GlobalStrategy,
     pub net_kernel_strategy: NetKernelStrategy,
     pub tls: Option<TlsServerConfig>,              // Some -> TLS listener
+    /// Default policy used by `subscribe`. Defaults to
+    /// `Unbounded` (OTP-faithful).
+    pub mailbox_overflow_default: MailboxOverflowPolicy,
+}
+
+pub enum MailboxOverflowPolicy {
+    /// Default: unbounded mailbox. Matches OTP semantics
+    /// (`erl_message.c::queue_messages` does no bounds check;
+    /// only an exiting receiver drops). Memory pressure is the
+    /// consumer's problem; the peer will eventually feel TCP
+    /// backpressure from us not reading fast enough (the
+    /// `busy_dist_port` mechanism on the peer side handles
+    /// propagation, gated by `erts_dist_buf_busy_limit` per
+    /// `dist.c:3650`).
+    Unbounded,
+
+    /// Bounded with TCP-level backpressure. When any mailbox
+    /// for the affected peer-connection reaches `high_water`
+    /// messages, rizer-node stops reading from the underlying
+    /// TCP socket. The TCP receive window fills, the peer's
+    /// dist port crosses `erts_dist_buf_busy_limit` and reports
+    /// `busy_dist_port` (per `dist.c:3650-3653`), peer-side
+    /// senders are suspended by the BEAM. When we drain below
+    /// `low_water`, reading resumes.
+    ///
+    /// Caveat: stopping reads affects the entire connection,
+    /// not just one pid's mailbox. If peer X is flooding our
+    /// pid A and we backpressure, peer X's messages to our pid
+    /// B also stop arriving. Per-pid fairness would require
+    /// message-priority routing not fit for v0.1.
+    Backpressure { high_water: usize, low_water: usize },
+
+    /// Bounded with subscription death. When the mailbox
+    /// exceeds `max`, the subscription is terminated: linked
+    /// peers receive EXIT signals with `reason`, monitors fire
+    /// DOWN with `reason`. Analogous to OTP's `max_heap_size`
+    /// mechanism with `kill = true` (per
+    /// `erlang.erl:8131-8141` -- runtime sends an untrappable
+    /// exit signal `kill` to the process when the limit is
+    /// reached). The `Mailbox` handle becomes dead-letter;
+    /// future `try_recv` / `recv` calls return
+    /// `Err(MailboxError::Killed)`.
+    KillSubscription { max: usize, reason: Term },
 }
 
 pub enum NodeMode {
@@ -362,8 +405,16 @@ impl Node {
     // -- Mailboxes --
     /// Subscribe to incoming messages for a local pid. The
     /// pid must have been allocated via local_pid() on this
-    /// node; foreign pids return None.
+    /// node; foreign pids return None. Uses the node-default
+    /// overflow policy from `NodeConfig::mailbox_overflow_default`.
     pub fn subscribe(&mut self, pid: Pid) -> Option<Mailbox>;
+
+    /// Subscribe with an explicit overflow policy.
+    pub fn subscribe_with_policy(
+        &mut self,
+        pid: Pid,
+        policy: MailboxOverflowPolicy,
+    ) -> Option<Mailbox>;
 
     // -- Sending --
     pub fn send(&mut self, target: SendTarget, message: Term) -> Result<(), NodeError>;
@@ -422,12 +473,24 @@ pub use rizer_symbols::MonitorTarget;
 pub struct Mailbox { /* opaque */ }
 
 impl Mailbox {
-    /// Wait for a message up to timeout.
-    pub fn recv(&mut self, timeout: Duration) -> Option<MailboxEvent>;
-    /// Non-blocking check.
-    pub fn try_recv(&mut self) -> Option<MailboxEvent>;
+    /// Wait for a message up to timeout. Returns
+    /// `Err(MailboxError::Killed { .. })` if the subscription
+    /// was terminated by a `KillSubscription` policy.
+    pub fn recv(&mut self, timeout: Duration) -> Result<Option<MailboxEvent>, MailboxError>;
+    /// Non-blocking check. Returns
+    /// `Err(MailboxError::Killed { .. })` if the subscription
+    /// was terminated by a `KillSubscription` policy.
+    pub fn try_recv(&mut self) -> Result<Option<MailboxEvent>, MailboxError>;
     /// Number of pending messages currently queued.
     pub fn len(&self) -> usize;
+}
+
+pub enum MailboxError {
+    /// The subscription was terminated by a `KillSubscription`
+    /// overflow policy. The `reason` matches the atom or term
+    /// configured on the policy and was used for the EXIT /
+    /// DOWN signals delivered to linked / monitoring peers.
+    Killed { reason: Term },
 }
 
 pub enum MailboxEvent {
@@ -445,6 +508,18 @@ pub enum NodeEvent {
     SpawnRequest { from: Pid, ref_: Reference, mfa: SpawnMfa, opts: SpawnOpts },
     NetKernelQuery { from: NodeName, query: NetKernelQueryKind },
     GlobalProtocol { phase: GlobalPhase, from: NodeName },
+    /// A `Backpressure` policy crossed its `high_water` and
+    /// rizer-node stopped reading from the named peer's
+    /// connection. The peer-side dist port will fill and
+    /// report `busy_dist_port`.
+    MailboxBackpressureEngaged { peer: NodeName, high_water_mailbox: Pid },
+    /// The same connection drained below `low_water` and
+    /// reads resumed.
+    MailboxBackpressureReleased { peer: NodeName },
+    /// A `KillSubscription` policy fired: the subscription for
+    /// `pid` was terminated and the configured `reason` was
+    /// delivered as EXIT / DOWN to linked / monitoring peers.
+    SubscriptionKilled { pid: Pid, reason: Term },
 }
 
 pub enum PeerDirection { Inbound, Outbound }
@@ -559,12 +634,22 @@ single-commit buildout. The seven subsystems are:
 
 2. **Mailbox manager.** Per-pid `VecDeque<MailboxEvent>` plus a
    wakeup signal. `Node::subscribe(pid)` hands the consumer a
-   `Mailbox` that drains its slot. Each mailbox is bounded
-   (`MAX_MAILBOX_DEPTH = 10_000` at v0.1; see *Open questions*
-   for configurability). Overflow policy is drop-oldest; the
-   drop emits a `NodeEvent` at warning severity so a misbehaving
-   peer surfaces through the event stream rather than via memory
-   pressure.
+   `Mailbox` that drains its slot. Unbounded by default --
+   matches OTP's mailbox semantics
+   (`erts/emulator/beam/erl_message.c::queue_messages` performs
+   no bounds check on enqueue; only an exiting receiver drops).
+   Pressure propagates to the sender via TCP receive-window
+   backpressure -- once our kernel buffer saturates, the peer's
+   dist port queue crosses `erts_dist_buf_busy_limit` per
+   `dist.c:3650-3653` and reports `busy_dist_port`, which
+   suspends the peer-side sender. Consumer-configurable policy
+   via `MailboxOverflowPolicy`: `Unbounded` (default),
+   `Backpressure` (TCP-level pause achieved by not reading from
+   the socket; equivalent in effect to the peer entering
+   `busy_dist_port`), `KillSubscription` (analogous to OTP's
+   `process_flag(max_heap_size, #{kill => true})` per
+   `erts/preloaded/src/erlang.erl:8131-8141` -- fires EXIT /
+   DOWN signals and dead-letters the subscription).
 
 3. **Peer registry.** `HashMap<NodeName, PeerEntry>` tracking
    both inbound (accepted) and outbound (pool-managed)
@@ -851,13 +936,27 @@ deferred for concrete engineering reasons.
   compatibility is not exercised at v0.1 because the
   peer-OTP floor is 26.0; the negotiation is on by default
   for the supported range.
-- **Per-mailbox bounded-queue configurability.** v0.1
-  hardcodes the 10_000-deep mailbox and the drop-oldest
-  overflow policy. A `MailboxConfig` per
-  `Node::subscribe` (capacity, policy: drop-oldest /
-  drop-newest / block) would let consumers tune for their
-  workload. Trigger: a consumer surfaces a workload where
-  the defaults are wrong.
+- **Per-pid fairness in `Backpressure` mode.** v0.1 pauses
+  reads at the connection level, which affects every pid
+  whose messages share that TCP socket with the high-water
+  pid. *Engineering reason:* per-pid isolation would require
+  either a separate TCP connection per local pid (peers do
+  not multiplex like this) or an in-process priority router
+  that reorders the inbound stream by destination, neither
+  of which fits the v0.1 surface. The whole-connection
+  pause is the OTP-faithful primitive (it is what would
+  happen if our entire BEAM process slowed down).
+- **Per-mailbox heap accounting.** `KillSubscription`'s
+  `max` is a message-count limit. OTP's `max_heap_size`
+  tracks heap usage in words, including the serialized
+  payload of each queued message. *Engineering reason:*
+  matching the heap-size semantic requires walking each
+  enqueued message to compute its serialized size and
+  maintaining a running total per mailbox. Message-count
+  bounds are the simpler primitive that catches the
+  same misbehaviour shape (peer floods one pid). Trigger:
+  a consumer surfaces a workload where a few large
+  messages should trip the limit ahead of many small ones.
 
 ## Definition of done for v0.1
 
@@ -884,6 +983,26 @@ deferred for concrete engineering reasons.
   not log errors over the connection lifetime.
 - `Mailbox` subscription delivers inbound messages from real
   OTP peers to the registered local pid.
+- `MailboxOverflowPolicy` exercised end-to-end:
+  - `Unbounded`: peer sends 100k messages to a subscribed
+    local pid; all delivered. Memory pressure noted but
+    tolerated.
+  - `Backpressure { high_water, low_water }`: peer floods our
+    mailbox; once `high_water` is crossed, rizer-node stops
+    reading from the peer's TCP socket;
+    `MailboxBackpressureEngaged` fires; the peer's dist port
+    is observed in the `busy_dist_port` state (peer-side
+    `erlang:system_info(dist_buf_busy_limit)` correlation);
+    the subscribing consumer observes "no new messages"
+    without crash. Drain the mailbox; once below `low_water`
+    reads resume; `MailboxBackpressureReleased` fires.
+  - `KillSubscription { max, reason }`: peer floods our
+    mailbox past `max`; the subscription dies; a linked
+    peer pid receives the EXIT signal with `reason`; a
+    monitoring peer pid receives the DOWN signal with
+    `reason`; `SubscriptionKilled` fires on the local
+    `NodeEvent` stream; subsequent `Mailbox::try_recv`
+    returns `Err(MailboxError::Killed { reason })`.
 - `link` / `monitor` / `exit` flows work between local and
   remote pids. The matching `Mailbox` events (`Exit`,
   `MonitorDown`) fire.
@@ -980,8 +1099,8 @@ The node spawns no threads internally. No async, no `tokio` /
 - **Unit tests.** `NodeConfig` validation (creation == 0 ->
   `InvalidConfig`); identity allocation (monotonic Pid +
   Reference); peer registry add / remove; named-process map
-  insert / collision / unregister / whereis; mailbox bounded
-  queue + drop-oldest overflow.
+  insert / collision / unregister / whereis; mailbox enqueue /
+  drain under each `MailboxOverflowPolicy` variant.
 - **Mock-driven tests.** Net_kernel responder dispatches each
   understood request shape; global stub returns `in_sync` on
   `init_connect`; the consumer-supplied `SpawnHandler` is
@@ -1051,15 +1170,17 @@ trigger for revisiting.
    Trigger: a consumer surfaces a workload where the
    resolution rule matters (a fan-out connecting to many
    peers that may also be dialing us simultaneously).
-7. **`MailboxConfig` per `subscribe`.** Deferred. Trigger:
-   a consumer surfaces a workload where the 10_000-deep
-   drop-oldest default is wrong.
-8. **`MAX_MAILBOX_DEPTH` and overflow policy diagnostics.**
-   v0.1 emits a `NodeEvent` on drop-oldest overflow but does
-   not currently distinguish between "many drops from one
-   peer" and "occasional drops across many peers." A future
-   diagnostic surface (drop counts per pid, per peer) would
-   help; not earned at v0.1.
+7. **`MailboxConfig` per `subscribe`.** Resolved.
+   `MailboxOverflowPolicy` plus `subscribe_with_policy`
+   covers per-pid configurability; `NodeConfig::mailbox_overflow_default`
+   covers the node-wide default.
+8. **Overflow policy diagnostics.** Resolved.
+   `MailboxBackpressureEngaged` / `MailboxBackpressureReleased`
+   identify the affected peer and high-water pid;
+   `SubscriptionKilled` identifies the killed pid and the
+   reason. Per-peer drop counters were a side effect of the
+   drop-oldest design; the corrected design does not drop
+   silently, so drop-count diagnostics have no analogue.
 9. **Creation collision on restart.** When a rizer-node
    starts with a fresh `creation` value, peers with stale
    references to a *previous* rizer-node at the same name
@@ -1153,13 +1274,21 @@ are tempting:
   shutdown / panic-handling complexity that does not earn its
   keep at this layer. Consumers that want a thread wrap the
   poll loop themselves.
-- **Inbound `Mailbox` bounded with drop-oldest overflow.**
-  Prevents unbounded memory growth from a misbehaving peer
-  spamming a registered name. Drop-oldest plus a `NodeEvent`
-  surfaces the misbehaviour through the event stream rather
-  than as memory pressure. Configurability is deferred (Open
-  question 7); the default is "pick something reasonable and
-  surface overflows so the consumer can diagnose."
+- **Mailbox pressure model is OTP-faithful.** Default
+  `Unbounded` matches OTP's mailbox semantics
+  (`erl_message.c::queue_messages` does no bounds check on
+  enqueue); pressure propagates to the sender via TCP
+  receive-window backpressure and the peer-side
+  `busy_dist_port` mechanism (`dist.c:3650-3653`) -- the
+  same way OTP processes handle pressure between nodes.
+  Configurable `Backpressure` and `KillSubscription`
+  policies cover the two production-relevant cases (capped
+  memory with sender-suspension; bounded-process-death
+  analogous to `process_flag(max_heap_size, #{kill =>
+  true})` per `erlang.erl:8131-8141`). Silent drop-oldest
+  was rejected: it breaks the dist contract (peers expect
+  `!` to deliver, modulo process death), masks problems
+  instead of propagating them, and has no OTP analog.
 - **`LocalNodeIdentity` not introduced in `rizer-symbols`.**
   Existing `rizer_symbols::Pid::new` and
   `rizer_symbols::Ref::new` accept the fields we need
