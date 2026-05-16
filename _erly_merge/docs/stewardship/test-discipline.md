@@ -135,6 +135,34 @@ the oracle for "property tests cover this" is misframing:
 property tests verify internal consistency; the oracle verifies
 the canonical wire shape.
 
+Two related rhetorical shortcuts that look reasonable and are
+not:
+
+- **"The new shape is structurally the same as an existing
+  oracle-covered shape, so we don't need a new scenario."**
+  Structural similarity is what motivates *trying* to skip the
+  scenario; it is not evidence the wire shape is in fact the
+  same. The Wave-1 `_TT` opcode chunk in `rizer-erldist`
+  reasoned that the eight `_TT` variants were "structural" --
+  six opcodes append a trace token to the non-TT tuple, two
+  (EXIT_TT op 13, EXIT2_TT op 18) insert it before the reason.
+  Round-trip property tests passed because encoder and decoder
+  shared the same misreading; fresh-eyes review caught the
+  asymmetry against `erl_dist_protocol.md:941,949`. An oracle
+  scenario emitting EXIT_TT bytes from OTP would have failed
+  the first run.
+- **"Both sides round-trip cleanly, so the wire format must be
+  right."** This is the same trap from the encode/decode angle:
+  a symmetric bug is invisible to a round-trip. The oracle
+  reads bytes the implementation did not write.
+
+The honest reasons to defer an oracle scenario are
+engineering-bounded ("OTP no longer emits this opcode at the
+emulator level so capturing a fixture requires fabricating
+frames in the probe"; "the probe wrapper for this case is the
+next chunk's scope"). Both are valid; both are written down
+in the scope doc, not inferred at review time.
+
 The discipline catches research-note errors too. During
 `rizer-ets-snapshot` v0.1 the implementer's research note
 described the on-disk header as a "flat alternating

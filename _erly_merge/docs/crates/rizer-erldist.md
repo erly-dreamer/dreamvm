@@ -1387,6 +1387,26 @@ rather than kept for history.
    `erts/emulator/beam/external.c` to confirm the
    fragment-boundary semantics are part of the fragments
    work-up. Trigger: the fragments deferral closes.
+8. **Oracle scenarios for EXIT_TT / EXIT2_TT** (deferred;
+   probe-fabrication cost vs upstream emission frequency).
+   The Wave-1 `_TT` chunk shipped without oracle scenarios
+   for the eight `_TT` opcodes on the reasoning that the
+   shapes were "structural" -- a reasoning shortcut that
+   missed the EXIT_TT (op 13) / EXIT2_TT (op 18) wire-order
+   asymmetry (TraceToken precedes Reason, not appended; see
+   `erl_dist_protocol.md:941,949`). The discipline correction
+   is in `docs/stewardship/test-discipline.md`. The remaining
+   question is whether to land oracle scenarios for these
+   two specifically. OTP 24+ supersedes EXIT_TT / EXIT2_TT
+   with PAYLOAD_EXIT / PAYLOAD_EXIT2 at the emitter, so a
+   real capture requires fabricating frames in the probe
+   (the SPAWN_REPLY scenarios are deferred for the same
+   reason). The audit-checklist entry in
+   `docs/upstream-footguns.md` plus the inline comments in
+   `connection.rs` are the current mitigation. Trigger: a
+   consumer needs reply-direction `_TT` decode against
+   bytes-from-OTP; lands alongside the SPAWN reply-side
+   probe fabrication when that work happens.
 
 ## Notes on design choices
 
