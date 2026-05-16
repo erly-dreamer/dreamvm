@@ -70,6 +70,25 @@ through the reconnect delay rather than returning `Timeout`
 immediately. Plus a major: M1 fan_out ordering. Tests: 20+
 lifecycle scenarios, 2 `#[ignore]`-gated realotp.
 
+Post-chunk sweep landed four follow-ons:
+`rizer-otp-harness` gained `MockAdapter::closing()` for
+pool-style consumers that drive owned adapters via `poll`
+without ever calling `send` (the existing `dropping_after_send`
+predicates the close on a prior send); `rizer-dist-pool`'s
+local `ClosingAdapter` workaround was retired in favour of it.
+`rizer-symbols::NodeName` gained `PartialOrd + Ord`
+(lexicographic on the `name@host` text); a five-site sweep
+across `rizer-dist-pool` (1) and `rizer-cluster-strategy` (4,
+one prod + three test) replaced ad-hoc `sort_by_key(|n|
+n.as_str())` with `sort()`. `rand = "0.9"` promoted to
+`[workspace.dependencies]` on the third-consumer threshold
+(`rizer-cookie`, `rizer-erldist`, `rizer-dist-pool`).
+Scope-doc tightening on `rizer-dist-pool`: the two spec
+ambiguities the buildout + review surfaced
+(`ReconnectGaveUp.attempts` counting the initial connect;
+`get_or_connect` spin-ticking through Reconnecting delays)
+are now documented as canonical rather than implicit.
+
 ## Up next
 
 ### Foundation buildout, Waves 2-5
