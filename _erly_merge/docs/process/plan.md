@@ -34,45 +34,39 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Wave 2 kickoff.** Wave 1 done; post-Wave-1 retrospective
-sweep landed (see *Last completed*). Wave 2 ships the anchor
-+ pool primitives: `rizer-companion-beams` (bundled `.beam`
-deployment for peer-side `rizer_companion`; layer 2),
-`rizer-anchor` (depends on `-beams` for peer-side code
-distribution), `rizer-dist-pool` (generic over `Adapter`;
-sequential at v0.1, parallel earned by benchmark),
-`rizer-cluster-strategy`, plus the widened `rizer-cluster`
+**Wave 2 in progress.** `rizer-companion-beams` ready (see
+*Last completed*); next chunk is `rizer-cluster-strategy`
+(pure types -- smallest remaining Wave 2 piece, no peer-side
+dependency, single-commit buildout). After that:
+`rizer-anchor` (consumes `rizer-companion-beams` for the
+peer-side code-distribution path; ADR 0017 lifecycle-single-
+crate per CLAUDE.md), `rizer-dist-pool` (sequential at v0.1,
+parallel earned by benchmark), and the widened `rizer-cluster`
 (`ets::first_keys` + Session-level codec delegation).
-**Recommended first chunk:** `rizer-companion-beams` --
-smallest, foundational (only `rizer-symbols`), unblocks
-anchor + cluster, forces the `gen-companion-beams` /
-`check-companion-beams` xtask infrastructure to land
-alongside. `rizer-cluster-strategy` (pure types) is the
-alternative if the xtask scaffolding waits. Either ships as
-a single-commit buildout per `feedback_single_commit_buildout`.
 
 ## Last completed
 
-**Post-Wave-1 retrospective sweep.** Multi-front cleanup
-after the original Wave-1 "done" claim. Real bugs found and
-fixed: `NodeName::parse` panic on long node names, `erpc_call*`
-and `erpc_cast` wire-shape options drifted from OTP (BIF
-strips local-control options before the wire per
-`dist.c:5959`), `health_check` Tag was a bare ref instead of
-`[alias|Mref]`, `result_ref_index` was write-only dead state.
-Probes gained capture sanity checks. `rizer-cover` rolled back
-from `ready` to `anticipated` (ADR-0005 violation: scope-doc
-widening landed but no code followed). New ADR 0022
-established the two-constructor pattern for client-style
-crates (standalone vs Node-bound); pattern propagated to
-`rizer-rpc` and 15 phase-9.5 `-live` wrappers. New
-`rizer-companion-beams` scope doc resolves the
-companion-deployment open question (bundled `.beam` matrix per
-peer-OTP-major); `peer-otp-range.md` gained the matrix policy.
-`test-discipline.md` and ADR 0008 gained the
-oracle-structural-assertion rule (every wire-shape field in
-the scope doc must be in the assertion, not just the
-convenient ones). Detail in `git log` since `ef819ff`.
+**`rizer-companion-beams` v0.1.** First Wave-2 chunk. Bundles
+the peer-side `rizer_companion` Erlang library as
+`include_bytes!()` constants -- one `.beam` per supported
+peer-OTP major (26 / 27 / 28). Layer 2 (depends on
+`rizer-symbols`, `rizer-beam-format`, `rizer-etf`; the two
+beam-format deps power the OnceLock-init vsn parse that
+defends against bundled-blob drift). New xtask infrastructure
+lands alongside: `gen-companion-beams` compiles the
+`companion/rizer_companion.erl` source against each matrix-
+row OTP via the mise registry; `check-companion-beams` is the
+idempotency gate, wired into `just preflight` after
+`check-layers`. Companion process implements the contract
+from `rizer-anchor.md` "Companion library contract": four
+RPCs (`install_anchor/2`, `update_anchor/2`, `ping_anchor/1`,
+`cleanup_anchor/1`) plus `version/0`, monitor-before-send for
+RPC liveness, catch-all in `anchor_loop` for mailbox hygiene,
+per-action 5s timeout with skip-on-failure. Fresh-eyes review
+found the original buildout shipped `.beam` blobs without
+committing the `.erl` source they were compiled from --
+addressed in the review-fix commit. Detail in `git log` since
+`4264536`.
 
 ## Up next
 
