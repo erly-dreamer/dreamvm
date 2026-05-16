@@ -1,6 +1,6 @@
 # rizer-erldist
 
-Status: anticipated (widened scope)
+Status: ready (v0.1)
 Release: v0.1
   - Wave 1 atom-cache: shipped (encode + decode + 3 oracle scenarios)
   - Wave 1 SPAWN family + typed handshake errors: shipped
@@ -68,9 +68,8 @@ today.
 - Differential oracle for handshake plus baseline control
   messages.
 
-**Pending implementation (widened scope):**
+**Deferred (with engineering reason):**
 
-- Concurrent in-flight RPC interleaving test.
 - SPAWN reply-side oracle scenarios (`spawn_reply_success`,
   `spawn_reply_error`): would require the probe to fabricate
   SPAWN_REPLY frames in response to OTP's SPAWN_REQUEST.

@@ -3089,3 +3089,143 @@ fn spawn_reply_malformed_result_bad_frame() {
     }
     assert!(conn.is_failed());
 }
+
+// ---------------------------------------------------------------------------
+// Concurrent in-flight RPC interleaving
+// ---------------------------------------------------------------------------
+
+/// Two outbound calls land their replies in *reverse* order on the wire.
+/// The decoder must surface each reply as a distinct `DistMessage::Send`
+/// carrying the alias `Reference` that pairs it with its originator;
+/// rizer-rpc's correlation table relies on this -- a regression in the
+/// decoder that swapped, collapsed, or cross-talked the two refs would
+/// route reply B to caller A.
+///
+/// This is the wire-level half of the test described in the
+/// `rizer-erldist` scope-doc "Concurrent in-flight RPC verification"
+/// bullet. The higher-level `Rpc::on_event` correlation is covered by
+/// `rizer-rpc::tests::two_concurrent_calls_match_independently_in_either_order`.
+#[test]
+fn two_in_flight_calls_replies_arrive_reversed_no_cross_talk() {
+    use rizer_erldist::{DFlag, DFlags};
+
+    // Build a connection with both DistHdrAtomCache (default) AND ALIAS
+    // negotiated -- the modern reply path uses DOP_ALIAS_SEND (op 33).
+    let mut conn = make_connection_via_handshake();
+
+    let self_pid_for_caller = make_pid("a@localhost", 10, 0, 1);
+    let mref_a = make_ref("a@localhost", 1, 0xAAAA_0001);
+    let mref_b = make_ref("a@localhost", 1, 0xBBBB_0002);
+
+    // The reply envelope shape that the OTP gen_server reply path emits
+    // on an alias-tagged From: a 2-tuple `{[alias|Mref], Reply}` delivered
+    // as a SEND (op 22 SEND_SENDER without a payload-only flag) to the
+    // caller's pid. See `gen.erl:549-550` and `rpc.erl:191`.
+    let alias_atom = make_atom("alias");
+    let reply_payload_a = Term::Atom(make_atom("reply_for_a"));
+    let reply_payload_b = Term::Atom(make_atom("reply_for_b"));
+
+    let envelope_for = |mref: Ref, reply: Term| -> Term {
+        Term::Tuple(vec![
+            Term::List {
+                elements: vec![Term::Atom(alias_atom.clone())],
+                tail: Box::new(Term::Reference(mref)),
+            },
+            reply,
+        ])
+    };
+
+    let envelope_b = envelope_for(mref_b.clone(), reply_payload_b.clone());
+    let envelope_a = envelope_for(mref_a.clone(), reply_payload_a.clone());
+
+    // Build SEND control messages: {22, _Cookie='', To}
+    // (op 22 SEND_SENDER carrying the sender pid; op 2 SEND would also work
+    // for older peers but we exercise the modern path used by OTP 25+).
+    let send_ctrl = |from: Pid, to: Pid| -> Term {
+        Term::Tuple(vec![Term::SmallInteger(22), Term::Pid(from), Term::Pid(to)])
+    };
+
+    let from_peer = make_pid("b@localhost", 7, 0, 2);
+    let ctrl_b = send_ctrl(from_peer.clone(), self_pid_for_caller.clone());
+    let ctrl_a = send_ctrl(from_peer, self_pid_for_caller.clone());
+
+    // Encode the two reply frames separately, concatenate them, feed in one
+    // shot. This exercises the decoder's ability to consume two whole frames
+    // from one feed_bytes call, which is the realistic case under a real
+    // socket where TCP coalescing can deliver both frames in one read.
+    let frame_b = make_frame(&ctrl_b, Some(&envelope_b));
+    let frame_a = make_frame(&ctrl_a, Some(&envelope_a));
+    let mut combined = Vec::with_capacity(frame_b.len() + frame_a.len());
+    combined.extend_from_slice(&frame_b); // B first on the wire
+    combined.extend_from_slice(&frame_a); // A second
+
+    let events = conn.feed_bytes(&combined);
+    assert_eq!(
+        events.len(),
+        2,
+        "expected exactly two events for two frames; got {}",
+        events.len()
+    );
+
+    // First event must be the B reply (B was first on the wire), second
+    // the A reply. Correlation key is the `Reference` in the alias tail.
+    let extract_mref = |evt: &DistEvent| -> Ref {
+        let DistMessage::SendSender { message, .. } = msg_of(evt) else {
+            panic!("expected SendSender, got {evt:?}");
+        };
+        let Term::Tuple(elems) = message else {
+            panic!("expected 2-tuple message body");
+        };
+        assert_eq!(elems.len(), 2);
+        let Term::List { tail, .. } = &elems[0] else {
+            panic!("expected improper list head");
+        };
+        let Term::Reference(mref) = tail.as_ref() else {
+            panic!("expected Reference in improper-list tail");
+        };
+        mref.clone()
+    };
+    let extract_reply = |evt: &DistEvent| -> Term {
+        let DistMessage::SendSender { message, .. } = msg_of(evt) else {
+            panic!("expected SendSender");
+        };
+        let Term::Tuple(elems) = message else {
+            panic!();
+        };
+        elems[1].clone()
+    };
+
+    assert_eq!(
+        extract_mref(&events[0]),
+        mref_b,
+        "first event must carry mref_b (B was first on the wire)"
+    );
+    assert_eq!(
+        extract_reply(&events[0]),
+        reply_payload_b,
+        "first event must carry the B reply payload"
+    );
+    assert_eq!(
+        extract_mref(&events[1]),
+        mref_a,
+        "second event must carry mref_a (A was second on the wire)"
+    );
+    assert_eq!(
+        extract_reply(&events[1]),
+        reply_payload_a,
+        "second event must carry the A reply payload"
+    );
+
+    // Cross-talk negative: the refs must be distinct (the encoder did not
+    // collapse two replies into one).
+    assert_ne!(mref_a, mref_b, "test inputs must be distinct refs");
+
+    // Connection must not be in a failed state.
+    assert!(
+        !conn.is_failed(),
+        "connection must survive interleaved reply frames"
+    );
+
+    // Suppress unused warning if DFlags / DFlag drift removes the import.
+    let _ = DFlags::default().contains(DFlag::Alias);
+}

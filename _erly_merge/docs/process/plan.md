@@ -52,27 +52,30 @@ single-commit buildout per `feedback_single_commit_buildout`.
 
 ## Last completed
 
-**`rizer-rpc` widening.** Fifth and final Wave 1 chunk. Brought
-the RPC crate to its full declared surface: legacy verbs
-`call_with_gleader` / `block_call_with_gleader`, custom-target
-verbs `server_call` (raw `{self_pid, Msg}` 2-tuple, reply matched
-as `{ReplyWrapper, Node, Reply}`) and `gen_server_call`
-(`GenServerTarget::Named` / `Pid` discriminating `RegSend` vs
-`Send`), modern erpc verbs `erpc_call` / `erpc_call_with_options`
-/ `erpc_cast` routing through `SpawnRequest` with two-ref
-correlation (`spawn_index` + `result_ref_index`), and
-`cancel` with tombstone-preserving indices so late inbound
-replies are dropped silently. New types `GenServerTarget`,
-`ErpcOptions`, `ErpcReply`. `Rpc::new` widened to take
-`spawn_negotiated: bool`; `erpc_*` entry points fail-fast with
-`SpawnNotNegotiated` when false. Two new oracle scenarios
-(`rpc_server_call`, `erpc_call`). One review-fix commit:
-double-cancel was destroying the tombstone (late reply would
-resurrect as Ready); result_ref validation contract was
-documented but not enforced; result_ref_index leaked one
-HashMap entry per cancelled erpc call. 74 unit tests (from 43);
-scope-doc Status flipped to `ready (v0.1)`; both roadmap rows
-updated. Wave 1 done.
+**Wave 1 closeout.** Three protocol-stack widenings complete:
+`rizer-erldist` (the wire crate -- handshake events, post-
+handshake controls, atom-cache headers, SPAWN op family, _TT
+opcodes, full DistError taxonomy, concurrent in-flight reply
+interleaving test), `rizer-erldist-blocking` (the adapter --
+listener / acceptor surface, lifecycle events, backpressure
+hysteresis, pluggable ClockSource, send_blocking, health_check,
+DistConnectionStats, DistBlockingError + TimeoutStage), and
+`rizer-rpc` (the application-protocol crate -- legacy rex +
+custom-target + modern erpc paths, two-ref erpc correlation,
+idempotent cancel tombstone, result_ref validation, eight
+oracle scenarios). Three scope-doc Status flips landed; second-
+pass review surfaced one wire bug (`erpc_cast` was emitting the
+bare atom `no_reply` instead of OTP's `{reply, no}` tuple per
+`erpc.erl:1247-1248`), one panic path (`NodeName::parse` did
+not enforce OTP's 255-codepoint atom cap, so a long node name
+crashed downstream atom synthesis), and four scope-doc / API
+drifts (Rpc::new now takes `spawn_negotiated`, server_call /
+gen_server_call return `(PendingId, DistMessage)` not Result,
+erpc_call_with_options takes `&ErpcOptions`, public self_pid()
+accessor undocumented). All fixed; an `erpc_cast` oracle
+scenario added (8 scenarios total). by-design.md gained an
+entry explaining the deliberate `block_call` group-leader
+divergence from OTP.
 
 ## Up next
 
