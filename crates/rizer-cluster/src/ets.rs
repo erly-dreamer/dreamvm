@@ -3,6 +3,8 @@
 //! Wraps:
 //! - `ets:all/0` (list all ETS tables)
 //! - `ets:info/1` (full info proplist for a table)
+//! - `rizer_companion:ets_first_keys/2` (first N keys from a table;
+//!   requires the companion module to be loaded on the peer)
 //!
 //! Note: `ets:info/2` takes a single key. To avoid N round trips for N keys,
 //! this submodule calls `ets:info/1` (returns the full proplist) and
@@ -10,7 +12,8 @@
 //! wire interface at one round trip per `info` call regardless of how many
 //! keys are requested.
 //!
-//! Reference: `lib/stdlib/src/ets.erl::all/0`, `ets:info/1`.
+//! Reference: `lib/stdlib/src/ets.erl::all/0`, `ets:info/1`,
+//! `ets:first/1`, `ets:next/2`.
 
 use rizer_etf::Term;
 use rizer_rpc::{PendingId, Rpc};
@@ -399,9 +402,105 @@ fn apply_ets_info_key(
     Ok(())
 }
 
+/// Build a request for `rizer_companion:ets_first_keys/2`.
+///
+/// Returns `{ok, Keys}` from the companion, where `Keys` is a list of up to
+/// `max` keys collected in traversal order (`ets:first/1` + `ets:next/2`).
+/// Keys are returned as raw `Term` values since ETS keys are arbitrary terms.
+///
+/// # Companion requirement
+///
+/// The `rizer_companion` module must be loaded on the peer node before
+/// calling this verb. The [`Session::ets_first_keys`] ergonomics layer
+/// performs a `code:which/1` probe before issuing the call and surfaces
+/// [`ClusterError::CompanionRequired`] when the module is absent.
+///
+/// Reference: `rizer_companion:ets_first_keys/2` in
+/// `crates/rizer-companion-beams/companion/rizer_companion.erl`.
+pub fn first_keys(
+    rpc: &mut Rpc,
+    table: EtsTableRef,
+    max: usize,
+) -> Result<(PendingId, DistMessage, ReplyParser<Vec<Term>>), ClusterError> {
+    let module = known_atom("rizer_companion");
+    let func = known_atom("ets_first_keys");
+
+    // OTP integers are arbitrary precision; usize fits in u64 on 64-bit.
+    // Encode as SmallInteger if it fits (0..=255), Integer if it fits i32,
+    // otherwise BigInt. Standard Erlang term_to_binary shapes.
+    let max_term = usize_to_term(max);
+
+    let args = Term::List {
+        elements: vec![table.to_term(), max_term],
+        tail: Box::new(Term::Nil),
+    };
+    let (id, msg) = rpc.call(module, func, args);
+    let parser = ReplyParser::new(parse_first_keys);
+    Ok((id, msg, parser))
+}
+
+fn parse_first_keys(t: Term) -> Result<Vec<Term>, ReplyParseError> {
+    // Expected reply: `{ok, Keys}` where Keys is a proper list (or nil).
+    match t {
+        Term::Tuple(ref elems) if elems.len() == 2 => {
+            let tag = &elems[0];
+            let payload = &elems[1];
+            match tag {
+                Term::Atom(a) if a.as_str() == "ok" => {
+                    // Collect keys from the list term.
+                    let keys = match payload {
+                        Term::Nil => vec![],
+                        Term::List { elements, .. } => elements.clone(),
+                        other => {
+                            return Err(ReplyParseError::UnexpectedShape {
+                                context: "rizer_companion:ets_first_keys keys list",
+                                got: describe_term(other),
+                            });
+                        }
+                    };
+                    Ok(keys)
+                }
+                Term::Atom(a) if a.as_str() == "error" => {
+                    // `{error, Reason}`: surface as UnexpectedShape with context
+                    // so the caller can see the reason in the Display chain.
+                    Err(ReplyParseError::UnexpectedShape {
+                        context: "rizer_companion:ets_first_keys",
+                        got: describe_term(payload),
+                    })
+                }
+                other => Err(ReplyParseError::UnexpectedShape {
+                    context: "rizer_companion:ets_first_keys reply tag",
+                    got: describe_term(other),
+                }),
+            }
+        }
+        other => Err(ReplyParseError::UnexpectedShape {
+            context: "rizer_companion:ets_first_keys reply",
+            got: describe_term(&other),
+        }),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------
+
+/// Encode a `usize` as the appropriate ETF integer term.
+fn usize_to_term(n: usize) -> Term {
+    if n <= 255 {
+        Term::SmallInteger(n as u8)
+    } else if n <= i32::MAX as usize {
+        Term::Integer(n as i32)
+    } else {
+        // For very large values (> i32::MAX), encode as BigInt. In practice
+        // callers are expected to supply reasonable max counts.
+        use rizer_etf::{BigInt, Sign};
+        Term::BigInt(BigInt {
+            sign: Sign::Positive,
+            digits: (n as u64).to_le_bytes().into_iter().collect(),
+        })
+    }
+}
 
 fn known_atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).expect("statically-known atom fits the OTP cap")

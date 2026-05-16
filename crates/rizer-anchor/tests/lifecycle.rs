@@ -44,8 +44,8 @@ fn install_replies(anchor_pid: Pid) -> Vec<Term> {
         charlist("27"),
         // code:load_binary -> {module, rizer_companion}
         Term::Tuple(vec![atom_term("module"), atom_term("rizer_companion")]),
-        // rizer_companion:version/0 -> 1
-        Term::SmallInteger(1),
+        // rizer_companion:version/0 -> 2
+        Term::SmallInteger(2),
         // rizer_companion:install_anchor/2 -> {ok, Pid}
         ok_reply(Term::Pid(anchor_pid)),
     ]
@@ -138,7 +138,7 @@ fn full_lifecycle_sends_correct_rpcs() {
         // install: 4 replies
         charlist("27"),
         Term::Tuple(vec![atom_term("module"), atom_term("rizer_companion")]),
-        Term::SmallInteger(1),
+        Term::SmallInteger(2),
         ok_reply(Term::Pid(pid.clone())),
         // ping -> pong
         atom_term("pong"),

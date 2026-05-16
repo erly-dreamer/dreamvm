@@ -24,6 +24,8 @@ rizer-rpc = { path = "../rizer-rpc" }
 rizer-app-runtime = { path = "../rizer-app-runtime" }
 rizer-process-info = { path = "../rizer-process-info" }
 rizer-system-info = { path = "../rizer-system-info" }
+rizer-net-kernel = { path = "../rizer-net-kernel" }
+rizer-global = { path = "../rizer-global" }
 
 [dev-dependencies]
 # Test dependencies used by the realotp integration test and the unit-test
@@ -35,3 +37,4 @@ rizer-rpc = { path = "../rizer-rpc" }
 rizer-epmd-blocking = { path = "../rizer-epmd-blocking" }
 rizer-symbols = { path = "../rizer-symbols" }
 rizer-otp-harness = { path = "../rizer-otp-harness", features = ["mock"] }
+rizer-companion-beams = { path = "../rizer-companion-beams" }

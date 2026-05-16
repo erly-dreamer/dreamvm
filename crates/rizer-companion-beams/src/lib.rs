@@ -37,7 +37,7 @@ const BEAM_OTP_28: &[u8] = include_bytes!("../beams/rizer_companion_otp28.beam")
 /// The `vsn` attribute inside every bundled `.beam` must equal this value;
 /// the `xtask check-companion-beams` gate asserts agreement at CI time.
 /// A mismatch between this constant and a bundled blob is a packaging bug.
-pub const COMPANION_PROTOCOL_VSN: u32 = 1;
+pub const COMPANION_PROTOCOL_VSN: u32 = 2;
 
 /// One supported peer-OTP major version paired with the `.beam` blob
 /// compiled against it.

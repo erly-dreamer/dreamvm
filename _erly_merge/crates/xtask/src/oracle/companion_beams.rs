@@ -25,7 +25,7 @@ const CACHE_FILE_REL: &str = "../../target/xtask-cache/check-companion-beams.dig
 /// `rizer_companion_beams::COMPANION_PROTOCOL_VSN` and the
 /// `-vsn(N)` attribute inside `rizer_companion.erl`. Bumping any of
 /// the three is a coordinated change.
-const EXPECTED_VSN: u32 = 1;
+const EXPECTED_VSN: u32 = 2;
 
 /// One row of the supported-peer-OTP matrix. Bumping the range is a
 /// deliberate stewardship change (see

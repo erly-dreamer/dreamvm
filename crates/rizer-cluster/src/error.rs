@@ -8,6 +8,8 @@
 
 use std::fmt;
 
+use rizer_global::GlobalError;
+use rizer_net_kernel::NetKernelError;
 use rizer_rpc::RpcEncodeError;
 
 /// A lightweight printable summary of an unexpected ETF term.
@@ -141,6 +143,16 @@ pub enum ClusterError {
         /// The underlying encode error.
         source: RpcEncodeError,
     },
+    /// A companion-library module is required for this verb but was not found
+    /// on the peer node.
+    ///
+    /// The `module` field names the absent module (e.g. `rizer_companion`).
+    /// Load the companion via `rizer-anchor` before calling companion-backed
+    /// verbs.
+    CompanionRequired {
+        /// The atom name of the absent companion module.
+        module: rizer_symbols::Atom,
+    },
 }
 
 impl fmt::Display for ClusterError {
@@ -152,6 +164,13 @@ impl fmt::Display for ClusterError {
             Self::Encode { source } => {
                 write!(f, "RPC encode failed: {source}")
             }
+            Self::CompanionRequired { module } => {
+                write!(
+                    f,
+                    "companion module `{}` is not loaded on the peer node",
+                    module.as_str()
+                )
+            }
         }
     }
 }
@@ -160,7 +179,7 @@ impl std::error::Error for ClusterError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Encode { source } => Some(source),
-            Self::InvalidArgument { .. } => None,
+            Self::InvalidArgument { .. } | Self::CompanionRequired { .. } => None,
         }
     }
 }
@@ -199,6 +218,16 @@ pub enum ReplyParseError {
         /// Human-readable description of the field that failed to decode.
         context: &'static str,
     },
+    /// The `net_kernel` codec rejected the reply.
+    ///
+    /// Wraps `NetKernelError` from the `rizer-net-kernel` sans-io codec so
+    /// the typed source is preserved and the caller can inspect or downcast.
+    NetKernel(NetKernelError),
+    /// The `global` codec rejected the reply.
+    ///
+    /// Wraps `GlobalError` from the `rizer-global` sans-io codec so the
+    /// typed source is preserved and the caller can inspect or downcast.
+    Global(GlobalError),
 }
 
 impl fmt::Display for ReplyParseError {
@@ -213,6 +242,8 @@ impl fmt::Display for ReplyParseError {
             Self::EncodingMismatch { context } => {
                 write!(f, "encoding mismatch in {context}: expected valid UTF-8")
             }
+            Self::NetKernel(e) => write!(f, "net_kernel codec error: {e}"),
+            Self::Global(e) => write!(f, "global codec error: {e}"),
         }
     }
 }
@@ -221,8 +252,22 @@ impl std::error::Error for ReplyParseError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::BadAtomConstruction { source } => Some(source),
+            Self::NetKernel(e) => Some(e),
+            Self::Global(e) => Some(e),
             _ => None,
         }
+    }
+}
+
+impl From<NetKernelError> for ReplyParseError {
+    fn from(e: NetKernelError) -> Self {
+        ReplyParseError::NetKernel(e)
+    }
+}
+
+impl From<GlobalError> for ReplyParseError {
+    fn from(e: GlobalError) -> Self {
+        ReplyParseError::Global(e)
     }
 }
 

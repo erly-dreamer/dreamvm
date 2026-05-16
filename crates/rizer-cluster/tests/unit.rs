@@ -24,6 +24,20 @@ use rizer_rpc::{LocalCaller, Rpc};
 use rizer_symbols::{Atom, NodeName, Pid, Ref};
 
 // ---------------------------------------------------------------------------
+// Helper for ReplyParseError codec variants
+// ---------------------------------------------------------------------------
+
+#[allow(dead_code)]
+fn is_net_kernel_error(e: &ReplyParseError) -> bool {
+    matches!(e, ReplyParseError::NetKernel(_))
+}
+
+#[allow(dead_code)]
+fn is_global_error(e: &ReplyParseError) -> bool {
+    matches!(e, ReplyParseError::Global(_))
+}
+
+// ---------------------------------------------------------------------------
 // Test helpers
 // ---------------------------------------------------------------------------
 
@@ -1025,5 +1039,359 @@ mod drive_loop_routing {
             matches!(result, Err(SessionError::NodeDown)),
             "expected SessionError::NodeDown after channel closure, got {result:?}"
         );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ets::first_keys parser unit tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn ets_first_keys_parser_happy_path() {
+    let mut rpc = test_rpc();
+    let table = EtsTableRef::Name(atom("my_table"));
+    let (_, _, parser) = rizer_cluster::ets::first_keys(&mut rpc, table, 3).expect("first_keys");
+
+    // {ok, [key1, key2]}
+    let reply = Term::Tuple(vec![
+        Term::Atom(atom("ok")),
+        make_list(vec![Term::Atom(atom("key1")), Term::Atom(atom("key2"))]),
+    ]);
+    let keys = parser.parse(reply).expect("parse ok");
+    assert_eq!(keys.len(), 2);
+    assert!(matches!(&keys[0], Term::Atom(a) if a.as_str() == "key1"));
+    assert!(matches!(&keys[1], Term::Atom(a) if a.as_str() == "key2"));
+}
+
+#[test]
+fn ets_first_keys_parser_empty_list() {
+    let mut rpc = test_rpc();
+    let table = EtsTableRef::Name(atom("empty"));
+    let (_, _, parser) = rizer_cluster::ets::first_keys(&mut rpc, table, 10).expect("first_keys");
+
+    // {ok, []}
+    let reply = Term::Tuple(vec![Term::Atom(atom("ok")), Term::Nil]);
+    let keys = parser.parse(reply).expect("parse empty");
+    assert!(keys.is_empty());
+}
+
+#[test]
+fn ets_first_keys_parser_error_tuple() {
+    let mut rpc = test_rpc();
+    let table = EtsTableRef::Name(atom("gone"));
+    let (_, _, parser) = rizer_cluster::ets::first_keys(&mut rpc, table, 5).expect("first_keys");
+
+    // {error, badarg}
+    let reply = Term::Tuple(vec![Term::Atom(atom("error")), Term::Atom(atom("badarg"))]);
+    let err = parser.parse(reply).expect_err("error tuple should fail");
+    assert!(
+        matches!(
+            err,
+            ReplyParseError::UnexpectedShape {
+                context: "rizer_companion:ets_first_keys",
+                ..
+            }
+        ),
+        "got: {err:?}"
+    );
+}
+
+#[test]
+fn ets_first_keys_parser_malformed_shape() {
+    let mut rpc = test_rpc();
+    let table = EtsTableRef::Name(atom("tab"));
+    let (_, _, parser) = rizer_cluster::ets::first_keys(&mut rpc, table, 2).expect("first_keys");
+
+    // Just an atom (not a tuple)
+    let reply = Term::Atom(atom("weird"));
+    let err = parser
+        .parse(reply)
+        .expect_err("malformed reply should fail");
+    assert!(
+        matches!(
+            err,
+            ReplyParseError::UnexpectedShape {
+                context: "rizer_companion:ets_first_keys reply",
+                ..
+            }
+        ),
+        "got: {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Session codec delegation tests via MockAdapter
+// ---------------------------------------------------------------------------
+
+mod session_codec_delegation {
+    use rizer_cluster::{ReplyParseError, Session, SessionError};
+    use rizer_etf::Term;
+    use rizer_net_kernel::StartedKind;
+    use rizer_otp_harness::mock::{MockAdapter, atom_term};
+    use rizer_rpc::{LocalCaller, Rpc};
+    use rizer_symbols::{Atom, NodeName, Pid};
+    use std::time::Duration;
+
+    fn test_rpc() -> Rpc {
+        let caller = LocalCaller {
+            node: NodeName::parse("rizer@host").expect("valid node name"),
+            creation: 7,
+        };
+        Rpc::new(caller, false).expect("creation is non-zero")
+    }
+
+    fn atom(s: &str) -> Atom {
+        Atom::from_utf8(s.as_bytes()).expect("test atom")
+    }
+
+    fn make_list(items: Vec<Term>) -> Term {
+        if items.is_empty() {
+            Term::Nil
+        } else {
+            Term::List {
+                elements: items,
+                tail: Box::new(Term::Nil),
+            }
+        }
+    }
+
+    fn make_pid() -> Pid {
+        Pid::new(atom("rizer@host"), 1, 0, 1)
+    }
+
+    // -----------------------------------------------------------------------
+    // net_kernel_state
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn net_kernel_state_happy_path() {
+        let mut rpc = test_rpc();
+        // OTP reply: #{started => static, name => 'peer@host', name_type => static,
+        //              name_domain => longnames}
+        let reply = Term::Map(vec![
+            (atom_term("started"), atom_term("static")),
+            (atom_term("name"), atom_term("peer@host")),
+            (atom_term("name_type"), atom_term("static")),
+            (atom_term("name_domain"), atom_term("longnames")),
+        ]);
+        let (mut adapter, _sent) = MockAdapter::new(vec![reply]);
+        let mut session = Session::new(&mut rpc, &mut adapter);
+
+        let state = session
+            .net_kernel_state(Duration::from_secs(1))
+            .expect("net_kernel_state");
+        assert!(matches!(state.started, StartedKind::Static));
+        assert_eq!(state.name.as_ref().map(|a| a.as_str()), Some("peer@host"));
+    }
+
+    #[test]
+    fn net_kernel_state_malformed_surfaces_as_bad_reply_net_kernel_error() {
+        let mut rpc = test_rpc();
+        // Return a non-map term -- should surface as BadReply with NetKernel inner.
+        let reply = Term::Atom(atom("not_a_map"));
+        let (mut adapter, _sent) = MockAdapter::new(vec![reply]);
+        let mut session = Session::new(&mut rpc, &mut adapter);
+
+        let err = session
+            .net_kernel_state(Duration::from_secs(1))
+            .expect_err("should fail");
+        assert!(
+            matches!(
+                err,
+                SessionError::BadReply {
+                    reason: ReplyParseError::NetKernel(_)
+                }
+            ),
+            "got: {err:?}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // peer_node_name
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn peer_node_name_happy_path() {
+        let mut rpc = test_rpc();
+        let reply = atom_term("peer@remotehost");
+        let (mut adapter, _sent) = MockAdapter::new(vec![reply]);
+        let mut session = Session::new(&mut rpc, &mut adapter);
+
+        let name = session
+            .peer_node_name(Duration::from_secs(1))
+            .expect("peer_node_name");
+        assert_eq!(name.as_str(), "peer@remotehost");
+    }
+
+    // -----------------------------------------------------------------------
+    // net_ticktime
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn net_ticktime_happy_path() {
+        let mut rpc = test_rpc();
+        // OTP reply: 60 (SmallInteger)
+        let reply = Term::SmallInteger(60);
+        let (mut adapter, _sent) = MockAdapter::new(vec![reply]);
+        let mut session = Session::new(&mut rpc, &mut adapter);
+
+        let ticktime = session
+            .net_ticktime(Duration::from_secs(1))
+            .expect("net_ticktime");
+        assert!(
+            matches!(ticktime, rizer_net_kernel::NetTicktime::Seconds(60)),
+            "got: {ticktime:?}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // globally_registered_names
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn globally_registered_names_happy_path() {
+        let mut rpc = test_rpc();
+        // global:registered_names/0 returns a list of names (arbitrary terms).
+        let reply = make_list(vec![atom_term("my_service"), atom_term("other_service")]);
+        let (mut adapter, _sent) = MockAdapter::new(vec![reply]);
+        let mut session = Session::new(&mut rpc, &mut adapter);
+
+        let names = session
+            .globally_registered_names(Duration::from_secs(1))
+            .expect("globally_registered_names");
+        assert_eq!(names.len(), 2);
+        assert!(matches!(&names[0], Term::Atom(a) if a.as_str() == "my_service"));
+    }
+
+    // -----------------------------------------------------------------------
+    // whereis_globally
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn whereis_globally_found() {
+        let mut rpc = test_rpc();
+        let pid = make_pid();
+        let reply = Term::Pid(pid.clone());
+        let (mut adapter, _sent) = MockAdapter::new(vec![reply]);
+        let mut session = Session::new(&mut rpc, &mut adapter);
+
+        let result = session
+            .whereis_globally(atom_term("my_service"), Duration::from_secs(1))
+            .expect("whereis_globally");
+        assert!(result.is_some());
+        assert_eq!(result.unwrap(), pid);
+    }
+
+    #[test]
+    fn whereis_globally_not_found() {
+        let mut rpc = test_rpc();
+        // global:whereis_name returns `undefined` atom when not found.
+        let reply = atom_term("undefined");
+        let (mut adapter, _sent) = MockAdapter::new(vec![reply]);
+        let mut session = Session::new(&mut rpc, &mut adapter);
+
+        let result = session
+            .whereis_globally(atom_term("missing_service"), Duration::from_secs(1))
+            .expect("whereis_globally");
+        assert!(result.is_none());
+    }
+
+    #[test]
+    fn whereis_globally_malformed_surfaces_global_error() {
+        let mut rpc = test_rpc();
+        // Return an integer -- not a pid or atom.
+        let reply = Term::SmallInteger(42);
+        let (mut adapter, _sent) = MockAdapter::new(vec![reply]);
+        let mut session = Session::new(&mut rpc, &mut adapter);
+
+        let err = session
+            .whereis_globally(atom_term("svc"), Duration::from_secs(1))
+            .expect_err("should fail");
+        assert!(
+            matches!(
+                err,
+                SessionError::BadReply {
+                    reason: ReplyParseError::Global(_)
+                }
+            ),
+            "got: {err:?}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Session::probe_companion and Session::ets_first_keys integration
+// ---------------------------------------------------------------------------
+
+mod session_companion_tests {
+    use rizer_cluster::ets::EtsTableRef;
+    use rizer_cluster::{ClusterError, Session, SessionError};
+    use rizer_etf::Term;
+    use rizer_otp_harness::mock::{MockAdapter, atom_term};
+    use rizer_rpc::{LocalCaller, Rpc};
+    use rizer_symbols::{Atom, NodeName};
+    use std::time::Duration;
+
+    fn test_rpc() -> Rpc {
+        let caller = LocalCaller {
+            node: NodeName::parse("rizer@host").expect("valid node name"),
+            creation: 7,
+        };
+        Rpc::new(caller, false).expect("creation is non-zero")
+    }
+
+    fn atom(s: &str) -> Atom {
+        Atom::from_utf8(s.as_bytes()).expect("test atom")
+    }
+
+    fn make_list(items: Vec<Term>) -> Term {
+        if items.is_empty() {
+            Term::Nil
+        } else {
+            Term::List {
+                elements: items,
+                tail: Box::new(Term::Nil),
+            }
+        }
+    }
+
+    /// code:which(rizer_companion) -> `non_existing`: should surface
+    /// CompanionRequired.
+    #[test]
+    fn companion_not_found_surfaces_companion_required() {
+        let mut rpc = test_rpc();
+        // First reply: code:which -> non_existing
+        let (mut adapter, _sent) = MockAdapter::new(vec![atom_term("non_existing")]);
+        let mut session = Session::new(&mut rpc, &mut adapter);
+
+        let table = EtsTableRef::Name(atom("my_table"));
+        let err = session
+            .ets_first_keys(table, 10, Duration::from_secs(1))
+            .expect_err("should fail with CompanionRequired");
+        assert!(
+            matches!(
+                err,
+                SessionError::Cluster(ClusterError::CompanionRequired { .. })
+            ),
+            "got: {err:?}"
+        );
+    }
+
+    /// code:which -> binary path, then ets_first_keys -> {ok, [key1]}: happy
+    /// path through the probe + actual call.
+    #[test]
+    fn companion_found_then_ets_first_keys_succeeds() {
+        let mut rpc = test_rpc();
+        let beam_path = Term::Binary(b"/path/to/rizer_companion.beam".to_vec());
+        let ets_reply = Term::Tuple(vec![atom_term("ok"), make_list(vec![atom_term("key1")])]);
+        let (mut adapter, _sent) = MockAdapter::new(vec![beam_path, ets_reply]);
+        let mut session = Session::new(&mut rpc, &mut adapter);
+
+        let table = EtsTableRef::Name(atom("my_table"));
+        let keys = session
+            .ets_first_keys(table, 10, Duration::from_secs(1))
+            .expect("ets_first_keys");
+        assert_eq!(keys.len(), 1);
+        assert!(matches!(&keys[0], Term::Atom(a) if a.as_str() == "key1"));
     }
 }

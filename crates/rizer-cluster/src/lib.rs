@@ -379,4 +379,247 @@ impl<'a, A: Adapter> Session<'a, A> {
         let (id, msg, parser) = system::nodes(self.rpc).map_err(SessionError::Cluster)?;
         self.drive(id, msg, parser, timeout)
     }
+
+    // -------------------------------------------------------------------
+    // ets companion verbs
+    // -------------------------------------------------------------------
+
+    /// Call `rizer_companion:ets_first_keys/2` to retrieve up to `max` keys
+    /// from `table` in traversal order.
+    ///
+    /// Requires the `rizer_companion` module to be loaded on the peer node
+    /// (e.g. via `rizer-anchor`). Probes with `code:which(rizer_companion)`
+    /// first; surfaces [`ClusterError::CompanionRequired`] when the module
+    /// is absent.
+    ///
+    /// Keys are returned as raw `Term` values because ETS keys are arbitrary
+    /// Erlang terms.
+    pub fn ets_first_keys(
+        &mut self,
+        table: ets::EtsTableRef,
+        max: usize,
+        timeout: Duration,
+    ) -> Result<Vec<rizer_etf::Term>, SessionError<A::Error>> {
+        self.probe_companion(companion_atom(), timeout)?;
+        let (id, msg, parser) =
+            ets::first_keys(self.rpc, table, max).map_err(SessionError::Cluster)?;
+        self.drive(id, msg, parser, timeout)
+    }
+
+    // -------------------------------------------------------------------
+    // net_kernel codec delegation
+    // -------------------------------------------------------------------
+
+    /// Call `net_kernel:get_state/0` and decode the distribution state map.
+    pub fn net_kernel_state(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<rizer_net_kernel::DistState, SessionError<A::Error>> {
+        let env = rizer_net_kernel::encode_get_state_call();
+        self.drive_codec(
+            env.module,
+            env.function,
+            env.args,
+            env.label,
+            |t, label| rizer_net_kernel::parse_get_state_reply(t, label).map_err(Into::into),
+            timeout,
+        )
+    }
+
+    /// Call `net_kernel:nodename/0` and return the peer's node name atom.
+    pub fn peer_node_name(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<rizer_symbols::Atom, SessionError<A::Error>> {
+        let env = rizer_net_kernel::encode_nodename_call();
+        self.drive_codec(
+            env.module,
+            env.function,
+            env.args,
+            env.label,
+            |t, label| rizer_net_kernel::parse_nodename_reply(t, label).map_err(Into::into),
+            timeout,
+        )
+    }
+
+    /// Call `net_kernel:get_net_ticktime/0` and return the tick-time setting.
+    pub fn net_ticktime(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<rizer_net_kernel::NetTicktime, SessionError<A::Error>> {
+        let env = rizer_net_kernel::encode_get_net_ticktime_call();
+        self.drive_codec(
+            env.module,
+            env.function,
+            env.args,
+            env.label,
+            |t, label| rizer_net_kernel::parse_get_net_ticktime_reply(t, label).map_err(Into::into),
+            timeout,
+        )
+    }
+
+    // -------------------------------------------------------------------
+    // global codec delegation
+    // -------------------------------------------------------------------
+
+    /// Call `global:registered_names/0` and return the list of globally
+    /// registered names as raw terms.
+    pub fn globally_registered_names(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<Vec<rizer_etf::Term>, SessionError<A::Error>> {
+        let env = rizer_global::encode_registered_names_call();
+        self.drive_codec(
+            env.module,
+            env.function,
+            env.args,
+            env.label,
+            |t, label| rizer_global::parse_registered_names_reply(t, label).map_err(Into::into),
+            timeout,
+        )
+    }
+
+    /// Call `global:whereis_name(name)` and return the registered pid if found.
+    pub fn whereis_globally(
+        &mut self,
+        name: rizer_etf::Term,
+        timeout: Duration,
+    ) -> Result<Option<rizer_symbols::Pid>, SessionError<A::Error>> {
+        let env = rizer_global::encode_whereis_name_call(name);
+        self.drive_codec(
+            env.module,
+            env.function,
+            env.args,
+            env.label,
+            |t, label| rizer_global::parse_whereis_name_reply(t, label).map_err(Into::into),
+            timeout,
+        )
+    }
+
+    // -------------------------------------------------------------------
+    // Private helpers
+    // -------------------------------------------------------------------
+
+    /// Probe that a companion module is loaded on the peer node.
+    ///
+    /// Issues `code:which(module)` and returns `Ok(())` when the peer has the
+    /// module loaded. Returns `Err(SessionError::Cluster(CompanionRequired))`
+    /// when `code:which` replies `non_existing`.
+    fn probe_companion(
+        &mut self,
+        module: rizer_symbols::Atom,
+        timeout: Duration,
+    ) -> Result<(), SessionError<A::Error>> {
+        let code = known_atom("code");
+        let which = known_atom("which");
+        let args = rizer_etf::Term::List {
+            elements: vec![rizer_etf::Term::Atom(module.clone())],
+            tail: Box::new(rizer_etf::Term::Nil),
+        };
+        let (id, msg) = self.rpc.call(code, which, args);
+        self.adapter.send(msg).map_err(SessionError::Adapter)?;
+
+        let deadline = Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(SessionError::Timeout);
+            }
+            let events = self
+                .adapter
+                .poll(remaining.min(Duration::from_millis(200)))
+                .map_err(SessionError::Adapter)?;
+            for event in &events {
+                self.rpc.on_event(event);
+            }
+            match self.rpc.poll(id) {
+                Status::Ready(reply) => {
+                    match reply {
+                        // A binary path means the module is loaded.
+                        rizer_etf::Term::Binary(_) => return Ok(()),
+                        // `non_existing` atom: module not on peer.
+                        rizer_etf::Term::Atom(ref a) if a.as_str() == "non_existing" => {
+                            return Err(SessionError::Cluster(ClusterError::CompanionRequired {
+                                module,
+                            }));
+                        }
+                        // Also handle `{badrpc, ...}` gracefully.
+                        other => {
+                            return Err(SessionError::BadReply {
+                                reason: ReplyParseError::UnexpectedShape {
+                                    context: "code:which reply",
+                                    got: error::describe_term(&other),
+                                },
+                            });
+                        }
+                    }
+                }
+                Status::Pending => {
+                    if Instant::now() >= deadline {
+                        return Err(SessionError::Timeout);
+                    }
+                }
+                Status::Unknown => return Err(SessionError::NodeDown),
+            }
+        }
+    }
+
+    /// Drive a codec-delegated RPC call.
+    ///
+    /// Takes the envelope fields unpacked from either `rizer_net_kernel::RpcEnvelope`
+    /// or `rizer_global::RpcEnvelope` (both have the same shape; this avoids
+    /// a public `CodecEnv` type). The `parse` closure receives the raw reply
+    /// term and the call label and must return `Result<T, ReplyParseError>`.
+    fn drive_codec<T, F>(
+        &mut self,
+        module: rizer_symbols::Atom,
+        function: rizer_symbols::Atom,
+        args: rizer_etf::Term,
+        label: &'static str,
+        parse: F,
+        timeout: Duration,
+    ) -> Result<T, SessionError<A::Error>>
+    where
+        F: FnOnce(rizer_etf::Term, &'static str) -> Result<T, ReplyParseError>,
+    {
+        let (id, msg) = self.rpc.call(module, function, args);
+        self.adapter.send(msg).map_err(SessionError::Adapter)?;
+
+        let deadline = Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(SessionError::Timeout);
+            }
+            let events = self
+                .adapter
+                .poll(remaining.min(Duration::from_millis(200)))
+                .map_err(SessionError::Adapter)?;
+            for event in &events {
+                self.rpc.on_event(event);
+            }
+            match self.rpc.poll(id) {
+                Status::Ready(reply) => {
+                    if let Some(reason) = parsers::is_badrpc(&reply) {
+                        return Err(SessionError::BadRpc(reason));
+                    }
+                    return parse(reply, label).map_err(|reason| SessionError::BadReply { reason });
+                }
+                Status::Pending => {
+                    if Instant::now() >= deadline {
+                        return Err(SessionError::Timeout);
+                    }
+                }
+                Status::Unknown => return Err(SessionError::NodeDown),
+            }
+        }
+    }
+}
+
+fn known_atom(s: &str) -> rizer_symbols::Atom {
+    rizer_symbols::Atom::from_utf8(s.as_bytes()).expect("statically-known atom fits the OTP cap")
+}
+
+fn companion_atom() -> rizer_symbols::Atom {
+    known_atom("rizer_companion")
 }

@@ -24,12 +24,77 @@ use rizer_cluster::{
     system::{StatisticsKey, SystemInfoKey},
 };
 use rizer_erldist_blocking::connect;
+use rizer_etf::Term;
 use rizer_otp_harness::{OtpFixture, OtpNodeSpec};
-use rizer_rpc::{LocalCaller, Rpc};
+use rizer_rpc::{LocalCaller, Rpc, Status};
 use rizer_symbols::Atom;
 
 fn atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).expect("test atom fits the OTP cap")
+}
+
+/// Load `rizer_companion` onto the peer node via `code:load_binary/3`.
+///
+/// Issues the RPC directly (no anchor machinery) so the realotp tests for
+/// companion-backed verbs can share the same fixture as the core verb tests.
+fn load_companion_on_peer(
+    conn: &mut rizer_erldist_blocking::DistConnection,
+    rpc: &mut Rpc,
+    otp_major: u32,
+    timeout: Duration,
+) {
+    let beam = rizer_companion_beams::all()
+        .iter()
+        .find(|b| b.otp_major == otp_major)
+        .unwrap_or_else(|| panic!("no companion beam for OTP {otp_major}"));
+
+    let module = atom("code");
+    let func = atom("load_binary");
+    let companion_module = atom("rizer_companion");
+    let filename = Term::List {
+        elements: b"rizer_companion.beam"
+            .iter()
+            .map(|&b| Term::SmallInteger(b))
+            .collect(),
+        tail: Box::new(Term::Nil),
+    };
+    let args = Term::List {
+        elements: vec![
+            Term::Atom(companion_module),
+            filename,
+            Term::Binary(beam.bytes.to_vec()),
+        ],
+        tail: Box::new(Term::Nil),
+    };
+
+    let (id, msg) = rpc.call(module, func, args);
+    conn.send(msg).expect("send load_binary");
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "timeout waiting for load_binary reply"
+        );
+        let events = conn
+            .poll(remaining.min(Duration::from_millis(200)))
+            .expect("poll");
+        for event in &events {
+            rpc.on_event(event);
+        }
+        if let Status::Ready(reply) = rpc.poll(id) {
+            // {module, rizer_companion} is the success shape.
+            match reply {
+                Term::Tuple(ref elems)
+                    if elems.len() == 2
+                        && matches!(&elems[0], Term::Atom(a) if a.as_str() == "module") =>
+                {
+                    return;
+                }
+                other => panic!("unexpected load_binary reply: {other:?}"),
+            }
+        }
+    }
 }
 
 /// Walk every v0.1 cluster verb against a real OTP node.
@@ -216,5 +281,172 @@ fn cluster_verbs_against_real_otp() {
     assert!(
         !tree.children.is_empty(),
         "kernel_sup should have at least one child"
+    );
+}
+
+/// Walk the codec-delegated Session methods against a real OTP node.
+///
+/// Tests `net_kernel_state`, `peer_node_name`, `net_ticktime`,
+/// `globally_registered_names`, and `whereis_globally`. No companion needed.
+#[test]
+#[ignore]
+fn codec_delegated_session_verbs_against_real_otp() {
+    let fixture = match OtpFixture::start(&OtpNodeSpec::new("clustercodec")) {
+        Some(f) => f,
+        None => return,
+    };
+
+    let local = fixture.local_identity("rizer_codec");
+    let local_node = local.node_name.clone();
+    let peer = fixture.peer_node_name();
+    let opts = fixture.connect_options();
+
+    let mut conn = match connect(&local, &peer, fixture.cookie(), &opts) {
+        Ok(c) => c,
+        Err(e) => panic!("connect failed: {e}"),
+    };
+
+    let local_caller = LocalCaller {
+        node: local_node,
+        creation: 1,
+    };
+    let mut rpc = Rpc::new(local_caller, false).expect("Rpc::new");
+    let timeout = Duration::from_secs(5);
+    let mut session = Session::new(&mut rpc, &mut conn);
+
+    // net_kernel:get_state/0 -- distribution is running on the fixture.
+    let state = session.net_kernel_state(timeout).expect("net_kernel_state");
+    assert!(
+        !matches!(state.started, rizer_net_kernel::StartedKind::No),
+        "fixture dist should be started, got: {:?}",
+        state.started
+    );
+
+    // net_kernel:nodename/0 -- should return the peer's atom node name.
+    let node_name = session.peer_node_name(timeout).expect("peer_node_name");
+    let node_str = node_name.as_str();
+    assert!(
+        node_str.contains('@'),
+        "node name should contain '@', got: {node_str}"
+    );
+
+    // net_kernel:get_net_ticktime/0 -- the default OTP ticktime is 60 seconds.
+    let ticktime = session.net_ticktime(timeout).expect("net_ticktime");
+    assert!(
+        matches!(
+            ticktime,
+            rizer_net_kernel::NetTicktime::Seconds(_)
+                | rizer_net_kernel::NetTicktime::ChangingTo(_)
+        ),
+        "ticktime should be Seconds or ChangingTo, got: {ticktime:?}"
+    );
+
+    // global:registered_names/0 -- the result may be empty; we only assert the
+    // call succeeds and returns a list.
+    let _names = session
+        .globally_registered_names(timeout)
+        .expect("globally_registered_names");
+
+    // global:whereis_name(init) -- `init` is not a globally-registered name
+    // in a vanilla OTP node; should return None.
+    let pid = session
+        .whereis_globally(Term::Atom(atom("init")), timeout)
+        .expect("whereis_globally");
+    // We don't assert the specific value (None vs Some) because `init` might
+    // be registered globally in some fixture configurations. Just assert the
+    // call succeeds.
+    let _ = pid;
+}
+
+/// Test `ets_first_keys` against a real OTP node with the companion loaded.
+///
+/// Loads `rizer_companion` via `code:load_binary/3`, then calls
+/// `ets_first_keys` on a known named ETS table that OTP always has
+/// (the `ac_tab` table from `application_controller`).
+#[test]
+#[ignore]
+fn ets_first_keys_against_real_otp_with_companion() {
+    let fixture = match OtpFixture::start(&OtpNodeSpec::new("clusterfirstkeys")) {
+        Some(f) => f,
+        None => return,
+    };
+
+    let local = fixture.local_identity("rizer_fk");
+    let local_node = local.node_name.clone();
+    let peer = fixture.peer_node_name();
+    let opts = fixture.connect_options();
+
+    let mut conn = match connect(&local, &peer, fixture.cookie(), &opts) {
+        Ok(c) => c,
+        Err(e) => panic!("connect failed: {e}"),
+    };
+
+    let local_caller = LocalCaller {
+        node: local_node,
+        creation: 1,
+    };
+    let mut rpc = Rpc::new(local_caller, false).expect("Rpc::new");
+    let timeout = Duration::from_secs(5);
+
+    // Determine the peer OTP major via system_info(otp_release).
+    let otp_major = {
+        let otp_release_atom = atom("otp_release");
+        let args = Term::List {
+            elements: vec![Term::Atom(otp_release_atom)],
+            tail: Box::new(Term::Nil),
+        };
+        let (id, msg) = rpc.call(atom("erlang"), atom("system_info"), args);
+        conn.send(msg).expect("send");
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let rem = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(!rem.is_zero(), "timeout getting otp_release");
+            let events = conn
+                .poll(rem.min(Duration::from_millis(200)))
+                .expect("poll");
+            for event in &events {
+                rpc.on_event(event);
+            }
+            if let Status::Ready(reply) = rpc.poll(id) {
+                // OTP returns a charlist, e.g. [50, 55] for "27".
+                let major_str = match &reply {
+                    Term::List { elements, .. } => {
+                        let chars: Vec<u8> = elements
+                            .iter()
+                            .filter_map(|t| {
+                                if let Term::SmallInteger(n) = t {
+                                    Some(*n)
+                                } else {
+                                    None
+                                }
+                            })
+                            .collect();
+                        String::from_utf8(chars).unwrap_or_default()
+                    }
+                    Term::Binary(b) => String::from_utf8(b.clone()).unwrap_or_default(),
+                    _ => panic!("unexpected otp_release reply: {reply:?}"),
+                };
+                break major_str
+                    .split('.')
+                    .next()
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .unwrap_or_else(|| panic!("cannot parse otp_release: {major_str}"));
+            }
+        }
+    };
+
+    // Load the companion beam.
+    load_companion_on_peer(&mut conn, &mut rpc, otp_major, timeout);
+
+    // Now use Session to call ets_first_keys on `ac_tab` (always present).
+    let mut session = Session::new(&mut rpc, &mut conn);
+    let table = EtsTableRef::Name(atom("ac_tab"));
+    let keys = session
+        .ets_first_keys(table, 5, timeout)
+        .expect("ets_first_keys");
+    // `ac_tab` has at least one entry (the kernel application entry).
+    assert!(
+        !keys.is_empty(),
+        "ac_tab should have at least one key, got: {keys:?}"
     );
 }

@@ -34,60 +34,33 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Wave 2 in progress.** `rizer-dist-pool` ready (see *Last
-completed*); next chunk is the widened `rizer-cluster`
-(`ets::first_keys` + Session-level codec delegation). After
-that Wave 2 closes; Wave 3 (fanout, TLS, rewriter) opens.
+**Wave 2 closed.** Wave 3 (fanout, TLS, rewriter) opens.
+First chunk: `rizer-cluster-fanout` -- multi-node fan-out
+composing pool + strategy + cluster with per-target failure
+isolation. See `docs/crates/rizer-cluster-fanout.md` scope doc.
 
 ## Last completed
 
-**`rizer-dist-pool` v0.1.** Fourth Wave-2 chunk. Layer 6
-connection pool keyed by `NodeName`, generic over
-`rizer_erldist::Adapter`. Blocking + tick-driven (no internal
-threads); consumer drives via `tick(timeout)` which returns
-queued `PoolEvent`s alongside the underlying adapter polling.
-Reconnect policy is a three-variant enum (`None`, `FixedDelay`,
-`ExponentialBackoff`) with `jitter_fraction` and optional
-deterministic `jitter_rng` for tests. Fan-out primitive takes a
-start-of-call peer-state snapshot and partitions into four
-buckets: `successes` / `failures` (closure invoked) and
-`skipped` with `SkipReason::{Connecting, Reconnecting, Failed}`
-(closure not invoked). Sequential at v0.1; parallel earned by
-benchmark per ADR 0015. Fan-out iterates in `NodeName`
-lexicographic order for deterministic diagnostics.
-
-Buildout + one review-fix commit. Review fixes folded four
-blockers: `ReconnectGaveUp.attempts = 1` (not 0) when an
-Up-then-down peer exhausts `None` policy (initial connect
-counts as attempt 1); dropped spurious `ReconnectAttempt`
-on the initial `Connecting -> Up` path (event belongs only
-to the `Reconnecting -> retry` path per scope-doc tick step
-2); genuine four-state `fan_out` DoD test using
-`FixedDelay { delay: 1ms, max_attempts: Some(2) }` to land
-Up + Connecting + Reconnecting + Failed in one pool; and
-`get_or_connect` for a `Reconnecting` peer now spin-ticks
-through the reconnect delay rather than returning `Timeout`
-immediately. Plus a major: M1 fan_out ordering. Tests: 20+
-lifecycle scenarios, 2 `#[ignore]`-gated realotp.
-
-Post-chunk sweep landed four follow-ons:
-`rizer-otp-harness` gained `MockAdapter::closing()` for
-pool-style consumers that drive owned adapters via `poll`
-without ever calling `send` (the existing `dropping_after_send`
-predicates the close on a prior send); `rizer-dist-pool`'s
-local `ClosingAdapter` workaround was retired in favour of it.
-`rizer-symbols::NodeName` gained `PartialOrd + Ord`
-(lexicographic on the `name@host` text); a five-site sweep
-across `rizer-dist-pool` (1) and `rizer-cluster-strategy` (4,
-one prod + three test) replaced ad-hoc `sort_by_key(|n|
-n.as_str())` with `sort()`. `rand = "0.9"` promoted to
-`[workspace.dependencies]` on the third-consumer threshold
-(`rizer-cookie`, `rizer-erldist`, `rizer-dist-pool`).
-Scope-doc tightening on `rizer-dist-pool`: the two spec
-ambiguities the buildout + review surfaced
-(`ReconnectGaveUp.attempts` counting the initial connect;
-`get_or_connect` spin-ticking through Reconnecting delays)
-are now documented as canonical rather than implicit.
+**`rizer-cluster` widening.** Fifth Wave-2 chunk. Added
+`ets::first_keys` backed by the companion library
+(`rizer_companion:ets_first_keys/2`); bumped companion
+protocol version to 2 and regenerated all three `.beam`
+blobs (OTP 26 / 27 / 28). Widened `rizer-cluster` with five
+Session-level codec-delegation methods: `net_kernel_state`,
+`peer_node_name`, `net_ticktime` (via `rizer-net-kernel`),
+`globally_registered_names`, `whereis_globally` (via
+`rizer-global`). New `ClusterError::CompanionRequired` variant
+carries the absent-module atom; `Session::probe_companion`
+issues a `code:which/1` probe before any companion-backed
+verb. `ReplyParseError` widened with typed
+`NetKernel(NetKernelError)` and `Global(GlobalError)` variants
+(typed source preserved; `From` impls for both; `Display` +
+`Error::source` updated). `drive_codec` private helper keeps
+the poll loop in one place for codec-delegated paths. Layer
+check passes (rizer-net-kernel + rizer-global at layer 4;
+cluster at layer 6). Tests: 14 new unit tests + 2 new
+`#[ignore]`-gated realotp tests (codec-delegated verbs + the
+companion load / first-keys happy path).
 
 ## Up next
 

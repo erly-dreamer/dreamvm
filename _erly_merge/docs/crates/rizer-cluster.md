@@ -58,33 +58,18 @@ adding the `Session` ergonomics layer plus the
 
 **Pending implementation (widened scope):**
 
-- Delegation of `process`, `app`, `system` submodules to the
-  sans-io codec sibling crates `rizer-process-info`,
-  `rizer-app-runtime`, `rizer-system-info` per ADR 0017
-  (cluster keeps the orchestration surface; the wire shape
-  moves to the siblings). New crate-level dependencies on
-  `rizer-net-kernel` and `rizer-global` follow the same
-  pattern.
-- `ets::first_keys`: companion-library-backed bounded
-  iteration via `rizer_companion:ets_first_keys/2`. Same
-  operator-deployment story as `rizer-anchor`.
-- `Session` ergonomics layer collapsing the four-step
-  triple-return into a single method against a synchronous
-  adapter, including per-submodule wrapper methods over
-  every bare verb.
-- Session-level delegation methods routing through the new
-  codec siblings: `net_kernel_state`, `peer_node_name`,
-  `net_ticktime` (via `rizer-net-kernel`);
-  `globally_registered_names`, `whereis_globally` (via
-  `rizer-global`).
-- `ClusterError::CompanionRequired` variant surfaced when an
-  upfront `code:which/1` probe shows `rizer_companion` is
-  absent from the peer's code path.
-- Canonical `impl Adapter for DistConnection` consumption
-  patterns now that the `Adapter` trait moved into
-  `rizer-erldist`.
-- Oracle refresh covering the delegated verbs and any
-  cross-crate seam introduced by the split.
+- Oracle refresh covering the codec-delegated verbs
+  (`net_kernel_state`, `peer_node_name`, `net_ticktime`,
+  `globally_registered_names`, `whereis_globally`,
+  `ets_first_keys`): differential test records against the
+  real OTP node. The `#[ignore]`-gated realotp tests form
+  the live-differential surface; oracle-file generation is
+  deferred (ADR 0015 trigger: meaningful usage in
+  `rizer-explorer`).
+- `ets` delegation to a future `rizer-ets` sans-io codec
+  sibling (Open Question 8): the existing `ets::all` and
+  `ets::info` verbs are inline; migration waits for the
+  sibling crate to exist.
 
 ## Scope
 
@@ -481,12 +466,12 @@ crate's scope doc.
 pub enum ClusterError {
     InvalidArgument { reason: &'static str },
     Encode { source: rizer_rpc::RpcEncodeError },
-    /// `rizer_companion` library is not on the peer's code
-    /// path. Returned by verbs that depend on it (currently
-    /// `ets::first_keys`) when an upfront `code:which/1`
-    /// probe is used. Same operator-deployment story as
-    /// `rizer-anchor`.
-    CompanionRequired,
+    /// `rizer_companion` (or a future companion module) is not
+    /// on the peer's code path. `module` carries the absent
+    /// module atom (currently always `rizer_companion`).
+    /// Returned by companion-backed verbs when an upfront
+    /// `code:which/1` probe finds the module missing.
+    CompanionRequired { module: rizer_symbols::Atom },
 }
 
 pub enum SessionError<E> {
@@ -502,6 +487,12 @@ pub enum ReplyParseError {
     UnexpectedShape { context: &'static str, got: TermDescription },
     BadAtomConstruction { source: rizer_symbols::AtomError },
     EncodingMismatch { context: &'static str },
+    /// The `net_kernel` codec rejected the reply (typed inner
+    /// preserved; source chain intact for downcast).
+    NetKernel(rizer_net_kernel::NetKernelError),
+    /// The `global` codec rejected the reply (typed inner
+    /// preserved; source chain intact for downcast).
+    Global(rizer_global::GlobalError),
 }
 ```
 

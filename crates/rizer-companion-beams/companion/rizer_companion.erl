@@ -17,19 +17,20 @@
 %% the bundled .beams agree.
 -module(rizer_companion).
 
--vsn(1).
+-vsn(2).
 
 -export([version/0,
          install_anchor/2,
          update_anchor/2,
          ping_anchor/1,
-         cleanup_anchor/1]).
+         cleanup_anchor/1,
+         ets_first_keys/2]).
 
 %% The companion protocol version this module speaks. Must equal
 %% `rizer_companion_beams::COMPANION_PROTOCOL_VSN` on the Rust
 %% side; `check-companion-beams` asserts the bundled .beams all
 %% carry the same value.
--define(PROTOCOL_VSN, 1).
+-define(PROTOCOL_VSN, 2).
 
 %% Per-action cap, applied inside the anchor process when
 %% running the cleanup list. An action that hangs longer is
@@ -93,6 +94,26 @@ cleanup_anchor(AnchorPid) when is_pid(AnchorPid) ->
     request_reply(AnchorPid, {cleanup, self()});
 cleanup_anchor(_) ->
     {error, badarg}.
+
+%% Collect up to Max keys from an ETS table in traversal order.
+%% Returns `{ok, Keys}` on success; `{error, badarg}` when the
+%% table reference is invalid or Max is not a non-negative integer.
+%% Reference: `lib/stdlib/src/ets.erl::first/1`, `next/2`;
+%% traversal sentinel is `'$end_of_table'`.
+ets_first_keys(TableRef, Max) when is_integer(Max), Max >= 0 ->
+    try
+        Keys = collect_keys(TableRef, ets:first(TableRef), Max, []),
+        {ok, Keys}
+    catch
+        error:badarg -> {error, badarg};
+        error:Reason -> {error, Reason}
+    end;
+ets_first_keys(_, _) -> {error, badarg}.
+
+collect_keys(_, '$end_of_table', _, Acc) -> lists:reverse(Acc);
+collect_keys(_, _, 0, Acc) -> lists:reverse(Acc);
+collect_keys(Tab, Key, N, Acc) ->
+    collect_keys(Tab, ets:next(Tab, Key), N - 1, [Key | Acc]).
 
 %% -- internals --
 
