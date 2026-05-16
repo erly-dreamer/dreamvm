@@ -12,7 +12,7 @@ use rizer_eprof_live::_internals::{
     encode_log_call, encode_read_file_call, encode_sleep_call, encode_start_profiling_call,
     encode_stop_profiling_call,
 };
-use rizer_eprof_live::EprofScope;
+use rizer_eprof_live::{EprofPattern, EprofScope};
 use rizer_etf::Term;
 use rizer_symbols::Atom;
 
@@ -72,40 +72,54 @@ fn log_encodes_eprof_log_with_binary_path() {
 }
 
 // ---------------------------------------------------------------------------
-// eprof:start_profiling/1 -- All scope
+// eprof:start_profiling/2 -- Empty scope, any pattern
 // ---------------------------------------------------------------------------
 
 #[test]
-fn start_profiling_all_encodes_empty_rootset() {
-    let env = encode_start_profiling_call(&EprofScope::All);
+fn start_profiling_empty_encodes_empty_rootset_with_pattern() {
+    let env = encode_start_profiling_call(&EprofScope::Empty, &EprofPattern::ANY);
     assert_eq!(env.module.as_str(), "eprof");
     assert_eq!(env.function.as_str(), "start_profiling");
-    assert_eq!(env.label, "eprof:start_profiling/1");
+    assert_eq!(env.label, "eprof:start_profiling/2");
     match &env.args {
         Term::List { elements, tail } => {
-            assert_eq!(elements.len(), 1, "outer arg list must have one element");
+            assert_eq!(
+                elements.len(),
+                2,
+                "outer arg list must have two elements (rootset, pattern)"
+            );
             assert!(matches!(tail.as_ref(), Term::Nil));
-            // Inner rootset: empty list (Nil)
+            // First arg: rootset = empty list
             assert_eq!(elements[0], Term::Nil, "empty rootset must be Nil");
+            // Second arg: pattern = {'_','_','_'}
+            match &elements[1] {
+                Term::Tuple(parts) => {
+                    assert_eq!(parts.len(), 3);
+                    assert_eq!(parts[0], atom_term("_"));
+                    assert_eq!(parts[1], atom_term("_"));
+                    assert_eq!(parts[2], atom_term("_"));
+                }
+                other => panic!("expected pattern tuple, got {other:?}"),
+            }
         }
         other => panic!("expected List, got {other:?}"),
     }
 }
 
 // ---------------------------------------------------------------------------
-// eprof:start_profiling/1 -- Named scope (one name)
+// eprof:start_profiling/2 -- Named scope (one name), any pattern
 // ---------------------------------------------------------------------------
 
 #[test]
-fn start_profiling_named_single_encodes_atom_list() {
+fn start_profiling_named_single_encodes_atom_list_with_pattern() {
     let names = vec![atom("my_server")];
-    let env = encode_start_profiling_call(&EprofScope::Named(names));
-    assert_eq!(env.label, "eprof:start_profiling/1");
+    let env = encode_start_profiling_call(&EprofScope::Named(names), &EprofPattern::ANY);
+    assert_eq!(env.label, "eprof:start_profiling/2");
     match &env.args {
         Term::List { elements, tail } => {
-            assert_eq!(elements.len(), 1);
+            assert_eq!(elements.len(), 2);
             assert!(matches!(tail.as_ref(), Term::Nil));
-            // Inner rootset: [my_server]
+            // First arg: rootset = [my_server]
             match &elements[0] {
                 Term::List {
                     elements: inner,
@@ -117,31 +131,67 @@ fn start_profiling_named_single_encodes_atom_list() {
                 }
                 other => panic!("expected inner List for rootset, got {other:?}"),
             }
+            // Second arg: pattern = {'_','_','_'}
+            assert!(
+                matches!(&elements[1], Term::Tuple(_)),
+                "expected pattern tuple"
+            );
         }
         other => panic!("expected outer List, got {other:?}"),
     }
 }
 
 // ---------------------------------------------------------------------------
-// eprof:start_profiling/1 -- Named scope (multiple names)
+// eprof:start_profiling/2 -- Named scope (multiple names), any pattern
 // ---------------------------------------------------------------------------
 
 #[test]
-fn start_profiling_named_multiple_encodes_atom_list() {
+fn start_profiling_named_multiple_encodes_atom_list_with_pattern() {
     let names = vec![atom("server_a"), atom("server_b")];
-    let env = encode_start_profiling_call(&EprofScope::Named(names));
+    let env = encode_start_profiling_call(&EprofScope::Named(names), &EprofPattern::ANY);
     match &env.args {
-        Term::List { elements, .. } => match &elements[0] {
-            Term::List {
-                elements: inner,
-                tail: inner_tail,
-            } => {
-                assert_eq!(inner.len(), 2);
-                assert!(matches!(inner_tail.as_ref(), Term::Nil));
-                assert_eq!(inner[0], atom_term("server_a"));
-                assert_eq!(inner[1], atom_term("server_b"));
+        Term::List { elements, .. } => {
+            match &elements[0] {
+                Term::List {
+                    elements: inner,
+                    tail: inner_tail,
+                } => {
+                    assert_eq!(inner.len(), 2);
+                    assert!(matches!(inner_tail.as_ref(), Term::Nil));
+                    assert_eq!(inner[0], atom_term("server_a"));
+                    assert_eq!(inner[1], atom_term("server_b"));
+                }
+                other => panic!("expected inner List, got {other:?}"),
             }
-            other => panic!("expected inner List, got {other:?}"),
+            // Pattern is elements[1].
+            assert!(
+                matches!(&elements[1], Term::Tuple(_)),
+                "expected pattern tuple"
+            );
+        }
+        other => panic!("expected outer List, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// eprof:start_profiling/2 -- module-restricted pattern
+// ---------------------------------------------------------------------------
+
+#[test]
+fn start_profiling_module_pattern_encodes_correct_tuple() {
+    let names = vec![atom("rex")];
+    let pattern = EprofPattern::module(atom("rex"));
+    let env = encode_start_profiling_call(&EprofScope::Named(names), &pattern);
+    assert_eq!(env.label, "eprof:start_profiling/2");
+    match &env.args {
+        Term::List { elements, .. } => match &elements[1] {
+            Term::Tuple(parts) => {
+                assert_eq!(parts.len(), 3);
+                assert_eq!(parts[0], atom_term("rex"), "module must be 'rex'");
+                assert_eq!(parts[1], atom_term("_"), "function must be '_'");
+                assert_eq!(parts[2], atom_term("_"), "arity must be '_'");
+            }
+            other => panic!("expected pattern tuple, got {other:?}"),
         },
         other => panic!("expected outer List, got {other:?}"),
     }

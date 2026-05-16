@@ -1,5 +1,5 @@
-//! `EprofScope` -- the rootset argument vocabulary for
-//! `eprof:start_profiling/*` calls.
+//! `EprofScope` and `EprofPattern` -- the rootset and trace-pattern
+//! arguments for `eprof:start_profiling/*` calls.
 
 use rizer_symbols::Atom;
 
@@ -10,43 +10,141 @@ use rizer_symbols::Atom;
 /// on each listed process (and, with `set_on_spawn`, on any process
 /// those processes spawn).
 ///
-/// | Variant              | OTP call                              |
-/// |----------------------|---------------------------------------|
-/// | `All`                | `eprof:start_profiling([])` -- empty rootset |
-/// | `Named(names)`       | `eprof:start_profiling(names)`        |
+/// | Variant          | OTP call                                        |
+/// |------------------|-------------------------------------------------|
+/// | `Empty`          | `eprof:start_profiling([])` -- zero processes   |
+/// | `Named(names)`   | `eprof:start_profiling(names, pattern)`         |
+/// | `AllProcesses`   | pre-RPC `erlang:processes/0` then `start_profiling(pids, pattern)` |
 ///
-/// **Caveat on `All`.** Despite the name, an empty rootset traces *zero*
-/// processes -- `eprof:set_process_trace(true, [], _)` hits its base case
-/// immediately and no `erlang:trace/3` calls are issued. `set_on_spawn`
-/// only inherits tracing from processes already in the rootset, so an
-/// empty rootset cannot grow via spawn either. The variant survives as
-/// the literal encoding of the OTP call shape; consumers wanting "every
-/// currently-running process" must expand the list themselves via
-/// `erlang:processes/0` and pass the result as `Named`. See the scope-doc
-/// open question for a planned `AllProcesses` variant that performs this
-/// expansion peer-side.
+/// **`Empty`** encodes a literal empty rootset (`start_profiling([])`),
+/// which traces zero processes. It exists for completeness of the OTP-call
+/// mapping; in practice you almost always want `Named` or `AllProcesses`.
+/// See `eprof.erl` `set_process_trace/3` (line 633): the empty-rootset
+/// base case exits immediately with no `erlang:trace/3` calls issued.
 ///
-/// `Named` is the practical choice when you want to profile specific OTP
+/// **`Named`** is the practical choice for profiling specific OTP
 /// applications, gen_servers, or registered processes.
 ///
+/// **`AllProcesses`** expands the rootset peer-side: the encoder issues
+/// an `erlang:processes/0` RPC first, then passes the resulting pid list
+/// as the rootset to `eprof:start_profiling/2`. This captures every
+/// process alive at sample time, including un-registered ones.
+///
 /// References (`~/github/erlang/otp/lib/tools/src/eprof.erl`):
-/// - `start_profiling/1` (line 335): `Rootset :: [atom() | pid()]`,
-///   returns `profiling` or `{error, Reason}`.
-/// - `start_profiling/2` (line 345): adds `Pattern` arg.
+/// - `start_profiling/1` (line 335): `Rootset :: [atom() | pid()]`.
+/// - `start_profiling/2` (line 345): adds `Pattern :: trace_pattern_mfa()`.
 /// - `set_process_trace/3` (line 633): empty-rootset base case.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EprofScope {
-    /// `eprof:start_profiling([])` -- the literal empty-rootset call.
+    /// `eprof:start_profiling([])` -- literal empty rootset.
     ///
-    /// Traces no processes. The variant exists for completeness of the
-    /// OTP-call mapping; in practice you almost always want `Named`. See
-    /// the type-level docs above for the rationale.
-    All,
+    /// Traces no processes. Exists for completeness of the OTP-call
+    /// mapping; in practice you almost always want `Named` or `AllProcesses`.
+    Empty,
 
-    /// Profile specific registered names: `eprof:start_profiling(Names)`.
+    /// Profile specific registered names or atoms:
+    /// `eprof:start_profiling(names, pattern)`.
     ///
     /// Each atom in `names` must be a registered process name on the
     /// target node. Names that are not registered at the time
     /// `start_profiling` is called are silently skipped by OTP.
     Named(Vec<Atom>),
+
+    /// Profile every currently-running process.
+    ///
+    /// The encoder issues an `erlang:processes/0` RPC before calling
+    /// `eprof:start_profiling/2`, using the returned pid list as the rootset.
+    /// This is the correct way to profile "everything on the node" -- the
+    /// `Empty` variant (empty rootset) traces nothing, despite the old
+    /// variant name.
+    AllProcesses,
+}
+
+/// A trace-pattern filter for `eprof:start_profiling/2`.
+///
+/// Maps to the `Pattern :: trace_pattern_mfa()` argument:
+/// `{Module, Function, Arity}` with `'_'` allowed in any position.
+///
+/// Use [`EprofPattern::ANY`] to match all MFAs (OTP's default behaviour).
+/// Use [`EprofPattern::module`] to restrict tracing to a single module --
+/// this is the recommended way to keep `profile_stop` + `analyze` fast
+/// on a real OTP node, since eprof only iterates traced MFAs.
+///
+/// References (`~/github/erlang/otp/lib/tools/src/eprof.erl`):
+/// - `?default_pattern` (line 66): `{'_','_','_'}`.
+/// - `start_profiling/2` (line 345): `Pattern :: trace_pattern_mfa()`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EprofPattern {
+    /// Module component: `'_'` matches any module, or a specific atom.
+    pub module: PatternPart,
+    /// Function component: `'_'` matches any function, or a specific atom.
+    pub function: PatternPart,
+    /// Arity component: `'_'` matches any arity, or an exact value.
+    pub arity: PatternArity,
+}
+
+/// The module or function part of an [`EprofPattern`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PatternPart {
+    /// `'_'` -- match any module or function name.
+    Any,
+    /// Match exactly this atom.
+    Atom(Atom),
+}
+
+/// The arity part of an [`EprofPattern`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PatternArity {
+    /// `'_'` -- match any arity.
+    Any,
+    /// Match exactly this arity value.
+    Exact(u32),
+}
+
+impl EprofPattern {
+    /// Match all MFAs: `{'_', '_', '_'}`.
+    ///
+    /// This is OTP's default pattern (`?default_pattern` in `eprof.erl`).
+    /// On a real OTP node with hundreds of loaded modules it causes
+    /// `profile_stop` + `analyze` to iterate every module's MFAs; prefer
+    /// [`module`] or [`mfa`] to restrict the scan.
+    ///
+    /// [`module`]: EprofPattern::module
+    /// [`mfa`]: EprofPattern::mfa
+    pub const ANY: Self = Self {
+        module: PatternPart::Any,
+        function: PatternPart::Any,
+        arity: PatternArity::Any,
+    };
+
+    /// Restrict tracing to all functions in a single module: `{Mod, '_', '_'}`.
+    ///
+    /// This is the recommended pattern for real-OTP usage: only MFAs in
+    /// `module` are instrumented, so `profile_stop` and `analyze` complete
+    /// quickly regardless of how many modules are loaded on the peer.
+    pub fn module(name: Atom) -> Self {
+        Self {
+            module: PatternPart::Atom(name),
+            function: PatternPart::Any,
+            arity: PatternArity::Any,
+        }
+    }
+
+    /// Restrict tracing to all arities of a single function: `{Mod, Fun, '_'}`.
+    pub fn module_function(module: Atom, function: Atom) -> Self {
+        Self {
+            module: PatternPart::Atom(module),
+            function: PatternPart::Atom(function),
+            arity: PatternArity::Any,
+        }
+    }
+
+    /// Restrict tracing to an exact MFA: `{Mod, Fun, Arity}`.
+    pub fn mfa(module: Atom, function: Atom, arity: u32) -> Self {
+        Self {
+            module: PatternPart::Atom(module),
+            function: PatternPart::Atom(function),
+            arity: PatternArity::Exact(arity),
+        }
+    }
 }

@@ -16,7 +16,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
 
-use rizer_eprof_live::{EprofLive, EprofLiveError, EprofScope};
+use rizer_eprof_live::{EprofLive, EprofLiveError, EprofPattern, EprofScope};
 use rizer_erldist::DistMessage;
 use rizer_etf::Term;
 use rizer_otp_harness::mock::{MockAdapter, atom_term, mock_peer_info, mock_rpc};
@@ -108,7 +108,7 @@ fn fine_grained_sequence_sends_envelopes_in_order() {
 
     live.start().expect("start");
     live.log().expect("log");
-    live.start_profiling(&EprofScope::All)
+    live.start_profiling(&EprofScope::Empty, &EprofPattern::ANY)
         .expect("start_profiling");
     live.stop_profiling().expect("stop_profiling");
     live.analyze().expect("analyze");
@@ -172,8 +172,12 @@ fn sample_sends_nine_envelopes_in_order() {
     ];
     let (mut live, sent) = build_live(replies);
 
-    live.sample(&EprofScope::All, Duration::from_millis(1))
-        .expect("sample");
+    live.sample(
+        &EprofScope::Empty,
+        &EprofPattern::ANY,
+        Duration::from_millis(1),
+    )
+    .expect("sample");
 
     let messages = sent.borrow();
     assert_eq!(
@@ -220,13 +224,13 @@ fn unexpected_reply_connection_remains_usable() {
     ];
     let (mut live, sent) = build_live(replies);
 
-    let first = live.start_profiling(&EprofScope::All);
+    let first = live.start_profiling(&EprofScope::Empty, &EprofPattern::ANY);
     assert!(
         matches!(first, Err(EprofLiveError::UnexpectedReply { .. })),
         "expected UnexpectedReply, got {first:?}"
     );
 
-    let second = live.start_profiling(&EprofScope::All);
+    let second = live.start_profiling(&EprofScope::Empty, &EprofPattern::ANY);
     assert!(
         second.is_ok(),
         "start_profiling after error should succeed; got {second:?}"
@@ -239,7 +243,9 @@ fn unexpected_reply_connection_remains_usable() {
 #[test]
 fn invalid_window_zero_duration_sends_no_envelope() {
     let (mut live, sent) = build_live(vec![]);
-    let err = live.sample(&EprofScope::All, Duration::ZERO).unwrap_err();
+    let err = live
+        .sample(&EprofScope::Empty, &EprofPattern::ANY, Duration::ZERO)
+        .unwrap_err();
     assert!(
         matches!(err, EprofLiveError::InvalidWindow(_)),
         "expected InvalidWindow, got {err:?}"
@@ -267,7 +273,7 @@ fn channel_close_after_send_surfaces_as_nodedown() {
 fn failing_adapter_returns_adapter_error() {
     let (adapter, _sent) = MockAdapter::failing();
     let mut live = EprofLive::with_adapter(adapter, mock_rpc(), mock_peer_info());
-    let result = live.start_profiling(&EprofScope::All);
+    let result = live.start_profiling(&EprofScope::Empty, &EprofPattern::ANY);
     assert!(
         matches!(result, Err(EprofLiveError::Adapter(_))),
         "expected Adapter error, got {result:?}"
@@ -288,7 +294,7 @@ fn peer_returns_constructed_peer_info() {
 fn named_scope_sends_correct_call_target() {
     let names = vec![atom("my_app"), atom("my_server")];
     let (mut live, sent) = build_live(vec![atom_term("profiling")]);
-    live.start_profiling(&EprofScope::Named(names.clone()))
+    live.start_profiling(&EprofScope::Named(names.clone()), &EprofPattern::ANY)
         .expect("start_profiling");
     let messages = sent.borrow();
     assert_eq!(messages.len(), 1);
@@ -320,7 +326,11 @@ fn sample_mid_sleep_channel_close_surfaces_nodedown() {
     ];
     let (adapter, sent) = MockAdapter::replies_then_drop(replies);
     let mut live = EprofLive::with_adapter(adapter, mock_rpc(), mock_peer_info());
-    let result = live.sample(&EprofScope::All, Duration::from_millis(50));
+    let result = live.sample(
+        &EprofScope::Empty,
+        &EprofPattern::ANY,
+        Duration::from_millis(50),
+    );
     assert!(
         matches!(result, Err(EprofLiveError::NodeDown { .. })),
         "expected NodeDown after mid-sleep channel closure, got {result:?}"
@@ -349,7 +359,11 @@ fn analyze_failure_attempts_eprof_stop() {
         atom_term("stopped"),                                // eprof:stop
     ];
     let (mut live, sent) = build_live(replies);
-    let result = live.sample(&EprofScope::All, Duration::from_millis(1));
+    let result = live.sample(
+        &EprofScope::Empty,
+        &EprofPattern::ANY,
+        Duration::from_millis(1),
+    );
     assert!(result.is_err(), "expected error on analyze failure, got Ok");
     let messages = sent.borrow();
     // All 7 envelopes should have been sent.

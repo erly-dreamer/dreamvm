@@ -30,7 +30,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
 
-use rizer_eprof_live::{EprofLive, EprofLiveError, EprofScope};
+use rizer_eprof_live::{EprofLive, EprofLiveError, EprofPattern, EprofScope};
 use rizer_erldist::DistMessage;
 use rizer_etf::Term;
 use rizer_otp_harness::mock::{MockAdapter, atom_term, mock_peer_info, mock_rpc};
@@ -141,7 +141,7 @@ fn log_error_reply_is_unexpected() {
 #[test]
 fn start_profiling_profiling_reply_returns_unit() {
     let (mut live, _) = build_live(vec![atom_term("profiling")]);
-    let result = live.start_profiling(&EprofScope::All);
+    let result = live.start_profiling(&EprofScope::Empty, &EprofPattern::ANY);
     assert!(result.is_ok(), "expected Ok(()), got {result:?}");
 }
 
@@ -149,7 +149,9 @@ fn start_profiling_profiling_reply_returns_unit() {
 fn start_profiling_error_tuple_is_unexpected() {
     let err_reply = Term::Tuple(vec![atom_term("error"), atom_term("already_profiling")]);
     let (mut live, _) = build_live(vec![err_reply]);
-    let err = live.start_profiling(&EprofScope::All).unwrap_err();
+    let err = live
+        .start_profiling(&EprofScope::Empty, &EprofPattern::ANY)
+        .unwrap_err();
     assert!(
         matches!(err, EprofLiveError::UnexpectedReply { .. }),
         "expected UnexpectedReply, got {err:?}"
@@ -159,12 +161,14 @@ fn start_profiling_error_tuple_is_unexpected() {
 #[test]
 fn start_profiling_atom_error_is_unexpected() {
     let (mut live, _) = build_live(vec![atom_term("error")]);
-    let err = live.start_profiling(&EprofScope::All).unwrap_err();
+    let err = live
+        .start_profiling(&EprofScope::Empty, &EprofPattern::ANY)
+        .unwrap_err();
     assert!(
         matches!(
             err,
             EprofLiveError::UnexpectedReply {
-                call: "eprof:start_profiling/1",
+                call: "eprof:start_profiling/2",
                 ..
             }
         ),
@@ -345,7 +349,11 @@ fn sample_valid_flow_returns_analysis() {
         atom_term("stopped"),                                // eprof:stop
     ];
     let (mut live, _) = build_live(replies);
-    let result = live.sample(&EprofScope::All, Duration::from_millis(1));
+    let result = live.sample(
+        &EprofScope::Empty,
+        &EprofPattern::ANY,
+        Duration::from_millis(1),
+    );
     assert!(result.is_ok(), "expected Ok(EprofAnalysis), got {result:?}");
     let analysis = result.unwrap();
     let (total_calls, _) = analysis.totals();
@@ -355,7 +363,9 @@ fn sample_valid_flow_returns_analysis() {
 #[test]
 fn sample_zero_duration_is_invalid_window() {
     let (mut live, sent) = build_live(vec![]);
-    let err = live.sample(&EprofScope::All, Duration::ZERO).unwrap_err();
+    let err = live
+        .sample(&EprofScope::Empty, &EprofPattern::ANY, Duration::ZERO)
+        .unwrap_err();
     assert!(
         matches!(err, EprofLiveError::InvalidWindow(_)),
         "expected InvalidWindow, got {err:?}"
@@ -377,13 +387,13 @@ fn unexpected_reply_does_not_prevent_subsequent_call() {
     let replies = vec![atom_term("nope"), atom_term("profiling")];
     let (mut live, _) = build_live(replies);
 
-    let first = live.start_profiling(&EprofScope::All);
+    let first = live.start_profiling(&EprofScope::Empty, &EprofPattern::ANY);
     assert!(
         matches!(first, Err(EprofLiveError::UnexpectedReply { .. })),
         "first call should fail with UnexpectedReply, got {first:?}"
     );
 
-    let second = live.start_profiling(&EprofScope::All);
+    let second = live.start_profiling(&EprofScope::Empty, &EprofPattern::ANY);
     assert!(
         second.is_ok(),
         "second call on same EprofLive should succeed; got {second:?}"
@@ -401,6 +411,6 @@ fn start_profiling_named_scope_sends_correctly() {
         Atom::from_utf8(b"scheduler").unwrap(),
     ];
     let (mut live, _sent) = build_live(vec![atom_term("profiling")]);
-    let result = live.start_profiling(&EprofScope::Named(names));
+    let result = live.start_profiling(&EprofScope::Named(names), &EprofPattern::ANY);
     assert!(result.is_ok(), "expected Ok, got {result:?}");
 }

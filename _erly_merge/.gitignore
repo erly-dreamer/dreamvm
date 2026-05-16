@@ -4,6 +4,9 @@ Cargo.lock.bak
 .DS_Store
 erl_crash.dump
 
+# fprof realotp tests emit *.trace files into the crate dir when run.
+crates/rizer-fprof-live/*.trace
+
 # gleam check writes build artefacts and a manifest.toml into the gleam
 # project root. The fixture sources are committed; the build outputs are
 # not.

@@ -20,7 +20,7 @@
 //! ```no_run
 //! use std::time::Duration;
 //! use rizer_eprof_live::{
-//!     ConnectOptions, EprofLive, EprofScope, DFlags, HandshakeIdentity,
+//!     ConnectOptions, EprofLive, EprofPattern, EprofScope, DFlags, HandshakeIdentity,
 //!     HandshakeRole,
 //! };
 //! use rizer_symbols::{Atom, NodeName};
@@ -36,10 +36,12 @@
 //!     &local, &peer, "cookie", &ConnectOptions::default()
 //! ).unwrap();
 //!
-//! // Sample: start gen_server, log to file, start_profiling all procs,
-//! // sleep 200ms on remote, stop_profiling, analyze, read file, parse.
+//! // Sample: start gen_server, log to file, start_profiling rex with a
+//! // module-restricted pattern, sleep 200ms, stop_profiling, analyze.
+//! let rex = Atom::from_utf8(b"rex").unwrap();
 //! let analysis = live.sample(
-//!     &EprofScope::All,
+//!     &EprofScope::Named(vec![rex.clone()]),
+//!     &EprofPattern::module(rex),
 //!     Duration::from_millis(200),
 //! ).unwrap();
 //! let (total_calls, total_us) = analysis.totals();
@@ -50,7 +52,8 @@
 //! live.start().unwrap();
 //! live.log().unwrap();
 //! let names = vec![Atom::from_utf8(b"my_server").unwrap()];
-//! live.start_profiling(&EprofScope::Named(names)).unwrap();
+//! let my_mod = Atom::from_utf8(b"my_module").unwrap();
+//! live.start_profiling(&EprofScope::Named(names), &EprofPattern::module(my_mod)).unwrap();
 //! // ... trigger work on remote ...
 //! live.stop_profiling().unwrap();
 //! let analysis2 = live.analyze().unwrap();
@@ -71,7 +74,7 @@ mod wire;
 pub use client::EprofLive;
 pub use error::EprofLiveError;
 pub use rizer_erldist_blocking::Adapter;
-pub use scope::EprofScope;
+pub use scope::{EprofPattern, EprofScope, PatternArity, PatternPart};
 
 // Re-export rizer-eprof public types so consumers get the full typed
 // output without needing a direct dep on rizer-eprof.
@@ -94,7 +97,8 @@ pub mod _internals {
     };
     pub use crate::wire::{
         RpcEnvelope, encode_analyze_call, encode_delete_file_call, encode_eprof_start_call,
-        encode_eprof_stop_call, encode_log_call, encode_read_file_call, encode_sleep_call,
-        encode_start_profiling_call, encode_stop_profiling_call,
+        encode_eprof_stop_call, encode_erlang_processes_call, encode_log_call,
+        encode_read_file_call, encode_sleep_call, encode_start_profiling_call,
+        encode_start_profiling_pids_call, encode_stop_profiling_call,
     };
 }

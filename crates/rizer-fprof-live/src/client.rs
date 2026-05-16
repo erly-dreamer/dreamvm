@@ -6,12 +6,12 @@ use rizer_erldist::{DistEvent, DistMessage, HandshakeIdentity, PeerInfo};
 use rizer_erldist_blocking::{ConnectOptions, DistConnection};
 use rizer_etf::Term;
 use rizer_rpc::{LocalCaller, PendingId, Rpc, Status};
-use rizer_symbols::NodeName;
+use rizer_symbols::{Atom, NodeName};
 
 use crate::error::FprofLiveError;
 use crate::procs::FprofProcs;
 use crate::wire::{
-    RpcEnvelope, encode_profile0_call, encode_profile1_call, encode_sleep_call,
+    self, RpcEnvelope, encode_profile0_call, encode_profile1_call, encode_sleep_call,
     encode_trace_start_call, encode_trace_stop_call,
 };
 use rizer_erldist_blocking::Adapter;
@@ -124,6 +124,32 @@ impl<A: Adapter> FprofLive<A> {
     /// surfaced for symmetry with `rizer-erldist-blocking::DistConnection`.
     pub fn close(self) {
         drop(self);
+    }
+
+    /// Round-trip a zero-side-effect RPC (`erlang:node/0`) to verify the
+    /// peer is reachable and the dist control plane is alive.
+    ///
+    /// Useful as a no-op sentinel for callers that need to check liveness
+    /// without starting fprof, and as the sentinel for
+    /// `rizer_otp_harness::OtpFixture::connect_live_with_retry` in
+    /// realotp tests.
+    ///
+    /// Returns the peer's `node()` atom on success.
+    pub fn probe(&mut self) -> Result<Atom, FprofLiveError> {
+        let env = RpcEnvelope {
+            module: wire::atom("erlang"),
+            function: wire::atom("node"),
+            args: Term::Nil,
+            label: "erlang:node/0",
+        };
+        let reply = self.run_rpc(env, DEFAULT_RPC_TIMEOUT)?;
+        match reply {
+            Term::Atom(a) => Ok(a),
+            other => Err(FprofLiveError::UnexpectedReply {
+                call: "erlang:node/0",
+                term: Box::new(other),
+            }),
+        }
     }
 
     // -------------------------------------------------------------------------

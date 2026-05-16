@@ -7,14 +7,15 @@ use rizer_erldist::{DistEvent, DistMessage, HandshakeIdentity, PeerInfo};
 use rizer_erldist_blocking::{ConnectOptions, DistConnection};
 use rizer_etf::Term;
 use rizer_rpc::{LocalCaller, PendingId, Rpc, Status};
-use rizer_symbols::NodeName;
+use rizer_symbols::{Atom, NodeName, Pid};
 
 use crate::error::EprofLiveError;
-use crate::scope::EprofScope;
+use crate::scope::{EprofPattern, EprofScope};
 use crate::wire::{
-    RpcEnvelope, encode_analyze_call, encode_delete_file_call, encode_eprof_start_call,
-    encode_eprof_stop_call, encode_log_call, encode_read_file_call, encode_sleep_call,
-    encode_start_profiling_call, encode_stop_profiling_call,
+    self, RpcEnvelope, encode_analyze_call, encode_delete_file_call, encode_eprof_start_call,
+    encode_eprof_stop_call, encode_erlang_processes_call, encode_log_call, encode_read_file_call,
+    encode_sleep_call, encode_start_profiling_call, encode_start_profiling_pids_call,
+    encode_stop_profiling_call,
 };
 use rizer_erldist_blocking::Adapter;
 
@@ -24,16 +25,14 @@ use rizer_erldist_blocking::Adapter;
 /// `DEFAULT_RPC_TIMEOUT + duration`.
 pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Per-call timeout for `eprof:profile_stop` and `eprof:analyze/2`.
+/// Per-call timeout for `eprof:stop_profiling/0` and `eprof:analyze/2`.
 ///
-/// These BIFs iterate over every loaded module's MFAs (eprof's default
-/// pattern is `{'_','_','_'}` so trace_info is queried for every traced
-/// function). On a real OTP node with hundreds of loaded modules the
-/// peer-side work can run for many seconds even when the captured trace
-/// data is small. The 5-second `DEFAULT_RPC_TIMEOUT` was tuned for
-/// targeted-pattern usage and is too tight here. See `EprofScope` docs
-/// and the scope-doc open question for the longer-term fix
-/// (Pattern-restricted profiling).
+/// With a restricted `EprofPattern` (e.g. `EprofPattern::module(...)`)
+/// these calls are fast: only the traced MFAs are iterated. With the
+/// wildcard `EprofPattern::ANY` on a real OTP node with hundreds of
+/// loaded modules, `stop_profiling` + `analyze` can take many seconds.
+/// The 30s budget covers the wildcard case; callers using a restricted
+/// pattern will return well within `DEFAULT_RPC_TIMEOUT`.
 pub const ANALYZE_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Temp file path used for `eprof:log/1` + `file:read_file/1`.
@@ -136,6 +135,32 @@ impl<A: Adapter> EprofLive<A> {
         drop(self);
     }
 
+    /// Round-trip a zero-side-effect RPC (`erlang:node/0`) to verify the
+    /// peer is reachable and the dist control plane is alive.
+    ///
+    /// Useful as a no-op sentinel for callers that need to check liveness
+    /// without starting eprof, and as the sentinel for
+    /// `rizer_otp_harness::OtpFixture::connect_live_with_retry` in
+    /// realotp tests.
+    ///
+    /// Returns the peer's `node()` atom on success.
+    pub fn probe(&mut self) -> Result<Atom, EprofLiveError> {
+        let env = RpcEnvelope {
+            module: wire::atom("erlang"),
+            function: wire::atom("node"),
+            args: Term::Nil,
+            label: "erlang:node/0",
+        };
+        let reply = self.run_rpc(env, DEFAULT_RPC_TIMEOUT)?;
+        match reply {
+            Term::Atom(a) => Ok(a),
+            other => Err(EprofLiveError::UnexpectedReply {
+                call: "erlang:node/0",
+                term: Box::new(other),
+            }),
+        }
+    }
+
     // -------------------------------------------------------------------------
     // Fine-grained controls
     // -------------------------------------------------------------------------
@@ -168,21 +193,45 @@ impl<A: Adapter> EprofLive<A> {
         extract_ok_reply(reply, "eprof:log/1")
     }
 
-    /// Enable call-time tracing via `eprof:start_profiling(Rootset)`.
+    /// Enable call-time tracing via `eprof:start_profiling(Rootset, Pattern)`.
     ///
     /// The scope maps to the rootset:
-    /// - `All`          -> `eprof:start_profiling([])`: all processes.
-    /// - `Named(names)` -> `eprof:start_profiling([name1, ...])`.
+    /// - `Empty`          -> `eprof:start_profiling([], Pattern)`: no processes.
+    /// - `Named(names)`   -> `eprof:start_profiling([name1, ...], Pattern)`.
+    /// - `AllProcesses`   -> pre-calls `erlang:processes/0` then
+    ///   `eprof:start_profiling(pids, Pattern)`.
     ///
     /// Returns `Ok(())` when profiling started (`profiling` atom).
     /// Returns `UnexpectedReply` when OTP responds with an error tuple
     /// (e.g. `{error, already_profiling}`).
     ///
-    /// Reference: `eprof.erl` `start_profiling/1` (line 335).
-    pub fn start_profiling(&mut self, scope: &EprofScope) -> Result<(), EprofLiveError> {
-        let env = encode_start_profiling_call(scope);
-        let reply = self.run_rpc(env, DEFAULT_RPC_TIMEOUT)?;
-        extract_profiling_reply(reply)
+    /// Reference: `eprof.erl` `start_profiling/2` (line 345).
+    pub fn start_profiling(
+        &mut self,
+        scope: &EprofScope,
+        pattern: &EprofPattern,
+    ) -> Result<(), EprofLiveError> {
+        self.start_profiling_inner(scope, pattern)
+    }
+
+    fn start_profiling_inner(
+        &mut self,
+        scope: &EprofScope,
+        pattern: &EprofPattern,
+    ) -> Result<(), EprofLiveError> {
+        if matches!(scope, EprofScope::AllProcesses) {
+            // Expand AllProcesses: call erlang:processes/0 first.
+            let proc_env = encode_erlang_processes_call();
+            let proc_reply = self.run_rpc(proc_env, DEFAULT_RPC_TIMEOUT)?;
+            let pids = extract_processes_reply(proc_reply)?;
+            let env = encode_start_profiling_pids_call(&pids, pattern);
+            let reply = self.run_rpc(env, DEFAULT_RPC_TIMEOUT)?;
+            extract_profiling_reply(reply)
+        } else {
+            let env = encode_start_profiling_call(scope, pattern);
+            let reply = self.run_rpc(env, DEFAULT_RPC_TIMEOUT)?;
+            extract_profiling_reply(reply)
+        }
     }
 
     /// Stop call-time tracing via `eprof:stop_profiling/0`.
@@ -249,15 +298,21 @@ impl<A: Adapter> EprofLive<A> {
     /// Run a controlled measurement window and return call-time data.
     ///
     /// This is the ergonomic entry point for the common profiling pattern:
-    /// 1. `eprof:start/0`               -- ensure gen_server is running.
-    /// 2. `eprof:log(EPROF_LOG_PATH)`   -- redirect output to a temp file.
-    /// 3. `eprof:start_profiling(scope)` -- enable call-time tracing.
-    /// 4. `timer:sleep(duration_ms)`    -- let the remote accumulate data.
-    /// 5. `eprof:stop_profiling/0`      -- disable tracing (always).
-    /// 6. `eprof:analyze(total, [])`    -- write data to the log file.
-    /// 7. `file:read_file(path)`        -- retrieve the text.
+    /// 1. `eprof:start/0`                      -- ensure gen_server is running.
+    /// 2. `eprof:log(EPROF_LOG_PATH)`           -- redirect output to a temp file.
+    /// 3. `eprof:start_profiling(scope, pattern)` -- enable call-time tracing.
+    /// 4. `timer:sleep(duration_ms)`            -- let the remote accumulate data.
+    /// 5. `eprof:stop_profiling/0`              -- disable tracing (always).
+    /// 6. `eprof:analyze(total, [])`            -- write data to the log file.
+    /// 7. `file:read_file(path)`                -- retrieve the text.
     /// 8. Parse locally via `rizer_eprof::parse`.
-    /// 9. `eprof:stop/0`                -- shut down the gen_server.
+    /// 9. `eprof:stop/0`                        -- shut down the gen_server.
+    ///
+    /// `pattern` restricts which MFAs are instrumented. Use
+    /// [`EprofPattern::module`] to scope to a single module and keep
+    /// `stop_profiling` + `analyze` fast on a real OTP node.
+    /// [`EprofPattern::ANY`] matches all MFAs (OTP's default) but causes
+    /// the post-profiling sweep to iterate every loaded module.
     ///
     /// The remote BEAM blocks for `duration` during the sleep step; the
     /// per-call RPC timeout for that step is `DEFAULT_RPC_TIMEOUT +
@@ -274,6 +329,7 @@ impl<A: Adapter> EprofLive<A> {
     pub fn sample(
         &mut self,
         scope: &EprofScope,
+        pattern: &EprofPattern,
         duration: Duration,
     ) -> Result<EprofAnalysis, EprofLiveError> {
         if duration.is_zero() {
@@ -292,10 +348,8 @@ impl<A: Adapter> EprofLive<A> {
         self.run_rpc(log_env, DEFAULT_RPC_TIMEOUT)?
             .pipe(|r| extract_ok_reply(r, "eprof:log/1"))?;
 
-        // Step 3: start profiling.
-        let profiling_env = encode_start_profiling_call(scope);
-        self.run_rpc(profiling_env, DEFAULT_RPC_TIMEOUT)?
-            .pipe(extract_profiling_reply)?;
+        // Step 3: start profiling (expands AllProcesses if needed).
+        self.start_profiling_inner(scope, pattern)?;
 
         // Step 4: sleep remotely for the measurement window.
         let duration_ms = duration_to_ms(duration);
@@ -303,8 +357,6 @@ impl<A: Adapter> EprofLive<A> {
         let sleep_result = self.run_rpc(sleep_env, sample_sleep_timeout(duration));
 
         // Step 5: stop profiling -- always attempted so tracing is removed.
-        // Uses ANALYZE_RPC_TIMEOUT because eprof's profile_stop runs
-        // collect_bpd over every loaded module's MFAs.
         let stop_prof_env = encode_stop_profiling_call();
         let _stop_prof_reply = self.run_rpc(stop_prof_env, ANALYZE_RPC_TIMEOUT);
         // Ignore stop_profiling errors; the sleep failure is more informative.
@@ -434,14 +486,49 @@ fn extract_ok_reply(reply: Term, call: &'static str) -> Result<(), EprofLiveErro
     }
 }
 
-/// Decode an `eprof:start_profiling/1` reply.
+/// Decode an `erlang:processes/0` reply into a `Vec<Pid>`.
+///
+/// OTP returns a proper list of pids. An empty list is valid (unlikely
+/// on a live node but not an error).
+fn extract_processes_reply(reply: Term) -> Result<Vec<Pid>, EprofLiveError> {
+    match reply {
+        Term::Nil => Ok(vec![]),
+        Term::List { elements, tail } => {
+            if !matches!(*tail, Term::Nil) {
+                return Err(EprofLiveError::UnexpectedReply {
+                    call: "erlang:processes/0",
+                    term: Box::new(Term::List { elements, tail }),
+                });
+            }
+            let mut pids = Vec::with_capacity(elements.len());
+            for el in elements {
+                match el {
+                    Term::Pid(p) => pids.push(p),
+                    other => {
+                        return Err(EprofLiveError::UnexpectedReply {
+                            call: "erlang:processes/0",
+                            term: Box::new(other),
+                        });
+                    }
+                }
+            }
+            Ok(pids)
+        }
+        other => Err(EprofLiveError::UnexpectedReply {
+            call: "erlang:processes/0",
+            term: Box::new(other),
+        }),
+    }
+}
+
+/// Decode an `eprof:start_profiling/2` reply.
 ///
 /// OTP returns `profiling` on success or `{error, Reason}` on failure.
 fn extract_profiling_reply(reply: Term) -> Result<(), EprofLiveError> {
     match &reply {
         Term::Atom(a) if a.as_str() == "profiling" => Ok(()),
         _ => Err(EprofLiveError::UnexpectedReply {
-            call: "eprof:start_profiling/1",
+            call: "eprof:start_profiling/2",
             term: Box::new(reply),
         }),
     }

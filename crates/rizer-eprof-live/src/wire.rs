@@ -10,8 +10,10 @@
 //! - `stop/0`            (line 98): stops the gen_server; returns `stopped`.
 //! - `log/1`             (line 323): redirect output to file;
 //!   arg is `File :: atom() | file:filename()`.
-//! - `start_profiling/1` (line 335): rootset as `[atom() | pid()]`;
-//!   returns `profiling` or `{error, Reason}`.
+//! - `start_profiling/2` (line 345): `(Rootset, Pattern)` where Rootset is
+//!   `[atom() | pid()]` and Pattern is `trace_pattern_mfa()` i.e.
+//!   `{Module, Function, Arity}` with `'_'` wildcards; returns `profiling`
+//!   or `{error, Reason}`.
 //! - `stop_profiling/0`  (line 379): returns `profiling_stopped` or
 //!   `profiling_already_stopped`.
 //! - `analyze/2`         (line 145): `analyze(Type, Opts)` where
@@ -21,13 +23,18 @@
 //! BIFs used to retrieve and clean up the analysis temp file.
 //!
 //! The `EprofScope` argument maps Rust variants to rootset lists:
-//! - `All`          -> `start_profiling([])` (empty list)
-//! - `Named(names)` -> `start_profiling([name1, name2, ...])` (atom list)
+//! - `Empty`             -> `start_profiling([], Pattern)` (empty list)
+//! - `Named(names)`      -> `start_profiling([name1, name2, ...], Pattern)`
+//! - `AllProcesses`      -> caller must supply expanded pid list (see `client.rs`)
+//!
+//! `erlang:processes/0` expansion for `AllProcesses` is handled in
+//! `client.rs` via a pre-call that fetches the pid list and then
+//! calls `encode_start_profiling_call` with a `Named`-equivalent rootset.
 
 use rizer_etf::Term;
-use rizer_symbols::Atom;
+use rizer_symbols::{Atom, Pid};
 
-use crate::scope::EprofScope;
+use crate::scope::{EprofPattern, EprofScope, PatternArity, PatternPart};
 
 pub use rizer_rpc::RpcEnvelope;
 
@@ -90,28 +97,79 @@ pub fn encode_log_call(file_path: &[u8]) -> RpcEnvelope {
 }
 
 // ---------------------------------------------------------------------------
-// eprof:start_profiling/1
+// eprof:start_profiling/2
 // ---------------------------------------------------------------------------
 
-/// Encode an `eprof:start_profiling(Rootset)` RPC envelope.
+/// Encode an `eprof:start_profiling(Rootset, Pattern)` RPC envelope.
 ///
 /// Maps `EprofScope` to the rootset list:
-/// - `All`     -> `eprof:start_profiling([])` (all processes)
-/// - `Named(n)` -> `eprof:start_profiling([name1, name2, ...])` (atoms)
+/// - `Empty`          -> `eprof:start_profiling([], Pattern)` (empty list)
+/// - `Named(names)`   -> `eprof:start_profiling([name1, ...], Pattern)`
+/// - `AllProcesses`   -> caller must pre-expand via `encode_erlang_processes_call`
+///   and supply the resulting pid list as `Named`; this variant panics
+///   to prevent accidentally encoding an unresolved `AllProcesses`.
 ///
 /// Returns `profiling` on success or `{error, Reason}` on failure.
 ///
-/// Reference: `eprof.erl` `start_profiling/1` (line 335).
-pub fn encode_start_profiling_call(scope: &EprofScope) -> RpcEnvelope {
+/// Reference: `eprof.erl` `start_profiling/2` (line 345).
+pub fn encode_start_profiling_call(scope: &EprofScope, pattern: &EprofPattern) -> RpcEnvelope {
     let rootset = match scope {
-        EprofScope::All => Term::Nil,
+        EprofScope::Empty => Term::Nil,
         EprofScope::Named(names) => atom_list(names),
+        EprofScope::AllProcesses => {
+            // AllProcesses must be resolved to a pid list before encoding.
+            // See `client.rs` `start_profiling_inner` for the expansion.
+            panic!("EprofScope::AllProcesses must be expanded by client.rs before encoding");
+        }
     };
+    let pattern_term = encode_pattern(pattern);
     RpcEnvelope {
         module: atom("eprof"),
         function: atom("start_profiling"),
-        args: one_arg(rootset),
-        label: "eprof:start_profiling/1",
+        args: two_args(rootset, pattern_term),
+        label: "eprof:start_profiling/2",
+    }
+}
+
+/// Encode an `eprof:start_profiling(Pids, Pattern)` RPC envelope with a
+/// pre-resolved pid list (used by the `AllProcesses` expansion in `client.rs`).
+///
+/// Reference: `eprof.erl` `start_profiling/2` (line 345).
+pub fn encode_start_profiling_pids_call(pids: &[Pid], pattern: &EprofPattern) -> RpcEnvelope {
+    let rootset = if pids.is_empty() {
+        Term::Nil
+    } else {
+        Term::List {
+            elements: pids.iter().map(|p| Term::Pid(p.clone())).collect(),
+            tail: Box::new(Term::Nil),
+        }
+    };
+    let pattern_term = encode_pattern(pattern);
+    RpcEnvelope {
+        module: atom("eprof"),
+        function: atom("start_profiling"),
+        args: two_args(rootset, pattern_term),
+        label: "eprof:start_profiling/2",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// erlang:processes/0
+// ---------------------------------------------------------------------------
+
+/// Encode an `erlang:processes()` RPC envelope.
+///
+/// Returns the list of all pids currently alive on the remote node.
+/// Used by the `AllProcesses` expansion in `client.rs` before calling
+/// `eprof:start_profiling/2`.
+///
+/// Reference: OTP `erlang:processes/0`.
+pub fn encode_erlang_processes_call() -> RpcEnvelope {
+    RpcEnvelope {
+        module: atom("erlang"),
+        function: atom("processes"),
+        args: Term::Nil,
+        label: "erlang:processes/0",
     }
 }
 
@@ -229,6 +287,34 @@ fn two_args(a: Term, b: Term) -> Term {
         elements: vec![a, b],
         tail: Box::new(Term::Nil),
     }
+}
+
+/// Encode an `EprofPattern` as a 3-tuple `{Module, Function, Arity}`.
+///
+/// Each part is either the atom `'_'` (wildcard) or a specific value.
+/// Matches the `trace_pattern_mfa()` type expected by `eprof:start_profiling/2`.
+///
+/// Reference: `eprof.erl` `?default_pattern` (line 66): `{'_','_','_'}`.
+fn encode_pattern(pattern: &EprofPattern) -> Term {
+    let module_term = match &pattern.module {
+        PatternPart::Any => Term::Atom(atom("_")),
+        PatternPart::Atom(a) => Term::Atom(a.clone()),
+    };
+    let function_term = match &pattern.function {
+        PatternPart::Any => Term::Atom(atom("_")),
+        PatternPart::Atom(a) => Term::Atom(a.clone()),
+    };
+    let arity_term = match &pattern.arity {
+        PatternArity::Any => Term::Atom(atom("_")),
+        PatternArity::Exact(n) => {
+            if *n <= 255 {
+                Term::SmallInteger(*n as u8)
+            } else {
+                Term::Integer(*n as i32)
+            }
+        }
+    };
+    Term::Tuple(vec![module_term, function_term, arity_term])
 }
 
 /// Encode a list of atoms as a proper Erlang list.
