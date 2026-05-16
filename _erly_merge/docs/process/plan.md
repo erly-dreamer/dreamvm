@@ -41,26 +41,45 @@ isolation. See `docs/crates/rizer-cluster-fanout.md` scope doc.
 
 ## Last completed
 
-**`rizer-cluster` widening.** Fifth Wave-2 chunk. Added
-`ets::first_keys` backed by the companion library
-(`rizer_companion:ets_first_keys/2`); bumped companion
-protocol version to 2 and regenerated all three `.beam`
-blobs (OTP 26 / 27 / 28). Widened `rizer-cluster` with five
-Session-level codec-delegation methods: `net_kernel_state`,
-`peer_node_name`, `net_ticktime` (via `rizer-net-kernel`),
-`globally_registered_names`, `whereis_globally` (via
-`rizer-global`). New `ClusterError::CompanionRequired` variant
-carries the absent-module atom; `Session::probe_companion`
-issues a `code:which/1` probe before any companion-backed
-verb. `ReplyParseError` widened with typed
-`NetKernel(NetKernelError)` and `Global(GlobalError)` variants
-(typed source preserved; `From` impls for both; `Display` +
-`Error::source` updated). `drive_codec` private helper keeps
-the poll loop in one place for codec-delegated paths. Layer
-check passes (rizer-net-kernel + rizer-global at layer 4;
-cluster at layer 6). Tests: 14 new unit tests + 2 new
-`#[ignore]`-gated realotp tests (codec-delegated verbs + the
-companion load / first-keys happy path).
+**Realotp test-discipline sweep + `rizer-cluster` widening +
+codec-sibling consolidation.** Three threads in one stretch:
+
+1. `rizer-cluster` widening (the planned Wave-2 closing chunk):
+   `ets::first_keys` via `rizer_companion:ets_first_keys/2`,
+   five Session-level codec-delegation methods over
+   `rizer-net-kernel` and `rizer-global`, typed `RemoteError` /
+   `NetKernel` / `Global` arms in `ReplyParseError`,
+   `ClusterError::CompanionRequired`, `Session::probe_companion`
+   over `code:which/1`. Companion `PROTOCOL_VSN` bumped to 2.
+
+2. `RpcEnvelope` consolidation: type promoted from each phase-9.5
+   codec sibling into `rizer-rpc` (~9 crates `pub use` the
+   canonical type now). Companion `PROTOCOL_VSN` literal
+   centralized in `rizer-companion-beams` constant; anchor tests
+   use the constant.
+
+3. Realotp test-discipline shift: removed `#[ignore]` from ~22
+   realotp/realepmd test files (live tests now run by default).
+   `OtpFixture::start` gains an automatic readiness gate (waits
+   for kernel + stdlib in `application_controller` running set).
+   Surfaced and fixed real test bugs: app-runtime-live boot-race
+   transient set widened to include `RpcTimeout`; epmd-blocking
+   poll_alive test was passing for the wrong reason (KILL_REQ
+   refused while a node is registered), now starts test EPMD with
+   `-relaxed_command_check` and asserts `KillResponse::Ok`.
+   Surfaced two crate-design issues: `EprofScope::All` traces
+   zero processes (empty rootset), and eprof's default
+   `{'_','_','_'}` pattern makes profile_stop / analyze iterate
+   every loaded module's MFAs on the peer -- both flagged as
+   open questions, three eprof + three fprof realotp tests
+   gated with that specific reason. Remaining cross-cutting
+   flake (fresh-connection NodeDown under workspace-parallel
+   load) is captured as its own open question; affected tests
+   are gated with that reason while the genuine fixes (auto-
+   readiness, NodeDown-aware poll_until on persistent_term,
+   `OtpFixture::wait_for_applications`) land in this same sweep.
+   Discipline addendum in `docs/stewardship/test-discipline.md`
+   on deadlines-over-point-sleeps.
 
 ## Up next
 
@@ -228,6 +247,49 @@ runs.
   Full parity needs threading an atom-encoding hook through
   `rizer_etf::encode_term`. Trigger: workload where Pid- or
   Export-heavy dist traffic measurably loses to OTP on hit rate.
+- **OtpFixture fresh-connection retry-through-NodeDown.** Many
+  `-live` realotp tests are intermittently flaky under
+  workspace-parallel load: the fixture's auto-readiness probe
+  runs on a transient connection that's discarded; the test's
+  own connection then opens fresh and can hit a NodeDown on its
+  first RPC before subsequent calls would succeed. `poll_until`
+  on the test side can't recover because the live's adapter is
+  hosed. Need a harness helper that returns a live which has
+  already round-tripped at least one no-op RPC (or that the
+  harness rebuilds internally on NodeDown). Touches every
+  `-live`'s `connect_to_fixture` helper. Trigger to act: any
+  follow-up willing to take the consolidation work. Affected
+  tests are gated with this exact reason. Detail in the
+  `#[ignore]` strings.
+- **eprof / fprof Pattern restriction.** `EprofScope::All`
+  encodes `start_profiling([])` -- empty rootset, traces zero
+  processes -- despite the now-corrected docs in `scope.rs`.
+  Beyond the naming, eprof's default `{'_','_','_'}` trace
+  pattern makes `profile_stop` and `analyze` iterate every
+  loaded module's MFAs on the peer; 5-minute timeouts are not
+  enough on a fully-loaded real OTP node. Three eprof + three
+  fprof realotp tests gated as a result. Fix shape: add a
+  Pattern parameter / variant (or a dedicated `AllProcesses`
+  variant for the rootset side) so callers can scope tracing
+  to a single module like `rex` or `code_server`. Routes
+  through `eprof:start_profiling/2`. Detail in
+  `docs/crates/rizer-eprof-live.md` open question 4.
+- **rizer-explorer + rizer-erldist-blocking realotp use a
+  hand-rolled erl spawn + `thread::sleep(500ms)`.** Both
+  predate `OtpFixture` and still gate readiness on a fixed
+  sleep that isn't enough under workspace-parallel load.
+  Porting to `OtpFixture` is straightforward for
+  `rizer-explorer`; `rizer-erldist-blocking` sits below the
+  harness in the layer DAG, so its readiness probe would have
+  to be inlined (an `EPMD-poll-until-alive` helper duplicated
+  locally). Both tests are gated with this reason.
+- **rizer-instrument-live realotp +Mim flag.**
+  `instrument:allocations/1` crashes with `badarg` on the
+  mise-pinned OTP 28 unless the node is started with
+  `+Mim true` (instrument-aware allocators). `OtpNodeSpec` has
+  no `emu_flags` field today; adding one unblocks the
+  instrument tests and is generally useful for any future test
+  that needs custom emu flags.
 - **erldist oracle residual variance in 4 scenarios.** Probe-level
   determinism + canon-level field substitution land 6/10
   scenarios byte-stable; atom_cache_cold/_warm/_full and post_tick
