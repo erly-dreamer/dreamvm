@@ -91,12 +91,25 @@ impl TraceLive {
     /// open trace sessions on demand. Multiple sequential
     /// sessions per `TraceLive` are supported; concurrent
     /// sessions are not (one tracer port per TraceLive in v0.1).
+    /// Standalone constructor per ADR 0022 (fabricated self_pid).
     pub fn connect(
         local: &HandshakeIdentity,
         peer: &NodeName,
         cookie: &str,
         options: &ConnectOptions,
     ) -> Result<Self, TraceLiveError>;
+
+    /// Node-bound constructor per ADR 0022; anticipated. Borrows
+    /// a real local pid from the supplied Node's ProcessRegistry
+    /// and returns it alongside the configured client. Lands when
+    /// the first Node-hosted consumer materialises (likely Wave-4
+    /// alongside `rizer-node`'s buildout).
+    pub fn with_node(
+        node: &Node,
+        peer: &NodeName,
+        cookie: &str,
+        options: &ConnectOptions,
+    ) -> Result<(Self, Pid), TraceLiveError>;
 
     /// Start a trace session per the recipe. The returned
     /// `TraceSession` is an iterator of typed events.
@@ -145,6 +158,41 @@ impl<'a> Drop for TraceSession<'a> {
     fn drop(&mut self);
 }
 ```
+
+### Identity sources
+
+Per ADR 0022, every client-style crate that synthesises caller
+identity exposes two constructors -- one for the **standalone**
+shape (no `rizer-node` present; identity is fabricated) and one
+for the **Node-bound** shape (a hosting `rizer-node`'s
+`ProcessRegistry` is the source of truth for the local pid).
+
+- **Standalone** (`TraceLive::connect`). Synthesises a
+  fabricated `self_pid` against the supplied `HandshakeIdentity`.
+  The pid is never registered with any peer, serves only as the
+  originator-slot value the wire format demands, and inherits
+  the `block_call` Gleader divergence (see `docs/by-design.md`).
+  Mode-A initiator-only consumers with no `rizer-node` use this
+  path. This is the only constructor shipping today.
+
+- **Node-bound** (`TraceLive::with_node`, anticipated). When a
+  consumer is running a `rizer_node::Node`, the Node-bound
+  constructor borrows a real local pid from the Node's
+  `ProcessRegistry`, binds this client to it, and returns the
+  pid to the consumer so they can `recv` on the mailbox.
+  Reply routing lands in a real mailbox; `group_leader:
+  self_pid` becomes meaningful (IO arrives as messages, not
+  silent drops); peer-side `process_info(Pid, ...)` sees a
+  real live pid. Note that the tracer port still uses its own
+  TCP tracer connection regardless of which constructor is
+  used; this Node binding affects the RPC control-plane
+  identity only. Lands when the first Node-hosted consumer
+  materialises (likely Wave-4 alongside `rizer-node`'s
+  buildout).
+
+Both constructors share the rest of the public surface
+(trace, peer, close, the `TraceSession` iterator); state-machine
+logic does not branch on which constructor was used.
 
 ### Recipe shape
 

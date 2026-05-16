@@ -17,7 +17,17 @@ layer 4); this crate owns the connection-driving wrapper:
   `rizer-erldist-blocking`).
 - `SysLive::connect(local, peer, cookie, options)` -- performs
   the EPMD lookup + dist handshake + local-caller synthesis,
-  returning a ready-to-use client.
+  returning a ready-to-use client. The **standalone**
+  constructor per ADR 0022; fabricates a `self_pid`.
+- `SysLive::with_node(node: &Node, peer, cookie, options)
+  -> Result<(SysLive, Pid), SysLiveError>` -- the **Node-bound**
+  constructor per ADR 0022. Borrows a real local pid from the
+  supplied `rizer_node::Node`'s `ProcessRegistry` rather than
+  synthesising one, returning the configured client plus the
+  `Pid` the consumer should `recv` on for reply traffic.
+  Anticipated; lands when the first Node-hosted consumer
+  materialises (likely Wave-4 alongside `rizer-node`'s
+  buildout). See *Identity sources* below.
 - Four typed methods, one per BIF (`get_status`, `get_state`,
   `log`, `statistics`), each of which encodes its arguments via
   the sans-io sibling's encoder, drives the RPC round trip, and
@@ -32,6 +42,40 @@ that want only the encoders / decoders without the I/O stack
 compose against that crate directly.
 
 Reference: `lib/stdlib/src/sys.erl`.
+
+## Identity sources
+
+Per ADR 0022, every client-style crate that synthesises caller
+identity exposes two constructors -- one for the **standalone**
+shape (no `rizer-node` present; identity is fabricated) and one
+for the **Node-bound** shape (a hosting `rizer-node`'s
+`ProcessRegistry` is the source of truth for the local pid).
+
+- **Standalone** (`SysLive::connect`). The constructor above
+  synthesises a fabricated `self_pid` against the supplied
+  `LocalCaller`. The pid is never registered with any peer,
+  serves only as the originator-slot value the wire format
+  demands, and inherits the `block_call` Gleader divergence
+  (see `docs/by-design.md`). Mode-A initiator-only consumers
+  with no `rizer-node` use this path. This is the only
+  constructor shipping today.
+
+- **Node-bound** (`SysLive::with_node`, anticipated). When a
+  consumer is running a `rizer_node::Node`, the Node-bound
+  constructor borrows a real local pid from the Node's
+  `ProcessRegistry`, binds this client to it, and returns the
+  pid to the consumer so they can `recv` on the mailbox.
+  Reply routing lands in a real mailbox; `group_leader:
+  self_pid` becomes meaningful (IO arrives as messages, not
+  silent drops); peer-side `process_info(Pid, ...)` sees a
+  real live pid. Lands when the first Node-hosted consumer
+  materialises (likely Wave-4 alongside `rizer-node`'s
+  buildout).
+
+The two constructors share the rest of the public surface; the
+typed BIF methods and the error type are identical on either
+path. State-machine logic does not branch on which constructor
+was used.
 
 ## Scope
 

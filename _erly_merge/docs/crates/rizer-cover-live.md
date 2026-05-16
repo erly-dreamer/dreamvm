@@ -157,6 +157,15 @@ pub enum ModuleFilter {
 
 impl<'a, A: rizer_erldist::Adapter> CoverSession<'a, A> {
     // -- Single-node lifecycle --
+    //
+    // Identity sources per ADR 0022: this crate borrows the caller's
+    // `&mut rizer_rpc::Rpc` rather than synthesising its own identity,
+    // so the two-constructor split (standalone vs Node-bound) lives one
+    // level up at rizer-rpc. A Mode-A consumer passes an Rpc built via
+    // `Rpc::new`; a Mode-B/C consumer passes an Rpc built via
+    // `Rpc::with_node`. CoverSession itself does not need a separate
+    // `with_node` constructor; the identity it presents on the wire is
+    // whichever shape the supplied Rpc was constructed with.
 
     /// Begin a single-peer coverage session. Probes
     /// `code:coverage_support()` to resolve `Auto`; installs the
