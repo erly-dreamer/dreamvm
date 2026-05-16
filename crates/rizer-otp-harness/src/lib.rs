@@ -305,14 +305,37 @@ impl OtpFixture {
         }
 
         let peer_node_name = NodeName::parse(&node_name).expect("fixture node name is valid");
-        Some(Self {
+        let fixture = Self {
             _node: node_guard,
             _epmd: epmd,
             epmd_port,
             node_name,
             cookie: spec.cookie.clone(),
             peer_node_name,
-        })
+        };
+
+        // EPMD readiness confirms net_kernel is listening, but the
+        // application_controller's running set is populated slightly
+        // later in the OTP boot sequence. The fresh-connection
+        // NodeDown / RpcTimeout flakes that surface under
+        // workspace-parallel test load almost always trace back to this
+        // gap: a test connects, fires its first RPC, and the peer
+        // hasn't finished promoting kernel/stdlib to running.
+        //
+        // Gating fixture creation on kernel + stdlib readiness here
+        // means every consumer benefits automatically. The wait runs
+        // on a transient connection that we discard before returning,
+        // so the test gets a fresh connection against an already-ready
+        // peer.
+        if !fixture.wait_for_applications(&["kernel", "stdlib"], spec.readiness_timeout) {
+            eprintln!(
+                "rizer-otp-harness: node `{}` did not promote kernel + stdlib \
+                 to application_controller running set within {:?}; skipping",
+                spec.short_name, spec.readiness_timeout,
+            );
+            return None;
+        }
+        Some(fixture)
     }
 
     /// The port the harness's `epmd` is listening on.

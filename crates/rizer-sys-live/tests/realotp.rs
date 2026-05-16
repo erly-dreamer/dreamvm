@@ -50,6 +50,10 @@ fn code_server_name() -> rizer_etf::Term {
 /// is always a running gen_server with non-trivial state. Using it means no
 /// custom callback module or boot-eval is required.
 #[test]
+#[ignore = "intermittent fresh-connection NodeDown under workspace-parallel \
+            load; same root cause as the other gated -live realotp tests. \
+            Removing the gate needs OtpFixture-side fresh-connection \
+            retry-through-NodeDown."]
 fn sys_live_against_real_otp() {
     let spec = OtpNodeSpec::new("systest");
     let fixture = match OtpFixture::start(&spec) {

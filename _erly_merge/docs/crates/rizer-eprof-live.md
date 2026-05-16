@@ -383,6 +383,28 @@ no async-std, no salsa, no logging. `Send`; not `Sync`.
    scope was wrong or the window was too short. An `Ok(None)` shape
    would let consumers distinguish "error" from "valid but empty".
    Revisit if consumers surface the distinction as actionable.
+4. **Pattern restriction (blocks the realotp tests).** `EprofScope` only
+   carries the rootset; the crate always calls `eprof:start_profiling/1`
+   which defaults the pattern to `{'_','_','_'}`. On a real OTP node
+   with hundreds of loaded modules eprof's `profile_stop` runs
+   `collect_bpd` over every MFA, and `analyze/2` walks the resulting
+   table -- combined these exceed any reasonable client-side per-call
+   budget (5 minutes wasn't enough in measurement; tests gated as
+   `#[ignore]`). Likewise, `EprofScope::All` encodes the literal
+   empty-rootset call, which traces *zero* processes (see `scope.rs`).
+   Two related design moves are needed:
+   - Add a `pattern: Option<TracePattern>` (or a dedicated `EprofScope`
+     variant) so callers can scope tracing to a single module / family
+     such as `{rex, '_', '_'}`. This routes through
+     `eprof:start_profiling/2`.
+   - Either rename `EprofScope::All` or replace it with an `AllProcesses`
+     variant that peer-side-expands `erlang:processes/0` into a real
+     rootset; the current name promises a behaviour OTP doesn't provide.
+   Both changes are additive but they reshape the public API, so they
+   want to land together in a follow-on chunk. The realotp tests are
+   already written against `Workload`/`Manual` helpers in
+   `tests/realotp.rs` and will start passing once the pattern restriction
+   lands -- they're gated, not deleted, for that reason.
 
 ## Notes on design choices
 

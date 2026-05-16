@@ -24,6 +24,18 @@ use rizer_erldist_blocking::Adapter;
 /// `DEFAULT_RPC_TIMEOUT + duration`.
 pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Per-call timeout for `eprof:profile_stop` and `eprof:analyze/2`.
+///
+/// These BIFs iterate over every loaded module's MFAs (eprof's default
+/// pattern is `{'_','_','_'}` so trace_info is queried for every traced
+/// function). On a real OTP node with hundreds of loaded modules the
+/// peer-side work can run for many seconds even when the captured trace
+/// data is small. The 5-second `DEFAULT_RPC_TIMEOUT` was tuned for
+/// targeted-pattern usage and is too tight here. See `EprofScope` docs
+/// and the scope-doc open question for the longer-term fix
+/// (Pattern-restricted profiling).
+pub const ANALYZE_RPC_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Temp file path used for `eprof:log/1` + `file:read_file/1`.
 ///
 /// eprof writes analysis output to this file; the live wrapper
@@ -184,7 +196,10 @@ impl<A: Adapter> EprofLive<A> {
     /// Reference: `eprof.erl` `stop_profiling/0` (line 379).
     pub fn stop_profiling(&mut self) -> Result<(), EprofLiveError> {
         let env = encode_stop_profiling_call();
-        let reply = self.run_rpc(env, DEFAULT_RPC_TIMEOUT)?;
+        // stop_profiling triggers eprof's collect_bpd which queries
+        // trace_info for every MFA in every loaded module. Use the longer
+        // ANALYZE_RPC_TIMEOUT, not DEFAULT_RPC_TIMEOUT.
+        let reply = self.run_rpc(env, ANALYZE_RPC_TIMEOUT)?;
         extract_stop_profiling_reply(reply)
     }
 
@@ -202,7 +217,10 @@ impl<A: Adapter> EprofLive<A> {
     /// Reference: `eprof.erl` `analyze/2` (line 145).
     pub fn analyze(&mut self) -> Result<EprofAnalysis, EprofLiveError> {
         let env = encode_analyze_call();
-        let reply = self.run_rpc(env, DEFAULT_RPC_TIMEOUT)?;
+        // analyze walks the per-MFA Bpd table collected by stop_profiling
+        // and writes the full report to the log file. Use the longer
+        // ANALYZE_RPC_TIMEOUT for the same reason stop_profiling does.
+        let reply = self.run_rpc(env, ANALYZE_RPC_TIMEOUT)?;
         let analyzed = extract_analyze_reply(reply)?;
         if !analyzed {
             return Err(EprofLiveError::NothingToAnalyze);
@@ -285,8 +303,10 @@ impl<A: Adapter> EprofLive<A> {
         let sleep_result = self.run_rpc(sleep_env, sample_sleep_timeout(duration));
 
         // Step 5: stop profiling -- always attempted so tracing is removed.
+        // Uses ANALYZE_RPC_TIMEOUT because eprof's profile_stop runs
+        // collect_bpd over every loaded module's MFAs.
         let stop_prof_env = encode_stop_profiling_call();
-        let _stop_prof_reply = self.run_rpc(stop_prof_env, DEFAULT_RPC_TIMEOUT);
+        let _stop_prof_reply = self.run_rpc(stop_prof_env, ANALYZE_RPC_TIMEOUT);
         // Ignore stop_profiling errors; the sleep failure is more informative.
 
         // Propagate sleep error after stop_profiling attempt.
@@ -313,7 +333,8 @@ impl<A: Adapter> EprofLive<A> {
     /// into one operation. Does not call stop/0.
     fn analyze_and_collect(&mut self) -> Result<EprofAnalysis, EprofLiveError> {
         let env = encode_analyze_call();
-        let reply = self.run_rpc(env, DEFAULT_RPC_TIMEOUT)?;
+        // ANALYZE_RPC_TIMEOUT for the same reason as the public analyze().
+        let reply = self.run_rpc(env, ANALYZE_RPC_TIMEOUT)?;
         let analyzed = extract_analyze_reply(reply)?;
         if !analyzed {
             return Err(EprofLiveError::NothingToAnalyze);
