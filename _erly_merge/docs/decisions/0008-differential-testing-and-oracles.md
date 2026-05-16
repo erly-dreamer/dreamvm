@@ -79,6 +79,15 @@ Tests load the oracle file and assert our impl against each entry:
   error variant. If our impl accepts where Erlang rejects, the test
   fails with a clear message naming the divergence.
 
+The structural assertion in `<crate>_oracle.rs` must inspect every
+field that appears in the scope doc's wire-shape block, not just
+the ones convenient to extract. Clean decode is necessary but
+not sufficient: the oracle bytes can be correct while the assertion
+silently ignores the field that diverges. See
+`docs/stewardship/test-discipline.md` "rhetorical shortcuts that
+look reasonable and are not" for the rizer-rpc erpc-options
+precedent.
+
 Oracles are regenerated deliberately, not automatically. The
 trigger to regenerate is: a change to OTP's behaviour for the inputs
 we cover, a new curated input added to answer a new question, or an

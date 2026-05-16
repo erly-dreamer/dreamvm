@@ -155,6 +155,30 @@ not:
   right."** This is the same trap from the encode/decode angle:
   a symmetric bug is invisible to a round-trip. The oracle
   reads bytes the implementation did not write.
+- **"The oracle scenario decodes cleanly, so the wire shape
+  matches what the scope doc claims."** Clean decode means the
+  byte stream is parseable, not that every field carries the
+  value the scope doc says it should. The Wave-1 `rizer-rpc`
+  erpc-options chunk passed its oracle scenario for months
+  because the structural assertion checked module / function /
+  arity / arg-list of the `SpawnRequest`, never the `options`
+  field. OTP's `spawn_request/4` BIF strips local-control
+  options before they hit the wire (`dist.c:5959`), so the
+  scope-doc claim of `[{reply, error_only}, monitor]` was
+  wrong about the wire shape; the actual wire is `[monitor]`.
+  Round-trip property tests against rizer's own model passed
+  because encoder and decoder agreed on the wrong shape; the
+  oracle's *bytes* were correct but the *assertion* didn't
+  inspect the field that diverged. The discipline: **the
+  structural assertion in `<crate>_oracle.rs` must inspect
+  every field that appears in the scope doc's wire-shape
+  block, not just the ones convenient to extract.** If a field
+  is named in the scope doc, it is in the assertion. "The
+  oracle scenario exists" is necessary but not sufficient;
+  what it asserts on is what gets pinned. See
+  `docs/upstream-footguns.md` "spawn_request/4 BIF strips
+  local-control options before the wire" for the bug that
+  earned this entry.
 
 The honest reasons to defer an oracle scenario are
 engineering-bounded ("OTP no longer emits this opcode at the
