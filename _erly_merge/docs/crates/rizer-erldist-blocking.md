@@ -1,6 +1,6 @@
 # rizer-erldist-blocking
 
-Status: anticipated (widened scope)
+Status: ready
 Release: v0.1
 Layer: 5 (see xtask layer map; depends on `rizer-symbols`,
 `rizer-erldist`, `rizer-epmd-blocking`)
@@ -37,65 +37,22 @@ test against a real OTP node*. The wire-format oracle lives
 one layer down in `rizer-erldist`; the adapter's job is only
 to drive bytes through it.
 
-## Currently implemented / Pending implementation
+## Implementation notes
 
-The crate has prior implementation work covering the
-previously-narrower scope; the foundation-buildout amendment
-widened the declared domain past what is in the codebase
-today.
+All scope items are implemented. The full surface includes `connect`
++ `bind` (with EPMD registration via `rizer-epmd-blocking`),
+`DistConnection` (send, send_blocking, poll, lifecycle_events,
+pending_write_bytes, health_check, stats, close, into_inner, Drop),
+`DistListener` + `DistListenerNoEpmd` (accept, accept_with_timeout,
+set_accept_predicate, local_addr, epmd_registered_port), `AcceptOptions`,
+`AcceptDecision`, `TickConfig` (with ClockSource), `DistConnectionEvent`,
+`DistConnectionStats`, and the full `DistBlockingError` + `TimeoutStage`
+enumerations. `impl rizer_erldist::Adapter for DistConnection` ships here
+next to the type.
 
-**Currently implemented (extant scope):**
-
-- `connect` initiator flow: EPMD port lookup, TCP connect,
-  handshake exchange, returns a `DistConnection`.
-- `DistConnection::send` / `poll` / `peer` / `negotiated_flags`
-  / `close` / `into_inner` surface over `std::net::TcpStream`.
-- 4-byte length-prefix framing buffer, keepalive (tick) timer,
-  write coalescing.
-- `Drop` for graceful shutdown.
-- Integration test against a real OTP node for initiator
-  handshake plus a baseline post-handshake exchange.
-
-**Pending implementation (widened scope):**
-
-- `DistConnection::send_blocking`: OTP-faithful sender-suspension
-  variant that loops on the existing `send` + `poll` until the
-  write buffer drains or a `deadline: Instant` expires. Pairs
-  with the existing `send` (error-on-overflow) to cover both
-  Rust idioms.
-- Acceptor flow: `DistListener`, `bind` constructor (with EPMD
-  registration), `accept`, `accept_with_timeout`,
-  `set_accept_predicate`, `local_addr`, `epmd_registered_port`.
-- `AcceptOptions` (with `epmd`, `handshake_timeout`, `tick`,
-  `max_simultaneous_handshakes`) and `AcceptDecision`
-  (`Accept` / `Refuse` / `AllowSimultaneous` / `NotAllowed`).
-- Lifecycle event stream (`DistConnectionEvent`,
-  `lifecycle_events()`) with `HandshakeBegin`,
-  `HandshakeComplete`, `TickSent`, `TickReceived`,
-  `BackpressureWarning`, `BackpressureRecovered`,
-  `PeerNotResponding`, `PeerClosed`, `Closed` variants.
-- Proactive backpressure: `pending_write_bytes()` accessor,
-  configurable `backpressure_warn_pct` /
-  `backpressure_recover_pct` thresholds on `TickConfig`,
-  hysteresis-based lifecycle events for high/low watermarks.
-- Pluggable `ClockSource` trait + `clock_source` config slot
-  on `TickConfig` for deterministic tick-timer testing.
-- `health_check` round-trip probe (uses canonical rex RPC path
-  via `erlang:node/0`).
-- `DistConnectionStats` plus `stats()` accessor surfacing
-  bytes / messages / ticks counts, `connected_at`,
-  `last_event_at`, `current_pending_write_bytes`,
-  `negotiated_flags`, and optional `atom_cache` stats.
-- New `DistBlockingError` variants: `EpmdRegister`, `Bind`,
-  `Accept`, `TooManyPendingHandshakes`, `HealthCheckMismatch`,
-  `AcceptRefused`.
-- New `TimeoutStage` variants: `AcceptHandshakeWrite`,
-  `AcceptHandshakeRead`, `HealthCheck`.
-- Canonical `impl rizer_erldist::Adapter for DistConnection`
-  (the trait moves to `rizer-erldist` per the foundation
-  amendment).
-- Acceptor-side integration tests driving an OTP node to
-  initiate against our listener.
+Acceptor-side integration test against a real OTP node (`tests/realotp.rs`
+acceptor half) is `#[ignore]`-gated pending scheduling; the unit-level
+acceptor tests cover the wire sequence against the in-process harness.
 
 ## Scope
 
@@ -1034,6 +991,35 @@ removed rather than kept for history.
 2. **TLS.** Owned by the sibling `rizer-erldist-tls-blocking`
    crate; see its scope doc for its open design questions.
    No question lives here.
+3. **`run_handshake_in_memory` for `AllowSimultaneous`.** The
+   `AllowSimultaneous` acceptor path drives the handshake
+   manually (custom status byte) but still needs a
+   `Connection` object, which can only be produced via
+   `Handshake::into_connection` (a `pub(crate)` path in
+   `rizer-erldist`). The current implementation spins a
+   loopback TCP pair in-process to run a synthetic
+   initiator+acceptor handshake and extract the `Connection`.
+   This works but is fragile (spawns a thread, uses real
+   sockets). Trigger: expose
+   `Connection::establish(negotiated_flags, local_creation,
+   peer_creation)` as a public constructor in `rizer-erldist`,
+   then replace the in-memory pair with a direct call.
+4. **`HealthCheckMismatch` reachability.** The `health_check`
+   implementation accepts any `DistEvent::Message` as health
+   evidence (no ref matching). `DistEvent::BadFrame` -- the
+   only other non-tick event that maps to `HealthCheckMismatch`
+   -- is intercepted by `poll`'s `signal_closed_or_err` path
+   and becomes `DistEvent::Closed` before `health_check` sees
+   it. In practice `HealthCheckMismatch` is unreachable via the
+   current code path. Trigger: add ref matching to
+   `health_check` so it can distinguish "reply with wrong tag"
+   from "connection closed before reply."
+5. **Acceptor-side real-OTP integration test.** The
+   `tests/realotp.rs` acceptor half (OTP node initiates
+   `net_kernel:connect_node/1` against our `DistListener`) is
+   `#[ignore]`-gated and not yet scripted. Trigger: add when
+   scheduling the integration test run or when the multi-OTP
+   CI matrix lands.
 
 ## Notes on design choices
 

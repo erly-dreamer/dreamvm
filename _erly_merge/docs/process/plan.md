@@ -34,45 +34,34 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Wave 1, `rizer-erldist-blocking` widening.** Fourth Wave 1
-chunk. Brings the blocking adapter to the surface declared in
-its scope doc: acceptor side of the dist listener, lifecycle
-stream event surface, backpressure / write-coalescing hooks,
-clock / health / stats reporting, and the `send_blocking`
-companion to the existing async send path. Per the
-adapter-tier discipline this stays a thin driver over the
-sans-io `rizer-erldist` state machines; no protocol changes.
-**DoD:** scope-doc Pending-implementation bullets drop the
-relevant lines, unit tests + harness exercise (mock acceptor
-+ lifecycle stream) green, five workspace gates green. Detail
-in `docs/crates/rizer-erldist-blocking.md`.
-
-After `rizer-erldist-blocking` lands, the last Wave-1 piece:
-`rizer-rpc` widening (`erpc_call` + `server_call` + direct
-`gen_server_call` + cancellation). Wave 1 reads flush when the
-three scope docs match code.
+**Wave 1, `rizer-rpc` widening.** Fifth and final Wave-1
+chunk. Brings the RPC crate to the surface declared in its
+scope doc: `erpc_call`, `server_call`, direct `gen_server_call`,
+and cancellation. Depends on the widened `rizer-erldist-blocking`
+adapter now that the acceptor flow and backpressure surface are
+in place.
+**DoD:** scope-doc Pending-implementation bullets cleared,
+unit tests green, five workspace gates green. Wave 1 reads
+flush when all three scope docs (`rizer-erldist`,
+`rizer-erldist-blocking`, `rizer-rpc`) match code. Detail in
+`docs/crates/rizer-rpc.md`.
 
 ## Last completed
 
-**`rizer-erldist` trace-token (`_TT`) opcode coverage.**
-Third Wave 1 chunk. Adds `trace_token: Option<Term>` pass-through
-field to `Send`, `Exit`, `RegSend`, `Exit2`, `SendSender`,
-`PayloadExit`, `PayloadExit2`, `AliasSend`; decoder collapses
-the `_TT` opcodes (12, 13, 16, 18, 23, 25, 27, 34) onto the
-non-TT variant with `Some(token)`; encoder picks the `_TT`
-opcode when `Some`. Six of the eight `_TT` shapes append the
-token (`{op, ..., Token}`); EXIT_TT (13) and EXIT2_TT (18)
-insert the token BEFORE the Reason field per
-`erl_dist_protocol.md:941,949` -- the initial buildout assumed
-the universal append pattern and was caught by fresh-eyes
-review. 8 decode + round-trip tests in `connection_unit.rs`;
-`UNSUPPORTED_OPS` shrinks from 9 entries to 2 (just op 4 obsolete
-unlink + op 37 ALTACT_SIG_SEND). Lands as two commits: buildout
-(105 construction-site sweep across 24 files), then the
-fresh-eyes review fix for the EXIT_TT/EXIT2_TT wire order. No
-new oracle scenario (the `_TT` shape is structural and the
-existing non-TT scenarios cover the wire framing). Scope-doc
-Pending-implementation bullet dropped.
+**`rizer-erldist-blocking` widening.** Fourth Wave 1 chunk.
+Full acceptor surface (`DistListener` / `bind`, accept predicate,
+`AcceptDecision`), lifecycle event stream (`DistConnectionEvent`,
+`HandshakeBegin` / `HandshakeComplete` / `TickSent` /
+`TickReceived` / `BackpressureWarning` / `BackpressureRecovered` /
+`PeerNotResponding` / `PeerClosed` / `Closed`), backpressure
+hysteresis with configurable thresholds, pluggable `ClockSource`
+for deterministic tick testing, `send_blocking`, `health_check`,
+`DistConnectionStats`, and the full `DistBlockingError` +
+`TimeoutStage` enumeration. Three review-fix commits: `send_blocking`
+arm that was swallowing real I/O errors as Timeout, `health_check`
+building `from_pid` from the peer node instead of the local node,
+and missing health_check tests. 28 unit tests; scope-doc status
+flipped to `ready`; roadmap rows updated.
 
 ## Up next
 

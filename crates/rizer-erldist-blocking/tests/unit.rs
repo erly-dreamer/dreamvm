@@ -945,29 +945,43 @@ fn send_blocking_timeout_when_peer_never_reads() {
 
 /// Lifecycle events include `HandshakeComplete` after a successful connect.
 ///
-/// `HandshakeComplete` is not emitted by the current implementation
-/// (it's wired in the future for the acceptor flow); verify at least
-/// `TickSent` appears after polling.
+/// `HandshakeBegin` and `HandshakeComplete` are emitted immediately after
+/// `connect` returns, before any `poll`. Verify their presence and order.
 #[test]
-fn lifecycle_handshake_events_are_absent_on_initiator() {
-    // The initiator path does not push HandshakeComplete into lifecycle_queue
-    // (that's an acceptor event). Verify we get no spurious events at connect.
+fn lifecycle_handshake_events_present_after_connect() {
     let (addr, _handle) = spawn_success_harness();
     let opts = fast_tick_opts(addr);
     let mut conn =
         connect_at(addr, &local_identity(), &peer_name(), COOKIE, &opts).expect("connect");
 
     let events = conn.lifecycle_events();
-    // No HandshakeBegin or HandshakeComplete on the initiator path.
-    for ev in &events {
-        assert!(
-            !matches!(
-                ev,
-                DistConnectionEvent::HandshakeBegin | DistConnectionEvent::HandshakeComplete { .. }
-            ),
-            "unexpected lifecycle event on initiator: {ev:?}"
-        );
-    }
+    let has_begin = events
+        .iter()
+        .any(|e| matches!(e, DistConnectionEvent::HandshakeBegin));
+    let has_complete = events
+        .iter()
+        .any(|e| matches!(e, DistConnectionEvent::HandshakeComplete { .. }));
+    assert!(
+        has_begin,
+        "expected HandshakeBegin in lifecycle events; got: {events:?}"
+    );
+    assert!(
+        has_complete,
+        "expected HandshakeComplete in lifecycle events; got: {events:?}"
+    );
+    // HandshakeBegin must precede HandshakeComplete.
+    let begin_pos = events
+        .iter()
+        .position(|e| matches!(e, DistConnectionEvent::HandshakeBegin))
+        .unwrap();
+    let complete_pos = events
+        .iter()
+        .position(|e| matches!(e, DistConnectionEvent::HandshakeComplete { .. }))
+        .unwrap();
+    assert!(
+        begin_pos < complete_pos,
+        "HandshakeBegin must precede HandshakeComplete"
+    );
 }
 
 /// `TickSent` lifecycle events appear after polling for long enough.

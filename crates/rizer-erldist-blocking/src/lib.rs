@@ -2567,6 +2567,18 @@ fn build_dist_connection(
     local_node_name: NodeName,
     local_creation: u32,
 ) -> DistConnection {
+    // Seed the lifecycle queue with handshake events so consumers see
+    // HandshakeBegin + HandshakeComplete regardless of whether this connection
+    // came from `connect` or `accept`. The scope doc specifies these fire once
+    // during connect or accept; seeding at construction is the only point in
+    // the flow where both the socket and the peer_info are available.
+    let mut lifecycle_queue = VecDeque::new();
+    lifecycle_queue.push_back(DistConnectionEvent::HandshakeBegin);
+    lifecycle_queue.push_back(DistConnectionEvent::HandshakeComplete {
+        peer: peer_info.name.clone(),
+        peer_creation: peer_info.creation,
+    });
+
     DistConnection {
         socket: Some(socket),
         connection: Some(connection),
@@ -2578,7 +2590,7 @@ fn build_dist_connection(
         last_write_at: now,
         last_read_at: now,
         event_queue: VecDeque::new(),
-        lifecycle_queue: VecDeque::new(),
+        lifecycle_queue,
         closed_signaled: false,
         bytes_sent: 0,
         bytes_received: 0,
