@@ -1150,3 +1150,68 @@ fn acceptor_handshake_refuse() {
         "expected AcceptRefused(Refuse), got: {err}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// health_check tests
+// ---------------------------------------------------------------------------
+
+/// `health_check` times out when the peer completes the handshake but never
+/// sends any reply.
+#[test]
+fn health_check_timeout_when_peer_silent() {
+    let (addr, _handle) = spawn_harness(|mut stream| {
+        do_harness_handshake(&mut stream, "peer@127.0.0.1");
+        // Hold the connection open but never send anything.
+        // Drain what the initiator sends so TCP doesn't block the send path.
+        stream
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .ok();
+        let mut tmp = [0u8; 256];
+        for _ in 0..20 {
+            let _ = stream.read(&mut tmp);
+        }
+        Vec::new()
+    });
+
+    let opts = fast_tick_opts(addr);
+    let mut conn =
+        connect_at(addr, &local_identity(), &peer_name(), COOKIE, &opts).expect("connect");
+
+    let err = conn
+        .health_check(Duration::from_millis(200))
+        .expect_err("should time out");
+
+    assert!(
+        matches!(
+            err,
+            DistBlockingError::Timeout {
+                stage: TimeoutStage::HealthCheck
+            }
+        ),
+        "expected Timeout(HealthCheck), got: {err}"
+    );
+}
+
+/// `health_check` returns an error when the peer closes the connection
+/// immediately after the handshake.
+#[test]
+fn health_check_error_when_peer_closes() {
+    let (addr, _handle) = spawn_harness(|mut stream| {
+        do_harness_handshake(&mut stream, "peer@127.0.0.1");
+        drop(stream); // Close immediately.
+        Vec::new()
+    });
+
+    let opts = fast_tick_opts(addr);
+    let mut conn =
+        connect_at(addr, &local_identity(), &peer_name(), COOKIE, &opts).expect("connect");
+
+    // Give the harness a moment to close its side.
+    std::thread::sleep(Duration::from_millis(50));
+
+    let result = conn.health_check(Duration::from_millis(500));
+    assert!(
+        result.is_err(),
+        "expected Err when peer closed; got: {result:?}"
+    );
+}

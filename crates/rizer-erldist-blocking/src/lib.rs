@@ -705,12 +705,18 @@ pub struct DistConnection {
     connected_at: Instant,
     // Backpressure hysteresis state.
     backpressure_warned: bool,
+    // Local node identity -- used to build from_pid in health_check so the
+    // reply is addressed back to us, not to the peer's own node.
+    local_node_name: NodeName,
+    local_creation: u32,
 }
 
 impl fmt::Debug for DistConnection {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DistConnection")
             .field("peer_info", &self.peer_info)
+            .field("local_node_name", &self.local_node_name)
+            .field("local_creation", &self.local_creation)
             .field("negotiated_flags", &self.negotiated_flags)
             .field("write_buf_len", &self.write_buf.len())
             .field("closed_signaled", &self.closed_signaled)
@@ -886,7 +892,7 @@ impl DistConnection {
                     self.last_write_at = self.tick.clock_now();
                     return Ok(());
                 }
-                Ok(()) | Err(_) if Instant::now() >= deadline => {
+                Ok(()) if Instant::now() >= deadline => {
                     return Err(DistBlockingError::Timeout {
                         stage: TimeoutStage::Write,
                     });
@@ -934,14 +940,15 @@ impl DistConnection {
         let deadline = Instant::now() + timeout;
         let start = Instant::now();
 
-        // Build a local Pid for the from field.
+        // Build a local Pid for the from field.  Use our own node name and
+        // creation so the reply is addressed back to us over the dist
+        // connection, not to the peer's own node.
         let local_atom: Atom = self
-            .peer_info
-            .name
+            .local_node_name
             .to_string()
             .parse()
             .unwrap_or_else(|_| "nonode@nohost".parse().expect("static valid atom"));
-        let creation = self.peer_info.creation;
+        let creation = self.local_creation;
         let from_pid = Pid::new(local_atom.clone(), 0, 0, creation);
 
         // Build a unique reference as the call tag.
@@ -1571,6 +1578,8 @@ impl DistListener {
             negotiated_flags,
             self.options.tick.clone(),
             now,
+            self.local.node_name.clone(),
+            self.local.creation(),
         ))
     }
 
@@ -1801,6 +1810,8 @@ impl DistListener {
             negotiated_flags,
             self.options.tick.clone(),
             now,
+            self.local.node_name.clone(),
+            self.local.creation(),
         ))
     }
 }
@@ -2187,6 +2198,8 @@ fn run_handshake(
         negotiated_flags,
         options.tick.clone(),
         now,
+        local.node_name.clone(),
+        local.creation(),
     ))
 }
 
@@ -2393,6 +2406,8 @@ fn run_acceptor_state_machine_inner(
         negotiated_flags,
         options.tick.clone(),
         now,
+        local.node_name.clone(),
+        local.creation(),
     ))
 }
 
@@ -2532,6 +2547,8 @@ fn run_manual_acceptor_handshake_inner(
         negotiated_flags,
         options.tick.clone(),
         now,
+        local.node_name.clone(),
+        local.creation(),
     ))
 }
 
@@ -2547,6 +2564,8 @@ fn build_dist_connection(
     negotiated_flags: DFlags,
     tick: TickConfig,
     now: Instant,
+    local_node_name: NodeName,
+    local_creation: u32,
 ) -> DistConnection {
     DistConnection {
         socket: Some(socket),
@@ -2570,6 +2589,8 @@ fn build_dist_connection(
         last_event_at: None,
         connected_at: now,
         backpressure_warned: false,
+        local_node_name,
+        local_creation,
     }
 }
 
