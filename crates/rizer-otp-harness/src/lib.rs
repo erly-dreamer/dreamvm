@@ -27,8 +27,20 @@
 
 use std::net::{IpAddr, Ipv4Addr, TcpListener};
 use std::process::{Child, Command};
+use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
+
+// Serialise fixture start across threads within the same test binary.
+//
+// `free_port()` has a TOCTOU window: the port is released between the
+// TcpListener::bind probe and the subsequent epmd/erl bind. When several
+// tests start their OtpFixtures concurrently, two probes can observe the
+// same port, causing EPMD bind conflicts or node drops during handshake.
+// Holding this lock for the duration of OtpFixture::start eliminates the
+// race at the cost of serialising fixture creation (startup is ~100ms; the
+// overhead is negligible compared to the test run time).
+static FIXTURE_START_LOCK: Mutex<()> = Mutex::new(());
 
 use rizer_epmd_blocking::PortResponse;
 use rizer_erldist::{DFlags, HandshakeIdentity, HandshakeRole};
@@ -250,6 +262,9 @@ impl OtpFixture {
         if !epmd_available() || !erl_available() {
             return None;
         }
+        let _guard = FIXTURE_START_LOCK
+            .lock()
+            .expect("FIXTURE_START_LOCK poisoned");
         let epmd_port = free_port();
         let dist_port = free_port();
         let epmd = EpmdGuard::start(epmd_port)?;
