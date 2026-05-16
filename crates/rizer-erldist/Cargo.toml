@@ -13,7 +13,7 @@ description = "Erlang distribution protocol sans-io state machine for the rizer 
 rizer-symbols = { path = "../rizer-symbols" }
 rizer-etf = { path = "../rizer-etf" }
 md-5 = { workspace = true }
-rand = "0.9"
+rand = { workspace = true }
 
 [dev-dependencies]
 serde = { version = "1", features = ["derive"] }

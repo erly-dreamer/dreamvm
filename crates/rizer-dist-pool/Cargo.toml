@@ -16,7 +16,7 @@ rizer-symbols = { path = "../rizer-symbols" }
 rizer-erldist = { path = "../rizer-erldist" }
 rizer-erldist-blocking = { path = "../rizer-erldist-blocking" }
 thiserror = { workspace = true }
-rand = "0.9"
+rand = { workspace = true }
 
 [dev-dependencies]
 rizer-otp-harness = { path = "../rizer-otp-harness", features = ["mock"] }

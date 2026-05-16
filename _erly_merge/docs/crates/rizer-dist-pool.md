@@ -88,6 +88,14 @@ pub enum PoolEvent {
     ReconnectGaveUp { node: NodeName, attempts: u32, at: Instant },
 }
 
+// ReconnectGaveUp.attempts counts every connection attempt made
+// for this peer's current life-of-pool registration: the initial
+// connect (whether it succeeded and later dropped, or failed
+// immediately) plus every reconnect attempt. A peer registered
+// under ReconnectPolicy::None that reaches Up and then drops
+// emits ReconnectGaveUp { attempts: 1, .. } -- the successful
+// initial connect counts.
+
 // PeerUp fires on every successful Up transition: the initial
 // connect after `add_peer`, and every subsequent reconnect after
 // a PeerDown -> Reconnecting -> Up sequence. There is no
@@ -246,11 +254,19 @@ connector synchronously; if the peer is `Up`, return its
 adapter; otherwise drive `tick` internally until the peer is
 `Up`, the configured reconnect attempts are exhausted, or the
 internal deadline elapses. The deadline matches the connector's
-own timeout knob (the pool does not impose a second one). For
-an event-loop-shaped consumer (a cluster controller, an
-observability daemon, an explorer), `get` plus `add_peer` plus
-`tick` is the natural pattern; `get_or_connect` is for
-imperative call sites and one-shot tools.
+own timeout knob (the pool does not impose a second one). A
+peer in `Reconnecting { next_try_at }` state is honoured by
+spin-ticking through the reconnect delay rather than returning
+`Timeout` immediately -- waiting through a scheduled retry is
+what "drive `tick` until exhausted" means; bailing the moment
+the current state is non-`Up` would collapse the blocking and
+non-blocking variants. The internal deadline for a Reconnecting
+peer is `next_try_at + tick_interval`, giving the scheduled
+retry one full slice to fire. For an event-loop-shaped consumer
+(a cluster controller, an observability daemon, an explorer),
+`get` plus `add_peer` plus `tick` is the natural pattern;
+`get_or_connect` is for imperative call sites and one-shot
+tools.
 
 ### `add_peer` / `remove_peer`
 

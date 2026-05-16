@@ -13,7 +13,7 @@ description = "Erlang authentication-cookie reader for the rizer toolbox."
 # `docs/crates/rizer-cookie.md`.
 
 [dependencies]
-rand = "0.9"
+rand = { workspace = true }
 rizer-symbols = { path = "../rizer-symbols" }
 
 [dev-dependencies]
