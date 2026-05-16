@@ -102,6 +102,19 @@ enum Mode {
     /// polls return `[]`. The bool tracks whether the close event has
     /// already been emitted.
     DroppingAfterSend { closed_emitted: bool },
+    /// Replies-mode for the first `replies.len()` sends, then on the
+    /// next send (the (N+1)th) records the envelope but does NOT
+    /// capture an alias; the subsequent `poll` emits
+    /// [`DistEvent::Closed`] exactly once. Models the multi-RPC
+    /// install flow where the first N RPCs complete normally and the
+    /// last RPC's reply is lost to a dist-channel close. Used by
+    /// phase-9.5 install / lifecycle wrappers that have to assert the
+    /// orphan-aware error path on the trailing RPC of a sequence.
+    RepliesThenDrop {
+        pending_alias: Option<(Ref, Pid)>,
+        replies: VecDeque<Term>,
+        closed_emitted: bool,
+    },
 }
 
 impl MockAdapter {
@@ -170,6 +183,30 @@ impl MockAdapter {
         };
         (adapter, sent)
     }
+
+    /// Build a `MockAdapter` that replies normally for the first
+    /// `replies.len()` sends, then on the next send (the (N+1)th)
+    /// records the envelope but does NOT capture an alias; the
+    /// subsequent `poll` emits [`DistEvent::Closed`] exactly once.
+    ///
+    /// Use for testing the orphan-aware error path of multi-RPC
+    /// install flows (rizer-anchor, future phase-9.5 wrappers): the
+    /// first N RPCs of the sequence complete normally, the final
+    /// (orphan-zone) RPC's reply is lost to a dist-channel close,
+    /// and the consumer is expected to surface its "orphan with
+    /// disconnect-fired" error variant.
+    pub fn replies_then_drop(replies: Vec<Term>) -> (Self, Rc<RefCell<Vec<DistMessage>>>) {
+        let sent = Rc::new(RefCell::new(Vec::new()));
+        let adapter = Self {
+            sent: sent.clone(),
+            mode: Mode::RepliesThenDrop {
+                pending_alias: None,
+                replies: VecDeque::from(replies),
+                closed_emitted: false,
+            },
+        };
+        (adapter, sent)
+    }
 }
 
 impl Adapter for MockAdapter {
@@ -185,6 +222,22 @@ impl Adapter for MockAdapter {
             }
             Mode::DroppingAfterSend { .. } => {
                 // No alias capture: no reply will be delivered.
+                self.sent.borrow_mut().push(msg);
+                Ok(())
+            }
+            Mode::RepliesThenDrop {
+                pending_alias,
+                replies,
+                ..
+            } => {
+                if replies.is_empty() {
+                    // Trailing (N+1)th send: do NOT capture the alias,
+                    // so poll cannot synthesise a reply; the next poll
+                    // emits Closed instead.
+                    *pending_alias = None;
+                } else {
+                    *pending_alias = extract_alias(&msg);
+                }
                 self.sent.borrow_mut().push(msg);
                 Ok(())
             }
@@ -217,27 +270,50 @@ impl Adapter for MockAdapter {
             Mode::Replies {
                 pending_alias,
                 replies,
+            } => synthesise_alias_reply(pending_alias, replies),
+            Mode::RepliesThenDrop {
+                pending_alias,
+                replies,
+                closed_emitted,
             } => {
-                let Some(reply_term) = replies.pop_front() else {
-                    return Ok(vec![]);
-                };
-                let Some((alias, from)) = pending_alias.take() else {
-                    return Ok(vec![]);
-                };
-                let tag = Term::List {
-                    elements: vec![Term::Atom(atom("alias"))],
-                    tail: Box::new(Term::Reference(alias.clone())),
-                };
-                let message = Term::Tuple(vec![tag, reply_term]);
-                Ok(vec![DistEvent::Message(Box::new(DistMessage::AliasSend {
-                    from,
-                    alias,
-                    message,
-                    trace_token: None,
-                }))])
+                if !replies.is_empty() {
+                    synthesise_alias_reply(pending_alias, replies)
+                } else if !*closed_emitted && !self.sent.borrow().is_empty() {
+                    *closed_emitted = true;
+                    Ok(vec![DistEvent::Closed])
+                } else {
+                    Ok(vec![])
+                }
             }
         }
     }
+}
+
+/// Pop the next reply off `replies` and emit it as an `AliasSend` event
+/// using the captured `pending_alias`. Returns `Ok(vec![])` if either is
+/// empty (i.e. the consumer polled before sending, or all replies are
+/// consumed).
+fn synthesise_alias_reply(
+    pending_alias: &mut Option<(Ref, Pid)>,
+    replies: &mut VecDeque<Term>,
+) -> Result<Vec<DistEvent>, MockError> {
+    let Some(reply_term) = replies.pop_front() else {
+        return Ok(vec![]);
+    };
+    let Some((alias, from)) = pending_alias.take() else {
+        return Ok(vec![]);
+    };
+    let tag = Term::List {
+        elements: vec![Term::Atom(atom("alias"))],
+        tail: Box::new(Term::Reference(alias.clone())),
+    };
+    let message = Term::Tuple(vec![tag, reply_term]);
+    Ok(vec![DistEvent::Message(Box::new(DistMessage::AliasSend {
+        from,
+        alias,
+        message,
+        trace_token: None,
+    }))])
 }
 
 // ---------------------------------------------------------------------------

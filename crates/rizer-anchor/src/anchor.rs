@@ -13,7 +13,7 @@ use rizer_etf::Term;
 use rizer_rpc::{PendingId, Rpc, Status};
 use rizer_symbols::{NodeName, Pid};
 
-pub use rizer_erldist_blocking::Adapter;
+use rizer_erldist::Adapter;
 
 use crate::decoding::{
     decode_cleanup_anchor, decode_install_anchor, decode_load_binary, decode_otp_release,
@@ -31,17 +31,6 @@ use crate::types::CleanupAction;
 /// Equals [`rizer_companion_beams::COMPANION_PROTOCOL_VSN`]; the bundled
 /// blobs must speak this version or higher.
 pub const MIN_COMPANION_VERSION: u32 = COMPANION_PROTOCOL_VSN;
-
-// ---------------------------------------------------------------------------
-// RPC labels (static strings for error messages)
-// ---------------------------------------------------------------------------
-
-const LABEL_VERSION: &str = "rizer_companion:version";
-const LABEL_SYSTEM_INFO: &str = "erlang:system_info";
-const LABEL_LOAD_BINARY: &str = "code:load_binary";
-const LABEL_UPDATE: &str = "rizer_companion:update_anchor";
-const LABEL_PING: &str = "rizer_companion:ping_anchor";
-const LABEL_CLEANUP: &str = "rizer_companion:cleanup_anchor";
 
 // ---------------------------------------------------------------------------
 // Anchor
@@ -98,7 +87,7 @@ impl<'a, A: Adapter> Anchor<'a, A> {
             args_system_info_otp_release(),
         );
         send_msg(adapter, msg)?;
-        let release_reply = drive_pending(adapter, rpc, pending_id, timeout, LABEL_SYSTEM_INFO)?;
+        let release_reply = drive_pending(adapter, rpc, pending_id, timeout)?;
 
         let beams = rizer_companion_beams::all();
         let supported_range = otp_range(beams);
@@ -119,13 +108,13 @@ impl<'a, A: Adapter> Anchor<'a, A> {
             args_load_binary(companion_beam.bytes),
         );
         send_msg(adapter, msg)?;
-        let load_reply = drive_pending(adapter, rpc, pending_id, timeout, LABEL_LOAD_BINARY)?;
+        let load_reply = drive_pending(adapter, rpc, pending_id, timeout)?;
         decode_load_binary(load_reply)?;
 
         // Step 4: probe companion version.
         let (pending_id, msg) = rpc.call(atom("rizer_companion"), atom("version"), args_version());
         send_msg(adapter, msg)?;
-        let vsn_reply = drive_pending(adapter, rpc, pending_id, timeout, LABEL_VERSION)?;
+        let vsn_reply = drive_pending(adapter, rpc, pending_id, timeout)?;
         let peer_vsn: u32 = decode_version(vsn_reply)?;
         if peer_vsn < MIN_COMPANION_VERSION {
             return Err(AnchorError::Companion(
@@ -169,7 +158,7 @@ impl<'a, A: Adapter> Anchor<'a, A> {
             args_update_anchor(&self.anchor_pid, actions),
         );
         send_msg(self.adapter, msg)?;
-        let reply = drive_pending(self.adapter, self.rpc, pending_id, timeout, LABEL_UPDATE)?;
+        let reply = drive_pending(self.adapter, self.rpc, pending_id, timeout)?;
         decode_update_anchor(reply)
     }
 
@@ -181,7 +170,7 @@ impl<'a, A: Adapter> Anchor<'a, A> {
             args_ping_anchor(&self.anchor_pid),
         );
         send_msg(self.adapter, msg)?;
-        let reply = drive_pending(self.adapter, self.rpc, pending_id, timeout, LABEL_PING)?;
+        let reply = drive_pending(self.adapter, self.rpc, pending_id, timeout)?;
         decode_ping_anchor(reply)
     }
 
@@ -197,7 +186,7 @@ impl<'a, A: Adapter> Anchor<'a, A> {
             args_cleanup_anchor(&anchor_pid),
         );
         send_msg(self.adapter, msg)?;
-        let reply = drive_pending(self.adapter, self.rpc, pending_id, timeout, LABEL_CLEANUP)?;
+        let reply = drive_pending(self.adapter, self.rpc, pending_id, timeout)?;
         decode_cleanup_anchor(reply)
     }
 
@@ -253,7 +242,6 @@ fn drive_pending<A: Adapter>(
     rpc: &mut Rpc,
     pending_id: PendingId,
     timeout: Duration,
-    _label: &'static str,
 ) -> Result<Term, AnchorError<A::Error>> {
     let deadline = Instant::now() + timeout;
     loop {

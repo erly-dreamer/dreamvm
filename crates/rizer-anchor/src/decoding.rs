@@ -37,29 +37,28 @@ pub fn decode_version<E: std::error::Error + 'static>(reply: Term) -> Result<u32
 /// Decode the reply from `erlang:system_info(otp_release)`.
 ///
 /// OTP returns a charlist (list of codepoints). Parse it into a `String`
-/// then parse the OTP major version integer. Returns
-/// `CompanionError::PeerOtpUnsupported { saw: 0, range }` on parse
-/// failure, and the actual `saw` if the parsed value is outside the
-/// supported range.
+/// then parse the OTP major version integer. A non-charlist reply or a
+/// charlist that does not parse as `u32` surfaces as `UnexpectedReply`
+/// with the original term -- we surface the actual shape we got rather
+/// than fabricate a `PeerOtpUnsupported { saw: 0 }`, because a future
+/// OTP shape like `"27.1"` or `"rc-28"` is something we have not seen
+/// and the consumer deserves the real term, not a fabricated zero.
+/// `PeerOtpUnsupported` is reserved for the case where the parsed
+/// major is genuinely outside the bundled `for_otp_major` matrix --
+/// that check lives in the caller (`Anchor::install`), not here.
 pub fn decode_otp_release<E: std::error::Error + 'static>(
     reply: Term,
-    supported_range: (u32, u32),
+    _supported_range: (u32, u32),
 ) -> Result<u32, AnchorError<E>> {
     let s = charlist_to_string(&reply).ok_or_else(|| AnchorError::UnexpectedReply {
         context: "erlang:system_info(otp_release)",
         term: describe_term(&reply),
     })?;
 
-    let major: u32 = s.parse().unwrap_or(0);
-
-    if major == 0 && s.parse::<u32>().is_err() {
-        return Err(AnchorError::Companion(CompanionError::PeerOtpUnsupported {
-            saw: 0,
-            range: supported_range,
-        }));
-    }
-
-    Ok(major)
+    s.parse::<u32>().map_err(|_| AnchorError::UnexpectedReply {
+        context: "erlang:system_info(otp_release) integer parse",
+        term: describe_term(&reply),
+    })
 }
 
 /// Decode the reply from `code:load_binary/3`.

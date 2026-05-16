@@ -313,7 +313,7 @@ exported functions).
 - `rizer_companion:version()` -> `Integer`. The companion
   library's version. Checked once on `Anchor::install`;
   values below the crate's compile-time minimum surface
-  as `CompanionError::VersionMismatch`.
+  as `CompanionError::CompanionVsnMismatch`.
 
 The companion-side process loop is:
 
@@ -379,11 +379,12 @@ in *Behavioural guarantees* below.
    cleanup set should `update()` rather than installing a
    second anchor.
 5. **Companion version is checked once on install.**
-   `install_anchor` issues the version probe first. If
-   the version is below the crate's minimum,
-   `Anchor::install` returns
-   `CompanionError::VersionMismatch` without spawning the
-   peer-side process. Subsequent `update` / `ping` /
+   `Anchor::install` loads the bundled `.beam` for the peer's
+   OTP major via `code:load_binary/3`, then probes
+   `rizer_companion:version/0`. If the version is below the
+   crate's `MIN_COMPANION_VERSION`, `install` returns
+   `CompanionError::CompanionVsnMismatch` without sending the
+   `install_anchor` RPC. Subsequent `update` / `ping` /
    `cleanup_now` calls trust the install-time check.
 6. **`cleanup_now` consumes the anchor; `nodedown` after
    `cleanup_now` is a no-op.** The companion's
@@ -401,22 +402,28 @@ in *Behavioural guarantees* below.
 
 ## Install failure semantics
 
-`Anchor::install` does four observable steps: version probe,
-`install_anchor` RPC dispatch, receipt of the `{ok, AnchorPid}`
-reply, handle construction. The recovery posture depends on
-where the failure lands.
+`Anchor::install` does five observable steps: OTP-release probe
+(`erlang:system_info(otp_release)`), `.beam` load
+(`code:load_binary/3` with the matrix-selected blob), companion
+version probe (`rizer_companion:version/0`), `install_anchor`
+RPC dispatch, receipt of the `{ok, AnchorPid}` reply. The
+recovery posture depends on where the failure lands.
 
 ### Pre-install failures
 
-Failures before the companion has spawned the peer-side
-process leave no peer-side state. Clean errors, no orphan.
+Failures before the `install_anchor` RPC reaches the companion
+leave no peer-side anchor state. Clean errors, no orphan.
 
-- **Version probe fails.** `code:which/1` returned
-  `non_existing`, the RPC surfaced `undef`, or the version
-  was below `MIN_COMPANION_VERSION`. Returns
-  `Err(AnchorError::Companion(CompanionError::NotInstalled))`
-  or `CompanionError::VersionMismatch`. No `install_anchor`
-  RPC was issued.
+- **OTP-release probe returned an unexpected shape.** A
+  charlist that does not parse as `u32` surfaces as
+  `AnchorError::UnexpectedReply` carrying the original term.
+- **OTP major outside the bundled matrix.** Surfaces as
+  `CompanionError::PeerOtpUnsupported { saw, range }`.
+- **`code:load_binary/3` returned `{error, Reason}`.** Surfaces
+  as `CompanionError::CompanionLoadFailed { reason }`.
+- **Companion version below the minimum.** Surfaces as
+  `CompanionError::CompanionVsnMismatch { peer_vsn, our_vsn }`.
+  No `install_anchor` RPC was issued.
 - **`install_anchor` RPC fails before the companion's
   function body runs.** Encode error, peer rejected the call
   (e.g. `badrpc`), adapter transport error before the
@@ -688,9 +695,10 @@ Permanent, principled scope cuts.
   scenario.
 - Install partial-failure tests:
   - Pre-install: scripted `MockAdapter` replies to the
-    version probe with a `VersionMismatch` shape; assert
-    no `install_anchor` RPC was sent and the error is
-    `CompanionError::VersionMismatch`.
+    version probe with an integer below
+    `MIN_COMPANION_VERSION`; assert no `install_anchor` RPC
+    was sent and the error is
+    `CompanionError::CompanionVsnMismatch`.
   - Mid-install: scripted `MockAdapter` accepts the
     `install_anchor` request, then drops the reply (close
     or hang); assert `Err(AnchorError::OrphanedInstall
@@ -707,12 +715,13 @@ Permanent, principled scope cuts.
 
 - **Unit tests against constructed reply terms.** One
   test per `AnchorError` and `CompanionError` variant.
-  `Companion(NotInstalled)` is exercised by feeding the
-  decoder a `{badrpc, {EXIT, {undef, _}}}` shape from a
-  stubbed adapter; `VersionMismatch` by feeding an
-  integer below the minimum; `InvalidAction` by feeding
-  the companion's documented `{error, {invalid_action,
-  _}}` reply.
+  `CompanionLoadFailed` is exercised by feeding the
+  decoder a `{error, Reason}` reply to the
+  `code:load_binary` RPC; `CompanionVsnMismatch` by
+  feeding an integer below the minimum to the version
+  probe; `InvalidAction` by feeding the companion's
+  documented `{error, {bad_action, _}}` reply to
+  `install_anchor`.
 - **Mock-adapter lifecycle tests.** `MockAdapter`
   records sent envelopes and replies with canned terms.
   Coverage: install -> ping -> update -> cleanup_now

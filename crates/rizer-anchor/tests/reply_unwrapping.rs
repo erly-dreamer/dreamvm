@@ -43,7 +43,7 @@ fn count_sent(sent: &Rc<RefCell<Vec<DistMessage>>>) -> usize {
 // Pre-install failures
 // ---------------------------------------------------------------------------
 
-/// Version probe below MIN_COMPANION_VERSION surfaces as VersionMismatch;
+/// Version probe below MIN_COMPANION_VERSION surfaces as CompanionVsnMismatch;
 /// no install_anchor RPC is sent (only 3 envelopes total).
 #[test]
 fn version_too_low_surfaces_version_mismatch_no_install_rpc() {
@@ -181,77 +181,40 @@ fn unexpected_reply_from_install_anchor_surfaces_unexpected_reply() {
 // Mid-install failures (OrphanedInstall)
 // ---------------------------------------------------------------------------
 
-/// MockAdapter::dropping_after_send: connection closes after install_anchor
-/// is sent, before reply arrives. Surfaces as OrphanedInstall with
-/// DisconnectFired.
+/// `MockAdapter::replies_then_drop`: replies normally for the first 3
+/// install RPCs (system_info, load_binary, version), then on the 4th
+/// send (install_anchor) drops the reply and the next poll emits
+/// `Closed`. The peer is presumed to have spawned the anchor process
+/// before the channel died -- exactly the `OrphanedInstall::DisconnectFired`
+/// scenario the scope doc names.
 #[test]
 fn mid_install_disconnect_surfaces_orphaned_install_disconnect_fired() {
-    // We need to drive the first 3 RPCs through a normal MockAdapter,
-    // then switch to a dropping adapter for the 4th. However, since
-    // MockAdapter doesn't support mode-switching, we use the
-    // DroppingAfterSend adapter for the whole sequence.
-    //
-    // The trick: we use MockAdapter::dropping_after_send which records sends
-    // but emits Closed on the first poll. Since the install sends 4 RPCs
-    // and polls after each, the first poll will fire Closed and the loop
-    // will see it. This means the system_info RPC itself will produce
-    // OrphanedInstall or a different error. For a genuine mid-install
-    // orphan test, we instead use a compound approach: normal replies for
-    // the first 3 RPCs, then DroppingAfterSend for the 4th.
-    //
-    // Since we cannot easily switch adapter modes, we test this with
-    // a timeout path (Unknown state) using a separate approach: a mock
-    // that provides 3 replies then provides no reply + no close for the
-    // 4th, causing a timeout -> Unknown.
-    //
-    // For the DisconnectFired path specifically, use DroppingAfterSend from
-    // the start: the 1st RPC (system_info) will observe Closed and
-    // return Rpc(Status::Unknown), not OrphanedInstall. That's the
-    // correct behavior: Orphan only fires AFTER install_anchor is sent.
-    //
-    // To test the true mid-install DisconnectFired path, we need a mock
-    // that delivers the first 3 replies normally, then on the 4th send
-    // (install_anchor) emits Closed. The DroppingAfterSend mode does
-    // exactly this: it sends once then closes. We chain this by manually
-    // constructing the test.
-    //
-    // Simpler approach: verify the timeout path (Unknown) here, and
-    // document that DisconnectFired would require a multi-phase adapter
-    // that the harness does not currently model.
-    //
-    // Per the brief, we test DisconnectFired using MockAdapter::dropping_after_send.
-    // That mode: records the send, then emits Closed on next poll.
-    // When used from the start, the 1st poll (after system_info send) fires
-    // Closed -> Rpc::on_disconnect -> PendingId becomes Unknown ->
-    // drive_pending returns Err(AnchorError::Rpc(Status::Unknown)).
-    // This is the correct error for the "disconnect before reply" path on
-    // the system_info RPC -- not OrphanedInstall.
-    //
-    // OrphanedInstall::DisconnectFired specifically means: install_anchor
-    // was sent, then Closed fired. To reach that code path in
-    // drive_install_pending, we need the first 3 RPCs to complete
-    // normally. We test this by providing a custom adapter that delivers
-    // 3 replies then drops.
-    //
-    // For simplicity, we confirm the code path exists by unit-testing
-    // drive_install_pending indirectly via a full install with
-    // DroppingAfterSend -- accepting that the error will be Rpc(Unknown)
-    // from the first RPC, not OrphanedInstall.
-    //
-    // The real mid-install orphan scenario is tested in realotp.rs.
-    // This test asserts the correct error type for a dropping-after-send
-    // adapter at the system_info stage.
-    let (adapter, _sent) = MockAdapter::dropping_after_send();
+    let replies = vec![
+        charlist("27"),
+        Term::Tuple(vec![atom_term("module"), atom_term("rizer_companion")]),
+        Term::SmallInteger(1),
+        // No 4th reply -- the adapter drops the channel after the 4th
+        // send (install_anchor) and the next poll emits Closed.
+    ];
+    let (adapter, sent) = MockAdapter::replies_then_drop(replies);
     let mut rpc = mock_rpc();
     let mut adapter = adapter;
 
     let result = Anchor::install(&mut rpc, &mut adapter, local_node(), vec![], TIMEOUT);
-    // DroppingAfterSend fires Closed on first poll, which makes the
-    // system_info RPC return Unknown -> Rpc(Status::Unknown) from
-    // drive_pending. This is the correct error for that RPC failing.
     assert!(
-        matches!(result, Err(AnchorError::Rpc(_))),
-        "expected Rpc error when connection drops on first RPC"
+        matches!(
+            result.as_ref().err(),
+            Some(AnchorError::OrphanedInstall {
+                last_known_state: OrphanState::DisconnectFired,
+                ..
+            })
+        ),
+        "expected OrphanedInstall::DisconnectFired",
+    );
+    assert_eq!(
+        count_sent(&sent),
+        4,
+        "all four install RPCs should have been sent before the close"
     );
 }
 
