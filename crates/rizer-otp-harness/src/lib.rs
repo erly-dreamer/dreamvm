@@ -74,10 +74,10 @@ const READINESS_POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// practice this cannot happen on a healthy machine.
 pub fn free_port() -> u16 {
     for _ in 0..16 {
-        if let Ok(l) = TcpListener::bind(("127.0.0.1", 0)) {
-            if let Ok(addr) = l.local_addr() {
-                return addr.port();
-            }
+        if let Ok(l) = TcpListener::bind(("127.0.0.1", 0))
+            && let Ok(addr) = l.local_addr()
+        {
+            return addr.port();
         }
     }
     panic!("free_port: failed to obtain a free port after 16 attempts");
