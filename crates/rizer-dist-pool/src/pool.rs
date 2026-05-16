@@ -1,0 +1,718 @@
+//! Core pool implementation.
+
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use rand::Rng as _;
+use rizer_erldist::{Adapter, DistEvent};
+use rizer_symbols::NodeName;
+
+use crate::error::{ConnectError, PoolError};
+use crate::types::{
+    FanOutResult, PeerDownReason, PeerSnapshot, PeerState, PoolConfig, PoolEvent, ReconnectPolicy,
+    SkipReason,
+};
+
+// ---------------------------------------------------------------------------
+// Internal per-peer state
+// ---------------------------------------------------------------------------
+
+enum InternalState<A> {
+    /// Peer registered; initial connection attempt pending.
+    Connecting,
+    /// Connected and healthy; holds the live adapter.
+    Up { adapter: A, connected_at: Instant },
+    /// Disconnected; will retry at `next_try_at`.
+    Reconnecting {
+        attempt: u32,
+        next_try_at: Instant,
+        // Retained internally; not exposed in PeerState::Reconnecting at v0.1.
+        #[allow(dead_code)]
+        last_error: String,
+    },
+    /// Terminal: no further reconnects.
+    Failed { since: Instant, last_error: String },
+}
+
+struct PeerEntry<A> {
+    state: InternalState<A>,
+    failure_count: u32,
+}
+
+impl<A> PeerEntry<A> {
+    fn new_connecting() -> Self {
+        Self {
+            state: InternalState::Connecting,
+            failure_count: 0,
+        }
+    }
+
+    fn snapshot(&self, node: NodeName) -> PeerSnapshot {
+        let (state, connected_at) = match &self.state {
+            InternalState::Connecting => (PeerState::Connecting, None),
+            InternalState::Up { connected_at, .. } => (PeerState::Up, Some(*connected_at)),
+            InternalState::Reconnecting {
+                attempt,
+                next_try_at,
+                ..
+            } => (
+                PeerState::Reconnecting {
+                    attempt: *attempt,
+                    next_try_at: *next_try_at,
+                },
+                None,
+            ),
+            InternalState::Failed { since, last_error } => (
+                PeerState::Failed {
+                    since: *since,
+                    last_error: last_error.clone(),
+                },
+                None,
+            ),
+        };
+        PeerSnapshot {
+            node,
+            state,
+            connected_at,
+            failure_count: self.failure_count,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pool
+// ---------------------------------------------------------------------------
+
+/// A connection pool for `rizer-erldist` adapters, keyed by [`NodeName`].
+///
+/// Generic over any [`Adapter`] implementation. The pool owns per-peer
+/// connection lifecycle, reconnect policy, lifecycle event emission, and a
+/// fan-out primitive. It is blocking and tick-driven: the consumer calls
+/// [`Pool::tick`] from their event loop to drive state transitions and
+/// collect [`PoolEvent`]s.
+///
+/// `Pool<A>: Send` when `A: Send`. `Pool<A>: !Sync` -- concurrent `get` and
+/// `tick` would race on the internal state map.
+///
+/// See `docs/crates/rizer-dist-pool.md` for scope, design rationale, and
+/// composability notes with `rizer-anchor`.
+pub struct Pool<A: Adapter> {
+    config: PoolConfig,
+    #[allow(clippy::type_complexity)]
+    connector: Box<dyn FnMut(&NodeName) -> Result<A, ConnectError>>,
+    /// Stable insertion-order list of node names.
+    peer_order: Vec<NodeName>,
+    peers: HashMap<NodeName, PeerEntry<A>>,
+    pending_events: Vec<PoolEvent>,
+}
+
+impl<A: Adapter> Pool<A> {
+    /// Create a pool with the given config and connector closure.
+    ///
+    /// The connector is called each time the pool needs to establish or
+    /// re-establish a connection to a peer. It captures whatever per-adapter
+    /// configuration the consumer needs (cookie, handshake identity, options).
+    pub fn with_connector<F>(config: PoolConfig, connector: F) -> Self
+    where
+        F: FnMut(&NodeName) -> Result<A, ConnectError> + 'static,
+    {
+        Self {
+            config,
+            connector: Box::new(connector),
+            peer_order: Vec::new(),
+            peers: HashMap::new(),
+            pending_events: Vec::new(),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Peer management
+    // -----------------------------------------------------------------------
+
+    /// Register a peer for the pool to manage.
+    ///
+    /// The actual connection attempt fires on the next [`tick`](Self::tick).
+    /// Idempotent: calling `add_peer` for an already-managed node re-arms it
+    /// (transitions it back to `Connecting` if it was `Failed`).
+    pub fn add_peer(&mut self, node: NodeName) {
+        if let Some(entry) = self.peers.get_mut(&node) {
+            // Re-arm failed or reconnecting peers; leave Up peers alone.
+            match &entry.state {
+                InternalState::Failed { .. } | InternalState::Reconnecting { .. } => {
+                    entry.state = InternalState::Connecting;
+                }
+                _ => {}
+            }
+        } else {
+            self.peer_order.push(node.clone());
+            self.peers.insert(node, PeerEntry::new_connecting());
+        }
+    }
+
+    /// Remove a peer from the pool.
+    ///
+    /// The connection (if any) is dropped immediately. No further reconnects
+    /// are attempted for this peer. Idempotent.
+    pub fn remove_peer(&mut self, node: &NodeName) {
+        if self.peers.remove(node).is_some() {
+            self.peer_order.retain(|n| n != node);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Access
+    // -----------------------------------------------------------------------
+
+    /// Return a mutable reference to the live adapter for `node` if it is
+    /// currently in the `Up` state; otherwise return `None`.
+    pub fn get(&mut self, node: &NodeName) -> Option<&mut A> {
+        match self.peers.get_mut(node) {
+            Some(PeerEntry {
+                state: InternalState::Up { adapter, .. },
+                ..
+            }) => Some(adapter),
+            _ => None,
+        }
+    }
+
+    /// Return a mutable reference to the live adapter for `node`, driving
+    /// `tick` internally until the peer reaches `Up`, the reconnect policy
+    /// gives up, or the peer is not registered.
+    ///
+    /// Returns `Err(PoolError::NoSuchPeer)` when the peer is not registered.
+    /// Returns `Err(PoolError::Connect)` when the reconnect policy gives up.
+    /// Returns `Err(PoolError::Timeout)` when the peer is `Reconnecting` and
+    /// the next attempt is in the future (the consumer retries on the next
+    /// tick or polls until ready).
+    pub fn get_or_connect(&mut self, node: &NodeName) -> Result<&mut A, PoolError> {
+        if !self.peers.contains_key(node) {
+            return Err(PoolError::NoSuchPeer { node: node.clone() });
+        }
+
+        // Drive ticks until Up or terminal.
+        loop {
+            match self.peer_state_class(node) {
+                StateClass::Up => break,
+                StateClass::Failed => {
+                    let msg = match &self.peers[node].state {
+                        InternalState::Failed { last_error, .. } => last_error.clone(),
+                        _ => unreachable!(),
+                    };
+                    return Err(PoolError::Connect {
+                        source: ConnectError::Underlying(msg),
+                    });
+                }
+                StateClass::Reconnecting => {
+                    // next_try_at may be in the future; surface Timeout so
+                    // the caller can decide whether to wait and retry.
+                    return Err(PoolError::Timeout);
+                }
+                StateClass::Connecting => {
+                    // Fire one tick to attempt the connection.
+                    let events = self.tick_once();
+                    self.pending_events.extend(events);
+                }
+            }
+        }
+
+        match self.peers.get_mut(node) {
+            Some(PeerEntry {
+                state: InternalState::Up { adapter, .. },
+                ..
+            }) => Ok(adapter),
+            _ => unreachable!("loop ensures Up before breaking"),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // tick
+    // -----------------------------------------------------------------------
+
+    /// Drive the pool's state machine for one cycle.
+    ///
+    /// In one call:
+    ///
+    /// 1. Peers in `Connecting` state have their connector invoked.
+    /// 2. Peers in `Reconnecting` state whose `next_try_at` has elapsed have
+    ///    their connector invoked and a `ReconnectAttempt` event queued.
+    /// 3. Peers in `Up` state have their adapter polled for `tick_interval`.
+    ///
+    /// Returns all queued `PoolEvent`s accumulated since the last drain,
+    /// including those produced by this tick.
+    ///
+    /// The `timeout` parameter is accepted for API consistency with the
+    /// underlying adapter's `poll`; the pool uses `config.tick_interval` as
+    /// the per-adapter slice.
+    pub fn tick(&mut self, _timeout: Duration) -> Vec<PoolEvent> {
+        self.tick_once()
+    }
+
+    fn tick_once(&mut self) -> Vec<PoolEvent> {
+        let now = Instant::now();
+        // Snapshot the node order so we can iterate without holding `self.peers`.
+        let nodes: Vec<NodeName> = self.peer_order.clone();
+
+        for node in nodes {
+            self.tick_peer(&node, now);
+        }
+
+        self.drain_events()
+    }
+
+    fn tick_peer(&mut self, node: &NodeName, now: Instant) {
+        let Some(entry) = self.peers.get(node) else {
+            return;
+        };
+
+        match &entry.state {
+            InternalState::Connecting => {
+                self.attempt_connect(node, 1, now);
+            }
+            InternalState::Reconnecting {
+                attempt,
+                next_try_at,
+                ..
+            } if *next_try_at <= now => {
+                let attempt = *attempt;
+                self.attempt_connect(node, attempt, now);
+            }
+            InternalState::Reconnecting { .. } => {
+                // next_try_at is in the future; nothing to do this tick.
+            }
+            InternalState::Up { .. } => {
+                self.poll_up_peer(node, now);
+            }
+            InternalState::Failed { .. } => {
+                // Terminal; nothing to do.
+            }
+        }
+    }
+
+    fn attempt_connect(&mut self, node: &NodeName, attempt: u32, now: Instant) {
+        self.push_event(PoolEvent::ReconnectAttempt {
+            node: node.clone(),
+            attempt,
+            at: now,
+        });
+
+        let result = (self.connector)(node);
+
+        match result {
+            Ok(adapter) => {
+                let entry = self.peers.get_mut(node).unwrap();
+                entry.state = InternalState::Up {
+                    adapter,
+                    connected_at: now,
+                };
+                self.push_event(PoolEvent::PeerUp {
+                    node: node.clone(),
+                    at: now,
+                });
+            }
+            Err(e) => {
+                let error_str = e.to_string();
+                self.push_event(PoolEvent::ReconnectFailed {
+                    node: node.clone(),
+                    attempt,
+                    error: error_str.clone(),
+                    at: now,
+                });
+                self.on_connect_failure(node, attempt, error_str, now);
+            }
+        }
+    }
+
+    fn on_connect_failure(
+        &mut self,
+        node: &NodeName,
+        attempt: u32,
+        error_str: String,
+        now: Instant,
+    ) {
+        self.peers.get_mut(node).unwrap().failure_count += 1;
+
+        let jitter_rand = sample_jitter_rand(&mut self.config.jitter_rng);
+        let next_state = compute_next_state_after_failure(
+            &self.config.reconnect,
+            attempt,
+            error_str.clone(),
+            now,
+            jitter_rand,
+        );
+
+        let gave_up = matches!(next_state, NextState::Failed);
+        let entry = self.peers.get_mut(node).unwrap();
+        match next_state {
+            NextState::Reconnecting {
+                attempt: next_attempt,
+                next_try_at,
+                last_error,
+            } => {
+                entry.state = InternalState::Reconnecting {
+                    attempt: next_attempt,
+                    next_try_at,
+                    last_error,
+                };
+            }
+            NextState::Failed => {
+                entry.state = InternalState::Failed {
+                    since: now,
+                    last_error: error_str,
+                };
+            }
+        }
+
+        if gave_up {
+            self.push_event(PoolEvent::ReconnectGaveUp {
+                node: node.clone(),
+                attempts: attempt,
+                at: now,
+            });
+        }
+    }
+
+    fn poll_up_peer(&mut self, node: &NodeName, now: Instant) {
+        let tick_interval = self.config.tick_interval;
+        let entry = self.peers.get_mut(node).unwrap();
+        let adapter = match &mut entry.state {
+            InternalState::Up { adapter, .. } => adapter,
+            _ => return,
+        };
+
+        match adapter.poll(tick_interval) {
+            Ok(events) => {
+                for event in events {
+                    if let DistEvent::Closed = event {
+                        self.transition_peer_down(
+                            node,
+                            PeerDownReason::Closed,
+                            now,
+                            String::from("peer closed"),
+                        );
+                        return;
+                    }
+                    // Tick, Message, UnsupportedOp, BadFrame: the pool does
+                    // not act on message-level events; consumers drive message
+                    // processing themselves via their own adapter reference.
+                }
+            }
+            Err(e) => {
+                let reason = classify_adapter_error(&e);
+                let msg = e.to_string();
+                self.transition_peer_down(node, reason, now, msg);
+            }
+        }
+    }
+
+    fn transition_peer_down(
+        &mut self,
+        node: &NodeName,
+        reason: PeerDownReason,
+        now: Instant,
+        error_str: String,
+    ) {
+        self.peers.get_mut(node).unwrap().failure_count += 1;
+
+        self.push_event(PoolEvent::PeerDown {
+            node: node.clone(),
+            reason,
+            at: now,
+        });
+
+        // First reconnect attempt uses attempt number 1.
+        let jitter_rand = sample_jitter_rand(&mut self.config.jitter_rng);
+        let next_state = compute_next_state_after_failure(
+            &self.config.reconnect,
+            1,
+            error_str.clone(),
+            now,
+            jitter_rand,
+        );
+
+        let gave_up = matches!(next_state, NextState::Failed);
+        let entry = self.peers.get_mut(node).unwrap();
+        match next_state {
+            NextState::Reconnecting {
+                attempt,
+                next_try_at,
+                last_error,
+            } => {
+                entry.state = InternalState::Reconnecting {
+                    attempt,
+                    next_try_at,
+                    last_error,
+                };
+            }
+            NextState::Failed => {
+                entry.state = InternalState::Failed {
+                    since: now,
+                    last_error: error_str,
+                };
+            }
+        }
+
+        if gave_up {
+            self.push_event(PoolEvent::ReconnectGaveUp {
+                node: node.clone(),
+                attempts: 0,
+                at: now,
+            });
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // fan_out
+    // -----------------------------------------------------------------------
+
+    /// Run `op` against every peer currently in `Up` state.
+    ///
+    /// Takes a start-of-call snapshot of peer states and iterates in
+    /// insertion order. `Up` peers have the closure invoked; others land in
+    /// `skipped` with a typed reason. Per-target failure isolation: a closure
+    /// returning `Err` records in `failures` without interrupting subsequent
+    /// peers.
+    ///
+    /// A peer that was `Up` at snapshot time but whose adapter errors during
+    /// the closure lands in `failures`. The pool's next `tick` observes any
+    /// resulting disconnect and drives the lifecycle state machine.
+    pub fn fan_out<F, R, E>(&mut self, mut op: F) -> FanOutResult<R, E>
+    where
+        F: FnMut(&NodeName, &mut A) -> Result<R, E>,
+    {
+        // Snapshot: is each peer Up at start-of-call?
+        let snapshot: Vec<(NodeName, bool)> = self
+            .peer_order
+            .iter()
+            .map(|n| {
+                let is_up = self
+                    .peers
+                    .get(n)
+                    .map(|e| matches!(e.state, InternalState::Up { .. }))
+                    .unwrap_or(false);
+                (n.clone(), is_up)
+            })
+            .collect();
+
+        let mut successes = Vec::new();
+        let mut failures = Vec::new();
+        let mut skipped = Vec::new();
+
+        for (node, is_up) in snapshot {
+            if !is_up {
+                let reason = match self.peers.get(&node).map(|e| &e.state) {
+                    Some(InternalState::Connecting) | None => SkipReason::Connecting,
+                    Some(InternalState::Reconnecting {
+                        attempt,
+                        next_try_at,
+                        ..
+                    }) => SkipReason::Reconnecting {
+                        attempt: *attempt,
+                        next_try_at: *next_try_at,
+                    },
+                    Some(InternalState::Failed { since, .. }) => {
+                        SkipReason::Failed { since: *since }
+                    }
+                    Some(InternalState::Up { .. }) => {
+                        // Snapshot said not Up; state cannot have changed
+                        // between snapshot and here (single-threaded, !Sync).
+                        unreachable!("snapshot said not Up")
+                    }
+                };
+                skipped.push((node, reason));
+                continue;
+            }
+
+            let entry = self.peers.get_mut(&node).unwrap();
+            let adapter = match &mut entry.state {
+                InternalState::Up { adapter, .. } => adapter,
+                _ => {
+                    // Cannot happen: snapshot said Up and we have exclusive access.
+                    skipped.push((node, SkipReason::Connecting));
+                    continue;
+                }
+            };
+
+            match op(&node, adapter) {
+                Ok(r) => successes.push((node, r)),
+                Err(e) => failures.push((node, e)),
+            }
+        }
+
+        FanOutResult {
+            successes,
+            failures,
+            skipped,
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Observability
+    // -----------------------------------------------------------------------
+
+    /// Snapshot of every known peer's current state.
+    pub fn peers(&self) -> Vec<PeerSnapshot> {
+        self.peer_order
+            .iter()
+            .filter_map(|n| self.peers.get(n).map(|e| e.snapshot(n.clone())))
+            .collect()
+    }
+
+    /// Count of peers currently in the `Up` state.
+    pub fn healthy_count(&self) -> usize {
+        self.peers
+            .values()
+            .filter(|e| matches!(e.state, InternalState::Up { .. }))
+            .count()
+    }
+
+    /// Drain and return all pending `PoolEvent`s without driving a tick.
+    pub fn poll_events(&mut self) -> Vec<PoolEvent> {
+        self.drain_events()
+    }
+
+    // -----------------------------------------------------------------------
+    // Internal helpers
+    // -----------------------------------------------------------------------
+
+    fn push_event(&mut self, event: PoolEvent) {
+        if self.pending_events.len() >= self.config.max_pending_events {
+            // Oldest-first eviction.
+            self.pending_events.remove(0);
+        }
+        self.pending_events.push(event);
+    }
+
+    fn drain_events(&mut self) -> Vec<PoolEvent> {
+        std::mem::take(&mut self.pending_events)
+    }
+
+    fn peer_state_class(&self, node: &NodeName) -> StateClass {
+        match self.peers.get(node).map(|e| &e.state) {
+            Some(InternalState::Up { .. }) => StateClass::Up,
+            Some(InternalState::Connecting) => StateClass::Connecting,
+            Some(InternalState::Reconnecting { .. }) => StateClass::Reconnecting,
+            Some(InternalState::Failed { .. }) => StateClass::Failed,
+            None => StateClass::Failed,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// State classification helper
+// ---------------------------------------------------------------------------
+
+enum StateClass {
+    Up,
+    Connecting,
+    Reconnecting,
+    Failed,
+}
+
+// ---------------------------------------------------------------------------
+// Reconnect state helpers
+// ---------------------------------------------------------------------------
+
+enum NextState {
+    Reconnecting {
+        attempt: u32,
+        next_try_at: Instant,
+        last_error: String,
+    },
+    Failed,
+}
+
+/// Sample a random f32 in [0.0, 1.0) from the optional RNG, falling back to
+/// the thread-local RNG. Returns the sample so the borrow ends before the
+/// caller uses `self` again.
+fn sample_jitter_rand(rng: &mut Option<Box<dyn rand::RngCore + Send>>) -> f32 {
+    match rng {
+        Some(r) => rand::Rng::random::<f32>(r.as_mut()),
+        None => rand::rng().random(),
+    }
+}
+
+fn compute_next_state_after_failure(
+    policy: &ReconnectPolicy,
+    current_attempt: u32,
+    last_error: String,
+    now: Instant,
+    // Pre-sampled jitter value in [0.0, 1.0). Only consumed by
+    // ExponentialBackoff with jitter_fraction > 0.0.
+    jitter_sample: f32,
+) -> NextState {
+    match policy {
+        ReconnectPolicy::None => NextState::Failed,
+
+        ReconnectPolicy::FixedDelay {
+            delay,
+            max_attempts,
+        } => {
+            if let Some(max) = max_attempts
+                && current_attempt >= *max
+            {
+                return NextState::Failed;
+            }
+            NextState::Reconnecting {
+                attempt: current_attempt + 1,
+                next_try_at: now + *delay,
+                last_error,
+            }
+        }
+
+        ReconnectPolicy::ExponentialBackoff {
+            initial,
+            max,
+            multiplier,
+            jitter_fraction,
+            max_attempts,
+        } => {
+            if let Some(m) = max_attempts
+                && current_attempt >= *m
+            {
+                return NextState::Failed;
+            }
+
+            // n is zero-indexed: the first reconnect uses n=0.
+            let n = current_attempt.saturating_sub(1) as i32;
+            let base_nanos = initial.as_nanos() as f64 * (*multiplier as f64).powi(n);
+            let max_nanos = max.as_nanos() as f64;
+            let capped_nanos = base_nanos.min(max_nanos);
+
+            let jitter_nanos = if *jitter_fraction == 0.0 {
+                0.0
+            } else {
+                // jitter_sample is in [0.0, 1.0); map to symmetric [-1.0, 1.0).
+                *jitter_fraction as f64 * capped_nanos * (jitter_sample as f64 * 2.0 - 1.0)
+            };
+
+            let final_nanos = (capped_nanos + jitter_nanos).max(0.0) as u64;
+            let delay = Duration::from_nanos(final_nanos);
+
+            NextState::Reconnecting {
+                attempt: current_attempt + 1,
+                next_try_at: now + delay,
+                last_error,
+            }
+        }
+    }
+}
+
+/// Map an adapter error to a [`PeerDownReason`].
+///
+/// The adapter error's `Display` output is inspected for the canonical
+/// "peer not responding" and "closed" markers that `rizer-erldist-blocking`
+/// emits. This is intentionally string-based: the pool is generic over `A`
+/// and does not reach into the adapter's type hierarchy.
+fn classify_adapter_error<E: std::error::Error>(e: &E) -> PeerDownReason {
+    let msg = e.to_string().to_lowercase();
+    if msg.contains("peer not responding") || msg.contains("peernotresponding") {
+        PeerDownReason::PeerNotResponding
+    } else if msg.contains("peer closed")
+        || msg.contains("connection is already closed")
+        || msg.contains("closed")
+    {
+        PeerDownReason::Closed
+    } else {
+        PeerDownReason::AdapterError(e.to_string())
+    }
+}

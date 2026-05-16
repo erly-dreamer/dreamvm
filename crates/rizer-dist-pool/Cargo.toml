@@ -1,0 +1,23 @@
+[package]
+name = "rizer-dist-pool"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Connection pool with reconnect and fan-out for rizer-erldist adapters."
+
+# Layer 6 per crates/xtask/src/main.rs::layer_map. Generic over
+# rizer_erldist::Adapter; blocking and tick-driven; no async runtime.
+# See docs/crates/rizer-dist-pool.md for scope, reconnect semantics,
+# and fan-out design.
+
+[dependencies]
+rizer-symbols = { path = "../rizer-symbols" }
+rizer-erldist = { path = "../rizer-erldist" }
+rizer-erldist-blocking = { path = "../rizer-erldist-blocking" }
+thiserror = { workspace = true }
+rand = "0.9"
+
+[dev-dependencies]
+rizer-otp-harness = { path = "../rizer-otp-harness", features = ["mock"] }
+rizer-epmd-blocking = { path = "../rizer-epmd-blocking" }

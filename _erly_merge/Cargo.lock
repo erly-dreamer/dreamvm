@@ -1427,6 +1427,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "rizer-dist-pool"
+version = "0.0.0"
+dependencies = [
+ "rand",
+ "rizer-epmd-blocking",
+ "rizer-erldist",
+ "rizer-erldist-blocking",
+ "rizer-otp-harness",
+ "rizer-symbols",
+ "thiserror",
+]
+
+[[package]]
 name = "rizer-edoc"
 version = "0.0.0"
 

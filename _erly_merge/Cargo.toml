@@ -22,6 +22,7 @@ members = [
     "crates/rizer-epmd-blocking",
     "crates/rizer-erldist-blocking",
     "crates/rizer-anchor",
+    "crates/rizer-dist-pool",
     "crates/rizer-cluster",
     "crates/rizer-cluster-strategy",
     "crates/rizer-explorer",
