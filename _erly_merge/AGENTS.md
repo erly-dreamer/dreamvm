@@ -442,6 +442,17 @@ expensive mistakes.
   chunk 1," "the ADR-0017 sans-io / -live split"), not by its
   current SHA. Commit message bodies are exempt -- those rebase
   with the work.
+- **`Ok(()) | Err(_) if condition` in a match arm silently swallows
+  real errors.** In Rust, a guard (`if condition`) applies to the
+  *entire* `|`-joined pattern, so `Ok(()) | Err(_) if timeout` means
+  "match Ok OR any Err, and only proceed if timeout". A real I/O error
+  (broken pipe, connection reset) is therefore caught and converted to
+  Timeout. The fix is a separate arm: `Ok(()) if condition =>` for
+  the success-plus-deadline path; `Err(e) if is_timeout_error(&e) =>`
+  for the OS-level timeout. Review all `|`-joined match arms that
+  include an `Err(_)` pattern and a guard -- each one is a potential
+  silent error swallow. This pattern recurs in subagent-generated I/O
+  loop code.
 
 ## Surfacing new ecosystem footguns
 

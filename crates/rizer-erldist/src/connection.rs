@@ -174,6 +174,20 @@ impl Connection {
         }
     }
 
+    /// Construct a [`Connection`] from externally negotiated handshake values.
+    ///
+    /// For adapter crates that drive the distribution handshake manually (for
+    /// example the `ok_simultaneous` acceptor path), this constructor produces
+    /// the post-handshake state machine from the values exchanged on the wire
+    /// without requiring the [`crate::Handshake`] state machine to be replayed.
+    ///
+    /// `negotiated_flags` is the bitwise intersection of the local and peer
+    /// advertised flags. `local_creation` and `peer_creation` are the creation
+    /// values exchanged in the `send_name` / `send_challenge` frames.
+    pub fn establish(negotiated_flags: DFlags, local_creation: u32, peer_creation: u32) -> Self {
+        Self::from_handshake(negotiated_flags, local_creation, peer_creation)
+    }
+
     /// Feed bytes from the socket into the post-handshake state machine.
     ///
     /// Parses one or more 4-byte-prefixed distribution frames per call

@@ -1009,6 +1009,11 @@ impl DistConnection {
                     DistEvent::Tick => continue,
                     DistEvent::UnsupportedOp { .. } => continue,
                     DistEvent::BadFrame { .. } => {
+                        // `poll` intercepts BadFrame via signal_closed_or_err
+                        // and converts it to DistEvent::Closed before this arm
+                        // is reached. Unreachable in practice; retained for
+                        // when ref-matching is added to health_check (scope
+                        // doc Open Q4).
                         return Err(DistBlockingError::HealthCheckMismatch);
                     }
                     DistEvent::Closed => {
@@ -1753,47 +1758,8 @@ impl DistListener {
             creation: peer_creation,
         };
 
-        // Build connection state machine (no Handshake::into_connection path;
-        // we drive the wire manually, so construct Connection directly via the
-        // public API equivalent: use Handshake::accept + feed all bytes).
-        // However, Connection::from_handshake is pub(crate). We must use the
-        // Handshake state machine to get a Connection.
-        //
-        // Fallback: use Handshake::accept to get a properly initialised
-        // Connection. Feed an artificially complete handshake.
-        // Since we already completed the handshake manually on the wire,
-        // we can't use the same socket again. Instead, run the Handshake
-        // state machine on a dummy byte sequence to extract the Connection
-        // object. This requires careful sequencing.
-        //
-        // Simpler alternative: use the state machine from the beginning on
-        // a fresh stream pair in memory. But that's complex.
-        //
-        // Cleanest: fall back to the state-machine path for AllowSimultaneous
-        // by using the full Handshake::accept state machine. The only
-        // difference from Accept is the status string, which the state machine
-        // always sends as "ok". Since we already sent "ok_simultaneous"
-        // manually and completed the handshake, we need to produce a Connection
-        // object for the post-handshake phase.
-        //
-        // Use Handshake::accept but replay the full exchange through an
-        // in-memory channel to extract the Connection. This is safe and
-        // avoids exposing Connection::from_handshake.
-        //
-        // Actually: the only public path to Connection is Handshake::into_connection.
-        // We must run the state machine. Since the real wire exchange is done,
-        // we replay via a loopback pair in a local thread to get the Connection.
-        // This adds latency but avoids unsafe code and private API access.
-        //
-        // Practical decision for v0.1: the AllowSimultaneous path is rare
-        // (simultaneous connect recovery). Accept the overhead of running the
-        // state machine via an in-process pipe.
-        let connection = run_handshake_in_memory(
-            self.local.clone(),
-            &self.cookie,
-            peer_info.clone(),
-            negotiated_flags,
-        )?;
+        let connection =
+            Connection::establish(negotiated_flags, self.local.creation(), peer_info.creation);
 
         stream
             .set_read_timeout(Some(self.options.tick.poll_interval))
@@ -2529,8 +2495,7 @@ fn run_manual_acceptor_handshake_inner(
         creation: peer_creation,
     };
 
-    let connection =
-        run_handshake_in_memory(local.clone(), cookie, peer_info.clone(), negotiated_flags)?;
+    let connection = Connection::establish(negotiated_flags, local.creation(), peer_info.creation);
 
     stream
         .set_read_timeout(Some(options.tick.poll_interval))
@@ -2557,6 +2522,7 @@ fn run_manual_acceptor_handshake_inner(
 // ---------------------------------------------------------------------------
 
 /// Build a `DistConnection` from its constituent parts.
+#[allow(clippy::too_many_arguments)]
 fn build_dist_connection(
     socket: TcpStream,
     connection: Connection,
@@ -2604,168 +2570,6 @@ fn build_dist_connection(
         local_node_name,
         local_creation,
     }
-}
-
-/// Run a complete in-memory handshake to produce a `Connection` object.
-///
-/// Used when the real wire handshake was driven manually (AllowSimultaneous
-/// path) but we still need a properly initialised `Connection` state machine.
-/// Runs an initiator + acceptor over a loopback `TcpStream` pair in a
-/// temporary thread.
-fn run_handshake_in_memory(
-    local: HandshakeIdentity,
-    cookie: &str,
-    peer_info: PeerInfo,
-    negotiated_flags: DFlags,
-) -> Result<Connection, DistBlockingError> {
-    use std::net::TcpListener as Listener;
-    use std::thread;
-
-    // Bind an ephemeral loopback listener for the in-memory pair.
-    let inner_listener =
-        Listener::bind("127.0.0.1:0").map_err(|source| DistBlockingError::Accept { source })?;
-    let inner_addr = inner_listener
-        .local_addr()
-        .map_err(|source| DistBlockingError::Accept { source })?;
-
-    // Build a synthetic peer identity for the initiator side.
-    let inner_peer_name = peer_info.name.clone();
-    let inner_cookie = cookie.to_owned();
-
-    // Build initiator identity using peer_info data so the negotiated flags match.
-    let initiator_identity = HandshakeIdentity::new(
-        local.node_name.clone(),
-        local.creation(),
-        HandshakeRole::Initiator,
-        negotiated_flags,
-    );
-
-    // Acceptor thread.
-    let acceptor_cookie = inner_cookie.clone();
-    let acceptor_local = HandshakeIdentity::new(
-        inner_peer_name.clone(),
-        peer_info.creation,
-        HandshakeRole::Acceptor,
-        negotiated_flags,
-    );
-    let acceptor_handle = thread::spawn(move || -> Result<(), ()> {
-        let (mut acc_stream, _) = inner_listener.accept().map_err(|_| ())?;
-        acc_stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .ok();
-        acc_stream
-            .set_write_timeout(Some(Duration::from_secs(5)))
-            .ok();
-
-        let mut handshake = Handshake::accept(acceptor_local, &acceptor_cookie);
-        let mut buf = vec![0u8; 4096];
-        loop {
-            let n = acc_stream.read(&mut buf).map_err(|_| ())?;
-            if n == 0 {
-                return Err(());
-            }
-            let events = handshake.feed_bytes(&buf[..n]);
-            let mut done = false;
-            for event in events {
-                match event {
-                    HandshakeEvent::WriteBytes(bytes) => {
-                        acc_stream.write_all(&bytes).map_err(|_| ())?;
-                    }
-                    HandshakeEvent::HandshakeComplete { .. } => {
-                        done = true;
-                        break;
-                    }
-                    HandshakeEvent::Closed { .. }
-                    | HandshakeEvent::AuthFailed { .. }
-                    | HandshakeEvent::MissingMandatoryFlag { .. } => {
-                        return Err(());
-                    }
-                    _ => {}
-                }
-            }
-            if done {
-                break;
-            }
-        }
-        Ok(())
-    });
-
-    // Initiator side.
-    let mut init_stream =
-        TcpStream::connect_timeout(&inner_addr, Duration::from_secs(5)).map_err(|source| {
-            DistBlockingError::Connect {
-                addr: inner_addr,
-                source,
-            }
-        })?;
-    init_stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .ok();
-    init_stream
-        .set_write_timeout(Some(Duration::from_secs(5)))
-        .ok();
-
-    let (mut handshake, initial_bytes) = Handshake::initiate(
-        initiator_identity,
-        inner_peer_name,
-        &inner_cookie,
-        peer_info.creation,
-    );
-
-    init_stream
-        .write_all(&initial_bytes)
-        .map_err(|source| DistBlockingError::Write { source })?;
-
-    let mut read_buf = vec![0u8; 4096];
-    let (_, _) = 'hs: loop {
-        let n = init_stream
-            .read(&mut read_buf)
-            .map_err(|source| DistBlockingError::Read { source })?;
-        if n == 0 {
-            return Err(DistBlockingError::ClosedDuringHandshake {
-                reason: CloseReason::Eof,
-            });
-        }
-        let events = handshake.feed_bytes(&read_buf[..n]);
-        for event in events {
-            match event {
-                HandshakeEvent::WriteBytes(bytes) => {
-                    init_stream
-                        .write_all(&bytes)
-                        .map_err(|source| DistBlockingError::Write { source })?;
-                }
-                HandshakeEvent::HandshakeComplete {
-                    peer,
-                    negotiated_flags,
-                } => {
-                    break 'hs (peer, negotiated_flags);
-                }
-                HandshakeEvent::AuthFailed { stage } => {
-                    return Err(DistBlockingError::AuthFailed { stage });
-                }
-                HandshakeEvent::Closed { reason } => {
-                    return Err(DistBlockingError::ClosedDuringHandshake { reason });
-                }
-                _ => {}
-            }
-        }
-    };
-
-    let connection = handshake
-        .into_connection()
-        .expect("run_handshake_in_memory: HandshakeComplete was observed");
-
-    // Wait for acceptor thread.
-    acceptor_handle
-        .join()
-        .map_err(|_| DistBlockingError::Accept {
-            source: io::Error::other("in-memory acceptor thread panicked"),
-        })?
-        .map_err(|()| DistBlockingError::Accept {
-            source: io::Error::other("in-memory acceptor handshake failed"),
-        })?;
-
-    Ok(connection)
 }
 
 /// Resolve a peer `host:port` to a `SocketAddr`, respecting address options.
