@@ -761,17 +761,18 @@ fn dispatch_op(
         }
 
         // Op 3: EXIT -- {3, FromPid, ToPid, Reason}
-        // Op 13: EXIT_TT -- {13, FromPid, ToPid, Reason, Token}
+        // Op 13: EXIT_TT -- {13, FromPid, ToPid, TraceToken, Reason}
+        // Per erl_dist_protocol.md: the _TT form inserts TraceToken BEFORE
+        // Reason (not after), unlike most other _TT opcodes which append.
         3 | 13 => {
             let expected_arity = if op == 3 { 4 } else { 5 };
             check_arity(op, elements, expected_arity)?;
             let from = extract_pid(&elements[1])?;
             let to = extract_pid(&elements[2])?;
-            let reason = elements[3].clone();
-            let trace_token = if op == 13 {
-                Some(elements[4].clone())
+            let (trace_token, reason) = if op == 13 {
+                (Some(elements[3].clone()), elements[4].clone())
             } else {
-                None
+                (None, elements[3].clone())
             };
             Ok(DistEvent::Message(Box::new(DistMessage::Exit {
                 from,
@@ -815,17 +816,18 @@ fn dispatch_op(
         }
 
         // Op 8: EXIT2 -- {8, FromPid, ToPid, Reason}
-        // Op 18: EXIT2_TT -- {18, FromPid, ToPid, Reason, Token}
+        // Op 18: EXIT2_TT -- {18, FromPid, ToPid, TraceToken, Reason}
+        // Per erl_dist_protocol.md: the _TT form inserts TraceToken BEFORE
+        // Reason (not after), unlike most other _TT opcodes which append.
         8 | 18 => {
             let expected_arity = if op == 8 { 4 } else { 5 };
             check_arity(op, elements, expected_arity)?;
             let from = extract_pid(&elements[1])?;
             let to = extract_pid(&elements[2])?;
-            let reason = elements[3].clone();
-            let trace_token = if op == 18 {
-                Some(elements[4].clone())
+            let (trace_token, reason) = if op == 18 {
+                (Some(elements[3].clone()), elements[4].clone())
             } else {
-                None
+                (None, elements[3].clone())
             };
             Ok(DistEvent::Message(Box::new(DistMessage::Exit2 {
                 from,
@@ -1103,23 +1105,24 @@ fn encode_dist_message(msg: DistMessage) -> (Term, Option<Term>) {
             (Term::Tuple(fields), Some(message))
         }
 
-        // Op 3/13: EXIT / EXIT_TT -- {op, FromPid, ToPid, Reason[, Token]}
+        // Op 3:  EXIT     -- {3,  FromPid, ToPid, Reason}
+        // Op 13: EXIT_TT  -- {13, FromPid, ToPid, TraceToken, Reason}
+        // Per erl_dist_protocol.md: TraceToken precedes Reason (unlike most
+        // other _TT opcodes which append the token).
         DistMessage::Exit {
             from,
             to,
             reason,
             trace_token,
         } => {
-            let op = if trace_token.is_some() { 13u8 } else { 3u8 };
-            let mut fields = vec![
-                Term::SmallInteger(op),
-                Term::Pid(from),
-                Term::Pid(to),
-                reason,
-            ];
+            let mut fields = vec![Term::SmallInteger(0), Term::Pid(from), Term::Pid(to)];
             if let Some(token) = trace_token {
+                fields[0] = Term::SmallInteger(13);
                 fields.push(token);
+            } else {
+                fields[0] = Term::SmallInteger(3);
             }
+            fields.push(reason);
             (Term::Tuple(fields), None)
         }
 
@@ -1149,23 +1152,24 @@ fn encode_dist_message(msg: DistMessage) -> (Term, Option<Term>) {
             (tuple, None)
         }
 
-        // Op 8/18: EXIT2 / EXIT2_TT -- {op, FromPid, ToPid, Reason[, Token]}
+        // Op 8:  EXIT2    -- {8,  FromPid, ToPid, Reason}
+        // Op 18: EXIT2_TT -- {18, FromPid, ToPid, TraceToken, Reason}
+        // Per erl_dist_protocol.md: TraceToken precedes Reason (unlike most
+        // other _TT opcodes which append the token).
         DistMessage::Exit2 {
             from,
             to,
             reason,
             trace_token,
         } => {
-            let op = if trace_token.is_some() { 18u8 } else { 8u8 };
-            let mut fields = vec![
-                Term::SmallInteger(op),
-                Term::Pid(from),
-                Term::Pid(to),
-                reason,
-            ];
+            let mut fields = vec![Term::SmallInteger(0), Term::Pid(from), Term::Pid(to)];
             if let Some(token) = trace_token {
+                fields[0] = Term::SmallInteger(18);
                 fields.push(token);
+            } else {
+                fields[0] = Term::SmallInteger(8);
             }
+            fields.push(reason);
             (Term::Tuple(fields), None)
         }
 

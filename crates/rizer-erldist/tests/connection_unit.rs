@@ -1814,13 +1814,14 @@ fn exit_tt_round_trip() {
     let reason = Term::Atom(make_atom("killed"));
     let token = Term::Atom(make_atom("trace_token_val"));
 
-    // Decode direction.
+    // Decode direction. Per erl_dist_protocol.md EXIT_TT, the trace token
+    // precedes the reason on the wire (unlike most _TT opcodes).
     let control = Term::Tuple(vec![
         Term::SmallInteger(13),
         Term::Pid(from.clone()),
         Term::Pid(to.clone()),
-        reason.clone(),
         token.clone(),
+        reason.clone(),
     ]);
     let frame = make_frame(&control, None);
     let mut conn = make_connection_via_handshake();
@@ -1952,13 +1953,14 @@ fn exit2_tt_round_trip() {
     let reason = Term::Atom(make_atom("shutdown"));
     let token = Term::Atom(make_atom("trace_token_val"));
 
-    // Decode direction.
+    // Decode direction. Per erl_dist_protocol.md EXIT2_TT, the trace token
+    // precedes the reason on the wire (unlike most _TT opcodes).
     let control = Term::Tuple(vec![
         Term::SmallInteger(18),
         Term::Pid(from.clone()),
         Term::Pid(to.clone()),
-        reason.clone(),
         token.clone(),
+        reason.clone(),
     ]);
     let frame = make_frame(&control, None);
     let mut conn = make_connection_via_handshake();
