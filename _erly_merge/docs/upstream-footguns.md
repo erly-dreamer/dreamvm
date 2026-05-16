@@ -262,6 +262,32 @@ lives in our code (or "N/A: documented only").
   source-reading at commit message time is the safety net that
   caught the misread before it shipped.
 
+### `EXIT_TT` / `EXIT2_TT` insert TraceToken BEFORE Reason -- the other six `_TT` opcodes append it
+
+- **Audit:** decoding or encoding a `_TT` opcode? The default
+  pattern is "non-TT tuple with the trace token appended as the
+  final element." This holds for `SEND_TT` (12), `REG_SEND_TT` (16),
+  `SEND_SENDER_TT` (23), `PAYLOAD_EXIT_TT` (25),
+  `PAYLOAD_EXIT2_TT` (27), and `ALIAS_SEND_TT` (34). It does NOT
+  hold for `EXIT_TT` (13) or `EXIT2_TT` (18), whose wire shape is
+  `{op, From, To, TraceToken, Reason}` -- token inserted between
+  the addressing fields and the reason.
+- **What bit us:** the initial Wave-1 `_TT` buildout assumed the
+  universal append pattern and emitted/decoded EXIT_TT and EXIT2_TT
+  with `Reason` at index `[3]` and `TraceToken` at `[4]`. Round-trip
+  tests passed because both sides shared the same wrong order;
+  fresh-eyes review caught the discrepancy against
+  `erl_dist_protocol.md:941,949`. OTP-emitted frames would have
+  been misread, and OTP would have rejected frames we emit.
+- **Mitigation:** `crates/rizer-erldist/src/connection.rs` Exit /
+  Exit2 decode and encode arms carry inline comments noting the
+  asymmetry; the matching unit tests construct the control tuple
+  in spec-correct order. Cite `erl_dist_protocol.md` lines 941 and
+  949 when extending these paths.
+- **Filed upstream?** No -- the OTP doc is unambiguous about the
+  wire shape; the surprise is just that two of the eight `_TT`
+  opcodes break the otherwise-universal append pattern.
+
 ---
 
 ## Type-system shapes for OTP-derived values
