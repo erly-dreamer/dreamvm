@@ -38,6 +38,8 @@ const BEAM_OTP_28: &[u8] = include_bytes!("../beams/rizer_companion_otp28.beam")
 /// the `xtask check-companion-beams` gate asserts agreement at CI time.
 /// A mismatch between this constant and a bundled blob is a packaging bug.
 pub const COMPANION_PROTOCOL_VSN: u32 = 2;
+// Guard: test-file casts rely on this fitting in a u8 (Term::SmallInteger).
+const _: () = assert!(COMPANION_PROTOCOL_VSN <= u8::MAX as u32);
 
 /// One supported peer-OTP major version paired with the `.beam` blob
 /// compiled against it.

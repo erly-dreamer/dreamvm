@@ -365,8 +365,11 @@ impl OtpFixture {
     /// Block until `application:which_applications/0` on the peer reports
     /// every app named in `required` as running, or `budget` elapses.
     ///
-    /// Opens transient connections (reconnecting on NodeDown) and polls at
-    /// 50ms cadence until all `required` app names appear in the running set.
+    /// Opens one connection, polls at 50ms cadence, and only reconnects
+    /// when `which_applications` returns an error (NodeDown or I/O
+    /// failure). The connect attempt uses a 1-second timeout so a
+    /// failing peer cannot burn more than ~1s per attempt rather than
+    /// the full 10s `connect_timeout` from `connect_options()`.
     /// Returns `true` once all names appear; `false` on budget exhaustion.
     ///
     /// Use this before any test that exercises application BIFs to close
@@ -377,8 +380,16 @@ impl OtpFixture {
     pub fn wait_for_applications(&self, required: &[&str], budget: Duration) -> bool {
         let local = self.local_identity("harness_appwait");
         let peer = self.peer_node_name();
-        let opts = self.connect_options();
         let deadline = Instant::now() + budget;
+
+        // Build a tight-timeout variant of the default options so that a
+        // single failed connect does not burn more than 1s of the budget.
+        let mut opts = self.connect_options();
+        opts.connect_timeout = Duration::from_secs(1);
+
+        // Outer loop: (re)connect, then hand off to the inner polling loop.
+        // We reconnect only when the inner loop surfaces a connection error,
+        // rather than reconnecting on every poll iteration.
         loop {
             if Instant::now() >= deadline {
                 return false;
@@ -390,9 +401,9 @@ impl OtpFixture {
                     continue;
                 }
             };
-            // Poll the live connection until the apps appear, the connection
-            // drops, or the deadline elapses. On drop (NodeDown or any error),
-            // break the inner loop and reconnect.
+
+            // Inner loop: poll the open connection until apps appear, the
+            // connection drops, or the deadline elapses.
             loop {
                 match live.which_applications() {
                     Ok(apps) => {
@@ -401,7 +412,12 @@ impl OtpFixture {
                             return true;
                         }
                     }
-                    Err(_) => break, // connection lost; reconnect.
+                    Err(_) => {
+                        // Connection lost. Sleep before reconnecting to avoid
+                        // tight-spinning against a hammering peer.
+                        thread::sleep(READINESS_POLL_INTERVAL);
+                        break; // back to outer loop to reconnect.
+                    }
                 }
                 if Instant::now() >= deadline {
                     return false;
