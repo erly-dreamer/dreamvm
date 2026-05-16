@@ -343,6 +343,55 @@ lives in our code (or "N/A: documented only").
 
 ---
 
+## Process and concurrency semantics
+
+### `is_process_alive(Pid)` then `Pid ! Msg` is a TOCTOU stall trap
+
+- **Audit:** writing peer-side Erlang that does request/reply against a
+  long-lived helper process? Are you `monitor`-ing before `!`, or
+  guarding the send with `is_process_alive/1`?
+- **What bit us:** the original `rizer_companion:request_reply/2`
+  guarded the send with `is_process_alive(AnchorPid)` then sent the
+  message and waited on `receive ... after ?REPLY_TIMEOUT_MS`. The
+  process can die between the check and the `!`; the message lands in
+  a dead mailbox; the caller waits the full timeout (30s in our case)
+  before getting `{error, timeout}` instead of `{error, noproc}`
+  immediately. The pattern looks defensive but turns a fast-fail into
+  a 30-second stall on an outcome that was knowable at send time.
+  Same family of bug as the Rust `Ok(()) | Err(_) if condition`
+  match-arm pitfall: control flow that *looks* careful but hides the
+  fast-fail path.
+- **Mitigation:**
+  `crates/rizer-companion-beams/companion/rizer_companion.erl`
+  `request_reply/2` monitors the anchor before sending and selects
+  on `{anchor_reply, ok}` or `{'DOWN', MRef, process, Pid, _}`,
+  demonitoring on both the success and timeout paths. The shape:
+  ```erlang
+  MRef = erlang:monitor(process, Pid),
+  Pid ! Msg,
+  receive
+      {reply, R} ->
+          erlang:demonitor(MRef, [flush]),
+          {ok, R};
+      {'DOWN', MRef, process, Pid, _} ->
+          {error, noproc}
+  after Timeout ->
+      erlang:demonitor(MRef, [flush]),
+      {error, timeout}
+  end.
+  ```
+  Every peer-side .erl that does request/reply against a long-lived
+  helper is a place this pattern can land (rizer-anchor, the widened
+  rizer-cluster helpers, any future companion-loaded process).
+  Review any `is_process_alive` followed by `!` -- the pair is the
+  signature.
+- **Filed upstream?** No -- `is_process_alive/1`'s docs are correct
+  about its semantics. The footgun is reaching for it as a send-time
+  guard rather than monitoring; Erlang's idiomatic answer is
+  `monitor`, but the racy shape is what reaches for it first.
+
+---
+
 ## Conventions
 
 - Each entry is a level-3 heading under the relevant domain.
