@@ -216,7 +216,10 @@ impl EpmdLocalStrategy {
 
     /// Replace the underlying `rizer-epmd-blocking` connection options
     /// outright (custom timeouts, explicit address, family selection).
-    pub fn with_epmd_options(self, options: ConnectOptions) -> Self;
+    /// The re-exported alias is `EpmdConnectOptions` (so consumers can
+    /// `use rizer_cluster_strategy::EpmdConnectOptions` without
+    /// pulling in `rizer-epmd-blocking` directly).
+    pub fn with_epmd_options(self, options: EpmdConnectOptions) -> Self;
 
     /// Apply a `NamesResponse` already obtained from EPMD and diff
     /// against the strategy's last-known set. Exposed so consumers
@@ -459,10 +462,13 @@ Open questions.
     responses (added / removed / unchanged combinations).
   - `DnsStrategy` diffs correctly across simulated resolver
     output (added / removed / unchanged combinations).
-- One `EpmdError`-variant test per failure mode the strategy
-  surfaces (EPMD unreachable -> `DiscoveryError::Io`; malformed
-  reply -> `DiscoveryError::Resolution`; empty host -> handled
-  via the strategy's `known` set as a no-op).
+- One `DiscoveryError`-variant test per failure-classification
+  path the strategy surfaces (EPMD unreachable / connection
+  refused / family mismatch -> `DiscoveryError::Io`; malformed
+  EPMD reply / daemon-side rejection -> `DiscoveryError::
+  Resolution`). Empty EPMD response after a populated state
+  is covered by the in-crate diff-logic tests, not the error-
+  variant tests.
 - Integration test against a real EPMD daemon
   (`tests/realepmd.rs`, `#[ignore]`-gated) via
   `rizer-otp-harness`: start a node, run `EpmdLocalStrategy::
@@ -524,8 +530,10 @@ Concretely:
 
 ## Test strategy
 
-- **Unit tests** (`tests/unit.rs`). Per strategy, exercise the
-  diff logic against a controlled inner source:
+- **Per-strategy in-crate unit tests** (`#[cfg(test)] mod tests`
+  inside `src/static_strategy.rs`, `src/epmd_local.rs`,
+  `src/dns.rs`). Each module exercises its own diff logic
+  against a controlled inner source:
   - `StaticStrategy`: assert first-poll emits the full list,
     subsequent polls return empty diffs with `steady = true`,
     empty list is accepted.
@@ -536,6 +544,13 @@ Concretely:
   - `DnsStrategy`: hand-construct resolver output via a test
     constructor that bypasses the system resolver, assert
     correct diffs across a sequence of polls.
+- **Scripted-listener integration tests** (`tests/unit.rs`).
+  A `TcpListener` bound to `127.0.0.1:0` accepts one
+  connection per test, reads the client request bytes, writes
+  a canned reply, then closes. Exercises every
+  `DiscoveryError` classification path through
+  `EpmdLocalStrategy::poll` without requiring a real `epmd`
+  on the test host.
 - **Integration test against real EPMD** (`tests/realepmd.rs`,
   `#[ignore]`-gated). Uses `rizer-otp-harness` to start a real
   EPMD + a peer node; constructs `EpmdLocalStrategy` against

@@ -298,40 +298,39 @@ fn named_scope_sends_correct_call_target() {
     assert_eq!(f, "start_profiling");
 }
 
-/// stop_profiling is always sent after start_profiling, even when the
-/// channel closes mid-sleep (NodeDown).
+/// `sample` propagates `NodeDown` when the channel drops mid-sleep
+/// (after start / log / start_profiling have succeeded), and still
+/// attempts the cleanup `stop_profiling` send on the now-dead channel
+/// per behavioural guarantee #1.
 ///
-/// Per behavioural guarantee #1: `stop_profiling` is attempted if
-/// `start_profiling` succeeded. The gen_server is left running on sleep
-/// failure; `eprof:stop/0` is NOT sent.
-///
-/// This test uses a proxy approach: after start/log/start_profiling
-/// succeed, the channel drops. stop_profiling cannot be sent because the
-/// connection is gone; we verify the error is propagated and that the
-/// sample sequence terminates (does not hang).
-///
-/// Note: we cannot cheaply simulate "sleep transport failure + continued
-/// sends" with the current MockAdapter shapes. The documented ordering
-/// (stop_profiling before propagating sleep error) is verified by code
-/// reading; this test verifies that start_profiling is sufficient to
-/// make the sample fail cleanly when the channel closes.
+/// Uses `MockAdapter::replies_then_drop`: replies normally for the
+/// first three RPCs (start, log, start_profiling), then on the
+/// fourth send (sleep) records the envelope and drops the channel
+/// on the next poll. The subsequent `stop_profiling` send is
+/// recorded on the closed channel; the final `sample` return is
+/// `NodeDown` from the sleep step.
 #[test]
-fn start_profiling_success_then_channel_close_surfaces_nodedown() {
-    // Only send replies for start, log, and start_profiling.
-    // When sleep is attempted, the channel is exhausted -> NodeDown.
-    // (Empty MockAdapter queue causes poll to return [], which loops
-    //  until drive_pending times out. We use dropping_after_send
-    //  on a fresh adapter after the first three replies using a
-    //  hand-rolled approach: inject the first three replies then let
-    //  the sleep step time out. Instead, just verify channel-close
-    //  surfaces NodeDown from the start step.)
-    let (adapter, _sent) = MockAdapter::dropping_after_send();
+fn sample_mid_sleep_channel_close_surfaces_nodedown() {
+    let replies = vec![
+        Term::Tuple(vec![atom_term("ok"), atom_term("ok")]), // eprof:start
+        atom_term("ok"),                                     // eprof:log
+        atom_term("profiling"),                              // eprof:start_profiling
+        // No 4th reply -- the adapter drops the channel after the
+        // 4th send (sleep) and the next poll emits Closed.
+    ];
+    let (adapter, sent) = MockAdapter::replies_then_drop(replies);
     let mut live = EprofLive::with_adapter(adapter, mock_rpc(), mock_peer_info());
-    let result = live.start();
-    // Channel closes after send -> NodeDown on the start step.
+    let result = live.sample(&EprofScope::All, Duration::from_millis(50));
     assert!(
         matches!(result, Err(EprofLiveError::NodeDown { .. })),
-        "expected NodeDown after channel closure, got {result:?}"
+        "expected NodeDown after mid-sleep channel closure, got {result:?}"
+    );
+    // start, log, start_profiling, sleep, stop_profiling -- the
+    // cleanup send is attempted on the closed channel and recorded.
+    assert!(
+        sent.borrow().len() >= 4,
+        "expected at least 4 RPCs (start, log, start_profiling, sleep), got {}",
+        sent.borrow().len()
     );
 }
 

@@ -217,6 +217,13 @@ runs.
   enough that variant-count surface is friction. Touches
   rizer-erldist, rizer-erldist-blocking, rizer-rpc, harness
   mock, plus phase-9.5 live wrappers' `NodeDown` variants.
+  Third data point landed with the anchor buildout:
+  `drive_install_pending` silently discards the adapter `Err`
+  into `OrphanedInstall { DisconnectFired }` because there is
+  no typed-source slot to carry it; the wrapping error type
+  would have to grow a variant or the close reason would have
+  to be reachable from the next poll. Same gap, different
+  consumer.
 - **rizer-spec-diff per-position consumer-facing data.**
   Internal classification is per-position; consumer-facing
   variant is per-function. Per-position exposure lands when
