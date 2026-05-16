@@ -51,35 +51,33 @@ where
     (addr, handle)
 }
 
-/// Simple emitter: write `reply_bytes` to the client, then close.
+/// Simple emitter: read one length-prefixed EPMD request, write
+/// `reply_bytes`, then close.
 ///
-/// The returned handle yields the bytes received from the client. The harness
-/// reads whatever the client sent (non-blocking peek before close) and then
-/// writes the reply. The harness closes the connection after writing so that
-/// clients using `read_to_eof` see EOF.
+/// Every EPMD client transaction (`ALIVE2_REQ`, `PORT_PLEASE2_REQ`,
+/// `NAMES_REQ`, `KILL_REQ`) is a single length-prefixed frame: 2-byte
+/// big-endian length, then that-many payload bytes. The harness reads
+/// the prefix, reads the payload, then writes the canned reply and
+/// closes -- which gives `read_to_eof` clients an EOF.
+///
+/// Reading by frame shape (rather than draining to a timeout) means the
+/// ordering does not depend on wall-clock timing; tests do not flake on
+/// a loaded CI box.
 fn spawn_epmd_emitter(reply_bytes: Vec<u8>) -> (SocketAddr, JoinHandle<Vec<u8>>) {
     spawn_epmd_harness(move |mut stream| {
-        // Set a short read timeout so the harness does not block forever
-        // waiting for the client to close its write half. The one-shot
-        // transactions never close the write half explicitly.
+        // Generous timeout so a slow scheduler still completes; the read
+        // itself terminates as soon as the full frame arrives.
         stream
-            .set_read_timeout(Some(std::time::Duration::from_millis(200)))
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
             .ok();
         let mut received = Vec::new();
-        // Drain whatever the client sent (request bytes). Stop on timeout or
-        // EOF -- either means the client is done writing.
-        loop {
-            let mut buf = [0u8; 256];
-            match stream.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => received.extend_from_slice(&buf[..n]),
-                Err(ref e)
-                    if e.kind() == std::io::ErrorKind::TimedOut
-                        || e.kind() == std::io::ErrorKind::WouldBlock =>
-                {
-                    break;
-                }
-                Err(_) => break,
+        let mut len_buf = [0u8; 2];
+        if stream.read_exact(&mut len_buf).is_ok() {
+            received.extend_from_slice(&len_buf);
+            let n = u16::from_be_bytes(len_buf) as usize;
+            let mut payload = vec![0u8; n];
+            if stream.read_exact(&mut payload).is_ok() {
+                received.extend_from_slice(&payload);
             }
         }
         // Write the canned reply then drop the stream (which closes it),
