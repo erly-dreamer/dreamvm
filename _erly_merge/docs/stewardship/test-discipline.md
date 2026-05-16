@@ -314,6 +314,16 @@ Tests that legitimately cannot self-skip (e.g. those that shell out to
 carry a `#[ignore]` gate and a comment naming the specific obstruction and
 what it would take to remove the gate.
 
+Live tests should bound timing with deadlines, not point sleeps. Per-test
+wall-clock varies considerably under workspace-parallel load: many OTP
+nodes booting simultaneously contend the loopback and scheduler enough
+that an idle-box 200ms heuristic becomes a flake source on busy CI. Wrap
+condition checks in a `poll_until` (or an inline deadline loop) with a
+budget generous enough to absorb worst-case parallel-load latency.
+Likewise: treat all transients during the boot phase as "not yet" --
+`NodeDown` AND `RpcTimeout` AND empty-result-set are all structurally
+"peer is still booting" until the peer settles.
+
 ## Slow tests are slow code
 
 Tests are not allowed to be slow. If a test is slow, the

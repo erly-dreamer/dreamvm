@@ -42,8 +42,15 @@ impl EpmdGuard {
     fn start(port: u16) -> Option<Self> {
         // epmd -daemon -port <port> forks and exits immediately; the daemon
         // runs in the background. We keep a `Child` for the launcher process.
+        //
+        // `-relaxed_command_check`: EPMD refuses TCP-borne KILL_REQ when any
+        // node is registered (a deliberate security guard). The test daemon
+        // exists to be torn down mid-lifecycle while a registration is held,
+        // so the relaxed mode is what we want. Without it, `kill()` returns
+        // `Ok(Refused)` and the daemon-close path is never exercised.
         let child = Command::new("epmd")
             .arg("-daemon")
+            .arg("-relaxed_command_check")
             .arg("-port")
             .arg(port.to_string())
             .spawn()
@@ -222,13 +229,27 @@ fn poll_alive_detects_daemon_close() {
     // Should be alive right after registration.
     assert!(reg.poll_alive().expect("poll_alive"), "should report alive");
 
-    // Kill the daemon; the registration socket will close.
-    let _ = kill("127.0.0.1", &opts);
-    thread::sleep(Duration::from_millis(200));
+    // Kill the daemon; the registration socket will close. The OS may take
+    // a variable time to deliver the FIN under parallel test load -- a fixed
+    // sleep was previously a flake source. Poll until the close is observable
+    // or a 3-second deadline expires.
+    let kr = kill("127.0.0.1", &opts).expect("kill request transport");
+    assert_eq!(
+        kr,
+        rizer_epmd_blocking::KillResponse::Ok,
+        "EPMD must honor KILL_REQ (daemon was started with -relaxed_command_check)",
+    );
 
-    // Now poll_alive should report closed.
-    let alive = reg.poll_alive().expect("poll_alive after kill");
-    assert!(!alive, "should report dead after daemon exit");
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    let mut alive = true;
+    while std::time::Instant::now() < deadline {
+        alive = reg.poll_alive().expect("poll_alive after kill");
+        if !alive {
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(!alive, "should report dead after daemon exit within budget");
 
     // Drop guard already called; no double-kill issue because EpmdGuard::drop
     // will attempt kill again and ignore the error.

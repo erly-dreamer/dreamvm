@@ -53,8 +53,11 @@ fn app_runtime_live_against_real_otp() {
     // Wait out the application_controller boot race before any assertions.
     // The EPMD readiness probe confirms net_kernel is up; kernel/stdlib are
     // added to the running set slightly later in the OTP boot sequence.
-    // NodeDown on the first call is a known transient fresh-connection race;
-    // treat it as NotYet along with the empty-list case.
+    // Three transients are structurally part of "not ready yet":
+    //   - empty Ok(_) list while application_controller is still populating,
+    //   - NodeDown on a fresh connection's first call,
+    //   - RpcTimeout when the still-booting peer doesn't reply within the
+    //     per-call budget under workspace-parallel test load.
     poll_until(
         || match live.which_applications() {
             Ok(apps)
@@ -63,7 +66,9 @@ fn app_runtime_live_against_real_otp() {
             {
                 PollStep::Found(())
             }
-            Ok(_) | Err(AppRuntimeLiveError::NodeDown { .. }) => PollStep::NotYet,
+            Ok(_)
+            | Err(AppRuntimeLiveError::NodeDown { .. })
+            | Err(AppRuntimeLiveError::RpcTimeout { .. }) => PollStep::NotYet,
             Err(e) => PollStep::Fatal(format!("which_applications: {e:?}")),
         },
         Duration::from_secs(5),
