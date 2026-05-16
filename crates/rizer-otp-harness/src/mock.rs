@@ -115,6 +115,18 @@ enum Mode {
         replies: VecDeque<Term>,
         closed_emitted: bool,
     },
+    /// `send` silently records the message. The first `poll` emits
+    /// [`DistEvent::Closed`] regardless of whether a prior `send` has
+    /// occurred; subsequent polls return `[]`.
+    ///
+    /// Differs from `DroppingAfterSend`: that mode predicates the
+    /// close event on a send having fired first, which suits RPC-style
+    /// consumers that always send before polling. This mode fires
+    /// `Closed` unconditionally on the first poll, which suits pool-
+    /// style consumers (e.g. `rizer-dist-pool`) that drive owned
+    /// adapters via `poll` in their lifecycle loop without ever calling
+    /// `send` on the adapter being closed.
+    Closing { closed_emitted: bool },
 }
 
 impl MockAdapter {
@@ -184,6 +196,31 @@ impl MockAdapter {
         (adapter, sent)
     }
 
+    /// Build a `MockAdapter` that emits [`DistEvent::Closed`] on the
+    /// first `poll`, unconditionally -- no prior `send` required.
+    ///
+    /// Distinct from [`MockAdapter::dropping_after_send`]: that
+    /// constructor predicates the close event on a send having fired,
+    /// which suits RPC-style consumers that always send before polling.
+    /// This constructor fires `Closed` on the first poll regardless,
+    /// which suits pool-style consumers (e.g. `rizer-dist-pool`) that
+    /// drive owned adapters via `poll` in their lifecycle loop without
+    /// calling `send` on the adapter being closed. `send` silently
+    /// records into `sent` so non-pool consumers that send before
+    /// polling still get a usable handle.
+    ///
+    /// Subsequent polls return `[]`.
+    pub fn closing() -> (Self, Rc<RefCell<Vec<DistMessage>>>) {
+        let sent = Rc::new(RefCell::new(Vec::new()));
+        let adapter = Self {
+            sent: sent.clone(),
+            mode: Mode::Closing {
+                closed_emitted: false,
+            },
+        };
+        (adapter, sent)
+    }
+
     /// Build a `MockAdapter` that replies normally for the first
     /// `replies.len()` sends, then on the next send (the (N+1)th)
     /// records the envelope but does NOT capture an alias; the
@@ -220,7 +257,7 @@ impl Adapter for MockAdapter {
                 self.sent.borrow_mut().push(msg);
                 Ok(())
             }
-            Mode::DroppingAfterSend { .. } => {
+            Mode::DroppingAfterSend { .. } | Mode::Closing { .. } => {
                 // No alias capture: no reply will be delivered.
                 self.sent.borrow_mut().push(msg);
                 Ok(())
@@ -261,6 +298,14 @@ impl Adapter for MockAdapter {
             Mode::Failing => Ok(vec![]),
             Mode::DroppingAfterSend { closed_emitted } => {
                 if !*closed_emitted && !self.sent.borrow().is_empty() {
+                    *closed_emitted = true;
+                    Ok(vec![DistEvent::Closed])
+                } else {
+                    Ok(vec![])
+                }
+            }
+            Mode::Closing { closed_emitted } => {
+                if !*closed_emitted {
                     *closed_emitted = true;
                     Ok(vec![DistEvent::Closed])
                 } else {
@@ -442,4 +487,42 @@ pub fn charlist(s: &str) -> Term {
 /// Encode `s` as an Erlang binary (`Term::Binary`).
 pub fn binary_str(s: &str) -> Term {
     Term::Binary(s.as_bytes().to_vec())
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use rizer_erldist::DistEvent;
+    use rizer_erldist_blocking::Adapter;
+
+    use super::MockAdapter;
+
+    const NO_WAIT: Duration = Duration::ZERO;
+
+    #[test]
+    fn closing_first_poll_yields_closed() {
+        let (mut adapter, _sent) = MockAdapter::closing();
+        let events = adapter.poll(NO_WAIT).expect("poll ok");
+        assert_eq!(events.len(), 1);
+        assert!(
+            matches!(events[0], DistEvent::Closed),
+            "expected Closed, got {events:?}"
+        );
+    }
+
+    #[test]
+    fn closing_subsequent_poll_yields_empty() {
+        let (mut adapter, _sent) = MockAdapter::closing();
+        let _ = adapter.poll(NO_WAIT).expect("first poll ok");
+        let events = adapter.poll(NO_WAIT).expect("second poll ok");
+        assert!(
+            events.is_empty(),
+            "expected empty after close, got {events:?}"
+        );
+    }
 }

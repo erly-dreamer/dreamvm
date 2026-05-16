@@ -232,27 +232,10 @@ fn gave_up_after_max_attempts() {
 // PoolEvent ordering
 // ---------------------------------------------------------------------------
 
-/// A minimal adapter that emits `DistEvent::Closed` on the first `poll`.
-struct ClosingAdapter {
-    closed: bool,
-}
-impl rizer_erldist_blocking::Adapter for ClosingAdapter {
-    type Error = rizer_otp_harness::mock::MockError;
-    fn send(&mut self, _: rizer_erldist::DistMessage) -> Result<(), Self::Error> {
-        Ok(())
-    }
-    fn poll(&mut self, _: Duration) -> Result<Vec<rizer_erldist::DistEvent>, Self::Error> {
-        if !self.closed {
-            self.closed = true;
-            Ok(vec![rizer_erldist::DistEvent::Closed])
-        } else {
-            Ok(vec![])
-        }
-    }
-}
-
-fn closing_adapter() -> ClosingAdapter {
-    ClosingAdapter { closed: false }
+/// Build a `MockAdapter` that emits `DistEvent::Closed` on the first poll.
+/// Discards the `sent` handle; these tests do not inspect outgoing messages.
+fn closing_adapter() -> MockAdapter {
+    MockAdapter::closing().0
 }
 
 /// PeerDown fires before any ReconnectAttempt when a poll Closed event arrives.
@@ -272,11 +255,11 @@ fn peer_down_before_reconnect_attempt() {
     use std::cell::RefCell;
     use std::rc::Rc;
 
-    let adapters: Rc<RefCell<Vec<ClosingAdapter>>> =
+    let adapters: Rc<RefCell<Vec<MockAdapter>>> =
         Rc::new(RefCell::new(vec![closing_adapter(), closing_adapter()]));
     let a2 = adapters.clone();
 
-    let mut pool: Pool<ClosingAdapter> = Pool::with_connector(config, move |_| {
+    let mut pool: Pool<MockAdapter> = Pool::with_connector(config, move |_| {
         let mut v = a2.borrow_mut();
         if v.is_empty() {
             Err(ConnectError::Underlying(String::from("queue empty")))
@@ -706,7 +689,7 @@ fn peer_down_reason_closed() {
     use std::cell::RefCell;
     use std::rc::Rc;
 
-    let adapters: Rc<RefCell<Vec<ClosingAdapter>>> = Rc::new(RefCell::new(vec![closing_adapter()]));
+    let adapters: Rc<RefCell<Vec<MockAdapter>>> = Rc::new(RefCell::new(vec![closing_adapter()]));
     let a2 = adapters.clone();
 
     let config = PoolConfig {
@@ -716,7 +699,7 @@ fn peer_down_reason_closed() {
         fan_out_wait_connecting: false,
         jitter_rng: None,
     };
-    let mut pool: Pool<ClosingAdapter> = Pool::with_connector(config, move |_| {
+    let mut pool: Pool<MockAdapter> = Pool::with_connector(config, move |_| {
         let mut v = a2.borrow_mut();
         if v.is_empty() {
             Err(ConnectError::Underlying(String::from("empty")))
