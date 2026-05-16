@@ -77,8 +77,8 @@ scope doc for the design contract.
 | `rizer-erldist-blocking`       | 5    | 1    | ready (v0.1)                 | `docs/crates/rizer-erldist-blocking.md` |
 | `rizer-rpc`                    | 4    | 1    | ready (v0.1)                 | `docs/crates/rizer-rpc.md` |
 | `rizer-anchor`                 | 6    | 2    | anticipated                  | `docs/crates/rizer-anchor.md` |
-| `rizer-companion-beams`        | 2    | 2    | anticipated                  | `docs/crates/rizer-companion-beams.md` |
-| `rizer_companion` (Erlang lib) | --   | 2    | anticipated                  | (peer-side `.erl` source shipped via `rizer-companion-beams`) |
+| `rizer-companion-beams`        | 2    | 2    | ready (v0.1)                 | `docs/crates/rizer-companion-beams.md` |
+| `rizer_companion` (Erlang lib) | --   | 2    | ready (v0.1)                 | (peer-side `.erl` source shipped via `rizer-companion-beams`) |
 | `rizer-dist-pool`              | 6    | 2    | anticipated                  | `docs/crates/rizer-dist-pool.md` |
 | `rizer-cluster-strategy`       | 6    | 2    | anticipated                  | `docs/crates/rizer-cluster-strategy.md` |
 | `rizer-cluster` (widened)      | 6    | 2    | anticipated (widened scope)  | `docs/crates/rizer-cluster.md` |

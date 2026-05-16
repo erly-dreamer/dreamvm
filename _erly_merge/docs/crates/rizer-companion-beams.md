@@ -1,6 +1,6 @@
 # rizer-companion-beams
 
-Status: anticipated
+Status: ready
 Release: v0.1
 Layer: 2 (depends on `rizer-symbols` only; the .beam payloads
 are bytes and the API is metadata over them)

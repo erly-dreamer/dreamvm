@@ -82,6 +82,7 @@ members = [
     "crates/rizer-system-info",
     "crates/rizer-system-info-live",
     "crates/rizer-otp-harness",
+    "crates/rizer-companion-beams",
     "crates/rizer-dialect",
     # All crates -- foundation, application, and build-time tooling --
     # live in `crates/` and are added here as they come online. Each

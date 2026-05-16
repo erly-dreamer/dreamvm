@@ -1248,6 +1248,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "rizer-companion-beams"
+version = "0.0.0"
+dependencies = [
+ "rizer-symbols",
+]
+
+[[package]]
 name = "rizer-config"
 version = "0.0.0"
 dependencies = [

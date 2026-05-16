@@ -34,6 +34,13 @@
 //!                              functions) against curated content+mode inputs in
 //!                              `oracles/cookie/inputs.toml`. Requires OTP on PATH
 //!                              (pinned via `mise.toml`). See ADR 0008.
+//!   gen-companion-beams        Compile `rizer_companion.erl` against every OTP major
+//!                              in the supported matrix and write the resulting .beam
+//!                              blobs to `crates/rizer-companion-beams/beams/`.
+//!                              Requires mise + OTP 26/27/28 (pinned via `mise.toml`).
+//!   check-companion-beams      Re-compile every matrix row into a tempdir and
+//!                              byte-compare against the committed .beam blobs.
+//!                              Fails on drift; part of `preflight`.
 //!   gen-erl-ast-oracle         Regenerate the rizer-erl-ast structural oracle by
 //!                              driving `oracles/erl-ast/probe.erl` over the curated
 //!                              Erlang source modules in `oracles/erl-ast/inputs.toml`.
@@ -368,6 +375,8 @@ fn main() {
         Some("gen-etf-oracle") => exit_on_err(oracle::gen_etf_oracle()),
         Some("gen-beam-format-oracle") => exit_on_err(oracle::gen_beam_format_oracle()),
         Some("gen-cookie-oracle") => exit_on_err(oracle::gen_cookie_oracle()),
+        Some("gen-companion-beams") => exit_on_err(oracle::gen_companion_beams()),
+        Some("check-companion-beams") => exit_on_err(oracle::check_companion_beams()),
         Some("gen-erl-ast-oracle") => exit_on_err(oracle::gen_erl_ast_oracle()),
         Some("gen-epmd-oracle") => exit_on_err(oracle::gen_epmd_oracle()),
         Some("gen-erldist-oracle") => exit_on_err(oracle::gen_erldist_oracle()),
@@ -445,7 +454,8 @@ fn usage() {
         "available: preflight, check-layers, check-roadmap-status, check-fixtures-compile, \
          sync-fixture-cache, \
          gen-atom-oracle, gen-elixir-module-oracle, \
-         gen-etf-oracle, gen-beam-format-oracle, gen-cookie-oracle, gen-erl-ast-oracle, \
+         gen-etf-oracle, gen-beam-format-oracle, gen-cookie-oracle, gen-companion-beams, \
+         check-companion-beams, gen-erl-ast-oracle, \
          gen-epmd-oracle, gen-erldist-oracle, gen-rpc-oracle, gen-spec-oracle, \
          gen-appup-fixtures, gen-relup-fixtures, gen-release-fixtures, gen-erl-term-oracle, \
          gen-boot-script-fixtures, \
@@ -492,6 +502,10 @@ fn cmd_preflight() -> Result<(), String> {
             &["xtask", "check-fixtures-compile"],
         ),
         ("xtask check-layers", &["xtask", "check-layers"]),
+        (
+            "xtask check-companion-beams",
+            &["xtask", "check-companion-beams"],
+        ),
         (
             "xtask check-roadmap-status",
             &["xtask", "check-roadmap-status"],
@@ -875,6 +889,7 @@ fn layer_map() -> HashMap<&'static str, u32> {
         // rizer-beam-format consumes rizer-etf).
         ("rizer-beam-format", 2),
         ("rizer-boot-script", 2),
+        ("rizer-companion-beams", 2),
         ("rizer-cookie", 2),
         ("rizer-dets", 2),
         ("rizer-diagnostics", 2),

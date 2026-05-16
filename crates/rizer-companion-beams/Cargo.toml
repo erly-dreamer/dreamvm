@@ -1,0 +1,16 @@
+[package]
+name = "rizer-companion-beams"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Bundled rizer_companion .beam matrix (one per supported peer-OTP major) for the rizer toolbox."
+
+# Layer 2: format / auth readers (see crates/xtask/src/main.rs::layer_map).
+# Same-layer DAGs allowed per ADR 0009. This crate carries only static
+# include_bytes!() payloads and depends solely on rizer-symbols for the
+# Atom identity type.  Surface declared in
+# `docs/crates/rizer-companion-beams.md`.
+
+[dependencies]
+rizer-symbols = { path = "../rizer-symbols" }
