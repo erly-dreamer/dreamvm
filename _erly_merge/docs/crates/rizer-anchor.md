@@ -1,6 +1,6 @@
 # rizer-anchor
 
-Status: anticipated
+Status: ready (v0.1)
 Release: v0.1
 Layer: 6 (depends on `rizer-symbols`, `rizer-erldist`,
 `rizer-erldist-blocking`, `rizer-rpc`)

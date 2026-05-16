@@ -34,51 +34,59 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Wave 2 in progress.** `rizer-cluster-strategy` ready (see
-*Last completed*); next chunk is `rizer-anchor` (consumes
-`rizer-companion-beams` for the peer-side code-distribution
-path; ADR 0017 lifecycle-single-crate per CLAUDE.md). After
-that: `rizer-dist-pool` (sequential at v0.1, parallel earned
-by benchmark), and the widened `rizer-cluster`
-(`ets::first_keys` + Session-level codec delegation).
+**Wave 2 in progress.** `rizer-anchor` ready (see *Last
+completed*); next chunk is `rizer-dist-pool` (sequential at
+v0.1, parallel earned by benchmark). After that: the widened
+`rizer-cluster` (`ets::first_keys` + Session-level codec
+delegation).
 
 ## Last completed
 
-**`rizer-cluster-strategy` v0.1.** Second Wave-2 chunk. Layer
-6 discovery-adapter trait plus three reference implementations:
-`StaticStrategy` (fixed list), `EpmdLocalStrategy` (queries
-local EPMD via `NAMES_REQ` through `rizer-epmd-blocking`),
-`DnsStrategy` (resolves `A` / `AAAA` via the system resolver,
-IP-as-host node names). Typed `DiscoveryUpdate { added,
-removed, steady }` diff against a per-strategy `known`
-cache. Sans-io at the trait level (`Send + 'static`, no
-`Sync` requirement); blocking impls use `std::net` only.
-EPMD errors classified into `DiscoveryError::Io` (network
-reach) vs `DiscoveryError::Resolution` (daemon-side decode /
-rejection). DNS SRV deferred with explicit unblock trigger
-(workspace needs a real resolver crate); `CombinedStrategy`
-deferred pending consumer profile. Internal `known` set uses
-`HashSet` because `NodeName` does not implement `Ord`.
+**`rizer-anchor` v0.1.** Third Wave-2 chunk. Layer 6 peer-side
+cleanup-on-disconnect primitive: drives `rizer_companion`
+(bundled `.beam` matrix from `rizer-companion-beams`) over
+`rizer-rpc` to install a peer-side process that subscribes to
+`{nodedown, LocalNode}` via `erlang:monitor_node/2` and runs a
+typed `CleanupAction` list when the dist channel drops -- for
+any cause, including `kill -9` of the consumer, network breakage,
+or orderly shutdown. Five-variant action enum (`UncoverModule`,
+`StopTracer`, `UnregisterName`, `DeleteEtsTable`, generic
+`Apply`); typed `AnchorError` with `OrphanedInstall { likely_
+anchor_pid, last_known_state }` for the mid-install reply-path
+failure case (`DisconnectFired` vs `Unknown`). Single-crate
+lifecycle pattern per CLAUDE.md; ADR 0017's sans-io / -live
+split does not apply.
 
-Post-retrospective follow-up extended the chunk: `DiscoveryError`
-source fields changed from `std::io::Error` to `Box<dyn Error +
-Send + Sync + 'static>` so the typed `EpmdBlockingError` survives
-downcast end-to-end (the original shape coerced via
-`io::Error::other(e.to_string())`, breaking the source chain).
-Added `tests/unit.rs` with scripted-`TcpListener` coverage of
-`poll()` error paths (Decode -> Resolution, refused connect ->
-Io, family mismatch -> Io; each asserts the typed source is
-downcastable). Final test counts: 22 in-crate + 4 scripted-
-listener + 1 real-DNS + 1 `#[ignore]`-gated real-EPMD. Scope
-doc audited against as-built API.
+Install handshake: probe peer OTP major via
+`erlang:system_info(otp_release)`, pick the matching `.beam`
+from `rizer-companion-beams`, load via `code:load_binary/3`,
+version-probe the loaded module, then `install_anchor/2`.
+Drop is fire-and-forget per the foundation rule; `cleanup_now`
+is the synchronous error-surfacing path.
 
-Two cross-cutting threads surfaced by the retrospective also
-landed: `rizer-epmd-blocking`'s scripted-listener harness moved
-from drain-to-timeout to length-prefixed read (eliminates a
-latent timing race the cluster-strategy review caught here);
-stewardship `resilience.md` gained a "closed adapter vs open
-extension trait" rule plus an AGENTS.md pitfall entry for the
-`io::Error::other(e.to_string())` antipattern.
+Tests: 4 mock-adapter lifecycle, 10 reply-unwrapping (one per
+typed-error variant constructible without OtpFixture), 2
+`#[ignore]`-gated realotp scenarios (DeleteEtsTable-on-
+disconnect, explicit cleanup_now). The realotp tests retry
+past a transient post-probe handshake race that surfaces as
+`Rpc(Unknown)` on a fresh connect immediately after a prior
+probe's TCP teardown; steady-state install is what the crate
+documents, the retry validates the steady state. 8/8 stable.
+
+Review-fix follow-up landed three sub-fixes from the fresh-
+eyes review: `decode_otp_release` switched from a fragile
+`unwrap_or(0)`-then-recheck pattern to one-pass parse with
+`UnexpectedReply` on failure (a future `"27.1"`/`"rc-28"` no
+longer fabricates `PeerOtpUnsupported { saw: 0 }`); the
+`mid_install_disconnect_surfaces_orphaned_install_disconnect_fired`
+test now genuinely reaches the `DisconnectFired` arm via a new
+`MockAdapter::replies_then_drop` harness mode (replies for the
+first N RPCs, drop on the (N+1)th); scope-doc *Install failure
+semantics* rewritten to enumerate the as-built five-step flow
+and use the actual `CompanionVsnMismatch` variant name (the
+prose had drifted to `VersionMismatch` / invented `NotInstalled`).
+The new harness mode is reusable by future multi-RPC install
+flows.
 
 ## Up next
 
