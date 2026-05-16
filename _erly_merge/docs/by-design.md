@@ -892,3 +892,30 @@ only toolkit focused keeps its scope honest for inspector
 profiles too; the mutation sibling earns its own scope doc and
 its own discipline when it lands. Documented in
 `docs/crates/rizer-cluster.md` Out of domain section.
+
+## Why does `rizer-rpc` `block_call` default to `self_pid` in the Gleader slot when OTP uses the caller's `group_leader()`?
+
+OTP's `rpc:block_call/4` at `rpc.erl:535` passes the caller's
+`group_leader()` as the `Gleader` element of the request tuple
+(`{block_call, M, F, A, Gleader}`), so any `io:format` output the
+remote function emits streams back to the calling shell's IO
+server. `rizer-rpc::Rpc::block_call` defaults to `self_pid`
+instead. Why the divergence?
+
+**Answer.** Deliberate, follows from the synthesised-local-pid
+posture. The state machine has no real local process to serve as
+a group leader; it fabricates a `Pid` once at `Rpc::new` time
+(see `rizer-rpc.md` Notes on design choices). That pid never
+receives mail. Setting it as the Gleader is the honest no-op
+shape: remote `io:format` output is sent to a pid that nobody is
+listening on, and silently discarded. Reusing OTP's real
+`group_leader()` is not an option because we are not an Erlang
+process. Consumers who need IO routing reach for
+`block_call_with_gleader` (or `call_with_gleader`), passing in a
+pid they actually own -- typically a real process on the peer
+node, or a pid synthesised against a fake local server they have
+arranged to consume IO. The `call` / `call_with_gleader` and
+`block_call` / `block_call_with_gleader` splits exist exactly to
+keep the default honest while letting the rare IO-routing case
+opt in. Documented in `docs/crates/rizer-rpc.md` Scope (under
+`block_call`).

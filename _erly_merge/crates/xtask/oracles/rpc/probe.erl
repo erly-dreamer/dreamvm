@@ -240,6 +240,25 @@ run_scenario("erpc_call", Host, Cookie, Module, Function, Args) ->
         {ToPeer0, <<FromPeer0/binary, AllFrames/binary>>}
     end);
 
+%% erpc_cast: capture the SpawnRequest that OTP sends when calling
+%% erpc:cast(FakeNode, erlang, garbage_collect, []).
+%%
+%% erpc:cast(M, F, A) uses SPAWN_REQUEST driving erpc:execute_cast/3 with
+%% the `[{reply, no}]` option per `erpc.erl:1247-1248` (the cast variant
+%% suppresses both the success SpawnReply and the worker exit). No reply
+%% is matched on the caller side -- the cast returns immediately. Probe
+%% captures the SpawnRequest frame and disconnects.
+run_scenario("erpc_cast", Host, Cookie, Module, Function, Args) ->
+    FakeNode = "fake_node@" ++ Host,
+    Eval = "timer:sleep(200),"
+           " catch erpc:cast('" ++ FakeNode ++ "', " ++ Module ++ ", " ++ Function ++ ", " ++ Args ++ "),"
+           " timer:sleep(500)",
+    with_listener(Host, Cookie, Eval, fun(Sock) ->
+        {ToPeer0, FromPeer0} = do_handshake(Sock, Cookie),
+        {AllFrames, _} = recv_until_spawn_request(Sock, <<>>, 15),
+        {ToPeer0, <<FromPeer0/binary, AllFrames/binary>>}
+    end);
+
 run_scenario(Other, _Host, _Cookie, _Module, _Function, _Args) ->
     io:format(standard_error, "ERROR: unknown scenario_op: ~s~n", [Other]),
     halt(1).

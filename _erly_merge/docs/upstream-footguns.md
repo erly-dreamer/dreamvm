@@ -288,6 +288,43 @@ lives in our code (or "N/A: documented only").
   wire shape; the surprise is just that two of the eight `_TT`
   opcodes break the otherwise-universal append pattern.
 
+### `spawn_request/4` BIF strips local-control options before the wire
+
+- **Audit question:** Does this crate (or any future erpc / spawn-
+  request wrapper) emit `{reply, _}`, `monitor`, `link`, or
+  `reply_tag` options on the wire to match what the source-level
+  Erlang call passes? If yes, that DOES NOT match OTP -- which
+  strips these options locally before transmission.
+- **What bit us:** The `rizer-rpc` scope doc and initial
+  implementation claimed `erpc:call/4` emits wire options
+  `[{reply, error_only}, monitor]` and `erpc:cast/4` emits
+  `[{reply, no}]`, mirroring `erpc.erl:305` and `erpc.erl:1247-
+  1248`. The differential oracle showed OTP actually emits
+  `[monitor]` (for `call`) and `[]` (for `cast`). Root cause:
+  `erts_internal_dist_spawn_request_4` at
+  `erts/emulator/beam/dist.c:5826-5984` parses the source-level
+  options, sets local monitor / reply-suppression flags
+  (`ERTS_ML_FLG_SPAWN_NO_SMSG` / `NO_EMSG`), and increments
+  `rm_opts` (line 5959) for each consumed option; the trimmed
+  list is what hits `dsig_send_spawn_request`. The peer ALWAYS
+  emits a `SpawnReply` regardless of what the originator passed
+  -- the originator filters at receive time using local flags.
+- **Mitigation:** `crates/rizer-rpc/src/state.rs::erpc_call_impl`
+  emits `[monitor]` only; `erpc_cast` emits `[]`. Local-side
+  filtering happens in `Rpc::on_event`'s SpawnReply arm: cast
+  registers no pending so spawn_index lookup returns None and
+  the reply is silently dropped; call advances `AwaitingSpawn`
+  to `AwaitingExecute` on `Spawned` (the worker pid is captured
+  but the pending is not resolved until the `MonitorPExit`
+  arrives). Tests:
+  `erpc_call_options_include_only_monitor_on_the_wire` and
+  `erpc_cast_emits_spawn_request_with_empty_options_matching_otp_wire`
+  pin both shapes negatively.
+- **Filed upstream?** No -- the source-vs-wire-options split is
+  an erts implementation detail, not a documentation gap. The
+  Erlang programmer never sees the difference; only differential
+  oracles (or a tool builder reading the dist wire bytes) hits it.
+
 ---
 
 ## Type-system shapes for OTP-derived values

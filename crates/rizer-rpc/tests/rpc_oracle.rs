@@ -576,6 +576,51 @@ fn check_entry(entry: &Entry) {
                 "erpc_call arg_list[2] is function"
             );
         }
+        "erpc_cast" => {
+            // The probe captures a SpawnRequest driving erpc:execute_cast/3.
+            let spawn_msg = find_spawn_request(&post_events).unwrap_or_else(|| {
+                panic!(
+                    "[{}] no SpawnRequest found; events: {:?}",
+                    entry.description, post_events
+                )
+            });
+            let DistMessage::SpawnRequest {
+                module,
+                function,
+                arity,
+                arg_list,
+                options,
+                ..
+            } = spawn_msg
+            else {
+                unreachable!()
+            };
+            assert_eq!(module.as_str(), "erpc");
+            assert_eq!(function.as_str(), "execute_cast");
+            assert_eq!(*arity, 3u32, "execute_cast/3");
+            // arg_list: [Mod, Fun, Args] -- no result_ref (cast has no
+            // reply to correlate).
+            let Term::List { elements, .. } = arg_list else {
+                panic!("erpc_cast arg_list must be a proper list");
+            };
+            assert_eq!(
+                elements.len(),
+                3,
+                "erpc_cast arg_list must have exactly 3 elements (no result_ref)"
+            );
+            assert_eq!(elements[0], Term::Atom(atom("erlang")));
+            assert_eq!(elements[1], Term::Atom(atom("garbage_collect")));
+
+            // Wire-shape pin: OTP's spawn_request/4 BIF strips the
+            // `{reply, no}` source-level option locally (`dist.c:5959`)
+            // before the SpawnRequest hits the wire. The wire shape is an
+            // empty options list. See `docs/upstream-footguns.md` --
+            // spawn_request BIF strips local-control options.
+            assert!(
+                options.is_empty(),
+                "erpc:cast wire options must be empty (BIF strips locally); got: {options:?}"
+            );
+        }
         other => panic!("unknown oracle entry description: {other:?}"),
     }
 }
@@ -593,6 +638,7 @@ const REQUIRED_SCENARIOS: &[&str] = &[
     "rpc_call_with_string_arg",
     "rpc_server_call",
     "erpc_call",
+    "erpc_cast",
 ];
 
 /// Main oracle test: every entry must match our state machine.

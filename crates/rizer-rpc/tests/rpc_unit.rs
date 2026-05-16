@@ -1073,7 +1073,13 @@ fn erpc_call_arg_list_has_result_ref_module_function_args() {
 }
 
 #[test]
-fn erpc_call_options_include_reply_error_only_and_monitor() {
+fn erpc_call_options_include_only_monitor_on_the_wire() {
+    // Wire-shape pin: OTP's spawn_request/4 BIF strips local-control options
+    // (`{reply, ...}`, `reply_tag`) before they hit the wire (`dist.c:5959`).
+    // For erpc:call/4 the source-level options are `[{reply, error_only},
+    // monitor]`, but the wire carries `[monitor]` only. rizer-rpc mirrors
+    // this exactly so the encoded SpawnRequest is byte-for-byte equivalent
+    // to what OTP emits.
     let mut r = rpc_with_spawn();
     let (_id, msg) = r
         .erpc_call(atom("erlang"), atom("node"), vec![])
@@ -1082,23 +1088,22 @@ fn erpc_call_options_include_reply_error_only_and_monitor() {
     let DistMessage::SpawnRequest { options, .. } = &msg else {
         panic!("expected SpawnRequest");
     };
-    // Should contain {reply, error_only} (as SpawnOption::Other) and monitor.
+
     use rizer_erldist::SpawnOption;
     let has_monitor = options.iter().any(|o| matches!(o, SpawnOption::Monitor));
     assert!(has_monitor, "options must include Monitor");
 
-    let has_reply_error_only = options.iter().any(|o| {
-        if let SpawnOption::Other(Term::Tuple(elems)) = o {
-            elems.len() == 2
-                && matches!(&elems[0], Term::Atom(a) if a.as_str() == "reply")
-                && matches!(&elems[1], Term::Atom(a) if a.as_str() == "error_only")
-        } else {
-            false
-        }
+    // Negative: `{reply, _}` must NOT appear on the wire. Pins the OTP
+    // BIF-strip behaviour discovered in the second-pass review.
+    let has_reply_option = options.iter().any(|o| {
+        let SpawnOption::Other(Term::Tuple(elems)) = o else {
+            return false;
+        };
+        elems.len() == 2 && matches!(&elems[0], Term::Atom(a) if a.as_str() == "reply")
     });
     assert!(
-        has_reply_error_only,
-        "options must include {{reply, error_only}}"
+        !has_reply_option,
+        "options must NOT include {{reply, _}} on the wire (OTP BIF strips it); got: {options:?}"
     );
 }
 
@@ -1297,7 +1302,11 @@ fn erpc_cast_requires_spawn_negotiated() {
 }
 
 #[test]
-fn erpc_cast_emits_spawn_request_to_execute_cast_with_no_reply() {
+fn erpc_cast_emits_spawn_request_with_empty_options_matching_otp_wire() {
+    // Wire-shape pin: OTP's `erpc:cast/4` source passes `[{reply, no}]` to
+    // `spawn_request/4`, but the BIF strips that option locally
+    // (`dist.c:5959`) before the SpawnRequest hits the wire. The wire
+    // OTP emits has an EMPTY options list. rizer-rpc mirrors this exactly.
     let mut r = rpc_with_spawn();
     let msg = r
         .erpc_cast(atom("erlang"), atom("garbage_collect"), vec![])
@@ -1316,16 +1325,10 @@ fn erpc_cast_emits_spawn_request_to_execute_cast_with_no_reply() {
     assert_eq!(module.as_str(), "erpc");
     assert_eq!(function.as_str(), "execute_cast");
     assert_eq!(*arity, 3u32);
-
-    use rizer_erldist::SpawnOption;
-    let has_no_reply = options.iter().any(|o| {
-        if let SpawnOption::Other(Term::Atom(a)) = o {
-            a.as_str() == "no_reply"
-        } else {
-            false
-        }
-    });
-    assert!(has_no_reply, "erpc_cast options must include no_reply");
+    assert!(
+        options.is_empty(),
+        "erpc_cast wire options must be empty (OTP BIF strips {{reply, no}}); got: {options:?}"
+    );
 }
 
 #[test]

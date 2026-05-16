@@ -250,12 +250,10 @@ pub struct Rpc {
     execute_call_atom: Atom,
     /// The atom `execute_cast` (erpc cast function name). Reused.
     execute_cast_atom: Atom,
-    /// The atom `reply` (key in `{reply, error_only}` spawn option). Reused.
-    reply_atom: Atom,
-    /// The atom `error_only` (value in `{reply, error_only}` option). Reused.
-    error_only_atom: Atom,
-    /// The atom `no_reply` (spawn option for erpc_cast). Reused.
-    no_reply_atom: Atom,
+    // `reply` / `error_only` / `no` atoms were used to populate the source-
+    // level `{reply, ...}` spawn options. OTP strips these locally in the
+    // BIF before they hit the wire (see `erpc_call_impl`'s options comment),
+    // so we no longer emit them and the atoms are not needed.
     /// Whether `DFLAG_SPAWN` was negotiated at handshake time.
     /// Required for erpc entry points; checked at call time.
     spawn_negotiated: bool,
@@ -313,9 +311,6 @@ impl Rpc {
             erpc_atom: known_atom("erpc"),
             execute_call_atom: known_atom("execute_call"),
             execute_cast_atom: known_atom("execute_cast"),
-            reply_atom: known_atom("reply"),
-            error_only_atom: known_atom("error_only"),
-            no_reply_atom: known_atom("no_reply"),
             spawn_negotiated,
             next_alias_counter: 1,
             next_pending_id: 1,
@@ -583,7 +578,7 @@ impl Rpc {
     ///     function: atom("execute_call"),
     ///     arity: 4,
     ///     arg_list: [result_ref, module, function, args],
-    ///     options: [{reply, error_only}, monitor],
+    ///     options: [monitor],
     /// }
     /// ```
     ///
@@ -632,7 +627,7 @@ impl Rpc {
     ///     function: atom("execute_cast"),
     ///     arity: 3,
     ///     arg_list: [module, function, args],
-    ///     options: [no_reply],
+    ///     options: [],
     /// }
     /// ```
     pub fn erpc_cast(
@@ -658,7 +653,16 @@ impl Rpc {
             tail: Box::new(Term::Nil),
         };
 
-        let options = vec![SpawnOption::Other(Term::Atom(self.no_reply_atom.clone()))];
+        // OTP's `erpc:cast/4` source passes `[{reply, no}]` to
+        // `spawn_request/4`, but the BIF strips it locally (`dist.c:5959`)
+        // before sending; the wire shape OTP emits is an empty options list.
+        // We mirror exactly. The peer always sends a SpawnReply anyway;
+        // since cast registers no pending entry, `on_event`'s
+        // `spawn_index.get(request_id)?` returns None and the SpawnReply is
+        // silently dropped. See `erpc.erl:1247-1248` (source-level options)
+        // and the comment in `erpc_call_impl` for the BIF stripping
+        // rationale.
+        let options: Vec<SpawnOption> = Vec::new();
 
         Ok(DistMessage::SpawnRequest {
             request_id,
@@ -1022,20 +1026,32 @@ impl Rpc {
             tail: Box::new(Term::Nil),
         };
 
-        // Build spawn options list.
+        // Build spawn options list to match OTP's wire shape exactly.
+        //
+        // OTP's spawn_request/4 BIF strips local-control options before they
+        // hit the wire: the BIF parses `{reply, ...}`, `monitor`, `link`, and
+        // `reply_tag`, sets local flags (`ERTS_ML_FLG_SPAWN_NO_SMSG` /
+        // `NO_EMSG` to suppress incoming SpawnReply variants), and trims them
+        // from the options list it forwards to `dsig_send_spawn_request`. See
+        // `dist.c:5826-5984` (BIF body) and `dist.c:5959` (`rm_opts++`).
+        // Result: for `erpc:call/4` (source options `[{reply, error_only},
+        // monitor]`), the wire carries `[monitor]`; for `erpc:cast/4`
+        // (source options `[{reply, no}]`), the wire carries `[]`.
+        //
+        // The peer always emits both SpawnReply::Spawned (success) and
+        // SpawnReply::Error (error); local-side filtering happens inside our
+        // `on_event` machinery (Spawned advances to AwaitingExecute, Error
+        // resolves to Ready, MonitorPExit carries the worker's result).
         let mut spawn_opts: Vec<SpawnOption> = Vec::new();
 
         if options.link {
             spawn_opts.push(SpawnOption::Link);
         }
 
-        // {reply, error_only} -- always set for erpc (suppresses SpawnReply on success).
-        spawn_opts.push(SpawnOption::Other(Term::Tuple(vec![
-            Term::Atom(self.reply_atom.clone()),
-            Term::Atom(self.error_only_atom.clone()),
-        ])));
-
         // monitor -- always set for erpc (delivers MonitorPExit on worker exit).
+        // The `{reply, error_only}` option that the source-level `erpc:call/4`
+        // passes to `spawn_request/4` is local-only and never makes it to the
+        // wire; do not emit it here.
         spawn_opts.push(SpawnOption::Monitor);
 
         if let Some(ref gl) = options.group_leader {
@@ -1229,10 +1245,8 @@ fn match_alias_tag<'a>(term: &'a Term, alias_atom: &Atom) -> Option<&'a Ref> {
 }
 
 fn atom_from_node_name(local: &LocalCaller) -> Atom {
-    // NodeName::parse already validated the contents on construction;
-    // every byte is valid UTF-8 fitting in 255 chars (NodeName caps name
-    // and host segments well under that), so `Atom::from_utf8` always
-    // succeeds on a NodeName.
+    // NodeName::parse enforces the 255-codepoint OTP atom cap on its full
+    // input, so `Atom::from_utf8` always succeeds on a NodeName's bytes.
     Atom::from_utf8(local.node.as_str().as_bytes()).expect("NodeName is always a valid atom")
 }
 

@@ -2,10 +2,14 @@
 #
 # The probe drives a real OTP node as the TCP initiator against a
 # hand-coded Erlang escript acting as acceptor. Each scenario captures
-# the distribution handshake plus one post-handshake REG_SEND frame
-# carrying the gen_call or gen_cast envelope directed at the rex server.
+# the distribution handshake plus one post-handshake frame. Frame shape
+# depends on the scenario_op: rpc_call / rpc_cast / rpc_server_call
+# produce REG_SEND envelopes (gen_call / gen_cast / raw 2-tuple); the
+# erpc_call / erpc_cast scenarios negotiate DFLAG_SPAWN and produce
+# SPAWN_REQUEST frames driving erpc:execute_call/4 or
+# erpc:execute_cast/3.
 #
-# 7 scenarios for v0.1 baseline. Each answers a specific behavioural
+# 8 scenarios for v0.1 baseline. Each answers a specific behavioural
 # question (per ADR 0008 inputs-file hygiene):
 #   1. rpc:call(Node, erlang, node, [])
 #      Q: minimal call shape -- atom args, empty list, atom return.
@@ -27,6 +31,13 @@
 #      Q: does the modern SPAWN_REQUEST path encode erpc:execute_call/4
 #         with the `[{reply, error_only}, monitor]` options and a fresh
 #         result_ref in the arg-list head?
+#   8. erpc:cast(Node, erlang, garbage_collect, [])
+#      Q: does erpc:cast encode a SPAWN_REQUEST driving
+#         erpc:execute_cast/3 with the `[{reply, no}]` option, no
+#         monitor, and no result_ref in the arg-list (3 elements:
+#         [Mod, Fun, Args])? Pins the wire shape that the bare atom
+#         `no_reply` would NOT be a valid spawn_request/4 option --
+#         OTP uses the 2-tuple `{reply, no}` per `erpc.erl:1247-1248`.
 
 [[input]]
 description = "rpc_call_node"
@@ -81,5 +92,13 @@ description = "erpc_call"
 scenario_op = "erpc_call"
 module = "erlang"
 function = "node"
+args = "[]"
+cookie = "rizer_test_cookie_42"
+
+[[input]]
+description = "erpc_cast"
+scenario_op = "erpc_cast"
+module = "erlang"
+function = "garbage_collect"
 args = "[]"
 cookie = "rizer_test_cookie_42"
