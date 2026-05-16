@@ -58,6 +58,7 @@ fn reply_event(target: &Pid, alias: &Ref, reply: Term) -> DistEvent {
     DistEvent::Message(Box::new(DistMessage::Send {
         to: target.clone(),
         message: Term::Tuple(vec![alias_tag, reply]),
+        trace_token: None,
     }))
 }
 
@@ -213,6 +214,7 @@ fn cast_emits_reg_send_to_rex_with_two_tuple_envelope() {
         from,
         to_name,
         message,
+        ..
     } = msg
     else {
         panic!("cast should emit DistMessage::RegSend");
@@ -288,6 +290,7 @@ fn alias_send_reply_event(from: &Pid, alias: &Ref, reply: Term) -> DistEvent {
         from: from.clone(),
         alias: alias.clone(),
         message: Term::Tuple(vec![alias_tag, reply]),
+        trace_token: None,
     }))
 }
 
@@ -341,6 +344,7 @@ fn on_event_alias_send_ignores_message_with_wrong_alias_atom() {
         from: rex_pid,
         alias: extract_alias(&msg).clone(),
         message: Term::Tuple(vec![bad_tag, Term::Nil]),
+        trace_token: None,
     }));
     assert_eq!(r.on_event(&event), None);
 }
@@ -366,6 +370,7 @@ fn on_event_alias_send_rejects_inner_ref_mismatched_with_wire_alias() {
         from: rex_pid,
         alias: real_alias,
         message: Term::Tuple(vec![bad_envelope, Term::Atom(atom("reply"))]),
+        trace_token: None,
     }));
     assert_eq!(r.on_event(&event), None);
     // Pending must remain unmatched.
@@ -425,6 +430,7 @@ fn on_event_ignores_send_with_proper_list_first_element() {
     let event = DistEvent::Message(Box::new(DistMessage::Send {
         to: pid,
         message: Term::Tuple(vec![proper_list, Term::Nil]),
+        trace_token: None,
     }));
     assert_eq!(r.on_event(&event), None);
 }
@@ -482,6 +488,7 @@ fn on_event_ignores_message_whose_first_alias_atom_is_wrong() {
     let event = DistEvent::Message(Box::new(DistMessage::Send {
         to: pid,
         message: Term::Tuple(vec![bad_tag, Term::Nil]),
+        trace_token: None,
     }));
     assert_eq!(r.on_event(&event), None);
 }
@@ -575,6 +582,7 @@ fn block_call_emits_reg_send_to_rex_with_block_call_tag() {
         from,
         to_name,
         message,
+        ..
     } = msg
     else {
         panic!("block_call should emit DistMessage::RegSend, got {msg:?}");

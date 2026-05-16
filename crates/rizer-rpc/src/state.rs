@@ -190,6 +190,7 @@ impl Rpc {
             from: self.self_pid.clone(),
             to_name: self.rex_atom.clone(),
             message: envelope,
+            trace_token: None,
         };
 
         (pending_id, dist_message)
@@ -221,6 +222,7 @@ impl Rpc {
             from: self.self_pid.clone(),
             to_name: self.rex_atom.clone(),
             message: envelope,
+            trace_token: None,
         }
     }
 
@@ -275,7 +277,7 @@ impl Rpc {
                 }
                 (alias.clone(), elements[1].clone())
             }
-            DistMessage::Send { to, message } => {
+            DistMessage::Send { to, message, .. } => {
                 if to != &self.self_pid {
                     return None;
                 }
@@ -379,6 +381,7 @@ impl Rpc {
             from: self.self_pid.clone(),
             to_name: self.rex_atom.clone(),
             message: envelope,
+            trace_token: None,
         };
 
         (pending_id, dist_message)
@@ -436,6 +439,7 @@ impl Rpc {
             from: self.self_pid.clone(),
             to_name: self.rex_atom.clone(),
             message: envelope,
+            trace_token: None,
         };
 
         (pending_id, dist_message)
@@ -492,6 +496,7 @@ impl Rpc {
             from: self.self_pid.clone(),
             to_name: self.rex_atom.clone(),
             message: envelope,
+            trace_token: None,
         };
 
         (pending_id, dist_message)

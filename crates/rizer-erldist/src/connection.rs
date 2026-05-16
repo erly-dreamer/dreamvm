@@ -36,22 +36,22 @@ const TAG_FRAG_CONT: u8 = b'F'; // 70
 /// state machine surfaces as [`DistEvent::UnsupportedOp`] rather than
 /// treating as a protocol error.
 ///
-/// Ops 1-3, 6-8, 19-22, 24, 26, 28-33, 35-36 are handled by v0.1.
+/// Ops 1-3, 6-8, 12-13, 16, 18-27, 28-34, 35-36 are handled by v0.1.
 /// The remainder (listed here) are decoded as no-ops that leave the
 /// connection open.
 pub const UNSUPPORTED_OPS: &[u8] = &[
     4, // DOP_UNLINK (obsolete since OTP 26)
     // 5 is not in the enum ("was here, can be reused") -- treated as BadOp
-    12, // DOP_SEND_TT
-    13, // DOP_EXIT_TT
-    16, // DOP_REG_SEND_TT
-    18, // DOP_EXIT2_TT
-    23, // DOP_SEND_SENDER_TT
-    25, // DOP_PAYLOAD_EXIT_TT
-    27, // DOP_PAYLOAD_EXIT2_TT
+    // 12 (DOP_SEND_TT) is supported -- collapses onto DistMessage::Send.
+    // 13 (DOP_EXIT_TT) is supported -- collapses onto DistMessage::Exit.
+    // 16 (DOP_REG_SEND_TT) is supported -- collapses onto DistMessage::RegSend.
+    // 18 (DOP_EXIT2_TT) is supported -- collapses onto DistMessage::Exit2.
+    // 23 (DOP_SEND_SENDER_TT) is supported -- collapses onto DistMessage::SendSender.
+    // 25 (DOP_PAYLOAD_EXIT_TT) is supported -- collapses onto DistMessage::PayloadExit.
+    // 27 (DOP_PAYLOAD_EXIT2_TT) is supported -- collapses onto DistMessage::PayloadExit2.
     // 29-32 (DOP_SPAWN_REQUEST, _TT, DOP_SPAWN_REPLY, _TT) are supported.
     // 33 (DOP_ALIAS_SEND) is supported -- see DistMessage::AliasSend.
-    34, // DOP_ALIAS_SEND_TT (trace-token form; deferred alongside other *_TT)
+    // 34 (DOP_ALIAS_SEND_TT) is supported -- collapses onto DistMessage::AliasSend.
     37, // DOP_ALTACT_SIG_SEND
 ];
 
@@ -741,41 +741,65 @@ fn dispatch_op(
         }
 
         // Op 2: SEND -- {2, Unused, ToPid} + payload
-        2 => {
-            check_arity(op, elements, 3)?;
+        // Op 12: SEND_TT -- {12, Unused, ToPid, Token} + payload
+        2 | 12 => {
+            let expected_arity = if op == 2 { 3 } else { 4 };
+            check_arity(op, elements, expected_arity)?;
             // elements[1] is Unused (ignored)
             let to = extract_pid(&elements[2])?;
+            let trace_token = if op == 12 {
+                Some(elements[3].clone())
+            } else {
+                None
+            };
             let message = decode_payload(remainder, attab, has_version_prefix)?;
             Ok(DistEvent::Message(Box::new(DistMessage::Send {
                 to,
                 message,
+                trace_token,
             })))
         }
 
         // Op 3: EXIT -- {3, FromPid, ToPid, Reason}
-        3 => {
-            check_arity(op, elements, 4)?;
+        // Op 13: EXIT_TT -- {13, FromPid, ToPid, Reason, Token}
+        3 | 13 => {
+            let expected_arity = if op == 3 { 4 } else { 5 };
+            check_arity(op, elements, expected_arity)?;
             let from = extract_pid(&elements[1])?;
             let to = extract_pid(&elements[2])?;
             let reason = elements[3].clone();
+            let trace_token = if op == 13 {
+                Some(elements[4].clone())
+            } else {
+                None
+            };
             Ok(DistEvent::Message(Box::new(DistMessage::Exit {
                 from,
                 to,
                 reason,
+                trace_token,
             })))
         }
 
         // Op 6: REG_SEND -- {6, FromPid, Unused, ToName} + payload
-        6 => {
-            check_arity(op, elements, 4)?;
+        // Op 16: REG_SEND_TT -- {16, FromPid, Unused, ToName, Token} + payload
+        6 | 16 => {
+            let expected_arity = if op == 6 { 4 } else { 5 };
+            check_arity(op, elements, expected_arity)?;
             let from = extract_pid(&elements[1])?;
             // elements[2] is Unused (ignored)
             let to_name = extract_atom(&elements[3])?;
+            let trace_token = if op == 16 {
+                Some(elements[4].clone())
+            } else {
+                None
+            };
             let message = decode_payload(remainder, attab, has_version_prefix)?;
             Ok(DistEvent::Message(Box::new(DistMessage::RegSend {
                 from,
                 to_name,
                 message,
+                trace_token,
             })))
         }
 
@@ -791,15 +815,23 @@ fn dispatch_op(
         }
 
         // Op 8: EXIT2 -- {8, FromPid, ToPid, Reason}
-        8 => {
-            check_arity(op, elements, 4)?;
+        // Op 18: EXIT2_TT -- {18, FromPid, ToPid, Reason, Token}
+        8 | 18 => {
+            let expected_arity = if op == 8 { 4 } else { 5 };
+            check_arity(op, elements, expected_arity)?;
             let from = extract_pid(&elements[1])?;
             let to = extract_pid(&elements[2])?;
             let reason = elements[3].clone();
+            let trace_token = if op == 18 {
+                Some(elements[4].clone())
+            } else {
+                None
+            };
             Ok(DistEvent::Message(Box::new(DistMessage::Exit2 {
                 from,
                 to,
                 reason,
+                trace_token,
             })))
         }
 
@@ -845,41 +877,65 @@ fn dispatch_op(
         }
 
         // Op 22: SEND_SENDER -- {22, FromPid, ToPid} + payload
-        22 => {
-            check_arity(op, elements, 3)?;
+        // Op 23: SEND_SENDER_TT -- {23, FromPid, ToPid, Token} + payload
+        22 | 23 => {
+            let expected_arity = if op == 22 { 3 } else { 4 };
+            check_arity(op, elements, expected_arity)?;
             let from = extract_pid(&elements[1])?;
             let to = extract_pid(&elements[2])?;
+            let trace_token = if op == 23 {
+                Some(elements[3].clone())
+            } else {
+                None
+            };
             let message = decode_payload(remainder, attab, has_version_prefix)?;
             Ok(DistEvent::Message(Box::new(DistMessage::SendSender {
                 from,
                 to,
                 message,
+                trace_token,
             })))
         }
 
         // Op 24: PAYLOAD_EXIT -- {24, FromPid, ToPid} + reason payload
-        24 => {
-            check_arity(op, elements, 3)?;
+        // Op 25: PAYLOAD_EXIT_TT -- {25, FromPid, ToPid, Token} + reason payload
+        24 | 25 => {
+            let expected_arity = if op == 24 { 3 } else { 4 };
+            check_arity(op, elements, expected_arity)?;
             let from = extract_pid(&elements[1])?;
             let to = extract_pid(&elements[2])?;
+            let trace_token = if op == 25 {
+                Some(elements[3].clone())
+            } else {
+                None
+            };
             let reason = decode_payload(remainder, attab, has_version_prefix)?;
             Ok(DistEvent::Message(Box::new(DistMessage::PayloadExit {
                 from,
                 to,
                 reason,
+                trace_token,
             })))
         }
 
         // Op 26: PAYLOAD_EXIT2 -- {26, FromPid, ToPid} + reason payload
-        26 => {
-            check_arity(op, elements, 3)?;
+        // Op 27: PAYLOAD_EXIT2_TT -- {27, FromPid, ToPid, Token} + reason payload
+        26 | 27 => {
+            let expected_arity = if op == 26 { 3 } else { 4 };
+            check_arity(op, elements, expected_arity)?;
             let from = extract_pid(&elements[1])?;
             let to = extract_pid(&elements[2])?;
+            let trace_token = if op == 27 {
+                Some(elements[3].clone())
+            } else {
+                None
+            };
             let reason = decode_payload(remainder, attab, has_version_prefix)?;
             Ok(DistEvent::Message(Box::new(DistMessage::PayloadExit2 {
                 from,
                 to,
                 reason,
+                trace_token,
             })))
         }
 
@@ -965,17 +1021,25 @@ fn dispatch_op(
         }
 
         // Op 33: ALIAS_SEND -- {33, FromPid, AliasRef} + payload
+        // Op 34: ALIAS_SEND_TT -- {34, FromPid, AliasRef, Token} + payload
         // Reference: erts/emulator/beam/dist.c:1675-1681 (emit) and
         // dist.c:2555-2576 (receive).
-        33 => {
-            check_arity(op, elements, 3)?;
+        33 | 34 => {
+            let expected_arity = if op == 33 { 3 } else { 4 };
+            check_arity(op, elements, expected_arity)?;
             let from = extract_pid(&elements[1])?;
             let alias = extract_ref(&elements[2])?;
+            let trace_token = if op == 34 {
+                Some(elements[3].clone())
+            } else {
+                None
+            };
             let message = decode_payload(remainder, attab, has_version_prefix)?;
             Ok(DistEvent::Message(Box::new(DistMessage::AliasSend {
                 from,
                 alias,
                 message,
+                trace_token,
             })))
         }
 
@@ -1025,36 +1089,58 @@ fn encode_dist_message(msg: DistMessage) -> (Term, Option<Term>) {
             (tuple, None)
         }
 
-        // Op 2: SEND -- {2, nil, ToPid} + payload
-        DistMessage::Send { to, message } => {
-            let tuple = Term::Tuple(vec![Term::SmallInteger(2), Term::Nil, Term::Pid(to)]);
-            (tuple, Some(message))
+        // Op 2/12: SEND / SEND_TT -- {op, nil, ToPid[, Token]} + payload
+        DistMessage::Send {
+            to,
+            message,
+            trace_token,
+        } => {
+            let op = if trace_token.is_some() { 12u8 } else { 2u8 };
+            let mut fields = vec![Term::SmallInteger(op), Term::Nil, Term::Pid(to)];
+            if let Some(token) = trace_token {
+                fields.push(token);
+            }
+            (Term::Tuple(fields), Some(message))
         }
 
-        // Op 3: EXIT -- {3, FromPid, ToPid, Reason}
-        DistMessage::Exit { from, to, reason } => {
-            let tuple = Term::Tuple(vec![
-                Term::SmallInteger(3),
+        // Op 3/13: EXIT / EXIT_TT -- {op, FromPid, ToPid, Reason[, Token]}
+        DistMessage::Exit {
+            from,
+            to,
+            reason,
+            trace_token,
+        } => {
+            let op = if trace_token.is_some() { 13u8 } else { 3u8 };
+            let mut fields = vec![
+                Term::SmallInteger(op),
                 Term::Pid(from),
                 Term::Pid(to),
                 reason,
-            ]);
-            (tuple, None)
+            ];
+            if let Some(token) = trace_token {
+                fields.push(token);
+            }
+            (Term::Tuple(fields), None)
         }
 
-        // Op 6: REG_SEND -- {6, FromPid, nil, ToName} + payload
+        // Op 6/16: REG_SEND / REG_SEND_TT -- {op, FromPid, nil, ToName[, Token]} + payload
         DistMessage::RegSend {
             from,
             to_name,
             message,
+            trace_token,
         } => {
-            let tuple = Term::Tuple(vec![
-                Term::SmallInteger(6),
+            let op = if trace_token.is_some() { 16u8 } else { 6u8 };
+            let mut fields = vec![
+                Term::SmallInteger(op),
                 Term::Pid(from),
                 Term::Nil,
                 Term::Atom(to_name),
-            ]);
-            (tuple, Some(message))
+            ];
+            if let Some(token) = trace_token {
+                fields.push(token);
+            }
+            (Term::Tuple(fields), Some(message))
         }
 
         // Op 7: GROUP_LEADER -- {7, FromPid, ToPid}
@@ -1063,15 +1149,24 @@ fn encode_dist_message(msg: DistMessage) -> (Term, Option<Term>) {
             (tuple, None)
         }
 
-        // Op 8: EXIT2 -- {8, FromPid, ToPid, Reason}
-        DistMessage::Exit2 { from, to, reason } => {
-            let tuple = Term::Tuple(vec![
-                Term::SmallInteger(8),
+        // Op 8/18: EXIT2 / EXIT2_TT -- {op, FromPid, ToPid, Reason[, Token]}
+        DistMessage::Exit2 {
+            from,
+            to,
+            reason,
+            trace_token,
+        } => {
+            let op = if trace_token.is_some() { 18u8 } else { 8u8 };
+            let mut fields = vec![
+                Term::SmallInteger(op),
                 Term::Pid(from),
                 Term::Pid(to),
                 reason,
-            ]);
-            (tuple, None)
+            ];
+            if let Some(token) = trace_token {
+                fields.push(token);
+            }
+            (Term::Tuple(fields), None)
         }
 
         // Op 19: MONITOR_P -- {19, FromPid, ToProc, Ref}
@@ -1116,22 +1211,49 @@ fn encode_dist_message(msg: DistMessage) -> (Term, Option<Term>) {
             (tuple, None)
         }
 
-        // Op 22: SEND_SENDER -- {22, FromPid, ToPid} + payload
-        DistMessage::SendSender { from, to, message } => {
-            let tuple = Term::Tuple(vec![Term::SmallInteger(22), Term::Pid(from), Term::Pid(to)]);
-            (tuple, Some(message))
+        // Op 22/23: SEND_SENDER / SEND_SENDER_TT -- {op, FromPid, ToPid[, Token]} + payload
+        DistMessage::SendSender {
+            from,
+            to,
+            message,
+            trace_token,
+        } => {
+            let op = if trace_token.is_some() { 23u8 } else { 22u8 };
+            let mut fields = vec![Term::SmallInteger(op), Term::Pid(from), Term::Pid(to)];
+            if let Some(token) = trace_token {
+                fields.push(token);
+            }
+            (Term::Tuple(fields), Some(message))
         }
 
-        // Op 24: PAYLOAD_EXIT -- {24, FromPid, ToPid} + reason payload
-        DistMessage::PayloadExit { from, to, reason } => {
-            let tuple = Term::Tuple(vec![Term::SmallInteger(24), Term::Pid(from), Term::Pid(to)]);
-            (tuple, Some(reason))
+        // Op 24/25: PAYLOAD_EXIT / PAYLOAD_EXIT_TT -- {op, FromPid, ToPid[, Token]} + reason
+        DistMessage::PayloadExit {
+            from,
+            to,
+            reason,
+            trace_token,
+        } => {
+            let op = if trace_token.is_some() { 25u8 } else { 24u8 };
+            let mut fields = vec![Term::SmallInteger(op), Term::Pid(from), Term::Pid(to)];
+            if let Some(token) = trace_token {
+                fields.push(token);
+            }
+            (Term::Tuple(fields), Some(reason))
         }
 
-        // Op 26: PAYLOAD_EXIT2 -- {26, FromPid, ToPid} + reason payload
-        DistMessage::PayloadExit2 { from, to, reason } => {
-            let tuple = Term::Tuple(vec![Term::SmallInteger(26), Term::Pid(from), Term::Pid(to)]);
-            (tuple, Some(reason))
+        // Op 26/27: PAYLOAD_EXIT2 / PAYLOAD_EXIT2_TT -- {op, FromPid, ToPid[, Token]} + reason
+        DistMessage::PayloadExit2 {
+            from,
+            to,
+            reason,
+            trace_token,
+        } => {
+            let op = if trace_token.is_some() { 27u8 } else { 26u8 };
+            let mut fields = vec![Term::SmallInteger(op), Term::Pid(from), Term::Pid(to)];
+            if let Some(token) = trace_token {
+                fields.push(token);
+            }
+            (Term::Tuple(fields), Some(reason))
         }
 
         // Op 28: PAYLOAD_MONITOR_P_EXIT -- {28, FromProc, ToPid, Ref} + reason payload
@@ -1151,18 +1273,23 @@ fn encode_dist_message(msg: DistMessage) -> (Term, Option<Term>) {
             (tuple, Some(reason))
         }
 
-        // Op 33: ALIAS_SEND -- {33, FromPid, AliasRef} + payload
+        // Op 33/34: ALIAS_SEND / ALIAS_SEND_TT -- {op, FromPid, AliasRef[, Token]} + payload
         DistMessage::AliasSend {
             from,
             alias,
             message,
+            trace_token,
         } => {
-            let tuple = Term::Tuple(vec![
-                Term::SmallInteger(33),
+            let op = if trace_token.is_some() { 34u8 } else { 33u8 };
+            let mut fields = vec![
+                Term::SmallInteger(op),
                 Term::Pid(from),
                 Term::Reference(alias),
-            ]);
-            (tuple, Some(message))
+            ];
+            if let Some(token) = trace_token {
+                fields.push(token);
+            }
+            (Term::Tuple(fields), Some(message))
         }
 
         // Op 29/30: SPAWN_REQUEST / SPAWN_REQUEST_TT

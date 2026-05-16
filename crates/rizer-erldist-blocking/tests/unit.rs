@@ -570,6 +570,7 @@ fn write_buffer_full() {
         from: from_pid,
         to_name,
         message: big_payload,
+        trace_token: None,
     };
 
     let err = conn.send(msg).expect_err("should get WriteBufferFull");
@@ -592,6 +593,7 @@ fn write_buffer_full() {
         ),
         to_name: "rex".parse::<Atom>().expect("atom"),
         message: small_payload,
+        trace_token: None,
     };
     match conn.send(small_msg) {
         Ok(()) => { /* buffer was preserved and has room for the small msg */ }
@@ -658,6 +660,7 @@ fn close_flushes_pending_writes() {
         from: from_pid,
         to_name,
         message: Term::Atom("hello".parse::<Atom>().expect("atom")),
+        trace_token: None,
     };
 
     conn.send(msg).expect("send should succeed");

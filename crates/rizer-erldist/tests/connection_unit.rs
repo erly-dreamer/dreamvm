@@ -471,7 +471,9 @@ fn send_decode() {
     let events = conn.feed_bytes(&frame);
     assert_eq!(events.len(), 1);
     match msg_of(&events[0]) {
-        DistMessage::Send { to, message: msg } => {
+        DistMessage::Send {
+            to, message: msg, ..
+        } => {
             assert_eq!(to, &pid);
             assert_eq!(msg, &message);
         }
@@ -486,6 +488,7 @@ fn send_encode() {
     let msg = DistMessage::Send {
         to: pid.clone(),
         message: message.clone(),
+        trace_token: None,
     };
 
     let mut conn = make_connection_via_handshake();
@@ -495,7 +498,7 @@ fn send_encode() {
     let events = conn2.feed_bytes(&frame_bytes);
     assert_eq!(events.len(), 1);
     match msg_of(&events[0]) {
-        DistMessage::Send { to, message: m } => {
+        DistMessage::Send { to, message: m, .. } => {
             assert_eq!(to, &pid);
             assert_eq!(m, &message);
         }
@@ -528,6 +531,7 @@ fn exit_decode() {
             from: f,
             to: t,
             reason: r,
+            ..
         } => {
             assert_eq!(f, &from);
             assert_eq!(t, &to);
@@ -546,6 +550,7 @@ fn exit_encode_roundtrip() {
         from: from.clone(),
         to: to.clone(),
         reason: reason.clone(),
+        trace_token: None,
     };
 
     let mut conn = make_connection_via_handshake();
@@ -559,6 +564,7 @@ fn exit_encode_roundtrip() {
             from: f,
             to: t,
             reason: r,
+            ..
         } => {
             assert_eq!(f, &from);
             assert_eq!(t, &to);
@@ -593,6 +599,7 @@ fn reg_send_decode() {
             from: f,
             to_name: t,
             message: m,
+            ..
         } => {
             assert_eq!(f, &from);
             assert_eq!(t, &to_name);
@@ -611,6 +618,7 @@ fn reg_send_encode_roundtrip() {
         from: from.clone(),
         to_name: to_name.clone(),
         message: message.clone(),
+        trace_token: None,
     };
 
     let mut conn = make_connection_via_handshake();
@@ -624,6 +632,7 @@ fn reg_send_encode_roundtrip() {
             from: f,
             to_name: t,
             message: m,
+            ..
         } => {
             assert_eq!(f, &from);
             assert_eq!(t, &to_name);
@@ -709,6 +718,7 @@ fn exit2_decode() {
             from: f,
             to: t,
             reason: r,
+            ..
         } => {
             assert_eq!(f, &from);
             assert_eq!(t, &to);
@@ -727,6 +737,7 @@ fn exit2_encode_roundtrip() {
         from: from.clone(),
         to: to.clone(),
         reason: reason.clone(),
+        trace_token: None,
     };
 
     let mut conn = make_connection_via_handshake();
@@ -740,6 +751,7 @@ fn exit2_encode_roundtrip() {
             from: f,
             to: t,
             reason: r,
+            ..
         } => {
             assert_eq!(f, &from);
             assert_eq!(t, &to);
@@ -990,6 +1002,7 @@ fn send_sender_decode() {
             from: f,
             to: t,
             message: m,
+            ..
         } => {
             assert_eq!(f, &from);
             assert_eq!(t, &to);
@@ -1008,6 +1021,7 @@ fn send_sender_encode_roundtrip() {
         from: from.clone(),
         to: to.clone(),
         message: message.clone(),
+        trace_token: None,
     };
 
     let mut conn = make_connection_via_handshake();
@@ -1021,6 +1035,7 @@ fn send_sender_encode_roundtrip() {
             from: f,
             to: t,
             message: m,
+            ..
         } => {
             assert_eq!(f, &from);
             assert_eq!(t, &to);
@@ -1054,6 +1069,7 @@ fn payload_exit_decode() {
             from: f,
             to: t,
             reason: r,
+            ..
         } => {
             assert_eq!(f, &from);
             assert_eq!(t, &to);
@@ -1072,6 +1088,7 @@ fn payload_exit_encode_roundtrip() {
         from: from.clone(),
         to: to.clone(),
         reason: reason.clone(),
+        trace_token: None,
     };
 
     let mut conn = make_connection_via_handshake();
@@ -1085,6 +1102,7 @@ fn payload_exit_encode_roundtrip() {
             from: f,
             to: t,
             reason: r,
+            ..
         } => {
             assert_eq!(f, &from);
             assert_eq!(t, &to);
@@ -1118,6 +1136,7 @@ fn payload_exit2_decode() {
             from: f,
             to: t,
             reason: r,
+            ..
         } => {
             assert_eq!(f, &from);
             assert_eq!(t, &to);
@@ -1136,6 +1155,7 @@ fn payload_exit2_encode_roundtrip() {
         from: from.clone(),
         to: to.clone(),
         reason: reason.clone(),
+        trace_token: None,
     };
 
     let mut conn = make_connection_via_handshake();
@@ -1370,12 +1390,12 @@ fn unlink_id_large_u64_encode_roundtrip() {
 
 #[test]
 fn unsupported_op_surfaced() {
-    // Op 34 = DOP_ALIAS_SEND_TT, known-but-unsupported (trace-token form;
-    // deferred alongside other *_TT ops).  Previously this test used op 29
-    // (DOP_SPAWN_REQUEST), which is now fully handled by v0.1.
+    // Op 37 = DOP_ALTACT_SIG_SEND, known-but-unsupported.
+    // Previously this test used op 34 (DOP_ALIAS_SEND_TT), which is now
+    // fully handled by v0.1 alongside the other *_TT opcodes.
     let pid = make_pid("a@host", 1, 0, 1);
     let control = Term::Tuple(vec![
-        Term::SmallInteger(34),
+        Term::SmallInteger(37),
         Term::Pid(pid),
         Term::Atom(make_atom("anything")),
     ]);
@@ -1386,9 +1406,9 @@ fn unsupported_op_surfaced() {
     assert_eq!(events.len(), 1);
     match &events[0] {
         DistEvent::UnsupportedOp { op, .. } => {
-            assert_eq!(*op, 34u8);
+            assert_eq!(*op, 37u8);
         }
-        other => panic!("expected UnsupportedOp(34), got {other:?}"),
+        other => panic!("expected UnsupportedOp(37), got {other:?}"),
     }
     // Connection must remain open after UnsupportedOp.
     assert!(!conn.is_failed());
@@ -1654,6 +1674,7 @@ fn alias_send_decode() {
             from: got_from,
             alias: got_alias,
             message: got_message,
+            ..
         } => {
             assert_eq!(got_from, &from);
             assert_eq!(got_alias, &alias);
@@ -1673,6 +1694,7 @@ fn alias_send_encode_round_trip() {
         from: from.clone(),
         alias: alias.clone(),
         message: message.clone(),
+        trace_token: None,
     };
 
     let mut conn = make_connection_via_handshake();
@@ -1686,6 +1708,7 @@ fn alias_send_encode_round_trip() {
             from: got_from,
             alias: got_alias,
             message: got_message,
+            ..
         } => {
             assert_eq!(got_from, &from);
             assert_eq!(got_alias, &alias);
@@ -1717,6 +1740,552 @@ fn alias_send_rejects_non_ref_target() {
 }
 
 // ---------------------------------------------------------------------------
+// Tests: _TT opcode variants (ops 12, 13, 16, 18, 23, 25, 27, 34)
+// ---------------------------------------------------------------------------
+
+/// Decode op 12: SEND_TT -- trace_token is Some.
+#[test]
+fn send_tt_round_trip() {
+    let pid = make_pid("a@host", 1, 0, 1);
+    let message = Term::Atom(make_atom("hello"));
+    let token = Term::Atom(make_atom("trace_token_val"));
+
+    // Decode direction: construct a _TT control tuple and feed it.
+    let control = Term::Tuple(vec![
+        Term::SmallInteger(12),
+        Term::Nil, // Unused
+        Term::Pid(pid.clone()),
+        token.clone(),
+    ]);
+    let frame = make_frame(&control, Some(&message));
+    let mut conn = make_connection_via_handshake();
+    let events = conn.feed_bytes(&frame);
+    assert_eq!(events.len(), 1, "expected one event; got {events:?}");
+    match msg_of(&events[0]) {
+        DistMessage::Send {
+            to,
+            message: m,
+            trace_token,
+        } => {
+            assert_eq!(to, &pid);
+            assert_eq!(m, &message);
+            assert!(
+                trace_token.is_some(),
+                "trace_token should be Some for op 12"
+            );
+            assert_eq!(trace_token.as_ref().unwrap(), &token);
+        }
+        other => panic!("expected Send, got {other:?}"),
+    }
+
+    // Encode direction: round-trip via encoder + decoder.
+    let msg = DistMessage::Send {
+        to: pid.clone(),
+        message: message.clone(),
+        trace_token: Some(token.clone()),
+    };
+    let mut encoder = make_connection_via_handshake();
+    let frame_bytes = encoder.send(msg).expect("encode");
+    let mut decoder = make_connection_via_handshake();
+    let events2 = decoder.feed_bytes(&frame_bytes);
+    assert_eq!(events2.len(), 1);
+    match msg_of(&events2[0]) {
+        DistMessage::Send {
+            to,
+            message: m,
+            trace_token,
+        } => {
+            assert_eq!(to, &pid);
+            assert_eq!(m, &message);
+            assert!(
+                trace_token.is_some(),
+                "trace_token preserved after round-trip"
+            );
+        }
+        other => panic!("expected Send after round-trip, got {other:?}"),
+    }
+}
+
+/// Decode op 13: EXIT_TT -- trace_token is Some.
+#[test]
+fn exit_tt_round_trip() {
+    let from = make_pid("a@host", 1, 0, 1);
+    let to = make_pid("b@host", 2, 0, 1);
+    let reason = Term::Atom(make_atom("killed"));
+    let token = Term::Atom(make_atom("trace_token_val"));
+
+    // Decode direction.
+    let control = Term::Tuple(vec![
+        Term::SmallInteger(13),
+        Term::Pid(from.clone()),
+        Term::Pid(to.clone()),
+        reason.clone(),
+        token.clone(),
+    ]);
+    let frame = make_frame(&control, None);
+    let mut conn = make_connection_via_handshake();
+    let events = conn.feed_bytes(&frame);
+    assert_eq!(events.len(), 1);
+    match msg_of(&events[0]) {
+        DistMessage::Exit {
+            from: f,
+            to: t,
+            reason: r,
+            trace_token,
+        } => {
+            assert_eq!(f, &from);
+            assert_eq!(t, &to);
+            assert_eq!(r, &reason);
+            assert!(
+                trace_token.is_some(),
+                "trace_token should be Some for op 13"
+            );
+        }
+        other => panic!("expected Exit, got {other:?}"),
+    }
+
+    // Encode direction.
+    let msg = DistMessage::Exit {
+        from: from.clone(),
+        to: to.clone(),
+        reason: reason.clone(),
+        trace_token: Some(token.clone()),
+    };
+    let mut encoder = make_connection_via_handshake();
+    let frame_bytes = encoder.send(msg).expect("encode");
+    let mut decoder = make_connection_via_handshake();
+    let events2 = decoder.feed_bytes(&frame_bytes);
+    assert_eq!(events2.len(), 1);
+    match msg_of(&events2[0]) {
+        DistMessage::Exit {
+            from: f,
+            to: t,
+            reason: r,
+            trace_token,
+        } => {
+            assert_eq!(f, &from);
+            assert_eq!(t, &to);
+            assert_eq!(r, &reason);
+            assert!(
+                trace_token.is_some(),
+                "trace_token preserved after round-trip"
+            );
+        }
+        other => panic!("expected Exit after round-trip, got {other:?}"),
+    }
+}
+
+/// Decode op 16: REG_SEND_TT -- trace_token is Some.
+#[test]
+fn reg_send_tt_round_trip() {
+    let from = make_pid("a@host", 1, 0, 1);
+    let to_name = make_atom("my_server");
+    let message = Term::Atom(make_atom("ping"));
+    let token = Term::Atom(make_atom("trace_token_val"));
+
+    // Decode direction.
+    let control = Term::Tuple(vec![
+        Term::SmallInteger(16),
+        Term::Pid(from.clone()),
+        Term::Nil, // Unused
+        Term::Atom(to_name.clone()),
+        token.clone(),
+    ]);
+    let frame = make_frame(&control, Some(&message));
+    let mut conn = make_connection_via_handshake();
+    let events = conn.feed_bytes(&frame);
+    assert_eq!(events.len(), 1);
+    match msg_of(&events[0]) {
+        DistMessage::RegSend {
+            from: f,
+            to_name: t,
+            message: m,
+            trace_token,
+        } => {
+            assert_eq!(f, &from);
+            assert_eq!(t, &to_name);
+            assert_eq!(m, &message);
+            assert!(
+                trace_token.is_some(),
+                "trace_token should be Some for op 16"
+            );
+        }
+        other => panic!("expected RegSend, got {other:?}"),
+    }
+
+    // Encode direction.
+    let msg = DistMessage::RegSend {
+        from: from.clone(),
+        to_name: to_name.clone(),
+        message: message.clone(),
+        trace_token: Some(token.clone()),
+    };
+    let mut encoder = make_connection_via_handshake();
+    let frame_bytes = encoder.send(msg).expect("encode");
+    let mut decoder = make_connection_via_handshake();
+    let events2 = decoder.feed_bytes(&frame_bytes);
+    assert_eq!(events2.len(), 1);
+    match msg_of(&events2[0]) {
+        DistMessage::RegSend {
+            from: f,
+            to_name: t,
+            message: m,
+            trace_token,
+        } => {
+            assert_eq!(f, &from);
+            assert_eq!(t, &to_name);
+            assert_eq!(m, &message);
+            assert!(
+                trace_token.is_some(),
+                "trace_token preserved after round-trip"
+            );
+        }
+        other => panic!("expected RegSend after round-trip, got {other:?}"),
+    }
+}
+
+/// Decode op 18: EXIT2_TT -- trace_token is Some.
+#[test]
+fn exit2_tt_round_trip() {
+    let from = make_pid("a@host", 1, 0, 1);
+    let to = make_pid("b@host", 2, 0, 1);
+    let reason = Term::Atom(make_atom("shutdown"));
+    let token = Term::Atom(make_atom("trace_token_val"));
+
+    // Decode direction.
+    let control = Term::Tuple(vec![
+        Term::SmallInteger(18),
+        Term::Pid(from.clone()),
+        Term::Pid(to.clone()),
+        reason.clone(),
+        token.clone(),
+    ]);
+    let frame = make_frame(&control, None);
+    let mut conn = make_connection_via_handshake();
+    let events = conn.feed_bytes(&frame);
+    assert_eq!(events.len(), 1);
+    match msg_of(&events[0]) {
+        DistMessage::Exit2 {
+            from: f,
+            to: t,
+            reason: r,
+            trace_token,
+        } => {
+            assert_eq!(f, &from);
+            assert_eq!(t, &to);
+            assert_eq!(r, &reason);
+            assert!(
+                trace_token.is_some(),
+                "trace_token should be Some for op 18"
+            );
+        }
+        other => panic!("expected Exit2, got {other:?}"),
+    }
+
+    // Encode direction.
+    let msg = DistMessage::Exit2 {
+        from: from.clone(),
+        to: to.clone(),
+        reason: reason.clone(),
+        trace_token: Some(token.clone()),
+    };
+    let mut encoder = make_connection_via_handshake();
+    let frame_bytes = encoder.send(msg).expect("encode");
+    let mut decoder = make_connection_via_handshake();
+    let events2 = decoder.feed_bytes(&frame_bytes);
+    assert_eq!(events2.len(), 1);
+    match msg_of(&events2[0]) {
+        DistMessage::Exit2 {
+            from: f,
+            to: t,
+            reason: r,
+            trace_token,
+        } => {
+            assert_eq!(f, &from);
+            assert_eq!(t, &to);
+            assert_eq!(r, &reason);
+            assert!(
+                trace_token.is_some(),
+                "trace_token preserved after round-trip"
+            );
+        }
+        other => panic!("expected Exit2 after round-trip, got {other:?}"),
+    }
+}
+
+/// Decode op 23: SEND_SENDER_TT -- trace_token is Some.
+#[test]
+fn send_sender_tt_round_trip() {
+    let from = make_pid("a@host", 1, 0, 1);
+    let to = make_pid("b@host", 2, 0, 1);
+    let message = Term::SmallInteger(99);
+    let token = Term::Atom(make_atom("trace_token_val"));
+
+    // Decode direction.
+    let control = Term::Tuple(vec![
+        Term::SmallInteger(23),
+        Term::Pid(from.clone()),
+        Term::Pid(to.clone()),
+        token.clone(),
+    ]);
+    let frame = make_frame(&control, Some(&message));
+    let mut conn = make_connection_via_handshake();
+    let events = conn.feed_bytes(&frame);
+    assert_eq!(events.len(), 1);
+    match msg_of(&events[0]) {
+        DistMessage::SendSender {
+            from: f,
+            to: t,
+            message: m,
+            trace_token,
+        } => {
+            assert_eq!(f, &from);
+            assert_eq!(t, &to);
+            assert_eq!(m, &message);
+            assert!(
+                trace_token.is_some(),
+                "trace_token should be Some for op 23"
+            );
+        }
+        other => panic!("expected SendSender, got {other:?}"),
+    }
+
+    // Encode direction.
+    let msg = DistMessage::SendSender {
+        from: from.clone(),
+        to: to.clone(),
+        message: message.clone(),
+        trace_token: Some(token.clone()),
+    };
+    let mut encoder = make_connection_via_handshake();
+    let frame_bytes = encoder.send(msg).expect("encode");
+    let mut decoder = make_connection_via_handshake();
+    let events2 = decoder.feed_bytes(&frame_bytes);
+    assert_eq!(events2.len(), 1);
+    match msg_of(&events2[0]) {
+        DistMessage::SendSender {
+            from: f,
+            to: t,
+            message: m,
+            trace_token,
+        } => {
+            assert_eq!(f, &from);
+            assert_eq!(t, &to);
+            assert_eq!(m, &message);
+            assert!(
+                trace_token.is_some(),
+                "trace_token preserved after round-trip"
+            );
+        }
+        other => panic!("expected SendSender after round-trip, got {other:?}"),
+    }
+}
+
+/// Decode op 25: PAYLOAD_EXIT_TT -- trace_token is Some.
+#[test]
+fn payload_exit_tt_round_trip() {
+    let from = make_pid("a@host", 1, 0, 1);
+    let to = make_pid("b@host", 2, 0, 1);
+    let reason = Term::Atom(make_atom("killed"));
+    let token = Term::Atom(make_atom("trace_token_val"));
+
+    // Decode direction.
+    let control = Term::Tuple(vec![
+        Term::SmallInteger(25),
+        Term::Pid(from.clone()),
+        Term::Pid(to.clone()),
+        token.clone(),
+    ]);
+    let frame = make_frame(&control, Some(&reason));
+    let mut conn = make_connection_via_handshake();
+    let events = conn.feed_bytes(&frame);
+    assert_eq!(events.len(), 1);
+    match msg_of(&events[0]) {
+        DistMessage::PayloadExit {
+            from: f,
+            to: t,
+            reason: r,
+            trace_token,
+        } => {
+            assert_eq!(f, &from);
+            assert_eq!(t, &to);
+            assert_eq!(r, &reason);
+            assert!(
+                trace_token.is_some(),
+                "trace_token should be Some for op 25"
+            );
+        }
+        other => panic!("expected PayloadExit, got {other:?}"),
+    }
+
+    // Encode direction.
+    let msg = DistMessage::PayloadExit {
+        from: from.clone(),
+        to: to.clone(),
+        reason: reason.clone(),
+        trace_token: Some(token.clone()),
+    };
+    let mut encoder = make_connection_via_handshake();
+    let frame_bytes = encoder.send(msg).expect("encode");
+    let mut decoder = make_connection_via_handshake();
+    let events2 = decoder.feed_bytes(&frame_bytes);
+    assert_eq!(events2.len(), 1);
+    match msg_of(&events2[0]) {
+        DistMessage::PayloadExit {
+            from: f,
+            to: t,
+            reason: r,
+            trace_token,
+        } => {
+            assert_eq!(f, &from);
+            assert_eq!(t, &to);
+            assert_eq!(r, &reason);
+            assert!(
+                trace_token.is_some(),
+                "trace_token preserved after round-trip"
+            );
+        }
+        other => panic!("expected PayloadExit after round-trip, got {other:?}"),
+    }
+}
+
+/// Decode op 27: PAYLOAD_EXIT2_TT -- trace_token is Some.
+#[test]
+fn payload_exit2_tt_round_trip() {
+    let from = make_pid("a@host", 1, 0, 1);
+    let to = make_pid("b@host", 2, 0, 1);
+    let reason = Term::Atom(make_atom("crash"));
+    let token = Term::Atom(make_atom("trace_token_val"));
+
+    // Decode direction.
+    let control = Term::Tuple(vec![
+        Term::SmallInteger(27),
+        Term::Pid(from.clone()),
+        Term::Pid(to.clone()),
+        token.clone(),
+    ]);
+    let frame = make_frame(&control, Some(&reason));
+    let mut conn = make_connection_via_handshake();
+    let events = conn.feed_bytes(&frame);
+    assert_eq!(events.len(), 1);
+    match msg_of(&events[0]) {
+        DistMessage::PayloadExit2 {
+            from: f,
+            to: t,
+            reason: r,
+            trace_token,
+        } => {
+            assert_eq!(f, &from);
+            assert_eq!(t, &to);
+            assert_eq!(r, &reason);
+            assert!(
+                trace_token.is_some(),
+                "trace_token should be Some for op 27"
+            );
+        }
+        other => panic!("expected PayloadExit2, got {other:?}"),
+    }
+
+    // Encode direction.
+    let msg = DistMessage::PayloadExit2 {
+        from: from.clone(),
+        to: to.clone(),
+        reason: reason.clone(),
+        trace_token: Some(token.clone()),
+    };
+    let mut encoder = make_connection_via_handshake();
+    let frame_bytes = encoder.send(msg).expect("encode");
+    let mut decoder = make_connection_via_handshake();
+    let events2 = decoder.feed_bytes(&frame_bytes);
+    assert_eq!(events2.len(), 1);
+    match msg_of(&events2[0]) {
+        DistMessage::PayloadExit2 {
+            from: f,
+            to: t,
+            reason: r,
+            trace_token,
+        } => {
+            assert_eq!(f, &from);
+            assert_eq!(t, &to);
+            assert_eq!(r, &reason);
+            assert!(
+                trace_token.is_some(),
+                "trace_token preserved after round-trip"
+            );
+        }
+        other => panic!("expected PayloadExit2 after round-trip, got {other:?}"),
+    }
+}
+
+/// Decode op 34: ALIAS_SEND_TT -- trace_token is Some.
+#[test]
+fn alias_send_tt_round_trip() {
+    let from = make_pid("rex@host", 100, 0, 1);
+    let alias = make_ref("rex@host", 1, 99);
+    let message = Term::Tuple(vec![Term::Atom(make_atom("ok")), Term::SmallInteger(7)]);
+    let token = Term::Atom(make_atom("trace_token_val"));
+
+    // Decode direction.
+    let control = Term::Tuple(vec![
+        Term::SmallInteger(34),
+        Term::Pid(from.clone()),
+        Term::Reference(alias.clone()),
+        token.clone(),
+    ]);
+    let frame = make_frame(&control, Some(&message));
+    let mut conn = make_connection_via_handshake();
+    let events = conn.feed_bytes(&frame);
+    assert_eq!(events.len(), 1, "expected one event; got {events:?}");
+    match msg_of(&events[0]) {
+        DistMessage::AliasSend {
+            from: f,
+            alias: a,
+            message: m,
+            trace_token,
+        } => {
+            assert_eq!(f, &from);
+            assert_eq!(a, &alias);
+            assert_eq!(m, &message);
+            assert!(
+                trace_token.is_some(),
+                "trace_token should be Some for op 34"
+            );
+        }
+        other => panic!("expected AliasSend, got {other:?}"),
+    }
+
+    // Encode direction.
+    let msg = DistMessage::AliasSend {
+        from: from.clone(),
+        alias: alias.clone(),
+        message: message.clone(),
+        trace_token: Some(token.clone()),
+    };
+    let mut encoder = make_connection_via_handshake();
+    let frame_bytes = encoder.send(msg).expect("encode");
+    let mut decoder = make_connection_via_handshake();
+    let events2 = decoder.feed_bytes(&frame_bytes);
+    assert_eq!(events2.len(), 1);
+    match msg_of(&events2[0]) {
+        DistMessage::AliasSend {
+            from: f,
+            alias: a,
+            message: m,
+            trace_token,
+        } => {
+            assert_eq!(f, &from);
+            assert_eq!(a, &alias);
+            assert_eq!(m, &message);
+            assert!(
+                trace_token.is_some(),
+                "trace_token preserved after round-trip"
+            );
+        }
+        other => panic!("expected AliasSend after round-trip, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Tests: all UNSUPPORTED_OPS entries emit UnsupportedOp and leave channel open
 // ---------------------------------------------------------------------------
 
@@ -1724,8 +2293,9 @@ fn alias_send_rejects_non_ref_target() {
 /// exactly one `DistEvent::UnsupportedOp` with the correct opcode, and
 /// that the connection remains open afterwards.
 ///
-/// This covers the 12 previously untested entries together with the two
-/// that already had dedicated tests above.
+/// UNSUPPORTED_OPS now contains 4 (DOP_UNLINK) and 37 (DOP_ALTACT_SIG_SEND).
+/// The _TT opcodes (12, 13, 16, 18, 23, 25, 27, 34) are now handled and
+/// have dedicated round-trip tests above.
 #[test]
 fn all_unsupported_ops_emit_unsupported_op_event() {
     use rizer_erldist::UNSUPPORTED_OPS;

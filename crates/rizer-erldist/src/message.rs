@@ -111,22 +111,34 @@ pub enum DistMessage {
         to: Pid,
     },
 
-    /// Send a message to a process by `Pid`. Op 2.
+    /// Send a message to a process by `Pid`. Op 2 / 12.
     ///
-    /// Wire shape: `{2, Unused, ToPid}` + payload. The `Unused` slot
+    /// Op 2 (`DOP_SEND`) is used when `trace_token` is `None`;
+    /// op 12 (`DOP_SEND_TT`) is used when `trace_token` is `Some`.
+    /// The encoder picks the opcode automatically.
+    ///
+    /// Wire shape (op 2): `{2, Unused, ToPid}` + payload. The `Unused` slot
     /// is sent as `nil` and ignored on decode per the spec.
-    /// Reference: `erl_dist_protocol.md` `SEND`.
+    /// Wire shape (op 12): `{12, Unused, ToPid, Token}` + payload.
+    /// Reference: `erl_dist_protocol.md` `SEND` / `SEND_TT`.
     Send {
         /// The destination process.
         to: Pid,
         /// The message payload (arbitrary ETF term).
         message: Term,
+        /// Trace token, present when op 12 (`DOP_SEND_TT`) is in use.
+        trace_token: Option<Term>,
     },
 
-    /// Exit signal with reason (pre-`PAYLOAD_EXIT` shape). Op 3.
+    /// Exit signal with reason (pre-`PAYLOAD_EXIT` shape). Op 3 / 13.
     ///
-    /// Wire shape: `{3, FromPid, ToPid, Reason}` (4-tuple).
-    /// Reference: `erl_dist_protocol.md` `EXIT`.
+    /// Op 3 (`DOP_EXIT`) is used when `trace_token` is `None`;
+    /// op 13 (`DOP_EXIT_TT`) is used when `trace_token` is `Some`.
+    /// The encoder picks the opcode automatically.
+    ///
+    /// Wire shape (op 3): `{3, FromPid, ToPid, Reason}` (4-tuple).
+    /// Wire shape (op 13): `{13, FromPid, ToPid, Reason, Token}` (5-tuple).
+    /// Reference: `erl_dist_protocol.md` `EXIT` / `EXIT_TT`.
     Exit {
         /// The exiting process.
         from: Pid,
@@ -134,14 +146,21 @@ pub enum DistMessage {
         to: Pid,
         /// The exit reason term.
         reason: Term,
+        /// Trace token, present when op 13 (`DOP_EXIT_TT`) is in use.
+        trace_token: Option<Term>,
     },
 
-    /// Send a message to a registered name. Op 6.
+    /// Send a message to a registered name. Op 6 / 16.
     ///
-    /// Wire shape: `{6, FromPid, Unused, ToName}` + payload.  The `Unused`
+    /// Op 6 (`DOP_REG_SEND`) is used when `trace_token` is `None`;
+    /// op 16 (`DOP_REG_SEND_TT`) is used when `trace_token` is `Some`.
+    /// The encoder picks the opcode automatically.
+    ///
+    /// Wire shape (op 6): `{6, FromPid, Unused, ToName}` + payload. The `Unused`
     /// slot is a 4-tuple's second element; it is sent as `nil` and ignored
     /// on decode.
-    /// Reference: `erl_dist_protocol.md` `REG_SEND`.
+    /// Wire shape (op 16): `{16, FromPid, Unused, ToName, Token}` + payload.
+    /// Reference: `erl_dist_protocol.md` `REG_SEND` / `REG_SEND_TT`.
     RegSend {
         /// The sending process.
         from: Pid,
@@ -149,6 +168,8 @@ pub enum DistMessage {
         to_name: Atom,
         /// The message payload.
         message: Term,
+        /// Trace token, present when op 16 (`DOP_REG_SEND_TT`) is in use.
+        trace_token: Option<Term>,
     },
 
     /// Set the group leader of a process. Op 7.
@@ -162,10 +183,15 @@ pub enum DistMessage {
         to: Pid,
     },
 
-    /// Send an exit2 signal (pre-`PAYLOAD_EXIT2` shape). Op 8.
+    /// Send an exit2 signal (pre-`PAYLOAD_EXIT2` shape). Op 8 / 18.
     ///
-    /// Wire shape: `{8, FromPid, ToPid, Reason}` (4-tuple).
-    /// Reference: `erl_dist_protocol.md` `EXIT2`.
+    /// Op 8 (`DOP_EXIT2`) is used when `trace_token` is `None`;
+    /// op 18 (`DOP_EXIT2_TT`) is used when `trace_token` is `Some`.
+    /// The encoder picks the opcode automatically.
+    ///
+    /// Wire shape (op 8): `{8, FromPid, ToPid, Reason}` (4-tuple).
+    /// Wire shape (op 18): `{18, FromPid, ToPid, Reason, Token}` (5-tuple).
+    /// Reference: `erl_dist_protocol.md` `EXIT2` / `EXIT2_TT`.
     Exit2 {
         /// The signalling process.
         from: Pid,
@@ -173,6 +199,8 @@ pub enum DistMessage {
         to: Pid,
         /// The exit reason term.
         reason: Term,
+        /// Trace token, present when op 18 (`DOP_EXIT2_TT`) is in use.
+        trace_token: Option<Term>,
     },
 
     /// Establish a monitor from `from` to `to`. Op 19.
@@ -217,11 +245,16 @@ pub enum DistMessage {
         reason: Term,
     },
 
-    /// Send a message with the sender's `Pid` included. Op 22.
+    /// Send a message with the sender's `Pid` included. Op 22 / 23.
+    ///
+    /// Op 22 (`DOP_SEND_SENDER`) is used when `trace_token` is `None`;
+    /// op 23 (`DOP_SEND_SENDER_TT`) is used when `trace_token` is `Some`.
+    /// The encoder picks the opcode automatically.
     ///
     /// Emitted instead of [`DistMessage::Send`] when `DFLAG_SEND_SENDER`
-    /// is negotiated. Wire shape: `{22, FromPid, ToPid}` + payload.
-    /// Reference: `erl_dist_protocol.md` `SEND_SENDER`.
+    /// is negotiated. Wire shape (op 22): `{22, FromPid, ToPid}` + payload.
+    /// Wire shape (op 23): `{23, FromPid, ToPid, Token}` + payload.
+    /// Reference: `erl_dist_protocol.md` `SEND_SENDER` / `SEND_SENDER_TT`.
     SendSender {
         /// The sending process.
         from: Pid,
@@ -229,14 +262,21 @@ pub enum DistMessage {
         to: Pid,
         /// The message payload.
         message: Term,
+        /// Trace token, present when op 23 (`DOP_SEND_SENDER_TT`) is in use.
+        trace_token: Option<Term>,
     },
 
-    /// Exit signal with reason (payload variant). Op 24.
+    /// Exit signal with reason (payload variant). Op 24 / 25.
+    ///
+    /// Op 24 (`DOP_PAYLOAD_EXIT`) is used when `trace_token` is `None`;
+    /// op 25 (`DOP_PAYLOAD_EXIT_TT`) is used when `trace_token` is `Some`.
+    /// The encoder picks the opcode automatically.
     ///
     /// Selected when `DFLAG_EXIT_PAYLOAD` is negotiated.
-    /// Wire shape: `{24, FromPid, ToPid}` + payload (reason as separate
+    /// Wire shape (op 24): `{24, FromPid, ToPid}` + payload (reason as separate
     /// ETF term after the control tuple).
-    /// Reference: `erl_dist_protocol.md` `PAYLOAD_EXIT`.
+    /// Wire shape (op 25): `{25, FromPid, ToPid, Token}` + payload.
+    /// Reference: `erl_dist_protocol.md` `PAYLOAD_EXIT` / `PAYLOAD_EXIT_TT`.
     PayloadExit {
         /// The exiting process.
         from: Pid,
@@ -244,13 +284,20 @@ pub enum DistMessage {
         to: Pid,
         /// The exit reason term.
         reason: Term,
+        /// Trace token, present when op 25 (`DOP_PAYLOAD_EXIT_TT`) is in use.
+        trace_token: Option<Term>,
     },
 
-    /// Exit2 signal with reason (payload variant). Op 26.
+    /// Exit2 signal with reason (payload variant). Op 26 / 27.
+    ///
+    /// Op 26 (`DOP_PAYLOAD_EXIT2`) is used when `trace_token` is `None`;
+    /// op 27 (`DOP_PAYLOAD_EXIT2_TT`) is used when `trace_token` is `Some`.
+    /// The encoder picks the opcode automatically.
     ///
     /// Selected when `DFLAG_EXIT_PAYLOAD` is negotiated.
-    /// Wire shape: `{26, FromPid, ToPid}` + payload.
-    /// Reference: `erl_dist_protocol.md` `PAYLOAD_EXIT2`.
+    /// Wire shape (op 26): `{26, FromPid, ToPid}` + payload.
+    /// Wire shape (op 27): `{27, FromPid, ToPid, Token}` + payload.
+    /// Reference: `erl_dist_protocol.md` `PAYLOAD_EXIT2` / `PAYLOAD_EXIT2_TT`.
     PayloadExit2 {
         /// The signalling process.
         from: Pid,
@@ -258,6 +305,8 @@ pub enum DistMessage {
         to: Pid,
         /// The exit reason term.
         reason: Term,
+        /// Trace token, present when op 27 (`DOP_PAYLOAD_EXIT2_TT`) is in use.
+        trace_token: Option<Term>,
     },
 
     /// Monitor-exit signal (payload variant). Op 28.
@@ -304,14 +353,19 @@ pub enum DistMessage {
     },
 
     /// Send a message to a process alias (a `Reference` returned by
-    /// `erlang:alias/0` on the peer node). Op 33.
+    /// `erlang:alias/0` on the peer node). Op 33 / 34.
+    ///
+    /// Op 33 (`DOP_ALIAS_SEND`) is used when `trace_token` is `None`;
+    /// op 34 (`DOP_ALIAS_SEND_TT`) is used when `trace_token` is `Some`.
+    /// The encoder picks the opcode automatically.
     ///
     /// Selected by the runtime when `Alias ! Msg` is evaluated and the
     /// alias's owner is on a remote node. Gated on `DFLAG_ALIAS`.
     ///
-    /// Wire shape: `{33, FromPid, AliasRef}` + payload. Per
+    /// Wire shape (op 33): `{33, FromPid, AliasRef}` + payload. Per
     /// `erts/emulator/beam/dist.c:1675-1681` (emit) and
     /// `dist.c:2555-2576` (receive).
+    /// Wire shape (op 34): `{34, FromPid, AliasRef, Token}` + payload.
     ///
     /// OTP 28's `gen:reply` for an alias-tagged `From` lands here:
     /// `gen.erl:549-550` does `Alias ! {Tag, Reply}` where
@@ -325,6 +379,8 @@ pub enum DistMessage {
         /// The message payload (arbitrary ETF term). For OTP-style
         /// alias replies, a 2-tuple `{[alias|AliasRef], Reply}`.
         message: Term,
+        /// Trace token, present when op 34 (`DOP_ALIAS_SEND_TT`) is in use.
+        trace_token: Option<Term>,
     },
 
     /// Request spawn of a new process on a remote node. Op 29 / 30.

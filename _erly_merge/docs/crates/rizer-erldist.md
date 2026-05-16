@@ -70,13 +70,6 @@ today.
 
 **Pending implementation (widened scope):**
 
-- Trace-token (`_TT`) opcode coverage across the rest of the
-  control-message set (ops 12, 13, 16, 18, 23, 25, 27, 34):
-  pass-through `trace_token: Option<Term>` fields on the
-  matching `DistMessage::*` variants. Decoder collapses the
-  `_TT` opcode onto the non-TT variant with `Some(token)`;
-  encoder picks the `_TT` opcode when `Some`. See the
-  control-message section for the per-variant enumeration.
 - Concurrent in-flight RPC interleaving test.
 - SPAWN reply-side oracle scenarios (`spawn_reply_success`,
   `spawn_reply_error`): would require the probe to fabricate

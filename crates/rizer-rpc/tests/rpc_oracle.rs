@@ -178,6 +178,7 @@ fn assert_gen_call_shape(msg: &DistMessage, exp_module: &str, exp_function: &str
         from: _,
         to_name,
         message,
+        ..
     } = msg
     else {
         panic!("expected RegSend, got {msg:?}");
@@ -260,6 +261,7 @@ fn assert_gen_cast_shape(msg: &DistMessage, exp_module: &str, exp_function: &str
         from: _,
         to_name,
         message,
+        ..
     } = msg
     else {
         panic!("expected RegSend, got {msg:?}");

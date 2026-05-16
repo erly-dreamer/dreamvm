@@ -233,6 +233,7 @@ impl Adapter for MockAdapter {
                     from,
                     alias,
                     message,
+                    trace_token: None,
                 }))])
             }
         }
