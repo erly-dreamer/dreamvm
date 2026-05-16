@@ -20,13 +20,23 @@
 use std::time::Duration;
 
 use rizer_net_kernel_live::{NetKernelLive, NetKernelLiveError, NetTicktime, StartedKind};
-use rizer_otp_harness::{OtpFixture, OtpNodeSpec, PollStep, poll_until};
+use rizer_otp_harness::{OtpFixture, OtpNodeSpec, SentinelStep};
 
 fn connect_to_fixture(fixture: &OtpFixture) -> NetKernelLive {
-    let local = fixture.local_identity("nkclient");
-    let peer = fixture.peer_node_name();
-    let opts = fixture.connect_options();
-    NetKernelLive::connect(&local, &peer, fixture.cookie(), &opts).expect("NetKernelLive::connect")
+    fixture
+        .connect_live_with_retry(
+            "nkclient",
+            Duration::from_secs(10),
+            |local, peer, cookie, opts| NetKernelLive::connect(local, peer, cookie, opts).ok(),
+            |live| match live.nodename() {
+                Ok(_) => SentinelStep::Ready,
+                Err(NetKernelLiveError::UnexpectedReply { .. })
+                | Err(NetKernelLiveError::NodeDown { .. })
+                | Err(NetKernelLiveError::RpcTimeout { .. }) => SentinelStep::Transient,
+                Err(e) => SentinelStep::Fatal(format!("nodename sentinel: {e:?}")),
+            },
+        )
+        .expect("warmed NetKernelLive within 10s")
 }
 
 /// End-to-end test: `nodename` / `get_state` / `get_net_ticktime` against a
@@ -36,12 +46,6 @@ fn connect_to_fixture(fixture: &OtpFixture) -> NetKernelLive {
 /// fixture node is started with `-sname`, so distribution is `static` and
 /// `shortnames`.
 #[test]
-#[ignore = "intermittent fresh-connection NodeDown race under \
-            workspace-parallel test load. poll_until cannot reconnect a \
-            dead live, so a sustained NodeDown burst eats the full budget. \
-            Removing the gate needs OtpFixture to expose a \
-            'fresh-connection that retries through NodeDown' helper so the \
-            test gets a usable live by the time the body runs."]
 fn net_kernel_live_against_real_otp() {
     let spec = OtpNodeSpec::new("nktest");
     let fixture = match OtpFixture::start(&spec) {
@@ -49,33 +53,12 @@ fn net_kernel_live_against_real_otp() {
         None => return, // toolchain not available; skip gracefully.
     };
 
+    // `connect_to_fixture` retries through the fresh-connection NodeDown
+    // race and round-trips one `nodename()` sentinel before returning.
     let mut live = connect_to_fixture(&fixture);
 
-    // -- nodename() -> atom matching the fixture peer node name --
-    // Poll to handle the transient boot races where the dist channel is up
-    // but the net_kernel gen_server is not yet accepting calls.
-    // Three known transients map to NotYet: UnexpectedReply (gen_server
-    // not registered yet), NodeDown (fresh-connection race -- the peer
-    // closes the connection before the first reply lands), and RpcTimeout
-    // (a still-booting peer that doesn't reply within the per-call budget
-    // under workspace-parallel test load).
     let peer_name = fixture.peer_node_name();
-    // 15s budget: poll_until cannot reconnect from a dead live, so a
-    // sustained NodeDown burst (rare but observed under workspace-parallel
-    // load) eats the full budget. Generous timeout is the cheapest fix
-    // until OtpFixture exposes a "fresh-connection that retries through
-    // NodeDown" helper.
-    let name = poll_until(
-        || match live.nodename() {
-            Ok(n) => PollStep::Found(n),
-            Err(NetKernelLiveError::UnexpectedReply { .. })
-            | Err(NetKernelLiveError::NodeDown { .. })
-            | Err(NetKernelLiveError::RpcTimeout { .. }) => PollStep::NotYet,
-            Err(e) => PollStep::Fatal(format!("nodename error: {e:?}")),
-        },
-        Duration::from_secs(15),
-    )
-    .unwrap_or_else(|msg| panic!("nodename: {msg}"));
+    let name = live.nodename().expect("nodename()");
 
     eprintln!("nodename: {}", name.as_str());
     assert_eq!(

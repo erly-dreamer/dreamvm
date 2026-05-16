@@ -23,17 +23,26 @@
 use std::time::Duration;
 
 use rizer_app_runtime_live::{
-    AppRuntimeLive, ApplicationKey, ApplicationKeyValue, IntegerOrInfinity,
+    AppRuntimeLive, AppRuntimeLiveError, ApplicationKey, ApplicationKeyValue, IntegerOrInfinity,
 };
-use rizer_otp_harness::{OtpFixture, OtpNodeSpec};
+use rizer_otp_harness::{OtpFixture, OtpNodeSpec, SentinelStep};
 use rizer_symbols::{Atom, Pid};
 
 fn connect_to_fixture(fixture: &OtpFixture) -> AppRuntimeLive {
-    let local = fixture.local_identity("appruntime_client");
-    let peer = fixture.peer_node_name();
-    let opts = fixture.connect_options();
-    AppRuntimeLive::connect(&local, &peer, fixture.cookie(), &opts)
-        .expect("AppRuntimeLive::connect")
+    fixture
+        .connect_live_with_retry(
+            "appruntime_client",
+            Duration::from_secs(10),
+            |local, peer, cookie, opts| AppRuntimeLive::connect(local, peer, cookie, opts).ok(),
+            |live| match live.which_applications() {
+                Ok(apps) if apps.iter().any(|a| a.name.as_str() == "kernel") => SentinelStep::Ready,
+                Ok(_)
+                | Err(AppRuntimeLiveError::NodeDown { .. })
+                | Err(AppRuntimeLiveError::RpcTimeout { .. }) => SentinelStep::Transient,
+                Err(e) => SentinelStep::Fatal(format!("which_applications sentinel: {e:?}")),
+            },
+        )
+        .expect("warmed AppRuntimeLive within 10s")
 }
 
 fn atom(s: &str) -> Atom {
@@ -42,24 +51,15 @@ fn atom(s: &str) -> Atom {
 
 /// Connect, exercise every public method per the DoD.
 #[test]
-#[ignore = "intermittent fresh-connection NodeDown under workspace-parallel load; needs OtpFixture-side fresh-connection retry-through-NodeDown."]
 fn app_runtime_live_against_real_otp() {
     let fixture = match OtpFixture::start(&OtpNodeSpec::new("appruntimetest")) {
         Some(f) => f,
         None => return, // toolchain not available; skip gracefully.
     };
 
-    // Wait out the application_controller boot race BEFORE opening our
-    // main live connection. Doing it on a separate connection means the
-    // boot-race transients (NodeDown, RpcTimeout) close those transient
-    // connections, not our test connection. The harness handles the
-    // reconnect loop internally so we get a fresh live by the time
-    // wait_for_applications returns true.
-    assert!(
-        fixture.wait_for_applications(&["kernel", "stdlib"], Duration::from_secs(10)),
-        "kernel + stdlib should appear in application_controller within 10s"
-    );
-
+    // `connect_to_fixture` retries through the fresh-connection NodeDown
+    // race and round-trips one `which_applications()` sentinel (also
+    // verifying kernel is in the running set) before returning.
     let mut live = connect_to_fixture(&fixture);
 
     // -- which_applications() -> contains kernel and stdlib --

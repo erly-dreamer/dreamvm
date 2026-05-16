@@ -20,16 +20,25 @@
 use std::time::Duration;
 
 use rizer_etf::Term;
-use rizer_otp_harness::{OtpFixture, OtpNodeSpec, PollStep, poll_until};
+use rizer_otp_harness::{OtpFixture, OtpNodeSpec, SentinelStep};
 use rizer_persistent_term_live::{PersistentTermLive, PersistentTermLiveError};
 use rizer_symbols::Atom;
 
 fn connect_to_fixture(fixture: &OtpFixture) -> PersistentTermLive {
-    let local = fixture.local_identity("ptclient");
-    let peer = fixture.peer_node_name();
-    let opts = fixture.connect_options();
-    PersistentTermLive::connect(&local, &peer, fixture.cookie(), &opts)
-        .expect("PersistentTermLive::connect")
+    fixture
+        .connect_live_with_retry(
+            "ptclient",
+            Duration::from_secs(10),
+            |local, peer, cookie, opts| PersistentTermLive::connect(local, peer, cookie, opts).ok(),
+            |live| match live.info() {
+                Ok(_) => SentinelStep::Ready,
+                Err(PersistentTermLiveError::NodeDown { .. })
+                | Err(PersistentTermLiveError::RpcTimeout { .. })
+                | Err(PersistentTermLiveError::UnexpectedReply { .. }) => SentinelStep::Transient,
+                Err(e) => SentinelStep::Fatal(format!("info sentinel: {e:?}")),
+            },
+        )
+        .expect("warmed PersistentTermLive within 10s")
 }
 
 /// A key that is guaranteed not to exist on a freshly-started OTP node.
@@ -56,7 +65,6 @@ fn default_value() -> Term {
 ///   since the key does not exist.
 /// - `get(absent_key)` -- returns `None` (key absent -> badarg EXIT -> None).
 #[test]
-#[ignore = "intermittent fresh-connection NodeDown under workspace-parallel load; needs OtpFixture-side fresh-connection retry-through-NodeDown."]
 fn persistent_term_live_against_real_otp() {
     let spec = OtpNodeSpec::new("pttest");
     let fixture = match OtpFixture::start(&spec) {
@@ -64,22 +72,12 @@ fn persistent_term_live_against_real_otp() {
         None => return, // toolchain not available; skip gracefully.
     };
 
+    // `connect_to_fixture` already round-tripped one `info()` call as its
+    // sentinel, so the live is known good by the time we exercise it.
     let mut live = connect_to_fixture(&fixture);
 
     // -- info() -> count >= 0, memory > 0 --
-    //
-    // Poll to handle transient dist-is-up-but-node-not-fully-booted window.
-    let info = poll_until(
-        || match live.info() {
-            Ok(i) => PollStep::Found(i),
-            Err(PersistentTermLiveError::UnexpectedReply { .. })
-            | Err(PersistentTermLiveError::NodeDown { .. })
-            | Err(PersistentTermLiveError::RpcTimeout { .. }) => PollStep::NotYet,
-            Err(e) => PollStep::Fatal(format!("info error: {e:?}")),
-        },
-        Duration::from_secs(5),
-    )
-    .unwrap_or_else(|msg| panic!("persistent_term:info: {msg}"));
+    let info = live.info().expect("info()");
 
     eprintln!(
         "persistent_term:info -> count={} memory={}",

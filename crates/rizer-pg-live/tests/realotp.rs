@@ -25,8 +25,8 @@
 use std::time::Duration;
 
 use rizer_etf::Term;
-use rizer_otp_harness::{OtpFixture, OtpNodeSpec, PollStep, poll_until};
-use rizer_pg_live::{PgLive, default_scope};
+use rizer_otp_harness::{OtpFixture, OtpNodeSpec, PollStep, SentinelStep, poll_until};
+use rizer_pg_live::{PgLive, PgLiveError, default_scope};
 use rizer_symbols::Atom;
 
 /// The group atom used by the realotp test.
@@ -39,10 +39,20 @@ const BOOT_EVAL: &str =
     "pg:start_link(), spawn(fun() -> pg:join(pg, my_group, self()), receive _ -> ok end end).";
 
 fn connect_to_fixture(fixture: &OtpFixture) -> PgLive {
-    let local = fixture.local_identity("pgclient");
-    let peer = fixture.peer_node_name();
-    let opts = fixture.connect_options();
-    PgLive::connect(&local, &peer, fixture.cookie(), &opts).expect("PgLive::connect")
+    fixture
+        .connect_live_with_retry(
+            "pgclient",
+            Duration::from_secs(10),
+            |local, peer, cookie, opts| PgLive::connect(local, peer, cookie, opts).ok(),
+            |live| match live.which_groups(default_scope()) {
+                Ok(_) => SentinelStep::Ready,
+                Err(PgLiveError::NodeDown { .. })
+                | Err(PgLiveError::RpcTimeout { .. })
+                | Err(PgLiveError::UnexpectedReply { .. }) => SentinelStep::Transient,
+                Err(e) => SentinelStep::Fatal(format!("which_groups sentinel: {e:?}")),
+            },
+        )
+        .expect("warmed PgLive within 10s")
 }
 
 fn atom(s: &str) -> Atom {
@@ -93,7 +103,6 @@ fn wait_for_test_group(live: &mut PgLive, budget: Duration) {
 /// End-to-end test: which_groups / get_members / get_local_members against
 /// a real OTP node with a known group populated at boot.
 #[test]
-#[ignore = "intermittent fresh-connection NodeDown under workspace-parallel load; needs OtpFixture-side fresh-connection retry-through-NodeDown."]
 fn pg_live_against_real_otp() {
     let spec = OtpNodeSpec::new("pgtest").eval(BOOT_EVAL);
     let fixture = match OtpFixture::start(&spec) {

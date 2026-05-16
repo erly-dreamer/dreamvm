@@ -19,21 +19,29 @@
 //!   `UnexpectedReply` (an unlabeled process returns `{label, undefined}`
 //!   which decodes to `label: Some(None)`).
 
-use rizer_otp_harness::{OtpFixture, OtpNodeSpec};
-use rizer_process_info_live::{Item, ProcessInfoLive};
+use rizer_otp_harness::{OtpFixture, OtpNodeSpec, SentinelStep};
+use rizer_process_info_live::{Item, ProcessInfoLive, ProcessInfoLiveError};
 use rizer_symbols::{Atom, Pid};
 
 fn connect_to_fixture(fixture: &OtpFixture) -> ProcessInfoLive {
-    let local = fixture.local_identity("pitest_client");
-    let peer = fixture.peer_node_name();
-    let opts = fixture.connect_options();
-    ProcessInfoLive::connect(&local, &peer, fixture.cookie(), &opts)
-        .expect("ProcessInfoLive::connect")
+    fixture
+        .connect_live_with_retry(
+            "pitest_client",
+            std::time::Duration::from_secs(10),
+            |local, peer, cookie, opts| ProcessInfoLive::connect(local, peer, cookie, opts).ok(),
+            |live| match live.list_processes() {
+                Ok(_) => SentinelStep::Ready,
+                Err(ProcessInfoLiveError::NodeDown { .. })
+                | Err(ProcessInfoLiveError::RpcTimeout { .. })
+                | Err(ProcessInfoLiveError::UnexpectedReply { .. }) => SentinelStep::Transient,
+                Err(e) => SentinelStep::Fatal(format!("list_processes sentinel: {e:?}")),
+            },
+        )
+        .expect("warmed ProcessInfoLive within 10s")
 }
 
 /// Connect, exercise list_processes, info, info_items, and dead-pid handling.
 #[test]
-#[ignore = "intermittent fresh-connection NodeDown under workspace-parallel load; needs OtpFixture-side fresh-connection retry-through-NodeDown."]
 fn process_info_live_against_real_otp() {
     let fixture = match OtpFixture::start(&OtpNodeSpec::new("processinfotest")) {
         Some(f) => f,

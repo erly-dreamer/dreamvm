@@ -26,7 +26,7 @@ use std::time::Duration;
 
 use rizer_etf::Term;
 use rizer_global_live::{GlobalLive, GlobalLiveError};
-use rizer_otp_harness::{OtpFixture, OtpNodeSpec, PollStep, poll_until};
+use rizer_otp_harness::{OtpFixture, OtpNodeSpec, PollStep, SentinelStep, poll_until};
 use rizer_symbols::Atom;
 
 /// The name atom used by the realotp test.
@@ -41,10 +41,20 @@ const BOOT_EVAL: &str =
     "Pid = spawn(fun() -> receive _ -> ok end end), global:register_name(my_global_name, Pid).";
 
 fn connect_to_fixture(fixture: &OtpFixture) -> GlobalLive {
-    let local = fixture.local_identity("globalclient");
-    let peer = fixture.peer_node_name();
-    let opts = fixture.connect_options();
-    GlobalLive::connect(&local, &peer, fixture.cookie(), &opts).expect("GlobalLive::connect")
+    fixture
+        .connect_live_with_retry(
+            "globalclient",
+            Duration::from_secs(10),
+            |local, peer, cookie, opts| GlobalLive::connect(local, peer, cookie, opts).ok(),
+            |live| match live.registered_names() {
+                Ok(_) => SentinelStep::Ready,
+                Err(GlobalLiveError::NodeDown { .. })
+                | Err(GlobalLiveError::RpcTimeout { .. })
+                | Err(GlobalLiveError::UnexpectedReply { .. }) => SentinelStep::Transient,
+                Err(e) => SentinelStep::Fatal(format!("registered_names sentinel: {e:?}")),
+            },
+        )
+        .expect("warmed GlobalLive within 10s")
 }
 
 fn atom(s: &str) -> Atom {
@@ -91,7 +101,6 @@ fn wait_for_test_name(live: &mut GlobalLive, budget: Duration) {
 /// End-to-end test: `registered_names` / `whereis_name` against a real OTP
 /// node with a known globally-registered name populated at boot.
 #[test]
-#[ignore = "intermittent fresh-connection NodeDown under workspace-parallel load; needs OtpFixture-side fresh-connection retry-through-NodeDown."]
 fn global_live_against_real_otp() {
     let spec = OtpNodeSpec::new("globaltest").eval(BOOT_EVAL);
     let fixture = match OtpFixture::start(&spec) {

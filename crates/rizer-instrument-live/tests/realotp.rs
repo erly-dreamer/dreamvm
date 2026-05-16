@@ -14,17 +14,31 @@
 //! `carriers` with default options, assert at least one carrier is
 //! returned.
 
+use std::time::Duration;
+
 use rizer_instrument_live::{
     AllocationsOptions, CarriersOptions, InstrumentLive, InstrumentLiveError,
 };
-use rizer_otp_harness::{OtpFixture, OtpNodeSpec};
+use rizer_otp_harness::{OtpFixture, OtpNodeSpec, SentinelStep};
 
 fn connect_to_fixture(fixture: &OtpFixture) -> InstrumentLive {
-    let local = fixture.local_identity("ilclient");
-    let peer = fixture.peer_node_name();
-    let opts = fixture.connect_options();
-    InstrumentLive::connect(&local, &peer, fixture.cookie(), &opts)
-        .expect("InstrumentLive::connect")
+    fixture
+        .connect_live_with_retry(
+            "ilclient",
+            Duration::from_secs(10),
+            |local, peer, cookie, opts| InstrumentLive::connect(local, peer, cookie, opts).ok(),
+            // `carriers` with default options is read-only and works without
+            // +Mim true; safe sentinel that doesn't trigger the `allocations`
+            // badarg.
+            |live| match live.carriers(&CarriersOptions::default()) {
+                Ok(_) => SentinelStep::Ready,
+                Err(InstrumentLiveError::NodeDown { .. })
+                | Err(InstrumentLiveError::RpcTimeout { .. })
+                | Err(InstrumentLiveError::UnexpectedReply { .. }) => SentinelStep::Transient,
+                Err(e) => SentinelStep::Fatal(format!("carriers sentinel: {e:?}")),
+            },
+        )
+        .expect("warmed InstrumentLive within 10s")
 }
 
 /// Connect, call `allocations` with default options, assert at least one
@@ -75,7 +89,6 @@ fn allocations_and_carriers_default_options() {
 /// the BIF, which returns `{badrpc, {EXIT, _}}`. The scope doc claims this
 /// surfaces as `InstrumentLiveError::UnexpectedReply`.
 #[test]
-#[ignore = "intermittent fresh-connection NodeDown under workspace-parallel load; needs OtpFixture-side fresh-connection retry-through-NodeDown."]
 fn allocations_zero_histogram_width_surfaces_unexpected_reply() {
     let fixture = match OtpFixture::start(&OtpNodeSpec::new("instrumentbadargtest")) {
         Some(f) => f,

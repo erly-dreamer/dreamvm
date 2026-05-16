@@ -22,23 +22,31 @@
 //!   are direct and stable.)
 //! - `statistics(RunQueue)` -> assert `Integer(_)`.
 
-use rizer_otp_harness::{OtpFixture, OtpNodeSpec, expected_otp_release};
+use rizer_otp_harness::{OtpFixture, OtpNodeSpec, SentinelStep, expected_otp_release};
 use rizer_system_info_live::{
     NodeFilter, NodesInfoOptions, StatisticsKey, StatisticsValue, SystemFlag, SystemFlagPrevious,
-    SystemInfoKey, SystemInfoLive, SystemInfoValue,
+    SystemInfoKey, SystemInfoLive, SystemInfoLiveError, SystemInfoValue,
 };
 
 fn connect_to_fixture(fixture: &OtpFixture) -> SystemInfoLive {
-    let local = fixture.local_identity("sysinfo_client");
-    let peer = fixture.peer_node_name();
-    let opts = fixture.connect_options();
-    SystemInfoLive::connect(&local, &peer, fixture.cookie(), &opts)
-        .expect("SystemInfoLive::connect")
+    fixture
+        .connect_live_with_retry(
+            "sysinfo_client",
+            std::time::Duration::from_secs(10),
+            |local, peer, cookie, opts| SystemInfoLive::connect(local, peer, cookie, opts).ok(),
+            |live| match live.schedulers_online() {
+                Ok(_) => SentinelStep::Ready,
+                Err(SystemInfoLiveError::NodeDown { .. })
+                | Err(SystemInfoLiveError::RpcTimeout { .. })
+                | Err(SystemInfoLiveError::UnexpectedReply { .. }) => SentinelStep::Transient,
+                Err(e) => SentinelStep::Fatal(format!("schedulers_online sentinel: {e:?}")),
+            },
+        )
+        .expect("warmed SystemInfoLive within 10s")
 }
 
 /// Connect, exercise every public method per the DoD.
 #[test]
-#[ignore = "intermittent fresh-connection NodeDown under workspace-parallel load; needs OtpFixture-side fresh-connection retry-through-NodeDown."]
 fn system_info_live_against_real_otp() {
     let fixture = match OtpFixture::start(&OtpNodeSpec::new("systeminfotest")) {
         Some(f) => f,

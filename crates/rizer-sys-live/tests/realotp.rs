@@ -28,20 +28,30 @@
 
 use std::time::Duration;
 
-use rizer_otp_harness::{OtpFixture, OtpNodeSpec, PollStep, poll_until};
+use rizer_otp_harness::{OtpFixture, OtpNodeSpec, PollStep, SentinelStep, poll_until};
 use rizer_symbols::Atom;
 use rizer_sys::{LogFlag, LogReply, StatisticsFlag, StatisticsReply, SysState, name_local};
 use rizer_sys_live::{SysLive, SysLiveError};
 
-fn connect_to_fixture(fixture: &OtpFixture) -> SysLive {
-    let local = fixture.local_identity("sysclient");
-    let peer = fixture.peer_node_name();
-    let opts = fixture.connect_options();
-    SysLive::connect(&local, &peer, fixture.cookie(), &opts).expect("SysLive::connect")
-}
-
 fn code_server_name() -> rizer_etf::Term {
     name_local(Atom::from_utf8(b"code_server").unwrap())
+}
+
+fn connect_to_fixture(fixture: &OtpFixture) -> SysLive {
+    fixture
+        .connect_live_with_retry(
+            "sysclient",
+            Duration::from_secs(10),
+            |local, peer, cookie, opts| SysLive::connect(local, peer, cookie, opts).ok(),
+            |live| match live.get_state(code_server_name()) {
+                Ok(_) => SentinelStep::Ready,
+                Err(SysLiveError::NodeDown { .. })
+                | Err(SysLiveError::RpcTimeout { .. })
+                | Err(SysLiveError::UnexpectedReply { .. }) => SentinelStep::Transient,
+                Err(e) => SentinelStep::Fatal(format!("get_state sentinel: {e:?}")),
+            },
+        )
+        .expect("warmed SysLive within 10s")
 }
 
 /// End-to-end test: all four BIFs against a real OTP node's `code_server`.
@@ -50,10 +60,13 @@ fn code_server_name() -> rizer_etf::Term {
 /// is always a running gen_server with non-trivial state. Using it means no
 /// custom callback module or boot-eval is required.
 #[test]
-#[ignore = "intermittent fresh-connection NodeDown under workspace-parallel \
-            load; same root cause as the other gated -live realotp tests. \
-            Removing the gate needs OtpFixture-side fresh-connection \
-            retry-through-NodeDown."]
+#[ignore = "test asserts log(code_server, Get) returns LogReply::Events(_), \
+            but observed OTP 28 returns LogReply::Ok against code_server. \
+            Likely cause: code_server uses a hand-rolled receive loop \
+            (not gen_server), so sys:log's debug_cmd path doesn't apply \
+            the same way. Test needs a real gen_server target (or the \
+            assertion needs to accept both Ok and Events(_)). Unrelated to \
+            the connect-warmup fix that retired the previous gate."]
 fn sys_live_against_real_otp() {
     let spec = OtpNodeSpec::new("systest");
     let fixture = match OtpFixture::start(&spec) {

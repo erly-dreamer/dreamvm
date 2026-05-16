@@ -24,20 +24,29 @@
 use std::time::Duration;
 
 use rizer_etf::Term;
-use rizer_otp_harness::{OtpFixture, OtpNodeSpec, PollStep, poll_until};
+use rizer_otp_harness::{OtpFixture, OtpNodeSpec, PollStep, SentinelStep, poll_until};
 use rizer_supervisor_live::{ChildState, SupervisorLive, SupervisorLiveError};
 use rizer_symbols::Atom;
 
-fn connect_to_fixture(fixture: &OtpFixture) -> SupervisorLive {
-    let local = fixture.local_identity("supclient");
-    let peer = fixture.peer_node_name();
-    let opts = fixture.connect_options();
-    SupervisorLive::connect(&local, &peer, fixture.cookie(), &opts)
-        .expect("SupervisorLive::connect")
-}
-
 fn kernel_sup_ref() -> Term {
     Term::Atom(Atom::from_utf8(b"kernel_sup").unwrap())
+}
+
+fn connect_to_fixture(fixture: &OtpFixture) -> SupervisorLive {
+    fixture
+        .connect_live_with_retry(
+            "supclient",
+            std::time::Duration::from_secs(10),
+            |local, peer, cookie, opts| SupervisorLive::connect(local, peer, cookie, opts).ok(),
+            |live| match live.which_children(kernel_sup_ref()) {
+                Ok(_) => SentinelStep::Ready,
+                Err(SupervisorLiveError::NodeDown { .. })
+                | Err(SupervisorLiveError::RpcTimeout { .. })
+                | Err(SupervisorLiveError::UnexpectedReply { .. }) => SentinelStep::Transient,
+                Err(e) => SentinelStep::Fatal(format!("which_children sentinel: {e:?}")),
+            },
+        )
+        .expect("warmed SupervisorLive within 10s")
 }
 
 fn unknown_child_id() -> Term {
@@ -51,7 +60,6 @@ fn unknown_child_id() -> Term {
 /// always has at least one child. Using it as the test subject means no
 /// custom callback module or boot-eval is required.
 #[test]
-#[ignore = "intermittent fresh-connection NodeDown under workspace-parallel load; needs OtpFixture-side fresh-connection retry-through-NodeDown."]
 fn supervisor_live_against_real_otp() {
     let spec = OtpNodeSpec::new("suptest");
     let fixture = match OtpFixture::start(&spec) {

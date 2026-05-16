@@ -26,7 +26,7 @@ use rizer_cluster::{
 };
 use rizer_erldist_blocking::connect;
 use rizer_etf::Term;
-use rizer_otp_harness::{OtpFixture, OtpNodeSpec};
+use rizer_otp_harness::{OtpFixture, OtpNodeSpec, SentinelStep};
 use rizer_rpc::{LocalCaller, Rpc, Status};
 use rizer_symbols::Atom;
 
@@ -298,63 +298,43 @@ fn cluster_verbs_against_real_otp() {
 /// Tests `net_kernel_state`, `peer_node_name`, `net_ticktime`,
 /// `globally_registered_names`, and `whereis_globally`. No companion needed.
 #[test]
-#[ignore = "intermittent fresh-connection NodeDown under workspace-parallel \
-            load; the inline 5s retry helps locally but isn't always enough. \
-            Same root cause as rizer-net-kernel-live's gated realotp test: \
-            needs OtpFixture-side fresh-connection retry-through-NodeDown."]
 fn codec_delegated_session_verbs_against_real_otp() {
     let fixture = match OtpFixture::start(&OtpNodeSpec::new("clustercodec")) {
         Some(f) => f,
         None => return,
     };
 
-    // Gate on application-controller readiness so the first RPC doesn't
-    // hit the fresh-connection NodeDown race when the kernel applications
-    // haven't fully booted yet (intermittent under workspace-parallel
-    // test load).
-    assert!(
-        fixture.wait_for_applications(&["kernel", "stdlib"], Duration::from_secs(10)),
-        "kernel + stdlib should appear in application_controller within 10s"
-    );
-
-    let local = fixture.local_identity("rizer_codec");
-    let local_node = local.node_name.clone();
-    let peer = fixture.peer_node_name();
-    let opts = fixture.connect_options();
-
-    let mut conn = match connect(&local, &peer, fixture.cookie(), &opts) {
-        Ok(c) => c,
-        Err(e) => panic!("connect failed: {e}"),
-    };
-
-    let local_caller = LocalCaller {
-        node: local_node,
-        creation: 1,
-    };
-    let mut rpc = Rpc::new(local_caller, false).expect("Rpc::new");
+    // Use the harness retry-through-NodeDown helper to land a warmed
+    // (DistConnection, Rpc) pair: the sentinel constructs a transient
+    // Session over the mutable borrow, calls `net_kernel_state`, and
+    // reports transient / fatal back to the helper.
     let timeout = Duration::from_secs(5);
+    let (mut conn, mut rpc) = fixture
+        .connect_live_with_retry(
+            "rizer_codec",
+            Duration::from_secs(10),
+            |local, peer, cookie, opts| {
+                let conn = connect(local, peer, cookie, opts).ok()?;
+                let local_caller = LocalCaller {
+                    node: local.node_name.clone(),
+                    creation: 1,
+                };
+                let rpc = Rpc::new(local_caller, false).ok()?;
+                Some((conn, rpc))
+            },
+            |(conn, rpc)| {
+                let mut session = Session::new(rpc, conn);
+                match session.net_kernel_state(timeout) {
+                    Ok(_) => SentinelStep::Ready,
+                    Err(rizer_cluster::SessionError::NodeDown) => SentinelStep::Transient,
+                    Err(e) => SentinelStep::Fatal(format!("net_kernel_state sentinel: {e:?}")),
+                }
+            },
+        )
+        .expect("warmed codec Session within 10s");
     let mut session = Session::new(&mut rpc, &mut conn);
 
-    // First call: retry on the fresh-connection NodeDown race that
-    // intermittently surfaces under workspace-parallel test load even
-    // after the OtpFixture readiness gate. The fixture's gate runs on a
-    // transient connection; our `conn` here is a separate, freshly-opened
-    // one. A short retry budget on the first call is sufficient.
-    let mut state = None;
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while std::time::Instant::now() < deadline {
-        match session.net_kernel_state(timeout) {
-            Ok(s) => {
-                state = Some(s);
-                break;
-            }
-            Err(rizer_cluster::SessionError::NodeDown) => {
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            Err(e) => panic!("net_kernel_state: {e:?}"),
-        }
-    }
-    let state = state.expect("net_kernel_state succeeded within 5s");
+    let state = session.net_kernel_state(timeout).expect("net_kernel_state");
     assert!(
         !matches!(state.started, rizer_net_kernel::StartedKind::No),
         "fixture dist should be started, got: {:?}",
@@ -403,33 +383,38 @@ fn codec_delegated_session_verbs_against_real_otp() {
 /// `ets_first_keys` on a known named ETS table that OTP always has
 /// (the `ac_tab` table from `application_controller`).
 #[test]
-#[ignore = "intermittent timeout obtaining the peer's OTP release under \
-            workspace-parallel load; the companion-load path needs the same \
-            fresh-connection NodeDown handling as the codec test above. \
-            Removing the gate needs OtpFixture-side fresh-connection \
-            retry-through-NodeDown."]
 fn ets_first_keys_against_real_otp_with_companion() {
     let fixture = match OtpFixture::start(&OtpNodeSpec::new("clusterfirstkeys")) {
         Some(f) => f,
         None => return,
     };
 
-    let local = fixture.local_identity("rizer_fk");
-    let local_node = local.node_name.clone();
-    let peer = fixture.peer_node_name();
-    let opts = fixture.connect_options();
-
-    let mut conn = match connect(&local, &peer, fixture.cookie(), &opts) {
-        Ok(c) => c,
-        Err(e) => panic!("connect failed: {e}"),
-    };
-
-    let local_caller = LocalCaller {
-        node: local_node,
-        creation: 1,
-    };
-    let mut rpc = Rpc::new(local_caller, false).expect("Rpc::new");
+    // Warm the (DistConnection, Rpc) pair via the harness retry helper.
+    // Sentinel: a sync net_kernel_state call on a transient Session.
     let timeout = Duration::from_secs(5);
+    let (mut conn, mut rpc) = fixture
+        .connect_live_with_retry(
+            "rizer_fk",
+            Duration::from_secs(10),
+            |local, peer, cookie, opts| {
+                let conn = connect(local, peer, cookie, opts).ok()?;
+                let local_caller = LocalCaller {
+                    node: local.node_name.clone(),
+                    creation: 1,
+                };
+                let rpc = Rpc::new(local_caller, false).ok()?;
+                Some((conn, rpc))
+            },
+            |(conn, rpc)| {
+                let mut session = Session::new(rpc, conn);
+                match session.net_kernel_state(timeout) {
+                    Ok(_) => SentinelStep::Ready,
+                    Err(rizer_cluster::SessionError::NodeDown) => SentinelStep::Transient,
+                    Err(e) => SentinelStep::Fatal(format!("warmup sentinel: {e:?}")),
+                }
+            },
+        )
+        .expect("warmed (DistConnection, Rpc) within 10s");
 
     // Determine the peer OTP major via system_info(otp_release).
     let otp_major = {

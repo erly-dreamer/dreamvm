@@ -20,7 +20,9 @@ use std::time::Duration;
 
 use rizer_erldist_blocking::DistConnection;
 use rizer_etf::Term;
-use rizer_otp_harness::{OtpFixture, OtpNodeSpec, epmd_available, erl_available, try_with_retry};
+use rizer_otp_harness::{
+    OtpFixture, OtpNodeSpec, SentinelStep, epmd_available, erl_available, try_with_retry,
+};
 use rizer_rpc::{LocalCaller, Rpc, Status};
 use rizer_symbols::{Atom, NodeName};
 
@@ -60,20 +62,52 @@ fn atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).unwrap()
 }
 
-/// Connect to the fixture and return a `(DistConnection, Rpc)` pair.
+/// Connect to the fixture and return a warmed `(DistConnection, Rpc)` pair.
+///
+/// Uses the harness retry-through-NodeDown helper with a no-op
+/// `erlang:node/0` sentinel so the returned pair has already round-tripped
+/// one RPC before any caller-side anchor operations.
 fn connect_to_fixture(fixture: &OtpFixture, local_short_name: &str) -> (DistConnection, Rpc) {
-    let local = fixture.local_identity(local_short_name);
-    let local_node = local.node_name.clone();
-    let peer = fixture.peer_node_name();
-    let opts = fixture.connect_options();
-    let conn = rizer_erldist_blocking::connect(&local, &peer, fixture.cookie(), &opts)
-        .expect("dist connect");
-    let local_caller = LocalCaller {
-        node: local_node,
-        creation: 1,
-    };
-    let rpc = Rpc::new(local_caller, false).expect("Rpc::new");
-    (conn, rpc)
+    fixture
+        .connect_live_with_retry(
+            local_short_name,
+            Duration::from_secs(10),
+            |local, peer, cookie, opts| {
+                let conn = rizer_erldist_blocking::connect(local, peer, cookie, opts).ok()?;
+                let local_caller = LocalCaller {
+                    node: local.node_name.clone(),
+                    creation: 1,
+                };
+                let rpc = Rpc::new(local_caller, false).ok()?;
+                Some((conn, rpc))
+            },
+            |(conn, rpc)| {
+                let (id, msg) = rpc.call(atom("erlang"), atom("node"), Term::Nil);
+                if conn.send(msg).is_err() {
+                    return SentinelStep::Transient;
+                }
+                let deadline = std::time::Instant::now() + Duration::from_secs(2);
+                loop {
+                    let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                    if rem.is_zero() {
+                        return SentinelStep::Transient;
+                    }
+                    let events = match conn.poll(rem.min(Duration::from_millis(100))) {
+                        Ok(evs) => evs,
+                        Err(_) => return SentinelStep::Transient,
+                    };
+                    for ev in &events {
+                        rpc.on_event(ev);
+                    }
+                    match rpc.poll(id) {
+                        Status::Ready(_) => return SentinelStep::Ready,
+                        Status::Pending => continue,
+                        Status::Unknown => return SentinelStep::Transient,
+                    }
+                }
+            },
+        )
+        .expect("warmed (DistConnection, Rpc) within 10s")
 }
 
 /// Run a single RPC over an existing `DistConnection` / `Rpc` pair and

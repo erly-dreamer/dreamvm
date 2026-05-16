@@ -451,6 +451,93 @@ impl OtpFixture {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Sentinel-RPC retry helper for fresh-connection NodeDown race
+// ---------------------------------------------------------------------------
+
+/// Result of a sentinel probe in [`OtpFixture::connect_live_with_retry`].
+#[derive(Debug)]
+pub enum SentinelStep {
+    /// The peer is ready; return the live to the caller.
+    Ready,
+    /// A known transient (peer still booting, fresh-connection NodeDown,
+    /// RpcTimeout). The helper drops the live and reconnects.
+    Transient,
+    /// A non-recoverable error. The helper panics with the message;
+    /// retrying would mask a real bug.
+    Fatal(String),
+}
+
+impl OtpFixture {
+    /// Open a `-live` connection that has already round-tripped a sentinel
+    /// RPC, retrying through transient NodeDown / RpcTimeout / connect
+    /// errors until the sentinel returns [`SentinelStep::Ready`] or `budget`
+    /// elapses.
+    ///
+    /// This is the helper that retires the fresh-connection NodeDown race
+    /// flagged in `plan.md`: even after `OtpFixture::start`'s auto-
+    /// readiness gate, a brand-new dist channel can hit NodeDown on its
+    /// first RPC under workspace-parallel load (the gate probe runs on a
+    /// transient connection that is dropped before the test's own
+    /// connection is opened). By baking the sentinel into the helper, the
+    /// returned live has already proven itself with one round-trip.
+    ///
+    /// `connect` builds the live from handshake identity / peer / cookie /
+    /// options; `None` means "treat this connect attempt as transient"
+    /// (cookie mismatches and other permanent failures should be surfaced
+    /// via `panic!` inside the closure, not by returning `None`).
+    /// `sentinel` issues one minimal RPC -- something cheap and
+    /// idempotent like `info()` or `nodename()` -- and classifies the
+    /// result.
+    ///
+    /// Returns `None` only when the budget elapses before a `Ready`
+    /// sentinel; the typical caller follows this with `.expect("warmed
+    /// <Foo>Live within Nm")`.
+    pub fn connect_live_with_retry<L, C, S>(
+        &self,
+        client_name: &str,
+        budget: Duration,
+        mut connect: C,
+        mut sentinel: S,
+    ) -> Option<L>
+    where
+        C: FnMut(&HandshakeIdentity, &NodeName, &str, &ConnectOptions) -> Option<L>,
+        S: FnMut(&mut L) -> SentinelStep,
+    {
+        let deadline = Instant::now() + budget;
+        // Tight connect_timeout so a single bad attempt does not burn more
+        // than ~1s of the budget. Mirrors `wait_for_applications`.
+        let mut opts = self.connect_options();
+        opts.connect_timeout = Duration::from_secs(1);
+
+        loop {
+            if Instant::now() >= deadline {
+                return None;
+            }
+            let local = self.local_identity(client_name);
+            let peer = self.peer_node_name();
+            let mut live = match connect(&local, &peer, &self.cookie, &opts) {
+                Some(l) => l,
+                None => {
+                    thread::sleep(READINESS_POLL_INTERVAL);
+                    continue;
+                }
+            };
+
+            match sentinel(&mut live) {
+                SentinelStep::Ready => return Some(live),
+                SentinelStep::Transient => {
+                    drop(live);
+                    thread::sleep(READINESS_POLL_INTERVAL);
+                }
+                SentinelStep::Fatal(msg) => {
+                    panic!("connect_live_with_retry sentinel fatal: {msg}");
+                }
+            }
+        }
+    }
+}
+
 /// Poll EPMD on `epmd_port` for `short_name` registration with a
 /// fixed 50ms cadence until either `Found` or `deadline` elapses.
 /// Returns `true` once the node is registered.

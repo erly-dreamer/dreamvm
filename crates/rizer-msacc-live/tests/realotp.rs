@@ -15,14 +15,24 @@
 
 use std::time::Duration;
 
-use rizer_msacc_live::{MsaccKind, MsaccLive};
-use rizer_otp_harness::{OtpFixture, OtpNodeSpec};
+use rizer_msacc_live::{MsaccKind, MsaccLive, MsaccLiveError};
+use rizer_otp_harness::{OtpFixture, OtpNodeSpec, SentinelStep};
 
 fn connect_to_fixture(fixture: &OtpFixture) -> MsaccLive {
-    let local = fixture.local_identity("msaccclient");
-    let peer = fixture.peer_node_name();
-    let opts = fixture.connect_options();
-    MsaccLive::connect(&local, &peer, fixture.cookie(), &opts).expect("MsaccLive::connect")
+    fixture
+        .connect_live_with_retry(
+            "msaccclient",
+            Duration::from_secs(10),
+            |local, peer, cookie, opts| MsaccLive::connect(local, peer, cookie, opts).ok(),
+            |live| match live.available() {
+                Ok(_) => SentinelStep::Ready,
+                Err(MsaccLiveError::NodeDown { .. })
+                | Err(MsaccLiveError::RpcTimeout { .. })
+                | Err(MsaccLiveError::UnexpectedReply { .. }) => SentinelStep::Transient,
+                Err(e) => SentinelStep::Fatal(format!("available sentinel: {e:?}")),
+            },
+        )
+        .expect("warmed MsaccLive within 10s")
 }
 
 /// Connect, call `available()` (assert true), `sample(100ms)` (assert
@@ -31,10 +41,6 @@ fn connect_to_fixture(fixture: &OtpFixture) -> MsaccLive {
 /// OTP 28 enables microstate accounting by default, so all three calls
 /// should succeed and return scheduler-thread data.
 #[test]
-#[ignore = "intermittent fresh-connection NodeDown under workspace-parallel \
-            load; first .available() call hits the same race as the other \
-            -live realotp tests gated below. Removing the gate needs \
-            OtpFixture-side fresh-connection retry-through-NodeDown."]
 fn available_sample_stats_against_real_otp() {
     let fixture = match OtpFixture::start(&OtpNodeSpec::new("msacclivetest")) {
         Some(f) => f,
