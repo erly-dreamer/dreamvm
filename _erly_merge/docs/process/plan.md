@@ -44,49 +44,39 @@ delegation).
 
 **`rizer-anchor` v0.1.** Third Wave-2 chunk. Layer 6 peer-side
 cleanup-on-disconnect primitive: drives `rizer_companion`
-(bundled `.beam` matrix from `rizer-companion-beams`) over
-`rizer-rpc` to install a peer-side process that subscribes to
-`{nodedown, LocalNode}` via `erlang:monitor_node/2` and runs a
-typed `CleanupAction` list when the dist channel drops -- for
-any cause, including `kill -9` of the consumer, network breakage,
-or orderly shutdown. Five-variant action enum (`UncoverModule`,
-`StopTracer`, `UnregisterName`, `DeleteEtsTable`, generic
-`Apply`); typed `AnchorError` with `OrphanedInstall { likely_
-anchor_pid, last_known_state }` for the mid-install reply-path
-failure case (`DisconnectFired` vs `Unknown`). Single-crate
-lifecycle pattern per CLAUDE.md; ADR 0017's sans-io / -live
-split does not apply.
+(bundled `.beam` matrix) over `rizer-rpc` to install a peer-
+side process that subscribes to `{nodedown, LocalNode}` via
+`monitor_node/2` and runs a typed `CleanupAction` list when
+the dist channel drops for any cause. Five-variant action enum
+plus typed `AnchorError` with `OrphanedInstall {
+DisconnectFired | Unknown }` for the mid-install reply-path
+failure case. Single-crate lifecycle pattern per CLAUDE.md.
+Install does: OTP-release probe -> matrix-select .beam ->
+`code:load_binary/3` -> version probe -> `install_anchor/2`.
+Drop is fire-and-forget; `cleanup_now` is the synchronous
+error-surfacing path. Tests: 4 lifecycle, 10 reply-unwrapping,
+2 `#[ignore]`-gated realotp.
 
-Install handshake: probe peer OTP major via
-`erlang:system_info(otp_release)`, pick the matching `.beam`
-from `rizer-companion-beams`, load via `code:load_binary/3`,
-version-probe the loaded module, then `install_anchor/2`.
-Drop is fire-and-forget per the foundation rule; `cleanup_now`
-is the synchronous error-surfacing path.
+Three review-fix sub-commits folded fresh-eyes review blockers:
+canonical-Adapter re-export, one-pass `decode_otp_release` with
+`UnexpectedReply` (no more fabricated `PeerOtpUnsupported {
+saw: 0 }`), new `MockAdapter::replies_then_drop` harness mode
+that genuinely reaches the `DisconnectFired` arm (multi-RPC
+install drop), scope-doc *Install failure semantics*
+reconciled with as-built five-step flow.
 
-Tests: 4 mock-adapter lifecycle, 10 reply-unwrapping (one per
-typed-error variant constructible without OtpFixture), 2
-`#[ignore]`-gated realotp scenarios (DeleteEtsTable-on-
-disconnect, explicit cleanup_now). The realotp tests retry
-past a transient post-probe handshake race that surfaces as
-`Rpc(Unknown)` on a fresh connect immediately after a prior
-probe's TCP teardown; steady-state install is what the crate
-documents, the retry validates the steady state. 8/8 stable.
-
-Review-fix follow-up landed three sub-fixes from the fresh-
-eyes review: `decode_otp_release` switched from a fragile
-`unwrap_or(0)`-then-recheck pattern to one-pass parse with
-`UnexpectedReply` on failure (a future `"27.1"`/`"rc-28"` no
-longer fabricates `PeerOtpUnsupported { saw: 0 }`); the
-`mid_install_disconnect_surfaces_orphaned_install_disconnect_fired`
-test now genuinely reaches the `DisconnectFired` arm via a new
-`MockAdapter::replies_then_drop` harness mode (replies for the
-first N RPCs, drop on the (N+1)th); scope-doc *Install failure
-semantics* rewritten to enumerate the as-built five-step flow
-and use the actual `CompanionVsnMismatch` variant name (the
-prose had drifted to `VersionMismatch` / invented `NotInstalled`).
-The new harness mode is reusable by future multi-RPC install
-flows.
+Post-chunk sweep landed five follow-ons across the workspace:
+`rizer-eprof-live`'s mid-sleep channel-close test adopted the
+new `replies_then_drop` mode (replaces a self-flagged "cannot
+test this" deferral); `rizer-cluster-strategy` scope-doc drift
+fixed (`EpmdConnectOptions` naming, test-layout description,
+unimplemented "empty host" DoD claim); `xtask check-companion-
+beams` cached on an md5 digest (warm preflight ~1000ms ->
+~50ms for that gate); `rizer-otp-harness` gained
+`try_with_retry` next to `poll_until`, lifting the per-test
+retry loops out of the anchor realotp suite; the
+`DistEvent::Closed` reason-payload open question got anchor
+as its third consumer datapoint.
 
 ## Up next
 
