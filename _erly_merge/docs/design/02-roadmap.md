@@ -377,7 +377,7 @@ when the crate actually lands. Scope docs at
 | `rizer-eprof`                  | 3    | 9     | ready (v0.1) |
 | `rizer-cprof`                  | 3    | 9     | ready (v0.1) |
 | `rizer-project-probe`          | 4    | 9     | ready (v0.1) |
-| `rizer-cover`                  | 3    | 9     | ready (v0.1) |
+| `rizer-cover`                  | 3    | 9     | anticipated (widened scope) |
 | `rizer-app-src`                | --   | 9     | declined |
 | `rizer-beam-disasm`            | 2    | 9     | candidate |
 | `rizer-msacc`                  | 3    | 9     | ready (v0.1) |

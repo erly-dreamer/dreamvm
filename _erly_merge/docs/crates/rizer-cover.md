@@ -1,6 +1,6 @@
 # rizer-cover
 
-Status: ready
+Status: anticipated (widened scope)
 Release: v0.1
 Layer: 3 (see xtask layer map; depends on `rizer-etf` and
 `rizer-symbols`)
