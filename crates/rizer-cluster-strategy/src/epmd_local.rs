@@ -105,20 +105,20 @@ impl DiscoveryStrategy for EpmdLocalStrategy {
 /// surface as [`DiscoveryError::Io`]; daemon-side and decode failures
 /// (malformed reply, daemon rejection) surface as
 /// [`DiscoveryError::Resolution`] -- the source responded but the response
-/// did not yield usable hostnames.
+/// did not yield usable hostnames. The typed `EpmdBlockingError` is
+/// preserved as the boxed `source` so consumers can downcast for
+/// fine-grained introspection.
 fn map_epmd_error(host: &str, source: EpmdBlockingError) -> DiscoveryError {
-    let context = format!("EPMD NAMES_REQ to {host}");
-    let target = host.to_owned();
     match source {
         EpmdBlockingError::Decode { .. } | EpmdBlockingError::RegistrationRejected { .. } => {
             DiscoveryError::Resolution {
-                target,
-                source: std::io::Error::other(source.to_string()),
+                target: host.to_owned(),
+                source: Box::new(source),
             }
         }
         other => DiscoveryError::Io {
-            source: std::io::Error::other(other.to_string()),
-            context,
+            source: Box::new(other),
+            context: format!("EPMD NAMES_REQ to {host}"),
         },
     }
 }
@@ -218,6 +218,24 @@ mod tests {
             DiscoveryError::Resolution { .. } => {}
             other => panic!("expected Resolution, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn mapped_error_preserves_typed_source_for_downcast() {
+        let source = EpmdBlockingError::RegistrationRejected { raw_result: 7 };
+        let err = map_epmd_error("box", source);
+        // The boxed source on the variant must be downcastable back to
+        // EpmdBlockingError so consumers can read structured fields.
+        let DiscoveryError::Resolution { source: boxed, .. } = err else {
+            panic!("expected Resolution");
+        };
+        let typed = boxed
+            .downcast_ref::<EpmdBlockingError>()
+            .expect("source preserves typed EpmdBlockingError");
+        assert!(matches!(
+            typed,
+            EpmdBlockingError::RegistrationRejected { raw_result: 7 }
+        ));
     }
 
     #[test]

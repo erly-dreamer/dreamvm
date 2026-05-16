@@ -97,12 +97,12 @@ impl DiscoveryStrategy for DnsStrategy {
         let DnsQuery::AHost { hostname } = &self.query;
         // Port is irrelevant; the resolver requires `host:port` form. The
         // resolver returns SocketAddrs but we only care about the IPs.
-        let lookup = (hostname.as_str(), 0u16)
-            .to_socket_addrs()
-            .map_err(|source| DiscoveryError::Resolution {
+        let lookup = (hostname.as_str(), 0u16).to_socket_addrs().map_err(|e| {
+            DiscoveryError::Resolution {
                 target: hostname.clone(),
-                source,
-            })?;
+                source: Box::new(e),
+            }
+        })?;
         Ok(self.apply_addresses(lookup))
     }
 

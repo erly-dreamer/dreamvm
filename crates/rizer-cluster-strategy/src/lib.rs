@@ -23,8 +23,8 @@
 #![warn(missing_docs)]
 
 use std::collections::HashSet;
+use std::error::Error as StdError;
 use std::fmt;
-use std::io;
 use std::time::Duration;
 
 use rizer_symbols::NodeName;
@@ -101,19 +101,29 @@ impl DiscoveryUpdate {
 // DiscoveryError
 // ---------------------------------------------------------------------------
 
+/// Type-erased source error preserved on `DiscoveryError` variants.
+///
+/// Boxed so the variant remains the same shape across backends with
+/// different error types (`rizer_epmd_blocking::EpmdBlockingError`,
+/// `std::io::Error`, custom-strategy errors). Consumers wanting to
+/// introspect downcast via `Error::source()`; the typed value is
+/// preserved end-to-end.
+pub type DiscoverySource = Box<dyn StdError + Send + Sync + 'static>;
+
 /// Errors a discovery strategy can return.
 ///
 /// Variants are intentionally coarse: a discovery error is advisory in the
 /// same sense the success path is, and consumers typically log and retry on
 /// the next poll interval. Fine-grained error introspection lives in the
-/// underlying crates (`rizer-epmd-blocking::EpmdBlockingError`,
-/// `std::io::Error::kind`) and is preserved via `source`.
+/// underlying crates and is preserved via `source` -- callers can
+/// downcast `Error::source()` to the concrete backend type (e.g.
+/// [`rizer_epmd_blocking::EpmdBlockingError`]).
 #[derive(Debug)]
 pub enum DiscoveryError {
     /// I/O failure reaching the underlying source.
     Io {
-        /// Underlying I/O error.
-        source: io::Error,
+        /// Underlying typed error.
+        source: DiscoverySource,
         /// What was being attempted when the error occurred.
         context: String,
     },
@@ -121,8 +131,8 @@ pub enum DiscoveryError {
     Resolution {
         /// What was being resolved (hostname, EPMD target, ...).
         target: String,
-        /// Underlying I/O error.
-        source: io::Error,
+        /// Underlying typed error.
+        source: DiscoverySource,
     },
     /// The strategy is misconfigured.
     ///
@@ -151,11 +161,11 @@ impl fmt::Display for DiscoveryError {
     }
 }
 
-impl std::error::Error for DiscoveryError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+impl StdError for DiscoveryError {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
         match self {
-            Self::Io { source, .. } => Some(source),
-            Self::Resolution { source, .. } => Some(source),
+            Self::Io { source, .. } => Some(source.as_ref()),
+            Self::Resolution { source, .. } => Some(source.as_ref()),
             Self::Configuration { .. } => None,
         }
     }

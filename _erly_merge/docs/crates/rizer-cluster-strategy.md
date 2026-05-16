@@ -71,10 +71,15 @@ pub struct DiscoveryUpdate {
 
     /// True when the strategy reports membership it does not expect
     /// to change without external configuration. `StaticStrategy`
-    /// flips this on after its first poll. `EpmdLocalStrategy` and
-    /// `DnsStrategy` always leave it false (their sources are
-    /// inherently dynamic).
+    /// sets this on every poll (the list is steady the moment it is
+    /// loaded). `EpmdLocalStrategy` and `DnsStrategy` always leave
+    /// it false (their sources are inherently dynamic).
     pub steady: bool,
+}
+
+impl DiscoveryUpdate {
+    /// `true` when neither side of the diff carries entries.
+    pub fn is_empty(&self) -> bool;
 }
 ```
 
@@ -99,11 +104,13 @@ quiescent.
 ### `DiscoveryError`
 
 ```text
+pub type DiscoverySource = Box<dyn std::error::Error + Send + Sync + 'static>;
+
 pub enum DiscoveryError {
     /// I/O failure reaching the underlying source (TCP connect to
     /// EPMD failed, DNS query socket failed).
     Io {
-        source: std::io::Error,
+        source: DiscoverySource,
         context: String,
     },
 
@@ -112,7 +119,7 @@ pub enum DiscoveryError {
     /// empty A record set, EPMD reachable but daemon-side error.
     Resolution {
         target: String,
-        source: std::io::Error,
+        source: DiscoverySource,
     },
 
     /// The strategy is misconfigured (empty static list, suffix
@@ -127,10 +134,28 @@ pub enum DiscoveryError {
 
 The error variants are intentionally coarse. A discovery error
 is advisory in the same sense the success path is: the consumer
-typically logs and retries on the next poll interval. Fine-
-grained error introspection lives in the underlying crate
-(`rizer-epmd-blocking`'s `EpmdBlockingError`, `std::io::Error`'s
-kind) and is preserved via `source`.
+typically logs and retries on the next poll interval. The boxed
+`source` preserves the underlying backend error end-to-end so a
+consumer wanting fine-grained introspection can downcast via
+`Error::source()`: `rizer_epmd_blocking::EpmdBlockingError` for
+`EpmdLocalStrategy`, `std::io::Error` for `DnsStrategy`, whatever
+type a third-party strategy produces.
+
+**Why `Box<dyn Error>` here when peer crates use per-variant
+typed sources.** Most rizer crates (`rizer-erldist`,
+`rizer-supervisor`, `rizer-rpc`) carry concrete typed source
+fields on each variant -- the right idiom for closed adapters
+that wrap a specific decode pipeline. This crate is deliberately
+*not* a closed adapter: the `DiscoveryStrategy` trait is the
+extension surface, and third-party strategies implementing it
+return `DiscoveryError`. A per-variant-typed shape would force
+third-party errors to either lose their typed identity (if
+classified into an in-tree variant) or grow a new variant on
+`DiscoveryError` for every backend, which defeats the trait. The
+`Box<dyn Error + Send + Sync + 'static>` shape is the trade-off
+that keeps the trait open while still letting in-tree consumers
+downcast the boxed source to the concrete backend type they know
+about. Outlier in the codebase, but a justified one.
 
 ### `StaticStrategy`
 
@@ -173,9 +198,8 @@ same EPMD host.
 ```text
 pub struct EpmdLocalStrategy {
     host: String,
-    port: Option<u16>,
     poll_interval: Duration,
-    known: BTreeSet<NodeName>,
+    known: HashSet<NodeName>,
     epmd_options: rizer_epmd_blocking::ConnectOptions,
 }
 
@@ -189,6 +213,15 @@ impl EpmdLocalStrategy {
 
     /// Override the poll interval (default 5 seconds).
     pub fn with_poll_interval(self, interval: Duration) -> Self;
+
+    /// Replace the underlying `rizer-epmd-blocking` connection options
+    /// outright (custom timeouts, explicit address, family selection).
+    pub fn with_epmd_options(self, options: ConnectOptions) -> Self;
+
+    /// Apply a `NamesResponse` already obtained from EPMD and diff
+    /// against the strategy's last-known set. Exposed so consumers
+    /// driving EPMD themselves can reuse the diff logic.
+    pub fn apply_names(&mut self, response: &NamesResponse) -> DiscoveryUpdate;
 }
 
 impl DiscoveryStrategy for EpmdLocalStrategy {
@@ -236,7 +269,7 @@ pub struct DnsStrategy {
     node_name_prefix: String,
     suffix: String,
     poll_interval: Duration,
-    known: BTreeSet<NodeName>,
+    known: HashSet<NodeName>,
 }
 
 pub enum DnsQuery {
@@ -265,6 +298,14 @@ impl DnsStrategy {
 
     /// Override the poll interval (default 10 seconds).
     pub fn with_poll_interval(self, interval: Duration) -> Self;
+
+    /// Apply a set of resolved addresses and diff against the
+    /// strategy's last-known set. Exposed so consumers driving
+    /// resolution themselves (custom resolver, SRV polyfill, test
+    /// harness) can reuse the diff logic.
+    pub fn apply_addresses<I>(&mut self, addresses: I) -> DiscoveryUpdate
+    where
+        I: IntoIterator<Item = SocketAddr>;
 }
 
 impl DiscoveryStrategy for DnsStrategy {
@@ -467,10 +508,14 @@ Concretely:
 - Workload: cold path. A strategy is polled on its declared
   interval (seconds to minutes); the cost per poll is dominated
   by the external lookup (EPMD round trip, DNS query). The
-  crate's own work -- diff computation against a `BTreeSet` --
-  is microseconds for any realistic cluster size.
+  crate's own work -- a `HashSet` symmetric-difference plus a
+  small post-hoc sort for stable output -- is microseconds for
+  any realistic cluster size. `HashSet` rather than `BTreeSet`
+  because `NodeName` (in `rizer-symbols`) does not implement
+  `Ord`; the deterministic-output property is preserved via the
+  post-hoc sort on raw string.
 - Budget: "don't be embarrassing." Diff computation is
-  `O(n log n)` over the union of old and new node counts; for
+  `O(n)` set intersection plus `O(n log n)` final sort; for
   clusters in the hundreds this is negligible.
 - Benchmarks: not earned. If a workload surfaces where a
   strategy is polled at sub-second rates against a wide-cluster
@@ -574,6 +619,18 @@ public surface plus `rizer-symbols` and
    surfaces a load profile where naive constant-interval
    polling against a failing source is the operational
    problem.
+6. **`DnsStrategy::poll` `Io` vs `Resolution` classification.**
+   Today every `std::net::ToSocketAddrs` failure maps to
+   `DiscoveryError::Resolution`. The semantically cleaner split
+   would route "network unreachable / socket I/O" failures to
+   `DiscoveryError::Io` and only NXDOMAIN-shaped failures to
+   `Resolution`. `std::io::Error::kind` does not surface enough
+   detail to make the split clean (the system resolver flattens
+   too much), and the typed source is preserved on the boxed
+   `source` either way. Trigger: when a real DNS resolver crate
+   (`hickory-resolver`) enters the workspace -- its error type
+   does carry the record-level distinction -- the split becomes
+   cheap and the classification can be tightened.
 
 ## Notes on design choices
 
