@@ -24,20 +24,6 @@ use rizer_rpc::{LocalCaller, Rpc};
 use rizer_symbols::{Atom, NodeName, Pid, Ref};
 
 // ---------------------------------------------------------------------------
-// Helper for ReplyParseError codec variants
-// ---------------------------------------------------------------------------
-
-#[allow(dead_code)]
-fn is_net_kernel_error(e: &ReplyParseError) -> bool {
-    matches!(e, ReplyParseError::NetKernel(_))
-}
-
-#[allow(dead_code)]
-fn is_global_error(e: &ReplyParseError) -> bool {
-    matches!(e, ReplyParseError::Global(_))
-}
-
-// ---------------------------------------------------------------------------
 // Test helpers
 // ---------------------------------------------------------------------------
 
@@ -1081,13 +1067,15 @@ fn ets_first_keys_parser_error_tuple() {
     let table = EtsTableRef::Name(atom("gone"));
     let (_, _, parser) = rizer_cluster::ets::first_keys(&mut rpc, table, 5).expect("first_keys");
 
-    // {error, badarg}
+    // {error, badarg}: companion returned a documented failure; must surface
+    // as RemoteError (not UnexpectedShape) so callers can distinguish remote
+    // protocol failures from malformed wire shapes.
     let reply = Term::Tuple(vec![Term::Atom(atom("error")), Term::Atom(atom("badarg"))]);
     let err = parser.parse(reply).expect_err("error tuple should fail");
     assert!(
         matches!(
             err,
-            ReplyParseError::UnexpectedShape {
+            ReplyParseError::RemoteError {
                 context: "rizer_companion:ets_first_keys",
                 ..
             }
@@ -1377,14 +1365,24 @@ mod session_companion_tests {
         );
     }
 
-    /// code:which -> binary path, then ets_first_keys -> {ok, [key1]}: happy
+    /// code:which -> charlist path (the real OTP shape: STRING_EXT decodes to
+    /// Term::List of SmallInteger), then ets_first_keys -> {ok, [key1]}: happy
     /// path through the probe + actual call.
+    ///
+    /// The previous test used Term::Binary, which never matches what real OTP
+    /// sends -- `code:which/1` encodes the path as STRING_EXT, which
+    /// rizer-etf decodes to Term::List { elements: Vec<SmallInteger>, .. }.
     #[test]
     fn companion_found_then_ets_first_keys_succeeds() {
         let mut rpc = test_rpc();
-        let beam_path = Term::Binary(b"/path/to/rizer_companion.beam".to_vec());
+        let path = b"/lib/rizer_companion/ebin/rizer_companion.beam";
+        let charlist_elems: Vec<Term> = path.iter().map(|&b| Term::SmallInteger(b)).collect();
+        let probe_reply = Term::List {
+            elements: charlist_elems,
+            tail: Box::new(Term::Nil),
+        };
         let ets_reply = Term::Tuple(vec![atom_term("ok"), make_list(vec![atom_term("key1")])]);
-        let (mut adapter, _sent) = MockAdapter::new(vec![beam_path, ets_reply]);
+        let (mut adapter, _sent) = MockAdapter::new(vec![probe_reply, ets_reply]);
         let mut session = Session::new(&mut rpc, &mut adapter);
 
         let table = EtsTableRef::Name(atom("my_table"));
@@ -1393,5 +1391,22 @@ mod session_companion_tests {
             .expect("ets_first_keys");
         assert_eq!(keys.len(), 1);
         assert!(matches!(&keys[0], Term::Atom(a) if a.as_str() == "key1"));
+    }
+
+    /// code:which -> `cover_compiled` atom: module is loaded under Cover.
+    /// probe_companion should treat this as success (companion is reachable).
+    #[test]
+    fn companion_cover_compiled_is_treated_as_found() {
+        let mut rpc = test_rpc();
+        let probe_reply = atom_term("cover_compiled");
+        let ets_reply = Term::Tuple(vec![atom_term("ok"), make_list(vec![atom_term("k")])]);
+        let (mut adapter, _sent) = MockAdapter::new(vec![probe_reply, ets_reply]);
+        let mut session = Session::new(&mut rpc, &mut adapter);
+
+        let table = EtsTableRef::Name(atom("my_table"));
+        let keys = session
+            .ets_first_keys(table, 5, Duration::from_secs(1))
+            .expect("cover_compiled companion should be accepted");
+        assert_eq!(keys.len(), 1);
     }
 }

@@ -461,11 +461,12 @@ fn parse_first_keys(t: Term) -> Result<Vec<Term>, ReplyParseError> {
                     Ok(keys)
                 }
                 Term::Atom(a) if a.as_str() == "error" => {
-                    // `{error, Reason}`: surface as UnexpectedShape with context
-                    // so the caller can see the reason in the Display chain.
-                    Err(ReplyParseError::UnexpectedShape {
+                    // `{error, Reason}`: the companion reported a failure.
+                    // Use RemoteError so callers can distinguish a documented
+                    // remote failure from a malformed wire shape.
+                    Err(ReplyParseError::RemoteError {
                         context: "rizer_companion:ets_first_keys",
-                        got: describe_term(payload),
+                        reason: describe_term(payload),
                     })
                 }
                 other => Err(ReplyParseError::UnexpectedShape {

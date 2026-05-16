@@ -228,6 +228,19 @@ pub enum ReplyParseError {
     /// Wraps `GlobalError` from the `rizer-global` sans-io codec so the
     /// typed source is preserved and the caller can inspect or downcast.
     Global(GlobalError),
+    /// A companion or BIF reply carrying a documented `{error, Reason}`
+    /// payload.
+    ///
+    /// The `Reason` term is described (not embedded) to keep the error
+    /// small; the term itself is dropped after construction. Callers can
+    /// distinguish this from `UnexpectedShape` (malformed wire) because
+    /// here the reply was well-formed -- the remote end said it failed.
+    RemoteError {
+        /// Human-readable description of the call that returned the error.
+        context: &'static str,
+        /// A lightweight description of the `Reason` term.
+        reason: TermDescription,
+    },
 }
 
 impl fmt::Display for ReplyParseError {
@@ -244,6 +257,9 @@ impl fmt::Display for ReplyParseError {
             }
             Self::NetKernel(e) => write!(f, "net_kernel codec error: {e}"),
             Self::Global(e) => write!(f, "global codec error: {e}"),
+            Self::RemoteError { context, reason } => {
+                write!(f, "remote {context} returned {{error, {reason}}}")
+            }
         }
     }
 }
@@ -254,7 +270,9 @@ impl std::error::Error for ReplyParseError {
             Self::BadAtomConstruction { source } => Some(source),
             Self::NetKernel(e) => Some(e),
             Self::Global(e) => Some(e),
-            _ => None,
+            Self::UnexpectedShape { .. }
+            | Self::EncodingMismatch { .. }
+            | Self::RemoteError { .. } => None,
         }
     }
 }

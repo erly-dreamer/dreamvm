@@ -493,6 +493,11 @@ pub enum ReplyParseError {
     /// The `global` codec rejected the reply (typed inner
     /// preserved; source chain intact for downcast).
     Global(rizer_global::GlobalError),
+    /// A companion or BIF reply carrying a documented `{error, Reason}`
+    /// payload. The Reason is described (not embedded) to keep the error
+    /// small. Distinct from UnexpectedShape: the reply was well-formed;
+    /// the remote end said it failed.
+    RemoteError { context: &'static str, reason: TermDescription },
 }
 ```
 

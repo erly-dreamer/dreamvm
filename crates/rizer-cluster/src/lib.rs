@@ -535,15 +535,25 @@ impl<'a, A: Adapter> Session<'a, A> {
             match self.rpc.poll(id) {
                 Status::Ready(reply) => {
                     match reply {
-                        // A binary path means the module is loaded.
-                        rizer_etf::Term::Binary(_) => return Ok(()),
                         // `non_existing` atom: module not on peer.
                         rizer_etf::Term::Atom(ref a) if a.as_str() == "non_existing" => {
                             return Err(SessionError::Cluster(ClusterError::CompanionRequired {
                                 module,
                             }));
                         }
-                        // Also handle `{badrpc, ...}` gracefully.
+                        // Success: charlist path (STRING_EXT -> List of SmallInteger,
+                        // or LIST_EXT for paths > 65535 bytes -- both decode to the
+                        // same Term::List shape).
+                        // `cover_compiled` / `preloaded` atoms are also success: the
+                        // module is reachable, just not backed by a file path.
+                        // Nil (empty charlist) is accepted defensively.
+                        rizer_etf::Term::List { .. } | rizer_etf::Term::Nil => return Ok(()),
+                        rizer_etf::Term::Atom(ref a)
+                            if a.as_str() == "cover_compiled" || a.as_str() == "preloaded" =>
+                        {
+                            return Ok(());
+                        }
+                        // Anything else is a wire surprise.
                         other => {
                             return Err(SessionError::BadReply {
                                 reason: ReplyParseError::UnexpectedShape {
