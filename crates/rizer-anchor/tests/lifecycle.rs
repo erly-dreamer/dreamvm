@@ -23,6 +23,7 @@ use rizer_otp_harness::mock::{MockAdapter, atom_term, charlist, mock_rpc, ok_rep
 use rizer_symbols::{Atom, NodeName, Pid};
 
 use rizer_anchor::{Anchor, AnchorError, CleanupAction};
+use rizer_companion_beams::COMPANION_PROTOCOL_VSN;
 
 const TIMEOUT: Duration = Duration::from_millis(100);
 
@@ -44,8 +45,8 @@ fn install_replies(anchor_pid: Pid) -> Vec<Term> {
         charlist("27"),
         // code:load_binary -> {module, rizer_companion}
         Term::Tuple(vec![atom_term("module"), atom_term("rizer_companion")]),
-        // rizer_companion:version/0 -> 2
-        Term::SmallInteger(2),
+        // rizer_companion:version/0 -> COMPANION_PROTOCOL_VSN
+        Term::SmallInteger(COMPANION_PROTOCOL_VSN as u8),
         // rizer_companion:install_anchor/2 -> {ok, Pid}
         ok_reply(Term::Pid(anchor_pid)),
     ]

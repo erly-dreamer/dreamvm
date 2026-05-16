@@ -20,6 +20,7 @@ use rizer_otp_harness::mock::{MockAdapter, atom_term, charlist, mock_rpc, ok_rep
 use rizer_symbols::{Atom, NodeName, Pid};
 
 use rizer_anchor::{Anchor, AnchorError, CompanionError, OrphanState};
+use rizer_companion_beams::COMPANION_PROTOCOL_VSN;
 
 const TIMEOUT: Duration = Duration::from_millis(100);
 
@@ -138,7 +139,7 @@ fn install_with_peer_error_reply_surfaces_peer_error() {
     let replies = vec![
         charlist("27"),
         Term::Tuple(vec![atom_term("module"), atom_term("rizer_companion")]),
-        Term::SmallInteger(2),
+        Term::SmallInteger(COMPANION_PROTOCOL_VSN as u8),
         // install_anchor -> {error, noproc}
         Term::Tuple(vec![atom_term("error"), atom_term("noproc")]),
     ];
@@ -162,7 +163,7 @@ fn unexpected_reply_from_install_anchor_surfaces_unexpected_reply() {
     let replies = vec![
         charlist("27"),
         Term::Tuple(vec![atom_term("module"), atom_term("rizer_companion")]),
-        Term::SmallInteger(2),
+        Term::SmallInteger(COMPANION_PROTOCOL_VSN as u8),
         // unexpected: an atom instead of {ok, Pid} or {error, _}
         atom_term("wat"),
     ];
@@ -192,7 +193,7 @@ fn mid_install_disconnect_surfaces_orphaned_install_disconnect_fired() {
     let replies = vec![
         charlist("27"),
         Term::Tuple(vec![atom_term("module"), atom_term("rizer_companion")]),
-        Term::SmallInteger(2),
+        Term::SmallInteger(COMPANION_PROTOCOL_VSN as u8),
         // No 4th reply -- the adapter drops the channel after the 4th
         // send (install_anchor) and the next poll emits Closed.
     ];
@@ -226,7 +227,7 @@ fn mid_install_timeout_surfaces_orphaned_install_unknown() {
     let replies = vec![
         charlist("27"),
         Term::Tuple(vec![atom_term("module"), atom_term("rizer_companion")]),
-        Term::SmallInteger(2),
+        Term::SmallInteger(COMPANION_PROTOCOL_VSN as u8),
         // No reply for install_anchor -> timeout fires
     ];
     let (adapter, _sent) = MockAdapter::new(replies);
@@ -258,7 +259,7 @@ fn install_bad_action_reply_surfaces_invalid_action() {
     let replies = vec![
         charlist("27"),
         Term::Tuple(vec![atom_term("module"), atom_term("rizer_companion")]),
-        Term::SmallInteger(2),
+        Term::SmallInteger(COMPANION_PROTOCOL_VSN as u8),
         Term::Tuple(vec![atom_term("error"), bad_action_reason]),
     ];
     let (adapter, _sent) = MockAdapter::new(replies);
@@ -286,7 +287,7 @@ fn ping_noproc_surfaces_peer_error() {
     let replies = vec![
         charlist("27"),
         Term::Tuple(vec![atom_term("module"), atom_term("rizer_companion")]),
-        Term::SmallInteger(2),
+        Term::SmallInteger(COMPANION_PROTOCOL_VSN as u8),
         ok_reply(Term::Pid(pid.clone())),
         // ping -> {error, noproc}
         Term::Tuple(vec![atom_term("error"), atom_term("noproc")]),
@@ -315,7 +316,7 @@ fn update_timeout_surfaces_peer_error() {
     let replies = vec![
         charlist("27"),
         Term::Tuple(vec![atom_term("module"), atom_term("rizer_companion")]),
-        Term::SmallInteger(2),
+        Term::SmallInteger(COMPANION_PROTOCOL_VSN as u8),
         ok_reply(Term::Pid(pid)),
         Term::Tuple(vec![atom_term("error"), atom_term("timeout")]),
     ];
