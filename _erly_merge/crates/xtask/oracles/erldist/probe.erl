@@ -505,8 +505,34 @@ encode_send_challenge(Flags, Challenge, Creation, Name) ->
 
 %% Read one 4-byte-prefixed distribution frame.
 %% Returns {<<>>, RawWireBytes} -- probe sends nothing for passive recv.
+%%
+%% This is the "required" variant: the frame MUST arrive within the
+%% timeout. Halt loudly with a clear error if it does not, rather than
+%% returning empty bytes that the caller appends to FromPeer silently
+%% (which makes the rust-side oracle test fail later with a confusing
+%% "frame not found" panic rather than naming the probe-side cause).
+%% See `capture_check/3` in `oracles/rpc/probe.erl` for the parallel
+%% pattern that gates predicate-based recv loops.
+%%
+%% Use recv_dist_frame_timeout/2 directly when the recv is genuinely
+%% optional (post-handshake trailing-frame captures that may legitimately
+%% time out).
 recv_dist_frame(Sock) ->
-    recv_dist_frame_timeout(Sock, ?FRAME_TIMEOUT_MS).
+    case recv_dist_frame_timeout(Sock, ?FRAME_TIMEOUT_MS) of
+        {<<>>, <<>>} ->
+            io:format(
+                standard_error,
+                "ERROR: probe required-frame recv timed out after ~p ms. "
+                "The frame the current scenario expects did not arrive. "
+                "Bytes written would be incomplete; halting to surface "
+                "the probe-side cause rather than let the rust-side "
+                "oracle test panic with a vague \"frame not found\".~n",
+                [?FRAME_TIMEOUT_MS]
+            ),
+            halt(3);
+        Frame ->
+            Frame
+    end.
 
 recv_dist_frame_timeout(Sock, Timeout) ->
     case gen_tcp:recv(Sock, 4, Timeout) of
