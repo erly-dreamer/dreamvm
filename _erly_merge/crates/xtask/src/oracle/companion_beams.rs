@@ -9,13 +9,17 @@
 //! asserts byte-equality against the committed blobs (drift gate).
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+
+use md5::{Digest, Md5};
 
 use super::shared::xtask_dir;
 
 const COMPANION_SRC_REL: &str = "../rizer-companion-beams/companion/rizer_companion.erl";
 const BEAMS_DIR_REL: &str = "../rizer-companion-beams/beams";
+const MISE_TOML_REL: &str = "../../mise.toml";
+const CACHE_FILE_REL: &str = "../../target/xtask-cache/check-companion-beams.digest";
 
 /// Expected wire-protocol version of the companion. Must equal
 /// `rizer_companion_beams::COMPANION_PROTOCOL_VSN` and the
@@ -107,6 +111,14 @@ pub fn gen_companion_beams() -> Result<(), String> {
 /// Re-compile every matrix row into a temp dir and byte-compare against
 /// the committed `.beam` files.  Fails if any differ.  Also re-asserts the
 /// vsn attribute on each generated blob.
+///
+/// Cached on the digest of (`.erl` source, every committed `.beam`,
+/// `mise.toml`). When the digest matches the previous successful run
+/// stored under `target/xtask-cache/`, the per-OTP `erlc` invocations
+/// are skipped -- nothing depends on a fresh compile when none of the
+/// inputs changed. The cache is invalidated automatically when any
+/// input or any matrix row changes; deleting the cache file forces a
+/// rerun.
 pub fn check_companion_beams() -> Result<(), String> {
     let dir = xtask_dir();
     let src = dir.join(COMPANION_SRC_REL);
@@ -114,6 +126,17 @@ pub fn check_companion_beams() -> Result<(), String> {
 
     if !src.exists() {
         return Err(format!("companion source not found: {}", src.display()));
+    }
+
+    let cache_path = dir.join(CACHE_FILE_REL);
+    let current_digest = compute_inputs_digest(&dir, &src, &beams_dir)?;
+    if let Some(cached) = read_cached_digest(&cache_path)
+        && cached == current_digest
+    {
+        for &(major, alias) in MATRIX {
+            eprintln!("check-companion-beams: OTP {major} ({alias}) ok (cached)");
+        }
+        return Ok(());
     }
 
     for &(major, alias) in MATRIX {
@@ -178,7 +201,54 @@ pub fn check_companion_beams() -> Result<(), String> {
         eprintln!("check-companion-beams: OTP {major} ({alias}) ok");
     }
 
+    write_cached_digest(&cache_path, &current_digest)?;
     Ok(())
+}
+
+/// Hash every input that the `check-companion-beams` result depends on:
+/// the `.erl` source, every committed `.beam` blob in the matrix, and
+/// the workspace `mise.toml` (pin changes invalidate the cache because
+/// erlc output is OTP-major-specific).
+fn compute_inputs_digest(xtask_dir: &Path, src: &Path, beams_dir: &Path) -> Result<String, String> {
+    let mut hasher = Md5::new();
+
+    let src_bytes =
+        fs::read(src).map_err(|e| format!("hashing companion source {}: {e}", src.display()))?;
+    hasher.update(b"src:");
+    hasher.update(&src_bytes);
+
+    for &(major, _alias) in MATRIX {
+        let beam_path = beams_dir.join(format!("rizer_companion_otp{major}.beam"));
+        let bytes = fs::read(&beam_path)
+            .map_err(|e| format!("hashing committed .beam {}: {e}", beam_path.display()))?;
+        hasher.update(format!("beam{major}:").as_bytes());
+        hasher.update(&bytes);
+    }
+
+    let mise_path = xtask_dir.join(MISE_TOML_REL);
+    let mise_bytes = fs::read(&mise_path)
+        .map_err(|e| format!("hashing mise.toml {}: {e}", mise_path.display()))?;
+    hasher.update(b"mise:");
+    hasher.update(&mise_bytes);
+
+    let digest = hasher.finalize();
+    Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn read_cached_digest(cache_path: &Path) -> Option<String> {
+    fs::read_to_string(cache_path)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn write_cached_digest(cache_path: &Path, digest: &str) -> Result<(), String> {
+    if let Some(parent) = cache_path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("creating cache dir {}: {e}", parent.display()))?;
+    }
+    fs::write(cache_path, digest)
+        .map_err(|e| format!("writing cache file {}: {e}", cache_path.display()))
 }
 
 // ---------------------------------------------------------------------------
