@@ -917,6 +917,40 @@ pub enum NodeError {
 pub use rizer_erldist_tls_blocking::TlsServerConfig;
 ```
 
+### Hosting client-state machines
+
+Per ADR 0022, every client-style crate that synthesises caller
+identity (today `rizer-rpc`; tomorrow phase-9.5 `-live`
+wrappers that own initiator-side state machines) ships two
+constructors:
+
+- A **standalone** constructor that fabricates a `self_pid` --
+  used when the consumer has no `Node`.
+- A **Node-bound** constructor (typically `XLive::with_node` or
+  `Rpc::with_node`) that borrows a real local pid from a
+  hosting Node and binds the client state machine to it.
+
+The Node-bound side calls `Node::allocate_client_pid` (or an
+equivalent registry primitive) to get a freshly-allocated pid
+with a fresh `Mailbox`. The returned pid is registered with the
+process registry, so peer-side `process_info(Pid, ...)` over
+RPC sees a real live entry; replies addressed at that pid land
+in the mailbox; IO traffic addressed at the same pid (via
+`group_leader: self_pid` on the wire) also lands in the same
+mailbox. When the client state machine is dropped, the Node
+unregisters the pid -- the registry treats client-allocated
+pids the same way it treats consumer-subscribed pids on the
+lifecycle axis.
+
+The hosting design lets `block_call`'s default `Gleader: self_pid`
+be honest under the Node-bound path: the pid is real, the
+mailbox is real, IO arrives as messages. The standalone path
+keeps the no-op-fallback shape covered in
+`docs/by-design.md` -- the rpc Gleader points at a fabricated
+pid that nobody listens on. Both shapes are valid; the
+constructor chosen by the consumer determines which one
+applies.
+
 ### Internal subsystems
 
 The scope doc declares which subsystems exist; their internals
@@ -930,7 +964,11 @@ single-commit buildout. The seven subsystems are:
    a thread-local-style monotonic counter producing
    three-`Uint32`-word references via
    `rizer_symbols::Ref::new(node, creation, &[u32; 3])`. Both
-   live under the `Node` mutably; allocations are O(1).
+   live under the `Node` mutably; allocations are O(1). The
+   registry exposes `allocate_client_pid()` so client-style
+   crates (e.g. `rizer-rpc::Rpc::with_node`) can borrow a real
+   local pid with a fresh `Mailbox` -- the Node-bound half of
+   the ADR 0022 two-constructor pattern.
 
 2. **Mailbox manager.** Per-pid `VecDeque<MailboxEvent>` plus a
    wakeup signal. `Node::subscribe(pid)` hands the consumer a

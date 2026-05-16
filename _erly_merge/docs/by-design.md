@@ -903,9 +903,10 @@ server. `rizer-rpc::Rpc::block_call` defaults to `self_pid`
 instead. Why the divergence?
 
 **Answer.** Deliberate, follows from the synthesised-local-pid
-posture. The state machine has no real local process to serve as
-a group leader; it fabricates a `Pid` once at `Rpc::new` time
-(see `rizer-rpc.md` Notes on design choices). That pid never
+posture in the **standalone** constructor (`Rpc::new`). The state
+machine has no real local process to serve as a group leader; it
+fabricates a `Pid` once at construction time (see `rizer-rpc.md`
+Identity sources / Notes on design choices). That pid never
 receives mail. Setting it as the Gleader is the honest no-op
 shape: remote `io:format` output is sent to a pid that nobody is
 listening on, and silently discarded. Reusing OTP's real
@@ -919,3 +920,16 @@ arranged to consume IO. The `call` / `call_with_gleader` and
 keep the default honest while letting the rare IO-routing case
 opt in. Documented in `docs/crates/rizer-rpc.md` Scope (under
 `block_call`).
+
+**The Node-bound path resolves the divergence honestly.** Per
+ADR 0022, consumers running a `rizer_node::Node` use the
+`Rpc::with_node` constructor instead of `Rpc::new`; the rpc state
+machine then borrows a real local pid from the Node's
+`ProcessRegistry`, and the consumer gets that pid back as a
+handle to a real `Mailbox`. With that constructor, `block_call`'s
+default of `self_pid` for the Gleader slot is no longer a lie --
+it is the rpc client's *own* pid, which has a real mailbox the
+consumer can `recv` on. Remote `io:format` output arrives as
+messages the consumer can process. The no-op fallback documented
+above applies only to the standalone shape; the Node-bound shape
+is OTP-honest by construction.

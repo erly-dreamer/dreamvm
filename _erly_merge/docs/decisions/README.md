@@ -106,6 +106,13 @@ one that links the old.
   live on the enum and return `impl Display + '_` wrappers; per-call
   `local_node` for Pid / Port / Ref; term depth cap 10; foundation
   types unchanged.
+- [0022](0022-client-crate-identity-fabricated-vs-node-bound.md) --
+  Client-style crates that synthesise caller identity expose two
+  constructors: standalone (fabricates pid; current shape) and
+  Node-bound (borrows a real pid from a hosting `rizer-node`'s
+  `ProcessRegistry`). The split lets Mode-A initiator-only consumers
+  stay cheap while Mode-B/C node-hosted consumers get honest reply
+  routing and IO Gleader semantics.
 
 ## Format
 
