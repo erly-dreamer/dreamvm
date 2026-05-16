@@ -27,6 +27,33 @@ lives in our code (or "N/A: documented only").
 
 ## Trace events and tracing
 
+### `eprof:analyze/2` and `fprof:profile/1` hang on `-noshell` peer nodes
+
+- **Audit:** are you about to invoke `eprof:analyze` or `fprof:profile`
+  over RPC against a peer started with `-noshell`? Have you redirected
+  the eprof/fprof server's `group_leader` to a sink first?
+- **What bit us:** `eprof:analyze/2`'s `print_bp_mfa` calls
+  `io:format(Format, Strings)` *twice* per row -- once to the
+  user-supplied `Fd`, once to the default `group_leader`
+  (`eprof.erl:790-791`). On a node started with `-noshell` the
+  default `group_leader` exists (`user_drv` is initialised) but has
+  no shell behind it; the second `io:format` blocks forever. The
+  client-side RPC times out (~30s+) without ever getting a reply.
+  `fprof:profile/1` exhibits the same shape. Empirically: `n=0`
+  call_time entries returns `nothing_to_analyze` in microseconds;
+  any `n>0` hangs regardless of how narrow the trace pattern is.
+- **Mitigation:** N/A: documented only. The realotp tests for
+  `rizer-eprof-live::manual_named_profiling_observes_workload` and
+  the three `rizer-fprof-live` realotp tests stay `#[ignore]`-gated
+  with this reason. A workaround is feasible (redirect the eprof
+  gen_server's `group_leader` to a temporary sink before calling
+  analyze, restore on completion) but adds complexity to the live
+  wrapper; we are tracking it as an open question in
+  `docs/crates/rizer-eprof-live.md`.
+- **Filed upstream?** Not yet; should be -- the second `io:format`
+  in `print_bp_mfa` is strictly redundant once an explicit `Fd` is
+  provided. `docs/upstream-issues.md` candidate.
+
 ### `link` / `unlink` tag fires for both pid-target and port-target; tracee type is a second discriminator
 
 - **Audit:** when handling `link` / `unlink` / `getting_linked` / `getting_unlinked`

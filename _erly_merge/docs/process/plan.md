@@ -41,36 +41,37 @@ isolation. See `docs/crates/rizer-cluster-fanout.md` scope doc.
 
 ## Last completed
 
-**`OtpFixture::connect_live_with_retry` + 12-crate conversion.**
-Retires the cross-cutting fresh-connection NodeDown flake that gated
-the bulk of the `-live` realotp tests after the prior sweep
-un-`#[ignore]`'d them. New harness API: `connect_live_with_retry<L,
-C, S>` plus a public `SentinelStep::{Ready, Transient, Fatal}` enum.
-The helper builds the live via the caller's `connect` closure, fires
-a caller-supplied sentinel RPC, and on `Transient` reconnects until
-`Ready` or budget. The returned live has already round-tripped one
-RPC against the peer, so the test's first real call is no longer
-its first call.
+**Probe + Pattern + ClusterLive design + test-discipline.** Four
+threads in one stretch:
 
-Converted `connect_to_fixture` helpers across 12 `-live` crates plus
-the harness-using cluster and anchor tests (each with an
-appropriate read-only sentinel: `info`, `available`, `nodename`,
-`registered_names`, `which_groups`, `list_processes`,
-`which_children(kernel_sup)`, `schedulers_online`,
-`which_applications`, `analyse`, `carriers`, plus a
-Session-over-borrow `net_kernel_state` sentinel for the cluster
-codec / first-keys tests and a raw `erlang:node/0` sentinel for
-anchor). Dropped the matching `#[ignore]` gates.
+1. `TraceLive::probe()` -- zero-side-effect `erlang:node/0` round-trip,
+   matching the convention adopted across the -live family. Three
+   trace-live realotp tests un-gated under `connect_live_with_retry`
+   with `probe` as sentinel.
 
-Tests still gated, with refined per-test reasons: trace-live (3
-tests, no read-only sentinel available on `TraceLive` today);
-sys-live (test asserts `log(_, Get)` shape that observed OTP 28
-doesn't match against code_server -- not a connection bug);
-eprof / fprof realotp (Pattern restriction, separate axis);
-instrument-live `allocations_and_carriers_default_options`
-(+Mim flag); explorer + erldist-blocking (hand-rolled erl spawn
-that predates OtpFixture, still needs porting). Preflight green
-end-to-end.
+2. `EprofPattern` + `EprofScope` reshape: `Empty | Named | AllProcesses`
+   variants (the previous misleading `All` becomes accurately-named
+   `Empty`); new `EprofPattern` with `ANY` / `module` /
+   `module_function` / `mfa` constructors routing through
+   `eprof:start_profiling/2`. Two of four eprof realotp tests un-gated.
+   Investigating the residual hangs surfaced a separate upstream
+   blocker -- `eprof:analyze/2` and `fprof:profile/1` double-write
+   to the default group_leader, which hangs on `-noshell` peers;
+   documented as a new open question + `upstream-footguns.md` entry.
+   One eprof + three fprof tests stay gated with that specific reason.
+
+3. `rizer-cluster-live` scope doc (Status: anticipated, layer 7).
+   An ADR-0017-style owning -live wrapper over `Session`, retiring
+   the (DistConnection, Rpc) tuple shape that cluster's realotp +
+   rizer-explorer ad-hoc today. Implementation queued; design
+   captured so the next consumer driving the need can land it
+   cleanly.
+
+4. `docs/stewardship/test-discipline.md` addendum: removing an
+   `#[ignore]` is the moment to treat the test as fresh code, since
+   the prior gate-reason often hid other reasons that were silently
+   true. Cites three documented examples already in the tree.
+
 
 ## Up next
 
@@ -245,19 +246,30 @@ runs.
   converted to the new pattern; their `#[ignore]` gates are removed. The
   three remaining tests gated with NodeDown-class reasons fail for
   different shapes -- TraceLive has no read-only sentinel today.*
-- **eprof / fprof Pattern restriction.** `EprofScope::All`
-  encodes `start_profiling([])` -- empty rootset, traces zero
-  processes -- despite the now-corrected docs in `scope.rs`.
-  Beyond the naming, eprof's default `{'_','_','_'}` trace
-  pattern makes `profile_stop` and `analyze` iterate every
-  loaded module's MFAs on the peer; 5-minute timeouts are not
-  enough on a fully-loaded real OTP node. Three eprof + three
-  fprof realotp tests gated as a result. Fix shape: add a
-  Pattern parameter / variant (or a dedicated `AllProcesses`
-  variant for the rootset side) so callers can scope tracing
-  to a single module like `rex` or `code_server`. Routes
-  through `eprof:start_profiling/2`. Detail in
-  `docs/crates/rizer-eprof-live.md` open question 4.
+- ~~**eprof / fprof Pattern restriction.**~~ *Partially resolved.*
+  `EprofPattern` + `EprofScope::{Empty, Named, AllProcesses}`
+  shipped; two of four eprof realotp tests un-gated under restricted
+  patterns. Investigating the remaining hangs surfaced a different
+  upstream blocker: `eprof:analyze/2` and `fprof:profile/1` call
+  `io:format(Format, Strings)` to the default group_leader on top
+  of the user-supplied Fd, which hangs on `-noshell` peer nodes.
+  Now tracked as a new open question (below) and a
+  `docs/upstream-footguns.md` entry. One eprof + three fprof
+  realotp tests remain gated with that specific reason.
+- **`io:format` dual-write hang in eprof / fprof on -noshell peers.**
+  `eprof:analyze/2`'s `print_bp_mfa` writes each row twice -- once
+  to the explicit Fd, once to the default group_leader
+  (`eprof.erl:790-791`). On a `-noshell` node the second write
+  hangs (user_drv exists but has no shell behind it). Same shape
+  in `fprof:profile/1`. Verified empirically: `n=0` call_time
+  entries returns `nothing_to_analyze` in microseconds; any `n>0`
+  hits the 30s+ client timeout regardless of trace pattern.
+  Resolution paths: (a) file upstream, ask OTP to drop the
+  redundant io:format; (b) workaround in the -live wrappers --
+  redirect the eprof gen_server's group_leader to a sink process
+  before calling analyze. Documented in
+  `docs/crates/rizer-eprof-live.md` open question 5 and
+  `docs/upstream-footguns.md`.
 - **rizer-explorer + rizer-erldist-blocking realotp use a
   hand-rolled erl spawn + `thread::sleep(500ms)`.** Both
   predate `OtpFixture` and still gate readiness on a fixed

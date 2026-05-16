@@ -383,28 +383,37 @@ no async-std, no salsa, no logging. `Send`; not `Sync`.
    scope was wrong or the window was too short. An `Ok(None)` shape
    would let consumers distinguish "error" from "valid but empty".
    Revisit if consumers surface the distinction as actionable.
-4. **Pattern restriction (blocks the realotp tests).** `EprofScope` only
-   carries the rootset; the crate always calls `eprof:start_profiling/1`
-   which defaults the pattern to `{'_','_','_'}`. On a real OTP node
-   with hundreds of loaded modules eprof's `profile_stop` runs
-   `collect_bpd` over every MFA, and `analyze/2` walks the resulting
-   table -- combined these exceed any reasonable client-side per-call
-   budget (5 minutes wasn't enough in measurement; tests gated as
-   `#[ignore]`). Likewise, `EprofScope::All` encodes the literal
-   empty-rootset call, which traces *zero* processes (see `scope.rs`).
-   Two related design moves are needed:
-   - Add a `pattern: Option<TracePattern>` (or a dedicated `EprofScope`
-     variant) so callers can scope tracing to a single module / family
-     such as `{rex, '_', '_'}`. This routes through
-     `eprof:start_profiling/2`.
-   - Either rename `EprofScope::All` or replace it with an `AllProcesses`
-     variant that peer-side-expands `erlang:processes/0` into a real
-     rootset; the current name promises a behaviour OTP doesn't provide.
-   Both changes are additive but they reshape the public API, so they
-   want to land together in a follow-on chunk. The realotp tests are
-   already written against `Workload`/`Manual` helpers in
-   `tests/realotp.rs` and will start passing once the pattern restriction
-   lands -- they're gated, not deleted, for that reason.
+4. ~~**Pattern restriction (blocks the realotp tests).**~~ *Partially
+   resolved.* `EprofPattern` ships with `ANY` / `module` /
+   `module_function` / `mfa` constructors and routes through
+   `eprof:start_profiling/2`. `EprofScope::All` was renamed to `Empty`
+   (matches its literal empty-rootset semantics) and `AllProcesses`
+   was added for the peer-side-expanded "every process" case. Two of
+   four realotp tests passed under restricted patterns and are
+   un-`#[ignore]`'d.
+5. **`io:format` dual-write hang on -noshell node (blocks 1 eprof
+   test + 3 fprof tests).** `eprof:analyze/2`'s `print_bp_mfa` calls
+   `io:format(Format, Strings)` *twice* per row -- once to the
+   user-supplied Fd, once to the default group_leader (`eprof.erl`
+   lines 790-791). When `n > 0` call_time entries exist, the second
+   write blocks indefinitely on a node started with `-noshell` (the
+   default for `OtpFixture` peers): user_drv exists but has no shell,
+   and io:format to the default group_leader hangs. fprof has the
+   same pattern in `profile/1`. Verified empirically: with `n=0`
+   eprof:analyze returns `nothing_to_analyze` in 226us; with `n>0`
+   it hits the client's 30s timeout regardless of how narrow the
+   trace pattern is. Two paths forward, neither trivial:
+   - File an upstream OTP issue / patch (drop the second
+     `io:format(Format, Strings)` -- it's strictly redundant when an
+     explicit Fd is provided).
+   - Workaround: before calling analyze, redirect the eprof
+     gen_server's group_leader to a sink process (e.g. spawn
+     `fun() -> receive _ -> ok end end` and `group_leader(Sink,
+     EprofPid)`). Restore on completion.
+   Until either lands, `manual_named_profiling_observes_workload` and
+   the three fprof realotp tests stay gated with the specific reason.
+   This is a real upstream finding; worth a `docs/upstream-footguns.md`
+   entry as well.
 
 ## Notes on design choices
 
