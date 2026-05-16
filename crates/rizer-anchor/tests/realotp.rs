@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use rizer_erldist_blocking::DistConnection;
 use rizer_etf::Term;
-use rizer_otp_harness::{OtpFixture, OtpNodeSpec, epmd_available, erl_available};
+use rizer_otp_harness::{OtpFixture, OtpNodeSpec, epmd_available, erl_available, try_with_retry};
 use rizer_rpc::{LocalCaller, Rpc, Status};
 use rizer_symbols::{Atom, NodeName};
 
@@ -77,31 +77,34 @@ fn connect_to_fixture(fixture: &OtpFixture, local_short_name: &str) -> (DistConn
 
 /// Run a single RPC over an existing `DistConnection` / `Rpc` pair and
 /// return the reply term. Used for probe calls after reconnect.
+///
+/// Returns `Err("...")` for transient failures (channel went down
+/// mid-RPC) so callers can retry via `try_with_retry`.
 fn run_rpc_call(
     conn: &mut DistConnection,
     rpc: &mut Rpc,
     module: Atom,
     function: Atom,
     args: Term,
-) -> Term {
+) -> Result<Term, String> {
     let (pending_id, msg) = rpc.call(module, function, args);
-    DistConnection::send(conn, msg).expect("probe send");
+    DistConnection::send(conn, msg).map_err(|e| format!("probe send: {e}"))?;
     let deadline = std::time::Instant::now() + TIMEOUT;
     loop {
         let now = std::time::Instant::now();
         if now >= deadline {
-            panic!("probe RPC timed out");
+            return Err("probe RPC timed out".into());
         }
         let remaining = deadline.saturating_duration_since(now);
         let events = DistConnection::poll(conn, remaining.min(Duration::from_millis(200)))
-            .expect("probe poll");
+            .map_err(|e| format!("probe poll: {e}"))?;
         for ev in &events {
             rpc.on_event(ev);
         }
         match rpc.poll(pending_id) {
-            Status::Ready(reply) => return reply,
+            Status::Ready(reply) => return Ok(reply),
             Status::Pending => continue,
-            Status::Unknown => panic!("probe RPC unknown -- connection dropped"),
+            Status::Unknown => return Err("probe RPC unknown -- connection dropped".into()),
         }
     }
 }
@@ -122,37 +125,25 @@ fn proper_list(elems: Vec<Term>) -> Term {
 /// by calling `ets:info(TableName)`. Returns `true` if the table exists
 /// (reply is not `undefined`).
 ///
-/// The probe uses a fresh dist connection, distinct from any the test
-/// has already opened and dropped. Immediately after the previous
+/// Wraps connect + probe in `try_with_retry`: immediately after a prior
 /// connection's teardown the new connect can briefly race with the
-/// node's net_kernel cleanup of the old peer entry (Status::Unknown on
-/// the first probe RPC). Wrap the probe in a short retry loop so the
-/// post-condition check is robust to that transient -- the assertion
-/// the test cares about (`exists` vs `not exists`) is a steady-state
-/// fact, not a timing claim about the dist channel.
+/// node's net_kernel cleanup of the old peer entry, surfacing as
+/// `Status::Unknown` on the probe RPC. The harness helper handles the
+/// transient classifier + retry budget uniformly across realotp tests.
 fn ets_table_exists(fixture: &OtpFixture, table_name: Atom) -> bool {
     let probe_short_name = format!("etsprobe{}", rand_suffix());
-    let mut last_panic: Option<String> = None;
-    for attempt in 0..5 {
-        if attempt > 0 {
-            std::thread::sleep(Duration::from_millis(300));
-        }
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let reply = try_with_retry(
+        5,
+        Duration::from_millis(300),
+        |_e: &String| true, // every probe-side error is a transient worth retrying
+        || {
             let (mut conn, mut rpc) = connect_to_fixture(fixture, &probe_short_name);
             let args = proper_list(vec![Term::Atom(table_name.clone())]);
             run_rpc_call(&mut conn, &mut rpc, atom("ets"), atom("info"), args)
-        }));
-        match result {
-            Ok(reply) => return !matches!(&reply, Term::Atom(a) if a.as_str() == "undefined"),
-            Err(e) => {
-                last_panic = Some(format!("{e:?}"));
-            }
-        }
-    }
-    panic!(
-        "ets probe failed after 5 attempts; last error: {}",
-        last_panic.unwrap_or_else(|| "unknown".into())
-    );
+        },
+    )
+    .unwrap_or_else(|e| panic!("ets probe failed after retries: {e}"));
+    !matches!(&reply, Term::Atom(a) if a.as_str() == "undefined")
 }
 
 /// Tiny per-attempt suffix so each probe uses a distinct local short
@@ -206,34 +197,31 @@ fn delete_ets_table_fires_on_disconnect() {
     // during install -- the prior probe's TCP teardown can briefly race
     // with the new connect's handshake on the peer side. Steady-state
     // install is what the crate documents; the test retries past the
-    // transient.
-    for attempt in 0..5 {
-        if attempt > 0 {
-            std::thread::sleep(Duration::from_millis(300));
-        }
-        let (mut conn, mut rpc) = connect_to_fixture(&fixture, "anchorclient1");
-        let local_node = NodeName::parse("anchorclient1@127.0.0.1").unwrap();
-        match Anchor::install(
-            &mut rpc,
-            &mut conn,
-            local_node,
-            vec![CleanupAction::DeleteEtsTable(table_name.clone())],
-            TIMEOUT,
-        ) {
-            Ok(_anchor) => {
-                eprintln!(
-                    "anchor installed (attempt {}), dropping connection",
-                    attempt + 1
-                );
-                break;
-            }
-            Err(e) if attempt < 4 => {
-                eprintln!("Anchor::install transient (attempt {}): {e}", attempt + 1);
-                continue;
-            }
-            Err(e) => panic!("Anchor::install after 5 attempts: {e}"),
-        }
-    }
+    // transient via the shared `try_with_retry` helper.
+    try_with_retry(
+        5,
+        Duration::from_millis(300),
+        |e: &rizer_anchor::AnchorError<rizer_erldist_blocking::DistBlockingError>| {
+            matches!(e, rizer_anchor::AnchorError::Rpc(_))
+        },
+        || {
+            let (mut conn, mut rpc) = connect_to_fixture(&fixture, "anchorclient1");
+            let local_node = NodeName::parse("anchorclient1@127.0.0.1").unwrap();
+            let _anchor = Anchor::install(
+                &mut rpc,
+                &mut conn,
+                local_node,
+                vec![CleanupAction::DeleteEtsTable(table_name.clone())],
+                TIMEOUT,
+            )?;
+            // Anchor + conn drop at end of closure: scenario 1 wants
+            // the channel to close so the peer-side {nodedown, _}
+            // fires and runs the registered cleanup actions.
+            Ok(())
+        },
+    )
+    .unwrap_or_else(|e| panic!("Anchor::install after retries: {e}"));
+    eprintln!("anchor installed, dropping connection");
 
     // Give the peer-side anchor time to detect the disconnect and run cleanup.
     // OTP's monitor_node fires essentially immediately on orderly shutdown;
@@ -277,35 +265,29 @@ fn explicit_cleanup_now_runs_synchronously() {
 
     // Connect + install + cleanup_now, with install retried past the
     // transient post-probe handshake race (see scenario 1).
-    'outer: for attempt in 0..5 {
-        if attempt > 0 {
-            std::thread::sleep(Duration::from_millis(300));
-        }
-        let (mut conn, mut rpc) = connect_to_fixture(&fixture, "anchorclient2");
-        let local_node = NodeName::parse("anchorclient2@127.0.0.1").unwrap();
-        match Anchor::install(
-            &mut rpc,
-            &mut conn,
-            local_node,
-            vec![CleanupAction::DeleteEtsTable(table_name.clone())],
-            TIMEOUT,
-        ) {
-            Ok(anchor) => {
-                eprintln!(
-                    "anchor installed (attempt {}), calling cleanup_now",
-                    attempt + 1
-                );
-                anchor.cleanup_now(TIMEOUT).expect("cleanup_now");
-                eprintln!("cleanup_now returned Ok(())");
-                break 'outer;
-            }
-            Err(e) if attempt < 4 => {
-                eprintln!("Anchor::install transient (attempt {}): {e}", attempt + 1);
-                continue;
-            }
-            Err(e) => panic!("Anchor::install after 5 attempts: {e}"),
-        }
-    }
+    try_with_retry(
+        5,
+        Duration::from_millis(300),
+        |e: &rizer_anchor::AnchorError<rizer_erldist_blocking::DistBlockingError>| {
+            matches!(e, rizer_anchor::AnchorError::Rpc(_))
+        },
+        || {
+            let (mut conn, mut rpc) = connect_to_fixture(&fixture, "anchorclient2");
+            let local_node = NodeName::parse("anchorclient2@127.0.0.1").unwrap();
+            let anchor = Anchor::install(
+                &mut rpc,
+                &mut conn,
+                local_node,
+                vec![CleanupAction::DeleteEtsTable(table_name.clone())],
+                TIMEOUT,
+            )?;
+            eprintln!("anchor installed, calling cleanup_now");
+            anchor.cleanup_now(TIMEOUT)?;
+            eprintln!("cleanup_now returned Ok(())");
+            Ok(())
+        },
+    )
+    .unwrap_or_else(|e| panic!("Anchor::install + cleanup_now after retries: {e}"));
 
     // Give the dist connection time to fully close before reconnecting.
     // A small sleep avoids the transient case where the OTP node is still

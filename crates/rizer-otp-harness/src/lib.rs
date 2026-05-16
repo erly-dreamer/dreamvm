@@ -428,3 +428,48 @@ pub fn poll_until<T>(
         thread::sleep(Duration::from_millis(50));
     }
 }
+
+/// Retry a fallible operation a fixed number of times with a delay
+/// between attempts. The classifier decides which errors are
+/// retry-worthy.
+///
+/// Designed for the recurring "fresh dist connect + first RPC
+/// transiently fails because the peer's net_kernel is still cleaning
+/// up the previous connection" race that surfaces in realotp tests as
+/// the consumer's `Rpc(Unknown)` / `NodeDown` error variant. The
+/// classifier returns `true` for transients we want to retry past;
+/// any other error short-circuits as `Err`. Two data points so far:
+/// `rizer-anchor`'s install (multi-RPC install on a fresh connection)
+/// and the ets-table-existence probe (single RPC on a fresh
+/// connection); both surface the same race differently because the
+/// crate-specific error types wrap it differently.
+///
+/// `delay` is applied before every attempt after the first. Returns
+/// the final error if all attempts fail; returns the success value
+/// on the first attempt that succeeds.
+pub fn try_with_retry<T, E, F, C>(
+    attempts: u32,
+    delay: Duration,
+    classifier: C,
+    mut op: F,
+) -> Result<T, E>
+where
+    F: FnMut() -> Result<T, E>,
+    C: Fn(&E) -> bool,
+{
+    let attempts = attempts.max(1);
+    let mut last_err: Option<E> = None;
+    for attempt in 0..attempts {
+        if attempt > 0 {
+            thread::sleep(delay);
+        }
+        match op() {
+            Ok(t) => return Ok(t),
+            Err(e) if attempt + 1 < attempts && classifier(&e) => {
+                last_err = Some(e);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last_err.expect("attempts >= 1 guarantees at least one error if we reached here"))
+}
