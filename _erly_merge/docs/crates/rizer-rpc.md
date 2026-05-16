@@ -405,9 +405,13 @@ Rpc {
     pending: HashMap<PendingId, PendingEntry>,
     alias_index: HashMap<Reference, PendingId>,
     spawn_index: HashMap<Reference, PendingId>,  // erpc request_id -> pending
-    result_ref_index: HashMap<Reference, PendingId>, // erpc result_ref -> pending
     spawn_negotiated: bool,                       // DFLAG_SPAWN from handshake
 }
+// erpc `result_ref` is stored on the AwaitingSpawn / AwaitingExecute
+// pending entry (validated against the embedded ref in the monitor-exit
+// reason). No reverse index is kept -- the spawn_index already routes
+// inbound events to the pending, and the stored result_ref is then
+// validated O(1) from the entry.
 
 enum PendingEntry {
     // Legacy gen_server / rex path.

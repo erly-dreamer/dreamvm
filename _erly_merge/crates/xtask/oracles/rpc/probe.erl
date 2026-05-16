@@ -168,7 +168,8 @@ run_scenario("rpc_call", Host, Cookie, Module, Function, Args) ->
            " timer:sleep(500)",
     with_listener(Host, Cookie, Eval, fun(Sock) ->
         {ToPeer0, FromPeer0} = do_handshake(Sock, Cookie),
-        {AllFrames, _} = recv_until_rex(Sock, <<>>, 10),
+        {AllFrames, Found} = recv_until_rex(Sock, <<>>, 10),
+        capture_check(Found, "rpc_call", "REG_SEND to rex"),
         {ToPeer0, <<FromPeer0/binary, AllFrames/binary>>}
     end);
 
@@ -192,7 +193,8 @@ run_scenario("rpc_cast", Host, Cookie, Module, Function, Args) ->
            " timer:sleep(500)",
     with_listener(Host, Cookie, Eval, fun(Sock) ->
         {ToPeer0, FromPeer0} = do_handshake(Sock, Cookie),
-        {AllFrames, _} = recv_until_rex(Sock, <<>>, 10),
+        {AllFrames, Found} = recv_until_rex(Sock, <<>>, 10),
+        capture_check(Found, "rpc_cast", "REG_SEND to rex (gen_cast envelope)"),
         {ToPeer0, <<FromPeer0/binary, AllFrames/binary>>}
     end);
 
@@ -212,7 +214,11 @@ run_scenario("rpc_server_call", Host, Cookie, Module, _Function, Args) ->
            " timer:sleep(500)",
     with_listener(Host, Cookie, Eval, fun(Sock) ->
         {ToPeer0, FromPeer0} = do_handshake(Sock, Cookie),
-        {AllFrames, _} = recv_until_server_call(Sock, <<>>, 15, ServerName),
+        {AllFrames, Found} = recv_until_server_call(Sock, <<>>, 15, ServerName),
+        capture_check(
+            Found, "rpc_server_call",
+            "REG_SEND to '" ++ ServerName ++ "' with 2-tuple {Pid, Msg}"
+        ),
         {ToPeer0, <<FromPeer0/binary, AllFrames/binary>>}
     end);
 
@@ -236,7 +242,8 @@ run_scenario("erpc_call", Host, Cookie, Module, Function, Args) ->
            " timer:sleep(500)",
     with_listener(Host, Cookie, Eval, fun(Sock) ->
         {ToPeer0, FromPeer0} = do_handshake(Sock, Cookie),
-        {AllFrames, _} = recv_until_spawn_request(Sock, <<>>, 15),
+        {AllFrames, Found} = recv_until_spawn_request(Sock, <<>>, 15),
+        capture_check(Found, "erpc_call", "SPAWN_REQUEST (op 29 or 30)"),
         {ToPeer0, <<FromPeer0/binary, AllFrames/binary>>}
     end);
 
@@ -255,13 +262,37 @@ run_scenario("erpc_cast", Host, Cookie, Module, Function, Args) ->
            " timer:sleep(500)",
     with_listener(Host, Cookie, Eval, fun(Sock) ->
         {ToPeer0, FromPeer0} = do_handshake(Sock, Cookie),
-        {AllFrames, _} = recv_until_spawn_request(Sock, <<>>, 15),
+        {AllFrames, Found} = recv_until_spawn_request(Sock, <<>>, 15),
+        capture_check(Found, "erpc_cast", "SPAWN_REQUEST driving erpc:execute_cast/3"),
         {ToPeer0, <<FromPeer0/binary, AllFrames/binary>>}
     end);
 
 run_scenario(Other, _Host, _Cookie, _Module, _Function, _Args) ->
     io:format(standard_error, "ERROR: unknown scenario_op: ~s~n", [Other]),
     halt(1).
+
+%% Capture-side defense in depth. Each scenario specifies what op / frame
+%% shape it expects to see before the recv loop returns. If the recv loop
+%% exhausts its frame budget without finding the target (peer died, timeout
+%% before the target frame arrived, OTP version drift changed the wire op),
+%% the captured bytes are partial / wrong; writing them silently would let
+%% the rust-side oracle test fail with a confusing "no such DistMessage in
+%% events" panic rather than naming the probe-side cause. Halt loudly
+%% instead, so the oracle regeneration fails with a clear pointer to which
+%% scenario didn't capture what.
+capture_check(true, _Scenario, _Expected) ->
+    ok;
+capture_check(false, Scenario, Expected) ->
+    io:format(
+        standard_error,
+        "ERROR: probe scenario '~s' exhausted its frame budget without "
+        "capturing the expected frame: ~s. Bytes written would be "
+        "incomplete; halting to surface the probe-side cause rather than "
+        "let the rust-side oracle test panic with a vague \"frame not "
+        "found\".~n",
+        [Scenario, Expected]
+    ),
+    halt(2).
 
 %% ---------------------------------------------------------------------------
 %% with_listener/4

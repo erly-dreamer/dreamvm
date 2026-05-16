@@ -271,10 +271,6 @@ pub struct Rpc {
     /// Populated by `erpc_call`; cleared when a `SpawnReply` or
     /// `MonitorPExit` is matched.
     spawn_index: HashMap<Ref, PendingId>,
-    /// Reverse index from erpc `result_ref` `Ref` to `PendingId`.
-    /// Populated by `erpc_call`; cleared when a `MonitorPExit` carrying the
-    /// matching result-ref is matched.
-    result_ref_index: HashMap<Ref, PendingId>,
 }
 
 impl Rpc {
@@ -317,7 +313,6 @@ impl Rpc {
             pending: HashMap::new(),
             alias_index: HashMap::new(),
             spawn_index: HashMap::new(),
-            result_ref_index: HashMap::new(),
         })
     }
 
@@ -583,9 +578,10 @@ impl Rpc {
     /// ```
     ///
     /// Two distinct fresh refs are synthesised: `request_id` (the spawn
-    /// correlation ref) and `result_ref` (the erpc worker result ref embedded
-    /// in the arg-list). Both are tracked internally in `spawn_index` and
-    /// `result_ref_index`.
+    /// correlation ref, tracked in `spawn_index` and used to route inbound
+    /// `SpawnReply` / `MonitorPExit`) and `result_ref` (the erpc worker
+    /// result ref embedded in the arg-list, stored on the pending entry
+    /// and validated against the embedded ref in the monitor-exit reason).
     pub fn erpc_call(
         &mut self,
         module: Atom,
@@ -695,13 +691,8 @@ impl Rpc {
                 self.pending.insert(id, PendingEntry::Cancelled);
                 Status::Pending
             }
-            Some(PendingEntry::AwaitingSpawn { result_ref, .. })
-            | Some(PendingEntry::AwaitingExecute { result_ref, .. }) => {
-                // result_ref_index is not load-bearing for late-reply routing
-                // (spawn_index already correlates the MonitorPExit), so clear
-                // it on cancel to prevent leak of HashMap entries proportional
-                // to cancelled erpc calls.
-                self.result_ref_index.remove(&result_ref);
+            Some(PendingEntry::AwaitingSpawn { .. })
+            | Some(PendingEntry::AwaitingExecute { .. }) => {
                 self.pending.insert(id, PendingEntry::Cancelled);
                 Status::Pending
             }
@@ -786,7 +777,8 @@ impl Rpc {
                 None
             }
 
-            // --- erpc SpawnReply (error case only under {reply, error_only}) ---
+            // --- erpc SpawnReply (always emitted by the peer; Spawned advances
+            //     AwaitingSpawn -> AwaitingExecute, Error resolves to Ready)
             DistMessage::SpawnReply {
                 request_id, result, ..
             } => {
@@ -794,8 +786,6 @@ impl Rpc {
                 match result {
                     SpawnResult::Error(reason) => {
                         self.spawn_index.remove(request_id);
-                        // Remove result_ref entry for this pending.
-                        self.remove_result_ref_for(pending_id);
                         let reply = Term::Atom(reason.clone());
                         match self.pending.remove(&pending_id) {
                             Some(PendingEntry::Cancelled) => {
@@ -885,11 +875,10 @@ impl Rpc {
     ///
     /// All entries (Awaiting, ServerCallAwaiting, AwaitingSpawn,
     /// AwaitingExecute, Ready, and Cancelled tombstones) are drained.
-    /// After this call all four indices are empty.
+    /// After this call both indices are empty.
     pub fn on_disconnect(&mut self) -> Vec<PendingId> {
         self.alias_index.clear();
         self.spawn_index.clear();
-        self.result_ref_index.clear();
         let mut ids: Vec<PendingId> = self.pending.drain().map(|(id, _)| id).collect();
         ids.sort_unstable_by_key(|id| id.0);
         ids
@@ -1086,11 +1075,10 @@ impl Rpc {
             pending_id,
             PendingEntry::AwaitingSpawn {
                 request_id: request_id.clone(),
-                result_ref: result_ref.clone(),
+                result_ref,
             },
         );
         self.spawn_index.insert(request_id, pending_id);
-        self.result_ref_index.insert(result_ref, pending_id);
 
         Ok((pending_id, dist_message))
     }
@@ -1116,7 +1104,6 @@ impl Rpc {
         }
 
         self.spawn_index.remove(ref_);
-        self.remove_result_ref_for(pending_id);
 
         let reply = reason.clone();
         match self.pending.remove(&pending_id) {
@@ -1150,18 +1137,6 @@ impl Rpc {
             Some(PendingEntry::AwaitingSpawn { result_ref, .. }) => Some(result_ref.clone()),
             Some(PendingEntry::AwaitingExecute { result_ref, .. }) => Some(result_ref.clone()),
             _ => None,
-        }
-    }
-
-    /// Remove the `result_ref_index` entry for the given pending id, if any.
-    fn remove_result_ref_for(&mut self, pending_id: PendingId) {
-        let result_ref = match self.pending.get(&pending_id) {
-            Some(PendingEntry::AwaitingSpawn { result_ref, .. }) => Some(result_ref.clone()),
-            Some(PendingEntry::AwaitingExecute { result_ref, .. }) => Some(result_ref.clone()),
-            _ => None,
-        };
-        if let Some(rr) = result_ref {
-            self.result_ref_index.remove(&rr);
         }
     }
 
