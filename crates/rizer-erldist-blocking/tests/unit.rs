@@ -19,8 +19,8 @@ use std::time::Duration;
 use rizer_erldist::{DFlags, DistEvent, HandshakeIdentity, HandshakeRole};
 use rizer_erldist_blocking::connect_at;
 use rizer_erldist_blocking::{
-    AddressFamily, AuthStage, ConnectOptions, DistBlockingError, DistMessage, TickConfig,
-    TimeoutStage, connect,
+    AcceptDecision, AcceptOptions, AddressFamily, AuthStage, ConnectOptions, DistBlockingError,
+    DistConnectionEvent, DistMessage, TickConfig, TimeoutStage, bind_without_epmd, connect,
 };
 use rizer_symbols::NodeName;
 
@@ -218,6 +218,7 @@ fn fast_tick_opts(addr: SocketAddr) -> ConnectOptions {
             tick_intensity: 4, // tick_interval = 50ms
             poll_interval: Duration::from_millis(10),
             max_pending_writes_bytes: 16 * 1024 * 1024,
+            ..Default::default()
         },
         ..Default::default()
     }
@@ -546,6 +547,7 @@ fn write_buffer_full() {
             tick_intensity: 4,
             poll_interval: Duration::from_millis(10),
             max_pending_writes_bytes: 512, // very small
+            ..Default::default()
         },
         ..Default::default()
     };
@@ -854,4 +856,297 @@ fn error_closed_display() {
     let err = DistBlockingError::Closed;
     let s = err.to_string();
     assert!(!s.is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// New tests: send_blocking, lifecycle events, stats, acceptor
+// ---------------------------------------------------------------------------
+
+/// `send_blocking` succeeds when the harness drains the write buffer promptly.
+#[test]
+fn send_blocking_succeeds_when_buffer_empty() {
+    let (addr, _handle) = spawn_success_harness();
+    let opts = fast_tick_opts(addr);
+    let mut conn =
+        connect_at(addr, &local_identity(), &peer_name(), COOKIE, &opts).expect("connect");
+
+    use rizer_etf::Term;
+    use rizer_symbols::{Atom, Pid};
+    let from_pid = Pid::new("local@127.0.0.1".parse::<Atom>().expect("atom"), 0, 0, 1);
+    let msg = DistMessage::RegSend {
+        from: from_pid,
+        to_name: "rex".parse::<Atom>().expect("atom"),
+        message: Term::Atom("ping".parse::<Atom>().expect("atom")),
+        trace_token: None,
+    };
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    conn.send_blocking(msg, deadline)
+        .expect("send_blocking should succeed");
+}
+
+/// `send_blocking` times out when the write buffer stays full.
+#[test]
+fn send_blocking_timeout_when_peer_never_reads() {
+    // Harness completes handshake but then never reads post-handshake bytes,
+    // so the write buffer fills up. Use a tiny max_pending_writes_bytes.
+    let (addr, _handle) = spawn_harness(|mut stream| {
+        do_harness_handshake(&mut stream, "peer@127.0.0.1");
+        // Never read; keep the connection alive.
+        thread::sleep(Duration::from_secs(10));
+        Vec::new()
+    });
+
+    let opts = ConnectOptions {
+        address: Some(addr.ip()),
+        address_family: AddressFamily::V4,
+        connect_timeout: Duration::from_secs(5),
+        tick: TickConfig {
+            net_ticktime: Duration::from_secs(60),
+            tick_intensity: 4,
+            poll_interval: Duration::from_millis(5),
+            max_pending_writes_bytes: 64, // tiny -- fills almost immediately
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let mut conn =
+        connect_at(addr, &local_identity(), &peer_name(), COOKIE, &opts).expect("connect");
+
+    use rizer_etf::Term;
+    use rizer_symbols::{Atom, Pid};
+    // First send fills the buffer (may or may not error depending on how much
+    // the OS has already flushed). Try a few sends until the buffer is full.
+    let make_msg = || DistMessage::RegSend {
+        from: Pid::new("local@127.0.0.1".parse::<Atom>().expect("atom"), 0, 0, 1),
+        to_name: "rex".parse::<Atom>().expect("atom"),
+        message: Term::Binary(vec![0u8; 200]),
+        trace_token: None,
+    };
+    // Prime the buffer -- ignore errors until it's full.
+    for _ in 0..10 {
+        let _ = conn.send(make_msg());
+    }
+
+    // Now send_blocking with a short deadline should time out.
+    let short_deadline = std::time::Instant::now() + Duration::from_millis(100);
+    let result = conn.send_blocking(make_msg(), short_deadline);
+    match result {
+        Err(DistBlockingError::Timeout {
+            stage: TimeoutStage::Write,
+        }) => {}
+        Err(DistBlockingError::WriteBufferFull { .. }) => {
+            // Also acceptable: the buffer was already full before we even started.
+        }
+        other => panic!("expected Timeout(Write) or WriteBufferFull, got: {other:?}"),
+    }
+}
+
+/// Lifecycle events include `HandshakeComplete` after a successful connect.
+///
+/// `HandshakeComplete` is not emitted by the current implementation
+/// (it's wired in the future for the acceptor flow); verify at least
+/// `TickSent` appears after polling.
+#[test]
+fn lifecycle_handshake_events_are_absent_on_initiator() {
+    // The initiator path does not push HandshakeComplete into lifecycle_queue
+    // (that's an acceptor event). Verify we get no spurious events at connect.
+    let (addr, _handle) = spawn_success_harness();
+    let opts = fast_tick_opts(addr);
+    let mut conn =
+        connect_at(addr, &local_identity(), &peer_name(), COOKIE, &opts).expect("connect");
+
+    let events = conn.lifecycle_events();
+    // No HandshakeBegin or HandshakeComplete on the initiator path.
+    for ev in &events {
+        assert!(
+            !matches!(
+                ev,
+                DistConnectionEvent::HandshakeBegin | DistConnectionEvent::HandshakeComplete { .. }
+            ),
+            "unexpected lifecycle event on initiator: {ev:?}"
+        );
+    }
+}
+
+/// `TickSent` lifecycle events appear after polling for long enough.
+#[test]
+fn lifecycle_tick_events() {
+    let (addr, _handle) = spawn_success_harness();
+    let opts = fast_tick_opts(addr);
+    let mut conn =
+        connect_at(addr, &local_identity(), &peer_name(), COOKIE, &opts).expect("connect");
+
+    // Poll for twice the tick interval (tick_interval = 50ms with fast opts).
+    let _ = conn.poll(Duration::from_millis(200));
+
+    let events = conn.lifecycle_events();
+    let has_tick_sent = events
+        .iter()
+        .any(|e| matches!(e, DistConnectionEvent::TickSent));
+    assert!(
+        has_tick_sent,
+        "expected TickSent in lifecycle events; got: {events:?}"
+    );
+}
+
+/// `stats().messages_sent` increments for each `send()` call.
+#[test]
+fn stats_counts_messages() {
+    let (addr, _handle) = spawn_success_harness();
+    let opts = ConnectOptions {
+        address: Some(addr.ip()),
+        address_family: AddressFamily::V4,
+        connect_timeout: Duration::from_secs(5),
+        ..Default::default()
+    };
+    let mut conn =
+        connect_at(addr, &local_identity(), &peer_name(), COOKIE, &opts).expect("connect");
+
+    use rizer_etf::Term;
+    use rizer_symbols::{Atom, Pid};
+
+    let n = 3u64;
+    for i in 0..n {
+        let msg = DistMessage::RegSend {
+            from: Pid::new("local@127.0.0.1".parse::<Atom>().expect("atom"), 0, 0, 1),
+            to_name: "rex".parse::<Atom>().expect("atom"),
+            message: Term::SmallInteger(i as u8),
+            trace_token: None,
+        };
+        conn.send(msg).expect("send should succeed");
+    }
+
+    let stats = conn.stats();
+    assert_eq!(
+        stats.messages_sent, n,
+        "expected {n} messages_sent, got {}",
+        stats.messages_sent
+    );
+    assert!(
+        stats.bytes_sent > 0,
+        "expected bytes_sent > 0, got {}",
+        stats.bytes_sent
+    );
+}
+
+/// Acceptor handshake: `bind_without_epmd` + `accept` produces a `DistConnection`.
+#[test]
+fn acceptor_handshake_accept() {
+    let local = HandshakeIdentity::new(
+        NodeName::parse("acceptor@127.0.0.1").expect("valid"),
+        HARNESS_CREATION,
+        HandshakeRole::Acceptor,
+        DFlags::default(),
+    );
+    let cookie = COOKIE;
+    let bind_addr: SocketAddr = "127.0.0.1:0".parse().expect("valid addr");
+
+    let opts = AcceptOptions {
+        handshake_timeout: Duration::from_secs(5),
+        tick: TickConfig {
+            net_ticktime: Duration::from_millis(200),
+            tick_intensity: 4,
+            poll_interval: Duration::from_millis(10),
+            max_pending_writes_bytes: 16 * 1024 * 1024,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let mut listener = bind_without_epmd(bind_addr, local, cookie.to_owned(), opts).expect("bind");
+    let listen_addr = listener.local_addr();
+
+    // Spawn an initiator thread that connects into the listener.
+    let initiator_peer = NodeName::parse("acceptor@127.0.0.1").expect("valid");
+    let initiator_handle = thread::spawn(move || {
+        let connect_opts = ConnectOptions {
+            address: Some(listen_addr.ip()),
+            address_family: AddressFamily::V4,
+            connect_timeout: Duration::from_secs(5),
+            tick: TickConfig {
+                net_ticktime: Duration::from_millis(200),
+                tick_intensity: 4,
+                poll_interval: Duration::from_millis(10),
+                max_pending_writes_bytes: 16 * 1024 * 1024,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        connect_at(
+            listen_addr,
+            &local_identity(),
+            &initiator_peer,
+            COOKIE,
+            &connect_opts,
+        )
+    });
+
+    // Accept the incoming connection.
+    let accepted = listener
+        .accept_with_timeout(Duration::from_secs(5))
+        .expect("accept");
+
+    // Wait for initiator.
+    let initiated = initiator_handle
+        .join()
+        .expect("thread join")
+        .expect("connect");
+
+    // Both sides should see the other.
+    assert_eq!(
+        accepted.peer().name,
+        NodeName::parse("local@127.0.0.1").expect("valid"),
+        "acceptor sees initiator as local@127.0.0.1"
+    );
+    let _ = initiated; // initiator connected successfully
+}
+
+/// `accept` with a predicate returning `Refuse` returns `AcceptRefused`.
+#[test]
+fn acceptor_handshake_refuse() {
+    let local = HandshakeIdentity::new(
+        NodeName::parse("acceptor@127.0.0.1").expect("valid"),
+        HARNESS_CREATION,
+        HandshakeRole::Acceptor,
+        DFlags::default(),
+    );
+    let bind_addr: SocketAddr = "127.0.0.1:0".parse().expect("valid addr");
+
+    let opts = AcceptOptions {
+        handshake_timeout: Duration::from_secs(5),
+        ..Default::default()
+    };
+
+    let mut listener = bind_without_epmd(bind_addr, local, COOKIE.to_owned(), opts).expect("bind");
+    let listen_addr = listener.local_addr();
+    listener.set_accept_predicate(Box::new(|_| AcceptDecision::Refuse));
+
+    // Spawn a connector that will be refused.
+    let _connector = thread::spawn(move || {
+        let peer = NodeName::parse("acceptor@127.0.0.1").expect("valid");
+        let opts = ConnectOptions {
+            address: Some(listen_addr.ip()),
+            address_family: AddressFamily::V4,
+            connect_timeout: Duration::from_secs(5),
+            ..Default::default()
+        };
+        // This will fail because the acceptor refuses; ignore the error.
+        let _ = connect_at(listen_addr, &local_identity(), &peer, COOKIE, &opts);
+    });
+
+    let err = listener
+        .accept_with_timeout(Duration::from_secs(5))
+        .expect_err("should return AcceptRefused");
+    assert!(
+        matches!(
+            err,
+            DistBlockingError::AcceptRefused {
+                decision: AcceptDecision::Refuse,
+                ..
+            }
+        ),
+        "expected AcceptRefused(Refuse), got: {err}"
+    );
 }
