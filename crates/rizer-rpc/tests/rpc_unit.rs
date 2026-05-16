@@ -1391,6 +1391,115 @@ fn cancel_unknown_id_returns_unknown() {
 }
 
 #[test]
+fn double_cancel_legacy_then_late_reply_is_dropped_not_resurrected() {
+    // Regression: a second cancel that returns Unknown must still leave the
+    // Cancelled tombstone in place; otherwise the alias_index entry survives
+    // and a late inbound Send reply hits the "pending was None" arm and would
+    // resurrect the cancelled call as Ready.
+    let mut r = rpc();
+    let (id, msg) = r.call(atom("erlang"), atom("node"), Term::Nil);
+    let alias = extract_alias(&msg).clone();
+    let pid = r.self_pid().clone();
+
+    // Cancel twice. The second cancel hits the tombstone arm.
+    r.cancel(id);
+    r.cancel(id);
+
+    // Late reply must be silently dropped.
+    let matched = r.on_event(&reply_event(&pid, &alias, Term::Atom(atom("reply"))));
+    assert_eq!(
+        matched, None,
+        "late reply after double-cancel must be dropped"
+    );
+    assert_eq!(r.poll(id), Status::Unknown);
+}
+
+#[test]
+fn double_cancel_erpc_then_late_monitor_exit_is_dropped_not_resurrected() {
+    let mut r = rpc_with_spawn();
+    let (id, msg) = r
+        .erpc_call(atom("erlang"), atom("node"), vec![])
+        .expect("spawn negotiated");
+
+    let DistMessage::SpawnRequest {
+        request_id,
+        arg_list,
+        ..
+    } = &msg
+    else {
+        panic!("expected SpawnRequest");
+    };
+    let Term::List { elements, .. } = arg_list else {
+        panic!();
+    };
+    let result_ref = elements[0].clone();
+
+    // Double-cancel.
+    r.cancel(id);
+    r.cancel(id);
+
+    use rizer_erldist::MonitorTarget;
+    let worker_pid = Pid::new(atom("fake_node@host"), 1, 0, 1);
+    let reason = Term::Tuple(vec![
+        result_ref,
+        Term::Atom(atom("return")),
+        Term::Atom(atom("ok")),
+    ]);
+    let event = DistEvent::Message(Box::new(DistMessage::MonitorPExit {
+        from: MonitorTarget::Pid(worker_pid),
+        to: r.self_pid().clone(),
+        ref_: request_id.clone(),
+        reason,
+    }));
+    let matched = r.on_event(&event);
+    assert_eq!(
+        matched, None,
+        "late MonitorPExit after double-cancel must be dropped"
+    );
+    assert_eq!(r.poll(id), Status::Unknown);
+}
+
+#[test]
+fn monitor_p_exit_with_mismatched_result_ref_is_dropped_and_pending_intact() {
+    // Regression: the scope doc mandates that the embedded result_ref in the
+    // monitor-exit reason tuple be checked against the entry's stored
+    // result_ref. A mismatched ref means the event is malformed or carries
+    // someone else's reply -- drop it without resolving the pending.
+    let mut r = rpc_with_spawn();
+    let (id, msg) = r
+        .erpc_call(atom("erlang"), atom("node"), vec![])
+        .expect("spawn negotiated");
+
+    let DistMessage::SpawnRequest { request_id, .. } = &msg else {
+        panic!("expected SpawnRequest");
+    };
+
+    // Build a reason tuple with a *different* Reference in slot 0.
+    let bogus_ref = Ref::new(atom("fake_node@host"), 1, &[42, 0, 1]).unwrap();
+    let reason = Term::Tuple(vec![
+        Term::Reference(bogus_ref),
+        Term::Atom(atom("return")),
+        Term::Atom(atom("ok")),
+    ]);
+
+    use rizer_erldist::MonitorTarget;
+    let worker_pid = Pid::new(atom("fake_node@host"), 1, 0, 1);
+    let event = DistEvent::Message(Box::new(DistMessage::MonitorPExit {
+        from: MonitorTarget::Pid(worker_pid),
+        to: r.self_pid().clone(),
+        ref_: request_id.clone(),
+        reason,
+    }));
+    let matched = r.on_event(&event);
+    assert_eq!(
+        matched, None,
+        "MonitorPExit with mismatched result_ref must be dropped"
+    );
+    // Pending stays awaiting; a subsequent well-formed reply still resolves it.
+    assert_eq!(r.poll(id), Status::Pending);
+}
+
+#[test]
 fn cancel_preserves_alias_index_so_inbound_reply_is_silently_dropped() {
     let mut r = rpc();
     let (id, msg) = r.call(atom("erlang"), atom("node"), Term::Nil);

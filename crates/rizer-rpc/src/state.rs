@@ -687,10 +687,17 @@ impl Rpc {
     pub fn cancel(&mut self, id: PendingId) -> Status {
         match self.pending.remove(&id) {
             None => Status::Unknown,
-            Some(PendingEntry::Awaiting)
-            | Some(PendingEntry::ServerCallAwaiting { .. })
-            | Some(PendingEntry::AwaitingSpawn { .. })
-            | Some(PendingEntry::AwaitingExecute { .. }) => {
+            Some(PendingEntry::Awaiting) | Some(PendingEntry::ServerCallAwaiting { .. }) => {
+                self.pending.insert(id, PendingEntry::Cancelled);
+                Status::Pending
+            }
+            Some(PendingEntry::AwaitingSpawn { result_ref, .. })
+            | Some(PendingEntry::AwaitingExecute { result_ref, .. }) => {
+                // result_ref_index is not load-bearing for late-reply routing
+                // (spawn_index already correlates the MonitorPExit), so clear
+                // it on cancel to prevent leak of HashMap entries proportional
+                // to cancelled erpc calls.
+                self.result_ref_index.remove(&result_ref);
                 self.pending.insert(id, PendingEntry::Cancelled);
                 Status::Pending
             }
@@ -698,7 +705,17 @@ impl Rpc {
                 self.pending.insert(id, PendingEntry::Cancelled);
                 Status::Ready(reply)
             }
-            Some(PendingEntry::Cancelled) => Status::Unknown,
+            Some(PendingEntry::Cancelled) => {
+                // Idempotent: re-insert the tombstone so a late inbound reply
+                // whose alias / spawn ref is still in an index continues to
+                // hit the Cancelled arm and gets dropped silently. Without
+                // this re-insert a late reply would `pending.remove` -> None,
+                // fall into the wildcard arm of `resolve_if_not_cancelled` /
+                // `handle_monitor_exit`, and resurrect the cancelled call as
+                // `Ready`.
+                self.pending.insert(id, PendingEntry::Cancelled);
+                Status::Unknown
+            }
         }
     }
 
@@ -782,7 +799,8 @@ impl Rpc {
                                 self.pending.insert(pending_id, PendingEntry::Cancelled);
                                 None
                             }
-                            _ => {
+                            None => None,
+                            Some(_) => {
                                 self.pending
                                     .insert(pending_id, PendingEntry::Ready { reply });
                                 Some(pending_id)
@@ -1064,6 +1082,23 @@ impl Rpc {
     /// Handle `MonitorPExit` or `PayloadMonitorPExit` events for the erpc path.
     fn handle_monitor_exit(&mut self, ref_: &Ref, reason: &Term) -> Option<PendingId> {
         let pending_id = *self.spawn_index.get(ref_)?;
+
+        // Result-ref validation. The spawn ref correlates the monitor event to
+        // a pending; for typed erpc reply shapes (`{result_ref, Tag, V}` or
+        // `{result_ref, error, R, Stack}`) the embedded ref must match what
+        // we stamped onto the SpawnRequest arg-list. A mismatched ref means
+        // the event is either malformed or carries someone else's reply --
+        // either way, drop it and leave the pending state intact so a real
+        // reply can still resolve it.
+        if let Some(stored) = self.stored_result_ref_for(pending_id)
+            && let Term::Tuple(elems) = reason
+            && elems.len() >= 3
+            && let Term::Reference(embedded) = &elems[0]
+            && embedded != &stored
+        {
+            return None;
+        }
+
         self.spawn_index.remove(ref_);
         self.remove_result_ref_for(pending_id);
 
@@ -1074,11 +1109,31 @@ impl Rpc {
                 self.pending.insert(pending_id, PendingEntry::Cancelled);
                 None
             }
-            _ => {
+            None => {
+                // Pending entry vanished but spawn_index still pointed here.
+                // Treat as Cancelled (defensive: should not happen given the
+                // idempotent tombstone in `cancel`, but the safe shape is to
+                // drop without resurrecting a `Ready` for a non-existent
+                // pending).
+                None
+            }
+            Some(_) => {
                 self.pending
                     .insert(pending_id, PendingEntry::Ready { reply });
                 Some(pending_id)
             }
+        }
+    }
+
+    /// Fetch the stored `result_ref` for a pending erpc call, if the entry is
+    /// still in an `AwaitingSpawn` / `AwaitingExecute` state. Returns `None`
+    /// for Cancelled / Ready / non-erpc entries (validation is skipped in
+    /// those cases; cancel-tombstone routing is handled by the caller).
+    fn stored_result_ref_for(&self, pending_id: PendingId) -> Option<Ref> {
+        match self.pending.get(&pending_id) {
+            Some(PendingEntry::AwaitingSpawn { result_ref, .. }) => Some(result_ref.clone()),
+            Some(PendingEntry::AwaitingExecute { result_ref, .. }) => Some(result_ref.clone()),
+            _ => None,
         }
     }
 
@@ -1097,7 +1152,7 @@ impl Rpc {
     /// Scan `ServerCallAwaiting` pendings for one whose `reply_wrapper` matches.
     ///
     /// Runs a linear scan over the pending map. `server_call` is rare and
-    /// concurrent concurrent server_calls are uncommon, so the linear scan is
+    /// concurrent server_calls are uncommon, so the linear scan is
     /// acceptable.
     fn find_server_call_pending(&self, candidate_wrapper: &Term) -> Option<PendingId> {
         for (id, entry) in &self.pending {
@@ -1122,7 +1177,14 @@ impl Rpc {
                 self.pending.insert(pending_id, PendingEntry::Cancelled);
                 None
             }
-            _ => {
+            None => {
+                // Pending entry vanished but an index still pointed here.
+                // Defensive: do not resurrect to Ready for a non-existent
+                // pending. Should not arise given the idempotent tombstone
+                // in `cancel`; the explicit arm guards future refactors.
+                None
+            }
+            Some(_) => {
                 self.pending
                     .insert(pending_id, PendingEntry::Ready { reply });
                 Some(pending_id)

@@ -5,7 +5,7 @@
 # the distribution handshake plus one post-handshake REG_SEND frame
 # carrying the gen_call or gen_cast envelope directed at the rex server.
 #
-# 5 scenarios for v0.1 baseline. Each answers a specific behavioural
+# 7 scenarios for v0.1 baseline. Each answers a specific behavioural
 # question (per ADR 0008 inputs-file hygiene):
 #   1. rpc:call(Node, erlang, node, [])
 #      Q: minimal call shape -- atom args, empty list, atom return.
@@ -20,6 +20,13 @@
 #         no alias-mref tag) rather than the call's 3-tuple $gen_call?
 #   5. rpc:call(Node, lists, reverse, ["abc"])
 #      Q: charlists ("abc" == [97,98,99]) ride through the args slot.
+#   6. rpc:server_call(Node, my_server, my_tag, {hello, 1})
+#      Q: does the raw {self_pid, Msg} 2-tuple RegSend shape pin against
+#         a probe-side custom-named gen_server (not via rex)?
+#   7. erpc:call(Node, erlang, node, [])
+#      Q: does the modern SPAWN_REQUEST path encode erpc:execute_call/4
+#         with the `[{reply, error_only}, monitor]` options and a fresh
+#         result_ref in the arg-list head?
 
 [[input]]
 description = "rpc_call_node"
