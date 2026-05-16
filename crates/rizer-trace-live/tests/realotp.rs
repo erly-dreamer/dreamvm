@@ -21,13 +21,13 @@ use std::thread;
 use std::time::Duration;
 
 use rizer_etf::Term;
-use rizer_otp_harness::{OtpFixture, OtpNodeSpec};
+use rizer_otp_harness::{OtpFixture, OtpNodeSpec, SentinelStep};
 use rizer_rpc::{LocalCaller, Rpc, Status};
 use rizer_symbols::Atom;
 use rizer_trace_events::TraceEvent;
 use rizer_trace_live::{
     Limits, Pattern, PatternAction, PatternScope, ProcessFlags, ProcessSelector, Recipe,
-    StopReason, TraceLive,
+    StopReason, TraceLive, TraceLiveError,
 };
 
 fn atom(s: &str) -> Atom {
@@ -44,10 +44,20 @@ fn start_trace_node() -> Option<OtpFixture> {
 }
 
 fn connect_to_fixture(fixture: &OtpFixture) -> TraceLive {
-    let local = fixture.local_identity("tlclient");
-    let peer = fixture.peer_node_name();
-    let opts = fixture.connect_options();
-    TraceLive::connect(&local, &peer, fixture.cookie(), &opts).expect("TraceLive::connect")
+    fixture
+        .connect_live_with_retry(
+            "tlclient",
+            Duration::from_secs(10),
+            |local, peer, cookie, opts| TraceLive::connect(local, peer, cookie, opts).ok(),
+            |live| match live.probe() {
+                Ok(_) => SentinelStep::Ready,
+                Err(TraceLiveError::NodeDown { .. })
+                | Err(TraceLiveError::RpcTimeout { .. })
+                | Err(TraceLiveError::UnexpectedReply { .. }) => SentinelStep::Transient,
+                Err(e) => SentinelStep::Fatal(format!("probe sentinel: {e:?}")),
+            },
+        )
+        .expect("warmed TraceLive within 10s")
 }
 
 /// Probe the remote node via a fresh dist connection: returns true
@@ -117,7 +127,6 @@ fn dbg_is_clear(fixture: &OtpFixture) -> bool {
 /// with `max_events = 10`. Asserts events flow and trace state is
 /// clear after `Drop`.
 #[test]
-#[ignore = "intermittent fresh-connection NodeDown under workspace-parallel load. TraceLive has no read-only sentinel RPC (only trace() which is stateful), so it cannot use the OtpFixture::connect_live_with_retry helper today. Removing the gate needs either a no-op probe method on TraceLive or refactoring connect_to_fixture to retry via a bare DistConnection."]
 fn iterate_to_completion_clears_trace_state() {
     let fixture = match start_trace_node() {
         Some(f) => f,
@@ -177,7 +186,6 @@ fn iterate_to_completion_clears_trace_state() {
 /// `dbg:tracer/2` call on the node should return `{error, already_started}`,
 /// which surfaces as `TraceLiveError::RemoteRefused`.
 #[test]
-#[ignore = "intermittent fresh-connection NodeDown under workspace-parallel load. TraceLive has no read-only sentinel RPC (only trace() which is stateful), so it cannot use the OtpFixture::connect_live_with_retry helper today. Removing the gate needs either a no-op probe method on TraceLive or refactoring connect_to_fixture to retry via a bare DistConnection."]
 fn trace_returns_remote_refused_when_tracer_already_running() {
     // Boot a node that immediately starts dbg:tracer() so the tracer
     // slot is claimed before we connect.
@@ -232,7 +240,6 @@ fn trace_returns_remote_refused_when_tracer_already_running() {
 /// Scenario 2: explicit stop mid-session. Cleanup happens within
 /// one RPC round-trip (graceful path).
 #[test]
-#[ignore = "intermittent fresh-connection NodeDown under workspace-parallel load. TraceLive has no read-only sentinel RPC (only trace() which is stateful), so it cannot use the OtpFixture::connect_live_with_retry helper today. Removing the gate needs either a no-op probe method on TraceLive or refactoring connect_to_fixture to retry via a bare DistConnection."]
 fn explicit_stop_clears_trace_state() {
     let fixture = match start_trace_node() {
         Some(f) => f,

@@ -324,6 +324,33 @@ Likewise: treat all transients during the boot phase as "not yet" --
 `NodeDown` AND `RpcTimeout` AND empty-result-set are all structurally
 "peer is still booting" until the peer settles.
 
+For `-live` realotp tests the standard pattern is
+`OtpFixture::connect_live_with_retry` with a read-only sentinel call
+(`info`, `available`, `nodename`, `which_applications`, etc.). The
+helper retries through transient NodeDown / RpcTimeout / UnexpectedReply
+and returns a live that has already round-tripped one RPC, so the
+test's first real call is no longer its first call on the wire. New
+`-live` crates should expose a no-op probe method (a zero-side-effect
+call like `erlang:node/0`) so realotp tests have a clean sentinel
+candidate without needing to invent one from the crate's main surface.
+
+**Removing an `#[ignore]` is the moment to treat the test as
+new code.** A gate that names a specific reason ("intermittent
+NodeDown") often hides other reasons that were silently true while
+the gate was in place: a `kill()` that returned `Refused` without
+actually killing, an `assert!()` that didn't match observed OTP
+behaviour, a `255` integer literal silently truncated. When a
+previously-gated test starts failing, **the first failure is fresh
+evidence, not the prior gate-reason re-asserting itself**. Read it
+as if you'd never seen the test before; do not assume the surface
+explanation. Three such cases surfaced during the un-`#[ignore]`
+sweep: epmd-blocking's `poll_alive_detects_daemon_close` (KILL_REQ
+refused while a node was registered), sys-live's `log(_, Get)`
+assertion (asserted `Events(_)` but OTP 28 returns `Ok` against
+code_server's hand-rolled receive loop), and several `EprofScope::All`
+tests (the variant literally encodes empty rootset, traces zero
+processes). Each was passing for the wrong reason under the gate.
+
 ## Slow tests are slow code
 
 Tests are not allowed to be slow. If a test is slow, the

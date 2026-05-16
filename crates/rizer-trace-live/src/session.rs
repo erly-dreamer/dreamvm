@@ -27,6 +27,10 @@ use crate::recipe::{
 /// node is unhealthy.
 const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(5);
 
+fn known_atom(s: &str) -> Atom {
+    Atom::from_utf8(s.as_bytes()).expect("statically-known atom fits the OTP cap")
+}
+
 /// A live tracer attached to a remote BEAM node.
 ///
 /// Owns the dist control plane (an [`Adapter`]) and an [`Rpc`] state
@@ -133,6 +137,31 @@ impl<A: Adapter> TraceLive<A> {
         // (`DistConnection::drop` performs the dist socket
         // shutdown). No explicit work needed here.
         drop(self);
+    }
+
+    /// Round-trip a zero-side-effect RPC (`erlang:node/0`) to verify the
+    /// peer is reachable and the dist control plane is alive.
+    ///
+    /// Useful as a no-op sentinel for callers that need to check
+    /// liveness without starting a trace, and as the sentinel for
+    /// `rizer_otp_harness::OtpFixture::connect_live_with_retry` in
+    /// realotp tests (TraceLive has no other read-only RPC).
+    ///
+    /// Returns the peer's `node()` atom on success.
+    pub fn probe(&mut self) -> Result<Atom, TraceLiveError> {
+        let term = self.run_rpc(RpcEnvelope {
+            module: known_atom("erlang"),
+            function: known_atom("node"),
+            args: Term::Nil,
+            label: "erlang:node",
+        })?;
+        match term {
+            Term::Atom(a) => Ok(a),
+            other => Err(TraceLiveError::UnexpectedReply {
+                call: "erlang:node",
+                term: Box::new(other),
+            }),
+        }
     }
 
     /// Start a trace session per `recipe`.
@@ -588,10 +617,6 @@ fn is_pid(t: &Term) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn known_atom(s: &str) -> Atom {
-        Atom::from_utf8(s.as_bytes()).unwrap()
-    }
 
     #[test]
     fn check_trace_pattern_reply_accepts_small_integer() {
