@@ -110,6 +110,15 @@ fn cluster_verbs_against_real_otp() {
         None => return,
     };
 
+    // Wait out the application_controller boot race before exercising
+    // application BIFs (which_applications, supervision_tree). The EPMD
+    // readiness probe confirms net_kernel is up; kernel/stdlib are added
+    // to the running set slightly later in the OTP boot sequence.
+    assert!(
+        fixture.wait_for_applications(&["kernel", "stdlib"], Duration::from_secs(5)),
+        "kernel and stdlib did not register as running within 5s"
+    );
+
     let local = fixture.local_identity("rizer");
     let local_node = local.node_name.clone();
     let peer = fixture.peer_node_name();

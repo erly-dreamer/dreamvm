@@ -20,13 +20,12 @@
 //! - `get_key(no_such_app, Vsn)` -> `Ok(None)`.
 //! - `get_application(<bogus pid>)` -> `Ok(None)`.
 
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use rizer_app_runtime_live::{
-    AppRuntimeLive, ApplicationKey, ApplicationKeyValue, IntegerOrInfinity,
+    AppRuntimeLive, AppRuntimeLiveError, ApplicationKey, ApplicationKeyValue, IntegerOrInfinity,
 };
-use rizer_otp_harness::{OtpFixture, OtpNodeSpec};
+use rizer_otp_harness::{OtpFixture, OtpNodeSpec, PollStep, poll_until};
 use rizer_symbols::{Atom, Pid};
 
 fn connect_to_fixture(fixture: &OtpFixture) -> AppRuntimeLive {
@@ -41,30 +40,6 @@ fn atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).unwrap()
 }
 
-/// Poll `which_applications` until `kernel` and `stdlib` register as
-/// running, or until `deadline` elapses. The harness's EPMD readiness
-/// probe confirms the BEAM is dist-listening (net_kernel up), but the
-/// application_controller's "running" set is populated slightly later
-/// in the boot sequence -- there is a race between the dist port being
-/// open and kernel/stdlib being marked running. Polling closes it.
-fn wait_for_kernel_and_stdlib(live: &mut AppRuntimeLive, budget: Duration) {
-    let deadline = Instant::now() + budget;
-    loop {
-        let apps = live.which_applications().expect("which_applications");
-        let names: Vec<&str> = apps.iter().map(|a| a.name.as_str()).collect();
-        if names.contains(&"kernel") && names.contains(&"stdlib") {
-            return;
-        }
-        if Instant::now() >= deadline {
-            panic!(
-                "kernel and stdlib did not register as running within {budget:?}; \
-                 last which_applications: {names:?}"
-            );
-        }
-        thread::sleep(Duration::from_millis(50));
-    }
-}
-
 /// Connect, exercise every public method per the DoD.
 #[test]
 fn app_runtime_live_against_real_otp() {
@@ -75,8 +50,25 @@ fn app_runtime_live_against_real_otp() {
 
     let mut live = connect_to_fixture(&fixture);
 
-    // Wait out the boot-vs-dist-port race before any assertions.
-    wait_for_kernel_and_stdlib(&mut live, Duration::from_secs(5));
+    // Wait out the application_controller boot race before any assertions.
+    // The EPMD readiness probe confirms net_kernel is up; kernel/stdlib are
+    // added to the running set slightly later in the OTP boot sequence.
+    // NodeDown on the first call is a known transient fresh-connection race;
+    // treat it as NotYet along with the empty-list case.
+    poll_until(
+        || match live.which_applications() {
+            Ok(apps)
+                if apps.iter().any(|a| a.name.as_str() == "kernel")
+                    && apps.iter().any(|a| a.name.as_str() == "stdlib") =>
+            {
+                PollStep::Found(())
+            }
+            Ok(_) | Err(AppRuntimeLiveError::NodeDown { .. }) => PollStep::NotYet,
+            Err(e) => PollStep::Fatal(format!("which_applications: {e:?}")),
+        },
+        Duration::from_secs(5),
+    )
+    .unwrap_or_else(|msg| panic!("boot race wait: {msg}"));
 
     // -- which_applications() -> contains kernel and stdlib --
     let apps = live.which_applications().expect("which_applications");

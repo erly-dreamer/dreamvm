@@ -42,6 +42,7 @@ use std::time::{Duration, Instant};
 // overhead is negligible compared to the test run time).
 static FIXTURE_START_LOCK: Mutex<()> = Mutex::new(());
 
+use rizer_app_runtime_live::AppRuntimeLive;
 use rizer_epmd_blocking::PortResponse;
 use rizer_erldist::{DFlags, HandshakeIdentity, HandshakeRole};
 use rizer_erldist_blocking::{AddressFamily, ConnectOptions};
@@ -359,6 +360,55 @@ impl OtpFixture {
     /// Parsed `NodeName` for the spawned peer.
     pub fn peer_node_name(&self) -> NodeName {
         self.peer_node_name.clone()
+    }
+
+    /// Block until `application:which_applications/0` on the peer reports
+    /// every app named in `required` as running, or `budget` elapses.
+    ///
+    /// Opens transient connections (reconnecting on NodeDown) and polls at
+    /// 50ms cadence until all `required` app names appear in the running set.
+    /// Returns `true` once all names appear; `false` on budget exhaustion.
+    ///
+    /// Use this before any test that exercises application BIFs to close
+    /// the application_controller boot race: the EPMD readiness probe in
+    /// [`OtpFixture::start`] confirms the dist port is open (net_kernel up),
+    /// but `kernel` and `stdlib` are added to the running set slightly later
+    /// in the OTP boot sequence.
+    pub fn wait_for_applications(&self, required: &[&str], budget: Duration) -> bool {
+        let local = self.local_identity("harness_appwait");
+        let peer = self.peer_node_name();
+        let opts = self.connect_options();
+        let deadline = Instant::now() + budget;
+        loop {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            let mut live = match AppRuntimeLive::connect(&local, &peer, &self.cookie, &opts) {
+                Ok(l) => l,
+                Err(_) => {
+                    thread::sleep(READINESS_POLL_INTERVAL);
+                    continue;
+                }
+            };
+            // Poll the live connection until the apps appear, the connection
+            // drops, or the deadline elapses. On drop (NodeDown or any error),
+            // break the inner loop and reconnect.
+            loop {
+                match live.which_applications() {
+                    Ok(apps) => {
+                        let names: Vec<&str> = apps.iter().map(|a| a.name.as_str()).collect();
+                        if required.iter().all(|r| names.contains(r)) {
+                            return true;
+                        }
+                    }
+                    Err(_) => break, // connection lost; reconnect.
+                }
+                if Instant::now() >= deadline {
+                    return false;
+                }
+                thread::sleep(READINESS_POLL_INTERVAL);
+            }
+        }
     }
 }
 

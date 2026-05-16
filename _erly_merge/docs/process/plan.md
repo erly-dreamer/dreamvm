@@ -203,13 +203,6 @@ runs.
   variant is per-function. Per-position exposure lands when
   `rizer-types` provides typed-lattice support. Detail in
   `docs/crates/rizer-spec-diff.md`.
-- **`OtpFixture` boot race for application-controller state.**
-  EPMD readiness probe confirms net_kernel is listening, but
-  application_controller's "running" set is populated slightly
-  later. Lift `rizer-app-runtime`'s local helper to generic
-  `OtpFixture::wait_for_applications(&[atom,...])` on the
-  second crate that hits the application_controller running-set
-  race specifically.
 - **`which_child/2` deferral.** Two unblock triggers: (a)
   supported peer-OTP floor moves from 26+ to 28+, or (b) the
   multi-OTP fixture CI lane graduates to mandatory. Detail in
