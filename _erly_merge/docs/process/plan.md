@@ -55,16 +55,30 @@ cache. Sans-io at the trait level (`Send + 'static`, no
 `Sync` requirement); blocking impls use `std::net` only.
 EPMD errors classified into `DiscoveryError::Io` (network
 reach) vs `DiscoveryError::Resolution` (daemon-side decode /
-rejection). Fresh-eyes review caught two blockers --
-`EpmdBlockingError::Decode` flattened to `Io` and a misleading
-"downcast works" claim in error-coercion docs -- both fixed
-before commit. 17 unit + 1 real-DNS + 1 `#[ignore]`-gated
-real-EPMD integration tests. DNS SRV deferred with explicit
-unblock trigger (workspace needs a real resolver crate);
-`CombinedStrategy` deferred pending consumer profile.
-Internal `known` set uses `HashSet` because `NodeName` does
-not implement `Ord` (scope-doc surface shows the type but
-documents that the field representation is private).
+rejection). DNS SRV deferred with explicit unblock trigger
+(workspace needs a real resolver crate); `CombinedStrategy`
+deferred pending consumer profile. Internal `known` set uses
+`HashSet` because `NodeName` does not implement `Ord`.
+
+Post-retrospective follow-up extended the chunk: `DiscoveryError`
+source fields changed from `std::io::Error` to `Box<dyn Error +
+Send + Sync + 'static>` so the typed `EpmdBlockingError` survives
+downcast end-to-end (the original shape coerced via
+`io::Error::other(e.to_string())`, breaking the source chain).
+Added `tests/unit.rs` with scripted-`TcpListener` coverage of
+`poll()` error paths (Decode -> Resolution, refused connect ->
+Io, family mismatch -> Io; each asserts the typed source is
+downcastable). Final test counts: 22 in-crate + 4 scripted-
+listener + 1 real-DNS + 1 `#[ignore]`-gated real-EPMD. Scope
+doc audited against as-built API.
+
+Two cross-cutting threads surfaced by the retrospective also
+landed: `rizer-epmd-blocking`'s scripted-listener harness moved
+from drain-to-timeout to length-prefixed read (eliminates a
+latent timing race the cluster-strategy review caught here);
+stewardship `resilience.md` gained a "closed adapter vs open
+extension trait" rule plus an AGENTS.md pitfall entry for the
+`io::Error::other(e.to_string())` antipattern.
 
 ## Up next
 
@@ -143,7 +157,7 @@ detailed in `docs/design/02-roadmap.md` "First steps" section.
 
 ## Recent discoveries
 
-(empty -- distilled to memory + scope docs after the atom-cache
+(empty -- distilled to scope docs + stewardship after the cluster-strategy
 chunk.)
 
 ## Eventually
