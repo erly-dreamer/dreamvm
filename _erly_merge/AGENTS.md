@@ -361,6 +361,19 @@ expensive mistakes.
   failure shape (`send_error`, `fail_send`) the harness does
   not yet model -- at which point `MockAdapter::failing()`
   earns its place.
+- **Stringifying a typed error into `io::Error` to make it fit
+  a too-narrow slot.** `io::Error::other(e.to_string())` and
+  `io::Error::new(kind, e.to_string())` flatten the typed source
+  into bytes; the source chain breaks and consumers cannot
+  downcast. If a wrapping error type cannot hold the typed inner,
+  the wrapping type is the wrong shape -- widen it (`Box<dyn
+  Error + Send + Sync + 'static>` for open-extension-trait
+  crates, a new typed variant for closed adapters) rather than
+  collapse the identity. Synthesising a fresh `io::Error` from a
+  static string for an unreachable fallback (`Arc::try_unwrap`
+  fallback, etc.) is fine -- the pattern this catches is the
+  real typed error being stringified to bridge a type mismatch.
+  See `docs/stewardship/resilience.md`.
 - **Coercing malformed input at a format boundary.** Decoders
   fail loud on unexpected shapes. Never reach for
   debug-stringify, "fallback to unknown," atom synthesis from a

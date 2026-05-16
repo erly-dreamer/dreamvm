@@ -88,6 +88,32 @@ Worth holding the line on as the project evolves:
   type (`BeamParseError`, `EtfDecodeError`, `DistError`,
   `EpmdError`, `RpcEncodeError`). Variants describe the
   failure shape; downstreams pattern-match.
+- **Closed adapter vs open extension trait.** Most rizer
+  crates are closed adapters that wrap a specific pipeline
+  (one decode path, one protocol, one backend); their error
+  type carries concrete typed source fields per variant
+  (`source: EtfDecodeError`, `source: io::Error`). A few
+  crates expose an extension trait designed for third-party
+  implementations (`rizer-cluster-strategy`'s
+  `DiscoveryStrategy` is the current example). Their error
+  type takes a `Box<dyn std::error::Error + Send + Sync +
+  'static>` for the source slot so a third-party impl can
+  preserve its own typed error end-to-end; in-tree consumers
+  downcast through `Error::source()`. The rule: closed
+  adapter -> per-variant typed source. Open extension trait
+  -> boxed source. Mixing the two in one crate is the wrong
+  trade.
+- **Never coerce a typed error into a string-stuffed
+  `io::Error`.** `io::Error::other(e.to_string())` and
+  `io::Error::new(kind, e.to_string())` flatten the typed
+  source into bytes; consumers cannot downcast, the source
+  chain breaks. If a wrapping error variant cannot hold the
+  typed inner, the wrapping type is the wrong shape -- widen
+  it (`Box<dyn Error>` for open-trait crates, a new variant
+  for closed adapters) rather than collapse the typed
+  identity. Synthesising a fresh `io::Error` from a static
+  string for an unreachable fallback is fine; stringifying a
+  real typed error to fit a too-narrow slot is the antipattern.
 - State machines expose their state as a typed enum;
   inspecting the current state is a public surface, not an
   internal detail. Adapters need it for observability.
