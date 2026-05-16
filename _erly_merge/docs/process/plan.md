@@ -34,48 +34,45 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Wave 1, `rizer-erldist` trace-token (`_TT`) opcode coverage.**
-Third Wave 1 chunk. Adds `trace_token: Option<Term>` pass-through
-fields to `Send`, `Exit`, `RegSend`, `Exit2`, `SendSender`,
-`PayloadExit`, `PayloadExit2`, `AliasSend`; decoder collapses
-the `_TT` opcode (12, 13, 16, 18, 23, 25, 27, 34) onto the
-non-TT variant with `Some(token)`; encoder picks `_TT` when
-`Some`. Mirrors the SPAWN trace-token plumbing. **DoD:** typed
-fields on the eight variants, encode/decode + round-trip
-property tests, scope-doc Pending-implementation bullet drops
-the `_TT` line, five workspace gates green. No new oracle
-scenario required (the `_TT` shape is structural; existing
-non-TT scenarios cover the wire framing).
+**Wave 1, `rizer-erldist-blocking` widening.** Fourth Wave 1
+chunk. Brings the blocking adapter to the surface declared in
+its scope doc: acceptor side of the dist listener, lifecycle
+stream event surface, backpressure / write-coalescing hooks,
+clock / health / stats reporting, and the `send_blocking`
+companion to the existing async send path. Per the
+adapter-tier discipline this stays a thin driver over the
+sans-io `rizer-erldist` state machines; no protocol changes.
+**DoD:** scope-doc Pending-implementation bullets drop the
+relevant lines, unit tests + harness exercise (mock acceptor
++ lifecycle stream) green, five workspace gates green. Detail
+in `docs/crates/rizer-erldist-blocking.md`.
 
-After `_TT` lands, the remainder of Wave 1: `rizer-erldist-
-blocking` widening (acceptor + lifecycle stream + backpressure +
-clock + health + stats + `send_blocking`), then `rizer-rpc`
-widening (`erpc_call` + `server_call` + direct
+After `rizer-erldist-blocking` lands, the last Wave-1 piece:
+`rizer-rpc` widening (`erpc_call` + `server_call` + direct
 `gen_server_call` + cancellation). Wave 1 reads flush when the
 three scope docs match code.
 
 ## Last completed
 
-**`rizer-erldist` SPAWN family + typed handshake errors.**
-Second Wave 1 chunk. Adds `DistMessage::SpawnRequest` /
-`SpawnReply` for ops 29-32 with `SpawnOption` / `SpawnReplyFlags`
-/ `SpawnResult` supporting types, `_TT` collapsed onto the
-non-TT variants with `trace_token: Option<Term>`. DFLAG_SPAWN
-gating in `Connection::send` returns `FeatureNotNegotiated`.
-Typed handshake events widened: `EarlyStatus { status: Vec<u8> }`
-on unrecognised `recv_status` body (paired with
-`DistError::UnknownStatus`), `ChallengeReplyMismatch { expected,
-received }` alongside `AuthFailed { ChallengeReply }`,
-`FlagNegotiationFailed { missing, peer_offered }` once per
-mandatory-flag check. `DFlag::Spawn` added to
-`DFlags::default()`. ADR-0008 oracle scenarios:
-`spawn_request_basic` + `spawn_request_with_options` (reply-side
-deferred). `DistEvent::Message` boxed to keep cheap variants
-stack-small after the heavy `SpawnRequest` variant. Lands as
-three commits: buildout, fresh-eyes review fix, oracle scenarios
-+ default-flag promotion. Scope-doc Status `anticipated (widened
-scope)` with Wave 1 SPAWN sub-bullet; full ready flip waits for
-the rest of Wave 1.
+**`rizer-erldist` trace-token (`_TT`) opcode coverage.**
+Third Wave 1 chunk. Adds `trace_token: Option<Term>` pass-through
+field to `Send`, `Exit`, `RegSend`, `Exit2`, `SendSender`,
+`PayloadExit`, `PayloadExit2`, `AliasSend`; decoder collapses
+the `_TT` opcodes (12, 13, 16, 18, 23, 25, 27, 34) onto the
+non-TT variant with `Some(token)`; encoder picks the `_TT`
+opcode when `Some`. Six of the eight `_TT` shapes append the
+token (`{op, ..., Token}`); EXIT_TT (13) and EXIT2_TT (18)
+insert the token BEFORE the Reason field per
+`erl_dist_protocol.md:941,949` -- the initial buildout assumed
+the universal append pattern and was caught by fresh-eyes
+review. 8 decode + round-trip tests in `connection_unit.rs`;
+`UNSUPPORTED_OPS` shrinks from 9 entries to 2 (just op 4 obsolete
+unlink + op 37 ALTACT_SIG_SEND). Lands as two commits: buildout
+(105 construction-site sweep across 24 files), then the
+fresh-eyes review fix for the EXIT_TT/EXIT2_TT wire order. No
+new oracle scenario (the `_TT` shape is structural and the
+existing non-TT scenarios cover the wire framing). Scope-doc
+Pending-implementation bullet dropped.
 
 ## Up next
 
