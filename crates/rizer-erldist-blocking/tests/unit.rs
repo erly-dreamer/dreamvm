@@ -1206,6 +1206,94 @@ fn health_check_timeout_when_peer_silent() {
     );
 }
 
+/// `health_check` emits the OTP-canonical gen_call Tag shape
+/// `[alias|Mref]` (per `gen.erl:251-262`) rather than a bare Reference.
+///
+/// Today the response loop in `health_check` accepts any inbound message,
+/// so a bare-ref tag happens to work against rex; but when ref-matching
+/// is added (scope doc Open Q4), the Tag must match OTP's shape exactly
+/// or the alias-based reply path on OTP-26+ will not match. Regression
+/// pin: the bytes must contain the LIST_EXT improper-list encoding of
+/// `[alias|Ref]` -- i.e., LIST_EXT(0x6C) len=1, atom "alias", then a
+/// Reference tail.
+#[test]
+fn health_check_probe_uses_alias_mref_tag_shape() {
+    let received: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+    let received_clone = received.clone();
+
+    let (addr, handle) = spawn_harness(move |mut stream| {
+        do_harness_handshake(&mut stream, "peer@127.0.0.1");
+        stream
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .ok();
+        let mut tmp = [0u8; 4096];
+        // Drain until the initiator finishes sending the health_check probe
+        // (or times out waiting for a reply).
+        loop {
+            match stream.read(&mut tmp) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => received_clone
+                    .lock()
+                    .expect("lock")
+                    .extend_from_slice(&tmp[..n]),
+            }
+        }
+        Vec::new()
+    });
+
+    let opts = fast_tick_opts(addr);
+    let mut conn =
+        connect_at(addr, &local_identity(), &peer_name(), COOKIE, &opts).expect("connect");
+
+    // health_check times out (harness never replies), but it sends the probe
+    // frame before timing out -- which is what we want to inspect.
+    let _ = conn.health_check(Duration::from_millis(200));
+    drop(conn);
+    handle.join().expect("harness");
+
+    let bytes = received.lock().expect("lock").clone();
+    assert!(
+        !bytes.is_empty(),
+        "harness must have received the health_check probe bytes"
+    );
+
+    // The connection negotiated DistHdrAtomCache by default, so atom names
+    // are sent via the distribution header's atom cache table and the
+    // message body references them by cache index (e.g. `0x52 NN`) rather
+    // than inline. Two markers must both be present in the same frame:
+    //   1. LIST_EXT(0x6C) length=1 -- the improper-list header for
+    //      `[<atom-ref> | tail]`. This is what makes the tag an improper
+    //      list rather than a bare ref.
+    //   2. The literal atom bytes "alias" somewhere in the frame (inside
+    //      the dist-header atom cache table). If the encoder had emitted
+    //      a bare Ref tag, the "alias" atom would never need to be cached
+    //      and these bytes would not appear.
+    // The combination pins the [alias|Mref] shape without parsing the
+    // full atom-cache header.
+    let list_ext_len1: &[u8] = &[0x6C, 0x00, 0x00, 0x00, 0x01];
+    let alias_atom_bytes: &[u8] = b"alias";
+
+    let has_improper_list = bytes
+        .windows(list_ext_len1.len())
+        .any(|w| w == list_ext_len1);
+    let has_alias_atom = bytes
+        .windows(alias_atom_bytes.len())
+        .any(|w| w == alias_atom_bytes);
+
+    assert!(
+        has_improper_list && has_alias_atom,
+        "health_check probe must contain `[alias | Mref]` improper-list \
+         Tag shape per `gen.erl:251-262`. Need both LIST_EXT(0x6C) len=1 \
+         (improper-list header) AND the literal atom bytes \"alias\" (in \
+         the dist-header atom cache). Found: has_improper_list={}, \
+         has_alias_atom={}. Captured bytes ({}): {:02X?}",
+        has_improper_list,
+        has_alias_atom,
+        bytes.len(),
+        bytes
+    );
+}
+
 /// `health_check` returns an error when the peer closes the connection
 /// immediately after the handshake.
 #[test]

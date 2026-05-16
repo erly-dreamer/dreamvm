@@ -963,11 +963,22 @@ impl DistConnection {
         let node_atom: Atom = "node".parse().expect("static valid atom");
         let none_atom: Atom = "none".parse().expect("static valid atom");
         let gen_call_atom: Atom = "$gen_call".parse().expect("static valid atom");
+        let alias_atom: Atom = "alias".parse().expect("static valid atom");
 
-        // {$gen_call, {FromPid, Ref}, {call, erlang, node, [], none}}
+        // OTP-canonical gen:call Tag is the improper list `[alias|Mref]`
+        // (gen.erl:251-262); a bare Ref happens to work today against rex
+        // because the receive loop below accepts any inbound message, but
+        // when ref-matching is added (scope doc Open Q4) the Tag must match
+        // OTP's shape exactly. Encode it correctly from the start.
+        let tag = Term::List {
+            elements: vec![Term::Atom(alias_atom)],
+            tail: Box::new(Term::Reference(ref_id)),
+        };
+
+        // {$gen_call, {FromPid, [alias|Mref]}, {call, erlang, node, [], none}}
         let probe = Term::Tuple(vec![
             Term::Atom(gen_call_atom),
-            Term::Tuple(vec![Term::Pid(from_pid.clone()), Term::Reference(ref_id)]),
+            Term::Tuple(vec![Term::Pid(from_pid.clone()), tag]),
             Term::Tuple(vec![
                 Term::Atom(call_atom),
                 Term::Atom(erlang_atom),
