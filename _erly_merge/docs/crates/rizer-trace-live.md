@@ -183,10 +183,18 @@ for the **Node-bound** shape (a hosting `rizer-node`'s
   Reply routing lands in a real mailbox; `group_leader:
   self_pid` becomes meaningful (IO arrives as messages, not
   silent drops); peer-side `process_info(Pid, ...)` sees a
-  real live pid. Note that the tracer port still uses its own
-  TCP tracer connection regardless of which constructor is
-  used; this Node binding affects the RPC control-plane
-  identity only. Lands when the first Node-hosted consumer
+  real live pid. The tracer port stays as its own dedicated
+  TCP channel regardless of which constructor is used --
+  by design, matching OTP's `dbg:tracer(port, _)` shape. Trace
+  traffic is high-volume and mostly binary; routing it through
+  dist as pid-targeted messages (the `dbg:tracer(process, Pid)`
+  shape) would impose per-message dist framing, atom-cache
+  header, and mailbox-enqueue overhead that defeats the
+  port-based design. A future consumer wanting pid-correlated
+  trace data would reach for a separate verb (e.g.
+  `TraceLive::with_node_message_tracing`); that's a different
+  data-plane shape, not something to retrofit into
+  `with_node`. Lands when the first Node-hosted consumer
   materialises (likely Wave-4 alongside `rizer-node`'s
   buildout).
 
