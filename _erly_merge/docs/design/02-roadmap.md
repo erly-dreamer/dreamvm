@@ -79,7 +79,7 @@ scope doc for the design contract.
 | `rizer-anchor`                 | 6    | 2    | ready (v0.1)                 | `docs/crates/rizer-anchor.md` |
 | `rizer-companion-beams`        | 2    | 2    | ready (v0.1)                 | `docs/crates/rizer-companion-beams.md` |
 | `rizer_companion` (Erlang lib) | --   | 2    | ready (v0.1)                 | (peer-side `.erl` source shipped via `rizer-companion-beams`) |
-| `rizer-dist-pool`              | 6    | 2    | anticipated                  | `docs/crates/rizer-dist-pool.md` |
+| `rizer-dist-pool`              | 6    | 2    | ready (v0.1)                 | `docs/crates/rizer-dist-pool.md` |
 | `rizer-cluster-strategy`       | 6    | 2    | ready (v0.1)                 | `docs/crates/rizer-cluster-strategy.md` |
 | `rizer-cluster` (widened)      | 6    | 2    | anticipated (widened scope)  | `docs/crates/rizer-cluster.md` |
 | `rizer-cluster-fanout`         | 7    | 3    | anticipated                  | `docs/crates/rizer-cluster-fanout.md` |
@@ -331,7 +331,7 @@ when the crate actually lands. Scope docs at
 | `rizer-erldist-tls-blocking`   | 5    | 4     | anticipated |
 | `rizer-cluster`                | 6    | 5     | anticipated (widened scope) |
 | `rizer-cluster-strategy`       | 6    | 5     | ready (v0.1) |
-| `rizer-dist-pool`              | 6    | 5     | anticipated |
+| `rizer-dist-pool`              | 6    | 5     | ready (v0.1) |
 | `rizer-anchor`                 | 6    | 5     | ready (v0.1) |
 | `rizer_companion` (Erlang lib) | --   | 5     | anticipated |
 | `rizer-cluster-fanout`         | 7    | 5     | anticipated |

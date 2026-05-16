@@ -34,49 +34,41 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Wave 2 in progress.** `rizer-anchor` ready (see *Last
-completed*); next chunk is `rizer-dist-pool` (sequential at
-v0.1, parallel earned by benchmark). After that: the widened
-`rizer-cluster` (`ets::first_keys` + Session-level codec
-delegation).
+**Wave 2 in progress.** `rizer-dist-pool` ready (see *Last
+completed*); next chunk is the widened `rizer-cluster`
+(`ets::first_keys` + Session-level codec delegation). After
+that Wave 2 closes; Wave 3 (fanout, TLS, rewriter) opens.
 
 ## Last completed
 
-**`rizer-anchor` v0.1.** Third Wave-2 chunk. Layer 6 peer-side
-cleanup-on-disconnect primitive: drives `rizer_companion`
-(bundled `.beam` matrix) over `rizer-rpc` to install a peer-
-side process that subscribes to `{nodedown, LocalNode}` via
-`monitor_node/2` and runs a typed `CleanupAction` list when
-the dist channel drops for any cause. Five-variant action enum
-plus typed `AnchorError` with `OrphanedInstall {
-DisconnectFired | Unknown }` for the mid-install reply-path
-failure case. Single-crate lifecycle pattern per CLAUDE.md.
-Install does: OTP-release probe -> matrix-select .beam ->
-`code:load_binary/3` -> version probe -> `install_anchor/2`.
-Drop is fire-and-forget; `cleanup_now` is the synchronous
-error-surfacing path. Tests: 4 lifecycle, 10 reply-unwrapping,
-2 `#[ignore]`-gated realotp.
+**`rizer-dist-pool` v0.1.** Fourth Wave-2 chunk. Layer 6
+connection pool keyed by `NodeName`, generic over
+`rizer_erldist::Adapter`. Blocking + tick-driven (no internal
+threads); consumer drives via `tick(timeout)` which returns
+queued `PoolEvent`s alongside the underlying adapter polling.
+Reconnect policy is a three-variant enum (`None`, `FixedDelay`,
+`ExponentialBackoff`) with `jitter_fraction` and optional
+deterministic `jitter_rng` for tests. Fan-out primitive takes a
+start-of-call peer-state snapshot and partitions into four
+buckets: `successes` / `failures` (closure invoked) and
+`skipped` with `SkipReason::{Connecting, Reconnecting, Failed}`
+(closure not invoked). Sequential at v0.1; parallel earned by
+benchmark per ADR 0015. Fan-out iterates in `NodeName`
+lexicographic order for deterministic diagnostics.
 
-Three review-fix sub-commits folded fresh-eyes review blockers:
-canonical-Adapter re-export, one-pass `decode_otp_release` with
-`UnexpectedReply` (no more fabricated `PeerOtpUnsupported {
-saw: 0 }`), new `MockAdapter::replies_then_drop` harness mode
-that genuinely reaches the `DisconnectFired` arm (multi-RPC
-install drop), scope-doc *Install failure semantics*
-reconciled with as-built five-step flow.
-
-Post-chunk sweep landed five follow-ons across the workspace:
-`rizer-eprof-live`'s mid-sleep channel-close test adopted the
-new `replies_then_drop` mode (replaces a self-flagged "cannot
-test this" deferral); `rizer-cluster-strategy` scope-doc drift
-fixed (`EpmdConnectOptions` naming, test-layout description,
-unimplemented "empty host" DoD claim); `xtask check-companion-
-beams` cached on an md5 digest (warm preflight ~1000ms ->
-~50ms for that gate); `rizer-otp-harness` gained
-`try_with_retry` next to `poll_until`, lifting the per-test
-retry loops out of the anchor realotp suite; the
-`DistEvent::Closed` reason-payload open question got anchor
-as its third consumer datapoint.
+Buildout + one review-fix commit. Review fixes folded four
+blockers: `ReconnectGaveUp.attempts = 1` (not 0) when an
+Up-then-down peer exhausts `None` policy (initial connect
+counts as attempt 1); dropped spurious `ReconnectAttempt`
+on the initial `Connecting -> Up` path (event belongs only
+to the `Reconnecting -> retry` path per scope-doc tick step
+2); genuine four-state `fan_out` DoD test using
+`FixedDelay { delay: 1ms, max_attempts: Some(2) }` to land
+Up + Connecting + Reconnecting + Failed in one pool; and
+`get_or_connect` for a `Reconnecting` peer now spin-ticks
+through the reconnect delay rather than returning `Timeout`
+immediately. Plus a major: M1 fan_out ordering. Tests: 20+
+lifecycle scenarios, 2 `#[ignore]`-gated realotp.
 
 ## Up next
 
