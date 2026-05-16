@@ -34,34 +34,45 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Wave 1, `rizer-rpc` widening.** Fifth and final Wave-1
-chunk. Brings the RPC crate to the surface declared in its
-scope doc: `erpc_call`, `server_call`, direct `gen_server_call`,
-and cancellation. Depends on the widened `rizer-erldist-blocking`
-adapter now that the acceptor flow and backpressure surface are
-in place.
-**DoD:** scope-doc Pending-implementation bullets cleared,
-unit tests green, five workspace gates green. Wave 1 reads
-flush when all three scope docs (`rizer-erldist`,
-`rizer-erldist-blocking`, `rizer-rpc`) match code. Detail in
-`docs/crates/rizer-rpc.md`.
+**Wave 2 kickoff.** Wave 1 (the protocol-stack widening:
+`rizer-erldist`, `rizer-erldist-blocking`, `rizer-rpc`) is done.
+Wave 2 ships the anchor + pool primitives: `rizer-anchor`
+(single-crate lifecycle per ADR 0017's "split when the seam is
+load-bearing"), the `rizer_companion` Erlang library as anchor's
+peer-side dependency, `rizer-dist-pool` (generic over `Adapter`
+so plaintext + TLS reuse; sequential fan-out at v0.1, parallel
+earned by benchmark), and `rizer-cluster-strategy`. The
+companion library also unblocks the widened `rizer-cluster`
+scope (`ets::first_keys` + `Session`-level codec delegation),
+landing in this wave alongside the new wave-2 crates. First
+chunk to pull: pick the smallest standalone piece -- the
+`rizer_companion` scaffold (no rizer-side dependencies) or
+`rizer-cluster-strategy` (pure types) -- and ship as a
+single-commit buildout per `feedback_single_commit_buildout`.
 
 ## Last completed
 
-**`rizer-erldist-blocking` widening.** Fourth Wave 1 chunk.
-Full acceptor surface (`DistListener` / `bind`, accept predicate,
-`AcceptDecision`), lifecycle event stream (`DistConnectionEvent`,
-`HandshakeBegin` / `HandshakeComplete` / `TickSent` /
-`TickReceived` / `BackpressureWarning` / `BackpressureRecovered` /
-`PeerNotResponding` / `PeerClosed` / `Closed`), backpressure
-hysteresis with configurable thresholds, pluggable `ClockSource`
-for deterministic tick testing, `send_blocking`, `health_check`,
-`DistConnectionStats`, and the full `DistBlockingError` +
-`TimeoutStage` enumeration. Three review-fix commits: `send_blocking`
-arm that was swallowing real I/O errors as Timeout, `health_check`
-building `from_pid` from the peer node instead of the local node,
-and missing health_check tests. 28 unit tests; scope-doc status
-flipped to `ready`; roadmap rows updated.
+**`rizer-rpc` widening.** Fifth and final Wave 1 chunk. Brought
+the RPC crate to its full declared surface: legacy verbs
+`call_with_gleader` / `block_call_with_gleader`, custom-target
+verbs `server_call` (raw `{self_pid, Msg}` 2-tuple, reply matched
+as `{ReplyWrapper, Node, Reply}`) and `gen_server_call`
+(`GenServerTarget::Named` / `Pid` discriminating `RegSend` vs
+`Send`), modern erpc verbs `erpc_call` / `erpc_call_with_options`
+/ `erpc_cast` routing through `SpawnRequest` with two-ref
+correlation (`spawn_index` + `result_ref_index`), and
+`cancel` with tombstone-preserving indices so late inbound
+replies are dropped silently. New types `GenServerTarget`,
+`ErpcOptions`, `ErpcReply`. `Rpc::new` widened to take
+`spawn_negotiated: bool`; `erpc_*` entry points fail-fast with
+`SpawnNotNegotiated` when false. Two new oracle scenarios
+(`rpc_server_call`, `erpc_call`). One review-fix commit:
+double-cancel was destroying the tombstone (late reply would
+resurrect as Ready); result_ref validation contract was
+documented but not enforced; result_ref_index leaked one
+HashMap entry per cancelled erpc call. 74 unit tests (from 43);
+scope-doc Status flipped to `ready (v0.1)`; both roadmap rows
+updated. Wave 1 done.
 
 ## Up next
 
@@ -76,17 +87,7 @@ strategy`, `rizer-cluster-fanout`, `rizer-erldist-tls-blocking`,
 erldist`, `rizer-erldist-blocking`, `rizer-rpc`, `rizer-cluster`.
 Pre-1.0 widening; no version bumps. Per-crate detail in
 `docs/crates/<name>.md`; implementation runs in five waves with
-Wave 1 in *Now*.
-
-**Wave 2: Anchor and pool primitives.** `rizer-anchor` (single-
-crate lifecycle per ADR 0017's "split when the seam is load-
-bearing") plus the `rizer_companion` Erlang library as anchor's
-peer-side dependency. `rizer-dist-pool` generic over `Adapter`
-so plaintext + TLS reuse (sequential fan-out at v0.1, parallel
-earned by benchmark). `rizer-cluster-strategy` lands alongside.
-The companion library also unblocks `rizer-cluster`'s widened
-scope (`ets::first_keys` + `Session`-level codec delegation),
-which lands in this wave alongside the new wave-2 crates.
+Wave 2 now in *Now* (Wave 1 done).
 
 **Wave 3: Fanout, TLS, rewriter.** `rizer-cluster-fanout`
 composes pool + strategy + cluster into multi-node fan-out with

@@ -75,7 +75,7 @@ scope doc for the design contract.
 | ------------------------------ | ---- | ---- | ---------------------------- | --------- |
 | `rizer-erldist`                | 4    | 1    | anticipated (widened scope)  | `docs/crates/rizer-erldist.md` |
 | `rizer-erldist-blocking`       | 5    | 1    | ready (v0.1)                 | `docs/crates/rizer-erldist-blocking.md` |
-| `rizer-rpc`                    | 4    | 1    | anticipated (widened scope)  | `docs/crates/rizer-rpc.md` |
+| `rizer-rpc`                    | 4    | 1    | ready (v0.1)                 | `docs/crates/rizer-rpc.md` |
 | `rizer-anchor`                 | 6    | 2    | anticipated                  | `docs/crates/rizer-anchor.md` |
 | `rizer_companion` (Erlang lib) | --   | 2    | anticipated                  | (peer-side; out-of-tree) |
 | `rizer-dist-pool`              | 6    | 2    | anticipated                  | `docs/crates/rizer-dist-pool.md` |
@@ -317,7 +317,7 @@ when the crate actually lands. Scope docs at
 | `rizer-boot-script`            | 2    | 2     | ready (v0.1) |
 | `rizer-epmd`                   | 3    | 3     | ready (v0.1) |
 | `rizer-erldist`                | 4    | 3     | anticipated (widened scope) |
-| `rizer-rpc`                    | 4    | 3     | anticipated (widened scope) |
+| `rizer-rpc`                    | 4    | 3     | ready (v0.1) |
 | `rizer-epmd-blocking`          | 5    | 4     | ready (v0.1) |
 | `rizer-erldist-blocking`       | 5    | 4     | ready (v0.1) |
 | `rizer-erldist-tls-blocking`   | 5    | 4     | anticipated |
