@@ -1251,6 +1251,8 @@ dependencies = [
 name = "rizer-companion-beams"
 version = "0.0.0"
 dependencies = [
+ "rizer-beam-format",
+ "rizer-etf",
  "rizer-symbols",
 ]
 

@@ -84,10 +84,6 @@ right .beam for a peer's OTP runtime.
 ### Public surface
 
 ```rust
-pub struct Node {
-    // ...
-}
-
 /// One supported peer OTP major version, with the .beam blob
 /// compiled against it.
 pub struct CompanionBeam {

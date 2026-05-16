@@ -7,10 +7,14 @@ publish.workspace = true
 description = "Bundled rizer_companion .beam matrix (one per supported peer-OTP major) for the rizer toolbox."
 
 # Layer 2: format / auth readers (see crates/xtask/src/main.rs::layer_map).
-# Same-layer DAGs allowed per ADR 0009. This crate carries only static
-# include_bytes!() payloads and depends solely on rizer-symbols for the
-# Atom identity type.  Surface declared in
-# `docs/crates/rizer-companion-beams.md`.
+# Same-layer DAGs allowed per ADR 0009. This crate carries the static
+# include_bytes!() payloads plus a small startup-time check that parses
+# each bundled .beam's `vsn` attribute and asserts agreement with the
+# crate's COMPANION_PROTOCOL_VSN constant -- which is why rizer-beam-format
+# and rizer-etf are in deps (both layer 2, one-way same-layer edge).
+# Surface declared in `docs/crates/rizer-companion-beams.md`.
 
 [dependencies]
+rizer-beam-format = { path = "../rizer-beam-format" }
+rizer-etf = { path = "../rizer-etf" }
 rizer-symbols = { path = "../rizer-symbols" }

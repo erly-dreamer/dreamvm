@@ -17,6 +17,12 @@ use super::shared::xtask_dir;
 const COMPANION_SRC_REL: &str = "../rizer-companion-beams/companion/rizer_companion.erl";
 const BEAMS_DIR_REL: &str = "../rizer-companion-beams/beams";
 
+/// Expected wire-protocol version of the companion. Must equal
+/// `rizer_companion_beams::COMPANION_PROTOCOL_VSN` and the
+/// `-vsn(N)` attribute inside `rizer_companion.erl`. Bumping any of
+/// the three is a coordinated change.
+const EXPECTED_VSN: u32 = 1;
+
 /// One row of the supported-peer-OTP matrix. Bumping the range is a
 /// deliberate stewardship change (see
 /// `docs/stewardship/peer-otp-range.md`). The minor/patch segments are
@@ -212,12 +218,14 @@ fn assert_vsn(beam_path: &std::path::Path, major: u32, alias: &str) -> Result<()
 
     let stdout = String::from_utf8_lossy(&out.stdout);
     let trimmed = stdout.trim();
+    let expected = format!("[{EXPECTED_VSN}]");
 
-    // OTP renders vsn=[1] as "[1]"
-    if trimmed != "[1]" {
+    if trimmed != expected {
         return Err(format!(
-            "OTP {major}: expected vsn=[1] in {}, got {trimmed:?}; \
-             protocol version mismatch -- update COMPANION_PROTOCOL_VSN or the .erl source",
+            "OTP {major}: expected vsn={expected} in {}, got {trimmed:?}; \
+             protocol version mismatch -- update EXPECTED_VSN, \
+             rizer_companion_beams::COMPANION_PROTOCOL_VSN, \
+             and the .erl source together",
             beam_path.display()
         ));
     }

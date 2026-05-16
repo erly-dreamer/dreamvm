@@ -15,6 +15,8 @@
 
 use std::sync::OnceLock;
 
+use rizer_beam_format::ParsedBeam;
+use rizer_etf::Term;
 use rizer_symbols::Atom;
 
 // ---------------------------------------------------------------------------
@@ -64,26 +66,82 @@ pub fn all() -> &'static [CompanionBeam] {
     CACHE.get_or_init(|| {
         let module = Atom::from_utf8(b"rizer_companion").expect("static atom valid");
         vec![
-            CompanionBeam {
-                otp_major: 26,
-                module: module.clone(),
-                companion_vsn: COMPANION_PROTOCOL_VSN,
-                bytes: BEAM_OTP_26,
-            },
-            CompanionBeam {
-                otp_major: 27,
-                module: module.clone(),
-                companion_vsn: COMPANION_PROTOCOL_VSN,
-                bytes: BEAM_OTP_27,
-            },
-            CompanionBeam {
-                otp_major: 28,
-                module,
-                companion_vsn: COMPANION_PROTOCOL_VSN,
-                bytes: BEAM_OTP_28,
-            },
+            build_entry(26, module.clone(), BEAM_OTP_26),
+            build_entry(27, module.clone(), BEAM_OTP_27),
+            build_entry(28, module, BEAM_OTP_28),
         ]
     })
+}
+
+/// Construct a `CompanionBeam` and assert its `vsn` attribute matches
+/// `COMPANION_PROTOCOL_VSN`.  The matching is enforced at build time by
+/// `xtask check-companion-beams`; this runtime check is the
+/// defense-in-depth that catches drift between the constant and a
+/// tampered or stale committed blob.  A mismatch is a packaging-bug
+/// invariant violation and panics loudly per the framework-level
+/// fail-fast rule (see `docs/stewardship/resilience.md`).
+fn build_entry(otp_major: u32, module: Atom, bytes: &'static [u8]) -> CompanionBeam {
+    let vsn = parse_vsn(bytes)
+        .unwrap_or_else(|e| panic!("rizer-companion-beams: OTP {otp_major} bundled .beam: {e}"));
+    if vsn != COMPANION_PROTOCOL_VSN {
+        panic!(
+            "rizer-companion-beams: OTP {otp_major} bundled .beam has vsn {vsn}, expected {COMPANION_PROTOCOL_VSN} -- regenerate via `cargo xtask gen-companion-beams`"
+        );
+    }
+    CompanionBeam {
+        otp_major,
+        module,
+        companion_vsn: vsn,
+        bytes,
+    }
+}
+
+/// Extract the single-integer `vsn` attribute from a `.beam`'s `Attr`
+/// chunk.  The Erlang compiler emits module-level `-vsn(N)` attributes
+/// as `{vsn, [N]}` entries in the `Attr` chunk's proplist, where `N` is
+/// any term -- we accept only the small-integer form because that's
+/// what `rizer_companion.erl` ships.  Any other shape is a packaging
+/// bug.
+fn parse_vsn(bytes: &[u8]) -> Result<u32, String> {
+    let parsed = ParsedBeam::parse(bytes).map_err(|e| format!("parsing .beam IFF: {e}"))?;
+    let attrs_term = parsed
+        .attributes()
+        .ok_or_else(|| String::from("`Attr` chunk absent"))?
+        .map_err(|e| format!("decoding `Attr` chunk ETF: {e}"))?;
+
+    let pairs = match &attrs_term {
+        Term::List { elements, tail } if matches!(**tail, Term::Nil) => elements,
+        Term::Nil => return Err(String::from("`Attr` chunk is empty -- no `vsn` attribute")),
+        _ => return Err(format!("`Attr` chunk is not a proper list: {attrs_term:?}")),
+    };
+
+    for entry in pairs {
+        let Term::Tuple(fields) = entry else { continue };
+        let [Term::Atom(key), value] = fields.as_slice() else {
+            continue;
+        };
+        if key.as_str() != "vsn" {
+            continue;
+        }
+        let inner = match value {
+            Term::List { elements, tail } if matches!(**tail, Term::Nil) && elements.len() == 1 => {
+                &elements[0]
+            }
+            _ => {
+                return Err(format!(
+                    "`vsn` attribute value is not a one-element list: {value:?}"
+                ));
+            }
+        };
+        return match inner {
+            Term::SmallInteger(n) => Ok(u32::from(*n)),
+            Term::Integer(n) if *n >= 0 => Ok(*n as u32),
+            _ => Err(format!(
+                "`vsn` element is not a non-negative integer: {inner:?}"
+            )),
+        };
+    }
+    Err(String::from("`vsn` attribute not present in `Attr` chunk"))
 }
 
 /// Pick the `.beam` whose `otp_major` matches the peer's OTP major version.
