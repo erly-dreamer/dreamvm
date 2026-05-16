@@ -34,48 +34,45 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Wave 2 kickoff.** Wave 1 (the protocol-stack widening:
-`rizer-erldist`, `rizer-erldist-blocking`, `rizer-rpc`) is done.
-Wave 2 ships the anchor + pool primitives: `rizer-anchor`
-(single-crate lifecycle per ADR 0017's "split when the seam is
-load-bearing"), the `rizer_companion` Erlang library as anchor's
-peer-side dependency, `rizer-dist-pool` (generic over `Adapter`
-so plaintext + TLS reuse; sequential fan-out at v0.1, parallel
-earned by benchmark), and `rizer-cluster-strategy`. The
-companion library also unblocks the widened `rizer-cluster`
-scope (`ets::first_keys` + `Session`-level codec delegation),
-landing in this wave alongside the new wave-2 crates. First
-chunk to pull: pick the smallest standalone piece -- the
-`rizer_companion` scaffold (no rizer-side dependencies) or
-`rizer-cluster-strategy` (pure types) -- and ship as a
-single-commit buildout per `feedback_single_commit_buildout`.
+**Wave 2 kickoff.** Wave 1 done; post-Wave-1 retrospective
+sweep landed (see *Last completed*). Wave 2 ships the anchor
++ pool primitives: `rizer-companion-beams` (bundled `.beam`
+deployment for peer-side `rizer_companion`; layer 2),
+`rizer-anchor` (depends on `-beams` for peer-side code
+distribution), `rizer-dist-pool` (generic over `Adapter`;
+sequential at v0.1, parallel earned by benchmark),
+`rizer-cluster-strategy`, plus the widened `rizer-cluster`
+(`ets::first_keys` + Session-level codec delegation).
+**Recommended first chunk:** `rizer-companion-beams` --
+smallest, foundational (only `rizer-symbols`), unblocks
+anchor + cluster, forces the `gen-companion-beams` /
+`check-companion-beams` xtask infrastructure to land
+alongside. `rizer-cluster-strategy` (pure types) is the
+alternative if the xtask scaffolding waits. Either ships as
+a single-commit buildout per `feedback_single_commit_buildout`.
 
 ## Last completed
 
-**Wave 1 closeout.** Three protocol-stack widenings complete:
-`rizer-erldist` (the wire crate -- handshake events, post-
-handshake controls, atom-cache headers, SPAWN op family, _TT
-opcodes, full DistError taxonomy, concurrent in-flight reply
-interleaving test), `rizer-erldist-blocking` (the adapter --
-listener / acceptor surface, lifecycle events, backpressure
-hysteresis, pluggable ClockSource, send_blocking, health_check,
-DistConnectionStats, DistBlockingError + TimeoutStage), and
-`rizer-rpc` (the application-protocol crate -- legacy rex +
-custom-target + modern erpc paths, two-ref erpc correlation,
-idempotent cancel tombstone, result_ref validation, eight
-oracle scenarios). Three scope-doc Status flips landed; second-
-pass review surfaced one wire bug (`erpc_cast` was emitting the
-bare atom `no_reply` instead of OTP's `{reply, no}` tuple per
-`erpc.erl:1247-1248`), one panic path (`NodeName::parse` did
-not enforce OTP's 255-codepoint atom cap, so a long node name
-crashed downstream atom synthesis), and four scope-doc / API
-drifts (Rpc::new now takes `spawn_negotiated`, server_call /
-gen_server_call return `(PendingId, DistMessage)` not Result,
-erpc_call_with_options takes `&ErpcOptions`, public self_pid()
-accessor undocumented). All fixed; an `erpc_cast` oracle
-scenario added (8 scenarios total). by-design.md gained an
-entry explaining the deliberate `block_call` group-leader
-divergence from OTP.
+**Post-Wave-1 retrospective sweep.** Multi-front cleanup
+after the original Wave-1 "done" claim. Real bugs found and
+fixed: `NodeName::parse` panic on long node names, `erpc_call*`
+and `erpc_cast` wire-shape options drifted from OTP (BIF
+strips local-control options before the wire per
+`dist.c:5959`), `health_check` Tag was a bare ref instead of
+`[alias|Mref]`, `result_ref_index` was write-only dead state.
+Probes gained capture sanity checks. `rizer-cover` rolled back
+from `ready` to `anticipated` (ADR-0005 violation: scope-doc
+widening landed but no code followed). New ADR 0022
+established the two-constructor pattern for client-style
+crates (standalone vs Node-bound); pattern propagated to
+`rizer-rpc` and 15 phase-9.5 `-live` wrappers. New
+`rizer-companion-beams` scope doc resolves the
+companion-deployment open question (bundled `.beam` matrix per
+peer-OTP-major); `peer-otp-range.md` gained the matrix policy.
+`test-discipline.md` and ADR 0008 gained the
+oracle-structural-assertion rule (every wire-shape field in
+the scope doc must be in the assertion, not just the
+convenient ones). Detail in `git log` since `ef819ff`.
 
 ## Up next
 
@@ -112,9 +109,10 @@ cluster`. Single-crate lifecycle-oriented; ADR 0017's sans-io /
 `-live` split does not apply (codec lives in `rizer-cover`).
 
 Cross-wave first steps (workspace `Cargo.toml` additions, xtask
-`layer_map`, `rizer_companion` scaffold, oracle probes, harness
-extensions, multi-OTP CI matrix) detailed in
-`docs/design/02-roadmap.md` "First steps" section.
+`layer_map`, `rizer-companion-beams` crate scaffold with the
+`gen-companion-beams` / `check-companion-beams` xtask targets,
+oracle probes, harness extensions, multi-OTP CI matrix)
+detailed in `docs/design/02-roadmap.md` "First steps" section.
 
 ### Other active threads (parked behind the buildout)
 
