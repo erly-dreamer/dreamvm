@@ -315,8 +315,8 @@ fn sample_mid_sleep_channel_close_surfaces_nodedown() {
         Term::Tuple(vec![atom_term("ok"), atom_term("ok")]), // eprof:start
         atom_term("ok"),                                     // eprof:log
         atom_term("profiling"),                              // eprof:start_profiling
-        // No 4th reply -- the adapter drops the channel after the
-        // 4th send (sleep) and the next poll emits Closed.
+                                                             // No 4th reply -- the adapter drops the channel after the
+                                                             // 4th send (sleep) and the next poll emits Closed.
     ];
     let (adapter, sent) = MockAdapter::replies_then_drop(replies);
     let mut live = EprofLive::with_adapter(adapter, mock_rpc(), mock_peer_info());
