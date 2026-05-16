@@ -1,0 +1,471 @@
+//! Reply decoders for `rizer_companion` RPC calls.
+//!
+//! Each function decodes a [`Term`] reply from one companion RPC. On
+//! unexpected shapes, returns a typed [`AnchorError::UnexpectedReply`]
+//! carrying a [`TermDescription`] -- never a debug-stringified or
+//! fabricated value.
+
+use rizer_etf::{Term, describe_term};
+use rizer_symbols::Pid;
+
+use crate::error::{AnchorError, CompanionError};
+
+// ---------------------------------------------------------------------------
+// version/0 reply
+// ---------------------------------------------------------------------------
+
+/// Decode the reply from `rizer_companion:version/0`.
+///
+/// Expected shape: a non-negative integer. Any other shape is
+/// `UnexpectedReply`.
+pub fn decode_version<E: std::error::Error + 'static>(reply: Term) -> Result<u32, AnchorError<E>> {
+    match &reply {
+        Term::SmallInteger(n) => return Ok(*n as u32),
+        Term::Integer(n) if *n >= 0 => return Ok(*n as u32),
+        _ => {}
+    }
+    Err(AnchorError::UnexpectedReply {
+        context: "rizer_companion:version",
+        term: describe_term(&reply),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// erlang:system_info(otp_release) reply
+// ---------------------------------------------------------------------------
+
+/// Decode the reply from `erlang:system_info(otp_release)`.
+///
+/// OTP returns a charlist (list of codepoints). Parse it into a `String`
+/// then parse the OTP major version integer. Returns
+/// `CompanionError::PeerOtpUnsupported { saw: 0, range }` on parse
+/// failure, and the actual `saw` if the parsed value is outside the
+/// supported range.
+pub fn decode_otp_release<E: std::error::Error + 'static>(
+    reply: Term,
+    supported_range: (u32, u32),
+) -> Result<u32, AnchorError<E>> {
+    let s = charlist_to_string(&reply).ok_or_else(|| AnchorError::UnexpectedReply {
+        context: "erlang:system_info(otp_release)",
+        term: describe_term(&reply),
+    })?;
+
+    let major: u32 = s.parse().unwrap_or(0);
+
+    if major == 0 && s.parse::<u32>().is_err() {
+        return Err(AnchorError::Companion(CompanionError::PeerOtpUnsupported {
+            saw: 0,
+            range: supported_range,
+        }));
+    }
+
+    Ok(major)
+}
+
+/// Decode the reply from `code:load_binary/3`.
+///
+/// Expected shapes:
+/// - `{module, rizer_companion}` -> `Ok(())`
+/// - `{error, Reason}` -> `CompanionLoadFailed { reason }`
+/// - anything else -> `UnexpectedReply`
+pub fn decode_load_binary<E: std::error::Error + 'static>(
+    reply: Term,
+) -> Result<(), AnchorError<E>> {
+    match &reply {
+        Term::Tuple(elems) if elems.len() == 2 => {
+            if atom_eq(&elems[0], "module") {
+                return Ok(());
+            }
+            if atom_eq(&elems[0], "error") {
+                let reason = elems[1].clone();
+                return Err(AnchorError::Companion(
+                    CompanionError::CompanionLoadFailed { reason },
+                ));
+            }
+        }
+        _ => {}
+    }
+    Err(AnchorError::UnexpectedReply {
+        context: "code:load_binary",
+        term: describe_term(&reply),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// install_anchor/2 reply
+// ---------------------------------------------------------------------------
+
+/// Decode the reply from `rizer_companion:install_anchor/2`.
+///
+/// Expected shapes:
+/// - `{ok, Pid}` -> `Ok(Pid)`
+/// - `{error, {bad_action, _}}` -> `CompanionError::InvalidAction`
+/// - `{error, Reason}` -> `CompanionError::PeerError`
+/// - anything else -> `UnexpectedReply`
+pub fn decode_install_anchor<E: std::error::Error + 'static>(
+    reply: Term,
+) -> Result<Pid, AnchorError<E>> {
+    match &reply {
+        Term::Tuple(elems) if elems.len() == 2 => {
+            if atom_eq(&elems[0], "ok")
+                && let Term::Pid(pid) = &elems[1]
+            {
+                return Ok(pid.clone());
+            }
+            if atom_eq(&elems[0], "error") {
+                return Err(map_companion_error(elems[1].clone()));
+            }
+        }
+        _ => {}
+    }
+    Err(AnchorError::UnexpectedReply {
+        context: "rizer_companion:install_anchor",
+        term: describe_term(&reply),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// update_anchor/2 reply
+// ---------------------------------------------------------------------------
+
+/// Decode the reply from `rizer_companion:update_anchor/2`.
+///
+/// Expected shapes:
+/// - `ok` (atom) -> `Ok(())`
+/// - `{error, Reason}` -> companion error
+/// - anything else -> `UnexpectedReply`
+pub fn decode_update_anchor<E: std::error::Error + 'static>(
+    reply: Term,
+) -> Result<(), AnchorError<E>> {
+    match &reply {
+        Term::Atom(a) if a.as_str() == "ok" => return Ok(()),
+        Term::Tuple(elems) if elems.len() == 2 && atom_eq(&elems[0], "error") => {
+            return Err(map_companion_error(elems[1].clone()));
+        }
+        _ => {}
+    }
+    Err(AnchorError::UnexpectedReply {
+        context: "rizer_companion:update_anchor",
+        term: describe_term(&reply),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// ping_anchor/1 reply
+// ---------------------------------------------------------------------------
+
+/// Decode the reply from `rizer_companion:ping_anchor/1`.
+///
+/// Expected shapes:
+/// - `pong` (atom) -> `Ok(())`
+/// - `{error, Reason}` -> companion error
+/// - anything else -> `UnexpectedReply`
+pub fn decode_ping_anchor<E: std::error::Error + 'static>(
+    reply: Term,
+) -> Result<(), AnchorError<E>> {
+    match &reply {
+        Term::Atom(a) if a.as_str() == "pong" => return Ok(()),
+        Term::Tuple(elems) if elems.len() == 2 && atom_eq(&elems[0], "error") => {
+            return Err(map_companion_error(elems[1].clone()));
+        }
+        _ => {}
+    }
+    Err(AnchorError::UnexpectedReply {
+        context: "rizer_companion:ping_anchor",
+        term: describe_term(&reply),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// cleanup_anchor/1 reply
+// ---------------------------------------------------------------------------
+
+/// Decode the reply from `rizer_companion:cleanup_anchor/1`.
+///
+/// Expected shapes:
+/// - `ok` (atom) -> `Ok(())`
+/// - `{error, Reason}` -> companion error
+/// - anything else -> `UnexpectedReply`
+pub fn decode_cleanup_anchor<E: std::error::Error + 'static>(
+    reply: Term,
+) -> Result<(), AnchorError<E>> {
+    match &reply {
+        Term::Atom(a) if a.as_str() == "ok" => return Ok(()),
+        Term::Tuple(elems) if elems.len() == 2 && atom_eq(&elems[0], "error") => {
+            return Err(map_companion_error(elems[1].clone()));
+        }
+        _ => {}
+    }
+    Err(AnchorError::UnexpectedReply {
+        context: "rizer_companion:cleanup_anchor",
+        term: describe_term(&reply),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+/// Map a companion `{error, Reason}` reason term to a typed
+/// [`AnchorError<E>`]. Dispatches on known companion error shapes:
+/// - `{bad_action, _}` -> `CompanionError::InvalidAction`
+/// - anything else -> `CompanionError::PeerError` (forwarded verbatim)
+fn map_companion_error<E: std::error::Error + 'static>(reason: Term) -> AnchorError<E> {
+    // {bad_action, _} -- companion validation rejected the action list
+    if let Term::Tuple(elems) = &reason
+        && elems.len() == 2
+        && atom_eq(&elems[0], "bad_action")
+    {
+        return AnchorError::Companion(CompanionError::InvalidAction {
+            reason: "companion rejected action shape (bad_action)",
+        });
+    }
+    AnchorError::Companion(CompanionError::PeerError { reason })
+}
+
+fn atom_eq(t: &Term, name: &str) -> bool {
+    matches!(t, Term::Atom(a) if a.as_str() == name)
+}
+
+/// Convert a charlist (list of integer codepoints) into a `String`.
+/// Returns `None` if the term is not a charlist.
+fn charlist_to_string(t: &Term) -> Option<String> {
+    match t {
+        Term::Nil => Some(String::new()),
+        Term::List { elements, tail } => {
+            if !matches!(**tail, Term::Nil) {
+                return None;
+            }
+            let mut s = String::with_capacity(elements.len());
+            for e in elements {
+                let cp = match e {
+                    Term::SmallInteger(n) => *n as u32,
+                    Term::Integer(n) if *n >= 0 => *n as u32,
+                    _ => return None,
+                };
+                let c = char::from_u32(cp)?;
+                s.push(c);
+            }
+            Some(s)
+        }
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rizer_etf::Term;
+    use rizer_symbols::{Atom, Pid};
+
+    fn atom_term(s: &str) -> Term {
+        Term::Atom(Atom::from_utf8(s.as_bytes()).unwrap())
+    }
+
+    fn error_tuple(reason: Term) -> Term {
+        Term::Tuple(vec![atom_term("error"), reason])
+    }
+
+    fn make_pid() -> Pid {
+        let node_atom = Atom::from_utf8(b"target@127.0.0.1").unwrap();
+        Pid::new(node_atom, 1, 0, 1)
+    }
+
+    // --- version ---
+
+    #[test]
+    fn decode_version_small_integer() {
+        let result: Result<u32, AnchorError<std::io::Error>> =
+            decode_version(Term::SmallInteger(1));
+        assert_eq!(result.unwrap(), 1);
+    }
+
+    #[test]
+    fn decode_version_integer() {
+        let result: Result<u32, AnchorError<std::io::Error>> = decode_version(Term::Integer(2));
+        assert_eq!(result.unwrap(), 2);
+    }
+
+    #[test]
+    fn decode_version_unexpected_shape() {
+        let result: Result<u32, AnchorError<std::io::Error>> = decode_version(atom_term("wat"));
+        assert!(matches!(
+            result.unwrap_err(),
+            AnchorError::UnexpectedReply {
+                context: "rizer_companion:version",
+                ..
+            }
+        ));
+    }
+
+    // --- otp_release ---
+
+    #[test]
+    fn decode_otp_release_charlist() {
+        let release = charlist("27");
+        let result: Result<u32, AnchorError<std::io::Error>> =
+            decode_otp_release(release, (26, 28));
+        assert_eq!(result.unwrap(), 27);
+    }
+
+    #[test]
+    fn decode_otp_release_non_charlist() {
+        let result: Result<u32, AnchorError<std::io::Error>> =
+            decode_otp_release(atom_term("nope"), (26, 28));
+        assert!(matches!(
+            result.unwrap_err(),
+            AnchorError::UnexpectedReply {
+                context: "erlang:system_info(otp_release)",
+                ..
+            }
+        ));
+    }
+
+    // --- load_binary ---
+
+    #[test]
+    fn decode_load_binary_ok() {
+        let reply = Term::Tuple(vec![atom_term("module"), atom_term("rizer_companion")]);
+        let result: Result<(), AnchorError<std::io::Error>> = decode_load_binary(reply);
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn decode_load_binary_error() {
+        let reply = error_tuple(atom_term("badfile"));
+        let result: Result<(), AnchorError<std::io::Error>> = decode_load_binary(reply);
+        assert!(matches!(
+            result.unwrap_err(),
+            AnchorError::Companion(CompanionError::CompanionLoadFailed { .. })
+        ));
+    }
+
+    // --- install_anchor ---
+
+    #[test]
+    fn decode_install_anchor_ok() {
+        let pid = make_pid();
+        let reply = Term::Tuple(vec![atom_term("ok"), Term::Pid(pid.clone())]);
+        let result: Result<Pid, AnchorError<std::io::Error>> = decode_install_anchor(reply);
+        assert_eq!(result.unwrap(), pid);
+    }
+
+    #[test]
+    fn decode_install_anchor_bad_action() {
+        let reason = Term::Tuple(vec![atom_term("bad_action"), atom_term("unknown_action")]);
+        let reply = error_tuple(reason);
+        let result: Result<Pid, AnchorError<std::io::Error>> = decode_install_anchor(reply);
+        assert!(matches!(
+            result.unwrap_err(),
+            AnchorError::Companion(CompanionError::InvalidAction { .. })
+        ));
+    }
+
+    #[test]
+    fn decode_install_anchor_peer_error() {
+        let reply = error_tuple(atom_term("noproc"));
+        let result: Result<Pid, AnchorError<std::io::Error>> = decode_install_anchor(reply);
+        assert!(matches!(
+            result.unwrap_err(),
+            AnchorError::Companion(CompanionError::PeerError { .. })
+        ));
+    }
+
+    #[test]
+    fn decode_install_anchor_unexpected() {
+        let result: Result<Pid, AnchorError<std::io::Error>> =
+            decode_install_anchor(atom_term("wat"));
+        assert!(matches!(
+            result.unwrap_err(),
+            AnchorError::UnexpectedReply {
+                context: "rizer_companion:install_anchor",
+                ..
+            }
+        ));
+    }
+
+    // --- ping_anchor ---
+
+    #[test]
+    fn decode_ping_pong() {
+        let result: Result<(), AnchorError<std::io::Error>> = decode_ping_anchor(atom_term("pong"));
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn decode_ping_peer_error() {
+        let reply = error_tuple(atom_term("noproc"));
+        let result: Result<(), AnchorError<std::io::Error>> = decode_ping_anchor(reply);
+        assert!(matches!(
+            result.unwrap_err(),
+            AnchorError::Companion(CompanionError::PeerError { .. })
+        ));
+    }
+
+    // --- update_anchor ---
+
+    #[test]
+    fn decode_update_ok() {
+        let result: Result<(), AnchorError<std::io::Error>> = decode_update_anchor(atom_term("ok"));
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn decode_update_peer_error() {
+        let reply = error_tuple(atom_term("timeout"));
+        let result: Result<(), AnchorError<std::io::Error>> = decode_update_anchor(reply);
+        assert!(matches!(
+            result.unwrap_err(),
+            AnchorError::Companion(CompanionError::PeerError { .. })
+        ));
+    }
+
+    // --- cleanup_anchor ---
+
+    #[test]
+    fn decode_cleanup_ok() {
+        let result: Result<(), AnchorError<std::io::Error>> =
+            decode_cleanup_anchor(atom_term("ok"));
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn decode_cleanup_peer_error() {
+        let reply = error_tuple(atom_term("noproc"));
+        let result: Result<(), AnchorError<std::io::Error>> = decode_cleanup_anchor(reply);
+        assert!(matches!(
+            result.unwrap_err(),
+            AnchorError::Companion(CompanionError::PeerError { .. })
+        ));
+    }
+
+    // --- charlist_to_string ---
+
+    #[test]
+    fn charlist_to_string_empty() {
+        assert_eq!(charlist_to_string(&Term::Nil), Some(String::new()));
+    }
+
+    #[test]
+    fn charlist_to_string_ascii() {
+        let t = charlist("27");
+        assert_eq!(charlist_to_string(&t), Some("27".to_owned()));
+    }
+
+    // helper
+    fn charlist(s: &str) -> Term {
+        let elements: Vec<Term> = s.chars().map(|c| Term::Integer(c as i32)).collect();
+        if elements.is_empty() {
+            Term::Nil
+        } else {
+            Term::List {
+                elements,
+                tail: Box::new(Term::Nil),
+            }
+        }
+    }
+}

@@ -1,0 +1,361 @@
+//! `Anchor<A>` -- peer-side cleanup-on-disconnect handle.
+//!
+//! Owns the peer-side anchor pid, borrows the `Rpc` state machine and
+//! `Adapter` for the lifetime of the install. The peer-side process is
+//! the authoritative cleanup mechanism; this handle is the user-facing
+//! API for `update` / `ping` / `cleanup_now`.
+
+use std::time::{Duration, Instant};
+
+use rizer_companion_beams::COMPANION_PROTOCOL_VSN;
+use rizer_erldist::{DistEvent, DistMessage};
+use rizer_etf::Term;
+use rizer_rpc::{PendingId, Rpc, Status};
+use rizer_symbols::{NodeName, Pid};
+
+pub use rizer_erldist_blocking::Adapter;
+
+use crate::decoding::{
+    decode_cleanup_anchor, decode_install_anchor, decode_load_binary, decode_otp_release,
+    decode_ping_anchor, decode_update_anchor, decode_version,
+};
+use crate::encoding::{
+    args_cleanup_anchor, args_install_anchor, args_load_binary, args_ping_anchor,
+    args_system_info_otp_release, args_update_anchor, args_version,
+};
+use crate::error::{AnchorError, CompanionError, OrphanState};
+use crate::types::CleanupAction;
+
+/// Compile-time minimum acceptable companion protocol version.
+///
+/// Equals [`rizer_companion_beams::COMPANION_PROTOCOL_VSN`]; the bundled
+/// blobs must speak this version or higher.
+pub const MIN_COMPANION_VERSION: u32 = COMPANION_PROTOCOL_VSN;
+
+// ---------------------------------------------------------------------------
+// RPC labels (static strings for error messages)
+// ---------------------------------------------------------------------------
+
+const LABEL_VERSION: &str = "rizer_companion:version";
+const LABEL_SYSTEM_INFO: &str = "erlang:system_info";
+const LABEL_LOAD_BINARY: &str = "code:load_binary";
+const LABEL_UPDATE: &str = "rizer_companion:update_anchor";
+const LABEL_PING: &str = "rizer_companion:ping_anchor";
+const LABEL_CLEANUP: &str = "rizer_companion:cleanup_anchor";
+
+// ---------------------------------------------------------------------------
+// Anchor
+// ---------------------------------------------------------------------------
+
+/// A live anchor handle for a peer-side cleanup-on-disconnect process.
+///
+/// Constructed by [`Anchor::install`], which:
+/// 1. Queries the peer's OTP major version.
+/// 2. Picks the matching `.beam` from `rizer-companion-beams`.
+/// 3. Loads it onto the peer via `code:load_binary/3`.
+/// 4. Probes the companion version; aborts on mismatch.
+/// 5. Calls `rizer_companion:install_anchor/2` and holds the returned pid.
+///
+/// `Drop` is fire-and-forget: it does not issue an RPC. The peer-side
+/// anchor process owns the cleanup-on-disconnect contract.
+pub struct Anchor<'a, A: Adapter> {
+    rpc: &'a mut Rpc,
+    adapter: &'a mut A,
+    anchor_pid: Pid,
+    // Retained so callers can inspect or for future discover-and-adopt.
+    #[allow(dead_code)]
+    local_node: NodeName,
+}
+
+impl<'a, A: Adapter> Anchor<'a, A> {
+    /// Install an anchor on the peer.
+    ///
+    /// Steps (in order):
+    /// 1. Query `erlang:system_info(otp_release)` to determine the peer's
+    ///    OTP major.
+    /// 2. Pick the matching `.beam` from `rizer-companion-beams`; surface
+    ///    [`CompanionError::PeerOtpUnsupported`] if none matches.
+    /// 3. Load the `.beam` via `code:load_binary/3`.
+    /// 4. Probe `rizer_companion:version/0`; surface
+    ///    [`CompanionError::CompanionVsnMismatch`] if below
+    ///    [`MIN_COMPANION_VERSION`].
+    /// 5. Call `rizer_companion:install_anchor/2`; return handle.
+    ///
+    /// If step 5's reply fails mid-flight (adapter closed, timeout),
+    /// returns [`AnchorError::OrphanedInstall`] -- the peer-side process
+    /// is alive and will run cleanup on disconnect.
+    pub fn install(
+        rpc: &'a mut Rpc,
+        adapter: &'a mut A,
+        local_node: NodeName,
+        actions: Vec<CleanupAction>,
+        timeout: Duration,
+    ) -> Result<Self, AnchorError<A::Error>> {
+        // Step 1: query OTP major version.
+        let (pending_id, msg) = rpc.call(
+            atom("erlang"),
+            atom("system_info"),
+            args_system_info_otp_release(),
+        );
+        send_msg(adapter, msg)?;
+        let release_reply = drive_pending(adapter, rpc, pending_id, timeout, LABEL_SYSTEM_INFO)?;
+
+        let beams = rizer_companion_beams::all();
+        let supported_range = otp_range(beams);
+        let otp_major = decode_otp_release(release_reply, supported_range)?;
+
+        // Step 2: pick matching .beam.
+        let companion_beam = rizer_companion_beams::for_otp_major(otp_major).ok_or_else(|| {
+            AnchorError::Companion(CompanionError::PeerOtpUnsupported {
+                saw: otp_major,
+                range: supported_range,
+            })
+        })?;
+
+        // Step 3: load the .beam onto the peer.
+        let (pending_id, msg) = rpc.call(
+            atom("code"),
+            atom("load_binary"),
+            args_load_binary(companion_beam.bytes),
+        );
+        send_msg(adapter, msg)?;
+        let load_reply = drive_pending(adapter, rpc, pending_id, timeout, LABEL_LOAD_BINARY)?;
+        decode_load_binary(load_reply)?;
+
+        // Step 4: probe companion version.
+        let (pending_id, msg) = rpc.call(atom("rizer_companion"), atom("version"), args_version());
+        send_msg(adapter, msg)?;
+        let vsn_reply = drive_pending(adapter, rpc, pending_id, timeout, LABEL_VERSION)?;
+        let peer_vsn: u32 = decode_version(vsn_reply)?;
+        if peer_vsn < MIN_COMPANION_VERSION {
+            return Err(AnchorError::Companion(
+                CompanionError::CompanionVsnMismatch {
+                    peer_vsn,
+                    our_vsn: MIN_COMPANION_VERSION,
+                },
+            ));
+        }
+
+        // Step 5: install the anchor. This is the mid-install failure zone:
+        // if the RPC has been sent but the reply does not arrive, the peer
+        // has already spawned the anchor process.
+        let (pending_id, msg) = rpc.call(
+            atom("rizer_companion"),
+            atom("install_anchor"),
+            args_install_anchor(&local_node, actions),
+        );
+        send_msg(adapter, msg)?;
+
+        // Drive the pending with orphan-aware error handling.
+        let anchor_pid = drive_install_pending(adapter, rpc, pending_id, timeout)?;
+
+        Ok(Self {
+            rpc,
+            adapter,
+            anchor_pid,
+            local_node,
+        })
+    }
+
+    /// Replace the cleanup action list on the live anchor.
+    pub fn update(
+        &mut self,
+        actions: Vec<CleanupAction>,
+        timeout: Duration,
+    ) -> Result<(), AnchorError<A::Error>> {
+        let (pending_id, msg) = self.rpc.call(
+            atom("rizer_companion"),
+            atom("update_anchor"),
+            args_update_anchor(&self.anchor_pid, actions),
+        );
+        send_msg(self.adapter, msg)?;
+        let reply = drive_pending(self.adapter, self.rpc, pending_id, timeout, LABEL_UPDATE)?;
+        decode_update_anchor(reply)
+    }
+
+    /// Verify the peer-side anchor process is alive.
+    pub fn ping(&mut self, timeout: Duration) -> Result<(), AnchorError<A::Error>> {
+        let (pending_id, msg) = self.rpc.call(
+            atom("rizer_companion"),
+            atom("ping_anchor"),
+            args_ping_anchor(&self.anchor_pid),
+        );
+        send_msg(self.adapter, msg)?;
+        let reply = drive_pending(self.adapter, self.rpc, pending_id, timeout, LABEL_PING)?;
+        decode_ping_anchor(reply)
+    }
+
+    /// Run cleanup actions immediately and terminate the anchor process.
+    ///
+    /// Consumes `self`; the synchronous reply confirms the actions
+    /// completed (or surfaces the typed error).
+    pub fn cleanup_now(self, timeout: Duration) -> Result<(), AnchorError<A::Error>> {
+        let anchor_pid = self.anchor_pid.clone();
+        let (pending_id, msg) = self.rpc.call(
+            atom("rizer_companion"),
+            atom("cleanup_anchor"),
+            args_cleanup_anchor(&anchor_pid),
+        );
+        send_msg(self.adapter, msg)?;
+        let reply = drive_pending(self.adapter, self.rpc, pending_id, timeout, LABEL_CLEANUP)?;
+        decode_cleanup_anchor(reply)
+    }
+
+    /// The peer-side anchor pid. Introspection only.
+    pub fn anchor_pid(&self) -> &Pid {
+        &self.anchor_pid
+    }
+}
+
+impl<A: Adapter> Drop for Anchor<'_, A> {
+    /// Best-effort fire-and-forget. Does not issue an RPC -- the peer-side
+    /// anchor process owns the cleanup-on-disconnect contract. The Rust
+    /// handle going out of scope does not by itself drop the dist channel;
+    /// the consumer's connection lifecycle owns that.
+    ///
+    /// Consumers who care about cleanup errors call `cleanup_now()`.
+    fn drop(&mut self) {
+        // Nothing to do: the peer-side process monitors the dist channel
+        // and runs actions on {nodedown, _}. Drop is documented as
+        // fire-and-forget per scope doc Behavioural guarantee #3.
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+fn atom(s: &str) -> rizer_symbols::Atom {
+    rizer_symbols::Atom::from_utf8(s.as_bytes()).expect("static atom fits OTP cap")
+}
+
+fn send_msg<A: Adapter>(adapter: &mut A, msg: DistMessage) -> Result<(), AnchorError<A::Error>> {
+    adapter.send(msg).map_err(AnchorError::Adapter)
+}
+
+fn poll_events<A: Adapter>(
+    adapter: &mut A,
+    timeout: Duration,
+) -> Result<Vec<DistEvent>, AnchorError<A::Error>> {
+    adapter.poll(timeout).map_err(AnchorError::Adapter)
+}
+
+/// Drive a pending RPC to completion within `timeout`.
+///
+/// Returns:
+/// - `Ok(Term)` on `Status::Ready`.
+/// - `Err(AnchorError::Rpc(Status::Unknown))` when the dist channel
+///   closes (`Status::Unknown` after `Closed` event).
+/// - `Err(AnchorError::Rpc(Status::Pending))` on timeout (Status::Pending
+///   when deadline expires).
+fn drive_pending<A: Adapter>(
+    adapter: &mut A,
+    rpc: &mut Rpc,
+    pending_id: PendingId,
+    timeout: Duration,
+    _label: &'static str,
+) -> Result<Term, AnchorError<A::Error>> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let now = Instant::now();
+        let remaining = deadline.saturating_duration_since(now);
+        if remaining.is_zero() {
+            return Err(AnchorError::Rpc(Status::Pending));
+        }
+        let events = poll_events(adapter, remaining.min(Duration::from_millis(200)))?;
+        for ev in &events {
+            rpc.on_event(ev);
+        }
+        match rpc.poll(pending_id) {
+            Status::Ready(reply) => return Ok(reply),
+            Status::Pending => {
+                if Instant::now() >= deadline {
+                    return Err(AnchorError::Rpc(Status::Pending));
+                }
+            }
+            Status::Unknown => return Err(AnchorError::Rpc(Status::Unknown)),
+        }
+    }
+}
+
+/// Drive the install_anchor pending with orphan-aware error semantics.
+///
+/// If the reply arrives, decode it normally. If the connection closes
+/// (`Status::Unknown`) before the reply arrives, return
+/// `OrphanedInstall { last_known_state: DisconnectFired }`. If the
+/// receive times out, return `OrphanedInstall { last_known_state: Unknown }`.
+///
+/// Note on the `|`-joined match arm pitfall (CLAUDE.md): the disconnect
+/// and timeout paths are written as separate arms to avoid swallowing
+/// real errors with a guard.
+fn drive_install_pending<A: Adapter>(
+    adapter: &mut A,
+    rpc: &mut Rpc,
+    pending_id: PendingId,
+    timeout: Duration,
+) -> Result<Pid, AnchorError<A::Error>> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let now = Instant::now();
+        let remaining = deadline.saturating_duration_since(now);
+        if remaining.is_zero() {
+            return Err(AnchorError::OrphanedInstall {
+                likely_anchor_pid: None,
+                last_known_state: OrphanState::Unknown,
+            });
+        }
+        let events = match adapter.poll(remaining.min(Duration::from_millis(200))) {
+            Ok(evs) => evs,
+            Err(_e) => {
+                // Adapter error during install -- treat as disconnect fired.
+                return Err(AnchorError::OrphanedInstall {
+                    likely_anchor_pid: None,
+                    last_known_state: OrphanState::DisconnectFired,
+                });
+            }
+        };
+        for ev in &events {
+            rpc.on_event(ev);
+        }
+        // Check if the connection was reported closed in this batch.
+        let closed = events.iter().any(|ev| matches!(ev, DistEvent::Closed));
+        match rpc.poll(pending_id) {
+            Status::Ready(reply) => {
+                // Happy path: reply arrived -- decode it.
+                return decode_install_anchor(reply);
+            }
+            Status::Unknown => {
+                // Connection dropped before reply arrived.
+                return Err(AnchorError::OrphanedInstall {
+                    likely_anchor_pid: None,
+                    last_known_state: OrphanState::DisconnectFired,
+                });
+            }
+            Status::Pending => {
+                if closed {
+                    // Closed event landed but Rpc::poll still shows Pending
+                    // (the on_event callback may have cleared pending entries
+                    // already, but poll returned Pending meaning the entry is
+                    // gone). Treat as disconnect.
+                    return Err(AnchorError::OrphanedInstall {
+                        likely_anchor_pid: None,
+                        last_known_state: OrphanState::DisconnectFired,
+                    });
+                }
+                if Instant::now() >= deadline {
+                    return Err(AnchorError::OrphanedInstall {
+                        likely_anchor_pid: None,
+                        last_known_state: OrphanState::Unknown,
+                    });
+                }
+            }
+        }
+    }
+}
+
+/// Compute the (min, max) OTP major range from the bundled beams slice.
+fn otp_range(beams: &[rizer_companion_beams::CompanionBeam]) -> (u32, u32) {
+    let min = beams.iter().map(|b| b.otp_major).min().unwrap_or(0);
+    let max = beams.iter().map(|b| b.otp_major).max().unwrap_or(0);
+    (min, max)
+}
