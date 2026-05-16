@@ -140,7 +140,7 @@ mod tests {
         let u = s.apply_addresses([sa4(10, 0, 0, 1), sa4(10, 0, 0, 2)]);
         assert!(!u.steady);
         let mut added = u.added.clone();
-        added.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        added.sort();
         assert_eq!(added, vec![nn("my-app@10.0.0.1"), nn("my-app@10.0.0.2")]);
         assert!(u.removed.is_empty());
     }

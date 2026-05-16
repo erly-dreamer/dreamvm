@@ -186,9 +186,8 @@ pub(crate) fn diff_sets(
 ) -> (Vec<NodeName>, Vec<NodeName>) {
     let mut added: Vec<NodeName> = current.difference(known).cloned().collect();
     let mut removed: Vec<NodeName> = known.difference(&current).cloned().collect();
-    // Sort by raw string so output is deterministic.
-    added.sort_by(|a, b| a.as_str().cmp(b.as_str()));
-    removed.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+    added.sort();
+    removed.sort();
     *known = current;
     (added, removed)
 }

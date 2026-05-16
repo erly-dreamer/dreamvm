@@ -503,12 +503,11 @@ impl<A: Adapter> Pool<A> {
     /// Run `op` against every peer currently in `Up` state.
     ///
     /// Takes a start-of-call snapshot of peer states and iterates in
-    /// [`NodeName`] lexicographic order (sorted by `as_str()` at call time).
-    /// This gives deterministic ordering for diagnostics and logs regardless
-    /// of registration order. `Up` peers have the closure invoked; others
-    /// land in `skipped` with a typed reason. Per-target failure isolation: a
-    /// closure returning `Err` records in `failures` without interrupting
-    /// subsequent peers.
+    /// [`NodeName`] lexicographic order. This gives deterministic ordering for
+    /// diagnostics and logs regardless of registration order. `Up` peers have
+    /// the closure invoked; others land in `skipped` with a typed reason.
+    /// Per-target failure isolation: a closure returning `Err` records in
+    /// `failures` without interrupting subsequent peers.
     ///
     /// A peer that was `Up` at snapshot time but whose adapter errors during
     /// the closure lands in `failures`. The pool's next `tick` observes any
@@ -520,7 +519,7 @@ impl<A: Adapter> Pool<A> {
         // Build a NodeName-sorted view of registered peers. We sort once per
         // fan_out call; per-mutation sorting would push cost to the wrong path.
         let mut sorted_order: Vec<NodeName> = self.peer_order.clone();
-        sorted_order.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        sorted_order.sort();
 
         // Snapshot: is each peer Up at start-of-call?
         let snapshot: Vec<(NodeName, bool)> = sorted_order

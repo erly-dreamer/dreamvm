@@ -9,6 +9,9 @@ use std::sync::Arc;
 /// the `@` separator so [`name`](NodeName::name) and
 /// [`host`](NodeName::host) slices can be returned without re-scanning.
 ///
+/// Ordering is lexicographic on the canonical `name@host` string, matching
+/// the natural sort order consumers (fan-out, cluster diffing) expect.
+///
 /// ## Validation rules
 ///
 /// - Exactly one `@` must be present. Zero or two or more is an error.
@@ -43,7 +46,7 @@ use std::sync::Arc;
 /// the `name@host` invariant is enforced -- per ADR 0014.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(into = "String", try_from = "String"))]
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct NodeName {
     raw: Arc<str>,
     /// Byte position of the `@` separator in `raw`.
@@ -165,5 +168,24 @@ impl NodeName {
 impl fmt::Display for NodeName {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.raw)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn nn(s: &str) -> NodeName {
+        NodeName::parse(s).unwrap()
+    }
+
+    #[test]
+    fn ord_is_lexicographic_on_canonical_string() {
+        let mut names = vec![nn("zebra@host"), nn("alpha@host"), nn("alpha@aardvark")];
+        names.sort();
+        assert_eq!(
+            names,
+            vec![nn("alpha@aardvark"), nn("alpha@host"), nn("zebra@host")]
+        );
     }
 }

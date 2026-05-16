@@ -153,7 +153,7 @@ mod tests {
         let u = s.apply_names(&r);
         assert!(!u.steady);
         let mut added = u.added.clone();
-        added.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        added.sort();
         assert_eq!(added, vec![nn("alpha@box"), nn("beta@box")]);
         assert!(u.removed.is_empty());
     }
@@ -186,7 +186,7 @@ mod tests {
         let u = s.apply_names(&resp(vec![]));
         assert!(u.added.is_empty());
         let mut removed = u.removed.clone();
-        removed.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        removed.sort();
         assert_eq!(removed, vec![nn("alpha@box"), nn("beta@box")]);
     }
 
