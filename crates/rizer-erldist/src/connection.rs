@@ -1115,14 +1115,21 @@ fn encode_dist_message(msg: DistMessage) -> (Term, Option<Term>) {
             reason,
             trace_token,
         } => {
-            let mut fields = vec![Term::SmallInteger(0), Term::Pid(from), Term::Pid(to)];
-            if let Some(token) = trace_token {
-                fields[0] = Term::SmallInteger(13);
-                fields.push(token);
-            } else {
-                fields[0] = Term::SmallInteger(3);
-            }
-            fields.push(reason);
+            let fields = match trace_token {
+                Some(token) => vec![
+                    Term::SmallInteger(13),
+                    Term::Pid(from),
+                    Term::Pid(to),
+                    token,
+                    reason,
+                ],
+                None => vec![
+                    Term::SmallInteger(3),
+                    Term::Pid(from),
+                    Term::Pid(to),
+                    reason,
+                ],
+            };
             (Term::Tuple(fields), None)
         }
 
@@ -1162,14 +1169,21 @@ fn encode_dist_message(msg: DistMessage) -> (Term, Option<Term>) {
             reason,
             trace_token,
         } => {
-            let mut fields = vec![Term::SmallInteger(0), Term::Pid(from), Term::Pid(to)];
-            if let Some(token) = trace_token {
-                fields[0] = Term::SmallInteger(18);
-                fields.push(token);
-            } else {
-                fields[0] = Term::SmallInteger(8);
-            }
-            fields.push(reason);
+            let fields = match trace_token {
+                Some(token) => vec![
+                    Term::SmallInteger(18),
+                    Term::Pid(from),
+                    Term::Pid(to),
+                    token,
+                    reason,
+                ],
+                None => vec![
+                    Term::SmallInteger(8),
+                    Term::Pid(from),
+                    Term::Pid(to),
+                    reason,
+                ],
+            };
             (Term::Tuple(fields), None)
         }
 
