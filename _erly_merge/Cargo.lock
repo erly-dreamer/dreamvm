@@ -1240,6 +1240,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "rizer-cluster-strategy"
+version = "0.0.0"
+dependencies = [
+ "rizer-epmd",
+ "rizer-epmd-blocking",
+ "rizer-symbols",
+]
+
+[[package]]
 name = "rizer-code-server-model"
 version = "0.0.0"
 dependencies = [

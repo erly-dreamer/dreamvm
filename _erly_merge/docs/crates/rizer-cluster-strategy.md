@@ -1,6 +1,6 @@
 # rizer-cluster-strategy
 
-Status: anticipated
+Status: ready
 Release: v0.1
 Layer: 6 (see xtask layer map)
 Dependencies: `rizer-symbols`, `rizer-epmd-blocking`. The DNS
@@ -200,7 +200,7 @@ impl DiscoveryStrategy for EpmdLocalStrategy {
 `poll` connects to EPMD, issues `NAMES_REQ`, parses the reply
 into the typed `NamesResponse { epmd_port, entries:
 Vec<NamesEntry> }` from `rizer-epmd`, constructs
-`NodeName::new(entry.name, self.host)` for each entry, and
+`NodeName::parse(&format!("{}@{}", entry.name, self.host))` for each entry, and
 diffs against `self.known`. The diff is `added = new - known`,
 `removed = known - new`; `self.known` is replaced with `new`
 for the next poll. `steady` is always `false` (EPMD's
@@ -249,7 +249,7 @@ pub enum DnsQuery {
 impl DnsStrategy {
     /// Construct a DNS strategy. The constructed node name
     /// for each resolved IP is
-    /// `NodeName::new(node_name_prefix, ip.to_string() + suffix)`.
+    /// `NodeName::parse(&format!("{node_name_prefix}@{ip}{suffix}"))`.
     /// Example: prefix `"my-app"`, suffix `""`, resolved IP
     /// `10.0.0.7` yields `my-app@10.0.0.7`. With a non-empty
     /// suffix the IP becomes a sub-component:
@@ -276,8 +276,8 @@ impl DiscoveryStrategy for DnsStrategy {
 `poll` resolves the configured hostname via
 `std::net::ToSocketAddrs` (which delegates to the system
 resolver), takes the *IP addresses* it returns, formats each
-into a string, applies the suffix, constructs `NodeName::new(
-prefix, ip_string + suffix)` for each, and diffs against
+into a string, applies the suffix, constructs
+`NodeName::parse(&format!("{prefix}@{ip}{suffix}"))` for each, and diffs against
 `self.known`. `steady` is always `false`. The implementation
 passes a dummy port (`0`) to `ToSocketAddrs` because we only
 care about the address; the port that comes back is discarded.

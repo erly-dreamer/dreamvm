@@ -22,6 +22,7 @@ members = [
     "crates/rizer-epmd-blocking",
     "crates/rizer-erldist-blocking",
     "crates/rizer-cluster",
+    "crates/rizer-cluster-strategy",
     "crates/rizer-explorer",
     "crates/rizer-release",
     "crates/rizer-erl-term",

@@ -977,6 +977,7 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("rizer-system-info-live", 5),
         // Layer 6: cluster introspection toolkit.
         ("rizer-cluster", 6),
+        ("rizer-cluster-strategy", 6),
         // Layer 7: HCR safety analyzer.
         ("rizer-hcr-safety", 7),
         // Layer 9: applications (HCR safety, observer, ...).

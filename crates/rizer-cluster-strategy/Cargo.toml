@@ -1,0 +1,18 @@
+[package]
+name = "rizer-cluster-strategy"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Swappable cluster-discovery strategies (Static / EpmdLocal / Dns) for the rizer toolbox."
+
+# Layer 6: consumes rizer-epmd-blocking (layer 5) and rizer-symbols (layer 1).
+# Surface declared in `docs/crates/rizer-cluster-strategy.md`. Sans-io at the
+# trait level; blocking implementations use std::net only.
+
+[dependencies]
+rizer-symbols = { path = "../rizer-symbols" }
+rizer-epmd-blocking = { path = "../rizer-epmd-blocking" }
+
+[dev-dependencies]
+rizer-epmd = { path = "../rizer-epmd" }
