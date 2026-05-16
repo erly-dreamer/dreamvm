@@ -41,45 +41,36 @@ isolation. See `docs/crates/rizer-cluster-fanout.md` scope doc.
 
 ## Last completed
 
-**Realotp test-discipline sweep + `rizer-cluster` widening +
-codec-sibling consolidation.** Three threads in one stretch:
+**`OtpFixture::connect_live_with_retry` + 12-crate conversion.**
+Retires the cross-cutting fresh-connection NodeDown flake that gated
+the bulk of the `-live` realotp tests after the prior sweep
+un-`#[ignore]`'d them. New harness API: `connect_live_with_retry<L,
+C, S>` plus a public `SentinelStep::{Ready, Transient, Fatal}` enum.
+The helper builds the live via the caller's `connect` closure, fires
+a caller-supplied sentinel RPC, and on `Transient` reconnects until
+`Ready` or budget. The returned live has already round-tripped one
+RPC against the peer, so the test's first real call is no longer
+its first call.
 
-1. `rizer-cluster` widening (the planned Wave-2 closing chunk):
-   `ets::first_keys` via `rizer_companion:ets_first_keys/2`,
-   five Session-level codec-delegation methods over
-   `rizer-net-kernel` and `rizer-global`, typed `RemoteError` /
-   `NetKernel` / `Global` arms in `ReplyParseError`,
-   `ClusterError::CompanionRequired`, `Session::probe_companion`
-   over `code:which/1`. Companion `PROTOCOL_VSN` bumped to 2.
+Converted `connect_to_fixture` helpers across 12 `-live` crates plus
+the harness-using cluster and anchor tests (each with an
+appropriate read-only sentinel: `info`, `available`, `nodename`,
+`registered_names`, `which_groups`, `list_processes`,
+`which_children(kernel_sup)`, `schedulers_online`,
+`which_applications`, `analyse`, `carriers`, plus a
+Session-over-borrow `net_kernel_state` sentinel for the cluster
+codec / first-keys tests and a raw `erlang:node/0` sentinel for
+anchor). Dropped the matching `#[ignore]` gates.
 
-2. `RpcEnvelope` consolidation: type promoted from each phase-9.5
-   codec sibling into `rizer-rpc` (~9 crates `pub use` the
-   canonical type now). Companion `PROTOCOL_VSN` literal
-   centralized in `rizer-companion-beams` constant; anchor tests
-   use the constant.
-
-3. Realotp test-discipline shift: removed `#[ignore]` from ~22
-   realotp/realepmd test files (live tests now run by default).
-   `OtpFixture::start` gains an automatic readiness gate (waits
-   for kernel + stdlib in `application_controller` running set).
-   Surfaced and fixed real test bugs: app-runtime-live boot-race
-   transient set widened to include `RpcTimeout`; epmd-blocking
-   poll_alive test was passing for the wrong reason (KILL_REQ
-   refused while a node is registered), now starts test EPMD with
-   `-relaxed_command_check` and asserts `KillResponse::Ok`.
-   Surfaced two crate-design issues: `EprofScope::All` traces
-   zero processes (empty rootset), and eprof's default
-   `{'_','_','_'}` pattern makes profile_stop / analyze iterate
-   every loaded module's MFAs on the peer -- both flagged as
-   open questions, three eprof + three fprof realotp tests
-   gated with that specific reason. Remaining cross-cutting
-   flake (fresh-connection NodeDown under workspace-parallel
-   load) is captured as its own open question; affected tests
-   are gated with that reason while the genuine fixes (auto-
-   readiness, NodeDown-aware poll_until on persistent_term,
-   `OtpFixture::wait_for_applications`) land in this same sweep.
-   Discipline addendum in `docs/stewardship/test-discipline.md`
-   on deadlines-over-point-sleeps.
+Tests still gated, with refined per-test reasons: trace-live (3
+tests, no read-only sentinel available on `TraceLive` today);
+sys-live (test asserts `log(_, Get)` shape that observed OTP 28
+doesn't match against code_server -- not a connection bug);
+eprof / fprof realotp (Pattern restriction, separate axis);
+instrument-live `allocations_and_carriers_default_options`
+(+Mim flag); explorer + erldist-blocking (hand-rolled erl spawn
+that predates OtpFixture, still needs porting). Preflight green
+end-to-end.
 
 ## Up next
 
@@ -247,20 +238,13 @@ runs.
   Full parity needs threading an atom-encoding hook through
   `rizer_etf::encode_term`. Trigger: workload where Pid- or
   Export-heavy dist traffic measurably loses to OTP on hit rate.
-- **OtpFixture fresh-connection retry-through-NodeDown.** Many
-  `-live` realotp tests are intermittently flaky under
-  workspace-parallel load: the fixture's auto-readiness probe
-  runs on a transient connection that's discarded; the test's
-  own connection then opens fresh and can hit a NodeDown on its
-  first RPC before subsequent calls would succeed. `poll_until`
-  on the test side can't recover because the live's adapter is
-  hosed. Need a harness helper that returns a live which has
-  already round-tripped at least one no-op RPC (or that the
-  harness rebuilds internally on NodeDown). Touches every
-  `-live`'s `connect_to_fixture` helper. Trigger to act: any
-  follow-up willing to take the consolidation work. Affected
-  tests are gated with this exact reason. Detail in the
-  `#[ignore]` strings.
+- ~~**OtpFixture fresh-connection retry-through-NodeDown.**~~
+  *Resolved: `OtpFixture::connect_live_with_retry<L, C, S>` ships in
+  `rizer-otp-harness` with a public `SentinelStep` enum. Twelve `-live`
+  crates plus the harness-using cluster + anchor tests have been
+  converted to the new pattern; their `#[ignore]` gates are removed. The
+  three remaining tests gated with NodeDown-class reasons fail for
+  different shapes -- TraceLive has no read-only sentinel today.*
 - **eprof / fprof Pattern restriction.** `EprofScope::All`
   encodes `start_profiling([])` -- empty rootset, traces zero
   processes -- despite the now-corrected docs in `scope.rs`.
