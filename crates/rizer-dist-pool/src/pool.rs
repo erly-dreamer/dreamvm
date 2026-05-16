@@ -179,15 +179,30 @@ impl<A: Adapter> Pool<A> {
     /// `tick` internally until the peer reaches `Up`, the reconnect policy
     /// gives up, or the peer is not registered.
     ///
+    /// For a `Reconnecting` peer this method spins -- sleeping
+    /// `config.tick_interval` between ticks -- until the peer transitions to
+    /// `Up` or `Failed`, or until the internal deadline elapses. The deadline
+    /// is set to `next_try_at + tick_interval` at the time `get_or_connect` is
+    /// called: enough wall-clock time for the scheduled reconnect attempt to
+    /// fire. If the deadline elapses without a transition,
+    /// `Err(PoolError::Timeout)` is returned and the caller may retry later.
+    ///
     /// Returns `Err(PoolError::NoSuchPeer)` when the peer is not registered.
     /// Returns `Err(PoolError::Connect)` when the reconnect policy gives up.
-    /// Returns `Err(PoolError::Timeout)` when the peer is `Reconnecting` and
-    /// the next attempt is in the future (the consumer retries on the next
-    /// tick or polls until ready).
+    /// Returns `Err(PoolError::Timeout)` when the spin deadline elapses.
     pub fn get_or_connect(&mut self, node: &NodeName) -> Result<&mut A, PoolError> {
         if !self.peers.contains_key(node) {
             return Err(PoolError::NoSuchPeer { node: node.clone() });
         }
+
+        // For a Reconnecting peer, compute a wall-clock deadline: wait up to
+        // next_try_at + one tick_interval so the scheduled attempt can fire.
+        let reconnect_deadline: Option<Instant> = match &self.peers[node].state {
+            InternalState::Reconnecting { next_try_at, .. } => {
+                Some(*next_try_at + self.config.tick_interval)
+            }
+            _ => None,
+        };
 
         // Drive ticks until Up or terminal.
         loop {
@@ -203,9 +218,23 @@ impl<A: Adapter> Pool<A> {
                     });
                 }
                 StateClass::Reconnecting => {
-                    // next_try_at may be in the future; surface Timeout so
-                    // the caller can decide whether to wait and retry.
-                    return Err(PoolError::Timeout);
+                    // Check deadline before sleeping; if it has already passed
+                    // with no transition, surface Timeout.
+                    if reconnect_deadline.is_some_and(|d| Instant::now() >= d) {
+                        return Err(PoolError::Timeout);
+                    }
+                    // Sleep one tick_interval slice so next_try_at can elapse,
+                    // then fire a tick to attempt the reconnect.
+                    std::thread::sleep(self.config.tick_interval);
+                    let events = self.tick_once();
+                    self.pending_events.extend(events);
+                    // Re-check deadline after the tick.
+                    if reconnect_deadline.is_some_and(|d| Instant::now() >= d) {
+                        // One tick fired; if still Reconnecting, give up.
+                        if matches!(self.peer_state_class(node), StateClass::Reconnecting) {
+                            return Err(PoolError::Timeout);
+                        }
+                    }
                 }
                 StateClass::Connecting => {
                     // Fire one tick to attempt the connection.
@@ -266,7 +295,7 @@ impl<A: Adapter> Pool<A> {
 
         match &entry.state {
             InternalState::Connecting => {
-                self.attempt_connect(node, 1, now);
+                self.attempt_connect(node, 1, false, now);
             }
             InternalState::Reconnecting {
                 attempt,
@@ -274,7 +303,7 @@ impl<A: Adapter> Pool<A> {
                 ..
             } if *next_try_at <= now => {
                 let attempt = *attempt;
-                self.attempt_connect(node, attempt, now);
+                self.attempt_connect(node, attempt, true, now);
             }
             InternalState::Reconnecting { .. } => {
                 // next_try_at is in the future; nothing to do this tick.
@@ -288,12 +317,17 @@ impl<A: Adapter> Pool<A> {
         }
     }
 
-    fn attempt_connect(&mut self, node: &NodeName, attempt: u32, now: Instant) {
-        self.push_event(PoolEvent::ReconnectAttempt {
-            node: node.clone(),
-            attempt,
-            at: now,
-        });
+    fn attempt_connect(&mut self, node: &NodeName, attempt: u32, is_reconnect: bool, now: Instant) {
+        // ReconnectAttempt is emitted only for the Reconnecting -> retry path
+        // (step 2 in tick_peer). The initial Connecting -> connector call (step 1)
+        // is the first attempt, not a re-attempt; no event is emitted for it.
+        if is_reconnect {
+            self.push_event(PoolEvent::ReconnectAttempt {
+                node: node.clone(),
+                attempt,
+                at: now,
+            });
+        }
 
         let result = (self.connector)(node);
 
@@ -452,9 +486,11 @@ impl<A: Adapter> Pool<A> {
         }
 
         if gave_up {
+            // The initial successful connect that reached Up counts as attempt 1;
+            // no reconnect attempts were made before giving up (policy is None).
             self.push_event(PoolEvent::ReconnectGaveUp {
                 node: node.clone(),
-                attempts: 0,
+                attempts: 1,
                 at: now,
             });
         }
@@ -467,10 +503,12 @@ impl<A: Adapter> Pool<A> {
     /// Run `op` against every peer currently in `Up` state.
     ///
     /// Takes a start-of-call snapshot of peer states and iterates in
-    /// insertion order. `Up` peers have the closure invoked; others land in
-    /// `skipped` with a typed reason. Per-target failure isolation: a closure
-    /// returning `Err` records in `failures` without interrupting subsequent
-    /// peers.
+    /// [`NodeName`] lexicographic order (sorted by `as_str()` at call time).
+    /// This gives deterministic ordering for diagnostics and logs regardless
+    /// of registration order. `Up` peers have the closure invoked; others
+    /// land in `skipped` with a typed reason. Per-target failure isolation: a
+    /// closure returning `Err` records in `failures` without interrupting
+    /// subsequent peers.
     ///
     /// A peer that was `Up` at snapshot time but whose adapter errors during
     /// the closure lands in `failures`. The pool's next `tick` observes any
@@ -479,9 +517,13 @@ impl<A: Adapter> Pool<A> {
     where
         F: FnMut(&NodeName, &mut A) -> Result<R, E>,
     {
+        // Build a NodeName-sorted view of registered peers. We sort once per
+        // fan_out call; per-mutation sorting would push cost to the wrong path.
+        let mut sorted_order: Vec<NodeName> = self.peer_order.clone();
+        sorted_order.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+
         // Snapshot: is each peer Up at start-of-call?
-        let snapshot: Vec<(NodeName, bool)> = self
-            .peer_order
+        let snapshot: Vec<(NodeName, bool)> = sorted_order
             .iter()
             .map(|n| {
                 let is_up = self

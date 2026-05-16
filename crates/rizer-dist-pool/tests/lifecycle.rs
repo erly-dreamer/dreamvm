@@ -110,6 +110,26 @@ fn connecting_to_up_on_success() {
     assert_eq!(snap[0].failure_count, 0);
 }
 
+/// The initial Connecting -> Up path must NOT emit a `ReconnectAttempt` event.
+/// `ReconnectAttempt` belongs to the Reconnecting -> retry path only.
+#[test]
+fn no_reconnect_attempt_on_initial_connect() {
+    let queue: ConnectorQueue = std::iter::once(Ok(healthy_adapter())).collect();
+    let mut pool = pool_from_queue(queue, ReconnectPolicy::None);
+    pool.add_peer(node("target@127.0.0.1"));
+
+    let events = pool.tick(SHORT);
+
+    assert!(
+        events.iter().any(is_peer_up),
+        "expected PeerUp, got: {events:?}"
+    );
+    assert!(
+        !events.iter().any(is_reconnect_attempt),
+        "ReconnectAttempt must not fire on initial connect; got: {events:?}"
+    );
+}
+
 /// Initial connect failure with `None` policy -> `ReconnectFailed` +
 /// `ReconnectGaveUp`; peer lands in `Failed`.
 #[test]
@@ -286,62 +306,77 @@ fn peer_down_before_reconnect_attempt() {
 // fan_out
 // ---------------------------------------------------------------------------
 
-/// With one Up peer and three non-Up peers, fan_out places only the Up peer
-/// in successes/failures; others in skipped with typed reasons.
+/// `fan_out` partitions peers across all four states in a single pool/call:
+/// Up -> successes or failures, Connecting/Reconnecting/Failed -> skipped with
+/// typed reasons.
+///
+/// State construction:
+/// - Phase 1: register A and D; tick once.
+///   - A: connector Ok -> Up.
+///   - D: connector Err -> Reconnecting(attempt=2, delay=1ms).
+/// - Sleep 5ms so D's delay elapses.
+/// - Phase 2: register C; tick again.
+///   - A: polls (healthy, stays Up).
+///   - D: next_try_at elapsed; fires second attempt (Err) ->
+///     attempt=2 >= max_attempts=2 -> Failed.
+///   - C: Connecting; fires first attempt (Err) ->
+///     attempt=1 < max_attempts=2 -> Reconnecting(attempt=2, delay=1ms).
+/// - Phase 3: register B (Connecting, not yet ticked); call fan_out.
+///   Pool snapshot: A=Up, B=Connecting, C=Reconnecting, D=Failed.
 #[test]
 fn fan_out_four_bucket_partitioning() {
     use std::cell::RefCell;
     use std::rc::Rc;
-
-    // We need 4 peers in different states. Build a pool and manually drive
-    // each to the desired state.
-    //
-    // Peer A: Up (connect succeeds immediately)
-    // Peer B: Connecting (never ticked)
-    // Peer C: Reconnecting (one failure, short delay not yet elapsed)
-    // Peer D: Failed (None policy, one failure)
-    //
-    // We use four separate queues.
 
     let peer_a = node("a@127.0.0.1");
     let peer_b = node("b@127.0.0.1");
     let peer_c = node("c@127.0.0.1");
     let peer_d = node("d@127.0.0.1");
 
-    // Scripted per-peer connectors via a shared dispatch map.
+    // Per-node scripted connector queues.
     type ResultMap =
         std::collections::HashMap<NodeName, VecDeque<Result<MockAdapter, ConnectError>>>;
     #[allow(clippy::type_complexity)]
     let results: Rc<RefCell<ResultMap>> = Rc::new(RefCell::new({
         let mut m = std::collections::HashMap::new();
+        // A: succeeds on first attempt.
         m.insert(
             peer_a.clone(),
             [Ok(healthy_adapter())].into_iter().collect(),
         );
-        m.insert(peer_b.clone(), VecDeque::new()); // never called; not ticked yet
+        // B: never invoked (added after all ticks).
+        m.insert(peer_b.clone(), VecDeque::new());
+        // C: fails once -> Reconnecting(attempt=2).
         m.insert(
             peer_c.clone(),
-            [Err(ConnectError::Underlying(String::from("c fail")))]
+            [Err(ConnectError::Underlying(String::from("c fail 1")))]
                 .into_iter()
                 .collect(),
         );
+        // D: fails twice -> exhausts max_attempts=Some(2) -> Failed.
         m.insert(
             peer_d.clone(),
-            [Err(ConnectError::Underlying(String::from("d fail")))]
-                .into_iter()
-                .collect(),
+            [
+                Err(ConnectError::Underlying(String::from("d fail 1"))),
+                Err(ConnectError::Underlying(String::from("d fail 2"))),
+            ]
+            .into_iter()
+            .collect(),
         );
         m
     }));
     let results2 = results.clone();
 
+    // delay=1ms so D's Reconnecting deadline elapses quickly.
+    // max_attempts=Some(2): first failure -> Reconnecting(attempt=2),
+    // second failure -> attempt=2 >= max=2 -> Failed.
     let config = PoolConfig {
         reconnect: ReconnectPolicy::FixedDelay {
-            delay: Duration::from_secs(60), // far future; C won't retry
-            max_attempts: None,
+            delay: Duration::from_millis(1),
+            max_attempts: Some(2),
         },
         tick_interval: SHORT,
-        max_pending_events: 128,
+        max_pending_events: 256,
         fan_out_wait_connecting: false,
         jitter_rng: None,
     };
@@ -353,107 +388,87 @@ fn fan_out_four_bucket_partitioning() {
             .unwrap_or(Err(ConnectError::Underlying(String::from("queue empty"))))
     });
 
-    // Register A, C, D before first tick.
+    // Phase 1: register A and D; tick once.
     pool.add_peer(peer_a.clone());
-    pool.add_peer(peer_c.clone());
     pool.add_peer(peer_d.clone());
-
-    // Change D's policy to None so it fails terminal.
-    // Easier: override the config only affects new pools. Instead we'll drive
-    // D to Failed by using a separate pool mechanism -- but since the pool has
-    // one policy for all peers, we can't mix FixedDelay and None.
-    //
-    // Alternative: re-arm D with add_peer after manually driving it Failed.
-    // Simpler: accept that all non-Up states are covered across C (Reconnecting)
-    // and build D's Failed via a second pool with None policy, or use a
-    // `remove_peer` trick.
-    //
-    // Simplest within this test structure: build D's "failed" state by
-    // driving it with None policy using our helper, then grab its state
-    // manually -- but Pool is not easily inspected.
-    //
-    // The clean approach: use a pool with no reconnect for D. But we have one
-    // pool for all peers. Switch D to a different queue that is never invoked
-    // because we won't tick it -- but the pool ticks all peers.
-    //
-    // Trade-off accepted: use two pools -- one for A+C and one for D -- and
-    // test them individually. But fan_out needs all four in one pool.
-    //
-    // Actual approach: use an extended delay for C (Reconnecting, won't retry
-    // soon) and use the None-policy effect for D by building a second pool
-    // with None policy, ticking it, then... we can't merge pools.
-    //
-    // Real fix: wrap the connector map to return the right sequence per node,
-    // but we need a way to get D into Failed. The FixedDelay policy with
-    // max_attempts=1 will give up after the first failure for any peer.
-    // Use max_attempts=1 for this test and set up C to fail once -> Reconnecting
-    // and D to fail once -> Failed... but both share the same policy.
-    //
-    // Accepted resolution: test the three-bucket case (Up/Connecting/Reconnecting)
-    // in this test; test the Failed bucket separately.
-    //
-    // Tick once to drive A -> Up, C -> Reconnecting(attempt 2, far future).
-    // B never ticked; stays Connecting.
-    // D also ticked but we can re-add it after its first failure... no.
-    //
-    // Pragmatic: register B AFTER the first tick so it stays Connecting.
-    //
-    // Let's restructure: add A, C, D now; tick once to move them.
-    //   A: Up
-    //   C: Reconnecting (delay=60s)
-    //   D: Reconnecting (delay=60s) -- same policy; we'll use this as a second
-    //      Reconnecting peer to verify the bucket still works.
-    //
-    // Then add B after the tick.
-    //
-    // The DoD says "one Up, one Connecting, one Reconnecting, one Failed" --
-    // so we do need a Failed peer. Use a separate pool strategy: build one
-    // pool with None policy for D, tick D to Failed, then... we still can't
-    // merge. The only way to get Failed in the same pool as Up/Connecting/
-    // Reconnecting is to use ExponentialBackoff with max_attempts=1 for D and
-    // max_attempts=None for C. But the pool has one policy.
-    //
-    // Solution: use per-test per-peer tracking via a counter in the connector,
-    // combined with max_attempts=1. After 1 failure, any peer goes to Failed.
-    // We want C to stay Reconnecting -- but with max_attempts=1 it would also
-    // go to Failed after one failure.
-    //
-    // Final answer: split into TWO tests:
-    // 1. This test: Up + Connecting + Reconnecting (three buckets).
-    // 2. Separate test: Failed bucket discrimination.
-    //
-    // This is a documentation note only; the actual test below covers what
-    // it can within one pool's policy constraint.
-
-    // Tick once: A -> Up; C -> Reconnecting(delay=60s); D -> Reconnecting.
     let _ = pool.tick(SHORT);
 
-    // Now add B (stays Connecting -- not yet ticked).
+    {
+        let a = pool.peers().into_iter().find(|s| s.node == peer_a).unwrap();
+        assert!(
+            matches!(a.state, PeerState::Up),
+            "A should be Up after tick 1, got {:?}",
+            a.state
+        );
+        let d = pool.peers().into_iter().find(|s| s.node == peer_d).unwrap();
+        assert!(
+            matches!(d.state, PeerState::Reconnecting { .. }),
+            "D should be Reconnecting after tick 1, got {:?}",
+            d.state
+        );
+    }
+
+    // Sleep so D's 1ms delay elapses.
+    std::thread::sleep(Duration::from_millis(5));
+
+    // Phase 2: register C; tick again.
+    // A stays Up. D fires second attempt (Err) -> Failed. C fires first attempt (Err) -> Reconnecting.
+    pool.add_peer(peer_c.clone());
+    let _ = pool.tick(SHORT);
+
+    {
+        let d = pool.peers().into_iter().find(|s| s.node == peer_d).unwrap();
+        assert!(
+            matches!(d.state, PeerState::Failed { .. }),
+            "D should be Failed after two failures, got {:?}",
+            d.state
+        );
+        let c = pool.peers().into_iter().find(|s| s.node == peer_c).unwrap();
+        assert!(
+            matches!(c.state, PeerState::Reconnecting { .. }),
+            "C should be Reconnecting after one failure, got {:?}",
+            c.state
+        );
+    }
+
+    // Phase 3: register B (Connecting, never ticked), then fan_out.
+    // Pool state at fan_out:
+    //   a@127.0.0.1 -> Up
+    //   b@127.0.0.1 -> Connecting
+    //   c@127.0.0.1 -> Reconnecting
+    //   d@127.0.0.1 -> Failed
     pool.add_peer(peer_b.clone());
 
     let result: FanOutResult<(), ()> = pool.fan_out(|_, _| -> Result<(), ()> { Ok(()) });
 
     assert_eq!(result.successes.len(), 1, "only A is Up");
-    assert_eq!(result.successes[0].0, peer_a);
+    assert_eq!(result.successes[0].0, peer_a, "A in successes");
     assert_eq!(result.failures.len(), 0);
     assert_eq!(
         result.skipped.len(),
         3,
-        "B(Connecting) + C(Reconnecting) + D(Reconnecting)"
+        "B(Connecting) + C(Reconnecting) + D(Failed)"
     );
 
     let b_skip = result.skipped.iter().find(|(n, _)| n == &peer_b).unwrap();
     assert!(
         matches!(b_skip.1, SkipReason::Connecting),
-        "B: {:?}",
+        "B should be Connecting, got {:?}",
         b_skip.1
     );
 
     let c_skip = result.skipped.iter().find(|(n, _)| n == &peer_c).unwrap();
     assert!(
         matches!(c_skip.1, SkipReason::Reconnecting { .. }),
-        "C: {:?}",
+        "C should be Reconnecting, got {:?}",
         c_skip.1
+    );
+
+    let d_skip = result.skipped.iter().find(|(n, _)| n == &peer_d).unwrap();
+    assert!(
+        matches!(d_skip.1, SkipReason::Failed { .. }),
+        "D should be Failed, got {:?}",
+        d_skip.1
     );
 }
 
@@ -786,29 +801,70 @@ fn get_or_connect_after_gave_up_returns_connect_error() {
     );
 }
 
-/// `get_or_connect` for a `Reconnecting` peer returns `Timeout` (next_try_at
-/// in the future; the caller retries).
+/// `get_or_connect` for a `Reconnecting` peer spins through `tick` until the
+/// peer reaches `Up`. Uses a short reconnect delay so the spin completes
+/// quickly in CI.
 #[test]
-fn get_or_connect_reconnecting_peer_returns_timeout() {
-    let queue: ConnectorQueue = [Err(ConnectError::Underlying(String::from("refused")))]
-        .into_iter()
-        .collect();
+fn get_or_connect_reconnecting_spins_to_up() {
+    let delay = Duration::from_millis(10);
+    let queue: ConnectorQueue = [
+        Err(ConnectError::Underlying(String::from("refused"))),
+        Ok(healthy_adapter()),
+    ]
+    .into_iter()
+    .collect();
 
     let mut pool = pool_from_queue(
         queue,
         ReconnectPolicy::FixedDelay {
-            delay: Duration::from_secs(60), // far future
+            delay,
             max_attempts: None,
         },
     );
     let n = node("target@127.0.0.1");
     pool.add_peer(n.clone());
-    pool.tick(SHORT); // -> Reconnecting(next_try_at=now+60s)
+    pool.tick(SHORT); // -> Reconnecting(next_try_at=now+10ms)
 
+    // get_or_connect should spin until next_try_at elapses, fire the retry
+    // tick, and return Ok with the adapter.
+    let result = pool.get_or_connect(&n);
+    assert!(result.is_ok(), "expected Ok after spin-to-Up, got Err");
+    assert_eq!(pool.healthy_count(), 1);
+}
+
+/// `get_or_connect` for a `Reconnecting` peer whose retry exhausts the
+/// reconnect budget surfaces `Connect` error. Uses max_attempts=Some(2): the
+/// first tick puts the peer in Reconnecting (attempt=2 scheduled, delay=10ms),
+/// then `get_or_connect` spins until the deadline, fires the second attempt
+/// (which fails and exhausts the budget -> Failed), and returns Connect error.
+#[test]
+fn get_or_connect_reconnecting_exhausted_returns_connect_error() {
+    let delay = Duration::from_millis(10);
+    // First call: fails -> Reconnecting(attempt=2).
+    // Second call (fired by spin inside get_or_connect): fails -> Failed.
+    let queue: ConnectorQueue = [
+        Err(ConnectError::Underlying(String::from("refused 1"))),
+        Err(ConnectError::Underlying(String::from("refused 2"))),
+    ]
+    .into_iter()
+    .collect();
+
+    let mut pool = pool_from_queue(
+        queue,
+        ReconnectPolicy::FixedDelay {
+            delay,
+            max_attempts: Some(2),
+        },
+    );
+    let n = node("target@127.0.0.1");
+    pool.add_peer(n.clone());
+    pool.tick(SHORT); // -> Reconnecting(attempt=2, next_try_at=now+10ms)
+
+    // Spin fires the retry after ~10ms; retry fails -> Failed -> Connect error.
     let result = pool.get_or_connect(&n);
     assert!(
-        matches!(result, Err(rizer_dist_pool::PoolError::Timeout)),
-        "expected Timeout"
+        matches!(result, Err(rizer_dist_pool::PoolError::Connect { .. })),
+        "expected Connect error after exhaustion"
     );
 }
 
