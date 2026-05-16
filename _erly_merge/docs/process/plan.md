@@ -34,39 +34,37 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Wave 2 in progress.** `rizer-companion-beams` ready (see
-*Last completed*); next chunk is `rizer-cluster-strategy`
-(pure types -- smallest remaining Wave 2 piece, no peer-side
-dependency, single-commit buildout). After that:
-`rizer-anchor` (consumes `rizer-companion-beams` for the
-peer-side code-distribution path; ADR 0017 lifecycle-single-
-crate per CLAUDE.md), `rizer-dist-pool` (sequential at v0.1,
-parallel earned by benchmark), and the widened `rizer-cluster`
+**Wave 2 in progress.** `rizer-cluster-strategy` ready (see
+*Last completed*); next chunk is `rizer-anchor` (consumes
+`rizer-companion-beams` for the peer-side code-distribution
+path; ADR 0017 lifecycle-single-crate per CLAUDE.md). After
+that: `rizer-dist-pool` (sequential at v0.1, parallel earned
+by benchmark), and the widened `rizer-cluster`
 (`ets::first_keys` + Session-level codec delegation).
 
 ## Last completed
 
-**`rizer-companion-beams` v0.1.** First Wave-2 chunk. Bundles
-the peer-side `rizer_companion` Erlang library as
-`include_bytes!()` constants -- one `.beam` per supported
-peer-OTP major (26 / 27 / 28). Layer 2 (depends on
-`rizer-symbols`, `rizer-beam-format`, `rizer-etf`; the two
-beam-format deps power the OnceLock-init vsn parse that
-defends against bundled-blob drift). New xtask infrastructure
-lands alongside: `gen-companion-beams` compiles the
-`companion/rizer_companion.erl` source against each matrix-
-row OTP via the mise registry; `check-companion-beams` is the
-idempotency gate, wired into `just preflight` after
-`check-layers`. Companion process implements the contract
-from `rizer-anchor.md` "Companion library contract": four
-RPCs (`install_anchor/2`, `update_anchor/2`, `ping_anchor/1`,
-`cleanup_anchor/1`) plus `version/0`, monitor-before-send for
-RPC liveness, catch-all in `anchor_loop` for mailbox hygiene,
-per-action 5s timeout with skip-on-failure. Fresh-eyes review
-found the original buildout shipped `.beam` blobs without
-committing the `.erl` source they were compiled from --
-addressed in the review-fix commit. Detail in `git log` since
-`4264536`.
+**`rizer-cluster-strategy` v0.1.** Second Wave-2 chunk. Layer
+6 discovery-adapter trait plus three reference implementations:
+`StaticStrategy` (fixed list), `EpmdLocalStrategy` (queries
+local EPMD via `NAMES_REQ` through `rizer-epmd-blocking`),
+`DnsStrategy` (resolves `A` / `AAAA` via the system resolver,
+IP-as-host node names). Typed `DiscoveryUpdate { added,
+removed, steady }` diff against a per-strategy `known`
+cache. Sans-io at the trait level (`Send + 'static`, no
+`Sync` requirement); blocking impls use `std::net` only.
+EPMD errors classified into `DiscoveryError::Io` (network
+reach) vs `DiscoveryError::Resolution` (daemon-side decode /
+rejection). Fresh-eyes review caught two blockers --
+`EpmdBlockingError::Decode` flattened to `Io` and a misleading
+"downcast works" claim in error-coercion docs -- both fixed
+before commit. 17 unit + 1 real-DNS + 1 `#[ignore]`-gated
+real-EPMD integration tests. DNS SRV deferred with explicit
+unblock trigger (workspace needs a real resolver crate);
+`CombinedStrategy` deferred pending consumer profile.
+Internal `known` set uses `HashSet` because `NodeName` does
+not implement `Ord` (scope-doc surface shows the type but
+documents that the field representation is private).
 
 ## Up next
 
