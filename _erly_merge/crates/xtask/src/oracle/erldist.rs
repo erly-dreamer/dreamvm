@@ -165,14 +165,27 @@ pub fn gen_erldist_oracle() -> Result<(), String> {
          #   wire_to_peer_hex   -- hex-encoded bytes the probe (acceptor) sent\n\
          #   wire_from_peer_hex -- hex-encoded bytes the OTP node (initiator) sent\n\
          #\n\
-         # Reproducibility: bytes are byte-stable across regenerations.\n\
-         # Layer 1 (probe): OTP node snames derive from the scenario description\n\
-         # so node names in handshake frames are deterministic per scenario.\n\
-         # Layer 2 (xtask): crypto:strong_rand_bytes-derived challenge fields,\n\
-         # epmd-assigned creation, and Pid/Port/Ref counters are replaced with\n\
-         # canonical values; the challenge_ack digest is recomputed accordingly.\n\
-         # Exception: 'D' atom-cache frames retain residual Pid/Port/Ref noise\n\
-         # (see erldist_canon module doc). All entries parse cleanly through\n\
+         # Reproducibility: 6 of 10 scenarios are byte-stable across\n\
+         # regenerations (handshake_ok_basic, handshake_bad_cookie,\n\
+         # post_send_atom_message, post_link_then_unlink,\n\
+         # spawn_request_basic, spawn_request_with_options).\n\
+         #\n\
+         # Layer 1 (probe): OTP node snames derive from the scenario\n\
+         # description so node names in handshake frames are deterministic.\n\
+         # Layer 2 (xtask, erldist_canon module): crypto:strong_rand_bytes-\n\
+         # derived challenges, epmd-assigned creations, and Pid/Port/Ref\n\
+         # ID/Serial/Creation counters are replaced with canonical values\n\
+         # in both 'p' and 'D' frames; the challenge_ack digest is\n\
+         # recomputed accordingly.\n\
+         #\n\
+         # Residual variance: 4 scenarios (atom_cache_cold/_warm/_full and\n\
+         # post_tick) show diff noise from OTP startup-message ordering --\n\
+         # features_request and init_connect REG_SENDs arrive in timing-\n\
+         # dependent order, and atom-cache header content reflects that\n\
+         # order. Closing this needs probe-level filtering of OTP startup\n\
+         # messages or canon-level frame re-encoding with deterministic\n\
+         # atom-cache assignment. See the erldist_canon module header for\n\
+         # the full discussion. All entries parse cleanly through\n\
          # Handshake::accept + Connection::feed_bytes regardless.\n",
     );
     let count = entries.len();

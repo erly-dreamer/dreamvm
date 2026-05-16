@@ -247,6 +247,18 @@ runs.
   Full parity needs threading an atom-encoding hook through
   `rizer_etf::encode_term`. Trigger: workload where Pid- or
   Export-heavy dist traffic measurably loses to OTP on hit rate.
+- **erldist oracle residual variance in 4 scenarios.** Probe-level
+  determinism + canon-level field substitution land 6/10
+  scenarios byte-stable; atom_cache_cold/_warm/_full and post_tick
+  still diff per regeneration because OTP's startup-message
+  ordering (`features_request` to `rex`, `init_connect` to
+  `global_name_server`) is timing-dependent and atom-cache header
+  content reflects that order. Two viable paths: probe-level
+  filter that drops OTP-startup REG_SENDs before recording, or
+  canon-level frame re-encoding with deterministic atom-cache
+  assignment. Both are substantial; landing either fully closes
+  the diff. Detail in `crates/xtask/src/oracle/erldist_canon.rs`
+  module header.
 
 Crate-specific open questions live in the *Open questions*
 section of each crate's scope doc under `docs/crates/`. Pull
