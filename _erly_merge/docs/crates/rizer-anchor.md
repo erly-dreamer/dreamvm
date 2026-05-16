@@ -56,11 +56,21 @@ Two precision points on the BIF, both surfaced from
 
 The peer-side companion process is implemented in
 `rizer_companion`, a small Erlang library this crate calls via
-`rizer-rpc`. The companion library is a separate artifact (see
-*Companion library contract* below); it must be on the peer's
-code path before `Anchor::install` will succeed. This crate
-ships the Rust handle and the typed action enum; it does not
-ship the Erlang library and does not load code on the peer.
+`rizer-rpc`. The compiled `.beam` payloads for the companion
+library ship in the sibling `rizer-companion-beams` crate as
+`include_bytes!()` constants -- one per supported peer-OTP
+major. `Anchor::install` queries the peer's OTP major via
+`erlang:system_info(otp_release)`, picks the matching .beam,
+loads it via `code:load_binary/3` over rpc, and only then
+proceeds with the install. The peer does not need a build
+toolchain, a rebar3 dep, or any pre-deployed Erlang library;
+anchor brings its own companion.
+
+For consumers that want rebar3 / mix.exs integration instead
+(option (b) in `rizer-companion-beams.md`'s "Why bundling"
+section), the `.erl` source remains the same -- a future
+extension can publish the standalone OTP application from the
+same source tree.
 
 This is a lifecycle-oriented crate, single-crate per
 CLAUDE.md's "phase-9.5 crates whose value-add is *lifecycle*
@@ -140,11 +150,18 @@ pub enum CleanupAction {
 }
 
 impl<'a, A: rizer_erldist::Adapter> Anchor<'a, A> {
-    /// Install an anchor on the peer. Spawns a peer-side
-    /// process via `rizer_companion:install_anchor/2` and
-    /// returns a handle. Fails if the companion library is
-    /// not on the peer's code path or its version is
-    /// below the crate's minimum.
+    /// Install an anchor on the peer. Queries the peer's OTP
+    /// major, picks the matching `.beam` from
+    /// `rizer-companion-beams`, loads it via
+    /// `code:load_binary/3` over rpc (overwriting any
+    /// stale-vsn copy already loaded), and spawns a peer-side
+    /// process via `rizer_companion:install_anchor/2`. Returns
+    /// a handle. Fails with `PeerOtpUnsupported` if the peer's
+    /// OTP major is outside the bundled `rizer-companion-beams`
+    /// matrix, with `CompanionLoadFailed` if the
+    /// `code:load_binary` call surfaces an error, and with
+    /// `CompanionVsnMismatch` if a different version is already
+    /// loaded and the peer refuses to overwrite it.
     pub fn install(
         rpc: &'a mut rizer_rpc::Rpc,
         adapter: &'a mut A,
@@ -239,14 +256,21 @@ pub enum OrphanState {
 }
 
 pub enum CompanionError {
-    /// `rizer_companion` is not on the peer's code path.
-    /// `code:which/1` returned `non_existing` or the RPC
-    /// surfaced `undef`.
-    NotInstalled,
-    /// Companion version is older than this crate's
-    /// minimum. Operator action: update the deployed
-    /// `rizer_companion` library.
-    VersionMismatch { peer: u32, expected_min: u32 },
+    /// The peer's OTP major version falls outside the bundled
+    /// `rizer-companion-beams` matrix. Operator action: bump
+    /// the rizer-companion-beams matrix to include this OTP
+    /// version (mechanical xtask call), or downgrade / upgrade
+    /// the peer.
+    PeerOtpUnsupported { saw: u32, range: (u32, u32) },
+    /// `code:load_binary(rizer_companion, _, <bytes>)` over rpc
+    /// returned an error. Carries the peer's error term.
+    CompanionLoadFailed { reason: rizer_etf::Term },
+    /// The peer already had a `rizer_companion` loaded with a
+    /// different `vsn` than this build of rizer ships, and the
+    /// peer refused to overwrite it. Operator action: manually
+    /// `code:purge(rizer_companion)` on the peer, or update
+    /// the peer to a newer rizer build.
+    CompanionVsnMismatch { peer_vsn: u32, our_vsn: u32 },
     /// A `CleanupAction` shape passed the Rust-side type
     /// check but failed the companion's validation
     /// (e.g. a malformed `Apply` body).

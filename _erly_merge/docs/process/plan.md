@@ -177,14 +177,19 @@ runs.
   across phases 3, 6, and 7). Trigger: a consumer that wants
   the SemVer / Hyrum's Law contract ADR 0007 names. Revisit
   when one appears.
-- **Foundation-buildout open questions.** Three load-bearing
+- **Foundation-buildout open questions.** Two load-bearing
   ones live in the new scope docs: `rizer-node` Mode C
   concurrency model when `SpawnHandler` is long-running
   (dedicated executor / per-peer task / block read loop);
   `rizer-dist-pool` parallel fan-out trigger (which workload
-  makes the benchmark fair); `rizer_companion` deployment
-  story (rebar3 dep / `mix.exs` dep / raw `.beam` -- pick at
-  first consumer). Cross-ref each crate's scope doc.
+  makes the benchmark fair). The third -- `rizer_companion`
+  deployment story -- is resolved: bundled `.beam` matrix per
+  peer-OTP major via new `rizer-companion-beams` crate, with
+  rebar3 / mix.exs publication of the `.erl` source as a
+  parallel path for consumers who explicitly want it. See
+  `docs/crates/rizer-companion-beams.md`, ADR-0022-adjacent
+  scope updates in `rizer-anchor.md`, and the bundled-matrix
+  section in `docs/stewardship/peer-otp-range.md`.
 - **`LowLevelInstruction` consolidation.** rizer-relup defines
   a strict-subset enum; rizer-appup defines a unified enum.
   Reconciliation earns its place when rizer-hcr-safety confirms

@@ -137,6 +137,46 @@ claim the default range. A reviewer noticing a behavioural
 dependency on a feature newer than the floor flags it as a
 scope-doc gap.
 
+## Bundled `.beam` matrix
+
+The `rizer-companion-beams` crate ships pre-compiled `.beam`
+blobs of the `rizer_companion` peer-side library so consumers
+(starting with `rizer-anchor`) can load the companion on a
+peer at runtime via `code:load_binary/3` without requiring the
+peer to have a build toolchain or a rebar3 / mix.exs dep. The
+bundled matrix is in lock-step with the peer-OTP range:
+
+- **One `.beam` per OTP major** in the supported range. We do
+  not compile a single `.beam` against the oldest supported
+  OTP and rely on forward compat; `.beam` cross-major compat
+  is not promised by OTP. The matrix is linear in the range
+  (3 entries at v0.1: OTP 26 / 27 / 28), not in consumer
+  count.
+
+- **`xtask gen-companion-beams`** rebuilds the matrix from
+  source against the mise-pinned `erlc` for each OTP version
+  in the range. The xtask is idempotent (rerunning against a
+  clean tree produces no diff; CI gate via
+  `xtask check-companion-beams`).
+
+- **Bumping the range adds an entry; dropping the range
+  removes one.** Both are mechanical: invoke
+  `gen-companion-beams`, commit the diff in the
+  `rizer-companion-beams/beams/` directory plus the
+  `for_otp_major` constant list. The `vsn` attribute is
+  consistent across the matrix (a single companion protocol
+  contract); the xtask enforces this.
+
+- **The mise pin's role for this matrix.** The mise pin
+  selects exactly one OTP version for oracle / fixture
+  generation; the `.beam` matrix is a separate machinery that
+  compiles companion source against *all* peer-range OTPs via
+  the mise registry (not just the pinned one). The mise pin
+  must remain inside the bundled range so oracle-generation
+  hosts can still produce reference bytes; outside the range
+  means we no longer test against an OTP we ship a `.beam`
+  for, which is a stewardship violation.
+
 ## Anti-patterns
 
 - **"Supports the full supported OTP range" without naming

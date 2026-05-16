@@ -77,7 +77,8 @@ scope doc for the design contract.
 | `rizer-erldist-blocking`       | 5    | 1    | ready (v0.1)                 | `docs/crates/rizer-erldist-blocking.md` |
 | `rizer-rpc`                    | 4    | 1    | ready (v0.1)                 | `docs/crates/rizer-rpc.md` |
 | `rizer-anchor`                 | 6    | 2    | anticipated                  | `docs/crates/rizer-anchor.md` |
-| `rizer_companion` (Erlang lib) | --   | 2    | anticipated                  | (peer-side; out-of-tree) |
+| `rizer-companion-beams`        | 2    | 2    | anticipated                  | `docs/crates/rizer-companion-beams.md` |
+| `rizer_companion` (Erlang lib) | --   | 2    | anticipated                  | (peer-side `.erl` source shipped via `rizer-companion-beams`) |
 | `rizer-dist-pool`              | 6    | 2    | anticipated                  | `docs/crates/rizer-dist-pool.md` |
 | `rizer-cluster-strategy`       | 6    | 2    | anticipated                  | `docs/crates/rizer-cluster-strategy.md` |
 | `rizer-cluster` (widened)      | 6    | 2    | anticipated (widened scope)  | `docs/crates/rizer-cluster.md` |
@@ -101,15 +102,22 @@ it.
   `crates/xtask/src/main.rs::layer_map` at their declared tiers
   (see the at-a-glance table). `cargo xtask check-layers`
   refuses to build dependents until each is registered.
-- **Companion library scaffold.** Create
-  `companion/rizer_companion/` -- an Erlang library, not a Rust
-  crate. `rebar.config` + `src/rizer_companion.app.src` plus
-  the helper modules `rizer_companion_anchor` and
-  `rizer_companion_ets`. Required for `rizer-anchor`'s
-  cleanup-on-disconnect path AND `rizer-cluster`'s
-  `ets::first_keys` key iteration helper. Deployment story
-  (rebar3 dep / `mix.exs` dep / raw `.beam`) decides at first
-  consumer.
+- **Companion library + bundled-beam crate.** The peer-side
+  Erlang library `rizer_companion` lives inside the new Rust
+  crate `rizer-companion-beams` (under `companion/` in the
+  crate's tree). xtask's `gen-companion-beams` target compiles
+  the `.erl` source to `.beam` against each peer-OTP-range
+  major via the mise registry, ships the `.beam` blobs as
+  `include_bytes!()` constants, and exposes a tiny picker API
+  for selecting the right blob at runtime. Required for
+  `rizer-anchor`'s cleanup-on-disconnect path AND
+  `rizer-cluster`'s `ets::first_keys` key iteration helper;
+  both consumers `code:load_binary/3` the matching `.beam`
+  over rpc before invoking the companion's entry points.
+  Deployment story resolved (bundled `.beam` matrix as the
+  default; rebar3 / mix.exs publication of the same `.erl`
+  source as a parallel path when a consumer asks). See
+  `docs/crates/rizer-companion-beams.md`.
 - **Wave 1 widening.** Catch up the four widened crates against
   their scope docs: atom cache + SPAWN family on
   `rizer-erldist`; acceptor + lifecycle stream + backpressure +
