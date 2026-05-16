@@ -49,7 +49,8 @@
 -define(TAG_CHALLENGE_ACK,    97). %% 'a'
 
 %% Distribution flags (copied from erldist probe for consistency).
--define(DFLAG_V4_NC, 16#400000000).
+-define(DFLAG_V4_NC,  16#400000000).
+-define(DFLAG_SPAWN,  16#100000000).
 
 -define(PROBE_FLAGS,
     (16#0000_0001 bor  %% Published
@@ -68,6 +69,7 @@
      16#0100_0000 bor  %% Handshake23         (mandatory-25)
      16#0200_0000 bor  %% UnlinkId            (mandatory-26)
      16#0400_0000 bor  %% Mandatory25Digest
+     ?DFLAG_SPAWN  bor %% Spawn               (enables SpawnRequest/SpawnReply)
      ?DFLAG_V4_NC)     %% V4Nc                (mandatory-26)
 ).
 
@@ -191,6 +193,50 @@ run_scenario("rpc_cast", Host, Cookie, Module, Function, Args) ->
     with_listener(Host, Cookie, Eval, fun(Sock) ->
         {ToPeer0, FromPeer0} = do_handshake(Sock, Cookie),
         {AllFrames, _} = recv_until_rex(Sock, <<>>, 10),
+        {ToPeer0, <<FromPeer0/binary, AllFrames/binary>>}
+    end);
+
+%% rpc_server_call: capture the RegSend that OTP sends when calling
+%% rpc:server_call(FakeNode, my_server, my_tag, {hello, 1}).
+%%
+%% rpc:server_call sends `{Name, Node} ! {self(), Msg}` on the wire,
+%% which is a REG_SEND to the registered name (not rex) with a 2-tuple
+%% message. The probe captures all frames until it sees the RegSend to
+%% 'my_server'. The call times out because the probe never replies.
+run_scenario("rpc_server_call", Host, Cookie, Module, _Function, Args) ->
+    FakeNode = "fake_node@" ++ Host,
+    %% Module field carries the server name; Args carries the message arg.
+    ServerName = Module,
+    Eval = "timer:sleep(200),"
+           " catch rpc:server_call('" ++ FakeNode ++ "', " ++ ServerName ++ ", my_tag, " ++ Args ++ "),"
+           " timer:sleep(500)",
+    with_listener(Host, Cookie, Eval, fun(Sock) ->
+        {ToPeer0, FromPeer0} = do_handshake(Sock, Cookie),
+        {AllFrames, _} = recv_until_server_call(Sock, <<>>, 15, ServerName),
+        {ToPeer0, <<FromPeer0/binary, AllFrames/binary>>}
+    end);
+
+%% erpc_call: capture the SpawnRequest that OTP sends when calling
+%% erpc:call(FakeNode, erlang, node, []).
+%%
+%% erpc uses SPAWN_REQUEST (op 29) rather than REG_SEND to rex. The probe
+%% captures frames until it sees a SpawnRequest, then stops. No reply is
+%% sent; the erpc:call times out after 100ms. This captures the encode side
+%% of the erpc wire shape for oracle validation.
+%%
+%% Note: the decode side (MonitorPExit handling) is covered by unit tests
+%% rather than a full round-trip oracle, because synthesising a valid
+%% PAYLOAD_MONITOR_P_EXIT frame in the probe requires ETF-level encoding of
+%% the result tuple, which would add substantial probe complexity for minimal
+%% additional oracle value beyond the unit test coverage.
+run_scenario("erpc_call", Host, Cookie, Module, Function, Args) ->
+    FakeNode = "fake_node@" ++ Host,
+    Eval = "timer:sleep(200),"
+           " catch erpc:call('" ++ FakeNode ++ "', " ++ Module ++ ", " ++ Function ++ ", " ++ Args ++ ", 100),"
+           " timer:sleep(500)",
+    with_listener(Host, Cookie, Eval, fun(Sock) ->
+        {ToPeer0, FromPeer0} = do_handshake(Sock, Cookie),
+        {AllFrames, _} = recv_until_spawn_request(Sock, <<>>, 15),
         {ToPeer0, <<FromPeer0/binary, AllFrames/binary>>}
     end);
 
@@ -335,6 +381,39 @@ recv_until_rex(Sock, Acc, Remaining) ->
             {Acc, false}
     end.
 
+%% Read dist frames until we see a REG_SEND (OP=6) whose to_name is the given
+%% server name (not rex), with a 2-tuple message {Pid, Msg}. Accumulates all
+%% frame bytes. Returns {AccBytes, Found} like recv_until_rex.
+recv_until_server_call(_Sock, Acc, 0, _ServerName) ->
+    {Acc, false};
+recv_until_server_call(Sock, Acc, Remaining, ServerName) ->
+    case recv_dist_frame_raw(Sock) of
+        {ok, RawFrame} ->
+            NewAcc = <<Acc/binary, RawFrame/binary>>,
+            case is_server_call_reg_send(RawFrame, ServerName) of
+                true  -> {NewAcc, true};
+                false -> recv_until_server_call(Sock, NewAcc, Remaining - 1, ServerName)
+            end;
+        {error, _} ->
+            {Acc, false}
+    end.
+
+%% Read dist frames until we see a SPAWN_REQUEST (OP=29 or 30) frame.
+%% Returns {AccBytes, Found}.
+recv_until_spawn_request(_Sock, Acc, 0) ->
+    {Acc, false};
+recv_until_spawn_request(Sock, Acc, Remaining) ->
+    case recv_dist_frame_raw(Sock) of
+        {ok, RawFrame} ->
+            NewAcc = <<Acc/binary, RawFrame/binary>>,
+            case is_spawn_request(RawFrame) of
+                true  -> {NewAcc, true};
+                false -> recv_until_spawn_request(Sock, NewAcc, Remaining - 1)
+            end;
+        {error, _} ->
+            {Acc, false}
+    end.
+
 %% Read one 4-byte-prefixed dist frame and return the raw bytes
 %% (length prefix + body). Returns {ok, Bytes} or {error, Reason}.
 recv_dist_frame_raw(Sock) ->
@@ -351,6 +430,45 @@ recv_dist_frame_raw(Sock) ->
         {error, R} ->
             {error, R}
     end.
+
+%% Return true if RawFrame is a PASS_THROUGH REG_SEND (OP=6) to the given
+%% ServerName (as a string) with a 2-tuple {Pid, Msg} message -- the shape
+%% that rpc:server_call produces (rpc.erl:627-641).
+%%
+%% We match on the to_name atom length and bytes rather than trying to fully
+%% decode the message; the 2-tuple check is loose (we just confirm op=6 and
+%% that the to_name matches our server name atom).
+is_server_call_reg_send(<<_Len:32, 112, 131, 104, Arity, 97, 6, Rest/binary>>, ServerName)
+        when Arity =:= 4 ->
+    case skip_new_pid(Rest) of
+        {ok, AfterPid} ->
+            case skip_small_atom_utf8(AfterPid) of
+                {ok, AfterUnused} ->
+                    NameBin = list_to_binary(ServerName),
+                    NameLen = byte_size(NameBin),
+                    case AfterUnused of
+                        <<119, NameLen, NameBin:NameLen/binary, _/binary>> ->
+                            true;
+                        _ ->
+                            false
+                    end;
+                _ -> false
+            end;
+        _ -> false
+    end;
+is_server_call_reg_send(_, _) ->
+    false.
+
+%% Return true if RawFrame is a PASS_THROUGH SPAWN_REQUEST (OP=29).
+%% Wire shape (op 29, no TT): <<Len:32, 112, 131, {29, ...}>> + payload.
+%% The control tuple starts with small integer 29.
+is_spawn_request(<<_Len:32, 112, 131, 104, _Arity, 97, 29, _/binary>>) ->
+    true;
+%% Also match SPAWN_REQUEST_TT (OP=30).
+is_spawn_request(<<_Len:32, 112, 131, 104, _Arity, 97, 30, _/binary>>) ->
+    true;
+is_spawn_request(_) ->
+    false.
 
 %% Return true if RawFrame is a PASS_THROUGH REG_SEND (OP=6) to 'rex' whose
 %% message is a gen_call (`{'$gen_call', ...}`) or gen_cast (`{'$gen_cast', ...}`)

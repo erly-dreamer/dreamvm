@@ -36,7 +36,7 @@ fn test_rpc() -> Rpc {
         node: test_node(),
         creation: 7,
     };
-    Rpc::new(caller).expect("creation is non-zero")
+    Rpc::new(caller, false).expect("creation is non-zero")
 }
 
 fn atom(s: &str) -> Atom {
@@ -1001,7 +1001,7 @@ mod drive_loop_routing {
             node: NodeName::parse("rizer@host").expect("valid node name"),
             creation: 7,
         };
-        Rpc::new(caller).expect("creation is non-zero")
+        Rpc::new(caller, false).expect("creation is non-zero")
     }
 
     /// `Status::Unknown -> SessionError::NodeDown` routing path.

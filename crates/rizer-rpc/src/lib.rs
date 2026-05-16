@@ -1,12 +1,22 @@
-//! OTP `rpc:call` / `rpc:cast` sans-io state machine.
+//! OTP `rpc:call` / `rpc:cast` / `erpc:call` / `erpc:cast` sans-io state machine.
 //!
-//! A single state machine, [`Rpc`], that encodes typed
-//! `rpc:call(Node, M, F, A)` and `rpc:cast(Node, M, F, A)` requests into
-//! the [`rizer_erldist::DistMessage`] shape `rizer-erldist` already
-//! understands, and matches inbound [`rizer_erldist::DistEvent`] reply
-//! messages back to the pending caller. Owns no sockets, no timers, no
-//! runtime; the synchronous adapter (`rizer-erldist-blocking`, phase 4)
-//! is what drives the underlying connection.
+//! A single state machine, [`Rpc`], that encodes typed RPC requests into the
+//! [`rizer_erldist::DistMessage`] shape `rizer-erldist` already understands,
+//! and matches inbound [`rizer_erldist::DistEvent`] reply messages back to
+//! the pending caller. Owns no sockets, no timers, no runtime; the synchronous
+//! adapter (`rizer-erldist-blocking`, phase 4) is what drives the underlying
+//! connection.
+//!
+//! Three request families:
+//!
+//! - **Legacy rex path** (`call`, `block_call`, `call_with_gleader`,
+//!   `block_call_with_gleader`, `cast`): routes through the `rex` gen_server
+//!   via `RegSend`; reply arrives as `AliasSend` or `Send`.
+//! - **Custom-target path** (`server_call`, `gen_server_call`): direct send to a
+//!   named process or pid; reply shapes differ per verb.
+//! - **Modern erpc path** (`erpc_call`, `erpc_call_with_options`, `erpc_cast`):
+//!   routes through `SpawnRequest`; requires `DFLAG_SPAWN` negotiated at
+//!   handshake. Reply arrives via `MonitorPExit` / `PayloadMonitorPExit`.
 //!
 //! See `docs/crates/rizer-rpc.md` for full scope, performance budget,
 //! test strategy, wire-format references, and open questions.
@@ -23,4 +33,4 @@ mod state;
 
 pub use error::RpcEncodeError;
 pub use identity::LocalCaller;
-pub use state::{PendingId, Rpc, Status};
+pub use state::{ErpcOptions, ErpcReply, GenServerTarget, PendingId, Rpc, Status};

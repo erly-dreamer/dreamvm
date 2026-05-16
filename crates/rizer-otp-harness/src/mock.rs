@@ -294,7 +294,7 @@ pub fn mock_local_caller() -> LocalCaller {
 
 /// Canonical test [`Rpc`] state built from [`mock_local_caller`].
 pub fn mock_rpc() -> Rpc {
-    Rpc::new(mock_local_caller()).expect("Rpc::new with creation=1")
+    Rpc::new(mock_local_caller(), false).expect("Rpc::new with creation=1")
 }
 
 /// Canonical test [`PeerInfo`] -- `target@127.0.0.1`, creation = 7.

@@ -6,9 +6,9 @@
 //! the next reader can spot drift between the test suite and the wire
 //! shape it claims to validate.
 
-use rizer_erldist::{DistEvent, DistMessage};
+use rizer_erldist::{DistEvent, DistMessage, SpawnResult};
 use rizer_etf::Term;
-use rizer_rpc::{LocalCaller, Rpc, RpcEncodeError, Status};
+use rizer_rpc::{ErpcReply, GenServerTarget, LocalCaller, Rpc, RpcEncodeError, Status};
 use rizer_symbols::{Atom, NodeName, Pid, Ref};
 
 // ---------------------------------------------------------------------------
@@ -23,7 +23,11 @@ fn local_caller() -> LocalCaller {
 }
 
 fn rpc() -> Rpc {
-    Rpc::new(local_caller()).expect("creation is non-zero")
+    Rpc::new(local_caller(), false).expect("creation is non-zero")
+}
+
+fn rpc_with_spawn() -> Rpc {
+    Rpc::new(local_caller(), true).expect("creation is non-zero, spawn_negotiated")
 }
 
 fn atom(s: &str) -> Atom {
@@ -72,7 +76,7 @@ fn new_rejects_zero_creation() {
         node: NodeName::parse("rizer@host").unwrap(),
         creation: 0,
     };
-    let err = Rpc::new(bad).expect_err("creation == 0 must be rejected");
+    let err = Rpc::new(bad, false).expect_err("creation == 0 must be rejected");
     assert!(matches!(
         err,
         RpcEncodeError::InvalidLocalCreation { creation: 0 }
@@ -827,4 +831,705 @@ fn on_event_closed_on_empty_state_is_a_noop_with_unknown_for_unknown_ids() {
     let mut r = rpc();
     let pending = r.on_event(&DistEvent::Closed);
     assert!(pending.is_none());
+}
+
+// ---------------------------------------------------------------------------
+// Rpc::server_call -- wire shape and reply matching
+// ---------------------------------------------------------------------------
+
+#[test]
+fn server_call_emits_reg_send_with_two_tuple_message() {
+    let mut r = rpc();
+    let reply_wrapper = Term::Atom(atom("my_tag"));
+    let msg = Term::Atom(atom("ping"));
+    let (_id, dist_msg) = r.server_call(atom("my_server"), reply_wrapper, msg);
+
+    let DistMessage::RegSend {
+        from,
+        to_name,
+        message,
+        ..
+    } = dist_msg
+    else {
+        panic!("server_call must emit RegSend, got {dist_msg:?}");
+    };
+    assert_eq!(&from, r.self_pid(), "from is self_pid");
+    assert_eq!(to_name.as_str(), "my_server", "to_name is server_name");
+
+    let Term::Tuple(elems) = message else {
+        panic!("message must be a tuple, got {message:?}");
+    };
+    assert_eq!(elems.len(), 2, "message is a 2-tuple {{self_pid, msg}}");
+    assert_eq!(
+        &elems[0],
+        &Term::Pid(r.self_pid().clone()),
+        "message[0] is self_pid"
+    );
+    assert_eq!(
+        elems[1],
+        Term::Atom(atom("ping")),
+        "message[1] is the user msg"
+    );
+}
+
+#[test]
+fn server_call_reply_matched_by_reply_wrapper_in_three_tuple() {
+    let mut r = rpc();
+    let reply_wrapper = Term::Atom(atom("my_tag"));
+    let (id, _dist_msg) = r.server_call(atom("my_server"), reply_wrapper.clone(), Term::Nil);
+    assert_eq!(r.poll(id), Status::Pending);
+
+    // Deliver the reply: {reply_wrapper, node, pong}
+    let node = Term::Atom(atom("fake_node@host"));
+    let pong = Term::Atom(atom("pong"));
+    let pid = r.self_pid().clone();
+    let reply_event = DistEvent::Message(Box::new(DistMessage::Send {
+        to: pid,
+        message: Term::Tuple(vec![reply_wrapper, node, pong.clone()]),
+        trace_token: None,
+    }));
+    let matched = r.on_event(&reply_event);
+    assert_eq!(
+        matched,
+        Some(id),
+        "on_event must match the server_call pending"
+    );
+    match r.poll(id) {
+        Status::Ready(t) => assert_eq!(t, pong, "reply is the third element"),
+        other => panic!("expected Ready, got {other:?}"),
+    }
+}
+
+#[test]
+fn server_call_ignores_reply_with_wrong_wrapper() {
+    let mut r = rpc();
+    let reply_wrapper = Term::Atom(atom("my_tag"));
+    let (id, _) = r.server_call(atom("my_server"), reply_wrapper, Term::Nil);
+
+    let pid = r.self_pid().clone();
+    let wrong_wrapper = Term::Atom(atom("wrong_tag"));
+    let event = DistEvent::Message(Box::new(DistMessage::Send {
+        to: pid,
+        message: Term::Tuple(vec![wrong_wrapper, Term::Nil, Term::Nil]),
+        trace_token: None,
+    }));
+    assert_eq!(r.on_event(&event), None, "wrong wrapper must not match");
+    assert_eq!(r.poll(id), Status::Pending, "pending still waiting");
+}
+
+// ---------------------------------------------------------------------------
+// Rpc::gen_server_call -- wire shape
+// ---------------------------------------------------------------------------
+
+#[test]
+fn gen_server_call_named_emits_reg_send_with_gen_call_envelope() {
+    let mut r = rpc();
+    let request = Term::Atom(atom("state"));
+    let (_id, msg) = r.gen_server_call(GenServerTarget::Named(atom("my_gs")), request.clone());
+
+    let DistMessage::RegSend {
+        from,
+        to_name,
+        message,
+        ..
+    } = msg
+    else {
+        panic!("gen_server_call Named must emit RegSend, got {msg:?}");
+    };
+    assert_eq!(&from, r.self_pid());
+    assert_eq!(to_name.as_str(), "my_gs");
+
+    let Term::Tuple(top) = message else {
+        panic!("envelope must be tuple");
+    };
+    assert_eq!(top.len(), 3);
+    let Term::Atom(label) = &top[0] else {
+        panic!("top[0] must be atom");
+    };
+    assert_eq!(label.as_str(), "$gen_call");
+    // top[1]: {self_pid, [alias|Ref]}
+    // top[2]: request
+    assert_eq!(top[2], request);
+}
+
+#[test]
+fn gen_server_call_pid_emits_send_with_gen_call_envelope() {
+    let mut r = rpc();
+    let target_pid = Pid::new(atom("remote@host"), 42, 0, 3);
+    let request = Term::Atom(atom("state"));
+    let (_id, msg) = r.gen_server_call(GenServerTarget::Pid(target_pid.clone()), request.clone());
+
+    let DistMessage::Send { to, message, .. } = msg else {
+        panic!("gen_server_call Pid must emit Send, got {msg:?}");
+    };
+    assert_eq!(to, target_pid, "Send target is the supplied pid");
+
+    let Term::Tuple(top) = message else {
+        panic!("envelope must be tuple");
+    };
+    assert_eq!(top.len(), 3);
+    let Term::Atom(label) = &top[0] else {
+        panic!("top[0] must be atom");
+    };
+    assert_eq!(label.as_str(), "$gen_call");
+    assert_eq!(top[2], request);
+}
+
+#[test]
+fn gen_server_call_reply_matched_via_alias_mref() {
+    let mut r = rpc();
+    let (id, msg) = r.gen_server_call(GenServerTarget::Named(atom("my_gs")), Term::Nil);
+    assert_eq!(r.poll(id), Status::Pending);
+
+    // Extract the alias from the envelope.
+    let DistMessage::RegSend { message, .. } = &msg else {
+        panic!("expected RegSend");
+    };
+    let Term::Tuple(top) = message else {
+        panic!("expected tuple");
+    };
+    let Term::Tuple(from_with_alias) = &top[1] else {
+        panic!("expected from-with-alias");
+    };
+    let gen_alias = alias_ref(&from_with_alias[1]).clone();
+
+    let pid = r.self_pid().clone();
+    let reply = Term::Atom(atom("ok"));
+    r.on_event(&reply_event(&pid, &gen_alias, reply.clone()));
+    match r.poll(id) {
+        Status::Ready(t) => assert_eq!(t, reply),
+        other => panic!("expected Ready, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Rpc::erpc_call -- wire shape and reply matching
+// ---------------------------------------------------------------------------
+
+#[test]
+fn erpc_call_requires_spawn_negotiated() {
+    let mut r = rpc(); // spawn_negotiated = false
+    let err = r
+        .erpc_call(atom("erlang"), atom("node"), vec![])
+        .expect_err("erpc_call must fail without spawn_negotiated");
+    assert!(
+        matches!(err, RpcEncodeError::SpawnNotNegotiated),
+        "error must be SpawnNotNegotiated, got {err:?}"
+    );
+}
+
+#[test]
+fn erpc_call_emits_spawn_request_to_erpc_execute_call() {
+    let mut r = rpc_with_spawn();
+    let (_id, msg) = r
+        .erpc_call(atom("erlang"), atom("node"), vec![])
+        .expect("spawn negotiated");
+
+    let DistMessage::SpawnRequest {
+        from,
+        group_leader,
+        module,
+        function,
+        arity,
+        ..
+    } = &msg
+    else {
+        panic!("erpc_call must emit SpawnRequest, got {msg:?}");
+    };
+    assert_eq!(from, r.self_pid(), "from is self_pid");
+    assert_eq!(group_leader, r.self_pid(), "gl is self_pid");
+    assert_eq!(module.as_str(), "erpc");
+    assert_eq!(function.as_str(), "execute_call");
+    assert_eq!(*arity, 4u32);
+}
+
+#[test]
+fn erpc_call_arg_list_has_result_ref_module_function_args() {
+    let mut r = rpc_with_spawn();
+    let module = atom("erlang");
+    let function = atom("node");
+    let args: Vec<Term> = vec![];
+    let (_id, msg) = r
+        .erpc_call(module.clone(), function.clone(), args)
+        .expect("spawn negotiated");
+
+    let DistMessage::SpawnRequest { arg_list, .. } = &msg else {
+        panic!("expected SpawnRequest");
+    };
+    let Term::List { elements, .. } = arg_list else {
+        panic!("arg_list must be a proper list, got {arg_list:?}");
+    };
+    assert_eq!(elements.len(), 4, "arg_list must have 4 elements");
+    assert!(
+        matches!(&elements[0], Term::Reference(_)),
+        "arg_list[0] is result_ref (Reference)"
+    );
+    assert_eq!(elements[1], Term::Atom(module), "arg_list[1] is module");
+    assert_eq!(elements[2], Term::Atom(function), "arg_list[2] is function");
+    assert!(
+        matches!(&elements[3], Term::List { .. } | Term::Nil),
+        "arg_list[3] is the arg list"
+    );
+}
+
+#[test]
+fn erpc_call_options_include_reply_error_only_and_monitor() {
+    let mut r = rpc_with_spawn();
+    let (_id, msg) = r
+        .erpc_call(atom("erlang"), atom("node"), vec![])
+        .expect("spawn negotiated");
+
+    let DistMessage::SpawnRequest { options, .. } = &msg else {
+        panic!("expected SpawnRequest");
+    };
+    // Should contain {reply, error_only} (as SpawnOption::Other) and monitor.
+    use rizer_erldist::SpawnOption;
+    let has_monitor = options.iter().any(|o| matches!(o, SpawnOption::Monitor));
+    assert!(has_monitor, "options must include Monitor");
+
+    let has_reply_error_only = options.iter().any(|o| {
+        if let SpawnOption::Other(Term::Tuple(elems)) = o {
+            elems.len() == 2
+                && matches!(&elems[0], Term::Atom(a) if a.as_str() == "reply")
+                && matches!(&elems[1], Term::Atom(a) if a.as_str() == "error_only")
+        } else {
+            false
+        }
+    });
+    assert!(
+        has_reply_error_only,
+        "options must include {{reply, error_only}}"
+    );
+}
+
+#[test]
+fn erpc_call_request_id_and_result_ref_are_distinct_refs() {
+    let mut r = rpc_with_spawn();
+    let (_id, msg) = r
+        .erpc_call(atom("erlang"), atom("node"), vec![])
+        .expect("spawn negotiated");
+
+    let DistMessage::SpawnRequest {
+        request_id,
+        arg_list,
+        ..
+    } = &msg
+    else {
+        panic!("expected SpawnRequest");
+    };
+    let Term::List { elements, .. } = arg_list else {
+        panic!("arg_list must be a list");
+    };
+    let Term::Reference(result_ref) = &elements[0] else {
+        panic!("arg_list[0] must be a Reference");
+    };
+    assert_ne!(
+        request_id, result_ref,
+        "request_id and result_ref must be distinct references"
+    );
+}
+
+#[test]
+fn erpc_call_registers_pending_in_awaiting_spawn_state() {
+    let mut r = rpc_with_spawn();
+    let (id, _msg) = r
+        .erpc_call(atom("erlang"), atom("node"), vec![])
+        .expect("spawn negotiated");
+    assert_eq!(r.poll(id), Status::Pending);
+}
+
+#[test]
+fn erpc_call_monitor_p_exit_with_return_resolves_to_ready() {
+    let mut r = rpc_with_spawn();
+    let (id, msg) = r
+        .erpc_call(atom("erlang"), atom("node"), vec![])
+        .expect("spawn negotiated");
+
+    let DistMessage::SpawnRequest {
+        request_id,
+        arg_list,
+        ..
+    } = &msg
+    else {
+        panic!("expected SpawnRequest");
+    };
+    let Term::List { elements, .. } = arg_list else {
+        panic!("arg_list must be a list");
+    };
+    let result_ref = elements[0].clone();
+
+    // Synthesise a MonitorPExit with {result_ref, return, fake_node@host}
+    use rizer_erldist::MonitorTarget;
+    let worker_pid = Pid::new(atom("fake_node@host"), 42, 0, 1);
+    let reason = Term::Tuple(vec![
+        result_ref,
+        Term::Atom(atom("return")),
+        Term::Atom(atom("fake_node@host")),
+    ]);
+    let event = DistEvent::Message(Box::new(DistMessage::MonitorPExit {
+        from: MonitorTarget::Pid(worker_pid),
+        to: r.self_pid().clone(),
+        ref_: request_id.clone(),
+        reason: reason.clone(),
+    }));
+
+    let matched = r.on_event(&event);
+    assert_eq!(matched, Some(id), "MonitorPExit must resolve the pending");
+
+    match r.poll(id) {
+        Status::Ready(t) => {
+            let erpc_reply = ErpcReply::parse(&t);
+            assert!(
+                matches!(erpc_reply, ErpcReply::Return(_)),
+                "must parse to Return, got {erpc_reply:?}"
+            );
+        }
+        other => panic!("expected Ready, got {other:?}"),
+    }
+}
+
+#[test]
+fn erpc_call_spawn_reply_error_resolves_to_ready() {
+    let mut r = rpc_with_spawn();
+    let (id, msg) = r
+        .erpc_call(atom("erlang"), atom("node"), vec![])
+        .expect("spawn negotiated");
+
+    let DistMessage::SpawnRequest { request_id, .. } = &msg else {
+        panic!("expected SpawnRequest");
+    };
+
+    use rizer_erldist::SpawnReplyFlags;
+    let event = DistEvent::Message(Box::new(DistMessage::SpawnReply {
+        request_id: request_id.clone(),
+        to: r.self_pid().clone(),
+        flags: SpawnReplyFlags::from_raw(0),
+        result: SpawnResult::Error(atom("badarg")),
+        trace_token: None,
+    }));
+
+    let matched = r.on_event(&event);
+    assert_eq!(
+        matched,
+        Some(id),
+        "SpawnReply::Error must resolve the pending"
+    );
+    assert!(matches!(r.poll(id), Status::Ready(_)));
+}
+
+#[test]
+fn erpc_call_spawn_reply_spawned_advances_to_awaiting_execute() {
+    let mut r = rpc_with_spawn();
+    let (id, msg) = r
+        .erpc_call(atom("erlang"), atom("node"), vec![])
+        .expect("spawn negotiated");
+
+    let DistMessage::SpawnRequest { request_id, .. } = &msg else {
+        panic!("expected SpawnRequest");
+    };
+
+    let worker_pid = Pid::new(atom("fake_node@host"), 99, 0, 1);
+    use rizer_erldist::SpawnReplyFlags;
+    let event = DistEvent::Message(Box::new(DistMessage::SpawnReply {
+        request_id: request_id.clone(),
+        to: r.self_pid().clone(),
+        flags: SpawnReplyFlags::from_raw(0),
+        result: SpawnResult::Spawned(worker_pid),
+        trace_token: None,
+    }));
+
+    // SpawnReply::Spawned should NOT resolve the pending.
+    let matched = r.on_event(&event);
+    assert_eq!(matched, None, "SpawnReply::Spawned must not resolve yet");
+    assert_eq!(r.poll(id), Status::Pending, "still pending after Spawned");
+}
+
+#[test]
+fn erpc_call_payload_monitor_p_exit_resolves_like_monitor_p_exit() {
+    let mut r = rpc_with_spawn();
+    let (id, msg) = r
+        .erpc_call(atom("erlang"), atom("node"), vec![])
+        .expect("spawn negotiated");
+
+    let DistMessage::SpawnRequest {
+        request_id,
+        arg_list,
+        ..
+    } = &msg
+    else {
+        panic!("expected SpawnRequest");
+    };
+    let Term::List { elements, .. } = arg_list else {
+        panic!("arg_list must be a list");
+    };
+    let result_ref = elements[0].clone();
+
+    use rizer_erldist::MonitorTarget;
+    let worker_pid = Pid::new(atom("fake_node@host"), 42, 0, 1);
+    let reason = Term::Tuple(vec![
+        result_ref,
+        Term::Atom(atom("return")),
+        Term::Atom(atom("ok")),
+    ]);
+    let event = DistEvent::Message(Box::new(DistMessage::PayloadMonitorPExit {
+        from: MonitorTarget::Pid(worker_pid),
+        to: r.self_pid().clone(),
+        ref_: request_id.clone(),
+        reason,
+    }));
+
+    let matched = r.on_event(&event);
+    assert_eq!(matched, Some(id));
+    assert!(matches!(r.poll(id), Status::Ready(_)));
+}
+
+// ---------------------------------------------------------------------------
+// Rpc::erpc_cast -- wire shape
+// ---------------------------------------------------------------------------
+
+#[test]
+fn erpc_cast_requires_spawn_negotiated() {
+    let mut r = rpc(); // spawn_negotiated = false
+    let err = r
+        .erpc_cast(atom("erlang"), atom("garbage_collect"), vec![])
+        .expect_err("erpc_cast must fail without spawn_negotiated");
+    assert!(matches!(err, RpcEncodeError::SpawnNotNegotiated));
+}
+
+#[test]
+fn erpc_cast_emits_spawn_request_to_execute_cast_with_no_reply() {
+    let mut r = rpc_with_spawn();
+    let msg = r
+        .erpc_cast(atom("erlang"), atom("garbage_collect"), vec![])
+        .expect("spawn negotiated");
+
+    let DistMessage::SpawnRequest {
+        module,
+        function,
+        arity,
+        options,
+        ..
+    } = &msg
+    else {
+        panic!("erpc_cast must emit SpawnRequest, got {msg:?}");
+    };
+    assert_eq!(module.as_str(), "erpc");
+    assert_eq!(function.as_str(), "execute_cast");
+    assert_eq!(*arity, 3u32);
+
+    use rizer_erldist::SpawnOption;
+    let has_no_reply = options.iter().any(|o| {
+        if let SpawnOption::Other(Term::Atom(a)) = o {
+            a.as_str() == "no_reply"
+        } else {
+            false
+        }
+    });
+    assert!(has_no_reply, "erpc_cast options must include no_reply");
+}
+
+#[test]
+fn erpc_cast_arg_list_has_three_elements_no_result_ref() {
+    let mut r = rpc_with_spawn();
+    let msg = r
+        .erpc_cast(atom("erlang"), atom("garbage_collect"), vec![])
+        .expect("spawn negotiated");
+
+    let DistMessage::SpawnRequest { arg_list, .. } = &msg else {
+        panic!("expected SpawnRequest");
+    };
+    let Term::List { elements, .. } = arg_list else {
+        panic!("arg_list must be a list");
+    };
+    assert_eq!(
+        elements.len(),
+        3,
+        "erpc_cast arg_list: [module, function, args]"
+    );
+    assert_eq!(elements[0], Term::Atom(atom("erlang")));
+    assert_eq!(elements[1], Term::Atom(atom("garbage_collect")));
+}
+
+// ---------------------------------------------------------------------------
+// Rpc::cancel -- cancellation semantics
+// ---------------------------------------------------------------------------
+
+#[test]
+fn cancel_pending_returns_pending_and_tombstones_entry() {
+    let mut r = rpc();
+    let (id, _) = r.call(atom("erlang"), atom("node"), Term::Nil);
+    assert_eq!(r.cancel(id), Status::Pending);
+    // After cancel, polling returns Unknown (Cancelled tombstone).
+    assert_eq!(r.poll(id), Status::Unknown);
+}
+
+#[test]
+fn cancel_ready_returns_ready_and_tombstones() {
+    let mut r = rpc();
+    let (id, msg) = r.call(atom("erlang"), atom("node"), Term::Nil);
+    let alias = extract_alias(&msg).clone();
+    let pid = r.self_pid().clone();
+    r.on_event(&reply_event(&pid, &alias, Term::Atom(atom("reply"))));
+    // Reply arrived but not yet polled.
+    let status = r.cancel(id);
+    assert!(
+        matches!(status, Status::Ready(_)),
+        "cancel on Ready must return Ready, got {status:?}"
+    );
+    // After cancel, polling returns Unknown.
+    assert_eq!(r.poll(id), Status::Unknown);
+}
+
+#[test]
+fn cancel_unknown_id_returns_unknown() {
+    let mut r = rpc();
+    let (id, _) = r.call(atom("erlang"), atom("node"), Term::Nil);
+    // Cancel once.
+    r.cancel(id);
+    // Second cancel on the tombstone returns Unknown.
+    assert_eq!(r.cancel(id), Status::Unknown);
+}
+
+#[test]
+fn cancel_preserves_alias_index_so_inbound_reply_is_silently_dropped() {
+    let mut r = rpc();
+    let (id, msg) = r.call(atom("erlang"), atom("node"), Term::Nil);
+    let alias = extract_alias(&msg).clone();
+    let pid = r.self_pid().clone();
+
+    // Cancel before reply arrives.
+    r.cancel(id);
+
+    // A reply arriving after cancel must be silently dropped (no PendingId returned).
+    let result = r.on_event(&reply_event(&pid, &alias, Term::Atom(atom("reply"))));
+    assert_eq!(result, None, "reply after cancel must be silently dropped");
+
+    // The tombstone is still there; poll returns Unknown.
+    assert_eq!(r.poll(id), Status::Unknown);
+}
+
+#[test]
+fn cancel_erpc_pending_is_silently_dropped_on_monitor_p_exit() {
+    let mut r = rpc_with_spawn();
+    let (id, msg) = r
+        .erpc_call(atom("erlang"), atom("node"), vec![])
+        .expect("spawn negotiated");
+
+    let DistMessage::SpawnRequest {
+        request_id,
+        arg_list,
+        ..
+    } = &msg
+    else {
+        panic!("expected SpawnRequest");
+    };
+    let Term::List { elements, .. } = arg_list else {
+        panic!();
+    };
+    let result_ref = elements[0].clone();
+
+    // Cancel before any reply.
+    assert_eq!(r.cancel(id), Status::Pending);
+
+    // MonitorPExit arrives after cancel -- must be silently dropped.
+    use rizer_erldist::MonitorTarget;
+    let worker_pid = Pid::new(atom("fake_node@host"), 1, 0, 1);
+    let reason = Term::Tuple(vec![
+        result_ref,
+        Term::Atom(atom("return")),
+        Term::Atom(atom("ok")),
+    ]);
+    let event = DistEvent::Message(Box::new(DistMessage::MonitorPExit {
+        from: MonitorTarget::Pid(worker_pid),
+        to: r.self_pid().clone(),
+        ref_: request_id.clone(),
+        reason,
+    }));
+    let matched = r.on_event(&event);
+    assert_eq!(matched, None, "cancelled erpc reply must be dropped");
+    assert_eq!(r.poll(id), Status::Unknown);
+}
+
+// ---------------------------------------------------------------------------
+// ErpcReply::parse
+// ---------------------------------------------------------------------------
+
+#[test]
+fn erpc_reply_parse_return() {
+    let dummy_ref = Term::Reference(Ref::new(atom("node@host"), 1, &[1, 0, 1]).unwrap());
+    let value = Term::SmallInteger(42);
+    let reason = Term::Tuple(vec![dummy_ref, Term::Atom(atom("return")), value.clone()]);
+    assert!(matches!(ErpcReply::parse(&reason), ErpcReply::Return(v) if v == value));
+}
+
+#[test]
+fn erpc_reply_parse_throw() {
+    let dummy_ref = Term::Reference(Ref::new(atom("node@host"), 1, &[1, 0, 1]).unwrap());
+    let value = Term::Atom(atom("my_throw"));
+    let reason = Term::Tuple(vec![dummy_ref, Term::Atom(atom("throw")), value.clone()]);
+    assert!(matches!(ErpcReply::parse(&reason), ErpcReply::Throw(v) if v == value));
+}
+
+#[test]
+fn erpc_reply_parse_exit() {
+    let dummy_ref = Term::Reference(Ref::new(atom("node@host"), 1, &[1, 0, 1]).unwrap());
+    let value = Term::Atom(atom("shutdown"));
+    let reason = Term::Tuple(vec![dummy_ref, Term::Atom(atom("exit")), value.clone()]);
+    assert!(matches!(ErpcReply::parse(&reason), ErpcReply::Exit(v) if v == value));
+}
+
+#[test]
+fn erpc_reply_parse_error() {
+    let dummy_ref = Term::Reference(Ref::new(atom("node@host"), 1, &[1, 0, 1]).unwrap());
+    let value = Term::Atom(atom("badarg"));
+    let reason = Term::Tuple(vec![dummy_ref, Term::Atom(atom("error")), value.clone()]);
+    assert!(matches!(ErpcReply::parse(&reason), ErpcReply::Error(v) if v == value));
+}
+
+#[test]
+fn erpc_reply_parse_error4() {
+    let dummy_ref = Term::Reference(Ref::new(atom("node@host"), 1, &[1, 0, 1]).unwrap());
+    let err_reason = Term::Atom(atom("badarg"));
+    let stack = Term::Nil;
+    let reason = Term::Tuple(vec![
+        dummy_ref,
+        Term::Atom(atom("error")),
+        err_reason.clone(),
+        stack.clone(),
+    ]);
+    match ErpcReply::parse(&reason) {
+        ErpcReply::Error4 {
+            reason: r,
+            stack: s,
+        } => {
+            assert_eq!(r, err_reason);
+            assert_eq!(s, stack);
+        }
+        other => panic!("expected Error4, got {other:?}"),
+    }
+}
+
+#[test]
+fn erpc_reply_parse_noconnection_is_down() {
+    let reason = Term::Atom(atom("noconnection"));
+    match ErpcReply::parse(&reason) {
+        ErpcReply::Down(r) => assert_eq!(r, reason),
+        other => panic!("expected Down, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// on_disconnect drains erpc pendings too
+// ---------------------------------------------------------------------------
+
+#[test]
+fn on_disconnect_drains_erpc_pendings_and_clears_indices() {
+    let mut r = rpc_with_spawn();
+    let (id, _msg) = r
+        .erpc_call(atom("erlang"), atom("node"), vec![])
+        .expect("spawn negotiated");
+
+    let drained = r.on_disconnect();
+    assert!(drained.contains(&id), "erpc pending must be drained");
+    assert_eq!(r.poll(id), Status::Unknown, "drained id is Unknown");
 }

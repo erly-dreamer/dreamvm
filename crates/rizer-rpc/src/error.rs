@@ -4,17 +4,9 @@ use std::fmt;
 
 /// Errors returned by the RPC encode path.
 ///
-/// This enum covers only "couldn't synthesise a valid Pid / Reference" --
-/// a programmer error if `creation == 0` slipped past `LocalCaller`
-/// construction (see [`InvalidLocalCreation`] for the protocol
-/// reasoning). It is not expected to fire in practice when the caller
-/// faithfully passes the creation value negotiated by the underlying
-/// handshake.
-///
-/// [`InvalidLocalCreation`]: RpcEncodeError::InvalidLocalCreation
-///
-/// Wire-level errors (`rizer_erldist::DistError`) and application-level
-/// timeout / nodedown handling live in the adapter tier
+/// This enum covers programmer errors (see variants) rather than
+/// wire-level errors. Wire-level errors (`rizer_erldist::DistError`) and
+/// application-level timeout / nodedown handling live in the adapter tier
 /// (`rizer-erldist-blocking`, phase 4), not here.
 #[derive(Debug)]
 pub enum RpcEncodeError {
@@ -33,6 +25,16 @@ pub enum RpcEncodeError {
         /// The invalid creation value that was supplied.
         creation: u32,
     },
+
+    /// `erpc_call` / `erpc_cast` require `DFLAG_SPAWN` to have been
+    /// negotiated during the underlying distribution handshake, but the
+    /// `Rpc` state machine was constructed with `spawn_negotiated: false`.
+    ///
+    /// To use the erpc family, construct the state machine via
+    /// `Rpc::new(local, true)` only when the underlying
+    /// `Connection` has negotiated `DFLAG_SPAWN` (check
+    /// `connection.negotiated_flags().contains(DFlag::Spawn)`).
+    SpawnNotNegotiated,
 }
 
 impl fmt::Display for RpcEncodeError {
@@ -44,6 +46,14 @@ impl fmt::Display for RpcEncodeError {
                     "LocalCaller::creation is {creation}; must be non-zero \
                      for distributed RPC (zero is the local-encoding \
                      marker per ADR 0012 and is not deliverable)"
+                )
+            }
+            Self::SpawnNotNegotiated => {
+                write!(
+                    f,
+                    "erpc requires DFLAG_SPAWN to be negotiated at handshake time; \
+                     use Rpc::new with spawn_negotiated: true when the underlying \
+                     Connection has negotiated that flag"
                 )
             }
         }

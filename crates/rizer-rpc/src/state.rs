@@ -1,12 +1,13 @@
 //! RPC state machine.
 //!
 //! [`Rpc`] is the central type: a sans-io state machine that encodes OTP
-//! `rpc:call` / `rpc:cast` requests and matches inbound distribution
-//! events back to their pending callers.
+//! `rpc:call` / `rpc:cast` / `erpc:call` / `erpc:cast` requests and matches
+//! inbound distribution events back to their pending callers.
 
 use std::collections::HashMap;
+use std::time::Duration;
 
-use rizer_erldist::{DistEvent, DistMessage};
+use rizer_erldist::{DistEvent, DistMessage, SpawnOption, SpawnResult};
 use rizer_etf::Term;
 use rizer_symbols::{Atom, Pid, Ref};
 
@@ -31,6 +32,12 @@ pub enum Status {
     /// A reply was matched; the pending entry is removed on read, so a
     /// subsequent `poll` of the same id returns [`Status::Unknown`].
     ///
+    /// For the legacy rex path the term is the reply from the remote
+    /// gen_server. For `erpc_call`, the term is the raw reason from the
+    /// `MonitorPExit` / `PayloadMonitorPExit` event -- a tuple of the form
+    /// `{result_ref, Tag, Value}` or `{result_ref, error, Reason, Stack}`.
+    /// Use [`ErpcReply::parse`] to destructure it into the typed enum.
+    ///
     /// A failed remote call surfaces here as `{badrpc, _}` (OTP's
     /// `rpcify_exception` at `rpc.erl:540-563`). The discrimination
     /// between success and failure belongs in the consumer's reply
@@ -41,19 +48,169 @@ pub enum Status {
     Unknown,
 }
 
+/// Typed erpc reply variants decoded from the worker's exit reason.
+///
+/// The worker's exit reason on the `MonitorPExit` / `PayloadMonitorPExit`
+/// event is a tuple produced by `erpc:execute_call/4` at `erpc.erl:1262-1274`:
+///
+/// ```text
+/// {result_ref, return, Value}        -> ErpcReply::Return(Value)
+/// {result_ref, throw, Term}          -> ErpcReply::Throw(Term)
+/// {result_ref, exit, Reason}         -> ErpcReply::Exit(Reason)
+/// {result_ref, error, Reason}        -> ErpcReply::Error(Reason)
+/// {result_ref, error, Reason, Stack} -> ErpcReply::Error4 { reason, stack }
+/// noconnection (or other non-tuple)  -> ErpcReply::Down(reason)
+/// ```
+///
+/// Use [`ErpcReply::parse`] to decode the raw `Term` stored in
+/// [`Status::Ready`] for an erpc-originated pending.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ErpcReply {
+    /// The function returned normally; the return value.
+    Return(Term),
+    /// The function threw an exception; the thrown value.
+    Throw(Term),
+    /// The function exited; the exit reason.
+    Exit(Term),
+    /// The function raised an error (single-element form).
+    Error(Term),
+    /// The function raised an error with a stack trace attached.
+    Error4 {
+        /// The error reason.
+        reason: Term,
+        /// The trimmed stack trace.
+        stack: Term,
+    },
+    /// The monitor fired for a reason other than the typed result tuple --
+    /// typically `noconnection` when the dist channel broke between spawn
+    /// and the worker's reply.
+    Down(Term),
+}
+
+impl ErpcReply {
+    /// Attempt to decode the raw exit-reason `Term` stored in [`Status::Ready`]
+    /// for an erpc-originated pending into the typed [`ErpcReply`] enum.
+    ///
+    /// The expected shapes are the tuples produced by `erpc:execute_call/4`
+    /// at `erpc.erl:1262-1274`. Any term that does not match one of the five
+    /// tagged-tuple shapes is classified as [`ErpcReply::Down`].
+    ///
+    /// Note: the `result_ref` embedded in the tuple is NOT validated here.
+    /// Validation happens inside [`Rpc::on_event`] when the pending entry is
+    /// resolved; by the time the consumer calls `parse`, the ref has already
+    /// been verified.
+    pub fn parse(reason: &Term) -> ErpcReply {
+        let Term::Tuple(elems) = reason else {
+            return ErpcReply::Down(reason.clone());
+        };
+        // Expect at least {result_ref, tag, ...}
+        if elems.len() < 3 {
+            return ErpcReply::Down(reason.clone());
+        }
+        let Term::Atom(tag) = &elems[1] else {
+            return ErpcReply::Down(reason.clone());
+        };
+        match tag.as_bytes() {
+            b"return" if elems.len() == 3 => ErpcReply::Return(elems[2].clone()),
+            b"throw" if elems.len() == 3 => ErpcReply::Throw(elems[2].clone()),
+            b"exit" if elems.len() == 3 => ErpcReply::Exit(elems[2].clone()),
+            b"error" if elems.len() == 3 => ErpcReply::Error(elems[2].clone()),
+            b"error" if elems.len() == 4 => ErpcReply::Error4 {
+                reason: elems[2].clone(),
+                stack: elems[3].clone(),
+            },
+            _ => ErpcReply::Down(reason.clone()),
+        }
+    }
+}
+
+/// The target of a direct `gen_server:call` (used by [`Rpc::gen_server_call`]).
+///
+/// Determines whether the call is encoded as a `RegSend` (named target)
+/// or a `Send` (pid target).
+#[derive(Debug, Clone, PartialEq)]
+pub enum GenServerTarget {
+    /// A process registered under this atom name on the remote node.
+    Named(Atom),
+    /// A direct process pid on the remote node.
+    Pid(Pid),
+}
+
+/// Options for [`Rpc::erpc_call_with_options`].
+///
+/// All fields default to `false` / `None`. `timeout_hint` is for observability
+/// only: the sans-io state machine has no clock and does not enforce timeouts;
+/// the adapter remains the timeout authority.
+#[derive(Debug, Clone, Default)]
+pub struct ErpcOptions {
+    /// Establish a link with the spawned worker process.
+    pub link: bool,
+    /// Establish a monitor on the spawned worker process.
+    ///
+    /// The standard `erpc_call` always sets this; it is exposed here so
+    /// consumers using `erpc_call_with_options` can control it explicitly.
+    pub monitor: bool,
+    /// Override the group leader for the spawned worker.
+    pub group_leader: Option<Pid>,
+    /// Scheduling priority atom: one of `normal`, `low`, `high`, `max`.
+    pub priority: Option<Atom>,
+    /// Maximum heap size ceiling for the spawned worker.
+    pub max_heap_size: Option<u64>,
+    /// Observability-only timeout hint; not transmitted on the wire.
+    pub timeout_hint: Option<Duration>,
+}
+
 /// Internal pending-call state.
 #[derive(Debug)]
 enum PendingEntry {
+    /// Legacy gen_server / rex path: awaiting alias-mref reply.
     Awaiting,
-    Ready { reply: Term },
+    /// `rpc:server_call` path: awaiting a `{reply_wrapper, Node, Reply}`
+    /// 3-tuple reply delivered as `Send { to: self_pid, .. }`.
+    ServerCallAwaiting {
+        /// The reply-wrapper term to match against `message[0]`.
+        reply_wrapper: Term,
+    },
+    /// erpc path: spawn request sent; waiting for either a `SpawnReply`
+    /// (error case) or a `MonitorPExit` (success and error case under
+    /// `{reply, error_only}`).
+    AwaitingSpawn {
+        /// The spawn correlation reference (the `SpawnReply` / `MonitorPExit`
+        /// carrier reference).
+        request_id: Ref,
+        /// The second reference embedded in the erpc arg-list; the worker's
+        /// exit reason carries `{result_ref, Tag, Value}`.
+        result_ref: Ref,
+    },
+    /// erpc path: spawn succeeded (received `SpawnReply::Spawned`); waiting
+    /// for the `MonitorPExit` carrying the worker's exit reason.
+    AwaitingExecute {
+        /// The spawn correlation reference (matches the `MonitorPExit` ref).
+        #[allow(dead_code)]
+        request_id: Ref,
+        /// The erpc result correlation reference.
+        result_ref: Ref,
+        /// The spawned worker pid (informational; not used for matching).
+        #[allow(dead_code)]
+        worker: Pid,
+    },
+    /// A reply arrived and is queued for the consumer to poll.
+    Ready {
+        /// The reply term. For the legacy path this is the gen_server reply.
+        /// For erpc this is the raw exit reason from the `MonitorPExit`.
+        reply: Term,
+    },
+    /// The consumer cancelled this pending; future inbound replies are dropped
+    /// silently. The tombstone is kept so index lookups can still find the entry
+    /// and discard it without surfacing it to the consumer.
+    Cancelled,
 }
 
-/// A sans-io state machine for OTP `rpc:call` / `rpc:cast`.
+/// A sans-io state machine for OTP `rpc` and `erpc` calls.
 ///
-/// Encodes typed `rpc:call` and `rpc:cast` requests as
-/// [`DistMessage::RegSend`] values directed to the registered atom `rex`,
-/// and matches inbound [`DistEvent`] reply messages back to the pending
-/// caller via alias-reference correlation.
+/// Encodes typed requests as [`DistMessage`] values and matches inbound
+/// [`DistEvent`] reply messages back to the pending caller via alias-reference
+/// or spawn-request-reference correlation.
 ///
 /// The state machine owns no sockets, no timers, and no runtime. The
 /// blocking adapter (`rizer-erldist-blocking`, phase 4) drives the
@@ -87,6 +244,21 @@ pub struct Rpc {
     /// The atom `alias` (the improper-list head in the alias-mref tag).
     /// Reused.
     alias_atom: Atom,
+    /// The atom `erpc` (the erpc module name for SpawnRequest). Reused.
+    erpc_atom: Atom,
+    /// The atom `execute_call` (erpc function name). Reused.
+    execute_call_atom: Atom,
+    /// The atom `execute_cast` (erpc cast function name). Reused.
+    execute_cast_atom: Atom,
+    /// The atom `reply` (key in `{reply, error_only}` spawn option). Reused.
+    reply_atom: Atom,
+    /// The atom `error_only` (value in `{reply, error_only}` option). Reused.
+    error_only_atom: Atom,
+    /// The atom `no_reply` (spawn option for erpc_cast). Reused.
+    no_reply_atom: Atom,
+    /// Whether `DFLAG_SPAWN` was negotiated at handshake time.
+    /// Required for erpc entry points; checked at call time.
+    spawn_negotiated: bool,
     /// Monotonic counter feeding `Reference` id words. Each call consumes
     /// one increment.
     next_alias_counter: u64,
@@ -94,28 +266,30 @@ pub struct Rpc {
     next_pending_id: u64,
     pending: HashMap<PendingId, PendingEntry>,
     /// Reverse index from alias `Ref` to `PendingId`, populated by
-    /// `call` and cleared by `on_event` when a reply arrives.
+    /// `call` / `gen_server_call` and cleared by `on_event` when a reply
+    /// arrives.
     alias_index: HashMap<Ref, PendingId>,
+    /// Reverse index from erpc spawn `request_id` `Ref` to `PendingId`.
+    /// Populated by `erpc_call`; cleared when a `SpawnReply` or
+    /// `MonitorPExit` is matched.
+    spawn_index: HashMap<Ref, PendingId>,
+    /// Reverse index from erpc `result_ref` `Ref` to `PendingId`.
+    /// Populated by `erpc_call`; cleared when a `MonitorPExit` carrying the
+    /// matching result-ref is matched.
+    result_ref_index: HashMap<Ref, PendingId>,
 }
 
 impl Rpc {
     /// Build a new RPC state machine from a local caller identity.
     ///
-    /// Validates that `local.creation` is non-zero. RPC over
-    /// distribution embeds the local pid as the `from` field of
-    /// every `gen_call` it sends; the remote `gen_server` replies
-    /// to that pid via the distribution layer, which keys delivery
-    /// on the caller's node-incarnation creation. `creation == 0`
-    /// is the pre-distribution / local-encoding marker (ADR 0012)
-    /// and would not match any live incarnation, so replies would
-    /// be silently dropped. Returns
-    /// `Err(RpcEncodeError::InvalidLocalCreation)` on zero.
+    /// `spawn_negotiated` must be `true` when the underlying `Connection`
+    /// has negotiated `DFLAG_SPAWN` (required for the erpc entry points).
+    /// Pass `false` for connections that do not negotiate spawn; erpc methods
+    /// will return `Err(RpcEncodeError::SpawnNotNegotiated)`.
     ///
-    /// In normal usage `creation` comes from the value negotiated
-    /// by the underlying [`rizer_erldist::Handshake`]; that path
-    /// always produces a non-zero value, so the `Result` will
-    /// always be `Ok`.
-    pub fn new(local: LocalCaller) -> Result<Rpc, RpcEncodeError> {
+    /// Validates that `local.creation` is non-zero; returns
+    /// `Err(RpcEncodeError::InvalidLocalCreation)` on zero.
+    pub fn new(local: LocalCaller, spawn_negotiated: bool) -> Result<Rpc, RpcEncodeError> {
         if local.creation == 0 {
             return Err(RpcEncodeError::InvalidLocalCreation {
                 creation: local.creation,
@@ -136,10 +310,19 @@ impl Rpc {
             cast_atom: known_atom("cast"),
             block_call_atom: known_atom("block_call"),
             alias_atom: known_atom("alias"),
+            erpc_atom: known_atom("erpc"),
+            execute_call_atom: known_atom("execute_call"),
+            execute_cast_atom: known_atom("execute_cast"),
+            reply_atom: known_atom("reply"),
+            error_only_atom: known_atom("error_only"),
+            no_reply_atom: known_atom("no_reply"),
+            spawn_negotiated,
             next_alias_counter: 1,
             next_pending_id: 1,
             pending: HashMap::new(),
             alias_index: HashMap::new(),
+            spawn_index: HashMap::new(),
+            result_ref_index: HashMap::new(),
         })
     }
 
@@ -161,162 +344,33 @@ impl Rpc {
     /// [`Rpc::call_with_gleader`] to redirect IO to a specific group-leader
     /// pid.
     pub fn call(&mut self, module: Atom, function: Atom, args: Term) -> (PendingId, DistMessage) {
-        let alias = self.fresh_ref();
-        let pending_id = PendingId(self.next_pending_id);
-        self.next_pending_id += 1;
-
-        self.pending.insert(pending_id, PendingEntry::Awaiting);
-        self.alias_index.insert(alias.clone(), pending_id);
-
-        let alias_tag = Term::List {
-            elements: vec![Term::Atom(self.alias_atom.clone())],
-            tail: Box::new(Term::Reference(alias)),
-        };
-        let from_with_alias = Term::Tuple(vec![Term::Pid(self.self_pid.clone()), alias_tag]);
-        let request = Term::Tuple(vec![
-            Term::Atom(self.call_atom.clone()),
-            Term::Atom(module),
-            Term::Atom(function),
-            args,
-            Term::Pid(self.self_pid.clone()),
-        ]);
-        let envelope = Term::Tuple(vec![
-            Term::Atom(self.gen_call_atom.clone()),
-            from_with_alias,
-            request,
-        ]);
-
-        let dist_message = DistMessage::RegSend {
-            from: self.self_pid.clone(),
-            to_name: self.rex_atom.clone(),
-            message: envelope,
-            trace_token: None,
-        };
-
-        (pending_id, dist_message)
+        self.call_impl(module, function, args, None)
     }
 
-    /// Encode an `rpc:cast` (fire-and-forget) request.
+    /// Encode an `rpc:call` with a caller-supplied group-leader pid.
     ///
-    /// Builds the cast variant of the rex envelope. Returns the
-    /// [`DistMessage::RegSend`] ready to feed to `Connection::send`.
-    /// No [`PendingId`] is returned because the state machine has
-    /// nothing to match on a cast.
+    /// Identical to [`Rpc::call`] except the fifth element of the request
+    /// tuple (`Gleader` in OTP) is `gleader` rather than `self_pid`. The
+    /// remote rex worker sets its group leader to this pid, so IO produced
+    /// during the call (e.g. `io:format`) is routed to a process the caller
+    /// controls.
     ///
-    /// Wire shape:
+    /// Wire shape (`rpc.erl:180-189`):
     /// ```text
     /// RegSend { from: self_pid, to_name: atom("rex"),
-    ///           message: {'$gen_cast', {cast, M, F, A, self_pid}} }
+    ///           message: {'$gen_call', {self_pid, [alias | Mref]},
+    ///                                  {call, M, F, A, gleader}} }
     /// ```
-    pub fn cast(&self, module: Atom, function: Atom, args: Term) -> DistMessage {
-        let request = Term::Tuple(vec![
-            Term::Atom(self.cast_atom.clone()),
-            Term::Atom(module),
-            Term::Atom(function),
-            args,
-            Term::Pid(self.self_pid.clone()),
-        ]);
-        let envelope = Term::Tuple(vec![Term::Atom(self.gen_cast_atom.clone()), request]);
-
-        DistMessage::RegSend {
-            from: self.self_pid.clone(),
-            to_name: self.rex_atom.clone(),
-            message: envelope,
-            trace_token: None,
-        }
-    }
-
-    /// Inspect an inbound distribution event.
     ///
-    /// Matches the two reply shapes a real BEAM peer can use:
-    ///
-    /// - `DistMessage::AliasSend { alias, message: {[alias|Mref], Reply}, .. }`:
-    ///   the canonical OTP path. `gen:reply/2` for an alias-tagged
-    ///   `From` does `Alias ! {Tag, Reply}` (`gen.erl:549-550`);
-    ///   on the wire this is `DOP_ALIAS_SEND` (op 33), gated on
-    ///   `DFLAG_ALIAS`. The `alias` field of `AliasSend` is the
-    ///   alias-ref directly; the message body wraps the same ref in
-    ///   the `[alias|Ref]` envelope (per OTP's send-side `Tag`).
-    /// - `DistMessage::Send { to: self_pid, message: {[alias|Mref], Reply} }`:
-    ///   the legacy path used by older OTP releases that lack
-    ///   `DFLAG_ALIAS`, or by tooling that emits the old shape.
-    ///   Kept for compatibility; v0.1's outgoing flag set advertises
-    ///   `DFLAG_ALIAS` so a modern peer prefers `AliasSend`.
-    ///
-    /// On a match the pending entry transitions to `Ready(Reply)` and
-    /// the [`PendingId`] is returned. All other event shapes are
-    /// ignored and `None` is returned; they belong to the consumer.
-    pub fn on_event(&mut self, event: &DistEvent) -> Option<PendingId> {
-        // `Closed` carries no per-call match information; it drains all
-        // pending state so subsequent `poll(id)` calls return
-        // `Status::Unknown`. The consumer reads that as "peer went down
-        // mid-call" without needing to inspect the event stream itself.
-        if let DistEvent::Closed = event {
-            let _ = self.on_disconnect();
-            return None;
-        }
-        let DistEvent::Message(msg) = event else {
-            return None;
-        };
-        let (matched_alias, reply): (Ref, Term) = match msg.as_ref() {
-            DistMessage::AliasSend { alias, message, .. } => {
-                // Validate the message body is `{[alias|Ref], Reply}` and
-                // cross-check the inner Ref against the wire alias. Per
-                // gen.erl:549-550, OTP sends `Alias ! {Tag, Reply}` where
-                // `Tag = [alias|Alias]`, so the inner Ref MUST equal the
-                // send target. A mismatch is a peer protocol error.
-                let Term::Tuple(elements) = message else {
-                    return None;
-                };
-                if elements.len() != 2 {
-                    return None;
-                }
-                let inner_ref = match_alias_tag(&elements[0], &self.alias_atom)?;
-                if inner_ref != alias {
-                    return None;
-                }
-                (alias.clone(), elements[1].clone())
-            }
-            DistMessage::Send { to, message, .. } => {
-                if to != &self.self_pid {
-                    return None;
-                }
-                let Term::Tuple(elements) = message else {
-                    return None;
-                };
-                if elements.len() != 2 {
-                    return None;
-                }
-                let alias_ref = match_alias_tag(&elements[0], &self.alias_atom)?;
-                (alias_ref.clone(), elements[1].clone())
-            }
-            _ => return None,
-        };
-
-        let pending_id = self.alias_index.remove(&matched_alias)?;
-        self.pending
-            .insert(pending_id, PendingEntry::Ready { reply });
-        Some(pending_id)
-    }
-
-    /// Query the status of a pending call.
-    ///
-    /// Returns:
-    /// - [`Status::Pending`] if the alias is unmatched.
-    /// - [`Status::Ready`]`(Term)` if a matching reply was observed; the
-    ///   pending entry is removed on read so a second `poll` of the same
-    ///   id returns [`Status::Unknown`].
-    /// - [`Status::Unknown`] if the id was never issued or has already
-    ///   been polled to completion.
-    pub fn poll(&mut self, id: PendingId) -> Status {
-        match self.pending.remove(&id) {
-            None => Status::Unknown,
-            Some(PendingEntry::Awaiting) => {
-                self.pending.insert(id, PendingEntry::Awaiting);
-                Status::Pending
-            }
-            Some(PendingEntry::Ready { reply }) => Status::Ready(reply),
-        }
+    /// Returns `(PendingId, DistMessage)` like [`Rpc::call`].
+    pub fn call_with_gleader(
+        &mut self,
+        gleader: Pid,
+        module: Atom,
+        function: Atom,
+        args: Term,
+    ) -> (PendingId, DistMessage) {
+        self.call_impl(module, function, args, Some(gleader))
     }
 
     /// Encode an `rpc:block_call` request.
@@ -352,97 +406,7 @@ impl Rpc {
         function: Atom,
         args: Term,
     ) -> (PendingId, DistMessage) {
-        let alias = self.fresh_ref();
-        let pending_id = PendingId(self.next_pending_id);
-        self.next_pending_id += 1;
-
-        self.pending.insert(pending_id, PendingEntry::Awaiting);
-        self.alias_index.insert(alias.clone(), pending_id);
-
-        let alias_tag = Term::List {
-            elements: vec![Term::Atom(self.alias_atom.clone())],
-            tail: Box::new(Term::Reference(alias)),
-        };
-        let from_with_alias = Term::Tuple(vec![Term::Pid(self.self_pid.clone()), alias_tag]);
-        let request = Term::Tuple(vec![
-            Term::Atom(self.block_call_atom.clone()),
-            Term::Atom(module),
-            Term::Atom(function),
-            args,
-            Term::Pid(self.self_pid.clone()),
-        ]);
-        let envelope = Term::Tuple(vec![
-            Term::Atom(self.gen_call_atom.clone()),
-            from_with_alias,
-            request,
-        ]);
-
-        let dist_message = DistMessage::RegSend {
-            from: self.self_pid.clone(),
-            to_name: self.rex_atom.clone(),
-            message: envelope,
-            trace_token: None,
-        };
-
-        (pending_id, dist_message)
-    }
-
-    /// Encode an `rpc:call` with a caller-supplied group-leader pid.
-    ///
-    /// Identical to [`Rpc::call`] except the fifth element of the request
-    /// tuple (`Gleader` in OTP) is `gleader` rather than `self_pid`. The
-    /// remote rex worker sets its group leader to this pid, so IO produced
-    /// during the call (e.g. `io:format`) is routed to a process the caller
-    /// controls.
-    ///
-    /// Wire shape (`rpc.erl:180-189`):
-    /// ```text
-    /// RegSend { from: self_pid, to_name: atom("rex"),
-    ///           message: {'$gen_call', {self_pid, [alias | Mref]},
-    ///                                  {call, M, F, A, gleader}} }
-    /// ```
-    ///
-    /// Returns `(PendingId, DistMessage)` like [`Rpc::call`].
-    pub fn call_with_gleader(
-        &mut self,
-        gleader: Pid,
-        module: Atom,
-        function: Atom,
-        args: Term,
-    ) -> (PendingId, DistMessage) {
-        let alias = self.fresh_ref();
-        let pending_id = PendingId(self.next_pending_id);
-        self.next_pending_id += 1;
-
-        self.pending.insert(pending_id, PendingEntry::Awaiting);
-        self.alias_index.insert(alias.clone(), pending_id);
-
-        let alias_tag = Term::List {
-            elements: vec![Term::Atom(self.alias_atom.clone())],
-            tail: Box::new(Term::Reference(alias)),
-        };
-        let from_with_alias = Term::Tuple(vec![Term::Pid(self.self_pid.clone()), alias_tag]);
-        let request = Term::Tuple(vec![
-            Term::Atom(self.call_atom.clone()),
-            Term::Atom(module),
-            Term::Atom(function),
-            args,
-            Term::Pid(gleader),
-        ]);
-        let envelope = Term::Tuple(vec![
-            Term::Atom(self.gen_call_atom.clone()),
-            from_with_alias,
-            request,
-        ]);
-
-        let dist_message = DistMessage::RegSend {
-            from: self.self_pid.clone(),
-            to_name: self.rex_atom.clone(),
-            message: envelope,
-            trace_token: None,
-        };
-
-        (pending_id, dist_message)
+        self.block_call_impl(module, function, args, None)
     }
 
     /// Encode an `rpc:block_call` with a caller-supplied group-leader pid.
@@ -467,6 +431,108 @@ impl Rpc {
         function: Atom,
         args: Term,
     ) -> (PendingId, DistMessage) {
+        self.block_call_impl(module, function, args, Some(gleader))
+    }
+
+    /// Encode an `rpc:cast` (fire-and-forget) request.
+    ///
+    /// Builds the cast variant of the rex envelope. Returns the
+    /// [`DistMessage::RegSend`] ready to feed to `Connection::send`.
+    /// No [`PendingId`] is returned because the state machine has
+    /// nothing to match on a cast.
+    ///
+    /// Wire shape:
+    /// ```text
+    /// RegSend { from: self_pid, to_name: atom("rex"),
+    ///           message: {'$gen_cast', {cast, M, F, A, self_pid}} }
+    /// ```
+    pub fn cast(&self, module: Atom, function: Atom, args: Term) -> DistMessage {
+        let request = Term::Tuple(vec![
+            Term::Atom(self.cast_atom.clone()),
+            Term::Atom(module),
+            Term::Atom(function),
+            args,
+            Term::Pid(self.self_pid.clone()),
+        ]);
+        let envelope = Term::Tuple(vec![Term::Atom(self.gen_cast_atom.clone()), request]);
+
+        DistMessage::RegSend {
+            from: self.self_pid.clone(),
+            to_name: self.rex_atom.clone(),
+            message: envelope,
+            trace_token: None,
+        }
+    }
+
+    /// Encode an `rpc:server_call` request.
+    ///
+    /// Sends a raw 2-tuple `{self_pid, msg}` to the named process on the
+    /// remote node (not a `'$gen_call'` envelope). The remote process is
+    /// expected to reply with `{reply_wrapper, Node, Reply}`.
+    ///
+    /// Wire shape (`rpc.erl:627-641`):
+    /// ```text
+    /// RegSend { from: self_pid, to_name: server_name,
+    ///           message: {self_pid, msg} }
+    /// ```
+    ///
+    /// Reply match arm: `Send { to: self_pid, message: {reply_wrapper, Node, Reply} }`
+    /// where `reply_wrapper == message[0]`.
+    ///
+    /// Returns `(PendingId, DistMessage)` and is polled the same way as `call`.
+    pub fn server_call(
+        &mut self,
+        server_name: Atom,
+        reply_wrapper: Term,
+        msg: Term,
+    ) -> (PendingId, DistMessage) {
+        let pending_id = PendingId(self.next_pending_id);
+        self.next_pending_id += 1;
+
+        self.pending.insert(
+            pending_id,
+            PendingEntry::ServerCallAwaiting {
+                reply_wrapper: reply_wrapper.clone(),
+            },
+        );
+
+        let message = Term::Tuple(vec![Term::Pid(self.self_pid.clone()), msg]);
+        let dist_message = DistMessage::RegSend {
+            from: self.self_pid.clone(),
+            to_name: server_name,
+            message,
+            trace_token: None,
+        };
+
+        (pending_id, dist_message)
+    }
+
+    /// Encode a direct `gen_server:call` to a named or pid-targeted process.
+    ///
+    /// Bypasses the rex `{call, M, F, A, Gleader}` envelope entirely.
+    /// The caller passes the raw `request` term the remote gen_server will
+    /// receive in its `handle_call/3` callback. Useful for tools that need to
+    /// talk directly to ets servers, dbg, or any custom gen_server.
+    ///
+    /// Wire shape (per `gen.erl:254-262`):
+    ///
+    /// For `GenServerTarget::Named(name)`:
+    /// ```text
+    /// RegSend { from: self_pid, to_name: name,
+    ///           message: {'$gen_call', {self_pid, [alias | Mref]}, request} }
+    /// ```
+    ///
+    /// For `GenServerTarget::Pid(pid)`:
+    /// ```text
+    /// Send { to: pid, message: {'$gen_call', {self_pid, [alias | Mref]}, request} }
+    /// ```
+    ///
+    /// The reply uses the same alias-mref path as `call`.
+    pub fn gen_server_call(
+        &mut self,
+        target: GenServerTarget,
+        request: Term,
+    ) -> (PendingId, DistMessage) {
         let alias = self.fresh_ref();
         let pending_id = PendingId(self.next_pending_id);
         self.next_pending_id += 1;
@@ -479,12 +545,373 @@ impl Rpc {
             tail: Box::new(Term::Reference(alias)),
         };
         let from_with_alias = Term::Tuple(vec![Term::Pid(self.self_pid.clone()), alias_tag]);
+        let envelope = Term::Tuple(vec![
+            Term::Atom(self.gen_call_atom.clone()),
+            from_with_alias,
+            request,
+        ]);
+
+        let dist_message = match target {
+            GenServerTarget::Named(name) => DistMessage::RegSend {
+                from: self.self_pid.clone(),
+                to_name: name,
+                message: envelope,
+                trace_token: None,
+            },
+            GenServerTarget::Pid(pid) => DistMessage::Send {
+                to: pid,
+                message: envelope,
+                trace_token: None,
+            },
+        };
+
+        (pending_id, dist_message)
+    }
+
+    /// Encode an `erpc:call` request using the modern erpc / `SpawnRequest` path.
+    ///
+    /// Requires `DFLAG_SPAWN` to have been negotiated; returns
+    /// `Err(RpcEncodeError::SpawnNotNegotiated)` otherwise.
+    ///
+    /// Wire shape (`erpc.erl:305`):
+    /// ```text
+    /// SpawnRequest {
+    ///     request_id: fresh_ref,
+    ///     from: self_pid,
+    ///     group_leader: self_pid,
+    ///     module: atom("erpc"),
+    ///     function: atom("execute_call"),
+    ///     arity: 4,
+    ///     arg_list: [result_ref, module, function, args],
+    ///     options: [{reply, error_only}, monitor],
+    /// }
+    /// ```
+    ///
+    /// Two distinct fresh refs are synthesised: `request_id` (the spawn
+    /// correlation ref) and `result_ref` (the erpc worker result ref embedded
+    /// in the arg-list). Both are tracked internally in `spawn_index` and
+    /// `result_ref_index`.
+    pub fn erpc_call(
+        &mut self,
+        module: Atom,
+        function: Atom,
+        args: Vec<Term>,
+    ) -> Result<(PendingId, DistMessage), RpcEncodeError> {
+        self.erpc_call_impl(module, function, args, &ErpcOptions::default())
+    }
+
+    /// Encode an `erpc:call` with caller-supplied options.
+    ///
+    /// Same as [`Rpc::erpc_call`] but `options` controls the group leader,
+    /// link / monitor flags, priority, and max-heap-size on the
+    /// `SpawnRequest`. `timeout_hint` is observability-only; the adapter
+    /// enforces deadlines.
+    pub fn erpc_call_with_options(
+        &mut self,
+        module: Atom,
+        function: Atom,
+        args: Vec<Term>,
+        options: &ErpcOptions,
+    ) -> Result<(PendingId, DistMessage), RpcEncodeError> {
+        self.erpc_call_impl(module, function, args, options)
+    }
+
+    /// Encode an `erpc:cast` fire-and-forget request.
+    ///
+    /// No pending state is recorded; the spawned process's exit is ignored.
+    /// Requires `DFLAG_SPAWN`; returns `Err(RpcEncodeError::SpawnNotNegotiated)`
+    /// otherwise.
+    ///
+    /// Wire shape:
+    /// ```text
+    /// SpawnRequest {
+    ///     request_id: fresh_ref,
+    ///     from: self_pid,
+    ///     group_leader: self_pid,
+    ///     module: atom("erpc"),
+    ///     function: atom("execute_cast"),
+    ///     arity: 3,
+    ///     arg_list: [module, function, args],
+    ///     options: [no_reply],
+    /// }
+    /// ```
+    pub fn erpc_cast(
+        &mut self,
+        module: Atom,
+        function: Atom,
+        args: Vec<Term>,
+    ) -> Result<DistMessage, RpcEncodeError> {
+        if !self.spawn_negotiated {
+            return Err(RpcEncodeError::SpawnNotNegotiated);
+        }
+
+        let request_id = self.fresh_ref();
+        let arg_list = Term::List {
+            elements: vec![
+                Term::Atom(module),
+                Term::Atom(function),
+                Term::List {
+                    elements: args,
+                    tail: Box::new(Term::Nil),
+                },
+            ],
+            tail: Box::new(Term::Nil),
+        };
+
+        let options = vec![SpawnOption::Other(Term::Atom(self.no_reply_atom.clone()))];
+
+        Ok(DistMessage::SpawnRequest {
+            request_id,
+            from: self.self_pid.clone(),
+            group_leader: self.self_pid.clone(),
+            module: self.erpc_atom.clone(),
+            function: self.execute_cast_atom.clone(),
+            arity: 3,
+            arg_list,
+            options,
+            trace_token: None,
+        })
+    }
+
+    /// Cancel a pending call.
+    ///
+    /// Marks the pending entry as `Cancelled` and returns its prior status:
+    /// - `Status::Pending` if the call was still in flight.
+    /// - `Status::Ready(term)` if a reply had already been queued but not yet
+    ///   polled.
+    /// - `Status::Unknown` if the id was never issued or was already cancelled.
+    ///
+    /// The alias / spawn / result-ref index entries are intentionally NOT
+    /// removed. Inbound replies that later arrive for a cancelled pending are
+    /// silently dropped when they hit the `Cancelled` tombstone arm.
+    pub fn cancel(&mut self, id: PendingId) -> Status {
+        match self.pending.remove(&id) {
+            None => Status::Unknown,
+            Some(PendingEntry::Awaiting)
+            | Some(PendingEntry::ServerCallAwaiting { .. })
+            | Some(PendingEntry::AwaitingSpawn { .. })
+            | Some(PendingEntry::AwaitingExecute { .. }) => {
+                self.pending.insert(id, PendingEntry::Cancelled);
+                Status::Pending
+            }
+            Some(PendingEntry::Ready { reply }) => {
+                self.pending.insert(id, PendingEntry::Cancelled);
+                Status::Ready(reply)
+            }
+            Some(PendingEntry::Cancelled) => Status::Unknown,
+        }
+    }
+
+    /// Inspect an inbound distribution event.
+    ///
+    /// Matches reply shapes for all pending families:
+    ///
+    /// 1. `AliasSend { alias, message: {[alias|Mref], Reply} }` -- canonical OTP path.
+    /// 2. `Send { to: self_pid, message: {[alias|Mref], Reply} }` -- legacy path.
+    /// 3. `Send { to: self_pid, message: {reply_wrapper, Node, Reply} }` -- server_call path.
+    /// 4. `SpawnReply { request_id, result: Error(reason) }` -- erpc spawn-error.
+    /// 5. `MonitorPExit { ref_: request_id, reason }` -- erpc worker exit.
+    /// 6. `PayloadMonitorPExit { ref_: request_id, reason }` -- erpc worker exit (payload variant).
+    /// 7. `DistEvent::Closed` -- drains all pending state internally.
+    ///
+    /// On a match the pending entry transitions to `Ready(reply)` and the
+    /// [`PendingId`] is returned. All other shapes are ignored; returns `None`.
+    pub fn on_event(&mut self, event: &DistEvent) -> Option<PendingId> {
+        if let DistEvent::Closed = event {
+            let _ = self.on_disconnect();
+            return None;
+        }
+        let DistEvent::Message(msg) = event else {
+            return None;
+        };
+
+        match msg.as_ref() {
+            // --- canonical OTP alias-send reply (DOP_ALIAS_SEND, op 33) ---
+            DistMessage::AliasSend { alias, message, .. } => {
+                let Term::Tuple(elements) = message else {
+                    return None;
+                };
+                if elements.len() != 2 {
+                    return None;
+                }
+                let inner_ref = match_alias_tag(&elements[0], &self.alias_atom)?;
+                if inner_ref != alias {
+                    return None;
+                }
+                let reply = elements[1].clone();
+                let pending_id = self.alias_index.remove(alias)?;
+                self.resolve_if_not_cancelled(pending_id, reply)
+            }
+
+            // --- legacy Send reply (alias-mref) and server_call reply ---
+            DistMessage::Send { to, message, .. } if to == &self.self_pid => {
+                // First, try alias-mref shape: {[alias|Mref], Reply}
+                if let Term::Tuple(elements) = message {
+                    if elements.len() == 2
+                        && let Some(alias_ref) = match_alias_tag(&elements[0], &self.alias_atom)
+                    {
+                        let reply = elements[1].clone();
+                        let pending_id = self.alias_index.remove(alias_ref)?;
+                        return self.resolve_if_not_cancelled(pending_id, reply);
+                    }
+                    // server_call shape: {reply_wrapper, Node, Reply} (3-tuple)
+                    if elements.len() == 3
+                        && let Some(pending_id) = self.find_server_call_pending(&elements[0])
+                    {
+                        let reply = elements[2].clone();
+                        return self.resolve_if_not_cancelled(pending_id, reply);
+                    }
+                }
+                None
+            }
+
+            // --- erpc SpawnReply (error case only under {reply, error_only}) ---
+            DistMessage::SpawnReply {
+                request_id, result, ..
+            } => {
+                let pending_id = *self.spawn_index.get(request_id)?;
+                match result {
+                    SpawnResult::Error(reason) => {
+                        self.spawn_index.remove(request_id);
+                        // Remove result_ref entry for this pending.
+                        self.remove_result_ref_for(pending_id);
+                        let reply = Term::Atom(reason.clone());
+                        match self.pending.remove(&pending_id) {
+                            Some(PendingEntry::Cancelled) => {
+                                // Cancelled: drop silently, leave tombstone.
+                                self.pending.insert(pending_id, PendingEntry::Cancelled);
+                                None
+                            }
+                            _ => {
+                                self.pending
+                                    .insert(pending_id, PendingEntry::Ready { reply });
+                                Some(pending_id)
+                            }
+                        }
+                    }
+                    SpawnResult::Spawned(worker_pid) => {
+                        // Success: advance from AwaitingSpawn to AwaitingExecute.
+                        if let Some(PendingEntry::AwaitingSpawn {
+                            request_id: req,
+                            result_ref,
+                        }) = self.pending.remove(&pending_id)
+                        {
+                            self.pending.insert(
+                                pending_id,
+                                PendingEntry::AwaitingExecute {
+                                    request_id: req,
+                                    result_ref,
+                                    worker: worker_pid.clone(),
+                                },
+                            );
+                        }
+                        None // not yet ready
+                    }
+                    // Forward-compat: ignore unknown SpawnResult variants.
+                    _ => None,
+                }
+            }
+
+            // --- erpc MonitorPExit (worker exited) ---
+            DistMessage::MonitorPExit { ref_, reason, .. } => {
+                self.handle_monitor_exit(ref_, reason)
+            }
+
+            // --- erpc PayloadMonitorPExit (worker exited, payload variant) ---
+            DistMessage::PayloadMonitorPExit { ref_, reason, .. } => {
+                self.handle_monitor_exit(ref_, reason)
+            }
+
+            _ => None,
+        }
+    }
+
+    /// Query the status of a pending call.
+    ///
+    /// Returns:
+    /// - [`Status::Pending`] if the alias is unmatched.
+    /// - [`Status::Ready`]`(Term)` if a matching reply was observed; the
+    ///   pending entry is removed on read so a second `poll` of the same
+    ///   id returns [`Status::Unknown`].
+    /// - [`Status::Unknown`] if the id was never issued or has already
+    ///   been polled to completion.
+    pub fn poll(&mut self, id: PendingId) -> Status {
+        match self.pending.remove(&id) {
+            None => Status::Unknown,
+            Some(entry @ PendingEntry::Awaiting)
+            | Some(entry @ PendingEntry::ServerCallAwaiting { .. })
+            | Some(entry @ PendingEntry::AwaitingSpawn { .. })
+            | Some(entry @ PendingEntry::AwaitingExecute { .. }) => {
+                // Put it back; the entry is still pending.
+                self.pending.insert(id, entry);
+                Status::Pending
+            }
+            Some(PendingEntry::Ready { reply }) => Status::Ready(reply),
+            Some(PendingEntry::Cancelled) => {
+                // Cancelled tombstone: treat as Unknown (consumed).
+                Status::Unknown
+            }
+        }
+    }
+
+    /// Drain all pending entries on connection close.
+    ///
+    /// When the adapter detects that the underlying connection has closed
+    /// (nodedown), it calls this method to flush outstanding pendings.
+    /// Returns the drained [`PendingId`]s in ascending order so the caller
+    /// can iterate them and clean up application-side state.
+    ///
+    /// All entries (Awaiting, ServerCallAwaiting, AwaitingSpawn,
+    /// AwaitingExecute, Ready, and Cancelled tombstones) are drained.
+    /// After this call all four indices are empty.
+    pub fn on_disconnect(&mut self) -> Vec<PendingId> {
+        self.alias_index.clear();
+        self.spawn_index.clear();
+        self.result_ref_index.clear();
+        let mut ids: Vec<PendingId> = self.pending.drain().map(|(id, _)| id).collect();
+        ids.sort_unstable_by_key(|id| id.0);
+        ids
+    }
+
+    /// The synthesised local pid the state machine claims on the wire.
+    ///
+    /// Exposed so consumers (and tests) can confirm the pid the state
+    /// machine is using; not generally needed for normal call/cast/poll
+    /// flow.
+    pub fn self_pid(&self) -> &Pid {
+        &self.self_pid
+    }
+
+    // -----------------------------------------------------------------------
+    // Private helpers
+    // -----------------------------------------------------------------------
+
+    fn call_impl(
+        &mut self,
+        module: Atom,
+        function: Atom,
+        args: Term,
+        gleader: Option<Pid>,
+    ) -> (PendingId, DistMessage) {
+        let alias = self.fresh_ref();
+        let pending_id = PendingId(self.next_pending_id);
+        self.next_pending_id += 1;
+
+        self.pending.insert(pending_id, PendingEntry::Awaiting);
+        self.alias_index.insert(alias.clone(), pending_id);
+
+        let alias_tag = Term::List {
+            elements: vec![Term::Atom(self.alias_atom.clone())],
+            tail: Box::new(Term::Reference(alias)),
+        };
+        let from_with_alias = Term::Tuple(vec![Term::Pid(self.self_pid.clone()), alias_tag]);
+        let gl_pid = gleader.unwrap_or_else(|| self.self_pid.clone());
         let request = Term::Tuple(vec![
-            Term::Atom(self.block_call_atom.clone()),
+            Term::Atom(self.call_atom.clone()),
             Term::Atom(module),
             Term::Atom(function),
             args,
-            Term::Pid(gleader),
+            Term::Pid(gl_pid),
         ]);
         let envelope = Term::Tuple(vec![
             Term::Atom(self.gen_call_atom.clone()),
@@ -502,30 +929,205 @@ impl Rpc {
         (pending_id, dist_message)
     }
 
-    /// Drain all pending entries on connection close.
-    ///
-    /// When the adapter detects that the underlying connection has closed
-    /// (nodedown), it calls this method to flush outstanding pendings.
-    /// Returns the drained [`PendingId`]s in ascending order so the caller
-    /// can iterate them and clean up application-side state.
-    ///
-    /// Both `Awaiting` and `Ready` entries are drained. After this call,
-    /// `pending` and `alias_index` are empty; polling any of the returned
-    /// ids returns [`Status::Unknown`].
-    pub fn on_disconnect(&mut self) -> Vec<PendingId> {
-        self.alias_index.clear();
-        let mut ids: Vec<PendingId> = self.pending.drain().map(|(id, _)| id).collect();
-        ids.sort_unstable_by_key(|id| id.0);
-        ids
+    fn block_call_impl(
+        &mut self,
+        module: Atom,
+        function: Atom,
+        args: Term,
+        gleader: Option<Pid>,
+    ) -> (PendingId, DistMessage) {
+        let alias = self.fresh_ref();
+        let pending_id = PendingId(self.next_pending_id);
+        self.next_pending_id += 1;
+
+        self.pending.insert(pending_id, PendingEntry::Awaiting);
+        self.alias_index.insert(alias.clone(), pending_id);
+
+        let alias_tag = Term::List {
+            elements: vec![Term::Atom(self.alias_atom.clone())],
+            tail: Box::new(Term::Reference(alias)),
+        };
+        let from_with_alias = Term::Tuple(vec![Term::Pid(self.self_pid.clone()), alias_tag]);
+        let gl_pid = gleader.unwrap_or_else(|| self.self_pid.clone());
+        let request = Term::Tuple(vec![
+            Term::Atom(self.block_call_atom.clone()),
+            Term::Atom(module),
+            Term::Atom(function),
+            args,
+            Term::Pid(gl_pid),
+        ]);
+        let envelope = Term::Tuple(vec![
+            Term::Atom(self.gen_call_atom.clone()),
+            from_with_alias,
+            request,
+        ]);
+
+        let dist_message = DistMessage::RegSend {
+            from: self.self_pid.clone(),
+            to_name: self.rex_atom.clone(),
+            message: envelope,
+            trace_token: None,
+        };
+
+        (pending_id, dist_message)
     }
 
-    /// The synthesised local pid the state machine claims on the wire.
+    fn erpc_call_impl(
+        &mut self,
+        module: Atom,
+        function: Atom,
+        args: Vec<Term>,
+        options: &ErpcOptions,
+    ) -> Result<(PendingId, DistMessage), RpcEncodeError> {
+        if !self.spawn_negotiated {
+            return Err(RpcEncodeError::SpawnNotNegotiated);
+        }
+
+        let request_id = self.fresh_ref();
+        let result_ref = self.fresh_ref();
+        let pending_id = PendingId(self.next_pending_id);
+        self.next_pending_id += 1;
+
+        let args_list = Term::List {
+            elements: args,
+            tail: Box::new(Term::Nil),
+        };
+
+        // arg_list: [result_ref, module, function, args]
+        let arg_list = Term::List {
+            elements: vec![
+                Term::Reference(result_ref.clone()),
+                Term::Atom(module),
+                Term::Atom(function),
+                args_list,
+            ],
+            tail: Box::new(Term::Nil),
+        };
+
+        // Build spawn options list.
+        let mut spawn_opts: Vec<SpawnOption> = Vec::new();
+
+        if options.link {
+            spawn_opts.push(SpawnOption::Link);
+        }
+
+        // {reply, error_only} -- always set for erpc (suppresses SpawnReply on success).
+        spawn_opts.push(SpawnOption::Other(Term::Tuple(vec![
+            Term::Atom(self.reply_atom.clone()),
+            Term::Atom(self.error_only_atom.clone()),
+        ])));
+
+        // monitor -- always set for erpc (delivers MonitorPExit on worker exit).
+        spawn_opts.push(SpawnOption::Monitor);
+
+        if let Some(ref gl) = options.group_leader {
+            spawn_opts.push(SpawnOption::GroupLeader(gl.clone()));
+        }
+        if let Some(ref p) = options.priority {
+            spawn_opts.push(SpawnOption::Priority(p.clone()));
+        }
+        if let Some(mhs) = options.max_heap_size {
+            spawn_opts.push(SpawnOption::MaxHeapSize(mhs));
+        }
+
+        let gl_pid = options
+            .group_leader
+            .clone()
+            .unwrap_or_else(|| self.self_pid.clone());
+
+        let dist_message = DistMessage::SpawnRequest {
+            request_id: request_id.clone(),
+            from: self.self_pid.clone(),
+            group_leader: gl_pid,
+            module: self.erpc_atom.clone(),
+            function: self.execute_call_atom.clone(),
+            arity: 4,
+            arg_list,
+            options: spawn_opts,
+            trace_token: None,
+        };
+
+        // Record pending state.
+        self.pending.insert(
+            pending_id,
+            PendingEntry::AwaitingSpawn {
+                request_id: request_id.clone(),
+                result_ref: result_ref.clone(),
+            },
+        );
+        self.spawn_index.insert(request_id, pending_id);
+        self.result_ref_index.insert(result_ref, pending_id);
+
+        Ok((pending_id, dist_message))
+    }
+
+    /// Handle `MonitorPExit` or `PayloadMonitorPExit` events for the erpc path.
+    fn handle_monitor_exit(&mut self, ref_: &Ref, reason: &Term) -> Option<PendingId> {
+        let pending_id = *self.spawn_index.get(ref_)?;
+        self.spawn_index.remove(ref_);
+        self.remove_result_ref_for(pending_id);
+
+        let reply = reason.clone();
+        match self.pending.remove(&pending_id) {
+            Some(PendingEntry::Cancelled) => {
+                // Drop silently; leave tombstone.
+                self.pending.insert(pending_id, PendingEntry::Cancelled);
+                None
+            }
+            _ => {
+                self.pending
+                    .insert(pending_id, PendingEntry::Ready { reply });
+                Some(pending_id)
+            }
+        }
+    }
+
+    /// Remove the `result_ref_index` entry for the given pending id, if any.
+    fn remove_result_ref_for(&mut self, pending_id: PendingId) {
+        let result_ref = match self.pending.get(&pending_id) {
+            Some(PendingEntry::AwaitingSpawn { result_ref, .. }) => Some(result_ref.clone()),
+            Some(PendingEntry::AwaitingExecute { result_ref, .. }) => Some(result_ref.clone()),
+            _ => None,
+        };
+        if let Some(rr) = result_ref {
+            self.result_ref_index.remove(&rr);
+        }
+    }
+
+    /// Scan `ServerCallAwaiting` pendings for one whose `reply_wrapper` matches.
     ///
-    /// Exposed so consumers (and tests) can confirm the pid the state
-    /// machine is using; not generally needed for normal call/cast/poll
-    /// flow.
-    pub fn self_pid(&self) -> &Pid {
-        &self.self_pid
+    /// Runs a linear scan over the pending map. `server_call` is rare and
+    /// concurrent concurrent server_calls are uncommon, so the linear scan is
+    /// acceptable.
+    fn find_server_call_pending(&self, candidate_wrapper: &Term) -> Option<PendingId> {
+        for (id, entry) in &self.pending {
+            if let PendingEntry::ServerCallAwaiting { reply_wrapper } = entry
+                && reply_wrapper == candidate_wrapper
+            {
+                return Some(*id);
+            }
+        }
+        None
+    }
+
+    /// Transition a pending entry to `Ready`, unless it is cancelled.
+    fn resolve_if_not_cancelled(
+        &mut self,
+        pending_id: PendingId,
+        reply: Term,
+    ) -> Option<PendingId> {
+        match self.pending.remove(&pending_id) {
+            Some(PendingEntry::Cancelled) => {
+                // Drop silently; leave tombstone.
+                self.pending.insert(pending_id, PendingEntry::Cancelled);
+                None
+            }
+            _ => {
+                self.pending
+                    .insert(pending_id, PendingEntry::Ready { reply });
+                Some(pending_id)
+            }
+        }
     }
 
     fn fresh_ref(&mut self) -> Ref {

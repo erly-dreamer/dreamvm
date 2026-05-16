@@ -68,7 +68,7 @@ fn dbg_is_clear(fixture: &OtpFixture) -> bool {
         node: local_node,
         creation: 1,
     };
-    let mut rpc = Rpc::new(local_caller).expect("Rpc::new");
+    let mut rpc = Rpc::new(local_caller, false).expect("Rpc::new");
 
     // Call `erlang:whereis(dbg)` -- returns `undefined` when the dbg
     // server is gone (i.e. `dbg:stop_clear()` ran), or a pid when it

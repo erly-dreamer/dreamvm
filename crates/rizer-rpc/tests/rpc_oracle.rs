@@ -171,6 +171,50 @@ fn find_rex_gen_envelope(events: &[DistEvent]) -> Option<&DistMessage> {
     None
 }
 
+/// Find a `DistMessage::RegSend` to the given server name with a 2-tuple
+/// `{Pid, Msg}` message body. This is the wire shape produced by
+/// `rpc:server_call` (rpc.erl:627-641).
+fn find_server_call_envelope<'a>(
+    events: &'a [DistEvent],
+    server_name: &str,
+) -> Option<&'a DistMessage> {
+    for event in events {
+        let DistEvent::Message(msg) = event else {
+            continue;
+        };
+        let DistMessage::RegSend {
+            to_name, message, ..
+        } = msg.as_ref()
+        else {
+            continue;
+        };
+        if to_name.as_str() != server_name {
+            continue;
+        }
+        // Message must be a 2-tuple {Pid, Msg}.
+        let Term::Tuple(elems) = message else {
+            continue;
+        };
+        if elems.len() == 2 && matches!(&elems[0], Term::Pid(_)) {
+            return Some(msg.as_ref());
+        }
+    }
+    None
+}
+
+/// Find the first `DistMessage::SpawnRequest` in an event stream.
+fn find_spawn_request(events: &[DistEvent]) -> Option<&DistMessage> {
+    for event in events {
+        let DistEvent::Message(msg) = event else {
+            continue;
+        };
+        if matches!(msg.as_ref(), DistMessage::SpawnRequest { .. }) {
+            return Some(msg.as_ref());
+        }
+    }
+    None
+}
+
 /// Assert the gen_call envelope matches OTP's wire shape:
 ///   `{'$gen_call', {Pid, [alias | Ref]}, {call, M, F, A, Pid}}`
 fn assert_gen_call_shape(msg: &DistMessage, exp_module: &str, exp_function: &str) {
@@ -344,19 +388,16 @@ fn check_entry(entry: &Entry) {
         post_events
     );
 
-    // --- Step 3: find the gen_call / gen_cast to rex ---
-    let rex_msg = find_rex_gen_envelope(&post_events).unwrap_or_else(|| {
-        panic!(
-            "[{}] no gen_call/gen_cast RegSend to rex found; events: {:?}",
-            entry.description, post_events
-        )
-    });
-
-    // --- Step 4: assert structural shape per scenario ---
+    // --- Step 3 & 4: find the relevant message and assert per-scenario shape ---
     match entry.description.as_str() {
         "rpc_call_node" => {
+            let rex_msg = find_rex_gen_envelope(&post_events).unwrap_or_else(|| {
+                panic!(
+                    "[{}] no gen_call/gen_cast RegSend to rex found; events: {:?}",
+                    entry.description, post_events
+                )
+            });
             assert_gen_call_shape(rex_msg, "erlang", "node");
-            // args should be nil ([])
             let DistMessage::RegSend { message, .. } = rex_msg else {
                 unreachable!()
             };
@@ -369,8 +410,13 @@ fn check_entry(entry: &Entry) {
             assert_eq!(request[3], Term::Nil, "rpc_call_node args must be []");
         }
         "rpc_call_abs" => {
+            let rex_msg = find_rex_gen_envelope(&post_events).unwrap_or_else(|| {
+                panic!(
+                    "[{}] no gen_call/gen_cast RegSend to rex found",
+                    entry.description
+                )
+            });
             assert_gen_call_shape(rex_msg, "erlang", "abs");
-            // args should be [-7] (a list with one small integer)
             let DistMessage::RegSend { message, .. } = rex_msg else {
                 unreachable!()
             };
@@ -386,8 +432,13 @@ fn check_entry(entry: &Entry) {
             assert_eq!(elements.len(), 1, "rpc_call_abs args list has 1 element");
         }
         "rpc_call_lists_sum" => {
+            let rex_msg = find_rex_gen_envelope(&post_events).unwrap_or_else(|| {
+                panic!(
+                    "[{}] no gen_call/gen_cast RegSend to rex found",
+                    entry.description
+                )
+            });
             assert_gen_call_shape(rex_msg, "lists", "sum");
-            // args should be [[1,2,3]] (a list with one list element)
             let DistMessage::RegSend { message, .. } = rex_msg else {
                 unreachable!()
             };
@@ -410,11 +461,22 @@ fn check_entry(entry: &Entry) {
             );
         }
         "rpc_cast_basic" => {
+            let rex_msg = find_rex_gen_envelope(&post_events).unwrap_or_else(|| {
+                panic!(
+                    "[{}] no gen_call/gen_cast RegSend to rex found",
+                    entry.description
+                )
+            });
             assert_gen_cast_shape(rex_msg, "erlang", "garbage_collect");
         }
         "rpc_call_with_string_arg" => {
+            let rex_msg = find_rex_gen_envelope(&post_events).unwrap_or_else(|| {
+                panic!(
+                    "[{}] no gen_call/gen_cast RegSend to rex found",
+                    entry.description
+                )
+            });
             assert_gen_call_shape(rex_msg, "lists", "reverse");
-            // args should be [[97,98,99]] (charlist encoded as integer list)
             let DistMessage::RegSend { message, .. } = rex_msg else {
                 unreachable!()
             };
@@ -436,6 +498,84 @@ fn check_entry(entry: &Entry) {
                 "rpc_call_with_string_arg args list has 1 element"
             );
         }
+        "rpc_server_call" => {
+            // The probe captures a RegSend to 'my_server' with a 2-tuple {Pid, Msg}.
+            let sc_msg =
+                find_server_call_envelope(&post_events, "my_server").unwrap_or_else(|| {
+                    panic!(
+                        "[{}] no RegSend to 'my_server' with 2-tuple message found; events: {:?}",
+                        entry.description, post_events
+                    )
+                });
+            let DistMessage::RegSend {
+                to_name, message, ..
+            } = sc_msg
+            else {
+                unreachable!()
+            };
+            assert_eq!(to_name.as_str(), "my_server");
+            let Term::Tuple(elems) = message else {
+                panic!("server_call message must be a tuple");
+            };
+            assert_eq!(
+                elems.len(),
+                2,
+                "server_call message is a 2-tuple {{Pid, Msg}}"
+            );
+            assert!(
+                matches!(&elems[0], Term::Pid(_)),
+                "server_call message[0] must be Pid"
+            );
+        }
+        "erpc_call" => {
+            // The probe captures a SpawnRequest from OTP.
+            let spawn_msg = find_spawn_request(&post_events).unwrap_or_else(|| {
+                panic!(
+                    "[{}] no SpawnRequest found; events: {:?}",
+                    entry.description, post_events
+                )
+            });
+            let DistMessage::SpawnRequest {
+                module,
+                function,
+                arity,
+                arg_list,
+                ..
+            } = spawn_msg
+            else {
+                unreachable!()
+            };
+            assert_eq!(
+                module.as_str(),
+                "erpc",
+                "SpawnRequest module must be 'erpc'"
+            );
+            assert_eq!(
+                function.as_str(),
+                "execute_call",
+                "SpawnRequest function must be 'execute_call'"
+            );
+            assert_eq!(*arity, 4u32, "SpawnRequest arity must be 4");
+            // arg_list: [result_ref, erlang, node, []]
+            let Term::List { elements, .. } = arg_list else {
+                panic!("erpc_call arg_list must be a proper list");
+            };
+            assert_eq!(elements.len(), 4, "erpc_call arg_list has 4 elements");
+            assert!(
+                matches!(&elements[0], Term::Reference(_)),
+                "erpc_call arg_list[0] must be a Reference (result_ref)"
+            );
+            assert_eq!(
+                elements[1],
+                Term::Atom(atom("erlang")),
+                "erpc_call arg_list[1] is module"
+            );
+            assert_eq!(
+                elements[2],
+                Term::Atom(atom("node")),
+                "erpc_call arg_list[2] is function"
+            );
+        }
         other => panic!("unknown oracle entry description: {other:?}"),
     }
 }
@@ -451,6 +591,8 @@ const REQUIRED_SCENARIOS: &[&str] = &[
     "rpc_call_lists_sum",
     "rpc_cast_basic",
     "rpc_call_with_string_arg",
+    "rpc_server_call",
+    "erpc_call",
 ];
 
 /// Main oracle test: every entry must match our state machine.
@@ -492,7 +634,7 @@ fn our_rpc_envelope_matches_otp_wire_shape() {
         node: NodeName::parse("test_node@local").expect("valid node name"),
         creation: 1,
     };
-    let mut rpc = Rpc::new(local).expect("creation non-zero");
+    let mut rpc = Rpc::new(local, false).expect("creation non-zero");
 
     // -- call scenario: compare against rpc_call_node --
     let call_entry = oracle

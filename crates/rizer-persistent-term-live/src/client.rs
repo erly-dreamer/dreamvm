@@ -52,7 +52,7 @@ impl PersistentTermLive<DistConnection> {
             node: local.node_name.clone(),
             creation: local.creation(),
         };
-        let rpc = Rpc::new(local_caller)?;
+        let rpc = Rpc::new(local_caller, false)?;
         Ok(Self {
             adapter: conn,
             rpc,

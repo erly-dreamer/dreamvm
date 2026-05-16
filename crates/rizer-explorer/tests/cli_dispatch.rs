@@ -57,7 +57,7 @@ fn make_rpc() -> Rpc {
         node: NodeName::parse("rizer@127.0.0.1").expect("valid node"),
         creation: 1,
     };
-    Rpc::new(caller).expect("Rpc::new")
+    Rpc::new(caller, false).expect("Rpc::new")
 }
 
 fn timeout() -> Duration {

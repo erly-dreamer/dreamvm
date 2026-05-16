@@ -60,3 +60,19 @@ module = "lists"
 function = "reverse"
 args = "[[97,98,99]]"
 cookie = "rizer_test_cookie_42"
+
+[[input]]
+description = "rpc_server_call"
+scenario_op = "rpc_server_call"
+module = "my_server"
+function = "ping"
+args = "{hello, 1}"
+cookie = "rizer_test_cookie_42"
+
+[[input]]
+description = "erpc_call"
+scenario_op = "erpc_call"
+module = "erlang"
+function = "node"
+args = "[]"
+cookie = "rizer_test_cookie_42"

@@ -224,7 +224,7 @@ fn connect_and_rpc_call_returns_node_name() {
         node: local_node,
         creation: 1,
     };
-    let mut rpc = Rpc::new(local_caller).expect("Rpc::new");
+    let mut rpc = Rpc::new(local_caller, false).expect("Rpc::new");
 
     let erlang_atom = "erlang".parse::<rizer_symbols::Atom>().expect("atom");
     let node_atom = "node".parse::<rizer_symbols::Atom>().expect("atom");

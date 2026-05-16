@@ -195,7 +195,7 @@ pub fn open(conn: &ConnectionArgs) -> Result<(DistConnection, Rpc, Duration), Cl
         node: local_name,
         creation: 1,
     };
-    let rpc = Rpc::new(caller)
+    let rpc = Rpc::new(caller, false)
         .map_err(|e| CliError::io(format!("could not initialise RPC state machine: {e}")))?;
 
     let rpc_timeout = Duration::from_secs(conn.rpc_timeout);

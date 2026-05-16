@@ -59,7 +59,7 @@ fn cluster_verbs_against_real_otp() {
         node: local_node,
         creation: 1,
     };
-    let mut rpc = Rpc::new(local_caller).expect("Rpc::new");
+    let mut rpc = Rpc::new(local_caller, false).expect("Rpc::new");
     let timeout = Duration::from_secs(5);
     let mut session = Session::new(&mut rpc, &mut conn);
 

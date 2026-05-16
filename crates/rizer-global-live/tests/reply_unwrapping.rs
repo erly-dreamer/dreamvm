@@ -190,7 +190,7 @@ fn rpc_encode_fires_for_creation_zero() {
         node: local_node,
         creation: 0,
     };
-    let result = Rpc::new(local_caller);
+    let result = Rpc::new(local_caller, false);
     let rpc_err = result.unwrap_err();
     let wrapped: GlobalLiveError = rpc_err.into();
     assert!(
