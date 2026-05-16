@@ -379,6 +379,25 @@ fn nodename_whitespace_in_host_rejected() {
 }
 
 #[test]
+fn nodename_over_255_codepoints_rejected() {
+    // Regression: NodeName must enforce the OTP atom cap so downstream code
+    // synthesising atoms from the node name (rizer-rpc's local pid, rizer-
+    // erldist's HandshakeIdentity, etc.) cannot panic.
+    let long_host = "x".repeat(256);
+    let input = format!("foo@{long_host}");
+    assert_eq!(NodeName::parse(&input), Err(NodeNameError::TooLong));
+}
+
+#[test]
+fn nodename_at_exactly_255_codepoints_accepted() {
+    // Boundary: 255 codepoints is the OTP atom limit (inclusive).
+    let host = "x".repeat(251); // "foo@" + 251 chars = 255 total
+    let input = format!("foo@{host}");
+    assert_eq!(input.chars().count(), 255);
+    assert!(NodeName::parse(&input).is_ok());
+}
+
+#[test]
 fn nodename_tab_rejected() {
     assert_eq!(
         NodeName::parse("foo@bar\tbaz"),

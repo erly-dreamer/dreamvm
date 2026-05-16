@@ -17,6 +17,11 @@ use std::sync::Arc;
 /// - ASCII whitespace (`' '`, `'\t'`, `'\r'`, `'\n'`) is rejected anywhere
 ///   in the input. These characters cannot appear in a valid node name on
 ///   the wire.
+/// - Total length (codepoints, not bytes) is capped at 255: a node name
+///   must fit in an [`Atom`](crate::Atom), and OTP caps atoms at 255
+///   characters. Without this cap, downstream code that constructs an atom
+///   from the node name (e.g. dist-protocol crates that synthesise local
+///   pids stamped with the node atom) would panic on `Atom::from_utf8`.
 /// - Everything else is permitted, including IPv6 literals (`name@[::1]`)
 ///   and IDN-style hostnames (`node@xn--example.com`). The brackets and
 ///   colons in IPv6 literals are accepted as raw bytes; we do not claim to
@@ -72,6 +77,8 @@ pub enum NodeNameError {
     EmptyHost,
     /// The input contained ASCII whitespace (`' '`, `'\t'`, `'\r'`, `'\n'`).
     Whitespace,
+    /// The input exceeded OTP's 255-codepoint atom cap.
+    TooLong,
 }
 
 impl fmt::Display for NodeNameError {
@@ -83,6 +90,7 @@ impl fmt::Display for NodeNameError {
             Self::Whitespace => {
                 f.write_str("node name contains ASCII whitespace, which is not permitted")
             }
+            Self::TooLong => f.write_str("node name exceeds OTP's 255-codepoint atom cap"),
         }
     }
 }
@@ -103,6 +111,13 @@ impl NodeName {
             .any(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
         {
             return Err(NodeNameError::Whitespace);
+        }
+
+        // Cap at the OTP atom limit (255 codepoints). A node name that
+        // exceeds this cannot be encoded as an atom, which downstream
+        // dist-protocol code requires.
+        if input.chars().count() > 255 {
+            return Err(NodeNameError::TooLong);
         }
 
         let at_pos = match input
