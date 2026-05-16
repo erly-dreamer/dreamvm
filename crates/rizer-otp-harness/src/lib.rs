@@ -64,12 +64,23 @@ const DEFAULT_EVAL: &str = "timer:sleep(infinity).";
 const DEFAULT_READINESS_TIMEOUT: Duration = Duration::from_secs(5);
 const READINESS_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
-/// Returns a free localhost TCP port. The kernel picks the port; the
-/// listener is dropped immediately, leaving the port in TIME_WAIT but
-/// re-bindable from the same host.
+/// Returns a free localhost TCP port. The kernel picks the port by binding
+/// to port 0; the listener is dropped immediately after reading the
+/// assigned port. Under parallel `cargo test` two threads can pick the same
+/// port in the window between the drop and the subsequent bind -- retrying
+/// with a fresh bind on collision reduces but does not eliminate the race.
+///
+/// If 16 attempts all fail to yield an `Ok` addr the function panics; in
+/// practice this cannot happen on a healthy machine.
 pub fn free_port() -> u16 {
-    let l = TcpListener::bind("127.0.0.1:0").expect("bind 0");
-    l.local_addr().expect("local_addr").port()
+    for _ in 0..16 {
+        if let Ok(l) = TcpListener::bind(("127.0.0.1", 0)) {
+            if let Ok(addr) = l.local_addr() {
+                return addr.port();
+            }
+        }
+    }
+    panic!("free_port: failed to obtain a free port after 16 attempts");
 }
 
 /// Probes whether `epmd` is on PATH. Prints a `mise install` hint to

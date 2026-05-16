@@ -1,7 +1,8 @@
 //! Real-OTP integration tests for `rizer-persistent-term-live`.
 //!
-//! All tests are `#[ignore]` by default. Run with:
-//!   cargo test -p rizer-persistent-term-live --test realotp -- --ignored --nocapture
+//! Tests self-skip via `OtpFixture::start` returning `None` when
+//! `epmd`/`erl` are absent. Run directly:
+//!   cargo test -p rizer-persistent-term-live --test realotp
 //!
 //! Requires `epmd` and `erl` on PATH (from the `mise.toml`-pinned OTP
 //! toolchain). If either binary is absent the harness skips the test
@@ -55,7 +56,6 @@ fn default_value() -> Term {
 ///   since the key does not exist.
 /// - `get(absent_key)` -- returns `None` (key absent -> badarg EXIT -> None).
 #[test]
-#[ignore]
 fn persistent_term_live_against_real_otp() {
     let spec = OtpNodeSpec::new("pttest");
     let fixture = match OtpFixture::start(&spec) {

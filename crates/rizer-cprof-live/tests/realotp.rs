@@ -1,7 +1,8 @@
 //! Real-OTP integration tests for `rizer-cprof-live`.
 //!
-//! All tests are `#[ignore]` by default. Run with:
-//!   cargo test -p rizer-cprof-live --test realotp -- --ignored --nocapture
+//! Tests self-skip via `OtpFixture::start` returning `None` when
+//! `epmd`/`erl` are absent. Run directly:
+//!   cargo test -p rizer-cprof-live --test realotp
 //!
 //! Requires `epmd` and `erl` on PATH (from the `mise.toml`-pinned OTP
 //! toolchain). If either binary is absent the harness skips the test
@@ -25,7 +26,6 @@ fn connect_to_fixture(fixture: &OtpFixture) -> CprofLive {
 
 /// Sample: start(All), sleep 50ms, analyse, stop. Assert non-empty analysis.
 #[test]
-#[ignore]
 fn sample_all_returns_nonempty_analysis() {
     let fixture = match OtpFixture::start(&OtpNodeSpec::new("cproflivetest")) {
         Some(f) => f,
@@ -61,7 +61,6 @@ fn sample_all_returns_nonempty_analysis() {
 
 /// Fine-grained: start(All) -> analyse() -> stop().
 #[test]
-#[ignore]
 fn start_analyse_stop_against_real_otp() {
     let fixture = match OtpFixture::start(&OtpNodeSpec::new("cproflivetest2")) {
         Some(f) => f,
@@ -96,7 +95,6 @@ fn start_analyse_stop_against_real_otp() {
 /// restart() does not error; counters are zeroed on the remote (analyse
 /// counts from the restart RPC itself may still be non-zero).
 #[test]
-#[ignore]
 fn restart_does_not_error() {
     let fixture = match OtpFixture::start(&OtpNodeSpec::new("cproflivetest3")) {
         Some(f) => f,

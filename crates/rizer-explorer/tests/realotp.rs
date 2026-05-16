@@ -1,7 +1,8 @@
 //! Real-OTP integration tests for `rizer-explorer`.
 //!
-//! All tests are `#[ignore]` by default. Run with:
-//!   cargo test -p rizer-explorer --test realotp -- --ignored
+//! Tests self-skip via `OtpFixture::start` returning `None` when
+//! `epmd`/`erl` are absent. Run directly:
+//!   cargo test -p rizer-explorer --test realotp
 //!
 //! Requires `epmd` and `erl` on PATH (from the `mise.toml`-pinned OTP
 //! toolchain). If either binary is absent the test prints a hint and
@@ -103,7 +104,6 @@ fn os(s: &str) -> OsString {
 /// Walk every v0.1 explorer subcommand against a real OTP node via
 /// `cli::run`. Asserts on captured stdout / stderr / exit code.
 #[test]
-#[ignore]
 fn explorer_verbs_against_real_otp() {
     if !epmd_available() || !erl_available() {
         return;

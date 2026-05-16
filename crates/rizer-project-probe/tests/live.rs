@@ -1,6 +1,13 @@
 //! Live smoke tests: shell out to each tool against the fixture projects.
 //!
-//! All tests are `#[ignore]` and skipped by default. Run with:
+//! Tests remain `#[ignore]`-gated because they shell out to `mix`, `rebar3`,
+//! and `gleam` with no programmatic self-skip path (unlike the OtpFixture
+//! family, which detects a missing binary and returns without failing).
+//! TODO: add a `tool_available("mix")` / `tool_available("rebar3")` /
+//! `tool_available("gleam")` guard to each test body so they can run in
+//! standard `cargo test --workspace` without the gate.
+//!
+//! Run with:
 //!
 //!   cargo test --test live -- --ignored
 //!

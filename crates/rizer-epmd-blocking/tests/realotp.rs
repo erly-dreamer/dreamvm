@@ -1,7 +1,8 @@
 //! Real-OTP integration tests for `rizer-epmd-blocking`.
 //!
-//! All tests are `#[ignore]` by default. Run with:
-//!   cargo test -p rizer-epmd-blocking --test realotp -- --ignored
+//! Tests self-skip via `OtpFixture::start` returning `None` when
+//! `epmd`/`erl` are absent. Run directly:
+//!   cargo test -p rizer-epmd-blocking --test realotp
 //!
 //! Requires `epmd` on PATH (from the `mise.toml`-pinned OTP toolchain).
 //! If the binary is absent the test prints a hint and returns without failing.
@@ -25,7 +26,7 @@ use rizer_epmd_blocking::{
 
 /// Find a free port by binding to port 0 and noting the OS assignment.
 ///
-/// Racy but acceptable for an `#[ignore]` test.
+/// Racy but acceptable under parallel `cargo test` (TOCTOU between drop and re-bind).
 fn free_port() -> u16 {
     let l = TcpListener::bind("127.0.0.1:0").expect("bind 0");
     l.local_addr().expect("local_addr").port()
@@ -116,7 +117,6 @@ fn epmd_available() -> bool {
 
 /// Full lifecycle: register -> port_please -> names -> drop -> names -> kill.
 #[test]
-#[ignore]
 fn register_port_please_names_kill_lifecycle() {
     if !epmd_available() {
         return;
@@ -202,7 +202,6 @@ fn register_port_please_names_kill_lifecycle() {
 
 /// Verify that `poll_alive` detects daemon-side closure.
 #[test]
-#[ignore]
 fn poll_alive_detects_daemon_close() {
     if !epmd_available() {
         return;

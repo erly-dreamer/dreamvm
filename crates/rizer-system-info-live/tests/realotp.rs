@@ -1,7 +1,8 @@
 //! Real-OTP integration tests for `rizer-system-info`.
 //!
-//! All tests are `#[ignore]` by default. Run with:
-//!   cargo test -p rizer-system-info --test realotp -- --ignored --nocapture
+//! Tests self-skip via `OtpFixture::start` returning `None` when
+//! `epmd`/`erl` are absent. Run directly:
+//!   cargo test -p rizer-system-info --test realotp
 //!
 //! Requires `epmd` and `erl` on PATH (from the `mise.toml`-pinned OTP
 //! toolchain). If either binary is absent the harness skips the test
@@ -37,7 +38,6 @@ fn connect_to_fixture(fixture: &OtpFixture) -> SystemInfoLive {
 
 /// Connect, exercise every public method per the DoD.
 #[test]
-#[ignore]
 fn system_info_live_against_real_otp() {
     let fixture = match OtpFixture::start(&OtpNodeSpec::new("systeminfotest")) {
         Some(f) => f,

@@ -1,7 +1,8 @@
 //! Real-OTP integration tests for `rizer-erldist-blocking`.
 //!
-//! All tests are `#[ignore]` by default. Run with:
-//!   cargo test -p rizer-erldist-blocking --test realotp -- --ignored
+//! Tests self-skip via `OtpFixture::start` returning `None` when
+//! `epmd`/`erl` are absent. Run directly:
+//!   cargo test -p rizer-erldist-blocking --test realotp
 //!
 //! Requires `epmd` and `erl` on PATH (from the `mise.toml`-pinned OTP
 //! toolchain). If either binary is absent the test prints a hint and
@@ -26,7 +27,7 @@ use rizer_symbols::NodeName;
 
 /// Find a free port by binding to 0 and noting the OS-assigned port.
 ///
-/// Racy but acceptable for an `#[ignore]` test.
+/// Racy but acceptable under parallel `cargo test` (TOCTOU between drop and re-bind).
 fn free_port() -> u16 {
     let l = TcpListener::bind("127.0.0.1:0").expect("bind 0");
     l.local_addr().expect("local_addr").port()
@@ -131,7 +132,6 @@ fn erl_available() -> bool {
 /// `gen:reply` for alias-tagged `From`s; we advertise `DFLAG_ALIAS` in
 /// our outgoing flag set so OTP uses the alias path.
 #[test]
-#[ignore]
 fn connect_and_rpc_call_returns_node_name() {
     if !epmd_available() || !erl_available() {
         return;

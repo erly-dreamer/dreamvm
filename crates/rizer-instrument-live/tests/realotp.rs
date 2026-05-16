@@ -1,7 +1,8 @@
 //! Real-OTP integration tests for `rizer-instrument-live`.
 //!
-//! All tests are `#[ignore]` by default. Run with:
-//!   cargo test -p rizer-instrument-live --test realotp -- --ignored --nocapture
+//! Tests self-skip via `OtpFixture::start` returning `None` when
+//! `epmd`/`erl` are absent. Run directly:
+//!   cargo test -p rizer-instrument-live --test realotp
 //!
 //! Requires `epmd` and `erl` on PATH (from the `mise.toml`-pinned OTP
 //! toolchain). If either binary is absent the harness skips the test
@@ -30,7 +31,6 @@ fn connect_to_fixture(fixture: &OtpFixture) -> InstrumentLive {
 /// origin is returned (OTP 28 tags binaries by default so `not_enabled`
 /// should not fire). Call `carriers`, assert at least one carrier entry.
 #[test]
-#[ignore]
 fn allocations_and_carriers_default_options() {
     let fixture = match OtpFixture::start(&OtpNodeSpec::new("instrumentlivetest")) {
         Some(f) => f,
@@ -69,7 +69,6 @@ fn allocations_and_carriers_default_options() {
 /// the BIF, which returns `{badrpc, {EXIT, _}}`. The scope doc claims this
 /// surfaces as `InstrumentLiveError::UnexpectedReply`.
 #[test]
-#[ignore]
 fn allocations_zero_histogram_width_surfaces_unexpected_reply() {
     let fixture = match OtpFixture::start(&OtpNodeSpec::new("instrumentbadargtest")) {
         Some(f) => f,

@@ -1,7 +1,8 @@
 //! Real-OTP integration tests for `rizer-net-kernel-live`.
 //!
-//! All tests are `#[ignore]` by default. Run with:
-//!   cargo test -p rizer-net-kernel-live --test realotp -- --ignored --nocapture
+//! Tests self-skip via `OtpFixture::start` returning `None` when
+//! `epmd`/`erl` are absent. Run directly:
+//!   cargo test -p rizer-net-kernel-live --test realotp
 //!
 //! Requires `epmd` and `erl` on PATH (from the `mise.toml`-pinned OTP
 //! toolchain). If either binary is absent the harness skips the test
@@ -35,7 +36,6 @@ fn connect_to_fixture(fixture: &OtpFixture) -> NetKernelLive {
 /// fixture node is started with `-sname`, so distribution is `static` and
 /// `shortnames`.
 #[test]
-#[ignore]
 fn net_kernel_live_against_real_otp() {
     let spec = OtpNodeSpec::new("nktest");
     let fixture = match OtpFixture::start(&spec) {

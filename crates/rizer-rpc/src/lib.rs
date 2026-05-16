@@ -27,10 +27,12 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod envelope;
 mod error;
 mod identity;
 mod state;
 
+pub use envelope::RpcEnvelope;
 pub use error::RpcEncodeError;
 pub use identity::LocalCaller;
 pub use state::{ErpcOptions, ErpcReply, GenServerTarget, PendingId, Rpc, Status};

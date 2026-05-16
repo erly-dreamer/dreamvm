@@ -71,22 +71,7 @@ pub struct CarriersOptions {
     pub histogram_width: Option<u32>,
 }
 
-// ---------------------------------------------------------------------------
-// RpcEnvelope
-// ---------------------------------------------------------------------------
-
-/// Per-call envelope ready to feed to `rizer_rpc::Rpc::call`.
-#[derive(Debug, Clone)]
-pub struct RpcEnvelope {
-    /// Module name (`instrument`).
-    pub module: Atom,
-    /// Function name (`allocations` or `carriers`).
-    pub function: Atom,
-    /// Call arguments as a proper Erlang list.
-    pub args: Term,
-    /// A short label used in error messages and reply parsing.
-    pub label: &'static str,
-}
+pub use rizer_rpc::RpcEnvelope;
 
 // ---------------------------------------------------------------------------
 // Encoding helpers

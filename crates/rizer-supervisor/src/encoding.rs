@@ -19,22 +19,7 @@
 use rizer_etf::Term;
 use rizer_symbols::{Atom, Pid};
 
-// ---------------------------------------------------------------------------
-// RpcEnvelope
-// ---------------------------------------------------------------------------
-
-/// Per-call envelope ready to feed to `rizer_rpc::Rpc::call`.
-#[derive(Debug, Clone)]
-pub struct RpcEnvelope {
-    /// Module name (`supervisor`).
-    pub module: Atom,
-    /// Function name.
-    pub function: Atom,
-    /// Call arguments as a proper Erlang list (or `Term::Nil` for no args).
-    pub args: Term,
-    /// A short label used in error messages.
-    pub label: &'static str,
-}
+pub use rizer_rpc::RpcEnvelope;
 
 // ---------------------------------------------------------------------------
 // Public entry points

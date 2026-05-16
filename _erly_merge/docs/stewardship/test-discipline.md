@@ -286,6 +286,34 @@ shape (`encodes_atom_table_with_utf8_only`,
 `rpc_call_envelope_matches_otp_capture`). Not `test_encode_2` or
 `atom_test_3`.
 
+## Live tests run by default
+
+Tests that spawn a real OTP node (`realotp.rs`, `realepmd.rs`) self-skip
+via `OtpFixture::start`'s `Option` return when the pinned toolchain is
+absent. They are NOT `#[ignore]`-gated -- they run as part of
+`cargo test --workspace` and `just preflight`. The self-skip path is for
+developer environments that have not run `mise install`; CI Docker images
+include the pinned toolchain by construction.
+
+The historical `#[ignore]` convention masked a class of wire-shape bugs:
+unit tests constructed Term shapes as stand-ins for real OTP replies, and
+the realotp tests that would have caught the mismatch never ran in standard
+preflight. ADR 0008's "differential testing is not optional" obligation
+extends to live-RPC verbs; realotp IS the differential layer for that
+surface.
+
+New realotp tests should follow the OtpFixture self-skip pattern:
+
+```rust
+let Some(fixture) = OtpFixture::start(&spec) else { return; };
+// ... live test body ...
+```
+
+Tests that legitimately cannot self-skip (e.g. those that shell out to
+`mix`, `rebar3`, or `gleam` with no binary-availability probe) should
+carry a `#[ignore]` gate and a comment naming the specific obstruction and
+what it would take to remove the gate.
+
 ## Slow tests are slow code
 
 Tests are not allowed to be slow. If a test is slow, the
@@ -295,9 +323,8 @@ up the code; do not accept the slow test. A 3-second test in
 not a test-harness limitation.
 
 Differential-oracle tests that spin up a real OTP node are the
-documented exception, and they are gated behind the
-`oracle-tests` feature so they do not run on every `cargo
-test` invocation.
+documented exception. They self-skip when the toolchain is absent and run
+end-to-end in standard preflight when the toolchain is present.
 
 ## Failing test before fix
 

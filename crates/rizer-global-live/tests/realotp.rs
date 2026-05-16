@@ -1,7 +1,8 @@
 //! Real-OTP integration tests for `rizer-global-live`.
 //!
-//! All tests are `#[ignore]` by default. Run with:
-//!   cargo test -p rizer-global-live --test realotp -- --ignored --nocapture
+//! Tests self-skip via `OtpFixture::start` returning `None` when
+//! `epmd`/`erl` are absent. Run directly:
+//!   cargo test -p rizer-global-live --test realotp
 //!
 //! Requires `epmd` and `erl` on PATH (from the `mise.toml`-pinned OTP
 //! toolchain). If either binary is absent the harness skips the test
@@ -90,7 +91,6 @@ fn wait_for_test_name(live: &mut GlobalLive, budget: Duration) {
 /// End-to-end test: `registered_names` / `whereis_name` against a real OTP
 /// node with a known globally-registered name populated at boot.
 #[test]
-#[ignore]
 fn global_live_against_real_otp() {
     let spec = OtpNodeSpec::new("globaltest").eval(BOOT_EVAL);
     let fixture = match OtpFixture::start(&spec) {

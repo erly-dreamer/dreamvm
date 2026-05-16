@@ -1,7 +1,8 @@
 //! Real-OTP integration tests for `rizer-supervisor-live`.
 //!
-//! All tests are `#[ignore]` by default. Run with:
-//!   cargo test -p rizer-supervisor-live --test realotp -- --ignored --nocapture
+//! Tests self-skip via `OtpFixture::start` returning `None` when
+//! `epmd`/`erl` are absent. Run directly:
+//!   cargo test -p rizer-supervisor-live --test realotp
 //!
 //! Requires `epmd` and `erl` on PATH (from the `mise.toml`-pinned OTP
 //! toolchain). If either binary is absent the harness skips the test
@@ -50,7 +51,6 @@ fn unknown_child_id() -> Term {
 /// always has at least one child. Using it as the test subject means no
 /// custom callback module or boot-eval is required.
 #[test]
-#[ignore]
 fn supervisor_live_against_real_otp() {
     let spec = OtpNodeSpec::new("suptest");
     let fixture = match OtpFixture::start(&spec) {

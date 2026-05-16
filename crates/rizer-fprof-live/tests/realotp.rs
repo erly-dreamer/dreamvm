@@ -1,7 +1,8 @@
 //! Real-OTP integration tests for `rizer-fprof-live`.
 //!
-//! All tests are `#[ignore]` by default. Run with:
-//!   cargo test -p rizer-fprof-live --test realotp -- --ignored --nocapture
+//! Tests self-skip via `OtpFixture::start` returning `None` when
+//! `epmd`/`erl` are absent. Run directly:
+//!   cargo test -p rizer-fprof-live --test realotp
 //!
 //! Requires `epmd` and `erl` on PATH (from the `mise.toml`-pinned OTP
 //! toolchain). If either binary is absent the harness skips the test
@@ -26,7 +27,6 @@ fn connect_to_fixture(fixture: &OtpFixture) -> FprofLive {
 
 /// Sample: trace 50ms to a named file, then profile. Assert ok.
 #[test]
-#[ignore]
 fn sample_returns_ok() {
     let fixture = match OtpFixture::start(&OtpNodeSpec::new("fproflivetest")) {
         Some(f) => f,
@@ -50,7 +50,6 @@ fn sample_returns_ok() {
 
 /// Fine-grained: trace_start -> trace_stop -> profile_file lifecycle.
 #[test]
-#[ignore]
 fn trace_start_stop_profile_against_real_otp() {
     let fixture = match OtpFixture::start(&OtpNodeSpec::new("fproflivetest2")) {
         Some(f) => f,
@@ -79,7 +78,6 @@ fn trace_start_stop_profile_against_real_otp() {
 
 /// Two successive sample cycles succeed (server is reused between calls).
 #[test]
-#[ignore]
 fn two_sample_cycles_both_succeed() {
     let fixture = match OtpFixture::start(&OtpNodeSpec::new("fproflivetest3")) {
         Some(f) => f,

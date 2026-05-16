@@ -1,7 +1,8 @@
 //! Real-OTP integration tests for `rizer-pg-live`.
 //!
-//! All tests are `#[ignore]` by default. Run with:
-//!   cargo test -p rizer-pg-live --test realotp -- --ignored --nocapture
+//! Tests self-skip via `OtpFixture::start` returning `None` when
+//! `epmd`/`erl` are absent. Run directly:
+//!   cargo test -p rizer-pg-live --test realotp
 //!
 //! Requires `epmd` and `erl` on PATH (from the `mise.toml`-pinned OTP
 //! toolchain). If either binary is absent the harness skips the test
@@ -92,7 +93,6 @@ fn wait_for_test_group(live: &mut PgLive, budget: Duration) {
 /// End-to-end test: which_groups / get_members / get_local_members against
 /// a real OTP node with a known group populated at boot.
 #[test]
-#[ignore]
 fn pg_live_against_real_otp() {
     let spec = OtpNodeSpec::new("pgtest").eval(BOOT_EVAL);
     let fixture = match OtpFixture::start(&spec) {

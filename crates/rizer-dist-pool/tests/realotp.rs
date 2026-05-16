@@ -1,7 +1,8 @@
 //! Real-OTP integration tests for `rizer-dist-pool`.
 //!
-//! All tests are `#[ignore]` by default. Run with:
-//!   cargo test -p rizer-dist-pool --test realotp -- --ignored --nocapture
+//! Tests self-skip via `OtpFixture::start` returning `None` when
+//! `epmd`/`erl` are absent. Run directly:
+//!   cargo test -p rizer-dist-pool --test realotp
 //!
 //! Requires `epmd` and `erl` on PATH (from the `mise.toml`-pinned OTP
 //! toolchain). If either binary is absent the harness skips gracefully via
@@ -115,7 +116,6 @@ where
 /// Two peers come Up; fan_out across both succeeds; bring one peer down; fan_out
 /// skips the down peer while the other succeeds.
 #[test]
-#[ignore]
 fn two_peers_lifecycle_and_fan_out() {
     if !epmd_available() || !erl_available() {
         return;
@@ -217,7 +217,6 @@ fn two_peers_lifecycle_and_fan_out() {
 
 /// Bring a peer down mid-session and confirm PeerDown + ReconnectAttempt events.
 #[test]
-#[ignore]
 fn peer_down_and_reconnect_events() {
     if !epmd_available() || !erl_available() {
         return;

@@ -1,7 +1,8 @@
 //! Real-OTP integration tests for `rizer-anchor`.
 //!
-//! All tests are `#[ignore]` by default. Run with:
-//!   cargo test -p rizer-anchor --test realotp -- --ignored --nocapture
+//! Tests self-skip via `OtpFixture::start` returning `None` when
+//! `epmd`/`erl` are absent. Run directly:
+//!   cargo test -p rizer-anchor --test realotp
 //!
 //! Requires `epmd` and `erl` on PATH (from the `mise.toml`-pinned OTP
 //! toolchain). If either binary is absent the harness skips the test
@@ -170,7 +171,6 @@ fn rand_suffix() -> String {
 /// owned by a long-lived process (not a transient rex sub-process). The
 /// `DeleteEtsTable` cleanup action deletes it when `{nodedown, _}` fires.
 #[test]
-#[ignore]
 fn delete_ets_table_fires_on_disconnect() {
     if !epmd_available() || !erl_available() {
         return;
@@ -241,7 +241,6 @@ fn delete_ets_table_fires_on_disconnect() {
 
 /// Install an anchor; call cleanup_now explicitly; assert the reply confirms.
 #[test]
-#[ignore]
 fn explicit_cleanup_now_runs_synchronously() {
     if !epmd_available() || !erl_available() {
         return;

@@ -24,18 +24,7 @@ use rizer_symbols::Atom;
 
 use crate::scope::CprofScope;
 
-/// Per-call envelope ready to feed to `rizer_rpc::Rpc::call`.
-#[derive(Debug, Clone)]
-pub struct RpcEnvelope {
-    /// Module name (`cprof` or `timer`).
-    pub module: Atom,
-    /// Function name.
-    pub function: Atom,
-    /// Call arguments as a proper Erlang list.
-    pub args: Term,
-    /// A short label used in error messages and reply parsing.
-    pub label: &'static str,
-}
+pub use rizer_rpc::RpcEnvelope;
 
 // ---------------------------------------------------------------------------
 // start/*

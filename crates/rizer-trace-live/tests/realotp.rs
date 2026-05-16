@@ -1,7 +1,8 @@
 //! Real-OTP integration tests for `rizer-trace-live`.
 //!
-//! All tests are `#[ignore]` by default. Run with:
-//!   cargo test -p rizer-trace-live --test realotp -- --ignored
+//! Tests self-skip via `OtpFixture::start` returning `None` when
+//! `epmd`/`erl` are absent. Run directly:
+//!   cargo test -p rizer-trace-live --test realotp
 //!
 //! Requires `epmd` and `erl` on PATH (from the `mise.toml`-pinned OTP
 //! toolchain). If either binary is absent the harness skips the test
@@ -116,7 +117,6 @@ fn dbg_is_clear(fixture: &OtpFixture) -> bool {
 /// with `max_events = 10`. Asserts events flow and trace state is
 /// clear after `Drop`.
 #[test]
-#[ignore]
 fn iterate_to_completion_clears_trace_state() {
     let fixture = match start_trace_node() {
         Some(f) => f,
@@ -176,7 +176,6 @@ fn iterate_to_completion_clears_trace_state() {
 /// `dbg:tracer/2` call on the node should return `{error, already_started}`,
 /// which surfaces as `TraceLiveError::RemoteRefused`.
 #[test]
-#[ignore]
 fn trace_returns_remote_refused_when_tracer_already_running() {
     // Boot a node that immediately starts dbg:tracer() so the tracer
     // slot is claimed before we connect.
@@ -231,7 +230,6 @@ fn trace_returns_remote_refused_when_tracer_already_running() {
 /// Scenario 2: explicit stop mid-session. Cleanup happens within
 /// one RPC round-trip (graceful path).
 #[test]
-#[ignore]
 fn explicit_stop_clears_trace_state() {
     let fixture = match start_trace_node() {
         Some(f) => f,

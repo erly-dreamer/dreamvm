@@ -1,7 +1,8 @@
 //! Real-OTP integration tests for `rizer-cluster`.
 //!
-//! All tests are `#[ignore]` by default. Run with:
-//!   cargo test -p rizer-cluster --test realotp -- --ignored
+//! Tests self-skip via `OtpFixture::start` returning `None` when
+//! `epmd`/`erl` are absent. Run directly:
+//!   cargo test -p rizer-cluster --test realotp
 //!
 //! Uses `rizer-erldist-blocking::DistConnection` (a dev-dep) for the
 //! `Adapter` impl; the canonical `Adapter` trait now lives in
@@ -103,7 +104,6 @@ fn load_companion_on_peer(
 /// in known-present results, expected counts). Does not assert specific
 /// runtime values that would vary between OTP versions or machines.
 #[test]
-#[ignore]
 fn cluster_verbs_against_real_otp() {
     let fixture = match OtpFixture::start(&OtpNodeSpec::new("clustertest")) {
         Some(f) => f,
@@ -289,7 +289,6 @@ fn cluster_verbs_against_real_otp() {
 /// Tests `net_kernel_state`, `peer_node_name`, `net_ticktime`,
 /// `globally_registered_names`, and `whereis_globally`. No companion needed.
 #[test]
-#[ignore]
 fn codec_delegated_session_verbs_against_real_otp() {
     let fixture = match OtpFixture::start(&OtpNodeSpec::new("clustercodec")) {
         Some(f) => f,
@@ -364,7 +363,6 @@ fn codec_delegated_session_verbs_against_real_otp() {
 /// `ets_first_keys` on a known named ETS table that OTP always has
 /// (the `ac_tab` table from `application_controller`).
 #[test]
-#[ignore]
 fn ets_first_keys_against_real_otp_with_companion() {
     let fixture = match OtpFixture::start(&OtpNodeSpec::new("clusterfirstkeys")) {
         Some(f) => f,

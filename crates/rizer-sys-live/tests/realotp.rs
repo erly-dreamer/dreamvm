@@ -1,7 +1,8 @@
 //! Real-OTP integration tests for `rizer-sys-live`.
 //!
-//! All tests are `#[ignore]` by default. Run with:
-//!   cargo test -p rizer-sys-live --test realotp -- --ignored --nocapture
+//! Tests self-skip via `OtpFixture::start` returning `None` when
+//! `epmd`/`erl` are absent. Run directly:
+//!   cargo test -p rizer-sys-live --test realotp
 //!
 //! Requires `epmd` and `erl` on PATH (from the `mise.toml`-pinned OTP
 //! toolchain). If either binary is absent the harness skips the test
@@ -49,7 +50,6 @@ fn code_server_name() -> rizer_etf::Term {
 /// is always a running gen_server with non-trivial state. Using it means no
 /// custom callback module or boot-eval is required.
 #[test]
-#[ignore]
 fn sys_live_against_real_otp() {
     let spec = OtpNodeSpec::new("systest");
     let fixture = match OtpFixture::start(&spec) {

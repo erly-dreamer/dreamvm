@@ -1,7 +1,8 @@
 //! Real-OTP integration tests for `rizer-msacc-live`.
 //!
-//! All tests are `#[ignore]` by default. Run with:
-//!   cargo test -p rizer-msacc-live --test realotp -- --ignored --nocapture
+//! Tests self-skip via `OtpFixture::start` returning `None` when
+//! `epmd`/`erl` are absent. Run directly:
+//!   cargo test -p rizer-msacc-live --test realotp
 //!
 //! Requires `epmd` and `erl` on PATH (from the `mise.toml`-pinned OTP
 //! toolchain). If either binary is absent the harness skips the test
@@ -30,7 +31,6 @@ fn connect_to_fixture(fixture: &OtpFixture) -> MsaccLive {
 /// OTP 28 enables microstate accounting by default, so all three calls
 /// should succeed and return scheduler-thread data.
 #[test]
-#[ignore]
 fn available_sample_stats_against_real_otp() {
     let fixture = match OtpFixture::start(&OtpNodeSpec::new("msacclivetest")) {
         Some(f) => f,

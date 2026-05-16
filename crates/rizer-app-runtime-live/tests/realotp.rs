@@ -1,7 +1,8 @@
 //! Real-OTP integration tests for `rizer-app-runtime-live`.
 //!
-//! All tests are `#[ignore]` by default. Run with:
-//!   cargo test -p rizer-app-runtime-live --test realotp -- --ignored --nocapture
+//! Tests self-skip via `OtpFixture::start` returning `None` when
+//! `epmd`/`erl` are absent. Run directly:
+//!   cargo test -p rizer-app-runtime-live --test realotp
 //!
 //! Requires `epmd` and `erl` on PATH (from the `mise.toml`-pinned OTP
 //! toolchain). If either binary is absent the harness skips the test
@@ -66,7 +67,6 @@ fn wait_for_kernel_and_stdlib(live: &mut AppRuntimeLive, budget: Duration) {
 
 /// Connect, exercise every public method per the DoD.
 #[test]
-#[ignore]
 fn app_runtime_live_against_real_otp() {
     let fixture = match OtpFixture::start(&OtpNodeSpec::new("appruntimetest")) {
         Some(f) => f,

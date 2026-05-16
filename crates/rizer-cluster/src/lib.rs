@@ -415,12 +415,8 @@ impl<'a, A: Adapter> Session<'a, A> {
         &mut self,
         timeout: Duration,
     ) -> Result<rizer_net_kernel::DistState, SessionError<A::Error>> {
-        let env = rizer_net_kernel::encode_get_state_call();
         self.drive_codec(
-            env.module,
-            env.function,
-            env.args,
-            env.label,
+            rizer_net_kernel::encode_get_state_call(),
             |t, label| rizer_net_kernel::parse_get_state_reply(t, label).map_err(Into::into),
             timeout,
         )
@@ -431,12 +427,8 @@ impl<'a, A: Adapter> Session<'a, A> {
         &mut self,
         timeout: Duration,
     ) -> Result<rizer_symbols::Atom, SessionError<A::Error>> {
-        let env = rizer_net_kernel::encode_nodename_call();
         self.drive_codec(
-            env.module,
-            env.function,
-            env.args,
-            env.label,
+            rizer_net_kernel::encode_nodename_call(),
             |t, label| rizer_net_kernel::parse_nodename_reply(t, label).map_err(Into::into),
             timeout,
         )
@@ -447,12 +439,8 @@ impl<'a, A: Adapter> Session<'a, A> {
         &mut self,
         timeout: Duration,
     ) -> Result<rizer_net_kernel::NetTicktime, SessionError<A::Error>> {
-        let env = rizer_net_kernel::encode_get_net_ticktime_call();
         self.drive_codec(
-            env.module,
-            env.function,
-            env.args,
-            env.label,
+            rizer_net_kernel::encode_get_net_ticktime_call(),
             |t, label| rizer_net_kernel::parse_get_net_ticktime_reply(t, label).map_err(Into::into),
             timeout,
         )
@@ -468,12 +456,8 @@ impl<'a, A: Adapter> Session<'a, A> {
         &mut self,
         timeout: Duration,
     ) -> Result<Vec<rizer_etf::Term>, SessionError<A::Error>> {
-        let env = rizer_global::encode_registered_names_call();
         self.drive_codec(
-            env.module,
-            env.function,
-            env.args,
-            env.label,
+            rizer_global::encode_registered_names_call(),
             |t, label| rizer_global::parse_registered_names_reply(t, label).map_err(Into::into),
             timeout,
         )
@@ -485,12 +469,8 @@ impl<'a, A: Adapter> Session<'a, A> {
         name: rizer_etf::Term,
         timeout: Duration,
     ) -> Result<Option<rizer_symbols::Pid>, SessionError<A::Error>> {
-        let env = rizer_global::encode_whereis_name_call(name);
         self.drive_codec(
-            env.module,
-            env.function,
-            env.args,
-            env.label,
+            rizer_global::encode_whereis_name_call(name),
             |t, label| rizer_global::parse_whereis_name_reply(t, label).map_err(Into::into),
             timeout,
         )
@@ -576,22 +556,24 @@ impl<'a, A: Adapter> Session<'a, A> {
 
     /// Drive a codec-delegated RPC call.
     ///
-    /// Takes the envelope fields unpacked from either `rizer_net_kernel::RpcEnvelope`
-    /// or `rizer_global::RpcEnvelope` (both have the same shape; this avoids
-    /// a public `CodecEnv` type). The `parse` closure receives the raw reply
-    /// term and the call label and must return `Result<T, ReplyParseError>`.
+    /// Takes a [`rizer_rpc::RpcEnvelope`] produced by the codec sibling's
+    /// encoder. The `parse` closure receives the raw reply term and the call
+    /// label and must return `Result<T, ReplyParseError>`.
     fn drive_codec<T, F>(
         &mut self,
-        module: rizer_symbols::Atom,
-        function: rizer_symbols::Atom,
-        args: rizer_etf::Term,
-        label: &'static str,
+        env: rizer_rpc::RpcEnvelope,
         parse: F,
         timeout: Duration,
     ) -> Result<T, SessionError<A::Error>>
     where
         F: FnOnce(rizer_etf::Term, &'static str) -> Result<T, ReplyParseError>,
     {
+        let rizer_rpc::RpcEnvelope {
+            module,
+            function,
+            args,
+            label,
+        } = env;
         let (id, msg) = self.rpc.call(module, function, args);
         self.adapter.send(msg).map_err(SessionError::Adapter)?;
 

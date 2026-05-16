@@ -227,21 +227,7 @@ impl Limits {
     }
 }
 
-/// Per-call envelope ready to feed to `rizer_rpc::Rpc::call`.
-///
-/// The encoder produces these as a sequence; the runtime sends them
-/// in order and waits for each reply.
-#[derive(Debug, Clone)]
-pub struct RpcEnvelope {
-    /// Module name (e.g. `dbg`).
-    pub module: Atom,
-    /// Function name (e.g. `tp`).
-    pub function: Atom,
-    /// Call arguments as a proper Erlang list.
-    pub args: Term,
-    /// A short label used in error messages and reply parsing.
-    pub label: &'static str,
-}
+pub use rizer_rpc::RpcEnvelope;
 
 /// Encode all RPC envelopes a recipe needs, in dispatch order:
 ///

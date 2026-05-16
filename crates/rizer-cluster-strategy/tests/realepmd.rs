@@ -1,7 +1,7 @@
 //! Real-EPMD integration test for `rizer-cluster-strategy`.
 //!
-//! `#[ignore]`-gated. Run with:
-//!   cargo test -p rizer-cluster-strategy --test realepmd -- --ignored
+//! Tests self-skip when `epmd` is absent. Run directly:
+//!   cargo test -p rizer-cluster-strategy --test realepmd
 //!
 //! Requires `epmd` on PATH (from the `mise.toml`-pinned OTP toolchain). If
 //! the binary is absent the test prints a hint and returns without failing.
@@ -74,7 +74,6 @@ fn epmd_available() -> bool {
 }
 
 #[test]
-#[ignore]
 fn epmd_local_strategy_diffs_against_real_daemon() {
     if !epmd_available() {
         eprintln!("hint: `epmd` not found on PATH; install OTP via `mise install`");

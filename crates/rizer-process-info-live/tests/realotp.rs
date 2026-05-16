@@ -1,7 +1,8 @@
 //! Real-OTP integration tests for `rizer-process-info`.
 //!
-//! All tests are `#[ignore]` by default. Run with:
-//!   cargo test -p rizer-process-info --test realotp -- --ignored --nocapture
+//! Tests self-skip via `OtpFixture::start` returning `None` when
+//! `epmd`/`erl` are absent. Run directly:
+//!   cargo test -p rizer-process-info --test realotp
 //!
 //! Requires `epmd` and `erl` on PATH (from the `mise.toml`-pinned OTP
 //! toolchain). If either binary is absent the harness skips the test
@@ -32,7 +33,6 @@ fn connect_to_fixture(fixture: &OtpFixture) -> ProcessInfoLive {
 
 /// Connect, exercise list_processes, info, info_items, and dead-pid handling.
 #[test]
-#[ignore]
 fn process_info_live_against_real_otp() {
     let fixture = match OtpFixture::start(&OtpNodeSpec::new("processinfotest")) {
         Some(f) => f,

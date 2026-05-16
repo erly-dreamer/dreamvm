@@ -1,7 +1,8 @@
 //! Real-OTP integration tests for `rizer-eprof-live`.
 //!
-//! All tests are `#[ignore]` by default. Run with:
-//!   cargo test -p rizer-eprof-live --test realotp -- --ignored --nocapture
+//! Tests self-skip via `OtpFixture::start` returning `None` when
+//! `epmd`/`erl` are absent. Run directly:
+//!   cargo test -p rizer-eprof-live --test realotp
 //!
 //! Requires `epmd` and `erl` on PATH (from the `mise.toml`-pinned OTP
 //! toolchain). If either binary is absent the harness skips the test
@@ -27,7 +28,6 @@ fn connect_to_fixture(fixture: &OtpFixture) -> EprofLive {
 /// stop_profiling, analyze(total), read file, stop.
 /// Assert non-empty EprofAnalysis.
 #[test]
-#[ignore]
 fn sample_all_returns_nonempty_analysis() {
     let fixture = match OtpFixture::start(&OtpNodeSpec::new("eproflivetest")) {
         Some(f) => f,
@@ -66,7 +66,6 @@ fn sample_all_returns_nonempty_analysis() {
 /// Fine-grained: start -> log -> start_profiling(All) -> stop_profiling
 /// -> analyze -> stop. Assert non-empty EprofAnalysis.
 #[test]
-#[ignore]
 fn fine_grained_sequence_against_real_otp() {
     let fixture = match OtpFixture::start(&OtpNodeSpec::new("eproflivetest2")) {
         Some(f) => f,
@@ -101,7 +100,6 @@ fn fine_grained_sequence_against_real_otp() {
 /// Named scope: start_profiling a well-known OTP process (code_server).
 /// The analysis should be empty or contain only code_server activity.
 #[test]
-#[ignore]
 fn named_scope_profiles_code_server() {
     use rizer_eprof_live::EprofScope;
     use rizer_symbols::Atom;
