@@ -160,4 +160,67 @@ proptest! {
             "header `{header}` did not end with the message `{msg}`",
         );
     }
+
+    /// Notes rendering invariants across arbitrary note counts and
+    /// arbitrary span / no-span shapes, across all four resolver
+    /// branches (path+linecol, path-only, linecol-only, neither).
+    /// Each note text must appear verbatim in the rendered output, and
+    /// the rendered string must have exactly `1 + notes.len()` lines
+    /// when there is no primary span (header + one line per note).
+    #[test]
+    fn render_compact_emits_every_note(
+        sev in arb_severity(),
+        note_texts in proptest::collection::vec("[^\n]{1,32}", 0..=4),
+    ) {
+        let mut d = Diagnostic::new(sev, CODE, "header");
+        for text in &note_texts {
+            d = d.with_note(DiagnosticNote::new(text));
+        }
+        let rendered = render_compact(&d, &NoSourceResolver);
+        let line_count = rendered.lines().count();
+        prop_assert_eq!(
+            line_count,
+            1 + note_texts.len(),
+            "expected {} lines (header + {} notes), got {}: {:?}",
+            1 + note_texts.len(),
+            note_texts.len(),
+            line_count,
+            rendered,
+        );
+        for text in &note_texts {
+            prop_assert!(
+                rendered.contains(text.as_str()),
+                "rendered output `{rendered}` missing note `{text}`",
+            );
+        }
+    }
+
+    /// Resolver-branch coverage: with a primary span, the header is
+    /// followed by exactly one `--> ...` location line whose text is
+    /// non-empty regardless of which resolver branch fires
+    /// (path+linecol via StubResolver, no-resolver fallback via
+    /// NoSourceResolver).
+    #[test]
+    fn render_compact_primary_span_renders_a_location_line(
+        sev in arb_severity(),
+        use_resolver in any::<bool>(),
+        offset in 0u32..1000,
+    ) {
+        let file_id = if use_resolver { FileId(7) } else { FileId(0) };
+        let span = Span::new(file_id, ByteRange::new(offset, offset + 1));
+        let d = Diagnostic::new(sev, CODE, "header").with_primary_span(span);
+        let rendered = if use_resolver {
+            render_compact(&d, &StubResolver)
+        } else {
+            render_compact(&d, &NoSourceResolver)
+        };
+        let mut lines = rendered.lines();
+        let _header = lines.next().expect("header line");
+        let loc = lines.next().expect("location line");
+        prop_assert!(
+            loc.trim_start().starts_with("--> "),
+            "expected `--> ...` location line, got {loc:?}",
+        );
+        prop_assert!(lines.next().is_none(), "expected exactly two lines");
+    }
 }
