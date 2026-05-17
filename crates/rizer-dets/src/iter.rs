@@ -138,7 +138,7 @@ impl<'a> ObjectIter<'a> {
                 declared: total_size,
                 offset: ptr,
             })?;
-        if usize::try_from(body_end).unwrap_or(usize::MAX) > self.bytes.len() {
+        if body_end as usize > self.bytes.len() {
             return Err(DetsError::CollectionOverflow {
                 declared: total_size,
                 offset: ptr,
