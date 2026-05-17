@@ -228,6 +228,13 @@ OTP's `check_conf_sys/4`:
 - Flag names start with `-` (atom-style) or `+` (numeric-tuning
   family). Anything else at the start of a non-comment,
   non-blank line is `MalformedFlag`.
+- A bare `-` or `+` (with no following name) is accepted as a
+  flag name. OTP's `erlexec.c` rejects these as malformed at
+  launch time; the asymmetry is intentional -- rizer's role is
+  introspection of user-authored config, not validation. A
+  consumer that wants stricter checking (e.g. as part of a
+  pre-flight tool) filters `vm_args.flags()` for length-1 flag
+  names themselves.
 - A flag may appear multiple times (e.g. multiple `-pa` paths);
   all occurrences are preserved in `VmArgs.flags`.
 
