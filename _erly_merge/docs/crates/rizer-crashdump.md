@@ -780,4 +780,13 @@ Five load-bearing decisions:
   near-zero build cost (single byte-scan during index) at
   acceptable per-section memory (32 bytes); a dump with 10k
   term sections costs 320KB total, dominated by the dump's own
-  size.
+  size. False-positive rate degrades as the number of distinct
+  atoms in a section approaches the filter's saturation point:
+  with a single hash into 256 bits, sections carrying more than
+  ~50 distinct atoms tend toward "always positive" (no skip
+  benefit) -- which is the right behaviour for atom-dense
+  sections like `=atoms` that any atom search would have to read
+  anyway. The filter pays off on the long tail of small term
+  sections (typical `=proc:Pid`, `=ets:Id` bodies carry under
+  20 distinct atoms) where most sections genuinely do not
+  mention the searched name.
