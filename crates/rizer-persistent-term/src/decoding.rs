@@ -200,7 +200,9 @@ pub fn parse_get_default_reply(term: Term, _call: &'static str) -> Term {
 /// The decoder extracts `count` and `memory` from the map pairs. Unknown
 /// extra keys are silently tolerated (future OTP versions could add new
 /// fields; rejecting them would be brittle). Missing required keys surface
-/// as `MissingInfoKey`.
+/// as `MissingInfoKey`; values present but of a shape the decoder cannot
+/// narrow to `u64` (e.g. a `BigInt`, a negative integer) surface as
+/// `UnexpectedReply` carrying the offending value.
 ///
 /// Reference: `erts/preloaded/src/persistent_term.erl::info/0` spec,
 /// lines 229-234.
@@ -226,10 +228,9 @@ pub fn parse_info_reply(
             // Non-atom key: ignore (tolerant of extended maps in future OTP).
             continue;
         };
-        let v = extract_nonneg_int(&value);
         match key_atom.as_str() {
-            "count" => count = v,
-            "memory" => memory = v,
+            "count" => count = Some(extract_nonneg_int(value, call)?),
+            "memory" => memory = Some(extract_nonneg_int(value, call)?),
             _ => {} // unknown future key; tolerated
         }
     }
@@ -243,12 +244,17 @@ pub fn parse_info_reply(
     })
 }
 
-/// Extract a `u64` from an integer `Term`. Accepts both `SmallInteger` and
-/// `Integer`. Returns `None` for any other shape or for negative integers.
-fn extract_nonneg_int(t: &Term) -> Option<u64> {
+/// Extract a `u64` from an integer `Term`. Accepts `SmallInteger` and
+/// `Integer` (non-negative, fits in u64). Any other shape -- including
+/// `BigInt`, a negative `Integer`, a non-integer term -- surfaces as
+/// `UnexpectedReply` rather than collapsing to `MissingInfoKey`.
+fn extract_nonneg_int(t: Term, call: &'static str) -> Result<u64, PersistentTermError> {
     match t {
-        Term::SmallInteger(n) => Some(u64::from(*n)),
-        Term::Integer(n) => u64::try_from(*n).ok(),
-        _ => None,
+        Term::SmallInteger(n) => Ok(u64::from(n)),
+        Term::Integer(n) if n >= 0 => Ok(u64::try_from(n).expect("non-negative i32 fits u64")),
+        other => Err(PersistentTermError::UnexpectedReply {
+            call,
+            term: Box::new(other),
+        }),
     }
 }
