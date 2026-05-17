@@ -304,10 +304,13 @@ impl Encoder<'_> {
         self.push_u32_be(f.index);
         self.push_u32_be(f.num_free());
         self.write_atom(&f.module);
-        // OldIndex and OldUniq as integer terms (SMALL_INTEGER_EXT if fits,
-        // else INTEGER_EXT).
-        self.write_integer_term(f.old_index);
-        self.write_integer_term(f.old_uniq);
+        // OldIndex and OldUniq: OTP's encoder emits these as make_small
+        // (SMALL_INTEGER_EXT, 0..=255 on the wire). OTP's decoder checks
+        // is_small on the decoded term; any wire value that does not fit in
+        // a small integer is rejected. Emit SMALL_INTEGER_EXT only and
+        // enforce the 0..=255 constraint as an encoder invariant.
+        self.write_small_integer_field(f.old_index, "NewFun.old_index");
+        self.write_small_integer_field(f.old_uniq, "NewFun.old_uniq");
         // Pid as NEW_PID_EXT.
         self.push_u8(TAG_NEW_PID_EXT);
         self.write_atom(f.pid.node());
@@ -321,20 +324,23 @@ impl Encoder<'_> {
 
         // Patch the Size field: total bytes from the start of Size field to
         // the end of the fun, inclusive of the size field itself.
-        let total = (self.out.len() - body_start) as u32;
+        // The NEW_FUN_EXT Size field is u32, so the body is capped at 4 GiB.
+        let total = u32::try_from(self.out.len() - body_start)
+            .expect("NEW_FUN_EXT body exceeds the 4 GiB u32 wire limit");
         let size_bytes = total.to_be_bytes();
         self.out[body_start..body_start + 4].copy_from_slice(&size_bytes);
     }
 
-    /// Emit an integer term as SMALL_INTEGER_EXT when the value fits in 0..=255,
-    /// else INTEGER_EXT. Used for NewFun's OldIndex and OldUniq fields.
-    fn write_integer_term(&mut self, v: i32) {
-        if (0..=255).contains(&v) {
-            self.push_u8(TAG_SMALL_INTEGER_EXT);
-            self.push_u8(v as u8);
-        } else {
-            self.push_u8(TAG_INTEGER_EXT);
-            self.push_i32_be(v);
-        }
+    /// Emit a `NEW_FUN_EXT` field that OTP requires to be `SMALL_INTEGER_EXT`
+    /// (value `0..=255`). Panics if the value is out of range -- such a
+    /// `NewFun` cannot be encoded to bytes that OTP will accept, making this
+    /// an invariant violation.
+    fn write_small_integer_field(&mut self, v: i32, field: &str) {
+        assert!(
+            (0..=255).contains(&v),
+            "{field} must be 0..=255 for a valid NEW_FUN_EXT (got {v})"
+        );
+        self.push_u8(TAG_SMALL_INTEGER_EXT);
+        self.push_u8(v as u8);
     }
 }

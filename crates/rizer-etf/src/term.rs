@@ -207,7 +207,7 @@ impl BitBinary {
     /// empty (empty bitstring: `<<>>`).
     pub fn new(bytes: Vec<u8>, bits_in_last_byte: u8) -> Result<Self, InvalidBitCountError> {
         let valid = if bytes.is_empty() {
-            bits_in_last_byte == 0 || bits_in_last_byte <= 8
+            bits_in_last_byte == 0
         } else {
             (1..=8).contains(&bits_in_last_byte)
         };

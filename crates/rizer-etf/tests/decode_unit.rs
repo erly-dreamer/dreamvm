@@ -1042,3 +1042,94 @@ fn encode_term_chained_three_terms() {
     assert_eq!(t2, terms[1]);
     assert_eq!(t3, terms[2]);
 }
+
+// ---------------------------------------------------------------------------
+// Fix 2: BitBinary::new rejects non-zero bits_in_last_byte for empty buffer
+// ---------------------------------------------------------------------------
+
+#[test]
+fn bit_binary_new_rejects_nonzero_bits_for_empty_buffer() {
+    // bits_in_last_byte must be exactly 0 when bytes is empty.
+    // Values 1..=8 are valid only for non-empty buffers.
+    assert!(
+        rizer_etf::BitBinary::new(vec![], 4).is_err(),
+        "BitBinary::new([], 4) must be rejected"
+    );
+    assert!(
+        rizer_etf::BitBinary::new(vec![], 8).is_err(),
+        "BitBinary::new([], 8) must be rejected"
+    );
+    // bits_in_last_byte == 0 with empty buffer is the empty bitstring.
+    assert!(
+        rizer_etf::BitBinary::new(vec![], 0).is_ok(),
+        "BitBinary::new([], 0) must be accepted"
+    );
+}
+
+#[test]
+fn bit_binary_ext_rejects_nonzero_bits_for_empty_payload() {
+    // Decoder: BIT_BINARY_EXT with len=0 and bits=1 must be rejected.
+    // bits=0 with len=0 is the valid empty-bitstring encoding.
+    let mut v = vec![77]; // BIT_BINARY_EXT
+    v.extend_from_slice(&0u32.to_be_bytes()); // len = 0
+    v.push(1); // bits_in_last_byte = 1 (invalid for empty)
+    assert_eq!(
+        decode_with_prefix(&with_prefix(v)).unwrap_err(),
+        DecodeError::InvalidBitCount(1),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Fix 3: Encoder panics for old_index / old_uniq outside 0..=255
+// ---------------------------------------------------------------------------
+
+#[test]
+#[should_panic(expected = "NewFun.old_index must be 0..=255")]
+fn encode_new_fun_old_index_overflow_panics() {
+    use rizer_etf::{NewFun, encode_with_prefix};
+    use rizer_symbols::Pid;
+    let pid = Pid::new(atom("nonode@nohost"), 0, 0, 1);
+    let fun = NewFun {
+        size: 0,
+        arity: 0,
+        uniq: [0u8; 16],
+        index: 0,
+        module: atom("m"),
+        old_index: 256, // exceeds SMALL_INTEGER_EXT range
+        old_uniq: 0,
+        pid,
+        free_vars: vec![],
+    };
+    let _ = encode_with_prefix(&Term::NewFun(fun));
+}
+
+// ---------------------------------------------------------------------------
+// Fix 4: Decoder returns NewFunPidExpected for a non-Pid term in Pid position
+// ---------------------------------------------------------------------------
+
+#[test]
+fn new_fun_ext_non_pid_in_pid_position() {
+    // Build a NEW_FUN_EXT where the Pid position contains NIL_EXT (tag 106)
+    // instead of a PID term. The decoder must reject this with
+    // DecodeError::NewFunPidExpected, not DecodeError::UnknownTag.
+    let uniq = [0u8; 16];
+    let mut payload: Vec<u8> = Vec::new();
+    payload.push(0u8); // arity
+    payload.extend_from_slice(&uniq);
+    payload.extend_from_slice(&0u32.to_be_bytes()); // index
+    payload.extend_from_slice(&0u32.to_be_bytes()); // num_free
+    payload.extend_from_slice(&[119, 1, b'm']); // module atom "m"
+    payload.extend_from_slice(&[97, 0]); // old_index
+    payload.extend_from_slice(&[97, 0]); // old_uniq
+    payload.push(106); // NIL_EXT (tag 106) in Pid position -- not a Pid
+    let size = (4 + payload.len()) as u32;
+    let mut v = vec![112]; // NEW_FUN_EXT tag
+    v.extend_from_slice(&size.to_be_bytes());
+    v.extend_from_slice(&payload);
+    let err = decode_with_prefix(&with_prefix(v)).unwrap_err();
+    assert_eq!(
+        err,
+        DecodeError::NewFunPidExpected { observed_tag: 106 },
+        "expected NewFunPidExpected(106) for NIL_EXT in Pid position, got {err:?}"
+    );
+}

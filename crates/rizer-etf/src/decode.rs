@@ -345,7 +345,7 @@ impl<'a, 'b> Decoder<'a, 'b> {
                 // OTP rule: bits must be 1..=8 for non-empty payloads; 0 is
                 // valid only when len == 0 (empty bitstring <<>>).
                 let valid = if len == 0 {
-                    bits == 0 || bits <= 8
+                    bits == 0
                 } else {
                     (1..=8).contains(&bits)
                 };
@@ -627,11 +627,24 @@ impl<'a, 'b> Decoder<'a, 'b> {
         let pid_term = self.decode_for_tag(pid_tag, next_depth)?;
         let pid = match pid_term {
             Term::Pid(p) => p,
-            _ => return Err(DecodeError::UnknownTag(pid_tag)),
+            _ => {
+                return Err(DecodeError::NewFunPidExpected {
+                    observed_tag: pid_tag,
+                });
+            }
         };
         let mut free_vars = Vec::with_capacity(num_free as usize);
         for _ in 0..num_free {
             free_vars.push(self.read_term(next_depth)?);
+        }
+        // Guard: the loop iterates exactly num_free times and pushes once per
+        // iteration, so the counts must agree. A mismatch here indicates a
+        // logic bug in the decoder, not a wire error.
+        if free_vars.len() != num_free as usize {
+            return Err(DecodeError::NewFunFreeMismatch {
+                declared: num_free,
+                decoded: free_vars.len(),
+            });
         }
         // num_free is derived from free_vars.len() in the NewFun struct; the
         // wire value is dropped here because free_vars.len() is authoritative.

@@ -67,6 +67,23 @@ pub enum DecodeError {
         /// The out-of-range tix byte.
         tix: u8,
     },
+    /// A `NEW_FUN_EXT` Pid position contained a term that is not a
+    /// Pid. The tag byte decoded to a valid ETF term, but that term
+    /// was not a `Pid` as the format requires.
+    NewFunPidExpected {
+        /// The tag byte observed at the Pid position.
+        observed_tag: u8,
+    },
+    /// A `NEW_FUN_EXT` `num_free` field on the wire did not match the
+    /// number of free variables actually decoded. Indicates a logic
+    /// invariant violation (the loop decoded a different count than
+    /// the declared bound).
+    NewFunFreeMismatch {
+        /// `num_free` as declared on the wire.
+        declared: u32,
+        /// Number of free variables actually decoded.
+        decoded: usize,
+    },
 }
 
 impl fmt::Display for DecodeError {
@@ -108,6 +125,18 @@ impl fmt::Display for DecodeError {
             }
             Self::InvalidAtomCacheRef { tix } => {
                 write!(f, "ATOM_CACHE_REF index {tix} is out of range for attab")
+            }
+            Self::NewFunPidExpected { observed_tag } => {
+                write!(
+                    f,
+                    "NEW_FUN_EXT Pid position contained a non-Pid term (tag {observed_tag})"
+                )
+            }
+            Self::NewFunFreeMismatch { declared, decoded } => {
+                write!(
+                    f,
+                    "NEW_FUN_EXT num_free {declared} != decoded free-var count {decoded}"
+                )
             }
         }
     }
