@@ -337,8 +337,10 @@ crate does not pick these up.
   `poll_alive()`, `into_inner()`), `ConnectOptions` (with
   `default()` and `from_env()` constructors), and
   `EpmdBlockingError` implemented per the surface above. No
-  `unsafe`, no `panic!` on user input, no `unwrap` in
-  non-test code.
+  `unsafe`, no `panic!` on user input, no `unwrap`/`expect`
+  in non-test code except for documented `EpmdRegistration`
+  internal-state invariants (post-`into_inner` use,
+  double-consume).
 - All wire encoding / decoding delegates to `rizer-epmd`. The
   adapter does not duplicate format knowledge; if a
   wire-format question surfaces in a code review here, the

@@ -476,20 +476,46 @@ fn resolve(host: &str, options: &ConnectOptions) -> Result<Vec<SocketAddr>, Epmd
     Ok(filtered)
 }
 
-/// Connect to the first address in `addrs` using `connect_timeout`.
+/// Connect to the first reachable address in `addrs` using `connect_timeout`.
+///
+/// Mirrors `erl_epmd.erl:open/1`: iterate all resolved addresses, return the
+/// first successful connection. On total failure, surface the last error.
+/// This matters on dual-stack hosts where IPv6 is resolved first but
+/// unreachable; iterating lets us fall through to the IPv4 address.
 fn connect_first(
     addrs: &[SocketAddr],
     options: &ConnectOptions,
 ) -> Result<TcpStream, EpmdBlockingError> {
-    let addr = addrs[0];
-    TcpStream::connect_timeout(&addr, options.connect_timeout).map_err(|e| {
-        if is_timeout_error(&e) {
-            EpmdBlockingError::Timeout {
-                stage: TimeoutStage::Connect,
+    debug_assert!(!addrs.is_empty(), "connect_first called with empty addrs");
+    if addrs.is_empty() {
+        // Defensive: resolve() already filters empties, but guard anyway.
+        return Err(EpmdBlockingError::Connect {
+            addr: SocketAddr::from(([0, 0, 0, 0], 0)),
+            source: io::Error::new(
+                io::ErrorKind::AddrNotAvailable,
+                "no addresses to connect to",
+            ),
+        });
+    }
+
+    let mut last_err = None;
+    for &addr in addrs {
+        match TcpStream::connect_timeout(&addr, options.connect_timeout) {
+            Ok(stream) => return Ok(stream),
+            Err(e) => {
+                last_err = Some((addr, e));
             }
-        } else {
-            EpmdBlockingError::Connect { addr, source: e }
         }
+    }
+
+    // Every address failed; translate the last error.
+    let (addr, e) = last_err.expect("addrs non-empty means at least one iteration");
+    Err(if is_timeout_error(&e) {
+        EpmdBlockingError::Timeout {
+            stage: TimeoutStage::Connect,
+        }
+    } else {
+        EpmdBlockingError::Connect { addr, source: e }
     })
 }
 
