@@ -15,7 +15,7 @@
 //!   test stays as the one site exercising `From<SystemInfoError>` for
 //!   the `UnexpectedReply` arm end-to-end through the drive loop.
 
-use rizer_etf::Term;
+use rizer_etf::{BigInt, Sign, Term};
 use rizer_otp_harness::mock::{MockAdapter, atom_term, mock_peer_info, mock_rpc};
 use rizer_rpc::{LocalCaller, Rpc};
 use rizer_symbols::NodeName;
@@ -130,4 +130,26 @@ fn schedulers_online_returns_u32() {
     let mut live = build_live(vec![uint(8)]);
     let n = live.schedulers_online().unwrap();
     assert_eq!(n, 8u32);
+}
+
+/// `schedulers_online()` rejects a reply that is a valid `u64` but exceeds
+/// `u32::MAX`. The BEAM encodes large integers as `BigInt` on the wire; the
+/// codec propagates the value as `SystemInfoValue::UnsignedInteger(u64)`, so
+/// the live wrapper must check the range before casting.
+///
+/// Value encoded: `u32::MAX as u64 + 1 = 4_294_967_296` (little-endian BigInt,
+/// 5 bytes: `[0x00, 0x00, 0x00, 0x00, 0x01]`).
+#[test]
+fn schedulers_online_rejects_value_exceeding_u32_max() {
+    // 4_294_967_296 = 0x1_0000_0000 little-endian: [0x00, 0x00, 0x00, 0x00, 0x01]
+    let large_bigint = Term::BigInt(BigInt {
+        sign: Sign::Positive,
+        digits: vec![0x00, 0x00, 0x00, 0x00, 0x01],
+    });
+    let mut live = build_live(vec![large_bigint]);
+    let err = live.schedulers_online().unwrap_err();
+    assert!(
+        matches!(err, SystemInfoLiveError::DecodeKey { .. }),
+        "expected DecodeKey for out-of-range scheduler count, got {err:?}"
+    );
 }

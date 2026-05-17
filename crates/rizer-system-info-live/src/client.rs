@@ -227,7 +227,13 @@ impl<A: Adapter> SystemInfoLive<A> {
     pub fn schedulers_online(&mut self) -> Result<u32, SystemInfoLiveError> {
         let val = self.system_info(SystemInfoKey::SchedulersOnline)?;
         match val {
-            SystemInfoValue::UnsignedInteger(n) => Ok(n as u32),
+            SystemInfoValue::UnsignedInteger(n) => {
+                u32::try_from(n).map_err(|_| SystemInfoLiveError::DecodeKey {
+                    call: "erlang:system_info",
+                    key: rizer_system_info::ErrorKey::SystemInfo(SystemInfoKey::SchedulersOnline),
+                    got: rizer_system_info::TermDescription::Integer(n as i64),
+                })
+            }
             _other => Err(SystemInfoLiveError::DecodeKey {
                 call: "erlang:system_info",
                 key: rizer_system_info::ErrorKey::SystemInfo(SystemInfoKey::SchedulersOnline),

@@ -15,7 +15,8 @@ use rizer_erldist::DistMessage;
 use rizer_etf::Term;
 use rizer_otp_harness::mock::{MockAdapter, atom_term, mock_peer_info, mock_rpc};
 use rizer_system_info_live::{
-    MemoryType, StatisticsKey, SystemFlag, SystemInfoKey, SystemInfoLive, SystemInfoLiveError,
+    MemoryType, NodeFilter, NodesInfoOptions, StatisticsKey, SystemFlag, SystemInfoKey,
+    SystemInfoLive, SystemInfoLiveError,
 };
 
 fn build_live_with_replies(
@@ -218,4 +219,40 @@ fn channel_close_after_send_surfaces_as_nodedown() {
         matches!(result, Err(SystemInfoLiveError::NodeDown { .. })),
         "expected NodeDown after channel closure, got {result:?}"
     );
+}
+
+/// `nodes_filtered(Visible)` sends one envelope targeting `erlang:nodes`.
+/// Verifies that the request encoding path is exercised and the reply
+/// (an empty node list) is accepted as `Ok`.
+#[test]
+fn nodes_filtered_sends_one_envelope_and_accepts_empty_reply() {
+    let (mut live, sent) = build_live_with_replies(vec![nodes_reply()]);
+    let names = live
+        .nodes_filtered(NodeFilter::Visible)
+        .expect("nodes_filtered");
+    assert!(names.is_empty(), "expected empty list, got {names:?}");
+    let messages = sent.borrow();
+    assert_eq!(messages.len(), 1, "expected one envelope");
+    let (m, f) = extract_call_target(&messages[0]);
+    assert_eq!(m, "erlang");
+    assert_eq!(f, "nodes");
+}
+
+/// `nodes_with_info(Connected, {connection_id: false, node_type: false})`
+/// sends one envelope targeting `erlang:nodes` and accepts an empty reply.
+/// Exercises the request-encoding path and the reply-unwrapping path for
+/// the two-argument BIF variant.
+#[test]
+fn nodes_with_info_sends_one_envelope_and_accepts_empty_reply() {
+    let (mut live, sent) = build_live_with_replies(vec![nodes_reply()]);
+    let opts = NodesInfoOptions::default();
+    let infos = live
+        .nodes_with_info(NodeFilter::Connected, opts)
+        .expect("nodes_with_info");
+    assert!(infos.is_empty(), "expected empty list, got {infos:?}");
+    let messages = sent.borrow();
+    assert_eq!(messages.len(), 1, "expected one envelope");
+    let (m, f) = extract_call_target(&messages[0]);
+    assert_eq!(m, "erlang");
+    assert_eq!(f, "nodes");
 }

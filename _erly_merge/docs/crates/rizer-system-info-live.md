@@ -148,7 +148,9 @@ trigger per ADR 0015.
 
 ## Runtime stance
 
-`!Send` (the underlying `DistConnection` is `!Send`); `!Sync`.
+`Send` but `!Sync` (the underlying `DistConnection` is `Send` but not `Sync`; see
+`rizer-erldist-blocking::DistConnection` doc comment). Single-threaded use is the
+norm; callers needing multi-threaded access must serialise externally.
 
 ## Open questions
 
