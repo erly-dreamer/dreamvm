@@ -271,6 +271,9 @@ impl OtpFixture {
         let epmd = EpmdGuard::start(epmd_port)?;
         let node_name = format!("{}@127.0.0.1", spec.short_name);
 
+        // ERL_EPMD_PORT is read by erlexec.c's add_epmd_port() and injected
+        // as -epmd_port automatically; passing the flag explicitly alongside
+        // the env var is redundant.
         let erl_child = Command::new("erl")
             .env("ERL_EPMD_PORT", epmd_port.to_string())
             .arg("-name")
@@ -285,8 +288,6 @@ impl OtpFixture {
             .arg("-kernel")
             .arg("inet_dist_listen_max")
             .arg(dist_port.to_string())
-            .arg("-epmd_port")
-            .arg(epmd_port.to_string())
             .arg("-eval")
             .arg(&spec.eval)
             .spawn()
@@ -304,7 +305,16 @@ impl OtpFixture {
             return None;
         }
 
-        let peer_node_name = NodeName::parse(&node_name).expect("fixture node name is valid");
+        let peer_node_name = match NodeName::parse(&node_name) {
+            Ok(n) => n,
+            Err(e) => {
+                eprintln!(
+                    "rizer-otp-harness: invalid node name `{node_name}`: {e}; \
+                     check that short_name does not contain `@`; skipping"
+                );
+                return None;
+            }
+        };
         let fixture = Self {
             _node: node_guard,
             _epmd: epmd,
@@ -540,8 +550,17 @@ impl OtpFixture {
 
 /// Poll EPMD on `epmd_port` for `short_name` registration with a
 /// fixed 50ms cadence until either `Found` or `deadline` elapses.
-/// Returns `true` once the node is registered.
+/// Returns `true` once the node is registered, `false` on timeout.
+///
+/// Transient errors (node not yet registered, connection refused
+/// while epmd is still binding, OS-level read/write timeouts) are
+/// retried. Persistent failures (unresolvable host, protocol decode
+/// error, unexpected connection closure) abort the loop immediately
+/// and return `false` after logging; continuing to poll a broken
+/// endpoint wastes the entire readiness budget.
 fn poll_epmd_for_node(epmd_port: u16, short_name: &str, deadline: Duration) -> bool {
+    use rizer_epmd_blocking::EpmdBlockingError;
+
     let opts = rizer_epmd_blocking::ConnectOptions {
         port: epmd_port,
         address: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
@@ -554,7 +573,35 @@ fn poll_epmd_for_node(epmd_port: u16, short_name: &str, deadline: Duration) -> b
     loop {
         match rizer_epmd_blocking::port_please(short_name, "127.0.0.1", &opts) {
             Ok(PortResponse::Found(_)) => return true,
-            Ok(PortResponse::NotFound { .. }) | Err(_) => {}
+            // Node not yet registered -- transient; keep polling.
+            Ok(PortResponse::NotFound { .. }) => {}
+            // TCP connect refused: epmd is still binding its socket.
+            Err(EpmdBlockingError::Connect { source: ref e, .. })
+                if e.kind() == std::io::ErrorKind::ConnectionRefused =>
+            {
+                // transient
+            }
+            // OS-level read/write timeouts: epmd is slow but present.
+            Err(EpmdBlockingError::Timeout { .. }) => {
+                // transient
+            }
+            Err(EpmdBlockingError::Read { ref source })
+            | Err(EpmdBlockingError::Write { ref source })
+                if source.kind() == std::io::ErrorKind::WouldBlock
+                    || source.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                // transient
+            }
+            // Anything else (Resolve, NoAddress, Decode, Closed, …) is
+            // persistent; abort immediately rather than burning the full
+            // readiness budget against a dead endpoint.
+            Err(e) => {
+                eprintln!(
+                    "rizer-otp-harness: persistent EPMD error for `{short_name}`: {e}; \
+                     aborting readiness poll"
+                );
+                return false;
+            }
         }
         if start.elapsed() >= deadline {
             return false;

@@ -216,6 +216,10 @@ pub fn mock_rpc() -> rizer_rpc::Rpc;
 pub fn mock_peer_info() -> rizer_erldist::PeerInfo;
 pub fn atom(s: &str) -> rizer_symbols::Atom;
 pub fn atom_term(s: &str) -> rizer_etf::Term;
+pub fn ok_reply(val: Term) -> Term;
+pub fn proper_list(elems: Vec<Term>) -> Term;
+pub fn charlist(s: &str) -> Term;
+pub fn binary_str(s: &str) -> Term;
 ```
 
 The three constructors back three internal `Mode` enum
