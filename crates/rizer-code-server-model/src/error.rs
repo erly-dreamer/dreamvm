@@ -43,7 +43,7 @@ impl fmt::Display for CodeServerModelError {
             ),
             Self::CurrentEqualsOld { module, version } => write!(
                 f,
-                "module `{module}` has current == old == {:?}; versions must differ",
+                "module `{module}` has current == old == {}; versions must differ",
                 version.0,
             ),
         }
@@ -51,3 +51,26 @@ impl fmt::Display for CodeServerModelError {
 }
 
 impl std::error::Error for CodeServerModelError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::str::FromStr;
+
+    #[test]
+    fn current_equals_old_display_no_stray_quotes() {
+        let err = CodeServerModelError::CurrentEqualsOld {
+            module: Atom::from_str("my_module").unwrap(),
+            version: ModuleVersion("1.2.3".to_string()),
+        };
+        let rendered = err.to_string();
+        assert!(
+            !rendered.contains('"'),
+            "rendered string contains stray quotes: {rendered:?}",
+        );
+        assert!(
+            rendered.contains("1.2.3"),
+            "version missing from: {rendered:?}"
+        );
+    }
+}
