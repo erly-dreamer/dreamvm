@@ -1442,9 +1442,6 @@ fn error_closed_after_into_inner() {
 /// This exercises the `Option::None` fast-path in `DistConnection::send`.
 #[test]
 fn send_after_into_inner_returns_closed() {
-    use rizer_etf::Term;
-    use rizer_symbols::Atom;
-
     let (addr, _handle) = spawn_success_harness();
     let opts = fast_tick_opts(addr);
     let conn = connect_at(addr, &local_identity(), &peer_name(), COOKIE, &opts).expect("connect");

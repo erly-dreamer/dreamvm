@@ -1412,8 +1412,7 @@ fn apply_system_info_value_wrong_variant_is_noop() {
 fn logical_processors_u64_overflow_is_rejected() {
     // u32::MAX + 1 cannot fit in u32 and must not silently wrap.
     let overflow = u32::MAX as u64 + 1;
-    let reply = Term::Integer(overflow as i32); // won't fit, but we need a BigInt for real test
-    // Build a Term that carries the value via BigInt path.
+    // The value cannot fit in i32; build a BigInt instead.
     use rizer_etf::{BigInt, Sign};
     let reply = Term::BigInt(BigInt {
         sign: Sign::Positive,
@@ -1471,9 +1470,9 @@ fn decode_string_charlist_atom_element_is_rejected() {
     // A charlist like [$a, bad_atom, $c] -- the atom element must error, not be dropped.
     let reply = Term::List {
         elements: vec![
-            Term::SmallInteger(b'a' as u8),
+            Term::SmallInteger(b'a'),
             atom_term("bad_atom"),
-            Term::SmallInteger(b'c' as u8),
+            Term::SmallInteger(b'c'),
         ],
         tail: Box::new(Term::Nil),
     };
@@ -1502,10 +1501,7 @@ fn decode_string_charlist_binary_element_is_rejected() {
 fn decode_string_valid_charlist_succeeds() {
     // Sanity: a charlist of valid codepoints still decodes correctly after the fix.
     let reply = Term::List {
-        elements: vec![
-            Term::SmallInteger(b'h' as u8),
-            Term::SmallInteger(b'i' as u8),
-        ],
+        elements: vec![Term::SmallInteger(b'h'), Term::SmallInteger(b'i')],
         tail: Box::new(Term::Nil),
     };
     let val = parse_system_info_reply(reply, SystemInfoKey::OtpRelease, SYSTEM_INFO).unwrap();

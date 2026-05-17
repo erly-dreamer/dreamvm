@@ -39,9 +39,12 @@ fn valid_allocations_reply() -> Term {
 }
 
 fn valid_carriers_reply() -> Term {
+    // histogram_start must lie in [1, 268435456] per
+    // instrument:overview/0 (OTP enforces this since v25); 128 is the
+    // OTP default and matches the allocations fixture.
     Term::Tuple(vec![
         atom_term("ok"),
-        Term::Tuple(vec![Term::SmallInteger(0), Term::Nil]),
+        Term::Tuple(vec![Term::SmallInteger(128), Term::Nil]),
     ])
 }
 
