@@ -222,11 +222,17 @@ variants. `AppupError`, `RelupError`, `ReleaseError` carry no
 **Answer.** Errors carry `Anno` (source position) iff the
 crate's input path includes an Erlang abstract-format parse.
 `rizer-spec` consumes `Vec<Form>` from `rizer-erl-ast` (forms
-carry `Anno`); `rizer-beam-diff::MissingModuleAtom` fires after
-absform parsing of the `Dbgi` chunk (Anno present). The other
-three consume `rizer_etf::Term` directly, and ETF terms have no
-source positions to propagate -- the `.appup` / `.relup` / `.rel`
-text was consumed by `file:consult/1` before reaching us.
+carry `Anno`); `rizer-beam-diff` carries `Anno` on its error
+variants because its later input-path steps parse the `Dbgi`
+chunk's absform. `MissingModuleAtom` itself fires earlier than
+that, during the initial atom-table lookup in `build.rs`, and
+uses `Anno::default()` because no source position is yet
+available -- the crate's error type still carries `Anno` to
+serve the absform-parsing variants that fire later. The other
+three crates consume `rizer_etf::Term` directly, and ETF terms
+have no source positions to propagate -- the `.appup` /
+`.relup` / `.rel` text was consumed by `file:consult/1` before
+reaching us.
 
 When `rizer-erl-term` lands and the three crates gain
 `from_source_bytes`, they will gain optional source-position

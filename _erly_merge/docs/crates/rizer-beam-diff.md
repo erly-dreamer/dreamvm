@@ -8,16 +8,24 @@ Layer: 3 (see xtask layer map; depends on `rizer-symbols`,
 
 ## What this crate is
 
-A structural diff over two compiled BEAM modules. Input is a
-pair of `rizer_beam_format::ParsedBeam` (or owned equivalents);
-output is a `ModuleDiff` value enumerating what changed across
-exports, imports, attributes, behaviours, callbacks, compile
-info, and the absform-derived surface (when `Dbgi` is present
-on both sides). The crate decides nothing about whether a
-change is *safe* for hot code reload -- that is
-`rizer-hcr-safety`'s job at a higher tier; it only surfaces the
-*shape* of the change, deduplicated and normalised, so consumers
-do not redo per-chunk sifting work.
+A structural diff over two compiled BEAM modules. The crate
+exposes two entry points working in series:
+
+1. `from_parsed_beam(&ParsedBeam) -> Result<CompiledModule, _>`
+   projects a single `rizer_beam_format::ParsedBeam` into a
+   typed `CompiledModule` (exports, imports, attributes,
+   compile info, and the absform-derived surface when `Dbgi`
+   is present). This is the side that can fail, with errors
+   carrying an `Anno` once absform parsing begins.
+2. `diff_modules(&CompiledModule, &CompiledModule) -> ModuleDiff`
+   takes two typed values and is total; it returns a `ModuleDiff`
+   enumerating what changed across each axis.
+
+The crate decides nothing about whether a change is *safe* for
+hot code reload -- that is `rizer-hcr-safety`'s job at a higher
+tier; it only surfaces the *shape* of the change, deduplicated
+and normalised, so consumers do not redo per-chunk sifting
+work.
 
 This is the second crate of phase 6 (HCR safety primitives). The
 forcing function is `rizer-hcr-safety` (phase 7), which consumes
@@ -324,7 +332,8 @@ practice but typed instead of panicked.
   `cargo xtask gen-beam-diff-fixtures` automation lands when
   consumer demand surfaces (see Open questions).
 - Property test: `diff_modules(m, m)` is empty for any
-  `CompiledModule m` constructible from a real fixture.
+  `CompiledModule m` produced by the synthetic
+  `compiled_module_strategy()` generator.
 - `BeamDiffError` reachable on at least one constructed-input
   test case (missing module atom).
 - Layer 3 entry in `crates/xtask/src/main.rs::layer_map`. All
@@ -365,17 +374,21 @@ user diffing their own modules.
   variant fires. ASCII fixtures.
 - **Real-fixture diff tests.** Decode committed BEAM pairs
   via `rizer-beam-format`, run `from_parsed_beam` on each side,
-  call `diff_modules`, assert structural digest matches the
-  committed expected digest. Digest format: a small JSON-or-TOML
-  fingerprint summarising counts per axis (`exports.added: 0,
-  exports.removed: 1, ...`), regenerable via `cargo xtask
-  gen-beam-diff-fixtures`.
+  call `diff_modules`, and assert directly on `ModuleDiff`
+  fields (e.g. `d.exports.added` contains the expected
+  `FunRef`). A digest-style fingerprint plus a
+  `cargo xtask gen-beam-diff-fixtures` automation is a
+  potential future direction once the corpus grows; neither
+  exists today.
 - **Property tests.** Idempotence: `diff_modules(m, m)` is
-  empty for any real-fixture-derived `m`. Symmetry inversion:
-  `diff_modules(a, b).exports.added ==
-  diff_modules(b, a).exports.removed` (and likewise for
-  removed). Small `proptest` generator over `CompiledModule`
-  shapes covers these.
+  empty for any `m` produced by `compiled_module_strategy()`,
+  a small `proptest` generator that constructs
+  `CompiledModule` values directly (no BEAM bytes). A
+  symmetry-inversion property
+  (`diff_modules(a, b).exports.added ==
+  diff_modules(b, a).exports.removed`, and likewise for
+  removed and per-axis) is a follow-up; not implemented at
+  v0.1.
 - **No fuzz target.** Input space is bounded by the upstream
   parsers, which already have fuzz coverage at their layer.
   Adding a fuzz target here would re-test the same surface.
