@@ -1,7 +1,7 @@
 //! Frame parser, item classifier, and streaming iterator.
 //!
-//! The framing is defined by `cover.erl::write/2` (lines 2952-2962
-//! in `lib/tools/src/cover.erl`):
+//! The framing is defined by `cover.erl::write/2`
+//! in `lib/tools/src/cover.erl`:
 //!
 //! ```text
 //! Bin = term_to_binary(Element, [compressed]),
@@ -14,7 +14,7 @@
 //! end.
 //! ```
 //!
-//! The reader (`get_term/1`, lines 2990-3003) inverts this:
+//! The reader (`get_term/1`) inverts this:
 //!
 //! ```text
 //! 1. Read 1 byte = Size1.
