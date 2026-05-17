@@ -119,6 +119,54 @@ pub enum SystemInfoKey {
 }
 
 impl SystemInfoKey {
+    /// All v0.1-supported keys, in a stable order.
+    ///
+    /// This is the authoritative source for "every `system_info` key
+    /// the codec knows about". Consumers wanting to query the full
+    /// surface delegate here so that adding a new variant flows
+    /// through automatically.
+    pub const ALL: &'static [SystemInfoKey] = &[
+        Self::SystemVersion,
+        Self::OtpRelease,
+        Self::Version,
+        Self::SystemArchitecture,
+        Self::Machine,
+        Self::DriverVersion,
+        Self::NifVersion,
+        Self::EmuFlavor,
+        Self::EmuType,
+        Self::BuildType,
+        Self::ProcessCount,
+        Self::ProcessLimit,
+        Self::PortCount,
+        Self::PortLimit,
+        Self::AtomCount,
+        Self::AtomLimit,
+        Self::EtsCount,
+        Self::EtsLimit,
+        Self::Schedulers,
+        Self::SchedulersOnline,
+        Self::LogicalProcessors,
+        Self::LogicalProcessorsOnline,
+        Self::LogicalProcessorsAvailable,
+        Self::DirtyCpuSchedulers,
+        Self::DirtyCpuSchedulersOnline,
+        Self::DirtyIoSchedulers,
+        Self::SmpSupport,
+        Self::Wordsize,
+        Self::HeapSizes,
+        Self::Creation,
+        Self::StartTime,
+        Self::EndTime,
+        Self::TimeCorrection,
+        Self::TimeOffset,
+        Self::TimeWarpMode,
+        Self::AsyncDist,
+        Self::KernelPoll,
+        Self::DebugCompiled,
+        Self::ThreadPoolSize,
+    ];
+
     /// The atom name OTP expects for this key.
     pub fn atom_name(self) -> &'static str {
         match self {
