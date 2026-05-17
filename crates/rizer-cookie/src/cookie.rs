@@ -134,12 +134,15 @@ pub fn read_from_path(path: &Path) -> Result<Cookie, CookieError> {
 /// matching `auth.erl`'s `make_info/1`. If the parent directory does
 /// not exist, [`CookieError::Io`] is returned.
 ///
-/// If the file already exists (created by another process between the
-/// `read_default` attempt and `create_at_path`), the winner's file is
-/// returned by a second `read_default` call. There is a small TOCTOU
-/// window here; the BEAM's auth server has the same window, and the
-/// mitigation is the same: the cookie file belongs to the owner who can
-/// already do worse if they can swap files under us.
+/// `create_at_path` uses `std::fs::write`, which truncates and
+/// overwrites any existing file. If another process created the
+/// file in the TOCTOU window between the initial `read_default`
+/// and `create_at_path`, our write wins and the subsequent
+/// `read_default` returns the cookie we just wrote (not the
+/// other process's). OTP's `auth:read_cookie/0` has the same
+/// window, and the mitigation is the same: the cookie file
+/// belongs to the owner who can already do worse if they can
+/// swap files under us.
 pub fn ensure_default() -> Result<Cookie, CookieError> {
     match read_default() {
         Ok(cookie) => return Ok(cookie),

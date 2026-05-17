@@ -15,9 +15,10 @@ pub enum CookieError {
         /// Underlying IO error.
         source: io::Error,
     },
-    /// File exists but is not a regular file (symlink-to-directory,
-    /// FIFO, etc.). Mirrors OTP's `check_attributes` regular-file
-    /// guard.
+    /// File exists but is not a regular file (any symlink, FIFO,
+    /// directory, etc. -- `FileKind::Symlink` covers all symlinks,
+    /// not only those pointing at directories). Mirrors OTP's
+    /// `check_attributes` regular-file guard.
     NotRegularFile {
         /// What kind of non-regular file was found.
         kind: FileKind,

@@ -59,9 +59,11 @@ from the type):
 - `NotFound` -- cookie file did not exist (`io::ErrorKind::NotFound`).
 - `Io { source: io::Error }` -- any other filesystem error opening,
   reading, writing, or changing permissions on the file.
-- `NotRegularFile { kind: FileKind }` -- file exists but is a
-  symlink-to-directory, FIFO, etc. Mirrors OTP's
-  `check_attributes` regular-file check.
+- `NotRegularFile { kind: FileKind }` -- file exists but is not
+  a regular file (any symlink, FIFO, directory, ...).
+  `FileKind::Symlink` covers every symlink, not only those
+  pointing at directories. Mirrors OTP's `check_attributes`
+  regular-file check.
 - `BadPermissions { mode: u32 }` -- on Unix, `mode & 0o077 != 0`.
   Group or other access bits are set, which OTP refuses.
   Windows skips this variant per OTP's `os:type()` branch in
