@@ -152,9 +152,13 @@ em-dashes. Atom quoting routes through
 the per-variant struct types reuses helpers from `rizer-appup`
 per the same-layer dep (ADR 0009).
 
-The structural-equivalence-after-re-parse property is the
-testable contract -- byte-for-byte equality with OTP's
-`io:format` output is not.
+Structural equivalence after re-parse is the testable contract
+for terms composed of atoms, integers, floats, lists, tuples,
+and binaries -- byte-for-byte equality with OTP's `io:format`
+output is not. Exotic `Term` variants (Pid, Port, Reference,
+Map, BitBinary, Export, NewFun) have no source-level Erlang
+literal form; `print_relup` and `print_low_level_instruction`
+return `Err(PrintError)` rather than emit invalid output.
 
 ### `RelupError`
 
@@ -181,6 +185,20 @@ pub enum ToplevelDetail {
 
 pub enum VersionSide { Up, Down }
 ```
+
+### `PrintError`
+
+```text
+pub struct PrintError {
+    pub type_name: &'static str,
+}
+```
+
+Returned by `print_relup` and `print_low_level_instruction` when a
+`Term` field contains a variant with no source-level Erlang literal
+form (Pid, Port, Reference, Map, BitBinary, Export, NewFun).
+The `type_name` field carries the lowercase variant name as emitted
+by `term_type_name` (e.g. `"pid"`, `"map"`, `"reference"`).
 
 `MalformedScriptEntry` covers a script-list element that is not
 a 3-tuple `{FromVsn, Descr, Instructions}` (this is the only
@@ -262,10 +280,14 @@ Errors carry no `Anno` -- relup terms have no source positions.
   Ok(original)` for every `LowLevelInstruction` variant.
   Print correctness is exercised by per-variant unit tests
   asserting the printed form is structurally what we expect.
-  The full print-then-parse loop is now tractable via
-  `from_source_bytes(print_low_level_instruction(...))`
-  (rizer-erl-term has shipped) and is a small follow-on
-  enhancement.
+  The full print-then-parse loop is tractable via
+  `from_source_bytes(print_low_level_instruction(...).unwrap())`
+  for instructions containing only printable Term variants
+  (atoms, integers, floats, lists, tuples, binaries).
+  Exotic Term variants (Pid, Port, Reference, Map, BitBinary,
+  Export, NewFun) surface `Err(PrintError)` -- deferred with
+  engineering reason: no source-level Erlang literal form
+  exists for these types.
 - Real-fixture corpus: at minimum two hand-crafted `.relup`
   files committed under `crates/rizer-relup/tests/fixtures/`:
   - one minimal relup (a single `restart_new_emulator` script,

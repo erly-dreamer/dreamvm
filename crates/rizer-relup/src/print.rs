@@ -6,12 +6,16 @@
 //! For `code_change`, emits the shortest equivalent form: the 2-tuple form
 //! (mode omitted) when mode is the default `up`, the 3-tuple form otherwise.
 //!
-//! Contract: structural equivalence after re-parse, not byte-for-byte
-//! equality with any hypothetical OTP printer.
+//! Contract: structural equivalence after re-parse for terms composed of
+//! atoms, integers, floats, lists, tuples, and binaries. Exotic `Term`
+//! variants (Pid, Port, Reference, Map, BitBinary, Export, NewFun) have no
+//! source-level Erlang literal form; attempting to print them surfaces a
+//! [`crate::PrintError`].
 
 use rizer_etf::Term;
 use rizer_symbols::Atom;
 
+use crate::error::PrintError;
 use crate::types::{
     CodeChangeMode, LoadLowInstruction, LowLevelInstruction, PurgeKind, Relup,
     RemoveLowInstruction, SuspendTarget, SuspendTimeout, SyncNodesSource, VersionedScript,
@@ -26,45 +30,54 @@ use crate::types::{
 /// The output is a single Erlang term
 /// `{Vsn, [{UpFromVsn, Descr, Instructions}], [{DownToVsn, Descr, Instructions}]}`
 /// terminated by a period, suitable for writing to a `.relup` file.
-pub fn print_relup(relup: &Relup) -> String {
+///
+/// Returns [`PrintError`] if any [`Term`] field (such as `Descr` or a
+/// `code_change` extra) contains a variant without a source-level Erlang
+/// literal form (e.g. Pid, Port, Reference, Map, BitBinary, Export, NewFun).
+pub fn print_relup(relup: &Relup) -> Result<String, PrintError> {
     let mut out = String::new();
     out.push('{');
     push_version_string(&mut out, &relup.current_vsn.0);
     out.push_str(",\n [");
-    push_script_list(&mut out, &relup.upgrades);
+    push_script_list(&mut out, &relup.upgrades)?;
     out.push_str("],\n [");
-    push_script_list(&mut out, &relup.downgrades);
+    push_script_list(&mut out, &relup.downgrades)?;
     out.push_str("]}.");
-    out
+    Ok(out)
 }
 
 /// Pretty-print a single [`LowLevelInstruction`] as a source-level Erlang term.
-pub fn print_low_level_instruction(instr: &LowLevelInstruction) -> String {
+///
+/// Returns [`PrintError`] if any [`Term`] within the instruction (such as
+/// a `code_change` extra or `sync_nodes` id) contains a variant without a
+/// source-level Erlang literal form.
+pub fn print_low_level_instruction(instr: &LowLevelInstruction) -> Result<String, PrintError> {
     let mut out = String::new();
-    push_instruction(&mut out, instr);
-    out
+    push_instruction(&mut out, instr)?;
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
 // Script lists
 // ---------------------------------------------------------------------------
 
-fn push_script_list(out: &mut String, list: &[VersionedScript]) {
+fn push_script_list(out: &mut String, list: &[VersionedScript]) -> Result<(), PrintError> {
     let mut first = true;
     for entry in list {
         if !first {
             out.push_str(",\n  ");
         }
         first = false;
-        push_script_entry(out, entry);
+        push_script_entry(out, entry)?;
     }
+    Ok(())
 }
 
-fn push_script_entry(out: &mut String, entry: &VersionedScript) {
+fn push_script_entry(out: &mut String, entry: &VersionedScript) -> Result<(), PrintError> {
     out.push('{');
     push_version_string(out, &entry.from_or_to.0);
     out.push_str(", ");
-    push_term(out, &entry.descr);
+    push_term(out, &entry.descr)?;
     out.push_str(", [");
     let mut first = true;
     for instr in &entry.instructions {
@@ -72,9 +85,10 @@ fn push_script_entry(out: &mut String, entry: &VersionedScript) {
             out.push_str(",\n    ");
         }
         first = false;
-        push_instruction(out, instr);
+        push_instruction(out, instr)?;
     }
     out.push_str("]}");
+    Ok(())
 }
 
 fn push_version_string(out: &mut String, s: &str) {
@@ -96,7 +110,7 @@ fn push_version_string(out: &mut String, s: &str) {
 // Instructions
 // ---------------------------------------------------------------------------
 
-fn push_instruction(out: &mut String, instr: &LowLevelInstruction) {
+fn push_instruction(out: &mut String, instr: &LowLevelInstruction) -> Result<(), PrintError> {
     match instr {
         LowLevelInstruction::LoadObjectCode {
             application,
@@ -125,7 +139,9 @@ fn push_instruction(out: &mut String, instr: &LowLevelInstruction) {
             push_atom_list_inner(out, mods);
             out.push_str("]}");
         }
-        LowLevelInstruction::CodeChange { mode, targets } => push_code_change(out, *mode, targets),
+        LowLevelInstruction::CodeChange { mode, targets } => {
+            push_code_change(out, *mode, targets)?;
+        }
         LowLevelInstruction::Stop(mods) => {
             out.push_str("{stop, [");
             push_atom_list_inner(out, mods);
@@ -136,7 +152,7 @@ fn push_instruction(out: &mut String, instr: &LowLevelInstruction) {
             push_atom_list_inner(out, mods);
             out.push_str("]}");
         }
-        LowLevelInstruction::SyncNodes { id, nodes } => push_sync_nodes(out, id, nodes),
+        LowLevelInstruction::SyncNodes { id, nodes } => push_sync_nodes(out, id, nodes)?,
         LowLevelInstruction::Apply {
             module,
             function,
@@ -147,12 +163,13 @@ fn push_instruction(out: &mut String, instr: &LowLevelInstruction) {
             out.push_str(", ");
             push_atom(out, function);
             out.push_str(", [");
-            push_term_list_inner(out, args);
+            push_term_list_inner(out, args)?;
             out.push_str("]}}");
         }
         LowLevelInstruction::RestartNewEmulator => out.push_str("restart_new_emulator"),
         LowLevelInstruction::RestartEmulator => out.push_str("restart_emulator"),
     }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -209,7 +226,11 @@ fn push_suspend(out: &mut String, targets: &[SuspendTarget]) {
 // code_change -- shortest-equivalent-form emission
 // ---------------------------------------------------------------------------
 
-fn push_code_change(out: &mut String, mode: CodeChangeMode, targets: &[(Atom, Term)]) {
+fn push_code_change(
+    out: &mut String,
+    mode: CodeChangeMode,
+    targets: &[(Atom, Term)],
+) -> Result<(), PrintError> {
     if mode == CodeChangeMode::Up {
         // Shortest form: omit mode when it is the default `up`.
         out.push_str("{code_change, [");
@@ -225,19 +246,20 @@ fn push_code_change(out: &mut String, mode: CodeChangeMode, targets: &[(Atom, Te
         out.push('{');
         push_atom(out, module);
         out.push_str(", ");
-        push_term(out, extra);
+        push_term(out, extra)?;
         out.push('}');
     }
     out.push_str("]}");
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
 // sync_nodes
 // ---------------------------------------------------------------------------
 
-fn push_sync_nodes(out: &mut String, id: &Term, nodes: &SyncNodesSource) {
+fn push_sync_nodes(out: &mut String, id: &Term, nodes: &SyncNodesSource) -> Result<(), PrintError> {
     out.push_str("{sync_nodes, ");
-    push_term(out, id);
+    push_term(out, id)?;
     out.push_str(", ");
     match nodes {
         SyncNodesSource::Explicit(list) => {
@@ -255,11 +277,12 @@ fn push_sync_nodes(out: &mut String, id: &Term, nodes: &SyncNodesSource) {
             out.push_str(", ");
             push_atom(out, function);
             out.push_str(", [");
-            push_term_list_inner(out, args);
+            push_term_list_inner(out, args)?;
             out.push_str("]}");
         }
     }
     out.push('}');
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -306,15 +329,16 @@ fn push_atom_list_inner(out: &mut String, atoms: &[Atom]) {
     }
 }
 
-fn push_term_list_inner(out: &mut String, terms: &[Term]) {
+fn push_term_list_inner(out: &mut String, terms: &[Term]) -> Result<(), PrintError> {
     let mut first = true;
     for term in terms {
         if !first {
             out.push_str(", ");
         }
         first = false;
-        push_term(out, term);
+        push_term(out, term)?;
     }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -324,7 +348,7 @@ fn push_term_list_inner(out: &mut String, terms: &[Term]) {
 // Mirrors rizer_appup::print::push_term.
 // ---------------------------------------------------------------------------
 
-fn push_term(out: &mut String, term: &Term) {
+fn push_term(out: &mut String, term: &Term) -> Result<(), PrintError> {
     match term {
         Term::Atom(a) => push_atom(out, a),
         Term::SmallInteger(n) => out.push_str(&n.to_string()),
@@ -350,11 +374,11 @@ fn push_term(out: &mut String, term: &Term) {
                     out.push_str(", ");
                 }
                 first = false;
-                push_term(out, elem);
+                push_term(out, elem)?;
             }
             if !matches!(tail.as_ref(), Term::Nil) {
                 out.push_str(" | ");
-                push_term(out, tail);
+                push_term(out, tail)?;
             }
             out.push(']');
         }
@@ -366,7 +390,7 @@ fn push_term(out: &mut String, term: &Term) {
                     out.push_str(", ");
                 }
                 first = false;
-                push_term(out, elem);
+                push_term(out, elem)?;
             }
             out.push('}');
         }
@@ -386,9 +410,10 @@ fn push_term(out: &mut String, term: &Term) {
             out.push_str("\">>");
         }
         other => {
-            out.push_str("<non-printable:");
-            out.push_str(crate::parse::term_type_name(other));
-            out.push('>');
+            return Err(PrintError {
+                type_name: crate::parse::term_type_name(other),
+            });
         }
     }
+    Ok(())
 }

@@ -501,6 +501,68 @@ fn test_etf_shape_mismatch_integer_instruction() {
 fn test_print_low_level_instruction_sanity() {
     use rizer_relup::print_low_level_instruction;
     let instr = LowLevelInstruction::RestartNewEmulator;
-    let s = print_low_level_instruction(&instr);
+    let s = print_low_level_instruction(&instr).expect("RestartNewEmulator is always printable");
     assert_eq!(s, "restart_new_emulator");
+}
+
+// ---------------------------------------------------------------------------
+// PrintError -- exotic Term variants in Descr / Extra surface a typed error
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_print_relup_exotic_descr_surfaces_print_error() {
+    use rizer_etf::Term;
+    use rizer_relup::{PrintError, Relup, Version, VersionedScript, print_relup};
+    use rizer_symbols::Pid;
+
+    // Construct a Pid term -- this has no source-level Erlang literal form.
+    let node_atom = Atom::from_utf8(b"nonode@nohost").unwrap();
+    let pid_term = Term::Pid(Pid::new(node_atom, 1, 0, 0));
+
+    let relup = Relup {
+        current_vsn: Version("1.0".to_string()),
+        upgrades: vec![VersionedScript {
+            from_or_to: Version("0.9".to_string()),
+            descr: pid_term,
+            instructions: vec![],
+        }],
+        downgrades: vec![],
+    };
+
+    let result = print_relup(&relup);
+    assert!(
+        result.is_err(),
+        "expected PrintError for Pid descr, got Ok: {:?}",
+        result.ok()
+    );
+    let err: PrintError = result.unwrap_err();
+    assert_eq!(err.type_name, "pid");
+}
+
+#[test]
+fn test_print_code_change_exotic_extra_surfaces_print_error() {
+    use rizer_etf::Term;
+    use rizer_relup::{
+        CodeChangeMode, LowLevelInstruction, PrintError, print_low_level_instruction,
+    };
+    use rizer_symbols::Atom;
+
+    let mod_a = Atom::from_utf8(b"mod_a").unwrap();
+
+    // Map has no source-level Erlang literal form.
+    let map_extra = Term::Map(vec![]);
+
+    let instr = LowLevelInstruction::CodeChange {
+        mode: CodeChangeMode::Up,
+        targets: vec![(mod_a, map_extra)],
+    };
+
+    let result = print_low_level_instruction(&instr);
+    assert!(
+        result.is_err(),
+        "expected PrintError for Map extra, got Ok: {:?}",
+        result.ok()
+    );
+    let err: PrintError = result.unwrap_err();
+    assert_eq!(err.type_name, "map");
 }

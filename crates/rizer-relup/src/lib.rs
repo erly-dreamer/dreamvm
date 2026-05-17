@@ -55,7 +55,7 @@ mod types;
 
 pub mod error;
 
-pub use error::{RelupError, ToplevelDetail, VersionSide};
+pub use error::{PrintError, RelupError, ToplevelDetail, VersionSide};
 pub use print::{print_low_level_instruction, print_relup};
 pub use types::{LowLevelInstruction, Relup, Version, VersionedScript};
 

@@ -5,8 +5,8 @@
 
 use thiserror::Error;
 
-/// Error returned by [`crate::from_term`] when the input term does not
-/// conform to the `.relup` grammar.
+/// Error returned by [`crate::from_term`] and [`crate::from_source_bytes`]
+/// when the input term does not conform to the `.relup` grammar.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum RelupError {
     /// The top-level term is not a 3-tuple `{Vsn, Upgrades, Downgrades}`.
@@ -146,6 +146,22 @@ impl std::fmt::Display for ToplevelDetail {
             }
         }
     }
+}
+
+/// Error returned by [`crate::print_relup`] and
+/// [`crate::print_low_level_instruction`] when the value contains a
+/// [`rizer_etf::Term`] variant that cannot be rendered as valid Erlang
+/// source syntax.
+///
+/// The structural-equivalence contract holds for terms composed of atoms,
+/// integers, floats, lists, tuples, and binaries. Exotic variants (Pid,
+/// Port, Reference, Map, BitBinary, Export, NewFun) have no source-level
+/// Erlang literal form and produce this error.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("term variant cannot be printed as Erlang source: {type_name}")]
+pub struct PrintError {
+    /// The name of the `rizer_etf::Term` variant that could not be printed.
+    pub type_name: &'static str,
 }
 
 /// Which direction of the relup a version or script entry error occurred in.

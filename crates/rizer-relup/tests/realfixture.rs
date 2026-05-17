@@ -61,7 +61,8 @@ fn test_all_fixtures_parse_and_print() {
         let relup = from_term(&term)
             .unwrap_or_else(|e| panic!("from_term failed for {:?}: {e}", entry.description));
 
-        let printed = print_relup(&relup);
+        let printed = print_relup(&relup)
+            .unwrap_or_else(|e| panic!("print_relup failed for {:?}: {e}", entry.description));
         assert!(
             !printed.is_empty(),
             "print_relup returned empty string for {:?}",

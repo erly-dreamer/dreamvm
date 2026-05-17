@@ -352,8 +352,8 @@ proptest! {
             "round-trip failed: parsed {parsed:?} != original {instr:?}"
         );
 
-        // Step 5: verify print_low_level_instruction does not panic.
-        let _ = print_low_level_instruction(&instr);
+        // Step 5: verify print_low_level_instruction succeeds (no exotic terms in arb_low_level_instruction).
+        let _ = print_low_level_instruction(&instr).expect("arb instruction is always printable");
     }
 }
 
@@ -368,7 +368,8 @@ fn test_print_bare_atoms() {
         LowLevelInstruction::RestartNewEmulator,
         LowLevelInstruction::RestartEmulator,
     ] {
-        let printed = print_low_level_instruction(instr);
+        let printed =
+            print_low_level_instruction(instr).expect("bare-atom instruction is always printable");
         assert!(!printed.is_empty());
         assert!(
             printed.is_ascii(),
@@ -376,15 +377,15 @@ fn test_print_bare_atoms() {
         );
     }
     assert_eq!(
-        print_low_level_instruction(&LowLevelInstruction::PointOfNoReturn),
+        print_low_level_instruction(&LowLevelInstruction::PointOfNoReturn).unwrap(),
         "point_of_no_return"
     );
     assert_eq!(
-        print_low_level_instruction(&LowLevelInstruction::RestartNewEmulator),
+        print_low_level_instruction(&LowLevelInstruction::RestartNewEmulator).unwrap(),
         "restart_new_emulator"
     );
     assert_eq!(
-        print_low_level_instruction(&LowLevelInstruction::RestartEmulator),
+        print_low_level_instruction(&LowLevelInstruction::RestartEmulator).unwrap(),
         "restart_emulator"
     );
 }
@@ -404,7 +405,7 @@ fn test_print_relup_structure() {
         downgrades: vec![],
     };
 
-    let printed = print_relup(&relup);
+    let printed = print_relup(&relup).expect("Term::Nil descr is always printable");
     assert!(printed.starts_with('{'), "expected {{, got: {printed}");
     assert!(
         printed.ends_with('.'),
@@ -429,7 +430,7 @@ fn test_code_change_shortest_form() {
         mode: CodeChangeMode::Up,
         targets: vec![(mod_a.clone(), atom_term("state"))],
     };
-    let printed = print_low_level_instruction(&up_instr);
+    let printed = print_low_level_instruction(&up_instr).expect("atom extra is always printable");
     assert!(
         printed.starts_with("{code_change, ["),
         "up mode should use 2-tuple form, got: {printed}"
@@ -444,7 +445,8 @@ fn test_code_change_shortest_form() {
         mode: CodeChangeMode::Down,
         targets: vec![(mod_a.clone(), atom_term("old_state"))],
     };
-    let printed_down = print_low_level_instruction(&down_instr);
+    let printed_down =
+        print_low_level_instruction(&down_instr).expect("atom extra is always printable");
     assert!(
         printed_down.contains("down"),
         "down mode should be explicit, got: {printed_down}"
