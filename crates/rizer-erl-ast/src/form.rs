@@ -132,7 +132,9 @@ pub enum Form {
     },
     /// `erl_parse`'s `{eof, Location}`. Dbgi-stored form lists never
     /// contain it; surfaced for completeness so a `Form` round-tripped
-    /// through `parse_form` is total over the absform vocabulary.
+    /// through `parse_form` is total over the absform vocabulary except
+    /// for `Eof`, which is a parser sentinel and is not re-emitted by
+    /// `print_form`.
     Eof {
         /// Source position.
         anno: Anno,

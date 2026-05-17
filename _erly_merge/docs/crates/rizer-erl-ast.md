@@ -341,6 +341,16 @@ binaries) so error messages do not embed an entire decoded term.
 - `BadIntegerWidth { source: TryFromIntError, context: &'static
   str }` -- a value claiming to fit a narrower width didn't
   (arity overflow, line number out of range).
+- `IntegerOverflow { context: &'static str }` -- negation of an
+  integer literal overflowed (e.g. negating `i64::MIN` in a
+  type expression).
+- `CodepointOutOfRange` -- an integer value used as a string
+  codepoint exceeded `u32` range.
+- `InvalidCodepoint { value: u32 }` -- an integer value in a
+  string's codepoint list is not a valid Unicode scalar (e.g. a
+  UTF-16 surrogate or a value above `0x10FFFF`). Erlang permits
+  arbitrary non-negative integers in string literals; converting
+  to a Rust `String` requires valid Unicode codepoints.
 - `ModuleAttributeMissing` -- `-module/1` not present in the
   form list. v0.1 treats this as fatal.
 - `DuplicateModuleAttribute` -- two `-module` attributes. OTP's
@@ -432,21 +442,23 @@ deferred for a concrete engineering reason.
   decision (open question 1); designing both together is
   honest pre-implementation work. Lands when the AST ownership
   question is resolved.
-- **Compile-time integer expressions in type-range bounds.**
+- **Binary compile-time integer expressions in type-range bounds.**
   In-domain: the `absform.md` grammar's
   `af_singleton_integer_type` (per
   `lib/stdlib/src/erl_parse.yrl:1273-1276`) explicitly admits
   `af_unary_op(af_singleton_integer_type())` and
   `af_binary_op(af_singleton_integer_type())` in any
-  type-position integer slot, including range bounds. Real
-  OTP stdlib code reaches this -- e.g.
-  `lib/stdlib/src/rand.erl`'s `-type uint64() :: 0..?MASK(64).`
-  expands at compile time to `0..(1 bsl 64) - 1`, which
-  surfaces in the Dbgi term as a `{op, _, '-', {op, _, 'bsl',
-  ...}, {integer, _, 1}}` shape. v0.1 surfaces this as
-  `ParseError::UnknownTypeTag` because the grammar branch is
-  not yet implemented. Engineering reason for deferral:
-  requires either a typed `TypeBinaryOp` /
+  type-position integer slot, including range bounds. Unary
+  negation (`{op, _, '-', {integer, _, N}}`) is fully supported
+  and folds to `TypeExpr::Integer { -N }`. Binary ops (e.g.
+  `1 bsl 64`) are deferred: real OTP stdlib code reaches this
+  -- e.g. `lib/stdlib/src/rand.erl`'s
+  `-type uint64() :: 0..?MASK(64).` expands to
+  `0..(1 bsl 64) - 1` in Dbgi as `{op, _, '-', {op, _, 'bsl',
+  ...}, {integer, _, 1}}`. Binary ops surface as
+  `ParseError::UnknownTypeTag` (reporting the op atom) because
+  the grammar branch is not yet implemented. Engineering reason
+  for deferral: requires either a typed `TypeBinaryOp` /
   `TypeUnaryOp` variant on `TypeExpr` mirroring the
   expression-level `BinOp` / `UnaryOp`, or a constant-folder
   for the closed set of pure operators the grammar admits
