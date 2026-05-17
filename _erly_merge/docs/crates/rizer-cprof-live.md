@@ -186,9 +186,17 @@ pub enum CprofLiveError {
 
 1. **`sample` drives a complete start-sleep-analyse-stop sequence.**
    The remote BIF breakpoints are removed regardless of whether
-   analyse succeeds: `stop` is attempted even when `analyse` returns
-   an error. The first failure is returned; if both analyse and
-   stop fail, the analyse error takes priority.
+   analyse succeeds: `stop` is attempted in both branches.
+   - *Analyse fails:* the analyse error is returned; `stop` is
+     still attempted; any `stop` error is silently discarded.
+   - *Analyse succeeds but `stop` fails:* the analyse result is
+     returned; the `stop` error is silently discarded, leaving
+     the consumer unaware that breakpoints remain on the remote.
+   - *Caller wants to detect `stop` failure:* use the fine-grained
+     API (`start` / `analyse` / `stop` called separately) and
+     inspect the `stop` result. The trade-off is documented in
+     `docs/by-design.md` under "Why do `-live` `sample()` wrappers
+     silently discard cleanup errors?".
 2. **`start`/`stop`/`restart` return counts, not unit.** The OTP
    BIFs return the number of matching instrumented functions as a
    non-negative integer. This count is surfaced as `u64` so
@@ -336,16 +344,6 @@ no async-std, no salsa, no logging. `Send`; not `Sync`.
    scoped teardown becomes necessary. The `CprofScope` enum is already
    in place; encoding scoped stop/restart is mechanical once the need
    surfaces.
-3. **`sample` error handling after stop fails.** Currently: if both
-   analyse and stop fail, analyse's error is returned and stop's is
-   discarded. An alternative would be to return a compound error.
-   v0.1 keeps it simple; revisit if consumers surface the stop-failure
-   signal as actionable. The related shape -- analyse succeeded but
-   stop silently failed, leaving breakpoints on the remote -- is
-   intentional: the cleanup intent is documented, and consumers that
-   need to detect this case should call `stop()` explicitly and
-   inspect the result.
-
 ## Notes on design choices
 
 - **`sample(scope, duration)` calls `timer:sleep/1` remotely.**
