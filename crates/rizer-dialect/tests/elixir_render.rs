@@ -158,6 +158,59 @@ fn elixir_dialect_mfa_gleam_module() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// dialect.function / dialect.mfa byte-equality -- Elixir dialect
+// ---------------------------------------------------------------------------
+//
+// Mirrors the Erlang-dialect parity tests. Catches F-0001-style divergences
+// where one rendering path forgets canonical quoting and the other applies it.
+
+#[test]
+fn elixir_function_and_mfa_byte_equal_for_erlang_module() {
+    let fr = FunctionRef::new(ModuleRef::Erlang(atom("lists")), atom("reverse"), 1);
+    let m = mfa("lists", "reverse", 1);
+    assert_eq!(
+        elx().function(&fr).to_string(),
+        elx().mfa(&m).to_string(),
+        "Erlang module: Elixir dialect function/mfa must be byte-equal"
+    );
+}
+
+#[test]
+fn elixir_function_and_mfa_byte_equal_for_elixir_module() {
+    let fr = FunctionRef::new(ModuleRef::elixir(&["Foo", "Bar"]), atom("baz"), 0);
+    let m = mfa("Elixir.Foo.Bar", "baz", 0);
+    assert_eq!(
+        elx().function(&fr).to_string(),
+        elx().mfa(&m).to_string(),
+        "Elixir module: Elixir dialect function/mfa must be byte-equal"
+    );
+}
+
+#[test]
+fn elixir_function_and_mfa_byte_equal_for_gleam_module() {
+    let fr = FunctionRef::new(ModuleRef::gleam(&["mod", "sub"]), atom("init"), 1);
+    let m = mfa("mod@sub", "init", 1);
+    assert_eq!(
+        elx().function(&fr).to_string(),
+        elx().mfa(&m).to_string(),
+        "Gleam module: Elixir dialect function/mfa must be byte-equal"
+    );
+}
+
+#[test]
+fn elixir_function_and_mfa_byte_equal_for_quoted_function_name() {
+    // F-0001 was about a quoting-divergence between the function and mfa
+    // rendering paths; pin both Elixir paths against a name requiring quoting.
+    let fr = FunctionRef::new(ModuleRef::Erlang(atom("lists")), atom("odd name"), 0);
+    let m = mfa("lists", "odd name", 0);
+    assert_eq!(
+        elx().function(&fr).to_string(),
+        elx().mfa(&m).to_string(),
+        "Quoted function name: Elixir dialect function/mfa must be byte-equal"
+    );
+}
+
 #[test]
 fn elixir_mfa_quoted_function_name() {
     // Function names that require atom quoting still get it.

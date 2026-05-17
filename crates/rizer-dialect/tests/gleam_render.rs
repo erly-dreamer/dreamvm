@@ -150,6 +150,61 @@ fn gleam_mfa_gleam_module() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// dialect.function / dialect.mfa byte-equality -- Gleam dialect
+// ---------------------------------------------------------------------------
+//
+// Mirrors the Erlang-dialect parity tests. Catches F-0001-style divergences
+// where one rendering path forgets canonical quoting and the other applies it.
+
+#[test]
+fn gleam_function_and_mfa_byte_equal_for_erlang_module() {
+    let fr = FunctionRef::new(ModuleRef::Erlang(atom("lists")), atom("reverse"), 1);
+    let m = mfa("lists", "reverse", 1);
+    assert_eq!(
+        gleam().function(&fr).to_string(),
+        gleam().mfa(&m).to_string(),
+        "Erlang module: Gleam dialect function/mfa must be byte-equal"
+    );
+}
+
+#[test]
+fn gleam_function_and_mfa_byte_equal_for_elixir_module() {
+    let fr = FunctionRef::new(ModuleRef::elixir(&["Foo", "Bar"]), atom("baz"), 0);
+    let m = mfa("Elixir.Foo.Bar", "baz", 0);
+    assert_eq!(
+        gleam().function(&fr).to_string(),
+        gleam().mfa(&m).to_string(),
+        "Elixir module: Gleam dialect function/mfa must be byte-equal"
+    );
+}
+
+#[test]
+fn gleam_function_and_mfa_byte_equal_for_gleam_module() {
+    let fr = FunctionRef::new(ModuleRef::gleam(&["mod", "sub"]), atom("init"), 1);
+    let m = mfa("mod@sub", "init", 1);
+    assert_eq!(
+        gleam().function(&fr).to_string(),
+        gleam().mfa(&m).to_string(),
+        "Gleam module: Gleam dialect function/mfa must be byte-equal"
+    );
+}
+
+#[test]
+fn gleam_function_and_mfa_byte_equal_for_quoted_function_name() {
+    // F-0001 fix lives on the gleam-module quoting path. Multi-segment
+    // Gleam module is the one Mfa atom-shape (`mod@sub`) that unambiguously
+    // round-trips through both rendering paths; pin the quoted-function
+    // case against it so a regression on either path fires the test.
+    let fr = FunctionRef::new(ModuleRef::gleam(&["mod", "sub"]), atom("odd name"), 0);
+    let m = mfa("mod@sub", "odd name", 0);
+    assert_eq!(
+        gleam().function(&fr).to_string(),
+        gleam().mfa(&m).to_string(),
+        "Quoted function name (gleam module): function/mfa must be byte-equal"
+    );
+}
+
 #[test]
 fn gleam_mfa_quoted_function_name() {
     // Function names requiring quoting still get it (Erlang-form fallback,
