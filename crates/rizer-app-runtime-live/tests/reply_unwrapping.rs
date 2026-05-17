@@ -13,6 +13,8 @@
 //!   `Adapter`, `RpcTimeout`, `NodeDown`, and `RpcEncode` (which surface
 //!   adapter failures and the `From<RpcEncodeError>` conversion).
 
+use std::time::Duration;
+
 use rizer_etf::Term;
 use rizer_otp_harness::mock::{
     MockAdapter, atom, atom_term, charlist, mock_peer_info, mock_rpc, ok_reply, proper_list,
@@ -74,10 +76,17 @@ fn adapter_send_error_surfaces_as_adapter_variant() {
 }
 
 /// `RpcTimeout`: the adapter never returns events so the poll loop times out.
+///
+/// The deadline is injected via `with_rpc_timeout(50ms)` so the test
+/// completes in wall-clock milliseconds rather than the production 5 seconds.
+/// Removing the `with_rpc_timeout` call (or raising it above the test budget)
+/// would cause the test to time out at the test-harness level, confirming the
+/// deadline is load-bearing.
 #[test]
-#[ignore = "slow: waits for the 5-second RPC timeout to elapse"]
 fn rpc_timeout_surfaces_on_no_reply() {
-    let mut live = build_live(vec![]); // No replies queued; poll always returns empty.
+    let (adapter, _sent) = MockAdapter::new(vec![]); // never replies
+    let mut live = AppRuntimeLive::with_adapter(adapter, mock_rpc(), mock_peer_info())
+        .with_rpc_timeout(Duration::from_millis(50));
     let err = live.which_applications().unwrap_err();
     assert!(
         matches!(err, AppRuntimeLiveError::RpcTimeout { .. }),
