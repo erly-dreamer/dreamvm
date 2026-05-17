@@ -14,19 +14,24 @@
 # erpc:execute_call/4 or erpc:execute_cast/3.
 #
 # 8 scenarios for v0.1 baseline. Each answers a specific behavioural
-# question (per ADR 0008 inputs-file hygiene):
-#   1. rpc:call(Node, erlang, node, [])
+# question (per ADR 0008 inputs-file hygiene). Scenarios 1-5 drive
+# `gen_server:call({rex, Node}, {call, M, F, A, GL}, _)` /
+# `gen_server:cast({rex, Node}, ...)` directly (not `rpc:call` /
+# `rpc:cast`); the probe bypasses the OTP rpc:* API because OTP 23+
+# delegates `rpc:call` to `erpc:call` and emits SPAWN_REQUEST rather
+# than the legacy rex REG_SEND wire shape these scenarios pin:
+#   1. gen_server:call({rex, Node}, {call, erlang, node, [], GL})
 #      Q: minimal call shape -- atom args, empty list, atom return.
-#   2. rpc:call(Node, erlang, abs, [-7])
+#   2. gen_server:call({rex, Node}, {call, erlang, abs, [-7], GL})
 #      Q: does a small (negative) integer argument round-trip in the
 #         envelope's args slot?
-#   3. rpc:call(Node, lists, sum, [[1, 2, 3]])
+#   3. gen_server:call({rex, Node}, {call, lists, sum, [[1,2,3]], GL})
 #      Q: does a nested-list argument (a list of integers passed as the
 #         single MFA argument) preserve shape across the rex envelope?
-#   4. rpc:cast(Node, erlang, garbage_collect, [])
+#   4. gen_server:cast({rex, Node}, {cast, erlang, garbage_collect, [], GL})
 #      Q: does cast emit the 2-tuple $gen_cast envelope (no From slot,
 #         no alias-mref tag) rather than the call's 3-tuple $gen_call?
-#   5. rpc:call(Node, lists, reverse, ["abc"])
+#   5. gen_server:call({rex, Node}, {call, lists, reverse, [[97,98,99]], GL})
 #      Q: charlists ("abc" == [97,98,99]) ride through the args slot.
 #   6. rpc:server_call(Node, my_server, my_tag, {hello, 1})
 #      Q: does the raw {self_pid, Msg} 2-tuple RegSend shape pin against

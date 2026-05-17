@@ -39,7 +39,7 @@ process_fixture(Path) ->
             io:format(standard_error, "error reading ~s: ~p~n", [Path, Err]),
             io:format("~s\t0\t0\t\tfalse~n", [Path]);
         {ok, Bin} ->
-            State = parse_frames(Bin, #{
+            State = parse_frames(Bin, 0, Path, #{
                 frame_count => 0,
                 drop_count => 0,
                 tags => sets:new([{version, 2}]),
@@ -48,18 +48,29 @@ process_fixture(Path) ->
             emit(Path, State)
     end.
 
-parse_frames(<<>>, State) ->
+%% Parse frames. Tracks byte-offset into the fixture so diagnostic
+%% lines on stderr (unknown Op, ETF decode failure) carry enough
+%% context for a human to find the offending bytes. Unknown ops and
+%% ETF decode failures are surfaced loud (per resilience.md: data
+%% fails loud, diagnostics log) but parsing continues -- the
+%% differential oracle catches drift via stderr capture.
+parse_frames(<<>>, _Offset, _Path, State) ->
     State;
-parse_frames(<<Op:8, Size:32/big, Rest/binary>>, State) ->
+parse_frames(<<Op:8, Size:32/big, Rest/binary>>, Offset, Path, State) ->
+    HeaderSize = 5,
     case Op of
         0 ->
             case Rest of
                 <<Body:Size/binary, Tail/binary>> ->
                     S1 = State#{frame_count => maps:get(frame_count, State) + 1},
-                    S2 = process_term_body(Body, S1),
-                    parse_frames(Tail, S2);
+                    BodyOffset = Offset + HeaderSize,
+                    S2 = process_term_body(Body, BodyOffset, Path, S1),
+                    parse_frames(Tail, BodyOffset + Size, Path, S2);
                 _ ->
                     %% Truncated body -- stop.
+                    io:format(standard_error,
+                              "truncated_body:~s:offset:~w~n",
+                              [Path, Offset]),
                     State#{frame_count => maps:get(frame_count, State) + 1}
             end;
         1 ->
@@ -67,21 +78,41 @@ parse_frames(<<Op:8, Size:32/big, Rest/binary>>, State) ->
                 frame_count => maps:get(frame_count, State) + 1,
                 drop_count => maps:get(drop_count, State) + Size
             },
-            parse_frames(Rest, S1);
+            parse_frames(Rest, Offset + HeaderSize, Path, S1);
         _ ->
-            %% Unknown op -- stop.
-            State
+            %% Unknown op -- surface a diagnostic and skip-and-continue.
+            %% Heuristic: treat Size as the body-byte length (matching
+            %% Op=0 framing). If the body fits, advance past it; if
+            %% not, the trailing bytes are unparseable and we stop.
+            io:format(standard_error,
+                      "unknown_op:~w:offset:~w:size:~w~n",
+                      [Op, Offset, Size]),
+            case Rest of
+                <<_:Size/binary, Tail/binary>> ->
+                    parse_frames(Tail, Offset + HeaderSize + Size, Path, State);
+                _ ->
+                    State
+            end
     end;
-parse_frames(_, State) ->
+parse_frames(_, Offset, Path, State) ->
     %% Truncated header -- stop.
+    io:format(standard_error,
+              "truncated_header:~s:offset:~w~n",
+              [Path, Offset]),
     State.
 
-process_term_body(Body, State) ->
+process_term_body(Body, Offset, Path, State) ->
     try binary_to_term(Body) of
         Term ->
             process_term(Term, State)
     catch
-        _:_ ->
+        Class:Reason ->
+            %% Surface ETF decode failures loud so the differential
+            %% oracle catches malformed frames rather than silently
+            %% dropping them.
+            io:format(standard_error,
+                      "etf_decode_failed:~s:offset:~w:~p:~p~n",
+                      [Path, Offset, Class, Reason]),
             State
     end.
 
