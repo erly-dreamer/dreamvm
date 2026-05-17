@@ -259,8 +259,8 @@ in a parallel structure (out of scope here; lands when
 future OTP extension). It is a `Result::Err`, not a panic;
 consumers can choose to skip-and-continue, log, or fail hard.
 `UnsupportedInstructionShape` covers a known tag with the wrong
-arity (e.g. a four-tuple `{update, ...}` that does not match any
-of the seven documented arities).
+arity (e.g. a five-tuple `{update, ...}` that does not match any
+of the six accepted arities: 2, 3, 4, 6, 7, 8).
 
 `BadInstructionField` is the per-field validation error
 (`PrePurge` not a recognised atom, `Timeout` not a positive
@@ -338,7 +338,9 @@ consumers pattern-match programmatically.
 ## Definition of done for v0.1
 
 - `from_term` implemented; total over the documented term
-  shape (six-or-seven-tuple, 6 high-level + 14 low-level
+  shape (`update` accepts 2-, 3-, 4-, 6-, 7-, and 8-tuple
+  forms; other instructions accept 1–5-element tuples per
+  their OTP wire shapes; 6 high-level + 14 low-level
   instruction tags). Unsupported tags surface as
   `AppupError::UnknownInstructionTag`.
 - All `AppupError` variants reachable; each has a unit test
