@@ -644,6 +644,50 @@ RPC strategy, a discovered bug fixed in eight places
 mechanically, or a consumer pattern that wants a generic
 `fn for_each_node<L: LiveClient>(...)` driver shape.
 
+## Why do `-live` `sample()` wrappers silently discard cleanup errors?
+
+Every `sample()`-wrapping `-live` crate (cprof-live, msacc-live,
+instrument-live where applicable, fprof-live, eprof-live,
+trace-live) drives a `start` -> wait -> `analyse` -> `stop`
+sequence end-to-end and discards the `stop` (or equivalent
+teardown RPC) error when it surfaces -- both when `analyse`
+failed *and* when `analyse` succeeded. The shape of `sample()`'s
+return value reflects only the analyse outcome. Why hide a real
+cleanup failure?
+
+**Answer.** `sample()` is sugar: its value-add to the consumer
+is the *analyse* result. A `Result<Analysis, _>` whose `Err`
+arm conflates "the measurement failed" with "the measurement
+succeeded but the remote profiler did not tear down cleanly" is
+the wrong shape -- it forces every consumer to disambiguate two
+unrelated failure modes on every call, and the common case
+(analyse-ok, stop-ok) costs the most in API noise.
+
+The escape valve is the fine-grained API. Every `-live` crate
+that ships `sample()` also exposes `start` / `analyse` / `stop`
+(or the equivalent lifecycle methods) as first-class public
+surface. A consumer that needs cleanup-failure as an actionable
+signal -- a long-running observability service tracking remote
+profiler state, an integration test asserting clean teardown,
+a session manager guarding against double-installation -- calls
+the three methods separately and inspects the `stop` result
+directly. The fine-grained path is not a workaround; it is the
+designated tool for that requirement.
+
+Trade-off: a silent `stop` failure leaves remote state
+installed (cprof breakpoints, eprof gen_server, trace patterns,
+fprof tracer, msacc system flag). The consumer's next call
+against that node may observe stale instrumentation. Consumers
+that care call the fine-grained API. The harder failure mode --
+the consumer process dying mid-window without running `stop` at
+all (kill -9, panic, hard exit) -- is a separate concern,
+addressed by pairing the `start` with `rizer-anchor` so a
+remote anchor process trapping EXIT runs the teardown when the
+dist channel drops. See the "Cleanup on disconnect" entry in
+each `-live` crate's Cross-references section, and the
+behavioural-guarantees discussion in
+`docs/crates/rizer-cprof-live.md` for the canonical articulation.
+
 ## Why does `rizer-elixir-dbgi` reject diarizer's silent-Nil substitution pattern?
 
 Why does the Elixir-Dbgi scope doc explicitly call out and reject
