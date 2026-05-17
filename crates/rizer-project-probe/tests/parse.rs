@@ -7,9 +7,15 @@
 use std::path::PathBuf;
 
 use rizer_project_probe::{
-    SourceTag, VersionSpec, parse_gleam_deps_list, parse_gleam_deps_tree, parse_mix_deps_tree,
-    parse_rebar3_tree,
+    DepNode, SourceTag, VersionSpec, parse_gleam_deps_list, parse_gleam_deps_tree,
+    parse_mix_deps_tree, parse_rebar3_tree,
 };
+
+/// Count total nodes in the dep tree (including root, counting duplicates as
+/// separate nodes since the tree preserves the tool's view of graph as tree).
+fn count_tree_nodes(node: &DepNode) -> usize {
+    1 + node.children.iter().map(count_tree_nodes).sum::<usize>()
+}
 
 fn oracle_path(name: &str) -> PathBuf {
     let manifest = env!("CARGO_MANIFEST_DIR");
@@ -129,8 +135,35 @@ fn parse_gleam_demo_tree_oracle() {
     assert_eq!(tree.root.name, "probe_demo");
     assert_eq!(tree.root.version, VersionSpec::Pinned("1.0.0".into()));
 
-    // Direct deps: gleam_stdlib, gleeunit, wisp.
-    assert_eq!(tree.root.children.len(), 3);
+    // Total node count: 1 root + 68 dep lines in the oracle = 69 nodes.
+    // Packages that appear as transitive deps of multiple parents are counted
+    // once per appearance (the tree preserves the tool's view).
+    assert_eq!(
+        count_tree_nodes(&tree.root),
+        69,
+        "total node count mismatch"
+    );
+
+    // Direct deps: gleam_stdlib, gleeunit, wisp -- exactly three.
+    assert_eq!(
+        tree.root.children.len(),
+        3,
+        "root should have exactly 3 direct deps"
+    );
+
+    let direct_names: Vec<&str> = tree.root.children.iter().map(|n| n.name.as_str()).collect();
+    assert!(
+        direct_names.contains(&"gleam_stdlib"),
+        "gleam_stdlib missing from direct deps"
+    );
+    assert!(
+        direct_names.contains(&"gleeunit"),
+        "gleeunit missing from direct deps"
+    );
+    assert!(
+        direct_names.contains(&"wisp"),
+        "wisp missing from direct deps"
+    );
 
     let stdlib = tree
         .root
@@ -141,6 +174,21 @@ fn parse_gleam_demo_tree_oracle() {
     assert_eq!(stdlib.version, VersionSpec::Pinned("0.71.0".into()));
     assert!(matches!(stdlib.source, SourceTag::Hex));
 
+    let gleeunit = tree
+        .root
+        .children
+        .iter()
+        .find(|n| n.name == "gleeunit")
+        .expect("gleeunit not found");
+    assert_eq!(gleeunit.version, VersionSpec::Pinned("1.9.0".into()));
+    // gleeunit has one direct transitive dep (gleam_stdlib).
+    assert_eq!(
+        gleeunit.children.len(),
+        1,
+        "gleeunit should have 1 transitive dep"
+    );
+    assert_eq!(gleeunit.children[0].name, "gleam_stdlib");
+
     let wisp = tree
         .root
         .children
@@ -148,10 +196,11 @@ fn parse_gleam_demo_tree_oracle() {
         .find(|n| n.name == "wisp")
         .expect("wisp not found");
     assert_eq!(wisp.version, VersionSpec::Pinned("1.8.0".into()));
-    // wisp has transitive deps.
-    assert!(
-        !wisp.children.is_empty(),
-        "wisp should have transitive deps"
+    // wisp has 12 direct transitive deps.
+    assert_eq!(
+        wisp.children.len(),
+        12,
+        "wisp should have 12 direct children"
     );
 
     let directories = wisp

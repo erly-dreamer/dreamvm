@@ -20,6 +20,12 @@ pub struct DepNode {
     pub name: String,
     pub version: VersionSpec,
     pub source: SourceTag,
+    /// Whether Mix marked this dep as an override (`*override*` suffix).
+    ///
+    /// Mix appends ` *override*` after the source-tag paren when a dep's
+    /// version is forced via `override: true` in `mix.exs`. Only Mix sets
+    /// this; rebar3 and Gleam always leave it `false`.
+    pub is_override: bool,
     pub children: Vec<DepNode>,
 }
 

@@ -129,8 +129,19 @@ fn build_rebar3_tree(lines: &[&str], start: usize) -> Result<DepNode, ParseError
             children.push(child);
             i += 1 + consumed;
         } else {
-            // Gap in depth: skip (shouldn't happen in valid output).
-            i += 1;
+            // Depth gap: a line deeper than root_depth+1 with no parent at
+            // root_depth+1 to attach it to. Valid rebar3 output never produces
+            // this shape; surface a typed error so format drift is detectable.
+            return Err(ParseError {
+                tool: ToolKind::Rebar3,
+                line: i + 1,
+                detail: format!(
+                    "depth gap: expected depth {}, got {depth} at line {}: {:?}",
+                    root_depth + 1,
+                    i + 1,
+                    lines[i]
+                ),
+            });
         }
     }
 
@@ -138,6 +149,7 @@ fn build_rebar3_tree(lines: &[&str], start: usize) -> Result<DepNode, ParseError
         name,
         version,
         source,
+        is_override: false,
         children,
     })
 }
@@ -167,7 +179,17 @@ fn build_rebar3_subtree(
             children.push(child);
             i += 1 + consumed;
         } else {
-            i += 1;
+            // Depth gap: valid rebar3 output never produces this shape.
+            return Err(ParseError {
+                tool: ToolKind::Rebar3,
+                line: i + 1,
+                detail: format!(
+                    "depth gap: expected depth {}, got {depth} at line {}: {:?}",
+                    root_depth + 1,
+                    i + 1,
+                    lines[i]
+                ),
+            });
         }
     }
 
@@ -175,6 +197,7 @@ fn build_rebar3_subtree(
         name,
         version,
         source,
+        is_override: false,
         children,
     })
 }
@@ -194,21 +217,79 @@ fn count_rebar3_subtree(lines: &[&str], start: usize, root_depth: usize) -> usiz
     count
 }
 
+/// Strip the leading indent from a rebar3 tree line, returning the branch
+/// prefix and body.
+///
+/// The indent is a sequence of 3-char units: `   ` (3 spaces) or `│  `
+/// (U+2502 + 2 spaces). The branch prefix (`├─ ` or `└─ `) follows the last
+/// indent unit, or the root line has no indent or prefix at all.
+fn strip_rebar3_indent(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+
+    loop {
+        if i >= bytes.len() {
+            break;
+        }
+        let slice = &bytes[i..];
+
+        // Three ASCII spaces.
+        if slice.len() >= 3 && &slice[..3] == b"   " {
+            i += 3;
+            continue;
+        }
+        // `│  ` = U+2502 (3 bytes: E2 94 82) + 2 spaces = 5 bytes.
+        if slice.len() >= 5 && &slice[..3] == b"\xe2\x94\x82" && &slice[3..5] == b"  " {
+            i += 5;
+            continue;
+        }
+        break;
+    }
+
+    // Safety: i is always on a char boundary because we advance by full
+    // multi-byte sequences (3 spaces or E2 94 82 + 2 spaces).
+    &line[i..]
+}
+
 /// Compute the depth of a rebar3 tree line.
 ///
-/// rebar3 uses:
-///   - Root: no indent (depth 0)
-///   - Direct deps: 3-space absolute indent before branch prefix (depth 1)
-///   - Each further level adds 3 more spaces + branch prefix
+/// rebar3 uses 3-char indent units (after latin1 decoding):
+///   - Root: no indent (depth 0).
+///   - Direct deps: `   ` (3 spaces) before branch prefix (depth 1).
+///   - Each further level adds one 3-char unit before the branch prefix.
 ///
-/// Branch prefixes (after decoding): `├─ ` or `└─ ` (one ─, not two).
-/// Continuation: `│  ` (U+2502 + 2 spaces, 3 bytes total when decoded).
+/// 3-char units come in two forms:
+///   - `   ` (3 ASCII spaces) -- sibling slot, or no sibling
+///   - `│  ` (U+2502, 5 bytes UTF-8 + 2 spaces = 3 chars) -- continuation
 ///
-/// We compute depth by counting 3-char indent units before the branch glyph.
+/// Branch prefixes (after decoding): `├─ ` or `└─ ` (no prefix on root).
 fn rebar3_line_depth(line: &str) -> usize {
-    // Count leading spaces in 3-char groups.
-    let leading_spaces = line.chars().take_while(|c| *c == ' ').count();
-    leading_spaces / 3
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    let mut depth = 0;
+
+    loop {
+        if i >= bytes.len() {
+            break;
+        }
+        let slice = &bytes[i..];
+
+        // Three ASCII spaces.
+        if slice.len() >= 3 && &slice[..3] == b"   " {
+            i += 3;
+            depth += 1;
+            continue;
+        }
+        // `│  ` = U+2502 (3 bytes: E2 94 82) + 2 spaces = 5 bytes, 3 chars.
+        if slice.len() >= 5 && &slice[..3] == b"\xe2\x94\x82" && &slice[3..5] == b"  " {
+            i += 5;
+            depth += 1;
+            continue;
+        }
+        break;
+    }
+
+    depth
 }
 
 /// Parse a single rebar3 tree line, returning (name, version, source).
@@ -220,7 +301,9 @@ fn parse_rebar3_node_line(
     line: &str,
     line_num: usize,
 ) -> Result<(String, VersionSpec, SourceTag), ParseError> {
-    let content = line.trim_start_matches(' ');
+    // Strip the indent: alternating `   ` (3 spaces) and `│  ` (U+2502 + 2
+    // spaces) continuation units, followed by the branch prefix.
+    let content = strip_rebar3_indent(line);
 
     // Strip branch prefix: `└─ `, `├─ `, or root line (no prefix).
     let body = if let Some(rest) = content.strip_prefix("└─ ") {
@@ -250,9 +333,13 @@ fn parse_rebar3_node_line(
             let version = before_paren[sep_pos + sep.len_utf8()..].to_string();
             return Ok((name, VersionSpec::Pinned(version), source));
         } else {
-            // No `─` separator: rebar3 always emits one in current versions,
-            // so this only happens on malformed input.
-            return Ok((before_paren.to_string(), VersionSpec::None, source));
+            // No `─` separator: rebar3 always emits one on valid output.
+            // Malformed input gets a typed error rather than a fabricated node.
+            return Err(ParseError {
+                tool: ToolKind::Rebar3,
+                line: line_num,
+                detail: format!("missing `─` separator between name and version in: {line:?}"),
+            });
         }
     }
 

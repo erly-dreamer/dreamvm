@@ -75,8 +75,9 @@ pub fn gleam_deps_list(root: &Path) -> Result<Vec<ResolvedDep>, ProbeError> {
 /// Line format: `{indent}{prefix}── {name} v{version}` for non-root;
 /// `{name} v{version}` for the root.
 ///
-/// All deps are treated as `SourceTag::Hex` in v0.1 (gleam pulls exclusively
-/// from Hex by default; this is a documented simplification in the scope doc).
+/// The Gleam tree format does not emit source information for dependencies;
+/// only `name vversion` is present. All deps are therefore tagged as
+/// `SourceTag::Hex` because Hex is the only package source Gleam supports.
 pub fn parse_gleam_deps_tree(text: &str) -> Result<DepTree, ParseError> {
     let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
 
@@ -95,6 +96,7 @@ pub fn parse_gleam_deps_tree(text: &str) -> Result<DepTree, ParseError> {
         name: root_name,
         version: VersionSpec::Pinned(root_version),
         source: SourceTag::ProjectApp,
+        is_override: false,
         children: build_gleam_children(&lines, 1, 0)?,
     };
 
@@ -153,16 +155,11 @@ pub fn parse_gleam_deps_list(text: &str) -> Result<Vec<ResolvedDep>, ParseError>
 /// Parse the root line of `gleam deps tree` output: `name vX.Y.Z`.
 fn parse_gleam_root_line(line: &str, line_num: usize) -> Result<(String, String), ParseError> {
     let line = line.trim();
-    // Format: `{name} v{version}`
+    // Format: `{name} v{version}` -- always emitted by gleam.
     if let Some(space_pos) = line.find(" v") {
         let name = line[..space_pos].to_string();
         let version = line[space_pos + 2..].to_string(); // skip " v"
         return Ok((name, version));
-    }
-    // Fallback: just a name on the root line (gleam always emits ` vX.Y.Z`
-    // in current versions, so this branch only fires on malformed input).
-    if !line.contains(' ') {
-        return Ok((line.to_string(), String::new()));
     }
     Err(ParseError {
         tool: ToolKind::Gleam,
@@ -198,11 +195,20 @@ fn build_gleam_children(
                 name,
                 version,
                 source,
+                is_override: false,
                 children: sub_children,
             });
             i += 1 + consumed;
         } else {
-            i += 1;
+            // Depth gap: valid gleam output never produces this shape.
+            return Err(ParseError {
+                tool: ToolKind::Gleam,
+                line: i + 1,
+                detail: format!(
+                    "depth gap: expected depth {target_depth}, got {depth} at line {}: {line:?}",
+                    i + 1
+                ),
+            });
         }
     }
 
@@ -279,11 +285,19 @@ fn parse_gleam_dep_line(
         });
     };
 
-    // Format: `name vX.Y.Z`
+    // Format: `name vX.Y.Z` -- gleam always emits a version.
     if let Some(pos) = after_prefix.find(" v") {
         let name = after_prefix[..pos].to_string();
         let version = after_prefix[pos + 2..].to_string();
-        // All gleam deps treated as Hex in v0.1 (scope doc documented simplification).
+        if version.is_empty() {
+            return Err(ParseError {
+                tool: ToolKind::Gleam,
+                line: line_num,
+                detail: format!("empty version after `v` in: {line:?}"),
+            });
+        }
+        // Gleam's tree format carries no source information; Hex is the only
+        // package source Gleam supports, so all deps are tagged as Hex.
         return Ok((name, VersionSpec::Pinned(version), SourceTag::Hex));
     }
 

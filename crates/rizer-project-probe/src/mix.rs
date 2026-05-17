@@ -79,6 +79,7 @@ pub fn parse_mix_deps_tree(text: &str) -> Result<DepTree, ParseError> {
         name: root_name,
         version: VersionSpec::None,
         source: SourceTag::ProjectApp,
+        is_override: false,
         children,
     };
 
@@ -199,18 +200,28 @@ fn parse_mix_children(
             break;
         }
         if depth == target_depth {
-            let (name, version, source) = parse_mix_dep_line(line, i + 1)?;
+            let (name, version, source, is_override) = parse_mix_dep_line(line, i + 1)?;
             let (sub_children, next) = parse_mix_children(lines, i + 1, target_depth)?;
             children.push(DepNode {
                 name,
                 version,
                 source,
+                is_override,
                 children: sub_children,
             });
             i = next;
         } else {
-            // Deeper than expected without a parent at this level: skip.
-            i += 1;
+            // Depth gap: a line deeper than target_depth without a parent node
+            // at target_depth to attach it to. Valid mix output never produces
+            // this shape; surface a typed error so format drift is detectable.
+            return Err(ParseError {
+                tool: ToolKind::Mix,
+                line: i + 1,
+                detail: format!(
+                    "depth gap: expected depth {target_depth}, got {depth} at line {}: {line:?}",
+                    i + 1
+                ),
+            });
         }
     }
 
@@ -218,11 +229,11 @@ fn parse_mix_children(
 }
 
 /// Parse one non-root dep line in mix plain format.
-/// Returns `(name, version_spec, source_tag)`.
+/// Returns `(name, version_spec, source_tag, is_override)`.
 fn parse_mix_dep_line(
     line: &str,
     line_num: usize,
-) -> Result<(String, VersionSpec, SourceTag), ParseError> {
+) -> Result<(String, VersionSpec, SourceTag, bool), ParseError> {
     // Find the branch prefix position and strip everything before it plus the prefix.
     let after_prefix = find_and_strip_mix_branch_prefix(line).ok_or_else(|| ParseError {
         tool: ToolKind::Mix,
@@ -230,15 +241,23 @@ fn parse_mix_dep_line(
         detail: format!("expected branch prefix in: {line:?}"),
     })?;
 
-    // Find the source tag in parentheses at end of line.
-    if let (Some(paren_start), Some(paren_end)) = (after_prefix.rfind('('), after_prefix.rfind(')'))
+    // Detect and strip the optional ` *override*` suffix.
+    // Mix appends this after the closing paren on deps with `override: true`.
+    let (body, is_override) = if let Some(rest) = after_prefix.strip_suffix(" *override*") {
+        (rest, true)
+    } else {
+        (after_prefix, false)
+    };
+
+    // Find the source tag in parentheses at end of body.
+    if let (Some(paren_start), Some(paren_end)) = (body.rfind('('), body.rfind(')'))
         && paren_start < paren_end
     {
-        let tag_str = &after_prefix[paren_start + 1..paren_end];
-        let before_paren = after_prefix[..paren_start].trim_end();
+        let tag_str = &body[paren_start + 1..paren_end];
+        let before_paren = body[..paren_start].trim_end();
         let source = parse_mix_source_tag(tag_str);
         let (name, version) = split_mix_name_version(before_paren);
-        return Ok((name, version, source));
+        return Ok((name, version, source, is_override));
     }
 
     Err(ParseError {

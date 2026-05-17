@@ -3,8 +3,8 @@
 //! no oracle files.
 
 use rizer_project_probe::{
-    ParseError, SourceTag, VersionSpec, parse_gleam_deps_list, parse_gleam_deps_tree,
-    parse_mix_deps_tree, parse_rebar3_tree,
+    ParseError, ProbeError, SourceTag, ToolKind, VersionSpec, parse_gleam_deps_list,
+    parse_gleam_deps_tree, parse_mix_deps_tree, parse_rebar3_tree,
 };
 
 // ---------------------------------------------------------------------------
@@ -47,17 +47,15 @@ fn mix_parse_with_transitives() {
 }
 
 #[test]
-fn mix_parse_latin1_escaped_input() {
-    // The same tree but with \x{251C} etc. escape sequences (Latin-1 locale).
+fn mix_parse_latin1_escaped_input_with_ascii_dashes_errors() {
+    // \x{251C} decodes to ├, but mix plain format uses `|-- ` (ASCII pipe +
+    // two dashes + space), not UTF-8 box chars with ASCII dashes. The decoder
+    // produces `├--` which is not a recognized branch prefix; parsing should
+    // fail rather than silently fabricate a node.
     let input = "my_app\n\
 \\x{251C}-- jason ~> 1.4 (Hex package)\n\
 \\x{2514}-- plug ~> 1.16 (Hex package)\n";
-    // The parser decodes escapes before matching, so this should still work
-    // (though the plain-format uses `|-- ` / `` `-- `` not UTF-8 box chars --
-    // the decoder handles either).
-    let result = parse_mix_deps_tree(input);
-    // We accept either success or a parse error here; the key guarantee is no panic.
-    let _ = result;
+    parse_mix_deps_tree(input).expect_err("non-mix branch prefix should not parse");
 }
 
 // ---------------------------------------------------------------------------
@@ -296,7 +294,7 @@ fn gleam_list_parse_malformed_line_errors() {
 #[test]
 fn parse_error_display() {
     let e = ParseError {
-        tool: rizer_project_probe::ToolKind::Mix,
+        tool: ToolKind::Mix,
         line: 5,
         detail: "something wrong".into(),
     };
@@ -304,4 +302,224 @@ fn parse_error_display() {
     assert!(msg.contains("mix"));
     assert!(msg.contains("5"));
     assert!(msg.contains("something wrong"));
+}
+
+// ---------------------------------------------------------------------------
+// ProbeError: Display smoke tests (F-0018)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn probe_error_spawn_display() {
+    let e = ProbeError::Spawn {
+        tool: ToolKind::Rebar3,
+        source: std::io::Error::new(std::io::ErrorKind::NotFound, "no such file"),
+    };
+    let msg = format!("{e}");
+    assert!(msg.contains("rebar3"), "expected tool name in: {msg}");
+}
+
+#[test]
+fn probe_error_non_zero_exit_display_with_code() {
+    let e = ProbeError::NonZeroExit {
+        tool: ToolKind::Mix,
+        code: Some(1),
+        stderr: "compilation failed".into(),
+    };
+    let msg = format!("{e}");
+    assert!(msg.contains("mix"), "expected tool name in: {msg}");
+    assert!(msg.contains("1"), "expected exit code in: {msg}");
+}
+
+#[test]
+fn probe_error_non_zero_exit_display_with_signal() {
+    // code=None means terminated by signal.
+    let e = ProbeError::NonZeroExit {
+        tool: ToolKind::Gleam,
+        code: None,
+        stderr: String::new(),
+    };
+    let msg = format!("{e}");
+    assert!(msg.contains("gleam"), "expected tool name in: {msg}");
+    assert!(msg.contains("signal"), "expected signal in: {msg}");
+}
+
+#[test]
+fn probe_error_not_a_rebar3_project_display() {
+    let e = ProbeError::NotARebar3Project {
+        root: std::path::PathBuf::from("/some/path"),
+    };
+    let msg = format!("{e}");
+    assert!(
+        msg.contains("rebar3") || msg.contains("/some/path"),
+        "expected path in: {msg}"
+    );
+}
+
+#[test]
+fn probe_error_parse_display() {
+    let e = ProbeError::Parse {
+        tool: ToolKind::Rebar3,
+        line: 3,
+        detail: "bad line".into(),
+    };
+    let msg = format!("{e}");
+    assert!(msg.contains("rebar3"), "expected tool name in: {msg}");
+    assert!(msg.contains("3"), "expected line number in: {msg}");
+    assert!(msg.contains("bad line"), "expected detail in: {msg}");
+}
+
+// ---------------------------------------------------------------------------
+// rebar3: │ continuation depth and parse (F-0001, F-0002)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn rebar3_parse_with_continuation_glyph() {
+    // A tree with two siblings at depth 1 (cowboy, ranch) so that cowboy
+    // has a vertical-bar continuation glyph alongside its child (cowlib).
+    // After latin1 decoding the continuation is │  (U+2502 + 2 spaces).
+    // Layout:
+    //   └─ probe_demo─0.1.0 (project app)   [depth 0]
+    //      ├─ cowboy─2.12.0 (hex package)    [depth 1, has siblings]
+    //   │  └─ cowlib─2.13.0 (hex package)   [depth 2, under cowboy; │ marks cowboy still has sibling]
+    //      └─ ranch─1.8.0 (hex package)     [depth 1]
+    let input = concat!(
+        "└─ probe_demo─0.1.0 (project app)\n",
+        "   ├─ cowboy─2.12.0 (hex package)\n",
+        "   │  └─ cowlib─2.13.0 (hex package)\n",
+        "   └─ ranch─1.8.0 (hex package)\n",
+    );
+    let tree = parse_rebar3_tree(input).expect("should parse tree with │ continuation");
+    assert_eq!(tree.root.name, "probe_demo");
+    assert_eq!(tree.root.children.len(), 2);
+
+    let cowboy = &tree.root.children[0];
+    assert_eq!(cowboy.name, "cowboy");
+    assert_eq!(cowboy.children.len(), 1);
+    assert_eq!(cowboy.children[0].name, "cowlib");
+
+    let ranch = &tree.root.children[1];
+    assert_eq!(ranch.name, "ranch");
+    assert!(ranch.children.is_empty());
+}
+
+#[test]
+fn rebar3_parse_with_continuation_glyph_latin1_escaped() {
+    // Same tree, but with latin1 \x{NNNN} escapes as rebar3 emits.
+    let input = concat!(
+        "\\x{2514}\\x{2500} probe_demo\\x{2500}0.1.0 (project app)\n",
+        "   \\x{251C}\\x{2500} cowboy\\x{2500}2.12.0 (hex package)\n",
+        "   \\x{2502}  \\x{2514}\\x{2500} cowlib\\x{2500}2.13.0 (hex package)\n",
+        "   \\x{2514}\\x{2500} ranch\\x{2500}1.8.0 (hex package)\n",
+    );
+    let tree = parse_rebar3_tree(input).expect("should parse latin1-escaped tree with │");
+    assert_eq!(tree.root.children.len(), 2);
+    assert_eq!(tree.root.children[0].name, "cowboy");
+    assert_eq!(tree.root.children[0].children.len(), 1);
+    assert_eq!(tree.root.children[0].children[0].name, "cowlib");
+    assert_eq!(tree.root.children[1].name, "ranch");
+}
+
+// ---------------------------------------------------------------------------
+// rebar3: no-─ separator errors (F-0009)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn rebar3_parse_no_dash_separator_errors() {
+    // Line has a source tag but no ─ (U+2500) between name and version.
+    let input = "└─ probe_demo 0.1.0 (project app)\n";
+    parse_rebar3_tree(input).expect_err("missing ─ separator should error");
+}
+
+// ---------------------------------------------------------------------------
+// Mix: override flag (F-0003)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn mix_parse_override_dep_sets_flag() {
+    let input = "my_app\n|-- jason ~> 1.4 (Hex package) *override*\n";
+    let tree = parse_mix_deps_tree(input).expect("should parse override dep");
+    let jason = &tree.root.children[0];
+    assert_eq!(jason.name, "jason");
+    assert!(
+        jason.is_override,
+        "is_override should be true for *override* dep"
+    );
+}
+
+#[test]
+fn mix_parse_non_override_dep_flag_is_false() {
+    let input = "my_app\n|-- jason ~> 1.4 (Hex package)\n";
+    let tree = parse_mix_deps_tree(input).expect("should parse");
+    assert!(
+        !tree.root.children[0].is_override,
+        "non-override dep should have is_override=false"
+    );
+}
+
+#[test]
+fn mix_root_is_override_false() {
+    let input = "my_app\n|-- jason ~> 1.4 (Hex package)\n";
+    let tree = parse_mix_deps_tree(input).expect("should parse");
+    assert!(
+        !tree.root.is_override,
+        "root node is_override should be false"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Gleam: malformed root line errors (F-0005, F-0010)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn gleam_root_line_no_version_errors() {
+    // A root line with no ` v` separator should be a parse error, not Ok with
+    // empty version.
+    let input = "probe_demo\n├── gleam_stdlib v0.71.0\n";
+    parse_gleam_deps_tree(input).expect_err("root line without version should error");
+}
+
+// ---------------------------------------------------------------------------
+// Gleam: empty version after ` v` errors (F-0011)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn gleam_dep_empty_version_errors() {
+    // `foo v` -- the ` v` marker is present but version string is empty.
+    let input = "probe_demo v1.0.0\n├── gleam_stdlib v\n";
+    parse_gleam_deps_tree(input).expect_err("empty version after v should error");
+}
+
+// ---------------------------------------------------------------------------
+// Depth-gap errors: mix, rebar3, gleam (F-0008, F-0012)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn mix_depth_gap_errors() {
+    // Line 3 is at depth 3 but no parent at depth 2 was introduced.
+    // Mix uses 4-char continuation units; 8 spaces = depth 3.
+    let input = concat!(
+        "my_app\n",
+        "|-- plug ~> 1.16 (Hex package)\n",
+        // depth 3: 2 continuation units (8 spaces) + |-- branch prefix
+        "        |-- buried ~> 1.0 (Hex package)\n",
+    );
+    parse_mix_deps_tree(input).expect_err("depth gap should error");
+}
+
+#[test]
+fn rebar3_depth_gap_errors() {
+    // Depth 0 root, then a line at depth 2 with no depth-1 parent.
+    let input = concat!(
+        "└─ probe_demo─0.1.0 (project app)\n",
+        "      └─ buried─1.0.0 (hex package)\n", // 6 leading spaces = depth 2
+    );
+    parse_rebar3_tree(input).expect_err("depth gap should error");
+}
+
+#[test]
+fn gleam_depth_gap_errors() {
+    // Root at depth 0, then a line at depth 3 with no depth-1 or depth-2 parent.
+    let input = "probe_demo v1.0.0\n\
+│   │   └── gleam_stdlib v0.71.0\n";
+    parse_gleam_deps_tree(input).expect_err("depth gap should error");
 }
