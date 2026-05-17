@@ -31,7 +31,7 @@ layer 4); this crate owns the connection-driving wrapper:
   `get_net_ticktime`), each of which encodes its arguments via the
   sans-io sibling's encoder, drives the RPC round trip, and decodes the
   reply via the sibling's decoder.
-- `NetKernelLiveError` -- the live error type, with seven variants
+- `NetKernelLiveError` -- the live error type, with eight variants
   covering both codec-side failures (re-surfaced via
   `From<NetKernelError>`) and live-only failures (`Connect`, `Adapter`,
   `RpcTimeout`, `NodeDown`).
