@@ -250,7 +250,7 @@ impl<'cd, 'a> HeapResolver<'cd, 'a> {
             HeapEntry::BigInt(s) => ResolvedTerm::BigInt(s.clone()),
             HeapEntry::HeapBinary(bytes) => ResolvedTerm::Binary(bytes.clone()),
             HeapEntry::RefcBinary { ptr, offset, size } => {
-                self.resolve_refc_binary(*ptr, *offset, *size, addr, depth)
+                self.resolve_refc_binary(*ptr, *offset, *size)
             }
             HeapEntry::SubBinary { ptr, offset, size } => {
                 self.resolve_sub_binary(*ptr, *offset, *size, addr, depth, 0)
@@ -270,14 +270,7 @@ impl<'cd, 'a> HeapResolver<'cd, 'a> {
     }
 
     /// Resolve a `RefcBinary` by looking up its binary data blob.
-    fn resolve_refc_binary(
-        &self,
-        ptr: u64,
-        offset: u64,
-        size: u64,
-        _self_addr: u64,
-        _depth: usize,
-    ) -> ResolvedTerm {
+    fn resolve_refc_binary(&self, ptr: u64, offset: u64, size: u64) -> ResolvedTerm {
         match self.binary_map.get(&ptr) {
             Some(data) => {
                 let start = offset as usize;
@@ -343,7 +336,7 @@ impl<'cd, 'a> HeapResolver<'cd, 'a> {
                     // Accumulate offset: this sub-binary's offset is relative
                     // to the refc binary's own offset.
                     let combined_offset = inner_offset + offset;
-                    self.resolve_refc_binary(*inner_ptr, combined_offset, size, ptr, depth + 1)
+                    self.resolve_refc_binary(*inner_ptr, combined_offset, size)
                 }
                 HeapEntry::SubBinary {
                     ptr: inner_ptr,
