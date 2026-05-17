@@ -14,3 +14,7 @@ path = "crates/rizer-symbols/tests/fixtures/test_simple.beam"
 [[input]]
 description = "cross_lang_calls_gleam.beam (Erlang module calling Gleam)"
 path = "crates/rizer-symbols/tests/fixtures/cross_lang_calls_gleam.beam"
+
+[[input]]
+description = "elixir_simple.beam (Elixir module, Dbgi-bearing)"
+path = "crates/rizer-beam-format/tests/fixtures/elixir_simple.beam"
