@@ -236,16 +236,14 @@ companion-deployment story matches `ets::first_keys` and
 ```text
 pub fn all(rpc: &mut Rpc) -> Result<(PendingId, DistMessage, ReplyParser<Vec<EtsTableId>>), ClusterError>;
 
-pub fn info(rpc: &mut Rpc, table: EtsTableRef, keys: EtsInfoKeys) -> Result<(PendingId, DistMessage, ReplyParser<EtsInfo>), ClusterError>;
+pub fn info(rpc: &mut Rpc, table: EtsTableId, keys: EtsInfoKeys) -> Result<(PendingId, DistMessage, ReplyParser<EtsInfo>), ClusterError>;
 
-pub fn first_keys(rpc: &mut Rpc, table: EtsTableRef, max: usize) -> Result<(PendingId, DistMessage, ReplyParser<Vec<Term>>), ClusterError>;
+pub fn first_keys(rpc: &mut Rpc, table: EtsTableId, max: usize) -> Result<(PendingId, DistMessage, ReplyParser<Vec<Term>>), ClusterError>;
 ```
 
 `EtsTableId` is `Reference(Reference) | Name(Atom)` (the two
-shapes `ets:all/0` returns).
-
-`EtsTableRef` accepts the same shapes (the `info`/`first` calls
-use either an atom name or the reference table id).
+shapes `ets:all/0` returns; the same shapes accepted by
+`info`/`first` calls).
 
 `EtsInfoKeys` covers the v0.1-supported subset: `name`, `type`,
 `size`, `memory`, `owner`, `protection`, `keypos`,

@@ -72,6 +72,18 @@ impl SupervisorRef {
     }
 }
 
+impl From<Pid> for SupervisorRef {
+    fn from(p: Pid) -> Self {
+        Self::Pid(p)
+    }
+}
+
+impl From<Atom> for SupervisorRef {
+    fn from(a: Atom) -> Self {
+        Self::Name(a)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // ChildKind / ChildSpec / SupervisionTree
 // ---------------------------------------------------------------------------
@@ -94,7 +106,7 @@ pub enum ChildKind {
 /// - `Child`: a pid or the atom `restarting` or `undefined`.
 /// - `Type`: `worker | supervisor`.
 /// - `Modules`: list of atoms or the atom `dynamic`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChildSpec {
     /// Child specification identifier (any term).
     pub id: Term,
@@ -110,7 +122,7 @@ pub struct ChildSpec {
 ///
 /// The bare `supervision_tree` verb returns exactly one level.
 /// The [`crate::Session::supervision_tree`] method walks recursively.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SupervisionTree {
     /// The supervisor whose children were queried.
     pub supervisor: SupervisorRef,
@@ -177,8 +189,7 @@ pub fn supervision_tree(
         tail: Box::new(Term::Nil),
     };
     let (id, msg) = rpc.call(supervisor, which_children, args);
-    let root_copy = root.clone();
-    let parser = ReplyParser::new(move |t| parse_which_children(t, root_copy.clone()));
+    let parser = ReplyParser::new(move |t| parse_which_children(t, root));
     Ok((id, msg, parser))
 }
 

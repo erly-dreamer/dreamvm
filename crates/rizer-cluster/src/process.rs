@@ -85,8 +85,9 @@ pub use rizer_process_info::{
 ///
 /// Construct with [`ProcessInfoKeys::default_set`],
 /// [`ProcessInfoKeys::all`], or wrap an existing `Vec<Item>`
-/// directly. The set is ordered: OTP returns the result list in the
-/// same order as the keys passed in.
+/// directly. Order matters: OTP returns the result list in the
+/// same order as the keys passed in. Duplicates are not deduplicated
+/// by this wrapper -- the inner `Vec` is the source of truth.
 #[derive(Debug, Clone)]
 pub struct ProcessInfoKeys(pub Vec<Item>);
 

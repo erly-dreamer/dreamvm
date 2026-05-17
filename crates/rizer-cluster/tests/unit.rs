@@ -15,7 +15,7 @@
 use rizer_cluster::{
     ClusterError, ReplyParseError, TermDescription,
     app::{ChildKind, SupervisorRef},
-    ets::{EtsInfoKey, EtsInfoKeys, EtsTableId, EtsTableRef},
+    ets::{EtsInfoKey, EtsInfoKeys, EtsTableId},
     process::{Item, LinkTarget, MonitorTarget, ProcessInfoKeys, ProcessPriority, ProcessStatus},
     system::{StatisticsKey, StatisticsValue, SystemInfoKey, SystemInfoValue},
 };
@@ -720,7 +720,7 @@ fn ets_all_rejects_pid_in_list() {
 #[test]
 fn ets_info_parses_full_proplist() {
     let mut rpc = test_rpc();
-    let table = EtsTableRef::Name(atom("ac_tab"));
+    let table = EtsTableId::Name(atom("ac_tab"));
     let keys = EtsInfoKeys::all();
     let (_, _, parser) = rizer_cluster::ets::info(&mut rpc, table, keys).expect("ets:info");
     let reply = make_list(vec![
@@ -753,7 +753,7 @@ fn ets_info_parses_full_proplist() {
 #[test]
 fn ets_info_undefined_returns_default() {
     let mut rpc = test_rpc();
-    let table = EtsTableRef::Name(atom("no_such_table"));
+    let table = EtsTableId::Name(atom("no_such_table"));
     let keys = EtsInfoKeys::all();
     let (_, _, parser) = rizer_cluster::ets::info(&mut rpc, table, keys).expect("ets:info");
     let result = parser
@@ -766,7 +766,7 @@ fn ets_info_undefined_returns_default() {
 #[test]
 fn ets_info_bad_type_atom_returns_error() {
     let mut rpc = test_rpc();
-    let table = EtsTableRef::Name(atom("t"));
+    let table = EtsTableId::Name(atom("t"));
     let keys = EtsInfoKeys(vec![EtsInfoKey::Type]);
     let (_, _, parser) = rizer_cluster::ets::info(&mut rpc, table, keys).expect("ets:info");
     let reply = make_list(vec![tuple2(
@@ -1035,7 +1035,7 @@ mod drive_loop_routing {
 #[test]
 fn ets_first_keys_parser_happy_path() {
     let mut rpc = test_rpc();
-    let table = EtsTableRef::Name(atom("my_table"));
+    let table = EtsTableId::Name(atom("my_table"));
     let (_, _, parser) = rizer_cluster::ets::first_keys(&mut rpc, table, 3).expect("first_keys");
 
     // {ok, [key1, key2]}
@@ -1052,7 +1052,7 @@ fn ets_first_keys_parser_happy_path() {
 #[test]
 fn ets_first_keys_parser_empty_list() {
     let mut rpc = test_rpc();
-    let table = EtsTableRef::Name(atom("empty"));
+    let table = EtsTableId::Name(atom("empty"));
     let (_, _, parser) = rizer_cluster::ets::first_keys(&mut rpc, table, 10).expect("first_keys");
 
     // {ok, []}
@@ -1064,7 +1064,7 @@ fn ets_first_keys_parser_empty_list() {
 #[test]
 fn ets_first_keys_parser_error_tuple() {
     let mut rpc = test_rpc();
-    let table = EtsTableRef::Name(atom("gone"));
+    let table = EtsTableId::Name(atom("gone"));
     let (_, _, parser) = rizer_cluster::ets::first_keys(&mut rpc, table, 5).expect("first_keys");
 
     // {error, badarg}: companion returned a documented failure; must surface
@@ -1087,7 +1087,7 @@ fn ets_first_keys_parser_error_tuple() {
 #[test]
 fn ets_first_keys_parser_malformed_shape() {
     let mut rpc = test_rpc();
-    let table = EtsTableRef::Name(atom("tab"));
+    let table = EtsTableId::Name(atom("tab"));
     let (_, _, parser) = rizer_cluster::ets::first_keys(&mut rpc, table, 2).expect("first_keys");
 
     // Just an atom (not a tuple)
@@ -1312,7 +1312,7 @@ mod session_codec_delegation {
 // ---------------------------------------------------------------------------
 
 mod session_companion_tests {
-    use rizer_cluster::ets::EtsTableRef;
+    use rizer_cluster::ets::EtsTableId;
     use rizer_cluster::{ClusterError, Session, SessionError};
     use rizer_etf::Term;
     use rizer_otp_harness::mock::{MockAdapter, atom_term};
@@ -1352,7 +1352,7 @@ mod session_companion_tests {
         let (mut adapter, _sent) = MockAdapter::new(vec![atom_term("non_existing")]);
         let mut session = Session::new(&mut rpc, &mut adapter);
 
-        let table = EtsTableRef::Name(atom("my_table"));
+        let table = EtsTableId::Name(atom("my_table"));
         let err = session
             .ets_first_keys(table, 10, Duration::from_secs(1))
             .expect_err("should fail with CompanionRequired");
@@ -1385,7 +1385,7 @@ mod session_companion_tests {
         let (mut adapter, _sent) = MockAdapter::new(vec![probe_reply, ets_reply]);
         let mut session = Session::new(&mut rpc, &mut adapter);
 
-        let table = EtsTableRef::Name(atom("my_table"));
+        let table = EtsTableId::Name(atom("my_table"));
         let keys = session
             .ets_first_keys(table, 10, Duration::from_secs(1))
             .expect("ets_first_keys");
@@ -1403,7 +1403,7 @@ mod session_companion_tests {
         let (mut adapter, _sent) = MockAdapter::new(vec![probe_reply, ets_reply]);
         let mut session = Session::new(&mut rpc, &mut adapter);
 
-        let table = EtsTableRef::Name(atom("my_table"));
+        let table = EtsTableId::Name(atom("my_table"));
         let keys = session
             .ets_first_keys(table, 5, Duration::from_secs(1))
             .expect("cover_compiled companion should be accepted");

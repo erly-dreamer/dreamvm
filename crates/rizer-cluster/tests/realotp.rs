@@ -20,7 +20,7 @@ use std::time::Duration;
 use rizer_cluster::{
     Session,
     app::SupervisorRef,
-    ets::{EtsInfoKeys, EtsTableRef},
+    ets::{EtsInfoKeys, EtsTableId},
     process::ProcessInfoKeys,
     system::{StatisticsKey, SystemInfoKey},
 };
@@ -224,7 +224,7 @@ fn cluster_verbs_against_real_otp() {
     // -----------------------------------------------------------------------
     // ets::info -- use the first table.
     // -----------------------------------------------------------------------
-    let first_table: EtsTableRef = tables[0].clone().into();
+    let first_table: EtsTableId = tables[0].clone();
     let ets_info = session
         .ets_info(first_table, EtsInfoKeys::all(), timeout)
         .expect("ets:info");
@@ -468,7 +468,7 @@ fn ets_first_keys_against_real_otp_with_companion() {
 
     // Now use Session to call ets_first_keys on `ac_tab` (always present).
     let mut session = Session::new(&mut rpc, &mut conn);
-    let table = EtsTableRef::Name(atom("ac_tab"));
+    let table = EtsTableId::Name(atom("ac_tab"));
     let keys = session
         .ets_first_keys(table, 5, timeout)
         .expect("ets_first_keys");

@@ -304,7 +304,7 @@ impl<'a, A: Adapter> Session<'a, A> {
     /// Call `ets:info/1` for `table`, filtered to `keys`.
     pub fn ets_info(
         &mut self,
-        table: ets::EtsTableRef,
+        table: ets::EtsTableId,
         keys: ets::EtsInfoKeys,
         timeout: Duration,
     ) -> Result<ets::EtsInfo, SessionError<A::Error>> {
@@ -396,7 +396,7 @@ impl<'a, A: Adapter> Session<'a, A> {
     /// Erlang terms.
     pub fn ets_first_keys(
         &mut self,
-        table: ets::EtsTableRef,
+        table: ets::EtsTableId,
         max: usize,
         timeout: Duration,
     ) -> Result<Vec<rizer_etf::Term>, SessionError<A::Error>> {

@@ -33,10 +33,12 @@ use rizer_erldist::DistMessage;
 // EtsTableId
 // ---------------------------------------------------------------------------
 
-/// The identifier of an ETS table as returned by `ets:all/0`.
+/// The identifier of an ETS table.
 ///
-/// In OTP 23+, the identifier is a `reference()`. Names are the
-/// registered atom names for named tables.
+/// Used both as the return value of `ets:all/0` and as the argument
+/// shape accepted by `ets:info/1`. In OTP 23+, the reference variant
+/// is a `reference()`; the name variant is the registered atom name
+/// for named tables.
 /// Reference: `lib/stdlib/src/ets.erl::all/0`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EtsTableId {
@@ -46,36 +48,12 @@ pub enum EtsTableId {
     Name(Atom),
 }
 
-// ---------------------------------------------------------------------------
-// EtsTableRef
-// ---------------------------------------------------------------------------
-
-/// A reference to an ETS table for use in `info` calls.
-///
-/// Accepts both the reference and the atom-name shapes.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum EtsTableRef {
-    /// Reference-typed identifier.
-    Reference(Ref),
-    /// Atom name.
-    Name(Atom),
-}
-
-impl EtsTableRef {
+impl EtsTableId {
     /// Convert to the ETF term shape OTP expects.
     pub(crate) fn to_term(&self) -> Term {
         match self {
             Self::Reference(r) => Term::Reference(r.clone()),
             Self::Name(a) => Term::Atom(a.clone()),
-        }
-    }
-}
-
-impl From<EtsTableId> for EtsTableRef {
-    fn from(id: EtsTableId) -> Self {
-        match id {
-            EtsTableId::Reference(r) => Self::Reference(r),
-            EtsTableId::Name(a) => Self::Name(a),
         }
     }
 }
@@ -86,12 +64,24 @@ impl From<EtsTableId> for EtsTableRef {
 
 /// The set of ETS table info keys to query.
 ///
-/// `EtsInfoKeys::ALL` is the full v0.1-supported set.
+/// Construct with [`EtsInfoKeys::default_set`], [`EtsInfoKeys::all`],
+/// or wrap an existing `Vec<EtsInfoKey>` directly. Order matters: OTP
+/// returns the result list in the same order as the keys passed in.
+/// Duplicates are not deduplicated by this wrapper -- the inner `Vec`
+/// is the source of truth.
 #[derive(Debug, Clone)]
 pub struct EtsInfoKeys(pub Vec<EtsInfoKey>);
 
 impl EtsInfoKeys {
-    /// All v0.1-supported keys.
+    /// The full v0.1-supported set, in a stable order.
+    pub const DEFAULT: &'static [EtsInfoKey] = EtsInfoKey::ALL;
+
+    /// Build an `EtsInfoKeys` from the default subset.
+    pub fn default_set() -> Self {
+        Self(Self::DEFAULT.to_vec())
+    }
+
+    /// Build an `EtsInfoKeys` containing every v0.1-supported key.
     pub fn all() -> Self {
         Self(EtsInfoKey::ALL.to_vec())
     }
@@ -272,7 +262,7 @@ fn parse_all(t: Term) -> Result<Vec<EtsTableId>, ReplyParseError> {
 /// Reference: `lib/stdlib/src/ets.erl::info/1`.
 pub fn info(
     rpc: &mut Rpc,
-    table: EtsTableRef,
+    table: EtsTableId,
     keys: EtsInfoKeys,
 ) -> Result<(PendingId, DistMessage, ReplyParser<EtsInfo>), ClusterError> {
     let ets = known_atom("ets");
@@ -419,7 +409,7 @@ fn apply_ets_info_key(
 /// `crates/rizer-companion-beams/companion/rizer_companion.erl`.
 pub fn first_keys(
     rpc: &mut Rpc,
-    table: EtsTableRef,
+    table: EtsTableId,
     max: usize,
 ) -> Result<(PendingId, DistMessage, ReplyParser<Vec<Term>>), ClusterError> {
     let module = known_atom("rizer_companion");
