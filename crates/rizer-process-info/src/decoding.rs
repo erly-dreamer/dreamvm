@@ -554,7 +554,13 @@ fn decode_monitors(t: &Term, call: &'static str) -> Result<Vec<MonitorTarget>, P
                 out.push(target);
             }
             _ => {
-                // Unknown monitor type tag: ignore for forward-compatibility.
+                // Unknown monitor type tag. Per `docs/stewardship/ecosystem-citizenship.md`
+                // ("no silent OTP-version drift"), fail loud rather than dropping
+                // the entry: the tag is the discriminant, so swallowing it would
+                // hide a new OTP-side variant. `Item::Monitors` plus the tag term
+                // is enough for an operator to grep `lib/erts` for the
+                // unrecognised atom.
+                return Err(decode_error(Item::Monitors, &tup[0], call));
             }
         }
     }

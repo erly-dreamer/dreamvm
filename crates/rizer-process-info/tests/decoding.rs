@@ -415,6 +415,28 @@ fn monitors_bad_entry_arity() {
     ));
 }
 
+#[test]
+fn monitors_unknown_tag_fails_loud() {
+    // OTP today emits `process` / `port` only (erlang.erl:8420-8422). A new
+    // tag (e.g. a future `time_offset`-style monitor variant) must surface
+    // as a typed decode error, not be silently dropped: dropping would hide
+    // an OTP-version drift. See `docs/stewardship/ecosystem-citizenship.md`.
+    let entry = Term::Tuple(vec![atom_term("future_variant"), atom_term("ignored")]);
+    let mon_list = Term::List {
+        elements: vec![entry],
+        tail: Box::new(Term::Nil),
+    };
+    let reply = proplist_reply("monitors", mon_list);
+    let err = query_one(Item::Monitors, reply).unwrap_err();
+    assert!(matches!(
+        err,
+        ProcessInfoError::DecodeItem {
+            item: Item::Monitors,
+            ..
+        }
+    ));
+}
+
 // ---------------------------------------------------------------------------
 // monitored_by
 // ---------------------------------------------------------------------------
