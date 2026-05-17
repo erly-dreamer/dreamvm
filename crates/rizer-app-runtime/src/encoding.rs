@@ -40,10 +40,9 @@ pub fn encode_which_applications_call() -> RpcEnvelope {
 /// (identical wire shape to `which_applications/0`, per the OTP spec
 /// at `lib/kernel/src/application.erl:746-749`).
 ///
-/// Not used by [`AppRuntimeLive`] itself -- exposed for the sans-io
-/// `rizer-cluster::app` consumer that delegates here.
-///
-/// [`AppRuntimeLive`]: crate::AppRuntimeLive
+/// Not used by `rizer_app_runtime_live::AppRuntimeLive` itself --
+/// exposed for the sans-io `rizer-cluster::app` consumer that
+/// delegates here.
 pub fn encode_loaded_applications_call() -> RpcEnvelope {
     RpcEnvelope {
         module: known_atom("application"),

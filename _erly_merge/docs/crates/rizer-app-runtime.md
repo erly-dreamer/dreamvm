@@ -2,8 +2,9 @@
 
 Status: ready (post-ADR-0017 split; sans-io codec)
 Release: v0.1
-Layer: 4 (depends on `rizer-symbols`, `rizer-etf`, `rizer-rpc`,
-`rizer-erldist`)
+Layer: 4 (direct deps: `rizer-symbols`, `rizer-etf`, `rizer-rpc`;
+`rizer-erldist` is pulled transitively via `rizer-rpc` and is not
+named in this crate's `Cargo.toml`)
 Peer-OTP: 26.0+ (per `docs/stewardship/peer-otp-range.md` default;
 `optional_applications` is OTP-26+ but absence on older peers
 surfaces as a missing key, not an error)
