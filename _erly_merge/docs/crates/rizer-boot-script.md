@@ -344,7 +344,7 @@ trust-model defaults apply.
   round-trip; per-error-variant; edge cases (empty
   instructions, multi-arg MFA, UTF-8 strings, STRING_EXT
   vs LIST decoding).
-- **Real fixtures** (`tests/realfixture.rs`): three committed
+- **Real fixtures** (`tests/realfixture.rs`): two committed
   `.boot` files from the OTP bootstrap. Test asserts the
   parsed `BootScript` for each has the expected `name`, `vsn`,
   instruction count, and at least one of each instruction-tag
