@@ -81,7 +81,7 @@ pub fn parse_term(term: rizer_etf::Term)
 ///
 /// `analyse/2` (single-module form) returns a
 /// `{Mod, ModCallCount, FuncList}` tuple instead. The parser
-/// accepts both: the 2-tuple form lifts to a single-module
+/// accepts both: the 3-tuple form lifts to a single-module
 /// analysis with `total_call_count == ModCallCount`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CprofAnalysis {
@@ -151,14 +151,9 @@ pub struct CprofMfa {
     pub arity: u32,
 }
 
-impl CprofMfa {
-    /// Format as `module:function/arity`. Atom names are
-    /// single-quoted when required, per Erlang convention
-    /// (delegating to `rizer_symbols::push_atom_name`).
-    pub fn to_mfa_string(&self) -> String;
-}
-
-/// `Display` delegates to `to_mfa_string`.
+/// `Display` formats as `module:function/arity`. Atom names are
+/// single-quoted when required, per Erlang convention
+/// (the impl on `rizer_symbols::Mfa` calls `push_atom_name`).
 impl fmt::Display for CprofMfa { ... }
 
 // ----- error type --------------------------------------------------
