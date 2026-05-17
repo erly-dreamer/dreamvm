@@ -77,10 +77,10 @@ output. `rizer-dialect` is where they converge.
 |-------|----------------|----------------|---------------|
 | Erlang atom `foo` | `foo` | `:foo` | `foo` |
 | Erlang atom `'Foo'` | `'Foo'` | `:'Foo'` | `'Foo'` |
-| Elixir module `Elixir.Foo.Bar` | `Elixir.Foo.Bar` | `Foo.Bar` | `Elixir.Foo.Bar` |
+| Elixir module `Elixir.Foo.Bar` | `'Elixir.Foo.Bar'` | `Foo.Bar` | `'Elixir.Foo.Bar'` |
 | Gleam module `mod@sub` | `mod@sub` | `:mod@sub` | `mod/sub` |
 | Erlang module `lists` | `lists` | `:lists` | `lists` |
-| Elixir module `Elixir.Foo.Bar` (as FunctionRef) | `Elixir.Foo.Bar:f/1` | `Foo.Bar.f/1` | `Elixir.Foo.Bar:f/1` |
+| Elixir module `Elixir.Foo.Bar` (as FunctionRef) | `'Elixir.Foo.Bar':f/1` | `Foo.Bar.f/1` | `'Elixir.Foo.Bar':f/1` |
 | Gleam module `mod@sub` (as FunctionRef) | `mod@sub:f/1` | `:mod@sub.f/1` | `mod/sub.f/1` |
 | Erlang module MFA (`lists:reverse/1`) | `lists:reverse/1` | `:lists.reverse/1` | `lists:reverse/1` |
 | Elixir module MFA (`Elixir.Foo.Bar:baz/0`) | `'Elixir.Foo.Bar':baz/0` | `Foo.Bar.baz/0` | `'Elixir.Foo.Bar':baz/0` |
