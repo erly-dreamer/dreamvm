@@ -66,7 +66,8 @@ impl TryFrom<u8> for Protocol {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RegisterRequest {
     /// Short node name (the `name` part of `name@host`), UTF-8,
-    /// 1..=255 bytes, no NUL characters.
+    /// 1..=1020 bytes (MAXSYMLEN) and 1..=255 characters (verify_utf8),
+    /// no NUL characters.
     pub name: String,
     /// Distribution-protocol listen port for this node.
     pub port: u16,

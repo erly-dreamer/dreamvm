@@ -123,8 +123,8 @@ pub fn encode_register(req: &RegisterRequest) -> Result<Vec<u8>, EpmdError> {
 /// the name as raw UTF-8 bytes (no NUL terminator on the wire).
 ///
 /// Returns `Err(EpmdError::NameLengthExceeded)` for names longer than
-/// 255 bytes and `Err(EpmdError::NameContainsNul)` for names containing
-/// NUL bytes.
+/// 1020 bytes (MAXSYMLEN) or 255 characters (verify_utf8), and
+/// `Err(EpmdError::NameContainsNul)` for names containing NUL bytes.
 ///
 /// Reference: `erts/epmd/src/epmd_srv.c:845-872`.
 pub fn encode_port_please(name: &str) -> Result<Vec<u8>, EpmdError> {
