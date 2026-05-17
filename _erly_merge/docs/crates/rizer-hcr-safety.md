@@ -6,7 +6,7 @@ Layer: 7 (see xtask layer map; depends on `rizer-symbols`,
 `rizer-diagnostics`, `rizer-beam-format`, `rizer-erl-ast`,
 `rizer-spec`, `rizer-beam-diff`, `rizer-spec-diff`,
 `rizer-appup`, `rizer-relup`, `rizer-release`,
-`rizer-code-server-model`, and optionally `rizer-cluster`;
+`rizer-code-server-model`;
 `rizer-etf` is a dev-dependency only)
 
 ## What this crate is
@@ -310,9 +310,9 @@ pub enum FindingKind {
     /// - both sides claim `-behaviour(gen_server)`,
     /// - `init/1`'s return-spec or absform body changed
     ///   structurally,
-    /// - `code_change/3` is absent on the new side or
-    ///   syntactically a stub (returns `{ok, State}` with no
-    ///   migration logic).
+    /// - `code_change/3` is absent on the new side (presence
+    ///   check only; stub-vs-real-handler analysis is deferred
+    ///   to a follow-on).
     GenServerStateShapeChange {
         has_code_change: bool,
         confidence: ChangeConfidence,
@@ -388,8 +388,8 @@ pub enum FindingKind {
 }
 
 pub enum ChangeConfidence {
-    /// The structural-diff signal is strong (e.g. spec change
-    /// + record-field change in `init/1`).
+    /// The structural-diff signal is strong (e.g. `init/1`
+    /// spec changed).
     High,
     /// The structural-diff signal is moderate (e.g. `init/1`
     /// body changed but no spec evidence).
@@ -513,11 +513,12 @@ or add new variants (per the additive-evolution discipline).
   Fixtures regenerate via a `cargo xtask
   gen-hcr-safety-fixtures` that compiles the test sources
   with `mise`-pinned OTP and commits the resulting BEAMs.
-- Unit tests covering every `FindingKind` variant on
-  hand-constructed `HcrSafetyInput` values (no fixture
-  dependency) -- the real-fixture tests prove the
-  end-to-end path; the unit tests prove each finding's
-  detection logic in isolation.
+- Unit tests covering every `FindingKind` variant (no
+  fixture dependency) -- tests either construct a minimal
+  `HcrSafetyInput` and call `analyze`, or exercise the
+  detector directly via its `check*` function. The real-
+  fixture tests prove the end-to-end path; the unit tests
+  prove each finding's detection logic in isolation.
 - Property tests covering the verdict-aggregation rule
   (most-severe finding's severity wins) and the
   no-findings-implies-safe rule.
@@ -565,9 +566,9 @@ to act on the report.
   specific finding and asserts the variant + severity.
 - **Real-fixture pairs.** Five committed BEAM-pair
   fixtures (see Definition of done) exercising the
-  end-to-end pipeline. Each fixture has a committed
-  expected-report digest; the test asserts the analyzer
-  produces a structurally-matching report.
+  end-to-end pipeline. Each fixture test asserts the
+  expected verdict and the presence of specific finding
+  kinds via `analyze_pair`.
 - **Property tests.** Verdict aggregation: a report's
   verdict equals the most-severe finding's severity (with
   no findings -> `Safe`). Total-function: `analyze`
