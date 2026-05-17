@@ -487,9 +487,50 @@ fn format_term_as_literal(val: &Term, out: &mut String, ctxt: Ctxt) {
             }
             out.push_str("}#");
         }
-        Term::BitBinary(_) => {
-            // Rare in Core Erlang; emit as a comment placeholder.
+        Term::BitBinary(bb) => {
+            // Bitstring literal: render every complete byte as an 8-bit
+            // segment, then the trailing partial byte as a segment whose
+            // size equals `bits_in_last_byte`. Mirrors OTP's
+            // `core_pp:segs_from_bitstring/1`
+            // (`lib/compiler/src/core_pp.erl` lines 580-595): each leading
+            // byte is `#<H>(8,1,'integer',['unsigned'|['big'|[]]])`; the
+            // tail byte is `#<I>(N,1,'integer',['unsigned'|['big'|[]]])`
+            // with `I = byte >> (8 - N)`.
+            let bytes = bb.bytes();
+            let bits = bb.bits_in_last_byte();
             out.push_str("#{");
+            let mut first = true;
+            // Determine split point: when `bits == 0`, `bytes` is empty
+            // (enforced by `BitBinary::new`) so there is no leading or
+            // trailing byte. When `bits == 8`, every byte is complete and
+            // there is no partial trailing byte. Otherwise the last byte
+            // carries `bits` significant high bits.
+            let (full, partial) = if bytes.is_empty() || bits == 8 {
+                (bytes, None)
+            } else {
+                let split = bytes.len() - 1;
+                (&bytes[..split], Some((bytes[split], bits)))
+            };
+            for byte in full {
+                if !first {
+                    out.push(',');
+                }
+                first = false;
+                out.push_str("#<");
+                out.push_str(&byte.to_string());
+                out.push_str(">(8,1,'integer',['unsigned'|['big'|[]]])");
+            }
+            if let Some((byte, n)) = partial {
+                if !first {
+                    out.push(',');
+                }
+                let value = byte >> (8 - n);
+                out.push_str("#<");
+                out.push_str(&value.to_string());
+                out.push_str(">(");
+                out.push_str(&n.to_string());
+                out.push_str(",1,'integer',['unsigned'|['big'|[]]])");
+            }
             out.push_str("}#");
         }
         Term::Map(pairs) => {
@@ -1024,5 +1065,61 @@ fn atom_display_len(name: &str) -> usize {
         name.len() + 2
     } else {
         name.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rizer_etf::{BitBinary, Term};
+
+    fn render_literal(term: &Term) -> String {
+        let mut out = String::new();
+        format_term_as_literal(term, &mut out, Ctxt::new());
+        out
+    }
+
+    #[test]
+    fn bitbinary_full_bytes_render_as_eight_bit_segments() {
+        // `bits_in_last_byte == 8` means every byte is complete; treat
+        // identically to a full byte sequence.
+        let bb = BitBinary::new(vec![0xAB, 0xCD], 8).unwrap();
+        let s = render_literal(&Term::BitBinary(bb));
+        // Two complete 8-bit segments, no partial.
+        assert_eq!(
+            s,
+            "#{#<171>(8,1,'integer',['unsigned'|['big'|[]]]),\
+             #<205>(8,1,'integer',['unsigned'|['big'|[]]])}#"
+        );
+    }
+
+    #[test]
+    fn bitbinary_empty_renders_empty_braces() {
+        let bb = BitBinary::new(vec![], 0).unwrap();
+        let s = render_literal(&Term::BitBinary(bb));
+        assert_eq!(s, "#{}#");
+    }
+
+    #[test]
+    fn bitbinary_partial_tail_renders_with_significant_bits() {
+        // 3-bit tail: top 3 bits of 0xE0 (0b11100000) are `0b111` == 7.
+        // Per OTP `core_pp:segs_from_bitstring/1`, the integer value
+        // emitted is the shifted-down significant-bit count.
+        let bb = BitBinary::new(vec![0xAB, 0xE0], 3).unwrap();
+        let s = render_literal(&Term::BitBinary(bb));
+        // 1 leading 8-bit segment (171) + 1 trailing 3-bit segment (7).
+        assert_eq!(
+            s,
+            "#{#<171>(8,1,'integer',['unsigned'|['big'|[]]]),\
+             #<7>(3,1,'integer',['unsigned'|['big'|[]]])}#"
+        );
+    }
+
+    #[test]
+    fn bitbinary_single_partial_byte_renders_only_tail_segment() {
+        // Single byte with 5 significant bits: 0xF8 = 0b11111000; top 5 bits = 31.
+        let bb = BitBinary::new(vec![0xF8], 5).unwrap();
+        let s = render_literal(&Term::BitBinary(bb));
+        assert_eq!(s, "#{#<31>(5,1,'integer',['unsigned'|['big'|[]]])}#");
     }
 }
