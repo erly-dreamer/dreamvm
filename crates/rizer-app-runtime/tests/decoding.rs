@@ -713,6 +713,58 @@ fn get_key_bad_outer_tuple_is_unexpected_reply() {
 }
 
 // ---------------------------------------------------------------------------
+// decode_string charlist failure modes
+// ---------------------------------------------------------------------------
+
+#[test]
+fn decode_string_bad_codepoint_shape_fails_loud() {
+    // A charlist element that is not a non-negative integer (here, an atom)
+    // is a wire-shape mismatch: silently dropping it would return a string
+    // that misrepresents the source. Previously: `_ => {}` swallowed.
+    // Now: typed `DecodeKey` with the offending term's description.
+    let bad_charlist = proper_list(vec![
+        Term::SmallInteger(65), // 'A'
+        atom_term("not_an_integer"),
+    ]);
+    // Exercise via `get_key` description, which routes through `decode_string`.
+    let reply = ok_reply(bad_charlist);
+    let err =
+        parse_get_key_reply(reply, ApplicationKey::Description, GET_KEY).expect_err("should fail");
+    assert!(
+        matches!(
+            err,
+            AppRuntimeError::DecodeKey {
+                key: ErrorKey::GetKey(ApplicationKey::Description),
+                ..
+            }
+        ),
+        "expected DecodeKey(GetKey(Description)), got {err:?}"
+    );
+}
+
+#[test]
+fn decode_string_out_of_range_codepoint_fails_loud() {
+    // A codepoint that overflows the Unicode scalar range (e.g. a surrogate
+    // half or a value above 0x10FFFF) cannot be a valid charlist element.
+    // Previously: `char::from_u32` returned `None` and the codepoint was
+    // silently dropped.
+    let bad_charlist = proper_list(vec![Term::SmallInteger(65), Term::Integer(0xD800)]);
+    let reply = ok_reply(bad_charlist);
+    let err =
+        parse_get_key_reply(reply, ApplicationKey::Description, GET_KEY).expect_err("should fail");
+    assert!(
+        matches!(
+            err,
+            AppRuntimeError::DecodeKey {
+                key: ErrorKey::GetKey(ApplicationKey::Description),
+                ..
+            }
+        ),
+        "expected DecodeKey(GetKey(Description)), got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // TermDescription coverage
 // ---------------------------------------------------------------------------
 

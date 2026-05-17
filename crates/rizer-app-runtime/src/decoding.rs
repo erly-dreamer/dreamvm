@@ -492,18 +492,33 @@ pub(crate) fn decode_string(
         Term::List { elements, .. } => {
             let mut s = String::with_capacity(elements.len());
             for e in elements {
-                match e {
-                    Term::SmallInteger(n) => {
-                        if let Some(c) = char::from_u32(*n as u32) {
-                            s.push(c);
-                        }
+                // OTP charlists are lists of valid Unicode codepoints. A bad
+                // element shape (non-integer, negative, or out-of-range for
+                // `char::from_u32`) is a wire-shape mismatch -- surface it as
+                // `DecodeKey` rather than silently dropping the codepoint and
+                // returning a string that misrepresents the source. The
+                // offending term is described via `describe_term` so the
+                // operator sees what shape arrived.
+                let codepoint: u32 = match e {
+                    Term::SmallInteger(n) if *n >= 0 => *n as u32,
+                    Term::Integer(n) if *n >= 0 => *n as u32,
+                    other => {
+                        return Err(AppRuntimeError::DecodeKey {
+                            call,
+                            key,
+                            got: describe_term(other),
+                        });
                     }
-                    Term::Integer(n) if *n >= 0 => {
-                        if let Some(c) = char::from_u32(*n as u32) {
-                            s.push(c);
-                        }
+                };
+                match char::from_u32(codepoint) {
+                    Some(c) => s.push(c),
+                    None => {
+                        return Err(AppRuntimeError::DecodeKey {
+                            call,
+                            key,
+                            got: describe_term(e),
+                        });
                     }
-                    _ => {}
                 }
             }
             Ok(s)
