@@ -5,23 +5,19 @@
 
 use std::io::Write;
 
-use rizer_cluster::{
-    Session,
-    process::{
-        Item, LinkTarget, MonitorBy, MonitorTarget, ProcessInfo, ProcessInfoKeys, ProcessPriority,
-        ProcessStatus, RegisteredEntry,
-    },
+use rizer_cluster::process::{
+    Item, LastCalls, LinkTarget, MfaLocation, MonitorBy, MonitorTarget, ProcessInfo,
+    ProcessInfoKeys, ProcessPriority, ProcessStatus, RegisteredEntry, StackFrame, StackFrameArity,
 };
-use rizer_erldist_blocking::DistConnection;
 use rizer_symbols::Pid;
 
 use crate::args::{
     ProcessInfoArgs, ProcessIsAlive, ProcessListArgs, ProcessRegisteredArgs, ProcessWhereis,
 };
-use crate::connect::open;
+use crate::connect::with_session;
 use crate::error::{CliError, EXIT_SUCCESS, session_error_to_cli};
 use crate::parse::{parse_pid, str_to_atom};
-use crate::render::KeyValueTable;
+use crate::render::{KeyValueTable, format_term};
 
 // ---------------------------------------------------------------------------
 // process list
@@ -262,10 +258,10 @@ fn render_process_info(info: &ProcessInfo, out: &mut dyn Write) {
             t.push("gc.min_bin_vheap_size", n.to_string());
         }
         if let Some(mhs) = &gc.max_heap_size {
-            t.push("gc.max_heap_size", format!("{mhs:?}"));
+            t.push("gc.max_heap_size", format_term(mhs));
         }
         for (k, v) in &gc.extra {
-            t.push(format!("gc.{}", k.as_str()), format!("{v:?}"));
+            t.push(format!("gc.{}", k.as_str()), format_term(v));
         }
     }
     if let Some(err) = &info.error_handler {
@@ -274,8 +270,95 @@ fn render_process_info(info: &ProcessInfo, out: &mut dyn Write) {
     if let Some(msgs) = &info.messages {
         t.push("messages", format!("[{} message(s)]", msgs.len()));
     }
+    if let Some(n) = info.heap_size {
+        t.push("heap_size", format!("{n} words"));
+    }
+    if let Some(n) = info.stack_size {
+        t.push("stack_size", format!("{n} words"));
+    }
+    if let Some(loc) = &info.current_location {
+        t.push("current_location", format_mfa_location(loc));
+    }
+    if let Some(frames) = &info.current_stacktrace {
+        if frames.is_empty() {
+            t.push("current_stacktrace", "(empty)".to_owned());
+        } else {
+            for (i, f) in frames.iter().enumerate() {
+                t.push(format!("current_stacktrace[{i}]"), format_stack_frame(f));
+            }
+        }
+    }
+    if let Some(dict) = &info.dictionary {
+        if dict.is_empty() {
+            t.push("dictionary", "(empty)".to_owned());
+        } else {
+            for (k, v) in dict {
+                t.push(format!("dictionary[{}]", format_term(k)), format_term(v));
+            }
+        }
+    }
+    if let Some(lc) = &info.last_calls {
+        match lc {
+            LastCalls::Disabled => {
+                t.push("last_calls", "(disabled)".to_owned());
+            }
+            LastCalls::Enabled(calls) => {
+                if calls.is_empty() {
+                    t.push("last_calls", "(none)".to_owned());
+                } else {
+                    let formatted: Vec<String> = calls
+                        .iter()
+                        .map(|m| {
+                            format!("{}:{}/{}", m.module.as_str(), m.function.as_str(), m.arity)
+                        })
+                        .collect();
+                    t.push("last_calls", formatted.join(", "));
+                }
+            }
+        }
+    }
+    if let Some(trace_flags) = info.trace {
+        t.push("trace", format!("0x{trace_flags:x}"));
+    }
 
     t.render(out).ok();
+}
+
+fn format_mfa_location(loc: &MfaLocation) -> String {
+    let mfa = format!(
+        "{}:{}/{}",
+        loc.mfa.module.as_str(),
+        loc.mfa.function.as_str(),
+        loc.mfa.arity
+    );
+    match (&loc.file, loc.line) {
+        (Some(f), Some(l)) => format!("{mfa} ({f}:{l})"),
+        (Some(f), None) => format!("{mfa} ({f})"),
+        (None, Some(l)) => format!("{mfa} (line {l})"),
+        (None, None) => mfa,
+    }
+}
+
+fn format_stack_frame(f: &StackFrame) -> String {
+    let arity_str = match &f.arity {
+        StackFrameArity::Arity(a) => a.to_string(),
+        StackFrameArity::Args(args) => {
+            let parts: Vec<String> = args.iter().map(format_term).collect();
+            format!("({})", parts.join(", "))
+        }
+    };
+    let mfa = format!(
+        "{}:{}/{}",
+        f.module.as_str(),
+        f.function.as_str(),
+        arity_str
+    );
+    match (&f.file, f.line) {
+        (Some(file), Some(line)) => format!("{mfa} ({file}:{line})"),
+        (Some(file), None) => format!("{mfa} ({file})"),
+        (None, Some(line)) => format!("{mfa} (line {line})"),
+        (None, None) => mfa,
+    }
 }
 
 fn format_pid(pid: &Pid) -> String {
@@ -394,30 +477,4 @@ pub fn run_is_alive(args: &ProcessIsAlive, stdout: &mut dyn Write, stderr: &mut 
             )))
         }
     })
-}
-
-// ---------------------------------------------------------------------------
-// Helper: open a connection and run a closure that receives a Session
-// ---------------------------------------------------------------------------
-
-fn with_session<F>(conn: &crate::args::ConnectionArgs, stderr: &mut dyn Write, f: F) -> u8
-where
-    F: FnOnce(&mut Session<DistConnection>, u32, std::time::Duration) -> Result<u8, CliError>,
-{
-    let (mut dist_conn, mut rpc, rpc_timeout) = match open(conn) {
-        Ok(t) => t,
-        Err(e) => {
-            writeln!(stderr, "error: {e}").ok();
-            return e.code;
-        }
-    };
-    let peer_creation = dist_conn.peer().creation;
-    let mut session = Session::new(&mut rpc, &mut dist_conn);
-    match f(&mut session, peer_creation, rpc_timeout) {
-        Ok(code) => code,
-        Err(e) => {
-            writeln!(stderr, "error: {e}").ok();
-            e.code
-        }
-    }
 }

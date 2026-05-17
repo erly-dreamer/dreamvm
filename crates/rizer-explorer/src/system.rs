@@ -5,16 +5,14 @@
 
 use std::io::Write;
 
-use rizer_cluster::{
-    Session,
-    system::{MemorySnapshot, StatisticsKey, StatisticsValue, SystemInfoKey, SystemInfoValue},
+use rizer_cluster::system::{
+    MemorySnapshot, StatisticsKey, StatisticsValue, SystemInfoKey, SystemInfoValue,
 };
-use rizer_erldist_blocking::DistConnection;
 
 use crate::args::{
     SystemInfoArgs, SystemMemoryArgs, SystemPeersArgs, SystemSchedulersArgs, SystemStatsArgs,
 };
-use crate::connect::open;
+use crate::connect::with_session;
 use crate::error::{CliError, EXIT_SUCCESS, session_error_to_cli};
 use crate::render::{KeyValueTable, format_bytes};
 
@@ -230,7 +228,12 @@ fn render_statistics_value(v: &StatisticsValue, key: StatisticsKey, out: &mut dy
         StatisticsValue::SchedulerWallTime(opt) => match opt {
             Some(samples) => {
                 for s in samples {
-                    writeln!(out, "{s:?}").ok();
+                    writeln!(
+                        out,
+                        "scheduler {} active={} total={}",
+                        s.scheduler_id, s.active_time, s.total_time
+                    )
+                    .ok();
                 }
             }
             None => {
@@ -299,30 +302,4 @@ pub fn run_peers(args: &SystemPeersArgs, stdout: &mut dyn Write, stderr: &mut dy
             Ok(EXIT_SUCCESS)
         },
     )
-}
-
-// ---------------------------------------------------------------------------
-// Helper: open connection + session
-// ---------------------------------------------------------------------------
-
-fn with_session<F>(conn: &crate::args::ConnectionArgs, stderr: &mut dyn Write, f: F) -> u8
-where
-    F: FnOnce(&mut Session<DistConnection>, u32, std::time::Duration) -> Result<u8, CliError>,
-{
-    let (mut dist_conn, mut rpc, rpc_timeout) = match open(conn) {
-        Ok(t) => t,
-        Err(e) => {
-            writeln!(stderr, "error: {e}").ok();
-            return e.code;
-        }
-    };
-    let peer_creation = dist_conn.peer().creation;
-    let mut session = Session::new(&mut rpc, &mut dist_conn);
-    match f(&mut session, peer_creation, rpc_timeout) {
-        Ok(code) => code,
-        Err(e) => {
-            writeln!(stderr, "error: {e}").ok();
-            e.code
-        }
-    }
 }

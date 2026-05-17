@@ -99,10 +99,14 @@ pub fn parse_ref(s: &str, node_atom: Atom, creation: u32) -> Result<Ref, CliErro
         )));
     }
 
-    // parts[0] is the 'a' field (node-specific encoded creation in the ref).
-    // We ignore it for the binding and use the caller-supplied creation.
+    // parts[0] is the 'a' field: `ref_channel_no` in OTP's
+    // `erts/emulator/beam/erl_printf_term.c`. It is a node-local channel tag,
+    // not the creation; like `pid_to_list/1`'s channel field, it is not
+    // meaningful for remote-reference lookup. We use the caller-supplied
+    // creation (negotiated at handshake time) to reconstruct the Ref identity.
     // parts[1..] are the ref word(s).
-    let _ = parts[0]; // ignore encoded creation field
+    // parts[0] (channel number) is intentionally skipped; parts[1..] are the
+    // reference word(s).
     let words: Result<Vec<u32>, _> = parts[1..].iter().map(|p| p.parse::<u32>()).collect();
     let words = words.map_err(|_| {
         CliError::usage(format!(

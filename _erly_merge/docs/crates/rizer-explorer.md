@@ -304,11 +304,11 @@ remote rex worker) maps to exit 1 with the reason printed.
   (Open Q3 in `rizer-cluster.md`); ships when the cluster-side
   walk does.
 - **Process-info `messages` printer.** `--keys messages` works
-  but the rendering is "one term per line, no formatting"
-  because pretty-printing arbitrary terms is its own design
-  pass (same as `rizer-erl-ast`'s pretty-printer Open Q). v0.1
-  prints raw `Term::format()` for messages; richer rendering
-  follows when `rizer-erl-ast`'s pretty-printer ships.
+  but renders `[N message(s)]` (a count summary) rather than
+  the individual terms, because pretty-printing arbitrary BEAM
+  terms is its own design pass. Richer rendering -- one term
+  per line in Erlang syntax -- follows when a BEAM-term
+  pretty-printer is available in the workspace.
 - **Color and Unicode rendering.** ASCII-only is the project
   convention. A `--color` flag and Unicode tree characters
   follow when an operator asks for them.
@@ -377,7 +377,7 @@ argv use `RIZER_COOKIE` or the on-disk default.
 
 ## Test strategy
 
-- **Unit tests** (`tests/cli.rs` or per-subcommand files).
+- **Unit tests** (`tests/args.rs` or per-subcommand files).
   Each subcommand: round-trip a representative argv and assert
   on the parsed `Args` struct. Each renderer: feed a
   constructed value, capture output to a `Vec<u8>`, assert.

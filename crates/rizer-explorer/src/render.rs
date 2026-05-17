@@ -14,6 +14,54 @@
 
 use std::io::{self, Write};
 
+use rizer_etf::Term;
+
+// ---------------------------------------------------------------------------
+// Best-effort term formatting
+// ---------------------------------------------------------------------------
+
+/// Render an ETF `Term` as a human-readable string without Rust Debug noise.
+///
+/// Handles the common shapes that appear in process_info GC fields and
+/// supervisor child ids: atoms, integers, booleans, and simple lists/tuples.
+/// Maps are rendered as `#{key => value}` to match Erlang shell conventions.
+/// All other shapes fall back to the compact `<TYPE>` label so the output
+/// is never empty and never shows Rust struct names.
+pub fn format_term(t: &Term) -> String {
+    match t {
+        Term::Atom(a) => a.as_str().to_owned(),
+        Term::SmallInteger(n) => n.to_string(),
+        Term::Integer(n) => n.to_string(),
+        Term::BigInt(n) => format!("{n:?}"),
+        Term::Float(f) => format!("{}", f.value()),
+        Term::Nil => "[]".to_owned(),
+        Term::List { elements, tail } => {
+            let mut parts: Vec<String> = elements.iter().map(format_term).collect();
+            if !matches!(tail.as_ref(), Term::Nil) {
+                parts.push(format!("| {}", format_term(tail)));
+            }
+            format!("[{}]", parts.join(", "))
+        }
+        Term::Tuple(elems) => {
+            let parts: Vec<String> = elems.iter().map(format_term).collect();
+            format!("{{{}}}", parts.join(", "))
+        }
+        Term::Map(pairs) => {
+            let parts: Vec<String> = pairs
+                .iter()
+                .map(|(k, v)| format!("{} => {}", format_term(k), format_term(v)))
+                .collect();
+            format!("#{{{}}}", parts.join(", "))
+        }
+        Term::Binary(b) => format!("<<{} bytes>>", b.len()),
+        Term::BitBinary(_) => "<<...>>".to_owned(),
+        Term::Pid(_) => "<pid>".to_owned(),
+        Term::Port(_) => "<port>".to_owned(),
+        Term::Reference(_) => "<ref>".to_owned(),
+        _ => "<term>".to_owned(),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Human-readable byte formatting
 // ---------------------------------------------------------------------------

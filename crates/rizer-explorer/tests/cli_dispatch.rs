@@ -258,6 +258,32 @@ fn ets_list_names() {
 }
 
 // ---------------------------------------------------------------------------
+// EXIT_USAGE (exit 2) -- bad CLI argument through cli::run
+// ---------------------------------------------------------------------------
+
+#[test]
+fn bad_cli_argument_maps_to_exit_2() {
+    use rizer_explorer::cli;
+    use std::ffi::OsString;
+
+    // Pass an unknown subcommand: clap returns exit 2 for argument errors.
+    let argv: Vec<OsString> = vec![
+        OsString::from("rizer-explorer"),
+        OsString::from("not-a-real-subcommand"),
+    ];
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = cli::run(&argv, &mut out, &mut err);
+    assert_eq!(
+        code, 2,
+        "expected EXIT_USAGE (2) for bad subcommand, got {code}"
+    );
+    let err_str = String::from_utf8(err).expect("utf8");
+    // clap writes the error to stderr.
+    assert!(!err_str.is_empty(), "expected error text on stderr");
+}
+
+// ---------------------------------------------------------------------------
 // BadReply maps to exit code 4
 // ---------------------------------------------------------------------------
 

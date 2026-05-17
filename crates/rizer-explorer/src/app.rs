@@ -5,18 +5,14 @@
 
 use std::io::Write;
 
-use rizer_cluster::{
-    Session,
-    app::{ApplicationEntry, ChildKind, ChildSpec, SupervisorRef},
-};
-use rizer_erldist_blocking::DistConnection;
+use rizer_cluster::app::{ApplicationEntry, ChildKind, ChildSpec, SupervisorRef};
 use rizer_symbols::Pid;
 
 use crate::args::{AppListArgs, AppMasterArgs, AppTreeArgs};
-use crate::connect::open;
+use crate::connect::with_session;
 use crate::error::{CliError, EXIT_SUCCESS, session_error_to_cli};
 use crate::parse::{parse_pid, str_to_atom};
-use crate::render::Tabular;
+use crate::render::{Tabular, format_term};
 
 // ---------------------------------------------------------------------------
 // app list
@@ -76,7 +72,7 @@ pub fn run_tree(args: &AppTreeArgs, stdout: &mut dyn Write, stderr: &mut dyn Wri
         ]);
         for child in &tree.children {
             table.push_row(vec![
-                format!("{:?}", child.id),
+                format_term(&child.id),
                 format_child_kind(child.kind),
                 child
                     .pid
@@ -162,30 +158,4 @@ pub fn run_master(args: &AppMasterArgs, stdout: &mut dyn Write, stderr: &mut dyn
             }
         },
     )
-}
-
-// ---------------------------------------------------------------------------
-// Helper: open connection + session
-// ---------------------------------------------------------------------------
-
-fn with_session<F>(conn: &crate::args::ConnectionArgs, stderr: &mut dyn Write, f: F) -> u8
-where
-    F: FnOnce(&mut Session<DistConnection>, u32, std::time::Duration) -> Result<u8, CliError>,
-{
-    let (mut dist_conn, mut rpc, rpc_timeout) = match open(conn) {
-        Ok(t) => t,
-        Err(e) => {
-            writeln!(stderr, "error: {e}").ok();
-            return e.code;
-        }
-    };
-    let peer_creation = dist_conn.peer().creation;
-    let mut session = Session::new(&mut rpc, &mut dist_conn);
-    match f(&mut session, peer_creation, rpc_timeout) {
-        Ok(code) => code,
-        Err(e) => {
-            writeln!(stderr, "error: {e}").ok();
-            e.code
-        }
-    }
 }

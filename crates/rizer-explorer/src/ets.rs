@@ -4,16 +4,12 @@
 
 use std::io::Write;
 
-use rizer_cluster::{
-    Session,
-    ets::{
-        EtsInfo, EtsInfoKey, EtsInfoKeys, EtsProtection, EtsTableId, EtsType, EtsWriteConcurrency,
-    },
+use rizer_cluster::ets::{
+    EtsInfo, EtsInfoKey, EtsInfoKeys, EtsProtection, EtsTableId, EtsType, EtsWriteConcurrency,
 };
-use rizer_erldist_blocking::DistConnection;
 
 use crate::args::{EtsInfoArgs, EtsListArgs};
-use crate::connect::open;
+use crate::connect::with_session;
 use crate::error::{CliError, EXIT_SUCCESS, session_error_to_cli};
 use crate::parse::str_to_atom;
 use crate::render::KeyValueTable;
@@ -61,10 +57,10 @@ pub fn run_info(args: &EtsInfoArgs, stdout: &mut dyn Write, stderr: &mut dyn Wri
         let table_ref = resolve_table_ref(&args.table, &args.conn.node, peer_creation)?;
         let keys = resolve_ets_info_keys(args.keys.as_deref())?;
         let info: EtsInfo = session
-            .ets_info(table_ref, keys, rpc_timeout)
+            .ets_info(table_ref, keys.clone(), rpc_timeout)
             .map_err(session_error_to_cli)?;
 
-        render_ets_info(&info, stdout);
+        render_ets_info(&info, &keys, stdout);
         Ok(EXIT_SUCCESS)
     })
 }
@@ -129,7 +125,7 @@ fn parse_ets_info_key(s: &str) -> Result<EtsInfoKey, CliError> {
     }
 }
 
-fn render_ets_info(info: &EtsInfo, out: &mut dyn Write) {
+fn render_ets_info(info: &EtsInfo, keys: &EtsInfoKeys, out: &mut dyn Write) {
     let mut t = KeyValueTable::new();
 
     if let Some(n) = &info.name {
@@ -156,10 +152,17 @@ fn render_ets_info(info: &EtsInfo, out: &mut dyn Write) {
     if let Some(kp) = info.keypos {
         t.push("keypos", kp.to_string());
     }
+    // `heir` is Option<Pid>: Some(pid) when a pid heir is set, None when OTP
+    // returned the atom `none` (no heir) OR when the key was not requested.
+    // We only emit the row when Heir was in the requested set, so that
+    // `--keys all` and `--keys heir` produce visible output when no heir is
+    // configured, matching the `registered_name` "(none)" convention.
     if let Some(heir) = &info.heir {
         let id = heir.id();
         let serial = heir.serial();
         t.push("heir", format!("<0.{id}.{serial}>"));
+    } else if keys.0.contains(&EtsInfoKey::Heir) {
+        t.push("heir", "(none)".to_owned());
     }
     if let Some(rc) = info.read_concurrency {
         t.push("read_concurrency", rc.to_string());
@@ -196,31 +199,5 @@ fn format_write_concurrency(wc: EtsWriteConcurrency) -> String {
         EtsWriteConcurrency::False => "false".to_owned(),
         EtsWriteConcurrency::True => "true".to_owned(),
         EtsWriteConcurrency::Auto => "auto".to_owned(),
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Helper: open connection + session
-// ---------------------------------------------------------------------------
-
-fn with_session<F>(conn: &crate::args::ConnectionArgs, stderr: &mut dyn Write, f: F) -> u8
-where
-    F: FnOnce(&mut Session<DistConnection>, u32, std::time::Duration) -> Result<u8, CliError>,
-{
-    let (mut dist_conn, mut rpc, rpc_timeout) = match open(conn) {
-        Ok(t) => t,
-        Err(e) => {
-            writeln!(stderr, "error: {e}").ok();
-            return e.code;
-        }
-    };
-    let peer_creation = dist_conn.peer().creation;
-    let mut session = Session::new(&mut rpc, &mut dist_conn);
-    match f(&mut session, peer_creation, rpc_timeout) {
-        Ok(code) => code,
-        Err(e) => {
-            writeln!(stderr, "error: {e}").ok();
-            e.code
-        }
     }
 }

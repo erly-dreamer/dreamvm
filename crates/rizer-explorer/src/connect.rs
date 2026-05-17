@@ -10,9 +10,11 @@
 //! Local node name: `rizer-explorer-<PID>@127.0.0.1` by default, or the
 //! caller-supplied `--name` value.
 
+use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
 
+use rizer_cluster::Session;
 use rizer_erldist::{DFlags, HandshakeIdentity, HandshakeRole};
 use rizer_erldist_blocking::{AddressFamily, ConnectOptions, DistConnection, connect};
 use rizer_rpc::{LocalCaller, Rpc};
@@ -200,6 +202,38 @@ pub fn open(conn: &ConnectionArgs) -> Result<(DistConnection, Rpc, Duration), Cl
 
     let rpc_timeout = Duration::from_secs(conn.rpc_timeout);
     Ok((dist_conn, rpc, rpc_timeout))
+}
+
+// ---------------------------------------------------------------------------
+// Session lifecycle helper
+// ---------------------------------------------------------------------------
+
+/// Open a connection, build a `Session`, run a closure, and translate the
+/// `CliError` result into an exit code.
+///
+/// All four connection-using subcommand modules (`process`, `app`, `ets`,
+/// `system`) share this shape verbatim -- it lives here to keep the copies
+/// from drifting.
+pub fn with_session<F>(conn: &ConnectionArgs, stderr: &mut dyn Write, f: F) -> u8
+where
+    F: FnOnce(&mut Session<DistConnection>, u32, Duration) -> Result<u8, CliError>,
+{
+    let (mut dist_conn, mut rpc, rpc_timeout) = match open(conn) {
+        Ok(t) => t,
+        Err(e) => {
+            writeln!(stderr, "error: {e}").ok();
+            return e.code;
+        }
+    };
+    let peer_creation = dist_conn.peer().creation;
+    let mut session = Session::new(&mut rpc, &mut dist_conn);
+    match f(&mut session, peer_creation, rpc_timeout) {
+        Ok(code) => code,
+        Err(e) => {
+            writeln!(stderr, "error: {e}").ok();
+            e.code
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
