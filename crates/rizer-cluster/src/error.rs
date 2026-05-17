@@ -129,7 +129,7 @@ pub(crate) fn describe_term(t: &rizer_etf::Term) -> TermDescription {
 /// This covers only the encode side: invalid arguments or an `Rpc::call`
 /// encode failure. Wire-level and application-level errors live in
 /// [`SessionError`].
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClusterError {
     /// A caller-supplied argument failed validation.
     ///
@@ -193,7 +193,7 @@ impl std::error::Error for ClusterError {
 /// Every variant carries a `context: &'static str` naming the
 /// parser + field that failed, so the caller can produce useful
 /// diagnostics without including full term dumps.
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReplyParseError {
     /// The reply had a shape we did not expect (wrong arity, wrong
     /// atom key, missing field, etc.).
@@ -290,6 +290,61 @@ impl From<GlobalError> for ReplyParseError {
 }
 
 // ---------------------------------------------------------------------------
+// Unit tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rizer_rpc::RpcEncodeError;
+    use rizer_symbols::AtomError;
+
+    #[test]
+    fn cluster_error_clone_and_eq() {
+        let a = ClusterError::InvalidArgument {
+            reason: "test reason",
+        };
+        let b = a.clone();
+        assert_eq!(a, b);
+
+        let c = ClusterError::Encode {
+            source: RpcEncodeError::SpawnNotNegotiated,
+        };
+        let d = c.clone();
+        assert_eq!(c, d);
+
+        assert_ne!(a, c);
+    }
+
+    #[test]
+    fn reply_parse_error_clone_and_eq() {
+        let a = ReplyParseError::EncodingMismatch {
+            context: "cluster:some_field",
+        };
+        let b = a.clone();
+        assert_eq!(a, b);
+
+        let c = ReplyParseError::BadAtomConstruction {
+            source: AtomError::TooLong,
+        };
+        let d = c.clone();
+        assert_eq!(c, d);
+
+        assert_ne!(a, c);
+    }
+
+    #[test]
+    fn session_error_clone_and_eq() {
+        let a: SessionError<ClusterError> = SessionError::Timeout;
+        let b = a.clone();
+        assert_eq!(a, b);
+
+        let c: SessionError<ClusterError> = SessionError::NodeDown;
+        assert_ne!(a, c);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // SessionError
 // ---------------------------------------------------------------------------
 
@@ -298,7 +353,7 @@ impl From<GlobalError> for ReplyParseError {
 /// Wraps all three failure domains: cluster (encode), adapter (transport),
 /// and reply parse (decode). Adds `Timeout` and `NodeDown` for the
 /// drive-loop's own failure modes.
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionError<E> {
     /// An error building the cluster request.
     Cluster(ClusterError),
