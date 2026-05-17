@@ -57,13 +57,25 @@ pub enum TraceError {
     /// port.
     InvalidTracee,
 
-    /// A BigInt value could not be represented as an `i64`. This fires when
-    /// the BigInt has more than 8 magnitude bytes, when a positive value
-    /// exceeds `i64::MAX`, or when a negative value is less than `i64::MIN`.
-    /// Previously such values were silently truncated.
-    BigIntOverflow {
-        /// Field or position where the overflowing BigInt was encountered
-        /// (e.g. `"timestamp monotonic component"`).
+    /// An integer term could not be represented in the target numeric
+    /// type. Fires for:
+    ///
+    /// - A `BigInt` whose magnitude does not fit in `i64` (more than 8
+    ///   digits, positive value > `i64::MAX`, or negative value <
+    ///   `i64::MIN`).
+    /// - A `BigInt` that fits in `i64` but whose value exceeds the
+    ///   target type's range (e.g. > `u32::MAX` when decoding a field
+    ///   typed as `u32`).
+    /// - A `Term::Integer(i32)` or `Term::SmallInteger(u8)` value that
+    ///   is negative or otherwise out of range for the target type
+    ///   (e.g. negative `i32` decoded as `u32`).
+    ///
+    /// Previously each of these silently produced a wrong-but-plausible
+    /// value via `as`-cast truncation or wraparound.
+    IntegerOverflow {
+        /// Field or position where the overflowing integer was
+        /// encountered (e.g. `"timestamp monotonic component"`,
+        /// `"MFA arity"`).
         context: &'static str,
         /// Diagnostic shape of the offending term.
         term: TermDescription,
@@ -98,9 +110,9 @@ impl fmt::Display for TraceError {
                 write!(f, "unrecognised trace tag `{tag}`")
             }
             Self::InvalidTracee => f.write_str("tracee element was neither a pid nor a port"),
-            Self::BigIntOverflow { context, term } => write!(
+            Self::IntegerOverflow { context, term } => write!(
                 f,
-                "BigInt value at {context} does not fit in i64 (term shape: {term:?})"
+                "integer value at {context} does not fit the target type (term shape: {term:?})"
             ),
         }
     }

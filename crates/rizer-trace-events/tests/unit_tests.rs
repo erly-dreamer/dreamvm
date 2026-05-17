@@ -934,12 +934,12 @@ fn bigint_overflow_more_than_8_digits_in_timestamp() {
     assert!(
         matches!(
             err,
-            TraceError::BigIntOverflow {
+            TraceError::IntegerOverflow {
                 context: "timestamp monotonic component",
                 ..
             }
         ),
-        "expected BigIntOverflow, got {err:?}"
+        "expected IntegerOverflow, got {err:?}"
     );
 }
 
@@ -961,8 +961,8 @@ fn bigint_overflow_positive_2_pow_63_in_timestamp() {
     ]);
     let err = parse_event(t).unwrap_err();
     assert!(
-        matches!(err, TraceError::BigIntOverflow { .. }),
-        "expected BigIntOverflow, got {err:?}"
+        matches!(err, TraceError::IntegerOverflow { .. }),
+        "expected IntegerOverflow, got {err:?}"
     );
 }
 
@@ -1001,7 +1001,7 @@ fn bigint_negative_i64_min_in_timestamp_is_accepted() {
 fn bigint_negative_overflow_below_i64_min_in_timestamp() {
     // Magnitude 2^63 + 1: not representable as i64. Previously `-val`
     // would overflow on `i64::MIN.checked_neg()`-equivalent; current
-    // implementation surfaces a typed BigIntOverflow.
+    // implementation surfaces a typed IntegerOverflow.
     let big = Term::BigInt(BigInt {
         sign: Sign::Negative,
         digits: vec![0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80],
@@ -1015,8 +1015,109 @@ fn bigint_negative_overflow_below_i64_min_in_timestamp() {
     ]);
     let err = parse_event(t).unwrap_err();
     assert!(
-        matches!(err, TraceError::BigIntOverflow { .. }),
-        "expected BigIntOverflow, got {err:?}"
+        matches!(err, TraceError::IntegerOverflow { .. }),
+        "expected IntegerOverflow, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Helper-fn narrowing -- format-boundary resilience
+// ---------------------------------------------------------------------------
+
+#[test]
+fn bigint_fits_i64_but_exceeds_u32_in_mfa_arity() {
+    // Arity is a u32 in our model. A BigInt whose value fits i64 but
+    // exceeds u32::MAX used to flow through `bigint_to_i64(b).map(|n|
+    // n as u32)` and silently drop the high 32 bits. Surface the
+    // overflow as `IntegerOverflow` so consumers see "this didn't fit"
+    // rather than a wrapped value pretending to be the answer.
+    //
+    // 2^33 == 0x2_0000_0000: low 8 bytes are [0,0,0,0,2,0,0,0]. Fits
+    // i64 cleanly; does not fit u32.
+    let big = Term::BigInt(BigInt {
+        sign: Sign::Positive,
+        digits: vec![0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00],
+    });
+    let mfa = tuple(vec![atom("mod"), atom("fun"), big]);
+    let t = tuple(vec![
+        atom("trace"),
+        pid_term(),
+        atom("return_from"),
+        mfa,
+        atom("ok"),
+    ]);
+    let err = parse_event(t).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            TraceError::IntegerOverflow {
+                context: "MFA arity",
+                ..
+            }
+        ),
+        "expected IntegerOverflow{{context: \"MFA arity\"}}, got {err:?}"
+    );
+}
+
+#[test]
+fn negative_integer_for_u32_field_in_mfa_arity() {
+    // `Term::Integer(i32)` carries a signed i32; a negative value
+    // for a u32 field used to wrap to a large u32 under `as`.
+    // Surface as `IntegerOverflow` instead.
+    let mfa = tuple(vec![atom("mod"), atom("fun"), Term::Integer(-1)]);
+    let t = tuple(vec![
+        atom("trace"),
+        pid_term(),
+        atom("return_from"),
+        mfa,
+        atom("ok"),
+    ]);
+    let err = parse_event(t).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            TraceError::IntegerOverflow {
+                context: "MFA arity",
+                ..
+            }
+        ),
+        "expected IntegerOverflow{{context: \"MFA arity\"}}, got {err:?}"
+    );
+}
+
+#[test]
+fn strict_monotonic_bigint_overflow_preserves_overflow_specificity() {
+    // The StrictMonotonic 2-tuple {Monotonic, Unique} previously
+    // routed BigInt overflow through `term_to_i64`, whose `Option`
+    // return collapsed both "not an integer" and "BigInt did not
+    // fit i64" onto the same `InvalidTagPayload { detail: "monotonic
+    // component not an integer" }`. Inline the BigInt arm so the
+    // overflow case keeps its `IntegerOverflow` specificity.
+    //
+    // 2^63: positive, low 8 bytes are [0,0,0,0,0,0,0,0x80]. Does not
+    // fit i64.
+    let big = Term::BigInt(BigInt {
+        sign: Sign::Positive,
+        digits: vec![0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80],
+    });
+    let ts = tuple(vec![big, Term::SmallInteger(7)]);
+    let t = tuple(vec![
+        atom("trace_ts"),
+        pid_term(),
+        atom("exit"),
+        atom("normal"),
+        ts,
+    ]);
+    let err = parse_event(t).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            TraceError::IntegerOverflow {
+                context: "timestamp StrictMonotonic monotonic component",
+                ..
+            }
+        ),
+        "expected IntegerOverflow at StrictMonotonic monotonic, got {err:?}"
     );
 }
 

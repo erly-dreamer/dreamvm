@@ -1,6 +1,6 @@
 //! Event parsing: `rizer_etf::Term` -> `TraceEvent`.
 
-use rizer_etf::{Term, describe_term, term_to_u64};
+use rizer_etf::{Term, TermDescription, describe_term, term_to_u64};
 use rizer_symbols::{Atom, NodeName, Pid};
 
 use crate::error::TraceError;
@@ -40,9 +40,22 @@ fn parse_drop(term: Term) -> Result<TraceEvent, TraceError> {
     // {drop, N}
     if let Term::Tuple(ref els) = term
         && els.len() == 2
-        && let Some(n) = term_to_u32(&els[1])
     {
-        return Ok(TraceEvent::Drop(n));
+        // A non-integer N is a shape mismatch (caller can retry with a
+        // different parser); an overflowing N is a typed integer error
+        // worth surfacing to the consumer rather than silently truncated.
+        match term_to_u32(&els[1]) {
+            Ok(n) => return Ok(TraceEvent::Drop(n)),
+            Err(TermConvertError::NotInteger) => {
+                return Err(TraceError::UnknownTraceShape { term });
+            }
+            Err(TermConvertError::Overflow(desc)) => {
+                return Err(TraceError::IntegerOverflow {
+                    context: "drop count",
+                    term: desc,
+                });
+            }
+        }
     }
     Err(TraceError::UnknownTraceShape { term })
 }
@@ -108,7 +121,7 @@ fn parse_timestamp(term: &Term) -> Result<Timestamp, TraceError> {
             // Convert BigInt to i64 for Monotonic. Reasonable for monotonic
             // timestamps in practice (unlikely to exceed i64 range); fail
             // loud if a value ever does rather than silently truncate.
-            let val = bigint_to_i64(b).ok_or_else(|| TraceError::BigIntOverflow {
+            let val = bigint_to_i64(b).ok_or_else(|| TraceError::IntegerOverflow {
                 context: "timestamp monotonic component",
                 term: describe_term(term),
             })?;
@@ -116,18 +129,24 @@ fn parse_timestamp(term: &Term) -> Result<Timestamp, TraceError> {
         }
         Term::Tuple(els) if els.len() == 3 => {
             // {MegaSec, Sec, MicroSec} -- NowStyle
-            let mega = term_to_u32(&els[0]).ok_or(TraceError::InvalidTagPayload {
-                tag: "timestamp",
-                detail: "MegaSec not an integer",
-            })?;
-            let sec = term_to_u32(&els[1]).ok_or(TraceError::InvalidTagPayload {
-                tag: "timestamp",
-                detail: "Sec not an integer",
-            })?;
-            let micro = term_to_u32(&els[2]).ok_or(TraceError::InvalidTagPayload {
-                tag: "timestamp",
-                detail: "MicroSec not an integer",
-            })?;
+            let mega = term_to_u32_with_context(
+                &els[0],
+                "timestamp",
+                "MegaSec not an integer",
+                "timestamp MegaSec component",
+            )?;
+            let sec = term_to_u32_with_context(
+                &els[1],
+                "timestamp",
+                "Sec not an integer",
+                "timestamp Sec component",
+            )?;
+            let micro = term_to_u32_with_context(
+                &els[2],
+                "timestamp",
+                "MicroSec not an integer",
+                "timestamp MicroSec component",
+            )?;
             Ok(Timestamp::NowStyle {
                 mega_seconds: mega,
                 seconds: sec,
@@ -135,15 +154,22 @@ fn parse_timestamp(term: &Term) -> Result<Timestamp, TraceError> {
             })
         }
         Term::Tuple(els) if els.len() == 2 => {
-            // {MonotonicTime, UniqueInteger} -- StrictMonotonic
-            let mono = term_to_i64(&els[0]).ok_or(TraceError::InvalidTagPayload {
-                tag: "timestamp",
-                detail: "monotonic component not an integer",
-            })?;
-            let unique = term_to_i64(&els[1]).ok_or(TraceError::InvalidTagPayload {
-                tag: "timestamp",
-                detail: "unique component not an integer",
-            })?;
+            // {MonotonicTime, UniqueInteger} -- StrictMonotonic.
+            //
+            // BigInt overflow at either component surfaces as
+            // `IntegerOverflow` so consumers retain the "value did not
+            // fit i64" signal rather than seeing it flattened into the
+            // generic "monotonic component not an integer" detail.
+            let mono = parse_strict_monotonic_i64(
+                &els[0],
+                "monotonic component not an integer",
+                "timestamp StrictMonotonic monotonic component",
+            )?;
+            let unique = parse_strict_monotonic_i64(
+                &els[1],
+                "unique component not an integer",
+                "timestamp StrictMonotonic unique component",
+            )?;
             Ok(Timestamp::StrictMonotonic {
                 monotonic: mono,
                 unique,
@@ -852,12 +878,57 @@ fn term_to_atom(term: &Term) -> Option<Atom> {
     }
 }
 
-fn term_to_u32(term: &Term) -> Option<u32> {
+/// Internal error returned by `term_to_u32`.
+///
+/// Distinguishes "wasn't an integer-bearing term at all" (caller maps to
+/// an `InvalidTagPayload` describing the field) from "was an integer but
+/// the value does not fit u32" (caller maps to `IntegerOverflow`,
+/// carrying the diagnostic term shape). The two failures used to share
+/// an `Option::None` return and a silent `as`-cast respectively;
+/// splitting them keeps consumers from coercing a truncated value into
+/// the dataflow.
+enum TermConvertError {
+    NotInteger,
+    Overflow(TermDescription),
+}
+
+fn term_to_u32(term: &Term) -> Result<u32, TermConvertError> {
     match term {
-        Term::SmallInteger(n) => Some(*n as u32),
-        Term::Integer(n) => Some(*n as u32),
-        Term::BigInt(b) => bigint_to_i64(b).map(|n| n as u32),
-        _ => None,
+        // SmallInteger is u8 in rizer-etf; always fits u32.
+        Term::SmallInteger(n) => Ok(*n as u32),
+        // Integer is i32; negative values wrap to large u32 under `as`,
+        // so use try_from and surface the typed overflow instead.
+        Term::Integer(n) => {
+            u32::try_from(*n).map_err(|_| TermConvertError::Overflow(describe_term(term)))
+        }
+        Term::BigInt(b) => {
+            let as_i64 =
+                bigint_to_i64(b).ok_or_else(|| TermConvertError::Overflow(describe_term(term)))?;
+            u32::try_from(as_i64).map_err(|_| TermConvertError::Overflow(describe_term(term)))
+        }
+        _ => Err(TermConvertError::NotInteger),
+    }
+}
+
+/// Lift `term_to_u32` into a `TraceError` using the caller's `tag` and
+/// per-field `not_integer_detail` so a non-integer term and an
+/// overflowing integer surface as the appropriate typed variant.
+fn term_to_u32_with_context(
+    term: &Term,
+    tag: &'static str,
+    not_integer_detail: &'static str,
+    overflow_context: &'static str,
+) -> Result<u32, TraceError> {
+    match term_to_u32(term) {
+        Ok(n) => Ok(n),
+        Err(TermConvertError::NotInteger) => Err(TraceError::InvalidTagPayload {
+            tag,
+            detail: not_integer_detail,
+        }),
+        Err(TermConvertError::Overflow(desc)) => Err(TraceError::IntegerOverflow {
+            context: overflow_context,
+            term: desc,
+        }),
     }
 }
 
@@ -867,6 +938,35 @@ fn term_to_i64(term: &Term) -> Option<i64> {
         Term::Integer(n) => Some(*n as i64),
         Term::BigInt(b) => bigint_to_i64(b),
         _ => None,
+    }
+}
+
+/// Decode an i64 component of the StrictMonotonic timestamp tuple,
+/// distinguishing "not an integer" from "BigInt does not fit i64."
+///
+/// The two failure modes used to collapse onto a single
+/// `InvalidTagPayload { detail: "...not an integer" }` because
+/// `term_to_i64` returns `Option`; an overflowing BigInt looked the
+/// same as a non-integer term to the caller. Inlining the match here
+/// lets the BigInt overflow surface as `IntegerOverflow`, preserving
+/// the diagnostic that was added at the lower-level `bigint_to_i64`
+/// boundary.
+fn parse_strict_monotonic_i64(
+    term: &Term,
+    not_integer_detail: &'static str,
+    overflow_context: &'static str,
+) -> Result<i64, TraceError> {
+    match term {
+        Term::SmallInteger(n) => Ok(*n as i64),
+        Term::Integer(n) => Ok(*n as i64),
+        Term::BigInt(b) => bigint_to_i64(b).ok_or_else(|| TraceError::IntegerOverflow {
+            context: overflow_context,
+            term: describe_term(term),
+        }),
+        _ => Err(TraceError::InvalidTagPayload {
+            tag: "timestamp",
+            detail: not_integer_detail,
+        }),
     }
 }
 
@@ -926,10 +1026,8 @@ fn parse_mfa_arity_only(term: &Term, tag: &'static str) -> Result<Mfa, TraceErro
                 tag,
                 detail: "MFA function is not an atom",
             })?;
-            let arity = term_to_u32(&els[2]).ok_or(TraceError::InvalidTagPayload {
-                tag,
-                detail: "MFA arity is not an integer",
-            })?;
+            let arity =
+                term_to_u32_with_context(&els[2], tag, "MFA arity is not an integer", "MFA arity")?;
             Ok(Mfa {
                 module,
                 function,
@@ -981,10 +1079,12 @@ fn parse_mfa_with_args(
                 }
                 // Integer arity (spawn/spawned emit arity when undef MFA)
                 _ => {
-                    let a = term_to_u32(&els[2]).ok_or(TraceError::InvalidTagPayload {
+                    let a = term_to_u32_with_context(
+                        &els[2],
                         tag,
-                        detail: "MFA third element is not a list or integer",
-                    })?;
+                        "MFA third element is not a list or integer",
+                        "MFA arity",
+                    )?;
                     (a, None)
                 }
             };
@@ -1141,7 +1241,23 @@ fn parse_gc_info(term: &Term, tag: &'static str) -> Result<GcInfo, TraceError> {
                 bin_old_vheap_block_size = term_to_u64(&val);
             }
             "wordsize" => {
-                wordsize = term_to_u32(&val);
+                // GC info is a proplist; missing or wrong-shape entries
+                // are lossy at this layer (mirroring the `term_to_u64`
+                // calls above). The narrowing question is different: a
+                // present integer that does not fit u32 used to be
+                // silently wrapped; surface it as a typed error so
+                // consumers see "overflow" rather than a wrapped value
+                // pretending to be the answer.
+                match term_to_u32(&val) {
+                    Ok(n) => wordsize = Some(n),
+                    Err(TermConvertError::NotInteger) => wordsize = None,
+                    Err(TermConvertError::Overflow(desc)) => {
+                        return Err(TraceError::IntegerOverflow {
+                            context: "gc_info wordsize",
+                            term: desc,
+                        });
+                    }
+                }
             }
             _ => {
                 extra.push((key, val));
