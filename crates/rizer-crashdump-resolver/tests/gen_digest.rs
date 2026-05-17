@@ -54,6 +54,23 @@ fn compute_counts(bytes: &[u8]) -> ResolveCounts {
             count_result(&result, &mut counts);
         }
     }
+    // Inline TermValue sources -- proc_dictionaries, proc_messages,
+    // persistent_terms -- the scope doc lists these alongside the
+    // address-keyed walk.
+    for pd in &cd.proc_dictionaries {
+        for entry in &pd.entries {
+            count_result(&resolver.resolve(entry), &mut counts);
+        }
+    }
+    for pm in &cd.proc_messages_list {
+        for msg in &pm.messages {
+            count_result(&resolver.resolve(msg), &mut counts);
+        }
+    }
+    for pt in &cd.persistent_terms {
+        count_result(&resolver.resolve(&pt.key), &mut counts);
+        count_result(&resolver.resolve(&pt.value), &mut counts);
+    }
     counts
 }
 

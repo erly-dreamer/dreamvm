@@ -2,7 +2,7 @@
 # Regenerate via: cargo xtask gen-crashdump-resolver-fixtures
 
 [minimal]
-resolved = 29695
+resolved = 29806
 unresolved = 3
 cycle = 0
 depth_cut = 0
@@ -14,7 +14,7 @@ cycle = 0
 depth_cut = 0
 
 [with_many_processes]
-resolved = 36866
+resolved = 36977
 unresolved = 23
 cycle = 0
 depth_cut = 0

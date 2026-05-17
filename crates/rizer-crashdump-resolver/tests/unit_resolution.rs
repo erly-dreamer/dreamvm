@@ -636,6 +636,62 @@ fn external_pid_heap_entry() {
 }
 
 // ---------------------------------------------------------------------------
+// Happy-path: ExternalFormat
+// ---------------------------------------------------------------------------
+
+#[test]
+fn external_format_heap_entry() {
+    // E<hex_size>:<b64> -- bytes captured in external-term-format.
+    // Use 4 arbitrary bytes (0x83 ETF magic + a small atom = "AGE=" base64
+    // is enough; the resolver just clones the bytes without decoding).
+    // 4 bytes 0x83,0x77,0x00,0x00 = b64 "g3cAAA=="
+    let body = concat!("=proc_heap:<0.1.0>\n", "100:E4:g3cAAA==\n");
+    let bytes = build_dump(body);
+    let mut cd = from_bytes(&bytes).expect("dump should parse");
+    cd.load_all_terms();
+    let resolver = HeapResolver::new(&cd);
+
+    let result = resolver
+        .resolve_at(0x100)
+        .expect("0x100 should be registered");
+    assert_eq!(
+        result,
+        ResolvedTerm::ExternalFormat(vec![0x83, 0x77, 0x00, 0x00]),
+        "expected ExternalFormat with the 4 decoded bytes"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Sad-path: RefcBinary -> truncated binary section
+// ---------------------------------------------------------------------------
+
+#[test]
+fn refc_binary_truncated_produces_unresolved() {
+    // 100: Yc200:0:10  (ptr=0x200, offset=0, size=10)
+    // =binary:200 contains only 3 bytes; size=10 exceeds the data length.
+    // The resolver must surface ResolvedTerm::Unresolved{addr:0x200}
+    // rather than panic or silently produce a short Binary.
+    let body = concat!(
+        "=proc_heap:<0.1.0>\n",
+        "100:Yc200:0:10\n",
+        "=binary:200\n",
+        "3:AQID\n",
+    );
+    let bytes = build_dump(body);
+    let mut cd = from_bytes(&bytes).expect("dump should parse");
+    cd.load_all_terms();
+    let resolver = HeapResolver::new(&cd);
+
+    let result = resolver
+        .resolve_at(0x100)
+        .expect("0x100 should be registered");
+    assert!(
+        matches!(result, ResolvedTerm::Unresolved { addr: 0x200 }),
+        "truncated refc binary should produce Unresolved{{addr:0x200}}, got: {result:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Happy-path: ExternalPort
 // ---------------------------------------------------------------------------
 
