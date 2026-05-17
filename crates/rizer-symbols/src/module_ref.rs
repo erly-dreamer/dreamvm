@@ -109,8 +109,8 @@ impl ModuleRef {
     pub fn from_atom(atom: &Atom) -> Self {
         let s = atom.as_str();
         if s == "Elixir" || s.starts_with("Elixir.") {
-            // Safe to unwrap: atom already passes the 255-char cap; splitting on
-            // '.' and collecting cannot exceed that cap.
+            // Atom already passes the 255-char cap; splitting on '.' and
+            // collecting cannot exceed that cap.
             let parts: Vec<&str> = s.split('.').collect();
             let arced: Vec<Arc<str>> = parts.iter().map(|&p| Arc::from(p)).collect();
             return Self::Elixir(ModuleParts::new(arced));

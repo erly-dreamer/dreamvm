@@ -5,8 +5,9 @@
 //! resolution will be reflected in the type bodies below.
 //!
 //! This crate is layer 1 per ADR 0001 and depends only on `std`
-//! per ADR 0003. It defines, once, the identity types that flow
-//! through every other crate in the workspace per ADR 0004.
+//! (ADR 0001 / ADR 0002 foundation constraint). It defines, once,
+//! the identity types that flow through every other crate in the
+//! workspace per ADR 0004.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

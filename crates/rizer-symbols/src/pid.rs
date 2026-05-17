@@ -4,8 +4,12 @@ use std::fmt;
 
 use crate::Atom;
 
-/// An Erlang process identifier in the canonical OTP-26
-/// `NEW_PID_EXT` shape (tag 88).
+/// An Erlang process identifier in the canonical `NEW_PID_EXT`
+/// shape (tag 88).
+///
+/// `NEW_PID_EXT` with `DFLAG_BIG_CREATION` became the universal
+/// canonical form in OTP 23, when `DFLAG_BIG_CREATION` was made
+/// mandatory in the distribution handshake.
 ///
 /// Producer crates widen narrower legacy encodings (`PID_EXT`,
 /// tag 103) before constructing a [`Pid`]; this type carries

@@ -6,8 +6,13 @@ use std::hash::{Hash, Hasher};
 use crate::Atom;
 use crate::ConstructionError;
 
-/// Maximum number of `id` words a [`Ref`] can carry, per the
-/// OTP 26 `DFLAG_V4_NC` widening of `NEWER_REFERENCE_EXT`.
+/// Maximum number of `id` words a [`Ref`] can carry.
+///
+/// OTP 23-25 used `NEW_REFERENCE_EXT` (tag 114) with a maximum of 4
+/// id words.  OTP 26 made `DFLAG_V4_NC` mandatory, switching to
+/// `NEWER_REFERENCE_EXT` (tag 90) which carries up to 5 words.
+/// The constant is set to 5 to accommodate the expanded OTP 26+ shape;
+/// valid refs from OTP 23-25 will have `len <= 4` and fit within it.
 pub const REF_MAX_IDS: usize = 5;
 
 /// An Erlang reference in the canonical OTP-26
@@ -22,11 +27,12 @@ pub const REF_MAX_IDS: usize = 5;
 /// - `len` is in `1..=REF_MAX_IDS`. [`Ref::new`] rejects 0 or > 5 with
 ///   [`ConstructionError::InvalidRefLen`].
 /// - `ids[len..]` (the trailing slots beyond `len`) are **always zero**.
-///   [`Ref::new`] zero-initialises the tail before storing it, which makes
-///   `PartialEq` and `Hash` -- both derived over the full array -- correct
-///   by construction. Two `Ref` values are equal iff their `node`,
-///   `creation`, `len`, and significant `ids[..len]` are pairwise equal;
-///   the zero-padded tail contributes nothing distinct.
+///   [`Ref::new`] zero-initialises the tail before storing it.
+///   `PartialEq` and `Hash` use **manual** impls that operate only on
+///   `ids[..len]` (the significant slice); see the impl block below.
+///   Two `Ref` values are equal iff their `node`, `creation`, `len`, and
+///   significant `ids[..len]` are pairwise equal; the zero-padded tail
+///   is not hashed or compared.
 ///
 /// The fixed-size `[u32; REF_MAX_IDS]` array keeps the type allocation-free.
 ///
