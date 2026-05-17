@@ -33,10 +33,10 @@ pub enum SysConfigEntry {
     Include {
         /// The include path, decoded from the originating Erlang
         /// string (list-of-integers) into Rust UTF-8. List elements
-        /// outside the valid Unicode range (surrogates in
-        /// `0xD800..=0xDFFF`, values above `0x10FFFF`) cause the
-        /// element to fall through to [`SysConfigError::InvalidEntry`]
-        /// rather than producing a dedicated "invalid Unicode" error.
+        /// outside the valid Unicode scalar value range (surrogates in
+        /// `0xD800..=0xDFFF`, values above `0x10FFFF`) cause
+        /// [`SysConfigError::InvalidIncludeCodepoint`] with the
+        /// offending value.
         path: String,
     },
 }
@@ -51,6 +51,15 @@ pub enum SysConfigError {
     /// term as the config; an empty file is a structural error.
     #[error("sys.config file is empty (no terms)")]
     Empty,
+    /// The file contained more than one term. OTP's
+    /// `application_controller:scan_file/1` asserts that input
+    /// after the first term is whitespace-only, returning
+    /// `config_error()` if not. This parser matches that contract.
+    #[error("sys.config file contains {count} terms; exactly 1 is required")]
+    TrailingTerm {
+        /// Number of terms parsed (always >= 2 when this error fires).
+        count: usize,
+    },
     /// The first term was not a list.
     #[error("top-level term is not a list (got: {kind})")]
     NotAList {
@@ -80,16 +89,26 @@ pub enum SysConfigError {
         /// Kind name of the offending key.
         kind: &'static str,
     },
+    /// An include-path string element was not a valid Unicode codepoint
+    /// (UTF-16 surrogate in `0xD800..=0xDFFF`, or a value above `0x10FFFF`).
+    #[error("include path contains invalid Unicode codepoint: 0x{value:04X}")]
+    InvalidIncludeCodepoint {
+        /// The offending codepoint value.
+        value: u32,
+    },
 }
 
 impl SysConfig {
     /// Apply OTP's last-wins merge across all `App` entries.
     ///
     /// Includes are skipped (resolving them requires I/O). Within a
-    /// single `App` entry's env, duplicate keys keep the *first* per
-    /// `proplists` semantics; across `App` entries with the same
-    /// name, *later* entries overwrite earlier ones per
-    /// `application_controller:merge_env/2`.
+    /// single `App` entry's env, duplicate keys are **last-wins**
+    /// (`BTreeMap::insert` semantics); note that this diverges from
+    /// OTP's `proplists:get_value` first-wins behaviour, documented
+    /// in the crate scope doc's Open Questions (#1). Across `App`
+    /// entries with the same name, later entries overwrite earlier
+    /// ones per `application_controller:merge_env/2` (which we DO
+    /// match).
     ///
     /// The returned `BTreeMap` orders applications alphabetically
     /// by `AppName` (and per-app keys alphabetically as well) --
@@ -123,12 +142,17 @@ impl SysConfig {
 /// Total over the input shape; never panics. Errors are recoverable
 /// (typed [`SysConfigError`]).
 ///
-/// OTP's reader only honours the *first* term in the file; this
-/// parser matches that contract and silently discards any
-/// subsequent terms. Consumers writing multi-term sys.config files
-/// should expect only the first to take effect.
+/// OTP's `application_controller:scan_file/1` asserts that input after
+/// the first term is whitespace-only, returning `config_error()` if
+/// not. This parser matches that contract: exactly one term is required
+/// and [`SysConfigError::TrailingTerm`] is returned when the file
+/// contains more.
 pub fn parse_sys_config(bytes: &[u8]) -> Result<SysConfig, SysConfigError> {
     let terms = rizer_erl_term::parse_terms(bytes)?;
+    let count = terms.len();
+    if count > 1 {
+        return Err(SysConfigError::TrailingTerm { count });
+    }
     let first = terms.into_iter().next().ok_or(SysConfigError::Empty)?;
     let elements = match first {
         Term::Nil => Vec::new(),
@@ -163,8 +187,10 @@ fn parse_entry(term: Term) -> Result<SysConfigEntry, SysConfigError> {
         return Ok(SysConfigEntry::App { name, env });
     }
     // String / list shape: include directive.
-    if let Some(path) = string_to_utf8(&term) {
-        return Ok(SysConfigEntry::Include { path });
+    match string_to_utf8(&term) {
+        Ok(Some(path)) => return Ok(SysConfigEntry::Include { path }),
+        Ok(None) => {}
+        Err(value) => return Err(SysConfigError::InvalidIncludeCodepoint { value }),
     }
     Err(SysConfigError::InvalidEntry { term })
 }
@@ -202,7 +228,16 @@ fn list_elements(term: &Term) -> Option<&[Term]> {
 }
 
 /// If `term` is a proper list of small-integer codepoints (an Erlang
-/// string), decode to UTF-8. Otherwise `None`.
+/// string), decode to UTF-8.
+///
+/// Returns:
+/// - `Ok(None)` if `term` is not a proper list, or contains a
+///   non-integer element (i.e. it is not an Erlang string at all).
+/// - `Ok(Some(s))` on successful decode.
+/// - `Err(codepoint)` if an element is an integer but is not a valid
+///   Unicode scalar value (UTF-16 surrogate in `0xD800..=0xDFFF`, or a
+///   value above `0x10FFFF`). The caller maps this to a typed error that
+///   carries the offending value.
 ///
 /// `Nil` and the empty proper list `[]` decode to an empty string.
 /// OTP's `check_conf_sys/4` matches `is_list(File)` -- so an empty
@@ -210,21 +245,29 @@ fn list_elements(term: &Term) -> Option<&[Term]> {
 /// failing at `erl_prim_loader:read_file_info`. v0.1 mirrors that
 /// shape: an empty path surfaces as `Include { path: "" }` and the
 /// consumer encounters the failure at resolution time.
-fn string_to_utf8(term: &Term) -> Option<String> {
-    let elements = list_elements(term)?;
+fn string_to_utf8(term: &Term) -> Result<Option<String>, u32> {
+    let Some(elements) = list_elements(term) else {
+        return Ok(None);
+    };
     if elements.is_empty() {
-        return Some(String::new());
+        return Ok(Some(String::new()));
     }
     let mut out = String::with_capacity(elements.len());
     for elem in elements {
         let codepoint = match elem {
             Term::SmallInteger(b) => u32::from(*b),
-            Term::Integer(i) if *i >= 0 => u32::try_from(*i).ok()?,
-            _ => return None,
+            Term::Integer(i) if *i >= 0 => match u32::try_from(*i) {
+                Ok(v) => v,
+                Err(_) => return Ok(None),
+            },
+            _ => return Ok(None),
         };
-        out.push(char::from_u32(codepoint)?);
+        match char::from_u32(codepoint) {
+            Some(ch) => out.push(ch),
+            None => return Err(codepoint),
+        }
     }
-    Some(out)
+    Ok(Some(out))
 }
 
 fn term_kind(term: &Term) -> &'static str {
@@ -304,13 +347,11 @@ mod tests {
     }
 
     #[test]
-    fn within_app_first_wins_per_proplists() {
-        // OTP's proplists semantics: first-wins within a list. But
-        // application_controller stores them as a flat list and
-        // queries via proplists:get_value. Our merged_env uses a
-        // BTreeMap insert which is last-wins within a single env.
-        // That diverges from proplists; document via the open
-        // question. For now assert the actual behaviour.
+    fn within_app_duplicate_keys_are_last_wins() {
+        // merged_env uses BTreeMap::insert, so duplicate keys within a
+        // single App env are last-wins. This diverges from OTP's
+        // proplists:get_value first-wins semantics; see the crate scope
+        // doc's Open Questions (#1).
         let cfg = parse("[{a, [{k, 1}, {k, 2}]}].").expect("parses");
         let env = cfg.merged_env();
         let a: Atom = "a".parse().unwrap();
@@ -358,6 +399,32 @@ mod tests {
     fn three_tuple_at_top_level_is_invalid_entry() {
         let err = parse("[{a, b, c}].").unwrap_err();
         assert!(matches!(err, SysConfigError::InvalidEntry { .. }));
+    }
+
+    #[test]
+    fn trailing_term_is_rejected() {
+        // Two separate terms; OTP's scan_file/1 rejects this shape.
+        let err = parse("[]. [].").unwrap_err();
+        assert!(
+            matches!(err, SysConfigError::TrailingTerm { count: 2 }),
+            "expected TrailingTerm {{ count: 2 }}, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn include_path_with_utf16_surrogate_is_typed_error() {
+        // 0xD800 (55296) is a UTF-16 surrogate -- not a valid Unicode
+        // scalar value. OTP would write this as a list-of-integers;
+        // we must surface a typed error rather than falling through to
+        // InvalidEntry.
+        let err = parse("[{kernel, []}, [55296]].").unwrap_err();
+        assert!(
+            matches!(
+                err,
+                SysConfigError::InvalidIncludeCodepoint { value: 55296 }
+            ),
+            "expected InvalidIncludeCodepoint {{ value: 55296 }}, got {err:?}"
+        );
     }
 
     #[test]
