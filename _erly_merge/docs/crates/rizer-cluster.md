@@ -30,10 +30,10 @@ not the explorer." The explorer is the forcing function for
 ergonomics; this scope doc declares the v0.1 surface that the
 explorer's first cuts will exercise.
 
-Reference: `lib/kernel/src/erlang.erl` (process_info, system_info,
-statistics, memory), `lib/kernel/src/application.erl`
+Reference: `erts/preloaded/src/erlang.erl` (process_info,
+system_info, statistics, memory), `lib/kernel/src/application.erl`
 (which_applications), `lib/stdlib/src/ets.erl` (all, info), and
-`lib/kernel/src/supervisor.erl` (which_children, count_children).
+`lib/stdlib/src/supervisor.erl` (which_children, count_children).
 The OTP Erlang sources are the canonical reference for every key
 list and reply shape this crate normalises into typed values.
 
@@ -205,7 +205,8 @@ crates cannot drift on wire shape; `supervision_tree` and
 `SupervisorRef` is `Pid(Pid) | Name(Atom)` (the same shape OTP
 accepts for `supervisor:which_children/1`).
 
-`SupervisionTree` is a recursive type:
+`SupervisionTree` is a single-level shape (the type is shaped to
+support recursion, but the v0.1 walk does not descend):
 ```text
 struct SupervisionTree {
     pub supervisor: SupervisorRef,
@@ -219,11 +220,12 @@ struct ChildSpec {
 }
 ```
 
-Tree walks issue one `which_children/1` call per supervisor
-node (a sequence of RPC round trips, not one batch -- the
-adapter polls each in turn). The recursive walk lives in the
-`Session` ergonomics layer; the bare submodule API is one
-RPC at a time. A batched single-round-trip walk via a
+`Session::supervision_tree` issues one `which_children/1` call
+against the requested supervisor and returns the immediate
+children. Recursing into `ChildKind::Supervisor` children is a
+deferred follow-on (Open question 3); today consumers that want
+the full tree drive the recursion themselves on the typed
+result. A batched single-round-trip walk via a
 companion-side helper is the natural follow-on once the walk
 surfaces as a bottleneck (see Open question 3); the
 companion-deployment story matches `ets::first_keys` and
@@ -704,10 +706,13 @@ messages do not embed entire decoded terms.
   shape of each result. The integration test is the live
   differential surface; no oracle file at this layer (the
   wire-format truth lives in `rizer-rpc` / `rizer-erldist`).
-- **Session-layer tests.** `tests/session.rs` (with
-  `rizer-erldist-blocking` as a dev-dep) exercises the
-  `Session` wrapper against the realotp scaffolding. Verifies
-  the (build, send, poll, parse) flow collapses correctly.
+- **Session-layer tests.** A dedicated session-layer test file
+  (composed with `rizer-erldist-blocking` as a dev-dep) is in
+  flight to exercise the `Session` wrapper against the realotp
+  scaffolding -- verifying the (build, send, poll, parse) flow
+  collapses correctly. Today the Session wrapper is exercised
+  indirectly through `tests/realotp.rs` and the harness-driven
+  unit coverage below.
 - **Mock-adapter unit tests** (`tests/unit.rs ::
   drive_loop_routing`) cover the
   `Status::Unknown -> SessionError::NodeDown` path via
@@ -733,6 +738,27 @@ wanting that wiring add the crate as their own dep. Cluster
 itself stays runtime-agnostic at the trait level. Nothing in
 the dependency closure transitively pulls
 `rizer-erldist-blocking` in.
+
+## Supported OTP versions
+
+The supported range tracks the BEAM-side toolchain pinned in
+`mise.toml`. Differential tests and oracle fixtures are
+regenerated against that pin; that is the version the crate
+asserts byte-equivalent behaviour against. Older OTP releases
+in production use are usually compatible because the underlying
+reply shapes (`process_info/2`, `application:which_applications/0`,
+`ets:info/2`, `erlang:statistics/1`, `erlang:memory/0`,
+`erlang:system_info/1`, `supervisor:which_children/1`) have
+been stable for many releases, but the crate makes no claim
+beyond the pinned reference.
+
+One shape note worth surfacing explicitly: from OTP 28 onward
+`process_info(_, garbage_collection)` value entries may contain
+maps (e.g. `max_heap_size`) rather than plain integers. The
+parser preserves these verbatim in the
+`Vec<(Atom, Term)>` payload, so the shape is forwarded to the
+caller as-is across the pinned OTP range; consumers that need
+to introspect specific keys do so on the typed `Term`.
 
 ## Open questions
 
@@ -817,14 +843,14 @@ Three load-bearing decisions:
 
 The public API is designed against the OTP source for each
 submodule:
-- `process` -- `lib/kernel/src/erlang.erl::process_info/2` (the
-  per-key shapes are documented inline in that module's
+- `process` -- `erts/preloaded/src/erlang.erl::process_info/2`
+  (the per-key shapes are documented inline in that module's
   `-type` declarations).
 - `app` -- `lib/kernel/src/application.erl::which_applications/0`,
   `lib/stdlib/src/supervisor.erl::which_children/1` and
   `count_children/1`.
 - `ets` -- `lib/stdlib/src/ets.erl::all/0`, `info/1`, `info/2`.
-- `system` -- `lib/kernel/src/erlang.erl::system_info/1`,
+- `system` -- `erts/preloaded/src/erlang.erl::system_info/1`,
   `memory/0`, `statistics/1`, `nodes/0`.
 
 Typed reply shapes (`ProcessInfo`, `ApplicationEntry`,

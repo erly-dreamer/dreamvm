@@ -390,7 +390,11 @@ pub struct ProcessInfo {
     pub catchlevel: Option<u32>,
     /// `backtrace`: the raw backtrace binary (potentially expensive).
     pub backtrace: Option<Vec<u8>>,
-    /// `last_calls`: recently executed MFAs, or `Disabled`.
+    /// `last_calls`: `Some(LastCalls::Disabled)` when call saving
+    /// is off for this process (the `false` atom on the wire),
+    /// `Some(LastCalls::Enabled(_))` when saving is on (a list of
+    /// recent MFAs, possibly empty), and `None` when the key was
+    /// not requested in this call.
     pub last_calls: Option<LastCalls>,
     /// `total_heap_size`: total heap size in words (includes off-heap).
     pub total_heap_size: Option<u64>,
