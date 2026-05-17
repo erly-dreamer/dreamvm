@@ -619,3 +619,122 @@ fn from_source_bytes_minimal() {
     assert_eq!(app.name.as_str(), "myapp");
     assert_eq!(app.vsn, Some(Vsn::Literal("1.0".to_string())));
 }
+
+// ---------------------------------------------------------------------------
+// Renderer regression: non-printable placeholder must not re-parse cleanly
+// ---------------------------------------------------------------------------
+
+#[test]
+fn render_map_in_other_does_not_silently_round_trip() {
+    // A consumer that places a `Term::Map` into `App.other` would have
+    // historically produced `<non-printable:map>` -- a string with no
+    // defined Erlang term shape. The renderer must emit a placeholder
+    // whose re-parse fails loud rather than silently materialising a
+    // different term.
+    let key = Atom::from_utf8(b"weird").unwrap();
+    let map_term = Term::Map(vec![(atom("k"), atom("v"))]);
+    let app = rizer_app_resource::App {
+        name: Atom::from_utf8(b"foo").unwrap(),
+        description: None,
+        vsn: None,
+        modules: vec![],
+        registered: vec![],
+        applications: vec![],
+        env: vec![],
+        mod_callback: None,
+        start_phases: None,
+        included_applications: vec![],
+        runtime_dependencies: vec![],
+        api_funs: vec![],
+        other: vec![(key, map_term)],
+    };
+    let rendered = render(&app);
+    assert!(
+        from_source_bytes(rendered.as_bytes()).is_err(),
+        "render of non-printable term must not round-trip; got:\n{rendered}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Renderer regression: BigInt overflow guard
+// ---------------------------------------------------------------------------
+
+#[test]
+fn render_bignum_larger_than_u128_does_not_silently_truncate() {
+    // 17 little-endian base-256 digits is one past `u128`'s width.
+    // The historical printer shifted `(b as u128) << (8 * i)` for
+    // `i = 16`, which panics in debug and silently truncates in
+    // release. The renderer must surface this loud instead.
+    let big_digits = vec![0xFFu8; 17];
+    let big = rizer_etf::BigInt {
+        sign: rizer_etf::Sign::Positive,
+        digits: big_digits,
+    };
+    let key = Atom::from_utf8(b"big").unwrap();
+    let app = rizer_app_resource::App {
+        name: Atom::from_utf8(b"foo").unwrap(),
+        description: None,
+        vsn: None,
+        modules: vec![],
+        registered: vec![],
+        applications: vec![],
+        env: vec![],
+        mod_callback: None,
+        start_phases: None,
+        included_applications: vec![],
+        runtime_dependencies: vec![],
+        api_funs: vec![],
+        other: vec![(key, Term::BigInt(big))],
+    };
+    let rendered = render(&app);
+    assert!(
+        from_source_bytes(rendered.as_bytes()).is_err(),
+        "render of oversized bignum must not round-trip; got:\n{rendered}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Renderer regression: reserved keys in `App.other` must not duplicate
+// ---------------------------------------------------------------------------
+
+#[test]
+fn render_reserved_key_in_other_is_dropped() {
+    // Consumer error: a typed-field key placed into `App.other` would
+    // otherwise produce a rendered output with two `applications`
+    // entries, and the round-trip would surface the wrong list. The
+    // typed field is the source of truth; the `other` duplicate is
+    // dropped at render time.
+    let applications_key = Atom::from_utf8(b"applications").unwrap();
+    let bogus = Term::List {
+        elements: vec![atom("from_other_unused")],
+        tail: Box::new(Term::Nil),
+    };
+    let app = rizer_app_resource::App {
+        name: Atom::from_utf8(b"foo").unwrap(),
+        description: None,
+        vsn: None,
+        modules: vec![],
+        registered: vec![],
+        applications: vec![Atom::from_utf8(b"kernel").unwrap()],
+        env: vec![],
+        mod_callback: None,
+        start_phases: None,
+        included_applications: vec![],
+        runtime_dependencies: vec![],
+        api_funs: vec![],
+        other: vec![(applications_key, bogus)],
+    };
+    let rendered = render(&app);
+    let n_apps_entries = rendered.matches("{applications,").count();
+    assert_eq!(
+        n_apps_entries, 1,
+        "rendered output must carry exactly one `applications` entry; got:\n{rendered}"
+    );
+    let reparsed =
+        from_source_bytes(rendered.as_bytes()).expect("rendered output must re-parse cleanly");
+    assert_eq!(
+        reparsed.applications,
+        vec![Atom::from_utf8(b"kernel").unwrap()],
+        "typed field must be the source of truth"
+    );
+}

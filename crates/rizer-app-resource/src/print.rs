@@ -109,7 +109,15 @@ pub fn render(app: &App) -> String {
         out.push_str("]}");
     }
 
+    // Filter reserved keys out of `App.other`. A consumer that places a
+    // typed-field key (e.g. `applications`) into `other` would otherwise
+    // produce a render with two entries for the same key, breaking the
+    // re-parse round-trip. The typed field is the source of truth; any
+    // duplicate carried in `other` is silently dropped at render time.
     for (key, val) in &app.other {
+        if is_reserved_key(key.as_str()) {
+            continue;
+        }
         sep!();
         out.push_str("  {");
         push_atom(&mut out, key);
@@ -246,6 +254,27 @@ fn push_atom(out: &mut String, atom: &Atom) {
     rizer_symbols::push_atom_name(out, atom.as_str());
 }
 
+/// Names of typed `App` fields. Keys that match are filtered out of
+/// `App.other` at render time so a consumer that places a reserved key
+/// into `other` does not produce a render with two entries for the same
+/// key. The typed field is the source of truth.
+fn is_reserved_key(name: &str) -> bool {
+    matches!(
+        name,
+        "description"
+            | "vsn"
+            | "modules"
+            | "registered"
+            | "applications"
+            | "env"
+            | "mod"
+            | "start_phases"
+            | "included_applications"
+            | "runtime_dependencies"
+            | "api_funs"
+    )
+}
+
 /// Render an `f64` as an Erlang float literal that round-trips through the
 /// Erlang scanner.
 ///
@@ -290,8 +319,9 @@ fn push_string(out: &mut String, s: &str) {
 // Covers the shapes that realistically appear in .app property values:
 // atoms, integers, lists, tuples, binaries. For term shapes that cannot
 // appear in a well-formed .app file (Pid, Port, Ref, Export, NewFun, Map,
-// BitBinary), falls back to a placeholder that will cause a re-parse error
-// (round-trip property test will catch any regression here).
+// BitBinary), emits a placeholder that does NOT lex as a valid Erlang
+// term; a re-parse of the rendered output surfaces a typed parse error
+// rather than silently round-tripping to a different `Term`.
 // ---------------------------------------------------------------------------
 
 fn push_term(out: &mut String, term: &Term) {
@@ -301,14 +331,23 @@ fn push_term(out: &mut String, term: &Term) {
         Term::Integer(n) => out.push_str(&n.to_string()),
         Term::BigInt(big) => {
             use rizer_etf::Sign;
-            if big.sign == Sign::Negative {
-                out.push('-');
+            // `u128` holds 16 little-endian base-256 digits. Beyond that,
+            // `(b as u128) << (8 * i)` would shift past the integer's
+            // width -- panicking in debug, silently truncating in release.
+            // Emit a genuinely-invalid placeholder so a re-parse cannot
+            // succeed; the `@` token is not a valid Erlang term start.
+            if big.digits.len() > 16 {
+                out.push_str("@@bignum_overflow@@");
+            } else {
+                if big.sign == Sign::Negative {
+                    out.push('-');
+                }
+                let mut val: u128 = 0;
+                for (i, &b) in big.digits.iter().enumerate() {
+                    val |= (b as u128) << (8 * i);
+                }
+                out.push_str(&val.to_string());
             }
-            let mut val: u128 = 0;
-            for (i, &b) in big.digits.iter().enumerate() {
-                val |= (b as u128) << (8 * i);
-            }
-            out.push_str(&val.to_string());
         }
         Term::Float(f) => push_float(out, f.value()),
         Term::Nil => out.push_str("[]"),
@@ -356,9 +395,14 @@ fn push_term(out: &mut String, term: &Term) {
             out.push_str("\">>");
         }
         other => {
-            out.push_str("<non-printable:");
+            // For term shapes that cannot appear in a well-formed `.app`
+            // file (Pid, Port, Ref, Export, NewFun, Map, BitBinary) emit
+            // a placeholder that does not lex as a valid Erlang term --
+            // `@` is not a valid token start, so a re-parse fails loud
+            // instead of silently round-tripping to a different `Term`.
+            out.push_str("@@non_printable_");
             out.push_str(crate::parse::term_type_name(other));
-            out.push('>');
+            out.push_str("@@");
         }
     }
 }

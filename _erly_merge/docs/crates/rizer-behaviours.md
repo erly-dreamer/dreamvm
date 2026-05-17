@@ -201,7 +201,12 @@ compile time and never reaches Dbgi. Trust the form list.
    `CallbackDecl` carries its full `Vec<FunctionType>` so
    consumers needing argument-type or return-type
    information have it without a second pass through the
-   forms.
+   forms. Note: the surface_extraction tests currently
+   assert `clauses.len()`; per-clause content fidelity
+   (args / result / constraints) is exercised indirectly
+   through `rizer-erl-ast`'s own typed tests and the
+   real-fixture round-trip. A dedicated content assertion
+   in this crate's tests is a follow-up polish.
 
 ## Out of scope
 
@@ -283,13 +288,18 @@ compile time and never reaches Dbgi. Trust the form list.
     `absent_optional`); export with non-callback name
     (ignored, not in any output).
 - Real-fixture tests against a curated corpus of OTP
-  behaviour modules:
+  behaviour modules. The exact callback counts and names
+  below are properties of the `mise.toml`-pinned OTP
+  release's `gen_server.beam` / `supervisor.beam`, not
+  crate-level constraints -- the crate is version-accurate
+  by construction (callbacks come from the behaviour
+  module's own forms).
   - Extract the gen_server callback surface from the real
-    OTP `gen_server.beam` (committed fixture). Assert 9
-    callbacks, with `init/1`, `handle_call/3`,
-    `handle_cast/2` required and `handle_info/2`,
-    `handle_continue/2`, `terminate/2`, `code_change/3`,
-    `format_status/1,2` optional.
+    OTP `gen_server.beam` (committed fixture). For the
+    pinned OTP release, assert 9 callbacks, with `init/1`,
+    `handle_call/3`, `handle_cast/2` required and
+    `handle_info/2`, `handle_continue/2`, `terminate/2`,
+    `code_change/3`, `format_status/1,2` optional.
   - Same shape for `supervisor.beam` (real OTP module --
     no parse blocker): assert `init/1` is the sole
     callback (and required).
