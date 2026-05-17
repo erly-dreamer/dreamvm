@@ -9,7 +9,7 @@ Layer: 2 (see xtask layer map; depends on `rizer-symbols` for
 
 A parser for Erlang term-source-text -- the subset of Erlang
 source that OTP's `file:consult/1` accepts. Input is a slice
-of source bytes (UTF-8 or latin-1 -- see Trust model); output
+of source bytes (UTF-8 only; latin-1 deferred -- see Out of scope); output
 is one or more `rizer_etf::Term` values, the same value type
 the rest of the rizer ecosystem already speaks. The crate
 decides nothing about what the terms *mean*; it surfaces the
@@ -125,11 +125,10 @@ The ETF variants this crate does **not** produce:
   `.rel` would be a build-pipeline bug or a synthetic input
   outside `file:consult/1`'s acceptable surface.
 
-Long charlists (`"hello"` as 5 small integers + nil) decode as
-`Term::String(Vec<u8>)` when every byte is in `0..=255`. The
-list-of-integers fallback (`[$h, $e, $l, $l, $o]`) decodes as a
-proper list of `Term::SmallInteger` values, matching how OTP's
-`erl_parse:parse_term/1` handles each form.
+Both `"hello"` (double-quoted charlist) and `[$h, $e, $l, $l, $o]`
+(explicit list-of-integer form) decode as a proper list of
+`Term::SmallInteger` values with a `Nil` tail, matching how OTP's
+`erl_parse:parse_term/1` represents each form.
 
 ### `ParseError`
 
@@ -379,7 +378,8 @@ boundary.
 Sans-io per ADR 0002. Pure data + tokenizer + parser +
 pretty-printer. `Send + Sync + 'static` at the public surface.
 Std-only plus `rizer-symbols` and `rizer-etf`. No `unsafe`,
-no panics on user input.
+no panics on user input; `unwrap` permitted only on values
+bounds-checked by a preceding guard (peek/match/length-check).
 
 ## Open questions
 
