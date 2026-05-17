@@ -547,6 +547,7 @@ fn decode_var_name(term: &Term) -> Result<VarName> {
         Term::Atom(a) => Ok(VarName::Atom(a.clone())),
         Term::SmallInteger(n) => Ok(VarName::Integer(i64::from(*n))),
         Term::Integer(n) => Ok(VarName::Integer(i64::from(*n))),
+        Term::BigInt(b) => Ok(VarName::BigInt(b.clone())),
         Term::Tuple(elems) if elems.len() == 2 => {
             // {Atom, Integer} -- c_fname shape.
             let fname = decode_fname_from_var_name(term)?;
@@ -554,7 +555,7 @@ fn decode_var_name(term: &Term) -> Result<VarName> {
         }
         _ => Err(CoreErlangError::BadShape {
             node: "c_var.name",
-            detail: "expected atom, integer, or {atom, integer} tuple".to_string(),
+            detail: "expected atom, integer, bigint, or {atom, integer} tuple".to_string(),
         }),
     }
 }

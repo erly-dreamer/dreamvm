@@ -501,6 +501,47 @@ fn from_term_c_opaque_in_def() {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn from_term_c_var_bigint_name_decodes() {
+    // cerl.erl's `var_name() :: integer() | atom() | {atom(), integer()}` --
+    // Erlang's `integer()` is unbounded, so a compiler-generated id past
+    // i64 is canonical, not a malformed shape. Decode it into the
+    // `VarName::BigInt` variant rather than rejecting with `BadShape`.
+    use rizer_core_erlang::{Cerl, VarName};
+
+    // 2^128 (17 little-endian bytes, MSB = 1).
+    let mut digits = vec![0u8; 16];
+    digits.push(1);
+    let big = rizer_etf::BigInt {
+        sign: rizer_etf::Sign::Positive,
+        digits,
+    };
+    let c_var = Term::Tuple(vec![atom_term("c_var"), nil(), Term::BigInt(big)]);
+    let term = module_with_body("m", "f", c_var);
+    let module = from_term(&term).expect("c_var with BigInt name should decode");
+
+    // Drill into the def body and assert the variant.
+    let def_body = &module.defs[0].1;
+    let Cerl::Fun(cfun) = def_body else {
+        panic!("expected Cerl::Fun, got {:?}", def_body);
+    };
+    let Cerl::Var(cvar) = cfun.body.as_ref() else {
+        panic!("expected Cerl::Var");
+    };
+    assert!(
+        matches!(cvar.name, VarName::BigInt(_)),
+        "expected VarName::BigInt, got {:?}",
+        cvar.name
+    );
+
+    // Render must produce the canonical decimal underscore form.
+    let output = render(&module);
+    assert!(
+        output.contains("_340282366920938463463374607431768211456"),
+        "render output should contain the BigInt decimal; got: {output}"
+    );
+}
+
+#[test]
 fn from_term_module_with_attrs() {
     let attr_key = c_literal_atom("vsn");
     let attr_val = c_literal_atom("1_0_0");

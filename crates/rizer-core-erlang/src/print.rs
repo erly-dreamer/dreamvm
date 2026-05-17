@@ -781,6 +781,41 @@ fn format_var(n: &CVar, out: &mut String) {
             out.push('_');
             out.push_str(&i.to_string());
         }
+        VarName::BigInt(b) => {
+            // core_pp: "_" ++ integer_to_list(V). Render the BigInt as a
+            // signed decimal string. Compiler-generated ids that overflow
+            // i64 are rare in practice but `var_name()` permits them.
+            out.push('_');
+            push_bigint_decimal(out, b);
+        }
+    }
+}
+
+/// Render a `rizer_etf::BigInt` as a signed decimal string.
+fn push_bigint_decimal(out: &mut String, b: &rizer_etf::BigInt) {
+    use rizer_etf::Sign;
+    if b.sign == Sign::Negative {
+        out.push('-');
+    }
+    if b.digits.is_empty() {
+        out.push('0');
+        return;
+    }
+    // Convert little-endian base-256 digits to a decimal string by
+    // repeatedly dividing by 10.
+    let mut digits = b.digits.clone();
+    let mut decimal: Vec<u8> = Vec::with_capacity(digits.len() * 3);
+    while digits.iter().any(|&d| d != 0) {
+        let mut rem: u32 = 0;
+        for d in digits.iter_mut().rev() {
+            let cur = rem * 256 + u32::from(*d);
+            *d = (cur / 10) as u8;
+            rem = cur % 10;
+        }
+        decimal.push(b'0' + rem as u8);
+    }
+    for &c in decimal.iter().rev() {
+        out.push(c as char);
     }
 }
 

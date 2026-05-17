@@ -89,7 +89,8 @@ pub struct FunctionName {
 /// -type var_name() :: integer() | atom() | {atom(), integer()}.
 /// ```
 ///
-/// `cerl.erl` line 187.
+/// `cerl.erl` line 187. Erlang's `integer()` is unbounded; the `BigInt`
+/// variant covers compiler-generated ids that exceed the `i64` range.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum VarName {
     /// Plain variable name. Cerl uses atoms for user-visible variable names
@@ -99,10 +100,12 @@ pub enum VarName {
     /// module-level function references in exports and defs, and in letrec
     /// bindings.
     FunctionName(FunctionName),
-    /// Compiler-generated numeric variable id. Cerl uses non-negative
-    /// integers; we store as i64 to accommodate any value that fits in an
-    /// ETF `INTEGER_EXT` or `SMALL_INTEGER_EXT`.
+    /// Compiler-generated numeric variable id that fits in i64.
     Integer(i64),
+    /// Compiler-generated numeric variable id outside the i64 range.
+    /// Carries the raw ETF `BigInt` so the value is preserved without
+    /// lossy coercion.
+    BigInt(rizer_etf::BigInt),
 }
 
 // ---------------------------------------------------------------------------
