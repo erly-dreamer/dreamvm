@@ -359,4 +359,36 @@ mod tests {
         let err = parse("[{a, b, c}].").unwrap_err();
         assert!(matches!(err, SysConfigError::InvalidEntry { .. }));
     }
+
+    #[test]
+    fn improper_env_list_errors_as_env_not_proplist() {
+        // `[1 | 2]` as an env value is an improper list; list_elements
+        // rejects non-nil tails. The structural validator surfaces
+        // EnvNotProplist.
+        let err = parse("[{kernel, [1 | 2]}].").unwrap_err();
+        assert!(
+            matches!(err, SysConfigError::EnvNotProplist),
+            "improper-list env value should surface EnvNotProplist, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn binary_values_pass_through_unchanged() {
+        // Binary values in env entries are accepted (Value::any per scope
+        // doc). Use a literal `<<"hello">>` -- the rizer-erl-term parser
+        // accepts this shape and the validator forwards the Term verbatim.
+        let cfg = parse("[{kernel, [{greeting, <<\"hello\">>}]}].").expect("parses");
+        assert_eq!(cfg.entries.len(), 1);
+        let merged = cfg.merged_env();
+        let kernel: Atom = "kernel".parse().unwrap();
+        let greeting: Atom = "greeting".parse().unwrap();
+        let val = merged.get(&kernel).and_then(|env| env.get(&greeting));
+        // The value must be a Term::Binary carrying the original bytes.
+        match val {
+            Some(rizer_etf::Term::Binary(bytes)) => {
+                assert_eq!(bytes.as_slice(), b"hello");
+            }
+            other => panic!("expected Term::Binary(b\"hello\"), got {other:?}"),
+        }
+    }
 }

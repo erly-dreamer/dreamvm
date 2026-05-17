@@ -10,7 +10,7 @@
 //! parser per ADR 0010).
 
 use proptest::prelude::*;
-use rizer_config::{VmArgs, parse_vm_args};
+use rizer_config::{VmArgs, VmArgsError, parse_vm_args};
 
 /// Generate a single non-whitespace token. ASCII letters and digits;
 /// avoids `#` (comment marker) and the leading `-` / `+` (those are
@@ -61,6 +61,12 @@ proptest! {
 
     #[test]
     fn vmargs_never_panics_on_random_bytes(bytes in proptest::collection::vec(any::<u8>(), 0..=128)) {
-        let _ = parse_vm_args(&bytes);
+        // Tighten the "doesn't panic" property to a typed-outcome property:
+        // every input either parses or surfaces InvalidUtf8 / MalformedFlag.
+        // Catches a future regression that turns an error path into a panic.
+        match parse_vm_args(&bytes) {
+            Ok(_) => {}
+            Err(VmArgsError::InvalidUtf8 { .. }) | Err(VmArgsError::MalformedFlag { .. }) => {}
+        }
     }
 }

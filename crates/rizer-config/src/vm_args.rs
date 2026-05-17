@@ -167,4 +167,29 @@ mod tests {
         assert_eq!(v.flags.len(), 2);
         assert_eq!(v.flags[0].name, "-name");
     }
+
+    #[test]
+    fn mixed_lf_and_crlf_line_endings_handled() {
+        // A file edited across OSes often interleaves `\n` and `\r\n`.
+        // `str::lines()` handles both; pin the contract end-to-end.
+        let v = parse("-name n@h\n+K true\r\n-noshell\n").unwrap();
+        assert_eq!(v.flags.len(), 3);
+        assert_eq!(v.flags[0].name, "-name");
+        assert_eq!(v.flags[1].name, "+K");
+        assert_eq!(v.flags[2].name, "-noshell");
+    }
+
+    #[test]
+    fn bare_minus_or_plus_yields_named_flag_with_no_args() {
+        // The current contract: `-` and `+` alone are accepted as flag
+        // names (they pass the starts_with('-')/starts_with('+') check).
+        // Pin the observed behaviour so a future tighten-to-MalformedFlag
+        // refactor is a deliberate decision.
+        let v = parse("-\n+\n").unwrap();
+        assert_eq!(v.flags.len(), 2);
+        assert_eq!(v.flags[0].name, "-");
+        assert!(v.flags[0].args.is_empty());
+        assert_eq!(v.flags[1].name, "+");
+        assert!(v.flags[1].args.is_empty());
+    }
 }
