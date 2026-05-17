@@ -52,7 +52,7 @@ pub enum ErrorKey {
 /// live-drive-loop failures (Connect, Adapter, RpcTimeout, NodeDown)
 /// live in `rizer_app_runtime_live::AppRuntimeLiveError`, which wraps
 /// this type.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum AppRuntimeError {
     /// RPC reply was an unexpected shape (e.g. `{badrpc, {EXIT, _}}` from
     /// a `badarg` for an unknown or unsupported key).
@@ -173,5 +173,22 @@ mod tests {
         let inner = RpcEncodeError::InvalidLocalCreation { creation: 0 };
         let err = AppRuntimeError::from(inner);
         assert!(matches!(err, AppRuntimeError::RpcEncode(_)));
+    }
+
+    #[test]
+    fn app_runtime_error_clone_and_eq() {
+        let a = AppRuntimeError::RpcEncode(RpcEncodeError::SpawnNotNegotiated);
+        let b = a.clone();
+        assert_eq!(a, b);
+
+        let c = AppRuntimeError::DecodeKey {
+            call: "application:which_applications",
+            key: ErrorKey::WhichApplications,
+            got: TermDescription::Integer(0),
+        };
+        let d = c.clone();
+        assert_eq!(c, d);
+
+        assert_ne!(a, c);
     }
 }
