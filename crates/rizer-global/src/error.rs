@@ -20,7 +20,7 @@ use rizer_rpc::RpcEncodeError;
 /// the local `Rpc` state machine. The live-drive-loop failures
 /// (Connect, Adapter, RpcTimeout, NodeDown) live in
 /// `rizer_global_live::GlobalLiveError`, which wraps this type.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum GlobalError {
     /// RPC reply was an unexpected shape (e.g. a non-list from
     /// `registered_names`, or a non-pid/non-undefined from `whereis_name`).
@@ -72,5 +72,21 @@ mod tests {
         let inner = RpcEncodeError::InvalidLocalCreation { creation: 0 };
         let err = GlobalError::from(inner);
         assert!(matches!(err, GlobalError::RpcEncode(_)));
+    }
+
+    #[test]
+    fn global_error_clone_and_eq() {
+        let a = GlobalError::RpcEncode(RpcEncodeError::SpawnNotNegotiated);
+        let b = a.clone();
+        assert_eq!(a, b);
+
+        let c = GlobalError::UnexpectedReply {
+            call: "global:registered_names",
+            term: Box::new(Term::Nil),
+        };
+        let d = c.clone();
+        assert_eq!(c, d);
+
+        assert_ne!(a, c);
     }
 }
