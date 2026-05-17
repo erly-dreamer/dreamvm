@@ -184,6 +184,61 @@ fn extra_export_not_in_any_output() {
 // Complete surface from extract_callback_surface (integration)
 // ----------------------------------------------------------------
 
+// ----------------------------------------------------------------
+// Multiple Export forms -- flatten path
+// ----------------------------------------------------------------
+
+/// Build a module with two separate Export forms; exercises the
+/// `.flatten()` over all `Form::Export` entries in `validate`.
+fn module_with_two_export_forms(
+    name: &str,
+    first: Vec<FunRef>,
+    second: Vec<FunRef>,
+) -> Module {
+    Module {
+        name: a(name),
+        forms: vec![
+            Form::Module {
+                name: a(name),
+                anno: anno(),
+            },
+            Form::Export {
+                entries: first,
+                anno: anno(),
+            },
+            Form::Export {
+                entries: second,
+                anno: anno(),
+            },
+        ],
+    }
+}
+
+#[test]
+fn multiple_export_forms_are_flattened() {
+    // init/1 is exported in the first form; handle_call/3 in the second.
+    // Both should be visible to validate so the surface counts as complete.
+    let s = surface(
+        "gen_server",
+        &[("init", 1), ("handle_call", 3)],
+        &[("terminate", 2)],
+    );
+    let impl_m = module_with_two_export_forms(
+        "split_export_server",
+        vec![fun_ref("init", 1)],
+        vec![fun_ref("handle_call", 3), fun_ref("terminate", 2)],
+    );
+    let v = validate(&impl_m, &s);
+    assert!(
+        v.is_complete(),
+        "split-across-two-Export-forms must be flattened: {v:?}"
+    );
+    assert_eq!(v.present_required.len(), 2);
+    assert_eq!(v.present_optional.len(), 1);
+    assert_eq!(v.present_optional[0].name.as_str(), "terminate");
+    assert!(v.missing_required.is_empty());
+}
+
 #[test]
 fn validate_against_extracted_surface() {
     use rizer_etf::Term;

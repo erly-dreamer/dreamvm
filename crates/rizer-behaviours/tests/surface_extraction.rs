@@ -83,6 +83,80 @@ fn single_callback_extracted() {
     assert_eq!(surface.callbacks[0].clauses.len(), 1);
 }
 
+#[test]
+fn single_callback_clause_content_preserved() {
+    // Scope-doc behavioural guarantee #5: each CallbackDecl carries its
+    // full Vec<FunctionType> so consumers needing argument-type or
+    // return-type information have it without a second pass. The
+    // existing tests only assert clause counts; this one pins the
+    // actual args/result/constraints values on the extracted clause.
+    let input_args = vec![any_type()];
+    let input_result = any_type();
+    let input_anno = Anno::new(42);
+    let clause = FunctionType {
+        args: input_args.clone(),
+        result: input_result.clone(),
+        constraints: vec![],
+        anno: input_anno.clone(),
+    };
+    let m = module_with_forms(
+        "minimal_behaviour",
+        vec![Form::Spec {
+            target: SpecTarget::Callback,
+            name: a("init"),
+            arity: 1,
+            clauses: vec![clause],
+            anno: anno(),
+        }],
+    );
+    let surface = extract_callback_surface(&m);
+    assert_eq!(surface.callbacks.len(), 1);
+    let clauses = &surface.callbacks[0].clauses;
+    assert_eq!(clauses.len(), 1);
+    assert_eq!(clauses[0].args, input_args, "args must round-trip");
+    assert_eq!(clauses[0].result, input_result, "result must round-trip");
+    assert!(
+        clauses[0].constraints.is_empty(),
+        "constraints must round-trip"
+    );
+    assert_eq!(clauses[0].anno, input_anno, "anno must round-trip");
+}
+
+#[test]
+fn multi_clause_callback_clause_contents_preserved() {
+    // Multi-clause callback: each clause's args/result must reach the
+    // consumer intact, distinguishable by arity and anno.
+    let clause_a = FunctionType {
+        args: vec![any_type()],
+        result: any_type(),
+        constraints: vec![],
+        anno: Anno::new(10),
+    };
+    let clause_b = FunctionType {
+        args: vec![any_type(), any_type()],
+        result: any_type(),
+        constraints: vec![],
+        anno: Anno::new(20),
+    };
+    let m = module_with_forms(
+        "multi_clause_behaviour",
+        vec![Form::Spec {
+            target: SpecTarget::Callback,
+            name: a("handle"),
+            arity: 1,
+            clauses: vec![clause_a.clone(), clause_b.clone()],
+            anno: anno(),
+        }],
+    );
+    let surface = extract_callback_surface(&m);
+    let clauses = &surface.callbacks[0].clauses;
+    assert_eq!(clauses.len(), 2);
+    assert_eq!(clauses[0].args.len(), 1);
+    assert_eq!(clauses[0].anno, Anno::new(10));
+    assert_eq!(clauses[1].args.len(), 2);
+    assert_eq!(clauses[1].anno, Anno::new(20));
+}
+
 // ----------------------------------------------------------------
 // Multiple callbacks -- order preserved
 // ----------------------------------------------------------------
