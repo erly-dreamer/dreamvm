@@ -162,10 +162,10 @@ pub struct ResolveOptions {
     /// tuples) without permitting unbounded recursion on a
     /// pathological dump.
     pub max_depth: usize,
-    /// When `true`, an address that has already produced a fully
-    /// resolved value during this traversal is materialised
-    /// again on a second occurrence (sharing-preserving
-    /// behaviour). When `false` (the default), the second
+    /// When `true` (the default), an address that has already
+    /// produced a fully resolved value during this traversal is
+    /// materialised again on a second occurrence (sharing-
+    /// preserving behaviour). When `false`, the second
     /// occurrence is folded into `Cycle { addr }` even when no
     /// genuine cycle exists. See *Open questions* on the
     /// sharing-vs-cycle trade-off.
@@ -211,6 +211,14 @@ chain that exceeds the depth surfaces as
 unregistered intermediate address surfaces as
 `ResolvedTerm::Unresolved { addr }` with the unresolved
 intermediate address.
+
+Note on refc-binary chains: a `HeapEntry::RefcBinary` resolves
+in a single `binary_map` lookup -- the wire shape does not chain
+through other refc binaries -- so it does not consume the
+chain-depth budget independently. The shared traversal depth
+budget on the calling `resolve` / `resolve_at` is the only
+cap; consumers chaining `RefcBinary` through containers that
+themselves recurse rely on that caller-side budget.
 
 ### Cycle and sharing semantics
 
