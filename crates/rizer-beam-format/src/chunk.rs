@@ -850,23 +850,18 @@ pub(crate) fn decode_dbgi(data: &[u8]) -> Result<DebugInfo, BeamError> {
                 Term::Tuple(inner) if inner.len() == 3 => {
                     match &inner[0] {
                         Term::Atom(version_atom) if version_atom.as_str() == "elixir_v1" => {
-                            // `data_term` is a borrowed reference; clone it to
-                            // take ownership so the three children can be moved
-                            // out individually rather than cloned per-field.
-                            // The outer `inner.len() == 3` guard guarantees
-                            // exactly three elements; destructure to a fixed-
-                            // size array so the move is total.
-                            let [version_term, metadata, specs]: [Term; 3] = match data_term.clone()
-                            {
-                                Term::Tuple(v) => match <[Term; 3]>::try_from(v) {
-                                    Ok(arr) => arr,
-                                    Err(_) => unreachable!(),
-                                },
-                                _ => unreachable!(),
-                            };
+                            // `inner` is already the destructured Vec from the
+                            // enclosing `Term::Tuple(inner) if inner.len() == 3`
+                            // guard. Clone each child directly rather than
+                            // cloning the entire parent tuple and re-matching.
+                            let version_term = inner[0].clone();
+                            let metadata = inner[1].clone();
+                            let specs = inner[2].clone();
                             let version = match version_term {
                                 Term::Atom(a) => a,
-                                _ => unreachable!(),
+                                _ => unreachable!(
+                                    "elixir_v1 version atom already matched as Atom above"
+                                ),
                             };
                             Ok(DebugInfo::Elixir {
                                 version,

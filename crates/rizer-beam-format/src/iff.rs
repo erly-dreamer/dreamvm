@@ -193,8 +193,10 @@ impl<'a> ParsedBeam<'a> {
     pub fn exports(&self) -> Result<Vec<crate::chunk::Export>, BeamError> {
         match self.chunk(b"ExpT") {
             Some(c) => decode_expt(c.data, &self.atoms),
-            // Gate guarantees ExpT present; None here means a bug in the gate.
-            None => Ok(Vec::new()),
+            None => unreachable!(
+                "ExpT is a mandatory chunk per the parse-time gate — \
+                 None here is an invariant violation in the gate"
+            ),
         }
     }
 
@@ -204,7 +206,10 @@ impl<'a> ParsedBeam<'a> {
     pub fn imports(&self) -> Result<Vec<crate::chunk::Import>, BeamError> {
         match self.chunk(b"ImpT") {
             Some(c) => decode_impt(c.data, &self.atoms),
-            None => Ok(Vec::new()),
+            None => unreachable!(
+                "ImpT is a mandatory chunk per the parse-time gate — \
+                 None here is an invariant violation in the gate"
+            ),
         }
     }
 
