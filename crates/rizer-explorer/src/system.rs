@@ -111,6 +111,24 @@ fn format_system_info_value(v: &SystemInfoValue) -> String {
             let parts: Vec<String> = sizes.iter().map(|n| n.to_string()).collect();
             format!("[{}]", parts.join(", "))
         }
+        SystemInfoValue::CpuQuota(opt) => match opt {
+            Some(n) => n.to_string(),
+            None => "unknown".to_owned(),
+        },
+        SystemInfoValue::DelayedNodeTableGc(opt) => match opt {
+            Some(n) => n.to_string(),
+            None => "infinity".to_owned(),
+        },
+        SystemInfoValue::DynamicTrace(dt) => format!("{dt:?}").to_lowercase(),
+        SystemInfoValue::MultiScheduling(ms) => format!("{ms:?}").to_lowercase(),
+        SystemInfoValue::TolerantTimeofday(b) => if *b { "enabled" } else { "disabled" }.to_owned(),
+        SystemInfoValue::UpdateCpuInfo(b) => if *b { "changed" } else { "unchanged" }.to_owned(),
+        SystemInfoValue::SystemLogger(sl) => format!("{sl:?}").to_lowercase(),
+        SystemInfoValue::HaltFlushTimeout(opt) => match opt {
+            Some(n) => n.to_string(),
+            None => "infinity".to_owned(),
+        },
+        SystemInfoValue::OpaqueTerm(t) => format!("{t:?}"),
     }
 }
 
@@ -223,6 +241,14 @@ fn render_statistics_value(v: &StatisticsValue, key: StatisticsKey, out: &mut dy
             let parts: Vec<String> = ns.iter().map(|n| n.to_string()).collect();
             writeln!(out, "{}: [{}]", key.atom_name(), parts.join(", ")).ok();
         }
+        StatisticsValue::MicrostateAccounting(opt) => match opt {
+            Some(t) => {
+                writeln!(out, "microstate_accounting: {t:?}").ok();
+            }
+            None => {
+                writeln!(out, "microstate_accounting: (not enabled)").ok();
+            }
+        },
     }
 }
 
