@@ -983,3 +983,32 @@ consumer can `recv` on. Remote `io:format` output arrives as
 messages the consumer can process. The no-op fallback documented
 above applies only to the standalone shape; the Node-bound shape
 is OTP-honest by construction.
+
+## Why does `rizer-dialect` render a single-segment Gleam module as Erlang form?
+
+When `FunctionRef::gleam(&["mod"])` renders, the output is
+`mod.fn/0` (Gleam dot-notation). When the same module appears as
+`Mfa { module: atom("mod"), function: atom("fn"), arity: 0 }`,
+the renderer emits `mod:fn/0` (Erlang colon-notation). Why
+doesn't the `Mfa` form also detect single-segment Gleam modules?
+
+**Answer.** It cannot, by construction. `Mfa::module` is a bare
+`Atom`; the dialect renderer detects Gleam by looking for the
+`@` separator that Gleam compilers introduce between the module
+path and the local name (e.g. `gleam@list@map`). A single-segment
+Gleam module ("mod" with no nesting) carries no `@`, so the
+renderer has no signal to distinguish it from an Erlang module
+named "mod". The detection is best-effort and conservative -- when
+in doubt, fall back to Erlang form. Multi-segment Gleam modules
+are unambiguous and render correctly.
+
+The `FunctionRef` form does not have this problem because it
+carries an explicit per-construction tag (`FunctionRef::gleam(_)`
+vs `FunctionRef::erlang(_)`); the dialect is known at the call
+site, not inferred from the atom shape.
+
+For tools that need Gleam-form rendering of single-segment
+modules: construct via `FunctionRef::gleam(&["mod"])` directly
+rather than routing through `Mfa`. The byte-equality parity
+tests in `crates/rizer-dialect/tests/` deliberately use
+multi-segment module names to avoid this asymmetry.
