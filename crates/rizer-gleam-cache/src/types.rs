@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 
 /// A fully-decoded Gleam module type cache.
 ///
-/// Corresponds to the `Module` struct in `schema.capnp`. Twelve fields
+/// Corresponds to the `Module` struct in `schema.capnp`. Fourteen fields
 /// covering the module's identity, type signatures, value shapes,
 /// record accessors, source locations, and cross-module references.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -13,7 +13,7 @@
 //! ```
 //!
 //! `parse` accepts the raw bytes of a `.cache` file and returns a fully-owned
-//! `ModuleInterface` value with twelve typed fields. Sans-io: no tokio, no
+//! `ModuleInterface` value with fourteen typed fields. Sans-io: no tokio, no
 //! async, no logging. All errors surface as `GleamCacheError`.
 //!
 //! # Schema version handling

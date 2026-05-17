@@ -15,7 +15,6 @@
 //! surfacing to us as `GleamCacheError::Framing`.
 
 use std::collections::BTreeMap;
-use std::io::BufReader;
 
 use crate::cache_schema::schema_capnp::{
     self as schema, accessors_map, bit_array_segment, bit_array_segment_option, constant, external,
@@ -76,9 +75,8 @@ pub const SCHEMA_FLOOR: Version = Version {
 /// - `GleamCacheError::InvalidUnion` -- a union variant is unset or has an
 ///   out-of-range discriminant tag.
 pub fn parse(bytes: &[u8]) -> Result<ModuleInterface, GleamCacheError> {
-    let mut reader = BufReader::new(bytes);
     let message =
-        capnp::serialize_packed::read_message(&mut reader, capnp::message::ReaderOptions::new())?;
+        capnp::serialize_packed::read_message(&mut &*bytes, capnp::message::ReaderOptions::new())?;
     let root: module::Reader<'_> = message.get_root()?;
 
     // Version check: bail before the heavier decode if the cache demands a

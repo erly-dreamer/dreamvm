@@ -11,7 +11,7 @@
 //! produce non-deterministic results -- i.e. if parse succeeds, it always
 //! produces the same output for the same input).
 
-use rizer_gleam_cache::parse;
+use rizer_gleam_cache::{GleamCacheError, parse};
 
 fn fixture(name: &str) -> Vec<u8> {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -50,10 +50,20 @@ determinism_test!(records_is_deterministic, "gleam_records.cache");
 
 use proptest::prelude::*;
 
+fn error_variant_tag(e: &GleamCacheError) -> &'static str {
+    match e {
+        GleamCacheError::Framing { .. } => "Framing",
+        GleamCacheError::UnsupportedVersion { .. } => "UnsupportedVersion",
+        GleamCacheError::InvalidUtf8 { .. } => "InvalidUtf8",
+        GleamCacheError::InvalidUnion { .. } => "InvalidUnion",
+    }
+}
+
 proptest! {
     /// For any byte sequence: if `parse(bytes)` succeeds, parsing the same
-    /// bytes again must produce the same value. Errors can differ in detail
-    /// but must also be deterministic (we check via error-variant matching).
+    /// bytes again must produce the same value. Errors must also be
+    /// deterministic: both calls must return the same error variant for the
+    /// same input, not just any error.
     ///
     /// Most random byte sequences will produce `Framing` errors. The test
     /// is meaningful for the small fraction that happen to decode as valid
@@ -65,7 +75,11 @@ proptest! {
         let r2 = parse(&bytes);
         match (r1, r2) {
             (Ok(m1), Ok(m2)) => prop_assert_eq!(m1, m2, "two successful parses must be equal"),
-            (Err(_), Err(_)) => { /* Both errored; that's fine. */ }
+            (Err(e1), Err(e2)) => prop_assert_eq!(
+                error_variant_tag(&e1),
+                error_variant_tag(&e2),
+                "determinism: same input produced different error variants"
+            ),
             (Ok(_), Err(e)) => prop_assert!(false, "first succeeded but second errored: {:?}", e),
             (Err(e), Ok(_)) => prop_assert!(false, "first errored but second succeeded: {:?}", e),
         }

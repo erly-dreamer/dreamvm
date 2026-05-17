@@ -5,10 +5,12 @@
 //! constructed bytes. `InvalidUtf8` has both a parse-path test (corrupting
 //! a known text field in a real fixture at the packed-byte level) and a
 //! construct-only check confirming the variant's field layout. `InvalidUnion`
-//! is construct-only: triggering it via mutation would require overwriting a
-//! union discriminant tag with an out-of-range value, which is possible but
-//! fragile (the discriminant is packed with other data in the struct layout);
-//! the parse code paths that emit it are covered by the real-fixture corpus.
+//! is construct-only: the error branch is exercised structurally by union
+//! dispatch (every `which()` call in parse.rs goes through the same machinery),
+//! but the error path itself -- emitted only when `which()` returns an
+//! out-of-range discriminant -- is not triggered by the real-fixture corpus.
+//! All fixtures are well-formed Gleam 1.15.0 caches; triggering the error
+//! branch would require a malformed cache file with a corrupt union discriminant.
 
 use rizer_gleam_cache::{GleamCacheError, SCHEMA_FLOOR, parse};
 
@@ -349,11 +351,12 @@ fn parse_returns_invalid_utf8_on_corrupt_text_field() {
 //
 // These verify each error variant's field layout and Display output.
 // `InvalidUtf8` also has a parse-path test above that exercises the actual
-// decode path. `InvalidUnion` is construct-only: triggering it via mutation
-// would require overwriting a union discriminant packed into the struct data
-// region -- fragile, since layout is schema-version-dependent -- and the
-// parse code paths that emit it are fully covered by the real-fixture corpus
-// exercising every union in the schema.
+// decode path. `InvalidUnion` is construct-only: the error branch is exercised
+// structurally by union dispatch, but the error path itself -- emitted only
+// when `which()` returns an out-of-range discriminant -- is not triggered by
+// the real-fixture corpus. All fixtures are well-formed Gleam 1.15.0 caches;
+// triggering the error branch requires a malformed cache with a corrupt
+// union discriminant, which the fixture set does not include.
 
 #[test]
 fn invalid_utf8_error_variant_accessible() {
@@ -395,4 +398,55 @@ fn framing_error_variant_accessible() {
     };
     let disp = format!("{err}");
     assert!(disp.contains("truncated"), "Display should include detail");
+}
+
+// ---------------------------------------------------------------------------
+// Framing errors: truncated real fixtures
+// ---------------------------------------------------------------------------
+//
+// These tests exercise truncation at three cut points -- 1 byte, half-length,
+// and length-1 -- producing different code paths than the synthetic-byte tests
+// above. A real fixture's packed stream is well-formed up to the truncation
+// point; the decoder detects the premature end and returns Framing.
+//
+// The smallest fixture (gleam_stdlib_result.cache) is used to keep I/O minimal.
+
+#[test]
+fn framing_error_on_truncated_real_fixture_at_1() {
+    let bytes = fixture_bytes("gleam_stdlib_result.cache");
+    assert!(bytes.len() > 1, "fixture must have more than 1 byte");
+    let truncated = &bytes[..1];
+    let err = parse(truncated).expect_err("fixture truncated to 1 byte must fail");
+    assert!(
+        matches!(err, GleamCacheError::Framing { .. }),
+        "expected Framing error on 1-byte truncation, got {:?}",
+        err
+    );
+}
+
+#[test]
+fn framing_error_on_truncated_real_fixture_at_half() {
+    let bytes = fixture_bytes("gleam_stdlib_result.cache");
+    let half = bytes.len() / 2;
+    assert!(half > 0, "fixture must be long enough to halve");
+    let truncated = &bytes[..half];
+    let err = parse(truncated).expect_err("fixture truncated to half length must fail");
+    assert!(
+        matches!(err, GleamCacheError::Framing { .. }),
+        "expected Framing error on half-length truncation, got {:?}",
+        err
+    );
+}
+
+#[test]
+fn framing_error_on_truncated_real_fixture_at_length_minus_1() {
+    let bytes = fixture_bytes("gleam_stdlib_result.cache");
+    assert!(bytes.len() > 1, "fixture must have more than 1 byte");
+    let truncated = &bytes[..bytes.len() - 1];
+    let err = parse(truncated).expect_err("fixture truncated by 1 byte must fail");
+    assert!(
+        matches!(err, GleamCacheError::Framing { .. }),
+        "expected Framing error on (length-1) truncation, got {:?}",
+        err
+    );
 }

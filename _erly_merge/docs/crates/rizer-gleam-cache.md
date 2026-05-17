@@ -54,7 +54,7 @@ crate, a HM unifier, a callgraph builder) interpret that shape.
 ## Scope
 
 Single crate exposing one entry point, a typed `ModuleInterface`
-value with twelve typed fields (matching the cache's `Module`
+value with fourteen typed fields (matching the cache's `Module`
 struct), supporting types for the cache's nested shapes, and a
 typed error type for malformed input.
 
