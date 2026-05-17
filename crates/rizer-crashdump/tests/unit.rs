@@ -558,6 +558,51 @@ fn single_process_parses() {
     assert_eq!(proc.state, ProcessState::Waiting);
 }
 
+/// `Spawned as: M:F([args...])` produces `MfaArgsKind::Source`; the
+/// single_process_parses test only exercises the `Arity(n)` shape via
+/// `erl_init:start/2`. Pin the Source variant end-to-end through
+/// `from_bytes`.
+#[test]
+fn single_process_spawned_as_source_variant() {
+    use rizer_crashdump::MfaArgsKind;
+    let dump = b"=erl_crash_dump:0.5\n\
+                 Mon Jan  1 00:00:00 2025\n\
+                 Slogan: test\n\
+                 System version: Erlang/OTP 28\n\
+                 Atoms: 2\n\
+                 Calling Thread: scheduler:1\n\
+                 =no_distribution\n\
+                 =proc:<0.0.0>\n\
+                 State: Waiting\n\
+                 Name: init\n\
+                 Spawned as: erl_init:start([1,2,3])\n\
+                 Message queue length: 0\n\
+                 Reductions: 1\n\
+                 Stack+heap: 1\n\
+                 OldHeap: 0\n\
+                 =atoms\n\
+                 nonode@nohost\n\
+                 init\n\
+                 =end\n";
+    let cd = from_bytes(dump).expect("source-spawn dump should parse");
+    let proc = &cd.processes.processes[0];
+    let spawned = proc
+        .spawned_as
+        .as_ref()
+        .expect("spawned_as must be populated");
+    match &spawned.args {
+        MfaArgsKind::Source(s) => {
+            assert!(
+                s.contains("[1,2,3]"),
+                "Source variant should carry the args text verbatim, got {s:?}"
+            );
+        }
+        MfaArgsKind::Arity(n) => {
+            panic!("expected MfaArgsKind::Source for non-arity spawn, got Arity({n})");
+        }
+    }
+}
+
 // ===========================================================================
 // Happy-path: ETS section
 // ===========================================================================

@@ -349,6 +349,40 @@ fn distribution_dump_visible_nodes() {
     );
 }
 
+// ===========================================================================
+// Section coverage: dirty run queues, timers
+//
+// The funs / proc_stacks / allocators tests above already exercise the
+// end-to-end from_bytes path for those sections. dirty_cpu_run_queue,
+// dirty_io_run_queue, and timers were the remaining unexercised
+// integration paths -- pinned below.
+// ===========================================================================
+
+#[test]
+fn minimal_dump_has_dirty_run_queues() {
+    let bytes = read_fixture("minimal.dump");
+    let cd = from_bytes(&bytes).expect("minimal.dump should parse");
+    assert!(
+        cd.dirty_cpu_run_queue.is_some(),
+        "minimal.dump =dirty_cpu_run_queue should project to dirty_cpu_run_queue"
+    );
+    assert!(
+        cd.dirty_io_run_queue.is_some(),
+        "minimal.dump =dirty_io_run_queue should project to dirty_io_run_queue"
+    );
+}
+
+#[test]
+fn minimal_dump_has_timers() {
+    let bytes = read_fixture("minimal.dump");
+    let cd = from_bytes(&bytes).expect("minimal.dump should parse");
+    // The fixture has =timer:Pid sections; assert at least one was decoded.
+    assert!(
+        !cd.timers.is_empty(),
+        "minimal.dump =timer sections should project to timers"
+    );
+}
+
 #[test]
 fn distribution_dump_local_node() {
     let bytes = read_fixture("with-distribution.dump");
