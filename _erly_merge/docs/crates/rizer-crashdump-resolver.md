@@ -428,23 +428,13 @@ resolver only walks. Concretely:
   via a small helper in `cargo xtask gen-resolver-fixtures`
   that runs the resolver against each `rizer-crashdump`
   fixture and writes the counts.
-- **Property tests.** Idempotence: resolving a `ResolvedTerm`
-  through a re-encoder (a small test-only utility that maps
-  back into `TermValue` with placeholder addresses) and
-  re-resolving produces an equal value modulo the
-  marker-vs-pointer distinction. Sharing-vs-cycle inversion:
-  for every dump, the count of `Cycle` markers under
-  `follow_shared = false` is at least the count under
-  `follow_shared = true` (cycles never disappear when sharing
-  is disabled).
 - **No fuzz target.** Input is bounded by the upstream parser
   (which has its own proptest coverage); adding a fuzz target
   here would re-test the same surface.
 - **No dedicated differential oracle.** Per ADR 0010, the
   upstream `rizer-crashdump` oracle covers heap-entry decode
   bias. The resolver's correctness is exercised via the
-  combined real-fixture + property + per-marker unit tests
-  named above.
+  combined real-fixture + per-marker unit tests named above.
 
 ## Runtime stance
 

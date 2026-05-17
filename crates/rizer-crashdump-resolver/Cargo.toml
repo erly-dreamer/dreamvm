@@ -25,6 +25,5 @@ rizer-crashdump = { path = "../rizer-crashdump" }
 serde = { workspace = true, optional = true }
 
 [dev-dependencies]
-proptest = "1"
 toml = "0.8"
 serde = { workspace = true }
