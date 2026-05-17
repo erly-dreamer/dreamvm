@@ -149,6 +149,7 @@ pub enum MsaccState {
     Gc,
     GcFullsweep,
     Nif,
+    /// Time the runtime could not classify into another state.
     Other,
     Port,
     Send,

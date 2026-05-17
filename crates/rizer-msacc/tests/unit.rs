@@ -2,7 +2,7 @@
 
 use std::str::FromStr;
 
-use rizer_etf::{EtfFloat, Term, encode_with_prefix};
+use rizer_etf::{BigInt, EtfFloat, Sign, Term, encode_with_prefix};
 use rizer_msacc::{MsaccCounter, MsaccData, MsaccError, MsaccKind, MsaccState, MsaccThreadType};
 use rizer_symbols::Atom;
 
@@ -19,6 +19,18 @@ fn data_thread_term(thread_type: &str, id: i32, counters: Vec<(&str, i32)>) -> T
         .into_iter()
         .map(|(k, v)| (Term::Atom(atom(k)), Term::Integer(v)))
         .collect();
+    map(vec![
+        (Term::Atom(atom("$type")), Term::Atom(atom("msacc_data"))),
+        (Term::Atom(atom("type")), Term::Atom(atom(thread_type))),
+        (Term::Atom(atom("id")), Term::Integer(id)),
+        (Term::Atom(atom("counters")), map(counter_pairs)),
+    ])
+}
+
+/// Like `data_thread_term` but accepts a raw `Term` for the single counter
+/// value, letting callers pass `Term::BigInt` or other shapes.
+fn data_thread_term_raw_counter(thread_type: &str, id: i32, state: &str, counter: Term) -> Term {
+    let counter_pairs = vec![(Term::Atom(atom(state)), counter)];
     map(vec![
         (Term::Atom(atom("$type")), Term::Atom(atom("msacc_data"))),
         (Term::Atom(atom("type")), Term::Atom(atom(thread_type))),
@@ -182,6 +194,68 @@ fn unknown_state_atom_preserved() {
         MsaccState::Unknown(a) => assert_eq!(a.as_str(), "future_state_atom_42"),
         other => panic!("expected Unknown, got {other:?}"),
     }
+}
+
+#[test]
+fn other_state_atom_maps_to_other_variant() {
+    let term = proper_list(vec![data_thread_term("scheduler", 0, vec![("other", 42)])]);
+    let data = rizer_msacc::parse_term(term).unwrap();
+    let t = &data.threads()[0];
+    match &t.counters[0].0 {
+        MsaccState::Other => {}
+        other => panic!("expected MsaccState::Other, got {other:?}"),
+    }
+}
+
+#[test]
+fn bigint_counter_decodes_to_u64() {
+    // 5_000_000_000 > u32::MAX; encoded as BigInt with little-endian digits.
+    let expected: u64 = 5_000_000_000;
+    let digits: Vec<u8> = {
+        let mut v = expected;
+        let mut d = Vec::new();
+        while v > 0 {
+            d.push((v & 0xff) as u8);
+            v >>= 8;
+        }
+        d
+    };
+    let counter_term = Term::BigInt(BigInt {
+        sign: Sign::Positive,
+        digits,
+    });
+    let term = proper_list(vec![data_thread_term_raw_counter(
+        "scheduler",
+        0,
+        "emulator",
+        counter_term,
+    )]);
+    let data = rizer_msacc::parse_term(term).unwrap();
+    let t = &data.threads()[0];
+    match &t.counters[0].1 {
+        MsaccCounter::Microseconds(n) => assert_eq!(*n, expected),
+        other => panic!("expected Microseconds, got {other:?}"),
+    }
+}
+
+#[test]
+fn data_thread_with_system_field_tolerated() {
+    // OTP never produces a `system` key on msacc_data threads, but the
+    // parser is documented to tolerate it for forward-compat.
+    let term = proper_list(vec![map(vec![
+        (Term::Atom(atom("$type")), Term::Atom(atom("msacc_data"))),
+        (Term::Atom(atom("type")), Term::Atom(atom("scheduler"))),
+        (Term::Atom(atom("id")), Term::Integer(0)),
+        (
+            Term::Atom(atom("system")),
+            Term::Float(EtfFloat::try_from(50.0).unwrap()),
+        ),
+        (Term::Atom(atom("counters")), Term::Map(vec![])),
+    ])]);
+    let data = rizer_msacc::parse_term(term).unwrap();
+    assert_eq!(data.kind(), MsaccKind::Data);
+    assert_eq!(data.threads().len(), 1);
+    assert_eq!(data.threads()[0].system_percent, None);
 }
 
 #[test]
