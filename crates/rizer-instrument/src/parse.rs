@@ -16,6 +16,18 @@ pub(crate) fn parse_allocations_inner(term: Term) -> Result<Allocations, Instrum
         unwrap_3_tuple(inner, "{HistogramStart, UnscannedSize, Origins}")?;
 
     let histogram_start = decode_u64(&hist_start, "histogram_start")?;
+    // OTP enforces 1 <= HistStart <= (1 bsl 28) at the BIF input boundary
+    // (instrument.erl:379). Values outside this range cannot be emitted by a
+    // conforming OTP node, so we reject them here.
+    if histogram_start == 0 || histogram_start > (1u64 << 28) {
+        return Err(InstrumentError::InvalidInteger {
+            field: "histogram_start",
+            detail: format!(
+                "value {histogram_start} is outside OTP-documented range [1, {}]",
+                1u64 << 28
+            ),
+        });
+    }
     let unscanned_size = decode_u64(&unscanned, "unscanned_size")?;
     let origins_pairs = match origins_term {
         Term::Map(pairs) => pairs,
@@ -62,6 +74,18 @@ pub(crate) fn parse_carriers_inner(term: Term) -> Result<Carriers, InstrumentErr
     let (hist_start, list_term) = unwrap_2_tuple(inner, "{HistogramStart, [Carrier...]}")?;
 
     let histogram_start = decode_u64(&hist_start, "histogram_start")?;
+    // OTP enforces 1 <= HistStart <= (1 bsl 28) at the BIF input boundary
+    // (instrument.erl:379). Values outside this range cannot be emitted by a
+    // conforming OTP node, so we reject them here.
+    if histogram_start == 0 || histogram_start > (1u64 << 28) {
+        return Err(InstrumentError::InvalidInteger {
+            field: "histogram_start",
+            detail: format!(
+                "value {histogram_start} is outside OTP-documented range [1, {}]",
+                1u64 << 28
+            ),
+        });
+    }
     let entries = list_elements(list_term, "carrier list")?;
 
     let mut carriers = Vec::with_capacity(entries.len());
@@ -233,6 +257,20 @@ fn decode_histogram_tuple(term: Term, field: &'static str) -> Result<Vec<u64>, I
             });
         }
     };
+
+    // OTP enforces HistWidth in [1, 32] as a *BIF input* constraint
+    // (instrument.erl:380). On the *output* side the C emitter
+    // (erl_alloc_util.c:7828-7839) emits ERTS_GLOBAL_LIT_EMPTY_TUPLE when
+    // hist_slot_count == 0, meaning arity 0 is valid OTP output representing
+    // "no blocks of this type in this carrier/origin." We therefore accept
+    // arity 0 and only reject arity > 32 (which OTP cannot emit given its
+    // own input guard).
+    if elems.len() > 32 {
+        return Err(InstrumentError::InvalidInteger {
+            field,
+            detail: format!("histogram arity {} exceeds OTP maximum of 32", elems.len()),
+        });
+    }
 
     let mut buckets = Vec::with_capacity(elems.len());
     for (i, e) in elems.into_iter().enumerate() {

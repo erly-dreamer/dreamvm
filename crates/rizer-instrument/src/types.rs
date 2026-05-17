@@ -133,6 +133,11 @@ pub struct CarrierEntry {
     pub unscanned_size: u64,
     /// Per-block-type aggregate `(count, total_bytes)` pairs.
     /// Empty when no blocks were attributed in this carrier.
+    ///
+    /// The list preserves OTP's emission order, which is reversed
+    /// allocator-enum order (`ERTS_ALC_A_MAX` down to `ERTS_ALC_A_MIN`;
+    /// `erl_alloc_util.c:8153-8175` builds the list by prepending with CONS).
+    /// Consumers wanting alphabetical or any other ordering must sort.
     pub allocations: Vec<CarrierAllocation>,
     /// Free-block histogram. Buckets follow the same scheme as
     /// [`TypeHistogram::buckets`] but rooted at

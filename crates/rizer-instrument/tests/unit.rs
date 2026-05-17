@@ -481,6 +481,85 @@ fn carriers_top_list_not_list() {
 }
 
 // ===========================================================================
+// histogram_start bounds (Fix 1): OTP enforces 1 <= HistStart <= (1 bsl 28)
+// ===========================================================================
+
+#[test]
+fn allocations_histogram_start_zero_rejected() {
+    // OTP enforces HistStart >= 1 at the BIF input boundary; 0 is invalid.
+    let term = ok_envelope(Term::Tuple(vec![
+        small_int(0), // histogram_start = 0 -- out of range
+        small_int(0),
+        Term::Map(vec![]),
+    ]));
+    let err = rizer_instrument::parse_allocations_term(term).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            InstrumentError::InvalidInteger {
+                field: "histogram_start",
+                ..
+            }
+        ),
+        "expected InvalidInteger for histogram_start, got {err:?}"
+    );
+}
+
+#[test]
+fn allocations_histogram_start_above_max_rejected() {
+    // OTP enforces HistStart <= (1 bsl 28); (1 bsl 28) + 1 is out of range.
+    let term = ok_envelope(Term::Tuple(vec![
+        Term::Integer((1i32 << 28) + 1), // histogram_start = 2^28 + 1
+        small_int(0),
+        Term::Map(vec![]),
+    ]));
+    let err = rizer_instrument::parse_allocations_term(term).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            InstrumentError::InvalidInteger {
+                field: "histogram_start",
+                ..
+            }
+        ),
+        "expected InvalidInteger for histogram_start, got {err:?}"
+    );
+}
+
+// ===========================================================================
+// histogram_width upper bound (Fix 2): arity > 32 rejected; 0 accepted
+// ===========================================================================
+
+#[test]
+fn histogram_tuple_arity_33_rejected() {
+    // OTP cannot emit a histogram with more than 32 slots (HistWidth <= 32 at
+    // BIF input). A 33-element tuple is structurally invalid output.
+    let carrier = Term::Tuple(vec![
+        Term::Atom(atom("erts_alloc")),
+        Term::Atom(atom("false")),
+        small_int(4096),
+        small_int(0),
+        Term::Nil,
+        histogram_tuple(vec![0u64; 33]), // 33 buckets -- over the limit
+    ]);
+    let term = ok_envelope(Term::Tuple(vec![
+        small_int(512),
+        proper_list(vec![carrier]),
+    ]));
+    let err = rizer_instrument::parse_carriers_term(term).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            InstrumentError::InvalidInteger {
+                field: "carrier.free_blocks",
+                ..
+            }
+        ),
+        "expected InvalidInteger for carrier.free_blocks arity, got {err:?}"
+    );
+}
+
+// ===========================================================================
 // property: arbitrary bytes never panic
 // ===========================================================================
 

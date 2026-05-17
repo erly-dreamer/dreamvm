@@ -245,7 +245,12 @@ non-negative integers (`instrument.erl:64`). N is the
 `histogram_width` from the request options (OTP defaults to
 18 for allocations, 14 for carriers; max 32). The parser
 preserves the source order and exposes both as `Vec<u64>`
-since the arity is dynamic.
+since the arity is dynamic. An empty histogram tuple (arity
+0) is valid OTP output: the C emitter uses
+`ERTS_GLOBAL_LIT_EMPTY_TUPLE` when `hist_slot_count == 0`
+(`erl_alloc_util.c:7828-7839`), representing "no blocks of
+this type." The parser accepts arity 0 and exposes it as an
+empty `Vec<u64>`.
 
 **Allocations origin shape.** `allocation_origin() =
 atom() | mfa() | pid() | port()`
