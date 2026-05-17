@@ -182,7 +182,7 @@ make_temp_dir() ->
     %% shards) do not collide on a fixed /tmp directory.
     TmpRoot = os:getenv("TMPDIR", "/tmp"),
     Base = filename:join(TmpRoot, "rizer-spec-probe-" ++ os:getpid()),
-    os:cmd("rm -rf " ++ Base),
+    file:del_dir_r(Base),
     ok = file:make_dir(Base),
     Base.
 

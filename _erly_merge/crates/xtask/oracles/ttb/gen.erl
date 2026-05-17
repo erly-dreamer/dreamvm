@@ -35,4 +35,4 @@ run(single_node_typical, DestDir) ->
     %% (mnesia's parallel: a fixture-internal helper file).
     file:set_cwd(Cwd0),
     %% Clean up the staging dir.
-    os:cmd("rm -rf " ++ Stage).
+    file:del_dir_r(Stage).

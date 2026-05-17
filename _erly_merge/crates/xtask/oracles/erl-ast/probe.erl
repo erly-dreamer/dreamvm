@@ -189,7 +189,7 @@ make_temp_dir() ->
     TmpRoot = os:getenv("TMPDIR", "/tmp"),
     Base = filename:join(TmpRoot, "rizer-erl-ast-probe-" ++ os:getpid()),
     %% Remove any stale directory from a previous run, then recreate.
-    os:cmd("rm -rf " ++ Base),
+    file:del_dir_r(Base),
     ok = file:make_dir(Base),
     Base.
 

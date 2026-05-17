@@ -32,6 +32,7 @@ pub struct AppRuntimeLive<A: Adapter = DistConnection> {
     adapter: A,
     rpc: Rpc,
     peer_info: PeerInfo,
+    rpc_timeout: Duration,
 }
 
 impl AppRuntimeLive<DistConnection> {
@@ -58,6 +59,7 @@ impl AppRuntimeLive<DistConnection> {
             adapter: conn,
             rpc,
             peer_info,
+            rpc_timeout: DEFAULT_RPC_TIMEOUT,
         })
     }
 }
@@ -74,7 +76,19 @@ impl<A: Adapter> AppRuntimeLive<A> {
             adapter,
             rpc,
             peer_info,
+            rpc_timeout: DEFAULT_RPC_TIMEOUT,
         }
+    }
+
+    /// Override the per-call RPC timeout.
+    ///
+    /// Only for testing: production code uses `DEFAULT_RPC_TIMEOUT` (5 s).
+    /// Setting a short deadline lets the `RpcTimeout` error path be exercised
+    /// without waiting for the full 5-second wall-clock budget.
+    #[doc(hidden)]
+    pub fn with_rpc_timeout(mut self, timeout: Duration) -> Self {
+        self.rpc_timeout = timeout;
+        self
     }
 
     /// The validated identity of the remote peer.
@@ -183,7 +197,13 @@ impl<A: Adapter> AppRuntimeLive<A> {
         } = env;
         let (pending_id, msg) = self.rpc.call(module, function, args);
         send_msg(&mut self.adapter, msg)?;
-        drive_pending(&mut self.adapter, &mut self.rpc, pending_id, label)
+        drive_pending(
+            &mut self.adapter,
+            &mut self.rpc,
+            pending_id,
+            label,
+            self.rpc_timeout,
+        )
     }
 }
 
@@ -211,8 +231,9 @@ fn drive_pending<A: Adapter>(
     rpc: &mut Rpc,
     pending_id: PendingId,
     label: &'static str,
+    timeout: Duration,
 ) -> Result<Term, AppRuntimeLiveError> {
-    let deadline = Instant::now() + DEFAULT_RPC_TIMEOUT;
+    let deadline = Instant::now() + timeout;
     loop {
         let now = Instant::now();
         let remaining = deadline.saturating_duration_since(now);

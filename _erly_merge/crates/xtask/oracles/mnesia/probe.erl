@@ -86,7 +86,7 @@ probe_directory(SrcPath, Basename) ->
               [Basename, length(Tables), string:join(Files, ",")]),
     mnesia:stop(),
     %% Clean up the temp copy.
-    os:cmd("rm -rf " ++ TmpRoot).
+    file:del_dir_r(TmpRoot).
 
 copy_dir(Src, Dst) ->
     {ok, Entries} = file:list_dir(Src),
