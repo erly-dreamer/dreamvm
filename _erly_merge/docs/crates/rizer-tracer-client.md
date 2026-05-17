@@ -119,6 +119,10 @@ pub enum TracerError {
     /// Frame Op byte was not 0 (term) or 1 (drop). The
     /// framing has no resync; the stream is unusable after.
     UnknownFrameOp { op: u8 },
+    /// The declared frame body size exceeds the hard cap
+    /// (64 MiB). A corrupted size field should not cause a
+    /// multi-gigabyte allocation.
+    OversizedFrame { size: u32 },
 }
 ```
 
@@ -128,9 +132,10 @@ pub enum TracerError {
 
 - **`active` / `passive` mode toggling.** OTP's gen_tcp has
   active mode for message-style consumption; we use passive
-  (`{active, false}`) reads via `Read::read_exact`. Async
-  consumers wanting active-mode integration should write
-  their own adapter on top.
+  (`{active, false}`) reads via a `read_full` loop on
+  `Read::read` that retries on `Interrupted`. Async consumers
+  wanting active-mode integration should write their own
+  adapter on top.
 - **Local file mode.** `dbg:trace_client(file, ...)` reads
   from a captured file; that is `rizer-trace-events`'s
   domain, not this crate's. We do not duplicate it; consumers
@@ -183,7 +188,7 @@ pub enum TracerError {
 - `TracerClient<R: Read>` struct with `new`, `next_event`,
   and `Iterator` impl.
 - `connect(addr) -> Result<TracerClient<TcpStream>, TracerError>`.
-- `TracerError` with `Io`, `Trace`, `UnknownFrameOp` variants.
+- `TracerError` with `Io`, `Trace`, `UnknownFrameOp`, `OversizedFrame` variants.
 - Re-exports of `TraceEvent`, `TraceEventKind`, and key
   trace-events types so consumers do not need to depend on
   rizer-trace-events directly.
@@ -194,8 +199,8 @@ pub enum TracerError {
     `crates/rizer-trace-events/tests/fixtures/`), run our
     reader, assert event count and types match the
     file-mode reader's output for the same bytes.
-  - Truncated header / truncated body / unknown op cases
-    return the expected error variants.
+  - Truncated header / truncated body / oversized frame /
+    unknown op cases return the expected error variants.
   - Drop frames (Op==1) surface as `TraceEvent::Drop(N)`.
 - Integration test: in-process `TcpListener` on a random
   port, accept one connection, write fixture bytes,
@@ -212,12 +217,10 @@ The remote side is a BEAM node the user has chosen to
 connect to (typically same operator). The same-access caveat
 applies: framing errors surface as typed errors, not
 panics. Buffer sizing follows the declared frame `Size`; we
-cap at a sanity ceiling (currently 64 MB, named in the
-implementation) so a corrupted size field does not request
-gigabytes. Above the cap returns
-`TracerError::Trace(TraceError::TruncatedFrameBody { .. })`
-or a dedicated `OversizedFrame` variant -- decide at impl
-time which fits cleanest.
+cap at a sanity ceiling (64 MiB, named as `MAX_FRAME_BODY`
+in the implementation) so a corrupted size field does not
+request gigabytes. Above the cap returns
+`TracerError::OversizedFrame { size }`.
 
 ## Performance budget
 
@@ -227,7 +230,7 @@ time which fits cleanest.
   inherited from rizer-trace-events.
 - Budget: under 50 microseconds per event for typical
   shapes (call / return / send / recv) on the inherited
-  workload. The streaming layer adds two `read_exact` calls
+  workload. The streaming layer adds two `read_full` calls
   and one `Vec` resize per frame; that overhead is small
   compared to ETF decoding.
 - Benchmarks: not earned at v0.1. Same posture as the
@@ -241,7 +244,8 @@ time which fits cleanest.
   matching what the slice-mode `events()` iterator yields
   for the same bytes.
 - **Per-error-variant unit tests.** Truncated header /
-  truncated body / unknown op / EOF mid-frame.
+  truncated body / oversized frame / unknown op / clean
+  EOF at frame boundary / iterator stops after error.
 - **In-process TcpListener integration test.** Spawn a
   thread running a `TcpListener` on `127.0.0.1:0`, accept
   the connection, write fixture bytes, then wait for the
@@ -250,10 +254,11 @@ time which fits cleanest.
   oracle is owned by `rizer-trace-events`; this crate's
   value-add is buffered framing from a Read source,
   which has no format-decoder bias risk to verify.
-- **No fuzz target.** Frame format is well-bounded; the
-  underlying parser already handles malformed inputs
-  cleanly. Fuzzing earns its place if a real-world live
-  trace surfaces an issue the existing tests miss.
+- **No fuzz target.** No fuzz infra in the workspace yet.
+  The frame format is well-bounded (5-byte header, 64 MiB
+  cap, two reachable error paths); the decoder-level fuzz
+  coverage is owned by `rizer-trace-events`. Fuzz target
+  earns its place when workspace-wide infra lands.
 
 ## Runtime stance
 
@@ -273,10 +278,10 @@ panics on user input or socket bytes.
    want to surface it? Options: a hard cap returning a
    dedicated error variant, a configurable cap on
    `TracerClient::new`, or "trust the source" (no cap). v0.1
-   ships a hard cap at 64 MB with the dedicated
-   `Trace(TraceError::TruncatedFrameBody{..})` shape; the
-   choice can be revisited if a real-world trace produces
-   legitimately large frames.
+   ships a hard cap at 64 MiB with the dedicated
+   `OversizedFrame { size }` variant; the choice can be
+   revisited if a real-world trace produces legitimately
+   large frames.
 2. **Server-side fixture capture.** v0.1 does not commit a
    captured TCP-side recording (we replay file fixtures
    through the Read interface to test framing). If a future
