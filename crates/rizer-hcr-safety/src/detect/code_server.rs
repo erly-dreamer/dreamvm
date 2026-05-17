@@ -105,14 +105,19 @@ pub(crate) fn check_soft_purge_would_block(
 }
 
 // ---------------------------------------------------------------------------
-// Helper
+// Helpers
 // ---------------------------------------------------------------------------
 
-/// Find the declared pre-purge policy for a module in the appup upgrade
-/// instructions (first matching instruction wins, mirroring OTP's
+/// Find the declared pre-purge policy for a module in the appup instruction
+/// sequences (first matching instruction wins, mirroring OTP's
 /// appup_search_for_version/2 first-match semantics at the module level).
+///
+/// Both upgrade and downgrade sequences are searched so that downgrade
+/// scenarios (`release_handler:downgrade_app/2,3`) return the correct
+/// pre-purge policy rather than `None`.
 fn pre_purge_for_module(appup: &Appup, module_atom: &Atom) -> Option<PurgeKind> {
-    for vi in &appup.upgrades {
+    let all_sequences = appup.upgrades.iter().chain(appup.downgrades.iter());
+    for vi in all_sequences {
         for instr in &vi.instructions {
             match instr {
                 Instruction::Update(u) if &u.module == module_atom => {
@@ -126,4 +131,94 @@ fn pre_purge_for_module(appup: &Appup, module_atom: &Atom) -> Option<PurgeKind> 
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use rizer_appup::{
+        Appup, Change, Instruction, LoadModuleInstruction, ModType, PurgeKind, SuspendTimeout,
+        UpdateInstruction, Version, VersionMatch, VersionedInstructions,
+    };
+    use rizer_symbols::Atom;
+
+    use super::pre_purge_for_module;
+
+    fn atom(s: &str) -> Atom {
+        Atom::from_utf8(s.as_bytes()).expect("valid atom")
+    }
+
+    fn make_load_module_instr(module: &str, pre_purge: PurgeKind) -> Instruction {
+        Instruction::LoadModule(LoadModuleInstruction {
+            module: atom(module),
+            pre_purge,
+            post_purge: PurgeKind::BrutalPurge,
+            dep_modules: vec![],
+        })
+    }
+
+    fn make_update_instr(module: &str, pre_purge: PurgeKind) -> Instruction {
+        Instruction::Update(UpdateInstruction {
+            module: atom(module),
+            mod_type: ModType::Dynamic,
+            timeout: SuspendTimeout::Default,
+            change: Change::Soft,
+            pre_purge,
+            post_purge: PurgeKind::BrutalPurge,
+            dep_modules: vec![],
+            supervisor: false,
+        })
+    }
+
+    fn make_vi(instrs: Vec<Instruction>) -> VersionedInstructions {
+        VersionedInstructions {
+            from_or_to: VersionMatch::Exact(Version("1.0.0".to_string())),
+            instructions: instrs,
+        }
+    }
+
+    #[test]
+    fn pre_purge_found_in_upgrades() {
+        let appup = Appup {
+            current_vsn: Version("2.0.0".to_string()),
+            upgrades: vec![make_vi(vec![make_load_module_instr(
+                "my_mod",
+                PurgeKind::SoftPurge,
+            )])],
+            downgrades: vec![],
+        };
+        assert_eq!(
+            pre_purge_for_module(&appup, &atom("my_mod")),
+            Some(PurgeKind::SoftPurge)
+        );
+    }
+
+    #[test]
+    fn pre_purge_found_in_downgrades() {
+        let appup = Appup {
+            current_vsn: Version("2.0.0".to_string()),
+            upgrades: vec![],
+            downgrades: vec![make_vi(vec![make_update_instr(
+                "my_mod",
+                PurgeKind::SoftPurge,
+            )])],
+        };
+        assert_eq!(
+            pre_purge_for_module(&appup, &atom("my_mod")),
+            Some(PurgeKind::SoftPurge),
+            "downgrade sequences must be searched"
+        );
+    }
+
+    #[test]
+    fn pre_purge_returns_none_when_module_absent() {
+        let appup = Appup {
+            current_vsn: Version("2.0.0".to_string()),
+            upgrades: vec![make_vi(vec![make_load_module_instr(
+                "other_mod",
+                PurgeKind::BrutalPurge,
+            )])],
+            downgrades: vec![],
+        };
+        assert_eq!(pre_purge_for_module(&appup, &atom("my_mod")), None);
+    }
 }

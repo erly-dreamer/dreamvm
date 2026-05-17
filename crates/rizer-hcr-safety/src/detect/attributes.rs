@@ -142,6 +142,40 @@ mod tests {
     }
 
     #[test]
+    fn parse_major_standard_release_strings() {
+        assert_eq!(parse_major("28.0"), Some(28));
+        assert_eq!(parse_major("27.3.1"), Some(27));
+        assert_eq!(parse_major("26"), Some(26));
+    }
+
+    #[test]
+    fn parse_major_edge_cases() {
+        assert_eq!(parse_major(""), None, "empty string returns None");
+        assert_eq!(parse_major("."), None, "leading dot returns None");
+        assert_eq!(parse_major("abc.0"), None, "non-numeric major returns None");
+        assert_eq!(
+            parse_major("28.abc"),
+            Some(28),
+            "non-numeric minor is ignored"
+        );
+    }
+
+    #[test]
+    fn otp_major_version_differs_detects_cross_major() {
+        assert!(otp_major_version_differs("27.0", "28.0"));
+        assert!(!otp_major_version_differs("28.0", "28.1"));
+        assert!(!otp_major_version_differs("28.0", "28.0"));
+    }
+
+    #[test]
+    fn otp_major_version_differs_returns_false_on_unparseable_input() {
+        // When either side cannot be parsed, be conservative: return false.
+        assert!(!otp_major_version_differs("", "28.0"));
+        assert!(!otp_major_version_differs("28.0", ""));
+        assert!(!otp_major_version_differs("abc", "28.0"));
+    }
+
+    #[test]
     fn unchanged_vsn_with_diff_fires_when_other_attribute_added() {
         let mut attrs = AttributesDiff::default();
         attrs

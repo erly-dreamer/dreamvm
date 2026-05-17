@@ -59,34 +59,29 @@ pub(crate) fn check_callback_signatures(spec_diff: &SpecDiff) -> Vec<Finding> {
     let mut findings = Vec::new();
 
     for (fref, cb_diff) in &spec_diff.callbacks {
-        let diff_variant = match cb_diff {
+        // Added/removed are already covered by the presence diff.
+        // Unchanged is fine. Only SignatureChanged needs a finding.
+        let (left, right) = match cb_diff {
             CallbackDiff::Unchanged | CallbackDiff::Added(_) | CallbackDiff::Removed(_) => {
-                // Added/removed are already covered by presence diff.
-                // Unchanged is fine.
                 continue;
             }
-            CallbackDiff::SignatureChanged { .. } => cb_diff.clone(),
+            CallbackDiff::SignatureChanged { left, right } => (left, right),
         };
 
         // Map CallbackDiff to a FunctionSpecDiff for the finding field.
         // `CallbackDiff::SignatureChanged` does not classify narrow/widen
         // (per spec-diff scope); we surface it as `FunctionSpecDiff::Changed`.
-        let spec_diff_variant = match &diff_variant {
-            CallbackDiff::SignatureChanged { left, right } => {
-                rizer_spec_diff::FunctionSpecDiff::Changed {
-                    left: rizer_spec::Spec {
-                        function: fref.clone(),
-                        clauses: left.clauses.clone(),
-                        anno: left.anno.clone(),
-                    },
-                    right: rizer_spec::Spec {
-                        function: fref.clone(),
-                        clauses: right.clauses.clone(),
-                        anno: right.anno.clone(),
-                    },
-                }
-            }
-            _ => unreachable!("only SignatureChanged reaches here"),
+        let spec_diff_variant = rizer_spec_diff::FunctionSpecDiff::Changed {
+            left: rizer_spec::Spec {
+                function: fref.clone(),
+                clauses: left.clauses.clone(),
+                anno: left.anno.clone(),
+            },
+            right: rizer_spec::Spec {
+                function: fref.clone(),
+                clauses: right.clauses.clone(),
+                anno: right.anno.clone(),
+            },
         };
 
         findings.push(Finding {

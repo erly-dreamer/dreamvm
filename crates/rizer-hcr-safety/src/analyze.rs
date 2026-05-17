@@ -107,7 +107,6 @@ pub fn analyze(input: &HcrSafetyInput<'_>) -> SafetyReport {
     let gen_server_state_changed =
         if let (Some(absform_diff), Some(sd)) = (&module_diff.absform, &spec_diff_opt) {
             let f = detect::gen_server_state::check(
-                &old_compiled,
                 &new_compiled,
                 absform_diff,
                 &module_diff.behaviours,

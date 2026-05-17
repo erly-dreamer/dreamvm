@@ -99,17 +99,17 @@ pub enum Severity {
 /// The confidence levels are heuristic v0.1 buckets; tuning them requires
 /// real-world false-positive / false-negative data. See the scope doc's
 /// Deferred section.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ChangeConfidence {
-    /// The structural-diff signal is strong (spec change + function-body
-    /// change in `init/1`).
-    High,
-    /// The structural-diff signal is moderate (`init/1` body changed but
-    /// no spec evidence).
-    Medium,
     /// The structural-diff signal is weak (a non-state part of the
     /// gen_server callback set changed but `code_change/3` is absent).
     Low,
+    /// The structural-diff signal is moderate (`init/1` body changed but
+    /// no spec evidence).
+    Medium,
+    /// The structural-diff signal is strong (spec change + function-body
+    /// change in `init/1`).
+    High,
 }
 
 // ---------------------------------------------------------------------------

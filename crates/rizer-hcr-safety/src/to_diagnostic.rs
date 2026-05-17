@@ -47,6 +47,11 @@ impl Finding {
     ///
     /// Lossy: structured payload fields stay in `self.kind`; the
     /// diagnostic carries severity, code, and message only.
+    ///
+    /// Severity collapse: `Info` and `Safe` both map to
+    /// [`DiagSeverity::Note`]; `Risky` maps to
+    /// [`DiagSeverity::Warning`]; `Unsafe` maps to
+    /// [`DiagSeverity::Error`].
     pub fn to_diagnostic(&self) -> Diagnostic {
         Diagnostic::new(
             map_severity(self.severity),

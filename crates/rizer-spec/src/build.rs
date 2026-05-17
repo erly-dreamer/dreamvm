@@ -77,6 +77,7 @@ pub(crate) fn from_forms(module: ModuleRef, forms: &[Form]) -> Result<SpecDb, Sp
             | Form::Behaviour { .. }
             | Form::Compile { .. }
             | Form::Record { .. }
+            | Form::NativeRecord { .. }
             | Form::Function { .. }
             | Form::Eof { .. } => {}
         }
@@ -317,7 +318,10 @@ fn first_unbound_var(body: &TypeExpr, params: &[Atom]) -> Option<Atom> {
             extended.push(name.clone());
             first_unbound_var(body, &extended)
         }
-        TypeExpr::Atom { .. } | TypeExpr::Integer { .. } | TypeExpr::BigInteger { .. } => None,
+        TypeExpr::Atom { .. }
+        | TypeExpr::Integer { .. }
+        | TypeExpr::BigInteger { .. }
+        | TypeExpr::Char { .. } => None,
         TypeExpr::Range { low, high, .. } => {
             first_unbound_var(low, params).or_else(|| first_unbound_var(high, params))
         }
