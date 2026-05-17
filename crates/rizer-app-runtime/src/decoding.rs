@@ -500,7 +500,7 @@ pub(crate) fn decode_string(
                 // offending term is described via `describe_term` so the
                 // operator sees what shape arrived.
                 let codepoint: u32 = match e {
-                    Term::SmallInteger(n) if *n >= 0 => *n as u32,
+                    Term::SmallInteger(n) => u32::from(*n),
                     Term::Integer(n) if *n >= 0 => *n as u32,
                     other => {
                         return Err(AppRuntimeError::DecodeKey {

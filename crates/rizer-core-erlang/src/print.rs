@@ -1083,7 +1083,7 @@ mod tests {
     fn bitbinary_full_bytes_render_as_eight_bit_segments() {
         // `bits_in_last_byte == 8` means every byte is complete; treat
         // identically to a full byte sequence.
-        let bb = BitBinary::new(vec![0xAB, 0xCD], 8).unwrap();
+        let bb = BitBinary::new(vec![0xAB, 0xCD], 8).expect("valid bitbinary");
         let s = render_literal(&Term::BitBinary(bb));
         // Two complete 8-bit segments, no partial.
         assert_eq!(
@@ -1095,7 +1095,7 @@ mod tests {
 
     #[test]
     fn bitbinary_empty_renders_empty_braces() {
-        let bb = BitBinary::new(vec![], 0).unwrap();
+        let bb = BitBinary::new(vec![], 0).expect("empty bitbinary");
         let s = render_literal(&Term::BitBinary(bb));
         assert_eq!(s, "#{}#");
     }
@@ -1105,7 +1105,7 @@ mod tests {
         // 3-bit tail: top 3 bits of 0xE0 (0b11100000) are `0b111` == 7.
         // Per OTP `core_pp:segs_from_bitstring/1`, the integer value
         // emitted is the shifted-down significant-bit count.
-        let bb = BitBinary::new(vec![0xAB, 0xE0], 3).unwrap();
+        let bb = BitBinary::new(vec![0xAB, 0xE0], 3).expect("valid bitbinary");
         let s = render_literal(&Term::BitBinary(bb));
         // 1 leading 8-bit segment (171) + 1 trailing 3-bit segment (7).
         assert_eq!(
@@ -1118,7 +1118,7 @@ mod tests {
     #[test]
     fn bitbinary_single_partial_byte_renders_only_tail_segment() {
         // Single byte with 5 significant bits: 0xF8 = 0b11111000; top 5 bits = 31.
-        let bb = BitBinary::new(vec![0xF8], 5).unwrap();
+        let bb = BitBinary::new(vec![0xF8], 5).expect("valid bitbinary");
         let s = render_literal(&Term::BitBinary(bb));
         assert_eq!(s, "#{#<31>(5,1,'integer',['unsigned'|['big'|[]]])}#");
     }
