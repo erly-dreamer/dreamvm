@@ -115,6 +115,14 @@ impl<'a> CrashDump<'a> {
     pub fn is_truncated(&self) -> bool;
     pub fn local_node(&self) -> &rizer_symbols::Atom;
 
+    /// Non-fatal degradations recorded while parsing typed section
+    /// bodies. Per-line malformed values inside `=memory`, `=atoms`,
+    /// `=mod:Name`, `=visible_node` / `=hidden_node` / `=not_connected`,
+    /// `=proc:Pid`, `=port:Id`, and `=ets:Pid` sections skip-and-
+    /// continue rather than rejecting the dump; each skipped line is
+    /// recorded here. Empty for a clean dump.
+    pub fn parse_warnings(&self) -> &[ParseWarning];
+
     /// Lazy term-section access. Each `parse_*` decodes one section
     /// on demand; each `iter_*` streams every matching section via
     /// callback. `load_all_terms` populates every term-section field.
@@ -377,9 +385,11 @@ pub enum CrashDumpError {
     /// or thread) was absent.
     MissingHeaderField { field: &'static str },
 
-    /// A typed projection's value has the wrong shape (e.g. the
-    /// memory total is not parseable as u64, the atom count is
-    /// not a number).
+    /// The dump is structurally not a crash dump: header `Atoms`
+    /// field is not a u32, or the declared atom count exceeds the
+    /// 10M sanity cap. Per-line malformed values inside a section
+    /// body do **not** raise `SectionShape`; they record a
+    /// `ParseWarning` and skip the line.
     SectionShape {
         tag: &'static str,
         line: u32,
@@ -398,6 +408,26 @@ pub enum CrashDumpError {
 
 `CrashDumpError` implements `std::error::Error` and `Display`.
 
+### Parse warnings
+
+```text
+/// Non-fatal degradation recorded during typed-section parsing.
+pub struct ParseWarning {
+    /// Section tag the malformed line belonged to (e.g. "memory").
+    pub tag: &'static str,
+    /// Line number within the section body (0 = first line).
+    pub line: u32,
+    /// Human-readable description of why the line was skipped.
+    pub detail: String,
+}
+```
+
+Surfaced via `CrashDump::parse_warnings()`. Crash dumps in the
+wild are unregenerable; rejecting the whole dump because one
+line's value will not parse is the wrong default. Each of the
+soft-failing per-section parsers pushes a `ParseWarning` and
+continues; consumers who care can inspect the slice.
+
 ### Truncation handling
 
 ```text
@@ -413,9 +443,18 @@ impl<'a> CrashDump<'a> {
 
 A truncated dump is *parseable* up to the point of truncation;
 typed projections fall back to defaults when their feeding
-section is incomplete. This matches `crashdump_viewer`'s own
-behaviour: it shows what is readable and marks the dump as
-truncated in the header.
+section is incomplete. The same skip-and-continue discipline
+applies to per-line malformed values inside a section body --
+a memory line whose value will not parse as a u64, an atom
+line that exceeds the OTP 255-byte cap, a `=mod:Name` section
+whose id is not a valid atom, and similar cases are recorded
+as [`ParseWarning`]s on the resulting `CrashDump` (surfaced
+via [`CrashDump::parse_warnings`]) and the line is skipped;
+hard errors stay for "this isn't a crash dump" shapes
+(missing header, atom-count cap exceeded, header Atoms field
+not a u32). This matches `crashdump_viewer`'s own behaviour:
+it shows what is readable and marks the dump as truncated in
+the header.
 
 ## Out of scope
 
@@ -549,10 +588,15 @@ via `is_truncated()`.
 ## Test strategy
 
 - **Unit tests.** Per-error-variant tests with hand-constructed
-  invalid inputs (missing header, malformed memory line,
-  truncated mid-section). Per-typed-projection happy-path tests
+  invalid inputs (missing header, truncated mid-section, atom-
+  count cap exceeded). Per-typed-projection happy-path tests
   with hand-crafted minimal dumps (a `MemoryInfo`-only fragment,
-  a single-process fragment, etc.).
+  a single-process fragment, etc.). Skip-and-warn discipline is
+  covered per soft-failing tag (`memory`, `atoms`, `mod`,
+  `visible_node`, `proc`, `port`): one malformed-line case per
+  tag asserts the section keeps loading the valid lines, the bad
+  line is dropped, and a matching `ParseWarning` lands on
+  `CrashDump::parse_warnings`.
 - **Real fixtures.** Three committed crash dumps. Tests assert
   per-fixture: header field values, process count, ETS table
   count, distribution shape.
