@@ -725,6 +725,77 @@ mod tests {
         assert!(d.compile_info.options_changed.is_some());
     }
 
+    #[test]
+    fn compile_info_source_changed() {
+        // Pin source_changed independently of fixture bytes: dedicated unit
+        // test paralleling otp_release_changed.
+        let mut left = empty_module();
+        left.compile_info = vec![(atom("source"), charlist("/old/path.erl"))];
+        left.source = Some("/old/path.erl".to_string());
+        let mut right = empty_module();
+        right.compile_info = vec![(atom("source"), charlist("/new/path.erl"))];
+        right.source = Some("/new/path.erl".to_string());
+        let d = diff_modules(&left, &right);
+        assert_eq!(
+            d.compile_info.source_changed,
+            Some(("/old/path.erl".to_string(), "/new/path.erl".to_string()))
+        );
+        assert!(d.compile_info.otp_release_changed.is_none());
+        assert!(d.compile_info.options_changed.is_none());
+    }
+
+    #[test]
+    fn compile_info_named_key_one_sided_lands_in_other() {
+        // When a named key (`otp_release`) is present on the left but not on
+        // the right, it must land in `other` with `right: Vec::new()` so the
+        // disappearance is visible. The typed `*_changed` slot stays None
+        // because only one side carries the named value.
+        let mut left = empty_module();
+        left.compile_info = vec![(atom("otp_release"), charlist("27"))];
+        left.otp_release = Some("27".to_string());
+        let right = empty_module();
+        let d = diff_modules(&left, &right);
+        assert!(d.compile_info.otp_release_changed.is_none());
+        let other = d
+            .compile_info
+            .other
+            .get(&atom("otp_release"))
+            .expect("otp_release should appear in other when one-sided");
+        assert!(
+            !other.left.is_empty(),
+            "left side must carry the disappearing value"
+        );
+        assert!(
+            other.right.is_empty(),
+            "right side must be empty for one-sided-missing"
+        );
+    }
+
+    #[test]
+    fn compile_info_multi_value_per_key_groups() {
+        // compile_info is a proplist; the same key can appear multiple times.
+        // `group_proplist` must collect all values per key so the diff sees the
+        // multiset, not just the first entry.
+        let mut left = empty_module();
+        left.compile_info = vec![
+            (atom("version"), Term::SmallInteger(1)),
+            (atom("version"), Term::SmallInteger(2)),
+        ];
+        let mut right = empty_module();
+        right.compile_info = vec![
+            (atom("version"), Term::SmallInteger(1)),
+            (atom("version"), Term::SmallInteger(3)),
+        ];
+        let d = diff_modules(&left, &right);
+        let entry = d
+            .compile_info
+            .other
+            .get(&atom("version"))
+            .expect("multi-value key should appear in other");
+        assert_eq!(entry.left.len(), 2, "all left values preserved");
+        assert_eq!(entry.right.len(), 2, "all right values preserved");
+    }
+
     // -----------------------------------------------------------------
     // Records
     // -----------------------------------------------------------------

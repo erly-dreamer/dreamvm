@@ -21,6 +21,12 @@ const DIFF_ALPHA_V1: &[u8] = include_bytes!("fixtures/diff_alpha_v1.beam");
 const DIFF_ALPHA_V1_AGAIN: &[u8] = include_bytes!("fixtures/diff_alpha_v1_again.beam");
 const DIFF_ALPHA_V2: &[u8] = include_bytes!("fixtures/diff_alpha_v2.beam");
 
+/// Elixir-compiled BEAM with a `DebugInfo::Elixir` Dbgi chunk; lives in
+/// `rizer-beam-format/tests/fixtures` and is referenced by relative path
+/// to avoid duplicating committed bytes.
+const ELIXIR_SIMPLE: &[u8] =
+    include_bytes!("../../rizer-beam-format/tests/fixtures/elixir_simple.beam");
+
 #[test]
 fn no_change_pair_diffs_to_empty() {
     let p1 = ParsedBeam::parse(DIFF_ALPHA_V1).expect("v1 parses");
@@ -111,5 +117,19 @@ fn intentional_surface_deltas_pair_surfaces_each_axis() {
         point_diff.reordered,
         "expected point record fields to be reordered; got {:?}",
         point_diff
+    );
+}
+
+/// `DebugInfo::Elixir` (and the other non-Erlang variants) degrade to
+/// `abstract_form: None` -- the diff has no absform side to compare for
+/// non-Erlang backends. The elixir_simple.beam fixture carries a Dbgi
+/// chunk with the Elixir variant; verify the build path surfaces None.
+#[test]
+fn non_erlang_dbgi_degrades_abstract_form_to_none() {
+    let p = ParsedBeam::parse(ELIXIR_SIMPLE).expect("elixir_simple parses");
+    let cm = from_parsed_beam(&p).expect("elixir_simple builds");
+    assert!(
+        cm.abstract_form.is_none(),
+        "DebugInfo::Elixir must degrade to abstract_form=None"
     );
 }

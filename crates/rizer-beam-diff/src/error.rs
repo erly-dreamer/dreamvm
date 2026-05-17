@@ -144,4 +144,46 @@ mod tests {
         let s = format!("{err}");
         assert!(s.contains("no module atom"));
     }
+
+    /// `BeamFormat` is the wrapping variant for `rizer_beam_format::BeamError`
+    /// surfacing from `parsed.exports()/imports()/attributes()/compile_info()`.
+    /// Construct one via the `From<BeamError>` impl and verify it Displays
+    /// cleanly and matches the variant. Pins the typed-error contract for
+    /// the scope-doc-mandated "one input per `BeamDiffError` variant" DoD.
+    #[test]
+    fn beam_format_variant_displays() {
+        // Use an empty input -- ParsedBeam::parse returns an error on a
+        // buffer too small to hold the IFF preamble. The exact error is
+        // implementation-defined; we just need a real BeamError instance.
+        let format_err = rizer_beam_format::ParsedBeam::parse(b"")
+            .err()
+            .expect("empty input must fail parsing");
+        let err: BeamDiffError = format_err.into();
+        assert!(matches!(err, BeamDiffError::BeamFormat(_)));
+        let s = format!("{err}");
+        assert!(
+            s.starts_with("beam format error: "),
+            "Display prefix: got {s}"
+        );
+    }
+
+    /// `ErlAst` wraps `rizer_erl_ast::ParseError`. Construct one by passing
+    /// a manifestly non-form-list term to `parse_forms`. Pairs with the
+    /// `BeamFormat` variant test under the same DoD.
+    #[test]
+    fn erl_ast_variant_displays() {
+        // `parse_forms` expects a proper list of forms (Term::List or Nil);
+        // a bare atom is the simplest typed shape that surfaces ParseError.
+        let bogus = rizer_etf::Term::Atom("not_a_form_list".parse().unwrap());
+        let parse_err = rizer_erl_ast::parse_forms(bogus)
+            .err()
+            .expect("non-list input must fail parse_forms");
+        let err: BeamDiffError = parse_err.into();
+        assert!(matches!(err, BeamDiffError::ErlAst(_)));
+        let s = format!("{err}");
+        assert!(
+            s.starts_with("erlang AST parse error: "),
+            "Display prefix: got {s}"
+        );
+    }
 }
