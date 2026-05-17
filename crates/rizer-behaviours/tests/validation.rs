@@ -190,11 +190,7 @@ fn extra_export_not_in_any_output() {
 
 /// Build a module with two separate Export forms; exercises the
 /// `.flatten()` over all `Form::Export` entries in `validate`.
-fn module_with_two_export_forms(
-    name: &str,
-    first: Vec<FunRef>,
-    second: Vec<FunRef>,
-) -> Module {
+fn module_with_two_export_forms(name: &str, first: Vec<FunRef>, second: Vec<FunRef>) -> Module {
     Module {
         name: a(name),
         forms: vec![
