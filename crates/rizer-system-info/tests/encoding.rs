@@ -377,6 +377,331 @@ fn system_info_key_thread_pool_size() {
     );
 }
 
+// Widened keys -- atom-name wire mapping.
+#[test]
+fn system_info_key_allocated_areas() {
+    assert_eq!(
+        system_info_wire(SystemInfoKey::AllocatedAreas),
+        atom_term("allocated_areas")
+    );
+}
+
+#[test]
+fn system_info_key_allocator() {
+    assert_eq!(
+        system_info_wire(SystemInfoKey::Allocator),
+        atom_term("allocator")
+    );
+}
+
+#[test]
+fn system_info_key_alloc_util_allocators() {
+    assert_eq!(
+        system_info_wire(SystemInfoKey::AllocUtilAllocators),
+        atom_term("alloc_util_allocators")
+    );
+}
+
+#[test]
+fn system_info_key_c_compiler_used() {
+    assert_eq!(
+        system_info_wire(SystemInfoKey::CCompilerUsed),
+        atom_term("c_compiler_used")
+    );
+}
+
+#[test]
+fn system_info_key_check_io() {
+    assert_eq!(
+        system_info_wire(SystemInfoKey::CheckIo),
+        atom_term("check_io")
+    );
+}
+
+#[test]
+fn system_info_key_cpu_topology() {
+    assert_eq!(
+        system_info_wire(SystemInfoKey::CpuTopology),
+        atom_term("cpu_topology")
+    );
+}
+
+#[test]
+fn system_info_key_cpu_quota() {
+    assert_eq!(
+        system_info_wire(SystemInfoKey::CpuQuota),
+        atom_term("cpu_quota")
+    );
+}
+
+#[test]
+fn system_info_key_delayed_node_table_gc() {
+    assert_eq!(
+        system_info_wire(SystemInfoKey::DelayedNodeTableGc),
+        atom_term("delayed_node_table_gc")
+    );
+}
+
+#[test]
+fn system_info_key_dist() {
+    assert_eq!(system_info_wire(SystemInfoKey::Dist), atom_term("dist"));
+}
+
+#[test]
+fn system_info_key_dist_buf_busy_limit() {
+    assert_eq!(
+        system_info_wire(SystemInfoKey::DistBufBusyLimit),
+        atom_term("dist_buf_busy_limit")
+    );
+}
+
+#[test]
+fn system_info_key_dist_ctrl() {
+    assert_eq!(
+        system_info_wire(SystemInfoKey::DistCtrl),
+        atom_term("dist_ctrl")
+    );
+}
+
+#[test]
+fn system_info_key_dynamic_trace() {
+    assert_eq!(
+        system_info_wire(SystemInfoKey::DynamicTrace),
+        atom_term("dynamic_trace")
+    );
+}
+
+#[test]
+fn system_info_key_dynamic_trace_probes() {
+    assert_eq!(
+        system_info_wire(SystemInfoKey::DynamicTraceProbes),
+        atom_term("dynamic_trace_probes")
+    );
+}
+
+#[test]
+fn system_info_key_eager_check_io() {
+    assert_eq!(
+        system_info_wire(SystemInfoKey::EagerCheckIo),
+        atom_term("eager_check_io")
+    );
+}
+
+#[test]
+fn system_info_key_embedded_3pps() {
+    assert_eq!(
+        system_info_wire(SystemInfoKey::Embedded3pps),
+        atom_term("embedded_3pps")
+    );
+}
+
+#[test]
+fn system_info_key_fullsweep_after() {
+    assert_eq!(
+        system_info_wire(SystemInfoKey::FullsweepAfter),
+        atom_term("fullsweep_after")
+    );
+}
+
+#[test]
+fn system_info_key_garbage_collection() {
+    assert_eq!(
+        system_info_wire(SystemInfoKey::GarbageCollection),
+        atom_term("garbage_collection")
+    );
+}
+
+#[test]
+fn system_info_key_halt_flush_timeout() {
+    assert_eq!(
+        system_info_wire(SystemInfoKey::HaltFlushTimeout),
+        atom_term("halt_flush_timeout")
+    );
+}
+
+#[test]
+fn system_info_key_heap_type() {
+    assert_eq!(
+        system_info_wire(SystemInfoKey::HeapType),
+        atom_term("heap_type")
+    );
+}
+
+#[test]
+fn system_info_key_info() {
+    assert_eq!(system_info_wire(SystemInfoKey::Info), atom_term("info"));
+}
+
+#[test]
+fn system_info_key_loaded() {
+    assert_eq!(system_info_wire(SystemInfoKey::Loaded), atom_term("loaded"));
+}
+
+#[test]
+fn system_info_key_max_heap_size() {
+    assert_eq!(
+        system_info_wire(SystemInfoKey::MaxHeapSize),
+        atom_term("max_heap_size")
+    );
+}
+
+#[test]
+fn system_info_key_message_queue_data() {
+    assert_eq!(
+        system_info_wire(SystemInfoKey::MessageQueueData),
+        atom_term("message_queue_data")
+    );
+}
+
+#[test]
+fn system_info_key_min_heap_size() {
+    assert_eq!(
+        system_info_wire(SystemInfoKey::MinHeapSize),
+        atom_term("min_heap_size")
+    );
+}
+
+#[test]
+fn system_info_key_min_bin_vheap_size() {
+    assert_eq!(
+        system_info_wire(SystemInfoKey::MinBinVheapSize),
+        atom_term("min_bin_vheap_size")
+    );
+}
+
+#[test]
+fn system_info_key_modified_timing_level() {
+    assert_eq!(
+        system_info_wire(SystemInfoKey::ModifiedTimingLevel),
+        atom_term("modified_timing_level")
+    );
+}
+
+#[test]
+fn system_info_key_multi_scheduling() {
+    assert_eq!(
+        system_info_wire(SystemInfoKey::MultiScheduling),
+        atom_term("multi_scheduling")
+    );
+}
+
+#[test]
+fn system_info_key_multi_scheduling_blockers() {
+    assert_eq!(
+        system_info_wire(SystemInfoKey::MultiSchedulingBlockers),
+        atom_term("multi_scheduling_blockers")
+    );
+}
+
+#[test]
+fn system_info_key_normal_multi_scheduling_blockers() {
+    assert_eq!(
+        system_info_wire(SystemInfoKey::NormalMultiSchedulingBlockers),
+        atom_term("normal_multi_scheduling_blockers")
+    );
+}
+
+#[test]
+fn system_info_key_os_monotonic_time_source() {
+    assert_eq!(
+        system_info_wire(SystemInfoKey::OsMonotonicTimeSource),
+        atom_term("os_monotonic_time_source")
+    );
+}
+
+#[test]
+fn system_info_key_os_system_time_source() {
+    assert_eq!(
+        system_info_wire(SystemInfoKey::OsSystemTimeSource),
+        atom_term("os_system_time_source")
+    );
+}
+
+#[test]
+fn system_info_key_outstanding_system_requests_limit() {
+    assert_eq!(
+        system_info_wire(SystemInfoKey::OutstandingSystemRequestsLimit),
+        atom_term("outstanding_system_requests_limit")
+    );
+}
+
+#[test]
+fn system_info_key_port_parallelism() {
+    assert_eq!(
+        system_info_wire(SystemInfoKey::PortParallelism),
+        atom_term("port_parallelism")
+    );
+}
+
+#[test]
+fn system_info_key_procs() {
+    assert_eq!(system_info_wire(SystemInfoKey::Procs), atom_term("procs"));
+}
+
+#[test]
+fn system_info_key_scheduler_bind_type() {
+    assert_eq!(
+        system_info_wire(SystemInfoKey::SchedulerBindType),
+        atom_term("scheduler_bind_type")
+    );
+}
+
+#[test]
+fn system_info_key_scheduler_bindings() {
+    assert_eq!(
+        system_info_wire(SystemInfoKey::SchedulerBindings),
+        atom_term("scheduler_bindings")
+    );
+}
+
+#[test]
+fn system_info_key_scheduler_id() {
+    assert_eq!(
+        system_info_wire(SystemInfoKey::SchedulerId),
+        atom_term("scheduler_id")
+    );
+}
+
+#[test]
+fn system_info_key_system_logger() {
+    assert_eq!(
+        system_info_wire(SystemInfoKey::SystemLogger),
+        atom_term("system_logger")
+    );
+}
+
+#[test]
+fn system_info_key_threads() {
+    assert_eq!(
+        system_info_wire(SystemInfoKey::Threads),
+        atom_term("threads")
+    );
+}
+
+#[test]
+fn system_info_key_tolerant_timeofday() {
+    assert_eq!(
+        system_info_wire(SystemInfoKey::TolerantTimeofday),
+        atom_term("tolerant_timeofday")
+    );
+}
+
+#[test]
+fn system_info_key_trace_control_word() {
+    assert_eq!(
+        system_info_wire(SystemInfoKey::TraceControlWord),
+        atom_term("trace_control_word")
+    );
+}
+
+#[test]
+fn system_info_key_update_cpu_info() {
+    assert_eq!(
+        system_info_wire(SystemInfoKey::UpdateCpuInfo),
+        atom_term("update_cpu_info")
+    );
+}
+
 // ---------------------------------------------------------------------------
 // statistics encoder
 // ---------------------------------------------------------------------------
@@ -527,6 +852,14 @@ fn statistics_key_active_tasks_all() {
     assert_eq!(
         statistics_wire(StatisticsKey::ActiveTasksAll),
         atom_term("active_tasks_all")
+    );
+}
+
+#[test]
+fn statistics_key_microstate_accounting() {
+    assert_eq!(
+        statistics_wire(StatisticsKey::MicrostateAccounting),
+        atom_term("microstate_accounting")
     );
 }
 
