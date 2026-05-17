@@ -323,9 +323,9 @@ impl RecordsDiff {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RecordFieldsDiff {
     /// Field names declared on the right but not on the left.
-    pub added: Vec<Atom>,
+    pub added: BTreeSet<Atom>,
     /// Field names declared on the left but not on the right.
-    pub removed: Vec<Atom>,
+    pub removed: BTreeSet<Atom>,
     /// `true` when the surviving overlap of fields appears in a
     /// different order between the two sides.
     pub reordered: bool,

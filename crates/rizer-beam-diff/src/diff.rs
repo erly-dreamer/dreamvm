@@ -329,8 +329,8 @@ fn compare_record_fields(left: &[Atom], right: &[Atom]) -> Option<RecordFieldsDi
     }
     let l_set: BTreeSet<&Atom> = left.iter().collect();
     let r_set: BTreeSet<&Atom> = right.iter().collect();
-    let added: Vec<Atom> = r_set.difference(&l_set).map(|a| (*a).clone()).collect();
-    let removed: Vec<Atom> = l_set.difference(&r_set).map(|a| (*a).clone()).collect();
+    let added: BTreeSet<Atom> = r_set.difference(&l_set).map(|a| (*a).clone()).collect();
+    let removed: BTreeSet<Atom> = l_set.difference(&r_set).map(|a| (*a).clone()).collect();
     let reordered = added.is_empty() && removed.is_empty() && left != right;
     Some(RecordFieldsDiff {
         added,
@@ -827,7 +827,7 @@ mod tests {
         assert!(abs.records.added.contains(&atom("b")));
         assert!(abs.records.removed.contains(&atom("c")));
         let a_diff = &abs.records.changed[&atom("a")];
-        assert_eq!(a_diff.added, vec![atom("z")]);
+        assert_eq!(a_diff.added, BTreeSet::from([atom("z")]));
         assert!(a_diff.removed.is_empty());
         assert!(!a_diff.reordered);
     }

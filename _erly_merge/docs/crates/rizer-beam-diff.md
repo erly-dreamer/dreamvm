@@ -166,8 +166,8 @@ pub struct RecordsDiff {
 }
 
 pub struct RecordFieldsDiff {
-    pub added: Vec<Atom>,
-    pub removed: Vec<Atom>,
+    pub added: BTreeSet<Atom>,
+    pub removed: BTreeSet<Atom>,
     pub reordered: bool,
 }
 
