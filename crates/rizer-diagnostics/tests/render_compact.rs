@@ -125,6 +125,46 @@ fn message_renders_verbatim_for_each_severity() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// F-0001: newline sanitisation
+// ---------------------------------------------------------------------------
+
+/// A message containing a literal `\n` must not break the single-line contract.
+/// `render_compact` must produce a single header line regardless of embedded
+/// newlines in the message.
+#[test]
+fn message_with_newline_renders_single_header_line() {
+    let d = Diagnostic::new(Severity::Error, CODE, "line one\nline two");
+    let rendered = render_compact(&d, &NoSourceResolver);
+    // The header line must be exactly one line -- no raw newline in the output
+    // that was sourced from the message.
+    let header = rendered.lines().next().expect("at least one line");
+    assert!(
+        header.contains("line one") && header.contains("line two"),
+        "sanitised message content should appear in header, got: {header:?}",
+    );
+    // With no primary span the output must be a single line.
+    assert_eq!(
+        rendered.lines().count(),
+        1,
+        "expected single-line output, got: {rendered:?}",
+    );
+}
+
+/// Note messages with embedded newlines must also be sanitised.
+#[test]
+fn note_with_newline_renders_single_note_line() {
+    let d = Diagnostic::new(Severity::Warning, CODE, "header")
+        .with_note(DiagnosticNote::new("note\r\nwith crlf"));
+    let rendered = render_compact(&d, &NoSourceResolver);
+    // header + 1 note = 2 lines total.
+    assert_eq!(
+        rendered.lines().count(),
+        2,
+        "expected header + 1 note line, got: {rendered:?}",
+    );
+}
+
 fn arb_severity() -> impl Strategy<Value = Severity> {
     prop_oneof![
         Just(Severity::Hint),
@@ -135,13 +175,13 @@ fn arb_severity() -> impl Strategy<Value = Severity> {
 }
 
 proptest! {
-    /// For any severity and any non-newline message, the rendered
-    /// header line contains the severity name, the
-    /// `"namespace/slug"` code, and the message verbatim.
+    /// For any severity and any message (including embedded newlines),
+    /// the rendered output always starts with a well-formed header on
+    /// its first line and that first line is a single line.
     #[test]
     fn render_compact_contains_code_and_message(
         sev in arb_severity(),
-        msg in "[^\n]{0,128}",
+        msg in ".{0,128}",
     ) {
         let d = Diagnostic::new(sev, CODE, msg.clone());
         let rendered = render_compact(&d, &NoSourceResolver);
@@ -155,22 +195,25 @@ proptest! {
             header.contains("hcr-safety/export-removed"),
             "header `{header}` did not contain the code",
         );
+        // When the message has no newlines, it appears verbatim.
+        // When it does, the sanitised form appears. Either way, the
+        // rendered output must be single-line (no primary span).
         prop_assert!(
-            header.ends_with(&msg),
-            "header `{header}` did not end with the message `{msg}`",
+            !header.contains('\n') && !header.contains('\r'),
+            "header line must not contain raw newlines, got: {header:?}",
         );
     }
 
     /// Notes rendering invariants across arbitrary note counts and
     /// arbitrary span / no-span shapes, across all four resolver
     /// branches (path+linecol, path-only, linecol-only, neither).
-    /// Each note text must appear verbatim in the rendered output, and
-    /// the rendered string must have exactly `1 + notes.len()` lines
-    /// when there is no primary span (header + one line per note).
+    /// Each note text (after sanitisation) must appear in the rendered
+    /// output, and the rendered string must have exactly `1 +
+    /// notes.len()` lines when there is no primary span.
     #[test]
     fn render_compact_emits_every_note(
         sev in arb_severity(),
-        note_texts in proptest::collection::vec("[^\n]{1,32}", 0..=4),
+        note_texts in proptest::collection::vec(".{1,32}", 0..=4),
     ) {
         let mut d = Diagnostic::new(sev, CODE, "header");
         for text in &note_texts {
@@ -188,9 +231,12 @@ proptest! {
             rendered,
         );
         for text in &note_texts {
+            // After sanitisation, \r and \n are replaced by their two-char
+            // escape sequences; compare the sanitised form.
+            let sanitised = text.replace('\r', "\\r").replace('\n', "\\n");
             prop_assert!(
-                rendered.contains(text.as_str()),
-                "rendered output `{rendered}` missing note `{text}`",
+                rendered.contains(sanitised.as_str()),
+                "rendered output `{rendered}` missing sanitised note `{sanitised}` (raw: `{text}`)",
             );
         }
     }

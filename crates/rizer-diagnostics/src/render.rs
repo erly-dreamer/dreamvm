@@ -27,12 +27,13 @@ use crate::{Diagnostic, FileResolver, Span};
 pub fn render_compact(diag: &Diagnostic, resolver: &dyn FileResolver) -> String {
     let mut out = String::with_capacity(estimate_capacity(diag));
     // Header: `severity[namespace/slug]: message`.
+    // Sanitise embedded newlines so the line-oriented format is not broken.
     let _ = write!(
         out,
         "{}[{}]: {}",
         diag.severity.as_str(),
         diag.code,
-        diag.message
+        sanitise_message(&diag.message),
     );
     // Primary span on its own line.
     if let Some(span) = diag.primary_span {
@@ -44,7 +45,7 @@ pub fn render_compact(diag: &Diagnostic, resolver: &dyn FileResolver) -> String 
     for note in &diag.notes {
         out.push('\n');
         out.push_str("  = note: ");
-        out.push_str(&note.message);
+        out.push_str(&sanitise_message(&note.message));
         if let Some(span) = note.span {
             out.push('\n');
             out.push_str("      --> ");
@@ -52,6 +53,17 @@ pub fn render_compact(diag: &Diagnostic, resolver: &dyn FileResolver) -> String 
         }
     }
     out
+}
+
+/// Replace `\r` and `\n` in a message string with their two-character visible
+/// escape sequences (`\r`, `\n`) so a single message never breaks the
+/// line-oriented `render_compact` contract.
+fn sanitise_message(msg: &str) -> std::borrow::Cow<'_, str> {
+    if msg.contains(['\n', '\r']) {
+        std::borrow::Cow::Owned(msg.replace('\r', "\\r").replace('\n', "\\n"))
+    } else {
+        std::borrow::Cow::Borrowed(msg)
+    }
 }
 
 fn write_span_location(out: &mut String, span: Span, resolver: &dyn FileResolver) {
