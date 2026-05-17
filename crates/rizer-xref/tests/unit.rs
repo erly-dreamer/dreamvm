@@ -109,8 +109,64 @@ fn is_bif_xref_demo_util_double_not_bif() {
 
 #[test]
 fn is_bif_lists_reverse_not_bif() {
-    // lists:reverse is a stdlib function but not a BIF.
+    // lists:reverse/1 is NOT a BIF (only lists:reverse/2 is per bif.tab).
     assert!(!is_bif("lists", "reverse", 1));
+}
+
+#[test]
+fn is_bif_lists_reverse_2_is_bif() {
+    // lists:reverse/2 is in bif.tab.
+    assert!(is_bif("lists", "reverse", 2));
+}
+
+#[test]
+fn is_bif_ets_insert_is_bif() {
+    assert!(is_bif("ets", "insert", 2));
+}
+
+#[test]
+fn is_bif_ets_lookup_is_bif() {
+    assert!(is_bif("ets", "lookup", 2));
+}
+
+#[test]
+fn is_bif_maps_get_is_bif() {
+    assert!(is_bif("maps", "get", 2));
+}
+
+#[test]
+fn is_bif_maps_put_is_bif() {
+    assert!(is_bif("maps", "put", 3));
+}
+
+#[test]
+fn is_bif_math_sqrt_is_bif() {
+    assert!(is_bif("math", "sqrt", 1));
+}
+
+#[test]
+fn is_bif_math_pow_is_bif() {
+    assert!(is_bif("math", "pow", 2));
+}
+
+#[test]
+fn is_bif_binary_split_is_bif() {
+    assert!(is_bif("binary", "split", 2));
+}
+
+#[test]
+fn is_bif_os_timestamp_is_bif() {
+    assert!(is_bif("os", "timestamp", 0));
+}
+
+#[test]
+fn is_bif_persistent_term_get_is_bif() {
+    assert!(is_bif("persistent_term", "get", 1));
+}
+
+#[test]
+fn is_bif_unicode_characters_to_binary_is_bif() {
+    assert!(is_bif("unicode", "characters_to_binary", 2));
 }
 
 #[test]
