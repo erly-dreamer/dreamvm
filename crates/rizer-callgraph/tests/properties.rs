@@ -125,7 +125,7 @@ proptest! {
     /// `reachable_from` is a superset of `direct_callees`.
     #[test]
     fn reachable_superset_of_direct((module, _) in arb_module()) {
-        let pg = build_program(vec![module]);
+        let pg = build_program(vec![module]).unwrap();
         for caller in pg.all_defined().cloned().collect::<Vec<_>>() {
             let direct: BTreeSet<_> =
                 pg.direct_callees(&caller).cloned().collect();
@@ -143,7 +143,7 @@ proptest! {
     /// `reverse_reachable_from` is a superset of `direct_callers`.
     #[test]
     fn reverse_reachable_superset_of_direct_callers((module, _) in arb_module()) {
-        let pg = build_program(vec![module]);
+        let pg = build_program(vec![module]).unwrap();
         for callee in pg.all_defined().cloned().collect::<Vec<_>>() {
             let direct: BTreeSet<_> =
                 pg.direct_callers(&callee).cloned().collect();

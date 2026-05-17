@@ -2,12 +2,40 @@
 
 use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt;
 
 use rizer_core_erlang::{CApply, CCall, CLiteral, CVar, Cerl, FunctionName, Module, VarName};
 use rizer_etf::Term;
 use rizer_symbols::{Atom, FunctionRef, ModuleRef};
 
 use crate::graph::{ModuleCallGraph, ProgramCallGraph};
+
+/// Errors that surface from whole-program builders.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BuildError {
+    /// Two `Module` values in the program input have the same
+    /// `ModuleRef`. The whole-program graph indexes by `ModuleRef`,
+    /// so a duplicate would silently discard one fragment and make
+    /// iteration order observable. The scope doc declares iteration
+    /// order non-observable; surfacing the conflict preserves that
+    /// contract.
+    DuplicateModule {
+        /// The duplicated module identity.
+        module: ModuleRef,
+    },
+}
+
+impl fmt::Display for BuildError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            BuildError::DuplicateModule { module } => {
+                write!(f, "duplicate module in program input: {module:?}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for BuildError {}
 
 /// Build a per-module call graph.
 ///
@@ -61,7 +89,13 @@ pub fn build(module: &Module) -> ModuleCallGraph {
 /// Accepts both owned and borrowed `Module` values via `Borrow`, so
 /// callers can pass `Vec<Module>`, `Vec<&Module>`, or any iterator of
 /// either.
-pub fn build_program<I, M>(modules: I) -> ProgramCallGraph
+///
+/// Returns `Err(BuildError::DuplicateModule)` if the input contains
+/// two `Module` values with the same `ModuleRef`. Silently keeping
+/// last-wins would make iteration order observable and contradict
+/// the scope doc's "iteration order has no observable behaviour"
+/// contract.
+pub fn build_program<I, M>(modules: I) -> Result<ProgramCallGraph, BuildError>
 where
     I: IntoIterator<Item = M>,
     M: Borrow<Module>,
@@ -69,9 +103,13 @@ where
     let mut by_module: BTreeMap<ModuleRef, ModuleCallGraph> = BTreeMap::new();
     for m in modules {
         let frag = build(m.borrow());
-        by_module.insert(frag.module.clone(), frag);
+        let module = frag.module.clone();
+        if by_module.contains_key(&module) {
+            return Err(BuildError::DuplicateModule { module });
+        }
+        by_module.insert(module, frag);
     }
-    ProgramCallGraph { modules: by_module }
+    Ok(ProgramCallGraph { modules: by_module })
 }
 
 /// Per-function tree walker.

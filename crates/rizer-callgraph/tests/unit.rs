@@ -7,7 +7,7 @@
 //! covers correctness of the typed `Module` shape; these tests
 //! cover the call-graph construction logic.
 
-use rizer_callgraph::{ModuleCallGraph, ProgramCallGraph, build, build_program};
+use rizer_callgraph::{BuildError, ModuleCallGraph, ProgramCallGraph, build, build_program};
 use rizer_core_erlang::{Anno, CApply, CCall, CLiteral, CVar, Cerl, FunctionName, Module, VarName};
 use rizer_etf::Term;
 use rizer_symbols::{Atom, FunctionRef, ModuleRef};
@@ -221,7 +221,7 @@ fn linear_chain_module() -> Module {
 
 #[test]
 fn linear_chain_reachability() {
-    let pg = build_program(vec![linear_chain_module()]);
+    let pg = build_program(vec![linear_chain_module()]).unwrap();
     let a = fref("chain", "a", 0);
     let b = fref("chain", "b", 0);
     let c = fref("chain", "c", 0);
@@ -249,7 +249,7 @@ fn mutual_recursion_module() -> Module {
 
 #[test]
 fn mutual_recursion_forms_scc() {
-    let pg = build_program(vec![mutual_recursion_module()]);
+    let pg = build_program(vec![mutual_recursion_module()]).unwrap();
     let sccs = pg.sccs();
     let even = fref("mr", "even", 1);
     let odd = fref("mr", "odd", 1);
@@ -261,7 +261,7 @@ fn mutual_recursion_forms_scc() {
 
 #[test]
 fn linear_chain_sccs_are_singletons() {
-    let pg = build_program(vec![linear_chain_module()]);
+    let pg = build_program(vec![linear_chain_module()]).unwrap();
     let sccs = pg.sccs();
     assert!(sccs.iter().all(|c| c.len() == 1));
     assert_eq!(sccs.len(), 3);
@@ -302,7 +302,7 @@ fn multi_module_remote_resolution_and_unresolved() {
         )],
     );
 
-    let pg = build_program(vec![mod_a, mod_b]);
+    let pg = build_program(vec![mod_a, mod_b]).unwrap();
     let foo = fref("mod_a", "foo", 0);
     let bar = fref("mod_b", "bar", 0);
     let baz = fref("mod_a", "baz", 0);
@@ -349,7 +349,7 @@ fn scc_handles_cycle_feeding_into_chain() {
             (fname("d", 0), body_d),
         ],
     );
-    let pg = build_program(vec![m]);
+    let pg = build_program(vec![m]).unwrap();
     let sccs = pg.sccs();
 
     // Tarjan emits leaves first: d, then c, then {a, b}.
@@ -392,8 +392,23 @@ fn module_graph_direct_callees_chains_local_and_remote() {
 #[test]
 fn empty_program_has_no_sccs() {
     let empty: Vec<Module> = Vec::new();
-    let pg: ProgramCallGraph = build_program(empty);
+    let pg: ProgramCallGraph = build_program(empty).unwrap();
     assert!(pg.sccs().is_empty());
     assert!(pg.modules.is_empty());
     assert!(pg.unresolved_remote_calls().next().is_none());
+}
+
+#[test]
+fn duplicate_module_in_program_input_surfaces_typed_error() {
+    // Two `Module` values sharing a `ModuleRef` previously caused a
+    // silent last-wins overwrite, making iteration order observable
+    // (the scope doc declares it isn't). The builder now surfaces a
+    // typed `BuildError::DuplicateModule`.
+    let dup = vec![linear_chain_module(), linear_chain_module()];
+    let err = build_program(dup).expect_err("duplicate module must error");
+    match err {
+        BuildError::DuplicateModule { module } => {
+            assert_eq!(module, ModuleRef::Erlang(linear_chain_module().name));
+        }
+    }
 }

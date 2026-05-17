@@ -19,5 +19,5 @@ mod build;
 mod graph;
 mod scc;
 
-pub use build::{build, build_program};
+pub use build::{BuildError, build, build_program};
 pub use graph::{ModuleCallGraph, ProgramCallGraph};
