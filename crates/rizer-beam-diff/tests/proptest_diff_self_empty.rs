@@ -35,6 +35,20 @@ fn term_strategy() -> impl Strategy<Value = Term> {
         any::<u8>().prop_map(Term::SmallInteger),
         small_atom_strategy().prop_map(Term::Atom),
         Just(Term::Nil),
+        // F-0003: include List shapes so attribute/compile_info values can
+        // carry list-typed terms through the idempotence property.
+        prop::collection::vec(small_atom_strategy().prop_map(Term::Atom), 0..=3).prop_map(
+            |elems| {
+                if elems.is_empty() {
+                    Term::Nil
+                } else {
+                    Term::List {
+                        elements: elems,
+                        tail: Box::new(Term::Nil),
+                    }
+                }
+            }
+        ),
     ]
 }
 
@@ -63,9 +77,14 @@ fn compiled_module_strategy() -> impl Strategy<Value = CompiledModule> {
         prop::collection::vec(import_strategy(), 0..6),
         prop::collection::vec((small_atom_strategy(), term_strategy()), 0..6),
         prop::collection::vec((small_atom_strategy(), term_strategy()), 0..6),
+        // F-0023: include Some(vec![]) so the absform diff path is exercised.
+        // Full Form generation isn't needed for the idempotence property; an
+        // empty form list confirms diff_modules(m, m) is empty even when the
+        // abstract_form branch is taken.
+        prop_oneof![Just(None), Just(Some(vec![]))],
     )
         .prop_map(
-            |(module, exports, imports, attributes, compile_info)| CompiledModule {
+            |(module, exports, imports, attributes, compile_info, abstract_form)| CompiledModule {
                 module,
                 exports,
                 imports,
@@ -77,10 +96,7 @@ fn compiled_module_strategy() -> impl Strategy<Value = CompiledModule> {
                 behaviours: std::collections::BTreeSet::new(),
                 otp_release: None,
                 source: None,
-                // The absform side is exercised in unit tests and the
-                // real-fixture test; constructed Form generation isn't
-                // necessary for the idempotence property to hold.
-                abstract_form: None,
+                abstract_form,
             },
         )
 }
