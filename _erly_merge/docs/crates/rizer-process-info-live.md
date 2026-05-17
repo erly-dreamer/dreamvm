@@ -157,8 +157,9 @@ Benchmarks deferred-with-trigger per ADR 0015.
 
 ## Runtime stance
 
-`!Send` (the underlying `DistConnection` is `!Send`); `!Sync`
-(one consumer per connection).
+`Send` (the underlying `DistConnection` is `Send`); `!Sync`
+(one consumer per connection -- `&mut self` on every call; share
+across threads by wrapping in a `Mutex`).
 
 ## Open questions
 

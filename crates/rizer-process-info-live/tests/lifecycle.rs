@@ -177,3 +177,59 @@ fn channel_close_after_send_surfaces_as_nodedown() {
         "expected NodeDown after channel closure, got {result:?}"
     );
 }
+
+/// Multiple `DictionaryKey` items in one `info_items` call: each produces
+/// a `DictionaryEntry` in `ProcessInfo::dictionary_keys`, preserving the
+/// requested key and the per-position value from the reply proplist.
+///
+/// The reply from `erlang:process_info(Pid, [{dictionary, Ka}, {dictionary, Kb}])`
+/// is `[{dictionary, Va}, {dictionary, Vb}]`; position `i` in the reply
+/// maps to `DictionaryKey(Ki)` in the requested slice.
+#[test]
+fn multi_dictionary_key_items_accumulate_all_entries() {
+    let key_a = atom_term("ka");
+    let val_a = atom_term("va");
+    let key_b = atom_term("kb");
+    let val_b = atom_term("vb");
+
+    // Synthesise the reply OTP would return for two dictionary-key items.
+    let reply = Term::List {
+        elements: vec![
+            Term::Tuple(vec![atom_term("dictionary"), val_a.clone()]),
+            Term::Tuple(vec![atom_term("dictionary"), val_b.clone()]),
+        ],
+        tail: Box::new(Term::Nil),
+    };
+    let (mut live, _sent) = build_live_with_replies(vec![reply]);
+    let pid = synthetic_pid();
+
+    let info = live
+        .info_items(
+            &pid,
+            &[
+                Item::DictionaryKey(key_a.clone()),
+                Item::DictionaryKey(key_b.clone()),
+            ],
+        )
+        .expect("info_items")
+        .expect("process still alive");
+
+    assert_eq!(
+        info.dictionary_keys.len(),
+        2,
+        "expected 2 DictionaryEntry values, got {}",
+        info.dictionary_keys.len()
+    );
+    assert_eq!(info.dictionary_keys[0].key, key_a);
+    assert_eq!(
+        info.dictionary_keys[0].value,
+        Some(val_a),
+        "first entry value mismatch"
+    );
+    assert_eq!(info.dictionary_keys[1].key, key_b);
+    assert_eq!(
+        info.dictionary_keys[1].value,
+        Some(val_b),
+        "second entry value mismatch"
+    );
+}
