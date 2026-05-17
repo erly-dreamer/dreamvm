@@ -78,8 +78,12 @@ impl<A: Adapter> SysLive<A> {
         &self.peer_info
     }
 
-    /// Explicit close. Equivalent to letting `SysLive` drop; surfaced for
-    /// symmetry with `rizer-erldist-blocking::DistConnection`.
+    /// Explicit close. Equivalent to letting `SysLive` drop; surfaced as a
+    /// shape-mirror of `rizer-erldist-blocking::DistConnection::close` so
+    /// call-site code reads the same way. The generic `SysLive<A>` cannot
+    /// surface an adapter-typed close error (the adapter type is opaque
+    /// here); consumers that need to inspect the close result drive the
+    /// adapter directly.
     pub fn close(self) {
         drop(self);
     }

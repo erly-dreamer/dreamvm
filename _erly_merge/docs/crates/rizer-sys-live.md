@@ -79,12 +79,14 @@ was used.
 
 ## Scope
 
-This crate adds nothing to the BIF family that `rizer-sys` does
-not already cover -- it is the I/O adapter for the codec, no
-more. The full BIF coverage, behavioural guarantees, type
-rationale, performance budget, test strategy, and design notes
-live in `docs/crates/rizer-sys.md`. The shared content is
-deliberately not duplicated here: the codec doc is the authority.
+This crate adds no new BIF coverage beyond `rizer-sys` -- it is
+the I/O adapter for the codec, plus a re-export of the codec's
+public surface so consumers do not need a second dep just to
+name the codec types (see "What this crate adds" below). The
+full BIF coverage, behavioural guarantees, type rationale,
+performance budget, test strategy, and design notes live in
+`docs/crates/rizer-sys.md`. The shared content is deliberately
+not duplicated here: the codec doc is the authority.
 
 What this crate adds on top of the codec:
 
@@ -95,6 +97,11 @@ What this crate adds on top of the codec:
   `Adapter`, `RpcTimeout`, `NodeDown`).
 - `From<SysError>` so codec errors flatten naturally into the
   live error during `?` propagation.
+- A re-export of the codec's public surface (`LogFlag`,
+  `StatisticsFlag`, `TermDescription`, the parse / encode
+  functions, etc.) so consumers compose against this crate alone
+  without pulling `rizer-sys` as a second dep (the ADR 0017
+  API-stability commitment).
 
 The live methods take their `name`, `flag`, etc. arguments
 through the codec's wire shape: `name` is arbitrary `Term` per

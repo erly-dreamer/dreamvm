@@ -123,11 +123,12 @@ fn log_flag_term(flag: LogFlag) -> Term {
     match flag {
         LogFlag::On => known_atom_term("true"),
         LogFlag::OnLast(n) => {
-            // OTP's `pos_integer()` is unbounded but practical N is 1-100;
-            // values above i32::MAX are an invariant violation per project
-            // discipline (panic! only for invariant violations).
+            // OTP's `pos_integer()` is unbounded but practical N is 1-100.
+            // `NonZeroU32` does not constrain to `i32` range; callers passing
+            // a value above `i32::MAX` violate the documented caller-side
+            // invariant for this encoder (see scope doc) and panic here.
             let n = i32::try_from(n.get()).expect(
-                "LogFlag::OnLast holds a value within i32 range; OTP's practical default is 10",
+                "LogFlag::OnLast::n exceeds i32::MAX; encoder accepts 1..=i32::MAX (OTP practical default is 10)",
             );
             Term::Tuple(vec![known_atom_term("true"), Term::Integer(n)])
         }
