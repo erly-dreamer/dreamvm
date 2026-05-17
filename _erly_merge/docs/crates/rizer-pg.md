@@ -2,8 +2,7 @@
 
 Status: ready (ADR 0017 pair)
 Release: v0.1
-Layer: 4 (depends on `rizer-symbols`, `rizer-etf`, `rizer-rpc`,
-`rizer-erldist`)
+Layer: 4 (depends on `rizer-symbols`, `rizer-etf`, `rizer-rpc`)
 Peer-OTP: 26.0+ (per `docs/stewardship/peer-otp-range.md` default;
 the `pg` module itself is OTP-23+, so no older-version asymmetry
 within our supported range)
