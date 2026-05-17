@@ -155,9 +155,8 @@ mod tests {
         // Use an empty input -- ParsedBeam::parse returns an error on a
         // buffer too small to hold the IFF preamble. The exact error is
         // implementation-defined; we just need a real BeamError instance.
-        let format_err = rizer_beam_format::ParsedBeam::parse(b"")
-            .err()
-            .expect("empty input must fail parsing");
+        let format_err =
+            rizer_beam_format::ParsedBeam::parse(b"").expect_err("empty input must fail parsing");
         let err: BeamDiffError = format_err.into();
         assert!(matches!(err, BeamDiffError::BeamFormat(_)));
         let s = format!("{err}");
@@ -175,9 +174,8 @@ mod tests {
         // `parse_forms` expects a proper list of forms (Term::List or Nil);
         // a bare atom is the simplest typed shape that surfaces ParseError.
         let bogus = rizer_etf::Term::Atom("not_a_form_list".parse().unwrap());
-        let parse_err = rizer_erl_ast::parse_forms(bogus)
-            .err()
-            .expect("non-list input must fail parse_forms");
+        let parse_err =
+            rizer_erl_ast::parse_forms(bogus).expect_err("non-list input must fail parse_forms");
         let err: BeamDiffError = parse_err.into();
         assert!(matches!(err, BeamDiffError::ErlAst(_)));
         let s = format!("{err}");
