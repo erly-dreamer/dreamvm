@@ -1,6 +1,6 @@
 //! Event parsing: `rizer_etf::Term` -> `TraceEvent`.
 
-use rizer_etf::{Term, term_to_u64};
+use rizer_etf::{Term, describe_term, term_to_u64};
 use rizer_symbols::{Atom, NodeName, Pid};
 
 use crate::error::TraceError;
@@ -106,8 +106,12 @@ fn parse_timestamp(term: &Term) -> Result<Timestamp, TraceError> {
         Term::Integer(n) => Ok(Timestamp::Monotonic(*n as i64)),
         Term::BigInt(b) => {
             // Convert BigInt to i64 for Monotonic. Reasonable for monotonic
-            // timestamps in practice (unlikely to exceed i64 range).
-            let val = bigint_to_i64(b);
+            // timestamps in practice (unlikely to exceed i64 range); fail
+            // loud if a value ever does rather than silently truncate.
+            let val = bigint_to_i64(b).ok_or_else(|| TraceError::BigIntOverflow {
+                context: "timestamp monotonic component",
+                term: describe_term(term),
+            })?;
             Ok(Timestamp::Monotonic(val))
         }
         Term::Tuple(els) if els.len() == 3 => {
@@ -852,7 +856,7 @@ fn term_to_u32(term: &Term) -> Option<u32> {
     match term {
         Term::SmallInteger(n) => Some(*n as u32),
         Term::Integer(n) => Some(*n as u32),
-        Term::BigInt(b) => Some(bigint_to_i64(b) as u32),
+        Term::BigInt(b) => bigint_to_i64(b).map(|n| n as u32),
         _ => None,
     }
 }
@@ -861,21 +865,49 @@ fn term_to_i64(term: &Term) -> Option<i64> {
     match term {
         Term::SmallInteger(n) => Some(*n as i64),
         Term::Integer(n) => Some(*n as i64),
-        Term::BigInt(b) => Some(bigint_to_i64(b)),
+        Term::BigInt(b) => bigint_to_i64(b),
         _ => None,
     }
 }
 
-fn bigint_to_i64(b: &rizer_etf::BigInt) -> i64 {
+/// Decode a `BigInt` as an `i64`, returning `None` when the magnitude exceeds
+/// the i64 range.
+///
+/// Three overflow conditions are caught here. Previously each one silently
+/// produced a wrong value:
+///
+/// 1. More than 8 magnitude bytes: any higher-order bytes would be dropped
+///    by a `take(8)` and the result silently truncated.
+/// 2. Positive value exceeding `i64::MAX`: the low 8 bytes accumulate into a
+///    `u64` whose high bit lands in the i64 sign bit, producing a negative
+///    `i64` for a value that does not fit.
+/// 3. Negative value with magnitude exceeding `i64::MAX`: only `-(2^63)`
+///    (`i64::MIN`) is representable; any larger magnitude overflows on negate.
+fn bigint_to_i64(b: &rizer_etf::BigInt) -> Option<i64> {
     use rizer_etf::Sign;
-    let mut val: i64 = 0;
-    for (i, &byte) in b.digits.iter().take(8).enumerate() {
-        val |= (byte as i64) << (8 * i);
+
+    if b.digits.len() > 8 {
+        return None;
     }
-    if b.sign == Sign::Negative {
-        val = -val;
+
+    let mut buf = [0u8; 8];
+    buf[..b.digits.len()].copy_from_slice(&b.digits);
+    let magnitude = u64::from_le_bytes(buf);
+
+    match b.sign {
+        Sign::Positive => i64::try_from(magnitude).ok(),
+        Sign::Negative => {
+            // -(magnitude). Only `-(i64::MAX as u64 + 1) == i64::MIN` and
+            // anything smaller in magnitude is representable.
+            if magnitude <= i64::MAX as u64 {
+                Some(-(magnitude as i64))
+            } else if magnitude == (i64::MAX as u64) + 1 {
+                Some(i64::MIN)
+            } else {
+                None
+            }
+        }
     }
-    val
 }
 
 fn is_integer_zero(term: &Term) -> bool {

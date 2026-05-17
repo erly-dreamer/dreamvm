@@ -1,5 +1,6 @@
 //! Error type for the trace-events reader.
 
+use rizer_etf::TermDescription;
 use std::fmt;
 
 /// Errors produced by the framing iterator and event parser.
@@ -55,6 +56,18 @@ pub enum TraceError {
     /// The tracee element of a `{trace, ...}` tuple was neither a pid nor a
     /// port.
     InvalidTracee,
+
+    /// A BigInt value could not be represented as an `i64`. This fires when
+    /// the BigInt has more than 8 magnitude bytes, when a positive value
+    /// exceeds `i64::MAX`, or when a negative value is less than `i64::MIN`.
+    /// Previously such values were silently truncated.
+    BigIntOverflow {
+        /// Field or position where the overflowing BigInt was encountered
+        /// (e.g. `"timestamp monotonic component"`).
+        context: &'static str,
+        /// Diagnostic shape of the offending term.
+        term: TermDescription,
+    },
 }
 
 impl fmt::Display for TraceError {
@@ -85,6 +98,10 @@ impl fmt::Display for TraceError {
                 write!(f, "unrecognised trace tag `{tag}`")
             }
             Self::InvalidTracee => f.write_str("tracee element was neither a pid nor a port"),
+            Self::BigIntOverflow { context, term } => write!(
+                f,
+                "BigInt value at {context} does not fit in i64 (term shape: {term:?})"
+            ),
         }
     }
 }

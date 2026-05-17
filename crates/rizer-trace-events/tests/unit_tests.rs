@@ -912,6 +912,115 @@ fn timestamp_bigint_monotonic() {
 }
 
 // ---------------------------------------------------------------------------
+// BigInt overflow -- format-boundary resilience
+// ---------------------------------------------------------------------------
+
+#[test]
+fn bigint_overflow_more_than_8_digits_in_timestamp() {
+    // Nine magnitude bytes. Previously the high byte was silently dropped
+    // by `take(8)`, producing a wrong-but-plausible Monotonic value.
+    let big = Term::BigInt(BigInt {
+        sign: Sign::Positive,
+        digits: vec![0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01],
+    });
+    let t = tuple(vec![
+        atom("trace_ts"),
+        pid_term(),
+        atom("exit"),
+        atom("normal"),
+        big,
+    ]);
+    let err = parse_event(t).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            TraceError::BigIntOverflow {
+                context: "timestamp monotonic component",
+                ..
+            }
+        ),
+        "expected BigIntOverflow, got {err:?}"
+    );
+}
+
+#[test]
+fn bigint_overflow_positive_2_pow_63_in_timestamp() {
+    // 2^63: low 8 bytes are [0,0,0,0,0,0,0,0x80]. Previously the high bit
+    // landed in the i64 sign position and the result became i64::MIN
+    // instead of overflowing.
+    let big = Term::BigInt(BigInt {
+        sign: Sign::Positive,
+        digits: vec![0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80],
+    });
+    let t = tuple(vec![
+        atom("trace_ts"),
+        pid_term(),
+        atom("exit"),
+        atom("normal"),
+        big,
+    ]);
+    let err = parse_event(t).unwrap_err();
+    assert!(
+        matches!(err, TraceError::BigIntOverflow { .. }),
+        "expected BigIntOverflow, got {err:?}"
+    );
+}
+
+#[test]
+fn bigint_negative_i64_min_in_timestamp_is_accepted() {
+    // -(2^63) is exactly i64::MIN; the only representable negative whose
+    // magnitude lands on the sign bit. Must decode cleanly, not overflow.
+    let big = Term::BigInt(BigInt {
+        sign: Sign::Negative,
+        digits: vec![0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80],
+    });
+    let t = tuple(vec![
+        atom("trace_ts"),
+        pid_term(),
+        atom("exit"),
+        atom("normal"),
+        big,
+    ]);
+    let ev = parse_event(t).unwrap();
+    match ev {
+        TraceEvent::Trace(ref m) => {
+            assert!(
+                matches!(
+                    m.timestamp,
+                    Some(rizer_trace_events::Timestamp::Monotonic(i64::MIN))
+                ),
+                "unexpected timestamp: {:?}",
+                m.timestamp
+            );
+        }
+        other => panic!("expected Trace, got {other:?}"),
+    }
+}
+
+#[test]
+fn bigint_negative_overflow_below_i64_min_in_timestamp() {
+    // Magnitude 2^63 + 1: not representable as i64. Previously `-val`
+    // would overflow on `i64::MIN.checked_neg()`-equivalent; current
+    // implementation surfaces a typed BigIntOverflow.
+    let big = Term::BigInt(BigInt {
+        sign: Sign::Negative,
+        digits: vec![0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80],
+    });
+    let t = tuple(vec![
+        atom("trace_ts"),
+        pid_term(),
+        atom("exit"),
+        atom("normal"),
+        big,
+    ]);
+    let err = parse_event(t).unwrap_err();
+    assert!(
+        matches!(err, TraceError::BigIntOverflow { .. }),
+        "expected BigIntOverflow, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // register / unregister
 // ---------------------------------------------------------------------------
 
