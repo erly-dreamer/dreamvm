@@ -8,7 +8,7 @@ use std::fmt;
 /// wire-level errors. Wire-level errors (`rizer_erldist::DistError`) and
 /// application-level timeout / nodedown handling live in the adapter tier
 /// (`rizer-erldist-blocking`, phase 4), not here.
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RpcEncodeError {
     /// The `LocalCaller::creation` field is zero.
     ///
@@ -61,3 +61,25 @@ impl fmt::Display for RpcEncodeError {
 }
 
 impl std::error::Error for RpcEncodeError {}
+
+// ---------------------------------------------------------------------------
+// Unit tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rpc_encode_error_clone_and_eq() {
+        let a = RpcEncodeError::InvalidLocalCreation { creation: 0 };
+        let b = a.clone();
+        assert_eq!(a, b);
+
+        let c = RpcEncodeError::SpawnNotNegotiated;
+        let d = c.clone();
+        assert_eq!(c, d);
+
+        assert_ne!(a, c);
+    }
+}
