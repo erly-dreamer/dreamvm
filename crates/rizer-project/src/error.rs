@@ -18,7 +18,9 @@ pub enum ProjectError {
         source: io::Error,
     },
 
-    /// `gleam.toml` did not parse as TOML or was missing required keys.
+    /// `gleam.toml` was not valid TOML. (No keys are required: a missing
+    /// `name` falls back to the directory name; this variant fires only on
+    /// a TOML parse failure.)
     #[error("failed to parse gleam.toml: {detail}")]
     GleamConfigParse { detail: String },
 

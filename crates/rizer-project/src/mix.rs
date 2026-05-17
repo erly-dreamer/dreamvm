@@ -66,15 +66,27 @@ fn sniff_umbrella(root: &Path, content: &str) -> bool {
 
 /// Extract the app atom literal from `mix.exs` content.
 ///
-/// Scans each line for the substring `app: :`. After the colon we grab the
-/// contiguous alphanumeric/underscore token, handling both `app: :my_app,`
-/// and `app: :my_app]` forms.
+/// Scans each line for the substring `app: :`. After the colon we accept:
+///
+/// - The contiguous alphanumeric/underscore token (`app: :my_app,`,
+///   `app: :my_app]`) -- the conventional shape.
+/// - A double-quoted atom (`app: :"my-app",`) -- the non-standard but
+///   syntactically valid hyphenated form.
 ///
 /// Returns `None` when the pattern is absent (caller falls back to dir name).
 fn sniff_app_name(content: &str) -> Option<String> {
     for line in content.lines() {
         if let Some(idx) = line.find("app: :") {
             let after_colon = &line[idx + "app: :".len()..];
+            if let Some(rest) = after_colon.strip_prefix('"') {
+                if let Some(end) = rest.find('"') {
+                    let name = &rest[..end];
+                    if !name.is_empty() {
+                        return Some(name.to_string());
+                    }
+                }
+                continue;
+            }
             let name: String = after_colon
                 .chars()
                 .take_while(|c| c.is_alphanumeric() || *c == '_')
@@ -264,6 +276,20 @@ mod tests {
         // `[app: :my_app, version: ...]` form.
         let src = "    [app: :inline_app, version: \"0.1.0\"]\n";
         assert_eq!(sniff_app_name(src), Some("inline_app".to_string()));
+    }
+
+    #[test]
+    fn sniff_app_name_quoted_hyphenated() {
+        // Non-standard but syntactically valid: `:"my-app"` admits
+        // characters bare-atom syntax does not (hyphen, dot, etc.).
+        let src = "      app: :\"my-app\",\n";
+        assert_eq!(sniff_app_name(src), Some("my-app".to_string()));
+    }
+
+    #[test]
+    fn sniff_app_name_quoted_empty_falls_through() {
+        let src = "      app: :\"\",\n";
+        assert_eq!(sniff_app_name(src), None);
     }
 
     // sniff_umbrella -----------------------------------------------------------

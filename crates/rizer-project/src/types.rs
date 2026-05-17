@@ -49,9 +49,10 @@ pub struct SourceRoot {
 
 /// A directory containing compiled BEAM artefacts.
 ///
-/// Reported even when the directory does not yet exist on disk; consumers
-/// that watch for new build artefacts need a target path before the first
-/// build runs.
+/// The crate constructs each `BeamDir` from the app name without
+/// verifying disk state, so the path is reported even when nothing has
+/// been built there yet. Consumers that watch for new build artefacts
+/// need a target path before the first build runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BeamDir {
     pub path: PathBuf,

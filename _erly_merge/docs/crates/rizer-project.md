@@ -145,8 +145,8 @@ pub struct GleamArtefactDir {
 pub enum ProjectError {
     /// I/O error reading a project file or directory.
     Io { path: PathBuf, source: io::Error },
-    /// `gleam.toml` did not parse as TOML or was missing required
-    /// keys.
+    /// `gleam.toml` was not valid TOML. No keys are required; a
+    /// missing `name` falls back to the directory name.
     GleamConfigParse { detail: String },
     /// `mix.exs` heuristic scan could not find an `app:` key
     /// AND the directory name was non-UTF-8 (so we cannot fall
