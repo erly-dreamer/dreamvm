@@ -131,9 +131,11 @@ pub struct App {
     /// which are start-time dependencies.
     pub included_applications: Vec<rizer_symbols::Atom>,
 
-    /// Maximum and minimum versions of the BEAM runtime the
-    /// application supports. Both fields are optional; OTP
-    /// treats their absence as "no constraint."
+    /// OTP-26+ `runtime_dependencies` property: a list of
+    /// `"AppName-X.Y"` strings, each naming a runtime
+    /// dependency at a minimum-version level. The strings are
+    /// surfaced verbatim from the source; typed parsing into
+    /// (AppName, Version) pairs is deferred.
     pub runtime_dependencies: Vec<String>,
 
     /// Per-call surface declarations (OTP-26+ `api_funs`
