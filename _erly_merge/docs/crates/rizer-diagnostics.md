@@ -51,7 +51,10 @@ to one when the consumer wants location reporting.
 
 ## Scope
 
-Single crate exposing five types and a renderer.
+Single crate exposing seven types (`Diagnostic`, `DiagnosticNote`,
+`Severity`, `DiagnosticCode`, `Span`, `ByteRange`, `FileId`), a
+`FileResolver` trait with a `NoSourceResolver` default impl, and a
+`render_compact` renderer.
 
 ### Public API
 
