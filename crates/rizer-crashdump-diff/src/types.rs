@@ -192,10 +192,10 @@ pub struct SpawnedAsDelta {
 /// ETS table delta: one entry per registered table that changed, appeared,
 /// or disappeared.
 ///
-/// Unnamed tables (anonymous `ets:new/2`) are skipped at v0.1 because their
-/// identity across dumps is the runtime-assigned `tid`, which is not yet
-/// surfaced as a stable key in `rizer-crashdump`. See scope doc open
-/// questions.
+/// Unnamed tables (anonymous `ets:new/2`) are skipped at v0.1: their only
+/// cross-dump identity is the runtime-assigned `tid`, and matching tids
+/// across two independently-running emulators is not meaningful. See scope
+/// doc open questions.
 ///
 /// Sort order: ascending by table name.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
