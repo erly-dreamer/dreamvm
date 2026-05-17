@@ -378,12 +378,18 @@ enforces.
   `EnvNotProplist`, `KeyNotAtom`) and `VmArgsError`
   (`InvalidUtf8`, `MalformedFlag`).
 - **Real fixtures.** Four committed input files (see DoD).
-- **Differential oracle.** Per ADR 0008. sys.config probe drives
-  `file:consult/1` + `check_conf_sys/4`; vm.args probe drives
-  `init:get_arguments/0`. Per-fixture TOML digests are the
-  authority.
-- **Property tests.** Round-trip parse-render-parse for both
-  formats over a small synthetic generator.
+- **Oracle posture.** sys.config inherits the rizer-erl-term
+  oracle per ADR 0010 (view-crate inheritance): the typed Term
+  shape it consumes is already validated against OTP's term
+  reader, so a separate sys.config oracle is not warranted
+  at v0.1. A dedicated `init:get_arguments/0`-backed vm.args
+  oracle is deferred for the engineering reason listed in Out
+  of scope.
+- **Property tests.** Structural round-trip parse-render-parse
+  for vm.args over a small synthetic generator (parsed flags
+  equal across the round trip; render normalises whitespace,
+  so the property is structural, not byte-for-byte). The
+  sys.config round-trip property is deferred per Out of scope.
 
 ## Runtime stance
 

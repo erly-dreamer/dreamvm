@@ -32,7 +32,11 @@ pub enum SysConfigEntry {
     /// resolving it is a consumer concern (sans-io).
     Include {
         /// The include path, decoded from the originating Erlang
-        /// string (list-of-integers) into Rust UTF-8.
+        /// string (list-of-integers) into Rust UTF-8. List elements
+        /// outside the valid Unicode range (surrogates in
+        /// `0xD800..=0xDFFF`, values above `0x10FFFF`) cause the
+        /// element to fall through to [`SysConfigError::InvalidEntry`]
+        /// rather than producing a dedicated "invalid Unicode" error.
         path: String,
     },
 }
@@ -86,6 +90,12 @@ impl SysConfig {
     /// `proplists` semantics; across `App` entries with the same
     /// name, *later* entries overwrite earlier ones per
     /// `application_controller:merge_env/2`.
+    ///
+    /// The returned `BTreeMap` orders applications alphabetically
+    /// by `AppName` (and per-app keys alphabetically as well) --
+    /// source order is preserved by `SysConfig::entries`, but the
+    /// merged view sorts. Consumers that need source order should
+    /// fold over `self.entries` directly.
     pub fn merged_env(&self) -> BTreeMap<Atom, BTreeMap<Atom, Term>> {
         let mut out: BTreeMap<Atom, BTreeMap<Atom, Term>> = BTreeMap::new();
         for entry in &self.entries {
@@ -109,6 +119,14 @@ impl SysConfig {
 }
 
 /// Parse a `sys.config` / `app.config` file into a typed [`SysConfig`].
+///
+/// Total over the input shape; never panics. Errors are recoverable
+/// (typed [`SysConfigError`]).
+///
+/// OTP's reader only honours the *first* term in the file; this
+/// parser matches that contract and silently discards any
+/// subsequent terms. Consumers writing multi-term sys.config files
+/// should expect only the first to take effect.
 pub fn parse_sys_config(bytes: &[u8]) -> Result<SysConfig, SysConfigError> {
     let terms = rizer_erl_term::parse_terms(bytes)?;
     let first = terms.into_iter().next().ok_or(SysConfigError::Empty)?;
