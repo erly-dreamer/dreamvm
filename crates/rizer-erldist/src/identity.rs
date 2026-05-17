@@ -54,14 +54,20 @@ impl HandshakeIdentity {
     }
 }
 
-/// The validated identity of a remote peer after a successful handshake.
+/// The identity of a remote peer after a successful handshake.
 ///
-/// Distinct from [`HandshakeIdentity`] because the peer's creation is
-/// read from the wire and validated, rather than asserted locally.
+/// Distinct from [`HandshakeIdentity`] because the peer's identity is
+/// read from the wire rather than asserted locally: `name` is parsed
+/// via [`NodeName::parse`] (validated as a syntactically correct node
+/// name); `creation` is read verbatim from the wire (ADR 0012 accepts
+/// creation=0).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerInfo {
     /// The full node name of the remote peer.
     pub name: NodeName,
-    /// The creation counter of the remote peer, validated non-zero.
+    /// The creation counter of the remote peer, as read from the wire.
+    /// ADR 0012 accepts creation=0 (OTP emits it for local-encoding fast
+    /// paths), so this field carries the value verbatim without a non-zero
+    /// guard.
     pub creation: u32,
 }

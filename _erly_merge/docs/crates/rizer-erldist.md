@@ -165,10 +165,13 @@ faithfully than a sequence of free functions could.
 ### Identity types
 
 - `HandshakeIdentity { node_name: NodeName, creation: u32, role: HandshakeRole }`
-  -- the local identity the handshake announces. `creation`
-  must be non-zero (per the `Pid` invariant in `rizer-symbols`;
-  `dist.h` reserves zero). `role` is `Initiator` or `Acceptor`;
-  the wire-shape rules differ slightly between them.
+  -- the local identity the handshake announces. ADR 0012
+  accepts creation=0 as a valid wire-format value (OTP emits
+  it for local-encoding fast paths); this type does not enforce
+  non-zero and trusts the caller to pass an EPMD-assigned
+  non-zero creation in distribution context. `role` is
+  `Initiator` or `Acceptor`; the wire-shape rules differ
+  slightly between them.
 - `NodeName` from `rizer-symbols`. Validates `name@host` shape
   at construction; the handshake never sees a malformed node
   name on the wire because the wire bytes are validated at
@@ -202,8 +205,8 @@ Handshake {
     peer_creation: Option<u32>,           // filled by recv_challenge/recv_name
     peer_flags: Option<DFlags>,           // filled by recv_challenge/recv_name
     cookie: String,                       // owned per-handshake
-    challenge_sent: Option<u32>,          // gen_challenge() output
-    challenge_recv: Option<u32>,          // peer's challenge
+    challenge_sent: Option<u32>,          // holds local challenge during send, then peer's challenge
+                                          // after recv_challenge (local value consumed before overwrite)
     buffer: Vec<u8>,                      // partial-frame accumulator
 }
 ```
@@ -234,7 +237,10 @@ enum HandshakeState {
   `send_challenge`).
 - `HandshakeComplete { peer: PeerInfo, negotiated_flags: DFlags }`
   -- the handshake succeeded. `PeerInfo { name: NodeName,
-  creation: u32 }` is the validated peer identity. Negotiated
+  creation: u32 }` carries the peer identity: `name` is parsed
+  via `NodeName::parse` (validated as a syntactically correct
+  node name); `creation` is read verbatim from the wire (ADR
+  0012 accepts creation=0). Negotiated
   flags are the bitwise AND of local and peer flags after
   `expand_mandatory_25_flag` (`dist_util.erl`).
 - `DynamicNameAssigned { name: NodeName, creation: u32 }`
@@ -851,9 +857,11 @@ bytes; no `unwrap` outside tests.
   -- the control tuple's arity did not match its op (e.g. a
   `SEND` is a 3-tuple, a `LINK` a 3-tuple, a `PayloadExit2`
   a 3-tuple plus a payload).
-- `BadIdentity { kind: IdentityKind, source: rizer_symbols::ConstructionError }`
+- `IdentityKindMismatch { expected: IdentityKind }`
   -- a `Pid`, `Port`, or `Reference` field of a control
-  tuple failed validation (e.g. `creation == 0`).
+  tuple was the wrong term type for the expected identity kind
+  (e.g. element 1 of a `{19, FromPid, ...}` control tuple was
+  an `Atom` rather than a `Pid`).
 - `EtfDecode { source: rizer_etf::DecodeError }` -- a
   `Term`-shaped field of a control tuple was malformed
   ETF.
@@ -936,6 +944,19 @@ In-domain features a tool builder would reasonably expect,
 deferred for concrete engineering reasons. Each entry names
 the work that makes it honest to ship without it now.
 
+- **Full mandatory flag set enforcement** (`DFLAG_DIST_MANDATORY_25`
+  expansion plus `DFLAG_V4_NC`). v0.1 enforces
+  `DFLAG_HANDSHAKE_23` and `DFLAG_UNLINK_ID` as mandatory;
+  the broader `DFLAG_DIST_MANDATORY_25` bundle
+  (`BIG_CREATION`, `NEW_FUN_TAGS`, `MANDATORY_25_DIGEST`,
+  etc.) and `DFLAG_V4_NC` are checked but not yet enforced
+  at the mandatory-negotiation layer. Engineering reason: no
+  consumer-driven test fixtures showing strict-mandatory
+  failures against OTP 25+ peers have been captured yet;
+  the per-flag rationale and expansion shape need to be
+  locked to a specific OTP source reference before the
+  enforcement is added so the check stays correct across
+  supported peer ranges.
 - **Fragmented messages** (`DFLAG_FRAGMENTS`, `'E'` / `'F'`
   tags). The decoder rejects `'E'` and `'F'` headers via
   `DistError::UnknownTag`; we do not declare `DFLAG_FRAGMENTS`
@@ -1452,9 +1473,10 @@ alternatives are tempting:
   Both carry `(NodeName, u32)` plus role-specific fields;
   collapsing them into one would save a type but lose the
   invariant that the local identity is asserted (we know
-  our creation; the peer's is read off the wire and
-  validated). The distinction is load-bearing for the
-  peer-validation contract.
+  our creation; the peer's `name` is parsed and validated
+  via `NodeName::parse`, and `creation` is read verbatim
+  from the wire). The distinction is load-bearing for the
+  peer-identity-source contract.
 
 ## Notes on shape
 

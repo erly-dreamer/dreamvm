@@ -32,11 +32,8 @@ const TAG_LEGACY_SEND_NAME: u8 = b'n';
 
 // Mandatory flags we require the peer to set (v0.1 subset).
 // DFLAG_HANDSHAKE_23 and DFLAG_UNLINK_ID are the two we enforce in v0.1;
-// the full DFLAG_DIST_MANDATORY_25 enforcement is deferred (see TODO below).
-//
-// TODO(v0.2): enforce the full mandatory set from dist.h
-//   DFLAG_DIST_MANDATORY_25 (which bundles BIG_CREATION, NEW_FUN_TAGS,
-//   MANDATORY_25_DIGEST, etc.) plus DFLAG_V4_NC.
+// full DFLAG_DIST_MANDATORY_25 enforcement is deferred (see scope doc
+// Deferred section: "Full mandatory flag set enforcement").
 const MANDATORY_FLAGS: &[DFlag] = &[DFlag::Handshake23, DFlag::UnlinkId];
 
 // Per `dist.h` `DFLAG_DIST_REJECTABLE`, atom-cache and fragment flags are
