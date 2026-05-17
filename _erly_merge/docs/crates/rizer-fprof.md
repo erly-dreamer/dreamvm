@@ -417,7 +417,10 @@ accepts both `{trace, ...}` and `{trace_ts, ...}` (lines
 2143-2148), so all records in a fprof-generated file are
 `trace_ts`. v0.1 accepts both shapes for robustness; a
 `trace` record (5-tuple instead of 6) decodes the same with
-`Timestamp::None`.
+a synthesised `Timestamp::NowStyle { mega_seconds: 0,
+seconds: 0, micro_seconds: 0 }` so consumers that sort by
+timestamp do not break; in practice fprof always sets the
+timestamp flag so this branch is defensive.
 
 **Timestamp shape.** `{MegaSec, Sec, MicroSec}` (now-style).
 Decoded via `rizer_trace_events::Timestamp::NowStyle`.
