@@ -16,9 +16,15 @@
 ///
 /// A bare atom:
 /// - is non-empty,
-/// - starts with a lowercase ASCII letter (`a`-`z`),
-/// - continues with ASCII alphanumerics, `_`, or `@`,
+/// - starts with a lowercase ASCII letter (`a`-`z`) or a Latin-1
+///   supplement character in U+00DF (`ß`) through U+00FF (`ÿ`),
+///   excluding U+00F7 (`÷`),
+/// - continues with ASCII alphanumerics, `_`, `@`, or any character
+///   in the same Latin-1 supplement range (U+00DF..=U+00FF, minus `÷`),
 /// - is not a reserved keyword per [`is_reserved_word`].
+///
+/// The Latin-1 supplement range matches OTP's `erl_scan` rules:
+/// `erl_scan.erl:638-639` (start) and `erl_scan.erl:836` (continuation).
 ///
 /// Atom names that fail any of these conditions must be quoted with
 /// single-quotes when emitted as source.
@@ -28,19 +34,31 @@ pub fn is_bare_atom_name(s: &str) -> bool {
     }
     let mut chars = s.chars();
     match chars.next() {
-        Some(c) if c.is_ascii_lowercase() => {}
+        Some(c) if c.is_ascii_lowercase() || is_latin1_atom_char(c) => {}
         _ => return false,
     }
-    chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '@')
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '@' || is_latin1_atom_char(c))
+}
+
+/// Returns `true` for Latin-1 supplement characters that OTP's `erl_scan`
+/// accepts as bare-atom start and continuation characters: the range
+/// U+00DF (`ß`) through U+00FF (`ÿ`), excluding U+00F7 (`÷`).
+///
+/// Reference: `erl_scan.erl:638-639` (start), `erl_scan.erl:836` (continuation).
+#[inline]
+fn is_latin1_atom_char(c: char) -> bool {
+    ('\u{00df}'..='\u{00ff}').contains(&c) && c != '\u{00f7}'
 }
 
 /// Returns `true` if `s` is one of Erlang's reserved keywords (which
 /// must be quoted when used as an atom literal).
 ///
-/// The canonical set is `lib/stdlib/src/erl_scan.erl::f_reserved_word/1`
-/// plus the feature-flag keyword `maybe` (enabled by the `maybe_expr`
-/// feature in OTP 25+ and reserved on the toolchains rizer pins).
-/// Twenty-eight words total.
+/// The canonical set is `lib/stdlib/src/erl_scan.erl::reserved_word/1`,
+/// which calls `f_reserved_word/1` (27 static words) and then checks
+/// `erl_features:keywords()` for feature-flag keywords. On the toolchains
+/// rizer pins (OTP 27+, where `maybe_expr` is approved and enabled by
+/// default), `reserved_word/1` includes `maybe` and `else` from
+/// `maybe_expr`. Twenty-nine words total.
 pub fn is_reserved_word(s: &str) -> bool {
     matches!(
         s,
@@ -58,6 +76,7 @@ pub fn is_reserved_word(s: &str) -> bool {
             | "catch"
             | "cond"
             | "div"
+            | "else"
             | "end"
             | "fun"
             | "if"
@@ -137,10 +156,24 @@ mod tests {
 
     #[test]
     fn non_ascii_letters_are_not_bare() {
-        // Greek alpha, Cyrillic letters, etc. -- must be quoted in
-        // Erlang source per erl_scan rules.
-        assert!(!is_bare_atom_name("\u{03b1}foo"));
-        assert!(!is_bare_atom_name("foo\u{00e9}"));
+        // Greek alpha, Cyrillic letters, etc. -- outside the ß-ÿ range,
+        // must be quoted in Erlang source per erl_scan rules.
+        assert!(!is_bare_atom_name("\u{03b1}foo")); // U+03B1 Greek alpha
+        assert!(!is_bare_atom_name("\u{0436}foo")); // U+0436 Cyrillic zhe
+    }
+
+    #[test]
+    fn latin1_range_chars_are_bare_per_otp() {
+        // OTP's erl_scan accepts U+00DF (ß) through U+00FF (ÿ), excluding
+        // U+00F7 (÷), as valid bare-atom start AND continuation characters.
+        // erl_scan.erl:638-639 (start), erl_scan.erl:836 (continuation).
+        assert!(is_bare_atom_name("\u{00df}foo")); // ß as start
+        assert!(is_bare_atom_name("\u{00e9}foo")); // é as start
+        assert!(is_bare_atom_name("foo\u{00e9}")); // é as continuation
+        // U+00F7 (÷) is excluded by OTP: must be quoted.
+        assert!(!is_bare_atom_name("\u{00f7}foo")); // ÷ start -- excluded
+        // Chars just below ß (U+00DE = Þ) are also outside the valid range.
+        assert!(!is_bare_atom_name("\u{00de}foo")); // Þ -- below ß, not bare
     }
 
     #[test]
@@ -154,11 +187,14 @@ mod tests {
     fn reserved_keywords_are_not_bare() {
         for kw in [
             "after", "and", "andalso", "band", "begin", "bnot", "bor", "bsl", "bsr", "bxor",
-            "case", "catch", "cond", "div", "end", "fun", "if", "let", "maybe", "not", "of", "or",
-            "orelse", "receive", "rem", "try", "when", "xor",
+            "case", "catch", "cond", "div", "else", "end", "fun", "if", "let", "maybe", "not",
+            "of", "or", "orelse", "receive", "rem", "try", "when", "xor",
         ] {
             assert!(!is_bare_atom_name(kw), "expected `{kw}` to require quoting");
-            assert!(is_reserved_word(kw));
+            assert!(
+                is_reserved_word(kw),
+                "expected `{kw}` to be a reserved word"
+            );
         }
     }
 

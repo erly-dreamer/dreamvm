@@ -230,6 +230,23 @@ proptest! {
     }
 }
 
+/// Port must implement `Ord` so it can be used as a `BTreeMap` key or
+/// `BTreeSet` member -- the same pattern `Pid` already supports.
+#[test]
+fn port_is_ord() {
+    let a = Port::new(atom("a@host"), 1, 0);
+    let b = Port::new(atom("a@host"), 2, 0);
+    let c = Port::new(atom("b@host"), 0, 0);
+    assert!(a < b);
+    assert!(b < c);
+    let mut set = std::collections::BTreeSet::new();
+    set.insert(c.clone());
+    set.insert(a.clone());
+    set.insert(b.clone());
+    let ordered: Vec<_> = set.into_iter().collect();
+    assert_eq!(ordered, vec![a, b, c]);
+}
+
 // ---------------------------------------------------------------------------
 // Ref tests
 // ---------------------------------------------------------------------------

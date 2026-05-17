@@ -17,7 +17,7 @@ use crate::Atom;
 ///   0012); rejecting it would recast a valid wire-format
 ///   value as corruption.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Port {
     /// The originating node's atom.
     node: Atom,
