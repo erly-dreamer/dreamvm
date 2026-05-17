@@ -24,7 +24,7 @@ pub use rizer_etf::TermDescription;
 /// The live-drive-loop failures (Connect, Adapter, RpcTimeout, NodeDown)
 /// live in `rizer_net_kernel_live::NetKernelLiveError`, which wraps this
 /// type.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum NetKernelError {
     /// RPC reply was an unexpected shape.
     #[error("unexpected reply to {call}: {term:?}")]
@@ -130,5 +130,21 @@ mod tests {
         let t = Term::Map(vec![]);
         let desc = rizer_etf::describe_term(&t);
         assert!(matches!(desc, TermDescription::Map { entries: 0 }));
+    }
+
+    #[test]
+    fn net_kernel_error_clone_and_eq() {
+        let a = NetKernelError::MissingStateKey {
+            call: "net_kernel:get_state",
+            key: "started",
+        };
+        let b = a.clone();
+        assert_eq!(a, b);
+
+        let c = NetKernelError::RpcEncode(RpcEncodeError::SpawnNotNegotiated);
+        let d = c.clone();
+        assert_eq!(c, d);
+
+        assert_ne!(a, c);
     }
 }
