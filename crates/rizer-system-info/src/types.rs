@@ -3,6 +3,7 @@
 //! All types derive `Debug + Clone`. Structs that the decoder builds
 //! incrementally also derive `Default`.
 
+use rizer_etf::Term;
 use rizer_symbols::NodeName;
 
 // ---------------------------------------------------------------------------
@@ -94,6 +95,64 @@ pub enum SystemInfoValue {
     TimeWarpMode(TimeWarpMode),
     /// A list of heap sizes (`heap_sizes`).
     HeapSizes(Vec<u64>),
+    /// `cpu_quota` -- `pos_integer() | unknown`. `None` when the BIF returns `unknown`.
+    CpuQuota(Option<u32>),
+    /// `delayed_node_table_gc` -- `infinity | non_neg_integer()`. `None` when `infinity`.
+    DelayedNodeTableGc(Option<u64>),
+    /// `dynamic_trace` -- `none | dtrace | systemtap`.
+    DynamicTrace(DynamicTrace),
+    /// `multi_scheduling` -- `disabled | blocked | blocked_normal | enabled`.
+    MultiScheduling(MultiSchedulingStatus),
+    /// `tolerant_timeofday` -- `enabled | disabled`.
+    TolerantTimeofday(bool),
+    /// `update_cpu_info` -- `changed | unchanged`.
+    UpdateCpuInfo(bool),
+    /// `system_logger` -- `logger | undefined | pid()`.
+    SystemLogger(SystemLogger),
+    /// `halt_flush_timeout` -- `non_neg_integer() | infinity`. `None` when `infinity`.
+    HaltFlushTimeout(Option<u64>),
+    /// Opaque pass-through for keys whose typed sub-shape is complex enough to
+    /// warrant a dedicated consumer-side decoder (e.g. `cpu_topology`,
+    /// `allocator`, `check_io`, `dist_ctrl`).
+    ///
+    /// Typed sub-shape decoders are deferred; consumers can call
+    /// `term_to_<shape>` from their preferred typed crate.
+    OpaqueTerm(Term),
+}
+
+/// The dynamic-tracing backend (`dynamic_trace` key).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DynamicTrace {
+    /// No dynamic tracing compiled in.
+    None,
+    /// DTrace backend.
+    DTrace,
+    /// SystemTap backend.
+    SystemTap,
+}
+
+/// The multi-scheduling state (`multi_scheduling` key).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MultiSchedulingStatus {
+    /// Only one scheduler is available; multi-scheduling is disabled.
+    Disabled,
+    /// Multi-scheduling is blocked by at least one process.
+    Blocked,
+    /// Normal multi-scheduling is blocked.
+    BlockedNormal,
+    /// Multi-scheduling is running normally.
+    Enabled,
+}
+
+/// The system logger (`system_logger` key).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SystemLogger {
+    /// The `logger` process (default OTP logger).
+    Logger,
+    /// Logging is disabled (`undefined`).
+    Undefined,
+    /// An explicit logger pid.
+    Pid(rizer_symbols::Pid),
 }
 
 // ---------------------------------------------------------------------------
@@ -195,6 +254,40 @@ pub struct SystemInfo {
     pub debug_compiled: Option<bool>,
     /// `thread_pool_size`.
     pub thread_pool_size: Option<u64>,
+
+    // ----- Newly-widened keys -----
+    /// `cpu_quota`: `None` = not queried; `Some(None)` = BIF returned `unknown`.
+    pub cpu_quota: Option<Option<u32>>,
+    /// `delayed_node_table_gc`: `None` = not queried; `Some(None)` = `infinity`.
+    pub delayed_node_table_gc: Option<Option<u64>>,
+    /// `dist_buf_busy_limit`.
+    pub dist_buf_busy_limit: Option<u64>,
+    /// `dynamic_trace`.
+    pub dynamic_trace: Option<DynamicTrace>,
+    /// `dynamic_trace_probes`.
+    pub dynamic_trace_probes: Option<bool>,
+    /// `eager_check_io`.
+    pub eager_check_io: Option<bool>,
+    /// `multi_scheduling`.
+    pub multi_scheduling: Option<MultiSchedulingStatus>,
+    /// `outstanding_system_requests_limit`.
+    pub outstanding_system_requests_limit: Option<u64>,
+    /// `port_parallelism`.
+    pub port_parallelism: Option<bool>,
+    /// `scheduler_id` (current scheduler; value is per-call).
+    pub scheduler_id: Option<u64>,
+    /// `system_logger`.
+    pub system_logger: Option<SystemLogger>,
+    /// `threads`.
+    pub threads: Option<bool>,
+    /// `tolerant_timeofday`.
+    pub tolerant_timeofday: Option<bool>,
+    /// `trace_control_word`.
+    pub trace_control_word: Option<u64>,
+    /// `update_cpu_info`.
+    pub update_cpu_info: Option<bool>,
+    /// `halt_flush_timeout`: `None` = not queried; `Some(None)` = `infinity`.
+    pub halt_flush_timeout: Option<Option<u64>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -246,6 +339,13 @@ pub enum StatisticsValue {
     /// `None` = the BIF returned the atom `undefined` (tracking not enabled).
     /// `Some(vec)` = a list of per-scheduler samples.
     SchedulerWallTime(Option<Vec<SchedulerWallTime>>),
+    /// Microstate accounting data (`microstate_accounting`).
+    ///
+    /// OTP returns `[#{type => atom(), id => integer(), counters => #{...}}]`
+    /// or `undefined` when not enabled. The per-thread counter map shape is
+    /// rich; typed decoding is deferred to a consumer profile. Consumers can
+    /// decode the inner term with their preferred ETF map walker.
+    MicrostateAccounting(Option<rizer_etf::Term>),
 }
 
 // ---------------------------------------------------------------------------

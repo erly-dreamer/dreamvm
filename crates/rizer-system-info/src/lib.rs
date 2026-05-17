@@ -38,6 +38,7 @@ pub use keys::{
     NodeFilter, NodesInfoOptions, StatisticsKey, SystemFlag, SystemFlagPrevious, SystemInfoKey,
 };
 pub use types::{
-    BuildKind, EmuFlavor, MemorySnapshot, NodeInfo, NodeTypeInfo, SchedulerWallTime,
-    StatisticsValue, SystemInfo, SystemInfoValue, TimeOffset, TimeWarpMode,
+    BuildKind, DynamicTrace, EmuFlavor, MemorySnapshot, MultiSchedulingStatus, NodeInfo,
+    NodeTypeInfo, SchedulerWallTime, StatisticsValue, SystemInfo, SystemInfoValue, SystemLogger,
+    TimeOffset, TimeWarpMode,
 };

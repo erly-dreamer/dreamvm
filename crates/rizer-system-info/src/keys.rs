@@ -116,6 +116,95 @@ pub enum SystemInfoKey {
     DebugCompiled,
     /// `thread_pool_size` -- `non_neg_integer()`.
     ThreadPoolSize,
+
+    // ----- Widened keys (OTP-28 coverage) -----
+    /// `allocated_areas` -- `[tuple()]`. Decoded as `OpaqueTerm`; sub-shape
+    /// is allocator-specific and complex.
+    AllocatedAreas,
+    /// `allocator` -- `{Allocator, Version, Features, Settings}`. Decoded as
+    /// `OpaqueTerm`; nested proplist shape deferred.
+    Allocator,
+    /// `alloc_util_allocators` -- `[atom()]`.
+    AllocUtilAllocators,
+    /// `c_compiler_used` -- `{atom(), term()}`. Decoded as `OpaqueTerm`.
+    CCompilerUsed,
+    /// `check_io` -- `[_]`. Decoded as `OpaqueTerm`.
+    CheckIo,
+    /// `cpu_topology` -- nested topology term. Decoded as `OpaqueTerm`.
+    CpuTopology,
+    /// `cpu_quota` -- `pos_integer() | unknown`.
+    CpuQuota,
+    /// `delayed_node_table_gc` -- `infinity | non_neg_integer()`.
+    DelayedNodeTableGc,
+    /// `dist` -- `binary()`.
+    Dist,
+    /// `dist_buf_busy_limit` -- `non_neg_integer()`.
+    DistBufBusyLimit,
+    /// `dist_ctrl` -- `[{node(), port() | pid()}]`. Decoded as `OpaqueTerm`.
+    DistCtrl,
+    /// `dynamic_trace` -- `none | dtrace | systemtap`.
+    DynamicTrace,
+    /// `dynamic_trace_probes` -- `boolean()`.
+    DynamicTraceProbes,
+    /// `eager_check_io` -- `boolean()`.
+    EagerCheckIo,
+    /// `embedded_3pps` -- `#{included := [atom()], excluded := [atom()]}`.
+    /// Decoded as `OpaqueTerm`.
+    Embedded3pps,
+    /// `fullsweep_after` -- `{fullsweep_after, non_neg_integer()}`. Decoded as `OpaqueTerm`.
+    FullsweepAfter,
+    /// `garbage_collection` -- `garbage_collection_defaults()`. Decoded as `OpaqueTerm`.
+    GarbageCollection,
+    /// `halt_flush_timeout` -- `non_neg_integer() | infinity`.
+    HaltFlushTimeout,
+    /// `heap_type` -- `private`. Decoded as `OpaqueTerm`.
+    HeapType,
+    /// `info` -- `binary()`.
+    Info,
+    /// `loaded` -- `binary()`.
+    Loaded,
+    /// `max_heap_size` -- `{max_heap_size, MaxHeapSize}`. Decoded as `OpaqueTerm`.
+    MaxHeapSize,
+    /// `message_queue_data` -- `off_heap | on_heap`. Decoded as `OpaqueTerm`.
+    MessageQueueData,
+    /// `min_heap_size` -- `{min_heap_size, pos_integer()}`. Decoded as `OpaqueTerm`.
+    MinHeapSize,
+    /// `min_bin_vheap_size` -- `{min_bin_vheap_size, pos_integer()}`. Decoded as `OpaqueTerm`.
+    MinBinVheapSize,
+    /// `modified_timing_level` -- `integer() | undefined`. Decoded as `OpaqueTerm`.
+    ModifiedTimingLevel,
+    /// `multi_scheduling` -- `disabled | blocked | blocked_normal | enabled`.
+    MultiScheduling,
+    /// `multi_scheduling_blockers` -- `[pid()]`. Decoded as `OpaqueTerm`.
+    MultiSchedulingBlockers,
+    /// `normal_multi_scheduling_blockers` -- `[pid()]`. Decoded as `OpaqueTerm`.
+    NormalMultiSchedulingBlockers,
+    /// `os_monotonic_time_source` -- `[{atom(), term()}]`. Decoded as `OpaqueTerm`.
+    OsMonotonicTimeSource,
+    /// `os_system_time_source` -- `[{atom(), term()}]`. Decoded as `OpaqueTerm`.
+    OsSystemTimeSource,
+    /// `outstanding_system_requests_limit` -- `1..134217727`.
+    OutstandingSystemRequestsLimit,
+    /// `port_parallelism` -- `boolean()`.
+    PortParallelism,
+    /// `procs` -- `binary()`.
+    Procs,
+    /// `scheduler_bind_type` -- `scheduler_bind_type()`. Decoded as `OpaqueTerm`.
+    SchedulerBindType,
+    /// `scheduler_bindings` -- `tuple()`. Decoded as `OpaqueTerm`.
+    SchedulerBindings,
+    /// `scheduler_id` -- `pos_integer()` (the calling scheduler's ID).
+    SchedulerId,
+    /// `system_logger` -- `logger | undefined | pid()`.
+    SystemLogger,
+    /// `threads` -- `boolean()`.
+    Threads,
+    /// `tolerant_timeofday` -- `enabled | disabled`.
+    TolerantTimeofday,
+    /// `trace_control_word` -- `non_neg_integer()`.
+    TraceControlWord,
+    /// `update_cpu_info` -- `changed | unchanged`.
+    UpdateCpuInfo,
 }
 
 impl SystemInfoKey {
@@ -165,6 +254,48 @@ impl SystemInfoKey {
         Self::KernelPoll,
         Self::DebugCompiled,
         Self::ThreadPoolSize,
+        Self::AllocatedAreas,
+        Self::Allocator,
+        Self::AllocUtilAllocators,
+        Self::CCompilerUsed,
+        Self::CheckIo,
+        Self::CpuTopology,
+        Self::CpuQuota,
+        Self::DelayedNodeTableGc,
+        Self::Dist,
+        Self::DistBufBusyLimit,
+        Self::DistCtrl,
+        Self::DynamicTrace,
+        Self::DynamicTraceProbes,
+        Self::EagerCheckIo,
+        Self::Embedded3pps,
+        Self::FullsweepAfter,
+        Self::GarbageCollection,
+        Self::HaltFlushTimeout,
+        Self::HeapType,
+        Self::Info,
+        Self::Loaded,
+        Self::MaxHeapSize,
+        Self::MessageQueueData,
+        Self::MinHeapSize,
+        Self::MinBinVheapSize,
+        Self::ModifiedTimingLevel,
+        Self::MultiScheduling,
+        Self::MultiSchedulingBlockers,
+        Self::NormalMultiSchedulingBlockers,
+        Self::OsMonotonicTimeSource,
+        Self::OsSystemTimeSource,
+        Self::OutstandingSystemRequestsLimit,
+        Self::PortParallelism,
+        Self::Procs,
+        Self::SchedulerBindType,
+        Self::SchedulerBindings,
+        Self::SchedulerId,
+        Self::SystemLogger,
+        Self::Threads,
+        Self::TolerantTimeofday,
+        Self::TraceControlWord,
+        Self::UpdateCpuInfo,
     ];
 
     /// The atom name OTP expects for this key.
@@ -209,6 +340,48 @@ impl SystemInfoKey {
             Self::KernelPoll => "kernel_poll",
             Self::DebugCompiled => "debug_compiled",
             Self::ThreadPoolSize => "thread_pool_size",
+            Self::AllocatedAreas => "allocated_areas",
+            Self::Allocator => "allocator",
+            Self::AllocUtilAllocators => "alloc_util_allocators",
+            Self::CCompilerUsed => "c_compiler_used",
+            Self::CheckIo => "check_io",
+            Self::CpuTopology => "cpu_topology",
+            Self::CpuQuota => "cpu_quota",
+            Self::DelayedNodeTableGc => "delayed_node_table_gc",
+            Self::Dist => "dist",
+            Self::DistBufBusyLimit => "dist_buf_busy_limit",
+            Self::DistCtrl => "dist_ctrl",
+            Self::DynamicTrace => "dynamic_trace",
+            Self::DynamicTraceProbes => "dynamic_trace_probes",
+            Self::EagerCheckIo => "eager_check_io",
+            Self::Embedded3pps => "embedded_3pps",
+            Self::FullsweepAfter => "fullsweep_after",
+            Self::GarbageCollection => "garbage_collection",
+            Self::HaltFlushTimeout => "halt_flush_timeout",
+            Self::HeapType => "heap_type",
+            Self::Info => "info",
+            Self::Loaded => "loaded",
+            Self::MaxHeapSize => "max_heap_size",
+            Self::MessageQueueData => "message_queue_data",
+            Self::MinHeapSize => "min_heap_size",
+            Self::MinBinVheapSize => "min_bin_vheap_size",
+            Self::ModifiedTimingLevel => "modified_timing_level",
+            Self::MultiScheduling => "multi_scheduling",
+            Self::MultiSchedulingBlockers => "multi_scheduling_blockers",
+            Self::NormalMultiSchedulingBlockers => "normal_multi_scheduling_blockers",
+            Self::OsMonotonicTimeSource => "os_monotonic_time_source",
+            Self::OsSystemTimeSource => "os_system_time_source",
+            Self::OutstandingSystemRequestsLimit => "outstanding_system_requests_limit",
+            Self::PortParallelism => "port_parallelism",
+            Self::Procs => "procs",
+            Self::SchedulerBindType => "scheduler_bind_type",
+            Self::SchedulerBindings => "scheduler_bindings",
+            Self::SchedulerId => "scheduler_id",
+            Self::SystemLogger => "system_logger",
+            Self::Threads => "threads",
+            Self::TolerantTimeofday => "tolerant_timeofday",
+            Self::TraceControlWord => "trace_control_word",
+            Self::UpdateCpuInfo => "update_cpu_info",
         }
     }
 }
@@ -221,10 +394,6 @@ impl SystemInfoKey {
 ///
 /// Reference: `erts/preloaded/src/erlang.erl::statistics/1` spec,
 /// lines 9372-9432.
-///
-/// `microstate_accounting` is deliberately absent -- it is owned by
-/// `rizer-msacc-live`, which carries the windowed trigger-and-collect
-/// lifecycle that BIF needs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatisticsKey {
     /// `context_switches` -- `{non_neg_integer(), 0}`.
@@ -263,6 +432,12 @@ pub enum StatisticsKey {
     ActiveTasks,
     /// `active_tasks_all` -- `[non_neg_integer()]`.
     ActiveTasksAll,
+    /// `microstate_accounting` -- `[#{type => atom(), id => integer(), counters => #{...}}] | undefined`.
+    ///
+    /// The per-thread counter map shape is rich; the `StatisticsValue::MicrostateAccounting`
+    /// variant wraps the raw term. Consumers decode the inner term with their
+    /// preferred ETF map walker.
+    MicrostateAccounting,
 }
 
 impl StatisticsKey {
@@ -287,6 +462,7 @@ impl StatisticsKey {
             Self::WallClock => "wall_clock",
             Self::ActiveTasks => "active_tasks",
             Self::ActiveTasksAll => "active_tasks_all",
+            Self::MicrostateAccounting => "microstate_accounting",
         }
     }
 }

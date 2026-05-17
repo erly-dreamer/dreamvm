@@ -12,10 +12,11 @@ use rizer_etf::Term;
 use rizer_otp_harness::mock::atom_term;
 
 use rizer_system_info::{
-    BuildKind, EmuFlavor, MemoryType, NodeFilter, NodesInfoOptions, StatisticsKey, SystemFlag,
-    SystemInfoError, SystemInfoKey, TimeOffset, TimeWarpMode, parse_memory_one_reply,
-    parse_memory_reply, parse_nodes_reply, parse_nodes_with_info_reply, parse_statistics_reply,
-    parse_system_flag_reply, parse_system_info_reply,
+    BuildKind, DynamicTrace, EmuFlavor, MemoryType, MultiSchedulingStatus, NodeFilter,
+    NodesInfoOptions, StatisticsKey, SystemFlag, SystemInfoError, SystemInfoKey, TimeOffset,
+    TimeWarpMode, parse_memory_one_reply, parse_memory_reply, parse_nodes_reply,
+    parse_nodes_with_info_reply, parse_statistics_reply, parse_system_flag_reply,
+    parse_system_info_reply,
 };
 
 const SYSTEM_INFO: &str = "erlang:system_info";
@@ -459,6 +460,35 @@ fn statistics_scheduler_wall_time_list() {
 }
 
 // ---------------------------------------------------------------------------
+// statistics: wall_clock pair (F-0031)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn statistics_wall_clock_pair() {
+    // `erlang:statistics(wall_clock)` returns `{TotalWallclockTime, WallclockTimeSinceLastCall}`
+    // -- the same 2-tuple Pair shape as `runtime` and `context_switches`.
+    // WallClock had no decode test; Runtime used the same code path but the
+    // coverage did not extend to this key.
+    let reply = Term::Tuple(vec![uint(5_000), uint(1_200)]);
+    let val = parse_statistics_reply(reply, StatisticsKey::WallClock, STATISTICS).unwrap();
+    assert!(
+        matches!(val, rizer_system_info::StatisticsValue::Pair(5_000, 1_200)),
+        "expected Pair(5000, 1200), got {val:?}"
+    );
+}
+
+#[test]
+fn statistics_wall_clock_malformed() {
+    // Not a 2-tuple: decode must fail with DecodeKey.
+    let reply = uint(42);
+    let err = parse_statistics_reply(reply, StatisticsKey::WallClock, STATISTICS).unwrap_err();
+    assert!(
+        matches!(err, SystemInfoError::DecodeKey { .. }),
+        "expected DecodeKey on malformed WallClock reply, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // memory: proplist parsing
 // ---------------------------------------------------------------------------
 
@@ -817,4 +847,576 @@ fn system_flag_previous_malformed() {
     let flag = SystemFlag::BacktraceDepth(20);
     let err = parse_system_flag_reply(atom_term("not_an_int"), &flag, SYSTEM_FLAG).unwrap_err();
     assert!(matches!(err, SystemInfoError::DecodeKey { .. }));
+}
+
+// ---------------------------------------------------------------------------
+// system_info: widened keys -- OpaqueTerm pass-through
+// ---------------------------------------------------------------------------
+
+#[test]
+fn system_info_allocated_areas_opaque() {
+    let reply = Term::List {
+        elements: vec![Term::Tuple(vec![atom_term("sys_misc"), uint(1024)])],
+        tail: Box::new(Term::Nil),
+    };
+    let val =
+        parse_system_info_reply(reply.clone(), SystemInfoKey::AllocatedAreas, SYSTEM_INFO).unwrap();
+    assert!(
+        matches!(&val, rizer_system_info::SystemInfoValue::OpaqueTerm(t) if *t == reply),
+        "{val:?}"
+    );
+}
+
+#[test]
+fn system_info_cpu_topology_opaque() {
+    // cpu_topology returns a complex nested term; verify it passes through as OpaqueTerm.
+    let reply = atom_term("undefined");
+    let val =
+        parse_system_info_reply(reply.clone(), SystemInfoKey::CpuTopology, SYSTEM_INFO).unwrap();
+    assert!(
+        matches!(&val, rizer_system_info::SystemInfoValue::OpaqueTerm(t) if *t == reply),
+        "{val:?}"
+    );
+}
+
+#[test]
+fn system_info_dist_opaque() {
+    let reply = Term::Binary(b"dist_state".to_vec());
+    let val = parse_system_info_reply(reply.clone(), SystemInfoKey::Dist, SYSTEM_INFO).unwrap();
+    assert!(
+        matches!(&val, rizer_system_info::SystemInfoValue::OpaqueTerm(t) if *t == reply),
+        "{val:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// system_info: widened keys -- cpu_quota (pos_integer() | unknown)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn system_info_cpu_quota_known() {
+    let val = parse_system_info_reply(uint(4), SystemInfoKey::CpuQuota, SYSTEM_INFO).unwrap();
+    assert!(
+        matches!(val, rizer_system_info::SystemInfoValue::CpuQuota(Some(4))),
+        "{val:?}"
+    );
+}
+
+#[test]
+fn system_info_cpu_quota_unknown() {
+    let val = parse_system_info_reply(
+        atom_term("unknown"),
+        SystemInfoKey::CpuQuota,
+        SYSTEM_INFO,
+    )
+    .unwrap();
+    assert!(
+        matches!(val, rizer_system_info::SystemInfoValue::CpuQuota(None)),
+        "{val:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// system_info: widened keys -- delayed_node_table_gc (infinity | non_neg_integer())
+// ---------------------------------------------------------------------------
+
+#[test]
+fn system_info_delayed_node_table_gc_integer() {
+    let val =
+        parse_system_info_reply(uint(10), SystemInfoKey::DelayedNodeTableGc, SYSTEM_INFO).unwrap();
+    assert!(
+        matches!(
+            val,
+            rizer_system_info::SystemInfoValue::DelayedNodeTableGc(Some(10))
+        ),
+        "{val:?}"
+    );
+}
+
+#[test]
+fn system_info_delayed_node_table_gc_infinity() {
+    let val = parse_system_info_reply(
+        atom_term("infinity"),
+        SystemInfoKey::DelayedNodeTableGc,
+        SYSTEM_INFO,
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            val,
+            rizer_system_info::SystemInfoValue::DelayedNodeTableGc(None)
+        ),
+        "{val:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// system_info: widened keys -- dist_buf_busy_limit (non_neg_integer())
+// ---------------------------------------------------------------------------
+
+#[test]
+fn system_info_dist_buf_busy_limit() {
+    let val =
+        parse_system_info_reply(uint(1024), SystemInfoKey::DistBufBusyLimit, SYSTEM_INFO).unwrap();
+    assert!(
+        matches!(
+            val,
+            rizer_system_info::SystemInfoValue::UnsignedInteger(1024)
+        ),
+        "{val:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// system_info: widened keys -- dynamic_trace (none | dtrace | systemtap)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn system_info_dynamic_trace_none() {
+    let val =
+        parse_system_info_reply(atom_term("none"), SystemInfoKey::DynamicTrace, SYSTEM_INFO)
+            .unwrap();
+    assert!(
+        matches!(
+            val,
+            rizer_system_info::SystemInfoValue::DynamicTrace(DynamicTrace::None)
+        ),
+        "{val:?}"
+    );
+}
+
+#[test]
+fn system_info_dynamic_trace_dtrace() {
+    let val =
+        parse_system_info_reply(atom_term("dtrace"), SystemInfoKey::DynamicTrace, SYSTEM_INFO)
+            .unwrap();
+    assert!(
+        matches!(
+            val,
+            rizer_system_info::SystemInfoValue::DynamicTrace(DynamicTrace::DTrace)
+        ),
+        "{val:?}"
+    );
+}
+
+#[test]
+fn system_info_dynamic_trace_systemtap() {
+    let val = parse_system_info_reply(
+        atom_term("systemtap"),
+        SystemInfoKey::DynamicTrace,
+        SYSTEM_INFO,
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            val,
+            rizer_system_info::SystemInfoValue::DynamicTrace(DynamicTrace::SystemTap)
+        ),
+        "{val:?}"
+    );
+}
+
+#[test]
+fn system_info_dynamic_trace_malformed() {
+    let err = parse_system_info_reply(
+        atom_term("bpftrace"),
+        SystemInfoKey::DynamicTrace,
+        SYSTEM_INFO,
+    )
+    .unwrap_err();
+    assert!(matches!(err, SystemInfoError::DecodeKey { .. }));
+}
+
+// ---------------------------------------------------------------------------
+// system_info: widened keys -- simple booleans
+// ---------------------------------------------------------------------------
+
+#[test]
+fn system_info_dynamic_trace_probes_true() {
+    let val = parse_system_info_reply(
+        atom_term("true"),
+        SystemInfoKey::DynamicTraceProbes,
+        SYSTEM_INFO,
+    )
+    .unwrap();
+    assert!(
+        matches!(val, rizer_system_info::SystemInfoValue::Boolean(true)),
+        "{val:?}"
+    );
+}
+
+#[test]
+fn system_info_eager_check_io_false() {
+    let val = parse_system_info_reply(
+        atom_term("false"),
+        SystemInfoKey::EagerCheckIo,
+        SYSTEM_INFO,
+    )
+    .unwrap();
+    assert!(
+        matches!(val, rizer_system_info::SystemInfoValue::Boolean(false)),
+        "{val:?}"
+    );
+}
+
+#[test]
+fn system_info_port_parallelism_true() {
+    let val = parse_system_info_reply(
+        atom_term("true"),
+        SystemInfoKey::PortParallelism,
+        SYSTEM_INFO,
+    )
+    .unwrap();
+    assert!(
+        matches!(val, rizer_system_info::SystemInfoValue::Boolean(true)),
+        "{val:?}"
+    );
+}
+
+#[test]
+fn system_info_threads_true() {
+    let val =
+        parse_system_info_reply(atom_term("true"), SystemInfoKey::Threads, SYSTEM_INFO).unwrap();
+    assert!(
+        matches!(val, rizer_system_info::SystemInfoValue::Boolean(true)),
+        "{val:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// system_info: widened keys -- halt_flush_timeout (non_neg_integer() | infinity)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn system_info_halt_flush_timeout_integer() {
+    let val =
+        parse_system_info_reply(uint(5000), SystemInfoKey::HaltFlushTimeout, SYSTEM_INFO).unwrap();
+    assert!(
+        matches!(
+            val,
+            rizer_system_info::SystemInfoValue::HaltFlushTimeout(Some(5000))
+        ),
+        "{val:?}"
+    );
+}
+
+#[test]
+fn system_info_halt_flush_timeout_infinity() {
+    let val = parse_system_info_reply(
+        atom_term("infinity"),
+        SystemInfoKey::HaltFlushTimeout,
+        SYSTEM_INFO,
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            val,
+            rizer_system_info::SystemInfoValue::HaltFlushTimeout(None)
+        ),
+        "{val:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// system_info: widened keys -- multi_scheduling
+// ---------------------------------------------------------------------------
+
+#[test]
+fn system_info_multi_scheduling_enabled() {
+    let val = parse_system_info_reply(
+        atom_term("enabled"),
+        SystemInfoKey::MultiScheduling,
+        SYSTEM_INFO,
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            val,
+            rizer_system_info::SystemInfoValue::MultiScheduling(MultiSchedulingStatus::Enabled)
+        ),
+        "{val:?}"
+    );
+}
+
+#[test]
+fn system_info_multi_scheduling_blocked() {
+    let val = parse_system_info_reply(
+        atom_term("blocked"),
+        SystemInfoKey::MultiScheduling,
+        SYSTEM_INFO,
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            val,
+            rizer_system_info::SystemInfoValue::MultiScheduling(MultiSchedulingStatus::Blocked)
+        ),
+        "{val:?}"
+    );
+}
+
+#[test]
+fn system_info_multi_scheduling_blocked_normal() {
+    let val = parse_system_info_reply(
+        atom_term("blocked_normal"),
+        SystemInfoKey::MultiScheduling,
+        SYSTEM_INFO,
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            val,
+            rizer_system_info::SystemInfoValue::MultiScheduling(
+                MultiSchedulingStatus::BlockedNormal
+            )
+        ),
+        "{val:?}"
+    );
+}
+
+#[test]
+fn system_info_multi_scheduling_disabled() {
+    let val = parse_system_info_reply(
+        atom_term("disabled"),
+        SystemInfoKey::MultiScheduling,
+        SYSTEM_INFO,
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            val,
+            rizer_system_info::SystemInfoValue::MultiScheduling(MultiSchedulingStatus::Disabled)
+        ),
+        "{val:?}"
+    );
+}
+
+#[test]
+fn system_info_multi_scheduling_malformed() {
+    let err = parse_system_info_reply(
+        atom_term("supercharged"),
+        SystemInfoKey::MultiScheduling,
+        SYSTEM_INFO,
+    )
+    .unwrap_err();
+    assert!(matches!(err, SystemInfoError::DecodeKey { .. }));
+}
+
+// ---------------------------------------------------------------------------
+// system_info: widened keys -- outstanding_system_requests_limit / scheduler_id / trace_control_word
+// ---------------------------------------------------------------------------
+
+#[test]
+fn system_info_outstanding_system_requests_limit_integer() {
+    let val = parse_system_info_reply(
+        uint(65536),
+        SystemInfoKey::OutstandingSystemRequestsLimit,
+        SYSTEM_INFO,
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            val,
+            rizer_system_info::SystemInfoValue::UnsignedInteger(65536)
+        ),
+        "{val:?}"
+    );
+}
+
+#[test]
+fn system_info_scheduler_id_integer() {
+    let val =
+        parse_system_info_reply(uint(3), SystemInfoKey::SchedulerId, SYSTEM_INFO).unwrap();
+    assert!(
+        matches!(val, rizer_system_info::SystemInfoValue::UnsignedInteger(3)),
+        "{val:?}"
+    );
+}
+
+#[test]
+fn system_info_trace_control_word_integer() {
+    let val =
+        parse_system_info_reply(uint(0), SystemInfoKey::TraceControlWord, SYSTEM_INFO).unwrap();
+    assert!(
+        matches!(val, rizer_system_info::SystemInfoValue::UnsignedInteger(0)),
+        "{val:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// system_info: widened keys -- system_logger
+// ---------------------------------------------------------------------------
+
+#[test]
+fn system_info_system_logger_logger_atom() {
+    let val = parse_system_info_reply(
+        atom_term("logger"),
+        SystemInfoKey::SystemLogger,
+        SYSTEM_INFO,
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            val,
+            rizer_system_info::SystemInfoValue::SystemLogger(rizer_system_info::SystemLogger::Logger)
+        ),
+        "{val:?}"
+    );
+}
+
+#[test]
+fn system_info_system_logger_undefined() {
+    let val = parse_system_info_reply(
+        atom_term("undefined"),
+        SystemInfoKey::SystemLogger,
+        SYSTEM_INFO,
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            val,
+            rizer_system_info::SystemInfoValue::SystemLogger(
+                rizer_system_info::SystemLogger::Undefined
+            )
+        ),
+        "{val:?}"
+    );
+}
+
+#[test]
+fn system_info_system_logger_malformed() {
+    let err = parse_system_info_reply(
+        uint(42),
+        SystemInfoKey::SystemLogger,
+        SYSTEM_INFO,
+    )
+    .unwrap_err();
+    assert!(matches!(err, SystemInfoError::DecodeKey { .. }));
+}
+
+// ---------------------------------------------------------------------------
+// system_info: widened keys -- tolerant_timeofday / update_cpu_info
+// ---------------------------------------------------------------------------
+
+#[test]
+fn system_info_tolerant_timeofday_enabled() {
+    let val = parse_system_info_reply(
+        atom_term("enabled"),
+        SystemInfoKey::TolerantTimeofday,
+        SYSTEM_INFO,
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            val,
+            rizer_system_info::SystemInfoValue::TolerantTimeofday(true)
+        ),
+        "{val:?}"
+    );
+}
+
+#[test]
+fn system_info_tolerant_timeofday_disabled() {
+    let val = parse_system_info_reply(
+        atom_term("disabled"),
+        SystemInfoKey::TolerantTimeofday,
+        SYSTEM_INFO,
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            val,
+            rizer_system_info::SystemInfoValue::TolerantTimeofday(false)
+        ),
+        "{val:?}"
+    );
+}
+
+#[test]
+fn system_info_tolerant_timeofday_malformed() {
+    let err = parse_system_info_reply(
+        atom_term("maybe"),
+        SystemInfoKey::TolerantTimeofday,
+        SYSTEM_INFO,
+    )
+    .unwrap_err();
+    assert!(matches!(err, SystemInfoError::DecodeKey { .. }));
+}
+
+#[test]
+fn system_info_update_cpu_info_changed() {
+    let val = parse_system_info_reply(
+        atom_term("changed"),
+        SystemInfoKey::UpdateCpuInfo,
+        SYSTEM_INFO,
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            val,
+            rizer_system_info::SystemInfoValue::UpdateCpuInfo(true)
+        ),
+        "{val:?}"
+    );
+}
+
+#[test]
+fn system_info_update_cpu_info_unchanged() {
+    let val = parse_system_info_reply(
+        atom_term("unchanged"),
+        SystemInfoKey::UpdateCpuInfo,
+        SYSTEM_INFO,
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            val,
+            rizer_system_info::SystemInfoValue::UpdateCpuInfo(false)
+        ),
+        "{val:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// statistics: microstate_accounting
+// ---------------------------------------------------------------------------
+
+#[test]
+fn statistics_microstate_accounting_undefined() {
+    let val = parse_statistics_reply(
+        atom_term("undefined"),
+        StatisticsKey::MicrostateAccounting,
+        STATISTICS,
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            val,
+            rizer_system_info::StatisticsValue::MicrostateAccounting(None)
+        ),
+        "{val:?}"
+    );
+}
+
+#[test]
+fn statistics_microstate_accounting_list_of_maps_passthrough() {
+    // Build a minimal `[#{type => scheduler, id => 1, counters => #{}}]`.
+    let counters_map = Term::Map(vec![]);
+    let thread_map = Term::Map(vec![
+        (atom_term("type"), atom_term("scheduler")),
+        (atom_term("id"), uint(1)),
+        (atom_term("counters"), counters_map),
+    ]);
+    let reply = Term::List {
+        elements: vec![thread_map.clone()],
+        tail: Box::new(Term::Nil),
+    };
+    let val = parse_statistics_reply(reply.clone(), StatisticsKey::MicrostateAccounting, STATISTICS)
+        .unwrap();
+    match val {
+        rizer_system_info::StatisticsValue::MicrostateAccounting(Some(inner)) => {
+            assert_eq!(inner, reply);
+        }
+        other => panic!("expected MicrostateAccounting(Some(_)), got {other:?}"),
+    }
 }

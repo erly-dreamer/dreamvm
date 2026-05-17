@@ -18,8 +18,9 @@ use crate::keys::{
 };
 use crate::keys::{MultiSchedulingState, SystemFlagPrevious};
 use crate::types::{
-    BuildKind, EmuFlavor, MemorySnapshot, NodeInfo, NodeTypeInfo, SchedulerWallTime,
-    StatisticsValue, SystemInfo, SystemInfoValue, TimeOffset, TimeWarpMode,
+    BuildKind, DynamicTrace, EmuFlavor, MemorySnapshot, MultiSchedulingStatus, NodeInfo,
+    NodeTypeInfo, SchedulerWallTime, StatisticsValue, SystemInfo, SystemInfoValue, SystemLogger,
+    TimeOffset, TimeWarpMode,
 };
 
 // ---------------------------------------------------------------------------
@@ -165,6 +166,183 @@ pub fn parse_system_info_reply(
                 sizes.push(expect_nonneg_integer(e, ErrorKey::SystemInfo(key), call)?);
             }
             Ok(SystemInfoValue::HeapSizes(sizes))
+        }
+
+        // ----- Widened keys -----
+
+        // OpaqueTerm: complex sub-shapes deferred to consumer-side decoders.
+        SystemInfoKey::AllocatedAreas
+        | SystemInfoKey::Allocator
+        | SystemInfoKey::CCompilerUsed
+        | SystemInfoKey::CheckIo
+        | SystemInfoKey::CpuTopology
+        | SystemInfoKey::DistCtrl
+        | SystemInfoKey::Embedded3pps
+        | SystemInfoKey::FullsweepAfter
+        | SystemInfoKey::GarbageCollection
+        | SystemInfoKey::HeapType
+        | SystemInfoKey::MaxHeapSize
+        | SystemInfoKey::MessageQueueData
+        | SystemInfoKey::MinHeapSize
+        | SystemInfoKey::MinBinVheapSize
+        | SystemInfoKey::ModifiedTimingLevel
+        | SystemInfoKey::MultiSchedulingBlockers
+        | SystemInfoKey::NormalMultiSchedulingBlockers
+        | SystemInfoKey::OsMonotonicTimeSource
+        | SystemInfoKey::OsSystemTimeSource
+        | SystemInfoKey::SchedulerBindType
+        | SystemInfoKey::SchedulerBindings => Ok(SystemInfoValue::OpaqueTerm(term)),
+
+        // alloc_util_allocators: list of atoms -- pass through as opaque since
+        // the list element type is arbitrary atom and no typed list shape exists yet.
+        SystemInfoKey::AllocUtilAllocators => Ok(SystemInfoValue::OpaqueTerm(term)),
+
+        // Binary blobs
+        SystemInfoKey::Dist
+        | SystemInfoKey::Info
+        | SystemInfoKey::Loaded
+        | SystemInfoKey::Procs => Ok(SystemInfoValue::OpaqueTerm(term)),
+
+        // cpu_quota: pos_integer() | unknown
+        SystemInfoKey::CpuQuota => match &term {
+            Term::Atom(a) if a.as_str() == "unknown" => Ok(SystemInfoValue::CpuQuota(None)),
+            _ => {
+                let n = expect_nonneg_integer(&term, ErrorKey::SystemInfo(key), call)?;
+                Ok(SystemInfoValue::CpuQuota(Some(n as u32)))
+            }
+        },
+
+        // delayed_node_table_gc: infinity | non_neg_integer()
+        SystemInfoKey::DelayedNodeTableGc => match &term {
+            Term::Atom(a) if a.as_str() == "infinity" => {
+                Ok(SystemInfoValue::DelayedNodeTableGc(None))
+            }
+            _ => {
+                let n = expect_nonneg_integer(&term, ErrorKey::SystemInfo(key), call)?;
+                Ok(SystemInfoValue::DelayedNodeTableGc(Some(n)))
+            }
+        },
+
+        // dist_buf_busy_limit: non_neg_integer()
+        SystemInfoKey::DistBufBusyLimit => {
+            let n = expect_nonneg_integer(&term, ErrorKey::SystemInfo(key), call)?;
+            Ok(SystemInfoValue::UnsignedInteger(n))
+        }
+
+        // dynamic_trace: none | dtrace | systemtap
+        SystemInfoKey::DynamicTrace => {
+            let a = expect_atom_str(&term, ErrorKey::SystemInfo(key), call)?;
+            let dt = match a {
+                "none" => DynamicTrace::None,
+                "dtrace" => DynamicTrace::DTrace,
+                "systemtap" => DynamicTrace::SystemTap,
+                other => {
+                    return Err(SystemInfoError::DecodeKey {
+                        call,
+                        key: ErrorKey::SystemInfo(key),
+                        got: TermDescription::Atom(other.to_owned()),
+                    });
+                }
+            };
+            Ok(SystemInfoValue::DynamicTrace(dt))
+        }
+
+        // dynamic_trace_probes / eager_check_io / port_parallelism / threads
+        SystemInfoKey::DynamicTraceProbes
+        | SystemInfoKey::EagerCheckIo
+        | SystemInfoKey::PortParallelism
+        | SystemInfoKey::Threads => {
+            let b = expect_bool(&term, ErrorKey::SystemInfo(key), call)?;
+            Ok(SystemInfoValue::Boolean(b))
+        }
+
+        // halt_flush_timeout: non_neg_integer() | infinity
+        SystemInfoKey::HaltFlushTimeout => match &term {
+            Term::Atom(a) if a.as_str() == "infinity" => {
+                Ok(SystemInfoValue::HaltFlushTimeout(None))
+            }
+            _ => {
+                let n = expect_nonneg_integer(&term, ErrorKey::SystemInfo(key), call)?;
+                Ok(SystemInfoValue::HaltFlushTimeout(Some(n)))
+            }
+        },
+
+        // multi_scheduling: disabled | blocked | blocked_normal | enabled
+        SystemInfoKey::MultiScheduling => {
+            let a = expect_atom_str(&term, ErrorKey::SystemInfo(key), call)?;
+            let ms = match a {
+                "disabled" => MultiSchedulingStatus::Disabled,
+                "blocked" => MultiSchedulingStatus::Blocked,
+                "blocked_normal" => MultiSchedulingStatus::BlockedNormal,
+                "enabled" => MultiSchedulingStatus::Enabled,
+                other => {
+                    return Err(SystemInfoError::DecodeKey {
+                        call,
+                        key: ErrorKey::SystemInfo(key),
+                        got: TermDescription::Atom(other.to_owned()),
+                    });
+                }
+            };
+            Ok(SystemInfoValue::MultiScheduling(ms))
+        }
+
+        // outstanding_system_requests_limit / scheduler_id / trace_control_word
+        SystemInfoKey::OutstandingSystemRequestsLimit
+        | SystemInfoKey::SchedulerId
+        | SystemInfoKey::TraceControlWord => {
+            let n = expect_nonneg_integer(&term, ErrorKey::SystemInfo(key), call)?;
+            Ok(SystemInfoValue::UnsignedInteger(n))
+        }
+
+        // system_logger: logger | undefined | pid()
+        SystemInfoKey::SystemLogger => {
+            let sl = match &term {
+                Term::Atom(a) if a.as_str() == "logger" => SystemLogger::Logger,
+                Term::Atom(a) if a.as_str() == "undefined" => SystemLogger::Undefined,
+                Term::Pid(p) => SystemLogger::Pid(p.clone()),
+                other => {
+                    return Err(SystemInfoError::DecodeKey {
+                        call,
+                        key: ErrorKey::SystemInfo(key),
+                        got: describe_term(other),
+                    });
+                }
+            };
+            Ok(SystemInfoValue::SystemLogger(sl))
+        }
+
+        // tolerant_timeofday: enabled | disabled
+        SystemInfoKey::TolerantTimeofday => {
+            let a = expect_atom_str(&term, ErrorKey::SystemInfo(key), call)?;
+            let enabled = match a {
+                "enabled" => true,
+                "disabled" => false,
+                other => {
+                    return Err(SystemInfoError::DecodeKey {
+                        call,
+                        key: ErrorKey::SystemInfo(key),
+                        got: TermDescription::Atom(other.to_owned()),
+                    });
+                }
+            };
+            Ok(SystemInfoValue::TolerantTimeofday(enabled))
+        }
+
+        // update_cpu_info: changed | unchanged
+        SystemInfoKey::UpdateCpuInfo => {
+            let a = expect_atom_str(&term, ErrorKey::SystemInfo(key), call)?;
+            let changed = match a {
+                "changed" => true,
+                "unchanged" => false,
+                other => {
+                    return Err(SystemInfoError::DecodeKey {
+                        call,
+                        key: ErrorKey::SystemInfo(key),
+                        got: TermDescription::Atom(other.to_owned()),
+                    });
+                }
+            };
+            Ok(SystemInfoValue::UpdateCpuInfo(changed))
         }
     }
 }
@@ -388,6 +566,120 @@ pub fn apply_system_info_value(info: &mut SystemInfo, key: SystemInfoKey, val: S
                 info.thread_pool_size = Some(n);
             }
         }
+
+        // Widened keys -- typed fields where possible, ignored if value shape mismatch.
+        SystemInfoKey::CpuQuota => {
+            if let SystemInfoValue::CpuQuota(v) = val {
+                info.cpu_quota = Some(v);
+            }
+        }
+        SystemInfoKey::DelayedNodeTableGc => {
+            if let SystemInfoValue::DelayedNodeTableGc(v) = val {
+                info.delayed_node_table_gc = Some(v);
+            }
+        }
+        SystemInfoKey::DistBufBusyLimit => {
+            if let SystemInfoValue::UnsignedInteger(n) = val {
+                info.dist_buf_busy_limit = Some(n);
+            }
+        }
+        SystemInfoKey::DynamicTrace => {
+            if let SystemInfoValue::DynamicTrace(dt) = val {
+                info.dynamic_trace = Some(dt);
+            }
+        }
+        SystemInfoKey::DynamicTraceProbes => {
+            if let SystemInfoValue::Boolean(b) = val {
+                info.dynamic_trace_probes = Some(b);
+            }
+        }
+        SystemInfoKey::EagerCheckIo => {
+            if let SystemInfoValue::Boolean(b) = val {
+                info.eager_check_io = Some(b);
+            }
+        }
+        SystemInfoKey::HaltFlushTimeout => {
+            if let SystemInfoValue::HaltFlushTimeout(v) = val {
+                info.halt_flush_timeout = Some(v);
+            }
+        }
+        SystemInfoKey::MultiScheduling => {
+            if let SystemInfoValue::MultiScheduling(ms) = val {
+                info.multi_scheduling = Some(ms);
+            }
+        }
+        SystemInfoKey::OutstandingSystemRequestsLimit => {
+            if let SystemInfoValue::UnsignedInteger(n) = val {
+                info.outstanding_system_requests_limit = Some(n);
+            }
+        }
+        SystemInfoKey::PortParallelism => {
+            if let SystemInfoValue::Boolean(b) = val {
+                info.port_parallelism = Some(b);
+            }
+        }
+        SystemInfoKey::SchedulerId => {
+            if let SystemInfoValue::UnsignedInteger(n) = val {
+                info.scheduler_id = Some(n);
+            }
+        }
+        SystemInfoKey::SystemLogger => {
+            if let SystemInfoValue::SystemLogger(sl) = val {
+                info.system_logger = Some(sl);
+            }
+        }
+        SystemInfoKey::Threads => {
+            if let SystemInfoValue::Boolean(b) = val {
+                info.threads = Some(b);
+            }
+        }
+        SystemInfoKey::TolerantTimeofday => {
+            if let SystemInfoValue::TolerantTimeofday(b) = val {
+                info.tolerant_timeofday = Some(b);
+            }
+        }
+        SystemInfoKey::TraceControlWord => {
+            if let SystemInfoValue::UnsignedInteger(n) = val {
+                info.trace_control_word = Some(n);
+            }
+        }
+        SystemInfoKey::UpdateCpuInfo => {
+            if let SystemInfoValue::UpdateCpuInfo(b) = val {
+                info.update_cpu_info = Some(b);
+            }
+        }
+
+        // OpaqueTerm keys: no typed field in SystemInfo; value is available
+        // from the per-key parse_system_info_reply result directly.
+        SystemInfoKey::AllocatedAreas
+        | SystemInfoKey::Allocator
+        | SystemInfoKey::AllocUtilAllocators
+        | SystemInfoKey::CCompilerUsed
+        | SystemInfoKey::CheckIo
+        | SystemInfoKey::CpuTopology
+        | SystemInfoKey::Dist
+        | SystemInfoKey::DistCtrl
+        | SystemInfoKey::Embedded3pps
+        | SystemInfoKey::FullsweepAfter
+        | SystemInfoKey::GarbageCollection
+        | SystemInfoKey::HeapType
+        | SystemInfoKey::Info
+        | SystemInfoKey::Loaded
+        | SystemInfoKey::MaxHeapSize
+        | SystemInfoKey::MessageQueueData
+        | SystemInfoKey::MinHeapSize
+        | SystemInfoKey::MinBinVheapSize
+        | SystemInfoKey::ModifiedTimingLevel
+        | SystemInfoKey::MultiSchedulingBlockers
+        | SystemInfoKey::NormalMultiSchedulingBlockers
+        | SystemInfoKey::OsMonotonicTimeSource
+        | SystemInfoKey::OsSystemTimeSource
+        | SystemInfoKey::Procs
+        | SystemInfoKey::SchedulerBindType
+        | SystemInfoKey::SchedulerBindings => {
+            // OpaqueTerm keys are not projected into SystemInfo fields.
+            // Access the value directly from parse_system_info_reply.
+        }
     }
 }
 
@@ -479,6 +771,14 @@ pub fn parse_statistics_reply(
                 }
                 Ok(StatisticsValue::SchedulerWallTime(Some(v)))
             }
+        },
+
+        // microstate_accounting: [#{type => atom(), id => integer(), counters => #{...}}] | undefined
+        StatisticsKey::MicrostateAccounting => match &term {
+            Term::Atom(a) if a.as_str() == "undefined" => {
+                Ok(StatisticsValue::MicrostateAccounting(None))
+            }
+            _ => Ok(StatisticsValue::MicrostateAccounting(Some(term))),
         },
     }
 }
