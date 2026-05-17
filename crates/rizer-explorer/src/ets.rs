@@ -7,8 +7,7 @@ use std::io::Write;
 use rizer_cluster::{
     Session,
     ets::{
-        EtsInfo, EtsInfoKey, EtsInfoKeys, EtsProtection, EtsTableId, EtsTableRef, EtsType,
-        EtsWriteConcurrency,
+        EtsInfo, EtsInfoKey, EtsInfoKeys, EtsProtection, EtsTableId, EtsType, EtsWriteConcurrency,
     },
 };
 use rizer_erldist_blocking::DistConnection;
@@ -70,7 +69,7 @@ pub fn run_info(args: &EtsInfoArgs, stdout: &mut dyn Write, stderr: &mut dyn Wri
     })
 }
 
-fn resolve_table_ref(s: &str, node: &str, peer_creation: u32) -> Result<EtsTableRef, CliError> {
+fn resolve_table_ref(s: &str, node: &str, peer_creation: u32) -> Result<EtsTableId, CliError> {
     if s.starts_with("#Ref<") {
         // Bind the parsed ref to the negotiated peer creation. ets:info/2
         // looks up the table by the reference's full identity (node atom +
@@ -79,10 +78,10 @@ fn resolve_table_ref(s: &str, node: &str, peer_creation: u32) -> Result<EtsTable
         // (mirroring how parse_pid threads peer_creation in process.rs).
         let node_atom = str_to_atom(node)?;
         let r = crate::parse::parse_ref(s, node_atom, peer_creation)?;
-        Ok(EtsTableRef::Reference(r))
+        Ok(EtsTableId::Reference(r))
     } else {
         let atom = str_to_atom(s)?;
-        Ok(EtsTableRef::Name(atom))
+        Ok(EtsTableId::Name(atom))
     }
 }
 
