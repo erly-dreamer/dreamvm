@@ -570,6 +570,45 @@ fn flat_map_resolves_key_value_pairs() {
 }
 
 // ---------------------------------------------------------------------------
+// Non-tuple keys: IncompleteMap
+// ---------------------------------------------------------------------------
+
+#[test]
+fn flat_map_with_unresolved_keys_surfaces_incomplete_map() {
+    // Mf<size>:H<addr>:values -- but the keys pointer (H300) points at
+    // an address with no registered entry. The previous behaviour
+    // coerced this into a one-element map keyed on `Unresolved`; we
+    // now surface `IncompleteMap` so consumers can distinguish a
+    // dump-truncation marker from a real `(key, value)` layout.
+    //
+    // Mirrors OTP's `crashdump_viewer.erl::parse_heap_term/4` for the
+    // `"Mf"` tag (lines 2934-2946), which guards on `is_tuple(Keys)`
+    // and propagates the non-tuple value verbatim.
+    let body = concat!("=proc_heap:<0.1.0>\n", "100:Mf2:H300:I1,I2\n");
+    let bytes = build_dump(body);
+    let mut cd = from_bytes(&bytes).expect("dump should parse");
+    cd.load_all_terms();
+    let resolver = HeapResolver::new(&cd);
+
+    let result = resolver
+        .resolve_at(0x100)
+        .expect("0x100 should be registered");
+    match &result {
+        ResolvedTerm::IncompleteMap { keys, values } => {
+            assert!(
+                matches!(**keys, ResolvedTerm::Unresolved { addr: 0x300 }),
+                "expected Unresolved(0x300) keys, got: {:?}",
+                keys
+            );
+            assert_eq!(values.len(), 2, "expected 2 partial values");
+            assert_eq!(values[0], ResolvedTerm::SmallInt(1));
+            assert_eq!(values[1], ResolvedTerm::SmallInt(2));
+        }
+        other => panic!("expected IncompleteMap, got: {:?}", other),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Happy-path: ExternalPid
 // ---------------------------------------------------------------------------
 

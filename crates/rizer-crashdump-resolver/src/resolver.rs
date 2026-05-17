@@ -381,22 +381,36 @@ impl<'cd, 'a> HeapResolver<'cd, 'a> {
         match map_data {
             MapData::Flat { keys, values, .. } => {
                 // keys is a TermValue. OTP always emits it as a heap pointer
-                // (H<addr>) pointing to a tuple of the actual keys; occasionally
-                // it may be an inline tuple. After resolution, extract the
-                // individual keys from the resolved tuple, then pair with values.
+                // (H<addr>) pointing to a tuple of the actual keys;
+                // occasionally it may be an inline tuple. After resolution,
+                // extract the individual keys from the resolved tuple, then
+                // pair with values.
+                //
+                // If the key term resolved to something other than a tuple
+                // (Unresolved, DepthCut, or any other shape), OTP's
+                // `crashdump_viewer.erl::parse_heap_term/4` guards on
+                // `is_tuple(Keys)` (lines 2934-2946) and surfaces the
+                // non-tuple value verbatim instead of constructing a map.
+                // Mirror that: produce `IncompleteMap` instead of
+                // fabricating a one-element map keyed on the degenerate
+                // value -- the latter coerces a truncation marker into a
+                // "this is the layout" claim and loses the truncation
+                // signal.
                 let resolved_key_term = self.resolve_term(keys, visited, depth);
-                let resolved_keys: Vec<ResolvedTerm> = match resolved_key_term {
-                    ResolvedTerm::Tuple(elems) => elems,
-                    // If the key term resolved to something other than a tuple,
-                    // treat it as a single key (degenerate case).
-                    single => vec![single],
-                };
                 let resolved_values: Vec<_> = values
                     .iter()
                     .map(|v| self.resolve_term(v, visited, depth))
                     .collect();
-                let pairs: Vec<_> = resolved_keys.into_iter().zip(resolved_values).collect();
-                ResolvedTerm::Map(pairs)
+                match resolved_key_term {
+                    ResolvedTerm::Tuple(elems) => {
+                        let pairs: Vec<_> = elems.into_iter().zip(resolved_values).collect();
+                        ResolvedTerm::Map(pairs)
+                    }
+                    other => ResolvedTerm::IncompleteMap {
+                        keys: Box::new(other),
+                        values: resolved_values,
+                    },
+                }
             }
             MapData::HashHead { elements, .. } | MapData::HashNode { elements, .. } => {
                 // Hash-map trie nodes: elements are heap pointers to sub-nodes

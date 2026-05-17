@@ -99,4 +99,24 @@ pub enum ResolvedTerm {
         /// The address that was not followed due to depth exhaustion.
         addr: u64,
     },
+    /// A flat-map's `keys` field resolved to something other than a
+    /// tuple. OTP's `crashdump_viewer.erl::parse_heap_term/4` for the
+    /// `"Mf"` (flatmap) tag guards on `is_tuple(Keys)` and propagates
+    /// the resolved value verbatim when the guard fails (lines
+    /// 2934-2946). Mirror that here: surface the resolved-but-non-tuple
+    /// term as `IncompleteMap` rather than fabricating a one-element
+    /// map keyed on the offending value -- the latter coerces
+    /// "resolution did not complete" into "this is the key/value layout"
+    /// and silently loses the fact that the dump was truncated or
+    /// otherwise incomplete.
+    IncompleteMap {
+        /// The resolved-but-non-tuple key term. Carried so the consumer
+        /// can distinguish an `Unresolved` keys pointer (most common
+        /// truncation shape) from a `DepthCut` or other resolved-but-
+        /// degenerate shape.
+        keys: Box<ResolvedTerm>,
+        /// The (unresolved-side) values, each resolved independently.
+        /// Preserved so consumers retain the partial information.
+        values: Vec<ResolvedTerm>,
+    },
 }
