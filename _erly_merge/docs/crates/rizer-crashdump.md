@@ -170,8 +170,11 @@ pub struct CrashDumpHeader {
     pub system_version: String,
     /// Atom count at crash time.
     pub atom_count: u32,
-    /// Thread that triggered the dump (e.g. "Scheduler 3", or
-    /// "ERTS_INTERNAL_THREAD").
+    /// Thread that triggered the dump, verbatim from the
+    /// emulator's `Calling Thread:` line (e.g. `"scheduler:1"`,
+    /// a named auxiliary thread like `"async_1"`, or a raw
+    /// thread pointer for unnamed threads). Source:
+    /// `erts/emulator/beam/break.c::erl_crash_dump_v`.
     pub triggering_thread: String,
     /// Verbatim contents of the `Taints:` line (NIFs and drivers
     /// that have loaded native code). `None` when the line is
@@ -270,9 +273,37 @@ pub struct EtsTableEntry<'a> {
     /// Bytes consumed (derived from the emulator's `Words:` line,
     /// multiplied by the platform word size).
     pub memory_bytes: u64,
-    /// "true" / "false" verbatim; the emulator may have other
-    /// values in older versions.
+    /// Protection level: "public", "protected", or "private".
     pub protection: &'a str,
+    /// Table identifier verbatim from the `Table:` line. Either a
+    /// named-table atom or a `#Ref<...>` reference; carried as a
+    /// string because the format mixes both shapes.
+    pub table_id: Option<String>,
+    /// Number of hash buckets (from `Buckets:`).
+    pub buckets: Option<u64>,
+    /// Average chain length across all buckets
+    /// (from `Chain Length Avg:`).
+    pub chain_length_avg: Option<f64>,
+    /// Maximum chain length (from `Chain Length Max:`).
+    pub chain_length_max: Option<u64>,
+    /// Minimum chain length (from `Chain Length Min:`).
+    pub chain_length_min: Option<u64>,
+    /// Standard deviation of chain lengths
+    /// (from `Chain Length Std Dev:`).
+    pub chain_length_std_dev: Option<f64>,
+    /// Expected standard deviation of chain lengths
+    /// (from `Chain Length Expected Std Dev:`).
+    pub chain_length_expected_std_dev: Option<f64>,
+    /// Whether the table is currently fixed (from `Fixed:`).
+    pub fixed: Option<bool>,
+    /// Whether object compression is enabled (from `Compressed:`).
+    pub compressed: Option<bool>,
+    /// Write-concurrency setting verbatim: `"true"`, `"false"`,
+    /// or `"auto"` (from `Write Concurrency:`).
+    pub write_concurrency: Option<String>,
+    /// Whether read concurrency is enabled
+    /// (from `Read Concurrency:`).
+    pub read_concurrency: Option<bool>,
 }
 
 pub struct DistributionSummary {
@@ -365,7 +396,12 @@ pub struct MfaArgs<'a> {
 pub enum MfaArgsKind<'a> {
     /// The emulator emitted the spawn args in source form.
     Source(&'a str),
-    /// The emulator emitted only the arity.
+    /// The emulator emitted only the arity. Capped at the `u8`
+    /// range (0-255); arities outside that range parse as
+    /// `Source` carrying the raw arity digits as a borrowed
+    /// slice. Real OTP code does not produce arities above
+    /// 255 -- the cap is a structural narrowing, not a
+    /// truncation.
     Arity(u8),
 }
 ```
