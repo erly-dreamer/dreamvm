@@ -191,11 +191,6 @@ pub enum MsaccLiveError {
     UnexpectedReply { call: &'static str, term: Box<Term> },
     /// Reply could not be decoded by `rizer-msacc`.
     Decode { call: &'static str, source: MsaccError },
-    /// `available()` returned false on the remote -- microstate
-    /// accounting is disabled or unsupported. Distinguished from
-    /// `UnexpectedReply` because it is operationally expected on
-    /// nodes that boot without the runtime feature enabled.
-    NotAvailable { call: &'static str },
     /// Caller passed a `duration` of zero to `sample`; the BIF
     /// would accept it but produce a zero-window snapshot, which
     /// is almost certainly not what the consumer intended.
@@ -352,9 +347,9 @@ pub enum MsaccLiveError {
     mismatched ETF -> `Decode`.
   - `InvalidWindow` rejection: `sample(Duration::ZERO)`
     short-circuits client-side without sending an RPC.
-  - Per-error-variant unit tests (`UnexpectedReply`,
-    `NotAvailable`, `Decode`, `InvalidWindow`, `RpcEncode`,
-    `RpcTimeout`, `NodeDown`, `Adapter`).
+  - Per-error-variant unit tests (`UnexpectedReply`, `Decode`,
+    `InvalidWindow`, `RpcEncode`, `RpcTimeout`, `NodeDown`,
+    `Adapter`).
   - Mock-adapter test: `available -> sample -> stats`
     sequence on one `MsaccLive` records three RPC envelopes
     in order; Drop sends no extra envelopes.
