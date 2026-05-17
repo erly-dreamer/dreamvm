@@ -35,13 +35,8 @@ fn assert_fixture_matches(fixture_path: &str) {
         expected.len(),
         got.len()
     );
-    // Compare via Debug repr since TraceEvent may not derive PartialEq uniformly.
     for (i, (exp, act)) in expected.iter().zip(got.iter()).enumerate() {
-        assert_eq!(
-            format!("{exp:?}"),
-            format!("{act:?}"),
-            "event {i} mismatch in {fixture_path}"
-        );
+        assert_eq!(exp, act, "event {i} mismatch in {fixture_path}");
     }
 }
 
@@ -114,6 +109,55 @@ fn oversized_frame_returns_oversized_error() {
     match result {
         Err(TracerError::OversizedFrame { size: s }) if s == u32::MAX => {}
         other => panic!("expected OversizedFrame, got {other:?}"),
+    }
+}
+
+#[test]
+fn oversized_frame_cap_boundary() {
+    // The cap is `MAX_FRAME_BODY = 64 * 1024 * 1024`. The check is
+    // `size_usize > MAX_FRAME_BODY`, so exactly 64 MiB is accepted
+    // and 64 MiB + 1 is rejected.
+
+    // Exactly at the cap: must be accepted as a frame (body read follows;
+    // since we provide no body bytes, we get a truncated-body Io error,
+    // not an OversizedFrame error).
+    let cap: u32 = 64 * 1024 * 1024;
+    let mut data = vec![0u8; 5]; // header only, no body bytes
+    data[0] = 0;
+    data[1..5].copy_from_slice(&cap.to_be_bytes());
+    let mut client = TracerClient::new(Cursor::new(data));
+    match client.next_event() {
+        Err(TracerError::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {}
+        other => panic!(
+            "expected Io(UnexpectedEof) for accepted-but-truncated 64MiB frame, got {other:?}"
+        ),
+    }
+
+    // One byte above the cap: must be rejected with OversizedFrame.
+    let just_over: u32 = cap + 1;
+    let mut data = vec![0u8; 5];
+    data[0] = 0;
+    data[1..5].copy_from_slice(&just_over.to_be_bytes());
+    let mut client = TracerClient::new(Cursor::new(data));
+    match client.next_event() {
+        Err(TracerError::OversizedFrame { size: s }) if s == just_over => {}
+        other => panic!("expected OversizedFrame for size one over cap, got {other:?}"),
+    }
+}
+
+#[test]
+fn truncated_frame_body_returns_io_error() {
+    // Op==0, declared size==10, but only 3 body bytes provided.
+    let declared: u32 = 10;
+    let mut data = vec![0u8; 5];
+    data[0] = 0;
+    data[1..5].copy_from_slice(&declared.to_be_bytes());
+    // Append only 3 of the 10 declared body bytes.
+    data.extend_from_slice(&[0xDE, 0xAD, 0xBE]);
+    let mut client = TracerClient::new(Cursor::new(data));
+    match client.next_event() {
+        Err(TracerError::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {}
+        other => panic!("expected UnexpectedEof Io error, got {other:?}"),
     }
 }
 

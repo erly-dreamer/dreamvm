@@ -50,6 +50,6 @@ fn live_tcp_listener_pipes_basic_procs() {
         got.len()
     );
     for (i, (exp, act)) in expected.iter().zip(got.iter()).enumerate() {
-        assert_eq!(format!("{exp:?}"), format!("{act:?}"), "event {i} mismatch");
+        assert_eq!(exp, act, "event {i} mismatch");
     }
 }
