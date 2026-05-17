@@ -3,19 +3,22 @@
 
 [minimal]
 resolved = 29806
-unresolved = 3
+unresolved = 0
 cycle = 0
 depth_cut = 0
+truncated = 3
 
 [with_distribution]
 resolved = 0
 unresolved = 0
 cycle = 0
 depth_cut = 0
+truncated = 0
 
 [with_many_processes]
 resolved = 36977
-unresolved = 23
+unresolved = 0
 cycle = 0
 depth_cut = 0
+truncated = 23
 

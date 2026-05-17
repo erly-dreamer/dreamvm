@@ -86,11 +86,35 @@ pub enum ResolvedTerm {
     },
     /// No heap entry is registered at `addr`. Distinct from `Cycle`: this
     /// address was never seen, not visited again. Common causes: a dump
-    /// that did not capture the literal area, or a refc binary whose
-    /// `=binary` section was truncated.
+    /// that did not capture the literal area or a binary section that the
+    /// dump did not emit at all.
+    ///
+    /// Distinct from `Truncated`: `Unresolved` means the address itself
+    /// was never registered; `Truncated` means the address resolved to a
+    /// binary section but the cited `offset + size` slices past the
+    /// section's byte span.
     Unresolved {
         /// The address that had no registered entry.
         addr: u64,
+    },
+    /// A binary-bearing entry at `addr` was found, but the cited slice
+    /// (`offset..offset + size`) extends past the section's byte span.
+    /// This is the truncation shape: the address registered, but the bytes
+    /// the dump promised were not all captured.
+    ///
+    /// Distinct from `Unresolved`: the pointer chase succeeded, only the
+    /// slice it points into is incomplete. Consumers that need to
+    /// distinguish "missing pointer registration" from "truncated bytes"
+    /// can match on the two variants directly rather than guess from
+    /// context.
+    Truncated {
+        /// The address whose binary section was truncated.
+        addr: u64,
+        /// The offset into the binary section the dump cited.
+        offset: u64,
+        /// The size the dump cited; together with `offset`, slices past
+        /// the available byte span at `addr`.
+        size: u64,
     },
     /// Resolution stopped at the configured maximum depth. The pointer
     /// remains pointed-to but unfollowed; consumers can re-resolve from

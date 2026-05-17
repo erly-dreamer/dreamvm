@@ -33,6 +33,7 @@ struct ResolveCounts {
     unresolved: u64,
     cycle: u64,
     depth_cut: u64,
+    truncated: u64,
 }
 
 fn count_result(result: &ResolvedTerm, counts: &mut ResolveCounts) {
@@ -40,6 +41,7 @@ fn count_result(result: &ResolvedTerm, counts: &mut ResolveCounts) {
         ResolvedTerm::Unresolved { .. } => counts.unresolved += 1,
         ResolvedTerm::Cycle { .. } => counts.cycle += 1,
         ResolvedTerm::DepthCut { .. } => counts.depth_cut += 1,
+        ResolvedTerm::Truncated { .. } => counts.truncated += 1,
         _ => counts.resolved += 1,
     }
 }
@@ -94,8 +96,9 @@ fn render_toml() -> String {
              resolved = {}\n\
              unresolved = {}\n\
              cycle = {}\n\
-             depth_cut = {}\n\n",
-            c.resolved, c.unresolved, c.cycle, c.depth_cut
+             depth_cut = {}\n\
+             truncated = {}\n\n",
+            c.resolved, c.unresolved, c.cycle, c.depth_cut, c.truncated
         ));
     }
     out

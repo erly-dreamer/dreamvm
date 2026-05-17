@@ -662,15 +662,19 @@ fn external_format_heap_entry() {
 }
 
 // ---------------------------------------------------------------------------
-// Sad-path: RefcBinary -> truncated binary section
+// Sad-path: RefcBinary -> truncated binary section vs unregistered address
 // ---------------------------------------------------------------------------
 
 #[test]
-fn refc_binary_truncated_produces_unresolved() {
-    // 100: Yc200:0:10  (ptr=0x200, offset=0, size=10)
-    // =binary:200 contains only 3 bytes; size=10 exceeds the data length.
-    // The resolver must surface ResolvedTerm::Unresolved{addr:0x200}
-    // rather than panic or silently produce a short Binary.
+fn refc_binary_truncated_produces_truncated_variant() {
+    // 100: Yc200:0:10  (ptr=0x200, offset=0, size=0x10 -- the crashdump
+    // textual format is hex throughout). =binary:200 carries only 3
+    // decoded bytes; the cited 0x10 (16) bytes extend past the byte span.
+    // The pointer chase succeeds (0x200 is registered), but the slice
+    // it points into is incomplete. This is the truncation shape and
+    // must surface as `Truncated`, not `Unresolved` -- the two markers
+    // carry different operational meaning and were previously collapsed
+    // onto the same variant.
     let body = concat!(
         "=proc_heap:<0.1.0>\n",
         "100:Yc200:0:10\n",
@@ -686,8 +690,37 @@ fn refc_binary_truncated_produces_unresolved() {
         .resolve_at(0x100)
         .expect("0x100 should be registered");
     assert!(
+        matches!(
+            result,
+            ResolvedTerm::Truncated {
+                addr: 0x200,
+                offset: 0,
+                size: 0x10,
+            }
+        ),
+        "truncated refc binary should produce Truncated{{addr:0x200,offset:0,size:0x10}}, got: {result:?}"
+    );
+}
+
+#[test]
+fn refc_binary_unregistered_ptr_produces_unresolved() {
+    // 100: Yc200:0:10  (ptr=0x200, offset=0, size=0x10)
+    // No =binary:200 section is emitted at all. The pointer chase fails
+    // at the lookup step itself; this is the "address never registered"
+    // shape and must remain `Unresolved`, distinct from the truncation
+    // shape above.
+    let body = concat!("=proc_heap:<0.1.0>\n", "100:Yc200:0:10\n");
+    let bytes = build_dump(body);
+    let mut cd = from_bytes(&bytes).expect("dump should parse");
+    cd.load_all_terms();
+    let resolver = HeapResolver::new(&cd);
+
+    let result = resolver
+        .resolve_at(0x100)
+        .expect("0x100 should be registered");
+    assert!(
         matches!(result, ResolvedTerm::Unresolved { addr: 0x200 }),
-        "truncated refc binary should produce Unresolved{{addr:0x200}}, got: {result:?}"
+        "unregistered binary ptr should produce Unresolved{{addr:0x200}}, got: {result:?}"
     );
 }
 

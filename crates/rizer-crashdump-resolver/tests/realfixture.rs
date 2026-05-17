@@ -35,16 +35,19 @@ struct FixtureDigest {
     unresolved: u64,
     cycle: u64,
     depth_cut: u64,
+    #[serde(default)]
+    truncated: u64,
 }
 
-/// Counts of resolved / unresolved / cycle / depth_cut markers encountered
-/// when walking all reachable pointers in a dump.
+/// Counts of resolved / unresolved / cycle / depth_cut / truncated markers
+/// encountered when walking all reachable pointers in a dump.
 #[derive(Debug, Default)]
 struct ResolveCounts {
     resolved: u64,
     unresolved: u64,
     cycle: u64,
     depth_cut: u64,
+    truncated: u64,
 }
 
 fn count_result(result: &ResolvedTerm, counts: &mut ResolveCounts) {
@@ -52,6 +55,7 @@ fn count_result(result: &ResolvedTerm, counts: &mut ResolveCounts) {
         ResolvedTerm::Unresolved { .. } => counts.unresolved += 1,
         ResolvedTerm::Cycle { .. } => counts.cycle += 1,
         ResolvedTerm::DepthCut { .. } => counts.depth_cut += 1,
+        ResolvedTerm::Truncated { .. } => counts.truncated += 1,
         // Any other variant counts as resolved (markers are typed
         // and are handled above; everything else is a materialised value).
         _ => counts.resolved += 1,
@@ -123,6 +127,11 @@ fn run_fixture_test(name: &str, expected: &FixtureDigest) {
         counts.depth_cut, expected.depth_cut,
         "{name}: depth_cut count mismatch (got {}, expected {})",
         counts.depth_cut, expected.depth_cut
+    );
+    assert_eq!(
+        counts.truncated, expected.truncated,
+        "{name}: truncated count mismatch (got {}, expected {})",
+        counts.truncated, expected.truncated
     );
 }
 

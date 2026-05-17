@@ -285,9 +285,16 @@ impl<'cd, 'a> HeapResolver<'cd, 'a> {
                 if end <= data.len() {
                     ResolvedTerm::Binary(data[start..end].to_vec())
                 } else {
-                    // The binary section was truncated or the offset/size is
-                    // inconsistent. Treat the ptr address as unresolved.
-                    ResolvedTerm::Unresolved { addr: ptr }
+                    // The binary section is present but the cited slice
+                    // extends past its byte span. Surface this as
+                    // `Truncated` so consumers can distinguish "bytes were
+                    // truncated" from "the address was never registered"
+                    // (which would surface as `Unresolved`).
+                    ResolvedTerm::Truncated {
+                        addr: ptr,
+                        offset,
+                        size,
+                    }
                 }
             }
             None => ResolvedTerm::Unresolved { addr: ptr },
@@ -321,7 +328,11 @@ impl<'cd, 'a> HeapResolver<'cd, 'a> {
                     if end <= bytes.len() {
                         ResolvedTerm::Binary(bytes[start..end].to_vec())
                     } else {
-                        ResolvedTerm::Unresolved { addr: ptr }
+                        ResolvedTerm::Truncated {
+                            addr: ptr,
+                            offset,
+                            size,
+                        }
                     }
                 }
                 HeapEntry::RefcBinary {
@@ -362,7 +373,11 @@ impl<'cd, 'a> HeapResolver<'cd, 'a> {
                         if end <= data.len() {
                             ResolvedTerm::Binary(data[start..end].to_vec())
                         } else {
-                            ResolvedTerm::Unresolved { addr: ptr }
+                            ResolvedTerm::Truncated {
+                                addr: ptr,
+                                offset,
+                                size,
+                            }
                         }
                     }
                     None => ResolvedTerm::Unresolved { addr: ptr },

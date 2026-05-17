@@ -7,11 +7,14 @@
 //! dump's global address space, producing fully-materialised [`ResolvedTerm`]
 //! values.
 //!
-//! Three outcome markers distinguish resolution failures from each other:
+//! Four outcome markers distinguish resolution failures from each other:
 //! - [`ResolvedTerm::Cycle`]: the pointer was reached again during this
 //!   traversal (genuine structural cycle).
 //! - [`ResolvedTerm::Unresolved`]: no entry is registered at that address
-//!   (truncated dump, missing literal area, etc.).
+//!   (missing literal area, pointer into a section the dump did not emit).
+//! - [`ResolvedTerm::Truncated`]: a binary-bearing entry was found, but
+//!   the cited `offset + size` slices past the available byte span (the
+//!   `=binary` section was truncated).
 //! - [`ResolvedTerm::DepthCut`]: resolution stopped at the configured
 //!   maximum depth.
 //!
