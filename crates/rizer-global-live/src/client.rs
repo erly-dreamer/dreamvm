@@ -175,9 +175,8 @@ fn drive_pending<A: Adapter>(
         match rpc.poll(pending_id) {
             Status::Ready(reply) => return Ok(reply),
             Status::Pending => {
-                if Instant::now() >= deadline {
-                    return Err(GlobalLiveError::RpcTimeout { call: label });
-                }
+                // Deadline is re-checked at the top of the next iteration
+                // via `remaining.is_zero()`, so no extra check is needed here.
             }
             Status::Unknown => return Err(GlobalLiveError::NodeDown { call: label }),
         }
