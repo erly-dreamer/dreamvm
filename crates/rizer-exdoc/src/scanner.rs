@@ -267,8 +267,10 @@ fn strip_heredoc_indent(inner: &str) -> String {
     let indent = match inner.rfind('\n') {
         Some(idx) => &inner[idx + 1..],
         None => {
-            // No newline: degenerate heredoc with no content lines.
-            return String::new();
+            // No newline: tree-sitter shouldn't produce this for a heredoc,
+            // but if it ever does, return the inner verbatim rather than
+            // silently dropping the content.
+            return inner.to_owned();
         }
     };
 

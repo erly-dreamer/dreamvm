@@ -80,6 +80,50 @@ fn string_body_from_heredoc_multiline_body() {
 }
 
 // ---------------------------------------------------------------------------
+// AttributeBody::String -- heredoc edge cases
+// ---------------------------------------------------------------------------
+
+#[test]
+fn empty_heredoc_body() {
+    // `@moduledoc """\n"""` -- no content between the delimiters; body is empty.
+    let src = "@moduledoc \"\"\"\n\"\"\"";
+    let attrs = extract_docs(src);
+    assert_eq!(
+        attrs.attributes[0].body,
+        AttributeBody::String(String::new()),
+        "empty heredoc body: {:?}",
+        attrs.attributes[0].body
+    );
+}
+
+#[test]
+fn whitespace_only_heredoc_body() {
+    // `@moduledoc """\n  \n  """` -- only whitespace between delimiters.
+    // The closing `"""` is at 2-space indent; stripping yields empty string.
+    let src = "@moduledoc \"\"\"\n  \n  \"\"\"";
+    let attrs = extract_docs(src);
+    assert_eq!(
+        attrs.attributes[0].body,
+        AttributeBody::String(String::new()),
+        "whitespace-only heredoc body: {:?}",
+        attrs.attributes[0].body
+    );
+}
+
+#[test]
+fn non_ascii_heredoc_body() {
+    // Non-ASCII content must survive heredoc indent stripping unchanged.
+    let src = "@doc \"\"\"\n\u{00E9}clair caf\u{00E9}\n\"\"\"";
+    let attrs = extract_docs(src);
+    assert_eq!(
+        attrs.attributes[0].body,
+        AttributeBody::String("\u{00E9}clair caf\u{00E9}".to_owned()),
+        "non-ASCII heredoc body: {:?}",
+        attrs.attributes[0].body
+    );
+}
+
+// ---------------------------------------------------------------------------
 // AttributeBody::String -- charlist
 // ---------------------------------------------------------------------------
 

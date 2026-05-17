@@ -168,8 +168,8 @@ is added in a future release (to match the format-crate pattern), an
    `charlist` nodes, which the scanner classifies as
    `AttributeBody::String`. However, the Elixir compiler (verified
    against the `mise.toml`-pinned Elixir 1.19.4 / OTP 28) rejects
-   charlist-bodied doc attributes via `Module.preprocess_doc_meta/4`
-   with a `FunctionClauseError`. This shape is syntactically
+   charlist-bodied doc attributes via `Module.preprocess_attribute/2`
+   with an `ArgumentError`. This shape is syntactically
    reachable in source but compiler-invalid in practice. The scanner
    stays honest about what is in the source; the real-fixture does
    not contain charlist-bodied doc attributes.
