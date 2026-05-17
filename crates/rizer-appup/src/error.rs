@@ -38,14 +38,15 @@ pub enum AppupError {
     /// A recognised instruction tag appeared with a tuple arity that
     /// does not match any of the documented forms.
     #[error(
-        "unsupported instruction shape: tag={tag:?} expected arity {expected_arity}, got {actual_arity}"
+        "unsupported instruction shape: tag={tag:?} expected arity in {expected_arities:?}, got {actual_arity}"
     )]
     UnsupportedInstructionShape {
         /// The instruction tag.
         tag: String,
-        /// The arity that would make the instruction valid (or the smallest
-        /// valid arity for instructions with multiple valid arities).
-        expected_arity: u8,
+        /// Every arity that would make the instruction valid. Some appup
+        /// instructions accept more than one shape -- reporting only one
+        /// (the previous `expected_arity: u8` field) was misleading.
+        expected_arities: &'static [u8],
         /// The actual tuple arity received.
         actual_arity: u8,
     },

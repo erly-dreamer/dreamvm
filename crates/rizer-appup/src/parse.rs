@@ -259,7 +259,7 @@ fn parse_update(elems: &[Term]) -> Result<Instruction, AppupError> {
     if arity < 2 || arity == 5 || arity > 8 {
         return Err(AppupError::UnsupportedInstructionShape {
             tag: "update".to_string(),
-            expected_arity: 2,
+            expected_arities: &[2, 3, 4, 6, 7, 8],
             actual_arity: arity.min(255) as u8,
         });
     }
@@ -473,7 +473,7 @@ fn parse_load_module(elems: &[Term]) -> Result<Instruction, AppupError> {
         }
         n => Err(AppupError::UnsupportedInstructionShape {
             tag: "load_module".to_string(),
-            expected_arity: 2,
+            expected_arities: &[2, 3, 5],
             actual_arity: n.min(255) as u8,
         }),
     }
@@ -502,7 +502,7 @@ fn parse_add_module(elems: &[Term]) -> Result<Instruction, AppupError> {
         }
         n => Err(AppupError::UnsupportedInstructionShape {
             tag: "add_module".to_string(),
-            expected_arity: 2,
+            expected_arities: &[2, 3],
             actual_arity: n.min(255) as u8,
         }),
     }
@@ -531,7 +531,7 @@ fn parse_delete_module(elems: &[Term]) -> Result<Instruction, AppupError> {
         }
         n => Err(AppupError::UnsupportedInstructionShape {
             tag: "delete_module".to_string(),
-            expected_arity: 2,
+            expected_arities: &[2, 3],
             actual_arity: n.min(255) as u8,
         }),
     }
@@ -560,7 +560,7 @@ fn parse_add_application(elems: &[Term]) -> Result<Instruction, AppupError> {
         }
         n => Err(AppupError::UnsupportedInstructionShape {
             tag: "add_application".to_string(),
-            expected_arity: 2,
+            expected_arities: &[2, 3],
             actual_arity: n.min(255) as u8,
         }),
     }
@@ -596,7 +596,7 @@ fn parse_remove_application(elems: &[Term]) -> Result<Instruction, AppupError> {
     if elems.len() != 2 {
         return Err(AppupError::UnsupportedInstructionShape {
             tag: "remove_application".to_string(),
-            expected_arity: 2,
+            expected_arities: &[2],
             actual_arity: elems.len().min(255) as u8,
         });
     }
@@ -608,7 +608,7 @@ fn parse_restart_application(elems: &[Term]) -> Result<Instruction, AppupError> 
     if elems.len() != 2 {
         return Err(AppupError::UnsupportedInstructionShape {
             tag: "restart_application".to_string(),
-            expected_arity: 2,
+            expected_arities: &[2],
             actual_arity: elems.len().min(255) as u8,
         });
     }
@@ -625,7 +625,7 @@ fn parse_load_object_code(elems: &[Term]) -> Result<Instruction, AppupError> {
     if elems.len() != 2 {
         return Err(AppupError::UnsupportedInstructionShape {
             tag: "load_object_code".to_string(),
-            expected_arity: 2,
+            expected_arities: &[2],
             actual_arity: elems.len().min(255) as u8,
         });
     }
@@ -671,7 +671,7 @@ fn parse_load_low(elems: &[Term]) -> Result<Instruction, AppupError> {
     if elems.len() != 2 {
         return Err(AppupError::UnsupportedInstructionShape {
             tag: "load".to_string(),
-            expected_arity: 2,
+            expected_arities: &[2],
             actual_arity: elems.len().min(255) as u8,
         });
     }
@@ -710,7 +710,7 @@ fn parse_remove_low(elems: &[Term]) -> Result<Instruction, AppupError> {
     if elems.len() != 2 {
         return Err(AppupError::UnsupportedInstructionShape {
             tag: "remove".to_string(),
-            expected_arity: 2,
+            expected_arities: &[2],
             actual_arity: elems.len().min(255) as u8,
         });
     }
@@ -748,7 +748,7 @@ fn parse_purge(elems: &[Term]) -> Result<Instruction, AppupError> {
     if elems.len() != 2 {
         return Err(AppupError::UnsupportedInstructionShape {
             tag: "purge".to_string(),
-            expected_arity: 2,
+            expected_arities: &[2],
             actual_arity: elems.len().min(255) as u8,
         });
     }
@@ -760,7 +760,7 @@ fn parse_resume(elems: &[Term]) -> Result<Instruction, AppupError> {
     if elems.len() != 2 {
         return Err(AppupError::UnsupportedInstructionShape {
             tag: "resume".to_string(),
-            expected_arity: 2,
+            expected_arities: &[2],
             actual_arity: elems.len().min(255) as u8,
         });
     }
@@ -772,7 +772,7 @@ fn parse_stop(elems: &[Term]) -> Result<Instruction, AppupError> {
     if elems.len() != 2 {
         return Err(AppupError::UnsupportedInstructionShape {
             tag: "stop".to_string(),
-            expected_arity: 2,
+            expected_arities: &[2],
             actual_arity: elems.len().min(255) as u8,
         });
     }
@@ -784,7 +784,7 @@ fn parse_start(elems: &[Term]) -> Result<Instruction, AppupError> {
     if elems.len() != 2 {
         return Err(AppupError::UnsupportedInstructionShape {
             tag: "start".to_string(),
-            expected_arity: 2,
+            expected_arities: &[2],
             actual_arity: elems.len().min(255) as u8,
         });
     }
@@ -800,7 +800,7 @@ fn parse_suspend(elems: &[Term]) -> Result<Instruction, AppupError> {
     if elems.len() != 2 {
         return Err(AppupError::UnsupportedInstructionShape {
             tag: "suspend".to_string(),
-            expected_arity: 2,
+            expected_arities: &[2],
             actual_arity: elems.len().min(255) as u8,
         });
     }
@@ -866,7 +866,7 @@ fn parse_code_change(elems: &[Term]) -> Result<Instruction, AppupError> {
         }
         n => Err(AppupError::UnsupportedInstructionShape {
             tag: "code_change".to_string(),
-            expected_arity: 2,
+            expected_arities: &[2, 3],
             actual_arity: n.min(255) as u8,
         }),
     }
@@ -934,7 +934,7 @@ fn parse_sync_nodes(elems: &[Term]) -> Result<Instruction, AppupError> {
     if elems.len() != 3 {
         return Err(AppupError::UnsupportedInstructionShape {
             tag: "sync_nodes".to_string(),
-            expected_arity: 3,
+            expected_arities: &[3],
             actual_arity: elems.len().min(255) as u8,
         });
     }
@@ -998,7 +998,7 @@ fn parse_apply(elems: &[Term]) -> Result<Instruction, AppupError> {
     if elems.len() != 2 {
         return Err(AppupError::UnsupportedInstructionShape {
             tag: "apply".to_string(),
-            expected_arity: 2,
+            expected_arities: &[2],
             actual_arity: elems.len().min(255) as u8,
         });
     }
@@ -1269,11 +1269,7 @@ fn parse_atom_list(
     }
 }
 
-pub(crate) fn term_type_name_pub(term: &Term) -> &'static str {
-    term_type_name(term)
-}
-
-fn term_type_name(term: &Term) -> &'static str {
+pub(crate) fn term_type_name(term: &Term) -> &'static str {
     match term {
         Term::SmallInteger(_) => "small_integer",
         Term::Integer(_) => "integer",

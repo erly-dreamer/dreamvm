@@ -693,7 +693,7 @@ fn push_term(out: &mut String, term: &Term) {
         // a different `Term`. These shapes do not appear in real appups.
         other => {
             out.push_str("@@non_printable_");
-            out.push_str(crate::parse::term_type_name_pub(other));
+            out.push_str(crate::parse::term_type_name(other));
             out.push_str("@@");
         }
     }

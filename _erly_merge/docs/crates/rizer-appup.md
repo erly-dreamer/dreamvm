@@ -232,7 +232,7 @@ pub enum AppupError {
     MalformedToplevel { detail: ToplevelDetail },
     MalformedVersionMatch { side: VersionSide, detail: String },
     UnknownInstructionTag { tag: String },
-    UnsupportedInstructionShape { tag: String, expected_arity: u8, actual_arity: u8 },
+    UnsupportedInstructionShape { tag: String, expected_arities: &'static [u8], actual_arity: u8 },
     BadInstructionField { tag: &'static str, field: &'static str, detail: String },
     EtfShapeMismatch { expected: &'static str, found: &'static str },
     SourceParse { detail: String },     // from from_source_bytes only
