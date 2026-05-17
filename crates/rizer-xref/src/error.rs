@@ -40,6 +40,21 @@ pub enum XrefError {
         /// Human-readable description of the bad shape.
         detail: String,
     },
+
+    /// The `Attr` chunk was present but its ETF content could not be decoded.
+    ///
+    /// This surfaces when `rizer-beam-format`'s `ParsedBeam::attributes()`
+    /// returns `Some(Err(_))` -- the chunk exists on disk but is not a
+    /// valid ETF term. A format-layer error this deep is not recoverable
+    /// by the analysis layer; the module's deprecation information is
+    /// unavailable.
+    #[error("module {module}: Attr chunk present but could not be decoded: {detail}")]
+    MalformedAttrChunk {
+        /// Module whose Attr chunk could not be decoded.
+        module: Atom,
+        /// Human-readable description of the decode error.
+        detail: String,
+    },
 }
 
 fn chunk_id_str(id: &ChunkId) -> String {

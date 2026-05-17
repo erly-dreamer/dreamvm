@@ -1,12 +1,13 @@
 //! Unit tests for rizer-xref helpers.
 //!
-//! Tests BIF detection and XrefError display. Deprecated attribute parsing
-//! is unit-tested inside src/deprecated.rs (needs pub(crate) access) and
-//! integration-tested via analyze() in tests/fixtures.rs.
+//! Tests BIF detection, XrefError display, and analyze() edge cases.
+//! Deprecated attribute parsing is unit-tested inside src/deprecated.rs
+//! (needs pub(crate) access) and integration-tested via analyze() in
+//! tests/fixtures.rs.
 
 use rizer_symbols::Atom;
-use rizer_xref::XrefError;
 use rizer_xref::bif::is_bif;
+use rizer_xref::{LibraryModule, XrefError, analyze};
 
 fn atom(s: &str) -> Atom {
     s.parse().unwrap()
@@ -155,4 +156,45 @@ fn xref_error_bad_deprecated_display() {
     let s = e.to_string();
     assert!(s.contains("foo"), "expected 'foo' in '{s}'");
     assert!(s.contains("test detail"), "expected 'test detail' in '{s}'");
+}
+
+#[test]
+fn xref_error_malformed_attr_chunk_display() {
+    let e = XrefError::MalformedAttrChunk {
+        module: atom("foo"),
+        detail: "ETF decode failed".to_string(),
+    };
+    let s = e.to_string();
+    assert!(s.contains("foo"), "expected 'foo' in '{s}'");
+    assert!(s.contains("ETF decode failed"), "expected detail in '{s}'");
+}
+
+// ---------------------------------------------------------------------------
+// analyze() -- edge cases
+// ---------------------------------------------------------------------------
+
+#[test]
+fn analyze_empty_modules_returns_empty_report() {
+    let report = analyze(&[], &[]).expect("analyze with no modules should succeed");
+    assert!(report.undefined_functions.is_empty());
+    assert!(report.unused_exports.is_empty());
+    assert!(report.deprecated_functions.is_empty());
+    assert!(report.module_call_graph.is_empty());
+}
+
+#[test]
+fn analyze_empty_modules_with_libraries_returns_empty_report() {
+    let lib = LibraryModule {
+        name: atom("lists"),
+        exports: vec![rizer_xref::FunctionId {
+            module: atom("lists"),
+            function: atom("reverse"),
+            arity: 1,
+        }],
+    };
+    let report = analyze(&[], &[lib]).expect("analyze with library but no modules should succeed");
+    assert!(report.undefined_functions.is_empty());
+    assert!(report.unused_exports.is_empty());
+    assert!(report.deprecated_functions.is_empty());
+    assert!(report.module_call_graph.is_empty());
 }

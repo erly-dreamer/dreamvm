@@ -171,15 +171,23 @@ pub(crate) fn deprecated_from_attr(
     let entries = match attr_term {
         Term::List { elements, tail } => {
             if !matches!(tail.as_ref(), Term::Nil) {
-                // Improper list in Attr is a malformed BEAM; return empty
-                // rather than hard-erroring here (the IFF gate already
-                // validated the chunk is present).
-                return Ok(Vec::new());
+                return Err(XrefError::BadDeprecatedAttribute {
+                    module: module.clone(),
+                    detail: format!(
+                        "Attr chunk is an improper list (tail: {:?}); expected a proper list of {{Key, Value}} pairs",
+                        tail
+                    ),
+                });
             }
             elements.as_slice()
         }
         Term::Nil => return Ok(Vec::new()),
-        _ => return Ok(Vec::new()),
+        other => {
+            return Err(XrefError::BadDeprecatedAttribute {
+                module: module.clone(),
+                detail: format!("Attr chunk top-level term is not a list: {:?}", other),
+            });
+        }
     };
 
     let mut result = Vec::new();
@@ -313,5 +321,79 @@ mod tests {
             err,
             crate::error::XrefError::BadDeprecatedAttribute { .. }
         ));
+    }
+
+    // ---------------------------------------------------------------------------
+    // deprecated_from_attr -- malformed Attr top-level shapes
+    // ---------------------------------------------------------------------------
+
+    fn improper_list(elems: Vec<Term>, tail: Term) -> Term {
+        Term::List {
+            elements: elems,
+            tail: Box::new(tail),
+        }
+    }
+
+    // A well-formed Attr looks like: [{deprecated, Value}, {vsn, ...}]
+    fn attr_with_deprecated(value: Term) -> Term {
+        proper_list(vec![t2(at("deprecated"), value)])
+    }
+
+    #[test]
+    fn deprecated_from_attr_non_list_top_level_errors() {
+        // An integer at the top level of Attr is malformed; must error.
+        let attr = Term::SmallInteger(42);
+        let err = deprecated_from_attr(&a("mod"), &attr, &[]).unwrap_err();
+        assert!(
+            matches!(err, crate::error::XrefError::BadDeprecatedAttribute { .. }),
+            "expected BadDeprecatedAttribute, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn deprecated_from_attr_tuple_top_level_errors() {
+        // A bare tuple is not a valid Attr list; must error.
+        let attr = t2(at("deprecated"), at("module"));
+        let err = deprecated_from_attr(&a("mod"), &attr, &[]).unwrap_err();
+        assert!(
+            matches!(err, crate::error::XrefError::BadDeprecatedAttribute { .. }),
+            "expected BadDeprecatedAttribute, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn deprecated_from_attr_improper_list_top_level_errors() {
+        // An improper list as the Attr body is malformed; must error.
+        let attr = improper_list(vec![t2(at("deprecated"), at("module"))], at("tail"));
+        let err = deprecated_from_attr(&a("mod"), &attr, &[]).unwrap_err();
+        assert!(
+            matches!(err, crate::error::XrefError::BadDeprecatedAttribute { .. }),
+            "expected BadDeprecatedAttribute, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn deprecated_from_attr_nil_is_empty() {
+        // Empty Attr list is valid.
+        let attr = Term::Nil;
+        let result = deprecated_from_attr(&a("mod"), &attr, &[]).unwrap();
+        assert!(result.is_empty());
+    }
+
+    #[test]
+    fn deprecated_from_attr_extracts_deprecated_key() {
+        // Normal case: [{deprecated, [{f, 0}]}, {vsn, ...}].
+        let exports = vec![(a("f"), 0u32)];
+        let attr = attr_with_deprecated(proper_list(vec![t2(at("f"), sint(0))]));
+        let result = deprecated_from_attr(&a("mod"), &attr, &exports).unwrap();
+        assert_eq!(result, vec![(a("f"), 0)]);
+    }
+
+    #[test]
+    fn deprecated_from_attr_non_deprecated_keys_ignored() {
+        // A well-formed Attr with no deprecated key yields empty.
+        let attr = proper_list(vec![t2(at("vsn"), sint(1))]);
+        let result = deprecated_from_attr(&a("mod"), &attr, &[]).unwrap();
+        assert!(result.is_empty());
     }
 }

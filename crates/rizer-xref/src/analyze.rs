@@ -86,7 +86,12 @@ pub fn analyze<'a>(
         let deprecated_pairs = if let Some(attr_result) = parsed.attributes() {
             match attr_result {
                 Ok(attr_term) => deprecated_from_attr(&name, &attr_term, &exports)?,
-                Err(_) => Vec::new(), // malformed Attr chunk: silently skip
+                Err(e) => {
+                    return Err(XrefError::MalformedAttrChunk {
+                        module: name.clone(),
+                        detail: e.to_string(),
+                    });
+                }
             }
         } else {
             Vec::new() // no Attr chunk: no deprecations
