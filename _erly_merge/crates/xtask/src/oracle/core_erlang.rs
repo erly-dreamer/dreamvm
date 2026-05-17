@@ -73,7 +73,7 @@ pub fn gen_core_erlang_oracle() -> Result<(), String> {
     }
 
     eprintln!(
-        "gen-core-erlang-oracle: {} fixtures written to {}",
+        "gen-core-erlang-oracle: {} oracle outputs written to {}",
         inputs.len(),
         outputs_dir.display()
     );

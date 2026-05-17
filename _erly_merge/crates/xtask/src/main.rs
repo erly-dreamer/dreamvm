@@ -147,16 +147,17 @@
 //!                              `crates/rizer-crashdump-resolver/tests/fixtures/resolver_expected.toml`.
 //!                              No OTP required (uses already-committed dump fixtures).
 //!   gen-gleam-cache-fixtures   Regenerate the rizer-gleam-cache real-fixture corpus.
-//!                              Copies gleam_stdlib_option.cache and gleam_stdlib_result.cache
-//!                              from kess-gleam's build artefacts, then builds the three
-//!                              hand-crafted fixture projects (external, internal, records)
-//!                              via `gleam build` in /tmp and copies the resulting .cache
-//!                              files into `crates/rizer-gleam-cache/tests/fixtures/`.
+//!                              Builds five fixture projects from the committed
+//!                              `.gleam` source files under `tests/fixtures/`
+//!                              via `gleam build` in /tmp and copies the resulting
+//!                              .cache files into
+//!                              `crates/rizer-gleam-cache/tests/fixtures/`.
 //!                              Requires Gleam 1.15.x on PATH (mise-pinned).
 //!   gen-core-erlang-oracle     Regenerate the rizer-core-erlang differential oracle by
-//!                              driving `oracles/core-erlang/probe.erl` against the
-//!                              eight curated `.erl` inputs in
-//!                              `oracles/core-erlang/inputs/`. For each input the
+//!                              driving `oracles/core-erlang/probe.erl` against every
+//!                              `.erl` input in `oracles/core-erlang/inputs/`
+//!                              (the command scans the directory; the corpus
+//!                              grows as new inputs land). For each input the
 //!                              probe compiles via `compile:forms/2` with
 //!                              `[to_core, binary, no_copt]` and emits an ETF hex
 //!                              file (`.cmodule.etf.hex`) and a `core_pp:format/1`
@@ -212,6 +213,17 @@
 //!                              against each fixture directory. Emits a
 //!                              per-table TOML digest plus a directory
 //!                              summary. See ADR 0008 / 0010.
+//!   gen-ttb-fixtures           Regenerate the rizer-ttb test fixture binary
+//!                              trace files by driving ttb against the curated
+//!                              scenarios and copying the resulting binary trace
+//!                              outputs into `crates/rizer-ttb/tests/fixtures/`.
+//!                              Requires OTP (`escript`) on PATH (pinned via
+//!                              `mise.toml`).
+//!   gen-ttb-oracle             Regenerate the rizer-ttb differential oracle by
+//!                              driving `oracles/ttb/probe.erl` against each
+//!                              fixture and emitting a per-fixture TOML digest.
+//!                              Requires OTP (`escript`) on PATH (pinned via
+//!                              `mise.toml`). See ADR 0008.
 //!   gen-xref-fixtures          Compile the rizer-xref demo Erlang modules
 //!                              (xref_demo_main, xref_demo_util, xref_demo_dep)
 //!                              to .beam files under

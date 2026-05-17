@@ -3,11 +3,15 @@
 # The probe drives a real OTP node as the TCP initiator against a
 # hand-coded Erlang escript acting as acceptor. Each scenario captures
 # the distribution handshake plus one post-handshake frame. Frame shape
-# depends on the scenario_op: rpc_call / rpc_cast / rpc_server_call
-# produce REG_SEND envelopes (gen_call / gen_cast / raw 2-tuple); the
-# erpc_call / erpc_cast scenarios negotiate DFLAG_SPAWN and produce
-# SPAWN_REQUEST frames driving erpc:execute_call/4 or
-# erpc:execute_cast/3.
+# depends on the scenario_op: the rpc_call / rpc_cast / rpc_server_call
+# scenarios are driven via `gen_server:call({rex, Node}, ...)` /
+# `gen_server:cast` directly (the probe bypasses `rpc:call` itself
+# because OTP 23+ `rpc:call` delegates to `erpc:call` and emits
+# SPAWN_REQUEST instead of the legacy rex REG_SEND we want to pin).
+# They produce REG_SEND envelopes carrying gen_call / gen_cast / raw
+# 2-tuple shapes. The erpc_call / erpc_cast scenarios negotiate
+# DFLAG_SPAWN and produce SPAWN_REQUEST frames driving
+# erpc:execute_call/4 or erpc:execute_cast/3.
 #
 # 8 scenarios for v0.1 baseline. Each answers a specific behavioural
 # question (per ADR 0008 inputs-file hygiene):

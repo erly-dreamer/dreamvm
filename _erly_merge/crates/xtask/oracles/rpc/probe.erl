@@ -528,6 +528,12 @@ is_spawn_request(_) ->
 %% Frame layout: <<Len:32, 112, 131, control_term, 131, message_term>>
 %%   112 = PASS_THROUGH, 131 = ETF version, 104 = SMALL_TUPLE_EXT,
 %%   97 = SMALL_INTEGER_EXT, 88 = NEW_PID_EXT, 119 = SMALL_ATOM_UTF8_EXT.
+%%
+%% Note: the SMALL_ATOM_UTF8_EXT tag (119) is the only atom tag this
+%% pattern accepts. That is safe given the OTP pin in `mise.toml`
+%% (OTP 26+ negotiates DFLAG_UTF8_ATOMS and emits SMALL_ATOM_UTF8_EXT
+%% for short atoms on the wire); older OTP releases that produced
+%% SMALL_ATOM_EXT (115) are out of the supported range.
 is_rex_reg_send(<<_Len:32, 112, 131, 104, Arity, 97, 6, Rest/binary>>) when Arity =:= 4 ->
     %% Skip FromPid (NEW_PID_EXT = 88): tag + atom + id(4) + serial(4) + creation(4)
     case skip_new_pid(Rest) of
