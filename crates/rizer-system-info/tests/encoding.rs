@@ -8,10 +8,10 @@ use rizer_etf::Term;
 use rizer_symbols::Atom;
 use rizer_system_info::{
     MemoryType, MicrostateAccountingAction, MultiSchedulingBlockState, NodeFilter,
-    NodesInfoOptions, RpcEnvelope, StatisticsKey, SystemFlag, SystemInfoKey, encode_memory_call,
-    encode_memory_one_call, encode_nodes_call, encode_nodes_filtered_call,
-    encode_nodes_with_info_call, encode_statistics_call, encode_system_flag_call,
-    encode_system_info_call,
+    NodesInfoOptions, RpcEnvelope, StatisticsKey, SystemFlag, SystemInfoError, SystemInfoKey,
+    SystemInfoValue, encode_memory_call, encode_memory_one_call, encode_nodes_call,
+    encode_nodes_filtered_call, encode_nodes_with_info_call, encode_statistics_call,
+    encode_system_flag_call, encode_system_info_call, parse_system_info_reply,
 };
 
 // ---------------------------------------------------------------------------
@@ -1067,7 +1067,7 @@ fn nodes_with_info_only_connection_id() {
 
 #[test]
 fn system_flag_backtrace_depth() {
-    let env = encode_system_flag_call(&SystemFlag::BacktraceDepth(20));
+    let env = encode_system_flag_call(&SystemFlag::BacktraceDepth(20)).unwrap();
     let (flag, val) = two_args(&env);
     assert_eq!(flag, &atom_term("backtrace_depth"));
     assert_eq!(val, &Term::Integer(20));
@@ -1075,7 +1075,7 @@ fn system_flag_backtrace_depth() {
 
 #[test]
 fn system_flag_fullsweep_after() {
-    let env = encode_system_flag_call(&SystemFlag::FullsweepAfter(65535));
+    let env = encode_system_flag_call(&SystemFlag::FullsweepAfter(65535)).unwrap();
     let (flag, val) = two_args(&env);
     assert_eq!(flag, &atom_term("fullsweep_after"));
     assert_eq!(val, &Term::Integer(65535));
@@ -1083,7 +1083,7 @@ fn system_flag_fullsweep_after() {
 
 #[test]
 fn system_flag_scheduler_wall_time_true() {
-    let env = encode_system_flag_call(&SystemFlag::SchedulerWallTime(true));
+    let env = encode_system_flag_call(&SystemFlag::SchedulerWallTime(true)).unwrap();
     let (flag, val) = two_args(&env);
     assert_eq!(flag, &atom_term("scheduler_wall_time"));
     assert_eq!(val, &atom_term("true"));
@@ -1091,7 +1091,7 @@ fn system_flag_scheduler_wall_time_true() {
 
 #[test]
 fn system_flag_scheduler_wall_time_false() {
-    let env = encode_system_flag_call(&SystemFlag::SchedulerWallTime(false));
+    let env = encode_system_flag_call(&SystemFlag::SchedulerWallTime(false)).unwrap();
     let (_, val) = two_args(&env);
     assert_eq!(val, &atom_term("false"));
 }
@@ -1100,7 +1100,8 @@ fn system_flag_scheduler_wall_time_false() {
 fn system_flag_microstate_accounting_true() {
     let env = encode_system_flag_call(&SystemFlag::MicrostateAccounting(
         MicrostateAccountingAction::TrueAction,
-    ));
+    ))
+    .unwrap();
     let (flag, val) = two_args(&env);
     assert_eq!(flag, &atom_term("microstate_accounting"));
     assert_eq!(val, &atom_term("true"));
@@ -1110,7 +1111,8 @@ fn system_flag_microstate_accounting_true() {
 fn system_flag_microstate_accounting_false() {
     let env = encode_system_flag_call(&SystemFlag::MicrostateAccounting(
         MicrostateAccountingAction::FalseAction,
-    ));
+    ))
+    .unwrap();
     let (_, val) = two_args(&env);
     assert_eq!(val, &atom_term("false"));
 }
@@ -1119,14 +1121,15 @@ fn system_flag_microstate_accounting_false() {
 fn system_flag_microstate_accounting_reset() {
     let env = encode_system_flag_call(&SystemFlag::MicrostateAccounting(
         MicrostateAccountingAction::Reset,
-    ));
+    ))
+    .unwrap();
     let (_, val) = two_args(&env);
     assert_eq!(val, &atom_term("reset"));
 }
 
 #[test]
 fn system_flag_schedulers_online() {
-    let env = encode_system_flag_call(&SystemFlag::SchedulersOnline(4));
+    let env = encode_system_flag_call(&SystemFlag::SchedulersOnline(4)).unwrap();
     let (flag, val) = two_args(&env);
     assert_eq!(flag, &atom_term("schedulers_online"));
     assert_eq!(val, &Term::Integer(4));
@@ -1134,7 +1137,7 @@ fn system_flag_schedulers_online() {
 
 #[test]
 fn system_flag_dirty_cpu_schedulers_online() {
-    let env = encode_system_flag_call(&SystemFlag::DirtyCpuSchedulersOnline(2));
+    let env = encode_system_flag_call(&SystemFlag::DirtyCpuSchedulersOnline(2)).unwrap();
     let (flag, val) = two_args(&env);
     assert_eq!(flag, &atom_term("dirty_cpu_schedulers_online"));
     assert_eq!(val, &Term::Integer(2));
@@ -1144,7 +1147,8 @@ fn system_flag_dirty_cpu_schedulers_online() {
 fn system_flag_multi_scheduling_block() {
     let env = encode_system_flag_call(&SystemFlag::MultiScheduling(
         MultiSchedulingBlockState::Block,
-    ));
+    ))
+    .unwrap();
     let (flag, val) = two_args(&env);
     assert_eq!(flag, &atom_term("multi_scheduling"));
     assert_eq!(val, &atom_term("block"));
@@ -1154,7 +1158,8 @@ fn system_flag_multi_scheduling_block() {
 fn system_flag_multi_scheduling_unblock() {
     let env = encode_system_flag_call(&SystemFlag::MultiScheduling(
         MultiSchedulingBlockState::Unblock,
-    ));
+    ))
+    .unwrap();
     let (_, val) = two_args(&env);
     assert_eq!(val, &atom_term("unblock"));
 }
@@ -1163,7 +1168,8 @@ fn system_flag_multi_scheduling_unblock() {
 fn system_flag_multi_scheduling_block_normal() {
     let env = encode_system_flag_call(&SystemFlag::MultiScheduling(
         MultiSchedulingBlockState::BlockNormal,
-    ));
+    ))
+    .unwrap();
     let (_, val) = two_args(&env);
     assert_eq!(val, &atom_term("block_normal"));
 }
@@ -1172,15 +1178,135 @@ fn system_flag_multi_scheduling_block_normal() {
 fn system_flag_multi_scheduling_unblock_normal() {
     let env = encode_system_flag_call(&SystemFlag::MultiScheduling(
         MultiSchedulingBlockState::UnblockNormal,
-    ));
+    ))
+    .unwrap();
     let (_, val) = two_args(&env);
     assert_eq!(val, &atom_term("unblock_normal"));
 }
 
 #[test]
 fn system_flag_outstanding_system_requests_limit() {
-    let env = encode_system_flag_call(&SystemFlag::OutstandingSystemRequestsLimit(100));
+    let env = encode_system_flag_call(&SystemFlag::OutstandingSystemRequestsLimit(100)).unwrap();
     let (flag, val) = two_args(&env);
     assert_eq!(flag, &atom_term("outstanding_system_requests_limit"));
     assert_eq!(val, &Term::Integer(100));
+}
+
+#[test]
+fn system_flag_u32_overflow_is_rejected() {
+    // Values above i32::MAX must not silently truncate to negative on the wire.
+    // Without the guard, BacktraceDepth(3_000_000_000u32) would encode as a
+    // negative Term::Integer and produce badarg or wrong behaviour at the remote.
+    let err = encode_system_flag_call(&SystemFlag::BacktraceDepth(3_000_000_000u32)).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            SystemInfoError::FlagValueOverflow {
+                flag: "backtrace_depth",
+                value: 3_000_000_000
+            }
+        ),
+        "expected FlagValueOverflow, got {err:?}"
+    );
+}
+
+#[test]
+fn system_flag_schedulers_online_at_i32_max_is_accepted() {
+    // The boundary: i32::MAX must encode correctly.
+    let env = encode_system_flag_call(&SystemFlag::SchedulersOnline(i32::MAX as u32)).unwrap();
+    let (_, val) = two_args(&env);
+    assert_eq!(val, &Term::Integer(i32::MAX));
+}
+
+#[test]
+fn system_flag_schedulers_online_above_i32_max_is_rejected() {
+    let err =
+        encode_system_flag_call(&SystemFlag::SchedulersOnline(i32::MAX as u32 + 1)).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            SystemInfoError::FlagValueOverflow {
+                flag: "schedulers_online",
+                ..
+            }
+        ),
+        "expected FlagValueOverflow, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Round-trip: encode then decode
+//
+// The encoder produces a Term (via the key atom in the RpcEnvelope args);
+// the decoder accepts a Term that OTP returns for the same key. Here we
+// use a simulated "OTP replied with the expected shape" term and verify
+// that the key the encoder selected is the same atom the decoder accepts
+// for a representative reply. This confirms encoder and decoder agree on
+// the wire shape for each key family.
+// ---------------------------------------------------------------------------
+
+const SYSTEM_INFO: &str = "erlang:system_info";
+
+#[test]
+fn round_trip_system_info_string_key() {
+    // Encoder selects the atom; decoder accepts a binary reply for the same key.
+    let env = encode_system_info_call(SystemInfoKey::OtpRelease);
+    let key_atom = single_arg(&env);
+    assert_eq!(key_atom, &atom_term("otp_release"));
+
+    // Simulate OTP reply: a binary string.
+    let otp_reply = rizer_etf::Term::Binary(b"28".to_vec());
+    let val = parse_system_info_reply(otp_reply, SystemInfoKey::OtpRelease, SYSTEM_INFO).unwrap();
+    assert!(
+        matches!(&val, SystemInfoValue::String(s) if s == "28"),
+        "unexpected value: {val:?}"
+    );
+}
+
+#[test]
+fn round_trip_system_info_unsigned_integer_key() {
+    // Schedulers returns a non_neg_integer.
+    let env = encode_system_info_call(SystemInfoKey::Schedulers);
+    assert_eq!(single_arg(&env), &atom_term("schedulers"));
+
+    let otp_reply = rizer_etf::Term::Integer(8);
+    let val = parse_system_info_reply(otp_reply, SystemInfoKey::Schedulers, SYSTEM_INFO).unwrap();
+    assert!(
+        matches!(val, SystemInfoValue::UnsignedInteger(8)),
+        "unexpected value: {val:?}"
+    );
+}
+
+#[test]
+fn round_trip_statistics_key() {
+    // Encoder picks the atom; decoder accepts the pair shape for the same key.
+    use rizer_system_info::{StatisticsValue, parse_statistics_reply};
+
+    let env = encode_statistics_call(StatisticsKey::Runtime);
+    assert_eq!(single_arg(&env), &atom_term("runtime"));
+
+    // OTP returns {Total, SinceLastCall} for runtime.
+    let otp_reply = rizer_etf::Term::Tuple(vec![
+        rizer_etf::Term::Integer(1000),
+        rizer_etf::Term::Integer(200),
+    ]);
+    let val =
+        parse_statistics_reply(otp_reply, StatisticsKey::Runtime, "erlang:statistics").unwrap();
+    assert!(
+        matches!(val, StatisticsValue::Pair(1000, 200)),
+        "unexpected value: {val:?}"
+    );
+}
+
+#[test]
+fn round_trip_memory_one() {
+    // Encoder picks the type atom; decoder accepts the integer reply.
+    use rizer_system_info::parse_memory_one_reply;
+
+    let env = encode_memory_one_call(MemoryType::Total);
+    assert_eq!(single_arg(&env), &atom_term("total"));
+
+    let otp_reply = rizer_etf::Term::Integer(1_048_576);
+    let bytes = parse_memory_one_reply(otp_reply, MemoryType::Total, "erlang:memory").unwrap();
+    assert_eq!(bytes, 1_048_576u64);
 }

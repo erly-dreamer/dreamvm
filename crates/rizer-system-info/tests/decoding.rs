@@ -13,10 +13,10 @@ use rizer_otp_harness::mock::atom_term;
 
 use rizer_system_info::{
     BuildKind, DynamicTrace, EmuFlavor, MemoryType, MultiSchedulingStatus, NodeFilter,
-    NodesInfoOptions, StatisticsKey, SystemFlag, SystemInfoError, SystemInfoKey, TimeOffset,
-    TimeWarpMode, parse_memory_one_reply, parse_memory_reply, parse_nodes_reply,
-    parse_nodes_with_info_reply, parse_statistics_reply, parse_system_flag_reply,
-    parse_system_info_reply,
+    NodesInfoOptions, StatisticsKey, SystemFlag, SystemInfo, SystemInfoError, SystemInfoKey,
+    SystemInfoValue, TimeOffset, TimeWarpMode, apply_system_info_value, parse_memory_one_reply,
+    parse_memory_reply, parse_nodes_reply, parse_nodes_with_info_reply, parse_statistics_reply,
+    parse_system_flag_reply, parse_system_info_reply,
 };
 
 const SYSTEM_INFO: &str = "erlang:system_info";
@@ -1332,6 +1332,187 @@ fn system_info_tolerant_timeofday_malformed() {
     )
     .unwrap_err();
     assert!(matches!(err, SystemInfoError::DecodeKey { .. }));
+}
+
+// ---------------------------------------------------------------------------
+// apply_system_info_value: accumulator tests (F-0006)
+//
+// These verify the primary consumer-facing API for the multi-call
+// system_info_many pattern. Without these tests, a mis-keyed variant in the
+// match would silently discard decoded values and the caller's SystemInfo
+// struct would remain unpopulated.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn apply_system_info_value_string_otp_release() {
+    let mut info = SystemInfo::default();
+    apply_system_info_value(
+        &mut info,
+        SystemInfoKey::OtpRelease,
+        SystemInfoValue::String("28".to_owned()),
+    );
+    assert_eq!(info.otp_release.as_deref(), Some("28"));
+}
+
+#[test]
+fn apply_system_info_value_unsigned_integer_schedulers() {
+    let mut info = SystemInfo::default();
+    apply_system_info_value(
+        &mut info,
+        SystemInfoKey::Schedulers,
+        SystemInfoValue::UnsignedInteger(8),
+    );
+    assert_eq!(info.schedulers, Some(8));
+}
+
+#[test]
+fn apply_system_info_value_boolean_smp_support() {
+    let mut info = SystemInfo::default();
+    apply_system_info_value(
+        &mut info,
+        SystemInfoKey::SmpSupport,
+        SystemInfoValue::Boolean(true),
+    );
+    assert_eq!(info.smp_support, Some(true));
+}
+
+#[test]
+fn apply_system_info_value_logical_processors() {
+    let mut info = SystemInfo::default();
+    apply_system_info_value(
+        &mut info,
+        SystemInfoKey::LogicalProcessors,
+        SystemInfoValue::LogicalProcessors(Some(4)),
+    );
+    assert_eq!(info.logical_processors, Some(Some(4)));
+}
+
+#[test]
+fn apply_system_info_value_wrong_variant_is_noop() {
+    // Passing a value whose variant does not match the key leaves the field unset.
+    // This documents the opt-in accumulation contract: mismatched variant = no update.
+    let mut info = SystemInfo::default();
+    apply_system_info_value(
+        &mut info,
+        SystemInfoKey::Schedulers,
+        SystemInfoValue::Boolean(true),
+    );
+    assert_eq!(info.schedulers, None);
+}
+
+// ---------------------------------------------------------------------------
+// Decoder u64->u32 overflow guard (F-0003)
+//
+// OTP returns non_neg_integer() for logical_processors, which can in theory
+// be > u32::MAX. Without the bounds check the decoder would silently truncate,
+// producing a wildly wrong value. The guard must surface DecodeKey.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn logical_processors_u64_overflow_is_rejected() {
+    // u32::MAX + 1 cannot fit in u32 and must not silently wrap.
+    let overflow = u32::MAX as u64 + 1;
+    let reply = Term::Integer(overflow as i32); // won't fit, but we need a BigInt for real test
+    // Build a Term that carries the value via BigInt path.
+    use rizer_etf::{BigInt, Sign};
+    let reply = Term::BigInt(BigInt {
+        sign: Sign::Positive,
+        digits: {
+            let mut v = Vec::new();
+            let mut r = overflow;
+            while r > 0 {
+                v.push((r & 0xff) as u8);
+                r >>= 8;
+            }
+            v
+        },
+    });
+    let err =
+        parse_system_info_reply(reply, SystemInfoKey::LogicalProcessors, SYSTEM_INFO).unwrap_err();
+    assert!(
+        matches!(err, SystemInfoError::DecodeKey { .. }),
+        "expected DecodeKey for overflowing value, got {err:?}"
+    );
+}
+
+#[test]
+fn cpu_quota_u64_overflow_is_rejected() {
+    use rizer_etf::{BigInt, Sign};
+    let overflow = u32::MAX as u64 + 1;
+    let reply = Term::BigInt(BigInt {
+        sign: Sign::Positive,
+        digits: {
+            let mut v = Vec::new();
+            let mut r = overflow;
+            while r > 0 {
+                v.push((r & 0xff) as u8);
+                r >>= 8;
+            }
+            v
+        },
+    });
+    let err = parse_system_info_reply(reply, SystemInfoKey::CpuQuota, SYSTEM_INFO).unwrap_err();
+    assert!(
+        matches!(err, SystemInfoError::DecodeKey { .. }),
+        "expected DecodeKey for overflowing cpu_quota value, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// decode_string: non-integer charlist element surfaces as DecodeKey (F-0010)
+//
+// The silent `_ => {}` drop allowed malformed charlists to produce truncated
+// strings. A charlist element that is neither SmallInteger nor Integer
+// indicates an OTP version mismatch and must surface as an error.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn decode_string_charlist_atom_element_is_rejected() {
+    // A charlist like [$a, bad_atom, $c] -- the atom element must error, not be dropped.
+    let reply = Term::List {
+        elements: vec![
+            Term::SmallInteger(b'a' as u8),
+            atom_term("bad_atom"),
+            Term::SmallInteger(b'c' as u8),
+        ],
+        tail: Box::new(Term::Nil),
+    };
+    let err = parse_system_info_reply(reply, SystemInfoKey::OtpRelease, SYSTEM_INFO).unwrap_err();
+    assert!(
+        matches!(err, SystemInfoError::DecodeKey { .. }),
+        "expected DecodeKey for non-integer charlist element, got {err:?}"
+    );
+}
+
+#[test]
+fn decode_string_charlist_binary_element_is_rejected() {
+    // A binary inside a charlist is also an invalid shape.
+    let reply = Term::List {
+        elements: vec![Term::Binary(b"28".to_vec())],
+        tail: Box::new(Term::Nil),
+    };
+    let err = parse_system_info_reply(reply, SystemInfoKey::OtpRelease, SYSTEM_INFO).unwrap_err();
+    assert!(
+        matches!(err, SystemInfoError::DecodeKey { .. }),
+        "expected DecodeKey for binary charlist element, got {err:?}"
+    );
+}
+
+#[test]
+fn decode_string_valid_charlist_succeeds() {
+    // Sanity: a charlist of valid codepoints still decodes correctly after the fix.
+    let reply = Term::List {
+        elements: vec![
+            Term::SmallInteger(b'h' as u8),
+            Term::SmallInteger(b'i' as u8),
+        ],
+        tail: Box::new(Term::Nil),
+    };
+    let val = parse_system_info_reply(reply, SystemInfoKey::OtpRelease, SYSTEM_INFO).unwrap();
+    assert!(
+        matches!(&val, SystemInfoValue::String(s) if s == "hi"),
+        "expected String(\"hi\"), got {val:?}"
+    );
 }
 
 #[test]

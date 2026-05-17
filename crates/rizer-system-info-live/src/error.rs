@@ -55,6 +55,16 @@ pub enum SystemInfoLiveError {
     #[error("rpc encode failed: {0}")]
     RpcEncode(#[source] RpcEncodeError),
 
+    /// A `SystemFlag` u32 value exceeds `i32::MAX` and cannot be encoded
+    /// without silent truncation.
+    #[error("system_flag value {value} for flag {flag} exceeds i32::MAX and cannot be encoded")]
+    FlagValueOverflow {
+        /// The flag atom name (e.g. `"backtrace_depth"`).
+        flag: &'static str,
+        /// The out-of-range value.
+        value: u32,
+    },
+
     /// Round-trip exceeded the per-call timeout.
     #[error("rpc round-trip timed out for {call}")]
     RpcTimeout {
@@ -82,6 +92,9 @@ impl From<SystemInfoError> for SystemInfoLiveError {
             SystemInfoError::UnexpectedReply { call, term } => Self::UnexpectedReply { call, term },
             SystemInfoError::DecodeKey { call, key, got } => Self::DecodeKey { call, key, got },
             SystemInfoError::RpcEncode(e) => Self::RpcEncode(e),
+            SystemInfoError::FlagValueOverflow { flag, value } => {
+                Self::FlagValueOverflow { flag, value }
+            }
         }
     }
 }

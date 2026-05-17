@@ -13,6 +13,7 @@
 
 use rizer_etf::Term;
 
+use crate::error::SystemInfoError;
 use crate::keys::{
     MemoryType, NodeFilter, NodesInfoOptions, StatisticsKey, SystemFlag, SystemInfoKey, known_atom,
 };
@@ -150,11 +151,17 @@ pub fn encode_nodes_with_info_call(filter: &NodeFilter, opts: &NodesInfoOptions)
 ///
 /// The reply is the previous value of the flag (not `{ok, PrevValue}`).
 ///
+/// Returns `Err(SystemInfoError::FlagValueOverflow)` if a `u32` flag value
+/// exceeds `i32::MAX` and cannot be encoded without silent truncation.
+/// OTP's `system_flag/2` BIF accepts small integers for all `u32`-typed
+/// variants; values above `i32::MAX` would wrap to a negative integer on the
+/// wire and result in `badarg` or wrong behaviour at the remote end.
+///
 /// Reference: `erts/preloaded/src/erlang.erl::system_flag/2`, lines 9912-9975.
-pub fn encode_system_flag_call(flag: &SystemFlag) -> RpcEnvelope {
+pub fn encode_system_flag_call(flag: &SystemFlag) -> Result<RpcEnvelope, SystemInfoError> {
     let flag_atom = Term::Atom(known_atom(flag.flag_name()));
-    let value_term = system_flag_value_to_term(flag);
-    RpcEnvelope {
+    let value_term = system_flag_value_to_term(flag)?;
+    Ok(RpcEnvelope {
         module: known_atom("erlang"),
         function: known_atom("system_flag"),
         args: Term::List {
@@ -162,7 +169,7 @@ pub fn encode_system_flag_call(flag: &SystemFlag) -> RpcEnvelope {
             tail: Box::new(Term::Nil),
         },
         label: "erlang:system_flag",
-    }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -211,19 +218,35 @@ fn node_filter_to_term(filter: &NodeFilter) -> Term {
 
 /// Convert the value portion of a `SystemFlag` to its wire term.
 ///
-/// u32 values are encoded as `Term::Integer(i32)` -- scheduler counts are
-/// bounded well within i32::MAX on any realistic system.
-fn system_flag_value_to_term(flag: &SystemFlag) -> Term {
-    match flag {
-        SystemFlag::BacktraceDepth(n) => Term::Integer(*n as i32),
-        SystemFlag::FullsweepAfter(n) => Term::Integer(*n as i32),
+/// u32 values are encoded as `Term::Integer(i32)`. Values above `i32::MAX`
+/// are rejected with `FlagValueOverflow` -- a silent `as i32` cast would
+/// produce a negative integer on the wire, which OTP would reject as `badarg`
+/// or silently misinterpret.
+fn system_flag_value_to_term(flag: &SystemFlag) -> Result<Term, SystemInfoError> {
+    let term = match flag {
+        SystemFlag::BacktraceDepth(n) => Term::Integer(u32_to_flag_i32(*n, flag.flag_name())?),
+        SystemFlag::FullsweepAfter(n) => Term::Integer(u32_to_flag_i32(*n, flag.flag_name())?),
         SystemFlag::SchedulerWallTime(b) => {
             Term::Atom(known_atom(if *b { "true" } else { "false" }))
         }
         SystemFlag::MicrostateAccounting(a) => Term::Atom(known_atom(a.atom_name())),
-        SystemFlag::SchedulersOnline(n) => Term::Integer(*n as i32),
-        SystemFlag::DirtyCpuSchedulersOnline(n) => Term::Integer(*n as i32),
+        SystemFlag::SchedulersOnline(n) => Term::Integer(u32_to_flag_i32(*n, flag.flag_name())?),
+        SystemFlag::DirtyCpuSchedulersOnline(n) => {
+            Term::Integer(u32_to_flag_i32(*n, flag.flag_name())?)
+        }
         SystemFlag::MultiScheduling(s) => Term::Atom(known_atom(s.atom_name())),
-        SystemFlag::OutstandingSystemRequestsLimit(n) => Term::Integer(*n as i32),
-    }
+        SystemFlag::OutstandingSystemRequestsLimit(n) => {
+            Term::Integer(u32_to_flag_i32(*n, flag.flag_name())?)
+        }
+    };
+    Ok(term)
+}
+
+/// Guard a u32 flag value against overflow into i32.
+///
+/// OTP's `system_flag/2` accepts small integers; values above `i32::MAX`
+/// would wrap silently to negative on the wire and produce `badarg` or
+/// wrong behaviour at the remote end.
+fn u32_to_flag_i32(n: u32, flag: &'static str) -> Result<i32, SystemInfoError> {
+    i32::try_from(n).map_err(|_| SystemInfoError::FlagValueOverflow { flag, value: n })
 }

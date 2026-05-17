@@ -74,6 +74,22 @@ pub enum SystemInfoError {
     /// `creation == 0`, which the wire layer never produces).
     #[error("rpc encode failed: {0}")]
     RpcEncode(#[source] RpcEncodeError),
+
+    /// A `SystemFlag` u32 value exceeds `i32::MAX` and cannot be encoded as
+    /// `Term::Integer` without truncation.
+    ///
+    /// OTP's `system_flag/2` BIF accepts small integers for all `u32`-typed
+    /// flag variants (backtrace_depth, fullsweep_after, schedulers_online,
+    /// dirty_cpu_schedulers_online, outstanding_system_requests_limit). Values
+    /// above `i32::MAX` (2 147 483 647) are rejected here rather than silently
+    /// wrapped to a negative integer on the wire.
+    #[error("system_flag value {value} for flag {flag} exceeds i32::MAX and cannot be encoded")]
+    FlagValueOverflow {
+        /// The flag atom name (e.g. `"backtrace_depth"`).
+        flag: &'static str,
+        /// The out-of-range value.
+        value: u32,
+    },
 }
 
 impl From<RpcEncodeError> for SystemInfoError {

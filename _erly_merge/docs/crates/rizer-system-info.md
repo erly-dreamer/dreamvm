@@ -2,8 +2,7 @@
 
 Status: ready (post-ADR-0017 split; sans-io codec)
 Release: v0.1
-Layer: 4 (depends on `rizer-symbols`, `rizer-etf`, `rizer-rpc`,
-`rizer-erldist`)
+Layer: 4 (depends on `rizer-symbols`, `rizer-etf`, `rizer-rpc`)
 Peer-OTP: 26.0+ (per `docs/stewardship/peer-otp-range.md` default;
 newer `SystemInfoKey` variants raise `badarg` on older peers and
 surface as `UnexpectedReply`)
@@ -103,9 +102,9 @@ pub fn apply_system_info_value(info: &mut SystemInfo, key: SystemInfoKey, val: S
   `system_info(Key)` surface. Includes integer counts,
   strings, atom enumerations, and `logical_processors`'
   `integer | unknown` shape.
-- `StatisticsKey` -- 7 variants covering the public surface
+- `StatisticsKey` -- 19 variants covering the public surface
   of `statistics/1`.
-- `MemoryType` -- 7 variants covering memory categories.
+- `MemoryType` -- 9 variants covering memory categories.
 - `NodeFilter` / `NodesInfoOptions` -- closed types for the
   `nodes/1,2` arg shapes.
 - `SystemFlag` -- mutating flags (`MicrostateAccounting`,

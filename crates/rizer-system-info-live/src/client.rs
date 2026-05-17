@@ -214,7 +214,7 @@ impl<A: Adapter> SystemInfoLive<A> {
         &mut self,
         flag: SystemFlag,
     ) -> Result<SystemFlagPrevious, SystemInfoLiveError> {
-        let env = encode_system_flag_call(&flag);
+        let env = encode_system_flag_call(&flag).map_err(SystemInfoLiveError::from)?;
         let reply = self.run_rpc(env)?;
         parse_system_flag_reply(reply, &flag, "erlang:system_flag").map_err(Into::into)
     }

@@ -118,7 +118,12 @@ pub fn parse_system_info_reply(
             }
             _ => {
                 let n = expect_nonneg_integer(&term, ErrorKey::SystemInfo(key), call)?;
-                Ok(SystemInfoValue::LogicalProcessors(Some(n as u32)))
+                let n32 = u32::try_from(n).map_err(|_| SystemInfoError::DecodeKey {
+                    call,
+                    key: ErrorKey::SystemInfo(key),
+                    got: TermDescription::Integer(n as i64),
+                })?;
+                Ok(SystemInfoValue::LogicalProcessors(Some(n32)))
             }
         },
 
@@ -208,7 +213,12 @@ pub fn parse_system_info_reply(
             Term::Atom(a) if a.as_str() == "unknown" => Ok(SystemInfoValue::CpuQuota(None)),
             _ => {
                 let n = expect_nonneg_integer(&term, ErrorKey::SystemInfo(key), call)?;
-                Ok(SystemInfoValue::CpuQuota(Some(n as u32)))
+                let n32 = u32::try_from(n).map_err(|_| SystemInfoError::DecodeKey {
+                    call,
+                    key: ErrorKey::SystemInfo(key),
+                    got: TermDescription::Integer(n as i64),
+                })?;
+                Ok(SystemInfoValue::CpuQuota(Some(n32)))
             }
         },
 
@@ -1178,6 +1188,12 @@ fn expect_tuple_ref<'a>(
 }
 
 /// Decode a string from a binary or charlist term.
+///
+/// OTP encodes string-typed `system_info` keys as either a UTF-8 binary or a
+/// charlist (list of codepoint integers). Any element that is neither
+/// `SmallInteger` nor `Integer` surfaces as `DecodeKey` rather than being
+/// silently dropped -- a charlist containing unexpected term shapes indicates
+/// an OTP version mismatch and should not silently produce a truncated string.
 fn decode_string(t: &Term, key: ErrorKey, call: &'static str) -> Result<String, SystemInfoError> {
     match t {
         Term::Binary(bytes) => Ok(String::from_utf8_lossy(bytes).into_owned()),
@@ -1195,7 +1211,13 @@ fn decode_string(t: &Term, key: ErrorKey, call: &'static str) -> Result<String, 
                             s.push(c);
                         }
                     }
-                    _ => {}
+                    other => {
+                        return Err(SystemInfoError::DecodeKey {
+                            call,
+                            key,
+                            got: describe_term(other),
+                        });
+                    }
                 }
             }
             Ok(s)
