@@ -185,11 +185,27 @@ fn idx_v0_parses() {
     assert_eq!(idx.file_counters, vec![50]);
 }
 
+/// OTP's `read_index_file/1` returns `{1, 0, 0, 0}` (CurFileNo=1) on
+/// any empty or corrupt/unrecognised `.idx` file
+/// (`disk_log_1.erl:1262-1268`). Empty bytes and a corrupt blob that
+/// doesn't match any recognised format must both fall back to
+/// `cur_file: 1`.
 #[test]
-fn idx_empty_falls_back_to_zero() {
+fn idx_empty_falls_back_to_otp_default_cur_file_1() {
     let idx = parse_index(&[]).expect("parses");
     assert_eq!(idx.version, 0);
-    assert_eq!(idx.cur_file, 0);
+    assert_eq!(idx.cur_file, 1);
+    assert!(idx.file_counters.is_empty());
+}
+
+/// A blob that begins with a zero byte but is too short to match any
+/// recognised v1 / v2 pattern also falls back to `cur_file: 1`.
+#[test]
+fn idx_corrupt_too_short_falls_back_to_otp_default_cur_file_1() {
+    // 1-byte blob starting with 0x00: not long enough for v1 (need >=5
+    // bytes) and not long enough for v2 (need >=10 bytes).
+    let idx = parse_index(&[0x00]).expect("parses");
+    assert_eq!(idx.cur_file, 1);
     assert!(idx.file_counters.is_empty());
 }
 
