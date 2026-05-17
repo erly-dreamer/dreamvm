@@ -235,6 +235,78 @@ fn peer_roundtrip() {
     let _ = peer;
 }
 
+/// `start -> analyse_limit -> stop` records three envelopes in order.
+#[test]
+fn start_analyse_limit_stop_sends_three_envelopes_in_order() {
+    let replies = vec![
+        Term::SmallInteger(0), // start
+        valid_analyse_reply(), // analyse_limit
+        Term::SmallInteger(0), // stop
+    ];
+    let (mut live, sent) = build_live(replies);
+
+    live.start(&CprofScope::All).expect("start");
+    live.analyse_limit(5).expect("analyse_limit");
+    live.stop().expect("stop");
+
+    let messages = sent.borrow();
+    assert_eq!(messages.len(), 3);
+
+    let (m0, f0) = extract_call_target(&messages[0]);
+    assert_eq!((m0.as_str(), f0.as_str()), ("cprof", "start"));
+
+    let (m1, f1) = extract_call_target(&messages[1]);
+    assert_eq!((m1.as_str(), f1.as_str()), ("cprof", "analyse"));
+
+    let (m2, f2) = extract_call_target(&messages[2]);
+    assert_eq!((m2.as_str(), f2.as_str()), ("cprof", "stop"));
+}
+
+/// `start -> analyse_module -> stop` records three envelopes in order.
+#[test]
+fn start_analyse_module_stop_sends_three_envelopes_in_order() {
+    use rizer_symbols::Atom;
+
+    let replies = vec![
+        Term::SmallInteger(0), // start
+        valid_analyse_reply(), // analyse_module
+        Term::SmallInteger(0), // stop
+    ];
+    let (mut live, sent) = build_live(replies);
+
+    let module = Atom::from_utf8(b"lists").unwrap();
+    live.start(&CprofScope::All).expect("start");
+    live.analyse_module(&module, 5).expect("analyse_module");
+    live.stop().expect("stop");
+
+    let messages = sent.borrow();
+    assert_eq!(messages.len(), 3);
+
+    let (m0, f0) = extract_call_target(&messages[0]);
+    assert_eq!((m0.as_str(), f0.as_str()), ("cprof", "start"));
+
+    let (m1, f1) = extract_call_target(&messages[1]);
+    assert_eq!((m1.as_str(), f1.as_str()), ("cprof", "analyse"));
+
+    let (m2, f2) = extract_call_target(&messages[2]);
+    assert_eq!((m2.as_str(), f2.as_str()), ("cprof", "stop"));
+}
+
+/// `duration_to_ms` ceiling-rounds non-evenly-divisible inputs.
+///
+/// `Duration::from_micros(1500)` is 1.5ms; the round-up rule must
+/// surface 2ms so the remote sleep covers the full window.
+#[test]
+fn duration_to_ms_rounds_up_sub_millisecond_remainder() {
+    use rizer_cprof_live::_internals::duration_to_ms;
+    assert_eq!(duration_to_ms(Duration::from_micros(1500)), 2);
+    // Boundary cases.
+    assert_eq!(duration_to_ms(Duration::from_millis(1)), 1);
+    assert_eq!(duration_to_ms(Duration::from_micros(1)), 1);
+    assert_eq!(duration_to_ms(Duration::ZERO), 0);
+    assert_eq!(duration_to_ms(Duration::from_millis(5)), 5);
+}
+
 /// restart records a cprof:restart envelope.
 #[test]
 fn restart_sends_restart_envelope() {
