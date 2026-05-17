@@ -133,10 +133,12 @@ pub enum PackageSource {
         /// The source-tag atom (e.g. "path", "hg",
         /// "fossil") preserved verbatim.
         tag: String,
-        /// The remainder of the source tuple as raw text
-        /// from the source file. Lossy; consumers needing
-        /// structured access prompt this crate to add a
-        /// dedicated variant.
+        /// The remainder of the source tuple formatted as
+        /// a human-readable string. For mix.lock entries
+        /// this is raw source text; for rebar.lock entries
+        /// it is a Debug-formatted ETF representation.
+        /// Lossy; consumers needing structured access
+        /// prompt this crate to add a dedicated variant.
         payload: String,
     },
 }

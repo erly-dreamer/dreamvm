@@ -26,9 +26,9 @@
 //! mix has repo but no level; `Option` carries that format asymmetry honestly
 //! without the consumer needing to track which format the value came from.
 //!
-//! `checksum_outer` / `checksum_inner` for rebar3 entries are `None` at v0.1
-//! because the rebar3 hash terms live in a separate second term; see the scope
-//! doc's Deferred section for the engineering reason.
+//! `checksum_outer` / `checksum_inner` for rebar3 entries are populated from
+//! the optional `pkg_hash` / `pkg_hash_ext` second top-level term when present
+//! and well-formed; absent or malformed second terms leave them `None`.
 //!
 //! Layer 4 per ADR 0001 (depends on `rizer-etf`, `rizer-erl-term`,
 //! `rizer-source`). Sans-io per ADR 0002. No `unsafe`.
@@ -60,10 +60,11 @@ pub use types::{LockedPackage, Lockfile, PackageSource};
 ///   `rebar_config:write_lock_file/2`, rebar3 emits whichever shape its
 ///   internal `NewLocks` value happens to be.
 ///
-/// In both shapes each dep is `{Name, Source, Level}`. An optional second
-/// top-level term (the `pkg_hash` / `pkg_hash_ext` list) is silently
-/// ignored at v0.1; `checksum_outer` and `checksum_inner` are `None` for
-/// all returned packages.
+/// In both shapes each dep is `{Name, Source, Level}`. When an optional
+/// second top-level term (the `pkg_hash` / `pkg_hash_ext` list) is present
+/// and well-formed, `checksum_outer` and `checksum_inner` are populated from
+/// it. An absent or malformed second term leaves checksums as `None`
+/// (best-effort enrichment; the parse never fails due to a missing term).
 ///
 /// The degenerate `[].` form (empty dep list) parses to
 /// `Lockfile { format_version: None, packages: vec![] }`.

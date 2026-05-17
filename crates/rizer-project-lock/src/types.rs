@@ -52,9 +52,8 @@ pub struct LockedPackage {
     /// Consumers needing a uniform form uppercase / lowercase before
     /// comparing.
     ///
-    /// `None` for rebar3 at v0.1 (the hashes live in the second
-    /// top-level term; see the scope doc's Deferred section) and for
-    /// git-sourced entries in both formats.
+    /// `None` when the rebar.lock second term (`pkg_hash` / `pkg_hash_ext`)
+    /// is absent or malformed, and for git-sourced entries in both formats.
     pub checksum_outer: Option<String>,
 
     /// SHA-256 checksum of the package contents (the "inner" hash).
@@ -116,9 +115,11 @@ pub enum PackageSource {
         /// The source-tag atom preserved verbatim (e.g. `"path"`, `"hg"`).
         tag: String,
 
-        /// The remainder of the source tuple as raw text from the source
-        /// file. Lossy; consumers needing structured access prompt this
-        /// crate to add a dedicated variant.
+        /// The remainder of the source tuple formatted as a human-readable
+        /// string. For mix.lock entries this is the raw source text; for
+        /// rebar.lock entries it is a Debug-formatted representation of the
+        /// parsed ETF terms. Lossy; consumers needing structured access
+        /// prompt this crate to add a dedicated variant.
         payload: String,
     },
 }
