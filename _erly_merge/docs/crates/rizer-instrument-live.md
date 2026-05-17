@@ -131,7 +131,9 @@ impl<A: Adapter> InstrumentLive<A> {
     pub fn peer(&self) -> &PeerInfo;
 
     /// Explicit close. Equivalent to letting `InstrumentLive` drop;
-    /// surfaced for symmetry with `rizer-erldist-blocking`.
+    /// a call-site marker only. Unlike `DistConnection::close`, this
+    /// does not return adapter-level teardown errors (the wrapper
+    /// holds no resources of its own).
     pub fn close(self);
 }
 ```

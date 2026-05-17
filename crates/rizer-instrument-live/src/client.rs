@@ -78,8 +78,13 @@ impl<A: Adapter> InstrumentLive<A> {
         &self.peer_info
     }
 
-    /// Explicit close. Equivalent to letting `InstrumentLive` drop;
-    /// surfaced for symmetry with `rizer-erldist-blocking::DistConnection`.
+    /// Explicit close. Equivalent to letting `InstrumentLive` drop --
+    /// the wrapper holds no resources of its own, so this is a marker
+    /// for call-site clarity, not a structured-shutdown handle. Unlike
+    /// `rizer-erldist-blocking::DistConnection::close`, this method
+    /// does not surface adapter-level teardown errors; if a caller
+    /// needs them, drop the wrapper, recover the adapter (out of scope
+    /// for v0.1; see Open Questions), and call its own close.
     pub fn close(self) {
         drop(self);
     }
