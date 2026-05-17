@@ -85,9 +85,19 @@ impl<'a> DetsFile<'a> {
 
     /// Iterate every active object as a decoded
     /// [`rizer_etf::Term`] in slot order. Free collections
-    /// are skipped silently. Iterator yields `Err` per object
-    /// for malformed payloads (the iterator does not stop on
-    /// the first error; consumers decide whether to halt).
+    /// are skipped silently.
+    ///
+    /// Resilience tiers:
+    /// - *Object-level errors* (`ObjectOverflow`, `Etf`,
+    ///   `ObjectNotTuple`, `KeyposOutOfRange`) are yielded as
+    ///   `Err` for the offending object and iteration continues
+    ///   with the next slot. Consumers decide whether to halt.
+    /// - *Collection-level errors* (`PointerOutOfRange`,
+    ///   `CollectionOverflow`, and other framing failures from
+    ///   `decode_collection`) yield a single `Err` and stop the
+    ///   iterator. The on-disk pointer chain is unreliable past
+    ///   that point, so continuing would surface fabricated
+    ///   data.
     pub fn objects(&self)
         -> impl Iterator<Item = Result<DetsObject, DetsError>> + '_;
 
