@@ -199,9 +199,11 @@ need to depend on `rowan` directly.
 input produces a tree; the `errors` field captures recovery sites.
 
 The crate does NOT panic on user input. The only panics are on
-internal invariant violations (a grammar fails to load — only
+internal invariant violations: a grammar fails to load (only
 possible if the linked grammar version is incompatible at link
-time, not from input bytes).
+time, not from input bytes), or tree-sitter returning no tree
+without cancellation having been set (a library-level invariant
+the crate does not arm).
 
 ## Out of scope
 

@@ -81,9 +81,9 @@ pub struct ParseOptions {
 ///
 /// # Panics
 ///
-/// Panics only if the linked tree-sitter grammar fails to load (a link-time
-/// invariant violation that cannot be triggered by user input). Under normal
-/// build conditions this cannot happen.
+/// Panics only on tree-sitter invariant violations (grammar fails to load, or
+/// parsing returns no tree without cancellation having been set). Neither path
+/// can be triggered by user input; both are link- or library-level invariants.
 pub fn parse(language: Language, source: &str) -> ParsedSource {
     parse_with_options(language, source, &ParseOptions::default())
 }
@@ -97,10 +97,11 @@ pub fn parse(language: Language, source: &str) -> ParsedSource {
 ///
 /// # Panics
 ///
-/// Panics only if the linked tree-sitter grammar fails to load -- a link-time
-/// invariant violation that cannot be triggered by user input. All grammars are
-/// statically linked; the `expect` call here documents the contract, not a
-/// runtime failure mode.
+/// Panics only on tree-sitter invariant violations: the linked grammar
+/// failing to load (a link-time invariant, all grammars are statically linked),
+/// or `Parser::parse` returning `None` without cancellation having been set
+/// (a library-level invariant). Neither path can be triggered by user input;
+/// the `expect` calls document the contracts, not runtime failure modes.
 pub fn parse_with_options(
     language: Language,
     source: &str,
