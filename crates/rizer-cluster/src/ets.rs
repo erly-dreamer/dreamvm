@@ -112,6 +112,15 @@ pub enum EtsInfoKey {
     WriteConcurrency,
     /// Whether the table is compressed.
     Compressed,
+    /// The table identifier (`tid()`): a reference for unnamed tables, or the
+    /// atom name for named tables. Matches the shape of `EtsTableId`.
+    Id,
+    /// Whether the table was created with the `named_table` option.
+    NamedTable,
+    /// The node that owns the table (always the local node for local tables).
+    Node,
+    /// Whether decentralized counters are enabled for `size` and `memory`.
+    DecentralizedCounters,
 }
 
 impl EtsInfoKey {
@@ -128,6 +137,10 @@ impl EtsInfoKey {
         EtsInfoKey::ReadConcurrency,
         EtsInfoKey::WriteConcurrency,
         EtsInfoKey::Compressed,
+        EtsInfoKey::Id,
+        EtsInfoKey::NamedTable,
+        EtsInfoKey::Node,
+        EtsInfoKey::DecentralizedCounters,
     ];
 
     /// The atom name OTP expects for this key.
@@ -144,6 +157,10 @@ impl EtsInfoKey {
             Self::ReadConcurrency => "read_concurrency",
             Self::WriteConcurrency => "write_concurrency",
             Self::Compressed => "compressed",
+            Self::Id => "id",
+            Self::NamedTable => "named_table",
+            Self::Node => "node",
+            Self::DecentralizedCounters => "decentralized_counters",
         }
     }
 }
@@ -211,6 +228,14 @@ pub struct EtsInfo {
     pub write_concurrency: Option<EtsWriteConcurrency>,
     /// Compression flag.
     pub compressed: Option<bool>,
+    /// Table identifier (`id` key): a reference or atom name, matching `EtsTableId`.
+    pub id: Option<EtsTableId>,
+    /// Whether the table was created with `named_table`.
+    pub named_table: Option<bool>,
+    /// The owning node (always the local node for local tables).
+    pub node: Option<Atom>,
+    /// Whether decentralized counters are enabled.
+    pub decentralized_counters: Option<bool>,
 }
 
 // ---------------------------------------------------------------------------
@@ -387,6 +412,30 @@ fn apply_ets_info_key(
         }
         EtsInfoKey::Compressed => {
             info.compressed = Some(expect_bool(value, "ets:info compressed")?);
+        }
+        EtsInfoKey::Id => {
+            // `id` is a `tid()`: a reference for unnamed tables, or an atom for named tables.
+            let id = match value {
+                Term::Reference(r) => EtsTableId::Reference(r.clone()),
+                Term::Atom(a) => EtsTableId::Name(a.clone()),
+                other => {
+                    return Err(ReplyParseError::UnexpectedShape {
+                        context: "ets:info id",
+                        got: describe_term(other),
+                    });
+                }
+            };
+            info.id = Some(id);
+        }
+        EtsInfoKey::NamedTable => {
+            info.named_table = Some(expect_bool(value, "ets:info named_table")?);
+        }
+        EtsInfoKey::Node => {
+            info.node = Some(expect_atom(value, "ets:info node")?);
+        }
+        EtsInfoKey::DecentralizedCounters => {
+            info.decentralized_counters =
+                Some(expect_bool(value, "ets:info decentralized_counters")?);
         }
     }
     Ok(())

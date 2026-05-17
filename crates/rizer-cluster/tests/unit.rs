@@ -784,6 +784,120 @@ fn ets_info_bad_type_atom_returns_error() {
 }
 
 // ---------------------------------------------------------------------------
+// ets::info -- widened keys: id, named_table, node, decentralized_counters
+// ---------------------------------------------------------------------------
+
+#[test]
+fn ets_info_id_reference() {
+    let mut rpc = test_rpc();
+    let table = EtsTableId::Name(atom("t"));
+    let keys = EtsInfoKeys(vec![EtsInfoKey::Id]);
+    let (_, _, parser) = rizer_cluster::ets::info(&mut rpc, table, keys).expect("ets:info");
+    let r = test_ref();
+    let reply = make_list(vec![tuple2(
+        Term::Atom(atom("id")),
+        Term::Reference(r.clone()),
+    )]);
+    let result = parser.parse(reply).expect("parse ets id (ref)");
+    assert!(
+        matches!(result.id, Some(EtsTableId::Reference(_))),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn ets_info_id_named_atom() {
+    let mut rpc = test_rpc();
+    let table = EtsTableId::Name(atom("t"));
+    let keys = EtsInfoKeys(vec![EtsInfoKey::Id]);
+    let (_, _, parser) = rizer_cluster::ets::info(&mut rpc, table, keys).expect("ets:info");
+    let reply = make_list(vec![tuple2(Term::Atom(atom("id")), Term::Atom(atom("t")))]);
+    let result = parser.parse(reply).expect("parse ets id (atom)");
+    assert!(
+        matches!(&result.id, Some(EtsTableId::Name(a)) if a.as_str() == "t"),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn ets_info_id_malformed() {
+    let mut rpc = test_rpc();
+    let table = EtsTableId::Name(atom("t"));
+    let keys = EtsInfoKeys(vec![EtsInfoKey::Id]);
+    let (_, _, parser) = rizer_cluster::ets::info(&mut rpc, table, keys).expect("ets:info");
+    let reply = make_list(vec![tuple2(Term::Atom(atom("id")), Term::Integer(42))]);
+    let err = parser.parse(reply).expect_err("integer id should fail");
+    assert!(matches!(
+        err,
+        ReplyParseError::UnexpectedShape {
+            context: "ets:info id",
+            ..
+        }
+    ));
+}
+
+#[test]
+fn ets_info_named_table_true() {
+    let mut rpc = test_rpc();
+    let table = EtsTableId::Name(atom("t"));
+    let keys = EtsInfoKeys(vec![EtsInfoKey::NamedTable]);
+    let (_, _, parser) = rizer_cluster::ets::info(&mut rpc, table, keys).expect("ets:info");
+    let reply = make_list(vec![tuple2(
+        Term::Atom(atom("named_table")),
+        Term::Atom(atom("true")),
+    )]);
+    let result = parser.parse(reply).expect("parse ets named_table");
+    assert_eq!(result.named_table, Some(true));
+}
+
+#[test]
+fn ets_info_named_table_false() {
+    let mut rpc = test_rpc();
+    let table = EtsTableId::Name(atom("t"));
+    let keys = EtsInfoKeys(vec![EtsInfoKey::NamedTable]);
+    let (_, _, parser) = rizer_cluster::ets::info(&mut rpc, table, keys).expect("ets:info");
+    let reply = make_list(vec![tuple2(
+        Term::Atom(atom("named_table")),
+        Term::Atom(atom("false")),
+    )]);
+    let result = parser.parse(reply).expect("parse ets named_table false");
+    assert_eq!(result.named_table, Some(false));
+}
+
+#[test]
+fn ets_info_node_atom() {
+    let mut rpc = test_rpc();
+    let table = EtsTableId::Name(atom("t"));
+    let keys = EtsInfoKeys(vec![EtsInfoKey::Node]);
+    let (_, _, parser) = rizer_cluster::ets::info(&mut rpc, table, keys).expect("ets:info");
+    let reply = make_list(vec![tuple2(
+        Term::Atom(atom("node")),
+        Term::Atom(atom("mynode@host")),
+    )]);
+    let result = parser.parse(reply).expect("parse ets node");
+    assert!(
+        matches!(&result.node, Some(a) if a.as_str() == "mynode@host"),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn ets_info_decentralized_counters_true() {
+    let mut rpc = test_rpc();
+    let table = EtsTableId::Name(atom("t"));
+    let keys = EtsInfoKeys(vec![EtsInfoKey::DecentralizedCounters]);
+    let (_, _, parser) = rizer_cluster::ets::info(&mut rpc, table, keys).expect("ets:info");
+    let reply = make_list(vec![tuple2(
+        Term::Atom(atom("decentralized_counters")),
+        Term::Atom(atom("true")),
+    )]);
+    let result = parser
+        .parse(reply)
+        .expect("parse ets decentralized_counters");
+    assert_eq!(result.decentralized_counters, Some(true));
+}
+
+// ---------------------------------------------------------------------------
 // system::system_info
 // ---------------------------------------------------------------------------
 
