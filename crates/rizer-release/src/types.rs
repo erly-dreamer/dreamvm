@@ -1,9 +1,10 @@
 //! Public types for the release walker.
 //!
 //! All types that carry a lifetime `'a` borrow from the decompressed tarball
-//! bytes held internally by the `Release` value. No cloning of payload bytes;
-//! the lifetime cost is that consumers must keep the `Release` alive for as
-//! long as they hold any slice from it.
+//! bytes supplied to [`crate::from_tarball_bytes`].  Callers must keep those
+//! bytes alive for as long as they hold any [`Release`] or slice derived from
+//! it.  No payload bytes are cloned; the trade-off is an explicit lifetime
+//! rather than owned storage.
 
 use std::collections::BTreeMap;
 
@@ -17,8 +18,9 @@ use rizer_symbols::Atom;
 /// A typed view over an OTP release tarball.
 ///
 /// All `Option<&'a [u8]>` fields and `BTreeMap<_, &'a [u8]>` fields borrow
-/// from the decompressed bytes held inside the `Release`; see the module-level
-/// note in `lib.rs` about the two-step construction pattern.
+/// from the decompressed bytes passed to [`crate::from_tarball_bytes`].
+/// See the module-level note in `lib.rs` about the two-step construction
+/// pattern and lifetime obligations.
 ///
 /// The `Release` value is concerned with *shape*, not *consistency*. It does
 /// not verify that every application in `.rel` has a matching `lib/` directory,

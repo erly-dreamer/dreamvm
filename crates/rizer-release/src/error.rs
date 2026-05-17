@@ -81,13 +81,16 @@ pub enum ReleaseError {
         detail: String,
     },
 
-    /// Two tarball entries claimed the same role (e.g. two `.rel` files,
+    /// Two tarball entries claimed the same role (e.g. two `.boot` files,
     /// or two `<App>-<Vsn>/ebin/<App>.app` files for the same application).
+    ///
+    /// `paths` always contains exactly two elements: the first entry seen and
+    /// the conflicting entry.
     #[error("duplicate entry for role {role:?}: {paths:?}")]
     DuplicatePath {
         /// Short label for the role that was duplicated.
         role: &'static str,
-        /// Paths of all entries claiming that role.
+        /// The two tarball paths that claimed the same role: `[first, duplicate]`.
         paths: Vec<String>,
     },
 

@@ -4,13 +4,14 @@
 //! via the gzip magic bytes `\x1f\x8b`), decompresses if necessary, walks
 //! every tar entry, classifies each by its canonical OTP layout role, and
 //! assembles a [`Release`] value whose slice fields borrow from the
-//! decompressed bytes held on the heap.
+//! caller-supplied decompressed bytes.
 //!
 //! # Lifetime design
 //!
-//! The decompressed bytes live in a `Box<[u8]>` kept inside `ReleaseInner`.
-//! `Release<'a>` borrows from those bytes; the two-step construction
-//! API (see `lib.rs`) makes the lifetime explicit to the caller.
+//! `Release<'a>` borrows from the `&[u8]` passed to `from_tarball_bytes`.
+//! Callers must keep the decompressed byte slice alive for as long as they
+//! hold any [`Release`] or its inner slices.  The two-step construction
+//! pattern (see `lib.rs`) makes this lifetime explicit.
 //!
 //! # Path classification
 //!
@@ -98,11 +99,13 @@ struct TarWalker {
     rel_vsn: Option<String>,
     // candidate .rel file: (path, offset, len)
     rel_candidates: Vec<(String, usize, usize)>,
-    script_entry: Option<(usize, usize)>,
-    boot_entry: Option<(usize, usize)>,
-    relup_entry: Option<(usize, usize)>,
-    sys_config_entry: Option<(usize, usize)>,
-    vm_args_entry: Option<(usize, usize)>,
+    // Single-role entries: (path, offset, len) -- path retained so DuplicatePath
+    // can report both the first and the conflicting entry.
+    script_entry: Option<(String, usize, usize)>,
+    boot_entry: Option<(String, usize, usize)>,
+    relup_entry: Option<(String, usize, usize)>,
+    sys_config_entry: Option<(String, usize, usize)>,
+    vm_args_entry: Option<(String, usize, usize)>,
 
     // lib/ level: keyed by "AppName" -> per-app accumulator
     app_accumulators: BTreeMap<String, AppAccumulator>,
@@ -116,10 +119,11 @@ struct AppAccumulator {
     name_str: String,
     vsn: String,
     dir_path: String,
-    app_file: Option<(usize, usize)>,
-    appup_file: Option<(usize, usize)>,
-    beams: BTreeMap<String, (usize, usize)>, // module_name -> (offset, len)
-    extras: Vec<(String, usize, usize)>,     // (path, offset, len)
+    // Single-role entries: (path, offset, len) -- path retained for DuplicatePath reporting.
+    app_file: Option<(String, usize, usize)>,
+    appup_file: Option<(String, usize, usize)>,
+    beams: BTreeMap<String, (String, usize, usize)>, // module_name -> (path, offset, len)
+    extras: Vec<(String, usize, usize)>,             // (path, offset, len)
 }
 
 impl TarWalker {
@@ -234,29 +238,31 @@ impl TarWalker {
                             detail: "empty module name".into(),
                         });
                     }
-                    let prev = acc.beams.insert(module_name.to_owned(), (offset, len));
-                    if prev.is_some() {
+                    let prev = acc
+                        .beams
+                        .insert(module_name.to_owned(), (full_path.to_owned(), offset, len));
+                    if let Some((prev_path, _, _)) = prev {
                         return Err(ReleaseError::DuplicatePath {
                             role: "beam",
-                            paths: vec![full_path.to_owned()],
+                            paths: vec![prev_path, full_path.to_owned()],
                         });
                     }
                 } else if *filename == format!("{app_name}.app") {
-                    if acc.app_file.is_some() {
+                    if let Some((ref prev_path, _, _)) = acc.app_file {
                         return Err(ReleaseError::DuplicatePath {
                             role: "app_file",
-                            paths: vec![full_path.to_owned()],
+                            paths: vec![prev_path.clone(), full_path.to_owned()],
                         });
                     }
-                    acc.app_file = Some((offset, len));
+                    acc.app_file = Some((full_path.to_owned(), offset, len));
                 } else if *filename == format!("{app_name}.appup") {
-                    if acc.appup_file.is_some() {
+                    if let Some((ref prev_path, _, _)) = acc.appup_file {
                         return Err(ReleaseError::DuplicatePath {
                             role: "appup_file",
-                            paths: vec![full_path.to_owned()],
+                            paths: vec![prev_path.clone(), full_path.to_owned()],
                         });
                     }
-                    acc.appup_file = Some((offset, len));
+                    acc.appup_file = Some((full_path.to_owned(), offset, len));
                 } else {
                     // ebin/<other> (e.g. .app.src, generated files)
                     acc.extras.push((full_path.to_owned(), offset, len));
@@ -309,31 +315,31 @@ impl TarWalker {
                     .push((full_path.to_owned(), offset, len));
             }
             [filename] if filename.ends_with(".script") => {
-                if self.script_entry.is_some() {
+                if let Some((ref prev_path, _, _)) = self.script_entry {
                     return Err(ReleaseError::DuplicatePath {
                         role: "script",
-                        paths: vec![full_path.to_owned()],
+                        paths: vec![prev_path.clone(), full_path.to_owned()],
                     });
                 }
-                self.script_entry = Some((offset, len));
+                self.script_entry = Some((full_path.to_owned(), offset, len));
             }
             [filename] if filename.ends_with(".boot") => {
-                if self.boot_entry.is_some() {
+                if let Some((ref prev_path, _, _)) = self.boot_entry {
                     return Err(ReleaseError::DuplicatePath {
                         role: "boot",
-                        paths: vec![full_path.to_owned()],
+                        paths: vec![prev_path.clone(), full_path.to_owned()],
                     });
                 }
-                self.boot_entry = Some((offset, len));
+                self.boot_entry = Some((full_path.to_owned(), offset, len));
             }
             [filename] if *filename == "relup" => {
-                if self.relup_entry.is_some() {
+                if let Some((ref prev_path, _, _)) = self.relup_entry {
                     return Err(ReleaseError::DuplicatePath {
                         role: "relup",
-                        paths: vec![full_path.to_owned()],
+                        paths: vec![prev_path.clone(), full_path.to_owned()],
                     });
                 }
-                self.relup_entry = Some((offset, len));
+                self.relup_entry = Some((full_path.to_owned(), offset, len));
             }
             // `sys.config.src` is rebar3's compile-time-substitution variant of
             // `sys.config`. Both occupy the same role in the release; treating
@@ -341,22 +347,22 @@ impl TarWalker {
             // sees one or the other, never both -- shipping both is a build
             // misconfiguration that surfaces here as DuplicatePath).
             [filename] if *filename == "sys.config" || *filename == "sys.config.src" => {
-                if self.sys_config_entry.is_some() {
+                if let Some((ref prev_path, _, _)) = self.sys_config_entry {
                     return Err(ReleaseError::DuplicatePath {
                         role: "sys.config",
-                        paths: vec![full_path.to_owned()],
+                        paths: vec![prev_path.clone(), full_path.to_owned()],
                     });
                 }
-                self.sys_config_entry = Some((offset, len));
+                self.sys_config_entry = Some((full_path.to_owned(), offset, len));
             }
             [filename] if *filename == "vm.args" => {
-                if self.vm_args_entry.is_some() {
+                if let Some((ref prev_path, _, _)) = self.vm_args_entry {
                     return Err(ReleaseError::DuplicatePath {
                         role: "vm.args",
-                        paths: vec![full_path.to_owned()],
+                        paths: vec![prev_path.clone(), full_path.to_owned()],
                     });
                 }
-                self.vm_args_entry = Some((offset, len));
+                self.vm_args_entry = Some((full_path.to_owned(), offset, len));
             }
             _ => {
                 // Anything else under releases/ (COOKIE, start_erl.data, etc.)
@@ -402,15 +408,15 @@ impl TarWalker {
 
             let app_file_bytes = acc
                 .app_file
-                .map(|(off, len)| slice_of(bytes, off, len, &acc.dir_path))
+                .map(|(_, off, len)| slice_of(bytes, off, len, &acc.dir_path))
                 .transpose()?;
             let appup_bytes = acc
                 .appup_file
-                .map(|(off, len)| slice_of(bytes, off, len, &acc.dir_path))
+                .map(|(_, off, len)| slice_of(bytes, off, len, &acc.dir_path))
                 .transpose()?;
 
             let mut beams: BTreeMap<Atom, &'a [u8]> = BTreeMap::new();
-            for (mod_name, (off, len)) in acc.beams {
+            for (mod_name, (_, off, len)) in acc.beams {
                 let mod_atom = Atom::from_utf8(mod_name.as_bytes()).map_err(|_| {
                     ReleaseError::BadBeamPath {
                         path: format!("{}/{}.beam", acc.dir_path, mod_name),
@@ -443,23 +449,23 @@ impl TarWalker {
 
         let relup_bytes = self
             .relup_entry
-            .map(|(off, len)| slice_of(bytes, off, len, "releases/../relup"))
+            .map(|(_, off, len)| slice_of(bytes, off, len, "releases/../relup"))
             .transpose()?;
         let script_bytes = self
             .script_entry
-            .map(|(off, len)| slice_of(bytes, off, len, "releases/../*.script"))
+            .map(|(_, off, len)| slice_of(bytes, off, len, "releases/../*.script"))
             .transpose()?;
         let boot_bytes = self
             .boot_entry
-            .map(|(off, len)| slice_of(bytes, off, len, "releases/../*.boot"))
+            .map(|(_, off, len)| slice_of(bytes, off, len, "releases/../*.boot"))
             .transpose()?;
         let sys_config_bytes = self
             .sys_config_entry
-            .map(|(off, len)| slice_of(bytes, off, len, "releases/../sys.config"))
+            .map(|(_, off, len)| slice_of(bytes, off, len, "releases/../sys.config"))
             .transpose()?;
         let vm_args_bytes = self
             .vm_args_entry
-            .map(|(off, len)| slice_of(bytes, off, len, "releases/../vm.args"))
+            .map(|(_, off, len)| slice_of(bytes, off, len, "releases/../vm.args"))
             .transpose()?;
 
         let mut extras: BTreeMap<String, &'a [u8]> = BTreeMap::new();

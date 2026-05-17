@@ -245,6 +245,7 @@ fn as_proper_list(term: &Term) -> Option<Vec<&Term>> {
 pub(crate) fn parse_string_term(term: &Term) -> Option<String> {
     match term {
         // Proper charlist: list of SmallInteger / Integer values.
+        // OTP's systools encodes .rel strings this way (STRING_EXT -> charlist).
         Term::List { elements, tail } => {
             if !matches!(tail.as_ref(), Term::Nil) {
                 return None;
@@ -261,6 +262,11 @@ pub(crate) fn parse_string_term(term: &Term) -> Option<String> {
         }
         // Empty string.
         Term::Nil => Some(String::new()),
+        // Binary-encoded string: valid when the bytes are UTF-8.
+        // External ETF encoders and term-transforming consumers may produce
+        // BINARY_EXT (109) for ASCII fields like release names and versions.
+        // Mirrors the approach in `rizer-appup::parse_version_string`.
+        Term::Binary(bytes) => std::str::from_utf8(bytes).ok().map(str::to_owned),
         _ => None,
     }
 }

@@ -4,7 +4,7 @@
 //! enforcement, and structural validation of the top-level tuple.
 
 use rizer_etf::Term;
-use rizer_release::{ApplicationStartType, RelSpec, from_rel_term};
+use rizer_release::{ApplicationStartType, RelSpec, ReleaseError, from_rel_term};
 use rizer_symbols::Atom;
 
 // ---------------------------------------------------------------------------
@@ -291,6 +291,64 @@ fn test_application_source_order_preserved() {
     let spec = from_rel_term(&term).expect("should parse");
     let names: Vec<&str> = spec.applications.iter().map(|a| a.name.as_str()).collect();
     assert_eq!(names, ["kernel", "stdlib", "sasl", "crypto", "myapp"]);
+}
+
+// ---------------------------------------------------------------------------
+// Tests: Binary-encoded strings accepted by parse_string_term
+// ---------------------------------------------------------------------------
+
+/// OTP ETF encodes short ASCII strings as charlists (STRING_EXT -> Term::List),
+/// but the public `from_rel_term` API accepts any `rizer_etf::Term`.  A caller
+/// who constructs or transforms terms (e.g. re-encoding via a different encoder)
+/// may supply `Term::Binary` for name / version fields.  Silently returning `None`
+/// would surface as `RelMalformed` rather than a successful parse -- wrong behaviour
+/// for a valid wire shape.
+#[test]
+fn test_binary_encoded_strings_accepted() {
+    // Build a .rel term where name, vsn, and erts_vsn are Term::Binary
+    // rather than the usual charlist form.
+    let name_bin = Term::Binary(b"myapp".to_vec());
+    let vsn_bin = Term::Binary(b"1.0.0".to_vec());
+    let erts_vsn_bin = Term::Binary(b"14.0".to_vec());
+    let app_vsn_bin = Term::Binary(b"9.0".to_vec());
+    let app_vsn2_bin = Term::Binary(b"5.0".to_vec());
+
+    let term = Term::Tuple(vec![
+        atom_t("release"),
+        Term::Tuple(vec![name_bin, vsn_bin]),
+        Term::Tuple(vec![atom_t("erts"), erts_vsn_bin]),
+        list_t(vec![
+            Term::Tuple(vec![atom_t("kernel"), app_vsn_bin]),
+            Term::Tuple(vec![atom_t("stdlib"), app_vsn2_bin]),
+        ]),
+    ]);
+
+    let spec = from_rel_term(&term).expect("binary-encoded strings should parse");
+    assert_eq!(spec.name, "myapp");
+    assert_eq!(spec.vsn, "1.0.0");
+    assert_eq!(spec.erts_vsn, "14.0");
+    assert_eq!(spec.applications[0].vsn, "9.0");
+}
+
+/// Non-UTF-8 binary bytes must be rejected (not fabricated or lossy-decoded).
+#[test]
+fn test_binary_non_utf8_rejected() {
+    let bad_name = Term::Binary(vec![0xFF, 0xFE]); // invalid UTF-8
+    let term = Term::Tuple(vec![
+        atom_t("release"),
+        Term::Tuple(vec![bad_name, string_t("1.0")]),
+        Term::Tuple(vec![atom_t("erts"), string_t("14.0")]),
+        list_t(vec![
+            Term::Tuple(vec![atom_t("kernel"), string_t("9.0")]),
+            Term::Tuple(vec![atom_t("stdlib"), string_t("5.0")]),
+        ]),
+    ]);
+
+    let err = from_rel_term(&term).unwrap_err();
+    assert!(
+        matches!(err, ReleaseError::RelMalformed { .. }),
+        "non-UTF-8 binary name should fail with RelMalformed, got: {err}"
+    );
 }
 
 // ---------------------------------------------------------------------------

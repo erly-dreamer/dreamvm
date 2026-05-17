@@ -78,6 +78,18 @@ pub use walk::{decompress_if_gzip, from_tarball_bytes};
 /// [`ReleaseError::SourceParse`]; structural errors from the .rel-shape
 /// validation surface as the existing `Rel*` variants without source
 /// positions.
+///
+/// # Examples
+///
+/// ```
+/// let src = br#"{release, {"myapp", "1.0"}, {erts, "14.0"},
+///  [{kernel, "9.0"}, {stdlib, "5.0"}]}."#;
+/// let spec = rizer_release::from_rel_source_bytes(src).unwrap();
+/// assert_eq!(spec.name, "myapp");
+/// assert_eq!(spec.vsn, "1.0");
+/// assert_eq!(spec.erts_vsn, "14.0");
+/// assert_eq!(spec.applications.len(), 2);
+/// ```
 pub fn from_rel_source_bytes(bytes: &[u8]) -> Result<RelSpec, ReleaseError> {
     let term = rizer_erl_term::parse_term(bytes).map_err(|e| ReleaseError::SourceParse {
         detail: e.to_string(),

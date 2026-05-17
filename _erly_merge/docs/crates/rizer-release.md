@@ -89,9 +89,9 @@ pub fn from_rel_source_bytes(bytes: &[u8]) -> Result<RelSpec, ReleaseError>;
 gzip wrapper (gzip-or-raw -- some build pipelines ship
 uncompressed tarballs; we accept both), walks the tar archive,
 and indexes entries by their canonical role. The returned
-`Release<'_>` borrows from the **decompressed** bytes (held
-internally by the value); the borrow lifetime is tied to the
-input slice.
+`Release<'_>` borrows from the **input slice** passed to the
+function; callers must keep the decompressed bytes alive for as
+long as they hold the `Release` or any slice derived from it.
 
 `from_rel_term` is the term-only entry. It accepts a parsed
 `rizer_etf::Term` (typically from a downstream `file:consult`

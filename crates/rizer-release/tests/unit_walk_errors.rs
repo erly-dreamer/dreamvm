@@ -375,6 +375,67 @@ fn test_duplicate_rel_file_different_role() {
     );
 }
 
+/// `DuplicatePath` must carry both the first and second path so consumers
+/// can report exactly which two entries collided.  A single-element `paths`
+/// vec is misleading given the field is typed `Vec<String>`.
+#[test]
+fn test_duplicate_boot_paths_carries_both() {
+    let rel = minimal_rel_etf();
+    let tar = build_tar(&[
+        ("releases/1.0/myapp.rel", &rel),
+        ("releases/1.0/first.boot", b"boot1"),
+        ("releases/1.0/second.boot", b"boot2"),
+    ]);
+    let err = from_tarball_bytes(&tar).unwrap_err();
+    if let ReleaseError::DuplicatePath {
+        role: "boot",
+        paths,
+    } = &err
+    {
+        assert_eq!(
+            paths.len(),
+            2,
+            "DuplicatePath(boot) must carry exactly two paths; got {paths:?}"
+        );
+        assert!(
+            paths.iter().any(|p| p.contains("first.boot")),
+            "first path missing: {paths:?}"
+        );
+        assert!(
+            paths.iter().any(|p| p.contains("second.boot")),
+            "second path missing: {paths:?}"
+        );
+    } else {
+        panic!("expected DuplicatePath(boot), got {err}");
+    }
+}
+
+/// Same check for the `beam` role -- the module name that was seen first
+/// (from `beams.insert`) must appear alongside the duplicate.
+#[test]
+fn test_duplicate_beam_paths_carries_both() {
+    let rel = minimal_rel_etf();
+    let tar = build_tar(&[
+        ("releases/1.0/myapp.rel", &rel),
+        ("lib/myapp-1.0/ebin/foo.beam", b"beam1"),
+        ("lib/myapp-1.0/ebin/foo.beam", b"beam2"), // same path, two entries
+    ]);
+    let err = from_tarball_bytes(&tar).unwrap_err();
+    if let ReleaseError::DuplicatePath {
+        role: "beam",
+        paths,
+    } = &err
+    {
+        assert_eq!(
+            paths.len(),
+            2,
+            "DuplicatePath(beam) must carry exactly two paths; got {paths:?}"
+        );
+    } else {
+        panic!("expected DuplicatePath(beam), got {err}");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // ReleaseError::BadLibPath
 // ---------------------------------------------------------------------------
