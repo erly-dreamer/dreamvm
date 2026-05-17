@@ -12,6 +12,26 @@ use crate::error::BeamError;
 use rizer_etf::Term;
 use rizer_symbols::Atom;
 
+/// Read a big-endian `u32` at `bytes[offset..offset+4]`. Caller
+/// must length-guard. Indexing into the array literal avoids the
+/// `try_into().unwrap()` pattern.
+#[inline]
+fn be_u32(bytes: &[u8], offset: usize) -> u32 {
+    u32::from_be_bytes([
+        bytes[offset],
+        bytes[offset + 1],
+        bytes[offset + 2],
+        bytes[offset + 3],
+    ])
+}
+
+/// Read a big-endian `u16` at `bytes[offset..offset+2]`. Caller
+/// must length-guard.
+#[inline]
+fn be_u16(bytes: &[u8], offset: usize) -> u16 {
+    u16::from_be_bytes([bytes[offset], bytes[offset + 1]])
+}
+
 /// One entry in the `ExpT` (export table) chunk.
 ///
 /// Note: `rizer_etf` has its own `Export` type representing an
@@ -192,7 +212,7 @@ fn read_index_table(data: &[u8]) -> Result<(usize, Vec<(u32, u32, u32)>), BeamEr
     if data.len() < 4 {
         return Err(BeamError::AtomTableMalformed);
     }
-    let count = u32::from_be_bytes(data[0..4].try_into().unwrap()) as usize;
+    let count = be_u32(data, 0) as usize;
     // Each entry is 12 bytes; cap pre-alloc defensively.
     let cap = count.min(data.len() / 12);
     let mut entries = Vec::with_capacity(cap);
@@ -203,9 +223,9 @@ fn read_index_table(data: &[u8]) -> Result<(usize, Vec<(u32, u32, u32)>), BeamEr
         if end > data.len() {
             return Err(BeamError::AtomTableMalformed);
         }
-        let i1 = u32::from_be_bytes(data[base..base + 4].try_into().unwrap());
-        let i2 = u32::from_be_bytes(data[base + 4..base + 8].try_into().unwrap());
-        let i3 = u32::from_be_bytes(data[base + 8..base + 12].try_into().unwrap());
+        let i1 = be_u32(data, base);
+        let i2 = be_u32(data, base + 4);
+        let i3 = be_u32(data, base + 8);
         entries.push((i1, i2, i3));
     }
     Ok((count, entries))
@@ -331,11 +351,11 @@ pub(crate) fn decode_line(data: &[u8]) -> Result<LineTable, BeamError> {
         });
     }
 
-    let version = u32::from_be_bytes(data[0..4].try_into().unwrap());
-    let flags = u32::from_be_bytes(data[4..8].try_into().unwrap());
-    let num_instr = u32::from_be_bytes(data[8..12].try_into().unwrap());
-    let num_lines = u32::from_be_bytes(data[12..16].try_into().unwrap()) as usize;
-    let num_fnames = u32::from_be_bytes(data[16..20].try_into().unwrap()) as usize;
+    let version = be_u32(data, 0);
+    let flags = be_u32(data, 4);
+    let num_instr = be_u32(data, 8);
+    let num_lines = be_u32(data, 12) as usize;
+    let num_fnames = be_u32(data, 16) as usize;
 
     // OTP emits version 0 exclusively (per `build_line_table/2` in
     // `lib/compiler/src/beam_asm.erl`). A non-zero version indicates a
@@ -488,7 +508,7 @@ pub(crate) fn decode_line(data: &[u8]) -> Result<LineTable, BeamError> {
                 ),
             });
         }
-        let name_len = u16::from_be_bytes(data[pos..pos + 2].try_into().unwrap()) as usize;
+        let name_len = be_u16(data, pos) as usize;
         pos += 2;
 
         let name_end = pos
@@ -563,7 +583,7 @@ pub(crate) fn decode_litt(data: &[u8]) -> Result<Vec<Term>, BeamError> {
         });
     }
 
-    let marker_or_size = u32::from_be_bytes(data[0..4].try_into().unwrap());
+    let marker_or_size = be_u32(data, 0);
 
     if marker_or_size == 0 {
         // OTP 28+ uncompressed: literal table starts at offset 4.
@@ -628,7 +648,7 @@ fn decode_literal_table(table: &[u8]) -> Result<Vec<Term>, BeamError> {
         });
     }
 
-    let num_lits = u32::from_be_bytes(table[0..4].try_into().unwrap()) as usize;
+    let num_lits = be_u32(table, 0) as usize;
     // Pre-allocation cap: each literal is at least 5 bytes (4-byte length + 1-byte ETF version).
     let cap = num_lits.min((table.len().saturating_sub(4)) / 5);
     let mut literals: Vec<Term> = Vec::with_capacity(cap);
@@ -646,7 +666,7 @@ fn decode_literal_table(table: &[u8]) -> Result<Vec<Term>, BeamError> {
                 ),
             });
         }
-        let entry_size = u32::from_be_bytes(table[pos..pos + 4].try_into().unwrap()) as usize;
+        let entry_size = be_u32(table, pos) as usize;
         pos += 4;
 
         // Bounds-check the ETF blob.
@@ -833,13 +853,17 @@ pub(crate) fn decode_dbgi(data: &[u8]) -> Result<DebugInfo, BeamError> {
                             // `data_term` is a borrowed reference; clone it to
                             // take ownership so the three children can be moved
                             // out individually rather than cloned per-field.
-                            let mut inner_vec = match data_term.clone() {
-                                Term::Tuple(v) => v,
+                            // The outer `inner.len() == 3` guard guarantees
+                            // exactly three elements; destructure to a fixed-
+                            // size array so the move is total.
+                            let [version_term, metadata, specs]: [Term; 3] = match data_term.clone()
+                            {
+                                Term::Tuple(v) => match <[Term; 3]>::try_from(v) {
+                                    Ok(arr) => arr,
+                                    Err(_) => unreachable!(),
+                                },
                                 _ => unreachable!(),
                             };
-                            let specs = inner_vec.pop().unwrap();
-                            let metadata = inner_vec.pop().unwrap();
-                            let version_term = inner_vec.pop().unwrap();
                             let version = match version_term {
                                 Term::Atom(a) => a,
                                 _ => unreachable!(),

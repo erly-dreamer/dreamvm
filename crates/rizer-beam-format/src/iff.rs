@@ -26,6 +26,23 @@ use rizer_symbols::Atom;
 /// 4-byte ASCII chunk identifier (e.g. `*b"AtU8"`).
 pub type ChunkId = [u8; 4];
 
+/// Read a big-endian `u32` at `bytes[offset..offset+4]`.
+///
+/// Caller must have length-guarded the slice; the helper avoids
+/// `try_into().unwrap()` by indexing directly into the array
+/// literal, so the only panic source is the index access itself
+/// (which mirrors what the surrounding bounds checks already
+/// guarantee).
+#[inline]
+fn be_u32(bytes: &[u8], offset: usize) -> u32 {
+    u32::from_be_bytes([
+        bytes[offset],
+        bytes[offset + 1],
+        bytes[offset + 2],
+        bytes[offset + 3],
+    ])
+}
+
 /// A parsed BEAM file.
 ///
 /// Holds the chunk index plus a pre-decoded atom table. Chunk
@@ -69,7 +86,7 @@ impl<'a> ParsedBeam<'a> {
         }
 
         // --- 2. Form size check --------------------------------------------
-        let declared = u32::from_be_bytes(bytes[4..8].try_into().unwrap()) as usize;
+        let declared = be_u32(bytes, 4) as usize;
         // IFF convention: declared size covers everything after the FOR1+size
         // pair (i.e. starting from the BEAM tag), so total form occupies
         // bytes[0..8+declared].
@@ -100,15 +117,14 @@ impl<'a> ParsedBeam<'a> {
             }
 
             // Validate 4-byte ASCII chunk id.
-            let id_bytes = &bytes[pos..pos + 4];
-            for &b in id_bytes {
+            let id: ChunkId = [bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]];
+            for &b in &id {
                 if !(b' '..=b'~').contains(&b) {
                     return Err(BeamError::NonAsciiChunkId { offset: pos });
                 }
             }
-            let id: ChunkId = id_bytes.try_into().unwrap();
 
-            let size = u32::from_be_bytes(bytes[pos + 4..pos + 8].try_into().unwrap()) as usize;
+            let size = be_u32(bytes, pos + 4) as usize;
             let data_start = pos + 8;
 
             // Overflow-safe check that the chunk data fits inside the form.
@@ -464,7 +480,7 @@ fn decode_atu8(data: &[u8]) -> Result<Vec<Atom>, BeamError> {
     if data.len() < 4 {
         return Err(BeamError::AtomTableMalformed);
     }
-    let raw = u32::from_be_bytes(data[0..4].try_into().unwrap());
+    let raw = be_u32(data, 0);
     let signed = raw as i32;
 
     if signed < 0 {
@@ -562,7 +578,7 @@ fn decode_atom_latin1(data: &[u8]) -> Result<Vec<Atom>, BeamError> {
     if data.len() < 4 {
         return Err(BeamError::AtomTableMalformed);
     }
-    let count = u32::from_be_bytes(data[0..4].try_into().unwrap()) as usize;
+    let count = be_u32(data, 0) as usize;
     let mut pos = 4usize;
     // Cap pre-allocation by data length, mirroring `decode_atu8_entries`:
     // a hostile count word (e.g. 0xFFFFFFFF) would otherwise drive a
