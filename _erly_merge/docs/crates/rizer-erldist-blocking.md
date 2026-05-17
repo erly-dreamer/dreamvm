@@ -116,11 +116,16 @@ impl rizer_erldist::Adapter for DistConnection {
 }
 ```
 
-`HandshakeIdentity`, `DistMessage`, `DistEvent`, `Connection`,
-`PeerInfo`, `DFlags`, and `Adapter` are re-exported from
-`rizer-erldist`. The adapter adds no new wire types; it
-converts bytes <-> typed values purely by delegating to the
-state machine.
+`Adapter`, `AtomCacheStats`, `AuthStage`, `CloseReason`,
+`Connection`, `DFlag`, `DFlags`, `DistError`, `DistEvent`,
+`DistMessage`, `HandshakeIdentity`, `HandshakeRole`,
+`MonitorTarget`, and `PeerInfo` are re-exported from
+`rizer-erldist`. Consumers that hold `DistBlockingError`
+variants referencing these types (e.g. `AuthStage`,
+`CloseReason`, `DFlag`, `DistError`) do not need a direct
+`rizer-erldist` dependency. The adapter adds no new wire
+types; it converts bytes <-> typed values purely by
+delegating to the state machine.
 
 `DistConnection::poll` honours the `Adapter` trait's closure
 contract: at the first detection of peer EOF, missed-tick
@@ -401,10 +406,10 @@ matching `dist_util.erl`'s formula.
 
 ### `DistConnection::close`
 
-Cleanly closes the connection. Sends any queued writes,
-waits for the peer's close (briefly), shuts down the socket.
-Returns `Err` if the flush or shutdown errors. The `Drop`
-impl calls `close` and ignores the result -- best-effort.
+Cleanly closes the connection. Flushes any queued writes
+(up to 1 s), then calls `shutdown(Both)`. Returns `Err` if
+the flush or shutdown errors. The `Drop` impl calls `close`
+and ignores the result (best-effort).
 
 ### `DistConnection::into_inner`
 
@@ -930,14 +935,13 @@ deferred for concrete engineering reasons.
 ## Test strategy
 
 - **Unit tests against an in-process scripted-dist
-  harness.** A `tests/test_dist.rs` helper module spawns
-  a `TcpListener` in a thread and replays canonical
-  handshake bytes for the curated scenarios. The
-  canonical bytes come from real OTP captures committed
-  under `tests/fixtures/handshake/` (one fixture per
-  scenario). The harness is *not* a re-implementation of
-  the dist protocol; it is a per-test scripted
-  byte-emitter following a wire-bytes recipe.
+  harness.** `tests/unit.rs` spawns a `TcpListener` in a
+  thread and drives the handshake byte-by-byte for each
+  scenario. The harness assembles frames synthetically
+  using `frame()`, `build_send_challenge()`,
+  `build_challenge_ack()`, and `build_status()` helpers
+  that mirror the OTP wire layout; it does not replay
+  captured fixtures.
 - **Per-error unit tests.** One test per
   `DistBlockingError` variant. EPMD-side errors are
   exercised by pointing the EPMD `ConnectOptions` at a

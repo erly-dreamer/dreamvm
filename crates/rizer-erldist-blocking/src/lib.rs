@@ -516,6 +516,15 @@ pub enum DistBlockingError {
         /// The flag that was absent.
         flag: DFlag,
     },
+    /// `Connection::send` failed to encode the outbound message.
+    ///
+    /// Returned by [`DistConnection::send`] when the sans-io encode step
+    /// fails (e.g. the encoded frame exceeds `u32::MAX` bytes, or the message
+    /// requires a capability flag that was not negotiated).
+    EncodeOnSend {
+        /// The underlying state-machine error.
+        source: DistError,
+    },
     /// The `Connection::feed_bytes` call returned a `BadFrame` event.
     DecodeAfterHandshake {
         /// The underlying state-machine error.
@@ -605,6 +614,9 @@ impl fmt::Display for DistBlockingError {
             Self::MissingMandatoryFlag { flag } => {
                 write!(f, "peer is missing required capability flag {flag:?}")
             }
+            Self::EncodeOnSend { source } => {
+                write!(f, "message encode failed on send: {source}")
+            }
             Self::DecodeAfterHandshake { source } => {
                 write!(f, "distribution frame decode error: {source}")
             }
@@ -648,6 +660,7 @@ impl std::error::Error for DistBlockingError {
             Self::Accept { source } => Some(source),
             Self::Write { source } => Some(source),
             Self::Read { source } => Some(source),
+            Self::EncodeOnSend { source } => Some(source),
             Self::DecodeAfterHandshake { source } => Some(source),
             _ => None,
         }
@@ -705,7 +718,7 @@ pub struct DistConnection {
     connected_at: Instant,
     // Backpressure hysteresis state.
     backpressure_warned: bool,
-    // Local node identity -- used to build from_pid in health_check so the
+    // Local node identity, used to build from_pid in health_check so the
     // reply is addressed back to us, not to the peer's own node.
     local_node_name: NodeName,
     local_creation: u32,
@@ -812,7 +825,7 @@ impl DistConnection {
 
         let bytes = conn
             .send(msg)
-            .map_err(|source| DistBlockingError::DecodeAfterHandshake { source })?;
+            .map_err(|source| DistBlockingError::EncodeOnSend { source })?;
 
         // Enforce the cap *before* extending the buffer so an overflow
         // does not corrupt write_buf state for subsequent calls.
@@ -828,7 +841,9 @@ impl DistConnection {
 
         // Best-effort non-blocking flush.
         let socket = self.socket.as_mut().ok_or(DistBlockingError::Closed)?;
-        let saved = socket.write_timeout().ok().flatten();
+        let saved = socket
+            .write_timeout()
+            .map_err(|source| DistBlockingError::Write { source })?;
         let _ = socket.set_write_timeout(Some(Duration::from_nanos(1)));
         let flushed = try_flush_write_buf(&mut self.write_buf, socket);
         let _ = socket.set_write_timeout(saved);
@@ -865,7 +880,7 @@ impl DistConnection {
         let conn = self.connection.as_mut().ok_or(DistBlockingError::Closed)?;
         let bytes = conn
             .send(msg)
-            .map_err(|source| DistBlockingError::DecodeAfterHandshake { source })?;
+            .map_err(|source| DistBlockingError::EncodeOnSend { source })?;
 
         // Check cap before queuing.
         let projected = self.write_buf.len() + bytes.len();
@@ -882,7 +897,9 @@ impl DistConnection {
         // Flush loop.
         loop {
             let socket = self.socket.as_mut().ok_or(DistBlockingError::Closed)?;
-            let saved = socket.write_timeout().ok().flatten();
+            let saved = socket
+                .write_timeout()
+                .map_err(|source| DistBlockingError::Write { source })?;
             let _ = socket.set_write_timeout(Some(Duration::from_nanos(1)));
             let res = try_flush_write_buf(&mut self.write_buf, socket);
             let _ = socket.set_write_timeout(saved);
@@ -1046,7 +1063,7 @@ impl DistConnection {
     /// 6. Feeds read bytes through `Connection::feed_bytes`.
     /// 7. Loops until `timeout` elapses or at least one event is ready.
     ///
-    /// Returns `Ok(Vec<DistEvent>)` -- possibly empty if `timeout` elapsed
+    /// Returns `Ok(Vec<DistEvent>)`, possibly empty if `timeout` elapsed
     /// without inbound data. Returns `Err(PeerNotResponding)` if the dead-peer
     /// deadline fires.
     pub fn poll(&mut self, timeout: Duration) -> Result<Vec<DistEvent>, DistBlockingError> {
@@ -1068,7 +1085,9 @@ impl DistConnection {
             // Step 3: flush write buffer opportunistically.
             if !self.write_buf.is_empty() {
                 let socket = self.socket.as_mut().ok_or(DistBlockingError::Closed)?;
-                let saved = socket.write_timeout().ok().flatten();
+                let saved = socket
+                    .write_timeout()
+                    .map_err(|source| DistBlockingError::Write { source })?;
                 let _ = socket.set_write_timeout(Some(Duration::from_nanos(1)));
                 let flushed = try_flush_write_buf(&mut self.write_buf, socket);
                 let _ = socket.set_write_timeout(saved);
@@ -1425,6 +1444,9 @@ impl DistListener {
         &self,
         mut stream: TcpStream,
     ) -> Result<DistConnection, DistBlockingError> {
+        // OTP sets TCP_NODELAY on all distribution sockets (inet_tcp_dist.erl,
+        // f_setopts_pre_nodeup). Best-effort: connection still works if ignored.
+        stream.set_nodelay(true).ok();
         stream
             .set_read_timeout(Some(self.options.handshake_timeout))
             .ok();
@@ -2029,8 +2051,14 @@ pub fn connect(
         }
     })?;
 
+    // OTP sets TCP_NODELAY on all distribution sockets (inet_tcp_dist.erl,
+    // f_setopts_pre_nodeup). Without it Nagle's algorithm adds up to 200 ms of
+    // latency on small messages (ticks, short control frames). Best-effort: if
+    // the OS rejects the option the connection still works, just slower.
+    socket.set_nodelay(true).ok();
+
     // `peer_creation` from EPMD (stored on the NodeRegistration) is not
-    // available (NodeRegistration has no creation field -- that's assigned by
+    // available (NodeRegistration has no creation field; that is assigned by
     // EPMD internally). We pass 0; `Handshake::initiate` accepts it as
     // `_peer_creation` (unused in the wire encoding for the initiator path).
     run_handshake(socket, local, peer, cookie, options, 0)
@@ -2062,6 +2090,7 @@ pub fn connect_at(
             DistBlockingError::Connect { addr, source: e }
         }
     })?;
+    socket.set_nodelay(true).ok();
 
     run_handshake(socket, local, peer, cookie, options, 0)
 }
@@ -2193,6 +2222,9 @@ fn run_acceptor_handshake_inner(
     options: &AcceptOptions,
     accept_predicate: &dyn Fn(&NodeName) -> AcceptDecision,
 ) -> Result<DistConnection, DistBlockingError> {
+    // OTP sets TCP_NODELAY on all distribution sockets (inet_tcp_dist.erl,
+    // f_setopts_pre_nodeup). Best-effort: connection still works if ignored.
+    stream.set_nodelay(true).ok();
     stream
         .set_read_timeout(Some(options.handshake_timeout))
         .ok();
