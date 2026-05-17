@@ -387,6 +387,17 @@ Curated inputs cover (each one a small, hand-written `.erl`):
   round-trip. Engineering reason: byte-for-byte round-trip is
   not earned without a formatter consumer.
 
+- **Byte-exact float rendering.** `render` emits floats via
+  Rust's `{:.17e}` (e.g. `1.2345e+02`); `core_pp.erl` uses
+  Erlang's `float_to_list/1`, which emits the shortest
+  round-trippable decimal (e.g. `123.45`). The two are
+  semantically equivalent but visually distinct. Closing the
+  gap requires a Ryu / Grisu-style shortest-decimal renderer
+  in Rust; not earned at v0.1, and the scope-doc "best-effort"
+  framing for `render` covers the gap. A consumer wanting
+  byte-for-byte parity with `core_pp` would surface the
+  forcing function.
+
 ## Definition of done for v0.1
 
 - All 25 cerl-tree types (`CAlias` ... `CVar`) plus `Module` and
