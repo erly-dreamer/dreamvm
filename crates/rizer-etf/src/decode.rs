@@ -613,7 +613,7 @@ impl<'a, 'b> Decoder<'a, 'b> {
         let uniq: [u8; 16] = self
             .read_bytes(16)?
             .try_into()
-            .map_err(|_| DecodeError::Truncated)?;
+            .expect("read_bytes(16) returned exactly 16 bytes");
         let index = self.read_u32()?;
         let num_free = self.read_u32()?;
         let module = self.read_atom_term()?;

@@ -4,10 +4,10 @@
 // generator is depth-limited so proptest does not build unboundedly deep
 // trees and so test runtime stays in CI-acceptable bounds.
 //
-// Variants excluded from generation:
-//   - Pid / Port / Reference: smart constructors reject creation=0;
-//     generating valid ones requires non-trivial constraints. These are
-//     covered by the decode unit tests with hand-constructed bytes.
+// All Term variants are included in the generator. Pid, Port, and Reference
+// are generated with creation in 0..=100 (covering the creation=0 case per
+// ADR 0012) and are present in the leaf set at weight 1 each alongside the
+// other leaf variants. NewFun is included at depth > 0.
 
 use proptest::prelude::*;
 use rizer_etf::{
