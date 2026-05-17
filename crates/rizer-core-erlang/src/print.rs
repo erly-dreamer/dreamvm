@@ -470,9 +470,12 @@ fn format_term_as_literal(val: &Term, out: &mut String, ctxt: Ctxt) {
             out.push('}');
         }
         Term::Binary(bytes) => {
-            // Binary literals in Core Erlang are rendered as binary segments.
-            // core_pp calls segs_from_bitstring and renders as #{...}#.
-            // For our purposes, render as a hex binary literal.
+            // Per OTP `core_pp:segs_from_bitstring/1`
+            // (`lib/compiler/src/core_pp.erl` lines 580-595): each byte
+            // emits as a segment with size=8, unit=1, type=integer,
+            // flags=[unsigned,big]. The size element is the
+            // bits-per-segment count; size=1 would interpret each
+            // byte as a single bit and discard the seven high bits.
             out.push_str("#{");
             let mut first = true;
             for byte in bytes {
@@ -480,10 +483,9 @@ fn format_term_as_literal(val: &Term, out: &mut String, ctxt: Ctxt) {
                     out.push(',');
                 }
                 first = false;
-                // Each byte as: #<Int>(1,1,'integer',['unsigned'|['big'|[]]])
                 out.push_str("#<");
                 out.push_str(&byte.to_string());
-                out.push_str(">(1,1,'integer',['unsigned'|['big'|[]]])");
+                out.push_str(">(8,1,'integer',['unsigned'|['big'|[]]])");
             }
             out.push_str("}#");
         }
@@ -1156,5 +1158,27 @@ mod tests {
         let bb = BitBinary::new(vec![0xF8], 5).expect("valid bitbinary");
         let s = render_literal(&Term::BitBinary(bb));
         assert_eq!(s, "#{#<31>(5,1,'integer',['unsigned'|['big'|[]]])}#");
+    }
+
+    #[test]
+    fn binary_full_bytes_render_as_eight_bit_segments() {
+        // Per OTP `core_pp:segs_from_bitstring/1`
+        // (`lib/compiler/src/core_pp.erl` lines 580-595): each byte
+        // emits as a segment with size=8, unit=1, type=integer. The
+        // size element is the bits-per-segment count, not a bit-flag
+        // toggle. A 1-bit segment of value 65 would interpret as
+        // `0b1`, losing the seven high bits.
+        let s = render_literal(&Term::Binary(vec![0x41, 0x42]));
+        assert_eq!(
+            s,
+            "#{#<65>(8,1,'integer',['unsigned'|['big'|[]]]),\
+             #<66>(8,1,'integer',['unsigned'|['big'|[]]])}#"
+        );
+    }
+
+    #[test]
+    fn binary_empty_renders_empty_braces() {
+        let s = render_literal(&Term::Binary(vec![]));
+        assert_eq!(s, "#{}#");
     }
 }
