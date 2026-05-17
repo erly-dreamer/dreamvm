@@ -227,7 +227,7 @@ pub(crate) fn apply_proplist_entry(
             info.sequential_trace_token = Some(value.clone());
         }
         "catchlevel" => {
-            info.catchlevel = Some(expect_nonneg_integer(value, Item::Catchlevel, call)? as u32);
+            info.catchlevel = Some(expect_nonneg_u32(value, Item::Catchlevel, call)?);
         }
         "backtrace" => match value {
             Term::Binary(bytes) => info.backtrace = Some(bytes.clone()),
@@ -281,8 +281,7 @@ pub(crate) fn apply_proplist_entry(
             info.magic_ref = Some(refs);
         }
         "fullsweep_after" => {
-            info.fullsweep_after =
-                Some(expect_nonneg_integer(value, Item::FullsweepAfter, call)? as u32);
+            info.fullsweep_after = Some(expect_nonneg_u32(value, Item::FullsweepAfter, call)?);
         }
         "parent" => {
             info.parent = Some(decode_optional_pid(value, Item::Parent, call)?);
@@ -353,7 +352,7 @@ fn decode_mfa(t: &Term, item: Item, call: &'static str) -> Result<Mfa, ProcessIn
     let elems = expect_tuple(t, 3, item.clone(), call)?;
     let module = expect_atom(&elems[0], item.clone(), call)?;
     let function = expect_atom(&elems[1], item.clone(), call)?;
-    let arity = expect_nonneg_integer(&elems[2], item, call)? as u32;
+    let arity = expect_nonneg_u32(&elems[2], item, call)?;
     Ok(Mfa {
         module,
         function,
@@ -432,7 +431,7 @@ fn decode_mfa_with_location(
         Term::Tuple(elems) if elems.len() == 4 => {
             let module = expect_atom(&elems[0], item.clone(), call)?;
             let function = expect_atom(&elems[1], item.clone(), call)?;
-            let arity = expect_nonneg_integer(&elems[2], item.clone(), call)? as u32;
+            let arity = expect_nonneg_u32(&elems[2], item.clone(), call)?;
             let (file, line) = decode_location_info(&elems[3], item, call)?;
             Ok(MfaLocation {
                 mfa: Mfa {
@@ -811,6 +810,13 @@ pub(crate) fn expect_nonneg_integer(
     call: &'static str,
 ) -> Result<u64, ProcessInfoError> {
     term_to_u64(t).ok_or_else(|| decode_error(item, t, call))
+}
+
+/// Expect a non-negative integer that fits in `u32`. Surfaces a typed
+/// decode error if the value exceeds `u32::MAX`, never silently truncates.
+fn expect_nonneg_u32(t: &Term, item: Item, call: &'static str) -> Result<u32, ProcessInfoError> {
+    let v = expect_nonneg_integer(t, item.clone(), call)?;
+    u32::try_from(v).map_err(|_| decode_error(item, t, call))
 }
 
 /// Expect a list and return a slice of its elements.

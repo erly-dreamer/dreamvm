@@ -895,6 +895,27 @@ fn catchlevel_bad() {
     ));
 }
 
+#[test]
+fn catchlevel_exceeds_u32_surfaces_decode_item_not_truncation() {
+    // u32::MAX + 1 = 4294967296; OTP would never send this for catchlevel
+    // in practice, but if it did, the decoder must surface a typed error,
+    // not silently truncate to 0.
+    use rizer_etf::{BigInt, Sign};
+    let huge = Term::BigInt(BigInt {
+        sign: Sign::Positive,
+        digits: vec![0, 0, 0, 0, 1], // 2^32
+    });
+    let reply = proplist_reply("catchlevel", huge);
+    let err = query_one(Item::Catchlevel, reply).unwrap_err();
+    assert!(matches!(
+        err,
+        ProcessInfoError::DecodeItem {
+            item: Item::Catchlevel,
+            ..
+        }
+    ));
+}
+
 // ---------------------------------------------------------------------------
 // backtrace
 // ---------------------------------------------------------------------------
