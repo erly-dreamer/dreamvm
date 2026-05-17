@@ -164,6 +164,14 @@ impl ProgramCallGraph {
     /// their callers, deduplicated within a caller.
     pub fn unresolved_remote_calls(&self)
         -> impl Iterator<Item = (&FunctionRef, &FunctionRef)>;
+
+    /// Every defined function across the program, in
+    /// `(module, name, arity)` insertion order over the
+    /// per-module `defs` lists. Used by the SCC pass to
+    /// enumerate nodes, and available to consumers that need
+    /// to fold over the full function set without re-walking
+    /// per-module fragments.
+    pub fn all_defined(&self) -> impl Iterator<Item = &FunctionRef> + '_;
 }
 ```
 
@@ -399,7 +407,7 @@ No runtime stack-overflow guard is added at this layer.
   `Cerl::Apply` (top-level local), one `Cerl::Apply` (non-fname
   op), one `Cerl::Call` (non-literal module). Asserts each
   classifies correctly.
-- **Real fixtures.** Five committed source files (see
+- **Real fixtures.** Eight committed source files (see
   Definition of done) compiled to ETF fixtures via the
   existing `gen-core-erlang-oracle` xtask. Tests load each
   fixture, build the call graph, and assert the expected

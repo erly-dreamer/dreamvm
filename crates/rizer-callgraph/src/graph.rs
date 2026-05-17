@@ -69,7 +69,7 @@ impl ProgramCallGraph {
             .filter(|callee| self.contains_function(callee))
     }
 
-    /// All known callers of `callee` across the program. O(N) over
+    /// All known callers of `callee` across the program. O(E) over
     /// total edges.
     pub fn direct_callers<'a>(
         &'a self,
