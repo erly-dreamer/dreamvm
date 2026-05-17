@@ -131,7 +131,7 @@ impl<A: Adapter> ClusterLive<A> {
     // ... (full set per the Session surface) ...
     pub fn ets_first_keys(
         &mut self,
-        table: ets::EtsTableRef,
+        table: ets::EtsTableId,
         max: usize,
     ) -> Result<Vec<Term>, ClusterLiveError>;
     pub fn net_kernel_state(&mut self) -> Result<rizer_net_kernel::DistState, ClusterLiveError>;
