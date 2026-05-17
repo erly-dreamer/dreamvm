@@ -173,6 +173,29 @@ run_scenario("rpc_call", Host, Cookie, Module, Function, Args) ->
         {ToPeer0, <<FromPeer0/binary, AllFrames/binary>>}
     end);
 
+%% rpc_block_call: capture the REG_SEND that OTP sends when block_call is driven
+%% directly via gen_server:call({rex, FakeNode}, {block_call, M, F, A, GL}, T).
+%%
+%% rpc:block_call/4,5 uses `do_srv_call/3` which calls gen_server:call to rex
+%% with the `{block_call, Mod, Fun, Args, Gleader}` request tuple
+%% (rpc.erl:535: `do_srv_call(N, {block_call,M,F,A,group_leader()}, Timeout)`).
+%% The wire shape is identical to rpc_call except the request tag atom is
+%% `block_call` instead of `call`. The probe drives gen_server:call directly
+%% to bypass OTP's routing decisions and capture the bare rex gen_call envelope
+%% with the block_call request tag. The call times out (probe never replies).
+run_scenario("rpc_block_call", Host, Cookie, Module, Function, Args) ->
+    FakeNode = "fake_node@" ++ Host,
+    Eval = "timer:sleep(200),"
+           " catch gen_server:call({rex, '" ++ FakeNode ++ "'},"
+           " {block_call, " ++ Module ++ ", " ++ Function ++ ", " ++ Args ++ ", group_leader()}, 100),"
+           " timer:sleep(500)",
+    with_listener(Host, Cookie, Eval, fun(Sock) ->
+        {ToPeer0, FromPeer0} = do_handshake(Sock, Cookie),
+        {AllFrames, Found} = recv_until_rex(Sock, <<>>, 10),
+        capture_check(Found, "rpc_block_call", "REG_SEND to rex (block_call envelope)"),
+        {ToPeer0, <<FromPeer0/binary, AllFrames/binary>>}
+    end);
+
 %% rpc_cast: same approach. rpc:cast in OTP 28 still uses
 %% gen_server:cast({rex, Node}, ...) for the legacy cast path, but to be safe
 %% and explicit we drive gen_server:cast directly.

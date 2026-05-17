@@ -3,8 +3,8 @@
 # The probe drives a real OTP node as the TCP initiator against a
 # hand-coded Erlang escript acting as acceptor. Each scenario captures
 # the distribution handshake plus one post-handshake frame. Frame shape
-# depends on the scenario_op: the rpc_call / rpc_cast / rpc_server_call
-# scenarios are driven via `gen_server:call({rex, Node}, ...)` /
+# depends on the scenario_op: the rpc_call / rpc_cast / rpc_block_call /
+# rpc_server_call scenarios are driven via `gen_server:call({rex, Node}, ...)` /
 # `gen_server:cast` directly (the probe bypasses `rpc:call` itself
 # because OTP 23+ `rpc:call` delegates to `erpc:call` and emits
 # SPAWN_REQUEST instead of the legacy rex REG_SEND we want to pin).
@@ -86,6 +86,14 @@ scenario_op = "rpc_call"
 module = "lists"
 function = "reverse"
 args = "[[97,98,99]]"
+cookie = "rizer_test_cookie_42"
+
+[[input]]
+description = "rpc_block_call"
+scenario_op = "rpc_block_call"
+module = "erlang"
+function = "node"
+args = "[]"
 cookie = "rizer_test_cookie_42"
 
 [[input]]

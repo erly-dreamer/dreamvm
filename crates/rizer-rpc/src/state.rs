@@ -25,7 +25,7 @@ pub struct PendingId(u64);
 /// The current status of a pending `rpc:call`.
 ///
 /// Returned by [`Rpc::poll`].
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Status {
     /// The call was registered and no reply has been observed yet.
     Pending,
@@ -345,7 +345,7 @@ impl Rpc {
     /// during the call (e.g. `io:format`) is routed to a process the caller
     /// controls.
     ///
-    /// Wire shape (`rpc.erl:180-189`):
+    /// Wire shape (`rpc.erl:173`):
     /// ```text
     /// RegSend { from: self_pid, to_name: atom("rex"),
     ///           message: {'$gen_call', {self_pid, [alias | Mref]},

@@ -298,6 +298,100 @@ fn assert_gen_call_shape(msg: &DistMessage, exp_module: &str, exp_function: &str
     );
 }
 
+/// Assert the gen_call envelope for a block_call request matches OTP's wire shape:
+///   `{'$gen_call', {Pid, [alias | Ref]}, {block_call, M, F, A, Pid}}`
+///
+/// Structurally identical to a `call` gen_call except `request[0]` is `block_call`.
+fn assert_gen_block_call_shape(msg: &DistMessage, exp_module: &str, exp_function: &str) {
+    let DistMessage::RegSend {
+        from: _,
+        to_name,
+        message,
+        ..
+    } = msg
+    else {
+        panic!("expected RegSend, got {msg:?}");
+    };
+    assert_eq!(
+        to_name.as_str(),
+        "rex",
+        "block_call gen_call must be directed to rex"
+    );
+
+    let Term::Tuple(top) = message else {
+        panic!("block_call gen_call envelope must be a tuple, got {message:?}");
+    };
+    assert_eq!(
+        top.len(),
+        3,
+        "block_call gen_call envelope must be a 3-tuple"
+    );
+
+    // top[0]: '$gen_call'
+    let Term::Atom(label) = &top[0] else {
+        panic!("envelope[0] must be atom");
+    };
+    assert_eq!(label.as_str(), "$gen_call");
+
+    // top[1]: {Pid, [alias | Ref]}
+    let Term::Tuple(from_with_alias) = &top[1] else {
+        panic!("envelope[1] must be {{Pid, [alias|Ref]}}, got {:?}", top[1]);
+    };
+    assert_eq!(from_with_alias.len(), 2);
+    assert!(
+        matches!(&from_with_alias[0], Term::Pid(_)),
+        "from_with_alias[0] must be Pid"
+    );
+    let Term::List { elements, tail } = &from_with_alias[1] else {
+        panic!(
+            "alias-tag must be an improper list, got {:?}",
+            from_with_alias[1]
+        );
+    };
+    assert_eq!(
+        elements.len(),
+        1,
+        "alias-tag list must have exactly one head"
+    );
+    let Term::Atom(alias_head) = &elements[0] else {
+        panic!("alias-tag head must be atom");
+    };
+    assert_eq!(alias_head.as_str(), "alias");
+    assert!(
+        matches!(tail.as_ref(), Term::Reference(_)),
+        "alias-tag tail must be Reference"
+    );
+
+    // top[2]: {block_call, M, F, A, Pid}
+    let Term::Tuple(request) = &top[2] else {
+        panic!(
+            "envelope[2] must be {{block_call, M, F, A, Pid}}, got {:?}",
+            top[2]
+        );
+    };
+    assert_eq!(request.len(), 5, "block_call request must be a 5-tuple");
+    let Term::Atom(req_tag) = &request[0] else {
+        panic!("request[0] must be atom 'block_call'");
+    };
+    assert_eq!(
+        req_tag.as_str(),
+        "block_call",
+        "block_call request tag must be the atom 'block_call' (not 'call')"
+    );
+    let Term::Atom(module) = &request[1] else {
+        panic!("request[1] must be atom (module)");
+    };
+    assert_eq!(module.as_str(), exp_module, "module mismatch");
+    let Term::Atom(function) = &request[2] else {
+        panic!("request[2] must be atom (function)");
+    };
+    assert_eq!(function.as_str(), exp_function, "function mismatch");
+    assert!(
+        matches!(&request[4], Term::Pid(_)),
+        "request[4] (Gleader) must be Pid"
+    );
+}
+
 /// Assert the gen_cast envelope matches OTP's wire shape:
 ///   `{'$gen_cast', {cast, M, F, A, Pid}}`
 fn assert_gen_cast_shape(msg: &DistMessage, exp_module: &str, exp_function: &str) {
@@ -498,6 +592,28 @@ fn check_entry(entry: &Entry) {
                 "rpc_call_with_string_arg args list has 1 element"
             );
         }
+        "rpc_block_call" => {
+            // Wire shape: {'$gen_call', {Pid, [alias|Ref]}, {block_call, M, F, A, Pid}}
+            // The envelope outer is identical to rpc_call; only the request tag atom
+            // differs: `block_call` instead of `call` (rpc.erl:201, rpc.erl:535).
+            let rex_msg = find_rex_gen_envelope(&post_events).unwrap_or_else(|| {
+                panic!(
+                    "[{}] no gen_call RegSend to rex found; events: {:?}",
+                    entry.description, post_events
+                )
+            });
+            assert_gen_block_call_shape(rex_msg, "erlang", "node");
+            let DistMessage::RegSend { message, .. } = rex_msg else {
+                unreachable!()
+            };
+            let Term::Tuple(top) = message else {
+                unreachable!()
+            };
+            let Term::Tuple(request) = &top[2] else {
+                unreachable!()
+            };
+            assert_eq!(request[3], Term::Nil, "rpc_block_call args must be []");
+        }
         "rpc_server_call" => {
             // The probe captures a RegSend to 'my_server' with a 2-tuple {Pid, Msg}.
             let sc_msg =
@@ -636,6 +752,7 @@ const REQUIRED_SCENARIOS: &[&str] = &[
     "rpc_call_lists_sum",
     "rpc_cast_basic",
     "rpc_call_with_string_arg",
+    "rpc_block_call",
     "rpc_server_call",
     "erpc_call",
     "erpc_cast",

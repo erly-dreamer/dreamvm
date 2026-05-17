@@ -446,14 +446,15 @@ on which constructor was used.
 
 ```text
 Rpc {
-    local: LocalCaller,
-    self_pid: Pid,            // synthesised once per Rpc
-    next_alias_id: u64,       // monotonic; feeds Reference id+serial
+    self_pid: Pid,               // synthesised once per Rpc from LocalCaller
+    self_node_atom: Atom,        // derived from LocalCaller::node
+    self_creation: u32,          // mirrored from LocalCaller::creation
+    spawn_negotiated: bool,      // DFLAG_SPAWN from handshake
+    next_alias_counter: u64,     // monotonic; feeds Reference id+serial
     next_pending_id: u64,
     pending: HashMap<PendingId, PendingEntry>,
-    alias_index: HashMap<Reference, PendingId>,
-    spawn_index: HashMap<Reference, PendingId>,  // erpc request_id -> pending
-    spawn_negotiated: bool,                       // DFLAG_SPAWN from handshake
+    alias_index: HashMap<Ref, PendingId>,
+    spawn_index: HashMap<Ref, PendingId>,  // erpc request_id -> pending
 }
 // erpc `result_ref` is stored on the AwaitingSpawn / AwaitingExecute
 // pending entry (validated against the embedded ref in the monitor-exit
@@ -533,7 +534,7 @@ we wrap it in an improper list at encode time.
   already been polled-and-cleared. We do not distinguish the
   two: the consumer's lifecycle should not produce stale ids.
 
-A `RpcError` is **not** introduced at this layer; the typed
+No generic `RpcError` is introduced at this layer; the typed
 errors live one tier down (`rizer_erldist::DistError` for wire
 problems) and one tier up (the adapter's timeout / nodedown
 handling). The state machine produces `Pending`-or-`Ready`
