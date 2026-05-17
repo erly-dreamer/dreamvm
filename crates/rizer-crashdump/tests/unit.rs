@@ -144,8 +144,37 @@ fn invalid_atom_count_returns_section_shape() {
     }
 }
 
+// Atom-count cap stays a hard error: an over-cap declaration signals
+// "this is not a crash dump" rather than routine truncation.
 #[test]
-fn invalid_memory_value_returns_section_shape() {
+fn atom_count_over_cap_returns_section_shape() {
+    let dump = b"=erl_crash_dump:0.5\n\
+                 Mon Jan  1 00:00:00 2025\n\
+                 Slogan: test\n\
+                 System version: Erlang/OTP 28\n\
+                 Atoms: 4294967295\n\
+                 Calling Thread: scheduler:1\n\
+                 =atoms\n\
+                 nonode@nohost\n\
+                 =end\n";
+    match from_bytes(dump) {
+        Err(CrashDumpError::SectionShape { tag: "atoms", .. }) => {}
+        other => panic!(
+            "expected SectionShape{{atoms}} for over-cap atom_count, got: {:?}",
+            other
+        ),
+    }
+}
+
+// ===========================================================================
+// Soft degradation: per-line malformed values record a ParseWarning rather
+// than rejecting the whole dump. Crash dumps in the wild are routinely
+// truncated mid-value by OOM and disk-full conditions; matching
+// `crashdump_viewer`'s "show what is readable" beats fail-hard.
+// ===========================================================================
+
+#[test]
+fn malformed_memory_line_records_warning_and_skips() {
     let dump = b"=erl_crash_dump:0.5\n\
                  Mon Jan  1 00:00:00 2025\n\
                  Slogan: test\n\
@@ -154,11 +183,189 @@ fn invalid_memory_value_returns_section_shape() {
                  Calling Thread: scheduler:1\n\
                  =memory\n\
                  total: not_a_number\n\
+                 processes: 12345\n\
                  =end\n";
-    match from_bytes(dump) {
-        Err(CrashDumpError::SectionShape { tag: "memory", .. }) => {}
-        other => panic!("expected SectionShape{{memory}}, got: {:?}", other),
-    }
+    let cd = from_bytes(dump).expect("malformed memory line must not reject the dump");
+    assert_eq!(
+        cd.memory.total, None,
+        "malformed total line should be skipped"
+    );
+    assert_eq!(
+        cd.memory.processes,
+        Some(12345),
+        "valid line after the bad one still populates"
+    );
+    let warnings = cd.parse_warnings();
+    assert!(
+        warnings.iter().any(|w| w.tag == "memory"),
+        "expected a memory ParseWarning, got: {:?}",
+        warnings,
+    );
+}
+
+#[test]
+fn malformed_atom_line_records_warning_and_skips() {
+    // OTP caps atoms at 255 bytes; a longer line fails `Atom::from_str`.
+    let too_long = "x".repeat(300);
+    let dump = format!(
+        "=erl_crash_dump:0.5\n\
+         Mon Jan  1 00:00:00 2025\n\
+         Slogan: test\n\
+         System version: Erlang/OTP 28\n\
+         Atoms: 3\n\
+         Calling Thread: scheduler:1\n\
+         =atoms\n\
+         nonode@nohost\n\
+         {too_long}\n\
+         erlang\n\
+         =end\n",
+    );
+    let cd = from_bytes(dump.as_bytes()).expect("malformed atom line must not reject the dump");
+    // The valid atoms still load; the bad one is skipped.
+    assert!(
+        cd.atoms.atoms.iter().any(|a| a.as_str() == "nonode@nohost"),
+        "valid atom before the bad line should be loaded",
+    );
+    assert!(
+        cd.atoms.atoms.iter().any(|a| a.as_str() == "erlang"),
+        "valid atom after the bad line should be loaded",
+    );
+    let warnings = cd.parse_warnings();
+    assert!(
+        warnings.iter().any(|w| w.tag == "atoms"),
+        "expected an atoms ParseWarning, got: {:?}",
+        warnings,
+    );
+}
+
+#[test]
+fn malformed_module_id_records_warning_and_skips() {
+    // A `=mod:` section whose id exceeds the atom length cap is skipped.
+    let too_long = "x".repeat(300);
+    let dump = format!(
+        "=erl_crash_dump:0.5\n\
+         Mon Jan  1 00:00:00 2025\n\
+         Slogan: test\n\
+         System version: Erlang/OTP 28\n\
+         Atoms: 2\n\
+         Calling Thread: scheduler:1\n\
+         =mod:{too_long}\n\
+         Current size: 100\n\
+         =mod:erlang\n\
+         Current size: 200\n\
+         =atoms\n\
+         nonode@nohost\n\
+         erlang\n\
+         =end\n",
+    );
+    let cd = from_bytes(dump.as_bytes()).expect("malformed mod section must not reject the dump");
+    assert_eq!(
+        cd.loaded_modules.modules.len(),
+        1,
+        "only the valid `=mod:erlang` should load: {:?}",
+        cd.loaded_modules.modules,
+    );
+    let warnings = cd.parse_warnings();
+    assert!(
+        warnings.iter().any(|w| w.tag == "mod"),
+        "expected a mod ParseWarning, got: {:?}",
+        warnings,
+    );
+}
+
+#[test]
+fn malformed_distribution_node_records_warning_and_skips() {
+    // A `=visible_node:N` body with a malformed Name: line is skipped.
+    let dump = b"=erl_crash_dump:0.5\n\
+                 Mon Jan  1 00:00:00 2025\n\
+                 Slogan: test\n\
+                 System version: Erlang/OTP 28\n\
+                 Atoms: 2\n\
+                 Calling Thread: scheduler:1\n\
+                 =visible_node:1\n\
+                 Name: not_a_valid_node_name_no_at_sign\n\
+                 =atoms\n\
+                 nonode@nohost\n\
+                 erlang\n\
+                 =end\n";
+    let cd = from_bytes(dump).expect("malformed dist node must not reject the dump");
+    assert_eq!(cd.distribution.visible_nodes.len(), 0);
+    let warnings = cd.parse_warnings();
+    assert!(
+        warnings.iter().any(|w| w.tag == "visible_node"),
+        "expected a visible_node ParseWarning, got: {:?}",
+        warnings,
+    );
+}
+
+#[test]
+fn malformed_proc_id_records_warning_and_skips() {
+    let dump = b"=erl_crash_dump:0.5\n\
+                 Mon Jan  1 00:00:00 2025\n\
+                 Slogan: test\n\
+                 System version: Erlang/OTP 28\n\
+                 Atoms: 2\n\
+                 Calling Thread: scheduler:1\n\
+                 =proc:not_a_pid\n\
+                 State: Running\n\
+                 =atoms\n\
+                 nonode@nohost\n\
+                 erlang\n\
+                 =end\n";
+    let cd = from_bytes(dump).expect("malformed proc id must not reject the dump");
+    assert_eq!(cd.processes.processes.len(), 0);
+    let warnings = cd.parse_warnings();
+    assert!(
+        warnings.iter().any(|w| w.tag == "proc"),
+        "expected a proc ParseWarning, got: {:?}",
+        warnings,
+    );
+}
+
+#[test]
+fn malformed_port_id_records_warning_and_skips() {
+    let dump = b"=erl_crash_dump:0.5\n\
+                 Mon Jan  1 00:00:00 2025\n\
+                 Slogan: test\n\
+                 System version: Erlang/OTP 28\n\
+                 Atoms: 2\n\
+                 Calling Thread: scheduler:1\n\
+                 =port:not_a_port\n\
+                 State: CONNECTED\n\
+                 =atoms\n\
+                 nonode@nohost\n\
+                 erlang\n\
+                 =end\n";
+    let cd = from_bytes(dump).expect("malformed port id must not reject the dump");
+    assert_eq!(cd.ports.ports.len(), 0);
+    let warnings = cd.parse_warnings();
+    assert!(
+        warnings.iter().any(|w| w.tag == "port"),
+        "expected a port ParseWarning, got: {:?}",
+        warnings,
+    );
+}
+
+#[test]
+fn clean_dump_has_no_parse_warnings() {
+    let dump = b"=erl_crash_dump:0.5\n\
+                 Mon Jan  1 00:00:00 2025\n\
+                 Slogan: test\n\
+                 System version: Erlang/OTP 28\n\
+                 Atoms: 2\n\
+                 Calling Thread: scheduler:1\n\
+                 =memory\n\
+                 total: 100\n\
+                 =atoms\n\
+                 nonode@nohost\n\
+                 erlang\n\
+                 =end\n";
+    let cd = from_bytes(dump).expect("clean dump should parse");
+    assert!(
+        cd.parse_warnings().is_empty(),
+        "clean dump should produce no warnings, got: {:?}",
+        cd.parse_warnings(),
+    );
 }
 
 // ===========================================================================

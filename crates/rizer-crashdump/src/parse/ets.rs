@@ -5,15 +5,19 @@ use std::str::FromStr;
 use rizer_symbols::Atom;
 
 use super::pid_port::parse_pid;
-use crate::error::CrashDumpError;
-use crate::types::{EtsTableEntry, EtsTableSummary};
+use crate::types::{EtsTableEntry, EtsTableSummary, ParseWarning};
 
 /// Build an `EtsTableSummary` from the section list.
+///
+/// Per-field malformed values inside an `=ets:Pid` body fall back to
+/// defaults. The `warnings` slot is kept on the signature so per-line
+/// degradations gain a home as the body grows.
 pub fn parse_ets_tables<'a>(
     sections: &[crate::index::SectionRef],
     source: &'a [u8],
     local_node: &Atom,
-) -> Result<EtsTableSummary<'a>, CrashDumpError> {
+    _warnings: &mut Vec<ParseWarning>,
+) -> EtsTableSummary<'a> {
     let mut tables: Vec<EtsTableEntry<'a>> = Vec::new();
 
     for section in sections.iter().filter(|s| s.tag == "ets") {
@@ -22,18 +26,17 @@ pub fn parse_ets_tables<'a>(
         let body_bytes = &source[section.body_offset..section.body_offset + section.body_len];
         let body = std::str::from_utf8(body_bytes).unwrap_or("");
 
-        let entry = parse_ets_body(owner_pid, body, local_node)?;
-        tables.push(entry);
+        tables.push(parse_ets_body(owner_pid, body, local_node));
     }
 
-    Ok(EtsTableSummary { tables })
+    EtsTableSummary { tables }
 }
 
 fn parse_ets_body<'a>(
     owner: Option<rizer_symbols::Pid>,
     body: &'a str,
     _local_node: &Atom,
-) -> Result<EtsTableEntry<'a>, CrashDumpError> {
+) -> EtsTableEntry<'a> {
     let mut registered_name: Option<Atom> = None;
     let mut table_type: &'a str = "";
     let mut size: u64 = 0;
@@ -96,7 +99,7 @@ fn parse_ets_body<'a>(
         }
     }
 
-    Ok(EtsTableEntry {
+    EtsTableEntry {
         owner,
         registered_name,
         table_type,
@@ -114,5 +117,5 @@ fn parse_ets_body<'a>(
         compressed,
         write_concurrency,
         read_concurrency,
-    })
+    }
 }

@@ -3,7 +3,7 @@
 use rizer_symbols::Atom;
 
 use crate::error::CrashDumpError;
-use crate::types::AtomTable;
+use crate::types::{AtomTable, ParseWarning};
 
 /// Atom count sanity cap: 10 million. Prevents accidental OOM on a
 /// corrupted dump. This is a correctness bound, not a security limit.
@@ -13,7 +13,17 @@ const ATOM_COUNT_CAP: u32 = 10_000_000;
 ///
 /// Atoms are one per line. Quoted atoms have a leading `'` per OTP's
 /// `get_atom/1`; we strip quoting and store the bare content.
-pub fn parse_atoms(body: &str, declared_count: u32) -> Result<AtomTable, CrashDumpError> {
+///
+/// The cap check on `declared_count` stays a hard error: an over-cap
+/// value signals "this is not a crash dump" or an attacker-shaped
+/// input rather than a routine truncation. Per-atom construction
+/// failures are recorded as [`ParseWarning`]s and the bad atom is
+/// skipped, matching the rest of the soft-degradation discipline.
+pub fn parse_atoms(
+    body: &str,
+    declared_count: u32,
+    warnings: &mut Vec<ParseWarning>,
+) -> Result<AtomTable, CrashDumpError> {
     if declared_count > ATOM_COUNT_CAP {
         return Err(CrashDumpError::SectionShape {
             tag: "atoms",
@@ -35,12 +45,14 @@ pub fn parse_atoms(body: &str, declared_count: u32) -> Result<AtomTable, CrashDu
         }
         // Quoted atoms have a leading `'`; strip it to get the bare name.
         let name = line.strip_prefix('\'').unwrap_or(line);
-        let atom = Atom::from_str(name).map_err(|e| CrashDumpError::SectionShape {
-            tag: "atoms",
-            line: lineno as u32,
-            detail: format!("atom construction failed: {e}"),
-        })?;
-        atoms.push(atom);
+        match Atom::from_str(name) {
+            Ok(atom) => atoms.push(atom),
+            Err(e) => warnings.push(ParseWarning {
+                tag: "atoms",
+                line: lineno as u32,
+                detail: format!("atom construction failed: {e}"),
+            }),
+        }
     }
 
     Ok(AtomTable { atoms })

@@ -1,13 +1,16 @@
 //! Parser for the `=memory` section.
 
-use crate::error::CrashDumpError;
-use crate::types::MemoryInfo;
+use crate::types::{MemoryInfo, ParseWarning};
 
 /// Parse memory key/value pairs from the `=memory` section body.
 ///
 /// Each line is `key: value` where value is a decimal byte count.
-/// Lines that do not parse as a u64 are surfaced as `SectionShape`.
-pub fn parse_memory(body: &str) -> Result<MemoryInfo, CrashDumpError> {
+/// Lines whose value does not parse as a u64 are skipped and recorded
+/// as a [`ParseWarning`]; the remaining keys still populate. Crash
+/// dumps in the wild routinely carry truncated tails on the value line
+/// of the last-emitted key, and matching `crashdump_viewer`'s "show
+/// what is readable" behaviour beats rejecting the whole dump.
+pub fn parse_memory(body: &str, warnings: &mut Vec<ParseWarning>) -> MemoryInfo {
     let mut info = MemoryInfo::default();
 
     for (lineno, line) in body.lines().enumerate() {
@@ -18,14 +21,17 @@ pub fn parse_memory(body: &str) -> Result<MemoryInfo, CrashDumpError> {
             Some(pair) => pair,
             None => continue,
         };
-        let val: u64 = val_str
-            .trim_end()
-            .parse()
-            .map_err(|_| CrashDumpError::SectionShape {
-                tag: "memory",
-                line: lineno as u32,
-                detail: format!("value {:?} is not a valid u64 for key {:?}", val_str, key),
-            })?;
+        let val: u64 = match val_str.trim_end().parse() {
+            Ok(v) => v,
+            Err(_) => {
+                warnings.push(ParseWarning {
+                    tag: "memory",
+                    line: lineno as u32,
+                    detail: format!("value {:?} is not a valid u64 for key {:?}", val_str, key),
+                });
+                continue;
+            }
+        };
 
         match key {
             "total" => info.total = Some(val),
@@ -39,5 +45,5 @@ pub fn parse_memory(body: &str) -> Result<MemoryInfo, CrashDumpError> {
         }
     }
 
-    Ok(info)
+    info
 }

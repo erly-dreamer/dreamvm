@@ -71,6 +71,33 @@ pub struct CrashDump<'a> {
     /// `nonode@nohost` when distribution is not active.
     pub(crate) local_node_atom: rizer_symbols::Atom,
     pub(crate) truncated: bool,
+    /// Non-fatal degradations recorded while parsing typed section bodies:
+    /// individual malformed lines that the parser skipped rather than
+    /// rejecting the whole dump. See [`CrashDump::parse_warnings`] for the
+    /// rationale.
+    pub(crate) parse_warnings: Vec<ParseWarning>,
+}
+
+/// A non-fatal degradation recorded during typed-section parsing.
+///
+/// Crash dumps in the wild are unreliable (OOM, disk-full, and ad-hoc
+/// truncation are routine), so typed projections fall back to defaults
+/// when a line within their feeding section is malformed: the parser
+/// skips the line and continues, recording a `ParseWarning` so consumers
+/// can detect the degradation via [`CrashDump::parse_warnings`].
+///
+/// Things that are *not* per-line degradations (header missing, atom
+/// count cap exceeded, "this is not a crash dump") stay hard errors on
+/// [`crate::from_bytes`].
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParseWarning {
+    /// Section tag the malformed line belonged to (e.g. `"memory"`).
+    pub tag: &'static str,
+    /// Line number within the section body (0 = first line).
+    pub line: u32,
+    /// Human-readable description of why the line was skipped.
+    pub detail: String,
 }
 
 impl<'a> CrashDump<'a> {
@@ -81,6 +108,19 @@ impl<'a> CrashDump<'a> {
     /// unless they need a specific section that did not finish writing.
     pub fn is_truncated(&self) -> bool {
         self.truncated
+    }
+
+    /// Non-fatal degradations recorded while parsing typed section bodies.
+    ///
+    /// Crash dumps in the wild are routinely truncated or mangled by
+    /// OOM and disk-full conditions and are unregenerable. Per-line
+    /// parsers skip malformed lines and continue rather than rejecting
+    /// the whole dump; each skipped line is recorded here so consumers
+    /// who care about the degradation can surface it. Hard errors (no
+    /// header, atom-count cap exceeded, invalid UTF-8) still come back
+    /// from [`crate::from_bytes`] as `Err`.
+    pub fn parse_warnings(&self) -> &[ParseWarning] {
+        &self.parse_warnings
     }
 
     /// The local-node atom used to construct pids during lazy term

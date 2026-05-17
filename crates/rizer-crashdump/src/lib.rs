@@ -35,9 +35,9 @@ pub use types::{
     AllocatorInfo, AtomTable, BinaryData, CrashDump, CrashDumpHeader, DirtyRunQueue,
     DirtySchedulerInfo, DirtySchedulerType, DistributionSummary, EtsTableEntry, EtsTableSummary,
     FunEntry, HeapEntry, LiteralArea, LoadedModuleEntry, LoadedModulesSummary, MapData, MemoryInfo,
-    MfaArgs, MfaArgsKind, MonitorTarget, PersistentTermEntry, PortEntry, PortState, PortSummary,
-    ProcessDictionary, ProcessEntry, ProcessHeap, ProcessMessages, ProcessStack, ProcessState,
-    ProcessSummary, SchedulerInfo, StackFrame, TermValue, TimerEntry,
+    MfaArgs, MfaArgsKind, MonitorTarget, ParseWarning, PersistentTermEntry, PortEntry, PortState,
+    PortSummary, ProcessDictionary, ProcessEntry, ProcessHeap, ProcessMessages, ProcessStack,
+    ProcessState, ProcessSummary, SchedulerInfo, StackFrame, TermValue, TimerEntry,
 };
 
 use std::str::FromStr;
@@ -69,7 +69,11 @@ pub fn probe(bytes: &[u8]) -> bool {
 /// - [`CrashDumpError::MissingHeader`]: first non-empty line is not `=erl_crash_dump:N.N`.
 /// - [`CrashDumpError::MissingHeaderField`]: a required header field is absent.
 /// - [`CrashDumpError::TruncatedAtRequiredField`]: dump is truncated before a required field.
-/// - [`CrashDumpError::SectionShape`]: a typed section has unexpected content.
+/// - [`CrashDumpError::SectionShape`]: the dump is structurally not a
+///   crash dump (atom count is not a u32, atom-count cap exceeded).
+///   Per-line malformed values inside section bodies do **not** raise
+///   `SectionShape`; they are recorded in [`CrashDump::parse_warnings`]
+///   and the line is skipped.
 pub fn from_bytes(bytes: &[u8]) -> Result<CrashDump<'_>, CrashDumpError> {
     // Step 1: validate UTF-8.
     let text = std::str::from_utf8(bytes).map_err(|e| CrashDumpError::InvalidUtf8 {
@@ -116,7 +120,12 @@ pub fn from_bytes(bytes: &[u8]) -> Result<CrashDump<'_>, CrashDumpError> {
         atom
     };
 
-    // Step 5: parse all typed projections.
+    // Step 5: parse all typed projections. Per-line malformed values
+    // inside a section body skip-and-continue, recording a warning the
+    // consumer can inspect via `CrashDump::parse_warnings`. Hard errors
+    // remain for "this isn't a crash dump" cases (atom-count cap, etc).
+    let mut parse_warnings: Vec<types::ParseWarning> = Vec::new();
+
     let atoms_body = section_index
         .sections
         .iter()
@@ -126,6 +135,7 @@ pub fn from_bytes(bytes: &[u8]) -> Result<CrashDump<'_>, CrashDumpError> {
     let atoms = parse::atoms::parse_atoms(
         std::str::from_utf8(atoms_body).unwrap_or(""),
         header.atom_count,
+        &mut parse_warnings,
     )?;
 
     let memory_body = section_index
@@ -134,21 +144,43 @@ pub fn from_bytes(bytes: &[u8]) -> Result<CrashDump<'_>, CrashDumpError> {
         .find(|s| s.tag == "memory")
         .map(|s| &bytes[s.body_offset..s.body_offset + s.body_len])
         .unwrap_or(b"");
-    let memory = parse::memory::parse_memory(std::str::from_utf8(memory_body).unwrap_or(""))?;
+    let memory = parse::memory::parse_memory(
+        std::str::from_utf8(memory_body).unwrap_or(""),
+        &mut parse_warnings,
+    );
 
-    let distribution =
-        parse::distribution::parse_distribution_with_source(&section_index.sections, bytes)?;
+    let distribution = parse::distribution::parse_distribution_with_source(
+        &section_index.sections,
+        bytes,
+        &mut parse_warnings,
+    );
 
-    let loaded_modules =
-        parse::loaded_modules::parse_loaded_modules(&section_index.sections, bytes)?;
+    let loaded_modules = parse::loaded_modules::parse_loaded_modules(
+        &section_index.sections,
+        bytes,
+        &mut parse_warnings,
+    );
 
-    let processes =
-        parse::processes::parse_processes(&section_index.sections, bytes, &local_node_atom)?;
+    let processes = parse::processes::parse_processes(
+        &section_index.sections,
+        bytes,
+        &local_node_atom,
+        &mut parse_warnings,
+    );
 
-    let ports = parse::ports::parse_ports(&section_index.sections, bytes, &local_node_atom)?;
+    let ports = parse::ports::parse_ports(
+        &section_index.sections,
+        bytes,
+        &local_node_atom,
+        &mut parse_warnings,
+    );
 
-    let ets_tables =
-        parse::ets::parse_ets_tables(&section_index.sections, bytes, &local_node_atom)?;
+    let ets_tables = parse::ets::parse_ets_tables(
+        &section_index.sections,
+        bytes,
+        &local_node_atom,
+        &mut parse_warnings,
+    );
 
     let schedulers =
         parse::scheduler::parse_schedulers(&section_index.sections, bytes, &local_node_atom);
@@ -194,5 +226,6 @@ pub fn from_bytes(bytes: &[u8]) -> Result<CrashDump<'_>, CrashDumpError> {
         atom_hints,
         local_node_atom,
         truncated,
+        parse_warnings,
     })
 }

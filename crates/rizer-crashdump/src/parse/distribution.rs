@@ -11,18 +11,20 @@
 
 use rizer_symbols::NodeName;
 
-use crate::error::CrashDumpError;
 use crate::index::SectionRef;
-use crate::types::DistributionSummary;
+use crate::types::{DistributionSummary, ParseWarning};
 
 /// Build a `DistributionSummary` from the section list.
 ///
 /// `source` must be the same byte slice that was indexed so that section body
-/// ranges are valid into it.
+/// ranges are valid into it. Per-section parse failures (a node name that
+/// `NodeName::parse` rejects, a `=visible_node` body missing its `Name:`
+/// line) are skipped and recorded as [`ParseWarning`]s.
 pub fn parse_distribution_with_source(
     sections: &[SectionRef],
     source: &[u8],
-) -> Result<DistributionSummary, CrashDumpError> {
+    warnings: &mut Vec<ParseWarning>,
+) -> DistributionSummary {
     let mut summary = DistributionSummary::default();
 
     for section in sections {
@@ -31,22 +33,24 @@ pub fn parse_distribution_with_source(
                 summary.no_distribution = true;
             }
             "node" => {
-                if let Some(id) = section.id {
-                    summary.local_node = parse_node_name(id, "node")?;
+                if let Some(id) = section.id
+                    && let Some(name) = parse_node_name(id, "node", warnings)
+                {
+                    summary.local_node = Some(name);
                 }
             }
             "visible_node" => {
-                if let Some(name) = extract_peer_name(section, source, "visible_node")? {
+                if let Some(name) = extract_peer_name(section, source, "visible_node", warnings) {
                     summary.visible_nodes.push(name);
                 }
             }
             "hidden_node" => {
-                if let Some(name) = extract_peer_name(section, source, "hidden_node")? {
+                if let Some(name) = extract_peer_name(section, source, "hidden_node", warnings) {
                     summary.hidden_nodes.push(name);
                 }
             }
             "not_connected" => {
-                if let Some(name) = extract_peer_name(section, source, "not_connected")? {
+                if let Some(name) = extract_peer_name(section, source, "not_connected", warnings) {
                     summary.not_connected_nodes.push(name);
                 }
             }
@@ -54,7 +58,7 @@ pub fn parse_distribution_with_source(
         }
     }
 
-    Ok(summary)
+    summary
 }
 
 /// Extract a peer node name from a `=visible_node`, `=hidden_node`, or
@@ -68,10 +72,9 @@ fn extract_peer_name(
     section: &SectionRef,
     source: &[u8],
     tag: &'static str,
-) -> Result<Option<NodeName>, CrashDumpError> {
-    let Some(id) = section.id else {
-        return Ok(None);
-    };
+    warnings: &mut Vec<ParseWarning>,
+) -> Option<NodeName> {
+    let id = section.id?;
 
     if id.parse::<u64>().is_ok() {
         // OTP format: channel integer as ID; read Name: from body.
@@ -80,26 +83,34 @@ fn extract_peer_name(
         for line in body.lines() {
             let line = line.trim_end_matches('\r');
             if let Some(name_str) = line.strip_prefix("Name: ") {
-                return parse_node_name(name_str.trim(), tag);
+                return parse_node_name(name_str.trim(), tag, warnings);
             }
         }
-        return Ok(None);
+        return None;
     }
 
     // Older / synthetic fixture format: ID is the node name.
-    parse_node_name(id, tag)
+    parse_node_name(id, tag, warnings)
 }
 
-fn parse_node_name(raw: &str, tag: &'static str) -> Result<Option<NodeName>, CrashDumpError> {
+fn parse_node_name(
+    raw: &str,
+    tag: &'static str,
+    warnings: &mut Vec<ParseWarning>,
+) -> Option<NodeName> {
     let stripped = raw.trim_matches('\'');
     if stripped.is_empty() {
-        return Ok(None);
+        return None;
     }
-    NodeName::parse(stripped)
-        .map(Some)
-        .map_err(|e| CrashDumpError::SectionShape {
-            tag,
-            line: 0,
-            detail: format!("invalid node name {:?}: {e}", raw),
-        })
+    match NodeName::parse(stripped) {
+        Ok(name) => Some(name),
+        Err(e) => {
+            warnings.push(ParseWarning {
+                tag,
+                line: 0,
+                detail: format!("invalid node name {:?}: {e}", raw),
+            });
+            None
+        }
+    }
 }

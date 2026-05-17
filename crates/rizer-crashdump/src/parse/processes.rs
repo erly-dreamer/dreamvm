@@ -5,15 +5,19 @@ use std::str::FromStr;
 use rizer_symbols::{Atom, MonitorTarget};
 
 use super::pid_port::{parse_link_list, parse_mfa, parse_pid};
-use crate::error::CrashDumpError;
-use crate::types::{ProcessEntry, ProcessState, ProcessSummary};
+use crate::types::{ParseWarning, ProcessEntry, ProcessState, ProcessSummary};
 
 /// Build a `ProcessSummary` from the section list.
+///
+/// A `=proc:Pid` section whose id is not a valid pid is skipped (and
+/// recorded as a [`ParseWarning`]). Per-field malformed values inside
+/// the body fall back to defaults rather than rejecting the section.
 pub fn parse_processes<'a>(
     sections: &[crate::index::SectionRef],
     source: &'a [u8],
     local_node: &Atom,
-) -> Result<ProcessSummary<'a>, CrashDumpError> {
+    warnings: &mut Vec<ParseWarning>,
+) -> ProcessSummary<'a> {
     let mut processes: Vec<ProcessEntry<'a>> = Vec::new();
 
     for section in sections.iter().filter(|s| s.tag == "proc") {
@@ -23,24 +27,30 @@ pub fn parse_processes<'a>(
 
         let pid = match parse_pid(pid_str, local_node) {
             Some(p) => p,
-            None => continue,
+            None => {
+                warnings.push(ParseWarning {
+                    tag: "proc",
+                    line: 0,
+                    detail: format!("section id {:?} is not a valid pid", pid_str),
+                });
+                continue;
+            }
         };
 
         let body_bytes = &source[section.body_offset..section.body_offset + section.body_len];
         let body = std::str::from_utf8(body_bytes).expect("sub-slice of validated source");
 
-        let entry = parse_proc_body(pid, body, local_node)?;
-        processes.push(entry);
+        processes.push(parse_proc_body(pid, body, local_node));
     }
 
-    Ok(ProcessSummary { processes })
+    ProcessSummary { processes }
 }
 
 fn parse_proc_body<'a>(
     pid: rizer_symbols::Pid,
     body: &'a str,
     local_node: &Atom,
-) -> Result<ProcessEntry<'a>, CrashDumpError> {
+) -> ProcessEntry<'a> {
     let mut registered_name: Option<Atom> = None;
     let mut state = ProcessState::Other(String::new());
     let mut spawned_as: Option<crate::types::MfaArgs<'a>> = None;
@@ -107,7 +117,7 @@ fn parse_proc_body<'a>(
         }
     }
 
-    Ok(ProcessEntry {
+    ProcessEntry {
         pid,
         registered_name,
         state,
@@ -127,7 +137,7 @@ fn parse_proc_body<'a>(
         old_heap_unused,
         bin_vheap,
         old_bin_vheap,
-    })
+    }
 }
 
 fn parse_process_state(s: &str) -> ProcessState {

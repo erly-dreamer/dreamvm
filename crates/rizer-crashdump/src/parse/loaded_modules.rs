@@ -4,18 +4,19 @@ use std::str::FromStr;
 
 use rizer_symbols::Atom;
 
-use crate::error::CrashDumpError;
 use crate::index::SectionRef;
-use crate::types::{LoadedModuleEntry, LoadedModulesSummary};
+use crate::types::{LoadedModuleEntry, LoadedModulesSummary, ParseWarning};
 
 /// Build a `LoadedModulesSummary` from the section list.
 ///
 /// `=loaded_modules` holds the totals; `=mod:Name` sections hold
-/// per-module sizes.
+/// per-module sizes. A `=mod:Name` section whose id is not a valid
+/// atom is skipped and recorded as a [`ParseWarning`].
 pub fn parse_loaded_modules(
     sections: &[SectionRef],
     source: &[u8],
-) -> Result<LoadedModulesSummary, CrashDumpError> {
+    warnings: &mut Vec<ParseWarning>,
+) -> LoadedModulesSummary {
     let mut total_bytes: u64 = 0;
 
     if let Some(section) = sections.iter().find(|s| s.tag == "loaded_modules") {
@@ -37,11 +38,17 @@ pub fn parse_loaded_modules(
         let Some(mod_name) = section.id else {
             continue;
         };
-        let atom = Atom::from_str(mod_name).map_err(|e| CrashDumpError::SectionShape {
-            tag: "mod",
-            line: 0,
-            detail: format!("module name {:?} is not a valid atom: {e}", mod_name),
-        })?;
+        let atom = match Atom::from_str(mod_name) {
+            Ok(a) => a,
+            Err(e) => {
+                warnings.push(ParseWarning {
+                    tag: "mod",
+                    line: 0,
+                    detail: format!("module name {:?} is not a valid atom: {e}", mod_name),
+                });
+                continue;
+            }
+        };
 
         let body_bytes = &source[section.body_offset..section.body_offset + section.body_len];
         let body = std::str::from_utf8(body_bytes).unwrap_or("");
@@ -68,8 +75,8 @@ pub fn parse_loaded_modules(
         });
     }
 
-    Ok(LoadedModulesSummary {
+    LoadedModulesSummary {
         modules,
         total_bytes,
-    })
+    }
 }

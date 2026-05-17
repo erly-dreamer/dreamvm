@@ -3,15 +3,19 @@
 use rizer_symbols::Atom;
 
 use super::pid_port::{parse_pid, parse_pid_list_space_separated, parse_port};
-use crate::error::CrashDumpError;
-use crate::types::{PortEntry, PortState, PortSummary};
+use crate::types::{ParseWarning, PortEntry, PortState, PortSummary};
 
 /// Build a `PortSummary` from the section list.
+///
+/// A `=port:Id` section whose id is not a valid port is skipped (and
+/// recorded as a [`ParseWarning`]). Per-field malformed values inside
+/// the body fall back to defaults.
 pub fn parse_ports<'a>(
     sections: &[crate::index::SectionRef],
     source: &'a [u8],
     local_node: &Atom,
-) -> Result<PortSummary<'a>, CrashDumpError> {
+    warnings: &mut Vec<ParseWarning>,
+) -> PortSummary<'a> {
     let mut ports: Vec<PortEntry<'a>> = Vec::new();
 
     for section in sections.iter().filter(|s| s.tag == "port") {
@@ -21,24 +25,30 @@ pub fn parse_ports<'a>(
 
         let port = match parse_port(port_str, local_node) {
             Some(p) => p,
-            None => continue,
+            None => {
+                warnings.push(ParseWarning {
+                    tag: "port",
+                    line: 0,
+                    detail: format!("section id {:?} is not a valid port", port_str),
+                });
+                continue;
+            }
         };
 
         let body_bytes = &source[section.body_offset..section.body_offset + section.body_len];
         let body = std::str::from_utf8(body_bytes).expect("sub-slice of validated source");
 
-        let entry = parse_port_body(port, body, local_node)?;
-        ports.push(entry);
+        ports.push(parse_port_body(port, body, local_node));
     }
 
-    Ok(PortSummary { ports })
+    PortSummary { ports }
 }
 
 fn parse_port_body<'a>(
     port: rizer_symbols::Port,
     body: &'a str,
     local_node: &Atom,
-) -> Result<PortEntry<'a>, CrashDumpError> {
+) -> PortEntry<'a> {
     let mut state = PortState::Other(String::new());
     let mut connected_pid: Option<rizer_symbols::Pid> = None;
     let mut driver: &'a str = "";
@@ -84,13 +94,13 @@ fn parse_port_body<'a>(
         }
     }
 
-    Ok(PortEntry {
+    PortEntry {
         port,
         state,
         connected_pid,
         driver,
         links,
-    })
+    }
 }
 
 fn parse_port_state(s: &str) -> PortState {
