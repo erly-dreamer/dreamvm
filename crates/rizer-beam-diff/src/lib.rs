@@ -27,6 +27,7 @@ mod error;
 mod types;
 
 pub use error::BeamDiffError;
+pub use rizer_etf::TermDescription;
 pub use types::{
     AbsformDiff, AttributeValueDiff, AttributesDiff, BehavioursDiff, CallbacksPresenceDiff,
     CompileInfoDiff, CompiledModule, ExportsDiff, FunctionsPresenceDiff, ImportsDiff, ModuleDiff,

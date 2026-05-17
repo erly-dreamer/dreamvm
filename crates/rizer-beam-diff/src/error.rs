@@ -10,6 +10,7 @@ use std::fmt;
 
 use rizer_beam_format::BeamError;
 use rizer_erl_ast::{Anno, ParseError};
+use rizer_etf::TermDescription;
 
 /// Errors returned while constructing a [`crate::CompiledModule`] from
 /// a [`rizer_beam_format::ParsedBeam`].
@@ -37,6 +38,21 @@ pub enum BeamDiffError {
         /// when no source-position context is available.
         anno: Box<Anno>,
     },
+    /// A proplist-shaped chunk (`Attr` or `CInf`) contained an entry
+    /// whose shape does not match `{atom(), Value}`.
+    ///
+    /// OTP's `Attr` and `CInf` chunks are encoded as proper lists of
+    /// two-tuples with an atom key; this variant fires when an entry
+    /// is a non-2-tuple, a 2-tuple with a non-atom key, or when the
+    /// outer term is neither a proper list nor `nil`. `chunk`
+    /// identifies which proplist was being decoded; `got` carries a
+    /// description of the offending term shape.
+    MalformedProplist {
+        /// The chunk label being decoded (`"Attr"` or `"CInf"`).
+        chunk: &'static str,
+        /// Description of the offending term shape.
+        got: TermDescription,
+    },
 }
 
 impl fmt::Display for BeamDiffError {
@@ -46,6 +62,9 @@ impl fmt::Display for BeamDiffError {
             BeamDiffError::ErlAst(e) => write!(f, "erlang AST parse error: {e}"),
             BeamDiffError::MissingModuleAtom { anno } => {
                 write!(f, "no module atom available (at {anno})")
+            }
+            BeamDiffError::MalformedProplist { chunk, got } => {
+                write!(f, "malformed entry in {chunk} proplist: {got}")
             }
         }
     }
