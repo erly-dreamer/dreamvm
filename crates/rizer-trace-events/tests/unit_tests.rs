@@ -1362,3 +1362,412 @@ fn seq_trace_message_new_with_timestamp() {
     let msg = SeqTraceMessage::new(label, info, Some(ts.clone()));
     assert_eq!(msg.timestamp, Some(ts));
 }
+
+// ---------------------------------------------------------------------------
+// F-0006: GC known-key with wrong type goes to extra, not silently dropped
+// ---------------------------------------------------------------------------
+
+#[test]
+fn gc_known_key_wrong_type_goes_to_extra() {
+    // heap_size with a non-integer value: should land in GcInfo::extra, not
+    // silently discarded (the "anything else" clause in the scope doc applies
+    // to keys with unexpected types, not just unknown keys).
+    let proplist = proper_list(vec![
+        tuple(vec![atom("heap_size"), atom("not_an_integer")]),
+        tuple(vec![atom("stack_size"), Term::SmallInteger(10)]),
+    ]);
+    let t = tuple(vec![
+        atom("trace"),
+        pid_term(),
+        atom("gc_minor_start"),
+        proplist,
+    ]);
+    let ev = parse_event(t).unwrap();
+    match ev {
+        TraceEvent::Trace(ref m) => match &m.event {
+            TraceEventKind::GcMinorStart { info } => {
+                // heap_size was non-integer: field stays None but the entry
+                // must appear in extra.
+                assert!(
+                    info.heap_size.is_none(),
+                    "heap_size should be None for non-integer value"
+                );
+                assert_eq!(
+                    info.stack_size,
+                    Some(10),
+                    "stack_size (valid integer) must be lifted"
+                );
+                assert_eq!(
+                    info.extra.len(),
+                    1,
+                    "non-integer heap_size must appear in extra, got {:?}",
+                    info.extra
+                );
+                assert_eq!(
+                    info.extra[0].0.as_str(),
+                    "heap_size",
+                    "extra entry should carry the key"
+                );
+            }
+            other => panic!("expected GcMinorStart, got {other:?}"),
+        },
+        other => panic!("expected Trace, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// F-0010: seq_trace parse error paths
+// ---------------------------------------------------------------------------
+
+#[test]
+fn seq_trace_non_integer_label() {
+    // {seq_trace, not_an_int, {send, ...}} -- label must be an integer.
+    let t = tuple(vec![
+        atom("seq_trace"),
+        atom("not_an_integer"),
+        atom("payload"),
+    ]);
+    let err = parse_event(t).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            TraceError::InvalidTagPayload {
+                tag: "seq_trace",
+                ..
+            }
+        ),
+        "expected InvalidTagPayload for non-integer seq_trace label, got {err:?}"
+    );
+}
+
+#[test]
+fn seq_trace_too_short() {
+    // {seq_trace} -- not enough elements.
+    let t = tuple(vec![atom("seq_trace")]);
+    let err = parse_event(t).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            TraceError::InvalidTagPayload {
+                tag: "seq_trace",
+                ..
+            }
+        ),
+        "expected InvalidTagPayload for short seq_trace tuple, got {err:?}"
+    );
+}
+
+#[test]
+fn seq_trace_malformed_serial() {
+    // {seq_trace, 1, {send, not_a_serial_pair, from, to, msg}}
+    // serial must be {PrevSerial, ThisSerial}.
+    let info = tuple(vec![
+        atom("send"),
+        atom("not_a_pair"),
+        atom("from"),
+        atom("to"),
+        atom("msg"),
+    ]);
+    let t = tuple(vec![atom("seq_trace"), Term::SmallInteger(1), info]);
+    let err = parse_event(t).unwrap_err();
+    assert!(
+        matches!(err, TraceError::InvalidTagPayload { .. }),
+        "expected InvalidTagPayload for malformed serial, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// F-0011: SendTarget variants beyond Pid
+// ---------------------------------------------------------------------------
+
+#[test]
+fn happy_send_to_registered_name() {
+    // {trace, Pid, send, Msg, my_server} -- RegisteredName target.
+    let t = tuple(vec![
+        atom("trace"),
+        pid_term(),
+        atom("send"),
+        atom("hello"),
+        atom("my_server"),
+    ]);
+    let ev = parse_event(t).unwrap();
+    assert!(
+        matches!(
+            ev,
+            TraceEvent::Trace(ref m) if matches!(
+                m.event,
+                TraceEventKind::Send { to: rizer_trace_events::SendTarget::RegisteredName(_), .. }
+            )
+        ),
+        "expected Send with RegisteredName target, got {ev:?}"
+    );
+}
+
+#[test]
+fn happy_send_to_registered_on_node() {
+    // {trace, Pid, send, Msg, {my_server, 'node@host'}} -- RegisteredOnNode.
+    let target = tuple(vec![atom("my_server"), atom("node@host")]);
+    let t = tuple(vec![
+        atom("trace"),
+        pid_term(),
+        atom("send"),
+        atom("hello"),
+        target,
+    ]);
+    let ev = parse_event(t).unwrap();
+    assert!(
+        matches!(
+            ev,
+            TraceEvent::Trace(ref m) if matches!(
+                m.event,
+                TraceEventKind::Send {
+                    to: rizer_trace_events::SendTarget::RegisteredOnNode { .. },
+                    ..
+                }
+            )
+        ),
+        "expected Send with RegisteredOnNode target, got {ev:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// F-0012: ExceptionClass::Other
+// ---------------------------------------------------------------------------
+
+#[test]
+fn exception_from_other_class() {
+    // exception_from with an unrecognised exception class atom.
+    let mfa = tuple(vec![atom("foo"), atom("bar"), Term::SmallInteger(1)]);
+    let class_val = tuple(vec![atom("unknown_class"), atom("reason")]);
+    let t = tuple(vec![
+        atom("trace"),
+        pid_term(),
+        atom("exception_from"),
+        mfa,
+        class_val,
+    ]);
+    let ev = parse_event(t).unwrap();
+    assert!(
+        matches!(
+            ev,
+            TraceEvent::Trace(ref m) if matches!(
+                m.event,
+                TraceEventKind::ExceptionFrom {
+                    class: rizer_trace_events::ExceptionClass::Other(_),
+                    ..
+                }
+            )
+        ),
+        "expected ExceptionFrom with Other class, got {ev:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// F-0013: Port as tracee
+// ---------------------------------------------------------------------------
+
+fn port_term() -> Term {
+    use rizer_symbols::Port;
+    let node = Atom::from_str("nonode@nohost").unwrap();
+    Term::Port(Port::new(node, 42, 1))
+}
+
+#[test]
+fn port_tracee_gc_minor_start() {
+    // Port as tracee: exercises the Tracee::Port path and port-group tag routing.
+    let proplist = proper_list(vec![tuple(vec![
+        atom("heap_size"),
+        Term::SmallInteger(100),
+    ])]);
+    let t = tuple(vec![
+        atom("trace"),
+        port_term(),
+        atom("gc_minor_start"),
+        proplist,
+    ]);
+    let ev = parse_event(t).unwrap();
+    assert!(
+        matches!(
+            ev,
+            TraceEvent::Trace(ref m) if matches!(m.tracee, Tracee::Port(_))
+        ),
+        "expected Port tracee, got {ev:?}"
+    );
+}
+
+#[test]
+fn port_tracee_open() {
+    // {trace, Port, open, Pid, Driver} -- PortOpen tag with port tracee.
+    let t = tuple(vec![
+        atom("trace"),
+        port_term(),
+        atom("open"),
+        pid_term(),
+        atom("my_driver"),
+    ]);
+    let ev = parse_event(t).unwrap();
+    assert!(
+        matches!(
+            ev,
+            TraceEvent::Trace(ref m) if matches!(m.tracee, Tracee::Port(_))
+                && matches!(m.event, TraceEventKind::PortOpen { .. })
+        ),
+        "expected PortOpen with port tracee, got {ev:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// F-0014: PortRunningWhat variants
+// ---------------------------------------------------------------------------
+
+#[test]
+fn port_in_callback_atom() {
+    // {trace, Port, in, command} -- PortRunningWhat::Callback.
+    let t = tuple(vec![
+        atom("trace"),
+        port_term(),
+        atom("in"),
+        atom("command"),
+    ]);
+    let ev = parse_event(t).unwrap();
+    assert!(
+        matches!(
+            ev,
+            TraceEvent::Trace(ref m) if matches!(
+                m.event,
+                TraceEventKind::PortIn {
+                    what: rizer_trace_events::PortRunningWhat::Callback(_)
+                }
+            )
+        ),
+        "expected PortIn with Callback what, got {ev:?}"
+    );
+}
+
+#[test]
+fn port_in_port_what() {
+    // {trace, Port, in, AnotherPort} -- PortRunningWhat::Port.
+    let t = tuple(vec![atom("trace"), port_term(), atom("in"), port_term()]);
+    let ev = parse_event(t).unwrap();
+    assert!(
+        matches!(
+            ev,
+            TraceEvent::Trace(ref m) if matches!(
+                m.event,
+                TraceEventKind::PortIn {
+                    what: rizer_trace_events::PortRunningWhat::Port(_)
+                }
+            )
+        ),
+        "expected PortIn with Port what, got {ev:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// F-0015: SeqEndpoint variants
+// ---------------------------------------------------------------------------
+
+#[test]
+fn seq_trace_send_with_pid_endpoints() {
+    // {seq_trace, 1, {send, {0, 1}, From, To, Msg}} -- Pid endpoints.
+    let serial = tuple(vec![Term::SmallInteger(0), Term::SmallInteger(1)]);
+    let info = tuple(vec![
+        atom("send"),
+        serial,
+        pid_term(),
+        pid_term(),
+        atom("hello"),
+    ]);
+    let t = tuple(vec![atom("seq_trace"), Term::SmallInteger(1), info]);
+    let ev = parse_event(t).unwrap();
+    assert!(
+        matches!(ev, TraceEvent::SeqTrace(_)),
+        "expected SeqTrace, got {ev:?}"
+    );
+    match ev {
+        TraceEvent::SeqTrace(ref msg) => match &msg.info {
+            rizer_trace_events::SeqTraceInfo::Send { from, to, .. } => {
+                assert!(
+                    matches!(from, rizer_trace_events::SeqEndpoint::Pid(_)),
+                    "expected Pid from, got {from:?}"
+                );
+                assert!(
+                    matches!(to, rizer_trace_events::SeqEndpoint::Pid(_)),
+                    "expected Pid to, got {to:?}"
+                );
+            }
+            other => panic!("expected SeqTraceInfo::Send, got {other:?}"),
+        },
+        _ => unreachable!(),
+    }
+}
+
+#[test]
+fn seq_trace_send_with_registered_name_endpoint() {
+    // {seq_trace, 1, {send, {0, 1}, my_server, my_client, msg}} -- atom endpoints.
+    let serial = tuple(vec![Term::SmallInteger(0), Term::SmallInteger(1)]);
+    let info = tuple(vec![
+        atom("send"),
+        serial,
+        atom("my_server"),
+        atom("my_client"),
+        atom("hello"),
+    ]);
+    let t = tuple(vec![atom("seq_trace"), Term::SmallInteger(1), info]);
+    let ev = parse_event(t).unwrap();
+    assert!(
+        matches!(ev, TraceEvent::SeqTrace(_)),
+        "expected SeqTrace, got {ev:?}"
+    );
+    match ev {
+        TraceEvent::SeqTrace(ref msg) => match &msg.info {
+            rizer_trace_events::SeqTraceInfo::Send { from, .. } => {
+                assert!(
+                    matches!(from, rizer_trace_events::SeqEndpoint::RegisteredName(_)),
+                    "expected RegisteredName from, got {from:?}"
+                );
+            }
+            other => panic!("expected SeqTraceInfo::Send, got {other:?}"),
+        },
+        _ => unreachable!(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// F-0016: integer arity (MfaArgs::Arity) on call tag
+// ---------------------------------------------------------------------------
+
+#[test]
+fn happy_call_with_integer_arity() {
+    // {trace, Pid, call, {lists, seq, 2}} -- arity as integer, not arg list.
+    // parse_mfa_with_args accepts both; verify the integer path works for call.
+    let mfa = tuple(vec![atom("lists"), atom("seq"), Term::SmallInteger(2)]);
+    let t = tuple(vec![atom("trace"), pid_term(), atom("call"), mfa]);
+    let ev = parse_event(t).unwrap();
+    match ev {
+        TraceEvent::Trace(ref m) => match &m.event {
+            TraceEventKind::Call { mfa, args, .. } => {
+                assert_eq!(mfa.arity, 2, "arity should be 2");
+                assert!(
+                    args.is_none(),
+                    "integer arity form must yield args == None, got {args:?}"
+                );
+            }
+            other => panic!("expected Call, got {other:?}"),
+        },
+        other => panic!("expected Trace, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// F-0024: SeqLabel Display
+// ---------------------------------------------------------------------------
+
+#[test]
+fn seq_label_display() {
+    use rizer_trace_events::SeqLabel;
+    let label = SeqLabel(42);
+    assert_eq!(label.to_string(), "42");
+    let neg = SeqLabel(-1);
+    assert_eq!(neg.to_string(), "-1");
+}

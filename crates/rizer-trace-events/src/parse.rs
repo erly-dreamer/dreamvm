@@ -1213,44 +1213,50 @@ fn parse_gc_info(term: &Term, tag: &'static str) -> Result<GcInfo, TraceError> {
 
     for (key, val) in items {
         match key.as_str() {
-            "heap_size" => {
-                heap_size = term_to_u64(&val);
-            }
-            "old_heap_size" => {
-                old_heap_size = term_to_u64(&val);
-            }
-            "stack_size" => {
-                stack_size = term_to_u64(&val);
-            }
-            "recent_size" => {
-                recent_size = term_to_u64(&val);
-            }
-            "mbuf_size" => {
-                mbuf_size = term_to_u64(&val);
-            }
-            "bin_vheap_size" => {
-                bin_vheap_size = term_to_u64(&val);
-            }
-            "bin_vheap_block_size" => {
-                bin_vheap_block_size = term_to_u64(&val);
-            }
-            "bin_old_vheap_size" => {
-                bin_old_vheap_size = term_to_u64(&val);
-            }
-            "bin_old_vheap_block_size" => {
-                bin_old_vheap_block_size = term_to_u64(&val);
-            }
+            "heap_size" => match term_to_u64(&val) {
+                Some(n) => heap_size = Some(n),
+                None => extra.push((key, val)),
+            },
+            "old_heap_size" => match term_to_u64(&val) {
+                Some(n) => old_heap_size = Some(n),
+                None => extra.push((key, val)),
+            },
+            "stack_size" => match term_to_u64(&val) {
+                Some(n) => stack_size = Some(n),
+                None => extra.push((key, val)),
+            },
+            "recent_size" => match term_to_u64(&val) {
+                Some(n) => recent_size = Some(n),
+                None => extra.push((key, val)),
+            },
+            "mbuf_size" => match term_to_u64(&val) {
+                Some(n) => mbuf_size = Some(n),
+                None => extra.push((key, val)),
+            },
+            "bin_vheap_size" => match term_to_u64(&val) {
+                Some(n) => bin_vheap_size = Some(n),
+                None => extra.push((key, val)),
+            },
+            "bin_vheap_block_size" => match term_to_u64(&val) {
+                Some(n) => bin_vheap_block_size = Some(n),
+                None => extra.push((key, val)),
+            },
+            "bin_old_vheap_size" => match term_to_u64(&val) {
+                Some(n) => bin_old_vheap_size = Some(n),
+                None => extra.push((key, val)),
+            },
+            "bin_old_vheap_block_size" => match term_to_u64(&val) {
+                Some(n) => bin_old_vheap_block_size = Some(n),
+                None => extra.push((key, val)),
+            },
             "wordsize" => {
-                // GC info is a proplist; missing or wrong-shape entries
-                // are lossy at this layer (mirroring the `term_to_u64`
-                // calls above). The narrowing question is different: a
-                // present integer that does not fit u32 used to be
-                // silently wrapped; surface it as a typed error so
-                // consumers see "overflow" rather than a wrapped value
-                // pretending to be the answer.
+                // The narrowing question is different from the u64 keys: a
+                // present integer that does not fit u32 surfaces as a typed
+                // overflow error. A non-integer wordsize goes to extra, the
+                // same as unknown keys with wrong types.
                 match term_to_u32(&val) {
                     Ok(n) => wordsize = Some(n),
-                    Err(TermConvertError::NotInteger) => wordsize = None,
+                    Err(TermConvertError::NotInteger) => extra.push((key, val)),
                     Err(TermConvertError::Overflow(desc)) => {
                         return Err(TraceError::IntegerOverflow {
                             context: "gc_info wordsize",

@@ -115,10 +115,13 @@ pub fn parse_event(term: rizer_etf::Term) -> Result<TraceEvent, TraceError>;
 
 /// Convenience: iterate frames, decode each `Frame::Term`'s
 /// payload via `rizer_etf`, and feed the result through
-/// `parse_event`. `Drop` frames surface as `TraceEvent::Drop`.
+/// `parse_event`. Op==1 `Drop` frames surface as
+/// `TraceEvent::Drop`. In-band `{drop, N}` terms (Op==0
+/// frames carrying the ETF term `{drop, N}`) are also
+/// normalised to `TraceEvent::Drop(N)` by `parse_event`.
 /// Errors at either layer surface as `Err(TraceError)`; the
-/// iterator stops on the first error.  Use `event_stream` for
-/// the resilient iterator.
+/// iterator stops on the first error.  Use `event_stream`
+/// for the resilient iterator.
 pub fn events(bytes: &[u8]) -> Events<'_>;
 
 pub struct Events<'a> { /* private */ }
@@ -666,9 +669,14 @@ conversion is needed at this layer.
 - `TraceError` with all eight variants reachable via unit tests.
 - `TraceEventKind` covers every tag in
   `erl_tracer:trace_tag()` (lines 207-232 of
-  `erl_tracer.erl`) -- 25 tags across the seven groups (send,
-  receive, call, procs, ports, running_procs, running_ports,
-  gc). Each group's payload shape matches the corresponding
+  `erl_tracer.erl`) -- 27 distinct tag atoms across eight
+  groups (send, receive, call, procs, ports, running_procs,
+  running_ports, gc), expanding to 40 enum variants because
+  the crate discriminates pid-tracee and port-tracee contexts
+  for link, unlink, getting_linked, getting_unlinked, and
+  the five running_* tags (in, out, in_exiting, out_exiting,
+  out_exited appear in both running_procs and running_ports).
+  Each group's payload shape matches the corresponding
   `trace_*` function in `erl_trace.c`.
 - Real-fixture corpus: at minimum four committed binary trace
   files under `crates/rizer-trace-events/tests/fixtures/`:
@@ -751,15 +759,16 @@ exposed via `TraceEvent::Drop(N)` with the count.
   is O(arity-of-tuple) and dwarfed by the ETF decode itself.
   Target: under 1.5 seconds per GB of trace-file input on a
   modern machine for `events()` end-to-end.
-- Benchmarks: a `criterion` bench against a synthetic 100MB
-  trace fixture earned at v0.1 because the multi-GB workload is
-  realistic and unbounded growth would surface only at scale.
-  The bench measures `events` end-to-end (frames + ETF decode +
-  typed projection); the budget asserts a 100MB trace decodes
-  in under 150ms on the CI host. A separate microbench
-  measures `parse_event` alone against pre-decoded `Term`
-  fixtures, to attribute regressions to the typed-projection
-  layer vs the ETF layer.
+- Benchmarks: deferred (ADR 0015). The multi-GB workload is
+  realistic but generating a reproducible 100MB synthetic
+  fixture deterministically across OTP versions requires a
+  fixture-generation strategy not yet in place. Two benches
+  are planned once that blocker resolves: an end-to-end bench
+  over `events` (frames + ETF decode + typed projection)
+  asserting a 100MB trace decodes in under 150ms on the CI
+  host, and a microbench over `parse_event` alone against
+  pre-decoded `Term` fixtures to attribute regressions to the
+  typed-projection layer vs the ETF layer.
 
 ## Test strategy
 

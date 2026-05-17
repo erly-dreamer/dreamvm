@@ -69,7 +69,12 @@ fn check_entry(entry: &OracleEntry) {
         .unwrap_or_else(|e| panic!("failed to read {}: {e}", entry.fixture));
 
     let mut frame_count = 0u64;
-    let mut drop_frame_count = 0u64;
+    // Accumulates the *sum* of dropped-message counts across all drop sources:
+    // Op==1 frames carry a count N in the header, and in-band {drop, N} terms
+    // also surface as TraceEvent::Drop(N). The oracle field is named
+    // `drop_frame_count` for historical reasons; it is total dropped messages,
+    // not a count of drop frames.
+    let mut total_dropped_messages = 0u64;
     let mut event_tags: Vec<String> = Vec::new();
     let mut has_timestamp = false;
 
@@ -79,7 +84,7 @@ fn check_entry(entry: &OracleEntry) {
         frame_count += 1;
         match &frame {
             rizer_trace_events::Frame::Drop { dropped } => {
-                drop_frame_count += *dropped as u64;
+                total_dropped_messages += *dropped as u64;
             }
             rizer_trace_events::Frame::Term { payload } => {
                 let term = match rizer_etf::decode_with_prefix(payload) {
@@ -107,7 +112,7 @@ fn check_entry(entry: &OracleEntry) {
                         event_tags.push(tag_name(&m.event).to_string());
                     }
                     rizer_trace_events::TraceEvent::Drop(n) => {
-                        drop_frame_count += *n as u64;
+                        total_dropped_messages += *n as u64;
                     }
                     rizer_trace_events::TraceEvent::SeqTrace(_) => {
                         event_tags.push("seq_trace".to_string());
@@ -123,8 +128,8 @@ fn check_entry(entry: &OracleEntry) {
         entry.fixture
     );
     assert_eq!(
-        drop_frame_count, entry.drop_frame_count,
-        "fixture {}: drop frame count mismatch",
+        total_dropped_messages, entry.drop_frame_count,
+        "fixture {}: total dropped messages mismatch",
         entry.fixture
     );
     assert_eq!(
