@@ -26,6 +26,21 @@ use crate::scope::CprofScope;
 
 pub use rizer_rpc::RpcEnvelope;
 
+/// Encode-side error from the wire layer.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum WireEncodeError {
+    /// `cprof:start/3` encodes the function arity as a `SMALL_INTEGER`
+    /// (0..=255). An OTP function arity can in principle be any
+    /// non-negative integer; values > 255 cannot be expressed in the
+    /// BIF's typed argument and must be surfaced as a typed error
+    /// rather than silently truncated.
+    #[error("cprof:start/3 arity {arity} exceeds u8 wire range")]
+    ArityOutOfRange {
+        /// The offending arity.
+        arity: u32,
+    },
+}
+
 // ---------------------------------------------------------------------------
 // start/*
 // ---------------------------------------------------------------------------
@@ -37,8 +52,8 @@ pub use rizer_rpc::RpcEnvelope;
 /// - `Module(m)`        -> `cprof:start/1`  (`[m]`)
 /// - `Function(m, f)`   -> `cprof:start/2`  (`[m, f]`)
 /// - `Mfa(m, f, a)`     -> `cprof:start/3`  (`[m, f, a]`)
-pub fn encode_start_call(scope: &CprofScope) -> RpcEnvelope {
-    match scope {
+pub fn encode_start_call(scope: &CprofScope) -> Result<RpcEnvelope, WireEncodeError> {
+    Ok(match scope {
         CprofScope::All => RpcEnvelope {
             module: atom("cprof"),
             function: atom("start"),
@@ -58,23 +73,24 @@ pub fn encode_start_call(scope: &CprofScope) -> RpcEnvelope {
             label: "cprof:start/2",
         },
         CprofScope::Mfa(m, f, a) => {
-            debug_assert!(
-                *a <= 255,
-                "cprof:start/3 arity encodes as SmallInteger (u8); \
-                 arity {a} > 255 truncates silently in release builds"
-            );
+            // `cprof:start/3` carries the arity as a `SMALL_INTEGER` on the
+            // wire (0..=255). Fail loud rather than silently truncate via
+            // `as u8`; the brief's "wire truncates means the call is wrong"
+            // contract is preserved by surfacing a typed error.
+            let arity_u8: u8 =
+                u8::try_from(*a).map_err(|_| WireEncodeError::ArityOutOfRange { arity: *a })?;
             RpcEnvelope {
                 module: atom("cprof"),
                 function: atom("start"),
                 args: three_args(
                     Term::Atom(m.clone()),
                     Term::Atom(f.clone()),
-                    Term::SmallInteger(*a as u8),
+                    Term::SmallInteger(arity_u8),
                 ),
                 label: "cprof:start/3",
             }
         }
-    }
+    })
 }
 
 // ---------------------------------------------------------------------------

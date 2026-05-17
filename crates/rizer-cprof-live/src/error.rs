@@ -7,6 +7,8 @@ use rizer_erldist_blocking::DistBlockingError;
 use rizer_etf::Term;
 use rizer_rpc::RpcEncodeError;
 
+use crate::wire::WireEncodeError;
+
 /// Errors returned by [`CprofLive`](crate::CprofLive).
 #[derive(Debug, thiserror::Error)]
 pub enum CprofLiveError {
@@ -64,6 +66,12 @@ pub enum CprofLiveError {
     /// `creation == 0`, which the wire layer never produces; ADR 0012).
     #[error("rpc encode failed: {0}")]
     RpcEncode(#[source] RpcEncodeError),
+
+    /// Wire-layer encoding failure. Surfaced when an argument cannot
+    /// be expressed in the BIF's typed wire shape (e.g. `cprof:start/3`
+    /// arity > 255).
+    #[error("wire encode failed: {0}")]
+    WireEncode(#[from] WireEncodeError),
 
     /// Round-trip exceeded the per-call timeout (window-aware for `sample`).
     #[error("rpc round-trip timed out for {call}")]

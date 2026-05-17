@@ -122,7 +122,7 @@ impl<A: Adapter> CprofLive<A> {
     /// Reference: `cprof.erl` `start/0` (line 72), `start/1` (line 84),
     /// `start/2` (line 107), `start/3` (line 122).
     pub fn start(&mut self, scope: &CprofScope) -> Result<u64, CprofLiveError> {
-        let env = encode_start_call(scope);
+        let env = encode_start_call(scope)?;
         let label = env.label;
         let reply = self.run_rpc(env, DEFAULT_RPC_TIMEOUT)?;
         extract_count(reply, label)
@@ -233,7 +233,7 @@ impl<A: Adapter> CprofLive<A> {
         }
 
         // Step 1: start
-        let start_env = encode_start_call(scope);
+        let start_env = encode_start_call(scope)?;
         let start_label = start_env.label;
         let start_reply = self.run_rpc(start_env, DEFAULT_RPC_TIMEOUT)?;
         // start/* returns the count of instrumented functions as a non-neg int.

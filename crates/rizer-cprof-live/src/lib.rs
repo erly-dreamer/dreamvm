@@ -64,6 +64,7 @@ pub use client::CprofLive;
 pub use error::CprofLiveError;
 pub use rizer_erldist_blocking::Adapter;
 pub use scope::CprofScope;
+pub use wire::WireEncodeError;
 
 // Re-export rizer-cprof public types so consumers get the full typed
 // output without needing a direct dep on rizer-cprof.
