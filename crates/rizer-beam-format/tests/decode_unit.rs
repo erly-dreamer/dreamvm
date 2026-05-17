@@ -1668,10 +1668,10 @@ fn parse_litt_compressed_round_trip() {
     // Same mixed literals, but wrapped in the OTP-27-style compressed
     // envelope. Decoded result should match the uncompressed round-trip.
     //
-    // TODO (v0.1 closeout, item 10): this test compresses with `flate2`
-    // and decompresses with `flate2`, so it does NOT verify interop
-    // with OTP's `zlib:compress/1`. Closing that gap requires a real
-    // pre-OTP-28 BEAM fixture in the realfixture suite.
+    // Note: this test compresses with `flate2` and decompresses with `flate2`,
+    // so it does not verify interop with OTP's `zlib:compress/1`. That gap
+    // is covered by a deferred real pre-OTP-28 fixture -- see the scope
+    // doc's Deferred section (item 5).
     use rizer_etf::Term;
     use rizer_symbols::Atom;
 

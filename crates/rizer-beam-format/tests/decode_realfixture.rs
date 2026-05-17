@@ -344,12 +344,9 @@ fn test_simple_litt_decodes_successfully() {
     // LitT chunk per `build_literal_chunk`'s `{0,[]} -> []` arm.
     // `parsed.literals()` is therefore expected to return `None`.
     //
-    // TODO (v0.1 closeout, item 10): commit a richer fixture that does
-    // exercise LitT with non-trivial literals so this test asserts on
-    // decoded values rather than the chunk's absence. A fixture compiled
-    // with OTP <= 27 (compressed LitT) would also close the
-    // compression-toggle gap that the unit-test compressed round-trip
-    // test currently fills with synthetic bytes.
+    // A richer fixture exercising a non-empty LitT and a pre-OTP-28
+    // compressed LitT are deferred -- see the scope doc's Deferred section
+    // (items 5 and 6).
     use rizer_etf::Term;
 
     let parsed = ParsedBeam::parse(TEST_SIMPLE).expect("test_simple.beam should parse");

@@ -300,8 +300,9 @@ reuses the same two-field guard as `ParsedBeam::parse` step 1.
   green: `cargo build`, `cargo clippy --workspace --all-targets
   -- -D warnings`, `cargo test --workspace`,
   `cargo fmt --check --all`, `cargo xtask check-layers`.
-- Public API has no `unsafe`, no panics on user input, no
-  `unwrap` in non-test code.
+- Public API has no `unsafe`, no panics on user input; `unwrap`
+  / `expect` permitted only on values bounds-checked by a preceding
+  guard (length-check, range-check, or match arm).
 - Scope-doc Status `ready`, Release `v0.1` and the Per-crate
   at-a-glance row in `02-roadmap.md` updated.
 
