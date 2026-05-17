@@ -31,8 +31,8 @@ pub(crate) fn diff_modules(left: &CompiledModule, right: &CompiledModule) -> Mod
     let exports = diff_exports(&left.module, &left.exports, &right.module, &right.exports);
     let imports = diff_imports(&left.imports, &right.imports);
     let attributes = diff_attributes(&left.attributes, &right.attributes);
-    let behaviours = diff_behaviours(&left.attributes, &right.attributes);
-    let compile_info = diff_compile_info(&left.compile_info, &right.compile_info);
+    let behaviours = diff_behaviours(&left.behaviours, &right.behaviours);
+    let compile_info = diff_compile_info(left, right);
 
     let absform = match (&left.abstract_form, &right.abstract_form) {
         (Some(l), Some(r)) => Some(diff_absform(&left.module, l, &right.module, r)),
@@ -166,47 +166,17 @@ fn diff_attributes(left: &[(Atom, Term)], right: &[(Atom, Term)]) -> AttributesD
 // Behaviours
 // ---------------------------------------------------------------------------
 
-/// Extract the set of declared behaviour modules from a proplist.
+/// Diff two pre-extracted behaviour sets.
 ///
-/// OTP accepts both `behaviour` and `behavior` spellings as separate
-/// attribute names; we collapse them into a single set. Multiple
-/// `-behaviour(...)` declarations in source surface as multiple
-/// proplist entries with the same key; each entry's value is a single
-/// `Term::Atom` per the OTP compiler's emission.
-fn behaviours_from_attributes(entries: &[(Atom, Term)]) -> BTreeSet<Atom> {
-    let mut out = BTreeSet::new();
-    for (k, v) in entries {
-        let name = k.as_str();
-        if name != "behaviour" && name != "behavior" {
-            continue;
-        }
-        // OTP emits the value as either `Term::Atom(M)` or a list
-        // `[M]`; handle both shapes.
-        match v {
-            Term::Atom(a) => {
-                out.insert(a.clone());
-            }
-            Term::List { elements, tail } if matches!(**tail, Term::Nil) => {
-                for e in elements {
-                    if let Term::Atom(a) = e {
-                        out.insert(a.clone());
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    out
-}
-
-fn diff_behaviours(left: &[(Atom, Term)], right: &[(Atom, Term)]) -> BehavioursDiff {
-    let l = behaviours_from_attributes(left);
-    let r = behaviours_from_attributes(right);
-    let added = r.difference(&l).cloned().collect();
-    let removed = l.difference(&r).cloned().collect();
+/// Validation of the underlying proplist shape (`Term::Atom` or proper
+/// list of atoms) happens at construction time in `build.rs`; by the
+/// time we reach the diff, the sets are guaranteed well-formed.
+fn diff_behaviours(left: &BTreeSet<Atom>, right: &BTreeSet<Atom>) -> BehavioursDiff {
+    let added = right.difference(left).cloned().collect();
+    let removed = left.difference(right).cloned().collect();
     BehavioursDiff {
-        old_members: l,
-        new_members: r,
+        old_members: left.clone(),
+        new_members: right.clone(),
         added,
         removed,
     }
@@ -216,82 +186,37 @@ fn diff_behaviours(left: &[(Atom, Term)], right: &[(Atom, Term)]) -> BehavioursD
 // Compile info
 // ---------------------------------------------------------------------------
 
-/// Return the first `Term::Atom`-keyed string value in a proplist's
-/// value list, when the values resolve to UTF-8.
-///
-/// `otp_release` and `source` both encode as a single `Term::List` of
-/// integer codepoints (a charlist) under OTP. Returning `None` for
-/// anything else (a binary, a deep list, etc.) lets the diff fall
-/// back into `other` rather than splitting the value path.
-fn first_string_value(values: &[Term]) -> Option<String> {
-    let v = values.first()?;
-    charlist_to_string(v)
-}
-
-/// Convert an Erlang charlist `Term` to a `String`, when possible.
-///
-/// OTP encodes `otp_release` and `source` as charlists. Binary-form
-/// strings (`<<"OTP-28">>`) are not the canonical shape in `CInf`,
-/// but if a future OTP release switches to one we'd want a typed
-/// difference rather than a structural diff in `other`. For now we
-/// surface what OTP currently emits and leave the binary case to
-/// land in `other`.
-fn charlist_to_string(t: &Term) -> Option<String> {
-    let elements = match t {
-        Term::Nil => return Some(String::new()),
-        Term::List { elements, tail } if matches!(**tail, Term::Nil) => elements,
-        _ => return None,
-    };
-    let mut out = String::with_capacity(elements.len());
-    for elem in elements {
-        let codepoint: u32 = match elem {
-            Term::SmallInteger(n) => u32::from(*n),
-            Term::Integer(n) if *n >= 0 => *n as u32,
-            _ => return None,
-        };
-        let ch = char::from_u32(codepoint)?;
-        out.push(ch);
-    }
-    Some(out)
-}
-
-fn diff_compile_info(left: &[(Atom, Term)], right: &[(Atom, Term)]) -> CompileInfoDiff {
-    let l = group_proplist(left);
-    let r = group_proplist(right);
+fn diff_compile_info(left: &CompiledModule, right: &CompiledModule) -> CompileInfoDiff {
+    let l = group_proplist(&left.compile_info);
+    let r = group_proplist(&right.compile_info);
 
     let mut diff = CompileInfoDiff::default();
+
+    // Named string fields are pre-extracted at build time and validated
+    // there; both-sides-present + values differ flips the typed
+    // *_changed slot. A one-sided presence falls through the raw walk
+    // below into `other`, preserving the "key disappeared / appeared"
+    // signal consumers already rely on.
+    if let (Some(ls), Some(rs)) = (&left.otp_release, &right.otp_release)
+        && ls != rs
+    {
+        diff.otp_release_changed = Some((ls.clone(), rs.clone()));
+    }
+    if let (Some(ls), Some(rs)) = (&left.source, &right.source)
+        && ls != rs
+    {
+        diff.source_changed = Some((ls.clone(), rs.clone()));
+    }
 
     for (k, lv) in &l {
         let key_str = k.as_str();
         match r.get(k) {
             Some(rv) if rv == lv => {}
             Some(rv) => match key_str {
-                "otp_release" => {
-                    if let (Some(ls), Some(rs)) = (first_string_value(lv), first_string_value(rv)) {
-                        diff.otp_release_changed = Some((ls, rs));
-                    } else {
-                        diff.other.insert(
-                            k.clone(),
-                            AttributeValueDiff {
-                                left: lv.clone(),
-                                right: rv.clone(),
-                            },
-                        );
-                    }
-                }
-                "source" => {
-                    if let (Some(ls), Some(rs)) = (first_string_value(lv), first_string_value(rv)) {
-                        diff.source_changed = Some((ls, rs));
-                    } else {
-                        diff.other.insert(
-                            k.clone(),
-                            AttributeValueDiff {
-                                left: lv.clone(),
-                                right: rv.clone(),
-                            },
-                        );
-                    }
-                }
+                // Both sides present + differ: typed-field comparison
+                // above already populated `otp_release_changed` /
+                // `source_changed` for the string keys.
+                "otp_release" | "source" => {}
                 "options" => {
                     diff.options_changed = Some((lv.clone(), rv.clone()));
                 }
@@ -306,12 +231,8 @@ fn diff_compile_info(left: &[(Atom, Term)], right: &[(Atom, Term)]) -> CompileIn
                 }
             },
             None => {
-                // Key disappearing on one side -- including a named
-                // `otp_release` / `source` / `options` -- falls into
-                // `other`. The named-field optionals require *both*
-                // sides to have a value the helper can string-decode,
-                // so a one-sided disappearance keeps them `None` and
-                // surfaces the loss in `other` instead.
+                // One-sided: every key (including the named ones) flows
+                // into `other` so the loss is visible.
                 diff.other.insert(
                     k.clone(),
                     AttributeValueDiff {
@@ -501,6 +422,9 @@ mod tests {
             imports: Vec::new(),
             attributes: Vec::new(),
             compile_info: Vec::new(),
+            behaviours: BTreeSet::new(),
+            otp_release: None,
+            source: None,
             abstract_form: None,
         }
     }
@@ -684,21 +608,30 @@ mod tests {
     // Behaviours
     // -----------------------------------------------------------------
 
+    fn behaviour_set(names: &[&str]) -> BTreeSet<Atom> {
+        names.iter().map(|n| atom(n)).collect()
+    }
+
     #[test]
     fn behaviours_added_via_either_spelling() {
         let mut right = empty_module();
         right.attributes = vec![(atom("behaviour"), Term::Atom(atom("gen_server")))];
+        right.behaviours = behaviour_set(&["gen_server"]);
         let d = diff_modules(&empty_module(), &right);
         assert!(d.behaviours.added.contains(&atom("gen_server")));
     }
 
     #[test]
     fn behaviours_collapse_alternative_spelling() {
-        // Both `behaviour` and `behavior` flow into the same set.
+        // Both `behaviour` and `behavior` flow into the same set --
+        // collapsing happens at build time; here we just exercise the
+        // diff over the already-collapsed sets.
         let mut left = empty_module();
         left.attributes = vec![(atom("behaviour"), Term::Atom(atom("gen_server")))];
+        left.behaviours = behaviour_set(&["gen_server"]);
         let mut right = empty_module();
         right.attributes = vec![(atom("behavior"), Term::Atom(atom("gen_server")))];
+        right.behaviours = behaviour_set(&["gen_server"]);
         let d = diff_modules(&left, &right);
         assert!(d.behaviours.is_empty());
     }
@@ -707,11 +640,13 @@ mod tests {
     fn behaviours_per_side_membership_tracks_both_sides() {
         let mut left = empty_module();
         left.attributes = vec![(atom("behaviour"), Term::Atom(atom("gen_server")))];
+        left.behaviours = behaviour_set(&["gen_server"]);
         let mut right = empty_module();
         right.attributes = vec![
             (atom("behaviour"), Term::Atom(atom("gen_server"))),
             (atom("behaviour"), Term::Atom(atom("supervisor"))),
         ];
+        right.behaviours = behaviour_set(&["gen_server", "supervisor"]);
         let d = diff_modules(&left, &right);
         assert!(d.behaviours.old_members.contains(&atom("gen_server")));
         assert!(!d.behaviours.old_members.contains(&atom("supervisor")));
@@ -727,6 +662,7 @@ mod tests {
         // BehavioursDiff and as a regular AttributesDiff entry.
         let mut right = empty_module();
         right.attributes = vec![(atom("behaviour"), Term::Atom(atom("gen_server")))];
+        right.behaviours = behaviour_set(&["gen_server"]);
         let d = diff_modules(&empty_module(), &right);
         assert!(d.behaviours.added.contains(&atom("gen_server")));
         assert!(d.attributes.added.contains_key(&atom("behaviour")));
@@ -755,8 +691,10 @@ mod tests {
     fn compile_info_otp_release_changed() {
         let mut left = empty_module();
         left.compile_info = vec![(atom("otp_release"), charlist("27"))];
+        left.otp_release = Some("27".to_string());
         let mut right = empty_module();
         right.compile_info = vec![(atom("otp_release"), charlist("28"))];
+        right.otp_release = Some("28".to_string());
         let d = diff_modules(&left, &right);
         assert_eq!(
             d.compile_info.otp_release_changed,

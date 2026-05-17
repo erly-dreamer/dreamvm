@@ -71,6 +71,12 @@ fn compiled_module_strategy() -> impl Strategy<Value = CompiledModule> {
                 imports,
                 attributes,
                 compile_info,
+                // Pre-extracted typed fields are validated at build
+                // time from real BEAMs; the idempotence property is
+                // structural and does not need to exercise them.
+                behaviours: std::collections::BTreeSet::new(),
+                otp_release: None,
+                source: None,
                 // The absform side is exercised in unit tests and the
                 // real-fixture test; constructed Form generation isn't
                 // necessary for the idempotence property to hold.

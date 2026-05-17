@@ -41,6 +41,31 @@ pub struct CompiledModule {
     pub attributes: Vec<(Atom, Term)>,
     /// Decoded `CInf` proplist. Key-value pairs in source order.
     pub compile_info: Vec<(Atom, Term)>,
+    /// Pre-extracted set of declared behaviour modules.
+    ///
+    /// Populated at construction time from `behaviour` / `behavior`
+    /// attribute entries (OTP accepts both spellings, collapsed here
+    /// into a single set). Each entry's value is validated as either
+    /// `Term::Atom(M)` or a proper list `[M]` of atoms; non-conforming
+    /// shapes surface as [`crate::BeamDiffError::MalformedBehaviour`]
+    /// from `from_parsed_beam` -- by the time the diff sees the set,
+    /// shape correctness is a build-time guarantee.
+    pub behaviours: BTreeSet<Atom>,
+    /// Pre-extracted `otp_release` compile-info string, when present.
+    ///
+    /// `None` means the key is absent from `CInf`; a key present with
+    /// a non-charlist value fails build-time validation with
+    /// [`crate::BeamDiffError::MalformedCompileInfoString`] rather than
+    /// flowing through the diff as `other`. Duplicate `otp_release`
+    /// entries (rare; not emitted by current OTP) are all validated;
+    /// the field carries the first value's decoded form.
+    pub otp_release: Option<String>,
+    /// Pre-extracted `source` compile-info string, when present.
+    ///
+    /// Same shape contract as [`Self::otp_release`]: `None` for an
+    /// absent key, typed error at build time for a malformed value,
+    /// first-occurrence value when multiple entries exist.
+    pub source: Option<String>,
     /// Form list extracted from the `Dbgi` chunk's
     /// `DebugInfo::Erlang { abstract_code }`. `None` for stripped
     /// binaries or non-Erlang debug-info backends.

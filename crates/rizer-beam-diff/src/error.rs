@@ -53,6 +53,36 @@ pub enum BeamDiffError {
         /// Description of the offending term shape.
         got: TermDescription,
     },
+    /// A `behaviour` / `behavior` attribute entry's value is neither a
+    /// `Term::Atom` nor a proper list of atoms.
+    ///
+    /// OTP's compiler emits behaviour attribute values as either a
+    /// single `Term::Atom(M)` or a proper list `[M]` of atoms; anything
+    /// else is wire-shape drift. The previous lenient behaviour
+    /// (silently dropping non-conforming values at diff time) hid the
+    /// drift -- consumers saw a behaviour set with missing entries and
+    /// no signal that anything was filtered. `got` carries a
+    /// description of the offending term shape.
+    MalformedBehaviour {
+        /// Description of the offending term shape.
+        got: TermDescription,
+    },
+    /// A compile-info string entry (`otp_release` or `source`) carries
+    /// a value that is not a charlist of valid codepoints.
+    ///
+    /// OTP encodes both keys as `string()` (a charlist). The previous
+    /// lenient behaviour (silently routing the entry into the `other`
+    /// catch-all when the helper returned `None`) collapsed two
+    /// distinct cases -- key absent vs. key present but malformed --
+    /// into one indistinguishable diff output. `key` is the proplist
+    /// atom whose value failed (`"otp_release"` or `"source"`);
+    /// `got` carries a description of the offending term shape.
+    MalformedCompileInfoString {
+        /// The compile-info key whose value is malformed.
+        key: &'static str,
+        /// Description of the offending term shape.
+        got: TermDescription,
+    },
 }
 
 impl fmt::Display for BeamDiffError {
@@ -65,6 +95,18 @@ impl fmt::Display for BeamDiffError {
             }
             BeamDiffError::MalformedProplist { chunk, got } => {
                 write!(f, "malformed entry in {chunk} proplist: {got}")
+            }
+            BeamDiffError::MalformedBehaviour { got } => {
+                write!(
+                    f,
+                    "malformed behaviour attribute value (expected atom or list of atoms): {got}"
+                )
+            }
+            BeamDiffError::MalformedCompileInfoString { key, got } => {
+                write!(
+                    f,
+                    "malformed {key} compile-info value (expected charlist): {got}"
+                )
             }
         }
     }
