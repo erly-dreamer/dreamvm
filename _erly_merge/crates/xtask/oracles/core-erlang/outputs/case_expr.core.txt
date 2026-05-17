@@ -1,4 +1,5 @@
-module 'case_expr' ['classify'/1,
+module 'case_expr' ['alias_case'/1,
+		    'classify'/1,
 		    'head'/1,
 		    'module_info'/0,
 		    'module_info'/1]
@@ -53,6 +54,34 @@ module 'case_expr' ['classify'/1,
 	    end
 	    -| [{'function',{'head',1}}] )
       -| [{'function',{'head',1}}] )
+'alias_case'/1 =
+    %% Line 17
+    ( fun (_0) ->
+	  ( case ( _0
+		   -| [{'function',{'alias_case',1}}] ) of
+	      <X> when 'true' ->
+		  %% Line 18
+		  case X of
+		    %% Line 19
+		    <Full = {'ok',_X_V}> when 'true' ->
+			Full
+		    %% Line 20
+		    <_3> when 'true' ->
+			'none'
+		    ( <_1> when 'true' ->
+			  primop 'match_fail'
+			      ({'case_clause',_1})
+		      -| ['compiler_generated'] )
+		  end
+	      ( <_2> when 'true' ->
+		    ( primop 'match_fail'
+			  (( {'function_clause',_2}
+			     -| [{'function',{'alias_case',1}}] ))
+		      -| [{'function',{'alias_case',1}}] )
+		-| ['compiler_generated'] )
+	    end
+	    -| [{'function',{'alias_case',1}}] )
+      -| [{'function',{'alias_case',1}}] )
 'module_info'/0 =
     ( fun () ->
 	  ( case ( <>

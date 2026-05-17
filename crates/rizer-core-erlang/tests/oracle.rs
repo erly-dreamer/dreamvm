@@ -191,6 +191,23 @@ fn oracle_case_expr() {
         any_in_defs(&module, |n| matches!(n, Cerl::Case(_))),
         "case_expr: expected at least one Cerl::Case in def bodies"
     );
+    // Sentinel: at least one Cerl::Alias -- the scope doc enumerates
+    // c_alias for this fixture; without this assertion a regression in
+    // the alias decoder would not surface here.
+    assert!(
+        any_in_defs(&module, |n| matches!(n, Cerl::Alias(_))),
+        "case_expr: expected at least one Cerl::Alias in def bodies"
+    );
+    // Sentinel: at least one Cerl::Cons and one Cerl::Tuple -- the scope
+    // doc enumerates c_cons / c_tuple alongside c_alias for this fixture.
+    assert!(
+        any_in_defs(&module, |n| matches!(n, Cerl::Cons(_))),
+        "case_expr: expected at least one Cerl::Cons in def bodies"
+    );
+    assert!(
+        any_in_defs(&module, |n| matches!(n, Cerl::Tuple(_))),
+        "case_expr: expected at least one Cerl::Tuple in def bodies"
+    );
 }
 
 #[test]
