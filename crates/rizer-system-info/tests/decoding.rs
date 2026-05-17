@@ -904,12 +904,8 @@ fn system_info_cpu_quota_known() {
 
 #[test]
 fn system_info_cpu_quota_unknown() {
-    let val = parse_system_info_reply(
-        atom_term("unknown"),
-        SystemInfoKey::CpuQuota,
-        SYSTEM_INFO,
-    )
-    .unwrap();
+    let val = parse_system_info_reply(atom_term("unknown"), SystemInfoKey::CpuQuota, SYSTEM_INFO)
+        .unwrap();
     assert!(
         matches!(val, rizer_system_info::SystemInfoValue::CpuQuota(None)),
         "{val:?}"
@@ -973,9 +969,8 @@ fn system_info_dist_buf_busy_limit() {
 
 #[test]
 fn system_info_dynamic_trace_none() {
-    let val =
-        parse_system_info_reply(atom_term("none"), SystemInfoKey::DynamicTrace, SYSTEM_INFO)
-            .unwrap();
+    let val = parse_system_info_reply(atom_term("none"), SystemInfoKey::DynamicTrace, SYSTEM_INFO)
+        .unwrap();
     assert!(
         matches!(
             val,
@@ -987,9 +982,12 @@ fn system_info_dynamic_trace_none() {
 
 #[test]
 fn system_info_dynamic_trace_dtrace() {
-    let val =
-        parse_system_info_reply(atom_term("dtrace"), SystemInfoKey::DynamicTrace, SYSTEM_INFO)
-            .unwrap();
+    let val = parse_system_info_reply(
+        atom_term("dtrace"),
+        SystemInfoKey::DynamicTrace,
+        SYSTEM_INFO,
+    )
+    .unwrap();
     assert!(
         matches!(
             val,
@@ -1047,12 +1045,8 @@ fn system_info_dynamic_trace_probes_true() {
 
 #[test]
 fn system_info_eager_check_io_false() {
-    let val = parse_system_info_reply(
-        atom_term("false"),
-        SystemInfoKey::EagerCheckIo,
-        SYSTEM_INFO,
-    )
-    .unwrap();
+    let val = parse_system_info_reply(atom_term("false"), SystemInfoKey::EagerCheckIo, SYSTEM_INFO)
+        .unwrap();
     assert!(
         matches!(val, rizer_system_info::SystemInfoValue::Boolean(false)),
         "{val:?}"
@@ -1225,8 +1219,7 @@ fn system_info_outstanding_system_requests_limit_integer() {
 
 #[test]
 fn system_info_scheduler_id_integer() {
-    let val =
-        parse_system_info_reply(uint(3), SystemInfoKey::SchedulerId, SYSTEM_INFO).unwrap();
+    let val = parse_system_info_reply(uint(3), SystemInfoKey::SchedulerId, SYSTEM_INFO).unwrap();
     assert!(
         matches!(val, rizer_system_info::SystemInfoValue::UnsignedInteger(3)),
         "{val:?}"
@@ -1258,7 +1251,9 @@ fn system_info_system_logger_logger_atom() {
     assert!(
         matches!(
             val,
-            rizer_system_info::SystemInfoValue::SystemLogger(rizer_system_info::SystemLogger::Logger)
+            rizer_system_info::SystemInfoValue::SystemLogger(
+                rizer_system_info::SystemLogger::Logger
+            )
         ),
         "{val:?}"
     );
@@ -1285,12 +1280,8 @@ fn system_info_system_logger_undefined() {
 
 #[test]
 fn system_info_system_logger_malformed() {
-    let err = parse_system_info_reply(
-        uint(42),
-        SystemInfoKey::SystemLogger,
-        SYSTEM_INFO,
-    )
-    .unwrap_err();
+    let err =
+        parse_system_info_reply(uint(42), SystemInfoKey::SystemLogger, SYSTEM_INFO).unwrap_err();
     assert!(matches!(err, SystemInfoError::DecodeKey { .. }));
 }
 
@@ -1352,10 +1343,7 @@ fn system_info_update_cpu_info_changed() {
     )
     .unwrap();
     assert!(
-        matches!(
-            val,
-            rizer_system_info::SystemInfoValue::UpdateCpuInfo(true)
-        ),
+        matches!(val, rizer_system_info::SystemInfoValue::UpdateCpuInfo(true)),
         "{val:?}"
     );
 }
@@ -1411,8 +1399,12 @@ fn statistics_microstate_accounting_list_of_maps_passthrough() {
         elements: vec![thread_map.clone()],
         tail: Box::new(Term::Nil),
     };
-    let val = parse_statistics_reply(reply.clone(), StatisticsKey::MicrostateAccounting, STATISTICS)
-        .unwrap();
+    let val = parse_statistics_reply(
+        reply.clone(),
+        StatisticsKey::MicrostateAccounting,
+        STATISTICS,
+    )
+    .unwrap();
     match val {
         rizer_system_info::StatisticsValue::MicrostateAccounting(Some(inner)) => {
             assert_eq!(inner, reply);
