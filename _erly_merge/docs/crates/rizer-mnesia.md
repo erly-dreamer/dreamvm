@@ -49,8 +49,10 @@ for crates over a wire format; mnesia composes two formats whose
 oracles are inherited per ADR 0010, but the directory-walk and
 cstruct-extraction layers add their own oracle pins). The probe
 drives `mnesia:start/0` against the fixture directory, then for
-each table emits `(name, type, storage, sorted-by-key
-term_to_binary digests of the records and ops)`.
+each table emits `(name, type, storage, sorted
+term_to_binary digests of the records and ops)`. The oracle
+sorts digests before pinning for stability; this is an oracle
+artifact, not a property of the on-disk format.
 
 ## Scope
 
@@ -292,10 +294,12 @@ pub enum DclOp {
         key: rizer_etf::Term,
         value: rizer_etf::Term,
     },
-    /// `{{Tab, Key}, _, delete}`. Delete by key.
+    /// `{{Tab, Key}, _, delete}`. Delete by key. Mnesia ignores
+    /// the value field during replay; v0.1 captures it verbatim.
     Delete {
         tab: Atom,
         key: rizer_etf::Term,
+        value: rizer_etf::Term,
     },
     /// `{{Tab, Key}, Value, delete_object}`. Delete a specific
     /// object (relevant for `bag` tables).
@@ -304,12 +308,14 @@ pub enum DclOp {
         key: rizer_etf::Term,
         value: rizer_etf::Term,
     },
-    /// `{{Tab, Key}, Increment, update_counter}`. Atomic
-    /// counter-increment op.
+    /// `{{Tab, Key}, {RecName, Incr}, update_counter}`. Atomic
+    /// counter-increment op. Value is decomposed into typed
+    /// `record_name: Atom` and `increment: i64`.
     UpdateCounter {
         tab: Atom,
         key: rizer_etf::Term,
-        increment: rizer_etf::Term,
+        record_name: Atom,
+        increment: i64,
     },
     /// `{{Tab, '_'}, _, clear_table}`. Truncate.
     ClearTable { tab: Atom },
@@ -466,14 +472,16 @@ defaults supply (`mnesia_schema:list2cs/2`):
 key in slot 2). v0.1 surfaces it on `Cstruct` for parity with
 DETS-style consumers.
 
-The `Storage` enum is derived from the four node lists: at most
-one of `ram_copies`, `disc_copies`, `disc_only_copies` is
-non-empty, plus optional `external_copies` (which is mutually
-exclusive with the local-storage list per
-`mnesia_schema:verify_cstruct/1`). v0.1 selects the first
-non-empty list in priority order `external_copies` ->
-`disc_only_copies` -> `disc_copies` -> `ram_copies`; an empty
-table-with-no-storage is rejected.
+The `Storage` enum is derived from the four node lists. Mnesia
+concatenates all storage node lists without enforcing mutual
+exclusivity (`mnesia_schema.erl:1256-1262`: `Ram ++ Disc ++
+DiscOnly ++ Ext`), so a table can legitimately have nodes in
+more than one class. v0.1 exposes the dominant storage class by
+selecting the first non-empty list in priority order
+`external_copies` -> `disc_only_copies` -> `disc_copies` ->
+`ram_copies` and discarding the rest (sufficient for single-node
+and homogeneous-cluster schemas). An empty table-with-no-storage
+is rejected.
 
 Forward-compat keys not in the recognised set above are preserved
 in `Cstruct.extras` verbatim.
@@ -498,16 +506,28 @@ entry is `#log_header{log_kind = dcl_log, log_version = "1.0"}`.
 Remaining entries are op tuples per `mnesia_log.erl:1002-1033`:
 
 ```
-{{Tab, Key},      Value,     write}
-{{Tab, Key},      _,         delete}
-{{Tab, Key},      Value,     delete_object}
-{{Tab, Key},      Increment, update_counter}
-{{Tab, '_'},      _,         clear_table}
+{{Tab, Key},      Value,            write}
+{{Tab, Key},      _,                delete}
+{{Tab, Key},      Value,            delete_object}
+{{Tab, Key},      {RecName, Incr},  update_counter}
+{{Tab, '_'},      _,                clear_table}
 ```
 
-The `Tab` field is the atom name of the owning table; it must
-match the file's table-name component or v0.1 returns
-`DclOpShape`.
+For `delete`, mnesia ignores the value field during replay
+(matched as `_Val` in `mnesia_log.erl:1005-1006`); v0.1
+captures it verbatim for forensic analysis.
+
+For `update_counter`, the value is a `{RecName, Incr}` 2-tuple
+per `mnesia_log.erl:1011-1014`. v0.1 decomposes it into typed
+`record_name: Atom` and `increment: i64` fields; bigints are
+rejected with `DclOpShape`.
+
+The `Tab` field is the atom name of the owning table. v0.1
+captures it verbatim and does not cross-check it against the
+file's table-name component (the caller is trusted). A future
+fidelity improvement could validate Tab against the filename;
+deferred because forensic tools may read files whose name has
+been changed.
 
 **`<tab>.DAT` shape (disc_only_copies).** Raw DETS v9. Mnesia
 opens it with `keypos = 2` matching the cstruct's implicit
@@ -672,7 +692,8 @@ missing file is interpreted as "no pending replay ops".
   against each fixture directory, calls `mnesia:dirty_match_object/2`
   per table, and emits a TOML digest pinning (table name,
   type, storage, sorted hex of `term_to_binary` per record /
-  op). Test asserts: our walker output matches.
+  op; oracle sorts before pinning for digest stability).
+  Test asserts: our walker output matches.
 - Per-error-variant unit tests covering each `MnesiaError`
   variant (missing schema, malformed schema row, bad cstruct
   field, bad DCD header, bad DCL header, unknown DCL op shape,

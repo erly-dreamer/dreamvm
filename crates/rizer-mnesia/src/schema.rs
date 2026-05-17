@@ -26,20 +26,20 @@ fn decode_schema_row(term: &Term) -> Result<Cstruct, MnesiaError> {
         Term::Tuple(fields) => fields,
         _ => {
             return Err(MnesiaError::SchemaRowShape {
-                detail: "row is not a tuple",
+                detail: "row is not a tuple".to_owned(),
             });
         }
     };
     if fields.len() != 3 {
         return Err(MnesiaError::SchemaRowShape {
-            detail: "row is not a 3-tuple",
+            detail: "row is not a 3-tuple".to_owned(),
         });
     }
     match &fields[0] {
         Term::Atom(a) if a.as_str() == "schema" => {}
         _ => {
             return Err(MnesiaError::SchemaRowShape {
-                detail: "row tag is not `schema`",
+                detail: "row tag is not `schema`".to_owned(),
             });
         }
     }
@@ -47,7 +47,7 @@ fn decode_schema_row(term: &Term) -> Result<Cstruct, MnesiaError> {
         Term::Atom(a) => a.clone(),
         _ => {
             return Err(MnesiaError::SchemaRowShape {
-                detail: "table name is not an atom",
+                detail: "table name is not an atom".to_owned(),
             });
         }
     };
@@ -61,14 +61,14 @@ fn decode_proplist(term: &Term) -> Result<Vec<(Atom, Term)>, MnesiaError> {
         Term::List { elements, tail } => {
             if !matches!(tail.as_ref(), Term::Nil) {
                 return Err(MnesiaError::SchemaRowShape {
-                    detail: "create-list is an improper list",
+                    detail: "create-list is an improper list".to_owned(),
                 });
             }
             elements
         }
         _ => {
             return Err(MnesiaError::SchemaRowShape {
-                detail: "create-list is not a list",
+                detail: "create-list is not a list".to_owned(),
             });
         }
     };
@@ -80,7 +80,7 @@ fn decode_proplist(term: &Term) -> Result<Vec<(Atom, Term)>, MnesiaError> {
                     Term::Atom(a) => a.clone(),
                     _ => {
                         return Err(MnesiaError::SchemaRowShape {
-                            detail: "create-list key is not an atom",
+                            detail: "create-list key is not an atom".to_owned(),
                         });
                     }
                 };
@@ -88,7 +88,7 @@ fn decode_proplist(term: &Term) -> Result<Vec<(Atom, Term)>, MnesiaError> {
             }
             _ => {
                 return Err(MnesiaError::SchemaRowShape {
-                    detail: "create-list element is not a 2-tuple",
+                    detail: "create-list element is not a 2-tuple".to_owned(),
                 });
             }
         }

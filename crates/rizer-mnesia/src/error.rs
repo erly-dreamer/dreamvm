@@ -26,7 +26,7 @@ pub enum MnesiaError {
 
     /// A schema row was not of shape `{schema, Atom, [{Key, Val}]}`.
     #[error("schema row is malformed: {detail}")]
-    SchemaRowShape { detail: &'static str },
+    SchemaRowShape { detail: String },
 
     /// A cstruct field had an unexpected type.
     #[error("cstruct field `{key}` has unexpected shape: {detail}")]
