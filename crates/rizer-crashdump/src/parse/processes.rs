@@ -92,7 +92,7 @@ fn parse_proc_body<'a>(
         match key {
             "Name" => registered_name = Atom::from_str(val.trim_end()).ok(),
             "State" => state = parse_process_state(val.trim_end()),
-            "Spawned as" => spawned_as = parse_mfa(val.trim_end(), local_node),
+            "Spawned as" => spawned_as = parse_mfa(val.trim_end()),
             "Message queue length" => {
                 message_queue_length = val.trim_end().parse().unwrap_or(0);
             }

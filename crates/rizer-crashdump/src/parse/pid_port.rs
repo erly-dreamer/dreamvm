@@ -170,7 +170,7 @@ pub fn parse_spawned_as(value: &str) -> Option<(Atom, Atom, &str)> {
 }
 
 /// Parse an MFA string into a `MfaArgs` value.
-pub fn parse_mfa<'a>(value: &'a str, _local_node: &Atom) -> Option<crate::types::MfaArgs<'a>> {
+pub fn parse_mfa<'a>(value: &'a str) -> Option<crate::types::MfaArgs<'a>> {
     use crate::types::{MfaArgs, MfaArgsKind};
 
     let (module, function, args_str) = parse_spawned_as(value)?;
