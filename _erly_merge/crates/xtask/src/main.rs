@@ -79,9 +79,9 @@
 //!                              `oracles/relup/inputs.toml`. Requires OTP on PATH
 //!                              (pinned via `mise.toml`). See ADR 0008.
 //!   gen-release-fixtures       Regenerate the rizer-release test fixture tarballs.
-//!                              At v0.1 the fixtures are hand-built in Rust (no OTP
-//!                              required). Future revisions will drive a probe escript
-//!                              that calls `systools:make_tar/2` for real OTP tarballs.
+//!                              Deletes the existing fixture tarballs and runs
+//!                              `cargo build -p rizer-release` so that `build.rs`
+//!                              regenerates them. No OTP required.
 //!                              See `crates/rizer-release/tests/fixtures/README.md`.
 //!   gen-rpc-oracle             Regenerate the rizer-rpc differential oracle by
 //!                              driving `oracles/rpc/probe.erl` against real OTP
