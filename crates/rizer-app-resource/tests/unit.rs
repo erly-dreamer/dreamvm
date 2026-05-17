@@ -1,7 +1,7 @@
 //! Unit tests: per-error-variant coverage and per-property happy-path tests.
 
-use rizer_app_resource::{AppResourceError, Vsn, from_source_bytes, from_term};
-use rizer_etf::Term;
+use rizer_app_resource::{AppResourceError, Vsn, from_source_bytes, from_term, render};
+use rizer_etf::{EtfFloat, Term};
 use rizer_symbols::Atom;
 
 // ---------------------------------------------------------------------------
@@ -440,6 +440,41 @@ fn happy_applications() {
     );
     let app = from_term(&term).expect("applications parses");
     assert_eq!(app.applications.len(), 2);
+}
+
+#[test]
+fn float_round_trips_with_decimal_point() {
+    // Rust's `f64::to_string` renders `1.0_f64` as `"1"`, which Erlang
+    // would lex as an integer rather than a float. The renderer must
+    // append `.0` so the term shape survives a parse round-trip.
+    let f1 = EtfFloat::try_from(1.0_f64).expect("1.0 is finite");
+    let f_neg = EtfFloat::try_from(-42.0_f64).expect("-42.0 is finite");
+    let env_list = Term::List {
+        elements: vec![
+            tuple(vec![atom("ratio"), Term::Float(f1)]),
+            tuple(vec![atom("offset"), Term::Float(f_neg)]),
+        ],
+        tail: Box::new(nil()),
+    };
+    let term = app_tuple("foo", vec![kv("env", env_list)]);
+    let app = from_term(&term).expect("env with floats parses");
+
+    let rendered = render(&app);
+    assert!(
+        rendered.contains("1.0") && rendered.contains("-42.0"),
+        "rendered float must carry a decimal point: {rendered}"
+    );
+
+    let reparsed = from_source_bytes(rendered.as_bytes()).expect("re-parse must succeed");
+    let got_floats: Vec<f64> = reparsed
+        .env
+        .iter()
+        .filter_map(|(_, t)| match t {
+            Term::Float(ef) => Some(ef.value()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(got_floats, vec![1.0, -42.0]);
 }
 
 #[test]
