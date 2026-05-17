@@ -162,7 +162,7 @@ pub struct NodeRegistration {
 /// Parsed reply to a `PORT_PLEASE2_REQ` lookup.
 ///
 /// Reference: `epmd_srv.c:875-907`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum PortResponse {
     /// The queried node is registered; carries the full registration
     /// record.

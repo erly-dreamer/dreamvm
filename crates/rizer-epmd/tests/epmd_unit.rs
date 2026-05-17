@@ -9,9 +9,10 @@
 //! phase-3 item-3 scope. The oracle test (ADR 0008) is phase-3 item-4.
 
 use rizer_epmd::{
-    EpmdError, KillResponse, NamesEntry, NamesResponse, NodeRegistration, NodeType, PortResponse,
-    Protocol, RegisterRequest, decode_kill_response, decode_names_response, decode_port_response,
-    decode_register_response, encode_kill, encode_names, encode_port_please, encode_register,
+    EpmdError, KillResponse, NameLimitKind, NamesEntry, NamesResponse, NodeRegistration, NodeType,
+    PortResponse, Protocol, RegisterRequest, decode_kill_response, decode_names_response,
+    decode_port_response, decode_register_response, encode_kill, encode_names, encode_port_please,
+    encode_register,
 };
 
 // ---------------------------------------------------------------------------
@@ -169,11 +170,12 @@ fn encode_register_rejects_long_name_bytes() {
         matches!(
             err,
             EpmdError::NameLengthExceeded {
+                kind: NameLimitKind::Bytes,
                 len: 1021,
                 max: 1020
             }
         ),
-        "expected NameLengthExceeded{{len:1021, max:1020}}, got {err:?}"
+        "expected NameLengthExceeded{{kind:Bytes, len:1021, max:1020}}, got {err:?}"
     );
 }
 
@@ -188,8 +190,15 @@ fn encode_register_rejects_long_name_chars() {
     let req = RegisterRequest::new(cjk_name, 5555);
     let err = encode_register(&req).expect_err("256-char CJK name should be rejected");
     assert!(
-        matches!(err, EpmdError::NameLengthExceeded { len: 256, max: 255 }),
-        "expected NameLengthExceeded{{len:256, max:255}}, got {err:?}"
+        matches!(
+            err,
+            EpmdError::NameLengthExceeded {
+                kind: NameLimitKind::Chars,
+                len: 256,
+                max: 255
+            }
+        ),
+        "expected NameLengthExceeded{{kind:Chars, len:256, max:255}}, got {err:?}"
     );
 }
 
@@ -256,11 +265,12 @@ fn encode_port_please_rejects_long_name() {
         matches!(
             err,
             EpmdError::NameLengthExceeded {
+                kind: NameLimitKind::Bytes,
                 len: 1021,
                 max: 1020
             }
         ),
-        "expected NameLengthExceeded{{len:1021, max:1020}}, got {err:?}"
+        "expected NameLengthExceeded{{kind:Bytes, len:1021, max:1020}}, got {err:?}"
     );
 }
 
@@ -653,5 +663,144 @@ fn decode_kill_response_truncated() {
     assert!(
         matches!(err, EpmdError::Truncated { needed: 2, got: 1 }),
         "expected Truncated{{needed:2, got:1}}, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Trailing-bytes rejection
+// ---------------------------------------------------------------------------
+
+#[test]
+fn decode_register_response_trailing_bytes_x_resp() {
+    // Valid ALIVE2_X_RESP (6 bytes) with one extra trailing byte.
+    let buf: &[u8] = &[118, 0, 0, 0, 0, 5, 0xFF];
+    let err = decode_register_response(buf).expect_err("trailing byte should be rejected");
+    assert!(
+        matches!(
+            err,
+            EpmdError::TrailingBytes {
+                decoder: "ALIVE2_X_RESP",
+                expected: 6,
+                actual: 7
+            }
+        ),
+        "expected TrailingBytes{{decoder:ALIVE2_X_RESP, expected:6, actual:7}}, got {err:?}"
+    );
+}
+
+#[test]
+fn decode_register_response_trailing_bytes_legacy() {
+    // Valid ALIVE2_RESP (4 bytes) with one extra trailing byte.
+    let buf: &[u8] = &[121, 0, 0, 7, 0xFF];
+    let err = decode_register_response(buf).expect_err("trailing byte should be rejected");
+    assert!(
+        matches!(
+            err,
+            EpmdError::TrailingBytes {
+                decoder: "ALIVE2_RESP",
+                expected: 4,
+                actual: 5
+            }
+        ),
+        "expected TrailingBytes{{decoder:ALIVE2_RESP, expected:4, actual:5}}, got {err:?}"
+    );
+}
+
+#[test]
+fn decode_port_response_trailing_bytes_found() {
+    // Valid PORT2_RESP "found" frame with one extra trailing byte.
+    #[rustfmt::skip]
+    let mut buf: Vec<u8> = vec![
+        119, 0,
+        0x15, 0xB3,
+        77, 0,
+        0x00, 0x06,
+        0x00, 0x06,
+        0x00, 0x03,
+        b'f', b'o', b'o',
+        0x00, 0x00,
+    ];
+    buf.push(0xFF);
+    let err = decode_port_response(&buf).expect_err("trailing byte should be rejected");
+    assert!(
+        matches!(
+            err,
+            EpmdError::TrailingBytes {
+                decoder: "PORT2_RESP",
+                ..
+            }
+        ),
+        "expected TrailingBytes for PORT2_RESP, got {err:?}"
+    );
+}
+
+#[test]
+fn decode_port_response_trailing_bytes_not_found() {
+    // PORT2_RESP not-found is exactly [tag, result>0]; extra bytes rejected.
+    let buf: &[u8] = &[119, 1, 0xFF];
+    let err = decode_port_response(buf).expect_err("trailing byte in not-found should be rejected");
+    assert!(
+        matches!(
+            err,
+            EpmdError::TrailingBytes {
+                decoder: "PORT2_RESP",
+                expected: 2,
+                actual: 3
+            }
+        ),
+        "expected TrailingBytes{{decoder:PORT2_RESP, expected:2, actual:3}}, got {err:?}"
+    );
+}
+
+#[test]
+fn decode_kill_response_trailing_bytes() {
+    // Valid "OK" with one extra byte.
+    let buf: &[u8] = b"OK\xFF";
+    let err = decode_kill_response(buf).expect_err("trailing byte should be rejected");
+    assert!(
+        matches!(
+            err,
+            EpmdError::TrailingBytes {
+                decoder: "KILL_RESP",
+                expected: 2,
+                actual: 3
+            }
+        ),
+        "expected TrailingBytes{{decoder:KILL_RESP, expected:2, actual:3}}, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Missing decode tests (port bad-tag, names bad-utf8)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn decode_port_response_bad_tag() {
+    // Tag 122 ('z') is the PORT_PLEASE2_REQ tag, not a valid response tag.
+    let buf: &[u8] = &[
+        122, 0, 0x15, 0xB3, 77, 0, 0x00, 0x06, 0x00, 0x06, 0x00, 0x03,
+    ];
+    let err = decode_port_response(buf).expect_err("bad tag should be rejected");
+    assert!(
+        matches!(
+            err,
+            EpmdError::BadResponseTag {
+                expected: &[119],
+                got: 122
+            }
+        ),
+        "expected BadResponseTag{{expected:[119], got:122}}, got {err:?}"
+    );
+}
+
+#[test]
+fn decode_names_response_bad_utf8() {
+    // 4-byte EPMD port followed by an invalid UTF-8 byte sequence.
+    let mut buf: Vec<u8> = vec![0x00, 0x00, 0x11, 0x11];
+    buf.extend_from_slice(&[0xFF, 0xFE, 0x80]);
+    let err = decode_names_response(&buf).expect_err("bad UTF-8 should fail");
+    assert!(
+        matches!(err, EpmdError::BadUtf8InResponse { .. }),
+        "expected BadUtf8InResponse, got {err:?}"
     );
 }

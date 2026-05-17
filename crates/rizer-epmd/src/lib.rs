@@ -22,7 +22,7 @@ pub use decode::{
     decode_kill_response, decode_names_response, decode_port_response, decode_register_response,
 };
 pub use encode::{encode_kill, encode_names, encode_port_please, encode_register};
-pub use error::EpmdError;
+pub use error::{EpmdError, NameLimitKind};
 pub use types::{
     KillResponse, NamesEntry, NamesResponse, NodeRegistration, NodeType, PortResponse, Protocol,
     RegisterRequest, RegisterResponse,

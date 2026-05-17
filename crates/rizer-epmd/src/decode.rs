@@ -51,6 +51,13 @@ pub fn decode_register_response(bytes: &[u8]) -> Result<RegisterResponse, EpmdEr
                     got: bytes.len(),
                 });
             }
+            if bytes.len() > 6 {
+                return Err(EpmdError::TrailingBytes {
+                    decoder: "ALIVE2_X_RESP",
+                    expected: 6,
+                    actual: bytes.len(),
+                });
+            }
             let raw_result = bytes[1];
             let creation = u32::from_be_bytes([bytes[2], bytes[3], bytes[4], bytes[5]]);
             Ok(RegisterResponse {
@@ -65,6 +72,13 @@ pub fn decode_register_response(bytes: &[u8]) -> Result<RegisterResponse, EpmdEr
                 return Err(EpmdError::Truncated {
                     needed: 4,
                     got: bytes.len(),
+                });
+            }
+            if bytes.len() > 4 {
+                return Err(EpmdError::TrailingBytes {
+                    decoder: "ALIVE2_RESP",
+                    expected: 4,
+                    actual: bytes.len(),
                 });
             }
             let raw_result = bytes[1];
@@ -113,6 +127,13 @@ pub fn decode_port_response(bytes: &[u8]) -> Result<PortResponse, EpmdError> {
     if result != 0 {
         // Error path: daemon emits exactly 2 bytes [tag][result>0]
         // (epmd_srv.c:901-902).
+        if bytes.len() > 2 {
+            return Err(EpmdError::TrailingBytes {
+                decoder: "PORT2_RESP",
+                expected: 2,
+                actual: bytes.len(),
+            });
+        }
         return Ok(PortResponse::NotFound { result });
     }
 
@@ -158,6 +179,13 @@ pub fn decode_port_response(bytes: &[u8]) -> Result<PortResponse, EpmdError> {
         return Err(EpmdError::Truncated {
             needed: extra_end,
             got: bytes.len(),
+        });
+    }
+    if bytes.len() > extra_end {
+        return Err(EpmdError::TrailingBytes {
+            decoder: "PORT2_RESP",
+            expected: extra_end,
+            actual: bytes.len(),
         });
     }
 
@@ -287,6 +315,14 @@ pub fn decode_kill_response(bytes: &[u8]) -> Result<KillResponse, EpmdError> {
         return Err(EpmdError::Truncated {
             needed: 2,
             got: bytes.len(),
+        });
+    }
+
+    if bytes.len() > 2 {
+        return Err(EpmdError::TrailingBytes {
+            decoder: "KILL_RESP",
+            expected: 2,
+            actual: bytes.len(),
         });
     }
 

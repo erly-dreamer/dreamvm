@@ -2,6 +2,30 @@
 
 use std::fmt;
 
+/// Whether a [`EpmdError::NameLengthExceeded`] was triggered by the
+/// byte-length cap or the character-count cap.
+///
+/// OTP's daemon applies both caps independently: byte length must be
+/// <= 1020 (MAXSYMLEN) and character count must be <= 255
+/// (`verify_utf8`). The unit field lets callers and Display distinguish
+/// which cap fired.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NameLimitKind {
+    /// The name's byte length exceeded the 1020-byte (MAXSYMLEN) cap.
+    Bytes,
+    /// The name's Unicode character count exceeded the 255-code-point cap.
+    Chars,
+}
+
+impl fmt::Display for NameLimitKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Bytes => f.write_str("bytes"),
+            Self::Chars => f.write_str("characters"),
+        }
+    }
+}
+
 /// Errors returned by the EPMD encode and decode entry points.
 ///
 /// Encode errors represent invalid inputs that are rejected before any
@@ -28,17 +52,39 @@ pub enum EpmdError {
         /// The tag byte that was actually present.
         got: u8,
     },
-    /// The request builder rejected a node name longer than 255 bytes.
+    /// The request builder rejected a node name that exceeded one of the
+    /// daemon's two-tier length caps.
     ///
-    /// Reference: `epmd_srv.c:1378-1380` (post-decode validation of
-    /// `ALIVE2_REQ`); `epmd_srv.c:870` (parallel cap on
-    /// `PORT_PLEASE2_REQ`). Rejected at encode time so a bad input
-    /// never reaches the wire.
+    /// The `kind` field indicates whether the byte-length cap (1020
+    /// bytes, MAXSYMLEN) or the character-count cap (255 Unicode code
+    /// points, `verify_utf8`) was exceeded.
+    ///
+    /// Reference: `epmd_srv.c:1378-1380` (byte cap on `ALIVE2_REQ`);
+    /// `epmd_srv.c:870` (byte cap on `PORT_PLEASE2_REQ`); `verify_utf8`
+    /// in the daemon (character cap). Rejected at encode time so a bad
+    /// input never reaches the wire.
     NameLengthExceeded {
-        /// The length of the rejected name in bytes.
+        /// Which cap was exceeded: bytes or characters.
+        kind: NameLimitKind,
+        /// The length of the rejected name in the unit indicated by `kind`.
         len: usize,
-        /// The maximum permitted length.
+        /// The maximum permitted length in that unit.
         max: usize,
+    },
+    /// A reply decoder received more bytes than the fully-decoded message
+    /// requires.
+    ///
+    /// OTP's client uses exact-length pattern matching and surfaces extra
+    /// bytes as `{error, {garbage_from_epmd, Garbage}}`
+    /// (`erl_epmd.erl:489-510`). This crate surfaces the same condition
+    /// as a typed error so consumers can detect protocol deviations.
+    TrailingBytes {
+        /// The decoder that detected the trailing bytes.
+        decoder: &'static str,
+        /// The exact number of bytes the message required.
+        expected: usize,
+        /// The actual number of bytes present in the buffer.
+        actual: usize,
     },
     /// The request builder rejected a node name containing ASCII NUL
     /// (byte 0).
@@ -116,8 +162,19 @@ impl fmt::Display for EpmdError {
                 "unexpected EPMD response tag {got:#04x}; \
                  expected one of {expected:?}"
             ),
-            Self::NameLengthExceeded { len, max } => {
-                write!(f, "node name is {len} bytes; EPMD limit is {max} bytes")
+            Self::NameLengthExceeded { kind, len, max } => {
+                write!(f, "node name is {len} {kind}; EPMD limit is {max} {kind}")
+            }
+            Self::TrailingBytes {
+                decoder,
+                expected,
+                actual,
+            } => {
+                write!(
+                    f,
+                    "EPMD {decoder} reply has trailing bytes: \
+                     expected {expected} bytes, got {actual}"
+                )
             }
             Self::NameContainsNul { position } => write!(
                 f,

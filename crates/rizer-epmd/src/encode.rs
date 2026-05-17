@@ -5,7 +5,7 @@
 //! Inputs are validated before any bytes are produced; a malformed
 //! request never reaches the wire.
 
-use crate::error::EpmdError;
+use crate::error::{EpmdError, NameLimitKind};
 use crate::types::RegisterRequest;
 
 // Tag constants from `erts/epmd/src/epmd.h`.
@@ -34,6 +34,7 @@ fn validate_name(name: &str) -> Result<(), EpmdError> {
     const MAX_BYTES: usize = 1020;
     if byte_len > MAX_BYTES {
         return Err(EpmdError::NameLengthExceeded {
+            kind: NameLimitKind::Bytes,
             len: byte_len,
             max: MAX_BYTES,
         });
@@ -43,6 +44,7 @@ fn validate_name(name: &str) -> Result<(), EpmdError> {
     let char_count = name.chars().count();
     if char_count > MAX_CHARS {
         return Err(EpmdError::NameLengthExceeded {
+            kind: NameLimitKind::Chars,
             len: char_count,
             max: MAX_CHARS,
         });
@@ -93,7 +95,7 @@ pub fn encode_register(req: &RegisterRequest) -> Result<Vec<u8>, EpmdError> {
         })?;
 
     // After the body_len narrowing succeeds, both nlen and elen also fit
-    // in u16: nlen <= 255 (validated by validate_name) and elen < body_len.
+    // in u16: nlen <= 1020 bytes (MAXSYMLEN; validated by validate_name) and elen < body_len.
     let nlen = nlen_usize as u16;
     let elen = elen_usize as u16;
 
