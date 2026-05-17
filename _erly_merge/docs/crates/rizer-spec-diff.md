@@ -25,10 +25,10 @@ combines a `ModuleDiff` (from rizer-beam-diff) with a `SpecDiff`
 answers "what, at the signature surface, changed?"; the policy
 above decides whether the change is upgrade-safe.
 
-Reference: `lib/dialyzer/src/erl_types.erl` and
-`lib/dialyzer/src/erl_type_test.erl` for OTP's own subtyping
-predicates (the spiritual ancestor of the simple predicate this
-crate ships at v0.1), and `lib/stdlib/src/erl_pp.erl` for the
+Reference: `lib/dialyzer/src/erl_types.erl` for OTP's own
+subtyping predicates (the spiritual ancestor of the simple
+predicate this crate ships at v0.1), and
+`lib/stdlib/src/erl_pp.erl` for the
 canonical type-expression rendering this crate's reports lean on.
 
 Nothing in this crate is wire-format; ADR 0008's differential-
