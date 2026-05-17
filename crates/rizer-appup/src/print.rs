@@ -619,15 +619,25 @@ fn push_term(out: &mut String, term: &Term) {
         Term::Integer(n) => out.push_str(&n.to_string()),
         Term::BigInt(big) => {
             use rizer_etf::Sign;
-            if big.sign == Sign::Negative {
-                out.push('-');
+            // `u128` holds 16 little-endian base-256 digits. Beyond that,
+            // `(b as u128) << (8 * i)` for `i = 16` would shift past the
+            // integer's width -- panicking in debug, silently truncating
+            // in release. Emit a placeholder that fails to lex as a valid
+            // Erlang term so a re-parse cannot silently materialise a
+            // truncated value.
+            if big.digits.len() > 16 {
+                out.push_str("@@bignum_overflow@@");
+            } else {
+                if big.sign == Sign::Negative {
+                    out.push('-');
+                }
+                // Reconstruct decimal from little-endian base-256 digits.
+                let mut val: u128 = 0;
+                for (i, &b) in big.digits.iter().enumerate() {
+                    val |= (b as u128) << (8 * i);
+                }
+                out.push_str(&val.to_string());
             }
-            // Reconstruct decimal from little-endian base-256 digits.
-            let mut val: u128 = 0;
-            for (i, &b) in big.digits.iter().enumerate() {
-                val |= (b as u128) << (8 * i);
-            }
-            out.push_str(&val.to_string());
         }
         Term::Float(f) => out.push_str(&f.value().to_string()),
         Term::Nil => out.push_str("[]"),
@@ -677,12 +687,14 @@ fn push_term(out: &mut String, term: &Term) {
             out.push_str("\">>");
         }
         // For other term shapes (Pid, Port, Ref, Export, NewFun, BitBinary,
-        // Map) we fall back to a placeholder that will cause a re-parse
-        // error. These shapes do not appear in real appups.
+        // Map) we emit a placeholder that does NOT lex as a valid Erlang
+        // term -- `@` is not a valid token start -- so a re-parse fails
+        // loud at the format boundary instead of silently materialising
+        // a different `Term`. These shapes do not appear in real appups.
         other => {
-            out.push_str("<non-printable:");
+            out.push_str("@@non_printable_");
             out.push_str(crate::parse::term_type_name_pub(other));
-            out.push('>');
+            out.push_str("@@");
         }
     }
 }
