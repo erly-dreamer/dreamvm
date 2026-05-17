@@ -165,34 +165,14 @@ pub struct EprofTotalRow {
     pub us_per_call: f64,
 }
 
-/// MFA as eprof renders it: `module:function/arity`. eprof
-/// formats with `s/1` -> `~w:~tw/~w`, so `module` and
-/// `function` are atom strings (possibly single-quoted) and
-/// `arity` is an integer 0..=255 (Erlang arity range, but the
-/// type uses `u32` to keep the parser permissive on garbage
-/// input).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct EprofMfa {
-    /// The module atom as printed. Quotes -- if any -- are
-    /// stripped.
-    pub module: Atom,
-    /// The function atom as printed. Quotes -- if any -- are
-    /// stripped. May contain Unicode codepoints when the file
-    /// was written with `{encoding, utf8}` (always true for
-    /// `eprof:log/1`).
-    pub function: Atom,
-    pub arity: u32,
-}
-
-impl EprofMfa {
-    /// Format as `module:function/arity`. Atom names are
-    /// single-quoted when required, per Erlang convention
-    /// (delegating to `rizer_symbols::push_atom_name`).
-    pub fn to_mfa_string(&self) -> String;
-}
-
-/// `Display` delegates to `to_mfa_string`.
-impl fmt::Display for EprofMfa { ... }
+/// MFA as eprof renders it: `module:function/arity`. Source-compatible
+/// alias for [`rizer_symbols::Mfa`] per ADR 0019. The canonical type
+/// carries `Display` formatting as `module:function/arity` with
+/// Erlang-convention atom quoting, matching eprof's `"~w:~tw/~w"` format.
+/// Use `mfa.to_string()` to obtain the rendered string; `to_mfa_string()`
+/// is no longer available. Consumers can migrate to `rizer_symbols::Mfa`
+/// directly.
+pub use rizer_symbols::Mfa as EprofMfa;
 
 /// Pid as eprof prints it: `<NodeIndex.Id.Serial>` via `~w`.
 /// eprof's text loses the node atom (only the local node
@@ -230,12 +210,6 @@ pub enum EprofError {
         #[source]
         source: std::io::ErrorKind,  // Kind for PartialEq
     },
-
-    /// Input bytes were not valid UTF-8. eprof always writes
-    /// UTF-8 (`{encoding, utf8}`); invalid UTF-8 means the
-    /// file was corrupted or written by a non-eprof source.
-    #[error("input is not valid UTF-8 at byte {byte_offset}")]
-    NotUtf8 { byte_offset: usize },
 
     /// The file shape did not match either Procs or Total mode
     /// (e.g. missing column header, missing Total row, ragged
@@ -324,9 +298,11 @@ the parser strips one level of single quotes from each side.
 **Numeric formats.** Integers via `~tp`. Percentages and
 microseconds-per-call via `~.2f` (always two decimal places,
 no `%` sign in data rows; only the Total row has the literal
-`100.00%`). A leading minus is impossible in eprof output
-(times and counts are non-negative) but the parser does not
-enforce that -- a `-` parses as a normal signed integer / float.
+`100.00%`). A leading minus is impossible in real eprof output
+(times and counts are non-negative). The parser enforces this
+partially: negative values are accepted for float columns
+(`pct`, `us_per_call`) and rejected with `EprofError::InvalidNumber`
+for integer columns (`calls`, `time_us`).
 
 ## Out of scope
 
@@ -419,8 +395,9 @@ enforce that -- a `-` parses as a normal signed integer / float.
 Inputs are user-supplied filesystem paths and strings from the
 user's own eprof recording. Same-access caveat applies. The
 file reader performs `std::fs::read_to_string` (which
-internally validates UTF-8); errors map to `EprofError::Io` /
-`EprofError::NotUtf8` without panicking. The string parser is
+internally validates UTF-8); errors map to `EprofError::Io` without panicking
+(`std::fs::read_to_string` validates UTF-8 internally; a
+non-UTF-8 file surfaces as an `Io` error). The string parser is
 sans-io and accepts arbitrary text -- malformed input produces
 a typed `EprofError`, never a panic.
 

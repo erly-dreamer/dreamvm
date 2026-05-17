@@ -266,6 +266,33 @@ fn eprofpid_with_node_builds_pid() {
     assert_eq!(pid.creation(), 0);
 }
 
+#[test]
+fn eprofpid_with_node_from_parsed_data() {
+    // Parse a Procs block, extract the EprofPid from the parsed result, and
+    // call with_node -- exercising the full path from raw text to Pid.
+    let text = make_procs_block(
+        "<0.91.0>",
+        "100.00",
+        "lists:sum/2  5  1.00  10  [2.00]\n",
+        5,
+        10,
+    );
+    let analysis = parse(&text).unwrap();
+    let epid = analysis.processes()[0]
+        .pid()
+        .expect("expected pid in Procs mode");
+    assert_eq!(epid.node_index, 0);
+    assert_eq!(epid.id, 91);
+    assert_eq!(epid.serial, 0);
+    use rizer_symbols::Atom;
+    let node = Atom::from_utf8(b"nonode@nohost").unwrap();
+    let pid = epid.with_node(node.clone());
+    assert_eq!(pid.id(), 91);
+    assert_eq!(pid.serial(), 0);
+    assert_eq!(pid.node(), &node);
+    assert_eq!(pid.creation(), 0);
+}
+
 // ---------------------------------------------------------------------------
 // Error variants
 // ---------------------------------------------------------------------------
@@ -446,6 +473,48 @@ fn invalid_number_in_time_column() {
             }
         ),
         "expected InvalidNumber(time_us), got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Negative number handling: floats accepted, integers rejected
+// ---------------------------------------------------------------------------
+
+#[test]
+fn negative_float_pct_accepted() {
+    // Negative pct is not eprof-real but the parser accepts it for float columns.
+    let text = make_procs_block(
+        "<0.84.0>",
+        "100.00",
+        "lists:sum/2  10  -0.01  1  [0.10]\n",
+        10,
+        1,
+    );
+    let analysis = parse(&text).unwrap();
+    let row = &analysis.processes()[0].rows()[0];
+    assert!(row.pct < 0.0, "expected negative pct, got {}", row.pct);
+}
+
+#[test]
+fn negative_integer_calls_rejected() {
+    // `-1` cannot parse as u64; parser must return InvalidNumber for calls.
+    let text = make_procs_block(
+        "<0.84.0>",
+        "100.00",
+        "lists:sum/2  -1  0.00  0  [0.00]\n",
+        1,
+        0,
+    );
+    let err = parse(&text).expect_err("expected InvalidNumber for negative calls");
+    assert!(
+        matches!(
+            err,
+            EprofError::InvalidNumber {
+                column: "calls",
+                ..
+            }
+        ),
+        "expected InvalidNumber(calls), got {err:?}"
     );
 }
 
