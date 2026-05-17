@@ -18,7 +18,7 @@
 //! Encoders accept `Term` directly so all four wire forms compose
 //! without conversion noise.
 
-use rizer_etf::Term;
+use rizer_etf::{BigInt, Sign, Term};
 use rizer_symbols::{Atom, Pid};
 
 use crate::types::{LogFlag, StatisticsFlag};
@@ -123,14 +123,11 @@ fn log_flag_term(flag: LogFlag) -> Term {
     match flag {
         LogFlag::On => known_atom_term("true"),
         LogFlag::OnLast(n) => {
-            // OTP's `pos_integer()` is unbounded but practical N is 1-100.
-            // `NonZeroU32` does not constrain to `i32` range; callers passing
-            // a value above `i32::MAX` violate the documented caller-side
-            // invariant for this encoder (see scope doc) and panic here.
-            let n = i32::try_from(n.get()).expect(
-                "LogFlag::OnLast::n exceeds i32::MAX; encoder accepts 1..=i32::MAX (OTP practical default is 10)",
-            );
-            Term::Tuple(vec![known_atom_term("true"), Term::Integer(n)])
+            // OTP's `pos_integer()` is unbounded. NonZeroU32 admits the full
+            // u32 range, so the encoder selects the narrowest ETF integer
+            // shape that fits: SmallInteger (<=255), Integer (<=i32::MAX),
+            // or BigInt for the remaining u32 range. Practical N is 1-100.
+            Term::Tuple(vec![known_atom_term("true"), pos_u32_term(n.get())])
         }
         LogFlag::Off => known_atom_term("false"),
         LogFlag::Get => known_atom_term("get"),
@@ -144,6 +141,27 @@ fn statistics_flag_term(flag: StatisticsFlag) -> Term {
         StatisticsFlag::On => known_atom_term("true"),
         StatisticsFlag::Off => known_atom_term("false"),
         StatisticsFlag::Get => known_atom_term("get"),
+    }
+}
+
+/// Encode a positive `u32` as either `Integer` (when it fits `i32`) or
+/// `BigInt`. Used by `LogFlag::OnLast` so values across the full `u32`
+/// range round-trip without panicking. (We do not bias towards
+/// `SmallInteger` for `0..=255`: OTP's own `term_to_binary` does that
+/// during the wire encode; the rizer-etf encoder picks the narrowest
+/// wire tag.)
+fn pos_u32_term(n: u32) -> Term {
+    if let Ok(i) = i32::try_from(n) {
+        Term::Integer(i)
+    } else {
+        let mut digits = n.to_le_bytes().to_vec();
+        while digits.last() == Some(&0) {
+            digits.pop();
+        }
+        Term::BigInt(BigInt {
+            sign: Sign::Positive,
+            digits,
+        })
     }
 }
 

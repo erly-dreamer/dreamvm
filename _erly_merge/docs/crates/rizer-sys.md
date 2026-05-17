@@ -485,10 +485,11 @@ foundation-tier for the `sys` codec.
 - **`LogFlag::OnLast(NonZeroU32)`.** OTP's `pos_integer()`
   rules out 0 (sys.erl line 572 guard `1 =< N`); `NonZeroU32`
   encodes that constraint at the type level so a `0` cannot
-  even be constructed. Values above `i32::MAX` panic in
-  encoding -- an invariant violation per project discipline
-  (`panic!` only for invariant violations). OTP's practical N
-  is single/double-digit (default 10).
+  even be constructed. The encoder picks the narrowest ETF
+  integer shape that fits (`SmallInteger`, `Integer`, or
+  `BigInt`) so the full `u32` range round-trips without
+  panicking. OTP's practical N is single/double-digit
+  (default 10), so the `BigInt` arm rarely fires.
 - **`StatisticsReply::Stats(Box<Statistics>)`.** The Box keeps
   the enum's variants size-balanced (clippy's
   `large_enum_variant` lint). `Statistics` is 248 bytes; `Ok`

@@ -146,9 +146,10 @@ pub enum LogFlag {
     On,
     /// Enable logging with a custom buffer size N (`{true, N}` tuple on the
     /// wire). `N` must be a positive integer per the OTP spec
-    /// (`pos_integer()`); `NonZeroU32` rules out 0 at the type level.
-    /// Values above `i32::MAX` panic in encoding (invariant violation per
-    /// project discipline; OTP's practical N is single/double-digit).
+    /// (`pos_integer()`); `NonZeroU32` rules out 0 at the type level. The
+    /// encoder selects the narrowest ETF integer shape that fits the value
+    /// (`SmallInteger`, `Integer`, or `BigInt`); OTP's practical N is
+    /// single/double-digit so the BigInt path rarely fires.
     OnLast(NonZeroU32),
     /// Disable logging (`false` atom on the wire).
     Off,

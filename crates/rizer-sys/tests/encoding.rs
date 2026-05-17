@@ -144,6 +144,30 @@ fn log_flag_on_last_encodes_tuple() {
 }
 
 #[test]
+fn log_flag_on_last_above_i32_max_encodes_bigint_not_panic() {
+    // NonZeroU32 admits the full u32 range, including values exceeding
+    // i32::MAX. The encoder must surface those as BigInt rather than
+    // panicking, since OTP's pos_integer() is unbounded.
+    let n = u32::MAX;
+    let env = encode_log_call(atom_term("s"), LogFlag::OnLast(NonZeroU32::new(n).unwrap()));
+    let elems = extract_list_elements(&env.args);
+    match &elems[1] {
+        Term::Tuple(fields) => {
+            assert_eq!(fields.len(), 2);
+            assert_eq!(fields[0], atom_term("true"));
+            match &fields[1] {
+                Term::BigInt(b) => {
+                    // u32::MAX little-endian = [0xFF, 0xFF, 0xFF, 0xFF].
+                    assert_eq!(b.digits, vec![0xFF, 0xFF, 0xFF, 0xFF]);
+                }
+                other => panic!("expected BigInt for u32::MAX, got {other:?}"),
+            }
+        }
+        other => panic!("expected tuple, got {other:?}"),
+    }
+}
+
+#[test]
 fn log_flag_off_encodes_false() {
     let env = encode_log_call(atom_term("s"), LogFlag::Off);
     let elems = extract_list_elements(&env.args);
