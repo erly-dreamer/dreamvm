@@ -698,6 +698,74 @@ fn get_key_start_phases_malformed() {
 }
 
 // ---------------------------------------------------------------------------
+// decode_mod_callback: {atom, non-list} shape
+// ---------------------------------------------------------------------------
+
+#[test]
+fn get_key_mod_non_list_args_fails_loud() {
+    // {module, 42} -- second element is an integer, not a list or [].
+    // Previously untested: the `other => Err(DecodeKey)` arm at
+    // decoding.rs:429 was covered by the bare-atom test but not by the
+    // tuple-with-bad-second-element shape that the audit flagged.
+    let bad_mod = tuple(vec![atom_term("kernel"), Term::SmallInteger(42)]);
+    let reply = get_key_reply(ApplicationKey::Mod, bad_mod);
+    let err = parse_get_key_reply(reply, ApplicationKey::Mod, GET_KEY).expect_err("should fail");
+    assert!(
+        matches!(
+            err,
+            AppRuntimeError::DecodeKey {
+                key: ErrorKey::GetKey(ApplicationKey::Mod),
+                ..
+            }
+        ),
+        "expected DecodeKey(GetKey(Mod)), got {err:?}"
+    );
+}
+
+#[test]
+fn get_key_mod_non_list_atom_second_elem_fails_loud() {
+    // {module, bad_atom} -- second element is an atom, not a list.
+    // Exercises the same arm from a different direction.
+    let bad_mod = tuple(vec![atom_term("myapp"), atom_term("bad_args")]);
+    let reply = get_key_reply(ApplicationKey::Mod, bad_mod);
+    let err = parse_get_key_reply(reply, ApplicationKey::Mod, GET_KEY).expect_err("should fail");
+    assert!(
+        matches!(
+            err,
+            AppRuntimeError::DecodeKey {
+                key: ErrorKey::GetKey(ApplicationKey::Mod),
+                ..
+            }
+        ),
+        "expected DecodeKey(GetKey(Mod)), got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// decode_start_phases: non-tuple element in list
+// ---------------------------------------------------------------------------
+
+#[test]
+fn get_key_start_phases_non_tuple_element_fails_loud() {
+    // A list containing a bare atom instead of a {phase, args} tuple.
+    // The parser calls expect_tuple_ref on each element; a bare atom fails it.
+    let bad_phases = proper_list(vec![atom_term("bad_element")]);
+    let reply = get_key_reply(ApplicationKey::StartPhases, bad_phases);
+    let err =
+        parse_get_key_reply(reply, ApplicationKey::StartPhases, GET_KEY).expect_err("should fail");
+    assert!(
+        matches!(
+            err,
+            AppRuntimeError::DecodeKey {
+                key: ErrorKey::GetKey(ApplicationKey::StartPhases),
+                ..
+            }
+        ),
+        "expected DecodeKey(GetKey(StartPhases)), got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // get_key bad outer shape
 // ---------------------------------------------------------------------------
 
