@@ -388,6 +388,15 @@ fn encode_pattern(dbg: Atom, pat: &Pattern) -> Result<RpcEnvelope, TraceLiveErro
             action,
             scope,
         } => {
+            // OTP caps function arity at 255 (erl_term.h: "arity and number
+            // of free variables are both limited to 255"). Values above 255
+            // are not valid BEAM function arities; reject early so the
+            // integer_term u32->i32 cast never sees an out-of-range value.
+            if *arity > 255 {
+                return Err(TraceLiveError::InvalidRecipe(
+                    "Pattern::Mfa arity must be 0..=255 (OTP function arity cap)",
+                ));
+            }
             let action_term = encode_action(action)?;
             let func_atom = match scope {
                 PatternScope::Exported => atom("tp"),

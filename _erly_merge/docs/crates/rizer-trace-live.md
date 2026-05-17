@@ -331,22 +331,35 @@ pub enum StopReason {
 ```text
 #[derive(Debug)]
 pub enum TraceLiveError {
-    /// Connect / dist-handshake failure.
+    /// Connect / dist-handshake failure during `TraceLive::connect`.
     Connect(DistBlockingError),
+    /// Mid-session control-plane error from the underlying `Adapter`.
+    /// For the default `DistConnection` adapter this wraps a
+    /// `DistBlockingError`; tests may surface their mock's own error
+    /// type through the same variant.
+    Adapter(Box<dyn StdError + Send + Sync>),
     /// RPC reply was an unexpected shape.
-    UnexpectedReply { call: &'static str, term: Term },
-    /// Remote `dbg:tp` / `dbg:p` returned `{error, _}`.
-    RemoteRefused { call: &'static str, reason: Term },
-    /// Tracer-port TCP setup failed (ip/port not yet
-    /// listening, or address allocation failed remotely).
+    UnexpectedReply { call: &'static str, term: Box<Term> },
+    /// Remote `dbg:tp` / `dbg:p` / `dbg:tracer` returned `{error, _}`.
+    RemoteRefused { call: &'static str, reason: Box<Term> },
+    /// Tracer-port TCP setup failed (could not connect to the listen
+    /// port the remote node reported).
     TracerListen(io::Error),
     /// Transport on the trace stream.
     TraceStream(TracerError),
-    /// I/O on the dist control plane.
-    Dist(DistBlockingError),
-    /// Caller supplied a recipe we cannot serialise (e.g.
-    /// `Pattern::Raw` with a non-list term).
+    /// Caller supplied a recipe we cannot serialise (e.g. a
+    /// `Pattern::Raw` with a non-list body, or an
+    /// invariant-violating `Limits` configuration).
     InvalidRecipe(&'static str),
+    /// Local RPC state-machine refused the encoding (only fires for
+    /// `creation == 0`, which the wire layer never produces).
+    RpcEncode(RpcEncodeError),
+    /// The remote node closed the dist connection or the alias-reply
+    /// was never seen, so the RPC can no longer be matched.
+    RpcTimeout { call: &'static str },
+    /// `Rpc::poll` returned `Status::Unknown` mid-session, indicating
+    /// the dist channel went down between sending and receiving.
+    NodeDown { call: &'static str },
 }
 ```
 
@@ -433,7 +446,7 @@ disambiguation).
    the consumer, but does not invalidate the parent
    `TraceLive`. The next `trace()` on the same `TraceLive`
    spawns a fresh anchor and starts cleanly. Errors at the
-   dist control plane (`Dist(_)`, `Connect(_)`) *do*
+   dist control plane (`Adapter(_)`, `Connect(_)`) *do*
    invalidate `TraceLive`; the consumer must reconnect.
 4. **Limits are mandatory in spirit.** `Limits::default()`
    sets `read_timeout: Some(Duration::from_secs(5))` (not

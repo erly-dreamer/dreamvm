@@ -275,6 +275,38 @@ fn rejects_raw_action_with_non_list_body() {
 }
 
 #[test]
+fn rejects_mfa_arity_above_otp_limit() {
+    // OTP caps function arity at 255 (erl_term.h line 403: "arity and number
+    // of free variables are both limited to 255"). An arity of 256 or above
+    // is not a valid BEAM function arity; encoding it would produce a
+    // negative Term::Integer for values above i32::MAX due to the u32->i32
+    // cast in integer_term. Validation must reject before encoding.
+    for invalid_arity in [256u32, 1000, u32::MAX] {
+        let recipe = Recipe {
+            patterns: vec![Pattern::Mfa {
+                module: atom("m"),
+                function: atom("f"),
+                arity: invalid_arity,
+                action: PatternAction::Default,
+                scope: PatternScope::Exported,
+            }],
+            processes: ProcessSelector::All,
+            flags: ProcessFlags::default(),
+            limits: Limits {
+                max_events: None,
+                max_duration: None,
+                read_timeout: None,
+            },
+        };
+        let err = encode_recipe_envelopes(&recipe).unwrap_err();
+        assert!(
+            matches!(err, rizer_trace_live::TraceLiveError::InvalidRecipe(_)),
+            "expected InvalidRecipe for arity {invalid_arity}, got {err:?}"
+        );
+    }
+}
+
+#[test]
 fn encodes_existing_and_new_process_selectors() {
     for (selector, expected_atom) in [
         (ProcessSelector::Existing, "existing"),
@@ -562,12 +594,15 @@ fn encode_receive_match_spec_call_shape() {
 }
 
 #[test]
-fn arity_above_255_uses_integer_encoding() {
+fn arity_255_encodes_as_small_integer() {
+    // 255 is the OTP cap (erl_term.h: "arity and number of free variables
+    // are both limited to 255"). It sits exactly at the SmallInteger
+    // boundary and must encode as SMALL_INTEGER_EXT, not INTEGER_EXT.
     let recipe = Recipe {
         patterns: vec![Pattern::Mfa {
             module: atom("m"),
             function: atom("f"),
-            arity: 256,
+            arity: 255,
             action: PatternAction::Default,
             scope: PatternScope::Exported,
         }],
@@ -584,5 +619,5 @@ fn arity_above_255_uses_integer_encoding() {
         Term::List { elements, .. } => elements[2].clone(),
         _ => panic!("expected list"),
     };
-    assert!(matches!(arity_term, Term::Integer(256)));
+    assert!(matches!(arity_term, Term::SmallInteger(255)));
 }
