@@ -172,3 +172,58 @@ pub(crate) fn parse_node_name(
         got: TermDescription::Atom(atom.as_str().to_owned()),
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn atom(s: &str) -> Atom {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn is_badrpc_extracts_reason_atom() {
+        let t = Term::Tuple(vec![
+            Term::Atom(atom("badrpc")),
+            Term::Atom(atom("nodedown")),
+        ]);
+        let reason = is_badrpc(&t).expect("badrpc tuple should match");
+        assert!(matches!(reason, Term::Atom(ref a) if a.as_str() == "nodedown"));
+    }
+
+    #[test]
+    fn is_badrpc_extracts_reason_tuple() {
+        // {badrpc, {EXIT, normal}} -- the reason can be any term.
+        let inner = Term::Tuple(vec![Term::Atom(atom("EXIT")), Term::Atom(atom("normal"))]);
+        let t = Term::Tuple(vec![Term::Atom(atom("badrpc")), inner.clone()]);
+        let reason = is_badrpc(&t).expect("badrpc with tuple reason should match");
+        assert_eq!(reason, inner);
+    }
+
+    #[test]
+    fn is_badrpc_rejects_non_tuple() {
+        assert!(is_badrpc(&Term::Atom(atom("badrpc"))).is_none());
+        assert!(is_badrpc(&Term::SmallInteger(7)).is_none());
+        assert!(is_badrpc(&Term::Nil).is_none());
+    }
+
+    #[test]
+    fn is_badrpc_rejects_wrong_arity() {
+        let single = Term::Tuple(vec![Term::Atom(atom("badrpc"))]);
+        assert!(is_badrpc(&single).is_none());
+        let triple = Term::Tuple(vec![Term::Atom(atom("badrpc")), Term::Nil, Term::Nil]);
+        assert!(is_badrpc(&triple).is_none());
+    }
+
+    #[test]
+    fn is_badrpc_rejects_wrong_tag() {
+        let t = Term::Tuple(vec![Term::Atom(atom("ok")), Term::Atom(atom("done"))]);
+        assert!(is_badrpc(&t).is_none());
+    }
+
+    #[test]
+    fn is_badrpc_rejects_non_atom_tag() {
+        let t = Term::Tuple(vec![Term::SmallInteger(7), Term::Atom(atom("done"))]);
+        assert!(is_badrpc(&t).is_none());
+    }
+}

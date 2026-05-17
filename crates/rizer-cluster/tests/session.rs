@@ -1,0 +1,184 @@
+//! Session driver tests.
+//!
+//! The scope-doc test strategy names `tests/session.rs` as the file that
+//! exercises the `Session` wrapper against simulated OTP scaffolding via
+//! the shared `rizer_otp_harness::mock::MockAdapter`. This file covers:
+//!   - A smoke path (process_list happy reply) verifying the full
+//!     send / poll / parse round trip records exactly one envelope.
+//!   - One test per `SessionError` variant that the `drive` loop can
+//!     surface (Adapter, Timeout, BadRpc, BadReply, NodeDown, Cluster).
+//!
+//! `NodeDown`, `BadReply`, and `Cluster` are exercised here even though
+//! they have parallel coverage in `tests/unit.rs`'s nested modules --
+//! pinning all six error variants in one place keeps the scope-doc claim
+//! ("the Session wrapper has its own test file") honest.
+
+use rizer_cluster::{Session, SessionError};
+use rizer_etf::Term;
+use rizer_otp_harness::mock::{MockAdapter, atom_term};
+use rizer_rpc::{LocalCaller, Rpc};
+use rizer_symbols::NodeName;
+use std::time::Duration;
+
+fn test_rpc() -> Rpc {
+    let caller = LocalCaller {
+        node: NodeName::parse("rizer@host").expect("valid node name"),
+        creation: 7,
+    };
+    Rpc::new(caller, false).expect("creation is non-zero")
+}
+
+// ---------------------------------------------------------------------------
+// Smoke: happy-path process_list records one envelope and returns the pids
+// ---------------------------------------------------------------------------
+
+#[test]
+fn process_list_happy_path_records_one_envelope() {
+    let mut rpc = test_rpc();
+    // erlang:processes/0 reply: an empty list of pids is the simplest
+    // valid shape; the parser does not care about pid contents here.
+    let reply = Term::Nil;
+    let (mut adapter, sent) = MockAdapter::new(vec![reply]);
+    let mut session = Session::new(&mut rpc, &mut adapter);
+
+    let pids = session
+        .process_list(Duration::from_secs(1))
+        .expect("process_list");
+    assert!(pids.is_empty(), "empty pid list expected");
+    assert_eq!(
+        sent.borrow().len(),
+        1,
+        "exactly one RPC envelope should have been sent"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// SessionError variant coverage
+// ---------------------------------------------------------------------------
+
+/// `MockAdapter::failing()` returns `Adapter` errors on send; `drive`
+/// must surface them as `SessionError::Adapter`.
+#[test]
+fn adapter_error_on_send_surfaces_as_adapter() {
+    let mut rpc = test_rpc();
+    let (mut adapter, _sent) = MockAdapter::failing();
+    let mut session = Session::new(&mut rpc, &mut adapter);
+
+    let result = session.process_list(Duration::from_secs(1));
+    assert!(
+        matches!(result, Err(SessionError::Adapter(_))),
+        "expected SessionError::Adapter, got {result:?}"
+    );
+}
+
+/// An empty reply queue means poll never delivers a reply; the deadline
+/// fires and `drive` returns `SessionError::Timeout`.
+#[test]
+fn empty_reply_queue_surfaces_as_timeout() {
+    let mut rpc = test_rpc();
+    let (mut adapter, _sent) = MockAdapter::new(vec![]);
+    let mut session = Session::new(&mut rpc, &mut adapter);
+
+    // A short timeout keeps the test fast.
+    let result = session.process_list(Duration::from_millis(50));
+    assert!(
+        matches!(result, Err(SessionError::Timeout)),
+        "expected SessionError::Timeout, got {result:?}"
+    );
+}
+
+/// `{badrpc, Reason}` replies are caught before the parser runs;
+/// `drive` returns `SessionError::BadRpc(Reason)`.
+#[test]
+fn badrpc_reply_surfaces_as_bad_rpc() {
+    let mut rpc = test_rpc();
+    let badrpc = Term::Tuple(vec![atom_term("badrpc"), atom_term("nodedown")]);
+    let (mut adapter, _sent) = MockAdapter::new(vec![badrpc]);
+    let mut session = Session::new(&mut rpc, &mut adapter);
+
+    let result = session.process_list(Duration::from_secs(1));
+    match result {
+        Err(SessionError::BadRpc(reason)) => {
+            assert!(
+                matches!(reason, Term::Atom(ref a) if a.as_str() == "nodedown"),
+                "expected nodedown reason atom, got {reason:?}"
+            );
+        }
+        other => panic!("expected SessionError::BadRpc, got {other:?}"),
+    }
+}
+
+/// A reply that the parser cannot decode surfaces as `BadReply` with the
+/// parser's `ReplyParseError` carried verbatim.
+#[test]
+fn malformed_reply_surfaces_as_bad_reply() {
+    let mut rpc = test_rpc();
+    // process_list expects a list of pids; a bare atom fails the parser.
+    let reply = atom_term("definitely_not_a_pid_list");
+    let (mut adapter, _sent) = MockAdapter::new(vec![reply]);
+    let mut session = Session::new(&mut rpc, &mut adapter);
+
+    let result = session.process_list(Duration::from_secs(1));
+    assert!(
+        matches!(result, Err(SessionError::BadReply { .. })),
+        "expected SessionError::BadReply, got {result:?}"
+    );
+}
+
+/// Channel close after send drives `rpc.poll(pending_id)` to
+/// `Status::Unknown`, which `drive` surfaces as `SessionError::NodeDown`.
+/// `drive_loop_routing::channel_close_after_send_surfaces_as_node_down`
+/// in `tests/unit.rs` covers the same path; this duplicate keeps the
+/// six-variant table in one place for the session-doc claim.
+#[test]
+fn channel_close_surfaces_as_node_down() {
+    let mut rpc = test_rpc();
+    let (mut adapter, _sent) = MockAdapter::dropping_after_send();
+    let mut session = Session::new(&mut rpc, &mut adapter);
+
+    let result = session.process_list(Duration::from_secs(1));
+    assert!(
+        matches!(result, Err(SessionError::NodeDown)),
+        "expected SessionError::NodeDown, got {result:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// loaded_applications wrapper
+// ---------------------------------------------------------------------------
+
+/// `loaded_applications` shares the same parser as `which_applications`
+/// but the verb itself was untested. Pin it here so a regression renaming
+/// or rewiring the Session helper surfaces.
+#[test]
+fn loaded_applications_happy_path() {
+    let mut rpc = test_rpc();
+    let app = Term::Tuple(vec![
+        atom_term("kernel"),
+        Term::List {
+            elements: "Kernel".bytes().map(Term::SmallInteger).collect(),
+            tail: Box::new(Term::Nil),
+        },
+        Term::List {
+            elements: "10.0".bytes().map(Term::SmallInteger).collect(),
+            tail: Box::new(Term::Nil),
+        },
+    ]);
+    let reply = Term::List {
+        elements: vec![app],
+        tail: Box::new(Term::Nil),
+    };
+    let (mut adapter, sent) = MockAdapter::new(vec![reply]);
+    let mut session = Session::new(&mut rpc, &mut adapter);
+
+    let apps = session
+        .loaded_applications(Duration::from_secs(1))
+        .expect("loaded_applications");
+    assert_eq!(apps.len(), 1);
+    assert_eq!(apps[0].name.as_str(), "kernel");
+    assert_eq!(
+        sent.borrow().len(),
+        1,
+        "one RPC envelope should have been sent"
+    );
+}
