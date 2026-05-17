@@ -24,6 +24,27 @@ pub struct CoverData {
 }
 
 impl CoverData {
+    /// Construct a [`CoverData`] from a pre-built item list.
+    ///
+    /// Used by consumer-side composition: merging several coverage
+    /// exports into one in-memory aggregate, building an enriched
+    /// view for diff or analysis, and constructing fixtures in
+    /// tests without round-tripping through the framing parser.
+    ///
+    /// The result carries no [`Path`]: it did not come from a file.
+    /// Consumers reading the path with [`CoverData::path`] must
+    /// handle the `None` case.
+    ///
+    /// This is **not** a write path. The crate stays read-only per
+    /// the scope doc: there is no encoder back to the on-disk
+    /// `.coverdata` framing, and the result of this constructor is
+    /// not consumable by `cover:import/1`. The constructor exists
+    /// to let downstream tooling carry an in-memory `CoverData`
+    /// shape without inventing a parallel type.
+    pub fn from_items(items: Vec<CoverItem>) -> CoverData {
+        CoverData { path: None, items }
+    }
+
     /// Path the data was loaded from, when [`crate::open`] was used.
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
@@ -68,6 +89,7 @@ impl CoverData {
 
 /// One framed item from a `.coverdata` file.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum CoverItem {
     /// `{file, Module, FilePath}` -- declares the source file path
     /// for the module whose bumps follow. Cover writes whatever
@@ -93,6 +115,7 @@ pub enum CoverItem {
 /// [`crate::CoverError::InvalidInteger`] rather than silently
 /// truncating.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Bump {
     /// Module the bump belongs to.
     pub module: Atom,

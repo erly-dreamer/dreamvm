@@ -172,6 +172,13 @@ pub struct CoverData {
 }
 
 impl CoverData {
+    /// Construct from a pre-built item list. The result carries no
+    /// [`Path`]. For consumer-side composition (merge, diff, enrich,
+    /// in-memory fixtures). **Not** a write path; the crate stays
+    /// read-only and there is no encoder back to the on-disk
+    /// framing.
+    pub fn from_items(items: Vec<CoverItem>) -> CoverData;
+
     /// File-system path the data was loaded from, when
     /// [`open`] was used. `None` for `parse`.
     pub fn path(&self) -> Option<&Path>;
@@ -528,12 +535,14 @@ All four BIFs live in the `code` module, so every envelope has
   multiple exports is the single most common consumer operation
   on top of this crate, but the merge semantics
   (sum-by-`(module, function, arity, clause, line)`) are
-  trivial enough that consumers can do it inline. Lifting it
-  into this crate earns its place when a consumer surfaces
-  with a non-trivial merge variant (e.g. weighted, time-
-  windowed, or per-PR-attributed). *Engineering reason:* not
-  earned at v0.1 -- waiting for a consumer's merge shape to
-  pull from would be premature.
+  trivial enough that consumers can do it inline; the
+  [`CoverData::from_items`] constructor is the primitive a
+  consumer composes the result into. Lifting it into this
+  crate earns its place when a consumer surfaces with a
+  non-trivial merge variant (e.g. weighted, time-windowed, or
+  per-PR-attributed). *Engineering reason:* not earned at
+  v0.1 -- waiting for a consumer's merge shape to pull from
+  would be premature.
 - **Criterion benchmarks.** Per the deferred-benchmark
   pattern. *Engineering reason:* parse cost is dominated by
   ETF decode of small compressed blobs, sibling profiler
@@ -639,6 +648,21 @@ iterator-driven decoders are sans-io; `open` uses `std::fs`
 synchronously. No tokio, no async-std, no salsa (ADR 0003).
 Std-only at the public surface plus `rizer-etf`,
 `rizer-symbols`, and `thiserror`. `#![forbid(unsafe_code)]`.
+
+Serde is opt-in via the `serde` feature per ADR 0014. The feature
+is off by default and pulls in the matching feature on
+`rizer-symbols` so embedded `Atom` values deserialize through
+their validating `try_from = "String"` constructor (non-empty,
+length-bounded). `CoverItem` and `Bump` derive serde directly --
+their only invariant is structural shape (any combination of
+fields the parser can produce is valid; the validating step lives
+at the `Atom` boundary). `CoverData` is intentionally **not**
+serde-derived: its `Option<PathBuf>` field is filesystem-bound
+and not portable across machines. Consumers that need to
+serialize an aggregated view round-trip through the underlying
+`Vec<CoverItem>` and reconstruct via [`CoverData::from_items`].
+`CoverError` is intentionally not serde-derived either -- errors
+are returned at the call site, not persisted.
 
 ## Open questions
 

@@ -1322,6 +1322,7 @@ dependencies = [
  "rizer-etf",
  "rizer-symbols",
  "serde",
+ "serde_json",
  "thiserror",
  "toml 0.8.23",
 ]

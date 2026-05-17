@@ -12,7 +12,7 @@
 
 use std::str::FromStr;
 
-use rizer_cover::{Bump, CoverError, CoverItem};
+use rizer_cover::{Bump, CoverData, CoverError, CoverItem};
 use rizer_etf::{Term, encode_with_prefix};
 use rizer_symbols::Atom;
 
@@ -499,6 +499,54 @@ fn item_index_increments_across_items() {
         CoverError::Etf { item_index, .. } => assert_eq!(item_index, 1),
         other => panic!("expected Etf, got {other:?}"),
     }
+}
+
+// ----- from_items constructor contract -------------------------------
+
+#[test]
+fn from_items_empty_has_no_path_and_no_items() {
+    let data = CoverData::from_items(vec![]);
+    assert!(data.path().is_none());
+    assert_eq!(data.items(), &[]);
+    assert_eq!(data.len(), 0);
+    assert!(data.is_empty());
+    assert_eq!(data.modules().count(), 0);
+    assert_eq!(data.bumps().count(), 0);
+}
+
+#[test]
+fn from_items_preserves_order_and_drives_iterators() {
+    let items = vec![
+        CoverItem::FileDecl {
+            module: atom("mod_a"),
+            source_path: "src/mod_a.erl".to_string(),
+        },
+        CoverItem::Bump(Bump {
+            module: atom("mod_a"),
+            function: atom("f"),
+            arity: 0,
+            clause: 1,
+            line: 10,
+            count: 3,
+        }),
+        CoverItem::FileDecl {
+            module: atom("mod_b"),
+            source_path: "src/mod_b.erl".to_string(),
+        },
+    ];
+    let data = CoverData::from_items(items.clone());
+
+    assert!(data.path().is_none());
+    assert_eq!(data.items(), items.as_slice());
+
+    let modules: Vec<_> = data.modules().map(|(m, p)| (m.as_str(), p)).collect();
+    assert_eq!(
+        modules,
+        vec![("mod_a", "src/mod_a.erl"), ("mod_b", "src/mod_b.erl")]
+    );
+
+    let bumps: Vec<_> = data.bumps().map(|b| b.count).collect();
+    assert_eq!(bumps, vec![3]);
 }
 
 // ----- proptest: panic-freeness --------------------------------------
