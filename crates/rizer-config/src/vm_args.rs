@@ -23,7 +23,7 @@ pub struct VmFlag {
 
 impl VmArgs {
     /// All flags whose name exactly matches `name`. Source-ordered.
-    pub fn flags_named<'a>(&'a self, name: &str) -> impl Iterator<Item = &'a VmFlag> + 'a {
+    pub fn flags_named<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a VmFlag> + 'a {
         self.flags.iter().filter(move |f| f.name == name)
     }
 }
