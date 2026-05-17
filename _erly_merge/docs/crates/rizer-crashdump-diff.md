@@ -143,11 +143,14 @@ pub struct MemoryCategoryDelta {
 
 pub struct HeapDelta {
     pub pid: rizer_symbols::Pid,
-    /// Registered name on the b-side, if any. The a-side name
-    /// is captured in `registered_name_a` below; consumers
-    /// rarely need both, but the diff carries them for cases
-    /// where a process was renamed or unregistered between
-    /// dumps.
+    /// Registered name on the b-side (the "new" dump), if any.
+    ///
+    /// Naming convention: the unsuffixed field is the b-side value;
+    /// the `_a`-suffixed field is the a-side ("old" dump). This matches
+    /// the `delta = b - a` orientation used throughout `CrashDumpDiff`.
+    /// Consumers displaying a single name should prefer `registered_name`
+    /// (b-side); consumers detecting renames or unregistration compare
+    /// both fields.
     pub registered_name: Option<rizer_symbols::Atom>,
     pub registered_name_a: Option<rizer_symbols::Atom>,
     /// Spawned-as MFA at b-side; carried for display
