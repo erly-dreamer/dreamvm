@@ -178,9 +178,10 @@ thousands of pg queries per second).
 
 ## Runtime stance
 
-`!Send` (the underlying `DistConnection` is `!Send`); `!Sync`
-(one consumer per connection). Match the rest of the phase-9.5
-live family.
+`Send + Sync` (all fields are `Send + Sync`; no interior
+mutability). All three BIF methods take `&mut self`, so shared
+access across threads requires wrapping in `Arc<Mutex<PgLive>>`
+-- but moving a `PgLive` to another thread is safe.
 
 ## Open questions
 

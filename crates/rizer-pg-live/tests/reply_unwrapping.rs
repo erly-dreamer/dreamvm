@@ -7,9 +7,11 @@
 //! `tests/lifecycle.rs`. What stays here:
 //!
 //! - Happy-path "reply through drive loop" sanity tests for each BIF.
-//! - The four live-only error variants that the codec cannot exercise:
-//!   `Adapter`, `RpcTimeout`, `NodeDown`, and `RpcEncode` (which surface
-//!   adapter failures and the `From<RpcEncodeError>` conversion).
+//! - Three of the four live-only error variants the codec cannot exercise:
+//!   `Adapter`, `RpcTimeout`, and `RpcEncode` (adapter failures and the
+//!   `From<RpcEncodeError>` conversion). The `NodeDown` display-only test is
+//!   also here; the behavioral `NodeDown` lifecycle test (channel close after
+//!   send) lives in `tests/lifecycle.rs`.
 
 use rizer_etf::Term;
 use rizer_otp_harness::mock::{
