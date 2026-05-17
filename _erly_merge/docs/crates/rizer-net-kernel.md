@@ -13,9 +13,10 @@ Deferred for `nodes_info/0`)
 The sans-io codec for the query-only surface of the OTP `net_kernel`
 module:
 
-- `net_kernel:nodename/0` -- returns the remote node's atom name
-  (`State#state.node`). Internal function (`-doc false`), present since
-  early OTP. Called via `gen_server:call(net_kernel, nodename, infinity)`.
+- `net_kernel:nodename/0` -- returns the local node atom (`State#state.node`)
+  via `gen_server:call`. Internal function (`-doc false`), present since
+  early OTP. When called via RPC against a peer, returns that peer's own
+  node name.
 - `net_kernel:get_state/0` -- returns a distribution state map describing
   how distribution is running on the peer (available since OTP 25.0,
   within our OTP-26+ peer floor).
@@ -133,10 +134,16 @@ keys (`name`, `name_type`, `name_domain`) are only required when
 
 ### `get_net_ticktime` reply shape
 
-OTP's `get_net_ticktime/0` returns the tick time already in seconds:
-the `ticktime_res/1` helper (`net_kernel.erl` lines 680-682) converts
-the internal millisecond value to seconds on the remote node before the
-reply leaves its process. The wire forms:
+OTP's `get_net_ticktime/0` returns the tick time in seconds (post-
+`ticktime_res/1` conversion from the raw millisecond gen_server reply).
+The raw `handle_call(ticktime, ...)` handler (`net_kernel.erl` lines
+1256-1259) returns the internal tick time in milliseconds. `get_net_ticktime/0`
+(`net_kernel.erl` lines 465-466) passes that reply through `ticktime_res/1`
+(`net_kernel.erl` lines 680-682), which applies `div 1000` to produce
+seconds before returning. This conversion happens on whichever node
+`get_net_ticktime/0` runs -- when called via RPC against a peer, it runs
+on the peer. The wire reply our crate receives is therefore already in
+seconds; no client-side conversion is needed. The wire forms:
 
 - `pos_integer()` (seconds) -> `NetTicktime::Seconds(n)`.
 - `{ongoing_change_to, pos_integer()}` (seconds) ->
@@ -181,9 +188,9 @@ methods `?`-propagate.
    field means "dynamic mode, no peer yet assigned a name." The decoder
    surfaces this as `Some(atom("undefined"))`, not `None` -- the field
    is present in the map.
-5. **Ticktime reply is seconds.** `get_net_ticktime/0` already converts
-   internal milliseconds to seconds on the remote node. No client-side
-   conversion is applied.
+5. **Ticktime reply is seconds.** The wire reply is in seconds (post-
+   `ticktime_res/1` conversion from the raw millisecond gen_server reply).
+   No client-side conversion is applied.
 
 ## Out of scope
 
@@ -322,11 +329,12 @@ the `net_kernel` codec.
   unknowns as `DecodeState` rather than silently mapping to a catch-all
   variant avoids false confidence; the caller can decide whether to
   tolerate or escalate.
-- **Ticktime in seconds, not milliseconds.** The OTP source clearly
-  applies `div 1000` inside `ticktime_res/1` before returning
-  (`net_kernel.erl` lines 680-682). Since we call `net_kernel:
-  get_net_ticktime/0` via RPC (not the raw `ticktime` gen_server call),
-  the conversion already happened on the remote node. No client-side
+- **Ticktime in seconds, not milliseconds.** The OTP source applies
+  `div 1000` inside `ticktime_res/1` (`net_kernel.erl` lines 680-682)
+  after the raw millisecond gen_server reply (`handle_call(ticktime, ...)`
+  lines 1256-1259). We call `net_kernel:get_net_ticktime/0` via RPC,
+  which runs `ticktime_res/1` on whichever node `get_net_ticktime/0`
+  executes. The wire reply is therefore in seconds; no client-side
   conversion is applied or needed.
 - **No `rizer-erldist` dep.** The sans-io codec needs only
   `rizer-symbols`, `rizer-etf`, and `rizer-rpc`. Same-layer DAG over

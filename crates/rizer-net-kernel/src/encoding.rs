@@ -59,12 +59,14 @@ pub fn encode_get_state_call() -> RpcEnvelope {
 /// Encode a `net_kernel:get_net_ticktime/0` envelope.
 ///
 /// Returns one of: `pos_integer()` (seconds), `{ongoing_change_to,
-/// pos_integer()}` (seconds), or `ignored`. The conversion from internal
-/// milliseconds to seconds is performed by `ticktime_res/1` on the remote
-/// node inside `get_net_ticktime/0` itself.
+/// pos_integer()}` (seconds), or `ignored`. The raw `handle_call(ticktime,
+/// ...)` reply is in milliseconds; `get_net_ticktime/0` passes it through
+/// `ticktime_res/1` (which applies `div 1000`) before returning, so the
+/// wire reply is already in seconds.
 ///
 /// Reference: `lib/kernel/src/net_kernel.erl::get_net_ticktime/0`
-/// lines 465-466; spec lines 462-464; `ticktime_res/1` lines 680-682.
+/// lines 465-466; spec lines 462-464; `ticktime_res/1` lines 680-682;
+/// `handle_call(ticktime, ...)` lines 1256-1259.
 pub fn encode_get_net_ticktime_call() -> RpcEnvelope {
     RpcEnvelope {
         module: known_atom("net_kernel"),
