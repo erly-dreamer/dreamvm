@@ -35,7 +35,10 @@ pub fn gen_core_erlang_oracle() -> Result<(), String> {
         let entry = entry.map_err(|e| format!("reading entry: {e}"))?;
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) == Some("erl") {
-            inputs.push(path.to_str().unwrap().to_string());
+            let path_str = path
+                .to_str()
+                .ok_or_else(|| format!("non-UTF-8 input path: {}", path.display()))?;
+            inputs.push(path_str.to_string());
         }
     }
 

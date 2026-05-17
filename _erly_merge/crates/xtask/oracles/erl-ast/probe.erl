@@ -81,10 +81,15 @@ handle_block(TmpDir, Desc, Lines) ->
             AbsCode = proplists:get_value(abstract_code, Chunks),
             %% beam_lib wraps the Dbgi payload in {raw_abstract_v1, Forms}
             %% for the legacy abstract_code chunk name.  Unwrap it.
-            Forms = case AbsCode of
+            Forms0 = case AbsCode of
                 {raw_abstract_v1, Fs} -> Fs;
                 Fs -> Fs
             end,
+            %% Normalise the -file attribute path so the ETF hex stays
+            %% deterministic across machines (probe.erl now compiles in
+            %% a PID-scoped tmp directory; the raw absolute path would
+            %% otherwise vary per run).
+            Forms = normalise_file_attrs(Forms0),
             EtfHex = hex_encode(binary_to_list(term_to_binary(Forms))),
             FP = fingerprint(Forms),
             io:format("~s\t~s\t~s~n", [Desc, EtfHex, FP]);
@@ -94,6 +99,17 @@ handle_block(TmpDir, Desc, Lines) ->
         error ->
             io:format("~s\terror:compile_failed~n", [Desc])
     end.
+
+%% Replace the absolute path inside any {attribute, _, file, {Path, Line}}
+%% form with the bare basename so the ETF hex stays deterministic when
+%% the probe runs from a PID-scoped tmp directory.
+normalise_file_attrs(Forms) ->
+    [normalise_form(F) || F <- Forms].
+
+normalise_form({attribute, Anno, file, {Path, Line}}) ->
+    {attribute, Anno, file, {filename:basename(Path), Line}};
+normalise_form(F) ->
+    F.
 
 %% Build a deterministic structural fingerprint from the form list.
 %% Format: "module:M|exports:N|functions:[f/A,...]|forms:[tag,...]"
@@ -157,12 +173,21 @@ format_errors([{_File, ErrList} | _]) ->
             "compile_error"
     end.
 
-%% Create a deterministic temp directory for this probe run.
-%% Using a fixed name (rather than a unique_integer) ensures the
-%% compiled .erl path is the same on every regeneration, which keeps
-%% the file attribute form in the ETF hex deterministic across runs.
+%% Create a per-process temp directory for this probe run.
+%%
+%% PID-scoped path so concurrent runs (two devs, parallel CI shards)
+%% do not collide on a fixed /tmp directory.
+%%
+%% Note: this changes the compiled .erl path between runs, which
+%% means the `-file` attribute baked into the abstract form (and
+%% thus the ETF hex column) is no longer byte-identical across
+%% machines. The fingerprint column ignores annotations and remains
+%% stable; if the ETF hex column needs to match across regenerations,
+%% normalise the file attribute downstream rather than reverting to
+%% a fixed path here.
 make_temp_dir() ->
-    Base = "/tmp/erl_ast_probe",
+    TmpRoot = os:getenv("TMPDIR", "/tmp"),
+    Base = filename:join(TmpRoot, "rizer-erl-ast-probe-" ++ os:getpid()),
     %% Remove any stale directory from a previous run, then recreate.
     os:cmd("rm -rf " ++ Base),
     ok = file:make_dir(Base),

@@ -75,10 +75,15 @@ handle_block(TmpDir, Desc, Lines) ->
         {ok, _Mod, Beam} ->
             {ok, {_Mod2, Chunks}} = beam_lib:chunks(Beam, [abstract_code]),
             AbsCode = proplists:get_value(abstract_code, Chunks),
-            Forms = case AbsCode of
+            Forms0 = case AbsCode of
                 {raw_abstract_v1, Fs} -> Fs;
                 Fs -> Fs
             end,
+            %% Normalise the -file attribute path so the ETF hex stays
+            %% deterministic across machines (the probe now compiles in
+            %% a PID-scoped tmp directory; the raw absolute path would
+            %% otherwise vary per run).
+            Forms = normalise_file_attrs(Forms0),
             EtfHex = hex_encode(binary_to_list(term_to_binary(Forms))),
             FP = fingerprint(Forms),
             io:format("~s\t~s\t~s~n", [Desc, EtfHex, FP]);
@@ -88,6 +93,17 @@ handle_block(TmpDir, Desc, Lines) ->
         error ->
             io:format("~s\terror:compile_failed~n", [Desc])
     end.
+
+%% Replace the absolute path inside any {attribute, _, file, {Path, Line}}
+%% form with the bare basename so the ETF hex stays deterministic when
+%% the probe runs from a PID-scoped tmp directory.
+normalise_file_attrs(Forms) ->
+    [normalise_form(F) || F <- Forms].
+
+normalise_form({attribute, Anno, file, {Path, Line}}) ->
+    {attribute, Anno, file, {filename:basename(Path), Line}};
+normalise_form(F) ->
+    F.
 
 %% Build a deterministic structural fingerprint focused on the
 %% spec/type/callback view of the module.
@@ -162,7 +178,10 @@ format_errors([{_File, ErrList} | _]) ->
     end.
 
 make_temp_dir() ->
-    Base = "/tmp/spec_probe",
+    %% PID-scoped path so concurrent runs (two devs, parallel CI
+    %% shards) do not collide on a fixed /tmp directory.
+    TmpRoot = os:getenv("TMPDIR", "/tmp"),
+    Base = filename:join(TmpRoot, "rizer-spec-probe-" ++ os:getpid()),
     os:cmd("rm -rf " ++ Base),
     ok = file:make_dir(Base),
     Base.

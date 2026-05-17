@@ -82,8 +82,11 @@ fn compile_beam(src_path: &Path, module: &str) -> Result<Vec<u8>, String> {
         )
     })?;
 
+    let module_erl_str = module_erl
+        .to_str()
+        .ok_or_else(|| format!("non-UTF-8 module path: {}", module_erl.display()))?;
     let status = Command::new("erlc")
-        .args(["+debug_info", module_erl.to_str().expect("valid UTF-8")])
+        .args(["+debug_info", module_erl_str])
         .current_dir(&tmp_dir)
         .status()
         .map_err(|e| format!("spawning erlc: {e}"))?;

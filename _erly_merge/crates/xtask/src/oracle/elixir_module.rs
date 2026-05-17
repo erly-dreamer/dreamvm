@@ -59,16 +59,29 @@ fn parse_elixir_line(input: &ElixirInput, line: &str) -> Result<ElixirEntry, Str
     })
 }
 
+/// Expected Elixir version line prefix, derived from the mise.toml
+/// pin (`elixir = "1.19.4-otp-28"` -> "Elixir 1.19.4"). Mirrors the
+/// Gleam version check in gleam_cache.rs; bumping the pin requires
+/// updating this string and regenerating affected oracles.
+const ELIXIR_EXPECTED_PREFIX: &str = "Elixir 1.19.4";
+
 fn elixir_version() -> Result<String, String> {
     let mut cmd = Command::new("elixir");
     cmd.args(["--version"]);
     let stdout = run_command(&mut cmd, "elixir --version")?;
-    for line in stdout.lines() {
-        if line.starts_with("Elixir ") {
-            return Ok(line.trim().to_string());
-        }
+    let line = stdout
+        .lines()
+        .find(|l| l.starts_with("Elixir "))
+        .map(str::trim)
+        .unwrap_or_else(|| stdout.trim())
+        .to_string();
+    if !line.starts_with(ELIXIR_EXPECTED_PREFIX) {
+        return Err(format!(
+            "expected '{ELIXIR_EXPECTED_PREFIX}' but got '{line}'. \
+             Run `mise install` to pin the version declared in mise.toml."
+        ));
     }
-    Ok(stdout.trim().to_string())
+    Ok(line)
 }
 
 pub fn gen_elixir_module_oracle() -> Result<(), String> {

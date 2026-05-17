@@ -37,10 +37,10 @@ pub fn gen_gleam_cache_fixtures() -> Result<(), String> {
     // Verify Gleam version is 1.15.x.
     let gleam_version_out = run_command(Command::new("gleam").arg("--version"), "gleam --version")?;
     let gleam_version_str = gleam_version_out.trim().to_string();
-    if !gleam_version_str.starts_with("gleam 1.15") {
+    if gleam_version_str != "gleam 1.15.0" {
         return Err(format!(
-            "expected Gleam 1.15.x but got '{gleam_version_str}'. \
-             Set MISE_GLEAM_VERSION or run `mise install` to pin 1.15.0.",
+            "expected 'gleam 1.15.0' but got '{gleam_version_str}'. \
+             Run `mise install` to pin the version declared in mise.toml.",
         ));
     }
     eprintln!("gen-gleam-cache-fixtures: Gleam version: {gleam_version_str}");
