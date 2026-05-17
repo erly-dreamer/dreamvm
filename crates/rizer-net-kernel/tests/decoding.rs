@@ -6,19 +6,22 @@
 //!   `#{started => no}` (distribution off), unknown atom in `started` field
 //!   (DecodeState), unknown atom in `name_type` field (DecodeState), unknown
 //!   atom in `name_domain` field (DecodeState), missing `started` key
-//!   (MissingStateKey), missing `name_type` when started (MissingStateKey),
+//!   (MissingStateKey), missing `name` when started (MissingStateKey),
+//!   missing `name_type` when started (MissingStateKey),
 //!   missing `name_domain` when started (MissingStateKey), non-map reply
-//!   (UnexpectedReply).
-//! - `get_net_ticktime` reply: bare pos_integer (Seconds), `{ongoing_change_to,
-//!   pos_integer()}` (ChangingTo), `ignored` atom (Ignored), non-integer bare
-//!   value (UnexpectedReply), wrong tuple tag (UnexpectedReply), non-pos int
-//!   in tuple (UnexpectedReply), atom reply other than ignored (UnexpectedReply).
+//!   (UnexpectedReply), started=no with name absent (success).
+//! - `get_net_ticktime` reply: bare pos_integer (Seconds), bare BigInt
+//!   (Seconds), `{ongoing_change_to, pos_integer()}` (ChangingTo),
+//!   `{ongoing_change_to, BigInt}` (ChangingTo), `ignored` atom (Ignored),
+//!   non-integer bare value (UnexpectedReply), wrong tuple tag
+//!   (UnexpectedReply), non-pos int in tuple (UnexpectedReply), atom reply
+//!   other than ignored (UnexpectedReply).
 //!
 //! Per ADR 0017's test-allocation discipline, these tests are pure-function
 //! sans-io; no `Adapter`, no `NetKernelLive`. Lifecycle, reply-envelope
 //! unwrapping, and real-OTP integration tests live in `rizer-net-kernel-live`.
 
-use rizer_etf::Term;
+use rizer_etf::{BigInt, Sign, Term};
 use rizer_net_kernel::{
     DistState, NameDomain, NameType, NetKernelError, NetTicktime, StartedKind,
     parse_get_net_ticktime_reply, parse_get_state_reply, parse_nodename_reply,
@@ -365,4 +368,56 @@ fn get_net_ticktime_negative_int_is_unexpected_reply() {
     let reply = Term::Integer(-60);
     let err = parse_get_net_ticktime_reply(reply, GET_NET_TICKTIME).expect_err("should fail");
     assert!(matches!(err, NetKernelError::UnexpectedReply { .. }));
+}
+
+#[test]
+fn get_net_ticktime_bigint_returns_seconds() {
+    // 5_000_000_000 exceeds i32::MAX; ETF encodes it as BigInt.
+    // Little-endian base-256 digits for 5_000_000_000 = 0x12A05F200:
+    // [0x00, 0xF2, 0x05, 0x2A, 0x01]
+    let big = Term::BigInt(BigInt {
+        sign: Sign::Positive,
+        digits: vec![0x00, 0xF2, 0x05, 0x2A, 0x01],
+    });
+    let result = parse_get_net_ticktime_reply(big, GET_NET_TICKTIME).expect("bigint ticktime");
+    assert_eq!(result, NetTicktime::Seconds(5_000_000_000));
+}
+
+#[test]
+fn get_net_ticktime_ongoing_change_to_bigint_returns_changing_to() {
+    // {ongoing_change_to, 5_000_000_000} with BigInt inner value.
+    let big = Term::BigInt(BigInt {
+        sign: Sign::Positive,
+        digits: vec![0x00, 0xF2, 0x05, 0x2A, 0x01],
+    });
+    let reply = Term::Tuple(vec![atom_term("ongoing_change_to"), big]);
+    let result =
+        parse_get_net_ticktime_reply(reply, GET_NET_TICKTIME).expect("bigint ongoing_change_to");
+    assert_eq!(result, NetTicktime::ChangingTo(5_000_000_000));
+}
+
+#[test]
+fn get_state_missing_name_when_started_is_missing_state_key() {
+    // When started != no, the `name` key is required. A missing name must
+    // surface as MissingStateKey rather than silently setting name = None.
+    let reply = Term::Map(vec![
+        (atom_term("started"), atom_term("static")),
+        (atom_term("name_type"), atom_term("static")),
+        (atom_term("name_domain"), atom_term("shortnames")),
+    ]);
+    let err = parse_get_state_reply(reply, GET_STATE).expect_err("should fail");
+    assert!(
+        matches!(err, NetKernelError::MissingStateKey { key, .. } if key == "name"),
+        "expected MissingStateKey(name), got {err:?}"
+    );
+}
+
+#[test]
+fn get_state_started_no_with_name_absent_succeeds() {
+    // When started = no, name is absent from the reply map; decoder
+    // short-circuits and returns name: None without requiring the key.
+    let reply = no_state_map();
+    let state = parse_get_state_reply(reply, GET_STATE).expect("started=no");
+    assert_eq!(state.started, StartedKind::No);
+    assert_eq!(state.name, None);
 }

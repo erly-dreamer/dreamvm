@@ -8,7 +8,7 @@
 //!
 //! All three BIFs have distinct wire shapes; no decoder aliasing.
 
-use rizer_etf::{Term, etf_map_get_atom_strict};
+use rizer_etf::{Term, etf_map_get_atom_strict, term_to_u64};
 use rizer_symbols::Atom;
 
 use crate::error::NetKernelError;
@@ -112,13 +112,15 @@ pub fn parse_get_state_reply(term: Term, call: &'static str) -> Result<DistState
     // `name` is the atom node name. When name_type is dynamic and no peer
     // has connected yet, OTP puts the atom `undefined` in the map; we
     // preserve it as-is (net_kernel.erl lines 1330-1332). Non-atom values
-    // are a decoder error -- we do not coerce them.
-    let name =
-        etf_map_get_atom_strict(&pairs, "name").map_err(|got| NetKernelError::DecodeState {
+    // are a decoder error -- we do not coerce them. A missing `name` key
+    // when started != no is also a decoder error.
+    let name = etf_map_get_atom_strict(&pairs, "name")
+        .map_err(|got| NetKernelError::DecodeState {
             call,
             field: "name",
             got,
-        })?;
+        })?
+        .ok_or(NetKernelError::MissingStateKey { call, key: "name" })?;
 
     let name_type_atom = etf_map_get_atom_strict(&pairs, "name_type")
         .map_err(|got| NetKernelError::DecodeState {
@@ -166,7 +168,7 @@ pub fn parse_get_state_reply(term: Term, call: &'static str) -> Result<DistState
 
     Ok(DistState {
         started: started_kind,
-        name,
+        name: Some(name),
         name_type: Some(name_type),
         name_domain: Some(name_domain),
     })
@@ -196,24 +198,32 @@ pub fn parse_get_net_ticktime_reply(
     term: Term,
     call: &'static str,
 ) -> Result<NetTicktime, NetKernelError> {
+    // Try bare integer first: SmallInteger, Integer, or BigInt -- all handled
+    // by term_to_u64. OTP spec is pos_integer() so 0 is rejected.
+    if let Some(n) = term_to_u64(&term) {
+        if n > 0 {
+            return Ok(NetTicktime::Seconds(n));
+        }
+        // n == 0: non-positive, fall through to UnexpectedReply.
+        return Err(NetKernelError::UnexpectedReply {
+            call,
+            term: Box::new(term),
+        });
+    }
+
     match &term {
-        Term::SmallInteger(n) if *n > 0 => return Ok(NetTicktime::Seconds(*n as u64)),
-        Term::Integer(n) if *n > 0 => return Ok(NetTicktime::Seconds(*n as u64)),
         Term::Atom(a) if a.as_str() == "ignored" => return Ok(NetTicktime::Ignored),
         Term::Tuple(fields) if fields.len() == 2 => {
             if let Term::Atom(tag) = &fields[0]
                 && tag.as_str() == "ongoing_change_to"
             {
-                let secs = match &fields[1] {
-                    Term::SmallInteger(n) if *n > 0 => *n as u64,
-                    Term::Integer(n) if *n > 0 => *n as u64,
-                    _ => {
-                        return Err(NetKernelError::UnexpectedReply {
-                            call,
-                            term: Box::new(term),
-                        });
+                // Use term_to_u64 to handle SmallInteger, Integer, or BigInt.
+                let secs = term_to_u64(&fields[1]).filter(|&n| n > 0).ok_or_else(|| {
+                    NetKernelError::UnexpectedReply {
+                        call,
+                        term: Box::new(term.clone()),
                     }
-                };
+                })?;
                 return Ok(NetTicktime::ChangingTo(secs));
             }
         }
