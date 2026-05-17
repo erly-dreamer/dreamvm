@@ -323,8 +323,11 @@ discriminates:
   the v2 discriminator.
 
 The reader detects v2 first (longest discriminator), then
-v1, falling back to v0. An empty `.idx` is treated as v0
-with `cur_file = 1` per OTP's `read_index_file/1` defaults.
+v1, falling back to v0. An empty `.idx` is treated as v0;
+OTP's `read_index_file/1` returns `CurFileNo = 1` for the
+empty case (the empty / error fallback at the bottom of the
+function in `disk_log_1.erl`), and that is the value this
+crate should surface.
 
 **`.siz` (wrap-log size sidecar).** Per
 `disk_log_1.erl:1423-1462`, two versions:

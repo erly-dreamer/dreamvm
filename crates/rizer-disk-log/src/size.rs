@@ -23,7 +23,12 @@ pub struct DiskLogSize {
 /// Parse a wrap-log `.siz` sidecar.
 pub fn parse_size(bytes: &[u8]) -> Result<DiskLogSize, DiskLogError> {
     match bytes.len() {
-        // v2: <<Version:8, MaxSize:64, MaxFiles:32>>.
+        // v2: <<Version:8, MaxSize:64, MaxFiles:32>>. The leading
+        // version-byte guard is forward-compatibility headroom: a
+        // future v3 with the same 13-byte length but a different
+        // leading byte would today land in the `len` fallback
+        // (`SizeWrongLength`) rather than being silently decoded
+        // as v2.
         13 if bytes[0] == VERSION_TWO => Ok(DiskLogSize {
             version: 2,
             max_size: u64::from_be_bytes([
