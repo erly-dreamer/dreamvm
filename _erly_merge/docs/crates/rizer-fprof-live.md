@@ -144,6 +144,15 @@ impl<A: Adapter> FprofLive<A> {
     /// trace_start -> sleep(duration) -> trace_stop -> profile_file.
     /// Returns Ok(()) when profiling is complete on the remote.
     /// The trace file remains on the remote node's filesystem.
+    ///
+    /// Error semantics: if `trace_start` succeeds and a later step
+    /// fails, `trace_stop` is always attempted before returning. If
+    /// both the sleep and the trailing stop fail, the sleep error is
+    /// returned and the stop error is dropped -- the remote node may
+    /// therefore have residual `call_count` breakpoints set. Callers
+    /// that need to guarantee cleanup on a degraded connection should
+    /// reissue `trace_stop` explicitly, or pair with `rizer-anchor`
+    /// (see Composition).
     pub fn sample(
         &mut self,
         filename: &str,

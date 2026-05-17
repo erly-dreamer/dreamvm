@@ -267,6 +267,32 @@ fn profile0_sends_profile_with_nil_args() {
     assert_eq!(f, "profile");
 }
 
+/// `trace_start` with `FprofProcs::Listed` sends the correct envelope shape.
+///
+/// Distinct from the `CallerSpawned` lifecycle paths covered above; verifies
+/// the lifecycle path drives a `Listed` payload end-to-end (wire encoding is
+/// covered separately in `wire_encoding.rs`).
+#[test]
+fn trace_start_listed_sends_one_envelope() {
+    use rizer_symbols::{Atom, NodeName, Pid};
+
+    let node = NodeName::parse("test@127.0.0.1").unwrap();
+    let node_atom = Atom::from_utf8(node.as_str().as_bytes()).unwrap();
+    let pid = Pid::new(node_atom, 42, 0, 1);
+
+    let replies = vec![atom_term("ok")];
+    let (mut live, sent) = build_live(replies);
+
+    live.trace_start("test.trace", &FprofProcs::Listed(vec![pid]))
+        .expect("trace_start");
+
+    let messages = sent.borrow();
+    assert_eq!(messages.len(), 1, "expected 1 envelope");
+    let (m, f) = extract_call_target(&messages[0]);
+    assert_eq!(m, "fprof");
+    assert_eq!(f, "trace");
+}
+
 /// When trace_stop fails during sample, the error is returned without sending profile.
 #[test]
 fn sample_stop_failure_returns_error_without_sending_profile() {
