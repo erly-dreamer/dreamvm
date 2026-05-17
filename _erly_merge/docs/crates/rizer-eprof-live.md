@@ -200,7 +200,9 @@ pub enum EprofLiveError {
    attempted only if the sleep step also succeeded. On sleep failure,
    the gen_server is left running (idempotent for subsequent sessions:
    `already_started` is treated as Ok). The first failure is returned;
-   cleanup errors are dropped.
+   cleanup errors are dropped. See `docs/by-design.md` ->
+   "Why do `-live` `sample()` wrappers silently discard cleanup
+   errors?" for the family-wide rationale.
 2. **`start_profiling` / `stop_profiling` return unit.** eprof's
    start/stop returns atoms, not counts. The profiling API is
    process-scoped, not function-scoped; there is no function count
