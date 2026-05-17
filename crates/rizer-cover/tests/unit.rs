@@ -267,6 +267,20 @@ fn iter_stops_after_first_error() {
     assert!(iter.next().is_none());
 }
 
+#[test]
+fn iter_first_item_malformed_yields_err_then_none() {
+    // Single malformed item: a bogus 4-byte length prefix promising more
+    // bytes than the buffer contains. The iterator must yield Some(Err)
+    // exactly once, then None on subsequent calls.
+    // size1 prefix promises 42 bytes; buffer has 3. The iterator must
+    // surface a Framing error and then return None forever.
+    let bytes: Vec<u8> = vec![42, 1, 2, 3];
+    let mut iter = rizer_cover::parse_iter(&bytes);
+    assert!(matches!(iter.next(), Some(Err(CoverError::Framing { .. }))));
+    assert!(iter.next().is_none());
+    assert!(iter.next().is_none());
+}
+
 // ----- shape errors --------------------------------------------------
 
 #[test]
