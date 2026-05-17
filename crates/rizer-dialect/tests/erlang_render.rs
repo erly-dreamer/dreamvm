@@ -6,7 +6,7 @@
 //! deferred to v0.2 (see docs/crates/rizer-dialect.md, ADR 0021).
 
 use rizer_dialect::Dialect;
-use rizer_etf::{BigInt, EtfFloat, Sign, Term};
+use rizer_etf::{BigInt, EtfFloat, Export, Sign, Term};
 use rizer_symbols::{Atom, FunctionRef, Mfa, ModuleRef, NodeName, Pid, Port, Ref};
 
 fn erl() -> Dialect {
@@ -358,6 +358,28 @@ fn erlang_term_binary_printable() {
 fn erlang_term_binary_bytes() {
     let b = Term::Binary(vec![0, 1, 2]);
     assert_eq!(erl().term(&b).to_string(), "<<0, 1, 2>>");
+}
+
+#[test]
+fn erlang_term_binary_escapes_quote_and_backslash() {
+    // `"` and `\` inside an Erlang string literal must be backslash-escaped;
+    // otherwise the rendered `<<"...">>` is not parseable. Regression for the
+    // bug where the binary renderer emitted them raw whenever the bytes were
+    // valid UTF-8 + non-control.
+    let b = Term::Binary(b"a\"b\\c".to_vec());
+    assert_eq!(erl().term(&b).to_string(), r#"<<"a\"b\\c">>"#);
+}
+
+#[test]
+fn erlang_term_export_uses_canonical_atom_quoting() {
+    // `fun M:F/A` must canonical-quote both atoms; bare `Atom` Display would
+    // emit `fun lists:odd name/0` for a name that needs quoting.
+    let e = Term::Export(Export {
+        module: atom("lists"),
+        function: atom("odd name"),
+        arity: 0,
+    });
+    assert_eq!(erl().term(&e).to_string(), "fun lists:'odd name'/0");
 }
 
 #[test]

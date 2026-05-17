@@ -110,6 +110,14 @@ fn elixir_mfa_gleam_module() {
     assert_eq!(elx().function(&f).to_string(), ":mod@sub.init/1");
 }
 
+#[test]
+fn elixir_function_quoted_function_name() {
+    // Function names that require atom quoting must still get it on the
+    // Elixir path; bare `func.name()` would have rendered `lists.odd name/0`.
+    let f = FunctionRef::new(ModuleRef::Erlang(atom("lists")), atom("odd name"), 0);
+    assert_eq!(elx().function(&f).to_string(), ":lists.'odd name'/0");
+}
+
 // ---------------------------------------------------------------------------
 // Mfa formatting
 // ---------------------------------------------------------------------------

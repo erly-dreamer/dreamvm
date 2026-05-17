@@ -36,25 +36,31 @@ pub(crate) fn fmt_function(
         Dialect::Elixir => {
             // Elixir MFA convention: `Module.function/arity` (dot, not colon).
             // This matches Elixir's qualified-call capture syntax and how iex
-            // shows MFAs for Elixir modules.
+            // shows MFAs for Elixir modules. Function name is canonical-quoted
+            // via `push_atom_name` to match the Erlang path's quoting contract.
             module_fmt::fmt_module(f, dialect, func.module())?;
-            write!(f, ".{}/{}", func.name(), func.arity())
+            let mut s = String::new();
+            push_atom_name(&mut s, func.name().as_str());
+            write!(f, ".{}/{}", s, func.arity())
         }
         Dialect::Gleam => {
             // Gleam module rendering:
             // - Gleam modules: `mod/sub.function/arity` (Gleam source-ish
             //   with arity for unambiguous output -- per ADR 0021 scope note).
             // - Non-Gleam modules: Erlang-form fallback `module:name/arity`.
+            // Function name is canonical-quoted in both branches.
+            let mut s = String::new();
+            push_atom_name(&mut s, func.name().as_str());
             match func.module() {
                 ModuleRef::Gleam(_) => {
                     // mod/sub.function/arity
                     module_fmt::fmt_module(f, dialect, func.module())?;
-                    write!(f, ".{}/{}", func.name(), func.arity())
+                    write!(f, ".{}/{}", s, func.arity())
                 }
                 _ => {
                     // Erlang-form fallback.
                     module_fmt::fmt_module(f, Dialect::Erlang, func.module())?;
-                    write!(f, ":{}/{}", func.name(), func.arity())
+                    write!(f, ":{}/{}", s, func.arity())
                 }
             }
         }

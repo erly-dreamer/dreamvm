@@ -3,6 +3,7 @@
 use std::fmt;
 
 use rizer_etf::Term;
+use rizer_symbols::push_atom_name;
 
 use crate::{Dialect, MAX_TERM_DEPTH, atom_fmt, node_fmt};
 
@@ -115,8 +116,15 @@ pub(crate) fn fmt_term(
         Term::Port(port) => node_fmt::fmt_port(f, dialect, port, None),
         Term::Reference(r) => node_fmt::fmt_ref(f, dialect, r, None),
         Term::Export(e) => {
-            // `fun M:F/A` reference -- always Erlang-canonical form.
-            write!(f, "fun {}:{}/{}", e.module, e.function, e.arity)
+            // `fun M:F/A` reference -- always Erlang-canonical form, with
+            // canonical `push_atom_name` quoting on both module and function
+            // atoms (matches the Erlang MFA path's contract; bare `Atom`
+            // Display would bypass quoting for names that need it).
+            let mut m = String::new();
+            push_atom_name(&mut m, e.module.as_str());
+            let mut fun = String::new();
+            push_atom_name(&mut fun, e.function.as_str());
+            write!(f, "fun {}:{}/{}", m, fun, e.arity)
         }
         Term::NewFun(nf) => {
             // Compiled fun -- show the module and arity for identification.
@@ -133,12 +141,16 @@ fn fmt_binary(f: &mut fmt::Formatter<'_>, bytes: &[u8]) -> fmt::Result {
     // If the bytes are valid UTF-8 and contain only printable-ish characters,
     // render as a string binary for readability. Otherwise render as a byte list.
     // This matches the crashdump-engine convention.
+    //
+    // String contents are escaped per Erlang string syntax: `"` and `\` must
+    // be backslash-escaped; otherwise the produced `<<"...">>` is not parseable
+    // back as a binary literal.
     if bytes.len() <= 32 {
         if let Ok(s) = std::str::from_utf8(bytes)
             && !s.is_empty()
             && s.chars().all(|c| !c.is_control() || c == '\n' || c == '\t')
         {
-            return write!(f, "<<\"{s}\">>");
+            return write!(f, "<<\"{}\">>", escape_erl_string(s));
         }
         f.write_str("<<")?;
         for (i, b) in bytes.iter().enumerate() {
@@ -150,10 +162,28 @@ fn fmt_binary(f: &mut fmt::Formatter<'_>, bytes: &[u8]) -> fmt::Result {
         f.write_str(">>")
     } else if let Ok(s) = std::str::from_utf8(bytes) {
         if s.chars().all(|c| !c.is_control() || c == '\n' || c == '\t') {
-            return write!(f, "<<\"{s}\">>");
+            return write!(f, "<<\"{}\">>", escape_erl_string(s));
         }
         write!(f, "<<...>> ({} bytes)", bytes.len())
     } else {
         write!(f, "<<...>> ({} bytes)", bytes.len())
     }
+}
+
+/// Escape a UTF-8 string for inclusion in an Erlang `"..."` string literal.
+///
+/// Per Erlang syntax, `"` and `\` are the two characters that break string
+/// literal parsing when emitted unescaped. Newlines / tabs are kept literal
+/// since the caller has already filtered control bytes other than `\n` and
+/// `\t`, both of which Erlang's scanner accepts inside a string literal.
+fn escape_erl_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c => out.push(c),
+        }
+    }
+    out
 }

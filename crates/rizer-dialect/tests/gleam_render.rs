@@ -96,6 +96,21 @@ fn gleam_mfa_elixir_module_erlang_form() {
     assert_eq!(gleam().function(&f).to_string(), "Elixir.Foo.Bar:baz/0");
 }
 
+#[test]
+fn gleam_function_quoted_function_name_gleam_module() {
+    // Gleam-module branch must canonical-quote the function atom; bare
+    // `func.name()` would render `mod.odd name/0`.
+    let f = FunctionRef::new(ModuleRef::gleam(&["mod"]), atom("odd name"), 0);
+    assert_eq!(gleam().function(&f).to_string(), "mod.'odd name'/0");
+}
+
+#[test]
+fn gleam_function_quoted_function_name_erlang_fallback() {
+    // Erlang-form fallback branch must also canonical-quote.
+    let f = FunctionRef::new(ModuleRef::Erlang(atom("lists")), atom("odd name"), 0);
+    assert_eq!(gleam().function(&f).to_string(), "lists:'odd name'/0");
+}
+
 // ---------------------------------------------------------------------------
 // Mfa formatting -- Gleam specialisation + Erlang-form fallbacks
 // ---------------------------------------------------------------------------
