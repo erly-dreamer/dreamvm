@@ -311,6 +311,21 @@ fn arb_change() -> impl Strategy<Value = Change> {
     prop_oneof![
         Just(Change::Soft),
         arb_atom().prop_map(|a| Change::Advanced(Term::Atom(a))),
+        // extra can be any simple Term; list and nil shapes exercise the
+        // advanced-extra round-trip path the audit (F-0013) flagged as
+        // under-covered.
+        Just(Change::Advanced(Term::Nil)),
+        arb_atom_vec().prop_map(|atoms| {
+            let elems: Vec<Term> = atoms.into_iter().map(Term::Atom).collect();
+            Change::Advanced(if elems.is_empty() {
+                Term::Nil
+            } else {
+                Term::List {
+                    elements: elems,
+                    tail: Box::new(Term::Nil),
+                }
+            })
+        }),
     ]
 }
 
@@ -478,10 +493,35 @@ fn arb_instruction() -> impl Strategy<Value = Instruction> {
         prop::collection::vec(arb_suspend_target(), 0..=3).prop_map(Instruction::Suspend),
         // resume
         arb_atom_vec().prop_map(Instruction::Resume),
-        // code_change
+        // code_change with extra as atom (base case)
         (
             arb_code_change_mode(),
             prop::collection::vec((arb_atom(), arb_atom().prop_map(Term::Atom)), 0..=2)
+        )
+            .prop_map(|(mode, targets)| Instruction::CodeChange { mode, targets }),
+        // code_change with extra as nil or list (F-0008: wider extra shapes)
+        (
+            arb_code_change_mode(),
+            prop::collection::vec(
+                (
+                    arb_atom(),
+                    prop_oneof![
+                        Just(Term::Nil),
+                        arb_atom_vec().prop_map(|atoms| {
+                            let elems: Vec<Term> = atoms.into_iter().map(Term::Atom).collect();
+                            if elems.is_empty() {
+                                Term::Nil
+                            } else {
+                                Term::List {
+                                    elements: elems,
+                                    tail: Box::new(Term::Nil),
+                                }
+                            }
+                        }),
+                    ],
+                ),
+                0..=2,
+            )
         )
             .prop_map(|(mode, targets)| Instruction::CodeChange { mode, targets }),
         // stop
@@ -504,11 +544,14 @@ fn arb_instruction() -> impl Strategy<Value = Instruction> {
                 },
             }
         }),
-        // apply
-        (arb_atom(), arb_atom()).prop_map(|(module, function)| Instruction::Apply {
-            module,
-            function,
-            args: vec![],
+        // apply -- with non-empty args (F-0010: previously always empty)
+        (arb_atom(), arb_atom(), arb_atom_vec()).prop_map(|(module, function, arg_atoms)| {
+            let args: Vec<Term> = arg_atoms.into_iter().map(Term::Atom).collect();
+            Instruction::Apply {
+                module,
+                function,
+                args,
+            }
         }),
     ]
 }
