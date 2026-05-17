@@ -118,6 +118,21 @@ pub enum Form {
         /// Source position.
         anno: Anno,
     },
+    /// `-native_record(name, {field [= default], ...}).` (OTP 28+,
+    /// HiPE-style native record declaration). Semantically distinct
+    /// from a user `-record` declaration: fields carry no type
+    /// annotations (the absform grammar uses `af_field()` without
+    /// `typed_record_field` wrappers), and the runtime representation
+    /// differs. Surfaced as a dedicated variant rather than folded
+    /// into `Record` so consumers can distinguish the two.
+    NativeRecord {
+        /// Record name.
+        name: Atom,
+        /// Field declarations (name and optional default; no type).
+        fields: Vec<RecordFieldDecl>,
+        /// Source position.
+        anno: Anno,
+    },
     /// Any user-defined attribute `-attr(Term).` not specially
     /// recognised. Value is surfaced as a raw `Term` so consumers
     /// can structurally match without us choosing a one-true-shape

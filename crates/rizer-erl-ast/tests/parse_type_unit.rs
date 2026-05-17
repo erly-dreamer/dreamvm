@@ -1185,13 +1185,15 @@ fn type_map_two_entries() {
 }
 
 #[test]
-fn type_char_as_integer() {
-    // {char, ANNO, 65} -- 'A'
+fn type_char_as_char() {
+    // {char, ANNO, 65} -- '$A' in a type position.
+    // The parser now produces TypeExpr::Char, not TypeExpr::Integer,
+    // preserving the type-level char/integer distinction.
     let term = tuple(vec![term_atom("char"), small_int(1), small_int(65)]);
     let got = parse_type_expr(term).unwrap();
     assert_eq!(
         got,
-        TypeExpr::Integer {
+        TypeExpr::Char {
             value: 65,
             anno: Anno::new(1),
         }
@@ -1233,5 +1235,48 @@ fn type_record_two_field_overrides() {
             assert_eq!(field_overrides.len(), 2);
         }
         other => panic!("expected Record, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TypeExpr::Char
+// ---------------------------------------------------------------------------
+
+#[test]
+fn type_char_ascii() {
+    // {char, 1, 97} -- '$a' in a type position
+    let term = tuple(vec![term_atom("char"), small_int(1), small_int(97)]);
+    let got = parse_type_expr(term).unwrap();
+    assert_eq!(
+        got,
+        TypeExpr::Char {
+            value: 97,
+            anno: Anno::new(1),
+        }
+    );
+}
+
+#[test]
+fn type_char_zero() {
+    // {char, 1, 0} -- '$\000' (null byte)
+    let term = tuple(vec![term_atom("char"), small_int(1), small_int(0)]);
+    let got = parse_type_expr(term).unwrap();
+    assert_eq!(
+        got,
+        TypeExpr::Char {
+            value: 0,
+            anno: Anno::new(1),
+        }
+    );
+}
+
+#[test]
+fn type_char_negative_rejected() {
+    // Negative char codes are invalid; parse_type_char must surface
+    // BadIntegerWidth, matching the behaviour of parse_char_expr.
+    let term = tuple(vec![term_atom("char"), small_int(1), int_i32(-1)]);
+    match parse_type_expr(term) {
+        Err(ParseError::BadIntegerWidth { .. }) => {}
+        other => panic!("expected BadIntegerWidth for negative char, got {other:?}"),
     }
 }

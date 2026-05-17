@@ -31,6 +31,15 @@ pub enum TypeExpr {
         /// Source position.
         anno: Anno,
     },
+    /// Character literal type (`$a`, `$\n`, etc.) in a type position.
+    /// Mirrors `Expr::Char` at the expression level. The wire shape is
+    /// `{char, ANNO, C}` where `C` is a non-negative integer codepoint.
+    Char {
+        /// Codepoint value.
+        value: u32,
+        /// Source position.
+        anno: Anno,
+    },
     /// Integer literal type that exceeds `i64::MAX`.
     BigInteger {
         /// Big-integer value.

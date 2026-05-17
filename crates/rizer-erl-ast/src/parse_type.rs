@@ -15,7 +15,7 @@ use rizer_symbols::Atom;
 use crate::anno::Anno;
 use crate::decode_helpers::{
     decode_anno, describe, expect_atom, expect_integer_i64, expect_list_proper, expect_tuple_arity,
-    parse_atom_name_term, tuple_tag,
+    expect_u32_arity, parse_atom_name_term, tuple_tag,
 };
 use crate::error::ParseError;
 use crate::expr::{MapEntryKind, MapTypeEntry};
@@ -194,11 +194,13 @@ fn parse_type_integer(term: Term) -> Result<TypeExpr, ParseError> {
 }
 
 fn parse_type_char(term: Term) -> Result<TypeExpr, ParseError> {
-    // {char, ANNO, C} -- a character literal used as an integer type
+    // {char, ANNO, C} -- a character literal in a type position.
+    // Uses expect_u32_arity to reject negative codepoints, matching the
+    // behaviour of parse_char_expr at the expression level.
     let mut elems = untagged(term, 3, "char")?;
     let anno = decode_anno(elems.remove(0))?;
-    let value = expect_integer_i64(elems.remove(0), "type_char_literal")?;
-    Ok(TypeExpr::Integer { value, anno })
+    let value = expect_u32_arity(elems.remove(0), "type_char_literal")?;
+    Ok(TypeExpr::Char { value, anno })
 }
 
 /// Handle `{op, ANNO, '-', {integer, ANNO2, N}}` -- a negated integer

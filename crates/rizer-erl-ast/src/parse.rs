@@ -132,6 +132,7 @@ fn parse_attribute_form(term: Term) -> Result<Form, ParseError> {
             anno,
         }),
         "record" => parse_record_attribute(anno, value_term),
+        "native_record" => parse_native_record_attribute(anno, value_term),
         "type" => parse_type_attribute(anno, TypeKind::Type, value_term),
         "opaque" => parse_type_attribute(anno, TypeKind::Opaque, value_term),
         "nominal" => parse_type_attribute(anno, TypeKind::Nominal, value_term),
@@ -248,6 +249,31 @@ fn parse_record_attribute(anno: crate::anno::Anno, value: Term) -> Result<Form, 
         fields.push(parse_record_field_decl(ft)?);
     }
     Ok(Form::Record { name, fields, anno })
+}
+
+/// `{attribute, ANNO, native_record, {Name, [Field, ...]}}` -> `Form::NativeRecord`.
+///
+/// Wire shape per `erl_parse.yrl:961-962`. Fields are `af_field()` --
+/// `{record_field, ANNO, {atom, _, Name}}` or
+/// `{record_field, ANNO, {atom, _, Name}, DefaultExpr}`. No
+/// `typed_record_field` wrappers appear here.
+fn parse_native_record_attribute(anno: crate::anno::Anno, value: Term) -> Result<Form, ParseError> {
+    // value is a 2-tuple: {Name, [Field, ...]}
+    let mut parts = expect_tuple_arity(value, 2, "native_record")?;
+    let name = expect_atom(parts.remove(0))?;
+    let field_terms = expect_list_proper(parts.remove(0))?;
+    let mut fields = Vec::with_capacity(field_terms.len());
+    for ft in field_terms {
+        // native_record fields use plain af_field() -- no typed_record_field.
+        let (fname, default, fanno) = parse_record_field_inner(ft)?;
+        fields.push(crate::form::RecordFieldDecl {
+            name: fname,
+            default,
+            field_type: None,
+            anno: fanno,
+        });
+    }
+    Ok(Form::NativeRecord { name, fields, anno })
 }
 
 /// Decode one record-field declaration.

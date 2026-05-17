@@ -225,6 +225,24 @@ impl Printer {
                 }
                 self.push("}).\n");
             }
+            Form::NativeRecord { name, fields, .. } => {
+                self.push("-native_record(");
+                print_atom(self, name);
+                self.push(", {");
+                for (i, field) in fields.iter().enumerate() {
+                    if i > 0 {
+                        self.push(", ");
+                    }
+                    // native_record fields never carry type annotations
+                    // (no typed_record_field wrapper in the absform grammar).
+                    print_atom(self, &field.name);
+                    if let Some(ref default) = field.default {
+                        self.push(" = ");
+                        self.print_expr(&default.value);
+                    }
+                }
+                self.push("}).\n");
+            }
             Form::Type {
                 kind,
                 name,
@@ -1099,6 +1117,12 @@ impl Printer {
             }
             TypeExpr::BigInteger { value, .. } => {
                 print_bigint(self, value);
+            }
+            TypeExpr::Char { value, .. } => {
+                // Print as the integer value -- erl_pp normalises char
+                // literals to their integer form, and the equivalence
+                // relation in the scope doc equates Char{97} to Integer{97}.
+                self.push(&value.to_string());
             }
             TypeExpr::Range { low, high, .. } => {
                 self.print_type_expr(low);

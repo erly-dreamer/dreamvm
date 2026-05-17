@@ -105,6 +105,7 @@ fn fingerprint(module: &rizer_erl_ast::Module) -> String {
                         _ => "spec".to_string(),
                     },
                     Form::Function { .. } => "function".to_string(),
+                    Form::NativeRecord { .. } => "native_record".to_string(),
                     Form::Eof { .. } => "eof".to_string(),
                     Form::WildAttribute { .. } => unreachable!(),
                 }

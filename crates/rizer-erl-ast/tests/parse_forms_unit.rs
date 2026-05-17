@@ -583,3 +583,67 @@ fn malformed_record_value_reports_wrong_arity() {
         other => panic!("expected ExpectedTuple for malformed record value, got {other:?}"),
     }
 }
+
+// ---------------------------------------------------------------------------
+// Form::NativeRecord
+// ---------------------------------------------------------------------------
+
+/// Build `{attribute, ANNO, native_record, {Name, [Fields...]}}`.
+fn native_record_attr(anno: Term, name: &str, fields: Vec<Term>) -> Term {
+    let value = tuple(vec![term_atom(name), list(fields)]);
+    attribute(anno, "native_record", value)
+}
+
+/// Build `{record_field, ANNO, {atom, _, Name}}` -- no default.
+fn record_field_no_default(anno: Term, name: &str) -> Term {
+    let name_term = tuple(vec![term_atom("atom"), anno.clone(), term_atom(name)]);
+    tuple(vec![term_atom("record_field"), anno, name_term])
+}
+
+#[test]
+fn native_record_no_fields() {
+    // {attribute, 1, native_record, {point, []}}
+    let term = native_record_attr(small_int(1), "point", vec![]);
+    let got = parse_form(term).unwrap();
+    match got {
+        Form::NativeRecord { name, fields, anno } => {
+            assert_eq!(name.as_str(), "point");
+            assert_eq!(fields.len(), 0);
+            assert_eq!(anno, Anno::new(1));
+        }
+        other => panic!("expected NativeRecord, got {other:?}"),
+    }
+}
+
+#[test]
+fn native_record_with_named_fields() {
+    // {attribute, 1, native_record, {point, [{record_field,1,{atom,1,x}},
+    //                                         {record_field,1,{atom,1,y}}]}}
+    let fx = record_field_no_default(small_int(1), "x");
+    let fy = record_field_no_default(small_int(1), "y");
+    let term = native_record_attr(small_int(1), "point", vec![fx, fy]);
+    let got = parse_form(term).unwrap();
+    match got {
+        Form::NativeRecord { name, fields, .. } => {
+            assert_eq!(name.as_str(), "point");
+            assert_eq!(fields.len(), 2);
+            assert_eq!(fields[0].name.as_str(), "x");
+            assert_eq!(fields[1].name.as_str(), "y");
+            assert!(fields[0].default.is_none());
+            assert!(fields[0].field_type.is_none());
+        }
+        other => panic!("expected NativeRecord, got {other:?}"),
+    }
+}
+
+#[test]
+fn native_record_falls_through_to_dedicated_variant_not_wild() {
+    // Confirms the dispatch arm exists and routes to NativeRecord,
+    // not WildAttribute.
+    let term = native_record_attr(small_int(2), "native_thing", vec![]);
+    match parse_form(term).unwrap() {
+        Form::NativeRecord { .. } => {}
+        Form::WildAttribute { .. } => panic!("native_record fell through to WildAttribute"),
+        other => panic!("unexpected form: {other:?}"),
+    }
+}
