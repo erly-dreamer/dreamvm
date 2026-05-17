@@ -6,10 +6,11 @@
 //!
 //! ## Comment-style classification
 //!
-//! Per `edoc_lib:is_doc_comment/1` and `edoc_extract:find_doc/2`:
+//! rizer-edoc applies the common Erlang community convention for comment
+//! prefixes (OTP's edoc itself does not distinguish, processing all `%`
+//! comments uniformly via `edoc_extract:remove_percent_chars/1`):
 //!
 //! - `%%%` -- triple-percent: module banner / source-control header. Skipped.
-//!   (EDoc's `is_doc_comment/1` returns false for these.)
 //! - `%%` (not `%%%`) -- EDoc-eligible. Parsed for tag markers.
 //! - `%` (single) -- line-end annotation. Skipped.
 //! - Code or blank line -- closes any open block.

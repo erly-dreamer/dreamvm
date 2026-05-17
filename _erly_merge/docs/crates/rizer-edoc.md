@@ -135,8 +135,9 @@ pub enum TagName {
 }
 
 impl TagName {
-    /// Canonical lowercase tag-name string (e.g.
-    /// `TagName::Returns` -> `"returns"`).
+    /// Canonical lowercase tag-name string for known variants (e.g.
+    /// `TagName::Returns` -> `"returns"`); `Unknown(s)` returns `s`
+    /// verbatim, preserving case.
     pub fn as_str(&self) -> &str;
 }
 ```
@@ -325,10 +326,7 @@ text from the user's own toolchain. No DoS hardening.
 ## Runtime stance
 
 `Send + Sync + 'static`; sans-io per ADR 0002.
-Std-only at the public surface plus `rizer-symbols`
-(for the canonical tag-name strings) and `rizer-source`
-(for source-text scanning helpers if the implementation
-needs them).
+Std-only; no rizer-* dependencies.
 
 ## Open questions
 

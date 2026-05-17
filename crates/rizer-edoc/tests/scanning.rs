@@ -128,6 +128,21 @@ fn latin1_body_characters_preserved() {
 }
 
 #[test]
+fn latin1_initial_character_in_tag_name() {
+    // U+00E9 (`é`, latin-1 0xE9) is a valid tag-name initial per
+    // `is_tag_name_initial`: in the 0xC0-0xFF range, not 0xD7 or 0xF7.
+    let src = "%% @\u{00E9}param arg the description\n";
+    let sections = extract_docs(src);
+    assert_eq!(sections.sections.len(), 1);
+    let tag = &sections.sections[0].tags[0];
+    assert_eq!(
+        tag.name,
+        TagName::Unknown("\u{00E9}param".to_owned()),
+        "expected Unknown tag with latin-1 initial character"
+    );
+}
+
+#[test]
 fn leading_body_before_first_tag() {
     let src = "%% Some prose before the first tag.\n%% @doc the doc\n";
     let sections = extract_docs(src);
