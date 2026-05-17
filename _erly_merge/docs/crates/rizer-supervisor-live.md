@@ -175,10 +175,11 @@ Benchmarks not earned (deferred-with-trigger per ADR 0015).
 
 ## Runtime stance
 
-`Send` (the underlying `DistConnection` is `Send`); `!Sync`
-(`DistConnection` is `!Sync` -- concurrent calls require a `Mutex`; the
-`&mut self` receiver on all BIF methods enforces single-caller discipline
-at the type level). Matches the rest of the phase-9.5 live family.
+`Send + Sync` (all fields are `Send + Sync`; no interior
+mutability). All BIF methods take `&mut self`, so shared access
+across threads requires wrapping in `Arc<Mutex<SupervisorLive>>` --
+but moving a `SupervisorLive` to another thread is safe. Matches
+the rest of the phase-9.5 live family.
 
 ## Open questions
 

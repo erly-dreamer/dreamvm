@@ -202,9 +202,11 @@ per ADR 0015).
 
 ## Runtime stance
 
-`!Send` (the underlying `DistConnection` is `!Send`); `!Sync`
-(one consumer per connection). Matches the rest of the phase-9.5
-live family.
+`Send + Sync` (all fields are `Send + Sync`; no interior
+mutability). All BIF methods take `&mut self`, so shared access
+across threads requires wrapping in `Arc<Mutex<SysLive>>` -- but
+moving a `SysLive` to another thread is safe. Matches the rest of
+the phase-9.5 live family.
 
 ## Open questions
 

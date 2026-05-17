@@ -676,10 +676,13 @@ impl std::error::Error for DistBlockingError {
 /// Owns the `TcpStream`, the post-handshake [`Connection`] state machine,
 /// the keepalive tick timer, and the write coalescing buffer.
 ///
-/// `DistConnection` is `Send` but not `Sync`: concurrent calls from multiple
-/// threads require the caller to wrap with a `Mutex`. The adapter does not
-/// spawn internal threads; the consumer drives the connection via
-/// [`DistConnection::poll`].
+/// `DistConnection` is `Send + Sync`: all fields are `Send + Sync` and the
+/// adapter holds no interior mutability. The driver methods (`poll`, `send`,
+/// `close`) take `&mut self`, so concurrent calls from multiple threads
+/// still require the caller to wrap with a `Mutex`; the `Sync` bound just
+/// permits an `Arc<Mutex<DistConnection>>` to be shared across threads.
+/// The adapter does not spawn internal threads; the consumer drives the
+/// connection via [`DistConnection::poll`].
 ///
 /// Reference: `lib/kernel/src/dist_util.erl` `con_loop`.
 pub struct DistConnection {
