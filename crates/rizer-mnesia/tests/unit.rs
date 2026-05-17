@@ -144,9 +144,10 @@ fn dcl_decodes_every_op_kind() {
         ]),
         small_atom("delete_object"),
     ]);
+    // Value is `{RecName, Incr}` per `mnesia_log.erl:1011-1014`.
     let update_counter_op = Term::Tuple(vec![
         Term::Tuple(vec![small_atom("counters"), integer(1)]),
-        integer(50),
+        Term::Tuple(vec![small_atom("counters"), integer(50)]),
         small_atom("update_counter"),
     ]);
     let clear_table_op = Term::Tuple(vec![
@@ -168,7 +169,7 @@ fn dcl_decodes_every_op_kind() {
     assert!(matches!(ops[0], DclOp::Write { .. }));
     assert!(matches!(ops[1], DclOp::Delete { .. }));
     assert!(matches!(ops[2], DclOp::DeleteObject { .. }));
-    assert!(matches!(ops[3], DclOp::UpdateCounter { .. }));
+    assert!(matches!(ops[3], DclOp::UpdateCounter { increment: 50, .. }));
     assert!(matches!(ops[4], DclOp::ClearTable { .. }));
 }
 

@@ -23,6 +23,10 @@ pub enum DclOp {
     Delete {
         tab: Atom,
         key: Term,
+        /// Mnesia ignores this field during replay (matched as `_Val`
+        /// in `mnesia_log.erl:1005-1006`). Captured verbatim for
+        /// forensic analysis of the on-disk byte stream.
+        value: Term,
     },
     DeleteObject {
         tab: Atom,
@@ -32,7 +36,14 @@ pub enum DclOp {
     UpdateCounter {
         tab: Atom,
         key: Term,
-        increment: Term,
+        /// Record name of the counter record. Comes from the `{RecName,
+        /// Incr}` 2-tuple that mnesia writes as the value field per
+        /// `mnesia_log.erl:1011-1014`.
+        record_name: Atom,
+        /// The counter increment (may be negative; mnesia clamps to
+        /// zero on underflow). From `{RecName, Incr}` per
+        /// `mnesia_log.erl:1011-1014`.
+        increment: i64,
     },
     ClearTable {
         tab: Atom,
@@ -126,13 +137,18 @@ fn decode_op(term: &Term, table: &Atom) -> Result<DclOp, MnesiaError> {
 
     Ok(match op_atom.as_str() {
         "write" => DclOp::Write { tab, key, value },
-        "delete" => DclOp::Delete { tab, key },
+        "delete" => DclOp::Delete { tab, key, value },
         "delete_object" => DclOp::DeleteObject { tab, key, value },
-        "update_counter" => DclOp::UpdateCounter {
-            tab,
-            key,
-            increment: value,
-        },
+        "update_counter" => {
+            // Value is `{RecName, Incr}` per `mnesia_log.erl:1011-1014`.
+            let (record_name, increment) = decode_update_counter_value(&value, table)?;
+            DclOp::UpdateCounter {
+                tab,
+                key,
+                record_name,
+                increment,
+            }
+        }
         "clear_table" => DclOp::ClearTable { tab },
         other => {
             return Err(MnesiaError::DclOpShape {
@@ -141,6 +157,49 @@ fn decode_op(term: &Term, table: &Atom) -> Result<DclOp, MnesiaError> {
             });
         }
     })
+}
+
+/// Destructure the `{RecName, Incr}` 2-tuple that mnesia writes as
+/// the value field of an `update_counter` op per
+/// `mnesia_log.erl:1011-1014`. Returns `(record_name, increment)`.
+fn decode_update_counter_value(term: &Term, table: &Atom) -> Result<(Atom, i64), MnesiaError> {
+    let fields = match term {
+        Term::Tuple(fields) if fields.len() == 2 => fields,
+        _ => {
+            return Err(MnesiaError::DclOpShape {
+                table: table.clone(),
+                detail: "update_counter value must be a `{RecName, Incr}` 2-tuple".into(),
+            });
+        }
+    };
+    let record_name = match &fields[0] {
+        Term::Atom(a) => a.clone(),
+        _ => {
+            return Err(MnesiaError::DclOpShape {
+                table: table.clone(),
+                detail: "update_counter RecName must be an atom".into(),
+            });
+        }
+    };
+    let increment = match &fields[1] {
+        Term::SmallInteger(n) => i64::from(*n),
+        Term::Integer(n) => i64::from(*n),
+        Term::BigInt(_) => {
+            // ETS counters are bounded by the native integer range.
+            // BigInt values are rejected rather than truncated silently.
+            return Err(MnesiaError::DclOpShape {
+                table: table.clone(),
+                detail: "update_counter Incr is a bigint; expected a native integer".into(),
+            });
+        }
+        _ => {
+            return Err(MnesiaError::DclOpShape {
+                table: table.clone(),
+                detail: "update_counter Incr must be an integer".into(),
+            });
+        }
+    };
+    Ok((record_name, increment))
 }
 
 fn table_unknown() -> Atom {

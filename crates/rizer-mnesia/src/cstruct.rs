@@ -137,7 +137,7 @@ pub(crate) fn cstruct_from_proplist(
         detail: "missing".into(),
     })?;
 
-    let storage = pick_storage(
+    let storage = dominant_storage(
         &name,
         ram_copies,
         disc_copies,
@@ -302,7 +302,18 @@ fn decode_index_list(term: &Term) -> Result<Vec<IndexSpec>, MnesiaError> {
     Ok(out)
 }
 
-fn pick_storage(
+/// Select the dominant storage class from the four node lists.
+///
+/// Mnesia concatenates all storage node lists without enforcing
+/// mutual exclusivity (`mnesia_schema.erl:1256-1262`: `Ram ++
+/// Disc ++ DiscOnly ++ Ext`). A table can legitimately have
+/// `ram_copies=[A]` and `disc_copies=[B]`. This function picks
+/// the highest-priority non-empty class in the order
+/// `external_copies` -> `disc_only_copies` -> `disc_copies` ->
+/// `ram_copies` and discards the rest. The simplification is
+/// sufficient for single-node and homogeneous-cluster schemas
+/// but does not model per-node mixed-storage configurations.
+fn dominant_storage(
     name: &Atom,
     ram_copies: Vec<Atom>,
     disc_copies: Vec<Atom>,
