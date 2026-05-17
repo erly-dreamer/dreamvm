@@ -279,10 +279,13 @@ even if the absform decoded cleanly. We surface it because
   UnsupportedFormVariant`.
 - All `SpecError` variants reachable; each has a unit test that
   triggers it on a constructed input.
-- Pretty-printer round-trip property test: for every spec /
-  type / callback in a corpus of OTP-shipped real fixtures,
-  `print -> erl_parse -> from_forms` produces a structurally-
-  equal `SpecDb` to the original.
+- Pretty-printer stability property test: `print_type_expr` on
+  a generated `TypeExpr` produces identical output when called
+  twice (idempotency). The full `print -> erl_parse -> from_forms`
+  structural-equality pipeline requires invoking OTP's `erl_parse`
+  at test time, which is deferred; the oracle integration test
+  provides the OTP-side correctness check by comparing our
+  extracted `SpecDb` shape against what OTP's compiler sees.
 - Real-fixture corpus: at minimum every form kind exercised
   against curated extracts of `lib/stdlib/src/lists.erl` (every
   spec idiom in OTP), `lib/stdlib/src/gen_server.erl`

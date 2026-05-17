@@ -764,4 +764,61 @@ mod tests {
         assert!(db.exported_types.is_empty());
         assert!(db.optional_callbacks.is_empty());
     }
+
+    // -----------------------------------------------------------------
+    // Empty form list
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn empty_form_list_produces_empty_db() {
+        let db = from_forms(module(), &[]).unwrap();
+        assert!(db.specs.is_empty());
+        assert!(db.types.is_empty());
+        assert!(db.callbacks.is_empty());
+        assert!(db.exported_types.is_empty());
+        assert!(db.optional_callbacks.is_empty());
+    }
+
+    // -----------------------------------------------------------------
+    // decode_fa_list edge cases
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn decode_fa_list_rejects_improper_list_tail() {
+        // A list whose tail is not nil (improper list) is malformed.
+        let forms = vec![Form::WildAttribute {
+            name: atom("export_type"),
+            value: Term::List {
+                elements: vec![Term::Tuple(vec![
+                    Term::Atom(atom("t")),
+                    Term::SmallInteger(0),
+                ])],
+                tail: Box::new(Term::Atom(atom("not_nil"))),
+            },
+            anno: Anno::new(1),
+        }];
+        let err = from_forms(module(), &forms).unwrap_err();
+        assert!(
+            matches!(err, SpecError::UnsupportedFormVariant { kind, .. } if kind == "export_type"),
+            "expected UnsupportedFormVariant for improper list tail, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn decode_fa_list_rejects_negative_integer_arity() {
+        // Term::Integer with a negative value should surface as UnsupportedFormVariant.
+        let forms = vec![Form::WildAttribute {
+            name: atom("export_type"),
+            value: Term::List {
+                elements: vec![Term::Tuple(vec![Term::Atom(atom("t")), Term::Integer(-1)])],
+                tail: Box::new(Term::Nil),
+            },
+            anno: Anno::new(1),
+        }];
+        let err = from_forms(module(), &forms).unwrap_err();
+        assert!(
+            matches!(err, SpecError::UnsupportedFormVariant { kind, .. } if kind == "export_type"),
+            "expected UnsupportedFormVariant for negative arity, got {err:?}"
+        );
+    }
 }

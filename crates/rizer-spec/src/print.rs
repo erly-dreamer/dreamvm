@@ -205,7 +205,7 @@ fn push_atom(out: &mut String, atom: &Atom) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rizer_erl_ast::{FunctionType, FunctionTypeShape, ListKind, TypeExpr};
+    use rizer_erl_ast::{FunctionType, FunctionTypeShape, ListKind, TypeConstraint, TypeExpr};
     use rizer_symbols::{Atom, FunctionRef, ModuleRef, TypeRef};
 
     fn atom(s: &str) -> Atom {
@@ -361,5 +361,145 @@ mod tests {
             anno: Anno::default(),
         };
         assert!(print_function_type(&ft).contains("fun(("));
+    }
+
+    // -----------------------------------------------------------------
+    // F-0010: print_function_type with a when-clause constraint
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn print_function_type_with_constraints() {
+        // Represents: (X) -> X when X :: integer()
+        let x = atom("X");
+        let constraint = TypeConstraint {
+            name: atom("is_subtype"),
+            args: vec![
+                TypeExpr::Var {
+                    name: x.clone(),
+                    anno: Anno::default(),
+                },
+                integer_call(),
+            ],
+            anno: Anno::default(),
+        };
+        let ft = FunctionType {
+            args: vec![TypeExpr::Var {
+                name: x.clone(),
+                anno: Anno::default(),
+            }],
+            result: TypeExpr::Var {
+                name: x,
+                anno: Anno::default(),
+            },
+            constraints: vec![constraint],
+            anno: Anno::default(),
+        };
+        let printed = print_function_type(&ft);
+        // Must contain the when clause with the Var :: Type shorthand.
+        assert!(
+            printed.contains("when"),
+            "expected 'when' in output, got: {printed}"
+        );
+        assert!(
+            printed.contains(":: integer()"),
+            "expected constraint body in output, got: {printed}"
+        );
+    }
+
+    // -----------------------------------------------------------------
+    // F-0011: print_type_decl with type parameters
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn print_type_decl_with_params() {
+        // -type pair(A, B) :: {A, B}.
+        let a = atom("A");
+        let b = atom("B");
+        let decl = TypeDecl {
+            kind: TypeDeclKind::Type,
+            type_ref: TypeRef::new(erlang_module("m"), atom("pair"), 2),
+            params: vec![a.clone(), b.clone()],
+            body: TypeExpr::Tuple {
+                elements: vec![
+                    TypeExpr::Var {
+                        name: a,
+                        anno: Anno::default(),
+                    },
+                    TypeExpr::Var {
+                        name: b,
+                        anno: Anno::default(),
+                    },
+                ],
+                anno: Anno::default(),
+            },
+            anno: Anno::default(),
+        };
+        let printed = print_type_decl(&decl);
+        assert_eq!(printed, "-type pair(A, B) :: {A, B}.\n");
+    }
+
+    // -----------------------------------------------------------------
+    // F-0013: print_spec_db with a populated database
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn print_spec_db_section_order_and_content() {
+        use std::collections::{BTreeMap, BTreeSet};
+
+        use crate::types::SpecDb;
+
+        let m = erlang_module("m");
+        let mut specs = BTreeMap::new();
+        let fref = FunctionRef::new(m.clone(), atom("f"), 0);
+        specs.insert(
+            fref.clone(),
+            Spec {
+                function: fref,
+                clauses: vec![FunctionType {
+                    args: Vec::new(),
+                    result: atom_call(),
+                    constraints: Vec::new(),
+                    anno: Anno::default(),
+                }],
+                anno: Anno::default(),
+            },
+        );
+
+        let mut types = BTreeMap::new();
+        let tref = TypeRef::new(m.clone(), atom("t"), 0);
+        types.insert(
+            tref.clone(),
+            TypeDecl {
+                kind: TypeDeclKind::Type,
+                type_ref: tref,
+                params: Vec::new(),
+                body: integer_call(),
+                anno: Anno::default(),
+            },
+        );
+
+        let db = SpecDb {
+            module: m,
+            specs,
+            types,
+            callbacks: BTreeMap::new(),
+            optional_callbacks: BTreeSet::new(),
+            exported_types: BTreeSet::new(),
+        };
+
+        let out = print_spec_db(&db);
+        // Types section comes before specs section.
+        let type_pos = out.find("-type t()").expect("-type t() in output");
+        let spec_pos = out.find("-spec f()").expect("-spec f() in output");
+        assert!(type_pos < spec_pos, "expected -type before -spec in output");
+        // No export_type / callback / optional_callbacks sections for empty sets.
+        assert!(
+            !out.contains("-export_type"),
+            "expected no -export_type section"
+        );
+        assert!(
+            !out.contains("-optional_callbacks"),
+            "expected no -optional_callbacks section"
+        );
     }
 }
