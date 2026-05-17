@@ -417,10 +417,20 @@ impl<'cd, 'a> HeapResolver<'cd, 'a> {
                     .map(|v| self.resolve_term(v, visited, depth))
                     .collect();
                 match resolved_key_term {
-                    ResolvedTerm::Tuple(elems) => {
+                    ResolvedTerm::Tuple(elems) if elems.len() == resolved_values.len() => {
                         let pairs: Vec<_> = elems.into_iter().zip(resolved_values).collect();
                         ResolvedTerm::Map(pairs)
                     }
+                    // Keys resolved to a tuple but its element count diverges
+                    // from the value count. Silently zipping would truncate to
+                    // the shorter side and lose data without any signal to the
+                    // consumer. Surface IncompleteMap instead, carrying both
+                    // the partial key tuple and the full values vec so the
+                    // consumer retains all available information.
+                    ResolvedTerm::Tuple(elems) => ResolvedTerm::IncompleteMap {
+                        keys: Box::new(ResolvedTerm::Tuple(elems)),
+                        values: resolved_values,
+                    },
                     other => ResolvedTerm::IncompleteMap {
                         keys: Box::new(other),
                         values: resolved_values,

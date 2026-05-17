@@ -874,6 +874,57 @@ fn resolve_small_int_term_value() {
 }
 
 // ---------------------------------------------------------------------------
+// F-0012: size mismatch in flat map (keys tuple shorter than value count)
+// ---------------------------------------------------------------------------
+
+/// When the `keys` tuple resolves to fewer elements than the `values` vec,
+/// the old `.zip()` would silently truncate and produce a short Map with no
+/// signal that data was lost. The correct behaviour is to surface
+/// `IncompleteMap` so the consumer knows something is wrong.
+///
+/// Construct: size=3, keys tuple has 2 elements (H200 -> {a,b}), values has 3.
+#[test]
+fn flat_map_keys_shorter_than_values_surfaces_incomplete_map() {
+    // 200: t2:A1:a,A1:b  -- keys tuple with only 2 elements
+    // 100: Mf3:H200:I1,I2,I3  -- map declares size=3 but keys tuple has 2
+    let body = concat!(
+        "=proc_heap:<0.1.0>\n",
+        "100:Mf3:H200:I1,I2,I3\n",
+        "200:t2:A1:a,A1:b\n",
+    );
+    let bytes = build_dump(body);
+    let mut cd = from_bytes(&bytes).expect("dump should parse");
+    cd.load_all_terms();
+    let resolver = HeapResolver::new(&cd);
+
+    let result = resolver
+        .resolve_at(0x100)
+        .expect("0x100 should be registered");
+    match &result {
+        ResolvedTerm::IncompleteMap { keys, values } => {
+            // The keys resolved to a tuple -- carry it so the consumer
+            // can see partial information.
+            assert!(
+                matches!(**keys, ResolvedTerm::Tuple(ref elems) if elems.len() == 2),
+                "expected Tuple(2) in IncompleteMap keys, got: {:?}",
+                keys
+            );
+            assert_eq!(
+                values.len(),
+                3,
+                "all three values should be preserved in IncompleteMap"
+            );
+        }
+        ResolvedTerm::Map(pairs) => panic!(
+            "size mismatch must not silently truncate to Map({}): {:?}",
+            pairs.len(),
+            pairs
+        ),
+        other => panic!("expected IncompleteMap, got: {:?}", other),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Hash-map trie nodes (MapData::HashHead and MapData::HashNode)
 // ---------------------------------------------------------------------------
 
