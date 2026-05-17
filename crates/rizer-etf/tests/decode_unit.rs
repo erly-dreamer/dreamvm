@@ -1080,13 +1080,14 @@ fn bit_binary_ext_rejects_nonzero_bits_for_empty_payload() {
 }
 
 // ---------------------------------------------------------------------------
-// Fix 3: Encoder panics for old_index / old_uniq outside 0..=255
+// NewFun OldIndex / OldUniq encode the full i32 range (SMALL_INTEGER_EXT for
+// 0..=255, INTEGER_EXT for the rest -- matches OTP's encode_small path and
+// the decoder accepts either tag).
 // ---------------------------------------------------------------------------
 
 #[test]
-#[should_panic(expected = "NewFun.old_index must be 0..=255")]
-fn encode_new_fun_old_index_overflow_panics() {
-    use rizer_etf::{NewFun, encode_with_prefix};
+fn encode_new_fun_old_index_above_255_round_trips_via_integer_ext() {
+    use rizer_etf::{NewFun, decode_with_prefix, encode_with_prefix};
     use rizer_symbols::Pid;
     let pid = Pid::new(atom("nonode@nohost"), 0, 0, 1);
     let fun = NewFun {
@@ -1095,12 +1096,20 @@ fn encode_new_fun_old_index_overflow_panics() {
         uniq: [0u8; 16],
         index: 0,
         module: atom("m"),
-        old_index: 256, // exceeds SMALL_INTEGER_EXT range
-        old_uniq: 0,
+        old_index: 256, // exceeds SMALL_INTEGER_EXT range -> INTEGER_EXT
+        old_uniq: 41_838_893,
         pid,
         free_vars: vec![],
     };
-    let _ = encode_with_prefix(&Term::NewFun(fun));
+    let bytes = encode_with_prefix(&Term::NewFun(fun.clone()));
+    let decoded = decode_with_prefix(&bytes).expect("round-trip");
+    match decoded {
+        Term::NewFun(d) => {
+            assert_eq!(d.old_index, 256);
+            assert_eq!(d.old_uniq, 41_838_893);
+        }
+        other => panic!("expected NewFun, got {other:?}"),
+    }
 }
 
 // ---------------------------------------------------------------------------
