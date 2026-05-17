@@ -27,7 +27,7 @@ pub use rizer_etf::TermDescription;
 /// (Connect, Adapter, RpcTimeout, NodeDown) live in
 /// `rizer_process_info_live::ProcessInfoLiveError`, which wraps this
 /// type.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ProcessInfoError {
     /// RPC reply was an unexpected shape (e.g. `{badrpc, {EXIT, _}}` from a
     /// `badarg` on an unknown item, or a top-level shape that is neither
@@ -104,5 +104,22 @@ mod tests {
         let inner = RpcEncodeError::InvalidLocalCreation { creation: 0 };
         let err = ProcessInfoError::from(inner);
         assert!(matches!(err, ProcessInfoError::RpcEncode(_)));
+    }
+
+    #[test]
+    fn process_info_error_clone_and_eq() {
+        let a = ProcessInfoError::RpcEncode(RpcEncodeError::SpawnNotNegotiated);
+        let b = a.clone();
+        assert_eq!(a, b);
+
+        let c = ProcessInfoError::DecodeItem {
+            call: "erlang:process_info",
+            item: Item::Status,
+            got: TermDescription::Integer(0),
+        };
+        let d = c.clone();
+        assert_eq!(c, d);
+
+        assert_ne!(a, c);
     }
 }

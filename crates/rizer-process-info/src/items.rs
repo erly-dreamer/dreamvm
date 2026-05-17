@@ -18,7 +18,7 @@ use rizer_etf::Term;
 /// `DictionaryKey(Term)` is the one parameterized variant -- it encodes as
 /// the tuple `{dictionary, Key}` and is used to query a single key from
 /// the process dictionary.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Item {
     /// `registered_name` -- `atom() | []` (unregistered processes).
     RegisteredName,
