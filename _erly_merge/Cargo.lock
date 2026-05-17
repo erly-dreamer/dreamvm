@@ -1344,7 +1344,6 @@ name = "rizer-cprof-live"
 version = "0.0.0"
 dependencies = [
  "rizer-cprof",
- "rizer-epmd-blocking",
  "rizer-erldist",
  "rizer-erldist-blocking",
  "rizer-etf",
@@ -1382,7 +1381,6 @@ dependencies = [
 name = "rizer-crashdump-resolver"
 version = "0.0.0"
 dependencies = [
- "proptest",
  "rizer-crashdump",
  "rizer-symbols",
  "serde",
