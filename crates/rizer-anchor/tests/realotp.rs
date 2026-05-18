@@ -21,7 +21,8 @@ use std::time::Duration;
 use rizer_erldist_blocking::DistConnection;
 use rizer_etf::Term;
 use rizer_otp_harness::{
-    OtpFixture, OtpNodeSpec, SentinelStep, epmd_available, erl_available, try_with_retry,
+    OtpFixture, OtpNodeSpec, PollStep, SentinelStep, epmd_available, erl_available, poll_until,
+    try_with_retry,
 };
 use rizer_rpc::{LocalCaller, Rpc, Status};
 use rizer_symbols::{Atom, NodeName};
@@ -215,10 +216,14 @@ fn delete_ets_table_fires_on_disconnect() {
 
     let table_name = atom("rizer_anchor_test_tbl");
 
-    // Give the eval time to create the table (it runs asynchronously at
-    // node startup; the node is already registered with epmd so it is
-    // alive, but the eval may not have completed yet).
-    std::thread::sleep(Duration::from_millis(300));
+    // Wait for the eval to complete: the -eval registers the table owner
+    // process as `rizer_anchor_table_owner`, which is a deterministic
+    // readiness signal. Polling replaces the fixed 300ms sleep that raced
+    // under workspace-parallel preflight load.
+    assert!(
+        fixture.wait_for_registered_name("rizer_anchor_table_owner", Duration::from_secs(5)),
+        "rizer_anchor_table_owner never registered -- eval did not complete"
+    );
 
     assert!(
         ets_table_exists(&fixture, table_name.clone()),
@@ -255,12 +260,23 @@ fn delete_ets_table_fires_on_disconnect() {
     .unwrap_or_else(|e| panic!("Anchor::install after retries: {e}"));
     eprintln!("anchor installed, dropping connection");
 
-    // Give the peer-side anchor time to detect the disconnect and run cleanup.
-    // OTP's monitor_node fires essentially immediately on orderly shutdown;
-    // 2 seconds is more than enough on loopback.
-    std::thread::sleep(Duration::from_secs(2));
+    // Wait for the peer-side anchor to detect the disconnect and run cleanup.
+    // OTP's monitor_node fires essentially immediately on orderly shutdown, but
+    // the fixed 2s sleep raced under workspace-parallel load. Poll until the
+    // table is gone (ETS delete is the cleanup action) or the budget expires.
+    poll_until(
+        || {
+            if !ets_table_exists(&fixture, table_name.clone()) {
+                PollStep::Found(())
+            } else {
+                PollStep::NotYet
+            }
+        },
+        Duration::from_secs(10),
+    )
+    .unwrap_or_else(|msg| panic!("anchor cleanup never fired within budget: {msg}"));
 
-    // Reconnect and check the table is gone.
+    // Table is gone -- assert the final state for a clear failure message.
     assert!(
         !ets_table_exists(&fixture, table_name.clone()),
         "ETS table should be deleted by anchor cleanup on disconnect"
@@ -286,8 +302,13 @@ fn explicit_cleanup_now_runs_synchronously() {
 
     let table_name = atom("rizer_anchor_test_tbl2");
 
-    // Give the eval time to create the table.
-    std::thread::sleep(Duration::from_millis(300));
+    // Wait for the eval to complete: the -eval registers the table owner
+    // process as `rizer_anchor_table_owner2`. Polling replaces the fixed
+    // 300ms sleep that raced under workspace-parallel preflight load.
+    assert!(
+        fixture.wait_for_registered_name("rizer_anchor_table_owner2", Duration::from_secs(5)),
+        "rizer_anchor_table_owner2 never registered -- eval did not complete"
+    );
 
     assert!(
         ets_table_exists(&fixture, table_name.clone()),

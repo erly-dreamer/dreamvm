@@ -6,10 +6,10 @@
 //! Requires `epmd` on PATH (from the `mise.toml`-pinned OTP toolchain). If
 //! the binary is absent the test prints a hint and returns without failing.
 
-use std::net::{IpAddr, Ipv4Addr, TcpListener};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::process::{Child, Command};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rizer_cluster_strategy::{DiscoveryStrategy, EpmdConnectOptions, EpmdLocalStrategy};
 use rizer_epmd_blocking::{NodeType, Protocol, RegisterRequest, register};
@@ -35,7 +35,20 @@ impl EpmdGuard {
             .arg(port.to_string())
             .spawn()
             .ok()?;
-        thread::sleep(Duration::from_millis(200));
+        // Poll until the daemon is accepting TCP connections. A fixed sleep
+        // races under workspace-parallel preflight load; a TCP probe is
+        // deterministic. Budget: 3 seconds with 20ms inter-poll cadence.
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if TcpStream::connect_timeout(&addr, Duration::from_millis(50)).is_ok() {
+                break;
+            }
+            if Instant::now() >= deadline {
+                return None; // daemon never came up; caller skips the test
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
         Some(Self { child, port })
     }
 
@@ -123,9 +136,23 @@ fn epmd_local_strategy_diffs_against_real_daemon() {
 
     // Drop the registration -- daemon unregisters the node.
     drop(registration);
-    thread::sleep(Duration::from_millis(200));
 
-    let fourth = strategy.poll().expect("poll");
+    // Poll until the strategy reports the node as removed. A fixed 200ms
+    // sleep raced under workspace-parallel preflight load; polling is
+    // deterministic. Budget: 3 seconds with 50ms inter-poll cadence.
+    let unregister_deadline = Instant::now() + Duration::from_secs(3);
+    let fourth = loop {
+        let diff = strategy.poll().expect("poll");
+        if diff.removed.iter().any(|p| p.name() == "discovered") {
+            break diff;
+        }
+        // Not yet removed -- keep polling.
+        assert!(
+            Instant::now() < unregister_deadline,
+            "strategy never reported 'discovered' as removed within 3s"
+        );
+        thread::sleep(Duration::from_millis(50));
+    };
     assert!(fourth.added.is_empty(), "no new nodes: {fourth:?}");
     assert_eq!(fourth.removed.len(), 1);
     assert_eq!(fourth.removed[0].name(), "discovered");

@@ -10,10 +10,10 @@
 //! Per ADR 0008's adapter-crate carve-out: adapters do not commit oracle
 //! files. The live-differential surface is this test.
 
-use std::net::{IpAddr, Ipv4Addr, TcpListener};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::process::{Child, Command};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rizer_epmd_blocking::{
     AddressFamily, ConnectOptions, KillResponse, PortResponse, RegisterRequest, kill, names,
@@ -55,8 +55,20 @@ impl EpmdGuard {
             .arg(port.to_string())
             .spawn()
             .ok()?;
-        // Give the daemon a moment to bind.
-        thread::sleep(Duration::from_millis(200));
+        // Poll until the daemon is accepting TCP connections. A fixed sleep
+        // races under workspace-parallel preflight load; a TCP probe is
+        // deterministic. Budget: 3 seconds with 20ms inter-poll cadence.
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if TcpStream::connect_timeout(&addr, Duration::from_millis(50)).is_ok() {
+                break;
+            }
+            if Instant::now() >= deadline {
+                return None; // daemon never came up; caller skips the test
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
         Some(Self { child, port })
     }
 
@@ -176,8 +188,22 @@ fn register_port_please_names_kill_lifecycle() {
     // --- Drop registration: daemon unregisters the node ---
     drop(reg);
 
-    // Give the daemon a moment to process the close.
-    thread::sleep(Duration::from_millis(100));
+    // Poll until the daemon has processed the socket close and removed the
+    // node from the registry. A fixed 100ms sleep raced under parallel load;
+    // querying names() until the entry is absent is deterministic.
+    // Budget: 3 seconds with 50ms inter-poll cadence.
+    let unregister_deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let nr_poll = names("127.0.0.1", &opts).expect("names poll should succeed");
+        if !nr_poll.entries.iter().any(|e| e.name == "rizer_test") {
+            break;
+        }
+        assert!(
+            Instant::now() < unregister_deadline,
+            "rizer_test still present in names 3s after drop"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
 
     // --- names: node is gone ---
     let nr2 = names("127.0.0.1", &opts).expect("names after drop should succeed");
