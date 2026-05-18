@@ -10,7 +10,7 @@
 //! - `PartitionView` consensus-set and disagreement computation against
 //!   hand-constructed `views_by_node` maps.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::time::Instant;
 
 use rizer_cluster_fanout::{FleetError, FleetResult, HealthFingerprint, PartitionView};
@@ -154,44 +154,7 @@ fn build_partition_view(raw: Vec<(&str, Vec<&str>)>) -> PartitionView {
         .iter()
         .map(|(obs, view)| (node(obs), view.iter().map(|n| node(n)).collect()))
         .collect();
-
-    // Compute consensus_set = intersection of all views.
-    let mut consensus_set: BTreeSet<NodeName> = views_by_node
-        .values()
-        .next()
-        .map(|v| v.iter().cloned().collect())
-        .unwrap_or_default();
-
-    for view in views_by_node.values() {
-        let vs: BTreeSet<NodeName> = view.iter().cloned().collect();
-        consensus_set = consensus_set.intersection(&vs).cloned().collect();
-    }
-
-    // all_views_union
-    let mut all_views_union: BTreeSet<NodeName> = BTreeSet::new();
-    for view in views_by_node.values() {
-        for n in view {
-            all_views_union.insert(n.clone());
-        }
-    }
-
-    // disagreement
-    let mut disagreement: Vec<(NodeName, NodeName)> = Vec::new();
-    for (observer, view) in &views_by_node {
-        let vs: BTreeSet<NodeName> = view.iter().cloned().collect();
-        for n in &all_views_union {
-            if !vs.contains(n) {
-                disagreement.push((n.clone(), observer.clone()));
-            }
-        }
-    }
-    disagreement.sort();
-
-    PartitionView {
-        views_by_node,
-        consensus_set,
-        disagreement,
-    }
+    PartitionView::compute(views_by_node)
 }
 
 #[test]

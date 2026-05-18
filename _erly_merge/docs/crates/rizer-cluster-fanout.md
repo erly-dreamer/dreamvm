@@ -137,6 +137,15 @@ pub struct PartitionView {
     pub consensus_set: BTreeSet<NodeName>,
     pub disagreement: Vec<(NodeName, NodeName)>,
 }
+
+impl PartitionView {
+    /// Compute a `PartitionView` from a raw `views_by_node` map.
+    /// Typically the map is gathered by `FleetSession::partition_view`,
+    /// but any source of per-observer membership views is valid
+    /// (cached telemetry, constructed-input diagnostics, a tool
+    /// composing the consensus computation without a live cluster).
+    pub fn compute(views_by_node: HashMap<NodeName, Vec<NodeName>>) -> Self;
+}
 ```
 
 ### Behavioral guarantees

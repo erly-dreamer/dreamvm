@@ -9,7 +9,7 @@ use rizer_symbols::{Atom, NodeName, Pid};
 
 use crate::error::{FleetError, session_error_to_fleet_error};
 use crate::fingerprint::HealthFingerprint;
-use crate::partition::{PartitionView, compute_partition_view};
+use crate::partition::PartitionView;
 use crate::result::FleetResult;
 use rizer_cluster::system::{StatisticsKey, StatisticsValue, SystemInfoKey, SystemInfoValue};
 
@@ -321,6 +321,6 @@ where
         let views_by_node: HashMap<NodeName, Vec<NodeName>> =
             result.successes.into_iter().collect();
 
-        Ok(compute_partition_view(views_by_node))
+        Ok(PartitionView::compute(views_by_node))
     }
 }
