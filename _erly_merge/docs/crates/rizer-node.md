@@ -1986,6 +1986,34 @@ The node spawns no threads internally. No async, no `tokio` /
   `MailboxEvent::Exit`); monitor across nodes (monitor
   established, peer-pid dies, our mailbox observes
   `MailboxEvent::MonitorDown`).
+
+  **Connection-inversion pattern for inbound-from-OTP tests.**
+  Existing `OtpFixture` realotp tests use the Rust-side as the
+  dialer (Rust opens the dist connection to OTP). For
+  `rizer-node`'s inbound surface the dialer is OTP. The pattern
+  composes existing harness primitives without requiring new
+  API:
+  1. Start `OtpFixture` with the default benign `-eval`.
+  2. Start `Node` configured with `epmd_port =
+     fixture.epmd_port()` and `cookie = fixture.cookie()` so
+     the two share the EPMD instance.
+  3. `Node` binds its TCP listener and registers its short name
+     with EPMD; from this point any peer that asks EPMD for the
+     short name gets our port.
+  4. The test opens an ephemeral Rust-to-OTP RPC connection
+     (e.g. `AppRuntimeLive::connect` or a direct `rpc::Rpc`)
+     and calls `net_kernel:connect_node('rizer@127.0.0.1')` on
+     the OTP node.
+  5. The OTP node's `net_kernel` looks up our short name in
+     EPMD, dials our listener; `Node`'s acceptor emits
+     `NodeEvent::PeerConnected { direction: Inbound, .. }`.
+  6. Test asserts via `Node::poll` that the event arrived.
+
+  The harness exposes everything this needs today
+  (`epmd_port()`, `cookie()`, the RPC primitives). A future
+  `OtpFixture::trigger_connect_to(node_name)` sugar helper
+  earns its place at the second or third inbound test;
+  premature at v0.1.
 - **No oracle file.** Per ADR 0016 (adapter-crate oracle
   carve-out), the wire-format oracles live one layer down in
   `rizer-erldist`. The integration tests are the live
