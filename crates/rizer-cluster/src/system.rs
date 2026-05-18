@@ -129,6 +129,38 @@ pub fn schedulers_online(
     Ok((id, msg, parser))
 }
 
+/// Build a request for `erlang:node/0`.
+///
+/// Returns the peer's own node name atom. Zero side effects on the peer;
+/// the canonical readiness probe matching the convention adopted across
+/// the `-live` family (`TraceLive::probe`, `EprofLive::probe`,
+/// `FprofLive::probe`). Cluster's `Session::probe` is the consumer-facing
+/// wrapper around this codec.
+///
+/// Useful for absorbing the fresh-connection NodeDown race: under load,
+/// BEAM's `net_kernel` accepts handshakes a beat before the dist control
+/// plane is fully stable, and the first RPC can see `Status::Unknown`.
+/// A probe call (typically wrapped in `try_with_retry` with a `NodeDown`
+/// classifier) provides a deterministic readiness sentinel before real
+/// work proceeds.
+pub fn node(rpc: &mut Rpc) -> Result<(PendingId, DistMessage, ReplyParser<Atom>), ClusterError> {
+    let erlang = known_atom("erlang");
+    let node = known_atom("node");
+    let (id, msg) = rpc.call(erlang, node, Term::Nil);
+    let parser = ReplyParser::new(parse_node);
+    Ok((id, msg, parser))
+}
+
+fn parse_node(t: Term) -> Result<Atom, ReplyParseError> {
+    match t {
+        Term::Atom(a) => Ok(a),
+        other => Err(ReplyParseError::UnexpectedShape {
+            context: "node reply",
+            got: crate::error::describe_term(&other),
+        }),
+    }
+}
+
 /// Build a request for `erlang:nodes/0`.
 ///
 /// Cluster-local: returns the simple `Vec<NodeName>` shape.

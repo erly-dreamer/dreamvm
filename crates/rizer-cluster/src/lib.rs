@@ -380,6 +380,30 @@ impl<'a, A: Adapter> Session<'a, A> {
         self.drive(id, msg, parser, timeout)
     }
 
+    /// Call `erlang:node/0` -- zero-side-effect readiness probe.
+    ///
+    /// Returns the peer's own node name atom. Matches the `probe()`
+    /// convention adopted across the `-live` family
+    /// ([`rizer_trace_live::TraceLive::probe`],
+    /// [`rizer_eprof_live::EprofLive::probe`],
+    /// [`rizer_fprof_live::FprofLive::probe`]).
+    ///
+    /// Useful for absorbing the fresh-connection `NodeDown` race: under
+    /// load, BEAM's `net_kernel` accepts handshakes a beat before the
+    /// dist control plane is fully stable, so the first RPC on a brand-
+    /// new connection can see `Status::Unknown` (surfaced as
+    /// [`SessionError::NodeDown`]). A probe call (typically wrapped in
+    /// `rizer_otp_harness::try_with_retry` with a `NodeDown`-tolerant
+    /// classifier) is the deterministic readiness sentinel before any
+    /// real work.
+    pub fn probe(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<rizer_symbols::Atom, SessionError<A::Error>> {
+        let (id, msg, parser) = system::node(self.rpc).map_err(SessionError::Cluster)?;
+        self.drive(id, msg, parser, timeout)
+    }
+
     // -------------------------------------------------------------------
     // ets companion verbs
     // -------------------------------------------------------------------
