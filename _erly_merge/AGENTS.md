@@ -279,7 +279,7 @@ For deeper orientation (when designing or evaluating proposals):
    self-evident.
 6. `docs/by-design.md` for specific callouts.
 7. `docs/decisions/README.md` -> ADR index, then any ADRs
-   touching the area you are working on. ADRs 0001-0021 are the
+   touching the area you are working on. ADRs 0001-0023 are the
    current set; 0008 is the differential-testing / oracle
    discipline; 0009 amends ADR 0001's sibling clause to allow
    same-layer DAGs; 0010 amends ADR 0008 with the view-crate
@@ -299,7 +299,12 @@ For deeper orientation (when designing or evaluating proposals):
    sweep under ADR 0011); 0020 adopts streaming resync iterators
    for binary-framed trace crates; 0021 establishes
    `rizer-dialect` as the consolidated language-dialect
-   rendering crate.
+   rendering crate; 0022 splits client-style crate constructors
+   into standalone (fabricated identity) vs Node-bound (real pid
+   from `rizer-node`); 0023 establishes the consumer-controlled
+   deferred-reply pattern for `rizer-node`'s `SpawnHandler`
+   (rizer-node owns no executor; consumers compose with whatever
+   runtime / thread pool they already use).
 8. `docs/design/00-overview.md` -> ecosystem vision, planned
    tiers; includes the future `erly-` / `rizer-` split
    direction (generic BEAM building blocks vs analysis-

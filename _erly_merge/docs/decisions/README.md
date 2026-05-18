@@ -113,6 +113,14 @@ one that links the old.
   `ProcessRegistry`). The split lets Mode-A initiator-only consumers
   stay cheap while Mode-B/C node-hosted consumers get honest reply
   routing and IO Gleader semantics.
+- [0023](0023-consumer-controlled-deferred-replies.md) --
+  `rizer-node`'s `SpawnHandler` returns `SpawnDecision::{ Reply,
+  Defer }`. The Defer arm transfers reply responsibility to the
+  consumer via a Send + Sync `SpawnRequestHandle`; the consumer
+  calls `NodeReplyHandle::reply_spawn_request` from any thread.
+  rizer-node owns no executor; the pattern mirrors the existing
+  `reply_gen_call` shape. `SystemMessageHandler` / `GlobalHandler`
+  stay synchronous (protocol-level reasons).
 
 ## Format
 

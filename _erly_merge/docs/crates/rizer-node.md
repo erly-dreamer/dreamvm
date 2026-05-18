@@ -556,6 +556,14 @@ impl Node {
         reply: Term,
     ) -> Result<(), NodeError>;
 
+    // -- Clonable reply side-handle --
+    /// Return a `Clone + Send + Sync` reply handle. Used by
+    /// consumers that take ownership of a SPAWN_REQUEST reply via
+    /// `SpawnDecision::Defer(_)` and need to dispatch the eventual
+    /// `reply_spawn_request` call from a worker thread or async
+    /// task without holding `&mut Node`. See ADR 0023.
+    pub fn reply_handle(&self) -> NodeReplyHandle;
+
     // -- Links + monitors --
     pub fn link(&mut self, from: Pid, to: LinkTarget) -> Result<(), NodeError>;
     pub fn unlink(&mut self, from: Pid, to: LinkTarget) -> Result<(), NodeError>;
@@ -677,6 +685,14 @@ pub enum NodeEvent {
     PeerDisconnected { node: NodeName, reason: NodeDownReason },
     InboundHandshakeFailed { peer: Option<NodeName>, error: String },
     SpawnRequest { from: Pid, ref_: Reference, mfa: SpawnMfa, opts: SpawnOpts },
+    /// `SpawnHandler::handle` returned `SpawnDecision::Defer(_)`;
+    /// the consumer has taken reply ownership and rizer-node is
+    /// holding the SPAWN_REQUEST slot open until
+    /// `NodeReplyHandle::reply_spawn_request` arrives. The
+    /// `fingerprint` is the handle's debug-string identity (peer
+    /// node name + request ref); use it to correlate against the
+    /// eventual reply or against a leaked-handle audit.
+    SpawnRequestDeferred { from: Pid, ref_: Reference, fingerprint: String },
     NetKernelQuery { from: NodeName, query: NetKernelQueryKind },
     GlobalProtocol { phase: GlobalPhase, from: NodeName },
     /// A `Backpressure` policy crossed its `high_water` and
@@ -775,7 +791,14 @@ pub struct SpawnOpts {
 }
 
 pub trait SpawnHandler: Send + Sync {
-    fn handle(&self, request: SpawnRequest) -> SpawnResponse;
+    /// Decide what to do with the incoming SPAWN_REQUEST. Return
+    /// `SpawnDecision::Reply(_)` for an immediate answer from the
+    /// poll-thread context, or `SpawnDecision::Defer(handle)` to
+    /// take ownership of the reply and dispatch it later via
+    /// `NodeReplyHandle::reply_spawn_request` from any thread.
+    /// See ADR 0023 for the rationale (consumer-controlled
+    /// concurrency; rizer-node owns no executor).
+    fn handle(&self, request: SpawnRequest) -> SpawnDecision;
 }
 
 pub struct SpawnRequest {
@@ -785,6 +808,27 @@ pub struct SpawnRequest {
     pub args: Vec<Term>,
     pub opts: SpawnOpts,
     pub trace_token: Option<Term>,                 // SPAWN_REQUEST_TT (op 30)
+}
+
+pub enum SpawnDecision {
+    /// Reply now, from the poll-thread context. Use this for
+    /// handlers that complete quickly (the typical case: look up
+    /// a registered factory, allocate a local pid, return).
+    Reply(SpawnResponse),
+    /// Take ownership of the reply. rizer-node holds the
+    /// SPAWN_REQUEST slot open and emits
+    /// `NodeEvent::SpawnRequestDeferred { fingerprint }` so the
+    /// consumer can observe the slot is held. The consumer
+    /// eventually calls
+    /// `NodeReplyHandle::reply_spawn_request(handle, response)`;
+    /// if the consumer drops the handle without replying, the
+    /// slot leaks until the underlying dist connection drops
+    /// (the peer's SPAWN_REPLY arrives as part of the channel
+    /// teardown, not from us). A configurable
+    /// `NodeConfig::spawn_defer_timeout` is deferred per ADR
+    /// 0023's "open implementation question" until a consumer
+    /// surfaces a real leak.
+    Defer(SpawnRequestHandle),
 }
 
 pub enum SpawnResponse {
@@ -806,6 +850,34 @@ pub enum SpawnResponse {
 impl SpawnResponse {
     /// `SpawnResponse::Refused { reason: atom("system_limit") }`.
     pub fn default_refused() -> SpawnResponse;
+}
+
+/// Opaque handle for a deferred SPAWN_REQUEST reply. `Send +
+/// Sync` so worker threads can hold and reply through it.
+/// Internally identifies (peer NodeName, request Reference);
+/// the debug fingerprint is exposed via
+/// `NodeEvent::SpawnRequestDeferred` for log correlation.
+pub struct SpawnRequestHandle { /* opaque */ }
+
+/// Clonable Send + Sync side-handle for enqueuing deferred
+/// replies from worker threads without holding `&mut Node`.
+/// Obtain one via `Node::reply_handle()`.
+#[derive(Clone)]
+pub struct NodeReplyHandle { /* Arc<Mutex<ReplyQueue>> */ }
+
+impl NodeReplyHandle {
+    /// Enqueue a deferred SPAWN_REPLY. The next `Node::poll`
+    /// call drains the queue and dispatches each reply through
+    /// the appropriate dist controller. Returns `ReplyError`
+    /// if the peer disconnected before the reply could be sent
+    /// (matching `Node::send`'s drop-on-disconnect semantics --
+    /// the consumer learns of the disconnect via the existing
+    /// `PeerDisconnected` event).
+    pub fn reply_spawn_request(
+        &self,
+        handle: SpawnRequestHandle,
+        response: SpawnResponse,
+    ) -> Result<(), ReplyError>;
 }
 
 /// A decoded `'$gen_call'` envelope as it arrives in a
@@ -1079,9 +1151,13 @@ single-commit buildout. The seven subsystems are:
    `dist.c:2974`). With no handler installed, every request is
    refused with the OTP-canonical atom `system_limit` (the
    atom OTP itself emits when it cannot spawn -- closest match
-   for "this node chooses not to spawn"). Handler calls are
-   synchronous from the poll loop's thread -- see Open
-   question 4 on long-running handlers.
+   for "this node chooses not to spawn"). Handler `handle` calls
+   are synchronous from the poll loop's thread; the handler
+   picks concurrency by returning either
+   `SpawnDecision::Reply(SpawnResponse)` (immediate, in-thread)
+   or `SpawnDecision::Defer(SpawnRequestHandle)` (transfer
+   reply ownership to the consumer's worker, which eventually
+   calls `NodeReplyHandle::reply_spawn_request`). See ADR 0023.
 
 7. **Acceptor loop.** Each `poll` call drains any pending TCP
    accepts from the listener, drives the inbound handshake (per
@@ -1122,7 +1198,13 @@ The drive loop (inside `poll`) wraps each handler invocation in
     the same default a no-handler-installed node uses, matching
     OTP's canonical refuse atom (`dist.c:3003`). The peer
     observes a clean refuse, identical in shape to the
-    no-handler case.
+    no-handler case. The default-refuse fallback fires
+    regardless of which `SpawnDecision` arm the panicked
+    handler was constructing: if the panic interrupted a
+    `Defer` decision before the consumer recorded the handle,
+    the orphaned handle is silently dropped (no peer-visible
+    artifact) and the refuse goes out as if the handler had
+    returned `Reply(default_refused())`.
   - **`SystemMessageHandler`.** Treated as `None` (no reply).
     The peer's `sys:get_state` / `sys:get_status` call times
     out, matching the no-handler-installed default. The peer
@@ -1932,13 +2014,20 @@ trigger for revisiting.
    node name as the key, so the consumer would need distinct
    node names per `Node`. Not in v0.1's exercised shape;
    verify if a consumer surfaces.
-4. **`SpawnHandler` concurrency semantics.** v0.1 calls the
-   handler synchronously from `poll`'s thread; a long-running
-   handler blocks the poll loop. A future `SpawnHandler`
-   variant returning a future / channel / completion handle
-   would let consumers offload to a worker pool. Trigger: a
-   consumer surfaces a workload where the synchronous
-   semantics serialise too aggressively.
+4. **`SpawnHandler` concurrency semantics.** Resolved per
+   ADR 0023. `SpawnHandler::handle` returns
+   `SpawnDecision::{ Reply, Defer }`; the Defer arm transfers
+   reply responsibility to the consumer via a `Send + Sync`
+   `SpawnRequestHandle`, and `NodeReplyHandle::reply_spawn_request`
+   enqueues the deferred reply from any thread. rizer-node owns
+   no executor. `SystemMessageHandler` and `GlobalHandler` stay
+   synchronous (the `sys:` timeout and the `global` phase-
+   sequencing rule them out, respectively); the same handle
+   pattern extends to them if a consumer ever surfaces a real
+   need. Configurable `spawn_defer_timeout` is the one
+   sub-question still open -- left to v0.2 per ADR 0023's
+   "open implementation question" until a consumer surfaces a
+   real handle-leak case.
 5. **Exposing the dist controller pid.** Mode C peers expect
    a registered pid for the controller; we synthesise one
    internally and the consumer cannot see it. A future
