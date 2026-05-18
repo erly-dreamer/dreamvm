@@ -159,20 +159,26 @@ detailed in `docs/design/02-roadmap.md` "First steps" section.
 
 ## Recent discoveries
 
-- **`rizer-erldist-tls-blocking` realotp post-TLS dist handshake
-  fails against real OTP 28.** Dropping `#[ignore]` after switching
-  the test to inline EPMD polling surfaced an UnexpectedEof from
-  rustls during the dist handshake -- OTP closes the TCP without
-  `close_notify` after TLS completes. TLS layer is fine (`openssl
-  s_client` succeeds against the same node with the committed
-  fixtures). The plaintext sibling's polling fix landed and the
-  test passes in 0.27 s; the TLS gate stays on with a now-honest
-  rationale until the post-TLS bug is fixed. Suspect candidates:
-  dist-handshake send/poll ordering over rustls (writes not
-  flushing before OTP's read deadline), or a mandatory-flag
-  mismatch between `DFlags::default()` and what `inet_tls_dist`
-  expects. Treated as its own chunk; addressed before plan *Now*
-  moves on.
+- **Both realotp tests intermittently fail under rapid back-to-back
+  local invocation.** With 2s spacing between runs the plaintext
+  and TLS realotp pass deterministically; with no spacing roughly
+  1-2 of every 5 runs fail with `pending_id became Unknown` (the
+  `Connection` emits `DistEvent::Closed` mid-RPC, before the reply
+  arrives, and `rpc::on_event` drains pending state). `just
+  preflight` passes reliably because it runs each test once. The
+  underlying race likely lives in OTP's `rex`/`net_kernel` startup
+  ordering: EPMD registration completes before `rex` is fully
+  ready to receive a `RegSend`, so an unlucky-timing initiator
+  hands off bytes to a peer that immediately closes. The plaintext
+  realotp shows the same pattern, which rules out anything
+  TLS-specific. The harness primitives that retired this class of
+  flake at higher tiers (`Session::probe`, `wait_for_registered_name`,
+  `retry_until_threshold`) cannot be reused here -- both crates
+  sit below `rizer-otp-harness` in the layer graph. Two options:
+  inline a `rex`-readiness probe analogous to `Session::probe`,
+  or extract a `rizer-otp-harness-core` at a layer the foundation
+  crates can dev-depend on. Not addressed yet; the failures do
+  not surface under normal CI workloads.
 
 ## Eventually
 
