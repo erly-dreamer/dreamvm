@@ -1,0 +1,641 @@
+//! Structural-equivalence canonicalisation for [`Module`] values.
+//!
+//! See [`for_equivalence`] for the public entry point.
+
+use crate::anno::Anno;
+use crate::expr::{
+    BinElement, Clause, Expr, MapEntry, MapTypeEntry, Qualifier, ReceiveAfter, RecordFieldInit,
+};
+use crate::form::{Form, FunctionType, Module, RecordFieldDecl};
+use crate::type_expr::{FunctionTypeShape, TypeConstraint, TypeExpr};
+
+/// Canonicalise a [`Module`] for structural-equivalence comparison.
+///
+/// Per the round-trip contract in [`print_module`]'s doc comment:
+/// the printed source, recompiled through OTP, yields a form list
+/// equivalent to the original under the equivalence relation defined
+/// in `docs/crates/rizer-erl-ast.md` (anno-erased AST with literal
+/// canonicalisation; parenthesisation differences ignored).
+///
+/// This function applies three normalisations so two [`Module`]
+/// values compared via [`PartialEq`] after both have been passed
+/// through `for_equivalence` are equivalent under that contract:
+///
+/// - **Anno erasure.** Every [`Anno`] is replaced with
+///   [`Anno::default()`].  The pretty-printer emits no line numbers
+///   and OTP assigns its own on recompile; line values differ but
+///   carry no semantic content.
+/// - **Literal canonicalisation.** `Cons` chains of non-negative
+///   `Integer` codepoints terminated by `Nil` are collapsed to
+///   [`Expr::String`].  The printer emits non-ASCII `Expr::String`
+///   as `[C1, C2, ...]` which OTP stores as a Cons chain; canonical
+///   form is `Expr::String` so both sides unify.
+/// - **File-form stripping.** [`Form::File`] entries are removed
+///   entirely.  They carry source-provenance metadata that
+///   legitimately diverges depending on compile context (tempfile
+///   vs installed source vs in-memory) and never affects semantics.
+///
+/// Returns the canonicalised `Module` by value.
+///
+/// [`print_module`]: crate::print_module
+pub fn for_equivalence(mut module: Module) -> Module {
+    // Filter out Form::File before normalising.  The probe writes source to a
+    // tmp .erl file, so OTP injects a synthetic File form pointing at the tmp
+    // path.  Any -file directives present in the printed source are re-emitted
+    // after that injected form.  The original module has only the source's own
+    // File forms.  Since the File form is source-provenance metadata rather
+    // than semantic content, stripping all File forms from both sides is the
+    // cleanest comparison surface.
+    module.forms = module
+        .forms
+        .into_iter()
+        .filter(|f| !matches!(f, Form::File { .. }))
+        .map(normalise_form)
+        .collect();
+    module
+}
+
+fn normalise_form(form: Form) -> Form {
+    match form {
+        Form::Module { name, .. } => Form::Module {
+            name,
+            anno: Anno::default(),
+        },
+        Form::Export { entries, .. } => Form::Export {
+            entries,
+            anno: Anno::default(),
+        },
+        Form::Import {
+            module, entries, ..
+        } => Form::Import {
+            module,
+            entries,
+            anno: Anno::default(),
+        },
+        // Form::File is filtered out by for_equivalence before this function
+        // is called; this arm is a passthrough for exhaustiveness only.
+        Form::File { path, line, .. } => Form::File {
+            path,
+            line,
+            anno: Anno::default(),
+        },
+        Form::Behaviour {
+            name,
+            attribute_atom,
+            ..
+        } => Form::Behaviour {
+            name,
+            attribute_atom,
+            anno: Anno::default(),
+        },
+        Form::Compile { options, .. } => Form::Compile {
+            options,
+            anno: Anno::default(),
+        },
+        Form::Record { name, fields, .. } => Form::Record {
+            name,
+            fields: fields
+                .into_iter()
+                .map(normalise_record_field_decl)
+                .collect(),
+            anno: Anno::default(),
+        },
+        Form::NativeRecord { name, fields, .. } => Form::NativeRecord {
+            name,
+            fields: fields
+                .into_iter()
+                .map(normalise_record_field_decl)
+                .collect(),
+            anno: Anno::default(),
+        },
+        Form::Type {
+            kind,
+            name,
+            params,
+            body,
+            ..
+        } => Form::Type {
+            kind,
+            name,
+            params,
+            body: normalise_type_expr(body),
+            anno: Anno::default(),
+        },
+        Form::Spec {
+            target,
+            name,
+            arity,
+            clauses,
+            ..
+        } => Form::Spec {
+            target,
+            name,
+            arity,
+            clauses: clauses.into_iter().map(normalise_function_type).collect(),
+            anno: Anno::default(),
+        },
+        Form::Function {
+            name,
+            arity,
+            clauses,
+            ..
+        } => Form::Function {
+            name,
+            arity,
+            clauses: clauses.into_iter().map(normalise_clause).collect(),
+            anno: Anno::default(),
+        },
+        Form::WildAttribute { name, value, .. } => Form::WildAttribute {
+            name,
+            value,
+            anno: Anno::default(),
+        },
+        Form::Eof { .. } => Form::Eof {
+            anno: Anno::default(),
+        },
+    }
+}
+
+fn normalise_record_field_decl(f: RecordFieldDecl) -> RecordFieldDecl {
+    RecordFieldDecl {
+        name: f.name,
+        default: f.default.map(normalise_record_field_init),
+        field_type: f.field_type.map(normalise_type_expr),
+        anno: Anno::default(),
+    }
+}
+
+fn normalise_record_field_init(init: RecordFieldInit) -> RecordFieldInit {
+    RecordFieldInit {
+        name: init.name,
+        value: normalise_expr(init.value),
+        anno: Anno::default(),
+    }
+}
+
+fn normalise_function_type(ft: FunctionType) -> FunctionType {
+    FunctionType {
+        args: ft.args.into_iter().map(normalise_type_expr).collect(),
+        result: normalise_type_expr(ft.result),
+        constraints: ft
+            .constraints
+            .into_iter()
+            .map(normalise_type_constraint)
+            .collect(),
+        anno: Anno::default(),
+    }
+}
+
+fn normalise_type_constraint(c: TypeConstraint) -> TypeConstraint {
+    TypeConstraint {
+        name: c.name,
+        args: c.args.into_iter().map(normalise_type_expr).collect(),
+        anno: Anno::default(),
+    }
+}
+
+fn normalise_type_expr(te: TypeExpr) -> TypeExpr {
+    match te {
+        TypeExpr::Var { name, .. } => TypeExpr::Var {
+            name,
+            anno: Anno::default(),
+        },
+        TypeExpr::Atom { value, .. } => TypeExpr::Atom {
+            value,
+            anno: Anno::default(),
+        },
+        TypeExpr::Integer { value, .. } => TypeExpr::Integer {
+            value,
+            anno: Anno::default(),
+        },
+        TypeExpr::Char { value, .. } => TypeExpr::Char {
+            value,
+            anno: Anno::default(),
+        },
+        TypeExpr::BigInteger { value, .. } => TypeExpr::BigInteger {
+            value,
+            anno: Anno::default(),
+        },
+        TypeExpr::Range { low, high, .. } => TypeExpr::Range {
+            low: Box::new(normalise_type_expr(*low)),
+            high: Box::new(normalise_type_expr(*high)),
+            anno: Anno::default(),
+        },
+        TypeExpr::Binary {
+            base_size, unit, ..
+        } => TypeExpr::Binary {
+            base_size: Box::new(normalise_type_expr(*base_size)),
+            unit: Box::new(normalise_type_expr(*unit)),
+            anno: Anno::default(),
+        },
+        TypeExpr::Union { variants, .. } => TypeExpr::Union {
+            variants: variants.into_iter().map(normalise_type_expr).collect(),
+            anno: Anno::default(),
+        },
+        TypeExpr::Annotated { name, body, .. } => TypeExpr::Annotated {
+            name,
+            body: Box::new(normalise_type_expr(*body)),
+            anno: Anno::default(),
+        },
+        TypeExpr::Tuple { elements, .. } => TypeExpr::Tuple {
+            elements: elements.into_iter().map(normalise_type_expr).collect(),
+            anno: Anno::default(),
+        },
+        TypeExpr::Map { entries, .. } => TypeExpr::Map {
+            entries: entries.into_iter().map(normalise_map_type_entry).collect(),
+            anno: Anno::default(),
+        },
+        TypeExpr::Record {
+            name,
+            field_overrides,
+            ..
+        } => TypeExpr::Record {
+            name,
+            field_overrides: field_overrides
+                .into_iter()
+                .map(normalise_map_type_entry)
+                .collect(),
+            anno: Anno::default(),
+        },
+        TypeExpr::List {
+            element, list_kind, ..
+        } => TypeExpr::List {
+            element: Box::new(normalise_type_expr(*element)),
+            list_kind,
+            anno: Anno::default(),
+        },
+        TypeExpr::Call {
+            module, name, args, ..
+        } => TypeExpr::Call {
+            module,
+            name,
+            args: args.into_iter().map(normalise_type_expr).collect(),
+            anno: Anno::default(),
+        },
+        TypeExpr::Fun { spec, .. } => TypeExpr::Fun {
+            spec: match spec {
+                FunctionTypeShape::Any => FunctionTypeShape::Any,
+                FunctionTypeShape::AnyArity { result } => FunctionTypeShape::AnyArity {
+                    result: Box::new(normalise_type_expr(*result)),
+                },
+                FunctionTypeShape::Fixed { args, result } => FunctionTypeShape::Fixed {
+                    args: args.into_iter().map(normalise_type_expr).collect(),
+                    result: Box::new(normalise_type_expr(*result)),
+                },
+            },
+            anno: Anno::default(),
+        },
+    }
+}
+
+fn normalise_map_type_entry(e: MapTypeEntry) -> MapTypeEntry {
+    MapTypeEntry {
+        kind: e.kind,
+        key: normalise_type_expr(e.key),
+        value: normalise_type_expr(e.value),
+        anno: Anno::default(),
+    }
+}
+
+fn normalise_clause(c: Clause) -> Clause {
+    Clause {
+        patterns: c.patterns.into_iter().map(normalise_expr).collect(),
+        guards: c
+            .guards
+            .into_iter()
+            .map(|g| g.into_iter().map(normalise_expr).collect())
+            .collect(),
+        body: c.body.into_iter().map(normalise_expr).collect(),
+        anno: Anno::default(),
+    }
+}
+
+fn normalise_map_entry(e: MapEntry) -> MapEntry {
+    MapEntry {
+        kind: e.kind,
+        key: normalise_expr(e.key),
+        value: normalise_expr(e.value),
+        anno: Anno::default(),
+    }
+}
+
+fn normalise_bin_element(el: BinElement) -> BinElement {
+    BinElement {
+        value: Box::new(normalise_expr(*el.value)),
+        size: el.size.map(|s| Box::new(normalise_expr(*s))),
+        type_specs: el.type_specs,
+        anno: Anno::default(),
+    }
+}
+
+fn normalise_receive_after(ra: ReceiveAfter) -> ReceiveAfter {
+    ReceiveAfter {
+        timeout: Box::new(normalise_expr(*ra.timeout)),
+        body: ra.body.into_iter().map(normalise_expr).collect(),
+        anno: Anno::default(),
+    }
+}
+
+fn normalise_qualifier(q: Qualifier) -> Qualifier {
+    match q {
+        Qualifier::Generate {
+            strict,
+            pattern,
+            expr,
+            ..
+        } => Qualifier::Generate {
+            strict,
+            pattern: Box::new(normalise_expr(*pattern)),
+            expr: Box::new(normalise_expr(*expr)),
+            anno: Anno::default(),
+        },
+        Qualifier::BinGenerate {
+            strict,
+            pattern,
+            expr,
+            ..
+        } => Qualifier::BinGenerate {
+            strict,
+            pattern: Box::new(normalise_expr(*pattern)),
+            expr: Box::new(normalise_expr(*expr)),
+            anno: Anno::default(),
+        },
+        Qualifier::MapGenerate {
+            strict,
+            key_pattern,
+            value_pattern,
+            expr,
+            ..
+        } => Qualifier::MapGenerate {
+            strict,
+            key_pattern: Box::new(normalise_expr(*key_pattern)),
+            value_pattern: Box::new(normalise_expr(*value_pattern)),
+            expr: Box::new(normalise_expr(*expr)),
+            anno: Anno::default(),
+        },
+        Qualifier::Zip { qualifiers, .. } => Qualifier::Zip {
+            qualifiers: qualifiers.into_iter().map(normalise_qualifier).collect(),
+            anno: Anno::default(),
+        },
+        Qualifier::Filter { expr, .. } => Qualifier::Filter {
+            expr: Box::new(normalise_expr(*expr)),
+            anno: Anno::default(),
+        },
+    }
+}
+
+/// Normalise an expression: erase annos and canonicalise literals.
+///
+/// Literal canonicalisation: Cons chains of Integer codepoints terminated
+/// by Nil are collapsed to Expr::String.  This handles non-ASCII strings
+/// that the printer emits as `[C1, C2, ...]` which OTP recompiles to Cons
+/// chains (see print.rs::print_string for the inverse direction).
+fn normalise_expr(expr: Expr) -> Expr {
+    // First, attempt cons-chain -> string canonicalisation before
+    // recursing, so we can consume the box chain cleanly.
+    if let Some(codepoints) = try_cons_to_string(&expr) {
+        return Expr::String {
+            value: codepoints,
+            anno: Anno::default(),
+        };
+    }
+
+    match expr {
+        Expr::Atom { value, .. } => Expr::Atom {
+            value,
+            anno: Anno::default(),
+        },
+        Expr::Integer { value, .. } => Expr::Integer {
+            value,
+            anno: Anno::default(),
+        },
+        Expr::BigInteger { value, .. } => Expr::BigInteger {
+            value,
+            anno: Anno::default(),
+        },
+        Expr::Float { value, .. } => Expr::Float {
+            value,
+            anno: Anno::default(),
+        },
+        Expr::Char { value, .. } => Expr::Char {
+            value,
+            anno: Anno::default(),
+        },
+        Expr::String { value, .. } => Expr::String {
+            value,
+            anno: Anno::default(),
+        },
+        Expr::Var { name, .. } => Expr::Var {
+            name,
+            anno: Anno::default(),
+        },
+        Expr::Match { pattern, expr, .. } => Expr::Match {
+            pattern: Box::new(normalise_expr(*pattern)),
+            expr: Box::new(normalise_expr(*expr)),
+            anno: Anno::default(),
+        },
+        Expr::Nil { .. } => Expr::Nil {
+            anno: Anno::default(),
+        },
+        Expr::Tuple { elements, .. } => Expr::Tuple {
+            elements: elements.into_iter().map(normalise_expr).collect(),
+            anno: Anno::default(),
+        },
+        // Cons that was NOT a pure-integer-list (already handled above).
+        Expr::Cons { head, tail, .. } => Expr::Cons {
+            head: Box::new(normalise_expr(*head)),
+            tail: Box::new(normalise_expr(*tail)),
+            anno: Anno::default(),
+        },
+        Expr::Map { entries, .. } => Expr::Map {
+            entries: entries.into_iter().map(normalise_map_entry).collect(),
+            anno: Anno::default(),
+        },
+        Expr::MapUpdate { base, entries, .. } => Expr::MapUpdate {
+            base: Box::new(normalise_expr(*base)),
+            entries: entries.into_iter().map(normalise_map_entry).collect(),
+            anno: Anno::default(),
+        },
+        Expr::Bin { elements, .. } => Expr::Bin {
+            elements: elements.into_iter().map(normalise_bin_element).collect(),
+            anno: Anno::default(),
+        },
+        Expr::Record {
+            base, name, fields, ..
+        } => Expr::Record {
+            base: base.map(|b| Box::new(normalise_expr(*b))),
+            name,
+            fields: fields
+                .into_iter()
+                .map(normalise_record_field_init)
+                .collect(),
+            anno: Anno::default(),
+        },
+        Expr::RecordFieldAccess {
+            base, name, field, ..
+        } => Expr::RecordFieldAccess {
+            base: Box::new(normalise_expr(*base)),
+            name,
+            field,
+            anno: Anno::default(),
+        },
+        Expr::RecordIndex { name, field, .. } => Expr::RecordIndex {
+            name,
+            field,
+            anno: Anno::default(),
+        },
+        Expr::BinOp {
+            op, left, right, ..
+        } => Expr::BinOp {
+            op,
+            left: Box::new(normalise_expr(*left)),
+            right: Box::new(normalise_expr(*right)),
+            anno: Anno::default(),
+        },
+        Expr::UnaryOp { op, operand, .. } => Expr::UnaryOp {
+            op,
+            operand: Box::new(normalise_expr(*operand)),
+            anno: Anno::default(),
+        },
+        Expr::Call { callee, args, .. } => Expr::Call {
+            callee: Box::new(normalise_expr(*callee)),
+            args: args.into_iter().map(normalise_expr).collect(),
+            anno: Anno::default(),
+        },
+        Expr::Remote {
+            module, function, ..
+        } => Expr::Remote {
+            module: Box::new(normalise_expr(*module)),
+            function: Box::new(normalise_expr(*function)),
+            anno: Anno::default(),
+        },
+        Expr::LocalFun {
+            module,
+            name,
+            arity,
+            ..
+        } => Expr::LocalFun {
+            module: module.map(|m| Box::new(normalise_expr(*m))),
+            name: Box::new(normalise_expr(*name)),
+            arity: Box::new(normalise_expr(*arity)),
+            anno: Anno::default(),
+        },
+        Expr::LambdaFun { clauses, .. } => Expr::LambdaFun {
+            clauses: clauses.into_iter().map(normalise_clause).collect(),
+            anno: Anno::default(),
+        },
+        Expr::NamedFun { name, clauses, .. } => Expr::NamedFun {
+            name,
+            clauses: clauses.into_iter().map(normalise_clause).collect(),
+            anno: Anno::default(),
+        },
+        Expr::Case {
+            subject, clauses, ..
+        } => Expr::Case {
+            subject: Box::new(normalise_expr(*subject)),
+            clauses: clauses.into_iter().map(normalise_clause).collect(),
+            anno: Anno::default(),
+        },
+        Expr::If { clauses, .. } => Expr::If {
+            clauses: clauses.into_iter().map(normalise_clause).collect(),
+            anno: Anno::default(),
+        },
+        Expr::Receive {
+            clauses,
+            after_clause,
+            ..
+        } => Expr::Receive {
+            clauses: clauses.into_iter().map(normalise_clause).collect(),
+            after_clause: after_clause.map(normalise_receive_after),
+            anno: Anno::default(),
+        },
+        Expr::Try {
+            body,
+            of_clauses,
+            catch_clauses,
+            after_body,
+            ..
+        } => Expr::Try {
+            body: body.into_iter().map(normalise_expr).collect(),
+            of_clauses: of_clauses.into_iter().map(normalise_clause).collect(),
+            catch_clauses: catch_clauses.into_iter().map(normalise_clause).collect(),
+            after_body: after_body.into_iter().map(normalise_expr).collect(),
+            anno: Anno::default(),
+        },
+        Expr::Catch { expr, .. } => Expr::Catch {
+            expr: Box::new(normalise_expr(*expr)),
+            anno: Anno::default(),
+        },
+        Expr::Block { body, .. } => Expr::Block {
+            body: body.into_iter().map(normalise_expr).collect(),
+            anno: Anno::default(),
+        },
+        Expr::Maybe {
+            body, else_clauses, ..
+        } => Expr::Maybe {
+            body: body.into_iter().map(normalise_expr).collect(),
+            else_clauses: else_clauses.into_iter().map(normalise_clause).collect(),
+            anno: Anno::default(),
+        },
+        Expr::MaybeMatch { pattern, expr, .. } => Expr::MaybeMatch {
+            pattern: Box::new(normalise_expr(*pattern)),
+            expr: Box::new(normalise_expr(*expr)),
+            anno: Anno::default(),
+        },
+        Expr::Lc {
+            elements,
+            qualifiers,
+            ..
+        } => Expr::Lc {
+            elements: elements.into_iter().map(normalise_expr).collect(),
+            qualifiers: qualifiers.into_iter().map(normalise_qualifier).collect(),
+            anno: Anno::default(),
+        },
+        Expr::Bc {
+            element,
+            qualifiers,
+            ..
+        } => Expr::Bc {
+            element: Box::new(normalise_expr(*element)),
+            qualifiers: qualifiers.into_iter().map(normalise_qualifier).collect(),
+            anno: Anno::default(),
+        },
+        Expr::Mc {
+            entries,
+            qualifiers,
+            ..
+        } => Expr::Mc {
+            entries: entries.into_iter().map(normalise_map_entry).collect(),
+            qualifiers: qualifiers.into_iter().map(normalise_qualifier).collect(),
+            anno: Anno::default(),
+        },
+    }
+}
+
+/// Attempt to flatten a Cons chain of Integer codepoints terminated by Nil
+/// into a Vec<u32>.  Returns None if the chain contains any non-Integer head
+/// or a non-Nil improper tail.
+///
+/// This is the inverse of print.rs::print_integer_list: the printer emits
+/// non-ASCII Expr::String as `[C1, C2, ...]`, which OTP stores as a Cons
+/// chain in the absform.  Normalising Cons->String lets both sides compare
+/// equal after anno erasure.
+fn try_cons_to_string(expr: &Expr) -> Option<Vec<u32>> {
+    let mut codepoints = Vec::new();
+    let mut current = expr;
+    loop {
+        match current {
+            Expr::Cons { head, tail, .. } => {
+                match head.as_ref() {
+                    Expr::Integer { value, .. } if *value >= 0 && *value <= u32::MAX as i64 => {
+                        codepoints.push(*value as u32);
+                    }
+                    _ => return None,
+                }
+                current = tail.as_ref();
+            }
+            Expr::Nil { .. } => return Some(codepoints),
+            _ => return None,
+        }
+    }
+}

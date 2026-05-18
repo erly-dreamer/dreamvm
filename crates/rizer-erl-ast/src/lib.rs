@@ -26,6 +26,7 @@
 
 mod anno;
 mod decode_helpers;
+mod equivalence;
 mod error;
 mod expr;
 mod form;
@@ -36,6 +37,7 @@ mod print;
 mod type_expr;
 
 pub use anno::{Anno, AnnoError, EndLocation};
+pub use equivalence::for_equivalence;
 pub use error::{ParseError, ParseMarker, TermDescription};
 pub use expr::{
     BinElement, BinOpKind, BinTypeSpec, Clause, Expr, MapEntry, MapEntryKind, MapTypeEntry,
