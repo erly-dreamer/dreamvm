@@ -725,21 +725,25 @@ impl Printer {
                 self.push("case ");
                 self.print_expr(subject);
                 self.push(" of\n");
-                for clause in clauses {
+                for (i, clause) in clauses.iter().enumerate() {
+                    if i > 0 {
+                        self.push(";\n");
+                    }
                     self.push("    ");
                     self.print_case_clause(clause);
-                    self.push_char('\n');
                 }
-                self.push("end");
+                self.push("\nend");
             }
             Expr::If { clauses, .. } => {
                 self.push("if\n");
-                for clause in clauses {
+                for (i, clause) in clauses.iter().enumerate() {
+                    if i > 0 {
+                        self.push(";\n");
+                    }
                     self.push("    ");
                     self.print_if_clause(clause);
-                    self.push_char('\n');
                 }
-                self.push("end");
+                self.push("\nend");
             }
             Expr::Receive {
                 clauses,
@@ -747,12 +751,17 @@ impl Printer {
                 ..
             } => {
                 self.push("receive\n");
-                for clause in clauses {
+                for (i, clause) in clauses.iter().enumerate() {
+                    if i > 0 {
+                        self.push(";\n");
+                    }
                     self.push("    ");
                     self.print_case_clause(clause);
-                    self.push_char('\n');
                 }
                 if let Some(after) = after_clause {
+                    if !clauses.is_empty() {
+                        self.push_char('\n');
+                    }
                     self.print_receive_after(after);
                 }
                 self.push("end");
@@ -768,18 +777,22 @@ impl Printer {
                 self.print_body(body);
                 if !of_clauses.is_empty() {
                     self.push("\nof\n");
-                    for clause in of_clauses {
+                    for (i, clause) in of_clauses.iter().enumerate() {
+                        if i > 0 {
+                            self.push(";\n");
+                        }
                         self.push("    ");
                         self.print_case_clause(clause);
-                        self.push_char('\n');
                     }
                 }
                 if !catch_clauses.is_empty() {
                     self.push("\ncatch\n");
-                    for clause in catch_clauses {
+                    for (i, clause) in catch_clauses.iter().enumerate() {
+                        if i > 0 {
+                            self.push(";\n");
+                        }
                         self.push("    ");
                         self.print_catch_clause(clause);
-                        self.push_char('\n');
                     }
                 }
                 if !after_body.is_empty() {
@@ -804,10 +817,12 @@ impl Printer {
                 self.print_body(body);
                 if !else_clauses.is_empty() {
                     self.push("\nelse\n");
-                    for clause in else_clauses {
+                    for (i, clause) in else_clauses.iter().enumerate() {
+                        if i > 0 {
+                            self.push(";\n");
+                        }
                         self.push("    ");
                         self.print_case_clause(clause);
-                        self.push_char('\n');
                     }
                 }
                 self.push("\nend");
@@ -957,8 +972,23 @@ impl Printer {
     }
 
     fn print_if_clause(&mut self, clause: &Clause) {
-        // `if` clauses have no patterns, only guards.
-        self.print_guard_seq(&clause.guards);
+        // `if` clauses have no patterns. The guards ARE the condition --
+        // no `when` keyword, just the guard sequence directly.
+        // Each `;`-separated alternative is joined with `;` (already handled
+        // by the caller's semicolons between clauses).
+        // Within a single `if` clause, multiple guards are separated by `;`
+        // and tests within a guard by `,`.
+        for (i, guard_group) in clause.guards.iter().enumerate() {
+            if i > 0 {
+                self.push("; ");
+            }
+            for (j, test) in guard_group.iter().enumerate() {
+                if j > 0 {
+                    self.push(", ");
+                }
+                self.print_expr(test);
+            }
+        }
         self.push(" ->\n        ");
         self.print_body(&clause.body);
     }

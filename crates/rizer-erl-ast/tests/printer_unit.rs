@@ -1084,6 +1084,98 @@ fn print_expr_if() {
     let out = print_form(&form);
     assert!(out.contains("if"), "got: {out}");
     assert!(out.contains("end"), "got: {out}");
+    // `if` clauses are the guard itself; no `when` keyword.
+    assert!(!out.contains("when"), "spurious `when` in if clause: {out}");
+}
+
+#[test]
+fn print_expr_case_multiclause_uses_semicolon_separator() {
+    // Round-trip-through-OTP contract requires `;` between case clauses,
+    // not `,` or a bare newline. A missing separator caused OTP's
+    // `erl_parse` to reject the printed source on multi-clause cases
+    // before this assertion was added.
+    let form = Form::Function {
+        name: a("f"),
+        arity: 1,
+        clauses: vec![fn_clause(
+            vec![var_expr("X")],
+            vec![Expr::Case {
+                subject: Box::new(var_expr("X")),
+                clauses: vec![
+                    Clause {
+                        patterns: vec![int_expr(0)],
+                        guards: vec![],
+                        body: vec![atom_expr("zero")],
+                        anno: anno(),
+                    },
+                    Clause {
+                        patterns: vec![int_expr(1)],
+                        guards: vec![],
+                        body: vec![atom_expr("one")],
+                        anno: anno(),
+                    },
+                    Clause {
+                        patterns: vec![var_expr("_")],
+                        guards: vec![],
+                        body: vec![atom_expr("other")],
+                        anno: anno(),
+                    },
+                ],
+                anno: anno(),
+            }],
+        )],
+        anno: anno(),
+    };
+    let out = print_form(&form);
+    // Two `;` separators between three clauses; the final clause has no
+    // trailing `;` (OTP rejects a dangling separator before `end`).
+    let semi_count = out.matches(";\n").count();
+    assert_eq!(semi_count, 2, "expected 2 `;` separators, got: {out}");
+    assert!(!out.contains(";\nend"), "trailing `;` before end: {out}");
+}
+
+#[test]
+fn print_expr_if_multiclause_uses_semicolon_separator() {
+    let form = Form::Function {
+        name: a("f"),
+        arity: 1,
+        clauses: vec![fn_clause(
+            vec![var_expr("X")],
+            vec![Expr::If {
+                clauses: vec![
+                    Clause {
+                        patterns: vec![],
+                        guards: vec![vec![Expr::BinOp {
+                            op: rizer_erl_ast::BinOpKind::Gt,
+                            left: Box::new(var_expr("X")),
+                            right: Box::new(int_expr(0)),
+                            anno: anno(),
+                        }]],
+                        body: vec![atom_expr("pos")],
+                        anno: anno(),
+                    },
+                    Clause {
+                        patterns: vec![],
+                        guards: vec![vec![atom_expr("true")]],
+                        body: vec![atom_expr("nonpos")],
+                        anno: anno(),
+                    },
+                ],
+                anno: anno(),
+            }],
+        )],
+        anno: anno(),
+    };
+    let out = print_form(&form);
+    let semi_count = out.matches(";\n").count();
+    assert_eq!(
+        semi_count, 1,
+        "expected 1 `;` between if clauses, got: {out}"
+    );
+    assert!(
+        !out.contains("when"),
+        "spurious `when` in if clauses: {out}"
+    );
 }
 
 #[test]
