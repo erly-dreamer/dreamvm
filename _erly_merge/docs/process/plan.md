@@ -36,68 +36,65 @@ See `loop.md` for how to update this file.
 
 **Wave 4: `rizer-node` Mode B (hidden) + Mode C (visible).** The
 heaviest single foundation-buildout piece; benefits from Wave 3
-landing first. See `docs/crates/rizer-node.md` for scope. Open
-question on `rizer-node` Mode C concurrency model when
-`SpawnHandler` is long-running (dedicated executor / per-peer task /
-block read loop) is captured in *Open questions* below; resolve as
-part of the buildout.
+landing first. See `docs/crates/rizer-node.md` for scope. Concurrency
+question resolved by ADR 0023: `SpawnHandler::handle` returns
+`SpawnDecision::{ Reply, Defer }`; the Defer arm hands a
+`SpawnRequestHandle` to the consumer who later calls
+`NodeReplyHandle::reply_spawn_request` from any thread. rizer-node
+owns no executor. Start the pending-replies queue as
+`Mutex<VecDeque>`; no `crossbeam` dep until a shutdown-correctness
+problem actually surfaces.
+
+Scope-doc-relative buildout-time decisions still open: the
+`Mailbox` overflow-policy semantics under sustained back-pressure
+(named in scope doc), the pending-replies queue shape choice
+above, and the `spawn_defer_timeout` knob (deferred per ADR 0023
+until a real consumer-handle leak surfaces).
 
 ## Last completed
 
-**`rizer-erl-rewrite` v0.1.** AST-rewriter framework over
-`rizer_erl_ast::Module`. Four passes (`DesugarBooleanOps`,
-`RenumberForBranches`, `Instrument`, `Uninstrument`) plus a `Pass`
-trait, `run_passes` runner, `BranchMap` side output, and a typed
-`RewriteError`. Sans-io per ADR 0002; identity types via
-`rizer_symbols::FunctionRef` per ADR 0004; layer 3 in xtask
-`layer_map`.
+**Post-Wave-3 polish.** Three commits closed gaps the rewriter
+buildout surfaced or left adjacent:
 
-Desugar follows `sys_coverage.erl::bool_switch/5`: three-arm
-`case` rewrite with the `erlang:error({badarg, X})` catch-all
-flagged `generated=true` on the synthetic clause's anno; aux-var
-collision avoidance over the module-wide variable set mirrors
-`sys_coverage.erl::aux_var/2`; guard positions are skipped (and
-left intact at every nested clause depth, not just top-level
-function clauses). Renumber emits only `BranchLabel::Clause` at
-v0.1 -- the canonical pipeline runs desugar first, and the
-deferred-with-rationale boolean-op / GuardArm variants will land
-with the consumer that drives them rather than as unexercised
-scaffolding. Instrument carries `CounterAdd` (modern OTP cover
-shape: `counters:add(Cref, Idx, 1)`) and `Custom(CustomBumpArgs)`
-templates; both produce calls discarded for their side effect.
-Uninstrument removes calls structurally by callee atoms;
-round-trips with Instrument when the original module did not call
-the bump M:F.
+- `test(rizer-erl-ast)`: round-trip-through-OTP property test
+  (`crates/rizer-erl-ast/tests/round_trip_realotp.rs`,
+  `#[ignore]`-gated). For each committed `.beam` fixture, parse to
+  `Module`, pretty-print via `print_module`, feed the source
+  through `crates/xtask/oracles/erl-ast/round_trip_probe.erl`,
+  extract the recompiled `abstract_code`, and assert structural
+  equivalence under anno-erased + literal-canonicalisation
+  (`Cons`-chain to `Expr::String`) + `Form::File` stripping on
+  both sides (the probe injects a synthetic File form pointing at
+  the compile tmpfile). 7 fixtures pass; no printer divergences
+  surfaced.
+- `test(rizer-erl-rewrite)`: BranchMap completeness invariant
+  property (`tests/property.rs` Property 4, 8 tests). Independent
+  counter walks the Module via the public API, never calling the
+  production walker, and asserts `BranchMap.entries.len()` equals
+  the visited clause-branch-site count. Locks in the M1 fix from
+  the rewriter's review-fix commit structurally.
+- `fix(rizer-erl-rewrite)`: Uninstrument refuses bump-call
+  collisions with a typed
+  `RewriteError::BumpCallCollision { function: Box<FunctionRef>,
+  anno }` instead of synthesising an `Expr::Atom("ok")`
+  placeholder. The previous behaviour silently produced a Module
+  with semantics divergent from the original when a user's source
+  legitimately called the configured bump `M:F`; the typed error
+  lets the consumer learn the assumed-unique name collided and
+  pick a different one.
 
-Differential discipline is the realfixture differential test
-(per the ADR 0016 adapter-crate pattern, no committed oracle
-TOML): pretty-print the rewritten Module via
-`rizer_erl_ast::print_module`, drive
-`crates/xtask/oracles/erl-rewrite/probe.erl` through `escript` to
-compile and apply both original and rewritten with the same
-inputs, assert observed return values match. Five fixtures
-(`bool_ops`, `case_if`, `guards`, `comprehensions`, `nested`)
-committed as `.erl` + `.beam` (compiled on the mise-pinned BEAM
-toolchain).
+**ADR 0023 (`adr(0023)`)** landed before the polish commits:
+`SpawnHandler` returns `SpawnDecision::{ Reply, Defer }`;
+`SystemMessageHandler` and `GlobalHandler` stay synchronous
+(protocol-level reasons). Trait-shape change at v0.1 buildout
+time is cheaper than retrofitting in v0.2 (panic-catch, default-
+refuse, pending-replies queue are easier to author once with the
+full Decision space in mind).
 
-Two `rizer-erl-ast::print` bugs surfaced via the rewriter's
-compile-and-execute path and landed as a separate fix commit:
-case / if / receive / try / maybe multi-clause nodes lacked `;`
-between clauses (OTP `erl_parse` rejected the output), and `if`
-clauses carried a spurious `when` prefix. The existing
-`printer_unit` tests only `contains()`-checked bodies; dedicated
-separator-assertion tests were added.
-
-Review-fix commit closed two BLOCKERs: `Instrument` silently
-coerced arity > 255 to `u8::MAX` (now `InvariantViolation`); the
-renumber pass skipped comprehension qualifiers, leaving inner
-`case` / `if` / lambda nodes unentered in the `BranchMap`
-(regression test locks in the fix). The walker's `skip_guards:
-bool` knob was collapsed in the same commit -- only `true` was
-ever passed at the entry, but `walk_clauses_full` was passing
-`false` for nested lambda / case / try / receive / maybe
-sub-clauses, leaking the "rewrite guards" path the public
-surface promised to avoid.
+For the rewriter buildout itself (the substrate this polish
+sits on), see `docs/crates/rizer-erl-rewrite.md` and the
+`feat(rizer-erl-rewrite)` + `fix(rizer-erl-rewrite)` commit
+sequence in `git log`.
 
 
 ## Up next
@@ -202,18 +199,14 @@ runs.
   across phases 3, 6, and 7). Trigger: a consumer that wants
   the SemVer / Hyrum's Law contract ADR 0007 names. Revisit
   when one appears.
-- **Foundation-buildout open questions.** Two load-bearing
-  ones live in the new scope docs: `rizer-node` Mode C
-  concurrency model when `SpawnHandler` is long-running
-  (dedicated executor / per-peer task / block read loop);
-  `rizer-dist-pool` parallel fan-out trigger (which workload
-  makes the benchmark fair). The third -- `rizer_companion`
-  deployment story -- is resolved: bundled `.beam` matrix per
-  peer-OTP major via new `rizer-companion-beams` crate, with
-  rebar3 / mix.exs publication of the `.erl` source as a
-  parallel path for consumers who explicitly want it. See
-  `docs/crates/rizer-companion-beams.md` and the bundled-matrix
-  section in `docs/stewardship/peer-otp-range.md`.
+- **Foundation-buildout open questions.** `rizer-dist-pool`
+  parallel fan-out trigger (which workload makes the benchmark
+  fair) remains the only load-bearing one. `rizer-node` Mode C
+  concurrency is resolved per ADR 0023 (consumer-controlled
+  deferred replies; rizer-node owns no executor). `rizer_companion`
+  deployment is resolved: bundled `.beam` matrix per peer-OTP
+  major via `rizer-companion-beams`, with rebar3 / mix.exs `.erl`
+  publication for consumers who want the source path.
 - **`LowLevelInstruction` consolidation.** rizer-relup defines
   a strict-subset enum; rizer-appup defines a unified enum.
   Reconciliation earns its place when rizer-hcr-safety confirms
