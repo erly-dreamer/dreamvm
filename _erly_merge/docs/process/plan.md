@@ -34,43 +34,44 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Wave 2 closed.** Wave 3 (fanout, TLS, rewriter) opens.
-First chunk: `rizer-cluster-fanout` -- multi-node fan-out
-composing pool + strategy + cluster with per-target failure
-isolation. See `docs/crates/rizer-cluster-fanout.md` scope doc.
+**Wave 3 chunk 2: `rizer-erldist-tls-blocking`.** Rustls-backed
+TLS dist sibling of `rizer-erldist-blocking`, same `Adapter`
+trait, same handshake / framing flow over a TLS-wrapped socket.
+See `docs/crates/rizer-erldist-tls-blocking.md` for scope.
 
 ## Last completed
 
-**Probe + Pattern + ClusterLive design + test-discipline.** Four
-threads in one stretch:
+**`rizer-cluster-fanout` v0.1.** Layer-7 multi-node fan-out
+composing `rizer-dist-pool` + `rizer-cluster` with per-target
+failure isolation. `FleetSession<'a, A>` borrows a `Pool<A>` and
+caches one `Rpc` per peer, cleaned up via `Rpc::on_disconnect`
+when a peer drops mid-survey. Public surface: `fan_out`
+primitive plus typed cluster-wide verbs (`process_count`,
+`nodes_view`, `registered_locally`, `whereis_locally`,
+`applications`, `system_info`, `memory`, `ets_tables`) and
+aggregation helpers (`whereis_anywhere`, `cluster_topology`,
+`health_fingerprints`, `partition_view`). `FleetResult<T>` with
+three buckets (successes / failures / skipped); single-answer
+verbs return `Err(FleetError::NoPeers)` when no peer actually
+executed the closure.
 
-1. `TraceLive::probe()` -- zero-side-effect `erlang:node/0` round-trip,
-   matching the convention adopted across the -live family. Three
-   trace-live realotp tests un-gated under `connect_live_with_retry`
-   with `probe` as sentinel.
+Three test layers: unit (FleetResult bookkeeping, PartitionView
+consensus + disagreement against constructed views,
+HealthFingerprint shape), mock-pool (every FleetError variant
+routed via scripted MockAdapters; no-peers-all-skipped guard
+covered), realotp (three-fixture cluster exercising
+`process_count`, kill-one-mid-survey, `whereis_anywhere` against
+`kernel_sup`, `partition_view` happy-path structural check,
+`health_fingerprints` shape). Workspace-parallel-stress fix:
+`survey_until_n_successes` retries pre-condition surveys under a
+deadline without weakening the success assertion, addressing the
+net_ticktime-vs-load pattern documented in *Open questions*.
 
-2. `EprofPattern` + `EprofScope` reshape: `Empty | Named | AllProcesses`
-   variants (the previous misleading `All` becomes accurately-named
-   `Empty`); new `EprofPattern` with `ANY` / `module` /
-   `module_function` / `mfa` constructors routing through
-   `eprof:start_profiling/2`. Two of four eprof realotp tests un-gated.
-   Investigating the residual hangs surfaced a separate upstream
-   blocker -- `eprof:analyze/2` and `fprof:profile/1` double-write
-   to the default group_leader, which hangs on `-noshell` peers;
-   documented as a new open question + `upstream-footguns.md` entry.
-   One eprof + three fprof tests stay gated with that specific reason.
-
-3. `rizer-cluster-live` scope doc (Status: anticipated, layer 7).
-   An ADR-0017-style owning -live wrapper over `Session`, retiring
-   the (DistConnection, Rpc) tuple shape that cluster's realotp +
-   rizer-explorer ad-hoc today. Implementation queued; design
-   captured so the next consumer driving the need can land it
-   cleanly.
-
-4. `docs/stewardship/test-discipline.md` addendum: removing an
-   `#[ignore]` is the moment to treat the test as fresh code, since
-   the prior gate-reason often hid other reasons that were silently
-   true. Cites three documented examples already in the tree.
+Scope-doc adjustments from the buildout: `new` takes a
+`LocalCaller` (per-peer Rpc construction); `fan_out` drops the
+unused `timeout` parameter and uses `FnMut`; the partition_view
+DoD bullet now reflects what the realotp test actually exercises
+(the split-brain scenario is unit-level).
 
 
 ## Up next

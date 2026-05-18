@@ -1,6 +1,6 @@
 # rizer-cluster-fanout
 
-Status: anticipated
+Status: ready
 Release: v0.1
 Layer: 7 (depends on `rizer-cluster` and `rizer-dist-pool`,
 both at layer 6)
@@ -68,13 +68,13 @@ pub struct FleetSession<'a, A: rizer_erldist::Adapter> {
 }
 
 impl<'a, A: rizer_erldist::Adapter> FleetSession<'a, A> {
-    pub fn new(pool: &'a mut rizer_dist_pool::Pool<A>) -> Self;
+    pub fn new(pool: &'a mut rizer_dist_pool::Pool<A>, local_caller: rizer_rpc::LocalCaller) -> Self;
 
     // -- Per-node fan-out primitive --
 
-    pub fn fan_out<F, R>(&mut self, op: F, timeout: Duration) -> FleetResult<R>
+    pub fn fan_out<F, R>(&mut self, op: F) -> FleetResult<R>
     where
-        F: Fn(&mut rizer_cluster::Session<'_, A>)
+        F: FnMut(&mut rizer_cluster::Session<'_, A>)
             -> Result<R, rizer_cluster::SessionError<A::Error>>;
 
     // -- Typed cluster-wide queries built on fan_out --
@@ -149,10 +149,12 @@ pub struct PartitionView {
    the crate; every verb is built on `fan_out` so the same
    guarantee holds across the public surface.
 2. **Sequential execution at v0.1.** `fan_out` iterates peers
-   in `NodeName` order, one call at a time. Each call is
-   bounded by `timeout`. Total wall time is at most
-   `timeout * healthy_peer_count`. Parallel execution is
-   benchmark-earned future work (see Open question 1).
+   in `NodeName` order, one call at a time. Each call's timeout
+   is set by the closure's cluster-verb call; `fan_out` itself
+   does not enforce a wall-clock deadline. Total wall time is at
+   most `timeout * healthy_peer_count` when every closure call
+   uses the same budget. Parallel execution is benchmark-earned
+   future work (see Open question 1).
 3. **Skipped vs failed.** Peers not in `PeerState::Up` at the
    moment fan-out starts are reported as `skipped`. Peers
    that fail mid-call (timeout, adapter error, decode failure,
@@ -426,7 +428,8 @@ crate does.
   skipped.len()` equals the pool's known-peer count).
 - Real-OTP integration test at
   `crates/rizer-cluster-fanout/tests/realotp.rs`:
-  `#[ignore]`-gated per the adapter-cadence convention. Spins
+  self-skipping via `epmd_available()` / `erl_available()`
+  guards, mirroring `rizer-dist-pool/tests/realotp.rs`. Spins
   up `epmd` + a three-node `OtpFixture` cluster, builds a
   pool connected to all three, exercises:
   - `process_count` returns a `FleetResult` with three
@@ -436,9 +439,16 @@ crate does.
     while the other two land in `successes`.
   - Registering a name on node 2; `whereis_anywhere` returns
     `Some((node2, pid))`.
-  - `partition_view` against an artificially-split cluster
-    (block traffic between two pairs of nodes) detects the
-    disagreement; the consensus set is the intersection.
+  - `partition_view` against the live three-node fleet returns
+    a well-formed `PartitionView` (happy-path structural check).
+    The split-brain disagreement scenario is exercised by
+    `tests/unit.rs::partition_view_split_brain` and
+    `partition_view_asymmetric_split`, which construct
+    `views_by_node` directly -- a real network partition
+    mid-test is out of v0.1 scope (engineering reason:
+    simulating an OTP-side traffic block requires either
+    iptables or a custom `net_kernel` shim and is not
+    load-bearing for the public surface).
   - `health_fingerprints` returns a shape per node with all
     three fields populated.
 - Mock-pool unit tests at
@@ -487,8 +497,9 @@ peers) is out of scope.
   to `Failed` mid-survey lands in `failures` (not `skipped`)
   while peers that were never `Up` land in `skipped`.
 - **Real-OTP integration tests** (`tests/realotp.rs`,
-  `#[ignore]`-gated): per the Definition-of-done list above.
-  Owns daemon and node lifecycles via RAII guards mirroring
+  self-skipping via `epmd_available()` / `erl_available()`
+  guards): per the Definition-of-done list above. Owns daemon
+  and node lifecycles via RAII guards mirroring
   `rizer-erldist-blocking::tests::realotp` and
   `rizer-dist-pool::tests::realotp`.
 - **No oracle file.** Per ADR 0016, composition / adapter
@@ -576,6 +587,14 @@ event loop) needs neither.
    Deferred entry above.
 
 ## Notes on design choices
+
+**`LocalCaller` in `new`.** The scope doc originally omitted
+`LocalCaller` from the `new` signature; it is required because
+`FleetSession` constructs per-peer `Rpc` state machines on demand
+(caching them in `rpcs`), and `Rpc::new` requires a `LocalCaller`
+carrying the local node name and creation. Consumers supply the
+same `LocalCaller` they negotiated during handshake, mirroring the
+pattern `rizer-cluster`'s realotp tests use directly.
 
 Four load-bearing decisions, surfaced because the alternatives
 are tempting:

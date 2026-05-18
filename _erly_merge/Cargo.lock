@@ -1258,6 +1258,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "rizer-cluster-fanout"
+version = "0.0.0"
+dependencies = [
+ "rizer-cluster",
+ "rizer-dist-pool",
+ "rizer-epmd-blocking",
+ "rizer-erldist",
+ "rizer-erldist-blocking",
+ "rizer-etf",
+ "rizer-otp-harness",
+ "rizer-rpc",
+ "rizer-symbols",
+]
+
+[[package]]
 name = "rizer-cluster-strategy"
 version = "0.0.0"
 dependencies = [
