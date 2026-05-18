@@ -159,26 +159,11 @@ detailed in `docs/design/02-roadmap.md` "First steps" section.
 
 ## Recent discoveries
 
-- **Both realotp tests intermittently fail under rapid back-to-back
-  local invocation.** With 2s spacing between runs the plaintext
-  and TLS realotp pass deterministically; with no spacing roughly
-  1-2 of every 5 runs fail with `pending_id became Unknown` (the
-  `Connection` emits `DistEvent::Closed` mid-RPC, before the reply
-  arrives, and `rpc::on_event` drains pending state). `just
-  preflight` passes reliably because it runs each test once. The
-  underlying race likely lives in OTP's `rex`/`net_kernel` startup
-  ordering: EPMD registration completes before `rex` is fully
-  ready to receive a `RegSend`, so an unlucky-timing initiator
-  hands off bytes to a peer that immediately closes. The plaintext
-  realotp shows the same pattern, which rules out anything
-  TLS-specific. The harness primitives that retired this class of
-  flake at higher tiers (`Session::probe`, `wait_for_registered_name`,
-  `retry_until_threshold`) cannot be reused here -- both crates
-  sit below `rizer-otp-harness` in the layer graph. Two options:
-  inline a `rex`-readiness probe analogous to `Session::probe`,
-  or extract a `rizer-otp-harness-core` at a layer the foundation
-  crates can dev-depend on. Not addressed yet; the failures do
-  not surface under normal CI workloads.
+(empty -- distilled to scope docs + stewardship after the
+TlsConfig refactor + driver-extract chunk; the foundation-tier
+realotp `rex`-readiness race is now absorbed by an inline
+5-attempt retry loop in both `rizer-erldist-blocking` and
+`rizer-erldist-tls-blocking` realotp tests.)
 
 ## Eventually
 

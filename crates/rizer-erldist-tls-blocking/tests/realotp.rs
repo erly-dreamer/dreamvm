@@ -351,60 +351,79 @@ fn connect_tls_and_rpc_call_returns_node_name() {
         tls: tls_config,
     };
 
-    let mut conn = match connect(&local, &peer, cookie, &opts) {
-        Ok(c) => c,
-        Err(e) => {
-            panic!("connect failed: {e}");
+    // OTP registers with EPMD before `rex` (the RPC server) is fully wired
+    // into the kernel. The connect+RPC sequence can win the race and find
+    // the connection closed mid-RPC. Retry up to 5 times with a brief
+    // backoff; each attempt is a fresh TLS+dist handshake. Mirrors the
+    // plaintext sibling.
+    for attempt in 1..=5 {
+        match try_rpc_call_node(&local, &peer, cookie, &opts, &local_node, node_name) {
+            Ok(()) => return,
+            Err(reason) if attempt == 5 => {
+                panic!(
+                    "5 attempts at TLS connect + erlang:node/0 round trip failed; \
+                     last failure: {reason}"
+                );
+            }
+            Err(_) => thread::sleep(Duration::from_millis(100)),
         }
-    };
+    }
+}
 
-    // Build an RPC state machine and call erlang:node([]).
-    let local_caller = LocalCaller::try_from_raw(local_node, 1).expect("nonzero literal");
+/// One end-to-end attempt over TLS. See the plaintext sibling's
+/// `try_rpc_call_node` for the rationale; this is structurally identical
+/// except for the `TlsConnectOptions` type.
+fn try_rpc_call_node(
+    local: &HandshakeIdentity,
+    peer: &NodeName,
+    cookie: &str,
+    opts: &TlsConnectOptions,
+    local_node: &NodeName,
+    expected_node_name: &str,
+) -> Result<(), String> {
+    let mut conn = connect(local, peer, cookie, opts).map_err(|e| format!("connect: {e}"))?;
+
+    let local_caller = LocalCaller::try_from_raw(local_node.clone(), 1).expect("nonzero literal");
     let mut rpc = Rpc::new(local_caller, false);
 
     let erlang_atom = "erlang".parse::<rizer_symbols::Atom>().expect("atom");
     let node_atom = "node".parse::<rizer_symbols::Atom>().expect("atom");
     let (pending_id, rpc_msg) = rpc.call(erlang_atom, node_atom, rizer_etf::Term::Nil);
 
-    conn.send(rpc_msg).expect("send rpc call should succeed");
+    conn.send(rpc_msg).map_err(|e| format!("send: {e}"))?;
 
-    // Poll until the reply arrives or 5 s elapses.
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let attempt_deadline = Instant::now() + Duration::from_secs(2);
     loop {
-        let timeout = deadline
-            .saturating_duration_since(std::time::Instant::now())
-            .min(Duration::from_millis(200));
+        let timeout = attempt_deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_millis(100));
         if timeout.is_zero() {
-            panic!(
-                "timeout waiting for rpc reply; pending status = {:?}",
+            return Err(format!(
+                "timeout; pending status = {:?}",
                 rpc.poll(pending_id)
-            );
+            ));
         }
 
-        let events = conn.poll(timeout).expect("poll");
+        let events = conn.poll(timeout).map_err(|e| format!("poll: {e}"))?;
         for event in &events {
             rpc.on_event(event);
         }
 
         match rpc.poll(pending_id) {
-            Status::Ready(reply) => {
-                match &reply {
-                    rizer_etf::Term::Atom(a) => {
-                        assert_eq!(
-                            a.as_str(),
-                            node_name,
-                            "rpc:call(erlang, node, []) should return {node_name}"
-                        );
-                    }
-                    other => {
-                        panic!("expected atom reply from erlang:node/0, got: {other:?}");
-                    }
+            Status::Ready(reply) => match &reply {
+                rizer_etf::Term::Atom(a) => {
+                    assert_eq!(
+                        a.as_str(),
+                        expected_node_name,
+                        "rpc:call(erlang, node, []) should return {expected_node_name}",
+                    );
+                    return Ok(());
                 }
-                return;
-            }
+                other => panic!("expected atom reply from erlang:node/0, got: {other:?}"),
+            },
             Status::Pending => {}
             Status::Unknown => {
-                panic!("pending_id became Unknown before a reply was received");
+                return Err("connection closed before rpc reply (rex race)".to_owned());
             }
         }
     }
