@@ -407,25 +407,31 @@ fn run_acceptor_dist_handshake(
     cookie: &str,
     options: &TlsAcceptOptions,
 ) -> Result<TlsDistConnection, TlsDistBlockingError> {
-    // Read the send_name frame: 4-byte length prefix + body.
+    // Read the send_name frame using the Framing-aware prefix size.
     // TLS dist uses {packet, 4} per inet_tls_dist.erl:367 (acceptor) and
-    // inet_tls_dist.erl:657 (initiator); unlike plaintext which uses {packet, 2}.
-    let mut len_buf = [0u8; 4];
+    // inet_tls_dist.erl:657 (initiator); unlike plaintext which uses
+    // {packet, 2}. Routing through Framing avoids duplicating the
+    // prefix-decode logic that lives on the state machine.
+    let framing = Framing::Packet4;
+    let prefix_len = framing.prefix_len();
+    let mut len_buf = vec![0u8; prefix_len];
     stream
         .read_exact(&mut len_buf)
         .map_err(|source| TlsDistBlockingError::Read { source })?;
-    let frame_len = u32::from_be_bytes(len_buf) as usize;
+    let frame_len = framing
+        .decode_len(&len_buf)
+        .expect("read_exact filled prefix bytes; decode_len cannot fail here");
     let mut frame_body = vec![0u8; frame_len];
     stream
         .read_exact(&mut frame_body)
         .map_err(|source| TlsDistBlockingError::Read { source })?;
 
     // Reconstitute the full framed bytes for Handshake::accept.
-    let mut full_frame = Vec::with_capacity(4 + frame_len);
+    let mut full_frame = Vec::with_capacity(prefix_len + frame_len);
     full_frame.extend_from_slice(&len_buf);
     full_frame.extend_from_slice(&frame_body);
 
-    let mut handshake = Handshake::accept(local.clone(), cookie, Framing::Packet4);
+    let mut handshake = Handshake::accept(local.clone(), cookie, framing);
 
     let events = handshake.feed_bytes(&full_frame);
     for event in events {

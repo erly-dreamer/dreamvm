@@ -1316,3 +1316,81 @@ fn acceptor_flag_negotiation_failed() {
     );
     assert!(matches!(hs.state(), HandshakeState::Failed(_)));
 }
+
+// ---------------------------------------------------------------------------
+// Framing::Packet4 (TLS dist) full self-loop round trip
+// ---------------------------------------------------------------------------
+
+/// Drive a full initiator <-> acceptor handshake using [`Framing::Packet4`]
+/// (the wire framing OTP `inet_tls_dist` uses; see
+/// `lib/ssl/src/inet_tls_dist.erl:657,369`). The randomness in
+/// `gen_challenge()` is fine here -- we are not comparing against a fixed
+/// oracle, only proving the two sides talk to each other end-to-end with
+/// 4-byte length-prefix framing. This is cheap insurance against the
+/// framing decode and encode sides drifting from each other; the realotp
+/// test covers the live differential against a real OTP node separately.
+#[test]
+fn packet4_self_loop_round_trip() {
+    use rizer_erldist::Framing;
+
+    let init_local = local_identity("initiator@host", 1, HandshakeRole::Initiator);
+    let acc_local = local_identity("acceptor@host", 2, HandshakeRole::Acceptor);
+    let cookie = "tls_round_trip_cookie";
+    let peer_name = NodeName::parse("acceptor@host").expect("parse acceptor name");
+
+    let (mut hs_init, initial_bytes) =
+        Handshake::initiate(init_local, peer_name.clone(), cookie, 1, Framing::Packet4);
+    let mut hs_acc = Handshake::accept(acc_local, cookie, Framing::Packet4);
+
+    // Sanity: initiator's first frame should carry a 4-byte length prefix.
+    assert!(
+        initial_bytes.len() >= 4,
+        "initial_bytes large enough for 4-byte prefix"
+    );
+    let decoded_len = u32::from_be_bytes(initial_bytes[..4].try_into().expect("4 bytes")) as usize;
+    assert_eq!(
+        decoded_len + 4,
+        initial_bytes.len(),
+        "Packet4 prefix should declare body length excluding the prefix itself"
+    );
+
+    // Drive the dialogue: feed each side's WriteBytes into the other until
+    // both observe HandshakeComplete. Cap iterations to fail loud on a stall.
+    let mut to_acc: Vec<u8> = initial_bytes;
+    let mut to_init: Vec<u8> = Vec::new();
+    let mut init_done = false;
+    let mut acc_done = false;
+
+    for _ in 0..16 {
+        if !to_acc.is_empty() {
+            let events = hs_acc.feed_bytes(&to_acc);
+            to_acc.clear();
+            for event in events {
+                match event {
+                    HandshakeEvent::WriteBytes(bytes) => to_init.extend_from_slice(&bytes),
+                    HandshakeEvent::HandshakeComplete { .. } => acc_done = true,
+                    other => panic!("acceptor unexpected event: {other:?}"),
+                }
+            }
+        }
+        if !to_init.is_empty() {
+            let events = hs_init.feed_bytes(&to_init);
+            to_init.clear();
+            for event in events {
+                match event {
+                    HandshakeEvent::WriteBytes(bytes) => to_acc.extend_from_slice(&bytes),
+                    HandshakeEvent::HandshakeComplete { .. } => init_done = true,
+                    other => panic!("initiator unexpected event: {other:?}"),
+                }
+            }
+        }
+        if init_done && acc_done {
+            break;
+        }
+    }
+
+    assert!(init_done, "initiator should reach HandshakeComplete");
+    assert!(acc_done, "acceptor should reach HandshakeComplete");
+    assert!(matches!(hs_init.state(), HandshakeState::Complete));
+    assert!(matches!(hs_acc.state(), HandshakeState::Complete));
+}

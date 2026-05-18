@@ -73,7 +73,7 @@ pub enum Framing {
 
 impl Framing {
     /// Number of bytes in the length-prefix for this framing variant.
-    fn prefix_len(self) -> usize {
+    pub fn prefix_len(self) -> usize {
         match self {
             Framing::Packet2 => 2,
             Framing::Packet4 => 4,
@@ -83,7 +83,7 @@ impl Framing {
     /// Decode the frame length from the leading bytes of `buf`.
     ///
     /// Returns `None` if `buf` is shorter than `prefix_len()`.
-    fn decode_len(self, buf: &[u8]) -> Option<usize> {
+    pub fn decode_len(self, buf: &[u8]) -> Option<usize> {
         match self {
             Framing::Packet2 => {
                 if buf.len() < 2 {
@@ -101,10 +101,19 @@ impl Framing {
     }
 
     /// Prepend the length prefix for `body`, producing a framed packet.
-    fn frame(self, body: &[u8]) -> Vec<u8> {
+    ///
+    /// Panics in debug builds if `body.len()` would not fit in the
+    /// configured prefix width. Handshake frames are small in practice
+    /// (atom names, fixed-size digests, flags); this assert documents
+    /// the boundary rather than masking it with a silent `as` truncation.
+    pub fn frame(self, body: &[u8]) -> Vec<u8> {
         let body_len = body.len();
         match self {
             Framing::Packet2 => {
+                debug_assert!(
+                    body_len <= u16::MAX as usize,
+                    "Packet2 handshake frame body of {body_len} bytes exceeds u16::MAX",
+                );
                 let prefix = (body_len as u16).to_be_bytes();
                 let mut buf = Vec::with_capacity(2 + body_len);
                 buf.extend_from_slice(&prefix);
@@ -112,6 +121,10 @@ impl Framing {
                 buf
             }
             Framing::Packet4 => {
+                debug_assert!(
+                    body_len <= u32::MAX as usize,
+                    "Packet4 handshake frame body of {body_len} bytes exceeds u32::MAX",
+                );
                 let prefix = (body_len as u32).to_be_bytes();
                 let mut buf = Vec::with_capacity(4 + body_len);
                 buf.extend_from_slice(&prefix);
