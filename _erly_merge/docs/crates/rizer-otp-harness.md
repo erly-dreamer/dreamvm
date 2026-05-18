@@ -109,6 +109,11 @@ pub struct OtpNodeSpec {
     /// readiness probe. Default: 5 seconds. Polling cadence
     /// (50ms) is fixed; the budget is the user-visible knob.
     pub readiness_timeout: Duration,
+    /// `-kernel net_ticktime <secs>` override. `None` leaves
+    /// OTP's default (60s). Set to 300 when running alongside
+    /// the full workspace to avoid the peer being declared down
+    /// due to scheduler starvation rather than real failure.
+    pub net_ticktime: Option<u32>,
 }
 
 impl OtpNodeSpec {
@@ -116,6 +121,10 @@ impl OtpNodeSpec {
     pub fn cookie(self, c: impl Into<String>) -> Self;
     pub fn eval(self, e: impl Into<String>) -> Self;
     pub fn readiness_timeout(self, d: Duration) -> Self;
+    /// Override the peer's `-kernel net_ticktime`. Currently no
+    /// consumer adopts this by default; it is the opt-in escape
+    /// hatch for stress-sensitive test suites.
+    pub fn net_ticktime(self, secs: u32) -> Self;
 }
 
 /// A booted-and-ready epmd + erl pair.
@@ -148,6 +157,27 @@ impl OtpFixture {
 
     /// Parsed `NodeName` for the spawned peer.
     pub fn peer_node_name(&self) -> rizer_symbols::NodeName;
+
+    /// Wait until `name` is registered on the peer node, or
+    /// `budget` elapses. Polls `erlang:whereis(Name)` via a
+    /// fresh dist connection on each attempt. Returns `true`
+    /// once `whereis` returns a Pid; `false` on budget
+    /// exhaustion.
+    ///
+    /// Companion to `wait_for_applications`: that one waits for
+    /// OTP applications; this waits for arbitrary registered
+    /// process names. The synchronization point tests need when
+    /// their peer-node setup uses `-eval` (e.g.
+    /// `dbg:tracer(), register(tracer_ready, self()),
+    /// timer:sleep(infinity)`). OTP runs `-eval` AFTER
+    /// `net_kernel` accepts dist connections, so a
+    /// `connect_live_with_retry` `probe()` sentinel does not
+    /// confirm that `-eval` has executed -- this helper closes
+    /// that gap. Use a test-controlled sentinel atom (e.g.
+    /// `tracer_ready`) rather than polling for an
+    /// internal-state atom so the test does not compete with
+    /// the peer's own teardown of that atom.
+    pub fn wait_for_registered_name(&self, name: &str, budget: Duration) -> bool;
 }
 
 /// The OTP major-release prefix the mise.toml-pinned toolchain
@@ -174,6 +204,36 @@ pub fn poll_until<T>(
     probe: impl FnMut() -> PollStep<T>,
     budget: Duration,
 ) -> Result<T, String>;
+
+/// Retry `op` until `predicate(&result)` is true OR `deadline`
+/// is reached. Returns the last result produced by `op` --
+/// the caller asserts on its shape.
+///
+/// Unlike `poll_until` (which returns `Result<T, String>` and
+/// loses partial state on timeout), this primitive returns the
+/// value type directly so the caller can inspect partial-
+/// success state (e.g. how many of N peers responded before
+/// the deadline). `sleep_between` is applied before every
+/// attempt after the first. At least one attempt always runs.
+///
+/// Use when:
+/// - The operation produces a structured result (e.g.
+///   `FleetResult`) whose partial state the test needs on
+///   timeout.
+/// - The success condition is "good enough" rather than "no
+///   error" -- e.g. "at least N peers responded."
+///
+/// For binary success/failure with a clear `Result` shape,
+/// prefer `try_with_retry`.
+pub fn retry_until_threshold<R, F, P>(
+    deadline: Instant,
+    sleep_between: Duration,
+    op: F,
+    predicate: P,
+) -> R
+where
+    F: FnMut() -> R,
+    P: Fn(&R) -> bool;
 ```
 
 ### `mock` module (feature-gated)

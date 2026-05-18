@@ -301,7 +301,14 @@ pub fn statistics(rpc: &mut Rpc, key: StatisticsKey) -> Result<(PendingId, DistM
 pub fn schedulers_online(rpc: &mut Rpc) -> Result<(PendingId, DistMessage, ReplyParser<u32>), ClusterError>;
 
 pub fn nodes(rpc: &mut Rpc) -> Result<(PendingId, DistMessage, ReplyParser<Vec<NodeName>>), ClusterError>;
+
+pub fn node(rpc: &mut Rpc) -> Result<(PendingId, DistMessage, ReplyParser<Atom>), ClusterError>;
 ```
+
+`node` wraps `erlang:node/0`. Zero side effects on the peer; returns the
+peer's own node name atom. This is the sans-io codec counterpart to
+`Session::probe` (below). It follows the same codec-function shape as the
+rest of the `system` submodule.
 
 `SystemInfoKey` is a typed enum of the v0.1-supported
 `erlang:system_info/1` keys: `system_version`, `otp_release`,
@@ -399,6 +406,9 @@ impl<'a, A: Adapter> Session<'a, A> {
     pub fn process_info(&mut self, pid: Pid, keys: ProcessInfoKeys, timeout: Duration) -> Result<ProcessInfo, SessionError<A::Error>>;
     // ... one method per submodule entry point ...
 
+    // Zero-side-effect readiness probe.
+    pub fn probe(&mut self, timeout: Duration) -> Result<Atom, SessionError<A::Error>>;
+
     // net_kernel / global delegation (sans-io codec siblings;
     // ADR 0017). Each method builds the RPC via the sibling's
     // `encode_*_call` and parses the reply via its `parse_*_reply`.
@@ -409,6 +419,21 @@ impl<'a, A: Adapter> Session<'a, A> {
     pub fn whereis_globally(&mut self, name: Term, timeout: Duration) -> Result<Option<Pid>, SessionError<A::Error>>;
 }
 ```
+
+`Session::probe` calls `erlang:node/0` and returns the peer's own node
+name atom. It is zero-side-effect on the peer and matches the convention
+adopted across the `-live` family (`TraceLive::probe`,
+`EprofLive::probe`, `FprofLive::probe`).
+
+The probe absorbs the fresh-connection `NodeDown` race: under workspace-
+parallel test load, BEAM's `net_kernel` accepts the handshake a beat
+before the dist control plane is fully stable, so the first RPC on a
+brand-new connection can see `Status::Unknown` (surfaced as
+`SessionError::NodeDown`). Wrapping the probe in
+`rizer_otp_harness::try_with_retry` with a `NodeDown`-tolerant
+classifier provides a deterministic readiness sentinel before any real
+work begins. This is the pattern used by
+`tests/realotp.rs::warmed_dist_session`.
 
 The `Adapter` trait lives in `rizer-erldist` (sans-io tier) and
 is re-exported here. The canonical
