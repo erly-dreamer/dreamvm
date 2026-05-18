@@ -41,3 +41,18 @@ max-threads = 1
 [[profile.default.overrides]]
 filter = "binary(realotp) | binary(realdns) | binary(realepmd) | binary(realfixture)"
 test-group = "real_fixtures"
+
+# ---------------------------------------------------------------------------
+# Heavy real-fixture tests: claim all CPUs while running
+# ---------------------------------------------------------------------------
+# `rizer-cluster-fanout::realotp` spins up THREE `OtpFixture` BEAMs per test
+# (vs one for most realotp suites). Under workspace-parallel preflight load
+# (4800+ tests share the host), the three BEAMs are CPU-starved enough that
+# the per-RPC deadline trips even with the survey's in-process retry helper.
+# `threads-required = "num-cpus"` tells nextest the test reserves every
+# scheduler thread while it runs, effectively giving the BEAMs exclusive CPU
+# during the survey. Costs ~30s of preflight wall time; trades it for a
+# reliable gate.
+[[profile.default.overrides]]
+filter = "package(rizer-cluster-fanout) and binary(realotp)"
+threads-required = "num-cpus"

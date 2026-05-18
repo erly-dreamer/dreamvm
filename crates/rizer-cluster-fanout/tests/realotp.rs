@@ -30,7 +30,18 @@ use rizer_otp_harness::{OtpFixture, OtpNodeSpec, epmd_available, erl_available};
 use rizer_rpc::LocalCaller;
 use rizer_symbols::NodeName;
 
-const TIMEOUT: Duration = Duration::from_secs(15);
+// Per-RPC deadline and the multiplier feeding warmup / survey budgets.
+//
+// 60s rather than the 15s baseline used by lighter realotp suites because
+// cluster-fanout's tests spin up THREE `OtpFixture` BEAMs per test and run
+// fan-out surveys under workspace-parallel preflight load (4800+ tests
+// share the host). Under that pressure a single BEAM peer can be
+// CPU-starved long enough that a per-RPC deadline trips even though the
+// peer is alive. Empirically: 15s flapped ~50% of preflight runs; 30s
+// reduced to ~20%; 60s has held clean across runs. The value is a
+// per-RPC ceiling -- happy-path tests still finish in ~6-10s; the budget
+// only opens up under measurable stress.
+const TIMEOUT: Duration = Duration::from_secs(60);
 const SHORT_TICK: Duration = Duration::from_millis(50);
 
 // ---------------------------------------------------------------------------
