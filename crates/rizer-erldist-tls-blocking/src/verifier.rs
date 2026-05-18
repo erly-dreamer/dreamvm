@@ -1,0 +1,367 @@
+//! rustls verifier shims that wrap consumer-supplied verifier traits.
+//!
+//! Two shims:
+//! - [`CatchUnwindServerVerifier`]: client-side, wraps [`ServerCertVerifier`]
+//!   under `catch_unwind` and delegates to rustls's built-in WebPki verifier
+//!   for chain validation first.
+//! - [`CatchUnwindClientVerifier`]: server-side, wraps [`ClientCertVerifier`]
+//!   under `catch_unwind`.
+//!
+//! Both convert caught panics to `rustls::Error::General` carrying a rendered
+//! payload, which the adapter then translates to
+//! [`TlsDistBlockingError::TlsCertVerification`].
+//!
+//! Also exports [`NoOpServerVerifier`] and [`NoOpClientVerifier`] for use
+//! with [`TlsMode::Insecure`].
+
+use std::fmt;
+use std::panic::AssertUnwindSafe;
+use std::sync::Arc;
+
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
+use rustls::{DigitallySignedStruct, DistinguishedName, Error, SignatureScheme};
+
+use crate::config::{
+    ClientCertVerifier as ConsumerClientVerifier, ServerCertVerifier as ConsumerServerVerifier,
+};
+use crate::error::VerifyError;
+use rizer_symbols::NodeName;
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+/// Convert a panic payload to a human-readable string.
+fn payload_to_string(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        s.to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "non-string panic payload".to_owned()
+    }
+}
+
+/// Render a [`VerifyError`] as `rustls::Error::General`.
+fn verify_err_to_rustls(err: VerifyError) -> Error {
+    Error::General(format!("cert verification failed: {}", err.reason))
+}
+
+/// Call the closure under `catch_unwind`. The closure receives the hook and
+/// pre-serialised cert bytes, so no non-UnwindSafe captures remain.
+///
+/// On a caught panic, returns `Err(rustls::Error::General("verifier panicked: ..."))`.
+fn call_server_hook_catching_panic(
+    hook: &Arc<dyn ConsumerServerVerifier>,
+    cert_bytes: Vec<u8>,
+    intermediates_bytes: Vec<Vec<u8>>,
+    node: NodeName,
+) -> Result<(), Error> {
+    // `AssertUnwindSafe` is safe here because:
+    // - the hook is an Arc (shared reference, no double-free on unwind)
+    // - cert/intermediates are owned Vecs (no aliasing)
+    // - we only proceed if the closure completes normally or panics cleanly
+    let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        let cert = CertificateDer::from(cert_bytes);
+        let ints: Vec<CertificateDer<'_>> = intermediates_bytes
+            .iter()
+            .map(|b| CertificateDer::from(b.as_slice()))
+            .collect();
+        hook.verify(&cert, &ints, &node)
+    }));
+    match result {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => Err(verify_err_to_rustls(e)),
+        Err(payload) => {
+            let msg = payload_to_string(payload.as_ref());
+            Err(Error::General(format!("verifier panicked: {msg}")))
+        }
+    }
+}
+
+fn call_client_hook_catching_panic(
+    hook: &Arc<dyn ConsumerClientVerifier>,
+    cert_bytes: Vec<u8>,
+    intermediates_bytes: Vec<Vec<u8>>,
+) -> Result<(), Error> {
+    let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        let cert = CertificateDer::from(cert_bytes);
+        let ints: Vec<CertificateDer<'_>> = intermediates_bytes
+            .iter()
+            .map(|b| CertificateDer::from(b.as_slice()))
+            .collect();
+        hook.verify(&cert, &ints, None)
+    }));
+    match result {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => Err(verify_err_to_rustls(e)),
+        Err(payload) => {
+            let msg = payload_to_string(payload.as_ref());
+            Err(Error::General(format!("verifier panicked: {msg}")))
+        }
+    }
+}
+
+/// Verify a TLS 1.2 signature using the ring default provider.
+fn ring_verify_tls12(
+    message: &[u8],
+    cert: &CertificateDer<'_>,
+    dss: &DigitallySignedStruct,
+) -> Result<HandshakeSignatureValid, Error> {
+    let algos = rustls::crypto::ring::default_provider().signature_verification_algorithms;
+    rustls::crypto::verify_tls12_signature(message, cert, dss, &algos)
+}
+
+/// Verify a TLS 1.3 signature using the ring default provider.
+fn ring_verify_tls13(
+    message: &[u8],
+    cert: &CertificateDer<'_>,
+    dss: &DigitallySignedStruct,
+) -> Result<HandshakeSignatureValid, Error> {
+    let algos = rustls::crypto::ring::default_provider().signature_verification_algorithms;
+    rustls::crypto::verify_tls13_signature(message, cert, dss, &algos)
+}
+
+fn ring_supported_schemes() -> Vec<SignatureScheme> {
+    rustls::crypto::ring::default_provider()
+        .signature_verification_algorithms
+        .supported_schemes()
+        .to_vec()
+}
+
+// ---------------------------------------------------------------------------
+// CatchUnwindServerVerifier
+// ---------------------------------------------------------------------------
+
+/// rustls [`ServerCertVerifier`] shim that:
+/// 1. Delegates chain validation to the inner WebPki verifier.
+/// 2. Calls the consumer's [`ConsumerServerVerifier`] hook under `catch_unwind`.
+pub(crate) struct CatchUnwindServerVerifier {
+    pub inner: Arc<rustls::client::WebPkiServerVerifier>,
+    pub extra: Arc<dyn ConsumerServerVerifier>,
+    pub peer_node: NodeName,
+}
+
+impl fmt::Debug for CatchUnwindServerVerifier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CatchUnwindServerVerifier")
+            .field("peer_node", &self.peer_node)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ServerCertVerifier for CatchUnwindServerVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, Error> {
+        // Step 1: standard X.509 chain validation.
+        self.inner.verify_server_cert(
+            end_entity,
+            intermediates,
+            server_name,
+            ocsp_response,
+            now,
+        )?;
+
+        // Step 2: consumer hook under catch_unwind.
+        let cert_bytes = end_entity.to_vec();
+        let intermediates_bytes: Vec<Vec<u8>> = intermediates.iter().map(|c| c.to_vec()).collect();
+
+        call_server_hook_catching_panic(
+            &self.extra,
+            cert_bytes,
+            intermediates_bytes,
+            self.peer_node.clone(),
+        )?;
+
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CatchUnwindClientVerifier
+// ---------------------------------------------------------------------------
+
+/// rustls [`ClientCertVerifier`] shim that calls the consumer's
+/// [`ConsumerClientVerifier`] hook under `catch_unwind`.
+pub(crate) struct CatchUnwindClientVerifier {
+    pub inner: Arc<dyn ConsumerClientVerifier>,
+}
+
+impl fmt::Debug for CatchUnwindClientVerifier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CatchUnwindClientVerifier")
+            .finish_non_exhaustive()
+    }
+}
+
+impl ClientCertVerifier for CatchUnwindClientVerifier {
+    fn root_hint_subjects(&self) -> &[DistinguishedName] {
+        &[]
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        _now: UnixTime,
+    ) -> Result<ClientCertVerified, Error> {
+        let cert_bytes = end_entity.to_vec();
+        let intermediates_bytes: Vec<Vec<u8>> = intermediates.iter().map(|c| c.to_vec()).collect();
+
+        call_client_hook_catching_panic(&self.inner, cert_bytes, intermediates_bytes)?;
+
+        Ok(ClientCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        ring_verify_tls12(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        ring_verify_tls13(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        ring_supported_schemes()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// NoOpServerVerifier -- TlsMode::Insecure client side
+// ---------------------------------------------------------------------------
+
+/// A server cert verifier that accepts everything.
+///
+/// **Test fixtures only.** Never use in production.
+#[derive(Debug)]
+pub(crate) struct NoOpServerVerifier;
+
+impl ServerCertVerifier for NoOpServerVerifier {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        ring_verify_tls12(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        ring_verify_tls13(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        ring_supported_schemes()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// NoOpClientVerifier -- TlsMode::Insecure server side
+// ---------------------------------------------------------------------------
+
+/// A client cert verifier that accepts everything (including absent certs).
+///
+/// **Test fixtures only.** Never use in production.
+#[derive(Debug)]
+pub(crate) struct NoOpClientVerifier;
+
+impl ClientCertVerifier for NoOpClientVerifier {
+    fn root_hint_subjects(&self) -> &[DistinguishedName] {
+        &[]
+    }
+
+    fn client_auth_mandatory(&self) -> bool {
+        false
+    }
+
+    fn offer_client_auth(&self) -> bool {
+        false
+    }
+
+    fn verify_client_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _now: UnixTime,
+    ) -> Result<ClientCertVerified, Error> {
+        Ok(ClientCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        ring_verify_tls12(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        ring_verify_tls13(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        ring_supported_schemes()
+    }
+}

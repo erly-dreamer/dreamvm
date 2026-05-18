@@ -1,0 +1,606 @@
+//! TLS-dist handshake drivers: initiator (`connect`) and acceptor
+//! (`TlsListener::accept`).
+//!
+//! The structure mirrors `rizer-erldist-blocking`'s `run_handshake` and
+//! `run_acceptor_handshake_inner`. The key difference: TLS handshake
+//! completes first (OTP's "TLS first, then dist" layering), then the
+//! unmodified dist handshake runs over the encrypted channel.
+//!
+//! Reference: `inet_tls_dist.erl:do_setup/7` (initiator) and
+//! `inet_tls_dist.erl:accept_one/3` (acceptor).
+
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use rustls::pki_types::ServerName;
+
+use rizer_epmd_blocking::{AddressFamily, PortResponse};
+use rizer_erldist::{Handshake, HandshakeEvent};
+use rizer_erldist_blocking::TickConfig;
+use rizer_symbols::NodeName;
+
+use crate::config::{
+    TlsAcceptOptions, TlsConnectOptions, build_client_config, build_server_config,
+};
+use crate::connection::{TlsDistConnection, TlsStream, is_timeout_error};
+use crate::error::{TimeoutStage, TlsDistBlockingError};
+
+// ---------------------------------------------------------------------------
+// connect -- full initiator flow
+// ---------------------------------------------------------------------------
+
+/// Establish a TLS Erlang distribution connection to `peer`.
+///
+/// Performs in order:
+/// 1. EPMD port lookup.
+/// 2. TCP connect.
+/// 3. TLS handshake (via rustls; TLS first per OTP's `inet_tls_dist` layering).
+/// 4. Optional additional cert verification hook.
+/// 5. Dist initiator handshake over the TLS stream.
+/// 6. Returns a fully-established [`TlsDistConnection`].
+pub fn connect(
+    local: &rizer_erldist::HandshakeIdentity,
+    peer: &NodeName,
+    cookie: &str,
+    options: &TlsConnectOptions,
+) -> Result<TlsDistConnection, TlsDistBlockingError> {
+    validate_tick(&options.tick)?;
+
+    // Step 1: EPMD lookup.
+    let port_response = rizer_epmd_blocking::port_please(peer.name(), peer.host(), &options.epmd)
+        .map_err(|source| TlsDistBlockingError::EpmdLookup { source })?;
+
+    let node_reg = match port_response {
+        PortResponse::Found(reg) => reg,
+        PortResponse::NotFound { .. } => {
+            return Err(TlsDistBlockingError::PeerNotRegistered {
+                name: peer.to_string(),
+            });
+        }
+    };
+
+    let peer_port = node_reg.port;
+
+    // Step 2: resolve peer host and TCP connect.
+    let peer_addr = resolve_peer(peer.host(), peer_port, options)?;
+
+    let tcp = TcpStream::connect_timeout(&peer_addr, options.connect_timeout).map_err(|e| {
+        if is_timeout_error(&e) {
+            TlsDistBlockingError::Timeout {
+                stage: TimeoutStage::Connect,
+            }
+        } else {
+            TlsDistBlockingError::Connect {
+                addr: peer_addr,
+                source: e,
+            }
+        }
+    })?;
+    tcp.set_nodelay(true).ok();
+
+    connect_over_tcp(tcp, peer_addr, local, peer, cookie, options)
+}
+
+/// Test helper: bypass EPMD and connect directly to a known address.
+#[doc(hidden)]
+pub fn connect_at(
+    addr: SocketAddr,
+    local: &rizer_erldist::HandshakeIdentity,
+    peer: &NodeName,
+    cookie: &str,
+    options: &TlsConnectOptions,
+) -> Result<TlsDistConnection, TlsDistBlockingError> {
+    validate_tick(&options.tick)?;
+
+    let tcp = TcpStream::connect_timeout(&addr, options.connect_timeout).map_err(|e| {
+        if is_timeout_error(&e) {
+            TlsDistBlockingError::Timeout {
+                stage: TimeoutStage::Connect,
+            }
+        } else {
+            TlsDistBlockingError::Connect { addr, source: e }
+        }
+    })?;
+    tcp.set_nodelay(true).ok();
+
+    connect_over_tcp(tcp, addr, local, peer, cookie, options)
+}
+
+fn connect_over_tcp(
+    tcp: TcpStream,
+    _peer_addr: SocketAddr,
+    local: &rizer_erldist::HandshakeIdentity,
+    peer: &NodeName,
+    cookie: &str,
+    options: &TlsConnectOptions,
+) -> Result<TlsDistConnection, TlsDistBlockingError> {
+    // Set handshake-phase timeout; we use connect_timeout as a reasonable bound.
+    let hs_timeout = options.connect_timeout;
+    tcp.set_read_timeout(Some(hs_timeout))
+        .map_err(|source| TlsDistBlockingError::Read { source })?;
+    tcp.set_write_timeout(Some(hs_timeout))
+        .map_err(|source| TlsDistBlockingError::Write { source })?;
+
+    // Step 3: TLS handshake.
+    // OTP's do_setup calls ssl:connect/4 and only after that builds the
+    // dist HSData (inet_tls_dist.erl:664,686-694). Mirror that order.
+    let client_config = build_client_config(&options.tls, peer.clone())?;
+
+    let server_name: ServerName<'static> =
+        if let Some(sn) = options.tls.server_name_override.clone() {
+            sn
+        } else {
+            // Use the peer's host portion as SNI, mirroring OTP's
+            // {server_name_indication, Host} in do_setup/7.
+            ServerName::try_from(peer.host().to_owned()).map_err(|_| {
+                TlsDistBlockingError::TlsHandshake {
+                    source: rustls::Error::General(format!(
+                        "peer host {:?} is not a valid SNI hostname",
+                        peer.host()
+                    )),
+                }
+            })?
+        };
+
+    let conn = rustls::ClientConnection::new(Arc::new(client_config), server_name)
+        .map_err(|source| TlsDistBlockingError::TlsHandshake { source })?;
+
+    let mut tls_stream = rustls::StreamOwned::new(conn, tcp);
+
+    // Drive TLS handshake to completion by writing 0 bytes (forces handshake).
+    // rustls defers the handshake until the first I/O operation; a write of 0
+    // bytes triggers it without sending application data.
+    complete_tls_handshake_client(&mut tls_stream)?;
+
+    // Step 4: additional cert verifier hook.
+    // The CatchUnwindServerVerifier shim (wired during build_client_config)
+    // already ran during the TLS handshake. No additional call needed here;
+    // rustls invoked the shim's verify_server_cert and any error would have
+    // surfaced as TlsHandshake above. The hook is in the shim.
+
+    // Step 5: dist initiator handshake over the TLS stream.
+    let stream = TlsStream::Client(tls_stream);
+    run_initiator_dist_handshake(stream, local, peer, cookie, options)
+}
+
+/// Drive the TLS handshake to completion on the client side.
+///
+/// `rustls::StreamOwned::read()` internally calls `complete_io` which drives
+/// both the write and read halves of the TLS handshake. We issue a zero-byte
+/// read to trigger handshake completion; once `is_handshaking()` is false
+/// the stream is ready for application data.
+fn complete_tls_handshake_client(
+    stream: &mut rustls::StreamOwned<rustls::ClientConnection, TcpStream>,
+) -> Result<(), TlsDistBlockingError> {
+    // Loop until the full TLS handshake is complete.
+    // complete_io drives both write and read halves of the handshake.
+    while stream.conn.is_handshaking() {
+        match stream.conn.complete_io(&mut stream.sock) {
+            Ok(_) => {}
+            Err(e) if is_timeout_error(&e) => {
+                return Err(TlsDistBlockingError::Timeout {
+                    stage: TimeoutStage::Connect,
+                });
+            }
+            Err(e) => {
+                return Err(TlsDistBlockingError::TlsHandshake {
+                    source: rustls::Error::General(e.to_string()),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Drive the TLS handshake to completion on the server side.
+fn complete_tls_handshake_server(
+    stream: &mut rustls::StreamOwned<rustls::ServerConnection, TcpStream>,
+) -> Result<(), TlsDistBlockingError> {
+    while stream.conn.is_handshaking() {
+        match stream.conn.complete_io(&mut stream.sock) {
+            Ok(_) => {}
+            Err(e) if is_timeout_error(&e) => {
+                return Err(TlsDistBlockingError::Timeout {
+                    stage: TimeoutStage::AcceptHandshakeRead,
+                });
+            }
+            Err(e) => {
+                return Err(TlsDistBlockingError::TlsHandshake {
+                    source: rustls::Error::General(e.to_string()),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Run the dist initiator handshake over an already-established TLS stream.
+fn run_initiator_dist_handshake(
+    mut stream: TlsStream,
+    local: &rizer_erldist::HandshakeIdentity,
+    peer: &NodeName,
+    cookie: &str,
+    options: &TlsConnectOptions,
+) -> Result<TlsDistConnection, TlsDistBlockingError> {
+    let (mut handshake, initial_bytes) =
+        Handshake::initiate(local.clone(), peer.clone(), cookie, 0);
+
+    stream
+        .write_all(&initial_bytes)
+        .map_err(|e| hs_write_err(e, TimeoutStage::HandshakeWrite))?;
+
+    let mut read_buf = vec![0u8; 4096];
+
+    let (peer_info, negotiated_flags) = 'hs: loop {
+        let n = match stream.read(&mut read_buf) {
+            Ok(0) => {
+                return Err(TlsDistBlockingError::ClosedDuringHandshake {
+                    reason: rizer_erldist::CloseReason::Eof,
+                });
+            }
+            Ok(n) => n,
+            Err(e) if is_timeout_error(&e) => {
+                return Err(TlsDistBlockingError::Timeout {
+                    stage: TimeoutStage::HandshakeRead,
+                });
+            }
+            Err(source) => return Err(TlsDistBlockingError::Read { source }),
+        };
+
+        let events = handshake.feed_bytes(&read_buf[..n]);
+        for event in events {
+            match event {
+                HandshakeEvent::WriteBytes(bytes) => {
+                    stream
+                        .write_all(&bytes)
+                        .map_err(|e| hs_write_err(e, TimeoutStage::HandshakeWrite))?;
+                }
+                HandshakeEvent::HandshakeComplete {
+                    peer,
+                    negotiated_flags,
+                } => {
+                    break 'hs (peer, negotiated_flags);
+                }
+                HandshakeEvent::AuthFailed { stage } => {
+                    return Err(TlsDistBlockingError::AuthFailed { stage });
+                }
+                HandshakeEvent::UnsupportedVersion { peer_supports } => {
+                    return Err(TlsDistBlockingError::PeerVersionTooOld { peer_supports });
+                }
+                HandshakeEvent::MissingMandatoryFlag { flag } => {
+                    return Err(TlsDistBlockingError::MissingMandatoryFlag { flag });
+                }
+                HandshakeEvent::Closed { reason } => {
+                    return Err(TlsDistBlockingError::ClosedDuringHandshake { reason });
+                }
+                HandshakeEvent::StatusAlive { .. }
+                | HandshakeEvent::DynamicNameAssigned { .. }
+                | HandshakeEvent::EarlyStatus { .. }
+                | HandshakeEvent::ChallengeReplyMismatch { .. }
+                | HandshakeEvent::FlagNegotiationFailed { .. } => {}
+            }
+        }
+    };
+
+    let connection = handshake
+        .into_connection()
+        .expect("Handshake::into_connection invariant: HandshakeComplete observed in loop");
+
+    // Reset to steady-state timeouts.
+    set_tcp_timeouts(&stream, options.tick.poll_interval)?;
+
+    let now = Instant::now();
+    Ok(TlsDistConnection::build(
+        stream,
+        connection,
+        peer_info,
+        negotiated_flags,
+        options.tick.clone(),
+        now,
+        local.node_name.clone(),
+        local.creation(),
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// TlsListener
+// ---------------------------------------------------------------------------
+
+/// A listening TLS Erlang distribution acceptor.
+///
+/// Created by [`TlsListener::bind`]. Accepts inbound TLS connections,
+/// completes the TLS handshake, then drives the dist acceptor handshake.
+/// Returns fully-established [`TlsDistConnection`] values from `accept`.
+pub struct TlsListener {
+    listener: TcpListener,
+    local: rizer_erldist::HandshakeIdentity,
+    cookie: String,
+    options: TlsAcceptOptions,
+}
+
+impl TlsListener {
+    /// Bind a TLS dist listener to `addr`.
+    pub fn bind(
+        addr: SocketAddr,
+        identity: rizer_erldist::HandshakeIdentity,
+        cookie: String,
+        options: TlsAcceptOptions,
+    ) -> Result<Self, TlsDistBlockingError> {
+        validate_tick(&options.tick)?;
+        let listener = TcpListener::bind(addr)
+            .map_err(|source| TlsDistBlockingError::Bind { addr, source })?;
+        Ok(TlsListener {
+            listener,
+            local: identity,
+            cookie,
+            options,
+        })
+    }
+
+    /// The local address this listener is bound to.
+    pub fn local_addr(&self) -> SocketAddr {
+        self.listener
+            .local_addr()
+            .expect("TcpListener::local_addr after successful bind")
+    }
+
+    /// Accept one incoming TLS distribution connection.
+    ///
+    /// Blocks until a peer connects, then performs:
+    /// 1. TLS handshake (server side).
+    /// 2. Optional `client_cert_verifier` hook.
+    /// 3. Dist acceptor handshake.
+    /// 4. Returns a fully-established [`TlsDistConnection`].
+    ///
+    /// On a verifier panic or error, returns a typed error and the listener
+    /// continues serving subsequent connections.
+    pub fn accept(&mut self) -> Result<TlsDistConnection, TlsDistBlockingError> {
+        let (tcp, _peer_addr) = self
+            .listener
+            .accept()
+            .map_err(|source| TlsDistBlockingError::Accept { source })?;
+
+        tcp.set_nodelay(true).ok();
+        tcp.set_read_timeout(Some(self.options.accept_timeout)).ok();
+        tcp.set_write_timeout(Some(self.options.accept_timeout))
+            .ok();
+
+        // Build rustls ServerConfig from options.tls.
+        // We need to clone the server config fields; take by ref.
+        let server_config = {
+            use crate::config::TlsServerConfig;
+            // Clone all fields to build a fresh ServerConfig per connection.
+            let tls = TlsServerConfig {
+                mode: self.options.tls.mode,
+                server_cert_chain: self.options.tls.server_cert_chain.clone(),
+                server_private_key: self.options.tls.server_private_key.clone_key(),
+                client_cert_verifier: self.options.tls.client_cert_verifier.clone(),
+                allowed_versions: self.options.tls.allowed_versions.clone(),
+            };
+            build_server_config(tls)?
+        };
+
+        let server_conn = rustls::ServerConnection::new(Arc::new(server_config))
+            .map_err(|source| TlsDistBlockingError::TlsHandshake { source })?;
+
+        let mut tls_stream = rustls::StreamOwned::new(server_conn, tcp);
+
+        complete_tls_handshake_server(&mut tls_stream)?;
+
+        let stream = TlsStream::Server(tls_stream);
+        run_acceptor_dist_handshake(stream, &self.local, &self.cookie, &self.options)
+    }
+}
+
+/// Run the dist acceptor handshake over an already-established TLS stream.
+///
+/// Mirrors `run_acceptor_handshake_inner` in `rizer-erldist-blocking`.
+/// Always uses `AcceptDecision::Accept` (no predicate in the TLS path v0.1).
+fn run_acceptor_dist_handshake(
+    mut stream: TlsStream,
+    local: &rizer_erldist::HandshakeIdentity,
+    cookie: &str,
+    options: &TlsAcceptOptions,
+) -> Result<TlsDistConnection, TlsDistBlockingError> {
+    // Read the send_name frame: 2-byte length prefix + body.
+    let mut len_buf = [0u8; 2];
+    stream
+        .read_exact(&mut len_buf)
+        .map_err(|source| TlsDistBlockingError::Read { source })?;
+    let frame_len = u16::from_be_bytes(len_buf) as usize;
+    let mut frame_body = vec![0u8; frame_len];
+    stream
+        .read_exact(&mut frame_body)
+        .map_err(|source| TlsDistBlockingError::Read { source })?;
+
+    // Reconstitute the full framed bytes for Handshake::accept.
+    let mut full_frame = Vec::with_capacity(2 + frame_len);
+    full_frame.extend_from_slice(&len_buf);
+    full_frame.extend_from_slice(&frame_body);
+
+    let mut handshake = Handshake::accept(local.clone(), cookie);
+
+    let events = handshake.feed_bytes(&full_frame);
+    for event in events {
+        match event {
+            HandshakeEvent::WriteBytes(bytes) => {
+                stream
+                    .write_all(&bytes)
+                    .map_err(|e| hs_write_err(e, TimeoutStage::AcceptHandshakeWrite))?;
+            }
+            HandshakeEvent::Closed { reason } => {
+                return Err(TlsDistBlockingError::ClosedDuringHandshake { reason });
+            }
+            HandshakeEvent::AuthFailed { stage } => {
+                return Err(TlsDistBlockingError::AuthFailed { stage });
+            }
+            HandshakeEvent::MissingMandatoryFlag { flag } => {
+                return Err(TlsDistBlockingError::MissingMandatoryFlag { flag });
+            }
+            _ => {}
+        }
+    }
+
+    let mut read_buf = vec![0u8; 4096];
+
+    let (peer_info, negotiated_flags) = 'hs: loop {
+        let n = match stream.read(&mut read_buf) {
+            Ok(0) => {
+                return Err(TlsDistBlockingError::ClosedDuringHandshake {
+                    reason: rizer_erldist::CloseReason::Eof,
+                });
+            }
+            Ok(n) => n,
+            Err(e) if is_timeout_error(&e) => {
+                return Err(TlsDistBlockingError::Timeout {
+                    stage: TimeoutStage::AcceptHandshakeRead,
+                });
+            }
+            Err(source) => return Err(TlsDistBlockingError::Read { source }),
+        };
+
+        let events = handshake.feed_bytes(&read_buf[..n]);
+        for event in events {
+            match event {
+                HandshakeEvent::WriteBytes(bytes) => {
+                    stream
+                        .write_all(&bytes)
+                        .map_err(|e| hs_write_err(e, TimeoutStage::AcceptHandshakeWrite))?;
+                }
+                HandshakeEvent::HandshakeComplete {
+                    peer,
+                    negotiated_flags,
+                } => {
+                    break 'hs (peer, negotiated_flags);
+                }
+                HandshakeEvent::AuthFailed { stage } => {
+                    return Err(TlsDistBlockingError::AuthFailed { stage });
+                }
+                HandshakeEvent::UnsupportedVersion { peer_supports } => {
+                    return Err(TlsDistBlockingError::PeerVersionTooOld { peer_supports });
+                }
+                HandshakeEvent::MissingMandatoryFlag { flag } => {
+                    return Err(TlsDistBlockingError::MissingMandatoryFlag { flag });
+                }
+                HandshakeEvent::Closed { reason } => {
+                    return Err(TlsDistBlockingError::ClosedDuringHandshake { reason });
+                }
+                HandshakeEvent::StatusAlive { .. }
+                | HandshakeEvent::DynamicNameAssigned { .. }
+                | HandshakeEvent::EarlyStatus { .. }
+                | HandshakeEvent::ChallengeReplyMismatch { .. }
+                | HandshakeEvent::FlagNegotiationFailed { .. } => {}
+            }
+        }
+    };
+
+    let connection = handshake
+        .into_connection()
+        .expect("Handshake::into_connection invariant: HandshakeComplete observed in loop");
+
+    set_tcp_timeouts(&stream, options.tick.poll_interval)?;
+
+    let now = Instant::now();
+    Ok(TlsDistConnection::build(
+        stream,
+        connection,
+        peer_info,
+        negotiated_flags,
+        options.tick.clone(),
+        now,
+        local.node_name.clone(),
+        local.creation(),
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+fn validate_tick(tick: &TickConfig) -> Result<(), TlsDistBlockingError> {
+    if !(4..=1000).contains(&tick.tick_intensity) {
+        return Err(TlsDistBlockingError::InvalidTickConfig {
+            reason: "tick_intensity must be in 4..=1000",
+        });
+    }
+    if tick.backpressure_warn_pct == 0
+        || tick.backpressure_warn_pct >= 100
+        || tick.backpressure_recover_pct == 0
+        || tick.backpressure_recover_pct >= 100
+        || tick.backpressure_recover_pct >= tick.backpressure_warn_pct
+    {
+        return Err(TlsDistBlockingError::InvalidTickConfig {
+            reason: "backpressure thresholds must be in 1..=99 and warn > recover",
+        });
+    }
+    Ok(())
+}
+
+fn hs_write_err(e: std::io::Error, stage: TimeoutStage) -> TlsDistBlockingError {
+    if is_timeout_error(&e) {
+        TlsDistBlockingError::Timeout { stage }
+    } else {
+        TlsDistBlockingError::Write { source: e }
+    }
+}
+
+fn resolve_peer(
+    host: &str,
+    port: u16,
+    options: &TlsConnectOptions,
+) -> Result<SocketAddr, TlsDistBlockingError> {
+    if let Some(ip) = options.address {
+        let addr = SocketAddr::new(ip, port);
+        let passes = match options.address_family {
+            AddressFamily::V4 => addr.is_ipv4(),
+            AddressFamily::V6 => addr.is_ipv6(),
+            AddressFamily::Auto => true,
+        };
+        if !passes {
+            return Err(TlsDistBlockingError::NoAddress {
+                host: host.to_owned(),
+                family: options.address_family,
+            });
+        }
+        return Ok(addr);
+    }
+
+    let addrs: Vec<SocketAddr> = (host, port)
+        .to_socket_addrs()
+        .map_err(|source| TlsDistBlockingError::Resolve {
+            host: host.to_owned(),
+            source,
+        })?
+        .collect();
+
+    let filtered: Vec<SocketAddr> = match options.address_family {
+        AddressFamily::V4 => addrs.into_iter().filter(|a| a.is_ipv4()).collect(),
+        AddressFamily::V6 => addrs.into_iter().filter(|a| a.is_ipv6()).collect(),
+        AddressFamily::Auto => {
+            let v4: Vec<_> = addrs.iter().filter(|a| a.is_ipv4()).copied().collect();
+            if !v4.is_empty() {
+                v4
+            } else {
+                addrs.into_iter().filter(|a| a.is_ipv6()).collect()
+            }
+        }
+    };
+
+    filtered
+        .into_iter()
+        .next()
+        .ok_or_else(|| TlsDistBlockingError::NoAddress {
+            host: host.to_owned(),
+            family: options.address_family,
+        })
+}
+
+fn set_tcp_timeouts(stream: &TlsStream, dur: Duration) -> Result<(), TlsDistBlockingError> {
+    let tcp = stream.get_ref_tcp();
+    tcp.set_read_timeout(Some(dur))
+        .map_err(|source| TlsDistBlockingError::Read { source })?;
+    tcp.set_write_timeout(Some(dur))
+        .map_err(|source| TlsDistBlockingError::Write { source })
+}

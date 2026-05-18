@@ -1,0 +1,56 @@
+//! TLS variant of `rizer-erldist-blocking`.
+//!
+//! Drives the same sans-io [`Handshake`] and [`Connection`] state machines
+//! from `rizer-erldist`, but the transport is
+//! `rustls::StreamOwned<_, TcpStream>` instead of a raw `TcpStream`.
+//! Wire-compatible with OTP's `inet_tls_dist`: TLS handshake completes first,
+//! then the unmodified dist handshake exchanges over the encrypted channel.
+//!
+//! Reference: `lib/ssl/src/inet_tls_dist.erl` (`do_setup/7` for the
+//! initiator path, `accept_one/3` for the acceptor path).
+//!
+//! Layer 5 per `crates/xtask/src/main.rs::layer_map`. Same-layer DAG over
+//! `rizer-erldist-blocking` (also layer 5) per ADR 0009.
+
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+mod config;
+mod connection;
+mod error;
+mod handshake;
+mod verifier;
+
+// ---------------------------------------------------------------------------
+// Re-exports from rizer-erldist
+// ---------------------------------------------------------------------------
+
+pub use rizer_erldist::{
+    Adapter, AtomCacheStats, AuthStage, CloseReason, Connection, DFlag, DFlags, DistError,
+    DistEvent, DistMessage, HandshakeIdentity, HandshakeRole, MonitorTarget, PeerInfo,
+};
+
+// ---------------------------------------------------------------------------
+// Re-exports from rizer-erldist-blocking (shared types, no import noise)
+// ---------------------------------------------------------------------------
+
+pub use rizer_erldist_blocking::{
+    AcceptDecision, ClockSource, DistConnectionEvent, DistConnectionStats, TickConfig, TimeoutStage,
+};
+
+pub use rizer_epmd_blocking::AddressFamily;
+
+// ---------------------------------------------------------------------------
+// This crate's public surface
+// ---------------------------------------------------------------------------
+
+pub use config::{
+    ClientCertVerifier, ServerCertVerifier, TlsAcceptOptions, TlsConfig, TlsConnectOptions,
+    TlsMode, TlsServerConfig, tls_config_from_pem_files, tls_server_config_from_pem_files,
+};
+
+pub use connection::{TlsDistConnection, TlsDistConnectionStats};
+
+pub use error::{ConfigError, TlsDistBlockingError, VerifyError};
+
+pub use handshake::{TlsListener, connect, connect_at};

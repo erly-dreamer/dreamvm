@@ -1,0 +1,335 @@
+//! Error types for `rizer-erldist-tls-blocking`.
+
+use std::fmt;
+use std::io;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+
+pub use rizer_erldist::{DFlag, DistError};
+pub use rizer_erldist_blocking::{AuthStage, CloseReason, TimeoutStage};
+
+// ---------------------------------------------------------------------------
+// VerifyError
+// ---------------------------------------------------------------------------
+
+/// Error returned by consumer-supplied cert verifier callbacks.
+///
+/// Also produced synthetically when a verifier panics: the panic payload is
+/// rendered to a `String` and wrapped as `"verifier panicked: ..."`.
+#[derive(Debug, Clone)]
+pub struct VerifyError {
+    /// Human-readable reason for the verification failure.
+    pub reason: String,
+}
+
+impl fmt::Display for VerifyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "cert verification failed: {}", self.reason)
+    }
+}
+
+impl std::error::Error for VerifyError {}
+
+// ---------------------------------------------------------------------------
+// ConfigError
+// ---------------------------------------------------------------------------
+
+/// Error produced by [`crate::tls_config_from_pem_files`] and related
+/// configuration helpers.
+#[derive(Debug)]
+pub enum ConfigError {
+    /// File I/O failed reading a PEM file.
+    Io {
+        /// Path that caused the failure.
+        path: PathBuf,
+        /// Underlying I/O error.
+        source: io::Error,
+    },
+    /// The PEM data at `path` could not be parsed.
+    InvalidPem {
+        /// Path that caused the failure.
+        path: PathBuf,
+        /// Reason string from the PEM parser.
+        reason: String,
+    },
+    /// The PEM file exists and is valid PEM but contains no certificates.
+    NoCertsInChain {
+        /// Path that was parsed.
+        path: PathBuf,
+    },
+    /// `TlsMode::MutualAuth` requires `client_cert_chain` and
+    /// `client_private_key` but at least one was absent.
+    MissingClientMaterial,
+    /// rustls rejected the TLS configuration (e.g., unsupported private key
+    /// type, inconsistent cert chain).
+    TlsConfig {
+        /// Underlying rustls error.
+        source: rustls::Error,
+    },
+}
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io { path, source } => {
+                write!(f, "I/O error reading {}: {source}", path.display())
+            }
+            Self::InvalidPem { path, reason } => {
+                write!(f, "invalid PEM at {}: {reason}", path.display())
+            }
+            Self::NoCertsInChain { path } => {
+                write!(f, "no certificates found in {}", path.display())
+            }
+            Self::MissingClientMaterial => write!(
+                f,
+                "TlsMode::MutualAuth requires both client_cert_chain and client_private_key"
+            ),
+            Self::TlsConfig { source } => {
+                write!(f, "rustls configuration error: {source}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ConfigError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io { source, .. } => Some(source),
+            Self::TlsConfig { source } => Some(source),
+            _ => None,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TlsDistBlockingError
+// ---------------------------------------------------------------------------
+
+/// Errors produced by `rizer-erldist-tls-blocking` entry points.
+#[derive(Debug)]
+pub enum TlsDistBlockingError {
+    /// The EPMD `port_please` call failed.
+    EpmdLookup {
+        /// Underlying EPMD adapter error.
+        source: rizer_epmd_blocking::EpmdBlockingError,
+    },
+    /// The peer node is not registered with EPMD.
+    PeerNotRegistered {
+        /// The full node name that was not found.
+        name: String,
+    },
+    /// DNS / address resolution failed for the peer host.
+    Resolve {
+        /// Hostname that failed to resolve.
+        host: String,
+        /// Underlying I/O error.
+        source: io::Error,
+    },
+    /// DNS resolved but no address matched the requested address family.
+    NoAddress {
+        /// Hostname that was resolved.
+        host: String,
+        /// Address-family filter that was applied.
+        family: rizer_epmd_blocking::AddressFamily,
+    },
+    /// TCP connect to the peer failed.
+    Connect {
+        /// Address that was attempted.
+        addr: SocketAddr,
+        /// Underlying I/O error.
+        source: io::Error,
+    },
+    /// TCP bind failed.
+    Bind {
+        /// Address that was attempted.
+        addr: SocketAddr,
+        /// Underlying I/O error.
+        source: io::Error,
+    },
+    /// TCP accept failed.
+    Accept {
+        /// Underlying I/O error.
+        source: io::Error,
+    },
+    /// Writing to the TLS stream failed.
+    Write {
+        /// Underlying I/O error.
+        source: io::Error,
+    },
+    /// Reading from the TLS stream failed.
+    Read {
+        /// Underlying I/O error.
+        source: io::Error,
+    },
+    /// A timeout occurred at the given stage.
+    Timeout {
+        /// Which stage timed out.
+        stage: TimeoutStage,
+    },
+    /// The TLS handshake failed.
+    TlsHandshake {
+        /// Underlying rustls error.
+        source: rustls::Error,
+    },
+    /// A cert verifier callback returned an error (or panicked).
+    TlsCertVerification {
+        /// The verifier error (may be a synthetic panic representation).
+        source: VerifyError,
+    },
+    /// The `TlsConfig` or `TlsServerConfig` is invalid.
+    TlsConfiguration {
+        /// The configuration error.
+        source: ConfigError,
+    },
+    /// The peer closed the connection mid-handshake.
+    ClosedDuringHandshake {
+        /// The reason the connection closed.
+        reason: CloseReason,
+    },
+    /// Cookie digest mismatch; the peer used a different cookie.
+    AuthFailed {
+        /// Which handshake stage produced the failure.
+        stage: AuthStage,
+    },
+    /// The peer uses an older dist protocol version than v0.1 supports.
+    PeerVersionTooOld {
+        /// The version the peer reported, if it could be parsed.
+        peer_supports: Option<u16>,
+    },
+    /// The peer did not set a flag that v0.1 requires.
+    MissingMandatoryFlag {
+        /// The flag that was absent.
+        flag: DFlag,
+    },
+    /// `Connection::send` failed to encode the outbound message.
+    EncodeOnSend {
+        /// Underlying state-machine error.
+        source: DistError,
+    },
+    /// The `Connection::feed_bytes` call returned a `BadFrame` event.
+    DecodeAfterHandshake {
+        /// Underlying state-machine error.
+        source: DistError,
+    },
+    /// The internal write buffer exceeded `TickConfig::max_pending_writes_bytes`.
+    WriteBufferFull {
+        /// Current number of bytes queued.
+        pending_bytes: usize,
+    },
+    /// No inbound data was received within `TickConfig::net_ticktime`.
+    PeerNotResponding,
+    /// `TickConfig::tick_intensity` is outside the required `4..=1000` range,
+    /// or backpressure thresholds are invalid.
+    InvalidTickConfig {
+        /// Human-readable explanation.
+        reason: &'static str,
+    },
+    /// A health-check reply did not match the expected shape.
+    HealthCheckMismatch,
+    /// Attempted to use a `TlsDistConnection` that has already been closed.
+    Closed,
+}
+
+impl fmt::Display for TlsDistBlockingError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EpmdLookup { source } => {
+                write!(f, "EPMD port lookup failed: {source}")
+            }
+            Self::PeerNotRegistered { name } => {
+                write!(f, "peer node {name:?} is not registered with EPMD")
+            }
+            Self::Resolve { host, source } => {
+                write!(f, "DNS resolution failed for {host:?}: {source}")
+            }
+            Self::NoAddress { host, family } => {
+                write!(
+                    f,
+                    "no {family} address found for {host:?} after DNS resolution"
+                )
+            }
+            Self::Connect { addr, source } => {
+                write!(f, "TCP connect to {addr} failed: {source}")
+            }
+            Self::Bind { addr, source } => {
+                write!(f, "TCP bind to {addr} failed: {source}")
+            }
+            Self::Accept { source } => {
+                write!(f, "TCP accept failed: {source}")
+            }
+            Self::Write { source } => write!(f, "socket write failed: {source}"),
+            Self::Read { source } => write!(f, "socket read failed: {source}"),
+            Self::Timeout { stage } => write!(f, "distribution {stage} timed out"),
+            Self::TlsHandshake { source } => {
+                write!(f, "TLS handshake failed: {source}")
+            }
+            Self::TlsCertVerification { source } => {
+                write!(f, "TLS certificate verification failed: {source}")
+            }
+            Self::TlsConfiguration { source } => {
+                write!(f, "TLS configuration error: {source}")
+            }
+            Self::ClosedDuringHandshake { reason } => {
+                write!(f, "connection closed during handshake: {reason}")
+            }
+            Self::AuthFailed { stage } => {
+                write!(f, "authentication failed at {stage} stage (bad cookie)")
+            }
+            Self::PeerVersionTooOld { peer_supports } => match peer_supports {
+                Some(v) => write!(
+                    f,
+                    "peer supports dist version {v}; v0.1 requires v6 (OTP 23+)"
+                ),
+                None => write!(
+                    f,
+                    "peer sent legacy 'n' packet (OTP 22 or earlier); requires OTP 23+"
+                ),
+            },
+            Self::MissingMandatoryFlag { flag } => {
+                write!(f, "peer is missing required capability flag {flag:?}")
+            }
+            Self::EncodeOnSend { source } => {
+                write!(f, "message encode failed on send: {source}")
+            }
+            Self::DecodeAfterHandshake { source } => {
+                write!(f, "distribution frame decode error: {source}")
+            }
+            Self::WriteBufferFull { pending_bytes } => write!(
+                f,
+                "write buffer full: {pending_bytes} bytes pending \
+                 (exceeds max_pending_writes_bytes)"
+            ),
+            Self::PeerNotResponding => write!(
+                f,
+                "peer not responding: no inbound data within net_ticktime"
+            ),
+            Self::InvalidTickConfig { reason } => {
+                write!(f, "invalid tick configuration: {reason}")
+            }
+            Self::HealthCheckMismatch => {
+                write!(f, "health check reply did not match expected shape")
+            }
+            Self::Closed => write!(f, "connection is already closed"),
+        }
+    }
+}
+
+impl std::error::Error for TlsDistBlockingError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::EpmdLookup { source } => Some(source),
+            Self::Resolve { source, .. } => Some(source),
+            Self::Connect { source, .. } => Some(source),
+            Self::Bind { source, .. } => Some(source),
+            Self::Accept { source } => Some(source),
+            Self::Write { source } => Some(source),
+            Self::Read { source } => Some(source),
+            Self::TlsHandshake { source } => Some(source),
+            Self::TlsCertVerification { source } => Some(source),
+            Self::TlsConfiguration { source } => Some(source),
+            Self::EncodeOnSend { source } => Some(source),
+            Self::DecodeAfterHandshake { source } => Some(source),
+            _ => None,
+        }
+    }
+}

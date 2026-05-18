@@ -975,6 +975,7 @@ fn layer_map() -> HashMap<&'static str, u32> {
         // trace lifecycle in lockstep with the dist control plane.
         ("rizer-epmd-blocking", 5),
         ("rizer-erldist-blocking", 5),
+        ("rizer-erldist-tls-blocking", 5),
         ("rizer-code-server-model", 5),
         ("rizer-callgraph", 5),
         ("rizer-xref", 5),
