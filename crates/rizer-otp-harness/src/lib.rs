@@ -738,3 +738,59 @@ where
     }
     Err(last_err.expect("attempts >= 1 guarantees at least one error if we reached here"))
 }
+
+/// Retry `op` until `predicate(&result)` is true OR `deadline` is reached.
+///
+/// Returns the last result produced by `op` -- the caller asserts on its shape.
+/// Unlike [`poll_until`] which returns `Result<T, String>` and loses the
+/// partial result on timeout, this primitive returns the value type directly
+/// so the caller can inspect partial-success state (e.g. how many of N peers
+/// responded before the deadline).
+///
+/// `sleep_between` is applied before every attempt after the first. The
+/// deadline is checked AFTER each attempt -- meaning at least one attempt
+/// always runs, and the deadline bounds total elapsed time, not per-attempt
+/// time.
+///
+/// Use this when:
+///   - The operation produces a structured result (e.g. `FleetResult`) whose
+///     partial state the test needs to inspect on timeout.
+///   - The success condition is "good enough" rather than "no error" -- e.g.
+///     "at least N peers responded" vs "the call succeeded."
+///
+/// For binary success/failure with a clear `Result` shape, prefer
+/// [`try_with_retry`].
+///
+/// # Example
+///
+/// ```ignore
+/// use std::time::{Duration, Instant};
+/// use rizer_otp_harness::retry_until_threshold;
+///
+/// let deadline = Instant::now() + Duration::from_secs(30);
+/// let result = retry_until_threshold(
+///     deadline,
+///     Duration::from_millis(300),
+///     || run_fleet_survey(&mut pool),
+///     |r| r.success_count() >= 3,
+/// );
+/// assert_eq!(result.success_count(), 3, "3 successes expected");
+/// ```
+pub fn retry_until_threshold<R, F, P>(
+    deadline: Instant,
+    sleep_between: Duration,
+    mut op: F,
+    predicate: P,
+) -> R
+where
+    F: FnMut() -> R,
+    P: Fn(&R) -> bool,
+{
+    loop {
+        let r = op();
+        if predicate(&r) || Instant::now() >= deadline {
+            return r;
+        }
+        thread::sleep(sleep_between);
+    }
+}

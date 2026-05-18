@@ -190,28 +190,28 @@ fn survey_until_n_successes<T, F>(
 where
     F: FnMut(&mut FleetSession<'_, DistConnection>) -> rizer_cluster_fanout::FleetResult<T>,
 {
-    loop {
-        // Re-arm any dropped peers and drain a tick so the pool can pick them up.
-        for n in peers {
-            pool.add_peer(n.clone());
-        }
-        let _ = pool.tick(SHORT_TICK);
-
-        // Wait for healthy_count >= expected before running the survey, but cap
-        // the inner wait so we don't burn the whole budget on a permanently-dead peer.
-        let inner_deadline = (Instant::now() + Duration::from_secs(5)).min(deadline);
-        while Instant::now() < inner_deadline && pool.healthy_count() < expected {
+    rizer_otp_harness::retry_until_threshold(
+        deadline,
+        Duration::from_millis(300),
+        || {
+            // Re-arm any dropped peers and drain a tick so the pool can pick them up.
+            for n in peers {
+                pool.add_peer(n.clone());
+            }
             let _ = pool.tick(SHORT_TICK);
-        }
 
-        let r = {
+            // Wait for healthy_count >= expected before running the survey, but cap
+            // the inner wait so we don't burn the whole budget on a permanently-dead peer.
+            let inner_deadline = (Instant::now() + Duration::from_secs(5)).min(deadline);
+            while Instant::now() < inner_deadline && pool.healthy_count() < expected {
+                let _ = pool.tick(SHORT_TICK);
+            }
+
             let mut fleet = FleetSession::new(pool, lc.clone());
             op(&mut fleet)
-        };
-        if r.success_count() >= expected || Instant::now() >= deadline {
-            return r;
-        }
-    }
+        },
+        |r| r.success_count() >= expected,
+    )
 }
 
 // ---------------------------------------------------------------------------
