@@ -198,6 +198,12 @@ pub struct OtpNodeSpec {
     /// Maximum wall-clock budget for the post-spawn EPMD readiness
     /// probe. Default: 5 seconds.
     pub readiness_timeout: Duration,
+    /// `-kernel net_ticktime <secs>` for the peer node. `None` means
+    /// leave OTP's default (60s). Tests run alongside the full
+    /// workspace can starve a peer of CPU long enough that 60s isn't
+    /// enough; a longer value buys headroom. Typical stress-tolerant
+    /// value: 300 (5 minutes).
+    pub net_ticktime: Option<u32>,
 }
 
 impl OtpNodeSpec {
@@ -209,6 +215,7 @@ impl OtpNodeSpec {
             cookie: DEFAULT_COOKIE.to_string(),
             eval: DEFAULT_EVAL.to_string(),
             readiness_timeout: DEFAULT_READINESS_TIMEOUT,
+            net_ticktime: None,
         }
     }
 
@@ -229,6 +236,15 @@ impl OtpNodeSpec {
     /// Override the readiness-probe budget.
     pub fn readiness_timeout(mut self, d: Duration) -> Self {
         self.readiness_timeout = d;
+        self
+    }
+
+    /// Override the peer node's `-kernel net_ticktime` (seconds). Use
+    /// a longer value (e.g. 300) when running alongside the workspace
+    /// test suite to avoid the peer being declared down due to
+    /// scheduler starvation rather than real failure.
+    pub fn net_ticktime(mut self, secs: u32) -> Self {
+        self.net_ticktime = Some(secs);
         self
     }
 }
@@ -274,8 +290,8 @@ impl OtpFixture {
         // ERL_EPMD_PORT is read by erlexec.c's add_epmd_port() and injected
         // as -epmd_port automatically; passing the flag explicitly alongside
         // the env var is redundant.
-        let erl_child = Command::new("erl")
-            .env("ERL_EPMD_PORT", epmd_port.to_string())
+        let mut cmd = Command::new("erl");
+        cmd.env("ERL_EPMD_PORT", epmd_port.to_string())
             .arg("-name")
             .arg(&node_name)
             .arg("-setcookie")
@@ -287,11 +303,11 @@ impl OtpFixture {
             .arg(dist_port.to_string())
             .arg("-kernel")
             .arg("inet_dist_listen_max")
-            .arg(dist_port.to_string())
-            .arg("-eval")
-            .arg(&spec.eval)
-            .spawn()
-            .ok()?;
+            .arg(dist_port.to_string());
+        if let Some(secs) = spec.net_ticktime {
+            cmd.arg("-kernel").arg("net_ticktime").arg(secs.to_string());
+        }
+        let erl_child = cmd.arg("-eval").arg(&spec.eval).spawn().ok()?;
         let node_guard = OtpNodeGuard { child: erl_child };
 
         if !poll_epmd_for_node(epmd_port, &spec.short_name, spec.readiness_timeout) {
