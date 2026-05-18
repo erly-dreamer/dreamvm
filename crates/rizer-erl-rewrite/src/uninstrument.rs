@@ -1,31 +1,29 @@
 //! `Uninstrument` pass: removes counter-bump calls inserted by `Instrument`.
 //!
 //! Identification is structural: any `Call` whose callee is the remote
-//! `bump_call_module:bump_call_function` is removed. If an original source
-//! called the configured `M:F` legitimately, those calls are removed too --
-//! consumers that care should choose a bump-call name unlikely to collide.
+//! `bump_call_module:bump_call_function` is removed. If a user's original
+//! source legitimately called the configured `M:F`, those calls are removed
+//! too -- consumers that care should choose a bump-call name unlikely to
+//! collide.
 //!
 //! Round-trip guarantee: `Uninstrument::run(Instrument::run(m))` == `m` for
 //! any module that contained no calls to the configured `M:F` before
-//! instrumentation.
+//! instrumentation. On that path `Instrument` always prepends to a non-empty
+//! body, so removing bumps yields the original non-empty body.
 //!
-//! Edge case: if every expression in a clause body was a bump call, the body
-//! becomes empty after removal. An empty body is a compile error in Erlang,
-//! so the pass leaves a single `Expr::Atom("ok")` synthetic literal in place.
-//!
-//! When does this happen? Uninstrument matches structurally -- it removes
-//! every call whose callee is the configured `M:F`, whether inserted by
-//! `Instrument` or authored by the user. A user whose original Erlang source
-//! legitimately calls the configured bump `M:F` can produce an all-bump body
-//! after stripping. The round-trip guarantee holds for modules that had no
-//! calls to the configured `M:F` before instrumentation; on that path
-//! `Instrument` always prepends to a non-empty body, so the empty-body branch
-//! is never reached. Outside the round-trip path (e.g. standalone invocation
-//! or a bump `M:F` that collides with user code) the guard prevents producing
-//! a `Module` with an empty body that Erlang would reject as a syntax error.
+//! Collision handling: if every expression in some clause body is a call to
+//! the configured bump `M:F` (the user's source genuinely calls the same
+//! M:F we are stripping), the pass refuses with
+//! `RewriteError::BumpCallCollision` rather than silently synthesising an
+//! `Expr::Atom("ok")` placeholder. The synthetic-`ok` shape would produce a
+//! `Module` whose semantics diverge from the original -- the user wrote
+//! `Mod:fun(), Mod:fun()` expecting two calls, we would hand back `ok` --
+//! and the user has no signal that the assumed-unique bump `M:F` actually
+//! collided. Surfacing as a typed error lets the consumer pick a different
+//! bump `M:F` and retry.
 
-use rizer_erl_ast::{Anno, Clause, Expr, Form, Module};
-use rizer_symbols::Atom;
+use rizer_erl_ast::{Clause, Expr, Form, Module};
+use rizer_symbols::{Atom, FunctionRef, ModuleRef};
 
 use crate::error::RewriteError;
 use crate::pass::Pass;
@@ -47,6 +45,7 @@ impl Pass for Uninstrument {
     }
 
     fn run(&self, module: Module) -> Result<Module, RewriteError> {
+        let module_ref = ModuleRef::from_atom(&module.name);
         let forms = module
             .forms
             .into_iter()
@@ -57,9 +56,18 @@ impl Pass for Uninstrument {
                     clauses,
                     anno,
                 } => {
+                    let arity_u8: u8 =
+                        u32::try_into(arity).map_err(|_| RewriteError::InvariantViolation {
+                            pass: "Uninstrument",
+                            reason: format!(
+                                "function {name}/{arity} has arity > 255 \
+                                 (OTP bound is 255 per erlang:fun_info/2)"
+                            ),
+                        })?;
+                    let func_ref = FunctionRef::new(module_ref.clone(), name.clone(), arity_u8);
                     let clauses = clauses
                         .into_iter()
-                        .map(|clause| self.uninstrument_clause(clause))
+                        .map(|clause| self.uninstrument_clause(clause, &func_ref))
                         .collect::<Result<Vec<_>, _>>()?;
                     Ok(Form::Function {
                         name,
@@ -79,8 +87,12 @@ impl Pass for Uninstrument {
 }
 
 impl Uninstrument {
-    fn uninstrument_clause(&self, clause: Clause) -> Result<Clause, RewriteError> {
-        let body = self.remove_bumps(clause.body);
+    fn uninstrument_clause(
+        &self,
+        clause: Clause,
+        func: &FunctionRef,
+    ) -> Result<Clause, RewriteError> {
+        let body = self.remove_bumps(clause.body, func, &clause.anno)?;
         Ok(Clause {
             patterns: clause.patterns,
             guards: clause.guards,
@@ -89,123 +101,109 @@ impl Uninstrument {
         })
     }
 
-    fn remove_bumps(&self, body: Vec<Expr>) -> Vec<Expr> {
-        let mut result: Vec<Expr> = body
-            .into_iter()
-            .filter(|e| !self.is_bump_call(e))
-            // Descend into sub-expressions that may contain branch bodies.
-            .map(|e| self.uninstrument_expr(e))
-            .collect();
+    fn remove_bumps(
+        &self,
+        body: Vec<Expr>,
+        func: &FunctionRef,
+        clause_anno: &rizer_erl_ast::Anno,
+    ) -> Result<Vec<Expr>, RewriteError> {
+        // Pass 1: filter out the bump-call expressions at this body level.
+        let kept: Vec<Expr> = body.into_iter().filter(|e| !self.is_bump_call(e)).collect();
 
-        if result.is_empty() {
-            // Empty body is a compile error in Erlang; leave a synthetic `ok`.
-            result.push(Expr::Atom {
-                value: "ok".parse().expect("static atom"),
-                anno: Anno::new(0).with_generated(true),
+        if kept.is_empty() {
+            return Err(RewriteError::BumpCallCollision {
+                function: Box::new(func.clone()),
+                anno: clause_anno.clone(),
             });
         }
-        result
+
+        // Pass 2: descend into surviving sub-expressions that may carry
+        // their own clause bodies. Any inner collision propagates up.
+        kept.into_iter()
+            .map(|e| self.uninstrument_expr(e, func))
+            .collect()
     }
 
-    fn uninstrument_expr(&self, expr: Expr) -> Expr {
+    fn uninstrument_expr(&self, expr: Expr, func: &FunctionRef) -> Result<Expr, RewriteError> {
         match expr {
             Expr::Case {
                 subject,
                 clauses,
                 anno,
-            } => Expr::Case {
+            } => Ok(Expr::Case {
                 subject,
-                clauses: clauses
-                    .into_iter()
-                    .map(|c| {
-                        let body = self.remove_bumps(c.body);
-                        Clause { body, ..c }
-                    })
-                    .collect(),
+                clauses: self.uninstrument_clauses(clauses, func)?,
                 anno,
-            },
-            Expr::If { clauses, anno } => Expr::If {
-                clauses: clauses
-                    .into_iter()
-                    .map(|c| {
-                        let body = self.remove_bumps(c.body);
-                        Clause { body, ..c }
-                    })
-                    .collect(),
+            }),
+            Expr::If { clauses, anno } => Ok(Expr::If {
+                clauses: self.uninstrument_clauses(clauses, func)?,
                 anno,
-            },
+            }),
             Expr::Receive {
                 clauses,
                 after_clause,
                 anno,
-            } => Expr::Receive {
-                clauses: clauses
-                    .into_iter()
-                    .map(|c| {
-                        let body = self.remove_bumps(c.body);
-                        Clause { body, ..c }
-                    })
-                    .collect(),
+            } => Ok(Expr::Receive {
+                clauses: self.uninstrument_clauses(clauses, func)?,
                 after_clause,
                 anno,
-            },
+            }),
             Expr::Try {
                 body,
                 of_clauses,
                 catch_clauses,
                 after_body,
                 anno,
-            } => Expr::Try {
-                body: self.remove_bumps(body),
-                of_clauses: of_clauses
-                    .into_iter()
-                    .map(|c| {
-                        let body = self.remove_bumps(c.body);
-                        Clause { body, ..c }
-                    })
-                    .collect(),
-                catch_clauses: catch_clauses
-                    .into_iter()
-                    .map(|c| {
-                        let body = self.remove_bumps(c.body);
-                        Clause { body, ..c }
-                    })
-                    .collect(),
-                after_body: self.remove_bumps(after_body),
+            } => {
+                // `body` and `after_body` belong to the enclosing function
+                // clause's source position, so we attribute them at `anno`.
+                let body = self.remove_bumps(body, func, &anno)?;
+                let of_clauses = self.uninstrument_clauses(of_clauses, func)?;
+                let catch_clauses = self.uninstrument_clauses(catch_clauses, func)?;
+                let after_body = if after_body.is_empty() {
+                    after_body
+                } else {
+                    self.remove_bumps(after_body, func, &anno)?
+                };
+                Ok(Expr::Try {
+                    body,
+                    of_clauses,
+                    catch_clauses,
+                    after_body,
+                    anno,
+                })
+            }
+            Expr::LambdaFun { clauses, anno } => Ok(Expr::LambdaFun {
+                clauses: self.uninstrument_clauses(clauses, func)?,
                 anno,
-            },
-            Expr::LambdaFun { clauses, anno } => Expr::LambdaFun {
-                clauses: clauses
-                    .into_iter()
-                    .map(|c| {
-                        let body = self.remove_bumps(c.body);
-                        Clause { body, ..c }
-                    })
-                    .collect(),
-                anno,
-            },
+            }),
             Expr::NamedFun {
                 name,
                 clauses,
                 anno,
-            } => Expr::NamedFun {
+            } => Ok(Expr::NamedFun {
                 name,
-                clauses: clauses
-                    .into_iter()
-                    .map(|c| {
-                        let body = self.remove_bumps(c.body);
-                        Clause { body, ..c }
-                    })
-                    .collect(),
+                clauses: self.uninstrument_clauses(clauses, func)?,
                 anno,
-            },
-            Expr::Block { body, anno } => Expr::Block {
-                body: self.remove_bumps(body),
+            }),
+            Expr::Block { body, anno } => Ok(Expr::Block {
+                body: self.remove_bumps(body, func, &anno)?,
                 anno,
-            },
+            }),
             // Pass through all other variants unchanged.
-            other => other,
+            other => Ok(other),
         }
+    }
+
+    fn uninstrument_clauses(
+        &self,
+        clauses: Vec<Clause>,
+        func: &FunctionRef,
+    ) -> Result<Vec<Clause>, RewriteError> {
+        clauses
+            .into_iter()
+            .map(|c| self.uninstrument_clause(c, func))
+            .collect()
     }
 
     /// Returns `true` if `expr` is a remote call matching

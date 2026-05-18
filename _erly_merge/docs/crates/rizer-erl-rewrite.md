@@ -334,10 +334,22 @@ impl Pass for Uninstrument { ... }
 The pass is reversible against `Instrument` for any module that
 contained no calls to the configured `M:F` before instrumentation.
 If the original source called the configured `M:F` legitimately,
-those calls are removed too -- consumers that care choose a
-bump-call name unlikely to collide. The shape is intentional: the
-pass has no state, no annotation, no marker; the discriminator is
-the callee atoms.
+those calls are removed too -- consumers choose a bump-call name
+unlikely to collide. The shape is intentional: the pass has no
+state, no annotation, no marker; the discriminator is the callee
+atoms.
+
+Collision handling: if every expression in some clause body is a
+call to the configured bump `M:F` (the user's source genuinely
+calls the same `M:F` we are stripping), removing them all would
+leave an empty body that Erlang rejects as a syntax error -- AND
+would silently hand back a `Module` whose semantics diverge from
+the original (the user wrote `Mod:fun(), Mod:fun()` expecting two
+calls; an `ok`-atom placeholder is not equivalent). The pass
+refuses with `RewriteError::BumpCallCollision { function: rizer_
+symbols::FunctionRef, anno: Anno }` rather than synthesising a
+placeholder. The consumer's resolution is to pick a different
+bump `M:F` and retry.
 
 ### `RewriteError`
 
@@ -363,6 +375,15 @@ pub enum RewriteError {
         pass: &'static str,
         anno: Anno,
         reason: String,
+    },
+    /// `Uninstrument` would have produced a clause body of length 0
+    /// because every expression in the body was a call to the
+    /// configured bump `M:F`. The user's source genuinely calls
+    /// the same `M:F` we are stripping; the pass refuses rather
+    /// than silently producing a divergent placeholder.
+    BumpCallCollision {
+        function: rizer_symbols::FunctionRef,
+        anno: Anno,
     },
 }
 ```

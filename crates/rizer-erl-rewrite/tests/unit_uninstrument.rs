@@ -2,7 +2,7 @@
 
 use rizer_erl_ast::{Anno, Clause, Expr, Form, Module};
 use rizer_erl_rewrite::{
-    BumpArgsTemplate, BumpCall, Instrument, InstrumentSite, Pass, Uninstrument,
+    BumpArgsTemplate, BumpCall, Instrument, InstrumentSite, Pass, RewriteError, Uninstrument,
 };
 use rizer_symbols::Atom;
 
@@ -91,36 +91,33 @@ fn does_not_remove_non_matching_calls() {
 }
 
 #[test]
-fn empty_body_gets_synthetic_ok_atom() {
-    // If every expression in the body is a bump call, removal would leave
-    // an empty body (illegal in Erlang). The pass must insert `ok`.
+fn errors_on_bump_call_collision_with_original_source() {
+    // If every expression in some clause body is a call to the configured
+    // bump M:F, the user's source calls the same M:F we are stripping --
+    // removing all of them silently would hand back a Module whose
+    // semantics diverge from the original. Surface as a typed
+    // RewriteError::BumpCallCollision carrying the offending FunctionRef
+    // and the clause anno so the consumer knows which function had the
+    // problem and can pick a different bump M:F.
     //
-    // When does this fire in real use? Uninstrument matches structurally:
-    // any M:F call with the configured module/function atoms is removed,
-    // regardless of whether it was inserted by Instrument or authored by the
-    // user. A user whose source legitimately calls the configured bump M:F
-    // can produce an all-bump body after Uninstrument strips every expression.
-    // The round-trip guarantee (Uninstrument(Instrument(m)) == m) still holds
-    // for modules that contained no calls to the bump M:F before
-    // instrumentation -- the Instrument pass always prepends to a non-empty
-    // body, so the round-trip path never hits this branch.
+    // Round-trip path (Uninstrument(Instrument(m)) == m) never hits this:
+    // Instrument always prepends to a non-empty body, so removing the
+    // prepended bump leaves the original body intact.
     let bump = make_bump_call("cov", "bump");
     let module = simple_module(vec![bump]);
     let pass = Uninstrument {
         bump_call_module: "cov".parse::<Atom>().unwrap(),
         bump_call_function: "bump".parse::<Atom>().unwrap(),
     };
-    let result = pass.run(module).unwrap();
-    let body = first_body(&result);
-    assert_eq!(
-        body.len(),
-        1,
-        "synthetic ok must be inserted for empty body"
-    );
-    assert!(
-        matches!(&body[0], Expr::Atom { value, .. } if value.as_str() == "ok"),
-        "synthetic placeholder must be the atom `ok`"
-    );
+    let err = pass.run(module).unwrap_err();
+    match err {
+        RewriteError::BumpCallCollision { function, anno } => {
+            assert_eq!(function.name().as_str(), "f");
+            assert_eq!(function.arity(), 0);
+            assert_eq!(anno.line, 1, "anno should point at the clause");
+        }
+        other => panic!("expected BumpCallCollision, got {other:?}"),
+    }
 }
 
 #[test]
