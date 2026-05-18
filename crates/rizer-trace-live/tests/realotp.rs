@@ -17,11 +17,10 @@
 //!    a few events, call `stop()`, assert the trace state is clear
 //!    within one RPC round-trip.
 
-use std::thread;
 use std::time::Duration;
 
 use rizer_etf::Term;
-use rizer_otp_harness::{OtpFixture, OtpNodeSpec, SentinelStep};
+use rizer_otp_harness::{OtpFixture, OtpNodeSpec, PollStep, SentinelStep, poll_until};
 use rizer_rpc::{LocalCaller, Rpc, Status};
 use rizer_symbols::Atom;
 use rizer_trace_events::TraceEvent;
@@ -58,6 +57,29 @@ fn connect_to_fixture(fixture: &OtpFixture) -> TraceLive {
             },
         )
         .expect("warmed TraceLive within 10s")
+}
+
+/// Poll `dbg_is_clear` until it returns true or `budget` elapses.
+///
+/// The post-Drop / post-stop cleanup is an asynchronous RPC: the session's
+/// Drop or `stop()` sends a teardown to the peer, but the test asserts
+/// against state on the *peer*. A plain `assert!(dbg_is_clear(...))`
+/// immediately after Drop races the cleanup RPC. Under workspace-parallel
+/// preflight load this race flips ~25% of runs. Polling at 50ms intervals
+/// until the peer reflects the cleared state makes the post-condition
+/// deterministic.
+fn wait_for_dbg_clear(fixture: &OtpFixture, budget: Duration) -> bool {
+    poll_until(
+        || {
+            if dbg_is_clear(fixture) {
+                PollStep::Found(())
+            } else {
+                PollStep::NotYet
+            }
+        },
+        budget,
+    )
+    .is_ok()
 }
 
 /// Probe the remote node via a fresh dist connection: returns true
@@ -166,12 +188,12 @@ fn iterate_to_completion_clears_trace_state() {
         });
         assert!(saw_seq_call, "expected a Call event for lists:seq/2");
     }
-    // Drop fired naive cleanup. Allow a moment for the bytes to drain
-    // and rex to process the call.
-    thread::sleep(Duration::from_millis(500));
+    // Drop fired naive cleanup; the teardown RPC is asynchronous. Poll
+    // until the peer reflects the cleared state instead of asserting
+    // immediately.
     assert!(
-        dbg_is_clear(&fixture),
-        "post-condition: dbg:get_tracer/0 should return `undefined` after Drop"
+        wait_for_dbg_clear(&fixture, Duration::from_secs(5)),
+        "post-condition: dbg:get_tracer/0 should return `undefined` within 5s of Drop"
     );
 }
 
@@ -185,8 +207,14 @@ fn iterate_to_completion_clears_trace_state() {
 #[test]
 fn trace_returns_remote_refused_when_tracer_already_running() {
     // Boot a node that immediately starts dbg:tracer() so the tracer
-    // slot is claimed before we connect.
-    const PRESTART_EVAL: &str = "dbg:tracer(), timer:sleep(infinity)";
+    // slot is claimed before we connect.  The sentinel atom `tracer_ready`
+    // is registered in the same -eval expression so we can wait for it
+    // via `wait_for_registered_name` before attempting the install.
+    // OTP runs -eval AFTER net_kernel accepts dist connections, so
+    // `connect_live_with_retry`'s probe() does not confirm that -eval
+    // has executed; the sentinel closes that gap.
+    const PRESTART_EVAL: &str =
+        "dbg:tracer(), register(tracer_ready, self()), timer:sleep(infinity)";
     let fixture = match OtpFixture::start(&OtpNodeSpec::new("tracerefusetest").eval(PRESTART_EVAL))
     {
         Some(f) => f,
@@ -194,6 +222,12 @@ fn trace_returns_remote_refused_when_tracer_already_running() {
     };
 
     let mut trace_live = connect_to_fixture(&fixture);
+
+    assert!(
+        fixture.wait_for_registered_name("tracer_ready", Duration::from_secs(5)),
+        "prestart-eval did not register `tracer_ready` within 5s -- \
+         dbg:tracer() never ran"
+    );
 
     let recipe = Recipe {
         patterns: vec![Pattern::Mfa {
@@ -275,10 +309,9 @@ fn explicit_stop_clears_trace_state() {
     assert_eq!(summary.stop_reason, StopReason::UserStop);
     assert!(summary.events_seen >= 1);
 
-    thread::sleep(Duration::from_millis(200));
     assert!(
-        dbg_is_clear(&fixture),
-        "post-condition: dbg:get_tracer/0 should return `undefined` after stop()"
+        wait_for_dbg_clear(&fixture, Duration::from_secs(5)),
+        "post-condition: dbg:get_tracer/0 should return `undefined` within 5s of stop()"
     );
     drop(trace_live);
 }

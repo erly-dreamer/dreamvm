@@ -31,6 +31,9 @@ use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use rizer_etf::Term;
+use rizer_rpc::{LocalCaller, Rpc, Status};
+
 // Serialise fixture start across threads within the same test binary.
 //
 // `free_port()` has a TOCTOU window: the port is released between the
@@ -45,7 +48,7 @@ static FIXTURE_START_LOCK: Mutex<()> = Mutex::new(());
 use rizer_app_runtime_live::AppRuntimeLive;
 use rizer_epmd_blocking::PortResponse;
 use rizer_erldist::{DFlags, HandshakeIdentity, HandshakeRole};
-use rizer_erldist_blocking::{AddressFamily, ConnectOptions};
+use rizer_erldist_blocking::{AddressFamily, ConnectOptions, DistConnection};
 use rizer_symbols::NodeName;
 
 #[cfg(feature = "mock")]
@@ -473,6 +476,100 @@ impl OtpFixture {
                 }
                 thread::sleep(READINESS_POLL_INTERVAL);
             }
+        }
+    }
+
+    /// Wait until `name` is registered on the peer node, or `budget` elapses.
+    ///
+    /// Polls `erlang:whereis(Name)` via a fresh dist connection. Returns
+    /// `true` once whereis returns a Pid (any pid -- the name is registered);
+    /// returns `false` if the budget exhausts.
+    ///
+    /// Companion to [`wait_for_applications`]: that one waits for OTP
+    /// applications (`application:which_applications/0`); this waits for
+    /// arbitrary registered process names, which is the synchronization
+    /// point tests need when their peer-node setup uses `-eval` (e.g.
+    /// `dbg:tracer(), register(tracer_ready, self()), timer:sleep(infinity)`).
+    /// OTP runs `-eval` AFTER net_kernel accepts dist connections, so a
+    /// `connect_live_with_retry`'s `probe()` sentinel does not confirm that
+    /// `-eval` has executed -- this helper closes that gap.
+    ///
+    /// Use a test-controlled sentinel atom (e.g. `tracer_ready`) rather than
+    /// polling for an internal-state atom (e.g. `dbg`) so the test does not
+    /// compete with the peer's own teardown of the internal state.
+    ///
+    /// [`wait_for_applications`]: OtpFixture::wait_for_applications
+    pub fn wait_for_registered_name(&self, name: &str, budget: Duration) -> bool {
+        use rizer_symbols::Atom;
+
+        let deadline = Instant::now() + budget;
+        let mut opts = self.connect_options();
+        opts.connect_timeout = Duration::from_secs(1);
+
+        let name_atom = match Atom::from_utf8(name.as_bytes()) {
+            Ok(a) => a,
+            Err(_) => return false,
+        };
+        let args = Term::List {
+            elements: vec![Term::Atom(name_atom)],
+            tail: Box::new(Term::Nil),
+        };
+
+        loop {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            let local_id = self.local_identity("harness_regwait");
+            let local_node = local_id.node_name.clone();
+            let peer = self.peer_node_name();
+            let mut conn =
+                match rizer_erldist_blocking::connect(&local_id, &peer, self.cookie(), &opts) {
+                    Ok(c) => c,
+                    Err(_) => {
+                        thread::sleep(READINESS_POLL_INTERVAL);
+                        continue;
+                    }
+                };
+            let local_caller = match LocalCaller::try_from_raw(local_node, 1) {
+                Some(lc) => lc,
+                None => return false,
+            };
+            let mut rpc = Rpc::new(local_caller, false);
+            let erlang_atom = Atom::from_utf8(b"erlang").expect("static atom");
+            let whereis_atom = Atom::from_utf8(b"whereis").expect("static atom");
+            let (pending_id, msg) = rpc.call(erlang_atom, whereis_atom, args.clone());
+            if DistConnection::send(&mut conn, msg).is_err() {
+                thread::sleep(READINESS_POLL_INTERVAL);
+                continue;
+            }
+            // Poll for the reply, tolerating transient timeouts.
+            let poll_deadline = (Instant::now() + Duration::from_secs(1)).min(deadline);
+            loop {
+                let now = Instant::now();
+                if now >= poll_deadline {
+                    break; // reconnect
+                }
+                let remaining = poll_deadline.saturating_duration_since(now);
+                let events = match DistConnection::poll(
+                    &mut conn,
+                    remaining.min(Duration::from_millis(200)),
+                ) {
+                    Ok(v) => v,
+                    Err(_) => break, // reconnect
+                };
+                for ev in &events {
+                    rpc.on_event(ev);
+                }
+                match rpc.poll(pending_id) {
+                    Status::Ready(reply) => {
+                        // whereis returns a Pid when registered, `undefined` otherwise.
+                        return matches!(reply, Term::Pid(_));
+                    }
+                    Status::Pending => continue,
+                    Status::Unknown => break, // reconnect
+                }
+            }
+            thread::sleep(READINESS_POLL_INTERVAL);
         }
     }
 }
