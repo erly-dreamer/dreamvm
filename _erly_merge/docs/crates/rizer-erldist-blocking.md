@@ -127,6 +127,55 @@ variants referencing these types (e.g. `AuthStage`,
 types; it converts bytes <-> typed values purely by
 delegating to the state machine.
 
+### Shared blocking driver: `BlockingTransport`, `BlockingDistState`, `DriverError`
+
+The post-handshake I/O loop is factored out of `DistConnection`
+into a transport-agnostic driver that both this crate and
+`rizer-erldist-tls-blocking` share. The public surface:
+
+- `pub trait BlockingTransport: Read + Write` -- the abstraction
+  the driver loops over. Methods: `set_read_timeout`,
+  `set_write_timeout`, `write_timeout`, `shutdown_write`. Impled
+  for `std::net::TcpStream` in this crate; `rizer-erldist-tls-
+  blocking` impls it for its `TlsStream` enum. Monomorphised at
+  compile time -- no vtable on the hot path.
+- `pub struct BlockingDistState` -- the shared bookkeeping
+  (read / write buffers, lifecycle queue, tick state, stats,
+  atom-cache snapshot, peer info). Wrapper types
+  (`DistConnection`, `TlsDistConnection`) hold one of these
+  alongside their transport-specific field, and delegate every
+  `send` / `poll` / `health_check` / `send_blocking` / `close`
+  call into the driver functions. Field access is gated behind
+  `pub fn` accessors (`peer_info`, `negotiated_flags`,
+  `write_buf_len`, `drain_lifecycle_events`, `stats`); cross-
+  crate field reads are not permitted.
+- `pub enum DriverError` -- the error type the driver functions
+  return. Implements `Display` + `std::error::Error`. Per-
+  adapter error types (`DistBlockingError`,
+  `TlsDistBlockingError`) provide `From<DriverError>` mappings.
+- `pub fn driver::{poll, send, send_blocking, health_check, close}`
+  -- the driver entry points, all generic over
+  `T: BlockingTransport`.
+- `pub fn is_timeout_error(e: &io::Error) -> bool` -- the
+  canonical `TimedOut | WouldBlock` classifier, exposed so sibling
+  adapter crates do not duplicate the predicate.
+
+A future sibling adapter (e.g. a `rizer-erldist-tls-tokio` async
+variant) would impl `BlockingTransport` for its own transport
+type and reuse the driver and state. ADR 0009 same-layer DAG
+applies: both adapter crates live at layer 5, with TLS depending
+on plaintext for the shared surface.
+
+#### Lifecycle: graceful close vs `Drop`
+
+`DistConnection::close(self)` consumes the value, calls the
+driver's close path (flush + write-side shutdown), and returns
+any error to the caller. `Drop` runs the same close path
+best-effort and swallows errors; consumers wanting to observe
+close failures must call `close()` explicitly and use `?` or
+inspect the returned `Result`. Discarding `close()` via
+`let _ = conn.close();` is equivalent to letting `Drop` run.
+
 `DistConnection::poll` honours the `Adapter` trait's closure
 contract: at the first detection of peer EOF, missed-tick
 timeout, socket I/O error, or post-handshake decode failure,

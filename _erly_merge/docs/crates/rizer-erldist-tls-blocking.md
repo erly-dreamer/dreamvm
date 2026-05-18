@@ -124,29 +124,43 @@ everything else is shared.
 
 ```text
 pub struct TlsDistConnectionStats {
-    pub bytes_sent: u64,
-    pub bytes_received: u64,
-    pub messages_sent: u64,
-    pub messages_received: u64,
-    pub ticks_sent: u64,
-    pub ticks_received: u64,
-    pub last_event_at: Option<Instant>,
-    pub connected_at: Instant,
-    pub current_pending_write_bytes: usize,
-    pub negotiated_flags: rizer_erldist::DFlags,
-    pub atom_cache: Option<rizer_erldist::AtomCacheStats>,
+    pub inner: rizer_erldist_blocking::DistConnectionStats,
     pub tls_version: rustls::ProtocolVersion,
     pub cipher_suite: rustls::SupportedCipherSuite,
 }
 ```
 
-The TLS variant carries the plaintext sibling's
-`DistConnectionStats` shape plus two TLS-specific fields. A
-separate type rather than a wrapper because `rustls`'s
-`ProtocolVersion` / `SupportedCipherSuite` types are not
-optional and the plaintext sibling cannot meaningfully carry
-them; embedding the extra fields directly is cleaner than a
-`Option<TlsStats>` wrapper.
+The shared connection counters live under `inner`; the two
+TLS-specific fields sit alongside. When the plaintext sibling
+adds a new counter, this struct picks it up automatically.
+`impl From<&TlsDistConnectionStats> for DistConnectionStats`
+projects to the common shape via `s.inner.clone()` for
+consumers that hold the trait-erased value.
+
+#### Lifecycle: graceful close, `Drop`, and `UnexpectedEof`
+
+`TlsDistConnection::close(self)` is the explicit graceful-close
+entry point. It flushes pending writes, sends a TLS
+`close_notify` alert (`conn.send_close_notify()` followed by
+`conn.complete_io(&mut sock)`), then half-closes the underlying
+TCP via `shutdown(Write)`. Errors are returned to the caller.
+`Drop` runs the same close path best-effort and swallows errors;
+consumers wanting to observe close failures call `close()`
+explicitly. Discarding the `Result` via `let _ = conn.close();`
+is equivalent to letting `Drop` run.
+
+A reader handling `TlsDistBlockingError::Read { source }` (or
+the rustls error chain through the connection) will sometimes
+see `io::ErrorKind::UnexpectedEof` rather than a clean EOF.
+That is **not** a bug: rustls surfaces a peer-side TCP
+shutdown that arrived without a preceding `close_notify` alert
+as `UnexpectedEof`. OTP's `ssl:close` does emit `close_notify`
+on a clean shutdown, but any failure path (peer crash, network
+blip, our own `Drop` without an explicit `close()`) ends up
+tearing the TCP down without the alert. Tools should treat
+`UnexpectedEof` after a successful handshake the same way the
+plaintext sibling treats EOF -- a peer-initiated channel-down
+signal, not a protocol violation.
 
 `TlsDistConnection::poll` honours the `Adapter` trait's closure
 contract identically to the plaintext sibling: at the first
