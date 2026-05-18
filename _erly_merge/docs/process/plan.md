@@ -237,10 +237,6 @@ runs.
   non-deterministic oracle scenarios are a known deferred item.
   Detail in `docs/crates/rizer-erldist.md` Open Q8 and
   `crates/xtask/src/oracle/erldist_canon.rs`.
-- **`LocalCaller::try_from_raw` deferred decision.** Only
-  consumers today are test helpers using literal `1`. Delete
-  pre-1.0 if no real consumer surfaces by the end of Wave 3.
-
 Crate-specific open questions live in the *Open questions*
 section of each crate's scope doc under `docs/crates/`. Pull
 the relevant scope doc when working on that crate; the
