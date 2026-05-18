@@ -230,7 +230,7 @@ pub struct TlsServerConfig {
     pub server_cert_chain: Vec<rustls::pki_types::CertificateDer<'static>>,
     pub server_private_key: rustls::pki_types::PrivateKeyDer<'static>,
     pub client_cert_verifier: Option<Arc<dyn ClientCertVerifier>>,
-    pub allowed_versions: Vec<rustls::ProtocolVersion>,
+    pub allowed_versions: Vec<&'static rustls::SupportedProtocolVersion>,
 }
 
 pub trait ClientCertVerifier: Send + Sync {
@@ -302,7 +302,7 @@ pub struct TlsConfig {
     pub client_private_key: Option<rustls::pki_types::PrivateKeyDer<'static>>,
     pub server_name_override: Option<rustls::pki_types::ServerName<'static>>,
     pub additional_verifier: Option<Arc<dyn ServerCertVerifier>>,
-    pub allowed_versions: Vec<rustls::ProtocolVersion>,
+    pub allowed_versions: Vec<&'static rustls::SupportedProtocolVersion>,
 }
 
 pub enum TlsMode {
@@ -824,7 +824,7 @@ trigger for revisiting. Resolved questions are removed.
    visible. At that point, a `default_verifier::cn_san_match`
    helper lands as an additive value.
 2. **Named cipher / version profiles.** v0.1 ships
-   `allowed_versions` as an explicit `Vec<rustls::ProtocolVersion>`.
+   `allowed_versions` as an explicit `Vec<&'static rustls::SupportedProtocolVersion>`.
    Named profiles ("modern", "intermediate") matching
    Mozilla's SSL configuration generator are an ergonomic
    nice-to-have but bring upstream-tracking obligation.

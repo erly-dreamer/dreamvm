@@ -159,8 +159,20 @@ detailed in `docs/design/02-roadmap.md` "First steps" section.
 
 ## Recent discoveries
 
-(empty -- distilled to scope docs + stewardship after the cluster-strategy
-chunk.)
+- **`rizer-erldist-tls-blocking` realotp post-TLS dist handshake
+  fails against real OTP 28.** Dropping `#[ignore]` after switching
+  the test to inline EPMD polling surfaced an UnexpectedEof from
+  rustls during the dist handshake -- OTP closes the TCP without
+  `close_notify` after TLS completes. TLS layer is fine (`openssl
+  s_client` succeeds against the same node with the committed
+  fixtures). The plaintext sibling's polling fix landed and the
+  test passes in 0.27 s; the TLS gate stays on with a now-honest
+  rationale until the post-TLS bug is fixed. Suspect candidates:
+  dist-handshake send/poll ordering over rustls (writes not
+  flushing before OTP's read deadline), or a mandatory-flag
+  mismatch between `DFlags::default()` and what `inet_tls_dist`
+  expects. Treated as its own chunk; addressed before plan *Now*
+  moves on.
 
 ## Eventually
 

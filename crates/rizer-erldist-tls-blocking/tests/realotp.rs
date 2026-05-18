@@ -2,7 +2,7 @@
 //!
 //! Tests self-skip via availability checks when `epmd`/`erl` are absent.
 //! Run directly:
-//!   cargo test -p rizer-erldist-tls-blocking --test realotp -- --include-ignored
+//!   cargo test -p rizer-erldist-tls-blocking --test realotp
 //!
 //! Requires `epmd` and `erl` on PATH (from the `mise.toml`-pinned OTP
 //! toolchain) and a test cert chain committed under
@@ -14,12 +14,13 @@
 
 use std::fs;
 use std::io::Write;
-use std::net::{IpAddr, Ipv4Addr, TcpListener};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use rizer_epmd_blocking::PortResponse;
 use rizer_erldist::{DFlags, HandshakeIdentity, HandshakeRole};
 use rizer_erldist_tls_blocking::{AddressFamily, TlsConnectOptions, TlsMode, connect};
 use rizer_rpc::{LocalCaller, Rpc, Status};
@@ -47,8 +48,20 @@ impl EpmdGuard {
             .arg(port.to_string())
             .spawn()
             .ok()?;
-        thread::sleep(Duration::from_millis(200));
-        Some(Self { child, port })
+        let guard = Self { child, port };
+        // Poll for epmd readiness with a TCP-connect probe rather than a fixed
+        // sleep. Matches the polling primitives `harness::poll_epmd_for_node`
+        // uses at the higher tier; inlined here because layer-5 crates cannot
+        // depend on the test harness.
+        let addr: SocketAddr = format!("127.0.0.1:{port}").parse().expect("loopback addr");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if TcpStream::connect_timeout(&addr, Duration::from_millis(100)).is_ok() {
+                return Some(guard);
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        None
     }
 }
 
@@ -93,6 +106,25 @@ fn epmd_available() -> bool {
             false
         }
     }
+}
+
+/// Poll EPMD until `node_short` is registered, or `deadline` passes.
+fn wait_for_node_registered(epmd_port: u16, node_short: &str, deadline: Instant) -> bool {
+    let opts = rizer_epmd_blocking::ConnectOptions {
+        port: epmd_port,
+        address: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        address_family: AddressFamily::V4,
+        connect_timeout: Duration::from_millis(500),
+        read_timeout: Duration::from_millis(500),
+        write_timeout: Duration::from_millis(500),
+    };
+    while Instant::now() < deadline {
+        match rizer_epmd_blocking::port_please(node_short, "127.0.0.1", &opts) {
+            Ok(PortResponse::Found(_)) => return true,
+            _ => thread::sleep(Duration::from_millis(25)),
+        }
+    }
+    false
 }
 
 fn erl_available() -> bool {
@@ -179,15 +211,20 @@ fn write_ssl_dist_conf(tmp_dir: &Path, fixtures: &Path) -> PathBuf {
 /// `rizer-erldist-tls-blocking` + `rizer-rpc` -- talking to real OTP 28.x
 /// over TLS.
 #[test]
-#[ignore = "uses a hand-rolled `erl` spawn + thread::sleep(500ms) rather than \
-            OtpFixture (which it cannot depend on -- this crate sits below \
-            the harness). Intermittently fails under workspace-parallel load \
-            because the fixed sleep isn't enough for the node to register \
-            and accept dist handshakes with TLS. Removing the gate needs an \
-            inline EPMD-readiness probe analogous to harness::poll_epmd_for_node, \
-            duplicated here to avoid the dep cycle. Also requires the committed \
-            cert fixtures under tests/fixtures/tls/ to be signed by a real CA \
-            that the OTP node trusts."]
+#[ignore = "Post-TLS dist handshake closes without close_notify against a \
+            real OTP 28 node with inet_tls_dist. The TLS layer is fine: \
+            `openssl s_client` completes mutual TLS against the same node \
+            using the committed fixtures, and our cert chain + key pair \
+            validates against the configured CA. The failure is downstream \
+            of the TLS handshake -- OTP terminates the TCP stream during \
+            the dist-protocol handshake and rustls surfaces the result as \
+            UnexpectedEof. Triage owns a dedicated chunk; suspect the \
+            dist-handshake send/poll ordering over rustls or a mandatory- \
+            flag mismatch between the plaintext sibling's DFlags::default() \
+            and what inet_tls_dist expects. The plaintext realotp test now \
+            polls instead of sleeping and passes deterministically; the \
+            same polling lives here so the gate can be dropped as soon as \
+            the post-TLS bug is fixed."]
 fn connect_tls_and_rpc_call_returns_node_name() {
     if !epmd_available() || !erl_available() {
         return;
@@ -255,8 +292,12 @@ fn connect_tls_and_rpc_call_returns_node_name() {
 
     let _node_guard = OtpNodeGuard { child: erl_child };
 
-    // Give the node time to register with EPMD and complete TLS setup.
-    thread::sleep(Duration::from_millis(500));
+    // Poll EPMD until the node registers, rather than a fixed sleep.
+    let node_short = node_name.split('@').next().expect("split node name");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    if !wait_for_node_registered(epmd_port, node_short, deadline) {
+        panic!("OTP TLS node {node_name} did not register with epmd in 10 s");
+    }
 
     let local_node = NodeName::parse("rizer_tls@127.0.0.1").expect("valid node name");
     let local = HandshakeIdentity::new(

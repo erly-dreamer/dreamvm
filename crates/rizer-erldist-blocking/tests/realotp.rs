@@ -1,21 +1,23 @@
 //! Real-OTP integration tests for `rizer-erldist-blocking`.
 //!
-//! Tests self-skip via `OtpFixture::start` returning `None` when
-//! `epmd`/`erl` are absent. Run directly:
+//! Tests self-skip via inline `epmd`/`erl` availability checks (this
+//! crate sits below the harness, so it does not use `OtpFixture`).
+//! Run directly:
 //!   cargo test -p rizer-erldist-blocking --test realotp
 //!
 //! Requires `epmd` and `erl` on PATH (from the `mise.toml`-pinned OTP
 //! toolchain). If either binary is absent the test prints a hint and
 //! returns without failing.
 //!
-//! Per ADR 0008's adapter-crate carve-out: adapters do not commit oracle
-//! files. The live-differential surface is this test.
+//! Per ADR 0016 (adapter-crate oracle carve-out): adapters do not
+//! commit oracle files. The live-differential surface is this test.
 
-use std::net::{IpAddr, Ipv4Addr, TcpListener};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::process::{Child, Command};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use rizer_epmd_blocking::PortResponse;
 use rizer_erldist::{DFlags, HandshakeIdentity, HandshakeRole};
 use rizer_erldist_blocking::{AddressFamily, ConnectOptions, connect};
 use rizer_rpc::{LocalCaller, Rpc, Status};
@@ -49,8 +51,21 @@ impl EpmdGuard {
             .arg(port.to_string())
             .spawn()
             .ok()?;
-        thread::sleep(Duration::from_millis(200));
-        Some(Self { child, port })
+        let guard = Self { child, port };
+        // Poll for epmd readiness with a TCP-connect probe rather than a fixed
+        // sleep. Workspace-parallel load can stretch the spawn delay well past
+        // 200 ms; polling matches what `harness::poll_epmd_for_node` does at
+        // the higher tier, but we keep it inline so this layer-5 crate has no
+        // dep on the test harness.
+        let addr: SocketAddr = format!("127.0.0.1:{port}").parse().expect("loopback addr");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if TcpStream::connect_timeout(&addr, Duration::from_millis(100)).is_ok() {
+                return Some(guard);
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        None
     }
 }
 
@@ -100,6 +115,26 @@ fn epmd_available() -> bool {
     }
 }
 
+/// Poll EPMD until `node_short` is registered, or `deadline` passes.
+/// Returns true if the node registered in time.
+fn wait_for_node_registered(epmd_port: u16, node_short: &str, deadline: Instant) -> bool {
+    let opts = rizer_epmd_blocking::ConnectOptions {
+        port: epmd_port,
+        address: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        address_family: AddressFamily::V4,
+        connect_timeout: Duration::from_millis(500),
+        read_timeout: Duration::from_millis(500),
+        write_timeout: Duration::from_millis(500),
+    };
+    while Instant::now() < deadline {
+        match rizer_epmd_blocking::port_please(node_short, "127.0.0.1", &opts) {
+            Ok(PortResponse::Found(_)) => return true,
+            _ => thread::sleep(Duration::from_millis(25)),
+        }
+    }
+    false
+}
+
 /// Check that `erl` is on PATH.
 fn erl_available() -> bool {
     match Command::new("erl")
@@ -132,13 +167,6 @@ fn erl_available() -> bool {
 /// `gen:reply` for alias-tagged `From`s; we advertise `DFLAG_ALIAS` in
 /// our outgoing flag set so OTP uses the alias path.
 #[test]
-#[ignore = "uses a hand-rolled `erl` spawn + thread::sleep(500ms) rather than \
-            OtpFixture (which it cannot depend on -- this crate sits below \
-            the harness). Intermittently fails under workspace-parallel load \
-            because the fixed sleep isn't enough for the node to register \
-            and accept dist handshakes. Removing the gate needs an inline \
-            EPMD-readiness probe analogous to harness::poll_epmd_for_node, \
-            duplicated here to avoid the dep cycle."]
 fn connect_and_rpc_call_returns_node_name() {
     if !epmd_available() || !erl_available() {
         return;
@@ -190,8 +218,13 @@ fn connect_and_rpc_call_returns_node_name() {
 
     let _node_guard = OtpNodeGuard { child: erl_child };
 
-    // Give the node time to register with EPMD.
-    thread::sleep(Duration::from_millis(500));
+    // Poll EPMD until the node registers, rather than a fixed sleep. The
+    // node short-name is the bit before the `@`.
+    let node_short = node_name.split('@').next().expect("split node name");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    if !wait_for_node_registered(epmd_port, node_short, deadline) {
+        panic!("OTP node {node_name} did not register with epmd in 10 s");
+    }
 
     // Build local identity.
     let local_node = NodeName::parse("rizer@127.0.0.1").expect("valid node name");

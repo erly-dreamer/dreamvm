@@ -436,6 +436,29 @@ fn error_display_peer_not_registered() {
 }
 
 #[test]
+fn error_display_resolve() {
+    let err = TlsDistBlockingError::Resolve {
+        host: "missing.invalid".to_owned(),
+        source: std::io::Error::new(std::io::ErrorKind::NotFound, "no such host"),
+    };
+    let s = err.to_string();
+    assert!(s.contains("DNS resolution"));
+    assert!(s.contains("missing.invalid"));
+}
+
+#[test]
+fn error_display_no_address() {
+    use rizer_erldist_tls_blocking::AddressFamily;
+    let err = TlsDistBlockingError::NoAddress {
+        host: "v6only.example".to_owned(),
+        family: AddressFamily::V4,
+    };
+    let s = err.to_string();
+    assert!(s.contains("no"));
+    assert!(s.contains("v6only.example"));
+}
+
+#[test]
 fn error_display_connect() {
     let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
     let err = TlsDistBlockingError::Connect {
@@ -779,6 +802,47 @@ fn dist_framing_regsend_roundtrip_via_shared_connection() {
         }
     }
     assert!(found, "expected to decode RegSend from encoded bytes");
+}
+
+/// Round-trip a `Send` (PID-addressed) frame through the same shared
+/// `Connection` machinery to broaden coverage beyond `RegSend`. `Send`
+/// uses a different envelope shape (to_pid, no to_name); both shapes
+/// must traverse the framing layer the TLS adapter rides on.
+#[test]
+fn dist_framing_send_roundtrip_via_shared_connection() {
+    use rizer_erldist::{Connection, DFlags, DistEvent, DistMessage};
+    use rizer_etf::Term;
+    use rizer_symbols::{Atom, Pid};
+
+    let flags = DFlags::default();
+    let mut conn_a = Connection::establish(flags, 1, 1);
+    let mut conn_b = Connection::establish(flags, 1, 1);
+
+    let payload: Atom = "pong".parse().expect("atom");
+    let to_node: Atom = "server@127.0.0.1".parse().expect("atom");
+    let to_pid = Pid::new(to_node, 42, 0, 1);
+
+    let msg = DistMessage::Send {
+        to: to_pid,
+        message: Term::Atom(payload.clone()),
+        trace_token: None,
+    };
+
+    let encoded = conn_a.send(msg).expect("encode");
+    let events = conn_b.feed_bytes(&encoded);
+    let mut found = false;
+    for event in events {
+        if let DistEvent::Message(decoded) = event
+            && let DistMessage::Send {
+                message: Term::Atom(a),
+                ..
+            } = *decoded
+        {
+            assert_eq!(a.as_str(), payload.as_str());
+            found = true;
+        }
+    }
+    assert!(found, "expected to decode Send from encoded bytes");
 }
 
 // ---------------------------------------------------------------------------
