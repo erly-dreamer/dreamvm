@@ -1,0 +1,43 @@
+# Nextest configuration for rizer
+# https://nexte.st/docs/configuration/reference/
+
+[profile.default]
+# During test run: only show failures. Passing tests are silent.
+# This matters especially for AI agents parsing preflight output -- a
+# workspace with this many real-fixture tests produces significant noise
+# that compounds token cost.
+status-level = "fail"
+# Final summary: only failures
+final-status-level = "fail"
+# Show failure output immediately and again in summary
+failure-output = "immediate-final"
+# Never show passing test output
+success-output = "never"
+# Flag slow tests at 15s -- consistent with plushie / kess / stationary.
+# Real-fixture tests that spin up BEAM nodes are legitimately slow; the
+# serial group below handles the structural cause. Anything hitting 15s
+# outside of that group warrants investigation.
+slow-timeout = "15s"
+
+[profile.ci]
+# Inherit noise-reduction and slow-timeout from default.
+inherits = "default"
+# Don't stop at first failure -- run all stages even if one test fails.
+fail-fast = false
+
+# ---------------------------------------------------------------------------
+# Real-fixture test group
+# ---------------------------------------------------------------------------
+# Tests that spin up BEAM nodes via rizer_otp_harness::OtpFixture cannot
+# run in parallel without hitting CPU-starvation flakes during BEAM startup.
+# Symptoms surfaced under intra-package parallel execution (rizer-cluster-fanout
+# -- five 3-fixture tests racing) and workspace-parallel preflight runs. Capping
+# to a single concurrent real-fixture test trades a bit of wall time for a
+# reliable gate. Documented data points: cluster-fanout, dist-pool, trace-live,
+# cluster realotp.
+[test-groups.real_fixtures]
+max-threads = 1
+
+[[profile.default.overrides]]
+filter = "binary(realotp) | binary(realdns) | binary(realepmd) | binary(realfixture)"
+test-group = "real_fixtures"

@@ -38,3 +38,7 @@ fmt:
 # Fmt-check only.
 fmt-check:
     cargo fmt --check --all
+
+# Run the full test suite through nextest (noise-reduced).
+nextest:
+    cargo nextest run --workspace

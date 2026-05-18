@@ -508,7 +508,10 @@ fn cmd_preflight() -> Result<(), String> {
                 "warnings",
             ],
         ),
-        ("test", &["test", "--workspace"]),
+        (
+            "test",
+            &["nextest", "run", "--workspace", "--profile", "ci"],
+        ),
         (
             "xtask check-fixtures-compile",
             &["xtask", "check-fixtures-compile"],
@@ -526,6 +529,22 @@ fn cmd_preflight() -> Result<(), String> {
 
     let total_start = Instant::now();
     for (label, args) in stages {
+        // Verify cargo-nextest is installed before the test stage runs.
+        // Other stages are unaffected. Failing here with a clear message is
+        // far better than the cryptic "no such subcommand: nextest" cargo gives.
+        if *label == "test" {
+            let nextest_ok = Command::new("cargo")
+                .args(["nextest", "--version"])
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+            if !nextest_ok {
+                return Err("cargo-nextest is required for the test stage; \
+                     install with: cargo install cargo-nextest --locked"
+                    .into());
+            }
+        }
+
         let stage_start = Instant::now();
         eprintln!("preflight: {label} ...");
         let status = Command::new("cargo")
