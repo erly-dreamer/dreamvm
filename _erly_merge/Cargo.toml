@@ -13,6 +13,7 @@ members = [
     "crates/rizer-boot-script",
     "crates/rizer-cookie",
     "crates/rizer-erl-ast",
+    "crates/rizer-erl-rewrite",
     "crates/rizer-spec",
     "crates/rizer-spec-diff",
     "crates/rizer-beam-diff",

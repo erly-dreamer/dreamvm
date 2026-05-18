@@ -1,0 +1,208 @@
+// Real-fixture differential test: parse -> desugar -> renumber -> instrument
+// with a no-effect bump, then feed both original and rewritten source to the
+// escript probe and assert the return values match.
+//
+// Test is `#[ignore]` by default -- requires the BEAM toolchain (escript)
+// to be on PATH. Run with:
+//   cargo test -p rizer-erl-rewrite -- --ignored
+//
+// The probe is at `crates/xtask/oracles/erl-rewrite/probe.erl`.
+
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+
+use rizer_beam_format::{DebugInfo, ParsedBeam};
+use rizer_erl_ast::{Module, parse_forms, print_module};
+use rizer_erl_rewrite::{
+    BumpArgsTemplate, BumpCall, DesugarBooleanOps, Instrument, InstrumentSite, Pass,
+    RenumberForBranches, RenumberStrategy,
+};
+use rizer_symbols::Atom;
+
+// ---------------------------------------------------------------------------
+// Fixture pairs: (beam_bytes, original_source, entry_fn, arity, args_term)
+// ---------------------------------------------------------------------------
+
+static BOOL_OPS_BEAM: &[u8] = include_bytes!("fixtures/bool_ops.beam");
+static CASE_IF_BEAM: &[u8] = include_bytes!("fixtures/case_if.beam");
+static NESTED_BEAM: &[u8] = include_bytes!("fixtures/nested.beam");
+
+// ---------------------------------------------------------------------------
+// Test cases
+// ---------------------------------------------------------------------------
+
+#[test]
+#[ignore = "requires escript on PATH (mise BEAM toolchain)"]
+fn bool_ops_rewritten_returns_same_values() {
+    // bool_ops:all_true() -> true andalso true -> true
+    run_realfixture(
+        BOOL_OPS_BEAM,
+        include_str!("fixtures/bool_ops.erl"),
+        "all_true",
+        0,
+        "[]",
+    );
+}
+
+#[test]
+#[ignore = "requires escript on PATH (mise BEAM toolchain)"]
+fn case_if_classify_returns_same() {
+    run_realfixture(
+        CASE_IF_BEAM,
+        include_str!("fixtures/case_if.erl"),
+        "classify",
+        1,
+        "[0]",
+    );
+}
+
+#[test]
+#[ignore = "requires escript on PATH (mise BEAM toolchain)"]
+fn case_if_signum_returns_same() {
+    run_realfixture(
+        CASE_IF_BEAM,
+        include_str!("fixtures/case_if.erl"),
+        "signum",
+        1,
+        "[5]",
+    );
+}
+
+#[test]
+#[ignore = "requires escript on PATH (mise BEAM toolchain)"]
+fn nested_eval_returns_same() {
+    run_realfixture(
+        NESTED_BEAM,
+        include_str!("fixtures/nested.erl"),
+        "eval",
+        2,
+        "[neg, 3]",
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Core helper
+// ---------------------------------------------------------------------------
+
+fn load_module(beam: &[u8]) -> Module {
+    let parsed = ParsedBeam::parse(beam).expect("ParsedBeam::parse");
+    let dbgi = parsed
+        .dbgi()
+        .expect("Dbgi chunk missing")
+        .expect("Dbgi chunk decode");
+    let abstract_code = match dbgi {
+        DebugInfo::Erlang { abstract_code, .. } => abstract_code,
+        other => panic!("unexpected Dbgi variant: {other:?}"),
+    };
+    parse_forms(abstract_code).expect("parse_forms")
+}
+
+fn rewrite_module(module: Module) -> Module {
+    // Pipeline: desugar -> renumber -> instrument with no-effect bump.
+    let desugared = DesugarBooleanOps::default().run(module).unwrap();
+    let (renumbered, _map) = RenumberForBranches {
+        strategy: RenumberStrategy::Fresh { start_at: 1000 },
+    }
+    .run_and_map(desugared)
+    .unwrap();
+
+    // Use `erlang:'+'(0, 0)` as the bump: no side effect, valid in any context.
+    Instrument {
+        bump_call: BumpCall {
+            module: "erlang".parse::<Atom>().unwrap(),
+            function: "+".parse::<Atom>().unwrap(),
+            args_template: BumpArgsTemplate::Custom(std::sync::Arc::new(|_ctx| {
+                vec![
+                    rizer_erl_ast::Expr::Integer {
+                        value: 0,
+                        anno: rizer_erl_ast::Anno::new(0),
+                    },
+                    rizer_erl_ast::Expr::Integer {
+                        value: 0,
+                        anno: rizer_erl_ast::Anno::new(0),
+                    },
+                ]
+            })),
+        },
+        sites: vec![InstrumentSite::EveryClauseBody],
+    }
+    .run(renumbered)
+    .unwrap()
+}
+
+fn probe_path() -> PathBuf {
+    // Locate the probe relative to the workspace root.
+    // The test binary's working directory is the workspace root during `cargo test`.
+    let ws_root = std::env::var("CARGO_MANIFEST_DIR")
+        .map(|p| {
+            PathBuf::from(p)
+                .parent()
+                .unwrap()
+                .parent()
+                .unwrap()
+                .to_path_buf()
+        })
+        .unwrap_or_else(|_| PathBuf::from("."));
+    ws_root.join("crates/xtask/oracles/erl-rewrite/probe.erl")
+}
+
+/// Run both `original_source` and `rewritten_source` through the probe and
+/// assert the results for `entry_fn/arity(args)` match.
+fn run_realfixture(beam: &[u8], original_source: &str, entry_fn: &str, arity: u32, args: &str) {
+    let module = load_module(beam);
+    let rewritten = rewrite_module(module);
+    let rewritten_source = print_module(&rewritten);
+
+    let original_result = probe_call(original_source, entry_fn, arity, args, "original");
+    let rewritten_result = probe_call(&rewritten_source, entry_fn, arity, args, "rewritten");
+
+    assert_eq!(
+        original_result, rewritten_result,
+        "return values must match:\n  original:  {original_result}\n  rewritten: {rewritten_result}"
+    );
+}
+
+/// Invoke the escript probe with a single block and return the result string.
+fn probe_call(source: &str, entry_fn: &str, arity: u32, args: &str, desc: &str) -> String {
+    let probe = probe_path();
+    let mut child = Command::new("escript")
+        .arg(&probe)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("failed to spawn escript (is it on PATH?)");
+
+    let stdin = child.stdin.as_mut().expect("failed to open stdin");
+    // Block format:
+    //   <description>
+    //   <function>:<arity>
+    //   <args_term>.
+    //   ---SOURCE---
+    //   <source>
+    //   ===END===
+    write!(
+        stdin,
+        "{desc}\n{entry_fn}:{arity}\n{args}.\n---SOURCE---\n{source}\n===END===\n"
+    )
+    .expect("failed to write to probe stdin");
+    drop(child.stdin.take());
+
+    let output = child.wait_with_output().expect("probe did not finish");
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        panic!("probe exited non-zero: {stderr}");
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    // Output line: "<desc>\t<result>"
+    for line in stdout.lines() {
+        if let Some(rest) = line.strip_prefix(desc)
+            && let Some(result) = rest.strip_prefix('\t')
+        {
+            return result.to_owned();
+        }
+    }
+    panic!("probe output did not contain expected description `{desc}`:\n{stdout}");
+}

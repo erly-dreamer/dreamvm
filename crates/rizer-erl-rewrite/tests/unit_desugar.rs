@@ -1,0 +1,278 @@
+// Unit tests for DesugarBooleanOps.
+//
+// Tests construct small Module values by hand, run the pass, and assert
+// structural properties of the output. Every RewriteError variant that can
+// be produced by this pass (none for the default config -- desugar is total)
+// and the two-clause mode are exercised.
+
+use rizer_erl_ast::{Anno, BinOpKind, Clause, Expr, Form, Module};
+use rizer_erl_rewrite::{DesugarBooleanOps, Pass};
+use rizer_symbols::Atom;
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn atom(s: &str) -> Expr {
+    Expr::Atom {
+        value: s.parse::<Atom>().unwrap(),
+        anno: Anno::new(1),
+    }
+}
+
+fn var(s: &str) -> Expr {
+    Expr::Var {
+        name: s.parse::<Atom>().unwrap(),
+        anno: Anno::new(1),
+    }
+}
+
+fn binop(op: BinOpKind, left: Expr, right: Expr) -> Expr {
+    Expr::BinOp {
+        op,
+        left: Box::new(left),
+        right: Box::new(right),
+        anno: Anno::new(1),
+    }
+}
+
+fn simple_module(body: Vec<Expr>) -> Module {
+    Module {
+        name: "test".parse::<Atom>().unwrap(),
+        forms: vec![Form::Function {
+            name: "f".parse::<Atom>().unwrap(),
+            arity: 0,
+            clauses: vec![Clause {
+                patterns: vec![],
+                guards: vec![],
+                body,
+                anno: Anno::new(1),
+            }],
+            anno: Anno::new(1),
+        }],
+    }
+}
+
+/// Extract body from the first function's first clause.
+fn first_body(module: &Module) -> &[Expr] {
+    match &module.forms[0] {
+        Form::Function { clauses, .. } => &clauses[0].body,
+        _ => panic!("expected Function form"),
+    }
+}
+
+/// Count andalso/orelse BinOp nodes in the whole module (recursively).
+fn count_bool_ops(exprs: &[Expr]) -> usize {
+    exprs.iter().map(count_bool_ops_in_expr).sum()
+}
+
+fn count_bool_ops_in_expr(e: &Expr) -> usize {
+    match e {
+        Expr::BinOp {
+            op: BinOpKind::AndAlso | BinOpKind::OrElse,
+            left,
+            right,
+            ..
+        } => 1 + count_bool_ops_in_expr(left) + count_bool_ops_in_expr(right),
+        Expr::BinOp { left, right, .. } => {
+            count_bool_ops_in_expr(left) + count_bool_ops_in_expr(right)
+        }
+        Expr::Case {
+            subject, clauses, ..
+        } => {
+            count_bool_ops_in_expr(subject)
+                + clauses
+                    .iter()
+                    .map(|c| count_bool_ops(&c.body))
+                    .sum::<usize>()
+        }
+        _ => 0,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn andalso_rewrites_to_three_clause_case() {
+    // `true andalso true` =>
+    //   case true of
+    //     true  -> true;
+    //     false -> false;
+    //     X     -> erlang:error({badarg, X})
+    //   end
+    let module = simple_module(vec![binop(BinOpKind::AndAlso, atom("true"), atom("true"))]);
+    let result = DesugarBooleanOps::default().run(module).unwrap();
+    let body = first_body(&result);
+    assert_eq!(body.len(), 1);
+    match &body[0] {
+        Expr::Case { clauses, .. } => {
+            assert_eq!(clauses.len(), 3, "expected 3 clauses: true, false, X");
+            // Clause 1: pattern = true, body = [true]
+            assert!(
+                matches!(&clauses[0].patterns[0], Expr::Atom { value, .. } if value.as_str() == "true")
+            );
+            // Clause 2: pattern = false, body = [false]
+            assert!(
+                matches!(&clauses[1].patterns[0], Expr::Atom { value, .. } if value.as_str() == "false")
+            );
+            // Clause 3: pattern = Var, body = erlang:error(...)
+            assert!(matches!(&clauses[2].patterns[0], Expr::Var { .. }));
+            assert!(
+                clauses[2].anno.generated,
+                "badarg clause must have generated=true"
+            );
+        }
+        other => panic!("expected Case, got {other:?}"),
+    }
+}
+
+#[test]
+fn orelse_rewrites_to_three_clause_case() {
+    // `false orelse true` =>
+    //   case false of
+    //     true  -> true;
+    //     false -> true;
+    //     X     -> erlang:error({badarg, X})
+    //   end
+    let module = simple_module(vec![binop(BinOpKind::OrElse, atom("false"), atom("true"))]);
+    let result = DesugarBooleanOps::default().run(module).unwrap();
+    let body = first_body(&result);
+    match &body[0] {
+        Expr::Case { clauses, .. } => {
+            assert_eq!(clauses.len(), 3);
+            // Clause 1: true -> true (short-circuit)
+            assert!(
+                matches!(&clauses[0].body[0], Expr::Atom { value, .. } if value.as_str() == "true")
+            );
+            // Clause 2: false -> right (the B path)
+            assert!(
+                matches!(&clauses[1].body[0], Expr::Atom { value, .. } if value.as_str() == "true")
+            );
+        }
+        other => panic!("expected Case, got {other:?}"),
+    }
+}
+
+#[test]
+fn two_clause_mode_omits_badarg_arm() {
+    let pass = DesugarBooleanOps {
+        error_on_non_boolean: false,
+    };
+    let module = simple_module(vec![binop(BinOpKind::AndAlso, atom("true"), atom("true"))]);
+    let result = pass.run(module).unwrap();
+    let body = first_body(&result);
+    match &body[0] {
+        Expr::Case { clauses, .. } => {
+            assert_eq!(clauses.len(), 2, "two-clause mode must omit badarg arm");
+        }
+        other => panic!("expected Case, got {other:?}"),
+    }
+}
+
+#[test]
+fn after_desugar_no_bool_ops_remain() {
+    // A nested andalso/orelse expression should be fully desugared.
+    let module = simple_module(vec![binop(
+        BinOpKind::AndAlso,
+        binop(BinOpKind::OrElse, atom("true"), atom("false")),
+        atom("true"),
+    )]);
+    let result = DesugarBooleanOps::default().run(module).unwrap();
+    let body = first_body(&result);
+    assert_eq!(
+        count_bool_ops(body),
+        0,
+        "no andalso/orelse should remain after desugar"
+    );
+}
+
+#[test]
+fn desugar_is_idempotent() {
+    // Running the pass twice must produce the same result as running it once.
+    let module = simple_module(vec![binop(BinOpKind::AndAlso, atom("true"), atom("true"))]);
+    let once = DesugarBooleanOps::default().run(module.clone()).unwrap();
+    let twice = DesugarBooleanOps::default().run(once.clone()).unwrap();
+    // After the first run there are no AndAlso/OrElse nodes, so the second
+    // run is a structural no-op (the output matches the first-run output).
+    assert_eq!(once, twice, "DesugarBooleanOps must be idempotent");
+}
+
+#[test]
+fn aux_var_avoids_collision() {
+    // A module that already uses Cov1 should get Cov2 for the synthetic var.
+    let module = Module {
+        name: "test".parse::<Atom>().unwrap(),
+        forms: vec![Form::Function {
+            name: "f".parse::<Atom>().unwrap(),
+            arity: 1,
+            clauses: vec![Clause {
+                patterns: vec![var("Cov1")],
+                guards: vec![],
+                body: vec![binop(BinOpKind::AndAlso, var("Cov1"), atom("true"))],
+                anno: Anno::new(1),
+            }],
+            anno: Anno::new(1),
+        }],
+    };
+    let result = DesugarBooleanOps::default().run(module).unwrap();
+    let body = first_body(&result);
+    match &body[0] {
+        Expr::Case { clauses, .. } => {
+            // The third clause's pattern must NOT be named Cov1.
+            if let Expr::Var { name, .. } = &clauses[2].patterns[0] {
+                assert_ne!(
+                    name.as_str(),
+                    "Cov1",
+                    "synthetic var must not collide with existing Cov1"
+                );
+            }
+        }
+        other => panic!("expected Case, got {other:?}"),
+    }
+}
+
+#[test]
+fn guards_are_not_desugared() {
+    // A module where andalso appears only inside a guard: must NOT be rewritten.
+    // Guards: `when A andalso B` -- DesugarBooleanOps skips guard positions.
+    let andalso_guard = Expr::BinOp {
+        op: BinOpKind::AndAlso,
+        left: Box::new(atom("true")),
+        right: Box::new(atom("true")),
+        anno: Anno::new(1),
+    };
+    let module = Module {
+        name: "test".parse::<Atom>().unwrap(),
+        forms: vec![Form::Function {
+            name: "g".parse::<Atom>().unwrap(),
+            arity: 1,
+            clauses: vec![Clause {
+                patterns: vec![var("X")],
+                guards: vec![vec![andalso_guard]],
+                body: vec![atom("ok")],
+                anno: Anno::new(1),
+            }],
+            anno: Anno::new(1),
+        }],
+    };
+    let result = DesugarBooleanOps::default().run(module).unwrap();
+    // The guard must still contain the original BinOp::AndAlso.
+    match &result.forms[0] {
+        Form::Function { clauses, .. } => {
+            let guard = &clauses[0].guards[0][0];
+            assert!(
+                matches!(
+                    guard,
+                    Expr::BinOp {
+                        op: BinOpKind::AndAlso,
+                        ..
+                    }
+                ),
+                "andalso in guard must not be desugared"
+            );
+        }
+        _ => panic!("expected Function"),
+    }
+}

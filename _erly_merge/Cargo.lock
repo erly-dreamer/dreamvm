@@ -1583,6 +1583,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "rizer-erl-rewrite"
+version = "0.0.0"
+dependencies = [
+ "rizer-beam-format",
+ "rizer-erl-ast",
+ "rizer-etf",
+ "rizer-symbols",
+]
+
+[[package]]
 name = "rizer-erl-term"
 version = "0.0.0"
 dependencies = [
