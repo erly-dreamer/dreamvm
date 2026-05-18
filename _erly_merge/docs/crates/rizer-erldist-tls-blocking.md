@@ -257,14 +257,25 @@ impl TlsListener {
 
 `accept` blocks on the underlying `TcpListener::accept`, drives
 the inbound TLS handshake to completion against the configured
-`TlsServerConfig`, runs the operator's `client_cert_verifier`
-(after rustls's chain validation) if present, then drives
-`rizer_erldist::Handshake::accept` over the encrypted stream to
-complete the dist handshake. Successfully-accepted connections
-are returned as `TlsDistConnection` -- the same type as
-`connect` produces; the consumer cannot tell whether a given
-`TlsDistConnection` is inbound or outbound, and does not need
-to.
+`TlsServerConfig`, runs the operator's `client_cert_verifier`,
+then drives `rizer_erldist::Handshake::accept` over the encrypted
+stream to complete the dist handshake. Successfully-accepted
+connections are returned as `TlsDistConnection` -- the same type
+as `connect` produces; the consumer cannot tell whether a given
+`TlsDistConnection` is inbound or outbound, and does not need to.
+
+`bind` builds the `rustls::ServerConfig` eagerly so configuration
+errors surface from `bind`, not lazily from the first `accept`.
+For `TlsMode::MutualAuth`, this means `client_cert_verifier` is
+**required**; absent it, `bind` returns
+`TlsDistBlockingError::TlsConfiguration { source: ConfigError::MissingClientVerifier }`.
+The contract is asymmetric with the initiator side on purpose:
+rustls has no implicit "verify against the server's own CA"
+fallback for client certs, and silently installing an accept-any
+verifier on the acceptor would defeat the mode. Operators happy
+with "any cert that chains to a CA I trust" wire a thin
+`ClientCertVerifier` impl that returns `Ok(())` after their own
+chain check.
 
 The acceptor flow lands in v0.1 alongside the plaintext
 sibling's acceptor; the dist-handshake driver is shared via
@@ -447,6 +458,11 @@ pub enum ConfigError {
     InvalidPem { path: PathBuf, reason: String },
     NoCertsInChain { path: PathBuf },
     MissingClientMaterial,
+    // TlsServerConfig with MutualAuth requires a client_cert_verifier;
+    // see the TlsListener section for why the default is rejected.
+    MissingClientVerifier,
+    VerifierBuild { source: rustls::server::VerifierBuilderError },
+    TlsConfig { source: rustls::Error },
 }
 ```
 
@@ -467,8 +483,12 @@ pub enum TlsDistBlockingError {
     Dist(rizer_erldist::DistError),
     EpmdLookup(rizer_epmd_blocking::EpmdBlockingError),
 
-    // TLS-specific failures.
+    // TLS-specific failures. TlsHandshakeIo carries the io::Error
+    // typed source separately from TlsHandshake (rustls::Error)
+    // so socket failures during the TLS handshake remain pattern-
+    // matchable rather than collapsed into a rustls::Error::General.
     TlsHandshake { source: rustls::Error },
+    TlsHandshakeIo { source: io::Error },
     TlsCertVerification { source: VerifyError },
     TlsConfiguration { source: ConfigError },
 

@@ -456,7 +456,7 @@ impl TlsDistConnection {
             .local_node_name
             .to_string()
             .parse()
-            .unwrap_or_else(|_| "nonode@nohost".parse().expect("static valid atom"));
+            .expect("NodeName::to_string always renders a valid atom");
         let creation = self.local_creation;
         let from_pid = Pid::new(local_atom.clone(), 0, 0, creation);
 

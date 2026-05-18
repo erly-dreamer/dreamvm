@@ -17,8 +17,8 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 
 use rizer_erldist::{DFlags, HandshakeIdentity, HandshakeRole};
 use rizer_erldist_tls_blocking::{
-    ConfigError, ServerCertVerifier, TlsAcceptOptions, TlsConfig, TlsDistBlockingError,
-    TlsListener, TlsMode, TlsServerConfig, VerifyError, connect_at,
+    ClientCertVerifier, ConfigError, ServerCertVerifier, TlsAcceptOptions, TlsConfig,
+    TlsDistBlockingError, TlsListener, TlsMode, TlsServerConfig, VerifyError, connect_at,
 };
 use rizer_symbols::NodeName;
 
@@ -125,7 +125,24 @@ fn server_auth_server_config(certs: &TestCerts) -> TlsServerConfig {
     }
 }
 
-/// Build a `TlsServerConfig` for MutualAuth mode.
+/// Trivial accept-all client verifier for tests. Production code wires a
+/// verifier that does real policy (CN/SAN match, fingerprint pin, ...).
+struct AcceptAllClientVerifier;
+
+impl ClientCertVerifier for AcceptAllClientVerifier {
+    fn verify(
+        &self,
+        _peer_cert: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _peer_node: Option<&NodeName>,
+    ) -> Result<(), VerifyError> {
+        Ok(())
+    }
+}
+
+/// Build a `TlsServerConfig` for MutualAuth mode. Installs an accept-all
+/// client verifier; the public contract requires a hook for MutualAuth so
+/// tests exercise the verifier-installed path.
 fn mutual_auth_server_config(certs: &TestCerts) -> TlsServerConfig {
     TlsServerConfig {
         mode: TlsMode::MutualAuth,
@@ -133,7 +150,7 @@ fn mutual_auth_server_config(certs: &TestCerts) -> TlsServerConfig {
         server_private_key: PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
             certs.server_key_der.clone(),
         )),
-        client_cert_verifier: None,
+        client_cert_verifier: Some(Arc::new(AcceptAllClientVerifier)),
         allowed_versions: vec![&rustls::version::TLS12, &rustls::version::TLS13],
     }
 }
@@ -480,6 +497,20 @@ fn error_display_tls_handshake() {
 }
 
 #[test]
+fn error_display_tls_handshake_io() {
+    use std::error::Error;
+    let io = std::io::Error::new(std::io::ErrorKind::ConnectionReset, "peer reset");
+    let err = TlsDistBlockingError::TlsHandshakeIo { source: io };
+    assert!(err.to_string().contains("TLS handshake socket I/O failed"));
+    // Source chain preserves the typed io::Error.
+    let downcast = err
+        .source()
+        .and_then(|e| e.downcast_ref::<std::io::Error>())
+        .expect("io::Error source should be downcastable");
+    assert_eq!(downcast.kind(), std::io::ErrorKind::ConnectionReset);
+}
+
+#[test]
 fn error_display_tls_cert_verification() {
     let err = TlsDistBlockingError::TlsCertVerification {
         source: VerifyError {
@@ -606,6 +637,34 @@ fn config_error_missing_client_material() {
     assert!(err.to_string().contains("MutualAuth"));
 }
 
+#[test]
+fn mutual_auth_server_config_without_verifier_rejected() {
+    // TlsListener::bind must reject MutualAuth with no client_cert_verifier:
+    // silently accepting any client cert would defeat the mode.
+    let certs = generate_test_certs();
+    let bad_server_config = TlsServerConfig {
+        mode: TlsMode::MutualAuth,
+        server_cert_chain: vec![CertificateDer::from(certs.server_cert_der.clone())],
+        server_private_key: PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+            certs.server_key_der.clone(),
+        )),
+        client_cert_verifier: None,
+        allowed_versions: vec![&rustls::version::TLS12, &rustls::version::TLS13],
+    };
+
+    let port = free_port();
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+    let id = acceptor_identity("server@127.0.0.1");
+
+    let result = TlsListener::bind(addr, id, COOKIE.to_owned(), accept_opts(bad_server_config));
+    assert!(matches!(
+        result,
+        Err(TlsDistBlockingError::TlsConfiguration {
+            source: ConfigError::MissingClientVerifier,
+        })
+    ));
+}
+
 // ---------------------------------------------------------------------------
 // tls_config_from_pem_files error path tests
 // ---------------------------------------------------------------------------
@@ -669,18 +728,17 @@ fn base64_encode(bytes: &[u8]) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// Cross-adapter framing test
+// Dist-framing sans-io round trip
 // ---------------------------------------------------------------------------
 
-/// Verify that dist-wire framing is transport-agnostic.
-///
-/// Encodes a `RegSend` via `Connection::send` (the same sans-io state machine
-/// used by both the plaintext and TLS adapters) and decodes the bytes via a
-/// second `Connection::feed_bytes` call. The test confirms that the wire shape
-/// is independent of transport -- TLS and plaintext produce identical bytes
-/// because only the transport layer differs, not the dist-framing layer.
+/// Exercise the sans-io dist-framing layer that both the plaintext and TLS
+/// adapters drive. This is not a true cross-adapter wire comparison (which
+/// would require an in-process plaintext+TLS pair); it confirms the
+/// shared `Connection` state machine round-trips a `RegSend` correctly,
+/// which is the framing layer the TLS adapter relies on being transport-
+/// agnostic.
 #[test]
-fn cross_adapter_framing_same_wire_bytes() {
+fn dist_framing_regsend_roundtrip_via_shared_connection() {
     use rizer_erldist::{Connection, DFlags, DistEvent, DistMessage};
     use rizer_etf::Term;
     use rizer_symbols::{Atom, Pid};

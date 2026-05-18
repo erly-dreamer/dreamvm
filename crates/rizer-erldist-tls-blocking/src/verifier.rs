@@ -139,9 +139,9 @@ fn ring_supported_schemes() -> Vec<SignatureScheme> {
 /// 1. Delegates chain validation to the inner WebPki verifier.
 /// 2. Calls the consumer's [`ConsumerServerVerifier`] hook under `catch_unwind`.
 pub(crate) struct CatchUnwindServerVerifier {
-    pub inner: Arc<rustls::client::WebPkiServerVerifier>,
-    pub extra: Arc<dyn ConsumerServerVerifier>,
-    pub peer_node: NodeName,
+    pub(crate) inner: Arc<rustls::client::WebPkiServerVerifier>,
+    pub(crate) extra: Arc<dyn ConsumerServerVerifier>,
+    pub(crate) peer_node: NodeName,
 }
 
 impl fmt::Debug for CatchUnwindServerVerifier {
@@ -214,7 +214,7 @@ impl ServerCertVerifier for CatchUnwindServerVerifier {
 /// rustls [`ClientCertVerifier`] shim that calls the consumer's
 /// [`ConsumerClientVerifier`] hook under `catch_unwind`.
 pub(crate) struct CatchUnwindClientVerifier {
-    pub inner: Arc<dyn ConsumerClientVerifier>,
+    pub(crate) inner: Arc<dyn ConsumerClientVerifier>,
 }
 
 impl fmt::Debug for CatchUnwindClientVerifier {

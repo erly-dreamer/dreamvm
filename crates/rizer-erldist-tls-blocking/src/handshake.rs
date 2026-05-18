@@ -185,9 +185,7 @@ fn complete_tls_handshake_client(
                 });
             }
             Err(e) => {
-                return Err(TlsDistBlockingError::TlsHandshake {
-                    source: rustls::Error::General(e.to_string()),
-                });
+                return Err(TlsDistBlockingError::TlsHandshakeIo { source: e });
             }
         }
     }
@@ -207,9 +205,7 @@ fn complete_tls_handshake_server(
                 });
             }
             Err(e) => {
-                return Err(TlsDistBlockingError::TlsHandshake {
-                    source: rustls::Error::General(e.to_string()),
-                });
+                return Err(TlsDistBlockingError::TlsHandshakeIo { source: e });
             }
         }
     }
@@ -318,6 +314,11 @@ pub struct TlsListener {
     local: rizer_erldist::HandshakeIdentity,
     cookie: String,
     options: TlsAcceptOptions,
+    // Built once at bind time and shared across accept() calls. Building
+    // here means configuration errors (missing client verifier in
+    // MutualAuth, bad cert chain) surface from `bind`, not lazily from
+    // the first `accept`.
+    server_config: Arc<rustls::ServerConfig>,
 }
 
 impl TlsListener {
@@ -328,7 +329,21 @@ impl TlsListener {
         cookie: String,
         options: TlsAcceptOptions,
     ) -> Result<Self, TlsDistBlockingError> {
+        use crate::config::TlsServerConfig;
+
         validate_tick(&options.tick)?;
+
+        // Build the rustls ServerConfig eagerly so configuration errors
+        // surface at bind time rather than lazily on first accept.
+        let tls_for_build = TlsServerConfig {
+            mode: options.tls.mode,
+            server_cert_chain: options.tls.server_cert_chain.clone(),
+            server_private_key: options.tls.server_private_key.clone_key(),
+            client_cert_verifier: options.tls.client_cert_verifier.clone(),
+            allowed_versions: options.tls.allowed_versions.clone(),
+        };
+        let server_config = Arc::new(build_server_config(tls_for_build)?);
+
         let listener = TcpListener::bind(addr)
             .map_err(|source| TlsDistBlockingError::Bind { addr, source })?;
         Ok(TlsListener {
@@ -336,6 +351,7 @@ impl TlsListener {
             local: identity,
             cookie,
             options,
+            server_config,
         })
     }
 
@@ -367,22 +383,7 @@ impl TlsListener {
         tcp.set_write_timeout(Some(self.options.accept_timeout))
             .ok();
 
-        // Build rustls ServerConfig from options.tls.
-        // We need to clone the server config fields; take by ref.
-        let server_config = {
-            use crate::config::TlsServerConfig;
-            // Clone all fields to build a fresh ServerConfig per connection.
-            let tls = TlsServerConfig {
-                mode: self.options.tls.mode,
-                server_cert_chain: self.options.tls.server_cert_chain.clone(),
-                server_private_key: self.options.tls.server_private_key.clone_key(),
-                client_cert_verifier: self.options.tls.client_cert_verifier.clone(),
-                allowed_versions: self.options.tls.allowed_versions.clone(),
-            };
-            build_server_config(tls)?
-        };
-
-        let server_conn = rustls::ServerConnection::new(Arc::new(server_config))
+        let server_conn = rustls::ServerConnection::new(Arc::clone(&self.server_config))
             .map_err(|source| TlsDistBlockingError::TlsHandshake { source })?;
 
         let mut tls_stream = rustls::StreamOwned::new(server_conn, tcp);

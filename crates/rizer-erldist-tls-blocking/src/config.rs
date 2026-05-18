@@ -390,9 +390,7 @@ pub(crate) fn build_client_config(
                 rustls::client::WebPkiServerVerifier::builder(Arc::clone(&tls.root_store))
                     .build()
                     .map_err(|e| TlsDistBlockingError::TlsConfiguration {
-                        source: ConfigError::TlsConfig {
-                            source: rustls::Error::General(e.to_string()),
-                        },
+                        source: ConfigError::VerifierBuild { source: e },
                     })?;
 
             let verifier: Arc<dyn rustls::client::danger::ServerCertVerifier> =
@@ -466,25 +464,21 @@ pub(crate) fn build_server_config(
                 source: ConfigError::TlsConfig { source: e },
             })?,
         TlsMode::MutualAuth => {
-            // Build a WebPki client cert verifier using the server cert chain
-            // CA as the trust anchor. For mutual auth the server's CA bundle
-            // IS the trust anchor for client certs in the typical setup; in
-            // more complex setups the consumer builds TlsServerConfig directly.
-            // We need a CA store for client verification -- derive it from
-            // the server cert chain (the issuer). In practice, consumers using
-            // MutualAuth in production build TlsServerConfig by hand with a
-            // proper CA store. This helper derives a minimal client verifier
-            // that accepts the same CA chain.
-            let extra_hook = tls.client_cert_verifier.clone();
+            // MutualAuth's contract is "both sides authenticate." rustls has
+            // no implicit "verify against the server's own CA" path on the
+            // acceptor side, and silently installing an accept-any verifier
+            // defeats the mode. Require the consumer to supply
+            // `client_cert_verifier`; operators happy with "any cert that
+            // chains to a CA I trust" wire a thin verifier that returns Ok
+            // after their own chain check.
+            let hook =
+                tls.client_cert_verifier
+                    .clone()
+                    .ok_or(TlsDistBlockingError::TlsConfiguration {
+                        source: ConfigError::MissingClientVerifier,
+                    })?;
             let client_verifier: Arc<dyn rustls::server::danger::ClientCertVerifier> =
-                if let Some(hook) = extra_hook {
-                    Arc::new(crate::verifier::CatchUnwindClientVerifier { inner: hook })
-                } else {
-                    // No consumer hook -- accept any cert (default for MutualAuth
-                    // when no verifier hook is wired; operators who need strict
-                    // checking supply client_cert_verifier).
-                    Arc::new(crate::verifier::NoOpClientVerifier)
-                };
+                Arc::new(crate::verifier::CatchUnwindClientVerifier { inner: hook });
 
             ServerConfig::builder_with_protocol_versions(&versions)
                 .with_client_cert_verifier(client_verifier)

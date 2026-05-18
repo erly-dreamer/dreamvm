@@ -60,6 +60,19 @@ pub enum ConfigError {
     /// `TlsMode::MutualAuth` requires `client_cert_chain` and
     /// `client_private_key` but at least one was absent.
     MissingClientMaterial,
+    /// `TlsMode::MutualAuth` on a [`crate::TlsServerConfig`] requires the
+    /// consumer to supply a `client_cert_verifier`; the WebPki chain-only
+    /// path is not safe as an implicit default because the typical
+    /// MutualAuth deployment pins clients to a separate CA store from
+    /// the server's own chain. Operators wanting "any cert signed by the
+    /// server CA" can supply a thin verifier that returns `Ok`.
+    MissingClientVerifier,
+    /// rustls's WebPki verifier builder rejected the configured root store
+    /// (no anchors, invalid CRL).
+    VerifierBuild {
+        /// Underlying rustls verifier-builder error.
+        source: rustls::server::VerifierBuilderError,
+    },
     /// rustls rejected the TLS configuration (e.g., unsupported private key
     /// type, inconsistent cert chain).
     TlsConfig {
@@ -84,6 +97,14 @@ impl fmt::Display for ConfigError {
                 f,
                 "TlsMode::MutualAuth requires both client_cert_chain and client_private_key"
             ),
+            Self::MissingClientVerifier => write!(
+                f,
+                "TlsMode::MutualAuth on a TlsServerConfig requires client_cert_verifier; \
+                 implicit accept-any default would defeat mutual authentication"
+            ),
+            Self::VerifierBuild { source } => {
+                write!(f, "rustls WebPki verifier build failed: {source}")
+            }
             Self::TlsConfig { source } => {
                 write!(f, "rustls configuration error: {source}")
             }
@@ -95,6 +116,7 @@ impl std::error::Error for ConfigError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io { source, .. } => Some(source),
+            Self::VerifierBuild { source } => Some(source),
             Self::TlsConfig { source } => Some(source),
             _ => None,
         }
@@ -166,10 +188,20 @@ pub enum TlsDistBlockingError {
         /// Which stage timed out.
         stage: TimeoutStage,
     },
-    /// The TLS handshake failed.
+    /// The TLS handshake failed at the rustls protocol layer (cert
+    /// rejection, version mismatch, alert).
     TlsHandshake {
         /// Underlying rustls error.
         source: rustls::Error,
+    },
+    /// The underlying socket failed during the TLS handshake. Carried
+    /// separately from [`TlsDistBlockingError::TlsHandshake`] so the
+    /// typed `io::Error` source (broken pipe, connection reset, EOF)
+    /// remains pattern-matchable rather than collapsed into a string.
+    TlsHandshakeIo {
+        /// Underlying I/O error from the TCP socket during the
+        /// TLS handshake.
+        source: io::Error,
     },
     /// A cert verifier callback returned an error (or panicked).
     TlsCertVerification {
@@ -263,6 +295,9 @@ impl fmt::Display for TlsDistBlockingError {
             Self::TlsHandshake { source } => {
                 write!(f, "TLS handshake failed: {source}")
             }
+            Self::TlsHandshakeIo { source } => {
+                write!(f, "TLS handshake socket I/O failed: {source}")
+            }
             Self::TlsCertVerification { source } => {
                 write!(f, "TLS certificate verification failed: {source}")
             }
@@ -325,6 +360,7 @@ impl std::error::Error for TlsDistBlockingError {
             Self::Write { source } => Some(source),
             Self::Read { source } => Some(source),
             Self::TlsHandshake { source } => Some(source),
+            Self::TlsHandshakeIo { source } => Some(source),
             Self::TlsCertVerification { source } => Some(source),
             Self::TlsConfiguration { source } => Some(source),
             Self::EncodeOnSend { source } => Some(source),
