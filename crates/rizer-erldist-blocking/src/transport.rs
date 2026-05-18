@@ -1,13 +1,12 @@
 use std::io;
-use std::net::{Shutdown, SocketAddr, TcpStream};
+use std::net::{Shutdown, TcpStream};
 use std::time::Duration;
 
 /// I/O surface abstraction for the blocking distribution driver.
 ///
-/// Implementors provide the raw read/write channel, timeout control,
-/// peer-address introspection, and write-side shutdown. The plaintext
-/// adapter uses `std::net::TcpStream`; the TLS adapter will use
-/// `rustls::StreamOwned<ClientConnection, TcpStream>`.
+/// Implementors provide the raw read/write channel, timeout control, and
+/// write-side shutdown. The plaintext adapter uses `std::net::TcpStream`;
+/// the TLS adapter uses `rustls::StreamOwned<_, TcpStream>`.
 ///
 /// The driver is generic over `T: BlockingTransport` and is monomorphised
 /// at compile time -- no vtable overhead on the hot read/write path.
@@ -24,15 +23,10 @@ pub trait BlockingTransport: io::Read + io::Write {
     /// flush attempts (which temporarily set a 1 ns write timeout).
     fn write_timeout(&self) -> io::Result<Option<Duration>>;
 
-    /// The remote address of the underlying TCP socket.
-    ///
-    /// Used for diagnostics and lifecycle events. Returning an error is
-    /// acceptable; callers treat it as a best-effort diagnostic.
-    fn peer_addr(&self) -> io::Result<SocketAddr>;
-
     /// Half-close the write side of the connection.
     ///
-    /// Best-effort; callers discard errors.
+    /// Best-effort; callers discard errors. For TLS transports this should
+    /// include a `close_notify` alert before the TCP half-close.
     fn shutdown_write(&mut self) -> io::Result<()>;
 }
 
@@ -47,10 +41,6 @@ impl BlockingTransport for TcpStream {
 
     fn write_timeout(&self) -> io::Result<Option<Duration>> {
         TcpStream::write_timeout(self)
-    }
-
-    fn peer_addr(&self) -> io::Result<SocketAddr> {
-        TcpStream::peer_addr(self)
     }
 
     fn shutdown_write(&mut self) -> io::Result<()> {

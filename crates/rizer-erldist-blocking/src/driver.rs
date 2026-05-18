@@ -144,13 +144,13 @@ impl From<DriverError> for DistBlockingError {
 pub struct BlockingDistState {
     pub(crate) connection: Option<Connection>,
     /// The validated identity of the remote peer.
-    pub peer_info: PeerInfo,
+    pub(crate) peer_info: PeerInfo,
     /// The capability flags negotiated during the dist handshake.
-    pub negotiated_flags: DFlags,
+    pub(crate) negotiated_flags: DFlags,
     /// Pre-allocated read buffer; reused across `poll` calls.
     pub(crate) read_buf: Vec<u8>,
     /// Write coalescing buffer; bytes queued for transmission.
-    pub write_buf: Vec<u8>,
+    pub(crate) write_buf: Vec<u8>,
     pub(crate) tick: TickConfig,
     /// Bumped after any successful flush of non-tick bytes (or after a tick).
     pub(crate) last_write_at: Instant,
@@ -159,7 +159,7 @@ pub struct BlockingDistState {
     /// Events buffered between `poll` calls.
     pub(crate) event_queue: VecDeque<DistEvent>,
     /// Bounded lifecycle event queue (max 4096 entries).
-    pub lifecycle_queue: VecDeque<DistConnectionEvent>,
+    pub(crate) lifecycle_queue: VecDeque<DistConnectionEvent>,
     /// True after `DistEvent::Closed` has been emitted to a caller.
     pub(crate) closed_signaled: bool,
     /// Cumulative statistics.
@@ -226,6 +226,29 @@ impl BlockingDistState {
             local_node_name,
             local_creation,
         }
+    }
+
+    /// The validated identity of the remote peer.
+    pub fn peer_info(&self) -> &PeerInfo {
+        &self.peer_info
+    }
+
+    /// The capability flags negotiated during the dist handshake.
+    pub fn negotiated_flags(&self) -> DFlags {
+        self.negotiated_flags
+    }
+
+    /// Number of bytes currently queued in the write buffer.
+    pub fn write_buf_len(&self) -> usize {
+        self.write_buf.len()
+    }
+
+    /// Drain and return all queued lifecycle events. The internal queue is
+    /// bounded at 4096 entries; the oldest entry is dropped when the queue
+    /// is full. Call this periodically to avoid missing events under
+    /// sustained load.
+    pub fn drain_lifecycle_events(&mut self) -> Vec<DistConnectionEvent> {
+        self.lifecycle_queue.drain(..).collect()
     }
 
     /// Return a snapshot of cumulative connection statistics.

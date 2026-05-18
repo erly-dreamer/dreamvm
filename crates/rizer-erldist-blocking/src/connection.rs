@@ -52,17 +52,17 @@ impl fmt::Debug for DistConnection {
 impl DistConnection {
     /// The validated identity of the remote peer.
     pub fn peer(&self) -> &PeerInfo {
-        &self.state.peer_info
+        self.state.peer_info()
     }
 
     /// The capability flags negotiated during the handshake.
     pub fn negotiated_flags(&self) -> DFlags {
-        self.state.negotiated_flags
+        self.state.negotiated_flags()
     }
 
     /// Number of bytes currently queued in the write buffer.
     pub fn pending_write_bytes(&self) -> usize {
-        self.state.write_buf.len()
+        self.state.write_buf_len()
     }
 
     /// Drain and return all queued lifecycle events.
@@ -71,7 +71,7 @@ impl DistConnection {
     /// dropped when the queue is full. Call this periodically to avoid
     /// missing events under sustained load.
     pub fn lifecycle_events(&mut self) -> Vec<DistConnectionEvent> {
-        self.state.lifecycle_queue.drain(..).collect()
+        self.state.drain_lifecycle_events()
     }
 
     /// Return a snapshot of cumulative connection statistics.

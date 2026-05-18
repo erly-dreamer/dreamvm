@@ -7,7 +7,7 @@
 
 use std::fmt;
 use std::io::{self, Read, Write};
-use std::net::{Shutdown, SocketAddr};
+use std::net::Shutdown;
 use std::time::{Duration, Instant};
 
 use rizer_erldist::{DFlags, DistEvent, DistMessage, PeerInfo};
@@ -23,54 +23,27 @@ pub use rizer_erldist::Adapter;
 // TlsDistConnectionStats
 // ---------------------------------------------------------------------------
 
-/// Cumulative statistics for a [`TlsDistConnection`], including the
-/// negotiated TLS surface.
+/// Cumulative statistics for a [`TlsDistConnection`].
+///
+/// Carries the shared `DistConnectionStats` shape under `inner` and adds
+/// the TLS-specific snapshot fields alongside. The nested shape keeps the
+/// common-field set in one place: when `DistConnectionStats` grows a new
+/// counter, this struct picks it up automatically.
 #[derive(Debug, Clone)]
 pub struct TlsDistConnectionStats {
-    /// Total bytes written to the TLS stream.
-    pub bytes_sent: u64,
-    /// Total bytes read from the TLS stream.
-    pub bytes_received: u64,
-    /// Total distribution messages sent.
-    pub messages_sent: u64,
-    /// Total distribution messages received.
-    pub messages_received: u64,
-    /// Total tick frames sent.
-    pub ticks_sent: u64,
-    /// Total tick frames received.
-    pub ticks_received: u64,
-    /// Instant of the last lifecycle event, if any.
-    pub last_event_at: Option<Instant>,
-    /// Instant the connection was established (post-handshake).
-    pub connected_at: Instant,
-    /// Current number of bytes queued in the write buffer.
-    pub current_pending_write_bytes: usize,
-    /// Capability flags negotiated during the dist handshake.
-    pub negotiated_flags: DFlags,
-    /// Atom cache statistics, if the connection uses an atom cache.
-    pub atom_cache: Option<rizer_erldist::AtomCacheStats>,
+    /// Shared connection counters (byte / message / tick totals,
+    /// lifecycle timestamps, negotiated flags, atom-cache stats).
+    pub inner: DistConnectionStats,
     /// Negotiated TLS protocol version.
     pub tls_version: rustls::ProtocolVersion,
     /// Negotiated cipher suite.
     pub cipher_suite: rustls::SupportedCipherSuite,
 }
 
-/// Convert the TLS stats snapshot to the common plaintext-compatible shape.
+/// Project the TLS stats snapshot to the common plaintext-compatible shape.
 impl From<&TlsDistConnectionStats> for DistConnectionStats {
     fn from(s: &TlsDistConnectionStats) -> Self {
-        DistConnectionStats {
-            bytes_sent: s.bytes_sent,
-            bytes_received: s.bytes_received,
-            messages_sent: s.messages_sent,
-            messages_received: s.messages_received,
-            ticks_sent: s.ticks_sent,
-            ticks_received: s.ticks_received,
-            last_event_at: s.last_event_at,
-            connected_at: s.connected_at,
-            current_pending_write_bytes: s.current_pending_write_bytes,
-            negotiated_flags: s.negotiated_flags,
-            atom_cache: s.atom_cache.clone(),
-        }
+        s.inner.clone()
     }
 }
 
@@ -157,13 +130,6 @@ impl BlockingTransport for TlsStream {
         }
     }
 
-    fn peer_addr(&self) -> io::Result<SocketAddr> {
-        match self {
-            TlsStream::Client(s) => s.sock.peer_addr(),
-            TlsStream::Server(s) => s.sock.peer_addr(),
-        }
-    }
-
     /// Half-close the write side of the connection.
     ///
     /// rustls's `StreamOwned` does not expose a direct half-close. The
@@ -227,9 +193,9 @@ pub struct TlsDistConnection {
 impl fmt::Debug for TlsDistConnection {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TlsDistConnection")
-            .field("peer_info", &self.state.peer_info)
-            .field("negotiated_flags", &self.state.negotiated_flags)
-            .field("write_buf_len", &self.state.write_buf.len())
+            .field("peer_info", self.state.peer_info())
+            .field("negotiated_flags", &self.state.negotiated_flags())
+            .field("write_buf_len", &self.state.write_buf_len())
             .field("tls_version", &self.tls_version)
             .finish_non_exhaustive()
     }
@@ -266,12 +232,12 @@ impl TlsDistConnection {
 
     /// The validated identity of the remote peer.
     pub fn peer(&self) -> &PeerInfo {
-        &self.state.peer_info
+        self.state.peer_info()
     }
 
     /// The capability flags negotiated during the dist handshake.
     pub fn negotiated_flags(&self) -> DFlags {
-        self.state.negotiated_flags
+        self.state.negotiated_flags()
     }
 
     /// The TLS protocol version negotiated during the TLS handshake.
@@ -286,7 +252,7 @@ impl TlsDistConnection {
 
     /// Number of bytes currently queued in the write buffer.
     pub fn pending_write_bytes(&self) -> usize {
-        self.state.write_buf.len()
+        self.state.write_buf_len()
     }
 
     /// Drain and return all queued lifecycle events.
@@ -295,24 +261,13 @@ impl TlsDistConnection {
     /// dropped when the queue is full. Call this periodically to avoid
     /// missing events under sustained load.
     pub fn lifecycle_events(&mut self) -> Vec<DistConnectionEvent> {
-        self.state.lifecycle_queue.drain(..).collect()
+        self.state.drain_lifecycle_events()
     }
 
     /// Return a snapshot of cumulative connection statistics.
     pub fn stats(&self) -> TlsDistConnectionStats {
-        let base = self.state.stats();
         TlsDistConnectionStats {
-            bytes_sent: base.bytes_sent,
-            bytes_received: base.bytes_received,
-            messages_sent: base.messages_sent,
-            messages_received: base.messages_received,
-            ticks_sent: base.ticks_sent,
-            ticks_received: base.ticks_received,
-            last_event_at: base.last_event_at,
-            connected_at: base.connected_at,
-            current_pending_write_bytes: base.current_pending_write_bytes,
-            negotiated_flags: base.negotiated_flags,
-            atom_cache: base.atom_cache,
+            inner: self.state.stats(),
             tls_version: self.tls_version,
             cipher_suite: self.cipher_suite,
         }
