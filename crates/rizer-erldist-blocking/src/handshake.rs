@@ -1,4 +1,3 @@
-use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::Instant;
@@ -10,8 +9,9 @@ use rizer_erldist::{
 use rizer_symbols::NodeName;
 
 use crate::connection::DistConnection;
+use crate::driver::BlockingDistState;
 use crate::error::DistBlockingError;
-use crate::events::{DistConnectionEvent, TimeoutStage};
+use crate::events::TimeoutStage;
 use crate::internal::{
     build_challenge_ack_frame, build_send_challenge_frame, compute_digest, encode_status_frame,
     handshake_write_err, is_timeout_error,
@@ -592,42 +592,18 @@ pub(crate) fn build_dist_connection(
     local_node_name: NodeName,
     local_creation: u32,
 ) -> DistConnection {
-    // Seed the lifecycle queue with handshake events so consumers see
-    // HandshakeBegin + HandshakeComplete regardless of whether this connection
-    // came from `connect` or `accept`. The scope doc specifies these fire once
-    // during connect or accept; seeding at construction is the only point in
-    // the flow where both the socket and the peer_info are available.
-    let mut lifecycle_queue = VecDeque::new();
-    lifecycle_queue.push_back(DistConnectionEvent::HandshakeBegin);
-    lifecycle_queue.push_back(DistConnectionEvent::HandshakeComplete {
-        peer: peer_info.name.clone(),
-        peer_creation: peer_info.creation,
-    });
-
-    DistConnection {
-        socket: Some(socket),
-        connection: Some(connection),
+    let state = BlockingDistState::new(
+        connection,
         peer_info,
         negotiated_flags,
-        read_buf: vec![0u8; 4096],
-        write_buf: Vec::new(),
         tick,
-        last_write_at: now,
-        last_read_at: now,
-        event_queue: VecDeque::new(),
-        lifecycle_queue,
-        closed_signaled: false,
-        bytes_sent: 0,
-        bytes_received: 0,
-        messages_sent: 0,
-        messages_received: 0,
-        ticks_sent: 0,
-        ticks_received: 0,
-        last_event_at: None,
-        connected_at: now,
-        backpressure_warned: false,
+        now,
         local_node_name,
         local_creation,
+    );
+    DistConnection {
+        socket: Some(socket),
+        state,
     }
 }
 

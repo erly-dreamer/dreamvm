@@ -1,25 +1,7 @@
-use std::io::{self, Write};
-use std::net::TcpStream;
+use std::io;
 
 use crate::error::DistBlockingError;
 use crate::events::TimeoutStage;
-
-/// Write as much of `buf` as the socket accepts without blocking.
-///
-/// Successfully written bytes are drained from `buf`. Returns `Ok(())` when
-/// `buf` is empty, or the I/O error if the write fails.
-pub(crate) fn try_flush_write_buf(buf: &mut Vec<u8>, socket: &mut TcpStream) -> io::Result<()> {
-    while !buf.is_empty() {
-        match socket.write(buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                buf.drain(..n);
-            }
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(())
-}
 
 /// Map a handshake-phase write error to `DistBlockingError`.
 pub(crate) fn handshake_write_err(e: io::Error) -> DistBlockingError {

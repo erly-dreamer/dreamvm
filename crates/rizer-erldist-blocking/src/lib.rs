@@ -18,6 +18,7 @@
 
 mod clock;
 mod connection;
+mod driver;
 mod error;
 mod events;
 mod handshake;
@@ -25,6 +26,7 @@ mod internal;
 mod listener;
 mod options;
 mod tick;
+mod transport;
 
 // Re-export rizer-erldist public types so consumers do not need it as a direct
 // dependency.
@@ -39,9 +41,11 @@ pub use rizer_epmd_blocking::AddressFamily;
 // Per-module public surface.
 pub use clock::ClockSource;
 pub use connection::DistConnection;
+pub use driver::{BlockingDistState, DriverError};
 pub use error::DistBlockingError;
 pub use events::{DistConnectionEvent, DistConnectionStats, TimeoutStage};
 pub use handshake::{connect, connect_at};
 pub use listener::{DistListener, DistListenerNoEpmd, bind, bind_without_epmd};
 pub use options::{AcceptDecision, AcceptOptions, ConnectOptions};
 pub use tick::TickConfig;
+pub use transport::BlockingTransport;
