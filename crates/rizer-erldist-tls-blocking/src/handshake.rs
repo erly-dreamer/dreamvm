@@ -18,13 +18,13 @@ use rustls::pki_types::ServerName;
 
 use rizer_epmd_blocking::{AddressFamily, PortResponse};
 use rizer_erldist::{Framing, Handshake, HandshakeEvent};
-use rizer_erldist_blocking::TickConfig;
+use rizer_erldist_blocking::{TickConfig, is_timeout_error};
 use rizer_symbols::NodeName;
 
 use crate::config::{
     TlsAcceptOptions, TlsConnectOptions, build_client_config, build_server_config,
 };
-use crate::connection::{TlsDistConnection, TlsStream, is_timeout_error};
+use crate::connection::{TlsDistConnection, TlsStream};
 use crate::error::{TimeoutStage, TlsDistBlockingError};
 
 // ---------------------------------------------------------------------------

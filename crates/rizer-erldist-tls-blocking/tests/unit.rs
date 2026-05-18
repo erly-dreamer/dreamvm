@@ -1015,3 +1015,84 @@ fn send_blocking_round_trips_message() {
     }
     assert!(found, "server should have received the RegSend message");
 }
+
+/// `send_blocking` honours the deadline when the write buffer stays full.
+///
+/// Server completes the TLS+dist handshake but never polls afterwards, so
+/// rustls's record buffers and the client's `write_buf` fill until
+/// `max_pending_writes_bytes` is reached. A `send_blocking` call with a
+/// short deadline then exercises the timeout arm of the flush loop rather
+/// than the fast-path round-trip exercised by
+/// `send_blocking_round_trips_message`.
+#[test]
+fn send_blocking_timeout_when_peer_never_reads() {
+    use rizer_erldist::DistMessage;
+    use rizer_erldist_tls_blocking::TickConfig;
+    use rizer_etf::Term;
+    use rizer_symbols::{Atom, Pid};
+
+    let certs = generate_test_certs();
+    let port = free_port();
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+
+    let acceptor_id = acceptor_identity("server@127.0.0.1");
+    let server_opts = TlsAcceptOptions {
+        accept_timeout: Duration::from_secs(10),
+        tick: TickConfig::default(),
+        tls: insecure_server_config(&certs),
+    };
+
+    let mut listener = TlsListener::bind(addr, acceptor_id, COOKIE.to_owned(), server_opts)
+        .expect("TlsListener::bind");
+    let server_handle = thread::spawn(move || listener.accept().expect("TlsListener::accept"));
+
+    let (local_id, _local_node) = local_identity("client@127.0.0.1");
+    let peer = NodeName::parse("server@127.0.0.1").expect("valid node name");
+
+    // Tiny write-buffer cap to force the queue full quickly.
+    let connect_opts = rizer_erldist_tls_blocking::TlsConnectOptions {
+        epmd: Default::default(),
+        connect_timeout: Duration::from_secs(10),
+        address_family: rizer_erldist_tls_blocking::AddressFamily::V4,
+        address: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        tick: TickConfig {
+            net_ticktime: Duration::from_secs(60),
+            tick_intensity: 4,
+            poll_interval: Duration::from_millis(5),
+            max_pending_writes_bytes: 64,
+            ..Default::default()
+        },
+        tls: insecure_tls_config(),
+    };
+
+    let mut client_conn =
+        connect_at(addr, &local_id, &peer, COOKIE, &connect_opts).expect("connect_at");
+
+    // Keep server_conn alive but never poll it; TCP + rustls + our write_buf
+    // will fill once the client outpaces the kernel send-buffer drain.
+    let _server_conn = server_handle.join().expect("accept thread");
+
+    let make_msg = || DistMessage::RegSend {
+        from: Pid::new("client@127.0.0.1".parse::<Atom>().expect("atom"), 0, 0, 1),
+        to_name: "rex".parse::<Atom>().expect("atom"),
+        message: Term::Binary(vec![0u8; 200]),
+        trace_token: None,
+    };
+
+    // Prime the buffer past the 64-byte cap. Ignore individual errors --
+    // we are just filling the pipe.
+    for _ in 0..32 {
+        let _ = client_conn.send(make_msg());
+    }
+
+    let short_deadline = std::time::Instant::now() + Duration::from_millis(100);
+    match client_conn.send_blocking(make_msg(), short_deadline) {
+        Err(TlsDistBlockingError::Timeout {
+            stage: rizer_erldist_tls_blocking::TimeoutStage::Write,
+        }) => {}
+        Err(TlsDistBlockingError::WriteBufferFull { .. }) => {
+            // Acceptable: buffer was already full before send_blocking ran.
+        }
+        other => panic!("expected Timeout(Write) or WriteBufferFull, got: {other:?}"),
+    }
+}

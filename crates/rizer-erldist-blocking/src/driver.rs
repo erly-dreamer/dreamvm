@@ -7,6 +7,7 @@
 //! `BlockingTransport for TlsStream` impl and delegate to the same loop.
 
 use std::collections::VecDeque;
+use std::fmt;
 use std::io;
 use std::time::{Duration, Instant};
 
@@ -69,6 +70,42 @@ pub enum DriverError {
     HealthCheckMismatch,
     /// The connection has already been closed.
     Closed,
+}
+
+impl fmt::Display for DriverError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Read { source } => write!(f, "driver socket read failed: {source}"),
+            Self::Write { source } => write!(f, "driver socket write failed: {source}"),
+            Self::Timeout { stage } => write!(f, "driver {stage} timed out"),
+            Self::EncodeOnSend { source } => {
+                write!(f, "driver encode-on-send failed: {source}")
+            }
+            Self::DecodeAfterHandshake { source } => {
+                write!(f, "driver post-handshake decode failed: {source}")
+            }
+            Self::WriteBufferFull { pending_bytes } => {
+                write!(f, "driver write buffer full: {pending_bytes} bytes pending")
+            }
+            Self::PeerNotResponding => {
+                write!(f, "driver peer not responding within net_ticktime")
+            }
+            Self::HealthCheckMismatch => {
+                write!(f, "driver health-check reply did not match expected shape")
+            }
+            Self::Closed => write!(f, "driver connection is already closed"),
+        }
+    }
+}
+
+impl std::error::Error for DriverError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Read { source } | Self::Write { source } => Some(source),
+            Self::EncodeOnSend { source } | Self::DecodeAfterHandshake { source } => Some(source),
+            _ => None,
+        }
+    }
 }
 
 impl From<DriverError> for DistBlockingError {

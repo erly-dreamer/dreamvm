@@ -421,15 +421,3 @@ impl Adapter for TlsDistConnection {
         TlsDistConnection::poll(self, timeout)
     }
 }
-
-// ---------------------------------------------------------------------------
-// I/O helpers (still used by handshake.rs via pub(crate) import)
-// ---------------------------------------------------------------------------
-
-/// Return `true` for OS-level timeout errors.
-pub(crate) fn is_timeout_error(e: &io::Error) -> bool {
-    matches!(
-        e.kind(),
-        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-    )
-}

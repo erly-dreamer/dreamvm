@@ -15,7 +15,11 @@ pub(crate) fn handshake_write_err(e: io::Error) -> DistBlockingError {
 }
 
 /// Return `true` for OS-level timeout errors (`TimedOut` or `WouldBlock`).
-pub(crate) fn is_timeout_error(e: &io::Error) -> bool {
+///
+/// `pub` so sibling adapter crates (`rizer-erldist-tls-blocking`, ...) can
+/// reuse the canonical timeout-classification logic rather than copying it
+/// per-crate.
+pub fn is_timeout_error(e: &io::Error) -> bool {
     matches!(
         e.kind(),
         io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
