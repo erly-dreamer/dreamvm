@@ -211,20 +211,6 @@ fn write_ssl_dist_conf(tmp_dir: &Path, fixtures: &Path) -> PathBuf {
 /// `rizer-erldist-tls-blocking` + `rizer-rpc` -- talking to real OTP 28.x
 /// over TLS.
 #[test]
-#[ignore = "Post-TLS dist handshake closes without close_notify against a \
-            real OTP 28 node with inet_tls_dist. The TLS layer is fine: \
-            `openssl s_client` completes mutual TLS against the same node \
-            using the committed fixtures, and our cert chain + key pair \
-            validates against the configured CA. The failure is downstream \
-            of the TLS handshake -- OTP terminates the TCP stream during \
-            the dist-protocol handshake and rustls surfaces the result as \
-            UnexpectedEof. Triage owns a dedicated chunk; suspect the \
-            dist-handshake send/poll ordering over rustls or a mandatory- \
-            flag mismatch between the plaintext sibling's DFlags::default() \
-            and what inet_tls_dist expects. The plaintext realotp test now \
-            polls instead of sleeping and passes deterministically; the \
-            same polling lives here so the gate can be dropped as soon as \
-            the post-TLS bug is fixed."]
 fn connect_tls_and_rpc_call_returns_node_name() {
     if !epmd_available() || !erl_available() {
         return;

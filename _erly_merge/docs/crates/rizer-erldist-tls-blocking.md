@@ -190,8 +190,13 @@ A single call performs the full setup. Verified against
    the *inbound* direction; the adapter does not replicate it
    automatically, leaving the policy choice to the operator.
 5. **Dist handshake.** Drives `rizer_erldist::Handshake::initiate`
-   over the encrypted stream (the same `Handshake` state
-   machine the plaintext sibling uses). Fault events convert
+   with `Framing::Packet4` over the encrypted stream. OTP's
+   `inet_tls_dist` uses a 4-byte length prefix for the handshake
+   stage (`{packet, 4}` at `inet_tls_dist.erl:657` initiator and
+   `inet_tls_dist.erl:367` acceptor), unlike the plaintext sibling's
+   2-byte prefix (`{packet, 2}` at `inet_tcp_dist.erl:143`). The
+   same `Handshake` state machine is used; `Framing::Packet4` tells
+   it which prefix width to expect and emit. Fault events convert
    to the same typed errors -- `AuthFailed`, `PeerVersionTooOld`,
    `MissingMandatoryFlag`, `ClosedDuringHandshake`.
 6. **Promote.** Calls `Handshake::into_connection`, wraps the

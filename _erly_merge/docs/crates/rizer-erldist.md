@@ -94,11 +94,21 @@ or inbound connection, fed bytes until `HandshakeComplete`
 emerges, and then consumed (`into_connection()`) into the
 post-handshake state machine.
 
-- `pub fn Handshake::initiate(local: HandshakeIdentity, peer_name: NodeName, cookie: &str, peer_creation: u32) -> (Handshake, Vec<u8>)`
+- `pub enum Framing { Packet2, Packet4 }`
+  -- selects the packet-length prefix width for the handshake
+  stage. OTP plaintext dist (`inet_tcp_dist`) uses `Packet2`
+  (`{packet, 2}`, 2-byte big-endian length prefix); OTP TLS
+  dist (`inet_tls_dist`) uses `Packet4` (`{packet, 4}`, 4-byte
+  big-endian). References: `inet_tcp_dist.erl:143` for
+  plaintext; `inet_tls_dist.erl:657` (initiator) and
+  `inet_tls_dist.erl:367` (acceptor) for TLS. Note: the
+  post-handshake `Connection` always uses 4-byte framing on
+  both transports; `Framing` applies only to the handshake
+  stage.
+- `pub fn Handshake::initiate(local: HandshakeIdentity, peer_name: NodeName, cookie: &str, peer_creation: u32, framing: Framing) -> (Handshake, Vec<u8>)`
   -- builds an outbound handshake state machine ready to write
   the initial `send_name` message. The returned `Vec<u8>` is the
-  first payload (a `'N'` packet per
-  `erl_dist_protocol.md` send-name section) for the adapter to write.
+  first payload framed with the caller-specified `Framing`.
   `peer_creation` is what EPMD's `PORT2_RESP` told us about the
   peer (see Open questions, item 1: it is needed only for
   hidden-node bookkeeping in OTP 23+, not for the wire bytes;
@@ -106,17 +116,20 @@ post-handshake state machine.
   Reference: `dist_util.erl` for the encoder shape;
   `dist.h` for `DFLAG_DIST_DEFAULT` (the recommended
   outgoing flag set).
-- `pub fn Handshake::accept(local: HandshakeIdentity, cookie: &str) -> Handshake`
+- `pub fn Handshake::accept(local: HandshakeIdentity, cookie: &str, framing: Framing) -> Handshake`
   -- builds an inbound handshake state machine that waits for
   the peer's `send_name` before producing a status reply plus a
   `send_challenge`. No initial bytes; the adapter reads first.
+  `framing` must match what the transport uses for length
+  prefixes during the handshake stage.
   Reference: `dist_util.erl` for the accept-side sequence.
 - `pub fn Handshake::feed_bytes(&mut self, bytes: &[u8]) -> Vec<HandshakeEvent>`
   -- the universal byte-input driver. Buffers partial messages
-  internally; emits zero or more events per call. The 2-byte
-  big-endian framing per `erl_dist_protocol.md` is consumed
-  inside this method (the handshake uses 16-bit packet
-  headers; the post-handshake framing is 32-bit).
+  internally; emits zero or more events per call. The framing
+  configured at construction (`Framing::Packet2` = 2-byte
+  big-endian, `Framing::Packet4` = 4-byte big-endian) is
+  consumed inside this method. The post-handshake framing is
+  always 32-bit regardless of which `Framing` was selected.
 - `pub fn Handshake::into_connection(self) -> Result<Connection, Box<Handshake>>`
   -- consumes the handshake once `HandshakeEvent::HandshakeComplete`
   has been emitted; returns the original handshake (boxed,

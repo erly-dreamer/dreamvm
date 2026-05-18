@@ -27,7 +27,7 @@ mod verifier;
 
 pub use rizer_erldist::{
     Adapter, AtomCacheStats, AuthStage, CloseReason, Connection, DFlag, DFlags, DistError,
-    DistEvent, DistMessage, HandshakeIdentity, HandshakeRole, MonitorTarget, PeerInfo,
+    DistEvent, DistMessage, Framing, HandshakeIdentity, HandshakeRole, MonitorTarget, PeerInfo,
 };
 
 // ---------------------------------------------------------------------------

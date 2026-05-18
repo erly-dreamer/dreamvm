@@ -24,7 +24,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rizer_epmd_blocking::PortResponse;
-use rizer_erldist::{Handshake, HandshakeEvent};
+use rizer_erldist::{Framing, Handshake, HandshakeEvent};
 use rizer_symbols::NodeName;
 
 // Re-export rizer-erldist public types so consumers do not need it as a direct
@@ -1536,7 +1536,7 @@ impl DistListener {
         mut stream: TcpStream,
         initial_bytes: &[u8],
     ) -> Result<DistConnection, DistBlockingError> {
-        let mut handshake = Handshake::accept(self.local.clone(), &self.cookie);
+        let mut handshake = Handshake::accept(self.local.clone(), &self.cookie, Framing::Packet2);
 
         // Seed the state machine with the already-read send_name bytes.
         let events = handshake.feed_bytes(initial_bytes);
@@ -2119,8 +2119,13 @@ fn run_handshake(
         .set_write_timeout(Some(hs_timeout))
         .map_err(|source| DistBlockingError::Write { source })?;
 
-    let (mut handshake, initial_bytes) =
-        Handshake::initiate(local.clone(), peer.clone(), cookie, peer_creation_hint);
+    let (mut handshake, initial_bytes) = Handshake::initiate(
+        local.clone(),
+        peer.clone(),
+        cookie,
+        peer_creation_hint,
+        Framing::Packet2,
+    );
 
     socket
         .write_all(&initial_bytes)
@@ -2311,7 +2316,7 @@ fn run_acceptor_state_machine_inner(
     options: &AcceptOptions,
     initial_bytes: &[u8],
 ) -> Result<DistConnection, DistBlockingError> {
-    let mut handshake = Handshake::accept(local.clone(), cookie);
+    let mut handshake = Handshake::accept(local.clone(), cookie, Framing::Packet2);
 
     // Feed already-read send_name bytes.
     let events = handshake.feed_bytes(initial_bytes);

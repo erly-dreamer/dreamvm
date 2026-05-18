@@ -9,10 +9,15 @@
 //! Acceptor path: `recv_name` -> `send_status` + `send_challenge` ->
 //! `recv_challenge_reply` -> `send_challenge_ack` -> `Complete`.
 //!
-//! Wire framing: every handshake message is wrapped in a 2-byte big-endian
-//! length prefix covering the body bytes (`{packet, 2}` in OTP terms). This
-//! is distinct from the 4-byte prefix used by the post-handshake message
-//! stream. Reference: `erl_dist_protocol.md` "Handshake protocol".
+//! Wire framing: every handshake message is wrapped in a length prefix whose
+//! width depends on the transport. Plaintext dist uses a 2-byte prefix
+//! (`{packet, 2}` per `inet_tcp_dist.erl:143`). TLS dist uses a 4-byte
+//! prefix (`{packet, 4}` per `inet_tls_dist.erl:657` initiator and
+//! `inet_tls_dist.erl:367` acceptor). The [`Framing`] enum captures the
+//! choice; callers pass it to [`Handshake::initiate`] / [`Handshake::accept`].
+//! This is distinct from the 4-byte prefix used by the post-handshake
+//! message stream (which is always 4-byte on both transports).
+//! Reference: `erl_dist_protocol.md` "Handshake protocol".
 
 use md5::{Digest, Md5};
 use rizer_symbols::NodeName;
@@ -42,6 +47,80 @@ const MANDATORY_FLAGS: &[DFlag] = &[DFlag::Handshake23, DFlag::UnlinkId];
 // set even when the peer sets them. No explicit reject is needed: a peer
 // that sets the flag and respects the negotiated AND will simply not use
 // the feature on the wire. This mirrors OTP's `dist_util.erl` behaviour.
+
+/// Handshake-stage packet-length framing.
+///
+/// OTP uses different packet sizes for the dist handshake depending on
+/// the transport:
+///
+/// - Plaintext (`inet_tcp_dist`): `{packet, 2}` -- a 2-byte big-endian
+///   length prefix. Reference: `lib/kernel/src/inet_tcp_dist.erl:143`.
+/// - TLS (`inet_tls_dist`): `{packet, 4}` -- a 4-byte big-endian
+///   length prefix. Reference: `lib/ssl/src/inet_tls_dist.erl:657`
+///   (initiator) and `inet_tls_dist.erl:367` (acceptor).
+///
+/// The post-handshake `Connection` always uses 4-byte framing on both
+/// transports; this enum applies only to the handshake stage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Framing {
+    /// 2-byte big-endian length prefix. Used by plaintext dist
+    /// (`inet_tcp_dist`, `{packet, 2}`).
+    Packet2,
+    /// 4-byte big-endian length prefix. Used by TLS dist
+    /// (`inet_tls_dist`, `{packet, 4}`).
+    Packet4,
+}
+
+impl Framing {
+    /// Number of bytes in the length-prefix for this framing variant.
+    fn prefix_len(self) -> usize {
+        match self {
+            Framing::Packet2 => 2,
+            Framing::Packet4 => 4,
+        }
+    }
+
+    /// Decode the frame length from the leading bytes of `buf`.
+    ///
+    /// Returns `None` if `buf` is shorter than `prefix_len()`.
+    fn decode_len(self, buf: &[u8]) -> Option<usize> {
+        match self {
+            Framing::Packet2 => {
+                if buf.len() < 2 {
+                    return None;
+                }
+                Some(u16::from_be_bytes([buf[0], buf[1]]) as usize)
+            }
+            Framing::Packet4 => {
+                if buf.len() < 4 {
+                    return None;
+                }
+                Some(u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize)
+            }
+        }
+    }
+
+    /// Prepend the length prefix for `body`, producing a framed packet.
+    fn frame(self, body: &[u8]) -> Vec<u8> {
+        let body_len = body.len();
+        match self {
+            Framing::Packet2 => {
+                let prefix = (body_len as u16).to_be_bytes();
+                let mut buf = Vec::with_capacity(2 + body_len);
+                buf.extend_from_slice(&prefix);
+                buf.extend_from_slice(body);
+                buf
+            }
+            Framing::Packet4 => {
+                let prefix = (body_len as u32).to_be_bytes();
+                let mut buf = Vec::with_capacity(4 + body_len);
+                buf.extend_from_slice(&prefix);
+                buf.extend_from_slice(body);
+                buf
+            }
+        }
+    }
+}
 
 /// Current state of the handshake exchange.
 ///
@@ -204,8 +283,11 @@ pub enum HandshakeEvent {
 /// is emitted. Finally, call [`Handshake::into_connection`] to obtain
 /// the [`Connection`] driver.
 ///
-/// The 2-byte big-endian packet framing for the handshake stage (per
-/// `erl_dist_protocol.md`) is consumed inside `feed_bytes`.
+/// The packet framing for the handshake stage is determined by the
+/// [`Framing`] passed to the constructor. Plaintext dist uses
+/// [`Framing::Packet2`]; TLS dist uses [`Framing::Packet4`]. The
+/// framing is consumed inside `feed_bytes` and applied to every
+/// outgoing `WriteBytes` event.
 #[derive(Debug)]
 pub struct Handshake {
     /// Initiator or acceptor. Stored for inspection / debugging; the state
@@ -229,8 +311,10 @@ pub struct Handshake {
     cookie: String,
     /// The challenge value this node generated (`gen_challenge()`).
     challenge_sent: Option<u32>,
-    /// Partial-frame accumulator. The handshake uses 16-bit packet
-    /// headers; `feed_bytes` buffers incomplete frames here.
+    /// Packet framing for the handshake stage. Plaintext uses `Packet2`;
+    /// TLS uses `Packet4`. Set at construction; immutable thereafter.
+    framing: Framing,
+    /// Partial-frame accumulator. `feed_bytes` buffers incomplete frames here.
     buffer: Vec<u8>,
 }
 
@@ -239,6 +323,11 @@ impl Handshake {
     ///
     /// Returns the `Handshake` and the initial wire bytes to send (a
     /// `'N'` `send_name` packet per `erl_dist_protocol.md`).
+    ///
+    /// `framing` selects the packet-length prefix width for the
+    /// handshake stage: [`Framing::Packet2`] for plaintext dist
+    /// (`inet_tcp_dist`, `{packet, 2}`), [`Framing::Packet4`] for TLS
+    /// dist (`inet_tls_dist`, `{packet, 4}`).
     ///
     /// `peer_creation` is the creation value from EPMD's `PORT2_RESP`
     /// (needed for bookkeeping in OTP 23+ per the scope doc; not used
@@ -251,9 +340,10 @@ impl Handshake {
         peer_name: NodeName,
         cookie: &str,
         peer_creation: u32,
+        framing: Framing,
     ) -> (Handshake, Vec<u8>) {
         let challenge = gen_challenge();
-        Self::initiate_with_challenge(local, peer_name, cookie, peer_creation, challenge)
+        Self::initiate_with_challenge(local, peer_name, cookie, peer_creation, challenge, framing)
     }
 
     /// Construct an inbound (acceptor) handshake state machine.
@@ -262,21 +352,26 @@ impl Handshake {
     /// the adapter reads bytes from the socket and feeds them via
     /// [`Handshake::feed_bytes`].
     ///
+    /// `framing` selects the packet-length prefix width for the
+    /// handshake stage: [`Framing::Packet2`] for plaintext dist
+    /// (`inet_tcp_dist`, `{packet, 2}`), [`Framing::Packet4`] for TLS
+    /// dist (`inet_tls_dist`, `{packet, 4}`).
+    ///
     /// The local capability flags advertised in `send_challenge` come
     /// from `local.dflags`; pre-set them on the [`HandshakeIdentity`]
     /// before calling `accept`.
     ///
     /// Reference: `dist_util.erl` accept-side sequence.
-    pub fn accept(local: HandshakeIdentity, cookie: &str) -> Handshake {
+    pub fn accept(local: HandshakeIdentity, cookie: &str, framing: Framing) -> Handshake {
         let challenge = gen_challenge();
-        Self::accept_with_challenge(local, cookie, challenge)
+        Self::accept_with_challenge(local, cookie, challenge, framing)
     }
 
     /// Feed bytes from the socket into the handshake state machine.
     ///
-    /// Buffers partial frames internally (using the 2-byte big-endian
-    /// handshake framing per `erl_dist_protocol.md`). Returns zero or
-    /// more events per call; the adapter processes each in order.
+    /// Buffers partial frames internally, using the [`Framing`] configured
+    /// at construction. Returns zero or more events per call; the adapter
+    /// processes each in order.
     ///
     /// Bytes are consumed from `bytes` as complete handshake packets are
     /// parsed; any trailing bytes beyond the last complete packet are
@@ -289,19 +384,20 @@ impl Handshake {
             if self.state.is_terminal() {
                 break;
             }
-            // Need at least 2 bytes for the length prefix.
-            if self.buffer.len() < 2 {
-                break;
-            }
-            let frame_len = u16::from_be_bytes([self.buffer[0], self.buffer[1]]) as usize;
-            // Need length prefix (2) + frame body (frame_len).
-            if self.buffer.len() < 2 + frame_len {
+            let prefix = self.framing.prefix_len();
+            // Need at least `prefix` bytes for the length header.
+            let frame_len = match self.framing.decode_len(&self.buffer) {
+                Some(n) => n,
+                None => break,
+            };
+            // Need length prefix + frame body.
+            if self.buffer.len() < prefix + frame_len {
                 break;
             }
 
             // Slice the frame body and advance buffer.
-            let body: Vec<u8> = self.buffer[2..2 + frame_len].to_vec();
-            self.buffer.drain(..2 + frame_len);
+            let body: Vec<u8> = self.buffer[prefix..prefix + frame_len].to_vec();
+            self.buffer.drain(..prefix + frame_len);
 
             if body.is_empty() {
                 // Zero-length handshake frame is unexpected; treat as bad message.
@@ -372,9 +468,12 @@ impl Handshake {
         cookie: &str,
         _peer_creation: u32,
         challenge: u32,
+        framing: Framing,
     ) -> (Handshake, Vec<u8>) {
         let name_str = local.node_name.to_string();
-        let send_name_bytes = encode_send_name(local.dflags.bits(), local.creation(), &name_str);
+        let send_name_body =
+            encode_send_name_body(local.dflags.bits(), local.creation(), &name_str);
+        let send_name_bytes = framing.frame(&send_name_body);
 
         let hs = Handshake {
             role: HandshakeRole::Initiator,
@@ -385,13 +484,19 @@ impl Handshake {
             peer_flags: None,
             cookie: cookie.to_owned(),
             challenge_sent: Some(challenge),
+            framing,
             buffer: Vec::new(),
         };
         (hs, send_name_bytes)
     }
 
     /// Internal constructor that accepts an explicit challenge value.
-    fn accept_with_challenge(local: HandshakeIdentity, cookie: &str, challenge: u32) -> Handshake {
+    fn accept_with_challenge(
+        local: HandshakeIdentity,
+        cookie: &str,
+        challenge: u32,
+        framing: Framing,
+    ) -> Handshake {
         Handshake {
             role: HandshakeRole::Acceptor,
             state: HandshakeState::AwaitingName,
@@ -401,8 +506,17 @@ impl Handshake {
             peer_flags: None,
             cookie: cookie.to_owned(),
             challenge_sent: Some(challenge),
+            framing,
             buffer: Vec::new(),
         }
+    }
+
+    /// Frame `body` bytes with this handshake's configured prefix width.
+    ///
+    /// All outgoing `WriteBytes` events go through this so every message
+    /// uses the transport-correct framing.
+    fn framed(&self, body: &[u8]) -> Vec<u8> {
+        self.framing.frame(body)
     }
 
     /// Compute the negotiated flags (local AND peer) with
@@ -509,7 +623,7 @@ impl Handshake {
                     .clone()
                     .expect("initiator always knows peer_name");
                 // Emit decline bytes and fail.
-                let decline = encode_send_status(b"false");
+                let decline = self.framed(&encode_send_status_body(b"false"));
                 self.state = HandshakeState::Failed(DistError::BadFraming {
                     reason: "peer reported existing connection alive; declined",
                 });
@@ -724,7 +838,7 @@ impl Handshake {
         let our_challenge = self
             .challenge_sent
             .expect("challenge_sent always set on initiator");
-        let reply_bytes = encode_send_challenge_reply(our_challenge, &digest);
+        let reply_bytes = self.framed(&encode_send_challenge_reply_body(our_challenge, &digest));
 
         self.state = HandshakeState::AwaitingChallengeAck;
         events.push(HandshakeEvent::WriteBytes(reply_bytes));
@@ -933,17 +1047,17 @@ impl Handshake {
         self.peer_creation = Some(creation);
 
         // Emit send_status("ok") + send_challenge.
-        let status_bytes = encode_send_status(b"ok");
+        let status_bytes = self.framed(&encode_send_status_body(b"ok"));
         let our_challenge = self
             .challenge_sent
             .expect("challenge_sent set in accept_with_challenge");
         let local_name = self.local.node_name.to_string();
-        let challenge_bytes = encode_send_challenge(
+        let challenge_bytes = self.framed(&encode_send_challenge_body(
             self.local.dflags.bits(),
             our_challenge,
             self.local.creation(),
             &local_name,
-        );
+        ));
 
         self.state = HandshakeState::AwaitingChallengeReply;
         events.push(HandshakeEvent::WriteBytes(status_bytes));
@@ -1006,7 +1120,7 @@ impl Handshake {
 
         // Valid. Send challenge_ack: MD5(cookie ++ peer_challenge_as_decimal)
         let ack_digest = gen_digest(&self.cookie, peer_challenge);
-        let ack_bytes = encode_send_challenge_ack(&ack_digest);
+        let ack_bytes = self.framed(&encode_send_challenge_ack_body(&ack_digest));
 
         let peer_name = self.peer_name.clone().expect("filled during recv_name");
         let peer_creation = self.peer_creation.expect("filled during recv_name");
@@ -1030,18 +1144,18 @@ impl Handshake {
 // Wire-format helpers (private)
 // ---------------------------------------------------------------------------
 
-/// Encode a `send_name` frame (initiator -> acceptor).
+/// Encode the body of a `send_name` frame (initiator -> acceptor).
 ///
-/// Wire shape: `[len:u16][N][Flags:u64][Creation:u32][NameLen:u16][Name]`
+/// Returns the body bytes without any length prefix. The caller applies
+/// the transport-appropriate framing via [`Framing::frame`].
+///
+/// Body shape: `[N][Flags:u64][Creation:u32][NameLen:u16][Name]`
 ///
 /// Reference: `dist_util.erl` `send_name/1` ~line 692.
-fn encode_send_name(flags: u64, creation: u32, name: &str) -> Vec<u8> {
+fn encode_send_name_body(flags: u64, creation: u32, name: &str) -> Vec<u8> {
     let name_bytes = name.as_bytes();
     let name_len = name_bytes.len() as u16;
-    // Body: tag(1) + flags(8) + creation(4) + name_len(2) + name
-    let body_len: u16 = (1 + 8 + 4 + 2 + name_bytes.len()) as u16;
-    let mut buf = Vec::with_capacity(2 + body_len as usize);
-    buf.extend_from_slice(&body_len.to_be_bytes());
+    let mut buf = Vec::with_capacity(1 + 8 + 4 + 2 + name_bytes.len());
     buf.push(TAG_SEND_NAME);
     buf.extend_from_slice(&flags.to_be_bytes());
     buf.extend_from_slice(&creation.to_be_bytes());
@@ -1050,35 +1164,33 @@ fn encode_send_name(flags: u64, creation: u32, name: &str) -> Vec<u8> {
     buf
 }
 
-/// Encode a `send_status` frame (acceptor -> initiator).
+/// Encode the body of a `send_status` frame (acceptor -> initiator).
 ///
-/// Wire shape: `[len:u16][s][StatusBytes]`
+/// Returns the body bytes without any length prefix.
+///
+/// Body shape: `[s][StatusBytes]`
 ///
 /// Reference: `dist_util.erl` `send_status/2` ~line 1113.
-fn encode_send_status(status: &[u8]) -> Vec<u8> {
-    // Body: tag(1) + status bytes
-    let body_len: u16 = (1 + status.len()) as u16;
-    let mut buf = Vec::with_capacity(2 + body_len as usize);
-    buf.extend_from_slice(&body_len.to_be_bytes());
+fn encode_send_status_body(status: &[u8]) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(1 + status.len());
     buf.push(TAG_STATUS);
     buf.extend_from_slice(status);
     buf
 }
 
-/// Encode a `send_challenge` frame (acceptor -> initiator).
+/// Encode the body of a `send_challenge` frame (acceptor -> initiator).
 ///
-/// Wire shape: `[len:u16][N][Flags:u64][Challenge:u32][Creation:u32][NameLen:u16][Name]`
+/// Returns the body bytes without any length prefix.
+///
+/// Body shape: `[N][Flags:u64][Challenge:u32][Creation:u32][NameLen:u16][Name]`
 ///
 /// NOTE: Challenge comes BEFORE Creation here, unlike `send_name`.
 ///
 /// Reference: `dist_util.erl` `send_challenge/2` ~line 711.
-fn encode_send_challenge(flags: u64, challenge: u32, creation: u32, name: &str) -> Vec<u8> {
+fn encode_send_challenge_body(flags: u64, challenge: u32, creation: u32, name: &str) -> Vec<u8> {
     let name_bytes = name.as_bytes();
     let name_len = name_bytes.len() as u16;
-    // Body: tag(1) + flags(8) + challenge(4) + creation(4) + name_len(2) + name
-    let body_len: u16 = (1 + 8 + 4 + 4 + 2 + name_bytes.len()) as u16;
-    let mut buf = Vec::with_capacity(2 + body_len as usize);
-    buf.extend_from_slice(&body_len.to_be_bytes());
+    let mut buf = Vec::with_capacity(1 + 8 + 4 + 4 + 2 + name_bytes.len());
     buf.push(TAG_SEND_CHALLENGE);
     buf.extend_from_slice(&flags.to_be_bytes());
     buf.extend_from_slice(&challenge.to_be_bytes());
@@ -1088,32 +1200,32 @@ fn encode_send_challenge(flags: u64, challenge: u32, creation: u32, name: &str) 
     buf
 }
 
-/// Encode a `send_challenge_reply` frame (initiator -> acceptor).
+/// Encode the body of a `send_challenge_reply` frame (initiator -> acceptor).
 ///
-/// Wire shape: `[len:u16][r][Challenge:u32][Digest:16]`
+/// Returns the body bytes without any length prefix.
+///
+/// Body shape: `[r][Challenge:u32][Digest:16]`
 ///
 /// Reference: `dist_util.erl` `send_challenge_reply/3` ~line 725.
-fn encode_send_challenge_reply(challenge: u32, digest: &[u8; 16]) -> Vec<u8> {
-    // Body: tag(1) + challenge(4) + digest(16) = 21
-    let body_len: u16 = 21;
-    let mut buf = Vec::with_capacity(2 + 21);
-    buf.extend_from_slice(&body_len.to_be_bytes());
+fn encode_send_challenge_reply_body(challenge: u32, digest: &[u8; 16]) -> Vec<u8> {
+    // tag(1) + challenge(4) + digest(16) = 21
+    let mut buf = Vec::with_capacity(21);
     buf.push(TAG_CHALLENGE_REPLY);
     buf.extend_from_slice(&challenge.to_be_bytes());
     buf.extend_from_slice(digest);
     buf
 }
 
-/// Encode a `send_challenge_ack` frame (acceptor -> initiator).
+/// Encode the body of a `send_challenge_ack` frame (acceptor -> initiator).
 ///
-/// Wire shape: `[len:u16][a][Digest:16]`
+/// Returns the body bytes without any length prefix.
+///
+/// Body shape: `[a][Digest:16]`
 ///
 /// Reference: `dist_util.erl` `send_challenge_ack/2` ~line 731.
-fn encode_send_challenge_ack(digest: &[u8; 16]) -> Vec<u8> {
-    // Body: tag(1) + digest(16) = 17
-    let body_len: u16 = 17;
-    let mut buf = Vec::with_capacity(2 + 17);
-    buf.extend_from_slice(&body_len.to_be_bytes());
+fn encode_send_challenge_ack_body(digest: &[u8; 16]) -> Vec<u8> {
+    // tag(1) + digest(16) = 17
+    let mut buf = Vec::with_capacity(17);
     buf.push(TAG_CHALLENGE_ACK);
     buf.extend_from_slice(digest);
     buf
@@ -1198,6 +1310,9 @@ impl Handshake {
     /// Bypasses the random `gen_challenge()` call, making tests deterministic.
     /// Not intended for production use; marked `#[doc(hidden)]` to signal
     /// test-only intent.
+    ///
+    /// Uses [`Framing::Packet2`] (plaintext dist). Call
+    /// [`Handshake::initiate`] directly if you need a different framing.
     #[doc(hidden)]
     pub fn with_initiate_challenge(
         local: HandshakeIdentity,
@@ -1206,7 +1321,14 @@ impl Handshake {
         peer_creation: u32,
         challenge: u32,
     ) -> (Handshake, Vec<u8>) {
-        Self::initiate_with_challenge(local, peer_name, cookie, peer_creation, challenge)
+        Self::initiate_with_challenge(
+            local,
+            peer_name,
+            cookie,
+            peer_creation,
+            challenge,
+            Framing::Packet2,
+        )
     }
 
     /// Acceptor constructor with an explicit challenge value.
@@ -1214,13 +1336,16 @@ impl Handshake {
     /// Bypasses the random `gen_challenge()` call, making tests deterministic.
     /// Not intended for production use; marked `#[doc(hidden)]` to signal
     /// test-only intent.
+    ///
+    /// Uses [`Framing::Packet2`] (plaintext dist). Call
+    /// [`Handshake::accept`] directly if you need a different framing.
     #[doc(hidden)]
     pub fn with_accept_challenge(
         local: HandshakeIdentity,
         cookie: &str,
         challenge: u32,
     ) -> Handshake {
-        Self::accept_with_challenge(local, cookie, challenge)
+        Self::accept_with_challenge(local, cookie, challenge, Framing::Packet2)
     }
 
     /// Returns the current state.
