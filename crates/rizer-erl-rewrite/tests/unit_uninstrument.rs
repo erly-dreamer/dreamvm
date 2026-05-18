@@ -94,6 +94,16 @@ fn does_not_remove_non_matching_calls() {
 fn empty_body_gets_synthetic_ok_atom() {
     // If every expression in the body is a bump call, removal would leave
     // an empty body (illegal in Erlang). The pass must insert `ok`.
+    //
+    // When does this fire in real use? Uninstrument matches structurally:
+    // any M:F call with the configured module/function atoms is removed,
+    // regardless of whether it was inserted by Instrument or authored by the
+    // user. A user whose source legitimately calls the configured bump M:F
+    // can produce an all-bump body after Uninstrument strips every expression.
+    // The round-trip guarantee (Uninstrument(Instrument(m)) == m) still holds
+    // for modules that contained no calls to the bump M:F before
+    // instrumentation -- the Instrument pass always prepends to a non-empty
+    // body, so the round-trip path never hits this branch.
     let bump = make_bump_call("cov", "bump");
     let module = simple_module(vec![bump]);
     let pass = Uninstrument {

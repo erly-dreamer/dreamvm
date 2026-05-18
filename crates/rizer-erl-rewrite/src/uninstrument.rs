@@ -12,9 +12,17 @@
 //! Edge case: if every expression in a clause body was a bump call, the body
 //! becomes empty after removal. An empty body is a compile error in Erlang,
 //! so the pass leaves a single `Expr::Atom("ok")` synthetic literal in place.
-//! In practice this only fires for contrived all-bump bodies that never occur
-//! in normal instrumentation (the original body always has at least one
-//! real expression). Documented here so the edge case is visible.
+//!
+//! When does this happen? Uninstrument matches structurally -- it removes
+//! every call whose callee is the configured `M:F`, whether inserted by
+//! `Instrument` or authored by the user. A user whose original Erlang source
+//! legitimately calls the configured bump `M:F` can produce an all-bump body
+//! after stripping. The round-trip guarantee holds for modules that had no
+//! calls to the configured `M:F` before instrumentation; on that path
+//! `Instrument` always prepends to a non-empty body, so the empty-body branch
+//! is never reached. Outside the round-trip path (e.g. standalone invocation
+//! or a bump `M:F` that collides with user code) the guard prevents producing
+//! a `Module` with an empty body that Erlang would reject as a syntax error.
 
 use rizer_erl_ast::{Anno, Clause, Expr, Form, Module};
 use rizer_symbols::Atom;
