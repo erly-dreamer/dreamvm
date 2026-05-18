@@ -1,3 +1,11 @@
+//! Shared post-handshake driver for blocking distribution adapters.
+//!
+//! Exposes [`BlockingDistState`], [`DriverError`], and the driver functions
+//! (`poll`, `send`, `send_blocking`, `health_check`, `close`).
+//!
+//! `pub` so the TLS adapter (`rizer-erldist-tls-blocking`) can wire a
+//! `BlockingTransport for TlsStream` impl and delegate to the same loop.
+
 use std::collections::VecDeque;
 use std::io;
 use std::time::{Duration, Instant};
@@ -98,12 +106,14 @@ impl From<DriverError> for DistBlockingError {
 /// and call the driver functions.
 pub struct BlockingDistState {
     pub(crate) connection: Option<Connection>,
-    pub(crate) peer_info: PeerInfo,
-    pub(crate) negotiated_flags: DFlags,
+    /// The validated identity of the remote peer.
+    pub peer_info: PeerInfo,
+    /// The capability flags negotiated during the dist handshake.
+    pub negotiated_flags: DFlags,
     /// Pre-allocated read buffer; reused across `poll` calls.
     pub(crate) read_buf: Vec<u8>,
     /// Write coalescing buffer; bytes queued for transmission.
-    pub(crate) write_buf: Vec<u8>,
+    pub write_buf: Vec<u8>,
     pub(crate) tick: TickConfig,
     /// Bumped after any successful flush of non-tick bytes (or after a tick).
     pub(crate) last_write_at: Instant,
@@ -112,7 +122,7 @@ pub struct BlockingDistState {
     /// Events buffered between `poll` calls.
     pub(crate) event_queue: VecDeque<DistEvent>,
     /// Bounded lifecycle event queue (max 4096 entries).
-    pub(crate) lifecycle_queue: VecDeque<DistConnectionEvent>,
+    pub lifecycle_queue: VecDeque<DistConnectionEvent>,
     /// True after `DistEvent::Closed` has been emitted to a caller.
     pub(crate) closed_signaled: bool,
     /// Cumulative statistics.
@@ -139,7 +149,7 @@ impl BlockingDistState {
     /// `HandshakeComplete` so consumers see both events regardless of whether
     /// the connection came from `connect` or `accept`.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new(
+    pub fn new(
         connection: Connection,
         peer_info: PeerInfo,
         negotiated_flags: DFlags,
@@ -182,7 +192,7 @@ impl BlockingDistState {
     }
 
     /// Return a snapshot of cumulative connection statistics.
-    pub(crate) fn stats(&self) -> DistConnectionStats {
+    pub fn stats(&self) -> DistConnectionStats {
         DistConnectionStats {
             bytes_sent: self.bytes_sent,
             bytes_received: self.bytes_received,

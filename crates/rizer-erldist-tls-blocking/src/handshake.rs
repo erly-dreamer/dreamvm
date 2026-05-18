@@ -290,8 +290,7 @@ fn run_initiator_dist_handshake(
     set_tcp_timeouts(&stream, options.tick.poll_interval)?;
 
     let now = Instant::now();
-    Ok(TlsDistConnection::build(
-        stream,
+    let state = rizer_erldist_blocking::BlockingDistState::new(
         connection,
         peer_info,
         negotiated_flags,
@@ -299,7 +298,8 @@ fn run_initiator_dist_handshake(
         now,
         local.node_name.clone(),
         local.creation(),
-    ))
+    );
+    Ok(TlsDistConnection::build(stream, state))
 }
 
 // ---------------------------------------------------------------------------
@@ -513,8 +513,7 @@ fn run_acceptor_dist_handshake(
     set_tcp_timeouts(&stream, options.tick.poll_interval)?;
 
     let now = Instant::now();
-    Ok(TlsDistConnection::build(
-        stream,
+    let state = rizer_erldist_blocking::BlockingDistState::new(
         connection,
         peer_info,
         negotiated_flags,
@@ -522,7 +521,8 @@ fn run_acceptor_dist_handshake(
         now,
         local.node_name.clone(),
         local.creation(),
-    ))
+    );
+    Ok(TlsDistConnection::build(stream, state))
 }
 
 // ---------------------------------------------------------------------------

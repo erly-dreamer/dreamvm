@@ -955,3 +955,63 @@ fn connect_at_invalid_tick_config_returns_error() {
         Err(TlsDistBlockingError::InvalidTickConfig { .. })
     ));
 }
+
+// ---------------------------------------------------------------------------
+// send_blocking parity test
+// ---------------------------------------------------------------------------
+
+/// `send_blocking` should behave equivalently to `send` for a message that
+/// fits the write buffer. Both sides use an in-process TLS pair, so the
+/// deadline has plenty of headroom and the message round-trips before the
+/// deadline can ever fire. The test exercises the real deadline-respecting
+/// flush loop but takes the fast path: write buffer drains on the first
+/// attempt because the peer is local.
+#[test]
+fn send_blocking_round_trips_message() {
+    use rizer_erldist::{DistEvent, DistMessage};
+    use rizer_etf::Term;
+    use rizer_symbols::{Atom, Pid};
+
+    let certs = generate_test_certs();
+    let (mut client_conn, mut server_conn) =
+        connect_and_accept(insecure_tls_config(), insecure_server_config(&certs));
+
+    let from_node: Atom = "client@127.0.0.1".parse().expect("atom");
+    let from_pid = Pid::new(from_node, 0, 0, 1);
+    let to_name: Atom = "rex".parse().expect("atom");
+    let payload: Atom = "hello_blocking".parse().expect("atom");
+
+    let msg = DistMessage::RegSend {
+        from: from_pid,
+        to_name,
+        message: Term::Atom(payload.clone()),
+        trace_token: None,
+    };
+
+    // A generous deadline: the peer is in-process, so this should return
+    // well before the deadline. The important thing is that the method
+    // takes a deadline argument and the flush loop honours it.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    client_conn
+        .send_blocking(msg, deadline)
+        .expect("send_blocking should succeed");
+
+    // Server polls and should receive the message.
+    let events = server_conn
+        .poll(Duration::from_millis(500))
+        .expect("poll should succeed");
+
+    let mut found = false;
+    for event in events {
+        if let DistEvent::Message(decoded) = event
+            && let DistMessage::RegSend {
+                message: Term::Atom(a),
+                ..
+            } = *decoded
+        {
+            assert_eq!(a.as_str(), payload.as_str());
+            found = true;
+        }
+    }
+    assert!(found, "server should have received the RegSend message");
+}

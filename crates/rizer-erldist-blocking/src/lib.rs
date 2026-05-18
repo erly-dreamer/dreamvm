@@ -18,7 +18,7 @@
 
 mod clock;
 mod connection;
-mod driver;
+pub mod driver;
 mod error;
 mod events;
 mod handshake;

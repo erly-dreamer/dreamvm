@@ -330,6 +330,25 @@ impl fmt::Display for TlsDistBlockingError {
     }
 }
 
+impl From<rizer_erldist_blocking::DriverError> for TlsDistBlockingError {
+    fn from(e: rizer_erldist_blocking::DriverError) -> Self {
+        use rizer_erldist_blocking::DriverError;
+        match e {
+            DriverError::Read { source } => Self::Read { source },
+            DriverError::Write { source } => Self::Write { source },
+            DriverError::Timeout { stage } => Self::Timeout { stage },
+            DriverError::EncodeOnSend { source } => Self::EncodeOnSend { source },
+            DriverError::DecodeAfterHandshake { source } => Self::DecodeAfterHandshake { source },
+            DriverError::WriteBufferFull { pending_bytes } => {
+                Self::WriteBufferFull { pending_bytes }
+            }
+            DriverError::PeerNotResponding => Self::PeerNotResponding,
+            DriverError::HealthCheckMismatch => Self::HealthCheckMismatch,
+            DriverError::Closed => Self::Closed,
+        }
+    }
+}
+
 impl std::error::Error for TlsDistBlockingError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {

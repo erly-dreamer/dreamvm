@@ -1,25 +1,23 @@
 //! `TlsDistConnection` -- post-handshake distribution connection over TLS.
 //!
-//! Mirrors `DistConnection` in `rizer-erldist-blocking` with a
-//! `rustls::StreamOwned<ClientConnection, TcpStream>` (or `ServerConnection`)
-//! transport instead of a raw `TcpStream`.
+//! Thin wrapper around `rizer_erldist_blocking::BlockingDistState` and the
+//! shared driver functions. The transport-specific type `TlsStream` lives here
+//! alongside the `BlockingTransport` impl that lets the shared driver operate
+//! over it.
 
-use std::collections::VecDeque;
 use std::fmt;
 use std::io::{self, Read, Write};
-use std::net::Shutdown;
+use std::net::{Shutdown, SocketAddr};
 use std::time::{Duration, Instant};
 
-use rizer_erldist::{Connection, DFlags, DistEvent, DistMessage, PeerInfo};
-use rizer_erldist_blocking::{DistConnectionEvent, DistConnectionStats, TickConfig};
+use rizer_erldist::{DFlags, DistEvent, DistMessage, PeerInfo};
+use rizer_erldist_blocking::{BlockingTransport, DistConnectionEvent, DistConnectionStats};
 
 use crate::error::TlsDistBlockingError;
 
-// Re-export Adapter so consumers can `use rizer_erldist_blocking::Adapter`
-// or `use rizer_erldist_tls_blocking::Adapter` interchangeably.
+// Re-export Adapter so consumers can `use rizer_erldist_tls_blocking::Adapter`
+// interchangeably with `use rizer_erldist::Adapter`.
 pub use rizer_erldist::Adapter;
-
-const LIFECYCLE_QUEUE_CAPACITY: usize = 4096;
 
 // ---------------------------------------------------------------------------
 // TlsDistConnectionStats
@@ -57,7 +55,7 @@ pub struct TlsDistConnectionStats {
     pub cipher_suite: rustls::SupportedCipherSuite,
 }
 
-// Derive from DistConnectionStats for the common fields.
+/// Convert the TLS stats snapshot to the common plaintext-compatible shape.
 impl From<&TlsDistConnectionStats> for DistConnectionStats {
     fn from(s: &TlsDistConnectionStats) -> Self {
         DistConnectionStats {
@@ -110,13 +108,6 @@ impl TlsStream {
             TlsStream::Server(s) => s.conn.negotiated_cipher_suite(),
         }
     }
-
-    pub fn shutdown(&mut self) -> io::Result<()> {
-        match self {
-            TlsStream::Client(s) => s.get_ref().shutdown(Shutdown::Both),
-            TlsStream::Server(s) => s.get_ref().shutdown(Shutdown::Both),
-        }
-    }
 }
 
 impl Read for TlsStream {
@@ -144,14 +135,72 @@ impl Write for TlsStream {
     }
 }
 
+impl BlockingTransport for TlsStream {
+    fn set_read_timeout(&mut self, t: Option<Duration>) -> io::Result<()> {
+        match self {
+            TlsStream::Client(s) => s.sock.set_read_timeout(t),
+            TlsStream::Server(s) => s.sock.set_read_timeout(t),
+        }
+    }
+
+    fn set_write_timeout(&mut self, t: Option<Duration>) -> io::Result<()> {
+        match self {
+            TlsStream::Client(s) => s.sock.set_write_timeout(t),
+            TlsStream::Server(s) => s.sock.set_write_timeout(t),
+        }
+    }
+
+    fn write_timeout(&self) -> io::Result<Option<Duration>> {
+        match self {
+            TlsStream::Client(s) => s.sock.write_timeout(),
+            TlsStream::Server(s) => s.sock.write_timeout(),
+        }
+    }
+
+    fn peer_addr(&self) -> io::Result<SocketAddr> {
+        match self {
+            TlsStream::Client(s) => s.sock.peer_addr(),
+            TlsStream::Server(s) => s.sock.peer_addr(),
+        }
+    }
+
+    /// Half-close the write side of the connection.
+    ///
+    /// rustls's `StreamOwned` does not expose a direct half-close. The
+    /// canonical graceful shutdown for TLS is: send a `close_notify` alert,
+    /// flush it to the peer, then half-close the underlying TCP write side.
+    /// `conn.send_close_notify()` queues the alert;
+    /// `conn.complete_io(&mut sock)` drives it onto the wire.
+    /// The TCP `shutdown(Write)` signals EOF on the plaintext side after the
+    /// TLS record is flushed. OTP's `ssl:close` handles the inbound
+    /// `close_notify` correctly.
+    fn shutdown_write(&mut self) -> io::Result<()> {
+        match self {
+            TlsStream::Client(s) => {
+                s.conn.send_close_notify();
+                let _ = s.conn.complete_io(&mut s.sock);
+                s.sock.shutdown(Shutdown::Write)
+            }
+            TlsStream::Server(s) => {
+                s.conn.send_close_notify();
+                let _ = s.conn.complete_io(&mut s.sock);
+                s.sock.shutdown(Shutdown::Write)
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // TlsDistConnection
 // ---------------------------------------------------------------------------
 
 /// A fully-established Erlang distribution connection over TLS.
 ///
-/// Owns the `rustls::StreamOwned`, the post-handshake [`Connection`] state
-/// machine, the keepalive tick timer, and the write coalescing buffer.
+/// Owns the `TlsStream` transport and delegates all post-handshake I/O loop
+/// logic to the shared `rizer_erldist_blocking::driver` module via
+/// [`BlockingDistState`]. The TLS-specific snapshot fields
+/// (`tls_version`, `cipher_suite`) are cached at construction from the
+/// post-handshake stream state.
 ///
 /// Created by [`crate::connect`] (initiator) or [`crate::TlsListener::accept`]
 /// (acceptor). The consumer cannot tell which role a `TlsDistConnection` was
@@ -163,34 +212,14 @@ impl Write for TlsStream {
 ///
 /// Reference: `lib/kernel/src/dist_util.erl` `con_loop`.
 pub struct TlsDistConnection {
+    // `Option` so `Drop` can take ownership without unsafe code.
+    // Invariant: `Some` for the entire live lifetime; `None` only after
+    // `close` or `drop` runs.
     stream: Option<TlsStream>,
-    connection: Option<Connection>,
-    peer_info: PeerInfo,
-    negotiated_flags: DFlags,
-    // Pre-allocated read buffer; reused across `poll` calls.
-    read_buf: Vec<u8>,
-    // Write coalescing buffer; bytes queued for transmission.
-    write_buf: Vec<u8>,
-    tick: TickConfig,
-    last_write_at: Instant,
-    last_read_at: Instant,
-    event_queue: VecDeque<DistEvent>,
-    lifecycle_queue: VecDeque<DistConnectionEvent>,
-    closed_signaled: bool,
-    bytes_sent: u64,
-    bytes_received: u64,
-    messages_sent: u64,
-    messages_received: u64,
-    ticks_sent: u64,
-    ticks_received: u64,
-    last_event_at: Option<Instant>,
-    connected_at: Instant,
-    backpressure_warned: bool,
-    local_node_name: rizer_symbols::NodeName,
-    local_creation: u32,
-    // Captured once at construction from the TLS stream post-handshake.
-    // The connection is only built after the TLS handshake completes, so
-    // these are always populated.
+    state: rizer_erldist_blocking::BlockingDistState,
+    // TLS-specific snapshot fields captured once at construction from the
+    // post-handshake stream; the connection is only built after the TLS
+    // handshake completes so these are always populated.
     tls_version: rustls::ProtocolVersion,
     cipher_suite: rustls::SupportedCipherSuite,
 }
@@ -198,16 +227,10 @@ pub struct TlsDistConnection {
 impl fmt::Debug for TlsDistConnection {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TlsDistConnection")
-            .field("peer_info", &self.peer_info)
-            .field("local_node_name", &self.local_node_name)
-            .field("local_creation", &self.local_creation)
-            .field("negotiated_flags", &self.negotiated_flags)
-            .field("write_buf_len", &self.write_buf.len())
-            .field("closed_signaled", &self.closed_signaled)
-            .field("bytes_sent", &self.bytes_sent)
-            .field("bytes_received", &self.bytes_received)
-            .field("messages_sent", &self.messages_sent)
-            .field("messages_received", &self.messages_received)
+            .field("peer_info", &self.state.peer_info)
+            .field("negotiated_flags", &self.state.negotiated_flags)
+            .field("write_buf_len", &self.state.write_buf.len())
+            .field("tls_version", &self.tls_version)
             .finish_non_exhaustive()
     }
 }
@@ -220,13 +243,7 @@ impl TlsDistConnection {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn build(
         stream: TlsStream,
-        connection: Connection,
-        peer_info: PeerInfo,
-        negotiated_flags: DFlags,
-        tick: TickConfig,
-        now: Instant,
-        local_node_name: rizer_symbols::NodeName,
-        local_creation: u32,
+        state: rizer_erldist_blocking::BlockingDistState,
     ) -> Self {
         let tls_version = stream
             .tls_version()
@@ -235,37 +252,9 @@ impl TlsDistConnection {
             .cipher_suite()
             .expect("cipher suite invariant: connection only built after handshake completes");
 
-        let mut lifecycle_queue = VecDeque::new();
-        lifecycle_queue.push_back(DistConnectionEvent::HandshakeBegin);
-        lifecycle_queue.push_back(DistConnectionEvent::HandshakeComplete {
-            peer: peer_info.name.clone(),
-            peer_creation: peer_info.creation,
-        });
-
         TlsDistConnection {
             stream: Some(stream),
-            connection: Some(connection),
-            peer_info,
-            negotiated_flags,
-            read_buf: vec![0u8; 4096],
-            write_buf: Vec::new(),
-            tick,
-            last_write_at: now,
-            last_read_at: now,
-            event_queue: VecDeque::new(),
-            lifecycle_queue,
-            closed_signaled: false,
-            bytes_sent: 0,
-            bytes_received: 0,
-            messages_sent: 0,
-            messages_received: 0,
-            ticks_sent: 0,
-            ticks_received: 0,
-            last_event_at: None,
-            connected_at: now,
-            backpressure_warned: false,
-            local_node_name,
-            local_creation,
+            state,
             tls_version,
             cipher_suite,
         }
@@ -277,12 +266,12 @@ impl TlsDistConnection {
 
     /// The validated identity of the remote peer.
     pub fn peer(&self) -> &PeerInfo {
-        &self.peer_info
+        &self.state.peer_info
     }
 
     /// The capability flags negotiated during the dist handshake.
     pub fn negotiated_flags(&self) -> DFlags {
-        self.negotiated_flags
+        self.state.negotiated_flags
     }
 
     /// The TLS protocol version negotiated during the TLS handshake.
@@ -297,7 +286,7 @@ impl TlsDistConnection {
 
     /// Number of bytes currently queued in the write buffer.
     pub fn pending_write_bytes(&self) -> usize {
-        self.write_buf.len()
+        self.state.write_buf.len()
     }
 
     /// Drain and return all queued lifecycle events.
@@ -306,87 +295,27 @@ impl TlsDistConnection {
     /// dropped when the queue is full. Call this periodically to avoid
     /// missing events under sustained load.
     pub fn lifecycle_events(&mut self) -> Vec<DistConnectionEvent> {
-        self.lifecycle_queue.drain(..).collect()
+        self.state.lifecycle_queue.drain(..).collect()
     }
 
     /// Return a snapshot of cumulative connection statistics.
     pub fn stats(&self) -> TlsDistConnectionStats {
+        let base = self.state.stats();
         TlsDistConnectionStats {
-            bytes_sent: self.bytes_sent,
-            bytes_received: self.bytes_received,
-            messages_sent: self.messages_sent,
-            messages_received: self.messages_received,
-            ticks_sent: self.ticks_sent,
-            ticks_received: self.ticks_received,
-            last_event_at: self.last_event_at,
-            connected_at: self.connected_at,
-            current_pending_write_bytes: self.write_buf.len(),
-            negotiated_flags: self.negotiated_flags,
-            atom_cache: self.connection.as_ref().and_then(|c| c.atom_cache_stats()),
+            bytes_sent: base.bytes_sent,
+            bytes_received: base.bytes_received,
+            messages_sent: base.messages_sent,
+            messages_received: base.messages_received,
+            ticks_sent: base.ticks_sent,
+            ticks_received: base.ticks_received,
+            last_event_at: base.last_event_at,
+            connected_at: base.connected_at,
+            current_pending_write_bytes: base.current_pending_write_bytes,
+            negotiated_flags: base.negotiated_flags,
+            atom_cache: base.atom_cache,
             tls_version: self.tls_version,
             cipher_suite: self.cipher_suite,
         }
-    }
-
-    // -----------------------------------------------------------------------
-    // Internal helpers
-    // -----------------------------------------------------------------------
-
-    fn push_lifecycle(&mut self, event: DistConnectionEvent) {
-        if self.lifecycle_queue.len() >= LIFECYCLE_QUEUE_CAPACITY {
-            self.lifecycle_queue.pop_front();
-        }
-        self.lifecycle_queue.push_back(event);
-    }
-
-    fn check_backpressure(&mut self) {
-        let cap = self.tick.max_pending_writes_bytes;
-        let len = self.write_buf.len();
-        let warn_threshold = cap * self.tick.backpressure_warn_pct as usize / 100;
-        let recover_threshold = cap * self.tick.backpressure_recover_pct as usize / 100;
-
-        if !self.backpressure_warned && len > warn_threshold {
-            self.push_lifecycle(DistConnectionEvent::BackpressureWarning {
-                pending_bytes: len,
-                threshold: warn_threshold,
-            });
-            self.backpressure_warned = true;
-        } else if self.backpressure_warned && len < recover_threshold {
-            self.push_lifecycle(DistConnectionEvent::BackpressureRecovered);
-            self.backpressure_warned = false;
-        }
-    }
-
-    fn signal_closed_or_err(
-        &mut self,
-        err: TlsDistBlockingError,
-    ) -> Result<Vec<DistEvent>, TlsDistBlockingError> {
-        if self.closed_signaled {
-            return Err(err);
-        }
-        self.closed_signaled = true;
-        self.push_lifecycle(DistConnectionEvent::Closed);
-        self.event_queue.push_back(DistEvent::Closed);
-        Ok(self.event_queue.drain(..).collect())
-    }
-
-    fn close_in_place(&mut self) -> Result<(), TlsDistBlockingError> {
-        let mut stream = match self.stream.take() {
-            Some(s) => s,
-            None => return Ok(()),
-        };
-        let _ = self.connection.take();
-
-        if !self.write_buf.is_empty() {
-            // Best-effort flush; ignore errors during close.
-            let _ = set_tcp_write_timeout(stream.get_ref_tcp(), Some(Duration::from_secs(1)));
-            let _ = stream.write_all(&self.write_buf);
-            self.write_buf.clear();
-        }
-
-        stream
-            .shutdown()
-            .map_err(|source| TlsDistBlockingError::Write { source })
     }
 
     // -----------------------------------------------------------------------
@@ -397,298 +326,81 @@ impl TlsDistConnection {
     ///
     /// Attempts a best-effort flush immediately. Bytes that the OS / TLS
     /// record layer does not accept stay queued for the next `poll` call.
+    ///
+    /// Returns `Err(WriteBufferFull)` if the total queued bytes would exceed
+    /// `TickConfig::max_pending_writes_bytes` after appending the encoded message.
     pub fn send(&mut self, msg: DistMessage) -> Result<(), TlsDistBlockingError> {
-        let conn = self
-            .connection
-            .as_mut()
-            .ok_or(TlsDistBlockingError::Closed)?;
+        let stream = self.stream.as_mut().ok_or(TlsDistBlockingError::Closed)?;
+        rizer_erldist_blocking::driver::send(&mut self.state, stream, msg).map_err(Into::into)
+    }
 
-        let bytes = conn
-            .send(msg)
-            .map_err(|source| TlsDistBlockingError::EncodeOnSend { source })?;
-
-        let projected = self.write_buf.len() + bytes.len();
-        if projected > self.tick.max_pending_writes_bytes {
-            return Err(TlsDistBlockingError::WriteBufferFull {
-                pending_bytes: projected,
-            });
-        }
-        self.write_buf.extend_from_slice(&bytes);
-        self.messages_sent += 1;
-        self.bytes_sent += bytes.len() as u64;
-
-        // Best-effort non-blocking flush via a near-zero write timeout.
-        if let Some(stream) = self.stream.as_mut() {
-            set_tcp_write_timeout(stream.get_ref_tcp(), Some(Duration::from_nanos(1))).ok();
-            let flushed = try_flush_tls(&mut self.write_buf, stream);
-            set_tcp_write_timeout(stream.get_ref_tcp(), Some(self.tick.poll_interval)).ok();
-            match flushed {
-                Ok(()) => {
-                    if self.write_buf.is_empty() {
-                        self.last_write_at = Instant::now();
-                    }
-                }
-                Err(e) if is_timeout_error(&e) => {}
-                Err(e) => return Err(TlsDistBlockingError::Write { source: e }),
-            }
-        }
-
-        self.check_backpressure();
-        Ok(())
+    /// Block until `msg` is fully written to the socket or `deadline` passes.
+    ///
+    /// Encodes the message once, queues it, then loops flushing until the
+    /// write buffer drains or the deadline is reached. Returns
+    /// `Err(Timeout { stage: Write })` if the deadline expires before the
+    /// buffer drains.
+    pub fn send_blocking(
+        &mut self,
+        msg: DistMessage,
+        deadline: Instant,
+    ) -> Result<(), TlsDistBlockingError> {
+        let stream = self.stream.as_mut().ok_or(TlsDistBlockingError::Closed)?;
+        rizer_erldist_blocking::driver::send_blocking(&mut self.state, stream, msg, deadline)
+            .map_err(Into::into)
     }
 
     /// Send a minimal health-check probe to the peer's `rex` server and
     /// wait for a reply.
     ///
-    /// Mirrors `DistConnection::health_check` -- sends a
-    /// `{$gen_call, {FromPid, [alias|Mref]}, {call, erlang, node, [], none}}`
+    /// Sends a `{$gen_call, {FromPid, Tag}, {call, erlang, node, [], none}}`
     /// `RegSend` to `rex` and waits for the first `DistEvent::Message` reply
     /// within `timeout`.
+    ///
+    /// Returns the elapsed round-trip time on success.
     pub fn health_check(&mut self, timeout: Duration) -> Result<Duration, TlsDistBlockingError> {
-        use rizer_erldist::DistMessage;
-        use rizer_etf::Term;
-        use rizer_symbols::{Atom, Pid, Ref};
-
-        let deadline = Instant::now() + timeout;
-        let start = Instant::now();
-
-        let local_atom: Atom = self
-            .local_node_name
-            .to_string()
-            .parse()
-            .expect("NodeName::to_string always renders a valid atom");
-        let creation = self.local_creation;
-        let from_pid = Pid::new(local_atom.clone(), 0, 0, creation);
-
-        let tag_id = (self.messages_sent.wrapping_add(1) & 0xFFFF_FFFF) as u32;
-        let ref_id =
-            Ref::new(local_atom.clone(), creation, &[tag_id, 1]).expect("Ref::new invariant");
-
-        let rex_atom: Atom = "rex".parse().expect("static valid atom");
-        let call_atom: Atom = "call".parse().expect("static valid atom");
-        let erlang_atom: Atom = "erlang".parse().expect("static valid atom");
-        let node_atom: Atom = "node".parse().expect("static valid atom");
-        let none_atom: Atom = "none".parse().expect("static valid atom");
-        let gen_call_atom: Atom = "$gen_call".parse().expect("static valid atom");
-        let alias_atom: Atom = "alias".parse().expect("static valid atom");
-
-        let tag = Term::List {
-            elements: vec![Term::Atom(alias_atom)],
-            tail: Box::new(Term::Reference(ref_id)),
-        };
-
-        let probe = Term::Tuple(vec![
-            Term::Atom(gen_call_atom),
-            Term::Tuple(vec![Term::Pid(from_pid.clone()), tag]),
-            Term::Tuple(vec![
-                Term::Atom(call_atom),
-                Term::Atom(erlang_atom),
-                Term::Atom(node_atom),
-                Term::Nil,
-                Term::Atom(none_atom),
-            ]),
-        ]);
-
-        let msg = DistMessage::RegSend {
-            from: from_pid,
-            to_name: rex_atom,
-            message: probe,
-            trace_token: None,
-        };
-
-        self.send(msg)?;
-
-        loop {
-            if Instant::now() >= deadline {
-                return Err(TlsDistBlockingError::Timeout {
-                    stage: crate::error::TimeoutStage::HealthCheck,
-                });
-            }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            let poll_dur = self.tick.poll_interval.min(remaining);
-            let events = self.poll(poll_dur)?;
-
-            for event in events {
-                match event {
-                    DistEvent::Message(_) => return Ok(start.elapsed()),
-                    DistEvent::Tick => continue,
-                    DistEvent::UnsupportedOp { .. } => continue,
-                    DistEvent::BadFrame { .. } => {
-                        return Err(TlsDistBlockingError::HealthCheckMismatch);
-                    }
-                    DistEvent::Closed => return Err(TlsDistBlockingError::Closed),
-                }
-            }
-        }
+        let stream = self.stream.as_mut().ok_or(TlsDistBlockingError::Closed)?;
+        rizer_erldist_blocking::driver::health_check(&mut self.state, stream, timeout)
+            .map_err(Into::into)
     }
 
     /// Drive the connection for up to `timeout`.
     ///
-    /// Mirrors `DistConnection::poll`:
+    /// In one call:
     /// 1. Returns any buffered events immediately.
-    /// 2. Checks the dead-peer deadline.
+    /// 2. Checks the dead-peer deadline (`now - last_read_at > net_ticktime`).
     /// 3. Flushes the write buffer opportunistically.
     /// 4. Sends a tick frame if the tick interval has elapsed.
     /// 5. Reads available bytes from the TLS stream.
     /// 6. Feeds read bytes through `Connection::feed_bytes`.
     /// 7. Loops until `timeout` elapses or at least one event is ready.
+    ///
+    /// Returns `Ok(Vec<DistEvent>)`, possibly empty if `timeout` elapsed
+    /// without inbound data. Returns `Err(PeerNotResponding)` if the
+    /// dead-peer deadline fires.
     pub fn poll(&mut self, timeout: Duration) -> Result<Vec<DistEvent>, TlsDistBlockingError> {
-        let deadline = Instant::now() + timeout;
-
-        loop {
-            // Step 1: drain event queue.
-            if !self.event_queue.is_empty() {
-                let events: Vec<DistEvent> = self.event_queue.drain(..).collect();
-                return Ok(events);
-            }
-
-            // Step 2: dead-peer detection.
-            let now = Instant::now();
-            if now > self.last_read_at + self.tick.net_ticktime {
-                return self.signal_closed_or_err(TlsDistBlockingError::PeerNotResponding);
-            }
-
-            // Step 3: flush write buffer.
-            if !self.write_buf.is_empty()
-                && let Some(stream) = self.stream.as_mut()
-            {
-                set_tcp_write_timeout(stream.get_ref_tcp(), Some(Duration::from_nanos(1))).ok();
-                let flushed = try_flush_tls(&mut self.write_buf, stream);
-                set_tcp_write_timeout(stream.get_ref_tcp(), Some(self.tick.poll_interval)).ok();
-                match flushed {
-                    Ok(()) => {
-                        if self.write_buf.is_empty() {
-                            self.last_write_at = Instant::now();
-                        }
-                    }
-                    Err(e) if is_timeout_error(&e) => {}
-                    Err(e) => {
-                        return self
-                            .signal_closed_or_err(TlsDistBlockingError::Write { source: e });
-                    }
-                }
-            }
-
-            // Step 4: tick if needed.
-            let tick_interval = self.tick.tick_interval();
-            let now2 = Instant::now();
-            if now2 >= self.last_write_at + tick_interval && self.write_buf.is_empty() {
-                let tick_bytes = self
-                    .connection
-                    .as_mut()
-                    .ok_or(TlsDistBlockingError::Closed)?
-                    .send_tick();
-                if let Some(stream) = self.stream.as_mut() {
-                    match stream.write_all(&tick_bytes) {
-                        Ok(()) => {
-                            self.last_write_at = Instant::now();
-                            self.ticks_sent += 1;
-                            self.push_lifecycle(DistConnectionEvent::TickSent);
-                        }
-                        Err(e) if is_timeout_error(&e) => {
-                            self.write_buf.extend_from_slice(&tick_bytes);
-                        }
-                        Err(e) => {
-                            return self
-                                .signal_closed_or_err(TlsDistBlockingError::Write { source: e });
-                        }
-                    }
-                }
-            }
-
-            // Step 5: compute read timeout and read.
-            let now3 = Instant::now();
-            let remaining = deadline.saturating_duration_since(now3);
-            if remaining.is_zero() {
-                return Ok(Vec::new());
-            }
-
-            let tick_deadline = self.last_write_at + tick_interval;
-            let dead_deadline = self.last_read_at + self.tick.net_ticktime;
-
-            let until_tick = tick_deadline.saturating_duration_since(now3);
-            let until_dead = dead_deadline.saturating_duration_since(now3);
-
-            let read_timeout = remaining
-                .min(self.tick.poll_interval)
-                .min(until_tick)
-                .min(until_dead)
-                .max(Duration::from_millis(1));
-
-            let read_result = match self.stream.as_mut() {
-                Some(stream) => {
-                    set_tcp_read_timeout(stream.get_ref_tcp(), Some(read_timeout)).ok();
-                    stream.read(&mut self.read_buf)
-                }
-                None => return Err(TlsDistBlockingError::Closed),
-            };
-
-            let n = match read_result {
-                Ok(0) => {
-                    return self.signal_closed_or_err(TlsDistBlockingError::Read {
-                        source: io::Error::new(
-                            io::ErrorKind::UnexpectedEof,
-                            "peer closed the TLS connection",
-                        ),
-                    });
-                }
-                Ok(n) => n,
-                Err(e) if is_timeout_error(&e) => {
-                    if Instant::now() >= deadline {
-                        return Ok(Vec::new());
-                    }
-                    continue;
-                }
-                Err(e) => {
-                    return self.signal_closed_or_err(TlsDistBlockingError::Read { source: e });
-                }
-            };
-
-            self.bytes_received += n as u64;
-
-            let events = self
-                .connection
-                .as_mut()
-                .ok_or(TlsDistBlockingError::Closed)?
-                .feed_bytes(&self.read_buf[..n]);
-
-            if !events.is_empty() {
-                let clock_now = Instant::now();
-                self.last_read_at = clock_now;
-                self.last_event_at = Some(clock_now);
-            }
-
-            for event in events {
-                match event {
-                    DistEvent::BadFrame { source } => {
-                        return self.signal_closed_or_err(
-                            TlsDistBlockingError::DecodeAfterHandshake { source },
-                        );
-                    }
-                    DistEvent::Tick => {
-                        self.ticks_received += 1;
-                        self.push_lifecycle(DistConnectionEvent::TickReceived);
-                        self.event_queue.push_back(DistEvent::Tick);
-                    }
-                    DistEvent::Message(msg) => {
-                        self.messages_received += 1;
-                        self.event_queue.push_back(DistEvent::Message(msg));
-                    }
-                    other => {
-                        self.event_queue.push_back(other);
-                    }
-                }
-            }
-
-            if self.event_queue.is_empty() && Instant::now() >= deadline {
-                return Ok(Vec::new());
-            }
-        }
+        let stream = self.stream.as_mut().ok_or(TlsDistBlockingError::Closed)?;
+        rizer_erldist_blocking::driver::poll(&mut self.state, stream, timeout).map_err(Into::into)
     }
 
     /// Flush pending writes and close the TLS connection gracefully.
+    ///
+    /// Best-effort: tries to flush queued writes before sending a TLS
+    /// `close_notify` and half-closing the TCP write side.
+    /// Returns `Err` if the flush or shutdown errors.
+    ///
+    /// The `Drop` impl calls this and ignores the result.
     pub fn close(mut self) -> Result<(), TlsDistBlockingError> {
         self.close_in_place()
+    }
+
+    /// Internal close that works on `&mut self` so `Drop` can call it.
+    fn close_in_place(&mut self) -> Result<(), TlsDistBlockingError> {
+        let mut stream = match self.stream.take() {
+            Some(s) => s,
+            None => return Ok(()), // already closed (double-drop or after close())
+        };
+        rizer_erldist_blocking::driver::close(&mut self.state, &mut stream).map_err(Into::into)
     }
 }
 
@@ -711,29 +423,8 @@ impl Adapter for TlsDistConnection {
 }
 
 // ---------------------------------------------------------------------------
-// I/O helpers
+// I/O helpers (still used by handshake.rs via pub(crate) import)
 // ---------------------------------------------------------------------------
-
-/// Write as much of `buf` as the TLS stream accepts without blocking.
-///
-/// Drains successfully written bytes from `buf`. Returns `Ok(())` when
-/// `buf` is empty, or the I/O error if the write fails.
-fn try_flush_tls(buf: &mut Vec<u8>, stream: &mut TlsStream) -> io::Result<()> {
-    while !buf.is_empty() {
-        match stream.write(buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                buf.drain(..n);
-            }
-            Err(e) => return Err(e),
-        }
-    }
-    // Flush the TLS record layer.
-    if buf.is_empty() {
-        stream.flush()?;
-    }
-    Ok(())
-}
 
 /// Return `true` for OS-level timeout errors.
 pub(crate) fn is_timeout_error(e: &io::Error) -> bool {
@@ -741,14 +432,4 @@ pub(crate) fn is_timeout_error(e: &io::Error) -> bool {
         e.kind(),
         io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
     )
-}
-
-/// Set read timeout on the underlying `TcpStream`.
-fn set_tcp_read_timeout(tcp: &std::net::TcpStream, dur: Option<Duration>) -> io::Result<()> {
-    tcp.set_read_timeout(dur)
-}
-
-/// Set write timeout on the underlying `TcpStream`.
-fn set_tcp_write_timeout(tcp: &std::net::TcpStream, dur: Option<Duration>) -> io::Result<()> {
-    tcp.set_write_timeout(dur)
 }

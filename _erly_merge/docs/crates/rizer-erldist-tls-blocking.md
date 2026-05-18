@@ -68,6 +68,13 @@ pub struct TlsDistConnection { /* opaque */ }
 
 impl TlsDistConnection {
     pub fn send(&mut self, msg: DistMessage) -> Result<(), TlsDistBlockingError>;
+    /// Block until `msg` is fully written or `deadline` passes.
+    /// Parity with the plaintext sibling's `DistConnection::send_blocking`.
+    pub fn send_blocking(
+        &mut self,
+        msg: DistMessage,
+        deadline: std::time::Instant,
+    ) -> Result<(), TlsDistBlockingError>;
     pub fn poll(&mut self, timeout: Duration) -> Result<Vec<DistEvent>, TlsDistBlockingError>;
     pub fn peer(&self) -> &PeerInfo;
     pub fn negotiated_flags(&self) -> DFlags;
@@ -675,7 +682,7 @@ deferred for concrete engineering reasons.
 ## Definition of done for v0.1
 
 - The `connect` entry point, `TlsListener::bind` / `accept`,
-  `TlsDistConnection` (with `send`, `poll`, `peer`,
+  `TlsDistConnection` (with `send`, `send_blocking`, `poll`, `peer`,
   `negotiated_flags`, `negotiated_tls_version`,
   `negotiated_cipher_suite`, `lifecycle_events`,
   `pending_write_bytes`, `health_check`, `stats`, `close`,
