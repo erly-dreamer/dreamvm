@@ -17,10 +17,10 @@
 //!    a few events, call `stop()`, assert the trace state is clear
 //!    within one RPC round-trip.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rizer_etf::Term;
-use rizer_otp_harness::{OtpFixture, OtpNodeSpec, PollStep, SentinelStep, poll_until};
+use rizer_otp_harness::{OtpFixture, OtpNodeSpec, SentinelStep};
 use rizer_rpc::{LocalCaller, Rpc, Status};
 use rizer_symbols::Atom;
 use rizer_trace_events::TraceEvent;
@@ -59,82 +59,101 @@ fn connect_to_fixture(fixture: &OtpFixture) -> TraceLive {
         .expect("warmed TraceLive within 10s")
 }
 
-/// Poll `dbg_is_clear` until it returns true or `budget` elapses.
+/// Poll `erlang:whereis(dbg)` at 50ms intervals until the peer reports
+/// `undefined` (dbg server gone) or `budget` elapses.
 ///
-/// The post-Drop / post-stop cleanup is an asynchronous RPC: the session's
-/// Drop or `stop()` sends a teardown to the peer, but the test asserts
-/// against state on the *peer*. A plain `assert!(dbg_is_clear(...))`
-/// immediately after Drop races the cleanup RPC. Under workspace-parallel
-/// preflight load this race flips ~25% of runs. Polling at 50ms intervals
-/// until the peer reflects the cleared state makes the post-condition
-/// deterministic.
+/// The post-Drop / post-stop cleanup is an asynchronous RPC: the
+/// session's Drop or `stop()` sends a teardown to the peer, but the
+/// test asserts against state on the *peer*. A plain immediate assert
+/// after Drop races the cleanup RPC; this helper makes the
+/// post-condition deterministic.
+///
+/// Each poll opens a fresh dist connection, issues one
+/// `erlang:whereis(dbg)` call, reads the reply, and closes. Fresh
+/// connections are important here: when `TraceLive` tears down its dist
+/// connection the peer's net_kernel briefly refuses new connections from
+/// the same local node name while it processes the nodedown event.
+/// Fresh connections let that window pass; a held connection would get
+/// caught in it and then be refused on every retry for several seconds.
 fn wait_for_dbg_clear(fixture: &OtpFixture, budget: Duration) -> bool {
-    poll_until(
-        || {
-            if dbg_is_clear(fixture) {
-                PollStep::Found(())
-            } else {
-                PollStep::NotYet
-            }
-        },
-        budget,
-    )
-    .is_ok()
-}
+    use rizer_erldist_blocking::DistConnection;
 
-/// Probe the remote node via a fresh dist connection: returns true
-/// iff `erlang:whereis(dbg)` returns the atom `undefined` (indicating
-/// the dbg server is gone, i.e. `dbg:stop_clear()` ran).
-fn dbg_is_clear(fixture: &OtpFixture) -> bool {
     let local = fixture.local_identity("tlprobe");
     let local_node = local.node_name.clone();
     let peer = fixture.peer_node_name();
     let opts = fixture.connect_options();
-    let mut conn = match rizer_erldist_blocking::connect(&local, &peer, fixture.cookie(), &opts) {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("probe connect failed: {e:?}");
-            return false;
-        }
+    let local_caller = match LocalCaller::try_from_raw(local_node, 1) {
+        Some(lc) => lc,
+        None => return false,
     };
-    let local_caller = LocalCaller::try_from_raw(local_node, 1).expect("nonzero literal");
-    let mut rpc = Rpc::new(local_caller, false);
 
-    // Call `erlang:whereis(dbg)` -- returns `undefined` when the dbg
-    // server is gone (i.e. `dbg:stop_clear()` ran), or a pid when it
-    // is still alive.
-    let args = Term::List {
-        elements: vec![Term::Atom(atom("dbg"))],
-        tail: Box::new(Term::Nil),
-    };
-    let (pending_id, msg) = rpc.call(atom("erlang"), atom("whereis"), args);
-    use rizer_erldist_blocking::DistConnection;
-    DistConnection::send(&mut conn, msg).expect("probe send");
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + budget;
     loop {
-        let now = std::time::Instant::now();
-        if now >= deadline {
+        // Open a fresh connection for each poll -- see doc comment above.
+        let mut conn = match rizer_erldist_blocking::connect(&local, &peer, fixture.cookie(), &opts)
+        {
+            Ok(c) => c,
+            Err(_) => {
+                // Connect failed (peer cleaning up); retry after a brief wait.
+                if Instant::now() >= deadline {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
+            }
+        };
+        let mut rpc = Rpc::new(local_caller.clone(), false);
+        let args = Term::List {
+            elements: vec![Term::Atom(atom("dbg"))],
+            tail: Box::new(Term::Nil),
+        };
+        let (pending_id, msg) = rpc.call(atom("erlang"), atom("whereis"), args);
+        if DistConnection::send(&mut conn, msg).is_err() {
+            // Send failed; drop the connection and retry.
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            continue;
+        }
+
+        // Drive until reply or per-poll deadline.
+        let poll_deadline = std::cmp::min(Instant::now() + Duration::from_secs(5), deadline);
+        let result = loop {
+            let now = Instant::now();
+            if now >= poll_deadline {
+                break false; // timeout on this poll; will retry.
+            }
+            let remaining = poll_deadline - now;
+            let events =
+                match DistConnection::poll(&mut conn, remaining.min(Duration::from_millis(200))) {
+                    Ok(v) => v,
+                    Err(_) => break false, // transport error; retry.
+                };
+            for ev in &events {
+                rpc.on_event(ev);
+            }
+            match rpc.poll(pending_id) {
+                Status::Ready(reply) => {
+                    // `erlang:whereis/1` returns `undefined` when the dbg
+                    // server is gone, or a `Pid` when still alive.
+                    break matches!(reply, Term::Atom(ref a) if a.as_str() == "undefined");
+                }
+                Status::Pending => continue,
+                Status::Unknown => break false, // connection disrupted.
+            }
+        };
+
+        // `conn` drops here -- TCP FIN sent, freeing the connection slot
+        // on the peer before the next poll attempt.
+
+        if result {
+            return true;
+        }
+        if Instant::now() >= deadline {
             return false;
         }
-        let remaining = deadline.saturating_duration_since(now);
-        let events =
-            match DistConnection::poll(&mut conn, remaining.min(Duration::from_millis(200))) {
-                Ok(v) => v,
-                Err(_) => return false,
-            };
-        for ev in &events {
-            rpc.on_event(ev);
-        }
-        match rpc.poll(pending_id) {
-            Status::Ready(reply) => {
-                // `erlang:whereis/1` returns either the atom `undefined`
-                // when the registered name is gone, or a `Pid` when it
-                // is still alive.
-                return matches!(reply, Term::Atom(a) if a.as_str() == "undefined");
-            }
-            Status::Pending => continue,
-            Status::Unknown => return false,
-        }
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 
