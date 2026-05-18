@@ -245,3 +245,62 @@ fn all_andalso_labels_produced_when_not_desugared() {
     let result = pass.run_and_map(module);
     assert!(result.is_ok());
 }
+
+#[test]
+fn renumbers_case_inside_comprehension_generator() {
+    // Regression for the M1 BranchMap-completeness gap: comprehension
+    // qualifiers were not walked by the renumber pass, so a `case`
+    // nested inside a generator expression got no BranchEntries.
+    //
+    // f(Xs) -> [case X of a -> 1; _ -> 2 end || X <- Xs].
+    let inner_case = case_expr(
+        var("X"),
+        vec![
+            simple_clause(vec![atom("a")], vec![atom("one")], 20),
+            simple_clause(vec![atom("_")], vec![atom("two")], 21),
+        ],
+    );
+    let comprehension = Expr::Lc {
+        elements: vec![inner_case],
+        qualifiers: vec![rizer_erl_ast::Qualifier::Generate {
+            strict: false,
+            pattern: Box::new(var("X")),
+            expr: Box::new(var("Xs")),
+            anno: Anno::new(15),
+        }],
+        anno: Anno::new(15),
+    };
+    let module = Module {
+        name: "m".parse::<Atom>().unwrap(),
+        forms: vec![Form::Function {
+            name: "f".parse::<Atom>().unwrap(),
+            arity: 1,
+            clauses: vec![Clause {
+                patterns: vec![var("Xs")],
+                guards: vec![],
+                body: vec![comprehension],
+                anno: Anno::new(14),
+            }],
+            anno: Anno::new(14),
+        }],
+    };
+    let pass = RenumberForBranches {
+        strategy: RenumberStrategy::Fresh { start_at: 0 },
+    };
+    let (_module, map) = pass.run_and_map(module).unwrap();
+
+    // Three Clause entries: the function clause (1) plus the inner case
+    // clauses (2). Without renumber walking qualifiers, only the function
+    // clause would have been recorded.
+    let clause_count = map
+        .entries
+        .iter()
+        .filter(|e| matches!(e.label, BranchLabel::Clause { .. }))
+        .count();
+    assert_eq!(
+        clause_count, 3,
+        "expected 3 Clause entries (1 function + 2 case arms inside the comprehension), \
+         got {clause_count} (entries: {:?})",
+        map.entries
+    );
+}

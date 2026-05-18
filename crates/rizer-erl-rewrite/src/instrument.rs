@@ -112,7 +112,14 @@ impl Pass for Instrument {
                     clauses,
                     anno,
                 } => {
-                    let arity_u8: u8 = u32::try_into(arity).unwrap_or(u8::MAX);
+                    let arity_u8: u8 =
+                        u32::try_into(arity).map_err(|_| RewriteError::InvariantViolation {
+                            pass: "Instrument",
+                            reason: format!(
+                                "function {name}/{arity} has arity > 255 \
+                                 (OTP bound is 255 per erlang:fun_info/2)"
+                            ),
+                        })?;
                     let func_ref = FunctionRef::new(module_ref.clone(), name.clone(), arity_u8);
 
                     let clauses = clauses

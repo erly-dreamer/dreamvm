@@ -4,7 +4,7 @@
 //! stable, unique identifier downstream consumers (coverage, tracing) can
 //! key on.
 
-use rizer_erl_ast::{Clause, Expr, Form, Module};
+use rizer_erl_ast::{Clause, Expr, Form, Module, Qualifier};
 use rizer_symbols::{FunctionRef, ModuleRef};
 
 use crate::error::RewriteError;
@@ -502,7 +502,7 @@ fn renumber_expr(
             anno,
         } => Ok(Expr::Lc {
             elements: renumber_exprs(elements, func, state, map)?,
-            qualifiers,
+            qualifiers: renumber_qualifiers(qualifiers, func, state, map)?,
             anno,
         }),
         Expr::Bc {
@@ -511,7 +511,7 @@ fn renumber_expr(
             anno,
         } => Ok(Expr::Bc {
             element: Box::new(renumber_expr(*element, func, state, map)?),
-            qualifiers,
+            qualifiers: renumber_qualifiers(qualifiers, func, state, map)?,
             anno,
         }),
         Expr::Mc {
@@ -520,7 +520,7 @@ fn renumber_expr(
             anno,
         } => Ok(Expr::Mc {
             entries: renumber_map_entries(entries, func, state, map)?,
-            qualifiers,
+            qualifiers: renumber_qualifiers(qualifiers, func, state, map)?,
             anno,
         }),
         // Leaves.
@@ -580,4 +580,69 @@ fn renumber_map_entries(
             })
         })
         .collect()
+}
+
+fn renumber_qualifiers(
+    qualifiers: Vec<Qualifier>,
+    func: &FunctionRef,
+    state: &mut AllocState<'_>,
+    map: &mut BranchMap,
+) -> Result<Vec<Qualifier>, RewriteError> {
+    qualifiers
+        .into_iter()
+        .map(|q| renumber_qualifier(q, func, state, map))
+        .collect()
+}
+
+fn renumber_qualifier(
+    q: Qualifier,
+    func: &FunctionRef,
+    state: &mut AllocState<'_>,
+    map: &mut BranchMap,
+) -> Result<Qualifier, RewriteError> {
+    match q {
+        Qualifier::Generate {
+            strict,
+            pattern,
+            expr,
+            anno,
+        } => Ok(Qualifier::Generate {
+            strict,
+            pattern: Box::new(renumber_expr(*pattern, func, state, map)?),
+            expr: Box::new(renumber_expr(*expr, func, state, map)?),
+            anno,
+        }),
+        Qualifier::BinGenerate {
+            strict,
+            pattern,
+            expr,
+            anno,
+        } => Ok(Qualifier::BinGenerate {
+            strict,
+            pattern: Box::new(renumber_expr(*pattern, func, state, map)?),
+            expr: Box::new(renumber_expr(*expr, func, state, map)?),
+            anno,
+        }),
+        Qualifier::MapGenerate {
+            strict,
+            key_pattern,
+            value_pattern,
+            expr,
+            anno,
+        } => Ok(Qualifier::MapGenerate {
+            strict,
+            key_pattern: Box::new(renumber_expr(*key_pattern, func, state, map)?),
+            value_pattern: Box::new(renumber_expr(*value_pattern, func, state, map)?),
+            expr: Box::new(renumber_expr(*expr, func, state, map)?),
+            anno,
+        }),
+        Qualifier::Zip { qualifiers, anno } => Ok(Qualifier::Zip {
+            qualifiers: renumber_qualifiers(qualifiers, func, state, map)?,
+            anno,
+        }),
+        Qualifier::Filter { expr, anno } => Ok(Qualifier::Filter {
+            expr: Box::new(renumber_expr(*expr, func, state, map)?),
+            anno,
+        }),
+    }
 }

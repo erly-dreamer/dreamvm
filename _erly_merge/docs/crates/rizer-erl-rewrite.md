@@ -186,37 +186,29 @@ pub struct BranchEntry {
     pub synthetic_line: u32,
     pub original_line: u32,
     pub label: BranchLabel,
-    pub function: FunctionRef,
+    pub function: rizer_symbols::FunctionRef,
 }
 
 pub enum BranchLabel {
     /// `case`/`if`/function-clause N of M
     Clause { index: u32, total: u32 },
-    /// `A andalso B` true arm (B path).
-    AndalsoTrue,
-    /// `A andalso B` false arm (short-circuit).
-    AndalsoFalse,
-    /// `A orelse B` true arm (short-circuit).
-    OrelseTrue,
-    /// `A orelse B` false arm (B path).
-    OrelseFalse,
-    /// `;`-separated guard sequence arm.
-    GuardArm { index: u32 },
-}
-
-pub struct FunctionRef {
-    pub module: Atom,
-    pub function: Atom,
-    pub arity: u32,
 }
 ```
 
-The `Andalso*` / `Orelse*` labels remain useful when consumers
-run the desugar pass *after* renumber, or when the renumber pass
-is used standalone (e.g., to identify boolean-op short-circuits
-without expanding them). The typical pipeline runs desugar first
-so the renumber pass sees `case` clauses; in that pipeline the
-boolean-op labels are not produced and `Clause` carries the load.
+`BranchEntry::function` is the canonical `rizer_symbols::FunctionRef`
+per ADR 0004 (identity types live once in `rizer-symbols`). Note
+that `rizer_symbols::FunctionRef::arity` is `u8` per OTP's documented
+255-arity bound; the renumber pass surfaces an
+`InvariantViolation` if it encounters a function with arity > 255.
+
+v0.1 only emits `BranchLabel::Clause`. The canonical pipeline runs
+`DesugarBooleanOps` first, so `andalso`/`orelse` arms reach the
+renumber pass as `case` clauses; per-guard-arm tracking is deferred
+(see open question 1). Variants for raw boolean-op short-circuits
+(`AndalsoTrue` / `AndalsoFalse` / `OrelseTrue` / `OrelseFalse`) and
+guard sequences (`GuardArm { index }`) earn their place alongside
+the consumer use cases that drive them, rather than shipping as
+unexercised scaffolding.
 
 ### `Instrument` pass
 
@@ -552,8 +544,11 @@ deferred for a concrete engineering reason.
   `Uninstrument`) implemented per the surface above. No `panic!`
   on user input; no `unwrap` outside tests.
 - `BranchMap` produced by `RenumberForBranches::run_and_map` and
-  exposed for downstream consumption. Every `BranchLabel` variant
-  exercised by at least one unit test.
+  exposed for downstream consumption. `BranchLabel::Clause` (the
+  only v0.1 variant) exercised by unit tests covering function
+  clauses, `case` arms, `if` arms, `try` of-/catch-clauses, `receive`
+  clauses, `maybe`-`else` clauses, and `case`-arm clauses nested
+  inside comprehension generator and filter qualifiers.
 - `RewriteError` variants each exercised by at least one
   parse-failure unit test (hand-constructed bad-shape AST in,
   expected error variant out).

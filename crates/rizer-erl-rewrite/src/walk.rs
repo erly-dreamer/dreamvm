@@ -1,19 +1,16 @@
 //! Internal walker helpers.
 //!
-//! Provides `walk_expr_bottom_up` which rewrites an [`Expr`] tree by
-//! first recursing into all sub-expressions and then applying the
-//! caller-supplied closure to the result. Bottom-up order means nested
-//! `andalso`/`orelse` are fully rewritten before the enclosing one
-//! is visited, matching `sys_coverage.erl::expand/3`'s recursive shape.
+//! Module-level entry point [`walk_module_bodies_no_guards`] applies a
+//! caller-supplied closure to every `Expr` in every `Form::Function`'s
+//! clause patterns and bodies. Guards are intentionally left intact at
+//! every clause depth -- rewriting them would turn a silent guard
+//! failure into a raised exception, matching the OTP
+//! `sys_coverage.erl::expand/3` precedent.
 //!
-//! Guard positions are NOT visited by `walk_expr_bottom_up`: a separate
-//! `walk_clause_body_only` entry-point descends into clause bodies only
-//! and skips the `guards` field. Passes that must skip guards use this.
-//!
-//! Module-level entry point: `walk_module_bodies` applies the closure
-//! to every `Expr` in every `Form::Function`'s clause bodies and
-//! nested expression positions -- but NOT inside type forms or attribute
-//! values (those do not contain `Expr` positions worth rewriting).
+//! [`walk_expr_bottom_up`] is the workhorse: it recurses into all
+//! sub-expressions and then applies the closure to the result.
+//! Bottom-up order means nested `andalso`/`orelse` are fully rewritten
+//! before the enclosing one is visited.
 
 use rizer_erl_ast::{
     Clause, Expr, Form, MapEntry, Module, Qualifier, ReceiveAfter, RecordFieldInit,
@@ -26,13 +23,15 @@ use crate::error::RewriteError;
 // ---------------------------------------------------------------------------
 
 /// Walk every `Expr` in every `Form::Function` in `module`, applying `f`
-/// bottom-up to body positions only. Guard sequences are skipped.
+/// bottom-up to body and pattern positions. Guard sequences are left
+/// alone at every clause depth (function clauses, `case` arms, lambda
+/// clauses, comprehension filters that ARE guard tests, ...).
 ///
 /// Per OTP's `sys_coverage.erl::expand/3`: desugaring guard boolean-ops
-/// into body `case` expressions would change observable behaviour, so
-/// passes that rewrite expressions need a guards-skipping walker. v0.1
-/// has no consumer for a "walk guards too" variant; one earns its
-/// place if a pass surfaces the need.
+/// into body `case` expressions would change observable behaviour
+/// (silent guard-failure becomes a raised exception). v0.1 has no
+/// consumer for a "walk guards too" variant; one earns its place if a
+/// pass surfaces the need.
 pub fn walk_module_bodies_no_guards(
     module: Module,
     f: &mut dyn FnMut(Expr) -> Result<Expr, RewriteError>,
@@ -40,7 +39,7 @@ pub fn walk_module_bodies_no_guards(
     let forms = module
         .forms
         .into_iter()
-        .map(|form| walk_form(form, f, true))
+        .map(|form| walk_form(form, f))
         .collect::<Result<Vec<_>, _>>()?;
     Ok(Module {
         name: module.name,
@@ -55,7 +54,6 @@ pub fn walk_module_bodies_no_guards(
 fn walk_form(
     form: Form,
     f: &mut dyn FnMut(Expr) -> Result<Expr, RewriteError>,
-    skip_guards: bool,
 ) -> Result<Form, RewriteError> {
     match form {
         Form::Function {
@@ -66,7 +64,7 @@ fn walk_form(
         } => {
             let clauses = clauses
                 .into_iter()
-                .map(|c| walk_clause(c, f, skip_guards))
+                .map(|c| walk_clause(c, f))
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(Form::Function {
                 name,
@@ -84,33 +82,20 @@ fn walk_form(
 // Clause-level walker
 // ---------------------------------------------------------------------------
 
-pub fn walk_clause(
+fn walk_clause(
     clause: Clause,
     f: &mut dyn FnMut(Expr) -> Result<Expr, RewriteError>,
-    skip_guards: bool,
 ) -> Result<Clause, RewriteError> {
     // Walk patterns (pattern positions accept the same grammar as exprs
-    // in OTP's absform; our Expr enum covers both).
+    // in OTP's absform; our Expr enum covers both). Guard sequences are
+    // left intact -- they sit in a guard context that bans the call shape
+    // a body-position rewrite would emit, and desugaring there would
+    // change silent failure into a raised exception.
     let patterns = clause
         .patterns
         .into_iter()
         .map(|e| walk_expr_bottom_up(e, f))
         .collect::<Result<Vec<_>, _>>()?;
-
-    // Walk guard sequences unless the caller requests we skip them.
-    let guards = if skip_guards {
-        clause.guards
-    } else {
-        clause
-            .guards
-            .into_iter()
-            .map(|seq| {
-                seq.into_iter()
-                    .map(|e| walk_expr_bottom_up(e, f))
-                    .collect::<Result<Vec<_>, _>>()
-            })
-            .collect::<Result<Vec<_>, _>>()?
-    };
 
     let body = clause
         .body
@@ -120,7 +105,7 @@ pub fn walk_clause(
 
     Ok(Clause {
         patterns,
-        guards,
+        guards: clause.guards,
         body,
         anno: clause.anno,
     })
@@ -290,13 +275,7 @@ pub fn walk_expr_bottom_up(
             anno,
         },
         Expr::LambdaFun { clauses, anno } => Expr::LambdaFun {
-            // Lambda clauses: walk body and patterns, skip guards per
-            // the same skip_guards=false logic (we pass false here since
-            // the caller controls guard-skipping at the module level, not
-            // within arbitrary lambdas). Lambdas inside body positions have
-            // their own closure scope; guard-skip propagates from the module
-            // walker, not from here. We always fully walk lambda clauses.
-            clauses: walk_clauses_full(clauses, f)?,
+            clauses: walk_clauses(clauses, f)?,
             anno,
         },
         Expr::NamedFun {
@@ -305,7 +284,7 @@ pub fn walk_expr_bottom_up(
             anno,
         } => Expr::NamedFun {
             name,
-            clauses: walk_clauses_full(clauses, f)?,
+            clauses: walk_clauses(clauses, f)?,
             anno,
         },
 
@@ -316,11 +295,11 @@ pub fn walk_expr_bottom_up(
             anno,
         } => Expr::Case {
             subject: Box::new(walk_expr_bottom_up(*subject, f)?),
-            clauses: walk_clauses_full(clauses, f)?,
+            clauses: walk_clauses(clauses, f)?,
             anno,
         },
         Expr::If { clauses, anno } => Expr::If {
-            clauses: walk_clauses_full(clauses, f)?,
+            clauses: walk_clauses(clauses, f)?,
             anno,
         },
         Expr::Receive {
@@ -328,7 +307,7 @@ pub fn walk_expr_bottom_up(
             after_clause,
             anno,
         } => Expr::Receive {
-            clauses: walk_clauses_full(clauses, f)?,
+            clauses: walk_clauses(clauses, f)?,
             after_clause: after_clause
                 .map(|a| {
                     Ok(ReceiveAfter {
@@ -348,8 +327,8 @@ pub fn walk_expr_bottom_up(
             anno,
         } => Expr::Try {
             body: walk_exprs(body, f)?,
-            of_clauses: walk_clauses_full(of_clauses, f)?,
-            catch_clauses: walk_clauses_full(catch_clauses, f)?,
+            of_clauses: walk_clauses(of_clauses, f)?,
+            catch_clauses: walk_clauses(catch_clauses, f)?,
             after_body: walk_exprs(after_body, f)?,
             anno,
         },
@@ -367,7 +346,7 @@ pub fn walk_expr_bottom_up(
             anno,
         } => Expr::Maybe {
             body: walk_exprs(body, f)?,
-            else_clauses: walk_clauses_full(else_clauses, f)?,
+            else_clauses: walk_clauses(else_clauses, f)?,
             anno,
         },
         Expr::MaybeMatch {
@@ -446,16 +425,12 @@ fn walk_map_entries(
 }
 
 /// Walk clauses without any guard-skip. Used for sub-expression positions
-/// (lambdas, case arms, etc.) where the guard-skip decision has already been
-/// applied at the outer body level.
-fn walk_clauses_full(
+/// Walk every clause; each clause's guards are left intact.
+fn walk_clauses(
     clauses: Vec<Clause>,
     f: &mut dyn FnMut(Expr) -> Result<Expr, RewriteError>,
 ) -> Result<Vec<Clause>, RewriteError> {
-    clauses
-        .into_iter()
-        .map(|c| walk_clause(c, f, false))
-        .collect()
+    clauses.into_iter().map(|c| walk_clause(c, f)).collect()
 }
 
 fn walk_qualifiers(
