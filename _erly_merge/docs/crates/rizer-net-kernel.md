@@ -160,18 +160,17 @@ pub enum NetKernelError {
     UnexpectedReply { call: &'static str, term: Box<Term> },
     MissingStateKey { call: &'static str, key: &'static str },
     DecodeState { call: &'static str, field: &'static str, got: TermDescription },
-    RpcEncode(RpcEncodeError),
 }
 ```
 
 The live wrapping (`rizer-net-kernel-live::NetKernelLiveError`) re-surfaces
-all four variants verbatim and adds four live-only variants (`Connect`,
+all three variants verbatim and adds four live-only variants (`Connect`,
 `Adapter`, `RpcTimeout`, `NodeDown`). `From<NetKernelError>` lets live
 methods `?`-propagate.
 
-`RpcEncode` is theoretically reachable only when `Rpc::call` rejects a
-`creation == 0` local-caller identity, which the wire layer never produces
-(ADR 0012). Stays in the enum for type-system honesty.
+The former `RpcEncode` variant is gone: `Rpc::new` is infallible
+(`LocalCaller::creation` is `NonZeroU32`; ADR 0012), so the encode path
+cannot fail.
 
 ### Behavioural guarantees
 

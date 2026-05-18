@@ -193,12 +193,8 @@ pub fn open(conn: &ConnectionArgs) -> Result<(DistConnection, Rpc, Duration), Cl
     let dist_conn =
         connect(&local, &peer, &cookie, &opts).map_err(|e| CliError::io(format!("{e}")))?;
 
-    let caller = LocalCaller {
-        node: local_name,
-        creation: 1,
-    };
-    let rpc = Rpc::new(caller, false)
-        .map_err(|e| CliError::io(format!("could not initialise RPC state machine: {e}")))?;
+    let caller = LocalCaller::try_from_raw(local_name, 1).expect("nonzero literal");
+    let rpc = Rpc::new(caller, false);
 
     let rpc_timeout = Duration::from_secs(conn.rpc_timeout);
     Ok((dist_conn, rpc, rpc_timeout))

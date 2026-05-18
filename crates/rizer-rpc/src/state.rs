@@ -11,7 +11,7 @@ use rizer_erldist::{DistEvent, DistMessage, SpawnOption, SpawnResult};
 use rizer_etf::Term;
 use rizer_symbols::{Atom, Pid, Ref};
 
-use crate::{LocalCaller, RpcEncodeError};
+use crate::{LocalCaller, SpawnNotNegotiated};
 
 /// An opaque handle to a pending `rpc:call`.
 ///
@@ -279,24 +279,20 @@ impl Rpc {
     /// `spawn_negotiated` must be `true` when the underlying `Connection`
     /// has negotiated `DFLAG_SPAWN` (required for the erpc entry points).
     /// Pass `false` for connections that do not negotiate spawn; erpc methods
-    /// will return `Err(RpcEncodeError::SpawnNotNegotiated)`.
+    /// will return `Err(SpawnNotNegotiated)`.
     ///
-    /// Validates that `local.creation` is non-zero; returns
-    /// `Err(RpcEncodeError::InvalidLocalCreation)` on zero.
-    pub fn new(local: LocalCaller, spawn_negotiated: bool) -> Result<Rpc, RpcEncodeError> {
-        if local.creation == 0 {
-            return Err(RpcEncodeError::InvalidLocalCreation {
-                creation: local.creation,
-            });
-        }
-
+    /// Infallible: `LocalCaller::creation` is [`NonZeroU32`] so the
+    /// non-zero invariant is enforced at the type level.
+    ///
+    /// [`NonZeroU32`]: std::num::NonZeroU32
+    pub fn new(local: LocalCaller, spawn_negotiated: bool) -> Rpc {
         let self_node_atom = atom_from_node_name(&local);
-        let self_pid = Pid::new(self_node_atom.clone(), 0, 0, local.creation);
+        let self_pid = Pid::new(self_node_atom.clone(), 0, 0, local.creation.get());
 
-        Ok(Rpc {
+        Rpc {
             self_pid,
             self_node_atom,
-            self_creation: local.creation,
+            self_creation: local.creation.get(),
             rex_atom: known_atom("rex"),
             gen_call_atom: known_atom("$gen_call"),
             gen_cast_atom: known_atom("$gen_cast"),
@@ -313,7 +309,7 @@ impl Rpc {
             pending: HashMap::new(),
             alias_index: HashMap::new(),
             spawn_index: HashMap::new(),
-        })
+        }
     }
 
     /// Encode an `rpc:call` request.
@@ -561,7 +557,7 @@ impl Rpc {
     /// Encode an `erpc:call` request using the modern erpc / `SpawnRequest` path.
     ///
     /// Requires `DFLAG_SPAWN` to have been negotiated; returns
-    /// `Err(RpcEncodeError::SpawnNotNegotiated)` otherwise.
+    /// `Err(SpawnNotNegotiated)` otherwise.
     ///
     /// Wire shape (`erpc.erl:305`):
     /// ```text
@@ -587,7 +583,7 @@ impl Rpc {
         module: Atom,
         function: Atom,
         args: Vec<Term>,
-    ) -> Result<(PendingId, DistMessage), RpcEncodeError> {
+    ) -> Result<(PendingId, DistMessage), SpawnNotNegotiated> {
         self.erpc_call_impl(module, function, args, &ErpcOptions::default())
     }
 
@@ -603,15 +599,14 @@ impl Rpc {
         function: Atom,
         args: Vec<Term>,
         options: &ErpcOptions,
-    ) -> Result<(PendingId, DistMessage), RpcEncodeError> {
+    ) -> Result<(PendingId, DistMessage), SpawnNotNegotiated> {
         self.erpc_call_impl(module, function, args, options)
     }
 
     /// Encode an `erpc:cast` fire-and-forget request.
     ///
     /// No pending state is recorded; the spawned process's exit is ignored.
-    /// Requires `DFLAG_SPAWN`; returns `Err(RpcEncodeError::SpawnNotNegotiated)`
-    /// otherwise.
+    /// Requires `DFLAG_SPAWN`; returns `Err(SpawnNotNegotiated)` otherwise.
     ///
     /// Wire shape:
     /// ```text
@@ -631,9 +626,9 @@ impl Rpc {
         module: Atom,
         function: Atom,
         args: Vec<Term>,
-    ) -> Result<DistMessage, RpcEncodeError> {
+    ) -> Result<DistMessage, SpawnNotNegotiated> {
         if !self.spawn_negotiated {
-            return Err(RpcEncodeError::SpawnNotNegotiated);
+            return Err(SpawnNotNegotiated);
         }
 
         let request_id = self.fresh_ref();
@@ -989,9 +984,9 @@ impl Rpc {
         function: Atom,
         args: Vec<Term>,
         options: &ErpcOptions,
-    ) -> Result<(PendingId, DistMessage), RpcEncodeError> {
+    ) -> Result<(PendingId, DistMessage), SpawnNotNegotiated> {
         if !self.spawn_negotiated {
-            return Err(RpcEncodeError::SpawnNotNegotiated);
+            return Err(SpawnNotNegotiated);
         }
 
         let request_id = self.fresh_ref();

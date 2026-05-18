@@ -219,7 +219,6 @@ pub enum AppRuntimeError {
         key: ErrorKey,
         got: TermDescription,
     },
-    RpcEncode(RpcEncodeError),
 }
 
 pub enum ErrorKey {
@@ -233,17 +232,14 @@ pub enum ErrorKey {
 ```
 
 The live wrapping (`rizer-app-runtime-live::AppRuntimeLiveError`)
-re-surfaces these three variants verbatim and adds four live-
-only variants (`Connect`, `Adapter`, `RpcTimeout`, `NodeDown`).
+re-surfaces these two variants verbatim and adds four live-only
+variants (`Connect`, `Adapter`, `RpcTimeout`, `NodeDown`).
 `From<AppRuntimeError> for AppRuntimeLiveError` lets live
 methods `?`-propagate.
 
-`RpcEncode` is theoretically reachable only when
-`Rpc::call` rejects a `creation == 0` local-caller identity,
-which the wire layer never produces (ADR 0012). The variant
-stays in the enum for type-system honesty; consumers that map
-to a coarser error type may treat it as
-`unreachable!()`-equivalent.
+The former `RpcEncode` variant is gone: `Rpc::new` is infallible
+(`LocalCaller::creation` is `NonZeroU32`; ADR 0012), so the encode
+path cannot fail.
 
 ### Behavioural guarantees
 

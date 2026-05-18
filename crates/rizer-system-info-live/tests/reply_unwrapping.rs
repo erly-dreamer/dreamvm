@@ -4,9 +4,8 @@
 //! drive-loop reentrancy and decode-error recovery live in
 //! `tests/lifecycle.rs`. What stays here:
 //!
-//! - The four live-only error variants the codec cannot exercise:
-//!   `Adapter`, `RpcTimeout`, `NodeDown`, and `RpcEncode` (the
-//!   `From<RpcEncodeError>` conversion).
+//! - The three live-only error variants the codec cannot exercise:
+//!   `Adapter`, `RpcTimeout`, and `NodeDown`.
 //! - `schedulers_online_returns_u32`: a thin convenience wrapper around
 //!   `system_info(SchedulersOnline)` -- the cast / convenience path is a
 //!   live-wrapper concern, not a codec one.
@@ -17,9 +16,6 @@
 
 use rizer_etf::{BigInt, Sign, Term};
 use rizer_otp_harness::mock::{MockAdapter, atom_term, mock_peer_info, mock_rpc};
-use rizer_rpc::{LocalCaller, Rpc};
-use rizer_symbols::NodeName;
-
 use rizer_system_info_live::{SystemInfoKey, SystemInfoLive, SystemInfoLiveError};
 
 fn build_live(replies: Vec<Term>) -> SystemInfoLive<MockAdapter> {
@@ -39,25 +35,6 @@ fn uint(n: i32) -> Term {
 // ---------------------------------------------------------------------------
 // Live-only failure paths
 // ---------------------------------------------------------------------------
-
-/// `RpcEncode`: `LocalCaller { creation: 0 }` makes `Rpc::new` return
-/// `RpcEncodeError::InvalidLocalCreation`. The `From` impl wraps it into
-/// `SystemInfoLiveError::RpcEncode`.
-#[test]
-fn rpc_encode_fires_for_creation_zero() {
-    let local_node = NodeName::parse("rizer@127.0.0.1").unwrap();
-    let local_caller = LocalCaller {
-        node: local_node,
-        creation: 0,
-    };
-    let result = Rpc::new(local_caller, false);
-    let rpc_err = result.unwrap_err();
-    let wrapped: SystemInfoLiveError = rpc_err.into();
-    assert!(
-        matches!(wrapped, SystemInfoLiveError::RpcEncode(_)),
-        "expected RpcEncode, got {wrapped:?}"
-    );
-}
 
 /// `NodeDown` fires in practice when the dist channel closes mid-call.
 /// Construct the variant directly to assert its `Display` carries the call name.

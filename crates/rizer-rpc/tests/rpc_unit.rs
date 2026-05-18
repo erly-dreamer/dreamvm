@@ -8,7 +8,7 @@
 
 use rizer_erldist::{DistEvent, DistMessage, SpawnResult};
 use rizer_etf::Term;
-use rizer_rpc::{ErpcReply, GenServerTarget, LocalCaller, Rpc, RpcEncodeError, Status};
+use rizer_rpc::{ErpcReply, GenServerTarget, LocalCaller, Rpc, SpawnNotNegotiated, Status};
 use rizer_symbols::{Atom, NodeName, Pid, Ref};
 
 // ---------------------------------------------------------------------------
@@ -16,18 +16,16 @@ use rizer_symbols::{Atom, NodeName, Pid, Ref};
 // ---------------------------------------------------------------------------
 
 fn local_caller() -> LocalCaller {
-    LocalCaller {
-        node: NodeName::parse("rizer@host").expect("valid node name"),
-        creation: 7,
-    }
+    LocalCaller::try_from_raw(NodeName::parse("rizer@host").expect("valid node name"), 7)
+        .expect("nonzero literal")
 }
 
 fn rpc() -> Rpc {
-    Rpc::new(local_caller(), false).expect("creation is non-zero")
+    Rpc::new(local_caller(), false)
 }
 
 fn rpc_with_spawn() -> Rpc {
-    Rpc::new(local_caller(), true).expect("creation is non-zero, spawn_negotiated")
+    Rpc::new(local_caller(), true)
 }
 
 fn atom(s: &str) -> Atom {
@@ -69,19 +67,6 @@ fn reply_event(target: &Pid, alias: &Ref, reply: Term) -> DistEvent {
 // ---------------------------------------------------------------------------
 // Rpc::new
 // ---------------------------------------------------------------------------
-
-#[test]
-fn new_rejects_zero_creation() {
-    let bad = LocalCaller {
-        node: NodeName::parse("rizer@host").unwrap(),
-        creation: 0,
-    };
-    let err = Rpc::new(bad, false).expect_err("creation == 0 must be rejected");
-    assert!(matches!(
-        err,
-        RpcEncodeError::InvalidLocalCreation { creation: 0 }
-    ));
-}
 
 #[test]
 fn new_synthesises_self_pid_with_local_creation() {
@@ -1013,7 +998,7 @@ fn erpc_call_requires_spawn_negotiated() {
         .erpc_call(atom("erlang"), atom("node"), vec![])
         .expect_err("erpc_call must fail without spawn_negotiated");
     assert!(
-        matches!(err, RpcEncodeError::SpawnNotNegotiated),
+        matches!(err, SpawnNotNegotiated),
         "error must be SpawnNotNegotiated, got {err:?}"
     );
 }
@@ -1298,7 +1283,7 @@ fn erpc_cast_requires_spawn_negotiated() {
     let err = r
         .erpc_cast(atom("erlang"), atom("garbage_collect"), vec![])
         .expect_err("erpc_cast must fail without spawn_negotiated");
-    assert!(matches!(err, RpcEncodeError::SpawnNotNegotiated));
+    assert!(matches!(err, SpawnNotNegotiated));
 }
 
 #[test]

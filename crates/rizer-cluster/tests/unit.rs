@@ -32,11 +32,8 @@ fn test_node() -> NodeName {
 }
 
 fn test_rpc() -> Rpc {
-    let caller = LocalCaller {
-        node: test_node(),
-        creation: 7,
-    };
-    Rpc::new(caller, false).expect("creation is non-zero")
+    let caller = LocalCaller::try_from_raw(test_node(), 7).expect("nonzero literal");
+    Rpc::new(caller, false)
 }
 
 fn atom(s: &str) -> Atom {
@@ -102,8 +99,7 @@ fn cluster_error_invalid_argument_displays() {
 
 #[test]
 fn cluster_error_encode_displays() {
-    let source = rizer_rpc::RpcEncodeError::InvalidLocalCreation { creation: 0 };
-    let err = ClusterError::Encode { source };
+    let err = ClusterError::Encode(rizer_rpc::SpawnNotNegotiated);
     let s = format!("{err}");
     assert!(s.contains("RPC encode"), "display: {s}");
 }
@@ -1111,11 +1107,10 @@ mod drive_loop_routing {
     use std::time::Duration;
 
     fn test_rpc() -> Rpc {
-        let caller = LocalCaller {
-            node: NodeName::parse("rizer@host").expect("valid node name"),
-            creation: 7,
-        };
-        Rpc::new(caller, false).expect("creation is non-zero")
+        let caller =
+            LocalCaller::try_from_raw(NodeName::parse("rizer@host").expect("valid node name"), 7)
+                .expect("nonzero literal");
+        Rpc::new(caller, false)
     }
 
     /// `Status::Unknown -> SessionError::NodeDown` routing path.
@@ -1235,11 +1230,10 @@ mod session_codec_delegation {
     use std::time::Duration;
 
     fn test_rpc() -> Rpc {
-        let caller = LocalCaller {
-            node: NodeName::parse("rizer@host").expect("valid node name"),
-            creation: 7,
-        };
-        Rpc::new(caller, false).expect("creation is non-zero")
+        let caller =
+            LocalCaller::try_from_raw(NodeName::parse("rizer@host").expect("valid node name"), 7)
+                .expect("nonzero literal");
+        Rpc::new(caller, false)
     }
 
     fn atom(s: &str) -> Atom {
@@ -1435,11 +1429,10 @@ mod session_companion_tests {
     use std::time::Duration;
 
     fn test_rpc() -> Rpc {
-        let caller = LocalCaller {
-            node: NodeName::parse("rizer@host").expect("valid node name"),
-            creation: 7,
-        };
-        Rpc::new(caller, false).expect("creation is non-zero")
+        let caller =
+            LocalCaller::try_from_raw(NodeName::parse("rizer@host").expect("valid node name"), 7)
+                .expect("nonzero literal");
+        Rpc::new(caller, false)
     }
 
     fn atom(s: &str) -> Atom {

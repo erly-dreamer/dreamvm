@@ -10,7 +10,6 @@ use std::error::Error as StdError;
 
 use rizer_erldist_blocking::DistBlockingError;
 use rizer_etf::Term;
-use rizer_rpc::RpcEncodeError;
 use rizer_sys::{SysError, TermDescription};
 
 // ---------------------------------------------------------------------------
@@ -68,11 +67,6 @@ pub enum SysLiveError {
         key: &'static str,
     },
 
-    /// Local `Rpc` state machine refused the encoding (only fires for
-    /// `creation == 0`, which the wire layer never produces; ADR 0012).
-    #[error("rpc encode failed: {0}")]
-    RpcEncode(#[source] RpcEncodeError),
-
     /// Round-trip exceeded the per-call timeout.
     #[error("rpc round-trip timed out for {call}")]
     RpcTimeout {
@@ -88,12 +82,6 @@ pub enum SysLiveError {
     },
 }
 
-impl From<RpcEncodeError> for SysLiveError {
-    fn from(e: RpcEncodeError) -> Self {
-        SysLiveError::RpcEncode(e)
-    }
-}
-
 impl From<SysError> for SysLiveError {
     fn from(e: SysError) -> Self {
         match e {
@@ -103,7 +91,6 @@ impl From<SysError> for SysLiveError {
             SysError::MissingStatisticsKey { call, key } => {
                 Self::MissingStatisticsKey { call, key }
             }
-            SysError::RpcEncode(e) => Self::RpcEncode(e),
         }
     }
 }
@@ -201,13 +188,6 @@ mod tests {
             ),
             "expected MissingStatisticsKey(reductions), got {live_err:?}"
         );
-    }
-
-    #[test]
-    fn rpc_encode_from_impl() {
-        let inner = RpcEncodeError::InvalidLocalCreation { creation: 0 };
-        let err = SysLiveError::from(inner);
-        assert!(matches!(err, SysLiveError::RpcEncode(_)));
     }
 
     #[test]

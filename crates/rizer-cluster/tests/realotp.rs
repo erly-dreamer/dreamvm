@@ -129,11 +129,8 @@ fn cluster_verbs_against_real_otp() {
         Err(e) => panic!("connect failed: {e}"),
     };
 
-    let local_caller = LocalCaller {
-        node: local_node,
-        creation: 1,
-    };
-    let mut rpc = Rpc::new(local_caller, false).expect("Rpc::new");
+    let local_caller = LocalCaller::try_from_raw(local_node, 1).expect("nonzero literal");
+    let mut rpc = Rpc::new(local_caller, false);
     let timeout = Duration::from_secs(5);
     let mut session = Session::new(&mut rpc, &mut conn);
 
@@ -315,11 +312,9 @@ fn codec_delegated_session_verbs_against_real_otp() {
             Duration::from_secs(10),
             |local, peer, cookie, opts| {
                 let conn = connect(local, peer, cookie, opts).ok()?;
-                let local_caller = LocalCaller {
-                    node: local.node_name.clone(),
-                    creation: 1,
-                };
-                let rpc = Rpc::new(local_caller, false).ok()?;
+                let local_caller =
+                    LocalCaller::try_from_raw(local.node_name.clone(), 1).expect("nonzero literal");
+                let rpc = Rpc::new(local_caller, false);
                 Some((conn, rpc))
             },
             |(conn, rpc)| {
@@ -398,11 +393,9 @@ fn ets_first_keys_against_real_otp_with_companion() {
             Duration::from_secs(10),
             |local, peer, cookie, opts| {
                 let conn = connect(local, peer, cookie, opts).ok()?;
-                let local_caller = LocalCaller {
-                    node: local.node_name.clone(),
-                    creation: 1,
-                };
-                let rpc = Rpc::new(local_caller, false).ok()?;
+                let local_caller =
+                    LocalCaller::try_from_raw(local.node_name.clone(), 1).expect("nonzero literal");
+                let rpc = Rpc::new(local_caller, false);
                 Some((conn, rpc))
             },
             |(conn, rpc)| {

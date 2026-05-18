@@ -120,9 +120,9 @@ on which constructor was used.
 
 ### Entry points
 
-- `pub fn Rpc::new(local: LocalCaller, spawn_negotiated: bool) -> Result<Rpc, RpcEncodeError>`
+- `pub fn Rpc::new(local: LocalCaller, spawn_negotiated: bool) -> Rpc`
   -- builds a state machine with a synthesised local caller
-  identity (the **standalone** constructor per ADR 0022). `LocalCaller { node: NodeName, creation: u32 }` is
+  identity (the **standalone** constructor per ADR 0022). `LocalCaller { node: NodeName, creation: NonZeroU32 }` is
   what we claim on the wire as the originator pid; both fields
   must match the values negotiated by the underlying
   `Handshake`. The state machine generates fresh pids and
@@ -131,21 +131,32 @@ on which constructor was used.
   underlying `Connection` negotiated `DFLAG_SPAWN` (check
   `connection.negotiated_flags().contains(DFlag::Spawn)`); the
   erpc entry points fail-fast with `SpawnNotNegotiated` when
-  the flag was not present. The `Result` surfaces
-  `RpcEncodeError::InvalidLocalCreation` if `creation == 0`.
-  RPC over distribution requires the EPMD-assigned creation
-  so the remote `gen_server`'s reply path can find the calling
-  process; `creation == 0` is the pre-distribution / local-
-  encoding marker (ADR 0012) and is not a deliverable
-  distribution identity. In normal usage `creation` comes
-  from the handshake's negotiated value, so the `Result` is
-  always `Ok`.
+  the flag was not present. Infallible: `LocalCaller::creation`
+  is `NonZeroU32`, so the non-zero contract is enforced at the
+  type level. RPC over distribution requires the EPMD-assigned
+  creation so the remote `gen_server`'s reply path can find the
+  calling process; `creation == 0` is the pre-distribution /
+  local-encoding marker (ADR 0012) and is not a deliverable
+  distribution identity; `TryFrom<&HandshakeIdentity>` rejects
+  zero-creation at the `LocalCaller` construction boundary.
+- `pub fn TryFrom<&HandshakeIdentity> for LocalCaller` -- the
+  canonical way to produce a `LocalCaller` from a completed
+  handshake. Returns `Err(ZeroCreation)` if the
+  `HandshakeIdentity`'s creation field is zero; succeeds
+  otherwise. The enforcement is in the caller's contract with
+  `connect()`, not in `HandshakeIdentity::new` itself
+  (which does not enforce non-zero; `rizer-erldist` trusts the
+  caller per its scope doc).
+- `pub struct ZeroCreation` -- error returned by
+  `TryFrom<&HandshakeIdentity> for LocalCaller` when
+  `HandshakeIdentity::creation() == 0`. Unit struct; implements
+  `Display` and `std::error::Error`.
 - `pub fn Rpc::self_pid(&self) -> &Pid` -- exposes the
   synthesised local pid the state machine claims on the wire.
   Useful for diagnostic logging and for tests that need to
   verify which pid will appear in outbound envelopes; not
   required for normal call/cast/poll flow.
-- `pub fn Rpc::with_node(node: &Node, spawn_negotiated: bool) -> Result<(Rpc, Pid), RpcEncodeError>`
+- `pub fn Rpc::with_node(node: &Node, spawn_negotiated: bool) -> (Rpc, Pid)`
   -- builds a state machine bound to a real local pid borrowed
   from the supplied `Node`'s `ProcessRegistry` (the **Node-bound**
   constructor per ADR 0022). Returns the configured `Rpc` plus
@@ -250,13 +261,13 @@ on which constructor was used.
                           Request} }`
   - Returns `(PendingId, DistMessage)` and is polled the same
     way as `call`.
-- `pub fn Rpc::erpc_call(&mut self, module: Atom, function: Atom, args: Vec<Term>) -> Result<(PendingId, DistMessage), RpcEncodeError>`
+- `pub fn Rpc::erpc_call(&mut self, module: Atom, function: Atom, args: Vec<Term>) -> Result<(PendingId, DistMessage), SpawnNotNegotiated>`
   -- erpc-style call. Routes via `DistMessage::SpawnRequest`
   instead of the legacy rex gen_server. Lower latency on the
   happy path and surfaces guaranteed process-creation
   notification via `SpawnReply`. Requires the underlying
   connection to have negotiated `DFLAG_SPAWN` at handshake;
-  otherwise returns `RpcEncodeError::SpawnNotNegotiated`.
+  otherwise returns `Err(SpawnNotNegotiated)`.
 
   OTP's source-level `erpc:call/4` invokes
   `spawn_request(N, ?MODULE, execute_call, [Res, M, F, A],
@@ -294,13 +305,13 @@ on which constructor was used.
     created); rizer resolves directly to Ready with the
     failure term. A peer-down `noconnection` arrives via the
     monitor path as `ErpcReply::Down`.
-- `pub fn Rpc::erpc_call_with_options(&mut self, module: Atom, function: Atom, args: Vec<Term>, options: &ErpcOptions) -> Result<(PendingId, DistMessage), RpcEncodeError>`
+- `pub fn Rpc::erpc_call_with_options(&mut self, module: Atom, function: Atom, args: Vec<Term>, options: &ErpcOptions) -> Result<(PendingId, DistMessage), SpawnNotNegotiated>`
   -- as `erpc_call`, with caller-supplied `ErpcOptions` populating
   the `group_leader`, link / monitor flags, priority, and
   max-heap-size options on the `SpawnRequest`. `timeout_hint` is
   recorded for observability only; the sans-io state machine has
   no clock, and the adapter remains the timeout authority.
-- `pub fn Rpc::erpc_cast(&mut self, module: Atom, function: Atom, args: Vec<Term>) -> Result<DistMessage, RpcEncodeError>`
+- `pub fn Rpc::erpc_cast(&mut self, module: Atom, function: Atom, args: Vec<Term>) -> Result<DistMessage, SpawnNotNegotiated>`
   -- fire-and-forget erpc variant. Same `SpawnRequest` envelope
   with an empty options list on the wire. OTP's source-level
   `erpc:cast/4` invokes `spawn_request` with `[{reply, no}]`
@@ -392,14 +403,17 @@ on which constructor was used.
 
 ### Identity types
 
-- `LocalCaller { node: NodeName, creation: u32 }` -- the local
-  identity the state machine claims on the wire. `node` and
-  `creation` must match what the underlying handshake
+- `LocalCaller { node: NodeName, creation: NonZeroU32 }` -- the
+  local identity the state machine claims on the wire. `node`
+  and `creation` must match what the underlying handshake
   negotiated (`HandshakeIdentity::node_name` and
   `HandshakeEvent::HandshakeComplete::peer.creation`'s
   *acceptor-side* counterpart -- the local creation, surfaced
   via a future `Handshake::local_identity()` accessor or
-  stored by the consumer alongside the `Connection`).
+  stored by the consumer alongside the `Connection`). The
+  `NonZeroU32` field enforces the non-zero contract at the
+  type level; use `TryFrom<&HandshakeIdentity> for LocalCaller`
+  to construct from a completed handshake.
 - `Atom`, `Pid`, `Reference`, `Term` from `rizer-symbols` and
   `rizer-etf`. The state machine constructs `Pid` and
   `Reference` values internally (one Pid per `Rpc`; one
@@ -448,7 +462,7 @@ on which constructor was used.
 Rpc {
     self_pid: Pid,               // synthesised once per Rpc from LocalCaller
     self_node_atom: Atom,        // derived from LocalCaller::node
-    self_creation: u32,          // mirrored from LocalCaller::creation
+    self_creation: NonZeroU32,   // mirrored from LocalCaller::creation
     spawn_negotiated: bool,      // DFLAG_SPAWN from handshake
     next_alias_counter: u64,     // monotonic; feeds Reference id+serial
     next_pending_id: u64,
@@ -538,15 +552,14 @@ No generic `RpcError` is introduced at this layer; the typed
 errors live one tier down (`rizer_erldist::DistError` for wire
 problems) and one tier up (the adapter's timeout / nodedown
 handling). The state machine produces `Pending`-or-`Ready`
-plus a small set of internal validation failures that surface
-as `Result<(PendingId, DistMessage), RpcEncodeError>` on the
-encode path: `RpcEncodeError` covers "couldn't synthesise a
-valid Pid / Reference" (a programmer error if `creation == 0`
-slipped past `LocalCaller::new`) and `SpawnNotNegotiated` (the
-erpc entry points fail-fast when the underlying handshake did
-not include `DFLAG_SPAWN`; the legacy `call` / `block_call`
-paths are unaffected and remain interoperable with peers that
-lack the flag).
+plus a single validation failure that surfaces on the encode
+path: the erpc entry points return `Err(SpawnNotNegotiated)`
+when the underlying handshake did not include `DFLAG_SPAWN`;
+the legacy `call` / `block_call` paths are unaffected and
+remain interoperable with peers that lack the flag. `Rpc::new`
+is infallible because `LocalCaller::creation` is `NonZeroU32`;
+the non-zero contract is enforced at the `LocalCaller`
+construction boundary via `TryFrom<&HandshakeIdentity>`.
 
 ### Cross-references
 
@@ -820,7 +833,7 @@ lack the flag).
   `Ready(ErpcReply::Down(noconnection))` on a `MonitorPExit`
   whose reason is the raw atom `noconnection`. Negative test:
   calling `erpc_call` on an `Rpc` whose `spawn_negotiated`
-  flag is false returns `RpcEncodeError::SpawnNotNegotiated`.
+  flag is false returns `Err(SpawnNotNegotiated)`.
   Oracle scenario captures a round-trip `erpc:call` against
   the probe.
 - `erpc_call_with_options`: signature lands, unit tests confirm
@@ -902,8 +915,10 @@ lack the flag).
   future option). Cancellation: cancel a pending mid-flight,
   feed a matching reply, assert it is dropped and subsequent
   `poll(id)` returns `Unknown`.
-- **Per-error unit tests.** One test per `RpcEncodeError`
-  variant.
+- **Per-error unit tests.** One test per error type:
+  `ZeroCreation` (rejected by `TryFrom<&HandshakeIdentity>`)
+  and `SpawnNotNegotiated` (erpc entry points on a non-spawn
+  connection).
 - **Captured-bytes real fixtures.** Folded into the
   differential oracle below.
 - **Differential oracle (ADR 0008).** `tests/rpc_oracle.rs`

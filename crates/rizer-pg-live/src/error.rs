@@ -11,7 +11,6 @@ use std::error::Error as StdError;
 use rizer_erldist_blocking::DistBlockingError;
 use rizer_etf::Term;
 use rizer_pg::{PgError, TermDescription};
-use rizer_rpc::RpcEncodeError;
 
 // ---------------------------------------------------------------------------
 // PgLiveError
@@ -50,11 +49,6 @@ pub enum PgLiveError {
         got: TermDescription,
     },
 
-    /// Local `Rpc` state machine refused the encoding (only fires for
-    /// `creation == 0`, which the wire layer never produces; ADR 0012).
-    #[error("rpc encode failed: {0}")]
-    RpcEncode(#[source] RpcEncodeError),
-
     /// Round-trip exceeded the per-call timeout.
     #[error("rpc round-trip timed out for {call}")]
     RpcTimeout {
@@ -70,18 +64,11 @@ pub enum PgLiveError {
     },
 }
 
-impl From<RpcEncodeError> for PgLiveError {
-    fn from(e: RpcEncodeError) -> Self {
-        PgLiveError::RpcEncode(e)
-    }
-}
-
 impl From<PgError> for PgLiveError {
     fn from(e: PgError) -> Self {
         match e {
             PgError::UnexpectedReply { call, term } => Self::UnexpectedReply { call, term },
             PgError::DecodeMember { call, got } => Self::DecodeMember { call, got },
-            PgError::RpcEncode(e) => Self::RpcEncode(e),
         }
     }
 }
@@ -154,13 +141,6 @@ mod tests {
             }
             other => panic!("expected DecodeMember, got {other:?}"),
         }
-    }
-
-    #[test]
-    fn rpc_encode_from_impl() {
-        let inner = RpcEncodeError::InvalidLocalCreation { creation: 0 };
-        let err = PgLiveError::from(inner);
-        assert!(matches!(err, PgLiveError::RpcEncode(_)));
     }
 
     #[test]

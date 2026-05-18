@@ -5,7 +5,7 @@ use std::error::Error as StdError;
 use rizer_erldist_blocking::DistBlockingError;
 use rizer_etf::Term;
 use rizer_instrument::InstrumentError;
-use rizer_rpc::RpcEncodeError;
+use rizer_rpc::SpawnNotNegotiated;
 
 /// Errors returned by [`InstrumentLive`](crate::InstrumentLive).
 #[derive(Debug, thiserror::Error)]
@@ -59,10 +59,10 @@ pub enum InstrumentLiveError {
         source: InstrumentError,
     },
 
-    /// Local `Rpc` state machine refused the encoding (only fires for
-    /// `creation == 0`, which the wire layer never produces).
+    /// Spawn was not negotiated for this connection but an erpc call
+    /// was attempted (ADR 0012).
     #[error("rpc encode failed: {0}")]
-    RpcEncode(#[source] RpcEncodeError),
+    SpawnNotNegotiated(#[source] SpawnNotNegotiated),
 
     /// Round-trip exceeded the per-call timeout.
     #[error("rpc round-trip timed out for {call}")]
@@ -79,9 +79,9 @@ pub enum InstrumentLiveError {
     },
 }
 
-impl From<RpcEncodeError> for InstrumentLiveError {
-    fn from(e: RpcEncodeError) -> Self {
-        InstrumentLiveError::RpcEncode(e)
+impl From<SpawnNotNegotiated> for InstrumentLiveError {
+    fn from(e: SpawnNotNegotiated) -> Self {
+        InstrumentLiveError::SpawnNotNegotiated(e)
     }
 }
 
@@ -124,10 +124,9 @@ mod tests {
     }
 
     #[test]
-    fn rpc_encode_from_impl() {
-        let inner = RpcEncodeError::InvalidLocalCreation { creation: 0 };
-        let err = InstrumentLiveError::from(inner);
-        assert!(matches!(err, InstrumentLiveError::RpcEncode(_)));
+    fn spawn_not_negotiated_from_impl() {
+        let err = InstrumentLiveError::from(SpawnNotNegotiated);
+        assert!(matches!(err, InstrumentLiveError::SpawnNotNegotiated(_)));
     }
 
     #[test]

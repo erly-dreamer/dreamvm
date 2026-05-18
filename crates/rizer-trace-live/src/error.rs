@@ -6,7 +6,7 @@ use std::error::Error as StdError;
 
 use rizer_erldist_blocking::DistBlockingError;
 use rizer_etf::Term;
-use rizer_rpc::RpcEncodeError;
+use rizer_rpc::SpawnNotNegotiated;
 use rizer_tracer_client::TracerError;
 
 /// Errors returned by [`TraceLive`](crate::TraceLive) and
@@ -55,10 +55,10 @@ pub enum TraceLiveError {
     /// `Limits` configuration).
     #[error("invalid recipe: {0}")]
     InvalidRecipe(&'static str),
-    /// Local RPC state-machine refused the encoding (only fires for
-    /// `creation == 0`, which the wire layer never produces).
+    /// Spawn was not negotiated for this connection but an erpc call
+    /// was attempted (ADR 0012).
     #[error("rpc encode failed: {0}")]
-    RpcEncode(#[source] RpcEncodeError),
+    SpawnNotNegotiated(#[source] SpawnNotNegotiated),
     /// The remote node closed the dist connection or the alias-reply
     /// was never seen, so the RPC can no longer be matched.
     #[error("rpc round-trip timed out for {call}")]
@@ -75,8 +75,8 @@ pub enum TraceLiveError {
     },
 }
 
-impl From<RpcEncodeError> for TraceLiveError {
-    fn from(e: RpcEncodeError) -> Self {
-        TraceLiveError::RpcEncode(e)
+impl From<SpawnNotNegotiated> for TraceLiveError {
+    fn from(e: SpawnNotNegotiated) -> Self {
+        TraceLiveError::SpawnNotNegotiated(e)
     }
 }

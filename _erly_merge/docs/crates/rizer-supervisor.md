@@ -162,12 +162,11 @@ pub enum SupervisorError {
     UnexpectedReply { call: &'static str, term: Box<Term> },
     DecodeChild     { call: &'static str, got: TermDescription },
     MissingCountKey { call: &'static str, key: &'static str },
-    RpcEncode(RpcEncodeError),
 }
 ```
 
 The live wrapping (`rizer-supervisor-live::SupervisorLiveError`) re-surfaces
-all four variants verbatim and adds four live-only variants (`Connect`,
+all three variants verbatim and adds four live-only variants (`Connect`,
 `Adapter`, `RpcTimeout`, `NodeDown`). `From<SupervisorError>` lets live
 methods `?`-propagate.
 
@@ -175,9 +174,9 @@ methods `?`-propagate.
 crate; it carries a lightweight shape description for error messages
 without cloning sub-trees.
 
-`RpcEncode` is theoretically reachable only when `Rpc::call` rejects a
-`creation == 0` local-caller identity, which the wire layer never produces
-(ADR 0012). Stays in the enum for type-system honesty.
+The former `RpcEncode` variant is gone: `Rpc::new` is infallible
+(`LocalCaller::creation` is `NonZeroU32`; ADR 0012), so the encode path
+cannot fail.
 
 ### Behavioural guarantees
 

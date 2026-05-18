@@ -7,7 +7,6 @@
 //! `From<PgError>`.
 
 use rizer_etf::Term;
-use rizer_rpc::RpcEncodeError;
 
 pub use rizer_etf::TermDescription;
 pub(crate) use rizer_etf::describe_term;
@@ -18,9 +17,8 @@ pub(crate) use rizer_etf::describe_term;
 
 /// Errors returned by the sans-io codec for the `pg` BIF family.
 ///
-/// Covers the three failure modes that surface without I/O:
-/// decoder-shape mismatches (`UnexpectedReply`, `DecodeMember`) and the
-/// encode-side `RpcEncode` from the local `Rpc` state machine. The
+/// Covers the failure modes that surface without I/O:
+/// decoder-shape mismatches (`UnexpectedReply`, `DecodeMember`). The
 /// live-drive-loop failures (Connect, Adapter, RpcTimeout, NodeDown)
 /// live in `rizer_pg_live::PgLiveError`, which wraps this type.
 #[derive(Debug, thiserror::Error)]
@@ -46,17 +44,6 @@ pub enum PgError {
         /// Description of the unexpected element shape.
         got: TermDescription,
     },
-
-    /// Local `Rpc` state machine refused the encoding (only fires for
-    /// `creation == 0`, which the wire layer never produces; ADR 0012).
-    #[error("rpc encode failed: {0}")]
-    RpcEncode(#[source] RpcEncodeError),
-}
-
-impl From<RpcEncodeError> for PgError {
-    fn from(e: RpcEncodeError) -> Self {
-        PgError::RpcEncode(e)
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -91,13 +78,6 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("pg:get_members"), "{msg}");
         assert!(msg.contains("not_a_pid"), "{msg}");
-    }
-
-    #[test]
-    fn rpc_encode_from_impl() {
-        let inner = RpcEncodeError::InvalidLocalCreation { creation: 0 };
-        let err = PgError::from(inner);
-        assert!(matches!(err, PgError::RpcEncode(_)));
     }
 
     #[test]

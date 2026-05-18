@@ -465,7 +465,7 @@ crate's scope doc.
 ```text
 pub enum ClusterError {
     InvalidArgument { reason: &'static str },
-    Encode { source: rizer_rpc::RpcEncodeError },
+    Encode(rizer_rpc::SpawnNotNegotiated),
     /// `rizer_companion` (or a future companion module) is not
     /// on the peer's code path. `module` carries the absent
     /// module atom (currently always `rizer_companion`).

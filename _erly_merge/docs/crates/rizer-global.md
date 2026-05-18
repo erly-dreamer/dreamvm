@@ -91,25 +91,23 @@ consumer that wants the discrimination yet.
 ```text
 pub enum GlobalError {
     UnexpectedReply { call: &'static str, term: Box<Term> },
-    RpcEncode(RpcEncodeError),
 }
 ```
 
 The live wrapping (`rizer-global-live::GlobalLiveError`)
-re-surfaces these two variants verbatim and adds four
-live-only variants (`Connect`, `Adapter`, `RpcTimeout`,
-`NodeDown`). `From<GlobalError> for GlobalLiveError` lets live
-methods `?`-propagate.
+re-surfaces this variant verbatim and adds four live-only
+variants (`Connect`, `Adapter`, `RpcTimeout`, `NodeDown`).
+`From<GlobalError> for GlobalLiveError` lets live methods
+`?`-propagate.
 
 `UnexpectedReply` fires when the reply is neither a list (for
 `registered_names`) nor a `pid()` / `undefined` (for
 `whereis_name`). The full term is preserved in the error so
 consumers can diagnose without re-issuing the call.
 
-`RpcEncode` is theoretically reachable only when `Rpc::call`
-rejects a `creation == 0` local-caller identity, which the
-wire layer never produces (ADR 0012). Stays in the enum for
-type-system honesty.
+The former `RpcEncode` variant is gone: `Rpc::new` is
+infallible (`LocalCaller::creation` is `NonZeroU32`; ADR 0012),
+so the encode path cannot fail.
 
 The earlier draft of this doc also listed a `DecodePid`
 variant carrying a `TermDescription`. That variant was

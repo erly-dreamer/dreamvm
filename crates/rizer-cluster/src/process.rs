@@ -199,8 +199,7 @@ pub fn info(
     let requested = keys.0.clone();
     let (id, msg) = rpc.call(env.module, env.function, env.args);
     let parser = ReplyParser::new(move |t| {
-        parse_process_info_reply(t, label, &requested)
-            .map_err(|e| reply_parse_error_from_process_info(e, label))
+        parse_process_info_reply(t, label, &requested).map_err(reply_parse_error_from_process_info)
     });
     Ok((id, msg, parser))
 }
@@ -275,10 +274,7 @@ pub fn is_alive(
 
 /// Map `rizer-process-info`'s sans-io codec error onto cluster's
 /// `ReplyParseError`. Mirrors the shape used by `cluster::app`.
-fn reply_parse_error_from_process_info(
-    err: ProcessInfoError,
-    fallback_label: &'static str,
-) -> ReplyParseError {
+fn reply_parse_error_from_process_info(err: ProcessInfoError) -> ReplyParseError {
     use crate::error::TermDescription as Cluster;
     use rizer_process_info::TermDescription as SrcTd;
 
@@ -305,9 +301,6 @@ fn reply_parse_error_from_process_info(
             context: call,
             got: map_td(got),
         },
-        ProcessInfoError::RpcEncode(e) => unreachable!(
-            "{fallback_label}: codec rpc-encode error (creation=0 never produced): {e}"
-        ),
     }
 }
 

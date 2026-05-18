@@ -7,7 +7,6 @@
 //! `From<NetKernelError>`.
 
 use rizer_etf::Term;
-use rizer_rpc::RpcEncodeError;
 
 pub use rizer_etf::TermDescription;
 
@@ -19,8 +18,7 @@ pub use rizer_etf::TermDescription;
 ///
 /// Covers the failure modes that surface without I/O: decoder-shape
 /// mismatches (`UnexpectedReply`), missing required map keys
-/// (`MissingStateKey`), unknown enum discriminants (`DecodeState`), and
-/// the encode-side `RpcEncode` from the local `Rpc` state machine.
+/// (`MissingStateKey`), and unknown enum discriminants (`DecodeState`).
 /// The live-drive-loop failures (Connect, Adapter, RpcTimeout, NodeDown)
 /// live in `rizer_net_kernel_live::NetKernelLiveError`, which wraps this
 /// type.
@@ -62,17 +60,6 @@ pub enum NetKernelError {
         /// A description of the offending term.
         got: TermDescription,
     },
-
-    /// Local `Rpc` state machine refused the encoding (only fires for
-    /// `creation == 0`, which the wire layer never produces; ADR 0012).
-    #[error("rpc encode failed: {0}")]
-    RpcEncode(#[source] RpcEncodeError),
-}
-
-impl From<RpcEncodeError> for NetKernelError {
-    fn from(e: RpcEncodeError) -> Self {
-        NetKernelError::RpcEncode(e)
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -119,13 +106,6 @@ mod tests {
     }
 
     #[test]
-    fn rpc_encode_from_impl() {
-        let inner = RpcEncodeError::InvalidLocalCreation { creation: 0 };
-        let err = NetKernelError::from(inner);
-        assert!(matches!(err, NetKernelError::RpcEncode(_)));
-    }
-
-    #[test]
     fn term_description_from_map() {
         let t = Term::Map(vec![]);
         let desc = rizer_etf::describe_term(&t);
@@ -141,10 +121,11 @@ mod tests {
         let b = a.clone();
         assert_eq!(a, b);
 
-        let c = NetKernelError::RpcEncode(RpcEncodeError::SpawnNotNegotiated);
-        let d = c.clone();
-        assert_eq!(c, d);
-
+        let c = NetKernelError::DecodeState {
+            call: "net_kernel:get_state",
+            field: "started",
+            got: rizer_etf::describe_term(&Term::SmallInteger(1)),
+        };
         assert_ne!(a, c);
     }
 }

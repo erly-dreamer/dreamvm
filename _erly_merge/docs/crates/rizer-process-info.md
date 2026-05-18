@@ -148,7 +148,6 @@ pub enum ProcessInfoError {
         item: Item,
         got: TermDescription,
     },
-    RpcEncode(RpcEncodeError),
 }
 
 pub enum TermDescription {
@@ -158,14 +157,12 @@ pub enum TermDescription {
 ```
 
 The live wrapping (`rizer-process-info-live::
-ProcessInfoLiveError`) re-surfaces these three variants and
+ProcessInfoLiveError`) re-surfaces these two variants and
 adds four live-only variants (`Connect`, `Adapter`,
 `RpcTimeout`, `NodeDown`); `From<ProcessInfoError>` lets live
-methods `?`-propagate. The `RpcEncode` variant is theoretically
-reachable only for `creation == 0` local-caller identities
-which the wire layer never produces (ADR 0012); consumers that
-map to a coarser error type may treat it as
-`unreachable!()`-equivalent.
+methods `?`-propagate. The former `RpcEncode` variant is gone:
+`Rpc::new` is infallible (ADR 0012; `LocalCaller::creation` is
+`NonZeroU32`), so the encode path cannot fail.
 
 ### Behavioural guarantees
 

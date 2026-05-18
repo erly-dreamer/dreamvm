@@ -74,11 +74,9 @@ fn connect_to_fixture(fixture: &OtpFixture, local_short_name: &str) -> (DistConn
             Duration::from_secs(10),
             |local, peer, cookie, opts| {
                 let conn = rizer_erldist_blocking::connect(local, peer, cookie, opts).ok()?;
-                let local_caller = LocalCaller {
-                    node: local.node_name.clone(),
-                    creation: 1,
-                };
-                let rpc = Rpc::new(local_caller, false).ok()?;
+                let local_caller =
+                    LocalCaller::try_from_raw(local.node_name.clone(), 1).expect("nonzero literal");
+                let rpc = Rpc::new(local_caller, false);
                 Some((conn, rpc))
             },
             |(conn, rpc)| {

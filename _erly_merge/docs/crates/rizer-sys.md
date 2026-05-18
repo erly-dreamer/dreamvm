@@ -258,12 +258,11 @@ pub enum SysError {
     DecodeStatus    { call: &'static str, got: TermDescription },
     DecodeStatistics { call: &'static str, got: TermDescription },
     MissingStatisticsKey { call: &'static str, key: &'static str },
-    RpcEncode(RpcEncodeError),
 }
 ```
 
 The live wrapping (`rizer-sys-live::SysLiveError`) re-surfaces all
-five variants verbatim and adds four live-only variants
+four variants verbatim and adds four live-only variants
 (`Connect`, `Adapter`, `RpcTimeout`, `NodeDown`).
 `From<SysError>` lets live methods `?`-propagate.
 
@@ -271,10 +270,9 @@ five variants verbatim and adds four live-only variants
 this crate; it carries a lightweight shape description for error
 messages without cloning sub-trees.
 
-`RpcEncode` is theoretically reachable only when `Rpc::call`
-rejects a `creation == 0` local-caller identity, which the wire
-layer never produces (ADR 0012). Stays in the enum for type-system
-honesty.
+The former `RpcEncode` variant is gone: `Rpc::new` is infallible
+(`LocalCaller::creation` is `NonZeroU32`; ADR 0012), so the encode
+path cannot fail.
 
 ### Behavioural guarantees
 

@@ -13,7 +13,7 @@ use std::error::Error as StdError;
 use rizer_app_runtime::{AppRuntimeError, ErrorKey, TermDescription};
 use rizer_erldist_blocking::DistBlockingError;
 use rizer_etf::Term;
-use rizer_rpc::RpcEncodeError;
+use rizer_rpc::SpawnNotNegotiated;
 
 // ---------------------------------------------------------------------------
 // AppRuntimeLiveError
@@ -55,10 +55,11 @@ pub enum AppRuntimeLiveError {
         got: TermDescription,
     },
 
-    /// Local `Rpc` state machine refused the encoding (only fires for
-    /// `creation == 0`, which the wire layer never produces).
+    /// Spawn was not negotiated for this connection but an erpc call
+    /// was attempted. The wire layer never triggers this for standard
+    /// RPC calls (ADR 0012).
     #[error("rpc encode failed: {0}")]
-    RpcEncode(#[source] RpcEncodeError),
+    SpawnNotNegotiated(#[source] SpawnNotNegotiated),
 
     /// Round-trip exceeded the per-call timeout.
     #[error("rpc round-trip timed out for {call}")]
@@ -75,9 +76,9 @@ pub enum AppRuntimeLiveError {
     },
 }
 
-impl From<RpcEncodeError> for AppRuntimeLiveError {
-    fn from(e: RpcEncodeError) -> Self {
-        AppRuntimeLiveError::RpcEncode(e)
+impl From<SpawnNotNegotiated> for AppRuntimeLiveError {
+    fn from(e: SpawnNotNegotiated) -> Self {
+        AppRuntimeLiveError::SpawnNotNegotiated(e)
     }
 }
 
@@ -86,7 +87,6 @@ impl From<AppRuntimeError> for AppRuntimeLiveError {
         match e {
             AppRuntimeError::UnexpectedReply { call, term } => Self::UnexpectedReply { call, term },
             AppRuntimeError::DecodeKey { call, key, got } => Self::DecodeKey { call, key, got },
-            AppRuntimeError::RpcEncode(e) => Self::RpcEncode(e),
         }
     }
 }
@@ -148,9 +148,8 @@ mod tests {
     }
 
     #[test]
-    fn rpc_encode_from_impl() {
-        let inner = RpcEncodeError::InvalidLocalCreation { creation: 0 };
-        let err = AppRuntimeLiveError::from(inner);
-        assert!(matches!(err, AppRuntimeLiveError::RpcEncode(_)));
+    fn spawn_not_negotiated_from_impl() {
+        let err = AppRuntimeLiveError::from(SpawnNotNegotiated);
+        assert!(matches!(err, AppRuntimeLiveError::SpawnNotNegotiated(_)));
     }
 }

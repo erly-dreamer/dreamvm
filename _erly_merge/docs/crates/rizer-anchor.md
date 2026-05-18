@@ -224,7 +224,7 @@ pub enum AnchorError<E> {
     Adapter(E),
     /// Argument-encoding failure when building the
     /// install / update / ping / cleanup RPC.
-    Encode(rizer_rpc::RpcEncodeError),
+    SpawnNotNegotiated(rizer_rpc::SpawnNotNegotiated),
     /// Reply term did not match any expected shape.
     UnexpectedReply {
         context: &'static str,

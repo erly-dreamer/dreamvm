@@ -8,7 +8,6 @@
 //! type via `From<PersistentTermError>`.
 
 use rizer_etf::Term;
-use rizer_rpc::RpcEncodeError;
 
 pub use rizer_etf::TermDescription;
 
@@ -19,10 +18,9 @@ pub use rizer_etf::TermDescription;
 /// Errors returned by the sans-io codec for the `persistent_term` BIF family.
 ///
 /// Covers the failure modes that surface without I/O: decoder-shape
-/// mismatches (`UnexpectedReply`), missing required info keys
-/// (`MissingInfoKey`), and the encode-side `RpcEncode` from the local `Rpc`
-/// state machine. The live-drive-loop failures (Connect, Adapter, RpcTimeout,
-/// NodeDown) live in
+/// mismatches (`UnexpectedReply`) and missing required info keys
+/// (`MissingInfoKey`). The live-drive-loop failures (Connect, Adapter,
+/// RpcTimeout, NodeDown) live in
 /// `rizer_persistent_term_live::PersistentTermLiveError`, which wraps this
 /// type.
 #[derive(Debug, thiserror::Error)]
@@ -51,17 +49,6 @@ pub enum PersistentTermError {
         /// The key name that was absent.
         key: &'static str,
     },
-
-    /// Local `Rpc` state machine refused the encoding (only fires for
-    /// `creation == 0`, which the wire layer never produces; ADR 0012).
-    #[error("rpc encode failed: {0}")]
-    RpcEncode(#[source] RpcEncodeError),
-}
-
-impl From<RpcEncodeError> for PersistentTermError {
-    fn from(e: RpcEncodeError) -> Self {
-        PersistentTermError::RpcEncode(e)
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -92,12 +79,5 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("count"), "{msg}");
         assert!(msg.contains("persistent_term:info"), "{msg}");
-    }
-
-    #[test]
-    fn rpc_encode_from_impl() {
-        let inner = RpcEncodeError::InvalidLocalCreation { creation: 0 };
-        let err = PersistentTermError::from(inner);
-        assert!(matches!(err, PersistentTermError::RpcEncode(_)));
     }
 }

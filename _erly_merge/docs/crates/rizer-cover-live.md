@@ -356,8 +356,9 @@ pub enum CoverLiveError {
     AnchorRequired { reason: &'static str },
     /// Adapter-level transport failure.
     Adapter(String),
-    /// RPC argument-encoding failure.
-    Encode(rizer_rpc::RpcEncodeError),
+    /// The underlying connection did not negotiate `DFLAG_SPAWN`
+    /// (erpc methods require it).
+    SpawnNotNegotiated(rizer_rpc::SpawnNotNegotiated),
     /// Reply term did not match any expected shape for the
     /// driven BIF or cover RPC.
     UnexpectedReply {

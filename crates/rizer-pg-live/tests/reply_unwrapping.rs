@@ -7,9 +7,8 @@
 //! `tests/lifecycle.rs`. What stays here:
 //!
 //! - Happy-path "reply through drive loop" sanity tests for each BIF.
-//! - Three of the four live-only error variants the codec cannot exercise:
-//!   `Adapter`, `RpcTimeout`, and `RpcEncode` (adapter failures and the
-//!   `From<RpcEncodeError>` conversion). The `NodeDown` display-only test is
+//! - Two of the live-only error variants the codec cannot exercise:
+//!   `Adapter` and `RpcTimeout`. The `NodeDown` display-only test is
 //!   also here; the behavioral `NodeDown` lifecycle test (channel close after
 //!   send) lives in `tests/lifecycle.rs`.
 
@@ -17,8 +16,7 @@ use rizer_etf::Term;
 use rizer_otp_harness::mock::{
     MockAdapter, atom, atom_term, mock_peer_info, mock_rpc, proper_list,
 };
-use rizer_rpc::{LocalCaller, Rpc};
-use rizer_symbols::{NodeName, Pid};
+use rizer_symbols::Pid;
 
 use rizer_pg_live::{PgLive, PgLiveError};
 
@@ -184,22 +182,5 @@ fn node_down_error_displays_call_name() {
     assert!(
         msg.contains("pg:which_groups"),
         "NodeDown should display the call name: {msg}"
-    );
-}
-
-/// `RpcEncode`: `LocalCaller { creation: 0 }` makes `Rpc::new` fail.
-#[test]
-fn rpc_encode_fires_for_creation_zero() {
-    let local_node = NodeName::parse("rizer@127.0.0.1").unwrap();
-    let local_caller = LocalCaller {
-        node: local_node,
-        creation: 0,
-    };
-    let result = Rpc::new(local_caller, false);
-    let rpc_err = result.unwrap_err();
-    let wrapped: PgLiveError = rpc_err.into();
-    assert!(
-        matches!(wrapped, PgLiveError::RpcEncode(_)),
-        "expected RpcEncode, got {wrapped:?}"
     );
 }

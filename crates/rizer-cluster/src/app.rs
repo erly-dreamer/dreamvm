@@ -149,8 +149,7 @@ pub fn which_applications(
     let label = env.label;
     let (id, msg) = rpc.call(env.module, env.function, env.args);
     let parser = ReplyParser::new(move |t| {
-        parse_which_applications_reply(t, label)
-            .map_err(|e| reply_parse_error_from_app_runtime(e, label))
+        parse_which_applications_reply(t, label).map_err(reply_parse_error_from_app_runtime)
     });
     Ok((id, msg, parser))
 }
@@ -168,8 +167,7 @@ pub fn loaded_applications(
     let label = env.label;
     let (id, msg) = rpc.call(env.module, env.function, env.args);
     let parser = ReplyParser::new(move |t| {
-        parse_which_applications_reply(t, label)
-            .map_err(|e| reply_parse_error_from_app_runtime(e, label))
+        parse_which_applications_reply(t, label).map_err(reply_parse_error_from_app_runtime)
     });
     Ok((id, msg, parser))
 }
@@ -291,10 +289,8 @@ fn parse_master_reply(t: Term) -> Result<Option<Pid>, ReplyParseError> {
 /// Map `rizer-app-runtime`'s sans-io codec error onto cluster's
 /// `ReplyParseError`.
 ///
-/// `AppRuntimeError` carries the three codec-side variants:
-/// `UnexpectedReply` and `DecodeKey` (decoder shape errors) plus
-/// `RpcEncode` (which the wire-level encoders never produce for
-/// well-formed local-caller state, but the type permits). The
+/// `AppRuntimeError` carries the two codec-side variants:
+/// `UnexpectedReply` and `DecodeKey` (decoder shape errors). The
 /// live-wrapper-only variants (`Connect`, `Adapter`, `RpcTimeout`,
 /// `NodeDown`) live one crate up in `rizer-app-runtime-live` and
 /// never reach this mapping.
@@ -302,10 +298,7 @@ fn parse_master_reply(t: Term) -> Result<Option<Pid>, ReplyParseError> {
 /// The source codec's `TermDescription` carries list / map / binary
 /// counts (matching cluster's shape), so the mapping is information-
 /// preserving for those variants.
-fn reply_parse_error_from_app_runtime(
-    err: AppRuntimeError,
-    fallback_label: &'static str,
-) -> ReplyParseError {
+fn reply_parse_error_from_app_runtime(err: AppRuntimeError) -> ReplyParseError {
     use crate::error::TermDescription as Cluster;
     use rizer_app_runtime::TermDescription as SrcTd;
 
@@ -332,15 +325,6 @@ fn reply_parse_error_from_app_runtime(
             context: call,
             got: map_td(got),
         },
-        // RpcEncode only fires when `Rpc::call` is given a `creation == 0`
-        // local-caller identity. The wire layer never produces that value
-        // (ADR 0012), and the encoders this fn maps for do not even
-        // touch creation. Reaching this arm would indicate a fabricated
-        // caller identity upstream -- a programmer error rather than a
-        // wire-level event.
-        AppRuntimeError::RpcEncode(e) => unreachable!(
-            "{fallback_label}: codec rpc-encode error (creation=0 never produced): {e}"
-        ),
     }
 }
 

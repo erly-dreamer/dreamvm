@@ -4,7 +4,7 @@
 //! per CLAUDE.md's pitfall note -- no local redefinition.
 
 use rizer_etf::Term;
-use rizer_rpc::RpcEncodeError;
+use rizer_rpc::SpawnNotNegotiated;
 use rizer_symbols::Pid;
 
 pub use rizer_etf::TermDescription;
@@ -34,12 +34,12 @@ pub enum AnchorError<E: std::error::Error + 'static> {
     #[error("adapter transport failed: {0}")]
     Adapter(#[source] E),
 
-    /// Argument-encoding failure when building the install / update /
-    /// ping / cleanup RPC. Wraps [`rizer_rpc::RpcEncodeError`]; only
-    /// fires when `creation == 0`, which the wire layer never produces
-    /// (ADR 0012).
+    /// Spawn was not negotiated for this connection but an erpc call
+    /// was attempted when building the install / update / ping /
+    /// cleanup RPC. The wire layer never triggers this for standard
+    /// RPC calls (ADR 0012).
     #[error("rpc encode failed: {0}")]
-    Encode(#[source] RpcEncodeError),
+    SpawnNotNegotiated(#[source] SpawnNotNegotiated),
 
     /// Reply term did not match any expected shape. Carries the
     /// companion function whose reply was malformed and a description
@@ -71,9 +71,9 @@ pub enum AnchorError<E: std::error::Error + 'static> {
     },
 }
 
-impl<E: std::error::Error + 'static> From<RpcEncodeError> for AnchorError<E> {
-    fn from(e: RpcEncodeError) -> Self {
-        AnchorError::Encode(e)
+impl<E: std::error::Error + 'static> From<SpawnNotNegotiated> for AnchorError<E> {
+    fn from(e: SpawnNotNegotiated) -> Self {
+        AnchorError::SpawnNotNegotiated(e)
     }
 }
 

@@ -73,7 +73,8 @@ exposes **two constructors**:
    outbound traffic.
 
    For `rizer-rpc` this is `Rpc::new(local: LocalCaller,
-   spawn_negotiated: bool) -> Result<Rpc, RpcEncodeError>`.
+   spawn_negotiated: bool) -> Rpc` (infallible; non-zero
+   creation is enforced by `LocalCaller::creation: NonZeroU32`).
 
    This constructor stays the simplest path; it is the right
    shape for Mode-A initiator-only consumers, and it is the
@@ -91,7 +92,7 @@ exposes **two constructors**:
 
    For `rizer-rpc` this is
    `Rpc::with_node(node: &Node, spawn_negotiated: bool) ->
-   Result<(Rpc, Pid), RpcEncodeError>`.
+   (Rpc, Pid)` (infallible for the same reason as `Rpc::new`).
 
    The returned `Pid` is registered in the Node's process
    registry, has a real `Mailbox`, and receives all inbound

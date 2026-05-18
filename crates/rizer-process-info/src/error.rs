@@ -8,7 +8,6 @@
 //! type via `From<ProcessInfoError>`.
 
 use rizer_etf::Term;
-use rizer_rpc::RpcEncodeError;
 
 use crate::Item;
 
@@ -21,9 +20,8 @@ pub use rizer_etf::TermDescription;
 /// Errors returned by the sans-io codec for `erlang:process_info/2`
 /// and `erlang:processes/0`.
 ///
-/// Covers the three codec-side failure modes: decoder-shape mismatches
-/// (`UnexpectedReply`, `DecodeItem`) and the encode-side `RpcEncode`
-/// from the local `Rpc` state machine. The live-drive-loop failures
+/// Covers the codec-side failure modes: decoder-shape mismatches
+/// (`UnexpectedReply`, `DecodeItem`). The live-drive-loop failures
 /// (Connect, Adapter, RpcTimeout, NodeDown) live in
 /// `rizer_process_info_live::ProcessInfoLiveError`, which wraps this
 /// type.
@@ -51,17 +49,6 @@ pub enum ProcessInfoError {
         /// Description of the unexpected term shape.
         got: TermDescription,
     },
-
-    /// Local `Rpc` state machine refused the encoding (only fires for
-    /// `creation == 0`, which the wire layer never produces).
-    #[error("rpc encode failed: {0}")]
-    RpcEncode(#[source] RpcEncodeError),
-}
-
-impl From<RpcEncodeError> for ProcessInfoError {
-    fn from(e: RpcEncodeError) -> Self {
-        ProcessInfoError::RpcEncode(e)
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -100,26 +87,19 @@ mod tests {
     }
 
     #[test]
-    fn rpc_encode_from_impl() {
-        let inner = RpcEncodeError::InvalidLocalCreation { creation: 0 };
-        let err = ProcessInfoError::from(inner);
-        assert!(matches!(err, ProcessInfoError::RpcEncode(_)));
-    }
-
-    #[test]
     fn process_info_error_clone_and_eq() {
-        let a = ProcessInfoError::RpcEncode(RpcEncodeError::SpawnNotNegotiated);
+        let a = ProcessInfoError::DecodeItem {
+            call: "erlang:process_info",
+            item: Item::Status,
+            got: TermDescription::Atom("garbage".to_owned()),
+        };
         let b = a.clone();
         assert_eq!(a, b);
 
-        let c = ProcessInfoError::DecodeItem {
+        let c = ProcessInfoError::UnexpectedReply {
             call: "erlang:process_info",
-            item: Item::Status,
-            got: TermDescription::Integer(0),
+            term: Box::new(Term::Atom(known_atom("nope"))),
         };
-        let d = c.clone();
-        assert_eq!(c, d);
-
         assert_ne!(a, c);
     }
 }

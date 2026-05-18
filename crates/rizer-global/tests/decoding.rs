@@ -160,22 +160,16 @@ fn whereis_name_nil_is_unexpected_reply() {
 fn unexpected_reply_carries_the_bad_term() {
     let bad = Term::Tuple(vec![atom_term("x")]);
     let err = parse_registered_names_reply(bad.clone(), REGISTERED_NAMES).expect_err("should fail");
-    if let GlobalError::UnexpectedReply { term, .. } = err {
-        assert_eq!(*term, bad);
-    } else {
-        panic!("expected UnexpectedReply");
-    }
+    let GlobalError::UnexpectedReply { term, .. } = err;
+    assert_eq!(*term, bad);
 }
 
 #[test]
 fn whereis_name_unexpected_reply_carries_the_bad_term() {
     let bad = atom_term("not_undefined");
     let err = parse_whereis_name_reply(bad.clone(), WHEREIS_NAME).expect_err("should fail");
-    if let GlobalError::UnexpectedReply { term, .. } = err {
-        assert_eq!(*term, bad);
-    } else {
-        panic!("expected UnexpectedReply");
-    }
+    let GlobalError::UnexpectedReply { term, .. } = err;
+    assert_eq!(*term, bad);
 }
 
 // ---------------------------------------------------------------------------

@@ -7,7 +7,6 @@ use std::error::Error as StdError;
 
 use rizer_erldist_blocking::DistBlockingError;
 use rizer_etf::Term;
-use rizer_rpc::RpcEncodeError;
 use rizer_system_info::{ErrorKey, SystemInfoError, TermDescription};
 
 // ---------------------------------------------------------------------------
@@ -50,11 +49,6 @@ pub enum SystemInfoLiveError {
         got: TermDescription,
     },
 
-    /// Local `Rpc` state machine refused the encoding (only fires for
-    /// `creation == 0`, which the wire layer never produces).
-    #[error("rpc encode failed: {0}")]
-    RpcEncode(#[source] RpcEncodeError),
-
     /// A `SystemFlag` u32 value exceeds `i32::MAX` and cannot be encoded
     /// without silent truncation.
     #[error("system_flag value {value} for flag {flag} exceeds i32::MAX and cannot be encoded")]
@@ -80,18 +74,11 @@ pub enum SystemInfoLiveError {
     },
 }
 
-impl From<RpcEncodeError> for SystemInfoLiveError {
-    fn from(e: RpcEncodeError) -> Self {
-        SystemInfoLiveError::RpcEncode(e)
-    }
-}
-
 impl From<SystemInfoError> for SystemInfoLiveError {
     fn from(e: SystemInfoError) -> Self {
         match e {
             SystemInfoError::UnexpectedReply { call, term } => Self::UnexpectedReply { call, term },
             SystemInfoError::DecodeKey { call, key, got } => Self::DecodeKey { call, key, got },
-            SystemInfoError::RpcEncode(e) => Self::RpcEncode(e),
             SystemInfoError::FlagValueOverflow { flag, value } => {
                 Self::FlagValueOverflow { flag, value }
             }

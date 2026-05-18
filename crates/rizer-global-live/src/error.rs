@@ -11,7 +11,6 @@ use std::error::Error as StdError;
 use rizer_erldist_blocking::DistBlockingError;
 use rizer_etf::Term;
 use rizer_global::GlobalError;
-use rizer_rpc::RpcEncodeError;
 
 // ---------------------------------------------------------------------------
 // GlobalLiveError
@@ -41,11 +40,6 @@ pub enum GlobalLiveError {
         term: Box<Term>,
     },
 
-    /// Local `Rpc` state machine refused the encoding (only fires for
-    /// `creation == 0`, which the wire layer never produces; ADR 0012).
-    #[error("rpc encode failed: {0}")]
-    RpcEncode(#[source] RpcEncodeError),
-
     /// Round-trip exceeded the per-call timeout.
     #[error("rpc round-trip timed out for {call}")]
     RpcTimeout {
@@ -61,17 +55,10 @@ pub enum GlobalLiveError {
     },
 }
 
-impl From<RpcEncodeError> for GlobalLiveError {
-    fn from(e: RpcEncodeError) -> Self {
-        GlobalLiveError::RpcEncode(e)
-    }
-}
-
 impl From<GlobalError> for GlobalLiveError {
     fn from(e: GlobalError) -> Self {
         match e {
             GlobalError::UnexpectedReply { call, term } => Self::UnexpectedReply { call, term },
-            GlobalError::RpcEncode(e) => Self::RpcEncode(e),
         }
     }
 }
@@ -129,13 +116,6 @@ mod tests {
             }
             other => panic!("expected UnexpectedReply, got {other:?}"),
         }
-    }
-
-    #[test]
-    fn rpc_encode_from_impl() {
-        let inner = RpcEncodeError::InvalidLocalCreation { creation: 0 };
-        let err = GlobalLiveError::from(inner);
-        assert!(matches!(err, GlobalLiveError::RpcEncode(_)));
     }
 
     #[test]

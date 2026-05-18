@@ -6,15 +6,13 @@
 //!
 //! - One happy-path "envelope through drive loop" sanity test
 //!   (`undefined_reply_returns_ok_none`).
-//! - The four live-only error variants that the codec cannot exercise:
-//!   `Adapter`, `RpcTimeout`, `NodeDown`, and `RpcEncode` (which surface
-//!   adapter failures and the `From<RpcEncodeError>` conversion).
+//! - The three live-only error variants that the codec cannot exercise:
+//!   `Adapter`, `RpcTimeout`, and `NodeDown`.
 
 use rizer_etf::Term;
 use rizer_otp_harness::mock::{MockAdapter, atom, mock_peer_info, mock_rpc};
 use rizer_process_info_live::{ProcessInfoLive, ProcessInfoLiveError};
-use rizer_rpc::{LocalCaller, Rpc};
-use rizer_symbols::{NodeName, Pid};
+use rizer_symbols::Pid;
 
 fn build_live(replies: Vec<Term>) -> ProcessInfoLive<MockAdapter> {
     let (adapter, _sent) = MockAdapter::new(replies);
@@ -85,23 +83,5 @@ fn node_down_error_displays_call_name() {
     assert!(
         msg.contains("erlang:process_info"),
         "NodeDown should display the call name: {msg}"
-    );
-}
-
-/// `RpcEncode`: `LocalCaller { creation: 0 }` makes `Rpc::new` return
-/// `RpcEncodeError::InvalidLocalCreation`. The `From` impl wraps it.
-#[test]
-fn rpc_encode_fires_for_creation_zero() {
-    let local_node = NodeName::parse("rizer@127.0.0.1").unwrap();
-    let local_caller = LocalCaller {
-        node: local_node,
-        creation: 0,
-    };
-    let result = Rpc::new(local_caller, false);
-    let rpc_err = result.unwrap_err();
-    let wrapped: ProcessInfoLiveError = rpc_err.into();
-    assert!(
-        matches!(wrapped, ProcessInfoLiveError::RpcEncode(_)),
-        "expected RpcEncode, got {wrapped:?}"
     );
 }

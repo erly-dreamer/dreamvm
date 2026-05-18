@@ -114,7 +114,7 @@ fn drain_until_peers_up(
 
 fn local_caller(local_short: &str) -> LocalCaller {
     let node = NodeName::parse(&format!("{local_short}@127.0.0.1")).unwrap();
-    LocalCaller { node, creation: 1 }
+    LocalCaller::try_from_raw(node, 1).expect("nonzero literal")
 }
 
 /// Warm up the fleet by retrying process_count until `expected_successes`

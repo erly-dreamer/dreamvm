@@ -7,7 +7,6 @@
 //! which wraps this type via `From<SupervisorError>`.
 
 use rizer_etf::Term;
-use rizer_rpc::RpcEncodeError;
 
 pub use rizer_etf::TermDescription;
 
@@ -19,8 +18,7 @@ pub use rizer_etf::TermDescription;
 ///
 /// Covers the failure modes that surface without I/O: decoder-shape
 /// mismatches (`UnexpectedReply`), malformed child-list entries
-/// (`DecodeChild`), missing required counter keys (`MissingCountKey`),
-/// and the encode-side `RpcEncode` from the local `Rpc` state machine.
+/// (`DecodeChild`), and missing required counter keys (`MissingCountKey`).
 /// The live-drive-loop failures (Connect, Adapter, RpcTimeout, NodeDown)
 /// live in `rizer_supervisor_live::SupervisorLiveError`, which wraps this
 /// type.
@@ -59,17 +57,6 @@ pub enum SupervisorError {
         /// The key name that was absent.
         key: &'static str,
     },
-
-    /// Local `Rpc` state machine refused the encoding (only fires for
-    /// `creation == 0`, which the wire layer never produces; ADR 0012).
-    #[error("rpc encode failed: {0}")]
-    RpcEncode(#[source] RpcEncodeError),
-}
-
-impl From<RpcEncodeError> for SupervisorError {
-    fn from(e: RpcEncodeError) -> Self {
-        SupervisorError::RpcEncode(e)
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -111,12 +98,5 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("specs"), "{msg}");
         assert!(msg.contains("supervisor:count_children"), "{msg}");
-    }
-
-    #[test]
-    fn rpc_encode_from_impl() {
-        let inner = RpcEncodeError::InvalidLocalCreation { creation: 0 };
-        let err = SupervisorError::from(inner);
-        assert!(matches!(err, SupervisorError::RpcEncode(_)));
     }
 }

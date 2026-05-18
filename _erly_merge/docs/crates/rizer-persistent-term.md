@@ -131,18 +131,17 @@ surface as `MissingInfoKey`.
 pub enum PersistentTermError {
     UnexpectedReply { call: &'static str, term: Box<Term> },
     MissingInfoKey  { call: &'static str, key: &'static str },
-    RpcEncode(RpcEncodeError),
 }
 ```
 
 The live wrapping (`rizer-persistent-term-live::PersistentTermLiveError`)
-re-surfaces all three variants verbatim and adds four live-only variants
+re-surfaces both variants verbatim and adds four live-only variants
 (`Connect`, `Adapter`, `RpcTimeout`, `NodeDown`).
 `From<PersistentTermError>` lets live methods `?`-propagate.
 
-`RpcEncode` is theoretically reachable only when `Rpc::call` rejects a
-`creation == 0` local-caller identity, which the wire layer never produces
-(ADR 0012). Stays in the enum for type-system honesty.
+The former `RpcEncode` variant is gone: `Rpc::new` is infallible
+(`LocalCaller::creation` is `NonZeroU32`; ADR 0012), so the encode path
+cannot fail.
 
 ### Behavioural guarantees
 

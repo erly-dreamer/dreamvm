@@ -171,7 +171,7 @@ pub enum FprofLiveError {
     Decode(FprofError),          // reserved for callers using rizer-fprof decode
     InvalidFilename(&'static str),
     InvalidWindow(&'static str),
-    RpcEncode(RpcEncodeError),
+    SpawnNotNegotiated(SpawnNotNegotiated),
     RpcTimeout { call: &'static str },
     NodeDown  { call: &'static str },
 }

@@ -12,7 +12,6 @@ use std::error::Error as StdError;
 use rizer_erldist_blocking::DistBlockingError;
 use rizer_etf::Term;
 use rizer_net_kernel::{NetKernelError, TermDescription};
-use rizer_rpc::RpcEncodeError;
 
 // ---------------------------------------------------------------------------
 // NetKernelLiveError
@@ -61,11 +60,6 @@ pub enum NetKernelLiveError {
         got: TermDescription,
     },
 
-    /// Local `Rpc` state machine refused the encoding (only fires for
-    /// `creation == 0`, which the wire layer never produces; ADR 0012).
-    #[error("rpc encode failed: {0}")]
-    RpcEncode(#[source] RpcEncodeError),
-
     /// Round-trip exceeded the per-call timeout.
     #[error("rpc round-trip timed out for {call}")]
     RpcTimeout {
@@ -81,12 +75,6 @@ pub enum NetKernelLiveError {
     },
 }
 
-impl From<RpcEncodeError> for NetKernelLiveError {
-    fn from(e: RpcEncodeError) -> Self {
-        NetKernelLiveError::RpcEncode(e)
-    }
-}
-
 impl From<NetKernelError> for NetKernelLiveError {
     fn from(e: NetKernelError) -> Self {
         match e {
@@ -95,7 +83,6 @@ impl From<NetKernelError> for NetKernelLiveError {
             NetKernelError::DecodeState { call, field, got } => {
                 Self::DecodeState { call, field, got }
             }
-            NetKernelError::RpcEncode(e) => Self::RpcEncode(e),
         }
     }
 }
@@ -182,13 +169,6 @@ mod tests {
         };
         let live_err: NetKernelLiveError = codec_err.into();
         assert!(matches!(live_err, NetKernelLiveError::DecodeState { .. }));
-    }
-
-    #[test]
-    fn rpc_encode_from_impl() {
-        let inner = RpcEncodeError::InvalidLocalCreation { creation: 0 };
-        let err = NetKernelLiveError::from(inner);
-        assert!(matches!(err, NetKernelLiveError::RpcEncode(_)));
     }
 
     #[test]

@@ -184,14 +184,14 @@ pub enum EprofLiveError {
     FileRead { path: String, reason: String },
     NothingToAnalyze,
     InvalidWindow(&'static str),
-    RpcEncode(RpcEncodeError),
+    SpawnNotNegotiated(SpawnNotNegotiated),
     RpcTimeout { call: &'static str },
     NodeDown { call: &'static str },
 }
 ```
 
 `From<EprofError>` implemented (maps to `Decode { call: "eprof:analyze/2", source }`).
-`From<RpcEncodeError>` implemented.
+`From<SpawnNotNegotiated>` implemented.
 
 ### Behavioural guarantees
 
@@ -291,7 +291,7 @@ pub enum EprofLiveError {
   `EprofLive::peer`, `EprofLive::close` implemented as documented.
 - `EprofScope` enum with `All` and `Named` variants.
 - `EprofLiveError` defined with all listed variants.
-- `From<EprofError>` and `From<RpcEncodeError>` implemented.
+- `From<EprofError>` and `From<SpawnNotNegotiated>` implemented.
 - Layer 5 entry in `crates/xtask/src/main.rs::layer_map`.
 - Workspace `Cargo.toml` member entry.
 - Unit tests:

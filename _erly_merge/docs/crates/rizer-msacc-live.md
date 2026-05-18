@@ -197,9 +197,9 @@ pub enum MsaccLiveError {
     /// Validated client-side because the cost of one round-trip
     /// for a useless result is real.
     InvalidWindow(&'static str),
-    /// Local `Rpc` state machine refused the encoding (only fires
-    /// for `creation == 0`, which the wire layer never produces).
-    RpcEncode(RpcEncodeError),
+    /// The underlying connection did not negotiate `DFLAG_SPAWN`
+    /// (erpc methods require it).
+    SpawnNotNegotiated(SpawnNotNegotiated),
     /// Round-trip exceeded the per-call timeout (window-aware).
     RpcTimeout { call: &'static str },
     /// Dist channel closed before the reply arrived.
@@ -348,7 +348,7 @@ pub enum MsaccLiveError {
   - `InvalidWindow` rejection: `sample(Duration::ZERO)`
     short-circuits client-side without sending an RPC.
   - Per-error-variant unit tests (`UnexpectedReply`, `Decode`,
-    `InvalidWindow`, `RpcEncode`, `RpcTimeout`, `NodeDown`,
+    `InvalidWindow`, `SpawnNotNegotiated`, `RpcTimeout`, `NodeDown`,
     `Adapter`).
   - Mock-adapter test: `available -> sample -> stats`
     sequence on one `MsaccLive` records three RPC envelopes

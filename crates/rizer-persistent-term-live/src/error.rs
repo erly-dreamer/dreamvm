@@ -12,7 +12,6 @@ use std::error::Error as StdError;
 use rizer_erldist_blocking::DistBlockingError;
 use rizer_etf::Term;
 use rizer_persistent_term::PersistentTermError;
-use rizer_rpc::RpcEncodeError;
 
 // ---------------------------------------------------------------------------
 // PersistentTermLiveError
@@ -51,11 +50,6 @@ pub enum PersistentTermLiveError {
         key: &'static str,
     },
 
-    /// Local `Rpc` state machine refused the encoding (only fires for
-    /// `creation == 0`, which the wire layer never produces; ADR 0012).
-    #[error("rpc encode failed: {0}")]
-    RpcEncode(#[source] RpcEncodeError),
-
     /// Round-trip exceeded the per-call timeout.
     #[error("rpc round-trip timed out for {call}")]
     RpcTimeout {
@@ -71,12 +65,6 @@ pub enum PersistentTermLiveError {
     },
 }
 
-impl From<RpcEncodeError> for PersistentTermLiveError {
-    fn from(e: RpcEncodeError) -> Self {
-        PersistentTermLiveError::RpcEncode(e)
-    }
-}
-
 impl From<PersistentTermError> for PersistentTermLiveError {
     fn from(e: PersistentTermError) -> Self {
         match e {
@@ -84,7 +72,6 @@ impl From<PersistentTermError> for PersistentTermLiveError {
                 Self::UnexpectedReply { call, term }
             }
             PersistentTermError::MissingInfoKey { call, key } => Self::MissingInfoKey { call, key },
-            PersistentTermError::RpcEncode(e) => Self::RpcEncode(e),
         }
     }
 }
@@ -158,13 +145,6 @@ mod tests {
             ),
             "expected MissingInfoKey(count), got {live_err:?}"
         );
-    }
-
-    #[test]
-    fn rpc_encode_from_impl() {
-        let inner = RpcEncodeError::InvalidLocalCreation { creation: 0 };
-        let err = PersistentTermLiveError::from(inner);
-        assert!(matches!(err, PersistentTermLiveError::RpcEncode(_)));
     }
 
     #[test]

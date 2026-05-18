@@ -21,11 +21,10 @@ use rizer_symbols::NodeName;
 use std::time::Duration;
 
 fn test_rpc() -> Rpc {
-    let caller = LocalCaller {
-        node: NodeName::parse("rizer@host").expect("valid node name"),
-        creation: 7,
-    };
-    Rpc::new(caller, false).expect("creation is non-zero")
+    let caller =
+        LocalCaller::try_from_raw(NodeName::parse("rizer@host").expect("valid node name"), 7)
+            .expect("nonzero literal");
+    Rpc::new(caller, false)
 }
 
 // ---------------------------------------------------------------------------

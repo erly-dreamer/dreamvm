@@ -46,11 +46,9 @@ impl GlobalLive<DistConnection> {
         let conn = rizer_erldist_blocking::connect(local, peer, cookie, options)
             .map_err(GlobalLiveError::Connect)?;
         let peer_info = conn.peer().clone();
-        let local_caller = LocalCaller {
-            node: local.node_name.clone(),
-            creation: local.creation(),
-        };
-        let rpc = Rpc::new(local_caller, false)?;
+        let lc = LocalCaller::try_from(local)
+            .expect("caller-supplied HandshakeIdentity must carry non-zero creation for distribution-tier RPC");
+        let rpc = Rpc::new(lc, false);
         Ok(Self {
             adapter: conn,
             rpc,

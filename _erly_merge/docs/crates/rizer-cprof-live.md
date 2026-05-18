@@ -173,14 +173,14 @@ pub enum CprofLiveError {
     UnexpectedReply { call: &'static str, term: Box<Term> },
     Decode { call: &'static str, source: CprofError },
     InvalidWindow(&'static str),
-    RpcEncode(RpcEncodeError),
+    SpawnNotNegotiated(SpawnNotNegotiated),
     RpcTimeout { call: &'static str },
     NodeDown { call: &'static str },
 }
 ```
 
 `From<CprofError>` implemented (maps to `Decode { call: "cprof:analyse", source }`).
-`From<RpcEncodeError>` implemented.
+`From<SpawnNotNegotiated>` implemented.
 
 ### Behavioural guarantees
 
@@ -265,7 +265,7 @@ pub enum CprofLiveError {
   `CprofLive::peer`, `CprofLive::close` implemented as documented.
 - `CprofScope` enum with `All`, `Module`, `Function`, `Mfa` variants.
 - `CprofLiveError` defined with all listed variants.
-- `From<CprofError>` and `From<RpcEncodeError>` implemented.
+- `From<CprofError>` and `From<SpawnNotNegotiated>` implemented.
 - Layer 5 entry in `crates/xtask/src/main.rs::layer_map`.
 - Workspace `Cargo.toml` member entry.
 - Unit tests:

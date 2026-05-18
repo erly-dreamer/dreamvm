@@ -88,14 +88,9 @@ impl Workload {
                 Ok(c) => c,
                 Err(_) => return,
             };
-            let local_caller = LocalCaller {
-                node: local.node_name.clone(),
-                creation: local.creation(),
-            };
-            let mut rpc = match Rpc::new(local_caller, false) {
-                Ok(r) => r,
-                Err(_) => return,
-            };
+            let local_caller = LocalCaller::try_from(&local)
+                .expect("caller-supplied HandshakeIdentity must carry non-zero creation for distribution-tier RPC");
+            let mut rpc = Rpc::new(local_caller, false);
             let make_call = move |call: WorkloadCall| -> (Atom, Atom, Term) {
                 match call {
                     WorkloadCall::WhichApplications => {

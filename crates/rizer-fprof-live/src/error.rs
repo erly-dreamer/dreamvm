@@ -5,7 +5,7 @@ use std::error::Error as StdError;
 use rizer_erldist_blocking::DistBlockingError;
 use rizer_etf::Term;
 use rizer_fprof::FprofError;
-use rizer_rpc::RpcEncodeError;
+use rizer_rpc::SpawnNotNegotiated;
 
 /// Errors returned by [`FprofLive`](crate::FprofLive).
 #[derive(Debug, thiserror::Error)]
@@ -57,10 +57,10 @@ pub enum FprofLiveError {
     #[error("invalid window for sample: {0}")]
     InvalidWindow(&'static str),
 
-    /// Local `Rpc` state machine refused the encoding (only fires for
-    /// `creation == 0`, which the wire layer never produces; ADR 0012).
+    /// Spawn was not negotiated for this connection but an erpc call
+    /// was attempted (ADR 0012).
     #[error("rpc encode failed: {0}")]
-    RpcEncode(#[source] RpcEncodeError),
+    SpawnNotNegotiated(#[source] SpawnNotNegotiated),
 
     /// Round-trip exceeded the per-call timeout (window-aware for `sample`).
     #[error("rpc round-trip timed out for {call}")]
@@ -77,9 +77,9 @@ pub enum FprofLiveError {
     },
 }
 
-impl From<RpcEncodeError> for FprofLiveError {
-    fn from(e: RpcEncodeError) -> Self {
-        FprofLiveError::RpcEncode(e)
+impl From<SpawnNotNegotiated> for FprofLiveError {
+    fn from(e: SpawnNotNegotiated) -> Self {
+        FprofLiveError::SpawnNotNegotiated(e)
     }
 }
 
@@ -128,10 +128,9 @@ mod tests {
     }
 
     #[test]
-    fn rpc_encode_from_impl() {
-        let inner = RpcEncodeError::InvalidLocalCreation { creation: 0 };
-        let err = FprofLiveError::from(inner);
-        assert!(matches!(err, FprofLiveError::RpcEncode(_)));
+    fn spawn_not_negotiated_from_impl() {
+        let err = FprofLiveError::from(SpawnNotNegotiated);
+        assert!(matches!(err, FprofLiveError::SpawnNotNegotiated(_)));
     }
 
     #[test]

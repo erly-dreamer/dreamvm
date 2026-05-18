@@ -53,11 +53,10 @@ fn int(n: i64) -> Term {
 }
 
 fn make_rpc() -> Rpc {
-    let caller = LocalCaller {
-        node: NodeName::parse("rizer@127.0.0.1").expect("valid node"),
-        creation: 1,
-    };
-    Rpc::new(caller, false).expect("Rpc::new")
+    let caller =
+        LocalCaller::try_from_raw(NodeName::parse("rizer@127.0.0.1").expect("valid node"), 1)
+            .expect("nonzero literal");
+    Rpc::new(caller, false)
 }
 
 fn timeout() -> Duration {

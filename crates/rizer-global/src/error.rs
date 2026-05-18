@@ -7,7 +7,6 @@
 //! `From<GlobalError>`.
 
 use rizer_etf::Term;
-use rizer_rpc::RpcEncodeError;
 
 // ---------------------------------------------------------------------------
 // GlobalError
@@ -15,9 +14,8 @@ use rizer_rpc::RpcEncodeError;
 
 /// Errors returned by the sans-io codec for the `global` BIF family.
 ///
-/// Covers the two failure modes that surface without I/O: decoder-shape
-/// mismatches (`UnexpectedReply`) and the encode-side `RpcEncode` from
-/// the local `Rpc` state machine. The live-drive-loop failures
+/// Covers the failure modes that surface without I/O: decoder-shape
+/// mismatches (`UnexpectedReply`). The live-drive-loop failures
 /// (Connect, Adapter, RpcTimeout, NodeDown) live in
 /// `rizer_global_live::GlobalLiveError`, which wraps this type.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -31,17 +29,6 @@ pub enum GlobalError {
         /// The reply term as received. Boxed so error variants stay small.
         term: Box<Term>,
     },
-
-    /// Local `Rpc` state machine refused the encoding (only fires for
-    /// `creation == 0`, which the wire layer never produces; ADR 0012).
-    #[error("rpc encode failed: {0}")]
-    RpcEncode(#[source] RpcEncodeError),
-}
-
-impl From<RpcEncodeError> for GlobalError {
-    fn from(e: RpcEncodeError) -> Self {
-        GlobalError::RpcEncode(e)
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -68,15 +55,11 @@ mod tests {
     }
 
     #[test]
-    fn rpc_encode_from_impl() {
-        let inner = RpcEncodeError::InvalidLocalCreation { creation: 0 };
-        let err = GlobalError::from(inner);
-        assert!(matches!(err, GlobalError::RpcEncode(_)));
-    }
-
-    #[test]
     fn global_error_clone_and_eq() {
-        let a = GlobalError::RpcEncode(RpcEncodeError::SpawnNotNegotiated);
+        let a = GlobalError::UnexpectedReply {
+            call: "global:registered_names",
+            term: Box::new(Term::Atom(known_atom("badrpc"))),
+        };
         let b = a.clone();
         assert_eq!(a, b);
 
@@ -84,9 +67,6 @@ mod tests {
             call: "global:registered_names",
             term: Box::new(Term::Nil),
         };
-        let d = c.clone();
-        assert_eq!(c, d);
-
         assert_ne!(a, c);
     }
 }

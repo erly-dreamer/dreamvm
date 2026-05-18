@@ -188,9 +188,6 @@ fn reply_parse_error_from_system_info(
             context: call,
             got: map_td(got),
         },
-        SystemInfoError::RpcEncode(e) => unreachable!(
-            "{fallback_label}: codec rpc-encode error (creation=0 never produced): {e}"
-        ),
         SystemInfoError::FlagValueOverflow { flag, value } => unreachable!(
             "{fallback_label}: FlagValueOverflow is an encode-side error (flag={flag}, value={value}); reply-parse paths cannot surface it"
         ),

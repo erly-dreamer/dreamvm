@@ -7,7 +7,6 @@
 //! which wraps this type via `From<SysError>`.
 
 use rizer_etf::Term;
-use rizer_rpc::RpcEncodeError;
 
 pub use rizer_etf::TermDescription;
 
@@ -20,8 +19,7 @@ pub use rizer_etf::TermDescription;
 /// Covers the failure modes that surface without I/O: decoder-shape
 /// mismatches (`UnexpectedReply`), malformed `get_status` items list
 /// (`DecodeStatus`), malformed statistics proplist (`DecodeStatistics`),
-/// missing required stats keys (`MissingStatisticsKey`), and the encode-side
-/// `RpcEncode` from the local `Rpc` state machine.
+/// and missing required stats keys (`MissingStatisticsKey`).
 ///
 /// The live-drive-loop failures (Connect, Adapter, RpcTimeout, NodeDown)
 /// live in `rizer_sys_live::SysLiveError`, which wraps this type.
@@ -70,17 +68,6 @@ pub enum SysError {
         /// The key name that was absent.
         key: &'static str,
     },
-
-    /// Local `Rpc` state machine refused the encoding (only fires for
-    /// `creation == 0`, which the wire layer never produces; ADR 0012).
-    #[error("rpc encode failed: {0}")]
-    RpcEncode(#[source] RpcEncodeError),
-}
-
-impl From<RpcEncodeError> for SysError {
-    fn from(e: RpcEncodeError) -> Self {
-        SysError::RpcEncode(e)
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -132,12 +119,5 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("reductions"), "{msg}");
         assert!(msg.contains("sys:statistics"), "{msg}");
-    }
-
-    #[test]
-    fn rpc_encode_from_impl() {
-        let inner = RpcEncodeError::InvalidLocalCreation { creation: 0 };
-        let err = SysError::from(inner);
-        assert!(matches!(err, SysError::RpcEncode(_)));
     }
 }

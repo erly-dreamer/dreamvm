@@ -10,7 +10,7 @@ use std::fmt;
 
 use rizer_global::GlobalError;
 use rizer_net_kernel::NetKernelError;
-use rizer_rpc::RpcEncodeError;
+use rizer_rpc::SpawnNotNegotiated;
 
 /// A lightweight printable summary of an unexpected ETF term.
 ///
@@ -138,11 +138,9 @@ pub enum ClusterError {
         /// Human-readable explanation of what was invalid.
         reason: &'static str,
     },
-    /// The `rizer-rpc` state machine failed to encode the request.
-    Encode {
-        /// The underlying encode error.
-        source: RpcEncodeError,
-    },
+    /// The `rizer-rpc` state machine failed to encode the request
+    /// because spawn was not negotiated for this connection.
+    Encode(SpawnNotNegotiated),
     /// A companion-library module is required for this verb but was not found
     /// on the peer node.
     ///
@@ -161,8 +159,8 @@ impl fmt::Display for ClusterError {
             Self::InvalidArgument { reason } => {
                 write!(f, "invalid argument: {reason}")
             }
-            Self::Encode { source } => {
-                write!(f, "RPC encode failed: {source}")
+            Self::Encode(e) => {
+                write!(f, "RPC encode failed: {e}")
             }
             Self::CompanionRequired { module } => {
                 write!(
@@ -178,7 +176,7 @@ impl fmt::Display for ClusterError {
 impl std::error::Error for ClusterError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Encode { source } => Some(source),
+            Self::Encode(e) => Some(e),
             Self::InvalidArgument { .. } | Self::CompanionRequired { .. } => None,
         }
     }
@@ -296,7 +294,7 @@ impl From<GlobalError> for ReplyParseError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rizer_rpc::RpcEncodeError;
+    use rizer_rpc::SpawnNotNegotiated;
     use rizer_symbols::AtomError;
 
     #[test]
@@ -307,9 +305,7 @@ mod tests {
         let b = a.clone();
         assert_eq!(a, b);
 
-        let c = ClusterError::Encode {
-            source: RpcEncodeError::SpawnNotNegotiated,
-        };
+        let c = ClusterError::Encode(SpawnNotNegotiated);
         let d = c.clone();
         assert_eq!(c, d);
 

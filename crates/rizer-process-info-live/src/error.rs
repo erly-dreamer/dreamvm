@@ -13,7 +13,6 @@ use std::error::Error as StdError;
 use rizer_erldist_blocking::DistBlockingError;
 use rizer_etf::Term;
 use rizer_process_info::{Item, ProcessInfoError, TermDescription};
-use rizer_rpc::RpcEncodeError;
 
 // ---------------------------------------------------------------------------
 // ProcessInfoLiveError
@@ -56,11 +55,6 @@ pub enum ProcessInfoLiveError {
         got: TermDescription,
     },
 
-    /// Local `Rpc` state machine refused the encoding (only fires for
-    /// `creation == 0`, which the wire layer never produces).
-    #[error("rpc encode failed: {0}")]
-    RpcEncode(#[source] RpcEncodeError),
-
     /// Round-trip exceeded the per-call timeout.
     #[error("rpc round-trip timed out for {call}")]
     RpcTimeout {
@@ -76,12 +70,6 @@ pub enum ProcessInfoLiveError {
     },
 }
 
-impl From<RpcEncodeError> for ProcessInfoLiveError {
-    fn from(e: RpcEncodeError) -> Self {
-        ProcessInfoLiveError::RpcEncode(e)
-    }
-}
-
 impl From<ProcessInfoError> for ProcessInfoLiveError {
     fn from(e: ProcessInfoError) -> Self {
         match e {
@@ -91,7 +79,6 @@ impl From<ProcessInfoError> for ProcessInfoLiveError {
             ProcessInfoError::DecodeItem { call, item, got } => {
                 Self::DecodeItem { call, item, got }
             }
-            ProcessInfoError::RpcEncode(e) => Self::RpcEncode(e),
         }
     }
 }

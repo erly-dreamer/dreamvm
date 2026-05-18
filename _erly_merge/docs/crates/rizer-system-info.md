@@ -130,7 +130,6 @@ pub enum SystemInfoError {
         key: ErrorKey,
         got: TermDescription,
     },
-    RpcEncode(RpcEncodeError),
 }
 
 pub enum ErrorKey {
@@ -143,8 +142,10 @@ pub enum ErrorKey {
 ```
 
 The live wrapping (`rizer-system-info-live::SystemInfoLiveError`)
-re-surfaces these and adds the four live-only variants
-(`Connect`, `Adapter`, `RpcTimeout`, `NodeDown`).
+re-surfaces these two variants and adds the four live-only variants
+(`Connect`, `Adapter`, `RpcTimeout`, `NodeDown`). The former
+`RpcEncode` variant is gone: `Rpc::new` is infallible
+(`LocalCaller::creation` is `NonZeroU32`; ADR 0012).
 
 ### Behavioural guarantees
 

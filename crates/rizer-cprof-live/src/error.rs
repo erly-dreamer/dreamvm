@@ -5,7 +5,7 @@ use std::error::Error as StdError;
 use rizer_cprof::CprofError;
 use rizer_erldist_blocking::DistBlockingError;
 use rizer_etf::Term;
-use rizer_rpc::RpcEncodeError;
+use rizer_rpc::SpawnNotNegotiated;
 
 use crate::wire::WireEncodeError;
 
@@ -62,10 +62,10 @@ pub enum CprofLiveError {
     #[error("invalid window for sample: {0}")]
     InvalidWindow(&'static str),
 
-    /// Local `Rpc` state machine refused the encoding (only fires for
-    /// `creation == 0`, which the wire layer never produces; ADR 0012).
+    /// Spawn was not negotiated for this connection but an erpc call
+    /// was attempted (ADR 0012).
     #[error("rpc encode failed: {0}")]
-    RpcEncode(#[source] RpcEncodeError),
+    SpawnNotNegotiated(#[source] SpawnNotNegotiated),
 
     /// Wire-layer encoding failure. Surfaced when an argument cannot
     /// be expressed in the BIF's typed wire shape (e.g. `cprof:start/3`
@@ -88,9 +88,9 @@ pub enum CprofLiveError {
     },
 }
 
-impl From<RpcEncodeError> for CprofLiveError {
-    fn from(e: RpcEncodeError) -> Self {
-        CprofLiveError::RpcEncode(e)
+impl From<SpawnNotNegotiated> for CprofLiveError {
+    fn from(e: SpawnNotNegotiated) -> Self {
+        CprofLiveError::SpawnNotNegotiated(e)
     }
 }
 
@@ -153,10 +153,9 @@ mod tests {
     }
 
     #[test]
-    fn rpc_encode_from_impl() {
-        let inner = RpcEncodeError::InvalidLocalCreation { creation: 0 };
-        let err = CprofLiveError::from(inner);
-        assert!(matches!(err, CprofLiveError::RpcEncode(_)));
+    fn spawn_not_negotiated_from_impl() {
+        let err = CprofLiveError::from(SpawnNotNegotiated);
+        assert!(matches!(err, CprofLiveError::SpawnNotNegotiated(_)));
     }
 
     #[test]

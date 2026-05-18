@@ -793,11 +793,12 @@ fn our_rpc_envelope_matches_otp_wire_shape() {
     let oracle: Oracle = toml::from_str(ORACLE_TOML).expect("rpc_oracle.toml parses");
 
     // Build a local Rpc state machine with a non-zero creation.
-    let local = LocalCaller {
-        node: NodeName::parse("test_node@local").expect("valid node name"),
-        creation: 1,
-    };
-    let mut rpc = Rpc::new(local, false).expect("creation non-zero");
+    let local = LocalCaller::try_from_raw(
+        NodeName::parse("test_node@local").expect("valid node name"),
+        1,
+    )
+    .expect("nonzero literal");
+    let mut rpc = Rpc::new(local, false);
 
     // -- call scenario: compare against rpc_call_node --
     let call_entry = oracle

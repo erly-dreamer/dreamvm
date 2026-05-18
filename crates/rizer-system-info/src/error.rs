@@ -8,7 +8,6 @@
 //! type via `From<SystemInfoError>`.
 
 use rizer_etf::Term;
-use rizer_rpc::RpcEncodeError;
 
 use crate::keys::{MemoryType, StatisticsKey, SystemInfoKey};
 
@@ -43,7 +42,7 @@ pub enum ErrorKey {
 
 /// Errors returned by the sans-io codec for the system-info BIF family.
 ///
-/// Covers the three codec-side failure modes. The live drive loop's
+/// Covers the codec-side failure modes. The live drive loop's
 /// failure modes (Connect, Adapter, RpcTimeout, NodeDown) live in
 /// `rizer_system_info_live::SystemInfoLiveError`, which wraps this type.
 #[derive(Debug, thiserror::Error)]
@@ -70,11 +69,6 @@ pub enum SystemInfoError {
         got: TermDescription,
     },
 
-    /// Local `Rpc` state machine refused the encoding (only fires for
-    /// `creation == 0`, which the wire layer never produces).
-    #[error("rpc encode failed: {0}")]
-    RpcEncode(#[source] RpcEncodeError),
-
     /// A `SystemFlag` u32 value exceeds `i32::MAX` and cannot be encoded as
     /// `Term::Integer` without truncation.
     ///
@@ -90,12 +84,6 @@ pub enum SystemInfoError {
         /// The out-of-range value.
         value: u32,
     },
-}
-
-impl From<RpcEncodeError> for SystemInfoError {
-    fn from(e: RpcEncodeError) -> Self {
-        SystemInfoError::RpcEncode(e)
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -131,13 +119,6 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("erlang:system_info"), "{msg}");
         assert!(msg.contains("OtpRelease"), "{msg}");
-    }
-
-    #[test]
-    fn rpc_encode_from_impl() {
-        let inner = RpcEncodeError::InvalidLocalCreation { creation: 0 };
-        let err = SystemInfoError::from(inner);
-        assert!(matches!(err, SystemInfoError::RpcEncode(_)));
     }
 
     #[test]

@@ -11,7 +11,6 @@ use std::error::Error as StdError;
 
 use rizer_erldist_blocking::DistBlockingError;
 use rizer_etf::Term;
-use rizer_rpc::RpcEncodeError;
 use rizer_supervisor::{SupervisorError, TermDescription};
 
 // ---------------------------------------------------------------------------
@@ -60,11 +59,6 @@ pub enum SupervisorLiveError {
         key: &'static str,
     },
 
-    /// Local `Rpc` state machine refused the encoding (only fires for
-    /// `creation == 0`, which the wire layer never produces; ADR 0012).
-    #[error("rpc encode failed: {0}")]
-    RpcEncode(#[source] RpcEncodeError),
-
     /// Round-trip exceeded the per-call timeout.
     #[error("rpc round-trip timed out for {call}")]
     RpcTimeout {
@@ -80,19 +74,12 @@ pub enum SupervisorLiveError {
     },
 }
 
-impl From<RpcEncodeError> for SupervisorLiveError {
-    fn from(e: RpcEncodeError) -> Self {
-        SupervisorLiveError::RpcEncode(e)
-    }
-}
-
 impl From<SupervisorError> for SupervisorLiveError {
     fn from(e: SupervisorError) -> Self {
         match e {
             SupervisorError::UnexpectedReply { call, term } => Self::UnexpectedReply { call, term },
             SupervisorError::DecodeChild { call, got } => Self::DecodeChild { call, got },
             SupervisorError::MissingCountKey { call, key } => Self::MissingCountKey { call, key },
-            SupervisorError::RpcEncode(e) => Self::RpcEncode(e),
         }
     }
 }
@@ -177,13 +164,6 @@ mod tests {
         };
         let live_err: SupervisorLiveError = codec_err.into();
         assert!(matches!(live_err, SupervisorLiveError::DecodeChild { .. }));
-    }
-
-    #[test]
-    fn rpc_encode_from_impl() {
-        let inner = RpcEncodeError::InvalidLocalCreation { creation: 0 };
-        let err = SupervisorLiveError::from(inner);
-        assert!(matches!(err, SupervisorLiveError::RpcEncode(_)));
     }
 
     #[test]

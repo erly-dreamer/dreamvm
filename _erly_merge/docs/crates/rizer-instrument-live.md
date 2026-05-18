@@ -240,9 +240,9 @@ pub enum InstrumentLiveError {
         call: &'static str,
         source: InstrumentError,
     },
-    /// Local `Rpc` state machine refused the encoding (only fires for
-    /// `creation == 0`, which the wire layer never produces).
-    RpcEncode(RpcEncodeError),
+    /// The underlying connection did not negotiate `DFLAG_SPAWN`
+    /// (erpc methods require it).
+    SpawnNotNegotiated(SpawnNotNegotiated),
     /// Round-trip exceeded the per-call timeout.
     RpcTimeout { call: &'static str },
     /// Dist channel closed before the reply arrived.
@@ -373,7 +373,7 @@ pub enum InstrumentLiveError {
     -> `UnexpectedReply`, decoded but mismatched ETF ->
     `Decode { source: InstrumentError::_ }`.
   - Per-error-variant unit tests (`UnexpectedReply`,
-    `NotEnabled`, `Decode`, `RpcEncode`, `RpcTimeout`,
+    `NotEnabled`, `Decode`, `SpawnNotNegotiated`, `RpcTimeout`,
     `NodeDown`, `Adapter`).
   - Mock-adapter test: a sequence of `allocations` ->
     `carriers` -> `allocations` against a recorded mock

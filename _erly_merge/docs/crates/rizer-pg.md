@@ -121,12 +121,11 @@ pub enum PgError {
         call: &'static str,
         got: TermDescription,
     },
-    RpcEncode(RpcEncodeError),
 }
 ```
 
 The live wrapping (`rizer-pg-live::PgLiveError`) re-surfaces
-these three variants verbatim and adds four live-only variants
+these two variants verbatim and adds four live-only variants
 (`Connect`, `Adapter`, `RpcTimeout`, `NodeDown`).
 `From<PgError> for PgLiveError` lets live methods
 `?`-propagate.
@@ -137,10 +136,9 @@ crash on older OTP, or a malformed envelope).
 `DecodeMember` fires when an element of the member list is not
 a `Pid`. Neither is expected from a healthy peer.
 
-`RpcEncode` is theoretically reachable only when `Rpc::call`
-rejects a `creation == 0` local-caller identity, which the wire
-layer never produces (ADR 0012). Stays in the enum for
-type-system honesty.
+The former `RpcEncode` variant is gone: `Rpc::new` is
+infallible (`LocalCaller::creation` is `NonZeroU32`; ADR 0012),
+so the encode path cannot fail.
 
 ### Behavioural guarantees
 

@@ -8,7 +8,6 @@
 //! type via `From<AppRuntimeError>`.
 
 use rizer_etf::Term;
-use rizer_rpc::RpcEncodeError;
 
 use crate::keys::ApplicationKey;
 
@@ -46,9 +45,8 @@ pub enum ErrorKey {
 
 /// Errors returned by the sans-io codec for the application BIF family.
 ///
-/// Covers the three failure modes that surface without I/O:
-/// decoder-shape mismatches (`UnexpectedReply`, `DecodeKey`) and the
-/// encode-side `RpcEncode` from the local `Rpc` state machine. The
+/// Covers the failure modes that surface without I/O:
+/// decoder-shape mismatches (`UnexpectedReply`, `DecodeKey`). The
 /// live-drive-loop failures (Connect, Adapter, RpcTimeout, NodeDown)
 /// live in `rizer_app_runtime_live::AppRuntimeLiveError`, which wraps
 /// this type.
@@ -75,17 +73,6 @@ pub enum AppRuntimeError {
         /// Description of the unexpected term shape.
         got: TermDescription,
     },
-
-    /// Local `Rpc` state machine refused the encoding (only fires for
-    /// `creation == 0`, which the wire layer never produces).
-    #[error("rpc encode failed: {0}")]
-    RpcEncode(#[source] RpcEncodeError),
-}
-
-impl From<RpcEncodeError> for AppRuntimeError {
-    fn from(e: RpcEncodeError) -> Self {
-        AppRuntimeError::RpcEncode(e)
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -169,26 +156,19 @@ mod tests {
     }
 
     #[test]
-    fn rpc_encode_from_impl() {
-        let inner = RpcEncodeError::InvalidLocalCreation { creation: 0 };
-        let err = AppRuntimeError::from(inner);
-        assert!(matches!(err, AppRuntimeError::RpcEncode(_)));
-    }
-
-    #[test]
     fn app_runtime_error_clone_and_eq() {
-        let a = AppRuntimeError::RpcEncode(RpcEncodeError::SpawnNotNegotiated);
+        let a = AppRuntimeError::UnexpectedReply {
+            call: "application:which_applications",
+            term: Box::new(Term::Atom(known_atom("nope"))),
+        };
         let b = a.clone();
         assert_eq!(a, b);
 
         let c = AppRuntimeError::DecodeKey {
             call: "application:which_applications",
             key: ErrorKey::WhichApplications,
-            got: TermDescription::Integer(0),
+            got: TermDescription::Atom("garbage".to_owned()),
         };
-        let d = c.clone();
-        assert_eq!(c, d);
-
         assert_ne!(a, c);
     }
 }

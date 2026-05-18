@@ -86,8 +86,8 @@ Worth holding the line on as the project evolves:
 
 - Typed error enums per crate, with the crate's name in the
   type (`BeamParseError`, `EtfDecodeError`, `DistError`,
-  `EpmdError`, `RpcEncodeError`). Variants describe the
-  failure shape; downstreams pattern-match.
+  `EpmdError`, `SpawnNotNegotiated`, `ZeroCreation`). Variants
+  describe the failure shape; downstreams pattern-match.
 - **Closed adapter vs open extension trait.** Most rizer
   crates are closed adapters that wrap a specific pipeline
   (one decode path, one protocol, one backend); their error

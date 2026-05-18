@@ -407,15 +407,16 @@ pub fn extract_alias(msg: &DistMessage) -> Option<(Ref, Pid)> {
 /// canonical default is plenty for the lifecycle and reply-unwrapping
 /// suites every live-wrapper crate ships.
 pub fn mock_local_caller() -> LocalCaller {
-    LocalCaller {
-        node: NodeName::parse("rizer@127.0.0.1").expect("valid node name"),
-        creation: 1,
-    }
+    LocalCaller::try_from_raw(
+        NodeName::parse("rizer@127.0.0.1").expect("valid node name"),
+        1,
+    )
+    .expect("nonzero literal")
 }
 
 /// Canonical test [`Rpc`] state built from [`mock_local_caller`].
 pub fn mock_rpc() -> Rpc {
-    Rpc::new(mock_local_caller(), false).expect("Rpc::new with creation=1")
+    Rpc::new(mock_local_caller(), false)
 }
 
 /// Canonical test [`PeerInfo`] -- `target@127.0.0.1`, creation = 7.
