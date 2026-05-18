@@ -1,0 +1,120 @@
+use std::fmt;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use crate::clock::ClockSource;
+
+/// Keepalive (tick) configuration for a `DistConnection`.
+///
+/// Default values match OTP's `kernel.app.src` and `dist_util.erl` defaults:
+/// 60-second `net_ticktime`, intensity 4 (tick every 15 s).
+///
+/// Reference: `lib/kernel/src/dist_util.erl` `setup_timer`, `con_loop`.
+pub struct TickConfig {
+    /// How long without inbound data before the peer is declared dead.
+    ///
+    /// Default: 60 s. Matches OTP's `net_ticktime`.
+    pub net_ticktime: Duration,
+    /// Divisor controlling how often ticks are sent.
+    ///
+    /// `tick_interval = net_ticktime / tick_intensity`.
+    /// Default: 4 (so ticks fire every 15 s by default).
+    ///
+    /// Must be in `4..=1000`; values outside this range cause
+    /// [`connect`](crate::connect) to return [`crate::DistBlockingError::InvalidTickConfig`].
+    pub tick_intensity: u32,
+    /// Maximum duration of a single inner read in [`crate::DistConnection::poll`].
+    ///
+    /// Default: 1 s. Caps how long one `poll` iteration waits for bytes.
+    pub poll_interval: Duration,
+    /// Maximum bytes allowed to accumulate in the write buffer.
+    ///
+    /// Default: 16 MiB. Exceeding this causes
+    /// [`crate::DistBlockingError::WriteBufferFull`].
+    pub max_pending_writes_bytes: usize,
+    /// Backpressure warning threshold as a percentage of `max_pending_writes_bytes`.
+    ///
+    /// A [`crate::DistConnectionEvent::BackpressureWarning`] is emitted when the
+    /// pending write buffer exceeds this percentage of the cap. Must be in
+    /// `1..=99` and strictly greater than `backpressure_recover_pct`.
+    ///
+    /// Default: 50.
+    pub backpressure_warn_pct: u8,
+    /// Backpressure recovery threshold as a percentage of `max_pending_writes_bytes`.
+    ///
+    /// A [`crate::DistConnectionEvent::BackpressureRecovered`] is emitted when the
+    /// pending write buffer drops below this percentage of the cap after a
+    /// warning was already emitted. Must be in `1..=99` and strictly less
+    /// than `backpressure_warn_pct`.
+    ///
+    /// Default: 25.
+    pub backpressure_recover_pct: u8,
+    /// Optional injectable clock source for tick arithmetic.
+    ///
+    /// When `None` (default), [`Instant::now`] is used. Tests may inject a
+    /// custom [`ClockSource`] to control tick timing deterministically.
+    pub clock_source: Option<Arc<dyn ClockSource>>,
+}
+
+impl Default for TickConfig {
+    fn default() -> Self {
+        Self {
+            net_ticktime: Duration::from_secs(60),
+            tick_intensity: 4,
+            poll_interval: Duration::from_secs(1),
+            max_pending_writes_bytes: 16 * 1024 * 1024,
+            backpressure_warn_pct: 50,
+            backpressure_recover_pct: 25,
+            clock_source: None,
+        }
+    }
+}
+
+impl fmt::Debug for TickConfig {
+    // Manual Debug to avoid printing Arc<dyn ClockSource>.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TickConfig")
+            .field("net_ticktime", &self.net_ticktime)
+            .field("tick_intensity", &self.tick_intensity)
+            .field("poll_interval", &self.poll_interval)
+            .field("max_pending_writes_bytes", &self.max_pending_writes_bytes)
+            .field("backpressure_warn_pct", &self.backpressure_warn_pct)
+            .field("backpressure_recover_pct", &self.backpressure_recover_pct)
+            .field(
+                "clock_source",
+                &self.clock_source.as_ref().map(|_| "<ClockSource>"),
+            )
+            .finish()
+    }
+}
+
+impl Clone for TickConfig {
+    fn clone(&self) -> Self {
+        Self {
+            net_ticktime: self.net_ticktime,
+            tick_intensity: self.tick_intensity,
+            poll_interval: self.poll_interval,
+            max_pending_writes_bytes: self.max_pending_writes_bytes,
+            backpressure_warn_pct: self.backpressure_warn_pct,
+            backpressure_recover_pct: self.backpressure_recover_pct,
+            clock_source: self.clock_source.clone(),
+        }
+    }
+}
+
+impl TickConfig {
+    /// Compute `tick_interval = net_ticktime / tick_intensity`.
+    ///
+    /// This mirrors `dist_util.erl`'s formula.
+    pub fn tick_interval(&self) -> Duration {
+        self.net_ticktime / self.tick_intensity
+    }
+
+    /// Return the current instant per the configured clock source.
+    pub(crate) fn clock_now(&self) -> Instant {
+        self.clock_source
+            .as_ref()
+            .map(|c| c.now())
+            .unwrap_or_else(Instant::now)
+    }
+}

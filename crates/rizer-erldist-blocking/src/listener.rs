@@ -1,0 +1,682 @@
+use std::fmt;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::time::{Duration, Instant};
+
+use rizer_erldist::{
+    CloseReason, Connection, DFlags, Framing, Handshake, HandshakeEvent, HandshakeIdentity,
+    PeerInfo,
+};
+use rizer_symbols::NodeName;
+
+use crate::connection::DistConnection;
+use crate::error::DistBlockingError;
+use crate::events::TimeoutStage;
+use crate::handshake::{build_dist_connection, run_acceptor_handshake_inner};
+use crate::internal::{
+    build_challenge_ack_frame, build_send_challenge_frame, compute_digest, encode_status_frame,
+    is_timeout_error,
+};
+use crate::options::{AcceptDecision, AcceptOptions};
+
+/// A listening Erlang distribution node that accepts incoming connections.
+///
+/// Created by [`crate::bind`]. Keeps the EPMD registration alive via the
+/// held [`EpmdRegistration`]; dropping `DistListener` deregisters the node.
+///
+/// Drive via [`DistListener::accept`] or [`DistListener::accept_with_timeout`].
+pub struct DistListener {
+    pub(crate) listener: TcpListener,
+    pub(crate) local: HandshakeIdentity,
+    pub(crate) cookie: String,
+    pub(crate) options: AcceptOptions,
+    /// Kept alive to maintain the EPMD registration.
+    #[allow(dead_code)]
+    pub(crate) epmd_reg: rizer_epmd_blocking::EpmdRegistration,
+    pub(crate) epmd_port: u16,
+    pub(crate) accept_predicate: Box<dyn Fn(&NodeName) -> AcceptDecision + Send + Sync>,
+    pub(crate) pending_handshakes: u32,
+}
+
+impl fmt::Debug for DistListener {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DistListener")
+            .field("local", &self.local)
+            .field("epmd_port", &self.epmd_port)
+            .field("pending_handshakes", &self.pending_handshakes)
+            .finish_non_exhaustive()
+    }
+}
+
+impl DistListener {
+    /// The local address the listener is bound to.
+    pub fn local_addr(&self) -> SocketAddr {
+        self.listener
+            .local_addr()
+            .expect("DistListener: listener still bound")
+    }
+
+    /// The port registered with EPMD.
+    pub fn epmd_registered_port(&self) -> u16 {
+        self.epmd_port
+    }
+
+    /// Set the accept predicate.
+    ///
+    /// The predicate is called with the peer's `NodeName` (parsed from the
+    /// `send_name` frame) before any challenge handshake. Return one of
+    /// the [`AcceptDecision`] variants to control what happens.
+    ///
+    /// Default: always [`AcceptDecision::Accept`].
+    pub fn set_accept_predicate(
+        &mut self,
+        predicate: Box<dyn Fn(&NodeName) -> AcceptDecision + Send + Sync>,
+    ) {
+        self.accept_predicate = predicate;
+    }
+
+    /// Accept the next incoming connection, blocking indefinitely.
+    pub fn accept(&mut self) -> Result<DistConnection, DistBlockingError> {
+        self.accept_with_timeout(Duration::from_secs(u64::MAX / 2))
+    }
+
+    /// Accept the next incoming connection, blocking for at most `timeout`.
+    ///
+    /// Returns `Err(Timeout { AcceptHandshakeRead })` if no connection arrives
+    /// within the timeout.
+    pub fn accept_with_timeout(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<DistConnection, DistBlockingError> {
+        if self.pending_handshakes >= self.options.max_simultaneous_handshakes {
+            return Err(DistBlockingError::TooManyPendingHandshakes {
+                limit: self.options.max_simultaneous_handshakes,
+            });
+        }
+
+        self.pending_handshakes += 1;
+        let result = self.run_accept(timeout);
+        self.pending_handshakes = self.pending_handshakes.saturating_sub(1);
+        result
+    }
+
+    fn run_accept(&self, timeout: Duration) -> Result<DistConnection, DistBlockingError> {
+        let deadline = Instant::now() + timeout;
+        self.listener
+            .set_nonblocking(true)
+            .map_err(|source| DistBlockingError::Accept { source })?;
+
+        let stream = loop {
+            match self.listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(e) if is_timeout_error(&e) || e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if Instant::now() >= deadline {
+                        self.listener.set_nonblocking(false).ok();
+                        return Err(DistBlockingError::Timeout {
+                            stage: TimeoutStage::AcceptHandshakeRead,
+                        });
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(source) => {
+                    self.listener.set_nonblocking(false).ok();
+                    return Err(DistBlockingError::Accept { source });
+                }
+            }
+        };
+        self.listener.set_nonblocking(false).ok();
+
+        self.run_acceptor_handshake(stream)
+    }
+
+    fn run_acceptor_handshake(
+        &self,
+        mut stream: TcpStream,
+    ) -> Result<DistConnection, DistBlockingError> {
+        // OTP sets TCP_NODELAY on all distribution sockets (inet_tcp_dist.erl,
+        // f_setopts_pre_nodeup). Best-effort: connection still works if ignored.
+        stream.set_nodelay(true).ok();
+        stream
+            .set_read_timeout(Some(self.options.handshake_timeout))
+            .ok();
+        stream
+            .set_write_timeout(Some(self.options.handshake_timeout))
+            .ok();
+
+        // Read the send_name frame: 2-byte length prefix + body.
+        let mut len_buf = [0u8; 2];
+        stream
+            .read_exact(&mut len_buf)
+            .map_err(|source| DistBlockingError::Read { source })?;
+        let frame_len = u16::from_be_bytes(len_buf) as usize;
+        let mut frame_body = vec![0u8; frame_len];
+        stream
+            .read_exact(&mut frame_body)
+            .map_err(|source| DistBlockingError::Read { source })?;
+
+        // Parse peer NodeName for the accept predicate.
+        // Frame body layout (after the 2-byte length prefix):
+        //   [0]       = tag = 'N'
+        //   [1..9]    = Flags:u64 big-endian
+        //   [9..13]   = Creation:u32 big-endian
+        //   [13..15]  = NameLen:u16 big-endian
+        //   [15..]    = Name (UTF-8)
+        let peer_name_parsed = if frame_body.len() >= 15 && frame_body[0] == b'N' {
+            let name_len = u16::from_be_bytes([frame_body[13], frame_body[14]]) as usize;
+            if frame_body.len() >= 15 + name_len {
+                let name_bytes = &frame_body[15..15 + name_len];
+                std::str::from_utf8(name_bytes)
+                    .ok()
+                    .and_then(|s| NodeName::parse(s).ok())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        // Evaluate accept predicate.
+        let decision = match &peer_name_parsed {
+            Some(name) => (self.accept_predicate)(name),
+            None => AcceptDecision::Accept, // can't parse name; let state machine handle
+        };
+
+        match decision {
+            AcceptDecision::Accept => {
+                // Reconstitute the full frame (length prefix + body) and feed
+                // to the Handshake::accept state machine.
+                let mut full_frame = Vec::with_capacity(2 + frame_len);
+                full_frame.extend_from_slice(&len_buf);
+                full_frame.extend_from_slice(&frame_body);
+                self.run_acceptor_state_machine(stream, &full_frame)
+            }
+            AcceptDecision::AllowSimultaneous => {
+                self.run_manual_acceptor_handshake(stream, &frame_body, b"ok_simultaneous")
+            }
+            AcceptDecision::Refuse => {
+                let status_frame = encode_status_frame(b"nok");
+                stream.write_all(&status_frame).ok();
+                let peer = peer_name_parsed
+                    .unwrap_or_else(|| NodeName::parse("unknown@unknown").expect("static valid"));
+                Err(DistBlockingError::AcceptRefused {
+                    peer,
+                    decision: AcceptDecision::Refuse,
+                })
+            }
+            AcceptDecision::NotAllowed => {
+                let status_frame = encode_status_frame(b"not_allowed");
+                stream.write_all(&status_frame).ok();
+                let peer = peer_name_parsed
+                    .unwrap_or_else(|| NodeName::parse("unknown@unknown").expect("static valid"));
+                Err(DistBlockingError::AcceptRefused {
+                    peer,
+                    decision: AcceptDecision::NotAllowed,
+                })
+            }
+        }
+    }
+
+    /// Use `Handshake::accept` state machine for the normal Accept path.
+    fn run_acceptor_state_machine(
+        &self,
+        mut stream: TcpStream,
+        initial_bytes: &[u8],
+    ) -> Result<DistConnection, DistBlockingError> {
+        let mut handshake = Handshake::accept(self.local.clone(), &self.cookie, Framing::Packet2);
+
+        // Seed the state machine with the already-read send_name bytes.
+        let events = handshake.feed_bytes(initial_bytes);
+        self.dispatch_handshake_events(&mut stream, events, &mut handshake)?;
+
+        let mut read_buf = vec![0u8; 4096];
+        let (peer_info, negotiated_flags) = 'hs: loop {
+            let n = match stream.read(&mut read_buf) {
+                Ok(0) => {
+                    return Err(DistBlockingError::ClosedDuringHandshake {
+                        reason: CloseReason::Eof,
+                    });
+                }
+                Ok(n) => n,
+                Err(e) if is_timeout_error(&e) => {
+                    return Err(DistBlockingError::Timeout {
+                        stage: TimeoutStage::AcceptHandshakeRead,
+                    });
+                }
+                Err(source) => return Err(DistBlockingError::Read { source }),
+            };
+
+            let events = handshake.feed_bytes(&read_buf[..n]);
+            for event in events {
+                match event {
+                    HandshakeEvent::WriteBytes(bytes) => {
+                        stream.write_all(&bytes).map_err(|e| {
+                            if is_timeout_error(&e) {
+                                DistBlockingError::Timeout {
+                                    stage: TimeoutStage::AcceptHandshakeWrite,
+                                }
+                            } else {
+                                DistBlockingError::Write { source: e }
+                            }
+                        })?;
+                    }
+                    HandshakeEvent::HandshakeComplete {
+                        peer,
+                        negotiated_flags,
+                    } => {
+                        break 'hs (peer, negotiated_flags);
+                    }
+                    HandshakeEvent::AuthFailed { stage } => {
+                        return Err(DistBlockingError::AuthFailed { stage });
+                    }
+                    HandshakeEvent::UnsupportedVersion { peer_supports } => {
+                        return Err(DistBlockingError::PeerVersionTooOld { peer_supports });
+                    }
+                    HandshakeEvent::MissingMandatoryFlag { flag } => {
+                        return Err(DistBlockingError::MissingMandatoryFlag { flag });
+                    }
+                    HandshakeEvent::Closed { reason } => {
+                        return Err(DistBlockingError::ClosedDuringHandshake { reason });
+                    }
+                    HandshakeEvent::StatusAlive { .. } => {}
+                    HandshakeEvent::DynamicNameAssigned { .. } => {}
+                    HandshakeEvent::EarlyStatus { .. } => {}
+                    HandshakeEvent::ChallengeReplyMismatch { .. } => {}
+                    HandshakeEvent::FlagNegotiationFailed { .. } => {}
+                }
+            }
+        };
+
+        let connection = handshake.into_connection().expect(
+            "Handshake::into_connection invariant: HandshakeComplete was observed in the loop",
+        );
+
+        stream
+            .set_read_timeout(Some(self.options.tick.poll_interval))
+            .map_err(|source| DistBlockingError::Read { source })?;
+        stream
+            .set_write_timeout(Some(self.options.tick.poll_interval))
+            .map_err(|source| DistBlockingError::Write { source })?;
+
+        let now = self.options.tick.clock_now();
+        Ok(build_dist_connection(
+            stream,
+            connection,
+            peer_info,
+            negotiated_flags,
+            self.options.tick.clone(),
+            now,
+            self.local.node_name.clone(),
+            self.local.creation(),
+        ))
+    }
+
+    /// Dispatch initial handshake events from `feed_bytes` back to the stream.
+    fn dispatch_handshake_events(
+        &self,
+        stream: &mut TcpStream,
+        events: Vec<HandshakeEvent>,
+        _handshake: &mut Handshake,
+    ) -> Result<(), DistBlockingError> {
+        for event in events {
+            match event {
+                HandshakeEvent::WriteBytes(bytes) => {
+                    stream.write_all(&bytes).map_err(|e| {
+                        if is_timeout_error(&e) {
+                            DistBlockingError::Timeout {
+                                stage: TimeoutStage::AcceptHandshakeWrite,
+                            }
+                        } else {
+                            DistBlockingError::Write { source: e }
+                        }
+                    })?;
+                }
+                HandshakeEvent::Closed { reason } => {
+                    return Err(DistBlockingError::ClosedDuringHandshake { reason });
+                }
+                HandshakeEvent::AuthFailed { stage } => {
+                    return Err(DistBlockingError::AuthFailed { stage });
+                }
+                HandshakeEvent::MissingMandatoryFlag { flag } => {
+                    return Err(DistBlockingError::MissingMandatoryFlag { flag });
+                }
+                // Other events (StatusAlive, EarlyStatus, etc.): loop.
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Manual handshake for `AllowSimultaneous` path.
+    ///
+    /// The state machine always emits status `ok`; for `ok_simultaneous` we
+    /// must drive the handshake manually. We re-use the same MD5-based
+    /// challenge-response protocol. The send_name frame body is already
+    /// available in `frame_body` (without the 2-byte length prefix).
+    fn run_manual_acceptor_handshake(
+        &self,
+        mut stream: TcpStream,
+        frame_body: &[u8],
+        status_bytes: &[u8],
+    ) -> Result<DistConnection, DistBlockingError> {
+        // Send custom status.
+        let status_frame = encode_status_frame(status_bytes);
+        stream.write_all(&status_frame).map_err(|e| {
+            if is_timeout_error(&e) {
+                DistBlockingError::Timeout {
+                    stage: TimeoutStage::AcceptHandshakeWrite,
+                }
+            } else {
+                DistBlockingError::Write { source: e }
+            }
+        })?;
+
+        // Parse peer flags and creation from send_name body (tag is frame_body[0]).
+        let peer_flags_bits = if frame_body.len() >= 9 {
+            u64::from_be_bytes(frame_body[1..9].try_into().unwrap_or([0u8; 8]))
+        } else {
+            DFlags::default().bits()
+        };
+        let peer_flags = DFlags::from_bits(peer_flags_bits);
+
+        // Negotiate flags: intersection with local flags.
+        let local_flags = self.local.dflags;
+        let negotiated_flags = DFlags::from_bits(local_flags.bits() & peer_flags.bits());
+
+        // Generate a challenge from system time subsec nanos.
+        let challenge: u32 = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .subsec_nanos();
+
+        let local_name = self.local.node_name.to_string();
+        // Send send_challenge.
+        let challenge_frame = build_send_challenge_frame(
+            negotiated_flags.bits(),
+            challenge,
+            self.local.creation(),
+            &local_name,
+        );
+        stream.write_all(&challenge_frame).map_err(|e| {
+            if is_timeout_error(&e) {
+                DistBlockingError::Timeout {
+                    stage: TimeoutStage::AcceptHandshakeWrite,
+                }
+            } else {
+                DistBlockingError::Write { source: e }
+            }
+        })?;
+
+        // Read challenge_reply: [2-byte len][body: 'r' + challenge:4 + digest:16]
+        let mut len_buf = [0u8; 2];
+        stream
+            .read_exact(&mut len_buf)
+            .map_err(|source| DistBlockingError::Read { source })?;
+        let reply_len = u16::from_be_bytes(len_buf) as usize;
+        let mut reply_body = vec![0u8; reply_len];
+        stream
+            .read_exact(&mut reply_body)
+            .map_err(|source| DistBlockingError::Read { source })?;
+
+        // Verify digest: MD5(cookie || challenge_decimal)
+        if reply_body.len() < 17 || reply_body[0] != b'r' {
+            return Err(DistBlockingError::AuthFailed {
+                stage: rizer_erldist::AuthStage::ChallengeReply,
+            });
+        }
+        let received_digest: [u8; 16] =
+            reply_body[5..21]
+                .try_into()
+                .map_err(|_| DistBlockingError::AuthFailed {
+                    stage: rizer_erldist::AuthStage::ChallengeReply,
+                })?;
+        let expected_digest = compute_digest(&self.cookie, challenge);
+        if received_digest != expected_digest {
+            return Err(DistBlockingError::AuthFailed {
+                stage: rizer_erldist::AuthStage::ChallengeReply,
+            });
+        }
+
+        // Extract initiator's challenge from reply_body[1..5].
+        let initiator_challenge =
+            u32::from_be_bytes(reply_body[1..5].try_into().unwrap_or([0u8; 4]));
+
+        // Send challenge_ack.
+        let ack_digest = compute_digest(&self.cookie, initiator_challenge);
+        let ack_frame = build_challenge_ack_frame(&ack_digest);
+        stream.write_all(&ack_frame).map_err(|e| {
+            if is_timeout_error(&e) {
+                DistBlockingError::Timeout {
+                    stage: TimeoutStage::AcceptHandshakeWrite,
+                }
+            } else {
+                DistBlockingError::Write { source: e }
+            }
+        })?;
+
+        // Determine peer creation from send_name body.
+        let peer_creation = if frame_body.len() >= 13 {
+            u32::from_be_bytes(frame_body[9..13].try_into().unwrap_or([0u8; 4]))
+        } else {
+            0
+        };
+
+        // Determine peer name.
+        let peer_node_name = if frame_body.len() >= 15 {
+            let name_len = u16::from_be_bytes([frame_body[13], frame_body[14]]) as usize;
+            if frame_body.len() >= 15 + name_len {
+                std::str::from_utf8(&frame_body[15..15 + name_len])
+                    .ok()
+                    .and_then(|s| NodeName::parse(s).ok())
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+        .unwrap_or_else(|| NodeName::parse("unknown@unknown").expect("static valid"));
+
+        let peer_info = PeerInfo {
+            name: peer_node_name,
+            creation: peer_creation,
+        };
+
+        let connection =
+            Connection::establish(negotiated_flags, self.local.creation(), peer_info.creation);
+
+        stream
+            .set_read_timeout(Some(self.options.tick.poll_interval))
+            .map_err(|source| DistBlockingError::Read { source })?;
+        stream
+            .set_write_timeout(Some(self.options.tick.poll_interval))
+            .map_err(|source| DistBlockingError::Write { source })?;
+
+        let now = self.options.tick.clock_now();
+        Ok(build_dist_connection(
+            stream,
+            connection,
+            peer_info,
+            negotiated_flags,
+            self.options.tick.clone(),
+            now,
+            self.local.node_name.clone(),
+            self.local.creation(),
+        ))
+    }
+}
+
+/// Start a listening Erlang distribution node.
+///
+/// Binds `addr`, registers with EPMD, and returns a [`DistListener`].
+/// The `DistListener` keeps the EPMD registration alive; dropping it
+/// deregisters the node.
+///
+/// Validates `options.tick` before any I/O.
+pub fn bind(
+    addr: SocketAddr,
+    local: HandshakeIdentity,
+    cookie: String,
+    options: AcceptOptions,
+) -> Result<DistListener, DistBlockingError> {
+    options.validate()?;
+
+    let listener =
+        TcpListener::bind(addr).map_err(|source| DistBlockingError::Bind { addr, source })?;
+    let actual_port = listener
+        .local_addr()
+        .map_err(|source| DistBlockingError::Bind { addr, source })?
+        .port();
+
+    let req =
+        rizer_epmd_blocking::RegisterRequest::new(local.node_name.name().to_owned(), actual_port);
+    let epmd_reg = rizer_epmd_blocking::register(&req, &options.epmd)
+        .map_err(|source| DistBlockingError::EpmdRegister { source })?;
+
+    Ok(DistListener {
+        listener,
+        local,
+        cookie,
+        epmd_port: actual_port,
+        options,
+        epmd_reg,
+        accept_predicate: Box::new(|_| AcceptDecision::Accept),
+        pending_handshakes: 0,
+    })
+}
+
+/// Test helper: bind without EPMD registration.
+///
+/// The public surface is always [`bind`]. This variant exists solely for
+/// unit tests that need an acceptor without a running EPMD daemon.
+///
+/// **Not intended for production use.**
+#[doc(hidden)]
+pub fn bind_without_epmd(
+    addr: SocketAddr,
+    local: HandshakeIdentity,
+    cookie: String,
+    options: AcceptOptions,
+) -> Result<DistListenerNoEpmd, DistBlockingError> {
+    options.validate()?;
+
+    let listener =
+        TcpListener::bind(addr).map_err(|source| DistBlockingError::Bind { addr, source })?;
+    let epmd_port = listener
+        .local_addr()
+        .map_err(|source| DistBlockingError::Bind { addr, source })?
+        .port();
+
+    Ok(DistListenerNoEpmd {
+        listener,
+        local,
+        cookie,
+        options,
+        epmd_port,
+        accept_predicate: Box::new(|_| AcceptDecision::Accept),
+        pending_handshakes: 0,
+    })
+}
+
+/// Test-only listener variant without EPMD registration.
+///
+/// Returned by [`bind_without_epmd`]. Exposes the same accept interface as
+/// [`DistListener`] but does not hold an [`EpmdRegistration`].
+#[doc(hidden)]
+pub struct DistListenerNoEpmd {
+    listener: TcpListener,
+    local: HandshakeIdentity,
+    cookie: String,
+    options: AcceptOptions,
+    epmd_port: u16,
+    accept_predicate: Box<dyn Fn(&NodeName) -> AcceptDecision + Send + Sync>,
+    pending_handshakes: u32,
+}
+
+impl fmt::Debug for DistListenerNoEpmd {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DistListenerNoEpmd")
+            .field("local", &self.local)
+            .field("epmd_port", &self.epmd_port)
+            .field("pending_handshakes", &self.pending_handshakes)
+            .finish_non_exhaustive()
+    }
+}
+
+impl DistListenerNoEpmd {
+    /// The local address the listener is bound to.
+    pub fn local_addr(&self) -> SocketAddr {
+        self.listener
+            .local_addr()
+            .expect("DistListenerNoEpmd: listener still bound")
+    }
+
+    /// The port that would be registered with EPMD.
+    pub fn epmd_registered_port(&self) -> u16 {
+        self.epmd_port
+    }
+
+    /// Set the accept predicate.
+    pub fn set_accept_predicate(
+        &mut self,
+        predicate: Box<dyn Fn(&NodeName) -> AcceptDecision + Send + Sync>,
+    ) {
+        self.accept_predicate = predicate;
+    }
+
+    /// Accept the next incoming connection, blocking indefinitely.
+    pub fn accept(&mut self) -> Result<DistConnection, DistBlockingError> {
+        self.accept_with_timeout(Duration::from_secs(u64::MAX / 2))
+    }
+
+    /// Accept the next incoming connection, blocking for at most `timeout`.
+    pub fn accept_with_timeout(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<DistConnection, DistBlockingError> {
+        if self.pending_handshakes >= self.options.max_simultaneous_handshakes {
+            return Err(DistBlockingError::TooManyPendingHandshakes {
+                limit: self.options.max_simultaneous_handshakes,
+            });
+        }
+
+        self.pending_handshakes += 1;
+        let result = self.run_accept(timeout);
+        self.pending_handshakes = self.pending_handshakes.saturating_sub(1);
+        result
+    }
+
+    fn run_accept(&self, timeout: Duration) -> Result<DistConnection, DistBlockingError> {
+        let deadline = Instant::now() + timeout;
+        self.listener
+            .set_nonblocking(true)
+            .map_err(|source| DistBlockingError::Accept { source })?;
+
+        let stream = loop {
+            match self.listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(e) if is_timeout_error(&e) || e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if Instant::now() >= deadline {
+                        self.listener.set_nonblocking(false).ok();
+                        return Err(DistBlockingError::Timeout {
+                            stage: TimeoutStage::AcceptHandshakeRead,
+                        });
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(source) => {
+                    self.listener.set_nonblocking(false).ok();
+                    return Err(DistBlockingError::Accept { source });
+                }
+            }
+        };
+        self.listener.set_nonblocking(false).ok();
+
+        // Delegate to a shared helper using the same logic as DistListener.
+        run_acceptor_handshake_inner(
+            stream,
+            &self.local,
+            &self.cookie,
+            &self.options,
+            &self.accept_predicate,
+        )
+    }
+}
