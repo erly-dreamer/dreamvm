@@ -85,7 +85,7 @@ scope doc for the design contract.
 | `rizer-cluster-live`           | 7    | 3    | anticipated                  | `docs/crates/rizer-cluster-live.md` |
 | `rizer-cluster-fanout`         | 7    | 3    | ready (v0.1)                 | `docs/crates/rizer-cluster-fanout.md` |
 | `rizer-erldist-tls-blocking`   | 5    | 3    | ready (v0.1)                 | `docs/crates/rizer-erldist-tls-blocking.md` |
-| `rizer-erl-rewrite`            | 3    | 3    | anticipated                  | `docs/crates/rizer-erl-rewrite.md` |
+| `rizer-erl-rewrite`            | 3    | 3    | ready (v0.1)                 | `docs/crates/rizer-erl-rewrite.md` |
 | `rizer-node`                   | 7    | 4    | anticipated                  | `docs/crates/rizer-node.md` |
 | `rizer-cover-live`             | 7    | 5    | anticipated                  | `docs/crates/rizer-cover-live.md` |
 
@@ -339,7 +339,7 @@ when the crate actually lands. Scope docs at
 | `rizer-cluster-fanout`         | 7    | 5     | ready (v0.1) |
 | `rizer-node`                   | 7    | 5     | anticipated |
 | `rizer-cover-live`             | 7    | 5     | anticipated |
-| `rizer-erl-rewrite`            | 3    | 6     | anticipated |
+| `rizer-erl-rewrite`            | 3    | 6     | ready (v0.1) |
 | `rizer-explorer`               | 9    | 5     | ready (v0.1) |
 | `rizer-spec`                   | 3    | 6     | ready (v0.1) |
 | `rizer-beam-diff`              | 3    | 6     | ready (v0.1) |

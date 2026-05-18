@@ -34,56 +34,70 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Wave 3 chunk 3: `rizer-erl-rewrite`.** Source-text rewriter
-sibling to `rizer-erl-ast`; no dist-tier dependency, so it can
-land in parallel with the Wave 4 lift. See
-`docs/crates/rizer-erl-rewrite.md` for scope.
+**Wave 4: `rizer-node` Mode B (hidden) + Mode C (visible).** The
+heaviest single foundation-buildout piece; benefits from Wave 3
+landing first. See `docs/crates/rizer-node.md` for scope. Open
+question on `rizer-node` Mode C concurrency model when
+`SpawnHandler` is long-running (dedicated executor / per-peer task /
+block read loop) is captured in *Open questions* below; resolve as
+part of the buildout.
 
 ## Last completed
 
-**`rizer-erldist-tls-blocking` v0.1.** Rustls-backed TLS-dist
-sibling of `rizer-erldist-blocking`, same `rizer_erldist::Adapter`
-trait, same `Handshake` / `Connection` state machines driven over
-`rustls::StreamOwned<_, TcpStream>` instead of raw TCP. Wire-
-compatible with OTP's `inet_tls_dist`: TLS handshake first, then
-dist handshake over the encrypted channel. Verified against
-`inet_tls_dist.erl`'s `do_setup/7` (initiator) and `accept_one/3`
-(acceptor).
+**`rizer-erl-rewrite` v0.1.** AST-rewriter framework over
+`rizer_erl_ast::Module`. Four passes (`DesugarBooleanOps`,
+`RenumberForBranches`, `Instrument`, `Uninstrument`) plus a `Pass`
+trait, `run_passes` runner, `BranchMap` side output, and a typed
+`RewriteError`. Sans-io per ADR 0002; identity types via
+`rizer_symbols::FunctionRef` per ADR 0004; layer 3 in xtask
+`layer_map`.
 
-Public surface: `connect`, `TlsListener::bind` / `accept`,
-`TlsDistConnection` with the same lifecycle contract as the
-plaintext sibling (`send` / `poll` / `peer` / `negotiated_flags`
-/ `negotiated_tls_version` / `negotiated_cipher_suite` /
-`lifecycle_events` / `health_check` / `stats` / `close` / `Drop`).
-All three `TlsMode`s (ServerAuth, MutualAuth, Insecure)
-exercised end-to-end against an in-process TLS harness;
-`ClientCertVerifier` / `ServerCertVerifier` hooks with
-`catch_unwind` panic-catch shim that surfaces as a typed
-`TlsCertVerification` error without propagating across thread
-boundaries. `tls_config_from_pem_files` /
-`tls_server_config_from_pem_files` ergonomic helpers; per-variant
-unit tests for every `TlsDistBlockingError` and `ConfigError`
-shape.
+Desugar follows `sys_coverage.erl::bool_switch/5`: three-arm
+`case` rewrite with the `erlang:error({badarg, X})` catch-all
+flagged `generated=true` on the synthetic clause's anno; aux-var
+collision avoidance over the module-wide variable set mirrors
+`sys_coverage.erl::aux_var/2`; guard positions are skipped (and
+left intact at every nested clause depth, not just top-level
+function clauses). Renumber emits only `BranchLabel::Clause` at
+v0.1 -- the canonical pipeline runs desugar first, and the
+deferred-with-rationale boolean-op / GuardArm variants will land
+with the consumer that drives them rather than as unexercised
+scaffolding. Instrument carries `CounterAdd` (modern OTP cover
+shape: `counters:add(Cref, Idx, 1)`) and `Custom(CustomBumpArgs)`
+templates; both produce calls discarded for their side effect.
+Uninstrument removes calls structurally by callee atoms;
+round-trips with Instrument when the original module did not call
+the bump M:F.
 
-Two notable contract refinements landed during the review-fix
-chunk: `TlsHandshakeIo` was split from `TlsHandshake` so that
-`io::Error` sources during the TLS handshake remain pattern-
-matchable rather than collapsed into a `rustls::Error::General`
-string; `TlsServerConfig` with `MutualAuth` now requires a
-`client_cert_verifier` hook (`ConfigError::MissingClientVerifier`
-otherwise) because rustls has no implicit "verify against the
-server's own CA" fallback for client certs, and silently
-installing an accept-any verifier would have defeated the mode.
-`TlsListener::bind` builds the `rustls::ServerConfig` eagerly and
-caches it as `Arc<ServerConfig>`, so config errors surface from
-`bind` not lazily on first `accept`.
+Differential discipline is the realfixture differential test
+(per the ADR 0016 adapter-crate pattern, no committed oracle
+TOML): pretty-print the rewritten Module via
+`rizer_erl_ast::print_module`, drive
+`crates/xtask/oracles/erl-rewrite/probe.erl` through `escript` to
+compile and apply both original and rewritten with the same
+inputs, assert observed return values match. Five fixtures
+(`bool_ops`, `case_if`, `guards`, `comprehensions`, `nested`)
+committed as `.erl` + `.beam` (compiled on the mise-pinned BEAM
+toolchain).
 
-Realotp `#[ignore]`-gated test starts a real OTP node with
-`-proto_dist inet_tls -ssl_dist_optfile <path>`, rewriting the
-optfile template to absolute paths to the committed PEM fixtures
-in `tests/fixtures/tls/` (rcgen-generated). Per ADR 0016
-(adapter-crate oracle carve-out), no committed oracle TOML; the
-integration test is the live differential.
+Two `rizer-erl-ast::print` bugs surfaced via the rewriter's
+compile-and-execute path and landed as a separate fix commit:
+case / if / receive / try / maybe multi-clause nodes lacked `;`
+between clauses (OTP `erl_parse` rejected the output), and `if`
+clauses carried a spurious `when` prefix. The existing
+`printer_unit` tests only `contains()`-checked bodies; dedicated
+separator-assertion tests were added.
+
+Review-fix commit closed two BLOCKERs: `Instrument` silently
+coerced arity > 255 to `u8::MAX` (now `InvariantViolation`); the
+renumber pass skipped comprehension qualifiers, leaving inner
+`case` / `if` / lambda nodes unentered in the `BranchMap`
+(regression test locks in the fix). The walker's `skip_guards:
+bool` knob was collapsed in the same commit -- only `true` was
+ever passed at the entry, but `walk_clauses_full` was passing
+`false` for nested lambda / case / try / receive / maybe
+sub-clauses, leaking the "rewrite guards" path the public
+surface promised to avoid.
 
 
 ## Up next
@@ -99,18 +113,20 @@ strategy`, `rizer-cluster-fanout`, `rizer-erldist-tls-blocking`,
 erldist`, `rizer-erldist-blocking`, `rizer-rpc`, `rizer-cluster`.
 Pre-1.0 widening; no version bumps. Per-crate detail in
 `docs/crates/<name>.md`; implementation runs in five waves with
-Wave 2 now in *Now* (Wave 1 done).
+Wave 4 now in *Now* (Waves 1-3 done).
 
-**Wave 3: Fanout, TLS, rewriter.** `rizer-cluster-fanout`
-composes pool + strategy + cluster into multi-node fan-out with
-per-target failure isolation. `rizer-erldist-tls-blocking`
-ships rustls-backed TLS dist (sibling of plaintext, same
-`Adapter` trait). `rizer-erl-rewrite` lands in parallel; no
+**Wave 3: Fanout, TLS, rewriter.** Done.
+`rizer-cluster-fanout` composes pool + strategy + cluster into
+multi-node fan-out with per-target failure isolation.
+`rizer-erldist-tls-blocking` ships rustls-backed TLS dist (sibling
+of plaintext, same `Adapter` trait). `rizer-erl-rewrite` ships the
+AST-rewriter framework downstream of `rizer-erl-ast` with
+desugar / renumber / instrument / uninstrument passes; no
 dist-tier dependency.
 
 **Wave 4: Node participation.** `rizer-node` Mode B (hidden) +
 Mode C (visible with honest-stub global). Heaviest single
-piece; benefits from earlier waves first.
+piece; benefits from earlier waves first. Now in *Now*.
 
 **Wave 5: Live-coverage capstone.** `rizer-cover-live` composes
 all prior waves: existing `rizer-cover` codec plus `rizer-rpc`
