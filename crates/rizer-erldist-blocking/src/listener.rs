@@ -14,8 +14,8 @@ use crate::error::DistBlockingError;
 use crate::events::TimeoutStage;
 use crate::handshake::{build_dist_connection, run_acceptor_handshake_inner};
 use crate::internal::{
-    build_challenge_ack_frame, build_send_challenge_frame, compute_digest, encode_status_frame,
-    is_timeout_error,
+    build_challenge_ack_frame, build_send_challenge_frame, compute_digest, deadline_after,
+    encode_status_frame, is_timeout_error,
 };
 use crate::options::{AcceptDecision, AcceptOptions};
 
@@ -101,7 +101,7 @@ impl DistListener {
     }
 
     fn run_accept(&self, timeout: Duration) -> Result<DistConnection, DistBlockingError> {
-        let deadline = Instant::now() + timeout;
+        let deadline = deadline_after(timeout);
         self.listener
             .set_nonblocking(true)
             .map_err(|source| DistBlockingError::Accept { source })?;
@@ -645,7 +645,7 @@ impl DistListenerNoEpmd {
     }
 
     fn run_accept(&self, timeout: Duration) -> Result<DistConnection, DistBlockingError> {
-        let deadline = Instant::now() + timeout;
+        let deadline = deadline_after(timeout);
         self.listener
             .set_nonblocking(true)
             .map_err(|source| DistBlockingError::Accept { source })?;

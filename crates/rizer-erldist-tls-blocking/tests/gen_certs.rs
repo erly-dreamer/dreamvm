@@ -8,6 +8,11 @@ use rcgen::{
     BasicConstraints, CertificateParams, DnType, IsCa, KeyPair, PKCS_ECDSA_P256_SHA256, SanType,
 };
 
+// Each integration-test binary that consumes this helper imports the
+// module separately; tests exercising TlsMode::Insecure (e.g. the adapter
+// swap test) never read the CA or client material. Annotate the fields
+// rather than per-test allow attributes.
+#[allow(dead_code)]
 pub struct TestCerts {
     pub ca_cert_der: Vec<u8>,
     pub server_cert_der: Vec<u8>,

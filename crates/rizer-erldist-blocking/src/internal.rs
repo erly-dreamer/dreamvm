@@ -1,7 +1,22 @@
 use std::io;
+use std::time::{Duration, Instant};
 
 use crate::error::DistBlockingError;
 use crate::events::TimeoutStage;
+
+/// Compute `Instant::now() + timeout` with saturation on overflow.
+///
+/// The naive `Instant::now() + Duration::from_secs(u64::MAX / 2)` panics
+/// because `Instant + Duration` overflows when the requested deadline
+/// exceeds `Instant`'s representable range. Callers passing
+/// effectively-unbounded timeouts (the no-deadline shape of
+/// `DistListener::accept()`) must use this helper to cap at a saner
+/// horizon (~10 years from now) rather than crashing the acceptor thread.
+pub(crate) fn deadline_after(timeout: Duration) -> Instant {
+    Instant::now()
+        .checked_add(timeout)
+        .unwrap_or_else(|| Instant::now() + Duration::from_secs(60 * 60 * 24 * 365 * 10))
+}
 
 /// Map a handshake-phase write error to `DistBlockingError`.
 pub(crate) fn handshake_write_err(e: io::Error) -> DistBlockingError {

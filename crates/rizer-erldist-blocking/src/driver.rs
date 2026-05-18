@@ -16,7 +16,7 @@ use rizer_symbols::NodeName;
 
 use crate::error::DistBlockingError;
 use crate::events::{DistConnectionEvent, DistConnectionStats, TimeoutStage};
-use crate::internal::is_timeout_error;
+use crate::internal::{deadline_after, is_timeout_error};
 use crate::tick::TickConfig;
 use crate::transport::BlockingTransport;
 
@@ -362,7 +362,7 @@ pub fn poll<T: BlockingTransport>(
     transport: &mut T,
     timeout: Duration,
 ) -> Result<Vec<DistEvent>, DriverError> {
-    let deadline = Instant::now() + timeout;
+    let deadline = deadline_after(timeout);
 
     loop {
         // Step 1: drain event queue.
@@ -659,7 +659,7 @@ pub fn health_check<T: BlockingTransport>(
     use rizer_etf::Term;
     use rizer_symbols::{Atom, Pid, Ref};
 
-    let deadline = Instant::now() + timeout;
+    let deadline = deadline_after(timeout);
     let start = Instant::now();
 
     // Build a local Pid for the from field. Use our own node name and
