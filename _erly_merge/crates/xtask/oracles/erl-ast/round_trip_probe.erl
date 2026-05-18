@@ -10,9 +10,12 @@
 %%   1. Writes the source to a temp .erl file.
 %%   2. Compiles it via compile:file/2 with [debug_info, binary,
 %%      return_errors, no_error_module_mismatch] to get a BEAM binary.
-%%   3. Emits one output line per block:
+%%   3. Extracts the abstract_code chunk via beam_lib:chunks/2.
+%%      Normalises the -file attribute path to its basename so the
+%%      ETF hex is deterministic across machines.
+%%   4. Emits one output line per block:
 %%
-%%        <description>\tok
+%%        <description>\tok\t<absform_etf_hex>
 %%
 %%      if OTP accepted the source, or
 %%
@@ -20,14 +23,9 @@
 %%
 %%      if compilation failed.
 %%
-%% This probe only asserts that the printer output is syntactically
-%% valid Erlang that OTP accepts.  Structural equivalence (anno-erased
-%% AST with literal canonicalisation, per the contract in print.rs) is
-%% a stronger property -- it would require extracting abstract_code from
-%% the freshly-compiled BEAM and comparing forms under the equivalence
-%% relation defined in docs/crates/rizer-erl-ast.md.  That is a natural
-%% follow-up; the scaffolding from probe.erl in this directory (which
-%% already extracts and fingerprints abstract_code) is the right base.
+%%      - description:     echoed from the header so Rust can pair I/O.
+%%      - absform_etf_hex: hex of term_to_binary(Forms), the bare
+%%                         form list after -file normalisation.
 %%
 %% I/O protocol mirrors probe.erl in this directory (the structural
 %% oracle).  Direct-invoke: the Rust test shells out to `escript` rather
@@ -81,14 +79,40 @@ handle_block(TmpDir, Desc, Lines) ->
     Result = compile:file(ErlFile, [debug_info, binary, return_errors,
                                      no_error_module_mismatch]),
     case Result of
-        {ok, _Mod, _Beam} ->
-            io:format("~s\tok~n", [Desc]);
+        {ok, _Mod, Beam} ->
+            {ok, {_Mod2, Chunks}} = beam_lib:chunks(Beam, [abstract_code]),
+            AbsCode = proplists:get_value(abstract_code, Chunks),
+            %% beam_lib wraps the Dbgi payload in {raw_abstract_v1, Forms}
+            %% for the legacy abstract_code chunk name.  Unwrap it.
+            Forms0 = case AbsCode of
+                {raw_abstract_v1, Fs} -> Fs;
+                Fs -> Fs
+            end,
+            %% Normalise the -file attribute path so the ETF hex is
+            %% deterministic across machines (probe runs in a PID-scoped
+            %% tmp directory; the raw absolute path would vary per run).
+            Forms = normalise_file_attrs(Forms0),
+            EtfHex = hex_encode(binary_to_list(term_to_binary(Forms))),
+            io:format("~s\tok\t~s~n", [Desc, EtfHex]);
         {error, Errors, _Warnings} ->
             Msg = format_errors(Errors),
             io:format("~s\terror:~s~n", [Desc, Msg]);
         error ->
             io:format("~s\terror:compile_failed~n", [Desc])
     end.
+
+%% Replace the absolute path inside any {attribute, _, file, {Path, Line}}
+%% form with the bare basename so the ETF hex stays deterministic when
+%% the probe runs from a PID-scoped tmp directory.
+%%
+%% Lifted verbatim from probe.erl (the structural oracle) in this directory.
+normalise_file_attrs(Forms) ->
+    [normalise_form(F) || F <- Forms].
+
+normalise_form({attribute, Anno, file, {Path, Line}}) ->
+    {attribute, Anno, file, {filename:basename(Path), Line}};
+normalise_form(F) ->
+    F.
 
 format_errors([]) -> "compile_error";
 format_errors([{_File, ErrList} | _]) ->
@@ -100,6 +124,8 @@ format_errors([{_File, ErrList} | _]) ->
     end.
 
 %% PID-scoped temp directory so concurrent runs do not collide.
+%%
+%% Lifted verbatim from probe.erl in this directory.
 make_temp_dir() ->
     TmpRoot = os:getenv("TMPDIR", "/tmp"),
     Base = filename:join(TmpRoot, "rizer-erl-ast-roundtrip-" ++ os:getpid()),
@@ -109,3 +135,9 @@ make_temp_dir() ->
 
 strip_eol(Line) ->
     string:trim(Line, trailing, "\r\n").
+
+%% Hex-encode a list of bytes.
+%%
+%% Lifted verbatim from probe.erl in this directory.
+hex_encode(Bytes) ->
+    lists:flatten([io_lib:format("~2.16.0B", [B]) || B <- Bytes]).
