@@ -480,7 +480,15 @@ logging. `Send` (the underlying adapters are `Send`); not
    open-set treatment (`AllocationOrigin::Named(Atom)`).
    Revisit if a closed-enum view earns its place under a
    future analyzer crate that classifies allocator types.
-3. **Auto-include the `EXIT` shape in `UnexpectedReply`.**
+3. **`+Mim true` emu flag required for OTP 28 `allocations/1`.**
+   `instrument:allocations/1` crashes with `badarg` on OTP 28 unless
+   the node is started with `+Mim true` (instrument-aware
+   allocators). `OtpNodeSpec` has no `emu_flags` field today; adding
+   one unblocks the instrument realotp tests and is generally useful
+   for any future test needing custom emu flags. Trigger: the
+   `emu_flags` field is added to `OtpNodeSpec` in `rizer-otp-harness`.
+
+4. **Auto-include the `EXIT` shape in `UnexpectedReply`.**
    When `dispatch_gather` rejects bad histogram-knob
    values via `error(badarg)`, the wire reply lands as an
    `{badrpc, {EXIT, _}}` term. v0.1 carries that verbatim

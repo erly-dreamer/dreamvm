@@ -1024,6 +1024,14 @@ removed rather than kept for history.
    `#[ignore]`-gated and not yet scripted. Trigger: add when
    scheduling the integration test run or when the multi-OTP
    CI matrix lands.
+6. **realotp test migration to `OtpFixture`.** The integration
+   tests predate `OtpFixture` and use a hand-rolled erl spawn +
+   `thread::sleep(500ms)` readiness probe. `rizer-erldist-blocking`
+   sits below `rizer-otp-harness` in the layer DAG, so the harness
+   cannot be used directly; readiness probing would need an inline
+   EPMD-poll-until-alive helper. The tests are gated with this
+   reason. Trigger: decision on whether to duplicate the helper or
+   relax the layer constraint via a dedicated sub-crate.
 
 ## Notes on design choices
 

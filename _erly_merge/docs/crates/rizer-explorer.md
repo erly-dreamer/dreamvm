@@ -440,6 +440,12 @@ parallelise, it spins up multiple processes.
    (a CI shell script, a Prometheus exporter, a GitOps audit
    tool) asks for it. Until then, the text shape is the
    contract.
+6. **realotp test migration to `OtpFixture`.** The existing
+   integration tests predate `OtpFixture` and use a hand-rolled
+   erl spawn + `thread::sleep(500ms)` readiness probe. Porting to
+   `OtpFixture` is straightforward; the tests are gated with this
+   reason. Trigger: `OtpFixture` adoption pass across the older
+   crates.
 
 ## Notes on design choices
 

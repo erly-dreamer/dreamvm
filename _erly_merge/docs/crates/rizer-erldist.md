@@ -1407,7 +1407,19 @@ rather than kept for history.
    `erts/emulator/beam/external.c` to confirm the
    fragment-boundary semantics are part of the fragments
    work-up. Trigger: the fragments deferral closes.
-8. **Oracle scenarios for EXIT_TT / EXIT2_TT** (deferred;
+8. **Oracle residual variance in 4 scenarios.** Probe-level
+   determinism + canon-level field substitution land 6/10
+   scenarios byte-stable; `atom_cache_cold` / `_warm` / `_full`
+   and `post_tick` still diff per regeneration because OTP's
+   startup-message ordering (`features_request` to `rex`,
+   `init_connect` to `global_name_server`) is timing-dependent
+   and atom-cache header content reflects that order. Two paths:
+   probe-level filter dropping OTP-startup REG_SENDs before
+   recording, or canon-level re-encoding with deterministic
+   atom-cache assignment. Both are substantial. Detail in
+   `crates/xtask/src/oracle/erldist_canon.rs` module header.
+
+9. **Oracle scenarios for EXIT_TT / EXIT2_TT** (deferred;
    probe-fabrication cost vs upstream emission frequency).
    The Wave-1 `_TT` chunk shipped without oracle scenarios
    for the eight `_TT` opcodes on the reasoning that the

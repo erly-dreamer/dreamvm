@@ -323,6 +323,26 @@ range rule. All other types (`Term`, `Sign`, `BigInt`, `Export`,
 intentionally **not** serde-derived -- errors are produced at the
 call site, not persisted.
 
+## Open questions
+
+1. **`Term::AtomCacheRef` layering.** The variant lives in
+   `rizer-etf::Term`, forcing non-dist consumer crates to write
+   match arms for a distribution-only artifact (handled via
+   `unreachable!()` in parsers and marker renders in display code).
+   Cleaner: a separate `DistTerm = Term | AtomCacheRef`, or the
+   resolving decoder returning a `Term` that by construction cannot
+   contain it. ADR-tier; earns its place when a second consumer
+   pattern hits the same shape, or before 1.0.
+
+2. **Structural-atom substitution inside Pid / Port / Reference /
+   NewFun / Export.** Atom-cache substitutes atoms in `Tuple` /
+   `List` / `Map`, not in structured positions (node atom, module,
+   function). OTP substitutes these; we exclude them in
+   `collect_atoms` since the encoder cannot substitute them yet.
+   Full parity needs threading an atom-encoding hook through
+   `rizer_etf::encode_term`. Trigger: workload where Pid- or
+   Export-heavy dist traffic measurably loses to OTP on hit rate.
+
 ## Notes on design choices
 
 Three load-bearing decisions, surfaced briefly because the
