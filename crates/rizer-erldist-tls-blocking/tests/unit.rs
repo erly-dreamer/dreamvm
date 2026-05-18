@@ -2,7 +2,7 @@
 //!
 //! Runs an in-process TLS harness: spawns a `TcpListener`, completes
 //! TLS + dist handshake on both sides using `rcgen`-generated test certs,
-//! and exercises the public API against all three `TlsMode`s.
+//! and exercises the public API against all three modes per side.
 //!
 //! No `epmd` or `erl` required.
 
@@ -17,8 +17,9 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 
 use rizer_erldist::{DFlags, HandshakeIdentity, HandshakeRole};
 use rizer_erldist_tls_blocking::{
-    ClientCertVerifier, ConfigError, ServerCertVerifier, TlsAcceptOptions, TlsConfig,
-    TlsDistBlockingError, TlsListener, TlsMode, TlsServerConfig, VerifyError, connect_at,
+    ClientCertVerifier, ConfigError, ServerCertVerifier, TlsAcceptOptions, TlsClientMode,
+    TlsConfig, TlsDistBlockingError, TlsListener, TlsServerConfig, TlsServerMode, VerifyError,
+    connect_at,
 };
 use rizer_symbols::NodeName;
 
@@ -44,17 +45,13 @@ fn acceptor_identity(name: &str) -> HandshakeIdentity {
     HandshakeIdentity::new(node, 1, HandshakeRole::Acceptor, DFlags::default())
 }
 
-/// Build a `TlsConfig` for the initiator side from DER bytes (Insecure mode).
+/// Build a `TlsConfig` for the initiator side (Insecure mode).
 fn insecure_tls_config() -> TlsConfig {
     TlsConfig {
-        mode: TlsMode::Insecure,
-        root_store: Arc::new(rustls::RootCertStore::empty()),
-        client_cert_chain: None,
-        client_private_key: None,
+        mode: TlsClientMode::Insecure,
         server_name_override: Some(
             rustls::pki_types::ServerName::try_from("localhost".to_owned()).expect("valid SNI"),
         ),
-        additional_verifier: None,
         allowed_versions: vec![&rustls::version::TLS12, &rustls::version::TLS13],
     }
 }
@@ -66,14 +63,13 @@ fn server_auth_tls_config(certs: &TestCerts) -> TlsConfig {
         .add(CertificateDer::from(certs.ca_cert_der.clone()))
         .expect("add CA cert");
     TlsConfig {
-        mode: TlsMode::ServerAuth,
-        root_store: Arc::new(root_store),
-        client_cert_chain: None,
-        client_private_key: None,
+        mode: TlsClientMode::ServerAuth {
+            root_store: Arc::new(root_store),
+            additional_verifier: None,
+        },
         server_name_override: Some(
             rustls::pki_types::ServerName::try_from("localhost".to_owned()).expect("valid SNI"),
         ),
-        additional_verifier: None,
         allowed_versions: vec![&rustls::version::TLS12, &rustls::version::TLS13],
     }
 }
@@ -85,16 +81,17 @@ fn mutual_auth_tls_config(certs: &TestCerts) -> TlsConfig {
         .add(CertificateDer::from(certs.ca_cert_der.clone()))
         .expect("add CA cert");
     TlsConfig {
-        mode: TlsMode::MutualAuth,
-        root_store: Arc::new(root_store),
-        client_cert_chain: Some(vec![CertificateDer::from(certs.client_cert_der.clone())]),
-        client_private_key: Some(PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
-            certs.client_key_der.clone(),
-        ))),
+        mode: TlsClientMode::MutualAuth {
+            root_store: Arc::new(root_store),
+            client_cert_chain: vec![CertificateDer::from(certs.client_cert_der.clone())],
+            client_private_key: PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+                certs.client_key_der.clone(),
+            )),
+            additional_verifier: None,
+        },
         server_name_override: Some(
             rustls::pki_types::ServerName::try_from("localhost".to_owned()).expect("valid SNI"),
         ),
-        additional_verifier: None,
         allowed_versions: vec![&rustls::version::TLS12, &rustls::version::TLS13],
     }
 }
@@ -102,12 +99,11 @@ fn mutual_auth_tls_config(certs: &TestCerts) -> TlsConfig {
 /// Build a `TlsServerConfig` for Insecure mode.
 fn insecure_server_config(certs: &TestCerts) -> TlsServerConfig {
     TlsServerConfig {
-        mode: TlsMode::Insecure,
+        mode: TlsServerMode::Insecure,
         server_cert_chain: vec![CertificateDer::from(certs.server_cert_der.clone())],
         server_private_key: PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
             certs.server_key_der.clone(),
         )),
-        client_cert_verifier: None,
         allowed_versions: vec![&rustls::version::TLS12, &rustls::version::TLS13],
     }
 }
@@ -115,12 +111,11 @@ fn insecure_server_config(certs: &TestCerts) -> TlsServerConfig {
 /// Build a `TlsServerConfig` for ServerAuth mode (no client cert requirement).
 fn server_auth_server_config(certs: &TestCerts) -> TlsServerConfig {
     TlsServerConfig {
-        mode: TlsMode::ServerAuth,
+        mode: TlsServerMode::ServerAuth,
         server_cert_chain: vec![CertificateDer::from(certs.server_cert_der.clone())],
         server_private_key: PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
             certs.server_key_der.clone(),
         )),
-        client_cert_verifier: None,
         allowed_versions: vec![&rustls::version::TLS12, &rustls::version::TLS13],
     }
 }
@@ -140,17 +135,19 @@ impl ClientCertVerifier for AcceptAllClientVerifier {
     }
 }
 
-/// Build a `TlsServerConfig` for MutualAuth mode. Installs an accept-all
-/// client verifier; the public contract requires a hook for MutualAuth so
-/// tests exercise the verifier-installed path.
+/// Build a `TlsServerConfig` for MutualAuth mode with an accept-all verifier.
+///
+/// The public contract requires a hook for MutualAuth (required, not Option)
+/// so tests exercise the verifier-installed path.
 fn mutual_auth_server_config(certs: &TestCerts) -> TlsServerConfig {
     TlsServerConfig {
-        mode: TlsMode::MutualAuth,
+        mode: TlsServerMode::MutualAuth {
+            client_cert_verifier: Arc::new(AcceptAllClientVerifier),
+        },
         server_cert_chain: vec![CertificateDer::from(certs.server_cert_der.clone())],
         server_private_key: PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
             certs.server_key_der.clone(),
         )),
-        client_cert_verifier: Some(Arc::new(AcceptAllClientVerifier)),
         allowed_versions: vec![&rustls::version::TLS12, &rustls::version::TLS13],
     }
 }
@@ -213,7 +210,7 @@ fn connect_and_accept(
 }
 
 // ---------------------------------------------------------------------------
-// TlsMode::Insecure tests
+// Insecure mode tests
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -235,7 +232,7 @@ fn insecure_mode_connect_accept() {
 }
 
 // ---------------------------------------------------------------------------
-// TlsMode::ServerAuth tests
+// ServerAuth mode tests
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -252,7 +249,7 @@ fn server_auth_mode_connect_accept() {
 }
 
 // ---------------------------------------------------------------------------
-// TlsMode::MutualAuth tests
+// MutualAuth mode tests
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -297,14 +294,13 @@ fn server_verifier_rejection_surfaces_as_tls_cert_verification_error() {
         .expect("add CA cert");
 
     let client_tls = TlsConfig {
-        mode: TlsMode::ServerAuth,
-        root_store: Arc::new(root_store),
-        client_cert_chain: None,
-        client_private_key: None,
+        mode: TlsClientMode::ServerAuth {
+            root_store: Arc::new(root_store),
+            additional_verifier: Some(Arc::new(RejectAllVerifier)),
+        },
         server_name_override: Some(
             rustls::pki_types::ServerName::try_from("localhost".to_owned()).expect("valid SNI"),
         ),
-        additional_verifier: Some(Arc::new(RejectAllVerifier)),
         allowed_versions: vec![&rustls::version::TLS12, &rustls::version::TLS13],
     };
 
@@ -367,14 +363,13 @@ fn server_verifier_panic_does_not_propagate_to_caller() {
         .expect("add CA cert");
 
     let client_tls = TlsConfig {
-        mode: TlsMode::ServerAuth,
-        root_store: Arc::new(root_store),
-        client_cert_chain: None,
-        client_private_key: None,
+        mode: TlsClientMode::ServerAuth {
+            root_store: Arc::new(root_store),
+            additional_verifier: Some(Arc::new(PanicVerifier)),
+        },
         server_name_override: Some(
             rustls::pki_types::ServerName::try_from("localhost".to_owned()).expect("valid SNI"),
         ),
-        additional_verifier: Some(Arc::new(PanicVerifier)),
         allowed_versions: vec![&rustls::version::TLS12, &rustls::version::TLS13],
     };
 
@@ -546,7 +541,9 @@ fn error_display_tls_cert_verification() {
 #[test]
 fn error_display_tls_configuration() {
     let err = TlsDistBlockingError::TlsConfiguration {
-        source: ConfigError::MissingClientMaterial,
+        source: ConfigError::NoCertsInChain {
+            path: std::path::PathBuf::from("/empty.pem"),
+        },
     };
     assert!(err.to_string().contains("TLS configuration error"));
 }
@@ -654,73 +651,24 @@ fn config_error_no_certs_in_chain() {
     assert!(err.to_string().contains("no certificates found"));
 }
 
-#[test]
-fn config_error_missing_client_material() {
-    let err = ConfigError::MissingClientMaterial;
-    assert!(err.to_string().contains("MutualAuth"));
-}
-
-#[test]
-fn mutual_auth_server_config_without_verifier_rejected() {
-    // TlsListener::bind must reject MutualAuth with no client_cert_verifier:
-    // silently accepting any client cert would defeat the mode.
-    let certs = generate_test_certs();
-    let bad_server_config = TlsServerConfig {
-        mode: TlsMode::MutualAuth,
-        server_cert_chain: vec![CertificateDer::from(certs.server_cert_der.clone())],
-        server_private_key: PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
-            certs.server_key_der.clone(),
-        )),
-        client_cert_verifier: None,
-        allowed_versions: vec![&rustls::version::TLS12, &rustls::version::TLS13],
-    };
-
-    let port = free_port();
-    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
-    let id = acceptor_identity("server@127.0.0.1");
-
-    let result = TlsListener::bind(addr, id, COOKIE.to_owned(), accept_opts(bad_server_config));
-    assert!(matches!(
-        result,
-        Err(TlsDistBlockingError::TlsConfiguration {
-            source: ConfigError::MissingClientVerifier,
-        })
-    ));
-}
-
 // ---------------------------------------------------------------------------
-// tls_config_from_pem_files error path tests
+// PEM helper tests -- one per helper
 // ---------------------------------------------------------------------------
 
-#[test]
-fn tls_config_from_pem_files_missing_file_returns_io_error() {
-    use rizer_erldist_tls_blocking::tls_config_from_pem_files;
-    let result = tls_config_from_pem_files(
-        TlsMode::ServerAuth,
-        std::path::Path::new("/nonexistent/ca.pem"),
-        None,
-        None,
-    );
-    assert!(matches!(result, Err(ConfigError::Io { .. })));
+fn write_pem_cert(path: &std::path::Path, der: &[u8]) {
+    use std::io::Write;
+    let mut f = std::fs::File::create(path).expect("create pem");
+    writeln!(f, "-----BEGIN CERTIFICATE-----").unwrap();
+    writeln!(f, "{}", base64_encode(der)).unwrap();
+    writeln!(f, "-----END CERTIFICATE-----").unwrap();
 }
 
-#[test]
-fn tls_config_from_pem_files_mutual_auth_missing_cert_returns_missing_material() {
-    use rizer_erldist_tls_blocking::tls_config_from_pem_files;
-    // Provide a valid CA path but no cert/key for MutualAuth.
-    let tmp_dir = std::env::temp_dir().join("rizer_tls_test");
-    std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
-    let ca_path = tmp_dir.join("ca_test.pem");
-
-    let certs = generate_test_certs();
-    let pem_content = format!(
-        "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
-        base64_encode(&certs.ca_cert_der)
-    );
-    std::fs::write(&ca_path, pem_content).expect("write ca pem");
-
-    let result = tls_config_from_pem_files(TlsMode::MutualAuth, &ca_path, None, None);
-    assert!(matches!(result, Err(ConfigError::MissingClientMaterial)));
+fn write_pem_key(path: &std::path::Path, der: &[u8]) {
+    use std::io::Write;
+    let mut f = std::fs::File::create(path).expect("create pem key");
+    writeln!(f, "-----BEGIN PRIVATE KEY-----").unwrap();
+    writeln!(f, "{}", base64_encode(der)).unwrap();
+    writeln!(f, "-----END PRIVATE KEY-----").unwrap();
 }
 
 fn base64_encode(bytes: &[u8]) -> String {
@@ -748,6 +696,100 @@ fn base64_encode(bytes: &[u8]) -> String {
         i += 3;
     }
     result
+}
+
+#[test]
+fn tls_config_server_auth_from_pem_files_missing_file_returns_io_error() {
+    use rizer_erldist_tls_blocking::tls_config_server_auth_from_pem_files;
+    let result = tls_config_server_auth_from_pem_files(std::path::Path::new("/nonexistent/ca.pem"));
+    assert!(matches!(result, Err(ConfigError::Io { .. })));
+}
+
+#[test]
+fn tls_config_server_auth_from_pem_files_builds_server_auth_config() {
+    use rizer_erldist_tls_blocking::tls_config_server_auth_from_pem_files;
+    let certs = generate_test_certs();
+    let tmp = std::env::temp_dir().join("rizer_tls_helper_sa");
+    std::fs::create_dir_all(&tmp).expect("create tmp");
+    let ca_path = tmp.join("ca.pem");
+    write_pem_cert(&ca_path, &certs.ca_cert_der);
+
+    let result = tls_config_server_auth_from_pem_files(&ca_path);
+    assert!(result.is_ok(), "expected Ok from server_auth helper");
+    let cfg = result.unwrap();
+    assert!(
+        matches!(cfg.mode, TlsClientMode::ServerAuth { .. }),
+        "expected ServerAuth mode"
+    );
+    assert_eq!(cfg.allowed_versions.len(), 2);
+    assert!(cfg.server_name_override.is_none());
+}
+
+#[test]
+fn tls_config_mutual_auth_from_pem_files_builds_mutual_auth_config() {
+    use rizer_erldist_tls_blocking::tls_config_mutual_auth_from_pem_files;
+    let certs = generate_test_certs();
+    let tmp = std::env::temp_dir().join("rizer_tls_helper_ma");
+    std::fs::create_dir_all(&tmp).expect("create tmp");
+    let ca_path = tmp.join("ca.pem");
+    let cert_path = tmp.join("client.pem");
+    let key_path = tmp.join("client.key");
+    write_pem_cert(&ca_path, &certs.ca_cert_der);
+    write_pem_cert(&cert_path, &certs.client_cert_der);
+    write_pem_key(&key_path, &certs.client_key_der);
+
+    let result = tls_config_mutual_auth_from_pem_files(&ca_path, &cert_path, &key_path);
+    assert!(result.is_ok(), "expected Ok from mutual_auth helper");
+    let cfg = result.unwrap();
+    assert!(
+        matches!(cfg.mode, TlsClientMode::MutualAuth { .. }),
+        "expected MutualAuth mode"
+    );
+    assert_eq!(cfg.allowed_versions.len(), 2);
+    assert!(cfg.server_name_override.is_none());
+}
+
+#[test]
+fn tls_server_config_server_auth_from_pem_files_builds_server_auth_config() {
+    use rizer_erldist_tls_blocking::tls_server_config_server_auth_from_pem_files;
+    let certs = generate_test_certs();
+    let tmp = std::env::temp_dir().join("rizer_tls_helper_ssa");
+    std::fs::create_dir_all(&tmp).expect("create tmp");
+    let cert_path = tmp.join("server.pem");
+    let key_path = tmp.join("server.key");
+    write_pem_cert(&cert_path, &certs.server_cert_der);
+    write_pem_key(&key_path, &certs.server_key_der);
+
+    let result = tls_server_config_server_auth_from_pem_files(&cert_path, &key_path);
+    assert!(result.is_ok(), "expected Ok from server server_auth helper");
+    let cfg = result.unwrap();
+    assert!(
+        matches!(cfg.mode, TlsServerMode::ServerAuth),
+        "expected ServerAuth mode"
+    );
+    assert_eq!(cfg.allowed_versions.len(), 2);
+}
+
+#[test]
+fn tls_server_config_mutual_auth_from_pem_files_builds_mutual_auth_config() {
+    use rizer_erldist_tls_blocking::tls_server_config_mutual_auth_from_pem_files;
+    let certs = generate_test_certs();
+    let tmp = std::env::temp_dir().join("rizer_tls_helper_sma");
+    std::fs::create_dir_all(&tmp).expect("create tmp");
+    let cert_path = tmp.join("server.pem");
+    let key_path = tmp.join("server.key");
+    write_pem_cert(&cert_path, &certs.server_cert_der);
+    write_pem_key(&key_path, &certs.server_key_der);
+
+    let verifier = Arc::new(AcceptAllClientVerifier);
+    let result = tls_server_config_mutual_auth_from_pem_files(&cert_path, &key_path, verifier);
+    assert!(result.is_ok(), "expected Ok from server mutual_auth helper");
+    let cfg = result.unwrap();
+    assert!(
+        matches!(cfg.mode, TlsServerMode::MutualAuth { .. }),
+        "expected MutualAuth mode"
+    );
+    assert_eq!(cfg.allowed_versions.len(), 2);
 }
 
 // ---------------------------------------------------------------------------

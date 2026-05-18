@@ -57,16 +57,6 @@ pub enum ConfigError {
         /// Path that was parsed.
         path: PathBuf,
     },
-    /// `TlsMode::MutualAuth` requires `client_cert_chain` and
-    /// `client_private_key` but at least one was absent.
-    MissingClientMaterial,
-    /// `TlsMode::MutualAuth` on a [`crate::TlsServerConfig`] requires the
-    /// consumer to supply a `client_cert_verifier`; the WebPki chain-only
-    /// path is not safe as an implicit default because the typical
-    /// MutualAuth deployment pins clients to a separate CA store from
-    /// the server's own chain. Operators wanting "any cert signed by the
-    /// server CA" can supply a thin verifier that returns `Ok`.
-    MissingClientVerifier,
     /// rustls's WebPki verifier builder rejected the configured root store
     /// (no anchors, invalid CRL).
     VerifierBuild {
@@ -93,15 +83,6 @@ impl fmt::Display for ConfigError {
             Self::NoCertsInChain { path } => {
                 write!(f, "no certificates found in {}", path.display())
             }
-            Self::MissingClientMaterial => write!(
-                f,
-                "TlsMode::MutualAuth requires both client_cert_chain and client_private_key"
-            ),
-            Self::MissingClientVerifier => write!(
-                f,
-                "TlsMode::MutualAuth on a TlsServerConfig requires client_cert_verifier; \
-                 implicit accept-any default would defeat mutual authentication"
-            ),
             Self::VerifierBuild { source } => {
                 write!(f, "rustls WebPki verifier build failed: {source}")
             }

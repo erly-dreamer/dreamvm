@@ -338,10 +338,9 @@ impl TlsListener {
         // Build the rustls ServerConfig eagerly so configuration errors
         // surface at bind time rather than lazily on first accept.
         let tls_for_build = TlsServerConfig {
-            mode: options.tls.mode,
+            mode: options.tls.mode.clone(),
             server_cert_chain: options.tls.server_cert_chain.clone(),
             server_private_key: options.tls.server_private_key.clone_key(),
-            client_cert_verifier: options.tls.client_cert_verifier.clone(),
             allowed_versions: options.tls.allowed_versions.clone(),
         };
         let server_config = Arc::new(build_server_config(tls_for_build)?);

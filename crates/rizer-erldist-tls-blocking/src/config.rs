@@ -16,33 +16,6 @@ pub use rizer_erldist_blocking::TickConfig;
 pub use rizer_symbols::NodeName;
 
 // ---------------------------------------------------------------------------
-// TlsMode
-// ---------------------------------------------------------------------------
-
-/// Controls the cert verification posture for a TLS distribution connection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TlsMode {
-    /// One-way TLS: client verifies the server cert chain only.
-    ///
-    /// The server does not request a client cert. Suitable for read-only
-    /// inspection tools that do not need mutual authentication.
-    ServerAuth,
-    /// Mutual TLS: both client and server present and verify certs.
-    ///
-    /// Requires `client_cert_chain` and `client_private_key` in
-    /// [`TlsConfig`]. This is the mode expected by OTP nodes configured
-    /// with `{verify, verify_peer}, {fail_if_no_peer_cert, true}` in their
-    /// SSL dist options.
-    MutualAuth,
-    /// No certificate verification.
-    ///
-    /// **Test fixtures only -- never use in production.** Both the client
-    /// and the server skip all X.509 chain validation. Useful for in-process
-    /// harness tests where generating a valid CA-signed chain is inconvenient.
-    Insecure,
-}
-
-// ---------------------------------------------------------------------------
 // ServerCertVerifier (consumer-facing trait)
 // ---------------------------------------------------------------------------
 
@@ -110,21 +83,117 @@ pub trait ClientCertVerifier: Send + Sync {
 }
 
 // ---------------------------------------------------------------------------
+// TlsClientMode
+// ---------------------------------------------------------------------------
+
+/// Verification posture for the initiator (connect) side.
+///
+/// Each variant owns the data it needs; the type system makes invalid
+/// combinations impossible by construction.
+pub enum TlsClientMode {
+    /// One-way TLS: client verifies the server cert chain only.
+    ///
+    /// Suitable for read-only inspection tools that do not need mutual
+    /// authentication. `additional_verifier` is an optional operator hook
+    /// layered on top of rustls's default X.509 chain check.
+    ServerAuth {
+        /// Trust anchor store for server cert chain validation.
+        root_store: Arc<rustls::RootCertStore>,
+        /// Optional extra verification hook (CN/SAN match, fingerprint pin).
+        additional_verifier: Option<Arc<dyn ServerCertVerifier>>,
+    },
+    /// Mutual TLS: both client and server present and verify certs.
+    ///
+    /// Expected by OTP nodes configured with
+    /// `{verify, verify_peer}, {fail_if_no_peer_cert, true}` in their
+    /// SSL dist options.
+    MutualAuth {
+        /// Trust anchor store for server cert chain validation.
+        root_store: Arc<rustls::RootCertStore>,
+        /// Client certificate chain presented during the TLS handshake.
+        client_cert_chain: Vec<CertificateDer<'static>>,
+        /// Client private key matching `client_cert_chain`.
+        client_private_key: PrivateKeyDer<'static>,
+        /// Optional extra verification hook (CN/SAN match, fingerprint pin).
+        additional_verifier: Option<Arc<dyn ServerCertVerifier>>,
+    },
+    /// No certificate verification.
+    ///
+    /// **Test fixtures only -- never use in production.** Both the client
+    /// and the server skip all X.509 chain validation. Useful for in-process
+    /// harness tests where generating a valid CA-signed chain is inconvenient.
+    Insecure,
+}
+
+impl std::fmt::Debug for TlsClientMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ServerAuth { .. } => write!(f, "TlsClientMode::ServerAuth"),
+            Self::MutualAuth { .. } => write!(f, "TlsClientMode::MutualAuth"),
+            Self::Insecure => write!(f, "TlsClientMode::Insecure"),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TlsServerMode
+// ---------------------------------------------------------------------------
+
+/// Verification posture for the acceptor (TlsListener) side.
+///
+/// Each variant owns the data it needs; the type system makes invalid
+/// combinations impossible by construction.
+pub enum TlsServerMode {
+    /// Server presents its cert; clients do not authenticate via cert.
+    ServerAuth,
+    /// Server presents its cert AND verifies the client's cert.
+    ///
+    /// `client_cert_verifier` is required (not `Option`) -- MutualAuth's
+    /// contract requires explicit policy. rustls has no implicit anchor for
+    /// client certs, and silently installing accept-anything would defeat the
+    /// mode. See `docs/by-design.md` for the full asymmetry rationale.
+    MutualAuth {
+        /// Required client cert verification hook.
+        client_cert_verifier: Arc<dyn ClientCertVerifier>,
+    },
+    /// No client-cert verification.
+    ///
+    /// **Test fixtures only -- never use in production.**
+    Insecure,
+}
+
+impl Clone for TlsServerMode {
+    fn clone(&self) -> Self {
+        match self {
+            Self::ServerAuth => Self::ServerAuth,
+            Self::MutualAuth {
+                client_cert_verifier,
+            } => Self::MutualAuth {
+                client_cert_verifier: Arc::clone(client_cert_verifier),
+            },
+            Self::Insecure => Self::Insecure,
+        }
+    }
+}
+
+impl std::fmt::Debug for TlsServerMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ServerAuth => write!(f, "TlsServerMode::ServerAuth"),
+            Self::MutualAuth { .. } => write!(f, "TlsServerMode::MutualAuth"),
+            Self::Insecure => write!(f, "TlsServerMode::Insecure"),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // TlsConfig (initiator / client side)
 // ---------------------------------------------------------------------------
 
 /// TLS configuration for the initiator (`connect`) side.
 pub struct TlsConfig {
-    /// Verification posture.
-    pub mode: TlsMode,
-    /// Trust anchor store used for server cert chain validation.
-    ///
-    /// Ignored when `mode == Insecure`.
-    pub root_store: Arc<rustls::RootCertStore>,
-    /// Client certificate chain (required for `MutualAuth`).
-    pub client_cert_chain: Option<Vec<CertificateDer<'static>>>,
-    /// Client private key (required for `MutualAuth`).
-    pub client_private_key: Option<PrivateKeyDer<'static>>,
+    /// Verification posture, owning the per-mode material.
+    pub mode: TlsClientMode,
     /// Override the SNI hostname sent during the TLS handshake.
     ///
     /// By default the adapter uses the peer's host string extracted from
@@ -132,30 +201,20 @@ pub struct TlsConfig {
     /// in `inet_tls_dist:do_setup/7`. Operators fronting TLS at a load
     /// balancer or testing against self-signed certs may need to override.
     pub server_name_override: Option<ServerName<'static>>,
-    /// Additional verifier called after rustls's built-in chain validation.
-    ///
-    /// Equivalent to OTP's `verify_fun`. Not called when `mode == Insecure`.
-    pub additional_verifier: Option<Arc<dyn ServerCertVerifier>>,
     /// Allowed TLS protocol versions.
     ///
     /// Default: `[TLSv1.2, TLSv1.3]`.
     pub allowed_versions: Vec<&'static rustls::SupportedProtocolVersion>,
 }
 
-impl fmt::Debug for TlsConfig
-where
-    (): Sized,
-{
+impl std::fmt::Debug for TlsConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TlsConfig")
             .field("mode", &self.mode)
-            .field("has_client_cert", &self.client_cert_chain.is_some())
             .field("server_name_override", &self.server_name_override)
             .finish_non_exhaustive()
     }
 }
-
-use std::fmt;
 
 // ---------------------------------------------------------------------------
 // TlsServerConfig (acceptor side)
@@ -163,25 +222,20 @@ use std::fmt;
 
 /// TLS configuration for the acceptor (`TlsListener`) side.
 pub struct TlsServerConfig {
-    /// Verification posture.
-    pub mode: TlsMode,
+    /// Verification posture, owning the per-mode material.
+    pub mode: TlsServerMode,
     /// Server certificate chain in DER format.
     pub server_cert_chain: Vec<CertificateDer<'static>>,
     /// Server private key in DER format.
     pub server_private_key: PrivateKeyDer<'static>,
-    /// Additional client cert verifier (for `MutualAuth` / custom checks).
-    ///
-    /// Only consulted when `mode == MutualAuth`. Not called when
-    /// `mode == Insecure`.
-    pub client_cert_verifier: Option<Arc<dyn ClientCertVerifier>>,
     /// Allowed TLS protocol versions.
     ///
     /// Default: `[TLSv1.2, TLSv1.3]`.
     pub allowed_versions: Vec<&'static rustls::SupportedProtocolVersion>,
 }
 
-impl fmt::Debug for TlsServerConfig {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl std::fmt::Debug for TlsServerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TlsServerConfig")
             .field("mode", &self.mode)
             .finish_non_exhaustive()
@@ -223,67 +277,88 @@ pub struct TlsAcceptOptions {
 }
 
 // ---------------------------------------------------------------------------
-// tls_config_from_pem_files
+// PEM file helpers
 // ---------------------------------------------------------------------------
 
-/// Build a [`TlsConfig`] from PEM files on disk.
+/// Build a [`TlsConfig`] for `ServerAuth` from a CA PEM file.
 ///
-/// Reads the CA bundle from `ca_pem`, optionally reads a client cert chain
-/// and key (`cert_pem` / `key_pem`, required when `mode == MutualAuth`).
-///
-/// `allowed_versions` defaults to `[TLSv1.2, TLSv1.3]`.
-pub fn tls_config_from_pem_files(
-    mode: TlsMode,
-    ca_pem: &Path,
-    cert_pem: Option<&Path>,
-    key_pem: Option<&Path>,
-) -> Result<TlsConfig, ConfigError> {
+/// Loads the CA bundle from `ca_pem` and builds a `TlsConfig` with
+/// `allowed_versions = [TLSv1.2, TLSv1.3]` and `server_name_override = None`.
+/// Consumers wanting different defaults build `TlsConfig` by hand.
+pub fn tls_config_server_auth_from_pem_files(ca_pem: &Path) -> Result<TlsConfig, ConfigError> {
     let root_store = load_ca_store(ca_pem)?;
-
-    let (client_cert_chain, client_private_key) = if mode == TlsMode::MutualAuth {
-        let (cp, kp) = match (cert_pem, key_pem) {
-            (Some(c), Some(k)) => (c, k),
-            _ => return Err(ConfigError::MissingClientMaterial),
-        };
-        let chain = load_cert_chain(cp)?;
-        let key = load_private_key(kp)?;
-        (Some(chain), Some(key))
-    } else {
-        (None, None)
-    };
-
     Ok(TlsConfig {
-        mode,
-        root_store: Arc::new(root_store),
-        client_cert_chain,
-        client_private_key,
+        mode: TlsClientMode::ServerAuth {
+            root_store: Arc::new(root_store),
+            additional_verifier: None,
+        },
         server_name_override: None,
-        additional_verifier: None,
         allowed_versions: vec![&rustls::version::TLS12, &rustls::version::TLS13],
     })
 }
 
-/// Build a [`TlsServerConfig`] from PEM files on disk.
+/// Build a [`TlsConfig`] for `MutualAuth` from PEM files.
 ///
-/// `mode == Insecure` skips client-cert requirements but still loads the
-/// server cert chain and key.
-pub fn tls_server_config_from_pem_files(
-    mode: TlsMode,
-    server_cert_pem: &Path,
-    server_key_pem: &Path,
-    ca_pem: Option<&Path>,
+/// Loads the CA bundle from `ca_pem`, the client cert chain from `cert_pem`,
+/// and the private key from `key_pem`. Sets
+/// `allowed_versions = [TLSv1.2, TLSv1.3]` and `server_name_override = None`.
+pub fn tls_config_mutual_auth_from_pem_files(
+    ca_pem: &Path,
+    cert_pem: &Path,
+    key_pem: &Path,
+) -> Result<TlsConfig, ConfigError> {
+    let root_store = load_ca_store(ca_pem)?;
+    let client_cert_chain = load_cert_chain(cert_pem)?;
+    let client_private_key = load_private_key(key_pem)?;
+    Ok(TlsConfig {
+        mode: TlsClientMode::MutualAuth {
+            root_store: Arc::new(root_store),
+            client_cert_chain,
+            client_private_key,
+            additional_verifier: None,
+        },
+        server_name_override: None,
+        allowed_versions: vec![&rustls::version::TLS12, &rustls::version::TLS13],
+    })
+}
+
+/// Build a [`TlsServerConfig`] for `ServerAuth` from PEM files.
+///
+/// Loads the server cert chain from `cert_pem` and the private key from
+/// `key_pem`. Sets `allowed_versions = [TLSv1.2, TLSv1.3]`. No client cert
+/// verification.
+pub fn tls_server_config_server_auth_from_pem_files(
+    cert_pem: &Path,
+    key_pem: &Path,
 ) -> Result<TlsServerConfig, ConfigError> {
-    let chain = load_cert_chain(server_cert_pem)?;
-    let key = load_private_key(server_key_pem)?;
-
-    // CA only needed for MutualAuth; Insecure / ServerAuth don't verify clients.
-    let _ = ca_pem; // may be used in future for client verification setup
-
+    let chain = load_cert_chain(cert_pem)?;
+    let key = load_private_key(key_pem)?;
     Ok(TlsServerConfig {
-        mode,
+        mode: TlsServerMode::ServerAuth,
         server_cert_chain: chain,
         server_private_key: key,
-        client_cert_verifier: None,
+        allowed_versions: vec![&rustls::version::TLS12, &rustls::version::TLS13],
+    })
+}
+
+/// Build a [`TlsServerConfig`] for `MutualAuth` from PEM files.
+///
+/// Loads the server cert chain from `cert_pem` and the private key from
+/// `key_pem`. `client_cert_verifier` is required; see the `TlsServerMode`
+/// docs and `docs/by-design.md` for why it is not optional.
+pub fn tls_server_config_mutual_auth_from_pem_files(
+    cert_pem: &Path,
+    key_pem: &Path,
+    client_cert_verifier: Arc<dyn ClientCertVerifier>,
+) -> Result<TlsServerConfig, ConfigError> {
+    let chain = load_cert_chain(cert_pem)?;
+    let key = load_private_key(key_pem)?;
+    Ok(TlsServerConfig {
+        mode: TlsServerMode::MutualAuth {
+            client_cert_verifier,
+        },
+        server_cert_chain: chain,
+        server_private_key: key,
         allowed_versions: vec![&rustls::version::TLS12, &rustls::version::TLS13],
     })
 }
@@ -362,9 +437,6 @@ fn load_private_key(key_pem: &Path) -> Result<PrivateKeyDer<'static>, ConfigErro
 // ---------------------------------------------------------------------------
 
 /// Build a [`rustls::ClientConfig`] from a [`TlsConfig`].
-///
-/// The returned config may have a `CatchUnwindVerifier` shim wrapping the
-/// consumer's `additional_verifier` if one is provided.
 pub(crate) fn build_client_config(
     tls: &TlsConfig,
     verifier_node: NodeName,
@@ -377,24 +449,56 @@ pub(crate) fn build_client_config(
         tls.allowed_versions.clone()
     };
 
-    let config = match tls.mode {
-        TlsMode::Insecure => {
+    let config = match &tls.mode {
+        TlsClientMode::Insecure => {
             let verifier = Arc::new(crate::verifier::NoOpServerVerifier);
             ClientConfig::builder_with_protocol_versions(&versions)
                 .dangerous()
                 .with_custom_certificate_verifier(verifier)
                 .with_no_client_auth()
         }
-        TlsMode::ServerAuth | TlsMode::MutualAuth => {
+        TlsClientMode::ServerAuth {
+            root_store,
+            additional_verifier,
+        } => {
             let inner_verifier =
-                rustls::client::WebPkiServerVerifier::builder(Arc::clone(&tls.root_store))
+                rustls::client::WebPkiServerVerifier::builder(Arc::clone(root_store))
                     .build()
                     .map_err(|e| TlsDistBlockingError::TlsConfiguration {
                         source: ConfigError::VerifierBuild { source: e },
                     })?;
 
             let verifier: Arc<dyn rustls::client::danger::ServerCertVerifier> =
-                if let Some(extra) = tls.additional_verifier.clone() {
+                if let Some(extra) = additional_verifier.clone() {
+                    Arc::new(crate::verifier::CatchUnwindServerVerifier {
+                        inner: inner_verifier,
+                        extra,
+                        peer_node: verifier_node,
+                    })
+                } else {
+                    inner_verifier
+                };
+
+            ClientConfig::builder_with_protocol_versions(&versions)
+                .dangerous()
+                .with_custom_certificate_verifier(verifier)
+                .with_no_client_auth()
+        }
+        TlsClientMode::MutualAuth {
+            root_store,
+            client_cert_chain,
+            client_private_key,
+            additional_verifier,
+        } => {
+            let inner_verifier =
+                rustls::client::WebPkiServerVerifier::builder(Arc::clone(root_store))
+                    .build()
+                    .map_err(|e| TlsDistBlockingError::TlsConfiguration {
+                        source: ConfigError::VerifierBuild { source: e },
+                    })?;
+
+            let verifier: Arc<dyn rustls::client::danger::ServerCertVerifier> =
+                if let Some(extra) = additional_verifier.clone() {
                     Arc::new(crate::verifier::CatchUnwindServerVerifier {
                         inner: inner_verifier,
                         extra,
@@ -408,27 +512,11 @@ pub(crate) fn build_client_config(
                 .dangerous()
                 .with_custom_certificate_verifier(verifier);
 
-            if tls.mode == TlsMode::MutualAuth {
-                let chain = tls.client_cert_chain.clone().ok_or(
-                    TlsDistBlockingError::TlsConfiguration {
-                        source: ConfigError::MissingClientMaterial,
-                    },
-                )?;
-                let key = tls
-                    .client_private_key
-                    .as_ref()
-                    .map(|k| k.clone_key())
-                    .ok_or(TlsDistBlockingError::TlsConfiguration {
-                        source: ConfigError::MissingClientMaterial,
-                    })?;
-                builder.with_client_auth_cert(chain, key).map_err(|e| {
-                    TlsDistBlockingError::TlsConfiguration {
-                        source: ConfigError::TlsConfig { source: e },
-                    }
+            builder
+                .with_client_auth_cert(client_cert_chain.clone(), client_private_key.clone_key())
+                .map_err(|e| TlsDistBlockingError::TlsConfiguration {
+                    source: ConfigError::TlsConfig { source: e },
                 })?
-            } else {
-                builder.with_no_client_auth()
-            }
         }
     };
 
@@ -448,7 +536,7 @@ pub(crate) fn build_server_config(
     };
 
     let config = match tls.mode {
-        TlsMode::Insecure => {
+        TlsServerMode::Insecure => {
             let client_verifier = Arc::new(crate::verifier::NoOpClientVerifier);
             ServerConfig::builder_with_protocol_versions(&versions)
                 .with_client_cert_verifier(client_verifier)
@@ -457,28 +545,23 @@ pub(crate) fn build_server_config(
                     source: ConfigError::TlsConfig { source: e },
                 })?
         }
-        TlsMode::ServerAuth => ServerConfig::builder_with_protocol_versions(&versions)
+        TlsServerMode::ServerAuth => ServerConfig::builder_with_protocol_versions(&versions)
             .with_no_client_auth()
             .with_single_cert(tls.server_cert_chain, tls.server_private_key)
             .map_err(|e| TlsDistBlockingError::TlsConfiguration {
                 source: ConfigError::TlsConfig { source: e },
             })?,
-        TlsMode::MutualAuth => {
-            // MutualAuth's contract is "both sides authenticate." rustls has
-            // no implicit "verify against the server's own CA" path on the
-            // acceptor side, and silently installing an accept-any verifier
-            // defeats the mode. Require the consumer to supply
-            // `client_cert_verifier`; operators happy with "any cert that
-            // chains to a CA I trust" wire a thin verifier that returns Ok
-            // after their own chain check.
-            let hook =
-                tls.client_cert_verifier
-                    .clone()
-                    .ok_or(TlsDistBlockingError::TlsConfiguration {
-                        source: ConfigError::MissingClientVerifier,
-                    })?;
+        TlsServerMode::MutualAuth {
+            client_cert_verifier,
+        } => {
+            // MutualAuth's contract is "both sides authenticate." The verifier
+            // is required by the type (no Option); operators happy with "any
+            // cert that chains to a CA I trust" wire a thin verifier that
+            // returns Ok after their own chain check.
             let client_verifier: Arc<dyn rustls::server::danger::ClientCertVerifier> =
-                Arc::new(crate::verifier::CatchUnwindClientVerifier { inner: hook });
+                Arc::new(crate::verifier::CatchUnwindClientVerifier {
+                    inner: client_cert_verifier,
+                });
 
             ServerConfig::builder_with_protocol_versions(&versions)
                 .with_client_cert_verifier(client_verifier)

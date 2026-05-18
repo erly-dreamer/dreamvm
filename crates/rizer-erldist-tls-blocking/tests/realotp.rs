@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use rizer_epmd_blocking::PortResponse;
 use rizer_erldist::{DFlags, HandshakeIdentity, HandshakeRole};
-use rizer_erldist_tls_blocking::{AddressFamily, TlsConnectOptions, TlsMode, connect};
+use rizer_erldist_tls_blocking::{AddressFamily, TlsClientMode, TlsConnectOptions, connect};
 use rizer_rpc::{LocalCaller, Rpc, Status};
 use rizer_symbols::NodeName;
 
@@ -323,14 +323,15 @@ fn connect_tls_and_rpc_call_returns_node_name() {
         .expect("key present");
 
     let tls_config = TlsConfig {
-        mode: TlsMode::MutualAuth,
-        root_store: Arc::new(root_store),
-        client_cert_chain: Some(client_certs),
-        client_private_key: Some(client_key),
+        mode: TlsClientMode::MutualAuth {
+            root_store: Arc::new(root_store),
+            client_cert_chain: client_certs,
+            client_private_key: client_key,
+            additional_verifier: None,
+        },
         server_name_override: Some(
             rustls::pki_types::ServerName::try_from("127.0.0.1".to_owned()).expect("valid SNI"),
         ),
-        additional_verifier: None,
         allowed_versions: vec![&rustls::version::TLS12, &rustls::version::TLS13],
     };
 

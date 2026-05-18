@@ -110,10 +110,10 @@ plaintext sibling's `ConnectOptions::address_family` /
 `AddressFamily` shape are re-exported from
 `rizer-erldist-blocking` so consumers swapping transports do
 not import the same types from two crates. The TLS-specific
-surface adds `TlsConfig`, `TlsServerConfig`, `TlsMode`,
-`ServerCertVerifier`, `ClientCertVerifier`, `VerifyError`,
-`ConfigError`, and `TlsDistConnectionStats`; everything else
-is shared.
+surface adds `TlsConfig`, `TlsServerConfig`, `TlsClientMode`,
+`TlsServerMode`, `ServerCertVerifier`, `ClientCertVerifier`,
+`VerifyError`, `ConfigError`, and `TlsDistConnectionStats`;
+everything else is shared.
 
 ```text
 pub struct TlsDistConnectionStats {
@@ -230,11 +230,20 @@ pub struct TlsAcceptOptions {
     pub tls: TlsServerConfig,
 }
 
+pub enum TlsServerMode {
+    /// Server presents its cert; clients do not authenticate via cert.
+    ServerAuth,
+    /// Server presents its cert AND verifies the client's cert.
+    /// `client_cert_verifier` is required -- no Option.
+    MutualAuth { client_cert_verifier: Arc<dyn ClientCertVerifier> },
+    /// No client-cert verification. Test fixtures only -- never production.
+    Insecure,
+}
+
 pub struct TlsServerConfig {
-    pub mode: TlsMode,
+    pub mode: TlsServerMode,
     pub server_cert_chain: Vec<rustls::pki_types::CertificateDer<'static>>,
     pub server_private_key: rustls::pki_types::PrivateKeyDer<'static>,
-    pub client_cert_verifier: Option<Arc<dyn ClientCertVerifier>>,
     pub allowed_versions: Vec<&'static rustls::SupportedProtocolVersion>,
 }
 
@@ -271,14 +280,14 @@ as `connect` produces; the consumer cannot tell whether a given
 
 `bind` builds the `rustls::ServerConfig` eagerly so configuration
 errors surface from `bind`, not lazily from the first `accept`.
-For `TlsMode::MutualAuth`, this means `client_cert_verifier` is
-**required**; absent it, `bind` returns
-`TlsDistBlockingError::TlsConfiguration { source: ConfigError::MissingClientVerifier }`.
-The contract is asymmetric with the initiator side on purpose:
-rustls has no implicit "verify against the server's own CA"
-fallback for client certs, and silently installing an accept-any
-verifier on the acceptor would defeat the mode. Operators happy
-with "any cert that chains to a CA I trust" wire a thin
+For `TlsServerMode::MutualAuth`, the `client_cert_verifier` is
+a required field (not `Option`) -- the asymmetry is enforced by
+the type: `TlsClientMode::MutualAuth.additional_verifier` is
+`Option`, `TlsServerMode::MutualAuth.client_cert_verifier` is
+required. rustls has no implicit "verify against the server's own
+CA" fallback for client certs, and silently installing an accept-
+any verifier on the acceptor would defeat the mode. Operators
+happy with "any cert that chains to a CA I trust" wire a thin
 `ClientCertVerifier` impl that returns `Ok(())` after their own
 chain check.
 
@@ -300,23 +309,27 @@ pub struct TlsConnectOptions {
     pub tls: TlsConfig,
 }
 
-pub struct TlsConfig {
-    pub mode: TlsMode,
-    pub root_store: Arc<rustls::RootCertStore>,
-    pub client_cert_chain: Option<Vec<rustls::pki_types::CertificateDer<'static>>>,
-    pub client_private_key: Option<rustls::pki_types::PrivateKeyDer<'static>>,
-    pub server_name_override: Option<rustls::pki_types::ServerName<'static>>,
-    pub additional_verifier: Option<Arc<dyn ServerCertVerifier>>,
-    pub allowed_versions: Vec<&'static rustls::SupportedProtocolVersion>,
-}
-
-pub enum TlsMode {
+pub enum TlsClientMode {
     /// One-way TLS: client verifies the server cert chain only.
-    ServerAuth,
+    ServerAuth {
+        root_store: Arc<rustls::RootCertStore>,
+        additional_verifier: Option<Arc<dyn ServerCertVerifier>>,
+    },
     /// Mutual TLS: client and server both present and verify certs.
-    MutualAuth,
+    MutualAuth {
+        root_store: Arc<rustls::RootCertStore>,
+        client_cert_chain: Vec<rustls::pki_types::CertificateDer<'static>>,
+        client_private_key: rustls::pki_types::PrivateKeyDer<'static>,
+        additional_verifier: Option<Arc<dyn ServerCertVerifier>>,
+    },
     /// No cert verification. Test fixtures only -- never production.
     Insecure,
+}
+
+pub struct TlsConfig {
+    pub mode: TlsClientMode,
+    pub server_name_override: Option<rustls::pki_types::ServerName<'static>>,
+    pub allowed_versions: Vec<&'static rustls::SupportedProtocolVersion>,
 }
 
 pub trait ServerCertVerifier: Send + Sync {
@@ -331,10 +344,9 @@ pub trait ServerCertVerifier: Send + Sync {
 pub struct VerifyError { pub reason: String }
 ```
 
-`TlsMode::MutualAuth` requires `client_cert_chain` and
-`client_private_key` set; missing material surfaces as
-`ConfigError::MissingClientMaterial` from the helper or as
-`TlsConfiguration { source }` from `connect`.
+`TlsClientMode::MutualAuth` owns `client_cert_chain` and
+`client_private_key` directly in the variant; the type system
+makes the material-missing error impossible by construction.
 
 `server_name_override` controls the SNI hostname sent on the
 TLS handshake. By default the adapter uses the peer's host
@@ -448,37 +460,52 @@ verifier's bug is not), degrade gracefully on user-facing input
 code crossing the framework boundary; the same forgiveness the
 format crates extend to malformed wire bytes applies here.
 
-### `tls_config_from_pem_files` helper
+### PEM file helpers
 
 ```text
-pub fn tls_config_from_pem_files(
-    mode: TlsMode,
+pub fn tls_config_server_auth_from_pem_files(
     ca_pem: &Path,
-    cert_pem: Option<&Path>,
-    key_pem: Option<&Path>,
 ) -> Result<TlsConfig, ConfigError>;
+
+pub fn tls_config_mutual_auth_from_pem_files(
+    ca_pem: &Path,
+    cert_pem: &Path,
+    key_pem: &Path,
+) -> Result<TlsConfig, ConfigError>;
+
+pub fn tls_server_config_server_auth_from_pem_files(
+    cert_pem: &Path,
+    key_pem: &Path,
+) -> Result<TlsServerConfig, ConfigError>;
+
+pub fn tls_server_config_mutual_auth_from_pem_files(
+    cert_pem: &Path,
+    key_pem: &Path,
+    client_cert_verifier: Arc<dyn ClientCertVerifier>,
+) -> Result<TlsServerConfig, ConfigError>;
 
 pub enum ConfigError {
     Io { path: PathBuf, source: io::Error },
     InvalidPem { path: PathBuf, reason: String },
     NoCertsInChain { path: PathBuf },
-    MissingClientMaterial,
-    // TlsServerConfig with MutualAuth requires a client_cert_verifier;
-    // see the TlsListener section for why the default is rejected.
-    MissingClientVerifier,
     VerifierBuild { source: rustls::server::VerifierBuilderError },
     TlsConfig { source: rustls::Error },
 }
 ```
 
-The ergonomic shortcut for the common case: load a CA bundle
-from a PEM file, optionally load a client cert chain and key
-(required for `MutualAuth`), build a `TlsConfig` with the rest
-at sensible defaults. Consumers needing more control build
-`TlsConfig` by hand.
+Four focused helpers, one per mode per side. Each produces a
+`TlsConfig` or `TlsServerConfig` with
+`allowed_versions = [TLSv1.2, TLSv1.3]` and (for the initiator
+helpers) `server_name_override = None`. Consumers needing
+different defaults build the structs by hand.
 
-`rustls-pemfile` does the parsing. The helper does not invoke
+`rustls-pemfile` does the parsing. The helpers do not invoke
 the network; failures are file I/O or PEM-shape problems.
+
+The `MissingClientMaterial` and `MissingClientVerifier` error
+variants are gone: per-mode data now lives in the variant fields
+of `TlsClientMode` and `TlsServerMode`, making those errors
+impossible by construction.
 
 ### `TlsDistBlockingError`
 
@@ -560,7 +587,7 @@ deferred for concrete engineering reasons.
 
 - **Default `additional_verifier` for CN/SAN matching against
   node name.** Tool-builder test: a tool builder using
-  `TlsMode::ServerAuth` might reasonably expect "the peer
+  `TlsClientMode::ServerAuth` might reasonably expect "the peer
   cert's CN or SAN matches the node name I asked for" as a
   default check. Engineering reason for deferral: there is no
   single right policy. OTP itself does not auto-match; some
@@ -597,8 +624,8 @@ deferred for concrete engineering reasons.
   decide whether to reconnect. Hardcoding policy would force
   it on every consumer.
 - **System trust store loading via `rustls-native-certs`.**
-  v0.1 ships `tls_config_from_pem_files` for the file-paths
-  case; system trust store ("trust whatever the OS already
+  v0.1 ships the PEM file helpers for the file-paths case;
+  system trust store ("trust whatever the OS already
   trusts") is the natural shape for tools running in a
   managed enterprise environment where certs come from an
   internal CA already in the system bundle. Engineering
@@ -614,7 +641,7 @@ deferred for concrete engineering reasons.
   Tools loading PEM material from environment variables,
   secrets managers, or in-process generated bytes would
   reach for this. Engineering reason: the parsing path
-  mirrors `tls_config_from_pem_files` (same `rustls-pemfile`
+  mirrors the PEM helpers (same `rustls-pemfile`
   call against an `io::Cursor` instead of a `File`); landing
   it without a consumer-shaped error type would force a
   rename later. Tool-builder case: deployments that pull
@@ -654,9 +681,9 @@ deferred for concrete engineering reasons.
   `pending_write_bytes`, `health_check`, `stats`, `close`,
   `Drop`), `TlsDistConnectionStats`, `TlsConnectOptions`,
   `TlsAcceptOptions`, `TlsConfig`, `TlsServerConfig`,
-  `TlsMode`, the `ServerCertVerifier` and
-  `ClientCertVerifier` traits, `VerifyError`,
-  `tls_config_from_pem_files`, `ConfigError`, and
+  `TlsClientMode`, `TlsServerMode`, the `ServerCertVerifier`
+  and `ClientCertVerifier` traits, `VerifyError`, the four
+  PEM helper functions, `ConfigError`, and
   `TlsDistBlockingError` implemented per the surface above.
   Re-exports of `DistConnectionEvent`, `CloseReason`,
   `TickConfig`, `TimeoutStage`, `AcceptDecision`,
@@ -672,7 +699,7 @@ deferred for concrete engineering reasons.
   (with optional `client_cert_verifier`) and the dist
   acceptor handshake, returning a fully established
   `TlsDistConnection`.
-- All three `TlsMode`s (`ServerAuth`, `MutualAuth`,
+- All three modes per side (`ServerAuth`, `MutualAuth`,
   `Insecure`) exercised by unit tests against in-process
   test certs.
 - Tick keepalive and `WriteBufferFull` behaviour identical
@@ -719,9 +746,9 @@ deferred for concrete engineering reasons.
   scenarios. The harness is *not* a re-implementation of the
   dist protocol; it is a per-test scripted byte-emitter
   following a wire-bytes recipe.
-- **Per-`TlsMode` tests.** Three end-to-end test paths
-  (`ServerAuth`, `MutualAuth`, `Insecure`) against the
-  in-process harness, asserting handshake completion and
+- **Per-mode tests.** Three end-to-end test paths
+  (`ServerAuth`, `MutualAuth`, `Insecure`) per side against
+  the in-process harness, asserting handshake completion and
   reply round-trip.
 - **Cert-verifier hook tests.** Verify the
   `additional_verifier` is invoked after rustls's chain
@@ -735,9 +762,10 @@ deferred for concrete engineering reasons.
   versions, or premature aborts; dist-side errors by feeding
   the harness malformed bytes; lifecycle errors by
   manipulating the harness timing.
-- **`tls_config_from_pem_files` tests.** One test per
-  `ConfigError` variant against committed bad-PEM fixtures
-  and missing-file scenarios.
+- **PEM helper tests.** One test per helper asserting a
+  sensible config is produced, plus error-path tests
+  (`ConfigError::Io` on missing file) against the four
+  helper functions.
 - **Real-OTP integration test (ADR 0016 adapter posture).**
   `tests/realotp.rs` -- `#[ignore]` by default. Starts a
   real `epmd` plus a real OTP node with `inet_tls_dist`
@@ -840,8 +868,8 @@ trigger for revisiting. Resolved questions are removed.
    reconnecting. Trigger: a long-running consumer surfaces a
    rotation shape (rotate-all, drain-then-rotate, blue/green)
    and the right helper becomes visible.
-4. **PEM loading helper coverage.** v0.1 ships
-   `tls_config_from_pem_files` for the file-paths case. The
+4. **PEM loading helper coverage.** v0.1 ships four PEM file
+   helpers covering both modes per side. The
    `tls_config_from_native_certs` and
    `tls_config_from_pem_strings` constructors are tracked in
    *Deferred (with engineering reason)* above. This entry
@@ -918,8 +946,9 @@ from `dist_util.erl` via `rizer-erldist` and the plaintext
 sibling's documented machinery.
 
 The typed `TlsDistConnection`, `TlsConfig`,
-`TlsServerConfig`, `TlsMode`, the verifier traits, and
-`TlsDistBlockingError` are this crate's choices; the lifecycle
-contracts (TLS handshake first, dist handshake over the
-encrypted channel, operator-supplied verification on top of
-default X.509) are verbatim from `inet_tls_dist`'s posture.
+`TlsServerConfig`, `TlsClientMode`, `TlsServerMode`, the
+verifier traits, and `TlsDistBlockingError` are this crate's
+choices; the lifecycle contracts (TLS handshake first, dist
+handshake over the encrypted channel, operator-supplied
+verification on top of default X.509) are verbatim from
+`inet_tls_dist`'s posture.

@@ -1015,29 +1015,36 @@ multi-segment module names to avoid this asymmetry.
 
 ## `rizer-erldist-tls-blocking`'s `MutualAuth` is asymmetric across initiator and acceptor
 
-Why does `TlsMode::MutualAuth` accept `additional_verifier: None`
-on the initiator side (`TlsConfig`) but reject
-`client_cert_verifier: None` on the acceptor side
-(`TlsServerConfig`) with `ConfigError::MissingClientVerifier`?
+Why is `TlsClientMode::MutualAuth.additional_verifier` an `Option`
+while `TlsServerMode::MutualAuth.client_cert_verifier` is a
+required field (no `Option`)?
 
-**Answer.** The asymmetry is load-bearing. On the initiator side
-rustls's `WebPkiServerVerifier` already does a full X.509 chain
-check against the configured `root_store`; `additional_verifier`
-is an *extra* operator-supplied policy hook (pin a fingerprint,
-match a SAN entry against the node name, ...) layered on top.
-A `None` value falls back cleanly to "chain check is the policy."
+**Answer.** The asymmetry is enforced by the type: the initiator
+and acceptor roles have different verification contracts, and
+the type system makes the wrong shape impossible by construction.
+
+On the initiator side rustls's `WebPkiServerVerifier` already
+does a full X.509 chain check against the configured `root_store`;
+`additional_verifier` is an *extra* operator-supplied policy hook
+(pin a fingerprint, match a SAN entry against the node name, ...)
+layered on top. A `None` value falls back cleanly to "chain check
+is the policy."
+
 On the acceptor side rustls has no implicit anchor for client
-certs -- the `root_store` field is initiator-only -- so the
-fallback would have to be either "verify against the server's own
-CA chain" (which is rarely what an operator wants for client
-auth; the typical setup pins clients to a separate CA bundle) or
-"accept anything." Silently installing accept-anything for a
-mode named "Mutual Auth" defeats the mode. Requiring the hook
-forces the operator to make the policy choice explicit. This
-mirrors OTP's `inet_tls_dist` posture, which is similarly
-asymmetric: the outbound path relies on the operator's
-`verify_fun` plus chain validation, and the inbound path wires
-its own `verify_client/3` callback against the kernel's
+certs -- `root_store` is an initiator concept -- so the fallback
+would have to be either "verify against the server's own CA chain"
+(rarely what an operator wants; the typical setup pins clients to
+a separate CA bundle) or "accept anything." Silently installing
+accept-anything for a mode named "Mutual Auth" defeats the mode.
+Making `client_cert_verifier` a required field in the variant
+forces the operator to make the policy choice explicit at
+construction time; a missing-verifier error cannot occur at
+`bind`-or-`connect` time because it cannot be constructed.
+
+This mirrors OTP's `inet_tls_dist` posture, which is similarly
+asymmetric: the outbound path relies on the operator's `verify_fun`
+plus chain validation, and the inbound path wires its own
+`verify_client/3` callback against the kernel's
 `net_kernel:allowed/0` set. See
 `docs/crates/rizer-erldist-tls-blocking.md` (`TlsListener::bind`
 contract) and `~/github/erlang/otp/lib/ssl/src/inet_tls_dist.erl`
