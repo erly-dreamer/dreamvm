@@ -34,49 +34,56 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Wave 3 chunk 2: `rizer-erldist-tls-blocking`.** Rustls-backed
-TLS dist sibling of `rizer-erldist-blocking`, same `Adapter`
-trait, same handshake / framing flow over a TLS-wrapped socket.
-See `docs/crates/rizer-erldist-tls-blocking.md` for scope.
+**Wave 3 chunk 3: `rizer-erl-rewrite`.** Source-text rewriter
+sibling to `rizer-erl-ast`; no dist-tier dependency, so it can
+land in parallel with the Wave 4 lift. See
+`docs/crates/rizer-erl-rewrite.md` for scope.
 
 ## Last completed
 
-**`rizer-cluster-fanout` v0.1 + realotp stability chain.**
-Layer-7 multi-node fan-out composing `rizer-dist-pool` +
-`rizer-cluster` with per-target failure isolation. `FleetSession<'a,
-A>` borrows a `Pool<A>` and caches one `Rpc` per peer, cleaned up
-via `Rpc::on_disconnect` when a peer drops mid-survey. Public
-surface: `fan_out` primitive plus typed cluster-wide verbs
-(`process_count`, `nodes_view`, `registered_locally`,
-`whereis_locally`, `applications`, `system_info`, `memory`,
-`ets_tables`) and aggregation helpers (`whereis_anywhere`,
-`cluster_topology`, `health_fingerprints`, `partition_view`).
-`FleetResult<T>` with three buckets (successes / failures /
-skipped); single-answer verbs return `Err(FleetError::NoPeers)`
-when no peer actually executed the closure.
+**`rizer-erldist-tls-blocking` v0.1.** Rustls-backed TLS-dist
+sibling of `rizer-erldist-blocking`, same `rizer_erldist::Adapter`
+trait, same `Handshake` / `Connection` state machines driven over
+`rustls::StreamOwned<_, TcpStream>` instead of raw TCP. Wire-
+compatible with OTP's `inet_tls_dist`: TLS handshake first, then
+dist handshake over the encrypted channel. Verified against
+`inet_tls_dist.erl`'s `do_setup/7` (initiator) and `accept_one/3`
+(acceptor).
 
-Three test layers: unit (FleetResult bookkeeping, PartitionView
-consensus + disagreement, HealthFingerprint shape), mock-pool
-(every FleetError variant via scripted MockAdapters), realotp
-(three-fixture cluster exercising process_count, kill-one-mid-
-survey, whereis_anywhere, partition_view, health_fingerprints).
+Public surface: `connect`, `TlsListener::bind` / `accept`,
+`TlsDistConnection` with the same lifecycle contract as the
+plaintext sibling (`send` / `poll` / `peer` / `negotiated_flags`
+/ `negotiated_tls_version` / `negotiated_cipher_suite` /
+`lifecycle_events` / `health_check` / `stats` / `close` / `Drop`).
+All three `TlsMode`s (ServerAuth, MutualAuth, Insecure)
+exercised end-to-end against an in-process TLS harness;
+`ClientCertVerifier` / `ServerCertVerifier` hooks with
+`catch_unwind` panic-catch shim that surfaces as a typed
+`TlsCertVerification` error without propagating across thread
+boundaries. `tls_config_from_pem_files` /
+`tls_server_config_from_pem_files` ergonomic helpers; per-variant
+unit tests for every `TlsDistBlockingError` and `ConfigError`
+shape.
 
-The realotp stability chain landed as a cohesive set of fixes
-following the buildout: nextest adopted with a `real_fixtures`
-serial test-group for baseline workspace-parallel isolation;
-`retry_until_threshold` primitive added to the harness for
-pre-condition surveys under a deadline; `Session::probe` added to
-`rizer-cluster` as a lightweight readiness sentinel that absorbs
-the fresh-connection NodeDown race; `wait_for_registered_name` +
-`wait_for_dbg_clear` polling helpers added to the harness to
-address prestart-eval and post-cleanup races; nextest
-`threads-required = "num-cpus"` added for the three-fixture
-fanout tests to address CPU contention under parallel load;
-`OtpNodeSpec::net_ticktime` added as an escape hatch for the
-heartbeat-vs-load pattern. Together these structurally close the
-workspace-parallel-stress class of flakes for the cluster-level
-test suite; the underlying patterns are now available to all
-crates via the shared harness.
+Two notable contract refinements landed during the review-fix
+chunk: `TlsHandshakeIo` was split from `TlsHandshake` so that
+`io::Error` sources during the TLS handshake remain pattern-
+matchable rather than collapsed into a `rustls::Error::General`
+string; `TlsServerConfig` with `MutualAuth` now requires a
+`client_cert_verifier` hook (`ConfigError::MissingClientVerifier`
+otherwise) because rustls has no implicit "verify against the
+server's own CA" fallback for client certs, and silently
+installing an accept-any verifier would have defeated the mode.
+`TlsListener::bind` builds the `rustls::ServerConfig` eagerly and
+caches it as `Arc<ServerConfig>`, so config errors surface from
+`bind` not lazily on first `accept`.
+
+Realotp `#[ignore]`-gated test starts a real OTP node with
+`-proto_dist inet_tls -ssl_dist_optfile <path>`, rewriting the
+optfile template to absolute paths to the committed PEM fixtures
+in `tests/fixtures/tls/` (rcgen-generated). Per ADR 0016
+(adapter-crate oracle carve-out), no committed oracle TOML; the
+integration test is the live differential.
 
 
 ## Up next

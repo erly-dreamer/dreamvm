@@ -1,6 +1,6 @@
 # rizer-erldist-tls-blocking
 
-Status: anticipated
+Status: ready (v0.1)
 Release: v0.1
 Layer: 5 (see xtask layer map; depends on `rizer-symbols`,
 `rizer-erldist`, `rizer-epmd-blocking`, `rustls`, `rustls-pemfile`,

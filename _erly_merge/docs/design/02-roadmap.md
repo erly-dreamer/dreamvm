@@ -84,7 +84,7 @@ scope doc for the design contract.
 | `rizer-cluster` (widened)      | 6    | 2    | anticipated (widened scope)  | `docs/crates/rizer-cluster.md` |
 | `rizer-cluster-live`           | 7    | 3    | anticipated                  | `docs/crates/rizer-cluster-live.md` |
 | `rizer-cluster-fanout`         | 7    | 3    | ready (v0.1)                 | `docs/crates/rizer-cluster-fanout.md` |
-| `rizer-erldist-tls-blocking`   | 5    | 3    | anticipated                  | `docs/crates/rizer-erldist-tls-blocking.md` |
+| `rizer-erldist-tls-blocking`   | 5    | 3    | ready (v0.1)                 | `docs/crates/rizer-erldist-tls-blocking.md` |
 | `rizer-erl-rewrite`            | 3    | 3    | anticipated                  | `docs/crates/rizer-erl-rewrite.md` |
 | `rizer-node`                   | 7    | 4    | anticipated                  | `docs/crates/rizer-node.md` |
 | `rizer-cover-live`             | 7    | 5    | anticipated                  | `docs/crates/rizer-cover-live.md` |
@@ -329,7 +329,7 @@ when the crate actually lands. Scope docs at
 | `rizer-rpc`                    | 4    | 3     | ready (v0.1) |
 | `rizer-epmd-blocking`          | 5    | 4     | ready (v0.1) |
 | `rizer-erldist-blocking`       | 5    | 4     | ready (v0.1) |
-| `rizer-erldist-tls-blocking`   | 5    | 4     | anticipated |
+| `rizer-erldist-tls-blocking`   | 5    | 4     | ready (v0.1) |
 | `rizer-cluster`                | 6    | 5     | anticipated (widened scope) |
 | `rizer-cluster-strategy`       | 6    | 5     | ready (v0.1) |
 | `rizer-dist-pool`              | 6    | 5     | ready (v0.1) |
