@@ -178,24 +178,43 @@ For functions present on both sides:
 - Aggregate the per-position results into the `FunctionSpecDiff`
   variant per the matrix below:
 
-| params              | result    | classification          |
-| ------------------- | --------- | ----------------------- |
-| all Same            | Same      | `Unchanged`             |
-| all Same            | Narrower  | `ReturnNarrowed`        |
-| all Same            | Wider     | `ReturnWidened`         |
-| all Same | Narrower | Same      | `ParameterNarrowed`     |
-| all Same | Wider    | Same      | `ParameterWidened`      |
-| all Same | Narrower | Narrower  | `BothNarrowed`          |
-| all Same | Wider    | Wider     | `BothWidened`           |
-| mix of Narrower / Wider on params | -- | `Mixed` |
-| any Incomparable    | --        | `Ambiguous`             |
-| arity differs       | --        | `Changed { left, right }` |
+| params                       | result    | classification            |
+| ---------------------------- | --------- | ------------------------- |
+| all Same                     | Same      | `Unchanged`               |
+| all Same                     | Narrower  | `ReturnNarrowed`          |
+| all Same                     | Wider     | `ReturnWidened`           |
+| all Narrower (none Wider)    | Same      | `ParameterNarrowed`       |
+| all Wider (none Narrower)    | Same      | `ParameterWidened`        |
+| all Narrower (none Wider)    | Narrower  | `BothNarrowed`            |
+| all Wider (none Narrower)    | Wider     | `BothWidened`             |
+| mix of Narrower / Wider on params | --   | `Mixed`                   |
+| any Incomparable             | --        | `Ambiguous`               |
+| arity differs                | --        | `Changed { left, right }` |
 
 A multi-clause spec compares clause-set against clause-set.
 v0.1 simplification: if both sides have the same number of
 clauses in the same order, classify clause-wise and aggregate
 per the most-pessimistic rule (one `Ambiguous` -> overall
 `Ambiguous`). Mismatched clause counts -> `Changed`.
+
+### Constraint handling: spec vs callback
+
+The spec classification path (`classify_clause`) compares only
+`args` and `result`, deliberately ignoring the `when` constraint
+list. A constraint-only divergence in a function spec surfaces as
+`Unchanged`. This is intentional: v0.1 does not have a separate
+"constraint changed" verdict, and routing constraint noise through
+the narrow / widen classification matrix would corrupt it.
+
+The callback classification path (`classify_callback`) uses full
+anno-ignoring structural equality (`function_type_eq`), which
+includes constraints. A constraint-only change in a callback
+therefore surfaces as `SignatureChanged`. This asymmetry is
+deliberate: `CallbackDiff` has only a binary `Unchanged` /
+`SignatureChanged` shape -- there is no richer classification to
+corrupt -- and a constraint change is a real absform change.
+Alpha-equivalence (constraint reorder, variable rename) is deferred
+for both paths; see the Deferred section.
 
 ## Out of scope
 
