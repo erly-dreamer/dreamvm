@@ -1,5 +1,9 @@
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+
 use rizer_etf::Term;
-use rizer_symbols::{Atom, Pid, Ref};
+use rizer_symbols::{Atom, NodeName, Pid, Ref};
+use thiserror::Error;
 
 /// The module, function, and arity of a spawn request.
 pub struct SpawnMfa {
@@ -88,12 +92,53 @@ impl SpawnResponse {
 /// hold and reply through it. If dropped without replying, the slot leaks
 /// until the underlying dist connection drops.
 pub struct SpawnRequestHandle {
-    pub(crate) _private: (),
+    /// The peer node to dispatch the SPAWN_REPLY to.
+    pub(crate) peer: NodeName,
+    /// The correlation reference from the original SPAWN_REQUEST.
+    pub(crate) request_id: Ref,
+    /// The pid on the requesting side to deliver the reply to.
+    pub(crate) to: Pid,
+}
+
+/// A pending deferred reply queued by `NodeReplyHandle::reply_spawn_request`.
+pub(crate) enum DeferredReply {
+    Spawn {
+        handle: SpawnRequestHandle,
+        response: SpawnResponse,
+    },
+}
+
+/// Error returned by `NodeReplyHandle::reply_spawn_request`.
+#[derive(Debug, Error)]
+pub enum ReplyError {
+    /// The peer disconnected before the reply could be dispatched.
+    #[error("peer disconnected before deferred reply could be sent")]
+    PeerDisconnected,
 }
 
 /// Clonable, `Send + Sync` side-handle for enqueuing deferred replies from
 /// worker threads without holding `&mut Node`. Obtain via `Node::reply_handle`.
 #[derive(Clone)]
 pub struct NodeReplyHandle {
-    pub(crate) _private: (),
+    pub(crate) queue: Arc<Mutex<VecDeque<DeferredReply>>>,
+}
+
+impl NodeReplyHandle {
+    pub(crate) fn new() -> Self {
+        Self {
+            queue: Arc::new(Mutex::new(VecDeque::new())),
+        }
+    }
+
+    /// Enqueue a deferred SPAWN_REPLY. The next `Node::poll` call drains the
+    /// queue and dispatches each reply through the appropriate peer's connection.
+    pub fn reply_spawn_request(
+        &self,
+        handle: SpawnRequestHandle,
+        response: SpawnResponse,
+    ) -> Result<(), ReplyError> {
+        let mut q = self.queue.lock().expect("reply queue lock poisoned");
+        q.push_back(DeferredReply::Spawn { handle, response });
+        Ok(())
+    }
 }

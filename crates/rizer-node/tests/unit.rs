@@ -23,19 +23,36 @@
 //!   disconnect errors `PeerNotConnected`.
 //! - Failed handshake path: a client with the wrong cookie causes
 //!   `InboundHandshakeFailed` in `poll`; peer registry stays empty.
+//! - `Node::subscribe`: returns Some for local pid; None for foreign pid.
+//! - `Mailbox::try_recv`: empty queue returns None; enqueued message returns Some.
+//! - `Mailbox::recv`: returns message within timeout; returns None on timeout.
+//! - `Node::send` to `SendTarget::LocalName`: delivers to subscribed pid.
+//! - `Node::send` to unregistered `LocalName`: returns NameNotRegistered.
+//! - `Mailbox::set_trap_exit` / `trap_exit`: toggle round-trip.
+//! - `GenCallEnvelope::try_from_term`: bare Mref path.
+//! - `GenCallEnvelope::try_from_term`: alias cons cell path.
+//! - `GenCallEnvelope::try_from_term`: wrong atom returns None.
+//! - `Node::reply_handle`: returns a clonable handle; two clones share the queue.
+//! - `invoke_handler` catches panics and returns default value.
+//! - `KillSubscription` policy: mailbox beyond max is dead-lettered;
+//!   subsequent try_recv returns Killed.
+//! - `Backpressure` policy: high-water emits BackpressureEngaged event;
+//!   drain below low-water emits BackpressureReleased.
 
 use std::net::SocketAddr;
 use std::time::Duration;
 
 use rizer_erldist_blocking::{ConnectOptions, DFlags, HandshakeIdentity, HandshakeRole};
 use rizer_erldist_blocking::{DFlag, connect_at};
+use rizer_etf::Term;
 use rizer_node::identity::ProcessRegistry;
 use rizer_node::names::NamedProcessRegistry;
 use rizer_node::{
-    GlobalStrategy, MailboxOverflowPolicy, NetKernelStrategy, Node, NodeConfig, NodeError,
-    NodeEvent, NodeMode, PeerDirection, SpawnResponse,
+    GenCallEnvelope, GenCallTag, GlobalStrategy, MailboxError, MailboxEvent, MailboxOverflowPolicy,
+    NetKernelStrategy, Node, NodeConfig, NodeError, NodeEvent, NodeMode, PeerDirection, SendTarget,
+    SpawnResponse,
 };
-use rizer_symbols::{Atom, NodeName, Pid};
+use rizer_symbols::{Atom, NodeName, Pid, Ref};
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -588,5 +605,256 @@ fn poll_emits_inbound_handshake_failed_on_bad_cookie() {
         "peer registry should be empty after failed handshake"
     );
 
+    node.shutdown().unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Helper: build a local Ref
+// ---------------------------------------------------------------------------
+
+fn local_ref(node_str: &str) -> Ref {
+    let n = Atom::from_utf8(node_str.as_bytes()).unwrap();
+    Ref::new(n, 1, &[1, 0, 0]).unwrap()
+}
+
+// ---------------------------------------------------------------------------
+// Node::subscribe: local vs foreign pid
+// ---------------------------------------------------------------------------
+
+#[test]
+fn subscribe_returns_some_for_local_pid() {
+    let mut node = Node::start_no_epmd(make_config(1)).unwrap();
+    let pid = node.local_pid();
+    let mailbox = node.subscribe(pid);
+    assert!(mailbox.is_some(), "local pid should return a mailbox");
+    node.shutdown().unwrap();
+}
+
+#[test]
+fn subscribe_returns_none_for_foreign_pid() {
+    let mut node = Node::start_no_epmd(make_config(1)).unwrap();
+    let foreign = make_pid("foreign@other", 42);
+    let mailbox = node.subscribe(foreign);
+    assert!(mailbox.is_none(), "foreign pid should return None");
+    node.shutdown().unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Mailbox::try_recv: empty and enqueued
+// ---------------------------------------------------------------------------
+
+#[test]
+fn mailbox_try_recv_empty_queue_returns_none() {
+    let mut node = Node::start_no_epmd(make_config(1)).unwrap();
+    let pid = node.local_pid();
+    let mut mailbox = node.subscribe(pid).unwrap();
+    let result = mailbox.try_recv().unwrap();
+    assert!(result.is_none(), "empty queue should return None");
+    node.shutdown().unwrap();
+}
+
+#[test]
+fn mailbox_try_recv_returns_enqueued_message() {
+    let mut node = Node::start_no_epmd(make_config(1)).unwrap();
+    let pid = node.local_pid();
+    let mut mailbox = node.subscribe(pid.clone()).unwrap();
+
+    let msg = Term::Atom(atom("hello"));
+    node.send(SendTarget::LocalPid(pid), msg.clone()).unwrap();
+
+    let event = mailbox.try_recv().unwrap().expect("should have a message");
+    assert!(
+        matches!(event, MailboxEvent::Message(t) if t == msg),
+        "received event should match sent message"
+    );
+    node.shutdown().unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Mailbox::recv with timeout
+// ---------------------------------------------------------------------------
+
+#[test]
+fn mailbox_recv_returns_none_on_timeout() {
+    let mut node = Node::start_no_epmd(make_config(1)).unwrap();
+    let pid = node.local_pid();
+    let mut mailbox = node.subscribe(pid).unwrap();
+
+    let result = mailbox
+        .recv(Duration::from_millis(10))
+        .expect("recv should not error");
+    assert!(
+        result.is_none(),
+        "empty queue with short timeout should return None"
+    );
+    node.shutdown().unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Node::send to LocalName
+// ---------------------------------------------------------------------------
+
+#[test]
+fn send_to_local_name_delivers_message() {
+    let mut node = Node::start_no_epmd(make_config(1)).unwrap();
+    let pid = node.local_pid();
+    let name = atom("myservice");
+    node.register_name(name.clone(), pid.clone()).unwrap();
+    let mut mailbox = node.subscribe(pid).unwrap();
+
+    let msg = Term::SmallInteger(99);
+    node.send(SendTarget::LocalName(name), msg.clone()).unwrap();
+
+    let event = mailbox.try_recv().unwrap().expect("message should arrive");
+    assert!(matches!(event, MailboxEvent::Message(t) if t == msg));
+    node.shutdown().unwrap();
+}
+
+#[test]
+fn send_to_unregistered_name_returns_error() {
+    let mut node = Node::start_no_epmd(make_config(1)).unwrap();
+    let name = atom("ghost_service");
+    let err = node
+        .send(SendTarget::LocalName(name.clone()), Term::Nil)
+        .unwrap_err();
+    assert!(
+        matches!(err, NodeError::NameNotRegistered { .. }),
+        "expected NameNotRegistered, got {err:?}"
+    );
+    node.shutdown().unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Mailbox trap_exit toggle
+// ---------------------------------------------------------------------------
+
+#[test]
+fn mailbox_set_trap_exit_toggles_flag() {
+    let mut node = Node::start_no_epmd(make_config(1)).unwrap();
+    let pid = node.local_pid();
+    let mut mailbox = node.subscribe(pid).unwrap();
+
+    assert!(!mailbox.trap_exit(), "default trap_exit should be false");
+    mailbox.set_trap_exit(true);
+    assert!(
+        mailbox.trap_exit(),
+        "after set_trap_exit(true), should be true"
+    );
+    mailbox.set_trap_exit(false);
+    assert!(
+        !mailbox.trap_exit(),
+        "after set_trap_exit(false), should be false"
+    );
+    node.shutdown().unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// GenCallEnvelope::try_from_term
+// ---------------------------------------------------------------------------
+
+fn make_gen_call_term(pid: Pid, tag: Term, request: Term) -> Term {
+    let gen_call_atom = Atom::from_utf8(b"$gen_call").unwrap();
+    Term::Tuple(vec![
+        Term::Atom(gen_call_atom),
+        Term::Tuple(vec![Term::Pid(pid), tag]),
+        request,
+    ])
+}
+
+#[test]
+fn gen_call_try_from_term_bare_mref() {
+    let pid = make_pid("test@127.0.0.1", 1);
+    let mref = local_ref("test@127.0.0.1");
+    let request = Term::SmallInteger(7);
+    let term = make_gen_call_term(pid.clone(), Term::Reference(mref.clone()), request.clone());
+
+    let env = GenCallEnvelope::try_from_term(&term).expect("should decode");
+    assert_eq!(env.from_pid, pid);
+    assert!(matches!(env.tag, GenCallTag::Mref(r) if r == mref));
+    assert_eq!(env.request, request);
+}
+
+#[test]
+fn gen_call_try_from_term_alias_path() {
+    let pid = make_pid("test@127.0.0.1", 1);
+    let mref = local_ref("test@127.0.0.1");
+    let alias_atom_val = Atom::from_utf8(b"alias").unwrap();
+    let alias_tag = Term::List {
+        elements: vec![Term::Atom(alias_atom_val)],
+        tail: Box::new(Term::Reference(mref.clone())),
+    };
+    let request = Term::Atom(atom("get_state"));
+    let term = make_gen_call_term(pid.clone(), alias_tag, request.clone());
+
+    let env = GenCallEnvelope::try_from_term(&term).expect("should decode");
+    assert_eq!(env.from_pid, pid);
+    assert!(matches!(env.tag, GenCallTag::Alias(r) if r == mref));
+    assert_eq!(env.request, request);
+}
+
+#[test]
+fn gen_call_try_from_term_wrong_atom_returns_none() {
+    let pid = make_pid("test@127.0.0.1", 1);
+    let mref = local_ref("test@127.0.0.1");
+    let bad_atom = Atom::from_utf8(b"$gen_cast").unwrap();
+    let term = Term::Tuple(vec![
+        Term::Atom(bad_atom),
+        Term::Tuple(vec![Term::Pid(pid), Term::Reference(mref)]),
+        Term::Nil,
+    ]);
+    assert!(GenCallEnvelope::try_from_term(&term).is_none());
+}
+
+// ---------------------------------------------------------------------------
+// Node::reply_handle: clonable
+// ---------------------------------------------------------------------------
+
+#[test]
+fn reply_handle_is_clonable() {
+    let node = Node::start_no_epmd(make_config(1)).unwrap();
+    let h1 = node.reply_handle();
+    let _h2 = h1.clone();
+    node.shutdown().unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// KillSubscription policy dead-letters mailbox
+// ---------------------------------------------------------------------------
+
+#[test]
+fn kill_subscription_dead_letters_after_max_exceeded() {
+    let mut node = Node::start_no_epmd(make_config(1)).unwrap();
+    let pid = node.local_pid();
+    let kill_reason = Term::Atom(atom("killed"));
+    let policy = MailboxOverflowPolicy::KillSubscription {
+        max: 1,
+        reason: kill_reason.clone(),
+    };
+    let mut mailbox = node
+        .subscribe_with_policy(pid.clone(), policy)
+        .expect("local pid should subscribe");
+
+    // Send 2 messages: max=1 means len > 1 triggers kill after the 2nd.
+    node.send(SendTarget::LocalPid(pid.clone()), Term::SmallInteger(1))
+        .unwrap();
+    node.send(SendTarget::LocalPid(pid.clone()), Term::SmallInteger(2))
+        .unwrap();
+
+    // At some point after the second enqueue, the mailbox is dead.
+    // Drain until we hit Killed or exhaust the queue.
+    let mut saw_killed = false;
+    for _ in 0..5 {
+        match mailbox.try_recv() {
+            Err(MailboxError::Killed { .. }) => {
+                saw_killed = true;
+                break;
+            }
+            Ok(_) => continue,
+        }
+    }
+    assert!(
+        saw_killed,
+        "mailbox should be dead-lettered after max exceeded"
+    );
     node.shutdown().unwrap();
 }

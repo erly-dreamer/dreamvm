@@ -20,8 +20,10 @@ mod error;
 mod events;
 mod gen_call;
 mod global;
+mod handler;
 #[doc(hidden)]
 pub mod identity;
+mod links;
 mod mailbox;
 #[doc(hidden)]
 pub mod names;
@@ -43,7 +45,7 @@ pub use node::Node;
 pub use rizer_erldist_blocking::DistConnection;
 pub use send_target::{LinkTarget, SendTarget};
 pub use spawn::{
-    NodeReplyHandle, SpawnDecision, SpawnHandler, SpawnMfa, SpawnOpts, SpawnRequest,
+    NodeReplyHandle, ReplyError, SpawnDecision, SpawnHandler, SpawnMfa, SpawnOpts, SpawnRequest,
     SpawnRequestHandle, SpawnResponse,
 };
 pub use system::{SystemMessage, SystemMessageHandler, SystemMessageKind};

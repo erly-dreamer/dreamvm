@@ -9,6 +9,7 @@ pub struct ProcessRegistry {
     next_id: u32,
     next_serial: u32,
     ref_counter: [u32; 3],
+    unlink_id_counter: u64,
 }
 
 impl ProcessRegistry {
@@ -19,6 +20,7 @@ impl ProcessRegistry {
             next_id: 0,
             next_serial: 0,
             ref_counter: [0, 0, 0],
+            unlink_id_counter: 1,
         }
     }
 
@@ -49,6 +51,26 @@ impl ProcessRegistry {
 
         Ref::new(self.node.clone(), self.creation, &self.ref_counter)
             .expect("3-word ref is always valid")
+    }
+
+    /// A pid representing this node itself, using id=0 serial=0.
+    ///
+    /// Used as the `from` field for node-originated dist messages (RegSend,
+    /// AliasSend, Exit2) where a sender pid is required by the wire format.
+    /// The pid is consistently id=0, serial=0 for the node atom + creation.
+    pub fn peek_or_synthetic_pid(&self, name: &rizer_symbols::NodeName) -> Pid {
+        let node =
+            Atom::from_utf8(name.as_str().as_bytes()).expect("NodeName already validated UTF-8");
+        Pid::new(node, 0, 0, self.creation)
+    }
+
+    /// Allocate a monotonically increasing unlink sequence ID (OTP-23 unlink
+    /// protocol). These are 64-bit counters; we track them in the registry
+    /// for consistency with the process identity it manages.
+    pub fn next_unlink_id(&mut self) -> u64 {
+        let id = self.unlink_id_counter;
+        self.unlink_id_counter += 1;
+        id
     }
 
     #[doc(hidden)]
