@@ -54,7 +54,12 @@ impl Port {
 }
 
 impl fmt::Display for Port {
-    /// Display as `#Port<node.id>` -- analogous to the Erlang shell format.
+    /// Display as `#Port<node.id>` -- a rizer-specific debug-friendly format
+    /// showing the node atom and id. This is **not** byte-equal to OTP shell
+    /// output: OTP prints `#Port<creation.id>` with the numeric creation value
+    /// in the first position. The rizer format is chosen for human-readability
+    /// in tool output and log messages where the originating node name is more
+    /// useful than the creation counter.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "#Port<{}.{}>", self.node, self.id)
     }

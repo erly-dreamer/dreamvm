@@ -96,8 +96,10 @@ impl Ref {
     /// at least one element (the zero is the significant word); only trailing
     /// zeros *after* the last non-zero element are stripped.
     ///
-    /// The stored `ids[len..]` tail is always zero, making the derived-style
-    /// `PartialEq` / `Hash` correct by construction.
+    /// The stored `ids[len..]` tail is always zero. [`PartialEq`] and [`Hash`]
+    /// use manual impls that operate only on `ids[..len]` (the significant
+    /// slice), so two `Ref` values constructed from equivalent inputs compare
+    /// equal regardless of the zero-padded tail.
     ///
     /// # Errors
     ///
