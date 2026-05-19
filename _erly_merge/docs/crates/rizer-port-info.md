@@ -291,6 +291,19 @@ key absent, inner `None` = key present with value `undefined`.
 The `PortInfoItem::OsPid(Option<u64>)` variant from `port_info/2`
 follows the same inner-option convention.
 
+**`Locking` enum mirrors the C emitter, not the type spec.** OTP's
+type spec at `erts/preloaded/src/erlang.erl:12284` and
+`erts/preloaded/src/erts_internal.erl:269` declares
+`Locking :: 'false' | 'port_level' | 'driver_level'`, but the C
+emitter at `erts/emulator/beam/erl_bif_info.c:3863` only branches on
+the two driver-locking modes -- the `'false'` arm of the type spec is
+unreachable on every OTP build we are aware of. The `Locking` enum
+ships with `PortLevel` and `DriverLevel` only; a hypothetical future
+build that emits `'false'` would surface as `UnknownLockingValue`
+rather than a silent fabrication. The right fix when that day arrives
+is to add a variant and update the decoder; until then, the typed
+error is the honest answer.
+
 **Monitors decoded from `[{process, Pid}]`.** OTP documents
 `{monitors, [{process, Pid}]}` for port monitors. The decoder extracts
 the pid from each `{process, Pid}` tuple and returns `Vec<Pid>`. If the

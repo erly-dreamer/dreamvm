@@ -23,7 +23,18 @@ use rizer_symbols::{Atom, Pid};
 /// Values from `erlang:port_info(Port, locking)`. The OTP documentation
 /// notes these are implementation-specific and may change in a future release.
 ///
-/// Reference: `erts/doc/src/erlang_port_info.md`.
+/// The OTP type spec (`erts/preloaded/src/erlang.erl:12284` and
+/// `erts/preloaded/src/erts_internal.erl:269`) declares `Locking :: 'false'
+/// | 'port_level' | 'driver_level'`, but the C emitter at
+/// `erts/emulator/beam/erl_bif_info.c:3863` only branches on the two
+/// driver-locking modes -- the `'false'` case in the type spec is
+/// unreachable on every shipped OTP we know of. We mirror the C emitter,
+/// not the type spec, so a hypothetical future build that emits `'false'`
+/// would surface as a typed `UnknownLockingValue` rather than a silent
+/// fabrication. When that day arrives, add a `None` (or similar) variant
+/// here and update the decoder.
+///
+/// Reference: `erts/doc/references/erlang.md`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Locking {
     /// `port_level` -- port-specific locking.

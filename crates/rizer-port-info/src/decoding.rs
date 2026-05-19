@@ -433,19 +433,23 @@ fn require_monitor_list(
                 (Term::Atom(a), Term::Pid(p)) if a.as_str() == "process" => {
                     pids.push(p.clone());
                 }
-                (_, other) => {
+                // Whole-entry diagnostic so a `{badtag, Pid}` doesn't
+                // surface as "non-pid: pid <0.1.0>" (which contradicts
+                // itself). Describing the full entry preserves the tag
+                // for the reader.
+                _ => {
                     return Err(PortInfoError::NonPidInList {
                         key,
                         call,
-                        got: describe_term(other),
+                        got: describe_term(elem),
                     });
                 }
             },
-            other => {
+            _ => {
                 return Err(PortInfoError::NonPidInList {
                     key,
                     call,
-                    got: describe_term(other),
+                    got: describe_term(elem),
                 });
             }
         }
