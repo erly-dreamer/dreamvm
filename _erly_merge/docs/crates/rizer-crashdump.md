@@ -241,6 +241,28 @@ pub struct ProcessEntry<'a> {
     pub monitors: Vec<MonitorTarget>,
     /// The process's reduction count at crash time.
     pub reductions: u64,
+    /// Memory consumed by this process in bytes (the emulator's `Memory:`
+    /// line). `None` when the line is absent.
+    pub memory_bytes: Option<u64>,
+    /// Program counter, verbatim from the `Program counter:` line
+    /// (e.g. `"0x... (mod:fun/arity + offset)"`).
+    pub program_counter: Option<String>,
+    /// Continuation pointer, verbatim from the `CP:` line.
+    pub cp: Option<String>,
+    /// Pid of the process that spawned this one, verbatim from the
+    /// `Spawned by:` line. Carried as a string because OTP emits
+    /// non-pid sentinels here for system processes (e.g. `"<>"`).
+    pub spawned_by: Option<String>,
+    /// Internal state, verbatim from the `Internal State:` line.
+    pub internal_state: Option<String>,
+    /// Unused words on the young heap (from `Heap unused:`).
+    pub heap_unused: Option<u64>,
+    /// Unused words on the old heap (from `OldHeap unused:`).
+    pub old_heap_unused: Option<u64>,
+    /// Virtual heap size for off-heap binaries (from `BinVHeap:`).
+    pub bin_vheap: Option<u64>,
+    /// Old virtual heap size for off-heap binaries (from `OldBinVHeap:`).
+    pub old_bin_vheap: Option<u64>,
 }
 
 pub struct PortSummary<'a> {
