@@ -43,6 +43,7 @@ pub enum SystemMessage {
 
 /// Classifier for [`SystemMessage`] variants without the payload term.
 /// Used in `HandlerContext::SystemMessage` so the event stays cheap to emit.
+#[derive(Clone)]
 pub enum SystemMessageKind {
     /// Corresponds to [`SystemMessage::GetState`].
     GetState,

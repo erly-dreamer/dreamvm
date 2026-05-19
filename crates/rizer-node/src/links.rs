@@ -147,4 +147,25 @@ impl MonitorRegistry {
     pub(crate) fn all_refs(&self) -> Vec<Ref> {
         self.monitors.keys().cloned().collect()
     }
+
+    /// All refs for monitors whose `from` pid is `pid` (outbound monitors).
+    pub(crate) fn refs_for_source_pid(&self, pid: &Pid) -> Vec<Ref> {
+        self.monitors
+            .iter()
+            .filter(|(_, e)| &e.from == pid)
+            .map(|(r, _)| r.clone())
+            .collect()
+    }
+
+    /// All `from` pids that have a monitor targeting `pid`.
+    pub(crate) fn sources_for_target_pid(&self, pid: &Pid) -> Vec<Pid> {
+        self.by_target_pid
+            .get(pid)
+            .map(|refs| {
+                refs.iter()
+                    .filter_map(|r| self.monitors.get(r).map(|e| e.from.clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
 }

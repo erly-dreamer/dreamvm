@@ -67,6 +67,15 @@ impl GenCallEnvelope {
     }
 }
 
+/// Decode a gen_call / sys tag for use by node.rs's system-message decoder.
+///
+/// Identical logic to `decode_gen_call_tag`; exposed as `pub(crate)` so
+/// `node.rs` can decode `{system, {FromPid, Tag}, Request}` envelopes where
+/// `Tag` has the same shape as a gen_call tag.
+pub(crate) fn decode_gen_call_tag_pub(tag: &Term) -> Option<GenCallTag> {
+    decode_gen_call_tag(tag)
+}
+
 /// Decode the `Tag` field of a `'$gen_call'` envelope.
 ///
 /// Returns `Some(GenCallTag::Mref(r))` for a bare `Reference`, or

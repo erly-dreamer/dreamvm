@@ -20,6 +20,7 @@ pub enum GlobalStrategy {
 }
 
 /// A phase of the `global` name-registry handshake.
+#[derive(Clone)]
 pub enum GlobalPhase {
     /// Initial contact from a peer running `global:sync`.
     InitConnect {
@@ -72,6 +73,7 @@ pub enum GlobalResponse {
 
 /// Classifier for [`GlobalPhase`] variants without the embedded terms.
 /// Used in `HandlerContext::Global` so the event stays cheap to emit.
+#[derive(Clone)]
 pub enum GlobalPhaseKind {
     /// Corresponds to [`GlobalPhase::InitConnect`].
     InitConnect,

@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rizer_erldist::{DFlag, DFlags, DistEvent, DistMessage, HandshakeIdentity, HandshakeRole};
@@ -11,10 +12,14 @@ use rizer_erldist_blocking::{
 use rizer_etf::Term;
 use rizer_symbols::{Atom, NodeName, Pid, Ref};
 
-use crate::config::{NodeConfig, NodeMode};
+use crate::config::{NetKernelStrategy, NodeConfig, NodeMode};
 use crate::error::NodeError;
-use crate::events::{NodeDownReason, NodeEvent, PeerDirection};
+use crate::events::{
+    HandlerContext, HandlerKind, NetKernelQueryKind, NodeDownReason, NodeEvent, PeerDirection,
+};
 use crate::gen_call::{GenCallEnvelope, GenCallTag, alias_atom};
+use crate::global::{GlobalHandler, GlobalPhase, GlobalPhaseKind, GlobalResponse, GlobalStrategy};
+use crate::handler::invoke_handler;
 use crate::identity::ProcessRegistry;
 use crate::links::{LinkRegistry, MonitorRegistry};
 use crate::mailbox::{
@@ -23,7 +28,11 @@ use crate::mailbox::{
 use crate::names::NamedProcessRegistry;
 use crate::peers::{PeerEntry, PeerRegistry};
 use crate::send_target::{LinkTarget, SendTarget};
-use crate::spawn::{DeferredReply, NodeReplyHandle, SpawnResponse};
+use crate::spawn::{
+    DeferredReply, NodeReplyHandle, SpawnDecision, SpawnHandler, SpawnMfa, SpawnOpts, SpawnRequest,
+    SpawnResponse,
+};
+use crate::system::{SystemMessage, SystemMessageHandler, SystemMessageKind};
 
 /// Listener abstraction holding either a real-EPMD or no-EPMD listener.
 ///
@@ -67,6 +76,7 @@ pub struct Node {
     creation: u32,
     dflags: DFlags,
     cookie: String,
+    mode: NodeMode,
     listener: NodeListener,
     peer_registry: PeerRegistry,
     process_registry: ProcessRegistry,
@@ -77,6 +87,10 @@ pub struct Node {
     link_registry: LinkRegistry,
     monitor_registry: MonitorRegistry,
     reply_handle: NodeReplyHandle,
+    spawn_handler: Option<Arc<dyn SpawnHandler>>,
+    global_strategy: GlobalStrategy,
+    net_kernel_strategy: NetKernelStrategy,
+    system_message_handler: Option<Arc<dyn SystemMessageHandler>>,
 }
 
 impl Node {
@@ -96,14 +110,7 @@ impl Node {
             AcceptOptions::default(),
         )
         .map_err(map_bind_error)?;
-        Self::from_parts(
-            config.name,
-            config.creation,
-            mode_dflags(config.mode),
-            config.cookie,
-            NodeListener::Epmd(listener),
-            config.mailbox_overflow_default,
-        )
+        Self::from_parts(config, NodeListener::Epmd(listener))
     }
 
     /// Test helper: bind the TCP listener without EPMD registration.
@@ -121,42 +128,34 @@ impl Node {
             AcceptOptions::default(),
         )
         .map_err(map_bind_error)?;
-        Self::from_parts(
-            config.name,
-            config.creation,
-            mode_dflags(config.mode),
-            config.cookie,
-            NodeListener::NoEpmd(listener),
-            config.mailbox_overflow_default,
-        )
+        Self::from_parts(config, NodeListener::NoEpmd(listener))
     }
 
-    fn from_parts(
-        name: NodeName,
-        creation: u32,
-        dflags: DFlags,
-        cookie: String,
-        listener: NodeListener,
-        mailbox_overflow_default: MailboxOverflowPolicy,
-    ) -> Result<Self, NodeError> {
-        let node_atom = Atom::from_utf8(name.as_str().as_bytes())
+    fn from_parts(config: NodeConfig, listener: NodeListener) -> Result<Self, NodeError> {
+        let dflags = mode_dflags(config.mode);
+        let node_atom = Atom::from_utf8(config.name.as_str().as_bytes())
             .expect("NodeName::parse already validated UTF-8");
-        let process_registry = ProcessRegistry::new(node_atom, creation);
+        let process_registry = ProcessRegistry::new(node_atom, config.creation);
         Ok(Self {
-            name,
-            creation,
+            name: config.name,
+            creation: config.creation,
             dflags,
-            cookie,
+            cookie: config.cookie,
+            mode: config.mode,
             listener,
             peer_registry: PeerRegistry::new(),
             process_registry,
             named_processes: NamedProcessRegistry::new(),
             pending_events: VecDeque::new(),
             mailbox_manager: MailboxManager::new(),
-            mailbox_overflow_default,
+            mailbox_overflow_default: config.mailbox_overflow_default,
             link_registry: LinkRegistry::new(),
             monitor_registry: MonitorRegistry::new(),
             reply_handle: NodeReplyHandle::new(),
+            spawn_handler: config.spawn_handler.map(Arc::from),
+            global_strategy: config.global_strategy,
+            net_kernel_strategy: config.net_kernel_strategy,
+            system_message_handler: config.system_message_handler.map(Arc::from),
         })
     }
 
@@ -840,18 +839,43 @@ impl Node {
         };
 
         match *msg {
+            DistMessage::SpawnRequest {
+                request_id,
+                from,
+                group_leader,
+                module,
+                function,
+                arity,
+                arg_list,
+                options,
+                trace_token,
+            } => {
+                self.dispatch_spawn_request(
+                    from_peer,
+                    request_id,
+                    from,
+                    group_leader,
+                    module,
+                    function,
+                    arity,
+                    arg_list,
+                    options,
+                    trace_token,
+                );
+            }
             DistMessage::Send { to, message, .. } => {
-                self.enqueue_message_to_pid(&to, message, from_peer);
+                self.dispatch_send_message(from_peer, to, message);
             }
             DistMessage::SendSender { to, message, .. } => {
-                self.enqueue_message_to_pid(&to, message, from_peer);
+                self.dispatch_send_message(from_peer, to, message);
             }
             DistMessage::RegSend {
-                to_name, message, ..
+                from,
+                to_name,
+                message,
+                ..
             } => {
-                if let Some(pid) = self.named_processes.whereis(&to_name) {
-                    self.enqueue_message_to_pid(&pid, message, from_peer);
-                }
+                self.dispatch_reg_send(from_peer, from, to_name, message);
             }
             DistMessage::Link { from, to } => {
                 // Peer established a link to one of our local pids.
@@ -943,6 +967,48 @@ impl Node {
         }
     }
 
+    /// Deliver an inbound `Send`-targeted message to `pid`, checking first for
+    /// well-known intercept shapes (`{system, ...}`).
+    fn dispatch_send_message(&mut self, from_peer: &NodeName, to: Pid, message: Term) {
+        // Intercept {system, {FromPid, Tag}, Request} regardless of destination.
+        if let Some(env) = try_decode_system_message(&message) {
+            self.dispatch_system_message(from_peer, env);
+            return;
+        }
+        self.push_to_mailbox(&to, MailboxEvent::Message(message), from_peer);
+    }
+
+    /// Dispatch an inbound `REG_SEND` envelope. Intercepts well-known system
+    /// names before routing to the named-process registry.
+    fn dispatch_reg_send(&mut self, from_peer: &NodeName, from: Pid, to_name: Atom, message: Term) {
+        let name_str = to_name.as_str();
+
+        if name_str == "global_name_server" {
+            self.dispatch_global(from_peer, message);
+            return;
+        }
+
+        if name_str == "net_kernel" {
+            self.dispatch_net_kernel(from_peer, from, message);
+            return;
+        }
+
+        if name_str == "rex" {
+            self.dispatch_rex(from_peer, from, message);
+            return;
+        }
+
+        // Check for {system, ...} before forwarding to named process.
+        if let Some(env) = try_decode_system_message(&message) {
+            self.dispatch_system_message(from_peer, env);
+            return;
+        }
+
+        if let Some(pid) = self.named_processes.whereis(&to_name) {
+            self.enqueue_message_to_pid(&pid, message, from_peer);
+        }
+    }
+
     fn enqueue_message_to_pid(&mut self, pid: &Pid, message: Term, from_peer: &NodeName) {
         self.push_to_mailbox(pid, MailboxEvent::Message(message), from_peer);
     }
@@ -974,6 +1040,600 @@ impl Node {
                 }
             }
             _ => {}
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Spawn request dispatch
+    // -----------------------------------------------------------------------
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_spawn_request(
+        &mut self,
+        from_peer: &NodeName,
+        request_id: Ref,
+        from: Pid,
+        group_leader: Pid,
+        module: Atom,
+        function: Atom,
+        arity: u32,
+        arg_list: Term,
+        options: Vec<rizer_erldist::SpawnOption>,
+        trace_token: Option<Term>,
+    ) {
+        // Decode SpawnOpts from the options list.
+        let mut link = false;
+        let mut monitor = false;
+        let mut gl: Option<Pid> = None;
+        let mut other_opts: Vec<Term> = Vec::new();
+        for opt in options {
+            match opt {
+                rizer_erldist::SpawnOption::Link => link = true,
+                rizer_erldist::SpawnOption::Monitor => monitor = true,
+                rizer_erldist::SpawnOption::GroupLeader(p) => gl = Some(p),
+                rizer_erldist::SpawnOption::Priority(a) => {
+                    other_opts.push(Term::Atom(a));
+                }
+                rizer_erldist::SpawnOption::MaxHeapSize(n) => {
+                    other_opts.push(Term::Integer(n as i32));
+                }
+                rizer_erldist::SpawnOption::Other(t) => {
+                    other_opts.push(t);
+                }
+                _ => {}
+            }
+        }
+        if gl.is_none() {
+            gl = Some(group_leader);
+        }
+
+        let opts = SpawnOpts {
+            link,
+            monitor,
+            group_leader: gl,
+            other: other_opts,
+        };
+        let request = SpawnRequest {
+            from: from.clone(),
+            ref_: request_id.clone(),
+            mfa: SpawnMfa {
+                module: module.clone(),
+                function: function.clone(),
+                arity,
+            },
+            args: vec![arg_list],
+            opts: SpawnOpts {
+                link: opts.link,
+                monitor: opts.monitor,
+                group_leader: opts.group_leader.clone(),
+                other: opts.other.clone(),
+            },
+            trace_token,
+        };
+
+        // Determine response: no handler -> default_refused.
+        // Handler present -> invoke with catch_unwind via Arc clone.
+        let response = if let Some(handler_arc) = self.spawn_handler.as_ref().map(Arc::clone) {
+            let context = HandlerContext::Spawn {
+                from: from.clone(),
+                ref_: request_id.clone(),
+                mfa: SpawnMfa {
+                    module: module.clone(),
+                    function: function.clone(),
+                    arity,
+                },
+            };
+            let default = SpawnDecision::Reply(SpawnResponse::default_refused());
+            let (decision, panic_payload) = invoke_handler(
+                HandlerKind::Spawn,
+                context,
+                default,
+                std::panic::AssertUnwindSafe(|| handler_arc.handle(request)),
+            );
+
+            if let Some(payload) = panic_payload {
+                let ctx = HandlerContext::Spawn {
+                    from: from.clone(),
+                    ref_: request_id.clone(),
+                    mfa: SpawnMfa {
+                        module,
+                        function,
+                        arity,
+                    },
+                };
+                self.pending_events.push_back(NodeEvent::HandlerPanicked {
+                    kind: HandlerKind::Spawn,
+                    context: ctx,
+                    payload,
+                });
+            }
+
+            match decision {
+                SpawnDecision::Reply(resp) => resp,
+                SpawnDecision::Defer(handle) => {
+                    let fingerprint = format!("{}:{}", from_peer, request_id);
+                    self.pending_events
+                        .push_back(NodeEvent::SpawnRequestDeferred {
+                            from: from.clone(),
+                            ref_: request_id,
+                            fingerprint,
+                        });
+                    // Reply ownership transferred to consumer via handle.
+                    let _ = handle;
+                    return;
+                }
+            }
+        } else {
+            // No handler installed; emit SpawnRequest event and refuse.
+            self.pending_events.push_back(NodeEvent::SpawnRequest {
+                from: from.clone(),
+                ref_: request_id.clone(),
+                mfa: SpawnMfa {
+                    module,
+                    function,
+                    arity,
+                },
+                opts,
+            });
+            SpawnResponse::default_refused()
+        };
+
+        // Send SPAWN_REPLY.
+        self.send_spawn_reply(from_peer, &from, request_id, response, link, monitor);
+    }
+
+    fn send_spawn_reply(
+        &mut self,
+        peer: &NodeName,
+        to: &Pid,
+        request_id: Ref,
+        response: SpawnResponse,
+        link_requested: bool,
+        monitor_requested: bool,
+    ) {
+        let (result, flags) = match &response {
+            SpawnResponse::Accepted { pid } => (
+                SpawnResult::Spawned(pid.clone()),
+                SpawnReplyFlags::from_raw(
+                    (link_requested as u64) | ((monitor_requested as u64) << 1),
+                ),
+            ),
+            SpawnResponse::Refused { reason } => (
+                SpawnResult::Error(reason.clone()),
+                SpawnReplyFlags::from_raw(0),
+            ),
+        };
+        if let Some(entry) = self.peer_registry.get_mut(peer) {
+            let msg = DistMessage::SpawnReply {
+                request_id,
+                to: to.clone(),
+                flags,
+                result,
+                trace_token: None,
+            };
+            let _ = entry.connection.send(msg);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Global responder
+    // -----------------------------------------------------------------------
+
+    fn dispatch_global(&mut self, from_peer: &NodeName, message: Term) {
+        // Strip the '$gen_cast' wrapper.
+        let inner = match try_strip_gen_cast(&message) {
+            Some(t) => t,
+            None => return, // not a gen_cast; drop silently
+        };
+
+        // Decode the phase.
+        let phase = match decode_global_phase(inner) {
+            Some(p) => p,
+            None => return, // unrecognised cast; drop silently
+        };
+
+        let phase_kind = global_phase_kind(&phase);
+
+        // Emit observability event (always, including Hidden mode).
+        self.pending_events.push_back(NodeEvent::GlobalProtocol {
+            phase: phase.clone(),
+            from: from_peer.clone(),
+        });
+
+        // Hidden mode: silently drop without responding.
+        if self.mode == NodeMode::Hidden {
+            return;
+        }
+
+        // Dispatch per strategy. Temporarily replace strategy to satisfy borrow
+        // checker while passing a reference to the Custom handler.
+        let temp = std::mem::replace(&mut self.global_strategy, GlobalStrategy::Refuse);
+
+        let action = match &temp {
+            GlobalStrategy::Refuse => GlobalAction::Drop,
+            GlobalStrategy::HonestStub => {
+                if matches!(phase, GlobalPhase::InitConnect { .. }) {
+                    GlobalAction::SendInSync
+                } else {
+                    GlobalAction::Drop
+                }
+            }
+            GlobalStrategy::Custom(handler) => {
+                let h: &dyn GlobalHandler = handler.as_ref();
+                let context = HandlerContext::Global {
+                    peer: from_peer.clone(),
+                    phase_kind: phase_kind.clone(),
+                };
+                let (response, panic_payload) = invoke_handler(
+                    HandlerKind::Global,
+                    context,
+                    GlobalResponse::Drop,
+                    std::panic::AssertUnwindSafe(|| h.handle(phase.clone(), from_peer)),
+                );
+                if let Some(payload) = panic_payload {
+                    GlobalAction::Panic {
+                        phase_kind: phase_kind.clone(),
+                        payload,
+                    }
+                } else {
+                    match response {
+                        GlobalResponse::InSync => GlobalAction::SendInSync,
+                        GlobalResponse::Drop => GlobalAction::Drop,
+                        GlobalResponse::Disconnect => GlobalAction::Disconnect,
+                    }
+                }
+            }
+        };
+
+        // Restore strategy before any further self mutation.
+        self.global_strategy = temp;
+
+        match action {
+            GlobalAction::Drop => {}
+            GlobalAction::SendInSync => {
+                self.send_global_in_sync(from_peer);
+            }
+            GlobalAction::Disconnect => {
+                self.peer_registry.remove(from_peer);
+                self.on_peer_disconnect(from_peer);
+                self.pending_events.push_back(NodeEvent::PeerDisconnected {
+                    node: from_peer.clone(),
+                    reason: NodeDownReason::Closed,
+                });
+            }
+            GlobalAction::Panic {
+                phase_kind,
+                payload,
+            } => {
+                let ctx = HandlerContext::Global {
+                    peer: from_peer.clone(),
+                    phase_kind,
+                };
+                self.pending_events.push_back(NodeEvent::HandlerPanicked {
+                    kind: HandlerKind::Global,
+                    context: ctx,
+                    payload,
+                });
+                // Panic default: Disconnect.
+                self.peer_registry.remove(from_peer);
+                self.on_peer_disconnect(from_peer);
+                self.pending_events.push_back(NodeEvent::PeerDisconnected {
+                    node: from_peer.clone(),
+                    reason: NodeDownReason::Error("global handler panic".to_string()),
+                });
+            }
+        }
+    }
+
+    /// Send `{in_sync, OurNode, true}` as a gen_cast to `global_name_server`
+    /// on `peer`.
+    fn send_global_in_sync(&mut self, peer: &NodeName) {
+        let our_node = Term::Atom(
+            Atom::from_utf8(self.name.as_str().as_bytes())
+                .expect("NodeName already validated UTF-8"),
+        );
+        let gen_cast_atom = Atom::from_utf8(b"$gen_cast").expect("valid atom");
+        let in_sync_atom = Atom::from_utf8(b"in_sync").expect("valid atom");
+        let global_ns_atom = Atom::from_utf8(b"global_name_server").expect("valid atom");
+        let inner = Term::Tuple(vec![
+            Term::Atom(in_sync_atom),
+            our_node,
+            Term::Atom(Atom::from_utf8(b"true").expect("valid atom")),
+        ]);
+        let message = Term::Tuple(vec![Term::Atom(gen_cast_atom), inner]);
+        let self_pid = self.process_registry.peek_or_synthetic_pid(&self.name);
+        if let Some(entry) = self.peer_registry.get_mut(peer) {
+            let msg = DistMessage::RegSend {
+                from: self_pid,
+                to_name: global_ns_atom,
+                message,
+                trace_token: None,
+            };
+            let _ = entry.connection.send(msg);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Net_kernel responder
+    // -----------------------------------------------------------------------
+
+    fn dispatch_net_kernel(&mut self, from_peer: &NodeName, _from: Pid, message: Term) {
+        // Classify the query shape.
+        let query = classify_net_kernel_query(&message);
+
+        match &self.net_kernel_strategy {
+            NetKernelStrategy::Minimal => {
+                // Silently drop -- do not emit event.
+            }
+            NetKernelStrategy::Participate => {
+                self.pending_events.push_back(NodeEvent::NetKernelQuery {
+                    from: from_peer.clone(),
+                    query: query.classify_kind(),
+                });
+                // Respond based on the query.
+                match query {
+                    NetKernelQuery::Nodes(gen_call_env) => {
+                        let peers: Vec<Term> = self
+                            .peer_registry
+                            .names_sorted()
+                            .into_iter()
+                            .map(|n| {
+                                Term::Atom(
+                                    Atom::from_utf8(n.as_str().as_bytes())
+                                        .expect("NodeName already validated UTF-8"),
+                                )
+                            })
+                            .collect();
+                        let reply = Term::List {
+                            elements: peers,
+                            tail: Box::new(Term::Nil),
+                        };
+                        let _ = self.reply_gen_call(&gen_call_env, reply);
+                    }
+                    NetKernelQuery::GetStatus(gen_call_env) => {
+                        let started = Atom::from_utf8(b"started").expect("valid atom");
+                        let reply = Term::Atom(started);
+                        let _ = self.reply_gen_call(&gen_call_env, reply);
+                    }
+                    NetKernelQuery::MonitorNodes { .. } | NetKernelQuery::Other(_) => {
+                        // No meaningful response in v0.1.
+                    }
+                }
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // REX responder (process_info and other RPC calls)
+    // -----------------------------------------------------------------------
+
+    fn dispatch_rex(&mut self, _from_peer: &NodeName, _from: Pid, message: Term) {
+        // REX receives a '$gen_call' with a {call, M, F, Args, GL} request.
+        let env = match GenCallEnvelope::try_from_term(&message) {
+            Some(e) => e,
+            None => return, // not a gen_call; drop
+        };
+
+        // Decode the request: {call, Module, Function, ArgList, GroupLeader}.
+        let call = match try_decode_rpc_call(&env.request) {
+            Some(c) => c,
+            None => return, // not a recognised RPC call shape; drop
+        };
+
+        // Only intercept erlang:process_info/2.
+        if call.module.as_str() != "erlang"
+            || call.function.as_str() != "process_info"
+            || call.args.len() != 2
+        {
+            return;
+        }
+
+        let target_pid = match &call.args[0] {
+            Term::Pid(p) => p.clone(),
+            _ => {
+                let _ = self.reply_gen_call(
+                    &env,
+                    Term::Atom(Atom::from_utf8(b"undefined").expect("valid atom")),
+                );
+                return;
+            }
+        };
+        let item_arg = call.args[1].clone();
+
+        let result = self.build_process_info_reply(&target_pid, &item_arg);
+        let _ = self.reply_gen_call(&env, result);
+    }
+
+    fn build_process_info_reply(&self, pid: &Pid, item_arg: &Term) -> Term {
+        let undefined = Term::Atom(Atom::from_utf8(b"undefined").expect("valid atom"));
+
+        if !self.is_local_pid(pid) || !self.mailbox_manager.is_subscribed(pid) {
+            return undefined;
+        }
+
+        match item_arg {
+            Term::List { elements, .. } => {
+                // List form: return [{Key, Value}] with unsupported keys omitted.
+                let mut result: Vec<Term> = Vec::new();
+                for key_term in elements {
+                    if let Term::Atom(key_atom) = key_term
+                        && let Some(value) = self.process_info_value(pid, key_atom)
+                    {
+                        result.push(Term::Tuple(vec![Term::Atom(key_atom.clone()), value]));
+                    }
+                }
+                Term::List {
+                    elements: result,
+                    tail: Box::new(Term::Nil),
+                }
+            }
+            Term::Nil => {
+                // Empty item list: return [].
+                Term::List {
+                    elements: vec![],
+                    tail: Box::new(Term::Nil),
+                }
+            }
+            Term::Atom(key_atom) => {
+                // Single-item form: return {Key, Value} or undefined.
+                match self.process_info_value(pid, key_atom) {
+                    Some(value) => Term::Tuple(vec![Term::Atom(key_atom.clone()), value]),
+                    None => undefined,
+                }
+            }
+            _ => undefined,
+        }
+    }
+
+    /// Return the `process_info` value for `key` for local subscribed `pid`.
+    /// Returns `None` for unsupported keys (omitted from list form).
+    fn process_info_value(&self, pid: &Pid, key: &Atom) -> Option<Term> {
+        let empty_list = Term::List {
+            elements: vec![],
+            tail: Box::new(Term::Nil),
+        };
+        match key.as_str() {
+            "registered_name" => {
+                // Special: list form returns {registered_name, []} when not registered.
+                let names = self.named_processes.registered_names();
+                let found = names.into_iter().find(|n| {
+                    self.named_processes
+                        .whereis(n)
+                        .map(|p| p == *pid)
+                        .unwrap_or(false)
+                });
+                Some(found.map(Term::Atom).unwrap_or(empty_list))
+            }
+            "links" => {
+                let linked = self.link_registry.linked_to(pid);
+                let terms: Vec<Term> = linked.into_iter().map(Term::Pid).collect();
+                Some(Term::List {
+                    elements: terms,
+                    tail: Box::new(Term::Nil),
+                })
+            }
+            "monitors" => {
+                let refs = self.monitor_registry.refs_for_source_pid(pid);
+                let terms: Vec<Term> = refs
+                    .into_iter()
+                    .filter_map(|r| {
+                        self.monitor_registry.get(&r).map(|e| {
+                            let process_atom = Atom::from_utf8(b"process").expect("valid atom");
+                            let target_term = match &e.target {
+                                rizer_symbols::MonitorTarget::Pid(p) => Term::Pid(p.clone()),
+                                rizer_symbols::MonitorTarget::Name(a) => Term::Atom(a.clone()),
+                            };
+                            Term::Tuple(vec![Term::Atom(process_atom), target_term])
+                        })
+                    })
+                    .collect();
+                Some(Term::List {
+                    elements: terms,
+                    tail: Box::new(Term::Nil),
+                })
+            }
+            "monitored_by" => {
+                let pids = self.monitor_registry.sources_for_target_pid(pid);
+                let terms: Vec<Term> = pids.into_iter().map(Term::Pid).collect();
+                Some(Term::List {
+                    elements: terms,
+                    tail: Box::new(Term::Nil),
+                })
+            }
+            "message_queue_len" => {
+                let len = if let Some(arc) = self.mailbox_manager.slot_arc(pid) {
+                    arc.lock().expect("mailbox slot lock poisoned").queue.len()
+                } else {
+                    0
+                };
+                Some(Term::Integer(len as i32))
+            }
+            "status" => {
+                let waiting = Atom::from_utf8(b"waiting").expect("valid atom");
+                Some(Term::Atom(waiting))
+            }
+            "trap_exit" => {
+                let trap = if let Some(arc) = self.mailbox_manager.slot_arc(pid) {
+                    arc.lock().expect("mailbox slot lock poisoned").trap_exit
+                } else {
+                    false
+                };
+                let v = if trap {
+                    Atom::from_utf8(b"true").expect("valid atom")
+                } else {
+                    Atom::from_utf8(b"false").expect("valid atom")
+                };
+                Some(Term::Atom(v))
+            }
+            "group_leader" => {
+                // Pids allocated locally have the node's self pid as group_leader.
+                let gl = self.process_registry.peek_or_synthetic_pid(&self.name);
+                Some(Term::Pid(gl))
+            }
+            "parent" => {
+                // Locally-allocated pids: undefined.
+                Some(Term::Atom(
+                    Atom::from_utf8(b"undefined").expect("valid atom"),
+                ))
+            }
+            "initial_call" => {
+                // For locally-allocated pids: {undefined, undefined, 0}.
+                let undef = Atom::from_utf8(b"undefined").expect("valid atom");
+                Some(Term::Tuple(vec![
+                    Term::Atom(undef.clone()),
+                    Term::Atom(undef),
+                    Term::SmallInteger(0),
+                ]))
+            }
+            "current_function" => Some(Term::Atom(
+                Atom::from_utf8(b"undefined").expect("valid atom"),
+            )),
+            _ => None,
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // System message handler
+    // -----------------------------------------------------------------------
+
+    fn dispatch_system_message(&mut self, _from_peer: &NodeName, env: SystemMessageEnvelope) {
+        let msg = classify_system_message(env.request.clone());
+        let msg_kind = system_message_kind(&msg);
+
+        let Some(handler_arc) = self.system_message_handler.as_ref().map(Arc::clone) else {
+            return; // No handler: drop silently.
+        };
+
+        let context = HandlerContext::SystemMessage {
+            from_pid: env.from_pid.clone(),
+            message_kind: msg_kind.clone(),
+        };
+        let from_pid = env.from_pid.clone();
+        let (reply_opt, panic_payload) = invoke_handler(
+            HandlerKind::SystemMessage,
+            context,
+            None,
+            std::panic::AssertUnwindSafe(|| handler_arc.handle(from_pid, msg)),
+        );
+
+        if let Some(payload) = panic_payload {
+            let ctx = HandlerContext::SystemMessage {
+                from_pid: env.from_pid.clone(),
+                message_kind: msg_kind,
+            };
+            self.pending_events.push_back(NodeEvent::HandlerPanicked {
+                kind: HandlerKind::SystemMessage,
+                context: ctx,
+                payload,
+            });
+            // Panic default: drop silently.
+        } else if let Some(reply) = reply_opt {
+            let reply_env = GenCallEnvelope {
+                from_pid: env.from_pid,
+                tag: env.tag,
+                request: env.request,
+            };
+            let _ = self.reply_gen_call(&reply_env, reply);
         }
     }
 
@@ -1254,5 +1914,285 @@ trait PidNodeName {
 impl PidNodeName for Pid {
     fn node_as_node_name(&self) -> Option<NodeName> {
         NodeName::parse(self.node().as_str()).ok()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal action type for the global dispatch state machine
+// ---------------------------------------------------------------------------
+
+enum GlobalAction {
+    Drop,
+    SendInSync,
+    Disconnect,
+    Panic {
+        phase_kind: GlobalPhaseKind,
+        payload: String,
+    },
+}
+
+// ---------------------------------------------------------------------------
+// Internal net_kernel query classifier
+// ---------------------------------------------------------------------------
+
+enum NetKernelQuery {
+    Nodes(GenCallEnvelope),
+    GetStatus(GenCallEnvelope),
+    MonitorNodes { enabled: bool, options: Term },
+    Other(Term),
+}
+
+impl NetKernelQuery {
+    fn classify_kind(&self) -> NetKernelQueryKind {
+        match self {
+            Self::Nodes(_) => NetKernelQueryKind::Nodes,
+            Self::GetStatus(_) => NetKernelQueryKind::GetStatus,
+            Self::MonitorNodes { enabled, options } => NetKernelQueryKind::MonitorNodes {
+                enabled: *enabled,
+                options: options.clone(),
+            },
+            Self::Other(t) => NetKernelQueryKind::Other(t.clone()),
+        }
+    }
+}
+
+fn classify_net_kernel_query(message: &Term) -> NetKernelQuery {
+    // Try to decode as a '$gen_call' first.
+    if let Some(env) = GenCallEnvelope::try_from_term(message) {
+        let req = &env.request;
+        // {nodes} or {nodes, options}
+        if let Term::Tuple(els) = req
+            && !els.is_empty()
+            && matches!(&els[0], Term::Atom(a) if a.as_str() == "nodes")
+        {
+            return NetKernelQuery::Nodes(env);
+        }
+        // {get_status}
+        if let Term::Tuple(els) = req
+            && els.len() == 1
+            && matches!(&els[0], Term::Atom(a) if a.as_str() == "get_status")
+        {
+            return NetKernelQuery::GetStatus(env);
+        }
+        // monitor_nodes: {monitor_nodes, Flag} or {monitor_nodes, Flag, Options}
+        if let Term::Tuple(els) = req
+            && els.len() >= 2
+            && matches!(&els[0], Term::Atom(a) if a.as_str() == "monitor_nodes")
+        {
+            let enabled = matches!(&els[1], Term::Atom(a) if a.as_str() == "true");
+            let options = els.get(2).cloned().unwrap_or(Term::Nil);
+            return NetKernelQuery::MonitorNodes { enabled, options };
+        }
+        return NetKernelQuery::Other(message.clone());
+    }
+    NetKernelQuery::Other(message.clone())
+}
+
+// ---------------------------------------------------------------------------
+// Internal: RPC call decoder for rex
+// ---------------------------------------------------------------------------
+
+struct RpcCall {
+    module: Atom,
+    function: Atom,
+    args: Vec<Term>,
+}
+
+fn try_decode_rpc_call(request: &Term) -> Option<RpcCall> {
+    // {call, Module, Function, ArgList, GroupLeader}
+    let els = match request {
+        Term::Tuple(e) if e.len() == 5 => e,
+        _ => return None,
+    };
+    if !matches!(&els[0], Term::Atom(a) if a.as_str() == "call") {
+        return None;
+    }
+    let module = match &els[1] {
+        Term::Atom(a) => a.clone(),
+        _ => return None,
+    };
+    let function = match &els[2] {
+        Term::Atom(a) => a.clone(),
+        _ => return None,
+    };
+    // Args is a proper list of terms.
+    let args = match &els[3] {
+        Term::List { elements, .. } => elements.clone(),
+        Term::Nil => vec![],
+        _ => return None,
+    };
+    Some(RpcCall {
+        module,
+        function,
+        args,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Internal: system message envelope decoder
+// ---------------------------------------------------------------------------
+
+struct SystemMessageEnvelope {
+    from_pid: Pid,
+    tag: GenCallTag,
+    request: Term,
+}
+
+fn try_decode_system_message(message: &Term) -> Option<SystemMessageEnvelope> {
+    // {system, {FromPid, Tag}, Request}
+    let els = match message {
+        Term::Tuple(e) if e.len() == 3 => e,
+        _ => return None,
+    };
+    if !matches!(&els[0], Term::Atom(a) if a.as_str() == "system") {
+        return None;
+    }
+    let from_tag = match &els[1] {
+        Term::Tuple(e) if e.len() == 2 => e,
+        _ => return None,
+    };
+    let from_pid = match &from_tag[0] {
+        Term::Pid(p) => p.clone(),
+        _ => return None,
+    };
+    // Tag: same shape as gen_call -- Mref or alias cons cell.
+    let tag = crate::gen_call::decode_gen_call_tag_pub(&from_tag[1])?;
+    let request = els[2].clone();
+    Some(SystemMessageEnvelope {
+        from_pid,
+        tag,
+        request,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Internal: system message classifier
+// ---------------------------------------------------------------------------
+
+fn classify_system_message(request: Term) -> SystemMessage {
+    let els = match &request {
+        Term::Tuple(e) => e.clone(),
+        _ => return SystemMessage::Other(request),
+    };
+    if els.is_empty() {
+        return SystemMessage::Other(request);
+    }
+    let tag = match &els[0] {
+        Term::Atom(a) => a.as_str().to_string(),
+        _ => return SystemMessage::Other(request),
+    };
+    match tag.as_str() {
+        "get_state" => SystemMessage::GetState,
+        "get_status" => SystemMessage::GetStatus,
+        "resume" => SystemMessage::Resume,
+        "suspend" => SystemMessage::Suspend,
+        "terminate" => {
+            let reason = els.get(1).cloned().unwrap_or(Term::Nil);
+            SystemMessage::Terminate { reason }
+        }
+        "replace_state" => {
+            let state = els.get(1).cloned().unwrap_or(Term::Nil);
+            SystemMessage::ReplaceState(state)
+        }
+        "change_code" if els.len() >= 4 => {
+            let module = match els.get(1) {
+                Some(Term::Atom(a)) => a.clone(),
+                _ => return SystemMessage::Other(request),
+            };
+            let vsn = els.get(2).cloned().unwrap_or(Term::Nil);
+            let extra = els.get(3).cloned().unwrap_or(Term::Nil);
+            SystemMessage::ChangeCode { module, vsn, extra }
+        }
+        _ => SystemMessage::Other(request),
+    }
+}
+
+fn system_message_kind(msg: &SystemMessage) -> SystemMessageKind {
+    match msg {
+        SystemMessage::GetState => SystemMessageKind::GetState,
+        SystemMessage::GetStatus => SystemMessageKind::GetStatus,
+        SystemMessage::Resume => SystemMessageKind::Resume,
+        SystemMessage::Suspend => SystemMessageKind::Suspend,
+        SystemMessage::Terminate { .. } => SystemMessageKind::Terminate,
+        SystemMessage::ReplaceState(_) => SystemMessageKind::ReplaceState,
+        SystemMessage::ChangeCode { .. } => SystemMessageKind::ChangeCode,
+        SystemMessage::Other(_) => SystemMessageKind::Other,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal: global protocol helpers
+// ---------------------------------------------------------------------------
+
+fn try_strip_gen_cast(message: &Term) -> Option<&Term> {
+    let els = match message {
+        Term::Tuple(e) if e.len() == 2 => e,
+        _ => return None,
+    };
+    match &els[0] {
+        Term::Atom(a) if a.as_str() == "$gen_cast" => Some(&els[1]),
+        _ => None,
+    }
+}
+
+fn decode_global_phase(inner: &Term) -> Option<GlobalPhase> {
+    let els = match inner {
+        Term::Tuple(e) if !e.is_empty() => e,
+        _ => return None,
+    };
+    let tag = match &els[0] {
+        Term::Atom(a) => a.as_str().to_string(),
+        _ => return None,
+    };
+    match tag.as_str() {
+        "init_connect" if els.len() >= 2 => Some(GlobalPhase::InitConnect {
+            version_tag: els[1].clone(),
+        }),
+        "lock_is_set" if els.len() >= 3 => Some(GlobalPhase::LockIsSet {
+            lock_id: els[1].clone(),
+            my_tag: els[2].clone(),
+        }),
+        "exchange" if els.len() >= 4 => {
+            let name_list = match &els[1] {
+                Term::List { elements, .. } => elements.clone(),
+                Term::Nil => vec![],
+                other => vec![other.clone()],
+            };
+            let name_ext_list = match &els[2] {
+                Term::List { elements, .. } => elements.clone(),
+                Term::Nil => vec![],
+                other => vec![other.clone()],
+            };
+            Some(GlobalPhase::Exchange {
+                name_list,
+                name_ext_list,
+                my_tag: els[3].clone(),
+            })
+        }
+        "resolved" if els.len() >= 5 => Some(GlobalPhase::Resolved {
+            his_resolved: els[1].clone(),
+            his_known: els[2].clone(),
+            names_ext: match &els[3] {
+                Term::List { elements, .. } => elements.clone(),
+                Term::Nil => vec![],
+                other => vec![other.clone()],
+            },
+            my_tag: els[4].clone(),
+        }),
+        "in_sync" if els.len() >= 3 => {
+            let is_known = matches!(&els[2], Term::Atom(a) if a.as_str() == "true");
+            Some(GlobalPhase::InSync { is_known })
+        }
+        _ => None,
+    }
+}
+
+fn global_phase_kind(phase: &GlobalPhase) -> GlobalPhaseKind {
+    match phase {
+        GlobalPhase::InitConnect { .. } => GlobalPhaseKind::InitConnect,
+        GlobalPhase::LockIsSet { .. } => GlobalPhaseKind::LockIsSet,
+        GlobalPhase::Exchange { .. } => GlobalPhaseKind::Exchange,
+        GlobalPhase::Resolved { .. } => GlobalPhaseKind::Resolved,
+        GlobalPhase::InSync { .. } => GlobalPhaseKind::InSync,
     }
 }
