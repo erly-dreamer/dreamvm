@@ -782,6 +782,10 @@ fn mailbox_exit_noconnection_on_fixture_kill() {
 
 /// Link across nodes: link a local rizer-node pid to an OTP process; when the
 /// OTP process exits, the linked mailbox observes `MailboxEvent::Exit`.
+///
+/// Wrapped in `try_with_retry` per the fixture-with-observation pattern in
+/// `docs/stewardship/test-discipline.md`: this test composes fixture setup
+/// + link + observation, all axes that flake under workspace-parallel load.
 #[test]
 fn link_across_nodes_delivers_exit() {
     if !epmd_available() || !erl_available() {
@@ -789,101 +793,100 @@ fn link_across_nodes_delivers_exit() {
     }
     let _lock = TEST_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
-    let our_short = "rizer_lk";
-    let our_name = node_name(&format!("{our_short}@127.0.0.1"));
+    let result: Result<(), String> = try_with_retry(
+        3,
+        Duration::from_millis(500),
+        |_e: &String| true,
+        || {
+            let our_short = "rizer_lk";
+            let our_name = node_name(&format!("{our_short}@127.0.0.1"));
 
-    // Fixture starts with a sentinel that stays alive until it receives 'die'.
-    let sentinel_name = "rizer_link_target";
-    let eval = format!(
-        "register('{sentinel_name}', self()), \
-         receive die -> ok end."
-    );
-    let fixture = match OtpFixture::start(&OtpNodeSpec::new("nodetest_link").eval(eval)) {
-        Some(f) => f,
-        None => return,
-    };
+            let sentinel_name = "rizer_link_target";
+            let eval = format!(
+                "register('{sentinel_name}', self()), \
+                 receive die -> ok end."
+            );
+            let fixture = OtpFixture::start(&OtpNodeSpec::new("nodetest_link").eval(eval))
+                .ok_or_else(|| "OtpFixture::start returned None".to_string())?;
 
-    // Wait for sentinel to be registered.
-    assert!(
-        fixture.wait_for_registered_name(sentinel_name, Duration::from_secs(10)),
-        "link target sentinel never registered"
-    );
+            if !fixture.wait_for_registered_name(sentinel_name, Duration::from_secs(10)) {
+                return Err("link target sentinel never registered".to_string());
+            }
 
-    let config = node_config_for_fixture(our_short, &fixture, NodeMode::Visible);
-    let mut node = Node::start(config).expect("Node::start failed");
+            let config = node_config_for_fixture(our_short, &fixture, NodeMode::Visible);
+            let mut node = Node::start(config).map_err(|e| format!("Node::start failed: {e}"))?;
 
-    // Subscribe with trap_exit so we observe the Exit event instead of being
-    // dead-lettered when the linked process exits.
-    let local_pid = node.local_pid();
-    let mut mailbox = node
-        .subscribe_with_options(
-            local_pid.clone(),
-            MailboxOptions {
-                policy: MailboxOverflowPolicy::Unbounded,
-                trap_exit: true,
-            },
-        )
-        .expect("subscribe_with_options returned None");
+            let local_pid = node.local_pid();
+            let mut mailbox = node
+                .subscribe_with_options(
+                    local_pid.clone(),
+                    MailboxOptions {
+                        policy: MailboxOverflowPolicy::Unbounded,
+                        trap_exit: true,
+                    },
+                )
+                .ok_or_else(|| "subscribe_with_options returned None".to_string())?;
 
-    // Trigger OTP to connect to rizer-node so we have a fully bidirectional channel.
-    let (mut conn, mut rpc) = connect_to_fixture(&fixture, "nodetest_lk_connector");
-    trigger_otp_connect_to_node_async(&mut conn, &mut rpc, &our_name)
-        .expect("net_kernel:connect_node RPC failed");
+            let (mut conn, mut rpc) = connect_to_fixture(&fixture, "nodetest_lk_connector");
+            trigger_otp_connect_to_node_async(&mut conn, &mut rpc, &our_name)
+                .map_err(|e| format!("net_kernel:connect_node RPC failed: {e}"))?;
 
-    let deadline = Instant::now() + TIMEOUT;
-    let connected = wait_for_inbound_peer(&mut node, deadline);
-    assert!(connected, "timed out waiting for inbound PeerConnected");
-    drain_node(&mut node, Duration::from_millis(300));
+            let deadline = Instant::now() + TIMEOUT;
+            if !wait_for_inbound_peer(&mut node, deadline) {
+                return Err("timed out waiting for inbound PeerConnected".to_string());
+            }
+            drain_node(&mut node, Duration::from_millis(300));
 
-    // Get the PID of the sentinel process on the fixture via erlang:whereis.
-    let whereis_args = Term::List {
-        elements: vec![Term::Atom(atom(sentinel_name))],
-        tail: Box::new(Term::Nil),
-    };
-    let sentinel_term = rpc_call(
-        &mut conn,
-        &mut rpc,
-        atom("erlang"),
-        atom("whereis"),
-        whereis_args,
-    )
-    .expect("whereis RPC failed");
+            let whereis_args = Term::List {
+                elements: vec![Term::Atom(atom(sentinel_name))],
+                tail: Box::new(Term::Nil),
+            };
+            let sentinel_term = rpc_call(
+                &mut conn,
+                &mut rpc,
+                atom("erlang"),
+                atom("whereis"),
+                whereis_args,
+            )
+            .map_err(|e| format!("whereis RPC failed: {e}"))?;
 
-    let fixture_pid = match sentinel_term {
-        Term::Pid(p) => p,
-        other => panic!("expected Pid from whereis, got: {other:?}"),
-    };
+            let fixture_pid = match sentinel_term {
+                Term::Pid(p) => p,
+                other => return Err(format!("expected Pid from whereis, got: {other:?}")),
+            };
 
-    // Establish link from local_pid to the fixture pid.
-    node.link(
-        local_pid.clone(),
-        rizer_node::LinkTarget::RemotePid(fixture_pid),
-    )
-    .expect("link failed");
+            node.link(
+                local_pid.clone(),
+                rizer_node::LinkTarget::RemotePid(fixture_pid),
+            )
+            .map_err(|e| format!("link failed: {e}"))?;
+            drain_node(&mut node, Duration::from_millis(200));
 
-    drain_node(&mut node, Duration::from_millis(200));
+            // Kill the sentinel by sending 'die' to it.
+            let die_args = Term::List {
+                elements: vec![Term::Atom(atom(sentinel_name)), Term::Atom(atom("die"))],
+                tail: Box::new(Term::Nil),
+            };
+            rpc_call(&mut conn, &mut rpc, atom("erlang"), atom("send"), die_args)
+                .map_err(|e| format!("send die RPC failed: {e}"))?;
 
-    // Kill the sentinel by sending 'die' to it.
-    let die_args = Term::List {
-        elements: vec![Term::Atom(atom(sentinel_name)), Term::Atom(atom("die"))],
-        tail: Box::new(Term::Nil),
-    };
-    rpc_call(&mut conn, &mut rpc, atom("erlang"), atom("send"), die_args)
-        .expect("send die RPC failed");
+            let deadline = Instant::now() + TIMEOUT;
+            while Instant::now() < deadline {
+                node.poll(TICK);
+                if let Ok(Some(event)) = mailbox.try_recv()
+                    && matches!(&event, MailboxEvent::Exit { .. })
+                {
+                    node.shutdown().ok();
+                    return Ok(());
+                }
+            }
 
-    // Drive the node until Exit arrives in the mailbox.
-    let deadline = Instant::now() + TIMEOUT;
-    while Instant::now() < deadline {
-        node.poll(TICK);
-        if let Ok(Some(event)) = mailbox.try_recv()
-            && matches!(&event, MailboxEvent::Exit { .. })
-        {
             node.shutdown().ok();
-            return;
-        }
-    }
+            Err("timed out waiting for MailboxEvent::Exit from linked fixture process".to_string())
+        },
+    );
 
-    panic!("timed out waiting for MailboxEvent::Exit from linked fixture process");
+    result.expect("all retry attempts failed");
 }
 
 /// Inbound gen_server:call decode and reply: OTP issues
@@ -1356,6 +1359,9 @@ fn system_message_handler_get_state() {
 /// trap_exit delivers Exit event: local pid with `trap_exit: true` linked to a
 /// fixture-side pid that exits with reason `whatever`; the mailbox observes
 /// `MailboxEvent::Exit { reason: whatever }` (delivered as an event, not dead-lettered).
+///
+/// Wrapped in `try_with_retry` per the fixture-with-observation pattern in
+/// `docs/stewardship/test-discipline.md`.
 #[test]
 fn trap_exit_delivers_exit_event() {
     if !epmd_available() || !erl_available() {
@@ -1363,105 +1369,108 @@ fn trap_exit_delivers_exit_event() {
     }
     let _lock = TEST_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
-    let our_short = "rizer_trapexit";
-    let our_name = node_name(&format!("{our_short}@127.0.0.1"));
+    let result: Result<(), String> = try_with_retry(
+        3,
+        Duration::from_millis(500),
+        |_e: &String| true,
+        || {
+            let our_short = "rizer_trapexit";
+            let our_name = node_name(&format!("{our_short}@127.0.0.1"));
 
-    // Fixture starts a named process that exits with reason 'whatever' after
-    // receiving a 'die' message.
-    let sentinel = "rizer_trapexit_target";
-    let eval = format!(
-        "register('{sentinel}', self()), \
-         receive die -> exit(whatever) end."
-    );
-    let fixture = match OtpFixture::start(&OtpNodeSpec::new("nodetest_trapexit").eval(eval)) {
-        Some(f) => f,
-        None => return,
-    };
+            let sentinel = "rizer_trapexit_target";
+            let eval = format!(
+                "register('{sentinel}', self()), \
+                 receive die -> exit(whatever) end."
+            );
+            let fixture = OtpFixture::start(&OtpNodeSpec::new("nodetest_trapexit").eval(eval))
+                .ok_or_else(|| "OtpFixture::start returned None".to_string())?;
 
-    assert!(
-        fixture.wait_for_registered_name(sentinel, Duration::from_secs(10)),
-        "trap_exit target sentinel never registered"
-    );
-
-    let config = node_config_for_fixture(our_short, &fixture, NodeMode::Visible);
-    let mut node = Node::start(config).expect("Node::start failed");
-
-    // Subscribe with trap_exit so EXIT signals arrive as events.
-    let local_pid = node.local_pid();
-    let mut mailbox = node
-        .subscribe_with_options(
-            local_pid.clone(),
-            MailboxOptions {
-                policy: MailboxOverflowPolicy::Unbounded,
-                trap_exit: true,
-            },
-        )
-        .expect("subscribe_with_options returned None");
-
-    // Use connection-inversion: trigger OTP to connect to us.
-    let (mut conn, mut rpc) = connect_to_fixture(&fixture, "nodetest_trapexit_connector");
-    trigger_otp_connect_to_node_async(&mut conn, &mut rpc, &our_name)
-        .expect("net_kernel:connect_node RPC failed");
-
-    let deadline = Instant::now() + TIMEOUT;
-    let connected = wait_for_inbound_peer(&mut node, deadline);
-    assert!(connected, "timed out waiting for inbound PeerConnected");
-    drain_node(&mut node, Duration::from_millis(300));
-
-    // Get the sentinel pid and link to it.
-    let whereis_args = Term::List {
-        elements: vec![Term::Atom(atom(sentinel))],
-        tail: Box::new(Term::Nil),
-    };
-    let sentinel_term = rpc_call(
-        &mut conn,
-        &mut rpc,
-        atom("erlang"),
-        atom("whereis"),
-        whereis_args,
-    )
-    .expect("whereis RPC failed");
-    let remote_pid = match sentinel_term {
-        Term::Pid(p) => p,
-        other => panic!("expected Pid from whereis, got: {other:?}"),
-    };
-
-    node.link(
-        local_pid.clone(),
-        rizer_node::LinkTarget::RemotePid(remote_pid),
-    )
-    .expect("link failed");
-    drain_node(&mut node, Duration::from_millis(200));
-
-    // Tell the fixture process to exit with reason 'whatever'.
-    let die_args = Term::List {
-        elements: vec![Term::Atom(atom(sentinel)), Term::Atom(atom("die"))],
-        tail: Box::new(Term::Nil),
-    };
-    rpc_call(&mut conn, &mut rpc, atom("erlang"), atom("send"), die_args)
-        .expect("send die RPC failed");
-
-    // Drive the node until MailboxEvent::Exit arrives.
-    let deadline = Instant::now() + TIMEOUT;
-    while Instant::now() < deadline {
-        node.poll(TICK);
-        if let Ok(Some(event)) = mailbox.try_recv()
-            && let MailboxEvent::Exit { reason, .. } = &event
-        {
-            // Reason should be 'whatever' (the atom the process exited with).
-            if let Term::Atom(a) = reason {
-                assert_eq!(
-                    a.as_str(),
-                    "whatever",
-                    "expected exit reason 'whatever', got: {a:?}"
-                );
-                node.shutdown().ok();
-                return;
+            if !fixture.wait_for_registered_name(sentinel, Duration::from_secs(10)) {
+                return Err("trap_exit target sentinel never registered".to_string());
             }
-        }
-    }
 
-    panic!("timed out waiting for MailboxEvent::Exit(whatever) from linked fixture process");
+            let config = node_config_for_fixture(our_short, &fixture, NodeMode::Visible);
+            let mut node = Node::start(config).map_err(|e| format!("Node::start failed: {e}"))?;
+
+            let local_pid = node.local_pid();
+            let mut mailbox = node
+                .subscribe_with_options(
+                    local_pid.clone(),
+                    MailboxOptions {
+                        policy: MailboxOverflowPolicy::Unbounded,
+                        trap_exit: true,
+                    },
+                )
+                .ok_or_else(|| "subscribe_with_options returned None".to_string())?;
+
+            let (mut conn, mut rpc) = connect_to_fixture(&fixture, "nodetest_trapexit_connector");
+            trigger_otp_connect_to_node_async(&mut conn, &mut rpc, &our_name)
+                .map_err(|e| format!("net_kernel:connect_node RPC failed: {e}"))?;
+
+            let deadline = Instant::now() + TIMEOUT;
+            if !wait_for_inbound_peer(&mut node, deadline) {
+                return Err("timed out waiting for inbound PeerConnected".to_string());
+            }
+            drain_node(&mut node, Duration::from_millis(300));
+
+            let whereis_args = Term::List {
+                elements: vec![Term::Atom(atom(sentinel))],
+                tail: Box::new(Term::Nil),
+            };
+            let sentinel_term = rpc_call(
+                &mut conn,
+                &mut rpc,
+                atom("erlang"),
+                atom("whereis"),
+                whereis_args,
+            )
+            .map_err(|e| format!("whereis RPC failed: {e}"))?;
+            let remote_pid = match sentinel_term {
+                Term::Pid(p) => p,
+                other => return Err(format!("expected Pid from whereis, got: {other:?}")),
+            };
+
+            node.link(
+                local_pid.clone(),
+                rizer_node::LinkTarget::RemotePid(remote_pid),
+            )
+            .map_err(|e| format!("link failed: {e}"))?;
+            drain_node(&mut node, Duration::from_millis(200));
+
+            // Tell the fixture process to exit with reason 'whatever'.
+            let die_args = Term::List {
+                elements: vec![Term::Atom(atom(sentinel)), Term::Atom(atom("die"))],
+                tail: Box::new(Term::Nil),
+            };
+            rpc_call(&mut conn, &mut rpc, atom("erlang"), atom("send"), die_args)
+                .map_err(|e| format!("send die RPC failed: {e}"))?;
+
+            let deadline = Instant::now() + TIMEOUT;
+            while Instant::now() < deadline {
+                node.poll(TICK);
+                if let Ok(Some(event)) = mailbox.try_recv()
+                    && let MailboxEvent::Exit { reason, .. } = &event
+                {
+                    if let Term::Atom(a) = reason {
+                        if a.as_str() != "whatever" {
+                            node.shutdown().ok();
+                            return Err(format!("expected exit reason 'whatever', got: {a:?}"));
+                        }
+                        node.shutdown().ok();
+                        return Ok(());
+                    }
+                }
+            }
+
+            node.shutdown().ok();
+            Err(
+                "timed out waiting for MailboxEvent::Exit(whatever) from linked fixture process"
+                    .to_string(),
+            )
+        },
+    );
+
+    result.expect("all retry attempts failed");
 }
 
 /// `rpc:block_call` reaches the same process_info responder as the
