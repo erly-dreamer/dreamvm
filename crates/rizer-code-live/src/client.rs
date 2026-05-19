@@ -3,10 +3,12 @@
 use std::time::{Duration, Instant};
 
 use rizer_code::{
-    ModuleEntry, ModuleSource, ModuleStatus, PurgeResult, RpcEnvelope, SoftPurgeResult,
-    encode_all_loaded_call, encode_module_status_call, encode_purge_call, encode_soft_purge_call,
-    encode_which_call, parse_all_loaded_reply, parse_module_status_reply, parse_purge_reply,
-    parse_soft_purge_reply, parse_which_reply,
+    CodeMode, ModuleEntry, ModuleSource, ModuleStatus, PurgeResult, RpcEnvelope, SoftPurgeResult,
+    encode_all_loaded_call, encode_get_mode_call, encode_get_path_call,
+    encode_module_status_all_call, encode_module_status_call, encode_purge_call,
+    encode_soft_purge_call, encode_which_call, parse_all_loaded_reply, parse_get_mode_reply,
+    parse_get_path_reply, parse_module_status_all_reply, parse_module_status_reply,
+    parse_purge_reply, parse_soft_purge_reply, parse_which_reply,
 };
 use rizer_erldist::{DistEvent, DistMessage, HandshakeIdentity, PeerInfo};
 use rizer_erldist_blocking::{Adapter, ConnectOptions, DistConnection};
@@ -176,6 +178,53 @@ impl<A: Adapter> CodeLive<A> {
         let env = encode_soft_purge_call(module);
         let reply = self.run_rpc(env)?;
         parse_soft_purge_reply(reply).map_err(Into::into)
+    }
+
+    // ----- module_status_all -----
+
+    /// Query `code:module_status/0` -- the bulk form.
+    ///
+    /// Returns the status (`NotLoaded | Loaded | Modified | Removed`) for
+    /// every module the code server tracks, in one RPC. The list is
+    /// non-empty in practice -- preloaded modules alone produce dozens of
+    /// entries. Order is unspecified.
+    ///
+    /// Reference: `lib/kernel/src/code.erl:2074-2080`.
+    pub fn module_status_all(&mut self) -> Result<Vec<(Atom, ModuleStatus)>, CodeLiveError> {
+        let env = encode_module_status_all_call();
+        let reply = self.run_rpc(env)?;
+        parse_module_status_all_reply(reply).map_err(Into::into)
+    }
+
+    // ----- get_path -----
+
+    /// Query `code:get_path/0`.
+    ///
+    /// Returns the code server's current load path -- an ordered list of
+    /// filesystem directories searched for `.beam` files. The list is
+    /// always non-empty (the live BEAM has at least `kernel` and `stdlib`
+    /// paths).
+    ///
+    /// Reference: `lib/kernel/src/code.erl:1015-1017`.
+    pub fn get_path(&mut self) -> Result<Vec<String>, CodeLiveError> {
+        let env = encode_get_path_call();
+        let reply = self.run_rpc(env)?;
+        parse_get_path_reply(reply).map_err(Into::into)
+    }
+
+    // ----- get_mode -----
+
+    /// Query `code:get_mode/0`.
+    ///
+    /// Returns `CodeMode::Interactive` or `CodeMode::Embedded`. The mode is
+    /// fixed at boot via the `-mode` argument; this BIF is informational
+    /// and never mutates code-server state.
+    ///
+    /// Reference: `lib/kernel/src/code.erl:1023-1025`.
+    pub fn get_mode(&mut self) -> Result<CodeMode, CodeLiveError> {
+        let env = encode_get_mode_call();
+        let reply = self.run_rpc(env)?;
+        parse_get_mode_reply(reply).map_err(Into::into)
     }
 
     // ----- internal -----

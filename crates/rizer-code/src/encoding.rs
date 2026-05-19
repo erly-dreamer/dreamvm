@@ -1,21 +1,26 @@
 //! ETF encoding for `code:all_loaded/0`, `code:which/1`,
-//! `code:module_status/1`, `code:purge/1`, and `code:soft_purge/1`
+//! `code:module_status/0`, `code:module_status/1`, `code:get_path/0`,
+//! `code:get_mode/0`, `code:purge/1`, and `code:soft_purge/1`
 //! RPC envelopes.
 //!
-//! Five entry points:
+//! Eight entry points:
 //! - [`encode_all_loaded_call`]: `code:all_loaded()` -- list all loaded
 //!   modules with their source paths.
 //! - [`encode_which_call`]: `code:which(Module)` -- find where a module's
 //!   object code lives.
 //! - [`encode_module_status_call`]: `code:module_status(Module)` -- check
 //!   whether a loaded module matches its on-disk file.
+//! - [`encode_module_status_all_call`]: `code:module_status()` -- status
+//!   of every loaded module in one call.
+//! - [`encode_get_path_call`]: `code:get_path()` -- the current code path.
+//! - [`encode_get_mode_call`]: `code:get_mode()` -- interactive or embedded.
 //! - [`encode_purge_call`]: `code:purge(Module)` -- remove old code for
 //!   a module. Destructive; kills processes still in old code.
 //! - [`encode_soft_purge_call`]: `code:soft_purge(Module)` -- remove old
 //!   code only if no processes are still using it. Destructive but safe;
 //!   returns `BlockedByProcess` rather than killing processes.
 //!
-//! All five return an [`RpcEnvelope`] ready to feed to `Rpc::call`.
+//! All eight return an [`RpcEnvelope`] ready to feed to `Rpc::call`.
 
 use rizer_etf::Term;
 use rizer_symbols::Atom;
@@ -73,6 +78,53 @@ pub fn encode_module_status_call(module: &Atom) -> RpcEnvelope {
         function: known_atom("module_status"),
         args: list1(Term::Atom(module.clone())),
         label: "code:module_status",
+    }
+}
+
+/// Encode a `code:module_status()` (no-arg form) envelope.
+///
+/// Returns `[{Module, ModuleStatus}]` -- the status of every currently
+/// loaded module. The `ModuleStatus` atoms are the same set that
+/// `module_status/1` uses: `not_loaded`, `loaded`, `modified`, `removed`.
+///
+/// Reference: `lib/kernel/src/code.erl:2054-2057`.
+pub fn encode_module_status_all_call() -> RpcEnvelope {
+    RpcEnvelope {
+        module: known_atom("code"),
+        function: known_atom("module_status"),
+        args: Term::Nil,
+        label: "code:module_status/0",
+    }
+}
+
+/// Encode a `code:get_path()` envelope.
+///
+/// Returns the current code path as a list of directory strings
+/// (`[file:filename()]`). Each entry is a charlist (list of codepoint
+/// integers) over dist.
+///
+/// Reference: `lib/kernel/src/code.erl:1063-1065`.
+pub fn encode_get_path_call() -> RpcEnvelope {
+    RpcEnvelope {
+        module: known_atom("code"),
+        function: known_atom("get_path"),
+        args: Term::Nil,
+        label: "code:get_path",
+    }
+}
+
+/// Encode a `code:get_mode()` envelope.
+///
+/// Returns `interactive` or `embedded`. The decoder maps these to
+/// `CodeMode` variants.
+///
+/// Reference: `lib/kernel/src/code.erl:1278-1279`.
+pub fn encode_get_mode_call() -> RpcEnvelope {
+    RpcEnvelope {
+        module: known_atom("code"),
+        function: known_atom("get_mode"),
+        args: Term::Nil,
+        label: "code:get_mode",
     }
 }
 

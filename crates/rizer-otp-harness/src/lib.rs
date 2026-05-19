@@ -729,61 +729,103 @@ impl OtpFixture {
         }
         let beam_bytes = std::fs::read(&beam_path).map_err(CompileAndLoadError::ReadBeam)?;
 
-        // RPC code:load_binary(Module, Path, Bin) to the peer.
-        let local_id = self.local_identity("harness_compile_load");
-        let local_node = local_id.node_name.clone();
+        // RPC code:load_binary(Module, Path, Bin) to the peer. Retry the
+        // connect + send + poll cycle a few times to absorb the fresh-
+        // connection NodeDown race documented across the realotp suites
+        // (each attempt uses a fresh local short name so peer-side epmd
+        // does not see a stale registration).
         let peer = self.peer_node_name();
         let mut opts = self.connect_options();
         opts.connect_timeout = Duration::from_secs(5);
-        let mut conn = rizer_erldist_blocking::connect(&local_id, &peer, self.cookie(), &opts)
-            .map_err(|_| CompileAndLoadError::Connect)?;
-        let local_caller =
-            LocalCaller::try_from_raw(local_node, 1).ok_or(CompileAndLoadError::Connect)?;
-        let mut rpc = Rpc::new(local_caller, false);
 
-        let code_atom = Atom::from_utf8(b"code").expect("static atom");
-        let load_binary_atom = Atom::from_utf8(b"load_binary").expect("static atom");
         // code:load_binary(Module, Filename, Binary). Filename is
         // file:filename() | filename:filename_all(); pass a charlist
-        // (list of SmallInteger bytes) so we match the legacy
-        // string() shape across OTP versions rather than relying on
-        // the binary-accepting alias on the latest line.
+        // (list of SmallInteger bytes) so we match the legacy string()
+        // shape across OTP versions rather than relying on the binary-
+        // accepting alias on the latest line.
         let beam_path_str = beam_path.to_string_lossy();
         let path_charlist: Vec<Term> = beam_path_str
             .as_bytes()
             .iter()
             .map(|b| Term::SmallInteger(*b))
             .collect();
-        let args = Term::List {
-            elements: vec![
-                Term::Atom(module_atom.clone()),
-                Term::List {
-                    elements: path_charlist,
-                    tail: Box::new(Term::Nil),
-                },
-                Term::Binary(beam_bytes),
-            ],
-            tail: Box::new(Term::Nil),
-        };
-        let (pending_id, msg) = rpc.call(code_atom, load_binary_atom, args);
-        DistConnection::send(&mut conn, msg).map_err(|_| CompileAndLoadError::Rpc)?;
+        let code_atom = Atom::from_utf8(b"code").expect("static atom");
+        let load_binary_atom = Atom::from_utf8(b"load_binary").expect("static atom");
 
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let overall_deadline = Instant::now() + Duration::from_secs(20);
+        let mut attempt: u32 = 0;
         loop {
-            let now = Instant::now();
-            if now >= deadline {
+            attempt += 1;
+            if Instant::now() >= overall_deadline {
                 return Err(CompileAndLoadError::Rpc);
             }
-            let remaining = deadline.saturating_duration_since(now);
-            let events = DistConnection::poll(&mut conn, remaining.min(Duration::from_millis(200)))
-                .map_err(|_| CompileAndLoadError::Rpc)?;
-            for ev in &events {
-                rpc.on_event(ev);
+            let local_short = format!("harness_compile_load_{seq}_{attempt}");
+            let local_id = self.local_identity(&local_short);
+            let local_node = local_id.node_name.clone();
+            let mut conn =
+                match rizer_erldist_blocking::connect(&local_id, &peer, self.cookie(), &opts) {
+                    Ok(c) => c,
+                    Err(_) => {
+                        thread::sleep(READINESS_POLL_INTERVAL);
+                        continue;
+                    }
+                };
+            let local_caller = match LocalCaller::try_from_raw(local_node, 1) {
+                Some(lc) => lc,
+                None => return Err(CompileAndLoadError::Connect),
+            };
+            let mut rpc = Rpc::new(local_caller, false);
+
+            let args = Term::List {
+                elements: vec![
+                    Term::Atom(module_atom.clone()),
+                    Term::List {
+                        elements: path_charlist.clone(),
+                        tail: Box::new(Term::Nil),
+                    },
+                    Term::Binary(beam_bytes.clone()),
+                ],
+                tail: Box::new(Term::Nil),
+            };
+            let (pending_id, msg) = rpc.call(code_atom.clone(), load_binary_atom.clone(), args);
+            if DistConnection::send(&mut conn, msg).is_err() {
+                thread::sleep(READINESS_POLL_INTERVAL);
+                continue;
             }
-            match rpc.poll(pending_id) {
-                Status::Ready(reply) => return decode_load_binary_reply(reply, module_atom),
-                Status::Pending => continue,
-                Status::Unknown => return Err(CompileAndLoadError::Rpc),
+
+            let attempt_deadline = (Instant::now() + Duration::from_secs(5)).min(overall_deadline);
+            let result = loop {
+                let now = Instant::now();
+                if now >= attempt_deadline {
+                    break None;
+                }
+                let remaining = attempt_deadline.saturating_duration_since(now);
+                let events = match DistConnection::poll(
+                    &mut conn,
+                    remaining.min(Duration::from_millis(200)),
+                ) {
+                    Ok(v) => v,
+                    Err(_) => break None,
+                };
+                for ev in &events {
+                    rpc.on_event(ev);
+                }
+                match rpc.poll(pending_id) {
+                    Status::Ready(reply) => break Some(reply),
+                    Status::Pending => continue,
+                    Status::Unknown => break None,
+                }
+            };
+
+            match result {
+                Some(reply) => return decode_load_binary_reply(reply, module_atom),
+                None => {
+                    // Transient: NodeDown race, brief peer hiccup, etc.
+                    // Drop the connection and retry until the overall
+                    // deadline elapses.
+                    drop(conn);
+                    thread::sleep(READINESS_POLL_INTERVAL);
+                }
             }
         }
     }

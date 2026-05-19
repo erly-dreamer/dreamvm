@@ -131,3 +131,25 @@ pub enum SoftPurgeResult {
     /// decides how to handle it.
     BlockedByProcess,
 }
+
+// ---------------------------------------------------------------------------
+// CodeMode
+// ---------------------------------------------------------------------------
+
+/// The two operating modes of the BEAM code server.
+///
+/// OTP type: `-spec get_mode() -> 'embedded' | 'interactive'`.
+///
+/// - `Interactive` -- the code server loads modules from the code path
+///   on demand. This is the normal boot-time mode.
+/// - `Embedded` -- the code server requires modules to be pre-loaded via
+///   `code:load_binary/3`; demand loading is disabled.
+///
+/// Reference: `lib/kernel/src/code.erl:1278-1279`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CodeMode {
+    /// `interactive` -- modules are loaded on demand from the code path.
+    Interactive,
+    /// `embedded` -- modules must be pre-loaded; demand loading is disabled.
+    Embedded,
+}

@@ -53,10 +53,12 @@ pub use rizer_erldist_blocking::Adapter;
 // do not need a second dep just to name `CodeError`, `ModuleEntry`, etc.
 // Per ADR 0017's API-stability commitment.
 pub use rizer_code::{
-    CodeError, ModuleEntry, ModuleSource, ModuleStatus, PurgeResult, RpcEnvelope, SoftPurgeResult,
-    TermDescription, encode_all_loaded_call, encode_module_status_call, encode_purge_call,
-    encode_soft_purge_call, encode_which_call, parse_all_loaded_reply, parse_module_status_reply,
-    parse_purge_reply, parse_soft_purge_reply, parse_which_reply,
+    CodeError, CodeMode, ModuleEntry, ModuleSource, ModuleStatus, PurgeResult, RpcEnvelope,
+    SoftPurgeResult, TermDescription, encode_all_loaded_call, encode_get_mode_call,
+    encode_get_path_call, encode_module_status_all_call, encode_module_status_call,
+    encode_purge_call, encode_soft_purge_call, encode_which_call, parse_all_loaded_reply,
+    parse_get_mode_reply, parse_get_path_reply, parse_module_status_all_reply,
+    parse_module_status_reply, parse_purge_reply, parse_soft_purge_reply, parse_which_reply,
 };
 
 // Re-export upstream dist / connection types consumers compose with.

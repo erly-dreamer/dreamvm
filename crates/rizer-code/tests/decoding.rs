@@ -1,14 +1,15 @@
 //! Integration tests for the `code` BIF reply decoders.
 //!
-//! Happy paths and typed-error paths for all five parse functions.
+//! Happy paths and typed-error paths for all eight parse functions.
 //! Per ADR 0017's test-allocation discipline these tests are pure-function
 //! sans-io; they build `Term` values by hand and assert the decoded output.
 //! The real-OTP round-trip lives in `rizer-code-live/tests/realotp.rs`.
 
 use rizer_code::{
-    CodeError, ModuleEntry, ModuleSource, ModuleStatus, PurgeResult, SoftPurgeResult,
-    parse_all_loaded_reply, parse_module_status_reply, parse_purge_reply, parse_soft_purge_reply,
-    parse_which_reply,
+    CodeError, CodeMode, ModuleEntry, ModuleSource, ModuleStatus, PurgeResult, SoftPurgeResult,
+    parse_all_loaded_reply, parse_get_mode_reply, parse_get_path_reply,
+    parse_module_status_all_reply, parse_module_status_reply, parse_purge_reply,
+    parse_soft_purge_reply, parse_which_reply,
 };
 use rizer_etf::Term;
 use rizer_symbols::Atom;
@@ -25,8 +26,23 @@ fn atom_term(s: &str) -> Term {
     Term::Atom(atom(s))
 }
 
+/// Build a charlist `Term` from a Rust string.
+///
+/// Accepts full Unicode: codepoints that fit in a `u8` are emitted as
+/// `SmallInteger`; wider codepoints are emitted as `Integer` (i32 per
+/// `rizer-etf`'s `Term` enum).
 fn charlist(s: &str) -> Term {
-    let elems: Vec<Term> = s.chars().map(|c| Term::SmallInteger(c as u8)).collect();
+    let elems: Vec<Term> = s
+        .chars()
+        .map(|c| {
+            let n = c as u32;
+            if n <= u8::MAX as u32 {
+                Term::SmallInteger(n as u8)
+            } else {
+                Term::Integer(n as i32)
+            }
+        })
+        .collect();
     if elems.is_empty() {
         Term::Nil
     } else {
@@ -430,6 +446,170 @@ fn soft_purge_unknown_atom_is_unexpected_reply() {
 }
 
 // ---------------------------------------------------------------------------
+// code:module_status/0 (no-arg form)
+// ---------------------------------------------------------------------------
+
+/// Empty list reply decodes to an empty vec.
+#[test]
+fn module_status_all_empty_list_returns_empty_vec() {
+    let result = parse_module_status_all_reply(Term::Nil).unwrap();
+    assert_eq!(result, vec![]);
+}
+
+/// Mixed statuses decode in order.
+#[test]
+fn module_status_all_mixed_statuses_decode_in_order() {
+    let entries = proper_list(vec![
+        tuple2(atom_term("kernel"), atom_term("loaded")),
+        tuple2(atom_term("mymod"), atom_term("modified")),
+        tuple2(atom_term("oldmod"), atom_term("removed")),
+        tuple2(atom_term("gone"), atom_term("not_loaded")),
+    ]);
+    let result = parse_module_status_all_reply(entries).unwrap();
+    assert_eq!(result.len(), 4);
+    assert_eq!(result[0].0.as_str(), "kernel");
+    assert_eq!(result[0].1, ModuleStatus::Loaded);
+    assert_eq!(result[1].1, ModuleStatus::Modified);
+    assert_eq!(result[2].1, ModuleStatus::Removed);
+    assert_eq!(result[3].1, ModuleStatus::NotLoaded);
+}
+
+/// Non-list reply is `UnexpectedReply`.
+#[test]
+fn module_status_all_non_list_is_unexpected_reply() {
+    let result = parse_module_status_all_reply(atom_term("badrpc"));
+    assert!(
+        matches!(result, Err(CodeError::UnexpectedReply { .. })),
+        "{result:?}"
+    );
+}
+
+/// Non-tuple element is `WrongElementType`.
+#[test]
+fn module_status_all_non_tuple_element_is_wrong_element_type() {
+    let result = parse_module_status_all_reply(proper_list(vec![atom_term("not_a_tuple")]));
+    assert!(
+        matches!(result, Err(CodeError::WrongElementType { .. })),
+        "{result:?}"
+    );
+}
+
+/// Unknown status atom is `UnknownAtomValue`.
+#[test]
+fn module_status_all_unknown_status_atom_is_error() {
+    let result = parse_module_status_all_reply(proper_list(vec![tuple2(
+        atom_term("kernel"),
+        atom_term("future_status"),
+    )]));
+    assert!(
+        matches!(
+            result,
+            Err(CodeError::UnknownAtomValue {
+                what: "module_status",
+                ..
+            })
+        ),
+        "{result:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// code:get_path/0
+// ---------------------------------------------------------------------------
+
+/// Empty list decodes to empty vec.
+#[test]
+fn get_path_empty_list_returns_empty_vec() {
+    let result = parse_get_path_reply(Term::Nil).unwrap();
+    assert_eq!(result, Vec::<String>::new());
+}
+
+/// Single charlist entry decodes to a String.
+#[test]
+fn get_path_single_charlist_entry_decodes() {
+    let path = "/usr/lib/erlang/lib/kernel-9.0/ebin";
+    let result = parse_get_path_reply(proper_list(vec![charlist(path)])).unwrap();
+    assert_eq!(result, vec![path.to_owned()]);
+}
+
+/// Multiple entries decode in order.
+#[test]
+fn get_path_multiple_entries_decode_in_order() {
+    let p1 = "/usr/lib/erlang/lib/kernel/ebin";
+    let p2 = "/usr/lib/erlang/lib/stdlib/ebin";
+    let result = parse_get_path_reply(proper_list(vec![charlist(p1), charlist(p2)])).unwrap();
+    assert_eq!(result, vec![p1.to_owned(), p2.to_owned()]);
+}
+
+/// Non-list reply is `UnexpectedReply`.
+#[test]
+fn get_path_non_list_is_unexpected_reply() {
+    let result = parse_get_path_reply(atom_term("badrpc"));
+    assert!(
+        matches!(result, Err(CodeError::UnexpectedReply { .. })),
+        "{result:?}"
+    );
+}
+
+/// Non-charlist element (integer, not a list) is `WrongElementType`.
+#[test]
+fn get_path_non_charlist_element_is_wrong_element_type() {
+    let result = parse_get_path_reply(proper_list(vec![Term::SmallInteger(42)]));
+    assert!(
+        matches!(result, Err(CodeError::WrongElementType { .. })),
+        "{result:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// code:get_mode/0
+// ---------------------------------------------------------------------------
+
+/// `interactive` -> `CodeMode::Interactive`.
+#[test]
+fn get_mode_interactive_decodes() {
+    assert_eq!(
+        parse_get_mode_reply(atom_term("interactive")).unwrap(),
+        CodeMode::Interactive
+    );
+}
+
+/// `embedded` -> `CodeMode::Embedded`.
+#[test]
+fn get_mode_embedded_decodes() {
+    assert_eq!(
+        parse_get_mode_reply(atom_term("embedded")).unwrap(),
+        CodeMode::Embedded
+    );
+}
+
+/// Unknown atom -> `UnknownCodeMode`.
+#[test]
+fn get_mode_unknown_atom_is_unknown_code_mode() {
+    let result = parse_get_mode_reply(atom_term("future_mode"));
+    assert!(
+        matches!(
+            result,
+            Err(CodeError::UnknownCodeMode {
+                call: "code:get_mode",
+                ..
+            })
+        ),
+        "{result:?}"
+    );
+}
+
+/// Non-atom -> `UnexpectedReply`.
+#[test]
+fn get_mode_non_atom_is_unexpected_reply() {
+    let result = parse_get_mode_reply(Term::SmallInteger(0));
+    assert!(
+        matches!(result, Err(CodeError::UnexpectedReply { .. })),
+        "{result:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Structural: ModuleEntry is Debug + Clone + PartialEq
 // ---------------------------------------------------------------------------
 
@@ -441,4 +621,11 @@ fn module_entry_derives_clone_and_eq() {
     };
     let cloned = entry.clone();
     assert_eq!(entry, cloned);
+}
+
+/// `CodeMode` derives `Debug + Clone + PartialEq`.
+#[test]
+fn code_mode_derives_clone_and_eq() {
+    let m = CodeMode::Interactive;
+    assert_eq!(m.clone(), CodeMode::Interactive);
 }

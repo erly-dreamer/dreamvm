@@ -16,7 +16,7 @@ use rizer_otp_harness::mock::{MockAdapter, atom, atom_term, mock_peer_info, mock
 use rizer_symbols::Atom;
 
 use rizer_code_live::{
-    CodeLive, CodeLiveError, ModuleSource, ModuleStatus, PurgeResult, SoftPurgeResult,
+    CodeLive, CodeLiveError, CodeMode, ModuleSource, ModuleStatus, PurgeResult, SoftPurgeResult,
 };
 
 fn make_atom(s: &str) -> Atom {
@@ -270,5 +270,87 @@ fn node_down_error_displays_call_name() {
     assert!(
         msg.contains("code:all_loaded"),
         "NodeDown should display the call name: {msg}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Happy paths: module_status/0 (bulk), get_path/0, get_mode/0
+// ---------------------------------------------------------------------------
+
+/// `module_status_all` with an empty list returns an empty Vec.
+#[test]
+fn module_status_all_empty_reply_returns_empty_vec() {
+    let mut live = build_live(vec![Term::Nil]);
+    let entries = live.module_status_all().expect("module_status_all");
+    assert!(entries.is_empty());
+}
+
+/// `module_status_all` with entries returns them decoded.
+#[test]
+fn module_status_all_non_empty_reply_returns_entries() {
+    let m1 = atom_term("kernel");
+    let m2 = atom_term("stdlib");
+    let entry1 = Term::Tuple(vec![m1, atom_term("loaded")]);
+    let entry2 = Term::Tuple(vec![m2, atom_term("modified")]);
+    let list = Term::List {
+        elements: vec![entry1, entry2],
+        tail: Box::new(Term::Nil),
+    };
+    let mut live = build_live(vec![list]);
+    let entries = live.module_status_all().expect("module_status_all");
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].0, make_atom("kernel"));
+    assert_eq!(entries[0].1, ModuleStatus::Loaded);
+    assert_eq!(entries[1].0, make_atom("stdlib"));
+    assert_eq!(entries[1].1, ModuleStatus::Modified);
+}
+
+/// `get_path` with charlists decodes to Vec<String>.
+#[test]
+fn get_path_charlists_returns_strings() {
+    let p1 = charlist("/path/to/kernel");
+    let p2 = charlist("/path/to/stdlib");
+    let list = Term::List {
+        elements: vec![p1, p2],
+        tail: Box::new(Term::Nil),
+    };
+    let mut live = build_live(vec![list]);
+    let paths = live.get_path().expect("get_path");
+    assert_eq!(paths, vec!["/path/to/kernel", "/path/to/stdlib"]);
+}
+
+/// `get_path` empty list -> empty Vec.
+#[test]
+fn get_path_empty_reply_returns_empty_vec() {
+    let mut live = build_live(vec![Term::Nil]);
+    let paths = live.get_path().expect("get_path");
+    assert!(paths.is_empty());
+}
+
+/// `get_mode` returns Interactive on the `interactive` atom.
+#[test]
+fn get_mode_interactive_atom_returns_interactive() {
+    let mut live = build_live(vec![atom_term("interactive")]);
+    let mode = live.get_mode().expect("get_mode");
+    assert_eq!(mode, CodeMode::Interactive);
+}
+
+/// `get_mode` returns Embedded on the `embedded` atom.
+#[test]
+fn get_mode_embedded_atom_returns_embedded() {
+    let mut live = build_live(vec![atom_term("embedded")]);
+    let mode = live.get_mode().expect("get_mode");
+    assert_eq!(mode, CodeMode::Embedded);
+}
+
+/// `get_mode` with an unknown atom surfaces as a typed codec error
+/// (UnknownCodeMode), NOT a silent default.
+#[test]
+fn get_mode_unknown_atom_surfaces_typed_error() {
+    let mut live = build_live(vec![atom_term("frobnicated")]);
+    let err = live.get_mode().expect_err("unknown mode should error");
+    assert!(
+        matches!(err, CodeLiveError::Codec(_)),
+        "expected codec-error wrap, got {err:?}"
     );
 }

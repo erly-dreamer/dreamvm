@@ -5,7 +5,8 @@
 //! pure-function sans-io; no `Adapter`, no live client.
 
 use rizer_code::{
-    RpcEnvelope, encode_all_loaded_call, encode_module_status_call, encode_purge_call,
+    RpcEnvelope, encode_all_loaded_call, encode_get_mode_call, encode_get_path_call,
+    encode_module_status_all_call, encode_module_status_call, encode_purge_call,
     encode_soft_purge_call, encode_which_call,
 };
 use rizer_etf::Term;
@@ -172,6 +173,75 @@ fn soft_purge_label() {
     let m = make_atom("mymod");
     let env = encode_soft_purge_call(&m);
     assert_eq!(env.label, "code:soft_purge");
+}
+
+// ---------------------------------------------------------------------------
+// code:module_status/0 (no-arg form)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn module_status_all_module_and_function() {
+    let env = encode_module_status_all_call();
+    assert_eq!(env.module.as_str(), "code");
+    assert_eq!(env.function.as_str(), "module_status");
+}
+
+#[test]
+fn module_status_all_args_is_nil() {
+    let env = encode_module_status_all_call();
+    assert_eq!(env.args, Term::Nil, "module_status/0 takes no arguments");
+}
+
+#[test]
+fn module_status_all_label() {
+    let env = encode_module_status_all_call();
+    assert_eq!(env.label, "code:module_status/0");
+}
+
+// ---------------------------------------------------------------------------
+// code:get_path/0
+// ---------------------------------------------------------------------------
+
+#[test]
+fn get_path_module_and_function() {
+    let env = encode_get_path_call();
+    assert_eq!(env.module.as_str(), "code");
+    assert_eq!(env.function.as_str(), "get_path");
+}
+
+#[test]
+fn get_path_args_is_nil() {
+    let env = encode_get_path_call();
+    assert_eq!(env.args, Term::Nil, "get_path/0 takes no arguments");
+}
+
+#[test]
+fn get_path_label() {
+    let env = encode_get_path_call();
+    assert_eq!(env.label, "code:get_path");
+}
+
+// ---------------------------------------------------------------------------
+// code:get_mode/0
+// ---------------------------------------------------------------------------
+
+#[test]
+fn get_mode_module_and_function() {
+    let env = encode_get_mode_call();
+    assert_eq!(env.module.as_str(), "code");
+    assert_eq!(env.function.as_str(), "get_mode");
+}
+
+#[test]
+fn get_mode_args_is_nil() {
+    let env = encode_get_mode_call();
+    assert_eq!(env.args, Term::Nil, "get_mode/0 takes no arguments");
+}
+
+#[test]
+fn get_mode_label() {
+    let env = encode_get_mode_call();
+    assert_eq!(env.label, "code:get_mode");
 }
 
 // ---------------------------------------------------------------------------

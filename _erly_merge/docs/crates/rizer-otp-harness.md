@@ -196,6 +196,12 @@ impl OtpFixture {
     /// module (a supervisor behaviour, a gen_server, custom
     /// code-server entries) that stdlib-only `-eval` cannot
     /// express.
+    ///
+    /// The RPC connect + send + poll cycle retries internally
+    /// (overall deadline 20s) using fresh local short names per
+    /// attempt -- chained `compile_and_load` calls against the
+    /// same fixture do not hit the fresh-connection NodeDown
+    /// race documented across the realotp suites.
     pub fn compile_and_load(&self, source: &str) -> Result<Atom, CompileAndLoadError>;
 }
 

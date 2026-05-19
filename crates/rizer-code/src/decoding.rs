@@ -1,11 +1,17 @@
 //! Decoding of `code:all_loaded/0`, `code:which/1`, `code:module_status/1`,
+//! `code:module_status/0`, `code:get_path/0`, `code:get_mode/0`,
 //! `code:purge/1`, and `code:soft_purge/1` RPC replies.
 //!
-//! Five public entry points:
+//! Eight public entry points:
 //! - [`parse_all_loaded_reply`]: decodes the `all_loaded/0` module list.
 //! - [`parse_which_reply`]: decodes the `which/1` source location.
 //!   Returns `Ok(None)` when OTP returned `non_existing`.
 //! - [`parse_module_status_reply`]: decodes the `module_status/1` atom.
+//! - [`parse_module_status_all_reply`]: decodes the `module_status/0`
+//!   list of `{module, status}` pairs.
+//! - [`parse_get_path_reply`]: decodes the `get_path/0` path list.
+//! - [`parse_get_mode_reply`]: decodes the `get_mode/0` atom as a typed
+//!   `CodeMode`.
 //! - [`parse_purge_reply`]: decodes the `purge/1` boolean as a typed
 //!   `PurgeResult`.
 //! - [`parse_soft_purge_reply`]: decodes the `soft_purge/1` boolean as a
@@ -18,7 +24,9 @@
 use rizer_etf::Term;
 
 use crate::error::{CodeError, describe_term};
-use crate::types::{ModuleEntry, ModuleSource, ModuleStatus, PurgeResult, SoftPurgeResult};
+use crate::types::{
+    CodeMode, ModuleEntry, ModuleSource, ModuleStatus, PurgeResult, SoftPurgeResult,
+};
 
 // ---------------------------------------------------------------------------
 // code:all_loaded/0
@@ -133,24 +141,7 @@ pub fn parse_which_reply(term: Term) -> Result<Option<ModuleSource>, CodeError> 
 ///
 /// Reference: `lib/kernel/src/code.erl:2049, 2083-2089`.
 pub fn parse_module_status_reply(term: Term) -> Result<ModuleStatus, CodeError> {
-    let call = "code:module_status";
-    match &term {
-        Term::Atom(a) => match a.as_str() {
-            "not_loaded" => Ok(ModuleStatus::NotLoaded),
-            "loaded" => Ok(ModuleStatus::Loaded),
-            "modified" => Ok(ModuleStatus::Modified),
-            "removed" => Ok(ModuleStatus::Removed),
-            other => Err(CodeError::UnknownAtomValue {
-                what: "module_status",
-                value: other.to_owned(),
-                call,
-            }),
-        },
-        other => Err(CodeError::UnexpectedReply {
-            call,
-            got: describe_term(other),
-        }),
-    }
+    decode_module_status_atom(term, "code:module_status")
 }
 
 // ---------------------------------------------------------------------------
@@ -213,11 +204,185 @@ pub fn parse_soft_purge_reply(term: Term) -> Result<SoftPurgeResult, CodeError> 
 }
 
 // ---------------------------------------------------------------------------
+// code:module_status/0
+// ---------------------------------------------------------------------------
+
+/// Parse the reply from `code:module_status()` (no-arg form).
+///
+/// OTP returns `[{Module, ModuleStatus}]` -- a list of two-element tuples
+/// where each `ModuleStatus` atom is one of `not_loaded`, `loaded`,
+/// `modified`, or `removed`. The no-arg form returns the status for every
+/// currently loaded module in one call.
+///
+/// Returns `Ok(vec![])` for an empty list.
+/// Returns `Err(CodeError::UnexpectedReply)` when the term is not a list.
+/// Returns `Err(CodeError::WrongElementType)` when an element is not a
+/// two-tuple.
+/// Returns `Err(CodeError::WrongValueType)` when the module field is not an
+/// atom.
+/// Returns `Err(CodeError::UnknownAtomValue)` when the status atom is not
+/// one of the four known values.
+///
+/// Reference: `lib/kernel/src/code.erl:2054-2057`.
+pub fn parse_module_status_all_reply(
+    term: Term,
+) -> Result<Vec<(rizer_symbols::Atom, ModuleStatus)>, CodeError> {
+    let call = "code:module_status/0";
+    let elements = match term {
+        Term::Nil => return Ok(vec![]),
+        Term::List { elements, .. } => elements,
+        other => {
+            return Err(CodeError::UnexpectedReply {
+                call,
+                got: describe_term(&other),
+            });
+        }
+    };
+    let mut pairs = Vec::with_capacity(elements.len());
+    for elem in elements {
+        let (module_term, status_term) = match elem {
+            Term::Tuple(ref fields) if fields.len() == 2 => match elem {
+                Term::Tuple(mut fields) => {
+                    let status = fields.remove(1);
+                    let module = fields.remove(0);
+                    (module, status)
+                }
+                _ => unreachable!(),
+            },
+            other => {
+                return Err(CodeError::WrongElementType {
+                    call,
+                    got: describe_term(&other),
+                });
+            }
+        };
+        let module = match module_term {
+            Term::Atom(a) => a,
+            other => {
+                return Err(CodeError::WrongValueType {
+                    key: "module",
+                    call,
+                    got: describe_term(&other),
+                });
+            }
+        };
+        let status = decode_module_status_atom(status_term, call)?;
+        pairs.push((module, status));
+    }
+    Ok(pairs)
+}
+
+// ---------------------------------------------------------------------------
+// code:get_path/0
+// ---------------------------------------------------------------------------
+
+/// Parse the reply from `code:get_path()`.
+///
+/// OTP returns `[file:filename()]` -- a list of directory path strings.
+/// Each entry is a charlist (list of codepoint integers) over dist.
+///
+/// Returns `Ok(vec![])` for an empty list.
+/// Returns `Err(CodeError::UnexpectedReply)` when the term is not a list.
+/// Returns `Err(CodeError::WrongElementType)` when a list element is not a
+/// charlist (list of integers or `Nil`).
+/// Returns `Err(CodeError::WrongValueType)` when a charlist element is not
+/// a valid codepoint integer.
+///
+/// Reference: `lib/kernel/src/code.erl:1063-1065`.
+pub fn parse_get_path_reply(term: Term) -> Result<Vec<String>, CodeError> {
+    let call = "code:get_path";
+    let elements = match term {
+        Term::Nil => return Ok(vec![]),
+        Term::List { elements, .. } => elements,
+        other => {
+            return Err(CodeError::UnexpectedReply {
+                call,
+                got: describe_term(&other),
+            });
+        }
+    };
+    let mut paths = Vec::with_capacity(elements.len());
+    for elem in elements {
+        match elem {
+            Term::Nil | Term::List { .. } => {
+                let path = decode_charlist_path(elem, call)?;
+                paths.push(path);
+            }
+            other => {
+                return Err(CodeError::WrongElementType {
+                    call,
+                    got: describe_term(&other),
+                });
+            }
+        }
+    }
+    Ok(paths)
+}
+
+// ---------------------------------------------------------------------------
+// code:get_mode/0
+// ---------------------------------------------------------------------------
+
+/// Parse the reply from `code:get_mode()`.
+///
+/// Maps OTP atoms to `CodeMode` variants:
+/// - `interactive` -> `CodeMode::Interactive`
+/// - `embedded`    -> `CodeMode::Embedded`
+///
+/// Returns `Err(CodeError::UnknownCodeMode)` for any other atom, and
+/// `Err(CodeError::UnexpectedReply)` for non-atom terms.
+///
+/// Reference: `lib/kernel/src/code.erl:1278-1279`.
+pub fn parse_get_mode_reply(term: Term) -> Result<CodeMode, CodeError> {
+    let call = "code:get_mode";
+    match term {
+        Term::Atom(a) => match a.as_str() {
+            "interactive" => Ok(CodeMode::Interactive),
+            "embedded" => Ok(CodeMode::Embedded),
+            _ => Err(CodeError::UnknownCodeMode { value: a, call }),
+        },
+        other => Err(CodeError::UnexpectedReply {
+            call,
+            got: describe_term(&other),
+        }),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------
 
+/// Decode a `module_status()` atom to a typed `ModuleStatus`.
+///
+/// Shared by `parse_module_status_reply` (single-module form) and
+/// `parse_module_status_all_reply` (all-modules form).
+fn decode_module_status_atom(term: Term, call: &'static str) -> Result<ModuleStatus, CodeError> {
+    match &term {
+        Term::Atom(a) => match a.as_str() {
+            "not_loaded" => Ok(ModuleStatus::NotLoaded),
+            "loaded" => Ok(ModuleStatus::Loaded),
+            "modified" => Ok(ModuleStatus::Modified),
+            "removed" => Ok(ModuleStatus::Removed),
+            other => Err(CodeError::UnknownAtomValue {
+                what: "module_status",
+                value: other.to_owned(),
+                call,
+            }),
+        },
+        other => Err(CodeError::UnexpectedReply {
+            call,
+            got: describe_term(other),
+        }),
+    }
+}
+
 /// Decode a `loaded_filename()` term: path string, `preloaded`, or
 /// `cover_compiled`. Returns a typed `CodeError` on any other shape.
+///
+/// OTP returns `file:filename()` which over dist is a charlist (list of
+/// codepoint integers). Binaries do not appear on this wire path per the
+/// OTP source (`code_server.erl` stores `{Mod, File}` where `File` comes
+/// from `Filename :: file:filename() = string()`).
 fn decode_loaded_filename(term: Term, call: &'static str) -> Result<ModuleSource, CodeError> {
     match term {
         Term::Atom(a) if a.as_str() == "preloaded" => Ok(ModuleSource::Preloaded),
@@ -227,21 +392,8 @@ fn decode_loaded_filename(term: Term, call: &'static str) -> Result<ModuleSource
             call,
             got: describe_term(&Term::Atom(other)),
         }),
-        // Paths arrive as either a binary string or a charlist.
-        // OTP returns file:filename() which on most platforms is a charlist
-        // (a list of codepoints) or, with unicode:characters_to_binary, a
-        // binary. In practice, via RPC over dist, paths come as charlists.
         Term::List { .. } | Term::Nil => {
             let path = decode_charlist_path(term, call)?;
-            Ok(ModuleSource::File(path))
-        }
-        // Binary strings (rare over dist but handle defensively).
-        Term::Binary(bytes) => {
-            let path = String::from_utf8(bytes).map_err(|_| CodeError::WrongValueType {
-                key: "loaded",
-                call,
-                got: rizer_etf::TermDescription::OtherShape,
-            })?;
             Ok(ModuleSource::File(path))
         }
         other => Err(CodeError::WrongValueType {
@@ -310,8 +462,23 @@ mod tests {
         Term::SmallInteger(n)
     }
 
+    /// Build a charlist `Term` from a Rust string.
+    ///
+    /// Accepts full Unicode: codepoints that fit in a `u8` are emitted as
+    /// `SmallInteger`; wider codepoints are emitted as `Integer` (i32 per
+    /// `rizer-etf`'s `Term` enum).
     fn charlist(s: &str) -> Term {
-        let elems: Vec<Term> = s.chars().map(|c| Term::SmallInteger(c as u8)).collect();
+        let elems: Vec<Term> = s
+            .chars()
+            .map(|c| {
+                let n = c as u32;
+                if n <= u8::MAX as u32 {
+                    Term::SmallInteger(n as u8)
+                } else {
+                    Term::Integer(n as i32)
+                }
+            })
+            .collect();
         if elems.is_empty() {
             Term::Nil
         } else {
@@ -569,6 +736,144 @@ mod tests {
                     ..
                 })
             ),
+            "{result:?}"
+        );
+    }
+
+    // ---- module_status_all ----
+
+    #[test]
+    fn module_status_all_empty_list_returns_empty_vec() {
+        let result = parse_module_status_all_reply(Term::Nil);
+        assert_eq!(result.unwrap(), vec![]);
+    }
+
+    #[test]
+    fn module_status_all_mixed_statuses_decode() {
+        let entries = proper_list(vec![
+            tuple2(atom_term("kernel"), atom_term("loaded")),
+            tuple2(atom_term("mymod"), atom_term("modified")),
+            tuple2(atom_term("oldmod"), atom_term("removed")),
+        ]);
+        let result = parse_module_status_all_reply(entries).unwrap();
+        assert_eq!(result.len(), 3);
+        assert_eq!(result[0].0.as_str(), "kernel");
+        assert_eq!(result[0].1, ModuleStatus::Loaded);
+        assert_eq!(result[1].1, ModuleStatus::Modified);
+        assert_eq!(result[2].1, ModuleStatus::Removed);
+    }
+
+    #[test]
+    fn module_status_all_non_list_is_unexpected_reply() {
+        let result = parse_module_status_all_reply(atom_term("badrpc"));
+        assert!(
+            matches!(result, Err(CodeError::UnexpectedReply { .. })),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn module_status_all_non_tuple_element_is_wrong_element_type() {
+        let result = parse_module_status_all_reply(proper_list(vec![atom_term("not_a_tuple")]));
+        assert!(
+            matches!(result, Err(CodeError::WrongElementType { .. })),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn module_status_all_unknown_status_atom_is_unknown_atom_value() {
+        let result = parse_module_status_all_reply(proper_list(vec![tuple2(
+            atom_term("kernel"),
+            atom_term("future_status"),
+        )]));
+        assert!(
+            matches!(
+                result,
+                Err(CodeError::UnknownAtomValue {
+                    what: "module_status",
+                    ..
+                })
+            ),
+            "{result:?}"
+        );
+    }
+
+    // ---- get_path ----
+
+    #[test]
+    fn get_path_empty_list_returns_empty_vec() {
+        let result = parse_get_path_reply(Term::Nil);
+        assert_eq!(result.unwrap(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn get_path_single_entry_decodes() {
+        let path = "/usr/lib/erlang/lib/kernel-9.0/ebin";
+        let result = parse_get_path_reply(proper_list(vec![charlist(path)])).unwrap();
+        assert_eq!(result, vec![path.to_owned()]);
+    }
+
+    #[test]
+    fn get_path_multiple_entries_decode_in_order() {
+        let p1 = "/usr/lib/erlang/lib/kernel/ebin";
+        let p2 = "/usr/lib/erlang/lib/stdlib/ebin";
+        let result = parse_get_path_reply(proper_list(vec![charlist(p1), charlist(p2)])).unwrap();
+        assert_eq!(result, vec![p1.to_owned(), p2.to_owned()]);
+    }
+
+    #[test]
+    fn get_path_non_list_is_unexpected_reply() {
+        let result = parse_get_path_reply(atom_term("badrpc"));
+        assert!(
+            matches!(result, Err(CodeError::UnexpectedReply { .. })),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn get_path_non_charlist_element_is_wrong_element_type() {
+        let result = parse_get_path_reply(proper_list(vec![small_int(42)]));
+        assert!(
+            matches!(result, Err(CodeError::WrongElementType { .. })),
+            "{result:?}"
+        );
+    }
+
+    // ---- get_mode ----
+
+    #[test]
+    fn get_mode_interactive_decodes() {
+        let result = parse_get_mode_reply(atom_term("interactive")).unwrap();
+        assert_eq!(result, CodeMode::Interactive);
+    }
+
+    #[test]
+    fn get_mode_embedded_decodes() {
+        let result = parse_get_mode_reply(atom_term("embedded")).unwrap();
+        assert_eq!(result, CodeMode::Embedded);
+    }
+
+    #[test]
+    fn get_mode_unknown_atom_is_unknown_code_mode() {
+        let result = parse_get_mode_reply(atom_term("future_mode"));
+        assert!(
+            matches!(
+                result,
+                Err(CodeError::UnknownCodeMode {
+                    call: "code:get_mode",
+                    ..
+                })
+            ),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn get_mode_non_atom_is_unexpected_reply() {
+        let result = parse_get_mode_reply(Term::SmallInteger(0));
+        assert!(
+            matches!(result, Err(CodeError::UnexpectedReply { .. })),
             "{result:?}"
         );
     }

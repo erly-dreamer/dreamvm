@@ -65,6 +65,19 @@ pub enum CodeError {
         /// The remote call in context.
         call: &'static str,
     },
+
+    /// An unrecognised atom was returned where `interactive` or `embedded`
+    /// was expected from `code:get_mode/0`.
+    ///
+    /// OTP specifies exactly two values; a future OTP version might add
+    /// others.
+    #[error("unknown code mode atom `{value}` in {call} reply")]
+    UnknownCodeMode {
+        /// The unrecognised atom value.
+        value: rizer_symbols::Atom,
+        /// The remote call in context.
+        call: &'static str,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -119,5 +132,17 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("weird_status"), "{msg}");
         assert!(msg.contains("code:module_status"), "{msg}");
+    }
+
+    #[test]
+    fn unknown_code_mode_displays_value_and_call() {
+        let value = rizer_symbols::Atom::from_utf8(b"future_mode").expect("valid atom");
+        let err = CodeError::UnknownCodeMode {
+            value,
+            call: "code:get_mode",
+        };
+        let msg = err.to_string();
+        assert!(msg.contains("future_mode"), "{msg}");
+        assert!(msg.contains("code:get_mode"), "{msg}");
     }
 }

@@ -1,12 +1,13 @@
 //! Sans-io codec for `code:all_loaded/0`, `code:which/1`,
-//! `code:module_status/1`, `code:purge/1`, and `code:soft_purge/1`.
+//! `code:module_status/0`, `code:module_status/1`, `code:get_path/0`,
+//! `code:get_mode/0`, `code:purge/1`, and `code:soft_purge/1`.
 //!
 //! This crate owns the wire encoders, reply decoders, the typed reply
 //! shapes, and the codec error type. Pure functions over `rizer_etf::Term`;
 //! no I/O, no connection management, no `Adapter`.
 //!
-//! The five BIFs span read-only inspection and destructive mutation. All
-//! five are encoded and decoded here; the `-live` sibling
+//! The eight BIFs span read-only inspection and destructive mutation. All
+//! eight are encoded and decoded here; the `-live` sibling
 //! `rizer-code-live` drives the RPC round trips and exposes the live
 //! client with clearly-labelled destructive methods.
 //!
@@ -33,12 +34,14 @@ mod error;
 mod types;
 
 pub use decoding::{
-    parse_all_loaded_reply, parse_module_status_reply, parse_purge_reply, parse_soft_purge_reply,
-    parse_which_reply,
+    parse_all_loaded_reply, parse_get_mode_reply, parse_get_path_reply,
+    parse_module_status_all_reply, parse_module_status_reply, parse_purge_reply,
+    parse_soft_purge_reply, parse_which_reply,
 };
 pub use encoding::{
-    RpcEnvelope, encode_all_loaded_call, encode_module_status_call, encode_purge_call,
+    RpcEnvelope, encode_all_loaded_call, encode_get_mode_call, encode_get_path_call,
+    encode_module_status_all_call, encode_module_status_call, encode_purge_call,
     encode_soft_purge_call, encode_which_call,
 };
 pub use error::{CodeError, TermDescription};
-pub use types::{ModuleEntry, ModuleSource, ModuleStatus, PurgeResult, SoftPurgeResult};
+pub use types::{CodeMode, ModuleEntry, ModuleSource, ModuleStatus, PurgeResult, SoftPurgeResult};

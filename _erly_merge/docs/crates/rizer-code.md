@@ -185,15 +185,12 @@ consolidation discipline.
   boundary. Deferred until the xtask oracle generator is extended to
   cover this crate's BIF family; the integration test covers the gap in
   the interim.
-- **`code:module_status/0` (no-arg form).** Returns the status for all
-  loaded modules. Represented as a `Vec<(module, module_status)>` list.
-  Deferred: the single-module form covers the primary tool-builder use
-  case; the all-modules form is additive and would be a separate encoder
-  + decoder pair. Engineering reason: no consumer has surfaced who needs
-  bulk status with a single RPC rather than mapping over `all_loaded`.
-- **`code:get_path/0`, `code:get_mode/0`.** Code-server state queries
-  for path and mode. Not part of the inspection + purge domain covered
-  here; deferred until a consumer profile that needs them emerges.
+(The `module_status/0` bulk form, `code:get_path/0`, and
+`code:get_mode/0` are implemented in the v0.1 surface -- all three
+pass the tool-builder test for deployment orchestrators inspecting
+code-server state, none has an engineering blocker, and the
+differential oracle is the only deferred entry that earns its
+place here.)
 
 ## Definition of done for v0.1
 

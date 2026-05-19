@@ -31,7 +31,9 @@
 
 use std::time::Duration;
 
-use rizer_code_live::{CodeLive, CodeLiveError, ModuleStatus, PurgeResult, SoftPurgeResult};
+use rizer_code_live::{
+    CodeLive, CodeLiveError, CodeMode, ModuleStatus, PurgeResult, SoftPurgeResult,
+};
 use rizer_otp_harness::{OtpFixture, OtpNodeSpec, SentinelStep};
 use rizer_symbols::Atom;
 
@@ -102,6 +104,57 @@ fn code_live_read_verbs_against_real_otp() {
         status,
         ModuleStatus::Loaded,
         "kernel should be Loaded (file matches disk)"
+    );
+
+    live.close();
+}
+
+/// State-inspection verbs: module_status_all, get_path, get_mode.
+#[test]
+fn code_live_state_inspection_verbs_against_real_otp() {
+    let spec = OtpNodeSpec::new("codestatetest");
+    let fixture = match OtpFixture::start(&spec) {
+        Some(f) => f,
+        None => return, // toolchain not available; skip gracefully.
+    };
+
+    let mut live = connect_to_fixture(&fixture);
+
+    // -- module_status_all() -> non-empty list containing kernel:Loaded --
+    let all_statuses = live.module_status_all().expect("module_status_all");
+    eprintln!("module_status_all: {} entry(ies)", all_statuses.len());
+    assert!(
+        !all_statuses.is_empty(),
+        "module_status_all should return at least one entry"
+    );
+    let kernel_status = all_statuses
+        .iter()
+        .find(|(m, _): &&(Atom, ModuleStatus)| m.as_str() == "kernel")
+        .map(|(_, s)| s);
+    assert!(
+        matches!(kernel_status, Some(ModuleStatus::Loaded)),
+        "kernel should appear as Loaded in module_status_all; got {kernel_status:?}"
+    );
+
+    // -- get_path() -> non-empty Vec<String> --
+    let path = live.get_path().expect("get_path");
+    eprintln!(
+        "get_path: {} entry(ies): {:?}",
+        path.len(),
+        &path[..path.len().min(3)]
+    );
+    assert!(
+        !path.is_empty(),
+        "get_path should return at least the kernel + stdlib dirs"
+    );
+
+    // -- get_mode() -> Interactive (fixture boots without -mode embedded) --
+    let mode = live.get_mode().expect("get_mode");
+    eprintln!("get_mode: {mode:?}");
+    assert_eq!(
+        mode,
+        CodeMode::Interactive,
+        "harness fixture should boot in interactive mode"
     );
 
     live.close();
