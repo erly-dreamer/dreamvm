@@ -250,6 +250,38 @@ Missing required keys surface as `MissingStatisticsKey`.
 opaque as `Term` at v0.1; typed `DateTime` decoding earns its
 place when a consumer wants to compute durations.
 
+### Destructive verbs
+
+`sys:suspend/1` and `sys:resume/1` are mutating: they change the
+target sys-behaviour process's state on the peer node. They live
+in this crate alongside the read-only verbs rather than in a
+sibling `-control` crate -- mixing read + mutate is the canonical
+session decision (see `docs/process/wishlist-session-bootstrap.md`),
+and future tier-based crate feature flags carve out a
+read-only-by-construction subset when a consumer surfaces who
+needs that property.
+
+`suspend(name)` halts normal mailbox handling on the target until
+a matching `resume(name)` lands. The peer process keeps responding
+to system messages (introspection, terminate); user-facing
+mailbox traffic queues. There is no built-in dead-man's-switch:
+if the caller crashes between `suspend` and `resume`, the peer
+process stays suspended. Composers that want recovery should pair
+this with their own monitoring -- `rizer-node`'s SpawnHandler
+death-callback or `rizer-anchor`'s linked-anchor pattern are the
+two precedents.
+
+Both verbs return the bare atom `ok` on success; the typed
+result is `Result<(), SysError>`. `UnexpectedReply` covers the
+non-`ok` reply (and any non-atom shape) per the no-fabrication
+discipline.
+
+Encoders: `encode_suspend_call(name) -> RpcEnvelope`,
+`encode_resume_call(name) -> RpcEnvelope`.
+
+Decoders: `parse_suspend_reply(term, call) -> Result<(), SysError>`,
+`parse_resume_reply(term, call) -> Result<(), SysError>`.
+
 ### Error type
 
 ```text
@@ -303,22 +335,28 @@ path cannot fail.
   the four live-only error variants live in `rizer-sys-live`.
   ADR 0017 split that surface out so the sans-io property is
   preserved by construction.
-- **Mutating sys operations.** `sys:replace_state/2,3`,
+- **Other mutating sys operations.** `sys:replace_state/2,3`,
   `sys:install/2,3`, `sys:remove/2,3`, `sys:no_debug/1,2`,
-  `sys:suspend/1,2`, `sys:resume/1,2`, `sys:change_code/4,5`,
-  `sys:terminate/2,3` are mutating operations. This is a
-  read-only query crate; mutations belong to a future
-  `rizer-sys-control` earned by a consumer profile that does not
-  yet exist (HCR-safety might be such a profile, since it is
-  precisely the deployment scenario that uses
-  suspend/change_code/resume; not yet wired).
+  `sys:change_code/4,5`, `sys:terminate/2,3`. The
+  `rizer-node` operator tool's wishlist surfaced
+  `sys:suspend/1` and `sys:resume/1` as the verbs a
+  process-control tool actually reaches for; those two are
+  in-scope under *Destructive verbs* below. The remaining
+  mutating verbs do not yet have a consumer profile asking
+  for them; future tier-based feature flags can carve a
+  read-only-by-construction subset if a consumer surfaces who
+  needs that property.
+- **`sys:suspend/2` and `sys:resume/2` timeout overloads.**
+  See the same engineering reason as the other `/2` timeout
+  overloads -- `rizer-rpc` enforces its own per-call timeout
+  (`DEFAULT_RPC_TIMEOUT`); a per-BIF timeout overload would be
+  a second timeout knob with no consumer profile asking for it.
 - **`sys:trace/2,3` and `sys:log_to_file/2,3`.** Both are
   side-effecting (printing to standard_io / writing to a file on
-  the *callee* node). Out of domain for a read-only query crate;
-  the result is `ok` regardless of effect, so even a "fire and
-  forget" wrapper would not surface useful state to the caller.
-  A future `rizer-sys-control` could ship them when paired with
-  a way to retrieve the resulting log file.
+  the *callee* node). Out of domain for the query + lifecycle
+  verbs covered here; the result is `ok` regardless of effect,
+  so even a "fire and forget" wrapper would not surface useful
+  state to the caller.
 - **Salsa, async, logging.** ADRs 0002 / 0003 / foundation rule.
   Sans-io foundation tier; no runtime, no log calls.
 

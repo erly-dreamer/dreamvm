@@ -21,13 +21,15 @@ use rizer_otp_harness::mock::{atom, atom_term, proper_list};
 use rizer_symbols::{Atom, Pid};
 use rizer_sys::{
     LogReply, StatisticsReply, SysError, SysState, parse_get_state_reply, parse_get_status_reply,
-    parse_log_reply, parse_statistics_reply,
+    parse_log_reply, parse_resume_reply, parse_statistics_reply, parse_suspend_reply,
 };
 
 const GET_STATUS: &str = "sys:get_status";
 const GET_STATE: &str = "sys:get_state";
 const LOG: &str = "sys:log";
 const STATISTICS: &str = "sys:statistics";
+const SUSPEND: &str = "sys:suspend";
+const RESUME: &str = "sys:resume";
 
 fn make_pid() -> Pid {
     Pid::new(atom("nonode@nohost"), 0, 0, 1)
@@ -576,4 +578,41 @@ fn statistics_non_integer_reduction_value_is_decode_statistics() {
     let reply = Term::Tuple(vec![atom_term("ok"), reply_payload]);
     let err = parse_statistics_reply(reply, STATISTICS).expect_err("should fail");
     assert!(matches!(err, SysError::DecodeStatistics { .. }));
+}
+
+// ---------------------------------------------------------------------------
+// suspend / resume (destructive verbs)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn suspend_ok_atom_returns_unit() {
+    let reply = atom_term("ok");
+    parse_suspend_reply(reply, SUSPEND).expect("ok reply");
+}
+
+#[test]
+fn suspend_non_ok_atom_is_unexpected() {
+    let reply = atom_term("not_ok");
+    let err = parse_suspend_reply(reply, SUSPEND).expect_err("non-ok should fail");
+    assert!(matches!(err, SysError::UnexpectedReply { .. }));
+}
+
+#[test]
+fn suspend_non_atom_reply_is_unexpected() {
+    let reply = Term::Tuple(vec![atom_term("ok"), atom_term("extra")]);
+    let err = parse_suspend_reply(reply, SUSPEND).expect_err("tuple should fail");
+    assert!(matches!(err, SysError::UnexpectedReply { .. }));
+}
+
+#[test]
+fn resume_ok_atom_returns_unit() {
+    let reply = atom_term("ok");
+    parse_resume_reply(reply, RESUME).expect("ok reply");
+}
+
+#[test]
+fn resume_non_ok_atom_is_unexpected() {
+    let reply = atom_term("not_ok");
+    let err = parse_resume_reply(reply, RESUME).expect_err("non-ok should fail");
+    assert!(matches!(err, SysError::UnexpectedReply { .. }));
 }

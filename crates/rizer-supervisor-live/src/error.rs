@@ -72,6 +72,17 @@ pub enum SupervisorLiveError {
         /// The remote call we were waiting for.
         call: &'static str,
     },
+
+    /// A child-mutating BIF (`restart_child`, `terminate_child`,
+    /// `delete_child`) returned a documented `{error, Reason}` per
+    /// its type spec. Mirrors `SupervisorError::ChildMutationFailed`.
+    #[error("{call} failed: {reason:?}")]
+    ChildMutationFailed {
+        /// The remote call.
+        call: &'static str,
+        /// The typed failure reason from OTP.
+        reason: rizer_supervisor::ChildMutationReason,
+    },
 }
 
 impl From<SupervisorError> for SupervisorLiveError {
@@ -80,6 +91,9 @@ impl From<SupervisorError> for SupervisorLiveError {
             SupervisorError::UnexpectedReply { call, term } => Self::UnexpectedReply { call, term },
             SupervisorError::DecodeChild { call, got } => Self::DecodeChild { call, got },
             SupervisorError::MissingCountKey { call, key } => Self::MissingCountKey { call, key },
+            SupervisorError::ChildMutationFailed { call, reason } => {
+                Self::ChildMutationFailed { call, reason }
+            }
         }
     }
 }

@@ -12,7 +12,10 @@
 use rizer_etf::{Term, describe_term, term_to_u64};
 
 use crate::error::SupervisorError;
-use crate::types::{ChildCounts, ChildInfo, ChildModules, ChildState, ChildType};
+use crate::types::{
+    ChildCounts, ChildInfo, ChildModules, ChildMutationReason, ChildState, ChildType,
+    RestartChildOk,
+};
 
 // ---------------------------------------------------------------------------
 // which_children
@@ -292,5 +295,149 @@ pub fn parse_get_childspec_reply(
             call,
             term: Box::new(term),
         }),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// restart_child / terminate_child / delete_child (destructive verbs)
+// ---------------------------------------------------------------------------
+
+/// Parse the reply from `supervisor:restart_child(SupRef, Id)`.
+///
+/// OTP returns `{ok, Pid} | {ok, Pid, Info} | {error, Reason}` where
+/// Reason is `running | restarting | not_found | term()`. The `term()`
+/// arm carries arbitrary start-link error details for forward compat.
+///
+/// Reference: `lib/stdlib/src/supervisor.erl::restart_child/2`.
+pub fn parse_restart_child_reply(
+    term: Term,
+    call: &'static str,
+) -> Result<RestartChildOk, SupervisorError> {
+    match &term {
+        Term::Tuple(fields) if fields.len() == 2 || fields.len() == 3 => {
+            match (&fields[0], fields.len()) {
+                (Term::Atom(a), 2) if a.as_str() == "ok" => match &fields[1] {
+                    Term::Pid(p) => Ok(RestartChildOk {
+                        pid: p.clone(),
+                        info: None,
+                    }),
+                    _ => Err(SupervisorError::UnexpectedReply {
+                        call,
+                        term: Box::new(term),
+                    }),
+                },
+                (Term::Atom(a), 3) if a.as_str() == "ok" => match &fields[1] {
+                    Term::Pid(p) => Ok(RestartChildOk {
+                        pid: p.clone(),
+                        info: Some(fields[2].clone()),
+                    }),
+                    _ => Err(SupervisorError::UnexpectedReply {
+                        call,
+                        term: Box::new(term),
+                    }),
+                },
+                (Term::Atom(a), 2) if a.as_str() == "error" => {
+                    Err(SupervisorError::ChildMutationFailed {
+                        call,
+                        reason: decode_restart_child_reason(&fields[1]),
+                    })
+                }
+                _ => Err(SupervisorError::UnexpectedReply {
+                    call,
+                    term: Box::new(term),
+                }),
+            }
+        }
+        _ => Err(SupervisorError::UnexpectedReply {
+            call,
+            term: Box::new(term),
+        }),
+    }
+}
+
+/// Parse the reply from `supervisor:terminate_child(SupRef, Id)`.
+///
+/// OTP returns `ok | {error, not_found | simple_one_for_one}`.
+///
+/// Reference: `lib/stdlib/src/supervisor.erl::terminate_child/2`.
+pub fn parse_terminate_child_reply(term: Term, call: &'static str) -> Result<(), SupervisorError> {
+    match &term {
+        Term::Atom(a) if a.as_str() == "ok" => Ok(()),
+        Term::Tuple(fields) if fields.len() == 2 => match &fields[0] {
+            Term::Atom(a) if a.as_str() == "error" => Err(SupervisorError::ChildMutationFailed {
+                call,
+                reason: decode_terminate_child_reason(&fields[1]),
+            }),
+            _ => Err(SupervisorError::UnexpectedReply {
+                call,
+                term: Box::new(term),
+            }),
+        },
+        _ => Err(SupervisorError::UnexpectedReply {
+            call,
+            term: Box::new(term),
+        }),
+    }
+}
+
+/// Parse the reply from `supervisor:delete_child(SupRef, Id)`.
+///
+/// OTP returns `ok | {error, running | restarting | not_found |
+/// simple_one_for_one}`.
+///
+/// Reference: `lib/stdlib/src/supervisor.erl::delete_child/2`.
+pub fn parse_delete_child_reply(term: Term, call: &'static str) -> Result<(), SupervisorError> {
+    match &term {
+        Term::Atom(a) if a.as_str() == "ok" => Ok(()),
+        Term::Tuple(fields) if fields.len() == 2 => match &fields[0] {
+            Term::Atom(a) if a.as_str() == "error" => Err(SupervisorError::ChildMutationFailed {
+                call,
+                reason: decode_delete_child_reason(&fields[1]),
+            }),
+            _ => Err(SupervisorError::UnexpectedReply {
+                call,
+                term: Box::new(term),
+            }),
+        },
+        _ => Err(SupervisorError::UnexpectedReply {
+            call,
+            term: Box::new(term),
+        }),
+    }
+}
+
+fn decode_restart_child_reason(t: &Term) -> ChildMutationReason {
+    match t {
+        Term::Atom(a) => match a.as_str() {
+            "running" => ChildMutationReason::Running,
+            "restarting" => ChildMutationReason::Restarting,
+            "not_found" => ChildMutationReason::NotFound,
+            _ => ChildMutationReason::Other(Box::new(t.clone())),
+        },
+        _ => ChildMutationReason::Other(Box::new(t.clone())),
+    }
+}
+
+fn decode_terminate_child_reason(t: &Term) -> ChildMutationReason {
+    match t {
+        Term::Atom(a) => match a.as_str() {
+            "not_found" => ChildMutationReason::NotFound,
+            "simple_one_for_one" => ChildMutationReason::SimpleOneForOne,
+            _ => ChildMutationReason::Other(Box::new(t.clone())),
+        },
+        _ => ChildMutationReason::Other(Box::new(t.clone())),
+    }
+}
+
+fn decode_delete_child_reason(t: &Term) -> ChildMutationReason {
+    match t {
+        Term::Atom(a) => match a.as_str() {
+            "running" => ChildMutationReason::Running,
+            "restarting" => ChildMutationReason::Restarting,
+            "not_found" => ChildMutationReason::NotFound,
+            "simple_one_for_one" => ChildMutationReason::SimpleOneForOne,
+            _ => ChildMutationReason::Other(Box::new(t.clone())),
+        },
+        _ => ChildMutationReason::Other(Box::new(t.clone())),
     }
 }

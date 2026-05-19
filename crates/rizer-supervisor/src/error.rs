@@ -57,6 +57,23 @@ pub enum SupervisorError {
         /// The key name that was absent.
         key: &'static str,
     },
+
+    /// A child-mutating BIF (`restart_child`, `terminate_child`,
+    /// `delete_child`) returned a documented `{error, Reason}` per its
+    /// type spec. The `reason` carries the typed reason atom (or a
+    /// forward-compatible `Other(Term)` if OTP returns a shape this
+    /// crate has not modelled).
+    ///
+    /// This variant is for documented OTP failure modes -- it is NOT a
+    /// decode failure. Wire-shape mismatches still surface as
+    /// `UnexpectedReply`.
+    #[error("{call} failed: {reason:?}")]
+    ChildMutationFailed {
+        /// The remote call (`supervisor:restart_child`, ...).
+        call: &'static str,
+        /// The typed failure reason from OTP.
+        reason: crate::types::ChildMutationReason,
+    },
 }
 
 // ---------------------------------------------------------------------------

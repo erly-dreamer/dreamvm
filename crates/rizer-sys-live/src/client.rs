@@ -9,8 +9,9 @@ use rizer_rpc::{LocalCaller, PendingId, Rpc, Status};
 use rizer_symbols::NodeName;
 use rizer_sys::{
     LogFlag, RpcEnvelope, StatisticsFlag, encode_get_state_call, encode_get_status_call,
-    encode_log_call, encode_statistics_call, parse_get_state_reply, parse_get_status_reply,
-    parse_log_reply, parse_statistics_reply,
+    encode_log_call, encode_resume_call, encode_statistics_call, encode_suspend_call,
+    parse_get_state_reply, parse_get_status_reply, parse_log_reply, parse_resume_reply,
+    parse_statistics_reply, parse_suspend_reply,
 };
 
 use crate::error::SysLiveError;
@@ -153,6 +154,40 @@ impl<A: Adapter> SysLive<A> {
         let env = encode_statistics_call(name, flag);
         let reply = self.run_rpc(env)?;
         parse_statistics_reply(reply, "sys:statistics").map_err(Into::into)
+    }
+
+    // ----- suspend -----
+
+    /// **DESTRUCTIVE.** `sys:suspend(Name)`.
+    ///
+    /// Suspends the target sys-behaviour process. While suspended the
+    /// process only handles system messages (introspection, resume,
+    /// terminate); normal mailbox traffic queues. Returns `Ok(())` on
+    /// the documented `ok` reply.
+    ///
+    /// Trust note: this mutates peer-side state. The change persists
+    /// until a matching `resume` lands. If the caller crashes between
+    /// `suspend` and `resume`, the peer process stays suspended; OTP
+    /// has no built-in dead-man's-switch for this verb. Composers that
+    /// want recovery should pair this with their own monitoring.
+    pub fn suspend(&mut self, name: Term) -> Result<(), SysLiveError> {
+        let env = encode_suspend_call(name);
+        let reply = self.run_rpc(env)?;
+        parse_suspend_reply(reply, "sys:suspend").map_err(Into::into)
+    }
+
+    // ----- resume -----
+
+    /// **DESTRUCTIVE.** `sys:resume(Name)`.
+    ///
+    /// Resumes a previously-suspended sys-behaviour process. Returns
+    /// `Ok(())` on the documented `ok` reply. Calling `resume` on a
+    /// process that is not currently suspended is a no-op at the OTP
+    /// level (the BIF returns `ok` either way).
+    pub fn resume(&mut self, name: Term) -> Result<(), SysLiveError> {
+        let env = encode_resume_call(name);
+        let reply = self.run_rpc(env)?;
+        parse_resume_reply(reply, "sys:resume").map_err(Into::into)
     }
 
     // ----- internal -----

@@ -14,7 +14,8 @@ use rizer_otp_harness::mock::{atom, atom_term};
 use rizer_symbols::{Atom, Pid};
 use rizer_sys::{
     LogFlag, RpcEnvelope, StatisticsFlag, encode_get_state_call, encode_get_status_call,
-    encode_log_call, encode_statistics_call, name_local, name_pid,
+    encode_log_call, encode_resume_call, encode_statistics_call, encode_suspend_call, name_local,
+    name_pid,
 };
 
 fn extract_list_elements(t: &Term) -> &[Term] {
@@ -326,4 +327,40 @@ fn log_envelope_is_clone() {
 fn statistics_envelope_is_clone() {
     let env: RpcEnvelope = encode_statistics_call(atom_term("s"), StatisticsFlag::Get);
     let _clone = env.clone();
+}
+
+// ---------------------------------------------------------------------------
+// suspend / resume (destructive verbs)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn suspend_module_and_function() {
+    let env = encode_suspend_call(atom_term("worker"));
+    assert_eq!(env.module.as_str(), "sys");
+    assert_eq!(env.function.as_str(), "suspend");
+    assert_eq!(env.label, "sys:suspend");
+}
+
+#[test]
+fn suspend_args_has_one_element() {
+    let env = encode_suspend_call(atom_term("worker"));
+    let elements = extract_list_elements(&env.args);
+    assert_eq!(elements.len(), 1);
+    assert_eq!(elements[0], atom_term("worker"));
+}
+
+#[test]
+fn resume_module_and_function() {
+    let env = encode_resume_call(atom_term("worker"));
+    assert_eq!(env.module.as_str(), "sys");
+    assert_eq!(env.function.as_str(), "resume");
+    assert_eq!(env.label, "sys:resume");
+}
+
+#[test]
+fn resume_args_has_one_element() {
+    let env = encode_resume_call(atom_term("worker"));
+    let elements = extract_list_elements(&env.args);
+    assert_eq!(elements.len(), 1);
+    assert_eq!(elements[0], atom_term("worker"));
 }

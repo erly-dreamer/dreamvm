@@ -38,11 +38,12 @@ mod error;
 mod types;
 
 pub use decoding::{
-    parse_get_state_reply, parse_get_status_reply, parse_log_reply, parse_statistics_reply,
+    parse_get_state_reply, parse_get_status_reply, parse_log_reply, parse_resume_reply,
+    parse_statistics_reply, parse_suspend_reply,
 };
 pub use encoding::{
     RpcEnvelope, encode_get_state_call, encode_get_status_call, encode_log_call,
-    encode_statistics_call, name_local, name_pid,
+    encode_resume_call, encode_statistics_call, encode_suspend_call, name_local, name_pid,
 };
 pub use error::{SysError, TermDescription};
 pub use types::{

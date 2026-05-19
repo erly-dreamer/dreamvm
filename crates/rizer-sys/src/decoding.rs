@@ -161,6 +161,39 @@ pub fn parse_get_state_reply(term: Term, _call: &'static str) -> Result<Term, Sy
 }
 
 // ---------------------------------------------------------------------------
+// suspend / resume
+// ---------------------------------------------------------------------------
+
+/// Parse the reply from `sys:suspend(Name)`.
+///
+/// OTP returns the bare atom `ok`. Anything else is a typed error -- the
+/// decoder does not coerce other shapes into success.
+///
+/// Reference: `lib/stdlib/src/sys.erl::suspend/1`.
+pub fn parse_suspend_reply(term: Term, call: &'static str) -> Result<(), SysError> {
+    parse_bare_ok_reply(term, call)
+}
+
+/// Parse the reply from `sys:resume(Name)`.
+///
+/// OTP returns the bare atom `ok`. Anything else is a typed error.
+///
+/// Reference: `lib/stdlib/src/sys.erl::resume/1`.
+pub fn parse_resume_reply(term: Term, call: &'static str) -> Result<(), SysError> {
+    parse_bare_ok_reply(term, call)
+}
+
+fn parse_bare_ok_reply(term: Term, call: &'static str) -> Result<(), SysError> {
+    match &term {
+        Term::Atom(a) if a.as_str() == "ok" => Ok(()),
+        _ => Err(SysError::UnexpectedReply {
+            call,
+            term: Box::new(term),
+        }),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // log
 // ---------------------------------------------------------------------------
 

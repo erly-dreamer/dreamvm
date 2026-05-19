@@ -93,6 +93,37 @@ pub fn encode_statistics_call(name: Term, flag: StatisticsFlag) -> RpcEnvelope {
     }
 }
 
+/// Encode a `sys:suspend(Name)` envelope.
+///
+/// **Destructive.** Suspends the target sys-behaviour process; while
+/// suspended the process only handles system messages (introspection,
+/// resume, terminate). Returns `ok`.
+///
+/// Reference: `lib/stdlib/src/sys.erl::suspend/1` spec.
+pub fn encode_suspend_call(name: Term) -> RpcEnvelope {
+    RpcEnvelope {
+        module: known_atom("sys"),
+        function: known_atom("suspend"),
+        args: list1(name),
+        label: "sys:suspend",
+    }
+}
+
+/// Encode a `sys:resume(Name)` envelope.
+///
+/// **Destructive.** Resumes a previously-suspended sys-behaviour process.
+/// Returns `ok`.
+///
+/// Reference: `lib/stdlib/src/sys.erl::resume/1` spec.
+pub fn encode_resume_call(name: Term) -> RpcEnvelope {
+    RpcEnvelope {
+        module: known_atom("sys"),
+        function: known_atom("resume"),
+        args: list1(name),
+        label: "sys:resume",
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Ergonomic name helpers
 // ---------------------------------------------------------------------------

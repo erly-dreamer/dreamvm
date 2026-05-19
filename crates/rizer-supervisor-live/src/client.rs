@@ -7,9 +7,11 @@ use rizer_erldist_blocking::{Adapter, ConnectOptions, DistConnection};
 use rizer_etf::Term;
 use rizer_rpc::{LocalCaller, PendingId, Rpc, Status};
 use rizer_supervisor::{
-    ChildCounts, ChildInfo, RpcEnvelope, encode_count_children_call, encode_get_childspec_call,
-    encode_which_children_call, parse_count_children_reply, parse_get_childspec_reply,
-    parse_which_children_reply,
+    ChildCounts, ChildInfo, RestartChildOk, RpcEnvelope, encode_count_children_call,
+    encode_delete_child_call, encode_get_childspec_call, encode_restart_child_call,
+    encode_terminate_child_call, encode_which_children_call, parse_count_children_reply,
+    parse_delete_child_reply, parse_get_childspec_reply, parse_restart_child_reply,
+    parse_terminate_child_reply, parse_which_children_reply,
 };
 use rizer_symbols::NodeName;
 
@@ -136,6 +138,62 @@ impl<A: Adapter> SupervisorLive<A> {
         let env = encode_get_childspec_call(sup_ref, id);
         let reply = self.run_rpc(env)?;
         parse_get_childspec_reply(reply, "supervisor:get_childspec").map_err(Into::into)
+    }
+
+    // ----- restart_child -----
+
+    /// **DESTRUCTIVE.** `supervisor:restart_child(SupRef, Id)`.
+    ///
+    /// Restarts a previously-terminated child by id. Returns
+    /// `Ok(RestartChildOk { pid, info })` -- `info` is `Some(Term)`
+    /// for the `{ok, Pid, Info}` 3-tuple form, `None` for the
+    /// `{ok, Pid}` 2-tuple form. OTP's typed error reasons
+    /// (`running`, `restarting`, `not_found`) and any term-shaped
+    /// start-link failures surface via
+    /// `SupervisorLiveError::Codec(SupervisorError::ChildMutationFailed)`.
+    ///
+    /// Reference: `lib/stdlib/src/supervisor.erl::restart_child/2`.
+    pub fn restart_child(
+        &mut self,
+        sup_ref: Term,
+        id: Term,
+    ) -> Result<RestartChildOk, SupervisorLiveError> {
+        let env = encode_restart_child_call(sup_ref, id);
+        let reply = self.run_rpc(env)?;
+        parse_restart_child_reply(reply, "supervisor:restart_child").map_err(Into::into)
+    }
+
+    // ----- terminate_child -----
+
+    /// **DESTRUCTIVE.** `supervisor:terminate_child(SupRef, Id)`.
+    ///
+    /// Terminates a running child by id. Returns `Ok(())` on the
+    /// documented `ok` reply. Typed error reasons (`not_found`,
+    /// `simple_one_for_one`) surface via
+    /// `SupervisorLiveError::Codec(SupervisorError::ChildMutationFailed)`.
+    ///
+    /// Reference: `lib/stdlib/src/supervisor.erl::terminate_child/2`.
+    pub fn terminate_child(&mut self, sup_ref: Term, id: Term) -> Result<(), SupervisorLiveError> {
+        let env = encode_terminate_child_call(sup_ref, id);
+        let reply = self.run_rpc(env)?;
+        parse_terminate_child_reply(reply, "supervisor:terminate_child").map_err(Into::into)
+    }
+
+    // ----- delete_child -----
+
+    /// **DESTRUCTIVE.** `supervisor:delete_child(SupRef, Id)`.
+    ///
+    /// Removes a child spec by id. The child must already be stopped
+    /// (call `terminate_child` first). Returns `Ok(())` on the
+    /// documented `ok` reply. Typed error reasons (`running`,
+    /// `restarting`, `not_found`, `simple_one_for_one`) surface via
+    /// `SupervisorLiveError::Codec(SupervisorError::ChildMutationFailed)`.
+    ///
+    /// Reference: `lib/stdlib/src/supervisor.erl::delete_child/2`.
+    pub fn delete_child(&mut self, sup_ref: Term, id: Term) -> Result<(), SupervisorLiveError> {
+        let env = encode_delete_child_call(sup_ref, id);
+        let reply = self.run_rpc(env)?;
+        parse_delete_child_reply(reply, "supervisor:delete_child").map_err(Into::into)
     }
 
     // ----- internal -----

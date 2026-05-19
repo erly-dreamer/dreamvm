@@ -10,8 +10,9 @@
 use rizer_etf::Term;
 use rizer_otp_harness::mock::{atom, atom_term};
 use rizer_supervisor::{
-    RpcEnvelope, encode_count_children_call, encode_get_childspec_call, encode_which_children_call,
-    sup_local, sup_pid,
+    RpcEnvelope, encode_count_children_call, encode_delete_child_call, encode_get_childspec_call,
+    encode_restart_child_call, encode_terminate_child_call, encode_which_children_call, sup_local,
+    sup_pid,
 };
 use rizer_symbols::Pid;
 
@@ -190,4 +191,35 @@ fn count_children_envelope_is_clone() {
 fn get_childspec_envelope_is_clone() {
     let env: RpcEnvelope = encode_get_childspec_call(atom_term("sup"), atom_term("child"));
     let _clone = env.clone();
+}
+
+// ---------------------------------------------------------------------------
+// restart_child / terminate_child / delete_child (destructive verbs)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn restart_child_module_and_function() {
+    let env = encode_restart_child_call(atom_term("sup"), atom_term("child"));
+    assert_eq!(env.module.as_str(), "supervisor");
+    assert_eq!(env.function.as_str(), "restart_child");
+    assert_eq!(env.label, "supervisor:restart_child");
+    assert_eq!(extract_list_elements(&env.args).len(), 2);
+}
+
+#[test]
+fn terminate_child_module_and_function() {
+    let env = encode_terminate_child_call(atom_term("sup"), atom_term("child"));
+    assert_eq!(env.module.as_str(), "supervisor");
+    assert_eq!(env.function.as_str(), "terminate_child");
+    assert_eq!(env.label, "supervisor:terminate_child");
+    assert_eq!(extract_list_elements(&env.args).len(), 2);
+}
+
+#[test]
+fn delete_child_module_and_function() {
+    let env = encode_delete_child_call(atom_term("sup"), atom_term("child"));
+    assert_eq!(env.module.as_str(), "supervisor");
+    assert_eq!(env.function.as_str(), "delete_child");
+    assert_eq!(env.label, "supervisor:delete_child");
+    assert_eq!(extract_list_elements(&env.args).len(), 2);
 }

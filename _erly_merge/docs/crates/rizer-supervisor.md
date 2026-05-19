@@ -155,6 +155,51 @@ The decoder maps:
 OTP-26+ returns `ChildSpec` as a map; older peers may return the tuple
 form. Both pass through unchanged since the Term is opaque at v0.1.
 
+### Destructive verbs
+
+`restart_child/2`, `terminate_child/2`, and `delete_child/2` are
+mutating verbs. They land in this crate alongside the read-only
+queries per the canonical session decision (see
+`docs/process/wishlist-session-bootstrap.md`); future tier-based
+crate feature flags can carve out a read-only-by-construction
+subset if a consumer surfaces who needs that property.
+
+**`restart_child(SupRef, Id)` returns
+`Result<RestartChildOk, SupervisorError>`.** OTP returns
+`{ok, Pid}` or `{ok, Pid, Info}`; the typed result collapses both
+into `RestartChildOk { pid, info: Option<Term> }` where `info` is
+`Some` only for the 3-tuple form. Documented `{error, Reason}`
+outcomes (`running`, `restarting`, `not_found`, plus term-shaped
+start-link failures like `{already_started, Pid}`) surface via
+`SupervisorError::ChildMutationFailed { reason: ChildMutationReason }`.
+
+**`terminate_child(SupRef, Id)` returns
+`Result<(), SupervisorError>`.** OTP returns `ok` on success;
+typed reasons `not_found` and `simple_one_for_one` surface via
+`ChildMutationFailed`.
+
+**`delete_child(SupRef, Id)` returns
+`Result<(), SupervisorError>`.** OTP returns `ok` on success;
+typed reasons `running`, `restarting`, `not_found`, and
+`simple_one_for_one` surface via `ChildMutationFailed`.
+
+`ChildMutationReason::Other(Box<Term>)` is the forward-compatible
+catch-all (and is what `restart_child`'s arbitrary start-link
+failure terms route through). Unknown atoms in the failure
+position also route there rather than fabricating a typed reason
+-- consistent with the no-fabrication discipline.
+
+Encoders: `encode_restart_child_call(sup_ref, id) -> RpcEnvelope`,
+`encode_terminate_child_call(sup_ref, id) -> RpcEnvelope`,
+`encode_delete_child_call(sup_ref, id) -> RpcEnvelope`.
+
+Decoders: `parse_restart_child_reply(term, call) ->
+Result<RestartChildOk, SupervisorError>`,
+`parse_terminate_child_reply(term, call) ->
+Result<(), SupervisorError>`,
+`parse_delete_child_reply(term, call) ->
+Result<(), SupervisorError>`.
+
 ### Error type
 
 ```text
@@ -201,11 +246,14 @@ cannot fail.
   and the four live-only error variants live in
   `rizer-supervisor-live`. ADR 0017 split that surface out so the
   sans-io property is preserved by construction.
-- **Mutating supervisor operations.** `start_child/2`, `restart_child/2`,
-  `delete_child/2`, `terminate_child/2` are mutating operations. This
-  is a read-only query crate; mutations belong to a future
-  `rizer-supervisor-control` earned by a consumer profile that does
-  not yet exist.
+- **`supervisor:start_child/2`.** The remaining unimplemented mutating
+  verb. Takes a `ChildSpec` term that needs typed-decoder work shared
+  with `get_childspec`; deferred until a consumer profile drives that
+  type machinery (tool-builder test still passes -- a deployment
+  orchestrator wants this -- but it pulls in spec-decoding scope the
+  wishlist sweep is not addressing). `restart_child/2`,
+  `terminate_child/2`, and `delete_child/2` ship in this crate under
+  *Destructive verbs* below.
 - **Supervisor lifecycle.** `start_link/2,3`, `stop/1,3` are
   lifecycle operations, not queries.
 - **`check_childspecs/1,2`.** Static validation of child spec shapes

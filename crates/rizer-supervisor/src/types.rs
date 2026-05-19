@@ -111,3 +111,51 @@ pub struct ChildCounts {
     /// whether their process is alive.
     pub workers: u64,
 }
+
+// ---------------------------------------------------------------------------
+// Restart-child success
+// ---------------------------------------------------------------------------
+
+/// Typed result of a successful `supervisor:restart_child(SupRef, Id)`.
+///
+/// OTP returns `{ok, Pid}` for the 2-tuple form and `{ok, Pid, Info}`
+/// for the 3-tuple form (the `Info` carries the start-args extra value
+/// from the child spec). We collapse both into one struct with an
+/// `Option<Term>` info field.
+///
+/// Reference: `supervisor.erl::restart_child/2`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RestartChildOk {
+    /// The pid of the (re)started child.
+    pub pid: Pid,
+    /// Optional info term from the 3-tuple `{ok, Pid, Info}` form.
+    pub info: Option<Term>,
+}
+
+// ---------------------------------------------------------------------------
+// Child-mutation failure reasons
+// ---------------------------------------------------------------------------
+
+/// Documented `{error, Reason}` reasons returned by the three mutating
+/// `supervisor` BIFs (`restart_child/2`, `terminate_child/2`,
+/// `delete_child/2`). The union of all reasons each BIF can return per
+/// its spec; per-verb subsets are documented in the live methods.
+///
+/// `Other(Term)` carries any forward-compatible reason or a verb-specific
+/// term-shaped reason (e.g. `restart_child`'s start-link failure).
+#[derive(Debug, Clone, PartialEq)]
+pub enum ChildMutationReason {
+    /// Child is currently running (`restart_child`, `delete_child`).
+    Running,
+    /// Child is in the middle of a restart (`restart_child`, `delete_child`).
+    Restarting,
+    /// Child id not found in the supervisor's spec list.
+    NotFound,
+    /// Verb does not apply to `simple_one_for_one` supervisors
+    /// (`terminate_child`, `delete_child`).
+    SimpleOneForOne,
+    /// Forward-compatible / verb-specific reason. For `restart_child`
+    /// this carries arbitrary start-link error terms; for the other
+    /// two verbs this is an OTP extension we have not modelled yet.
+    Other(Box<Term>),
+}

@@ -81,6 +81,55 @@ pub fn encode_get_childspec_call(sup_ref: Term, id: Term) -> RpcEnvelope {
     }
 }
 
+/// Encode a `supervisor:restart_child(SupRef, Id)` envelope.
+///
+/// **Destructive.** Restarts a previously-stopped (or permanent-failed)
+/// child by id. Returns `{ok, Pid} | {ok, Pid, Info} | {error,
+/// running | restarting | not_found | term()}`. The `term()` arm
+/// carries an arbitrary start-link failure.
+///
+/// Reference: `lib/stdlib/src/supervisor.erl::restart_child/2`.
+pub fn encode_restart_child_call(sup_ref: Term, id: Term) -> RpcEnvelope {
+    RpcEnvelope {
+        module: known_atom("supervisor"),
+        function: known_atom("restart_child"),
+        args: list2(sup_ref, id),
+        label: "supervisor:restart_child",
+    }
+}
+
+/// Encode a `supervisor:terminate_child(SupRef, Id)` envelope.
+///
+/// **Destructive.** Terminates a running child by id. Returns
+/// `ok | {error, not_found | simple_one_for_one}`.
+///
+/// Reference: `lib/stdlib/src/supervisor.erl::terminate_child/2`.
+pub fn encode_terminate_child_call(sup_ref: Term, id: Term) -> RpcEnvelope {
+    RpcEnvelope {
+        module: known_atom("supervisor"),
+        function: known_atom("terminate_child"),
+        args: list2(sup_ref, id),
+        label: "supervisor:terminate_child",
+    }
+}
+
+/// Encode a `supervisor:delete_child(SupRef, Id)` envelope.
+///
+/// **Destructive.** Removes a child spec from the supervisor. The
+/// child must be stopped first via `terminate_child`. Returns
+/// `ok | {error, running | restarting | not_found |
+/// simple_one_for_one}`.
+///
+/// Reference: `lib/stdlib/src/supervisor.erl::delete_child/2`.
+pub fn encode_delete_child_call(sup_ref: Term, id: Term) -> RpcEnvelope {
+    RpcEnvelope {
+        module: known_atom("supervisor"),
+        function: known_atom("delete_child"),
+        args: list2(sup_ref, id),
+        label: "supervisor:delete_child",
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Ergonomic sup_ref helpers
 // ---------------------------------------------------------------------------

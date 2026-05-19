@@ -15,14 +15,18 @@
 use rizer_etf::Term;
 use rizer_otp_harness::mock::{atom, atom_term, proper_list};
 use rizer_supervisor::{
-    ChildCounts, ChildModules, ChildState, ChildType, SupervisorError, parse_count_children_reply,
-    parse_get_childspec_reply, parse_which_children_reply,
+    ChildCounts, ChildModules, ChildMutationReason, ChildState, ChildType, SupervisorError,
+    parse_count_children_reply, parse_delete_child_reply, parse_get_childspec_reply,
+    parse_restart_child_reply, parse_terminate_child_reply, parse_which_children_reply,
 };
 use rizer_symbols::Pid;
 
 const WHICH_CHILDREN: &str = "supervisor:which_children";
 const COUNT_CHILDREN: &str = "supervisor:count_children";
 const GET_CHILDSPEC: &str = "supervisor:get_childspec";
+const RESTART_CHILD: &str = "supervisor:restart_child";
+const TERMINATE_CHILD: &str = "supervisor:terminate_child";
+const DELETE_CHILD: &str = "supervisor:delete_child";
 
 fn make_pid() -> Pid {
     Pid::new(atom("nonode@nohost"), 0, 0, 1)
@@ -427,4 +431,155 @@ fn get_childspec_ok_map_spec_passes_through() {
     let reply = Term::Tuple(vec![atom_term("ok"), spec.clone()]);
     let result = parse_get_childspec_reply(reply, GET_CHILDSPEC).expect("get_childspec");
     assert_eq!(result, Some(spec));
+}
+
+// ===========================================================================
+// restart_child / terminate_child / delete_child (destructive verbs)
+// ===========================================================================
+
+fn fresh_pid() -> Pid {
+    Pid::new(atom("nonode@nohost"), 7, 0, 1)
+}
+
+#[test]
+fn restart_child_ok_two_tuple_returns_pid() {
+    let pid = fresh_pid();
+    let reply = Term::Tuple(vec![atom_term("ok"), Term::Pid(pid.clone())]);
+    let ok = parse_restart_child_reply(reply, RESTART_CHILD).expect("ok");
+    assert_eq!(ok.pid, pid);
+    assert_eq!(ok.info, None);
+}
+
+#[test]
+fn restart_child_ok_three_tuple_returns_pid_and_info() {
+    let pid = fresh_pid();
+    let info = atom_term("some_info");
+    let reply = Term::Tuple(vec![atom_term("ok"), Term::Pid(pid.clone()), info.clone()]);
+    let ok = parse_restart_child_reply(reply, RESTART_CHILD).expect("ok");
+    assert_eq!(ok.pid, pid);
+    assert_eq!(ok.info, Some(info));
+}
+
+#[test]
+fn restart_child_error_running_is_typed() {
+    let reply = Term::Tuple(vec![atom_term("error"), atom_term("running")]);
+    let err = parse_restart_child_reply(reply, RESTART_CHILD).expect_err("error");
+    match err {
+        SupervisorError::ChildMutationFailed { reason, .. } => {
+            assert!(matches!(reason, ChildMutationReason::Running));
+        }
+        other => panic!("expected ChildMutationFailed, got {other:?}"),
+    }
+}
+
+#[test]
+fn restart_child_error_not_found_is_typed() {
+    let reply = Term::Tuple(vec![atom_term("error"), atom_term("not_found")]);
+    let err = parse_restart_child_reply(reply, RESTART_CHILD).expect_err("error");
+    assert!(matches!(
+        err,
+        SupervisorError::ChildMutationFailed {
+            reason: ChildMutationReason::NotFound,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn restart_child_error_term_reason_is_other() {
+    // Start-link failure: {error, {already_started, Pid}}.
+    let payload = Term::Tuple(vec![atom_term("already_started"), Term::Pid(fresh_pid())]);
+    let reply = Term::Tuple(vec![atom_term("error"), payload]);
+    let err = parse_restart_child_reply(reply, RESTART_CHILD).expect_err("error");
+    match err {
+        SupervisorError::ChildMutationFailed { reason, .. } => {
+            assert!(matches!(reason, ChildMutationReason::Other(_)));
+        }
+        other => panic!("expected ChildMutationFailed::Other, got {other:?}"),
+    }
+}
+
+#[test]
+fn restart_child_non_pid_in_ok_is_unexpected() {
+    let reply = Term::Tuple(vec![atom_term("ok"), atom_term("not_a_pid")]);
+    let err = parse_restart_child_reply(reply, RESTART_CHILD).expect_err("not a pid");
+    assert!(matches!(err, SupervisorError::UnexpectedReply { .. }));
+}
+
+#[test]
+fn terminate_child_ok_atom_returns_unit() {
+    parse_terminate_child_reply(atom_term("ok"), TERMINATE_CHILD).expect("ok");
+}
+
+#[test]
+fn terminate_child_error_not_found() {
+    let reply = Term::Tuple(vec![atom_term("error"), atom_term("not_found")]);
+    let err = parse_terminate_child_reply(reply, TERMINATE_CHILD).expect_err("error");
+    assert!(matches!(
+        err,
+        SupervisorError::ChildMutationFailed {
+            reason: ChildMutationReason::NotFound,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn terminate_child_error_simple_one_for_one() {
+    let reply = Term::Tuple(vec![atom_term("error"), atom_term("simple_one_for_one")]);
+    let err = parse_terminate_child_reply(reply, TERMINATE_CHILD).expect_err("error");
+    assert!(matches!(
+        err,
+        SupervisorError::ChildMutationFailed {
+            reason: ChildMutationReason::SimpleOneForOne,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn delete_child_ok_atom_returns_unit() {
+    parse_delete_child_reply(atom_term("ok"), DELETE_CHILD).expect("ok");
+}
+
+#[test]
+fn delete_child_error_running() {
+    let reply = Term::Tuple(vec![atom_term("error"), atom_term("running")]);
+    let err = parse_delete_child_reply(reply, DELETE_CHILD).expect_err("error");
+    assert!(matches!(
+        err,
+        SupervisorError::ChildMutationFailed {
+            reason: ChildMutationReason::Running,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn delete_child_error_restarting() {
+    let reply = Term::Tuple(vec![atom_term("error"), atom_term("restarting")]);
+    let err = parse_delete_child_reply(reply, DELETE_CHILD).expect_err("error");
+    assert!(matches!(
+        err,
+        SupervisorError::ChildMutationFailed {
+            reason: ChildMutationReason::Restarting,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn delete_child_unknown_atom_routes_to_other() {
+    let reply = Term::Tuple(vec![atom_term("error"), atom_term("future_extension")]);
+    let err = parse_delete_child_reply(reply, DELETE_CHILD).expect_err("error");
+    match err {
+        SupervisorError::ChildMutationFailed {
+            reason: ChildMutationReason::Other(b),
+            ..
+        } => match b.as_ref() {
+            Term::Atom(a) => assert_eq!(a.as_str(), "future_extension"),
+            _ => panic!("expected atom in Other"),
+        },
+        other => panic!("expected Other, got {other:?}"),
+    }
 }
