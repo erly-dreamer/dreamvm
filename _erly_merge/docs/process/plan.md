@@ -34,44 +34,58 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**ADR-0022 / ADR-0024 `with_node` placement.** Promoted from
-*Open questions* now that `rizer-node` exists. The scope-doc
-declaration `impl Rpc { fn with_node(&Node, ...) }` cannot live
-as written (rizer-rpc layer 4 vs rizer-node layer 7).
-Three resolutions per ADR 0024: feature-gated dep, sibling
-`rizer-rpc-node` adapter crate at layer 7, or moving the entry
-point onto `Node` itself as `Node::start_rpc(spawn_negotiated)
--> (Rpc, Pid)`. Make the architectural call; once the rpc-side
-shape lands, the matching sweep across phase-9.5 `-live` crates
-(adding `XLive::with_node`) follows. The chunk-4 in-process TCP
-test harness gap (a `flush_peer_then_drain` helper for the
-10 #[ignore]d unit tests) is the secondary item for this slot,
-non-blocking since chunk-5 realotp tests cover the same surface
-against a real OTP peer.
+**`reply_gen_call` alias-path delivery bug** (scope doc Open
+Q 14). The post-Wave-4 audit surfaced this via three realotp
+tests: the inbound `'$gen_call'` envelope decode works
+end-to-end (request term arrives in the mailbox correctly),
+but the `DistMessage::AliasSend` reply emitted by
+`Node::reply_gen_call` does not reach the OTP-side
+`gen_server:call`, which times out. The bug blocks three
+v0.1 capabilities the scope doc claims work: inbound
+`gen_server:call`, `sys`-protocol round-trip via gen_call,
+and `process_info` responder.
+
+Reviewer's leading hypotheses: (a) `peek_or_synthetic_pid`
+returns a pid whose `creation` doesn't match what the peer
+expects for our node; (b) `DFLAG_ALTACT_SIG` may need to be
+in `DFlags::default()` for OTP 27+ to accept inbound
+`DOP_ALIAS_SEND`; (c) `DFLAG_ALIAS` negotiation symmetry
+issue. Three `#[ignore]`'d realotp tests
+(`inbound_gen_call_decode_and_reply`,
+`process_info_responder_supported_key`,
+`system_message_handler_get_state`) un-ignore once the
+fix lands.
+
+**ADR-0022 / ADR-0024 `with_node` placement** is the next-up
+item once the alias-reply bug is closed. The scope-doc
+declaration `impl Rpc { fn with_node(&Node, ...) }` cannot
+live as written (rizer-rpc layer 4 vs rizer-node layer 7);
+ADR 0024 names three resolutions (feature-gated dep, sibling
+`rizer-rpc-node` adapter crate, or `Node::start_rpc` on
+`Node` itself). Architectural decision, not implementation.
 
 ## Last completed
 
+**Post-Wave-4 audit pass.** ADR-0005 release-readiness walk
+performed (the audit should have run before the Status flip;
+caught up). Public surface drift caught and reconciled (the
+self-walk missed it; the dispatched fresh-eyes review caught
+four real items including a phantom `NodeConfig.tls` field,
+a phantom `EpmdRegistrationFailed` variant, the `BindFailed`
+field name, and fake dependencies in the front matter). DoD
+bullets reconciled honestly; Open questions 14-16 added with
+explicit triggers. The 10 chunk-4 `#[ignore]`'d in-process
+TCP unit tests deleted, superseded by realotp coverage; the
+realotp suite now runs live by default (8 originally passing
++ 2 new passing + 3 new `#[ignore]`'d for Open Q 14).
+thiserror `source` field detection added to
+`docs/upstream-footguns.md`. Five `#[doc(hidden)] pub` test
+seams documented with 1.0-sweep migration plan.
+
 **Wave 4: `rizer-node` Mode B + Mode C.** Five chunks across
-the full crate buildout. **Chunk 1**: type scaffold + identity
-allocation + named-process registry. **Chunk 2**: `Node::start`
-with listener bind + EPMD registration via
-`rizer_erldist_blocking::bind`, Mode B acceptor in `poll`,
-outbound `connect` / `disconnect`, peer registry. **Chunk 3**:
-mailbox manager + `Mailbox` handle, `Node::send` to all five
-target shapes, link / monitor / exit, `GenCallEnvelope::
-try_from_term` for both Mref and Alias wire shapes,
-`reply_gen_call`, `NodeReplyHandle` queue, `invoke_handler`
-catch_unwind primitive. **Chunk 4**: SPAWN_REQUEST / SPAWN_REPLY
-dispatch with handler panic semantics, Mode C global / net_kernel
-/ sys / process_info responders. **Chunk 5**: real-OTP
-integration tests via `OtpFixture` (eight passing tests covering
-Mode B / Mode C visibility, inbound + outbound RegSend,
-SPAWN_REQUEST refuse round-trip, NodeDown on fixture kill,
-link / monitor across nodes), plus the `NodeConfig.epmd` field
-threading. Status flipped to `ready (v0.1)`. 33 passing unit
-tests + 10 #[ignore]d unit tests (in-process TCP harness gap;
-chunk-5 realotp covers the same surface against real OTP) +
-8 ignored realotp tests (all pass when run with --ignored).
+the full crate buildout (scaffold + lifecycle + message-plane
++ handlers + realotp). Status flipped to `ready (v0.1)` with
+Open questions 14-16 documenting bounded gaps.
 
 
 ## Up next
