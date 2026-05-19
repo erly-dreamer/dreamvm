@@ -279,7 +279,7 @@ For deeper orientation (when designing or evaluating proposals):
    self-evident.
 6. `docs/by-design.md` for specific callouts.
 7. `docs/decisions/README.md` -> ADR index, then any ADRs
-   touching the area you are working on. ADRs 0001-0023 are the
+   touching the area you are working on. ADRs 0001-0024 are the
    current set; 0008 is the differential-testing / oracle
    discipline; 0009 amends ADR 0001's sibling clause to allow
    same-layer DAGs; 0010 amends ADR 0008 with the view-crate
@@ -304,7 +304,12 @@ For deeper orientation (when designing or evaluating proposals):
    from `rizer-node`); 0023 establishes the consumer-controlled
    deferred-reply pattern for `rizer-node`'s `SpawnHandler`
    (rizer-node owns no executor; consumers compose with whatever
-   runtime / thread pool they already use).
+   runtime / thread pool they already use); 0024 closes
+   ADR 0017's deferred multi-family question by establishing
+   `with_node(&Node)` as the canonical multi-family adapter-
+   sharing entry point on phase-9.5 `-live` wrappers, with
+   `connect` for standalone and `with_adapter` for non-default
+   transports (TLS, bespoke).
 8. `docs/design/00-overview.md` -> ecosystem vision, planned
    tiers; includes the future `erly-` / `rizer-` split
    direction (generic BEAM building blocks vs analysis-

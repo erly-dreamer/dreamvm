@@ -121,6 +121,15 @@ one that links the old.
   rizer-node owns no executor; the pattern mirrors the existing
   `reply_gen_call` shape. `SystemMessageHandler` / `GlobalHandler`
   stay synchronous (protocol-level reasons).
+- [0024](0024-with-node-as-multi-family-adapter-sharing.md) --
+  `with_node(&Node)` is the canonical multi-family adapter-
+  sharing entry point on phase-9.5 `-live` wrappers. Closes
+  ADR 0017's deferred question (lines 292-296). The three
+  entry points map to three consumer profiles: `connect` for
+  standalone Mode-A, `with_adapter` for non-default transports
+  (TLS, bespoke), `with_node` for Node-hosted multi-family use.
+  Implementation rides Wave 4 once `rizer-node` materialises
+  `Rpc::with_node` and the Node-side adapter-borrow primitive.
 
 ## Format
 
