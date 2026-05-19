@@ -136,7 +136,7 @@ pub enum MsaccThreadType {
 
 /// Microstate per `msacc:msacc_state/0` (lib/runtime_tools/
 /// src/msacc.erl line 138). Forward-compatible: unknown states
-/// are preserved as `Other(Atom)` rather than rejected.
+/// are preserved as `Unknown(Atom)` rather than rejected.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum MsaccState {
     Alloc,
