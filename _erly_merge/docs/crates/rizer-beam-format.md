@@ -64,9 +64,12 @@ reuses the same two-field guard as `ParsedBeam::parse` step 1.
   accepted as a fallback and decoded via `Atom::from_latin1`.
   If neither chunk is present, parsing fails -- atoms are
   mandatory in any real BEAM. `BeamError::AtomTableMissing`
-  surfaces it; payload-shape failures (truncation, invalid
-  UTF-8, atom too long) collapse to
-  `BeamError::AtomTableMalformed` without a source field.
+  surfaces it; structural failures (truncation, bad length
+  fields, bounds overflow) collapse to
+  `BeamError::AtomTableMalformed`. Atom-construction failures
+  (invalid UTF-8, name too long) surface as
+  `BeamError::BadAtomConstruction { chunk, source: AtomError }`
+  with a typed `AtomError` source from `rizer-symbols`.
 - **Mandatory chunk gate.** OTP declares `Code`, `ExpT`, `ImpT`,
   and `StrT` mandatory. Their absence is a typed error
   (`BeamError::MandatoryChunkMissing { id }`) so consumers do not
@@ -98,7 +101,7 @@ reuses the same two-field guard as `ParsedBeam::parse` step 1.
     `:elixir_erl` (version atom stored; currently `:elixir_v1`
     for all live Elixir releases; unrecognised version atoms fall
     through to `Other` for forward compatibility),
-    `Other { backend: String, data: Term }` for unknown backends,
+    `Other { backend: Atom, data: Term }` for unknown backends,
     `Encrypted { mode: String, payload: Vec<u8> }` for the
     encrypted form (1-byte zero marker, 1-byte mode-name length
     `N`, `N` raw UTF-8 bytes of the mode name, ciphertext), and
@@ -201,9 +204,12 @@ reuses the same two-field guard as `ParsedBeam::parse` step 1.
   and returns data rather than logging.
 - **DoS hardening.** Per stewardship trust model, this crate
   trusts user-supplied bytes from the user's own toolchain. We
-  cap chunk count and ETF nested-term depth to avoid stack
-  overflow on malformed input, but do not harden against
-  attacker-tuned inputs.
+  cap ETF nested-term depth (via `rizer-etf`) and LitT
+  decompression output (64 MiB hard cap) to avoid runaway
+  processing on malformed input, but do not harden against
+  attacker-tuned inputs. Chunk count is not capped: the chunk
+  walk is bounded by the declared form size, which is itself
+  validated against the buffer length.
 - **Structural decoders for `Type` and `Spec` chunks.** A
   different crate's domain. `rizer-spec` (phase 6) is the
   right home: it pulls the raw chunk bytes from this crate's

@@ -242,23 +242,32 @@ fn as_proper_list(term: &Term) -> Option<Vec<&Term>> {
 /// `STRING_EXT` (107) is decoded by `rizer-etf` into `Term::List` with
 /// `Term::SmallInteger` elements -- there is no `OtpString` variant.
 /// Returns `None` if the term does not decode as a valid UTF-8 string.
+///
+/// Out-of-range charlist elements (negative integers, `Term::Integer` values
+/// outside the valid Unicode scalar range, non-integer element types) cause the
+/// function to return `None`, which propagates as a typed `RelMalformed` error
+/// at the call site.  Silent truncation (accepting only 0-255 and dropping the
+/// rest) is not done -- a charlist that is too wide to represent as a Rust
+/// string is malformed input, not silently shorter input.
 pub(crate) fn parse_string_term(term: &Term) -> Option<String> {
     match term {
         // Proper charlist: list of SmallInteger / Integer values.
         // OTP's systools encodes .rel strings this way (STRING_EXT -> charlist).
+        // Term::Integer(i32) can represent any Unicode scalar; char::from_u32
+        // rejects values outside 0..=0x10FFFF and surrogate pairs.
         Term::List { elements, tail } => {
             if !matches!(tail.as_ref(), Term::Nil) {
                 return None;
             }
-            let bytes: Option<Vec<u8>> = elements
+            let chars: Option<String> = elements
                 .iter()
                 .map(|e| match e {
-                    Term::SmallInteger(b) => Some(*b),
-                    Term::Integer(i) if (0..=255).contains(i) => Some(*i as u8),
+                    Term::SmallInteger(b) => Some(char::from(*b)),
+                    Term::Integer(i) if *i >= 0 => char::from_u32(*i as u32),
                     _ => None,
                 })
                 .collect();
-            bytes.and_then(|b| String::from_utf8(b).ok())
+            chars
         }
         // Empty string.
         Term::Nil => Some(String::new()),

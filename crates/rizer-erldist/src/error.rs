@@ -202,6 +202,8 @@ pub enum IdentityKind {
     Pid,
     /// A `Reference` field.
     Reference,
+    /// An `Atom` field (e.g. a registered name in a control tuple).
+    Atom,
 }
 
 /// Which handshake stage was active when an authentication failure
@@ -335,6 +337,7 @@ impl fmt::Display for IdentityKind {
         match self {
             Self::Pid => write!(f, "Pid"),
             Self::Reference => write!(f, "Reference"),
+            Self::Atom => write!(f, "Atom"),
         }
     }
 }

@@ -2,8 +2,7 @@
 
 Status: ready
 Release: v0.1
-Layer: 5 (see xtask layer map; depends on `rizer-symbols`,
-`rizer-epmd`)
+Layer: 5 (see xtask layer map; depends on `rizer-epmd`)
 
 ## What this crate is
 
@@ -355,7 +354,7 @@ crate does not pick these up.
   `ERL_EPMD_ADDRESS`. Malformed values surface as
   `InvalidEnv` rather than silent fallback.
 - Layer 5 entry in `crates/xtask/src/main.rs::layer_map`
-  (depends on `rizer-symbols` and `rizer-epmd`). All five
+  (depends on `rizer-epmd`). All five
   gates green: `cargo build --workspace`, `cargo clippy
   --workspace --all-targets -- -D warnings`,
   `cargo test --workspace`, `cargo fmt --check --all`,

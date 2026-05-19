@@ -358,8 +358,9 @@ fn test_simple_litt_decodes_successfully() {
         Some(result) => {
             let literals = result.expect("LitT should decode successfully for test_simple.beam");
             // Each Term must be a well-formed variant. We assert by matching
-            // exhaustively so any future new variant we add to Term is caught
-            // here as a compile-time reminder to update the test.
+            // exhaustively. Note: `matches!()` is a runtime check -- if a new
+            // Term variant is added and not listed here, the assertion fails at
+            // runtime for any fixture that contains a literal of that variant.
             for (i, term) in literals.iter().enumerate() {
                 let is_well_formed = matches!(
                     term,

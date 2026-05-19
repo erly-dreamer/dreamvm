@@ -92,7 +92,7 @@ pub use walk::{decompress_if_gzip, from_tarball_bytes};
 /// ```
 pub fn from_rel_source_bytes(bytes: &[u8]) -> Result<RelSpec, ReleaseError> {
     let term = rizer_erl_term::parse_term(bytes).map_err(|e| ReleaseError::SourceParse {
-        detail: e.to_string(),
+        source: e,
     })?;
     from_rel_term(&term)
 }

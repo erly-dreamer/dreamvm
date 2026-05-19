@@ -339,6 +339,9 @@ impl DistListener {
                 HandshakeEvent::MissingMandatoryFlag { flag } => {
                     return Err(DistBlockingError::MissingMandatoryFlag { flag });
                 }
+                HandshakeEvent::UnsupportedVersion { peer_supports } => {
+                    return Err(DistBlockingError::PeerVersionTooOld { peer_supports });
+                }
                 // Other events (StatusAlive, EarlyStatus, etc.): loop.
                 _ => {}
             }
@@ -358,6 +361,18 @@ impl DistListener {
         frame_body: &[u8],
         status_bytes: &[u8],
     ) -> Result<DistConnection, DistBlockingError> {
+        // Reject legacy 'n' (OTP 22 and older) before touching any other frame
+        // fields. The AllowSimultaneous path bypasses the Handshake state machine,
+        // so version detection must be explicit here.
+        if frame_body.first().copied() == Some(b'n') {
+            let peer_supports = if frame_body.len() >= 3 {
+                Some(u16::from_be_bytes([frame_body[1], frame_body[2]]))
+            } else {
+                None
+            };
+            return Err(DistBlockingError::PeerVersionTooOld { peer_supports });
+        }
+
         // Send custom status.
         let status_frame = encode_status_frame(status_bytes);
         stream.write_all(&status_frame).map_err(|e| {

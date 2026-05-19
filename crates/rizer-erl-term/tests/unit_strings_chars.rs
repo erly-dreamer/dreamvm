@@ -203,3 +203,31 @@ fn char_literal_255() {
     // $\377 = 255
     assert_eq!(parse_term(b"$\\377."), Ok(Term::SmallInteger(255)));
 }
+
+// ---------------------------------------------------------------------------
+// Control character escapes: \^X
+// ---------------------------------------------------------------------------
+
+#[test]
+fn char_ctrl_a() {
+    // $\^A = 1
+    assert_eq!(parse_term(b"$\\^A."), Ok(Term::SmallInteger(1)));
+}
+
+#[test]
+fn char_ctrl_at() {
+    // $\^@ = 0
+    assert_eq!(parse_term(b"$\\^@."), Ok(Term::SmallInteger(0)));
+}
+
+#[test]
+fn char_ctrl_question_is_del() {
+    // $\^? = 127 (DEL) -- OTP erl_scan.erl::caret_char_code/1 special case
+    assert_eq!(parse_term(b"$\\^?."), Ok(Term::SmallInteger(127)));
+}
+
+#[test]
+fn string_ctrl_question_is_del() {
+    // "\^?" = [127] -- same OTP special case in string context
+    assert_eq!(parse_term(b"\"\\^?\"."), Ok(list_of_bytes(&[127u8])));
+}

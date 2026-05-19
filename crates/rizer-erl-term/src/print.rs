@@ -88,32 +88,37 @@ fn write_bigint(b: &BigInt, out: &mut String) {
         out.push('-');
     }
     // Reconstruct the decimal value from little-endian base-256 digits.
+    // u128 holds up to 2^128 - 1; the parser's i128 range covers magnitudes
+    // up to 2^127 (i128::MIN), so 17+ bytes is the true overflow threshold.
     let mut mag: u128 = 0;
     let mut shift = 0u32;
-    // For large bignums we do multi-precision arithmetic; for the test
-    // corpus all bignums are small enough to fit in u128.
     let mut overflowed = false;
     for (i, &d) in b.digits.iter().enumerate() {
-        let contribution = (d as u128).checked_shl(shift);
-        match contribution {
-            Some(v) => {
-                mag = mag.saturating_add(v);
-            }
+        if i >= 16 {
+            // 17th byte -> beyond u128 range.
+            overflowed = true;
+            break;
+        }
+        match (d as u128).checked_shl(shift) {
+            Some(contribution) => match mag.checked_add(contribution) {
+                Some(v) => mag = v,
+                None => {
+                    overflowed = true;
+                    break;
+                }
+            },
             None => {
                 overflowed = true;
                 break;
             }
         }
         shift += 8;
-        if i >= 15 {
-            // More than 16 bytes; beyond u128 range.
-            overflowed = true;
-            break;
-        }
     }
     if overflowed {
-        // Fallback: emit hex-encoded digits for very large bignums.
-        // This won't round-trip through the decimal parser but avoids panic.
+        // Fallback: emit hex-encoded digits for bignums beyond u128 range.
+        // These cannot round-trip through the decimal parser, but they are
+        // outside the i128 value space this crate models, so the fallback
+        // is acceptable (the BigInt was constructed externally).
         out.push_str("16#");
         for d in b.digits.iter().rev() {
             out.push_str(&format!("{d:02X}"));

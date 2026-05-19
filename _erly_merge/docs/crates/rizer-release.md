@@ -52,7 +52,7 @@ lib/<App>-<Vsn>/ebin/<App>.app
 lib/<App>-<Vsn>/ebin/<App>.appup           (optional)
 releases/<RelVsn>/<RelName>.rel
 releases/<RelVsn>/<RelName>.script         (optional)
-releases/<RelVsn>/<RelName>.boot           (optional)
+releases/<RelVsn>/start.boot               (optional)
 releases/<RelVsn>/relup                    (optional)
 releases/<RelVsn>/sys.config               (optional)
 releases/<RelVsn>/vm.args                  (optional)

@@ -791,7 +791,10 @@ fn parse_integer_value_i128(raw: &str, line: u32, col: u32) -> Result<i128, Pars
     let negative = raw.starts_with('-');
     let s = if negative { &raw[1..] } else { raw };
 
-    let abs: i128 = if let Some(hash_pos) = s.find('#') {
+    // Parse the magnitude as u128 so that i128::MIN's magnitude (2^127) is
+    // accepted before negation. Converting via i128 directly would reject
+    // any magnitude > i128::MAX (including i128::MIN's exact magnitude).
+    let abs: u128 = if let Some(hash_pos) = s.find('#') {
         // Base-prefixed integer: BASE#DIGITS
         let base_str = &s[..hash_pos];
         let digits_str = &s[hash_pos + 1..];
@@ -811,7 +814,7 @@ fn parse_integer_value_i128(raw: &str, line: u32, col: u32) -> Result<i128, Pars
                 },
             });
         }
-        i128::from_str_radix(digits_str, base).map_err(|_| ParseError {
+        u128::from_str_radix(digits_str, base).map_err(|_| ParseError {
             line,
             col,
             kind: ParseErrorKind::BadInteger {
@@ -819,7 +822,7 @@ fn parse_integer_value_i128(raw: &str, line: u32, col: u32) -> Result<i128, Pars
             },
         })?
     } else {
-        s.parse::<i128>().map_err(|_| ParseError {
+        s.parse::<u128>().map_err(|_| ParseError {
             line,
             col,
             kind: ParseErrorKind::BadInteger {
@@ -828,7 +831,38 @@ fn parse_integer_value_i128(raw: &str, line: u32, col: u32) -> Result<i128, Pars
         })?
     };
 
-    Ok(if negative { -abs } else { abs })
+    // Convert to i128, allowing i128::MIN (magnitude = 2^127) for negative values.
+    if negative {
+        // abs <= 2^127: negating gives values in [i128::MIN, 0].
+        // abs > 2^127: out of i128 range; surface as BadInteger.
+        i128::try_from(abs)
+            .ok()
+            .and_then(|v| v.checked_neg())
+            .or_else(|| {
+                // abs == 2^127 (i128::MIN's magnitude): try_from fails but
+                // i128::MIN is representable.
+                if abs == (i128::MAX as u128) + 1 {
+                    Some(i128::MIN)
+                } else {
+                    None
+                }
+            })
+            .ok_or_else(|| ParseError {
+                line,
+                col,
+                kind: ParseErrorKind::BadInteger {
+                    detail: format!("integer magnitude out of i128 range in '{raw}'"),
+                },
+            })
+    } else {
+        i128::try_from(abs).map_err(|_| ParseError {
+            line,
+            col,
+            kind: ParseErrorKind::BadInteger {
+                detail: format!("integer magnitude out of i128 range in '{raw}'"),
+            },
+        })
+    }
 }
 
 fn parse_integer_value_usize(raw: &str, line: u32, col: u32) -> Result<usize, ParseError> {
@@ -849,8 +883,9 @@ pub(crate) fn term_from_i128(value: i128) -> Term {
         Term::Integer(value as i32)
     } else {
         // BigInt: little-endian base-256 magnitude with sign.
+        // Use unsigned_abs() to handle i128::MIN without overflow.
         let (sign, magnitude) = if value < 0 {
-            (Sign::Negative, (-value) as u128)
+            (Sign::Negative, value.unsigned_abs())
         } else {
             (Sign::Positive, value as u128)
         };

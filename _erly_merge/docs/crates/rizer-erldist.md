@@ -892,6 +892,15 @@ bytes; no `unwrap` outside tests.
 - `RequiredFlagMissing { flag: DFlag }` -- the peer's
   flag set lacked a flag we require for the negotiated
   protocol.
+- `FrameTooLarge { len: usize }` -- the encoded message body
+  exceeded the 4-byte length-prefix capacity (`u32::MAX` bytes).
+  In practice unreachable with well-formed Erlang terms; kept as
+  a correctness bound on `Connection::send`.
+- `FrameLengthExceedsCap { declared: usize, cap: usize }` -- an
+  inbound frame declared a length exceeding the state machine's
+  internal cap (`MAX_FRAME_LEN`).  Fires in
+  `Connection::feed_bytes` before any allocation; protects
+  against runaway buffering on malformed input.
 - `UnknownStatus { bytes: Vec<u8> }` -- the peer's
   `recv_status` body was not one of the recognised status
   strings. The bytes are raw ASCII (not ETF), carried verbatim;

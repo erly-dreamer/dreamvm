@@ -619,8 +619,8 @@ fn extract_ref(term: &Term) -> Result<Ref, DistError> {
 fn extract_atom(term: &Term) -> Result<Atom, DistError> {
     match term {
         Term::Atom(a) => Ok(a.clone()),
-        _ => Err(DistError::BadFraming {
-            reason: "expected atom in control tuple field",
+        _ => Err(DistError::IdentityKindMismatch {
+            expected: IdentityKind::Atom,
         }),
     }
 }
@@ -1423,6 +1423,10 @@ fn monitor_target_to_term(target: MonitorTarget) -> Term {
 }
 
 /// Extract a `{Module, Function, Arity}` MFA tuple from a term.
+///
+/// Arity is typed as `u32`.  `encode_u64_as_term(arity as u64)` produces
+/// `BigInt` for values in `i32::MAX+1..=u32::MAX`, so this decoder handles
+/// that shape to keep encode/decode symmetric.
 fn extract_mfa(term: &Term) -> Result<(Atom, Atom, u32), DistError> {
     match term {
         Term::Tuple(elems) if elems.len() == 3 => {
@@ -1431,6 +1435,25 @@ fn extract_mfa(term: &Term) -> Result<(Atom, Atom, u32), DistError> {
             let arity = match &elems[2] {
                 Term::SmallInteger(v) => *v as u32,
                 Term::Integer(v) if *v >= 0 => *v as u32,
+                Term::BigInt(b) => {
+                    use rizer_etf::Sign;
+                    if b.sign == Sign::Negative {
+                        return Err(DistError::BadFraming {
+                            reason: "MFA arity is negative",
+                        });
+                    }
+                    // digits are little-endian base-256; u32 fits in 4 bytes.
+                    if b.digits.len() > 4 {
+                        return Err(DistError::BadFraming {
+                            reason: "MFA arity exceeds u32 range",
+                        });
+                    }
+                    let mut val: u32 = 0;
+                    for (i, &byte) in b.digits.iter().enumerate() {
+                        val |= (byte as u32) << (i * 8);
+                    }
+                    val
+                }
                 _ => {
                     return Err(DistError::BadFraming {
                         reason: "MFA arity is not a non-negative integer",

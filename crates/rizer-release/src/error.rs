@@ -39,11 +39,20 @@ pub enum ReleaseError {
         paths: Vec<String>,
     },
 
-    /// The `.rel` file's bytes could not be decoded as ETF.
-    #[error("ETF decode of .rel file failed: {detail}")]
-    RelEtfDecode {
-        /// Human-readable description of the ETF decode failure.
-        detail: String,
+    /// The `.rel` file's bytes could not be parsed as Erlang source text.
+    ///
+    /// OTP's `systools:make_tar/2,3` copies the `.rel` file verbatim into
+    /// the tarball as Erlang source text (a period-terminated term in
+    /// `file:consult/1` format), not as ETF.  This error surfaces when
+    /// `rizer_erl_term::parse_term` rejects the bytes.
+    ///
+    /// The typed [`rizer_erl_term::ParseError`] is preserved so callers can
+    /// inspect the source position (`line`, `col`) and failure kind without
+    /// string-parsing the message.
+    #[error("source-text parse of .rel file failed: {source}")]
+    RelSourceDecode {
+        /// The structured parse error, including source position.
+        source: rizer_erl_term::ParseError,
     },
 
     /// The `.rel` file's term shape did not match the documented form
@@ -124,11 +133,14 @@ pub enum ReleaseError {
     },
 
     /// `from_rel_source_bytes` failed at the rizer-erl-term layer (lex / parse
-    /// of the source-text input). The detail string carries the source position
-    /// and rizer-erl-term's diagnostic.
-    #[error("source-text parse error: {detail}")]
+    /// of the source-text input).
+    ///
+    /// The typed [`rizer_erl_term::ParseError`] is preserved so callers can
+    /// inspect the source position (`line`, `col`) and failure kind without
+    /// string-parsing the message.
+    #[error("source-text parse error: {source}")]
     SourceParse {
-        /// Human-readable message including line/column from rizer-erl-term.
-        detail: String,
+        /// The structured parse error, including source position and kind.
+        source: rizer_erl_term::ParseError,
     },
 }

@@ -129,8 +129,8 @@ pub enum DebugInfo {
     /// Backend we don't have a structural decoder for. Caller can
     /// introspect the raw `data` term.
     Other {
-        /// Backend module name.
-        backend: String,
+        /// Backend module name atom (e.g. `custom_backend`).
+        backend: Atom,
         /// Raw payload term.
         data: Term,
     },
@@ -259,9 +259,13 @@ const TAG_A: u8 = 2;
 ///
 /// Returns `(tag, value, next_pos)` on success, or `None` on:
 /// - Truncation (not enough bytes).
-/// - Negative-N form (bit 7 of a multi-byte first byte that would imply a
-///   signed value) -- line numbers are non-negative.
 /// - Values that don't fit in `u64` (huge-form requesting > 8 bytes).
+///
+/// Note: the general `encode/2` in `beam_asm.erl` supports negative integers
+/// (encoding them with a sign bit in the value bytes), but line tables use
+/// fname indices and line numbers, which are always non-negative. No sign-bit
+/// check is performed here; callers that need non-negative values validate
+/// after decoding (e.g. the `tag_a(0)` sentinel check in `decode_line`).
 ///
 /// Encoding forms (from `encode/2` in `beam_asm.erl`):
 ///
@@ -274,7 +278,6 @@ const TAG_A: u8 = 2;
 ///                first = ((Num-2) << 5) | tag | 0x18.  (bit3=1, bit4=1)
 ///                then Num bytes of big-endian unsigned value.
 /// Huge (Num > 8): first = 0xF8 | tag.  Reject.
-/// Negative:      (b & 0x08) != 0 and MSB of value byte is 1 -- Reject.
 /// ```
 fn decode_beam_tag_value(data: &[u8], pos: usize) -> Option<(u8, u64, usize)> {
     let b = *data.get(pos)?;
@@ -337,8 +340,8 @@ fn decode_beam_tag_value(data: &[u8], pos: usize) -> Option<(u8, u64, usize)> {
 /// `tag_a` tokens in the stream carry 1-based dict indices, so wire value 1
 /// corresponds to `files[0]` in the decoded table. The decoder subtracts 1
 /// when writing `LineEntry::file_index` so callers index `files` directly.
-/// Wire value 0 (the sentinel) stores as `u32::MAX`; it does not appear in
-/// correctly compiled BEAMs.
+/// Wire value 0 (the sentinel) is rejected as `BeamError::UnexpectedTermShape`;
+/// it does not appear in correctly compiled BEAMs.
 pub(crate) fn decode_line(data: &[u8]) -> Result<LineTable, BeamError> {
     // Minimum header: 5 × u32 = 20 bytes.
     if data.len() < 20 {
@@ -872,7 +875,7 @@ pub(crate) fn decode_dbgi(data: &[u8]) -> Result<DebugInfo, BeamError> {
                         Term::Atom(_) => {
                             // Unrecognised version atom -- forward-compat: treat as Other.
                             Ok(DebugInfo::Other {
-                                backend: backend_atom.as_str().to_string(),
+                                backend: backend_atom.clone(),
                                 data: data_term.clone(),
                             })
                         }
@@ -893,8 +896,8 @@ pub(crate) fn decode_dbgi(data: &[u8]) -> Result<DebugInfo, BeamError> {
                 }),
             }
         }
-        other => Ok(DebugInfo::Other {
-            backend: other.to_string(),
+        _other => Ok(DebugInfo::Other {
+            backend: backend_atom.clone(),
             data: data_term.clone(),
         }),
     }

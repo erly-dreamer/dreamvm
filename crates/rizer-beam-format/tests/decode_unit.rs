@@ -949,7 +949,7 @@ fn parse_dbgi_other_backend() {
 
     match result {
         Ok(DebugInfo::Other { backend, data: d }) => {
-            assert_eq!(backend, "custom_backend");
+            assert_eq!(backend.as_str(), "custom_backend");
             assert_eq!(d, data, "data term should round-trip");
         }
         other => panic!("expected DebugInfo::Other, got {other:?}"),

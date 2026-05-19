@@ -215,7 +215,7 @@ pub struct AtomCacheStats {
     /// Total inbound cache hits (body refs resolved to a known slot).
     pub inbound_hits: u64,
     /// Total inbound cache misses (body refs to an unknown slot; each
-    /// surfaces as [`AtomCacheError::UnknownIndex`]).
+    /// surfaces as [`AtomCacheError::UnknownCacheSlot`]).
     pub inbound_misses: u64,
     /// Total outbound cache hits (atoms reused from the outbound table).
     pub outbound_hits: u64,

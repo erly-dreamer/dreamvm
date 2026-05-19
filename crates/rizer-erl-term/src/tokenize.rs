@@ -584,7 +584,8 @@ impl Lexer {
             Some('\'') => Ok(b'\'' as u32),
             Some('"') => Ok(b'"' as u32),
             Some('^') => {
-                // Control character: \^X where X is '@'..='_' or 'a'..='z'
+                // Control character: \^X where X is '@'..='_', 'a'..='z', or '?'.
+                // OTP erl_scan.erl::caret_char_code/1 special case: '?' -> 0x7f (DEL).
                 match self.advance() {
                     None => Err(self.err_at(
                         line,
@@ -593,6 +594,7 @@ impl Lexer {
                             detail: "\\^ at end of input".to_string(),
                         },
                     )),
+                    Some('?') => Ok(0x7f), // DEL -- erl_scan.erl::caret_char_code($?) -> 16#7f
                     Some(c) if ('@'..='_').contains(&c) => Ok((c as u32) - ('@' as u32)),
                     Some(c) if c.is_ascii_lowercase() => Ok((c as u32) - ('a' as u32) + 1),
                     Some(c) => Err(self.err_at(

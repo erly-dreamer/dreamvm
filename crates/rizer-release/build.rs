@@ -37,98 +37,69 @@ fn main() {
 }
 
 // ---------------------------------------------------------------------------
-// ETF encoding helpers (minimal -- no external crate in build.rs)
+// Erlang source-text helpers
 // ---------------------------------------------------------------------------
 
-/// Encode a string as ETF `STRING_EXT` (107).
-fn etf_string(s: &str) -> Vec<u8> {
-    let bytes = s.as_bytes();
-    if s.is_empty() {
-        return vec![106]; // NIL_EXT
+/// Quote a string value for an Erlang term.
+///
+/// Double-quotes and backslashes inside the value are escaped.
+fn erlang_quote_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            other => out.push(other),
+        }
     }
-    assert!(bytes.len() <= 65535, "string too long for STRING_EXT");
-    let mut out = vec![107]; // STRING_EXT
-    let len = bytes.len() as u16;
-    out.extend_from_slice(&len.to_be_bytes());
-    out.extend_from_slice(bytes);
+    out.push('"');
     out
 }
 
-/// Encode an atom as ETF `SMALL_ATOM_UTF8_EXT` (119).
-fn etf_atom(s: &str) -> Vec<u8> {
-    let bytes = s.as_bytes();
-    assert!(bytes.len() <= 255, "atom too long");
-    let mut out = vec![119, bytes.len() as u8];
-    out.extend_from_slice(bytes);
-    out
-}
-
-/// Encode a small tuple (arity <= 255) as `SMALL_TUPLE_EXT` (104).
-fn etf_tuple(elements: Vec<Vec<u8>>) -> Vec<u8> {
-    assert!(elements.len() <= 255);
-    let mut out = vec![104, elements.len() as u8];
-    for e in elements {
-        out.extend(e);
-    }
-    out
-}
-
-/// Encode a proper list as `LIST_EXT` (108), or `NIL_EXT` (106) if empty.
-fn etf_list(elements: Vec<Vec<u8>>) -> Vec<u8> {
-    if elements.is_empty() {
-        return vec![106]; // NIL_EXT
-    }
-    let count = elements.len() as u32;
-    let mut out = vec![108]; // LIST_EXT
-    out.extend_from_slice(&count.to_be_bytes());
-    for e in elements {
-        out.extend(e);
-    }
-    out.push(106); // NIL tail
-    out
-}
-
-/// Prepend ETF version prefix byte (131).
-fn etf_with_prefix(body: Vec<u8>) -> Vec<u8> {
-    let mut out = vec![131];
-    out.extend(body);
-    out
-}
-
-/// Build ETF bytes for `{release, {Name, Vsn}, {erts, ErtsVsn}, Apps}`.
-fn build_rel_etf(
+/// Build Erlang source-text bytes for
+/// `{release, {Name, Vsn}, {erts, ErtsVsn}, Apps}.`
+///
+/// OTP's `systools:make_tar/2,3` copies the `.rel` file verbatim from disk
+/// into the tarball.  `.rel` files are Erlang source text (period-terminated
+/// term in `file:consult/1` format), not ETF.  Fixtures must match what real
+/// OTP tarballs contain.
+fn build_rel_source(
     name: &str,
     vsn: &str,
     erts_vsn: &str,
     apps: &[(&str, &str, Option<&str>, &[&str])],
 ) -> Vec<u8> {
-    let apps_list = etf_list(
-        apps.iter()
-            .map(|(app, app_vsn, start_type, inc_apps)| {
-                let name_t = etf_atom(app);
-                let vsn_t = etf_string(app_vsn);
-                match (start_type, inc_apps.is_empty()) {
-                    (None, true) => etf_tuple(vec![name_t, vsn_t]),
-                    (Some(t), true) => etf_tuple(vec![name_t, vsn_t, etf_atom(t)]),
-                    (None, false) => {
-                        let inc = etf_list(inc_apps.iter().map(|a| etf_atom(a)).collect());
-                        etf_tuple(vec![name_t, vsn_t, inc])
-                    }
-                    (Some(t), false) => {
-                        let inc = etf_list(inc_apps.iter().map(|a| etf_atom(a)).collect());
-                        etf_tuple(vec![name_t, vsn_t, etf_atom(t), inc])
-                    }
+    let mut out = String::new();
+
+    let apps_str: Vec<String> = apps
+        .iter()
+        .map(|(app, app_vsn, start_type, inc_apps)| {
+            let vsn_s = erlang_quote_string(app_vsn);
+            match (start_type, inc_apps.is_empty()) {
+                (None, true) => format!("{{{app}, {vsn_s}}}"),
+                (Some(t), true) => format!("{{{app}, {vsn_s}, {t}}}"),
+                (None, false) => {
+                    let incs = inc_apps.join(", ");
+                    format!("{{{app}, {vsn_s}, [{incs}]}}")
                 }
-            })
-            .collect(),
-    );
-    let body = etf_tuple(vec![
-        etf_atom("release"),
-        etf_tuple(vec![etf_string(name), etf_string(vsn)]),
-        etf_tuple(vec![etf_atom("erts"), etf_string(erts_vsn)]),
-        apps_list,
-    ]);
-    etf_with_prefix(body)
+                (Some(t), false) => {
+                    let incs = inc_apps.join(", ");
+                    format!("{{{app}, {vsn_s}, {t}, [{incs}]}}")
+                }
+            }
+        })
+        .collect();
+
+    let name_s = erlang_quote_string(name);
+    let vsn_s = erlang_quote_string(vsn);
+    let erts_vsn_s = erlang_quote_string(erts_vsn);
+    let apps_joined = apps_str.join(", ");
+
+    out.push_str(&format!(
+        "{{release, {{{name_s}, {vsn_s}}}, {{erts, {erts_vsn_s}}}, [{apps_joined}]}}.\n"
+    ));
+    out.into_bytes()
 }
 
 /// A stub BEAM file header (IFF "FOR1" container signature + minimal valid structure).

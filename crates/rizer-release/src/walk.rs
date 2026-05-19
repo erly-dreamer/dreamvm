@@ -24,7 +24,7 @@
 //! lib/<App>-<Vsn>/<other>                   -> extras (per app)
 //! releases/<RelVsn>/<Name>.rel              -> parsed .rel
 //! releases/<RelVsn>/<Name>.script           -> script_bytes
-//! releases/<RelVsn>/<Name>.boot             -> boot_bytes
+//! releases/<RelVsn>/start.boot              -> boot_bytes
 //! releases/<RelVsn>/relup                   -> relup_bytes
 //! releases/<RelVsn>/sys.config              -> sys_config_bytes
 //! releases/<RelVsn>/vm.args                 -> vm_args_bytes
@@ -37,7 +37,6 @@ use std::collections::BTreeMap;
 use std::io::Read;
 
 use flate2::read::GzDecoder;
-use rizer_etf::decode_with_prefix;
 use rizer_symbols::Atom;
 
 use crate::error::ReleaseError;
@@ -387,13 +386,19 @@ impl TarWalker {
         let (rel_path, rel_offset, rel_len) = &self.rel_candidates[0];
         let rel_bytes = slice_of(bytes, *rel_offset, *rel_len, rel_path.as_str())?;
 
-        // Decode the .rel file bytes as ETF.
-        let rel_term = decode_with_prefix(rel_bytes).map_err(|e| ReleaseError::RelEtfDecode {
-            detail: e.to_string(),
-        })?;
+        // Parse the .rel file as Erlang source text.
+        //
+        // OTP's systools:make_tar copies the .rel file verbatim from disk into
+        // the tarball.  .rel files on disk are Erlang source text in
+        // file:consult/1 format (a period-terminated term), not ETF.  See
+        // systools_make.erl:add_to_tar and systools_lib.erl:read_term_from_stream.
+        let rel_etf_term =
+            rizer_erl_term::parse_term(rel_bytes).map_err(|e| ReleaseError::RelSourceDecode {
+                source: e,
+            })?;
 
-        // Parse the .rel term.
-        let rel = from_rel_term(&rel_term)?;
+        // Parse the .rel term shape.
+        let rel = from_rel_term(&rel_etf_term)?;
 
         let vsn = self.rel_vsn.unwrap_or_else(|| rel.vsn.clone());
 

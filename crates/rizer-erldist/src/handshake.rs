@@ -342,9 +342,11 @@ impl Handshake {
     /// (`inet_tcp_dist`, `{packet, 2}`), [`Framing::Packet4`] for TLS
     /// dist (`inet_tls_dist`, `{packet, 4}`).
     ///
-    /// `peer_creation` is the creation value from EPMD's `PORT2_RESP`
-    /// (needed for bookkeeping in OTP 23+ per the scope doc; not used
-    /// in the wire bytes themselves).
+    /// `peer_creation` is accepted for API compatibility but carries no
+    /// information (see scope doc Open question 1: resolved as redundant;
+    /// the wire bytes the initiator sends do not include the peer's
+    /// creation, and `PORT2_RESP` has no creation field).  Pass `0`.
+    /// This parameter is removed in the next surface-shaping pass.
     ///
     /// Reference: `dist_util.erl` `send_name` and `dist.h`
     /// `DFLAG_DIST_DEFAULT`.

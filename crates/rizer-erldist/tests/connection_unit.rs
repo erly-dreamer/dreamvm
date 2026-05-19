@@ -3090,6 +3090,92 @@ fn spawn_reply_malformed_result_bad_frame() {
     assert!(conn.is_failed());
 }
 
+/// SpawnRequest with MFA arity > i32::MAX (BigInt wire encoding) must round-trip.
+///
+/// `encode_u64_as_term(arity as u64)` produces `Term::BigInt` for arity values
+/// in the range `i32::MAX+1..=u32::MAX`. The previous `extract_mfa` only
+/// handled `SmallInteger` and `Integer`, so a decode following an encode of
+/// such an arity would fail with `BadFraming`.
+#[test]
+fn spawn_request_mfa_bigint_arity_round_trips() {
+    let pid_from = make_pid("a@localhost", 1, 0, 1);
+    let pid_gl = make_pid("a@localhost", 2, 0, 1);
+    let ref_id = make_ref("a@localhost", 1, 99);
+    let module = make_atom("mymod");
+    let function = make_atom("myfun");
+    // An arity in the BigInt-encoded range (> i32::MAX).
+    let arity: u32 = 2_147_483_648; // i32::MAX + 1
+
+    let arg_list = Term::Nil;
+    let msg = DistMessage::SpawnRequest {
+        request_id: ref_id.clone(),
+        from: pid_from.clone(),
+        group_leader: pid_gl.clone(),
+        module: module.clone(),
+        function: function.clone(),
+        arity,
+        arg_list,
+        options: vec![],
+        trace_token: None,
+    };
+    let mut encoder = make_spawn_connection();
+    let frame = encoder.send(msg).expect("encode should succeed");
+
+    let mut decoder = make_spawn_connection();
+    let events = decoder.feed_bytes(&frame);
+
+    assert_eq!(events.len(), 1, "expected one event; got {events:?}");
+    match msg_of(&events[0]) {
+        DistMessage::SpawnRequest { arity: a, .. } => {
+            assert_eq!(*a, arity, "arity must survive BigInt round-trip");
+        }
+        other => panic!("expected SpawnRequest; got {other:?}"),
+    }
+}
+
+/// extract_atom returns IdentityKindMismatch (not BadFraming) when a control-tuple
+/// atom field holds a non-atom term, consistent with extract_pid and extract_ref.
+///
+/// SpawnRequest op 29 uses extract_atom for the module and function fields;
+/// passing a Pid in the module slot should produce IdentityKindMismatch { Atom }.
+#[test]
+fn spawn_request_non_atom_module_yields_identity_kind_mismatch() {
+    use rizer_erldist::IdentityKind;
+
+    let pid_from = make_pid("a@localhost", 1, 0, 1);
+    let pid_gl = make_pid("a@localhost", 2, 0, 1);
+    let ref_id = make_ref("a@localhost", 1, 77);
+    // Put a Pid where the module Atom should be.
+    let bad_module = Term::Pid(make_pid("a@localhost", 9, 0, 1));
+    let function = Term::Atom(make_atom("myfun"));
+    let mfa = Term::Tuple(vec![bad_module, function, Term::SmallInteger(0)]);
+    let opts = Term::Nil;
+    let arg_list = Term::Nil;
+    let ctrl = Term::Tuple(vec![
+        Term::SmallInteger(29),
+        Term::Reference(ref_id),
+        Term::Pid(pid_from),
+        Term::Pid(pid_gl),
+        mfa,
+        opts,
+    ]);
+    let frame = make_frame(&ctrl, Some(&arg_list));
+    let mut conn = make_spawn_connection();
+    let events = conn.feed_bytes(&frame);
+
+    assert_eq!(events.len(), 1, "expected one event; got {events:?}");
+    match &events[0] {
+        DistEvent::BadFrame {
+            source:
+                DistError::IdentityKindMismatch {
+                    expected: IdentityKind::Atom,
+                },
+        } => {}
+        other => panic!("expected BadFrame(IdentityKindMismatch {{ Atom }}); got {other:?}"),
+    }
+    assert!(conn.is_failed());
+}
+
 // ---------------------------------------------------------------------------
 // Concurrent in-flight RPC interleaving
 // ---------------------------------------------------------------------------

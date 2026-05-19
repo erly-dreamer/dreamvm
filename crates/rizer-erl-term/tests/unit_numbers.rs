@@ -1,6 +1,6 @@
 //! Unit tests for integer and float parsing: boundaries, bases, signs, bignums.
 
-use rizer_erl_term::{Term, parse_term};
+use rizer_erl_term::{Term, parse_term, print_term};
 use rizer_etf::Sign;
 
 // ---------------------------------------------------------------------------
@@ -129,6 +129,73 @@ fn integer_base36() {
 fn integer_negative_hex() {
     // -16#FF = -255
     assert_eq!(parse_term(b"-16#FF."), Ok(Term::Integer(-255)));
+}
+
+#[test]
+fn integer_negative_hex_i64_min_magnitude() {
+    // -16#8000000000000000 = -(2^63) = i64::MIN -- magnitude fits in i128.
+    let t = parse_term(b"-16#8000000000000000.").unwrap();
+    assert!(matches!(t, Term::BigInt(_)), "expected BigInt, got {t:?}");
+    if let Term::BigInt(b) = &t {
+        assert_eq!(b.sign, Sign::Negative);
+        // magnitude = 2^63: little-endian = [0,0,0,0,0,0,0,0x80]
+        assert_eq!(
+            b.digits,
+            vec![0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80]
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// i128 boundary round-trips (F-0001 regression)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn bigint_i128_min_round_trips() {
+    // i128::MIN = -2^127. print_term must emit decimal, not hex fallback.
+    // parse_term must accept the decimal magnitude (2^127) for a negative value.
+    let digits: Vec<u8> = {
+        let mut v = vec![0u8; 15];
+        v.push(0x80); // LE: 0x80 << 120 = 2^127
+        v
+    };
+    let term = Term::BigInt(rizer_etf::BigInt {
+        sign: Sign::Negative,
+        digits,
+    });
+    let printed = print_term(&term);
+    // Must NOT contain "16#" -- the hex fallback path is wrong for this case.
+    assert!(
+        !printed.contains("16#"),
+        "print_term emitted hex fallback for i128::MIN: {printed}"
+    );
+    // Must round-trip. parse_term expects a trailing period.
+    let with_period = format!("{printed}.");
+    let reparsed = parse_term(with_period.as_bytes()).expect("round-trip failed");
+    assert_eq!(reparsed, term, "round-trip mismatch: printed={printed}");
+}
+
+#[test]
+fn bigint_i128_max_round_trips() {
+    // i128::MAX = 2^127 - 1. Should already work but confirm.
+    // i128::MAX = 2^127 - 1: bytes 0..14 = 0xFF, byte 15 = 0x7F
+    let digits: Vec<u8> = {
+        let mut v = vec![0xFFu8; 15];
+        v.push(0x7F);
+        v
+    };
+    let term = Term::BigInt(rizer_etf::BigInt {
+        sign: Sign::Positive,
+        digits,
+    });
+    let printed = print_term(&term);
+    assert!(
+        !printed.contains("16#"),
+        "print_term emitted hex fallback for i128::MAX: {printed}"
+    );
+    let with_period = format!("{printed}.");
+    let reparsed = parse_term(with_period.as_bytes()).expect("round-trip failed");
+    assert_eq!(reparsed, term, "round-trip mismatch: printed={printed}");
 }
 
 // ---------------------------------------------------------------------------

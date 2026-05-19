@@ -17,13 +17,11 @@ pub enum DFlag {
     /// `dist.h`: `DFLAG_PUBLISHED = 0x01`
     Published,
 
-    /// Peer wants to use the atom-cache distribution header.
+    /// Internal-only flag related to hidden-node atom-cache state.
     ///
-    /// v0.1 does not set this flag in [`DFlags::default`]; per
-    /// `dist.h`'s `DFLAG_DIST_REJECTABLE` it is masked out of the
-    /// negotiated set via the `peer & local` AND, so a peer that sets
-    /// it sees the feature negotiated off and falls back to the
-    /// non-cached wire shape.
+    /// Not set in [`DFlags::default`] and not used in the negotiated
+    /// flag exchange.  Named here so that raw flag words from a peer
+    /// that sets this bit can be inspected by tool builders.
     ///
     /// `dist.h`: `DFLAG_HIDDEN_ATOM_CACHE = 0x40`
     HiddenAtomCache,
@@ -122,7 +120,8 @@ pub enum DFlag {
     Alias,
 
     /// Peer supports `SPAWN_REQUEST` / `SPAWN_REPLY` family (ops
-    /// 29-32). Out of scope for v0.1.
+    /// 29-32).  Set in [`DFlags::default`]; encode/decode shipped in
+    /// Wave 1.
     ///
     /// `dist.h`: `DFLAG_SPAWN = 0x1_0000_0000` (bit 32)
     Spawn,
