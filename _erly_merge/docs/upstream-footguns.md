@@ -541,6 +541,28 @@ lives in our code (or "N/A: documented only").
 - **Filed upstream?** No -- this is a general distributed-systems
   shape, not an OTP-specific bug.
 
+## Rust ecosystem libraries
+
+### `thiserror` treats any field literally named `source` as an error source
+
+- **Audit:** are you naming a `String` (or any non-`std::error::Error`) field
+  `source` in a `#[derive(Error)]` enum variant?
+- **What bit us:** `thiserror`'s `#[derive(Error)]` interprets a field named
+  `source` (no explicit `#[source]` attribute needed) as the error chain
+  source and emits `AsDynError::as_dyn_error(self.source)`. If the field type
+  is `String` (not `impl std::error::Error`), the impl fails to compile with
+  a confusing trait-bound error pointing at the derive macro, not the field.
+  Bit us in the chunk-1 `NodeError::HandshakeFailed` / `ConnectFailed`
+  variants when the scope doc declared `source: String` -- the implementer
+  worked around by renaming the field to `reason`, and the scope-doc
+  declarations had to follow. Same drift surfaced in `rizer-cover-live.md`'s
+  `InstrumentationFailed` variant during the post-Wave-4 sweep.
+- **Mitigation:** use `reason: String` (or similar) for descriptive-string
+  slots; reserve `source` for typed `impl Error` types where the error-chain
+  semantic is what you want. See `crates/rizer-node/src/error.rs` for the
+  pattern. Scope docs declaring `NodeError`-style variants should mirror
+  this naming convention.
+
 ## Conventions
 
 - Each entry is a level-3 heading under the relevant domain.
