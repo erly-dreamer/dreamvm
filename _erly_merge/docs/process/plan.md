@@ -42,10 +42,14 @@ outbound `connect` / `disconnect`, peer registry). 19 tests;
 gates green. Chunk 3 next: mailbox manager (subscribe + overflow
 policies), `send`, link / monitor / exit, `GenCallEnvelope`
 decoder + `reply_gen_call`, `NodeReplyHandle` queue. Chunks 4-5
-follow per task list. `Rpc::with_node` (the `rizer-rpc` Node-bound
-constructor per ADR 0022) lands in chunk 3 alongside the mailbox
-machinery it depends on; the ADR-0024 implementation sweep (adding
-`with_node` to all existing `-live` crates) follows post-Wave-4.
+follow per task list. The ADR-0022 / ADR-0024 `with_node`
+constructors are deferred to a post-Wave-4 sweep: rizer-rpc is
+layer 4 and rizer-node is layer 7, so the scope-doc declaration
+`impl Rpc { fn with_node(&Node, ...) }` cannot live as written.
+ADR 0024 contemplates three resolutions (feature-gated dep,
+sibling `rizer-rpc-node` crate, or moving the entry point to
+`rizer-node`); picking among them is a design decision, not a
+chunk-3 implementation. Captured in *Open questions*.
 
 ## Last completed
 
@@ -234,6 +238,22 @@ runs.
   non-deterministic oracle scenarios are a known deferred item.
   Detail in `docs/crates/rizer-erldist.md` Open Q8 and
   `crates/xtask/src/oracle/erldist_canon.rs`.
+- **ADR-0022 / ADR-0024 `with_node` placement.** The scope-doc
+  declaration `impl Rpc { fn with_node(&Node, ...) }` cannot
+  live as written: rizer-rpc is layer 4, rizer-node is layer 7,
+  and check-layers rejects the upward dep. ADR 0024 contemplates
+  three resolutions (feature-gated dep with `node` feature in
+  rizer-rpc; a sibling `rizer-rpc-node` adapter crate at layer 7;
+  or moving the entry point onto `Node` itself as
+  `Node::start_rpc(spawn_negotiated) -> (Rpc, Pid)`). Pick when
+  rizer-node chunks 3-5 land and the first node-bound consumer
+  surface materialises. Same architectural choice applies to the
+  family of `XLive::with_node` constructors across the
+  phase-9.5 `-live` crates that ADR 0024 contemplates -- the
+  resolution should be uniform across the family. The scope-doc
+  declarations in `rizer-rpc.md` and all `-live` crate scope
+  docs that name `with_node` are aspirational until this is
+  resolved.
 Crate-specific open questions live in the *Open questions*
 section of each crate's scope doc under `docs/crates/`. Pull
 the relevant scope doc when working on that crate; the
