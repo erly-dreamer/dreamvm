@@ -1,0 +1,201 @@
+# rizer-port-info-live
+
+Status: ready
+Release: v0.1
+Layer: 5 (depends on `rizer-port-info`, `rizer-symbols`, `rizer-etf`,
+`rizer-rpc`, `rizer-erldist`, `rizer-erldist-blocking`)
+Peer-OTP: 26.0+ (inherits from `rizer-port-info`)
+
+## What this crate is
+
+The live client half of the ADR-0017 pair for OTP's port inspection
+BIFs. Pairs with `rizer-port-info` (the sans-io codec, layer 4); this
+crate owns the connection-driving wrapper:
+
+- `PortInfoLive<A: Adapter>` -- a connection-owning client generic over
+  the `rizer-erldist::Adapter` trait (re-exported via
+  `rizer-erldist-blocking`).
+- `PortInfoLive::connect(local, peer, cookie, options)` -- standalone
+  Mode-A constructor per ADR 0022; opens its own
+  `rizer-erldist-blocking` connection and fabricates `LocalCaller`
+  identity.
+- `PortInfoLive::with_adapter(adapter, rpc, peer_info)` -- caller-built
+  adapter, fabricated identity. First-class entry point for TLS dist
+  and tests per ADR 0024.
+- Three typed methods: `ports`, `info`, `info_item`. Each encodes its
+  arguments via the sans-io sibling's encoder, drives the RPC round
+  trip, and decodes the reply via the sibling's decoder.
+- `PortInfoLiveError` -- wraps `PortInfoError` (the sans-io codec
+  error) via `#[from]` plus the live-only variants: `Connect`,
+  `Adapter`, `RpcTimeout`, `NodeDown`, `PortDead`.
+
+Per ADR 0017, the sans-io codec is `rizer-port-info`. Tool builders
+that want only the encoders / decoders without the I/O stack compose
+against that crate directly.
+
+Reference: `erts/preloaded/src/erlang.erl:5085-5087, 12248-12322` and
+`erts/doc/src/erlang_port_info.md`.
+
+## Entry points
+
+Per ADR 0024, three constructors serve three distinct consumer profiles:
+
+1. **`PortInfoLive::connect(local, peer, cookie, options)`** --
+   standalone Mode-A. Opens its own `rizer-erldist-blocking`
+   connection, fabricates `LocalCaller` identity, owns the adapter.
+   Simplest path; the right shape for one-shot tools and CLI
+   invocations.
+
+2. **`PortInfoLive::with_adapter(adapter, rpc, peer_info)`** --
+   caller-built adapter, fabricated identity. First-class entry point
+   for TLS dist (`rizer_erldist_tls_blocking::TlsDistConnection`) and
+   tests (`MockAdapter`). TLS does not live inside this crate; the
+   `Adapter` trait at the sans-io tier is the seam.
+
+3. **`PortInfoLive::with_node(&Node)`** -- Node-bound identity,
+   Node-owned adapter. Multiple `-live` clients from different BIF
+   families share one dist connection through the Node; identity is
+   real. // requires rizer-node; lands when first Node-hosted consumer
+   materialises per ADR 0022.
+
+## Scope
+
+This crate adds only the I/O drive loop on top of `rizer-port-info`.
+The BIF coverage, reply shapes, `Item` enum, error type rationale,
+performance budget, and design notes live in
+`docs/crates/rizer-port-info.md`; they are not duplicated here.
+
+What this crate adds:
+
+- `PortInfoLive<A>` and its three constructors.
+- `ports(&mut self) -> Result<Vec<Port>, PortInfoLiveError>`.
+- `info(&mut self, port: Port) -> Result<PortInfo, PortInfoLiveError>`
+  -- returns `PortInfoLiveError::PortDead { port }` (a typed variant)
+  when OTP returns `undefined`. The named-variant signal is appropriate
+  here because the caller asked for a full proplist and a dead port is
+  a non-trivial result that should not silently disappear into `None`.
+- `info_item(&mut self, port: Port, item: Item) -> Result<Option<PortInfoItem>, PortInfoLiveError>`
+  -- returns `Ok(None)` when the port is dead. The `None` shape is
+  natural here: the caller asked for one key's value, and the answer
+  (dead port, no value) is unambiguous from `None`.
+- `peer(&self) -> &PeerInfo` -- identity of the remote peer.
+- `close(self)` -- explicit drop for symmetry with `DistConnection`.
+- `PortInfoLiveError` with the full variant set.
+- Re-exports of the sans-io sibling's public surface so live-client
+  consumers do not need a second dep.
+
+**Cleanup story.** Port queries are read-only; no cleanup RPCs are
+issued. Drop closes the dist connection via `DistConnection`'s `Drop`.
+
+## Out of scope
+
+### Out of domain
+
+- **Async / tokio.** ADR 0002 deferral. The `Adapter` trait covers
+  both blocking and future async backends; this crate uses only the
+  blocking impl.
+- **Salsa.** ADR 0003.
+- **Multi-node fan-out.** One `PortInfoLive` per peer. Use
+  `rizer-cluster` for membership; instantiate one client per node.
+- **Embedded TLS.** A `TlsDistConnection` passed to `with_adapter`
+  provides TLS dist; TLS machinery does not live inside this crate.
+- **Cookie reading from disk.** The `cookie: &str` parameter of
+  `connect`; reading from disk is the consumer's job (or
+  `rizer-cookie`).
+- **Reconnection / backoff.** Same posture as
+  `rizer-erldist-blocking`.
+
+### Deferred (with engineering reason)
+
+- **`with_node` constructor.** Per ADR 0024 sequencing, `with_node`
+  lands in a sweep across all `-live` crates once Wave 4 ships
+  `rizer-node` with the adapter-borrow primitive. The scope doc section
+  above documents the constructor shape; implementation is blocked on
+  `rizer-node`'s buildout.
+
+## Definition of done for v0.1
+
+- [x] `PortInfoLive::connect` opens a dist connection and returns a
+  ready client.
+- [x] `PortInfoLive::with_adapter` accepts a caller-supplied adapter
+  for tests and non-default transports.
+- [x] `ports()` -- encodes, drives RPC, decodes port list.
+- [x] `info(port)` -- encodes, drives RPC, decodes proplist; returns
+  `PortDead` on `undefined`.
+- [x] `info_item(port, item)` -- encodes, drives RPC, decodes single
+  item; returns `Ok(None)` on `undefined`.
+- [x] `PortInfoLiveError` variants cover all live-drive-loop failure
+  modes and wrap `PortInfoError` via `#[from]`.
+- [x] `tests/lifecycle.rs` -- sequential calls, drop-no-envelope,
+  decode-error-recovery, send-failure, NodeDown-after-close,
+  PortDead / None signals.
+- [x] `tests/reply_unwrapping.rs` -- happy paths + malformed reply +
+  live-only error paths.
+- [x] `tests/realotp.rs` -- real-OTP round trip: `ports()` non-empty,
+  `info(port)` with matching id, `info_item(port, Id)` matching id.
+- [x] Layer 5 entry in `crates/xtask/src/main.rs::layer_map`.
+- [x] `just gate` passes.
+- [x] `cargo clippy -p rizer-port-info-live --all-targets -- -D warnings`
+  passes.
+- [x] This scope doc present, sections complete.
+
+## Trust model
+
+Same-access caveat. The remote node is one the consumer chose to connect
+to; authentication is at the dist layer. RPC replies are typed-error-
+mapped without panics. No defence against a hostile peer.
+
+## Performance budget
+
+**Workload.** Same as the codec: one `ports()` call plus O(N) `info` or
+`info_item` calls. N is typically tens to low hundreds per query cycle.
+
+**Budget.** Each call owns exactly one RPC round trip. The default
+timeout is 5s (`DEFAULT_RPC_TIMEOUT`). No per-query connection overhead
+after the initial handshake.
+
+**Benchmarks.** Deferred-with-trigger per ADR 0015.
+
+## Test strategy
+
+Per ADR 0017, the live crate owns:
+
+- `tests/lifecycle.rs` -- drive-loop invariants: reentrant-in-sequence,
+  drop-sends-no-envelope, decode-error-recovery, send-failure,
+  channel-close-surfaces-as-NodeDown, PortDead / None signals for info
+  and info_item.
+- `tests/reply_unwrapping.rs` -- per-BIF happy paths through the drive
+  loop; malformed reply surfaces as `Codec(_)`; live-only variants
+  (`Adapter`, `NodeDown`, `PortDead`).
+- `tests/realotp.rs` -- real-OTP integration test. Self-skips when
+  `erl`/`epmd` absent. Asserts `ports()` non-empty, `info(port).id`
+  matches `port.id()`, `info_item(port, Item::Id)` matches. No oracle
+  file (per ADR 0016: adapter-crate oracle-inheritance criterion).
+
+## Runtime stance
+
+I/O-allowed at this layer; `std::net` only (no tokio, no async-std).
+Blocking reads via `rizer-erldist-blocking::DistConnection`. The 5s
+RPC timeout uses `Instant` + `Duration::saturating_duration_since`; no
+thread parking or OS timers.
+
+## Open questions
+
+None at v0.1.
+
+## Notes on design choices
+
+**`PortDead` as a named variant for `info`, `None` for `info_item`.**
+The two methods handle the dead-port signal differently by design. For
+`info(port)`, the caller asked for a full `PortInfo` and a dead port
+cannot be silently folded into a default struct -- the calling code
+would likely log, skip, or alert differently on a dead port vs a live
+one with empty fields. A named `PortDead { port }` variant makes the
+dead-port path unambiguous and the port identity available for
+diagnostics. For `info_item(port, item)`, the caller asked for one
+key's value and `None` is the natural answer -- "this port has no value
+for this key because it is dead" vs "this port has a value" is a clean
+binary. The distinction is deliberate; it mirrors the ergonomic
+difference between querying a full object (where absence is a
+meaningful state) and querying a single attribute (where absence is
+a natural `Option`).

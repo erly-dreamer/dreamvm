@@ -83,6 +83,8 @@ members = [
     "crates/rizer-cprof-live",
     "crates/rizer-eprof-live",
     "crates/rizer-fprof-live",
+    "crates/rizer-port-info",
+    "crates/rizer-port-info-live",
     "crates/rizer-process-info",
     "crates/rizer-process-info-live",
     "crates/rizer-system-info",
