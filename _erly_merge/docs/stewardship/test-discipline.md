@@ -372,6 +372,28 @@ code_server's hand-rolled receive loop), and several `EprofScope::All`
 tests (the variant literally encodes empty rootset, traces zero
 processes). Each was passing for the wrong reason under the gate.
 
+**Diagnostic comments on `#[ignore]` need a standalone
+reproduction.** Twice now an `#[ignore = "OTP X hangs because
+Y"]` comment has been recorded as authoritative without
+independent verification, and twice the named mechanism turned
+out to be wrong. The `process_info_responder_supported_key`
+case attributed a flake to "rex `features_request` prelude"
+when the actual cause was OTP 25+ routing `rpc:call` through
+`spawn_request` rather than rex. The eprof/fprof
+`io:format`-dual-write-blocks-on-`-noshell` case attributed
+the hang to user_drv blocking when the actual cause was
+rizer-side: bare `Rpc::call` plants a synthesised pid in the
+Gleader slot and never replies to `MONITOR_P` against it, so
+OTP's `io.erl:1667-1685` execute_request -- which monitors
+the group_leader before sending the io_request -- blocks
+forever waiting for a `DOWN` that never fires. **When writing
+an `#[ignore]` reason that asserts a mechanism, reproduce it
+standalone first.** A minimal erl/escript script that
+triggers the same hang outside rizer's call path is the bar.
+"It hangs when called from rizer" is a symptom, not a
+mechanism; the diagnosis that lands in the gate must survive
+divorced from rizer's specific call shape.
+
 ## Slow tests are slow code
 
 Tests are not allowed to be slow. If a test is slow, the
