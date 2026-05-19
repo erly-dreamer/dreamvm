@@ -34,165 +34,69 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Pre-Wave-5 cleanup chunk.** A cluster of focused work that
-should land before `rizer-cover-live`. Each item is small and
-independent; sequence in whatever order works:
-
-- **`rpc:block_call` reachability on `dispatch_rex`.**
-  `try_decode_rpc_call` in rizer-node matches only the
-  `{call, M, F, A, GL}` shape; `rpc:block_call/5` sends
-  `{block_call, M, F, A, GL}` via the same `gen_server:call`
-  to rex (`rpc.erl:201, 531-535, 565-575`) and is silently
-  dropped today. One extra atom-match in the decoder; one
-  realotp test exercising the path; doc the reachability in
-  the responder section.
-- **Wishlist follow-up cleanups (1-4 from *Up next*).**
-  Realotp tests for the destructive verbs in `rizer-sys-live`
-  + `rizer-supervisor-live`; chained-`compile_and_load`
-  self-test in `rizer-otp-harness`; `rizer-eprof-live` ->
-  `rizer-file` dep migration (deletes a duplicate
-  `file:read_file/1` decoder); `LocalCaller` construction
-  alignment in `OtpFixture::compile_and_load`. Each is one
-  file's worth of churn; bundle or sequence as suits.
-- **Sibling-flake `try_with_retry` adoption (opportunistic).**
-  Per the design-note finding, no new helper -- use
-  `try_with_retry` directly. Wrap
-  `link_across_nodes_delivers_exit` and
-  `trap_exit_delivers_exit_event` (rizer-node) and any
-  flaking tests in `rizer-trace-live` when the next flake
-  signature confirms parallel-load timing, not a real bug.
-  Stewardship-doc paragraph in
-  `docs/stewardship/test-discipline.md` captures the
-  pattern.
-
-After this chunk: Wave 5 (`rizer-cover-live`).
+**Wave 5: `rizer-cover-live` capstone.** Foundation is
+clean: Waves 1-4 done, pre-Wave-5 cleanup chunk done.
+`rizer-cover-live` composes the existing `rizer-cover`
+codec with `rizer-rpc` (BIF calls), `rizer-erl-rewrite`
+(form-patch path), `rizer-anchor` (cleanup-on-disconnect),
+`rizer-dist-pool` + `rizer-cluster-fanout` (fleet-wide
+surveys), and a widened `rizer-cluster`. Single-crate
+lifecycle-oriented; ADR 0017's sans-io / `-live` split
+does not apply (codec lives in `rizer-cover`). Cross-wave
+first steps (workspace `Cargo.toml` additions, xtask
+`layer_map`, `rizer-companion-beams` crate scaffold,
+oracle probes, harness extensions, multi-OTP CI matrix)
+are detailed in `docs/design/02-roadmap.md` "First steps."
 
 ## Last completed
 
-**rizer-node Open Q research + synthesis pass.** Walked the
-nineteen Open Qs in `rizer-node.md` against OTP 28 source.
-Pruned six resolved entries (Q4 SpawnHandler, Q7 MailboxConfig,
-Q8 overflow diagnostics, Q11 strict init_connect_ack moved to
-*Notes on design choices* with the verifying OTP cites, Q14
-alias-reply bug whose bit-pattern detail lives in
-`docs/upstream-footguns.md`, Q17 RemoteName-over-inbound which
-turned out not to be a bug -- regression test
-`outbound_reg_send_over_inbound_connection` shipped). Q5
-**rewritten from scratch**: the premise "expose the dist
-controller pid" was wrong -- OTP's controller is a `port()`,
-not a pid, not addressable from the peer side. Q6 (simultaneous
-connect) discovered to be a **real bug** rather than just an
-Open Q -- promoted to *Now* as a concrete chunk. Q18
-(`process_info` via `spawn_request`) sharpened: the previous
-framing of "small built-in pre-recognizer + reply via spawn
-machinery" was wrong about the wire mechanism -- `erpc:call`
-reads the value out of a monitor `DOWN` reason via
-`{Ref, return, Value}`, not a value-bearing `spawn_reply`, so
-the hook crosses into the monitor / link signal layer. Other
-Qs (Q1, Q3, Q9, Q10, Q12, Q13) tightened with concrete OTP
-cites and engineering-bounded triggers. One scope-doc
-correction landed alongside: the `process_info` responder
-reachability caveat now covers `rpc:block_call` too (still
-silently dropped today; promoted to *Now*).
+**Pre-Wave-5 cleanup chunk.** Six landed pieces:
 
-**Realotp test residuals (post-Wave-4 cleanups).** Both
-post-Wave-4 audit follow-ups closed:
+- **Q5 OTP-correct simultaneous-connect tiebreak.** v0.1's
+  "second arrival displaces first" was strictly wrong; the
+  fix wires up the `AcceptDecision` predicate on the
+  listener with OTP's lexicographic atom-comparison rule
+  (`net_kernel.erl:1500-1542`, `dist_util.erl:336/341`).
+  Pending outbounds tracked in an `Arc<Mutex<HashSet>>`
+  populated by `connect` / `connect_at_addr` via RAII.
+  Three unit tests in `rizer-node/tests/unit.rs` exercise
+  the predicate end-to-end against an in-process initiator
+  via `#[doc(hidden)] pub _test_mark_outbound_pending`.
+- **`rpc:block_call` reachability.** `dispatch_rex` now
+  recognises both `{call, ...}` and `{block_call, ...}`
+  request shapes -- the peer-side spawn-a-worker vs
+  run-on-the-rex-loop distinction is invisible to a
+  responder. Realotp test
+  (`block_call_reaches_process_info_responder`) exercises
+  the path via `rpc:block_call(OurNode, erlang,
+  process_info, ...)`.
+- **Sibling-flake `try_with_retry` adoption.** Wrapped
+  `link_across_nodes_delivers_exit` and
+  `trap_exit_delivers_exit_event` in the stewardship-
+  documented pattern. Soak-verified stable across 5
+  sequential full-crate runs.
+- **`wait_for_registered_name` LocalCaller alignment.** The
+  harness helper switched from `LocalCaller::try_from_raw`
+  to the canonical `try_from(&HandshakeIdentity)` per
+  ADR 0022. Same value, consistent path.
+- **Open Q research + synthesis (preceding session).**
+  Pruned six resolved entries; rewrote Q5 (was wrong on
+  port-vs-pid premise); sharpened six others with concrete
+  OTP-28 cites; promoted Q6 to a real chunk (now landed).
 
-- `process_info_responder_supported_key` re-enabled. The
-  test's `#[ignore]` comment misattributed the blocker (claimed
-  rex `features_request` prelude); the actual root cause is
-  that modern OTP `rpc:call` delegates to `erpc:call` which
-  uses `spawn_request`, not rex -- the rex responder is
-  unreachable via `rpc:call` on OTP 25+. Rewrote the fixture
-  script to use `gen_server:call({rex, OurNode}, {call, M, F,
-  A, GL})` directly, which is the wire shape `dispatch_rex`
-  expects; passed inline as a spawn arg to avoid depending on
-  outbound REG_SEND. Scope-doc reachability claim
-  (`docs/crates/rizer-node.md` *process_info responder
-  semantics*) trimmed to match reality. Two new Open Qs in
-  rizer-node.md: `Node::send(RemoteName)` apparently fails
-  over peer-initiated (inbound) connections (surfaced during
-  the test rewrite, not diagnosed); responder reachability
-  via `spawn_request`/`SpawnHandler` for modern-rpc clients
-  is deferred.
-- `mailbox_exit_noconnection_on_fixture_kill` no longer flakes
-  under workspace-parallel load. Wrapped the entire set-up +
-  observe sequence in `try_with_retry` with a retry-any-error
-  classifier and three attempts. Verified stable across ten
-  full-crate runs (was flaking ~1 in 8 before).
-
-**ADR 0025: `with_node` placement resolved.** The deferred
-implementation question from ADR 0024 closes with option 3
-(Node owns the entry points). `Rpc::with_node(&Node, ...)`
-and the 15 anticipated `XLive::with_node(&Node, ...)`
-constructors are rewritten across all 22 affected scope docs
-as `Node::start_rpc` / `Node::start_X_live` -- methods on
-`rizer-node` (layer 7) that take a downward dep on each
-client crate. Option 1 (feature-gated dep) was dead on
-arrival: Cargo cycle (`rizer-node` already deps `rizer-rpc`)
-plus layer-rule violation regardless of feature gating.
-Option 2 (sibling `rizer-X-live-node` adapter crate per
-family) was rejected under the CLAUDE.md shapeless-new-crates
-non-goal -- ~16 thin single-file constructor-shim crates with
-no independent responsibility, no oracle, no consumer profile
-distinct from the underlying `-live` crate. ADR 0025 carries
-the decision and rationale; the scope-doc sweep updated 22
-files (rizer-rpc.md, rizer-node.md, 20 -live scope docs
-including the four not-yet-landed ones). No code change yet;
-the actual `Node::start_X` surface lands when the first
-Node-hosted consumer (the rizer-tools project's multi-family
-RPC wishlist entry) asks for it.
-
-**Post-Wave-4 bug fix + audit pass.** The
-`reply_gen_call` alias-path delivery bug (scope-doc Open
-Q 14) is closed: `rizer-symbols::Ref::new` stripped trailing
-zero ids, corrupting OTP's 5-word alias-pid-refs (where
-`refn[3] | (refn[4] << 32)` encodes the alias-owner pid as a
-64-bit value, with `refn[4] = 0` for small pids). OTP's
-`erts_pid_ref_lookup` rejects refs whose `len !=
-ERTS_PID_REF_NUMBERS` (5 on 64-bit); the message dropped
-silently. Fix: preserve `ids.len()` exactly. Also found and
-fixed during the investigation: `classify_system_message`
-only matched tuple-shaped requests but `sys.erl`'s bare-atom
-shapes (get_state, get_status, resume, suspend) didn't
-route; `wait_for_registered_name(_, Duration::from_millis(0))`
-always returns false (latent harness bug, partial fix
-applied). 11 realotp tests pass live by default; 1 ignored
-(process_info / rex features_request gap); 1 known flake.
-
-The audit pass that preceded the bug fix walked the ADR-0005
-release-readiness checklist (which had been skipped before
-the Status flip), caught Public surface drift the self-walk
-missed (the dispatched fresh-eyes review found a phantom
-`NodeConfig.tls` field, a phantom `EpmdRegistrationFailed`
-variant, the `BindFailed` field name, and fake dependencies),
-reconciled DoD bullets honestly, added Open questions 14-16
-with explicit triggers, deleted 10 chunk-4 in-process TCP
-unit tests superseded by realotp coverage, dropped `#[ignore]`
-from the realotp suite, and added a `thiserror` `source`
-field-detection entry to `docs/upstream-footguns.md`.
-
-**Wave 4: `rizer-node` Mode B + Mode C.** Five chunks across
-the full crate buildout (scaffold + lifecycle + message-plane
-+ handlers + realotp). Status flipped to `ready (v0.1)` with
-Open questions 14-16 documenting bounded gaps.
-
+The four wishlist follow-up items in the previous *Now*
+turned out to be already shipped in earlier chunks
+(sys-live / supervisor-live destructive realotp tests;
+chained-`compile_and_load` self-test; eprof-live ->
+rizer-file dep migration). Verified by inspecting the
+shipping code and re-running the test suites. Only the
+`wait_for_registered_name` alignment was actually new
+work.
 
 ## Up next
 
-### Foundation buildout, Wave 5
-
-Waves 1-4 done. Remaining capstone is `rizer-cover-live` plus
-the wishlist-sweep follow-ups that benefit from rizer-node now
-existing as a consumer.
-
-**Deferred wishlist-sweep follow-ups.** Trivially-actionable
-items (sys/supervisor destructive realotp tests, chained
-`compile_and_load` self-test, eprof-live -> rizer-file dep
-migration, `LocalCaller` alignment in
-`OtpFixture::compile_and_load`) are bundled into the
-pre-Wave-5 cleanup chunk in *Now*. Two items remain genuinely
-deferred:
+**Genuinely deferred wishlist follow-ups.** Two items earn
+their own consumer-driven triggers:
 
 - **Anchor-backed safe-destructive-verb wrapper.** The
   destructive verbs (`suspend`, `terminate_child`, `purge`)
@@ -215,19 +119,13 @@ The process_info case showed how a confident `#[ignore]`
 comment can be load-bearing-wrong. Reverify against OTP 28
 before 1.0; small soak chunk.
 
-**Wave 5: Live-coverage capstone.** `rizer-cover-live` composes
-all prior waves: existing `rizer-cover` codec plus `rizer-rpc`
-(BIF calls), `rizer-erl-rewrite` (form-patch path),
-`rizer-anchor` (cleanup-on-disconnect), `rizer-dist-pool` +
-`rizer-cluster-fanout` (fleet-wide surveys), widened `rizer-
-cluster`. Single-crate lifecycle-oriented; ADR 0017's sans-io /
-`-live` split does not apply (codec lives in `rizer-cover`).
-
-Cross-wave first steps (workspace `Cargo.toml` additions, xtask
-`layer_map`, `rizer-companion-beams` crate scaffold with the
-`gen-companion-beams` / `check-companion-beams` xtask targets,
-oracle probes, harness extensions, multi-OTP CI matrix)
-detailed in `docs/design/02-roadmap.md` "First steps" section.
+**Opportunistic `try_with_retry` adoption.**
+`outbound_reg_send_delivers_to_otp` (rizer-node) flaked once
+during the sibling-flake soak with the same fixture-with-
+observation signature. Wrap with the stewardship-documented
+pattern the next time the flake reappears; don't wrap
+pre-emptively. Trace-live realotp has a known parallel-load
+flake too.
 
 ### Other active threads (parked behind the buildout)
 
