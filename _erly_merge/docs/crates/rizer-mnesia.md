@@ -212,8 +212,9 @@ pub struct IndexSpec {
     /// 1-based attribute position (or attribute name in newer
     /// OTP) that the index covers.
     pub attribute: rizer_etf::Term,
-    /// Index type. Modern OTP records `bag` or `ordered`; older
-    /// OTP recorded just the position.
+    /// Index type. Modern OTP records `bag` or `ordered`; for
+    /// bare-term (older OTP) index entries, `kind` is set to the
+    /// atom `undefined` and the position lives in `attribute`.
     pub kind: rizer_etf::Term,
 }
 
@@ -678,9 +679,9 @@ missing file is interpreted as "no pending replay ops".
     declaring two tables (one `ram_copies`, one
     `disc_copies`), no actual data files for either (covers
     the "no DCD" disc_copies edge case).
-  - **disc-copies-typical/**: a `disc_copies` table with ~30
-    writes, ~5 deletes, and one update_counter in the DCL,
-    on top of a DCD with ~50 records.
+  - **disc-copies-typical/**: a `disc_copies` table with ~10
+    writes and ~1 delete in the DCL, on top of a DCD with
+    ~50 records.
   - **disc-only-typical/**: a `disc_only_copies` table with
     ~30 entries.
   - **bag-typical/**: a `disc_copies` bag-typed table with
