@@ -979,9 +979,9 @@ pub enum NodeError {
     NameAlreadyRegistered { name: Atom, current: Pid },
     NameNotRegistered { name: Atom },
     PeerNotConnected { node: NodeName },
-    ConnectFailed { node: NodeName, source: String },
+    ConnectFailed { node: NodeName, reason: String },
     DispatchFailed { reason: String },
-    HandshakeFailed { source: String },
+    HandshakeFailed { reason: String },
     Shutdown,
 }
 
