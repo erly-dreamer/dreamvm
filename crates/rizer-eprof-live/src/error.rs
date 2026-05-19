@@ -5,6 +5,7 @@ use std::error::Error as StdError;
 use rizer_eprof::EprofError;
 use rizer_erldist_blocking::DistBlockingError;
 use rizer_etf::Term;
+use rizer_file::FileError;
 use rizer_rpc::SpawnNotNegotiated;
 
 /// Errors returned by [`EprofLive`](crate::EprofLive).
@@ -52,17 +53,24 @@ pub enum EprofLiveError {
         source: EprofError,
     },
 
-    /// The file:read_file/1 call returned an error tuple.
+    /// The `file:read_file/1` call returned an error or unexpected shape.
     ///
-    /// `eprof:analyze/2` was called but the resulting temp file
-    /// could not be read. The POSIX error atom is included.
-    #[error("file read failed for {path:?}: {reason}")]
-    FileRead {
-        /// The temp file path we attempted to read.
-        path: String,
-        /// The POSIX error reason returned by `file:read_file/1`.
-        reason: String,
-    },
+    /// `eprof:analyze/2` was called but the resulting temp file could not
+    /// be read. Wraps [`rizer_file::FileError`] directly so callers can
+    /// match on typed POSIX variants (`FileError::Posix { reason, .. }`),
+    /// size-cap violations, or unexpected reply shapes without string
+    /// comparison.
+    #[error("file read failed: {0}")]
+    FileRead(#[source] FileError),
+
+    /// The `file:read_file/1` reply was `{ok, Binary}` but the binary
+    /// is not valid UTF-8.
+    ///
+    /// eprof writes its analysis output via `io:format` which uses the
+    /// VM's default encoding. On a correctly-configured OTP node this is
+    /// always valid UTF-8; if it is not, the log content is unusable.
+    #[error("eprof log is not valid UTF-8")]
+    FileReadUtf8,
 
     /// `eprof:analyze/2` returned `nothing_to_analyze`.
     ///
@@ -102,6 +110,12 @@ pub enum EprofLiveError {
 impl From<SpawnNotNegotiated> for EprofLiveError {
     fn from(e: SpawnNotNegotiated) -> Self {
         EprofLiveError::SpawnNotNegotiated(e)
+    }
+}
+
+impl From<FileError> for EprofLiveError {
+    fn from(e: FileError) -> Self {
+        EprofLiveError::FileRead(e)
     }
 }
 
@@ -222,13 +236,31 @@ mod tests {
     }
 
     #[test]
-    fn file_read_displays_path_and_reason() {
-        let err = EprofLiveError::FileRead {
-            path: "/tmp/test.log".to_string(),
-            reason: "enoent".to_string(),
-        };
+    fn file_read_wraps_file_error() {
+        use rizer_file::{FileError, PosixError};
+        let err = EprofLiveError::FileRead(FileError::Posix {
+            call: "file:read_file/1",
+            reason: PosixError::Enoent,
+        });
         let msg = err.to_string();
-        assert!(msg.contains("test.log"), "{msg}");
+        assert!(msg.contains("file read failed"), "{msg}");
         assert!(msg.contains("enoent"), "{msg}");
+    }
+
+    #[test]
+    fn file_read_utf8_displays() {
+        let err = EprofLiveError::FileReadUtf8;
+        assert!(err.to_string().contains("UTF-8"), "{}", err);
+    }
+
+    #[test]
+    fn from_file_error_becomes_file_read() {
+        use rizer_file::{FileError, PosixError};
+        let fe = FileError::Posix {
+            call: "file:read_file/1",
+            reason: PosixError::Eacces,
+        };
+        let err = EprofLiveError::from(fe);
+        assert!(matches!(err, EprofLiveError::FileRead(_)));
     }
 }

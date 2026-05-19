@@ -18,7 +18,8 @@
 //! - `analyze` returns `ok` + valid file content -> `EprofAnalysis`.
 //! - `analyze` returns `nothing_to_analyze` -> `NothingToAnalyze`.
 //! - `analyze` returns unexpected shape -> `UnexpectedReply`.
-//! - `analyze` + bad file read -> `FileRead`.
+//! - `analyze` + bad file read -> `FileRead(FileError)`.
+//! - `analyze` + invalid UTF-8 in file -> `FileReadUtf8`.
 //! - `analyze` + parse failure -> `Decode`.
 //! - `stop` returns `stopped` -> `Ok(())`.
 //! - `stop` returns unexpected shape -> `UnexpectedReply`.
@@ -266,13 +267,13 @@ fn analyze_file_read_error_returns_file_read_error() {
     let (mut live, _) = build_live(replies);
     let err = live.analyze().unwrap_err();
     assert!(
-        matches!(err, EprofLiveError::FileRead { .. }),
+        matches!(err, EprofLiveError::FileRead(_)),
         "expected FileRead, got {err:?}"
     );
 }
 
 #[test]
-fn analyze_invalid_utf8_in_file_returns_file_read_error() {
+fn analyze_invalid_utf8_in_file_returns_file_read_utf8() {
     let replies = vec![
         atom_term("ok"),               // eprof:analyze -> ok
         read_file_ok_bad_utf8_reply(), // file:read_file -> {ok, BadUtf8}
@@ -280,8 +281,8 @@ fn analyze_invalid_utf8_in_file_returns_file_read_error() {
     let (mut live, _) = build_live(replies);
     let err = live.analyze().unwrap_err();
     assert!(
-        matches!(err, EprofLiveError::FileRead { .. }),
-        "expected FileRead for bad UTF-8, got {err:?}"
+        matches!(err, EprofLiveError::FileReadUtf8),
+        "expected FileReadUtf8 for bad UTF-8, got {err:?}"
     );
 }
 

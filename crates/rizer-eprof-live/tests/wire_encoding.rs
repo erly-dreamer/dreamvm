@@ -236,8 +236,12 @@ fn analyze_encodes_eprof_analyze_total_empty_opts() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn read_file_encodes_file_read_file_with_binary_path() {
-    let path = b"/tmp/rizer_eprof_live.log";
+fn read_file_encodes_file_read_file_with_charlist_path() {
+    // rizer-file encodes the path as a charlist (list of codepoint integers),
+    // which is the canonical dist-safe form accepted by OTP's file_name/1
+    // coercion. The encoder takes &str; EPROF_LOG_PATH is ASCII so each
+    // element is Term::Integer(byte as i32).
+    let path = "/tmp/rizer_eprof_live.log";
     let env = encode_read_file_call(path);
     assert_eq!(env.module.as_str(), "file");
     assert_eq!(env.function.as_str(), "read_file");
@@ -246,7 +250,15 @@ fn read_file_encodes_file_read_file_with_binary_path() {
         Term::List { elements, tail } => {
             assert_eq!(elements.len(), 1);
             assert!(matches!(tail.as_ref(), Term::Nil));
-            assert_eq!(elements[0], Term::Binary(path.to_vec()));
+            // The path argument is itself a charlist (proper list of codepoints).
+            let expected: Vec<Term> = path.chars().map(|c| Term::Integer(c as i32)).collect();
+            assert_eq!(
+                elements[0],
+                Term::List {
+                    elements: expected,
+                    tail: Box::new(Term::Nil),
+                }
+            );
         }
         other => panic!("expected List, got {other:?}"),
     }

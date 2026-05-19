@@ -6,6 +6,7 @@ use rizer_eprof::{EprofAnalysis, parse};
 use rizer_erldist::{DistEvent, DistMessage, HandshakeIdentity, PeerInfo};
 use rizer_erldist_blocking::{ConnectOptions, DistConnection};
 use rizer_etf::Term;
+use rizer_file::encode_read_file_call;
 use rizer_rpc::{LocalCaller, PendingId, Rpc, Status};
 use rizer_symbols::{Atom, NodeName, Pid};
 
@@ -13,9 +14,8 @@ use crate::error::EprofLiveError;
 use crate::scope::{EprofPattern, EprofScope};
 use crate::wire::{
     self, RpcEnvelope, encode_analyze_call, encode_delete_file_call, encode_eprof_start_call,
-    encode_eprof_stop_call, encode_erlang_processes_call, encode_log_call, encode_read_file_call,
-    encode_sleep_call, encode_start_profiling_call, encode_start_profiling_pids_call,
-    encode_stop_profiling_call,
+    encode_eprof_stop_call, encode_erlang_processes_call, encode_log_call, encode_sleep_call,
+    encode_start_profiling_call, encode_start_profiling_pids_call, encode_stop_profiling_call,
 };
 use rizer_erldist_blocking::Adapter;
 
@@ -397,14 +397,16 @@ impl<A: Adapter> EprofLive<A> {
     /// `file:delete` is sent unconditionally so the temp file does not
     /// leak on the remote even when the read RPC fails.
     fn read_and_parse_log(&mut self) -> Result<EprofAnalysis, EprofLiveError> {
-        let read_env = encode_read_file_call(EPROF_LOG_PATH.as_bytes());
+        let read_env = encode_read_file_call(EPROF_LOG_PATH);
         let read_result = self.run_rpc(read_env, DEFAULT_RPC_TIMEOUT);
 
         // Best-effort cleanup: delete the temp file regardless of read outcome.
         let del_env = encode_delete_file_call(EPROF_LOG_PATH.as_bytes());
         let _ = self.run_rpc(del_env, DEFAULT_RPC_TIMEOUT);
 
-        let text = extract_read_file_reply(read_result?, EPROF_LOG_PATH)?;
+        let bytes = rizer_file::parse_read_file_reply(read_result?, None)
+            .map_err(EprofLiveError::FileRead)?;
+        let text = String::from_utf8(bytes).map_err(|_| EprofLiveError::FileReadUtf8)?;
 
         parse(&text).map_err(|source| EprofLiveError::Decode {
             call: "eprof:analyze/2",
@@ -561,48 +563,6 @@ fn extract_analyze_reply(reply: Term) -> Result<bool, EprofLiveError> {
         _ => Err(EprofLiveError::UnexpectedReply {
             call: "eprof:analyze/2",
             term: Box::new(reply),
-        }),
-    }
-}
-
-/// Decode a `file:read_file/1` reply and return the file content as a String.
-///
-/// OTP returns `{ok, Binary}` on success or `{error, Reason}` on failure.
-/// The binary is decoded as UTF-8 (eprof writes UTF-8 per `file:open(...,
-/// [{encoding, utf8}])`).
-fn extract_read_file_reply(reply: Term, path: &str) -> Result<String, EprofLiveError> {
-    match reply {
-        Term::Tuple(mut fields) if fields.len() == 2 => match fields.remove(0) {
-            Term::Atom(a) if a.as_str() == "ok" => match fields.remove(0) {
-                Term::Binary(bytes) => {
-                    String::from_utf8(bytes).map_err(|_| EprofLiveError::FileRead {
-                        path: path.to_string(),
-                        reason: "invalid utf-8 in eprof log".to_string(),
-                    })
-                }
-                other => Err(EprofLiveError::UnexpectedReply {
-                    call: "file:read_file/1",
-                    term: Box::new(other),
-                }),
-            },
-            Term::Atom(a) if a.as_str() == "error" => {
-                let reason = match fields.remove(0) {
-                    Term::Atom(r) => r.as_str().to_string(),
-                    other => format!("{other:?}"),
-                };
-                Err(EprofLiveError::FileRead {
-                    path: path.to_string(),
-                    reason,
-                })
-            }
-            other => Err(EprofLiveError::UnexpectedReply {
-                call: "file:read_file/1",
-                term: Box::new(other),
-            }),
-        },
-        other => Err(EprofLiveError::UnexpectedReply {
-            call: "file:read_file/1",
-            term: Box::new(other),
         }),
     }
 }

@@ -216,23 +216,6 @@ pub fn encode_analyze_call() -> RpcEnvelope {
 }
 
 // ---------------------------------------------------------------------------
-// file:read_file/1
-// ---------------------------------------------------------------------------
-
-/// Encode a `file:read_file(Path)` RPC envelope.
-///
-/// Retrieves the content of the file written by `eprof:analyze/2` so
-/// it can be parsed locally. Returns `{ok, Binary}` or `{error, Reason}`.
-pub fn encode_read_file_call(file_path: &[u8]) -> RpcEnvelope {
-    RpcEnvelope {
-        module: atom("file"),
-        function: atom("read_file"),
-        args: one_arg(Term::Binary(file_path.to_vec())),
-        label: "file:read_file/1",
-    }
-}
-
-// ---------------------------------------------------------------------------
 // file:delete/1
 // ---------------------------------------------------------------------------
 

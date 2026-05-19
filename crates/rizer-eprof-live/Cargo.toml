@@ -16,6 +16,7 @@ description = "Typed live wrapper over OTP eprof:start_profiling/1,2, stop_profi
 rizer-symbols = { path = "../rizer-symbols" }
 rizer-etf = { path = "../rizer-etf" }
 rizer-eprof = { path = "../rizer-eprof" }
+rizer-file = { path = "../rizer-file" }
 rizer-rpc = { path = "../rizer-rpc" }
 rizer-erldist = { path = "../rizer-erldist" }
 rizer-erldist-blocking = { path = "../rizer-erldist-blocking" }
