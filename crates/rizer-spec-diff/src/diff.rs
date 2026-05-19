@@ -658,6 +658,66 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn changed_when_clause_arity_mismatch() {
+        // Same clause count (1 each), but clause arg counts differ:
+        // left has f(integer()) -> ok, right has f(integer(), atom()) -> ok.
+        // This exercises the l_clause.args.len() != r_clause.args.len()
+        // guard in classify_spec, distinct from the clause-count check.
+        let l_spec = spec(
+            "f",
+            1,
+            vec![clause(vec![builtin("integer")], atom_lit("ok"))],
+        );
+        let r_spec = spec(
+            "f",
+            2,
+            vec![clause(
+                vec![builtin("integer"), builtin("atom")],
+                atom_lit("ok"),
+            )],
+        );
+        let d = diff_specs(&db_with_spec(l_spec), &db_with_spec(r_spec));
+        assert!(matches!(
+            d.functions[&fref("f", 1)],
+            FunctionSpecDiff::Removed(_)
+        ));
+        assert!(matches!(
+            d.functions[&fref("f", 2)],
+            FunctionSpecDiff::Added(_)
+        ));
+    }
+
+    #[test]
+    fn changed_when_same_fref_clause_arity_mismatch() {
+        // Same FunctionRef (f/1), same clause count (1), but the single
+        // clause on the right has a different arg count from the left.
+        // This hits the l_clause.args.len() != r_clause.args.len() guard.
+        let l_spec = Spec {
+            function: fref("f", 1),
+            clauses: vec![clause(vec![builtin("integer")], atom_lit("ok"))],
+            anno: rizer_erl_ast::Anno::default(),
+        };
+        // Manually build a Spec with the same FunctionRef but a
+        // clause that takes two arguments. The FunctionRef arity is
+        // separate from the clause-level arg count; a spec can declare
+        // a different arity at the clause level than the module-facing
+        // function arity (OTP does not enforce this in the absform).
+        let r_spec = Spec {
+            function: fref("f", 1),
+            clauses: vec![clause(
+                vec![builtin("integer"), builtin("atom")],
+                atom_lit("ok"),
+            )],
+            anno: rizer_erl_ast::Anno::default(),
+        };
+        let d = diff_specs(&db_with_spec(l_spec), &db_with_spec(r_spec));
+        assert!(matches!(
+            d.functions[&fref("f", 1)],
+            FunctionSpecDiff::Changed { .. }
+        ));
+    }
+
     // -----------------------------------------------------------------
     // TypeDeclDiff variants
     // -----------------------------------------------------------------
