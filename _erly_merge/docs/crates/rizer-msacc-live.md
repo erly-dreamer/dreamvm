@@ -351,8 +351,9 @@ pub enum MsaccLiveError {
     `InvalidWindow`, `SpawnNotNegotiated`, `RpcTimeout`, `NodeDown`,
     `Adapter`).
   - Mock-adapter test: `available -> sample -> stats`
-    sequence on one `MsaccLive` records three RPC envelopes
-    in order; Drop sends no extra envelopes.
+    sequence on one `MsaccLive` records four RPC envelopes
+    in order (available, start, stats-from-sample, stats);
+    Drop sends no extra envelopes.
 - Integration test against the mise-pinned OTP 28 toolchain:
   spawn an Erlang escript that boots a small named node
   (microstate accounting available by default in modern
