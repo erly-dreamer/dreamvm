@@ -14,8 +14,10 @@ The sans-io codec for the query-only surface of the OTP `sys` module:
 
 - `sys:get_status/1` -- the status tuple for an OTP-behaviour
   process (gen_server / gen_statem / gen_event / bare sys
-  process): pid, callback module, process dictionary, sys-state,
-  parent, debug options, and the module-specific `Misc` payload.
+  process): pid, behaviour module (`gen_server` etc., NOT the
+  user's callback -- see *Notes on design choices* for the
+  asymmetry), process dictionary, sys-state, parent, debug
+  options, and the module-specific `Misc` payload.
 - `sys:get_state/1` -- the state of the callback module, opaque
   `term()` (gen_server's callback state, gen_statem's
   `{CurrentState, Data}` tuple, gen_event's per-handler list).
@@ -111,7 +113,7 @@ pub enum StatisticsFlag {
 // Typed reply shapes.
 pub struct SysStatus {
     pub pid: Pid,
-    pub module: Atom,
+    pub module: Atom,        // behaviour (gen_server etc.), NOT callback
     pub pdict: Term,         // [{Key, Value}]; opaque at v0.1
     pub sys_state: SysState,
     pub parent: Pid,
@@ -504,6 +506,22 @@ foundation-tier for the `sys` codec.
 
 ## Notes on design choices
 
+- **`SysStatus.module` is the behaviour, not the callback.** The
+  `module` field in OTP's `{status, Pid, {module, Module}, [SItem]}`
+  reply is the *behaviour* module that implements the
+  sys-message contract -- `gen_server`, `gen_statem`,
+  `gen_event`, `supervisor`, or a bare module that exports
+  `system_continue/3` + `system_terminate/4`. It is NOT the
+  user's callback module: a `gen_server` started from
+  `my_app_worker` reports `module = gen_server`. OTP source:
+  `lib/stdlib/src/sys.erl:299` (the spec line where `Module`
+  resolves to the second argument of `sys:handle_system_msg/6`,
+  which the behaviour modules call with their own name). The
+  user's callback module sits inside `Misc` after
+  `format_status/2` runs, when the callback exports it. Surfaced
+  by the realotp test in `rizer-sys-live`; documented here so
+  consumers walking the type don't reach for `SysStatus.module`
+  expecting their callback name.
 - **`Name = Term`, not an enum.** All four `name()` forms are
   open; an enum would need a `Via(Term, Term)` arm and still
   accept arbitrary inner terms. Open `Term` is simpler and

@@ -33,7 +33,16 @@ use rizer_symbols::{Atom, Pid};
 pub struct SysStatus {
     /// The pid of the target process.
     pub pid: Pid,
-    /// The callback module atom.
+    /// The behaviour module that implements the sys-message contract
+    /// (`gen_server`, `gen_statem`, `gen_event`, `supervisor`, or a bare
+    /// module that exports `system_continue/3` + `system_terminate/4`).
+    /// This is NOT the user's callback module -- a `gen_server` started
+    /// from `my_worker` reports `module = gen_server`, not `my_worker`.
+    /// The callback module sits inside `Misc` after `format_status/2`
+    /// runs, if the callback exports it. Source: `sys.erl:299`
+    /// (`Status :: {status, Pid, {module, Module :: module()}, [SItem]}`,
+    /// where `Module` is the second argument to
+    /// `sys:handle_system_msg/6` -- the behaviour name).
     pub module: Atom,
     /// The process dictionary as a `[{Key, Value}]` list; opaque at v0.1.
     pub pdict: Term,
