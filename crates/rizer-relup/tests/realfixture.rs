@@ -8,7 +8,7 @@
 //! Per ADR 0008: the oracle discipline for format and protocol crates.
 
 use rizer_etf::decode_with_prefix;
-use rizer_relup::{LowLevelInstruction, from_term, print_relup};
+use rizer_relup::{LowLevelInstruction, from_source_bytes, from_term, print_relup};
 use serde::Deserialize;
 
 #[derive(Debug, Deserialize)]
@@ -79,6 +79,66 @@ fn test_all_fixtures_parse_and_print() {
             entry.description,
             relup.current_vsn.0
         );
+
+        // DoD: re-feed the printed output through from_source_bytes and assert
+        // structural equality with the original parse result.
+        let reparsed = from_source_bytes(printed.as_bytes()).unwrap_or_else(|e| {
+            panic!(
+                "re-parse of printed relup failed for {:?}: {e}\nPrinted:\n{printed}",
+                entry.description
+            )
+        });
+        assert_eq!(
+            reparsed.current_vsn, relup.current_vsn,
+            "round-trip mismatch: current_vsn for {:?}",
+            entry.description
+        );
+        assert_eq!(
+            reparsed.upgrades.len(),
+            relup.upgrades.len(),
+            "round-trip mismatch: upgrades count for {:?}",
+            entry.description
+        );
+        assert_eq!(
+            reparsed.downgrades.len(),
+            relup.downgrades.len(),
+            "round-trip mismatch: downgrades count for {:?}",
+            entry.description
+        );
+        for (i, (orig, rt)) in relup
+            .upgrades
+            .iter()
+            .zip(reparsed.upgrades.iter())
+            .enumerate()
+        {
+            assert_eq!(
+                rt.from_or_to, orig.from_or_to,
+                "round-trip mismatch: upgrades[{i}].from_or_to for {:?}",
+                entry.description
+            );
+            assert_eq!(
+                rt.instructions, orig.instructions,
+                "round-trip mismatch: upgrades[{i}].instructions for {:?}",
+                entry.description
+            );
+        }
+        for (i, (orig, rt)) in relup
+            .downgrades
+            .iter()
+            .zip(reparsed.downgrades.iter())
+            .enumerate()
+        {
+            assert_eq!(
+                rt.from_or_to, orig.from_or_to,
+                "round-trip mismatch: downgrades[{i}].from_or_to for {:?}",
+                entry.description
+            );
+            assert_eq!(
+                rt.instructions, orig.instructions,
+                "round-trip mismatch: downgrades[{i}].instructions for {:?}",
+                entry.description
+            );
+        }
 
         let total_instructions: usize = relup
             .upgrades

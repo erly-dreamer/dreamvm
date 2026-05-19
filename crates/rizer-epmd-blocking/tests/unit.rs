@@ -786,6 +786,65 @@ fn registration_accessors() {
 }
 
 // ---------------------------------------------------------------------------
+// EpmdRegistration: PartialEq / Eq
+// ---------------------------------------------------------------------------
+
+/// Two handles with identical creation / name / listen_port compare equal
+/// regardless of which socket they hold.
+#[test]
+fn registration_partial_eq_equal() {
+    let (port_a, _handle_a) = spawn_register_harness(vec![118, 0, 0, 0, 0, 7]);
+    let (port_b, _handle_b) = spawn_register_harness(vec![118, 0, 0, 0, 0, 7]);
+
+    let req = RegisterRequest::new("eqnode".to_owned(), 5000);
+    let reg_a = register(
+        &req,
+        &ConnectOptions {
+            port: port_a,
+            ..opts_loopback(port_a)
+        },
+    )
+    .expect("register a");
+    let reg_b = register(
+        &req,
+        &ConnectOptions {
+            port: port_b,
+            ..opts_loopback(port_b)
+        },
+    )
+    .expect("register b");
+
+    assert_eq!(reg_a, reg_b);
+}
+
+/// Two handles that differ only in creation compare not-equal.
+#[test]
+fn registration_partial_eq_different_creation() {
+    let (port_a, _handle_a) = spawn_register_harness(vec![118, 0, 0, 0, 0, 1]);
+    let (port_b, _handle_b) = spawn_register_harness(vec![118, 0, 0, 0, 0, 2]);
+
+    let req = RegisterRequest::new("neqnode".to_owned(), 5000);
+    let reg_a = register(
+        &req,
+        &ConnectOptions {
+            port: port_a,
+            ..opts_loopback(port_a)
+        },
+    )
+    .expect("register a");
+    let reg_b = register(
+        &req,
+        &ConnectOptions {
+            port: port_b,
+            ..opts_loopback(port_b)
+        },
+    )
+    .expect("register b");
+
+    assert_ne!(reg_a, reg_b);
+}
+
+// ---------------------------------------------------------------------------
 // poll_alive
 // ---------------------------------------------------------------------------
 

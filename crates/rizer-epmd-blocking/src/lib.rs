@@ -317,6 +317,10 @@ impl std::error::Error for EpmdBlockingError {
 /// daemon unregisters the node as soon as this socket closes; `Drop` calls
 /// `TcpStream::shutdown(Both)` to trigger that unregistration.
 ///
+/// Two handles are equal when their `creation`, `name`, and `listen_port`
+/// fields match. `TcpStream` is not comparable, so equality ignores the
+/// socket itself.
+///
 /// Reference: `erl_epmd.erl`'s gen_server state record `#state.socket`.
 #[derive(Debug)]
 pub struct EpmdRegistration {
@@ -416,6 +420,16 @@ impl Drop for EpmdRegistration {
         // If socket is None, into_inner was called; the caller owns the socket.
     }
 }
+
+impl PartialEq for EpmdRegistration {
+    fn eq(&self, other: &Self) -> bool {
+        self.creation == other.creation
+            && self.name == other.name
+            && self.listen_port == other.listen_port
+    }
+}
+
+impl Eq for EpmdRegistration {}
 
 // ---------------------------------------------------------------------------
 // Internal helpers
