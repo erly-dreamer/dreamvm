@@ -126,6 +126,31 @@ fn message_renders_verbatim_for_each_severity() {
 }
 
 // ---------------------------------------------------------------------------
+// notes without primary span
+// ---------------------------------------------------------------------------
+
+/// Scope doc mandates golden coverage for the cross-product of
+/// (with/without primary_span) x (with/without notes). This test covers
+/// the missing cell: notes present, no primary span.
+///
+/// Without a primary span there is no `--> ...` line; notes still render
+/// with the `  = note: ` prefix. A note that carries its own span uses the
+/// `      --> ` indented location line, indented one extra level.
+#[test]
+fn notes_render_without_primary_span() {
+    let related = Span::new(FileId(7), ByteRange::new(30, 35));
+    let d = Diagnostic::new(Severity::Warning, CODE, "no span, two notes")
+        .with_note(DiagnosticNote::new("plain note"))
+        .with_note(DiagnosticNote::new("note with span").with_span(related));
+    let s = render_compact(&d, &StubResolver);
+    let expected = "warning[hcr-safety/export-removed]: no span, two notes\n\
+                    \x20\x20= note: plain note\n\
+                    \x20\x20= note: note with span\n\
+                    \x20\x20\x20\x20\x20\x20--> foo.erl:4:1";
+    assert_eq!(s, expected);
+}
+
+// ---------------------------------------------------------------------------
 // F-0001: newline sanitisation
 // ---------------------------------------------------------------------------
 
