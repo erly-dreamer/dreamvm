@@ -234,7 +234,8 @@ pub enum InstrumentError {
 
 **Allocations top-level shape.** `{ok, {HistStart, Unscanned,
 Origins}}` per `instrument.erl:81-87`, where:
-- `HistStart` -- non-negative integer (bytes).
+- `HistStart` -- positive integer (bytes); OTP enforces `>= 1`
+  (`instrument.erl:379`).
 - `Unscanned` -- non-negative integer (bytes; 0 when scan was
   complete).
 - `Origins` -- a map from `allocation_origin()` to
