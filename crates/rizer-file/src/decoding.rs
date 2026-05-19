@@ -53,10 +53,7 @@ pub fn parse_read_file_reply(term: Term, max_bytes: Option<usize>) -> Result<Vec
                 got: describe_term(&other),
             }),
         },
-        "error" => Err(FileError::Posix {
-            call: CALL,
-            reason: decode_error_reason(payload, CALL)?,
-        }),
+        "error" => Err(decode_error_reason(payload, CALL)),
         _ => unreachable!("split_ok_error_tuple only returns ok or error"),
     }
 }
@@ -100,10 +97,7 @@ pub fn parse_list_dir_reply(term: Term) -> Result<Vec<String>, FileError> {
             }
             Ok(names)
         }
-        "error" => Err(FileError::Posix {
-            call: CALL,
-            reason: decode_error_reason(payload, CALL)?,
-        }),
+        "error" => Err(decode_error_reason(payload, CALL)),
         _ => unreachable!("split_ok_error_tuple only returns ok or error"),
     }
 }
@@ -119,7 +113,8 @@ pub fn parse_list_dir_reply(term: Term) -> Result<Vec<String>, FileError> {
 /// - `Err(FileError::Posix { reason })` when OTP returned `{error, atom}`.
 /// - `Err(...)` on any shape mismatch.
 ///
-/// On the dist wire `#file_info{}` arrives as a 15-element tuple:
+/// On the dist wire `#file_info{}` arrives as a 14-element tuple
+/// (the record tag plus 13 fields):
 /// `{file_info, Size, Type, Access, Atime, Mtime, Ctime, Mode, Links,
 ///  MajorDevice, MinorDevice, Inode, Uid, Gid}`.
 ///
@@ -132,10 +127,7 @@ pub fn parse_read_file_info_reply(term: Term) -> Result<FileInfo, FileError> {
     let (tag, payload) = split_ok_error_tuple(term, CALL)?;
     match tag.as_str() {
         "ok" => decode_file_info_tuple(payload, CALL),
-        "error" => Err(FileError::Posix {
-            call: CALL,
-            reason: decode_error_reason(payload, CALL)?,
-        }),
+        "error" => Err(decode_error_reason(payload, CALL)),
         _ => unreachable!("split_ok_error_tuple only returns ok or error"),
     }
 }
@@ -168,19 +160,47 @@ fn split_ok_error_tuple(term: Term, call: &'static str) -> Result<(String, Term)
     }
 }
 
-/// Decode the `Reason` side of `{error, Reason}`.
+/// Decode the `Reason` side of `{error, Reason}` into the appropriate
+/// `FileError` variant.
 ///
-/// OTP's `file` module returns posix atoms for most errors. It can also
-/// return `system_limit` (an atom, but not a posix atom) or complex terms
-/// like `{terminated, Reason}` for some edge cases. Posix atoms are decoded
-/// to `PosixError`; everything else surfaces as `UnexpectedErrorReason`.
-fn decode_error_reason(reason: Term, call: &'static str) -> Result<PosixError, FileError> {
+/// OTP's `file` module returns:
+/// - posix atoms (`enoent`, `eacces`, ...) -- decoded into a typed
+///   [`PosixError`] variant and wrapped in [`FileError::Posix`].
+/// - non-posix atoms documented as valid reasons (e.g. `badarg`,
+///   `system_limit`, `terminated`) -- preserved verbatim via
+///   `PosixError::Other(atom)`, still wrapped in [`FileError::Posix`].
+/// - `{no_translation, Filename}` from `list_dir/1` when filename
+///   encoding mismatches the VM's filename mode (`file.erl:1041`) --
+///   decoded into [`FileError::NoTranslation`] with the latin-1
+///   filename bytes preserved.
+/// - any other shape -- surfaced as [`FileError::UnexpectedErrorReason`]
+///   with the raw `TermDescription` for diagnosis.
+///
+/// The function always returns `Err`; the caller propagates with `?`.
+fn decode_error_reason(reason: Term, call: &'static str) -> FileError {
     match &reason {
-        Term::Atom(a) => Ok(PosixError::from_atom_str(a.as_str())),
-        other => Err(FileError::UnexpectedErrorReason {
+        Term::Atom(a) => FileError::Posix {
+            call,
+            reason: PosixError::from_atom_str(a.as_str()),
+        },
+        Term::Tuple(fields) if fields.len() == 2 => {
+            if let (Term::Atom(tag), Term::Binary(bytes)) = (&fields[0], &fields[1])
+                && tag.as_str() == "no_translation"
+            {
+                return FileError::NoTranslation {
+                    call,
+                    filename: bytes.clone(),
+                };
+            }
+            FileError::UnexpectedErrorReason {
+                call,
+                got: describe_term(&reason),
+            }
+        }
+        other => FileError::UnexpectedErrorReason {
             call,
             got: describe_term(other),
-        }),
+        },
     }
 }
 

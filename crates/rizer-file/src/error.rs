@@ -325,17 +325,40 @@ pub enum FileError {
         got: TermDescription,
     },
 
-    /// OTP returned a non-atom (or non-tuple) as the `{error, Reason}` reason.
+    /// OTP returned `{error, T}` where `T` is a term shape this decoder
+    /// does not classify (neither an atom nor a documented tuple shape
+    /// like `{no_translation, Binary}`).
     ///
-    /// OTP's `file.erl` can return `{error, {terminated, Reason}}` or
-    /// `{error, system_limit}` for some calls. These are surfaced as
-    /// `UnexpectedErrorReason` rather than fabricated into `Posix`.
+    /// Atom reasons -- including `badarg`, `system_limit`, `terminated`,
+    /// and the full `posix()` set -- always route through [`FileError::Posix`]
+    /// (typed posix variants for the documented set, `PosixError::Other`
+    /// for the long tail). Documented tuple reasons route through their
+    /// own variants ([`FileError::NoTranslation`] for `{no_translation,
+    /// Filename}`). This variant is the catch-all for anything genuinely
+    /// outside the documented surface.
     #[error("unexpected error reason in {call} reply: {got}")]
     UnexpectedErrorReason {
         /// The remote call in context.
         call: &'static str,
         /// Description of the unexpected reason term.
         got: TermDescription,
+    },
+
+    /// OTP's `file:list_dir/1` returned `{error, {no_translation,
+    /// Filename}}` -- a documented failure mode when a directory entry's
+    /// bytes cannot be translated into the VM's filename encoding (see
+    /// `kernel/src/file.erl:1041`). The original latin-1 filename bytes
+    /// are preserved verbatim for diagnostic.
+    #[error("{call}: {{no_translation, ...}} for filename ({n} bytes)",
+            n = filename.len())]
+    NoTranslation {
+        /// The remote call in context.
+        call: &'static str,
+        /// The original `unicode:latin1_binary()` filename payload from
+        /// OTP, preserved for diagnostic. Not lossy-decoded into a Rust
+        /// `String` because the whole point of the error is that the
+        /// bytes cannot be cleanly translated.
+        filename: Vec<u8>,
     },
 }
 

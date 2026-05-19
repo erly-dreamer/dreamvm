@@ -223,6 +223,24 @@ fn read_file_error_non_atom_reason_is_unexpected() {
     );
 }
 
+/// `system_limit` is a documented atom error reason that is NOT in the
+/// posix set; it must surface as `PosixError::Other("system_limit")`
+/// wrapped in `FileError::Posix`, never as `UnexpectedErrorReason`.
+/// Regression: catches the antipattern where documented atom reasons
+/// get routed to "unexpected" buckets.
+#[test]
+fn read_file_error_system_limit_routes_to_posix_other() {
+    let reply = error_reply(atom_term("system_limit"));
+    let err = parse_read_file_reply(reply, None).unwrap_err();
+    match err {
+        FileError::Posix {
+            reason: PosixError::Other(s),
+            ..
+        } => assert_eq!(s, "system_limit"),
+        other => panic!("expected Posix(Other(system_limit)), got {other:?}"),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // parse_list_dir_reply -- happy paths
 // ---------------------------------------------------------------------------
@@ -281,6 +299,25 @@ fn list_dir_error_enotdir() {
     match err {
         FileError::Posix { reason, .. } => assert_eq!(reason, PosixError::Enotdir),
         other => panic!("expected Posix(Enotdir), got {other:?}"),
+    }
+}
+
+/// `list_dir/1`'s documented `{no_translation, Filename}` failure mode
+/// (see `kernel/src/file.erl:1041`) routes to the typed
+/// `FileError::NoTranslation` variant, NOT to `UnexpectedErrorReason`
+/// (which is the catch-all for genuinely unclassified shapes). The
+/// original latin-1 filename bytes are preserved.
+#[test]
+fn list_dir_error_no_translation_routes_to_typed_variant() {
+    let bad_bytes = vec![0xC3u8, 0x28, 0x41, 0x42];
+    let reply = error_reply(Term::Tuple(vec![
+        atom_term("no_translation"),
+        Term::Binary(bad_bytes.clone()),
+    ]));
+    let err = parse_list_dir_reply(reply).unwrap_err();
+    match err {
+        FileError::NoTranslation { filename, .. } => assert_eq!(filename, bad_bytes),
+        other => panic!("expected NoTranslation, got {other:?}"),
     }
 }
 

@@ -67,9 +67,12 @@ OTP returns `{ok, Binary}` on success or `{error, Reason}` on failure.
 or occasionally a non-posix atom such as `system_limit`.
 
 The `max_bytes` parameter on `parse_read_file_reply` is a correctness
-bound (not a security limit): it lets the caller cap heap consumption
-when the file size is known to be bounded. Passing `None` accepts any
-size. Exceeding the cap returns `FileError::FileTooLarge { size, cap }`.
+bound on the returned payload (not a security limit, not a hard ceiling
+on transient heap during ETF decode -- the wire bytes have already been
+materialised into `Term::Binary` by the time the check runs). Passing
+`None` accepts any size. Exceeding the cap returns
+`FileError::FileTooLarge { size, cap }` rather than handing the caller
+data it asked us to reject.
 
 **`list_dir/1`**
 
@@ -137,8 +140,16 @@ set is not expected to grow.
   or wrong tag atom.
 - `WrongFieldType { field, call, got }` -- a `file_info` field has the
   wrong type or value for its position.
-- `UnexpectedErrorReason { call, got }` -- `{error, X}` where X is not
-  an atom (e.g. `{terminated, Reason}` or `system_limit`).
+- `UnexpectedErrorReason { call, got }` -- `{error, X}` where X is
+  neither an atom nor a documented tuple shape (the catch-all bucket
+  for genuinely unclassified reasons; carries `TermDescription` for
+  diagnosis). Atom reasons -- including `badarg`, `system_limit`,
+  `terminated`, and the full posix set -- always route through
+  `Posix` (typed posix variants for the documented set,
+  `PosixError::Other(atom)` for the long tail).
+- `NoTranslation { call, filename }` -- `list_dir/1`'s documented
+  filename-encoding-mismatch failure mode (`kernel/src/file.erl:1041`).
+  Carries the original `unicode:latin1_binary()` bytes verbatim.
 
 All variants carry `TermDescription` (from `rizer-etf`) for diagnostics.
 The live error type `FileLiveError` wraps `FileError` via `#[from]`.
