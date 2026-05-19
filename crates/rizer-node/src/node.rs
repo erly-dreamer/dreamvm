@@ -1642,7 +1642,16 @@ impl Node {
                 tag: env.tag,
                 request: env.request,
             };
-            let _ = self.reply_gen_call(&reply_env, reply);
+            // sys.erl's send_system_msg/2,3 always unwraps `{ok, Res} -> Res`
+            // (see lib/stdlib/src/sys.erl:748-754). Responders MUST wrap their
+            // reply in `{ok, _}` for gen:call to match; auto-wrap here so the
+            // user-facing `SystemMessageHandler` API stays "return the bare
+            // value" without forcing every caller to learn the convention.
+            let wrapped = Term::Tuple(vec![
+                Term::Atom(Atom::from_utf8(b"ok").expect("static atom")),
+                reply,
+            ]);
+            let _ = self.reply_gen_call(&reply_env, wrapped);
         }
     }
 

@@ -5,6 +5,12 @@ use rizer_symbols::{Atom, Pid};
 pub trait SystemMessageHandler: Send + Sync {
     /// Return `Some(reply)` to reply to the calling process. `None` drops the
     /// message and the peer's `sys:` call times out.
+    ///
+    /// The returned term is the BARE reply value (e.g. the state atom for
+    /// `GetState`). `Node`'s dispatch path wraps it in `{ok, _}` before
+    /// sending, per the sys protocol's universal unwrap convention at
+    /// `lib/stdlib/src/sys.erl:748-754`. Returning `{ok, _}` explicitly would
+    /// cause the peer to receive a doubly-wrapped reply.
     fn handle(&self, from_pid: Pid, message: SystemMessage) -> Option<Term>;
 }
 

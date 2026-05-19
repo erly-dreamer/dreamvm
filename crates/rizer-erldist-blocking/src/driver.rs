@@ -319,6 +319,24 @@ impl BlockingDistState {
 // Private helpers
 // ---------------------------------------------------------------------------
 
+/// Hex-dump an outbound dist frame to stderr when `RIZER_DIST_HEXDUMP` is set.
+///
+/// The env-var gate keeps the hot path zero-overhead in production (a single
+/// `std::env::var` check returns immediately when the var is unset). When the
+/// var IS set, every outbound `DistMessage`'s encoded bytes are printed as a
+/// single hex line tagged `[dist_send]`. Reach for this when investigating
+/// wire-level protocol bugs against real OTP peers; the bytes can be diffed
+/// against what OTP itself would emit for the equivalent logical send.
+///
+/// Limitation: tick frames are not captured (they go through the dedicated
+/// `send_tick` path); only `DistMessage`-bearing frames appear.
+fn maybe_hexdump_send(bytes: &[u8]) {
+    if std::env::var("RIZER_DIST_HEXDUMP").is_ok() {
+        let hex: String = bytes.iter().map(|b| format!("{:02x}", b)).collect();
+        eprintln!("[dist_send] {} bytes: {}", bytes.len(), hex);
+    }
+}
+
 /// Write as much of `buf` as the transport accepts without blocking.
 ///
 /// Successfully written bytes are drained from `buf`. Returns `Ok(())` when
@@ -530,6 +548,8 @@ pub fn send<T: BlockingTransport>(
         .send(msg)
         .map_err(|source| DriverError::EncodeOnSend { source })?;
 
+    maybe_hexdump_send(&bytes);
+
     // Enforce the cap before extending so an overflow does not corrupt
     // write_buf state for subsequent calls.
     let projected = state.write_buf.len() + bytes.len();
@@ -584,6 +604,8 @@ pub fn send_blocking<T: BlockingTransport>(
     let bytes = conn
         .send(msg)
         .map_err(|source| DriverError::EncodeOnSend { source })?;
+
+    maybe_hexdump_send(&bytes);
 
     // Check cap before queuing.
     let projected = state.write_buf.len() + bytes.len();

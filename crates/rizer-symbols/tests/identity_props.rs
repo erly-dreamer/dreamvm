@@ -287,10 +287,13 @@ fn ref_too_many_ids_rejected() {
     assert_eq!(result, Err(ConstructionError::InvalidRefLen));
 }
 
-/// `Ref::new` with `ids[..len]` equals `Ref::new` with `ids[..len]` padded by
-/// trailing zeros -- the significant prefix is what matters.
+/// `Ref::new` preserves `ids.len()` exactly; refs constructed with different
+/// lengths are NOT equal even when the value-bearing prefix matches. This is
+/// load-bearing for OTP's alias-pid-refs where a 5-word ref with `refn[4] = 0`
+/// must NOT canonicalise to a 4-word ref (the wire word count is the type
+/// discriminator on OTP's side; see `docs/upstream-footguns.md`).
 #[test]
-fn ref_zero_tail_equality() {
+fn ref_length_preserved_not_stripped() {
     let node = atom("foo@bar");
     let short = [10u32, 20];
     let padded = [10u32, 20, 0, 0, 0];
@@ -298,9 +301,9 @@ fn ref_zero_tail_equality() {
     let r1 = Ref::new(node.clone(), 1, &short).expect("valid");
     let r2 = Ref::new(node.clone(), 1, &padded).expect("valid");
 
-    // Both should be equal: the significant ids are the same, and the
-    // zero-init contract means the trailing slots in r1 are also zero.
-    assert_eq!(r1, r2);
+    assert_eq!(r1.ids(), &[10, 20]);
+    assert_eq!(r2.ids(), &[10, 20, 0, 0, 0]);
+    assert_ne!(r1, r2, "different lengths must not be equal");
 }
 
 proptest! {
@@ -312,32 +315,31 @@ proptest! {
         let node = atom("test@host");
         let r = Ref::new(node.clone(), creation, &ids)
             .expect("valid len in 1..=5 must succeed");
-        // Ref::new normalises trailing zeros: compare against the normalised
-        // form, not the raw input. Strip trailing zeros, keeping at least one.
-        let sig_len = ids.iter().rposition(|&x| x != 0).map_or(1, |p| p + 1);
-        let expected = &ids[..sig_len];
-        prop_assert_eq!(r.ids(), expected);
+        // Length is preserved exactly; ids() returns the input verbatim.
+        prop_assert_eq!(r.ids(), ids.as_slice());
         prop_assert_eq!(r.creation(), creation);
         prop_assert_eq!(r.node(), &node);
     }
 }
 
-// Same significant prefix with different trailing zeros must be equal.
+// Same data + same length compare equal; different lengths do not.
 proptest! {
     #[test]
-    fn ref_zero_tail_equality_proptest(
+    fn ref_equality_requires_same_length(
         creation in arb_creation(),
         sig in proptest::collection::vec(any::<u32>(), 1..=REF_MAX_IDS),
     ) {
         let node = atom("foo@bar");
-        // Build a padded version by appending zeros up to REF_MAX_IDS.
-        let mut padded = sig.clone();
-        while padded.len() < REF_MAX_IDS {
+        let r1 = Ref::new(node.clone(), creation, &sig).expect("valid");
+        let r2 = Ref::new(node.clone(), creation, &sig).expect("valid");
+        prop_assert_eq!(&r1, &r2);
+        // A length-changing pad MUST NOT compare equal.
+        if sig.len() < REF_MAX_IDS {
+            let mut padded = sig.clone();
             padded.push(0);
+            let r_padded = Ref::new(node.clone(), creation, &padded).expect("valid");
+            prop_assert_ne!(&r1, &r_padded);
         }
-        let r_sig = Ref::new(node.clone(), creation, &sig).expect("valid");
-        let r_padded = Ref::new(node.clone(), creation, &padded).expect("valid");
-        prop_assert_eq!(r_sig, r_padded);
     }
 }
 
@@ -542,13 +544,15 @@ fn ref_all_zero_single() {
     assert_eq!(r.creation(), 1);
 }
 
-/// A padded all-zero slice (all elements zero) normalises to a single zero word.
+/// A padded all-zero slice preserves its declared length; the 3-zero ref is
+/// NOT the same as the 1-zero ref. (Length-as-discriminator; see the
+/// `ref_length_preserved_not_stripped` test above.)
 #[test]
-fn ref_all_zero_padded_normalises_to_single() {
+fn ref_all_zero_padded_keeps_length() {
     let node = atom("nonode@nohost");
     let single = Ref::new(node.clone(), 1, &[0]).expect("valid");
     let padded = Ref::new(node.clone(), 1, &[0, 0, 0]).expect("valid");
-    // Both should be equal: padded trailing zeros are stripped back to one word.
-    assert_eq!(single, padded);
-    assert_eq!(padded.ids(), &[0u32]);
+    assert_eq!(single.ids(), &[0u32]);
+    assert_eq!(padded.ids(), &[0u32, 0, 0]);
+    assert_ne!(single, padded);
 }

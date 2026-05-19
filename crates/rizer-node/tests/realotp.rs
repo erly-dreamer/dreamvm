@@ -1261,14 +1261,9 @@ fn system_message_handler_get_state() {
     impl SystemMessageHandler for GetStateHandler {
         fn handle(&self, _from_pid: Pid, message: SystemMessage) -> Option<Term> {
             match message {
-                // sys.erl's `send_system_msg/2` unwraps `{ok, Res} -> Res`, so
-                // the responder must wrap the state in `{ok, _}`. The
-                // per-message reply convention is owned by the user-side
-                // handler at v0.1 (no auto-wrap).
-                SystemMessage::GetState => Some(Term::Tuple(vec![
-                    Term::Atom(atom("ok")),
-                    Term::Atom(atom("my_state")),
-                ])),
+                // Return the bare value; `dispatch_system_message` auto-wraps
+                // with `{ok, _}` per the sys.erl unwrap convention.
+                SystemMessage::GetState => Some(Term::Atom(atom("my_state"))),
                 _ => None,
             }
         }
