@@ -136,6 +136,7 @@ pub fn erl_available() -> bool {
 
 /// Ephemeral `epmd -daemon -port <port>` child. Killed via
 /// `epmd -kill` plus `Child::kill` on `Drop`.
+#[derive(Debug)]
 pub struct EpmdGuard {
     child: Child,
     port: u16,
@@ -176,6 +177,7 @@ impl Drop for EpmdGuard {
 }
 
 /// Ephemeral `erl` child. Killed via `Child::kill` on `Drop`.
+#[derive(Debug)]
 pub struct OtpNodeGuard {
     child: Child,
 }
@@ -259,6 +261,7 @@ impl OtpNodeSpec {
 /// before the `epmd` daemon. This matches the historical per-crate
 /// guard ordering and keeps the dist port alive while the node
 /// shuts down.
+#[derive(Debug)]
 pub struct OtpFixture {
     _node: OtpNodeGuard,
     _epmd: EpmdGuard,
