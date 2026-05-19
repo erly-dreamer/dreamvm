@@ -63,7 +63,7 @@ impl TryFrom<u8> for Protocol {
 ///
 /// Reference: `erl_epmd.erl:438-447` for the OTP client encoder;
 /// `epmd_srv.c:807-830` for the daemon-side decoder and validation.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RegisterRequest {
     /// Short node name (the `name` part of `name@host`), UTF-8,
     /// 1..=1020 bytes (MAXSYMLEN) and 1..=255 characters (verify_utf8),
