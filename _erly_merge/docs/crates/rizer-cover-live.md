@@ -347,7 +347,7 @@ pub enum CoverLiveError {
     /// module compiled without `[line_coverage]`).
     CoverModeUnsupported { mode: CoverageMode, path: CoverPath },
     /// Form-patch path failed to recompile / reload a module.
-    InstrumentationFailed { module: Atom, source: String },
+    InstrumentationFailed { module: Atom, reason: String },
     /// Form-patch path needs `rizer_companion` for the
     /// beam-loading helpers; absent peer-side library.
     CompanionRequired { reason: &'static str },

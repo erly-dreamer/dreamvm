@@ -1049,3 +1049,50 @@ plus chain validation, and the inbound path wires its own
 `docs/crates/rizer-erldist-tls-blocking.md` (`TlsListener::bind`
 contract) and `~/github/erlang/otp/lib/ssl/src/inet_tls_dist.erl`
 (`accept_one/3`, `do_setup/7`).
+
+## Why does `rizer-node` ship as multiple chunks when the single-commit buildout is the project norm?
+
+**Question.** Memory + scope-doc language both say crate buildouts
+ship as single `feat()` commits ("skeleton + parser + tests +
+fixtures + oracle" in one go). Recent wave-3 buildouts
+(`rizer-cluster-fanout`, `rizer-anchor`) each landed as one ~2k
+LoC commit. `rizer-node`'s buildout is split into five chunks
+(scaffold + lifecycle + mailbox + responders + realotp). What
+broke the norm?
+
+**Answer.** The `rizer-node` DoD is qualitatively larger than the
+wave-3 crates. Seven internal subsystems, a multi-trait handler
+surface, two modes (B + C) with different protocol surfaces, link
+/ monitor / exit semantics, both inbound and outbound peer
+management, and a real-OTP integration test matrix. Realistic LoC
+estimate is 4-6k. That exceeds two limits at once:
+
+- **Subagent context budget.** A sonnet implementer can produce a
+  cohesive ~2k-LoC commit; a 5k-LoC dispatch reliably hits
+  context exhaustion mid-buildout (memory: re-dispatch fresh
+  subagent on context exhaustion). The fix-on-exhaustion pattern
+  is more expensive than chunking up front.
+- **Review-as-documentation budget.** A fresh-eyes reviewer
+  reading 5k LoC of diff cold cannot apply the same scrutiny as
+  on 1.5k LoC. The chunk-boundary review (loop.md Q9) loses
+  signal when the chunk crosses a reader-cost threshold.
+
+The chunking discipline applied: each chunk is a coherent
+functional slice, not a "fragment of a slice" -- subsystem
+scaffold + identity + names, then lifecycle (start + acceptor),
+then mailbox + send + link, then handler-surface (spawn +
+global + net_kernel + sys), then realotp + status flip. Each
+chunk gets its own fresh-eyes review at the boundary. The crate
+ships ready when the last chunk lands; Status flips once, at the
+end. This is *not* a precedent for fragmenting wave-3-sized
+buildouts -- the norm there stands. The trigger for chunking is
+"the cohesive buildout exceeds either the sonnet context budget
+or the reviewer reader-cost budget." Future buildouts of
+similar size to `rizer-node` (the planned `rizer-cluster-mutate`
+is the leading candidate) inherit the same exception.
+
+The earlier "fragment buildouts into per-slice commits to give
+Q9 more transitions" guidance (now removed from `loop.md`) was
+the wrong reaction to a related concern; it produced fragments
+without functional cohesion. The current shape is functional
+slices, not arbitrary slices.
