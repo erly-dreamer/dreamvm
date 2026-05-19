@@ -314,7 +314,7 @@ fn start_no_epmd_binds_listener_and_returns_port() {
 }
 
 // ---------------------------------------------------------------------------
-// Node::start_no_epmd: composes registries (replaces the chunk-1 for_test test)
+// Node::start_no_epmd: composes registries
 // ---------------------------------------------------------------------------
 
 #[test]

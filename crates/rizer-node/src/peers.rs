@@ -9,9 +9,6 @@ use rizer_symbols::NodeName;
 use crate::events::PeerDirection;
 
 /// State stored for each connected peer.
-// `direction`, `creation`, and `dflags` are read in later chunks (message
-// dispatch, stats) but unused in chunk 2. Allow the warning rather than
-// prematurely adding accessors.
 #[allow(dead_code)]
 pub(crate) struct PeerEntry {
     /// Whether this peer dialled us or we dialled them.

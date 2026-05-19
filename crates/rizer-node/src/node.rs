@@ -263,10 +263,7 @@ impl Node {
                 // Use a zero-duration poll to flush buffered events and check
                 // the tick deadline without blocking.
                 match entry.connection.poll(Duration::ZERO) {
-                    Ok(_events) => {
-                        // Inbound message dispatch is handled in a later chunk;
-                        // discard events for now.
-                    }
+                    Ok(_events) => {}
                     Err(DistBlockingError::PeerNotResponding) => {
                         self.pending_events.push_back(NodeEvent::PeerDisconnected {
                             node: name.clone(),
