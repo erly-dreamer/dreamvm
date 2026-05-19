@@ -24,7 +24,7 @@
 //! `{error, not_found}` -> `Ok(None)` mapping, but implemented via the
 //! BIF-raises-badarg path instead of an explicit ok/error protocol.
 
-use rizer_etf::Term;
+use rizer_etf::{Sign, Term};
 
 use crate::error::PersistentTermError;
 use crate::types::PersistentTermInfo;
@@ -245,14 +245,41 @@ pub fn parse_info_reply(
     })
 }
 
-/// Extract a `u64` from an integer `Term`. Accepts `SmallInteger` and
-/// `Integer` (non-negative, fits in u64). Any other shape -- including
-/// `BigInt`, a negative `Integer`, a non-integer term -- surfaces as
-/// `UnexpectedReply` rather than collapsing to `MissingInfoKey`.
+/// Extract a `u64` from an integer `Term`.
+///
+/// Accepts:
+/// - `SmallInteger` (u8): always fits.
+/// - `Integer` (i32): accepted when non-negative.
+/// - `BigInt` with `Sign::Positive` and at most 8 little-endian base-256
+///   digits (i.e. the value fits in u64): accepted.
+///
+/// OTP's `non_neg_integer()` spec covers all non-negative integers with no
+/// size bound. `BigInt` represents `SMALL_BIG_EXT`/`LARGE_BIG_EXT` and arises
+/// for values that exceed i32::MAX -- e.g. `memory` values above ~2 GiB on
+/// a heavily-loaded node.
+///
+/// Any shape that cannot be narrowed to a non-negative u64 -- a negative
+/// `Integer`, a negative `BigInt`, a `BigInt` exceeding u64::MAX, or any
+/// non-integer term -- surfaces as `UnexpectedReply` rather than collapsing
+/// to `MissingInfoKey`.
 fn extract_nonneg_int(t: Term, call: &'static str) -> Result<u64, PersistentTermError> {
     match t {
         Term::SmallInteger(n) => Ok(u64::from(n)),
         Term::Integer(n) if n >= 0 => Ok(u64::try_from(n).expect("non-negative i32 fits u64")),
+        Term::BigInt(ref big) if big.sign == Sign::Positive && big.digits.len() <= 8 => {
+            // Little-endian base-256: accumulate from most-significant to least.
+            let mut value: u64 = 0;
+            for &byte in big.digits.iter().rev() {
+                value = value
+                    .checked_shl(8)
+                    .and_then(|v| v.checked_add(u64::from(byte)))
+                    .ok_or_else(|| PersistentTermError::UnexpectedReply {
+                        call,
+                        term: Box::new(t.clone()),
+                    })?;
+            }
+            Ok(value)
+        }
         other => Err(PersistentTermError::UnexpectedReply {
             call,
             term: Box::new(other),

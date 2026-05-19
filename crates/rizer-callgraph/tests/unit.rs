@@ -191,6 +191,22 @@ fn arity_overflow_is_dynamic() {
 }
 
 #[test]
+fn arity_255_is_remote_call() {
+    // 255 args: exact u8 boundary -- arity_to_u8 succeeds, call is remote.
+    let args: Vec<Cerl> = (0..255).map(|_| lit_int(0)).collect();
+    let body = call(lit_atom("erlang"), lit_atom("foo"), args);
+    let m = mk_module("m", vec![(fname("f", 0), body)]);
+    let g = build(&m);
+    let f = fref("m", "f", 0);
+    let target = fref("erlang", "foo", 255);
+    assert_eq!(g.dynamic_count(&f), 0);
+    assert_eq!(
+        g.remote_calls.get(&f).unwrap(),
+        &[target].into_iter().collect(),
+    );
+}
+
+#[test]
 fn function_with_no_callees_still_in_defined() {
     let body = lit_int(0);
     let m = mk_module("m", vec![(fname("f", 0), body)]);

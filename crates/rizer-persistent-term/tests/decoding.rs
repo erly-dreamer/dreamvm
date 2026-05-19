@@ -367,21 +367,73 @@ fn info_empty_map_surfaces_missing_count_key() {
     assert!(matches!(err, PersistentTermError::MissingInfoKey { .. }));
 }
 
+/// OTP's `non_neg_integer()` spec covers all non-negative integers including
+/// values beyond i32::MAX. `Term::BigInt` is the rizer-etf representation for
+/// `SMALL_BIG_EXT`/`LARGE_BIG_EXT`. A positive BigInt that fits in u64
+/// (at most 8 little-endian base-256 digits, sign == Positive) must be
+/// decoded successfully -- e.g. a system with >2 GiB of persistent-term
+/// memory returns a BigInt for the `memory` field.
 #[test]
-fn info_bigint_count_surfaces_unexpected_reply_not_missing_key() {
-    // A BigInt value for count is wire-shape OTP could in principle send
-    // (non_neg_integer() admits arbitrary precision). The decoder cannot
-    // narrow it to u64, so it must surface UnexpectedReply rather than
-    // collapse to MissingInfoKey -- the key is present, the value just
-    // does not fit.
+fn info_bigint_memory_fitting_u64_decodes_successfully() {
+    use rizer_etf::{BigInt, Sign};
+    // 3_000_000_000 bytes (> i32::MAX ~2.1 GiB) encoded as little-endian
+    // base-256: 3_000_000_000 = 0xB2D05E00
+    // digits: [0x00, 0x5E, 0xD0, 0xB2] (little-endian)
+    let three_gb: u64 = 3_000_000_000;
+    let digits: Vec<u8> = {
+        let mut d = Vec::new();
+        let mut v = three_gb;
+        while v > 0 {
+            d.push((v & 0xFF) as u8);
+            v >>= 8;
+        }
+        d
+    };
+    let bigint_value = Term::BigInt(BigInt {
+        sign: Sign::Positive,
+        digits,
+    });
+    let reply = Term::Map(vec![
+        (atom_term("count"), integer_term(10)),
+        (atom_term("memory"), bigint_value),
+    ]);
+    let info = parse_info_reply(reply, INFO).expect("3 GiB BigInt should decode");
+    assert_eq!(info.memory, three_gb);
+    assert_eq!(info.count, 10);
+}
+
+#[test]
+fn info_bigint_count_exceeding_u64_surfaces_unexpected_reply() {
+    // A BigInt that exceeds u64::MAX cannot be narrowed; must surface
+    // UnexpectedReply rather than collapse to MissingInfoKey -- the key is
+    // present, the value just does not fit in u64.
     use rizer_etf::{BigInt, Sign};
     let bigint_value = Term::BigInt(BigInt {
         sign: Sign::Positive,
-        digits: vec![0, 0, 0, 0, 0, 0, 0, 0, 1], // 2^64, exceeds u64
+        digits: vec![0, 0, 0, 0, 0, 0, 0, 0, 1], // 2^64, exceeds u64::MAX
     });
     let reply = Term::Map(vec![
         (atom_term("count"), bigint_value),
         (atom_term("memory"), integer_term(64)),
+    ]);
+    let err = parse_info_reply(reply, INFO).expect_err("should fail");
+    assert!(
+        matches!(err, PersistentTermError::UnexpectedReply { .. }),
+        "expected UnexpectedReply, got {err:?}"
+    );
+}
+
+#[test]
+fn info_bigint_negative_surfaces_unexpected_reply() {
+    // A negative BigInt (sign == Negative) cannot fit in u64.
+    use rizer_etf::{BigInt, Sign};
+    let bigint_value = Term::BigInt(BigInt {
+        sign: Sign::Negative,
+        digits: vec![1],
+    });
+    let reply = Term::Map(vec![
+        (atom_term("count"), integer_term(5)),
+        (atom_term("memory"), bigint_value),
     ]);
     let err = parse_info_reply(reply, INFO).expect_err("should fail");
     assert!(

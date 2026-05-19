@@ -6,6 +6,11 @@ use std::process::Command;
 use crate::error::{ParseError, ProbeError};
 use crate::types::{DepNode, DepTree, SourceTag, ToolKind, VersionSpec};
 
+// Depth cap: correctness bound, not a security limit (trust model: user's own
+// toolchain).  Real-world dep trees top out well below this; at 128 levels the
+// recursion is almost certainly a fabricated or corrupt input.
+const PARSER_DEPTH_CAP: usize = 128;
+
 // ---------------------------------------------------------------------------
 // Subprocess wrapper
 // ---------------------------------------------------------------------------
@@ -187,6 +192,16 @@ fn parse_mix_children(
     start: usize,
     parent_depth: usize,
 ) -> Result<(Vec<DepNode>, usize), ParseError> {
+    if parent_depth >= PARSER_DEPTH_CAP {
+        return Err(ParseError {
+            tool: ToolKind::Mix,
+            line: start + 1,
+            detail: format!(
+                "nesting depth limit exceeded ({PARSER_DEPTH_CAP}): input is likely \
+                 corrupt or artificially constructed"
+            ),
+        });
+    }
     let target_depth = parent_depth + 1;
     let mut children = Vec::new();
     let mut i = start;

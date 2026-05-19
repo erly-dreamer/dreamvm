@@ -662,6 +662,40 @@ fn external_format_heap_entry() {
 }
 
 // ---------------------------------------------------------------------------
+// Happy-path: InfoString inline term
+// ---------------------------------------------------------------------------
+
+#[test]
+fn info_string_inline_term_passthrough() {
+    // S<text> is an inline TermValue that the emitter writes when it cannot
+    // encode a term in the normal way. It is not a HeapEntry; it appears as
+    // an element of a Cons or Tuple. Use a single-element tuple so the 'S'
+    // tag is the only inline term on the line (InfoString consumes the rest
+    // of the line). The resolver's resolve_term branch for TermValue::InfoString
+    // is a verbatim passthrough -- the diagnostic string is carried through
+    // to ResolvedTerm::InfoString unchanged.
+    let body = concat!(
+        "=proc_heap:<0.1.0>\n",
+        "100:t1:Sdump-level diagnostic: term too large to encode\n",
+    );
+    let bytes = build_dump(body);
+    let mut cd = from_bytes(&bytes).expect("dump should parse");
+    cd.load_all_terms();
+    let resolver = HeapResolver::new(&cd);
+
+    let result = resolver
+        .resolve_at(0x100)
+        .expect("0x100 should be registered");
+    assert_eq!(
+        result,
+        ResolvedTerm::Tuple(vec![ResolvedTerm::InfoString(
+            "dump-level diagnostic: term too large to encode".to_string()
+        )]),
+        "InfoString element should pass through as ResolvedTerm::InfoString"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Sad-path: RefcBinary -> truncated binary section vs unregistered address
 // ---------------------------------------------------------------------------
 

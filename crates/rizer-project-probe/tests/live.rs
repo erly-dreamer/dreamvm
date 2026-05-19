@@ -1,17 +1,12 @@
 //! Live smoke tests: shell out to each tool against the fixture projects.
 //!
-//! Tests remain `#[ignore]`-gated because they shell out to `mix`, `rebar3`,
-//! and `gleam` with no programmatic self-skip path (unlike the OtpFixture
-//! family, which detects a missing binary and returns without failing).
-//! TODO: add a `tool_available("mix")` / `tool_available("rebar3")` /
-//! `tool_available("gleam")` guard to each test body so they can run in
-//! standard `cargo test --workspace` without the gate.
+//! Each test calls `tool_available(name)` at entry and returns early (without
+//! failing) when the binary is not on PATH -- the same self-skip pattern the
+//! OtpFixture family uses for `erl`. Tests therefore run automatically in
+//! `cargo test --workspace` when `mise install` has been run; no `--ignored`
+//! flag is needed.
 //!
-//! Run with:
-//!
-//!   cargo test --test live -- --ignored
-//!
-//! Requirements:
+//! Requirements when tools are available:
 //!
 //! - `mise install` has been run (fetches pinned mix/rebar3/gleam).
 //! - Fixture deps have been fetched:
@@ -20,6 +15,7 @@
 //!   - `gleam deps download` (in tests/fixtures/projects/gleam_demo/)
 
 use std::path::PathBuf;
+use std::process::{Command, Stdio};
 
 use rizer_project_probe::{
     SourceTag, VersionSpec, gleam_deps_list, gleam_deps_tree, mix_deps_tree, rebar3_tree,
@@ -34,13 +30,29 @@ fn fixture_path(name: &str) -> PathBuf {
         .join(name)
 }
 
+/// Returns true if `name` is available on PATH.  Used to self-skip live tests
+/// when the required build tool has not been installed (e.g. `mise install` not
+/// yet run in a fresh checkout).
+fn tool_available(name: &str) -> bool {
+    Command::new(name)
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
 // ---------------------------------------------------------------------------
 // Mix live smoke
 // ---------------------------------------------------------------------------
 
 #[test]
-#[ignore]
 fn live_mix() {
+    if !tool_available("mix") {
+        eprintln!("mix not on PATH -- skipping live_mix (run `mise install` to enable)");
+        return;
+    }
     let root = fixture_path("mix_demo");
     let tree = mix_deps_tree(&root).expect("mix deps.tree should succeed");
 
@@ -68,8 +80,11 @@ fn live_mix() {
 // ---------------------------------------------------------------------------
 
 #[test]
-#[ignore]
 fn live_rebar3() {
+    if !tool_available("rebar3") {
+        eprintln!("rebar3 not on PATH -- skipping live_rebar3 (run `mise install` to enable)");
+        return;
+    }
     let root = fixture_path("rebar3_demo");
     let tree = rebar3_tree(&root).expect("rebar3 tree should succeed");
 
@@ -95,8 +110,11 @@ fn live_rebar3() {
 // ---------------------------------------------------------------------------
 
 #[test]
-#[ignore]
 fn live_gleam_tree() {
+    if !tool_available("gleam") {
+        eprintln!("gleam not on PATH -- skipping live_gleam_tree (run `mise install` to enable)");
+        return;
+    }
     let root = fixture_path("gleam_demo");
     let tree = gleam_deps_tree(&root).expect("gleam deps tree should succeed");
 
@@ -107,8 +125,11 @@ fn live_gleam_tree() {
 }
 
 #[test]
-#[ignore]
 fn live_gleam_list() {
+    if !tool_available("gleam") {
+        eprintln!("gleam not on PATH -- skipping live_gleam_list (run `mise install` to enable)");
+        return;
+    }
     let root = fixture_path("gleam_demo");
     let deps = gleam_deps_list(&root).expect("gleam deps list should succeed");
 

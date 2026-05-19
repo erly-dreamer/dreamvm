@@ -7,6 +7,11 @@ use crate::error::{ParseError, ProbeError};
 use crate::latin1_escape::decode_latin1_escapes;
 use crate::types::{DepNode, DepTree, SourceTag, ToolKind, VersionSpec};
 
+// Depth cap: correctness bound, not a security limit (trust model: user's own
+// toolchain).  Real-world dep trees top out well below this; at 128 levels the
+// recursion is almost certainly a fabricated or corrupt input.
+const PARSER_DEPTH_CAP: usize = 128;
+
 // ---------------------------------------------------------------------------
 // Subprocess wrapper
 // ---------------------------------------------------------------------------
@@ -160,6 +165,16 @@ fn build_rebar3_subtree(
     start: usize,
     root_depth: usize,
 ) -> Result<DepNode, ParseError> {
+    if root_depth >= PARSER_DEPTH_CAP {
+        return Err(ParseError {
+            tool: ToolKind::Rebar3,
+            line: start + 1,
+            detail: format!(
+                "nesting depth limit exceeded ({PARSER_DEPTH_CAP}): input is likely \
+                 corrupt or artificially constructed"
+            ),
+        });
+    }
     let root_line = lines[start];
     let (name, version, source) = parse_rebar3_node_line(root_line, start + 1)?;
 

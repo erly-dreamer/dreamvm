@@ -6,6 +6,11 @@ use std::process::Command;
 use crate::error::{ParseError, ProbeError};
 use crate::types::{DepNode, DepTree, ResolvedDep, SourceTag, ToolKind, VersionSpec};
 
+// Depth cap: correctness bound, not a security limit (trust model: user's own
+// toolchain).  Real-world dep trees top out well below this; at 128 levels the
+// recursion is almost certainly a fabricated or corrupt input.
+const PARSER_DEPTH_CAP: usize = 128;
+
 // ---------------------------------------------------------------------------
 // Subprocess wrappers
 // ---------------------------------------------------------------------------
@@ -176,6 +181,16 @@ fn build_gleam_children(
     start: usize,
     parent_depth: usize,
 ) -> Result<Vec<DepNode>, ParseError> {
+    if parent_depth >= PARSER_DEPTH_CAP {
+        return Err(ParseError {
+            tool: ToolKind::Gleam,
+            line: start + 1,
+            detail: format!(
+                "nesting depth limit exceeded ({PARSER_DEPTH_CAP}): input is likely \
+                 corrupt or artificially constructed"
+            ),
+        });
+    }
     let target_depth = parent_depth + 1;
     let mut children = Vec::new();
     let mut i = start;
