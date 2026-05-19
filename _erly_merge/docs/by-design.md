@@ -1087,9 +1087,14 @@ ships ready when the last chunk lands; Status flips once, at the
 end. This is *not* a precedent for fragmenting wave-3-sized
 buildouts -- the norm there stands. The trigger for chunking is
 "the cohesive buildout exceeds either the sonnet context budget
-or the reviewer reader-cost budget." Future buildouts of
-similar size to `rizer-node` (the planned `rizer-cluster-mutate`
-is the leading candidate) inherit the same exception.
+or the reviewer reader-cost budget." Future buildouts of similar
+size inherit the same exception; the two currently anticipated
+are `rizer-cover-live` (Wave 5; composes `rizer-cover` codec +
+`rizer-rpc` + `rizer-erl-rewrite` + `rizer-anchor` +
+`rizer-dist-pool` + `rizer-cluster-fanout` + widened
+`rizer-cluster` into one consumer-facing handle) and the planned
+post-Wave-5 `rizer-cluster-mutate` (mutating sibling of
+`rizer-cluster` across the same BIF surface).
 
 The earlier "fragment buildouts into per-slice commits to give
 Q9 more transitions" guidance (now removed from `loop.md`) was

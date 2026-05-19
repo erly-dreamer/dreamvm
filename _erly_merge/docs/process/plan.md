@@ -42,8 +42,10 @@ outbound `connect` / `disconnect`, peer registry). 19 tests;
 gates green. Chunk 3 next: mailbox manager (subscribe + overflow
 policies), `send`, link / monitor / exit, `GenCallEnvelope`
 decoder + `reply_gen_call`, `NodeReplyHandle` queue. Chunks 4-5
-follow per task list. ADR-0023 / ADR-0024 implementation sweeps
-ride this wave once `Rpc::with_node` lands.
+follow per task list. `Rpc::with_node` (the `rizer-rpc` Node-bound
+constructor per ADR 0022) lands in chunk 3 alongside the mailbox
+machinery it depends on; the ADR-0024 implementation sweep (adding
+`with_node` to all existing `-live` crates) follows post-Wave-4.
 
 ## Last completed
 
