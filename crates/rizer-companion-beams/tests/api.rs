@@ -121,12 +121,8 @@ fn for_otp_major_above_range_returns_none() {
 #[test]
 fn bundled_beams_parse_cleanly() {
     for entry in all() {
-        let parsed = ParsedBeam::parse(entry.bytes).unwrap_or_else(|e| {
-            panic!(
-                "OTP {}: ParsedBeam::parse failed: {e}",
-                entry.otp_major
-            )
-        });
+        let parsed = ParsedBeam::parse(entry.bytes)
+            .unwrap_or_else(|e| panic!("OTP {}: ParsedBeam::parse failed: {e}", entry.otp_major));
 
         // Atom table must contain the module name.
         let atom_names: Vec<&str> = parsed.atoms().iter().map(|a| a.as_str()).collect();
@@ -140,9 +136,7 @@ fn bundled_beams_parse_cleanly() {
         // Attr chunk must be present and decode cleanly.
         let attr_term = parsed
             .attributes()
-            .unwrap_or_else(|| {
-                panic!("OTP {}: Attr chunk absent", entry.otp_major)
-            })
+            .unwrap_or_else(|| panic!("OTP {}: Attr chunk absent", entry.otp_major))
             .unwrap_or_else(|e| {
                 panic!("OTP {}: Attr chunk ETF decode failed: {e}", entry.otp_major)
             });

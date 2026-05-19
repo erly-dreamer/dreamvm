@@ -128,6 +128,13 @@ fn alive2x_resp_rejected() -> Vec<u8> {
     vec![118, 1, 0, 0, 0, 0]
 }
 
+/// ALIVE2_RESP (tag 121, legacy pre-OTP-23): accepted, 16-bit creation.
+/// [0x79, 0x00, hi, lo]
+fn alive2_resp_ok(creation: u16) -> Vec<u8> {
+    let c = creation.to_be_bytes();
+    vec![121, 0, c[0], c[1]]
+}
+
 /// PORT2_RESP for a found node: "mynode" at port 9999, Normal, TcpIpv4,
 /// hi=6, lo=6, extra=[].
 fn port2_resp_found() -> Vec<u8> {
@@ -248,6 +255,31 @@ fn register_rejected() {
         ),
         "unexpected error: {err}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// register: legacy ALIVE2_RESP (tag 121, pre-OTP-23)
+// ---------------------------------------------------------------------------
+
+/// Pins the legacy ALIVE2_RESP (tag 121, 16-bit creation) code path in
+/// `register`. The 16-bit creation is widened to `u32` by the decoder;
+/// this test verifies the widening and that the adapter reads exactly 3
+/// continuation bytes (total = 4) for tag 121.
+#[test]
+fn register_legacy_alive2_resp() {
+    let (port, handle) = spawn_register_harness(alive2_resp_ok(0x0102));
+
+    let req = RegisterRequest::new("legacynode".to_owned(), 6666);
+    let opts = opts_loopback(port);
+    let reg = register(&req, &opts).expect("register with legacy ALIVE2_RESP");
+
+    // 0x0102 as u16 widened to u32 must be 258.
+    assert_eq!(reg.creation(), 0x0102u32);
+    assert_eq!(reg.name(), "legacynode");
+    assert_eq!(reg.listen_port(), 6666);
+
+    drop(reg);
+    let _ = handle.join();
 }
 
 // ---------------------------------------------------------------------------

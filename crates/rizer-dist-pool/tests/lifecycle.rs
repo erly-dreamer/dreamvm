@@ -914,6 +914,84 @@ fn poll_events_drains_queue() {
 // add_peer idempotence / re-arm
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// fan_out_wait_connecting
+// ---------------------------------------------------------------------------
+
+/// With `fan_out_wait_connecting = true`, a `Connecting` peer that succeeds
+/// on its first attempt lands in `successes` rather than `skipped`.
+#[test]
+fn fan_out_wait_connecting_includes_newly_up_peer() {
+    let config = PoolConfig {
+        reconnect: ReconnectPolicy::None,
+        tick_interval: SHORT,
+        max_pending_events: 128,
+        fan_out_wait_connecting: true,
+        jitter_rng: None,
+    };
+    let mut pool: Pool<MockAdapter> = Pool::with_connector(config, |_| Ok(healthy_adapter()));
+    let n = node("target@127.0.0.1");
+    pool.add_peer(n.clone()); // -> Connecting; no tick yet
+
+    let result: FanOutResult<(), ()> = pool.fan_out(|_, _| Ok(()));
+    assert_eq!(
+        result.successes.len(),
+        1,
+        "wait_connecting=true: Connecting peer should transition to Up and land in successes"
+    );
+    assert_eq!(result.skipped.len(), 0);
+    assert_eq!(result.failures.len(), 0);
+}
+
+/// With `fan_out_wait_connecting = true`, a `Connecting` peer that fails its
+/// initial connect lands in `skipped` (not `successes`).
+#[test]
+fn fan_out_wait_connecting_failed_connect_skipped() {
+    let queue: ConnectorQueue = [Err(ConnectError::Underlying(String::from("refused")))]
+        .into_iter()
+        .collect();
+    let mut pool = pool_from_queue(queue, ReconnectPolicy::None);
+    let n = node("target@127.0.0.1");
+    pool.add_peer(n.clone()); // -> Connecting; no tick yet
+
+    let result: FanOutResult<(), ()> = pool.fan_out(|_, _| Ok(()));
+    assert_eq!(
+        result.skipped.len(),
+        1,
+        "wait_connecting=true: Connecting peer that fails connect lands in skipped"
+    );
+    assert_eq!(result.successes.len(), 0);
+    assert_eq!(result.failures.len(), 0);
+}
+
+/// With `fan_out_wait_connecting = false` (default), a `Connecting` peer is
+/// skipped immediately without driving a tick.
+#[test]
+fn fan_out_no_wait_connecting_peer_skipped() {
+    let config = PoolConfig {
+        reconnect: ReconnectPolicy::None,
+        tick_interval: SHORT,
+        max_pending_events: 128,
+        fan_out_wait_connecting: false,
+        jitter_rng: None,
+    };
+    let mut pool: Pool<MockAdapter> = Pool::with_connector(config, |_| Ok(healthy_adapter()));
+    let n = node("target@127.0.0.1");
+    pool.add_peer(n.clone()); // -> Connecting; no tick yet
+
+    let result: FanOutResult<(), ()> = pool.fan_out(|_, _| Ok(()));
+    assert_eq!(
+        result.skipped.len(),
+        1,
+        "wait_connecting=false: Connecting peer lands in skipped"
+    );
+    assert!(
+        matches!(result.skipped[0].1, SkipReason::Connecting),
+        "expected SkipReason::Connecting"
+    );
+    assert_eq!(result.successes.len(), 0);
+}
+
 /// `add_peer` on a `Failed` peer re-arms it to `Connecting`.
 #[test]
 fn add_peer_rearms_failed_peer() {

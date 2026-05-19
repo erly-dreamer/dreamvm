@@ -538,29 +538,65 @@ impl<A: Adapter> Pool<A> {
         let mut failures = Vec::new();
         let mut skipped = Vec::new();
 
+        let wait_connecting = self.config.fan_out_wait_connecting;
+
         for (node, is_up) in snapshot {
             if !is_up {
-                let reason = match self.peers.get(&node).map(|e| &e.state) {
-                    Some(InternalState::Connecting) | None => SkipReason::Connecting,
-                    Some(InternalState::Reconnecting {
-                        attempt,
-                        next_try_at,
-                        ..
-                    }) => SkipReason::Reconnecting {
-                        attempt: *attempt,
-                        next_try_at: *next_try_at,
-                    },
-                    Some(InternalState::Failed { since, .. }) => {
-                        SkipReason::Failed { since: *since }
+                // When fan_out_wait_connecting is true, drive one tick to
+                // resolve any Connecting peer before deciding to skip it.
+                let is_connecting = matches!(
+                    self.peers.get(&node).map(|e| &e.state),
+                    Some(InternalState::Connecting)
+                );
+                if wait_connecting && is_connecting {
+                    let now = std::time::Instant::now();
+                    self.attempt_connect(&node, 1, false, now);
+                    // If the connect succeeded the peer is now Up; fall through
+                    // to the closure invocation below. Otherwise skip as usual.
+                    if !matches!(
+                        self.peers.get(&node).map(|e| &e.state),
+                        Some(InternalState::Up { .. })
+                    ) {
+                        let reason = match self.peers.get(&node).map(|e| &e.state) {
+                            Some(InternalState::Reconnecting {
+                                attempt,
+                                next_try_at,
+                                ..
+                            }) => SkipReason::Reconnecting {
+                                attempt: *attempt,
+                                next_try_at: *next_try_at,
+                            },
+                            Some(InternalState::Failed { since, .. }) => {
+                                SkipReason::Failed { since: *since }
+                            }
+                            _ => SkipReason::Connecting,
+                        };
+                        skipped.push((node, reason));
+                        continue;
                     }
-                    Some(InternalState::Up { .. }) => {
-                        // Snapshot said not Up; state cannot have changed
-                        // between snapshot and here (single-threaded, !Sync).
-                        unreachable!("snapshot said not Up")
-                    }
-                };
-                skipped.push((node, reason));
-                continue;
+                } else {
+                    let reason = match self.peers.get(&node).map(|e| &e.state) {
+                        Some(InternalState::Connecting) | None => SkipReason::Connecting,
+                        Some(InternalState::Reconnecting {
+                            attempt,
+                            next_try_at,
+                            ..
+                        }) => SkipReason::Reconnecting {
+                            attempt: *attempt,
+                            next_try_at: *next_try_at,
+                        },
+                        Some(InternalState::Failed { since, .. }) => {
+                            SkipReason::Failed { since: *since }
+                        }
+                        Some(InternalState::Up { .. }) => {
+                            // Snapshot said not Up; state cannot have changed
+                            // between snapshot and here (single-threaded, !Sync).
+                            unreachable!("snapshot said not Up")
+                        }
+                    };
+                    skipped.push((node, reason));
+                    continue;
+                }
             }
 
             let entry = self.peers.get_mut(&node).unwrap();
