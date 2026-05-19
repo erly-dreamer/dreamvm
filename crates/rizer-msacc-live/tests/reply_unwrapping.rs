@@ -197,6 +197,29 @@ fn stats_tuple_reply_is_unexpected() {
 }
 
 #[test]
+fn stats_improper_list_reply_is_unexpected() {
+    // An improper list (tail != Nil) is not a valid reply shape.
+    // BG 6: "Anything that is not a proper list (or Nil for an empty result)
+    // is UnexpectedReply." The wrapper must catch this before parse_term.
+    let improper = Term::List {
+        elements: vec![atom_term("scheduler")],
+        tail: Box::new(atom_term("not_nil")),
+    };
+    let (mut live, _sent) = build_live(vec![improper]);
+    let err = live.stats().unwrap_err();
+    assert!(
+        matches!(
+            err,
+            MsaccLiveError::UnexpectedReply {
+                call: "msacc:stats",
+                ..
+            }
+        ),
+        "expected UnexpectedReply for improper list, got {err:?}"
+    );
+}
+
+#[test]
 fn stats_list_with_malformed_thread_map_yields_decode() {
     // A list, but containing something that is not a valid thread map.
     let bad_thread = Term::SmallInteger(42);

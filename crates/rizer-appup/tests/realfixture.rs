@@ -80,9 +80,11 @@ fn test_all_fixtures_round_trip() {
         // is trivially true. The real check here is that from_term succeeds
         // on the original ETF term from OTP's file:consult output.
         //
-        // The full round-trip property (print -> from_term equality) is
-        // verified in proptest_round_trip.rs where we control the Term
-        // construction. For real fixtures, we assert:
+        // The proptest in proptest_round_trip.rs verifies the Term round-trip
+        // (instruction_to_term -> from_term) and that print_instruction does
+        // not panic. The full print -> parse round-trip (print_appup output
+        // re-parsed via from_source_bytes) is a tracked follow-on; it is not
+        // verified here or in the proptest today. For real fixtures, we assert:
         //   1. from_term succeeds (the parser handles real-world ETF shapes).
         //   2. print_appup produces non-empty, ASCII output.
         //   3. The printed output preserves the current_vsn.

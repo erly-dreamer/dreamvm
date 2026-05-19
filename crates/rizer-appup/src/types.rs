@@ -75,10 +75,11 @@ pub enum Instruction {
     // ---- High-level instructions ----------------------------------------
     /// `{update, Mod, ...}` -- synchronized code replacement.
     ///
-    /// All eight wire forms (`{update, Mod}` through
-    /// `{update, Mod, ModType, Timeout, Change, PrePurge, PostPurge, DepMods}`)
-    /// are normalised into a single [`UpdateInstruction`] with defaults
-    /// filled in during parsing.
+    /// OTP documents eight wire forms across six tuple arities (2, 3, 4, 6,
+    /// 7, 8). The 3-tuple arity covers three semantic forms: the supervisor
+    /// flag form, change-only, and dep-modules-only. All eight are normalised
+    /// into a single [`UpdateInstruction`] with defaults filled in during
+    /// parsing.
     Update(UpdateInstruction),
 
     /// `{load_module, Mod}` / `{load_module, Mod, DepMods}` /
@@ -182,10 +183,12 @@ pub enum Instruction {
 
 /// A fully-materialised `update` instruction with all defaults filled in.
 ///
-/// OTP documents eight wire forms from `{update, Mod}` (two elements) to
-/// `{update, Mod, ModType, Timeout, Change, PrePurge, PostPurge, DepMods}`
-/// (eight elements). `from_term` normalises all forms into this struct
-/// so consumers always see one concrete shape.
+/// OTP documents eight wire forms across six tuple arities (2, 3, 4, 6,
+/// 7, 8). The 3-tuple arity covers three semantic forms: the supervisor
+/// flag form `{update, Mod, supervisor}`, the change form
+/// `{update, Mod, Change}`, and the dep-modules form
+/// `{update, Mod, DepMods}`. `from_term` normalises all eight forms into
+/// this struct so consumers always see one concrete shape.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateInstruction {
     /// The module being updated.

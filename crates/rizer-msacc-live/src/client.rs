@@ -178,7 +178,8 @@ impl<A: Adapter> MsaccLive<A> {
 /// `rizer_msacc::parse_term` maps to `Decode`.
 fn decode_stats_reply(reply: Term) -> Result<MsaccData, MsaccLiveError> {
     match &reply {
-        Term::Nil | Term::List { .. } => {}
+        Term::Nil => {}
+        Term::List { tail, .. } if matches!(tail.as_ref(), Term::Nil) => {}
         _ => {
             return Err(MsaccLiveError::UnexpectedReply {
                 call: "msacc:stats",

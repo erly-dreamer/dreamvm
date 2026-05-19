@@ -340,7 +340,7 @@ consumers pattern-match programmatically.
 - `from_term` implemented; total over the documented term
   shape (`update` accepts 2-, 3-, 4-, 6-, 7-, and 8-tuple
   forms; other instructions accept 1–5-element tuples per
-  their OTP wire shapes; 6 high-level + 14 low-level
+  their OTP wire shapes; 7 high-level + 14 low-level
   instruction tags). Unsupported tags surface as
   `AppupError::UnknownInstructionTag`.
 - All `AppupError` variants reachable; each has a unit test

@@ -1288,9 +1288,13 @@ pub(crate) fn term_type_name(term: &Term) -> &'static str {
         Term::Export(_) => "export",
         Term::NewFun(_) => "new_fun",
         // Distribution-layer artifact: rizer_etf::decode rejects tag 82 with
-        // UnknownTag, so this variant cannot appear in terms read from disk.
-        Term::AtomCacheRef(_) => {
-            unreachable!("Term::AtomCacheRef in .appup ETF")
-        }
+        // UnknownTag when no connection state is available, so this variant
+        // cannot appear in terms decoded from disk. However, Term::AtomCacheRef
+        // is a public enum variant and a user can construct one manually and
+        // pass it inside Change::Advanced, SyncNodes.id, Apply.args, etc. --
+        // the printer's push_term fallback calls term_type_name on the result,
+        // so panicking here would violate the crate's no-panic-on-user-input
+        // contract (lib.rs:26). Return a descriptive string instead.
+        Term::AtomCacheRef(_) => "atom_cache_ref",
     }
 }
