@@ -105,21 +105,31 @@ fn sniff_app_name_from_app_src(src_dir: &Path) -> Option<String> {
 }
 
 /// Pull the atom name from `{application, <name>, [...]}`.
+///
+/// Iterates lines and skips those whose first non-whitespace character is `%`
+/// (Erlang line comment) so a commented-out `% {application, old_app, ...}.`
+/// above the live tuple does not shadow the real declaration.
 fn parse_app_tuple_name(content: &str) -> Option<String> {
-    let idx = content.find("{application,")?;
-    let rest = &content[idx + "{application,".len()..];
-    let name = rest
-        .split_whitespace()
-        .next()?
-        .trim_end_matches(',')
-        .trim_end_matches('}')
-        .trim()
-        .to_string();
-    if !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_') {
-        Some(name)
-    } else {
-        None
+    for line in content.lines() {
+        if line.trim_start().starts_with('%') {
+            continue;
+        }
+        let Some(idx) = line.find("{application,") else {
+            continue;
+        };
+        let rest = &line[idx + "{application,".len()..];
+        let name = rest
+            .split_whitespace()
+            .next()?
+            .trim_end_matches(',')
+            .trim_end_matches('}')
+            .trim()
+            .to_string();
+        if !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_') {
+            return Some(name);
+        }
     }
+    None
 }
 
 fn dir_name_str(path: &Path) -> Option<String> {
@@ -282,6 +292,21 @@ mod tests {
     #[test]
     fn parse_app_tuple_name_missing() {
         let src = "{erl_opts, [debug_info]}.\n";
+        assert_eq!(parse_app_tuple_name(src), None);
+    }
+
+    #[test]
+    fn parse_app_tuple_name_comment_before_real_tuple() {
+        // A commented-out `% {application, old_app, ...}.` must not shadow
+        // the real `{application, new_app, [...]}` below it.
+        let src = "% {application, old_app, [{vsn, \"0.1.0\"}]}.\n{application, new_app, [\n  {vsn, \"1.0.0\"}\n]}.\n";
+        assert_eq!(parse_app_tuple_name(src), Some("new_app".to_string()));
+    }
+
+    #[test]
+    fn parse_app_tuple_name_only_comment_returns_none() {
+        // Only a comment line -- no live declaration -- must return None.
+        let src = "% {application, ghost_app, [{vsn, \"0.1.0\"}]}.\n{erl_opts, [debug_info]}.\n";
         assert_eq!(parse_app_tuple_name(src), None);
     }
 

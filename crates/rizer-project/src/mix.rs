@@ -12,8 +12,8 @@
 //!
 //! ## Umbrella detection heuristic
 //!
-//! Either `apps_path:` appearing anywhere in `mix.exs` OR an `apps/`
-//! subdirectory existing at the project root is sufficient.
+//! Either `apps_path:` appearing on a non-comment line in `mix.exs` OR an
+//! `apps/` subdirectory existing at the project root is sufficient.
 //!
 //! ## Source and BEAM dirs
 //!
@@ -58,10 +58,18 @@ pub fn detect_mix(root: &Path) -> Result<Option<Project>, ProjectError> {
 
 // -- internal helpers ---------------------------------------------------------
 
-/// Umbrella if `apps_path:` appears anywhere in `mix.exs` OR an `apps/`
-/// subdirectory exists at the project root.
+/// Umbrella if `apps_path:` appears on a non-comment line in `mix.exs` OR an
+/// `apps/` subdirectory exists at the project root.
+///
+/// Lines whose first non-whitespace character is `#` (Elixir line comments)
+/// are excluded so a commented-out `# apps_path: "custom_apps"` in a
+/// single-app project does not trigger a false umbrella detection.
 fn sniff_umbrella(root: &Path, content: &str) -> bool {
-    content.contains("apps_path:") || root.join("apps").is_dir()
+    let has_apps_path_key = content
+        .lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .any(|l| l.contains("apps_path:"));
+    has_apps_path_key || root.join("apps").is_dir()
 }
 
 /// Extract the app atom literal from `mix.exs` content.
@@ -73,9 +81,16 @@ fn sniff_umbrella(root: &Path, content: &str) -> bool {
 /// - A double-quoted atom (`app: :"my-app",`) -- the non-standard but
 ///   syntactically valid hyphenated form.
 ///
+/// Lines whose first non-whitespace character is `#` (Elixir line comments)
+/// are skipped so a commented-out `# app: :old_name` above the real project
+/// stanza does not shadow the live declaration.
+///
 /// Returns `None` when the pattern is absent (caller falls back to dir name).
 fn sniff_app_name(content: &str) -> Option<String> {
     for line in content.lines() {
+        if line.trim_start().starts_with('#') {
+            continue;
+        }
         if let Some(idx) = line.find("app: :") {
             let after_colon = &line[idx + "app: :".len()..];
             if let Some(rest) = after_colon.strip_prefix('"') {
@@ -292,12 +307,38 @@ mod tests {
         assert_eq!(sniff_app_name(src), None);
     }
 
+    #[test]
+    fn sniff_app_name_comment_before_real_declaration() {
+        // A commented-out `# app: :deprecated_app` must not shadow the real
+        // `app: :real_app` below it.
+        let src = "# app: :deprecated_app\ndefmodule MyApp.MixProject do\n  def project do\n    [app: :real_app, version: \"0.1.0\"]\n  end\nend\n";
+        assert_eq!(sniff_app_name(src), Some("real_app".to_string()));
+    }
+
+    #[test]
+    fn sniff_app_name_only_comment_returns_none() {
+        // Only a comment line -- no live declaration -- must return None.
+        let src = "# app: :ghost_app\ndefmodule X do\nend\n";
+        assert_eq!(sniff_app_name(src), None);
+    }
+
     // sniff_umbrella -----------------------------------------------------------
 
     #[test]
     fn sniff_umbrella_via_apps_path() {
         let dir = tempfile::tempdir().unwrap();
         assert!(sniff_umbrella(dir.path(), "apps_path: \"apps\""));
+    }
+
+    #[test]
+    fn sniff_umbrella_apps_path_commented_out_not_umbrella() {
+        // A commented-out `# apps_path: "custom_apps"` must not trigger
+        // umbrella detection on a plain single-app project.
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!sniff_umbrella(
+            dir.path(),
+            "# apps_path: \"custom_apps\"  # planning to move to umbrella\ndefmodule MyApp.MixProject do\n  def project do\n    [app: :my_app, version: \"0.1.0\"]\n  end\nend\n"
+        ));
     }
 
     #[test]
