@@ -307,10 +307,11 @@ on which constructor was used.
     monitor path as `ErpcReply::Down`.
 - `pub fn Rpc::erpc_call_with_options(&mut self, module: Atom, function: Atom, args: Vec<Term>, options: &ErpcOptions) -> Result<(PendingId, DistMessage), SpawnNotNegotiated>`
   -- as `erpc_call`, with caller-supplied `ErpcOptions` populating
-  the `group_leader`, link / monitor flags, priority, and
-  max-heap-size options on the `SpawnRequest`. `timeout_hint` is
-  recorded for observability only; the sans-io state machine has
-  no clock, and the adapter remains the timeout authority.
+  the `group_leader`, link flag, priority, and max-heap-size
+  options on the `SpawnRequest`. Monitor is always set (mandatory
+  for the erpc reply mechanism). `timeout_hint` is recorded for
+  observability only; the sans-io state machine has no clock, and
+  the adapter remains the timeout authority.
 - `pub fn Rpc::erpc_cast(&mut self, module: Atom, function: Atom, args: Vec<Term>) -> Result<DistMessage, SpawnNotNegotiated>`
   -- fire-and-forget erpc variant. Same `SpawnRequest` envelope
   with an empty options list on the wire. OTP's source-level
@@ -438,11 +439,14 @@ on which constructor was used.
 - `GenServerTarget` -- `Named(Atom) | Pid(Pid)`. Discriminates
   the wire shape `gen_server_call` produces (`RegSend` vs
   `Send`).
-- `ErpcOptions { link, monitor, group_leader, priority,
+- `ErpcOptions { link, group_leader, priority,
   max_heap_size, timeout_hint }` -- the options bag passed to
-  `erpc_call_with_options`. `priority` is one of `normal | low
-  | high | max`. `timeout_hint` is observability-only (the state
-  machine has no clock; the adapter enforces).
+  `erpc_call_with_options`. `monitor` is always set on the wire
+  (mandatory for the erpc reply mechanism; OTP's
+  `spawn_request/4` carries `monitor` unconditionally for
+  `erpc:call`). `priority` is one of `normal | low | high |
+  max`. `timeout_hint` is observability-only (the state machine
+  has no clock; the adapter enforces).
 - `ErpcReply` -- the typed result-tag surface from the
   worker's `exit(Reply)` tuple: `Return(Term) | Throw(Term) |
   Exit(Term) | Error(Term) | Error4 { reason: Term, stack:
@@ -838,9 +842,12 @@ construction boundary via `TryFrom<&HandshakeIdentity>`.
   the probe.
 - `erpc_call_with_options`: signature lands, unit tests confirm
   each `ErpcOptions` field maps to the documented option in the
-  `SpawnRequest.options` list (link, monitor, group_leader,
-  priority, max_heap_size); `timeout_hint` does not appear on
-  the wire. The default wire options are `[monitor]` (the
+  `SpawnRequest.options` list (link, group_leader, priority,
+  max_heap_size); `timeout_hint` does not appear on the wire.
+  Monitor is always emitted unconditionally (mandatory for the
+  erpc reply mechanism; `erpc.erl:306` always passes `monitor`
+  in the source-level options and OTP's BIF carries it to the
+  wire). The default wire options are `[monitor]` (the
   source-level `{reply, error_only}` is stripped by OTP's BIF
   and rizer mirrors that wire shape).
 - `erpc_cast`: signature lands. Wire shape drives

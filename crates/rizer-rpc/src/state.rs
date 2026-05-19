@@ -145,11 +145,6 @@ pub enum GenServerTarget {
 pub struct ErpcOptions {
     /// Establish a link with the spawned worker process.
     pub link: bool,
-    /// Establish a monitor on the spawned worker process.
-    ///
-    /// The standard `erpc_call` always sets this; it is exposed here so
-    /// consumers using `erpc_call_with_options` can control it explicitly.
-    pub monitor: bool,
     /// Override the group leader for the spawned worker.
     pub group_leader: Option<Pid>,
     /// Scheduling priority atom: one of `normal`, `low`, `high`, `max`.
