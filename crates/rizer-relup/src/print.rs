@@ -355,6 +355,15 @@ fn push_term(out: &mut String, term: &Term) -> Result<(), PrintError> {
         Term::Integer(n) => out.push_str(&n.to_string()),
         Term::BigInt(big) => {
             use rizer_etf::Sign;
+            // `u128` holds 16 little-endian base-256 digits. Beyond that,
+            // `(b as u128) << (8 * i)` for `i >= 16` wraps to zero in
+            // release -- silently truncating the high-order digits.
+            // Return Err rather than emit a wrong decimal value.
+            if big.digits.len() > 16 {
+                return Err(PrintError {
+                    type_name: "bigint_overflow",
+                });
+            }
             if big.sign == Sign::Negative {
                 out.push('-');
             }
@@ -364,23 +373,40 @@ fn push_term(out: &mut String, term: &Term) -> Result<(), PrintError> {
             }
             out.push_str(&val.to_string());
         }
-        Term::Float(f) => out.push_str(&f.value().to_string()),
+        Term::Float(f) => {
+            // Rust's f64::Display strips the decimal point for whole numbers
+            // (e.g. `1.0` -> `"1"`), which is invalid Erlang source: Erlang
+            // floats must always contain a decimal point. The Debug format
+            // ("{:?}") always emits at least one decimal digit.
+            let v = f.value();
+            let s = format!("{v:?}");
+            out.push_str(&s);
+        }
         Term::Nil => out.push_str("[]"),
         Term::List { elements, tail } => {
-            out.push('[');
-            let mut first = true;
-            for elem in elements {
-                if !first {
-                    out.push_str(", ");
-                }
-                first = false;
-                push_term(out, elem)?;
-            }
-            if !matches!(tail.as_ref(), Term::Nil) {
-                out.push_str(" | ");
+            // ETF allows LIST_EXT with zero elements and a non-nil tail.
+            // Erlang syntax requires at least one element before `|`, so
+            // `[ | foo]` is invalid. When the element list is empty and
+            // the tail is non-nil, emit just the tail directly (an empty
+            // list prepended to X is X).
+            if elements.is_empty() && !matches!(tail.as_ref(), Term::Nil) {
                 push_term(out, tail)?;
+            } else {
+                out.push('[');
+                let mut first = true;
+                for elem in elements {
+                    if !first {
+                        out.push_str(", ");
+                    }
+                    first = false;
+                    push_term(out, elem)?;
+                }
+                if !matches!(tail.as_ref(), Term::Nil) {
+                    out.push_str(" | ");
+                    push_term(out, tail)?;
+                }
+                out.push(']');
             }
-            out.push(']');
         }
         Term::Tuple(elems) => {
             out.push('{');
