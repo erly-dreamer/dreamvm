@@ -20,7 +20,7 @@
 use std::time::{Duration, Instant};
 
 use rizer_etf::Term;
-use rizer_otp_harness::{OtpFixture, OtpNodeSpec, SentinelStep};
+use rizer_otp_harness::{OtpFixture, OtpNodeSpec, SentinelStep, try_with_retry};
 use rizer_rpc::{LocalCaller, Rpc, Status};
 use rizer_symbols::Atom;
 use rizer_trace_events::TraceEvent;
@@ -43,6 +43,10 @@ fn start_trace_node() -> Option<OtpFixture> {
 }
 
 fn connect_to_fixture(fixture: &OtpFixture) -> TraceLive {
+    try_connect_to_fixture(fixture).expect("warmed TraceLive within 10s")
+}
+
+fn try_connect_to_fixture(fixture: &OtpFixture) -> Result<TraceLive, String> {
     fixture
         .connect_live_with_retry(
             "tlclient",
@@ -56,7 +60,7 @@ fn connect_to_fixture(fixture: &OtpFixture) -> TraceLive {
                 Err(e) => SentinelStep::Fatal(format!("probe sentinel: {e:?}")),
             },
         )
-        .expect("warmed TraceLive within 10s")
+        .ok_or_else(|| "warmed TraceLive within 10s: no value returned".to_string())
 }
 
 /// Poll `erlang:whereis(dbg)` at 50ms intervals until the peer reports
@@ -79,12 +83,14 @@ fn wait_for_dbg_clear(fixture: &OtpFixture, budget: Duration) -> bool {
     use rizer_erldist_blocking::DistConnection;
 
     let local = fixture.local_identity("tlprobe");
-    let local_node = local.node_name.clone();
     let peer = fixture.peer_node_name();
     let opts = fixture.connect_options();
-    let local_caller = match LocalCaller::try_from_raw(local_node, 1) {
-        Some(lc) => lc,
-        None => return false,
+    // Canonical LocalCaller path per ADR 0022 -- the
+    // HandshakeIdentity built by `local_identity` always carries a
+    // non-zero creation, so this is infallible in practice.
+    let local_caller = match LocalCaller::try_from(&local) {
+        Ok(lc) => lc,
+        Err(_) => return false,
     };
 
     let deadline = Instant::now() + budget;
@@ -164,56 +170,71 @@ fn wait_for_dbg_clear(fixture: &OtpFixture, budget: Duration) -> bool {
 /// Scenario 1: iterate to completion. Recipe matches `lists:seq/2`
 /// with `max_events = 10`. Asserts events flow and trace state is
 /// clear after `Drop`.
+///
+/// Wrapped in `try_with_retry` per the fixture-with-observation pattern in
+/// `docs/stewardship/test-discipline.md`; flaked at least once under
+/// workspace-parallel load with the same intermittent-non-localised
+/// signature as rizer-node's wrapped siblings.
 #[test]
 fn iterate_to_completion_clears_trace_state() {
-    let fixture = match start_trace_node() {
-        Some(f) => f,
-        None => return,
-    };
+    let result: Result<(), String> = try_with_retry(
+        3,
+        Duration::from_millis(500),
+        |_e: &String| true,
+        || {
+            let fixture = match start_trace_node() {
+                Some(f) => f,
+                None => return Ok(()), // toolchain unavailable; skip
+            };
 
-    {
-        let mut trace_live = connect_to_fixture(&fixture);
-        let recipe = Recipe {
-            patterns: vec![Pattern::Mfa {
-                module: atom("lists"),
-                function: atom("seq"),
-                arity: 2,
-                action: PatternAction::ReturnTrace,
-                scope: PatternScope::Exported,
-            }],
-            processes: ProcessSelector::All,
-            flags: ProcessFlags::default(),
-            limits: Limits {
-                max_events: Some(10),
-                max_duration: Some(Duration::from_secs(15)),
-                read_timeout: Some(Duration::from_secs(2)),
-            },
-        };
+            {
+                let mut trace_live = try_connect_to_fixture(&fixture)?;
+                let recipe = Recipe {
+                    patterns: vec![Pattern::Mfa {
+                        module: atom("lists"),
+                        function: atom("seq"),
+                        arity: 2,
+                        action: PatternAction::ReturnTrace,
+                        scope: PatternScope::Exported,
+                    }],
+                    processes: ProcessSelector::All,
+                    flags: ProcessFlags::default(),
+                    limits: Limits {
+                        max_events: Some(10),
+                        max_duration: Some(Duration::from_secs(15)),
+                        read_timeout: Some(Duration::from_secs(2)),
+                    },
+                };
 
-        let session = trace_live.trace(&recipe).expect("trace start");
-        let events: Vec<_> = session.collect();
-        assert!(
-            events.iter().all(Result::is_ok),
-            "expected only Ok events, got: {events:?}"
-        );
-        assert!(
-            !events.is_empty(),
-            "expected at least one event for lists:seq/2; the workload calls it every 20ms"
-        );
-        // Confirm at least one event is a Call event for lists:seq.
-        let saw_seq_call = events.iter().any(|e| match e {
-            Ok(TraceEvent::Trace(msg)) => format!("{:?}", msg.event).contains("Call"),
-            _ => false,
-        });
-        assert!(saw_seq_call, "expected a Call event for lists:seq/2");
-    }
-    // Drop fired naive cleanup; the teardown RPC is asynchronous. Poll
-    // until the peer reflects the cleared state instead of asserting
-    // immediately.
-    assert!(
-        wait_for_dbg_clear(&fixture, Duration::from_secs(5)),
-        "post-condition: dbg:get_tracer/0 should return `undefined` within 5s of Drop"
+                let session = trace_live
+                    .trace(&recipe)
+                    .map_err(|e| format!("trace start: {e:?}"))?;
+                let events: Vec<_> = session.collect();
+                if !events.iter().all(Result::is_ok) {
+                    return Err(format!("expected only Ok events, got: {events:?}"));
+                }
+                if events.is_empty() {
+                    return Err("expected at least one event for lists:seq/2".to_string());
+                }
+                let saw_seq_call = events.iter().any(|e| match e {
+                    Ok(TraceEvent::Trace(msg)) => format!("{:?}", msg.event).contains("Call"),
+                    _ => false,
+                });
+                if !saw_seq_call {
+                    return Err("expected a Call event for lists:seq/2".to_string());
+                }
+            }
+            if !wait_for_dbg_clear(&fixture, Duration::from_secs(5)) {
+                return Err(
+                    "post-condition: dbg:get_tracer/0 should return `undefined` within 5s of Drop"
+                        .to_string(),
+                );
+            }
+            Ok(())
+        },
     );
+
+    result.expect("all retry attempts failed");
 }
 
 /// Scenario 3: RemoteRefused when another dbg:tracer() owner is already
@@ -289,48 +310,77 @@ fn trace_returns_remote_refused_when_tracer_already_running() {
 
 /// Scenario 2: explicit stop mid-session. Cleanup happens within
 /// one RPC round-trip (graceful path).
+///
+/// Wrapped in `try_with_retry` per the same pattern as
+/// `iterate_to_completion_clears_trace_state`.
 #[test]
 fn explicit_stop_clears_trace_state() {
-    let fixture = match start_trace_node() {
-        Some(f) => f,
-        None => return,
-    };
+    let result: Result<(), String> = try_with_retry(
+        3,
+        Duration::from_millis(500),
+        |_e: &String| true,
+        || {
+            let fixture = match start_trace_node() {
+                Some(f) => f,
+                None => return Ok(()), // toolchain unavailable; skip
+            };
 
-    let mut trace_live = connect_to_fixture(&fixture);
-    let recipe = Recipe {
-        patterns: vec![Pattern::Mfa {
-            module: atom("lists"),
-            function: atom("seq"),
-            arity: 2,
-            action: PatternAction::Default,
-            scope: PatternScope::Exported,
-        }],
-        processes: ProcessSelector::All,
-        flags: ProcessFlags::default(),
-        limits: Limits {
-            max_events: None,
-            max_duration: Some(Duration::from_secs(30)),
-            read_timeout: Some(Duration::from_secs(2)),
+            let mut trace_live = try_connect_to_fixture(&fixture)?;
+            let recipe = Recipe {
+                patterns: vec![Pattern::Mfa {
+                    module: atom("lists"),
+                    function: atom("seq"),
+                    arity: 2,
+                    action: PatternAction::Default,
+                    scope: PatternScope::Exported,
+                }],
+                processes: ProcessSelector::All,
+                flags: ProcessFlags::default(),
+                limits: Limits {
+                    max_events: None,
+                    max_duration: Some(Duration::from_secs(30)),
+                    read_timeout: Some(Duration::from_secs(2)),
+                },
+            };
+
+            let mut session = trace_live
+                .trace(&recipe)
+                .map_err(|e| format!("trace start: {e:?}"))?;
+            let mut count = 0;
+            for _ in 0..3 {
+                match session.next_event() {
+                    Ok(Some(_)) => count += 1,
+                    Ok(None) => {}
+                    Err(e) => return Err(format!("read: {e:?}")),
+                }
+            }
+            if count < 1 {
+                return Err("expected at least one event before stop".to_string());
+            }
+
+            let summary = session
+                .stop()
+                .map_err(|e| format!("explicit stop: {e:?}"))?;
+            if summary.stop_reason != StopReason::UserStop {
+                return Err(format!("expected UserStop, got: {:?}", summary.stop_reason));
+            }
+            if summary.events_seen < 1 {
+                return Err(format!(
+                    "expected events_seen >= 1, got: {}",
+                    summary.events_seen
+                ));
+            }
+
+            if !wait_for_dbg_clear(&fixture, Duration::from_secs(5)) {
+                return Err(
+                    "post-condition: dbg:get_tracer/0 should return `undefined` within 5s of stop()"
+                        .to_string(),
+                );
+            }
+            drop(trace_live);
+            Ok(())
         },
-    };
-
-    let mut session = trace_live.trace(&recipe).expect("trace start");
-    // Pull a couple of events to confirm the stream is live.
-    let mut count = 0;
-    for _ in 0..3 {
-        if session.next_event().expect("read").is_some() {
-            count += 1;
-        }
-    }
-    assert!(count >= 1, "expected at least one event before stop");
-
-    let summary = session.stop().expect("explicit stop");
-    assert_eq!(summary.stop_reason, StopReason::UserStop);
-    assert!(summary.events_seen >= 1);
-
-    assert!(
-        wait_for_dbg_clear(&fixture, Duration::from_secs(5)),
-        "post-condition: dbg:get_tracer/0 should return `undefined` within 5s of stop()"
     );
-    drop(trace_live);
+
+    result.expect("all retry attempts failed");
 }

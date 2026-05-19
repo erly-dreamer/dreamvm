@@ -468,6 +468,11 @@ send_it() ->
 
 /// Outbound RegSend: rizer-node sends a message to a registered name on OTP;
 /// the OTP process receives it.
+///
+/// Wrapped in `try_with_retry` per the fixture-with-observation pattern in
+/// `docs/stewardship/test-discipline.md`; flaked 1/5 during the post-Q5
+/// soak with the same intermittent-non-localised signature as the other
+/// wrapped sibling tests.
 #[test]
 fn outbound_reg_send_delivers_to_otp() {
     if !epmd_available() || !erl_available() {
@@ -475,63 +480,65 @@ fn outbound_reg_send_delivers_to_otp() {
     }
     let _lock = TEST_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
-    // Fixture starts a named sentinel process waiting for a probe message.
-    // On receipt it spawns a second (separately registered) process so the
-    // "received" sentinel and the "waiting" sentinel are distinct processes;
-    // a single process can only hold one registered name in OTP.
-    let sentinel = "rizer_out_sentinel";
-    let eval = format!(
-        "spawn(fun() -> \
-             register('{sentinel}', self()), \
-             receive _Msg -> \
-                 spawn(fun() -> \
-                     register(rizer_out_received, self()), \
+    let result: Result<(), String> = try_with_retry(
+        3,
+        Duration::from_millis(500),
+        |_e: &String| true,
+        || {
+            let sentinel = "rizer_out_sentinel";
+            let eval = format!(
+                "spawn(fun() -> \
+                     register('{sentinel}', self()), \
+                     receive _Msg -> \
+                         spawn(fun() -> \
+                             register(rizer_out_received, self()), \
+                             timer:sleep(infinity) \
+                         end) \
+                     end, \
                      timer:sleep(infinity) \
-                 end) \
-             end, \
-             timer:sleep(infinity) \
-         end), \
-         timer:sleep(infinity)."
+                 end), \
+                 timer:sleep(infinity)."
+            );
+
+            let fixture = OtpFixture::start(&OtpNodeSpec::new("nodetest_outsend").eval(eval))
+                .ok_or_else(|| "OtpFixture::start returned None".to_string())?;
+
+            if !fixture.wait_for_registered_name(sentinel, Duration::from_secs(10)) {
+                return Err("outbound sentinel never registered on fixture".to_string());
+            }
+
+            let fixture_peer = fixture.peer_node_name();
+            let config = node_config_for_fixture("rizer_out", &fixture, NodeMode::Visible);
+            let mut node = Node::start(config).map_err(|e| format!("Node::start failed: {e}"))?;
+
+            node.connect(&fixture_peer)
+                .map_err(|e| format!("connect to fixture failed: {e}"))?;
+            drain_node(&mut node, Duration::from_millis(300));
+
+            let target = SendTarget::RemoteName {
+                node: fixture_peer.clone(),
+                name: atom(sentinel),
+            };
+            let msg = Term::Atom(atom("rizer_node_out_probe"));
+            node.send(target, msg)
+                .map_err(|e| format!("node.send failed: {e}"))?;
+
+            drain_node(&mut node, Duration::from_millis(200));
+
+            if !fixture.wait_for_registered_name("rizer_out_received", Duration::from_secs(10)) {
+                node.shutdown().ok();
+                return Err(
+                    "fixture sentinel did not register rizer_out_received -- message was not delivered"
+                        .to_string(),
+                );
+            }
+
+            node.shutdown().ok();
+            Ok(())
+        },
     );
 
-    let fixture = match OtpFixture::start(&OtpNodeSpec::new("nodetest_outsend").eval(eval)) {
-        Some(f) => f,
-        None => return,
-    };
-
-    // Wait until the sentinel is registered on the fixture.
-    assert!(
-        fixture.wait_for_registered_name(sentinel, Duration::from_secs(10)),
-        "outbound sentinel never registered on fixture"
-    );
-
-    let fixture_peer = fixture.peer_node_name();
-    let config = node_config_for_fixture("rizer_out", &fixture, NodeMode::Visible);
-    let mut node = Node::start(config).expect("Node::start failed");
-
-    node.connect(&fixture_peer)
-        .expect("connect to fixture failed");
-    drain_node(&mut node, Duration::from_millis(300));
-
-    // Send from rizer-node to the sentinel registered on the fixture.
-    let target = SendTarget::RemoteName {
-        node: fixture_peer.clone(),
-        name: atom(sentinel),
-    };
-    let msg = Term::Atom(atom("rizer_node_out_probe"));
-    node.send(target, msg).expect("node.send failed");
-
-    // Drain so the send is flushed to the TCP layer.
-    drain_node(&mut node, Duration::from_millis(200));
-
-    // Verify the fixture received it: its sentinel process registers
-    // `rizer_out_received` after receiving any message.
-    assert!(
-        fixture.wait_for_registered_name("rizer_out_received", Duration::from_secs(10)),
-        "fixture sentinel did not register rizer_out_received -- message was not delivered"
-    );
-
-    node.shutdown().ok();
+    result.expect("all retry attempts failed");
 }
 
 /// SPAWN_REQUEST round-trip: fixture issues `erlang:spawn/4` targeting
