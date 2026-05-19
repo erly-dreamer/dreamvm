@@ -470,9 +470,12 @@ Open questions.
   is covered by the in-crate diff-logic tests, not the error-
   variant tests.
 - Integration test against a real EPMD daemon
-  (`tests/realepmd.rs`, `#[ignore]`-gated) via
-  `rizer-otp-harness`: start a node, run `EpmdLocalStrategy::
-  poll`, assert the node appears in `added`.
+  (`tests/realepmd.rs`, self-skipping when `epmd` is absent):
+  starts `epmd` directly via `std::process::Command`, registers
+  a synthetic node entry via `rizer_epmd_blocking::register`,
+  runs `EpmdLocalStrategy::poll`, asserts the entry appears in
+  `added`, then unregisters and asserts the subsequent poll
+  reports it in `removed`.
 - Integration test for `DnsStrategy` against `localhost` /
   `127.0.0.1` (`tests/realdns.rs`): the loopback resolution is
   stable across hosts and exercises the resolver code path
@@ -552,11 +555,13 @@ Concretely:
   `EpmdLocalStrategy::poll` without requiring a real `epmd`
   on the test host.
 - **Integration test against real EPMD** (`tests/realepmd.rs`,
-  `#[ignore]`-gated). Uses `rizer-otp-harness` to start a real
-  EPMD + a peer node; constructs `EpmdLocalStrategy` against
-  `localhost`; polls; asserts the peer appears in `added`.
-  Tears down; asserts a subsequent poll reports the peer in
-  `removed`.
+  self-skipping via `epmd_available()` when `epmd` is absent
+  from PATH). Starts `epmd` directly via
+  `std::process::Command`; registers a synthetic node entry via
+  `rizer_epmd_blocking::register`; constructs
+  `EpmdLocalStrategy` against `localhost`; polls; asserts the
+  entry appears in `added`. Tears down; asserts a subsequent
+  poll reports the entry in `removed`.
 - **Integration test against system DNS** (`tests/realdns.rs`).
   Constructs `DnsStrategy` with `DnsQuery::AHost { hostname:
   "localhost" }`; polls; asserts the resolved loopback address

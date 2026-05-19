@@ -1,8 +1,9 @@
 //! ETF encoding for application BIF RPC envelopes.
 //!
-//! One entry point per public `AppRuntimeLive` method:
+//! One public encoder per covered `application` BIF:
 //!
 //! - [`encode_which_applications_call`] -- `application:which_applications()`
+//! - [`encode_loaded_applications_call`] -- `application:loaded_applications()`
 //! - [`encode_get_all_env_call`] -- `application:get_all_env(App)`
 //! - [`encode_get_all_key_call`] -- `application:get_all_key(App)`
 //! - [`encode_get_application_call`] -- `application:get_application(Pid)`

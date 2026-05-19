@@ -5,7 +5,7 @@
 
 use rizer_app_runtime::{
     ApplicationKey, encode_get_all_env_call, encode_get_all_key_call, encode_get_application_call,
-    encode_get_key_call, encode_which_applications_call,
+    encode_get_key_call, encode_loaded_applications_call, encode_which_applications_call,
 };
 use rizer_etf::Term;
 use rizer_symbols::{Atom, Pid};
@@ -54,6 +54,32 @@ fn which_applications_args_nil() {
 fn which_applications_label() {
     let env = encode_which_applications_call();
     assert_eq!(env.label, "application:which_applications");
+}
+
+// ---------------------------------------------------------------------------
+// loaded_applications
+// ---------------------------------------------------------------------------
+
+#[test]
+fn loaded_applications_module_and_function() {
+    let env = encode_loaded_applications_call();
+    assert_eq!(env.module.as_str(), "application");
+    assert_eq!(env.function.as_str(), "loaded_applications");
+}
+
+#[test]
+fn loaded_applications_args_nil() {
+    let env = encode_loaded_applications_call();
+    assert!(
+        matches!(env.args, Term::Nil),
+        "loaded_applications takes no args, expected Nil"
+    );
+}
+
+#[test]
+fn loaded_applications_label() {
+    let env = encode_loaded_applications_call();
+    assert_eq!(env.label, "application:loaded_applications");
 }
 
 // ---------------------------------------------------------------------------
