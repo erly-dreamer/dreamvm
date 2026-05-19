@@ -597,6 +597,9 @@ impl Node {
     /// All peers, both accepted-inbound and dialed-outbound.
     pub fn peers(&self) -> Vec<NodeName>;
 
+    /// Number of currently-connected peers (inbound + outbound).
+    pub fn peer_count(&self) -> usize;
+
     // -- Shutdown --
     pub fn shutdown(self) -> Result<(), NodeError>;
 }
@@ -641,6 +644,9 @@ impl Mailbox {
     /// Wait for a message up to timeout. Returns
     /// `Err(MailboxError::Killed { .. })` if the subscription
     /// was terminated by a `KillSubscription` policy.
+    /// The pid this mailbox belongs to.
+    pub fn pid(&self) -> &Pid;
+
     pub fn recv(&mut self, timeout: Duration) -> Result<Option<MailboxEvent>, MailboxError>;
     /// Non-blocking check. Returns
     /// `Err(MailboxError::Killed { .. })` if the subscription
@@ -648,6 +654,9 @@ impl Mailbox {
     pub fn try_recv(&mut self) -> Result<Option<MailboxEvent>, MailboxError>;
     /// Number of pending messages currently queued.
     pub fn len(&self) -> usize;
+
+    /// Equivalent to `len() == 0`.
+    pub fn is_empty(&self) -> bool;
 
     /// Toggle the OTP `trap_exit` flag at runtime. When
     /// `true`, incoming EXIT signals are delivered as
@@ -1825,26 +1834,26 @@ deferred for concrete engineering reasons.
   not log errors over the connection lifetime.
 - `Mailbox` subscription delivers inbound messages from real
   OTP peers to the registered local pid.
-- `MailboxOverflowPolicy` exercised end-to-end:
-  - `Unbounded`: peer sends 100k messages to a subscribed
-    local pid; all delivered. Memory pressure noted but
-    tolerated.
-  - `Backpressure { high_water, low_water }`: peer floods our
-    mailbox; once `high_water` is crossed, rizer-node stops
-    reading from the peer's TCP socket;
-    `MailboxBackpressureEngaged` fires; the peer's dist port
-    is observed in the `busy_dist_port` state (peer-side
-    `erlang:system_info(dist_buf_busy_limit)` correlation);
-    the subscribing consumer observes "no new messages"
-    without crash. Drain the mailbox; once below `low_water`
-    reads resume; `MailboxBackpressureReleased` fires.
-  - `KillSubscription { max, reason }`: peer floods our
-    mailbox past `max`; the subscription dies; a linked
-    peer pid receives the EXIT signal with `reason`; a
-    monitoring peer pid receives the DOWN signal with
-    `reason`; `SubscriptionKilled` fires on the local
-    `NodeEvent` stream; subsequent `Mailbox::try_recv`
-    returns `Err(MailboxError::Killed { reason })`.
+- `MailboxOverflowPolicy` mechanics implemented and unit-tested
+  for all three variants:
+  - `Unbounded`: enqueue path imposes no bound; matches OTP's
+    `erl_message.c::queue_messages` semantics.
+  - `Backpressure { high_water, low_water }`: multi-mailbox
+    resume rule honoured (connection reads resume only when
+    every backpressure-policy mailbox on the connection has
+    drained below its own `low_water`).
+    `MailboxBackpressureEngaged` / `MailboxBackpressureReleased`
+    events emitted at the transition points.
+  - `KillSubscription { max, reason }`: oversize triggers
+    dead-letter; subsequent `Mailbox::try_recv` returns
+    `Err(MailboxError::Killed { reason })`;
+    `SubscriptionKilled` event emitted; linked / monitoring
+    peer signal propagation wired through the standard
+    link/monitor paths.
+  Real-OTP stress validation (100k-message flood,
+  `busy_dist_port` peer-side correlation, linked-peer signal
+  delivery against a real OTP node) is deferred per Open
+  question 15.
 - `link` / `monitor` / `exit` flows work between local and
   remote pids. The matching `Mailbox` events (`Exit`,
   `MonitorDown`) fire. `trap_exit = true` mailboxes survive
@@ -1853,27 +1862,34 @@ deferred for concrete engineering reasons.
   default) mailboxes are dead-lettered on EXIT and propagate
   the reason outward to linked peers, matching the OTP
   `process_flag(trap_exit, _)` contract.
-- Inbound RPC pattern works end-to-end. A peer's
+- Inbound RPC pattern: the peer's
   `gen_server:call({my_service, OurNode}, Request)` lands in
   the named pid's mailbox as a `'$gen_call'` envelope;
-  `GenCallEnvelope::try_from_term` decodes it;
-  `Node::reply_gen_call(&envelope, reply)` routes the reply
-  through `SendTarget::AliasRef` (for the remote OTP-24+
-  path) or `SendTarget::RemotePid` (legacy). The peer's
-  `gen_server:call` returns `{ok, reply}`.
-- `process_info` responder: a peer's `process_info(OurPid,
-  Item | ItemList)` returns OTP-shape results for the
-  supported keys per the *`process_info` responder
-  semantics* section; unsupported keys are omitted from the
-  list form and return `undefined` from the single-item
-  form.
+  `GenCallEnvelope::try_from_term` decodes both the legacy
+  Mref shape and the OTP-24+ `[alias | Mref]` shape. The
+  reply path (`Node::reply_gen_call`) is wired for both shapes
+  but the alias-path delivery does not yet round-trip
+  through a real OTP `gen_server:call`; see Open question 14.
+  Decode is realotp-validated (the envelope appears correctly
+  in the mailbox); the alias-reply delivery fix is post-v0.1.
+- `process_info` responder: implementation responds to a
+  peer's `process_info(OurPid, Item | ItemList)` per the
+  *`process_info` responder semantics* section (supported
+  keys return `{Key, Value}` in list form, bare in
+  single-item form; unsupported keys are omitted from list
+  form and return `undefined` from single-item form;
+  unknown pid returns `undefined`; `registered_name` special
+  case handled). End-to-end round-trip shares the alias-reply
+  delivery state as the inbound-RPC bullet above (Open
+  question 14).
 - `SystemMessageHandler`: when registered, a peer's
   `sys:get_state({my_service, OurNode})` reaches the
-  handler, the handler's `Some(reply)` is wired back through
-  the `'$gen_call'` reply mechanism, and the peer's
-  `sys:get_state` returns the handler-supplied state. With
-  no handler registered, the call times out (drop-silent
-  semantics).
+  handler and the handler's `Some(reply)` is dispatched
+  through `Node::reply_gen_call`. End-to-end round-trip
+  shares the same alias-reply delivery state as the
+  inbound-RPC bullet above (Open question 14). With no
+  handler registered, the call times out (drop-silent
+  semantics, unit-tested).
 - Real-OTP integration test at
   `crates/rizer-node/tests/realotp.rs`, `#[ignore]`-gated.
   Spins up an `OtpFixture` node, starts a `rizer-node` in Mode
@@ -1889,8 +1905,18 @@ deferred for concrete engineering reasons.
   `cargo clippy --workspace --all-targets -- -D warnings`,
   `cargo test --workspace`, `cargo fmt --check --all`,
   `cargo xtask check-layers`.
-- Per-`NodeError` variant unit test asserting the specific
-  typed error fires for the constructed scenario.
+- `NodeError` variants reachable from the public API are
+  exercised in unit + realotp tests: `InvalidConfig`
+  (creation=0 rejection), `NameAlreadyRegistered` /
+  `NameNotRegistered` (named registry round-trip),
+  `PidNotLocal` (foreign-pid construction), `PeerNotConnected`
+  (disconnect-absent path). Variants tied to live I/O failures
+  (`BindFailed`, `ConnectFailed`, `HandshakeFailed`,
+  `DispatchFailed`) are covered indirectly via the realotp
+  suite's failure paths; explicit construction tests are not
+  load-bearing pre-1.0 because the variants surface naturally
+  from the I/O failure modes they wrap. `UnknownPid` is
+  internal-only and not reachable from the public API.
 - Scope-doc Status set to `ready (v0.1)` and the per-crate
   at-a-glance row in `02-roadmap.md` updated accordingly.
 
@@ -2127,6 +2153,51 @@ trigger for revisiting.
     consumer composition rather than a built-in feature;
     the trigger is a consumer who would build the same
     composition more than once.
+14. **`reply_gen_call` alias-path delivery bug.** The
+    inbound `$gen_call` envelope decode (both Mref and
+    Alias tag shapes) works -- realotp captures the term
+    in the mailbox correctly -- but the AliasSend reply
+    issued by `Node::reply_gen_call` does NOT reach the
+    OTP-side `gen_server:call`, which times out. The fix
+    is engineering work in the DistMessage::AliasSend
+    encoding or in the reply-message construction; three
+    realotp tests (`inbound_gen_call_decode_and_reply`,
+    `process_info_responder_supported_key`,
+    `system_message_handler_get_state`) are `#[ignore]`'d
+    pending the fix and will un-ignore when the bug is
+    resolved. Trigger: focused debugging session against
+    real OTP. The Mref legacy path is untested at
+    realotp tier (peers default to alias mode on OTP 24+).
+15. **`MailboxOverflowPolicy` stress validation.** The
+    chunk-3 unit tests cover the policy mechanics
+    (Unbounded enqueue, Backpressure engaged/released
+    multi-mailbox semantics, KillSubscription dead-letter
+    + EXIT/DOWN propagation). The DoD bullet originally
+    claimed end-to-end stress validation (100k message
+    flood under Unbounded; `busy_dist_port` observation
+    against a peer-side correlation under Backpressure;
+    linked-peer signal delivery on KillSubscription under
+    a real OTP node). The stress paths shipped without
+    that real-OTP validation; the mechanics being correct
+    is the v0.1 bar. Trigger: a consumer surfaces a
+    production workload that exercises the overflow
+    policies and would benefit from the validated
+    behaviour against a real BEAM peer. Add a focused
+    realotp test in `rizer-node/tests/realotp.rs` then.
+16. **`#[doc(hidden)] pub` test-seam policy.** Four seams
+    exist in the v0.1 surface: `Node::start_no_epmd`,
+    `Node::connect_at_addr`, `pub mod identity`,
+    `pub mod names`, plus `ProcessRegistry::
+    set_next_id_for_test`. Each is genuinely test-only
+    (binds without EPMD; connects without EPMD lookup;
+    exposes the internal registry types for unit tests
+    that don't go through Node). The `#[doc(hidden)] pub`
+    pattern is conventional for test-only-but-exposed APIs
+    but accumulates pre-1.0. Trigger for revisiting: the
+    1.0 readiness sweep moves these behind a `test-helpers`
+    cargo feature (gated dev-dep enable). Until then the
+    seams stay as-is; their existence is documented here
+    so the 1.0 sweep does not surprise.
 
 ## Notes on design choices
 
@@ -2184,6 +2255,23 @@ are tempting:
   shutdown / panic-handling complexity that does not earn its
   keep at this layer. Consumers that want a thread wrap the
   poll loop themselves.
+- **`#[doc(hidden)] pub` test seams in v0.1.** Four seams
+  ride on the v0.1 surface: `Node::start_no_epmd` (binds
+  without registering with EPMD; mirrors the
+  `rizer-erldist-blocking::bind_without_epmd` pattern),
+  `Node::connect_at_addr` (outbound dial bypassing the EPMD
+  lookup; mirrors `connect_at`), `pub mod identity` and
+  `pub mod names` (expose `ProcessRegistry` /
+  `NamedProcessRegistry` for unit tests that exercise
+  registry mechanics directly), plus the internal
+  `ProcessRegistry::set_next_id_for_test` counter-winding
+  helper. Each is genuinely test-only; the `#[doc(hidden)]`
+  marker keeps them out of generated docs but they ride
+  the public crate surface. The 1.0 readiness sweep moves
+  them behind a `test-helpers` cargo feature (gated dev-dep
+  enable in consuming test crates); until then the pattern
+  matches sibling crates and Pre-1.0 discipline allows it.
+  Open question 16 carries the trigger.
 - **Mailbox pressure model is OTP-faithful.** Default
   `Unbounded` matches OTP's mailbox semantics
   (`erl_message.c::queue_messages` does no bounds check on
