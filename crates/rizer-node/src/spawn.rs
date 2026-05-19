@@ -93,39 +93,7 @@ pub struct SpawnRequestHandle {
 
 /// Clonable, `Send + Sync` side-handle for enqueuing deferred replies from
 /// worker threads without holding `&mut Node`. Obtain via `Node::reply_handle`.
-///
-/// The inner reply queue is wired up in chunk 2 alongside `Node::start`.
 #[derive(Clone)]
 pub struct NodeReplyHandle {
     pub(crate) _private: (),
 }
-
-impl NodeReplyHandle {
-    /// Enqueue a deferred SPAWN_REPLY.
-    pub fn reply_spawn_request(
-        &self,
-        _handle: SpawnRequestHandle,
-        _response: SpawnResponse,
-    ) -> Result<(), ReplyError> {
-        Err(ReplyError::PeerDisconnected)
-    }
-}
-
-/// Error returned by `NodeReplyHandle::reply_spawn_request`.
-#[derive(Debug)]
-pub enum ReplyError {
-    /// The peer disconnected before the reply could be dispatched.
-    PeerDisconnected,
-}
-
-impl std::fmt::Display for ReplyError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            ReplyError::PeerDisconnected => {
-                f.write_str("peer disconnected before reply could be sent")
-            }
-        }
-    }
-}
-
-impl std::error::Error for ReplyError {}

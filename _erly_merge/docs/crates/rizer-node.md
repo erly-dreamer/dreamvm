@@ -374,7 +374,7 @@ pub struct NodeConfig {
     pub mode: NodeMode,
     pub bind: SocketAddr,                          // 0 = OS-assigned port
     pub epmd: rizer_epmd_blocking::ConnectOptions,
-    pub creation: u32,                             // >= 4; 0 rejected
+    pub creation: u32,                             // > 0 (legacy 1-3 accepted; typical >= 4)
     pub spawn_handler: Option<Box<dyn SpawnHandler>>,
     pub global_strategy: GlobalStrategy,
     pub net_kernel_strategy: NetKernelStrategy,

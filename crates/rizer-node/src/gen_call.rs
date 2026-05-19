@@ -24,12 +24,3 @@ pub enum GenCallTag {
     /// `DOP_ALIAS_SEND` so it survives a timed-out monitor.
     Alias(Ref),
 }
-
-impl GenCallEnvelope {
-    // chunk 3: decode '$gen_call' envelope
-    /// Attempt to decode an inbound `MailboxEvent::Message` payload as a
-    /// `'$gen_call'` envelope. Returns `None` if the term shape does not match.
-    pub fn try_from_term(_term: &Term) -> Option<GenCallEnvelope> {
-        None
-    }
-}

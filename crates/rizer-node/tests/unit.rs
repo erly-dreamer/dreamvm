@@ -1,4 +1,4 @@
-//! Unit tests for `rizer-node` chunk 1.
+//! Unit tests for `rizer-node`.
 //!
 //! No I/O. No `#[ignore]`. These run in every `cargo test` invocation.
 //!
@@ -18,8 +18,8 @@ use std::net::SocketAddr;
 use rizer_node::identity::ProcessRegistry;
 use rizer_node::names::NamedProcessRegistry;
 use rizer_node::{
-    GlobalStrategy, MailboxOverflowPolicy, NetKernelStrategy, NodeConfig, NodeError, NodeMode,
-    SpawnResponse,
+    GlobalStrategy, MailboxOverflowPolicy, NetKernelStrategy, Node, NodeConfig, NodeError,
+    NodeMode, SpawnResponse,
 };
 use rizer_symbols::{Atom, NodeName, Pid};
 
@@ -258,6 +258,27 @@ fn spawn_response_default_refused_is_system_limit() {
 // ---------------------------------------------------------------------------
 // NodeError construction
 // ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// Node integration: composes registries
+// ---------------------------------------------------------------------------
+
+#[test]
+fn node_for_test_composes_registries() {
+    let mut node = Node::for_test(make_config(7)).expect("valid config");
+    assert_eq!(node.creation(), 7);
+    assert_eq!(node.name().as_str(), "test@127.0.0.1");
+
+    let p = node.local_pid();
+    assert_eq!(p.id(), 0);
+    let r0 = node.local_ref();
+    let r1 = node.local_ref();
+    assert_ne!(r0, r1);
+
+    let name = atom("svc");
+    node.register_name(name.clone(), p.clone()).unwrap();
+    assert_eq!(node.whereis(&name), Some(p));
+}
 
 #[test]
 fn node_error_pid_not_local_carries_pid() {

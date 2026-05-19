@@ -36,10 +36,7 @@ pub struct MailboxOptions {
     pub trap_exit: bool,
 }
 
-/// Handle to a per-pid message queue.
-///
-/// Obtained via `Node::subscribe`. The recv/try_recv surface and the
-/// full overflow-policy machinery land in chunk 3.
+/// Handle to a per-pid message queue. Obtained via `Node::subscribe`.
 pub struct Mailbox {
     pub(crate) _pid: Pid,
 }
