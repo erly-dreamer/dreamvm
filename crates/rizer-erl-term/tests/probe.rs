@@ -197,3 +197,15 @@ fn probe_false_for_uppercase_only() {
     // file:consult/1.
     assert!(!probe(b"Variable."));
 }
+
+#[test]
+fn probe_true_for_map_literal() {
+    // Map literals (#{...}) start with '#' and are accepted by file:consult/1
+    // (OTP R17+; erl_parse:normalise/1 handles map_expr).
+    assert!(probe(b"#{a => 1}."));
+}
+
+#[test]
+fn probe_true_for_map_after_whitespace() {
+    assert!(probe(b"  \n#{key => value}.\n"));
+}

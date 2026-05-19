@@ -112,6 +112,56 @@ fn start_1000ms_encodes_integer() {
 }
 
 // ---------------------------------------------------------------------------
+// start/1 -- big integer path (Tmo > i32::MAX)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn start_over_i32_max_encodes_bigint() {
+    // Values above i32::MAX (~2.1 billion ms, ~25 days) must encode as
+    // Term::BigInt rather than Integer. In practice no caller passes windows
+    // this large, but the code must stay correct rather than panic.
+    let over_i32_max: u64 = (i32::MAX as u64) + 1;
+    let env = encode_start_call(over_i32_max);
+    match &env.args {
+        Term::List { elements, .. } => {
+            assert!(
+                matches!(elements[0], Term::BigInt(_)),
+                "value > i32::MAX must encode as BigInt, got {:?}",
+                elements[0]
+            );
+        }
+        other => panic!("expected List args, got {other:?}"),
+    }
+}
+
+#[test]
+fn start_over_i32_max_bigint_is_positive_with_correct_value() {
+    // Verify the BigInt digits round-trip back to the expected integer.
+    use rizer_etf::Sign;
+    let value: u64 = (i32::MAX as u64) + 1; // 2_147_483_648
+    let env = encode_start_call(value);
+    match &env.args {
+        Term::List { elements, .. } => match &elements[0] {
+            Term::BigInt(b) => {
+                assert_eq!(b.sign, Sign::Positive, "BigInt must be positive");
+                // Reconstruct the u64 from little-endian digits.
+                let reconstructed: u64 = b
+                    .digits
+                    .iter()
+                    .enumerate()
+                    .fold(0u64, |acc, (i, &byte)| acc | ((byte as u64) << (8 * i)));
+                assert_eq!(
+                    reconstructed, value,
+                    "BigInt digits must encode the original value"
+                );
+            }
+            other => panic!("expected BigInt, got {other:?}"),
+        },
+        other => panic!("expected List args, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // stats/0
 // ---------------------------------------------------------------------------
 

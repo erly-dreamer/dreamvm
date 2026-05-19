@@ -1461,3 +1461,113 @@ fn send_after_into_inner_returns_closed() {
     let _ = _stream; // suppress unused
     let _ = _connection;
 }
+
+// ---------------------------------------------------------------------------
+// Acceptor version-rejection tests
+// ---------------------------------------------------------------------------
+
+/// Build a legacy OTP-22-style `'n'` send_name frame (dist version 5).
+///
+/// Wire layout: `[body_len:2][b'n'][version:2][flags:4][name_bytes]`
+///
+/// This is the frame a pre-OTP-23 node sends as its opening handshake
+/// message. The acceptor must reject it with `PeerVersionTooOld`.
+fn build_legacy_send_name(name: &str) -> Vec<u8> {
+    let name_bytes = name.as_bytes();
+    let version: u16 = 5; // dist version used by OTP 22
+    let flags: u32 = 0x0000_7FFF; // typical OTP 22 flags (low 32 bits only)
+    let body_len = 1 + 2 + 4 + name_bytes.len(); // tag + version + flags + name
+    let mut buf = Vec::with_capacity(2 + body_len);
+    buf.extend_from_slice(&(body_len as u16).to_be_bytes());
+    buf.push(b'n');
+    buf.extend_from_slice(&version.to_be_bytes());
+    buf.extend_from_slice(&flags.to_be_bytes());
+    buf.extend_from_slice(name_bytes);
+    buf
+}
+
+/// Acceptor with `Accept` decision rejects a legacy `'n'` send_name frame
+/// with `PeerVersionTooOld`.
+///
+/// Covers the `run_acceptor_state_machine_inner` initial-seed dispatch path
+/// (used by both `DistListener` and `DistListenerNoEpmd`).
+#[test]
+fn acceptor_rejects_legacy_n_packet_with_peer_version_too_old() {
+    let local = HandshakeIdentity::new(
+        NodeName::parse("acceptor@127.0.0.1").expect("valid"),
+        HARNESS_CREATION,
+        HandshakeRole::Acceptor,
+        DFlags::default(),
+    );
+    let bind_addr: SocketAddr = "127.0.0.1:0".parse().expect("valid addr");
+    let opts = AcceptOptions {
+        handshake_timeout: Duration::from_secs(5),
+        ..Default::default()
+    };
+
+    let mut listener = bind_without_epmd(bind_addr, local, COOKIE.to_owned(), opts).expect("bind");
+    let listen_addr = listener.local_addr();
+
+    // Spawn a raw peer that sends the legacy 'n' send_name frame.
+    let _peer = thread::spawn(move || {
+        use std::net::TcpStream;
+        let mut stream = TcpStream::connect(listen_addr).expect("connect");
+        stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
+        let frame = build_legacy_send_name("peer@127.0.0.1");
+        let _ = stream.write_all(&frame);
+        // Hold the socket open briefly so the acceptor can read the frame.
+        std::thread::sleep(Duration::from_millis(200));
+    });
+
+    let err = listener
+        .accept_with_timeout(Duration::from_secs(5))
+        .expect_err("legacy peer must be rejected");
+
+    assert!(
+        matches!(err, DistBlockingError::PeerVersionTooOld { .. }),
+        "expected PeerVersionTooOld, got: {err}"
+    );
+}
+
+/// Acceptor with `AllowSimultaneous` decision rejects a legacy `'n'`
+/// send_name frame with `PeerVersionTooOld`.
+///
+/// Covers the `run_manual_acceptor_handshake_inner` path, which bypasses
+/// the `Handshake` state machine and must perform the version check itself.
+#[test]
+fn allow_simultaneous_rejects_legacy_n_packet() {
+    let local = HandshakeIdentity::new(
+        NodeName::parse("acceptor@127.0.0.1").expect("valid"),
+        HARNESS_CREATION,
+        HandshakeRole::Acceptor,
+        DFlags::default(),
+    );
+    let bind_addr: SocketAddr = "127.0.0.1:0".parse().expect("valid addr");
+    let opts = AcceptOptions {
+        handshake_timeout: Duration::from_secs(5),
+        ..Default::default()
+    };
+
+    let mut listener = bind_without_epmd(bind_addr, local, COOKIE.to_owned(), opts).expect("bind");
+    let listen_addr = listener.local_addr();
+    listener.set_accept_predicate(Box::new(|_| AcceptDecision::AllowSimultaneous));
+
+    // Spawn a raw peer that sends the legacy 'n' send_name frame.
+    let _peer = thread::spawn(move || {
+        use std::net::TcpStream;
+        let mut stream = TcpStream::connect(listen_addr).expect("connect");
+        stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
+        let frame = build_legacy_send_name("peer@127.0.0.1");
+        let _ = stream.write_all(&frame);
+        std::thread::sleep(Duration::from_millis(200));
+    });
+
+    let err = listener
+        .accept_with_timeout(Duration::from_secs(5))
+        .expect_err("legacy peer must be rejected on AllowSimultaneous path");
+
+    assert!(
+        matches!(err, DistBlockingError::PeerVersionTooOld { .. }),
+        "expected PeerVersionTooOld on AllowSimultaneous path, got: {err}"
+    );
+}

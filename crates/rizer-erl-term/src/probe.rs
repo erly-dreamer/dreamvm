@@ -6,10 +6,9 @@
 /// 1. The bytes must be valid UTF-8. Erlang term files are text.
 /// 2. The first non-whitespace byte must be a legal Erlang term-starter:
 ///    `{` (tuple), `[` (list), `"` (string literal), `'` (quoted atom),
-///    a decimal digit (`0`-`9`), `$` (char literal), or an ASCII lowercase
-///    letter (`a`-`z`) (unquoted atom or `true`/`false`/`undefined`/...).
-///    A `#` starter is excluded: the `#{ ... }` map literal shape is not
-///    part of the `file:consult/1` grammar.
+///    a decimal digit (`0`-`9`), `$` (char literal), `-` (negative number),
+///    `#` (map literal `#{...}`), or an ASCII lowercase letter (`a`-`z`)
+///    (unquoted atom or `true`/`false`/`undefined`/...).
 ///    A `<<` binary shape uses `<` as the start byte -- included.
 ///
 /// # Weakness caveat (from ADR 0018)
@@ -31,7 +30,8 @@
 /// cheap text probes; consumers are expected to run it last.
 ///
 /// False negatives: none for files that `file:consult/1` would accept --
-/// every valid term file starts with a term-starter byte after whitespace.
+/// every valid term file starts with a term-starter character after
+/// whitespace, and all starters are included in the set above.
 ///
 /// # Never panics
 pub fn probe(bytes: &[u8]) -> bool {
@@ -68,8 +68,9 @@ pub fn probe(bytes: &[u8]) -> bool {
                 //   '<' -- binary literal `<<Bits>>`
                 //   'a'..='z' -- unquoted atom (including true, false, undefined, ...)
                 //   '-' -- negative number literal
+                //   '#' -- map literal `#{...}` (OTP R17+; accepted by file:consult/1)
                 return matches!(c,
-                    '{' | '[' | '"' | '\'' | '$' | '<' | '-'
+                    '{' | '[' | '"' | '\'' | '$' | '<' | '-' | '#'
                     | '0'..='9'
                     | 'a'..='z'
                 );
