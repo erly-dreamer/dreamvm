@@ -2,8 +2,9 @@
 
 Status: ready
 Release: v0.1
-Layer: 2 (depends on `rizer-symbols` only; the .beam payloads
-are bytes and the API is metadata over them)
+Layer: 2 (depends on `rizer-symbols`, `rizer-etf`, and
+`rizer-beam-format`; all three are same-layer peers per ADR 0009;
+the .beam payloads are bytes and the API is metadata over them)
 Peer-OTP: targets the full supported peer-OTP range (see
 *OTP-version compatibility* below)
 
@@ -247,8 +248,12 @@ matrix; the alternative is brittleness we cannot guarantee.
   `cargo xtask check-layers`.
 - Layer 2 entry in `crates/xtask/src/main.rs::layer_map`
   (depends on `rizer-symbols`).
-- Public API has no `unsafe`, no panics, no `unwrap` outside
-  tests.
+- Public API has no `unsafe`.  No `unwrap` on user-supplied
+  input.  Framework-level invariant violations (corrupt bundled
+  .beam, `vsn` mismatch between blob and `COMPANION_PROTOCOL_VSN`
+  constant) panic loudly per the fail-fast rule in
+  `docs/stewardship/resilience.md`; these are packaging bugs, not
+  runtime conditions.
 - Scope-doc Status is `ready`, Release is `v0.1`, and the
   per-crate at-a-glance row in `02-roadmap.md` is updated.
 
@@ -280,8 +285,8 @@ matrix; the alternative is brittleness we cannot guarantee.
 
 This crate is data + a tiny picker function. No state machine,
 no I/O, no async. The bundled .beams are `'static` byte slices.
-The `CompanionBeam` struct is `Copy` (or `Clone + Send + Sync +
-'static`, depending on `Atom`'s shape). Consumers integrate
+The `CompanionBeam` struct is `Clone + Send + Sync + 'static`.
+It is not `Copy`: `Atom` is `Arc<str>`-backed. Consumers integrate
 with `rizer-rpc` to push the bytes over the wire; the
 networking concerns live in those crates.
 

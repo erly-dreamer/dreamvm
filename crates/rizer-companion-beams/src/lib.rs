@@ -100,9 +100,10 @@ fn build_entry(otp_major: u32, module: Atom, bytes: &'static [u8]) -> CompanionB
 
 /// Extract the single-integer `vsn` attribute from a `.beam`'s `Attr`
 /// chunk.  The Erlang compiler emits module-level `-vsn(N)` attributes
-/// as `{vsn, [N]}` entries in the `Attr` chunk's proplist, where `N` is
-/// any term -- we accept only the small-integer form because that's
-/// what `rizer_companion.erl` ships.  Any other shape is a packaging
+/// as `{vsn, [N]}` entries in the `Attr` chunk's proplist.  We accept
+/// `Term::SmallInteger` (the typical wire form for small N) and any
+/// non-negative `Term::Integer` (the 32-bit signed form the ETF decoder
+/// may use for larger values).  Any other value shape is a packaging
 /// bug.
 fn parse_vsn(bytes: &[u8]) -> Result<u32, String> {
     let parsed = ParsedBeam::parse(bytes).map_err(|e| format!("parsing .beam IFF: {e}"))?;
