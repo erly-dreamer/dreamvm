@@ -38,11 +38,13 @@ pub enum FprofLiveError {
         term: Box<Term>,
     },
 
-    /// `rizer-fprof::parse` could not decode the trace file bytes returned
-    /// by the `rizer_fprof` codec.
+    /// `rizer-fprof::parse` could not decode the trace file.
     ///
-    /// Only raised from [`FprofLive::profile_and_decode`] and the
-    /// `sample` sugar when the caller requests a decoded profile.
+    /// Reserved for callers that obtain the remote trace file (via NFS,
+    /// scp, or similar) and pass it to `rizer_fprof::open` / `parse`
+    /// themselves. The [`From<FprofError>`] impl converts transparently
+    /// for callers composing `rizer-fprof-live` and `rizer-fprof` in a
+    /// single pipeline.
     #[error("fprof decode failed: {0}")]
     Decode(#[source] FprofError),
 

@@ -273,8 +273,9 @@ constructor was used.
   `FprofProfile`, `GcKind` (from `rizer-fprof`); `Adapter`, `DFlags`,
   `HandshakeIdentity`, `HandshakeRole`, `PeerInfo`, `ConnectOptions`;
   `FprofProcs`.
-- Four test files: `wire_encoding`, `lifecycle`, `reply_unwrapping`,
-  `realotp` (all `#[ignore]`).
+- Four test files: `wire_encoding`, `lifecycle`, `reply_unwrapping`
+  (all run without `#[ignore]`); `realotp` (all `#[ignore]` due to
+  `fprof:profile/1` io:format hang).
 - Roadmap row flipped to `ready (v0.1)`.
 - `("rizer-fprof-live", 5)` in `crates/xtask/src/main.rs::layer_map`.
 - `crates/rizer-fprof-live` in root `Cargo.toml` members.
