@@ -39,6 +39,7 @@
 
 use rizer_erldist::{
     DFlags, DistEvent, DistMessage, Handshake, HandshakeEvent, HandshakeIdentity, HandshakeRole,
+    SpawnOption,
 };
 use rizer_etf::Term;
 use rizer_rpc::{LocalCaller, Rpc};
@@ -784,21 +785,17 @@ fn rpc_oracle_matches_our_state_machine() {
 /// Structural equivalence test: our `Rpc` state machine must produce an
 /// envelope with the same shape as OTP's captured bytes.
 ///
-/// This test builds an `Rpc`, calls `Rpc::call` or `Rpc::cast` with the same
-/// M/F/A as the oracle scenario, decodes the produced `DistMessage::RegSend`,
-/// and asserts it has the same structural shape. Identity values (Pid, Ref)
-/// differ (ours are synthesised; OTP's are real), but the skeleton must match.
+/// This test builds an `Rpc`, calls a verb with the same M/F/A (or
+/// server/message) as the oracle scenario, decodes the produced
+/// `DistMessage`, and asserts it has the same structural shape. Identity
+/// values (Pid, Ref) differ (ours are synthesised; OTP's are real), but
+/// the skeleton must match.
+///
+/// Covers all four families that the oracle captures: call, cast,
+/// erpc_call, and server_call.
 #[test]
 fn our_rpc_envelope_matches_otp_wire_shape() {
     let oracle: Oracle = toml::from_str(ORACLE_TOML).expect("rpc_oracle.toml parses");
-
-    // Build a local Rpc state machine with a non-zero creation.
-    let local = LocalCaller::try_from_raw(
-        NodeName::parse("test_node@local").expect("valid node name"),
-        1,
-    )
-    .expect("nonzero literal");
-    let mut rpc = Rpc::new(local, false);
 
     // -- call scenario: compare against rpc_call_node --
     let call_entry = oracle
@@ -806,6 +803,14 @@ fn our_rpc_envelope_matches_otp_wire_shape() {
         .iter()
         .find(|e| e.description == "rpc_call_node")
         .expect("rpc_call_node entry must exist");
+
+    // Build a local Rpc state machine with a non-zero creation (no spawn).
+    let local = LocalCaller::try_from_raw(
+        NodeName::parse("test_node@local").expect("valid node name"),
+        1,
+    )
+    .expect("nonzero literal");
+    let mut rpc = Rpc::new(local, false);
 
     // Our Rpc::call produces a DistMessage::RegSend with the gen_call shape.
     let (_pending_id, our_call_msg) = rpc.call(atom("erlang"), atom("node"), Term::Nil);
@@ -842,6 +847,147 @@ fn our_rpc_envelope_matches_otp_wire_shape() {
 
     assert_gen_cast_shape(&our_cast_msg, "erlang", "garbage_collect");
     assert_gen_cast_shape(otp_cast_msg, "erlang", "garbage_collect");
+
+    // -- erpc_call scenario: compare against erpc_call --
+    // Our encoder must produce a SpawnRequest for erpc:execute_call/4 with
+    // [result_ref, M, F, A] arg-list and [Monitor] options, matching what
+    // OTP's spawn_request/4 BIF emits after stripping the source-level
+    // local-control options.
+    let erpc_entry = oracle
+        .entry
+        .iter()
+        .find(|e| e.description == "erpc_call")
+        .expect("erpc_call entry must exist");
+
+    let local_spawn = LocalCaller::try_from_raw(
+        NodeName::parse("test_node@local").expect("valid node name"),
+        1,
+    )
+    .expect("nonzero literal");
+    let mut rpc_spawn = Rpc::new(local_spawn, true);
+
+    let (_erpc_id, our_erpc_msg) = rpc_spawn
+        .erpc_call(atom("erlang"), atom("node"), vec![])
+        .expect("spawn_negotiated=true");
+
+    // Decode OTP's captured erpc_call oracle frame.
+    let from_peer_erpc = hex_decode(&erpc_entry.wire_from_peer_hex);
+    let mut hs_erpc = build_acceptor();
+    let _events_erpc = hs_erpc.feed_bytes(&from_peer_erpc);
+    let mut conn_erpc = hs_erpc.into_connection().expect("handshake completes");
+    let (_, residual_erpc) = split_handshake_frames(&from_peer_erpc, 2);
+    let post_erpc = conn_erpc.feed_bytes(residual_erpc);
+    let otp_erpc_msg = find_spawn_request(&post_erpc).expect("oracle has SpawnRequest frame");
+
+    // Both our encoder and the OTP oracle must be SpawnRequest for
+    // erpc:execute_call/4 with a 4-element arg-list [Ref, M, F, A] and
+    // [Monitor] on the options list.
+    for (label, msg) in [("ours", &our_erpc_msg), ("otp", otp_erpc_msg)] {
+        let DistMessage::SpawnRequest {
+            module,
+            function,
+            arity,
+            arg_list,
+            options,
+            ..
+        } = msg
+        else {
+            panic!("{label}: expected SpawnRequest, got {msg:?}");
+        };
+        assert_eq!(module.as_str(), "erpc", "{label}: module must be 'erpc'");
+        assert_eq!(
+            function.as_str(),
+            "execute_call",
+            "{label}: function must be 'execute_call'"
+        );
+        assert_eq!(*arity, 4u32, "{label}: arity must be 4");
+        let Term::List { elements, .. } = arg_list else {
+            panic!("{label}: arg_list must be a proper list");
+        };
+        assert_eq!(
+            elements.len(),
+            4,
+            "{label}: arg_list must have 4 elements [result_ref, M, F, A]"
+        );
+        assert!(
+            matches!(&elements[0], Term::Reference(_)),
+            "{label}: arg_list[0] must be Reference (result_ref)"
+        );
+        assert_eq!(
+            elements[1],
+            Term::Atom(atom("erlang")),
+            "{label}: arg_list[1] is module"
+        );
+        assert_eq!(
+            elements[2],
+            Term::Atom(atom("node")),
+            "{label}: arg_list[2] is function"
+        );
+        // Wire options must be exactly [Monitor].
+        // OTP's BIF strips {reply, error_only} locally (dist.c:5959).
+        assert_eq!(
+            options.len(),
+            1,
+            "{label}: wire options must have exactly one element [Monitor]; got {options:?}"
+        );
+        assert!(
+            matches!(&options[0], SpawnOption::Monitor),
+            "{label}: wire options[0] must be Monitor; got {:?}",
+            options[0]
+        );
+    }
+
+    // -- server_call scenario: compare against rpc_server_call --
+    // Our encoder must produce RegSend { to_name: "my_server",
+    // message: {self_pid, msg} }, matching the 2-tuple shape OTP's
+    // rpc:server_call/4 sends (rpc.erl:627-641).
+    let sc_entry = oracle
+        .entry
+        .iter()
+        .find(|e| e.description == "rpc_server_call")
+        .expect("rpc_server_call entry must exist");
+
+    let reply_wrapper = Term::Atom(atom("reply_wrapper"));
+    let payload = Term::Atom(atom("hello"));
+    let (_sc_id, our_sc_msg) = rpc.server_call(atom("my_server"), reply_wrapper, payload);
+
+    // Decode OTP's captured server_call oracle frame.
+    let from_peer_sc = hex_decode(&sc_entry.wire_from_peer_hex);
+    let mut hs_sc = build_acceptor();
+    let _events_sc = hs_sc.feed_bytes(&from_peer_sc);
+    let mut conn_sc = hs_sc.into_connection().expect("handshake completes");
+    let (_, residual_sc) = split_handshake_frames(&from_peer_sc, 2);
+    let post_sc = conn_sc.feed_bytes(residual_sc);
+    let otp_sc_msg =
+        find_server_call_envelope(&post_sc, "my_server").expect("oracle has server_call frame");
+
+    // Both our encoder and the OTP oracle must be RegSend to "my_server"
+    // with a 2-tuple {Pid, Msg} message body.
+    for (label, msg) in [("ours", &our_sc_msg), ("otp", otp_sc_msg)] {
+        let DistMessage::RegSend {
+            to_name, message, ..
+        } = msg
+        else {
+            panic!("{label}: expected RegSend, got {msg:?}");
+        };
+        assert_eq!(
+            to_name.as_str(),
+            "my_server",
+            "{label}: to_name must be 'my_server'"
+        );
+        let Term::Tuple(elems) = message else {
+            panic!("{label}: server_call message must be a tuple");
+        };
+        assert_eq!(
+            elems.len(),
+            2,
+            "{label}: server_call message must be a 2-tuple {{Pid, Msg}}"
+        );
+        assert!(
+            matches!(&elems[0], Term::Pid(_)),
+            "{label}: server_call message[0] must be Pid"
+        );
+    }
 }
 
 // Suppress unused-import warning: DistEvent is used inside check_entry.
