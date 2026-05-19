@@ -70,8 +70,6 @@ fn build_rel_source(
     erts_vsn: &str,
     apps: &[(&str, &str, Option<&str>, &[&str])],
 ) -> Vec<u8> {
-    let mut out = String::new();
-
     let apps_str: Vec<String> = apps
         .iter()
         .map(|(app, app_vsn, start_type, inc_apps)| {
@@ -96,10 +94,8 @@ fn build_rel_source(
     let erts_vsn_s = erlang_quote_string(erts_vsn);
     let apps_joined = apps_str.join(", ");
 
-    out.push_str(&format!(
-        "{{release, {{{name_s}, {vsn_s}}}, {{erts, {erts_vsn_s}}}, [{apps_joined}]}}.\n"
-    ));
-    out.into_bytes()
+    format!("{{release, {{{name_s}, {vsn_s}}}, {{erts, {erts_vsn_s}}}, [{apps_joined}]}}.\n")
+        .into_bytes()
 }
 
 /// A stub BEAM file header (IFF "FOR1" container signature + minimal valid structure).
@@ -146,7 +142,7 @@ fn build_minimal_tar() -> Vec<u8> {
     let vsn = "1.0.0";
     let erts_vsn = "14.0";
 
-    let rel_bytes = build_rel_etf(
+    let rel_bytes = build_rel_source(
         "myapp",
         vsn,
         erts_vsn,
@@ -212,7 +208,7 @@ fn build_comprehensive_tar_gz() -> Vec<u8> {
     let vsn = "2.0.0";
     let erts_vsn = "14.0";
 
-    let rel_bytes = build_rel_etf(
+    let rel_bytes = build_rel_source(
         "myapp",
         vsn,
         erts_vsn,

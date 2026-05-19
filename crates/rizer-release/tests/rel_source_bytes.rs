@@ -21,14 +21,20 @@ fn parses_minimal_rel_source() {
 fn surfaces_lex_error_as_source_parse() {
     let src = b"{release, {\"unterminated string\n";
     let err = from_rel_source_bytes(src).unwrap_err();
-    let detail = match &err {
-        ReleaseError::SourceParse { detail } => detail.clone(),
+    match &err {
+        ReleaseError::SourceParse { source } => {
+            // ParseError has structured line/col; the Display starts with "parse error at".
+            let msg = source.to_string();
+            assert!(
+                msg.starts_with("parse error at "),
+                "expected display to start with 'parse error at ', got: {msg}"
+            );
+            // Structured fields are accessible without string-parsing.
+            assert!(source.line >= 1, "line must be 1-indexed");
+            assert!(source.col >= 1, "col must be 1-indexed");
+        }
         other => panic!("expected SourceParse, got {other:?}"),
     };
-    assert!(
-        detail.starts_with("parse error at "),
-        "expected detail to start with 'parse error at ', got: {detail}"
-    );
 }
 
 #[test]

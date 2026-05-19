@@ -195,8 +195,10 @@ pub enum ReleaseError {
     /// or contained more than one such file.
     RelFileMissing,
     RelFileAmbiguous { paths: Vec<String> },
-    /// The .rel file failed to decode as ETF.
-    RelEtfDecode { detail: String },
+    /// The .rel file in the tarball failed to parse as Erlang source text.
+    /// OTP's systools:make_tar copies the .rel verbatim from disk;
+    /// .rel files on disk are file:consult/1 format (source text), not ETF.
+    RelSourceDecode { source: rizer_erl_term::ParseError },
     /// The .rel file's term shape did not match the documented form.
     RelMalformed { detail: String },
     /// The .rel file's mandatory core applications (kernel, stdlib)
@@ -220,7 +222,8 @@ pub enum ReleaseError {
     /// absolute paths. Always rejected.
     PathTraversal { path: String },
     /// `from_rel_source_bytes` failed at the rizer-erl-term layer.
-    SourceParse { detail: String },
+    /// The typed ParseError preserves source position (line, col) and kind.
+    SourceParse { source: rizer_erl_term::ParseError },
 }
 ```
 

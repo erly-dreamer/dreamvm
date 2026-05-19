@@ -392,10 +392,8 @@ impl TarWalker {
         // the tarball.  .rel files on disk are Erlang source text in
         // file:consult/1 format (a period-terminated term), not ETF.  See
         // systools_make.erl:add_to_tar and systools_lib.erl:read_term_from_stream.
-        let rel_etf_term =
-            rizer_erl_term::parse_term(rel_bytes).map_err(|e| ReleaseError::RelSourceDecode {
-                source: e,
-            })?;
+        let rel_etf_term = rizer_erl_term::parse_term(rel_bytes)
+            .map_err(|e| ReleaseError::RelSourceDecode { source: e })?;
 
         // Parse the .rel term shape.
         let rel = from_rel_term(&rel_etf_term)?;
