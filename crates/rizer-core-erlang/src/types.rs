@@ -17,8 +17,9 @@
 //!
 //! `c_var.name` is typed as `var_name()` in cerl.erl: either an atom
 //! (regular variable), a `{Atom, Integer}` tuple (function reference /
-//! fname), or a non-negative integer (compiler-generated name). We model
-//! all three via `VarName`.
+//! fname), or an integer (compiler-generated name). We model all three
+//! via `VarName`. OTP's type is `integer()`, not `non_negative_integer()`;
+//! compilers use non-negative values in practice but the spec is open.
 
 use rizer_etf::Term;
 use rizer_symbols::Atom;

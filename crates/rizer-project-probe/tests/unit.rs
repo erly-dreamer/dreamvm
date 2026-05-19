@@ -523,3 +523,60 @@ fn gleam_depth_gap_errors() {
 │   │   └── gleam_stdlib v0.71.0\n";
     parse_gleam_deps_tree(input).expect_err("depth gap should error");
 }
+
+// ---------------------------------------------------------------------------
+// Depth-cap errors: mix, rebar3, gleam
+// ---------------------------------------------------------------------------
+
+#[test]
+fn mix_depth_cap_errors() {
+    // Build a chain 130 levels deep.  Mix uses 4-char continuation units;
+    // each level N (1-based) starts with (N-1) units before the branch prefix.
+    // The parser starts recursing with parent_depth=0; at level 128 the cap
+    // fires and returns a ParseError before attempting the 129th level.
+    let mut input = String::from("my_app\n");
+    for n in 1usize..=130 {
+        let indent = "    ".repeat(n - 1);
+        input.push_str(&format!("{indent}|-- dep{n} ~> 1.0 (Hex package)\n"));
+    }
+    let err = parse_mix_deps_tree(&input).expect_err("depth cap should error");
+    assert!(
+        err.to_string().contains("depth"),
+        "error should mention depth: {err}"
+    );
+}
+
+#[test]
+fn rebar3_depth_cap_errors() {
+    // Build a chain 130 levels deep.  rebar3 uses 3-char indent units;
+    // depth N = N * 3 spaces before the branch prefix.
+    let mut input = String::from("\u{2514}\u{2500} probe_demo\u{2500}0.1.0 (project app)\n");
+    for n in 1usize..=130 {
+        let indent = "   ".repeat(n);
+        input.push_str(&format!(
+            "{indent}\u{2514}\u{2500} dep{n}\u{2500}1.0.0 (hex package)\n"
+        ));
+    }
+    let err = parse_rebar3_tree(&input).expect_err("depth cap should error");
+    assert!(
+        err.to_string().contains("depth"),
+        "error should mention depth: {err}"
+    );
+}
+
+#[test]
+fn gleam_depth_cap_errors() {
+    // Build a chain 130 levels deep.  Gleam uses 6-byte continuation units
+    // (U+2502 + 3 spaces) per nesting level; depth N (1-based) has (N-1)
+    // continuation units before the branch prefix.
+    let mut input = String::from("probe_demo v1.0.0\n");
+    for n in 1usize..=130 {
+        let cont = "\u{2502}   ".repeat(n - 1);
+        input.push_str(&format!("{cont}\u{251C}\u{2500}\u{2500} dep{n} v1.0.0\n"));
+    }
+    let err = parse_gleam_deps_tree(&input).expect_err("depth cap should error");
+    assert!(
+        err.to_string().contains("depth"),
+        "error should mention depth: {err}"
+    );
+}
