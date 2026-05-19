@@ -183,6 +183,9 @@ fn drive_pending<A: Adapter>(
         for ev in &events {
             rpc.on_event(ev);
         }
+        while let Some(out) = rpc.take_outbound() {
+            send_msg(adapter, out)?;
+        }
         match rpc.poll(pending_id) {
             Status::Ready(reply) => return Ok(reply),
             Status::Pending => {

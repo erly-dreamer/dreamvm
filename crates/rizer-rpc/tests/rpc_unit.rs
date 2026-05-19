@@ -6,7 +6,7 @@
 //! the next reader can spot drift between the test suite and the wire
 //! shape it claims to validate.
 
-use rizer_erldist::{DistEvent, DistMessage, SpawnResult};
+use rizer_erldist::{DistEvent, DistMessage, MonitorTarget, SpawnResult};
 use rizer_etf::Term;
 use rizer_rpc::{ErpcReply, GenServerTarget, LocalCaller, Rpc, SpawnNotNegotiated, Status};
 use rizer_symbols::{Atom, NodeName, Pid, Ref};
@@ -1629,4 +1629,137 @@ fn on_disconnect_drains_erpc_pendings_and_clears_indices() {
     let drained = r.on_disconnect();
     assert!(drained.contains(&id), "erpc pending must be drained");
     assert_eq!(r.poll(id), Status::Unknown, "drained id is Unknown");
+}
+
+// ---------------------------------------------------------------------------
+// MONITOR_P against self_pid -> auto-reply MONITOR_P_EXIT { noproc }
+//
+// Pinned by docs/upstream-footguns.md "Synthesised self_pid + peer
+// `io:format` hangs forever". OTP runtime fires `MONITOR_P_EXIT` with
+// reason `noproc` for any monitor against a non-existent local pid
+// (`erts/emulator/beam/dist.c:2340-2411`, `am_noproc` path). We mirror
+// that for our synthesised `self_pid` so an `io.erl:1667`
+// `erlang:monitor(process, GleaderPid)` from the peer gets its 'DOWN'
+// promptly rather than hanging the io_reply round trip.
+// ---------------------------------------------------------------------------
+
+fn peer_pid(node: &str, id: u32, serial: u32) -> Pid {
+    Pid::new(atom(node), id, serial, 1)
+}
+
+fn fresh_ref_for(node: &str) -> Ref {
+    Ref::new(atom(node), 1, &[42, 0, 1]).expect("creation non-zero and ids slice length 3")
+}
+
+#[test]
+fn monitor_p_targeting_self_pid_enqueues_monitor_p_exit_noproc() {
+    let mut r = rpc();
+    let monitorer = peer_pid("peer@host", 100, 0);
+    let mref = fresh_ref_for("peer@host");
+
+    let event = DistEvent::Message(Box::new(DistMessage::MonitorP {
+        from: monitorer.clone(),
+        to: MonitorTarget::Pid(r.self_pid().clone()),
+        ref_: mref.clone(),
+    }));
+
+    // No pending family matches; the event yields no PendingId.
+    assert!(r.on_event(&event).is_none());
+
+    // But it must have enqueued a MONITOR_P_EXIT auto-reply.
+    let out = r
+        .take_outbound()
+        .expect("MONITOR_P against self_pid must enqueue an auto-reply");
+    match out {
+        DistMessage::MonitorPExit {
+            from,
+            to,
+            ref_,
+            reason,
+        } => {
+            assert_eq!(
+                from,
+                MonitorTarget::Pid(r.self_pid().clone()),
+                "MONITOR_P_EXIT.from must be the watched (self_pid) per dist.h"
+            );
+            assert_eq!(
+                to, monitorer,
+                "MONITOR_P_EXIT.to must be the original monitorer"
+            );
+            assert_eq!(ref_, mref, "MONITOR_P_EXIT.ref echoes the monitor's ref");
+            assert_eq!(
+                reason,
+                Term::Atom(atom("noproc")),
+                "reason must be `noproc` per dist.c:2407 am_noproc"
+            );
+        }
+        other => panic!("expected DistMessage::MonitorPExit, got {other:?}"),
+    }
+
+    // The queue is drained after one pop.
+    assert!(
+        r.take_outbound().is_none(),
+        "take_outbound is FIFO and the queue is empty after the single pop"
+    );
+}
+
+#[test]
+fn monitor_p_targeting_unrelated_pid_does_not_enqueue_auto_reply() {
+    let mut r = rpc();
+    let monitorer = peer_pid("peer@host", 200, 0);
+    // Target is some other process on the peer, not our self_pid.
+    let other = peer_pid("peer@host", 99, 0);
+    let mref = fresh_ref_for("peer@host");
+
+    let event = DistEvent::Message(Box::new(DistMessage::MonitorP {
+        from: monitorer,
+        to: MonitorTarget::Pid(other),
+        ref_: mref,
+    }));
+
+    assert!(r.on_event(&event).is_none());
+    assert!(
+        r.take_outbound().is_none(),
+        "MONITOR_P against an unrelated pid is not our concern"
+    );
+}
+
+#[test]
+fn monitor_p_with_atom_target_does_not_enqueue_auto_reply() {
+    let mut r = rpc();
+    let monitorer = peer_pid("peer@host", 300, 0);
+    let mref = fresh_ref_for("peer@host");
+
+    // Atom-target MONITOR_P is the registered-name shape; it cannot
+    // target our pid-only synthesised self_pid.
+    let event = DistEvent::Message(Box::new(DistMessage::MonitorP {
+        from: monitorer,
+        to: MonitorTarget::Name(atom("some_registered_name")),
+        ref_: mref,
+    }));
+
+    assert!(r.on_event(&event).is_none());
+    assert!(r.take_outbound().is_none());
+}
+
+#[test]
+fn on_disconnect_drains_pending_outbound_auto_replies() {
+    let mut r = rpc();
+    let monitorer = peer_pid("peer@host", 400, 0);
+    let mref = fresh_ref_for("peer@host");
+
+    let event = DistEvent::Message(Box::new(DistMessage::MonitorP {
+        from: monitorer,
+        to: MonitorTarget::Pid(r.self_pid().clone()),
+        ref_: mref,
+    }));
+    let _ = r.on_event(&event);
+
+    // Consumer disconnects before draining the auto-reply; the queue is
+    // cleared so a reconnected Rpc does not resurrect stale messages.
+    let _ = r.on_disconnect();
+    assert!(
+        r.take_outbound().is_none(),
+        "on_disconnect must clear the outbound auto-reply queue"
+    );
 }

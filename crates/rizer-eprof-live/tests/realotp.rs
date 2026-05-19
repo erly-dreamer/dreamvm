@@ -229,16 +229,28 @@ fn sample_lifecycle_against_real_otp() {
 /// `application:which_applications/0` workload, stop the workload BEFORE
 /// the analyze RPC, then read out a non-empty analysis.
 #[test]
-#[ignore = "eprof:analyze/2 hangs (~30s+) once n > 0 call_time entries \
-            exist on a -noshell node. Root cause appears to be \
-            print_bp_mfa's `io:format(Format, Strings)` dual-write to \
-            the default group_leader, which blocks on a -noshell node's \
-            user_drv. Independent of the Pattern restriction (verified: \
-            single-MFA pattern, application_controller target, n=0 case \
-            returns NothingToAnalyze in 226us; n>0 hangs). Removing the \
-            gate needs either an eprof patch upstream (drop the second \
-            io:format), or a workaround that points io:format at a sink \
-            process before calling analyze."]
+#[ignore = "eprof:analyze/2 hangs (~30s+) when there is profile data \
+            to print. Investigation 2026-05-19: the MONITOR_P auto-reply \
+            landed in rizer-rpc (peer MONITOR_P targeting our \
+            synthesised self_pid is answered MONITOR_P_EXIT/noproc, \
+            mirroring OTP dist.c:2340-2411), but this test still hangs. \
+            Verified via dist-hexdump: the peer NEVER emits DOP_MONITOR_P \
+            for the io.erl:1667 erlang:monitor(process, OurFakeGleader); \
+            it synthesises the DOWN locally (likely because OTP's BIF \
+            short-circuits the monitor for an external pid with a \
+            creation it considers stale -- bif.c:802-816 / 833-840). \
+            The first io:format(OurFakeGleader, ...) at eprof.erl:790 \
+            therefore returns {error, terminated} promptly. The hang is \
+            then in the second io:format(Format, Strings)/2 at \
+            eprof.erl:791 which routes through OTP-side group_leader() \
+            = user_drv on the -noshell peer node and blocks waiting for \
+            its (absent) shell -- the same root cause already documented \
+            in docs/upstream-footguns.md 'eprof:analyze/2 and \
+            fprof:profile/1 hang on -noshell peer nodes'. Mitigation \
+            options (still open): redirect eprof gen_server's \
+            group_leader to a sink before analyze, or file an upstream \
+            issue to drop the second io:format. Removing this gate \
+            needs one of those, not the MONITOR_P auto-reply alone."]
 fn manual_named_profiling_observes_workload() {
     let fixture = match OtpFixture::start(&OtpNodeSpec::new("eproflivetest2")) {
         Some(f) => f,

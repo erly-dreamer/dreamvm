@@ -568,6 +568,11 @@ impl OtpFixture {
                 for ev in &events {
                     rpc.on_event(ev);
                 }
+                while let Some(out) = rpc.take_outbound() {
+                    if DistConnection::send(&mut conn, out).is_err() {
+                        break;
+                    }
+                }
                 match rpc.poll(pending_id) {
                     Status::Ready(reply) => {
                         // whereis returns a Pid when registered, `undefined` otherwise.
@@ -821,6 +826,11 @@ impl OtpFixture {
                 };
                 for ev in &events {
                     rpc.on_event(ev);
+                }
+                while let Some(out) = rpc.take_outbound() {
+                    if DistConnection::send(&mut conn, out).is_err() {
+                        break;
+                    }
                 }
                 match rpc.poll(pending_id) {
                     Status::Ready(reply) => break Some(reply),

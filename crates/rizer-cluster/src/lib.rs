@@ -163,6 +163,9 @@ impl<'a, A: Adapter> Session<'a, A> {
             for event in &events {
                 self.rpc.on_event(event);
             }
+            while let Some(out) = self.rpc.take_outbound() {
+                self.adapter.send(out).map_err(SessionError::Adapter)?;
+            }
 
             match self.rpc.poll(pending_id) {
                 Status::Ready(reply) => {
@@ -540,6 +543,9 @@ impl<'a, A: Adapter> Session<'a, A> {
             for event in &events {
                 self.rpc.on_event(event);
             }
+            while let Some(out) = self.rpc.take_outbound() {
+                self.adapter.send(out).map_err(SessionError::Adapter)?;
+            }
             match self.rpc.poll(id) {
                 Status::Ready(reply) => {
                     match reply {
@@ -617,6 +623,9 @@ impl<'a, A: Adapter> Session<'a, A> {
                 .map_err(SessionError::Adapter)?;
             for event in &events {
                 self.rpc.on_event(event);
+            }
+            while let Some(out) = self.rpc.take_outbound() {
+                self.adapter.send(out).map_err(SessionError::Adapter)?;
             }
             match self.rpc.poll(id) {
                 Status::Ready(reply) => {

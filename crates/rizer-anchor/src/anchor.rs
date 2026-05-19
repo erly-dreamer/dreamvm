@@ -254,6 +254,9 @@ fn drive_pending<A: Adapter>(
         for ev in &events {
             rpc.on_event(ev);
         }
+        while let Some(out) = rpc.take_outbound() {
+            send_msg(adapter, out)?;
+        }
         match rpc.poll(pending_id) {
             Status::Ready(reply) => return Ok(reply),
             Status::Pending => {
@@ -304,6 +307,18 @@ fn drive_install_pending<A: Adapter>(
         };
         for ev in &events {
             rpc.on_event(ev);
+        }
+        // Drain auto-replies (e.g. MONITOR_P_EXIT { noproc } for peer
+        // monitors against our synthesised self_pid; see Rpc::on_event).
+        // On adapter-send failure during install we treat it the same as
+        // an adapter poll failure above: disconnect fired.
+        while let Some(out) = rpc.take_outbound() {
+            if adapter.send(out).is_err() {
+                return Err(AnchorError::OrphanedInstall {
+                    likely_anchor_pid: None,
+                    last_known_state: OrphanState::DisconnectFired,
+                });
+            }
         }
         // Check if the connection was reported closed in this batch.
         let closed = events.iter().any(|ev| matches!(ev, DistEvent::Closed));

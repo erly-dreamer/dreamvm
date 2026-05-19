@@ -54,6 +54,56 @@ lives in our code (or "N/A: documented only").
   in `print_bp_mfa` is strictly redundant once an explicit `Fd` is
   provided. `docs/upstream-issues.md` candidate.
 
+### Synthesised `self_pid` + peer monitor: auto-reply `MONITOR_P_EXIT/noproc`, do not assume the wire signal arrives
+
+- **Audit:** are you running an RPC over a connection where the local
+  side claims a synthesised `self_pid` (no real Erlang process backing
+  it)? Are you doing anything with the `Gleader` slot of an
+  `rpc:call` envelope that could result in the peer sending it
+  `io_request`, monitoring it, linking to it, or sending it a regular
+  message expecting a reply?
+- **What bit us:** when `rizer_rpc::Rpc::call` lands on the peer's
+  `rex` gen_server, OTP sets the worker's `group_leader` to the
+  `Gleader` slot (`rpc.erl:173-200`); we default that to our
+  synthesised `self_pid` so the worker has *something* to point at.
+  Any subsequent peer-side `io:format(Gleader, ...)` calls
+  `io.erl:1664-1685 execute_request`, which begins with
+  `Mref = erlang:monitor(process, OurFakePid)` and *then* sends
+  `{io_request, From, Mref, ...}` to our pid. The receive that
+  follows waits for either `{io_reply, Mref, _}` or
+  `{'DOWN', Mref, _, _, _}`. Two delivery shapes have been observed:
+  (a) the peer emits `DOP_MONITOR_P` on the wire (the
+  documented case in `erts/emulator/beam/dist.c:2340-2411`), and
+  expects us to reply `DOP_MONITOR_P_EXIT { reason: noproc }`
+  immediately because there's no real local process; or (b) the
+  peer's ERTS synthesises the `'DOWN'` locally and skips the wire
+  signal entirely -- empirically observed on OTP 28 when the
+  monitor's target is an external pid the runtime considers stale
+  (`bif.c:802-816` / `833-840`). Either way the `execute_request`
+  returns `{error, terminated}` to the calling code. We were
+  initially missing (a): the state machine surfaced the inbound
+  `MONITOR_P` as a `DistEvent` and dropped it silently, so on a peer
+  that took path (a) the io round trip would hang forever waiting for
+  the `'DOWN'` we never sent. The remote function's *subsequent*
+  `io:format/2` (no explicit Fd) then falls back to peer-side
+  `group_leader()` and on `-noshell` peers can still hang on
+  `user_drv` -- see the next entry; that is a separate footgun.
+- **Mitigation:** `rizer_rpc::Rpc::on_event` matches
+  `DistMessage::MonitorP { to: MonitorTarget::Pid(target), .. }` when
+  `target == self_pid` and enqueues a `MONITOR_P_EXIT { from:
+  self_pid, to: monitorer, ref_: mref, reason: noproc }` onto an
+  outbound queue. Driver loops drain via `Rpc::take_outbound` after
+  every `on_event` batch and feed each message to the adapter's
+  `send`. Wire shape verified against `dist.c:2407
+  erts_dsig_send_m_exit(&ctx, watcher, watched, ref, am_noproc)` and
+  the `MonitorPExit` encoder at
+  `rizer-erldist::connection.rs:1228-1244`. Unit pin:
+  `rizer-rpc::monitor_p_targeting_self_pid_enqueues_monitor_p_exit_noproc`.
+- **Filed upstream?** No -- the runtime behaviour is documented and
+  correct. The footgun is on our side: assuming the peer's monitor
+  has no consequence for a sans-io tier that exposes a pid identity
+  on the wire.
+
 ### `link` / `unlink` tag fires for both pid-target and port-target; tracee type is a second discriminator
 
 - **Audit:** when handling `link` / `unlink` / `getting_linked` / `getting_unlinked`

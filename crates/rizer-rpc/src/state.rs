@@ -4,10 +4,10 @@
 //! `rpc:call` / `rpc:cast` / `erpc:call` / `erpc:cast` requests and matches
 //! inbound distribution events back to their pending callers.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::time::Duration;
 
-use rizer_erldist::{DistEvent, DistMessage, SpawnOption, SpawnResult};
+use rizer_erldist::{DistEvent, DistMessage, MonitorTarget, SpawnOption, SpawnResult};
 use rizer_etf::Term;
 use rizer_symbols::{Atom, Pid, Ref};
 
@@ -266,6 +266,23 @@ pub struct Rpc {
     /// Populated by `erpc_call`; cleared when a `SpawnReply` or
     /// `MonitorPExit` is matched.
     spawn_index: HashMap<Ref, PendingId>,
+    /// Outbound auto-replies the state machine wants the adapter to put
+    /// on the wire on its behalf. Populated by `on_event` when a peer
+    /// signal targets a synthesised local identity that has no real
+    /// process to handle it; drained by callers via [`Rpc::take_outbound`].
+    ///
+    /// The canonical case is a `MONITOR_P` from the peer targeting
+    /// `self_pid` (no real mailbox, no real monitor table). OTP's runtime
+    /// would immediately fire `MONITOR_P_EXIT` with reason `noproc` for
+    /// any monitor targeting a non-existent local pid (see
+    /// `erts/emulator/beam/dist.c:2340-2411`, `am_noproc` path); we
+    /// mirror that behaviour so the peer's `io:format` / `io.erl:1667`
+    /// `erlang:monitor(process, GleaderPid)` path receives a `'DOWN'`
+    /// promptly and does not hang the io_reply round trip.
+    outbound: VecDeque<DistMessage>,
+    /// The atom `noproc`, reused for synthesised `MONITOR_P_EXIT`
+    /// reasons.
+    noproc_atom: Atom,
 }
 
 impl Rpc {
@@ -304,6 +321,8 @@ impl Rpc {
             pending: HashMap::new(),
             alias_index: HashMap::new(),
             spawn_index: HashMap::new(),
+            outbound: VecDeque::new(),
+            noproc_atom: known_atom("noproc"),
         }
     }
 
@@ -373,11 +392,26 @@ impl Rpc {
     /// passes the caller's `group_leader()` as the `Gleader` element so
     /// remote `io:format` output streams back to the caller's IO server.
     /// This crate has no real local process to serve as a group leader,
-    /// so the slot defaults to `self_pid` (the synthesised originator);
-    /// any IO the remote function attempts is sent to that pid and
-    /// silently consumed because no process listens. Consumers that
-    /// need IO routing reach for [`Rpc::block_call_with_gleader`],
-    /// mirroring the [`Rpc::call_with_gleader`] / [`Rpc::call`] split.
+    /// so the slot defaults to `self_pid` (the synthesised originator).
+    /// Output the remote function emits to its explicit `Fd = Gleader`
+    /// (e.g. `io:format(Fd, Format, Args)`) reaches our `self_pid` as a
+    /// `{io_request, From, Mref, _}` send; OTP's peer-side
+    /// `io.erl:1667 execute_request` first does
+    /// `erlang:monitor(process, OurFakePid)` and either (a) routes
+    /// `DOP_MONITOR_P` on the wire -- in which case [`Rpc::on_event`]
+    /// auto-replies `MONITOR_P_EXIT { reason: noproc }` (queued via
+    /// [`Rpc::take_outbound`], mirroring `dist.c:2340-2411`), or (b)
+    /// synthesises the `'DOWN'` locally on the peer node because the
+    /// runtime considers our pid's creation stale -- either way the
+    /// peer's `execute_request` returns `{error, terminated}` promptly
+    /// rather than hanging. The remote function's subsequent
+    /// `io:format/2` (no explicit `Fd`) falls back to OTP-side
+    /// `group_leader()`, which is outside our reach; that path can
+    /// hang on `-noshell` peers (see
+    /// `docs/upstream-footguns.md`). Consumers that need full IO
+    /// routing reach for [`Rpc::block_call_with_gleader`] with a real
+    /// group-leader pid (e.g. from `rizer-node`), mirroring the
+    /// [`Rpc::call_with_gleader`] / [`Rpc::call`] split.
     ///
     /// Returns `(PendingId, DistMessage)` like [`Rpc::call`]; poll with
     /// [`Rpc::poll`] the same way.
@@ -716,8 +750,20 @@ impl Rpc {
     /// 6. `PayloadMonitorPExit { ref_: request_id, reason }` -- erpc worker exit (payload variant).
     /// 7. `DistEvent::Closed` -- drains all pending state internally.
     ///
-    /// On a match the pending entry transitions to `Ready(reply)` and the
-    /// [`PendingId`] is returned. All other shapes are ignored; returns `None`.
+    /// Also handles one inbound shape that has no pending entry: a peer
+    /// `MONITOR_P` targeting [`Rpc::self_pid`]. The synthesised `self_pid`
+    /// has no real mailbox or monitor table on our side, so we mirror
+    /// OTP's runtime behaviour for a monitor against a non-existent local
+    /// pid: enqueue an immediate `MONITOR_P_EXIT` carrying reason
+    /// `noproc` onto the outbound queue (drainable via
+    /// [`Rpc::take_outbound`]). Without this auto-reply a peer that
+    /// monitors our fake Gleader before sending `io_request` (as
+    /// `io.erl:1667` does) hangs waiting for the `'DOWN'` that never
+    /// arrives. See OTP `dist.c:2340-2411`'s `am_noproc` path.
+    ///
+    /// On a reply match the pending entry transitions to `Ready(reply)`
+    /// and the [`PendingId`] is returned. All other shapes are ignored;
+    /// returns `None`.
     pub fn on_event(&mut self, event: &DistEvent) -> Option<PendingId> {
         if let DistEvent::Closed = event {
             let _ = self.on_disconnect();
@@ -814,6 +860,27 @@ impl Rpc {
                 }
             }
 
+            // --- peer monitor targeting our synthesised self_pid ---
+            // OTP's runtime fires MONITOR_P_EXIT with `noproc` immediately
+            // for any monitor against a non-existent local pid
+            // (`dist.c:2340-2411`). Our self_pid is synthesised and has no
+            // real mailbox; mirror that behaviour so an io:format path
+            // (`io.erl:1667 erlang:monitor(process, GleaderPid)`) gets its
+            // 'DOWN' promptly and the io_reply round trip can complete.
+            DistMessage::MonitorP {
+                from,
+                to: MonitorTarget::Pid(target),
+                ref_,
+            } if target == &self.self_pid => {
+                self.outbound.push_back(DistMessage::MonitorPExit {
+                    from: MonitorTarget::Pid(self.self_pid.clone()),
+                    to: from.clone(),
+                    ref_: ref_.clone(),
+                    reason: Term::Atom(self.noproc_atom.clone()),
+                });
+                None
+            }
+
             // --- erpc MonitorPExit (worker exited) ---
             DistMessage::MonitorPExit { ref_, reason, .. } => {
                 self.handle_monitor_exit(ref_, reason)
@@ -869,9 +936,22 @@ impl Rpc {
     pub fn on_disconnect(&mut self) -> Vec<PendingId> {
         self.alias_index.clear();
         self.spawn_index.clear();
+        self.outbound.clear();
         let mut ids: Vec<PendingId> = self.pending.drain().map(|(id, _)| id).collect();
         ids.sort_unstable_by_key(|id| id.0);
         ids
+    }
+
+    /// Pull the next outbound auto-reply, if any, that the state machine
+    /// wants the adapter to put on the wire on its behalf.
+    ///
+    /// Driver loops call this after every `on_event` (or once per batch of
+    /// events) and feed each returned message to the adapter's `send`.
+    /// The only shape populated today is a `MONITOR_P_EXIT` answering a
+    /// peer `MONITOR_P` against our synthesised `self_pid`; see
+    /// [`Rpc::on_event`] for the rationale. The queue is drained FIFO.
+    pub fn take_outbound(&mut self) -> Option<DistMessage> {
+        self.outbound.pop_front()
     }
 
     /// The synthesised local pid the state machine claims on the wire.
