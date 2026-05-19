@@ -347,6 +347,65 @@ fn test_bad_instruction_field_suspend_timeout() {
 }
 
 // ---------------------------------------------------------------------------
+// BadInstructionField -- additional suspend timeout shapes
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_bad_instruction_field_suspend_timeout_negative_bigint() {
+    use rizer_etf::{BigInt, Sign};
+
+    // Negative BigInt timeout: sign == Negative, one digit.
+    let neg_big = Term::BigInt(BigInt {
+        sign: Sign::Negative,
+        digits: vec![1],
+    });
+    let t = minimal_relup(tuple(vec![
+        atom("suspend"),
+        proper_list(vec![tuple(vec![atom("mod_a"), neg_big])]),
+    ]));
+    let err = from_term(&t).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            RelupError::BadInstructionField {
+                tag: "suspend",
+                field: "timeout",
+                ..
+            }
+        ),
+        "expected BadInstructionField for negative bigint timeout, got {err:?}"
+    );
+    let detail = match &err {
+        RelupError::BadInstructionField { detail, .. } => detail.clone(),
+        _ => unreachable!(),
+    };
+    assert!(
+        detail.contains("negative"),
+        "detail should mention negative, got: {detail}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// UnsupportedInstructionShape -- code_change wrong arity
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_unsupported_shape_code_change_four_tuple() {
+    // code_change accepts 2 or 3 elements; a 4-element tuple is rejected.
+    let t = minimal_relup(tuple(vec![
+        atom("code_change"),
+        Term::Nil,       // targets (arg 1)
+        atom("extra_1"), // extra arg 2 -- makes it 4-element total
+        atom("extra_2"), // extra arg 3 -- 5-element
+    ]));
+    let err = from_term(&t).unwrap_err();
+    assert!(
+        matches!(err, RelupError::UnsupportedInstructionShape { ref tag, .. } if tag == "code_change"),
+        "expected UnsupportedInstructionShape for code_change 5-tuple, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // HighLevelInstructionInRelup -- all seven appup high-level tags
 // ---------------------------------------------------------------------------
 
@@ -565,4 +624,130 @@ fn test_print_code_change_exotic_extra_surfaces_print_error() {
     );
     let err: PrintError = result.unwrap_err();
     assert_eq!(err.type_name, "map");
+}
+
+// ---------------------------------------------------------------------------
+// PrintError -- print correctness: Float decimal point, BigInt overflow,
+// improper list with empty elements, AtomCacheRef no panic
+// ---------------------------------------------------------------------------
+
+/// Float whole numbers must carry a decimal point in Erlang source (`1.0`,
+/// not `1`). Rust's f64::Display strips it; we use {:?} format instead.
+#[test]
+fn test_print_float_whole_number_has_decimal_point() {
+    use rizer_etf::{EtfFloat, Term};
+    use rizer_relup::{CodeChangeMode, LowLevelInstruction, print_low_level_instruction};
+    use rizer_symbols::Atom;
+
+    let mod_a = Atom::from_utf8(b"mod_a").unwrap();
+
+    for &v in &[1.0_f64, 0.0_f64, -1.0_f64, 100.0_f64] {
+        let float_extra = Term::Float(EtfFloat::try_from(v).expect("finite float"));
+        let instr = LowLevelInstruction::CodeChange {
+            mode: CodeChangeMode::Up,
+            targets: vec![(mod_a.clone(), float_extra)],
+        };
+        let printed = print_low_level_instruction(&instr)
+            .unwrap_or_else(|e| panic!("print failed for {v}: {e}"));
+        assert!(
+            printed.contains('.'),
+            "float {v} printed as {printed:?} -- missing decimal point"
+        );
+    }
+}
+
+/// BigInt with more than 16 base-256 digits cannot be reconstructed in a
+/// u128 without overflow; push_term must return PrintError rather than
+/// silently emit a truncated value.
+#[test]
+fn test_print_bigint_overflow_surfaces_print_error() {
+    use rizer_etf::{BigInt, Sign, Term};
+    use rizer_relup::{CodeChangeMode, LowLevelInstruction, print_low_level_instruction};
+    use rizer_symbols::Atom;
+
+    let mod_a = Atom::from_utf8(b"mod_a").unwrap();
+
+    // 17 digits -- exceeds the 16-digit u128 capacity.
+    let big_extra = Term::BigInt(BigInt {
+        sign: Sign::Positive,
+        digits: vec![0xFF; 17],
+    });
+    let instr = LowLevelInstruction::CodeChange {
+        mode: CodeChangeMode::Up,
+        targets: vec![(mod_a, big_extra)],
+    };
+    let result = print_low_level_instruction(&instr);
+    assert!(
+        result.is_err(),
+        "expected PrintError for >16-digit BigInt, got Ok: {:?}",
+        result.ok()
+    );
+    let err = result.unwrap_err();
+    assert_eq!(err.type_name, "bigint_overflow");
+}
+
+/// An ETF LIST_EXT with zero elements and a non-nil tail would produce
+/// the invalid Erlang syntax `[ | foo]`. The printer must emit just the
+/// tail instead (empty list prepended to X is X).
+#[test]
+fn test_print_improper_list_empty_elements_emits_tail_directly() {
+    use rizer_etf::Term;
+    use rizer_relup::{CodeChangeMode, LowLevelInstruction, print_low_level_instruction};
+    use rizer_symbols::Atom;
+
+    let mod_a = Atom::from_utf8(b"mod_a").unwrap();
+    let tail_atom = Atom::from_utf8(b"foo").unwrap();
+
+    // LIST_EXT with zero elements, non-nil tail.
+    let improper = Term::List {
+        elements: vec![],
+        tail: Box::new(Term::Atom(tail_atom)),
+    };
+    let instr = LowLevelInstruction::CodeChange {
+        mode: CodeChangeMode::Up,
+        targets: vec![(mod_a, improper)],
+    };
+    let printed = print_low_level_instruction(&instr).expect("printable");
+    assert!(
+        !printed.contains("[ |"),
+        "improper empty-elements list produced invalid syntax: {printed:?}"
+    );
+    assert!(
+        printed.contains("foo"),
+        "tail atom 'foo' should appear directly in output: {printed:?}"
+    );
+}
+
+/// term_type_name must not panic for Term::AtomCacheRef. Manual construction
+/// of a Relup with AtomCacheRef in a descr field would reach the push_term
+/// fallback, which calls term_type_name; it must return a type string, not
+/// unreachable!().
+#[test]
+fn test_term_type_name_atom_cache_ref_no_panic() {
+    use rizer_etf::Term;
+    use rizer_relup::{Relup, Version, VersionedScript, print_relup};
+
+    // AtomCacheRef with tag 0. Cannot appear from file:consult but a
+    // tool builder could construct one programmatically.
+    let atom_cache_ref = Term::AtomCacheRef(0);
+
+    let relup = Relup {
+        current_vsn: Version("1.0".to_string()),
+        upgrades: vec![VersionedScript {
+            from_or_to: Version("0.9".to_string()),
+            descr: atom_cache_ref,
+            instructions: vec![],
+        }],
+        downgrades: vec![],
+    };
+
+    // Must return Err(PrintError), not panic.
+    let result = print_relup(&relup);
+    assert!(
+        result.is_err(),
+        "expected PrintError for AtomCacheRef descr, got Ok: {:?}",
+        result.ok()
+    );
+    let err = result.unwrap_err();
+    assert_eq!(err.type_name, "atom_cache_ref");
 }

@@ -228,7 +228,10 @@ fn arb_suspend_timeout() -> impl Strategy<Value = SuspendTimeout> {
     prop_oneof![
         Just(SuspendTimeout::Default),
         Just(SuspendTimeout::Infinity),
+        // SmallInteger / Integer range (0..=i32::MAX)
         (1u64..=100_000u64).prop_map(SuspendTimeout::Millis),
+        // BigInt range (> i32::MAX): exercises the BigInt encode/decode path.
+        ((i32::MAX as u64 + 1)..=(i32::MAX as u64 + 100_000)).prop_map(SuspendTimeout::Millis),
     ]
 }
 
