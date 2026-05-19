@@ -18,7 +18,7 @@ use rizer_etf::Term;
 use rizer_otp_harness::mock::{atom, atom_term};
 use rizer_process_info::{
     Item, LastCalls, MessageQueueData, ProcessInfo, ProcessInfoError, ProcessPriority,
-    ProcessStatus, parse_process_info_reply,
+    ProcessStatus, parse_process_info_reply, parse_processes_reply,
 };
 use rizer_symbols::{Pid, Port};
 
@@ -1476,4 +1476,64 @@ fn proplist_entry_bad_key_unexpected_reply_carries_full_entry() {
         }
         other => panic!("expected UnexpectedReply, got {other:?}"),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Term::Nil reply yields empty ProcessInfo (F-0003)
+// ---------------------------------------------------------------------------
+
+/// OTP can return `[]` (Term::Nil) as the reply to process_info when all
+/// requested items are unavailable but the process is still alive. The
+/// decoder must produce `Ok(Some(ProcessInfo { .. all None .. }))`.
+#[test]
+fn nil_reply_yields_empty_process_info() {
+    let result = parse_process_info_reply(Term::Nil, PROCESS_INFO, &[]);
+    let info = result
+        .expect("Nil reply must not error")
+        .expect("Nil reply: process alive, all fields None");
+    // All fields should be None -- the Nil path returns Default.
+    assert!(info.status.is_none(), "status should be None for Nil reply");
+    assert!(
+        info.registered_name.is_none(),
+        "registered_name should be None for Nil reply"
+    );
+    assert!(
+        info.current_function.is_none(),
+        "current_function should be None for Nil reply"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Improper-list tail surfaces UnexpectedReply (F-0004)
+// ---------------------------------------------------------------------------
+
+/// `parse_process_info_reply` must reject an improper proplist (non-Nil tail)
+/// rather than silently dropping the tail.
+#[test]
+fn improper_proplist_tail_surfaces_unexpected_reply() {
+    let improper = Term::List {
+        elements: vec![Term::Tuple(vec![atom_term("status"), atom_term("waiting")])],
+        tail: Box::new(Term::Integer(99)), // non-Nil tail
+    };
+    let err = parse_process_info_reply(improper, PROCESS_INFO, &[Item::Status]).unwrap_err();
+    assert!(
+        matches!(err, ProcessInfoError::UnexpectedReply { .. }),
+        "expected UnexpectedReply for improper proplist, got {err:?}"
+    );
+}
+
+/// `parse_processes_reply` must reject an improper pid list (non-Nil tail)
+/// rather than silently dropping the tail element.
+#[test]
+fn improper_pid_list_tail_surfaces_unexpected_reply() {
+    let pid = synthetic_pid();
+    let improper = Term::List {
+        elements: vec![Term::Pid(pid.clone())],
+        tail: Box::new(Term::Pid(pid)), // non-Nil tail -- the "extra" pid
+    };
+    let err = parse_processes_reply(improper, "erlang:processes").unwrap_err();
+    assert!(
+        matches!(err, ProcessInfoError::UnexpectedReply { .. }),
+        "expected UnexpectedReply for improper pid list, got {err:?}"
+    );
 }

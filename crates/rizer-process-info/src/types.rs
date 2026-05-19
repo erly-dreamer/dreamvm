@@ -71,9 +71,10 @@ pub enum MessageQueueData {
 // ---------------------------------------------------------------------------
 
 /// A `{Module, Function, Arity}` triple. Re-exported from `rizer-symbols`
-/// per ADR 0019. `arity` is `u32` (canonical type); the wire decoder
-/// enforces the OTP arity bound (0..=255) before constructing this value
-/// and will return a decode error for out-of-range values.
+/// per ADR 0019. `arity` is `u32` (canonical type); OTP's enforced bound is
+/// 0..=255, but the wire decoder accepts any value that fits in `u32` and
+/// stores it as-is -- a non-OTP peer or corrupt data producing an
+/// out-of-range arity is not rejected at this layer.
 ///
 /// Used by `current_function`, `initial_call`, `last_calls` frames, and
 /// `current_stacktrace` MFA portions.

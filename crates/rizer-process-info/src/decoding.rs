@@ -58,7 +58,12 @@ pub fn parse_process_info_reply(
     }
 
     let elements: Vec<Term> = match term {
-        Term::List { elements, .. } => elements,
+        Term::List { elements, tail } => {
+            if !matches!(*tail, Term::Nil) {
+                return Err(ProcessInfoError::UnexpectedReply { call, term: tail });
+            }
+            elements
+        }
         _ => unreachable!("already matched above"),
     };
     let mut info = ProcessInfo::default();
@@ -119,7 +124,12 @@ pub fn parse_processes_reply(term: Term, call: &'static str) -> Result<Vec<Pid>,
     }
 
     let elements: Vec<Term> = match term {
-        Term::List { elements, .. } => elements,
+        Term::List { elements, tail } => {
+            if !matches!(*tail, Term::Nil) {
+                return Err(ProcessInfoError::UnexpectedReply { call, term: tail });
+            }
+            elements
+        }
         _ => unreachable!("already matched above"),
     };
     let mut pids = Vec::with_capacity(elements.len());
