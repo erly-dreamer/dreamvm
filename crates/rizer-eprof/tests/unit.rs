@@ -170,6 +170,44 @@ fn total_mode_no_process_header() {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn backslash_escaped_single_quote_in_atom() {
+    // An atom whose name contains a literal single-quote character is
+    // formatted by OTP's ~w / ~tw as 'foo\'bar' (backslash-escape, per
+    // io_lib:write_string/2 line 1167: string_char(_,Q,Q,Tail)->[$\\,Q|Tail]).
+    // The parser must unescape \' -> ' after stripping the outer quotes.
+    let text = make_procs_block(
+        "<0.84.0>",
+        "100.00",
+        "mymod:'foo\\'bar'/1  1  0.00  0  [0.00]\n",
+        1,
+        0,
+    );
+    let analysis = parse(&text).unwrap();
+    let row = &analysis.processes()[0].rows()[0];
+    assert_eq!(row.mfa.module.as_str(), "mymod");
+    assert_eq!(row.mfa.function.as_str(), "foo'bar");
+    assert_eq!(row.mfa.arity, 1);
+}
+
+#[test]
+fn backslash_escaped_backslash_in_atom() {
+    // An atom containing a literal backslash is formatted as 'foo\\bar'.
+    // The parser must unescape \\ -> \ after stripping outer quotes.
+    let text = make_procs_block(
+        "<0.84.0>",
+        "100.00",
+        "mymod:'foo\\\\bar'/1  1  0.00  0  [0.00]\n",
+        1,
+        0,
+    );
+    let analysis = parse(&text).unwrap();
+    let row = &analysis.processes()[0].rows()[0];
+    assert_eq!(row.mfa.module.as_str(), "mymod");
+    assert_eq!(row.mfa.function.as_str(), "foo\\bar");
+    assert_eq!(row.mfa.arity, 1);
+}
+
+#[test]
 fn single_quoted_function_atom() {
     // erl_eval:'-expr/6-fun-3-'/1
     let text = make_procs_block(

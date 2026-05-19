@@ -581,17 +581,91 @@ fn find_mfa_arity_slash(s: &str) -> Option<usize> {
 }
 
 /// Convert a raw atom string (possibly single-quoted) to an [`Atom`].
-/// Strips one matched pair of leading/trailing single quotes if present.
+///
+/// When the string is wrapped in single quotes (as produced by OTP's `~w`
+/// and `~tw` format specifiers for atoms that require quoting), the outer
+/// quotes are stripped and the standard Erlang backslash escape sequences
+/// inside the quoted form are decoded:
+///
+/// | Escape   | Character |
+/// |----------|-----------|
+/// | `\'`     | `'`       |
+/// | `\\`     | `\`       |
+/// | `\n`     | LF        |
+/// | `\r`     | CR        |
+/// | `\t`     | HT        |
+/// | `\v`     | VT        |
+/// | `\b`     | BS        |
+/// | `\f`     | FF        |
+/// | `\e`     | ESC       |
+/// | `\d`     | DEL       |
+/// | `\NNN`   | octal     |
+///
+/// Reference: OTP `io_lib.erl` `string_char/4` and `needs_escape/2`.
 fn atom_from_str(lineno: usize, raw: &str) -> Result<Atom, EprofError> {
-    let unquoted = if raw.starts_with('\'') && raw.ends_with('\'') && raw.len() >= 2 {
-        &raw[1..raw.len() - 1]
+    let name = if raw.starts_with('\'') && raw.ends_with('\'') && raw.len() >= 2 {
+        let inner = &raw[1..raw.len() - 1];
+        unescape_atom(inner)
     } else {
-        raw
+        raw.to_string()
     };
-    Atom::from_utf8(unquoted.as_bytes()).map_err(|_| EprofError::InvalidMfa {
+    Atom::from_utf8(name.as_bytes()).map_err(|_| EprofError::InvalidMfa {
         line: lineno,
         value: raw.to_string(),
     })
+}
+
+/// Decode Erlang backslash escape sequences inside a single-quoted atom body
+/// (the content between the outer `'` delimiters, after they have been
+/// stripped by the caller).
+///
+/// Sequences not listed in the canonical set are passed through as-is so
+/// that malformed input surfaces a later `Atom::from_utf8` error rather
+/// than silently mangling bytes.
+fn unescape_atom(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('\'') => out.push('\''),
+            Some('\\') => out.push('\\'),
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('t') => out.push('\t'),
+            Some('v') => out.push('\x0B'),
+            Some('b') => out.push('\x08'),
+            Some('f') => out.push('\x0C'),
+            Some('e') => out.push('\x1B'),
+            Some('d') => out.push('\x7F'),
+            // Octal: \NNN (one to three octal digits, 0-7).
+            Some(d1) if d1.is_ascii_digit() && d1 <= '7' => {
+                let mut val = d1 as u32 - '0' as u32;
+                for _ in 0..2 {
+                    let remaining = chars.as_str();
+                    match remaining.chars().next() {
+                        Some(d) if d.is_ascii_digit() && d <= '7' => {
+                            val = val * 8 + (d as u32 - '0' as u32);
+                            chars.next();
+                        }
+                        _ => break,
+                    }
+                }
+                out.push(char::from_u32(val).unwrap_or('\u{FFFD}'));
+            }
+            // Unknown escape: pass through as-is (backslash + char).
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            // Trailing backslash with no following char: pass through.
+            None => out.push('\\'),
+        }
+    }
+    out
 }
 
 /// Parse a pid string of the form `<N.N.N>`.
