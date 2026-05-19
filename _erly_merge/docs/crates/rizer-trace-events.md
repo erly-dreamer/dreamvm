@@ -285,7 +285,18 @@ pub enum TraceEventKind {
     /// `{trace, Pid, call, {M,F,Args}, ExtraValue}` when the
     /// match spec uses the `message` action; the extra value
     /// is whatever the match spec produced.
-    Call { mfa: Mfa, extra: Option<rizer_etf::Term> },
+    ///
+    /// `mfa` carries the arity-only identity (`mfa.arity` == arg
+    /// count). `args` is `Some` when the trace flag captured the
+    /// actual argument list; `None` when only arity was recorded
+    /// (the common case).
+    Call {
+        mfa: Mfa,
+        /// Captured argument list, when the trace flag produced
+        /// args rather than arity. `None` means arity-only mode.
+        args: Option<Vec<rizer_etf::Term>>,
+        extra: Option<rizer_etf::Term>,
+    },
     /// `{trace, Pid, return_to, {M,F,A}}`. Arity-only.
     ReturnTo { mfa: Option<Mfa> },
     /// `{trace, Pid, return_from, {M,F,A}, ReturnValue}`.
@@ -299,10 +310,22 @@ pub enum TraceEventKind {
 
     /// `{trace, ParentPid, spawn, ChildPid, {M,F,Args}}`.
     /// `tracee` (in the enclosing `TraceMessage`) is the parent.
-    Spawn { child: rizer_symbols::Pid, mfa: Mfa },
+    Spawn {
+        child: rizer_symbols::Pid,
+        mfa: Mfa,
+        /// Captured argument list when spawn was recorded with the
+        /// args form; `None` in arity form.
+        args: Option<Vec<rizer_etf::Term>>,
+    },
     /// `{trace, ChildPid, spawned, ParentPid, {M,F,Args}}`.
     /// `tracee` (in the enclosing `TraceMessage`) is the child.
-    Spawned { parent: rizer_symbols::Pid, mfa: Mfa },
+    Spawned {
+        parent: rizer_symbols::Pid,
+        mfa: Mfa,
+        /// Captured argument list when spawned was recorded with
+        /// the args form; `None` in arity form.
+        args: Option<Vec<rizer_etf::Term>>,
+    },
     /// `{trace, Pid, exit, Reason}`. Reason can be any term.
     Exit { reason: rizer_etf::Term },
     /// `{trace, Pid, link, ToPid}` (procs context).
@@ -324,14 +347,35 @@ pub enum TraceEventKind {
     PortOpen { connected_pid: rizer_symbols::Pid, driver: rizer_symbols::Atom },
     /// `{trace, Port, closed, Reason}`.
     PortClosed { reason: rizer_etf::Term },
-    /// `{trace, Port, link, ToPid}` (ports context).
+    /// `{trace, Port, link, ToPid}` (port-tracee context -- port linking to a pid).
     PortLink { to: rizer_symbols::Pid },
-    /// `{trace, Port, unlink, ToPid}` (ports context).
+    /// `{trace, Pid, link, ToPort}` (pid-tracee context -- pid linking to a port).
+    ///
+    /// `link/1` accepts both pids and ports. When a traced pid calls
+    /// `link(Port)`, the emulator emits the same `link` tag with a port-shaped
+    /// target; the target term shape is the discriminator.
+    LinkPort { to: rizer_symbols::Port },
+    /// `{trace, Port, unlink, ToPid}` (port-tracee context -- port unlinking from a pid).
     PortUnlink { to: rizer_symbols::Pid },
-    /// `{trace, Port, getting_linked, FromPid}` (ports context).
+    /// `{trace, Pid, unlink, ToPort}` (pid-tracee context -- pid unlinking from a port).
+    ///
+    /// Symmetric to `LinkPort`: same `unlink` tag, port-shaped target,
+    /// pid-shaped tracee.
+    UnlinkPort { to: rizer_symbols::Port },
+    /// `{trace, Port, getting_linked, FromPid}` (port-tracee context -- port notified of link).
     PortGettingLinked { from: rizer_symbols::Pid },
-    /// `{trace, Port, getting_unlinked, FromPid}` (ports context).
+    /// `{trace, Pid, getting_linked, FromPort}` (pid-tracee context -- pid notified of link from port).
+    ///
+    /// When a port initiates a link to a traced pid, the pid receives a
+    /// `getting_linked` event with the port as the `from` term.
+    GettingLinkedPort { from: rizer_symbols::Port },
+    /// `{trace, Port, getting_unlinked, FromPid}` (port-tracee context -- port notified of unlink).
     PortGettingUnlinked { from: rizer_symbols::Pid },
+    /// `{trace, Pid, getting_unlinked, FromPort}` (pid-tracee context -- pid notified of unlink from port).
+    ///
+    /// Symmetric to `GettingLinkedPort`: same `getting_unlinked` tag,
+    /// port-shaped `from`, pid-shaped tracee.
+    GettingUnlinkedPort { from: rizer_symbols::Port },
 
     // -- running_procs group --
 
@@ -375,22 +419,13 @@ pub enum TraceEventKind {
     GcMajorEnd { info: GcInfo },
 }
 
-/// `M:F/A` (arity-only) or `M:F(Args)` (call group, when the
-/// emulator emits the args list). `arity_or_args` reflects the
-/// distinction; `call`-tag MFAs carry args, return / exception /
-/// running tags carry an arity.
-pub struct Mfa {
-    pub module: rizer_symbols::Atom,
-    pub function: rizer_symbols::Atom,
-    pub arity_or_args: MfaArgs,
-}
-
-pub enum MfaArgs {
-    Arity(u32),
-    /// The argument list as the emulator emitted it. Each
-    /// element is a fully decoded ETF term.
-    Args(Vec<rizer_etf::Term>),
-}
+/// `M:F/A` identity triple. Re-exported from `rizer-symbols` per ADR 0019.
+/// `mfa.arity` is always the parameter count; when the trace flag captures
+/// actual argument values they are carried separately in the enclosing
+/// variant's `args: Option<Vec<Term>>` field (see `Call`, `Spawn`,
+/// `Spawned`). Return, exception, and running-scheduler tags are always
+/// arity-only.
+pub use rizer_symbols::Mfa;
 
 /// A `send` / `send_to_non_existing_process` target. The
 /// emulator emits a pid for live sends, a registered name atom
@@ -434,6 +469,16 @@ pub struct GcInfo {
     pub stack_size: Option<u64>,
     pub recent_size: Option<u64>,
     pub mbuf_size: Option<u64>,
+    /// Binary virtual heap used in words (`bin_vheap_size`, OTP 26+).
+    pub bin_vheap_size: Option<u64>,
+    /// Binary virtual heap limit in words (`bin_vheap_block_size`, OTP 26+).
+    pub bin_vheap_block_size: Option<u64>,
+    /// Old-generation binary virtual heap used in words (`bin_old_vheap_size`,
+    /// OTP 26+).
+    pub bin_old_vheap_size: Option<u64>,
+    /// Old-generation binary virtual heap limit in words
+    /// (`bin_old_vheap_block_size`, OTP 26+).
+    pub bin_old_vheap_block_size: Option<u64>,
     pub wordsize: Option<u32>,
     /// Any property-list entries not lifted into a typed field.
     /// Order is preserved.
