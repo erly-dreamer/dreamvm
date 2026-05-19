@@ -14,10 +14,14 @@
 //!   opaque `Term` and shape-checked only structurally -- their contents are
 //!   not pinned because code_server's pdict may legitimately be empty.
 //! - `get_state(code_server)` returns a non-`Nil` term.
-//! - `log(code_server, Get)` returns `Events(_)` -- the `Get` flag always
-//!   returns `{ok, [_]}` per sys.erl line 1042; the empty list case is
-//!   acceptable. `LogReply::Ok` is exclusively for non-Get flags
-//!   (`On` / `OnLast` / `Off` / `Print`).
+//! - `log(code_server, Get)` returns `Events(_)` or `Ok`. For a well-behaved
+//!   gen_server `debug_cmd({log, get}, Debug)` returns `{ok, [Events]}` per
+//!   sys.erl line 1042. However, `code_server` is a hand-rolled sys-protocol
+//!   process (not a gen_server): its `do_sys_cmd` catch-all handles all
+//!   `{debug, _What}` messages with a blanket `{SysState, ok, Misc}` reply
+//!   (code_server.erl line 238). Consequently `log(code_server, Get)` returns
+//!   bare `ok` on OTP 28, not `{ok, []}`. Both variants are acceptable: the
+//!   test confirms the decode path completed without error.
 //! - `statistics(code_server, Get)` returns either `NoStatistics` or `Stats(_)`
 //!   depending on whether stats are on.
 //! - `suspend(name_local(atom))` returns `Ok(())` against a real gen_server;
@@ -25,9 +29,9 @@
 //!   `Ok(())` and status flips back to `SysState::Running`.
 //!
 //! `code_server` is always present on every OTP node (started by the kernel
-//! application) and is a gen_server with a non-trivial state, which makes it
-//! the ideal target for integration tests. No boot-eval or custom callback
-//! module is required. Per ADR 0016, no separate oracle file.
+//! application) and implements the sys protocol directly (it is not a
+//! gen_server). It is the ideal no-setup target for integration tests.
+//! Per ADR 0016, no separate oracle file.
 
 use std::time::{Duration, Instant};
 
@@ -63,16 +67,9 @@ fn connect_to_fixture(fixture: &OtpFixture) -> SysLive {
 /// End-to-end test: all four BIFs against a real OTP node's `code_server`.
 ///
 /// `code_server` is started by the kernel application on every OTP node and
-/// is always a running gen_server with non-trivial state. Using it means no
-/// custom callback module or boot-eval is required.
+/// implements the sys protocol directly (not a gen_server). No custom callback
+/// module or boot-eval is required.
 #[test]
-#[ignore = "test asserts log(code_server, Get) returns LogReply::Events(_), \
-            but observed OTP 28 returns LogReply::Ok against code_server. \
-            Likely cause: code_server uses a hand-rolled receive loop \
-            (not gen_server), so sys:log's debug_cmd path doesn't apply \
-            the same way. Test needs a real gen_server target (or the \
-            assertion needs to accept both Ok and Events(_)). Unrelated to \
-            the connect-warmup fix that retired the previous gate."]
 fn sys_live_against_real_otp() {
     let spec = OtpNodeSpec::new("systest");
     let fixture = match OtpFixture::start(&spec) {
@@ -127,19 +124,18 @@ fn sys_live_against_real_otp() {
     );
 
     // -- log(code_server, Get) --
-    // Per sys.erl line 1042, `debug_cmd({log, get}, Debug)` always returns
-    // `{ok, [_]}` -- never bare `ok`. The decoder will only ever produce
-    // `LogReply::Events(_)` for the `Get` flag (possibly with an empty list
-    // when no events have been logged). `LogReply::Ok` is exclusively for
-    // non-Get flags (On / OnLast / Off / Print).
+    // For a well-behaved gen_server `debug_cmd({log, get}, Debug)` returns
+    // `{ok, [Events]}` (sys.erl line 1042), so the decoder produces
+    // `LogReply::Events(_)`. But `code_server` is a hand-rolled sys-protocol
+    // process: its `do_sys_cmd` blanket-matches `{debug, _What}` and returns
+    // bare `ok` regardless of the flag (code_server.erl line 238). Both
+    // `LogReply::Ok` and `LogReply::Events(_)` are therefore acceptable here;
+    // the test confirms the decode path completed without error.
     let log_result = live.log(name.clone(), LogFlag::Get).expect("log");
     eprintln!("log(code_server, Get): {log_result:?}");
     match &log_result {
         LogReply::Ok => {
-            panic!(
-                "log(_, Get) should always return Events(_) per sys.erl:1042; got Ok. \
-                 OTP behaviour change?"
-            );
+            eprintln!("  code_server returned bare ok for debug/get (blanket do_sys_cmd handler)");
         }
         LogReply::Events(evs) => {
             eprintln!("  {} log event(s)", evs.len());

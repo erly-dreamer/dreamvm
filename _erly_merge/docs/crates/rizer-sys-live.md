@@ -182,23 +182,25 @@ per ADR 0015).
   decoder edge-cases live next to the codec in
   `rizer-sys::tests::decoding`; this crate covers the
   live-driven surface.
-- **Real-OTP integration test** (`tests/realotp.rs`,
-  `#[ignore]` by default): runs the four BIFs end-to-end against
-  an ephemeral `erl` node from `rizer-otp-harness::OtpFixture`.
-  The realotp test queries `code_server`, which is always
-  present on every OTP node (started by the kernel application)
-  and is a gen_server with a non-trivial state. The test
-  asserts: `get_status(code_server)` returns a `SysStatus` with
+- **Real-OTP integration test** (`tests/realotp.rs`): runs the
+  four BIFs end-to-end against an ephemeral `erl` node from
+  `rizer-otp-harness::OtpFixture`. The realotp test queries
+  `code_server`, which is always present on every OTP node
+  (started by the kernel application) and implements the sys
+  protocol directly (not a gen_server). The test asserts:
+  `get_status(code_server)` returns a `SysStatus` with
   `module = code_server` and `sys_state = Running` (pdict /
   debug / misc are preserved as opaque `Term` and shape-checked
   only structurally -- their contents are not pinned because
   code_server's pdict may legitimately be empty);
   `get_state(code_server)` returns a non-`Nil` term;
-  `log(code_server, Get)` returns `Events(_)` (the `Get` flag
-  always returns `{ok, [_]}` per sys.erl line 1042; the empty
-  list case is acceptable); `statistics(code_server, Get)`
-  returns either `NoStatistics` or `Stats(_)` depending on
-  whether stats are on. Per ADR 0016, no separate oracle file.
+  `log(code_server, Get)` returns `Events(_)` or `Ok`
+  (code_server's blanket `{debug, _What}` handler returns bare
+  `ok` regardless of flag per code_server.erl line 238; a
+  well-behaved gen_server would return `Events(_)` per sys.erl
+  line 1042); `statistics(code_server, Get)` returns either
+  `NoStatistics` or `Stats(_)` depending on whether stats are
+  on. Per ADR 0016, no separate oracle file.
 
 ## Runtime stance
 
