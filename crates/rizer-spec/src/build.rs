@@ -285,7 +285,9 @@ fn decode_fa_list(
         let arity_u32: u32 = match &parts[1] {
             Term::SmallInteger(n) => u32::from(*n),
             Term::Integer(n) if *n >= 0 => *n as u32,
-            // BigInt arities cannot fit in u8 by definition; reject.
+            // OTP never encodes arities as BigInt -- arities are bounded by
+            // MAX_ARG (255) and always arrive as SMALL_INTEGER_EXT or
+            // INTEGER_EXT on the wire.  Anything else is corrupt/non-OTP.
             _ => return Err(unsupported()),
         };
         let arity = u8::try_from(arity_u32).map_err(|_| unsupported())?;
