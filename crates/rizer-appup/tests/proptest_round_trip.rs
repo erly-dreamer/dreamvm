@@ -303,7 +303,13 @@ fn arb_suspend_timeout() -> impl Strategy<Value = SuspendTimeout> {
     prop_oneof![
         Just(SuspendTimeout::Default),
         Just(SuspendTimeout::Infinity),
-        (1u64..=100_000u64).prop_map(SuspendTimeout::Millis),
+        // SmallInteger range (<= 255)
+        (1u64..=255u64).prop_map(SuspendTimeout::Millis),
+        // Integer range (256 ..= i32::MAX)
+        (256u64..=(i32::MAX as u64)).prop_map(SuspendTimeout::Millis),
+        // BigInt range (> i32::MAX): exercises the BigInt encoding path in
+        // suspend_timeout_term and the BigInt parsing path in parse_timeout.
+        ((i32::MAX as u64 + 1)..=u64::MAX).prop_map(SuspendTimeout::Millis),
     ]
 }
 
@@ -581,8 +587,20 @@ proptest! {
             "round-trip failed: parsed {parsed:?} != original {instr:?}"
         );
 
-        // Step 5: verify print_instruction does not panic.
-        let _ = print_instruction(&instr);
+        // Step 5: verify print_instruction produces non-empty ASCII for every
+        // instruction variant. The full print -> parse round-trip
+        // (from_source_bytes(print_instruction(...))) is a tracked follow-on;
+        // this guards against a silent printer failure (empty output, non-ASCII
+        // bytes) without requiring the erl-term round-trip here.
+        let printed = print_instruction(&instr);
+        assert!(
+            !printed.is_empty(),
+            "print_instruction returned empty string for {instr:?}"
+        );
+        assert!(
+            printed.is_ascii(),
+            "print_instruction returned non-ASCII for {instr:?}: {printed:?}"
+        );
     }
 }
 
@@ -644,5 +662,87 @@ fn test_print_appup_round_trip() {
     assert!(
         printed.contains("restart_new_emulator"),
         "missing instruction: {printed}"
+    );
+}
+
+#[test]
+fn test_print_appup_with_downgrades() {
+    // Verify that print_appup correctly renders non-empty downgrade entries.
+    // Without this, an asymmetry between upgrade and downgrade printing
+    // (push_versioned_list called for both) would go undetected.
+    use rizer_appup::{Appup, VersionMatch, print_appup};
+
+    let appup = Appup {
+        current_vsn: Version("2.0".to_string()),
+        upgrades: vec![VersionedInstructions {
+            from_or_to: VersionMatch::Exact(Version("1.0".to_string())),
+            instructions: vec![Instruction::RestartNewEmulator],
+        }],
+        downgrades: vec![VersionedInstructions {
+            from_or_to: VersionMatch::Exact(Version("1.0".to_string())),
+            instructions: vec![Instruction::RestartNewEmulator],
+        }],
+    };
+
+    let printed = print_appup(&appup);
+    assert!(printed.starts_with('{'), "expected {{, got: {printed}");
+    assert!(
+        printed.ends_with('.'),
+        "expected trailing ., got: {printed}"
+    );
+    assert!(printed.contains("2.0"), "missing current vsn: {printed}");
+    // The version string "1.0" must appear at least twice: once in upgrades
+    // and once in downgrades.
+    let count = printed.matches("1.0").count();
+    assert!(
+        count >= 2,
+        "expected '1.0' at least twice (upgrades + downgrades), got {count}: {printed}"
+    );
+}
+
+#[test]
+fn test_print_appup_version_regex() {
+    // Verify that VersionMatch::Regex entries are printed as Erlang binary
+    // literals and that the \xNN escaping path fires for non-printable bytes.
+    use rizer_appup::{Appup, VersionMatch, VersionRegex, print_appup};
+
+    // Printable regex (typical case: `^1\.0$`).
+    let printable_regex = b"^1\\.0$".to_vec();
+    let appup_printable = Appup {
+        current_vsn: Version("2.0".to_string()),
+        upgrades: vec![VersionedInstructions {
+            from_or_to: VersionMatch::Regex(VersionRegex(printable_regex)),
+            instructions: vec![Instruction::RestartNewEmulator],
+        }],
+        downgrades: vec![],
+    };
+    let printed = print_appup(&appup_printable);
+    assert!(
+        printed.contains("<<\""),
+        "expected binary literal for regex, got: {printed}"
+    );
+    assert!(
+        printed.is_ascii(),
+        "printed regex appup is not ASCII: {printed:?}"
+    );
+
+    // Non-printable byte (0x01) -- exercises the \xNN escape branch.
+    let nonprintable_regex = vec![b'^', 0x01, b'$'];
+    let appup_nonprintable = Appup {
+        current_vsn: Version("2.0".to_string()),
+        upgrades: vec![VersionedInstructions {
+            from_or_to: VersionMatch::Regex(VersionRegex(nonprintable_regex)),
+            instructions: vec![Instruction::RestartNewEmulator],
+        }],
+        downgrades: vec![],
+    };
+    let printed_np = print_appup(&appup_nonprintable);
+    assert!(
+        printed_np.contains("\\x01"),
+        "expected \\x01 escape for byte 0x01, got: {printed_np}"
+    );
+    assert!(
+        printed_np.is_ascii(),
+        "printed non-printable regex appup is not ASCII: {printed_np:?}"
     );
 }
