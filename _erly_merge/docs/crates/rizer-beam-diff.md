@@ -383,12 +383,13 @@ user diffing their own modules.
 - **Property tests.** Idempotence: `diff_modules(m, m)` is
   empty for any `m` produced by `compiled_module_strategy()`,
   a small `proptest` generator that constructs
-  `CompiledModule` values directly (no BEAM bytes). A
-  symmetry-inversion property
-  (`diff_modules(a, b).exports.added ==
-  diff_modules(b, a).exports.removed`, and likewise for
-  removed and per-axis) is a follow-up; not implemented at
-  v0.1.
+  `CompiledModule` values directly (no BEAM bytes). Symmetry
+  inversion: `diff_modules(a, b).exports.added ==
+  diff_modules(b, a).exports.removed` (and likewise for
+  `removed` and per-axis for imports, attributes, behaviours,
+  compile_info, and absform sub-diffs). Both properties are
+  covered by `tests/proptest_diff_self_empty.rs` and
+  `tests/proptest_diff_symmetry.rs` respectively.
 - **No fuzz target.** Input space is bounded by the upstream
   parsers, which already have fuzz coverage at their layer.
   Adding a fuzz target here would re-test the same surface.
