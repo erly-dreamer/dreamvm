@@ -15,16 +15,25 @@
 //! - `count_children(kernel_sup)` -> specs >= 1.
 //! - `get_childspec(kernel_sup, first_child_id)` -> `Some(spec)`.
 //! - `get_childspec(kernel_sup, no_such_child_rizer_xyz)` -> `None`.
+//! - `terminate_child(sup, id)` -> `Ok(())`; subsequent `which_children`
+//!   shows `ChildState::Undefined` for that id.
+//! - `restart_child(sup, id)` -> `Ok(RestartChildOk { pid: <new_pid>, info: None })`.
+//! - `delete_child(sup, id)` after terminate -> `Ok(())`; final
+//!   `which_children` returns an empty list.
+//! - `delete_child(sup, nonexistent)` -> `ChildMutationFailed { reason: NotFound }`.
 //!
 //! The test operates against `kernel_sup`, which is always present on every
 //! OTP node (started by the kernel application); no boot-eval setup is needed.
 //! This avoids the need for a custom callback module and makes the test
 //! self-contained.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use rizer_erldist_blocking::DistConnection;
 use rizer_etf::Term;
 use rizer_otp_harness::{OtpFixture, OtpNodeSpec, PollStep, SentinelStep, poll_until};
+use rizer_rpc::{LocalCaller, Rpc, Status};
+use rizer_supervisor::{ChildMutationReason, sup_local};
 use rizer_supervisor_live::{ChildState, SupervisorLive, SupervisorLiveError};
 use rizer_symbols::Atom;
 
@@ -143,6 +152,360 @@ fn supervisor_live_against_real_otp() {
         not_found.is_none(),
         "get_childspec for unknown child id should return None; got {not_found:?}"
     );
+
+    live.close();
+}
+
+// ---------------------------------------------------------------------------
+// Custom supervisor used in the destructive-verb test.
+//
+// Named `rizer_sup_realotp_subject` so it cannot collide with any OTP system
+// module. The child spec uses `timer:sleep(infinity)` as the start function
+// which gives a persistent worker pid without requiring a custom worker module.
+// The supervisor registers itself under its module name.
+// ---------------------------------------------------------------------------
+
+// Design notes on starting a supervisor from an RPC / spawn context:
+//
+// - `timer:sleep(infinity)` as a child start MFA does NOT work: supervisors
+//   require the start function to return {ok, Pid}, and sleep/1 never returns.
+// - `supervisor:start_link` links the supervisor's parent to the calling
+//   process. Supervisors trap exits, so when the calling process exits
+//   (even with 'normal'), the supervisor sees {'EXIT', Parent, normal} and
+//   shuts down immediately.
+// - The correct pattern for a standalone test supervisor: the process that
+//   calls start_link must block forever AFTER the call returns, so the
+//   supervisor's parent stays alive for the duration of the test.
+//
+// `start_and_block/0` is exported for erlang:spawn/3. It calls start_link
+// (which registers the supervisor and starts its child), then blocks in a
+// receive loop. The supervisor's parent is the spawned process which stays
+// alive as long as the fixture node is alive.
+const SUPERVISOR_SOURCE: &str = "\
+-module(rizer_sup_realotp_subject).
+-behaviour(supervisor).
+-export([start_link/0, start_and_block/0, init/1, worker_start/0, worker_loop/0]).
+
+start_link() ->
+    supervisor:start_link({local, ?MODULE}, ?MODULE, []).
+
+start_and_block() ->
+    {ok, _} = supervisor:start_link({local, ?MODULE}, ?MODULE, []),
+    receive stop -> ok end.
+
+init([]) ->
+    SupFlags = #{strategy => one_for_one, intensity => 5, period => 10},
+    ChildSpec = #{id => worker1,
+                  start => {?MODULE, worker_start, []},
+                  restart => permanent,
+                  shutdown => 5000,
+                  type => worker,
+                  modules => [?MODULE]},
+    {ok, {SupFlags, [ChildSpec]}}.
+
+worker_start() ->
+    Pid = proc_lib:spawn_link(fun() -> ?MODULE:worker_loop() end),
+    {ok, Pid}.
+
+worker_loop() ->
+    receive _ -> ok after infinity -> ?MODULE:worker_loop() end.
+";
+
+/// Make a one-shot RPC call to `Module:Function(Args)` on the fixture peer.
+/// Returns the raw reply `Term` on success, panics on timeout or transport error.
+fn one_shot_rpc(fixture: &OtpFixture, module: &str, function: &str, args: Term) -> Term {
+    let peer = fixture.peer_node_name();
+    let mut opts = fixture.connect_options();
+    opts.connect_timeout = Duration::from_secs(5);
+    let overall_deadline = Instant::now() + Duration::from_secs(20);
+    let module_atom = Atom::from_utf8(module.as_bytes()).expect("module atom");
+    let function_atom = Atom::from_utf8(function.as_bytes()).expect("function atom");
+    let mut attempt: u32 = 0;
+    loop {
+        attempt += 1;
+        assert!(
+            Instant::now() < overall_deadline,
+            "one_shot_rpc: deadline exceeded after {attempt} attempts"
+        );
+        let local_id = fixture.local_identity(&format!("suprpc_{attempt}"));
+        let mut conn =
+            match rizer_erldist_blocking::connect(&local_id, &peer, fixture.cookie(), &opts) {
+                Ok(c) => c,
+                Err(_) => {
+                    std::thread::sleep(Duration::from_millis(50));
+                    continue;
+                }
+            };
+        let lc = match LocalCaller::try_from(&local_id) {
+            Ok(lc) => lc,
+            Err(_) => panic!("one_shot_rpc: could not build LocalCaller"),
+        };
+        let mut rpc = Rpc::new(lc, false);
+        let (pending_id, msg) = rpc.call(module_atom.clone(), function_atom.clone(), args.clone());
+        if DistConnection::send(&mut conn, msg).is_err() {
+            std::thread::sleep(Duration::from_millis(50));
+            continue;
+        }
+        let attempt_deadline = (Instant::now() + Duration::from_secs(5)).min(overall_deadline);
+        let result = loop {
+            let now = Instant::now();
+            if now >= attempt_deadline {
+                break None;
+            }
+            let remaining = attempt_deadline.saturating_duration_since(now);
+            let events =
+                match DistConnection::poll(&mut conn, remaining.min(Duration::from_millis(200))) {
+                    Ok(v) => v,
+                    Err(_) => break None,
+                };
+            for ev in &events {
+                rpc.on_event(ev);
+            }
+            match rpc.poll(pending_id) {
+                Status::Ready(reply) => break Some(reply),
+                Status::Pending => continue,
+                Status::Unknown => break None,
+            }
+        };
+        if let Some(reply) = result {
+            return reply;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Destructive-verb round-trip: `terminate_child` / `restart_child` /
+/// `delete_child` against a real OTP supervisor loaded via
+/// `OtpFixture::compile_and_load`.
+///
+/// Sequence:
+/// 1. Compile and load `rizer_sup_realotp_subject` (one_for_one supervisor
+///    with a single `worker1` child running `timer:sleep(infinity)`).
+/// 2. Start the supervisor via a one-shot RPC.
+/// 3. `which_children` confirms one entry for `worker1` with a live pid.
+/// 4. `terminate_child(sup, worker1)` returns `Ok(())`.
+/// 5. `which_children` confirms `worker1` is `ChildState::Undefined`.
+/// 6. `restart_child(sup, worker1)` returns `Ok(RestartChildOk { pid: _, info: None })`.
+/// 7. `terminate_child(sup, worker1)` again (prerequisite for delete).
+/// 8. `delete_child(sup, worker1)` returns `Ok(())`.
+/// 9. Final `which_children` returns an empty list.
+/// 10. `delete_child(sup, nonexistent)` returns `ChildMutationFailed { reason: NotFound }`.
+///
+/// The fixture uses a distinct EPMD short name (`suptestdestr`) from the
+/// existing `suptest` fixture so both can run in parallel without
+/// EPMD-colliding.
+#[test]
+fn supervisor_live_destructive_verbs_against_real_otp() {
+    let spec = OtpNodeSpec::new("suptestdestr");
+    let fixture = match OtpFixture::start(&spec) {
+        Some(f) => f,
+        None => return, // toolchain not available; skip gracefully.
+    };
+
+    // Compile and load the supervisor module onto the peer.
+    let module_atom = fixture
+        .compile_and_load(SUPERVISOR_SOURCE)
+        .expect("compile_and_load rizer_sup_realotp_subject");
+    eprintln!("loaded module: {}", module_atom.as_str());
+
+    // Start the supervisor via `erlang:spawn/3` (not `start_link`).
+    //
+    // `supervisor:start_link/3` links the supervisor's parent to the calling
+    // process. When called from an RPC, the calling process is the transient
+    // rpc group leader; when the dist connection drops (triggering a retry),
+    // the rpc process exits and kills the supervisor. Using `erlang:spawn/3`
+    // instead means the spawned process becomes the supervisor's permanent
+    // parent and stays alive (blocking inside `supervisor:start_link`) for
+    // the lifetime of the supervisor. `erlang:spawn/3` returns a pid
+    // immediately; we synchronize via `wait_for_registered_name` which polls
+    // `erlang:whereis` on the peer until `rizer_sup_realotp_subject` appears.
+    let spawn_args = Term::List {
+        elements: vec![
+            Term::Atom(module_atom.clone()),
+            Term::Atom(Atom::from_utf8(b"start_and_block").unwrap()),
+            Term::Nil, // empty arg list for start_and_block/0
+        ],
+        tail: Box::new(Term::Nil),
+    };
+    let spawn_reply = one_shot_rpc(&fixture, "erlang", "spawn", spawn_args);
+    eprintln!("erlang:spawn reply: {spawn_reply:?}");
+    assert!(
+        matches!(spawn_reply, Term::Pid(_)),
+        "erlang:spawn should return a Pid, got {spawn_reply:?}"
+    );
+
+    // Wait for the supervisor to register itself under its module name.
+    let registered =
+        fixture.wait_for_registered_name(module_atom.as_str(), Duration::from_secs(10));
+    assert!(
+        registered,
+        "supervisor did not register itself as {} within 10s",
+        module_atom.as_str()
+    );
+    eprintln!("supervisor registered as {}", module_atom.as_str());
+
+    let sup_name_atom = module_atom.clone();
+    let sup_ref = sup_local(sup_name_atom.clone());
+    let worker1_id = Term::Atom(Atom::from_utf8(b"worker1").unwrap());
+    let nonexistent_id = Term::Atom(Atom::from_utf8(b"no_such_child_rizer_xyz").unwrap());
+
+    // Connect SupervisorLive; the sentinel confirms which_children resolves
+    // (supervisor is fully initialised with its child spec).
+    let mut live = fixture
+        .connect_live_with_retry(
+            "supclientdestr",
+            Duration::from_secs(10),
+            |local, peer, cookie, opts| SupervisorLive::connect(local, peer, cookie, opts).ok(),
+            |live| match live.which_children(sup_local(sup_name_atom.clone())) {
+                Ok(_) => SentinelStep::Ready,
+                Err(SupervisorLiveError::NodeDown { .. })
+                | Err(SupervisorLiveError::RpcTimeout { .. })
+                | Err(SupervisorLiveError::UnexpectedReply { .. }) => SentinelStep::Transient,
+                Err(e) => SentinelStep::Fatal(format!("which_children sentinel: {e:?}")),
+            },
+        )
+        .expect("warmed SupervisorLive within 10s");
+
+    // -- which_children: one running worker1 entry --
+    let children_before = poll_until(
+        || match live.which_children(sup_ref.clone()) {
+            Ok(c) if !c.is_empty() => PollStep::Found(c),
+            Ok(_) => PollStep::NotYet,
+            Err(SupervisorLiveError::UnexpectedReply { .. }) => PollStep::NotYet,
+            Err(e) => PollStep::Fatal(format!("which_children before terminate: {e:?}")),
+        },
+        Duration::from_secs(5),
+    )
+    .unwrap_or_else(|msg| panic!("which_children before terminate: {msg}"));
+
+    eprintln!(
+        "which_children before terminate: {} entries",
+        children_before.len()
+    );
+    assert_eq!(
+        children_before.len(),
+        1,
+        "expected 1 child, got {}",
+        children_before.len()
+    );
+    let worker1_before = &children_before[0];
+    eprintln!(
+        "  worker1 id={:?} state={:?}",
+        worker1_before.id, worker1_before.child
+    );
+    assert_eq!(
+        worker1_before.id,
+        Some(worker1_id.clone()),
+        "child id should be worker1 atom"
+    );
+    assert!(
+        matches!(worker1_before.child, ChildState::Pid(_)),
+        "worker1 should be alive (ChildState::Pid) before terminate; got {:?}",
+        worker1_before.child
+    );
+
+    // -- terminate_child(sup, worker1) -> Ok(()) --
+    live.terminate_child(sup_ref.clone(), worker1_id.clone())
+        .expect("terminate_child worker1");
+    eprintln!("terminate_child(worker1): ok");
+
+    // -- which_children after terminate: worker1 is Undefined (spec still present) --
+    let children_after_terminate = poll_until(
+        || match live.which_children(sup_ref.clone()) {
+            Ok(c) if c.iter().any(|ch| matches!(ch.child, ChildState::Undefined)) => {
+                PollStep::Found(c)
+            }
+            Ok(c) if c.is_empty() => PollStep::Found(c),
+            Ok(_) => PollStep::NotYet,
+            Err(SupervisorLiveError::UnexpectedReply { .. }) => PollStep::NotYet,
+            Err(e) => PollStep::Fatal(format!("which_children after terminate error: {e:?}")),
+        },
+        Duration::from_secs(5),
+    )
+    .unwrap_or_else(|msg| panic!("which_children after terminate: {msg}"));
+
+    eprintln!(
+        "which_children after terminate: {} entries",
+        children_after_terminate.len()
+    );
+    // The spec is still in the supervisor; only the process is gone.
+    assert_eq!(
+        children_after_terminate.len(),
+        1,
+        "spec should remain after terminate; got {} entries",
+        children_after_terminate.len()
+    );
+    let worker1_after_terminate = &children_after_terminate[0];
+    assert!(
+        matches!(worker1_after_terminate.child, ChildState::Undefined),
+        "worker1 should be Undefined after terminate; got {:?}",
+        worker1_after_terminate.child
+    );
+    eprintln!(
+        "  worker1 state after terminate: {:?}",
+        worker1_after_terminate.child
+    );
+
+    // -- restart_child(sup, worker1) -> Ok(RestartChildOk { pid: _, info: None }) --
+    let restart_ok = live
+        .restart_child(sup_ref.clone(), worker1_id.clone())
+        .expect("restart_child worker1");
+    eprintln!("restart_child(worker1): {restart_ok:?}");
+    // timer:sleep/1 does not return extra info, so info should be None.
+    assert_eq!(
+        restart_ok.info, None,
+        "timer:sleep start should not carry extra info; got {:?}",
+        restart_ok.info
+    );
+    let restarted_pid = restart_ok.pid.clone();
+    eprintln!("  restarted pid: {restarted_pid:?}");
+
+    // -- terminate_child again (prerequisite for delete_child) --
+    live.terminate_child(sup_ref.clone(), worker1_id.clone())
+        .expect("second terminate_child worker1 before delete");
+    eprintln!("second terminate_child(worker1): ok");
+
+    // -- delete_child(sup, worker1) -> Ok(()) --
+    live.delete_child(sup_ref.clone(), worker1_id.clone())
+        .expect("delete_child worker1");
+    eprintln!("delete_child(worker1): ok");
+
+    // -- which_children final: empty list (spec removed) --
+    let children_final = poll_until(
+        || match live.which_children(sup_ref.clone()) {
+            Ok(c) if c.is_empty() => PollStep::Found(c),
+            Ok(_) => PollStep::NotYet,
+            Err(SupervisorLiveError::UnexpectedReply { .. }) => PollStep::NotYet,
+            Err(e) => PollStep::Fatal(format!("which_children final: {e:?}")),
+        },
+        Duration::from_secs(5),
+    )
+    .unwrap_or_else(|msg| panic!("which_children after delete: {msg}"));
+
+    eprintln!(
+        "which_children final (expect empty): {} entries",
+        children_final.len()
+    );
+    assert!(
+        children_final.is_empty(),
+        "no children should remain after delete_child; got {:?}",
+        children_final
+    );
+
+    // -- delete_child on nonexistent id -> ChildMutationFailed { reason: NotFound } --
+    let delete_not_found = live
+        .delete_child(sup_ref.clone(), nonexistent_id.clone())
+        .unwrap_err();
+    eprintln!("delete_child(nonexistent): {delete_not_found:?}");
+    match &delete_not_found {
+        SupervisorLiveError::ChildMutationFailed {
+            reason: ChildMutationReason::NotFound,
+            ..
+        } => {
+            eprintln!("  correctly returned NotFound");
+        }
+        other => panic!("expected ChildMutationFailed(NotFound) for nonexistent id, got {other:?}"),
+    }
 
     live.close();
 }

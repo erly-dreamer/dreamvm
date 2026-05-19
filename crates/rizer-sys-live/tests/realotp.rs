@@ -20,15 +20,21 @@
 //!   (`On` / `OnLast` / `Off` / `Print`).
 //! - `statistics(code_server, Get)` returns either `NoStatistics` or `Stats(_)`
 //!   depending on whether stats are on.
+//! - `suspend(name_local(atom))` returns `Ok(())` against a real gen_server;
+//!   a subsequent `get_status` reports `SysState::Suspended`; `resume` returns
+//!   `Ok(())` and status flips back to `SysState::Running`.
 //!
 //! `code_server` is always present on every OTP node (started by the kernel
 //! application) and is a gen_server with a non-trivial state, which makes it
 //! the ideal target for integration tests. No boot-eval or custom callback
 //! module is required. Per ADR 0016, no separate oracle file.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use rizer_erldist_blocking::DistConnection;
+use rizer_etf::Term;
 use rizer_otp_harness::{OtpFixture, OtpNodeSpec, PollStep, SentinelStep, poll_until};
+use rizer_rpc::{LocalCaller, Rpc, Status};
 use rizer_symbols::Atom;
 use rizer_sys::{LogFlag, LogReply, StatisticsFlag, StatisticsReply, SysState, name_local};
 use rizer_sys_live::{SysLive, SysLiveError};
@@ -163,6 +169,260 @@ fn sys_live_against_real_otp() {
     }
     // All three variants are structurally acceptable; the test confirms the
     // decoder worked end-to-end.
+
+    live.close();
+}
+
+// ---------------------------------------------------------------------------
+// Trivial gen_server used in the suspend / resume test.
+//
+// Named `rizer_sys_realotp_subject` so it cannot collide with any OTP
+// system module. The `start_link` call is issued via a one-shot RPC
+// connection (same pattern `OtpFixture::compile_and_load` uses internally);
+// the process registers itself under its module name and stays alive until
+// the fixture node exits.
+// ---------------------------------------------------------------------------
+
+const GEN_SERVER_SOURCE: &str = "\
+-module(rizer_sys_realotp_subject).
+-behaviour(gen_server).
+-export([start_link/0, init/1, handle_call/3, handle_cast/2]).
+
+start_link() -> gen_server:start_link({local, ?MODULE}, ?MODULE, [], []).
+init([]) -> {ok, initial_state}.
+handle_call(get, _From, S) -> {reply, S, S};
+handle_call({set, V}, _From, _S) -> {reply, ok, V}.
+handle_cast(_, S) -> {noreply, S}.
+";
+
+/// Make a one-shot RPC call to `Module:Function(Args)` on the fixture peer.
+/// Returns the raw reply `Term` on success, panics on any transport or
+/// timeout failure.
+fn one_shot_rpc(fixture: &OtpFixture, module: &str, function: &str, args: Term) -> Term {
+    let peer = fixture.peer_node_name();
+    let mut opts = fixture.connect_options();
+    opts.connect_timeout = Duration::from_secs(5);
+    let overall_deadline = Instant::now() + Duration::from_secs(20);
+    let module_atom = Atom::from_utf8(module.as_bytes()).expect("module atom");
+    let function_atom = Atom::from_utf8(function.as_bytes()).expect("function atom");
+    let mut attempt: u32 = 0;
+    loop {
+        attempt += 1;
+        assert!(
+            Instant::now() < overall_deadline,
+            "one_shot_rpc: deadline exceeded after {attempt} attempts"
+        );
+        let local_id = fixture.local_identity(&format!("sysrpc_{attempt}"));
+        let mut conn =
+            match rizer_erldist_blocking::connect(&local_id, &peer, fixture.cookie(), &opts) {
+                Ok(c) => c,
+                Err(_) => {
+                    std::thread::sleep(Duration::from_millis(50));
+                    continue;
+                }
+            };
+        let lc = match LocalCaller::try_from(&local_id) {
+            Ok(lc) => lc,
+            Err(_) => panic!("one_shot_rpc: could not build LocalCaller"),
+        };
+        let mut rpc = Rpc::new(lc, false);
+        let (pending_id, msg) = rpc.call(module_atom.clone(), function_atom.clone(), args.clone());
+        if DistConnection::send(&mut conn, msg).is_err() {
+            std::thread::sleep(Duration::from_millis(50));
+            continue;
+        }
+        let attempt_deadline = (Instant::now() + Duration::from_secs(5)).min(overall_deadline);
+        let result = loop {
+            let now = Instant::now();
+            if now >= attempt_deadline {
+                break None;
+            }
+            let remaining = attempt_deadline.saturating_duration_since(now);
+            let events =
+                match DistConnection::poll(&mut conn, remaining.min(Duration::from_millis(200))) {
+                    Ok(v) => v,
+                    Err(_) => break None,
+                };
+            for ev in &events {
+                rpc.on_event(ev);
+            }
+            match rpc.poll(pending_id) {
+                Status::Ready(reply) => break Some(reply),
+                Status::Pending => continue,
+                Status::Unknown => break None,
+            }
+        };
+        if let Some(reply) = result {
+            return reply;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// `suspend` and `resume` round-trip against a real gen_server loaded via
+/// `OtpFixture::compile_and_load`.
+///
+/// Sequence:
+/// 1. Compile and load a trivial gen_server (`rizer_sys_realotp_subject`).
+/// 2. Start it via a one-shot RPC (`Module:start_link()`); the process
+///    registers itself locally under its module name.
+/// 3. Assert `get_status` reports `SysState::Running`.
+/// 4. Call `suspend` -- assert `Ok(())`.
+/// 5. Assert `get_status` now reports `SysState::Suspended`.
+/// 6. Call `resume` -- assert `Ok(())`.
+/// 7. Assert `get_status` is back to `SysState::Running`.
+///
+/// The fixture uses a distinct EPMD short name (`systestdestr`) from the
+/// existing `systest` fixture so both can run in parallel without
+/// EPMD-colliding.
+#[test]
+fn sys_live_suspend_resume_against_real_otp() {
+    let spec = OtpNodeSpec::new("systestdestr");
+    let fixture = match OtpFixture::start(&spec) {
+        Some(f) => f,
+        None => return, // toolchain not available; skip gracefully.
+    };
+
+    // Load the trivial gen_server module onto the peer.
+    let module_atom = fixture
+        .compile_and_load(GEN_SERVER_SOURCE)
+        .expect("compile_and_load rizer_sys_realotp_subject");
+    eprintln!("loaded module: {}", module_atom.as_str());
+
+    // Start the gen_server via `erlang:spawn/3` (not direct `start_link` RPC).
+    //
+    // `gen_server:start_link/3` links the started process to the calling
+    // process. When called directly from an RPC connection, the calling
+    // process is the transient rpc group leader; if the dist connection drops
+    // (triggering a retry in one_shot_rpc), the rpc process exits and kills
+    // the gen_server. Using `erlang:spawn/3` instead means the spawned
+    // process becomes the gen_server's parent and stays alive (blocking
+    // inside `start_link`) for the lifetime of the gen_server. We
+    // synchronize via the connect_live_with_retry sentinel which confirms
+    // `get_status` returns Running before proceeding.
+    let spawn_args = Term::List {
+        elements: vec![
+            Term::Atom(module_atom.clone()),
+            Term::Atom(Atom::from_utf8(b"start_link").unwrap()),
+            Term::Nil, // empty arg list for start_link/0
+        ],
+        tail: Box::new(Term::Nil),
+    };
+    let spawn_reply = one_shot_rpc(&fixture, "erlang", "spawn", spawn_args);
+    eprintln!("erlang:spawn reply: {spawn_reply:?}");
+    assert!(
+        matches!(spawn_reply, Term::Pid(_)),
+        "erlang:spawn should return a Pid, got {spawn_reply:?}"
+    );
+
+    // Connect SysLive and wait for the sentinel (the process is registered
+    // under its module name).
+    let subject_name = name_local(module_atom.clone());
+    let mut live = fixture
+        .connect_live_with_retry(
+            "sysclientdestr",
+            Duration::from_secs(10),
+            |local, peer, cookie, opts| SysLive::connect(local, peer, cookie, opts).ok(),
+            |live| match live.get_status(subject_name.clone()) {
+                Ok(s) if matches!(s.sys_state, SysState::Running) => SentinelStep::Ready,
+                Ok(_) => SentinelStep::Transient,
+                Err(SysLiveError::NodeDown { .. })
+                | Err(SysLiveError::RpcTimeout { .. })
+                | Err(SysLiveError::UnexpectedReply { .. }) => SentinelStep::Transient,
+                Err(e) => SentinelStep::Fatal(format!("get_status sentinel: {e:?}")),
+            },
+        )
+        .expect("warmed SysLive within 10s");
+
+    // -- Assert Running before suspend --
+    let status_before = poll_until(
+        || match live.get_status(subject_name.clone()) {
+            Ok(s) if matches!(s.sys_state, SysState::Running) => PollStep::Found(s),
+            Ok(_) => PollStep::NotYet,
+            Err(SysLiveError::UnexpectedReply { .. }) => PollStep::NotYet,
+            Err(e) => PollStep::Fatal(format!("get_status error: {e:?}")),
+        },
+        Duration::from_secs(5),
+    )
+    .unwrap_or_else(|msg| panic!("get_status before suspend: {msg}"));
+    eprintln!(
+        "get_status before suspend: module={} sys_state={:?}",
+        status_before.module.as_str(),
+        status_before.sys_state
+    );
+    // `SysStatus.module` is the behaviour module (gen_server), not the
+    // callback module -- OTP's wire shape is {status, Pid, {module, gen_server}, ...}.
+    assert_eq!(
+        status_before.module.as_str(),
+        "gen_server",
+        "module field in SysStatus should be gen_server (the behaviour), got {}",
+        status_before.module.as_str()
+    );
+    assert!(
+        matches!(status_before.sys_state, SysState::Running),
+        "expected Running before suspend, got {:?}",
+        status_before.sys_state
+    );
+
+    // -- suspend --
+    live.suspend(subject_name.clone()).expect("suspend");
+    eprintln!("suspend: ok");
+
+    // -- Assert Suspended --
+    // Poll briefly: OTP processes suspend asynchronously (the suspend message
+    // is queued; the process handles it on the next sys dispatch). In practice
+    // the round-trip RPC confirms the process has handled the suspend before
+    // returning ok, so this first poll should succeed immediately.
+    let status_suspended = poll_until(
+        || match live.get_status(subject_name.clone()) {
+            Ok(s) if matches!(s.sys_state, SysState::Suspended) => PollStep::Found(s),
+            Ok(s) => {
+                eprintln!("  still {:?}, retrying", s.sys_state);
+                PollStep::NotYet
+            }
+            Err(SysLiveError::UnexpectedReply { .. }) => PollStep::NotYet,
+            Err(e) => PollStep::Fatal(format!("get_status error after suspend: {e:?}")),
+        },
+        Duration::from_secs(5),
+    )
+    .unwrap_or_else(|msg| panic!("get_status after suspend: {msg}"));
+    eprintln!(
+        "get_status after suspend: sys_state={:?}",
+        status_suspended.sys_state
+    );
+    assert!(
+        matches!(status_suspended.sys_state, SysState::Suspended),
+        "expected Suspended after suspend, got {:?}",
+        status_suspended.sys_state
+    );
+
+    // -- resume --
+    live.resume(subject_name.clone()).expect("resume");
+    eprintln!("resume: ok");
+
+    // -- Assert Running again --
+    let status_after = poll_until(
+        || match live.get_status(subject_name.clone()) {
+            Ok(s) if matches!(s.sys_state, SysState::Running) => PollStep::Found(s),
+            Ok(s) => {
+                eprintln!("  still {:?} after resume, retrying", s.sys_state);
+                PollStep::NotYet
+            }
+            Err(SysLiveError::UnexpectedReply { .. }) => PollStep::NotYet,
+            Err(e) => PollStep::Fatal(format!("get_status error after resume: {e:?}")),
+        },
+        Duration::from_secs(5),
+    )
+    .unwrap_or_else(|msg| panic!("get_status after resume: {msg}"));
+    eprintln!(
+        "get_status after resume: sys_state={:?}",
+        status_after.sys_state
+    );
+    assert!(
+        matches!(status_after.sys_state, SysState::Running),
+        "expected Running after resume, got {:?}",
+        status_after.sys_state
+    );
 
     live.close();
 }
