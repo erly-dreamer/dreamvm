@@ -43,7 +43,7 @@ pub struct CallbackDecl {
 }
 
 /// Result of validating an implementation module against a [`CallbackSurface`].
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Validation {
     /// Behaviour the impl was checked against.
     pub behaviour: Atom,

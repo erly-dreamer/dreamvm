@@ -393,6 +393,108 @@ fn malformed_optional_callbacks_bad_element_skipped() {
 }
 
 // ----------------------------------------------------------------
+// Term::Integer arity in optional_callbacks (arities > 255)
+// ----------------------------------------------------------------
+
+#[test]
+fn optional_callback_integer_arity_decoded() {
+    // Term::Integer (i32) encodes arities that do not fit in a u8.
+    // The production path is unlikely (no real OTP callback has arity > 255),
+    // but the decode branch exists and must be exercised.
+    use rizer_etf::Term;
+    let m = module_with_forms(
+        "large_arity_behaviour",
+        vec![
+            Form::Spec {
+                target: SpecTarget::Callback,
+                name: a("init"),
+                arity: 1,
+                clauses: vec![trivial_function_type()],
+                anno: anno(),
+            },
+            Form::Spec {
+                target: SpecTarget::Callback,
+                name: a("big_arity"),
+                arity: 300,
+                clauses: vec![trivial_function_type()],
+                anno: anno(),
+            },
+            Form::WildAttribute {
+                name: a("optional_callbacks"),
+                value: Term::List {
+                    elements: vec![Term::Tuple(vec![
+                        Term::Atom(a("big_arity")),
+                        Term::Integer(300),
+                    ])],
+                    tail: Box::new(Term::Nil),
+                },
+                anno: anno(),
+            },
+        ],
+    );
+    let surface = extract_callback_surface(&m);
+    assert_eq!(surface.optional.len(), 1);
+    assert_eq!(surface.optional[0].name.as_str(), "big_arity");
+    assert_eq!(surface.optional[0].arity, 300);
+}
+
+// ----------------------------------------------------------------
+// Unexpected wild attributes are harmlessly skipped
+// ----------------------------------------------------------------
+
+#[test]
+fn unexpected_wild_attribute_skipped() {
+    // OTP 27+ gen_server includes -deprecated_callback/1.
+    // Any wild attribute that is not "optional_callbacks" must be ignored.
+    use rizer_etf::Term;
+    let m = module_with_forms(
+        "otp27_like_behaviour",
+        vec![
+            Form::Spec {
+                target: SpecTarget::Callback,
+                name: a("init"),
+                arity: 1,
+                clauses: vec![trivial_function_type()],
+                anno: anno(),
+            },
+            // -deprecated_callback({format_status, 2, "use format_status/1 instead"})
+            Form::WildAttribute {
+                name: a("deprecated_callback"),
+                value: Term::Tuple(vec![
+                    Term::Atom(a("format_status")),
+                    Term::SmallInteger(2),
+                    Term::Atom(a("use format_status/1 instead")),
+                ]),
+                anno: anno(),
+            },
+            Form::Spec {
+                target: SpecTarget::Callback,
+                name: a("terminate"),
+                arity: 2,
+                clauses: vec![trivial_function_type()],
+                anno: anno(),
+            },
+            Form::WildAttribute {
+                name: a("optional_callbacks"),
+                value: Term::List {
+                    elements: vec![Term::Tuple(vec![
+                        Term::Atom(a("terminate")),
+                        Term::SmallInteger(2),
+                    ])],
+                    tail: Box::new(Term::Nil),
+                },
+                anno: anno(),
+            },
+        ],
+    );
+    let surface = extract_callback_surface(&m);
+    // The deprecated_callback attribute must not affect the surface.
+    assert_eq!(surface.callbacks.len(), 2, "both callbacks extracted");
+    assert_eq!(surface.optional.len(), 1, "only terminate/2 is optional");
+    assert_eq!(surface.optional[0].name.as_str(), "terminate");
+}
+
+// ----------------------------------------------------------------
 // Non-callback Spec forms are not treated as callbacks
 // ----------------------------------------------------------------
 
