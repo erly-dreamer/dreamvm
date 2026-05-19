@@ -2079,6 +2079,19 @@ fn try_decode_system_message(message: &Term) -> Option<SystemMessageEnvelope> {
 // ---------------------------------------------------------------------------
 
 fn classify_system_message(request: Term) -> SystemMessage {
+    // Bare-atom shapes: sys.erl get_state/get_status/resume/suspend send the
+    // bare atom as the Request (see send_system_msg/2 and the public API
+    // functions in lib/stdlib/src/sys.erl).
+    if let Term::Atom(a) = &request {
+        return match a.as_str() {
+            "get_state" => SystemMessage::GetState,
+            "get_status" => SystemMessage::GetStatus,
+            "resume" => SystemMessage::Resume,
+            "suspend" => SystemMessage::Suspend,
+            _ => SystemMessage::Other(request),
+        };
+    }
+    // Tuple shapes: terminate, replace_state, change_code carry payload.
     let els = match &request {
         Term::Tuple(e) => e.clone(),
         _ => return SystemMessage::Other(request),
@@ -2091,10 +2104,6 @@ fn classify_system_message(request: Term) -> SystemMessage {
         _ => return SystemMessage::Other(request),
     };
     match tag.as_str() {
-        "get_state" => SystemMessage::GetState,
-        "get_status" => SystemMessage::GetStatus,
-        "resume" => SystemMessage::Resume,
-        "suspend" => SystemMessage::Suspend,
         "terminate" => {
             let reason = els.get(1).cloned().unwrap_or(Term::Nil);
             SystemMessage::Terminate { reason }

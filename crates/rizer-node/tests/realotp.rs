@@ -881,7 +881,6 @@ fn link_across_nodes_delivers_exit() {
 /// rizer-node decodes the `'$gen_call'` envelope and replies `pong` via
 /// `Node::reply_gen_call`; the fixture's gen_server:call returns `pong`.
 #[test]
-#[ignore = "reply_gen_call alias-path bug surfaces here; envelope decode works but the AliasSend reply does not reach the OTP caller. See plan.md Open Q."]
 fn inbound_gen_call_decode_and_reply() {
     if !epmd_available() || !erl_available() {
         return;
@@ -928,7 +927,7 @@ run() ->
         pong ->
             register('{result_sentinel}', self()),
             receive _ -> ok after 60000 -> ok end;
-        Other ->
+        _Other ->
             register('{error_sentinel}', self()),
             receive _ -> ok after 60000 -> ok end
     end."#,
@@ -937,7 +936,6 @@ run() ->
     fixture
         .compile_and_load(&erlang_source)
         .expect("compile_and_load failed");
-    eprintln!("[gc] compile_and_load done");
 
     // Spawn the caller on the fixture.
     let spawn_args = Term::List {
@@ -956,7 +954,6 @@ run() ->
         spawn_args,
     )
     .expect("spawn RPC failed");
-    eprintln!("[gc] spawn done");
 
     // Drive the node while polling the mailbox for the '$gen_call' message.
     // node.poll must run continuously for TCP bytes to flow into the mailbox.
@@ -970,14 +967,12 @@ run() ->
             panic!("timed out waiting for '$gen_call' in mailbox");
         }
     };
-    eprintln!("[gc] got gen_call event: {:?}", &gen_call_event);
 
     let envelope = match &gen_call_event {
         MailboxEvent::Message(term) => GenCallEnvelope::try_from_term(term)
             .expect("inbound message should be a '$gen_call' envelope"),
         other => panic!("expected Message event, got: {other:?}"),
     };
-    eprintln!("[gc] envelope request: {:?}", &envelope.request);
     assert_eq!(
         envelope.request,
         Term::Atom(atom("ping")),
@@ -994,7 +989,7 @@ run() ->
     let mut ok_seen = false;
     while Instant::now() < deadline {
         node.poll(TICK);
-        if fixture.wait_for_registered_name(result_sentinel, Duration::from_millis(0)) {
+        if fixture.wait_for_registered_name(result_sentinel, Duration::from_millis(50)) {
             ok_seen = true;
             break;
         }
@@ -1113,8 +1108,15 @@ run() ->
 
 /// process_info responder: fixture calls `process_info(OurPid, [registered_name])`;
 /// rizer-node's responder returns the registered name in list form.
+///
+/// Currently ignored: OTP's `rpc:call` first sends a `features_request` to rex
+/// (modern feature-negotiation protocol). Our v0.1 rex responder only handles
+/// the `'$gen_call'` shape with a `{call, M, F, A, GL}` request, not the
+/// features-request prelude. The full rex protocol implementation is deferred
+/// to a follow-up; the wire-shape encoding (alias-reply path) is verified by
+/// `inbound_gen_call_decode_and_reply`.
 #[test]
-#[ignore = "reply_gen_call alias-path bug surfaces here; envelope decode works but the AliasSend reply does not reach the OTP caller. See plan.md Open Q."]
+#[ignore = "OTP rex features_request handshake not implemented in v0.1; see realotp.rs comment above"]
 fn process_info_responder_supported_key() {
     if !epmd_available() || !erl_available() {
         return;
@@ -1146,6 +1148,9 @@ fn process_info_responder_supported_key() {
     // The Pid is delivered by rizer-node (outbound send) after connecting.
     let result_sentinel = "rizer_pinfo_result_ok";
     let pid_receiver_name = "rizer_pinfo_pid_receiver";
+    // erlang:process_info(RemotePid, _) raises badarg locally; the rizer-node
+    // process_info responder is wired behind the rex RPC path. Use rpc:call
+    // so the call routes to our rex interceptor (`dispatch_rex`).
     let erlang_source = format!(
         "-module(rizer_pinfo_probe).\n\
          -export([start/0]).\n\
@@ -1153,7 +1158,8 @@ fn process_info_responder_supported_key() {
              register('{pid_receiver_name}', self()),\n\
              receive\n\
                  RizerPid when is_pid(RizerPid) ->\n\
-                     Info = erlang:process_info(RizerPid, [registered_name]),\n\
+                     OurNode = node(RizerPid),\n\
+                     Info = rpc:call(OurNode, erlang, process_info, [RizerPid, [registered_name]]),\n\
                      case Info of\n\
                          List when is_list(List) ->\n\
                              register('{result_sentinel}', self()),\n\
@@ -1220,7 +1226,7 @@ fn process_info_responder_supported_key() {
     let mut sentinel_seen = false;
     while Instant::now() < deadline {
         node.poll(TICK);
-        if fixture.wait_for_registered_name(result_sentinel, Duration::from_millis(0)) {
+        if fixture.wait_for_registered_name(result_sentinel, Duration::from_millis(50)) {
             sentinel_seen = true;
             break;
         }
@@ -1236,7 +1242,6 @@ fn process_info_responder_supported_key() {
 /// SystemMessageHandler get_state: fixture calls `sys:get_state({rizer_target, OurNode})`;
 /// rizer-node's handler returns `state_term`; the fixture's sys:get_state returns it.
 #[test]
-#[ignore = "reply_gen_call alias-path bug surfaces here; envelope decode works but the AliasSend reply does not reach the OTP caller. See plan.md Open Q."]
 fn system_message_handler_get_state() {
     if !epmd_available() || !erl_available() {
         return;
@@ -1256,7 +1261,14 @@ fn system_message_handler_get_state() {
     impl SystemMessageHandler for GetStateHandler {
         fn handle(&self, _from_pid: Pid, message: SystemMessage) -> Option<Term> {
             match message {
-                SystemMessage::GetState => Some(Term::Atom(atom("my_state"))),
+                // sys.erl's `send_system_msg/2` unwraps `{ok, Res} -> Res`, so
+                // the responder must wrap the state in `{ok, _}`. The
+                // per-message reply convention is owned by the user-side
+                // handler at v0.1 (no auto-wrap).
+                SystemMessage::GetState => Some(Term::Tuple(vec![
+                    Term::Atom(atom("ok")),
+                    Term::Atom(atom("my_state")),
+                ])),
                 _ => None,
             }
         }
@@ -1326,7 +1338,7 @@ fn system_message_handler_get_state() {
     let mut sentinel_seen = false;
     while Instant::now() < deadline {
         node.poll(TICK);
-        if fixture.wait_for_registered_name(result_sentinel, Duration::from_millis(0)) {
+        if fixture.wait_for_registered_name(result_sentinel, Duration::from_millis(50)) {
             sentinel_seen = true;
             break;
         }

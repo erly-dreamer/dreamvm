@@ -90,16 +90,19 @@ impl Ref {
     /// Construct a [`Ref`] from its canonical OTP-26 fields.
     ///
     /// `ids` must contain between 1 and [`REF_MAX_IDS`] (inclusive) words.
-    /// Trailing zero words in `ids` are stripped before storing, so
-    /// `Ref::new(node, c, &[10, 20])` and `Ref::new(node, c, &[10, 20, 0, 0, 0])`
-    /// produce identical `Ref` values. A slice of all zeros still requires
-    /// at least one element (the zero is the significant word); only trailing
-    /// zeros *after* the last non-zero element are stripped.
+    /// The supplied `ids.len()` is preserved exactly; trailing zero words
+    /// are NOT stripped. This is load-bearing for OTP's alias-pid-refs
+    /// (`ERTS_PID_REF_NUMBERS = 5` on 64-bit OTP), where the 5th word
+    /// encodes the upper 32 bits of the alias's owner pid and is often
+    /// zero for small pids. OTP's `erts_pid_ref_lookup` rejects refs
+    /// whose `len != ERTS_PID_REF_NUMBERS`, so wire round-trip MUST
+    /// preserve the word count exactly.
     ///
-    /// The stored `ids[len..]` tail is always zero. [`PartialEq`] and [`Hash`]
-    /// use manual impls that operate only on `ids[..len]` (the significant
-    /// slice), so two `Ref` values constructed from equivalent inputs compare
-    /// equal regardless of the zero-padded tail.
+    /// Two `Ref` values with the same node, creation, and `ids` slice
+    /// (including the same length) compare equal. Two `Ref` values with
+    /// the same data but DIFFERENT `ids.len()` (e.g. `[1, 2]` vs
+    /// `[1, 2, 0, 0, 0]`) are NOT equal -- they round-trip to different
+    /// wire bytes and OTP treats them as different terms.
     ///
     /// # Errors
     ///
@@ -109,16 +112,13 @@ impl Ref {
         if ids.is_empty() || ids.len() > REF_MAX_IDS {
             return Err(ConstructionError::InvalidRefLen);
         }
-        // Strip trailing zeros: `Ref::new(n, c, &[1, 2])` and
-        // `Ref::new(n, c, &[1, 2, 0, 0, 0])` must be equal.
-        let sig_len = ids.iter().rposition(|&x| x != 0).map_or(1, |p| p + 1);
         let mut stored = [0u32; REF_MAX_IDS];
-        stored[..sig_len].copy_from_slice(&ids[..sig_len]);
+        stored[..ids.len()].copy_from_slice(ids);
         Ok(Self {
             node,
             creation,
             ids: stored,
-            len: sig_len as u8,
+            len: ids.len() as u8,
         })
     }
 

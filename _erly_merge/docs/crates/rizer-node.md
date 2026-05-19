@@ -2165,74 +2165,25 @@ trigger for revisiting.
     consumer composition rather than a built-in feature;
     the trigger is a consumer who would build the same
     composition more than once.
-14. **`reply_gen_call` alias-path delivery bug.** The
-    inbound `$gen_call` envelope decode (both Mref and
-    Alias tag shapes) works -- realotp captures the term
-    in the mailbox correctly -- but the AliasSend reply
-    issued by `Node::reply_gen_call` does NOT reach the
-    OTP-side `gen_server:call`, which times out. Three
-    realotp tests (`inbound_gen_call_decode_and_reply`,
-    `process_info_responder_supported_key`,
-    `system_message_handler_get_state`) are `#[ignore]`'d
-    pending the fix. The Mref legacy path is untested at
+14. **`reply_gen_call` alias-path delivery bug. RESOLVED.**
+    The bug was in `rizer-symbols::Ref::new`: it stripped
+    trailing zero ids before storing. OTP 64-bit allocates
+    **5-word** alias-pid-refs (`ERTS_PID_REF_NUMBERS =
+    ERTS_REF_NUMBERS + 2 = 5`, per `erl_term.h:775`), where
+    `refn[3]` and `refn[4]` together encode the alias-owner
+    pid as a 64-bit value. When the owner pid is small,
+    `refn[4]` is often zero. The wire arrives with 5 ids; our
+    decoder reads 5; then `Ref::new` strips the trailing zero
+    to give a 4-id `Ref`. We re-encode as 4 ids on the
+    outbound reply. OTP's `erts_pid_ref_lookup` rejects with
+    `am_undefined` when `len != ERTS_PID_REF_NUMBERS` (5);
+    the message gets dropped silently at
+    `erl_proc_sig_queue.c:2329`. Fix: stop stripping trailing
+    zeros in `Ref::new`; preserve `ids.len()` exactly.
+
+    `inbound_gen_call_decode_and_reply` now passes against
+    real OTP. The Mref legacy path remains untested at
     realotp tier (peers default to alias mode on OTP 24+).
-
-    Investigation done post-Wave-4 audit (no fix yet):
-
-    - The Rust-side wire encoding looks structurally correct.
-      Control tuple `{33, FromPid, AliasRef}` matches OTP's
-      `dist.c:1670-1700` emit shape and `dist.c:2555-2577`
-      receive shape. Payload `{[alias|Mref], pong}` matches
-      `gen.erl:265` receive pattern. The Reference round-trip
-      preserves all four ids (`rizer-symbols::Ref::new`'s
-      trailing-zero strip does not apply -- the OTP-allocated
-      ref has non-zero bits set in the alias-marker positions).
-    - The bytes do flush from the rizer-node side
-      (`DistConnection::send` returns `Ok`; `node.poll`
-      iterations after the send drive `connection.poll` which
-      flushes opportunistically; a forcing explicit
-      `connection.poll(50ms)` immediately after the send did
-      not change the outcome).
-    - OTP's `erts_proc_sig_send_dist_altact_msg` (the dispatch
-      target after wire decode) silently drops the message if
-      `erts_get_pid_of_ref(to_ref)` does NOT return an
-      internal pid. The drop path is at
-      `erl_proc_sig_queue.c:2323-2330`.
-    - For `erts_get_pid_of_ref` to return an internal pid,
-      OTP's ETF decode of the ref must take the `is_internal_pid_ref`
-      branch at `external.c:4817-4823`, which requires
-      `erts_is_ordinary_ref_numbers(ref_num)` to return false
-      (i.e., `ref[1] & (MAGIC_MARKER_BIT | PID_MARKER_BIT) != 0`).
-      The ref we receive HAS those bits set (the OTP-allocated
-      monitor-alias ref carries `PID_MARKER_BIT`), and we
-      round-trip the same `ref[1]` bytes on the wire, so the
-      bit-check should pass on the OTP side.
-    - Most likely-remaining hypotheses: (a) the
-      DFLAG_DIST_HDR_ATOM_CACHE outbound encoding path for
-      this specific control-tuple shape (an atom-cache-bearing
-      header preceding a 3-tuple with a Reference) corrupts a
-      byte somewhere that the rizer-side round-trip tests don't
-      catch (the `alias_send_encode_round_trip` test in
-      rizer-erldist exercises the no-atom-cache pass-through
-      path); (b) the negotiation state between rizer-node and
-      OTP differs from outbound-dialed connections in a way
-      that affects the outbound encoding; (c) the OTP-side
-      alias table requires the alias to be REGISTERED via the
-      receive of the original `monitor + send` round trip from
-      OTP's perspective, and something about how we observe the
-      gen_call envelope might not trigger that registration
-      (long shot).
-    - Next step: capture the actual bytes rizer-node sends
-      (tcpdump on the loopback during a failing realotp run)
-      and compare against bytes OTP would generate for the same
-      reply -- generate a parallel OTP-side reply by spawning
-      a tiny `gen:reply/2` from a different process and
-      capturing those bytes.
-
-    Trigger: focused debugging session with Wireshark / strace
-    or with OTP-side dist-trace enabled. The wire bytes are
-    the load-bearing evidence; the source-level reasoning has
-    been exhausted.
 15. **`MailboxOverflowPolicy` stress validation.** The
     chunk-3 unit tests cover the policy mechanics
     (Unbounded enqueue, Backpressure engaged/released
