@@ -4,7 +4,7 @@
 //! - `persistent_term:get/0` -- returns all stored key-value pairs as a list
 //!   of `{Key, Value}` 2-tuples.
 //! - `persistent_term:get/1` -- returns the value for a key; maps the
-//!   `badarg` EXIT shape (key absent) to `Ok(None)`.
+//!   `badarg` EXIT shape (key absent) to `None`.
 //! - `persistent_term:get/2` -- returns the value for a key or a supplied
 //!   default; never raises.
 //! - `persistent_term:info/0` -- returns memory and count statistics as a

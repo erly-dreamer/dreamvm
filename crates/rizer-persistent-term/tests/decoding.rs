@@ -22,8 +22,6 @@ use rizer_persistent_term::{
 };
 
 const GET_ALL: &str = "persistent_term:get/0";
-const GET: &str = "persistent_term:get/1";
-const GET_DEFAULT: &str = "persistent_term:get/2";
 const INFO: &str = "persistent_term:info";
 
 // ---------------------------------------------------------------------------
@@ -158,29 +156,29 @@ fn get_all_wrong_arity_tuple_entry_is_unexpected_reply() {
 #[test]
 fn get_present_atom_returns_some() {
     let value = atom_term("hello");
-    let result = parse_get_reply(value.clone(), GET).expect("get");
+    let result = parse_get_reply(value.clone());
     assert_eq!(result, Some(value));
 }
 
 #[test]
 fn get_present_integer_returns_some() {
     let value = Term::SmallInteger(99);
-    let result = parse_get_reply(value.clone(), GET).expect("get");
+    let result = parse_get_reply(value.clone());
     assert_eq!(result, Some(value));
 }
 
 #[test]
 fn get_present_tuple_value_returns_some() {
     let value = Term::Tuple(vec![atom_term("a"), Term::SmallInteger(1)]);
-    let result = parse_get_reply(value.clone(), GET).expect("get");
+    let result = parse_get_reply(value.clone());
     assert_eq!(result, Some(value));
 }
 
-/// Absent key: `{badrpc, {'EXIT', {badarg, []}}}` -> `Ok(None)`.
+/// Absent key: `{badrpc, {'EXIT', {badarg, []}}}` -> `None`.
 #[test]
 fn get_absent_key_badarg_exit_returns_none() {
     let reply = badarg_exit_reply();
-    let result = parse_get_reply(reply, GET).expect("get (absent)");
+    let result = parse_get_reply(reply);
     assert_eq!(result, None, "badarg EXIT shape should decode to None");
 }
 
@@ -200,7 +198,7 @@ fn get_absent_key_badarg_exit_with_stacktrace_returns_none() {
             Term::Tuple(vec![atom_term("badarg"), stacktrace]),
         ]),
     ]);
-    let result = parse_get_reply(reply, GET).expect("get (absent with stacktrace)");
+    let result = parse_get_reply(reply);
     assert_eq!(result, None);
 }
 
@@ -213,7 +211,7 @@ fn get_absent_key_badarg_exit_with_stacktrace_returns_none() {
 #[test]
 fn get_badrpc_nodedown_is_some_not_none() {
     let reply = Term::Tuple(vec![atom_term("badrpc"), atom_term("nodedown")]);
-    let result = parse_get_reply(reply.clone(), GET).expect("get");
+    let result = parse_get_reply(reply.clone());
     // Not a badarg EXIT shape; passes through as Some.
     assert_eq!(result, Some(reply));
 }
@@ -229,7 +227,7 @@ fn get_badrpc_exit_undef_is_some_not_none() {
             Term::Tuple(vec![atom_term("undef"), Term::Nil]),
         ]),
     ]);
-    let result = parse_get_reply(reply.clone(), GET).expect("get");
+    let result = parse_get_reply(reply.clone());
     assert_eq!(result, Some(reply));
 }
 
@@ -240,7 +238,7 @@ fn get_badrpc_exit_undef_is_some_not_none() {
 #[test]
 fn get_default_returns_term_unconditionally() {
     let value = atom_term("stored_value");
-    let result = parse_get_default_reply(value.clone(), GET_DEFAULT);
+    let result = parse_get_default_reply(value.clone());
     assert_eq!(result, value);
 }
 
@@ -250,14 +248,14 @@ fn get_default_returns_default_term_as_is() {
     // distinguish this from "key present with value == default"; it returns
     // whatever term the BIF returned.
     let default = atom_term("my_default");
-    let result = parse_get_default_reply(default.clone(), GET_DEFAULT);
+    let result = parse_get_default_reply(default.clone());
     assert_eq!(result, default);
 }
 
 #[test]
 fn get_default_returns_map_term() {
     let value = Term::Map(vec![(atom_term("k"), atom_term("v"))]);
-    let result = parse_get_default_reply(value.clone(), GET_DEFAULT);
+    let result = parse_get_default_reply(value.clone());
     assert_eq!(result, value);
 }
 

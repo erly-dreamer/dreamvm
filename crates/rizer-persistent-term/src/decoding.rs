@@ -3,7 +3,7 @@
 //! Entry points:
 //! - [`parse_get_all_reply`]: decodes `get/0` list of `{Key, Value}` 2-tuples.
 //! - [`parse_get_reply`]: decodes `get/1` reply; maps the `badarg` EXIT shape
-//!   to `Ok(None)`.
+//!   to `None`.
 //! - [`parse_get_default_reply`]: decodes `get/2` reply; returns the term
 //!   unconditionally (cannot distinguish present-with-value-equal-to-default
 //!   from absent).
@@ -93,8 +93,8 @@ fn decode_kv_tuple(elem: Term, call: &'static str) -> Result<(Term, Term), Persi
 /// delivers as `{badrpc, {'EXIT', {badarg, _Stacktrace}}}`.
 ///
 /// This decoder maps:
-/// - Any term that is NOT `{badrpc, {'EXIT', {badarg, _}}}` -> `Ok(Some(Term))`.
-/// - `{badrpc, {'EXIT', {badarg, _}}}` -> `Ok(None)`.
+/// - Any term that is NOT `{badrpc, {'EXIT', {badarg, _}}}` -> `Some(Term)`.
+/// - `{badrpc, {'EXIT', {badarg, _}}}` -> `None`.
 ///
 /// Note: because `get/1` returns the value directly (not wrapped in `{ok, V}`),
 /// there is no safe structural guard against accidentally treating an atom
@@ -109,20 +109,21 @@ fn decode_kv_tuple(elem: Term, call: &'static str) -> Result<(Term, Term), Persi
 /// decoder only when the remote `rex` process actually delivers them as a
 /// reply payload. Dist-channel closure mid-call surfaces upstream as
 /// `Status::Unknown` -> `NodeDown` (in the live wrapper's `drive_pending`)
-/// before the decoder is invoked, not here. The catch-all `Ok(Some(term))`
+/// before the decoder is invoked, not here. The catch-all `Some(term)`
 /// path is therefore reachable only for genuine values that just happen
 /// to be `{badrpc, _}` tuples in user data.
 ///
+/// This function cannot produce an error: the only distinction is
+/// present-key vs absent-key, indicated by the `{badrpc, {'EXIT', {badarg,
+/// _}}}` shape. There is no other wire shape to reject.
+///
 /// Reference: `erts/preloaded/src/persistent_term.erl::get/1` spec,
 /// lines 192-196.
-pub fn parse_get_reply(
-    term: Term,
-    _call: &'static str,
-) -> Result<Option<Term>, PersistentTermError> {
+pub fn parse_get_reply(term: Term) -> Option<Term> {
     if is_badarg_exit(&term) {
-        return Ok(None);
+        return None;
     }
-    Ok(Some(term))
+    Some(term)
 }
 
 /// Return true iff `term` matches `{badrpc, {'EXIT', {badarg, _}}}`.
@@ -183,7 +184,7 @@ fn is_badarg_exit(term: &Term) -> bool {
 ///
 /// Reference: `erts/preloaded/src/persistent_term.erl::get/2` spec,
 /// lines 211-216.
-pub fn parse_get_default_reply(term: Term, _call: &'static str) -> Term {
+pub fn parse_get_default_reply(term: Term) -> Term {
     term
 }
 

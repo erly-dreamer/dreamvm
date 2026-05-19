@@ -116,7 +116,7 @@ impl<A: Adapter> PersistentTermLive<A> {
     pub fn get(&mut self, key: Term) -> Result<Option<Term>, PersistentTermLiveError> {
         let env = encode_get_call(key);
         let reply = self.run_rpc(env)?;
-        parse_get_reply(reply, "persistent_term:get/1").map_err(Into::into)
+        Ok(parse_get_reply(reply))
     }
 
     // ----- get/2 -----
@@ -137,7 +137,7 @@ impl<A: Adapter> PersistentTermLive<A> {
     ) -> Result<Term, PersistentTermLiveError> {
         let env = encode_get_default_call(key, default);
         let reply = self.run_rpc(env)?;
-        Ok(parse_get_default_reply(reply, "persistent_term:get/2"))
+        Ok(parse_get_default_reply(reply))
     }
 
     // ----- info/0 -----
