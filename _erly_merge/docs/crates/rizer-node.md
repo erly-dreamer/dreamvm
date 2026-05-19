@@ -3,13 +3,14 @@
 Status: ready (v0.1)
 Release: v0.1
 Layer: 7 (see xtask layer map)
-Dependencies: `rizer-symbols`, `rizer-etf`, `rizer-rpc`,
-`rizer-erldist`, `rizer-erldist-blocking` (consumes the acceptor
-flow added by the foundation buildout amendment),
-`rizer-erldist-tls-blocking` (for `TlsServerConfig` re-export),
-`rizer-dist-pool` (outbound peer management),
-`rizer-cookie`, `rizer-epmd-blocking` (EPMD registration on
-listener start)
+Dependencies: `rizer-symbols`, `rizer-etf`, `rizer-erldist`,
+`rizer-erldist-blocking` (consumes the acceptor flow added by the
+foundation buildout amendment). v0.1 does not depend on
+`rizer-rpc`, `rizer-dist-pool`, `rizer-cookie`, or
+`rizer-erldist-tls-blocking`; those land if and when the
+corresponding feature (outbound RPC convenience, pool-managed
+outbound peers, cookie validation surface, TLS listener) is
+implemented.
 Peer-OTP: 26.0+ (per `docs/stewardship/peer-otp-range.md` default)
 
 ## What this crate is
@@ -386,7 +387,6 @@ pub struct NodeConfig {
     /// processes to participate in the standard system-message
     /// protocol register a handler.
     pub system_message_handler: Option<Box<dyn SystemMessageHandler>>,
-    pub tls: Option<TlsServerConfig>,              // Some -> TLS listener
     /// Default policy used by `subscribe`. Defaults to
     /// `Unbounded` (OTP-faithful).
     pub mailbox_overflow_default: MailboxOverflowPolicy,
@@ -980,8 +980,7 @@ pub enum NetKernelQueryKind {
 }
 
 pub enum NodeError {
-    BindFailed { addr: SocketAddr, source: io::Error },
-    EpmdRegistrationFailed { source: rizer_epmd_blocking::EpmdBlockingError },
+    BindFailed { addr: SocketAddr, io: io::Error },
     InvalidConfig { reason: String },              // creation == 0, etc.
     UnknownPid { pid: Pid },
     PidNotLocal { pid: Pid },
@@ -993,9 +992,6 @@ pub enum NodeError {
     HandshakeFailed { reason: String },
     Shutdown,
 }
-
-// -- TLS server config (re-export from the TLS adapter) --
-pub use rizer_erldist_tls_blocking::TlsServerConfig;
 ```
 
 ### Hosting client-state machines
@@ -1795,6 +1791,20 @@ deferred for concrete engineering reasons.
   of which fits the v0.1 surface. The whole-connection
   pause is the OTP-faithful primitive (it is what would
   happen if our entire BEAM process slowed down).
+- **TLS listener (`NodeConfig.tls: Option<TlsServerConfig>`).**
+  *Tool-builder test:* a rizer-node serving an inbound dist
+  connection over TLS, matching OTP's
+  `inet_tls_dist`-acceptor posture. *Engineering reason:*
+  `rizer-erldist-tls-blocking` exposes the acceptor surface
+  via `TlsListener::bind` and the `TlsServerConfig` shape;
+  threading that through `Node::start` is straightforward but
+  unwritten at v0.1 because no consumer has surfaced a TLS-
+  acceptor profile yet. The plaintext acceptor path is the
+  load-bearing v0.1 surface. When a consumer surfaces, the
+  shape is `pub tls: Option<TlsServerConfig>` on `NodeConfig`
+  with `Node::start` dispatching to
+  `rizer_erldist_tls_blocking::bind` when `Some`. The
+  inbound message-plane and lifecycle remain unchanged.
 - **Per-mailbox heap accounting.** `KillSubscription`'s
   `max` is a message-count limit. OTP's `max_heap_size`
   tracks heap usage in words, including the serialized
@@ -1890,8 +1900,10 @@ deferred for concrete engineering reasons.
   inbound-RPC bullet above (Open question 14). With no
   handler registered, the call times out (drop-silent
   semantics, unit-tested).
-- Real-OTP integration test at
-  `crates/rizer-node/tests/realotp.rs`, `#[ignore]`-gated.
+- Real-OTP integration tests at
+  `crates/rizer-node/tests/realotp.rs`. Self-skip when
+  `epmd` / `erl` are absent; otherwise run live by default
+  (matching the rizer-anchor / rizer-cluster-fanout pattern).
   Spins up an `OtpFixture` node, starts a `rizer-node` in Mode
   C, connects, verifies `nodes()` on the fixture returns the
   rizer node, registers a name, sends a message back and
@@ -2002,7 +2014,7 @@ The node spawns no threads internally. No async, no `tokio` /
   `SPAWN_REQUEST` and `SPAWN_REQUEST_TT` envelopes. Mocks use
   `rizer_otp_harness::mock::MockAdapter` per the shared
   test-mock pattern.
-- **Real-OTP integration tests (`#[ignore]`).** Full
+- **Real-OTP integration tests (live by default).** Full
   handshake in both directions (inbound + outbound); Mode B
   vs Mode C visibility against an `OtpFixture`;
   `SPAWN_REQUEST` round trip from peer to node;
@@ -2255,7 +2267,7 @@ are tempting:
   shutdown / panic-handling complexity that does not earn its
   keep at this layer. Consumers that want a thread wrap the
   poll loop themselves.
-- **`#[doc(hidden)] pub` test seams in v0.1.** Four seams
+- **`#[doc(hidden)] pub` test seams in v0.1.** Five seams
   ride on the v0.1 surface: `Node::start_no_epmd` (binds
   without registering with EPMD; mirrors the
   `rizer-erldist-blocking::bind_without_epmd` pattern),
