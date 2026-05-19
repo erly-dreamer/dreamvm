@@ -12,7 +12,7 @@
 use rizer_symbols::NodeName;
 
 use crate::index::SectionRef;
-use crate::types::{DistributionSummary, ParseWarning};
+use crate::types::{DistributionSummary, ParseWarning, WarningTag};
 
 /// Build a `DistributionSummary` from the section list.
 ///
@@ -34,23 +34,29 @@ pub fn parse_distribution_with_source(
             }
             "node" => {
                 if let Some(id) = section.id
-                    && let Some(name) = parse_node_name(id, "node", warnings)
+                    && let Some(name) = parse_node_name(id, WarningTag::Node, warnings)
                 {
                     summary.local_node = Some(name);
                 }
             }
             "visible_node" => {
-                if let Some(name) = extract_peer_name(section, source, "visible_node", warnings) {
+                if let Some(name) =
+                    extract_peer_name(section, source, WarningTag::VisibleNode, warnings)
+                {
                     summary.visible_nodes.push(name);
                 }
             }
             "hidden_node" => {
-                if let Some(name) = extract_peer_name(section, source, "hidden_node", warnings) {
+                if let Some(name) =
+                    extract_peer_name(section, source, WarningTag::HiddenNode, warnings)
+                {
                     summary.hidden_nodes.push(name);
                 }
             }
             "not_connected" => {
-                if let Some(name) = extract_peer_name(section, source, "not_connected", warnings) {
+                if let Some(name) =
+                    extract_peer_name(section, source, WarningTag::NotConnected, warnings)
+                {
                     summary.not_connected_nodes.push(name);
                 }
             }
@@ -71,7 +77,7 @@ pub fn parse_distribution_with_source(
 fn extract_peer_name(
     section: &SectionRef,
     source: &[u8],
-    tag: &'static str,
+    tag: WarningTag,
     warnings: &mut Vec<ParseWarning>,
 ) -> Option<NodeName> {
     let id = section.id?;
@@ -95,7 +101,7 @@ fn extract_peer_name(
 
 fn parse_node_name(
     raw: &str,
-    tag: &'static str,
+    tag: WarningTag,
     warnings: &mut Vec<ParseWarning>,
 ) -> Option<NodeName> {
     let stripped = raw.trim_matches('\'');

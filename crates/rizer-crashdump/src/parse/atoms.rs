@@ -3,7 +3,7 @@
 use rizer_symbols::Atom;
 
 use crate::error::CrashDumpError;
-use crate::types::{AtomTable, ParseWarning};
+use crate::types::{AtomTable, ParseWarning, WarningTag};
 
 /// Atom count sanity cap: 10 million. Prevents accidental OOM on a
 /// corrupted dump. This is a correctness bound, not a security limit.
@@ -48,7 +48,7 @@ pub fn parse_atoms(
         match Atom::from_str(name) {
             Ok(atom) => atoms.push(atom),
             Err(e) => warnings.push(ParseWarning {
-                tag: "atoms",
+                tag: WarningTag::Atoms,
                 line: lineno as u32,
                 detail: format!("atom construction failed: {e}"),
             }),

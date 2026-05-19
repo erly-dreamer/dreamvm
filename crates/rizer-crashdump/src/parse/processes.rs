@@ -5,7 +5,7 @@ use std::str::FromStr;
 use rizer_symbols::{Atom, MonitorTarget};
 
 use super::pid_port::{parse_link_list, parse_mfa, parse_pid};
-use crate::types::{ParseWarning, ProcessEntry, ProcessState, ProcessSummary};
+use crate::types::{ParseWarning, ProcessEntry, ProcessState, ProcessSummary, WarningTag};
 
 /// Build a `ProcessSummary` from the section list.
 ///
@@ -29,7 +29,7 @@ pub fn parse_processes<'a>(
             Some(p) => p,
             None => {
                 warnings.push(ParseWarning {
-                    tag: "proc",
+                    tag: WarningTag::Process,
                     line: 0,
                     detail: format!("section id {:?} is not a valid pid", pid_str),
                 });

@@ -5,7 +5,9 @@
 
 #![cfg(feature = "serde")]
 
-use rizer_crashdump::{HeapEntry, MapData, MemoryInfo, ProcessState, TermValue, from_bytes};
+use rizer_crashdump::{
+    HeapEntry, MapData, MemoryInfo, ParseWarning, ProcessState, TermValue, WarningTag, from_bytes,
+};
 
 fn read_fixture(name: &str) -> Vec<u8> {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -73,4 +75,38 @@ fn header_serializes_from_real_fixture() {
     // Should contain the slogan as a top-level string.
     assert!(json.contains("\"test crash\""));
     assert!(json.contains("\"taints\""));
+}
+
+#[test]
+fn warning_tag_serializes_as_snake_case_variant() {
+    // Wire stability check: the enum variants serialize as the historical
+    // lowercase section-tag strings so existing JSON consumers continue to
+    // see the same payload shape.
+    assert_eq!(
+        serde_json::to_string(&WarningTag::Atoms).unwrap(),
+        "\"atoms\""
+    );
+    assert_eq!(
+        serde_json::to_string(&WarningTag::LoadedModule).unwrap(),
+        "\"loaded_module\""
+    );
+    assert_eq!(
+        serde_json::to_string(&WarningTag::VisibleNode).unwrap(),
+        "\"visible_node\""
+    );
+}
+
+#[test]
+fn parse_warning_roundtrip() {
+    // ParseWarning was the load-bearing reason the &'static str tag turned
+    // into a closed enum: the previous shape did not deserialize under the
+    // CrashDump<'a> `'de: 'a` bound.
+    let w = ParseWarning {
+        tag: WarningTag::Memory,
+        line: 7,
+        detail: "value \"abc\" is not a valid u64 for key \"total\"".to_string(),
+    };
+    let json = serde_json::to_string(&w).unwrap();
+    let back: ParseWarning = serde_json::from_str(&json).unwrap();
+    assert_eq!(w, back);
 }

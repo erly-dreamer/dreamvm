@@ -4,7 +4,7 @@
 //! and per-typed-projection happy-path tests with hand-crafted
 //! minimal dump fragments.
 
-use rizer_crashdump::{CrashDumpError, from_bytes};
+use rizer_crashdump::{CrashDumpError, WarningTag, from_bytes};
 
 // ===========================================================================
 // Error variant: InvalidUtf8
@@ -197,7 +197,7 @@ fn malformed_memory_line_records_warning_and_skips() {
     );
     let warnings = cd.parse_warnings();
     assert!(
-        warnings.iter().any(|w| w.tag == "memory"),
+        warnings.iter().any(|w| w.tag == WarningTag::Memory),
         "expected a memory ParseWarning, got: {:?}",
         warnings,
     );
@@ -232,7 +232,7 @@ fn malformed_atom_line_records_warning_and_skips() {
     );
     let warnings = cd.parse_warnings();
     assert!(
-        warnings.iter().any(|w| w.tag == "atoms"),
+        warnings.iter().any(|w| w.tag == WarningTag::Atoms),
         "expected an atoms ParseWarning, got: {:?}",
         warnings,
     );
@@ -267,7 +267,7 @@ fn malformed_module_id_records_warning_and_skips() {
     );
     let warnings = cd.parse_warnings();
     assert!(
-        warnings.iter().any(|w| w.tag == "mod"),
+        warnings.iter().any(|w| w.tag == WarningTag::LoadedModule),
         "expected a mod ParseWarning, got: {:?}",
         warnings,
     );
@@ -292,7 +292,7 @@ fn malformed_distribution_node_records_warning_and_skips() {
     assert_eq!(cd.distribution.visible_nodes.len(), 0);
     let warnings = cd.parse_warnings();
     assert!(
-        warnings.iter().any(|w| w.tag == "visible_node"),
+        warnings.iter().any(|w| w.tag == WarningTag::VisibleNode),
         "expected a visible_node ParseWarning, got: {:?}",
         warnings,
     );
@@ -316,7 +316,7 @@ fn malformed_proc_id_records_warning_and_skips() {
     assert_eq!(cd.processes.processes.len(), 0);
     let warnings = cd.parse_warnings();
     assert!(
-        warnings.iter().any(|w| w.tag == "proc"),
+        warnings.iter().any(|w| w.tag == WarningTag::Process),
         "expected a proc ParseWarning, got: {:?}",
         warnings,
     );
@@ -340,7 +340,7 @@ fn malformed_port_id_records_warning_and_skips() {
     assert_eq!(cd.ports.ports.len(), 0);
     let warnings = cd.parse_warnings();
     assert!(
-        warnings.iter().any(|w| w.tag == "port"),
+        warnings.iter().any(|w| w.tag == WarningTag::Port),
         "expected a port ParseWarning, got: {:?}",
         warnings,
     );

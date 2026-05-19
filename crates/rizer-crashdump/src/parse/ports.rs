@@ -3,7 +3,7 @@
 use rizer_symbols::Atom;
 
 use super::pid_port::{parse_pid, parse_pid_list_space_separated, parse_port};
-use crate::types::{ParseWarning, PortEntry, PortState, PortSummary};
+use crate::types::{ParseWarning, PortEntry, PortState, PortSummary, WarningTag};
 
 /// Build a `PortSummary` from the section list.
 ///
@@ -27,7 +27,7 @@ pub fn parse_ports<'a>(
             Some(p) => p,
             None => {
                 warnings.push(ParseWarning {
-                    tag: "port",
+                    tag: WarningTag::Port,
                     line: 0,
                     detail: format!("section id {:?} is not a valid port", port_str),
                 });

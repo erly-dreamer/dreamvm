@@ -5,7 +5,7 @@ use std::str::FromStr;
 use rizer_symbols::Atom;
 
 use crate::index::SectionRef;
-use crate::types::{LoadedModuleEntry, LoadedModulesSummary, ParseWarning};
+use crate::types::{LoadedModuleEntry, LoadedModulesSummary, ParseWarning, WarningTag};
 
 /// Build a `LoadedModulesSummary` from the section list.
 ///
@@ -42,7 +42,7 @@ pub fn parse_loaded_modules(
             Ok(a) => a,
             Err(e) => {
                 warnings.push(ParseWarning {
-                    tag: "mod",
+                    tag: WarningTag::LoadedModule,
                     line: 0,
                     detail: format!("module name {:?} is not a valid atom: {e}", mod_name),
                 });

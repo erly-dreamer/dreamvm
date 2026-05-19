@@ -1,6 +1,6 @@
 //! Parser for the `=memory` section.
 
-use crate::types::{MemoryInfo, ParseWarning};
+use crate::types::{MemoryInfo, ParseWarning, WarningTag};
 
 /// Parse memory key/value pairs from the `=memory` section body.
 ///
@@ -25,7 +25,7 @@ pub fn parse_memory(body: &str, warnings: &mut Vec<ParseWarning>) -> MemoryInfo 
             Ok(v) => v,
             Err(_) => {
                 warnings.push(ParseWarning {
-                    tag: "memory",
+                    tag: WarningTag::Memory,
                     line: lineno as u32,
                     detail: format!("value {:?} is not a valid u64 for key {:?}", val_str, key),
                 });

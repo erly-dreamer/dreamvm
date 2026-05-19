@@ -92,12 +92,68 @@ pub struct CrashDump<'a> {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParseWarning {
-    /// Section tag the malformed line belonged to (e.g. `"memory"`).
-    pub tag: &'static str,
+    /// Section tag the malformed line belonged to.
+    pub tag: WarningTag,
     /// Line number within the section body (0 = first line).
     pub line: u32,
     /// Human-readable description of why the line was skipped.
     pub detail: String,
+}
+
+/// Closed set of section tags that can produce a [`ParseWarning`].
+///
+/// This is the typed replacement for the historical `&'static str`
+/// tag carried in [`ParseWarning`]. Each variant corresponds to a
+/// typed-section parser that records degradations on malformed lines.
+/// The string form (the `=tag` header in the dump source) is exposed
+/// via [`WarningTag::as_str`] and [`std::fmt::Display`].
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WarningTag {
+    /// `=atoms` table -- a row failed to construct as a valid `Atom`.
+    Atoms,
+    /// `=loaded_modules` / `=mod:<Name>` -- a module name was not a
+    /// valid atom.
+    LoadedModule,
+    /// `=memory` -- a value column failed `u64` parsing.
+    Memory,
+    /// `=proc:<Pid>` -- the section id was not a valid pid string.
+    Process,
+    /// `=port:<Id>` -- the section id was not a valid port string.
+    Port,
+    /// `=node` -- the local node name was not a valid `NodeName`.
+    Node,
+    /// `=visible_node` -- the peer name was not a valid `NodeName`.
+    VisibleNode,
+    /// `=hidden_node` -- the peer name was not a valid `NodeName`.
+    HiddenNode,
+    /// `=not_connected` -- the peer name was not a valid `NodeName`.
+    NotConnected,
+}
+
+impl WarningTag {
+    /// The lowercase string form of the tag, matching the `=<tag>`
+    /// header used in the dump source.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            WarningTag::Atoms => "atoms",
+            WarningTag::LoadedModule => "mod",
+            WarningTag::Memory => "memory",
+            WarningTag::Process => "proc",
+            WarningTag::Port => "port",
+            WarningTag::Node => "node",
+            WarningTag::VisibleNode => "visible_node",
+            WarningTag::HiddenNode => "hidden_node",
+            WarningTag::NotConnected => "not_connected",
+        }
+    }
+}
+
+impl std::fmt::Display for WarningTag {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 impl<'a> CrashDump<'a> {

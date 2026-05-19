@@ -37,7 +37,7 @@ pub use types::{
     FunEntry, HeapEntry, LiteralArea, LoadedModuleEntry, LoadedModulesSummary, MapData, MemoryInfo,
     MfaArgs, MfaArgsKind, MonitorTarget, ParseWarning, PersistentTermEntry, PortEntry, PortState,
     PortSummary, ProcessDictionary, ProcessEntry, ProcessHeap, ProcessMessages, ProcessStack,
-    ProcessState, ProcessSummary, SchedulerInfo, StackFrame, TermValue, TimerEntry,
+    ProcessState, ProcessSummary, SchedulerInfo, StackFrame, TermValue, TimerEntry, WarningTag,
 };
 
 use std::str::FromStr;
