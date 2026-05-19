@@ -34,36 +34,37 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Wave 4: `rizer-node` Mode B + Mode C.** In progress. Chunk 1
-landed (type scaffold + identity allocation + named-process
-registry + `Node::for_test` exercising the composition); 14
-tests, gates green. Chunk 2 next: `Node::start` with TCP listener
-bind + EPMD registration via `rizer-epmd-blocking` +
-Mode B acceptor loop via `rizer-erldist-blocking`'s accept flow,
-emitting `PeerConnected` / `PeerDisconnected` /
-`InboundHandshakeFailed` `NodeEvent`s. Chunks 3-5 follow per task
-list: mailbox + send + link/monitor/exit; SPAWN_REQUEST + global
-+ net_kernel + sys responders; real-OTP integration tests +
-status flip. ADR-0023 / ADR-0024 implementation sweeps ride this
-wave once `Rpc::with_node` lands.
+**Wave 4: `rizer-node` Mode B + Mode C.** In progress. Chunks
+1-2 landed (type scaffold + identity + named processes; then
+`Node::start` with TCP listener bind, EPMD registration via
+`rizer-erldist-blocking::bind`, Mode B acceptor loop in `poll`,
+outbound `connect` / `disconnect`, peer registry). 19 tests;
+gates green. Chunk 3 next: mailbox manager (subscribe + overflow
+policies), `send`, link / monitor / exit, `GenCallEnvelope`
+decoder + `reply_gen_call`, `NodeReplyHandle` queue. Chunks 4-5
+follow per task list. ADR-0023 / ADR-0024 implementation sweeps
+ride this wave once `Rpc::with_node` lands.
 
 ## Last completed
 
-**Wave 4 chunk 1: rizer-node scaffold.** Workspace entry +
-layer-7 layer_map registration. Type system for the full
-`rizer-node` public surface (`NodeConfig` with creation-validation,
-`NodeMode` / `GlobalStrategy` / `NetKernelStrategy`,
-`MailboxOverflowPolicy` / `MailboxOptions`, `NodeEvent` /
-`MailboxEvent`, `NodeError`, spawn types, gen_call envelope shell,
-system / global handler traits). `ProcessRegistry` pid + ref
-allocator with monotonic `(id, serial)` wrap semantics and 3-word
-ref counter. `NamedProcessRegistry` register / whereis /
-unregister / sorted-list. `Node::for_test` exercises the
-composition. Review-fix removed five fabricating stubs
-(`listen_addr`, `peers`, `shutdown`, `reply_handle`,
-`try_from_term`, `reply_spawn_request`) plus all temporal
-"chunk N" comments and corrected the scope-doc creation-validation
-annotation. 14 tests; gates green.
+**Wave 4 chunk 2: rizer-node lifecycle.** `Node::start` validates
+config and binds the dist listener via
+`rizer_erldist_blocking::bind` (which owns the EPMD registration
+through `EpmdRegistration`). `#[doc(hidden)] start_no_epmd` test
+seam mirrors `bind_without_epmd`. `Node::poll(timeout)` drains
+pending TCP accepts within a deadline + per-accept 1 ms slice,
+emits `PeerConnected` / `InboundHandshakeFailed`, drives each
+connected peer's tick to surface `PeerDisconnected` on
+`PeerNotResponding` / channel errors. `Node::connect` +
+`#[doc(hidden)] connect_at_addr` test seam (mirrors
+`connect_at`); `Node::disconnect`. Mode B clears
+`DFLAG_PUBLISHED`; Mode C keeps it (responders are chunk 4).
+`PeerRegistry` (crate-private) tracks per-peer
+direction / creation / dflags / DistConnection. Tests: real
+in-process TCP handshakes via `bind_without_epmd` exercise the
+acceptor (no mocks needed -- the acceptor's path goes through
+real handshake state machine). Review-fix removed three temporal
+"later chunk" comments. 19 tests; gates green.
 
 
 ## Up next
