@@ -1924,6 +1924,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "rizer-node"
+version = "0.0.0"
+dependencies = [
+ "rizer-etf",
+ "rizer-symbols",
+ "thiserror",
+]
+
+[[package]]
 name = "rizer-otp-harness"
 version = "0.0.0"
 dependencies = [

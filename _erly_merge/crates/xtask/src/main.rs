@@ -1020,9 +1020,10 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("rizer-dist-pool", 6),
         ("rizer-cluster", 6),
         ("rizer-cluster-strategy", 6),
-        // Layer 7: HCR safety analyzer + cluster fan-out.
+        // Layer 7: HCR safety analyzer + cluster fan-out + node.
         ("rizer-cluster-fanout", 7),
         ("rizer-hcr-safety", 7),
+        ("rizer-node", 7),
         // Layer 9: applications (HCR safety, observer, ...).
         ("rizer-explorer", 9),
     ];

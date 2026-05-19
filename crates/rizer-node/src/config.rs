@@ -1,0 +1,64 @@
+use std::net::SocketAddr;
+
+use rizer_symbols::NodeName;
+
+use crate::error::NodeError;
+use crate::global::GlobalStrategy;
+use crate::mailbox::MailboxOverflowPolicy;
+use crate::spawn::SpawnHandler;
+use crate::system::SystemMessageHandler;
+
+/// Configuration for a [`crate::node::Node`] instance.
+pub struct NodeConfig {
+    /// Fully-qualified node name, e.g. `"rizer@127.0.0.1"`.
+    pub name: NodeName,
+    /// Shared cookie for dist authentication.
+    pub cookie: String,
+    /// Whether the node is visible or hidden to `nodes()`.
+    pub mode: NodeMode,
+    /// Address to bind the dist TCP listener on. Port 0 = OS-assigned.
+    pub bind: SocketAddr,
+    /// Node creation counter. Must not be zero (ADR 0012).
+    pub creation: u32,
+    /// Optional consumer-supplied handler for inbound `SPAWN_REQUEST` messages.
+    pub spawn_handler: Option<Box<dyn SpawnHandler>>,
+    /// How to respond to `global` protocol messages from peers.
+    pub global_strategy: GlobalStrategy,
+    /// How to respond to `net_kernel` queries from peers.
+    pub net_kernel_strategy: NetKernelStrategy,
+    /// Optional consumer-supplied handler for `sys`-protocol system messages.
+    pub system_message_handler: Option<Box<dyn SystemMessageHandler>>,
+    /// Default mailbox overflow policy used by `subscribe`.
+    pub mailbox_overflow_default: MailboxOverflowPolicy,
+}
+
+impl NodeConfig {
+    /// Validate the configuration. Returns `Err` if any field violates an
+    /// invariant. In particular, `creation == 0` is rejected: identity
+    /// types accept creation=0 for decoding messages from old peers (ADR 0012),
+    /// but a node registering itself with creation=0 is invalid.
+    pub fn validate(&self) -> Result<(), NodeError> {
+        if self.creation == 0 {
+            return Err(NodeError::InvalidConfig {
+                reason: "creation must not be zero; a node registering itself with creation=0 is invalid (ADR 0012)".to_string(),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Whether the node advertises itself to `nodes()` on peers.
+pub enum NodeMode {
+    /// Hidden: `DFLAG_PUBLISHED = 0`. Not included in `nodes()` output on peers.
+    Hidden,
+    /// Visible: `DFLAG_PUBLISHED = 1`. Included in `nodes()` output on peers.
+    Visible,
+}
+
+/// How to handle peer-initiated `net_kernel` queries.
+pub enum NetKernelStrategy {
+    /// Respond to peer queries with stubs reflecting our actual peer registry.
+    Participate,
+    /// Ignore peer-initiated net_kernel queries beyond what the handshake settles.
+    Minimal,
+}

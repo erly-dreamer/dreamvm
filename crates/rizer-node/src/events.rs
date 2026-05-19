@@ -1,0 +1,171 @@
+use rizer_symbols::{NodeName, Pid, Ref};
+
+use crate::global::GlobalPhase;
+use crate::global::GlobalPhaseKind;
+use crate::spawn::{SpawnMfa, SpawnOpts};
+use crate::system::SystemMessageKind;
+
+/// Direction of a dist connection.
+pub enum PeerDirection {
+    /// Peer dialled us.
+    Inbound,
+    /// We dialled the peer.
+    Outbound,
+}
+
+/// Why a peer node disconnected.
+pub enum NodeDownReason {
+    /// Clean TCP close.
+    Closed,
+    /// Peer stopped responding to ticks.
+    PeerNotResponding,
+    /// Tick timeout expired.
+    TickTimeout,
+    /// I/O or protocol error.
+    Error(String),
+}
+
+/// Which consumer-supplied handler callback panicked.
+pub enum HandlerKind {
+    /// The `SpawnHandler`.
+    Spawn,
+    /// The `SystemMessageHandler`.
+    SystemMessage,
+    /// The `GlobalHandler`.
+    Global,
+}
+
+/// Context carried by `NodeEvent::HandlerPanicked`.
+pub enum HandlerContext {
+    /// `SpawnHandler::handle` panicked on a `SPAWN_REQUEST` from `from`.
+    Spawn {
+        /// The requesting process.
+        from: Pid,
+        /// The request reference.
+        ref_: Ref,
+        /// The requested MFA.
+        mfa: SpawnMfa,
+    },
+    /// `SystemMessageHandler::handle` panicked dispatching a `sys` message.
+    SystemMessage {
+        /// The originating process.
+        from_pid: Pid,
+        /// The classified message kind (payload omitted to keep the event cheap).
+        message_kind: SystemMessageKind,
+    },
+    /// `GlobalHandler::handle` panicked dispatching a `global` phase.
+    Global {
+        /// The peer that triggered the phase.
+        peer: NodeName,
+        /// The classified phase kind.
+        phase_kind: GlobalPhaseKind,
+    },
+}
+
+/// A net_kernel query from a peer.
+pub enum NetKernelQueryKind {
+    /// `net_kernel:nodes/0` equivalent.
+    Nodes,
+    /// `net_kernel:monitor_nodes/1,2`.
+    MonitorNodes {
+        /// Whether to enable or disable monitoring.
+        enabled: bool,
+        /// Options term.
+        options: rizer_etf::Term,
+    },
+    /// Status query.
+    GetStatus,
+    /// Any net_kernel message shape not recognised by rizer-node.
+    Other(rizer_etf::Term),
+}
+
+/// An event emitted by `Node::poll`.
+pub enum NodeEvent {
+    /// A new peer dist connection was established.
+    PeerConnected {
+        /// The peer's node name.
+        node: NodeName,
+        /// Whether the connection was inbound or outbound.
+        direction: PeerDirection,
+    },
+    /// A peer dist connection was lost.
+    PeerDisconnected {
+        /// The peer's node name.
+        node: NodeName,
+        /// Why it disconnected.
+        reason: NodeDownReason,
+    },
+    /// An inbound dist handshake failed before the peer identity was established.
+    InboundHandshakeFailed {
+        /// The peer's name, if it was known before the failure.
+        peer: Option<NodeName>,
+        /// Description of the failure.
+        error: String,
+    },
+    /// An inbound `SPAWN_REQUEST` arrived and no `SpawnHandler` is installed,
+    /// or the handler returned `SpawnDecision::Reply`.
+    SpawnRequest {
+        /// The requesting process.
+        from: Pid,
+        /// The request reference.
+        ref_: Ref,
+        /// The requested MFA.
+        mfa: SpawnMfa,
+        /// The spawn options.
+        opts: SpawnOpts,
+    },
+    /// A `SpawnHandler` returned `SpawnDecision::Defer`. The consumer now owns
+    /// the reply and must call `NodeReplyHandle::reply_spawn_request`.
+    SpawnRequestDeferred {
+        /// The requesting process.
+        from: Pid,
+        /// The request reference.
+        ref_: Ref,
+        /// Debug fingerprint for log correlation.
+        fingerprint: String,
+    },
+    /// A `net_kernel` query arrived from a peer.
+    NetKernelQuery {
+        /// The querying peer.
+        from: NodeName,
+        /// The classified query.
+        query: NetKernelQueryKind,
+    },
+    /// A `global` protocol message arrived from a peer.
+    GlobalProtocol {
+        /// The phase of the global handshake.
+        phase: GlobalPhase,
+        /// The peer that sent it.
+        from: NodeName,
+    },
+    /// A `Backpressure` mailbox crossed its `high_water`; reads are paused.
+    MailboxBackpressureEngaged {
+        /// The peer whose connection is paused.
+        peer: NodeName,
+        /// The mailbox that tripped `high_water`.
+        high_water_mailbox: Pid,
+    },
+    /// The same connection drained below `low_water`; reads resumed.
+    MailboxBackpressureReleased {
+        /// The peer whose connection resumed.
+        peer: NodeName,
+    },
+    /// A `KillSubscription` policy fired: the subscription for `pid` was
+    /// terminated.
+    SubscriptionKilled {
+        /// The terminated pid.
+        pid: Pid,
+        /// The configured exit reason.
+        reason: rizer_etf::Term,
+    },
+    /// A consumer-supplied handler callback panicked. The drive loop caught
+    /// the panic and applied the documented default-refuse behaviour.
+    HandlerPanicked {
+        /// Which handler panicked.
+        kind: HandlerKind,
+        /// What it was dispatching when it panicked.
+        context: HandlerContext,
+        /// The panic payload as a string.
+        payload: String,
+    },
+}
