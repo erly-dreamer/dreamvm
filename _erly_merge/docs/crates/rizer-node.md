@@ -81,15 +81,17 @@ ecosystem follows their lead):
   `~/github/erlang/otp/lib/kernel/src/dist_util.erl:148-158`.
   The `hidden` clause at lines 150-151 unconditionally sets
   the flag to 0; the non-hidden clause delegates to
-  `net_kernel:publish_on_node/1`. The `DFLAG_NAME_ME` short-
-  circuit at line 148 returns the dynamic-name flag instead of
-  `DFLAG_PUBLISHED` when the peer requested a dynamic name;
-  rizer-node does not request dynamic names (see Open question
-  10).
+  `net_kernel:publish_on_node/1`. The `DFLAG_NAME_ME` clause
+  at line 148 is responder-side (caller substitutes the
+  *peer's* `PreOtherFlags` here on inbound at `:212`);
+  rizer-node neither requests nor honours dynamic names (see
+  Open question 10).
 - Inbound handshake flow:
   `dist_util.erl:202` (`handshake_other_started`) calling
-  `recv_name` (line 209), `send_status` (224), `mark_pending`
-  (224-366, the accept-or-reject decision point),
+  `recv_name` (line 209), `send_status` (224 -- the
+  `send_status` calls live inside `mark_pending`'s body at
+  324, 331, 336, 341), `mark_pending` (function body at
+  316-372, the accept-or-reject decision point),
   `send_challenge` (228), `recv_challenge_reply` (236),
   `send_challenge_ack` (241).
 - `net_kernel` `{dist_ctrlr, Ctrlr, Node, SetupPid}` handler
@@ -318,7 +320,7 @@ ecosystem follows their lead):
   Request)`. The `Label` argument to `gen:call` becomes the
   first tuple element on the wire: the receiver sees
   `{system, {FromPid, Tag}, Request}` (where `Tag = [alias
-  | Mref]` for the remote path per `gen.erl:240-282`). The
+  | Mref]` for the remote path per `gen.erl:231-281`). The
   receiver is expected to either handle the message itself
   or delegate to `sys:handle_system_msg/6`, which never
   returns and dispatches to module callbacks
@@ -891,7 +893,7 @@ impl NodeReplyHandle {
 
 /// A decoded `'$gen_call'` envelope as it arrives in a
 /// `Mailbox` for a named process. The wire shape, per
-/// `gen.erl:240-282`, is
+/// `gen.erl:231-281`, is
 /// `{'$gen_call', {FromPid, Tag}, Request}` where `Tag` is
 /// either a bare monitor `Reference` (local path, no alias)
 /// or the cons cell `[alias | Mref]` (remote path, OTP 24+).
@@ -1308,9 +1310,9 @@ OTP's `Pid ! Msg` is fire-and-forget: a send to a remote pid
 whose node has disconnected silently drops; a send to a dead
 local pid silently drops; the sender receives no notification
 in either case unless they explicitly monitor the target.
-`erlang.erl`'s `!` documentation is explicit: "If Dest does not
-refer to an existing process, ... the message is silently
-dropped." rizer-node matches this verbatim.
+This matches OTP's `!` semantics: a send to a dead or unknown
+process is a no-op the sender cannot observe locally. rizer-node
+mirrors this end-to-end.
 
 Per-target disconnected / dead behaviour:
 
@@ -1625,15 +1627,23 @@ path.
 **Reachability caveat.** The responder is wired behind the
 `'$gen_call'` to rex path *only*. On modern OTP (25+), the
 ergonomic `rpc:call(OurNode, erlang, process_info, ...)`
-delegates to `erpc:call`, which uses `spawn_request` rather
-than rex; that path does **not** reach this responder. A peer
-that wants to invoke the responder must either (a) issue a
-direct `gen_server:call` against rex as shown above, or (b)
-construct the `'$gen_call'` envelope manually. Extending the
-responder to be reachable via `spawn_request` (so modern
-`rpc:call`/`erpc:call` clients see the same values) is an
-Open question in this scope doc, deferred until a consumer
-needs that reachability.
+delegates to `erpc:call` (`rpc.erl:492-493`), which uses
+`spawn_request` rather than rex; that path does **not** reach
+this responder. A peer that wants to invoke the responder
+must either (a) issue a direct `gen_server:call` against rex
+with a `{call, ...}` request as shown above, or (b) use
+`rpc:block_call(OurNode, M, F, A)`, which sends the
+`{block_call, M, F, A, GL}` request to rex via the same
+`gen_server:call` path (`rpc.erl:531-535, 565-575`; rex's
+`handle_call({block_call, ...}, ...)` clause at
+`rpc.erl:201`). Today `dispatch_rex` recognises only the
+`{call, ...}` shape; `{block_call, ...}` is silently dropped.
+Extending coverage to `block_call` is a small change (one
+extra atom-match in `try_decode_rpc_call`); extending the
+responder to be reachable via `spawn_request` so modern
+`rpc:call`/`erpc:call` clients see the same values is a real
+chunk (see Open question 18). Both are deferred until a
+consumer surfaces who needs the broader reachability.
 
 The shape contract:
 
@@ -1825,10 +1835,14 @@ deferred for concrete engineering reasons.
   assigns a name, and the resulting name must be threaded
   through outbound encoding (every `Pid` / `Ref` we emit
   carries the assigned name once assigned). The
-  request-side flag is at `dist_util.erl:148-149` and the
-  reply lives in `dist_util.erl`'s `recv_status_reply`
-  path. Adds non-trivial state-machine complexity to the
-  acceptor without an articulated workload at v0.1.
+  initiator-side flag is set in `dist_util.erl`'s `send_name`
+  path (the nameless caller sends host-only with
+  `Creation = 0`, `dist_util.erl:439-447, 692-704`); the
+  responder generates the assigned name via
+  `net_kernel.erl:1705-1717` and returns `snamed:` status
+  recognised in `recv_status` (`dist_util.erl:1041-1050`).
+  Adds non-trivial state-machine complexity to the acceptor
+  without an articulated workload at v0.1.
 - **Inbound `DOP_ALIAS_SEND` / `DOP_ALTACT_SIG_SEND`.**
   *Tool-builder test:* a peer using `erlang:alias/1` to
   hand us a route that survives a monitor timeout, or
@@ -2136,128 +2150,143 @@ The node spawns no threads internally. No async, no `tokio` /
 These are deferred design decisions, each with a concrete
 trigger for revisiting.
 
-1. **Full global participation.** Deferred. Trigger: a
-   consumer surfaces who needs globally resolvable names or
-   participation in cross-cluster name resolution. The sibling
-   crate is `rizer-node-global-full`; not earned at v0.1.
-2. **Push subscription for `NodeEvent` stream.** Today
-   `NodeEvent`s drain through `poll`; a consumer that wants a
-   callback-shaped or channel-shaped event source builds it
-   on top. Trigger: a consumer surfaces a use case where the
-   poll model is awkward (typical candidate: a long-running
-   observability agent that wants events in a background
-   thread).
-3. **Multiple `Node` instances in one process.** Each `Node`
-   owns its own `TcpListener`, so running multiple in one
-   process works mechanically. EPMD registration uses the
-   node name as the key, so the consumer would need distinct
-   node names per `Node`. Not in v0.1's exercised shape;
-   verify if a consumer surfaces.
-4. **`SpawnHandler` concurrency semantics.** Resolved per
-   ADR 0023. `SpawnHandler::handle` returns
-   `SpawnDecision::{ Reply, Defer }`; the Defer arm transfers
-   reply responsibility to the consumer via a `Send + Sync`
-   `SpawnRequestHandle`, and `NodeReplyHandle::reply_spawn_request`
-   enqueues the deferred reply from any thread. rizer-node owns
-   no executor. `SystemMessageHandler` and `GlobalHandler` stay
-   synchronous (the `sys:` timeout and the `global` phase-
-   sequencing rule them out, respectively); the same handle
-   pattern extends to them if a consumer ever surfaces a real
-   need. Configurable `spawn_defer_timeout` is the one
-   sub-question still open -- left to v0.2 per ADR 0023's
-   "open implementation question" until a consumer surfaces a
-   real handle-leak case.
-5. **Exposing the dist controller pid.** Mode C peers expect
-   a registered pid for the controller; we synthesise one
-   internally and the consumer cannot see it. A future
-   `Node::dist_controller_pid()` getter would help
-   introspection. Earned when a consumer surfaces who needs
-   to reason about the controller pid (typical candidate: a
-   forensic probe correlating peer-side `process_info`
-   against our identity).
-6. **Simultaneous outbound + inbound connect to the same
-   peer.** OTP's `mark_pending` resolves this via the
-   `ok_simultaneous` semantics
-   (`dist_util.erl:224-366`). v0.1 lets the second arrival
-   displace the first; the integration test verifies the
-   resulting shape matches what an OTP peer would tolerate.
-   Trigger: a consumer surfaces a workload where the
-   resolution rule matters (a fan-out connecting to many
-   peers that may also be dialing us simultaneously).
-7. **`MailboxConfig` per `subscribe`.** Resolved.
-   `MailboxOverflowPolicy` plus `subscribe_with_policy`
-   covers per-pid configurability; `NodeConfig::mailbox_overflow_default`
-   covers the node-wide default.
-8. **Overflow policy diagnostics.** Resolved.
-   `MailboxBackpressureEngaged` / `MailboxBackpressureReleased`
-   identify the affected peer and high-water pid;
-   `SubscriptionKilled` identifies the killed pid and the
-   reason. Per-peer drop counters were a side effect of the
-   drop-oldest design; the corrected design does not drop
-   silently, so drop-count diagnostics have no analogue.
-9. **Creation collision on restart.** When a rizer-node
-   starts with a fresh `creation` value, peers with stale
-   references to a *previous* rizer-node at the same name
-   may still hold pids / refs encoded with the prior
-   creation. OTP nodes solve this by having EPMD assign a
-   new `creation` on each `ALIVE2_REQ` registration; we
-   accept EPMD's assignment verbatim and trust the operator
-   not to manually pre-seed colliding values. The
-   alternative -- detecting and refusing
-   creation-matches-old-references on inbound messages --
-   requires tracking historical creations the consumer
-   never told us about. Trigger for revisiting: a consumer
-   surfaces who restarts a rizer-node frequently enough
-   that peer-side stale references become a measurable
-   nuisance.
-10. **Dynamic node names (`DFLAG_NAME_ME`).** Deferred. The
-    peer asks for a dynamic name during the handshake; we
-    do not. Trigger: a consumer surfaces who wants their
-    rizer-node to be ephemeral with peer-assigned identity.
-11. **Strict-init_connect_ack peers.** `HonestStub`
-    short-circuits the global protocol by sending
-    `in_sync` immediately, skipping the
-    `init_connect_ack` echo. The OTP source treats the ack
-    as informational -- the peer's `handle_info` clause
-    only logs misalignment and restarts; it does not gate
-    `in_sync` recognition on a prior ack. A strict peer
-    implementation could still gate; if one surfaces,
-    `HonestStub` grows an "echo the ack then send in_sync"
-    variant.
-12. **`DOP_ALIAS_SEND` receive path.** Deferred to the same
-    trigger as alias creation (Deferred section); receive-
-    side alone is straightforward but pointless without a
-    way to advertise an alias to a peer. v0.1 emits the
-    opcode (for `reply_gen_call`) but does not decode it.
-13. **Companion-mediated outbound monitoring.** A consumer
-    wanting *peer-side* `nodes()` / `monitor_nodes` views
-    can deploy a small process via the companion library
-    (Open question in `rizer_companion`'s scope doc 4):
-    the peer-side process subscribes locally and forwards
-    events to a rizer-node mailbox. v0.1 leaves this as a
-    consumer composition rather than a built-in feature;
-    the trigger is a consumer who would build the same
-    composition more than once.
-14. **`reply_gen_call` alias-path delivery bug. RESOLVED.**
-    The bug was in `rizer-symbols::Ref::new`: it stripped
-    trailing zero ids before storing. OTP 64-bit allocates
-    **5-word** alias-pid-refs (`ERTS_PID_REF_NUMBERS =
-    ERTS_REF_NUMBERS + 2 = 5`, per `erl_term.h:775`), where
-    `refn[3]` and `refn[4]` together encode the alias-owner
-    pid as a 64-bit value. When the owner pid is small,
-    `refn[4]` is often zero. The wire arrives with 5 ids; our
-    decoder reads 5; then `Ref::new` strips the trailing zero
-    to give a 4-id `Ref`. We re-encode as 4 ids on the
-    outbound reply. OTP's `erts_pid_ref_lookup` rejects with
-    `am_undefined` when `len != ERTS_PID_REF_NUMBERS` (5);
-    the message gets dropped silently at
-    `erl_proc_sig_queue.c:2329`. Fix: stop stripping trailing
-    zeros in `Ref::new`; preserve `ids.len()` exactly.
+1. **Full global participation.** Deferred. The five-phase
+   protocol (`init_connect`, `init_connect_ack`, distributed
+   lock on `?GLOBAL_LOCK`, `exchange` + per-conflict
+   resolver, `in_sync`; see `lib/kernel/src/global.erl`
+   lines 937-953, 1163-1324) plus a per-peer locker process
+   (`global.erl:144`) plus transitive `sync_others` pinging
+   (`global.erl:1940`) adds substantial machinery -- a
+   distributed name table, a distributed lock manager,
+   conflict-resolver dispatch, and outbound connect to
+   nodes the consumer never named. The sibling crate
+   `rizer-node-global-full` would implement these behind a
+   new `GlobalStrategy::FullParticipant` variant; rizer-node
+   core stays unchanged. Trigger: a consumer surfaces who
+   needs `global:register_name` resolution across a
+   partition that includes our node.
 
-    `inbound_gen_call_decode_and_reply` now passes against
-    real OTP. The Mref legacy path remains untested at
-    realotp tier (peers default to alias mode on OTP 24+).
-15. **`MailboxOverflowPolicy` stress validation.** The
+2. **Push subscription for `NodeEvent` stream.** Today
+   `NodeEvent`s drain through `poll`; a consumer that wants
+   a callback-shaped or channel-shaped event source builds
+   it on top. Trigger: a consumer surfaces a use case where
+   the poll model is awkward (typical candidate: a
+   long-running observability agent that wants events in a
+   background thread).
+
+3. **Multiple `Node` instances in one process.** Each
+   `Node` owns its own `TcpListener` and its own EPMD
+   `ALIVE2_REQ` registration; EPMD keys solely on `symname`
+   (`erts/epmd/src/epmd_srv.c:1407-1412`), so distinct node
+   names register independently. The handshake carries
+   `this_node` per-connection (`dist_util.erl:318`); peers
+   see two unrelated nodes that happen to share an IP and
+   apply no host-level uniqueness check. Not in v0.1's
+   exercised shape; verify if a consumer surfaces (typical
+   candidate: a fan-out forensic tool running one
+   rizer-node per analysed cluster from a single OS
+   process).
+
+4. **Exposing the dist controller handle for diagnostics.**
+   OTP's controller is a `port() | pid()`
+   (`erts/preloaded/src/erlang.erl:6073-6089`);
+   `inet_tcp_dist` uses the TCP port
+   (`inet_tcp_dist.erl:123` + `dist_util.erl:573-588`),
+   which is not addressable from the peer side -- a peer
+   cannot `process_info(Port, ...)` on a remote port and
+   `monitor(process, Port)` only works on local ports. Our
+   synthesised controller similarly has no peer-side
+   analog; a `Node::dist_controller_handle(peer)` accessor
+   would only be an our-side introspection aid. Trigger: a
+   consumer surfaces who needs to correlate connection-
+   lifecycle events against an internal handle (typical:
+   a forensic probe logging per-connection state).
+
+5. **Simultaneous outbound + inbound connect tiebreak.**
+   v0.1 is **strictly wrong** against strict peers. OTP's
+   tiebreak is lexicographic on node-name atom
+   (`net_kernel.erl:1500-1542`): on the receiver of an
+   `accept_pending` request with an existing pending
+   connection, line 1511's `MyNode > Node` rejects the
+   inbound with `nok_pending` (translated to wire `nok` by
+   `dist_util.erl:341`); otherwise the inbound displaces
+   the existing pending owner (`net_kernel.erl:1525`,
+   `exit(OldOwner, remarked)`) and replies `ok_pending`,
+   which `dist_util.erl:336` translates to wire
+   `ok_simultaneous`. v0.1's "second arrival displaces
+   first" sends the wrong status for the
+   greater-than-peer case and never emits `ok_simultaneous`
+   for the displaces-pending case; the outbound `recv_status`
+   path (`dist_util.erl:1080`) does not currently recognise
+   `ok_simultaneous`. Promoted to a concrete chunk in
+   `docs/process/plan.md` (touches rizer-erldist + rizer-
+   erldist-blocking + rizer-node).
+
+6. **Creation collision on restart.** EPMD assigns
+   creation per `ALIVE2_REQ`: `epmd_srv.c:738-746` returns
+   `cr_counter`, monotonically bumped on slot reuse
+   (`bump_creation`, lines 733-736, floor 4); new slots
+   seed from `current_time(g)` (line 1475). Stale peer refs
+   encoded with a previous creation are silently rejected
+   by `erts_pid_ref_lookup` (returns `am_undefined`); send
+   and monitor operations drop without observable error on
+   either side. Collision requires EPMD restart plus
+   same-second registration plus a peer holding a stale
+   ref -- pathological without operator intent. Trigger
+   for revisiting: a consumer surfaces who restarts a
+   rizer-node frequently enough that the silent-drop shape
+   becomes a measurable nuisance.
+
+7. **Dynamic node names (`DFLAG_NAME_ME`).** Initiator-only
+   feature. A nameless node sends just its host
+   (`dist_util.erl:439-447, 692-704`, `send_name` with
+   `Creation = 0`); the named peer generates
+   `<rand36>@host` plus a fresh creation
+   (`net_kernel.erl:1705-1717`) and replies with wire
+   status `snamed:` (`dist_util.erl:1041-1050`). The use
+   case is ephemeral clients (escript, `erl -name
+   undefined`); rizer-node is the *peer-side* surface
+   where stable identity is the point. A NAME_ME variant
+   would belong in the client-only path
+   (`rizer-erldist-blocking::connect`), not in rizer-node.
+   Trigger: a consumer surfaces who wants client-only
+   NAME_ME *and* finds the existing
+   `rizer-erldist-blocking` surface insufficient -- in
+   which case the work lands there, not here.
+
+8. **`DOP_ALIAS_SEND` receive path.** An alias-ref resolves
+   to the pid that minted it
+   (`erts/preloaded/src/erlang.erl:2128-2207`); a peer
+   cannot send to our pid via `DOP_ALIAS_SEND` unless we
+   previously exported an alias-ref pointing at that pid
+   (`gen.erl:252-265` is the canonical mint -- caller-side
+   of `gen_server:call`). v0.1 emits the opcode (callee-
+   side `reply_gen_call`) but does not mint outbound
+   aliases, so no inbound `DOP_ALIAS_SEND` carrier exists
+   in the exercised shape. Inbound decode is straightforward
+   (~20 lines mirroring the outbound encode); the trigger
+   is the same as outbound alias creation -- a consumer
+   surfaces who issues outbound `gen_server:call`-style
+   requests to peers and needs the reply path back.
+
+9. **Companion-mediated outbound monitoring.**
+   `net_kernel:monitor_nodes`
+   (`lib/kernel/src/net_kernel.erl:468-511`) is per-local-
+   process via `process_flag(monitor_nodes, true)`; OTP has
+   no primitive that publishes `nodes()` to a remote pid,
+   and every in-tree consumer
+   (`net_adm:world` at `lib/kernel/src/net_adm.erl:198-224`)
+   composes locally. A Mode-B rizer-node that wants
+   peer-side nodes-view deploys a ~5-line companion
+   process (`spawn` + `monitor_nodes(true)` + forward-to-
+   rizer-mailbox loop) via the `rizer_companion` library.
+   v0.1 leaves this as a consumer composition; trigger to
+   absorb into rizer-node is a consumer who would build
+   the same shape more than once or wants the companion
+   lifecycle managed atomically with the rizer-node
+   lifecycle.
+
+10. **`MailboxOverflowPolicy` stress validation.** The
     chunk-3 unit tests cover the policy mechanics
     (Unbounded enqueue, Backpressure engaged/released
     multi-mailbox semantics, KillSubscription dead-letter
@@ -2273,41 +2302,41 @@ trigger for revisiting.
     policies and would benefit from the validated
     behaviour against a real BEAM peer. Add a focused
     realotp test in `rizer-node/tests/realotp.rs` then.
-17. **Outbound `SendTarget::RemoteName` on inbound connections.**
-    The working `outbound_send_to_remote_name` realotp test
-    uses `node.connect(&fixture_peer)` (rizer-node initiates
-    the dist connection) and the REG_SEND arrives at the
-    fixture's named process. When the same `SendTarget::RemoteName`
-    is used while the connection was initiated by the peer
-    (fixture dials rizer-node via `net_kernel:connect_node`),
-    the REG_SEND apparently doesn't reach the named process on
-    the fixture (the process_info responder test was rewritten
-    to pass the pid as a spawn arg rather than via `node.send`
-    for this reason). Could be a connection-direction asymmetry
-    in `peer_registry` bookkeeping, a from-pid sourcing issue
-    (`peek_or_synthetic_pid` may produce a pid the peer cannot
-    address), or a test-side race -- not yet diagnosed. Trigger
-    to investigate: a consumer-style test or real consumer
-    that needs outbound REG_SEND over a peer-initiated
-    connection.
 
-18. **`process_info` responder reachable via spawn_request.**
-    Today the responder is wired behind the `'$gen_call'` to
-    rex path (`dispatch_rex`); modern OTP `rpc:call` /
-    `erpc:call` route through `spawn_request` and never reach
-    it. The peer-side ergonomic verb is `rpc:call`, so today
-    a consumer who wants the documented `process_info` values
-    has to fall back to constructing a `gen_server:call`
-    against rex directly. Closing this gap means routing the
-    spawn_request through a small built-in
-    `erlang:process_info` recognizer before handing off to the
-    user-installed `SpawnHandler`, replying via the spawn
-    machinery rather than a `gen_call` envelope. Deferred
-    until a consumer surfaces who needs modern-`rpc:call`
-    reachability; the `gen_server:call` against rex path is
-    covered today, so the responder is not a phantom.
+11. **`process_info` responder reachable via
+    `spawn_request`.** Today the responder is wired behind
+    the `'$gen_call'` to rex path (`dispatch_rex`); modern
+    OTP `rpc:call` / `erpc:call` route through
+    `spawn_request` and never reach it. **The framing in
+    earlier drafts of this entry was wrong about the wire
+    mechanism.** `erpc:call` uses `[{reply, error_only},
+    monitor]` (`lib/kernel/src/erpc.erl:297-323`) and reads
+    the value out of the monitor `'DOWN'` reason, not a
+    value-bearing `spawn_reply`. `erpc:execute_call`
+    (`erpc.erl:1260-1277`) wraps the result as
+    `{Ref, return, Value}` (or `{Ref, throw|exit|error,
+    Reason[, Stack]}`) where `Ref` is the *caller-supplied*
+    ref carried in the args list (`erpc.erl:304-305`), and
+    exits with that tuple as its reason; `result(down,
+    ...)` (`erpc.erl:1373-1380`) unwraps the DOWN reason.
+    Closing the gap therefore requires: (a) recognising
+    `erpc:execute_call`-shaped spawn_requests, (b)
+    synthesising a short-lived local pid, (c) replying
+    `SPAWN_REPLY` success (op 31) to satisfy the monitor
+    request, then (d) emitting a `MONITOR_P_EXIT` signal
+    (op 21) from that synthesised pid with reason
+    `{CallerRef, return, build_process_info_reply(...)}`.
+    The hook crosses into the monitor / link signal layer;
+    it is heavier than a small wire-recognizer. Generalises
+    to other commonly-rpc-called BIFs (`erlang:whereis`,
+    `erlang:registered`, `erlang:system_info`, etc.) once
+    the recogniser table exists. Deferred until a consumer
+    surfaces who needs modern-`rpc:call` reachability; the
+    `gen_server:call` against rex path
+    (and `rpc:block_call`, see *`process_info` responder
+    semantics* above) cover the deliberate path today.
 
-19. **`#[doc(hidden)] pub` test-seam policy.** Four seams
+12. **`#[doc(hidden)] pub` test-seam policy.** Four seams
     exist in the v0.1 surface: `Node::start_no_epmd`,
     `Node::connect_at_addr`, `pub mod identity`,
     `pub mod names`, plus `ProcessRegistry::
@@ -2372,6 +2401,22 @@ are tempting:
   that wants to inject domain-specific behaviour. The default
   picks the option that *looks* most like a real-but-empty
   node from the peer's perspective.
+- **`HonestStub` skips `init_connect_ack`.** Verified safe
+  against OTP 28. `global.erl:1597-1612` treats
+  `init_connect_ack` as informational -- tag check on receive,
+  restart on mismatch, with no "ack-received" bit recorded in
+  state; `handle_cast({in_sync, ...})` at
+  `global.erl:1293-1308` references no prior ack. The
+  comment block at `global.erl:924-931` is explicit:
+  "The init_connect_ack messages are only there to confirm"
+  alignment; lockers begin work as soon as `init_connect` is
+  exchanged. Sending `in_sync` immediately is wire-correct
+  against every OTP version that ships `global.erl`. A
+  hypothetical non-OTP global-protocol implementation could
+  gate `in_sync` on a prior ack; if one ever surfaces,
+  `HonestStub` grows an "echo the ack then send `in_sync`"
+  variant. Not Open-Q-tracked; the unblock condition is too
+  hypothetical.
 - **Poll-driven, no internal threads.** Matches the rest of
   the blocking foundation. A thread-per-peer shape inside the
   node would force a threading choice on every consumer plus
@@ -2500,7 +2545,7 @@ special-case us. The end-to-end flow:
    the wire this becomes a `DOP_REG_SEND` envelope with `To =
    my_service` (atom), `Msg = {'$gen_call', {FromPid, Tag},
    Request}`. The `Tag` shape is `[alias | Mref]` (remote
-   path) per `gen.erl:240-282`.
+   path) per `gen.erl:231-281`.
 5. rizer-node routes the message to `pid`'s mailbox; the
    consumer's `mailbox.recv()` returns
    `MailboxEvent::Message(term)` where `term` is the

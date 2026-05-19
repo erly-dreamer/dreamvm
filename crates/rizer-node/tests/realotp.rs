@@ -1463,3 +1463,87 @@ fn trap_exit_delivers_exit_event() {
 
     panic!("timed out waiting for MailboxEvent::Exit(whatever) from linked fixture process");
 }
+
+/// Outbound REG_SEND over an INBOUND (peer-initiated) dist connection.
+///
+/// Diagnostic for `docs/crates/rizer-node.md` Open Q 17: during the
+/// `process_info_responder_supported_key` rewrite, a hypothesis emerged
+/// that `SendTarget::RemoteName` over an inbound connection might drop
+/// messages silently (where the same call over an outbound connection
+/// works -- see `outbound_reg_send_delivers_to_otp`).
+///
+/// The fixture starts a sentinel registered as `outbound_inbound_target`
+/// that, on receipt of any message, spawns a second process registered
+/// as `outbound_inbound_got`. The test then has OTP dial rizer-node
+/// (inbound), waits for `PeerConnected { Inbound }`, fires a
+/// `SendTarget::RemoteName` from rizer-node to the sentinel, and polls
+/// for `outbound_inbound_got` to appear.
+#[test]
+fn outbound_reg_send_over_inbound_connection() {
+    if !epmd_available() || !erl_available() {
+        return;
+    }
+    let _lock = TEST_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    let target_sentinel = "outbound_inbound_target";
+    let got_sentinel = "outbound_inbound_got";
+    let eval = format!(
+        "spawn(fun() -> \
+             register('{target_sentinel}', self()), \
+             receive _Msg -> \
+                 spawn(fun() -> \
+                     register('{got_sentinel}', self()), \
+                     timer:sleep(infinity) \
+                 end) \
+             end, \
+             timer:sleep(infinity) \
+         end), \
+         timer:sleep(infinity)."
+    );
+
+    let fixture = match OtpFixture::start(&OtpNodeSpec::new("nodetest_inbsend").eval(eval)) {
+        Some(f) => f,
+        None => return,
+    };
+
+    assert!(
+        fixture.wait_for_registered_name(target_sentinel, Duration::from_secs(10)),
+        "inbound-test sentinel `{target_sentinel}` never registered on fixture",
+    );
+
+    let our_short = "rizer_inbsend";
+    let our_name = node_name(&format!("{our_short}@127.0.0.1"));
+    let config = node_config_for_fixture(our_short, &fixture, NodeMode::Visible);
+    let mut node = Node::start(config).expect("Node::start failed");
+
+    // Have OTP dial rizer-node (inbound) instead of `node.connect(...)`.
+    let (mut conn, mut rpc) = connect_to_fixture(&fixture, "nodetest_inbsend_connector");
+    trigger_otp_connect_to_node_async(&mut conn, &mut rpc, &our_name)
+        .expect("net_kernel:connect_node RPC failed");
+
+    let deadline = Instant::now() + TIMEOUT;
+    let connected = wait_for_inbound_peer(&mut node, deadline);
+    assert!(connected, "timed out waiting for inbound PeerConnected");
+    drain_node(&mut node, Duration::from_millis(300));
+
+    // Now do the actual probe: REG_SEND from rizer-node over the inbound
+    // connection to the fixture-registered sentinel.
+    let fixture_peer = fixture.peer_node_name();
+    let target = SendTarget::RemoteName {
+        node: fixture_peer.clone(),
+        name: atom(target_sentinel),
+    };
+    let msg = Term::Atom(atom("rizer_node_inbound_probe"));
+    node.send(target, msg).expect("node.send failed");
+
+    // Drain so the send is flushed to the TCP layer.
+    drain_node(&mut node, Duration::from_millis(300));
+
+    assert!(
+        fixture.wait_for_registered_name(got_sentinel, Duration::from_secs(10)),
+        "fixture sentinel did not register `{got_sentinel}` -- message was \
+         not delivered over inbound connection",
+    );
+
+    node.shutdown().ok();
+}

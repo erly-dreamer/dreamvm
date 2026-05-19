@@ -34,23 +34,79 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Realotp fixture-with-observation sibling flakes.** The
-post-Wave-4 mailbox_exit fix surfaced two sibling tests with
-the same shape (`link_across_nodes_delivers_exit`,
-`trap_exit_delivers_exit_event`) that flake under
-workspace-parallel load with the same root cause: cpu
-starvation stretching the fixture eval / sentinel registration
-/ kill-detection path past a per-attempt budget. The proven
-fix is the `try_with_retry` wrapper that the mailbox_exit
-test now carries. The right unit of work here is a small
-test-infra refactor: factor the "set up fixture + observe X"
-shape into a single retry-wrapping helper that all three (and
-future) fixture-with-observation tests can adopt, rather than
-copy-pasting the wrapper across each call site. Trigger: any
-follow-on chunk that touches these tests; otherwise picked up
-before Wave 5 promotion.
+**Pre-Wave-5 cleanup chunk.** A cluster of focused work that
+should land before `rizer-cover-live`. Each item is small and
+independent; sequence in whatever order works:
+
+- **Simultaneous-connect tiebreak fix.** v0.1 is strictly
+  wrong against strict peers: OTP's tiebreak is lexicographic
+  on node-name atom (`net_kernel.erl:1500-1542`); on the
+  receiver of `accept_pending` with an existing pending
+  connection, `MyNode > Node` rejects the inbound with
+  `nok_pending` -- otherwise the inbound displaces the
+  pending owner and replies `ok_pending` (wire
+  `ok_simultaneous` per `dist_util.erl:336`). v0.1's "second
+  arrival displaces first" gets the displaces-pending case
+  half-right (does displace) but emits the wrong wire status
+  and never recognises `ok_simultaneous` on outbound. Touches
+  rizer-erldist + rizer-erldist-blocking + rizer-node;
+  closes Open Q 5 in `rizer-node.md`.
+- **`rpc:block_call` reachability on `dispatch_rex`.**
+  `try_decode_rpc_call` in rizer-node matches only the
+  `{call, M, F, A, GL}` shape; `rpc:block_call/5` sends
+  `{block_call, M, F, A, GL}` via the same `gen_server:call`
+  to rex (`rpc.erl:201, 531-535, 565-575`) and is silently
+  dropped today. One extra atom-match in the decoder; one
+  realotp test exercising the path; doc the reachability in
+  the responder section.
+- **Wishlist follow-up cleanups (1-4 from *Up next*).**
+  Realotp tests for the destructive verbs in `rizer-sys-live`
+  + `rizer-supervisor-live`; chained-`compile_and_load`
+  self-test in `rizer-otp-harness`; `rizer-eprof-live` ->
+  `rizer-file` dep migration (deletes a duplicate
+  `file:read_file/1` decoder); `LocalCaller` construction
+  alignment in `OtpFixture::compile_and_load`. Each is one
+  file's worth of churn; bundle or sequence as suits.
+- **Sibling-flake `try_with_retry` adoption (opportunistic).**
+  Per the design-note finding, no new helper -- use
+  `try_with_retry` directly. Wrap
+  `link_across_nodes_delivers_exit` and
+  `trap_exit_delivers_exit_event` (rizer-node) and any
+  flaking tests in `rizer-trace-live` when the next flake
+  signature confirms parallel-load timing, not a real bug.
+  Stewardship-doc paragraph in
+  `docs/stewardship/test-discipline.md` captures the
+  pattern.
+
+After this chunk: Wave 5 (`rizer-cover-live`).
 
 ## Last completed
+
+**rizer-node Open Q research + synthesis pass.** Walked the
+nineteen Open Qs in `rizer-node.md` against OTP 28 source.
+Pruned six resolved entries (Q4 SpawnHandler, Q7 MailboxConfig,
+Q8 overflow diagnostics, Q11 strict init_connect_ack moved to
+*Notes on design choices* with the verifying OTP cites, Q14
+alias-reply bug whose bit-pattern detail lives in
+`docs/upstream-footguns.md`, Q17 RemoteName-over-inbound which
+turned out not to be a bug -- regression test
+`outbound_reg_send_over_inbound_connection` shipped). Q5
+**rewritten from scratch**: the premise "expose the dist
+controller pid" was wrong -- OTP's controller is a `port()`,
+not a pid, not addressable from the peer side. Q6 (simultaneous
+connect) discovered to be a **real bug** rather than just an
+Open Q -- promoted to *Now* as a concrete chunk. Q18
+(`process_info` via `spawn_request`) sharpened: the previous
+framing of "small built-in pre-recognizer + reply via spawn
+machinery" was wrong about the wire mechanism -- `erpc:call`
+reads the value out of a monitor `DOWN` reason via
+`{Ref, return, Value}`, not a value-bearing `spawn_reply`, so
+the hook crosses into the monitor / link signal layer. Other
+Qs (Q1, Q3, Q9, Q10, Q12, Q13) tightened with concrete OTP
+cites and engineering-bounded triggers. One scope-doc
+correction landed alongside: the `process_info` responder
+reachability caveat now covers `rpc:block_call` too (still
+silently dropped today; promoted to *Now*).
 
 **Realotp test residuals (post-Wave-4 cleanups).** Both
 post-Wave-4 audit follow-ups closed:
@@ -143,32 +199,34 @@ Waves 1-4 done. Remaining capstone is `rizer-cover-live` plus
 the wishlist-sweep follow-ups that benefit from rizer-node now
 existing as a consumer.
 
-**Wishlist-sweep follow-ups.** Surfaced during the wishlist sweep:
+**Deferred wishlist-sweep follow-ups.** Trivially-actionable
+items (sys/supervisor destructive realotp tests, chained
+`compile_and_load` self-test, eprof-live -> rizer-file dep
+migration, `LocalCaller` alignment in
+`OtpFixture::compile_and_load`) are bundled into the
+pre-Wave-5 cleanup chunk in *Now*. Two items remain genuinely
+deferred:
 
-- Realotp tests for the destructive verbs in `rizer-sys-live`
-  and `rizer-supervisor-live`. Unit-test coverage shipped; the
-  real-BEAM round trip didn't.
-- Chained-`compile_and_load` self-test in `rizer-otp-harness`.
-  Would have caught the fresh-connection NodeDown race in the
-  `compile_and_load` commit rather than in the rizer-code
-  review-fix.
-- `rizer-eprof-live` migration to depend on `rizer-file`.
-  Deletes the duplicate `file:read_file/1` decoder buried in
-  eprof-live's client.
-- `LocalCaller` construction alignment in
-  `OtpFixture::compile_and_load` (the helper uses the older
-  `try_from_raw` path; other `-live` crates use the newer
-  `try_from` per ADR 0022).
-- Anchor-backed safe-destructive-verb wrapper. The destructive
-  verbs (`suspend`, `terminate_child`, `purge`) have no
-  built-in dead-man's-switch -- if the caller dies the peer
-  stays in the half-mutated state. The `rizer-anchor`
+- **Anchor-backed safe-destructive-verb wrapper.** The
+  destructive verbs (`suspend`, `terminate_child`, `purge`)
+  have no built-in dead-man's-switch -- if the caller dies
+  the peer stays in the half-mutated state. The `rizer-anchor`
   linked-anchor pattern is the missing piece; candidate scope
   on `rizer-anchor` or as a sibling crate.
-- `supervisor:start_child/2` -- the one un-shipped supervisor
-  mutating verb. Trigger: typed `ChildSpec` decoding earns its
-  place (a consumer profile that pattern-matches spec fields
-  rather than passing raw `Term`).
+- **`supervisor:start_child/2`.** The one un-shipped
+  supervisor mutating verb. Trigger: typed `ChildSpec`
+  decoding earns its place (a consumer profile that
+  pattern-matches spec fields rather than passing raw `Term`).
+
+**Eprof / fprof `#[ignore]` reverification.** The diagnostic
+comments on the eprof / fprof realotp ignores
+(`crates/rizer-eprof-live/tests/realotp.rs:232`,
+`crates/rizer-fprof-live/tests/realotp.rs:64,97,128`) name
+specific OTP mechanics ("`io:format` dual-write to default
+group_leader blocking on `user_drv` on `-noshell` nodes").
+The process_info case showed how a confident `#[ignore]`
+comment can be load-bearing-wrong. Reverify against OTP 28
+before 1.0; small soak chunk.
 
 **Wave 5: Live-coverage capstone.** `rizer-cover-live` composes
 all prior waves: existing `rizer-cover` codec plus `rizer-rpc`

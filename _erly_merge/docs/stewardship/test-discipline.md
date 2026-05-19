@@ -334,6 +334,27 @@ test's first real call is no longer its first call on the wire. New
 call like `erlang:node/0`) so realotp tests have a clean sentinel
 candidate without needing to invent one from the crate's main surface.
 
+Tests that compose `OtpFixture` setup with mailbox or
+`DistConnection` observation -- the rizer-node and rizer-trace-live
+realotp shape, not the `-live` shape -- can flake under
+workspace-parallel load at any stage of the setup (sentinel
+registration, RPC, link, observation poll). When the failure
+signature is intermittent and non-localised -- different failure
+point on each run, passes in isolation -- wrap the entire
+setup-and-observe sequence in `rizer_otp_harness::try_with_retry`
+with a retry-any-error classifier and a small attempt cap (3
+is the documented baseline). The closure owns the fixture by
+value, so each retry gets a fresh `OtpFixture` and a fresh
+`Node`. **Do not wrap pre-emptively.** A wrapped test hides a
+deterministic bug as an N-retry timeout; only wrap once the
+parallel-load flake signature is confirmed. The canonical
+example is `mailbox_exit_noconnection_on_fixture_kill` in
+`crates/rizer-node/tests/realotp.rs`. No dedicated helper
+exists for this shape -- `try_with_retry` with a
+retry-any-error closure is short enough that a wrapper would
+hide the decision (which classifier? why?) without saving
+meaningful lines.
+
 **Removing an `#[ignore]` is the moment to treat the test as
 new code.** A gate that names a specific reason ("intermittent
 NodeDown") often hides other reasons that were silently true while
