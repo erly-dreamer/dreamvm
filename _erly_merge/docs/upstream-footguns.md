@@ -419,6 +419,128 @@ lives in our code (or "N/A: documented only").
 
 ---
 
+## OTP behaviour and supervision semantics
+
+### `sys:get_status/1`'s `Module` field is the behaviour, not the callback
+
+- **Audit:** are you decoding `{status, Pid, {module, Module}, [SItem]}`
+  from `sys:get_status/1` and treating `Module` as the user's callback
+  module name (e.g. `my_app_worker`)? Are your constructed-input tests
+  putting the callback name there, hiding the fact that real OTP
+  doesn't?
+- **What bit us:** the OTP spec at `lib/stdlib/src/sys.erl:299` says
+  `Status :: {status, Pid, {module, Module :: module()}, [SItem]}`
+  where `Module` is the second argument to `sys:handle_system_msg/6`.
+  The behaviour modules (`gen_server`, `gen_statem`, `gen_event`,
+  `supervisor`) all call `handle_system_msg` with their *own* module
+  name. A `gen_server` started from `my_app_worker` reports
+  `module = gen_server`, not `my_app_worker`. The callback module
+  shows up inside `Misc` after `format_status/2` runs, when the
+  callback exports it. `rizer-sys`'s `SysStatus.module` rustdoc and
+  scope doc both said "the callback module atom" for ages -- the
+  constructed-input tests author-chose the value (e.g. `atom("mod")`),
+  matching the decoder's expectation circularly; the realotp test
+  loaded a real `gen_server` callback and immediately surfaced the
+  divergence.
+- **Mitigation:** `crates/rizer-sys/src/types.rs` `SysStatus.module`
+  rustdoc and `docs/crates/rizer-sys.md` *Notes on design choices*
+  now name the behaviour set explicitly with the spec cite. The
+  realotp test in `crates/rizer-sys-live/tests/realotp.rs`
+  (`sys_live_suspend_resume_against_real_otp`) loads a real callback
+  module and asserts on the actual `module` value -- locks the
+  understanding in. Future codecs that wrap a behaviour-introspection
+  BIF should run a similar realotp validation pass over the decoded
+  fields before declaring the codec's claims correct.
+- **Filed upstream?** No -- the OTP behaviour is correct; the docs are
+  clear if you read the spec. The footgun is for tool builders who
+  read the field name (`module`) and assume "callback module."
+
+### Supervisors trap exits; gen_servers don't
+
+- **Audit:** building a test fixture that spawns a supervisor via
+  `proc_lib:spawn_link` / `erlang:spawn_link` (or any pattern where
+  a temporary parent process calls `supervisor:start_link`)? Is the
+  parent staying alive after `start_link` returns, or does it
+  immediately exit `normal`?
+- **What bit us:** building a realotp test for the destructive
+  supervisor verbs, the natural pattern is "spawn a process, have it
+  call `supervisor:start_link`, return." That works for `gen_server`
+  fixtures -- the gen_server doesn't trap exits, so the parent
+  exiting normal doesn't propagate. It silently fails for
+  supervisors: `supervisor:start_link` links the supervisor to the
+  caller, supervisors trap exits, and a `{'EXIT', Parent, normal}`
+  message triggers shutdown. The supervisor registers (so a
+  `register/2` query confirms it exists) and then immediately shuts
+  down when the spawn'd parent returns. The race window is small
+  enough that some queries land on the live supervisor and some on
+  the corpse.
+- **Mitigation:** test fixtures that spawn a supervisor must keep
+  the parent alive after `start_link` returns. The
+  `start_and_block` pattern -- parent blocks in `receive after
+  infinity -> ok end` after `start_link` returns -- is the right
+  shape. See `crates/rizer-supervisor-live/tests/realotp.rs`
+  (`supervisor_live_destructive_verbs_against_real_otp`) for the
+  canonical example. Production rizer code that builds supervisors
+  on the peer side (none yet, but the future
+  `rizer-cluster-mutate::application:start/1` family will) needs
+  the same awareness.
+- **Filed upstream?** No -- the behaviour is documented; the
+  asymmetry between gen_server (doesn't trap) and supervisor
+  (traps) is by design.
+
+### `timer:sleep(infinity)` is wrong as a supervisor child start MFA
+
+- **Audit:** writing a `ChildSpec` for a test fixture where you
+  want a long-lived worker that does nothing? Reaching for
+  `{timer, sleep, [infinity]}` as the start MFA?
+- **What bit us:** the supervisor's contract for the child start
+  function is `{ok, Pid} | {ok, Pid, Info} | ignore | {error,
+  Reason}`. The supervisor spawns the worker by *calling* the MFA
+  and expects the return value to be one of those. `timer:sleep/1`
+  blocks; it never returns. The supervisor process itself sits
+  inside the worker's start frame, never gets to `{ok, Pid}`,
+  hangs the entire start_link. Looks innocuous because there's no
+  visible crash, just an unresponsive supervisor.
+- **Mitigation:** test fixtures use `proc_lib:spawn_link` + an
+  explicit blocking receive as the worker, returning `{ok, Pid}`
+  via the start function. See
+  `crates/rizer-supervisor-live/tests/realotp.rs`'s child-spec
+  construction. Future workspace code that builds child specs
+  programmatically (the `rizer-supervisor::start_child/2` work
+  blocked on typed `ChildSpec`) should validate the MFA's return
+  shape contract at construction time, not at start_link time.
+- **Filed upstream?** No -- the contract is in the docs; reaching
+  for `timer:sleep` is the operator-error shape, not an upstream
+  ambiguity.
+
+### `rpc:call` retry against `start_link` is non-idempotent
+
+- **Audit:** doing client-side retry of an RPC that registers a
+  process (`start_link`, `register/2`, `gen_server:start_link`)?
+  Have you considered the case where the first call succeeds on
+  the peer but the reply gets lost (dist closed, timeout)?
+- **What bit us:** the realotp test for the supervisor destructive
+  verbs originally used a retry loop around `rpc:call(Node,
+  Module, start_link, [])`. If the first call succeeded on the peer
+  (process registered) but the reply got lost in transit, the retry
+  fired `start_link` again -- which returned `{error,
+  {already_started, Pid}}`. The first reply that came back wasn't
+  the value the caller asked for. The pattern looks robust against
+  transient dist failures but turns a one-shot register into a
+  poison call on retry.
+- **Mitigation:** the realotp test switched to `erlang:spawn` (which
+  is idempotent at the RPC level -- each call spawns a fresh
+  process -- and lets the test pattern-match `{ok, Pid}` vs
+  `{already_started, _}` on the supervisor's known-registered name
+  via `whereis/1`). General principle: process-registering RPCs
+  need either (a) no retry, (b) an idempotency-key shape upstream,
+  or (c) the caller observes the registry state before deciding
+  whether to retry. Future client-side retry helpers in
+  `rizer-rpc` should classify the wrapped BIF and refuse retry on
+  registering verbs by default.
+- **Filed upstream?** No -- this is a general distributed-systems
+  shape, not an OTP-specific bug.
+
 ## Conventions
 
 - Each entry is a level-3 heading under the relevant domain.

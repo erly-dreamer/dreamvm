@@ -201,26 +201,42 @@ design contract.
   indefinitely; async adapters are themselves adapter-tier
   work and obey the same separation.
 
-- **Anchor-backed safe-destructive-verb wrapper.** The
-  destructive verbs shipped in the wishlist sweep
-  (`sys:suspend/1` + paired `resume`,
-  `supervisor:terminate_child/2`, `code:purge/1`,
-  `code:soft_purge/1`) have no built-in dead-man's-switch -- if
-  the caller dies between the destructive call and its paired
-  recovery (e.g. `suspend` without a matching `resume`), the
-  peer is left in the half-mutated state. The `rizer-anchor`
-  linked-anchor pattern (peer-side anchor process linked to the
-  caller-side connection, fires `terminate-and-revert` on
-  disconnect) is the missing piece. Candidate scope: a
-  `rizer-anchor-mutate` (or similar) adapter that wraps a
-  destructive `-live` method with an anchored auto-revert
-  setup, surfacing the safe-destructive composition as a
-  first-class shape. **Trigger:** an incident-response or
-  rollout tool reaches for the destructive verbs in
-  production. Until then, the doc-comment caveat ("composers
-  add their own monitoring") is honest but real-incident
-  experience is the forcing function. Cross-references:
-  `rizer-anchor`'s scope doc, and the destructive-verb
+- **Anchor-paired safe-destructive convenience wrapper.** The
+  primitive already exists: `rizer-anchor`'s
+  `CleanupAction::Apply { module, function, args }` lets a
+  consumer register an arbitrary peer-side cleanup MFA that
+  runs on dist-channel disconnect (per its scope doc lines
+  146-150). A consumer that calls `SysLive::suspend(name)` today
+  can pair it with an `Anchor::install` carrying
+  `Apply { sys, resume, [name] }` and the suspend auto-reverts
+  if the consumer dies. Same shape works for
+  `supervisor:terminate_child` paired with `restart_child`.
+  Verbs that can't be reverted (`supervisor:delete_child`,
+  `code:purge`) are out of scope for this pattern -- they're
+  semantically one-way.
+
+  The candidate work is a thin convenience wrapper that bundles
+  the destructive-verb call with its paired-revert anchor
+  install, removing the boilerplate and the
+  forget-to-pair footgun. Shape:
+
+  ```rust
+  let guard = sys_live.suspend_anchored(&anchor_conn, name)?;
+  // ...use suspended state...
+  guard.resume()?;  // explicit; Drop fires the anchor revert
+                    // on consumer crash.
+  ```
+
+  Lives in `rizer-sys-live` (and analogues in
+  `rizer-supervisor-live`) per the live-family-shape doc, not as
+  a new crate. **Trigger:** an incident-response or rollout tool
+  pays the boilerplate cost across enough call sites that the
+  wrapper earns its place. Until then, the primitive composition
+  (manual `SysLive::suspend` + manual `Anchor::install` +
+  manual `Apply` action) is the documented path; the
+  doc-comments on the destructive methods point at this. Cross-
+  references: `rizer-anchor`'s scope doc *Public surface* for
+  the `CleanupAction::Apply` variant, and the destructive-verb
   doc-comments in `rizer-sys-live`, `rizer-supervisor-live`,
   `rizer-code-live`.
 
