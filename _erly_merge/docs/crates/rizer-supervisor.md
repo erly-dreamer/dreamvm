@@ -152,8 +152,12 @@ The decoder maps:
 - `{error, not_found}` -> `Ok(None)`.
 - Any other shape -> `Err(UnexpectedReply)`.
 
-OTP-26+ returns `ChildSpec` as a map; older peers may return the tuple
-form. Both pass through unchanged since the Term is opaque at v0.1.
+`child_to_spec/1` has always returned `ChildSpec` as a map since
+`get_childspec/2` was introduced in OTP-18.0.
+The `child_spec()` type definition accepts both map and tuple forms as
+*input* (e.g. for `start_child/2`), but `get_childspec/2` exclusively
+returns the map form. Both pass through unchanged since the Term is
+opaque at v0.1.
 
 ### Destructive verbs
 
@@ -280,10 +284,12 @@ under *Destructive verbs* above.)
 - **Typed ChildSpec parsing.** A typed `ChildSpec` struct
   (id, start MFA, restart, shutdown, type, modules) would let
   consumers pattern-match spec fields without hand-decoding `Term`.
-  *Engineering reason:* OTP supports both map-form (OTP-26+, canonical)
-  and legacy tuple-form specs; a typed decoder must handle both shapes
-  cleanly, which is non-trivial to test without committed fixtures from
-  both OTP generations. Earns its place when a consumer profile
+  *Engineering reason:* the `child_spec()` type accepts both map-form
+  (canonical, always returned by `get_childspec/2` since OTP-18) and
+  legacy tuple-form (accepted as *input* by `start_child/2` etc., kept
+  for backward compat); a typed decoder for `start_child/2` must handle
+  both shapes cleanly, which is non-trivial to test without committed
+  fixtures for the tuple input form. Earns its place when a consumer profile
   surfaces that needs structured spec fields. Also load-bearing for
   `start_child/2` below.
 - **`supervisor:start_child/2`.** The remaining unimplemented
@@ -389,8 +395,9 @@ the `supervisor` codec.
 1. **Typed ChildSpec.** When a consumer profile surfaces that needs
    structured spec fields (id, start MFA, restart, shutdown), promote
    the deferred typed-ChildSpec parser. The primary design question is
-   how to handle both map-form (OTP-26+ canonical) and tuple-form
-   (legacy) in the same typed struct without introducing a Deprecated
+   how to handle both map-form (`get_childspec/2` always returns this
+   since OTP-18) and tuple-form (accepted as input by `start_child/2`
+   etc.) in the same typed struct without introducing a Deprecated
    variant that silently passes through on old peers.
 2. **Cluster delegation.** `rizer-cluster` does not currently expose
    supervisor verbs; the codec ships ready for that delegation when
@@ -412,11 +419,12 @@ the `supervisor` codec.
   inner terms. Open `Term` is simpler and consistent with `Group = Term`
   in `rizer-pg`. The two helpers (`sup_local`, `sup_pid`) cover the
   most common forms with named entry points.
-- **`ChildSpec` is opaque at v0.1.** OTP-26+ returns the map form;
-  pre-OTP-26 peers returned a tuple. Decoding both shapes into a typed
-  struct without committed fixtures from both OTP generations introduces
-  risk without a consumer that needs it. The opaque `Term` is a safe
-  starting point.
+- **`ChildSpec` is opaque at v0.1.** `get_childspec/2` has always
+  returned map-form ChildSpecs since OTP-18.0; the opaqueness is about
+  deferred typed parsing, not version asymmetry. The `child_spec()` type
+  accepts both map and tuple forms as *input* (e.g. for `start_child/2`,
+  kept for backward compat), but that concern belongs to the `start_child`
+  encoder which is deferred. The opaque `Term` is a safe starting point.
 - **`count_children` unknown-key tolerance.** Rejecting unknown keys
   would be brittle against new OTP versions that add counters. The four
   required keys are already guaranteed by the OTP source; tolerating
