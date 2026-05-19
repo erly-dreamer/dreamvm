@@ -163,9 +163,9 @@ Benchmarks not earned (deferred-with-trigger per ADR 0015).
   edge-cases live next to the codec in
   `rizer-supervisor::tests::decoding`; this crate covers the
   live-driven surface.
-- **Real-OTP integration test** (`tests/realotp.rs`, `#[ignore]` by
-  default): runs the three BIFs end-to-end against an ephemeral `erl`
-  node from `rizer-otp-harness::OtpFixture`. The realotp test queries
+- **Real-OTP integration test** (`tests/realotp.rs`, self-skips when
+  `epmd`/`erl` are absent): runs the three BIFs end-to-end against an
+  ephemeral `erl` node from `rizer-otp-harness::OtpFixture`. The realotp test queries
   `kernel_sup`, which is always present on every OTP node (started by
   the kernel application). The test asserts: `which_children` returns a
   non-empty list with non-undefined ids; `count_children` returns
