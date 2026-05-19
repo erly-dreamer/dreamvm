@@ -1,0 +1,274 @@
+//! Reply-unwrapping tests and live-only failure-path coverage.
+//!
+//! The live wrapper's encode -> send -> decode chain connects end-to-end for
+//! all five BIF reply shapes. Per-decoder edge cases live in `rizer-code`'s
+//! `tests/decoding.rs`; the drive-loop reentrancy and decode-error-recovery
+//! guarantees live in `tests/lifecycle.rs`. What stays here:
+//!
+//! - Happy-path "reply through drive loop" sanity tests for each BIF.
+//! - The critical `soft_purge false -> BlockedByProcess` path: verifies
+//!   that a `false` wire reply is `Ok(SoftPurgeResult::BlockedByProcess)`,
+//!   NOT an error and NOT `Ok(SoftPurgeResult::Purged)`.
+//! - Live-only error variants the codec cannot exercise.
+
+use rizer_etf::Term;
+use rizer_otp_harness::mock::{MockAdapter, atom, atom_term, mock_peer_info, mock_rpc};
+use rizer_symbols::Atom;
+
+use rizer_code_live::{
+    CodeLive, CodeLiveError, ModuleSource, ModuleStatus, PurgeResult, SoftPurgeResult,
+};
+
+fn make_atom(s: &str) -> Atom {
+    atom(s)
+}
+
+fn build_live(replies: Vec<Term>) -> CodeLive<MockAdapter> {
+    let (adapter, _sent) = MockAdapter::new(replies);
+    CodeLive::with_adapter(adapter, mock_rpc(), mock_peer_info())
+}
+
+fn build_failing_live() -> CodeLive<MockAdapter> {
+    let (adapter, _sent) = MockAdapter::failing();
+    CodeLive::with_adapter(adapter, mock_rpc(), mock_peer_info())
+}
+
+fn charlist(s: &str) -> Term {
+    let elems: Vec<Term> = s.chars().map(|c| Term::SmallInteger(c as u8)).collect();
+    if elems.is_empty() {
+        Term::Nil
+    } else {
+        Term::List {
+            elements: elems,
+            tail: Box::new(Term::Nil),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Happy paths: all_loaded/0
+// ---------------------------------------------------------------------------
+
+/// `all_loaded` with an empty list reply returns an empty Vec.
+#[test]
+fn all_loaded_empty_reply_returns_empty_vec() {
+    let mut live = build_live(vec![Term::Nil]);
+    let modules = live.all_loaded().expect("all_loaded");
+    assert!(modules.is_empty());
+}
+
+/// `all_loaded` with entries returns them decoded.
+#[test]
+fn all_loaded_non_empty_reply_returns_entries() {
+    let path = "/erlang/kernel.beam";
+    let entry = Term::Tuple(vec![atom_term("kernel"), charlist(path)]);
+    let reply = Term::List {
+        elements: vec![entry],
+        tail: Box::new(Term::Nil),
+    };
+    let mut live = build_live(vec![reply]);
+    let modules = live.all_loaded().expect("all_loaded");
+    assert_eq!(modules.len(), 1);
+    assert_eq!(modules[0].module.as_str(), "kernel");
+    assert_eq!(modules[0].source, ModuleSource::File(path.to_owned()));
+}
+
+// ---------------------------------------------------------------------------
+// Happy paths: which/1
+// ---------------------------------------------------------------------------
+
+/// `which` with `preloaded` returns `Some(Preloaded)`.
+#[test]
+fn which_preloaded_reply_returns_some_preloaded() {
+    let m = make_atom("erlang");
+    let mut live = build_live(vec![atom_term("preloaded")]);
+    let result = live.which(&m).expect("which");
+    assert_eq!(result, Some(ModuleSource::Preloaded));
+}
+
+/// `which` with `non_existing` returns `None`.
+#[test]
+fn which_non_existing_reply_returns_none() {
+    let m = make_atom("nonexistent_xyzzy");
+    let mut live = build_live(vec![atom_term("non_existing")]);
+    let result = live.which(&m).expect("which");
+    assert!(result.is_none());
+}
+
+/// `which` with a file charlist returns `Some(File(path))`.
+#[test]
+fn which_charlist_reply_returns_some_file() {
+    let m = make_atom("kernel");
+    let path = "/usr/lib/erlang/kernel.beam";
+    let mut live = build_live(vec![charlist(path)]);
+    let result = live.which(&m).expect("which");
+    assert_eq!(result, Some(ModuleSource::File(path.to_owned())));
+}
+
+// ---------------------------------------------------------------------------
+// Happy paths: module_status/1
+// ---------------------------------------------------------------------------
+
+/// `module_status` with `loaded` returns `Loaded`.
+#[test]
+fn module_status_loaded_reply_returns_loaded() {
+    let m = make_atom("kernel");
+    let mut live = build_live(vec![atom_term("loaded")]);
+    let result = live.module_status(&m).expect("module_status");
+    assert_eq!(result, ModuleStatus::Loaded);
+}
+
+/// `module_status` with `not_loaded` returns `NotLoaded`.
+#[test]
+fn module_status_not_loaded_reply_returns_not_loaded() {
+    let m = make_atom("nonexistent");
+    let mut live = build_live(vec![atom_term("not_loaded")]);
+    let result = live.module_status(&m).expect("module_status");
+    assert_eq!(result, ModuleStatus::NotLoaded);
+}
+
+// ---------------------------------------------------------------------------
+// Happy paths: purge/1
+// ---------------------------------------------------------------------------
+
+/// `purge` with `true` reply returns `PurgeResult { had_old_code: true }`.
+#[test]
+fn purge_true_reply_returns_had_old_code_true() {
+    let m = make_atom("mymod");
+    let mut live = build_live(vec![atom_term("true")]);
+    let result = live.purge(&m).expect("purge");
+    assert_eq!(result, PurgeResult { had_old_code: true });
+}
+
+/// `purge` with `false` reply returns `PurgeResult { had_old_code: false }`.
+/// This is success -- no old version existed.
+#[test]
+fn purge_false_reply_returns_had_old_code_false() {
+    let m = make_atom("mymod");
+    let mut live = build_live(vec![atom_term("false")]);
+    let result = live.purge(&m).expect("purge");
+    assert_eq!(
+        result,
+        PurgeResult {
+            had_old_code: false
+        }
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Happy paths: soft_purge/1
+// ---------------------------------------------------------------------------
+
+/// `soft_purge` with `true` reply returns `SoftPurgeResult::Purged`.
+#[test]
+fn soft_purge_true_reply_returns_purged() {
+    let m = make_atom("mymod");
+    let mut live = build_live(vec![atom_term("true")]);
+    let result = live.soft_purge(&m).expect("soft_purge");
+    assert_eq!(result, SoftPurgeResult::Purged);
+}
+
+/// CRITICAL: `soft_purge` with a `false` wire reply must return
+/// `Ok(SoftPurgeResult::BlockedByProcess)`, NOT an error.
+///
+/// OTP returns `false` from `soft_purge/1` to signal that the purge was
+/// declined because at least one process is still executing the old version.
+/// This is a valid, meaningful outcome: callers must be able to detect and
+/// handle it. Coercing it to an error would force callers to treat a
+/// recoverable situation as a hard failure.
+#[test]
+fn soft_purge_false_wire_reply_returns_blocked_by_process_not_error() {
+    let m = make_atom("busy_module");
+    let mut live = build_live(vec![atom_term("false")]);
+    // The call must succeed (Ok), and the result must be BlockedByProcess.
+    let result = live
+        .soft_purge(&m)
+        .expect("soft_purge must be Ok even when false");
+    assert_eq!(
+        result,
+        SoftPurgeResult::BlockedByProcess,
+        "false from soft_purge must be Ok(BlockedByProcess), not an error"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Malformed reply paths
+// ---------------------------------------------------------------------------
+
+/// `all_loaded` with a non-list / non-nil reply surfaces as `Codec`.
+#[test]
+fn all_loaded_non_list_reply_is_codec_error() {
+    let reply = atom_term("badrpc");
+    let mut live = build_live(vec![reply]);
+    let err = live.all_loaded().unwrap_err();
+    assert!(
+        matches!(err, CodeLiveError::Codec(_)),
+        "expected Codec error, got {err:?}"
+    );
+}
+
+/// `which` with an unknown atom reply surfaces as `Codec`.
+#[test]
+fn which_unknown_atom_reply_is_codec_error() {
+    let m = make_atom("kernel");
+    let reply = atom_term("alien_atom_not_recognized_here");
+    let mut live = build_live(vec![reply]);
+    let err = live.which(&m).unwrap_err();
+    assert!(
+        matches!(err, CodeLiveError::Codec(_)),
+        "expected Codec error, got {err:?}"
+    );
+}
+
+/// `module_status` with an unknown atom reply surfaces as `Codec`.
+#[test]
+fn module_status_unknown_atom_reply_is_codec_error() {
+    let m = make_atom("kernel");
+    let reply = atom_term("totally_unknown_status");
+    let mut live = build_live(vec![reply]);
+    let err = live.module_status(&m).unwrap_err();
+    assert!(
+        matches!(err, CodeLiveError::Codec(_)),
+        "expected Codec error, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Live-only failure paths
+// ---------------------------------------------------------------------------
+
+/// Adapter `send` failure surfaces as `Adapter`.
+#[test]
+fn adapter_send_error_surfaces_as_adapter_variant() {
+    let mut live = build_failing_live();
+    let err = live.all_loaded().unwrap_err();
+    assert!(
+        matches!(err, CodeLiveError::Adapter(_)),
+        "expected Adapter error, got {err:?}"
+    );
+}
+
+/// `RpcTimeout`: marked slow; skip by default.
+#[test]
+#[ignore = "slow: waits for the 5-second RPC timeout to elapse"]
+fn rpc_timeout_surfaces_on_no_reply() {
+    let mut live = build_live(vec![]); // No replies queued.
+    let err = live.all_loaded().unwrap_err();
+    assert!(
+        matches!(err, CodeLiveError::RpcTimeout { .. }),
+        "expected RpcTimeout, got {err:?}"
+    );
+}
+
+/// `NodeDown` variant displays the call name.
+#[test]
+fn node_down_error_displays_call_name() {
+    let err = CodeLiveError::NodeDown {
+        call: "code:all_loaded",
+    };
+    let msg = err.to_string();
+    assert!(
+        msg.contains("code:all_loaded"),
+        "NodeDown should display the call name: {msg}"
+    );
+}

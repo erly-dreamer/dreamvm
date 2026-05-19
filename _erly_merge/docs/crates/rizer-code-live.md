@@ -1,0 +1,185 @@
+# rizer-code-live
+
+Status: ready (v0.1)
+Release: v0.1
+Layer: 5 (depends on `rizer-code`, `rizer-erldist-blocking`, and their
+transitive deps)
+Peer-OTP: 26.0+ (see `rizer-code` scope doc)
+
+## What this crate is
+
+The live-client half of the ADR-0017 pair for OTP's `code` module BIFs.
+Pairs with the sans-io codec in `rizer-code`: the codec owns the wire
+shapes and decoders; this crate owns the connection-driving client.
+
+A tool builder calls `CodeLive::connect` and gets typed code-server
+information back without hand-assembling RPC envelopes or per-reply term
+decoding. The five methods cover all five BIFs in `rizer-code`:
+
+Read-only:
+- `all_loaded()` -- list all loaded modules with source locations.
+- `which(module)` -- locate a module's object code.
+- `module_status(module)` -- check module / on-disk file consistency.
+
+Destructive:
+- `purge(module)` -- remove old code. See *Destructive verbs* note.
+- `soft_purge(module)` -- conditionally remove old code. Returns a typed
+  sum (`SoftPurgeResult`) not a boolean.
+
+Consumer profile: same as `rizer-code` -- deployment orchestration tools,
+HCR safety auditors, module-state dashboards. The live client is the
+default way to reach those tools; the sans-io codec is available for
+consumers with their own I/O strategy.
+
+Reference: `docs/crates/rizer-code.md` (codec scope);
+`lib/kernel/src/code.erl`.
+
+## Scope
+
+### Crate-wide shape
+
+One struct (`CodeLive<A: Adapter>`), three entry-point constructors, five
+BIF-wrapper methods, one error type (`CodeLiveError`), and re-exports of
+the codec's public surface.
+
+### Entry points
+
+- **`CodeLive::connect(local, peer, cookie, options)`** -- standalone
+  Mode-A consumer per ADR 0022. Fabricates the local caller identity from
+  the `HandshakeIdentity`; no `rizer-node` needed. Returns
+  `CodeLive<DistConnection>`.
+- **`CodeLive::with_adapter(adapter, rpc, peer_info)`** -- generic over
+  the adapter; the first-class entry point for TLS, bespoke adapters, and
+  tests using `MockAdapter`.
+- **`CodeLive::with_node` (future, per ADR 0024)** -- will borrow an
+  existing `rizer-node` adapter for multi-family sharing. Not yet landed;
+  named here so scope-doc readers know where to look.
+
+### Destructive verbs
+
+`purge` and `soft_purge` are exposed here with explicit doc-comments
+marking them as destructive. The method signatures are not restricted by
+type; tool builders calling them have already opted into the `CodeLive`
+client. The distinction from `port_info`-style read-only pairs is
+documented in each method's doc-comment.
+
+`soft_purge` returns `Ok(SoftPurgeResult::BlockedByProcess)` when a
+process is still using the old version. This is NOT an error variant in
+`CodeLiveError`. Callers must handle `BlockedByProcess` explicitly; the
+type system enforces it.
+
+### Error type
+
+`CodeLiveError` wraps `CodeError` (via `#[from]`) and adds live-layer
+failure modes:
+
+- `Connect(DistBlockingError)` -- dist handshake failed.
+- `Adapter(Box<dyn Error + Send + Sync>)` -- mid-call control-plane
+  failure from the underlying `Adapter`.
+- `Codec(CodeError)` -- transparent; codec-side decode failure.
+- `RpcTimeout { call }` -- round-trip exceeded the 5-second budget.
+- `NodeDown { call }` -- dist channel closed before reply arrived.
+
+No `ModuleNotLoaded` or similar BIF-specific error variants: BIF-side
+outcomes (module not found, blocked by process) are typed reply values in
+the codec, not errors at this layer.
+
+## Out of scope
+
+See `docs/crates/rizer-code.md` *Out of scope*; all entries there apply
+here. The live client does not add new verbs beyond the codec's five.
+
+## Definition of done for v0.1
+
+- [x] `CodeLive::connect`, `with_adapter` present; `connect` uses
+  fabricated `LocalCaller` per ADR 0022.
+- [x] `all_loaded`, `which`, `module_status`, `purge`, `soft_purge`
+  methods implemented and tested.
+- [x] `purge` and `soft_purge` have doc-comments marking them destructive.
+- [x] `soft_purge` returns `Ok(BlockedByProcess)` for a `false` wire
+  reply; `BlockedByProcess` is not an error variant in `CodeLiveError`.
+- [x] `CodeLiveError` wraps `CodeError` transparently; adds `Connect`,
+  `Adapter`, `RpcTimeout`, `NodeDown`.
+- [x] `tests/lifecycle.rs` -- reentrant-in-sequence, drop, codec-error
+  recovery, adapter-failure, peer accessor, NodeDown routing.
+- [x] `tests/reply_unwrapping.rs` -- happy-path drive-loop tests for all
+  five BIFs, including `soft_purge false -> BlockedByProcess` (not error).
+- [x] `tests/realotp.rs` -- self-skipping; covers all three read verbs and
+  the purge / soft_purge compile-and-load round trips.
+- [x] Layer 5 entry in `crates/xtask/src/main.rs::layer_map`.
+- [x] `just gate` passes.
+- [x] `cargo clippy -p rizer-code-live --all-targets -- -D warnings`
+  passes.
+- [x] This scope doc present, sections complete.
+
+## Trust model
+
+Inherits from `rizer-code` (format-crate tier) and from
+`rizer-erldist-blocking` (authenticated-peer tier for the connection).
+The live client trusts the remote node is one the consumer chose to
+connect to. Decode errors surface as typed values; no panics on malformed
+replies.
+
+## Performance budget
+
+Same workload as `rizer-code`. The live layer adds one round-trip latency
+per call (5-second timeout, 200ms poll interval). No caching; stateless
+per-call. Benchmarks deferred-with-trigger per ADR 0015.
+
+## Test strategy
+
+**`tests/lifecycle.rs`** (MockAdapter). Reentrant-in-sequence invariant
+for five sequential calls, drop-does-not-send, codec-error recovery,
+adapter failure, peer accessor, NodeDown routing.
+
+**`tests/reply_unwrapping.rs`** (MockAdapter). Happy-path drive-loop
+sanity tests for each of the five BIFs. Includes the critical
+`soft_purge false -> BlockedByProcess` test: a `false` wire reply must
+produce `Ok(SoftPurgeResult::BlockedByProcess)`, not an error.
+
+**`tests/realotp.rs`** (real BEAM). Self-skipping when the pinned OTP
+toolchain is absent. Coverage:
+- `all_loaded()` returns a non-empty list containing `kernel`.
+- `which(kernel)` returns `Some(_)`.
+- `which(nonexistent_xyzzy)` returns `None`.
+- `module_status(kernel)` returns `Ok(Loaded)`.
+- `purge(trivial_module)` after first compile-and-load returns
+  `Ok(PurgeResult { had_old_code: false })`.
+- `soft_purge(trivial_module)` after two compile-and-loads (to leave an
+  old version in place) returns `Ok(SoftPurgeResult::Purged)`.
+
+**Test gap: `SoftPurgeResult::BlockedByProcess` via real BEAM.** Exercising
+this path via the integration test harness requires a live process on the
+remote node executing old code during the `soft_purge` call. This is
+achievable (spawn a process via `rpc:call`, have it loop in the old
+version, then soft_purge while it's alive) but requires harness support for
+spawning monitored remote processes that is not yet in `rizer-otp-harness`.
+The path is covered at the unit-test level via `MockAdapter` returning a
+`false` wire reply; the real-OTP path is noted as a gap. When
+`OtpFixture::spawn_process` or equivalent lands, the gap can be closed.
+
+## Runtime stance
+
+I/O-allowed (layer 5). Blocking std I/O only: `std::net::TcpStream` via
+`rizer-erldist-blocking`. No tokio, no async-std.
+
+## Open questions
+
+None open.
+
+## Notes on design choices
+
+**`soft_purge BlockedByProcess` is `Ok`, not `Err`.** See *Notes on design
+choices* in `docs/crates/rizer-code.md` for the full reasoning. The short
+version: `false` from `soft_purge/1` is a meaningful, recoverable outcome
+("come back later or alert"), not a transport or codec failure. Surfacing
+it as an error variant would force callers to treat a normal condition as
+an exception-path and make them write matching logic against a
+`CodeLiveError` variant rather than reading a clear sum-type result.
+
+**`rizer-cluster-mutate` substrate.** The roadmap notes a future
+cross-family orchestration crate that composes per-family mutating verbs
+for cluster-wide hot-code-reload sequences. `CodeLive::purge` and
+`soft_purge` are the per-node substrate for that orchestration layer.
+Nothing about the current design prevents composition; `CodeLive` is
+generic over the adapter and holds no module-specific state across calls.

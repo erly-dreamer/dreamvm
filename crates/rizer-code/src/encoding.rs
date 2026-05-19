@@ -1,0 +1,134 @@
+//! ETF encoding for `code:all_loaded/0`, `code:which/1`,
+//! `code:module_status/1`, `code:purge/1`, and `code:soft_purge/1`
+//! RPC envelopes.
+//!
+//! Five entry points:
+//! - [`encode_all_loaded_call`]: `code:all_loaded()` -- list all loaded
+//!   modules with their source paths.
+//! - [`encode_which_call`]: `code:which(Module)` -- find where a module's
+//!   object code lives.
+//! - [`encode_module_status_call`]: `code:module_status(Module)` -- check
+//!   whether a loaded module matches its on-disk file.
+//! - [`encode_purge_call`]: `code:purge(Module)` -- remove old code for
+//!   a module. Destructive; kills processes still in old code.
+//! - [`encode_soft_purge_call`]: `code:soft_purge(Module)` -- remove old
+//!   code only if no processes are still using it. Destructive but safe;
+//!   returns `BlockedByProcess` rather than killing processes.
+//!
+//! All five return an [`RpcEnvelope`] ready to feed to `Rpc::call`.
+
+use rizer_etf::Term;
+use rizer_symbols::Atom;
+
+pub use rizer_rpc::RpcEnvelope;
+
+// ---------------------------------------------------------------------------
+// Public entry points
+// ---------------------------------------------------------------------------
+
+/// Encode a `code:all_loaded()` envelope.
+///
+/// Returns a list of `{Module, Loaded}` tuples for all currently loaded
+/// modules. `Loaded` is a `loaded_filename()`: an absolute path string,
+/// or the atom `preloaded` or `cover_compiled`.
+///
+/// Reference: `lib/kernel/src/code.erl:794-797`.
+pub fn encode_all_loaded_call() -> RpcEnvelope {
+    RpcEnvelope {
+        module: known_atom("code"),
+        function: known_atom("all_loaded"),
+        args: Term::Nil,
+        label: "code:all_loaded",
+    }
+}
+
+/// Encode a `code:which(Module)` envelope.
+///
+/// Returns the location of the object code for `Module`. OTP returns:
+/// - An absolute path string when the module is loaded from a file.
+/// - The atom `preloaded` for preloaded modules.
+/// - The atom `cover_compiled` for Cover-compiled modules.
+/// - The atom `non_existing` when the module is not loaded and cannot be
+///   found on the code path. The decoder surfaces this as `Ok(None)`.
+///
+/// Reference: `lib/kernel/src/code.erl:1779-1789`.
+pub fn encode_which_call(module: &Atom) -> RpcEnvelope {
+    RpcEnvelope {
+        module: known_atom("code"),
+        function: known_atom("which"),
+        args: list1(Term::Atom(module.clone())),
+        label: "code:which",
+    }
+}
+
+/// Encode a `code:module_status(Module)` envelope.
+///
+/// Returns one of `not_loaded`, `loaded`, `modified`, or `removed`.
+/// The decoder maps these to `ModuleStatus` variants.
+///
+/// Reference: `lib/kernel/src/code.erl:2083-2089`.
+pub fn encode_module_status_call(module: &Atom) -> RpcEnvelope {
+    RpcEnvelope {
+        module: known_atom("code"),
+        function: known_atom("module_status"),
+        args: list1(Term::Atom(module.clone())),
+        label: "code:module_status",
+    }
+}
+
+/// Encode a `code:purge(Module)` envelope.
+///
+/// **Destructive.** Removes old code for `Module`. Any process still
+/// executing old code is killed. Returns `true` if old code existed and
+/// was removed; `false` if there was no old version.
+///
+/// The decoder surfaces this as `PurgeResult { had_old_code: bool }`;
+/// both `true` and `false` are success -- the caller is told whether
+/// cleanup actually occurred.
+///
+/// Reference: `lib/kernel/src/code.erl:720-722`.
+pub fn encode_purge_call(module: &Atom) -> RpcEnvelope {
+    RpcEnvelope {
+        module: known_atom("code"),
+        function: known_atom("purge"),
+        args: list1(Term::Atom(module.clone())),
+        label: "code:purge",
+    }
+}
+
+/// Encode a `code:soft_purge(Module)` envelope.
+///
+/// **Destructive, but safe.** Removes old code for `Module` only if no
+/// process is still executing it. Returns `true` when the purge succeeded
+/// (`SoftPurgeResult::Purged`), or `false` when at least one process is
+/// still using the old version (`SoftPurgeResult::BlockedByProcess`).
+///
+/// `BlockedByProcess` is NOT an error; it is a semantically distinct
+/// success state that the caller must handle explicitly (retry, wait,
+/// alert, etc.). The decoder surfaces this as `SoftPurgeResult` precisely
+/// to prevent accidental coercion.
+///
+/// Reference: `lib/kernel/src/code.erl:738-740`.
+pub fn encode_soft_purge_call(module: &Atom) -> RpcEnvelope {
+    RpcEnvelope {
+        module: known_atom("code"),
+        function: known_atom("soft_purge"),
+        args: list1(Term::Atom(module.clone())),
+        label: "code:soft_purge",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+fn list1(elem: Term) -> Term {
+    Term::List {
+        elements: vec![elem],
+        tail: Box::new(Term::Nil),
+    }
+}
+
+pub(crate) fn known_atom(s: &str) -> Atom {
+    Atom::from_utf8(s.as_bytes()).expect("statically-known atom fits the OTP cap")
+}
