@@ -99,13 +99,17 @@ fn has_non_vsn_attribute_change(diff: &AttributesDiff, vsn_key: &Atom) -> bool {
         || diff.changed.keys().any(|k| k != vsn_key)
 }
 
-/// Returns `true` when the two OTP release strings have different major
-/// version numbers (the leading numeric component before the first dot).
+/// Returns `true` when the two OTP release strings have major version numbers
+/// that differ by more than one (a "wide" skip per the scope doc).
+///
+/// A single-major skip (e.g. 27 -> 28) maps to `Info`; only 27 -> 29 or
+/// wider maps to `Risky`. When either string cannot be parsed, returns
+/// `false` (conservative -- don't escalate on unparseable input).
 fn otp_major_version_differs(old: &str, new: &str) -> bool {
     let old_major = parse_major(old);
     let new_major = parse_major(new);
     match (old_major, new_major) {
-        (Some(o), Some(n)) => o != n,
+        (Some(o), Some(n)) => o.abs_diff(n) > 1,
         _ => false,
     }
 }
@@ -162,7 +166,11 @@ mod tests {
 
     #[test]
     fn otp_major_version_differs_detects_cross_major() {
-        assert!(otp_major_version_differs("27.0", "28.0"));
+        // Wide skip (>1 major): Risky.
+        assert!(otp_major_version_differs("27.0", "29.0"));
+        assert!(otp_major_version_differs("26.0", "28.0"));
+        // Single-major skip (exactly 1): not wide, stays Info.
+        assert!(!otp_major_version_differs("27.0", "28.0"));
         assert!(!otp_major_version_differs("28.0", "28.1"));
         assert!(!otp_major_version_differs("28.0", "28.0"));
     }
