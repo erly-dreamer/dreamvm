@@ -1464,6 +1464,121 @@ fn trap_exit_delivers_exit_event() {
     panic!("timed out waiting for MailboxEvent::Exit(whatever) from linked fixture process");
 }
 
+/// `rpc:block_call` reaches the same process_info responder as the
+/// `{call, ...}` shape via the rex `gen_server:call` path.
+///
+/// `rpc:block_call/5` (`lib/kernel/src/rpc.erl:531-535`) sends
+/// `{block_call, M, F, A, GL}` to `{rex, Node}` via `gen_server:call`
+/// (`rpc.erl:565-575`); rex's `handle_call({block_call, ...}, ...)` at
+/// `rpc.erl:201` runs the call synchronously on the rex gen_server's
+/// loop (vs. the `{call, ...}` shape which spawns a worker). From the
+/// responder side the wire shapes are equivalent.
+#[test]
+fn block_call_reaches_process_info_responder() {
+    if !epmd_available() || !erl_available() {
+        return;
+    }
+    let _lock = TEST_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    let fixture = match OtpFixture::start(&OtpNodeSpec::new("nodetest_blockcall")) {
+        Some(f) => f,
+        None => return,
+    };
+
+    let our_short = "rizer_bc";
+    let our_name = node_name(&format!("{our_short}@127.0.0.1"));
+    let service_name_str = "rizer_bc_svc";
+
+    let config = node_config_for_fixture(our_short, &fixture, NodeMode::Visible);
+    let mut node = Node::start(config).expect("Node::start failed");
+
+    let local_pid = node.local_pid();
+    node.register_name(atom(service_name_str), local_pid.clone())
+        .expect("register_name failed");
+    let _mailbox = node
+        .subscribe(local_pid.clone())
+        .expect("subscribe returned None");
+
+    let result_sentinel = "rizer_bc_result_ok";
+    let error_sentinel = "rizer_bc_result_err";
+    // The fixture probe calls `rpc:block_call(OurNode, erlang, process_info,
+    // [RizerPid, [registered_name]])` which sends `{block_call, ...}` via
+    // `gen_server:call({rex, OurNode}, ...)`. The pid is passed as a spawn
+    // arg to avoid relying on the inbound REG_SEND path.
+    let erlang_source = format!(
+        "-module(rizer_bc_probe).\n\
+         -export([start/1]).\n\
+         start(RizerPid) when is_pid(RizerPid) ->\n\
+             OurNode = node(RizerPid),\n\
+             Info = (catch rpc:block_call(OurNode, erlang, process_info,\n\
+                                          [RizerPid, [registered_name]],\n\
+                                          5000)),\n\
+             case Info of\n\
+                 List when is_list(List) ->\n\
+                     register('{result_sentinel}', self()),\n\
+                     receive _ -> ok after 60000 -> ok end;\n\
+                 _ ->\n\
+                     register('{error_sentinel}', self()),\n\
+                     receive _ -> ok after 60000 -> ok end\n\
+             end.\n"
+    );
+
+    let (mut conn, mut rpc) = connect_to_fixture(&fixture, "nodetest_bc_connector");
+    trigger_otp_connect_to_node_async(&mut conn, &mut rpc, &our_name)
+        .expect("net_kernel:connect_node RPC failed");
+
+    let deadline = Instant::now() + TIMEOUT;
+    let connected = wait_for_inbound_peer(&mut node, deadline);
+    assert!(connected, "timed out waiting for inbound PeerConnected");
+    drain_node(&mut node, Duration::from_millis(300));
+
+    fixture
+        .compile_and_load(&erlang_source)
+        .expect("compile_and_load failed");
+
+    let probe_args = Term::List {
+        elements: vec![
+            Term::Atom(atom("rizer_bc_probe")),
+            Term::Atom(atom("start")),
+            Term::List {
+                elements: vec![Term::Pid(local_pid)],
+                tail: Box::new(Term::Nil),
+            },
+        ],
+        tail: Box::new(Term::Nil),
+    };
+    rpc_call(
+        &mut conn,
+        &mut rpc,
+        atom("erlang"),
+        atom("spawn"),
+        probe_args,
+    )
+    .expect("spawn RPC failed");
+
+    let deadline = Instant::now() + TIMEOUT;
+    let mut sentinel_seen = false;
+    let mut error_seen = false;
+    while Instant::now() < deadline {
+        node.poll(TICK);
+        if fixture.wait_for_registered_name(result_sentinel, Duration::from_millis(50)) {
+            sentinel_seen = true;
+            break;
+        }
+        if fixture.wait_for_registered_name(error_sentinel, Duration::from_millis(50)) {
+            error_seen = true;
+            break;
+        }
+    }
+    assert!(
+        sentinel_seen,
+        "block_call responder did not return a list for registered_name \
+         (error_sentinel seen: {error_seen})"
+    );
+
+    node.shutdown().ok();
+}
+
 /// Outbound REG_SEND over an INBOUND (peer-initiated) dist connection.
 ///
 /// Diagnostic for `docs/crates/rizer-node.md` Open Q 17: during the

@@ -1636,14 +1636,15 @@ with a `{call, ...}` request as shown above, or (b) use
 `{block_call, M, F, A, GL}` request to rex via the same
 `gen_server:call` path (`rpc.erl:531-535, 565-575`; rex's
 `handle_call({block_call, ...}, ...)` clause at
-`rpc.erl:201`). Today `dispatch_rex` recognises only the
-`{call, ...}` shape; `{block_call, ...}` is silently dropped.
-Extending coverage to `block_call` is a small change (one
-extra atom-match in `try_decode_rpc_call`); extending the
-responder to be reachable via `spawn_request` so modern
-`rpc:call`/`erpc:call` clients see the same values is a real
-chunk (see Open question 18). Both are deferred until a
-consumer surfaces who needs the broader reachability.
+`rpc.erl:201`). `dispatch_rex` recognises both `{call, ...}`
+and `{block_call, ...}`; the peer-side semantic distinction
+(spawn a worker vs. run synchronously on the rex gen_server's
+loop) is invisible to us since we are the responder, not the
+executor. Extending the responder to be reachable via
+`spawn_request` so modern `rpc:call` / `erpc:call` clients see
+the same values is a real chunk (see Open question 11),
+deferred until a consumer surfaces who needs that broader
+reachability.
 
 The shape contract:
 

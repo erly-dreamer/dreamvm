@@ -2017,12 +2017,19 @@ struct RpcCall {
 }
 
 fn try_decode_rpc_call(request: &Term) -> Option<RpcCall> {
-    // {call, Module, Function, ArgList, GroupLeader}
+    // Two rex request shapes are reachable via `gen_server:call({rex, Node},
+    // ...)`: `{call, M, F, A, GL}` from `rpc:call`'s pre-OTP-25 path /
+    // direct callers, and `{block_call, M, F, A, GL}` from
+    // `rpc:block_call/5` (`rpc.erl:201, 531-535, 565-575`). The peer-side
+    // semantic distinction is "spawn a worker" vs "run synchronously on the
+    // rex gen_server" -- a distinction that is invisible to us because we
+    // are the responder, not the executor. Decoding both shapes the same way
+    // is correct.
     let els = match request {
         Term::Tuple(e) if e.len() == 5 => e,
         _ => return None,
     };
-    if !matches!(&els[0], Term::Atom(a) if a.as_str() == "call") {
+    if !matches!(&els[0], Term::Atom(a) if a.as_str() == "call" || a.as_str() == "block_call") {
         return None;
     }
     let module = match &els[1] {
