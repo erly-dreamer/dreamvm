@@ -34,67 +34,51 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Wave 4: `rizer-node` Mode B (hidden) + Mode C (visible).** The
-heaviest single foundation-buildout piece; benefits from Wave 3
-landing first. See `docs/crates/rizer-node.md` for scope. Concurrency
-question resolved by ADR 0023: `SpawnHandler::handle` returns
-`SpawnDecision::{ Reply, Defer }`; the Defer arm hands a
-`SpawnRequestHandle` to the consumer who later calls
-`NodeReplyHandle::reply_spawn_request` from any thread. rizer-node
-owns no executor. Start the pending-replies queue as
-`Mutex<VecDeque>`; no `crossbeam` dep until a shutdown-correctness
-problem actually surfaces.
+**Tool-builder wishlist sweep.** Pre-empts Wave 4 (Wave 4 moves
+to *Up next*). The `rizer-node` operator tool in `rizer-tools`
+hit a cluster of upstream gaps; wishlist at
+`rizer-tools/docs/tools/rizer-node/brainstorming/10-upstream-wishlist.md`.
+Each item resolves to one of resolved upstream / declined with
+shape / deferred with engineering reason; wishlist doc rewritten
+at the end. Session snapshot:
+`docs/process/wishlist-session-bootstrap.md`.
 
-Scope-doc-relative buildout-time decisions still open: the
-`Mailbox` overflow-policy semantics under sustained back-pressure
-(named in scope doc), the pending-replies queue shape choice
-above, and the `spawn_defer_timeout` knob (deferred per ADR 0023
-until a real consumer-handle leak surfaces).
+Deliverables, in execution order:
+
+1. **ADR-0024** -- `with_node` as documented multi-family
+   adapter-sharing entry point on phase-9.5 `-live` wrappers
+   (UW-022). Paper-only; implementation rides Wave 4.
+2. **`OtpFixture::compile_and_load`** in `rizer-otp-harness`
+   (UW-020).
+3. **`with_adapter` doc pass** (UW-021).
+4. **`rizer-port-info` + `-live`** pair (UW-006 / UW-014).
+5. **`rizer-code` + `-live`** pair (UW-013 / UW-019). Reads +
+   purge mutations in one pair; speculative `*-control` sibling
+   framing collapsed for new work and removed in items 7-8.
+6. **`rizer-file` + `-live`** pair (UW-008). Verify
+   `rizer-eprof-live`'s file-read helper for extraction first.
+7. **`rizer-sys` + `-live`** scope-widening for `suspend` /
+   `resume` (UW-017).
+8. **`rizer-supervisor` + `-live`** scope-widening for
+   `restart_child` / `terminate_child` / `delete_child` (UW-018).
+9. **Wishlist doc rewrite** after 1-8 land.
+
+Order: 1-3 in parallel (paper + small additive), then 4-6 as
+parallel new-crate buildouts, then 7-8 sequentially (existing-
+crate edits), then 9. Active task graph in `TaskList` (#1-13).
 
 ## Last completed
 
-**Post-Wave-3 polish.** Three commits closed gaps the rewriter
-buildout surfaced or left adjacent:
-
-- `test(rizer-erl-ast)`: round-trip-through-OTP property test
-  (`crates/rizer-erl-ast/tests/round_trip_realotp.rs`,
-  `#[ignore]`-gated). For each committed `.beam` fixture, parse to
-  `Module`, pretty-print via `print_module`, feed the source
-  through `crates/xtask/oracles/erl-ast/round_trip_probe.erl`,
-  extract the recompiled `abstract_code`, and assert structural
-  equivalence under anno-erased + literal-canonicalisation
-  (`Cons`-chain to `Expr::String`) + `Form::File` stripping on
-  both sides (the probe injects a synthetic File form pointing at
-  the compile tmpfile). 7 fixtures pass; no printer divergences
-  surfaced.
-- `test(rizer-erl-rewrite)`: BranchMap completeness invariant
-  property (`tests/property.rs` Property 4, 8 tests). Independent
-  counter walks the Module via the public API, never calling the
-  production walker, and asserts `BranchMap.entries.len()` equals
-  the visited clause-branch-site count. Locks in the M1 fix from
-  the rewriter's review-fix commit structurally.
-- `fix(rizer-erl-rewrite)`: Uninstrument refuses bump-call
-  collisions with a typed
-  `RewriteError::BumpCallCollision { function: Box<FunctionRef>,
-  anno }` instead of synthesising an `Expr::Atom("ok")`
-  placeholder. The previous behaviour silently produced a Module
-  with semantics divergent from the original when a user's source
-  legitimately called the configured bump `M:F`; the typed error
-  lets the consumer learn the assumed-unique name collided and
-  pick a different one.
-
-**ADR 0023 (`adr(0023)`)** landed before the polish commits:
-`SpawnHandler` returns `SpawnDecision::{ Reply, Defer }`;
-`SystemMessageHandler` and `GlobalHandler` stay synchronous
-(protocol-level reasons). Trait-shape change at v0.1 buildout
-time is cheaper than retrofitting in v0.2 (panic-catch, default-
-refuse, pending-replies queue are easier to author once with the
-full Decision space in mind).
-
-For the rewriter buildout itself (the substrate this polish
-sits on), see `docs/crates/rizer-erl-rewrite.md` and the
-`feat(rizer-erl-rewrite)` + `fix(rizer-erl-rewrite)` commit
-sequence in `git log`.
+**Post-Wave-3 polish.** Three commits closed rewriter-buildout
+adjacencies: round-trip-through-OTP property test for
+rizer-erl-ast (7 `.beam` fixtures, no printer divergences);
+BranchMap completeness invariant property in rizer-erl-rewrite
+(independent counter walks the Module via the public API to lock
+in the M1 fix structurally); Uninstrument refuses bump-call
+collisions with a typed `RewriteError::BumpCallCollision`
+instead of fabricating an `Expr::Atom("ok")` placeholder. ADR
+0023 (consumer-controlled deferred replies for `SpawnHandler`)
+landed just before the polish commits.
 
 
 ## Up next
@@ -123,7 +107,15 @@ dist-tier dependency.
 
 **Wave 4: Node participation.** `rizer-node` Mode B (hidden) +
 Mode C (visible with honest-stub global). Heaviest single
-piece; benefits from earlier waves first. Now in *Now*.
+foundation-buildout piece. Pre-empted from *Now* by the
+tool-builder wishlist sweep. Concurrency question resolved by
+ADR 0023 (consumer-controlled deferred replies; rizer-node owns
+no executor). Buildout-time decisions still open per
+`docs/crates/rizer-node.md`: `Mailbox` overflow-policy
+semantics, pending-replies queue shape (start `Mutex<VecDeque>`),
+`spawn_defer_timeout` knob. The ADR-0024 implementation sweep
+(adding `with_node` constructors to existing -live crates)
+rides Wave 4 once `Rpc::with_node` lands.
 
 **Wave 5: Live-coverage capstone.** `rizer-cover-live` composes
 all prior waves: existing `rizer-cover` codec plus `rizer-rpc`

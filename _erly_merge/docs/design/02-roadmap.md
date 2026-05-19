@@ -167,8 +167,13 @@ design contract.
   `rizer-cluster`. Same `(PendingId, DistMessage, ReplyParser)`
   triple shape, same `Session` ergonomics, covering
   `erlang:exit/2`, `code:purge/1`, `application:start/1`,
-  `register/2`, and the rest of the mutating BIF set. Stub
-  scope doc at `docs/crates/rizer-cluster-mutate.md`.
+  `register/2`, and the rest of the mutating BIF set. The
+  per-family substrate it composes lands first via the
+  wishlist sweep: `rizer-code`'s `purge` / `soft_purge`,
+  `rizer-sys`'s `suspend` / `resume`, and
+  `rizer-supervisor`'s `restart_child` / `terminate_child` /
+  `delete_child`. Stub scope doc at
+  `docs/crates/rizer-cluster-mutate.md`.
   **Trigger:** real consumer profile drives scope-doc
   finalization; first candidate is the rollout-tooling track
   once HCR safety lands.
@@ -240,6 +245,29 @@ Shipped pairs and single-crate live wrappers are listed in the
 *Foundations laid* section below. Scope docs at
 `docs/crates/rizer-<name>.md` and
 `docs/crates/rizer-<name>-live.md`.
+
+Three further ADR-0017 pairs are queued by the tool-builder
+wishlist sweep (consumer profile: the rizer-node operator tool in
+`rizer-tools`): `rizer-code` + `rizer-code-live` (code-server
+reads + purge mutations), `rizer-port-info` + `rizer-port-info-live`
+(port enumeration and per-port info), and `rizer-file` +
+`rizer-file-live` (file:read_file / list_dir / read_file_info).
+Two existing pairs widen to absorb destructive verbs in the same
+sweep: `rizer-sys` + `rizer-sys-live` gains `sys:suspend/1` and
+`sys:resume/1`; `rizer-supervisor` + `rizer-supervisor-live` gains
+`supervisor:restart_child/2`, `terminate_child/2`, and
+`delete_child/2`. The pre-existing scope-doc framing that
+reserved `rizer-sys-control` / `rizer-supervisor-control`
+siblings for the mutating verbs is collapsed: mutations land in
+the existing read-only -live crates. Future tier-based crate
+feature flags can carve a read-only-by-construction subset if a
+consumer profile surfaces; not earned at v0.1.
+
+The `rizer-code` purge surface is the BIF-family substrate the
+future `rizer-cluster-mutate` umbrella will compose alongside
+other mutating BIF families (see *Future foundation work*
+below); the pair lands first as the focused crate, the umbrella
+later as the cross-family orchestration.
 
 ## Foundations laid (done)
 
@@ -396,9 +424,12 @@ when the crate actually lands. Scope docs at
 | `rizer-pg` + `-live`           | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair) |
 | `rizer-global` + `-live`       | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair) |
 | `rizer-net-kernel` + `-live`   | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair) |
-| `rizer-supervisor` + `-live`   | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair) |
+| `rizer-supervisor` + `-live`   | 4+5  | 9.5   | anticipated (widened scope, destructive verbs) |
 | `rizer-persistent-term` + `-live` | 4+5 | 9.5  | ready (v0.1, ADR 0017 pair) |
-| `rizer-sys` + `-live`          | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair) |
+| `rizer-sys` + `-live`          | 4+5  | 9.5   | anticipated (widened scope, destructive verbs) |
+| `rizer-port-info` + `-live`    | 4+5  | 9.5   | anticipated (wishlist sweep, ADR 0017 pair) |
+| `rizer-code` + `-live`         | 4+5  | 9.5   | anticipated (wishlist sweep, ADR 0017 pair) |
+| `rizer-file` + `-live`         | 4+5  | 9.5   | anticipated (wishlist sweep, ADR 0017 pair) |
 | `rizer-diagnostics`            | 2    | 10    | ready (v0.1) |
 | `rizer-callgraph`              | 5    | 10    | ready (v0.1) |
 | `rizer-xref`                   | 5    | 10    | ready (v0.1, modules-mode) |
