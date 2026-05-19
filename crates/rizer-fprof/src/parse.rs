@@ -5,7 +5,7 @@
 //! shape is the 6-tuple call record carrying a `{cp, CP}`
 //! annotation; everything else is a standard `trace_ts` shape.
 
-use rizer_etf::Term;
+use rizer_etf::{BigInt, Sign, Term};
 use rizer_symbols::{Atom, Pid};
 use rizer_trace_events::{ExceptionClass, Timestamp};
 
@@ -552,6 +552,16 @@ fn parse_timestamp(term: &Term, frame_index: usize) -> Result<Timestamp, FprofEr
             micro_seconds: us,
         });
     }
+    // {MonotonicTime, UniqueInteger} -- strict_monotonic_timestamp flag.
+    if let Term::Tuple(els) = term
+        && els.len() == 2
+    {
+        let monotonic =
+            term_to_i64_or_field_shape(&els[0], frame_index, "timestamp.strict_monotonic")?;
+        let unique =
+            term_to_i64_or_field_shape(&els[1], frame_index, "timestamp.strict_monotonic")?;
+        return Ok(Timestamp::StrictMonotonic { monotonic, unique });
+    }
     if let Some(n) = term_to_i64(term) {
         return Ok(Timestamp::Monotonic(n));
     }
@@ -581,7 +591,53 @@ fn term_to_i64(term: &Term) -> Option<i64> {
     match term {
         Term::SmallInteger(n) => Some(*n as i64),
         Term::Integer(n) => Some(*n as i64),
+        Term::BigInt(b) => bigint_to_i64(b),
         _ => None,
+    }
+}
+
+/// Decode `term` as an `i64`, or return a `FieldShape` error.
+fn term_to_i64_or_field_shape(
+    term: &Term,
+    frame_index: usize,
+    field: &'static str,
+) -> Result<i64, FprofError> {
+    term_to_i64(term).ok_or_else(|| FprofError::FieldShape {
+        frame_index,
+        field,
+        detail: format!("{term:?}"),
+    })
+}
+
+/// Decode a `BigInt` as an `i64`. Returns `None` when the magnitude
+/// exceeds `i64::MAX` (overflow). Mirrors the equivalent in
+/// `rizer-trace-events` for consistent handling of large monotonic
+/// timestamps.
+fn bigint_to_i64(b: &BigInt) -> Option<i64> {
+    // Only values fitting in 8 bytes can be represented.
+    if b.digits.len() > 8 {
+        return None;
+    }
+    let mut val: u64 = 0;
+    for (i, &byte) in b.digits.iter().enumerate() {
+        val |= (byte as u64) << (8 * i);
+    }
+    match b.sign {
+        Sign::Positive => {
+            if val > i64::MAX as u64 {
+                None
+            } else {
+                Some(val as i64)
+            }
+        }
+        Sign::Negative => {
+            // Two's complement: -(val) where val fits if val <= 2^63.
+            if val > (i64::MAX as u64) + 1 {
+                None
+            } else {
+                Some(-(val as i64))
+            }
+        }
     }
 }
 
@@ -975,6 +1031,54 @@ mod tests {
             err,
             FprofError::FieldShape {
                 field: "call.cp",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn decodes_strict_monotonic_timestamp() {
+        // {MonotonicTime, UniqueInteger} -- strict_monotonic_timestamp flag
+        let term = Term::Tuple(vec![
+            atom("trace_ts"),
+            pid(),
+            atom("exit"),
+            atom("normal"),
+            Term::Tuple(vec![Term::Integer(-1234), Term::SmallInteger(99)]),
+        ]);
+        match parse_event(term, 0).unwrap() {
+            FprofEvent::Exit { timestamp, .. } => match timestamp {
+                Timestamp::StrictMonotonic { monotonic, unique } => {
+                    assert_eq!(monotonic, -1234);
+                    assert_eq!(unique, 99);
+                }
+                other => panic!("expected StrictMonotonic, got {other:?}"),
+            },
+            other => panic!("expected Exit, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unknown_timestamp_shape_errors() {
+        // A 4-tuple is not a valid timestamp shape.
+        let term = Term::Tuple(vec![
+            atom("trace_ts"),
+            pid(),
+            atom("exit"),
+            atom("normal"),
+            Term::Tuple(vec![
+                Term::SmallInteger(0),
+                Term::SmallInteger(1),
+                Term::SmallInteger(2),
+                Term::SmallInteger(3),
+            ]),
+        ]);
+        let err = parse_event(term, 5).unwrap_err();
+        assert!(matches!(
+            err,
+            FprofError::FieldShape {
+                field: "timestamp",
+                frame_index: 5,
                 ..
             }
         ));
