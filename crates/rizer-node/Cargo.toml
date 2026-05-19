@@ -15,4 +15,9 @@ description = "Mode-B / Mode-C Rust-side BEAM node: identity allocation, named-p
 [dependencies]
 rizer-symbols = { path = "../rizer-symbols" }
 rizer-etf = { path = "../rizer-etf" }
+rizer-erldist = { path = "../rizer-erldist" }
+rizer-erldist-blocking = { path = "../rizer-erldist-blocking" }
 thiserror.workspace = true
+
+[dev-dependencies]
+rizer-otp-harness = { path = "../rizer-otp-harness", features = ["mock"] }

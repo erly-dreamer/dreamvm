@@ -1,6 +1,7 @@
 //! Unit tests for `rizer-node`.
 //!
-//! No I/O. No `#[ignore]`. These run in every `cargo test` invocation.
+//! No external EPMD required (except where noted). These run in every
+//! `cargo test` invocation.
 //!
 //! Coverage:
 //! - `NodeConfig::validate`: creation=0 rejected; positive creation accepted.
@@ -12,14 +13,27 @@
 //!   `registered_names` is sorted.
 //! - `SpawnResponse::default_refused`: reason atom is `system_limit`.
 //! - `NodeError::PidNotLocal`: construction carries the foreign pid.
+//! - `Node::start_no_epmd`: binds a real listener; `listen_addr` returns the
+//!   bound port (non-zero for port-0 bind).
+//! - `Node::start_no_epmd` + real in-process handshake: `poll` returns
+//!   `PeerConnected { direction: Inbound }`; `peer_count` goes up.
+//! - `Node::connect_at_addr` (outbound, EPMD-free): `poll` returns
+//!   `PeerConnected { direction: Outbound }`; peer is in registry.
+//! - `Node::disconnect`: removes peer, emits `PeerDisconnected`; subsequent
+//!   disconnect errors `PeerNotConnected`.
+//! - Failed handshake path: a client with the wrong cookie causes
+//!   `InboundHandshakeFailed` in `poll`; peer registry stays empty.
 
 use std::net::SocketAddr;
+use std::time::Duration;
 
+use rizer_erldist_blocking::{ConnectOptions, DFlags, HandshakeIdentity, HandshakeRole};
+use rizer_erldist_blocking::{DFlag, connect_at};
 use rizer_node::identity::ProcessRegistry;
 use rizer_node::names::NamedProcessRegistry;
 use rizer_node::{
     GlobalStrategy, MailboxOverflowPolicy, NetKernelStrategy, Node, NodeConfig, NodeError,
-    NodeMode, SpawnResponse,
+    NodeEvent, NodeMode, PeerDirection, SpawnResponse,
 };
 use rizer_symbols::{Atom, NodeName, Pid};
 
@@ -36,13 +50,28 @@ fn atom(s: &str) -> Atom {
 }
 
 fn bind_addr() -> SocketAddr {
-    "0.0.0.0:0".parse().unwrap()
+    "127.0.0.1:0".parse().unwrap()
 }
 
 fn make_config(creation: u32) -> NodeConfig {
     NodeConfig {
         name: node_name("test@127.0.0.1"),
         cookie: "test_cookie".to_string(),
+        mode: NodeMode::Hidden,
+        bind: bind_addr(),
+        creation,
+        spawn_handler: None,
+        global_strategy: GlobalStrategy::HonestStub,
+        net_kernel_strategy: NetKernelStrategy::Minimal,
+        system_message_handler: None,
+        mailbox_overflow_default: MailboxOverflowPolicy::Unbounded,
+    }
+}
+
+fn make_config_named(name: &str, creation: u32, cookie: &str) -> NodeConfig {
+    NodeConfig {
+        name: node_name(name),
+        cookie: cookie.to_string(),
         mode: NodeMode::Hidden,
         bind: bind_addr(),
         creation,
@@ -259,13 +288,38 @@ fn spawn_response_default_refused_is_system_limit() {
 // NodeError construction
 // ---------------------------------------------------------------------------
 
+#[test]
+fn node_error_pid_not_local_carries_pid() {
+    let pid = make_pid("remote@other.host", 99);
+    let err = NodeError::PidNotLocal { pid: pid.clone() };
+    match err {
+        NodeError::PidNotLocal { pid: p } => assert_eq!(p, pid),
+        other => panic!("unexpected variant: {other:?}"),
+    }
+}
+
 // ---------------------------------------------------------------------------
-// Node integration: composes registries
+// Node::start_no_epmd: listener bind
 // ---------------------------------------------------------------------------
 
 #[test]
-fn node_for_test_composes_registries() {
-    let mut node = Node::for_test(make_config(7)).expect("valid config");
+fn start_no_epmd_binds_listener_and_returns_port() {
+    let node = Node::start_no_epmd(make_config(7)).expect("start_no_epmd should succeed");
+    let addr = node.listen_addr();
+    assert_ne!(addr.port(), 0, "OS should assign a non-zero port");
+    assert_eq!(node.creation(), 7);
+    assert_eq!(node.name().as_str(), "test@127.0.0.1");
+    assert_eq!(node.peer_count(), 0);
+    node.shutdown().expect("shutdown should succeed");
+}
+
+// ---------------------------------------------------------------------------
+// Node::start_no_epmd: composes registries (replaces the chunk-1 for_test test)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn node_start_no_epmd_composes_registries() {
+    let mut node = Node::start_no_epmd(make_config(7)).expect("valid config");
     assert_eq!(node.creation(), 7);
     assert_eq!(node.name().as_str(), "test@127.0.0.1");
 
@@ -278,14 +332,261 @@ fn node_for_test_composes_registries() {
     let name = atom("svc");
     node.register_name(name.clone(), p.clone()).unwrap();
     assert_eq!(node.whereis(&name), Some(p));
+    node.shutdown().unwrap();
 }
 
+// ---------------------------------------------------------------------------
+// Inbound handshake: Node::poll returns PeerConnected
+// ---------------------------------------------------------------------------
+
 #[test]
-fn node_error_pid_not_local_carries_pid() {
-    let pid = make_pid("remote@other.host", 99);
-    let err = NodeError::PidNotLocal { pid: pid.clone() };
-    match err {
-        NodeError::PidNotLocal { pid: p } => assert_eq!(p, pid),
-        other => panic!("unexpected variant: {other:?}"),
+fn poll_returns_peer_connected_on_inbound_handshake() {
+    let cookie = "test_cookie_hs";
+    let acceptor_name = "acceptor@127.0.0.1";
+    let initiator_name = "initiator@127.0.0.1";
+    let creation = 3u32;
+
+    let mut node = Node::start_no_epmd(make_config_named(acceptor_name, creation, cookie))
+        .expect("start_no_epmd");
+    let listen_addr = node.listen_addr();
+
+    // Spawn a thread that performs a real dist initiator handshake.
+    let initiator_node = node_name(initiator_name);
+    let acceptor_node = node_name(acceptor_name);
+    let cookie_str = cookie.to_string();
+    let thread = std::thread::spawn(move || {
+        let identity = HandshakeIdentity::new(
+            initiator_node,
+            creation,
+            HandshakeRole::Initiator,
+            DFlags::default().clear(DFlag::Published),
+        );
+        connect_at(
+            listen_addr,
+            &identity,
+            &acceptor_node,
+            &cookie_str,
+            &ConnectOptions::default(),
+        )
+    });
+
+    // poll until we see the event (up to 5 s).
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut events = Vec::new();
+    while events.is_empty() && std::time::Instant::now() < deadline {
+        events = node.poll(Duration::from_millis(50));
     }
+
+    let _ = thread.join().expect("client thread panicked");
+
+    let connected: Vec<_> = events
+        .iter()
+        .filter(|e| matches!(e, NodeEvent::PeerConnected { .. }))
+        .collect();
+    assert_eq!(connected.len(), 1, "expected one PeerConnected event");
+    if let NodeEvent::PeerConnected { node: n, direction } = &connected[0] {
+        assert_eq!(n.as_str(), initiator_name);
+        assert!(matches!(direction, PeerDirection::Inbound));
+    }
+    assert_eq!(node.peer_count(), 1);
+    node.shutdown().unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Outbound connect: Node::connect_at_addr + PeerConnected { Outbound }
+// ---------------------------------------------------------------------------
+
+#[test]
+fn connect_at_addr_registers_peer_and_emits_event() {
+    let cookie = "connect_test_cookie";
+    let acceptor_name = "acc@127.0.0.1";
+    let initiator_name = "init@127.0.0.1";
+    let creation = 5u32;
+
+    // Set up a standalone acceptor using bind_without_epmd.
+    let acceptor_identity = HandshakeIdentity::new(
+        node_name(acceptor_name),
+        creation,
+        HandshakeRole::Acceptor,
+        DFlags::default().clear(DFlag::Published),
+    );
+    let mut acceptor_listener = rizer_erldist_blocking::bind_without_epmd(
+        bind_addr(),
+        acceptor_identity,
+        cookie.to_string(),
+        rizer_erldist_blocking::AcceptOptions::default(),
+    )
+    .expect("bind_without_epmd for acceptor");
+    let acceptor_addr = acceptor_listener.local_addr();
+
+    // Spawn the acceptor thread.
+    let acceptor_thread = std::thread::spawn(move || acceptor_listener.accept());
+
+    // Initiator Node connects.
+    let mut node = Node::start_no_epmd(make_config_named(initiator_name, creation, cookie))
+        .expect("start_no_epmd for initiator");
+
+    let peer = node_name(acceptor_name);
+    node.connect_at_addr(&peer, acceptor_addr)
+        .expect("connect_at_addr should succeed");
+
+    let _ = acceptor_thread.join().expect("acceptor thread panicked");
+
+    assert_eq!(node.peer_count(), 1);
+    assert_eq!(node.peers(), vec![peer.clone()]);
+
+    // Drain the pending PeerConnected event.
+    let events = node.poll(Duration::from_millis(1));
+    let connected: Vec<_> = events
+        .iter()
+        .filter(|e| {
+            matches!(
+                e,
+                NodeEvent::PeerConnected {
+                    direction: PeerDirection::Outbound,
+                    ..
+                }
+            )
+        })
+        .collect();
+    assert_eq!(
+        connected.len(),
+        1,
+        "expected one Outbound PeerConnected event; got {} total events",
+        events.len()
+    );
+
+    node.shutdown().unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Disconnect: removes peer, emits PeerDisconnected
+// ---------------------------------------------------------------------------
+
+#[test]
+fn disconnect_removes_peer_and_emits_event() {
+    let cookie = "disc_test_cookie";
+    let acceptor_name = "disc_acc@127.0.0.1";
+    let initiator_name = "disc_init@127.0.0.1";
+    let creation = 2u32;
+
+    // Standalone acceptor.
+    let acceptor_identity = HandshakeIdentity::new(
+        node_name(acceptor_name),
+        creation,
+        HandshakeRole::Acceptor,
+        DFlags::default().clear(DFlag::Published),
+    );
+    let mut acceptor_listener = rizer_erldist_blocking::bind_without_epmd(
+        bind_addr(),
+        acceptor_identity,
+        cookie.to_string(),
+        rizer_erldist_blocking::AcceptOptions::default(),
+    )
+    .expect("bind_without_epmd");
+    let acceptor_addr = acceptor_listener.local_addr();
+
+    let acceptor_thread = std::thread::spawn(move || acceptor_listener.accept());
+
+    let mut node = Node::start_no_epmd(make_config_named(initiator_name, creation, cookie))
+        .expect("start_no_epmd");
+    let peer = node_name(acceptor_name);
+    node.connect_at_addr(&peer, acceptor_addr)
+        .expect("connect_at_addr");
+    let _ = acceptor_thread.join().expect("acceptor thread panicked");
+
+    assert_eq!(node.peer_count(), 1);
+
+    node.disconnect(&peer).expect("disconnect should succeed");
+    assert_eq!(
+        node.peer_count(),
+        0,
+        "registry should be empty after disconnect"
+    );
+
+    // Drain events -- should include PeerDisconnected.
+    let events = node.poll(Duration::from_millis(1));
+    // poll may also pick up the PeerConnected buffered event, plus PeerDisconnected.
+    let disconnected: Vec<_> = events
+        .iter()
+        .filter(|e| matches!(e, NodeEvent::PeerDisconnected { .. }))
+        .collect();
+    assert_eq!(disconnected.len(), 1, "expected one PeerDisconnected event");
+
+    // disconnect on absent peer errors.
+    let err = node.disconnect(&peer).unwrap_err();
+    assert!(
+        matches!(err, NodeError::PeerNotConnected { .. }),
+        "expected PeerNotConnected, got {err:?}"
+    );
+
+    node.shutdown().unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Failed inbound handshake: wrong cookie -> InboundHandshakeFailed
+// ---------------------------------------------------------------------------
+
+#[test]
+fn poll_emits_inbound_handshake_failed_on_bad_cookie() {
+    let good_cookie = "good_cookie";
+    let bad_cookie = "wrong_cookie";
+    let acceptor_name = "auth_acc@127.0.0.1";
+    let initiator_name = "auth_init@127.0.0.1";
+    let creation = 4u32;
+
+    let mut node = Node::start_no_epmd(make_config_named(acceptor_name, creation, good_cookie))
+        .expect("start_no_epmd");
+    let listen_addr = node.listen_addr();
+
+    let initiator_node = node_name(initiator_name);
+    let acceptor_node = node_name(acceptor_name);
+    let thread = std::thread::spawn(move || {
+        let identity = HandshakeIdentity::new(
+            initiator_node,
+            creation,
+            HandshakeRole::Initiator,
+            DFlags::default().clear(DFlag::Published),
+        );
+        // This will fail because we use the wrong cookie.
+        connect_at(
+            listen_addr,
+            &identity,
+            &acceptor_node,
+            bad_cookie,
+            &ConnectOptions::default(),
+        )
+    });
+
+    // poll until we see a failure event (up to 5 s).
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut all_events = Vec::new();
+    while std::time::Instant::now() < deadline {
+        let mut events = node.poll(Duration::from_millis(50));
+        all_events.append(&mut events);
+        if all_events
+            .iter()
+            .any(|e| matches!(e, NodeEvent::InboundHandshakeFailed { .. }))
+        {
+            break;
+        }
+    }
+
+    let _ = thread.join(); // ignore the client-side error
+
+    let failed: Vec<_> = all_events
+        .iter()
+        .filter(|e| matches!(e, NodeEvent::InboundHandshakeFailed { .. }))
+        .collect();
+    assert!(
+        !failed.is_empty(),
+        "expected at least one InboundHandshakeFailed"
+    );
+    assert_eq!(
+        node.peer_count(),
+        0,
+        "peer registry should be empty after failed handshake"
+    );
+
+    node.shutdown().unwrap();
 }

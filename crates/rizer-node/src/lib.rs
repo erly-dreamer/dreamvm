@@ -26,6 +26,7 @@ mod mailbox;
 #[doc(hidden)]
 pub mod names;
 mod node;
+mod peers;
 mod send_target;
 mod spawn;
 mod system;
@@ -39,6 +40,7 @@ pub use gen_call::{GenCallEnvelope, GenCallTag};
 pub use global::{GlobalHandler, GlobalPhase, GlobalPhaseKind, GlobalResponse, GlobalStrategy};
 pub use mailbox::{Mailbox, MailboxError, MailboxEvent, MailboxOptions, MailboxOverflowPolicy};
 pub use node::Node;
+pub use rizer_erldist_blocking::DistConnection;
 pub use send_target::{LinkTarget, SendTarget};
 pub use spawn::{
     NodeReplyHandle, SpawnDecision, SpawnHandler, SpawnMfa, SpawnOpts, SpawnRequest,

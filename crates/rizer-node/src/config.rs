@@ -48,6 +48,7 @@ impl NodeConfig {
 }
 
 /// Whether the node advertises itself to `nodes()` on peers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NodeMode {
     /// Hidden: `DFLAG_PUBLISHED = 0`. Not included in `nodes()` output on peers.
     Hidden,
