@@ -19,14 +19,15 @@ codec, layer 4); this crate owns the connection-driving wrapper:
   the EPMD lookup + dist handshake + local-caller synthesis, returning a
   ready-to-use client. The **standalone** constructor per ADR 0022;
   fabricates a `self_pid`.
-- `PersistentTermLive::with_node(node: &Node, peer, cookie, options)
-  -> Result<(PersistentTermLive, Pid), PersistentTermLiveError>` -- the
-  **Node-bound** constructor per ADR 0022. Borrows a real local pid
-  from the supplied `rizer_node::Node`'s `ProcessRegistry` rather than
-  synthesising one, returning the configured client plus the `Pid` the
-  consumer should `recv` on for reply traffic. Anticipated; lands when
-  the first Node-hosted consumer materialises (likely Wave-4 alongside
-  `rizer-node`'s buildout). See *Identity sources* below.
+- **Node-bound construction** lives on the host crate as
+  [`Node::start_persistent_term_live`](rizer-node.md), per ADR 0025.
+  The Node-bound entry point cannot live on `PersistentTermLive`
+  itself without violating the layer rule (`rizer-node` is layer 7,
+  this crate is layer 5);
+  `Node::start_persistent_term_live` borrows a real local pid from
+  the Node's `ProcessRegistry`, wires this client to the Node-owned
+  adapter, and returns `(PersistentTermLive, Pid)` so the consumer
+  can `recv` on the mailbox. See *Identity sources* below.
 - Four typed methods, one per BIF (`get_all`, `get`, `get_with_default`,
   `info`), each of which encodes its arguments via the sans-io sibling's
   encoder, drives the RPC round trip, and decodes the reply via the
@@ -59,7 +60,8 @@ for the **Node-bound** shape (a hosting `rizer-node`'s
   consumers with no `rizer-node` use this path. This is the
   only constructor shipping today.
 
-- **Node-bound** (`PersistentTermLive::with_node`, anticipated).
+- **Node-bound** (`Node::start_persistent_term_live`, anticipated;
+  hosted on `rizer-node` per ADR 0025).
   When a consumer is running a `rizer_node::Node`, the
   Node-bound constructor borrows a real local pid from the
   Node's `ProcessRegistry`, binds this client to it, and

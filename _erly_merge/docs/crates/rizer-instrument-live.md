@@ -98,16 +98,13 @@ impl InstrumentLive<DistConnection> {
         options: &ConnectOptions,
     ) -> Result<Self, InstrumentLiveError>;
 
-    /// Node-bound constructor per ADR 0022; anticipated. Borrows
-    /// a real local pid from the supplied Node's ProcessRegistry
-    /// and returns it alongside the configured client. Lands when
-    /// the first Node-hosted consumer materialises.
-    pub fn with_node(
-        node: &Node,
-        peer: &NodeName,
-        cookie: &str,
-        options: &ConnectOptions,
-    ) -> Result<(Self, Pid), InstrumentLiveError>;
+    /// Node-bound construction lives on the host crate per ADR 0025:
+    /// see `Node::start_instrument_live` in `rizer-node`. It borrows
+    /// a real local pid from the Node's ProcessRegistry, wires this
+    /// client to the Node-owned adapter, and returns
+    /// `(InstrumentLive, Pid)`. The entry point cannot live on
+    /// `InstrumentLive` itself without violating the layer rule
+    /// (rizer-node is layer 7, this crate is layer 5).
 }
 
 impl<A: Adapter> InstrumentLive<A> {
@@ -200,7 +197,8 @@ for the **Node-bound** shape (a hosting `rizer-node`'s
   Mode-A initiator-only consumers with no `rizer-node` use this
   path. This is the only constructor shipping today.
 
-- **Node-bound** (`InstrumentLive::with_node`, anticipated).
+- **Node-bound** (`Node::start_instrument_live`, anticipated;
+  hosted on `rizer-node` per ADR 0025).
   When a consumer is running a `rizer_node::Node`, the
   Node-bound constructor borrows a real local pid from the
   Node's `ProcessRegistry`, binds this client to it, and

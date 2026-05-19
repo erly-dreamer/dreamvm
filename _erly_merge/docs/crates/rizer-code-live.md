@@ -51,12 +51,14 @@ the codec's public surface.
 - **`CodeLive::with_adapter(adapter, rpc, peer_info)`** -- generic over
   the adapter; the first-class entry point for TLS, bespoke adapters, and
   tests using `MockAdapter`.
-- **`CodeLive::with_node(&Node)`** -- Node-bound identity, Node-owned
-  adapter. Multiple `-live` clients from different BIF families share one
-  dist connection through the Node; identity is real (peer-side
-  `process_info` sees a live pid, IO routing is honest). // requires
-  rizer-node; lands when first Node-hosted consumer materialises per
-  ADR 0022.
+- **Node-bound construction** lives on the host crate as
+  [`Node::start_code_live`](rizer-node.md), per ADR 0025. Multiple
+  `-live` clients from different BIF families share one dist connection
+  through the Node; identity is real (peer-side `process_info` sees a
+  live pid, IO routing is honest). The entry point cannot live on
+  `CodeLive` itself without violating the layer rule (`rizer-node` is
+  layer 7, this crate is layer 5). Lands when the first Node-hosted
+  consumer materialises.
 
 ### Destructive verbs
 

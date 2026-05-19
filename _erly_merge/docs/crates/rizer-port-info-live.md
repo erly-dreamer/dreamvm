@@ -52,11 +52,13 @@ Per ADR 0024, three constructors serve three distinct consumer profiles:
    tests (`MockAdapter`). TLS does not live inside this crate; the
    `Adapter` trait at the sans-io tier is the seam.
 
-3. **`PortInfoLive::with_node(&Node)`** -- Node-bound identity,
-   Node-owned adapter. Multiple `-live` clients from different BIF
-   families share one dist connection through the Node; identity is
-   real. // requires rizer-node; lands when first Node-hosted consumer
-   materialises per ADR 0022.
+3. **Node-bound construction** lives on the host crate as
+   [`Node::start_port_info_live`](rizer-node.md), per ADR 0025.
+   Multiple `-live` clients from different BIF families share one
+   dist connection through the Node; identity is real. The entry
+   point cannot live on `PortInfoLive` itself without violating the
+   layer rule (`rizer-node` is layer 7, this crate is layer 5).
+   Lands when the first Node-hosted consumer materialises.
 
 ## Scope
 
@@ -107,11 +109,12 @@ issued. Drop closes the dist connection via `DistConnection`'s `Drop`.
 
 ### Deferred (with engineering reason)
 
-- **`with_node` constructor.** Per ADR 0024 sequencing, `with_node`
-  lands in a sweep across all `-live` crates once Wave 4 ships
-  `rizer-node` with the adapter-borrow primitive. The scope doc section
-  above documents the constructor shape; implementation is blocked on
-  `rizer-node`'s buildout.
+- **`Node::start_port_info_live` constructor.** Per ADR 0025, the
+  Node-bound entry point lives on `rizer-node` rather than
+  `PortInfoLive`. It lands in a sweep across `rizer-node`'s
+  `Node::start_X_live` surface once Wave 4 ships the adapter-borrow
+  primitive. The scope doc section above documents the constructor
+  shape; implementation is blocked on `rizer-node`'s buildout.
 
 ## Definition of done for v0.1
 

@@ -99,17 +99,13 @@ impl TraceLive {
         options: &ConnectOptions,
     ) -> Result<Self, TraceLiveError>;
 
-    /// Node-bound constructor per ADR 0022; anticipated. Borrows
-    /// a real local pid from the supplied Node's ProcessRegistry
-    /// and returns it alongside the configured client. Lands when
-    /// the first Node-hosted consumer materialises (likely Wave-4
-    /// alongside `rizer-node`'s buildout).
-    pub fn with_node(
-        node: &Node,
-        peer: &NodeName,
-        cookie: &str,
-        options: &ConnectOptions,
-    ) -> Result<(Self, Pid), TraceLiveError>;
+    /// Node-bound construction lives on the host crate per ADR 0025:
+    /// see `Node::start_trace_live` in `rizer-node`. It borrows a
+    /// real local pid from the Node's ProcessRegistry, wires this
+    /// client to the Node-owned adapter, and returns
+    /// `(TraceLive, Pid)`. The entry point cannot live on
+    /// `TraceLive` itself without violating the layer rule
+    /// (rizer-node is layer 7, this crate is layer 5).
 
     /// Start a trace session per the recipe. The returned
     /// `TraceSession` is an iterator of typed events.
@@ -175,7 +171,8 @@ for the **Node-bound** shape (a hosting `rizer-node`'s
   Mode-A initiator-only consumers with no `rizer-node` use this
   path. This is the only constructor shipping today.
 
-- **Node-bound** (`TraceLive::with_node`, anticipated). When a
+- **Node-bound** (`Node::start_trace_live`, anticipated; hosted
+  on `rizer-node` per ADR 0025). When a
   consumer is running a `rizer_node::Node`, the Node-bound
   constructor borrows a real local pid from the Node's
   `ProcessRegistry`, binds this client to it, and returns the
@@ -192,9 +189,9 @@ for the **Node-bound** shape (a hosting `rizer-node`'s
   header, and mailbox-enqueue overhead that defeats the
   port-based design. A future consumer wanting pid-correlated
   trace data would reach for a separate verb (e.g.
-  `TraceLive::with_node_message_tracing`); that's a different
+  `Node::start_trace_live_message_tracing`); that's a different
   data-plane shape, not something to retrofit into
-  `with_node`. Lands when the first Node-hosted consumer
+  `Node::start_trace_live`. Lands when the first Node-hosted consumer
   materialises (likely Wave-4 alongside `rizer-node`'s
   buildout).
 

@@ -20,9 +20,14 @@ per ADR 0017); this crate owns the connection-driving wrapper:
   EPMD lookup + dist handshake + local-caller synthesis, returning a
   ready-to-use client. Standalone constructor per ADR 0022;
   fabricates a `self_pid`.
-- `ClusterLive::with_node(node, peer, cookie, options) ->
-  Result<(ClusterLive, Pid), ClusterLiveError>` -- Node-bound
-  constructor per ADR 0022. Anticipated; lands when the first
+- **Node-bound construction** lives on the host crate as
+  [`Node::start_cluster_live`](rizer-node.md), per ADR 0025. The
+  Node-bound entry point cannot live on `ClusterLive` itself without
+  violating the layer rule (`rizer-node` is layer 7, this crate is
+  layer 5); `Node::start_cluster_live` borrows a real local pid from
+  the Node's `ProcessRegistry`, wires this client to the Node-owned
+  adapter, and returns `(ClusterLive, Pid)` so the consumer can
+  `recv` on the mailbox. Anticipated; lands when the first
   Node-hosted consumer materialises.
 - `ClusterLive::probe()` -- a zero-side-effect liveness check
   (`erlang:node/0`), matching the convention adopted across the
@@ -178,9 +183,10 @@ even though `Session` already wraps adapter errors via
 - **Async adapter (`rizer-cluster-tokio-live` or similar).** The
   `Adapter` trait makes async straightforward when `rizer-erldist-tokio`
   lands. Deferred until that adapter ships.
-- **`with_node` constructor.** Per ADR 0022. Lands with the first
-  Node-hosted consumer (likely alongside `rizer-node`'s Wave-4
-  buildout).
+- **`Node::start_cluster_live` constructor.** Per ADR 0025, the
+  Node-bound entry point lives on `rizer-node` rather than
+  `ClusterLive`. Lands with the first Node-hosted consumer (likely
+  alongside `rizer-node`'s Wave-4 buildout).
 - **Per-call timeout overrides.** v0.1 carries a single client-wide
   default plus the explicit `set_timeout` mutator. Per-call overrides
   on each method (`process_list_with_timeout(...)`) are mechanical

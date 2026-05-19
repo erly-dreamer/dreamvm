@@ -18,15 +18,16 @@ connection-driving wrapper:
 - `SystemInfoLive::connect(local, peer, cookie, options)` --
   the **standalone** constructor per ADR 0022; fabricates a
   `self_pid`.
-- `SystemInfoLive::with_node(node: &Node, peer, cookie, options)
-  -> Result<(SystemInfoLive, Pid), SystemInfoLiveError>` -- the
-  **Node-bound** constructor per ADR 0022. Borrows a real local
-  pid from the supplied `rizer_node::Node`'s `ProcessRegistry`
-  rather than synthesising one, returning the configured client
-  plus the `Pid` the consumer should `recv` on for reply
-  traffic. Anticipated; lands when the first Node-hosted
-  consumer materialises (likely Wave-4 alongside `rizer-node`'s
-  buildout). See *Identity sources* below.
+- **Node-bound construction** lives on the host crate as
+  [`Node::start_system_info_live`](rizer-node.md), per ADR 0025.
+  The Node-bound entry point cannot live on `SystemInfoLive`
+  itself without violating the layer rule (`rizer-node` is
+  layer 7, this crate is layer 5);
+  `Node::start_system_info_live` borrows a real local pid from
+  the Node's `ProcessRegistry`, wires this client to the
+  Node-owned adapter, and returns `(SystemInfoLive, Pid)` so
+  the consumer can `recv` on the mailbox. See *Identity
+  sources* below.
 - Typed methods: `system_info`, `system_info_many`,
   `statistics`, `memory`, `memory_one`, `nodes`,
   `nodes_filtered`, `nodes_with_info`, `system_flag`,
@@ -56,12 +57,13 @@ for the **Node-bound** shape (a hosting `rizer-node`'s
   consumers with no `rizer-node` use this path. This is the
   only constructor shipping today.
 
-- **Node-bound** (`SystemInfoLive::with_node`, anticipated).
-  When a consumer is running a `rizer_node::Node`, the
-  Node-bound constructor borrows a real local pid from the
-  Node's `ProcessRegistry`, binds this client to it, and
-  returns the pid to the consumer so they can `recv` on the
-  mailbox. Reply routing lands in a real mailbox;
+- **Node-bound** (`Node::start_system_info_live`, anticipated;
+  hosted on `rizer-node` per ADR 0025). When a consumer is
+  running a `rizer_node::Node`, the Node-bound constructor
+  borrows a real local pid from the Node's `ProcessRegistry`,
+  binds this client to it, and returns the pid to the consumer
+  so they can `recv` on the mailbox. Reply routing lands in a
+  real mailbox;
   `group_leader: self_pid` becomes meaningful (IO arrives as
   messages, not silent drops); peer-side
   `process_info(Pid, ...)` sees a real live pid. Lands when

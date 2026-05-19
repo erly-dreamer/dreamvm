@@ -101,15 +101,18 @@ for the **Node-bound** shape (a hosting `rizer-node`'s
   (`docs/by-design.md`) is a consequence: IO addressed to the
   fabricated pid is silently discarded.
 
-- **Node-bound** (`Rpc::with_node`, anticipated). When a
-  consumer is running a `rizer_node::Node`, the Node-bound
-  constructor borrows a real local pid from the Node's
-  `ProcessRegistry`, binds rizer-rpc to it, and returns the pid
-  to the consumer so they can `recv` on the mailbox. Reply
-  routing lands in a real mailbox; `group_leader: self_pid` is
-  no longer a no-op (IO arrives as messages the consumer can
-  process); peer-side `process_info(Pid, ...)` sees a real live
-  pid. Lands when the first Node-hosted consumer materialises
+- **Node-bound** (`Node::start_rpc`, anticipated; hosted on
+  `rizer-node` per ADR 0025). When a consumer is running a
+  `rizer_node::Node`, the Node-bound constructor borrows a real
+  local pid from the Node's `ProcessRegistry`, binds rizer-rpc
+  to it, and returns the pid to the consumer so they can `recv`
+  on the mailbox. Reply routing lands in a real mailbox;
+  `group_leader: self_pid` is no longer a no-op (IO arrives as
+  messages the consumer can process); peer-side
+  `process_info(Pid, ...)` sees a real live pid. The constructor
+  cannot live on `Rpc` itself without violating the layer rule
+  (`rizer-node` is layer 7, `rizer-rpc` is layer 4); see ADR 0025.
+  Lands when the first Node-hosted consumer materialises
   (probably during Wave-4's `rizer-node` buildout).
 
 The two constructors share the rest of the public surface
@@ -156,20 +159,24 @@ on which constructor was used.
   Useful for diagnostic logging and for tests that need to
   verify which pid will appear in outbound envelopes; not
   required for normal call/cast/poll flow.
-- `pub fn Rpc::with_node(node: &Node, spawn_negotiated: bool) -> (Rpc, Pid)`
-  -- builds a state machine bound to a real local pid borrowed
-  from the supplied `Node`'s `ProcessRegistry` (the **Node-bound**
-  constructor per ADR 0022). Returns the configured `Rpc` plus
-  the `Pid` the consumer should `recv` on for reply traffic and
-  IO arriving via the Gleader slot. The pid is allocated by the
-  Node at construction time and unregistered when the `Rpc` is
-  dropped. Anticipated; lands when the first Node-hosted
-  consumer materialises (likely Wave-4 alongside `rizer-node`'s
-  buildout). `Node` is `rizer_node::Node`; consumers that do
-  not own a Node use [`Rpc::new`] instead. The returned `Pid`
-  has a real `Mailbox`, so replies land in addressable storage
-  and `group_leader: self_pid` becomes meaningful (IO arrives
-  as messages, not silent drops).
+- **Node-bound construction** lives on the host crate as
+  [`Node::start_rpc`](rizer-node.md), per ADR 0025. The
+  signature is
+  `pub fn Node::start_rpc(&self, spawn_negotiated: bool) -> (Rpc, Pid)`.
+  It builds a state machine bound to a real local pid borrowed
+  from the Node's `ProcessRegistry` and returns the configured
+  `Rpc` plus the `Pid` the consumer should `recv` on for reply
+  traffic and IO arriving via the Gleader slot. The pid is
+  allocated by the Node at construction time and unregistered
+  when the `Rpc` is dropped. The entry point cannot live on
+  `Rpc` itself without violating the layer rule (`rizer-node`
+  is layer 7, this crate is layer 4); consumers that do not own
+  a Node use [`Rpc::new`] instead. The returned `Pid` has a
+  real `Mailbox`, so replies land in addressable storage and
+  `group_leader: self_pid` becomes meaningful (IO arrives as
+  messages, not silent drops). Anticipated; lands when the
+  first Node-hosted consumer materialises (likely Wave-4
+  alongside `rizer-node`'s buildout).
 - `pub fn Rpc::call(&mut self, module: Atom, function: Atom, args: Term) -> (PendingId, DistMessage)`
   -- synthesises a fresh alias-reference, records pending state
   under it, and returns the `DistMessage::RegSend` ready to feed

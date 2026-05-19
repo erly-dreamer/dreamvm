@@ -34,23 +34,50 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**ADR-0022 / ADR-0024 `with_node` placement**. Promoted to
-*Now* now that the Open Q 14 alias-reply bug is closed (see
-*Last completed*). The scope-doc declaration `impl Rpc { fn
-with_node(&Node, ...) }` cannot live as written (rizer-rpc
-layer 4 vs rizer-node layer 7); ADR 0024 names three
-resolutions (feature-gated dep, sibling `rizer-rpc-node`
-adapter crate, or `Node::start_rpc` on `Node` itself).
-Architectural decision, not implementation. Secondary items:
-the remaining `#[ignore]`'d realotp test
-(`process_info_responder_supported_key`) needs either rex
-protocol completion (OTP's `features_request` prelude) or a
-scope-doc trim of the process_info responder claim. The
-known `mailbox_exit_noconnection_on_fixture_kill` flaky test
-under workspace-parallel load deserves the harness's
-`try_with_retry` primitive applied to its assertion.
+**Realotp test residuals.** Two known gaps carried over from
+the post-Wave-4 audit pass:
+
+- The `#[ignore]`'d `process_info_responder_supported_key`
+  test needs either rex protocol completion (OTP's
+  `features_request` prelude) or a scope-doc trim of the
+  process_info responder claim. The right call is probably
+  "trim the scope-doc claim until the rex features_request
+  prelude lands, then re-enable the test"; verify the trim
+  path is honest about what rizer-node responds to today.
+- The known flaky
+  `mailbox_exit_noconnection_on_fixture_kill` test under
+  workspace-parallel load wants `rizer-otp-harness`'s
+  `try_with_retry` primitive applied to its assertion. Small
+  fix; one file. Verify it removes the flake under both
+  `cargo test --workspace -- --test-threads=1` and the
+  default parallel run.
+
+Both are bounded; close them before promoting Wave 5
+(`rizer-cover-live`) into *Now*.
 
 ## Last completed
+
+**ADR 0025: `with_node` placement resolved.** The deferred
+implementation question from ADR 0024 closes with option 3
+(Node owns the entry points). `Rpc::with_node(&Node, ...)`
+and the 15 anticipated `XLive::with_node(&Node, ...)`
+constructors are rewritten across all 22 affected scope docs
+as `Node::start_rpc` / `Node::start_X_live` -- methods on
+`rizer-node` (layer 7) that take a downward dep on each
+client crate. Option 1 (feature-gated dep) was dead on
+arrival: Cargo cycle (`rizer-node` already deps `rizer-rpc`)
+plus layer-rule violation regardless of feature gating.
+Option 2 (sibling `rizer-X-live-node` adapter crate per
+family) was rejected under the CLAUDE.md shapeless-new-crates
+non-goal -- ~16 thin single-file constructor-shim crates with
+no independent responsibility, no oracle, no consumer profile
+distinct from the underlying `-live` crate. ADR 0025 carries
+the decision and rationale; the scope-doc sweep updated 22
+files (rizer-rpc.md, rizer-node.md, 20 -live scope docs
+including the four not-yet-landed ones). No code change yet;
+the actual `Node::start_X` surface lands when the first
+Node-hosted consumer (rizer-tools operator tool's UW-022
+multi-family RPC need) asks for it.
 
 **Post-Wave-4 bug fix + audit pass.** The
 `reply_gen_call` alias-path delivery bug (scope-doc Open
@@ -233,22 +260,6 @@ runs.
   non-deterministic oracle scenarios are a known deferred item.
   Detail in `docs/crates/rizer-erldist.md` Open Q8 and
   `crates/xtask/src/oracle/erldist_canon.rs`.
-- **ADR-0022 / ADR-0024 `with_node` placement.** The scope-doc
-  declaration `impl Rpc { fn with_node(&Node, ...) }` cannot
-  live as written: rizer-rpc is layer 4, rizer-node is layer 7,
-  and check-layers rejects the upward dep. ADR 0024 contemplates
-  three resolutions (feature-gated dep with `node` feature in
-  rizer-rpc; a sibling `rizer-rpc-node` adapter crate at layer 7;
-  or moving the entry point onto `Node` itself as
-  `Node::start_rpc(spawn_negotiated) -> (Rpc, Pid)`). Pick when
-  rizer-node chunks 3-5 land and the first node-bound consumer
-  surface materialises. Same architectural choice applies to the
-  family of `XLive::with_node` constructors across the
-  phase-9.5 `-live` crates that ADR 0024 contemplates -- the
-  resolution should be uniform across the family. The scope-doc
-  declarations in `rizer-rpc.md` and all `-live` crate scope
-  docs that name `with_node` are aspirational until this is
-  resolved.
 Crate-specific open questions live in the *Open questions*
 section of each crate's scope doc under `docs/crates/`. Pull
 the relevant scope doc when working on that crate; the

@@ -1002,10 +1002,17 @@ wrappers that own initiator-side state machines) ships two
 constructors:
 
 - A **standalone** constructor that fabricates a `self_pid` --
-  used when the consumer has no `Node`.
-- A **Node-bound** constructor (typically `XLive::with_node` or
-  `Rpc::with_node`) that borrows a real local pid from a
-  hosting Node and binds the client state machine to it.
+  used when the consumer has no `Node`. Lives on the client
+  crate as `Rpc::new` / `XLive::connect`.
+- A **Node-bound** constructor that borrows a real local pid
+  from a hosting Node and binds the client state machine to it.
+  Per ADR 0025, this entry point lives on `rizer-node` (not on
+  the client crate), since the client crates sit at layer 4 / 5
+  and `rizer-node` at layer 7 -- the dep can only run downward.
+  Each family gets a `Node::start_X` method that allocates a
+  fresh local pid via the process registry, wires the client
+  state machine to the Node-owned adapter, and returns
+  `(Client, Pid)` so the consumer can `recv` on the mailbox.
 
 The Node-bound side calls `Node::allocate_client_pid` (or an
 equivalent registry primitive) to get a freshly-allocated pid
@@ -1028,6 +1035,46 @@ pid that nobody listens on. Both shapes are valid; the
 constructor chosen by the consumer determines which one
 applies.
 
+#### Canonical Node-bound construction surface
+
+Per ADR 0025, `rizer-node` exposes one constructor method per
+hostable client family. Each method is a short shim: allocate a
+client pid via the process registry, borrow the Node-owned
+adapter, hand both to the family's `with_adapter` entry point,
+and return the configured client plus the allocated pid.
+
+- `Node::start_rpc(&self, spawn_negotiated: bool) -> (Rpc, Pid)`
+  -- the canonical RPC client.
+- `Node::start_app_runtime_live(&self) -> (AppRuntimeLive, Pid)`
+- `Node::start_cluster_live(&self) -> (ClusterLive, Pid)`
+- `Node::start_code_live(&self) -> (CodeLive, Pid)`
+- `Node::start_cprof_live(&self) -> (CprofLive, Pid)`
+- `Node::start_eprof_live(&self) -> (EprofLive, Pid)`
+- `Node::start_file_live(&self) -> (FileLive, Pid)`
+- `Node::start_fprof_live(&self) -> (FprofLive, Pid)`
+- `Node::start_global_live(&self) -> (GlobalLive, Pid)`
+- `Node::start_instrument_live(&self) -> (InstrumentLive, Pid)`
+- `Node::start_msacc_live(&self) -> (MsaccLive, Pid)`
+- `Node::start_net_kernel_live(&self) -> (NetKernelLive, Pid)`
+- `Node::start_persistent_term_live(&self) -> (PersistentTermLive, Pid)`
+- `Node::start_pg_live(&self) -> (PgLive, Pid)`
+- `Node::start_port_info_live(&self) -> (PortInfoLive, Pid)`
+- `Node::start_process_info_live(&self) -> (ProcessInfoLive, Pid)`
+- `Node::start_supervisor_live(&self) -> (SupervisorLive, Pid)`
+- `Node::start_sys_live(&self) -> (SysLive, Pid)`
+- `Node::start_system_info_live(&self) -> (SystemInfoLive, Pid)`
+- `Node::start_trace_live(&self) -> (TraceLive, Pid)`
+
+The exact extra arguments per family (peer, cookie, adapter
+options, family-specific config) follow each family's
+`with_adapter` signature; the methods above are the canonical
+surface shape, not the literal full signatures. The adapter-
+borrow primitive each method uses is internal to `rizer-node`
+(per ADR 0025; the shape -- `&mut Adapter`, `Rc<RefCell<...>>`,
+typed handle -- is settled in this crate's buildout). New
+client families adopt the same `Node::start_X[_live]` pattern
+from day one in their scope docs.
+
 ### Internal subsystems
 
 The scope doc declares which subsystems exist; their internals
@@ -1042,10 +1089,12 @@ single-commit buildout. The seven subsystems are:
    three-`Uint32`-word references via
    `rizer_symbols::Ref::new(node, creation, &[u32; 3])`. Both
    live under the `Node` mutably; allocations are O(1). The
-   registry exposes `allocate_client_pid()` so client-style
-   crates (e.g. `rizer-rpc::Rpc::with_node`) can borrow a real
-   local pid with a fresh `Mailbox` -- the Node-bound half of
-   the ADR 0022 two-constructor pattern.
+   registry exposes `allocate_client_pid()` so the Node-bound
+   constructor methods (`Node::start_rpc`, `Node::start_X_live`;
+   see *Canonical Node-bound construction surface* above) can
+   borrow a real local pid with a fresh `Mailbox` -- the
+   Node-bound half of the ADR 0022 two-constructor pattern,
+   hosted on `rizer-node` per ADR 0025.
 
 2. **Mailbox manager.** Per-pid `VecDeque<MailboxEvent>` plus a
    wakeup signal. `Node::subscribe(pid)` hands the consumer a

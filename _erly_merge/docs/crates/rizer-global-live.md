@@ -19,15 +19,15 @@ connection-driving wrapper:
   performs the EPMD lookup + dist handshake + local-caller
   synthesis, returning a ready-to-use client. The **standalone**
   constructor per ADR 0022; fabricates a `self_pid`.
-- `GlobalLive::with_node(node: &Node, peer, cookie, options)
-  -> Result<(GlobalLive, Pid), GlobalLiveError>` -- the
-  **Node-bound** constructor per ADR 0022. Borrows a real local
-  pid from the supplied `rizer_node::Node`'s `ProcessRegistry`
-  rather than synthesising one, returning the configured client
-  plus the `Pid` the consumer should `recv` on for reply
-  traffic. Anticipated; lands when the first Node-hosted
-  consumer materialises (likely Wave-4 alongside `rizer-node`'s
-  buildout). See *Identity sources* below.
+- **Node-bound construction** lives on the host crate as
+  [`Node::start_global_live`](rizer-node.md), per ADR 0025.
+  The Node-bound entry point cannot live on `GlobalLive`
+  itself without violating the layer rule (`rizer-node` is
+  layer 7, this crate is layer 5); `Node::start_global_live`
+  borrows a real local pid from the Node's `ProcessRegistry`,
+  wires this client to the Node-owned adapter, and returns
+  `(GlobalLive, Pid)` so the consumer can `recv` on the
+  mailbox. See *Identity sources* below.
 - Two typed methods, one per BIF (`registered_names`,
   `whereis_name`), each of which encodes its arguments via the
   sans-io sibling's encoder, drives the RPC round trip, and
@@ -60,7 +60,8 @@ for the **Node-bound** shape (a hosting `rizer-node`'s
   with no `rizer-node` use this path. This is the only
   constructor shipping today.
 
-- **Node-bound** (`GlobalLive::with_node`, anticipated). When
+- **Node-bound** (`Node::start_global_live`, anticipated;
+  hosted on `rizer-node` per ADR 0025). When
   a consumer is running a `rizer_node::Node`, the Node-bound
   constructor borrows a real local pid from the Node's
   `ProcessRegistry`, binds this client to it, and returns the

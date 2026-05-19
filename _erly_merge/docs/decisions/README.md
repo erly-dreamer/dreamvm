@@ -129,7 +129,19 @@ one that links the old.
   standalone Mode-A, `with_adapter` for non-default transports
   (TLS, bespoke), `with_node` for Node-hosted multi-family use.
   Implementation rides Wave 4 once `rizer-node` materialises
-  `Rpc::with_node` and the Node-side adapter-borrow primitive.
+  the Node-bound entry points and the Node-side adapter-borrow
+  primitive; ADR 0025 closes the layer-rule placement question.
+- [0025](0025-node-owned-node-bound-constructors.md) --
+  Amends ADR 0024's `with_node` placement. The Node-bound
+  constructor for every client-style crate lives on
+  `rizer-node` as `Node::start_X` (one method per family),
+  not on the client crate as `XLive::with_node(&Node)`.
+  Resolves the layer-rule conflict (client crates at layer
+  4-5 cannot import `rizer-node` at layer 7) by hosting the
+  Node-bound surface where its dependencies fit. Rejects
+  feature-gated dep (Cargo cycle + layer rule) and sibling
+  `rizer-X-live-node` adapter crates (shapeless-new-crates
+  non-goal).
 
 ## Format
 
