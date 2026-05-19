@@ -20,6 +20,14 @@ pub struct NodeConfig {
     pub bind: SocketAddr,
     /// Node creation counter. Must not be zero (ADR 0012).
     pub creation: u32,
+    /// EPMD connection options used during listener registration.
+    ///
+    /// Controls which EPMD daemon the node registers with (port, address).
+    /// Defaults to `rizer_epmd_blocking::ConnectOptions::default()`, which
+    /// connects to `localhost:4369` unless `ERL_EPMD_PORT` / `ERL_EPMD_ADDRESS`
+    /// are set. Tests that spin up a per-test epmd set this to the fixture port
+    /// so the node and the fixture share the same EPMD instance.
+    pub epmd: rizer_epmd_blocking::ConnectOptions,
     /// Optional consumer-supplied handler for inbound `SPAWN_REQUEST` messages.
     pub spawn_handler: Option<Box<dyn SpawnHandler>>,
     /// How to respond to `global` protocol messages from peers.

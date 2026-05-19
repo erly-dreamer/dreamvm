@@ -78,6 +78,7 @@ pub struct Node {
     cookie: String,
     mode: NodeMode,
     listener: NodeListener,
+    epmd_opts: rizer_epmd_blocking::ConnectOptions,
     peer_registry: PeerRegistry,
     process_registry: ProcessRegistry,
     named_processes: NamedProcessRegistry,
@@ -103,13 +104,12 @@ impl Node {
     pub fn start(config: NodeConfig) -> Result<Self, NodeError> {
         config.validate()?;
         let identity = make_handshake_identity(&config);
-        let listener = bind(
-            config.bind,
-            identity,
-            config.cookie.clone(),
-            AcceptOptions::default(),
-        )
-        .map_err(map_bind_error)?;
+        let accept_opts = AcceptOptions {
+            epmd: config.epmd.clone(),
+            ..AcceptOptions::default()
+        };
+        let listener = bind(config.bind, identity, config.cookie.clone(), accept_opts)
+            .map_err(map_bind_error)?;
         Self::from_parts(config, NodeListener::Epmd(listener))
     }
 
@@ -143,6 +143,7 @@ impl Node {
             cookie: config.cookie,
             mode: config.mode,
             listener,
+            epmd_opts: config.epmd,
             peer_registry: PeerRegistry::new(),
             process_registry,
             named_processes: NamedProcessRegistry::new(),
@@ -662,7 +663,12 @@ impl Node {
                 NoPeer,
             }
             let poll_result = if let Some(entry) = self.peer_registry.get_mut(&name) {
-                match entry.connection.poll(Duration::ZERO) {
+                // A small but non-zero timeout (1 ms) lets the driver do a
+                // real socket read and detect TCP close / EOF. Duration::ZERO
+                // causes the driver to skip the read entirely, leaving
+                // connection errors and peer-initiated closes undetected until
+                // the tick-based dead-peer timeout fires (~60s by default).
+                match entry.connection.poll(Duration::from_millis(1)) {
                     Ok(events) => PollResult::Events(events),
                     Err(DistBlockingError::PeerNotResponding) => PollResult::PeerNotResponding,
                     Err(e) => PollResult::Error(e.to_string()),
@@ -723,13 +729,16 @@ impl Node {
             HandshakeRole::Initiator,
             self.dflags,
         );
-        let conn =
-            connect(&identity, peer, &self.cookie, &ConnectOptions::default()).map_err(|e| {
-                NodeError::ConnectFailed {
-                    node: peer.clone(),
-                    reason: e.to_string(),
-                }
-            })?;
+        let conn_opts = ConnectOptions {
+            epmd: self.epmd_opts.clone(),
+            ..ConnectOptions::default()
+        };
+        let conn = connect(&identity, peer, &self.cookie, &conn_opts).map_err(|e| {
+            NodeError::ConnectFailed {
+                node: peer.clone(),
+                reason: e.to_string(),
+            }
+        })?;
 
         let peer_info = conn.peer().clone();
         let negotiated = conn.negotiated_flags();

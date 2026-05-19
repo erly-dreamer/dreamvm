@@ -43,6 +43,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use rizer_epmd_blocking;
 use rizer_erldist::{DistMessage, SpawnResult};
 use rizer_erldist_blocking::{ConnectOptions, DFlags, HandshakeIdentity, HandshakeRole};
 use rizer_erldist_blocking::{DFlag, connect_at};
@@ -80,6 +81,7 @@ fn make_config(creation: u32) -> NodeConfig {
         mode: NodeMode::Hidden,
         bind: bind_addr(),
         creation,
+        epmd: rizer_epmd_blocking::ConnectOptions::default(),
         spawn_handler: None,
         global_strategy: GlobalStrategy::HonestStub,
         net_kernel_strategy: NetKernelStrategy::Minimal,
@@ -95,6 +97,7 @@ fn make_config_named(name: &str, creation: u32, cookie: &str) -> NodeConfig {
         mode: NodeMode::Hidden,
         bind: bind_addr(),
         creation,
+        epmd: rizer_epmd_blocking::ConnectOptions::default(),
         spawn_handler: None,
         global_strategy: GlobalStrategy::HonestStub,
         net_kernel_strategy: NetKernelStrategy::Minimal,

@@ -153,6 +153,7 @@ pub enum MailboxError {
 }
 
 /// An event delivered to a [`Mailbox`].
+#[derive(Debug)]
 pub enum MailboxEvent {
     /// A regular Erlang message.
     Message(Term),

@@ -1927,10 +1927,12 @@ dependencies = [
 name = "rizer-node"
 version = "0.0.0"
 dependencies = [
+ "rizer-epmd-blocking",
  "rizer-erldist",
  "rizer-erldist-blocking",
  "rizer-etf",
  "rizer-otp-harness",
+ "rizer-rpc",
  "rizer-symbols",
  "thiserror",
 ]

@@ -14,6 +14,7 @@ pub enum PeerDirection {
 }
 
 /// Why a peer node disconnected.
+#[derive(Debug)]
 pub enum NodeDownReason {
     /// Clean TCP close.
     Closed,
