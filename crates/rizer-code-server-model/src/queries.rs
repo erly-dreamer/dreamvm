@@ -22,12 +22,23 @@ use crate::model::{ModuleVersion, Snapshot};
 /// Returns `false` only when a load would trigger an auto-purge that kills
 /// at least one running process. Callers wanting the full outcome should
 /// use [`crate::would_load`] and inspect [`crate::LoadOutcome`].
+///
+/// Note: the deleted state (`current=None, old=Some(v)`) is always safe,
+/// even when `holders_of_old` is non-empty. Auto-purge in the OTP code
+/// server is conditioned on `erlang:module_loaded(Mod)` being true; in the
+/// deleted state the module is not loaded, so no purge can occur on load.
 pub fn is_safe_to_load(snap: &Snapshot, module: &Atom) -> bool {
     match snap.modules.get(module) {
         None => true,
-        Some(s) => match &s.old {
-            None => true,
-            Some(_) => s.holders_of_old.is_empty(),
+        Some(s) => match (&s.current, &s.old) {
+            // No old slot: no auto-purge can occur.
+            (_, None) => true,
+            // Current present, old present with holders: auto-purge would
+            // kill the holders.
+            (Some(_), Some(_)) => s.holders_of_old.is_empty(),
+            // Deleted state (current=None, old=Some): module is not loaded,
+            // so erlang:module_loaded returns false and no auto-purge occurs.
+            (None, Some(_)) => true,
         },
     }
 }

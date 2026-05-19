@@ -543,3 +543,55 @@ fn already_current_snapshot_unchanged_with_old_present() {
     assert_eq!(outcome, LoadOutcome::AlreadyCurrent);
     assert_eq!(new_snap, original);
 }
+
+// ---------------------------------------------------------------------------
+// is_safe_to_load -- deleted state with holders is safe
+// ---------------------------------------------------------------------------
+
+#[test]
+fn is_safe_to_load_deleted_state_with_holders_is_safe() {
+    // current=None, old=Some("1.0.0"), holders={p1}.
+    // Module is in deleted state: erlang:module_loaded returns false,
+    // so no auto-purge can occur on load. is_safe_to_load must return true.
+    let module = atom("myapp");
+    let holder = pid("node@host", 7, 0);
+    let mut holders = BTreeSet::new();
+    holders.insert(holder);
+    let state = ModuleState {
+        current: None,
+        old: Some(ver("1.0.0")),
+        holders_of_old: holders,
+    };
+    let snap = snap_with(module.clone(), state);
+    assert!(
+        is_safe_to_load(&snap, &module),
+        "deleted state with holders must be safe: no auto-purge can occur"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// would_load -- zombie entry (current=None, old=None)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn load_zombie_entry_treated_as_initial_load() {
+    // Zombie state: current=None, old=None. Arises after delete+purge leaves
+    // the map entry behind. would_load must treat this as InitialLoad and
+    // produce a valid snapshot with current=Some(new_version), old=None.
+    let module = atom("myapp");
+    let state = ModuleState {
+        current: None,
+        old: None,
+        holders_of_old: BTreeSet::new(),
+    };
+    let snap = snap_with(module.clone(), state);
+    let (new_snap, outcome) = would_load(&snap, &module, ver("2.0.0"));
+    assert_eq!(outcome, LoadOutcome::InitialLoad);
+    let s = new_snap.modules.get(&module).unwrap();
+    assert_eq!(s.current, Some(ver("2.0.0")));
+    assert!(s.old.is_none());
+    assert!(s.holders_of_old.is_empty());
+    new_snap
+        .validate()
+        .expect("valid after load from zombie state");
+}
