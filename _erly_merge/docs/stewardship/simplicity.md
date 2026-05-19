@@ -124,6 +124,97 @@ Rust idiom prevails on syntax (builder methods, `&str` versus
 above are the ones that converge with the broader Erlang/Elixir
 ecosystem the project ships into.
 
+## State machines emit unsolicited messages via outbound queues
+
+When a sans-io state machine needs to react to an inbound
+event by emitting one or more outbound messages -- without
+the consumer having asked for them -- the right shape is an
+internal queue that callers drain, **not** a wider
+`on_event` return signature.
+
+The canonical case is `rizer_rpc::Rpc::on_event`: when a peer
+sends `MONITOR_P` targeting our synthesised `self_pid`, the
+state machine must answer `MONITOR_P_EXIT` with reason
+`noproc` to mirror OTP's local runtime behaviour (otherwise
+the peer's `io.erl:1664-1685 execute_request` hangs forever).
+The naive shape would be to change `on_event` from
+`-> Option<PendingId>` to
+`-> (Option<PendingId>, Option<DistMessage>)` (or
+`Vec<DistMessage>`). That breaks every existing driver loop
+across `rizer-anchor`, `rizer-cluster`, `rizer-otp-harness`,
+and 17 `-live` wrappers -- 20+ call sites for one new
+auto-emit case.
+
+The pattern that lives in the codebase instead:
+
+```rust
+struct Rpc {
+    // ... existing state ...
+    outbound: VecDeque<DistMessage>,
+}
+
+impl Rpc {
+    pub fn on_event(&mut self, event: &DistEvent) -> Option<PendingId> {
+        // ... existing handling ...
+        if needs_auto_reply(event, &self.self_pid) {
+            self.outbound.push_back(build_auto_reply(event));
+        }
+        // ...
+    }
+
+    /// Drain the next outbound auto-reply (or `None` when the
+    /// queue is empty). Drivers drain after every `on_event`
+    /// batch and feed each message to the adapter's `send`.
+    pub fn take_outbound(&mut self) -> Option<DistMessage> {
+        self.outbound.pop_front()
+    }
+
+    pub fn on_disconnect(&mut self) {
+        // ... existing handling ...
+        self.outbound.clear();  // do not resurrect stale auto-replies
+    }
+}
+```
+
+Driver loops drain with a tight pattern:
+
+```rust
+for ev in &events {
+    rpc.on_event(ev);
+}
+while let Some(out) = rpc.take_outbound() {
+    adapter.send(out)?;
+}
+```
+
+Why this shape:
+
+- **Existing `on_event` signature stays.** Adding new
+  auto-emit cases later requires no signature changes; the
+  queue absorbs them transparently. The cost of the next
+  auto-emit is one `push_back` call in `on_event` plus one
+  variant in `DistMessage`, not a workspace-wide refactor.
+- **`take_outbound` is single-message FIFO.** Each call pops
+  one. Callers naturally bail on the first send error
+  (`adapter.send(out)?`) without losing the rest of the
+  queue -- they remain available on the next drain.
+- **`on_disconnect` clears.** A reconnect must not
+  resurrect auto-replies that were queued against the
+  previous connection's peer pids.
+- **No `Send + Sync` plumbing.** Unlike a callback-shaped
+  surface, the queue is interior to the `&mut Rpc` -- it
+  inherits the existing thread-affinity model.
+
+This pattern generalises to any sans-io state machine that
+needs to emit unsolicited wire-side messages in response to
+peer signals. `rizer-erldist` does not have this surface
+today (its `DistEvent` returns events and lets callers
+decide what to send); when a `DistEvent` shape arrives that
+demands an auto-emit -- the `mark_pending` -> `ok_simultaneous`
+case in the simultaneous-connect tiebreak was a near miss --
+the right move is to add the queue rather than widen
+`DistEvent` into outbound semantics.
+
 ## Pre-1.0 dead-code policy
 
 Pre-1.0, dead variants and unused fields are deleted, not

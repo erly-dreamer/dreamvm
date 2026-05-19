@@ -2349,20 +2349,36 @@ trigger for revisiting.
     (and `rpc:block_call`, see *`process_info` responder
     semantics* above) cover the deliberate path today.
 
-12. **`#[doc(hidden)] pub` test-seam policy.** Four seams
-    exist in the v0.1 surface: `Node::start_no_epmd`,
-    `Node::connect_at_addr`, `pub mod identity`,
-    `pub mod names`, plus `ProcessRegistry::
-    set_next_id_for_test`. Each is genuinely test-only
-    (binds without EPMD; connects without EPMD lookup;
-    exposes the internal registry types for unit tests
-    that don't go through Node). The `#[doc(hidden)] pub`
-    pattern is conventional for test-only-but-exposed APIs
-    but accumulates pre-1.0. Trigger for revisiting: the
-    1.0 readiness sweep moves these behind a `test-helpers`
-    cargo feature (gated dev-dep enable). Until then the
-    seams stay as-is; their existence is documented here
-    so the 1.0 sweep does not surprise.
+12. **`#[doc(hidden)] pub` test-seam policy.** Seven seams
+    exist in the v0.1 surface:
+    1. `pub mod identity` (re-exports `ProcessRegistry`).
+    2. `pub mod names` (re-exports `NamedProcessRegistry`).
+    3. `ProcessRegistry::set_next_id_for_test`.
+    4. `Node::start_no_epmd` (binds without EPMD
+       registration).
+    5. `Node::connect_at_addr` (outbound dial bypassing the
+       EPMD lookup).
+    6. `Node::_test_mark_outbound_pending` (Q5 -- seeds the
+       pending-outbound set for tiebreak tests).
+    7. `Node::_test_clear_outbound_pending` (Q5 -- companion
+       to the above).
+
+    Each is genuinely test-only (the modules expose internal
+    registry types for unit tests that don't go through
+    Node; the `start_no_epmd` / `connect_at_addr` pair lets
+    tests bind / connect without EPMD; the `_test_*` pair
+    lets tests deterministically exercise listener-side
+    handshake decisions that depend on outbound-pending
+    state). The `#[doc(hidden)] pub` pattern is conventional
+    for test-only-but-exposed APIs but accumulates pre-1.0.
+    Trigger for revisiting: the 1.0 readiness sweep moves
+    these behind a `test-helpers` cargo feature (gated
+    dev-dep enable). Until then the seams stay as-is; their
+    existence is documented here so the 1.0 sweep does not
+    surprise. The count grows when a new test exercises a
+    handshake / registry path that production callers
+    cannot reach via the public surface; update this entry
+    when it does.
 
 ## Notes on design choices
 
@@ -2436,7 +2452,7 @@ are tempting:
   shutdown / panic-handling complexity that does not earn its
   keep at this layer. Consumers that want a thread wrap the
   poll loop themselves.
-- **`#[doc(hidden)] pub` test seams in v0.1.** Five seams
+- **`#[doc(hidden)] pub` test seams in v0.1.** Seven seams
   ride on the v0.1 surface: `Node::start_no_epmd` (binds
   without registering with EPMD; mirrors the
   `rizer-erldist-blocking::bind_without_epmd` pattern),
@@ -2444,15 +2460,21 @@ are tempting:
   lookup; mirrors `connect_at`), `pub mod identity` and
   `pub mod names` (expose `ProcessRegistry` /
   `NamedProcessRegistry` for unit tests that exercise
-  registry mechanics directly), plus the internal
+  registry mechanics directly), the internal
   `ProcessRegistry::set_next_id_for_test` counter-winding
-  helper. Each is genuinely test-only; the `#[doc(hidden)]`
-  marker keeps them out of generated docs but they ride
-  the public crate surface. The 1.0 readiness sweep moves
-  them behind a `test-helpers` cargo feature (gated dev-dep
-  enable in consuming test crates); until then the pattern
-  matches sibling crates and Pre-1.0 discipline allows it.
-  Open question 16 carries the trigger.
+  helper, and the
+  `Node::_test_mark_outbound_pending` /
+  `Node::_test_clear_outbound_pending` pair (Q5 -- seeds
+  the pending-outbound set for the simultaneous-connect
+  tiebreak tests, which cannot otherwise drive the listener
+  predicate deterministically). Each is genuinely test-only;
+  the `#[doc(hidden)]` marker keeps them out of generated
+  docs but they ride the public crate surface. The 1.0
+  readiness sweep moves them behind a `test-helpers` cargo
+  feature (gated dev-dep enable in consuming test crates);
+  until then the pattern matches sibling crates and Pre-1.0
+  discipline allows it. Open question 12 carries the
+  trigger.
 - **Mailbox pressure model is OTP-faithful.** Default
   `Unbounded` matches OTP's mailbox semantics
   (`erl_message.c::queue_messages` does no bounds check on
