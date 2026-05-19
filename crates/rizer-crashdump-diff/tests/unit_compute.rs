@@ -428,10 +428,14 @@ fn module_no_delta_when_identical() {
 // ---------------------------------------------------------------------------
 
 fn make_proc_section(pid: &str, spawned_as: &str) -> String {
+    make_proc_section_with_heap(pid, spawned_as, 233)
+}
+
+fn make_proc_section_with_heap(pid: &str, spawned_as: &str, stack_heap: u64) -> String {
     format!(
         "=proc:{pid}\n\
          State: Waiting\n\
-         Heap0: 233\n\
+         Stack+heap: {stack_heap}\n\
          OldHeap: 0\n\
          Heap unused: 20\n\
          OldHeap unused: 0\n\
@@ -637,6 +641,62 @@ fn ets_shrunk() {
 }
 
 #[test]
+fn ets_grew_same_size_mem_only() {
+    // size unchanged, memory_bytes grew -> classified as Grew per scope doc
+    // tiebreaker: "same-size-but-different-memory entries surface under
+    // whichever direction the memory delta points."
+    let bytes_a = make_dump_with_ets(&make_ets_section("my_table", 10, 500));
+    let bytes_b = make_dump_with_ets(&make_ets_section("my_table", 10, 1000));
+
+    let cd_a = from_bytes(&bytes_a).expect("parse a");
+    let cd_b = from_bytes(&bytes_b).expect("parse b");
+    let d = diff(&cd_a, &cd_b);
+
+    let t = d.ets_tables.iter().find(|t| t.name.as_str() == "my_table");
+    assert!(t.is_some(), "expected ETS delta for my_table");
+    assert!(
+        matches!(
+            t.unwrap().change,
+            EtsChange::Grew {
+                old_size: 10,
+                new_size: 10,
+                ..
+            }
+        ),
+        "expected Grew (size_delta==0, mem_delta>0), got {:?}",
+        t.unwrap().change
+    );
+}
+
+#[test]
+fn ets_shrunk_same_size_mem_only() {
+    // size unchanged, memory_bytes shrunk -> classified as Shrunk per scope doc
+    // tiebreaker: "same-size-but-different-memory entries surface under
+    // whichever direction the memory delta points."
+    let bytes_a = make_dump_with_ets(&make_ets_section("my_table", 10, 1000));
+    let bytes_b = make_dump_with_ets(&make_ets_section("my_table", 10, 500));
+
+    let cd_a = from_bytes(&bytes_a).expect("parse a");
+    let cd_b = from_bytes(&bytes_b).expect("parse b");
+    let d = diff(&cd_a, &cd_b);
+
+    let t = d.ets_tables.iter().find(|t| t.name.as_str() == "my_table");
+    assert!(t.is_some(), "expected ETS delta for my_table");
+    assert!(
+        matches!(
+            t.unwrap().change,
+            EtsChange::Shrunk {
+                old_size: 10,
+                new_size: 10,
+                ..
+            }
+        ),
+        "expected Shrunk (size_delta==0, mem_delta<0), got {:?}",
+        t.unwrap().change
+    );
+}
+
+#[test]
 fn ets_no_delta_when_identical() {
     let bytes = make_dump_with_ets(&make_ets_section("my_table", 10, 500));
     let cd = from_bytes(&bytes).expect("parse");
@@ -650,24 +710,46 @@ fn ets_no_delta_when_identical() {
 
 #[test]
 fn heap_deltas_sorted_by_abs_delta_desc() {
-    // Two processes: one with large heap diff, one with small.
-    // Ensure the larger abs delta appears first.
+    // Dump A: both processes have the same heap size (100 words).
+    // Dump B: <0.1.0> grows by 500 words; <0.2.0> grows by 10 words.
+    // The larger abs delta (<0.1.0>) must sort first.
     let body_a = format!(
-        "{}\n{}",
-        make_proc_section("<0.1.0>", "mod:fun/0"),
-        make_proc_section("<0.2.0>", "mod:fun/0"),
+        "{}{}",
+        make_proc_section_with_heap("<0.1.0>", "mod:fun/0", 100),
+        make_proc_section_with_heap("<0.2.0>", "mod:fun/0", 100),
     );
-    // In b: <0.1.0> has a larger heap section
-    // We can't easily control heap_total_words via text fixture here since
-    // it's derived from Heap0. Let's just verify the ordering holds on a
-    // self-diff (empty list) and trust the sort_by clause is correct.
-    // A comprehensive heap-sort test requires two dumps with genuinely
-    // different heap sizes which the real-fixture tests exercise.
-    let bytes = build_dump(&body_a);
-    let cd = from_bytes(&bytes).expect("parse");
-    let d = diff(&cd, &cd);
-    // Identity -> empty, ordering is vacuously satisfied.
-    assert!(d.heap_deltas.is_empty());
+    let body_b = format!(
+        "{}{}",
+        make_proc_section_with_heap("<0.1.0>", "mod:fun/0", 600),
+        make_proc_section_with_heap("<0.2.0>", "mod:fun/0", 110),
+    );
+    let bytes_a = build_dump(&body_a);
+    let bytes_b = build_dump(&body_b);
+    let cd_a = from_bytes(&bytes_a).expect("parse a");
+    let cd_b = from_bytes(&bytes_b).expect("parse b");
+    let d = diff(&cd_a, &cd_b);
+
+    assert_eq!(d.heap_deltas.len(), 2, "expected two heap deltas");
+    // Sort is abs(delta) descending. <0.1.0> delta=500, <0.2.0> delta=10.
+    assert_eq!(
+        d.heap_deltas[0].delta, 500,
+        "larger abs delta must sort first"
+    );
+    assert_eq!(
+        d.heap_deltas[1].delta, 10,
+        "smaller abs delta must sort second"
+    );
+    // Confirm identity by pid string (pid carries the local node name).
+    assert!(
+        d.heap_deltas[0].pid.to_string().contains(".1.0>"),
+        "expected pid <0.1.0>, got {}",
+        d.heap_deltas[0].pid
+    );
+    assert!(
+        d.heap_deltas[1].pid.to_string().contains(".2.0>"),
+        "expected pid <0.2.0>, got {}",
+        d.heap_deltas[1].pid
+    );
 }
 
 #[test]
