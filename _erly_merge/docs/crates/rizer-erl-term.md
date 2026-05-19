@@ -60,9 +60,9 @@ pub fn parse_term(bytes: &[u8]) -> Result<Term, ParseError>;
 `probe` returns `true` if `bytes` look like a `file:consult/1`-compatible
 Erlang term source file: valid UTF-8 whose first non-whitespace character
 (after skipping comments) is a legal term starter (`{`, `[`, `"`, `'`, a
-digit, `$`, `<`, `-`, or a lowercase letter). This is a **weak probe** --
-consumers must run it last, after all binary-format probes. Never panics;
-no allocation. Per ADR 0018.
+digit, `$`, `<`, `-`, `#`, or a lowercase letter). This is a **weak
+probe** -- consumers must run it last, after all binary-format probes.
+Never panics; no allocation. Per ADR 0018.
 
 `parse_terms` is the general form: parses zero or more
 period-terminated terms, ignoring inter-term whitespace and
@@ -146,7 +146,6 @@ pub enum ParseErrorKind {
     UnterminatedString,
     UnterminatedAtom,
     UnterminatedBinary,
-    UnterminatedComment,            // never -- `%` runs to EOL
     BadCharEscape { detail: String },
     BadStringEscape { detail: String },
     BadAtomEscape { detail: String },
@@ -397,13 +396,14 @@ bounds-checked by a preceding guard (peek/match/length-check).
    If a consumer ships a `.appup` written in latin-1, add a
    `parse_terms_with_encoding` entry that takes an explicit
    encoding hint.
-3. **Long-string handling.** ETF's `STRING_EXT` is capped at
-   65,535 bytes. Erlang sources can contain longer
-   double-quoted strings, which OTP encodes as a list of
-   small-integers. v0.1 emits `Term::String` for strings up
-   to that cap and falls back to `Term::List`-of-
-   `Term::SmallInteger` for longer ones. Document and test
-   the boundary.
+3. **Long-string handling.** The parser always emits
+   `Term::List`-of-`Term::SmallInteger` for double-quoted
+   strings, regardless of length. The `rizer-etf` encoder
+   may optimize to `STRING_EXT` at encode time for lists
+   whose elements are all bytes and whose length fits within
+   65,535. The boundary behaviour (parser always List;
+   encoder sometimes STRING_EXT) should be documented with
+   a test asserting the parser-side invariant.
 4. **Comment-preserving variant.** See Out of scope. Tracked
    here for future visibility; not v0.1.
 5. **Numeric-literal corner cases.** Integers like
