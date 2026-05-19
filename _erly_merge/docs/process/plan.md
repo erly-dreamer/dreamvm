@@ -34,73 +34,55 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Wave 4: `rizer-node` Mode B + Mode C.** In progress. Chunks
-1-2 landed (type scaffold + identity + named processes; then
-`Node::start` with TCP listener bind, EPMD registration via
-`rizer-erldist-blocking::bind`, Mode B acceptor loop in `poll`,
-outbound `connect` / `disconnect`, peer registry). 19 tests;
-gates green. Chunk 3 next: mailbox manager (subscribe + overflow
-policies), `send`, link / monitor / exit, `GenCallEnvelope`
-decoder + `reply_gen_call`, `NodeReplyHandle` queue. Chunks 4-5
-follow per task list. The ADR-0022 / ADR-0024 `with_node`
-constructors are deferred to a post-Wave-4 sweep: rizer-rpc is
-layer 4 and rizer-node is layer 7, so the scope-doc declaration
-`impl Rpc { fn with_node(&Node, ...) }` cannot live as written.
-ADR 0024 contemplates three resolutions (feature-gated dep,
-sibling `rizer-rpc-node` crate, or moving the entry point to
-`rizer-node`); picking among them is a design decision, not a
-chunk-3 implementation. Captured in *Open questions*.
+**ADR-0022 / ADR-0024 `with_node` placement.** Promoted from
+*Open questions* now that `rizer-node` exists. The scope-doc
+declaration `impl Rpc { fn with_node(&Node, ...) }` cannot live
+as written (rizer-rpc layer 4 vs rizer-node layer 7).
+Three resolutions per ADR 0024: feature-gated dep, sibling
+`rizer-rpc-node` adapter crate at layer 7, or moving the entry
+point onto `Node` itself as `Node::start_rpc(spawn_negotiated)
+-> (Rpc, Pid)`. Make the architectural call; once the rpc-side
+shape lands, the matching sweep across phase-9.5 `-live` crates
+(adding `XLive::with_node`) follows. The chunk-4 in-process TCP
+test harness gap (a `flush_peer_then_drain` helper for the
+10 #[ignore]d unit tests) is the secondary item for this slot,
+non-blocking since chunk-5 realotp tests cover the same surface
+against a real OTP peer.
 
 ## Last completed
 
-**Wave 4 chunk 2: rizer-node lifecycle.** `Node::start` validates
-config and binds the dist listener via
-`rizer_erldist_blocking::bind` (which owns the EPMD registration
-through `EpmdRegistration`). `#[doc(hidden)] start_no_epmd` test
-seam mirrors `bind_without_epmd`. `Node::poll(timeout)` drains
-pending TCP accepts within a deadline + per-accept 1 ms slice,
-emits `PeerConnected` / `InboundHandshakeFailed`, drives each
-connected peer's tick to surface `PeerDisconnected` on
-`PeerNotResponding` / channel errors. `Node::connect` +
-`#[doc(hidden)] connect_at_addr` test seam (mirrors
-`connect_at`); `Node::disconnect`. Mode B clears
-`DFLAG_PUBLISHED`; Mode C keeps it (responders are chunk 4).
-`PeerRegistry` (crate-private) tracks per-peer
-direction / creation / dflags / DistConnection. Tests: real
-in-process TCP handshakes via `bind_without_epmd` exercise the
-acceptor (no mocks needed -- the acceptor's path goes through
-real handshake state machine). Review-fix removed three temporal
-"later chunk" comments. 19 tests; gates green.
+**Wave 4: `rizer-node` Mode B + Mode C.** Five chunks across
+the full crate buildout. **Chunk 1**: type scaffold + identity
+allocation + named-process registry. **Chunk 2**: `Node::start`
+with listener bind + EPMD registration via
+`rizer_erldist_blocking::bind`, Mode B acceptor in `poll`,
+outbound `connect` / `disconnect`, peer registry. **Chunk 3**:
+mailbox manager + `Mailbox` handle, `Node::send` to all five
+target shapes, link / monitor / exit, `GenCallEnvelope::
+try_from_term` for both Mref and Alias wire shapes,
+`reply_gen_call`, `NodeReplyHandle` queue, `invoke_handler`
+catch_unwind primitive. **Chunk 4**: SPAWN_REQUEST / SPAWN_REPLY
+dispatch with handler panic semantics, Mode C global / net_kernel
+/ sys / process_info responders. **Chunk 5**: real-OTP
+integration tests via `OtpFixture` (eight passing tests covering
+Mode B / Mode C visibility, inbound + outbound RegSend,
+SPAWN_REQUEST refuse round-trip, NodeDown on fixture kill,
+link / monitor across nodes), plus the `NodeConfig.epmd` field
+threading. Status flipped to `ready (v0.1)`. 33 passing unit
+tests + 10 #[ignore]d unit tests (in-process TCP harness gap;
+chunk-5 realotp covers the same surface against real OTP) +
+8 ignored realotp tests (all pass when run with --ignored).
 
 
 ## Up next
 
-### Foundation buildout, Waves 2-5
+### Foundation buildout, Wave 5
 
-Scope docs for nine new crates plus four widened crates landed
-end-to-end: dist / cluster / node / live-coverage foundation.
-New crates: `rizer-anchor`, `rizer-dist-pool`, `rizer-cluster-
-strategy`, `rizer-cluster-fanout`, `rizer-erldist-tls-blocking`,
-`rizer-node`, `rizer-erl-rewrite`, `rizer-cover-live`, plus the
-`rizer_companion` Erlang library. Widened in place: `rizer-
-erldist`, `rizer-erldist-blocking`, `rizer-rpc`, `rizer-cluster`.
-Pre-1.0 widening; no version bumps. Per-crate detail in
-`docs/crates/<name>.md`; implementation runs in five waves with
-Wave 4 now in *Now* (Waves 1-3 done).
+Waves 1-4 done. Remaining capstone is `rizer-cover-live` plus
+the wishlist-sweep follow-ups that benefit from rizer-node now
+existing as a consumer.
 
-**Wave 3: Fanout, TLS, rewriter.** Done.
-`rizer-cluster-fanout` composes pool + strategy + cluster into
-multi-node fan-out with per-target failure isolation.
-`rizer-erldist-tls-blocking` ships rustls-backed TLS dist (sibling
-of plaintext, same `Adapter` trait). `rizer-erl-rewrite` ships the
-AST-rewriter framework downstream of `rizer-erl-ast` with
-desugar / renumber / instrument / uninstrument passes; no
-dist-tier dependency.
-
-**Wave 4: Node participation.** Now in *Now* (see above).
-
-**Wishlist-sweep follow-ups.** Surfaced during the sweep and
-parked behind the Wave 4 / Wave 5 buildout:
+**Wishlist-sweep follow-ups.** Surfaced during the wishlist sweep:
 
 - Realotp tests for the destructive verbs in `rizer-sys-live`
   and `rizer-supervisor-live`. Unit-test coverage shipped; the
