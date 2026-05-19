@@ -516,10 +516,15 @@ impl OtpFixture {
             tail: Box::new(Term::Nil),
         };
 
+        // At-least-once semantic: every call performs one full lookup attempt
+        // before consulting `deadline` for retries. `budget = Duration::ZERO`
+        // means "one attempt, no retry" -- not "no attempts."
+        let mut attempted = false;
         loop {
-            if Instant::now() >= deadline {
+            if attempted && Instant::now() >= deadline {
                 return false;
             }
+            attempted = true;
             let local_id = self.local_identity("harness_regwait");
             let local_node = local_id.node_name.clone();
             let peer = self.peer_node_name();

@@ -34,53 +34,52 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**`reply_gen_call` alias-path delivery bug** (scope doc Open
-Q 14). The post-Wave-4 audit surfaced this via three realotp
-tests: the inbound `'$gen_call'` envelope decode works
-end-to-end (request term arrives in the mailbox correctly),
-but the `DistMessage::AliasSend` reply emitted by
-`Node::reply_gen_call` does not reach the OTP-side
-`gen_server:call`, which times out. The bug blocks three
-v0.1 capabilities the scope doc claims work: inbound
-`gen_server:call`, `sys`-protocol round-trip via gen_call,
-and `process_info` responder.
-
-Reviewer's leading hypotheses: (a) `peek_or_synthetic_pid`
-returns a pid whose `creation` doesn't match what the peer
-expects for our node; (b) `DFLAG_ALTACT_SIG` may need to be
-in `DFlags::default()` for OTP 27+ to accept inbound
-`DOP_ALIAS_SEND`; (c) `DFLAG_ALIAS` negotiation symmetry
-issue. Three `#[ignore]`'d realotp tests
-(`inbound_gen_call_decode_and_reply`,
-`process_info_responder_supported_key`,
-`system_message_handler_get_state`) un-ignore once the
-fix lands.
-
-**ADR-0022 / ADR-0024 `with_node` placement** is the next-up
-item once the alias-reply bug is closed. The scope-doc
-declaration `impl Rpc { fn with_node(&Node, ...) }` cannot
-live as written (rizer-rpc layer 4 vs rizer-node layer 7);
-ADR 0024 names three resolutions (feature-gated dep, sibling
-`rizer-rpc-node` adapter crate, or `Node::start_rpc` on
-`Node` itself). Architectural decision, not implementation.
+**ADR-0022 / ADR-0024 `with_node` placement**. Promoted to
+*Now* now that the Open Q 14 alias-reply bug is closed (see
+*Last completed*). The scope-doc declaration `impl Rpc { fn
+with_node(&Node, ...) }` cannot live as written (rizer-rpc
+layer 4 vs rizer-node layer 7); ADR 0024 names three
+resolutions (feature-gated dep, sibling `rizer-rpc-node`
+adapter crate, or `Node::start_rpc` on `Node` itself).
+Architectural decision, not implementation. Secondary items:
+the remaining `#[ignore]`'d realotp test
+(`process_info_responder_supported_key`) needs either rex
+protocol completion (OTP's `features_request` prelude) or a
+scope-doc trim of the process_info responder claim. The
+known `mailbox_exit_noconnection_on_fixture_kill` flaky test
+under workspace-parallel load deserves the harness's
+`try_with_retry` primitive applied to its assertion.
 
 ## Last completed
 
-**Post-Wave-4 audit pass.** ADR-0005 release-readiness walk
-performed (the audit should have run before the Status flip;
-caught up). Public surface drift caught and reconciled (the
-self-walk missed it; the dispatched fresh-eyes review caught
-four real items including a phantom `NodeConfig.tls` field,
-a phantom `EpmdRegistrationFailed` variant, the `BindFailed`
-field name, and fake dependencies in the front matter). DoD
-bullets reconciled honestly; Open questions 14-16 added with
-explicit triggers. The 10 chunk-4 `#[ignore]`'d in-process
-TCP unit tests deleted, superseded by realotp coverage; the
-realotp suite now runs live by default (8 originally passing
-+ 2 new passing + 3 new `#[ignore]`'d for Open Q 14).
-thiserror `source` field detection added to
-`docs/upstream-footguns.md`. Five `#[doc(hidden)] pub` test
-seams documented with 1.0-sweep migration plan.
+**Post-Wave-4 bug fix + audit pass.** The
+`reply_gen_call` alias-path delivery bug (scope-doc Open
+Q 14) is closed: `rizer-symbols::Ref::new` stripped trailing
+zero ids, corrupting OTP's 5-word alias-pid-refs (where
+`refn[3] | (refn[4] << 32)` encodes the alias-owner pid as a
+64-bit value, with `refn[4] = 0` for small pids). OTP's
+`erts_pid_ref_lookup` rejects refs whose `len !=
+ERTS_PID_REF_NUMBERS` (5 on 64-bit); the message dropped
+silently. Fix: preserve `ids.len()` exactly. Also found and
+fixed during the investigation: `classify_system_message`
+only matched tuple-shaped requests but `sys.erl`'s bare-atom
+shapes (get_state, get_status, resume, suspend) didn't
+route; `wait_for_registered_name(_, Duration::from_millis(0))`
+always returns false (latent harness bug, partial fix
+applied). 11 realotp tests pass live by default; 1 ignored
+(process_info / rex features_request gap); 1 known flake.
+
+The audit pass that preceded the bug fix walked the ADR-0005
+release-readiness checklist (which had been skipped before
+the Status flip), caught Public surface drift the self-walk
+missed (the dispatched fresh-eyes review found a phantom
+`NodeConfig.tls` field, a phantom `EpmdRegistrationFailed`
+variant, the `BindFailed` field name, and fake dependencies),
+reconciled DoD bullets honestly, added Open questions 14-16
+with explicit triggers, deleted 10 chunk-4 in-process TCP
+unit tests superseded by realotp coverage, dropped `#[ignore]`
+from the realotp suite, and added a `thiserror` `source`
+field-detection entry to `docs/upstream-footguns.md`.
 
 **Wave 4: `rizer-node` Mode B + Mode C.** Five chunks across
 the full crate buildout (scaffold + lifecycle + message-plane

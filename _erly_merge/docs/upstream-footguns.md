@@ -541,6 +541,49 @@ lives in our code (or "N/A: documented only").
 - **Filed upstream?** No -- this is a general distributed-systems
   shape, not an OTP-specific bug.
 
+## Wire-format ref encoding
+
+### OTP encodes ref classification partially via wire word count; do NOT canonicalize ref ids by stripping trailing zeros
+
+- **Audit:** does any code that constructs / normalises / compares `Reference`
+  values touch the `ids` slice length? Does it strip trailing zeros, pad to a
+  fixed length, or otherwise change the count?
+- **What bit us:** `rizer-symbols::Ref::new` originally stripped trailing zero
+  ids before storing, on the reasonable-looking premise that
+  `Ref::new(n, c, &[1, 2])` and `Ref::new(n, c, &[1, 2, 0, 0, 0])` should
+  compare equal. The premise is wrong for OTP refs. OTP uses the wire word
+  count to classify ref types:
+  - **3 words**: ordinary reference (`erlang:make_ref/0`).
+  - **5 words on 64-bit** (`ERTS_PID_REF_NUMBERS = ERTS_REF_NUMBERS + 2`, per
+    `erts/emulator/beam/erl_term.h:775`): alias-bearing reference where
+    `refn[3] | (refn[4] << 32)` encodes the alias-owner pid as a 64-bit value.
+    When the owner pid is small, `refn[4]` is zero -- stripping it turns a
+    valid 5-word alias-pid-ref into an invalid 4-word ref.
+  - **4 words on 32-bit** (same encoding, single-word pid).
+  - Magic refs follow a similar pattern with a different marker bit in
+    `refn[1]`.
+  When `rizer-node`'s `reply_gen_call` round-tripped an OTP-allocated
+  alias-pid-ref with `refn[4] = 0`, the strip produced a 4-word ref on the
+  outbound wire. OTP's `erts_pid_ref_lookup` (per
+  `erts/emulator/beam/erl_bif_unique.h:259-277`) rejects refs whose `len !=
+  ERTS_PID_REF_NUMBERS` with `am_undefined`, and `erts_proc_sig_send_dist_altact_msg`
+  drops silently at `erl_proc_sig_queue.c:2329`. Result: every `gen_server:call`
+  reply timed out without error. Took several focused debugging hours plus
+  capturing actual wire bytes to localize.
+  Round-trip unit tests in `rizer-erldist` did NOT catch this because both
+  encode and decode used the same strip; rizer-side symmetry hid the
+  rizer/OTP asymmetry.
+- **Mitigation:** `rizer-symbols::Ref::new` preserves `ids.len()` exactly; no
+  canonicalisation. Two refs constructed with `&[1, 2]` and `&[1, 2, 0, 0, 0]`
+  are NOT equal (they round-trip to different wire bytes and OTP treats them
+  as different terms). The docstring at `crates/rizer-symbols/src/reference.rs`
+  carries the warning.
+- **General principle:** wire-format types whose semantics OTP encodes via
+  bit-pattern or length conventions MUST be round-tripped against real OTP,
+  not just against our own encoder/decoder. The asymmetric-failure pattern
+  here (rizer round-trip works, OTP round-trip silently drops) is exactly
+  what differential testing is for.
+
 ## Rust ecosystem libraries
 
 ### `thiserror` treats any field literally named `source` as an error source
