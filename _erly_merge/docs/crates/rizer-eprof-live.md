@@ -23,17 +23,19 @@ for longer profiling passes.
 The component pieces already exist in the toolbox:
 
 - `rizer-rpc` builds `rpc:call` envelopes targeting
-  `eprof:start/0`, `eprof:log/1`, `eprof:start_profiling/1`,
+  `eprof:start/0`, `eprof:log/1`, `eprof:start_profiling/2`,
   `eprof:stop_profiling/0`, `eprof:analyze/2`, `eprof:stop/0`,
-  `file:read_file/1`, `file:delete/1`, and `timer:sleep/1`.
+  `file:read_file/1`, `file:delete/1`, `timer:sleep/1`, and
+  `erlang:processes/0`.
 - `rizer-erldist-blocking` carries those envelopes over
   distribution.
 - `rizer-eprof` parses the analysis text written by `eprof:analyze/2`
   into typed `EprofAnalysis` values.
 
 What this crate adds is the glue: an `EprofScope` enum that maps Rust
-variants to rootset lists, the `sample(scope, duration)` sugar that
-drives the full gen_server-start / log / profiling / analyze /
+variants to rootset lists, an `EprofPattern` type for the trace-pattern
+argument, the `sample(scope, pattern, duration)` sugar that drives the
+full gen_server-start / log / profiling / analyze /
 file-retrieve / parse sequence with window-aware timeouts and a
 connection type that carries the dist control plane.
 
@@ -59,8 +61,10 @@ References:
   - `start/0` (line 93): starts the eprof gen_server.
   - `stop/0` (line 98): stops the gen_server; returns `stopped`.
   - `log/1` (line 323): redirect output to file.
-  - `start_profiling/1` (line 335): rootset as `[atom() | pid()]`;
-    returns `profiling` or `{error, Reason}`.
+  - `start_profiling/1` (line 335): rootset-only variant; not
+    wrapped (crate always passes a pattern).
+  - `start_profiling/2` (line 345): rootset + pattern; the variant
+    wrapped by this crate. Returns `profiling` or `{error, Reason}`.
   - `stop_profiling/0` (line 379): returns `profiling_stopped` or
     `profiling_already_stopped`.
   - `analyze/2` (line 145): `analyze(total, [])` writes aggregated
@@ -80,17 +84,34 @@ Tool builders reach for this crate when they need:
 ## Scope
 
 A single connection type with eight BIF wrappers (`start/0`,
-`log/1`, `start_profiling/1` via `EprofScope`, `stop_profiling/0`,
-`analyze/2`, `stop/0`, plus internal `file:read_file/1` and
-`file:delete/1`), an `EprofScope` enum, one `sample` sugar method,
-and a typed error.
+`log/1`, `start_profiling/2` via `EprofScope` + `EprofPattern`,
+`stop_profiling/0`, `analyze/2`, `stop/0`, plus internal
+`file:read_file/1` and `file:delete/1`), an `EprofScope` enum,
+an `EprofPattern` type, one `sample` sugar method, and a typed error.
 
 ### Crate-wide shape
 
 ```text
 pub enum EprofScope {
-    All,
+    Empty,
     Named(Vec<Atom>),
+    AllProcesses,
+}
+
+pub struct EprofPattern {
+    pub module:   PatternPart,
+    pub function: PatternPart,
+    pub arity:    PatternArity,
+}
+
+pub enum PatternPart { Any, Atom(Atom) }
+pub enum PatternArity { Any, Exact(u32) }
+
+impl EprofPattern {
+    pub const ANY: Self;
+    pub fn module(name: Atom) -> Self;
+    pub fn module_function(module: Atom, function: Atom) -> Self;
+    pub fn mfa(module: Atom, function: Atom, arity: u32) -> Self;
 }
 
 pub struct EprofLive<A: Adapter = DistConnection> { /* private */ }
@@ -122,14 +143,18 @@ impl<A: Adapter> EprofLive<A> {
     pub fn sample(
         &mut self,
         scope: &EprofScope,
+        pattern: &EprofPattern,
         duration: Duration,
     ) -> Result<EprofAnalysis, EprofLiveError>;
 
     // Fine-grained controls.
     pub fn start(&mut self) -> Result<(), EprofLiveError>;
     pub fn log(&mut self) -> Result<(), EprofLiveError>;
-    pub fn start_profiling(&mut self, scope: &EprofScope)
-        -> Result<(), EprofLiveError>;
+    pub fn start_profiling(
+        &mut self,
+        scope: &EprofScope,
+        pattern: &EprofPattern,
+    ) -> Result<(), EprofLiveError>;
     pub fn stop_profiling(&mut self) -> Result<(), EprofLiveError>;
     pub fn analyze(&mut self) -> Result<EprofAnalysis, EprofLiveError>;
     pub fn stop(&mut self) -> Result<(), EprofLiveError>;
@@ -197,10 +222,14 @@ pub enum EprofLiveError {
 
 1. **`sample` drives a complete lifecycle sequence.** `stop_profiling`
    is attempted if `start_profiling` succeeded. `eprof:stop/0` is
-   attempted only if the sleep step also succeeded. On sleep failure,
-   the gen_server is left running (idempotent for subsequent sessions:
-   `already_started` is treated as Ok). The first failure is returned;
-   cleanup errors are dropped. See `docs/by-design.md` ->
+   attempted only if the sleep step also succeeded. If
+   `start_profiling` itself fails (including mid-way through the
+   `AllProcesses` pid-expansion step), no tracing was installed;
+   `stop_profiling` and `stop` are not called and the gen_server is
+   left running (idempotent for subsequent sessions: `already_started`
+   is treated as Ok). On sleep failure, the gen_server is similarly
+   left running. The first failure is returned; cleanup errors are
+   dropped. See `docs/by-design.md` ->
    "Why do `-live` `sample()` wrappers silently discard cleanup
    errors?" for the family-wide rationale.
 2. **`start_profiling` / `stop_profiling` return unit.** eprof's
@@ -267,14 +296,6 @@ pub enum EprofLiveError {
   total mode covers the most common tool-builder need (aggregate
   per-node timing); procs mode surfaces when a consumer needs
   per-process attribution. Lands when a consumer surfaces it.
-- **`EprofScope` with trace pattern (start_profiling/2,3).** The
-  `start_profiling/2` and `start_profiling/3` variants add a
-  `{M, F, A}` trace pattern to narrow profiling to specific
-  functions. Engineering reason: the most common pattern is full-
-  node profiling (All scope); function-scoped profiling is more
-  naturally served by cprof which has zero overhead for untraced
-  functions. Lands when a consumer surfaces a latency-sensitive
-  workload that needs eprof's per-MFA timing with a narrow pattern.
 - **Configurable temp file path.** Fixed path simplifies the API;
   a configurable path requires coordination between the consumer
   and the remote node. Lands if a consumer needs concurrent sessions.
@@ -289,7 +310,9 @@ pub enum EprofLiveError {
   `EprofLive::start_profiling`, `EprofLive::stop_profiling`,
   `EprofLive::analyze`, `EprofLive::stop`, `EprofLive::sample`,
   `EprofLive::peer`, `EprofLive::close` implemented as documented.
-- `EprofScope` enum with `All` and `Named` variants.
+- `EprofScope` enum with `Empty`, `Named`, and `AllProcesses` variants.
+- `EprofPattern` struct with `PatternPart` and `PatternArity` enums;
+  `ANY`, `module`, `module_function`, and `mfa` constructors.
 - `EprofLiveError` defined with all listed variants.
 - `From<EprofError>` and `From<SpawnNotNegotiated>` implemented.
 - Layer 5 entry in `crates/xtask/src/main.rs::layer_map`.
@@ -297,7 +320,7 @@ pub enum EprofLiveError {
 - Unit tests:
   - `tests/wire_encoding.rs`: argument encoding for all nine
     envelope encoders (eprof:start, eprof:stop, eprof:log,
-    start_profiling All/Named-single/Named-multiple,
+    start_profiling Empty/Named-single/Named-multiple/AllProcesses,
     stop_profiling, analyze, file:read_file, file:delete,
     timer:sleep). Small/Integer boundary verified for sleep args.
   - `tests/lifecycle.rs`: mock-adapter sequencing -- fine-grained
@@ -314,8 +337,8 @@ pub enum EprofLiveError {
     connection reuse.
   - `src/error.rs` inline unit tests: per-variant display, From impls.
 - Real-OTP integration tests (`tests/realotp.rs`, `#[ignore]`):
-  sample(All, 50ms) -> non-empty analysis; fine-grained sequence;
-  named scope (code_server).
+  sample(AllProcesses, ANY, 50ms) -> non-empty analysis;
+  fine-grained sequence; named scope (code_server).
 - All five preflight gates green.
 - Roadmap row updated to `ready (v0.1)`.
 
