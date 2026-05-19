@@ -740,11 +740,21 @@ crate does.
   asserts the `Auto` path resolves to `FormPatch` and the
   resulting snapshot is non-empty. Cross-language scenario
   verifies the Elixir line-coverage fallback works.
-- **Cluster integration test**: `OtpFixture` builds a
-  three-node cluster; `ClusterCoverSession::survey` returns
-  one `CoverageSnapshot` per node; killing one node
-  mid-survey lands one entry in `FleetResult::failures`
-  while the other two land in `successes`.
+- **Cluster integration test**: three independent
+  `OtpFixture` instances (each with its own ephemeral
+  EPMD per the harness shape), wired together rizer-side
+  via a connector factory that maps `NodeName -> DistConnection`
+  per `rizer-cluster-fanout`'s `tests/realotp.rs` pattern.
+  `ClusterCoverSession::survey` returns one `CoverageSnapshot`
+  per node; killing one node mid-survey (`drop(fixture)`)
+  lands one entry in `FleetResult::failures` while the
+  other two land in `successes`. The 3-fixture template
+  imports cluster-fanout's `TEST_SERIAL_LOCK` and `TIMEOUT`
+  conventions (60s per-RPC ceiling rather than the 15s
+  baseline, because 3+ concurrent BEAMs CPU-starve under
+  workspace-parallel load). No new harness primitives are
+  required for this; reuse the existing `OtpFixture`
+  surface.
 - **No oracle file.** Per ADR 0016 (adapter-crate oracle
   carve-out), this crate's wire shapes are the underlying
   BIF / RPC contracts owned by `rizer-rpc`, `rizer-cluster`,
