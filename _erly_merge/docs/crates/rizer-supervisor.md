@@ -169,9 +169,12 @@ subset if a consumer surfaces who needs that property.
 `{ok, Pid}` or `{ok, Pid, Info}`; the typed result collapses both
 into `RestartChildOk { pid, info: Option<Term> }` where `info` is
 `Some` only for the 3-tuple form. Documented `{error, Reason}`
-outcomes (`running`, `restarting`, `not_found`, plus term-shaped
-start-link failures like `{already_started, Pid}`) surface via
-`SupervisorError::ChildMutationFailed { reason: ChildMutationReason }`.
+outcomes (`running`, `restarting`, `not_found`, `simple_one_for_one`,
+plus term-shaped start-link failures like `{already_started, Pid}`)
+surface via `SupervisorError::ChildMutationFailed { reason:
+ChildMutationReason }`. The `simple_one_for_one` arm fires for every
+`restart_child` call against a `simple_one_for_one` supervisor
+(`supervisor.erl:1113-1114`).
 
 **`terminate_child(SupRef, Id)` returns
 `Result<(), SupervisorError>`.** OTP returns `ok` on success;
@@ -246,14 +249,10 @@ cannot fail.
   and the four live-only error variants live in
   `rizer-supervisor-live`. ADR 0017 split that surface out so the
   sans-io property is preserved by construction.
-- **`supervisor:start_child/2`.** The remaining unimplemented mutating
-  verb. Takes a `ChildSpec` term that needs typed-decoder work shared
-  with `get_childspec`; deferred until a consumer profile drives that
-  type machinery (tool-builder test still passes -- a deployment
-  orchestrator wants this -- but it pulls in spec-decoding scope the
-  wishlist sweep is not addressing). `restart_child/2`,
-  `terminate_child/2`, and `delete_child/2` ship in this crate under
-  *Destructive verbs* below.
+(`supervisor:start_child/2` is in-domain but deferred -- see
+*Deferred (with engineering reason)* below. `restart_child/2`,
+`terminate_child/2`, and `delete_child/2` ship in this crate
+under *Destructive verbs* above.)
 - **Supervisor lifecycle.** `start_link/2,3`, `stop/1,3` are
   lifecycle operations, not queries.
 - **`check_childspecs/1,2`.** Static validation of child spec shapes
@@ -285,7 +284,29 @@ cannot fail.
   and legacy tuple-form specs; a typed decoder must handle both shapes
   cleanly, which is non-trivial to test without committed fixtures from
   both OTP generations. Earns its place when a consumer profile
-  surfaces that needs structured spec fields.
+  surfaces that needs structured spec fields. Also load-bearing for
+  `start_child/2` below.
+- **`supervisor:start_child/2`.** The remaining unimplemented
+  mutating verb (`restart_child/2`, `terminate_child/2`,
+  `delete_child/2` ship). Tool-builder test passes -- deployment
+  orchestrators want this -- but the encoder takes a `ChildSpec`
+  on the way *in*, which requires the same typed-decoder
+  machinery the *Typed ChildSpec parsing* entry above defers.
+  *Engineering reason:* shipping a `Term`-shaped encoder would
+  push the spec-construction burden to every caller and lock us
+  into a `Term`-passthrough API that the typed-ChildSpec work
+  would have to rename or migrate away from later. *Trigger to
+  ship:* the typed `ChildSpec` lands (consumer profile surfaces
+  for spec pattern-matching; committed fixtures cover both
+  map-form and legacy tuple-form); at that point
+  `encode_start_child_call` takes the typed struct and produces
+  the wire shape directly. Both reply forms (`{ok, Pid}` and
+  `{ok, Pid, Info}`) are already covered by `RestartChildOk` --
+  the encoder is the load-bearing piece. Failure atoms
+  (`already_present`, `{already_started, Pid}`, term-shaped
+  start-link errors) route through `ChildMutationReason::Other`
+  initially; a future widening adds typed variants if the call
+  patterns earn them.
 - **`supervisor:get_callback_module/1`.** Returns `{ok, atom() |
   undefined}` for the callback module of a running supervisor by pid.
   *Engineering reason:* takes a `pid()` argument (different calling

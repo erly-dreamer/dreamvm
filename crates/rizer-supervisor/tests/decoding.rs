@@ -485,6 +485,24 @@ fn restart_child_error_not_found_is_typed() {
     ));
 }
 
+/// `restart_child` on a `simple_one_for_one` supervisor returns
+/// `{error, simple_one_for_one}` for ANY id (`supervisor.erl:1113-1114`).
+/// The atom is in the documented Error type at `supervisor.erl:683`;
+/// it must route to the typed `SimpleOneForOne` variant, NOT
+/// `Other(atom(simple_one_for_one))`.
+#[test]
+fn restart_child_error_simple_one_for_one_is_typed() {
+    let reply = Term::Tuple(vec![atom_term("error"), atom_term("simple_one_for_one")]);
+    let err = parse_restart_child_reply(reply, RESTART_CHILD).expect_err("error");
+    assert!(matches!(
+        err,
+        SupervisorError::ChildMutationFailed {
+            reason: ChildMutationReason::SimpleOneForOne,
+            ..
+        }
+    ));
+}
+
 #[test]
 fn restart_child_error_term_reason_is_other() {
     // Start-link failure: {error, {already_started, Pid}}.

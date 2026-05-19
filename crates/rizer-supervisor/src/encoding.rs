@@ -85,8 +85,10 @@ pub fn encode_get_childspec_call(sup_ref: Term, id: Term) -> RpcEnvelope {
 ///
 /// **Destructive.** Restarts a previously-stopped (or permanent-failed)
 /// child by id. Returns `{ok, Pid} | {ok, Pid, Info} | {error,
-/// running | restarting | not_found | term()}`. The `term()` arm
-/// carries an arbitrary start-link failure.
+/// running | restarting | not_found | simple_one_for_one | term()}`.
+/// `simple_one_for_one` fires for any `restart_child` call against a
+/// `simple_one_for_one` supervisor (`supervisor.erl:1113-1114`). The
+/// `term()` arm carries an arbitrary start-link failure.
 ///
 /// Reference: `lib/stdlib/src/supervisor.erl::restart_child/2`.
 pub fn encode_restart_child_call(sup_ref: Term, id: Term) -> RpcEnvelope {

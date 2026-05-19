@@ -305,10 +305,14 @@ pub fn parse_get_childspec_reply(
 /// Parse the reply from `supervisor:restart_child(SupRef, Id)`.
 ///
 /// OTP returns `{ok, Pid} | {ok, Pid, Info} | {error, Reason}` where
-/// Reason is `running | restarting | not_found | term()`. The `term()`
-/// arm carries arbitrary start-link error details for forward compat.
+/// Reason is `running | restarting | not_found | simple_one_for_one |
+/// term()`. The `simple_one_for_one` arm fires for any `restart_child`
+/// call against a `simple_one_for_one` supervisor
+/// (`supervisor.erl:1113-1114`). The `term()` arm carries arbitrary
+/// start-link error details for forward compat.
 ///
-/// Reference: `lib/stdlib/src/supervisor.erl::restart_child/2`.
+/// Reference: `lib/stdlib/src/supervisor.erl::restart_child/2`
+/// (spec at lines 677-685).
 pub fn parse_restart_child_reply(
     term: Term,
     call: &'static str,
@@ -412,6 +416,11 @@ fn decode_restart_child_reason(t: &Term) -> ChildMutationReason {
             "running" => ChildMutationReason::Running,
             "restarting" => ChildMutationReason::Restarting,
             "not_found" => ChildMutationReason::NotFound,
+            // `restart_child` on a simple_one_for_one supervisor always
+            // returns {error, simple_one_for_one} -- handle_call clause
+            // at supervisor.erl:1113-1114 fires for any id. The atom is
+            // in the documented Error type at supervisor.erl:683.
+            "simple_one_for_one" => ChildMutationReason::SimpleOneForOne,
             _ => ChildMutationReason::Other(Box::new(t.clone())),
         },
         _ => ChildMutationReason::Other(Box::new(t.clone())),
