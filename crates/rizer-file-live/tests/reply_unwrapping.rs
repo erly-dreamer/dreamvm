@@ -1,0 +1,250 @@
+//! Reply-unwrapping tests and live-only failure-path coverage.
+//!
+//! The live wrapper's encode -> send -> decode chain connects end-to-end for
+//! the three reply shapes: file bytes, filename list, file info. Per-decoder
+//! edge cases live in `rizer-file`'s `tests/decoding.rs`; the drive-loop
+//! reentrancy and decode-error-recovery guarantees live in
+//! `tests/lifecycle.rs`. What stays here:
+//!
+//! - Happy-path "reply through drive loop" sanity tests for each BIF.
+//! - Live-only error variants the codec cannot exercise (`Adapter`,
+//!   `NodeDown`).
+//! - The `{error, enoent}` path routing through `FileLiveError::Codec`.
+//! - The `FileTooLarge` path routing through `FileLiveError::Codec`.
+
+use rizer_etf::Term;
+use rizer_otp_harness::mock::{
+    MockAdapter, atom_term, charlist, mock_peer_info, mock_rpc, ok_reply, proper_list,
+};
+
+use rizer_file::{FileError, FileType, PosixError};
+use rizer_file_live::{FileLive, FileLiveError};
+
+fn build_live(replies: Vec<Term>) -> FileLive<MockAdapter> {
+    let (adapter, _sent) = MockAdapter::new(replies);
+    FileLive::with_adapter(adapter, mock_rpc(), mock_peer_info())
+}
+
+fn build_failing_live() -> FileLive<MockAdapter> {
+    let (adapter, _sent) = MockAdapter::failing();
+    FileLive::with_adapter(adapter, mock_rpc(), mock_peer_info())
+}
+
+fn make_file_info_reply(size: i32, file_type: &str) -> Term {
+    let time = Term::Tuple(vec![
+        Term::Tuple(vec![
+            Term::Integer(2024),
+            Term::Integer(6),
+            Term::Integer(1),
+        ]),
+        Term::Tuple(vec![Term::Integer(12), Term::Integer(0), Term::Integer(0)]),
+    ]);
+    ok_reply(Term::Tuple(vec![
+        atom_term("file_info"),
+        Term::Integer(size),
+        atom_term(file_type),
+        atom_term("read"),
+        time.clone(),
+        time.clone(),
+        time,
+        Term::Integer(0o644),
+        Term::Integer(1),
+        Term::Integer(8),
+        Term::Integer(0),
+        Term::Integer(12345),
+        Term::Integer(1000),
+        Term::Integer(1000),
+    ]))
+}
+
+// ---------------------------------------------------------------------------
+// Happy paths: read_file
+// ---------------------------------------------------------------------------
+
+#[test]
+fn read_file_returns_binary_bytes() {
+    let data = b"hello world\n".to_vec();
+    let reply = ok_reply(Term::Binary(data.clone()));
+    let mut live = build_live(vec![reply]);
+    let result = live.read_file("/etc/hostname").expect("read_file");
+    assert_eq!(result, data);
+}
+
+#[test]
+fn read_file_empty_binary_returns_empty_vec() {
+    let reply = ok_reply(Term::Binary(vec![]));
+    let mut live = build_live(vec![reply]);
+    let result = live.read_file("/tmp/empty").expect("read_file empty");
+    assert!(result.is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Happy paths: list_dir
+// ---------------------------------------------------------------------------
+
+#[test]
+fn list_dir_empty_returns_empty_vec() {
+    let reply = ok_reply(Term::Nil);
+    let mut live = build_live(vec![reply]);
+    let result = live.list_dir("/tmp/empty_dir").expect("list_dir empty");
+    assert!(result.is_empty());
+}
+
+#[test]
+fn list_dir_returns_decoded_filenames() {
+    let reply = ok_reply(proper_list(vec![
+        charlist("etc"),
+        charlist("usr"),
+        charlist("var"),
+    ]));
+    let mut live = build_live(vec![reply]);
+    let result = live.list_dir("/").expect("list_dir /");
+    assert_eq!(result, vec!["etc", "usr", "var"]);
+}
+
+// ---------------------------------------------------------------------------
+// Happy paths: read_file_info
+// ---------------------------------------------------------------------------
+
+#[test]
+fn read_file_info_returns_typed_info() {
+    let reply = make_file_info_reply(1024, "regular");
+    let mut live = build_live(vec![reply]);
+    let info = live
+        .read_file_info("/etc/hostname")
+        .expect("read_file_info");
+    assert_eq!(info.size, 1024);
+    assert_eq!(info.file_type, FileType::Regular);
+}
+
+#[test]
+fn read_file_info_directory_type() {
+    let reply = make_file_info_reply(4096, "directory");
+    let mut live = build_live(vec![reply]);
+    let info = live.read_file_info("/etc").expect("read_file_info dir");
+    assert_eq!(info.file_type, FileType::Directory);
+}
+
+// ---------------------------------------------------------------------------
+// Enoent paths -- codec error surface
+// ---------------------------------------------------------------------------
+
+/// `read_file` with `{error, enoent}` surfaces as `Codec(Posix(Enoent))`.
+#[test]
+fn read_file_enoent_surfaces_as_codec_posix() {
+    let reply = Term::Tuple(vec![atom_term("error"), atom_term("enoent")]);
+    let mut live = build_live(vec![reply]);
+    let err = live.read_file("/nonexistent/xyzzy").unwrap_err();
+    match err {
+        FileLiveError::Codec(FileError::Posix { reason, .. }) => {
+            assert_eq!(reason, PosixError::Enoent);
+        }
+        other => panic!("expected Codec(Posix(Enoent)), got {other:?}"),
+    }
+}
+
+/// `list_dir` with `{error, enoent}` surfaces as `Codec(Posix(Enoent))`.
+#[test]
+fn list_dir_enoent_surfaces_as_codec_posix() {
+    let reply = Term::Tuple(vec![atom_term("error"), atom_term("enoent")]);
+    let mut live = build_live(vec![reply]);
+    let err = live.list_dir("/nonexistent").unwrap_err();
+    match err {
+        FileLiveError::Codec(FileError::Posix { reason, .. }) => {
+            assert_eq!(reason, PosixError::Enoent);
+        }
+        other => panic!("expected Codec(Posix(Enoent)), got {other:?}"),
+    }
+}
+
+/// `read_file_info` with `{error, enoent}` surfaces as `Codec(Posix(Enoent))`.
+#[test]
+fn read_file_info_enoent_surfaces_as_codec_posix() {
+    let reply = Term::Tuple(vec![atom_term("error"), atom_term("enoent")]);
+    let mut live = build_live(vec![reply]);
+    let err = live.read_file_info("/nonexistent").unwrap_err();
+    match err {
+        FileLiveError::Codec(FileError::Posix { reason, .. }) => {
+            assert_eq!(reason, PosixError::Enoent);
+        }
+        other => panic!("expected Codec(Posix(Enoent)), got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// FileTooLarge path
+// ---------------------------------------------------------------------------
+
+/// `read_file` with a binary that exceeds the default cap surfaces as
+/// `Codec(FileTooLarge)`.
+#[test]
+fn read_file_too_large_surfaces_as_codec_variant() {
+    // Build a binary slightly above the 16 MiB default cap.
+    let big_data = vec![0u8; 16 * 1024 * 1024 + 1];
+    let reply = ok_reply(Term::Binary(big_data.clone()));
+    let mut live = build_live(vec![reply]);
+    let err = live.read_file("/tmp/bigfile").unwrap_err();
+    match err {
+        FileLiveError::Codec(FileError::FileTooLarge { size, cap, .. }) => {
+            assert_eq!(size, big_data.len());
+            assert_eq!(cap, 16 * 1024 * 1024);
+        }
+        other => panic!("expected Codec(FileTooLarge), got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Malformed reply path
+// ---------------------------------------------------------------------------
+
+/// A non-tuple reply surfaces as `Codec(UnexpectedReply)`.
+#[test]
+fn non_tuple_reply_is_codec_error() {
+    let reply = atom_term("badrpc");
+    let mut live = build_live(vec![reply]);
+    let err = live.read_file("/etc/hostname").unwrap_err();
+    assert!(
+        matches!(err, FileLiveError::Codec(_)),
+        "expected Codec error, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Live-only failure paths
+// ---------------------------------------------------------------------------
+
+/// Adapter `send` failure surfaces as `Adapter`.
+#[test]
+fn adapter_send_error_surfaces_as_adapter_variant() {
+    let mut live = build_failing_live();
+    let err = live.read_file("/etc/hostname").unwrap_err();
+    assert!(
+        matches!(err, FileLiveError::Adapter(_)),
+        "expected Adapter error, got {err:?}"
+    );
+}
+
+/// `RpcTimeout`: marked slow; skip by default.
+#[test]
+#[ignore = "slow: waits for the 5-second RPC timeout to elapse"]
+fn rpc_timeout_surfaces_on_no_reply() {
+    let mut live = build_live(vec![]);
+    let err = live.read_file("/etc/hostname").unwrap_err();
+    assert!(
+        matches!(err, FileLiveError::RpcTimeout { .. }),
+        "expected RpcTimeout, got {err:?}"
+    );
+}
+
+/// `NodeDown` variant displays the call name.
+#[test]
+fn node_down_error_displays_call_name() {
+    let err = FileLiveError::NodeDown {
+        call: "file:read_file/1",
+    };
+    let msg = err.to_string();
+    assert!(
+        msg.contains("file:read_file/1"),
+        "NodeDown should display the call name: {msg}"
+    );
+}

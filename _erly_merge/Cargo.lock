@@ -1722,6 +1722,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "rizer-file"
+version = "0.0.0"
+dependencies = [
+ "rizer-etf",
+ "rizer-otp-harness",
+ "rizer-rpc",
+ "rizer-symbols",
+ "thiserror",
+]
+
+[[package]]
+name = "rizer-file-live"
+version = "0.0.0"
+dependencies = [
+ "rizer-epmd-blocking",
+ "rizer-erldist",
+ "rizer-erldist-blocking",
+ "rizer-etf",
+ "rizer-file",
+ "rizer-otp-harness",
+ "rizer-rpc",
+ "rizer-symbols",
+ "thiserror",
+]
+
+[[package]]
 name = "rizer-fprof"
 version = "0.0.0"
 dependencies = [

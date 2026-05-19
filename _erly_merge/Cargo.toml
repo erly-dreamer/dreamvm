@@ -87,6 +87,8 @@ members = [
     "crates/rizer-code-live",
     "crates/rizer-port-info",
     "crates/rizer-port-info-live",
+    "crates/rizer-file",
+    "crates/rizer-file-live",
     "crates/rizer-process-info",
     "crates/rizer-process-info-live",
     "crates/rizer-system-info",

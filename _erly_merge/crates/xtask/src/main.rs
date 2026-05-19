@@ -1009,6 +1009,8 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("rizer-code-live", 5),
         ("rizer-port-info", 4),
         ("rizer-port-info-live", 5),
+        ("rizer-file", 4),
+        ("rizer-file-live", 5),
         ("rizer-process-info", 4),
         ("rizer-process-info-live", 5),
         ("rizer-system-info", 4),

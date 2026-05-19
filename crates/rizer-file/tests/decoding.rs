@@ -1,0 +1,496 @@
+//! Unit tests for `file` BIF reply decoding.
+//!
+//! Covers happy paths and every error variant for the three parsers:
+//! `parse_read_file_reply`, `parse_list_dir_reply`, and
+//! `parse_read_file_info_reply`. Per ADR 0017's test-allocation discipline,
+//! these tests are pure-function sans-io; no `Adapter`, no live client.
+
+use rizer_etf::Term;
+use rizer_file::{
+    Access, FileError, FileInfo, FileTime, FileType, PosixError, parse_list_dir_reply,
+    parse_read_file_info_reply, parse_read_file_reply,
+};
+use rizer_otp_harness::mock::{atom_term, charlist, ok_reply, proper_list};
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn error_reply(reason: Term) -> Term {
+    Term::Tuple(vec![atom_term("error"), reason])
+}
+
+fn file_info_tuple(size: u64, file_type: &str, access: &str, year: u16) -> Term {
+    // {file_info, Size, Type, Access, Atime, Mtime, Ctime, Mode, Links,
+    //  MajorDevice, MinorDevice, Inode, Uid, Gid}
+    let time = make_time_tuple(year, 1, 1, 0, 0, 0);
+    Term::Tuple(vec![
+        atom_term("file_info"),
+        Term::Integer(size as i32),
+        atom_term(file_type),
+        atom_term(access),
+        time.clone(),
+        time.clone(),
+        time,
+        Term::Integer(0o644),
+        Term::Integer(1),
+        Term::Integer(8),
+        Term::Integer(0),
+        Term::Integer(12345),
+        Term::Integer(1000),
+        Term::Integer(1000),
+    ])
+}
+
+fn make_time_tuple(y: u16, mo: u8, d: u8, h: u8, mi: u8, s: u8) -> Term {
+    Term::Tuple(vec![
+        Term::Tuple(vec![
+            Term::Integer(y as i32),
+            Term::Integer(mo as i32),
+            Term::Integer(d as i32),
+        ]),
+        Term::Tuple(vec![
+            Term::Integer(h as i32),
+            Term::Integer(mi as i32),
+            Term::Integer(s as i32),
+        ]),
+    ])
+}
+
+// ---------------------------------------------------------------------------
+// parse_read_file_reply -- happy paths
+// ---------------------------------------------------------------------------
+
+#[test]
+fn read_file_ok_returns_bytes() {
+    let bytes = b"hello world".to_vec();
+    let reply = ok_reply(Term::Binary(bytes.clone()));
+    let result = parse_read_file_reply(reply, None).expect("ok binary");
+    assert_eq!(result, bytes);
+}
+
+#[test]
+fn read_file_ok_empty_binary_returns_empty_vec() {
+    let reply = ok_reply(Term::Binary(vec![]));
+    let result = parse_read_file_reply(reply, None).expect("ok empty binary");
+    assert!(result.is_empty());
+}
+
+#[test]
+fn read_file_max_bytes_within_cap_ok() {
+    let bytes = vec![0u8; 100];
+    let reply = ok_reply(Term::Binary(bytes.clone()));
+    let result = parse_read_file_reply(reply, Some(200)).expect("within cap");
+    assert_eq!(result.len(), 100);
+}
+
+// ---------------------------------------------------------------------------
+// parse_read_file_reply -- FileTooLarge
+// ---------------------------------------------------------------------------
+
+#[test]
+fn read_file_exceeds_max_bytes_returns_too_large() {
+    let bytes = vec![0u8; 1000];
+    let reply = ok_reply(Term::Binary(bytes));
+    let err = parse_read_file_reply(reply, Some(500)).unwrap_err();
+    match err {
+        FileError::FileTooLarge { size, cap, .. } => {
+            assert_eq!(size, 1000);
+            assert_eq!(cap, 500);
+        }
+        other => panic!("expected FileTooLarge, got {other:?}"),
+    }
+}
+
+#[test]
+fn read_file_exactly_at_cap_ok() {
+    let bytes = vec![0u8; 500];
+    let reply = ok_reply(Term::Binary(bytes.clone()));
+    // Exactly at cap should NOT trigger FileTooLarge.
+    let result = parse_read_file_reply(reply, Some(500)).expect("at cap is ok");
+    assert_eq!(result.len(), 500);
+}
+
+// ---------------------------------------------------------------------------
+// parse_read_file_reply -- posix errors
+// ---------------------------------------------------------------------------
+
+#[test]
+fn read_file_error_enoent() {
+    let reply = error_reply(atom_term("enoent"));
+    let err = parse_read_file_reply(reply, None).unwrap_err();
+    match err {
+        FileError::Posix { reason, .. } => assert_eq!(reason, PosixError::Enoent),
+        other => panic!("expected Posix(Enoent), got {other:?}"),
+    }
+}
+
+#[test]
+fn read_file_error_eacces() {
+    let reply = error_reply(atom_term("eacces"));
+    let err = parse_read_file_reply(reply, None).unwrap_err();
+    match err {
+        FileError::Posix { reason, .. } => assert_eq!(reason, PosixError::Eacces),
+        other => panic!("expected Posix(Eacces), got {other:?}"),
+    }
+}
+
+#[test]
+fn read_file_error_eisdir() {
+    let reply = error_reply(atom_term("eisdir"));
+    let err = parse_read_file_reply(reply, None).unwrap_err();
+    match err {
+        FileError::Posix { reason, .. } => assert_eq!(reason, PosixError::Eisdir),
+        other => panic!("expected Posix(Eisdir), got {other:?}"),
+    }
+}
+
+/// Unknown posix atom surfaces as `PosixError::Other`, not a fabricated variant.
+#[test]
+fn read_file_error_unknown_posix_atom_becomes_other() {
+    let reply = error_reply(atom_term("enewfutureatom"));
+    let err = parse_read_file_reply(reply, None).unwrap_err();
+    match err {
+        FileError::Posix { reason, .. } => {
+            assert_eq!(reason, PosixError::Other("enewfutureatom".to_owned()));
+        }
+        other => panic!("expected Posix(Other), got {other:?}"),
+    }
+}
+
+/// All documented posix atoms decode to their typed variant (coverage sweep).
+#[test]
+fn read_file_posix_atom_coverage() {
+    let known_posix = [
+        ("eacces", PosixError::Eacces),
+        ("eagain", PosixError::Eagain),
+        ("ebadf", PosixError::Ebadf),
+        ("enoent", PosixError::Enoent),
+        ("enospc", PosixError::Enospc),
+        ("enotdir", PosixError::Enotdir),
+        ("enxio", PosixError::Enxio),
+        ("eisdir", PosixError::Eisdir),
+        ("eloop", PosixError::Eloop),
+        ("eperm", PosixError::Eperm),
+        ("erofs", PosixError::Erofs),
+        ("exdev", PosixError::Exdev),
+    ];
+    for (atom_str, expected) in &known_posix {
+        let reply = error_reply(atom_term(atom_str));
+        let err = parse_read_file_reply(reply, None).unwrap_err();
+        match err {
+            FileError::Posix { reason, .. } => {
+                assert_eq!(
+                    &reason, expected,
+                    "atom '{atom_str}' should decode to {expected:?}"
+                );
+            }
+            other => panic!("atom '{atom_str}': expected Posix, got {other:?}"),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// parse_read_file_reply -- shape mismatches
+// ---------------------------------------------------------------------------
+
+#[test]
+fn read_file_non_tuple_reply_is_unexpected() {
+    let err = parse_read_file_reply(atom_term("badrpc"), None).unwrap_err();
+    assert!(
+        matches!(err, FileError::UnexpectedReply { .. }),
+        "expected UnexpectedReply, got {err:?}"
+    );
+}
+
+#[test]
+fn read_file_ok_non_binary_payload_is_expected_binary_error() {
+    let reply = ok_reply(atom_term("not_a_binary"));
+    let err = parse_read_file_reply(reply, None).unwrap_err();
+    assert!(
+        matches!(err, FileError::ExpectedBinary { .. }),
+        "expected ExpectedBinary, got {err:?}"
+    );
+}
+
+#[test]
+fn read_file_error_non_atom_reason_is_unexpected() {
+    let reply = error_reply(Term::Integer(42));
+    let err = parse_read_file_reply(reply, None).unwrap_err();
+    assert!(
+        matches!(err, FileError::UnexpectedErrorReason { .. }),
+        "expected UnexpectedErrorReason, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// parse_list_dir_reply -- happy paths
+// ---------------------------------------------------------------------------
+
+#[test]
+fn list_dir_ok_empty_list_returns_empty_vec() {
+    let reply = ok_reply(Term::Nil);
+    let result = parse_list_dir_reply(reply).expect("ok empty list");
+    assert!(result.is_empty());
+}
+
+#[test]
+fn list_dir_ok_single_entry() {
+    let reply = ok_reply(proper_list(vec![charlist("hostname")]));
+    let result = parse_list_dir_reply(reply).expect("single entry");
+    assert_eq!(result, vec!["hostname".to_owned()]);
+}
+
+#[test]
+fn list_dir_ok_multiple_entries() {
+    let reply = ok_reply(proper_list(vec![
+        charlist("etc"),
+        charlist("tmp"),
+        charlist("var"),
+    ]));
+    let result = parse_list_dir_reply(reply).expect("multiple entries");
+    assert_eq!(result, vec!["etc", "tmp", "var"]);
+}
+
+#[test]
+fn list_dir_charlist_with_unicode_decodes() {
+    // Filename with a non-ASCII character (U+00E9 = 'e' with acute).
+    let reply = ok_reply(proper_list(vec![charlist("caf\u{00E9}")]));
+    let result = parse_list_dir_reply(reply).expect("unicode filename");
+    assert_eq!(result, vec!["caf\u{00E9}".to_owned()]);
+}
+
+// ---------------------------------------------------------------------------
+// parse_list_dir_reply -- error paths
+// ---------------------------------------------------------------------------
+
+#[test]
+fn list_dir_error_enoent() {
+    let reply = error_reply(atom_term("enoent"));
+    let err = parse_list_dir_reply(reply).unwrap_err();
+    match err {
+        FileError::Posix { reason, .. } => assert_eq!(reason, PosixError::Enoent),
+        other => panic!("expected Posix(Enoent), got {other:?}"),
+    }
+}
+
+#[test]
+fn list_dir_error_enotdir() {
+    let reply = error_reply(atom_term("enotdir"));
+    let err = parse_list_dir_reply(reply).unwrap_err();
+    match err {
+        FileError::Posix { reason, .. } => assert_eq!(reason, PosixError::Enotdir),
+        other => panic!("expected Posix(Enotdir), got {other:?}"),
+    }
+}
+
+#[test]
+fn list_dir_non_list_payload_is_unexpected() {
+    let reply = ok_reply(atom_term("not_a_list"));
+    let err = parse_list_dir_reply(reply).unwrap_err();
+    assert!(
+        matches!(err, FileError::UnexpectedReply { .. }),
+        "expected UnexpectedReply, got {err:?}"
+    );
+}
+
+#[test]
+fn list_dir_non_charlist_filename_is_invalid() {
+    // A filename that is an integer rather than a charlist.
+    let reply = ok_reply(proper_list(vec![Term::Integer(42)]));
+    let err = parse_list_dir_reply(reply).unwrap_err();
+    assert!(
+        matches!(err, FileError::InvalidFilename { .. }),
+        "expected InvalidFilename, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// parse_read_file_info_reply -- happy paths
+// ---------------------------------------------------------------------------
+
+#[test]
+fn read_file_info_ok_regular_file() {
+    let info_tuple = file_info_tuple(1024, "regular", "read", 2024);
+    let reply = ok_reply(info_tuple);
+    let info = parse_read_file_info_reply(reply).expect("regular file info");
+    assert_eq!(info.size, 1024);
+    assert_eq!(info.file_type, FileType::Regular);
+    assert_eq!(info.access, Access::Read);
+    assert_eq!(info.atime.year, 2024);
+}
+
+#[test]
+fn read_file_info_ok_directory() {
+    let info_tuple = file_info_tuple(4096, "directory", "read_write", 2023);
+    let reply = ok_reply(info_tuple);
+    let info = parse_read_file_info_reply(reply).expect("directory info");
+    assert_eq!(info.file_type, FileType::Directory);
+    assert_eq!(info.access, Access::ReadWrite);
+}
+
+#[test]
+fn read_file_info_ok_symlink() {
+    let info_tuple = file_info_tuple(0, "symlink", "read", 2024);
+    let reply = ok_reply(info_tuple);
+    let info = parse_read_file_info_reply(reply).expect("symlink info");
+    assert_eq!(info.file_type, FileType::Symlink);
+}
+
+#[test]
+fn read_file_info_ok_device() {
+    let info_tuple = file_info_tuple(0, "device", "none", 2024);
+    let reply = ok_reply(info_tuple);
+    let info = parse_read_file_info_reply(reply).expect("device info");
+    assert_eq!(info.file_type, FileType::Device);
+    assert_eq!(info.access, Access::None);
+}
+
+#[test]
+fn read_file_info_ok_other_type() {
+    // OTP returns `other` for fifos, sockets, etc.
+    let info_tuple = file_info_tuple(0, "other", "none", 2024);
+    let reply = ok_reply(info_tuple);
+    let info = parse_read_file_info_reply(reply).expect("other type");
+    assert_eq!(info.file_type, FileType::Other);
+}
+
+/// An unknown file-type atom becomes `FileType::Unknown` (forward-compat).
+#[test]
+fn read_file_info_unknown_file_type_becomes_unknown_variant() {
+    let info_tuple = file_info_tuple(0, "future_otp_type", "read", 2024);
+    let reply = ok_reply(info_tuple);
+    let info = parse_read_file_info_reply(reply).expect("forward-compat type");
+    assert_eq!(
+        info.file_type,
+        FileType::Unknown("future_otp_type".to_owned()),
+        "unknown file-type atom should produce FileType::Unknown, not an error"
+    );
+}
+
+/// An unknown access atom surfaces as WrongFieldType (access is a closed set).
+#[test]
+fn read_file_info_unknown_access_atom_is_error() {
+    let info_tuple = file_info_tuple(0, "regular", "future_access", 2024);
+    let reply = ok_reply(info_tuple);
+    let err = parse_read_file_info_reply(reply).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            FileError::WrongFieldType {
+                field: "access",
+                ..
+            }
+        ),
+        "expected WrongFieldType for access, got {err:?}"
+    );
+}
+
+#[test]
+fn read_file_info_time_fields_decode() {
+    let info_tuple = {
+        let time = make_time_tuple(2024, 3, 15, 10, 30, 45);
+        Term::Tuple(vec![
+            atom_term("file_info"),
+            Term::Integer(512),
+            atom_term("regular"),
+            atom_term("read"),
+            time.clone(),
+            time.clone(),
+            time,
+            Term::Integer(0o644),
+            Term::Integer(1),
+            Term::Integer(8),
+            Term::Integer(0),
+            Term::Integer(12345),
+            Term::Integer(1000),
+            Term::Integer(1000),
+        ])
+    };
+    let reply = ok_reply(info_tuple);
+    let info = parse_read_file_info_reply(reply).expect("time decode");
+    assert_eq!(info.atime.year, 2024);
+    assert_eq!(info.atime.month, 3);
+    assert_eq!(info.atime.day, 15);
+    assert_eq!(info.atime.hour, 10);
+    assert_eq!(info.atime.minute, 30);
+    assert_eq!(info.atime.second, 45);
+}
+
+// ---------------------------------------------------------------------------
+// parse_read_file_info_reply -- error paths
+// ---------------------------------------------------------------------------
+
+#[test]
+fn read_file_info_error_enoent() {
+    let reply = error_reply(atom_term("enoent"));
+    let err = parse_read_file_info_reply(reply).unwrap_err();
+    match err {
+        FileError::Posix { reason, .. } => assert_eq!(reason, PosixError::Enoent),
+        other => panic!("expected Posix(Enoent), got {other:?}"),
+    }
+}
+
+#[test]
+fn read_file_info_error_eacces() {
+    let reply = error_reply(atom_term("eacces"));
+    let err = parse_read_file_info_reply(reply).unwrap_err();
+    match err {
+        FileError::Posix { reason, .. } => assert_eq!(reason, PosixError::Eacces),
+        other => panic!("expected Posix(Eacces), got {other:?}"),
+    }
+}
+
+#[test]
+fn read_file_info_non_tuple_reply_is_unexpected() {
+    let err = parse_read_file_info_reply(atom_term("badrpc")).unwrap_err();
+    assert!(
+        matches!(err, FileError::UnexpectedReply { .. }),
+        "expected UnexpectedReply, got {err:?}"
+    );
+}
+
+#[test]
+fn read_file_info_wrong_tuple_size_is_malformed() {
+    // A tuple that is not 14 elements.
+    let reply = ok_reply(Term::Tuple(vec![atom_term("file_info"), Term::Integer(0)]));
+    let err = parse_read_file_info_reply(reply).unwrap_err();
+    assert!(
+        matches!(err, FileError::MalformedFileInfo { .. }),
+        "expected MalformedFileInfo, got {err:?}"
+    );
+}
+
+#[test]
+fn read_file_info_wrong_tag_is_malformed() {
+    // Correct arity but wrong tag atom.
+    let info_tuple = {
+        let time = make_time_tuple(2024, 1, 1, 0, 0, 0);
+        Term::Tuple(vec![
+            atom_term("not_file_info"), // wrong tag
+            Term::Integer(0),
+            atom_term("regular"),
+            atom_term("read"),
+            time.clone(),
+            time.clone(),
+            time,
+            Term::Integer(0o644),
+            Term::Integer(1),
+            Term::Integer(8),
+            Term::Integer(0),
+            Term::Integer(0),
+            Term::Integer(0),
+            Term::Integer(0),
+        ])
+    };
+    let reply = ok_reply(info_tuple);
+    let err = parse_read_file_info_reply(reply).unwrap_err();
+    assert!(
+        matches!(err, FileError::MalformedFileInfo { .. }),
+        "expected MalformedFileInfo, got {err:?}"
+    );
+}
+
+// Suppress dead-code warning for FileInfo and FileTime in tests.
+#[allow(dead_code)]
+fn _use_types(_: FileInfo, _: FileTime) {}

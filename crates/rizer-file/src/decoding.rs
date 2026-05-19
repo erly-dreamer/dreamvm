@@ -1,0 +1,435 @@
+//! Decoding of `file:read_file/1`, `file:list_dir/1`, and
+//! `file:read_file_info/1` RPC replies.
+//!
+//! Three public entry points:
+//! - [`parse_read_file_reply`]: decodes `{ok, Binary} | {error, Reason}`.
+//! - [`parse_list_dir_reply`]: decodes `{ok, [Filename]} | {error, Reason}`.
+//! - [`parse_read_file_info_reply`]: decodes `{ok, #file_info{}} | {error, Reason}`.
+//!
+//! **No fallback fabrication.** Any unexpected shape returns a typed error
+//! carrying a `TermDescription` of the bad term; nothing is synthesised.
+//! Unknown file-type atoms surface as `FileType::Unknown(atom)` rather than
+//! an error; unknown posix atoms surface as `PosixError::Other(atom)`.
+
+use rizer_etf::{Term, term_to_u64};
+
+use crate::error::{FileError, PosixError, describe_term};
+use crate::types::{Access, FileInfo, FileTime, FileType};
+
+// ---------------------------------------------------------------------------
+// file:read_file/1
+// ---------------------------------------------------------------------------
+
+/// Parse the reply from `file:read_file(Path)`.
+///
+/// Returns:
+/// - `Ok(bytes)` when OTP returned `{ok, Binary}`.
+/// - `Err(FileError::FileTooLarge { size, cap })` when `max_bytes` is set and
+///   the binary's length exceeds it. The cap is a correctness bound, not a
+///   security limit.
+/// - `Err(FileError::Posix { reason })` when OTP returned `{error, atom}`.
+/// - `Err(...)` on any other shape mismatch.
+///
+/// Reference: `kernel/src/file.erl:1075-1076`.
+pub fn parse_read_file_reply(term: Term, max_bytes: Option<usize>) -> Result<Vec<u8>, FileError> {
+    const CALL: &str = "file:read_file/1";
+    let (tag, payload) = split_ok_error_tuple(term, CALL)?;
+    match tag.as_str() {
+        "ok" => match payload {
+            Term::Binary(bytes) => {
+                if let Some(cap) = max_bytes
+                    && bytes.len() > cap
+                {
+                    return Err(FileError::FileTooLarge {
+                        call: CALL,
+                        size: bytes.len(),
+                        cap,
+                    });
+                }
+                Ok(bytes)
+            }
+            other => Err(FileError::ExpectedBinary {
+                call: CALL,
+                got: describe_term(&other),
+            }),
+        },
+        "error" => Err(FileError::Posix {
+            call: CALL,
+            reason: decode_error_reason(payload, CALL)?,
+        }),
+        _ => unreachable!("split_ok_error_tuple only returns ok or error"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// file:list_dir/1
+// ---------------------------------------------------------------------------
+
+/// Parse the reply from `file:list_dir(Dir)`.
+///
+/// Returns:
+/// - `Ok(names)` when OTP returned `{ok, [Filename]}`. Each filename is
+///   decoded from a charlist to a Rust `String`.
+/// - `Err(FileError::Posix { reason })` when OTP returned `{error, atom}`.
+/// - `Err(...)` on any other shape mismatch.
+///
+/// OTP's `list_dir/1` in default (non-`+fnu`) mode returns filenames as
+/// charlists. The `+fnu` / `+fnui` flags cause OTP to return binaries for
+/// filenames that contain non-UTF8 bytes; that mode is not in scope for v0.1.
+///
+/// Reference: `kernel/src/file.erl:1044-1045`.
+pub fn parse_list_dir_reply(term: Term) -> Result<Vec<String>, FileError> {
+    const CALL: &str = "file:list_dir/1";
+    let (tag, payload) = split_ok_error_tuple(term, CALL)?;
+    match tag.as_str() {
+        "ok" => {
+            let elements = match payload {
+                Term::Nil => return Ok(vec![]),
+                Term::List { elements, .. } => elements,
+                other => {
+                    return Err(FileError::UnexpectedReply {
+                        call: CALL,
+                        got: describe_term(&other),
+                    });
+                }
+            };
+            let mut names = Vec::with_capacity(elements.len());
+            for elem in elements {
+                let name = decode_charlist_filename(elem, CALL)?;
+                names.push(name);
+            }
+            Ok(names)
+        }
+        "error" => Err(FileError::Posix {
+            call: CALL,
+            reason: decode_error_reason(payload, CALL)?,
+        }),
+        _ => unreachable!("split_ok_error_tuple only returns ok or error"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// file:read_file_info/1
+// ---------------------------------------------------------------------------
+
+/// Parse the reply from `file:read_file_info(Path)`.
+///
+/// Returns:
+/// - `Ok(FileInfo)` when OTP returned `{ok, #file_info{...}}`.
+/// - `Err(FileError::Posix { reason })` when OTP returned `{error, atom}`.
+/// - `Err(...)` on any shape mismatch.
+///
+/// On the dist wire `#file_info{}` arrives as a 15-element tuple:
+/// `{file_info, Size, Type, Access, Atime, Mtime, Ctime, Mode, Links,
+///  MajorDevice, MinorDevice, Inode, Uid, Gid}`.
+///
+/// Time fields are local-calendar tuples `{{Y,M,D},{H,Mi,S}}` because we
+/// call the one-argument form (which defaults to `{time, local}`).
+///
+/// Reference: `kernel/include/file.hrl`, `kernel/src/file.erl:665-666`.
+pub fn parse_read_file_info_reply(term: Term) -> Result<FileInfo, FileError> {
+    const CALL: &str = "file:read_file_info/1";
+    let (tag, payload) = split_ok_error_tuple(term, CALL)?;
+    match tag.as_str() {
+        "ok" => decode_file_info_tuple(payload, CALL),
+        "error" => Err(FileError::Posix {
+            call: CALL,
+            reason: decode_error_reason(payload, CALL)?,
+        }),
+        _ => unreachable!("split_ok_error_tuple only returns ok or error"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+/// Split a `{ok, Payload} | {error, Payload}` tuple.
+///
+/// Returns `(tag_atom, payload_term)` where `tag_atom` is the atom string.
+/// Errors for anything that isn't a 2-element tuple with an atom tag.
+fn split_ok_error_tuple(term: Term, call: &'static str) -> Result<(String, Term), FileError> {
+    match term {
+        Term::Tuple(mut fields) if fields.len() == 2 => {
+            let payload = fields.remove(1);
+            let tag = fields.remove(0);
+            match tag {
+                Term::Atom(a) => Ok((a.as_str().to_owned(), payload)),
+                other => Err(FileError::UnexpectedReply {
+                    call,
+                    got: describe_term(&other),
+                }),
+            }
+        }
+        other => Err(FileError::UnexpectedReply {
+            call,
+            got: describe_term(&other),
+        }),
+    }
+}
+
+/// Decode the `Reason` side of `{error, Reason}`.
+///
+/// OTP's `file` module returns posix atoms for most errors. It can also
+/// return `system_limit` (an atom, but not a posix atom) or complex terms
+/// like `{terminated, Reason}` for some edge cases. Posix atoms are decoded
+/// to `PosixError`; everything else surfaces as `UnexpectedErrorReason`.
+fn decode_error_reason(reason: Term, call: &'static str) -> Result<PosixError, FileError> {
+    match &reason {
+        Term::Atom(a) => Ok(PosixError::from_atom_str(a.as_str())),
+        other => Err(FileError::UnexpectedErrorReason {
+            call,
+            got: describe_term(other),
+        }),
+    }
+}
+
+/// Decode one filename element from `list_dir` as a charlist to a `String`.
+///
+/// OTP's `list_dir/1` returns filenames as charlists (lists of codepoint
+/// integers) in default mode. Each element must be a non-negative integer
+/// forming a valid Unicode scalar value.
+fn decode_charlist_filename(elem: Term, call: &'static str) -> Result<String, FileError> {
+    let elements = match &elem {
+        Term::Nil => return Ok(String::new()),
+        Term::List { elements, .. } => elements,
+        // `list_dir` can also return binaries when +fnu is active. Surfaced
+        // as InvalidFilename rather than silently converting.
+        other => {
+            return Err(FileError::InvalidFilename {
+                call,
+                got: describe_term(other),
+            });
+        }
+    };
+    let mut s = String::with_capacity(elements.len());
+    for codepoint_term in elements {
+        let n = match codepoint_term {
+            Term::SmallInteger(n) => u32::from(*n),
+            Term::Integer(n) if *n >= 0 => *n as u32,
+            other => {
+                return Err(FileError::InvalidFilename {
+                    call,
+                    got: describe_term(other),
+                });
+            }
+        };
+        let ch = char::from_u32(n).ok_or(FileError::InvalidFilename {
+            call,
+            got: rizer_etf::TermDescription::OtherShape,
+        })?;
+        s.push(ch);
+    }
+    Ok(s)
+}
+
+/// Decode the `#file_info{}` record tuple.
+///
+/// Wire shape (15 elements):
+/// `{file_info, Size, Type, Access, Atime, Mtime, Ctime, Mode, Links,
+///  MajorDevice, MinorDevice, Inode, Uid, Gid}`.
+///
+/// Element indices (0-based):
+///   0: atom `file_info`
+///   1: Size (non_neg_integer)
+///   2: Type (atom)
+///   3: Access (atom)
+///   4: Atime ({{Y,M,D},{H,Mi,S}})
+///   5: Mtime ({{Y,M,D},{H,Mi,S}})
+///   6: Ctime ({{Y,M,D},{H,Mi,S}})
+///   7: Mode (non_neg_integer)
+///   8: Links (non_neg_integer)
+///   9: MajorDevice (non_neg_integer)
+///  10: MinorDevice (non_neg_integer)
+///  11: Inode (non_neg_integer)
+///  12: Uid (non_neg_integer)
+///  13: Gid (non_neg_integer)
+fn decode_file_info_tuple(term: Term, call: &'static str) -> Result<FileInfo, FileError> {
+    let fields = match term {
+        Term::Tuple(f) if f.len() == 14 => f,
+        other => {
+            return Err(FileError::MalformedFileInfo {
+                call,
+                got: describe_term(&other),
+            });
+        }
+    };
+
+    // fields[0] must be atom `file_info`
+    match &fields[0] {
+        Term::Atom(a) if a.as_str() == "file_info" => {}
+        other => {
+            return Err(FileError::MalformedFileInfo {
+                call,
+                got: describe_term(other),
+            });
+        }
+    }
+
+    let size = require_u64(&fields[1], "size", call)?;
+    let file_type = decode_file_type(&fields[2], call)?;
+    let access = decode_access(&fields[3], call)?;
+    let atime = decode_file_time(&fields[4], "atime", call)?;
+    let mtime = decode_file_time(&fields[5], "mtime", call)?;
+    let ctime = decode_file_time(&fields[6], "ctime", call)?;
+    let mode = require_u32(&fields[7], "mode", call)?;
+    let links = require_u32(&fields[8], "links", call)?;
+    let major_device = require_u64(&fields[9], "major_device", call)?;
+    let minor_device = require_u64(&fields[10], "minor_device", call)?;
+    let inode = require_u64(&fields[11], "inode", call)?;
+    let uid = require_u32(&fields[12], "uid", call)?;
+    let gid = require_u32(&fields[13], "gid", call)?;
+
+    Ok(FileInfo {
+        size,
+        file_type,
+        access,
+        atime,
+        mtime,
+        ctime,
+        mode,
+        links,
+        major_device,
+        minor_device,
+        inode,
+        uid,
+        gid,
+    })
+}
+
+/// Decode the `type` field atom to `FileType`.
+///
+/// Known OTP atoms: `device | directory | other | regular | symlink`.
+/// Unknown atoms are preserved as `FileType::Unknown(atom)` for
+/// forward-compatibility (not an error).
+///
+/// Reference: `kernel/include/file.hrl:29-30`.
+fn decode_file_type(t: &Term, call: &'static str) -> Result<FileType, FileError> {
+    match t {
+        Term::Atom(a) => Ok(match a.as_str() {
+            "device" => FileType::Device,
+            "directory" => FileType::Directory,
+            "other" => FileType::Other,
+            "regular" => FileType::Regular,
+            "symlink" => FileType::Symlink,
+            unknown => FileType::Unknown(unknown.to_owned()),
+        }),
+        other => Err(FileError::WrongFieldType {
+            field: "type",
+            call,
+            got: describe_term(other),
+        }),
+    }
+}
+
+/// Decode the `access` field atom to `Access`.
+///
+/// Known OTP atoms: `read | write | read_write | none`.
+/// Unknown atoms surface as `WrongFieldType` because the access mode is a
+/// closed set in the kernel ABI -- unlike file type, there's no plausible
+/// forward extension that we should pass through silently.
+///
+/// Reference: `kernel/include/file.hrl:31`.
+fn decode_access(t: &Term, call: &'static str) -> Result<Access, FileError> {
+    match t {
+        Term::Atom(a) => match a.as_str() {
+            "read" => Ok(Access::Read),
+            "write" => Ok(Access::Write),
+            "read_write" => Ok(Access::ReadWrite),
+            "none" => Ok(Access::None),
+            other => Err(FileError::WrongFieldType {
+                field: "access",
+                call,
+                got: rizer_etf::TermDescription::Atom(other.to_owned()),
+            }),
+        },
+        other => Err(FileError::WrongFieldType {
+            field: "access",
+            call,
+            got: describe_term(other),
+        }),
+    }
+}
+
+/// Decode a time field from the local-calendar tuple `{{Y,M,D},{H,Mi,S}}`.
+///
+/// OTP's `read_file_info/1` (one-argument form) uses the `local` time option
+/// by default and returns time as calendar `datetime()` tuples.
+///
+/// Reference: `kernel/include/file.hrl:32-43`.
+fn decode_file_time(
+    t: &Term,
+    field: &'static str,
+    call: &'static str,
+) -> Result<FileTime, FileError> {
+    // Expected shape: {{Y, M, D}, {H, Mi, S}}
+    let outer = match t {
+        Term::Tuple(f) if f.len() == 2 => f,
+        other => {
+            return Err(FileError::WrongFieldType {
+                field,
+                call,
+                got: describe_term(other),
+            });
+        }
+    };
+
+    let date_fields = match &outer[0] {
+        Term::Tuple(f) if f.len() == 3 => f,
+        other => {
+            return Err(FileError::WrongFieldType {
+                field,
+                call,
+                got: describe_term(other),
+            });
+        }
+    };
+
+    let time_fields = match &outer[1] {
+        Term::Tuple(f) if f.len() == 3 => f,
+        other => {
+            return Err(FileError::WrongFieldType {
+                field,
+                call,
+                got: describe_term(other),
+            });
+        }
+    };
+
+    let year = require_u64(&date_fields[0], field, call)? as u16;
+    let month = require_u64(&date_fields[1], field, call)? as u8;
+    let day = require_u64(&date_fields[2], field, call)? as u8;
+    let hour = require_u64(&time_fields[0], field, call)? as u8;
+    let minute = require_u64(&time_fields[1], field, call)? as u8;
+    let second = require_u64(&time_fields[2], field, call)? as u8;
+
+    Ok(FileTime {
+        year,
+        month,
+        day,
+        hour,
+        minute,
+        second,
+    })
+}
+
+fn require_u64(t: &Term, field: &'static str, call: &'static str) -> Result<u64, FileError> {
+    term_to_u64(t).ok_or_else(|| FileError::WrongFieldType {
+        field,
+        call,
+        got: describe_term(t),
+    })
+}
+
+fn require_u32(t: &Term, field: &'static str, call: &'static str) -> Result<u32, FileError> {
+    let n = term_to_u64(t).ok_or_else(|| FileError::WrongFieldType {
+        field,
+        call,
+        got: describe_term(t),
+    })?;
+    u32::try_from(n).map_err(|_| FileError::WrongFieldType {
+        field,
+        call,
+        got: describe_term(t),
+    })
+}
