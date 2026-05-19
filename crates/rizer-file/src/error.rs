@@ -10,7 +10,7 @@
 //! silently mapped to a default.
 //!
 //! The canonical `TermDescription` lives in `rizer-etf`; this module
-//! re-exports it per the pitfall note in CLAUDE.md.
+//! re-exports it per the pitfall note in AGENTS.md.
 
 pub use rizer_etf::TermDescription;
 pub(crate) use rizer_etf::describe_term;

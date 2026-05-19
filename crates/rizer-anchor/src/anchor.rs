@@ -273,7 +273,7 @@ fn drive_pending<A: Adapter>(
 /// `OrphanedInstall { last_known_state: DisconnectFired }`. If the
 /// receive times out, return `OrphanedInstall { last_known_state: Unknown }`.
 ///
-/// Note on the `|`-joined match arm pitfall (CLAUDE.md): the disconnect
+/// Note on the `|`-joined match arm pitfall (AGENTS.md): the disconnect
 /// and timeout paths are written as separate arms to avoid swallowing
 /// real errors with a guard.
 fn drive_install_pending<A: Adapter>(

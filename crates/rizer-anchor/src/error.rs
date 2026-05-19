@@ -1,7 +1,7 @@
 //! Error types for `rizer-anchor`.
 //!
 //! The canonical [`TermDescription`] type is re-exported from `rizer-etf`
-//! per CLAUDE.md's pitfall note -- no local redefinition.
+//! per AGENTS.md's pitfall note -- no local redefinition.
 
 use rizer_etf::Term;
 use rizer_rpc::SpawnNotNegotiated;
