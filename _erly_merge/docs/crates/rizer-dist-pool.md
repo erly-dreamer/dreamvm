@@ -248,25 +248,22 @@ currently `Up`. Other states (`Connecting`, `Reconnecting`,
 `Failed`) return `None`; the consumer chooses whether to wait,
 skip, or retry.
 
-`get_or_connect(&NodeName)` is the blocking variant: if the
-peer is not yet known to the pool, register it and call the
-connector synchronously; if the peer is `Up`, return its
-adapter; otherwise drive `tick` internally until the peer is
-`Up`, the configured reconnect attempts are exhausted, or the
-internal deadline elapses. The deadline matches the connector's
-own timeout knob (the pool does not impose a second one). A
-peer in `Reconnecting { next_try_at }` state is honoured by
-spin-ticking through the reconnect delay rather than returning
-`Timeout` immediately -- waiting through a scheduled retry is
-what "drive `tick` until exhausted" means; bailing the moment
-the current state is non-`Up` would collapse the blocking and
-non-blocking variants. The internal deadline for a Reconnecting
-peer is `next_try_at + tick_interval`, giving the scheduled
-retry one full slice to fire. For an event-loop-shaped consumer
-(a cluster controller, an observability daemon, an explorer),
-`get` plus `add_peer` plus `tick` is the natural pattern;
-`get_or_connect` is for imperative call sites and one-shot
-tools.
+`get_or_connect(&NodeName)` is the blocking variant: the peer
+must already be registered via `add_peer`; calling
+`get_or_connect` for an unknown peer returns
+`Err(PoolError::NoSuchPeer)`. For a registered peer that is
+`Up`, the adapter is returned immediately. For a `Connecting`
+or `Reconnecting` peer, the method drives `tick` internally
+until the peer reaches `Up`, the configured reconnect attempts
+are exhausted, or the internal deadline elapses. The internal
+deadline for a `Reconnecting` peer is `next_try_at +
+tick_interval`, giving the scheduled retry one full slice to
+fire. A peer in `Connecting` state fires one tick that invokes
+the connector directly; if it succeeds the adapter is returned
+immediately. For an event-loop-shaped consumer (a cluster
+controller, an observability daemon, an explorer), `get` plus
+`add_peer` plus `tick` is the natural pattern; `get_or_connect`
+is for imperative call sites and one-shot tools.
 
 ### `add_peer` / `remove_peer`
 
