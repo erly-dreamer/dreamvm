@@ -220,7 +220,7 @@ proptest! {
             );
             let targets = graph.remote_calls.get(&fi);
             prop_assert!(
-                targets.map_or(false, |t| t.contains(&remote_target)),
+                targets.is_some_and(|t| t.contains(&remote_target)),
                 "f{i} expected remote edge to erlang:id/1 but remote_calls={targets:?}",
             );
         }
@@ -236,7 +236,7 @@ proptest! {
             );
             let targets = graph.remote_calls.get(&fi);
             prop_assert!(
-                targets.map_or(true, |t| !t.contains(&remote_target)),
+                targets.is_none_or(|t| !t.contains(&remote_target)),
                 "f{i} unexpected remote edge to erlang:id/1",
             );
         }
