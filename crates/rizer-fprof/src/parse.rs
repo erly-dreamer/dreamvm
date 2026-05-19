@@ -177,7 +177,7 @@ fn parse_trace(
             SpawnDirection::Old,
         ),
         "exception_from" => parse_exception_from(pid, payload, timestamp, frame_index, term),
-        "exit" => parse_exit(pid, payload, timestamp, frame_index, term),
+        "exit" => parse_exit(pid, payload, timestamp, term),
         _ => Ok(FprofEvent::Unknown { term: term.clone() }),
     }
 }
@@ -435,7 +435,6 @@ fn parse_exit(
     pid: Pid,
     payload: &[Term],
     timestamp: Timestamp,
-    _frame_index: usize,
     term: &Term,
 ) -> Result<FprofEvent, FprofError> {
     if payload.len() != 1 {
