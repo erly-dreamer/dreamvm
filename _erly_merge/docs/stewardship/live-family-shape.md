@@ -65,6 +65,39 @@ names its dependencies explicitly in the layer-map entry.
 A scope doc declares which pattern its crate follows in
 the *Crate-wide shape* section.
 
+**Entry points.** Three constructors per ADR 0024, each
+serving a distinct consumer profile:
+
+1. **`connect(local, peer, cookie, options) -> XLive`** --
+   standalone Mode-A. The crate opens its own
+   `rizer-erldist-blocking` connection, fabricates
+   `LocalCaller` identity, and owns the adapter for the
+   crate's lifetime. Simplest path; the right shape for
+   one-shot tools and CLI invocations that hit one BIF
+   family from one peer.
+
+2. **`with_adapter(adapter, rpc, peer_info) -> XLive`** --
+   caller-built adapter, fabricated identity. The first-class
+   entry point for non-default transports. A consumer that
+   wants TLS dist builds a `rizer_erldist_tls_blocking::
+   TlsDistConnection` and hands it in; TLS does *not* live
+   inside the `-live` crate. Also the entry point for
+   test mocks (`MockAdapter`) and any bespoke `Adapter` impl.
+
+3. **`with_node(&Node) -> XLive`** -- Node-bound identity,
+   Node-owned adapter. Multiple `-live` clients from
+   different BIF families share one dist connection through
+   the Node; identity is real (per ADR 0022) so peer-side
+   `process_info`, IO routing, and reply correlation are
+   honest. The entry point for multi-family operator tools
+   and long-running Rust-side services that participate as
+   cluster peers.
+
+A scope doc's *Entry points* section names all three; the
+`with_node` line is marked `// requires rizer-node; lands
+when first Node-hosted consumer materialises` if the crate
+predates the implementation sweep.
+
 **Cleanup story.** Even trigger-and-collect crates issue
 cleanup RPCs (e.g. `cprof:stop()` after `cprof:analyse()`).
 The scope doc states what cleanup runs and on which
@@ -119,7 +152,14 @@ each scope doc shorter:
   data + errors, not log lines.
 - **Multi-node fan-out.** Use `rizer-cluster` for membership;
   one live-crate-instance per node.
-- **TLS / cookie reading.** Cookie value flows through
+- **Embedded TLS.** The `-live` crate does not embed TLS
+  machinery. TLS dist is supported by handing a
+  `rizer_erldist_tls_blocking::TlsDistConnection` (an
+  `Adapter` impl) to `with_adapter` per ADR 0024. The seam
+  between transport choice and `-live` client is the
+  `Adapter` trait at the sans-io tier, not a constructor
+  flag.
+- **Cookie reading from disk.** Cookie value flows through
   `connect()`'s `cookie: &str` parameter (matching
   `rizer-erldist-blocking::connect`); reading from disk is
   the consumer's job (or `rizer-cookie`).

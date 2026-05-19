@@ -178,6 +178,41 @@ impl OtpFixture {
     /// internal-state atom so the test does not compete with
     /// the peer's own teardown of that atom.
     pub fn wait_for_registered_name(&self, name: &str, budget: Duration) -> bool;
+
+    /// Compile Erlang `source` via the mise-pinned `erlc` and
+    /// load the resulting `.beam` onto the running peer via
+    /// `code:load_binary/3`. Returns the loaded module's atom.
+    /// Source must begin with `-module(Name).` (bare-atom form
+    /// only; the helper parses the name to determine the .beam
+    /// filename and return value). Failure modes (no module
+    /// attribute, erlc spawn / compile failures, RPC failures,
+    /// peer-side load errors) surface as typed `CompileAndLoadError`
+    /// variants -- the unexpected-shape variant carries the raw
+    /// reply Term for diagnostic.
+    ///
+    /// Mirrors the offline compilation pattern in
+    /// `rizer-companion-beams` but runs dynamically at test time.
+    /// Intended for tests that need a realistic OTP callback
+    /// module (a supervisor behaviour, a gen_server, custom
+    /// code-server entries) that stdlib-only `-eval` cannot
+    /// express.
+    pub fn compile_and_load(&self, source: &str) -> Result<Atom, CompileAndLoadError>;
+}
+
+/// Failure modes for [`OtpFixture::compile_and_load`].
+pub enum CompileAndLoadError {
+    NoModuleAttribute,
+    InvalidModuleName(Vec<u8>),
+    TempDir(std::io::Error),
+    WriteSource(std::io::Error),
+    ErlcSpawn(std::io::Error),
+    ErlcExit { exit: Option<i32>, stderr: String },
+    ErlcNoOutput { expected: PathBuf },
+    ReadBeam(std::io::Error),
+    Connect,
+    Rpc,
+    LoadBinaryError(Term),
+    UnexpectedReply(Term),
 }
 
 /// The OTP major-release prefix the mise.toml-pinned toolchain
@@ -436,11 +471,14 @@ for what the harness owes those consumers.
    tests; without this the fixture defaults to whichever
    `erl` `mise` resolves first, which may or may not have
    coverage support compiled in.
-6. **Eval / load helpers.** A way to compile arbitrary
-   Erlang source on the fixture (e.g.
-   `OtpFixture::compile_and_load(module_name, source)`)
-   used by `rizer-erl-rewrite`'s differential tests and by
-   xtask oracle probes that synthesize one-off modules.
+6. **Eval / load helpers.** ~~`OtpFixture::compile_and_load`~~
+   shipped in the tool-builder wishlist sweep (UW-020). The
+   final signature parses the module name from the
+   `-module(Name).` attribute rather than taking a separate
+   argument: `compile_and_load(&self, source: &str) ->
+   Result<Atom, CompileAndLoadError>`. Available to
+   `rizer-erl-rewrite`'s differential tests and to xtask
+   oracle probes that synthesize one-off modules.
 
 ### Canonical test patterns
 

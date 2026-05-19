@@ -49,7 +49,7 @@ use rizer_app_runtime_live::AppRuntimeLive;
 use rizer_epmd_blocking::PortResponse;
 use rizer_erldist::{DFlags, HandshakeIdentity, HandshakeRole};
 use rizer_erldist_blocking::{AddressFamily, ConnectOptions, DistConnection};
-use rizer_symbols::NodeName;
+use rizer_symbols::{Atom, NodeName};
 
 #[cfg(feature = "mock")]
 pub mod mock;
@@ -500,8 +500,6 @@ impl OtpFixture {
     ///
     /// [`wait_for_applications`]: OtpFixture::wait_for_applications
     pub fn wait_for_registered_name(&self, name: &str, budget: Duration) -> bool {
-        use rizer_symbols::Atom;
-
         let deadline = Instant::now() + budget;
         let mut opts = self.connect_options();
         opts.connect_timeout = Duration::from_secs(1);
@@ -571,6 +569,321 @@ impl OtpFixture {
             }
             thread::sleep(READINESS_POLL_INTERVAL);
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// compile_and_load -- compile Erlang source against the pinned `erlc` and
+// load the resulting .beam onto the running peer via code:load_binary/3.
+// ---------------------------------------------------------------------------
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static COMPILE_AND_LOAD_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Failure modes for [`OtpFixture::compile_and_load`].
+#[derive(Debug)]
+pub enum CompileAndLoadError {
+    /// Source did not contain a parseable `-module(Name).` attribute.
+    /// The harness needs the module name to determine the `.beam`
+    /// filename and the returned atom.
+    NoModuleAttribute,
+    /// Module name in `-module(Name).` was not a valid bare Erlang
+    /// atom (quoted atoms with chars `Atom::from_utf8` rejects are
+    /// not supported by this helper).
+    InvalidModuleName(Vec<u8>),
+    /// Could not create the temp dir for compilation output.
+    TempDir(std::io::Error),
+    /// Could not write the source to a `.erl` file.
+    WriteSource(std::io::Error),
+    /// `erlc` failed to launch (not on `PATH`, etc.).
+    ErlcSpawn(std::io::Error),
+    /// `erlc` ran but exited non-zero. `stderr` is captured for
+    /// diagnostics; do not parse it programmatically.
+    ErlcExit {
+        /// Exit code, when one was reported.
+        exit: Option<i32>,
+        /// `erlc`'s stderr, lossily UTF-8 decoded.
+        stderr: String,
+    },
+    /// `erlc` exited 0 but the expected `.beam` is not in the temp
+    /// dir. Means the source compiled to a different module name
+    /// than the `-module(...)` attribute claimed.
+    ErlcNoOutput {
+        /// The path the helper expected `erlc` to produce.
+        expected: PathBuf,
+    },
+    /// Could not read the produced `.beam` bytes.
+    ReadBeam(std::io::Error),
+    /// Dist connection to the peer failed (transport-level).
+    Connect,
+    /// `code:load_binary/3` failed at the RPC layer (transport
+    /// dropped, timeout, unknown pending id).
+    Rpc,
+    /// `code:load_binary/3` returned `{error, Reason}`. Reason is
+    /// carried verbatim for diagnostic; typical values are atoms
+    /// like `badfile`, `not_purged`, `sticky_directory`.
+    LoadBinaryError(Term),
+    /// `code:load_binary/3` returned a shape the harness did not
+    /// expect (anything other than `{module, Module}` or
+    /// `{error, _}`).
+    UnexpectedReply(Term),
+}
+
+impl std::fmt::Display for CompileAndLoadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoModuleAttribute => write!(f, "source has no -module(...) attribute"),
+            Self::InvalidModuleName(bytes) => {
+                write!(
+                    f,
+                    "module name not a valid Atom: {:?}",
+                    String::from_utf8_lossy(bytes)
+                )
+            }
+            Self::TempDir(e) => write!(f, "create temp dir: {e}"),
+            Self::WriteSource(e) => write!(f, "write source: {e}"),
+            Self::ErlcSpawn(e) => write!(f, "spawn erlc: {e}"),
+            Self::ErlcExit { exit, stderr } => {
+                write!(f, "erlc exited {exit:?}: {stderr}")
+            }
+            Self::ErlcNoOutput { expected } => {
+                write!(f, "erlc produced no output at {}", expected.display())
+            }
+            Self::ReadBeam(e) => write!(f, "read .beam: {e}"),
+            Self::Connect => write!(f, "dist connect to peer failed"),
+            Self::Rpc => write!(f, "code:load_binary/3 RPC failed"),
+            Self::LoadBinaryError(t) => write!(f, "code:load_binary returned {{error, {t:?}}}"),
+            Self::UnexpectedReply(t) => write!(f, "code:load_binary unexpected reply: {t:?}"),
+        }
+    }
+}
+
+impl std::error::Error for CompileAndLoadError {}
+
+impl OtpFixture {
+    /// Compile Erlang `source` via the mise-pinned `erlc` and load
+    /// the resulting `.beam` onto the running peer via
+    /// `code:load_binary/3`. Returns the loaded module's atom.
+    ///
+    /// Source must begin with `-module(Name).` (whitespace and `%`
+    /// comments before the attribute are tolerated). The harness
+    /// parses the bare-atom form only; quoted atoms or computed
+    /// module names are not supported.
+    ///
+    /// Mirrors the offline compilation pattern in
+    /// `rizer-companion-beams` (compile against the mise-pinned
+    /// toolchain, ship `.beam` bytes, `code:load_binary/3`), but
+    /// drives it dynamically at test time. Intended for tests that
+    /// need a realistic OTP callback module (a supervisor
+    /// behaviour, a gen_server, custom code-server entries) that
+    /// stdlib-only `-eval` cannot express.
+    ///
+    /// `erlc` is invoked from `PATH`. The harness assumes the
+    /// surrounding test environment is already running under the
+    /// mise-pinned toolchain (the fact that `OtpFixture::start`
+    /// succeeded implies `erl` resolved correctly).
+    ///
+    /// Side effects on the peer persist until the fixture drops:
+    /// the loaded module stays loaded, processes that called into
+    /// it stay alive.
+    pub fn compile_and_load(&self, source: &str) -> Result<Atom, CompileAndLoadError> {
+        let module_name_bytes =
+            parse_module_attribute(source).ok_or(CompileAndLoadError::NoModuleAttribute)?;
+        let module_atom = Atom::from_utf8(&module_name_bytes)
+            .map_err(|_| CompileAndLoadError::InvalidModuleName(module_name_bytes.clone()))?;
+        let module_name_str = std::str::from_utf8(&module_name_bytes)
+            .expect("ascii after Atom::from_utf8 round-trip");
+
+        let seq = COMPILE_AND_LOAD_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmpdir = std::env::temp_dir().join(format!(
+            "rizer-otp-harness-compile-{}-{}",
+            std::process::id(),
+            seq,
+        ));
+        std::fs::create_dir_all(&tmpdir).map_err(CompileAndLoadError::TempDir)?;
+
+        let src_path = tmpdir.join(format!("{module_name_str}.erl"));
+        std::fs::write(&src_path, source).map_err(CompileAndLoadError::WriteSource)?;
+
+        let output = Command::new("erlc")
+            .arg("+deterministic")
+            .arg("-o")
+            .arg(&tmpdir)
+            .arg(&src_path)
+            .output()
+            .map_err(CompileAndLoadError::ErlcSpawn)?;
+        if !output.status.success() {
+            return Err(CompileAndLoadError::ErlcExit {
+                exit: output.status.code(),
+                stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            });
+        }
+
+        let beam_path = tmpdir.join(format!("{module_name_str}.beam"));
+        if !beam_path.exists() {
+            return Err(CompileAndLoadError::ErlcNoOutput {
+                expected: beam_path,
+            });
+        }
+        let beam_bytes = std::fs::read(&beam_path).map_err(CompileAndLoadError::ReadBeam)?;
+
+        // RPC code:load_binary(Module, Path, Bin) to the peer.
+        let local_id = self.local_identity("harness_compile_load");
+        let local_node = local_id.node_name.clone();
+        let peer = self.peer_node_name();
+        let mut opts = self.connect_options();
+        opts.connect_timeout = Duration::from_secs(5);
+        let mut conn = rizer_erldist_blocking::connect(&local_id, &peer, self.cookie(), &opts)
+            .map_err(|_| CompileAndLoadError::Connect)?;
+        let local_caller =
+            LocalCaller::try_from_raw(local_node, 1).ok_or(CompileAndLoadError::Connect)?;
+        let mut rpc = Rpc::new(local_caller, false);
+
+        let code_atom = Atom::from_utf8(b"code").expect("static atom");
+        let load_binary_atom = Atom::from_utf8(b"load_binary").expect("static atom");
+        // code:load_binary(Module, Filename, Binary). Filename is
+        // file:filename() | filename:filename_all(); pass a charlist
+        // (list of SmallInteger bytes) so we match the legacy
+        // string() shape across OTP versions rather than relying on
+        // the binary-accepting alias on the latest line.
+        let beam_path_str = beam_path.to_string_lossy();
+        let path_charlist: Vec<Term> = beam_path_str
+            .as_bytes()
+            .iter()
+            .map(|b| Term::SmallInteger(*b))
+            .collect();
+        let args = Term::List {
+            elements: vec![
+                Term::Atom(module_atom.clone()),
+                Term::List {
+                    elements: path_charlist,
+                    tail: Box::new(Term::Nil),
+                },
+                Term::Binary(beam_bytes),
+            ],
+            tail: Box::new(Term::Nil),
+        };
+        let (pending_id, msg) = rpc.call(code_atom, load_binary_atom, args);
+        DistConnection::send(&mut conn, msg).map_err(|_| CompileAndLoadError::Rpc)?;
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(CompileAndLoadError::Rpc);
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let events = DistConnection::poll(&mut conn, remaining.min(Duration::from_millis(200)))
+                .map_err(|_| CompileAndLoadError::Rpc)?;
+            for ev in &events {
+                rpc.on_event(ev);
+            }
+            match rpc.poll(pending_id) {
+                Status::Ready(reply) => return decode_load_binary_reply(reply, module_atom),
+                Status::Pending => continue,
+                Status::Unknown => return Err(CompileAndLoadError::Rpc),
+            }
+        }
+    }
+}
+
+/// Find the bare-atom argument to the first `-module(...)`
+/// attribute. Tolerates leading whitespace and `% to end-of-line`
+/// comments. Quoted atoms (`'My-Module'`), conditional compilation,
+/// and macros are deliberately out of scope -- the helper supports
+/// the test-fixture source the consumer is writing.
+fn parse_module_attribute(source: &str) -> Option<Vec<u8>> {
+    let bytes = source.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b'%' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 7 <= bytes.len() && &bytes[i..i + 7] == b"-module" {
+            i += 7;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < bytes.len() && bytes[i] == b'(' {
+                i += 1;
+                while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                let start = i;
+                while i < bytes.len()
+                    && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'@')
+                {
+                    i += 1;
+                }
+                if i > start {
+                    return Some(bytes[start..i].to_vec());
+                }
+            }
+        }
+        // Skip rest of this non-attribute token.
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'%' {
+            i += 1;
+        }
+    }
+    None
+}
+
+fn decode_load_binary_reply(reply: Term, module: Atom) -> Result<Atom, CompileAndLoadError> {
+    if let Term::Tuple(items) = &reply
+        && items.len() == 2
+        && let Term::Atom(tag) = &items[0]
+    {
+        if tag.as_bytes() == b"module" {
+            return Ok(module);
+        }
+        if tag.as_bytes() == b"error" {
+            return Err(CompileAndLoadError::LoadBinaryError(items[1].clone()));
+        }
+    }
+    Err(CompileAndLoadError::UnexpectedReply(reply))
+}
+
+#[cfg(test)]
+mod compile_and_load_tests {
+    use super::parse_module_attribute;
+
+    #[test]
+    fn parses_bare_module_attribute() {
+        let src = "-module(foo).\n-export([f/0]).\nf() -> ok.\n";
+        assert_eq!(
+            parse_module_attribute(src).as_deref(),
+            Some(b"foo".as_slice())
+        );
+    }
+
+    #[test]
+    fn tolerates_leading_whitespace_and_comments() {
+        let src = "\n% hi\n  %% more\n  -module( bar_baz@host ).\n";
+        assert_eq!(
+            parse_module_attribute(src).as_deref(),
+            Some(b"bar_baz@host".as_slice()),
+        );
+    }
+
+    #[test]
+    fn returns_none_when_missing() {
+        assert!(parse_module_attribute("-export([f/0]).\nf() -> ok.\n").is_none());
+    }
+
+    #[test]
+    fn returns_none_for_quoted_atom_module() {
+        // We deliberately do not support quoted atoms; the helper
+        // is for test-fixture source the consumer is writing.
+        let src = "-module('My-Module').\n";
+        assert!(parse_module_attribute(src).is_none());
     }
 }
 
