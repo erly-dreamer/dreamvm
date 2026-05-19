@@ -154,8 +154,8 @@ loop (this crate) -- is microseconds. Benchmarks not earned
   invariants and reply-shape envelopes. Pure decoder edge-cases live next to
   the codec in `rizer-persistent-term::tests::decoding`; this crate covers
   the live-driven surface.
-- **Real-OTP integration test** (`tests/realotp.rs`, `#[ignore]` by default):
-  runs the four BIFs end-to-end against an ephemeral `erl` node from
+- **Real-OTP integration test** (`tests/realotp.rs`, skips gracefully when
+  the OTP toolchain is absent): runs the four BIFs end-to-end against an ephemeral `erl` node from
   `rizer-otp-harness::OtpFixture`. The realotp test uses a freshly-started
   peer with no pre-populated persistent terms. Assertions: `info()` returns
   count >= 0 and memory > 0; `get_all()` returns a Vec; `get_with_default`
