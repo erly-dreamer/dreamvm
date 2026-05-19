@@ -3,7 +3,6 @@ use std::sync::{Arc, Mutex};
 
 use rizer_etf::Term;
 use rizer_symbols::{Atom, NodeName, Pid, Ref};
-use thiserror::Error;
 
 /// The module, function, and arity of a spawn request.
 pub struct SpawnMfa {
@@ -108,14 +107,6 @@ pub(crate) enum DeferredReply {
     },
 }
 
-/// Error returned by `NodeReplyHandle::reply_spawn_request`.
-#[derive(Debug, Error)]
-pub enum ReplyError {
-    /// The peer disconnected before the reply could be dispatched.
-    #[error("peer disconnected before deferred reply could be sent")]
-    PeerDisconnected,
-}
-
 /// Clonable, `Send + Sync` side-handle for enqueuing deferred replies from
 /// worker threads without holding `&mut Node`. Obtain via `Node::reply_handle`.
 #[derive(Clone)]
@@ -131,14 +122,12 @@ impl NodeReplyHandle {
     }
 
     /// Enqueue a deferred SPAWN_REPLY. The next `Node::poll` call drains the
-    /// queue and dispatches each reply through the appropriate peer's connection.
-    pub fn reply_spawn_request(
-        &self,
-        handle: SpawnRequestHandle,
-        response: SpawnResponse,
-    ) -> Result<(), ReplyError> {
+    /// queue and dispatches each reply through the appropriate peer's
+    /// connection; if the peer disconnected between defer and reply, the
+    /// resulting `PeerDisconnected` event is the signal (no error is returned
+    /// here since the queue insert itself cannot fail).
+    pub fn reply_spawn_request(&self, handle: SpawnRequestHandle, response: SpawnResponse) {
         let mut q = self.queue.lock().expect("reply queue lock poisoned");
         q.push_back(DeferredReply::Spawn { handle, response });
-        Ok(())
     }
 }

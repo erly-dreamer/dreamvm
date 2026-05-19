@@ -1132,11 +1132,6 @@ impl Node {
                 }
             }
         }
-
-        // Emit NodeDown to any mailbox that subscribed to node-monitoring.
-        // (NodeUp/NodeDown delivery is a future concern; we emit the event here
-        // for completeness but do not yet maintain a node-monitor subscription
-        // list.)
     }
 
     /// Drain deferred SPAWN_REPLY queue from `NodeReplyHandle`.

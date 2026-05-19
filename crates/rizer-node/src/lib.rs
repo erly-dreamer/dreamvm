@@ -45,7 +45,7 @@ pub use node::Node;
 pub use rizer_erldist_blocking::DistConnection;
 pub use send_target::{LinkTarget, SendTarget};
 pub use spawn::{
-    NodeReplyHandle, ReplyError, SpawnDecision, SpawnHandler, SpawnMfa, SpawnOpts, SpawnRequest,
+    NodeReplyHandle, SpawnDecision, SpawnHandler, SpawnMfa, SpawnOpts, SpawnRequest,
     SpawnRequestHandle, SpawnResponse,
 };
 pub use system::{SystemMessage, SystemMessageHandler, SystemMessageKind};
