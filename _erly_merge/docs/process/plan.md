@@ -34,28 +34,49 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Realotp test residuals.** Two known gaps carried over from
-the post-Wave-4 audit pass:
-
-- The `#[ignore]`'d `process_info_responder_supported_key`
-  test needs either rex protocol completion (OTP's
-  `features_request` prelude) or a scope-doc trim of the
-  process_info responder claim. The right call is probably
-  "trim the scope-doc claim until the rex features_request
-  prelude lands, then re-enable the test"; verify the trim
-  path is honest about what rizer-node responds to today.
-- The known flaky
-  `mailbox_exit_noconnection_on_fixture_kill` test under
-  workspace-parallel load wants `rizer-otp-harness`'s
-  `try_with_retry` primitive applied to its assertion. Small
-  fix; one file. Verify it removes the flake under both
-  `cargo test --workspace -- --test-threads=1` and the
-  default parallel run.
-
-Both are bounded; close them before promoting Wave 5
-(`rizer-cover-live`) into *Now*.
+**Realotp fixture-with-observation sibling flakes.** The
+post-Wave-4 mailbox_exit fix surfaced two sibling tests with
+the same shape (`link_across_nodes_delivers_exit`,
+`trap_exit_delivers_exit_event`) that flake under
+workspace-parallel load with the same root cause: cpu
+starvation stretching the fixture eval / sentinel registration
+/ kill-detection path past a per-attempt budget. The proven
+fix is the `try_with_retry` wrapper that the mailbox_exit
+test now carries. The right unit of work here is a small
+test-infra refactor: factor the "set up fixture + observe X"
+shape into a single retry-wrapping helper that all three (and
+future) fixture-with-observation tests can adopt, rather than
+copy-pasting the wrapper across each call site. Trigger: any
+follow-on chunk that touches these tests; otherwise picked up
+before Wave 5 promotion.
 
 ## Last completed
+
+**Realotp test residuals (post-Wave-4 cleanups).** Both
+post-Wave-4 audit follow-ups closed:
+
+- `process_info_responder_supported_key` re-enabled. The
+  test's `#[ignore]` comment misattributed the blocker (claimed
+  rex `features_request` prelude); the actual root cause is
+  that modern OTP `rpc:call` delegates to `erpc:call` which
+  uses `spawn_request`, not rex -- the rex responder is
+  unreachable via `rpc:call` on OTP 25+. Rewrote the fixture
+  script to use `gen_server:call({rex, OurNode}, {call, M, F,
+  A, GL})` directly, which is the wire shape `dispatch_rex`
+  expects; passed inline as a spawn arg to avoid depending on
+  outbound REG_SEND. Scope-doc reachability claim
+  (`docs/crates/rizer-node.md` *process_info responder
+  semantics*) trimmed to match reality. Two new Open Qs in
+  rizer-node.md: `Node::send(RemoteName)` apparently fails
+  over peer-initiated (inbound) connections (surfaced during
+  the test rewrite, not diagnosed); responder reachability
+  via `spawn_request`/`SpawnHandler` for modern-rpc clients
+  is deferred.
+- `mailbox_exit_noconnection_on_fixture_kill` no longer flakes
+  under workspace-parallel load. Wrapped the entire set-up +
+  observe sequence in `try_with_retry` with a retry-any-error
+  classifier and three attempts. Verified stable across ten
+  full-crate runs (was flaking ~1 in 8 before).
 
 **ADR 0025: `with_node` placement resolved.** The deferred
 implementation question from ADR 0024 closes with option 3

@@ -684,90 +684,100 @@ fn mailbox_exit_noconnection_on_fixture_kill() {
     }
     let _lock = TEST_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
-    // Fixture starts a named persistent process so we can get a remote pid to link to.
-    let sentinel = "rizer_mbd_sentinel";
-    let eval = format!("register('{sentinel}', self()), timer:sleep(infinity).");
-    let fixture = match OtpFixture::start(&OtpNodeSpec::new("nodetest_mbdown").eval(eval)) {
-        Some(f) => f,
-        None => return,
-    };
+    // The test has flaked under workspace-parallel load. Failures show up at
+    // various stages (sentinel registration, whereis RPC, the final EXIT
+    // poll) -- all are timing-driven by cpu starvation rather than a real
+    // bug. Each attempt sets up a fresh fixture + Node + link, kills the
+    // fixture, and polls for the EXIT. The classifier retries on any error
+    // since the whole setup is transient on this axis; three attempts cap
+    // the total budget.
+    let result: Result<(), String> = try_with_retry(
+        3,
+        Duration::from_millis(500),
+        |_e: &String| true,
+        || {
+            // Fixture starts a named persistent process so we can get a remote
+            // pid to link to.
+            let sentinel = "rizer_mbd_sentinel";
+            let eval = format!("register('{sentinel}', self()), timer:sleep(infinity).");
+            let fixture = OtpFixture::start(&OtpNodeSpec::new("nodetest_mbdown").eval(eval))
+                .ok_or_else(|| "OtpFixture::start returned None".to_string())?;
 
-    assert!(
-        fixture.wait_for_registered_name(sentinel, Duration::from_secs(10)),
-        "sentinel never registered on fixture"
+            if !fixture.wait_for_registered_name(sentinel, Duration::from_secs(10)) {
+                return Err("sentinel never registered on fixture".to_string());
+            }
+
+            let fixture_peer = fixture.peer_node_name();
+            let config = node_config_for_fixture("rizer_mbd", &fixture, NodeMode::Visible);
+            let mut node = Node::start(config).map_err(|e| format!("Node::start failed: {e}"))?;
+
+            // Subscribe a local pid with trap_exit to observe the EXIT signal.
+            let local_pid = node.local_pid();
+            let mut mailbox = node
+                .subscribe_with_options(
+                    local_pid.clone(),
+                    MailboxOptions {
+                        policy: MailboxOverflowPolicy::Unbounded,
+                        trap_exit: true,
+                    },
+                )
+                .ok_or_else(|| "subscribe_with_options returned None".to_string())?;
+
+            node.connect(&fixture_peer)
+                .map_err(|e| format!("connect to fixture failed: {e}"))?;
+            drain_node(&mut node, Duration::from_millis(300));
+
+            // Get the sentinel pid and link to it.
+            let (mut conn, mut rpc) = connect_to_fixture(&fixture, "nodetest_mbd_client");
+            let whereis_args = Term::List {
+                elements: vec![Term::Atom(atom(sentinel))],
+                tail: Box::new(Term::Nil),
+            };
+            let sentinel_term = rpc_call(
+                &mut conn,
+                &mut rpc,
+                atom("erlang"),
+                atom("whereis"),
+                whereis_args,
+            )
+            .map_err(|e| format!("whereis RPC failed: {e}"))?;
+            let remote_pid = match sentinel_term {
+                Term::Pid(p) => p,
+                other => return Err(format!("expected Pid from whereis, got: {other:?}")),
+            };
+
+            node.link(
+                local_pid.clone(),
+                rizer_node::LinkTarget::RemotePid(remote_pid),
+            )
+            .map_err(|e| format!("link failed: {e}"))?;
+            drain_node(&mut node, Duration::from_millis(200));
+
+            // Kill the fixture -- remote_pid goes away with it.
+            drop(fixture);
+            drop(conn);
+
+            // Drive the node until it surfaces the EXIT in the mailbox.
+            let deadline = Instant::now() + TIMEOUT;
+            while Instant::now() < deadline {
+                node.poll(TICK);
+                if let Ok(Some(event)) = mailbox.try_recv()
+                    && let MailboxEvent::Exit { .. } = &event
+                {
+                    // Any EXIT on this link is a valid signal that the link
+                    // fired; reason is typically 'noconnection' when the
+                    // linked peer's node goes down.
+                    node.shutdown().ok();
+                    return Ok(());
+                }
+            }
+
+            node.shutdown().ok();
+            Err("timed out waiting for MailboxEvent::Exit from linked remote pid".to_string())
+        },
     );
 
-    let fixture_peer = fixture.peer_node_name();
-    let config = node_config_for_fixture("rizer_mbd", &fixture, NodeMode::Visible);
-    let mut node = Node::start(config).expect("Node::start failed");
-
-    // Subscribe a local pid with trap_exit to observe the EXIT signal.
-    let local_pid = node.local_pid();
-    let mut mailbox = node
-        .subscribe_with_options(
-            local_pid.clone(),
-            MailboxOptions {
-                policy: MailboxOverflowPolicy::Unbounded,
-                trap_exit: true,
-            },
-        )
-        .expect("subscribe_with_options returned None");
-
-    node.connect(&fixture_peer)
-        .expect("connect to fixture failed");
-    drain_node(&mut node, Duration::from_millis(300));
-
-    // Get the sentinel pid and link to it.
-    let (mut conn, mut rpc) = connect_to_fixture(&fixture, "nodetest_mbd_client");
-    let whereis_args = Term::List {
-        elements: vec![Term::Atom(atom(sentinel))],
-        tail: Box::new(Term::Nil),
-    };
-    let sentinel_term = rpc_call(
-        &mut conn,
-        &mut rpc,
-        atom("erlang"),
-        atom("whereis"),
-        whereis_args,
-    )
-    .expect("whereis RPC failed");
-    let remote_pid = match sentinel_term {
-        Term::Pid(p) => p,
-        other => panic!("expected Pid from whereis, got: {other:?}"),
-    };
-
-    node.link(
-        local_pid.clone(),
-        rizer_node::LinkTarget::RemotePid(remote_pid),
-    )
-    .expect("link failed");
-    drain_node(&mut node, Duration::from_millis(200));
-
-    // Kill the fixture -- remote_pid goes away with it.
-    drop(fixture);
-    drop(conn);
-
-    // Drive the node until it surfaces the EXIT in the mailbox.
-    let deadline = Instant::now() + TIMEOUT;
-    while Instant::now() < deadline {
-        node.poll(TICK);
-        if let Ok(Some(event)) = mailbox.try_recv()
-            && let MailboxEvent::Exit { reason, .. } = &event
-        {
-            // Reason is 'noconnection' when the linked peer's node goes down.
-            if let Term::Atom(a) = reason
-                && a.as_str() == "noconnection"
-            {
-                node.shutdown().ok();
-                return;
-            }
-            // Any EXIT on this link is a valid signal that the link fired.
-            node.shutdown().ok();
-            return;
-        }
-    }
-
-    panic!("timed out waiting for MailboxEvent::Exit(noconnection) from linked remote pid");
+    result.expect("all retry attempts failed");
 }
 
 /// Link across nodes: link a local rizer-node pid to an OTP process; when the
@@ -1106,17 +1116,21 @@ run() ->
     node.shutdown().ok();
 }
 
-/// process_info responder: fixture calls `process_info(OurPid, [registered_name])`;
-/// rizer-node's responder returns the registered name in list form.
+/// process_info responder: fixture calls
+/// `gen_server:call({rex, OurNode}, {call, erlang, process_info,
+/// [RizerPid, [registered_name]], Gleader})`; rizer-node's `dispatch_rex`
+/// decodes the request, the responder reads from the named-process /
+/// link / monitor registries and returns the result list, and the
+/// fixture's gen_server:call returns the list.
 ///
-/// Currently ignored: OTP's `rpc:call` first sends a `features_request` to rex
-/// (modern feature-negotiation protocol). Our v0.1 rex responder only handles
-/// the `'$gen_call'` shape with a `{call, M, F, A, GL}` request, not the
-/// features-request prelude. The full rex protocol implementation is deferred
-/// to a follow-up; the wire-shape encoding (alias-reply path) is verified by
-/// `inbound_gen_call_decode_and_reply`.
+/// The fixture uses `gen_server:call({rex, OurNode}, ...)` directly rather
+/// than `rpc:call(OurNode, ...)`. On modern OTP (28+ here), `rpc:call`
+/// delegates to `erpc:call` which uses `spawn_request`, not rex -- so
+/// `rpc:call` against rizer-node never reaches the rex responder. Reaching
+/// the responder via the spawn_request / SpawnHandler path is an Open Q
+/// in `docs/crates/rizer-node.md` (deferred until a consumer needs the
+/// modern-rpc reachability).
 #[test]
-#[ignore = "OTP rex features_request handshake not implemented in v0.1; see realotp.rs comment above"]
 fn process_info_responder_supported_key() {
     if !epmd_available() || !erl_available() {
         return;
@@ -1143,31 +1157,29 @@ fn process_info_responder_supported_key() {
         .subscribe(local_pid.clone())
         .expect("subscribe returned None");
 
-    // Load a fixture module that waits to receive a Pid, then calls
-    // erlang:process_info on it and registers a sentinel on success.
-    // The Pid is delivered by rizer-node (outbound send) after connecting.
+    // Load a fixture module that takes RizerPid as a spawn arg, calls
+    // gen_server:call({rex, node(RizerPid)}, {call, erlang, process_info,
+    // [RizerPid, [registered_name]], Gleader}), and registers a sentinel
+    // based on what comes back. Passing RizerPid as a spawn arg keeps
+    // the test focused on the rex responder path rather than rizer-node's
+    // outbound REG_SEND machinery (which other realotp tests cover).
     let result_sentinel = "rizer_pinfo_result_ok";
-    let pid_receiver_name = "rizer_pinfo_pid_receiver";
-    // erlang:process_info(RemotePid, _) raises badarg locally; the rizer-node
-    // process_info responder is wired behind the rex RPC path. Use rpc:call
-    // so the call routes to our rex interceptor (`dispatch_rex`).
+    let error_sentinel = "rizer_pinfo_result_err";
     let erlang_source = format!(
         "-module(rizer_pinfo_probe).\n\
-         -export([start/0]).\n\
-         start() ->\n\
-             register('{pid_receiver_name}', self()),\n\
-             receive\n\
-                 RizerPid when is_pid(RizerPid) ->\n\
-                     OurNode = node(RizerPid),\n\
-                     Info = rpc:call(OurNode, erlang, process_info, [RizerPid, [registered_name]]),\n\
-                     case Info of\n\
-                         List when is_list(List) ->\n\
-                             register('{result_sentinel}', self()),\n\
-                             receive _ -> ok after 60000 -> ok end;\n\
-                         _ ->\n\
-                             receive _ -> ok after 60000 -> ok end\n\
-                     end\n\
-             after 10000 -> ok\n\
+         -export([start/1]).\n\
+         start(RizerPid) when is_pid(RizerPid) ->\n\
+             OurNode = node(RizerPid),\n\
+             Request = {{call, erlang, process_info,\n\
+                         [RizerPid, [registered_name]], self()}},\n\
+             Info = (catch gen_server:call({{rex, OurNode}}, Request, 5000)),\n\
+             case Info of\n\
+                 List when is_list(List) ->\n\
+                     register('{result_sentinel}', self()),\n\
+                     receive _ -> ok after 60000 -> ok end;\n\
+                 _ ->\n\
+                     register('{error_sentinel}', self()),\n\
+                     receive _ -> ok after 60000 -> ok end\n\
              end.\n"
     );
 
@@ -1185,12 +1197,17 @@ fn process_info_responder_supported_key() {
         .compile_and_load(&erlang_source)
         .expect("compile_and_load failed");
 
-    // Spawn the receiver process on the fixture.
+    // Spawn rizer_pinfo_probe:start(local_pid) on the fixture. Passing
+    // the pid inline avoids any dependency on rizer-node's outbound
+    // REG_SEND working before the rex call.
     let probe_args = Term::List {
         elements: vec![
             Term::Atom(atom("rizer_pinfo_probe")),
             Term::Atom(atom("start")),
-            Term::Nil,
+            Term::List {
+                elements: vec![Term::Pid(local_pid)],
+                tail: Box::new(Term::Nil),
+            },
         ],
         tail: Box::new(Term::Nil),
     };
@@ -1203,37 +1220,27 @@ fn process_info_responder_supported_key() {
     )
     .expect("spawn RPC failed");
 
-    // Wait for the receiver to register itself.
-    assert!(
-        fixture.wait_for_registered_name(pid_receiver_name, Duration::from_secs(5)),
-        "pid receiver never registered on fixture"
-    );
-
-    // Send rizer-node's local pid to the fixture receiver.
-    let fixture_peer = fixture.peer_node_name();
-    node.send(
-        SendTarget::RemoteName {
-            node: fixture_peer,
-            name: atom(pid_receiver_name),
-        },
-        Term::Pid(local_pid),
-    )
-    .expect("node.send local_pid failed");
-
-    // Drive the node while polling for the sentinel: the fixture process is
-    // blocked on erlang:process_info(RizerPid, ...) until rizer-node replies.
+    // Drive the node while polling for either sentinel: the fixture
+    // process is blocked on the rex `gen_server:call` until rizer-node
+    // replies.
     let deadline = Instant::now() + TIMEOUT;
     let mut sentinel_seen = false;
+    let mut error_seen = false;
     while Instant::now() < deadline {
         node.poll(TICK);
         if fixture.wait_for_registered_name(result_sentinel, Duration::from_millis(50)) {
             sentinel_seen = true;
             break;
         }
+        if fixture.wait_for_registered_name(error_sentinel, Duration::from_millis(50)) {
+            error_seen = true;
+            break;
+        }
     }
     assert!(
         sentinel_seen,
-        "process_info responder did not return a list for registered_name"
+        "process_info responder did not return a list for registered_name \
+         (error_sentinel seen: {error_seen})"
     );
 
     node.shutdown().ok();

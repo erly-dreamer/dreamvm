@@ -1613,13 +1613,27 @@ Not advertised:
 
 ### `process_info` responder semantics
 
-When a peer queries `process_info(OurPid, Item | ItemList)`
-across the wire (the call routes through a `rex` worker via
-`erpc:call` or `rpc:call`, encoded as a `'$gen_call'` against
-`rex`, then forwarded as a local `process_info/2` BIF call on
-the peer side that hands back the result), rizer-node's
-responder produces a result matching OTP's documented contract
-in `erlang.erl:8348-8471`.
+When a peer issues `gen_server:call({rex, OurNode}, {call,
+erlang, process_info, [OurPid, Item | ItemList], Gleader})`,
+rizer-node's `dispatch_rex` decodes the `'$gen_call'`
+envelope, recognises the `{call, M, F, A, GL}` request shape,
+and routes to the responder; the responder returns a result
+matching OTP's documented contract in `erlang.erl:8348-8471`,
+and `reply_gen_call` ships it back along the alias-pid-ref
+path.
+
+**Reachability caveat.** The responder is wired behind the
+`'$gen_call'` to rex path *only*. On modern OTP (25+), the
+ergonomic `rpc:call(OurNode, erlang, process_info, ...)`
+delegates to `erpc:call`, which uses `spawn_request` rather
+than rex; that path does **not** reach this responder. A peer
+that wants to invoke the responder must either (a) issue a
+direct `gen_server:call` against rex as shown above, or (b)
+construct the `'$gen_call'` envelope manually. Extending the
+responder to be reachable via `spawn_request` (so modern
+`rpc:call`/`erpc:call` clients see the same values) is an
+Open question in this scope doc, deferred until a consumer
+needs that reachability.
 
 The shape contract:
 
@@ -2259,7 +2273,41 @@ trigger for revisiting.
     policies and would benefit from the validated
     behaviour against a real BEAM peer. Add a focused
     realotp test in `rizer-node/tests/realotp.rs` then.
-16. **`#[doc(hidden)] pub` test-seam policy.** Four seams
+17. **Outbound `SendTarget::RemoteName` on inbound connections.**
+    The working `outbound_send_to_remote_name` realotp test
+    uses `node.connect(&fixture_peer)` (rizer-node initiates
+    the dist connection) and the REG_SEND arrives at the
+    fixture's named process. When the same `SendTarget::RemoteName`
+    is used while the connection was initiated by the peer
+    (fixture dials rizer-node via `net_kernel:connect_node`),
+    the REG_SEND apparently doesn't reach the named process on
+    the fixture (the process_info responder test was rewritten
+    to pass the pid as a spawn arg rather than via `node.send`
+    for this reason). Could be a connection-direction asymmetry
+    in `peer_registry` bookkeeping, a from-pid sourcing issue
+    (`peek_or_synthetic_pid` may produce a pid the peer cannot
+    address), or a test-side race -- not yet diagnosed. Trigger
+    to investigate: a consumer-style test or real consumer
+    that needs outbound REG_SEND over a peer-initiated
+    connection.
+
+18. **`process_info` responder reachable via spawn_request.**
+    Today the responder is wired behind the `'$gen_call'` to
+    rex path (`dispatch_rex`); modern OTP `rpc:call` /
+    `erpc:call` route through `spawn_request` and never reach
+    it. The peer-side ergonomic verb is `rpc:call`, so today
+    a consumer who wants the documented `process_info` values
+    has to fall back to constructing a `gen_server:call`
+    against rex directly. Closing this gap means routing the
+    spawn_request through a small built-in
+    `erlang:process_info` recognizer before handing off to the
+    user-installed `SpawnHandler`, replying via the spawn
+    machinery rather than a `gen_call` envelope. Deferred
+    until a consumer surfaces who needs modern-`rpc:call`
+    reachability; the `gen_server:call` against rex path is
+    covered today, so the responder is not a phantom.
+
+19. **`#[doc(hidden)] pub` test-seam policy.** Four seams
     exist in the v0.1 surface: `Node::start_no_epmd`,
     `Node::connect_at_addr`, `pub mod identity`,
     `pub mod names`, plus `ProcessRegistry::
