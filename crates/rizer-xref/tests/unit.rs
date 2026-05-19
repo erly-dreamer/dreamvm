@@ -175,6 +175,145 @@ fn is_bif_wrong_arity_not_bif() {
     assert!(!is_bif("erlang", "atom_to_list", 2));
 }
 
+// --- newly added erlang BIFs ---
+
+#[test]
+fn is_bif_ceil_is_bif() {
+    assert!(is_bif("erlang", "ceil", 1));
+}
+
+#[test]
+fn is_bif_floor_is_bif() {
+    assert!(is_bif("erlang", "floor", 1));
+}
+
+#[test]
+fn is_bif_alias_1_is_bif() {
+    assert!(is_bif("erlang", "alias", 1));
+}
+
+#[test]
+fn is_bif_unalias_1_is_bif() {
+    assert!(is_bif("erlang", "unalias", 1));
+}
+
+#[test]
+fn is_bif_binary_to_existing_atom_2_is_bif() {
+    assert!(is_bif("erlang", "binary_to_existing_atom", 2));
+}
+
+#[test]
+fn is_bif_function_exported_3_is_bif() {
+    assert!(is_bif("erlang", "function_exported", 3));
+}
+
+#[test]
+fn is_bif_statistics_1_is_bif() {
+    assert!(is_bif("erlang", "statistics", 1));
+}
+
+#[test]
+fn is_bif_processes_0_is_bif() {
+    assert!(is_bif("erlang", "processes", 0));
+}
+
+#[test]
+fn is_bif_decode_packet_3_is_bif() {
+    assert!(is_bif("erlang", "decode_packet", 3));
+}
+
+#[test]
+fn is_bif_term_to_iovec_1_is_bif() {
+    assert!(is_bif("erlang", "term_to_iovec", 1));
+}
+
+#[test]
+fn is_bif_iolist_to_iovec_1_is_bif() {
+    assert!(is_bif("erlang", "iolist_to_iovec", 1));
+}
+
+#[test]
+fn is_bif_list_to_bitstring_1_is_bif() {
+    assert!(is_bif("erlang", "list_to_bitstring", 1));
+}
+
+#[test]
+fn is_bif_bitstring_to_list_1_is_bif() {
+    assert!(is_bif("erlang", "bitstring_to_list", 1));
+}
+
+// --- erts_internal arity fix and new entries ---
+
+#[test]
+fn is_bif_erts_internal_create_dist_channel_3_is_bif() {
+    // arity is 3 per bif.tab; the old table had 4 (wrong)
+    assert!(is_bif("erts_internal", "create_dist_channel", 3));
+}
+
+#[test]
+fn is_bif_erts_internal_create_dist_channel_4_not_bif() {
+    // arity 4 was wrong; must not be recognised
+    assert!(!is_bif("erts_internal", "create_dist_channel", 4));
+}
+
+#[test]
+fn is_bif_erts_internal_counters_new_1_is_bif() {
+    assert!(is_bif("erts_internal", "counters_new", 1));
+}
+
+#[test]
+fn is_bif_erts_internal_atomics_new_2_is_bif() {
+    assert!(is_bif("erts_internal", "atomics_new", 2));
+}
+
+#[test]
+fn is_bif_erts_internal_trace_3_is_bif() {
+    assert!(is_bif("erts_internal", "trace", 3));
+}
+
+// --- erts_debug arity fix and corrections ---
+
+#[test]
+fn is_bif_erts_debug_copy_shared_2_is_bif() {
+    // arity is 2 per bif.tab; the old table had 1 (wrong)
+    assert!(is_bif("erts_debug", "copy_shared", 2));
+}
+
+#[test]
+fn is_bif_erts_debug_copy_shared_1_not_bif() {
+    // arity 1 was wrong; must not be recognised
+    assert!(!is_bif("erts_debug", "copy_shared", 1));
+}
+
+#[test]
+fn is_bif_erts_debug_dirty_cpu_2_is_bif() {
+    assert!(is_bif("erts_debug", "dirty_cpu", 2));
+}
+
+#[test]
+fn is_bif_erts_debug_lcnt_collect_0_is_bif() {
+    assert!(is_bif("erts_debug", "lcnt_collect", 0));
+}
+
+#[test]
+fn is_bif_erts_debug_unaligned_bitstring_2_is_bif() {
+    assert!(is_bif("erts_debug", "unaligned_bitstring", 2));
+}
+
+// --- erts_debug non-BIF functions that were wrongly in the old table ---
+
+#[test]
+fn is_bif_erts_debug_dump_links_1_not_bif() {
+    // dump_links/1 is a regular Erlang function in erts_debug.erl, not a native BIF
+    assert!(!is_bif("erts_debug", "dump_links", 1));
+}
+
+#[test]
+fn is_bif_erts_debug_size_1_not_bif() {
+    // size/1 is implemented in Erlang in erts_debug.erl, not a native BIF
+    assert!(!is_bif("erts_debug", "size", 1));
+}
+
 // ---------------------------------------------------------------------------
 // XrefError display
 // ---------------------------------------------------------------------------

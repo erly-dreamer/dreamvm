@@ -10,15 +10,26 @@
 //! Arity -1 means variable arity (e.g. `erlang:apply/2,3` covers two slots
 //! but both are handled as normal MFAs in the table with explicit arities).
 //! No -1 entries appear here; each arity is listed explicitly.
+//!
+//! OTP's xref_utils:is_builtin/3 delegates to erlang:is_builtin/3 (a runtime
+//! check against erts's native BIF table) plus one special case:
+//! erts_debug:apply/4 is treated as builtin by xref even though it is not
+//! in bif.tab. This table matches that behaviour.
+
+use std::collections::HashSet;
+use std::sync::OnceLock;
 
 /// Returns true if `(module, function, arity)` is a BIF.
 ///
 /// BIFs are excluded from `undefined_functions` in OTP xref's
 /// modules-mode analysis, mirroring the `- B` term in the query.
 pub fn is_bif(module: &str, function: &str, arity: u32) -> bool {
-    BIF_SET
-        .iter()
-        .any(|&(m, f, a)| m == module && f == function && a == arity)
+    bif_set().contains(&(module, function, arity))
+}
+
+fn bif_set() -> &'static HashSet<(&'static str, &'static str, u32)> {
+    static SET: OnceLock<HashSet<(&'static str, &'static str, u32)>> = OnceLock::new();
+    SET.get_or_init(|| BIF_TABLE.iter().copied().collect())
 }
 
 /// Static BIF table. Entries: (module, function, arity).
@@ -26,13 +37,14 @@ pub fn is_bif(module: &str, function: &str, arity: u32) -> bool {
 /// Coverage goal: everything a typical Erlang/Elixir/Gleam module might
 /// import that is actually a BIF. The oracle (`xref_oracle.toml`) will
 /// flag any drift.
-static BIF_SET: &[(&str, &str, u32)] = &[
+static BIF_TABLE: &[(&str, &str, u32)] = &[
     // --- erlang module: atom operations ---
     ("erlang", "atom_to_list", 1),
     ("erlang", "atom_to_binary", 1),
     ("erlang", "atom_to_binary", 2),
     ("erlang", "binary_to_atom", 1),
     ("erlang", "binary_to_atom", 2),
+    ("erlang", "binary_to_existing_atom", 2),
     ("erlang", "list_to_atom", 1),
     ("erlang", "list_to_existing_atom", 1),
     // --- erlang module: integer / float operations ---
@@ -54,6 +66,8 @@ static BIF_SET: &[(&str, &str, u32)] = &[
     ("erlang", "round", 1),
     ("erlang", "trunc", 1),
     ("erlang", "abs", 1),
+    ("erlang", "ceil", 1),
+    ("erlang", "floor", 1),
     // --- erlang module: list / tuple operations ---
     ("erlang", "tuple_to_list", 1),
     ("erlang", "list_to_tuple", 1),
@@ -77,13 +91,21 @@ static BIF_SET: &[(&str, &str, u32)] = &[
     ("erlang", "binary_to_list", 1),
     ("erlang", "binary_to_list", 3),
     ("erlang", "list_to_binary", 1),
+    ("erlang", "list_to_bitstring", 1),
+    ("erlang", "bitstring_to_list", 1),
     ("erlang", "binary_to_term", 1),
     ("erlang", "binary_to_term", 2),
     ("erlang", "term_to_binary", 1),
     ("erlang", "term_to_binary", 2),
+    ("erlang", "term_to_iovec", 1),
+    ("erlang", "term_to_iovec", 2),
     ("erlang", "split_binary", 2),
     ("erlang", "iolist_to_binary", 1),
+    ("erlang", "iolist_to_iovec", 1),
     ("erlang", "iolist_size", 1),
+    ("erlang", "decode_packet", 3),
+    ("erlang", "external_size", 1),
+    ("erlang", "external_size", 2),
     // --- erlang module: type tests (is_* family) ---
     ("erlang", "is_atom", 1),
     ("erlang", "is_binary", 1),
@@ -93,6 +115,7 @@ static BIF_SET: &[(&str, &str, u32)] = &[
     ("erlang", "is_function", 1),
     ("erlang", "is_function", 2),
     ("erlang", "is_integer", 1),
+    ("erlang", "is_integer", 3),
     ("erlang", "is_list", 1),
     ("erlang", "is_map", 1),
     ("erlang", "is_map_key", 2),
@@ -100,10 +123,13 @@ static BIF_SET: &[(&str, &str, u32)] = &[
     ("erlang", "is_pid", 1),
     ("erlang", "is_port", 1),
     ("erlang", "is_process_alive", 1),
+    ("erlang", "is_record", 1),
     ("erlang", "is_record", 2),
     ("erlang", "is_record", 3),
     ("erlang", "is_reference", 1),
     ("erlang", "is_tuple", 1),
+    ("erlang", "is_builtin", 3),
+    ("erlang", "function_exported", 3),
     // --- erlang module: map operations ---
     ("erlang", "map_size", 1),
     ("erlang", "map_get", 2),
@@ -111,6 +137,7 @@ static BIF_SET: &[(&str, &str, u32)] = &[
     // --- erlang module: apply / spawn ---
     ("erlang", "apply", 2),
     ("erlang", "apply", 3),
+    ("erlang", "make_fun", 3),
     ("erlang", "spawn", 1),
     ("erlang", "spawn", 2),
     ("erlang", "spawn", 3),
@@ -127,6 +154,7 @@ static BIF_SET: &[(&str, &str, u32)] = &[
     ("erlang", "spawn_opt", 3),
     ("erlang", "spawn_opt", 4),
     ("erlang", "spawn_opt", 5),
+    ("erlang", "spawn_request_abandon", 1),
     // --- erlang module: refs / self / identity ---
     ("erlang", "make_ref", 0),
     ("erlang", "self", 0),
@@ -134,6 +162,7 @@ static BIF_SET: &[(&str, &str, u32)] = &[
     ("erlang", "node", 1),
     ("erlang", "nodes", 0),
     ("erlang", "nodes", 1),
+    ("erlang", "nodes", 2),
     ("erlang", "registered", 0),
     ("erlang", "register", 2),
     ("erlang", "unregister", 1),
@@ -142,6 +171,9 @@ static BIF_SET: &[(&str, &str, u32)] = &[
     ("erlang", "throw", 1),
     ("erlang", "exit", 1),
     ("erlang", "exit", 2),
+    ("erlang", "exit", 3),
+    ("erlang", "exit_signal", 2),
+    ("erlang", "exit_signal", 3),
     ("erlang", "error", 1),
     ("erlang", "error", 2),
     ("erlang", "error", 3),
@@ -161,14 +193,21 @@ static BIF_SET: &[(&str, &str, u32)] = &[
     ("erlang", "process_flag", 3),
     ("erlang", "process_info", 1),
     ("erlang", "process_info", 2),
+    ("erlang", "processes", 0),
     ("erlang", "group_leader", 0),
     ("erlang", "group_leader", 2),
     ("erlang", "link", 1),
+    ("erlang", "link", 2),
     ("erlang", "unlink", 1),
+    ("erlang", "unlink", 2),
     ("erlang", "monitor", 2),
     ("erlang", "monitor", 3),
+    ("erlang", "monitor_node", 2),
+    ("erlang", "monitor_node", 3),
     ("erlang", "demonitor", 1),
     ("erlang", "demonitor", 2),
+    ("erlang", "alias", 1),
+    ("erlang", "unalias", 1),
     ("erlang", "send", 2),
     ("erlang", "send", 3),
     ("erlang", "send_after", 3),
@@ -187,11 +226,23 @@ static BIF_SET: &[(&str, &str, u32)] = &[
     // --- erlang module: system info / flags ---
     ("erlang", "system_info", 1),
     ("erlang", "system_flag", 2),
+    ("erlang", "system_profile", 0),
+    ("erlang", "system_profile", 2),
+    ("erlang", "statistics", 1),
     ("erlang", "halt", 0),
     ("erlang", "halt", 1),
     ("erlang", "halt", 2),
     ("erlang", "memory", 0),
     ("erlang", "memory", 1),
+    ("erlang", "check_old_code", 1),
+    ("erlang", "has_prepared_code_on_load", 1),
+    ("erlang", "purge_module", 1),
+    ("erlang", "delete_module", 1),
+    ("erlang", "module_loaded", 1),
+    ("erlang", "pre_loaded", 0),
+    ("erlang", "loaded", 0),
+    ("erlang", "get_module_info", 1),
+    ("erlang", "get_module_info", 2),
     ("erlang", "load_nif", 2),
     ("erlang", "open_port", 2),
     ("erlang", "port_command", 2),
@@ -200,7 +251,12 @@ static BIF_SET: &[(&str, &str, u32)] = &[
     ("erlang", "port_close", 1),
     ("erlang", "port_info", 1),
     ("erlang", "port_info", 2),
+    ("erlang", "port_get_data", 1),
+    ("erlang", "port_set_data", 2),
+    ("erlang", "port_to_list", 1),
     ("erlang", "ports", 0),
+    ("erlang", "display", 1),
+    ("erlang", "display_string", 2),
     // --- erlang module: crypto / hash ---
     ("erlang", "phash", 2),
     ("erlang", "phash2", 1),
@@ -220,6 +276,8 @@ static BIF_SET: &[(&str, &str, u32)] = &[
     ("erlang", "min", 2),
     ("erlang", "gcd", 2),
     ("erlang", "lcm", 2),
+    ("erlang", "append", 2),
+    ("erlang", "subtract", 2),
     // --- erlang module: time ---
     ("erlang", "time", 0),
     ("erlang", "date", 0),
@@ -272,20 +330,15 @@ static BIF_SET: &[(&str, &str, u32)] = &[
     ("erlang", "unique_integer", 1),
     ("erlang", "fun_info", 1),
     ("erlang", "fun_info", 2),
+    ("erlang", "fun_info_mfa", 1),
     ("erlang", "fun_to_list", 1),
     ("erlang", "list_to_pid", 1),
     ("erlang", "list_to_ref", 1),
+    ("erlang", "list_to_port", 1),
     ("erlang", "pid_to_list", 1),
     ("erlang", "ref_to_list", 1),
     ("erlang", "check_process_code", 2),
     ("erlang", "check_process_code", 3),
-    ("erlang", "purge_module", 1),
-    ("erlang", "delete_module", 1),
-    ("erlang", "module_loaded", 1),
-    ("erlang", "pre_loaded", 0),
-    ("erlang", "loaded", 0),
-    ("erlang", "get_module_info", 1),
-    ("erlang", "get_module_info", 2),
     ("erlang", "setnode", 2),
     ("erlang", "setnode", 3),
     ("erlang", "bump_reductions", 1),
@@ -302,6 +355,14 @@ static BIF_SET: &[(&str, &str, u32)] = &[
     ("erlang", "seq_trace_print", 1),
     ("erlang", "seq_trace_print", 2),
     ("erlang", "match_spec_test", 3),
+    // --- erlang module: distribution controller (dist process interface) ---
+    ("erlang", "dist_ctrl_get_data", 1),
+    ("erlang", "dist_ctrl_get_data_notification", 1),
+    ("erlang", "dist_ctrl_get_opt", 2),
+    ("erlang", "dist_ctrl_input_handler", 2),
+    ("erlang", "dist_ctrl_put_data", 2),
+    ("erlang", "dist_ctrl_set_opt", 3),
+    ("erlang", "dist_get_stat", 1),
     // --- erts_internal module: compiler-emitted internal BIFs ---
     ("erts_internal", "return_trap", 2),
     ("erts_internal", "binary_to_list", 3),
@@ -314,7 +375,7 @@ static BIF_SET: &[(&str, &str, u32)] = &[
     ("erts_internal", "port_command", 3),
     ("erts_internal", "port_connect", 2),
     ("erts_internal", "port_close", 1),
-    ("erts_internal", "port_control", 4),
+    ("erts_internal", "port_control", 3),
     ("erts_internal", "port_call", 3),
     ("erts_internal", "port_info", 1),
     ("erts_internal", "port_info", 2),
@@ -330,7 +391,7 @@ static BIF_SET: &[(&str, &str, u32)] = &[
     ("erts_internal", "abort_pending_connection", 2),
     ("erts_internal", "scheduler_wall_time", 1),
     ("erts_internal", "system_check", 1),
-    ("erts_internal", "create_dist_channel", 4),
+    ("erts_internal", "create_dist_channel", 3),
     ("erts_internal", "is_system_process", 1),
     ("erts_internal", "erase_persistent_terms", 0),
     ("erts_internal", "dirty_process_handle_signals", 1),
@@ -341,6 +402,53 @@ static BIF_SET: &[(&str, &str, u32)] = &[
     ("erts_internal", "dynamic_node_name", 0),
     ("erts_internal", "get_internal_state", 1),
     ("erts_internal", "set_internal_state", 2),
+    // erts_internal BIFs missing from the original table (bif.tab audit):
+    ("erts_internal", "atomics_new", 2),
+    ("erts_internal", "beamfile_chunk", 2),
+    ("erts_internal", "beamfile_module_md5", 1),
+    ("erts_internal", "binary_to_integer", 2),
+    ("erts_internal", "counters_add", 3),
+    ("erts_internal", "counters_get", 2),
+    ("erts_internal", "counters_info", 1),
+    ("erts_internal", "counters_new", 1),
+    ("erts_internal", "counters_put", 3),
+    ("erts_internal", "dist_spawn_request", 4),
+    ("erts_internal", "ets_lookup_binary_info", 2),
+    ("erts_internal", "ets_raw_first", 1),
+    ("erts_internal", "ets_raw_next", 2),
+    ("erts_internal", "ets_super_user", 1),
+    ("erts_internal", "gather_alloc_histograms", 1),
+    ("erts_internal", "gather_carrier_info", 1),
+    ("erts_internal", "get_creation", 0),
+    ("erts_internal", "group_leader", 2),
+    ("erts_internal", "group_leader", 3),
+    ("erts_internal", "is_process_alive", 2),
+    ("erts_internal", "is_process_executing_dirty", 1),
+    ("erts_internal", "list_to_integer", 2),
+    ("erts_internal", "map_hashmap_children", 1),
+    ("erts_internal", "map_to_tuple_keys", 1),
+    ("erts_internal", "no_aux_work_threads", 0),
+    ("erts_internal", "notify_breakpoint_hit", 3),
+    ("erts_internal", "open_port", 2),
+    ("erts_internal", "perf_counter_unit", 0),
+    ("erts_internal", "process_display", 2),
+    ("erts_internal", "process_flag", 3),
+    ("erts_internal", "processes_next", 1),
+    ("erts_internal", "spawn_request", 4),
+    ("erts_internal", "spawn_system_process", 3),
+    ("erts_internal", "suspend_process", 2),
+    ("erts_internal", "system_monitor", 1),
+    ("erts_internal", "system_monitor", 3),
+    ("erts_internal", "term_to_string", 2),
+    ("erts_internal", "term_type", 1),
+    ("erts_internal", "time_unit", 0),
+    ("erts_internal", "trace", 3),
+    ("erts_internal", "trace", 4),
+    ("erts_internal", "trace_info", 3),
+    ("erts_internal", "trace_pattern", 3),
+    ("erts_internal", "trace_pattern", 4),
+    ("erts_internal", "trace_session_create", 3),
+    ("erts_internal", "trace_session_destroy", 1),
     // --- atomics module ---
     ("atomics", "add", 3),
     ("atomics", "add_get", 3),
@@ -561,24 +669,27 @@ static BIF_SET: &[(&str, &str, u32)] = &[
     ("unicode", "characters_to_binary", 2),
     ("unicode", "characters_to_list", 2),
     // --- erts_debug module ---
+    // Note: erts_debug:apply/4 is NOT in bif.tab but xref_utils:is_builtin/3 special-cases
+    // it explicitly. We match that behaviour.
     ("erts_debug", "apply", 4),
     ("erts_debug", "breakpoint", 2),
+    ("erts_debug", "copy_shared", 2),
+    ("erts_debug", "dirty", 3),
+    ("erts_debug", "dirty_cpu", 2),
+    ("erts_debug", "dirty_io", 2),
     ("erts_debug", "disassemble", 1),
     ("erts_debug", "dist_ext_to_term", 2),
-    ("erts_debug", "dump_monitors", 1),
-    ("erts_debug", "dump_links", 1),
     ("erts_debug", "flat_size", 1),
     ("erts_debug", "get_internal_state", 1),
     ("erts_debug", "instructions", 0),
     ("erts_debug", "interpreter_size", 0),
+    ("erts_debug", "lcnt_clear", 0),
+    ("erts_debug", "lcnt_collect", 0),
+    ("erts_debug", "lcnt_control", 1),
+    ("erts_debug", "lcnt_control", 2),
     ("erts_debug", "map_info", 1),
-    ("erts_debug", "memory_used", 0),
-    ("erts_debug", "no_refs", 1),
-    ("erts_debug", "new_atom", 1),
-    ("erts_debug", "processes", 0),
     ("erts_debug", "same", 2),
     ("erts_debug", "set_internal_state", 2),
-    ("erts_debug", "size", 1),
     ("erts_debug", "size_shared", 1),
-    ("erts_debug", "copy_shared", 1),
+    ("erts_debug", "unaligned_bitstring", 2),
 ];
