@@ -76,8 +76,8 @@ the decision and rationale; the scope-doc sweep updated 22
 files (rizer-rpc.md, rizer-node.md, 20 -live scope docs
 including the four not-yet-landed ones). No code change yet;
 the actual `Node::start_X` surface lands when the first
-Node-hosted consumer (rizer-tools operator tool's UW-022
-multi-family RPC need) asks for it.
+Node-hosted consumer (the rizer-tools project's multi-family
+RPC wishlist entry) asks for it.
 
 **Post-Wave-4 bug fix + audit pass.** The
 `reply_gen_call` alias-path delivery bug (scope-doc Open
@@ -129,7 +129,8 @@ existing as a consumer.
   real-BEAM round trip didn't.
 - Chained-`compile_and_load` self-test in `rizer-otp-harness`.
   Would have caught the fresh-connection NodeDown race in the
-  UW-020 commit rather than in the rizer-code review-fix.
+  `compile_and_load` commit rather than in the rizer-code
+  review-fix.
 - `rizer-eprof-live` migration to depend on `rizer-file`.
   Deletes the duplicate `file:read_file/1` decoder buried in
   eprof-live's client.

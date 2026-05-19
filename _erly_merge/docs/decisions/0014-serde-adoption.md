@@ -5,8 +5,8 @@ Date: 2026-05-10
 
 ## Context
 
-`rizer-crashdump-inspector` (`~/projects/rizer-tools/`) is the
-first non-test consumer of the rizer toolbox to want
+`rizer-crashdump-inspector` (a tool in the rizer-tools project)
+is the first non-test consumer of the rizer toolbox to want
 `serde::Serialize` / `serde::Deserialize` on rizer's public types.
 Its needs:
 

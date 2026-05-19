@@ -48,8 +48,9 @@ and its own log line in the peer's `error_logger`. Multiplied
 across the cluster the operator is monitoring, the cost is
 noticeable.
 
-The wish (logged as UW-022 in the rizer-node tool's wishlist) is
-a way to share one dist connection across `XLive` clients from
+The wish (the rizer-tools project's multi-family RPC wishlist
+entry) is a way to share one dist connection across `XLive`
+clients from
 multiple BIF families. Three candidate shapes were named:
 
 1. **Borrow-based Client.** `XLive::new(&mut Rpc, &mut Adapter)`
@@ -111,7 +112,8 @@ The three entry points and their domains:
    -- caller-built adapter, fabricated identity. The shape
    ADR 0017 originally framed as a test / escape hatch. Per
    the live-family-shape doc pass that lands alongside this
-   ADR (UW-021 in the rizer-node wishlist), the documented
+   ADR (the rizer-tools project's TLS-capable-connect wishlist
+   entry), the documented
    role widens: this is also the first-class entry point for
    non-default transports. A consumer that wants TLS dist
    builds a `rizer_erldist_tls_blocking::TlsDistConnection`
@@ -222,8 +224,9 @@ crate's status:
   crate, or behind a transitive dep that the layer-checker
   permits.
 
-- **rizer-node operator tool's UW-022 closes when Wave 4
-  lands.** Until then, the tool uses `with_adapter` plus an
+- **The rizer-tools project's multi-family RPC wishlist entry
+  closes when Wave 4 lands.** Until then, the tool uses
+  `with_adapter` plus an
   externally constructed adapter for the single-connection
   case (the documented escape hatch from ADR 0017), or accepts
   N connections per session as the explicit cost. The wishlist
@@ -296,11 +299,11 @@ crate's status:
 - **`docs/stewardship/live-family-shape.md`** -- the shape
   every `-live` crate follows. Gains an *Entry points*
   reference and a `with_adapter`-for-TLS clarification in the
-  UW-021 doc pass that lands alongside this ADR.
+  live-family-shape doc pass that lands alongside this ADR.
 - **`docs/crates/rizer-node.md`** -- the Node scope doc;
   carries the `ProcessRegistry::allocate_client_pid()` and
   adapter-borrow primitives this ADR builds on.
-- **`rizer-tools/docs/tools/rizer-node/brainstorming/10-upstream-wishlist.md`**
-  -- the wishlist entry (UW-022) that drove this ADR.
+- **The rizer-tools project's upstream wishlist** -- contains
+  the multi-family RPC need that drove this ADR.
 - **`docs/process/wishlist-session-bootstrap.md`** -- session
   snapshot covering this sweep's other deliverables.

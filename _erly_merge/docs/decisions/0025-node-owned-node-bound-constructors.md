@@ -29,8 +29,8 @@ deferred the resolution:
 > that the layer-checker permits.
 
 Wave 4 has shipped `rizer-node` at `ready (v0.1)`. The first
-Node-hosted consumer surface (the `rizer-tools` operator tool's
-multi-family RPC need, UW-022 in its wishlist) is the forcing
+Node-hosted consumer surface (the rizer-tools project's
+multi-family RPC wishlist entry) is the forcing
 function ADR 0022 named. The deferred question is now in the
 critical path: every `-live` crate's scope-doc declaration of
 `XLive::with_node(&Node, ...)` is aspirational until this is
@@ -260,10 +260,10 @@ accompanies it:
   framing in the *Consumer profiles* section stays; only the
   constructor location changes.
 
-The rizer-tools wishlist entry (UW-022) is rewritten as part
-of the same pass, since the closing of that wish depends on
-the `Node::start_X` surface, not on a per-crate `with_node`
-constructor.
+The rizer-tools project's multi-family RPC wishlist entry is
+rewritten as part of the same pass, since the closing of that
+wish depends on the `Node::start_X` surface, not on a per-crate
+`with_node` constructor.
 
 ## References
 

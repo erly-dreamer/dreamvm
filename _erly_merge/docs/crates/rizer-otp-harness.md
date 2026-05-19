@@ -478,7 +478,7 @@ for what the harness owes those consumers.
    `erl` `mise` resolves first, which may or may not have
    coverage support compiled in.
 6. **Eval / load helpers.** ~~`OtpFixture::compile_and_load`~~
-   shipped in the tool-builder wishlist sweep (UW-020). The
+   shipped in the tool-builder wishlist sweep. The
    final signature parses the module name from the
    `-module(Name).` attribute rather than taking a separate
    argument: `compile_and_load(&self, source: &str) ->

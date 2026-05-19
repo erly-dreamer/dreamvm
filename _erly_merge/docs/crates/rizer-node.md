@@ -1035,13 +1035,23 @@ pid that nobody listens on. Both shapes are valid; the
 constructor chosen by the consumer determines which one
 applies.
 
-#### Canonical Node-bound construction surface
+#### Canonical Node-bound construction surface (anticipated)
 
-Per ADR 0025, `rizer-node` exposes one constructor method per
-hostable client family. Each method is a short shim: allocate a
-client pid via the process registry, borrow the Node-owned
-adapter, hand both to the family's `with_adapter` entry point,
-and return the configured client plus the allocated pid.
+**None of the methods listed below are implemented yet.** The
+v0.1 `Node` surface does not include any `start_X` constructor;
+this subsection declares the shape ADR 0025 commits to, not the
+shape `rizer-node` ships today. The methods land per ADR 0025's
+sequencing -- when the first Node-hosted consumer asks for a
+given family, that family's `start_X` ships. Treat the list
+below as a forward declaration of the API shape; do not read it
+as part of the current Public surface.
+
+Per ADR 0025, `rizer-node` will expose one constructor method
+per hostable client family. Each method will be a short shim:
+allocate a client pid via the process registry, borrow the
+Node-owned adapter, hand both to the family's `with_adapter`
+entry point, and return the configured client plus the
+allocated pid.
 
 - `Node::start_rpc(&self, spawn_negotiated: bool) -> (Rpc, Pid)`
   -- the canonical RPC client.

@@ -44,10 +44,9 @@ crashdump section parsers.
 Reference:
 `~/github/erlang/otp/lib/observer/src/crashdump_viewer.erl` (the
 canonical OTP reader, whose section accessors define the fields
-we diff over); the existing implementation in
-`rizer-tools/crates/rizer-crashdump-engine/src/diff.rs`
-(`compute_diff`) is the starting point but not the oracle (see
-*Notes on design choices* for the divergences).
+we diff over); the existing `compute_diff` implementation in the
+rizer-tools project's crashdump engine is the starting point but
+not the oracle (see *Notes on design choices* for the divergences).
 
 ## Scope
 
@@ -578,10 +577,9 @@ Five load-bearing decisions worth calling out:
 
 ## References
 
-- Pre-existing implementation:
-  `rizer-tools/crates/rizer-crashdump-engine/src/diff.rs`
-  (`compute_diff`). Starting point for the public-API shape;
-  not an oracle. Three known divergences captured above
+- Pre-existing implementation: `compute_diff` in the rizer-tools
+  project's crashdump engine. Starting point for the public-API
+  shape; not an oracle. Three known divergences captured above
   (10%-threshold removal, owned-input replacement, growers-
   only directionality).
 - Sibling shape: `docs/crates/rizer-beam-diff.md` (the layer-3

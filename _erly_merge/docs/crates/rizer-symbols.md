@@ -402,9 +402,8 @@ enforced on deserialize.
    `rizer-symbols-display` adapter crate per ADR 0014 (heavier,
    but matches the adapter pattern when serialization opinions
    pile up). No commitment yet; the foundation crate stays
-   neutral. Tracked upstream as
-   `~/projects/rizer-tools/docs/tools/rizer-crashdump/upstream-wishlist.md`
-   SYM-001.
+   neutral. Tracked upstream in the rizer-tools project's
+   crashdump wishlist.
 2. **Pid construction from crash-dump text.** Resolved:
    `Pid::from_crashdump_text(text, local_node)` added. Parses
    `<NodeIndex.Id.Serial>` from crash-dump text; discards the

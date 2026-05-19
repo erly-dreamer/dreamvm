@@ -7,11 +7,11 @@ re-deriving the reasoning. Not maintained -- treat as a snapshot.
 
 ## What this work is
 
-The `rizer-node` operator tool (lives in `rizer-tools`, **not** to be
-confused with the rizer-side `rizer-node` crate that is the current
-Wave 4 *Now*) keeps a wishlist of upstream gaps it hits in this
-project. Source of truth:
-`rizer-tools/docs/tools/rizer-node/brainstorming/10-upstream-wishlist.md`.
+The `rizer-node` operator tool (lives in the rizer-tools project,
+**not** to be confused with the rizer-side `rizer-node` crate that
+is the current Wave 4 *Now*) keeps a wishlist of upstream gaps it
+hits in this project. Source of truth: the rizer-tools project's
+upstream-wishlist doc for that tool.
 
 This sweep works each entry to one of three outcomes:
 
@@ -28,17 +28,20 @@ Final step rewrites the wishlist doc itself.
 
 - `rizer-symbols::Port` already exists at `crates/rizer-symbols/src/
   port.rs` -- canonical OTP-26 `V4_PORT_EXT` shape, serde-gated,
-  `creation = 0` accepted per ADR-0012. UW-016 closes as already done.
+  `creation = 0` accepted per ADR-0012. The Port-type wish closes
+  as already done.
 - `rizer-process-info` codec already has `Item::Backtrace` and
   `Item::Parent`; only `ProcessInfoKeys::DEFAULT` omits them.
-  UW-002 closed by the wishlist already; verified.
+  The backtrace / parent wish was closed by the wishlist already;
+  verified.
 - `ets_first_keys` exists on `rizer-cluster::Session` but needs the
-  `rizer_companion` module loaded on the peer. UW-007 partial-
-  resolved per the wishlist; not on our v1 critical path.
+  `rizer_companion` module loaded on the peer. The ETS-key-sampling
+  wish is partial-resolved per the wishlist; not on our v1 critical
+  path.
 - The Adapter trait lives at the sans-io tier (ADR 0017); both
   `rizer-erldist-blocking::DistConnection` and
-  `rizer-erldist-tls-blocking::TlsDistConnection` are impls. UW-021
-  is a doc pass, not a code change.
+  `rizer-erldist-tls-blocking::TlsDistConnection` are impls. The
+  TLS-capable-connect wish is a doc pass, not a code change.
 
 ## Load-bearing decisions made in this session
 
@@ -68,19 +71,20 @@ lines 198-220. Replace with "destructive verbs ship here; see the
 *Destructive verbs* section." Update the by-design entries if any
 exist.
 
-### UW-022 is ADR-only this sweep
+### The shared-adapter wish is ADR-only this sweep
 
 The `rizer-node` crate (Wave 4 *Now*) doesn't exist yet --
 `Status: anticipated` in `docs/crates/rizer-node.md`. Without
 `Node::allocate_client_pid` and `Rpc::with_node`, the `with_node`
 constructors on `-live` crates have nothing to delegate to.
 
-So UW-022 ships as a paper artifact only: ADR-0024 ratifies the
-deferred-question text from ADR 0017 lines 292-296 and extends
-ADR 0022's wrapper-pattern section to be load-bearing for adapter
-sharing across families, not just identity. New `-live` crates
-built in this sweep ship with `connect` + `with_adapter` per
-current convention; they gain `with_node` when Wave 4 lands.
+So the shared-adapter wish ships as a paper artifact only:
+ADR-0024 ratifies the deferred-question text from ADR 0017 lines
+292-296 and extends ADR 0022's wrapper-pattern section to be
+load-bearing for adapter sharing across families, not just
+identity. New `-live` crates built in this sweep ship with
+`connect` + `with_adapter` per current convention; they gain
+`with_node` when Wave 4 lands.
 
 This sweep does **not** pre-empt Wave 4 to implement
 `Rpc::with_node`. ADR-only.
@@ -104,26 +108,26 @@ that doesn't exist yet.
 
 | Wishlist | Status | Lands as |
 |----------|--------|----------|
-| UW-001 batch process_info | Declined / deferred | Workaround documented (top-N limit). Real fix is RPC-tier pipelining; out of scope for this sweep. |
-| UW-002 backtrace / parent | Already resolved | No-op; already in `Item::*`. |
-| UW-003 last_calls | Out of scope | Requires mutating peer (`save_calls` flag); tier-3 action, not v1. |
-| UW-004 statistics(run_queue) | Already available | Via `Session::statistics`. Note in scope doc. |
-| UW-005 code loading status (read) | Superseded | Folded into UW-013/19. |
-| UW-006 + UW-014 port_info | **New pair**: `rizer-port-info` + `rizer-port-info-live` | erlang:ports/0, port_info/1,2. |
-| UW-007 ETS key sampling | Already partial | `ets_first_keys` exists + companion module path documented. |
-| UW-008 file-read via RPC | **New pair**: `rizer-file` + `rizer-file-live` | file:read_file/1, list_dir/1, read_file_info/1. **Verify rizer-eprof-live first** -- UW-009 says it already has internal file-read; extract rather than rewrite. |
-| UW-009 eprof retrieval | Already done | No-op; pattern documented. |
-| UW-010 cookie resolution | Tool-level concern | Declined upstream; future `rizer-cli-common` if a second tool surfaces. |
-| UW-011 hidden node connection | Already available | Via `HandshakeIdentity` dflags. |
-| UW-012 local node name gen | Tool-level concern | Same as UW-010. |
-| UW-013 + UW-019 code-live | **New pair**: `rizer-code` + `rizer-code-live` | all_loaded, which, module_status, purge, soft_purge. |
-| UW-015 logger-live | Out of scope | Not in v1; revisit when a log-shipping tool surfaces. |
-| UW-016 Port type | Already done | `rizer-symbols::Port` exists. |
-| UW-017 sys:suspend/resume | **Extension** to `rizer-sys` + `rizer-sys-live` | No new crate. |
-| UW-018 supervisor child mutations | **Extension** to `rizer-supervisor` + `rizer-supervisor-live` | No new crate. |
-| UW-020 compile_and_load | **New method** on `OtpFixture` | Mirrors rizer-companion-beams's offline pattern. |
-| UW-021 TLS-capable connect | **Doc pass** | Promote `with_adapter` to first-class. Don't embed TLS inside live crates. |
-| UW-022 shared adapter | **ADR-0024 only** | Implementation rides Wave 4. |
+| batch process_info | Declined / deferred | Workaround documented (top-N limit). Real fix is RPC-tier pipelining; out of scope for this sweep. |
+| backtrace / parent | Already resolved | No-op; already in `Item::*`. |
+| last_calls | Out of scope | Requires mutating peer (`save_calls` flag); tier-3 action, not v1. |
+| statistics(run_queue) | Already available | Via `Session::statistics`. Note in scope doc. |
+| code loading status (read) | Superseded | Folded into the code-live pair below. |
+| port_info | **New pair**: `rizer-port-info` + `rizer-port-info-live` | erlang:ports/0, port_info/1,2. |
+| ETS key sampling | Already partial | `ets_first_keys` exists + companion module path documented. |
+| file-read via RPC | **New pair**: `rizer-file` + `rizer-file-live` | file:read_file/1, list_dir/1, read_file_info/1. **Verify rizer-eprof-live first** -- the eprof-retrieval wish notes it already has internal file-read; extract rather than rewrite. |
+| eprof retrieval | Already done | No-op; pattern documented. |
+| cookie resolution | Tool-level concern | Declined upstream; future `rizer-cli-common` if a second tool surfaces. |
+| hidden node connection | Already available | Via `HandshakeIdentity` dflags. |
+| local node name gen | Tool-level concern | Same as cookie resolution. |
+| code-live | **New pair**: `rizer-code` + `rizer-code-live` | all_loaded, which, module_status, purge, soft_purge. |
+| logger-live | Out of scope | Not in v1; revisit when a log-shipping tool surfaces. |
+| Port type | Already done | `rizer-symbols::Port` exists. |
+| sys:suspend/resume | **Extension** to `rizer-sys` + `rizer-sys-live` | No new crate. |
+| supervisor child mutations | **Extension** to `rizer-supervisor` + `rizer-supervisor-live` | No new crate. |
+| compile_and_load | **New method** on `OtpFixture` | Mirrors rizer-companion-beams's offline pattern. |
+| TLS-capable connect | **Doc pass** | Promote `with_adapter` to first-class. Don't embed TLS inside live crates. |
+| shared adapter | **ADR-0024 only** | Implementation rides Wave 4. |
 
 ## Sequencing
 
@@ -134,9 +138,9 @@ Tasks 1-13 in TaskList capture the ordering. Phases:
 2. Read remaining `docs/process/` and `docs/stewardship/` docs.
 3. Update `docs/design/02-roadmap.md` with the three new pairs.
 4. Update `docs/process/plan.md` with the wishlist-sweep wave.
-5. Write ADR-0024 (UW-022 paper).
-6. Add `OtpFixture::compile_and_load` (UW-020).
-7. UW-021 doc pass on `with_adapter`.
+5. Write ADR-0024 (the shared-adapter paper artifact).
+6. Add `OtpFixture::compile_and_load`.
+7. Doc pass on `with_adapter` (the TLS-capable-connect wish).
 
 **Phase 2 (parallel new-crate dispatches, dispatched by PM, implemented by sonnet subagents):**
 8. `rizer-port-info` pair.
@@ -235,8 +239,9 @@ existing read-only sibling fresh).
   Larger files require explicit opt-in to avoid silently truncating
   or holding multi-GiB binaries in RPC reply buffers.
 - **Before building**: check `crates/rizer-eprof-live/src/*.rs` for
-  the file-read helper UW-009 references. Extract into rizer-file
-  rather than rewriting. If the helper isn't extractable cleanly,
+  the file-read helper the eprof-retrieval wish references. Extract
+  into rizer-file rather than rewriting. If the helper isn't
+  extractable cleanly,
   build fresh and migrate eprof-live to depend on rizer-file in a
   follow-up.
 - Oracle: covers ok/error variants for each verb.
@@ -312,8 +317,8 @@ existing read-only sibling fresh).
 2. `CLAUDE.md` at repo root.
 3. `docs/process/bootstrap.md`.
 4. `docs/process/loop.md`, `docs/process/plan.md`.
-5. The wishlist source:
-   `rizer-tools/docs/tools/rizer-node/brainstorming/10-upstream-wishlist.md`.
+5. The wishlist source: the rizer-tools project's upstream-wishlist
+   doc for the rizer-node operator tool.
 6. ADRs 0005, 0008, 0017, 0022. ADR-0024 once it lands.
 7. `docs/stewardship/live-family-shape.md`,
    `docs/stewardship/scope-and-completeness.md`.

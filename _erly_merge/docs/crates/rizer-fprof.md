@@ -500,8 +500,8 @@ Decoded via `rizer_trace_events::Timestamp::NowStyle`.
   scheduler wait because `running_procs` was off"). Deferred
   until a concrete tool consumer surfaces with the use case;
   defining a new file format without that demand risks
-  over-fitting. Tracked as FPROF-009 in
-  `rizer-tools/docs/tools/rizer-fprof/upstream-wishlist.md`.
+  over-fitting. Tracked in the rizer-tools project's fprof
+  wishlist.
 
 ## Definition of done for v0.1
 

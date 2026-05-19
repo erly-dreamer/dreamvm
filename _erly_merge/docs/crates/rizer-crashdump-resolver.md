@@ -49,10 +49,9 @@ heap-entry decode.
 Reference: `~/github/erlang/otp/lib/observer/src/crashdump_viewer.erl`
 (specifically `expand_proc_heap_dump/2`, `expand_term/3`, and
 the heap-pointer-resolution paths in `expand_arg/2`); the
-existing implementation in
-`rizer-tools/crates/rizer-crashdump-engine/src/heap.rs`
-(`HeapResolver`) is the starting point but not the oracle (see
-*Notes on design choices* below for the divergences).
+existing `HeapResolver` implementation in the rizer-tools
+project's crashdump engine is the starting point but not the
+oracle (see *Notes on design choices* below for the divergences).
 
 ## Scope
 
@@ -377,14 +376,13 @@ own node's dump.
   resolver in under 5ms on a modern machine; resolving a
   fully-connected tuple of 1k entries takes under 1ms once the
   resolver is built. Budget framing borrowed from the existing
-  HeapResolver bench in
-  `rizer-tools/crates/rizer-crashdump-engine/benches/bench.rs`,
-  which exercises a comparable workload at a comparable shape.
+  HeapResolver bench in the rizer-tools project's crashdump
+  engine, which exercises a comparable workload at a comparable
+  shape.
 - Benchmarks: deferred at v0.1 per the workspace deferred-
   benchmark pattern. The budget above is workload-described;
-  the comparable shape in
-  `rizer-tools/crates/rizer-crashdump-engine/benches/bench.rs`
-  serves as a sanity reference. *Engineering reason:* the
+  the comparable shape in the rizer-tools project's crashdump
+  engine bench serves as a sanity reference. *Engineering reason:* the
   budget number (5ms construction, 1ms resolve) is defensible
   from comparable workloads, but the right measured budget
   comes from the first UI consumer that surfaces a render-
@@ -564,11 +562,11 @@ Five load-bearing decisions worth calling out:
 
 ## References
 
-- Pre-existing implementation:
-  `rizer-tools/crates/rizer-crashdump-engine/src/heap.rs`
-  (`HeapResolver`). Starting point for the public-API shape;
-  not an oracle. Three known divergences captured above
-  (visited-set scope, depth-cut sentinel, `TermValue` reuse).
+- Pre-existing implementation: the `HeapResolver` in the
+  rizer-tools project's crashdump engine. Starting point for the
+  public-API shape; not an oracle. Three known divergences
+  captured above (visited-set scope, depth-cut sentinel,
+  `TermValue` reuse).
 - Upstream types:
   `crates/rizer-crashdump/src/types.rs` (`ProcessHeap`,
   `HeapEntry`, `TermValue`, `MapData`, `LiteralArea`,
