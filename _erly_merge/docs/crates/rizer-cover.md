@@ -321,9 +321,12 @@ handles this transparently.
 **Item shapes.** Two shapes appear:
 
 - `{file, Module, FilePath}` -- a 3-tuple. `Module` is an atom;
-  `FilePath` is a string (Erlang list-of-chars, surfacing as
-  `Term::String` or `Term::List`-of-`SmallInteger`). The parser
-  accepts both representations and decodes to a Rust `String`.
+  `FilePath` is a string (Erlang list-of-chars). `STRING_EXT`
+  (ETF tag 107) decodes to `Term::List` of `Term::SmallInteger`
+  in rizer-etf; there is no `Term::String` variant. The parser
+  accepts `Term::Nil` (empty path) and a proper `Term::List` of
+  small integers and decodes to a Rust `String`. Any other shape
+  is an `InvalidItemShape` error.
   Source: `cover.erl` (`write_module_data/2`).
 - `{#bump{module=M, function=F, arity=A, clause=C, line=L}, Count}`
   -- a 2-tuple. Records serialise as tagged tuples in ETF, so

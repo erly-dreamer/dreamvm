@@ -335,16 +335,12 @@ fn atom_or_invalid(term: Term, field: &str, item_index: usize) -> Result<Atom, C
 
 /// Decode an Erlang string-or-list-of-bytes term to a Rust `String`.
 ///
-/// `.coverdata` paths can serialise as either `Term::String` (the
-/// optimised STRING_EXT shape, which only fires for byte-only lists)
-/// or `Term::List` of `Term::SmallInteger` / `Term::Integer` for
-/// strings containing codepoints above 255 or strings the encoder
-/// chose to emit as a list. Returns `None` on any other shape.
+/// `STRING_EXT` (ETF tag 107) decodes in rizer-etf to `Term::List` of
+/// `Term::SmallInteger` -- there is no `Term::String` variant. Paths
+/// therefore arrive as `Term::Nil` (empty) or a proper `Term::List` of
+/// small integers. Returns `None` on any other shape.
 fn string_from_term(term: Term) -> Option<String> {
     match term {
-        // STRING_EXT carries Latin-1 / ASCII bytes; decode lossily as
-        // UTF-8 if possible, otherwise treat each byte as a codepoint
-        // (matches what Erlang's STRING_EXT semantics imply).
         Term::Binary(_) => None, // cover doesn't emit binaries here
         Term::Nil => Some(String::new()),
         Term::List { elements, tail } => {
@@ -363,10 +359,6 @@ fn string_from_term(term: Term) -> Option<String> {
             }
             Some(s)
         }
-        // rizer-etf's optimised STRING_EXT decode produces
-        // `Term::List` of `Term::SmallInteger` (see the docstring on
-        // Term::List). We do not need a separate `Term::String`
-        // branch.
         _ => None,
     }
 }

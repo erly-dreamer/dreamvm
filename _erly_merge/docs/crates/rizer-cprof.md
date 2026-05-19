@@ -140,21 +140,14 @@ pub struct CprofFunction {
     pub call_count: u64,
 }
 
-/// MFA in arity form. cprof's term carries
-/// `{Module, FunctionName, Arity}` with arity as a
-/// non-negative integer. The type uses `u32` to keep the
-/// parser permissive on unusual input.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct CprofMfa {
-    pub module: Atom,
-    pub function: Atom,
-    pub arity: u32,
-}
-
-/// `Display` formats as `module:function/arity`. Atom names are
-/// single-quoted when required, per Erlang convention
-/// (the impl on `rizer_symbols::Mfa` calls `push_atom_name`).
-impl fmt::Display for CprofMfa { ... }
+/// Source-compatible alias for [`rizer_symbols::Mfa`] per ADR 0019.
+/// Re-exported so consumers do not need a direct `rizer-symbols`
+/// dependency. `Display` formats as `module:function/arity` with
+/// Erlang-convention atom quoting. Use `mfa.to_string()` for the
+/// string form.
+pub use rizer_symbols::Mfa as CprofMfa;
+// Derives on the canonical type: Debug, Clone, PartialEq, Eq, Hash,
+// PartialOrd, Ord.
 
 // ----- error type --------------------------------------------------
 
