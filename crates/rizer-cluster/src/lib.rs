@@ -435,6 +435,10 @@ impl<'a, A: Adapter> Session<'a, A> {
     // -------------------------------------------------------------------
 
     /// Call `net_kernel:get_state/0` and decode the distribution state map.
+    ///
+    /// Requires OTP 25.0 or later. On OTP 24 and earlier this call returns
+    /// `{badrpc, {'EXIT', {undef, ...}}}`, which surfaces as
+    /// [`SessionError::BadRpc`].
     pub fn net_kernel_state(
         &mut self,
         timeout: Duration,

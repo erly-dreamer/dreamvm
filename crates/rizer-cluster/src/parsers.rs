@@ -70,9 +70,6 @@ pub(crate) fn expect_nonneg_integer(t: &Term, ctx: &'static str) -> Result<u64, 
     }
 }
 
-/// Extract any integer (signed) from SmallInteger, Integer, or BigInt.
-///
-/// Returns `i64`. BigInt values that do not fit in i64 are rejected.
 /// Extract a boolean from the atoms `true` or `false`.
 pub(crate) fn expect_bool(t: &Term, ctx: &'static str) -> Result<bool, ReplyParseError> {
     match t {

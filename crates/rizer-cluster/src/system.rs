@@ -119,7 +119,12 @@ pub fn schedulers_online(
         let v = parse_system_info_reply(t, SystemInfoKey::SchedulersOnline, label)
             .map_err(|e| reply_parse_error_from_system_info(e, label))?;
         match v {
-            SystemInfoValue::UnsignedInteger(n) => Ok(n as u32),
+            SystemInfoValue::UnsignedInteger(n) => {
+                u32::try_from(n).map_err(|_| ReplyParseError::UnexpectedShape {
+                    context: label,
+                    got: crate::error::TermDescription::Other,
+                })
+            }
             _ => Err(ReplyParseError::UnexpectedShape {
                 context: label,
                 got: crate::error::TermDescription::Other,

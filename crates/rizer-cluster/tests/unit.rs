@@ -894,6 +894,25 @@ fn ets_info_decentralized_counters_true() {
 }
 
 // ---------------------------------------------------------------------------
+// ets::info -- missing key in reply is silently skipped (field stays None)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn ets_info_absent_key_leaves_field_none() {
+    // Request two keys: `size` and `memory`. The reply only contains `size`.
+    // The missing `memory` key must silently be skipped (continue path in
+    // parse_info), leaving EtsInfo::memory as None.
+    let mut rpc = test_rpc();
+    let table = EtsTableId::Name(atom("t"));
+    let keys = EtsInfoKeys(vec![EtsInfoKey::Size, EtsInfoKey::Memory]);
+    let (_, _, parser) = rizer_cluster::ets::info(&mut rpc, table, keys).expect("ets:info");
+    let reply = make_list(vec![tuple2(Term::Atom(atom("size")), int(42))]);
+    let result = parser.parse(reply).expect("absent key should not error");
+    assert_eq!(result.size, Some(42));
+    assert_eq!(result.memory, None);
+}
+
+// ---------------------------------------------------------------------------
 // system::system_info
 // ---------------------------------------------------------------------------
 
@@ -1019,6 +1038,25 @@ fn schedulers_online_parses_u32() {
     let (_, _, parser) = rizer_cluster::system::schedulers_online(&mut rpc).expect("schedulers");
     let result = parser.parse(int(4)).expect("parse schedulers_online");
     assert_eq!(result, 4u32);
+}
+
+#[test]
+fn schedulers_online_overflow_u64_returns_error() {
+    // Values beyond u32::MAX (e.g. u32::MAX + 1 = 4294967296 = 0x1_0000_0000)
+    // must surface as an error rather than silently truncating.
+    // Encode via BigInt (little-endian base-256): 0x1_0000_0000 -> [0,0,0,0,1].
+    use rizer_etf::{BigInt, Sign};
+    let big = Term::BigInt(BigInt {
+        sign: Sign::Positive,
+        digits: vec![0x00, 0x00, 0x00, 0x00, 0x01],
+    });
+    let mut rpc = test_rpc();
+    let (_, _, parser) = rizer_cluster::system::schedulers_online(&mut rpc).expect("schedulers");
+    let err = parser.parse(big).expect_err("u64 > u32::MAX must error");
+    assert!(
+        matches!(err, ReplyParseError::UnexpectedShape { .. }),
+        "expected UnexpectedShape, got {err:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------
