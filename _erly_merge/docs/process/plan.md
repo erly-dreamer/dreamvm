@@ -50,8 +50,26 @@ are detailed in `docs/design/02-roadmap.md` "First steps."
 
 ## Last completed
 
-**Pre-Wave-5 cleanup chunk.** Six landed pieces:
+**Pre-Wave-5 cleanup chunk.** Nine landed pieces:
 
+- **MONITOR_P auto-reply for fake `self_pid`.** When a peer
+  monitors the synthesised Gleader pid (the
+  `io.erl:1664-1685` execute_request path), v0.1 dropped
+  the inbound `DOP_MONITOR_P` silently; on peers that emit
+  it on the wire (`dist.c:2340-2411`), the peer's gen_server
+  hung forever waiting for a `'DOWN'` we never sent. The
+  fix adds an outbound queue to `Rpc`, populated by
+  `on_event` and drained via `take_outbound`; 17 `-live`
+  driver loops + cluster / harness / anchor / trace-live
+  drivers each gain a drain pattern. Four `rpc_unit` tests
+  pin the behaviour. The eprof/fprof realotp tests stay
+  `#[ignore]`'d with honest updated diagnoses: OTP 28
+  synthesises the DOWN locally (path (b) per the new
+  footgun entry) for those specific monitors, so this fix
+  doesn't change their behaviour -- their real hang is the
+  *second* `io:format/2` routing through `group_leader() =
+  user_drv` on `-noshell` peers (separate footgun, already
+  documented).
 - **Q5 OTP-correct simultaneous-connect tiebreak.** v0.1's
   "second arrival displaces first" was strictly wrong; the
   fix wires up the `AcceptDecision` predicate on the
@@ -59,39 +77,44 @@ are detailed in `docs/design/02-roadmap.md` "First steps."
   (`net_kernel.erl:1500-1542`, `dist_util.erl:336/341`).
   Pending outbounds tracked in an `Arc<Mutex<HashSet>>`
   populated by `connect` / `connect_at_addr` via RAII.
-  Three unit tests in `rizer-node/tests/unit.rs` exercise
-  the predicate end-to-end against an in-process initiator
-  via `#[doc(hidden)] pub _test_mark_outbound_pending`.
+  Three unit tests exercise the predicate end-to-end via
+  `#[doc(hidden)] pub _test_mark_outbound_pending`.
 - **`rpc:block_call` reachability.** `dispatch_rex` now
   recognises both `{call, ...}` and `{block_call, ...}`
-  request shapes -- the peer-side spawn-a-worker vs
-  run-on-the-rex-loop distinction is invisible to a
-  responder. Realotp test
+  request shapes. Realotp test
   (`block_call_reaches_process_info_responder`) exercises
-  the path via `rpc:block_call(OurNode, erlang,
-  process_info, ...)`.
-- **Sibling-flake `try_with_retry` adoption.** Wrapped
-  `link_across_nodes_delivers_exit` and
-  `trap_exit_delivers_exit_event` in the stewardship-
-  documented pattern. Soak-verified stable across 5
-  sequential full-crate runs.
-- **`wait_for_registered_name` LocalCaller alignment.** The
-  harness helper switched from `LocalCaller::try_from_raw`
-  to the canonical `try_from(&HandshakeIdentity)` per
-  ADR 0022. Same value, consistent path.
-- **Open Q research + synthesis (preceding session).**
-  Pruned six resolved entries; rewrote Q5 (was wrong on
-  port-vs-pid premise); sharpened six others with concrete
-  OTP-28 cites; promoted Q6 to a real chunk (now landed).
+  the path via `rpc:block_call`.
+- **Sibling-flake `try_with_retry` adoption (5 tests
+  total).** Wrapped `link_across_nodes_delivers_exit`,
+  `trap_exit_delivers_exit_event`,
+  `outbound_reg_send_delivers_to_otp` (rizer-node),
+  `iterate_to_completion_clears_trace_state`, and
+  `explicit_stop_clears_trace_state` (rizer-trace-live).
+  Five full-crate soak runs clean.
+- **`LocalCaller` alignment.** `OtpFixture::
+  wait_for_registered_name` and trace-live's
+  `wait_for_dbg_clear` switched from
+  `LocalCaller::try_from_raw` to canonical
+  `try_from(&HandshakeIdentity)` per ADR 0022.
+- **Standalone-repro discipline for `#[ignore]` mechanisms.**
+  Stewardship paragraph in `test-discipline.md`: twice now
+  a confident `#[ignore = "OTP X hangs because Y"]` comment
+  named the wrong mechanism. New bar: reproduce the
+  behaviour outside rizer's call path before recording the
+  diagnosis as authoritative.
+- **Open Q research + synthesis (preceding session loop).**
+  Pruned six resolved entries; rewrote Q5 from a wrong
+  port-vs-pid premise; sharpened six others with concrete
+  OTP-28 cites; promoted Q6 (simultaneous connect) to the
+  real chunk that now lands above.
 
-The four wishlist follow-up items in the previous *Now*
+The four wishlist follow-up items the prior *Now* listed
 turned out to be already shipped in earlier chunks
-(sys-live / supervisor-live destructive realotp tests;
-chained-`compile_and_load` self-test; eprof-live ->
-rizer-file dep migration). Verified by inspecting the
-shipping code and re-running the test suites. Only the
+(sys/supervisor destructive realotp, chained-
+`compile_and_load` self-test, eprof-live -> rizer-file dep
+migration). Verified by re-running the suites; only the
 `wait_for_registered_name` alignment was actually new
-work.
+work in that group.
 
 ## Up next
 
@@ -109,23 +132,20 @@ their own consumer-driven triggers:
   decoding earns its place (a consumer profile that
   pattern-matches spec fields rather than passing raw `Term`).
 
-**Eprof / fprof `#[ignore]` reverification.** The diagnostic
-comments on the eprof / fprof realotp ignores
-(`crates/rizer-eprof-live/tests/realotp.rs:232`,
-`crates/rizer-fprof-live/tests/realotp.rs:64,97,128`) name
-specific OTP mechanics ("`io:format` dual-write to default
-group_leader blocking on `user_drv` on `-noshell` nodes").
-The process_info case showed how a confident `#[ignore]`
-comment can be load-bearing-wrong. Reverify against OTP 28
-before 1.0; small soak chunk.
-
-**Opportunistic `try_with_retry` adoption.**
-`outbound_reg_send_delivers_to_otp` (rizer-node) flaked once
-during the sibling-flake soak with the same fixture-with-
-observation signature. Wrap with the stewardship-documented
-pattern the next time the flake reappears; don't wrap
-pre-emptively. Trace-live realotp has a known parallel-load
-flake too.
+**Eprof / fprof test re-enable.** The MONITOR_P auto-reply
+that landed in the pre-Wave-5 chunk does not unblock these
+tests on its own (OTP 28 takes path (b) per the new footgun
+entry -- DOWN synthesised peer-side, no wire MONITOR_P). The
+remaining blocker is the *second* `io:format/2` on the peer
+routing through `group_leader() = user_drv` on `-noshell`
+nodes. Two unblock paths: (a) provide a real local IO server
+via `rizer-node` + `Rpc::call_with_gleader` with a real
+mailbox-backed pid (lands when the first Node-hosted
+consumer needs it, per ADR 0025's deferred sequencing); or
+(b) start the fixture peer without `-noshell` so the real
+`user_drv` accepts the io_request. Either works; pick when a
+consumer surfaces who needs the eprof/fprof functionality
+exercised end-to-end.
 
 ### Other active threads (parked behind the buildout)
 
