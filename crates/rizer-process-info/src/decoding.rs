@@ -755,21 +755,23 @@ fn decode_string(t: &Term, item: Item, call: &'static str) -> Result<String, Pro
     match t {
         Term::Binary(bytes) => Ok(String::from_utf8_lossy(bytes).into_owned()),
         Term::List { elements, .. } => {
-            // Charlist: list of integers.
+            // Charlist: list of integers. Per the no-fabrication
+            // discipline (`docs/stewardship/resilience.md`), a non-integer
+            // element or an out-of-range codepoint surfaces a typed error
+            // rather than silently truncating the string. The previous
+            // shape (`_ => {}` skip) was "tolerance where the discipline
+            // says fail loud" -- flagged by the workspace decoder audit
+            // sweep.
             let mut s = String::with_capacity(elements.len());
             for e in elements {
-                match e {
-                    Term::SmallInteger(n) => {
-                        if let Some(c) = char::from_u32(*n as u32) {
-                            s.push(c);
-                        }
-                    }
-                    Term::Integer(n) => {
-                        if let Some(c) = char::from_u32(*n as u32) {
-                            s.push(c);
-                        }
-                    }
-                    _ => {} // Skip non-char elements.
+                let cp = match e {
+                    Term::SmallInteger(n) => *n as u32,
+                    Term::Integer(n) if *n >= 0 => *n as u32,
+                    other => return Err(decode_error(item, other, call)),
+                };
+                match char::from_u32(cp) {
+                    Some(c) => s.push(c),
+                    None => return Err(decode_error(item, e, call)),
                 }
             }
             Ok(s)

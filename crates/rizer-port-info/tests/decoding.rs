@@ -320,6 +320,21 @@ fn port_info_item_locking_driver_level() {
     assert_eq!(item, PortInfoItem::Locking(Locking::DriverLevel));
 }
 
+/// Per the OTP type spec at erts/preloaded/src/erlang.erl:12284, `false`
+/// is a documented Locking value alongside `port_level` and `driver_level`.
+/// The current in-tree C emitter at erl_bif_info.c:3863 only branches on
+/// the two driver-locking modes, so this case is unreachable from a
+/// stock OTP build today -- but a future driver-model change or a
+/// third-party port driver could emit it, and the spec is the contract.
+#[test]
+fn port_info_item_locking_false() {
+    let reply = tuple2(atom_term("locking"), atom_term("false"));
+    let item = parse_port_info_item_reply(reply, &Item::Locking, "erlang:port_info/2")
+        .unwrap()
+        .unwrap();
+    assert_eq!(item, PortInfoItem::Locking(Locking::None));
+}
+
 #[test]
 fn port_info_item_locking_unknown_atom_is_error() {
     let reply = tuple2(atom_term("locking"), atom_term("weird_locking"));

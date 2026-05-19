@@ -165,10 +165,34 @@ fn sys_live_against_real_otp() {
                 "  reductions={} messages_in={} messages_out={}",
                 s.reductions, s.messages_in, s.messages_out
             );
+            // Field-level invariants against real OTP. Catches
+            // positional-field misdecoding (the SysStatus.module
+            // bug shape -- field-index off-by-one in a positional
+            // proplist parse). reductions must be non-zero on any
+            // process that has actually run code (the gen_server
+            // serving statistics has at least answered our call).
+            // Message counts cannot exceed reductions (each message
+            // costs at least one reduction to handle).
+            assert!(
+                s.reductions > 0,
+                "reductions should be > 0 for a process that handled our call"
+            );
+            assert!(
+                s.messages_in <= s.reductions,
+                "messages_in ({}) must not exceed reductions ({})",
+                s.messages_in,
+                s.reductions
+            );
+            assert!(
+                s.messages_out <= s.reductions,
+                "messages_out ({}) must not exceed reductions ({})",
+                s.messages_out,
+                s.reductions
+            );
         }
     }
     // All three variants are structurally acceptable; the test confirms the
-    // decoder worked end-to-end.
+    // decoder worked end-to-end and field positions match the OTP spec.
 
     live.close();
 }

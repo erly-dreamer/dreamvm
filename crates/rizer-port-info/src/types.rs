@@ -20,23 +20,23 @@ use rizer_symbols::{Atom, Pid};
 
 /// Locking granularity for a port driver.
 ///
-/// Values from `erlang:port_info(Port, locking)`. The OTP documentation
-/// notes these are implementation-specific and may change in a future release.
-///
-/// The OTP type spec (`erts/preloaded/src/erlang.erl:12284` and
-/// `erts/preloaded/src/erts_internal.erl:269`) declares `Locking :: 'false'
-/// | 'port_level' | 'driver_level'`, but the C emitter at
-/// `erts/emulator/beam/erl_bif_info.c:3863` only branches on the two
-/// driver-locking modes -- the `'false'` case in the type spec is
-/// unreachable on every shipped OTP we know of. We mirror the C emitter,
-/// not the type spec, so a hypothetical future build that emits `'false'`
-/// would surface as a typed `UnknownLockingValue` rather than a silent
-/// fabrication. When that day arrives, add a `None` (or similar) variant
-/// here and update the decoder.
+/// Values from `erlang:port_info(Port, locking)`. The OTP type spec at
+/// `erts/preloaded/src/erlang.erl:12284` (and
+/// `erts/preloaded/src/erts_internal.erl:269`) declares
+/// `Locking :: 'false' | 'port_level' | 'driver_level'`. All three are
+/// typed here. The C emitter at `erts/emulator/beam/erl_bif_info.c:3863`
+/// currently only branches on the two driver-locking modes; a future
+/// driver-model change or a third-party port driver could still produce
+/// `false` per the spec. The spec is the contract.
 ///
 /// Reference: `erts/doc/references/erlang.md`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Locking {
+    /// `false` -- no locking. Currently unreachable from the in-tree C
+    /// emitter (`erl_bif_info.c:3863`); kept for spec completeness and
+    /// future-proofing against driver-model changes or third-party
+    /// drivers.
+    None,
     /// `port_level` -- port-specific locking.
     PortLevel,
     /// `driver_level` -- driver-specific locking.

@@ -114,7 +114,9 @@ Decoded to `Option<PortInfoItem>`:
 - `Connected(Pid)` -- the connected process.
 - `Links(Vec<Pid>)`, `MonitoredBy(Vec<Pid>)` -- process lists.
 - `Monitors(Vec<Pid>)` -- decoded from `[{process, Pid}]`.
-- `Locking(Locking)` -- typed enum: `PortLevel` or `DriverLevel`.
+- `Locking(Locking)` -- typed enum: `None`, `PortLevel`, or
+  `DriverLevel` (all three atoms from the OTP type spec at
+  `erts/preloaded/src/erlang.erl:12284`).
 - `Parallelism(bool)` -- `true` or `false` atom.
 - `Name(String)` -- charlist decoded to String.
 - `OsPid(Option<u64>)` -- inner `None` for `{os_pid, undefined}`.
@@ -291,18 +293,19 @@ key absent, inner `None` = key present with value `undefined`.
 The `PortInfoItem::OsPid(Option<u64>)` variant from `port_info/2`
 follows the same inner-option convention.
 
-**`Locking` enum mirrors the C emitter, not the type spec.** OTP's
-type spec at `erts/preloaded/src/erlang.erl:12284` and
-`erts/preloaded/src/erts_internal.erl:269` declares
-`Locking :: 'false' | 'port_level' | 'driver_level'`, but the C
-emitter at `erts/emulator/beam/erl_bif_info.c:3863` only branches on
-the two driver-locking modes -- the `'false'` arm of the type spec is
-unreachable on every OTP build we are aware of. The `Locking` enum
-ships with `PortLevel` and `DriverLevel` only; a hypothetical future
-build that emits `'false'` would surface as `UnknownLockingValue`
-rather than a silent fabrication. The right fix when that day arrives
-is to add a variant and update the decoder; until then, the typed
-error is the honest answer.
+**`Locking` enum types all three documented atoms.** OTP's type
+spec at `erts/preloaded/src/erlang.erl:12284` (and
+`erts/preloaded/src/erts_internal.erl:269`) declares
+`Locking :: 'false' | 'port_level' | 'driver_level'`. The decoder
+maps all three: `false -> None`, `port_level -> PortLevel`,
+`driver_level -> DriverLevel`. The in-tree C emitter at
+`erts/emulator/beam/erl_bif_info.c:3863` currently only branches
+on the two driver-locking modes -- so `Locking::None` is
+unreachable from a stock OTP build today -- but a future
+driver-model change or a third-party port driver could still
+produce `false` per the spec. The spec is the contract per
+`docs/stewardship/ecosystem-citizenship.md` ("Cite OTP source as
+authority"); decoder follows the spec, not the emitter.
 
 **Monitors decoded from `[{process, Pid}]`.** OTP documents
 `{monitors, [{process, Pid}]}` for port monitors. The decoder extracts

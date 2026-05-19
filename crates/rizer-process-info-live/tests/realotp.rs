@@ -20,6 +20,7 @@
 //!   which decodes to `label: Some(None)`).
 
 use rizer_otp_harness::{OtpFixture, OtpNodeSpec, SentinelStep};
+use rizer_process_info::{ProcessPriority, ProcessStatus};
 use rizer_process_info_live::{Item, ProcessInfoLive, ProcessInfoLiveError};
 use rizer_symbols::{Atom, Pid};
 
@@ -65,21 +66,48 @@ fn process_info_live_against_real_otp() {
         .expect("info call")
         .expect("process should be alive");
 
+    // Variant-level assertions against real OTP. Spot-checking that
+    // status / priority are Some(_) caught populated-vs-empty but not
+    // variant-misrouting (the SysStatus.module bug shape -- decoder
+    // claims one variant, OTP produces another). Asserting on the
+    // variant set itself locks the decoder against real OTP's atom set.
+    let status = info
+        .status
+        .as_ref()
+        .expect("status should be populated by the default info call");
     assert!(
-        info.status.is_some(),
-        "status should be populated by the default info call"
+        matches!(
+            status,
+            ProcessStatus::Exiting
+                | ProcessStatus::GarbageCollecting
+                | ProcessStatus::Waiting
+                | ProcessStatus::Running
+                | ProcessStatus::Runnable
+                | ProcessStatus::Suspended
+        ),
+        "status must be a documented ProcessStatus variant; got {status:?}"
     );
+    let priority = info
+        .priority
+        .as_ref()
+        .expect("priority should be populated by the default info call");
     assert!(
-        info.priority.is_some(),
-        "priority should be populated by the default info call"
+        matches!(
+            priority,
+            ProcessPriority::Low
+                | ProcessPriority::Normal
+                | ProcessPriority::High
+                | ProcessPriority::Max
+        ),
+        "priority must be a documented ProcessPriority variant; got {priority:?}"
     );
     assert!(
         info.message_queue_len.is_some(),
         "message_queue_len should be populated by the default info call"
     );
     eprintln!(
-        "info: status={:?}, priority={:?}, message_queue_len={:?}",
-        info.status, info.priority, info.message_queue_len
+        "info: status={status:?}, priority={priority:?}, message_queue_len={:?}",
+        info.message_queue_len
     );
 
     // -- info_items: memory + reductions + label --

@@ -15,7 +15,7 @@
 
 use std::time::Duration;
 
-use rizer_file::{FileError, FileType, PosixError};
+use rizer_file::{Access, FileError, FileType, PosixError};
 use rizer_file_live::{FileLive, FileLiveError};
 use rizer_otp_harness::{OtpFixture, OtpNodeSpec, SentinelStep};
 
@@ -89,6 +89,14 @@ fn file_live_against_real_otp() {
     );
 
     // -- read_file_info("/etc/hostname") -> FileType::Regular with size > 0 --
+    //
+    // Field-level invariants against real OTP. The wire shape is a
+    // 14-element {file_info, ...} tuple decoded positionally; an
+    // off-by-one in the field-index mapping would not be caught by
+    // file_type / size alone (those happen to be early in the tuple).
+    // The SysStatus.module bug had exactly this shape -- positional
+    // decoder, constructed-input tests that author-chose the field,
+    // realotp test the only thing that surfaces the divergence.
     let info = live
         .read_file_info("/etc/hostname")
         .expect("read_file_info /etc/hostname");
@@ -102,6 +110,47 @@ fn file_live_against_real_otp() {
         info.size > 0,
         "/etc/hostname should have size > 0 (got {})",
         info.size
+    );
+    // Bytes read by read_file/1 should match the size reported here;
+    // we already retrieved the bytes above.
+    assert_eq!(
+        info.size as usize,
+        bytes.len(),
+        "size from read_file_info ({}) should match bytes read ({})",
+        info.size,
+        bytes.len()
+    );
+    // /etc/hostname is owned by root (uid 0) on every distribution we
+    // know of. links is 1 for a regular file with no hardlinks. mode
+    // is non-zero permission bits (POSIX file mode word). inode is
+    // non-zero on any real filesystem. major_device / minor_device
+    // vary, but the *encoded value* must be a u64-decodeable integer
+    // -- read_file_info will already have failed if the positional
+    // decoder misaligned, so simply touching the field through the
+    // struct API exercises the position.
+    assert!(
+        matches!(info.access, Access::Read | Access::ReadWrite),
+        "/etc/hostname should be at least readable; got {:?}",
+        info.access
+    );
+    assert!(
+        info.mode != 0,
+        "mode should be non-zero (POSIX permission bits)"
+    );
+    assert_eq!(
+        info.links, 1,
+        "/etc/hostname is conventionally a single hardlink; got {}",
+        info.links
+    );
+    assert_ne!(info.inode, 0, "inode must be non-zero on a real filesystem");
+    // Touching the remaining fields through the public API confirms
+    // the decoder produced a fully-populated struct -- positional
+    // misalignment would have surfaced a parse error before we got
+    // here. Logging them keeps the test diagnostic-useful when it
+    // does start to fail.
+    eprintln!(
+        "  uid={} gid={} mode={:o} major_device={} minor_device={}",
+        info.uid, info.gid, info.mode, info.major_device, info.minor_device
     );
 
     live.close();

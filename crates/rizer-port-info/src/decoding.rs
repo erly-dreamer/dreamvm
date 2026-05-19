@@ -359,6 +359,9 @@ fn require_boolean(t: &Term, key: &'static str, call: &'static str) -> Result<bo
 
 fn require_locking(t: &Term, call: &'static str) -> Result<Locking, PortInfoError> {
     match t {
+        // The three documented atoms per the OTP type spec
+        // (erts/preloaded/src/erlang.erl:12284).
+        Term::Atom(a) if a.as_str() == "false" => Ok(Locking::None),
         Term::Atom(a) if a.as_str() == "port_level" => Ok(Locking::PortLevel),
         Term::Atom(a) if a.as_str() == "driver_level" => Ok(Locking::DriverLevel),
         Term::Atom(a) => Err(PortInfoError::UnknownLockingValue {
