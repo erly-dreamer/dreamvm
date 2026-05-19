@@ -1,6 +1,6 @@
 # rizer-file-live
 
-Status: ready (v0.1)
+Status: ready
 Release: v0.1
 Layer: 5 (depends on `rizer-file`, `rizer-symbols`, `rizer-etf`,
 `rizer-rpc`, `rizer-erldist`, `rizer-erldist-blocking`)

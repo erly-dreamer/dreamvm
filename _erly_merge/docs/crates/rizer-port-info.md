@@ -1,6 +1,6 @@
 # rizer-port-info
 
-Status: ready (v0.1)
+Status: ready (ADR 0017 pair)
 Release: v0.1
 Layer: 4 (depends on `rizer-symbols`, `rizer-etf`, `rizer-rpc`)
 Peer-OTP: 26.0+ (per `docs/stewardship/peer-otp-range.md` default;

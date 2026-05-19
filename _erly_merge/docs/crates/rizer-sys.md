@@ -1,6 +1,6 @@
 # rizer-sys
 
-Status: ready (ADR 0017 pair)
+Status: ready (v0.1, ADR 0017 pair, widened with destructive verbs)
 Release: v0.1
 Layer: 4 (depends on `rizer-symbols`, `rizer-etf`, `rizer-rpc`)
 Peer-OTP: 26.0+ (per `docs/stewardship/peer-otp-range.md` default;

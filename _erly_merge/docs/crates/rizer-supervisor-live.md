@@ -1,6 +1,6 @@
 # rizer-supervisor-live
 
-Status: ready
+Status: ready (v0.1, ADR 0017 pair, widened with destructive verbs)
 Release: v0.1
 Layer: 5 (depends on `rizer-supervisor`, `rizer-symbols`, `rizer-etf`,
 `rizer-rpc`, `rizer-erldist`, `rizer-erldist-blocking`)
