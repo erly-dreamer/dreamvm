@@ -997,3 +997,225 @@ fn system_message_no_handler_drops_silently() {
 
     node.shutdown().unwrap();
 }
+
+// ---------------------------------------------------------------------------
+// Simultaneous-connect tiebreak (OTP net_kernel.erl:1500-1542)
+// ---------------------------------------------------------------------------
+//
+// When an inbound dist handshake arrives for a peer we already have an
+// outbound handshake in flight to, OTP applies a lexicographic tiebreak on
+// node-name atoms: `MyNode > Node` rejects the inbound with wire `nok`;
+// otherwise the inbound is accepted with wire `ok_simultaneous` (and OTP's
+// net_kernel kills the old outbound owner).
+//
+// Our blocking single-threaded `Node::connect` cannot reach the racing-
+// inbound state during its own call (the listener cannot accept while we
+// block). The pending-outbound bookkeeping still matters because peer-side
+// OTP runs the tiebreak using our `send_name` wire identity, and our wire
+// reply on inbound must agree with their decision. These tests exercise the
+// listener-side decision via the `_test_mark_outbound_pending` seam.
+
+#[test]
+fn simultaneous_connect_tiebreak_rejects_when_my_name_greater() {
+    // MyName = "zzz_acc@127.0.0.1", Peer = "aaa_init@127.0.0.1".
+    // Lexicographic "zzz..." > "aaa..." -> we expect Refuse (wire `nok`).
+    let cookie = "tiebreak_gt_cookie";
+    let my_name = "zzz_acc@127.0.0.1";
+    let peer_name = "aaa_init@127.0.0.1";
+    let creation = 4u32;
+
+    let mut node =
+        Node::start_no_epmd(make_config_named(my_name, creation, cookie)).expect("start_no_epmd");
+    let listen_addr = node.listen_addr();
+
+    // Pretend we have an outbound handshake in flight to peer_name.
+    node._test_mark_outbound_pending(node_name(peer_name));
+
+    let initiator_node = node_name(peer_name);
+    let acceptor_node = node_name(my_name);
+    let cookie_str = cookie.to_string();
+
+    // Spawn a thread doing a real dist initiator handshake against us.
+    let client_thread = std::thread::spawn(move || {
+        let identity = HandshakeIdentity::new(
+            initiator_node,
+            creation,
+            HandshakeRole::Initiator,
+            DFlags::default().clear(DFlag::Published),
+        );
+        connect_at(
+            listen_addr,
+            &identity,
+            &acceptor_node,
+            &cookie_str,
+            &ConnectOptions::default(),
+        )
+    });
+
+    // Poll until we see a handshake-failed event or timeout.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut events = Vec::new();
+    while events.is_empty() && std::time::Instant::now() < deadline {
+        events = node.poll(Duration::from_millis(50));
+    }
+
+    let client_result = client_thread.join().expect("client thread panicked");
+
+    // Client should have failed: peer sent `nok`.
+    assert!(
+        client_result.is_err(),
+        "client should be refused, but connect_at returned Ok"
+    );
+
+    // No PeerConnected event; only InboundHandshakeFailed.
+    let connected = events
+        .iter()
+        .any(|e| matches!(e, NodeEvent::PeerConnected { .. }));
+    assert!(
+        !connected,
+        "no PeerConnected expected when tiebreak refuses inbound"
+    );
+    let refused = events
+        .iter()
+        .any(|e| matches!(e, NodeEvent::InboundHandshakeFailed { .. }));
+    assert!(
+        refused,
+        "expected InboundHandshakeFailed event, got: {} events",
+        events.len()
+    );
+
+    assert_eq!(node.peer_count(), 0, "peer registry should be empty");
+
+    node.shutdown().unwrap();
+}
+
+#[test]
+fn simultaneous_connect_tiebreak_accepts_when_my_name_lesser() {
+    // MyName = "aaa_acc@127.0.0.1", Peer = "zzz_init@127.0.0.1".
+    // Lexicographic "aaa..." < "zzz..." -> we expect AllowSimultaneous
+    // (wire `ok_simultaneous`); client treats it as `ok` and continues.
+    let cookie = "tiebreak_lt_cookie";
+    let my_name = "aaa_acc@127.0.0.1";
+    let peer_name = "zzz_init@127.0.0.1";
+    let creation = 5u32;
+
+    let mut node =
+        Node::start_no_epmd(make_config_named(my_name, creation, cookie)).expect("start_no_epmd");
+    let listen_addr = node.listen_addr();
+
+    node._test_mark_outbound_pending(node_name(peer_name));
+
+    let initiator_node = node_name(peer_name);
+    let acceptor_node = node_name(my_name);
+    let cookie_str = cookie.to_string();
+
+    let client_thread = std::thread::spawn(move || {
+        let identity = HandshakeIdentity::new(
+            initiator_node,
+            creation,
+            HandshakeRole::Initiator,
+            DFlags::default().clear(DFlag::Published),
+        );
+        connect_at(
+            listen_addr,
+            &identity,
+            &acceptor_node,
+            &cookie_str,
+            &ConnectOptions::default(),
+        )
+    });
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut events = Vec::new();
+    while events.is_empty() && std::time::Instant::now() < deadline {
+        events = node.poll(Duration::from_millis(50));
+    }
+
+    let client_result = client_thread.join().expect("client thread panicked");
+
+    // Client should have completed the handshake (ok_simultaneous treated
+    // like ok by the initiator per dist_util.erl:1080).
+    assert!(
+        client_result.is_ok(),
+        "client should complete handshake on AllowSimultaneous, got: {:?}",
+        client_result.err()
+    );
+
+    let connected = events.iter().any(|e| {
+        matches!(
+            e,
+            NodeEvent::PeerConnected {
+                direction: PeerDirection::Inbound,
+                ..
+            }
+        )
+    });
+    assert!(
+        connected,
+        "expected PeerConnected {{ Inbound }} on AllowSimultaneous, events={}",
+        events.len()
+    );
+
+    assert_eq!(node.peer_count(), 1, "inbound should be in registry");
+
+    node.shutdown().unwrap();
+}
+
+#[test]
+fn no_pending_outbound_accepts_inbound_normally() {
+    // Sanity: without any pending marker, an inbound from a lex-lesser
+    // peer is still accepted normally (no spurious tiebreak).
+    let cookie = "tiebreak_none_cookie";
+    let my_name = "mid_acc@127.0.0.1";
+    let peer_name = "aaa_init@127.0.0.1";
+    let creation = 6u32;
+
+    let mut node =
+        Node::start_no_epmd(make_config_named(my_name, creation, cookie)).expect("start_no_epmd");
+    let listen_addr = node.listen_addr();
+
+    // NOTE: no `_test_mark_outbound_pending` call.
+
+    let initiator_node = node_name(peer_name);
+    let acceptor_node = node_name(my_name);
+    let cookie_str = cookie.to_string();
+
+    let client_thread = std::thread::spawn(move || {
+        let identity = HandshakeIdentity::new(
+            initiator_node,
+            creation,
+            HandshakeRole::Initiator,
+            DFlags::default().clear(DFlag::Published),
+        );
+        connect_at(
+            listen_addr,
+            &identity,
+            &acceptor_node,
+            &cookie_str,
+            &ConnectOptions::default(),
+        )
+    });
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut events = Vec::new();
+    while events.is_empty() && std::time::Instant::now() < deadline {
+        events = node.poll(Duration::from_millis(50));
+    }
+
+    let client_result = client_thread.join().expect("client thread panicked");
+    assert!(client_result.is_ok(), "client should connect normally");
+    assert_eq!(node.peer_count(), 1);
+
+    let connected = events.iter().any(|e| {
+        matches!(
+            e,
+            NodeEvent::PeerConnected {
+                direction: PeerDirection::Inbound,
+                ..
+            }
+        )
+    });
+    assert!(connected, "expected normal Inbound PeerConnected");
+
+    node.shutdown().unwrap();
+}

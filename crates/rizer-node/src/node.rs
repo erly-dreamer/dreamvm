@@ -1,13 +1,13 @@
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rizer_erldist::{DFlag, DFlags, DistEvent, DistMessage, HandshakeIdentity, HandshakeRole};
 use rizer_erldist::{MonitorTarget, SpawnReplyFlags, SpawnResult};
 use rizer_erldist_blocking::{
-    AcceptOptions, ConnectOptions, DistBlockingError, DistListener, DistListenerNoEpmd, bind,
-    bind_without_epmd, connect, connect_at,
+    AcceptDecision, AcceptOptions, ConnectOptions, DistBlockingError, DistListener,
+    DistListenerNoEpmd, bind, bind_without_epmd, connect, connect_at,
 };
 use rizer_etf::Term;
 use rizer_symbols::{Atom, NodeName, Pid, Ref};
@@ -61,6 +61,16 @@ impl NodeListener {
             Self::NoEpmd(l) => l.accept_with_timeout(timeout),
         }
     }
+
+    fn set_accept_predicate(
+        &mut self,
+        predicate: Box<dyn Fn(&NodeName) -> AcceptDecision + Send + Sync>,
+    ) {
+        match self {
+            Self::Epmd(l) => l.set_accept_predicate(predicate),
+            Self::NoEpmd(l) => l.set_accept_predicate(predicate),
+        }
+    }
 }
 
 /// A Rust-side BEAM distribution node.
@@ -79,6 +89,18 @@ pub struct Node {
     mode: NodeMode,
     listener: NodeListener,
     epmd_opts: rizer_epmd_blocking::ConnectOptions,
+    /// Peers we have an outbound handshake in flight to.
+    ///
+    /// Populated by [`Node::connect`] / [`Node::connect_at_addr`] before the
+    /// blocking handshake starts, cleared after it returns (success or
+    /// failure). Shared with the listener's accept predicate so that an
+    /// inbound arrival for a peer we are dialling triggers the OTP
+    /// simultaneous-connect tiebreak rather than a blind "second arrival
+    /// displaces first."
+    ///
+    /// See `docs/crates/rizer-node.md` Open Q 5 and
+    /// `net_kernel.erl:1500-1542` for the OTP behaviour being modelled.
+    pending_outbounds: Arc<Mutex<HashSet<NodeName>>>,
     peer_registry: PeerRegistry,
     process_registry: ProcessRegistry,
     named_processes: NamedProcessRegistry,
@@ -131,11 +153,16 @@ impl Node {
         Self::from_parts(config, NodeListener::NoEpmd(listener))
     }
 
-    fn from_parts(config: NodeConfig, listener: NodeListener) -> Result<Self, NodeError> {
+    fn from_parts(config: NodeConfig, mut listener: NodeListener) -> Result<Self, NodeError> {
         let dflags = mode_dflags(config.mode);
         let node_atom = Atom::from_utf8(config.name.as_str().as_bytes())
             .expect("NodeName::parse already validated UTF-8");
         let process_registry = ProcessRegistry::new(node_atom, config.creation);
+        let pending_outbounds: Arc<Mutex<HashSet<NodeName>>> = Arc::new(Mutex::new(HashSet::new()));
+        listener.set_accept_predicate(make_accept_predicate(
+            config.name.clone(),
+            Arc::clone(&pending_outbounds),
+        ));
         Ok(Self {
             name: config.name,
             creation: config.creation,
@@ -144,6 +171,7 @@ impl Node {
             mode: config.mode,
             listener,
             epmd_opts: config.epmd,
+            pending_outbounds,
             peer_registry: PeerRegistry::new(),
             process_registry,
             named_processes: NamedProcessRegistry::new(),
@@ -733,6 +761,9 @@ impl Node {
             epmd: self.epmd_opts.clone(),
             ..ConnectOptions::default()
         };
+        // Register pending outbound for the simultaneous-connect tiebreak;
+        // RAII guard clears it on any return path.
+        let _guard = PendingOutboundGuard::insert(&self.pending_outbounds, peer.clone());
         let conn = connect(&identity, peer, &self.cookie, &conn_opts).map_err(|e| {
             NodeError::ConnectFailed {
                 node: peer.clone(),
@@ -784,6 +815,7 @@ impl Node {
             HandshakeRole::Initiator,
             self.dflags,
         );
+        let _guard = PendingOutboundGuard::insert(&self.pending_outbounds, peer.clone());
         let conn = connect_at(
             addr,
             &identity,
@@ -816,6 +848,28 @@ impl Node {
             .get_mut(&node_name)
             .expect("just inserted")
             .connection)
+    }
+
+    /// Test seam: mark `peer` as having an outbound handshake in flight,
+    /// without actually calling `connect`.
+    ///
+    /// Lets tests exercise the simultaneous-connect tiebreak path on the
+    /// listener side deterministically. Production code populates the
+    /// pending set transparently via [`Node::connect`] /
+    /// [`Node::connect_at_addr`].
+    #[doc(hidden)]
+    pub fn _test_mark_outbound_pending(&mut self, peer: NodeName) {
+        if let Ok(mut g) = self.pending_outbounds.lock() {
+            g.insert(peer);
+        }
+    }
+
+    /// Test seam: clear the outbound-pending marker for `peer`.
+    #[doc(hidden)]
+    pub fn _test_clear_outbound_pending(&mut self, peer: &NodeName) {
+        if let Ok(mut g) = self.pending_outbounds.lock() {
+            g.remove(peer);
+        }
     }
 
     /// Disconnect from `peer`.
@@ -1902,6 +1956,69 @@ fn mode_dflags(mode: NodeMode) -> DFlags {
     match mode {
         NodeMode::Hidden => DFlags::default().clear(DFlag::Published),
         NodeMode::Visible => DFlags::default(),
+    }
+}
+
+/// Build the accept predicate that applies OTP's simultaneous-connect
+/// tiebreak.
+///
+/// Returns:
+/// - `Refuse` (wire `nok`) when we have an outbound handshake in flight
+///   to the inbound peer AND our node name is lexicographically greater
+///   than theirs.
+/// - `AllowSimultaneous` (wire `ok_simultaneous`) when we have an
+///   outbound handshake in flight AND our name is lexicographically
+///   less than or equal to theirs.
+/// - `Accept` (wire `ok`) in all other cases.
+///
+/// Reference: `lib/kernel/src/net_kernel.erl:1500-1542` -- the
+/// `accept_pending` handler in OTP's net_kernel applies exactly this
+/// `MyNode > Node andalso Pending == pending` test before deciding to
+/// reject inbound (line 1511-1512, mapped to wire `nok` by
+/// `dist_util.erl:341`) versus displace the outbound owner and reply
+/// `ok_pending` (line 1525, mapped to wire `ok_simultaneous` by
+/// `dist_util.erl:336`).
+fn make_accept_predicate(
+    my_name: NodeName,
+    pending_outbounds: Arc<Mutex<HashSet<NodeName>>>,
+) -> Box<dyn Fn(&NodeName) -> AcceptDecision + Send + Sync> {
+    Box::new(move |peer: &NodeName| {
+        let pending = match pending_outbounds.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if pending.contains(peer) {
+            if my_name > *peer {
+                AcceptDecision::Refuse
+            } else {
+                AcceptDecision::AllowSimultaneous
+            }
+        } else {
+            AcceptDecision::Accept
+        }
+    })
+}
+
+/// RAII guard that records a pending outbound and clears it on drop.
+struct PendingOutboundGuard<'a> {
+    set: &'a Arc<Mutex<HashSet<NodeName>>>,
+    peer: NodeName,
+}
+
+impl<'a> PendingOutboundGuard<'a> {
+    fn insert(set: &'a Arc<Mutex<HashSet<NodeName>>>, peer: NodeName) -> Self {
+        if let Ok(mut g) = set.lock() {
+            g.insert(peer.clone());
+        }
+        Self { set, peer }
+    }
+}
+
+impl Drop for PendingOutboundGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.set.lock() {
+            g.remove(&self.peer);
+        }
     }
 }
 

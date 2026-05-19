@@ -38,19 +38,6 @@ See `loop.md` for how to update this file.
 should land before `rizer-cover-live`. Each item is small and
 independent; sequence in whatever order works:
 
-- **Simultaneous-connect tiebreak fix.** v0.1 is strictly
-  wrong against strict peers: OTP's tiebreak is lexicographic
-  on node-name atom (`net_kernel.erl:1500-1542`); on the
-  receiver of `accept_pending` with an existing pending
-  connection, `MyNode > Node` rejects the inbound with
-  `nok_pending` -- otherwise the inbound displaces the
-  pending owner and replies `ok_pending` (wire
-  `ok_simultaneous` per `dist_util.erl:336`). v0.1's "second
-  arrival displaces first" gets the displaces-pending case
-  half-right (does displace) but emits the wrong wire status
-  and never recognises `ok_simultaneous` on outbound. Touches
-  rizer-erldist + rizer-erldist-blocking + rizer-node;
-  closes Open Q 5 in `rizer-node.md`.
 - **`rpc:block_call` reachability on `dispatch_rex`.**
   `try_decode_rpc_call` in rizer-node matches only the
   `{call, M, F, A, GL}` shape; `rpc:block_call/5` sends

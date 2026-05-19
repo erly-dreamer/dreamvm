@@ -1450,15 +1450,14 @@ fn trap_exit_delivers_exit_event() {
                 node.poll(TICK);
                 if let Ok(Some(event)) = mailbox.try_recv()
                     && let MailboxEvent::Exit { reason, .. } = &event
+                    && let Term::Atom(a) = reason
                 {
-                    if let Term::Atom(a) = reason {
-                        if a.as_str() != "whatever" {
-                            node.shutdown().ok();
-                            return Err(format!("expected exit reason 'whatever', got: {a:?}"));
-                        }
+                    if a.as_str() != "whatever" {
                         node.shutdown().ok();
-                        return Ok(());
+                        return Err(format!("expected exit reason 'whatever', got: {a:?}"));
                     }
+                    node.shutdown().ok();
+                    return Ok(());
                 }
             }
 

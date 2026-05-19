@@ -2204,24 +2204,36 @@ trigger for revisiting.
    a forensic probe logging per-connection state).
 
 5. **Simultaneous outbound + inbound connect tiebreak.**
-   v0.1 is **strictly wrong** against strict peers. OTP's
-   tiebreak is lexicographic on node-name atom
-   (`net_kernel.erl:1500-1542`): on the receiver of an
-   `accept_pending` request with an existing pending
-   connection, line 1511's `MyNode > Node` rejects the
-   inbound with `nok_pending` (translated to wire `nok` by
-   `dist_util.erl:341`); otherwise the inbound displaces
-   the existing pending owner (`net_kernel.erl:1525`,
-   `exit(OldOwner, remarked)`) and replies `ok_pending`,
-   which `dist_util.erl:336` translates to wire
-   `ok_simultaneous`. v0.1's "second arrival displaces
-   first" sends the wrong status for the
-   greater-than-peer case and never emits `ok_simultaneous`
-   for the displaces-pending case; the outbound `recv_status`
-   path (`dist_util.erl:1080`) does not currently recognise
-   `ok_simultaneous`. Promoted to a concrete chunk in
-   `docs/process/plan.md` (touches rizer-erldist + rizer-
-   erldist-blocking + rizer-node).
+   Implemented. OTP's tiebreak is lexicographic on
+   node-name atom (`net_kernel.erl:1500-1542`): on the
+   receiver of an `accept_pending` request with an
+   existing pending connection, line 1511's `MyNode >
+   Node` rejects the inbound with `nok_pending`
+   (translated to wire `nok` by `dist_util.erl:341`);
+   otherwise the inbound displaces the existing pending
+   owner (`net_kernel.erl:1525`, `exit(OldOwner,
+   remarked)`) and replies `ok_pending`, which
+   `dist_util.erl:336` translates to wire
+   `ok_simultaneous`. The outbound `recv_status` path
+   (`dist_util.erl:1080`) treats `ok_simultaneous` like
+   `ok` and continues the handshake; our outbound
+   initiator already matches that behaviour
+   (`rizer-erldist::handshake.rs` handle_status arm).
+   Rizer-node tracks pending outbounds in an
+   `Arc<Mutex<HashSet<NodeName>>>` populated by
+   `Node::connect` / `connect_at_addr` and consulted by
+   the listener's accept predicate; the predicate emits
+   `AcceptDecision::Refuse` (wire `nok`) when
+   `my_name > peer` and `AllowSimultaneous` (wire
+   `ok_simultaneous`) otherwise. Single-threaded blocking
+   semantics mean the racing-inbound scenario rarely
+   materialises within a single `connect()` call from
+   our side, but the wire decision is now correct
+   whenever the listener sees an inbound for a pending
+   peer (e.g. from a multi-threaded consumer driving
+   `connect` and `poll` concurrently, or via the
+   `_test_mark_outbound_pending` doc-hidden seam used by
+   the tiebreak unit tests).
 
 6. **Creation collision on restart.** EPMD assigns
    creation per `ALIVE2_REQ`: `epmd_srv.c:738-746` returns
