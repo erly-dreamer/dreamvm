@@ -1,7 +1,8 @@
 //! Sans-io codec for the OTP `pg` process-groups module.
 //!
 //! Covers the query-only surface:
-//! - `pg:which_groups/1` -- list of non-empty groups in a scope.
+//! - `pg:which_groups/1` -- list of groups known to the scope (may include
+//!   transiently-empty groups in multi-node clusters; see scope doc).
 //! - `pg:get_members/2` -- list of pids across the cluster for a group.
 //! - `pg:get_local_members/2` -- list of pids on the peer node for a group.
 //!

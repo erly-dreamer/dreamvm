@@ -34,8 +34,12 @@ pub fn default_scope() -> Atom {
 
 /// Encode a `pg:which_groups(Scope)` envelope.
 ///
-/// Reply is a list of arbitrary `Term` values (the group names). OTP
-/// guarantees only non-empty groups appear in the reply.
+/// Reply is a list of arbitrary `Term` values (the group names). OTP returns
+/// all rows from the ETS table regardless of member-list emptiness; in
+/// multi-node clusters a remote node removing its last member can leave a
+/// transiently-empty row until the next local update. The decoder passes
+/// through the reply verbatim; callers that need a hard non-empty guarantee
+/// should cross-check with `get_members`.
 ///
 /// Reference: `lib/kernel/src/pg.erl::which_groups/1` spec, lines 403-413.
 pub fn encode_which_groups_call(scope: Atom) -> RpcEnvelope {

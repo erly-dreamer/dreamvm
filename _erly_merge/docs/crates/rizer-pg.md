@@ -12,8 +12,9 @@ within our supported range)
 The sans-io codec for the query-only surface of the OTP `pg`
 process-groups module:
 
-- `pg:which_groups/0,1` -- list of currently-known non-empty
-  groups in a scope.
+- `pg:which_groups/0,1` -- list of groups known to the scope
+  (may include transiently-empty groups in multi-node clusters;
+  see Behavioural guarantees item 2).
 - `pg:get_members/1,2` -- list of pids in a group (across the
   cluster, per the scope's overlay view).
 - `pg:get_local_members/1,2` -- list of pids in a group running
