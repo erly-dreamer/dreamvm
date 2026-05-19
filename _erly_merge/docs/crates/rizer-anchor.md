@@ -658,7 +658,9 @@ Permanent, principled scope cuts.
 - The full public surface (`Anchor` + four methods,
   `CleanupAction` enum, `AnchorError` + `CompanionError`
   enums) implemented as documented. No `unsafe`, no
-  `panic!` on user input, no `unwrap` in non-test code.
+  `panic!` on user input; `expect` on static atoms and
+  validated inputs (infallible by construction) is acceptable
+  per resilience.md.
 - The five wire-shape RPCs encode and decode against the
   declared protocol. The version probe runs on every
   `install`.

@@ -324,6 +324,22 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn decode_otp_release_non_numeric_charlist() {
+        // "27.1" is a valid charlist but does not parse as u32; the
+        // parse failure surfaces as UnexpectedReply, not a fabricated
+        // major version.
+        let result: Result<u32, AnchorError<std::io::Error>> =
+            decode_otp_release(charlist("27.1"), (26, 28));
+        assert!(matches!(
+            result.unwrap_err(),
+            AnchorError::UnexpectedReply {
+                context: "erlang:system_info(otp_release) integer parse",
+                ..
+            }
+        ));
+    }
+
     // --- load_binary ---
 
     #[test]
