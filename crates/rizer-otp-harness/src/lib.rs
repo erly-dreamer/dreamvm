@@ -526,7 +526,6 @@ impl OtpFixture {
             }
             attempted = true;
             let local_id = self.local_identity("harness_regwait");
-            let local_node = local_id.node_name.clone();
             let peer = self.peer_node_name();
             let mut conn =
                 match rizer_erldist_blocking::connect(&local_id, &peer, self.cookie(), &opts) {
@@ -536,9 +535,12 @@ impl OtpFixture {
                         continue;
                     }
                 };
-            let local_caller = match LocalCaller::try_from_raw(local_node, 1) {
-                Some(lc) => lc,
-                None => return false,
+            // Canonical LocalCaller path per ADR 0022 -- the
+            // HandshakeIdentity built by `local_identity` always carries
+            // a non-zero creation, so this is infallible in practice.
+            let local_caller = match LocalCaller::try_from(&local_id) {
+                Ok(lc) => lc,
+                Err(_) => return false,
             };
             let mut rpc = Rpc::new(local_caller, false);
             let erlang_atom = Atom::from_utf8(b"erlang").expect("static atom");
