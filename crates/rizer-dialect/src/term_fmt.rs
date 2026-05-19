@@ -78,12 +78,18 @@ pub(crate) fn fmt_term(
         }
         Term::Binary(bytes) => fmt_binary(f, bytes),
         Term::BitBinary(bb) => {
-            // Render as `<<bytes/bits_in_last>>`.
-            write!(
-                f,
-                "<<{} bits>>",
+            // Render as `<<N bits>>`.
+            //
+            // For a non-empty bit string: total bits = bytes.len() * 8 - (8 -
+            // bits_in_last_byte). For the empty bit string (`<<>>`), bytes is
+            // empty and bits_in_last_byte is 0 per the BitBinary invariant --
+            // the subtraction would underflow on usize, so special-case it.
+            let total_bits = if bb.bytes().is_empty() {
+                0
+            } else {
                 bb.bytes().len() * 8 - (8 - bb.bits_in_last_byte() as usize)
-            )
+            };
+            write!(f, "<<{total_bits} bits>>")
         }
         Term::Tuple(elems) => {
             f.write_str("{")?;
@@ -127,8 +133,13 @@ pub(crate) fn fmt_term(
             write!(f, "fun {}:{}/{}", m, fun, e.arity)
         }
         Term::NewFun(nf) => {
-            // Compiled fun -- show the module and arity for identification.
-            write!(f, "#Fun<{}.{}.{}>", nf.module, nf.index, nf.arity)
+            // Compiled fun -- `#Fun<Module.Index.Arity>`. The module is
+            // displayed with `push_atom_name` quoting so Elixir-style atoms
+            // (e.g. `Elixir.Foo`) appear as `'Elixir.Foo'`, matching OTP
+            // shell output. Bare `Atom::Display` would bypass quoting.
+            let mut m = String::new();
+            push_atom_name(&mut m, nf.module.as_str());
+            write!(f, "#Fun<{}.{}.{}>", m, nf.index, nf.arity)
         }
         // ATOM_CACHE_REF is a distribution-layer artifact; it should be
         // resolved before a term reaches display code.

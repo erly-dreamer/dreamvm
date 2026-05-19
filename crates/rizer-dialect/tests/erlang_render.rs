@@ -6,7 +6,7 @@
 //! deferred to v0.2 (see docs/crates/rizer-dialect.md, ADR 0021).
 
 use rizer_dialect::Dialect;
-use rizer_etf::{BigInt, EtfFloat, Export, Sign, Term};
+use rizer_etf::{BigInt, BitBinary, EtfFloat, Export, NewFun, Sign, Term};
 use rizer_symbols::{Atom, FunctionRef, Mfa, ModuleRef, NodeName, Pid, Port, Ref};
 
 fn erl() -> Dialect {
@@ -410,4 +410,90 @@ fn erlang_term_bigint_negative() {
         digits: vec![0xe8, 0x03],
     });
     assert_eq!(erl().term(&b).to_string(), "-1000");
+}
+
+// ---------------------------------------------------------------------------
+// F-0001: BitBinary display -- empty bit string must not underflow
+// ---------------------------------------------------------------------------
+
+#[test]
+fn erlang_term_bit_binary_empty_does_not_panic() {
+    // Empty bit string (`<<>>`): 0 bytes, bits_in_last_byte == 0.
+    // The display formula `bytes.len() * 8 - (8 - bits_in_last_byte)` would
+    // underflow on usize for this case; the correct output is `<<0 bits>>`.
+    let bb = BitBinary::new(vec![], 0).unwrap();
+    assert_eq!(erl().term(&Term::BitBinary(bb)).to_string(), "<<0 bits>>");
+}
+
+#[test]
+fn erlang_term_bit_binary_nonempty() {
+    // 1 byte, 3 significant bits: 1*8 - (8-3) = 3.
+    let bb = BitBinary::new(vec![0b11100000], 3).unwrap();
+    assert_eq!(erl().term(&Term::BitBinary(bb)).to_string(), "<<3 bits>>");
+}
+
+#[test]
+fn erlang_term_bit_binary_full_byte() {
+    // 2 bytes, all 8 bits in last byte: 2*8 - (8-8) = 16.
+    let bb = BitBinary::new(vec![0xFF, 0xFF], 8).unwrap();
+    assert_eq!(erl().term(&Term::BitBinary(bb)).to_string(), "<<16 bits>>");
+}
+
+// ---------------------------------------------------------------------------
+// F-0002: NewFun display -- module atom must be canonical-quoted
+// ---------------------------------------------------------------------------
+
+#[test]
+fn erlang_term_new_fun_module_atom_is_canonical_quoted() {
+    // NewFun whose module is an Elixir-style atom (starts with uppercase).
+    // Bare `Atom::Display` would emit `#Fun<Elixir.Foo.0.0>` without quotes;
+    // correct output is `#Fun<'Elixir.Foo'.0.0>`.
+    let pid = Pid::new(atom("nonode@nohost"), 0, 0, 0);
+    let nf = NewFun {
+        size: 0,
+        arity: 0,
+        uniq: [0u8; 16],
+        index: 0,
+        module: atom("Elixir.Foo"),
+        old_index: 0,
+        old_uniq: 0,
+        pid,
+        free_vars: vec![],
+    };
+    assert_eq!(
+        erl().term(&Term::NewFun(nf)).to_string(),
+        "#Fun<'Elixir.Foo'.0.0>"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// F-0004: FunctionRef Erlang rendering must not panic / return opaque
+//         fmt::Error for Elixir/Gleam modules whose BEAM atom exceeds 255 chars
+// ---------------------------------------------------------------------------
+
+#[test]
+fn erlang_function_long_elixir_module_renders_without_error() {
+    // An Elixir module whose BEAM atom (Elixir.A.B....) exceeds OTP's 255-char
+    // atom cap. `to_atom()` returns `Err(AtomError::TooLong)` for this input;
+    // the formatter must not silently return `Err(fmt::Error)` -- it must
+    // produce a best-effort string so tool-builder output is not silently
+    // truncated or blank.
+    //
+    // The BEAM atom for this module is `Elixir.` + 30 parts joined by `.`,
+    // each 10 chars: 7 + (30*10) + 29 = 336 chars > 255.
+    let parts: Vec<&str> = (0..30).map(|_| "LongPart00").collect();
+    let module = ModuleRef::elixir(&parts);
+    let func = FunctionRef::new(module, atom("action"), 1);
+    // The formatter must succeed -- to_string() must not panic and must not
+    // produce an empty string. The exact form depends on the fix strategy
+    // (best-effort join), but the key invariant is it does not blow up.
+    let rendered = erl().function(&func).to_string();
+    assert!(
+        !rendered.is_empty(),
+        "expected a non-empty best-effort rendering, got empty string"
+    );
+    assert!(
+        rendered.contains("LongPart00"),
+        "expected module parts in output, got: {rendered}"
+    );
 }
