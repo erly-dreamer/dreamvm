@@ -63,3 +63,30 @@ fn compile_and_load_surfaces_erlc_error() {
         other => panic!("expected ErlcExit, got {other:?}"),
     }
 }
+
+/// Chained calls against the same fixture must all succeed without
+/// hitting the fresh-connection NodeDown race. Each invocation opens
+/// its own dist connection via a unique per-attempt local short name;
+/// the helper retries internally under a 20s overall budget.
+///
+/// Regression for the flakiness surfaced when the rizer-code real-OTP
+/// test exercised compile_and_load three times in succession against
+/// one fixture and intermittently failed with `CompileAndLoadError::Rpc`.
+/// If this test starts to flake, the harness retry budget probably
+/// needs widening (or the underlying race needs a different fix).
+#[test]
+fn compile_and_load_chained_calls_share_fixture() {
+    let fixture = match OtpFixture::start(&OtpNodeSpec::new("compileandloadtest_chained")) {
+        Some(f) => f,
+        None => return,
+    };
+
+    for n in 0..5 {
+        let module_name = format!("rizer_harness_chained_{n}");
+        let source = format!("-module({module_name}).\n-export([n/0]).\nn() -> {n}.\n");
+        let loaded = fixture
+            .compile_and_load(&source)
+            .unwrap_or_else(|e| panic!("chained call {n} failed: {e:?}"));
+        assert_eq!(loaded.as_bytes(), module_name.as_bytes());
+    }
+}

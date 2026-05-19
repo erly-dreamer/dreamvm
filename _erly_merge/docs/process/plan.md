@@ -34,51 +34,43 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Tool-builder wishlist sweep.** Pre-empts Wave 4 (Wave 4 moves
-to *Up next*). The `rizer-node` operator tool in `rizer-tools`
-hit a cluster of upstream gaps; wishlist at
-`rizer-tools/docs/tools/rizer-node/brainstorming/10-upstream-wishlist.md`.
-Each item resolves to one of resolved upstream / declined with
-shape / deferred with engineering reason; wishlist doc rewritten
-at the end. Session snapshot:
-`docs/process/wishlist-session-bootstrap.md`.
-
-Deliverables, in execution order:
-
-1. **ADR-0024** -- `with_node` as documented multi-family
-   adapter-sharing entry point on phase-9.5 `-live` wrappers
-   (UW-022). Paper-only; implementation rides Wave 4.
-2. **`OtpFixture::compile_and_load`** in `rizer-otp-harness`
-   (UW-020).
-3. **`with_adapter` doc pass** (UW-021).
-4. **`rizer-port-info` + `-live`** pair (UW-006 / UW-014).
-5. **`rizer-code` + `-live`** pair (UW-013 / UW-019). Reads +
-   purge mutations in one pair; speculative `*-control` sibling
-   framing collapsed for new work and removed in items 7-8.
-6. **`rizer-file` + `-live`** pair (UW-008). Verify
-   `rizer-eprof-live`'s file-read helper for extraction first.
-7. **`rizer-sys` + `-live`** scope-widening for `suspend` /
-   `resume` (UW-017).
-8. **`rizer-supervisor` + `-live`** scope-widening for
-   `restart_child` / `terminate_child` / `delete_child` (UW-018).
-9. **Wishlist doc rewrite** after 1-8 land.
-
-Order: 1-3 in parallel (paper + small additive), then 4-6 as
-parallel new-crate buildouts, then 7-8 sequentially (existing-
-crate edits), then 9. Active task graph in `TaskList` (#1-13).
+**Wave 4: `rizer-node` Mode B + Mode C.** Resumed from *Up next*
+after the tool-builder wishlist sweep landed. Heaviest single
+foundation-buildout piece. Concurrency question resolved by
+ADR 0023 (consumer-controlled deferred replies; rizer-node owns
+no executor). Buildout-time decisions still open per
+`docs/crates/rizer-node.md`: `Mailbox` overflow-policy semantics,
+pending-replies queue shape (start `Mutex<VecDeque>`),
+`spawn_defer_timeout` knob. The ADR-0024 implementation sweep
+(adding `with_node` constructors to all existing `-live` crates)
+rides this wave once `Rpc::with_node` lands.
 
 ## Last completed
 
-**Post-Wave-3 polish.** Three commits closed rewriter-buildout
-adjacencies: round-trip-through-OTP property test for
-rizer-erl-ast (7 `.beam` fixtures, no printer divergences);
-BranchMap completeness invariant property in rizer-erl-rewrite
-(independent counter walks the Module via the public API to lock
-in the M1 fix structurally); Uninstrument refuses bump-call
-collisions with a typed `RewriteError::BumpCallCollision`
-instead of fabricating an `Expr::Atom("ok")` placeholder. ADR
-0023 (consumer-controlled deferred replies for `SpawnHandler`)
-landed just before the polish commits.
+**Tool-builder wishlist sweep.** Eleven commits closed the
+upstream gaps the rizer-node operator tool in `rizer-tools` had
+collected. ADR-0024 ratifies `with_node` as the canonical
+multi-family adapter-sharing entry point on phase-9.5 `-live`
+wrappers (implementation gated on Wave 4). `OtpFixture::
+compile_and_load` lands in `rizer-otp-harness` (UW-020) with an
+internal retry that absorbs the fresh-connection NodeDown race.
+Three new ADR-0017 pairs ship: `rizer-port-info` + `-live`
+(UW-006 / UW-014), `rizer-code` + `-live` (UW-013 / UW-019, with
+the `code:module_status/0` bulk form and `code:get_path/0` /
+`code:get_mode/0` added during review-fix to remove a
+prohibited-deferral antipattern), `rizer-file` + `-live` (UW-008).
+Two existing pairs widen with destructive verbs (UW-017,
+UW-018): `rizer-sys` gains `suspend` / `resume`,
+`rizer-supervisor` gains `restart_child` / `terminate_child` /
+`delete_child`. The speculative `rizer-sys-control` /
+`rizer-supervisor-control` sibling-crate framing in the existing
+scope docs is collapsed -- mutations live alongside reads, with
+future tier-based crate feature flags as the path to read-only-
+by-construction if a consumer surfaces. The wishlist doc itself
+is rewritten with per-entry resolution and usage sketches.
+
+Follow-up items surfaced by the sweep are tracked in *Up next*
+below.
 
 
 ## Up next
@@ -105,17 +97,34 @@ AST-rewriter framework downstream of `rizer-erl-ast` with
 desugar / renumber / instrument / uninstrument passes; no
 dist-tier dependency.
 
-**Wave 4: Node participation.** `rizer-node` Mode B (hidden) +
-Mode C (visible with honest-stub global). Heaviest single
-foundation-buildout piece. Pre-empted from *Now* by the
-tool-builder wishlist sweep. Concurrency question resolved by
-ADR 0023 (consumer-controlled deferred replies; rizer-node owns
-no executor). Buildout-time decisions still open per
-`docs/crates/rizer-node.md`: `Mailbox` overflow-policy
-semantics, pending-replies queue shape (start `Mutex<VecDeque>`),
-`spawn_defer_timeout` knob. The ADR-0024 implementation sweep
-(adding `with_node` constructors to existing -live crates)
-rides Wave 4 once `Rpc::with_node` lands.
+**Wave 4: Node participation.** Now in *Now* (see above).
+
+**Wishlist-sweep follow-ups.** Surfaced during the sweep and
+parked behind the Wave 4 / Wave 5 buildout:
+
+- Realotp tests for the destructive verbs in `rizer-sys-live`
+  and `rizer-supervisor-live`. Unit-test coverage shipped; the
+  real-BEAM round trip didn't.
+- Chained-`compile_and_load` self-test in `rizer-otp-harness`.
+  Would have caught the fresh-connection NodeDown race in the
+  UW-020 commit rather than in the rizer-code review-fix.
+- `rizer-eprof-live` migration to depend on `rizer-file`.
+  Deletes the duplicate `file:read_file/1` decoder buried in
+  eprof-live's client.
+- `LocalCaller` construction alignment in
+  `OtpFixture::compile_and_load` (the helper uses the older
+  `try_from_raw` path; other `-live` crates use the newer
+  `try_from` per ADR 0022).
+- Anchor-backed safe-destructive-verb wrapper. The destructive
+  verbs (`suspend`, `terminate_child`, `purge`) have no
+  built-in dead-man's-switch -- if the caller dies the peer
+  stays in the half-mutated state. The `rizer-anchor`
+  linked-anchor pattern is the missing piece; candidate scope
+  on `rizer-anchor` or as a sibling crate.
+- `supervisor:start_child/2` -- the one un-shipped supervisor
+  mutating verb. Trigger: typed `ChildSpec` decoding earns its
+  place (a consumer profile that pattern-matches spec fields
+  rather than passing raw `Term`).
 
 **Wave 5: Live-coverage capstone.** `rizer-cover-live` composes
 all prior waves: existing `rizer-cover` codec plus `rizer-rpc`

@@ -201,6 +201,29 @@ design contract.
   indefinitely; async adapters are themselves adapter-tier
   work and obey the same separation.
 
+- **Anchor-backed safe-destructive-verb wrapper.** The
+  destructive verbs shipped in the wishlist sweep
+  (`sys:suspend/1` + paired `resume`,
+  `supervisor:terminate_child/2`, `code:purge/1`,
+  `code:soft_purge/1`) have no built-in dead-man's-switch -- if
+  the caller dies between the destructive call and its paired
+  recovery (e.g. `suspend` without a matching `resume`), the
+  peer is left in the half-mutated state. The `rizer-anchor`
+  linked-anchor pattern (peer-side anchor process linked to the
+  caller-side connection, fires `terminate-and-revert` on
+  disconnect) is the missing piece. Candidate scope: a
+  `rizer-anchor-mutate` (or similar) adapter that wraps a
+  destructive `-live` method with an anchored auto-revert
+  setup, surfacing the safe-destructive composition as a
+  first-class shape. **Trigger:** an incident-response or
+  rollout tool reaches for the destructive verbs in
+  production. Until then, the doc-comment caveat ("composers
+  add their own monitoring") is honest but real-incident
+  experience is the forcing function. Cross-references:
+  `rizer-anchor`'s scope doc, and the destructive-verb
+  doc-comments in `rizer-sys-live`, `rizer-supervisor-live`,
+  `rizer-code-live`.
+
 ### Application-tier candidates
 
 - **`rizer-rollout`** -- safe staged deployment orchestration.
@@ -424,12 +447,12 @@ when the crate actually lands. Scope docs at
 | `rizer-pg` + `-live`           | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair) |
 | `rizer-global` + `-live`       | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair) |
 | `rizer-net-kernel` + `-live`   | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair) |
-| `rizer-supervisor` + `-live`   | 4+5  | 9.5   | anticipated (widened scope, destructive verbs) |
+| `rizer-supervisor` + `-live`   | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair, widened with destructive verbs) |
 | `rizer-persistent-term` + `-live` | 4+5 | 9.5  | ready (v0.1, ADR 0017 pair) |
-| `rizer-sys` + `-live`          | 4+5  | 9.5   | anticipated (widened scope, destructive verbs) |
-| `rizer-port-info` + `-live`    | 4+5  | 9.5   | anticipated (wishlist sweep, ADR 0017 pair) |
-| `rizer-code` + `-live`         | 4+5  | 9.5   | anticipated (wishlist sweep, ADR 0017 pair) |
-| `rizer-file` + `-live`         | 4+5  | 9.5   | anticipated (wishlist sweep, ADR 0017 pair) |
+| `rizer-sys` + `-live`          | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair, widened with destructive verbs) |
+| `rizer-port-info` + `-live`    | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair) |
+| `rizer-code` + `-live`         | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair) |
+| `rizer-file` + `-live`         | 4+5  | 9.5   | ready (v0.1, ADR 0017 pair) |
 | `rizer-diagnostics`            | 2    | 10    | ready (v0.1) |
 | `rizer-callgraph`              | 5    | 10    | ready (v0.1) |
 | `rizer-xref`                   | 5    | 10    | ready (v0.1, modules-mode) |

@@ -51,9 +51,12 @@ the codec's public surface.
 - **`CodeLive::with_adapter(adapter, rpc, peer_info)`** -- generic over
   the adapter; the first-class entry point for TLS, bespoke adapters, and
   tests using `MockAdapter`.
-- **`CodeLive::with_node` (future, per ADR 0024)** -- will borrow an
-  existing `rizer-node` adapter for multi-family sharing. Not yet landed;
-  named here so scope-doc readers know where to look.
+- **`CodeLive::with_node(&Node)`** -- Node-bound identity, Node-owned
+  adapter. Multiple `-live` clients from different BIF families share one
+  dist connection through the Node; identity is real (peer-side
+  `process_info` sees a live pid, IO routing is honest). // requires
+  rizer-node; lands when first Node-hosted consumer materialises per
+  ADR 0022.
 
 ### Destructive verbs
 
