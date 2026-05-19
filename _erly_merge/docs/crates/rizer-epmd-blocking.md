@@ -135,12 +135,13 @@ matching `erl_epmd.erl:428-431`'s `Family` switch.
 ### One-shot transactions (`port_please`, `names`, `kill`)
 
 Each opens a fresh TCP connection, sends the request bytes,
-reads until the daemon closes the socket (or until the
-expected reply length is satisfied for `port_please`), feeds
-the bytes through the state machine, and returns the typed
-value. The daemon closes the socket after every reply
-*except* `ALIVE2_*_RESP`; the adapter relies on that to know
-the reply is complete for `NAMES_RESP` (no length prefix).
+reads the reply, feeds the bytes through the state machine, and
+returns the typed value. `port_please` and `names` read until the
+daemon closes the socket (EOF is the end-of-message marker;
+`NAMES_RESP` has no length prefix). `kill` reads exactly 2 bytes.
+The daemon closes the socket after every reply *except*
+`ALIVE2_*_RESP`; the adapter relies on that EOF signal for the
+EOF-reading entry points.
 
 `port_please` reads to EOF: the daemon closes the socket
 after emitting `PORT2_RESP`, so the closure is the natural
@@ -196,6 +197,9 @@ Other env vars OTP honours (`ERL_EPMD_DIST_HIGH`,
 `ERL_EPMD_DIST_LOW`) belong on `RegisterRequest`'s
 `highest_version` / `lowest_version` fields, not in
 `ConnectOptions`; they are not connect-time concerns.
+`ConnectOptions::from_env()` does not read those variables;
+callers set version fields directly on `RegisterRequest` via
+struct literal.
 
 The host argument to `port_please` / `names` / `kill` is
 resolved via `std::net::ToSocketAddrs` when
@@ -209,8 +213,10 @@ configured).
 ### `EpmdBlockingError`
 
 Wraps `rizer-epmd::EpmdError` for state-machine errors and
-adds I/O variants. No `panic!` on user input; no `unwrap`
-outside tests.
+adds I/O variants. No `panic!` on user input; no `unwrap` or
+`expect` in non-test code except for documented
+`EpmdRegistration` internal-state invariants (post-`into_inner`
+use, double-consume).
 
 ```text
 pub enum EpmdBlockingError {
@@ -412,14 +418,14 @@ crate does not pick these up.
 
 ## Test strategy
 
-- **Unit tests against an in-process test EPMD.** A small
-  `tests/test_epmd.rs` helper module spawns a `TcpListener`
-  in a thread, accepts one connection per test, reads the
-  request bytes and dispatches to canonical reply bytes
-  (committed in the test's source for the curious reader).
-  Tests cover every wire branch the entry points can drive.
-  The helper is *not* a re-implementation of EPMD; it is a
-  per-test scripted byte-emitter.
+- **Unit tests against an in-process test EPMD.**
+  `tests/unit.rs` provides `spawn_epmd_harness`, `spawn_epmd_emitter`,
+  and `spawn_register_harness` helpers that spawn a `TcpListener`
+  in a thread, accept one connection per test, read the request
+  bytes, and write canned reply bytes (committed inline for the
+  curious reader). Tests cover every wire branch the entry points
+  can drive. The helpers are *not* a re-implementation of EPMD;
+  they are per-test scripted byte-emitters.
 - **Per-error unit tests.** One test per `EpmdBlockingError`
   variant: `Resolve` (host = `"this.host.does.not.exist"`),
   `NoAddress` (V6-only host with `address_family: V4`),
