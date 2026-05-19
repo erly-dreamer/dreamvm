@@ -34,43 +34,36 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Wave 4: `rizer-node` Mode B + Mode C.** Resumed from *Up next*
-after the tool-builder wishlist sweep landed. Heaviest single
-foundation-buildout piece. Concurrency question resolved by
-ADR 0023 (consumer-controlled deferred replies; rizer-node owns
-no executor). Buildout-time decisions still open per
-`docs/crates/rizer-node.md`: `Mailbox` overflow-policy semantics,
-pending-replies queue shape (start `Mutex<VecDeque>`),
-`spawn_defer_timeout` knob. The ADR-0024 implementation sweep
-(adding `with_node` constructors to all existing `-live` crates)
-rides this wave once `Rpc::with_node` lands.
+**Wave 4: `rizer-node` Mode B + Mode C.** In progress. Chunk 1
+landed (type scaffold + identity allocation + named-process
+registry + `Node::for_test` exercising the composition); 14
+tests, gates green. Chunk 2 next: `Node::start` with TCP listener
+bind + EPMD registration via `rizer-epmd-blocking` +
+Mode B acceptor loop via `rizer-erldist-blocking`'s accept flow,
+emitting `PeerConnected` / `PeerDisconnected` /
+`InboundHandshakeFailed` `NodeEvent`s. Chunks 3-5 follow per task
+list: mailbox + send + link/monitor/exit; SPAWN_REQUEST + global
++ net_kernel + sys responders; real-OTP integration tests +
+status flip. ADR-0023 / ADR-0024 implementation sweeps ride this
+wave once `Rpc::with_node` lands.
 
 ## Last completed
 
-**Tool-builder wishlist sweep.** Eleven commits closed the
-upstream gaps the rizer-node operator tool in `rizer-tools` had
-collected. ADR-0024 ratifies `with_node` as the canonical
-multi-family adapter-sharing entry point on phase-9.5 `-live`
-wrappers (implementation gated on Wave 4). `OtpFixture::
-compile_and_load` lands in `rizer-otp-harness` (UW-020) with an
-internal retry that absorbs the fresh-connection NodeDown race.
-Three new ADR-0017 pairs ship: `rizer-port-info` + `-live`
-(UW-006 / UW-014), `rizer-code` + `-live` (UW-013 / UW-019, with
-the `code:module_status/0` bulk form and `code:get_path/0` /
-`code:get_mode/0` added during review-fix to remove a
-prohibited-deferral antipattern), `rizer-file` + `-live` (UW-008).
-Two existing pairs widen with destructive verbs (UW-017,
-UW-018): `rizer-sys` gains `suspend` / `resume`,
-`rizer-supervisor` gains `restart_child` / `terminate_child` /
-`delete_child`. The speculative `rizer-sys-control` /
-`rizer-supervisor-control` sibling-crate framing in the existing
-scope docs is collapsed -- mutations live alongside reads, with
-future tier-based crate feature flags as the path to read-only-
-by-construction if a consumer surfaces. The wishlist doc itself
-is rewritten with per-entry resolution and usage sketches.
-
-Follow-up items surfaced by the sweep are tracked in *Up next*
-below.
+**Wave 4 chunk 1: rizer-node scaffold.** Workspace entry +
+layer-7 layer_map registration. Type system for the full
+`rizer-node` public surface (`NodeConfig` with creation-validation,
+`NodeMode` / `GlobalStrategy` / `NetKernelStrategy`,
+`MailboxOverflowPolicy` / `MailboxOptions`, `NodeEvent` /
+`MailboxEvent`, `NodeError`, spawn types, gen_call envelope shell,
+system / global handler traits). `ProcessRegistry` pid + ref
+allocator with monotonic `(id, serial)` wrap semantics and 3-word
+ref counter. `NamedProcessRegistry` register / whereis /
+unregister / sorted-list. `Node::for_test` exercises the
+composition. Review-fix removed five fabricating stubs
+(`listen_addr`, `peers`, `shutdown`, `reply_handle`,
+`try_from_term`, `reply_spawn_request`) plus all temporal
+"chunk N" comments and corrected the scope-doc creation-validation
+annotation. 14 tests; gates green.
 
 
 ## Up next
