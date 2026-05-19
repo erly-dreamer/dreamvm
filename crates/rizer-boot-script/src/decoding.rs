@@ -160,15 +160,9 @@ fn decode_progress(elems: Vec<Term>) -> Result<Instruction, BootScriptError> {
             got: describe_term(&Term::Tuple(elems)),
         });
     }
-    let info = match elems.into_iter().nth(1).unwrap() {
-        Term::Atom(a) => a,
-        other => {
-            return Err(BootScriptError::InstructionShape {
-                tag: "progress",
-                got: describe_term(&other),
-            });
-        }
-    };
+    // `Info` in `{progress, Info}` is untyped in OTP's grammar --
+    // `init:get_status/0` types `ProvidedStatus` as `term()`.
+    let info = elems.into_iter().nth(1).unwrap();
     Ok(Instruction::Progress(info))
 }
 

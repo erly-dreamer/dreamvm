@@ -48,13 +48,15 @@ pub enum Instruction {
     /// can answer `code:all_loaded/0`-style queries.
     PreLoaded(Vec<Atom>),
 
-    /// `{progress, Info}` -- a milestone marker atom.
+    /// `{progress, Info}` -- a milestone marker.
     ///
-    /// `Info` is a status atom (`preloaded`, `kernel_load_completed`,
-    /// `modules_loaded`, `init_kernel_started`, `started`, ...).
-    /// `init` records the value so `init:get_status/0` can surface
-    /// boot progress.
-    Progress(Atom),
+    /// `Info` is an arbitrary term carried as-is; in practice OTP only
+    /// writes atoms (`preloaded`, `kernel_load_completed`,
+    /// `modules_loaded`, `init_kernel_started`, `started`, ...) but the
+    /// grammar imposes no restriction -- `init:get_status/0` types
+    /// `ProvidedStatus` as `term()`.  `init` records the value so
+    /// `init:get_status/0` can surface boot progress.
+    Progress(Term),
 
     /// `{path, [Paths]}` -- additions to the code-search path.
     ///

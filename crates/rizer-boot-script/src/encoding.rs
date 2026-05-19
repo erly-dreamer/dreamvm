@@ -50,9 +50,7 @@ pub fn encode_bytes(script: &BootScript) -> Vec<u8> {
 fn encode_instruction(inst: &Instruction) -> Term {
     match inst {
         Instruction::PreLoaded(mods) => Term::Tuple(vec![atom("preLoaded"), atom_list(mods)]),
-        Instruction::Progress(info) => {
-            Term::Tuple(vec![atom("progress"), Term::Atom(info.clone())])
-        }
+        Instruction::Progress(info) => Term::Tuple(vec![atom("progress"), info.clone()]),
         Instruction::Path(paths) => {
             let path_terms: Vec<Term> = paths.iter().map(|p| encode_string(p)).collect();
             Term::Tuple(vec![atom("path"), list_from(path_terms)])

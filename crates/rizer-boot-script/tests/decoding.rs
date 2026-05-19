@@ -95,7 +95,25 @@ fn decode_progress() {
 
     assert_eq!(
         script.instructions,
-        vec![Instruction::Progress(atom("preloaded"))]
+        vec![Instruction::Progress(Term::Atom(atom("preloaded")))]
+    );
+}
+
+/// OTP's `eval_script` does not restrict `{progress, Info}` to atoms --
+/// `ProvidedStatus` is typed as `term()` in `init:get_status/0`.
+/// A non-atom progress info must decode successfully, not yield
+/// `InstructionShape`.
+#[test]
+fn decode_progress_non_atom_info() {
+    let insts = vec![Term::Tuple(vec![
+        atom_term("progress"),
+        Term::SmallInteger(42),
+    ])];
+    let term = script_term("test", "1.0", insts);
+    let script = from_term(term).unwrap();
+    assert_eq!(
+        script.instructions,
+        vec![Instruction::Progress(Term::SmallInteger(42))]
     );
 }
 

@@ -94,7 +94,7 @@ fn to_term_preloaded() {
 
 #[test]
 fn to_term_progress() {
-    let script = script_with("t", "1", Instruction::Progress(atom("preloaded")));
+    let script = script_with("t", "1", Instruction::Progress(atom_term("preloaded")));
     let term = to_term(&script);
     let insts = extract_instructions(term);
 

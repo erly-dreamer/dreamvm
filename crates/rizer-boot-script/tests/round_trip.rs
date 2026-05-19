@@ -66,7 +66,7 @@ fn preloaded_empty_round_trip() {
 
 #[test]
 fn progress_round_trip() {
-    let s = script(vec![Instruction::Progress(atom("preloaded"))]);
+    let s = script(vec![Instruction::Progress(Term::Atom(atom("preloaded")))]);
     round_trip(&s);
 }
 
@@ -164,7 +164,7 @@ fn utf8_name_vsn_round_trip() {
 fn all_instructions_round_trip() {
     let s = script(vec![
         Instruction::PreLoaded(vec![atom("erlang")]),
-        Instruction::Progress(atom("preloaded")),
+        Instruction::Progress(Term::Atom(atom("preloaded"))),
         Instruction::Path(vec!["$ROOT/lib".to_string()]),
         Instruction::PrimLoad(vec![atom("kernel")]),
         Instruction::KernelLoadCompleted,

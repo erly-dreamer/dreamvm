@@ -104,7 +104,7 @@ fn arb_mfa() -> impl Strategy<Value = Mfa> {
 fn arb_instruction() -> impl Strategy<Value = Instruction> {
     prop_oneof![
         arb_atom_vec().prop_map(Instruction::PreLoaded),
-        arb_atom().prop_map(Instruction::Progress),
+        arb_term().prop_map(Instruction::Progress),
         arb_string_vec().prop_map(Instruction::Path),
         arb_atom_vec().prop_map(Instruction::PrimLoad),
         Just(Instruction::KernelLoadCompleted),

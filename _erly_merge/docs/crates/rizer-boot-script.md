@@ -89,12 +89,13 @@ pub enum Instruction {
     /// queries without re-walking the loader state.
     PreLoaded(Vec<Atom>),
 
-    /// `{progress, Info}` -- a milestone marker. `Info` is a
-    /// status atom (`preloaded`, `kernel_load_completed`,
-    /// `modules_loaded`, `init_kernel_started`, `started`, ...).
-    /// `init` records the value so `init:get_status/0` can
-    /// surface boot progress.
-    Progress(Atom),
+    /// `{progress, Info}` -- a milestone marker. `Info` is an
+    /// arbitrary term; in practice OTP only writes atoms
+    /// (`preloaded`, `kernel_load_completed`, `modules_loaded`,
+    /// `init_kernel_started`, `started`, ...) but the grammar
+    /// imposes no restriction -- `init:get_status/0` types
+    /// `ProvidedStatus` as `term()`.
+    Progress(Term),
 
     /// `{path, [Paths]}` -- additions to the code-search path.
     /// Each entry is a string (often containing `$ROOT` /
