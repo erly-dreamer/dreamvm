@@ -44,13 +44,14 @@ fn connect_to_fixture(fixture: &OtpFixture) -> InstrumentLive {
 /// Connect, call `allocations` with default options, assert at least one
 /// origin is returned (OTP 28 tags binaries by default so `not_enabled`
 /// should not fire). Call `carriers`, assert at least one carrier entry.
+///
+/// Was previously `#[ignore]`'d on the (incorrect) belief that
+/// `instrument:allocations` needs `+Mim true`. That flag was removed
+/// in OTP 21 along with the old instrument interface
+/// (`erts/doc/notes.md` OTP-14961); the modern interface needs no
+/// emu flag for the binary / driver / nif_internal origins this test
+/// asserts on. Verified standalone against the mise-pinned OTP 28.3.
 #[test]
-#[ignore = "instrument:allocations crashes with {badrpc,{'EXIT',{badarg,...}}} \
-            on the mise-pinned OTP 28 -- the BIF requires either +Mim true \
-            (instrument-aware allocators) or default-tagged binaries the test \
-            comment expects but doesn't actually get. Need to either pass \
-            +Mim true via OtpNodeSpec emu flags or change the assertion shape. \
-            Removing the gate needs OtpNodeSpec to support extra `erl` args."]
 fn allocations_and_carriers_default_options() {
     let fixture = match OtpFixture::start(&OtpNodeSpec::new("instrumentlivetest")) {
         Some(f) => f,
