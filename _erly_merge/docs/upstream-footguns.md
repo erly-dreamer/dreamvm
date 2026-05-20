@@ -519,6 +519,35 @@ lives in our code (or "N/A: documented only").
 
 ---
 
+## Distribution and connection lifecycle
+
+### Rapid reconnect under the same node name races net_kernel and gets torn down
+
+- **Audit:** does a client open a dist connection, do one RPC, drop it, and
+  immediately reconnect under the **same** local node name (e.g. a CLI that
+  derives its node name from a fixed seed, or a test that drives many
+  one-shot connections from one process so they share a PID-derived name)?
+- **What bit us:** the `rizer-explorer` realotp test walks ~14 connecting
+  verbs from a single test process. The CLI synthesises its local node name
+  as `rizer-explorer-<pid>@host`, so every in-process invocation reused the
+  same name. Measured against a healthy, well-aged peer: reconnecting under
+  one name failed ~25% per reconnect with "remote node disconnected during
+  the call", versus ~5% when each connection used a distinct name. The
+  handshake succeeds; the peer's net_kernel then tears the connection down,
+  because a fresh setup request arrives under a node name it still has in
+  its connection table (the prior nodedown has not been processed yet) and
+  the simultaneous-connection / already-pending resolution drops one side.
+  Distinct from the separate ~5% early-life / post-handshake transient that
+  affects even first connections.
+- **Mitigation:** N/A: documented only. Real per-process clients get a
+  fresh PID (hence a fresh name) per invocation and do not hit this; the
+  trap is specific to reusing one name across rapid reconnects. The
+  `rizer-explorer` test reproduces real per-process identity by giving each
+  connecting invocation a unique `--name`
+  (`crates/rizer-explorer/tests/realotp.rs`). If a long-running client ever
+  needs to reconnect under a stable name, space reconnects past the peer's
+  nodedown detection or expect to retry the teardown.
+
 ## Process and concurrency semantics
 
 ### `is_process_alive(Pid)` then `Pid ! Msg` is a TOCTOU stall trap
