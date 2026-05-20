@@ -134,6 +134,55 @@ pub fn erl_available() -> bool {
     }
 }
 
+/// Probes whether `elixirc` is on PATH. Prints a `mise install` hint
+/// when it is not.
+///
+/// Tests that compile Elixir source at runtime use this guard alongside
+/// [`epmd_available`] and [`erl_available`] to skip gracefully when the
+/// Elixir toolchain is absent.
+pub fn elixirc_available() -> bool {
+    match Command::new("elixirc").arg("--version").output() {
+        Ok(out) => out.status.success() || !out.stderr.is_empty() || !out.stdout.is_empty(),
+        Err(_) => {
+            eprintln!("hint: `elixirc` not found on PATH; install Elixir via `mise install`");
+            false
+        }
+    }
+}
+
+/// Return the `lib/elixir/ebin` directory for the `elixirc` binary
+/// currently on PATH, if it can be determined.
+///
+/// The path is needed to add `elixir_erl` and other Elixir OTP
+/// application modules to a peer node's code path via `-pa`. Returns
+/// `None` when `elixirc` is not on PATH or the ebin directory cannot
+/// be located relative to the binary.
+pub fn elixir_ebin_path() -> Option<String> {
+    // `elixirc` lives at <install>/bin/elixirc; the ebin is at
+    // <install>/lib/elixir/ebin relative to the bin's parent.
+    let output = Command::new("elixirc").arg("--version").output().ok()?;
+    // We don't parse the version output; instead we resolve the binary
+    // path via `which` and walk up the tree.
+    let which_out = Command::new("which").arg("elixirc").output().ok()?;
+    let path_str = String::from_utf8_lossy(&which_out.stdout)
+        .trim()
+        .to_string();
+    if path_str.is_empty() {
+        return None;
+    }
+    // path: <install>/bin/elixirc  -> <install>/lib/elixir/ebin
+    let bin_path = std::path::Path::new(&path_str);
+    let install = bin_path.parent()?.parent()?;
+    let ebin = install.join("lib").join("elixir").join("ebin");
+    if ebin.is_dir() {
+        // Consume `output` to silence unused-variable warning.
+        let _ = output;
+        Some(ebin.to_string_lossy().into_owned())
+    } else {
+        None
+    }
+}
+
 /// Ephemeral `epmd -daemon -port <port>` child. Killed via
 /// `epmd -kill` plus `Child::kill` on `Drop`.
 #[derive(Debug)]
@@ -209,6 +258,12 @@ pub struct OtpNodeSpec {
     /// enough; a longer value buys headroom. Typical stress-tolerant
     /// value: 300 (5 minutes).
     pub net_ticktime: Option<u32>,
+    /// Extra `-pa <path>` entries passed to `erl` at startup. Each
+    /// entry is added as a separate `-pa <path>` argument pair. Used
+    /// by tests that need third-party ebin directories on the peer's
+    /// code path at boot time (e.g. the Elixir ebin directory for
+    /// `elixir_erl` availability).
+    pub extra_pa: Vec<String>,
 }
 
 impl OtpNodeSpec {
@@ -221,6 +276,7 @@ impl OtpNodeSpec {
             eval: DEFAULT_EVAL.to_string(),
             readiness_timeout: DEFAULT_READINESS_TIMEOUT,
             net_ticktime: None,
+            extra_pa: Vec::new(),
         }
     }
 
@@ -250,6 +306,17 @@ impl OtpNodeSpec {
     /// scheduler starvation rather than real failure.
     pub fn net_ticktime(mut self, secs: u32) -> Self {
         self.net_ticktime = Some(secs);
+        self
+    }
+
+    /// Append an extra `-pa <path>` entry. Each call appends one path.
+    /// Paths are added to the peer's code path at boot time, before the
+    /// `-eval` expression runs. Callers typically use this to make a
+    /// third-party OTP application's ebin directory (e.g. the Elixir
+    /// `lib/elixir/ebin`) available so that callback modules loaded by
+    /// the `-eval` can call into that application.
+    pub fn extra_pa(mut self, path: impl Into<String>) -> Self {
+        self.extra_pa.push(path.into());
         self
     }
 }
@@ -312,6 +379,9 @@ impl OtpFixture {
             .arg(dist_port.to_string());
         if let Some(secs) = spec.net_ticktime {
             cmd.arg("-kernel").arg("net_ticktime").arg(secs.to_string());
+        }
+        for pa_path in &spec.extra_pa {
+            cmd.arg("-pa").arg(pa_path);
         }
         let erl_child = cmd.arg("-eval").arg(&spec.eval).spawn().ok()?;
         let node_guard = OtpNodeGuard { child: erl_child };

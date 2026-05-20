@@ -827,14 +827,227 @@ pub(crate) fn rpc_cover_uncover<A: rizer_erldist::Adapter>(
 }
 
 // ---------------------------------------------------------------------------
+// Elixir backend: peer-side debug_info conversion
+// ---------------------------------------------------------------------------
+
+/// RPC `elixir_erl:debug_info(erlang_v1, Module, Data, [])` on the peer.
+///
+/// `Data` is the `{elixir_v1, MetadataMap, Specs}` tuple extracted from the
+/// Dbgi chunk by `rizer-beam-format`. The peer must have `elixir_erl` on its
+/// code path (i.e. the `elixir` OTP application is loaded). Returns the
+/// Erlang abstract forms term on success.
+///
+/// Error mapping:
+/// - `{ok, Forms}` -> `Ok(Forms)`.
+/// - `{error, Reason}` | `{:error, Reason}` -> `InstrumentationFailed`.
+/// - `{badrpc, {'EXIT', {undef, _}}}` -> `InstrumentationFailed` with
+///   "elixir_erl backend not available on peer".
+/// - Other shapes -> `UnexpectedReply`.
+pub(crate) fn rpc_elixir_debug_info<A: rizer_erldist::Adapter>(
+    rpc: &mut Rpc,
+    adapter: &mut A,
+    module: &Atom,
+    elixir_data: Term,
+    timeout: Duration,
+) -> Result<Term, CoverLiveError> {
+    // elixir_erl:debug_info(erlang_v1, Module, Data, [])
+    let args = Term::List {
+        elements: vec![
+            Term::Atom(a("erlang_v1")),
+            Term::Atom(module.clone()),
+            elixir_data,
+            Term::Nil,
+        ],
+        tail: Box::new(Term::Nil),
+    };
+    let (pending_id, msg) = rpc.call(a("elixir_erl"), a("debug_info"), args);
+    adapter
+        .send(msg)
+        .map_err(|e| CoverLiveError::Adapter(e.to_string()))?;
+    let reply = drive_pending(adapter, rpc, pending_id, timeout, "elixir_erl:debug_info/4")?;
+
+    if let Term::Tuple(elems) = &reply
+        && elems.len() == 2
+    {
+        match (&elems[0], &elems[1]) {
+            (Term::Atom(ok), forms) if ok.as_str() == "ok" => return Ok(forms.clone()),
+            (Term::Atom(err), reason) if err.as_str() == "error" => {
+                return Err(CoverLiveError::InstrumentationFailed {
+                    module: module.clone(),
+                    reason: format!(
+                        "elixir_erl:debug_info/4 error: {:?}",
+                        rizer_etf::describe_term(reason)
+                    ),
+                });
+            }
+            // {badrpc, {'EXIT', {undef, _}}} -> elixir_erl not loaded on peer
+            (Term::Atom(badrpc), Term::Tuple(exit_elems))
+                if badrpc.as_str() == "badrpc"
+                    && exit_elems.len() == 2
+                    && matches!(&exit_elems[0], Term::Atom(a) if a.as_str() == "EXIT") =>
+            {
+                let is_undef = matches!(&exit_elems[1], Term::Tuple(reason_elems)
+                    if !reason_elems.is_empty()
+                        && matches!(&reason_elems[0], Term::Atom(a) if a.as_str() == "undef"));
+                if is_undef {
+                    return Err(CoverLiveError::InstrumentationFailed {
+                        module: module.clone(),
+                        reason: "elixir_erl backend not available on peer (not an Elixir node?)"
+                            .to_owned(),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    Err(CoverLiveError::UnexpectedReply {
+        context: "elixir_erl:debug_info/4",
+        term: rizer_etf::describe_term(&reply),
+    })
+}
+
+/// Instrument an Elixir-origin module:
+/// 1. Parse `original_beam` to extract `DebugInfo::Elixir { version, metadata, specs }`.
+/// 2. Reconstruct `Data = {version, metadata, specs}` tuple.
+/// 3. RPC `elixir_erl:debug_info(erlang_v1, Module, Data, [])` -> Erlang forms.
+/// 4. Follow the same `parse_forms` -> `Instrument` -> `print_module` pipeline
+///    as the Erlang path.
+pub(crate) fn instrument_module_elixir<A: rizer_erldist::Adapter>(
+    rpc: &mut Rpc,
+    adapter: &mut A,
+    module_atom: Atom,
+    original_beam: Vec<u8>,
+    mode: CoverageMode,
+    timeout: Duration,
+) -> Result<FormPatchModuleState, CoverLiveError> {
+    // Parse the BEAM and extract the Elixir Dbgi fields.
+    let parsed = rizer_beam_format::ParsedBeam::parse(&original_beam).map_err(|e| {
+        CoverLiveError::InstrumentationFailed {
+            module: module_atom.clone(),
+            reason: format!("beam parse error: {e}"),
+        }
+    })?;
+
+    let dbgi = parsed
+        .dbgi()
+        .ok_or_else(|| CoverLiveError::InstrumentationFailed {
+            module: module_atom.clone(),
+            reason: "Dbgi chunk absent".to_owned(),
+        })?
+        .map_err(|e| CoverLiveError::InstrumentationFailed {
+            module: module_atom.clone(),
+            reason: format!("Dbgi decode error: {e}"),
+        })?;
+
+    let (version, metadata, specs) = match dbgi {
+        rizer_beam_format::DebugInfo::Elixir {
+            version,
+            metadata,
+            specs,
+        } => (version, metadata, specs),
+        rizer_beam_format::DebugInfo::Erlang { .. } => {
+            // Caller should have taken the Erlang path; be defensive.
+            return Err(CoverLiveError::InstrumentationFailed {
+                module: module_atom.clone(),
+                reason: "instrument_module_elixir called on Erlang Dbgi; use instrument_module"
+                    .to_owned(),
+            });
+        }
+        rizer_beam_format::DebugInfo::Empty => {
+            return Err(CoverLiveError::InstrumentationFailed {
+                module: module_atom.clone(),
+                reason: "Dbgi chunk is empty (module compiled without debug_info)".to_owned(),
+            });
+        }
+        rizer_beam_format::DebugInfo::Encrypted { .. } => {
+            return Err(CoverLiveError::InstrumentationFailed {
+                module: module_atom.clone(),
+                reason: "Dbgi chunk is encrypted; cannot extract abstract code".to_owned(),
+            });
+        }
+        rizer_beam_format::DebugInfo::Other { backend, .. } => {
+            return Err(CoverLiveError::InstrumentationFailed {
+                module: module_atom.clone(),
+                reason: format!(
+                    "unknown debug info backend `{}`; Erlang or Elixir abstract code required",
+                    backend.as_str()
+                ),
+            });
+        }
+    };
+
+    // Reconstruct Data = {elixir_v1, MetadataMap, Specs} for the backend call.
+    let elixir_data = Term::Tuple(vec![Term::Atom(version), metadata, specs]);
+
+    // Peer-side conversion: elixir_erl:debug_info(erlang_v1, Module, Data, []).
+    let forms_term = rpc_elixir_debug_info(rpc, adapter, &module_atom, elixir_data, timeout)?;
+
+    // Parse the returned Erlang forms.
+    let erl_module: rizer_erl_ast::Module =
+        rizer_erl_ast::parse_forms(forms_term).map_err(|e| {
+            CoverLiveError::InstrumentationFailed {
+                module: module_atom.clone(),
+                reason: format!("parse_forms error on elixir_erl output: {e:?}"),
+            }
+        })?;
+
+    // Build and run the Instrument pass (same as Erlang path).
+    let (pass, site_table_ref) = build_instrument_pass(mode, module_atom.clone())?;
+    let instrumented = pass
+        .run(erl_module)
+        .map_err(|e| CoverLiveError::InstrumentationFailed {
+            module: module_atom.clone(),
+            reason: format!("Instrument pass error: {e:?}"),
+        })?;
+
+    drop(pass);
+
+    let site_table = Arc::try_unwrap(site_table_ref)
+        .map_err(|_| CoverLiveError::InstrumentationFailed {
+            module: module_atom.clone(),
+            reason: "site table Arc unexpectedly shared after pass".to_owned(),
+        })?
+        .into_inner()
+        .expect("Mutex not poisoned");
+
+    let num_sites = site_table.len() as u32;
+    let source = rizer_erl_ast::print_module(&instrumented);
+
+    Ok(FormPatchModuleState {
+        module: module_atom,
+        original_beam,
+        source,
+        num_sites,
+        site_table,
+    })
+}
+
+/// Peek at the Dbgi chunk of a `.beam` to determine whether it is Erlang-
+/// or Elixir-origin without fully parsing the forms. Used by
+/// `fp_instrument_modules` to route to the correct instrumentation path.
+fn dbgi_is_elixir(beam_bytes: &[u8]) -> bool {
+    let Ok(parsed) = rizer_beam_format::ParsedBeam::parse(beam_bytes) else {
+        return false;
+    };
+    let Some(Ok(dbgi)) = parsed.dbgi() else {
+        return false;
+    };
+    matches!(dbgi, rizer_beam_format::DebugInfo::Elixir { .. })
+}
+
+// ---------------------------------------------------------------------------
 // Session-level entry points (called from session.rs)
 // ---------------------------------------------------------------------------
 
 /// Instrument a list of modules on the peer using the form-patch path.
 ///
 /// For each module:
+///
 /// 1. `code:get_object_code/1` to capture the original `.beam`.
-/// 2. Parse and rewrite via the Instrument pass.
+/// 2. Parse and rewrite:
+///    - Erlang modules: parse locally and rewrite via the Instrument pass.
+///    - Elixir modules: RPC `elixir_erl:debug_info(erlang_v1, ...)` on the
+///      peer to obtain Erlang forms, then follow the same Instrument pass.
 /// 3. `rizer_companion:cover_instrument/3` to compile + load on the peer.
 ///
 /// Returns one `FormPatchModuleState` per successfully instrumented module.
@@ -854,7 +1067,12 @@ pub(crate) fn fp_instrument_modules<A: rizer_erldist::Adapter>(
         let original_beam = rpc_get_object_code(rpc, adapter, module, timeout)?;
 
         // Steps 2-5: parse, rewrite, print.
-        let state = instrument_module(module.clone(), original_beam, mode)?;
+        // Route to the Elixir path when the Dbgi chunk uses the elixir_erl backend.
+        let state = if dbgi_is_elixir(&original_beam) {
+            instrument_module_elixir(rpc, adapter, module.clone(), original_beam, mode, timeout)?
+        } else {
+            instrument_module(module.clone(), original_beam, mode)?
+        };
 
         // Step 6: companion compile + load.
         rpc_cover_instrument(
@@ -1306,7 +1524,10 @@ mod tests {
     #[test]
     fn line_counters_mode_on_form_patch_builds_pass() {
         let result = build_instrument_pass(CoverageMode::LineCounters, atom("m"));
-        assert!(result.is_ok(), "LineCounters mode on FormPatch must succeed");
+        assert!(
+            result.is_ok(),
+            "LineCounters mode on FormPatch must succeed"
+        );
     }
 
     // ---- map_line_snapshot ----

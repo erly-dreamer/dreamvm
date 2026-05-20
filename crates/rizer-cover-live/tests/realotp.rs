@@ -37,7 +37,10 @@ use rizer_cover_live::{
 };
 use rizer_erldist_blocking::DistConnection;
 use rizer_etf::Term;
-use rizer_otp_harness::{OtpFixture, OtpNodeSpec, epmd_available, erl_available, try_with_retry};
+use rizer_otp_harness::{
+    OtpFixture, OtpNodeSpec, elixir_ebin_path, elixirc_available, epmd_available, erl_available,
+    try_with_retry,
+};
 use rizer_rpc::{LocalCaller, Rpc, Status};
 use rizer_symbols::Atom;
 
@@ -798,6 +801,362 @@ fn fp_line_counters_mode_snapshot_has_line_hits() {
             }
 
             session.end(TIMEOUT).map_err(|e| format!("end: {e:?}"))?;
+            Ok(())
+        },
+    );
+    result.expect("all retry attempts failed");
+}
+
+// ---------------------------------------------------------------------------
+// Elixir form-patch scenarios (chunk B c3a)
+//
+// The `elixir_erl` OTP application must be on the peer's code path. The
+// peer is booted with `-pa <elixir_ebin>` so `elixir_erl:debug_info/4`
+// is available. The Elixir module is compiled at test time via `elixirc`
+// and loaded via the standard code path + load_file mechanism.
+//
+// Self-skip conditions (NOT #[ignore]):
+// - `epmd` not on PATH
+// - `erl` not on PATH
+// - `elixirc` not on PATH (Elixir toolchain absent)
+// - `elixir_ebin_path()` cannot locate the Elixir ebin dir
+// ---------------------------------------------------------------------------
+
+/// Small Elixir module used for form-patch coverage tests.
+///
+/// Three distinct executable lines (2-4):
+///   line 2: `def add(a, b), do: a + b`
+///   line 3: `def multiply(a, b), do: a * b`
+///   line 4: `def square(x), do: multiply(x, x)`
+const ELIXIR_CALC_SRC: &str = concat!(
+    "defmodule ElixirCalc do\n",
+    "  def add(a, b), do: a + b\n",
+    "  def multiply(a, b), do: a * b\n",
+    "  def square(x), do: multiply(x, x)\n",
+    "end\n"
+);
+
+/// Compile `ELIXIR_CALC_SRC` with `elixirc` into `tmpdir`.
+/// Returns `Err` if `elixirc` is unavailable or fails.
+fn prepare_elixir_calc(tmpdir: &str) -> Result<(), String> {
+    use std::fs;
+    use std::process::Command;
+
+    fs::create_dir_all(tmpdir).map_err(|e| format!("mkdir {tmpdir}: {e}"))?;
+
+    let src = format!("{tmpdir}/elixir_calc.ex");
+    fs::write(&src, ELIXIR_CALC_SRC).map_err(|e| format!("write {src}: {e}"))?;
+
+    let status = Command::new("elixirc")
+        .env("ELIXIR_ERL_OPTIONS", "+fnu")
+        .args(["-o", tmpdir, &src])
+        .status()
+        .map_err(|e| format!("elixirc spawn: {e}"))?;
+    if !status.success() {
+        return Err(format!("elixirc failed: exit code {status}"));
+    }
+
+    // elixirc produces `Elixir.ElixirCalc.beam`
+    let beam = format!("{tmpdir}/Elixir.ElixirCalc.beam");
+    if !std::path::Path::new(&beam).exists() {
+        return Err(format!("elixirc output not found at {beam}"));
+    }
+    Ok(())
+}
+
+/// Boot a peer node with the Elixir ebin directory on its code path,
+/// pre-loading the given Elixir module (e.g. `'Elixir.ElixirCalc'`).
+fn start_elixir_node(
+    name: &str,
+    tmpdir: &str,
+    elixir_ebin: &str,
+    module_atom: &str,
+) -> Option<OtpFixture> {
+    let eval = format!(
+        "true = code:add_path(\"{tmpdir}\"), \
+         {{module, '{module_atom}'}} = code:load_file('{module_atom}'), \
+         timer:sleep(infinity)."
+    );
+    OtpFixture::start(
+        &OtpNodeSpec::new(name)
+            .extra_pa(elixir_ebin)
+            .eval(eval)
+            .readiness_timeout(Duration::from_secs(20)),
+    )
+}
+
+/// Drive `ElixirCalc.add/2` exactly `n` times.
+fn drive_elixir_calc(rpc: &mut Rpc, conn: &mut DistConnection, n: u32) -> Result<(), String> {
+    for _ in 0..n {
+        let args = Term::List {
+            elements: vec![Term::Integer(3), Term::Integer(4)],
+            tail: Box::new(Term::Nil),
+        };
+        let (pending_id, msg) = rpc.call(a("Elixir.ElixirCalc"), a("add"), args);
+        conn.send(msg).map_err(|e| format!("send: {e}"))?;
+        recv_reply(rpc, conn, pending_id)?;
+    }
+    Ok(())
+}
+
+/// Elixir form-patch Line mode:
+/// - Boot peer with Elixir ebin on code path.
+/// - Load `Elixir.ElixirCalc` (compiled from `ELIXIR_CALC_SRC`).
+/// - `CoverSession::begin` with `FormPatch + Line + RequireAnchor`.
+///   The Elixir Dbgi branch: `elixir_erl:debug_info(erlang_v1, ...)` -> forms.
+/// - Drive 3 calls to `ElixirCalc.add/2`.
+/// - Snapshot: assert non-empty line coverage with at least one hit.
+#[test]
+fn fp_elixir_line_mode_snapshot_has_line_hits() {
+    if !epmd_available() || !erl_available() || !elixirc_available() {
+        return;
+    }
+    let elixir_ebin = match elixir_ebin_path() {
+        Some(p) => p,
+        None => return,
+    };
+    let tmpdir = "/tmp/rizer_cov_elixir_line1";
+    if prepare_elixir_calc(tmpdir).is_err() {
+        return;
+    }
+    let result: Result<(), String> = try_with_retry(
+        3,
+        Duration::from_secs(2),
+        |_e: &String| true,
+        || {
+            let fixture = match start_elixir_node(
+                "coverlive_elixir_line1",
+                tmpdir,
+                &elixir_ebin,
+                "Elixir.ElixirCalc",
+            ) {
+                Some(f) => f,
+                None => return Ok(()),
+            };
+
+            let (mut sess_conn, sess_lc) = connect(&fixture, "coverlive_elixir_line1_sess")?;
+            let mut sess_rpc = Rpc::new(sess_lc, false);
+
+            let (mut aux_conn, aux_lc) = connect(&fixture, "coverlive_elixir_line1_aux")?;
+            let mut aux_rpc = Rpc::new(aux_lc, false);
+
+            let config = CoverConfig {
+                path: CoverPath::FormPatch,
+                mode: CoverageMode::Line,
+                anchor_policy: AnchorPolicy::RequireAnchor,
+                module_filter: ModuleFilter::Include(vec![a("Elixir.ElixirCalc")]),
+                companion_required_for_form_patch: true,
+            };
+
+            // begin: elixir_erl:debug_info -> forms -> Instrument -> cover_instrument
+            let mut session = CoverSession::begin(&mut sess_rpc, &mut sess_conn, config, TIMEOUT)
+                .map_err(|e| format!("begin: {e:?}"))?;
+
+            // Drive 3 calls to add/2.
+            drive_elixir_calc(&mut aux_rpc, &mut aux_conn, 3)?;
+
+            let snap = session
+                .snapshot(TIMEOUT)
+                .map_err(|e| format!("snapshot: {e:?}"))?;
+
+            let cov_mod = snap
+                .modules
+                .iter()
+                .find(|m| m.module.as_str() == "Elixir.ElixirCalc")
+                .ok_or("Elixir.ElixirCalc not in snapshot")?;
+
+            let has_line_hits = cov_mod
+                .functions
+                .iter()
+                .any(|fc| fc.line_coverage.iter().any(|lc| lc.hit));
+            if !has_line_hits {
+                return Err(format!(
+                    "expected line hits after 3 calls; cov_mod: {cov_mod:?}"
+                ));
+            }
+
+            session.end(TIMEOUT).map_err(|e| format!("end: {e:?}"))?;
+            Ok(())
+        },
+    );
+    result.expect("all retry attempts failed");
+}
+
+/// Elixir form-patch LineCounters mode:
+/// - Same setup as `fp_elixir_line_mode_snapshot_has_line_hits`.
+/// - Assert at least one line has `call_count > 0`.
+#[test]
+fn fp_elixir_line_counters_mode_snapshot_has_call_counts() {
+    if !epmd_available() || !erl_available() || !elixirc_available() {
+        return;
+    }
+    let elixir_ebin = match elixir_ebin_path() {
+        Some(p) => p,
+        None => return,
+    };
+    let tmpdir = "/tmp/rizer_cov_elixir_lc1";
+    if prepare_elixir_calc(tmpdir).is_err() {
+        return;
+    }
+    let result: Result<(), String> = try_with_retry(
+        3,
+        Duration::from_secs(2),
+        |_e: &String| true,
+        || {
+            let fixture = match start_elixir_node(
+                "coverlive_elixir_lc1",
+                tmpdir,
+                &elixir_ebin,
+                "Elixir.ElixirCalc",
+            ) {
+                Some(f) => f,
+                None => return Ok(()),
+            };
+
+            let (mut sess_conn, sess_lc) = connect(&fixture, "coverlive_elixir_lc1_sess")?;
+            let mut sess_rpc = Rpc::new(sess_lc, false);
+
+            let (mut aux_conn, aux_lc) = connect(&fixture, "coverlive_elixir_lc1_aux")?;
+            let mut aux_rpc = Rpc::new(aux_lc, false);
+
+            let config = CoverConfig {
+                path: CoverPath::FormPatch,
+                mode: CoverageMode::LineCounters,
+                anchor_policy: AnchorPolicy::RequireAnchor,
+                module_filter: ModuleFilter::Include(vec![a("Elixir.ElixirCalc")]),
+                companion_required_for_form_patch: true,
+            };
+
+            let mut session = CoverSession::begin(&mut sess_rpc, &mut sess_conn, config, TIMEOUT)
+                .map_err(|e| format!("begin: {e:?}"))?;
+
+            // Drive 4 calls so call_count is unambiguously > 0.
+            drive_elixir_calc(&mut aux_rpc, &mut aux_conn, 4)?;
+
+            let snap = session
+                .snapshot(TIMEOUT)
+                .map_err(|e| format!("snapshot: {e:?}"))?;
+
+            let cov_mod = snap
+                .modules
+                .iter()
+                .find(|m| m.module.as_str() == "Elixir.ElixirCalc")
+                .ok_or("Elixir.ElixirCalc not in snapshot")?;
+
+            let all_lines: Vec<_> = cov_mod
+                .functions
+                .iter()
+                .flat_map(|fc| fc.line_coverage.iter())
+                .collect();
+
+            let has_nonzero_count = all_lines
+                .iter()
+                .any(|lc| matches!(lc.call_count, Some(n) if n > 0));
+            if !has_nonzero_count {
+                return Err(format!(
+                    "expected at least one line with call_count > 0; all_lines: {all_lines:?}"
+                ));
+            }
+
+            session.end(TIMEOUT).map_err(|e| format!("end: {e:?}"))?;
+            Ok(())
+        },
+    );
+    result.expect("all retry attempts failed");
+}
+
+/// Elixir form-patch: reset clears counters; post-reset drive accumulates
+/// fresh hits. Validates the reset path on the Elixir branch end-to-end.
+#[test]
+fn fp_elixir_line_mode_reset_clears_and_reaccumulates() {
+    if !epmd_available() || !erl_available() || !elixirc_available() {
+        return;
+    }
+    let elixir_ebin = match elixir_ebin_path() {
+        Some(p) => p,
+        None => return,
+    };
+    let tmpdir = "/tmp/rizer_cov_elixir_rst1";
+    if prepare_elixir_calc(tmpdir).is_err() {
+        return;
+    }
+    let result: Result<(), String> = try_with_retry(
+        3,
+        Duration::from_secs(2),
+        |_e: &String| true,
+        || {
+            let fixture = match start_elixir_node(
+                "coverlive_elixir_rst1",
+                tmpdir,
+                &elixir_ebin,
+                "Elixir.ElixirCalc",
+            ) {
+                Some(f) => f,
+                None => return Ok(()),
+            };
+
+            let (mut sess_conn, sess_lc) = connect(&fixture, "coverlive_elixir_rst1_sess")?;
+            let mut sess_rpc = Rpc::new(sess_lc, false);
+
+            let (mut aux_conn, aux_lc) = connect(&fixture, "coverlive_elixir_rst1_aux")?;
+            let mut aux_rpc = Rpc::new(aux_lc, false);
+
+            let config = CoverConfig {
+                path: CoverPath::FormPatch,
+                mode: CoverageMode::Line,
+                anchor_policy: AnchorPolicy::RequireAnchor,
+                module_filter: ModuleFilter::Include(vec![a("Elixir.ElixirCalc")]),
+                companion_required_for_form_patch: true,
+            };
+
+            let mut session = CoverSession::begin(&mut sess_rpc, &mut sess_conn, config, TIMEOUT)
+                .map_err(|e| format!("begin: {e:?}"))?;
+
+            // Drive 3 calls, snapshot, expect hits.
+            drive_elixir_calc(&mut aux_rpc, &mut aux_conn, 3)?;
+
+            let snap1 = session
+                .snapshot(TIMEOUT)
+                .map_err(|e| format!("snapshot1: {e:?}"))?;
+            let has_hits1 = snap1.modules.iter().any(|mc| {
+                mc.functions
+                    .iter()
+                    .any(|fc| fc.line_coverage.iter().any(|lc| lc.hit))
+            });
+            if !has_hits1 {
+                return Err(format!("expected hits after 3 calls; snap1: {snap1:?}"));
+            }
+
+            // Reset -> expect zero hits.
+            session
+                .reset(TIMEOUT)
+                .map_err(|e| format!("reset: {e:?}"))?;
+
+            let snap2 = session
+                .snapshot(TIMEOUT)
+                .map_err(|e| format!("snapshot2 after reset: {e:?}"))?;
+            let has_hits2 = snap2.modules.iter().any(|mc| {
+                mc.functions
+                    .iter()
+                    .any(|fc| fc.line_coverage.iter().any(|lc| lc.hit))
+            });
+            if has_hits2 {
+                return Err("expected zero hits after reset".to_owned());
+            }
+
+            // Drive 2 more calls, end, expect hits again.
+            drive_elixir_calc(&mut aux_rpc, &mut aux_conn, 2)?;
+
+            let final_snap = session.end(TIMEOUT).map_err(|e| format!("end: {e:?}"))?;
+            let has_final_hits = final_snap.modules.iter().any(|mc| {
+                mc.functions
+                    .iter()
+                    .any(|fc| fc.line_coverage.iter().any(|lc| lc.hit))
+            });
+            if !has_final_hits {
+                return Err("expected hits in final snapshot after 2 post-reset calls".to_owned());
+            }
+
             Ok(())
         },
     );
