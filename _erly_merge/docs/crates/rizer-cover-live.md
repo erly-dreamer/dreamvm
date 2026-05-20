@@ -466,17 +466,22 @@ Asymmetric depth is by design, not a flaw.
   silently broken because Elixir's compiler invokes the Erlang
   compiler in a path that skips the `sys_coverage` pass --
   modules carry no `executable_line` instructions for the JIT
-  to instrument. The form-patch path covers Elixir line coverage:
-  it converts the module's `:elixir_erl` debug-info to Erlang
-  abstract forms via the peer-side `elixir_erl:debug_info(erlang_v1,
-  ...)` backend callback, then instruments and recompiles like any
-  Erlang module. Use **explicit `CoverPath::FormPatch`** for Elixir
-  line coverage; `Auto` does not yet auto-detect Elixir (see the
-  deferred per-module-fallback note above). Elixir branch coverage
-  tier-A (real per-arm labels + source lines) lands in Phase 3.
-  Verified finding: Elixir's `erlang_v1` abstract forms already
-  carry `.ex` source lines, so tier-A requires no join layer --
-  Phase 3 validates this via realotp.
+  to instrument. The form-patch path covers Elixir line coverage
+  and branch coverage: it converts the module's `:elixir_erl`
+  debug-info to Erlang abstract forms via the peer-side
+  `elixir_erl:debug_info(erlang_v1, ...)` backend callback, then
+  instruments and recompiles like any Erlang module. Use **explicit
+  `CoverPath::FormPatch`** for Elixir line or branch coverage;
+  `Auto` does not yet auto-detect Elixir (see the deferred
+  per-module-fallback note above). Elixir branch coverage
+  tier-A is validated: `node_line` carries the original `.ex`
+  source line (the `erlang_v1` forms carry source lines, so no
+  join layer is needed). Compiler-synthesized arms -- the arms
+  produced when an Elixir `if` or `cond` lowers to a `case` --
+  carry `{generated,true}` in their clause anno; these are counted
+  and flagged via `BranchCoverage.generated`. A downstream reporter
+  (`rizer-cover-report`) can suppress or separately bucket them;
+  the coverage crate's job is to surface the raw data faithfully.
 - **Gleam.** Gleam emits Erlang source which goes through the
   standard Erlang compile path. Native + form-patch both work
   in principle; reverse-mapping for branch labels back to

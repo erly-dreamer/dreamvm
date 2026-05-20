@@ -1402,3 +1402,314 @@ fn fp_branch_mode_snapshot_has_real_labels_and_node_lines() {
     );
     result.expect("all retry attempts failed");
 }
+
+// ---------------------------------------------------------------------------
+// Elixir form-patch branch mode
+// ---------------------------------------------------------------------------
+//
+// Validates that Elixir branch coverage works through the form-patch path.
+// Elixir's `erlang_v1` debug info carries the original `.ex` source lines on
+// branch nodes, so no join layer is needed.
+//
+// Key observations (confirmed via probe against OTP 28 / Elixir 1.19.4):
+//
+//   - A hand-written `case` in Elixir source produces clause annos WITHOUT the
+//     `{generated, true}` flag -> `BranchCoverage.generated == false`.
+//
+//   - An `if` in Elixir source lowers to a `case` node whose BOTH arms carry
+//     `[{generated,true},{location,L}]` in their clause annos ->
+//     `BranchCoverage.generated == true` on every `if` arm.
+//     The `false` arm is emitted first (index 0); the `true` arm is index 1.
+//
+//   - The `case` node anno for an `if`-lowered case is a bare integer (no
+//     column), so `node_line` is the line of the `if` keyword in the `.ex`
+//     source.
+//
+// Policy: branch mode COUNTS synthetic (`generated == true`) arms and flags
+// them via `BranchCoverage.generated`. Suppression is left to a downstream
+// reporter (`rizer-cover-report`).
+
+/// Elixir form-patch Branch mode:
+/// - Boot peer with Elixir ebin on code path.
+/// - Load `Elixir.ElixirBranchy` (compiled from `ELIXIR_BRANCHY_SRC`).
+/// - `CoverSession::begin` with `FormPatch + Branch + RequireAnchor`.
+/// - Drive all arms of `classify/1` (3 hand-written case arms) and both arms
+///   of `check/1` (2 compiler-synthesized `if`-lowered arms).
+/// - Assert `BranchCoverage` entries:
+///   - `classify/1`: `case` at `.ex` line 3, 3 arms, `branch_kind=Case`,
+///     `generated=false`, all hit.
+///   - `check/1`: `case` at `.ex` line 11 (`if` keyword line), 2 arms,
+///     `branch_kind=Case`, `generated=true`, all hit.
+///
+/// `ELIXIR_BRANCHY_SRC` source with line numbers:
+///   line  1: `defmodule ElixirBranchy do`
+///   line  2: `  def classify(x) do`
+///   line  3: `    case x do`
+///   line  4: `      :pos -> :positive`
+///   line  5: `      :neg -> :negative`
+///   line  6: `      _ -> :other`
+///   line  7: `    end`
+///   line  8: `  end`
+///   line  9: (blank)
+///   line 10: `  def check(x) do`
+///   line 11: `    if x > 0 do`
+///   line 12: `      :positive`
+///   line 13: `    else`
+///   line 14: `      :nonpositive`
+///   line 15: `    end`
+///   line 16: `  end`
+///   line 17: `end`
+const ELIXIR_BRANCHY_SRC: &str = concat!(
+    "defmodule ElixirBranchy do\n",
+    "  def classify(x) do\n",
+    "    case x do\n",
+    "      :pos -> :positive\n",
+    "      :neg -> :negative\n",
+    "      _ -> :other\n",
+    "    end\n",
+    "  end\n",
+    "\n",
+    "  def check(x) do\n",
+    "    if x > 0 do\n",
+    "      :positive\n",
+    "    else\n",
+    "      :nonpositive\n",
+    "    end\n",
+    "  end\n",
+    "end\n",
+);
+
+/// Compile `ELIXIR_BRANCHY_SRC` with `elixirc` into `tmpdir`.
+fn prepare_elixir_branchy(tmpdir: &str) -> Result<(), String> {
+    use std::fs;
+    use std::process::Command;
+
+    fs::create_dir_all(tmpdir).map_err(|e| format!("mkdir {tmpdir}: {e}"))?;
+
+    let src = format!("{tmpdir}/elixir_branchy.ex");
+    fs::write(&src, ELIXIR_BRANCHY_SRC).map_err(|e| format!("write {src}: {e}"))?;
+
+    let status = Command::new("elixirc")
+        .env("ELIXIR_ERL_OPTIONS", "+fnu")
+        .args(["-o", tmpdir, &src])
+        .status()
+        .map_err(|e| format!("elixirc spawn: {e}"))?;
+    if !status.success() {
+        return Err(format!("elixirc failed: exit code {status}"));
+    }
+
+    let beam = format!("{tmpdir}/Elixir.ElixirBranchy.beam");
+    if !std::path::Path::new(&beam).exists() {
+        return Err(format!("elixirc output not found at {beam}"));
+    }
+    Ok(())
+}
+
+#[test]
+fn fp_elixir_branch_mode_generated_flag_and_node_lines() {
+    if !epmd_available() || !erl_available() || !elixirc_available() {
+        return;
+    }
+    let elixir_ebin = match elixir_ebin_path() {
+        Some(p) => p,
+        None => return,
+    };
+    let tmpdir = "/tmp/rizer_cov_elixir_br1";
+    if prepare_elixir_branchy(tmpdir).is_err() {
+        return;
+    }
+    let result: Result<(), String> = try_with_retry(
+        3,
+        Duration::from_secs(2),
+        |_e: &String| true,
+        || {
+            let fixture = match start_elixir_node(
+                "coverlive_elixir_br1",
+                tmpdir,
+                &elixir_ebin,
+                "Elixir.ElixirBranchy",
+            ) {
+                Some(f) => f,
+                None => return Ok(()),
+            };
+
+            let (mut sess_conn, sess_lc) = connect(&fixture, "coverlive_elixir_br1_sess")?;
+            let mut sess_rpc = Rpc::new(sess_lc, false);
+
+            let (mut aux_conn, aux_lc) = connect(&fixture, "coverlive_elixir_br1_aux")?;
+            let mut aux_rpc = Rpc::new(aux_lc, false);
+
+            let config = CoverConfig {
+                path: CoverPath::FormPatch,
+                mode: CoverageMode::Branch,
+                anchor_policy: AnchorPolicy::RequireAnchor,
+                module_filter: ModuleFilter::Include(vec![a("Elixir.ElixirBranchy")]),
+                companion_required_for_form_patch: true,
+            };
+
+            let mut session = CoverSession::begin(&mut sess_rpc, &mut sess_conn, config, TIMEOUT)
+                .map_err(|e| format!("begin: {e:?}"))?;
+
+            // Drive all 3 arms of classify/1.
+            // arm 0: :pos, arm 1: :neg, arm 2: wildcard (anything else).
+            for atom in &["pos", "neg", "other_val"] {
+                let args = Term::List {
+                    elements: vec![Term::Atom(a(atom))],
+                    tail: Box::new(Term::Nil),
+                };
+                let (pending_id, msg) =
+                    aux_rpc.call(a("Elixir.ElixirBranchy"), a("classify"), args);
+                aux_conn
+                    .send(msg)
+                    .map_err(|e| format!("send classify({atom}): {e}"))?;
+                recv_reply(&mut aux_rpc, &mut aux_conn, pending_id)?;
+            }
+
+            // Drive both arms of check/1.
+            // Elixir if: false arm is index 0, true arm is index 1.
+            // check(1): 1>0 == true -> true arm (index 1).
+            // check(-1): -1>0 == false -> false arm (index 0).
+            for n in &[1i32, -1i32] {
+                let args = Term::List {
+                    elements: vec![Term::Integer(*n)],
+                    tail: Box::new(Term::Nil),
+                };
+                let (pending_id, msg) = aux_rpc.call(a("Elixir.ElixirBranchy"), a("check"), args);
+                aux_conn
+                    .send(msg)
+                    .map_err(|e| format!("send check({n}): {e}"))?;
+                recv_reply(&mut aux_rpc, &mut aux_conn, pending_id)?;
+            }
+
+            let snap = session
+                .snapshot(TIMEOUT)
+                .map_err(|e| format!("snapshot: {e:?}"))?;
+
+            let cov_mod = snap
+                .modules
+                .iter()
+                .find(|m| m.module.as_str() == "Elixir.ElixirBranchy")
+                .ok_or("Elixir.ElixirBranchy not in snapshot")?;
+
+            // ----------------------------------------------------------------
+            // classify/1: 3-arm hand-written case, node_line=3, generated=false
+            // ----------------------------------------------------------------
+            let classify_fn = cov_mod
+                .functions
+                .iter()
+                .find(|fc| fc.function.as_str() == "classify" && fc.arity == 1)
+                .ok_or("classify/1 not in snapshot")?;
+
+            let mut classify_branches: Vec<_> = classify_fn.branch_coverage.iter().collect();
+
+            if classify_branches.len() != 3 {
+                return Err(format!(
+                    "classify/1: expected 3 branch entries, got {}; cov_mod: {cov_mod:?}",
+                    classify_branches.len()
+                ));
+            }
+
+            classify_branches.sort_by_key(|bc| match bc.label {
+                BranchLabel::Clause { index, .. } => index,
+            });
+
+            for (i, bc) in classify_branches.iter().enumerate() {
+                // `case` keyword is on line 3.
+                if bc.node_line != 3 {
+                    return Err(format!(
+                        "classify/1 arm {i}: expected node_line=3, got {}; entry: {bc:?}",
+                        bc.node_line
+                    ));
+                }
+                if bc.branch_kind != BranchKind::Case {
+                    return Err(format!(
+                        "classify/1 arm {i}: expected BranchKind::Case, got {:?}; entry: {bc:?}",
+                        bc.branch_kind
+                    ));
+                }
+                // Hand-written case arms carry no `{generated,true}` in their
+                // clause anno -> generated must be false.
+                if bc.generated {
+                    return Err(format!(
+                        "classify/1 arm {i}: expected generated=false; entry: {bc:?}"
+                    ));
+                }
+                if !bc.hit {
+                    return Err(format!(
+                        "classify/1 arm {i}: expected hit=true; entry: {bc:?}"
+                    ));
+                }
+                match bc.label {
+                    BranchLabel::Clause { index, total } => {
+                        if index != i as u32 || total != 3 {
+                            return Err(format!(
+                                "classify/1 arm {i}: expected Clause{{{i},3}}, got Clause{{{index},{total}}}"
+                            ));
+                        }
+                    }
+                }
+            }
+
+            // ----------------------------------------------------------------
+            // check/1: 2-arm if-lowered case, node_line=11, generated=true
+            // ----------------------------------------------------------------
+            let check_fn = cov_mod
+                .functions
+                .iter()
+                .find(|fc| fc.function.as_str() == "check" && fc.arity == 1)
+                .ok_or("check/1 not in snapshot")?;
+
+            let mut check_branches: Vec<_> = check_fn.branch_coverage.iter().collect();
+
+            if check_branches.len() != 2 {
+                return Err(format!(
+                    "check/1: expected 2 branch entries, got {}; cov_mod: {cov_mod:?}",
+                    check_branches.len()
+                ));
+            }
+
+            check_branches.sort_by_key(|bc| match bc.label {
+                BranchLabel::Clause { index, .. } => index,
+            });
+
+            for (i, bc) in check_branches.iter().enumerate() {
+                // `if` keyword is on line 11; the lowered `case` node anno is
+                // a bare integer (line 11) with no column.
+                if bc.node_line != 11 {
+                    return Err(format!(
+                        "check/1 arm {i}: expected node_line=11 (`if` line), got {}; entry: {bc:?}",
+                        bc.node_line
+                    ));
+                }
+                if bc.branch_kind != BranchKind::Case {
+                    return Err(format!(
+                        "check/1 arm {i}: expected BranchKind::Case (`if` lowers to `case`), got {:?}; entry: {bc:?}",
+                        bc.branch_kind
+                    ));
+                }
+                // Both if-arms carry `{generated,true}` in their clause anno.
+                if !bc.generated {
+                    return Err(format!(
+                        "check/1 arm {i}: expected generated=true (if-lowered arm); entry: {bc:?}"
+                    ));
+                }
+                if !bc.hit {
+                    return Err(format!("check/1 arm {i}: expected hit=true; entry: {bc:?}"));
+                }
+                match bc.label {
+                    BranchLabel::Clause { index, total } => {
+                        if index != i as u32 || total != 2 {
+                            return Err(format!(
+                                "check/1 arm {i}: expected Clause{{{i},2}}, got Clause{{{index},{total}}}"
+                            ));
+                        }
+                    }
+                }
+            }
+
+            session.end(TIMEOUT).map_err(|e| format!("end: {e:?}"))?;
+            Ok(())
+        },
+    );
+    result.expect("all retry attempts failed");
+}
