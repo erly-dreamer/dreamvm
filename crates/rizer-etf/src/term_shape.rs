@@ -219,12 +219,14 @@ pub fn expect_nonneg_integer(t: &Term) -> Result<u64, TermDescription> {
     term_to_u64(t).ok_or_else(|| describe_term(t))
 }
 
-/// Expect a proper list; return a slice of its elements.
+/// Expect a list term; return a slice of its elements.
 ///
-/// Both `Term::Nil` (empty list) and `Term::List` are accepted.
-/// Improper lists (where the tail is not `Nil`) are accepted at this
-/// layer -- the BIF decoders that consume the returned slice do their
-/// own per-element validation.
+/// Both `Term::Nil` (empty list) and `Term::List` are accepted, and the
+/// element slice is returned without inspecting the list tail: an improper
+/// list yields its proper prefix here. This is a low-level shape accessor;
+/// BIF decoders that consume the slice do their own per-element validation.
+/// (Decoders that require a proper list -- e.g. string decoding -- enforce
+/// the `Nil` tail themselves; see [`decode_string`].)
 ///
 /// # Errors
 ///
@@ -284,11 +286,20 @@ pub fn expect_pid(t: &Term) -> Result<Pid, TermDescription> {
 /// # Errors
 ///
 /// Returns `Err(TermDescription)` on any shape mismatch -- wrong outer
-/// term type, non-integer list element, or out-of-range Unicode codepoint.
+/// term type, non-integer list element, out-of-range Unicode codepoint, or
+/// an improper charlist (a non-`Nil` list tail): a string must be a proper
+/// charlist, so an improper one is malformed input and fails loud rather
+/// than silently decoding its proper prefix.
 pub fn decode_string(t: &Term) -> Result<String, TermDescription> {
     match t {
         Term::Binary(bytes) => Ok(String::from_utf8_lossy(bytes).into_owned()),
-        Term::List { elements, .. } => {
+        Term::List { elements, tail } => {
+            // A string must be a proper charlist; an improper list (non-Nil
+            // tail) is malformed string data -- fail loud rather than decode
+            // the proper prefix silently.
+            if !matches!(**tail, Term::Nil) {
+                return Err(describe_term(t));
+            }
             let mut s = String::with_capacity(elements.len());
             for e in elements {
                 let codepoint: u32 = match e {
@@ -615,6 +626,25 @@ mod tests {
     }
 
     #[test]
+    fn expect_nonneg_integer_positive_bigint() {
+        // 2^33 -- a non-negative BigInt fits u64 and decodes.
+        let big = Term::BigInt(BigInt {
+            sign: Sign::Positive,
+            digits: vec![0, 0, 0, 0, 2],
+        });
+        assert_eq!(expect_nonneg_integer(&big).unwrap(), 8_589_934_592_u64);
+    }
+
+    #[test]
+    fn expect_nonneg_integer_negative_bigint_is_err() {
+        let big = Term::BigInt(BigInt {
+            sign: Sign::Negative,
+            digits: vec![0, 0, 0, 0, 2],
+        });
+        assert!(expect_nonneg_integer(&big).is_err());
+    }
+
+    #[test]
     fn expect_nonneg_integer_negative_is_err() {
         let t = Term::Integer(-1);
         assert_eq!(expect_nonneg_integer(&t), Err(TermDescription::Integer(-1)));
@@ -705,9 +735,20 @@ mod tests {
     fn decode_string_binary_lossy_non_utf8() {
         // Invalid UTF-8 is preserved via from_utf8_lossy (replacement char).
         let t = Term::Binary(vec![0xFF, 0xFE]);
-        // We just assert it doesn't panic / error; the exact replacement is
-        // from_utf8_lossy's domain.
-        assert!(decode_string(&t).is_ok());
+        // Each invalid byte becomes U+FFFD; assert the lossy substitution
+        // rather than merely is_ok (which would pass even on an empty string).
+        assert_eq!(decode_string(&t).unwrap(), "\u{FFFD}\u{FFFD}");
+    }
+
+    #[test]
+    fn decode_string_improper_charlist_is_err() {
+        // [104 | bad] -- a non-Nil tail makes this an improper list, which is
+        // malformed string data: fail loud, do not decode the "h" prefix.
+        let t = Term::List {
+            elements: vec![Term::SmallInteger(104)],
+            tail: Box::new(Term::Atom(known_atom("bad"))),
+        };
+        assert!(decode_string(&t).is_err());
     }
 
     #[test]
