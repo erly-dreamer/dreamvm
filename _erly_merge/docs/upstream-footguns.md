@@ -681,6 +681,53 @@ lives in our code (or "N/A: documented only").
   here (rizer round-trip works, OTP round-trip silently drops) is exactly
   what differential testing is for.
 
+## Native code coverage (`code:` BIFs, OTP 27+)
+
+### `code:get_coverage/2` takes a Level, not the coverage Mode -- and the module must be loaded AFTER `set_coverage_mode`
+
+- **Audit:** are you (a) passing the `function_counters` / `line_counters`
+  mode atom as the first arg to `get_coverage/2`, and (b) surveying modules
+  that were already loaded before `code:set_coverage_mode/1` was called?
+- **What bit us:** the native coverage path conflated two separate axes.
+  `code:set_coverage_mode(Mode)` takes `Mode ::
+  none | function | function_counters | line | line_counters | cover_id_line`.
+  But `code:get_coverage(Level, Module)` takes `Level :: function | line`
+  ONLY -- never `function_counters` / `line_counters`. Passing the counters
+  mode atom as the level raises `badarg`. The granularity comes from `Level`;
+  whether you get booleans or integer counts is decided by the active `Mode`.
+  Verified on OTP 28.3:
+  - mode `function`        + `get_coverage(function, M)` -> `[{{F,A}, boolean()}]`
+  - mode `function_counters` + `get_coverage(function, M)` -> `[{{F,A}, integer()}]`
+  - mode `line`            + `get_coverage(line, M)`     -> `[{Line, boolean()}]`
+  - mode `line_counters`   + `get_coverage(line, M)`     -> `[{Line, integer()}]`
+  The reply is a BARE proper list, not `{ok, List}`. The line-level key is a
+  bare `Line :: integer()`, not `{F, A, Line}`.
+  Second trap: a module is only instrumented if it is (re)loaded WHILE a
+  coverage mode is active. `set_coverage_mode/1` does not retroactively
+  instrument already-loaded modules. `get_coverage(function, lists)` on a
+  boot-loaded `lists` raises `badarg`; over rpc this surfaces as an
+  `{'EXIT', {badarg, _}}` 2-tuple, easily mis-decoded as an unexpected reply.
+  Sticky stdlib modules cannot even be reloaded to instrument them
+  (`code:load_file(lists)` -> `{error, sticky_directory}`). So native
+  coverage realistically covers modules the consumer loads after the session
+  begins -- `ModuleFilter::All` over the pre-loaded set is largely empty.
+- **Mitigation:** `rizer-cover-live`'s native path maps mode -> level
+  (`function`/`line`) for `get_coverage`, decodes the bare list per-level, and
+  treats per-module not-instrumented replies as `NotCovered` (skip in the
+  best-effort survey, not a hard error). The not-instrumented shape depends on
+  the call path:
+  - **Over `rpc:call` (rex path, i.e. `ClusterCoverSession::survey`):** the rex
+    server wraps the remote exception as `{badrpc, {'EXIT', {badarg, _}}}`.
+    This is the shape the cluster survey sees in practice. `parse_get_coverage`
+    recognises it via the `is_exit_badarg` helper.
+  - **Direct-call path:** `{'EXIT', {badarg, _}}` or `{error, _}` can also
+    appear. These are preserved for completeness.
+  A `{badrpc, <other>}` (e.g. `{badrpc, nodedown}`) is NOT mapped to
+  `NotCovered`; it surfaces as `UnexpectedReply` to avoid hiding genuine
+  surprises. See `crates/rizer-cover-live/src/native.rs::parse_get_coverage`
+  and `is_exit_badarg`; the realotp suite loads a fresh module after `begin`
+  rather than surveying boot-loaded stdlib.
+
 ## Rust ecosystem libraries
 
 ### `thiserror` treats any field literally named `source` as an error source

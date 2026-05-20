@@ -90,11 +90,17 @@ fn no_anchor_begin_replies() -> Vec<Term> {
 }
 
 fn get_coverage_reply_for(fname: &str, arity: u32, count: u64) -> Term {
-    // {ok, [{{FName, Arity}, Count}]}
+    // OTP returns a bare proper list: [{{FName, Arity}, true | integer()}]
+    // Function mode uses booleans; we always script `true` for hit (count > 0)
+    // or `false` for zero in mock tests.
     let key = Term::Tuple(vec![atom_term(fname), Term::Integer(arity as i32)]);
-    let item = Term::Tuple(vec![key, Term::Integer(count as i32)]);
-    let list = proper_list(vec![item]);
-    ok_reply(list)
+    let value = if count > 0 {
+        atom_term("true")
+    } else {
+        atom_term("false")
+    };
+    let item = Term::Tuple(vec![key, value]);
+    proper_list(vec![item])
 }
 
 fn reset_ok() -> Term {

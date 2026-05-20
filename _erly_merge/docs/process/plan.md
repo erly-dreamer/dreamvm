@@ -187,11 +187,30 @@ this loop. See *Last completed*.)
 
 ## Recent discoveries
 
-(empty -- distilled to scope docs + stewardship after the
-TlsConfig refactor + driver-extract chunk; the foundation-tier
-realotp `rex`-readiness race is now absorbed by an inline
-5-attempt retry loop in both `rizer-erldist-blocking` and
-`rizer-erldist-tls-blocking` realotp tests.)
+- **`rizer-cover-live` chunk A native path was wrong against real
+  OTP -- the `#[ignore]`-gated realotp tests had never been run.**
+  Ran them locally (OTP 28.3); all three failed. Three verified
+  defects: (1) `get_coverage/2` takes a Level (`function`/`line`),
+  NOT the coverage mode atom -- passing `function_counters` raises
+  `badarg`; the mode decides bool-vs-int values, the level decides
+  granularity. (2) The reply is a BARE proper list `[{{F,A},V}]` /
+  `[{Line,V}]`, not `{ok, List}` as the parser assumed; line key is
+  a bare integer, not `{F,A,Line}`. (3) A module is only
+  instrumented if (re)loaded AFTER `set_coverage_mode`; boot-loaded
+  / sticky stdlib modules return `badarg` (surfaces over rpc as an
+  `{'EXIT',{badarg,_}}` 2-tuple). Full semantics recorded in
+  `docs/upstream-footguns.md` ("Native code coverage"). Fix in
+  flight: correct `native.rs` (level vs mode, bare-list decode,
+  per-module badarg -> skip), make the survey best-effort per
+  module, rewrite realotp to load a fresh module after `begin`, fix
+  the mock tests to encode the real shapes, then un-ignore the
+  realotp suite so it actually runs. This reopens chunk A; the
+  earlier "native path operational" claim was unverified.
+- **Process note:** `#[ignore]`-and-never-run realotp gating hid a
+  whole-path bug behind green mock tests (mock scripts encoded the
+  parser's own wrong model -- the `feedback_wire_roundtrip_not_sufficient`
+  failure mode at the BIF level). When OTP is available locally,
+  realotp tests should be RUN at buildout time, not deferred.
 
 ## Eventually
 

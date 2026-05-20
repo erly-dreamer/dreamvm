@@ -127,6 +127,26 @@ pub fn mode_to_atom(mode: CoverageMode) -> Atom {
     }
 }
 
+/// Map a [`CoverageMode`] to the `Level` atom expected by
+/// `code:get_coverage/2`.
+///
+/// OTP's `get_coverage/2` takes `Level :: function | line` ONLY -- never
+/// the mode atom (e.g. `function_counters` raises `badarg`). The mode
+/// decides whether values are booleans or integers; the level decides
+/// granularity.
+pub fn level_atom(mode: CoverageMode) -> Atom {
+    match mode {
+        CoverageMode::Function | CoverageMode::FunctionCounters => atom("function"),
+        CoverageMode::Line | CoverageMode::LineCounters => atom("line"),
+        CoverageMode::Branch => {
+            unreachable!(
+                "Branch mode has no native level atom; path selection gates it \
+                 to the form-patch path before native encoding is reached"
+            )
+        }
+    }
+}
+
 /// Build the RPC args for `code:set_coverage_mode(Mode)`.
 pub fn args_set_coverage_mode(mode: CoverageMode) -> Term {
     proper_list(vec![Term::Atom(mode_to_atom(mode))])
@@ -150,67 +170,143 @@ pub fn parse_set_coverage_mode(reply: Term) -> Result<(), CoverLiveError> {
 // code:get_coverage/2
 // ---------------------------------------------------------------------------
 
-/// Build the RPC args for `code:get_coverage(Mode, Module)`.
+/// Build the RPC args for `code:get_coverage(Level, Module)`.
+///
+/// `get_coverage/2` takes `Level :: function | line`, not the mode atom.
+/// See [`level_atom`] for the mapping.
 pub fn args_get_coverage(mode: CoverageMode, module: &Atom) -> Term {
     proper_list(vec![
-        Term::Atom(mode_to_atom(mode)),
+        Term::Atom(level_atom(mode)),
         Term::Atom(module.clone()),
     ])
 }
 
 /// Parse the reply from `code:get_coverage/2`.
 ///
-/// OTP returns `{ok, CoverageList}` where `CoverageList` is a list of
-/// `{Key, Count}` tuples. Key shapes vary by mode:
+/// OTP returns a bare proper list of `{Key, Value}` tuples. Key shapes vary
+/// by level:
 ///
-/// - `function` / `function_counters`: `{F, A}` (atom, integer).
-/// - `line` / `line_counters`: `Line` (integer) in clause context.
+/// - `function` level (`Function` / `FunctionCounters` mode):
+///   `{{FName :: atom(), Arity :: integer()}, V}` where V is a boolean (Function
+///   mode) or an integer count (FunctionCounters mode).
+/// - `line` level (`Line` / `LineCounters` mode):
+///   `{Line :: integer(), V}` where V is a boolean or integer count.
 ///
-/// For chunk A we return a flat `CoverageSnapshot` built from the raw term;
-/// the exact per-mode term shapes are documented in the OTP 27 `code` man page.
+/// ### Not-instrumented shapes
 ///
-/// On `{error, Reason}` from OTP, we surface `CoverNotAvailable` (the typical
-/// reason is `not_supported` when the module was not compiled with coverage
-/// support).
+/// When a module was not instrumented (loaded before `set_coverage_mode` was
+/// called, or is sticky stdlib), `code:get_coverage/2` raises `badarg` on the
+/// remote peer. How that surfaces to us depends on the call path:
+///
+/// - **Over `rpc:call` (rex path, i.e. the cluster survey):** the rex server
+///   wraps the remote exception as `{badrpc, {'EXIT', {badarg, _}}}` -- a
+///   3-level nested 2-tuple. This is the shape we see in practice from the
+///   cluster cover survey (`ClusterCoverSession::survey`).
+/// - **Direct-call path (e.g. some direct-MFA callers):** `{'EXIT', {badarg, _}}`
+///   or `{error, _}` can also appear. These are preserved for completeness.
+///
+/// All of these map to `CoverLiveError::NotCovered`; the survey caller skips
+/// such modules rather than aborting the whole snapshot.
+///
+/// A `{badrpc, _}` that does NOT contain a badarg EXIT (e.g. `{badrpc,
+/// nodedown}`) remains `UnexpectedReply` -- do not blanket-map all `badrpc`
+/// to NotCovered, since that would hide genuine surprises.
+///
+/// Any other non-list reply is `UnexpectedReply`.
 pub fn parse_get_coverage(
     mode: CoverageMode,
     module: Atom,
     reply: Term,
     snapshot: &mut CoverageSnapshot,
 ) -> Result<(), CoverLiveError> {
-    // Borrow first for the error path; destructure by ref in the match.
+    // Fast path: bare proper list (the normal OTP reply).
+    if matches!(reply, Term::Nil | Term::List { .. }) {
+        let mod_cov = decode_coverage_list(mode, module, &reply)?;
+        snapshot.modules.push(mod_cov);
+        return Ok(());
+    }
+
+    // 2-tuple discriminator.
     let shape = rizer_etf::describe_term(&reply);
-    match reply {
-        Term::Tuple(ref elems) if elems.len() == 2 => match &elems[0] {
-            Term::Atom(a) if a.as_str() == "ok" => {
-                let coverage_list = &elems[1];
-                let mod_cov = decode_coverage_list(mode, module, coverage_list)?;
-                snapshot.modules.push(mod_cov);
-                Ok(())
+    if let Term::Tuple(ref elems) = reply
+        && elems.len() == 2
+    {
+        // Rex (rpc:call) path: {badrpc, {'EXIT', {badarg, _}}}
+        // The rex server wraps the remote exception in {badrpc, ...}.
+        // We only map to NotCovered when the inner value is an EXIT
+        // carrying badarg -- not on arbitrary {badrpc, _} shapes (which
+        // could hide genuine surprises like nodedown).
+        let is_badrpc = matches!(&elems[0], Term::Atom(a) if a.as_str() == "badrpc");
+        if is_badrpc {
+            if is_exit_badarg(&elems[1]) {
+                return Err(CoverLiveError::NotCovered { module });
             }
-            Term::Atom(a) if a.as_str() == "error" => {
-                let reason = format!("{:?}", rizer_etf::describe_term(&elems[1]));
-                Err(CoverLiveError::CoverNotAvailable { reason })
-            }
-            _ => Err(CoverLiveError::UnexpectedReply {
+            // {badrpc, <something-else>} -- not a not-covered signal.
+            return Err(CoverLiveError::UnexpectedReply {
                 context: "code:get_coverage/2",
                 term: shape,
-            }),
-        },
-        _ => Err(CoverLiveError::UnexpectedReply {
-            context: "code:get_coverage/2",
-            term: shape,
-        }),
+            });
+        }
+
+        // Direct-call path: {'EXIT', _} or {error, _}.
+        // These can arise when calling get_coverage/2 directly (not via
+        // rpc:call), e.g. from test helpers or direct-MFA callers.
+        let is_exit = matches!(&elems[0], Term::Atom(a) if a.as_str() == "EXIT");
+        let is_error = matches!(&elems[0], Term::Atom(a) if a.as_str() == "error");
+        if is_exit || is_error {
+            return Err(CoverLiveError::NotCovered { module });
+        }
+    }
+
+    Err(CoverLiveError::UnexpectedReply {
+        context: "code:get_coverage/2",
+        term: shape,
+    })
+}
+
+/// Returns `true` if `term` matches `{'EXIT', {badarg, _}}` -- the inner
+/// wrapper that rex places inside `{badrpc, ...}` when a remote call raises
+/// badarg.
+fn is_exit_badarg(term: &Term) -> bool {
+    let Term::Tuple(elems) = term else {
+        return false;
+    };
+    if elems.len() != 2 {
+        return false;
+    }
+    let is_exit = matches!(&elems[0], Term::Atom(a) if a.as_str() == "EXIT");
+    if !is_exit {
+        return false;
+    }
+    // Inner: {badarg, _} (or just the atom `badarg`)
+    match &elems[1] {
+        Term::Atom(a) if a.as_str() == "badarg" => true,
+        Term::Tuple(inner) if !inner.is_empty() => {
+            matches!(&inner[0], Term::Atom(a) if a.as_str() == "badarg")
+        }
+        _ => false,
     }
 }
 
-/// Decode the `CoverageList` term returned by `code:get_coverage/2` into a
+/// Decode the bare coverage list returned by `code:get_coverage/2` into a
 /// [`ModuleCoverage`].
 ///
-/// The list is a proper Erlang list of `{Key, Count}` tuples where:
-/// - For `Function` / `FunctionCounters`: Key = `{FName :: atom(), Arity :: integer()}`
-/// - For `Line` / `LineCounters`: Key = `{FName :: atom(), Arity :: integer(), Line :: integer()}`
-///   (OTP 27 format; the line is bundled with the function identity).
+/// OTP returns a bare proper list of `{Key, Value}` tuples (NOT wrapped in
+/// `{ok, ...}`). Key/value shapes depend on the active level:
+///
+/// - Function level (`Function` / `FunctionCounters` mode):
+///   `{{FName :: atom(), Arity :: integer()}, V}` where V is a boolean atom
+///   (`true` / `false`) for `Function` mode or an integer count for
+///   `FunctionCounters` mode. OTP reports function-level granularity; there
+///   is no per-clause breakdown. We emit one `ClauseCoverage { clause_index:
+///   0, .. }` per function as the documented stand-in.
+/// - Line level (`Line` / `LineCounters` mode):
+///   `{Line :: integer(), V}` where V is a boolean or integer count. The line
+///   key is a bare integer, NOT `{FName, Arity, Line}`. OTP line coverage is
+///   not function-keyed; we collect all `LineCoverage` items under a single
+///   placeholder `FunctionCoverage` (function = module atom, arity = 0) so
+///   the existing `ModuleCoverage` shape can hold them without structural
+///   changes.
 fn decode_coverage_list(
     mode: CoverageMode,
     module: Atom,
@@ -221,98 +317,101 @@ fn decode_coverage_list(
         term: rizer_etf::describe_term(list_term),
     })?;
 
-    // Group by function. We collect all coverage items into a flat vec first,
-    // then coalesce into per-function records.
-    let mut func_map: Vec<(Atom, u32, Vec<ClauseCoverage>, Vec<LineCoverage>)> = Vec::new();
-
-    for item in &items {
-        let Term::Tuple(kv) = item else {
-            return Err(CoverLiveError::UnexpectedReply {
-                context: "code:get_coverage/2 item",
-                term: rizer_etf::describe_term(item),
-            });
-        };
-        if kv.len() != 2 {
-            return Err(CoverLiveError::UnexpectedReply {
-                context: "code:get_coverage/2 item tuple arity",
-                term: rizer_etf::describe_term(item),
-            });
-        }
-        let key = &kv[0];
-        let count_term = &kv[1];
-        let count = decode_count(count_term)?;
-
-        match mode {
-            CoverageMode::Function | CoverageMode::FunctionCounters => {
-                // Key = {FName, Arity}
-                let (fname, arity) = decode_fa_key(key)?;
-                let hit = count > 0;
-                let call_count = if mode == CoverageMode::FunctionCounters {
-                    Some(count)
-                } else {
-                    None
+    match mode {
+        CoverageMode::Function | CoverageMode::FunctionCounters => {
+            // Each item: {{FName, Arity}, V}  where V = boolean | integer
+            let mut func_map: Vec<(Atom, u32, Vec<ClauseCoverage>)> = Vec::new();
+            for item in &items {
+                let Term::Tuple(kv) = item else {
+                    return Err(CoverLiveError::UnexpectedReply {
+                        context: "code:get_coverage/2 function item",
+                        term: rizer_etf::describe_term(item),
+                    });
                 };
+                if kv.len() != 2 {
+                    return Err(CoverLiveError::UnexpectedReply {
+                        context: "code:get_coverage/2 function item arity",
+                        term: rizer_etf::describe_term(item),
+                    });
+                }
+                let (fname, arity) = decode_fa_key(&kv[0])?;
+                let (hit, call_count) = decode_bool_or_count(&kv[1], mode)?;
                 let clause = ClauseCoverage {
                     clause_index: 0,
                     hit,
                     call_count,
                 };
-                ensure_function(&mut func_map, fname, arity);
-                let entry = func_map.last_mut().unwrap();
-                entry.2.push(clause);
+                ensure_function_flat(&mut func_map, fname, arity);
+                func_map.last_mut().unwrap().2.push(clause);
             }
-            CoverageMode::Line | CoverageMode::LineCounters => {
-                // Key = {FName, Arity, Line}  (OTP 27 line-coverage shape)
-                let (fname, arity, line) = decode_fal_key(key)?;
-                let hit = count > 0;
-                let call_count = if mode == CoverageMode::LineCounters {
-                    Some(count)
-                } else {
-                    None
+            let functions = func_map
+                .into_iter()
+                .map(|(function, arity, clauses)| FunctionCoverage {
+                    function,
+                    arity,
+                    clauses,
+                    line_coverage: Vec::new(),
+                    branch_coverage: Vec::new(),
+                })
+                .collect();
+            Ok(ModuleCoverage { module, functions })
+        }
+
+        CoverageMode::Line | CoverageMode::LineCounters => {
+            // Each item: {Line :: integer(), V}  where V = boolean | integer
+            // OTP line coverage is not function-keyed; collect all LineCoverage
+            // items under a single placeholder FunctionCoverage so the snapshot
+            // shape can hold them.
+            let mut line_coverage: Vec<LineCoverage> = Vec::new();
+            for item in &items {
+                let Term::Tuple(kv) = item else {
+                    return Err(CoverLiveError::UnexpectedReply {
+                        context: "code:get_coverage/2 line item",
+                        term: rizer_etf::describe_term(item),
+                    });
                 };
-                let line_cov = LineCoverage {
+                if kv.len() != 2 {
+                    return Err(CoverLiveError::UnexpectedReply {
+                        context: "code:get_coverage/2 line item arity",
+                        term: rizer_etf::describe_term(item),
+                    });
+                }
+                let line = decode_arity(&kv[0])?;
+                let (hit, call_count) = decode_bool_or_count(&kv[1], mode)?;
+                line_coverage.push(LineCoverage {
                     line,
                     hit,
                     call_count,
-                };
-                ensure_function(&mut func_map, fname, arity);
-                let entry = func_map.last_mut().unwrap();
-                entry.3.push(line_cov);
-            }
-            CoverageMode::Branch => {
-                // Branch is form-patch only; unreachable on the native path
-                // because path selection blocks it before we get here.
-                return Err(CoverLiveError::UnexpectedReply {
-                    context: "code:get_coverage/2 branch mode on native path",
-                    term: rizer_etf::describe_term(key),
                 });
             }
-        }
-    }
-
-    let functions = func_map
-        .into_iter()
-        .map(
-            |(function, arity, clauses, line_coverage)| FunctionCoverage {
-                function,
-                arity,
-                clauses,
+            // Single placeholder function holds all line hits for this module.
+            let placeholder = FunctionCoverage {
+                function: module.clone(),
+                arity: 0,
+                clauses: Vec::new(),
                 line_coverage,
                 branch_coverage: Vec::new(),
-            },
-        )
-        .collect();
+            };
+            Ok(ModuleCoverage {
+                module,
+                functions: vec![placeholder],
+            })
+        }
 
-    Ok(ModuleCoverage { module, functions })
+        CoverageMode::Branch => {
+            // Branch is form-patch only; unreachable on the native path
+            // because path selection blocks it before we get here.
+            unreachable!(
+                "Branch mode is form-patch only; path selection gates it before \
+                 decode_coverage_list is reached on the native path"
+            )
+        }
+    }
 }
 
-fn ensure_function(
-    map: &mut Vec<(Atom, u32, Vec<ClauseCoverage>, Vec<LineCoverage>)>,
-    fname: Atom,
-    arity: u32,
-) {
-    if !map.iter().any(|(f, a, _, _)| f == &fname && *a == arity) {
-        map.push((fname, arity, Vec::new(), Vec::new()));
+fn ensure_function_flat(map: &mut Vec<(Atom, u32, Vec<ClauseCoverage>)>, fname: Atom, arity: u32) {
+    if !map.iter().any(|(f, a, _)| f == &fname && *a == arity) {
+        map.push((fname, arity, Vec::new()));
     }
 }
 
@@ -334,25 +433,6 @@ fn decode_fa_key(key: &Term) -> Result<(Atom, u32), CoverLiveError> {
     Ok((fname, arity))
 }
 
-fn decode_fal_key(key: &Term) -> Result<(Atom, u32, u32), CoverLiveError> {
-    let Term::Tuple(elems) = key else {
-        return Err(CoverLiveError::UnexpectedReply {
-            context: "code:get_coverage/2 FAL key",
-            term: rizer_etf::describe_term(key),
-        });
-    };
-    if elems.len() != 3 {
-        return Err(CoverLiveError::UnexpectedReply {
-            context: "code:get_coverage/2 FAL key arity",
-            term: rizer_etf::describe_term(key),
-        });
-    }
-    let fname = decode_atom(&elems[0])?;
-    let arity = decode_arity(&elems[1])?;
-    let line = decode_arity(&elems[2])?;
-    Ok((fname, arity, line))
-}
-
 fn decode_atom(t: &Term) -> Result<Atom, CoverLiveError> {
     match t {
         Term::Atom(a) => Ok(a.clone()),
@@ -372,11 +452,40 @@ fn decode_arity(t: &Term) -> Result<u32, CoverLiveError> {
         })
 }
 
-fn decode_count(t: &Term) -> Result<u64, CoverLiveError> {
-    term_to_u64(t).ok_or_else(|| CoverLiveError::UnexpectedReply {
-        context: "code:get_coverage/2 count",
-        term: rizer_etf::describe_term(t),
-    })
+/// Decode a coverage value term: `true` / `false` boolean atom (Function /
+/// Line mode) or an integer count (FunctionCounters / LineCounters mode).
+///
+/// Returns `(hit, call_count)` where `call_count` is `Some(n)` for counter
+/// modes and `None` for boolean modes.
+fn decode_bool_or_count(
+    t: &Term,
+    mode: CoverageMode,
+) -> Result<(bool, Option<u64>), CoverLiveError> {
+    match mode {
+        CoverageMode::Function | CoverageMode::Line => {
+            // OTP returns `true` or `false` atoms.
+            match t {
+                Term::Atom(a) if a.as_str() == "true" => Ok((true, None)),
+                Term::Atom(a) if a.as_str() == "false" => Ok((false, None)),
+                _ => Err(CoverLiveError::UnexpectedReply {
+                    context: "code:get_coverage/2 boolean value",
+                    term: rizer_etf::describe_term(t),
+                }),
+            }
+        }
+        CoverageMode::FunctionCounters | CoverageMode::LineCounters => {
+            // OTP returns an integer call count.
+            let count = term_to_u64(t).ok_or_else(|| CoverLiveError::UnexpectedReply {
+                context: "code:get_coverage/2 integer count",
+                term: rizer_etf::describe_term(t),
+            })?;
+            Ok((count > 0, Some(count)))
+        }
+        CoverageMode::Branch => unreachable!(
+            "Branch mode is form-patch only; path selection gates it before \
+             decode_bool_or_count is reached on the native path"
+        ),
+    }
 }
 
 /// Collect a proper or nil Erlang list term into a `Vec<Term>`.
@@ -497,7 +606,84 @@ mod tests {
     }
 
     #[test]
-    fn get_coverage_error_reply() {
+    fn get_coverage_badrpc_exit_badarg_is_not_covered() {
+        // Over rpc:call (rex path): {badrpc, {'EXIT', {badarg, []}}}
+        // This is the real shape we see from ClusterCoverSession::survey when
+        // a peer module was loaded before set_coverage_mode.
+        let exit_badarg = Term::Tuple(vec![
+            Term::Atom(known_atom("EXIT")),
+            Term::Tuple(vec![Term::Atom(known_atom("badarg")), Term::Nil]),
+        ]);
+        let reply = Term::Tuple(vec![Term::Atom(known_atom("badrpc")), exit_badarg]);
+        let mut snap = CoverageSnapshot {
+            modules: Vec::new(),
+            mode: CoverageMode::Function,
+            path_used: CoverPath::Native,
+            at: std::time::Instant::now(),
+        };
+        assert!(matches!(
+            parse_get_coverage(
+                CoverageMode::Function,
+                known_atom("mymod"),
+                reply,
+                &mut snap
+            ),
+            Err(CoverLiveError::NotCovered { .. })
+        ));
+    }
+
+    #[test]
+    fn get_coverage_badrpc_other_is_unexpected_reply() {
+        // {badrpc, nodedown} -- NOT a not-covered signal; should stay UnexpectedReply.
+        let reply = Term::Tuple(vec![
+            Term::Atom(known_atom("badrpc")),
+            Term::Atom(known_atom("nodedown")),
+        ]);
+        let mut snap = CoverageSnapshot {
+            modules: Vec::new(),
+            mode: CoverageMode::Function,
+            path_used: CoverPath::Native,
+            at: std::time::Instant::now(),
+        };
+        assert!(matches!(
+            parse_get_coverage(
+                CoverageMode::Function,
+                known_atom("mymod"),
+                reply,
+                &mut snap
+            ),
+            Err(CoverLiveError::UnexpectedReply { .. })
+        ));
+    }
+
+    #[test]
+    fn get_coverage_exit_reply_is_not_covered() {
+        // {'EXIT', {badarg, _}} -- module loaded before set_coverage_mode.
+        // This shape also appears on direct-call paths (not via rpc:call).
+        let reply = Term::Tuple(vec![
+            Term::Atom(known_atom("EXIT")),
+            Term::Tuple(vec![Term::Atom(known_atom("badarg")), Term::Nil]),
+        ]);
+        let mut snap = CoverageSnapshot {
+            modules: Vec::new(),
+            mode: CoverageMode::Function,
+            path_used: CoverPath::Native,
+            at: std::time::Instant::now(),
+        };
+        assert!(matches!(
+            parse_get_coverage(
+                CoverageMode::Function,
+                known_atom("mymod"),
+                reply,
+                &mut snap
+            ),
+            Err(CoverLiveError::NotCovered { .. })
+        ));
+    }
+
+    #[test]
+    fn get_coverage_error_tuple_reply_is_not_covered() {
+        // {error, _} -- module not supported / not instrumented.
         let reply = Term::Tuple(vec![
             Term::Atom(known_atom("error")),
             Term::Atom(known_atom("not_supported")),
@@ -515,41 +701,89 @@ mod tests {
                 reply,
                 &mut snap
             ),
-            Err(CoverLiveError::CoverNotAvailable { .. })
+            Err(CoverLiveError::NotCovered { .. })
         ));
     }
 
     #[test]
-    fn get_coverage_function_mode() {
-        // Simulate {ok, [{{my_fun, 0}, 3}]}
+    fn get_coverage_function_mode_bare_list() {
+        // OTP returns: [{{my_fun, 0}, true}]   (Function mode = booleans)
         let key = Term::Tuple(vec![Term::Atom(known_atom("my_fun")), Term::Integer(0)]);
-        let item = Term::Tuple(vec![key, Term::Integer(3)]);
+        let item = Term::Tuple(vec![key, Term::Atom(known_atom("true"))]);
         let list = Term::List {
             elements: vec![item],
             tail: Box::new(Term::Nil),
         };
-        let reply = Term::Tuple(vec![Term::Atom(known_atom("ok")), list]);
         let mut snap = CoverageSnapshot {
             modules: Vec::new(),
             mode: CoverageMode::Function,
             path_used: CoverPath::Native,
             at: std::time::Instant::now(),
         };
-        parse_get_coverage(
-            CoverageMode::Function,
-            known_atom("mymod"),
-            reply,
-            &mut snap,
-        )
-        .unwrap();
+        parse_get_coverage(CoverageMode::Function, known_atom("mymod"), list, &mut snap).unwrap();
         assert_eq!(snap.modules.len(), 1);
         assert_eq!(snap.modules[0].functions.len(), 1);
         let f = &snap.modules[0].functions[0];
         assert_eq!(f.function.as_str(), "my_fun");
         assert_eq!(f.arity, 0);
         assert_eq!(f.clauses.len(), 1);
-        assert!(f.clauses[0].hit, "count=3 => hit");
+        assert!(f.clauses[0].hit, "true => hit");
         assert_eq!(f.clauses[0].call_count, None);
+    }
+
+    #[test]
+    fn get_coverage_function_counters_mode_bare_list() {
+        // OTP returns: [{{my_fun, 0}, 3}]   (FunctionCounters mode = integers)
+        let key = Term::Tuple(vec![Term::Atom(known_atom("my_fun")), Term::Integer(0)]);
+        let item = Term::Tuple(vec![key, Term::Integer(3)]);
+        let list = Term::List {
+            elements: vec![item],
+            tail: Box::new(Term::Nil),
+        };
+        let mut snap = CoverageSnapshot {
+            modules: Vec::new(),
+            mode: CoverageMode::FunctionCounters,
+            path_used: CoverPath::Native,
+            at: std::time::Instant::now(),
+        };
+        parse_get_coverage(
+            CoverageMode::FunctionCounters,
+            known_atom("mymod"),
+            list,
+            &mut snap,
+        )
+        .unwrap();
+        assert_eq!(snap.modules.len(), 1);
+        let f = &snap.modules[0].functions[0];
+        assert!(f.clauses[0].hit, "count=3 => hit");
+        assert_eq!(f.clauses[0].call_count, Some(3));
+    }
+
+    #[test]
+    fn get_coverage_line_mode_bare_list() {
+        // OTP returns: [{3, true}, {4, false}]   (Line mode = booleans)
+        let item1 = Term::Tuple(vec![Term::Integer(3), Term::Atom(known_atom("true"))]);
+        let item2 = Term::Tuple(vec![Term::Integer(4), Term::Atom(known_atom("false"))]);
+        let list = Term::List {
+            elements: vec![item1, item2],
+            tail: Box::new(Term::Nil),
+        };
+        let mut snap = CoverageSnapshot {
+            modules: Vec::new(),
+            mode: CoverageMode::Line,
+            path_used: CoverPath::Native,
+            at: std::time::Instant::now(),
+        };
+        parse_get_coverage(CoverageMode::Line, known_atom("mymod"), list, &mut snap).unwrap();
+        assert_eq!(snap.modules.len(), 1);
+        // All lines under a single placeholder function.
+        assert_eq!(snap.modules[0].functions.len(), 1);
+        let lines = &snap.modules[0].functions[0].line_coverage;
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].line, 3);
+        assert!(lines[0].hit);
+        assert_eq!(lines[1].line, 4);
+        assert!(!lines[1].hit);
     }
 
     #[test]

@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::thread;
 use std::time::{Duration, Instant};
 
 use rizer_anchor::{Anchor, AnchorError, CleanupAction};
@@ -96,6 +97,9 @@ struct PeerCoverState {
     mode: CoverageMode,
 }
 
+/// Peer begin outcome: (node, (rpc, cover_state)) for each successful peer.
+type BeginOutcome = (Vec<(NodeName, (Rpc, PeerCoverState))>, Vec<NodeName>);
+
 // ---------------------------------------------------------------------------
 // ClusterCoverSession
 // ---------------------------------------------------------------------------
@@ -125,6 +129,16 @@ where
     A::Error: fmt::Display,
 {
     /// Begin a cluster-wide coverage session.
+    ///
+    /// Fans out `begin_peer` over every `Up` peer. The first-contact RPC
+    /// (`code:coverage_support/0`) may hit a transient `DistEvent::Closed`
+    /// rex-readiness race on freshly-opened dist connections. A per-peer retry
+    /// loop (up to 5 attempts total, 100 ms backoff) absorbs the race: the pool
+    /// is ticked between attempts so it can process the `Closed` event,
+    /// transition the peer through `Reconnecting`, and re-establish the
+    /// connection before the next attempt. Once `coverage_support` answers, the
+    /// connection is ready and the rest of `begin_peer` proceeds without
+    /// retrying.
     pub fn begin(
         pool: &'a mut Pool<A>,
         local_caller: LocalCaller,
@@ -134,26 +148,47 @@ where
         let local = local_caller.clone();
         let cfg = config.clone();
 
-        // fan_out to instrument each Up peer. Each closure invocation creates a
-        // fresh per-peer Rpc and PeerCoverState and returns them together.
-        let result: FanOutResult<(Rpc, PeerCoverState), String> = pool.fan_out(|_node, adapter| {
-            let mut rpc = Rpc::new(local.clone(), false);
-            let mut cs = PeerCoverState {
-                anchor_pid: None,
-                instrumented: Vec::new(),
-                resolved_path: CoverPath::Native,
-                mode: cfg.mode,
-            };
-            begin_peer(&mut rpc, adapter, &mut cs, &cfg, timeout)
-                .map(|()| (rpc, cs))
-                .map_err(|e| e.to_string())
-        });
+        // First pass: fan_out to all currently-Up peers.
+        let initial: FanOutResult<(Rpc, PeerCoverState), String> =
+            pool.fan_out(|_node, adapter| {
+                let mut rpc = Rpc::new(local.clone(), false);
+                let mut cs = PeerCoverState {
+                    anchor_pid: None,
+                    instrumented: Vec::new(),
+                    resolved_path: CoverPath::Native,
+                    mode: cfg.mode,
+                };
+                begin_peer(&mut rpc, adapter, &mut cs, &cfg, timeout)
+                    .map(|()| (rpc, cs))
+                    .map_err(|e| e.to_string())
+            });
 
         let mut rpcs: HashMap<NodeName, Rpc> = HashMap::new();
         let mut cover_state: HashMap<NodeName, PeerCoverState> = HashMap::new();
-        for (node, (rpc, cs)) in result.successes {
+        for (node, (rpc, cs)) in initial.successes {
             rpcs.insert(node.clone(), rpc);
             cover_state.insert(node, cs);
+        }
+
+        // Retry loop: absorb transient first-contact Closed races.
+        // OTP may close a freshly-opened dist connection before rex is wired
+        // into the kernel. Up to 4 more attempts (5 total) with a 100 ms
+        // backoff; the pool tick between attempts drives reconnect.
+        let mut pending: Vec<NodeName> = initial.failures.into_iter().map(|(n, _)| n).collect();
+        for _ in 0..4 {
+            if pending.is_empty() {
+                break;
+            }
+            // Let the pool process the Closed event and schedule a reconnect.
+            thread::sleep(Duration::from_millis(100));
+            pool.tick(Duration::from_millis(200));
+
+            let (new_ok, still_failed) = retry_begin_peers(pool, pending, &local, &cfg, timeout);
+            for (node, (rpc, cs)) in new_ok {
+                rpcs.insert(node.clone(), rpc);
+                cover_state.insert(node, cs);
+            }
+            pending = still_failed;
         }
 
         Ok(ClusterCoverSession {
@@ -218,6 +253,45 @@ where
 // ---------------------------------------------------------------------------
 // Per-peer operations
 // ---------------------------------------------------------------------------
+
+/// Attempt `begin_peer` once for each node in `pending` using the pool's live
+/// adapter. Returns `(successes, still-failing)`. Used by the retry loop in
+/// [`ClusterCoverSession::begin`].
+fn retry_begin_peers<A>(
+    pool: &mut Pool<A>,
+    pending: Vec<NodeName>,
+    local: &LocalCaller,
+    config: &CoverConfig,
+    timeout: Duration,
+) -> BeginOutcome
+where
+    A: Adapter,
+    A::Error: fmt::Display,
+{
+    let mut successes = Vec::new();
+    let mut failures = Vec::new();
+    for node in pending {
+        let adapter = match pool.get_or_connect(&node) {
+            Ok(a) => a,
+            Err(_) => {
+                failures.push(node);
+                continue;
+            }
+        };
+        let mut rpc = Rpc::new(local.clone(), false);
+        let mut cs = PeerCoverState {
+            anchor_pid: None,
+            instrumented: Vec::new(),
+            resolved_path: CoverPath::Native,
+            mode: config.mode,
+        };
+        match begin_peer(&mut rpc, adapter, &mut cs, config, timeout) {
+            Ok(()) => successes.push((node, (rpc, cs))),
+            Err(_) => failures.push(node),
+        }
+    }
+    (successes, failures)
+}
 
 fn begin_peer<A: Adapter>(
     rpc: &mut Rpc,
@@ -372,7 +446,12 @@ fn native_snapshot<A: Adapter>(
         );
         send_msg(adapter, msg)?;
         let reply = drive_pending(adapter, rpc, pending_id, timeout, "code:get_coverage/2")?;
-        parse_get_coverage(cs.mode, module.clone(), reply, &mut snap)?;
+        // Best-effort per module: skip NotCovered (module not instrumented).
+        match parse_get_coverage(cs.mode, module.clone(), reply, &mut snap) {
+            Ok(()) => {}
+            Err(CoverLiveError::NotCovered { .. }) => {}
+            Err(e) => return Err(e),
+        }
     }
     Ok(snap)
 }

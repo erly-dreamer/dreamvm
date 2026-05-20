@@ -218,16 +218,89 @@ fn unexpected_reply_on_get_coverage_wrong_shape() {
 }
 
 // ---------------------------------------------------------------------------
-// NotCovered: get_coverage/2 returns {error, not_supported}
-// (OTP returns this when the module was not compiled with coverage support)
+// NotCovered: get_coverage/2 returns {badrpc, {'EXIT', {badarg, _}}} or {error, _}
+// (module loaded before set_coverage_mode -- best-effort skip in survey)
 // ---------------------------------------------------------------------------
 
 #[test]
-fn not_covered_when_get_coverage_returns_error() {
-    // OTP returns {error, not_supported} when the module was not instrumented.
+fn not_covered_badrpc_exit_badarg_skipped_in_survey() {
+    // Over rpc:call (rex path), a remote badarg from get_coverage/2 surfaces
+    // as {badrpc, {'EXIT', {badarg, []}}}. This is the REAL rex shape --
+    // not the bare {'EXIT', {badarg, _}} -- which only arises on direct-call
+    // paths. The survey skips NotCovered modules; snapshot succeeds with empty
+    // module list.
     let pid = make_pid();
     let mut replies = complete_native_begin_after_anchor(&pid, vec![atom_term("mymod")]);
-    // snapshot: {error, not_supported}
+    // snapshot reply: {badrpc, {'EXIT', {badarg, []}}}
+    let exit_badarg = Term::Tuple(vec![
+        atom_term("EXIT"),
+        Term::Tuple(vec![atom_term("badarg"), Term::Nil]),
+    ]);
+    replies.push(Term::Tuple(vec![atom_term("badrpc"), exit_badarg]));
+
+    let (adapter, _sent) = MockAdapter::new(replies);
+    let mut rpc = mock_rpc();
+    let mut adapter = adapter;
+
+    let config = CoverConfig {
+        path: CoverPath::Native,
+        mode: CoverageMode::Function,
+        anchor_policy: AnchorPolicy::RequireAnchor,
+        module_filter: ModuleFilter::Include(vec![a("mymod")]),
+        companion_required_for_form_patch: true,
+    };
+
+    let mut session = CoverSession::begin(&mut rpc, &mut adapter, config, TIMEOUT).expect("begin");
+    let snap = session
+        .snapshot(TIMEOUT)
+        .expect("snapshot should succeed (NotCovered is skipped)");
+    assert!(
+        snap.modules.is_empty(),
+        "skipped NotCovered module; expected empty modules, got {:?}",
+        snap.modules
+    );
+}
+
+#[test]
+fn not_covered_direct_exit_badarg_skipped_in_survey() {
+    // Direct-call path (not via rpc:call): {'EXIT', {badarg, []}} can also
+    // appear. Preserved for completeness; not the primary rex shape.
+    let pid = make_pid();
+    let mut replies = complete_native_begin_after_anchor(&pid, vec![atom_term("mymod")]);
+    // snapshot reply: {'EXIT', {badarg, []}}
+    replies.push(Term::Tuple(vec![
+        atom_term("EXIT"),
+        Term::Tuple(vec![atom_term("badarg"), Term::Nil]),
+    ]));
+
+    let (adapter, _sent) = MockAdapter::new(replies);
+    let mut rpc = mock_rpc();
+    let mut adapter = adapter;
+
+    let config = CoverConfig {
+        path: CoverPath::Native,
+        mode: CoverageMode::Function,
+        anchor_policy: AnchorPolicy::RequireAnchor,
+        module_filter: ModuleFilter::Include(vec![a("mymod")]),
+        companion_required_for_form_patch: true,
+    };
+
+    let mut session = CoverSession::begin(&mut rpc, &mut adapter, config, TIMEOUT).expect("begin");
+    let snap = session
+        .snapshot(TIMEOUT)
+        .expect("snapshot should succeed (NotCovered is skipped)");
+    assert!(
+        snap.modules.is_empty(),
+        "skipped NotCovered module; expected empty modules, got {:?}",
+        snap.modules
+    );
+}
+
+#[test]
+fn not_covered_error_tuple_skipped_in_survey() {
+    // {error, _} also maps to NotCovered and is skipped in the best-effort survey.
+    let pid = make_pid();
+    let mut replies = complete_native_begin_after_anchor(&pid, vec![atom_term("mymod")]);
     replies.push(Term::Tuple(vec![
         atom_term("error"),
         atom_term("not_supported"),
@@ -246,12 +319,13 @@ fn not_covered_when_get_coverage_returns_error() {
     };
 
     let mut session = CoverSession::begin(&mut rpc, &mut adapter, config, TIMEOUT).expect("begin");
-    let result = session.snapshot(TIMEOUT);
-    let err = expect_err(result, "expected Err");
-    // OTP's {error, not_supported} is mapped to CoverNotAvailable in parse_get_coverage.
+    let snap = session
+        .snapshot(TIMEOUT)
+        .expect("snapshot should succeed (NotCovered is skipped)");
     assert!(
-        matches!(err, CoverLiveError::CoverNotAvailable { .. }),
-        "expected CoverNotAvailable for error/not_supported reply, got {err:?}"
+        snap.modules.is_empty(),
+        "expected empty modules after NotCovered skip, got {:?}",
+        snap.modules
     );
 }
 

@@ -1,20 +1,34 @@
 //! Real-OTP integration tests for `rizer-cover-live` (native path).
 //!
-//! All tests are `#[ignore]`-gated. Run directly:
-//!   cargo test -p rizer-cover-live --test realotp -- --ignored
+//! Run alongside the workspace suite:
+//!   cargo test -p rizer-cover-live --test realotp
 //!
 //! Requires `epmd` and `erl` on PATH (from the `mise.toml`-pinned OTP
-//! toolchain, OTP 27+). Self-skip gracefully via `OtpFixture::start`
-//! returning `None` when either binary is absent.
+//! toolchain, OTP 27+). Self-skip gracefully via the `if !epmd_available()`
+//! guard and `OtpFixture::start` returning `None` when either binary is absent.
 //!
-//! Scenarios:
-//! 1. Function mode: begin -> trigger -> snapshot (non-zero hits) -> reset ->
-//!    snapshot (zero hits) -> end.
-//! 2. FunctionCounters mode: begin -> trigger -> snapshot with call_count.
-//! 3. Line mode: begin against a module compiled with line-coverage support ->
-//!    trigger -> snapshot with line hits.
+//! # Design
 //!
-//! Each scenario uses `try_with_retry` per the established sibling-flake pattern.
+//! OTP's native coverage only instruments modules (re)loaded WHILE a coverage
+//! mode is active. Boot-loaded modules return `badarg` from `get_coverage/2`
+//! (surfaced as `{'EXIT', {badarg, _}}` over rpc). Sticky stdlib cannot be
+//! reloaded at all.
+//!
+//! Each scenario:
+//! 1. Creates a unique tmp dir and writes `covworker.erl` to it from Rust.
+//! 2. Compiles `covworker.erl` (with `+line_coverage`) using `erlc` from Rust
+//!    so the `.beam` is ready before the OTP node boots.
+//! 3. Boots a fixture node whose `-eval` adds the tmp dir to the code path and
+//!    (pre-instrumentation) loads `covworker`.
+//! 4. Opens two connections:
+//!    - `sess_conn` / `sess_rpc`: owned by the `CoverSession`.
+//!    - `aux_conn` / `aux_rpc`: for reload + drive calls (no borrow conflict).
+//! 5. Calls `CoverSession::begin` (sets the coverage mode on the peer).
+//! 6. Via `aux_conn`, re-loads `covworker` to instrument it.
+//! 7. Via `aux_conn`, calls `covworker:go/0` a deterministic number of times.
+//! 8. Asserts snapshot hits / call_counts via the session.
+//! 9. Resets and re-asserts zero hits.
+//! 10. Drives more calls, ends the session, asserts the final snapshot.
 
 use std::time::Duration;
 
@@ -22,8 +36,9 @@ use rizer_cover_live::{
     AnchorPolicy, CoverConfig, CoverPath, CoverSession, CoverageMode, ModuleFilter,
 };
 use rizer_erldist_blocking::DistConnection;
+use rizer_etf::Term;
 use rizer_otp_harness::{OtpFixture, OtpNodeSpec, epmd_available, erl_available, try_with_retry};
-use rizer_rpc::{LocalCaller, Rpc};
+use rizer_rpc::{LocalCaller, Rpc, Status};
 use rizer_symbols::Atom;
 
 fn a(s: &str) -> Atom {
@@ -32,13 +47,51 @@ fn a(s: &str) -> Atom {
 
 const TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Worker module that exercises `lists:seq/2` on a loop so we can trigger
-/// function calls from the Rust side via an RPC.
-const WORKER_EVAL: &str = "spawn(fun Loop() -> _ = lists:seq(1, 10), timer:sleep(50), Loop() end), \
-     timer:sleep(infinity)";
+const COVWORKER_SRC: &str = concat!(
+    "-module(covworker).\n",
+    "-export([go/0, helper/1]).\n",
+    "go() -> helper(1) + helper(2) + helper(3).\n",
+    "helper(X) -> X * 4.\n"
+);
 
-fn start_cover_node(name: &str) -> Option<OtpFixture> {
-    OtpFixture::start(&OtpNodeSpec::new(name).eval(WORKER_EVAL))
+/// Compile covworker.erl with `+line_coverage` using `erlc` from the host.
+///
+/// Returns the tmp dir path, or an error string. Both the `.erl` and `.beam`
+/// files are written to the returned directory.
+fn prepare_covworker(tmpdir: &str) -> Result<(), String> {
+    use std::fs;
+    use std::process::Command;
+
+    fs::create_dir_all(tmpdir).map_err(|e| format!("mkdir {tmpdir}: {e}"))?;
+
+    let src = format!("{tmpdir}/covworker.erl");
+    fs::write(&src, COVWORKER_SRC).map_err(|e| format!("write {src}: {e}"))?;
+
+    // Compile with +line_coverage so the same .beam works for all three modes.
+    let status = Command::new("erlc")
+        .args(["+line_coverage", "-o", tmpdir, &src])
+        .status()
+        .map_err(|e| format!("erlc spawn: {e}"))?;
+    if !status.success() {
+        return Err(format!("erlc failed: exit code {status}"));
+    }
+
+    Ok(())
+}
+
+fn start_cover_node(name: &str, tmpdir: &str) -> Option<OtpFixture> {
+    // The eval adds the pre-compiled covworker to the code path and loads it.
+    // This is the PRE-instrumentation load (before set_coverage_mode).
+    let eval = format!(
+        "true = code:add_path(\"{tmpdir}\"), \
+         {{module, covworker}} = code:load_file(covworker), \
+         timer:sleep(infinity)."
+    );
+    OtpFixture::start(
+        &OtpNodeSpec::new(name)
+            .eval(eval)
+            .readiness_timeout(Duration::from_secs(15)),
+    )
 }
 
 fn connect(
@@ -58,56 +111,135 @@ fn connect(
     Ok((conn, lc))
 }
 
+/// Drain one pending RPC call and return the reply.
+fn recv_reply(
+    rpc: &mut Rpc,
+    conn: &mut DistConnection,
+    pending_id: rizer_rpc::PendingId,
+) -> Result<Term, String> {
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    loop {
+        if std::time::Instant::now() >= deadline {
+            return Err("recv_reply timeout".to_owned());
+        }
+        let events = conn
+            .poll(Duration::from_millis(200))
+            .map_err(|e| format!("poll: {e}"))?;
+        for ev in &events {
+            rpc.on_event(ev);
+        }
+        while let Some(out) = rpc.take_outbound() {
+            conn.send(out).map_err(|e| format!("send outbound: {e}"))?;
+        }
+        match rpc.poll(pending_id) {
+            Status::Ready(reply) => return Ok(reply),
+            Status::Pending => {}
+            Status::Unknown => return Err("recv_reply: Status::Unknown".to_owned()),
+        }
+    }
+}
+
+/// Re-load `covworker` on the peer while the coverage mode is active so it
+/// becomes instrumented.
+fn reload_covworker(rpc: &mut Rpc, conn: &mut DistConnection) -> Result<(), String> {
+    let args = Term::List {
+        elements: vec![Term::Atom(a("covworker"))],
+        tail: Box::new(Term::Nil),
+    };
+    let (pending_id, msg) = rpc.call(a("code"), a("load_file"), args);
+    conn.send(msg).map_err(|e| format!("send reload: {e}"))?;
+    let reply = recv_reply(rpc, conn, pending_id)?;
+    match &reply {
+        Term::Tuple(elems) if elems.len() == 2 => {
+            if matches!(&elems[0], Term::Atom(a) if a.as_str() == "module") {
+                return Ok(());
+            }
+            Err(format!("reload load_file failed: {reply:?}"))
+        }
+        _ => Err(format!("reload load_file unexpected: {reply:?}")),
+    }
+}
+
+/// RPC `covworker:go()` exactly `n` times (deterministic hit count).
+fn drive_covworker(rpc: &mut Rpc, conn: &mut DistConnection, n: u32) -> Result<(), String> {
+    for _ in 0..n {
+        let (pending_id, msg) = rpc.call(a("covworker"), a("go"), Term::Nil);
+        conn.send(msg).map_err(|e| format!("send go: {e}"))?;
+        recv_reply(rpc, conn, pending_id)?;
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
-// Scenario 1: Function mode
+// Scenario 1: Function mode (booleans)
 // ---------------------------------------------------------------------------
 
-/// Function mode: begin -> snapshot (hits) -> reset -> snapshot (zero) -> end.
+/// Function mode: setup -> begin -> reload -> drive 3 -> snapshot (hits)
+/// -> reset -> snapshot (zero) -> drive 2 -> end (non-zero final).
+///
+/// Two connections avoid borrow-checker conflicts: `CoverSession` holds
+/// exclusive `&mut` to `sess_rpc`/`sess_conn`; reload and drive use `aux_*`.
 #[test]
-#[ignore]
 fn native_function_mode_begin_snapshot_reset_end() {
     if !epmd_available() || !erl_available() {
         return;
+    }
+    let tmpdir = "/tmp/rizer_cov_fn1";
+    if prepare_covworker(tmpdir).is_err() {
+        return; // Skip if erlc is not available.
     }
     let result: Result<(), String> = try_with_retry(
         3,
         Duration::from_secs(2),
         |_e: &String| true,
         || {
-            let fixture = match start_cover_node("coverlive_fn1") {
+            let fixture = match start_cover_node("coverlive_fn1", tmpdir) {
                 Some(f) => f,
                 None => return Ok(()),
             };
 
-            let (mut conn, lc) = connect(&fixture, "coverlive_fn1_client")?;
-            let mut rpc = Rpc::new(lc, false);
+            // Session connection (held by CoverSession for its lifetime).
+            let (mut sess_conn, sess_lc) = connect(&fixture, "coverlive_fn1_sess")?;
+            let mut sess_rpc = Rpc::new(sess_lc, false);
+
+            // Auxiliary connection for reload + drive (no borrow conflict).
+            let (mut aux_conn, aux_lc) = connect(&fixture, "coverlive_fn1_aux")?;
+            let mut aux_rpc = Rpc::new(aux_lc, false);
 
             let config = CoverConfig {
                 path: CoverPath::Native,
                 mode: CoverageMode::Function,
-                anchor_policy: AnchorPolicy::RequireAnchor,
-                module_filter: ModuleFilter::Include(vec![a("lists")]),
+                anchor_policy: AnchorPolicy::NoAnchor,
+                module_filter: ModuleFilter::Include(vec![a("covworker")]),
                 companion_required_for_form_patch: true,
             };
 
-            let mut session = CoverSession::begin(&mut rpc, &mut conn, config, TIMEOUT)
+            // begin sets the coverage mode; covworker not yet instrumented.
+            let mut session = CoverSession::begin(&mut sess_rpc, &mut sess_conn, config, TIMEOUT)
                 .map_err(|e| format!("begin: {e:?}"))?;
 
-            // Worker is already looping; wait briefly for hits to accumulate.
-            std::thread::sleep(Duration::from_millis(300));
+            // Reload to instrument.
+            reload_covworker(&mut aux_rpc, &mut aux_conn)?;
+
+            // Drive 3 calls.
+            drive_covworker(&mut aux_rpc, &mut aux_conn, 3)?;
 
             let snap1 = session
                 .snapshot(TIMEOUT)
                 .map_err(|e| format!("snapshot1: {e:?}"))?;
-
-            // Expect at least one function with non-zero hits.
-            let has_hits = snap1.modules.iter().any(|mc| {
-                mc.functions
-                    .iter()
-                    .any(|fc| fc.clauses.iter().any(|c| c.hit))
-            });
+            let cov_mod = snap1
+                .modules
+                .iter()
+                .find(|m| m.module.as_str() == "covworker")
+                .ok_or("covworker not in snapshot1")?;
+            let has_hits = cov_mod
+                .functions
+                .iter()
+                .any(|fc| fc.clauses.iter().any(|c| c.hit));
             if !has_hits {
-                return Err("expected non-zero function hits after worker ran".to_owned());
+                return Err(format!(
+                    "expected function hits after 3 calls; cov_mod: {cov_mod:?}"
+                ));
             }
 
             session
@@ -117,17 +249,31 @@ fn native_function_mode_begin_snapshot_reset_end() {
             let snap2 = session
                 .snapshot(TIMEOUT)
                 .map_err(|e| format!("snapshot2: {e:?}"))?;
-            // After reset, all counters should be zero.
-            let still_has_hits = snap2.modules.iter().any(|mc| {
+            let still_hits = snap2.modules.iter().any(|mc| {
                 mc.functions
                     .iter()
                     .any(|fc| fc.clauses.iter().any(|c| c.hit))
             });
-            if still_has_hits {
+            if still_hits {
                 return Err("expected zero hits after reset".to_owned());
             }
 
-            let _final_snap = session.end(TIMEOUT).map_err(|e| format!("end: {e:?}"))?;
+            drive_covworker(&mut aux_rpc, &mut aux_conn, 2)?;
+
+            let final_snap = session.end(TIMEOUT).map_err(|e| format!("end: {e:?}"))?;
+            let final_mod = final_snap
+                .modules
+                .iter()
+                .find(|m| m.module.as_str() == "covworker")
+                .ok_or("covworker not in final snapshot")?;
+            let final_hits = final_mod
+                .functions
+                .iter()
+                .any(|fc| fc.clauses.iter().any(|c| c.hit));
+            if !final_hits {
+                return Err("expected hits in final snapshot after 2 post-reset calls".to_owned());
+            }
+
             Ok(())
         },
     );
@@ -135,14 +281,18 @@ fn native_function_mode_begin_snapshot_reset_end() {
 }
 
 // ---------------------------------------------------------------------------
-// Scenario 2: FunctionCounters mode
+// Scenario 2: FunctionCounters mode (integer call_count)
 // ---------------------------------------------------------------------------
 
-/// FunctionCounters mode: begin -> trigger -> snapshot with non-zero call_count.
+/// FunctionCounters mode: setup -> begin -> reload -> drive 3 ->
+/// snapshot: go/0 has call_count == Some(3).
 #[test]
-#[ignore]
 fn native_function_counters_mode_snapshot_has_call_counts() {
     if !epmd_available() || !erl_available() {
+        return;
+    }
+    let tmpdir = "/tmp/rizer_cov_fc1";
+    if prepare_covworker(tmpdir).is_err() {
         return;
     }
     let result: Result<(), String> = try_with_retry(
@@ -150,40 +300,52 @@ fn native_function_counters_mode_snapshot_has_call_counts() {
         Duration::from_secs(2),
         |_e: &String| true,
         || {
-            let fixture = match start_cover_node("coverlive_fc1") {
+            let fixture = match start_cover_node("coverlive_fc1", tmpdir) {
                 Some(f) => f,
                 None => return Ok(()),
             };
 
-            let (mut conn, lc) = connect(&fixture, "coverlive_fc1_client")?;
-            let mut rpc = Rpc::new(lc, false);
+            let (mut sess_conn, sess_lc) = connect(&fixture, "coverlive_fc1_sess")?;
+            let mut sess_rpc = Rpc::new(sess_lc, false);
+
+            let (mut aux_conn, aux_lc) = connect(&fixture, "coverlive_fc1_aux")?;
+            let mut aux_rpc = Rpc::new(aux_lc, false);
 
             let config = CoverConfig {
                 path: CoverPath::Native,
                 mode: CoverageMode::FunctionCounters,
-                anchor_policy: AnchorPolicy::RequireAnchor,
-                module_filter: ModuleFilter::Include(vec![a("lists")]),
+                anchor_policy: AnchorPolicy::NoAnchor,
+                module_filter: ModuleFilter::Include(vec![a("covworker")]),
                 companion_required_for_form_patch: true,
             };
 
-            let mut session = CoverSession::begin(&mut rpc, &mut conn, config, TIMEOUT)
+            let mut session = CoverSession::begin(&mut sess_rpc, &mut sess_conn, config, TIMEOUT)
                 .map_err(|e| format!("begin: {e:?}"))?;
 
-            std::thread::sleep(Duration::from_millis(300));
+            reload_covworker(&mut aux_rpc, &mut aux_conn)?;
+            drive_covworker(&mut aux_rpc, &mut aux_conn, 3)?;
 
             let snap = session
                 .snapshot(TIMEOUT)
                 .map_err(|e| format!("snapshot: {e:?}"))?;
+            let cov_mod = snap
+                .modules
+                .iter()
+                .find(|m| m.module.as_str() == "covworker")
+                .ok_or("covworker not in snapshot")?;
 
-            let has_counter = snap.modules.iter().any(|mc| {
-                mc.functions.iter().any(|fc| {
-                    fc.clauses
-                        .iter()
-                        .any(|c| c.call_count.is_some() && c.call_count.unwrap() > 0)
-                })
-            });
-            if !has_counter {
-                return Err("expected call_count > 0 in FunctionCounters mode".to_owned());
+            // go/0 must have call_count == Some(3).
+            let go_fn = cov_mod
+                .functions
+                .iter()
+                .find(|f| f.function.as_str() == "go" && f.arity == 0)
+                .ok_or("go/0 not in snapshot")?;
+            let clause = go_fn.clauses.first().ok_or("go/0 has no clause coverage")?;
+            if clause.call_count != Some(3) {
+                return Err(format!(
+                    "expected call_count == Some(3) for go/0, got {:?}",
+                    clause.call_count
+                ));
             }
 
             session.end(TIMEOUT).map_err(|e| format!("end: {e:?}"))?;
@@ -194,17 +356,18 @@ fn native_function_counters_mode_snapshot_has_call_counts() {
 }
 
 // ---------------------------------------------------------------------------
-// Scenario 3: Line mode
+// Scenario 3: Line mode (line hits)
 // ---------------------------------------------------------------------------
 
-/// Line mode against `lists` (compiled with line-coverage support on OTP 27+).
-///
-/// OTP 27 compiles stdlib with line-coverage metadata; `lists:seq/2` should
-/// produce line hits when mode = Line.
+/// Line mode: setup (compiled with line_coverage) -> begin -> reload ->
+/// drive 3 -> snapshot has line hits for covworker.
 #[test]
-#[ignore]
 fn native_line_mode_snapshot_has_line_hits() {
     if !epmd_available() || !erl_available() {
+        return;
+    }
+    let tmpdir = "/tmp/rizer_cov_line1";
+    if prepare_covworker(tmpdir).is_err() {
         return;
     }
     let result: Result<(), String> = try_with_retry(
@@ -212,37 +375,50 @@ fn native_line_mode_snapshot_has_line_hits() {
         Duration::from_secs(2),
         |_e: &String| true,
         || {
-            let fixture = match start_cover_node("coverlive_line1") {
+            let fixture = match start_cover_node("coverlive_line1", tmpdir) {
                 Some(f) => f,
                 None => return Ok(()),
             };
 
-            let (mut conn, lc) = connect(&fixture, "coverlive_line1_client")?;
-            let mut rpc = Rpc::new(lc, false);
+            let (mut sess_conn, sess_lc) = connect(&fixture, "coverlive_line1_sess")?;
+            let mut sess_rpc = Rpc::new(sess_lc, false);
+
+            let (mut aux_conn, aux_lc) = connect(&fixture, "coverlive_line1_aux")?;
+            let mut aux_rpc = Rpc::new(aux_lc, false);
 
             let config = CoverConfig {
                 path: CoverPath::Native,
                 mode: CoverageMode::Line,
-                anchor_policy: AnchorPolicy::RequireAnchor,
-                module_filter: ModuleFilter::Include(vec![a("lists")]),
+                anchor_policy: AnchorPolicy::NoAnchor,
+                module_filter: ModuleFilter::Include(vec![a("covworker")]),
                 companion_required_for_form_patch: true,
             };
 
-            let mut session = CoverSession::begin(&mut rpc, &mut conn, config, TIMEOUT)
+            let mut session = CoverSession::begin(&mut sess_rpc, &mut sess_conn, config, TIMEOUT)
                 .map_err(|e| format!("begin: {e:?}"))?;
 
-            std::thread::sleep(Duration::from_millis(300));
+            reload_covworker(&mut aux_rpc, &mut aux_conn)?;
+            drive_covworker(&mut aux_rpc, &mut aux_conn, 3)?;
 
             let snap = session
                 .snapshot(TIMEOUT)
                 .map_err(|e| format!("snapshot: {e:?}"))?;
+            let cov_mod = snap
+                .modules
+                .iter()
+                .find(|m| m.module.as_str() == "covworker")
+                .ok_or("covworker not in snapshot")?;
 
-            // Line mode snapshots should have line_coverage populated (or at
-            // least function entries). If the module was not compiled with
-            // [line_coverage] the snapshot will be empty; that is also
-            // acceptable behaviour at v0.1.
-            // The important assertion is that `begin` and `snapshot` return Ok.
-            let _ = snap;
+            // Line coverage collected under a single placeholder function.
+            let has_line_hits = cov_mod
+                .functions
+                .iter()
+                .any(|fc| fc.line_coverage.iter().any(|lc| lc.hit));
+            if !has_line_hits {
+                return Err(format!(
+                    "expected line hits after 3 calls; cov_mod: {cov_mod:?}"
+                ));
+            }
 
             session.end(TIMEOUT).map_err(|e| format!("end: {e:?}"))?;
             Ok(())

@@ -493,9 +493,16 @@ fn native_snapshot<A: Adapter>(
         );
         send_msg(adapter, msg)?;
         let reply = drive_pending(adapter, rpc, pending_id, timeout, "code:get_coverage/2")?;
-        // Surface errors per-module; a not-supported module lands in errors but
-        // we continue so the rest of the module set is still snapshotted.
-        parse_get_coverage(mode, module.clone(), reply, &mut snap)?;
+        // Best-effort per module: a module that returns NotCovered (was loaded
+        // before set_coverage_mode, or is sticky stdlib) is skipped -- not a
+        // hard failure. Only a transport or genuinely unexpected reply aborts.
+        match parse_get_coverage(mode, module.clone(), reply, &mut snap) {
+            Ok(()) => {}
+            Err(CoverLiveError::NotCovered { .. }) => {
+                // Module not instrumented; skip it and continue the survey.
+            }
+            Err(e) => return Err(e),
+        }
     }
     Ok(snap)
 }
