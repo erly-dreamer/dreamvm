@@ -53,20 +53,38 @@ only that branch *labels* are stub-quality. The scope-doc "concrete
 consumer" framing on quoted/dbgi (and cover-live's "needs a join layer"
 deferral) was over-scoped -- needs an honesty pass.
 
-Phasing (forced order 1->2->3):
-- **Phase 1 (`rizer-erl-rewrite`, shipped `ready`):** enrich
-  `InstrumentContext` (additive, pre-1.0) with `arm_index` / `arm_total` /
-  `branch_node_line` / `branch_kind` / `generated`; the `EveryBranch`
-  instrument walk already visits these nodes but discards the facts.
-  `BranchLabel::Clause { index, total }` is sufficient -- no new variants.
-- **Phase 2 (`rizer-cover-live`):** thread the enriched context into
-  `SiteInfo` and rewrite `map_branch_snapshot` (form_patch.rs ~456) to emit
-  real `original_line` (branch-node line) + `BranchLabel` + a `generated`
-  flag on `BranchCoverage`. Completes Erlang branch coverage.
+Design decided after a focused architecture pass (verified): the active
+area has three duplicated recursive `Expr` walks (`walk_expr_bottom_up` in
+walk.rs -- the canonical compiler-checked one, used only by
+`DesugarBooleanOps`; `renumber_expr`; `instrument_expr`), a **dead**
+`RenumberForBranches`/`BranchMap`/`BranchEntry`/`RenumberStrategy` pathway
+(zero live consumers -- cover-live built its own `SiteInfo` path and
+stubbed labels; synthetic-line IDs unused), and a **real correctness bug**:
+the `EveryBranch` instrument walk only descends into `Block`/`Call` and
+`instrument_clauses` keeps arm bodies verbatim, so branches nested in
+tuples / match RHS / arm bodies are silently uninstrumented (undercounts).
+Chosen design = unify + retire + fix (best design, no backcompat):
+
+- **Phase 1 (`rizer-erl-rewrite`, shipped `ready`):** reimplement the
+  `EveryBranch` instrument walk on `walk_expr_bottom_up` (fixes the
+  nested-branch bug, deletes the bespoke recursion); enrich
+  `InstrumentContext` with `arm_total` / `branch_node_line` / `branch_kind`
+  (new `BranchKind` enum) / `generated`; extract `BranchLabel` + `BranchKind`
+  into a `branch.rs` vocabulary module (cover-live re-exports `BranchLabel`);
+  delete `RenumberForBranches`/`BranchMap`/`BranchEntry`/`RenumberStrategy`,
+  renumber.rs, its lib.rs export, and property tests 3/4 (they test the
+  deleted BranchMap). `BranchLabel::Clause { index, total }` stays -- no new
+  variants. Behavior change (more sites instrumented = the fix) -> regenerate
+  golden fixtures + re-run the differential/round-trip. Net-negative LOC.
+- **Phase 2 (`rizer-cover-live`):** thread enriched context into `SiteInfo`,
+  rewrite `map_branch_snapshot` (form_patch.rs ~456) for real
+  `original_line` (branch-node line) + `BranchLabel` + a `generated` flag on
+  `BranchCoverage`; fix the stale comment at form_patch.rs:470. Completes
+  Erlang branch coverage.
 - **Phase 3 (`rizer-cover-live`):** Elixir realotp fixture
-  (`case`/`cond`/`if`) through `CoverPath::FormPatch` branch mode; assert
-  branch lines == `.ex` source lines; decide `generated`-arm policy
-  (count + flag, let the report suppress). Near-zero new code.
+  (`case`/`cond`/`if`) via `CoverPath::FormPatch` branch mode; assert branch
+  lines == `.ex` source lines; `generated`-arm policy (count + flag, report
+  suppresses). Near-zero new code.
 
 Then **`rizer-elixir-spec`** (consumes dbgi's raw `Spec`/`TypeDef`/`Callback`
 terms; the real validation consumer for dbgi). Oracle-bearing -> split the
