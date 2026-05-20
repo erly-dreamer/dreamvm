@@ -11,7 +11,10 @@
 //! **No fallback fabrication.** Any unexpected shape returns a typed error
 //! carrying a `TermDescription` of the bad term; nothing is synthesised.
 
-use rizer_etf::{Term, term_to_u64};
+use rizer_etf::{
+    Term, expect_atom as etf_expect_atom, expect_bool as etf_expect_bool,
+    expect_nonneg_integer as etf_expect_nonneg_integer, expect_pid as etf_expect_pid,
+};
 use rizer_symbols::{Atom, Pid, Port};
 
 use crate::error::{PortInfoError, describe_term};
@@ -316,45 +319,23 @@ fn require_nonneg_integer(
     key: &'static str,
     call: &'static str,
 ) -> Result<u64, PortInfoError> {
-    term_to_u64(t).ok_or_else(|| PortInfoError::WrongValueType {
-        key,
-        call,
-        got: describe_term(t),
-    })
+    etf_expect_nonneg_integer(t).map_err(|got| PortInfoError::WrongValueType { key, call, got })
 }
 
 fn require_pid(t: &Term, key: &'static str, call: &'static str) -> Result<Pid, PortInfoError> {
-    match t {
-        Term::Pid(p) => Ok(p.clone()),
-        other => Err(PortInfoError::WrongValueType {
-            key,
-            call,
-            got: describe_term(other),
-        }),
-    }
+    etf_expect_pid(t).map_err(|got| PortInfoError::WrongValueType { key, call, got })
 }
 
 fn require_atom(t: &Term, key: &'static str, call: &'static str) -> Result<Atom, PortInfoError> {
-    match t {
-        Term::Atom(a) => Ok(a.clone()),
-        other => Err(PortInfoError::WrongValueType {
-            key,
-            call,
-            got: describe_term(other),
-        }),
-    }
+    etf_expect_atom(t).map_err(|got| PortInfoError::WrongValueType { key, call, got })
 }
 
-fn require_boolean(t: &Term, key: &'static str, call: &'static str) -> Result<bool, PortInfoError> {
-    match t {
-        Term::Atom(a) if a.as_str() == "true" => Ok(true),
-        Term::Atom(a) if a.as_str() == "false" => Ok(false),
-        other => Err(PortInfoError::WrongValueType {
-            key,
-            call,
-            got: describe_term(other),
-        }),
-    }
+fn require_boolean(
+    t: &Term,
+    key: &'static str,
+    call: &'static str,
+) -> Result<bool, PortInfoError> {
+    etf_expect_bool(t).map_err(|got| PortInfoError::WrongValueType { key, call, got })
 }
 
 fn require_locking(t: &Term, call: &'static str) -> Result<Locking, PortInfoError> {
