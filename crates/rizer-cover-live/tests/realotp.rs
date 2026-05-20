@@ -691,3 +691,115 @@ fn fp_branch_mode_snapshot_has_branch_hits() {
     );
     result.expect("all retry attempts failed");
 }
+
+// ---------------------------------------------------------------------------
+// Form-patch Line/LineCounters mode
+// ---------------------------------------------------------------------------
+
+/// Form-patch LineCounters mode: begin (FormPatch, LineCounters) ->
+/// drive 3 calls -> snapshot has line hits with correct call_counts.
+///
+/// covworker has two executable lines:
+///   line 3: `go() -> helper(1) + helper(2) + helper(3).`
+///   line 4: `helper(X) -> X * 4.`
+///
+/// After 3 calls to go/0:
+///   line 3: call_count = 3 (go/0 body entered 3 times)
+///   line 4: call_count = 9 (helper/1 called 3 times per go/0 call)
+#[test]
+fn fp_line_counters_mode_snapshot_has_line_hits() {
+    if !epmd_available() || !erl_available() {
+        return;
+    }
+    let tmpdir = "/tmp/rizer_cov_fp_lc1";
+    if prepare_covworker_debug_info(tmpdir).is_err() {
+        return;
+    }
+    let result: Result<(), String> = try_with_retry(
+        3,
+        Duration::from_secs(2),
+        |_e: &String| true,
+        || {
+            let fixture = match start_form_patch_node("coverlive_fp_lc1", tmpdir, "covworker") {
+                Some(f) => f,
+                None => return Ok(()),
+            };
+
+            let (mut sess_conn, sess_lc) = connect(&fixture, "coverlive_fp_lc1_sess")?;
+            let mut sess_rpc = Rpc::new(sess_lc, false);
+
+            let (mut aux_conn, aux_lc) = connect(&fixture, "coverlive_fp_lc1_aux")?;
+            let mut aux_rpc = Rpc::new(aux_lc, false);
+
+            let config = CoverConfig {
+                path: CoverPath::FormPatch,
+                mode: CoverageMode::LineCounters,
+                anchor_policy: AnchorPolicy::RequireAnchor,
+                module_filter: ModuleFilter::Include(vec![a("covworker")]),
+                companion_required_for_form_patch: true,
+            };
+
+            // begin: cover_instrument rewrites + loads covworker with EveryLine sites.
+            let mut session = CoverSession::begin(&mut sess_rpc, &mut sess_conn, config, TIMEOUT)
+                .map_err(|e| format!("begin: {e:?}"))?;
+
+            // Drive 3 calls to go/0.
+            drive_covworker(&mut aux_rpc, &mut aux_conn, 3)?;
+
+            let snap = session
+                .snapshot(TIMEOUT)
+                .map_err(|e| format!("snapshot: {e:?}"))?;
+            let cov_mod = snap
+                .modules
+                .iter()
+                .find(|m| m.module.as_str() == "covworker")
+                .ok_or("covworker not in snapshot")?;
+
+            // Must have line hits.
+            let has_line_hits = cov_mod
+                .functions
+                .iter()
+                .any(|fc| fc.line_coverage.iter().any(|lc| lc.hit));
+            if !has_line_hits {
+                return Err(format!(
+                    "expected line hits after 3 calls; cov_mod: {cov_mod:?}"
+                ));
+            }
+
+            // Collect all LineCoverage entries across all functions.
+            let all_lines: Vec<_> = cov_mod
+                .functions
+                .iter()
+                .flat_map(|fc| fc.line_coverage.iter())
+                .collect();
+
+            // Line 3 (go/0 body): called 3 times.
+            let lc3 = all_lines
+                .iter()
+                .find(|l| l.line == 3)
+                .ok_or_else(|| format!("line 3 missing from snapshot; all_lines: {all_lines:?}"))?;
+            if lc3.call_count != Some(3) {
+                return Err(format!(
+                    "expected line 3 call_count == Some(3), got {:?}",
+                    lc3.call_count
+                ));
+            }
+
+            // Line 4 (helper/1 body): called 9 times (3 per go/0 call).
+            let lc4 = all_lines
+                .iter()
+                .find(|l| l.line == 4)
+                .ok_or_else(|| format!("line 4 missing from snapshot; all_lines: {all_lines:?}"))?;
+            if lc4.call_count != Some(9) {
+                return Err(format!(
+                    "expected line 4 call_count == Some(9), got {:?}",
+                    lc4.call_count
+                ));
+            }
+
+            session.end(TIMEOUT).map_err(|e| format!("end: {e:?}"))?;
+            Ok(())
+        },
+    );
+    result.expect("all retry attempts failed");
+}

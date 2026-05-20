@@ -27,8 +27,10 @@
 //!   RPC `rizer_companion:cover_uncover(Module, OriginalBin)` -> `ok` | `{error, _}`.
 //!   Best-effort on `Drop`.
 //!
-//! `Line` / `LineCounters` on FormPatch return `CoverModeUnsupported` (per-line
-//! sites not yet emitted; deferred to chunk-B Elixir followup).
+//! `Line` / `LineCounters` on FormPatch use `InstrumentSite::EveryLine` from
+//! `rizer-erl-rewrite`: one bump per unique source line per body sequence.
+//! The site table records `ctx.line` per site; `map_line_snapshot` converts
+//! the counter array to `LineCoverage` entries grouped under each function.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -45,7 +47,7 @@ use rizer_symbols::Atom;
 use crate::error::CoverLiveError;
 use crate::types::{
     BranchCoverage, BranchLabel, ClauseCoverage, CoverPath, CoverageMode, CoverageSnapshot,
-    FunctionCoverage, ModuleCoverage,
+    FunctionCoverage, LineCoverage, ModuleCoverage,
 };
 
 // ---------------------------------------------------------------------------
@@ -236,14 +238,6 @@ pub(crate) fn build_instrument_pass(
     mode: CoverageMode,
     module_name: Atom,
 ) -> Result<(Instrument, SiteTableRef), CoverLiveError> {
-    // Line / LineCounters: not yet supported on form-patch.
-    if matches!(mode, CoverageMode::Line | CoverageMode::LineCounters) {
-        return Err(CoverLiveError::CoverModeUnsupported {
-            mode,
-            path: CoverPath::FormPatch,
-        });
-    }
-
     let site_table: Arc<Mutex<Vec<SiteInfo>>> = Arc::new(Mutex::new(Vec::new()));
     let site_table_clone = Arc::clone(&site_table);
     let module_atom = module_name.clone();
@@ -315,8 +309,7 @@ pub(crate) fn build_instrument_pass(
             vec![InstrumentSite::EveryBranch]
         }
         CoverageMode::Line | CoverageMode::LineCounters => {
-            // Already handled above; unreachable here.
-            unreachable!("Line/LineCounters guarded above")
+            vec![InstrumentSite::EveryLine]
         }
     };
 
@@ -400,13 +393,8 @@ pub(crate) fn map_snapshot(
             map_function_snapshot(module_atom, counts, site_table, mode)
         }
         CoverageMode::Branch => map_branch_snapshot(module_atom, counts, site_table),
-        _ => {
-            // Line/LineCounters are rejected before we ever get here.
-            // Returning empty coverage is the safe fallback if somehow reached.
-            ModuleCoverage {
-                module: module_atom,
-                functions: vec![],
-            }
+        CoverageMode::Line | CoverageMode::LineCounters => {
+            map_line_snapshot(module_atom, counts, site_table, mode)
         }
     }
 }
@@ -524,6 +512,70 @@ fn map_branch_snapshot(
                 clauses,
                 line_coverage: vec![],
                 branch_coverage,
+            }
+        })
+        .collect();
+
+    ModuleCoverage {
+        module: module_atom,
+        functions,
+    }
+}
+
+fn map_line_snapshot(
+    module_atom: Atom,
+    counts: &[u64],
+    site_table: &[SiteInfo],
+    mode: CoverageMode,
+) -> ModuleCoverage {
+    use std::collections::BTreeMap;
+
+    // Group EveryLine sites by (function, arity).  Within each group, each
+    // site represents one unique source line (deduped by the EveryLine pass).
+    // Multiple sites can share the same line number when the line appears in
+    // more than one body sequence (e.g. a line inside a case clause AND the
+    // surrounding function clause body); we merge them by summing counts.
+    let mut groups: BTreeMap<(String, u32), Vec<&SiteInfo>> = BTreeMap::new();
+    for info in site_table {
+        groups
+            .entry((info.function.as_str().to_owned(), info.arity))
+            .or_default()
+            .push(info);
+    }
+
+    let functions = groups
+        .into_values()
+        .map(|sites| {
+            let first = sites[0];
+
+            // Aggregate counts per line number (sum across all sites for the
+            // same line so overlapping body sequences don't double-count hits
+            // in the boolean sense).
+            let mut line_totals: BTreeMap<u32, u64> = BTreeMap::new();
+            for site in &sites {
+                let count = counts.get(site.index as usize).copied().unwrap_or(0);
+                *line_totals.entry(site.line).or_insert(0) += count;
+            }
+
+            let line_coverage = line_totals
+                .into_iter()
+                .map(|(line, total)| LineCoverage {
+                    line,
+                    hit: total > 0,
+                    call_count: if matches!(mode, CoverageMode::LineCounters) {
+                        Some(total)
+                    } else {
+                        None
+                    },
+                })
+                .collect();
+
+            FunctionCoverage {
+                function: first.function.clone(),
+                arity: first.arity,
+                clauses: vec![],
+                line_coverage,
+                branch_coverage: vec![],
             }
         })
         .collect();
@@ -795,14 +847,6 @@ pub(crate) fn fp_instrument_modules<A: rizer_erldist::Adapter>(
     mode: CoverageMode,
     timeout: Duration,
 ) -> Result<Vec<FormPatchModuleState>, CoverLiveError> {
-    // Reject Line/LineCounters eagerly.
-    if matches!(mode, CoverageMode::Line | CoverageMode::LineCounters) {
-        return Err(CoverLiveError::CoverModeUnsupported {
-            mode,
-            path: CoverPath::FormPatch,
-        });
-    }
-
     let mut states = Vec::with_capacity(modules.len());
 
     for module in modules {
@@ -1250,35 +1294,81 @@ mod tests {
         assert!(!fc.branch_coverage[1].hit);
     }
 
-    // ---- Line / LineCounters on FormPatch -> CoverModeUnsupported ----
+    // ---- Line / LineCounters on FormPatch -> EveryLine instrumentation ----
 
     #[test]
-    fn line_mode_on_form_patch_returns_unsupported() {
+    fn line_mode_on_form_patch_builds_pass() {
+        // Line mode now succeeds; the pass uses InstrumentSite::EveryLine.
         let result = build_instrument_pass(CoverageMode::Line, atom("m"));
-        assert!(
-            matches!(
-                &result,
-                Err(CoverLiveError::CoverModeUnsupported {
-                    mode: CoverageMode::Line,
-                    path: CoverPath::FormPatch,
-                })
-            ),
-            "Line mode on FormPatch must be CoverModeUnsupported"
-        );
+        assert!(result.is_ok(), "Line mode on FormPatch must succeed");
     }
 
     #[test]
-    fn line_counters_mode_on_form_patch_returns_unsupported() {
+    fn line_counters_mode_on_form_patch_builds_pass() {
         let result = build_instrument_pass(CoverageMode::LineCounters, atom("m"));
-        assert!(
-            matches!(
-                &result,
-                Err(CoverLiveError::CoverModeUnsupported {
-                    mode: CoverageMode::LineCounters,
-                    path: CoverPath::FormPatch,
-                })
-            ),
-            "LineCounters mode on FormPatch must be CoverModeUnsupported"
+        assert!(result.is_ok(), "LineCounters mode on FormPatch must succeed");
+    }
+
+    // ---- map_line_snapshot ----
+
+    #[test]
+    fn map_line_snapshot_line_mode_hit_and_no_call_count() {
+        // Two sites on different lines; first hit, second not.
+        // site: (function, arity, clause_index, line)
+        let sites = make_sites(&[("go", 0, 0, 3), ("go", 0, 0, 4)]);
+        let counts = vec![2u64, 0u64];
+        let mc = map_snapshot(atom("linemod"), &counts, &sites, CoverageMode::Line);
+        assert_eq!(mc.functions.len(), 1);
+        let fc = &mc.functions[0];
+        assert_eq!(
+            fc.line_coverage.len(),
+            2,
+            "two distinct lines -> two entries"
         );
+        let lc3 = fc.line_coverage.iter().find(|l| l.line == 3).unwrap();
+        let lc4 = fc.line_coverage.iter().find(|l| l.line == 4).unwrap();
+        assert!(lc3.hit, "line 3 must be hit");
+        assert_eq!(lc3.call_count, None, "Line mode has no call_count");
+        assert!(!lc4.hit, "line 4 must not be hit");
+        assert_eq!(lc4.call_count, None);
+    }
+
+    #[test]
+    fn map_line_snapshot_line_counters_mode_has_call_count() {
+        let sites = make_sites(&[("go", 0, 0, 3)]);
+        let counts = vec![5u64];
+        let mc = map_snapshot(
+            atom("linecmod"),
+            &counts,
+            &sites,
+            CoverageMode::LineCounters,
+        );
+        let lc = &mc.functions[0].line_coverage[0];
+        assert_eq!(lc.line, 3);
+        assert!(lc.hit);
+        assert_eq!(lc.call_count, Some(5));
+    }
+
+    #[test]
+    fn map_line_snapshot_two_functions_produce_separate_entries() {
+        // Sites spanning two functions; each function gets its own line_coverage.
+        let sites = make_sites(&[("go", 0, 0, 3), ("helper", 1, 0, 4)]);
+        let counts = vec![1u64, 1u64];
+        let mc = map_snapshot(atom("twomod"), &counts, &sites, CoverageMode::Line);
+        assert_eq!(mc.functions.len(), 2);
+        let go_fc = mc
+            .functions
+            .iter()
+            .find(|f| f.function.as_str() == "go")
+            .unwrap();
+        let helper_fc = mc
+            .functions
+            .iter()
+            .find(|f| f.function.as_str() == "helper")
+            .unwrap();
+        assert_eq!(go_fc.line_coverage.len(), 1);
+        assert_eq!(helper_fc.line_coverage.len(), 1);
+        assert_eq!(go_fc.line_coverage[0].line, 3);
+        assert_eq!(helper_fc.line_coverage[0].line, 4);
     }
 }

@@ -3,10 +3,8 @@
 //! `CoverPath::Auto` resolves at `begin()` via [`resolve_path`] according
 //! to the 6-step rules in `docs/crates/rizer-cover-live.md`.
 //!
-//! Chunk B: `FormPatch` is fully operational for `Function`, `FunctionCounters`,
-//! and `Branch` modes. `Line` / `LineCounters` on the form-patch path return
-//! `CoverModeUnsupported` (per-line sites not yet emitted; deferred to the
-//! chunk-B Elixir followup that adds per-line instrumentation).
+//! Chunk B c2: `FormPatch` is fully operational for `Function`,
+//! `FunctionCounters`, `Line`, `LineCounters`, and `Branch` modes.
 
 use crate::error::CoverLiveError;
 use crate::types::{CoverPath, CoverageMode};
@@ -27,7 +25,7 @@ use crate::types::{CoverPath, CoverageMode};
 ///    snapshot time per the "best-effort" semantics).
 /// 3. `Auto` + mode is `Branch` -> **FormPatch**.
 /// 4. `Auto` + mode is `Line` / `LineCounters` + coverage_support = false ->
-///    `CoverModeUnsupported` (per-line sites not yet emitted on form-patch).
+///    **FormPatch** (EveryLine instrumentation handles per-line bumps).
 /// 5. FormPatch path + `companion_required_for_form_patch = true` + companion
 ///    absent -> `CompanionRequired` (surfaced by caller, not here).
 /// 6. Neither path viable -> `CoverModeUnsupported`.
@@ -35,9 +33,7 @@ use crate::types::{CoverPath, CoverageMode};
 /// Explicit `Native` / `FormPatch` bypass the auto logic entirely:
 /// - Explicit `Native` with `coverage_support = false` -> `CoverNotAvailable`.
 /// - Explicit `Native` with `mode = Branch` -> `CoverModeUnsupported`.
-/// - Explicit `FormPatch` with `mode = Line` / `LineCounters` ->
-///   `CoverModeUnsupported` (per-line sites deferred).
-/// - Explicit `FormPatch` with any other mode -> `Ok(FormPatch)`.
+/// - Explicit `FormPatch` with any mode -> `Ok(FormPatch)`.
 ///
 /// Returns the resolved `CoverPath` (`Native` or `FormPatch`); `Auto` is
 /// never returned.
@@ -48,18 +44,7 @@ pub fn resolve_path(
 ) -> Result<CoverPath, CoverLiveError> {
     match requested {
         CoverPath::Native => resolve_explicit_native(coverage_support, mode),
-        CoverPath::FormPatch => {
-            // Line / LineCounters on form-patch path are deferred (chunk-B
-            // followup; per-line sites not yet emitted). All other modes
-            // proceed.
-            if matches!(mode, CoverageMode::Line | CoverageMode::LineCounters) {
-                return Err(CoverLiveError::CoverModeUnsupported {
-                    mode,
-                    path: CoverPath::FormPatch,
-                });
-            }
-            Ok(CoverPath::FormPatch)
-        }
+        CoverPath::FormPatch => Ok(CoverPath::FormPatch),
         CoverPath::Auto => resolve_auto(coverage_support, mode),
     }
 }
@@ -110,14 +95,10 @@ fn resolve_auto(coverage_support: bool, mode: CoverageMode) -> Result<CoverPath,
     }
 
     // Step 4: coverage_support = false, mode is Line/LineCounters -> FormPatch
-    // would be the path, but per-line sites are not yet emitted (chunk-B
-    // followup). Return CoverModeUnsupported here rather than a path that
-    // would immediately fail at instrument time.
+    // (EveryLine instrumentation is available; companion provides the counter
+    // array; form-patch line coverage is fully operational as of chunk-B c2).
     if matches!(mode, CoverageMode::Line | CoverageMode::LineCounters) {
-        return Err(CoverLiveError::CoverModeUnsupported {
-            mode,
-            path: CoverPath::FormPatch,
-        });
+        return Ok(CoverPath::FormPatch);
     }
 
     // Step 6: no viable path.
@@ -181,27 +162,15 @@ mod tests {
     }
 
     #[test]
-    fn explicit_form_patch_line_mode_unsupported() {
+    fn explicit_form_patch_line_mode_ok() {
         let result = resolve_path(CoverPath::FormPatch, true, CoverageMode::Line);
-        assert!(matches!(
-            result,
-            Err(CoverLiveError::CoverModeUnsupported {
-                mode: CoverageMode::Line,
-                path: CoverPath::FormPatch,
-            })
-        ));
+        assert!(matches!(result, Ok(CoverPath::FormPatch)));
     }
 
     #[test]
-    fn explicit_form_patch_line_counters_mode_unsupported() {
+    fn explicit_form_patch_line_counters_mode_ok() {
         let result = resolve_path(CoverPath::FormPatch, true, CoverageMode::LineCounters);
-        assert!(matches!(
-            result,
-            Err(CoverLiveError::CoverModeUnsupported {
-                mode: CoverageMode::LineCounters,
-                path: CoverPath::FormPatch,
-            })
-        ));
+        assert!(matches!(result, Ok(CoverPath::FormPatch)));
     }
 
     // ---- Auto ----
@@ -238,17 +207,11 @@ mod tests {
     }
 
     #[test]
-    fn auto_no_coverage_support_line_unsupported() {
-        // OTP < 27: coverage_support = false, mode = Line -> would be FormPatch,
-        // but per-line sites not yet emitted -> CoverModeUnsupported.
+    fn auto_no_coverage_support_line_falls_back_to_form_patch() {
+        // OTP < 27: coverage_support = false, mode = Line -> FormPatch
+        // (EveryLine instrumentation is available).
         let result = resolve_path(CoverPath::Auto, false, CoverageMode::Line);
-        assert!(matches!(
-            result,
-            Err(CoverLiveError::CoverModeUnsupported {
-                mode: CoverageMode::Line,
-                path: CoverPath::FormPatch,
-            })
-        ));
+        assert!(matches!(result, Ok(CoverPath::FormPatch)));
     }
 
     #[test]
