@@ -683,6 +683,28 @@ lives in our code (or "N/A: documented only").
 
 ## Native code coverage (`code:` BIFs, OTP 27+)
 
+### Elixir modules carry `:elixir_erl` debug_info, not Erlang abstract forms -- convert via the backend's `debug_info(erlang_v1, ...)` callback
+
+- **Audit:** does your form-patch / AST path assume a module's `Dbgi`
+  `abstract_code` is Erlang abstract format? Are you pointing it at Elixir
+  (or Gleam-via-Elixir-tooling) beams?
+- **What bit us (verified, Elixir 1.19 / OTP 28.3):** the `Dbgi` chunk is
+  `{debug_info_v1, Backend, Data}`. For Erlang `Backend = erl_abstract_code`
+  and `abstract_code` is the Erlang form list directly. For Elixir
+  `Backend = elixir_erl` and `Data` is Elixir's own representation -- NOT
+  Erlang forms, so `rizer_erl_ast::parse_forms` cannot consume it. To get
+  Erlang forms you must invoke the backend's documented callback:
+  `Backend:debug_info(erlang_v1, Module, Data, [])` -> `{ok, Forms}`. That
+  call requires the `elixir` application to be loaded -- it works on the
+  target Elixir peer (where `elixir_erl` is on the code path) but NOT in a
+  bare `erl`/escript. So the Elixir forms conversion is a peer-side RPC, not
+  a client-side rizer operation.
+- **Mitigation:** `rizer-cover-live`'s form-patch detects
+  `DebugInfo::Elixir` and obtains Erlang forms via a peer-side RPC through
+  the backend callback, then runs the same instrument -> print -> recompile
+  flow. The converted forms recompile cleanly (verified). See
+  `crates/rizer-cover-live/src/form_patch.rs`.
+
 ### `+line_coverage` alone STRIPS `abstract_code` from `Dbgi` -- form-patch needs `+debug_info`
 
 - **Audit:** does your form-patch / AST-rewrite path read a module's
