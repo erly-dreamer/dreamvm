@@ -1033,6 +1033,28 @@ and the connection's lifecycle.
    they exercise the *reply-parsing* path, which is unit-
    tested already. A future regeneration that adds a
    reply-side scenario would naturally cover them.
+4. **Surface `{badrpc, _}` as a typed error, not a verbatim
+   reply term.** Today `Rpc::poll` returns the rex reply
+   payload verbatim, so a remote crash arrives as
+   `Status::Ready({badrpc, {'EXIT', Reason}})` and every
+   consumer of `Rpc::call` must pattern-match the `badrpc`
+   2-tuple itself to distinguish a remote failure from a
+   real result. This is error-prone: `rizer-cover-live`'s
+   native path had to special-case `{badrpc, {'EXIT',
+   {badarg, _}}}` -> `NotCovered` while deliberately leaving
+   `{badrpc, nodedown}` as a surprise, and a less careful
+   consumer that blanket-maps all `badrpc` would silently
+   swallow genuine transport failures. A typed
+   `RpcError::BadRpc { reason: Term }` surfaced at the
+   `poll` boundary (for the legacy `call` / `block_call`
+   paths -- erpc already has typed error surfacing) would
+   centralise the detection so consumers cannot get the
+   narrowness wrong. **Trigger:** a second consumer hits the
+   same `{badrpc, _}` detection need, or the
+   `DistEvent::Closed`-reason consolidation (see plan.md
+   *Open questions*) lands and the post-handshake error
+   surface is reworked anyway. ADR-tier API change; touches
+   every `Rpc::call` consumer's match arms.
 
 ## Notes on design choices
 
