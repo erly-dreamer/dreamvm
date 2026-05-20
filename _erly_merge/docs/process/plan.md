@@ -34,53 +34,47 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-No item is pulled into *Now*. Maintainer-directed work queue is clear
-(branch reverse-mapping + `rizer-elixir-spec` both shipped). Next is a
-maintainer decision. The standout candidate surfaced by the broad
-consolidation audit: **unify the duplicated `expect_*` / `decode_string`
-ETF-decode helpers** copied verbatim across ~18 phase-9.5 BIF-codec
-crates (differ only in the `Err` arm's error-type name; `decode_string`
-is real binary-or-charlist + codepoint-validation OTP logic copied
-wholesale). Proposed home: generic helpers in `rizer-etf` returning
-`Result<T, TermDescription>`, each crate `.map_err`-ing to its own error.
-No new crate, no layer violation; medium effort (touches many crates),
-low risk (pre-1.0). Confirm per-helper that the bodies are truly
-identical before unifying (a few may carry crate-specific shape checks).
-Other audit items were cosmetic (boot-script's local `Mfa` name collides
-with `rizer_symbols::Mfa` -- different concept, consider `ApplyMfa`;
-process-info's `MonitorTarget` extension is the blessed cluster-style
-pattern, add a doc note). The pullable-now coverage follow-ups
-(`rizer-cover-report`) remain available too.
+No item is pulled into *Now*. Maintainer-directed queue is clear (branch
+reverse-mapping, `rizer-elixir-spec`, and the BIF-codec decode-helper
+consolidation all shipped -- see *Last completed*). Next is a maintainer
+decision. Candidates:
+
+- **BIF-codec consolidation chunk 2b (optional consistency sweep).** The
+  verbatim-duplicated NAMED helpers in the 3 crates that had them are done.
+  The remaining ~7 phase-9.5 codec crates (`rizer-supervisor`, `-sys`,
+  `-code`, `-file`, `-net-kernel`, `-pg`, `-port-info`) do not have named
+  duplicate helpers -- they inline-match `Term` shapes. Migrating them to
+  the canonical `rizer-etf` helpers is a consistency improvement, NOT
+  verbatim-duplication removal, so it's a separate judgment call. Worth it
+  partly as a hunt for the same defect class that bit system-info's
+  `decode_string` (silent codepoint-skip) lurking in inline string-decode
+  code. Medium effort, lower urgency.
+- **`rizer-cover-report`** (pullable now; closes the coverage story).
+- Up-next wishlist items below.
 
 ## Last completed
 
-**`rizer-elixir-spec` v0.1 buildout + flip.** A thin
-`ElixirDbgi -> rizer_spec::SpecDb` adapter (layer 3): `parse(&ElixirDbgi)
--> Result<SpecDb, ElixirSpecError>`. The crate's whole point is REUSE, not
-reimplementation -- Elixir compiles `@spec`/`@type`/`@callback` to the same
-Erlang absform Erlang does, so it reuses `rizer-erl-ast`'s
-`parse_function_type`/`parse_type_expr` (the differential-tested grammar)
-and `rizer-spec`'s public `SpecDb`/`Spec`/`TypeDecl`/`Callback` output
-types. This is strictly better than diarizer's two-parser ~95%-duplicated
-approach (the duplication the maintainer's steer targets, avoided before
-writing it). Fail-loud (`ParseFailed`/`UnexpectedShape` with
-`TermDescription`; rejects diarizer's silent `any()` substitution). ADR
-0008 oracle is **cross-language**: an Elixir module and a
-semantically-equivalent Erlang module with the same specs parse (via
-`rizer-elixir-spec` vs `rizer-spec`) to identical `FunctionType`/`TypeExpr`
-after anno + var-name normalisation -- validates the reuse premise
-end-to-end. 23 tests. Fresh-eyes review: no BLOCKERs; two nits fixed
-(canonicalise the oracle's `Annotated.name`; dedupe a `TermDescription`
-re-export). Footgun recorded: Elixir silently drops *unused* `@typep` from
-Dbgi (compile-time warning only) -- the fixture references its private
-type so it survives. The first builder exhausted context after committing
-the crate; a fresh agent finished the oracle (diagnosing the dropped-`@typep`
-test failure as real Elixir behavior, not an adapter bug).
-
-Follow-up (small): the oracle's `TypeExpr::Annotated` normalisation is now
-correct but untested -- no fixture uses an annotated-argument spec (`foo(X
-:: integer())`). Add one to the shared `.ex`/`.erl` fixtures to exercise
-the path when next touching the crate.
+**BIF-codec ETF decode-helper consolidation.** Eliminated the verbatim
+duplication the broad audit flagged. Added canonical, error-agnostic
+helpers to `rizer-etf::term_shape` (`expect_atom`/`expect_bool`/
+`expect_nonneg_integer`/`expect_list_ref`/`expect_tuple_ref`/`expect_pid`/
+`decode_string`, returning `Result<T, TermDescription>`), with 26 unit
+tests. Swept the 3 crates that hand-rolled identical named copies
+(`rizer-app-runtime`, `rizer-system-info`, `rizer-process-info`): their
+local helpers are now thin wrappers delegating to the canonical ones and
+mapping the `TermDescription` to each crate's error (call sites unchanged;
+the real logic lives once). **Fixed a real defect**: system-info's
+`decode_string` silently skipped invalid codepoints (lossy truncation) and
+mishandled `Nil` -- the strict canonical fixes both. Crate-specific helpers
+left local (signed-i64 `expect_integer`, u32-narrowing `expect_nonneg_u32`,
+`expect_atom_str`). Recurrence vector closed: AGENTS.md/CLAUDE.md pitfall
+entry steers new BIF-codec crates to the shared helpers from day one. Two
+fresh-eyes reviews (the rizer-etf helpers; the audit itself); chunk-1 nits
+fixed (decode_string now also rejects improper charlists; doc/test
+hardening). Rode along: three small audit follow-ups (boot-script
+`Mfa`->`ApplyMfa`; process-info `MonitorTarget` doc note; the elixir-spec
+oracle's annotated-argument fixture coverage). The ~7 inline-matching
+codec crates are a separate optional sweep (see *Now*).
 
 ## Up next
 
