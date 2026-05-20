@@ -10,7 +10,7 @@
 
 use rizer_beam_format::{DebugInfo, ParsedBeam};
 
-use rizer_elixir_dbgi::{DefinitionKind, TypeVisibility, parse_module, probe};
+use rizer_elixir_dbgi::{Callback, DefinitionKind, TypeVisibility, parse_module, probe};
 
 const BEAM_BYTES: &[u8] = include_bytes!("fixtures/Elixir.RizerElixirDbgiSample.beam");
 
@@ -178,7 +178,45 @@ fn fixture_callback_decoded() {
     let dbgi = get_dbgi();
     let cb = dbgi.callbacks.iter().find(|c| c.name.as_str() == "process");
     assert!(cb.is_some(), "@callback process should be decoded");
-    assert_eq!(cb.unwrap().arity, 1);
+    let cb = cb.unwrap();
+    assert_eq!(cb.arity, 1);
+    assert!(
+        !cb.is_macro,
+        "@callback process should have is_macro = false"
+    );
+}
+
+#[test]
+fn fixture_macrocallback_decoded() {
+    // Elixir compiles @macrocallback as a :callback absform with the "MACRO-"
+    // prefix on the name and arity +1 for the implicit __CALLER__ argument.
+    // Our decoder surfaces name/arity verbatim (name = "MACRO-transform",
+    // arity = 2) and sets is_macro from the MACRO- prefix.
+    let dbgi = get_dbgi();
+    let cb: Option<&Callback> = dbgi
+        .callbacks
+        .iter()
+        .find(|c| c.name.as_str() == "MACRO-transform");
+    assert!(
+        cb.is_some(),
+        "@macrocallback transform should be decoded as MACRO-transform; \
+         callbacks: {:?}",
+        dbgi.callbacks
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect::<Vec<_>>()
+    );
+    let cb = cb.unwrap();
+    // Elixir adds __CALLER__ as an extra first argument to macrocallback absforms.
+    assert_eq!(
+        cb.arity, 2,
+        "MACRO-transform should have arity 2 (includes __CALLER__)"
+    );
+    // is_macro is derived from the MACRO- prefix: true for a macrocallback.
+    assert!(
+        cb.is_macro,
+        "MACRO- prefixed callback should have is_macro = true"
+    );
 }
 
 #[test]

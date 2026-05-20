@@ -9,10 +9,12 @@
 #
 #   module:<atom>|defs:[{name/arity:kind},...]|attrs:[name,...]|
 #   struct:[field,...] enforce:[field,...]|specs:[name/arity,...]|
-#   types:[name/arity:vis,...]|callbacks:[name/arity,...]
+#   types:[name/arity:vis,...]|callbacks:[name/arity[:macro],...]
 #
 # "kind" is one of def/defp/defmacro/defmacrop.
 # "vis" is one of type/typep/opaque.
+# A callback carries the ":macro" suffix when its name has the MACRO- prefix
+# (Elixir's macro-mangling for @macrocallback; emitted as a :callback absform).
 #
 # Definitions are sorted by {name, arity}. Types/specs/callbacks are sorted by
 # {name, arity}. Struct fields are in declaration order.
@@ -103,7 +105,12 @@ defmodule Probe do
 
     callbacks_str =
       decoded_callbacks
-      |> Enum.map(fn {name, arity} -> "#{name}/#{arity}" end)
+      |> Enum.map(fn {name, arity, is_macro} ->
+        # @macrocallback is folded into the :callback absform stream with a
+        # MACRO- prefixed name; tag it so the differential stays honest.
+        suffix = if is_macro, do: ":macro", else: ""
+        "#{name}/#{arity}#{suffix}"
+      end)
       |> Enum.sort()
       |> Enum.join(",")
 
@@ -144,7 +151,9 @@ defmodule Probe do
           {specs, [{n_str, arity, :opaque} | types], cbs}
 
         {:attribute, _line, :callback, {{name, arity}, _exprs}} ->
-          {specs, types, [{name, arity} | cbs]}
+          n_str = Atom.to_string(name)
+          is_macro = String.starts_with?(n_str, "MACRO-")
+          {specs, types, [{n_str, arity, is_macro} | cbs]}
 
         _ ->
           {specs, types, cbs}

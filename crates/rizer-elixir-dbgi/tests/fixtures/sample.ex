@@ -48,8 +48,9 @@ defmodule RizerElixirDbgiSample do
   def classify(n) when n > 0, do: :positive
   def classify(_n), do: :negative
 
-  # Callback
+  # Callbacks
   @callback process(term()) :: {:ok, term()} | {:error, term()}
+  @macrocallback transform(Macro.t()) :: Macro.t()
 
   def public_fn do
     :ok

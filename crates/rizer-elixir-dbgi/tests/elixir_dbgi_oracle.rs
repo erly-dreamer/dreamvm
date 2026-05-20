@@ -101,7 +101,12 @@ fn fingerprint(dbgi: &ElixirDbgi) -> String {
     let mut callbacks: Vec<String> = dbgi
         .callbacks
         .iter()
-        .map(|c| format!("{}/{}", c.name.as_str(), c.arity))
+        .map(|c| {
+            // ":macro" suffix when is_macro -- mirrors the Elixir probe, which
+            // tags callbacks whose name carries the MACRO- prefix.
+            let suffix = if c.is_macro { ":macro" } else { "" };
+            format!("{}/{}{suffix}", c.name.as_str(), c.arity)
+        })
         .collect();
     callbacks.sort();
 

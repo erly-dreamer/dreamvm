@@ -195,8 +195,24 @@ pub struct Callback {
     pub arity: u32,
     /// Raw callback spec Term.
     pub spec: Term,
-    /// Whether this was declared as `@macrocallback` (true) or `@callback` (false).
-    pub optional: bool,
+    /// Whether this callback came from `@macrocallback` (true) or `@callback`
+    /// (false), derived from the [`name`](Self::name) prefix.
+    ///
+    /// **Elixir encoding note:** there is no `:macrocallback` debug-info kind.
+    /// Elixir compiles `@macrocallback` to a `:callback` absform whose name
+    /// carries the `MACRO-` macro-mangling prefix (and arity incremented by one
+    /// for the implicit `__CALLER__` argument). `MACRO-` is not valid Elixir
+    /// identifier syntax, so only the compiler's macrocallback mangling produces
+    /// it -- detection is unambiguous. The [`name`](Self::name) and
+    /// [`arity`](Self::arity) are surfaced verbatim (`MACRO-transform`, `2`); no
+    /// demangling at this tier (consistent with module-name-verbatim). A consumer
+    /// wanting the logical form strips the `MACRO-` prefix and subtracts 1.
+    ///
+    /// Note: `:optional_callbacks` (a separate module attribute for the
+    /// "which callbacks are optional at the behaviour level" cross-ref) is a
+    /// distinct concept and is NOT reflected here -- that is deferred; see the
+    /// scope doc.
+    pub is_macro: bool,
     /// Source line from the absform annotation.
     pub line: u32,
 }

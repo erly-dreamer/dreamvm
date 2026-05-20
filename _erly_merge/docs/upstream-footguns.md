@@ -343,6 +343,31 @@ lives in our code (or "N/A: documented only").
 
 ---
 
+## Elixir debug-info (`Dbgi`) shapes
+
+### `@macrocallback` is NOT a `:macrocallback` debug-info kind -- it folds into the `:callback` stream with a `MACRO-` prefixed name and arity+1
+
+- **Audit:** decoding the Elixir `Dbgi` `specs` (absform attribute) stream
+  and expecting `@macrocallback` to surface as its own `:macrocallback`
+  attribute kind?
+- **What bit us (verified, Elixir 1.19.4 / OTP 28.3):** `@macrocallback`
+  produces NO `:macrocallback` form. Elixir's standard macro-mangling
+  (macros compile to `MACRO-<name>` functions taking an extra `__CALLER__`
+  argument; see `elixir_bootstrap.erl` and `lib/kernel/typespec.ex`) applies
+  to callbacks too: `@macrocallback transform(Macro.t()) :: Macro.t()` is
+  emitted as `{:attribute, L, :callback, {{:"MACRO-transform", 2}, ...}}` --
+  `:callback` kind, name prefixed `MACRO-`, arity bumped by one for
+  `__CALLER__`. A decoder that only branches on the attribute kind silently
+  loses the macro/non-macro distinction.
+- **Mitigation:** `rizer-elixir-dbgi` detects the macro distinction from the
+  name (`MACRO-` is not valid Elixir identifier syntax, so the prefix is an
+  unambiguous compiler signal) and sets `Callback.is_macro`. Name and arity
+  are surfaced verbatim (no demangling at this tier). The differential oracle
+  tags macro callbacks `name/arity:macro` to keep the comparison honest. See
+  `crates/rizer-elixir-dbgi/src/parse.rs::decode_callback`.
+
+---
+
 ## Wire formats and ETF
 
 ### `STRING_EXT` decodes as `Term::List` of `SmallInteger`s, not a typed string

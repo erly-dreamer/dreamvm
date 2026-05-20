@@ -7,7 +7,7 @@ use crate::decode_helpers::{
     describe, expect_atom, expect_list, expect_map, expect_tuple, expect_u32, map_get, map_require,
     meta_file, meta_line,
 };
-use crate::error::DbgiError;
+use crate::error::{DbgiError, TermDescription};
 use crate::types::{
     Attribute, Callback, Clause, Definition, DefinitionKind, ElixirDbgi, Spec, StructDef,
     StructField, TypeDef, TypeVisibility,
@@ -166,7 +166,7 @@ fn decode_definition_kind(atom: &Atom) -> Result<DefinitionKind, DbgiError> {
         "defmacrop" => Ok(DefinitionKind::Defmacrop),
         _ => Err(DbgiError::UnexpectedShape {
             reason: "definition kind atom",
-            payload: crate::error::TermDescription::Atom(atom.as_str().to_owned()),
+            payload: TermDescription::Atom(atom.as_str().to_owned()),
         }),
     }
 }
@@ -239,14 +239,8 @@ fn decode_struct_def(term: Term) -> Result<StructDef, DbgiError> {
         match entry {
             Term::Map(pairs) => {
                 let field_name = extract_atom_from_pairs(&pairs, "field", "struct field:field")?;
-                let default = extract_term_from_pairs(&pairs, "default").unwrap_or_else(|| {
-                    // No default key -- treat as nil.
-                    // This path should not occur in well-formed Elixir Dbgi but we
-                    // surface nil rather than failing so future versions that omit
-                    // the default key don't break the decoder.
-                    use std::str::FromStr;
-                    Term::Atom(Atom::from_str("nil").unwrap())
-                });
+                let default = extract_term_from_pairs(&pairs, "default")
+                    .ok_or(DbgiError::MissingKey { key: "default" })?;
                 let required = extract_bool_from_pairs(&pairs, "required");
 
                 if required {
@@ -388,7 +382,12 @@ fn decode_specs_term(term: Term) -> Result<DecodedSpecs, DbgiError> {
             let line = match &elems[1] {
                 Term::SmallInteger(n) => u32::from(*n),
                 Term::Integer(n) if *n >= 0 => u32::try_from(*n).unwrap_or(0),
-                _ => 0,
+                other => {
+                    return Err(DbgiError::UnexpectedShape {
+                        reason: "absform attribute line not an integer",
+                        payload: describe(other),
+                    });
+                }
             };
             let kind = match &elems[2] {
                 Term::Atom(a) => a.as_str().to_owned(),
@@ -398,34 +397,31 @@ fn decode_specs_term(term: Term) -> Result<DecodedSpecs, DbgiError> {
 
             match kind.as_str() {
                 "spec" => {
-                    if let Some(s) = try_decode_spec(payload, line) {
-                        specs.push(s);
-                    }
+                    specs.push(decode_spec(payload, line)?);
                 }
                 "type" => {
                     // Distinguish @type vs @typep by consulting the exported set.
-                    let visibility = if let Some(vis) =
-                        type_visibility_from_payload(&payload, &exported_types)
-                    {
-                        vis
-                    } else {
-                        TypeVisibility::Type // fallback; payload was malformed
-                    };
-                    if let Some(t) = try_decode_typedef(payload, line, visibility) {
-                        types.push(t);
-                    }
+                    // Visibility is determined inside decode_typedef so no
+                    // fabricated fallback is needed here.
+                    types.push(decode_typedef(payload, line, &exported_types)?);
                 }
                 "opaque" => {
-                    if let Some(t) = try_decode_typedef(payload, line, TypeVisibility::Opaque) {
-                        types.push(t);
-                    }
+                    types.push(decode_typedef_opaque(payload, line)?);
                 }
+                // @macrocallback is emitted as a :callback absform named
+                // MACRO-<f> with arity+1; there is no :macrocallback debug-info
+                // kind (see is_macro detection).
                 "callback" => {
-                    if let Some(c) = try_decode_callback(payload, line, false) {
-                        callbacks.push(c);
-                    }
+                    callbacks.push(decode_callback(payload, line)?);
                 }
-                // export_type, optional_callbacks, and any future kinds: skip.
+                // export_type: consumed in pass 1; skip here.
+                "export_type" => {}
+                // optional_callbacks: a separate module attribute for the
+                // "which callbacks are optional" cross-ref; deferred (requires
+                // a cross-ref pass over a module-level attribute separate from
+                // the per-callback macro/non-macro axis). Skip explicitly.
+                "optional_callbacks" => {}
+                // Any other unknown kind: skip (forward-compat).
                 _ => {}
             }
         }
@@ -451,7 +447,10 @@ fn collect_export_type_names(payload: &Term, out: &mut std::collections::HashSet
         {
             let arity = match &kv[1] {
                 Term::SmallInteger(n) => u32::from(*n),
-                Term::Integer(n) if *n >= 0 => u32::try_from(*n).unwrap_or(u32::MAX),
+                Term::Integer(n) if *n >= 0 => match u32::try_from(*n) {
+                    Ok(v) => v,
+                    Err(_) => continue,
+                },
                 _ => continue,
             };
             out.insert((name.as_str().to_owned(), arity));
@@ -459,107 +458,220 @@ fn collect_export_type_names(payload: &Term, out: &mut std::collections::HashSet
     }
 }
 
-/// Determine the visibility of a `:type` attribute from its payload and the
+/// Decode a `{attribute, Line, spec, {{Name, Arity}, Exprs}}` payload.
+///
+/// The `spec` payload is `{{Name, Arity}, Exprs}`. Returns
+/// `Err(DbgiError::UnexpectedShape)` when the payload is malformed.
+fn decode_spec(payload: Term, line: u32) -> Result<Spec, DbgiError> {
+    // Payload: {{name, arity}, [spec_expr, ...]}
+    match payload {
+        Term::Tuple(elems) if elems.len() == 2 => {
+            let na_desc = describe(&elems[0]);
+            match &elems[0] {
+                Term::Tuple(na) if na.len() == 2 => {
+                    let name = match &na[0] {
+                        Term::Atom(a) => a.clone(),
+                        other => {
+                            return Err(DbgiError::UnexpectedShape {
+                                reason: "spec name not an atom",
+                                payload: describe(other),
+                            });
+                        }
+                    };
+                    let arity = match &na[1] {
+                        Term::SmallInteger(n) => u32::from(*n),
+                        Term::Integer(n) if *n >= 0 => {
+                            u32::try_from(*n).map_err(|_| DbgiError::UnexpectedShape {
+                                reason: "spec arity overflow",
+                                payload: TermDescription::Integer((*n).into()),
+                            })?
+                        }
+                        other => {
+                            return Err(DbgiError::UnexpectedShape {
+                                reason: "spec arity not a non-negative integer",
+                                payload: describe(other),
+                            });
+                        }
+                    };
+                    Ok(Spec {
+                        name,
+                        arity,
+                        spec: elems[1].clone(),
+                        line,
+                    })
+                }
+                _ => Err(DbgiError::UnexpectedShape {
+                    reason: "spec payload: first element not a {name,arity} 2-tuple",
+                    payload: na_desc,
+                }),
+            }
+        }
+        other => Err(DbgiError::UnexpectedShape {
+            reason: "spec payload not a 2-tuple",
+            payload: describe(&other),
+        }),
+    }
+}
+
+/// Decode a `:type` attribute payload, determining visibility from the
 /// exported-type set.
 ///
-/// Returns `Type` if the type name/arity appears in `exported`, `Typep` otherwise.
-fn type_visibility_from_payload(
-    payload: &Term,
+/// The `type` payload is `{name, type_expr, [type_vars]}`. Returns
+/// `Err(DbgiError::UnexpectedShape)` when the payload is malformed.
+fn decode_typedef(
+    payload: Term,
+    line: u32,
     exported: &std::collections::HashSet<(String, u32)>,
-) -> Option<TypeVisibility> {
-    if let Term::Tuple(elems) = payload
-        && elems.len() == 3
-        && let Term::Atom(name) = &elems[0]
-    {
-        let arity = match &elems[2] {
-            Term::Nil => 0u32,
-            Term::List { elements, tail } if matches!(**tail, Term::Nil) => elements.len() as u32,
-            _ => 0u32,
-        };
-        let is_exported = exported.contains(&(name.as_str().to_owned(), arity));
-        return Some(if is_exported {
-            TypeVisibility::Type
-        } else {
-            TypeVisibility::Typep
-        });
+) -> Result<TypeDef, DbgiError> {
+    match payload {
+        Term::Tuple(elems) if elems.len() == 3 => {
+            let name = match &elems[0] {
+                Term::Atom(a) => a.clone(),
+                other => {
+                    return Err(DbgiError::UnexpectedShape {
+                        reason: "type name not an atom",
+                        payload: describe(other),
+                    });
+                }
+            };
+            // Arity is the number of type variables (element 2 is the list).
+            let arity = match &elems[2] {
+                Term::Nil => 0u32,
+                Term::List { elements, tail } if matches!(**tail, Term::Nil) => {
+                    elements.len() as u32
+                }
+                other => {
+                    return Err(DbgiError::UnexpectedShape {
+                        reason: "type vars not a proper list",
+                        payload: describe(other),
+                    });
+                }
+            };
+            let is_exported = exported.contains(&(name.as_str().to_owned(), arity));
+            let visibility = if is_exported {
+                TypeVisibility::Type
+            } else {
+                TypeVisibility::Typep
+            };
+            Ok(TypeDef {
+                name,
+                arity,
+                visibility,
+                definition: elems[1].clone(),
+                line,
+            })
+        }
+        other => Err(DbgiError::UnexpectedShape {
+            reason: "type payload not a 3-tuple",
+            payload: describe(&other),
+        }),
     }
-    None
 }
 
-/// Attempt to decode a `{attribute, Line, spec, {{Name, Arity}, Exprs}}` payload.
+/// Decode an `:opaque` attribute payload.
 ///
-/// The `spec` payload is `{{Name, Arity}, Exprs}`.
-fn try_decode_spec(payload: Term, line: u32) -> Option<Spec> {
-    // Payload: {{name, arity}, [spec_expr, ...]}
-    if let Term::Tuple(elems) = payload
-        && elems.len() == 2
-        && let Term::Tuple(na) = &elems[0]
-        && na.len() == 2
-        && let Term::Atom(name) = &na[0]
-    {
-        let arity = match &na[1] {
-            Term::SmallInteger(n) => u32::from(*n),
-            Term::Integer(n) if *n >= 0 => u32::try_from(*n).ok()?,
-            _ => return None,
-        };
-        return Some(Spec {
-            name: name.clone(),
-            arity,
-            spec: elems[1].clone(),
-            line,
-        });
+/// The `opaque` payload is `{name, type_expr, [type_vars]}`. Visibility is
+/// always `TypeVisibility::Opaque`. Returns `Err(DbgiError::UnexpectedShape)`
+/// when the payload is malformed.
+fn decode_typedef_opaque(payload: Term, line: u32) -> Result<TypeDef, DbgiError> {
+    match payload {
+        Term::Tuple(elems) if elems.len() == 3 => {
+            let name = match &elems[0] {
+                Term::Atom(a) => a.clone(),
+                other => {
+                    return Err(DbgiError::UnexpectedShape {
+                        reason: "opaque type name not an atom",
+                        payload: describe(other),
+                    });
+                }
+            };
+            let arity = match &elems[2] {
+                Term::Nil => 0u32,
+                Term::List { elements, tail } if matches!(**tail, Term::Nil) => {
+                    elements.len() as u32
+                }
+                other => {
+                    return Err(DbgiError::UnexpectedShape {
+                        reason: "opaque type vars not a proper list",
+                        payload: describe(other),
+                    });
+                }
+            };
+            Ok(TypeDef {
+                name,
+                arity,
+                visibility: TypeVisibility::Opaque,
+                definition: elems[1].clone(),
+                line,
+            })
+        }
+        other => Err(DbgiError::UnexpectedShape {
+            reason: "opaque payload not a 3-tuple",
+            payload: describe(&other),
+        }),
     }
-    None
 }
 
-/// Attempt to decode a type attribute payload.
+/// Decode a callback attribute payload.
 ///
-/// The `type` / `typep` / `opaque` payload is `{name, type_expr, [type_vars]}`.
-fn try_decode_typedef(payload: Term, line: u32, visibility: TypeVisibility) -> Option<TypeDef> {
-    if let Term::Tuple(elems) = payload
-        && elems.len() == 3
-        && let Term::Atom(name) = &elems[0]
-    {
-        // Arity is the number of type variables (element 2 is the list).
-        let arity = match &elems[2] {
-            Term::Nil => 0,
-            Term::List { elements, tail } if matches!(**tail, Term::Nil) => elements.len() as u32,
-            _ => 0,
-        };
-        return Some(TypeDef {
-            name: name.clone(),
-            arity,
-            visibility,
-            definition: elems[1].clone(),
-            line,
-        });
-    }
-    None
-}
-
-/// Attempt to decode a callback attribute payload.
-///
-/// The `callback` payload is `{{Name, Arity}, Exprs}`.
-fn try_decode_callback(payload: Term, line: u32, optional: bool) -> Option<Callback> {
+/// The `callback` payload is `{{Name, Arity}, Exprs}`. `is_macro` is derived
+/// from the name: Elixir compiles `@macrocallback` to a `:callback` absform
+/// whose name carries the `MACRO-` macro-mangling prefix (and arity+1 for the
+/// implicit `__CALLER__` argument). `MACRO-` is not valid Elixir identifier
+/// syntax, so only the compiler's macrocallback mangling produces it -- no
+/// false-positive risk. The name and arity are surfaced verbatim (no
+/// demangling at this tier); the consumer strips the prefix / subtracts 1 if
+/// it wants the logical form. Returns `Err(DbgiError::UnexpectedShape)` when
+/// the payload is malformed.
+fn decode_callback(payload: Term, line: u32) -> Result<Callback, DbgiError> {
     // Same shape as spec payload.
-    if let Term::Tuple(elems) = payload
-        && elems.len() == 2
-        && let Term::Tuple(na) = &elems[0]
-        && na.len() == 2
-        && let Term::Atom(name) = &na[0]
-    {
-        let arity = match &na[1] {
-            Term::SmallInteger(n) => u32::from(*n),
-            Term::Integer(n) if *n >= 0 => u32::try_from(*n).ok()?,
-            _ => return None,
-        };
-        return Some(Callback {
-            name: name.clone(),
-            arity,
-            spec: elems[1].clone(),
-            optional,
-            line,
-        });
+    match payload {
+        Term::Tuple(elems) if elems.len() == 2 => {
+            let na_desc = describe(&elems[0]);
+            match &elems[0] {
+                Term::Tuple(na) if na.len() == 2 => {
+                    let name = match &na[0] {
+                        Term::Atom(a) => a.clone(),
+                        other => {
+                            return Err(DbgiError::UnexpectedShape {
+                                reason: "callback name not an atom",
+                                payload: describe(other),
+                            });
+                        }
+                    };
+                    let arity = match &na[1] {
+                        Term::SmallInteger(n) => u32::from(*n),
+                        Term::Integer(n) if *n >= 0 => {
+                            u32::try_from(*n).map_err(|_| DbgiError::UnexpectedShape {
+                                reason: "callback arity overflow",
+                                payload: TermDescription::Integer((*n).into()),
+                            })?
+                        }
+                        other => {
+                            return Err(DbgiError::UnexpectedShape {
+                                reason: "callback arity not a non-negative integer",
+                                payload: describe(other),
+                            });
+                        }
+                    };
+                    let is_macro = name.as_str().starts_with("MACRO-");
+                    Ok(Callback {
+                        name,
+                        arity,
+                        spec: elems[1].clone(),
+                        is_macro,
+                        line,
+                    })
+                }
+                _ => Err(DbgiError::UnexpectedShape {
+                    reason: "callback payload: first element not a {name,arity} 2-tuple",
+                    payload: na_desc,
+                }),
+            }
+        }
+        other => Err(DbgiError::UnexpectedShape {
+            reason: "callback payload not a 2-tuple",
+            payload: describe(&other),
+        }),
     }
-    None
 }

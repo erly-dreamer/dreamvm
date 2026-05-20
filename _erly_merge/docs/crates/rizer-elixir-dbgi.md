@@ -97,8 +97,8 @@ pub fn parse_module(metadata: Term, specs: Term, version: Atom)
     -> Result<ElixirDbgi, DbgiError>;
 
 pub struct ElixirDbgi {
-    pub module: AtomSymbol,        // e.g. Elixir.A.B.C
-    pub version: AtomSymbol,        // :elixir_v1
+    pub module: Atom,        // e.g. Elixir.A.B.C
+    pub version: Atom,        // :elixir_v1
     pub definitions: Vec<Definition>,
     pub attributes: Vec<Attribute>,
     pub struct_def: Option<StructDef>,
@@ -109,7 +109,7 @@ pub struct ElixirDbgi {
 }
 
 pub struct Definition {
-    pub name: AtomSymbol,
+    pub name: Atom,
     pub arity: u32,
     pub kind: DefinitionKind,
     pub clauses: Vec<Clause>,
@@ -135,30 +135,31 @@ pub struct Clause {
 }
 
 pub struct Attribute {
-    pub name: AtomSymbol,
+    pub name: Atom,
     pub value: Term,
-    pub line: Option<u32>,
+    // No per-attribute line: Elixir's Dbgi attributes map stores {name, value}
+    // pairs without line annotations at this level.
 }
 
 pub struct StructDef {
     pub fields: Vec<StructField>,
-    pub enforce_keys: Vec<AtomSymbol>,
+    pub enforce_keys: Vec<Atom>,
 }
 
 pub struct StructField {
-    pub name: AtomSymbol,
+    pub name: Atom,
     pub default: Term,
 }
 
 pub struct Spec {
-    pub name: AtomSymbol,
+    pub name: Atom,
     pub arity: u32,
     pub spec: Term,            // typed-grammar parse deferred
     pub line: u32,
 }
 
 pub struct TypeDef {
-    pub name: AtomSymbol,
+    pub name: Atom,
     pub arity: u32,
     pub visibility: TypeVisibility,   // Type | Typep | Opaque
     pub definition: Term,
@@ -166,22 +167,28 @@ pub struct TypeDef {
 }
 
 pub struct Callback {
-    pub name: AtomSymbol,
+    pub name: Atom,
     pub arity: u32,
     pub spec: Term,
-    pub optional: bool,
+    // true for @macrocallback, false for @callback. Derived from the name:
+    // Elixir compiles @macrocallback to a :callback absform with the MACRO-
+    // macro-mangling prefix (and arity+1 for __CALLER__); there is no
+    // :macrocallback debug-info kind. MACRO- is not valid identifier syntax,
+    // so detection is unambiguous. name/arity are surfaced verbatim
+    // (MACRO-transform, 2) -- no demangling at this tier.
+    pub is_macro: bool,
     pub line: u32,
 }
 
 pub enum DbgiError {
-    UnknownVersion { version: AtomSymbol, raw: Term },
+    UnknownVersion { version: Atom, raw: Term },
     UnexpectedShape { reason: &'static str, payload: TermDescription },
     MissingKey { key: &'static str },
 }
 ```
 
-`AtomSymbol`, `Term`, `TermDescription` are
-`rizer_symbols::AtomSymbol`, `rizer_etf::Term`,
+`Atom`, `Term`, `TermDescription` are
+`rizer_symbols::Atom`, `rizer_etf::Term`,
 `rizer_etf::TermDescription`.
 
 ### Error handling
@@ -252,6 +259,15 @@ Detailed during pickup. Headline guarantees:
   compile time; we surface what the Dbgi chunk records, which
   is the final state. Consumers wanting the original source-
   written attribute use rizer-exdoc.
+- **`:optional_callbacks` cross-reference** -- the
+  `:optional_callbacks` attribute lists which callbacks a
+  behaviour permits to be omitted; it is a module-level
+  attribute separate from the per-callback absforms and
+  requires a cross-ref pass over the attributes list.
+  *Engineering reason:* the per-callback `MACRO-` prefix
+  encoding (macro vs. non-macro axis) is the primary
+  per-callback signal; the optional-callbacks cross-ref
+  earns its place when a consumer surfaces the need.
 
 ## Definition of done for v0.1
 
@@ -302,7 +318,7 @@ existing caps provide.
 ## Runtime stance
 
 `Send + Sync + 'static`; sans-io per ADR 0002. Public surface
-depends on `rizer-symbols` for `AtomSymbol` and `rizer-etf`
+depends on `rizer-symbols` for `Atom` and `rizer-etf`
 for `Term` / `TermDescription`.
 
 ## Open questions
@@ -368,7 +384,7 @@ for `Term` / `TermDescription`.
   deriving a value that is already available at the call site.
 - **No shared identity type with rizer-elixir-quoted.** The
   source-text crate's `ModuleName { parts: Vec<String> }`
-  and this crate's compiler-mangled `AtomSymbol` are
+  and this crate's compiler-mangled `Atom` are
   legitimately different. Forcing a shared shape creates
   conversion noise. Consumers that want both compose
   themselves.

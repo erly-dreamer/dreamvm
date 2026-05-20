@@ -396,7 +396,7 @@ fn callback_form_decoded_correctly() {
     assert_eq!(dbgi.callbacks[0].name.as_str(), "do_something");
     assert_eq!(dbgi.callbacks[0].arity, 2);
     assert_eq!(dbgi.callbacks[0].line, 10);
-    assert!(!dbgi.callbacks[0].optional);
+    assert!(!dbgi.callbacks[0].is_macro);
 }
 
 // ---------------------------------------------------------------------------
@@ -417,4 +417,152 @@ fn definition_with_no_definitions_list() {
     let dbgi = parse_module(meta, nil_term(), atom_sym("elixir_v1")).unwrap();
     assert!(dbgi.definitions.is_empty());
     assert_eq!(dbgi.module.as_str(), "Elixir.Empty");
+}
+
+// ---------------------------------------------------------------------------
+// BLOCKER 2: fail-loud on known-kind malformed payloads
+// ---------------------------------------------------------------------------
+
+#[test]
+fn malformed_spec_payload_returns_unexpected_shape() {
+    // A :spec form whose payload is not the expected {{name,arity},exprs} tuple.
+    let bad_spec = tuple(vec![
+        atom("attribute"),
+        u32_term(1),
+        atom("spec"),
+        atom("not_a_tuple"), // malformed
+    ]);
+    let meta = minimal_metadata("Elixir.Test", vec![], vec![], atom("nil"));
+    let result = parse_module(meta, list(vec![bad_spec]), atom_sym("elixir_v1"));
+    assert!(
+        matches!(result, Err(DbgiError::UnexpectedShape { .. })),
+        "malformed spec payload should return UnexpectedShape, got {result:?}"
+    );
+}
+
+#[test]
+fn malformed_type_payload_returns_unexpected_shape() {
+    // A :type form whose payload is not the expected {name,expr,vars} 3-tuple.
+    let bad_type = tuple(vec![
+        atom("attribute"),
+        u32_term(2),
+        atom("type"),
+        atom("not_a_tuple"), // malformed
+    ]);
+    let meta = minimal_metadata("Elixir.Test", vec![], vec![], atom("nil"));
+    let result = parse_module(meta, list(vec![bad_type]), atom_sym("elixir_v1"));
+    assert!(
+        matches!(result, Err(DbgiError::UnexpectedShape { .. })),
+        "malformed type payload should return UnexpectedShape, got {result:?}"
+    );
+}
+
+#[test]
+fn malformed_callback_payload_returns_unexpected_shape() {
+    // A :callback form whose payload is not the expected {{name,arity},exprs} tuple.
+    let bad_cb = tuple(vec![
+        atom("attribute"),
+        u32_term(3),
+        atom("callback"),
+        atom("not_a_tuple"), // malformed
+    ]);
+    let meta = minimal_metadata("Elixir.Test", vec![], vec![], atom("nil"));
+    let result = parse_module(meta, list(vec![bad_cb]), atom_sym("elixir_v1"));
+    assert!(
+        matches!(result, Err(DbgiError::UnexpectedShape { .. })),
+        "malformed callback payload should return UnexpectedShape, got {result:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// BLOCKER 3: fail-loud on malformed required Line field
+// ---------------------------------------------------------------------------
+
+#[test]
+fn malformed_absform_line_returns_unexpected_shape() {
+    // A well-formed :spec kind but with a non-integer Line field.
+    let bad_line_form = tuple(vec![
+        atom("attribute"),
+        atom("not_a_line"), // malformed required Line
+        atom("spec"),
+        tuple(vec![tuple(vec![atom("foo"), u32_term(0)]), nil_term()]),
+    ]);
+    let meta = minimal_metadata("Elixir.Test", vec![], vec![], atom("nil"));
+    let result = parse_module(meta, list(vec![bad_line_form]), atom_sym("elixir_v1"));
+    assert!(
+        matches!(result, Err(DbgiError::UnexpectedShape { reason, .. }) if reason.contains("line")),
+        "malformed absform line should return UnexpectedShape with 'line' in reason, got {result:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// NIT 3: struct field missing :default key -> MissingKey
+// ---------------------------------------------------------------------------
+
+#[test]
+fn struct_field_missing_default_returns_missing_key() {
+    // A struct field descriptor map that is missing the :default key.
+    let field_no_default = Term::Map(vec![
+        (atom("field"), atom("myfield")),
+        (atom("required"), atom("false")),
+        // :default key is intentionally absent
+    ]);
+    let struct_val = list(vec![field_no_default]);
+    let meta = minimal_metadata("Elixir.Test", vec![], vec![], struct_val);
+    let result = parse_module(meta, nil_term(), atom_sym("elixir_v1"));
+    assert!(
+        matches!(result, Err(DbgiError::MissingKey { key: "default" })),
+        "missing :default key should return MissingKey(default), got {result:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// NIT 4: is_macro derived from the MACRO- name prefix
+// ---------------------------------------------------------------------------
+
+#[test]
+fn callback_with_macro_prefix_has_is_macro_true() {
+    // @macrocallback is emitted by Elixir as a :callback absform with the
+    // MACRO- macro-mangling prefix and arity+1; we surface name/arity verbatim
+    // and set is_macro from the prefix.
+    // {attribute, 15, callback, {{MACRO-transform, 2}, [exprs]}}
+    let maccb_form = tuple(vec![
+        atom("attribute"),
+        u32_term(15),
+        atom("callback"),
+        tuple(vec![
+            tuple(vec![atom("MACRO-transform"), u32_term(2)]),
+            list(vec![atom("any")]),
+        ]),
+    ]);
+    let meta = minimal_metadata("Elixir.Test", vec![], vec![], atom("nil"));
+    let dbgi = parse_module(meta, list(vec![maccb_form]), atom_sym("elixir_v1")).unwrap();
+    assert_eq!(dbgi.callbacks.len(), 1);
+    let cb = &dbgi.callbacks[0];
+    // Name and arity surfaced verbatim -- no demangling at this tier.
+    assert_eq!(cb.name.as_str(), "MACRO-transform");
+    assert_eq!(cb.arity, 2);
+    assert_eq!(cb.line, 15);
+    assert!(
+        cb.is_macro,
+        "MACRO- prefixed callback should have is_macro = true"
+    );
+}
+
+#[test]
+fn callback_without_macro_prefix_has_is_macro_false() {
+    // Regular @callback: name has no MACRO- prefix, is_macro must be false.
+    let cb_form = tuple(vec![
+        atom("attribute"),
+        u32_term(7),
+        atom("callback"),
+        tuple(vec![tuple(vec![atom("handle"), u32_term(2)]), nil_term()]),
+    ]);
+    let meta = minimal_metadata("Elixir.Test", vec![], vec![], atom("nil"));
+    let dbgi = parse_module(meta, list(vec![cb_form]), atom_sym("elixir_v1")).unwrap();
+    assert_eq!(dbgi.callbacks.len(), 1);
+    assert!(
+        !dbgi.callbacks[0].is_macro,
+        "@callback should have is_macro = false"
+    );
 }

@@ -16,4 +16,4 @@
 [[entry]]
 description = "RizerElixirDbgiSample -- comprehensive fixture"
 beam_rel = "crates/rizer-elixir-dbgi/tests/fixtures/Elixir.RizerElixirDbgiSample.beam"
-fingerprint = "module:Elixir.RizerElixirDbgiSample|defs:[__struct__/0:def,__struct__/1:def,add/2:def,classify/1:def,greet/1:def,internal_count/1:defp,my_macro/1:defmacro,private_helper/1:defp,private_macro/1:defmacrop,public_fn/0:def]|attrs:[vsn]|struct:[name,value,optional]enforce:[name]|specs:[add/2,greet/1]|types:[internal_type/0:typep,name_type/0:type,token/0:opaque]|callbacks:[process/1]"
+fingerprint = "module:Elixir.RizerElixirDbgiSample|defs:[__struct__/0:def,__struct__/1:def,add/2:def,classify/1:def,greet/1:def,internal_count/1:defp,my_macro/1:defmacro,private_helper/1:defp,private_macro/1:defmacrop,public_fn/0:def]|attrs:[vsn]|struct:[name,value,optional]enforce:[name]|specs:[add/2,greet/1]|types:[internal_type/0:typep,name_type/0:type,token/0:opaque]|callbacks:[MACRO-transform/2:macro,process/1]"
