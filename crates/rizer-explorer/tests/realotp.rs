@@ -11,90 +11,63 @@
 //! Mirrors `crates/rizer-cluster/tests/realotp.rs` in structure.
 
 use std::ffi::OsString;
-use std::net::TcpListener;
-use std::process::{Child, Command};
-use std::thread;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use rizer_explorer::cli;
-
-// ---------------------------------------------------------------------------
-// Infrastructure helpers (same as rizer-cluster realotp)
-// ---------------------------------------------------------------------------
-
-fn free_port() -> u16 {
-    let l = TcpListener::bind("127.0.0.1:0").expect("bind 0");
-    l.local_addr().expect("local_addr").port()
-}
-
-struct EpmdGuard {
-    child: Child,
-    port: u16,
-}
-
-impl EpmdGuard {
-    fn start(port: u16) -> Option<Self> {
-        let child = Command::new("epmd")
-            .arg("-daemon")
-            .arg("-port")
-            .arg(port.to_string())
-            .spawn()
-            .ok()?;
-        thread::sleep(Duration::from_millis(200));
-        Some(Self { child, port })
-    }
-}
-
-impl Drop for EpmdGuard {
-    fn drop(&mut self) {
-        let _ = Command::new("epmd")
-            .arg("-port")
-            .arg(self.port.to_string())
-            .arg("-kill")
-            .output();
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-struct OtpNodeGuard {
-    child: Child,
-}
-
-impl Drop for OtpNodeGuard {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-fn epmd_available() -> bool {
-    match Command::new("epmd").arg("-version").output() {
-        Ok(out) => out.status.success() || !out.stderr.is_empty() || !out.stdout.is_empty(),
-        Err(_) => {
-            eprintln!("hint: `epmd` not found on PATH; install OTP via `mise install`");
-            false
-        }
-    }
-}
-
-fn erl_available() -> bool {
-    match Command::new("erl")
-        .arg("-noshell")
-        .arg("-eval")
-        .arg("halt().")
-        .output()
-    {
-        Ok(_) => true,
-        Err(_) => {
-            eprintln!("hint: `erl` not found on PATH; install OTP via `mise install`");
-            false
-        }
-    }
-}
+use rizer_otp_harness::{OtpFixture, OtpNodeSpec};
 
 fn os(s: &str) -> OsString {
     OsString::from(s)
+}
+
+static NAME_SEQ: AtomicU32 = AtomicU32::new(0);
+
+/// Run one CLI verb, capturing output, with two test-only robustness
+/// measures that mirror real-world usage and the project's `-live` test
+/// discipline:
+///
+/// 1. **Unique local node name per connecting invocation.** The real CLI
+///    runs as a separate process per invocation, so each gets a distinct
+///    PID and thus a distinct `rizer-explorer-<pid>` local node name. This
+///    test drives ~14 connecting verbs from a single process, so without
+///    intervention they would all share one name. Reconnecting under the
+///    same name faster than the peer's net_kernel processes the prior
+///    nodedown makes net_kernel tear the new connection down (~25% per
+///    reconnect, measured) and is the dominant source of "remote node
+///    disconnected" here. A fresh `--name` per connecting invocation
+///    reproduces the real per-process identity and removes that race.
+///
+/// 2. **Retry on transient post-handshake disconnect.** Even with distinct
+///    names against a healthy node, ~5% of fresh one-shot connections are
+///    dropped right after the handshake (the same transient
+///    `OtpFixture::connect_live_with_retry` rides out for `-live` tests).
+///    Production clients stay one-shot; an operator reruns. The test reruns
+///    for them so a single transient does not fail the whole verb walk.
+fn run_cli(argv: &[OsString], stdout: &mut Vec<u8>, stderr: &mut Vec<u8>) -> u8 {
+    let connecting = argv.iter().any(|a| a == "--node");
+    for attempt in 0..5 {
+        stdout.clear();
+        stderr.clear();
+        let mut full = argv.to_vec();
+        if connecting {
+            let n = NAME_SEQ.fetch_add(1, Ordering::Relaxed);
+            full.push(os("--name"));
+            full.push(OsString::from(format!("rizer-explorer-v{n}@127.0.0.1")));
+        }
+        let code = cli::run(&full, stdout, stderr);
+        if !connecting {
+            return code;
+        }
+        let err = String::from_utf8_lossy(stderr);
+        let transient = err.contains("disconnected during the call")
+            || err.contains("timed out waiting for reply");
+        if !transient || attempt == 4 {
+            return code;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    unreachable!("loop returns on the final attempt")
 }
 
 // ---------------------------------------------------------------------------
@@ -103,69 +76,31 @@ fn os(s: &str) -> OsString {
 
 /// Walk every v0.1 explorer subcommand against a real OTP node via
 /// `cli::run`. Asserts on captured stdout / stderr / exit code.
+///
+/// Uses `OtpFixture`, whose `wait_for_applications` gate confirms the peer
+/// has promoted kernel + stdlib to running before the test proceeds (and
+/// warms the node past net_kernel's early-life connection-teardown window
+/// in the process). The earlier hand-rolled `erl` spawn + fixed
+/// `thread::sleep(500ms)` did neither, so under parallel preflight load the
+/// first subcommands raced a not-yet-ready peer and failed with "remote
+/// node disconnected during the call". Each subcommand still opens its own
+/// one-shot connection via `cli::run`; gating on real readiness is what
+/// makes those connections land reliably.
 #[test]
-#[ignore = "uses a hand-rolled erl spawn + thread::sleep(500ms) instead of \
-            OtpFixture::wait_for_applications; intermittently fails with \
-            'remote node disconnected during the call' under parallel load. \
-            Remove the gate by porting this test to OtpFixture so the \
-            application_controller readiness probe gates each subcommand."]
 fn explorer_verbs_against_real_otp() {
-    if !epmd_available() || !erl_available() {
-        return;
-    }
-
-    let epmd_port = free_port();
-    let dist_port = free_port();
-
-    let _epmd = match EpmdGuard::start(epmd_port) {
-        Some(d) => d,
-        None => {
-            eprintln!("hint: could not start epmd on port {epmd_port}; skipping");
-            return;
-        }
+    let fixture = match OtpFixture::start(&OtpNodeSpec::new("explorertest")) {
+        Some(f) => f,
+        None => return,
     };
 
-    let node_name = "explorertest@127.0.0.1";
-    let cookie = "rizer_explorer_testcookie";
-
-    let erl_child = Command::new("erl")
-        .env("ERL_EPMD_PORT", epmd_port.to_string())
-        .arg("-name")
-        .arg(node_name)
-        .arg("-setcookie")
-        .arg(cookie)
-        .arg("-noshell")
-        .arg("-noinput")
-        .arg("-kernel")
-        .arg("inet_dist_listen_min")
-        .arg(dist_port.to_string())
-        .arg("-kernel")
-        .arg("inet_dist_listen_max")
-        .arg(dist_port.to_string())
-        .arg("-epmd_port")
-        .arg(epmd_port.to_string())
-        .arg("-eval")
-        .arg("timer:sleep(infinity)")
-        .spawn();
-
-    let erl_child = match erl_child {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("hint: could not start erl: {e}; skipping");
-            return;
-        }
-    };
-    let _node_guard = OtpNodeGuard { child: erl_child };
-
-    // Give the OTP node time to start and register with EPMD.
-    thread::sleep(Duration::from_millis(500));
-
-    let epmd_addr = format!("127.0.0.1:{epmd_port}");
+    let node_name = fixture.node_name().to_owned();
+    let cookie = fixture.cookie().to_owned();
+    let epmd_addr = format!("127.0.0.1:{}", fixture.epmd_port());
     let conn_flags = vec![
         "--node",
-        node_name,
+        node_name.as_str(),
         "--cookie",
-        cookie,
+        cookie.as_str(),
         "--epmd",
         &epmd_addr,
         "--connect-timeout",
@@ -184,7 +119,7 @@ fn explorer_verbs_against_real_otp() {
             .collect();
         let mut stdout: Vec<u8> = Vec::new();
         let mut stderr: Vec<u8> = Vec::new();
-        let code = cli::run(&argv, &mut stdout, &mut stderr);
+        let code = run_cli(&argv, &mut stdout, &mut stderr);
         let out = String::from_utf8(stdout).expect("utf8");
         let err = String::from_utf8(stderr).expect("utf8");
         assert_eq!(code, 0, "nodes failed (code {code:?}): stderr={err}");
@@ -207,7 +142,7 @@ fn explorer_verbs_against_real_otp() {
         }
         let mut stdout: Vec<u8> = Vec::new();
         let mut stderr: Vec<u8> = Vec::new();
-        let code = cli::run(&argv, &mut stdout, &mut stderr);
+        let code = run_cli(&argv, &mut stdout, &mut stderr);
         let out = String::from_utf8(stdout.clone()).expect("utf8");
         let err = String::from_utf8(stderr).expect("utf8");
         assert_eq!(code, 0, "process list failed: stderr={err}");
@@ -242,7 +177,7 @@ fn explorer_verbs_against_real_otp() {
 
         let mut stdout: Vec<u8> = Vec::new();
         let mut stderr: Vec<u8> = Vec::new();
-        let code = cli::run(&argv, &mut stdout, &mut stderr);
+        let code = run_cli(&argv, &mut stdout, &mut stderr);
         let _out = String::from_utf8(stdout).expect("utf8");
         let err = String::from_utf8(stderr).expect("utf8");
         // The first pid from process list might be a very transient pid; allow
@@ -266,7 +201,7 @@ fn explorer_verbs_against_real_otp() {
         }
         let mut stdout: Vec<u8> = Vec::new();
         let mut stderr: Vec<u8> = Vec::new();
-        let code = cli::run(&argv, &mut stdout, &mut stderr);
+        let code = run_cli(&argv, &mut stdout, &mut stderr);
         let out = String::from_utf8(stdout).expect("utf8");
         let err = String::from_utf8(stderr).expect("utf8");
         assert_eq!(code, 0, "process registered failed: stderr={err}");
@@ -289,7 +224,7 @@ fn explorer_verbs_against_real_otp() {
 
         let mut stdout: Vec<u8> = Vec::new();
         let mut stderr: Vec<u8> = Vec::new();
-        let code = cli::run(&argv, &mut stdout, &mut stderr);
+        let code = run_cli(&argv, &mut stdout, &mut stderr);
         let out = String::from_utf8(stdout).expect("utf8");
         let err = String::from_utf8(stderr).expect("utf8");
         assert_eq!(code, 0, "whereis init failed: stderr={err}");
@@ -312,7 +247,7 @@ fn explorer_verbs_against_real_otp() {
 
         let mut stdout: Vec<u8> = Vec::new();
         let mut stderr: Vec<u8> = Vec::new();
-        let code = cli::run(&argv, &mut stdout, &mut stderr);
+        let code = run_cli(&argv, &mut stdout, &mut stderr);
         assert_eq!(code, 3, "whereis of unknown process should exit 3");
     }
 
@@ -333,7 +268,7 @@ fn explorer_verbs_against_real_otp() {
 
         let mut stdout: Vec<u8> = Vec::new();
         let mut stderr: Vec<u8> = Vec::new();
-        let _ = cli::run(&argv, &mut stdout, &mut stderr);
+        let _ = run_cli(&argv, &mut stdout, &mut stderr);
         let out = String::from_utf8(stdout).expect("utf8");
         let init_pid_str = out.trim().to_owned();
 
@@ -351,7 +286,7 @@ fn explorer_verbs_against_real_otp() {
 
             let mut stdout2: Vec<u8> = Vec::new();
             let mut stderr2: Vec<u8> = Vec::new();
-            let code2 = cli::run(&argv2, &mut stdout2, &mut stderr2);
+            let code2 = run_cli(&argv2, &mut stdout2, &mut stderr2);
             let err2 = String::from_utf8(stderr2).expect("utf8");
             assert_eq!(code2, 0, "init should be alive: stderr={err2}");
         }
@@ -370,7 +305,7 @@ fn explorer_verbs_against_real_otp() {
         }
         let mut stdout: Vec<u8> = Vec::new();
         let mut stderr: Vec<u8> = Vec::new();
-        let code = cli::run(&argv, &mut stdout, &mut stderr);
+        let code = run_cli(&argv, &mut stdout, &mut stderr);
         let out = String::from_utf8(stdout).expect("utf8");
         let err = String::from_utf8(stderr).expect("utf8");
         assert_eq!(code, 0, "app list failed: stderr={err}");
@@ -390,7 +325,7 @@ fn explorer_verbs_against_real_otp() {
         }
         let mut stdout: Vec<u8> = Vec::new();
         let mut stderr: Vec<u8> = Vec::new();
-        let code = cli::run(&argv, &mut stdout, &mut stderr);
+        let code = run_cli(&argv, &mut stdout, &mut stderr);
         let out = String::from_utf8(stdout).expect("utf8");
         let err = String::from_utf8(stderr).expect("utf8");
         assert_eq!(code, 0, "app list --loaded failed: stderr={err}");
@@ -416,7 +351,7 @@ fn explorer_verbs_against_real_otp() {
 
         let mut stdout: Vec<u8> = Vec::new();
         let mut stderr: Vec<u8> = Vec::new();
-        let code = cli::run(&argv, &mut stdout, &mut stderr);
+        let code = run_cli(&argv, &mut stdout, &mut stderr);
         let out = String::from_utf8(stdout).expect("utf8");
         let err = String::from_utf8(stderr).expect("utf8");
         assert_eq!(code, 0, "app tree failed: stderr={err}");
@@ -439,7 +374,7 @@ fn explorer_verbs_against_real_otp() {
 
         let mut stdout: Vec<u8> = Vec::new();
         let mut stderr: Vec<u8> = Vec::new();
-        let code = cli::run(&argv, &mut stdout, &mut stderr);
+        let code = run_cli(&argv, &mut stdout, &mut stderr);
         let out = String::from_utf8(stdout).expect("utf8");
         let err = String::from_utf8(stderr).expect("utf8");
         assert_eq!(code, 0, "app master failed: stderr={err}");
@@ -459,7 +394,7 @@ fn explorer_verbs_against_real_otp() {
         }
         let mut stdout: Vec<u8> = Vec::new();
         let mut stderr: Vec<u8> = Vec::new();
-        let code = cli::run(&argv, &mut stdout, &mut stderr);
+        let code = run_cli(&argv, &mut stdout, &mut stderr);
         let out = String::from_utf8(stdout).expect("utf8");
         let err = String::from_utf8(stderr).expect("utf8");
         assert_eq!(code, 0, "ets list failed: stderr={err}");
@@ -482,7 +417,7 @@ fn explorer_verbs_against_real_otp() {
 
         let mut stdout: Vec<u8> = Vec::new();
         let mut stderr: Vec<u8> = Vec::new();
-        let code = cli::run(&argv, &mut stdout, &mut stderr);
+        let code = run_cli(&argv, &mut stdout, &mut stderr);
         let out = String::from_utf8(stdout).expect("utf8");
         let err = String::from_utf8(stderr).expect("utf8");
         assert_eq!(code, 0, "ets info ac_tab failed: stderr={err}");
@@ -505,7 +440,7 @@ fn explorer_verbs_against_real_otp() {
         }
         let mut stdout: Vec<u8> = Vec::new();
         let mut stderr: Vec<u8> = Vec::new();
-        let code = cli::run(&argv, &mut stdout, &mut stderr);
+        let code = run_cli(&argv, &mut stdout, &mut stderr);
         let out = String::from_utf8(stdout).expect("utf8");
         let err = String::from_utf8(stderr).expect("utf8");
         assert_eq!(code, 0, "system info failed: stderr={err}");
@@ -528,7 +463,7 @@ fn explorer_verbs_against_real_otp() {
         }
         let mut stdout: Vec<u8> = Vec::new();
         let mut stderr: Vec<u8> = Vec::new();
-        let code = cli::run(&argv, &mut stdout, &mut stderr);
+        let code = run_cli(&argv, &mut stdout, &mut stderr);
         let out = String::from_utf8(stdout).expect("utf8");
         let err = String::from_utf8(stderr).expect("utf8");
         assert_eq!(code, 0, "system info --key failed: stderr={err}");
@@ -551,7 +486,7 @@ fn explorer_verbs_against_real_otp() {
         }
         let mut stdout: Vec<u8> = Vec::new();
         let mut stderr: Vec<u8> = Vec::new();
-        let code = cli::run(&argv, &mut stdout, &mut stderr);
+        let code = run_cli(&argv, &mut stdout, &mut stderr);
         let out = String::from_utf8(stdout).expect("utf8");
         let err = String::from_utf8(stderr).expect("utf8");
         assert_eq!(code, 0, "system memory failed: stderr={err}");
@@ -581,7 +516,7 @@ fn explorer_verbs_against_real_otp() {
         }
         let mut stdout: Vec<u8> = Vec::new();
         let mut stderr: Vec<u8> = Vec::new();
-        let code = cli::run(&argv, &mut stdout, &mut stderr);
+        let code = run_cli(&argv, &mut stdout, &mut stderr);
         let out = String::from_utf8(stdout).expect("utf8");
         let err = String::from_utf8(stderr).expect("utf8");
         assert_eq!(code, 0, "system stats run_queue failed: stderr={err}");
@@ -601,7 +536,7 @@ fn explorer_verbs_against_real_otp() {
         }
         let mut stdout: Vec<u8> = Vec::new();
         let mut stderr: Vec<u8> = Vec::new();
-        let code = cli::run(&argv, &mut stdout, &mut stderr);
+        let code = run_cli(&argv, &mut stdout, &mut stderr);
         let out = String::from_utf8(stdout).expect("utf8");
         let err = String::from_utf8(stderr).expect("utf8");
         assert_eq!(code, 0, "system schedulers failed: stderr={err}");
@@ -626,7 +561,7 @@ fn explorer_verbs_against_real_otp() {
         }
         let mut stdout: Vec<u8> = Vec::new();
         let mut stderr: Vec<u8> = Vec::new();
-        let code = cli::run(&argv, &mut stdout, &mut stderr);
+        let code = run_cli(&argv, &mut stdout, &mut stderr);
         let err = String::from_utf8(stderr).expect("utf8");
         assert_eq!(code, 0, "system peers failed: stderr={err}");
         // We do not assert on the content because the peer list may be empty
