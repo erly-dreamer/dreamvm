@@ -53,7 +53,7 @@ fn version_too_low_surfaces_version_mismatch_no_install_rpc() {
         charlist("27"),
         // load_binary -> ok
         Term::Tuple(vec![atom_term("module"), atom_term("rizer_companion")]),
-        // version/0 -> version 0 (below MIN=1)
+        // version/0 -> version 0 (below MIN_COMPANION_VERSION)
         Term::SmallInteger(0),
     ];
     let (adapter, sent) = MockAdapter::new(replies);
@@ -68,9 +68,9 @@ fn version_too_low_surfaces_version_mismatch_no_install_rpc() {
             Err(AnchorError::Companion(
                 CompanionError::CompanionVsnMismatch {
                     peer_vsn: 0,
-                    our_vsn: 2,
+                    our_vsn,
                 }
-            ))
+            )) if our_vsn == COMPANION_PROTOCOL_VSN
         ),
         "expected CompanionVsnMismatch"
     );

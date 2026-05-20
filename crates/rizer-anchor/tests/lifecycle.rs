@@ -139,7 +139,7 @@ fn full_lifecycle_sends_correct_rpcs() {
         // install: 4 replies
         charlist("27"),
         Term::Tuple(vec![atom_term("module"), atom_term("rizer_companion")]),
-        Term::SmallInteger(2),
+        Term::SmallInteger(COMPANION_PROTOCOL_VSN as u8),
         ok_reply(Term::Pid(pid.clone())),
         // ping -> pong
         atom_term("pong"),

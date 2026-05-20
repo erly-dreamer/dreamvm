@@ -17,20 +17,23 @@
 %% the bundled .beams agree.
 -module(rizer_companion).
 
--vsn(2).
+-vsn(3).
 
 -export([version/0,
          install_anchor/2,
          update_anchor/2,
          ping_anchor/1,
          cleanup_anchor/1,
-         ets_first_keys/2]).
+         ets_first_keys/2,
+         cover_instrument/3,
+         cover_read/2,
+         cover_uncover/2]).
 
 %% The companion protocol version this module speaks. Must equal
 %% `rizer_companion_beams::COMPANION_PROTOCOL_VSN` on the Rust
 %% side; `check-companion-beams` asserts the bundled .beams all
 %% carry the same value.
--define(PROTOCOL_VSN, 2).
+-define(PROTOCOL_VSN, 3).
 
 %% Per-action cap, applied inside the anchor process when
 %% running the cleanup list. An action that hangs longer is
@@ -114,6 +117,87 @@ collect_keys(_, '$end_of_table', _, Acc) -> lists:reverse(Acc);
 collect_keys(_, _, 0, Acc) -> lists:reverse(Acc);
 collect_keys(Tab, Key, N, Acc) ->
     collect_keys(Tab, ets:next(Tab, Key), N - 1, [Key | Acc]).
+
+%% -- form-patch coverage (rizer-cover-live) --
+%%
+%% The rizer form-patch path runs its OWN counter array, NOT OTP's `cover`
+%% module. The instrumented forms (shipped from the Rust side after the
+%% `rizer-erl-rewrite` Instrument pass) carry per-site bump calls of the shape
+%% `counters:add(persistent_term:get({cover, Module}), Index, 1)`, so the
+%% counter array must exist in `persistent_term` under `{cover, Module}` before
+%% the instrumented module runs. This is why `{uncover, M}` -> `cover:stop(M)`
+%% (the OTP-cover cleanup action) is the WRONG teardown for this path; use
+%% `cover_uncover/2` instead.
+
+%% Compile instrumented abstract forms and hot-load them. `Forms` is a list of
+%% `erl_parse:abstract_form()` terms; `NumSites` sizes the counter array
+%% (number of bump sites the Instrument pass emitted). Allocates the counter
+%% array, stores it in `persistent_term`, compiles, and loads. On compile or
+%% load failure the `persistent_term` entry is rolled back so a failed instrument
+%% leaves no orphaned counter ref. Returns `{ok, Module}` | `{error, Reason}`.
+cover_instrument(Module, Forms, NumSites)
+        when is_atom(Module), is_list(Forms),
+             is_integer(NumSites), NumSites >= 0 ->
+    try
+        Cref = counters:new(max(NumSites, 1), [write_concurrency]),
+        persistent_term:put({cover, Module}, Cref),
+        case compile:forms(Forms, [binary, return_errors]) of
+            {ok, Module, Bin} ->
+                cover_load_instrumented(Module, Bin);
+            {ok, Module, Bin, _Warnings} ->
+                cover_load_instrumented(Module, Bin);
+            Other ->
+                persistent_term:erase({cover, Module}),
+                {error, {compile, Other}}
+        end
+    catch
+        error:Reason -> {error, Reason}
+    end;
+cover_instrument(_, _, _) ->
+    {error, badarg}.
+
+cover_load_instrumented(Module, Bin) ->
+    case code:load_binary(Module, "rizer_cover_instrumented", Bin) of
+        {module, Module} ->
+            {ok, Module};
+        {error, LoadErr} ->
+            persistent_term:erase({cover, Module}),
+            {error, {load, LoadErr}}
+    end.
+
+%% Read the counter array for an instrumented module. Returns
+%% `{ok, [Count]}` indexed `1..NumSites`, or `{error, not_instrumented}`
+%% when the `persistent_term` entry is absent (module was never instrumented
+%% by this path, or was already uncovered).
+cover_read(Module, NumSites)
+        when is_atom(Module),
+             is_integer(NumSites), NumSites >= 0 ->
+    case persistent_term:get({cover, Module}, undefined) of
+        undefined ->
+            {error, not_instrumented};
+        Cref ->
+            Counts = [counters:get(Cref, I) || I <- lists:seq(1, max(NumSites, 1))],
+            {ok, Counts}
+    end;
+cover_read(_, _) ->
+    {error, badarg}.
+
+%% Uncover an instrumented module: reload the original `.beam` bytes (shipped
+%% from the Rust side, which captured them via `code:get_object_code/1` before
+%% instrumenting), then erase the `persistent_term` counter ref so the array
+%% can be GC'd. The erase runs even if the reload fails, so a half-uncovered
+%% module never strands its counter ref. Returns `ok` | `{error, Reason}`.
+cover_uncover(Module, OriginalBin)
+        when is_atom(Module), is_binary(OriginalBin) ->
+    Result =
+        case code:load_binary(Module, "rizer_cover_original", OriginalBin) of
+            {module, Module} -> ok;
+            {error, LoadErr} -> {error, {reload, LoadErr}}
+        end,
+    persistent_term:erase({cover, Module}),
+    Result;
+cover_uncover(_, _) ->
+    {error, badarg}.
 
 %% -- internals --
 
