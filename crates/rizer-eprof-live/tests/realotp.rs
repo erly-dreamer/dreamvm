@@ -17,15 +17,11 @@
 //! or similar) so `profile_stop` + `analyze` only iterate the traced module's
 //! MFAs, completing well within a 5s budget even on a fully-loaded OTP node.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use rizer_eprof_live::{EprofLive, EprofLiveError, EprofPattern, EprofScope};
-use rizer_etf::Term;
 use rizer_otp_harness::{OtpFixture, OtpNodeSpec, SentinelStep};
-use rizer_rpc::{LocalCaller, Rpc, Status};
 use rizer_symbols::Atom;
 
 fn known_atom(s: &str) -> Atom {
@@ -49,138 +45,33 @@ fn connect_to_fixture(fixture: &OtpFixture) -> EprofLive {
         .expect("warmed EprofLive within 10s")
 }
 
-/// Background workload generator for the eprof tests.
+/// Boot `-eval` for the workload fixture: spawn a peer-local process that
+/// calls `application:which_applications/0` every 20ms forever, register
+/// it under a known name, then park.
 ///
-/// On an idle freshly-booted BEAM, `EprofScope::Named([rex])` over a short
-/// window can legitimately produce zero traced calls (eprof traces function
-/// calls; quiescent processes make none). To exercise eprof's success
-/// paths we need deliberate, sustained peer-side activity. This helper
-/// opens a second distribution connection and hammers cheap RPCs
-/// (`erlang:length([1,2,3])`) from a worker thread until dropped. Each
-/// RPC is handled by the peer's `rex` process and registers as a call
-/// event under `EprofScope::Named([rex])`.
+/// Each `which_applications/0` call dispatches to
+/// `application_controller:handle_call/3` via `gen_server:call` (see
+/// `application_controller.erl`), so a process profiled against
+/// `Named([application_controller])` with the
+/// `application_controller:handle_call/3` pattern observes a steady stream
+/// of traced calls.
 ///
-/// Drop signals stop and joins the worker.
-/// Which RPC to hammer. `Length` hits the peer's `rex` gen_server (cheap,
-/// arrives via the standard RPC plumbing).
-#[derive(Copy, Clone)]
-enum WorkloadCall {
-    WhichApplications,
-}
-
-struct Workload {
-    stop: Arc<AtomicBool>,
-    join: Option<thread::JoinHandle<()>>,
-}
-
-impl Workload {
-    fn start(fixture: &OtpFixture, worker_name: &str, call: WorkloadCall) -> Self {
-        let local = fixture.local_identity(worker_name);
-        let peer = fixture.peer_node_name();
-        let cookie = fixture.cookie().to_string();
-        let opts = fixture.connect_options();
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_thread = Arc::clone(&stop);
-        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(0);
-        let join = thread::spawn(move || {
-            let mut ready_tx = Some(ready_tx);
-            let mut conn = match rizer_erldist_blocking::connect(&local, &peer, &cookie, &opts) {
-                Ok(c) => c,
-                Err(_) => return,
-            };
-            let local_caller = LocalCaller::try_from(&local)
-                .expect("caller-supplied HandshakeIdentity must carry non-zero creation for distribution-tier RPC");
-            let mut rpc = Rpc::new(local_caller, false);
-            let make_call = move |call: WorkloadCall| -> (Atom, Atom, Term) {
-                match call {
-                    WorkloadCall::WhichApplications => {
-                        // application:which_applications/0 -- dispatches to
-                        // application_controller's handle_call/3 via
-                        // gen_server:call. Used as a workload when the
-                        // profiling target is application_controller.
-                        (
-                            known_atom("application"),
-                            known_atom("which_applications"),
-                            Term::Nil,
-                        )
-                    }
-                }
-            };
-            while !stop_thread.load(Ordering::Relaxed) {
-                // Spacing between RPCs so the workload generates trace
-                // activity without saturating the peer's `rex` gen_server.
-                // A saturated rex causes follow-up RPCs (eprof:analyze/2)
-                // to queue behind workload calls and miss their per-call
-                // budget. 20ms gives ~10 calls per 200ms window: plenty
-                // for the analysis to be non-empty, not enough to starve
-                // rex of headroom for the analyze RPC at the end.
-                thread::sleep(Duration::from_millis(20));
-                let (m, f, args) = make_call(call);
-                let (pending, msg) = rpc.call(m, f, args);
-                if conn.send(msg).is_err() {
-                    return;
-                }
-                let deadline = Instant::now() + Duration::from_millis(500);
-                loop {
-                    let remaining = deadline.saturating_duration_since(Instant::now());
-                    if remaining.is_zero() {
-                        return;
-                    }
-                    let events = match conn.poll(remaining.min(Duration::from_millis(50))) {
-                        Ok(evs) => evs,
-                        Err(_) => return,
-                    };
-                    for ev in &events {
-                        rpc.on_event(ev);
-                    }
-                    match rpc.poll(pending) {
-                        Status::Ready(_) => {
-                            if let Some(tx) = ready_tx.take() {
-                                let _ = tx.send(());
-                            }
-                            break;
-                        }
-                        Status::Pending => continue,
-                        Status::Unknown => return,
-                    }
-                }
-            }
-        });
-        // Block until the first RPC has round-tripped so callers know the
-        // workload is actually generating peer-side activity by the time
-        // they start sampling. Bounded wait: if the worker thread fails to
-        // connect, the channel disconnect surfaces here and the workload
-        // is effectively a no-op (tests will see no activity and fail
-        // visibly rather than hanging).
-        let _ = ready_rx.recv_timeout(Duration::from_secs(5));
-        Self {
-            stop,
-            join: Some(join),
-        }
-    }
-}
-
-impl Workload {
-    /// Signal the worker to stop and block until it has drained. Useful when
-    /// a test needs to make the peer's `rex` idle before issuing a heavy
-    /// follow-up RPC like `eprof:analyze/2`; otherwise the analyze call
-    /// queues behind in-flight workload calls and can exceed its budget.
-    fn stop(mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(h) = self.join.take() {
-            let _ = h.join();
-        }
-    }
-}
-
-impl Drop for Workload {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(h) = self.join.take() {
-            let _ = h.join();
-        }
-    }
-}
+/// Generating the workload **peer-side** -- rather than over a second
+/// Rust-side distribution connection -- is deliberate. A freshly-booted
+/// peer clean-closes its first user dist connection during net_kernel's
+/// early-life setup window often enough (~15% observed) to dominate this
+/// test's failures: a second connection that loses its first call lands
+/// zero traced activity and `eprof:analyze/2` returns `nothing_to_analyze`.
+/// An in-node workload has no dist lifecycle to race, so the profiling
+/// window is guaranteed to see activity. `catch` keeps a transient call
+/// failure from killing the loop.
+const WORKLOAD_EVAL: &str = "W = spawn(fun Loop() -> \
+        catch application:which_applications(), \
+        timer:sleep(20), \
+        Loop() \
+     end), \
+     register(eprof_workload, W), \
+     timer:sleep(infinity)";
 
 /// `sample()` lifecycle with a module-restricted pattern: exercises the
 /// convenience method end-to-end (start gen_server, log, start_profiling,
@@ -225,23 +116,32 @@ fn sample_lifecycle_against_real_otp() {
     live.close();
 }
 
-/// Manual sequence with controlled workload lifetime: profile
-/// `application_controller` under a deliberate
-/// `application:which_applications/0` workload, stop the workload BEFORE
-/// the analyze RPC, then read out a non-empty analysis.
+/// Manual sequence under a guaranteed peer-side workload: profile
+/// `application_controller:handle_call/3` while an in-node process drives
+/// `application:which_applications/0` every 20ms, then read out a
+/// non-empty analysis.
 #[test]
 fn manual_named_profiling_observes_workload() {
-    let fixture = match OtpFixture::start(&OtpNodeSpec::new("eproflivetest2")) {
+    let fixture = match OtpFixture::start(&OtpNodeSpec::new("eproflivetest2").eval(WORKLOAD_EVAL)) {
         Some(f) => f,
         None => return,
     };
 
-    let workload = Workload::start(
-        &fixture,
-        "eprof_workload_2",
-        WorkloadCall::WhichApplications,
-    );
+    // Warm the live connection first. Its sentinel-probed retry both
+    // survives the peer's early-life connection-teardown window and ages
+    // the node past it, so the fresh connection `wait_for_registered_name`
+    // opens next round-trips reliably rather than racing the same window.
     let mut live = connect_to_fixture(&fixture);
+
+    // Confirm the boot eval registered the workload process before opening
+    // the profiling window. The workload starts at boot, so by the time
+    // the live connection is warm it has long been running; this is a
+    // fast, fail-loud check that the eval did its job (a broken eval would
+    // otherwise surface as a confusing `NothingToAnalyze`).
+    assert!(
+        fixture.wait_for_registered_name("eprof_workload", Duration::from_secs(5)),
+        "eprof_workload never registered -- boot eval did not start the workload loop"
+    );
 
     let app_ctrl = known_atom("application_controller");
     let pattern = EprofPattern::mfa(app_ctrl.clone(), known_atom("handle_call"), 3);
@@ -251,16 +151,12 @@ fn manual_named_profiling_observes_workload() {
     live.start_profiling(&EprofScope::Named(vec![app_ctrl]), &pattern)
         .expect("start_profiling(Named(app_ctrl), mfa(app_ctrl:handle_call/3))");
 
-    // Hold the profiling window open while the workload lands
+    // Hold the profiling window open while the peer-side workload lands
     // `which_applications` calls (each routes through
     // application_controller's handle_call/3 = traced activity).
     thread::sleep(Duration::from_millis(200));
 
     live.stop_profiling().expect("stop_profiling/0");
-
-    // Drain the workload before analyze so rex has free capacity for the
-    // analyze RPC.
-    workload.stop();
 
     let analysis = live.analyze().expect("analyze()");
     let (total_calls, total_us) = analysis.totals();
