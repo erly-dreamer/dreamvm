@@ -433,7 +433,7 @@ walking primitives, and `ByteRange`.
   enough that forcing a shared type creates conversion noise
   more than it eliminates. Consumers that need both compose
   the conversion themselves.
-- **`String` for `parts`, not `AtomSymbol`.** Source-text
+- **`String` for `parts`, not `Atom`.** Source-text
   module names are not necessarily registered atoms (the
   source can use as-yet-undefined module names). `String`
   is honest about source-text fidelity.
