@@ -14,7 +14,17 @@
 //! consumers running against a newer peer OTP than the crate was built
 //! against.
 
-use rizer_etf::{Term, describe_term, term_to_u64};
+use rizer_etf::{
+    Term,
+    decode_string as etf_decode_string,
+    describe_term,
+    expect_atom as etf_expect_atom,
+    expect_bool as etf_expect_bool,
+    expect_list_ref as etf_expect_list_ref,
+    expect_nonneg_integer as etf_expect_nonneg_integer,
+    expect_pid as etf_expect_pid,
+    expect_tuple_ref as etf_expect_tuple_ref,
+};
 use rizer_symbols::{Atom, Pid};
 
 use crate::error::TermDescription;
@@ -758,36 +768,12 @@ fn decode_optional_term(t: &Term) -> Option<Term> {
     }
 }
 
-/// Decode a string from a binary term or a list of characters.
+/// Decode a string from a binary, charlist, or Nil term.
 ///
-/// OTP can return file paths as either `Binary` or a charlist.
+/// Delegates to `rizer_etf::decode_string`. Strict: invalid codepoints
+/// and improper charlists surface as errors.
 fn decode_string(t: &Term, item: Item, call: &'static str) -> Result<String, ProcessInfoError> {
-    match t {
-        Term::Binary(bytes) => Ok(String::from_utf8_lossy(bytes).into_owned()),
-        Term::List { elements, .. } => {
-            // Charlist: list of integers. Per the no-fabrication
-            // discipline (`docs/stewardship/resilience.md`), a non-integer
-            // element or an out-of-range codepoint surfaces a typed error
-            // rather than silently truncating the string. The previous
-            // shape (`_ => {}` skip) was "tolerance where the discipline
-            // says fail loud" -- flagged by the workspace decoder audit
-            // sweep.
-            let mut s = String::with_capacity(elements.len());
-            for e in elements {
-                let cp = match e {
-                    Term::SmallInteger(n) => *n as u32,
-                    Term::Integer(n) if *n >= 0 => *n as u32,
-                    other => return Err(decode_error(item, other, call)),
-                };
-                match char::from_u32(cp) {
-                    Some(c) => s.push(c),
-                    None => return Err(decode_error(item, e, call)),
-                }
-            }
-            Ok(s)
-        }
-        other => Err(decode_error(item, other, call)),
-    }
+    etf_decode_string(t).map_err(|got| ProcessInfoError::DecodeItem { call, item, got })
 }
 
 // ---------------------------------------------------------------------------
@@ -796,36 +782,31 @@ fn decode_string(t: &Term, item: Item, call: &'static str) -> Result<String, Pro
 
 /// Expect the term to be an `Atom` and return it, or produce a `DecodeItem`.
 fn expect_atom(t: &Term, item: Item, call: &'static str) -> Result<Atom, ProcessInfoError> {
-    match t {
-        Term::Atom(a) => Ok(a.clone()),
-        other => Err(decode_error(item, other, call)),
-    }
+    etf_expect_atom(t).map_err(|got| ProcessInfoError::DecodeItem { call, item, got })
 }
 
 /// Expect the term to be `true` or `false` atom.
 fn expect_bool(t: &Term, item: Item, call: &'static str) -> Result<bool, ProcessInfoError> {
-    match t {
-        Term::Atom(a) if a.as_str() == "true" => Ok(true),
-        Term::Atom(a) if a.as_str() == "false" => Ok(false),
-        other => Err(decode_error(item, other, call)),
-    }
+    etf_expect_bool(t).map_err(|got| ProcessInfoError::DecodeItem { call, item, got })
 }
 
 /// Expect a non-negative integer (SmallInteger, Integer, or BigInt).
 ///
-/// Uses [`rizer_etf::term_to_u64`] so all three integer variants are handled,
-/// including `BigInt`. Fields like reductions, heap_size, and message_queue_len
-/// can legitimately exceed `i32::MAX` on real nodes under high load.
+/// Handles all three integer variants including `BigInt`. Fields like
+/// reductions, heap_size, and message_queue_len can legitimately exceed
+/// `i32::MAX` on real nodes under high load.
 pub(crate) fn expect_nonneg_integer(
     t: &Term,
     item: Item,
     call: &'static str,
 ) -> Result<u64, ProcessInfoError> {
-    term_to_u64(t).ok_or_else(|| decode_error(item, t, call))
+    etf_expect_nonneg_integer(t).map_err(|got| ProcessInfoError::DecodeItem { call, item, got })
 }
 
 /// Expect a non-negative integer that fits in `u32`. Surfaces a typed
 /// decode error if the value exceeds `u32::MAX`, never silently truncates.
+///
+/// Reimplemented on the canonical `expect_nonneg_integer` + `u32::try_from`.
 fn expect_nonneg_u32(t: &Term, item: Item, call: &'static str) -> Result<u32, ProcessInfoError> {
     let v = expect_nonneg_integer(t, item.clone(), call)?;
     u32::try_from(v).map_err(|_| decode_error(item, t, call))
@@ -837,11 +818,7 @@ fn expect_list<'a>(
     item: Item,
     call: &'static str,
 ) -> Result<&'a [Term], ProcessInfoError> {
-    match t {
-        Term::Nil => Ok(&[]),
-        Term::List { elements, .. } => Ok(elements.as_slice()),
-        other => Err(decode_error(item, other, call)),
-    }
+    etf_expect_list_ref(t).map_err(|got| ProcessInfoError::DecodeItem { call, item, got })
 }
 
 /// Expect a tuple of a specific arity and return a slice of its elements.
@@ -851,19 +828,12 @@ fn expect_tuple<'a>(
     item: Item,
     call: &'static str,
 ) -> Result<&'a [Term], ProcessInfoError> {
-    let got = describe_term(t);
-    match t {
-        Term::Tuple(elems) if elems.len() == arity => Ok(elems.as_slice()),
-        _ => Err(ProcessInfoError::DecodeItem { call, item, got }),
-    }
+    etf_expect_tuple_ref(t, arity).map_err(|got| ProcessInfoError::DecodeItem { call, item, got })
 }
 
 /// Expect a `Pid` term.
 fn expect_pid(t: &Term, item: Item, call: &'static str) -> Result<Pid, ProcessInfoError> {
-    match t {
-        Term::Pid(p) => Ok(p.clone()),
-        other => Err(decode_error(item, other, call)),
-    }
+    etf_expect_pid(t).map_err(|got| ProcessInfoError::DecodeItem { call, item, got })
 }
 
 /// Produce a `DecodeItem` error from the actual term shape.
