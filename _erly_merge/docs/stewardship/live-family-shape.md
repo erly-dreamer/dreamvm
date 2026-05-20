@@ -98,6 +98,72 @@ A scope doc's *Entry points* section names all three; the
 when first Node-hosted consumer materialises` if the crate
 predates the implementation sweep.
 
+**Group-leader handling at connect time.** Most live crates
+need nothing here -- they target pure BIFs or pre-existing
+gen_servers whose `group_leader()` was already set when the
+peer node booted; rizer-rpc's `self_pid`-as-Gleader default
+never propagates to anything that does IO. Crates that DO
+need to bootstrap a real Gleader follow a single rule:
+
+> **If the peer-side BIF chain spawns a process that
+> outlives the rex worker AND that process later does
+> `io:format/2` (no explicit `Fd`), the crate's `connect`
+> MUST call `Rpc::set_default_gleader(Some(peer_user_pid))`
+> with the peer-side `user` pid obtained via one
+> `erlang:whereis(user)` RPC at session start.**
+
+Without it, the spawned process inherits the rex worker's
+`group_leader()` -- the synthesised `self_pid` -- and
+subsequent `io:format/2` resolves `Fd` via `group_leader()`
+to that dead pid, blocking forever on `io_request` /
+`io_reply` (no monitor-fallback because the resolved-Fd path
+doesn't monitor first). The `MONITOR_P_EXIT/noproc`
+auto-reply in `rizer-rpc::Rpc::on_event` covers
+monitor-with-fallback paths (`io.erl:1664-1685`
+`execute_request`) but cannot rescue this one.
+
+The eprof / fprof shape is the canonical case: `eprof:start/0`
+and `fprof:trace/N` each spawn long-lived gen_servers that
+inherit the worker's GL; their later `print_bp_mfa` /
+`analyse/N` writes hit the dead pid. Both crates'
+`connect()` bootstrap accordingly. `rizer-rpc::Rpc::
+set_default_gleader`'s doc comment carries the verified OTP
+cite chain.
+
+The pattern has TWO known positive analogues -- crates that
+look like they should hit the bug but don't, because their
+IO routes around `group_leader()`:
+
+- **`dbg` / `rizer-trace-live`.** `dbg:tracer/2` does spawn
+  a long-lived server that inherits the worker's GL, but
+  the dbg loop's IO calls explicitly target the registered
+  atom `user` (`lib/runtime_tools/src/dbg.erl:1957, 1971,
+  2024, 2167-2185`). `user` is the peer-side `user_drv`
+  process, alive on both `-noshell` and shell modes. So
+  the GL inheritance happens but never matters. **Do not
+  change dbg's IO routing if extending trace-live's
+  surface** -- the present design dodges the bug class.
+
+- **`msacc:stats/0` / `rizer-msacc-live`.** msacc's data
+  path is pure BIF reads (`erlang:statistics`,
+  `erlang:system_flag`). The `msacc:print/N` family DOES use
+  `io:format(group_leader(), ...)` (`lib/runtime_tools/src/
+  msacc.erl:258`) but `rizer-msacc-live` does not expose
+  `print/N` as RPC -- it parses the typed stats locally
+  instead. **If a future revision adds `msacc:print` as an
+  RPC, `bootstrap_default_gleader` becomes mandatory for
+  msacc-live too.** Same goes for any new `-live` wrapper
+  that adds a peer-side `io:format(group_leader(), ...)`
+  call to its surface.
+
+The audit (this session) walked all 16 other `-live` crates
+and found zero additional bootstrap candidates beyond eprof
+and fprof. New `-live` crates entering the family should run
+the same audit before shipping: does the peer-side BIF chain
+*either* spawn a worker-outliving process *or* call
+`io:format/2` against an inherited GL? If yes,
+`bootstrap_default_gleader` is mandatory.
+
 **Cleanup story.** Even trigger-and-collect crates issue
 cleanup RPCs (e.g. `cprof:stop()` after `cprof:analyse()`).
 The scope doc states what cleanup runs and on which

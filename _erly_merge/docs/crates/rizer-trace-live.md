@@ -874,6 +874,25 @@ session, by design).
   shape (Erlang fun -> match spec at compile time) is not
   available to us; declining match-spec compilation is the
   larger out-of-scope decision.
+- **`dbg`'s IO routes to `user`, not `group_leader()`.**
+  Load-bearing reason this crate does **not** need the
+  `bootstrap_default_gleader` pattern that `rizer-eprof-live`
+  and `rizer-fprof-live` adopt (see
+  `docs/stewardship/live-family-shape.md` *Group-leader
+  handling at connect time*). The dbg server inherits the
+  rex worker's `group_leader()` exactly the way eprof and
+  fprof do -- our synthesised `self_pid` becomes its GL.
+  But every IO call in the dbg loop targets the registered
+  atom `user` explicitly (`lib/runtime_tools/src/dbg.erl:
+  1957, 1971, 2024, 2167-2185`), bypassing
+  `group_leader()` entirely. `user` is the peer-side
+  `user_drv` process, alive on both `-noshell` and shell
+  modes. The bug class doesn't manifest. **If extending
+  this crate's surface ever requires routing IO through
+  `group_leader()` (e.g. exposing a `dbg:p_format`-style
+  helper we don't have today), `bootstrap_default_gleader`
+  becomes mandatory.** Treat the present routing as a
+  load-bearing invariant, not an incidental choice.
 - **Layer 5 vs layer 6.** `rizer-tracer-client` and
   `rizer-rpc` are layer 4; `rizer-erldist-blocking` is
   layer 5. We sit at 5 with a same-layer edge to

@@ -276,7 +276,18 @@ pub enum MsaccLiveError {
 - **`to_file` / `from_file` / `print*` helpers.** I/O and
   formatting; out-of-domain for a live RPC adapter. Saved
   files are read by `rizer-msacc` from disk; pretty-printing
-  is consumer-side.
+  is consumer-side. **Additional constraint on `print/N`:**
+  `msacc.erl:258` calls `io:format(group_leader(), ...)`
+  against the worker's group leader. If this crate ever
+  exposed `print/N` as RPC, the worker's `group_leader()`
+  defaults to rizer-rpc's synthesised `self_pid` (a dead
+  pid) and the call would hang forever; the crate would
+  need to adopt the `bootstrap_default_gleader` pattern
+  (see `docs/stewardship/live-family-shape.md` *Group-leader
+  handling at connect time*). Parsing the typed `MsaccData`
+  client-side avoids the bug class entirely; that is the
+  load-bearing reason to keep `print*` out of this crate's
+  surface.
 - **Multi-node fan-out.** "Sample msacc on every node in the
   cluster" composes `rizer-cluster` for membership with one
   `MsaccLive` per node. This crate stays single-node.
