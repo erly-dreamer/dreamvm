@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use rizer_anchor::{Anchor, AnchorError, CleanupAction};
 use rizer_cluster_fanout::{FleetError, FleetResult};
-use rizer_dist_pool::{FanOutResult, Pool};
+use rizer_dist_pool::{FanOutResult, PeerState, Pool};
 use rizer_erldist::{Adapter, DistMessage};
 use rizer_etf::{Term, TermDescription};
 use rizer_rpc::{LocalCaller, PendingId, Rpc, Status};
@@ -206,8 +206,47 @@ where
         })
     }
 
+    /// Keep the pool's connections alive and reconnect any that dropped while
+    /// the session was idle, before an operation that fans out over them.
+    ///
+    /// `rizer-dist-pool` is sans-io with no background tick thread: connections
+    /// are only serviced when the consumer calls `Pool::tick`. A
+    /// `ClusterCoverSession` that sits idle between `begin` and a survey (e.g. a
+    /// consumer doing other work, or this crate's realotp tests driving the
+    /// peers over auxiliary connections) stops ticking the pool, so its dist
+    /// connections fall silent and the peer tears them down on `net_ticktime`
+    /// expiry (~60s). The dropped connection's `Closed` event then drains the
+    /// per-peer `Rpc` pending map, and the next survey RPC polls a drained
+    /// pending -> `Status::Unknown`.
+    ///
+    /// This ticks the pool over a bounded `budget`: buffered `Closed` events are
+    /// processed, `FixedDelay` reconnects fire (the peer BEAM node is still
+    /// alive, so its coverage state -- `set_coverage_mode` / `persistent_term`
+    /// counters -- survives the blip and re-survey is valid), and live
+    /// connections are pumped. Returns as soon as every session peer is `Up`,
+    /// or when the budget expires -- a peer that genuinely stays down (e.g. a
+    /// killed node) is left for the subsequent `fan_out` to skip, so this never
+    /// blocks the full budget once the recoverable peers are back.
+    fn warm_pool(&mut self, budget: Duration) {
+        let deadline = Instant::now() + budget;
+        loop {
+            self.pool.tick(Duration::from_millis(50));
+            let peers = self.pool.peers();
+            let all_up = self.cover_state.keys().all(|node| {
+                peers
+                    .iter()
+                    .any(|p| &p.node == node && matches!(p.state, PeerState::Up))
+            });
+            if all_up || Instant::now() >= deadline {
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
     /// Survey all peers. Returns a [`FleetResult`] with one snapshot per peer.
     pub fn survey(&mut self, timeout: Duration) -> FleetResult<CoverageSnapshot> {
+        self.warm_pool(Duration::from_secs(3));
         let rpcs = &mut self.rpcs;
         let cover = &mut self.cover_state;
         let fan: FanOutResult<CoverageSnapshot, String> = self.pool.fan_out(|node, adapter| {
@@ -222,6 +261,7 @@ where
 
     /// Survey + reset.
     pub fn survey_and_reset(&mut self, timeout: Duration) -> FleetResult<CoverageSnapshot> {
+        self.warm_pool(Duration::from_secs(3));
         let rpcs = &mut self.rpcs;
         let cover = &mut self.cover_state;
         let fan: FanOutResult<CoverageSnapshot, String> = self.pool.fan_out(|node, adapter| {
@@ -238,6 +278,7 @@ where
 
     /// End the session. Runs per-peer cleanup. Returns a final snapshot per peer.
     pub fn end(mut self, timeout: Duration) -> FleetResult<CoverageSnapshot> {
+        self.warm_pool(Duration::from_secs(3));
         let rpcs = &mut self.rpcs;
         let cover = &mut self.cover_state;
         let fan: FanOutResult<CoverageSnapshot, String> = self.pool.fan_out(|node, adapter| {
