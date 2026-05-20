@@ -140,7 +140,29 @@ peer-side via the boot `-eval`. The investigation also surfaced a
 real harness bug: `OtpFixture::wait_for_registered_name` returned
 `false` on the first `undefined` lookup instead of waiting through it,
 so it never actually waited for a slow `-eval` registration; now fixed
-to retry until the budget is spent.)
+to retry until the budget is spent.
+
+The `rizer-explorer` verb-walk realotp test is un-ignored: its
+"remote node disconnected" flake was misdiagnosed as a readiness-gating
+problem -- the real causes were same-local-node-name reconnects across
+its 17 in-process subcommands (net_kernel teardown race) and a ~5%
+post-handshake transient; fixed test-side with unique `--name` per
+connecting invocation plus transient-retry.
+
+`rizer-rpc` no longer synthesises identical `<node.0.0>` pids and
+reset reference counters across `Rpc`s -- each `Rpc` now claims a unique
+incarnation slice (unique `self_pid`, non-colliding reference
+namespace), matching OTP's per-incarnation pid/ref uniqueness. This was
+a real modelling shortcut, not just cosmetic.
+
+The `rizer-cover-live` cluster form-patch tests' 60-120s stall is
+now fully root-caused (stale-adapter reuse in `rizer-dist-pool`'s
+`fan_out`/`begin` retry -> net_ticktime dead-detection on a corpse);
+detail and the recommended foundation fix are in
+`docs/crates/rizer-cover-live.md` Open question 0. The fix is a
+deliberate `rizer-dist-pool` change (do not hand out a dead adapter),
+deferred from this session to keep it design-first and verified across
+pool consumers rather than rushed.)
 
 ## Eventually
 

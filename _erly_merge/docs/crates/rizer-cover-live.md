@@ -784,8 +784,11 @@ crate does.
   Branch / Line / LineCounters) against an Erlang module compiled
   with `+debug_info`; Elixir line coverage via the form-patch
   `elixir_erl` backend conversion. The three-fixture cluster survey
-  (`tests/cluster_realotp.rs`) stays `#[ignore]`-gated for 3-BEAM
-  parallel-load weight. Per-test scenarios mirror `rizer-anchor`'s
+  (`tests/cluster_realotp.rs`) stays `#[ignore]`-gated -- not merely
+  for 3-BEAM weight, but because the form-patch scenarios hit a real
+  60-120s stall under rapid succession (see *Open question: cluster
+  begin stale-adapter reuse* below); the native-path scenarios are
+  fast and reliable. Per-test scenarios mirror `rizer-anchor`'s
   ephemeral-node pattern via `rizer_otp_harness::OtpFixture`.
 - `pub use rizer_etf::TermDescription;` in `error.rs`; no
   local redefinition. `pub use rizer_erl_rewrite::BranchLabel;`
@@ -898,6 +901,46 @@ No tokio, no async-std, no salsa. No logging.
 
 ## Open questions
 
+0. **Cluster `begin` stale-adapter reuse -> 60-120s stall (form-patch
+   cluster tests).** Root-caused via per-phase instrumentation. The
+   `tests/cluster_realotp.rs` form-patch scenarios
+   (`three_node_form_patch_survey_all_succeed`,
+   `form_patch_one_node_down_mid_session`) stall ~60s (sometimes 120s)
+   under rapid succession; the native-path scenarios do not. The 60s is
+   *not* in any RPC `drive_pending` (all four were tagged and none timed
+   out) and *not* in `connect()` (handshake succeeds fast). The exact
+   chain:
+   - `ClusterCoverSession::begin`'s first-pass `pool.fan_out(begin_peer)`
+     fails for one peer (the longer form-patch `begin_peer` -- companion
+     `load_binary`, `cover_instrument` -- has more exposure to the
+     net_kernel early-life connection-teardown race than the native
+     path). `begin_peer` returns `Err`.
+   - **`Pool::fan_out` does not learn the connection died.** The closure
+     observing a `Closed` (and returning `Err`) leaves the peer `Up` in
+     the pool with a now-dead adapter; `fan_out` only collects the `Err`
+     into `failures`.
+   - `begin`'s retry loop calls `retry_begin_peers` -> `get_or_connect`,
+     which returns the **stale `Up` adapter instantly** (~17us, no
+     reconnect). `begin_peer` sends `code:coverage_support/0` on the dead
+     connection and waits the full `TickConfig::net_ticktime` (~60s) for
+     dead-peer detection to fire `Closed` -> `Status::Unknown` -> `Err`
+     at ~59.6s (just under the 60s per-call deadline, so no timeout).
+   - The *next* retry's `pool.tick` finally observes the close, marks the
+     peer `Reconnecting`, reconnects fresh (~1s), and `begin_peer`
+     succeeds in ~70ms. 120s = two such cycles.
+   The pid/ref-uniqueness fix (each `Rpc` now gets a distinct
+   `self_pid` / reference namespace) was landed alongside this
+   investigation -- a real OTP-modelling divergence -- but did not
+   resolve this stall; the stall is the pool reusing a dead adapter, not
+   identity collision. **Recommended fix (foundation, design-first):**
+   `rizer-dist-pool` must not hand out an adapter whose connection has
+   died -- e.g. after a `fan_out` op returns `Err`, health-check the
+   adapter (zero-timeout poll) and transition the peer to `Reconnecting`
+   on a closed/`PeerNotResponding` state, so the retry reconnects fresh
+   instead of waiting net_ticktime on the corpse. Needs verification
+   across all pool consumers (`rizer-cluster-fanout`, this crate).
+   Related: the same-node-name rapid-reconnect footgun in
+   `docs/upstream-footguns.md`.
 1. **Cross-module snapshot atomicity.** The current shape
    reads counters module-by-module; traffic during the survey
    moves counters on already-read modules. A consumer
