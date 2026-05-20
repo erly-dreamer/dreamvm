@@ -58,6 +58,7 @@ members = [
     "crates/rizer-project-lock",
     "crates/rizer-edoc",
     "crates/rizer-exdoc",
+    "crates/rizer-elixir-quoted",
     "crates/rizer-source",
     "crates/rizer-trace-events",
     "crates/rizer-tracer-client",

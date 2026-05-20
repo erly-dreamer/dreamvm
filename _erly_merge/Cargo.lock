@@ -1577,6 +1577,14 @@ name = "rizer-edoc"
 version = "0.0.0"
 
 [[package]]
+name = "rizer-elixir-quoted"
+version = "0.0.0"
+dependencies = [
+ "rizer-source",
+ "tree-sitter",
+]
+
+[[package]]
 name = "rizer-epmd"
 version = "0.0.0"
 dependencies = [
