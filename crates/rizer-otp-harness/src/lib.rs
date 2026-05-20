@@ -651,8 +651,17 @@ impl OtpFixture {
                 }
                 match rpc.poll(pending_id) {
                     Status::Ready(reply) => {
-                        // whereis returns a Pid when registered, `undefined` otherwise.
-                        return matches!(reply, Term::Pid(_));
+                        // `whereis` returns a Pid once registered, `undefined`
+                        // until then. The whole point of this helper is to
+                        // *wait* for the `-eval` to register the name, and
+                        // `-eval` runs after net_kernel is already accepting
+                        // connections -- so an early lookup legitimately sees
+                        // `undefined`. Retry until the budget is spent rather
+                        // than reporting failure on the first miss.
+                        if matches!(reply, Term::Pid(_)) {
+                            return true;
+                        }
+                        break; // not registered yet; reconnect and retry
                     }
                     Status::Pending => continue,
                     Status::Unknown => break, // reconnect
