@@ -24,6 +24,9 @@ defmodule RizerElixirSpecSample do
 
   # --- Specs ------------------------------------------------------------------
 
+  @spec annotated_arg(x :: integer()) :: integer()
+  def annotated_arg(x), do: x
+
   @spec simple_spec(integer()) :: boolean()
   def simple_spec(_x), do: true
 

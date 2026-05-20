@@ -14,6 +14,7 @@
 -opaque opaque_type() :: binary().
 
 %% Specs (shared with Elixir @spec)
+-spec annotated_arg(X :: integer()) -> integer().
 -spec simple_spec(integer()) -> boolean().
 -spec bounded_spec(X) -> X when X :: integer().
 -spec multi_arg_spec(integer(), atom(), boolean()) -> {integer(), atom()}.
@@ -23,6 +24,7 @@
 -callback callback_two(term(), term()) -> {ok, term()} | {error, term()}.
 
 %% Stub implementations so the module compiles cleanly.
+annotated_arg(X) -> X.
 simple_spec(_X) -> true.
 bounded_spec(X) -> X.
 multi_arg_spec(N, A, _B) -> {N, A}.

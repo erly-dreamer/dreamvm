@@ -261,9 +261,13 @@ fn elixir_and_erlang_specs_are_structurally_identical() {
     let ex_db = load_elixir_spec_db();
     let erl_db = load_erlang_spec_db();
 
-    // Shared specs: simple_spec/1, bounded_spec/1, multi_arg_spec/3.
+    // Shared specs: annotated_arg/1, simple_spec/1, bounded_spec/1, multi_arg_spec/3.
+    // annotated_arg proves that Elixir lowercase `x` and Erlang uppercase `X`
+    // in an annotated argument (`x :: integer()` / `X :: integer()`) both
+    // normalise to the same `TypeExpr::Annotated` and compare equal.
     let shared = [
-        ("simple_spec", 1u8),
+        ("annotated_arg", 1u8),
+        ("simple_spec", 1),
         ("bounded_spec", 1),
         ("multi_arg_spec", 3),
     ];
