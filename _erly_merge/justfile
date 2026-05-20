@@ -1,22 +1,30 @@
 # rizer task runner
 #
-# `just gate`      -- fast pre-commit check (~3s). Covers the two gates that
-#                     have actually failed post-commit (fmt-check and the
-#                     layer rule). Run before every commit.
+# `just gate`      -- fast pre-commit check (~2-3s warm). Covers the three
+#                     gates that have actually failed post-commit:
+#                     fmt-check, clippy `-D warnings`, and the layer rule.
+#                     Run before every commit.
 # `just preflight` -- full local CI sweep. Covers fmt, build, clippy, test,
 #                     check-layers. Run before push or when in doubt.
 #                     Delegates to `cargo xtask preflight`.
 # `just check-layers` -- layer rule only.
 # `just fmt`       -- format the workspace.
 # `just fmt-check` -- fmt-check only (subset of `just gate`).
+# `just lint`      -- clippy `-D warnings` only (subset of `just gate`).
 
 # Default recipe -- list recipes when `just` is invoked with no args.
 default:
     @just --list
 
-# Fast pre-commit gate: fmt-check + check-layers. Sub-3-second.
+# Fast pre-commit gate: fmt-check + clippy + check-layers.
+#
+# Clippy was added after lint debt accumulated between preflight
+# invocations and broke an in-flight subagent's preflight-green claim.
+# Warm clippy on this workspace is ~0.5s incremental; the gate stays
+# sub-3-second in practice.
 gate:
     cargo fmt --check --all
+    cargo clippy --workspace --all-targets -- -D warnings
     cargo xtask check-layers
 
 # Full local CI sweep: fmt-check, build, clippy, test, check-layers.
@@ -38,6 +46,10 @@ fmt:
 # Fmt-check only.
 fmt-check:
     cargo fmt --check --all
+
+# Clippy `-D warnings` only.
+lint:
+    cargo clippy --workspace --all-targets -- -D warnings
 
 # Run the full test suite through nextest (noise-reduced).
 nextest:
