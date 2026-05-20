@@ -34,23 +34,17 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-No item is pulled into *Now*. Maintainer-directed queue is clear (branch
-reverse-mapping, `rizer-elixir-spec`, and the BIF-codec decode-helper
-consolidation all shipped -- see *Last completed*). Next is a maintainer
+No item is pulled into *Now*. The BIF-codec consolidation thread is fully
+closed (chunks 1 + 2a + 2b -- see *Last completed*). Next is a maintainer
 decision. Candidates:
 
-- **BIF-codec consolidation chunk 2b (optional consistency sweep).** The
-  verbatim-duplicated NAMED helpers in the 3 crates that had them are done.
-  The remaining ~7 phase-9.5 codec crates (`rizer-supervisor`, `-sys`,
-  `-code`, `-file`, `-net-kernel`, `-pg`, `-port-info`) do not have named
-  duplicate helpers -- they inline-match `Term` shapes. Migrating them to
-  the canonical `rizer-etf` helpers is a consistency improvement, NOT
-  verbatim-duplication removal, so it's a separate judgment call. Worth it
-  partly as a hunt for the same defect class that bit system-info's
-  `decode_string` (silent codepoint-skip) lurking in inline string-decode
-  code. Medium effort, lower urgency.
-- **`rizer-cover-report`** (pullable now; closes the coverage story).
-- Up-next wishlist items below.
+- **`rizer-cover-report`** (pullable now; closes the coverage story --
+  renders a `CoverageSnapshot` to lcov/cobertura/coveralls/HTML, now that
+  branch coverage emits real labels/lines).
+- Up-next wishlist items below (anchor-backed destructive-verb wrapper;
+  `supervisor:start_child/2`).
+- Other parked threads (Elixir-AST tier is complete; phase-9.5 deferrals;
+  multi-OTP CI matrix; serde adoption remainder).
 
 ## Last completed
 
@@ -73,8 +67,17 @@ fresh-eyes reviews (the rizer-etf helpers; the audit itself); chunk-1 nits
 fixed (decode_string now also rejects improper charlists; doc/test
 hardening). Rode along: three small audit follow-ups (boot-script
 `Mfa`->`ApplyMfa`; process-info `MonitorTarget` doc note; the elixir-spec
-oracle's annotated-argument fixture coverage). The ~7 inline-matching
-codec crates are a separate optional sweep (see *Now*).
+oracle's annotated-argument fixture coverage).
+
+Chunk 2b (the 7 inline-matching codec crates) is also done. A defect-hunt
+audit found the system-info lossy-decode bug class does **not** recur
+anywhere -- a clean result. Only real work: migrated `rizer-port-info`'s 4
+exact-copy `require_*` helpers to the canonical ones, and tightened the 3
+charlist-only decoders (`code`/`port-info`/`file`) to reject improper
+charlists (matching the canonical `decode_string`'s strictness, per the
+fail-loud discipline). The other 5 crates (`supervisor`/`sys`/`net-kernel`
++ the non-charlist paths in code/file) and cosmetic-only `pg` were left
+untouched -- strict + domain-specific, no real duplication to remove.
 
 ## Up next
 
