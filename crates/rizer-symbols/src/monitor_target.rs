@@ -14,6 +14,10 @@ use crate::{Atom, Pid};
 /// name can be resolved to a specific node. That extension is a legitimate
 /// divergence from this base type; it lives in `rizer-cluster`, not here.
 ///
+/// `rizer-process-info` similarly extends this shape with `Port` and
+/// node-resolution variants for process-info inspection. That extension is
+/// likewise a legitimate divergence; it lives in `rizer-process-info`, not here.
+///
 /// Per ADR 0004: identity types live once in `rizer-symbols`.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
