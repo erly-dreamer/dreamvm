@@ -2,7 +2,9 @@
 
 use thiserror::Error;
 
-pub use rizer_etf::TermDescription;
+// Plain `use` for the variant field type; the consumer-facing re-export
+// (`rizer_elixir_spec::TermDescription`) lives once in lib.rs.
+use rizer_etf::TermDescription;
 
 /// Error returned by [`crate::parse`].
 ///

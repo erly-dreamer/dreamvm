@@ -133,7 +133,13 @@ fn normalise_expr_inner(expr: &TypeExpr, vars: &mut HashMap<String, String>) -> 
             anno: Anno::default(),
         },
         TypeExpr::Annotated { name, body, .. } => TypeExpr::Annotated {
-            name: name.clone(),
+            // Canonicalise the annotation name the same way Var names are:
+            // Elixir lowercases (`x`) and Erlang uppercases (`X`) the bound
+            // variable in `Name :: Type`, so the raw name legitimately differs
+            // across source languages and must be normalised before comparison.
+            name: canonical_var(name.as_str(), vars)
+                .parse()
+                .expect("canonical var name parses"),
             body: Box::new(normalise_expr_inner(body, vars)),
             anno: Anno::default(),
         },
