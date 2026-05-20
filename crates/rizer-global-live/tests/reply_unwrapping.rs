@@ -156,11 +156,13 @@ fn adapter_send_error_surfaces_as_adapter_variant() {
     );
 }
 
-/// `RpcTimeout`: slow test -- skip by default; only run when --ignored.
+/// `RpcTimeout` surfaces when no reply arrives. A short per-call timeout
+/// (via `set_rpc_timeout`) keeps this fast so it runs by default rather
+/// than waiting the 5s production default.
 #[test]
-#[ignore = "slow: waits for the 5-second RPC timeout to elapse"]
 fn rpc_timeout_surfaces_on_no_reply() {
     let mut live = build_live(vec![]); // No replies queued.
+    live.set_rpc_timeout(std::time::Duration::from_millis(50));
     let err = live.registered_names().unwrap_err();
     assert!(
         matches!(err, GlobalLiveError::RpcTimeout { .. }),

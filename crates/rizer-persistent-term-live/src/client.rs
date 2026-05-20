@@ -31,6 +31,7 @@ pub struct PersistentTermLive<A: Adapter = DistConnection> {
     adapter: A,
     rpc: Rpc,
     peer_info: PeerInfo,
+    rpc_timeout: Duration,
 }
 
 impl PersistentTermLive<DistConnection> {
@@ -55,6 +56,7 @@ impl PersistentTermLive<DistConnection> {
             adapter: conn,
             rpc,
             peer_info,
+            rpc_timeout: DEFAULT_RPC_TIMEOUT,
         })
     }
 }
@@ -70,7 +72,22 @@ impl<A: Adapter> PersistentTermLive<A> {
             adapter,
             rpc,
             peer_info,
+            rpc_timeout: DEFAULT_RPC_TIMEOUT,
         }
+    }
+
+    /// The per-call RPC timeout (the round-trip deadline each query waits
+    /// for a reply before returning [`PersistentTermLiveError::RpcTimeout`]).
+    /// Defaults to [`DEFAULT_RPC_TIMEOUT`] (5s).
+    pub fn rpc_timeout(&self) -> Duration {
+        self.rpc_timeout
+    }
+
+    /// Set the per-call RPC timeout. Tool builders tune this to their
+    /// deployment: a short timeout for interactive use, a longer one for
+    /// slow operations. Applies to every subsequent query on this client.
+    pub fn set_rpc_timeout(&mut self, timeout: Duration) {
+        self.rpc_timeout = timeout;
     }
 
     /// The validated identity of the remote peer.
@@ -167,7 +184,13 @@ impl<A: Adapter> PersistentTermLive<A> {
         } = env;
         let (pending_id, msg) = self.rpc.call(module, function, args);
         send_msg(&mut self.adapter, msg)?;
-        drive_pending(&mut self.adapter, &mut self.rpc, pending_id, label)
+        drive_pending(
+            &mut self.adapter,
+            &mut self.rpc,
+            pending_id,
+            label,
+            self.rpc_timeout,
+        )
     }
 }
 
@@ -195,8 +218,9 @@ fn drive_pending<A: Adapter>(
     rpc: &mut Rpc,
     pending_id: PendingId,
     label: &'static str,
+    rpc_timeout: Duration,
 ) -> Result<Term, PersistentTermLiveError> {
-    let deadline = Instant::now() + DEFAULT_RPC_TIMEOUT;
+    let deadline = Instant::now() + rpc_timeout;
     loop {
         let now = Instant::now();
         let remaining = deadline.saturating_duration_since(now);

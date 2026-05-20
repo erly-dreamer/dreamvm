@@ -50,11 +50,13 @@ fn node_down_error_displays_call_name() {
     );
 }
 
-/// `RpcTimeout`: the adapter never returns events so the poll loop times out.
+/// `RpcTimeout` surfaces when no reply arrives. A short per-call timeout
+/// (via `set_rpc_timeout`) keeps this fast so it runs by default rather
+/// than waiting the 5s production default.
 #[test]
-#[ignore = "slow: waits for the 5-second RPC timeout to elapse"]
 fn rpc_timeout_surfaces_on_no_reply() {
     let mut live = build_live(vec![]); // No replies -- poll always returns empty.
+    live.set_rpc_timeout(std::time::Duration::from_millis(50));
     let err = live.system_info(SystemInfoKey::OtpRelease).unwrap_err();
     assert!(
         matches!(err, SystemInfoLiveError::RpcTimeout { .. }),
