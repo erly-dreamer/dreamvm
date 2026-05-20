@@ -60,20 +60,26 @@ Diarizer's experience suggests this is substantial separable
 work; toolbox philosophy ships small focused crates rather than
 bundling.
 
-Concrete consumer (as of the Wave 5 buildout): `rizer-cover-live`'s
-form-patch path. It already reads Elixir *line* coverage today
-without this crate -- via the peer-side
-`elixir_erl:debug_info(erlang_v1, Module, Data, [])` backend
-callback, which converts `:elixir_erl` debug-info straight to
-Erlang abstract forms (line coverage needs no Elixir-native AST).
-What cover-live *defers* and what this crate unblocks is Elixir
-*branch* reverse-mapping: turning a synthetic instrumented line
-back into an Elixir source position. That join needs the compiled
-Elixir AST (this crate) plus `rizer-elixir-quoted` (source-text)
-and a mapping layer. So the trigger for building this crate is the
-Elixir-branch-reverse-mapping work (or another Elixir-AST consumer
-such as `rizer-elixir-spec`), not Elixir line coverage, which
-already ships.
+Concrete consumer: `rizer-elixir-spec` (anticipated) -- it
+consumes the raw `Spec` / `TypeDef` / `Callback` `Term`s this
+crate surfaces and parses the Elixir typespec grammar (which is
+Erlang absform, so it reuses `rizer-erl-ast`'s type-expression
+parser). More broadly this is the substrate for any analysis
+wanting the post-macro-expansion shape of an Elixir module
+(callgraph, HCR safety).
+
+Consumer note (corrected post-build): an earlier draft named the
+Elixir *branch* reverse-mapping in `rizer-cover-live` as the
+consumer this crate unblocks. That was wrong -- the
+reverse-mapping (tier-A) needs *neither* this crate nor
+`rizer-elixir-quoted`. Elixir's `elixir_erl:debug_info(erlang_v1,
+...)` conversion preserves `.ex` source lines on branch nodes (and
+`erl_anno:generated` flags the synthesized `if`/`cond` arms), so
+cover-live's form-patch path already has what it needs (verified
+via probe + realotp). Elixir *line* coverage likewise ships
+without this crate via the same conversion. So this crate's
+trigger is its real consumer above (`rizer-elixir-spec`), not
+coverage work.
 
 References:
 

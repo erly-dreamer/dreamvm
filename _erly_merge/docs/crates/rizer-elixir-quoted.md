@@ -53,17 +53,25 @@ post-macro-expansion view with resolved names and line metadata.
 A tool builder picks the tier they need; consumers wanting both
 can compose.
 
-Concrete consumer (as of the Wave 5 buildout): the Elixir
-*branch* reverse-mapping that `rizer-cover-live`'s form-patch path
-defers. Mapping a synthetic instrumented line back to an Elixir
-source position needs the source-text view (this crate, for the
-comment/sugar-aware byte spans and source lines) joined with the
-compiled post-expansion view (`rizer-elixir-dbgi`). Elixir *line*
-coverage already ships in `rizer-cover-live` without either crate
-(via the peer-side `elixir_erl:debug_info(erlang_v1, ...)`
-conversion); it is branch reverse-mapping specifically that this
-crate unblocks. Trigger: schedule with the
-Elixir-branch-reverse-mapping work.
+Consumer note (corrected post-build): an earlier draft of this
+doc named the Elixir *branch* reverse-mapping in
+`rizer-cover-live` as the concrete consumer, on the assumption
+that mapping an instrumented branch back to an Elixir source
+position needed this source-text view joined with the compiled
+view. That turned out to be wrong: the reverse-mapping (tier-A:
+source `file`/`line`/arm-index) needs *neither* this crate nor
+`rizer-elixir-dbgi`. Elixir embeds `.ex` source lines in its
+debug info and they survive the
+`elixir_erl:debug_info(erlang_v1, ...)` conversion, so
+cover-live's form-patch path already has the source lines it
+needs (verified via probe + realotp). This crate is justified on
+toolbox-completeness grounds, not a single named consumer:
+structural anchors for formatters, refactoring tools, macro
+inspectors, LSP-style analyses, and doc-completeness linters. A
+*tier-B* semantic source-construct mapping (naming which
+`cond`/`with` an expanded branch came from) is the only thing
+that would consume this crate's spans, and that is deferred (no
+consumer; many-to-many under macro expansion).
 
 References:
 
