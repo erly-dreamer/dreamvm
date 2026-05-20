@@ -2,9 +2,9 @@
 // with a no-effect bump, then feed both original and rewritten source to the
 // escript probe and assert the return values match.
 //
-// Test is `#[ignore]` by default -- requires the BEAM toolchain (escript)
-// to be on PATH. Run with:
-//   cargo test -p rizer-erl-rewrite -- --ignored
+// Availability-gated (NOT `#[ignore]`): self-skips via `escript_available()`
+// when the BEAM toolchain (escript) is absent, and runs by default otherwise
+// per docs/stewardship/test-discipline.md.
 //
 // The probe is at `crates/xtask/oracles/erl-rewrite/probe.erl`.
 
@@ -33,7 +33,6 @@ static NESTED_BEAM: &[u8] = include_bytes!("fixtures/nested.beam");
 // ---------------------------------------------------------------------------
 
 #[test]
-#[ignore = "requires escript on PATH (mise BEAM toolchain)"]
 fn bool_ops_rewritten_returns_same_values() {
     // bool_ops:all_true() -> true andalso true -> true
     run_realfixture(
@@ -46,7 +45,6 @@ fn bool_ops_rewritten_returns_same_values() {
 }
 
 #[test]
-#[ignore = "requires escript on PATH (mise BEAM toolchain)"]
 fn case_if_classify_returns_same() {
     run_realfixture(
         CASE_IF_BEAM,
@@ -58,7 +56,6 @@ fn case_if_classify_returns_same() {
 }
 
 #[test]
-#[ignore = "requires escript on PATH (mise BEAM toolchain)"]
 fn case_if_signum_returns_same() {
     run_realfixture(
         CASE_IF_BEAM,
@@ -70,7 +67,6 @@ fn case_if_signum_returns_same() {
 }
 
 #[test]
-#[ignore = "requires escript on PATH (mise BEAM toolchain)"]
 fn nested_eval_returns_same() {
     run_realfixture(
         NESTED_BEAM,
@@ -149,7 +145,23 @@ fn probe_path() -> PathBuf {
 
 /// Run both `original_source` and `rewritten_source` through the probe and
 /// assert the results for `entry_fn/arity(args)` match.
+/// Self-skip guard: `escript` (the BEAM toolchain) must be on PATH. Returns
+/// `false` when absent so the test returns early instead of failing. Keeps the
+/// realfixture differential (rewrite -> print -> escript-compile -> run) in the
+/// standard gate when the toolchain is present, per test-discipline.md.
+fn escript_available() -> bool {
+    Command::new("escript")
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok()
+}
+
 fn run_realfixture(beam: &[u8], original_source: &str, entry_fn: &str, arity: u32, args: &str) {
+    if !escript_available() {
+        return;
+    }
     let module = load_module(beam);
     let rewritten = rewrite_module(module);
     let rewritten_source = print_module(&rewritten);
