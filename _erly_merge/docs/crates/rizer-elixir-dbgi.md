@@ -60,6 +60,21 @@ Diarizer's experience suggests this is substantial separable
 work; toolbox philosophy ships small focused crates rather than
 bundling.
 
+Concrete consumer (as of the Wave 5 buildout): `rizer-cover-live`'s
+form-patch path. It already reads Elixir *line* coverage today
+without this crate -- via the peer-side
+`elixir_erl:debug_info(erlang_v1, Module, Data, [])` backend
+callback, which converts `:elixir_erl` debug-info straight to
+Erlang abstract forms (line coverage needs no Elixir-native AST).
+What cover-live *defers* and what this crate unblocks is Elixir
+*branch* reverse-mapping: turning a synthetic instrumented line
+back into an Elixir source position. That join needs the compiled
+Elixir AST (this crate) plus `rizer-elixir-quoted` (source-text)
+and a mapping layer. So the trigger for building this crate is the
+Elixir-branch-reverse-mapping work (or another Elixir-AST consumer
+such as `rizer-elixir-spec`), not Elixir line coverage, which
+already ships.
+
 References:
 
 - `~/github/elixir-lang/elixir/lib/elixir/lib/code.ex` -- the

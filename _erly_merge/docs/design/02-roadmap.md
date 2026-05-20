@@ -257,6 +257,25 @@ design contract.
   chunk that `rizer-beam-format` exposes as raw bytes;
   `rizer-elixir-spec` is a candidate sibling of `rizer-spec`
   on the Elixir side once `rizer-elixir-dbgi` lands.
+- **`rizer-cover-report`** -- renders a `rizer-cover-live`
+  `CoverageSnapshot` (or a `rizer-cover` on-disk `CoverData`) to
+  standard report formats: lcov, cobertura, coveralls JSON, HTML.
+  `rizer-cover-live` deliberately punts presentation to a sibling
+  domain (it emits the typed primitive; this crate consumes it).
+  Table-stakes for the coverage story end-to-end -- a tool builder
+  measuring coverage expects to report it. Pure consumer of the
+  snapshot type; no live-node dependency. **Trigger:** the
+  coverage primitives are shipped (`rizer-cover` + `rizer-cover-live`
+  are `ready`), so this is pullable now; sequence it when a
+  consumer wants rendered output.
+- **`rizer-cover-analyze`** -- coverage diff / delta / baseline
+  comparison / per-PR attribution over snapshots. Distinct domain
+  from rendering: this computes "what newly executed since the
+  baseline," trend analysis, canary-promote gates. Consumes
+  `rizer-cover-live` snapshots. **Trigger:** a consumer doing a
+  canary-promote or PR-coverage gate, where the diff shape
+  stabilises across two or more such tools (see `rizer-cover-live`
+  open question 7).
 
 ## Phase 9.5: -live family (carve-out)
 
@@ -350,7 +369,16 @@ phase, and its status.
   `rizer-behaviours`, `rizer-edoc`, `rizer-exdoc`,
   `rizer-project-lock`. Elixir AST split: `rizer-elixir-quoted`
   (source-text) and `rizer-elixir-dbgi` (compiled) anticipated
-  per their scope docs.
+  per their scope docs. **Consumer now concrete:**
+  `rizer-cover-live`'s form-patch path reads Elixir line coverage
+  today via the peer-side `elixir_erl:debug_info(erlang_v1, ...)`
+  backend conversion (no `-dbgi`/`-quoted` needed for line
+  coverage), but Elixir *branch* reverse-mapping (synthetic line
+  -> Elixir source position) is deferred precisely because it
+  needs `rizer-elixir-dbgi` + `rizer-elixir-quoted` + a join
+  layer. **Trigger:** schedule the build when Elixir branch
+  reverse-mapping (or another Elixir-AST consumer such as
+  `rizer-elixir-spec`) is pulled into active work.
 - **Phase 9 -- format coverage, forensics, observability.**
   `rizer-trace-events`, `rizer-config`, `rizer-dets`,
   `rizer-ets-snapshot`, `rizer-disk-log`, `rizer-mnesia`,

@@ -97,6 +97,23 @@ The variety of analyses performed on lifted IR.
   migration tool author) is the bar, not a named external
   consumer. Scope narrowly; the analysis axes are where scope
   creep is most tempting and most expensive.
+- **Substrate observation (Wave 5):** the `rizer-cover-live`
+  form-patch buildout incidentally laid most of the plumbing a
+  mutation-testing crate (`rizer-mutate`, notional) would need:
+  `rizer-erl-rewrite`'s `Instrument` pass + the `Custom` bump
+  template, `rizer_erl_ast::print_module`'s round-trip-faithful
+  source emission, and the companion's peer-side compile-and-load
+  (`cover_instrument`). Mutation testing is "apply a small AST
+  mutation -> recompile + reload -> observe whether the test suite
+  still passes" -- the same rewrite-print-load loop, with a
+  mutation operator in place of a counter bump and a test-runner
+  in place of a counter survey. The cost dropped sharply; what is
+  still missing is the mutation-operator set and the test-runner
+  integration (itself out of scope for cover-live). Recorded as an
+  axis observation, NOT a roadmap promotion -- there is no consumer
+  yet, and "the substrate is cheap now" is not the tool-builder
+  test. Promote if a consumer profile (a mutation-testing tool
+  builder) surfaces.
 
 ### 5. Cluster operations
 

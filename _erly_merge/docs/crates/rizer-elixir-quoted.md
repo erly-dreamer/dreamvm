@@ -53,6 +53,18 @@ post-macro-expansion view with resolved names and line metadata.
 A tool builder picks the tier they need; consumers wanting both
 can compose.
 
+Concrete consumer (as of the Wave 5 buildout): the Elixir
+*branch* reverse-mapping that `rizer-cover-live`'s form-patch path
+defers. Mapping a synthetic instrumented line back to an Elixir
+source position needs the source-text view (this crate, for the
+comment/sugar-aware byte spans and source lines) joined with the
+compiled post-expansion view (`rizer-elixir-dbgi`). Elixir *line*
+coverage already ships in `rizer-cover-live` without either crate
+(via the peer-side `elixir_erl:debug_info(erlang_v1, ...)`
+conversion); it is branch reverse-mapping specifically that this
+crate unblocks. Trigger: schedule with the
+Elixir-branch-reverse-mapping work.
+
 References:
 
 - `tree-sitter-elixir` grammar (workspace-pinned). The
