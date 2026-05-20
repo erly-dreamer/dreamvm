@@ -90,7 +90,7 @@ fn drive_pending<A: Adapter>(
 ///
 /// Called when `AnchorPolicy::RequireAnchor` is in effect and the anchor
 /// install fails because the companion library is absent.
-fn anchor_err_to_cover<E: std::error::Error>(e: AnchorError<E>) -> CoverLiveError {
+pub(crate) fn anchor_err_to_cover<E: std::error::Error>(e: AnchorError<E>) -> CoverLiveError {
     match e {
         AnchorError::Companion(_) => CoverLiveError::AnchorRequired {
             reason: "companion library not available or incompatible; anchor install failed",
@@ -570,4 +570,100 @@ fn cleanup_anchor_now<A: Adapter>(
         "rizer_companion:cleanup_anchor/1",
     )?;
     decode_cleanup_now_reply(reply)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn a(s: &str) -> Atom {
+        Atom::from_utf8(s.as_bytes()).expect("fits OTP cap")
+    }
+
+    fn loaded(names: &[&str]) -> Vec<Atom> {
+        names.iter().map(|s| a(s)).collect()
+    }
+
+    // ---- ModuleFilter::Exclude resolution ----
+
+    #[test]
+    fn exclude_filter_drops_named_modules() {
+        let all = loaded(&["app_a", "app_b", "legacy_mod", "other"]);
+        let filter = ModuleFilter::Exclude(vec![a("legacy_mod")]);
+        let result = resolve_module_filter(&filter, &all);
+        let names: Vec<&str> = result.iter().map(|a| a.as_str()).collect();
+        assert!(
+            !names.contains(&"legacy_mod"),
+            "excluded module still present"
+        );
+        assert!(names.contains(&"app_a"));
+        assert!(names.contains(&"app_b"));
+        assert!(names.contains(&"other"));
+    }
+
+    #[test]
+    fn exclude_filter_empty_exclusion_list_passes_all() {
+        // An empty Exclude list is valid; it keeps everything (modulo stdlib filter).
+        // resolve_module_filter does NOT apply is_stdlib_module for Exclude --
+        // that only applies to All. So an empty exclusion keeps everything.
+        let all = loaded(&["app_a", "app_b"]);
+        let filter = ModuleFilter::Exclude(vec![]);
+        let result = resolve_module_filter(&filter, &all);
+        assert_eq!(result.len(), 2);
+    }
+
+    #[test]
+    fn exclude_filter_drops_multiple_modules() {
+        let all = loaded(&["a", "b", "c", "d"]);
+        let filter = ModuleFilter::Exclude(vec![a("b"), a("d")]);
+        let result = resolve_module_filter(&filter, &all);
+        let names: Vec<&str> = result.iter().map(|a| a.as_str()).collect();
+        assert_eq!(result.len(), 2);
+        assert!(names.contains(&"a"));
+        assert!(names.contains(&"c"));
+    }
+
+    // ---- ModuleFilter::Include resolution ----
+
+    #[test]
+    fn include_filter_returns_exactly_the_named_set() {
+        let all = loaded(&["app_a", "app_b", "kernel", "stdlib"]);
+        let filter = ModuleFilter::Include(vec![a("app_a"), a("app_b")]);
+        let result = resolve_module_filter(&filter, &all);
+        // Include is passthrough: returns the named list regardless of loaded set.
+        assert_eq!(result.len(), 2);
+        let names: Vec<&str> = result.iter().map(|a| a.as_str()).collect();
+        assert!(names.contains(&"app_a"));
+        assert!(names.contains(&"app_b"));
+    }
+
+    #[test]
+    fn include_filter_does_not_apply_stdlib_skip() {
+        // Include bypasses is_stdlib_module: if the caller names kernel, they get kernel.
+        let all = loaded(&["kernel", "app_a"]);
+        let filter = ModuleFilter::Include(vec![a("kernel")]);
+        let result = resolve_module_filter(&filter, &all);
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].as_str(), "kernel");
+    }
+
+    // ---- ModuleFilter::All resolution (stdlib excluded) ----
+
+    #[test]
+    fn all_filter_excludes_stdlib_modules() {
+        // kernel is a stdlib module; app_a is not.
+        let all = loaded(&["kernel", "app_a"]);
+        let filter = ModuleFilter::All;
+        let result = resolve_module_filter(&filter, &all);
+        let names: Vec<&str> = result.iter().map(|a| a.as_str()).collect();
+        assert!(
+            !names.contains(&"kernel"),
+            "kernel should be excluded by All"
+        );
+        assert!(names.contains(&"app_a"));
+    }
 }

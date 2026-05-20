@@ -18,16 +18,12 @@ description = "Live runtime control plane for BEAM coverage (native OTP 27+ path
 [dependencies]
 rizer-symbols = { path = "../rizer-symbols" }
 rizer-erldist = { path = "../rizer-erldist" }
-rizer-erldist-blocking = { path = "../rizer-erldist-blocking" }
 rizer-rpc = { path = "../rizer-rpc" }
-rizer-cover = { path = "../rizer-cover" }
 rizer-cluster = { path = "../rizer-cluster" }
 rizer-cluster-fanout = { path = "../rizer-cluster-fanout" }
 rizer-dist-pool = { path = "../rizer-dist-pool" }
 rizer-anchor = { path = "../rizer-anchor" }
 rizer-erl-rewrite = { path = "../rizer-erl-rewrite" }
-rizer-beam-format = { path = "../rizer-beam-format" }
-rizer-erl-ast = { path = "../rizer-erl-ast" }
 rizer-etf = { path = "../rizer-etf" }
 thiserror = { workspace = true }
 

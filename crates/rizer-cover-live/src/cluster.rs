@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::time::{Duration, Instant};
 
+use rizer_anchor::{Anchor, AnchorError, CleanupAction};
 use rizer_cluster_fanout::{FleetError, FleetResult};
 use rizer_dist_pool::{FanOutResult, Pool};
 use rizer_erldist::{Adapter, DistMessage};
@@ -23,7 +24,10 @@ use crate::native::{
     parse_set_coverage_mode,
 };
 use crate::path::resolve_path;
-use crate::types::{CoverConfig, CoverPath, CoverageMode, CoverageSnapshot, ModuleFilter};
+use crate::session::anchor_err_to_cover;
+use crate::types::{
+    AnchorPolicy, CoverConfig, CoverPath, CoverageMode, CoverageSnapshot, ModuleFilter,
+};
 
 // ---------------------------------------------------------------------------
 // Internal helpers
@@ -263,11 +267,89 @@ fn begin_peer<A: Adapter>(
     let loaded = parse_loaded_atoms(loaded_reply)?;
     let modules = apply_module_filter(&config.module_filter, &loaded);
 
+    // Derive the local node name from the Rpc's synthesised self_pid (same
+    // technique as CoverSession::begin in session.rs).
+    let local_node: NodeName = {
+        let node_atom = rpc.self_pid().node();
+        NodeName::parse(node_atom.as_str()).unwrap_or_else(|_| {
+            NodeName::parse("rizer@127.0.0.1").expect("fallback node name is valid")
+        })
+    };
+
+    // Install the per-peer anchor per AnchorPolicy. Each peer carries its own
+    // anchor with UncoverModule actions scoped to that peer's instrumented set.
+    // See docs/crates/rizer-cover-live.md "Per-peer anchor disposition in
+    // cluster sessions": one Anchor per peer.
+    let anchor_pid: Option<Pid> = match config.anchor_policy {
+        AnchorPolicy::RequireAnchor => {
+            let anchor = Anchor::install(rpc, adapter, local_node, vec![], timeout)
+                .map_err(anchor_err_to_cover)?;
+            let pid = anchor.anchor_pid().clone();
+            drop(anchor);
+            Some(pid)
+        }
+        AnchorPolicy::OptionalAnchor => {
+            match Anchor::install(rpc, adapter, local_node, vec![], timeout) {
+                Ok(anchor) => {
+                    let pid = anchor.anchor_pid().clone();
+                    drop(anchor);
+                    Some(pid)
+                }
+                Err(AnchorError::Companion(_)) => None,
+                Err(e) => return Err(anchor_err_to_cover(e)),
+            }
+        }
+        AnchorPolicy::NoAnchor => None,
+    };
+
+    // Register per-peer UncoverModule cleanup actions with the anchor.
+    let anchor_pid = if let Some(ref pid) = anchor_pid {
+        let actions: Vec<CleanupAction> = modules
+            .iter()
+            .map(|m| CleanupAction::UncoverModule(m.clone()))
+            .collect();
+        update_anchor_actions_peer(rpc, adapter, pid, actions, timeout)?;
+        anchor_pid
+    } else {
+        None
+    };
+
     cs.resolved_path = resolved_path;
     cs.mode = config.mode;
     cs.instrumented = modules;
+    cs.anchor_pid = anchor_pid;
 
     Ok(())
+}
+
+fn update_anchor_actions_peer<A: Adapter>(
+    rpc: &mut Rpc,
+    adapter: &mut A,
+    pid: &Pid,
+    actions: Vec<CleanupAction>,
+    timeout: Duration,
+) -> Result<(), CoverLiveError> {
+    use rizer_anchor::args_update_anchor;
+    let (pending_id, msg) = rpc.call(
+        atom("rizer_companion"),
+        atom("update_anchor"),
+        args_update_anchor(pid, actions),
+    );
+    send_msg(adapter, msg)?;
+    let reply = drive_pending(
+        adapter,
+        rpc,
+        pending_id,
+        timeout,
+        "rizer_companion:update_anchor/2",
+    )?;
+    match &reply {
+        Term::Atom(a) if a.as_str() == "ok" => Ok(()),
+        _ => Err(CoverLiveError::UnexpectedReply {
+            context: "rizer_companion:update_anchor/2",
+            term: rizer_etf::describe_term(&reply),
+        }),
+    }
 }
 
 fn native_snapshot<A: Adapter>(

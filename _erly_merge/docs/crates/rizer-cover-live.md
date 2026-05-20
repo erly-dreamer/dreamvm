@@ -415,6 +415,13 @@ Explicit `CoverPath::Native` skips fallback and surfaces
 The resolved path is observable via `CoverSession::path()` for
 consumer-side diagnostics.
 
+[Chunk-A note: rule 2's per-module `[line_coverage]` fallback is
+deferred to chunk B. Until the form-patch path lands, `Auto` +
+`Line`/`LineCounters` resolves to `Native`; modules not compiled
+with `[line_coverage]` produce empty line data (best-effort),
+rather than falling back to form-patch. The fallback activates
+when chunk B implements the form-patch path.]
+
 ### Language asymmetry
 
 Per stewardship, Erlang is the canonical reference; Elixir

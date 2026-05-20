@@ -79,7 +79,7 @@ fn resolve_auto(coverage_support: bool, mode: CoverageMode) -> Result<CoverPath,
         });
     }
 
-    // Step 1 + 2: native path viable for Function, FunctionCounters, Line,
+    // Step 1: native path viable for Function, FunctionCounters, Line,
     // LineCounters when coverage_support = true.
     if coverage_support
         && matches!(
@@ -90,6 +90,11 @@ fn resolve_auto(coverage_support: bool, mode: CoverageMode) -> Result<CoverPath,
                 | CoverageMode::LineCounters
         )
     {
+        // Step 2 (chunk B deferred): per-module [line_coverage] check for
+        // Line/LineCounters would go here. In chunk A, modules not compiled
+        // with [line_coverage] produce empty native data (best-effort) rather
+        // than falling back to form-patch. Chunk B implements the fallback;
+        // see docs/crates/rizer-cover-live.md "Path selection logic" note.
         return Ok(CoverPath::Native);
     }
 

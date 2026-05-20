@@ -119,10 +119,10 @@ pub fn mode_to_atom(mode: CoverageMode) -> Atom {
         CoverageMode::Line => atom("line"),
         CoverageMode::LineCounters => atom("line_counters"),
         CoverageMode::Branch => {
-            // Branch is form-patch only; the path-selection layer filters this
-            // before we reach native encoding. This branch is unreachable in
-            // correct code but we do not panic -- the path resolver gates it.
-            atom("function")
+            unreachable!(
+                "Branch mode has no native coverage atom; path selection gates it \
+                 to the form-patch path before native encoding is reached"
+            )
         }
     }
 }
