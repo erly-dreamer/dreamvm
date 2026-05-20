@@ -50,26 +50,42 @@ are detailed in `docs/design/02-roadmap.md` "First steps."
 
 ## Last completed
 
-**Pre-Wave-5 cleanup chunk.** Nine landed pieces:
+**Pre-Wave-5 cleanup chunk.** Twelve landed pieces:
 
-- **MONITOR_P auto-reply for fake `self_pid`.** When a peer
-  monitors the synthesised Gleader pid (the
-  `io.erl:1664-1685` execute_request path), v0.1 dropped
-  the inbound `DOP_MONITOR_P` silently; on peers that emit
-  it on the wire (`dist.c:2340-2411`), the peer's gen_server
-  hung forever waiting for a `'DOWN'` we never sent. The
-  fix adds an outbound queue to `Rpc`, populated by
-  `on_event` and drained via `take_outbound`; 17 `-live`
-  driver loops + cluster / harness / anchor / trace-live
-  drivers each gain a drain pattern. Four `rpc_unit` tests
-  pin the behaviour. The eprof/fprof realotp tests stay
-  `#[ignore]`'d with honest updated diagnoses: OTP 28
-  synthesises the DOWN locally (path (b) per the new
-  footgun entry) for those specific monitors, so this fix
-  doesn't change their behaviour -- their real hang is the
-  *second* `io:format/2` routing through `group_leader() =
-  user_drv` on `-noshell` peers (separate footgun, already
-  documented).
+- **`Rpc::set_default_gleader` -- root cause for eprof/fprof
+  hang.** Standalone reproducers against OTP 28.3 showed
+  user_drv on `-noshell` is alive and responsive in either
+  mode; the original `#[ignore]` diagnosis was wrong (third
+  case in the session of a confident `#[ignore]` comment
+  naming the wrong OTP mechanism). The actual cause: rex
+  sets the worker's GL to the request's `Gleader` slot
+  (`rpc.erl:176`); Erlang's `spawn`-GL-inheritance rule
+  propagates that GL into the eprof/fprof gen_server which
+  outlives the worker; subsequent `io:format/2` on the
+  gen_server (no explicit Fd, `eprof.erl:791`) writes to
+  our dead synthesised `self_pid` and hangs without
+  monitor-fallback. Fix: `Rpc::set_default_gleader(Some(Pid))`
+  populates the `Gleader` slot of subsequent envelopes; each
+  `-live` crate's `connect` performs one `erlang:whereis(user)`
+  RPC at session start and feeds the peer-side `user` pid as
+  the default. Re-enables 4 realotp tests (1 eprof + 3
+  fprof); 10/10 and 5/5 soak stable. Subsumes the previous
+  loop's MONITOR_P diagnostic for these tests.
+- **MONITOR_P auto-reply for fake `self_pid`.** Separate
+  bug-class fix for the same root cause family. When a peer
+  monitors our synthesised `self_pid` and emits the wire
+  signal (path (a) per the footgun entry; OTP can also take
+  path (b) and synthesise the DOWN locally), v0.1 dropped
+  the inbound `MONITOR_P` silently. Fix adds an outbound
+  queue to `Rpc` (populated by `on_event`, drained via
+  `take_outbound`); 17 `-live` driver loops + cluster /
+  harness / anchor / trace-live drivers each gain a drain
+  pattern. Four `rpc_unit` tests pin the behaviour. Closes
+  the wire-signal half of the synthesised-GL bug class;
+  `set_default_gleader` (above) closes the
+  no-monitor-fallback half. The stewardship paragraph on
+  the outbound-queue pattern documents the shape for future
+  state machines.
 - **Q5 OTP-correct simultaneous-connect tiebreak.** v0.1's
   "second arrival displaces first" was strictly wrong; the
   fix wires up the `AcceptDecision` predicate on the
@@ -84,29 +100,17 @@ are detailed in `docs/design/02-roadmap.md` "First steps."
   request shapes. Realotp test
   (`block_call_reaches_process_info_responder`) exercises
   the path via `rpc:block_call`.
-- **Sibling-flake `try_with_retry` adoption (5 tests
-  total).** Wrapped `link_across_nodes_delivers_exit`,
-  `trap_exit_delivers_exit_event`,
-  `outbound_reg_send_delivers_to_otp` (rizer-node),
-  `iterate_to_completion_clears_trace_state`, and
-  `explicit_stop_clears_trace_state` (rizer-trace-live).
-  Five full-crate soak runs clean.
-- **`LocalCaller` alignment.** `OtpFixture::
-  wait_for_registered_name` and trace-live's
-  `wait_for_dbg_clear` switched from
-  `LocalCaller::try_from_raw` to canonical
-  `try_from(&HandshakeIdentity)` per ADR 0022.
-- **Standalone-repro discipline for `#[ignore]` mechanisms.**
-  Stewardship paragraph in `test-discipline.md`: twice now
-  a confident `#[ignore = "OTP X hangs because Y"]` comment
-  named the wrong mechanism. New bar: reproduce the
-  behaviour outside rizer's call path before recording the
-  diagnosis as authoritative.
-- **Open Q research + synthesis (preceding session loop).**
-  Pruned six resolved entries; rewrote Q5 from a wrong
-  port-vs-pid premise; sharpened six others with concrete
-  OTP-28 cites; promoted Q6 (simultaneous connect) to the
-  real chunk that now lands above.
+Plus six secondary pieces that ride on the chunk:
+sibling-flake `try_with_retry` adoption across 5 tests
+(rizer-node + rizer-trace-live); `LocalCaller` alignment in
+`OtpFixture::wait_for_registered_name` and trace-live's
+`wait_for_dbg_clear`; standalone-repro discipline paragraph
+in `test-discipline.md` (now three cases of misdiagnosed
+`#[ignore]` mechanisms); state-machine outbound-queue
+pattern paragraph in `simplicity.md`; Open Q 12 test-seam
+re-audit (4 -> 7); Wave 5 test-infrastructure design pass
+(no new harness primitives; clarified
+`rizer-cover-live.md`'s "three-node cluster" framing).
 
 The four wishlist follow-up items the prior *Now* listed
 turned out to be already shipped in earlier chunks
@@ -132,20 +136,9 @@ their own consumer-driven triggers:
   decoding earns its place (a consumer profile that
   pattern-matches spec fields rather than passing raw `Term`).
 
-**Eprof / fprof test re-enable.** The MONITOR_P auto-reply
-that landed in the pre-Wave-5 chunk does not unblock these
-tests on its own (OTP 28 takes path (b) per the new footgun
-entry -- DOWN synthesised peer-side, no wire MONITOR_P). The
-remaining blocker is the *second* `io:format/2` on the peer
-routing through `group_leader() = user_drv` on `-noshell`
-nodes. Two unblock paths: (a) provide a real local IO server
-via `rizer-node` + `Rpc::call_with_gleader` with a real
-mailbox-backed pid (lands when the first Node-hosted
-consumer needs it, per ADR 0025's deferred sequencing); or
-(b) start the fixture peer without `-noshell` so the real
-`user_drv` accepts the io_request. Either works; pick when a
-consumer surfaces who needs the eprof/fprof functionality
-exercised end-to-end.
+(The previous "eprof/fprof test re-enable" entry is closed
+-- the `set_default_gleader` fix re-enabled all four tests
+this loop. See *Last completed*.)
 
 ### Other active threads (parked behind the buildout)
 
