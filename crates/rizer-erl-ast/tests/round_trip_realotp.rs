@@ -25,9 +25,12 @@
 //     we do the same to the original Module so both sides carry just the
 //     filename without its directory prefix.
 //
-// Tests are `#[ignore]` by default -- require escript (BEAM toolchain) on PATH.
-// Run with:
-//   cargo test -p rizer-erl-ast --test round_trip_realotp -- --ignored
+// Availability-gated (NOT `#[ignore]`): each test self-skips via
+// `escript_available()` when the BEAM toolchain is absent, and runs by default
+// otherwise -- per `docs/stewardship/test-discipline.md` ("Live tests run by
+// default"). `print_module` is load-bearing for the rizer-cover-live form-patch
+// path (which recompiles its output on real peers), so its OTP-compile fidelity
+// must be checked in the standard gate, not left ignored.
 //
 // The probe lives at:
 //   crates/xtask/oracles/erl-ast/round_trip_probe.erl
@@ -65,43 +68,36 @@ static NESTED_BEAM: &[u8] = include_bytes!("../../rizer-erl-rewrite/tests/fixtur
 // ---------------------------------------------------------------------------
 
 #[test]
-#[ignore = "requires escript on PATH (mise BEAM toolchain)"]
 fn test_simple_round_trips() {
     assert_round_trips(TEST_SIMPLE_BEAM, "test_simple");
 }
 
 #[test]
-#[ignore = "requires escript on PATH (mise BEAM toolchain)"]
 fn gleam_compiled_round_trips() {
     assert_round_trips(GLEAM_BEAM, "cross_lang_calls_gleam");
 }
 
 #[test]
-#[ignore = "requires escript on PATH (mise BEAM toolchain)"]
 fn bool_ops_round_trips() {
     assert_round_trips(BOOL_OPS_BEAM, "bool_ops");
 }
 
 #[test]
-#[ignore = "requires escript on PATH (mise BEAM toolchain)"]
 fn case_if_round_trips() {
     assert_round_trips(CASE_IF_BEAM, "case_if");
 }
 
 #[test]
-#[ignore = "requires escript on PATH (mise BEAM toolchain)"]
 fn guards_round_trips() {
     assert_round_trips(GUARDS_BEAM, "guards");
 }
 
 #[test]
-#[ignore = "requires escript on PATH (mise BEAM toolchain)"]
 fn comprehensions_round_trips() {
     assert_round_trips(COMPREHENSIONS_BEAM, "comprehensions");
 }
 
 #[test]
-#[ignore = "requires escript on PATH (mise BEAM toolchain)"]
 fn nested_round_trips() {
     assert_round_trips(NESTED_BEAM, "nested");
 }
@@ -110,7 +106,22 @@ fn nested_round_trips() {
 // Core helpers
 // ---------------------------------------------------------------------------
 
+/// Self-skip guard: `escript` (the BEAM toolchain) must be on PATH. Returns
+/// `false` when the binary is absent so the test returns early instead of
+/// failing in a toolchain-less environment.
+fn escript_available() -> bool {
+    Command::new("escript")
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok()
+}
+
 fn assert_round_trips(beam: &[u8], desc: &str) {
+    if !escript_available() {
+        return;
+    }
     let (original_module, source) = parse_and_print(beam, desc);
 
     let (status, etf_hex) = probe_round_trip(&source, desc);
