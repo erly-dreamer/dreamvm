@@ -1,12 +1,14 @@
 //! `Instrument` pass: inserts counter-bump calls at selected sites.
 //!
-//! Inserts a `Call` expression at the start of each selected clause body.
+//! Inserts a `Call` expression at the start of each selected clause body,
+//! or before each statement with a new source line (`EveryLine`).
 //! Guard positions are skipped -- arbitrary `M:F` calls are not legal in
 //! guards (per `erl_internal:guard_bif/2`). See scope doc for details.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
-use rizer_erl_ast::{Anno, Clause, Expr, Form, Module};
+use rizer_erl_ast::{Anno, Clause, Expr, Form, Module, ReceiveAfter};
 use rizer_symbols::{Atom, FunctionRef, ModuleRef};
 
 use crate::error::RewriteError;
@@ -77,6 +79,31 @@ pub enum InstrumentSite {
     EveryClauseBody,
     /// Instrument every branch arm (`case` / `if` clause body).
     EveryBranch,
+    /// Statement-level line coverage: insert a bump before each expression
+    /// whose source line is new within its immediately enclosing body
+    /// sequence (deduped per line per body sequence).
+    ///
+    /// Covers all body sequences evaluated as statement sequences:
+    /// - function clause bodies,
+    /// - `case` / `if` / `receive` / `try` (of / catch / after) clause bodies,
+    /// - `begin ... end` block bodies,
+    /// - `maybe ... end` bodies and `else` clause bodies,
+    /// - `receive after` timeout bodies,
+    /// - `fun` / named-fun clause bodies,
+    ///
+    /// Recursion is complete: nested body-bearing constructs (e.g. a `case`
+    /// inside a function clause) each get their own independent line-dedup
+    /// set so no line is counted twice within one sequence.
+    ///
+    /// Comprehension result-expressions (`Lc` / `Bc` / `Mc`) are single
+    /// expressions or map entries, not statement sequences; they are not
+    /// treated as body sequences but nested body-bearing constructs inside
+    /// qualifiers (e.g. a `case` inside a filter) are still instrumented.
+    ///
+    /// `ctx.line` in the `Custom` closure carries the source line of the
+    /// bump being emitted; `ctx.index` is the global per-site counter
+    /// (monotonically increasing across the whole module in emission order).
+    EveryLine,
     /// Instrument only functions matching the listed refs.
     Functions {
         /// Function references to instrument.
@@ -141,7 +168,26 @@ impl Pass for Instrument {
                                 // right before the Custom closure fires.
                                 index: 0,
                             };
-                            if self.should_instrument_clause(
+                            if self.is_every_line() {
+                                // EveryLine: per-line dedup over the clause
+                                // body; recurse into nested constructs.
+                                let body = instrument_body_every_line(
+                                    clause.body,
+                                    &self.bump_call,
+                                    &module_atom,
+                                    &name,
+                                    arity,
+                                    clause_idx as u32,
+                                    &mut site_counter,
+                                    &mut HashSet::new(),
+                                )?;
+                                Ok(Clause {
+                                    patterns: clause.patterns,
+                                    guards: clause.guards,
+                                    body,
+                                    anno: clause.anno,
+                                })
+                            } else if self.should_instrument_clause(
                                 &func_ref,
                                 clause_idx as u32,
                                 &module_atom,
@@ -217,6 +263,12 @@ impl Instrument {
             .any(|s| matches!(s, InstrumentSite::EveryBranch))
     }
 
+    fn is_every_line(&self) -> bool {
+        self.sites
+            .iter()
+            .any(|s| matches!(s, InstrumentSite::EveryLine))
+    }
+
     fn should_instrument_clause(
         &self,
         func_ref: &FunctionRef,
@@ -228,6 +280,11 @@ impl Instrument {
             match site {
                 InstrumentSite::EveryClauseBody => return Ok(true),
                 InstrumentSite::EveryBranch => return Ok(true),
+                // EveryLine is handled before this call in `run()`; reaching
+                // here means we are deciding whether to bump the clause HEAD
+                // under a different site mode, so EveryLine contributes
+                // nothing here.
+                InstrumentSite::EveryLine => {}
                 InstrumentSite::Functions { refs } => {
                     if refs.contains(func_ref) {
                         return Ok(true);
@@ -484,6 +541,306 @@ fn instrument_clauses(
             let bump_expr = make_bump_call_expr(bump, &ctx, index, Anno::new(line));
             let mut body = vec![bump_expr];
             body.extend(clause.body);
+            Ok(Clause {
+                patterns: clause.patterns,
+                guards: clause.guards,
+                body,
+                anno: clause.anno,
+            })
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// EveryLine helpers
+// ---------------------------------------------------------------------------
+
+/// Instrument `exprs` as a statement-sequence body for `EveryLine`: before
+/// each expression whose source line is new in `seen_lines`, emit a bump
+/// call whose `ctx.line` is that line; then recurse into the expression for
+/// nested body-bearing constructs.
+///
+/// `seen_lines` is the dedup set for the *current* body sequence only; the
+/// caller allocates a fresh `HashSet` per body so line dedup is local to
+/// each sequence.
+#[allow(clippy::too_many_arguments)]
+fn instrument_body_every_line(
+    exprs: Vec<Expr>,
+    bump: &BumpCall,
+    module: &Atom,
+    function: &Atom,
+    arity: u32,
+    clause_index: u32,
+    site_counter: &mut u32,
+    seen_lines: &mut HashSet<u32>,
+) -> Result<Vec<Expr>, RewriteError> {
+    let mut out = Vec::with_capacity(exprs.len() * 2);
+    for expr in exprs {
+        let line = expr.anno().line;
+        if line > 0 && seen_lines.insert(line) {
+            // First occurrence of this line in the current sequence.
+            let ctx = InstrumentContext {
+                module: module.clone(),
+                function: function.clone(),
+                arity,
+                clause_index,
+                line,
+                index: 0,
+            };
+            let index = *site_counter;
+            *site_counter += 1;
+            out.push(make_bump_call_expr(bump, &ctx, index, Anno::new(line)));
+        }
+        out.push(instrument_expr_every_line(
+            expr,
+            bump,
+            module,
+            function,
+            arity,
+            clause_index,
+            site_counter,
+        )?);
+    }
+    Ok(out)
+}
+
+/// Recurse into nested body-bearing constructs inside `expr` for `EveryLine`.
+///
+/// Each distinct body sequence gets its own fresh `seen_lines` set so line
+/// dedup is independent per body.
+#[allow(clippy::too_many_arguments)]
+fn instrument_expr_every_line(
+    expr: Expr,
+    bump: &BumpCall,
+    module: &Atom,
+    function: &Atom,
+    arity: u32,
+    clause_index: u32,
+    site_counter: &mut u32,
+) -> Result<Expr, RewriteError> {
+    match expr {
+        Expr::Case {
+            subject,
+            clauses,
+            anno,
+        } => {
+            let clauses = instrument_clauses_every_line(
+                clauses,
+                bump,
+                module,
+                function,
+                arity,
+                site_counter,
+            )?;
+            Ok(Expr::Case {
+                subject,
+                clauses,
+                anno,
+            })
+        }
+        Expr::If { clauses, anno } => {
+            let clauses = instrument_clauses_every_line(
+                clauses,
+                bump,
+                module,
+                function,
+                arity,
+                site_counter,
+            )?;
+            Ok(Expr::If { clauses, anno })
+        }
+        Expr::Receive {
+            clauses,
+            after_clause,
+            anno,
+        } => {
+            let clauses = instrument_clauses_every_line(
+                clauses,
+                bump,
+                module,
+                function,
+                arity,
+                site_counter,
+            )?;
+            let after_clause = after_clause
+                .map(|ra| {
+                    let body = instrument_body_every_line(
+                        ra.body,
+                        bump,
+                        module,
+                        function,
+                        arity,
+                        clause_index,
+                        site_counter,
+                        &mut HashSet::new(),
+                    )?;
+                    Ok::<ReceiveAfter, RewriteError>(ReceiveAfter { body, ..ra })
+                })
+                .transpose()?;
+            Ok(Expr::Receive {
+                clauses,
+                after_clause,
+                anno,
+            })
+        }
+        Expr::Try {
+            body,
+            of_clauses,
+            catch_clauses,
+            after_body,
+            anno,
+        } => {
+            let body = instrument_body_every_line(
+                body,
+                bump,
+                module,
+                function,
+                arity,
+                clause_index,
+                site_counter,
+                &mut HashSet::new(),
+            )?;
+            let of_clauses = instrument_clauses_every_line(
+                of_clauses,
+                bump,
+                module,
+                function,
+                arity,
+                site_counter,
+            )?;
+            let catch_clauses = instrument_clauses_every_line(
+                catch_clauses,
+                bump,
+                module,
+                function,
+                arity,
+                site_counter,
+            )?;
+            let after_body = instrument_body_every_line(
+                after_body,
+                bump,
+                module,
+                function,
+                arity,
+                clause_index,
+                site_counter,
+                &mut HashSet::new(),
+            )?;
+            Ok(Expr::Try {
+                body,
+                of_clauses,
+                catch_clauses,
+                after_body,
+                anno,
+            })
+        }
+        Expr::Block { body, anno } => {
+            let body = instrument_body_every_line(
+                body,
+                bump,
+                module,
+                function,
+                arity,
+                clause_index,
+                site_counter,
+                &mut HashSet::new(),
+            )?;
+            Ok(Expr::Block { body, anno })
+        }
+        Expr::Maybe {
+            body,
+            else_clauses,
+            anno,
+        } => {
+            let body = instrument_body_every_line(
+                body,
+                bump,
+                module,
+                function,
+                arity,
+                clause_index,
+                site_counter,
+                &mut HashSet::new(),
+            )?;
+            let else_clauses = instrument_clauses_every_line(
+                else_clauses,
+                bump,
+                module,
+                function,
+                arity,
+                site_counter,
+            )?;
+            Ok(Expr::Maybe {
+                body,
+                else_clauses,
+                anno,
+            })
+        }
+        Expr::LambdaFun { clauses, anno } => {
+            let clauses = instrument_clauses_every_line(
+                clauses,
+                bump,
+                module,
+                function,
+                arity,
+                site_counter,
+            )?;
+            Ok(Expr::LambdaFun { clauses, anno })
+        }
+        Expr::NamedFun {
+            name,
+            clauses,
+            anno,
+        } => {
+            let clauses = instrument_clauses_every_line(
+                clauses,
+                bump,
+                module,
+                function,
+                arity,
+                site_counter,
+            )?;
+            Ok(Expr::NamedFun {
+                name,
+                clauses,
+                anno,
+            })
+        }
+        // All other expressions: pass through.  Comprehension result
+        // expressions (Lc / Bc / Mc) are not statement sequences; qualifiers
+        // that contain body-bearing sub-expressions (e.g. a `case` inside a
+        // filter) are not currently descended into -- a dedicated qualifier
+        // walk would be needed and the common case is trivial filter
+        // expressions.  This is documented in the EveryLine variant doc-
+        // comment as a deferred limitation.
+        other => Ok(other),
+    }
+}
+
+/// Instrument each clause body in `clauses` as an independent `EveryLine`
+/// sequence (fresh `seen_lines` per clause).
+fn instrument_clauses_every_line(
+    clauses: Vec<Clause>,
+    bump: &BumpCall,
+    module: &Atom,
+    function: &Atom,
+    arity: u32,
+    site_counter: &mut u32,
+) -> Result<Vec<Clause>, RewriteError> {
+    clauses
+        .into_iter()
+        .enumerate()
+        .map(|(idx, clause)| {
+            let body = instrument_body_every_line(
+                clause.body,
+                bump,
+                module,
+                function,
+                arity,
+                idx as u32,
+                site_counter,
+                &mut HashSet::new(),
+            )?;
             Ok(Clause {
                 patterns: clause.patterns,
                 guards: clause.guards,

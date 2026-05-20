@@ -262,6 +262,23 @@ pub enum InstrumentSite {
     EveryClauseBody,
     /// Instrument every branch arm (`case` / `if` clause).
     EveryBranch,
+    /// Statement-level line coverage: insert a bump before each expression
+    /// whose source line is new within its immediately enclosing body
+    /// sequence (deduped per line per body sequence).
+    ///
+    /// Covered body sequences: function clause bodies; `case` / `if` /
+    /// `receive` / `try` (of / catch / after) clause bodies; `begin...end`
+    /// block bodies; `maybe...end` bodies and `else` clause bodies;
+    /// `receive after` timeout bodies; `fun` and named-fun clause bodies.
+    ///
+    /// Each body sequence maintains an independent seen-line set so line
+    /// dedup is local to each sequence and does not bleed across nested
+    /// constructs.
+    ///
+    /// `ctx.line` in the `Custom` closure is the source line of the bump
+    /// being emitted; `ctx.index` is the global per-site counter
+    /// (monotonically increasing across the whole module in emission order).
+    EveryLine,
     /// Instrument only the listed functions.
     Functions { refs: Vec<FunctionRef> },
     /// Instrument specific clauses by `(function, clause-index)`.
@@ -286,21 +303,21 @@ choice to a separate pass, and direct emission keeps the
 `Module -> Module` pass shape clean.
 
 One subtlety from OTP's implementation that consumers should
-be aware of (and which `Instrument` does *not* attempt to solve
-at v0.1): when multiple expressions sit on the same source line,
-naive per-line bumping can double-count. `sys_coverage.erl`'s
-`fix_last_expr` / `fix_expr` family rewrites the last expression
-of a case / try / receive clause to bump the *outer* line *after*
-the inner expression evaluates, so the line attribution is
-correct. v0.1 instruments at structurally selected sites
-(`EveryClauseBody`, `EveryBranch`, etc.) without per-line
-deduplication; consumers wanting line-attribution semantics
-identical to OTP cover need either to drive `Instrument` from
-their own per-line dedup analysis or to wait for a follow-up
-pass (see Deferred). The structural-site approach is the right
-v0.1 default because the framework's instrumentation primitive
-is "site, not line"; line attribution belongs in a downstream
-consumer that knows what source-mapping convention it wants.
+be aware of: when multiple expressions sit on the same source
+line, naive per-line bumping can double-count.
+`sys_coverage.erl`'s `fix_last_expr` / `fix_expr` family
+rewrites the last expression of a case / try / receive clause
+to bump the *outer* line *after* the inner expression evaluates,
+so the line attribution is correct. `EveryLine` addresses the
+double-count problem via per-body-sequence deduplication: each
+body sequence maintains its own seen-line set and emits at most
+one bump per source line per sequence.  Consumers needing the
+exact OTP `fix_last_expr` post-clause-last-expression attribution
+should drive `EveryLine` from their own analysis; `EveryLine`'s
+dedup-per-sequence rule is the right primitive for most line-
+coverage use cases and is what `rizer-cover-live`'s form-patch
+path uses.  The structural-site modes (`EveryClauseBody`,
+`EveryBranch`, `Functions`, `SpecificClauses`) are unaffected.
 
 `Arc<dyn Fn>` (not `Box<dyn Fn>`) carries the custom args builder
 so the `Instrument` struct stays `Send + Sync + Clone`. Closure
@@ -761,20 +778,18 @@ done rather than removed silently.
    `sys_core_fold` is the precedent (operates on core Erlang,
    not abstract forms -- a `ConstantFold` pass here would be
    the abstract-form analogue of the same dead-arm elimination).
-7. **Per-line bump deduplication.** OTP's
-   `sys_coverage.erl::fix_last_expr` family handles the case
-   where multiple expressions share a source line and a naive
-   per-line bump would double-count (case / try / receive
-   clauses whose body's last expression sits on the same line
-   as a later body expression). v0.1 `Instrument` operates on
-   structural sites (`EveryClauseBody`, `EveryBranch`, etc.)
-   without per-line deduplication. Engineering reason:
-   structural-site selection is the right primitive; line
-   attribution is a downstream-consumer concern that depends
-   on what source-mapping convention they're targeting (cover-
-   compatible vs custom). Triggers when a consumer needs the
-   exact cover-compatible per-line semantics and surfaces a
-   specific deduplication rule they want.
+7. **Comprehension qualifier descent for `EveryLine`.** The
+   `EveryLine` site descends into nested body-bearing constructs
+   inside top-level expressions but does not walk into
+   comprehension qualifier sub-expressions (e.g. a `case`
+   inside a list-comprehension filter). Engineering reason:
+   qualifiers carry expressions, not body sequences; instrumenting
+   a filter guard risks breaking the guard predicate contract, and
+   the practical payoff is low because comprehension qualifiers
+   are rarely multi-statement. Triggers if a consumer surfaces a
+   case where a filter qualifier contains a body-bearing construct
+   they need to instrument and the current recursion depth is
+   provably wrong for their use case.
 
 ## Notes on design choices
 

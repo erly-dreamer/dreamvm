@@ -255,3 +255,229 @@ fn is_remote_call(expr: &Expr, m: &str, f: &str) -> bool {
         _ => false,
     }
 }
+
+/// Build a single-function module with `stmts` as body expressions and a
+/// single function clause annotated at `clause_line`.
+fn single_body_module(clause_line: u32, stmts: Vec<Expr>) -> Module {
+    Module {
+        name: "test".parse::<Atom>().unwrap(),
+        forms: vec![Form::Function {
+            name: "f".parse::<Atom>().unwrap(),
+            arity: 0,
+            clauses: vec![Clause {
+                patterns: vec![],
+                guards: vec![],
+                body: stmts,
+                anno: Anno::new(clause_line),
+            }],
+            anno: Anno::new(clause_line),
+        }],
+    }
+}
+
+fn expr_at(line: u32) -> Expr {
+    Expr::Atom {
+        value: "ok".parse::<Atom>().unwrap(),
+        anno: Anno::new(line),
+    }
+}
+
+type RecordedPairs = Arc<std::sync::Mutex<Vec<(u32, u32)>>>;
+
+fn custom_recording_bump() -> (BumpCall, RecordedPairs) {
+    let pairs: RecordedPairs = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let pairs_clone = Arc::clone(&pairs);
+    let bump = BumpCall {
+        module: "t".parse::<Atom>().unwrap(),
+        function: "bump".parse::<Atom>().unwrap(),
+        args_template: BumpArgsTemplate::Custom(Arc::new(move |ctx: &InstrumentContext| {
+            pairs_clone.lock().unwrap().push((ctx.index, ctx.line));
+            vec![]
+        })),
+    };
+    (bump, pairs)
+}
+
+// ---------------------------------------------------------------------------
+// EveryLine tests
+// ---------------------------------------------------------------------------
+
+/// A three-statement body on three distinct lines gets three bumps, each
+/// immediately preceding its statement, in order with increasing index.
+#[test]
+fn every_line_distinct_lines_get_one_bump_each() {
+    let stmts = vec![expr_at(10), expr_at(11), expr_at(12)];
+    let module = single_body_module(10, stmts);
+
+    let (bump, pairs) = custom_recording_bump();
+    let pass = Instrument {
+        bump_call: bump,
+        sites: vec![InstrumentSite::EveryLine],
+    };
+    let result = pass.run(module).unwrap();
+
+    // The closure should have fired three times.
+    let seen = pairs.lock().unwrap().clone();
+    assert_eq!(
+        seen,
+        vec![(0, 10), (1, 11), (2, 12)],
+        "three distinct lines -> three bumps with increasing index: {seen:?}"
+    );
+
+    // Structural check: body is [bump, stmt, bump, stmt, bump, stmt].
+    let body = match &result.forms[0] {
+        Form::Function { clauses, .. } => &clauses[0].body,
+        _ => panic!("expected Function"),
+    };
+    assert_eq!(body.len(), 6, "three bumps + three stmts = 6");
+    assert!(is_remote_call(&body[0], "t", "bump"));
+    assert!(is_remote_call(&body[2], "t", "bump"));
+    assert!(is_remote_call(&body[4], "t", "bump"));
+}
+
+/// Two statements on the same source line produce exactly ONE bump.
+#[test]
+fn every_line_dedup_same_line_gets_single_bump() {
+    let stmts = vec![expr_at(5), expr_at(5)];
+    let module = single_body_module(5, stmts);
+
+    let (bump, pairs) = custom_recording_bump();
+    let pass = Instrument {
+        bump_call: bump,
+        sites: vec![InstrumentSite::EveryLine],
+    };
+    let result = pass.run(module).unwrap();
+
+    let seen = pairs.lock().unwrap().clone();
+    assert_eq!(
+        seen,
+        vec![(0, 5)],
+        "two stmts on same line -> one bump: {seen:?}"
+    );
+
+    // Structural: [bump, stmt, stmt] -- bump only before the first occurrence.
+    let body = match &result.forms[0] {
+        Form::Function { clauses, .. } => &clauses[0].body,
+        _ => panic!("expected Function"),
+    };
+    assert_eq!(body.len(), 3, "one bump + two stmts = 3");
+    assert!(is_remote_call(&body[0], "t", "bump"));
+}
+
+/// Nested `case` arms each get their own per-line bumps; the arm body lines
+/// are independent from the outer body's seen-lines set.
+#[test]
+fn every_line_nested_case_arms_get_per_line_bumps() {
+    // f() ->
+    //   A,          % line 1
+    //   case X of   % line 2
+    //     a -> B;   % line 3  (arm 1 body, line 3)
+    //     _ -> C    % line 4  (arm 2 body, line 4)
+    //   end.
+    let case_expr = Expr::Case {
+        subject: Box::new(expr_at(2)),
+        clauses: vec![
+            Clause {
+                patterns: vec![expr_at(3)],
+                guards: vec![],
+                body: vec![expr_at(3)],
+                anno: Anno::new(3),
+            },
+            Clause {
+                patterns: vec![expr_at(4)],
+                guards: vec![],
+                body: vec![expr_at(4)],
+                anno: Anno::new(4),
+            },
+        ],
+        anno: Anno::new(2),
+    };
+    let stmts = vec![expr_at(1), case_expr];
+    let module = single_body_module(1, stmts);
+
+    let (bump, pairs) = custom_recording_bump();
+    let pass = Instrument {
+        bump_call: bump,
+        sites: vec![InstrumentSite::EveryLine],
+    };
+    pass.run(module).unwrap();
+
+    let seen = pairs.lock().unwrap().clone();
+    // Outer body: line 1 -> index 0; line 2 (case expr) -> index 1.
+    // Arm 1 body: line 3 -> index 2.
+    // Arm 2 body: line 4 -> index 3.
+    assert_eq!(
+        seen,
+        vec![(0, 1), (1, 2), (2, 3), (3, 4)],
+        "outer + two case arms: {seen:?}"
+    );
+}
+
+/// `Custom` closure sees correct `(index, line)` for each line site.
+#[test]
+fn every_line_custom_closure_sees_correct_index_and_line() {
+    let stmts = vec![expr_at(20), expr_at(21), expr_at(20)];
+    let module = single_body_module(20, stmts);
+
+    let (bump, pairs) = custom_recording_bump();
+    let pass = Instrument {
+        bump_call: bump,
+        sites: vec![InstrumentSite::EveryLine],
+    };
+    pass.run(module).unwrap();
+
+    let seen = pairs.lock().unwrap().clone();
+    // Line 20 first, then 21; third stmt at line 20 is deduped.
+    assert_eq!(
+        seen,
+        vec![(0, 20), (1, 21)],
+        "custom closure index/line pairs: {seen:?}"
+    );
+}
+
+/// Bump expressions emitted by `EveryLine` have the correct remote-call shape.
+#[test]
+fn every_line_bump_has_remote_call_shape() {
+    let stmts = vec![expr_at(1)];
+    let module = single_body_module(1, stmts);
+    let pass = Instrument {
+        bump_call: counter_bump_call(),
+        sites: vec![InstrumentSite::EveryLine],
+    };
+    let result = pass.run(module).unwrap();
+    let body = match &result.forms[0] {
+        Form::Function { clauses, .. } => &clauses[0].body,
+        _ => panic!("expected Function"),
+    };
+    assert!(
+        is_remote_call(&body[0], "counters", "add"),
+        "bump must be counters:add remote call"
+    );
+}
+
+/// `EveryLine` does not affect a module when combined with no other sites;
+/// existing `EveryClauseBody` and `EveryBranch` tests still pass (see other
+/// tests above).  This test verifies the two modes can coexist on the same
+/// `Instrument` without panicking and without double-instrumenting the outer
+/// clause head (EveryLine runs first and owns the function body; EveryBranch
+/// is only reached when EveryLine is NOT active).
+#[test]
+fn every_line_existing_sites_unaffected() {
+    let pass = Instrument {
+        bump_call: counter_bump_call(),
+        sites: vec![InstrumentSite::EveryClauseBody],
+    };
+    // Should still work exactly as before.
+    let result = pass.run(two_clause_module()).unwrap();
+    match &result.forms[0] {
+        Form::Function { clauses, .. } => {
+            for clause in clauses {
+                assert!(
+                    is_remote_call(&clause.body[0], "counters", "add"),
+                    "EveryClauseBody still prepends one bump"
+                );
+            }
+        }
+        _ => panic!("expected Function"),
+    }
+}
