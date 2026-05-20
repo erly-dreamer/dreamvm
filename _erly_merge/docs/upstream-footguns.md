@@ -366,6 +366,33 @@ lives in our code (or "N/A: documented only").
   tags macro callbacks `name/arity:macro` to keep the comparison honest. See
   `crates/rizer-elixir-dbgi/src/parse.rs::decode_callback`.
 
+### Elixir silently drops unused `@typep` from debug-info -- `private_type/0` absent if never referenced
+
+- **Audit:** writing a fixture or test that exercises `@typep` round-trip
+  through `rizer-elixir-dbgi`? Is the `@typep` actually *used* (referenced
+  from another type, spec, or callback) in the fixture source? If not, it
+  will not appear in the `:elixir_v1` `Dbgi` chunk regardless of what the
+  Elixir source says.
+- **What bit us (verified, Elixir 1.19.4 / OTP 28):** a fixture declared
+  `@typep private_type :: atom()` with no references to it. The compiler
+  emitted `warning: type private_type/0 is unused` and omitted the type
+  from the `:elixir_v1` `specs` section of the `Dbgi` chunk entirely.
+  `rizer-elixir-dbgi` correctly surfaced nothing; `rizer-elixir-spec`
+  correctly produced nothing. The test assertion
+  ("must be present") was wrong -- it expected a type the compiler had
+  legitimately erased.
+- **Mitigation:** in the `rizer-elixir-spec` oracle fixture
+  (`crates/rizer-elixir-spec/tests/fixtures/elixir_spec_sample.ex`), a
+  private `@spec private_helper(private_type()) :: boolean()` / `defp`
+  pair references `private_type`, keeping it in debug-info. Any fixture
+  or test exercising `@typep` round-trip must include a reference chain
+  that keeps the type alive through compilation. N/A in production rizer
+  code (the parser consumes whatever is in the Dbgi; it cannot observe
+  compiler-dropped types).
+- **Filed upstream?** No -- the behaviour is intentional; the compiler
+  gives a warning. The footgun is assuming source-level `@typep`
+  declarations map 1-to-1 to debug-info entries.
+
 ---
 
 ## Wire formats and ETF

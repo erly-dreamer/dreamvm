@@ -74,6 +74,13 @@
 //!                              extracts the absform list, then computes a
 //!                              spec-focused fingerprint. Requires OTP on PATH
 //!                              (pinned via `mise.toml`). See ADR 0008.
+//!   gen-elixir-spec-oracle     Compile the rizer-elixir-spec cross-language
+//!                              differential oracle fixtures: elixir_spec_sample.ex
+//!                              (Elixir) and rizer_elixir_spec_sample.erl (Erlang)
+//!                              -> tests/fixtures/. The Rust oracle test then
+//!                              compares FunctionType / TypeExpr bodies from both
+//!                              parse paths after anno erasure. Requires Elixir and
+//!                              OTP on PATH (pinned via `mise.toml`). See ADR 0008.
 //!   gen-appup-fixtures         Regenerate the rizer-appup fixture ETF files by
 //!                              driving `oracles/appup/probe.erl` against the
 //!                              curated `.appup` source files in
@@ -401,6 +408,7 @@ fn main() {
         Some("gen-erldist-oracle") => exit_on_err(oracle::gen_erldist_oracle()),
         Some("gen-rpc-oracle") => exit_on_err(oracle::gen_rpc_oracle()),
         Some("gen-spec-oracle") => exit_on_err(oracle::gen_spec_oracle()),
+        Some("gen-elixir-spec-oracle") => exit_on_err(oracle::gen_elixir_spec_oracle()),
         Some("gen-erl-term-oracle") => exit_on_err(oracle::gen_erl_term_oracle()),
         Some("gen-appup-fixtures") => exit_on_err(oracle::gen_appup_fixtures()),
         Some("gen-relup-fixtures") => exit_on_err(oracle::gen_relup_fixtures()),
@@ -493,7 +501,7 @@ fn usage() {
          gen-behaviours-fixtures, \
          gen-crashdump-diff-fixtures, \
          gen-crashdump-resolver-fixtures, \
-         gen-edoc-fixtures, gen-exdoc-fixtures"
+         gen-edoc-fixtures, gen-exdoc-fixtures, gen-elixir-spec-oracle"
     );
 }
 

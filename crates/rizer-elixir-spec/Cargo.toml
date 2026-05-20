@@ -21,5 +21,8 @@ thiserror = { workspace = true }
 
 [dev-dependencies]
 rizer-beam-format = { path = "../rizer-beam-format" }
+rizer-elixir-dbgi = { path = "../rizer-elixir-dbgi" }
+rizer-erl-ast = { path = "../rizer-erl-ast" }
+rizer-symbols = { path = "../rizer-symbols" }
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
