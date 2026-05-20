@@ -19,13 +19,16 @@ use rizer_rpc::{LocalCaller, PendingId, Rpc, Status};
 use rizer_symbols::{Atom, NodeName, Pid};
 
 use crate::error::CoverLiveError;
+use crate::form_patch::{
+    FormPatchModuleState, fp_instrument_modules, fp_reset, fp_snapshot, fp_uncover_all,
+};
 use crate::native::{
     args_coverage_support, args_get_coverage, args_reset_coverage, args_set_coverage_mode, atom,
     is_stdlib_module, parse_coverage_support, parse_get_coverage, parse_reset_coverage,
     parse_set_coverage_mode,
 };
 use crate::path::resolve_path;
-use crate::session::anchor_err_to_cover;
+use crate::session::{anchor_err_to_cover, probe_companion_present};
 use crate::types::{
     AnchorPolicy, CoverConfig, CoverPath, CoverageMode, CoverageSnapshot, ModuleFilter,
 };
@@ -95,6 +98,8 @@ struct PeerCoverState {
     instrumented: Vec<Atom>,
     resolved_path: CoverPath,
     mode: CoverageMode,
+    /// Per-module form-patch state; empty on the native path.
+    form_patch_states: Vec<FormPatchModuleState>,
 }
 
 /// Peer begin outcome: (node, (rpc, cover_state)) for each successful peer.
@@ -157,6 +162,7 @@ where
                     instrumented: Vec::new(),
                     resolved_path: CoverPath::Native,
                     mode: cfg.mode,
+                    form_patch_states: Vec::new(),
                 };
                 begin_peer(&mut rpc, adapter, &mut cs, &cfg, timeout)
                     .map(|()| (rpc, cs))
@@ -206,7 +212,7 @@ where
         let cover = &mut self.cover_state;
         let fan: FanOutResult<CoverageSnapshot, String> = self.pool.fan_out(|node, adapter| {
             if let (Some(rpc), Some(cs)) = (rpcs.get_mut(node), cover.get(node)) {
-                native_snapshot(rpc, adapter, cs, timeout).map_err(|e| e.to_string())
+                peer_snapshot(rpc, adapter, cs, timeout).map_err(|e| e.to_string())
             } else {
                 Err(format!("no cover state for peer {node}"))
             }
@@ -220,8 +226,8 @@ where
         let cover = &mut self.cover_state;
         let fan: FanOutResult<CoverageSnapshot, String> = self.pool.fan_out(|node, adapter| {
             if let (Some(rpc), Some(cs)) = (rpcs.get_mut(node), cover.get(node)) {
-                let snap = native_snapshot(rpc, adapter, cs, timeout).map_err(|e| e.to_string())?;
-                native_reset(rpc, adapter, cs, timeout).map_err(|e| e.to_string())?;
+                let snap = peer_snapshot(rpc, adapter, cs, timeout).map_err(|e| e.to_string())?;
+                peer_reset(rpc, adapter, cs, timeout).map_err(|e| e.to_string())?;
                 Ok(snap)
             } else {
                 Err(format!("no cover state for peer {node}"))
@@ -236,9 +242,14 @@ where
         let cover = &mut self.cover_state;
         let fan: FanOutResult<CoverageSnapshot, String> = self.pool.fan_out(|node, adapter| {
             if let (Some(rpc), Some(cs)) = (rpcs.get_mut(node), cover.get(node)) {
-                let snap = native_snapshot(rpc, adapter, cs, timeout).map_err(|e| e.to_string())?;
+                let snap = peer_snapshot(rpc, adapter, cs, timeout).map_err(|e| e.to_string())?;
+                // Form-patch: uncover modules (best-effort; first error returned).
+                if cs.resolved_path == CoverPath::FormPatch && !cs.form_patch_states.is_empty() {
+                    fp_uncover_all(rpc, adapter, &cs.form_patch_states, timeout)
+                        .map_err(|e| e.to_string())?;
+                }
                 if let Some(ref pid) = cs.anchor_pid {
-                    // Best-effort cleanup; ignore errors.
+                    // Best-effort anchor cleanup; ignore errors.
                     let _ = cleanup_anchor(rpc, adapter, pid, timeout);
                 }
                 Ok(snap)
@@ -284,6 +295,7 @@ where
             instrumented: Vec::new(),
             resolved_path: CoverPath::Native,
             mode: config.mode,
+            form_patch_states: Vec::new(),
         };
         match begin_peer(&mut rpc, adapter, &mut cs, config, timeout) {
             Ok(()) => successes.push((node, (rpc, cs))),
@@ -300,6 +312,7 @@ fn begin_peer<A: Adapter>(
     config: &CoverConfig,
     timeout: Duration,
 ) -> Result<(), CoverLiveError> {
+    // Step 1: probe coverage_support and resolve the path.
     let (pending_id, msg) = rpc.call(
         atom("code"),
         atom("coverage_support"),
@@ -311,38 +324,15 @@ fn begin_peer<A: Adapter>(
 
     let resolved_path = resolve_path(config.path, coverage_support, config.mode)?;
 
-    match resolved_path {
-        CoverPath::Native => {
-            let (pending_id, msg) = rpc.call(
-                atom("code"),
-                atom("set_coverage_mode"),
-                args_set_coverage_mode(config.mode),
-            );
-            send_msg(adapter, msg)?;
-            let reply = drive_pending(
-                adapter,
-                rpc,
-                pending_id,
-                timeout,
-                "code:set_coverage_mode/1",
-            )?;
-            parse_set_coverage_mode(reply)?;
-        }
-        _ => {
-            return Err(CoverLiveError::FormPatchDeferred {
-                reason: "rizer-cover-live chunk B: cluster form-patch path",
-            });
-        }
-    }
-
+    // Step 2: query loaded modules and apply filter (needed before anchor install
+    // for UncoverModule action list, and before form-patch instrumentation).
     let (pending_id, msg) = rpc.call(atom("erlang"), atom("loaded"), Term::Nil);
     send_msg(adapter, msg)?;
     let loaded_reply = drive_pending(adapter, rpc, pending_id, timeout, "erlang:loaded/0")?;
     let loaded = parse_loaded_atoms(loaded_reply)?;
     let modules = apply_module_filter(&config.module_filter, &loaded);
 
-    // Derive the local node name from the Rpc's synthesised self_pid (same
-    // technique as CoverSession::begin in session.rs).
+    // Step 3: derive local node name (same technique as CoverSession::begin in session.rs).
     let local_node: NodeName = {
         let node_atom = rpc.self_pid().node();
         NodeName::parse(node_atom.as_str()).unwrap_or_else(|_| {
@@ -350,7 +340,7 @@ fn begin_peer<A: Adapter>(
         })
     };
 
-    // Install the per-peer anchor per AnchorPolicy. Each peer carries its own
+    // Step 4: install the per-peer anchor per AnchorPolicy. Each peer carries its own
     // anchor with UncoverModule actions scoped to that peer's instrumented set.
     // See docs/crates/rizer-cover-live.md "Per-peer anchor disposition in
     // cluster sessions": one Anchor per peer.
@@ -376,7 +366,41 @@ fn begin_peer<A: Adapter>(
         AnchorPolicy::NoAnchor => None,
     };
 
-    // Register per-peer UncoverModule cleanup actions with the anchor.
+    // Step 5: B2 -- probe companion presence for form-patch AFTER anchor install
+    // (RequireAnchor loads the companion; probe must run after so it passes).
+    // For NoAnchor / OptionalAnchor-without-companion the probe fires here and
+    // returns CompanionRequired before any instrumentation work starts.
+    if resolved_path == CoverPath::FormPatch && config.companion_required_for_form_patch {
+        probe_companion_present(rpc, adapter, timeout)?;
+    }
+
+    // Step 6: instrument per the resolved path.
+    let form_patch_states = match resolved_path {
+        CoverPath::Native => {
+            let (pending_id, msg) = rpc.call(
+                atom("code"),
+                atom("set_coverage_mode"),
+                args_set_coverage_mode(config.mode),
+            );
+            send_msg(adapter, msg)?;
+            let reply = drive_pending(
+                adapter,
+                rpc,
+                pending_id,
+                timeout,
+                "code:set_coverage_mode/1",
+            )?;
+            parse_set_coverage_mode(reply)?;
+            vec![]
+        }
+        CoverPath::FormPatch => {
+            // B1: instrument modules via the form-patch path (same as CoverSession::begin).
+            fp_instrument_modules(rpc, adapter, &modules, config.mode, timeout)?
+        }
+        CoverPath::Auto => unreachable!("resolve_path must not return CoverPath::Auto"),
+    };
+
+    // Step 7: register per-peer UncoverModule cleanup actions with the anchor.
     let anchor_pid = if let Some(ref pid) = anchor_pid {
         let actions: Vec<CleanupAction> = modules
             .iter()
@@ -392,6 +416,7 @@ fn begin_peer<A: Adapter>(
     cs.mode = config.mode;
     cs.instrumented = modules;
     cs.anchor_pid = anchor_pid;
+    cs.form_patch_states = form_patch_states;
 
     Ok(())
 }
@@ -423,6 +448,34 @@ fn update_anchor_actions_peer<A: Adapter>(
             context: "rizer_companion:update_anchor/2",
             term: rizer_etf::describe_term(&reply),
         }),
+    }
+}
+
+/// Snapshot coverage data for one peer, dispatching on the resolved path.
+fn peer_snapshot<A: Adapter>(
+    rpc: &mut Rpc,
+    adapter: &mut A,
+    cs: &PeerCoverState,
+    timeout: Duration,
+) -> Result<CoverageSnapshot, CoverLiveError> {
+    match cs.resolved_path {
+        CoverPath::Native => native_snapshot(rpc, adapter, cs, timeout),
+        CoverPath::FormPatch => fp_snapshot(rpc, adapter, &cs.form_patch_states, cs.mode, timeout),
+        CoverPath::Auto => unreachable!("resolved_path is never Auto"),
+    }
+}
+
+/// Reset coverage counters for one peer, dispatching on the resolved path.
+fn peer_reset<A: Adapter>(
+    rpc: &mut Rpc,
+    adapter: &mut A,
+    cs: &PeerCoverState,
+    timeout: Duration,
+) -> Result<(), CoverLiveError> {
+    match cs.resolved_path {
+        CoverPath::Native => native_reset(rpc, adapter, cs, timeout),
+        CoverPath::FormPatch => fp_reset(rpc, adapter, &cs.form_patch_states, timeout),
+        CoverPath::Auto => unreachable!("resolved_path is never Auto"),
     }
 }
 

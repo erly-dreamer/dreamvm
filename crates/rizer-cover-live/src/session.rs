@@ -197,6 +197,46 @@ fn decode_cleanup_now_reply(reply: Term) -> Result<(), CoverLiveError> {
     }
 }
 
+/// Probe whether `rizer_companion` is loaded on the peer.
+///
+/// Uses `erlang:function_exported(rizer_companion, cover_instrument, 3)`:
+/// returns `true` when the module is loaded and exports the function;
+/// `false` when absent.  Any other reply shape is treated as absent.
+///
+/// Called before instrumentation when `companion_required_for_form_patch` is
+/// `true` so that we fail fast with a typed error rather than letting the
+/// first `cover_instrument` RPC fail with a confusing `badrpc` / nofile.
+pub(crate) fn probe_companion_present<A: Adapter>(
+    rpc: &mut Rpc,
+    adapter: &mut A,
+    timeout: Duration,
+) -> Result<(), CoverLiveError> {
+    let args = Term::List {
+        elements: vec![
+            Term::Atom(known_atom("rizer_companion")),
+            Term::Atom(known_atom("cover_instrument")),
+            Term::Integer(3),
+        ],
+        tail: Box::new(Term::Nil),
+    };
+    let (pending_id, msg) = rpc.call(known_atom("erlang"), known_atom("function_exported"), args);
+    send_msg(adapter, msg)?;
+    let reply = drive_pending(
+        adapter,
+        rpc,
+        pending_id,
+        timeout,
+        "erlang:function_exported/3",
+    )?;
+    match &reply {
+        Term::Atom(a) if a.as_str() == "true" => Ok(()),
+        _ => Err(CoverLiveError::CompanionRequired {
+            reason: "rizer_companion not loaded on peer (form-patch path requires it; \
+                     use RequireAnchor or pre-load the companion)",
+        }),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // CoverSession
 // ---------------------------------------------------------------------------
@@ -306,6 +346,15 @@ impl<'a, A: Adapter> CoverSession<'a, A> {
         // Resolve the module filter.
         let loaded = query_loaded_modules(rpc, adapter, timeout)?;
         let modules = resolve_module_filter(&config.module_filter, &loaded);
+
+        // B2: When resolved_path is FormPatch and companion_required_for_form_patch is set,
+        // probe companion presence BEFORE attempting instrumentation.  The probe runs after
+        // anchor install so that RequireAnchor (which loads the companion) has already fired;
+        // in that case the probe passes.  For NoAnchor/OptionalAnchor-without-companion the
+        // probe catches absence here and returns CompanionRequired before any partial work.
+        if resolved_path == CoverPath::FormPatch && config.companion_required_for_form_patch {
+            probe_companion_present(rpc, adapter, timeout)?;
+        }
 
         // Instrument per the resolved path.
         let form_patch_states = match resolved_path {

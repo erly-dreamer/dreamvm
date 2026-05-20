@@ -1,19 +1,8 @@
 //! Mock-adapter lifecycle tests for `rizer-cover-live`.
 //!
-//! Exercises the native path happy cases via `MockAdapter`:
-//! - `begin` (RequireAnchor: coverage_support probe + anchor install + loaded + set_coverage_mode +
-//!   update_anchor; NoAnchor: coverage_support + loaded + set_coverage_mode).
-//! - `snapshot` (one `get_coverage` per instrumented module).
-//! - `reset` (one `reset_coverage` per instrumented module).
-//! - `snapshot_and_reset` (snapshot then reset).
-//! - `end` (final snapshot + cleanup_anchor).
-//! - `Drop` without `end()` -- emits a best-effort `cleanup_anchor` RPC.
-//! - `NoAnchor` path -- no anchor install RPCs issued.
+//! Exercises both native and form-patch lifecycle paths via `MockAdapter`.
 //!
-//! Wire assertions verify that each RPC envelope is addressed to the correct
-//! module and function atoms (`rizer_companion`, `code`, etc.).
-//!
-//! Actual RPC order in `CoverSession::begin`:
+//! Native path RPC order in `CoverSession::begin`:
 //!  1. `code:coverage_support/0` (probe -- always first)
 //!  2. `erlang:system_info(otp_release)` [RequireAnchor only]
 //!  3. `code:load_binary(rizer_companion, _, Bytes)` [RequireAnchor only]
@@ -22,6 +11,25 @@
 //!  6. `erlang:loaded/0`
 //!  7. `code:set_coverage_mode/1`
 //!  8. `rizer_companion:update_anchor/2` [RequireAnchor only]
+//!
+//! Form-patch path RPC order in `CoverSession::begin` (NoAnchor,
+//! companion_required_for_form_patch=false, 1 module):
+//!  1. `code:coverage_support/0`
+//!  2. `erlang:loaded/0`
+//!  3. `code:get_object_code/1`
+//!  4. `rizer_companion:cover_instrument/3`
+//!
+//! Form-patch path RPC order (RequireAnchor, companion_required_for_form_patch=true, 1 module):
+//!  1. `code:coverage_support/0`
+//!  2. `erlang:system_info(otp_release)`
+//!  3. `code:load_binary(rizer_companion, _, Bytes)`
+//!  4. `rizer_companion:version/0`
+//!  5. `rizer_companion:install_anchor/2`
+//!  6. `erlang:loaded/0`
+//!  7. `erlang:function_exported/3` (companion probe)
+//!  8. `code:get_object_code/1`
+//!  9. `rizer_companion:cover_instrument/3`
+//! 10. `rizer_companion:update_anchor/2`
 
 use std::time::Duration;
 
@@ -469,4 +477,343 @@ fn anchor_pid_stashed_flows_to_cleanup_on_end() {
     let last_mf = extract_mf(msgs.last().unwrap());
     assert_eq!(last_mf.0, "rizer_companion");
     assert_eq!(last_mf.1, "cleanup_anchor");
+}
+
+// ---------------------------------------------------------------------------
+// Form-patch lifecycle tests (B3)
+//
+// Uses `bool_ops.beam` from rizer-erl-rewrite/tests/fixtures/ as the module
+// fixture: compiled with +debug_info, has 3 functions (1 clause each) = 3
+// sites in Function mode.
+//
+// The mock scripts the entire RPC envelope; real `.beam` bytes are fed through
+// the instrument pipeline (no mocking of the Rust-side AST work).
+// ---------------------------------------------------------------------------
+
+/// `bool_ops.beam` compiled with +debug_info from the erl-rewrite fixture set.
+/// Module atom: `bool_ops`.  3 functions, 1 clause each = 3 sites in Function mode.
+static BOOL_OPS_BEAM: &[u8] =
+    include_bytes!("../../rizer-erl-rewrite/tests/fixtures/bool_ops.beam");
+
+/// Build the `code:get_object_code/1` reply: `{bool_ops, <<Beam>>, "/bool_ops.beam"}`.
+fn get_object_code_reply(module: &str, beam: &[u8]) -> Term {
+    Term::Tuple(vec![
+        atom_term(module),
+        Term::Binary(beam.to_vec()),
+        Term::Binary(format!("/tmp/{module}.beam").into_bytes()),
+    ])
+}
+
+/// Build `rizer_companion:cover_instrument/3` reply: `{ok, Module}`.
+fn cover_instrument_ok(module: &str) -> Term {
+    ok_reply(atom_term(module))
+}
+
+/// Build `rizer_companion:cover_read/2` reply: `{ok, [0; n]}`.
+///
+/// Provides 16 zero counts; `parse_count_list` takes only `num_sites` from
+/// the front, so any module with <= 16 sites works without knowing the exact
+/// count at reply-build time.
+fn cover_read_zeros() -> Term {
+    let zeros: Vec<Term> = (0..16).map(|_| Term::SmallInteger(0)).collect();
+    ok_reply(proper_list(zeros))
+}
+
+/// Build `rizer_companion:cover_uncover/2` reply: `ok`.
+fn cover_uncover_ok() -> Term {
+    atom_term("ok")
+}
+
+/// Build the NoAnchor FormPatch begin replies for one module (bool_ops):
+///  1. coverage_support -> false (FormPatch explicit, value doesn't matter)
+///  2. erlang:loaded -> [bool_ops]
+///  3. code:get_object_code -> {bool_ops, Beam, Path}
+///  4. rizer_companion:cover_instrument -> {ok, bool_ops}
+fn fp_no_anchor_begin_replies() -> Vec<Term> {
+    vec![
+        atom_term("false"),
+        proper_list(vec![atom_term("bool_ops")]),
+        get_object_code_reply("bool_ops", BOOL_OPS_BEAM),
+        cover_instrument_ok("bool_ops"),
+    ]
+}
+
+/// Build the RequireAnchor FormPatch begin replies for one module (bool_ops):
+///
+///  1. coverage_support -> false
+///  2. system_info(otp_release) -> "27"
+///  3. code:load_binary -> {module, rizer_companion}
+///  4. rizer_companion:version -> COMPANION_PROTOCOL_VSN
+///  5. rizer_companion:install_anchor -> {ok, AnchorPid}
+///  6. erlang:loaded -> [bool_ops]
+///  7. erlang:function_exported -> true (companion probe)
+///  8. code:get_object_code -> {bool_ops, Beam, Path}
+///  9. rizer_companion:cover_instrument -> {ok, bool_ops}
+/// 10. rizer_companion:update_anchor -> ok
+fn fp_require_anchor_begin_replies(anchor_pid: &Pid) -> Vec<Term> {
+    vec![
+        // 1. code:coverage_support -> false
+        atom_term("false"),
+        // 2. erlang:system_info(otp_release) -> "27"
+        charlist("27"),
+        // 3. code:load_binary -> {module, rizer_companion}
+        Term::Tuple(vec![atom_term("module"), atom_term("rizer_companion")]),
+        // 4. rizer_companion:version -> COMPANION_PROTOCOL_VSN
+        Term::SmallInteger(COMPANION_PROTOCOL_VSN as u8),
+        // 5. rizer_companion:install_anchor -> {ok, AnchorPid}
+        ok_reply(Term::Pid(anchor_pid.clone())),
+        // 6. erlang:loaded -> [bool_ops]
+        proper_list(vec![atom_term("bool_ops")]),
+        // 7. erlang:function_exported(rizer_companion, cover_instrument, 3) -> true
+        atom_term("true"),
+        // 8. code:get_object_code -> {bool_ops, Beam, Path}
+        get_object_code_reply("bool_ops", BOOL_OPS_BEAM),
+        // 9. rizer_companion:cover_instrument -> {ok, bool_ops}
+        cover_instrument_ok("bool_ops"),
+        // 10. rizer_companion:update_anchor -> ok
+        atom_term("ok"),
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// B3-1: FormPatch NoAnchor begin sends correct RPC sequence
+// ---------------------------------------------------------------------------
+
+#[test]
+fn fp_begin_no_anchor_sends_get_object_code_then_cover_instrument() {
+    let replies = fp_no_anchor_begin_replies();
+
+    let (adapter, sent) = MockAdapter::new(replies);
+    let mut rpc = mock_rpc();
+    let mut adapter = adapter;
+
+    let config = CoverConfig {
+        path: CoverPath::FormPatch,
+        mode: CoverageMode::Function,
+        anchor_policy: AnchorPolicy::NoAnchor,
+        module_filter: ModuleFilter::Include(vec![a("bool_ops")]),
+        companion_required_for_form_patch: false,
+    };
+
+    let session =
+        CoverSession::begin(&mut rpc, &mut adapter, config, TIMEOUT).expect("begin should succeed");
+
+    let msgs = sent.borrow();
+    // 1 coverage_support + 1 loaded + 1 get_object_code + 1 cover_instrument = 4
+    assert_eq!(msgs.len(), 4, "expected 4 RPCs, got {}", msgs.len());
+
+    let (m0, f0) = extract_mf(&msgs[0]);
+    assert_eq!(m0, "code");
+    assert_eq!(f0, "coverage_support");
+
+    let (m1, f1) = extract_mf(&msgs[1]);
+    assert_eq!(m1, "erlang");
+    assert_eq!(f1, "loaded");
+
+    let (m2, f2) = extract_mf(&msgs[2]);
+    assert_eq!(m2, "code");
+    assert_eq!(f2, "get_object_code");
+
+    let (m3, f3) = extract_mf(&msgs[3]);
+    assert_eq!(m3, "rizer_companion");
+    assert_eq!(f3, "cover_instrument");
+
+    assert!(matches!(session.path(), CoverPath::FormPatch));
+}
+
+// ---------------------------------------------------------------------------
+// B3-2: FormPatch RequireAnchor begin includes companion probe
+// ---------------------------------------------------------------------------
+
+#[test]
+fn fp_begin_require_anchor_sends_probe_then_get_object_code() {
+    let pid = make_pid();
+    let replies = fp_require_anchor_begin_replies(&pid);
+
+    let (adapter, sent) = MockAdapter::new(replies);
+    let mut rpc = mock_rpc();
+    let mut adapter = adapter;
+
+    let config = CoverConfig {
+        path: CoverPath::FormPatch,
+        mode: CoverageMode::Function,
+        anchor_policy: AnchorPolicy::RequireAnchor,
+        module_filter: ModuleFilter::Include(vec![a("bool_ops")]),
+        companion_required_for_form_patch: true,
+    };
+
+    let session =
+        CoverSession::begin(&mut rpc, &mut adapter, config, TIMEOUT).expect("begin should succeed");
+
+    let msgs = sent.borrow();
+    // 1 coverage_support + 4 anchor + 1 loaded + 1 function_exported + 1 get_object_code
+    // + 1 cover_instrument + 1 update_anchor = 10
+    assert_eq!(msgs.len(), 10, "expected 10 RPCs, got {}", msgs.len());
+
+    // msg[6] = function_exported (companion probe)
+    let (m6, f6) = extract_mf(&msgs[6]);
+    assert_eq!(m6, "erlang");
+    assert_eq!(f6, "function_exported");
+
+    // msg[7] = get_object_code
+    let (m7, f7) = extract_mf(&msgs[7]);
+    assert_eq!(m7, "code");
+    assert_eq!(f7, "get_object_code");
+
+    // msg[8] = cover_instrument
+    let (m8, f8) = extract_mf(&msgs[8]);
+    assert_eq!(m8, "rizer_companion");
+    assert_eq!(f8, "cover_instrument");
+
+    // msg[9] = update_anchor
+    let (m9, f9) = extract_mf(&msgs[9]);
+    assert_eq!(m9, "rizer_companion");
+    assert_eq!(f9, "update_anchor");
+
+    assert!(matches!(session.path(), CoverPath::FormPatch));
+}
+
+// ---------------------------------------------------------------------------
+// B3-3: FormPatch snapshot sends cover_read
+// ---------------------------------------------------------------------------
+
+#[test]
+fn fp_snapshot_sends_cover_read_per_module() {
+    let mut replies = fp_no_anchor_begin_replies();
+    replies.push(cover_read_zeros());
+
+    let (adapter, sent) = MockAdapter::new(replies);
+    let mut rpc = mock_rpc();
+    let mut adapter = adapter;
+
+    let config = CoverConfig {
+        path: CoverPath::FormPatch,
+        mode: CoverageMode::Function,
+        anchor_policy: AnchorPolicy::NoAnchor,
+        module_filter: ModuleFilter::Include(vec![a("bool_ops")]),
+        companion_required_for_form_patch: false,
+    };
+
+    let mut session = CoverSession::begin(&mut rpc, &mut adapter, config, TIMEOUT).expect("begin");
+    let snap = session.snapshot(TIMEOUT).expect("snapshot");
+
+    let msgs = sent.borrow();
+    // 4 begin + 1 cover_read
+    assert_eq!(msgs.len(), 5, "expected 5 RPCs, got {}", msgs.len());
+
+    let (ms, fs) = extract_mf(&msgs[4]);
+    assert_eq!(ms, "rizer_companion");
+    assert_eq!(fs, "cover_read");
+
+    assert_eq!(snap.modules.len(), 1);
+    assert_eq!(snap.modules[0].module.as_str(), "bool_ops");
+    assert!(matches!(snap.path_used, CoverPath::FormPatch));
+}
+
+// ---------------------------------------------------------------------------
+// B3-4: FormPatch reset sends cover_instrument (re-instrument = zero counters)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn fp_reset_sends_cover_instrument_per_module() {
+    let mut replies = fp_no_anchor_begin_replies();
+    replies.push(cover_instrument_ok("bool_ops")); // reset re-instruments
+
+    let (adapter, sent) = MockAdapter::new(replies);
+    let mut rpc = mock_rpc();
+    let mut adapter = adapter;
+
+    let config = CoverConfig {
+        path: CoverPath::FormPatch,
+        mode: CoverageMode::Function,
+        anchor_policy: AnchorPolicy::NoAnchor,
+        module_filter: ModuleFilter::Include(vec![a("bool_ops")]),
+        companion_required_for_form_patch: false,
+    };
+
+    let mut session = CoverSession::begin(&mut rpc, &mut adapter, config, TIMEOUT).expect("begin");
+    session.reset(TIMEOUT).expect("reset");
+
+    let msgs = sent.borrow();
+    // 4 begin + 1 cover_instrument (reset)
+    assert_eq!(msgs.len(), 5, "expected 5 RPCs, got {}", msgs.len());
+
+    let (mr, fr) = extract_mf(&msgs[4]);
+    assert_eq!(mr, "rizer_companion");
+    assert_eq!(fr, "cover_instrument");
+}
+
+// ---------------------------------------------------------------------------
+// B3-5: FormPatch end sends cover_read then cover_uncover
+// ---------------------------------------------------------------------------
+
+#[test]
+fn fp_end_sends_cover_read_then_cover_uncover() {
+    let mut replies = fp_no_anchor_begin_replies();
+    replies.push(cover_read_zeros()); // end snapshot
+    replies.push(cover_uncover_ok()); // end uncover
+
+    let (adapter, sent) = MockAdapter::new(replies);
+    let mut rpc = mock_rpc();
+    let mut adapter = adapter;
+
+    let config = CoverConfig {
+        path: CoverPath::FormPatch,
+        mode: CoverageMode::Function,
+        anchor_policy: AnchorPolicy::NoAnchor,
+        module_filter: ModuleFilter::Include(vec![a("bool_ops")]),
+        companion_required_for_form_patch: false,
+    };
+
+    let session = CoverSession::begin(&mut rpc, &mut adapter, config, TIMEOUT).expect("begin");
+    let _snap = session.end(TIMEOUT).expect("end");
+
+    let msgs = sent.borrow();
+    // 4 begin + 1 cover_read + 1 cover_uncover
+    assert_eq!(msgs.len(), 6, "expected 6 RPCs, got {}", msgs.len());
+
+    let (m4, f4) = extract_mf(&msgs[4]);
+    assert_eq!(m4, "rizer_companion");
+    assert_eq!(f4, "cover_read");
+
+    let (m5, f5) = extract_mf(&msgs[5]);
+    assert_eq!(m5, "rizer_companion");
+    assert_eq!(f5, "cover_uncover");
+}
+
+// ---------------------------------------------------------------------------
+// B3-6: FormPatch drop without end fires best-effort cover_uncover
+// ---------------------------------------------------------------------------
+
+#[test]
+fn fp_drop_without_end_fires_cover_uncover() {
+    let replies = fp_no_anchor_begin_replies();
+
+    let (adapter, sent) = MockAdapter::new(replies);
+    let mut rpc = mock_rpc();
+    let mut adapter = adapter;
+
+    let config = CoverConfig {
+        path: CoverPath::FormPatch,
+        mode: CoverageMode::Function,
+        anchor_policy: AnchorPolicy::NoAnchor,
+        module_filter: ModuleFilter::Include(vec![a("bool_ops")]),
+        companion_required_for_form_patch: false,
+    };
+
+    {
+        let _session = CoverSession::begin(&mut rpc, &mut adapter, config, TIMEOUT).expect("begin");
+        // Drop fires here without calling end().
+    }
+
+    let msgs = sent.borrow();
+    // 4 begin + 1 cover_uncover from Drop (fire-and-forget)
+    assert!(
+        msgs.len() >= 5,
+        "expected at least 5 RPCs (4 begin + 1 drop cover_uncover), got {}",
+        msgs.len()
+    );
+    let (mlast, flast) = extract_mf(&msgs[4]);
+    assert_eq!(mlast, "rizer_companion");
+    assert_eq!(flast, "cover_uncover");
 }

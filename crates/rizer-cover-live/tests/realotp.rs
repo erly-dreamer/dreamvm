@@ -454,6 +454,80 @@ fn native_line_mode_snapshot_has_line_hits() {
 }
 
 // ---------------------------------------------------------------------------
+// Scenario 4: LineCounters mode (integer call_count per line)
+// ---------------------------------------------------------------------------
+
+/// LineCounters mode: setup (compiled with line_coverage) -> begin -> reload ->
+/// drive 3 -> snapshot: at least one LineCoverage has call_count > 0.
+#[test]
+fn native_line_counters_mode_snapshot_has_call_counts() {
+    if !epmd_available() || !erl_available() {
+        return;
+    }
+    let tmpdir = "/tmp/rizer_cov_lc1";
+    if prepare_covworker(tmpdir).is_err() {
+        return;
+    }
+    let result: Result<(), String> = try_with_retry(
+        3,
+        Duration::from_secs(2),
+        |_e: &String| true,
+        || {
+            let fixture = match start_cover_node("coverlive_lc1", tmpdir) {
+                Some(f) => f,
+                None => return Ok(()),
+            };
+
+            let (mut sess_conn, sess_lc) = connect(&fixture, "coverlive_lc1_sess")?;
+            let mut sess_rpc = Rpc::new(sess_lc, false);
+
+            let (mut aux_conn, aux_lc) = connect(&fixture, "coverlive_lc1_aux")?;
+            let mut aux_rpc = Rpc::new(aux_lc, false);
+
+            let config = CoverConfig {
+                path: CoverPath::Native,
+                mode: CoverageMode::LineCounters,
+                anchor_policy: AnchorPolicy::NoAnchor,
+                module_filter: ModuleFilter::Include(vec![a("covworker")]),
+                companion_required_for_form_patch: true,
+            };
+
+            let mut session = CoverSession::begin(&mut sess_rpc, &mut sess_conn, config, TIMEOUT)
+                .map_err(|e| format!("begin: {e:?}"))?;
+
+            reload_covworker(&mut aux_rpc, &mut aux_conn)?;
+            drive_covworker(&mut aux_rpc, &mut aux_conn, 3)?;
+
+            let snap = session
+                .snapshot(TIMEOUT)
+                .map_err(|e| format!("snapshot: {e:?}"))?;
+            let cov_mod = snap
+                .modules
+                .iter()
+                .find(|m| m.module.as_str() == "covworker")
+                .ok_or("covworker not in snapshot")?;
+
+            // LineCounters: at least one LineCoverage entry must have call_count > 0.
+            let has_nonzero_count = cov_mod.functions.iter().any(|fc| {
+                fc.line_coverage
+                    .iter()
+                    .any(|lc| lc.call_count.is_some_and(|k| k > 0))
+            });
+            if !has_nonzero_count {
+                return Err(format!(
+                    "expected at least one line with call_count > 0 after 3 calls; \
+                     cov_mod: {cov_mod:?}"
+                ));
+            }
+
+            session.end(TIMEOUT).map_err(|e| format!("end: {e:?}"))?;
+            Ok(())
+        },
+    );
+    result.expect("all retry attempts failed");
+}
+
+// ---------------------------------------------------------------------------
 // Form-patch scenarios
 //
 // Form-patch works on already-loaded modules: `begin` with CoverPath::FormPatch
