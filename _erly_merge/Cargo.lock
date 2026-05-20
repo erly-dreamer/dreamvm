@@ -1596,6 +1596,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "rizer-elixir-spec"
+version = "0.0.0"
+dependencies = [
+ "rizer-beam-format",
+ "rizer-elixir-dbgi",
+ "rizer-erl-ast",
+ "rizer-etf",
+ "rizer-spec",
+ "rizer-symbols",
+ "serde",
+ "thiserror",
+ "toml 0.8.23",
+]
+
+[[package]]
 name = "rizer-epmd"
 version = "0.0.0"
 dependencies = [

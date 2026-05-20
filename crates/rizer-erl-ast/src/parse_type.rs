@@ -448,26 +448,45 @@ fn parse_type_range(term: Term) -> Result<TypeExpr, ParseError> {
 // ---------------------------------------------------------------------------
 
 fn parse_type_binary(term: Term) -> Result<TypeExpr, ParseError> {
+    // Two shapes share the `{type, ANNO, binary, Args}` wire form:
+    //
+    // 1. `binary()` the built-in type (any binary): `Args = []`.
+    //    Both OTP and the Elixir compiler emit this for the `binary()`
+    //    built-in type. Decoded as `TypeExpr::Call { name: "binary", args: [] }`.
+    //
+    // 2. Bit-string type `<<_:M, _:_*N>>`: `Args = [BaseSize, Unit]`.
+    //    Decoded as `TypeExpr::Binary { base_size, unit }`.
     let mut elems = expect_tuple_arity(term, 4, "binary")?;
     elems.remove(0); // tag
     let anno = decode_anno(elems.remove(0))?;
-    elems.remove(0); // "binary" atom
+    let name_atom = expect_atom(elems.remove(0))?; // "binary"
     let args = expect_list_proper(elems.remove(0))?;
-    if args.len() != 2 {
-        return Err(ParseError::WrongArity {
+    match args.len() {
+        0 => {
+            // binary() built-in: treat as a zero-arg built-in type call.
+            Ok(TypeExpr::Call {
+                module: None,
+                name: name_atom,
+                args: Vec::new(),
+                anno,
+            })
+        }
+        2 => {
+            let mut it = args.into_iter();
+            let base_size = Box::new(parse_type_expr(it.next().unwrap())?);
+            let unit = Box::new(parse_type_expr(it.next().unwrap())?);
+            Ok(TypeExpr::Binary {
+                base_size,
+                unit,
+                anno,
+            })
+        }
+        n => Err(ParseError::WrongArity {
             expected: 2,
-            got: args.len(),
+            got: n,
             form: "binary",
-        });
+        }),
     }
-    let mut it = args.into_iter();
-    let base_size = Box::new(parse_type_expr(it.next().unwrap())?);
-    let unit = Box::new(parse_type_expr(it.next().unwrap())?);
-    Ok(TypeExpr::Binary {
-        base_size,
-        unit,
-        anno,
-    })
 }
 
 // ---------------------------------------------------------------------------

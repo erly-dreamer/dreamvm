@@ -1,0 +1,913 @@
+//! Core adapter: `rizer-elixir-dbgi` -> `rizer_spec::SpecDb`.
+//!
+//! Every type expression routes through `rizer-erl-ast`'s existing
+//! parser (`parse_function_type` / `parse_type_expr`). No typespec
+//! grammar is implemented here.
+//!
+//! ## Wire shapes (empirically confirmed)
+//!
+//! From `rizer-elixir-dbgi`:
+//!
+//! - `Spec.spec` = the `Exprs` list from `{{Name,Arity}, Exprs}`:
+//!   a proper list of `{type,ANNO,fun|bounded_fun,...}` terms, each
+//!   consumed by `parse_function_type`.
+//! - `TypeDef.definition` = the body expression from `{Name,Body,[Vars]}`:
+//!   a single `{type|var|...,ANNO,...}` term, consumed by `parse_type_expr`.
+//! - `Callback.spec` = same shape as `Spec.spec` (Exprs list).
+//!
+//! `TypeDef` does not preserve the type-variable declaration list; params
+//! are reconstructed by collecting `{var,...}` occurrences in the body in
+//! first-appearance order (see [`collect_body_vars`]).
+
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+
+use rizer_elixir_dbgi::{
+    Callback as DbgiCallback, ElixirDbgi, Spec as DbgiSpec, TypeDef, TypeVisibility,
+};
+use rizer_erl_ast::{Anno, FunctionType, TypeExpr, parse_function_type, parse_type_expr};
+use rizer_etf::{Term, TermDescription, describe_term};
+use rizer_spec::{Callback as SpecCallback, Spec as SpecSpec, SpecDb, TypeDecl, TypeDeclKind};
+use rizer_symbols::{Atom, FunctionRef, ModuleRef, TypeRef};
+
+use crate::error::ElixirSpecError;
+
+/// Parse an `ElixirDbgi` value into a typed `SpecDb`.
+///
+/// Walks `dbgi.specs`, `dbgi.types`, and `dbgi.callbacks`; parses each
+/// raw `Term` body via `rizer-erl-ast`; and assembles a
+/// `rizer_spec::SpecDb` keyed by `FunctionRef` / `TypeRef` against the
+/// Elixir module's `ModuleRef` (derived from `dbgi.module`).
+///
+/// Returns `Err(ElixirSpecError)` on any parse failure or unexpected
+/// shape. Never fabricates `any()`/`nil` for unrecognised forms.
+///
+/// # Deferred
+///
+/// `SpecDb::optional_callbacks` is empty until `rizer-elixir-dbgi`
+/// surfaces the `:optional_callbacks` attribute. See the crate-level
+/// docs and `docs/crates/rizer-elixir-spec.md`.
+pub fn parse(dbgi: &ElixirDbgi) -> Result<SpecDb, ElixirSpecError> {
+    let module = ModuleRef::from_atom(&dbgi.module);
+
+    let mut specs: BTreeMap<FunctionRef, SpecSpec> = BTreeMap::new();
+    let mut types: BTreeMap<TypeRef, TypeDecl> = BTreeMap::new();
+    let mut callbacks: BTreeMap<FunctionRef, SpecCallback> = BTreeMap::new();
+    let mut exported_types: BTreeSet<TypeRef> = BTreeSet::new();
+
+    for spec in &dbgi.specs {
+        let (fref, spec_entry) = parse_spec(spec, &module)?;
+        specs.insert(fref, spec_entry);
+    }
+
+    for type_def in &dbgi.types {
+        let (type_ref, decl, is_exported) = parse_type_def(type_def, &module)?;
+        if is_exported {
+            exported_types.insert(type_ref.clone());
+        }
+        types.insert(type_ref, decl);
+    }
+
+    for callback in &dbgi.callbacks {
+        let (fref, cb_entry) = parse_callback(callback, &module)?;
+        callbacks.insert(fref, cb_entry);
+    }
+
+    Ok(SpecDb {
+        module,
+        specs,
+        types,
+        callbacks,
+        // Deferred: rizer-elixir-dbgi does not yet surface the
+        // :optional_callbacks attribute. Lands when dbgi adds it.
+        optional_callbacks: BTreeSet::new(),
+        exported_types,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Per-kind helpers
+// ---------------------------------------------------------------------------
+
+/// Parse a single `dbgi::Spec` entry into a `(FunctionRef, rizer_spec::Spec)`.
+///
+/// `Spec.spec` is the `Exprs` list from `{{Name,Arity}, Exprs}` -- a proper
+/// Erlang list of `{type,ANNO,fun|bounded_fun,...}` terms. Each element is
+/// fed to `parse_function_type` in order.
+fn parse_spec(
+    spec: &DbgiSpec,
+    module: &ModuleRef,
+) -> Result<(FunctionRef, SpecSpec), ElixirSpecError> {
+    let anno = Anno::new(spec.line);
+    let clauses = parse_ft_list(&spec.spec, "spec")?;
+    if clauses.is_empty() {
+        return Err(ElixirSpecError::UnexpectedShape {
+            reason: "spec Exprs list is empty",
+            payload: describe_term(&spec.spec),
+        });
+    }
+    let arity = u8_arity(spec.arity, "spec")?;
+    let fref = FunctionRef::new(module.clone(), spec.name.clone(), arity);
+    let entry = SpecSpec {
+        function: fref.clone(),
+        clauses,
+        anno,
+    };
+    Ok((fref, entry))
+}
+
+/// Parse a single `dbgi::TypeDef` entry.
+///
+/// `TypeDef.definition` is the body `TypeExpr` term (middle element of
+/// `{Name, Body, [Vars]}`). Feed it directly to `parse_type_expr`.
+///
+/// Returns `(TypeRef, TypeDecl, is_exported)`.
+fn parse_type_def(
+    td: &TypeDef,
+    module: &ModuleRef,
+) -> Result<(TypeRef, TypeDecl, bool), ElixirSpecError> {
+    let anno = Anno::new(td.line);
+    let body =
+        parse_type_expr(td.definition.clone()).map_err(|e| ElixirSpecError::ParseFailed {
+            kind: visibility_kind_str(td.visibility),
+            source: e,
+        })?;
+
+    // Reconstruct type-parameter names from the body. rizer-elixir-dbgi
+    // does not preserve the declaration-order var list; we walk the body
+    // and collect first-appearance Var names as params. This matches the
+    // Erlang path for the common case; declaration-order divergence is
+    // documented in the crate-level deferred note.
+    let params = collect_body_vars(&body);
+
+    let kind = match td.visibility {
+        TypeVisibility::Type => TypeDeclKind::Type,
+        TypeVisibility::Typep => TypeDeclKind::Type, // typep uses Kind::Type; exported_types controls visibility
+        TypeVisibility::Opaque => TypeDeclKind::Opaque,
+    };
+
+    let arity = u8_arity(td.arity, "type")?;
+    let type_ref = TypeRef::new(module.clone(), td.name.clone(), arity);
+    let decl = TypeDecl {
+        kind,
+        type_ref: type_ref.clone(),
+        params,
+        body,
+        anno,
+    };
+    let is_exported = matches!(td.visibility, TypeVisibility::Type | TypeVisibility::Opaque);
+    Ok((type_ref, decl, is_exported))
+}
+
+/// Parse a single `dbgi::Callback` entry into a `(FunctionRef, rizer_spec::Callback)`.
+///
+/// `Callback.spec` has the same shape as `Spec.spec` (an `Exprs` list).
+/// The `is_macro` flag from dbgi is preserved in the `FunctionRef` name
+/// verbatim (MACRO- prefix + incremented arity); callers that want the
+/// logical form strip the prefix themselves.
+fn parse_callback(
+    cb: &DbgiCallback,
+    module: &ModuleRef,
+) -> Result<(FunctionRef, SpecCallback), ElixirSpecError> {
+    let anno = Anno::new(cb.line);
+    let kind_str: &'static str = if cb.is_macro {
+        "macrocallback"
+    } else {
+        "callback"
+    };
+    let clauses = parse_ft_list(&cb.spec, kind_str)?;
+    if clauses.is_empty() {
+        return Err(ElixirSpecError::UnexpectedShape {
+            reason: "callback Exprs list is empty",
+            payload: describe_term(&cb.spec),
+        });
+    }
+    let arity = u8_arity(cb.arity, "callback")?;
+    let fref = FunctionRef::new(module.clone(), cb.name.clone(), arity);
+    let entry = SpecCallback {
+        function: fref.clone(),
+        clauses,
+        anno,
+    };
+    Ok((fref, entry))
+}
+
+// ---------------------------------------------------------------------------
+// Shared term-level helpers
+// ---------------------------------------------------------------------------
+
+/// Parse a proper `[FunctionType, ...]` list term, returning the
+/// `Vec<FunctionType>`. Each element is fed to `parse_function_type`.
+///
+/// `kind` is the declaration kind string used in `ElixirSpecError::ParseFailed`.
+fn parse_ft_list(term: &Term, kind: &'static str) -> Result<Vec<FunctionType>, ElixirSpecError> {
+    let elements = match term {
+        Term::List { elements, tail } => {
+            if !matches!(tail.as_ref(), Term::Nil) {
+                return Err(ElixirSpecError::UnexpectedShape {
+                    reason: "Exprs is an improper list",
+                    payload: describe_term(term),
+                });
+            }
+            elements.as_slice()
+        }
+        Term::Nil => {
+            // Empty list -- treat as zero clauses; callers check for empty.
+            return Ok(Vec::new());
+        }
+        other => {
+            return Err(ElixirSpecError::UnexpectedShape {
+                reason: "Exprs is not a list",
+                payload: describe_term(other),
+            });
+        }
+    };
+
+    let mut clauses = Vec::with_capacity(elements.len());
+    for elem in elements {
+        let ft = parse_function_type(elem.clone())
+            .map_err(|e| ElixirSpecError::ParseFailed { kind, source: e })?;
+        clauses.push(ft);
+    }
+    Ok(clauses)
+}
+
+/// Map a `TypeVisibility` to the static kind string for error messages.
+fn visibility_kind_str(v: TypeVisibility) -> &'static str {
+    match v {
+        TypeVisibility::Type => "type",
+        TypeVisibility::Typep => "typep",
+        TypeVisibility::Opaque => "opaque",
+    }
+}
+
+/// Convert a u32 arity to u8, failing with `UnexpectedShape` if it overflows.
+///
+/// OTP's documented arity bound is 255; a u32 value exceeding that is a
+/// malformed form, not a normal input.
+fn u8_arity(arity: u32, kind: &'static str) -> Result<u8, ElixirSpecError> {
+    u8::try_from(arity).map_err(|_| ElixirSpecError::UnexpectedShape {
+        reason: kind,
+        payload: TermDescription::Integer(i64::from(arity)),
+    })
+}
+
+/// Collect type-variable names from a `TypeExpr` body in first-appearance
+/// order. Used to populate `TypeDecl::params` when `rizer-elixir-dbgi`
+/// does not preserve the original declaration-order var list.
+///
+/// Walks the body recursively; each `TypeExpr::Var` name is added to the
+/// output if not yet seen.
+fn collect_body_vars(expr: &TypeExpr) -> Vec<Atom> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out: Vec<Atom> = Vec::new();
+    collect_vars_inner(expr, &mut seen, &mut out);
+    out
+}
+
+fn collect_vars_inner(expr: &TypeExpr, seen: &mut HashSet<String>, out: &mut Vec<Atom>) {
+    match expr {
+        TypeExpr::Var { name, .. } => {
+            if seen.insert(name.as_str().to_owned()) {
+                out.push(name.clone());
+            }
+        }
+        TypeExpr::Atom { .. }
+        | TypeExpr::Integer { .. }
+        | TypeExpr::Char { .. }
+        | TypeExpr::BigInteger { .. } => {}
+        TypeExpr::Range { low, high, .. } => {
+            collect_vars_inner(low, seen, out);
+            collect_vars_inner(high, seen, out);
+        }
+        TypeExpr::Binary {
+            base_size, unit, ..
+        } => {
+            collect_vars_inner(base_size, seen, out);
+            collect_vars_inner(unit, seen, out);
+        }
+        TypeExpr::Union { variants, .. } => {
+            for v in variants {
+                collect_vars_inner(v, seen, out);
+            }
+        }
+        TypeExpr::Annotated { body, .. } => {
+            collect_vars_inner(body, seen, out);
+        }
+        TypeExpr::Tuple { elements, .. } => {
+            for e in elements {
+                collect_vars_inner(e, seen, out);
+            }
+        }
+        TypeExpr::Map { entries, .. } => {
+            for entry in entries {
+                collect_vars_inner(&entry.key, seen, out);
+                collect_vars_inner(&entry.value, seen, out);
+            }
+        }
+        TypeExpr::Record {
+            field_overrides, ..
+        } => {
+            for entry in field_overrides {
+                collect_vars_inner(&entry.key, seen, out);
+                collect_vars_inner(&entry.value, seen, out);
+            }
+        }
+        TypeExpr::List { element, .. } => {
+            collect_vars_inner(element, seen, out);
+        }
+        TypeExpr::Call { args, .. } => {
+            for a in args {
+                collect_vars_inner(a, seen, out);
+            }
+        }
+        TypeExpr::Fun { spec, .. } => {
+            use rizer_erl_ast::FunctionTypeShape;
+            match spec {
+                FunctionTypeShape::Any => {}
+                FunctionTypeShape::AnyArity { result } => {
+                    collect_vars_inner(result, seen, out);
+                }
+                FunctionTypeShape::Fixed { args, result } => {
+                    for a in args {
+                        collect_vars_inner(a, seen, out);
+                    }
+                    collect_vars_inner(result, seen, out);
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use rizer_etf::Term;
+    use rizer_symbols::Atom;
+
+    use super::*;
+
+    // Helper: build the Atom from &str.
+    fn atom(s: &str) -> Atom {
+        s.parse().expect("valid atom")
+    }
+
+    fn anno_int(line: u8) -> Term {
+        Term::SmallInteger(line)
+    }
+
+    // {type, Anno, integer, []}
+    fn term_integer_type(anno: Term) -> Term {
+        Term::Tuple(vec![
+            Term::Atom(atom("type")),
+            anno,
+            Term::Atom(atom("integer")),
+            Term::Nil,
+        ])
+    }
+
+    // {type, Anno, atom, []}
+    fn term_atom_type(anno: Term) -> Term {
+        Term::Tuple(vec![
+            Term::Atom(atom("type")),
+            anno,
+            Term::Atom(atom("atom")),
+            Term::Nil,
+        ])
+    }
+
+    // {var, Anno, Name}
+    fn term_var(anno: Term, name: &str) -> Term {
+        Term::Tuple(vec![Term::Atom(atom("var")), anno, Term::Atom(atom(name))])
+    }
+
+    // {type, Anno, boolean, []}
+    fn term_boolean_type(anno: Term) -> Term {
+        Term::Tuple(vec![
+            Term::Atom(atom("type")),
+            anno,
+            Term::Atom(atom("boolean")),
+            Term::Nil,
+        ])
+    }
+
+    // {type, Anno, product, [Args...]}
+    fn term_product(anno: Term, args: Vec<Term>) -> Term {
+        Term::Tuple(vec![
+            Term::Atom(atom("type")),
+            anno,
+            Term::Atom(atom("product")),
+            Term::List {
+                elements: args,
+                tail: Box::new(Term::Nil),
+            },
+        ])
+    }
+
+    // {type, Anno, 'fun', [Product, Result]}
+    fn term_fun_type(anno: Term, args: Vec<Term>, result: Term) -> Term {
+        Term::Tuple(vec![
+            Term::Atom(atom("type")),
+            anno.clone(),
+            Term::Atom(atom("fun")),
+            Term::List {
+                elements: vec![term_product(anno, args), result],
+                tail: Box::new(Term::Nil),
+            },
+        ])
+    }
+
+    // Build a proper list Term from a Vec<Term>.
+    fn proper_list(items: Vec<Term>) -> Term {
+        if items.is_empty() {
+            Term::Nil
+        } else {
+            Term::List {
+                elements: items,
+                tail: Box::new(Term::Nil),
+            }
+        }
+    }
+
+    // {type, Anno, binary, []}
+    fn term_binary_type(anno: Term) -> Term {
+        Term::Tuple(vec![
+            Term::Atom(atom("type")),
+            anno,
+            Term::Atom(atom("binary")),
+            Term::Nil,
+        ])
+    }
+
+    // {type, Anno, term, []}
+    fn term_term_type(anno: Term) -> Term {
+        Term::Tuple(vec![
+            Term::Atom(atom("type")),
+            anno,
+            Term::Atom(atom("term")),
+            Term::Nil,
+        ])
+    }
+
+    // {type, Anno, tuple, [Elements...]}
+    fn term_tuple_type(anno: Term, elements: Vec<Term>) -> Term {
+        Term::Tuple(vec![
+            Term::Atom(atom("type")),
+            anno,
+            Term::Atom(atom("tuple")),
+            proper_list(elements),
+        ])
+    }
+
+    // {remote_type, Anno, [{atom,Anno,Mod}, {atom,Anno,Name}, [Args...]]}
+    // The module and name components are {atom, ANNO, value} tuples, NOT bare atoms.
+    fn term_remote_type(anno: Term, module: &str, name: &str, args: Vec<Term>) -> Term {
+        let a = anno.clone();
+        Term::Tuple(vec![
+            Term::Atom(atom("remote_type")),
+            anno.clone(),
+            proper_list(vec![
+                Term::Tuple(vec![
+                    Term::Atom(atom("atom")),
+                    a.clone(),
+                    Term::Atom(atom(module)),
+                ]),
+                Term::Tuple(vec![
+                    Term::Atom(atom("atom")),
+                    a.clone(),
+                    Term::Atom(atom(name)),
+                ]),
+                proper_list(args),
+            ]),
+        ])
+    }
+
+    // {user_type, Anno, Name, [Args...]}
+    fn term_user_type(anno: Term, name: &str, args: Vec<Term>) -> Term {
+        Term::Tuple(vec![
+            Term::Atom(atom("user_type")),
+            anno,
+            Term::Atom(atom(name)),
+            proper_list(args),
+        ])
+    }
+
+    // Build a dbgi Spec from a function name, arity, and Exprs list Term.
+    fn dbgi_spec(name: &str, arity: u32, exprs: Term) -> rizer_elixir_dbgi::Spec {
+        rizer_elixir_dbgi::Spec {
+            name: atom(name),
+            arity,
+            spec: exprs,
+            line: 1,
+        }
+    }
+
+    // Build a dbgi TypeDef from name, arity, visibility, and body Term.
+    fn dbgi_typedef(name: &str, arity: u32, vis: TypeVisibility, body: Term) -> TypeDef {
+        TypeDef {
+            name: atom(name),
+            arity,
+            visibility: vis,
+            definition: body,
+            line: 1,
+        }
+    }
+
+    // Build a dbgi Callback from name, arity, is_macro, and Exprs list Term.
+    fn dbgi_callback(
+        name: &str,
+        arity: u32,
+        is_macro: bool,
+        exprs: Term,
+    ) -> rizer_elixir_dbgi::Callback {
+        rizer_elixir_dbgi::Callback {
+            name: atom(name),
+            arity,
+            spec: exprs,
+            is_macro,
+            line: 1,
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Per-kind parse tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn parse_spec_simple() {
+        // @spec my_fun(integer()) :: atom()
+        // Exprs = [{type, 1, 'fun', [{type, 1, product, [{type, 1, integer, []}]}, {type, 1, atom, []}]}]
+        let fun_term = term_fun_type(
+            anno_int(1),
+            vec![term_integer_type(anno_int(1))],
+            term_atom_type(anno_int(1)),
+        );
+        let exprs = proper_list(vec![fun_term]);
+        let spec = dbgi_spec("my_fun", 1, exprs);
+
+        let module = ModuleRef::from_atom(&atom("Elixir.MyMod"));
+        let (fref, entry) = parse_spec(&spec, &module).expect("parse_spec must succeed");
+
+        assert_eq!(fref.name().as_str(), "my_fun");
+        assert_eq!(fref.arity(), 1);
+        assert_eq!(entry.clauses.len(), 1);
+        // One arg type, one result type.
+        let clause = &entry.clauses[0];
+        assert_eq!(clause.args.len(), 1);
+    }
+
+    #[test]
+    fn parse_type_public() {
+        // @type my_type :: integer()
+        let body = term_integer_type(anno_int(2));
+        let td = dbgi_typedef("my_type", 0, TypeVisibility::Type, body);
+
+        let module = ModuleRef::from_atom(&atom("Elixir.MyMod"));
+        let (type_ref, decl, is_exported) =
+            parse_type_def(&td, &module).expect("parse_type_def must succeed");
+
+        assert_eq!(type_ref.name().as_str(), "my_type");
+        assert_eq!(type_ref.arity(), 0);
+        assert!(is_exported, "@type should be exported");
+        assert_eq!(decl.kind, TypeDeclKind::Type);
+        assert!(decl.params.is_empty());
+    }
+
+    #[test]
+    fn parse_type_private() {
+        // @typep priv_type :: atom()
+        let body = term_atom_type(anno_int(3));
+        let td = dbgi_typedef("priv_type", 0, TypeVisibility::Typep, body);
+
+        let module = ModuleRef::from_atom(&atom("Elixir.MyMod"));
+        let (_, decl, is_exported) =
+            parse_type_def(&td, &module).expect("parse_type_def must succeed");
+
+        assert!(!is_exported, "@typep should NOT be exported");
+        assert_eq!(decl.kind, TypeDeclKind::Type);
+    }
+
+    #[test]
+    fn parse_type_opaque() {
+        // @opaque token :: binary()
+        let body = term_binary_type(anno_int(4));
+        let td = dbgi_typedef("token", 0, TypeVisibility::Opaque, body);
+
+        let module = ModuleRef::from_atom(&atom("Elixir.MyMod"));
+        let (_, decl, is_exported) =
+            parse_type_def(&td, &module).expect("parse_type_def must succeed");
+
+        assert!(is_exported, "@opaque should be exported");
+        assert_eq!(decl.kind, TypeDeclKind::Opaque);
+    }
+
+    #[test]
+    fn parse_type_with_param() {
+        // @type wrapper(a) :: {a, integer()}
+        // body = {type, 0, tuple, [{var, _, a}, {type, _, integer, []}]}
+        let a = anno_int(2);
+        let body = term_tuple_type(
+            anno_int(2),
+            vec![term_var(a.clone(), "a"), term_integer_type(a)],
+        );
+        let td = dbgi_typedef("wrapper", 1, TypeVisibility::Type, body);
+
+        let module = ModuleRef::from_atom(&atom("Elixir.MyMod"));
+        let (type_ref, decl, _) =
+            parse_type_def(&td, &module).expect("parse_type_def must succeed");
+
+        assert_eq!(type_ref.arity(), 1);
+        // Param reconstructed from body var occurrences.
+        assert_eq!(decl.params.len(), 1);
+        assert_eq!(decl.params[0].as_str(), "a");
+    }
+
+    #[test]
+    fn parse_callback_regular() {
+        // @callback cb_fun(integer()) :: boolean()
+        let fun_term = term_fun_type(
+            anno_int(10),
+            vec![term_integer_type(anno_int(10))],
+            term_boolean_type(anno_int(10)),
+        );
+        let exprs = proper_list(vec![fun_term]);
+        let cb = dbgi_callback("cb_fun", 1, false, exprs);
+
+        let module = ModuleRef::from_atom(&atom("Elixir.MyBehaviour"));
+        let (fref, entry) = parse_callback(&cb, &module).expect("parse_callback must succeed");
+
+        assert_eq!(fref.name().as_str(), "cb_fun");
+        assert!(!cb.is_macro);
+        assert_eq!(entry.clauses.len(), 1);
+    }
+
+    #[test]
+    fn parse_callback_macrocallback() {
+        // @macrocallback mc_fun(term()) :: term()
+        // Elixir emits name="MACRO-mc_fun", arity=2, is_macro=true.
+        let fun_term = term_fun_type(
+            anno_int(11),
+            vec![term_term_type(anno_int(11)), term_term_type(anno_int(11))],
+            term_term_type(anno_int(11)),
+        );
+        let exprs = proper_list(vec![fun_term]);
+        let cb = dbgi_callback("MACRO-mc_fun", 2, true, exprs);
+
+        let module = ModuleRef::from_atom(&atom("Elixir.MyBehaviour"));
+        let (fref, entry) = parse_callback(&cb, &module).expect("macrocallback parse must succeed");
+
+        assert_eq!(fref.name().as_str(), "MACRO-mc_fun");
+        assert_eq!(fref.arity(), 2);
+        assert!(cb.is_macro);
+        assert_eq!(entry.clauses.len(), 1);
+        // MACRO- callback has 2 args (including the implicit __CALLER__).
+        assert_eq!(entry.clauses[0].args.len(), 2);
+    }
+
+    #[test]
+    fn parse_bounded_fun_constraint() {
+        // @spec bounded(x) :: x when x: integer()
+        // {type, 9, bounded_fun, [
+        //   {type, 9, 'fun', [{type, 9, product, [{var, 9, x}]}, {var, 9, x}]},
+        //   [{type, 9, constraint, [{atom, 9, is_subtype}, [{var, 9, x}, {type, 9, integer, []}]]}]
+        // ]}
+        let a = anno_int(9);
+        let inner_fun = term_fun_type(
+            a.clone(),
+            vec![term_var(a.clone(), "x")],
+            term_var(a.clone(), "x"),
+        );
+        let constraint = Term::Tuple(vec![
+            Term::Atom(atom("type")),
+            a.clone(),
+            Term::Atom(atom("constraint")),
+            proper_list(vec![
+                Term::Tuple(vec![
+                    Term::Atom(atom("atom")),
+                    a.clone(),
+                    Term::Atom(atom("is_subtype")),
+                ]),
+                proper_list(vec![term_var(a.clone(), "x"), term_integer_type(a.clone())]),
+            ]),
+        ]);
+        let bounded_fun = Term::Tuple(vec![
+            Term::Atom(atom("type")),
+            a.clone(),
+            Term::Atom(atom("bounded_fun")),
+            proper_list(vec![inner_fun, proper_list(vec![constraint])]),
+        ]);
+        let exprs = proper_list(vec![bounded_fun]);
+        let spec = dbgi_spec("bounded", 1, exprs);
+
+        let module = ModuleRef::from_atom(&atom("Elixir.MyMod"));
+        let (_, entry) = parse_spec(&spec, &module).expect("bounded spec parse must succeed");
+
+        assert_eq!(entry.clauses.len(), 1);
+        let clause = &entry.clauses[0];
+        // Bounded fun carries constraints.
+        assert_eq!(clause.constraints.len(), 1);
+        assert_eq!(clause.constraints[0].name.as_str(), "is_subtype");
+    }
+
+    // -----------------------------------------------------------------------
+    // remote_type vs user_type shape distinction
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn remote_type_parsed_correctly() {
+        // {remote_type, Anno, [ModAtom, NameAtom, [Args]]}
+        // e.g. String.t() -> {remote_type, _, [Elixir.String, t, []]}
+        let rt = term_remote_type(anno_int(5), "Elixir.String", "t", vec![]);
+        let result = parse_type_expr(rt);
+        assert!(result.is_ok(), "remote_type should parse: {:?}", result);
+        let expr = result.unwrap();
+        match expr {
+            TypeExpr::Call {
+                module, name, args, ..
+            } => {
+                assert!(module.is_some(), "remote_type should have a module");
+                assert_eq!(name.as_str(), "t");
+                assert!(args.is_empty());
+            }
+            other => panic!("expected Call for remote_type, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn user_type_parsed_correctly() {
+        // {user_type, Anno, Name, [Args]}
+        // e.g. my_type() -> {user_type, _, my_type, []}
+        let ut = term_user_type(anno_int(6), "my_type", vec![]);
+        let result = parse_type_expr(ut);
+        assert!(result.is_ok(), "user_type should parse: {:?}", result);
+        let expr = result.unwrap();
+        match expr {
+            TypeExpr::Call {
+                module, name, args, ..
+            } => {
+                assert!(module.is_none(), "user_type should have no module");
+                assert_eq!(name.as_str(), "my_type");
+                assert!(args.is_empty());
+            }
+            other => panic!("expected Call for user_type, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn remote_type_and_user_type_do_not_confuse_each_other() {
+        // Confirm remote_type (3-elem list) and user_type (args directly) parse
+        // to distinct shapes: remote gets a module, user does not.
+        let rt = term_remote_type(anno_int(7), "Elixir.Foo", "bar", vec![]);
+        let ut = term_user_type(anno_int(7), "bar", vec![]);
+
+        let rt_expr = parse_type_expr(rt).expect("remote_type parse");
+        let ut_expr = parse_type_expr(ut).expect("user_type parse");
+
+        let rt_has_module = matches!(
+            &rt_expr,
+            TypeExpr::Call {
+                module: Some(_),
+                ..
+            }
+        );
+        let ut_has_module = matches!(
+            &ut_expr,
+            TypeExpr::Call {
+                module: Some(_),
+                ..
+            }
+        );
+
+        assert!(rt_has_module, "remote_type should yield a Call with module");
+        assert!(
+            !ut_has_module,
+            "user_type should yield a Call without module"
+        );
+        // They must not be equal.
+        assert_ne!(rt_expr, ut_expr);
+    }
+
+    // -----------------------------------------------------------------------
+    // Negative tests -- fail loud, no fabrication
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn spec_with_non_list_exprs_is_error() {
+        // Spec.spec must be a list; passing a bare tuple should fail.
+        let not_a_list = term_fun_type(anno_int(1), vec![], term_integer_type(anno_int(1)));
+        let spec = dbgi_spec("bad_spec", 0, not_a_list);
+        let module = ModuleRef::from_atom(&atom("Elixir.MyMod"));
+        let result = parse_spec(&spec, &module);
+        assert!(result.is_err(), "non-list Exprs should fail");
+        assert!(
+            matches!(result, Err(ElixirSpecError::UnexpectedShape { .. })),
+            "should be UnexpectedShape"
+        );
+    }
+
+    #[test]
+    fn spec_with_empty_exprs_is_error() {
+        // Empty clause list is unexpected.
+        let spec = dbgi_spec("empty_spec", 0, Term::Nil);
+        let module = ModuleRef::from_atom(&atom("Elixir.MyMod"));
+        let result = parse_spec(&spec, &module);
+        assert!(result.is_err(), "empty Exprs should fail");
+        assert!(
+            matches!(result, Err(ElixirSpecError::UnexpectedShape { .. })),
+            "should be UnexpectedShape for empty list"
+        );
+    }
+
+    #[test]
+    fn spec_with_malformed_function_type_is_error() {
+        // A list element that is not a valid function-type term.
+        let garbage = Term::Atom(atom("not_a_function_type"));
+        let exprs = proper_list(vec![garbage]);
+        let spec = dbgi_spec("bad_spec", 0, exprs);
+        let module = ModuleRef::from_atom(&atom("Elixir.MyMod"));
+        let result = parse_spec(&spec, &module);
+        assert!(result.is_err(), "malformed FunctionType should fail");
+        assert!(
+            matches!(
+                result,
+                Err(ElixirSpecError::ParseFailed { kind: "spec", .. })
+            ),
+            "should be ParseFailed(spec)"
+        );
+    }
+
+    #[test]
+    fn type_with_malformed_body_is_error() {
+        // A body that is not a valid type-expression term.
+        let garbage = Term::Atom(atom("not_a_type_expr"));
+        let td = dbgi_typedef("bad_type", 0, TypeVisibility::Type, garbage);
+        let module = ModuleRef::from_atom(&atom("Elixir.MyMod"));
+        let result = parse_type_def(&td, &module);
+        assert!(result.is_err(), "malformed type body should fail");
+        assert!(
+            matches!(
+                result,
+                Err(ElixirSpecError::ParseFailed { kind: "type", .. })
+            ),
+            "should be ParseFailed(type)"
+        );
+    }
+
+    #[test]
+    fn opaque_with_malformed_body_is_error() {
+        let garbage = Term::Atom(atom("not_a_type_expr"));
+        let td = dbgi_typedef("bad_opaque", 0, TypeVisibility::Opaque, garbage);
+        let module = ModuleRef::from_atom(&atom("Elixir.MyMod"));
+        let result = parse_type_def(&td, &module);
+        assert!(result.is_err(), "malformed opaque body should fail");
+        assert!(
+            matches!(
+                result,
+                Err(ElixirSpecError::ParseFailed { kind: "opaque", .. })
+            ),
+            "should be ParseFailed(opaque)"
+        );
+    }
+
+    #[test]
+    fn callback_with_malformed_exprs_is_error() {
+        let garbage = Term::Atom(atom("not_a_function_type"));
+        let exprs = proper_list(vec![garbage]);
+        let cb = dbgi_callback("bad_cb", 0, false, exprs);
+        let module = ModuleRef::from_atom(&atom("Elixir.MyBehaviour"));
+        let result = parse_callback(&cb, &module);
+        assert!(result.is_err(), "malformed callback Exprs should fail");
+        assert!(
+            matches!(
+                result,
+                Err(ElixirSpecError::ParseFailed {
+                    kind: "callback",
+                    ..
+                })
+            ),
+            "should be ParseFailed(callback)"
+        );
+    }
+
+    #[test]
+    fn macrocallback_with_malformed_exprs_is_error() {
+        let garbage = Term::Atom(atom("not_a_function_type"));
+        let exprs = proper_list(vec![garbage]);
+        let cb = dbgi_callback("MACRO-bad_cb", 0, true, exprs);
+        let module = ModuleRef::from_atom(&atom("Elixir.MyBehaviour"));
+        let result = parse_callback(&cb, &module);
+        assert!(result.is_err(), "malformed macrocallback Exprs should fail");
+        assert!(
+            matches!(
+                result,
+                Err(ElixirSpecError::ParseFailed {
+                    kind: "macrocallback",
+                    ..
+                })
+            ),
+            "should be ParseFailed(macrocallback)"
+        );
+    }
+}

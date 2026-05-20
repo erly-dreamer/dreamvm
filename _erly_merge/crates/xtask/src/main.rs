@@ -955,6 +955,7 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("rizer-edoc", 3),
         ("rizer-exdoc", 3),
         ("rizer-elixir-quoted", 3),
+        ("rizer-elixir-spec", 3),
         ("rizer-core-erlang", 3),
         ("rizer-crashdump", 3),
         ("rizer-trace-events", 3),
