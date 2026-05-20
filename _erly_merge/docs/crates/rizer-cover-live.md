@@ -149,7 +149,9 @@ pub enum AnchorPolicy {
 
 pub enum ModuleFilter {
     /// All currently-loaded user modules (skips kernel / stdlib /
-    /// the cover machinery itself).
+    /// the cover machinery itself). On the native path, only those
+    /// (re)loaded after `begin` actually report coverage; see
+    /// behavioural guarantee 6.
     All,
     Include(Vec<Atom>),
     Exclude(Vec<Atom>),
@@ -491,6 +493,23 @@ work begins.
    `failures` / `skipped` per `rizer-cluster-fanout`'s
    guarantees. A failed peer does not block the survey; its
    slot in `failures` carries the per-peer error.
+6. **Native path only counts modules (re)loaded after
+   `begin`.** OTP's `code:set_coverage_mode/1` does not
+   retroactively instrument already-loaded modules; a module
+   is counted only if it is loaded (or reloaded) while a
+   coverage mode is active. Surveying a module that was loaded
+   before `begin` -- including all boot-loaded stdlib, which is
+   sticky and cannot be reloaded -- raises `badarg` peer-side,
+   which the survey maps to `NotCovered` and skips
+   best-effort. Consequently `ModuleFilter::All` on the native
+   path surveys every loaded user module but reports coverage
+   only for the subset (re)loaded after `begin`; the rest are
+   silently skipped, not errors. A consumer that wants coverage
+   for a specific already-loaded module reloads it (non-sticky
+   user code) after `begin`, or selects the form-patch path
+   (which recompiles in place and has no load-ordering
+   constraint). Recorded in `docs/upstream-footguns.md`
+   ("Native code coverage").
 
 ### Per-peer anchor disposition in cluster sessions
 
