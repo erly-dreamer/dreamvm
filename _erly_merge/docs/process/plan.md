@@ -34,49 +34,53 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**`rizer-elixir-spec`** -- typed parser for the Elixir typespec grammar
-(`@spec` / `@type` / `@callback` bodies), consuming the raw `Spec` /
-`TypeDef` / `Callback` `Term`s that `rizer-elixir-dbgi` surfaces. The
-Elixir analogue of how `rizer-spec` sits beside `rizer-erl-ast`, and the
-real validation consumer for dbgi. Maintainer-directed (next after the
-branch reverse-mapping chunk). Prior art read from `~/projects/diarizer`
-(`diarizer-lift-elixir/src/spec.rs`, ~1000 LOC): Elixir specs are *Erlang
-absform*, so the grammar is ~95% shared with the Erlang side; borrow the
-two-pass `bounded_fun` constraint binding, type-param recording, and the
-`remote_type` vs `user_type` shape distinction (a real diarizer bug
-source -- pin it with a test). REJECT diarizer's silent `any()`/`nil`
-substitution on unrecognised forms -- fail loud with a typed
-`SpecParseError { UnrecognizedForm { tag, payload: TermDescription } }`
-per the resilience mandate. Standalone crate, plain typed data (no salsa /
-IR coupling), ~800-1200 LOC. **Oracle-bearing (ADR 0008) -> split the
-dispatch (crate+parser, then oracle) or run on opus** per
-[[feedback_split_oracle_buildouts]]. Not yet dispatched.
+No item is pulled into *Now*. Maintainer-directed work queue is clear
+(branch reverse-mapping + `rizer-elixir-spec` both shipped). Next is a
+maintainer decision. The standout candidate surfaced by the broad
+consolidation audit: **unify the duplicated `expect_*` / `decode_string`
+ETF-decode helpers** copied verbatim across ~18 phase-9.5 BIF-codec
+crates (differ only in the `Err` arm's error-type name; `decode_string`
+is real binary-or-charlist + codepoint-validation OTP logic copied
+wholesale). Proposed home: generic helpers in `rizer-etf` returning
+`Result<T, TermDescription>`, each crate `.map_err`-ing to its own error.
+No new crate, no layer violation; medium effort (touches many crates),
+low risk (pre-1.0). Confirm per-helper that the bodies are truly
+identical before unifying (a few may carry crate-specific shape checks).
+Other audit items were cosmetic (boot-script's local `Mfa` name collides
+with `rizer_symbols::Mfa` -- different concept, consider `ApplyMfa`;
+process-info's `MonitorTarget` extension is the blessed cluster-style
+pattern, add a doc note). The pullable-now coverage follow-ups
+(`rizer-cover-report`) remain available too.
 
 ## Last completed
 
-**Branch-coverage reverse-mapping (tier-A): Erlang + Elixir, 3 phases.**
-Made cover-live's form-patch branch coverage emit real per-arm labels +
-source lines instead of stubs. A focused architecture pass (the
-maintainer's "address duplication in the active area" steer) found, and
-this chunk fixed: (1) a **real correctness bug** -- the `EveryBranch`
-instrument walk only descended into `Block`/`Call` and kept arm bodies
-verbatim, so branches nested in tuples / match RHS / arm bodies were
-silently uninstrumented (undercount); (2) **three duplicated recursive
-`Expr` walks** -- reimplemented `EveryBranch` on the canonical
-compiler-checked `walk_expr_bottom_up`, deleting the bespoke recursion and
-fixing the bug in one move; (3) a **dead `RenumberForBranches`/`BranchMap`
-pathway** (zero live consumers) -- retired (+58/-1763 in erl-rewrite).
-`InstrumentContext` enriched (`arm_total`/`branch_node_line`/`branch_kind`/
-`generated`; new `BranchKind`); `BranchCoverage` reshaped
-(`node_line`/`branch_kind`/`generated`, dropped renumber-era
-`synthetic_line`/`original_line`). Verified empirically (probe + realotp):
-Elixir branch coverage needs **no join layer** -- `elixir_erl`'s
-`erlang_v1` forms already carry `.ex` source lines, and `erl_anno:generated`
-flags the compiler-synthesised `if`/`cond` arms (so quoted/dbgi are NOT
-the reverse-mapping consumer the scope docs claimed -- that framing was
-over-scoped). Tier-B semantic source-construct naming stays deferred (no
-consumer; many-to-many under macro expansion). Two fresh-eyes reviews
-(Phase 1 + 2), nits fixed; Phase 3 was test+doc only.
+**`rizer-elixir-spec` v0.1 buildout + flip.** A thin
+`ElixirDbgi -> rizer_spec::SpecDb` adapter (layer 3): `parse(&ElixirDbgi)
+-> Result<SpecDb, ElixirSpecError>`. The crate's whole point is REUSE, not
+reimplementation -- Elixir compiles `@spec`/`@type`/`@callback` to the same
+Erlang absform Erlang does, so it reuses `rizer-erl-ast`'s
+`parse_function_type`/`parse_type_expr` (the differential-tested grammar)
+and `rizer-spec`'s public `SpecDb`/`Spec`/`TypeDecl`/`Callback` output
+types. This is strictly better than diarizer's two-parser ~95%-duplicated
+approach (the duplication the maintainer's steer targets, avoided before
+writing it). Fail-loud (`ParseFailed`/`UnexpectedShape` with
+`TermDescription`; rejects diarizer's silent `any()` substitution). ADR
+0008 oracle is **cross-language**: an Elixir module and a
+semantically-equivalent Erlang module with the same specs parse (via
+`rizer-elixir-spec` vs `rizer-spec`) to identical `FunctionType`/`TypeExpr`
+after anno + var-name normalisation -- validates the reuse premise
+end-to-end. 23 tests. Fresh-eyes review: no BLOCKERs; two nits fixed
+(canonicalise the oracle's `Annotated.name`; dedupe a `TermDescription`
+re-export). Footgun recorded: Elixir silently drops *unused* `@typep` from
+Dbgi (compile-time warning only) -- the fixture references its private
+type so it survives. The first builder exhausted context after committing
+the crate; a fresh agent finished the oracle (diagnosing the dropped-`@typep`
+test failure as real Elixir behavior, not an adapter bug).
+
+Follow-up (small): the oracle's `TypeExpr::Annotated` normalisation is now
+correct but untested -- no fixture uses an annotated-argument spec (`foo(X
+:: integer())`). Add one to the shared `.ex`/`.erl` fixtures to exercise
+the path when next touching the crate.
 
 ## Up next
 

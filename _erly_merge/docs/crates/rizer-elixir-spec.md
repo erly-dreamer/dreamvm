@@ -1,6 +1,6 @@
 # rizer-elixir-spec
 
-Status: anticipated
+Status: ready
 Release: v0.1
 Layer: 3 (depends on `rizer-elixir-dbgi`, `rizer-erl-ast`, and
 `rizer-spec` -- all same-layer-or-lower per ADR 0009; plus
