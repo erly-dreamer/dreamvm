@@ -76,6 +76,7 @@ members = [
     "crates/rizer-cprof",
     "crates/rizer-ets-snapshot",
     "crates/rizer-cover",
+    "crates/rizer-cover-live",
     "crates/rizer-msacc",
     "crates/rizer-instrument",
     "crates/rizer-trace-live",

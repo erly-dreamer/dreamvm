@@ -34,21 +34,35 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Wave 5: `rizer-cover-live` capstone.** Foundation is
-clean: Waves 1-4 done, pre-Wave-5 cleanup chunk done.
-`rizer-cover-live` composes the existing `rizer-cover`
-codec with `rizer-rpc` (BIF calls), `rizer-erl-rewrite`
-(form-patch path), `rizer-anchor` (cleanup-on-disconnect),
-`rizer-dist-pool` + `rizer-cluster-fanout` (fleet-wide
-surveys), and a widened `rizer-cluster`. Single-crate
-lifecycle-oriented; ADR 0017's sans-io / `-live` split
-does not apply (codec lives in `rizer-cover`). Cross-wave
-first steps (workspace `Cargo.toml` additions, xtask
-`layer_map`, `rizer-companion-beams` crate scaffold,
-oracle probes, harness extensions, multi-OTP CI matrix)
-are detailed in `docs/design/02-roadmap.md` "First steps."
+**Wave 5 chunk B: form-patch path + companion compile-and-load helper.**
+Extend `rizer_companion.erl` with a `compile_forms_and_load/2` helper
+(or analogue), regenerate the `.beam` matrix via
+`cargo xtask gen-companion-beams`, fill in `form_patch.rs` (today
+`unimplemented!()`), add form-patch realotp scenarios for OTP-26
+and Elixir line-coverage fallback, and flip `rizer-cover-live`'s
+scope-doc Status + roadmap row to `ready (v0.1)`.
 
 ## Last completed
+
+**Wave 5 chunk A: `rizer-cover-live` native path.** Full type
+surface (`CoverSession`, `ClusterCoverSession`, `CoverageWatcher`,
+all snapshot + error types), native path operational (four `code:`
+BIFs via `rizer-rpc`), anchor composition via anchor-pid stash
+(first live-family consumer of `rizer-anchor`: install in `begin`,
+stash pid, reconstruct cleanup_now RPC in `end`/`Drop`). Layer-7
+entry wired in `xtask::layer_map`. Test surface: 21 unit tests
+(config defaults, error shapes, BranchLabel propagation through
+FunctionCoverage, ModuleFilter skip-set spot-check); 8 lifecycle
+tests scripted via MockAdapter (begin/snapshot/reset/snapshot_and_reset/end
+wire shapes, drop-without-end best-effort cleanup, NoAnchor path);
+12 reply_unwrapping tests (one per constructible CoverLiveError
+variant on the native path); 3 realotp `#[ignore]`-gated (Function,
+FunctionCounters, Line modes on OTP 27+); 2 cluster_realotp
+`#[ignore]`-gated (three-fixture survey, one-node-down). Form-patch
+path scaffolded with `unimplemented!()` pending chunk B. Scope-doc
+Status stays `anticipated` until chunk B flips.
+
+## _Last completed (previous)
 
 **Pre-Wave-5 cleanup chunk.** Twelve landed pieces:
 

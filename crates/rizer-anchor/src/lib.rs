@@ -51,6 +51,13 @@ pub mod error;
 mod types;
 
 pub use anchor::{Anchor, MIN_COMPANION_VERSION};
+/// Re-exported for `rizer-cover-live` (and future live-family consumers) that
+/// stash only the `anchor_pid` rather than the full `Anchor` handle to avoid
+/// borrow co-ownership with the session. The session calls `cleanup_anchor`
+/// and `update_anchor` directly from the stashed pid; re-exporting the
+/// argument builders avoids duplicating the 3-line term-building in each
+/// consumer.
+pub use encoding::{args_cleanup_anchor, args_update_anchor};
 pub use error::{AnchorError, CompanionError, OrphanState, TermDescription};
 pub use rizer_erldist::Adapter;
 pub use types::CleanupAction;

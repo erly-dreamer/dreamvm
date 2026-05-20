@@ -1,0 +1,573 @@
+//! `CoverSession` and `ClusterCoverSession` runtime.
+
+use std::time::{Duration, Instant};
+
+use rizer_anchor::{Anchor, AnchorError, CleanupAction};
+use rizer_erldist::{Adapter, DistEvent, DistMessage};
+use rizer_etf::{Term, TermDescription};
+use rizer_rpc::{PendingId, Rpc, Status};
+use rizer_symbols::{Atom, NodeName, Pid};
+
+use crate::error::CoverLiveError;
+use crate::native::{
+    args_coverage_support, args_get_coverage, args_reset_coverage, args_set_coverage_mode,
+    is_stdlib_module, parse_coverage_support, parse_get_coverage, parse_reset_coverage,
+    parse_set_coverage_mode,
+};
+use crate::path::resolve_path;
+use crate::types::{
+    AnchorPolicy, CoverConfig, CoverPath, CoverageMode, CoverageSnapshot, ModuleFilter,
+};
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+fn known_atom(s: &str) -> Atom {
+    Atom::from_utf8(s.as_bytes()).expect("statically-known atom fits OTP cap")
+}
+
+fn send_msg<A: Adapter>(adapter: &mut A, msg: DistMessage) -> Result<(), CoverLiveError> {
+    adapter
+        .send(msg)
+        .map_err(|e| CoverLiveError::Adapter(e.to_string()))
+}
+
+fn poll_events<A: Adapter>(
+    adapter: &mut A,
+    timeout: Duration,
+) -> Result<Vec<DistEvent>, CoverLiveError> {
+    adapter
+        .poll(timeout)
+        .map_err(|e| CoverLiveError::Adapter(e.to_string()))
+}
+
+fn drive_pending<A: Adapter>(
+    adapter: &mut A,
+    rpc: &mut Rpc,
+    pending_id: PendingId,
+    timeout: Duration,
+    context: &'static str,
+) -> Result<Term, CoverLiveError> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let now = Instant::now();
+        let remaining = deadline.saturating_duration_since(now);
+        if remaining.is_zero() {
+            return Err(CoverLiveError::UnexpectedReply {
+                context,
+                term: TermDescription::Atom("timeout".to_owned()),
+            });
+        }
+        let events = poll_events(adapter, remaining.min(Duration::from_millis(200)))?;
+        for ev in &events {
+            rpc.on_event(ev);
+        }
+        while let Some(out) = rpc.take_outbound() {
+            send_msg(adapter, out)?;
+        }
+        match rpc.poll(pending_id) {
+            Status::Ready(reply) => return Ok(reply),
+            Status::Pending => {
+                if Instant::now() >= deadline {
+                    return Err(CoverLiveError::UnexpectedReply {
+                        context,
+                        term: TermDescription::Atom("timeout".to_owned()),
+                    });
+                }
+            }
+            Status::Unknown => {
+                return Err(CoverLiveError::UnexpectedReply {
+                    context,
+                    term: TermDescription::OtherShape,
+                });
+            }
+        }
+    }
+}
+
+/// Map an [`AnchorError`] to [`CoverLiveError::AnchorRequired`].
+///
+/// Called when `AnchorPolicy::RequireAnchor` is in effect and the anchor
+/// install fails because the companion library is absent.
+fn anchor_err_to_cover<E: std::error::Error>(e: AnchorError<E>) -> CoverLiveError {
+    match e {
+        AnchorError::Companion(_) => CoverLiveError::AnchorRequired {
+            reason: "companion library not available or incompatible; anchor install failed",
+        },
+        AnchorError::Adapter(inner) => CoverLiveError::Adapter(inner.to_string()),
+        AnchorError::SpawnNotNegotiated(s) => CoverLiveError::SpawnNotNegotiated(s),
+        AnchorError::Rpc(_) => CoverLiveError::AnchorRequired {
+            reason: "anchor RPC did not complete (timeout or badrpc)",
+        },
+        AnchorError::UnexpectedReply { context, term } => {
+            CoverLiveError::UnexpectedReply { context, term }
+        }
+        AnchorError::OrphanedInstall { .. } => CoverLiveError::AnchorRequired {
+            reason: "anchor install orphaned: peer may have started cleanup",
+        },
+    }
+}
+
+/// Query `erlang:loaded_modules/0` to get all loaded module atoms.
+fn query_loaded_modules<A: Adapter>(
+    rpc: &mut Rpc,
+    adapter: &mut A,
+    timeout: Duration,
+) -> Result<Vec<Atom>, CoverLiveError> {
+    let (pending_id, msg) = rpc.call(known_atom("erlang"), known_atom("loaded"), Term::Nil);
+    send_msg(adapter, msg)?;
+    let reply = drive_pending(adapter, rpc, pending_id, timeout, "erlang:loaded/0")?;
+    parse_loaded_modules(reply)
+}
+
+fn parse_loaded_modules(reply: Term) -> Result<Vec<Atom>, CoverLiveError> {
+    let items = collect_list(&reply).ok_or_else(|| CoverLiveError::UnexpectedReply {
+        context: "erlang:loaded/0",
+        term: rizer_etf::describe_term(&reply),
+    })?;
+    let mut modules = Vec::with_capacity(items.len());
+    for item in items {
+        match item {
+            Term::Atom(a) => modules.push(a),
+            other => {
+                return Err(CoverLiveError::UnexpectedReply {
+                    context: "erlang:loaded/0 atom",
+                    term: rizer_etf::describe_term(&other),
+                });
+            }
+        }
+    }
+    Ok(modules)
+}
+
+fn collect_list(t: &Term) -> Option<Vec<Term>> {
+    match t {
+        Term::Nil => Some(Vec::new()),
+        Term::List { elements, tail } => {
+            if matches!(tail.as_ref(), Term::Nil) {
+                Some(elements.clone())
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Resolve `ModuleFilter` against the loaded module set.
+fn resolve_module_filter(filter: &ModuleFilter, loaded: &[Atom]) -> Vec<Atom> {
+    match filter {
+        ModuleFilter::All => loaded
+            .iter()
+            .filter(|m| !is_stdlib_module(m))
+            .cloned()
+            .collect(),
+        ModuleFilter::Include(modules) => modules.clone(),
+        ModuleFilter::Exclude(excluded) => loaded
+            .iter()
+            .filter(|m| !excluded.contains(m))
+            .cloned()
+            .collect(),
+    }
+}
+
+/// Build the `args` term for `rizer_companion:cleanup_anchor/1`.
+///
+/// Used by `CoverSession::end` to manually reconstruct the cleanup_now RPC
+/// from the stashed `anchor_pid`. Cross-crate use of
+/// `rizer_anchor::args_cleanup_anchor` is intentional: stashing only the pid
+/// (not the `Anchor` handle) avoids lifetime co-ownership between the anchor
+/// and the session, while still allowing a proper cleanup_now call.
+fn args_cleanup_anchor_term(pid: &Pid) -> Term {
+    rizer_anchor::args_cleanup_anchor(pid)
+}
+
+fn decode_cleanup_now_reply(reply: Term) -> Result<(), CoverLiveError> {
+    match &reply {
+        Term::Atom(a) if a.as_str() == "ok" => Ok(()),
+        _ => Err(CoverLiveError::UnexpectedReply {
+            context: "rizer_companion:cleanup_anchor/1",
+            term: rizer_etf::describe_term(&reply),
+        }),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CoverSession
+// ---------------------------------------------------------------------------
+
+/// A live coverage session attached to a single BEAM peer.
+///
+/// Owns borrowed `Rpc` and `Adapter` for its lifetime. Instrumentation is
+/// installed on `begin()`; cleanup runs on `end()` or, best-effort, on `Drop`
+/// if `end()` was not called.
+///
+/// The session borrows the caller's `Rpc` and `Adapter`; the caller retains
+/// ownership and reuses them after `end()` completes.
+pub struct CoverSession<'a, A: Adapter> {
+    rpc: &'a mut Rpc,
+    adapter: &'a mut A,
+    /// The resolved instrumentation path (never `Auto`).
+    resolved_path: CoverPath,
+    /// Coverage mode in effect.
+    mode: CoverageMode,
+    /// Modules instrumented by this session; used for cleanup.
+    instrumented: Vec<Atom>,
+    /// Stashed anchor pid for `end()` cleanup (see module-level anchor
+    /// composition note). `None` when `AnchorPolicy::NoAnchor` or when the
+    /// session already ended.
+    anchor_pid: Option<Pid>,
+    /// Whether `end()` has been called; suppresses best-effort `Drop` cleanup.
+    ended: bool,
+}
+
+impl<'a, A: Adapter> CoverSession<'a, A> {
+    /// Begin a single-peer coverage session.
+    ///
+    /// Probes `code:coverage_support()` to resolve `Auto`; installs the anchor
+    /// per `AnchorPolicy`; instruments the filtered module set via the resolved
+    /// path.
+    ///
+    /// # Anchor composition
+    ///
+    /// `Anchor::install` borrows `rpc` and `adapter` for the lifetime of the
+    /// returned handle. The session needs those borrows too. We resolve this by
+    /// installing the anchor inside `begin`, stashing only the `anchor_pid`
+    /// (not the handle), then dropping the `Anchor` handle. The handle's `Drop`
+    /// is fire-and-forget (no RPC); it does not issue a cleanup_now. On `end()`,
+    /// we reconstruct the cleanup_now RPC manually using the stashed pid.
+    pub fn begin(
+        rpc: &'a mut Rpc,
+        adapter: &'a mut A,
+        config: CoverConfig,
+        timeout: Duration,
+    ) -> Result<Self, CoverLiveError> {
+        // Probe coverage_support for Auto path resolution.
+        let coverage_support = {
+            let (pending_id, msg) = rpc.call(
+                known_atom("code"),
+                known_atom("coverage_support"),
+                args_coverage_support(),
+            );
+            send_msg(adapter, msg)?;
+            let reply =
+                drive_pending(adapter, rpc, pending_id, timeout, "code:coverage_support/0")?;
+            parse_coverage_support(reply)?
+        };
+
+        // Resolve the path. For form-patch this returns FormPatchDeferred in
+        // chunk A.
+        let resolved_path = resolve_path(config.path, coverage_support, config.mode)?;
+
+        // Derive our local NodeName from the Rpc's synthesised self_pid node
+        // atom. The self_pid node atom is set at Rpc::new time from the
+        // LocalCaller's node name; NodeName::parse round-trips cleanly.
+        let local_node: NodeName = {
+            let node_atom = rpc.self_pid().node();
+            NodeName::parse(node_atom.as_str()).unwrap_or_else(|_| {
+                NodeName::parse("rizer@127.0.0.1").expect("fallback node name is valid")
+            })
+        };
+
+        // Anchor installation: install and stash only the pid, then drop the
+        // Anchor handle (its Drop does not issue an RPC).
+        let anchor_pid: Option<Pid> = match config.anchor_policy {
+            AnchorPolicy::RequireAnchor => {
+                let anchor = Anchor::install(rpc, adapter, local_node, vec![], timeout)
+                    .map_err(anchor_err_to_cover)?;
+                let pid = anchor.anchor_pid().clone();
+                // Drop the Anchor handle. Its Drop is fire-and-forget;
+                // our stashed pid takes over the cleanup_now responsibility.
+                drop(anchor);
+                Some(pid)
+            }
+            AnchorPolicy::OptionalAnchor => {
+                // Try to install; skip on companion absence.
+                match Anchor::install(rpc, adapter, local_node, vec![], timeout) {
+                    Ok(anchor) => {
+                        let pid = anchor.anchor_pid().clone();
+                        drop(anchor);
+                        Some(pid)
+                    }
+                    Err(AnchorError::Companion(_)) => None,
+                    Err(e) => return Err(anchor_err_to_cover(e)),
+                }
+            }
+            AnchorPolicy::NoAnchor => None,
+        };
+
+        // Resolve the module filter.
+        let loaded = query_loaded_modules(rpc, adapter, timeout)?;
+        let modules = resolve_module_filter(&config.module_filter, &loaded);
+
+        // Instrument per the resolved path.
+        match resolved_path {
+            CoverPath::Native => {
+                native_set_coverage_mode(rpc, adapter, config.mode, timeout)?;
+            }
+            CoverPath::FormPatch => {
+                // Unreachable in chunk A: resolve_path returns FormPatchDeferred
+                // for form-patch. Guard here for completeness.
+                return Err(CoverLiveError::FormPatchDeferred {
+                    reason: "rizer-cover-live chunk B: form-patch instrument path",
+                });
+            }
+            CoverPath::Auto => {
+                // resolve_path never returns Auto.
+                unreachable!("resolve_path must not return CoverPath::Auto");
+            }
+        }
+
+        // Update the anchor with the actual CleanupActions (one UncoverModule
+        // per instrumented module). If we stashed a pid, we update via
+        // rizer_companion:update_anchor/2.
+        let anchor_pid = if let Some(ref pid) = anchor_pid {
+            let actions: Vec<CleanupAction> = modules
+                .iter()
+                .map(|m| CleanupAction::UncoverModule(m.clone()))
+                .collect();
+            update_anchor_actions(rpc, adapter, pid, actions, timeout)?;
+            anchor_pid
+        } else {
+            None
+        };
+
+        Ok(Self {
+            rpc,
+            adapter,
+            resolved_path,
+            mode: config.mode,
+            instrumented: modules,
+            anchor_pid,
+            ended: false,
+        })
+    }
+
+    /// Snapshot the current counters without resetting.
+    pub fn snapshot(&mut self, timeout: Duration) -> Result<CoverageSnapshot, CoverLiveError> {
+        match self.resolved_path {
+            CoverPath::Native => native_snapshot(
+                self.rpc,
+                self.adapter,
+                self.mode,
+                &self.instrumented,
+                timeout,
+            ),
+            _ => Err(CoverLiveError::FormPatchDeferred {
+                reason: "rizer-cover-live chunk B: form-patch snapshot path",
+            }),
+        }
+    }
+
+    /// Zero the counters in place.
+    pub fn reset(&mut self, timeout: Duration) -> Result<(), CoverLiveError> {
+        match self.resolved_path {
+            CoverPath::Native => native_reset(self.rpc, self.adapter, &self.instrumented, timeout),
+            _ => Err(CoverLiveError::FormPatchDeferred {
+                reason: "rizer-cover-live chunk B: form-patch reset path",
+            }),
+        }
+    }
+
+    /// Snapshot + reset in one logical operation (two sequential RPCs per
+    /// module; not atomic across the module set).
+    pub fn snapshot_and_reset(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<CoverageSnapshot, CoverLiveError> {
+        match self.resolved_path {
+            CoverPath::Native => {
+                let snap = native_snapshot(
+                    self.rpc,
+                    self.adapter,
+                    self.mode,
+                    &self.instrumented,
+                    timeout,
+                )?;
+                native_reset(self.rpc, self.adapter, &self.instrumented, timeout)?;
+                Ok(snap)
+            }
+            _ => Err(CoverLiveError::FormPatchDeferred {
+                reason: "rizer-cover-live chunk B: form-patch snapshot_and_reset path",
+            }),
+        }
+    }
+
+    /// End the session: take a final snapshot, run cleanup, return the
+    /// snapshot.
+    pub fn end(mut self, timeout: Duration) -> Result<CoverageSnapshot, CoverLiveError> {
+        self.ended = true;
+        let snap = match self.resolved_path {
+            CoverPath::Native => native_snapshot(
+                self.rpc,
+                self.adapter,
+                self.mode,
+                &self.instrumented,
+                timeout,
+            )?,
+            _ => {
+                return Err(CoverLiveError::FormPatchDeferred {
+                    reason: "rizer-cover-live chunk B: form-patch end path",
+                });
+            }
+        };
+
+        // Run anchor cleanup_now if we have a stashed pid.
+        if let Some(ref pid) = self.anchor_pid {
+            cleanup_anchor_now(self.rpc, self.adapter, pid, timeout)?;
+        }
+
+        Ok(snap)
+    }
+
+    /// The resolved instrumentation path.
+    pub fn path(&self) -> CoverPath {
+        self.resolved_path
+    }
+}
+
+impl<A: Adapter> Drop for CoverSession<'_, A> {
+    fn drop(&mut self) {
+        if self.ended {
+            return;
+        }
+        // Best-effort: send cleanup_anchor without waiting for the reply.
+        // We cannot block in Drop; the peer-side anchor handles the rest.
+        if let Some(ref pid) = self.anchor_pid {
+            let args = args_cleanup_anchor_term(pid);
+            let (_pending_id, msg) = self.rpc.call(
+                known_atom("rizer_companion"),
+                known_atom("cleanup_anchor"),
+                args,
+            );
+            let _ = self.adapter.send(msg);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Native path helpers
+// ---------------------------------------------------------------------------
+
+fn native_set_coverage_mode<A: Adapter>(
+    rpc: &mut Rpc,
+    adapter: &mut A,
+    mode: CoverageMode,
+    timeout: Duration,
+) -> Result<(), CoverLiveError> {
+    let (pending_id, msg) = rpc.call(
+        known_atom("code"),
+        known_atom("set_coverage_mode"),
+        args_set_coverage_mode(mode),
+    );
+    send_msg(adapter, msg)?;
+    let reply = drive_pending(
+        adapter,
+        rpc,
+        pending_id,
+        timeout,
+        "code:set_coverage_mode/1",
+    )?;
+    parse_set_coverage_mode(reply)
+}
+
+fn native_snapshot<A: Adapter>(
+    rpc: &mut Rpc,
+    adapter: &mut A,
+    mode: CoverageMode,
+    modules: &[Atom],
+    timeout: Duration,
+) -> Result<CoverageSnapshot, CoverLiveError> {
+    let mut snap = CoverageSnapshot {
+        modules: Vec::new(),
+        mode,
+        path_used: CoverPath::Native,
+        at: Instant::now(),
+    };
+    for module in modules {
+        let (pending_id, msg) = rpc.call(
+            known_atom("code"),
+            known_atom("get_coverage"),
+            args_get_coverage(mode, module),
+        );
+        send_msg(adapter, msg)?;
+        let reply = drive_pending(adapter, rpc, pending_id, timeout, "code:get_coverage/2")?;
+        // Surface errors per-module; a not-supported module lands in errors but
+        // we continue so the rest of the module set is still snapshotted.
+        parse_get_coverage(mode, module.clone(), reply, &mut snap)?;
+    }
+    Ok(snap)
+}
+
+fn native_reset<A: Adapter>(
+    rpc: &mut Rpc,
+    adapter: &mut A,
+    modules: &[Atom],
+    timeout: Duration,
+) -> Result<(), CoverLiveError> {
+    for module in modules {
+        let (pending_id, msg) = rpc.call(
+            known_atom("code"),
+            known_atom("reset_coverage"),
+            args_reset_coverage(module),
+        );
+        send_msg(adapter, msg)?;
+        let reply = drive_pending(adapter, rpc, pending_id, timeout, "code:reset_coverage/1")?;
+        parse_reset_coverage(reply)?;
+    }
+    Ok(())
+}
+
+fn update_anchor_actions<A: Adapter>(
+    rpc: &mut Rpc,
+    adapter: &mut A,
+    pid: &Pid,
+    actions: Vec<CleanupAction>,
+    timeout: Duration,
+) -> Result<(), CoverLiveError> {
+    use rizer_anchor::args_update_anchor;
+    let (pending_id, msg) = rpc.call(
+        known_atom("rizer_companion"),
+        known_atom("update_anchor"),
+        args_update_anchor(pid, actions),
+    );
+    send_msg(adapter, msg)?;
+    let reply = drive_pending(
+        adapter,
+        rpc,
+        pending_id,
+        timeout,
+        "rizer_companion:update_anchor/2",
+    )?;
+    match &reply {
+        Term::Atom(a) if a.as_str() == "ok" => Ok(()),
+        _ => Err(CoverLiveError::UnexpectedReply {
+            context: "rizer_companion:update_anchor/2",
+            term: rizer_etf::describe_term(&reply),
+        }),
+    }
+}
+
+fn cleanup_anchor_now<A: Adapter>(
+    rpc: &mut Rpc,
+    adapter: &mut A,
+    pid: &Pid,
+    timeout: Duration,
+) -> Result<(), CoverLiveError> {
+    let args = args_cleanup_anchor_term(pid);
+    let (pending_id, msg) = rpc.call(
+        known_atom("rizer_companion"),
+        known_atom("cleanup_anchor"),
+        args,
+    );
+    send_msg(adapter, msg)?;
+    let reply = drive_pending(
+        adapter,
+        rpc,
+        pending_id,
+        timeout,
+        "rizer_companion:cleanup_anchor/1",
+    )?;
+    decode_cleanup_now_reply(reply)
+}

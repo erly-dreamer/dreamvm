@@ -1438,6 +1438,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "rizer-cover-live"
+version = "0.0.0"
+dependencies = [
+ "rizer-anchor",
+ "rizer-beam-format",
+ "rizer-cluster",
+ "rizer-cluster-fanout",
+ "rizer-companion-beams",
+ "rizer-cover",
+ "rizer-dist-pool",
+ "rizer-erl-ast",
+ "rizer-erl-rewrite",
+ "rizer-erldist",
+ "rizer-erldist-blocking",
+ "rizer-etf",
+ "rizer-otp-harness",
+ "rizer-rpc",
+ "rizer-symbols",
+ "thiserror",
+]
+
+[[package]]
 name = "rizer-cprof"
 version = "0.0.0"
 dependencies = [
