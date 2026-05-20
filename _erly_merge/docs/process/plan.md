@@ -34,117 +34,40 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Foundation buildout (Waves 1-5) COMPLETE.** `rizer-cover-live`
-shipped `ready (v0.1)`, the Wave 5 capstone -- the last of the
-nine new + four widened crates. Native coverage (four `code:`
-BIFs) and form-patch coverage (Function / FunctionCounters / Line /
-LineCounters / Branch on Erlang; line coverage on Elixir via the
-`elixir_erl` backend conversion) both work end-to-end and are
-real-OTP-validated. Next item is a maintainer decision: pull from
-*Up next* (wishlist follow-ups) or the post-buildout roadmap
-(`docs/design/02-roadmap.md` "Upcoming": `rizer-cluster-mutate`,
-`rizer-rollout`, the cluster explorer application, `rizer-erl-ast`
-`Module -> Term` encoder if a second consumer appears). No item is
-pulled into *Now* yet.
+**Elixir-AST pair buildout -- second half: `rizer-elixir-dbgi`.**
+`rizer-elixir-quoted` shipped `ready (v0.1)` (see *Last completed*).
+Next is `rizer-elixir-dbgi` (layer 2, sibling of `rizer-erl-ast` per
+ADR 0009): a Term decoder lifting the Elixir-Dbgi `metadata` + `specs`
+payload (`rizer-beam-format::DebugInfo::Elixir`) into a typed
+`ElixirDbgi` (module, definitions, attributes, struct, specs, types,
+callbacks, compile_opts; clause bodies as raw `Term` at v0.1). Unlike
+quoted, this crate **requires a differential oracle** per ADR 0008
+(`gen-elixir-dbgi-oracle`, same pattern as rizer-erl-ast's), real
+`.beam` fixtures compiled from hand-rolled `.ex` via the pinned Elixir,
+and forward-compat `UnknownVersion` handling. Reject the diarizer
+silent-Nil-substitution pattern (by-design.md). Scope:
+`docs/crates/rizer-elixir-dbgi.md`. Not yet dispatched.
 
 ## Last completed
 
-**Wave 5 chunk B: `rizer-cover-live` form-patch path + v0.1 flip.**
-The full form-patch arc across cover-live, rizer-erl-rewrite, and
-the companion: companion v3 (`cover_instrument`/`read`/`uncover`,
-source-transport variant, beams regenerated OTP 26/27/28);
-`InstrumentSite::EveryLine` (statement-level per-line bumps) added
-to rizer-erl-rewrite; form-patch Function/Branch then Line/LineCounters
-wired; Elixir line coverage via peer-side
-`elixir_erl:debug_info(erlang_v1, ...)` conversion; cluster
-form-patch; `CompanionRequired` probe; `AlreadyCovered`
-double-instrument guard. Architecture decision (Open Q0): ship
-instrumented modules as source via the round-trip-faithful
-`print_module` rather than build a `Module -> Term` encoder (YAGNI).
-Three OTP/Elixir footguns recorded (`+line_coverage` strips
-abstract_code; `:elixir_erl` debug-info needs the peer-side backend
-callback; native `get_coverage` Level-vs-Mode + load-ordering). A
-fresh-eyes review caught DoD gaps (cluster form-patch stub, dead
-`CompanionRequired`, missing form-patch lifecycle tests, native
-LineCounters realotp) -- all closed before the flip. Deferred with
-engineering reasons: per-module `Auto` Dbgi fallback (rules 2/4 --
-explicit `FormPatch` is the documented Elixir path), branch->source
-reverse-mapping precision, comprehension-qualifier instrumentation. (Chunk A -- the native
-path, found wrong on first buildout and corrected against real
-OTP 28.3 -- is the prior chunk; its defect story lives in git and
-`docs/upstream-footguns.md`.)
-
-## _Last completed (previous)
-
-**Pre-Wave-5 cleanup chunk.** Twelve landed pieces:
-
-- **`Rpc::set_default_gleader` -- root cause for eprof/fprof
-  hang.** Standalone reproducers against OTP 28.3 showed
-  user_drv on `-noshell` is alive and responsive in either
-  mode; the original `#[ignore]` diagnosis was wrong (third
-  case in the session of a confident `#[ignore]` comment
-  naming the wrong OTP mechanism). The actual cause: rex
-  sets the worker's GL to the request's `Gleader` slot
-  (`rpc.erl:176`); Erlang's `spawn`-GL-inheritance rule
-  propagates that GL into the eprof/fprof gen_server which
-  outlives the worker; subsequent `io:format/2` on the
-  gen_server (no explicit Fd, `eprof.erl:791`) writes to
-  our dead synthesised `self_pid` and hangs without
-  monitor-fallback. Fix: `Rpc::set_default_gleader(Some(Pid))`
-  populates the `Gleader` slot of subsequent envelopes; each
-  `-live` crate's `connect` performs one `erlang:whereis(user)`
-  RPC at session start and feeds the peer-side `user` pid as
-  the default. Re-enables 4 realotp tests (1 eprof + 3
-  fprof); 10/10 and 5/5 soak stable. Subsumes the previous
-  loop's MONITOR_P diagnostic for these tests.
-- **MONITOR_P auto-reply for fake `self_pid`.** Separate
-  bug-class fix for the same root cause family. When a peer
-  monitors our synthesised `self_pid` and emits the wire
-  signal (path (a) per the footgun entry; OTP can also take
-  path (b) and synthesise the DOWN locally), v0.1 dropped
-  the inbound `MONITOR_P` silently. Fix adds an outbound
-  queue to `Rpc` (populated by `on_event`, drained via
-  `take_outbound`); 17 `-live` driver loops + cluster /
-  harness / anchor / trace-live drivers each gain a drain
-  pattern. Four `rpc_unit` tests pin the behaviour. Closes
-  the wire-signal half of the synthesised-GL bug class;
-  `set_default_gleader` (above) closes the
-  no-monitor-fallback half. The stewardship paragraph on
-  the outbound-queue pattern documents the shape for future
-  state machines.
-- **Q5 OTP-correct simultaneous-connect tiebreak.** v0.1's
-  "second arrival displaces first" was strictly wrong; the
-  fix wires up the `AcceptDecision` predicate on the
-  listener with OTP's lexicographic atom-comparison rule
-  (`net_kernel.erl:1500-1542`, `dist_util.erl:336/341`).
-  Pending outbounds tracked in an `Arc<Mutex<HashSet>>`
-  populated by `connect` / `connect_at_addr` via RAII.
-  Three unit tests exercise the predicate end-to-end via
-  `#[doc(hidden)] pub _test_mark_outbound_pending`.
-- **`rpc:block_call` reachability.** `dispatch_rex` now
-  recognises both `{call, ...}` and `{block_call, ...}`
-  request shapes. Realotp test
-  (`block_call_reaches_process_info_responder`) exercises
-  the path via `rpc:block_call`.
-Plus six secondary pieces that ride on the chunk:
-sibling-flake `try_with_retry` adoption across 5 tests
-(rizer-node + rizer-trace-live); `LocalCaller` alignment in
-`OtpFixture::wait_for_registered_name` and trace-live's
-`wait_for_dbg_clear`; standalone-repro discipline paragraph
-in `test-discipline.md` (now three cases of misdiagnosed
-`#[ignore]` mechanisms); state-machine outbound-queue
-pattern paragraph in `simplicity.md`; Open Q 12 test-seam
-re-audit (4 -> 7); Wave 5 test-infrastructure design pass
-(no new harness primitives; clarified
-`rizer-cover-live.md`'s "three-node cluster" framing).
-
-The four wishlist follow-up items the prior *Now* listed
-turned out to be already shipped in earlier chunks
-(sys/supervisor destructive realotp, chained-
-`compile_and_load` self-test, eprof-live -> rizer-file dep
-migration). Verified by re-running the suites; only the
-`wait_for_registered_name` alignment was actually new
-work in that group.
+**`rizer-elixir-quoted` v0.1 buildout + flip.** The source-text
+structural scanner for Elixir (layer 3, over tree-sitter-elixir via
+`rizer-source`; template sibling `rizer-exdoc`). `extract(&str) ->
+ElixirSource` + `probe(&str) -> bool`, both total; surfaces module
+defs (nested preserved, not flattened), the six function-flavored
+definition kinds with kind/visibility, both body shapes (`do:`
+short-form -> `body_span None`), syntactic default-arg arity, and the
+four module-relationship calls (`use`/`import`/`alias`/`require`),
+with `alias Foo.{Bar,Baz}` multi-entry expansion. Non-literal-dotted
+names silently skipped (not coerced). 86 unit/integration tests + 1
+doctest; two hand-rolled fixtures compile under the pinned toolchain.
+No differential oracle by design (running `Code.string_to_quoted/2`
+would conflate scanning with macro-expansion-tier semantics). Probe
+node-shapes recorded in the scanner doc-comments (`alias A.B.C` is a
+single token split on `.`; `defguard ... when` has no `do_block`;
+multi-alias uses a `dot`+`tuple` shape). Fresh-eyes review found no
+BLOCKERs; two nits fixed (early-exit `?` -> `continue` for keyword-pair
+error-recovery resilience; dropped dead `expand_multi_alias` params).
 
 ## Up next
 
@@ -168,11 +91,10 @@ this loop. See *Last completed*.)
 
 ### Other active threads (parked behind the buildout)
 
-- **`rizer-elixir-quoted` + `rizer-elixir-dbgi` buildout.** Two
-  scope docs landed in the Elixir-AST design pass. Both remain
-  `anticipated` and land when the foundation buildout creates
-  breathing room. Scope: `docs/crates/rizer-elixir-quoted.md`,
-  `docs/crates/rizer-elixir-dbgi.md`.
+- **`rizer-elixir-dbgi` buildout.** Active -- the second half of
+  the Elixir-AST pair is the current *Now* item (see above).
+  `rizer-elixir-quoted` half landed `ready (v0.1)`. This entry
+  retires when dbgi lands.
 - **Phase 9.5 sequence.** Nine ADR-0017 BIF-query pairs +
   three lifecycle wrappers shipped. Two BIFs deferred with
   documented unblock triggers (`supervisor:which_child/2` --
@@ -199,11 +121,10 @@ this loop. See *Last completed*.)
 
 ## Recent discoveries
 
-(empty -- the chunk-A native-path defects were fixed and shipped;
-verified OTP coverage semantics live in `docs/upstream-footguns.md`
-("Native code coverage"), and the "run realotp at buildout when OTP
-is present, do not leave `#[ignore]`-gated" lesson is now in
-`docs/stewardship/test-discipline.md`.)
+(empty -- the elixir-quoted buildout surfaced one out-of-scope flake,
+routed to *Open questions* below: `rizer-eprof-live::realotp
+manual_named_profiling_observes_workload` failed once in preflight
+with `NothingToAnalyze` and passed clean on immediate re-run.)
 
 ## Eventually
 
@@ -264,6 +185,16 @@ runs.
   non-deterministic oracle scenarios are a known deferred item.
   Detail in `docs/crates/rizer-erldist.md` Open Q8 and
   `crates/xtask/src/oracle/erldist_canon.rs`.
+- **`rizer-eprof-live::realotp manual_named_profiling_observes_workload`
+  flake.** Failed once in a full preflight with `analyze():
+  NothingToAnalyze` (the sampled profiling window observed no workload),
+  passed clean on immediate re-run (saw `application_controller`
+  traffic). Same eprof/fprof realotp timing-flake family the
+  `set_default_gleader` + `try_with_retry` work touched, but this
+  test apparently still races a quiet workload window. Candidate fix:
+  busier/longer-pinned workload or a `try_with_retry` wrapper around
+  the analyze assertion. Out of scope for the Elixir-AST pair; pick up
+  when next in rizer-eprof-live.
 Crate-specific open questions live in the *Open questions*
 section of each crate's scope doc under `docs/crates/`. Pull
 the relevant scope doc when working on that crate; the

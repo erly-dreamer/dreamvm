@@ -454,7 +454,7 @@ when the crate actually lands. Scope docs at
 | `rizer-behaviours`             | 4    | 8     | ready (v0.1) |
 | `rizer-edoc`                   | 3    | 8     | ready (v0.1) |
 | `rizer-exdoc`                  | 3    | 8     | ready (v0.1) |
-| `rizer-elixir-quoted`          | 3    | 8     | anticipated |
+| `rizer-elixir-quoted`          | 3    | 8     | ready (v0.1) |
 | `rizer-elixir-dbgi`            | 2    | 8     | anticipated |
 | `rizer-elixir-spec`            | 3    | 8     | candidate |
 | `rizer-project-lock`           | 4    | 8     | ready (v0.1) |

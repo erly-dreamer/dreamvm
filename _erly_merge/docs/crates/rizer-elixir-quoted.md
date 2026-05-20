@@ -1,6 +1,6 @@
 # rizer-elixir-quoted
 
-Status: anticipated
+Status: ready
 Release: v0.1
 Layer: 3 (uses `rizer-source`)
 
