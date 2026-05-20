@@ -546,4 +546,3 @@ fn decode_start_phases(
     }
     Ok(Some(phases))
 }
-

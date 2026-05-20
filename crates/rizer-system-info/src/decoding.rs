@@ -10,13 +10,9 @@
 //! - [`parse_system_flag_reply`]: decodes a `system_flag(Flag, Value)` previous-value reply.
 
 use rizer_etf::{
-    BigInt, Sign, Term,
-    decode_string as etf_decode_string,
-    describe_term,
-    expect_bool as etf_expect_bool,
-    expect_list_ref as etf_expect_list_ref,
-    expect_nonneg_integer as etf_expect_nonneg_integer,
-    expect_tuple_ref as etf_expect_tuple_ref,
+    BigInt, Sign, Term, decode_string as etf_decode_string, describe_term,
+    expect_bool as etf_expect_bool, expect_list_ref as etf_expect_list_ref,
+    expect_nonneg_integer as etf_expect_nonneg_integer, expect_tuple_ref as etf_expect_tuple_ref,
 };
 use rizer_symbols::NodeName;
 

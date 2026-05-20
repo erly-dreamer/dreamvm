@@ -15,14 +15,9 @@
 //! against.
 
 use rizer_etf::{
-    Term,
-    decode_string as etf_decode_string,
-    describe_term,
-    expect_atom as etf_expect_atom,
-    expect_bool as etf_expect_bool,
-    expect_list_ref as etf_expect_list_ref,
-    expect_nonneg_integer as etf_expect_nonneg_integer,
-    expect_pid as etf_expect_pid,
+    Term, decode_string as etf_decode_string, describe_term, expect_atom as etf_expect_atom,
+    expect_bool as etf_expect_bool, expect_list_ref as etf_expect_list_ref,
+    expect_nonneg_integer as etf_expect_nonneg_integer, expect_pid as etf_expect_pid,
     expect_tuple_ref as etf_expect_tuple_ref,
 };
 use rizer_symbols::{Atom, Pid};
