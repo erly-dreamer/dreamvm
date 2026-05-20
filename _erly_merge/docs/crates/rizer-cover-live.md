@@ -784,12 +784,13 @@ crate does.
   Branch / Line / LineCounters) against an Erlang module compiled
   with `+debug_info`; Elixir line coverage via the form-patch
   `elixir_erl` backend conversion. The three-fixture cluster survey
-  (`tests/cluster_realotp.rs`) stays `#[ignore]`-gated -- not merely
-  for 3-BEAM weight, but because the form-patch scenarios hit a real
-  60-120s stall under rapid succession (see *Open question: cluster
-  begin stale-adapter reuse* below); the native-path scenarios are
-  fast and reliable. Per-test scenarios mirror `rizer-anchor`'s
-  ephemeral-node pattern via `rizer_otp_harness::OtpFixture`.
+  (`tests/cluster_realotp.rs`) runs by default (self-skips without
+  `epmd`/`erl`), serialised intra-binary by `TEST_SERIAL_LOCK`. It was
+  formerly `#[ignore]`-gated for a 60-120s form-patch stall now fixed
+  (dead-on-arrival pool connections; the connector `health_check`s before
+  returning -- see *Open question 0* below). Per-test scenarios mirror
+  `rizer-anchor`'s ephemeral-node pattern via
+  `rizer_otp_harness::OtpFixture`.
 - `pub use rizer_etf::TermDescription;` in `error.rs`; no
   local redefinition. `pub use rizer_erl_rewrite::BranchLabel;`
   in `types.rs` (re-exported from the crate root) for
@@ -901,46 +902,36 @@ No tokio, no async-std, no salsa. No logging.
 
 ## Open questions
 
-0. **Cluster `begin` stale-adapter reuse -> 60-120s stall (form-patch
-   cluster tests).** Root-caused via per-phase instrumentation. The
-   `tests/cluster_realotp.rs` form-patch scenarios
-   (`three_node_form_patch_survey_all_succeed`,
-   `form_patch_one_node_down_mid_session`) stall ~60s (sometimes 120s)
-   under rapid succession; the native-path scenarios do not. The 60s is
-   *not* in any RPC `drive_pending` (all four were tagged and none timed
-   out) and *not* in `connect()` (handshake succeeds fast). The exact
-   chain:
-   - `ClusterCoverSession::begin`'s first-pass `pool.fan_out(begin_peer)`
-     fails for one peer (the longer form-patch `begin_peer` -- companion
-     `load_binary`, `cover_instrument` -- has more exposure to the
-     net_kernel early-life connection-teardown race than the native
-     path). `begin_peer` returns `Err`.
-   - **`Pool::fan_out` does not learn the connection died.** The closure
-     observing a `Closed` (and returning `Err`) leaves the peer `Up` in
-     the pool with a now-dead adapter; `fan_out` only collects the `Err`
-     into `failures`.
-   - `begin`'s retry loop calls `retry_begin_peers` -> `get_or_connect`,
-     which returns the **stale `Up` adapter instantly** (~17us, no
-     reconnect). `begin_peer` sends `code:coverage_support/0` on the dead
-     connection and waits the full `TickConfig::net_ticktime` (~60s) for
-     dead-peer detection to fire `Closed` -> `Status::Unknown` -> `Err`
-     at ~59.6s (just under the 60s per-call deadline, so no timeout).
-   - The *next* retry's `pool.tick` finally observes the close, marks the
-     peer `Reconnecting`, reconnects fresh (~1s), and `begin_peer`
-     succeeds in ~70ms. 120s = two such cycles.
-   The pid/ref-uniqueness fix (each `Rpc` now gets a distinct
-   `self_pid` / reference namespace) was landed alongside this
-   investigation -- a real OTP-modelling divergence -- but did not
-   resolve this stall; the stall is the pool reusing a dead adapter, not
-   identity collision. **Recommended fix (foundation, design-first):**
-   `rizer-dist-pool` must not hand out an adapter whose connection has
-   died -- e.g. after a `fan_out` op returns `Err`, health-check the
-   adapter (zero-timeout poll) and transition the peer to `Reconnecting`
-   on a closed/`PeerNotResponding` state, so the retry reconnects fresh
-   instead of waiting net_ticktime on the corpse. Needs verification
-   across all pool consumers (`rizer-cluster-fanout`, this crate).
-   Related: the same-node-name rapid-reconnect footgun in
-   `docs/upstream-footguns.md`.
+0. **[RESOLVED] Cluster form-patch 60-120s stall -- dead-on-arrival
+   pool connections.** The `tests/cluster_realotp.rs` form-patch scenarios
+   stalled ~60s (sometimes 120s); the native-path scenarios did not.
+   Root-caused via per-phase + per-connection instrumentation (none of the
+   four `drive_pending` timeout paths fired, and `connect()` itself was
+   fast -- the time was net_ticktime dead-peer detection on a silent
+   connection). The mechanism, confirmed against OTP `net_kernel`:
+   - The pool's connector reconnects under the same local node name
+     (`covcluster3_client`) used for every peer. When a peer still holds
+     our prior `up` connection, `net_kernel`'s `accept_pending`
+     (`net_kernel.erl`: the `state=up` arm) parks the new same-name
+     connection in **`up_pending`** -- the dist handshake completes (so
+     `connect()` returns `Ok`) but the peer routes/ticks nothing on it
+     until its own `net_ticktime` (~60s) evicts the stale `up`.
+   - The pool marked that connection `Up` and handed it to `begin_peer`,
+     whose first RPC then waited the full net_ticktime. Instrumentation of
+     the connector showed these connections fail an immediate
+     `health_check` with "connection is already closed" in ~150us (the
+     peer closes the limbo/early-life connection right after handshake).
+   **Fix (landed):** the pool connector now `health_check`s each
+   connection (a real `erlang:node/0` RPC, 2s timeout) before returning
+   it; a dead-on-arrival connection is rejected in microseconds and the
+   pool retries with a fresh connect, so no RPC ever eats net_ticktime.
+   This is the same readiness-probe discipline `connect_live_with_retry`
+   uses for single-peer tests; the `Pool::with_connector` contract now
+   documents that connectors must return a live connection. The cluster
+   tests are un-`#[ignore]`d and run reliably (8/8, ~20-25s). The
+   pid/ref-uniqueness fix landed alongside was a separate real OTP-modelling
+   divergence (it did not by itself resolve this stall). Related: the
+   same-node-name rapid-reconnect footgun in `docs/upstream-footguns.md`.
 1. **Cross-module snapshot atomicity.** The current shape
    reads counters module-by-module; traffic during the survey
    moves counters on already-read modules. A consumer

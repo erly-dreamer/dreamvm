@@ -112,6 +112,29 @@ impl<A: Adapter> Pool<A> {
     /// The connector is called each time the pool needs to establish or
     /// re-establish a connection to a peer. It captures whatever per-adapter
     /// configuration the consumer needs (cookie, handshake identity, options).
+    ///
+    /// # The connector must return a *live* connection
+    ///
+    /// The pool treats any `Ok(adapter)` the connector returns as immediately
+    /// usable and marks the peer `Up`. A dist handshake completing does **not**
+    /// guarantee the connection will stay up: the peer's `net_kernel` can close
+    /// a freshly-handshaked connection during its early-life setup, and a
+    /// reconnect under a node name the peer still has connected lands in
+    /// `net_kernel`'s `up_pending` state -- handshaked, but never serviced or
+    /// ticked until the peer's own `net_ticktime` (~60s) evicts the stale
+    /// entry. If the connector returns such a connection, the pool hands it to
+    /// a consumer whose first RPC then blocks the full `net_ticktime`.
+    ///
+    /// Therefore a connector that opens blocking dist connections **should
+    /// verify liveness before returning** -- e.g. a one-shot
+    /// `DistConnection::health_check` (a real `erlang:node/0` RPC) with a short
+    /// timeout, returning `Err(ConnectError::…)` if it fails. An already-closed
+    /// connection fails the probe in microseconds and an `up_pending` one fails
+    /// at the probe timeout; either way the pool retries (per its
+    /// `ReconnectPolicy`) instead of declaring a dead connection `Up`. This
+    /// mirrors the single-peer sentinel discipline in
+    /// `rizer_otp_harness::OtpFixture::connect_live_with_retry`. See
+    /// `crates/rizer-cover-live/tests/cluster_realotp.rs` for the pattern.
     pub fn with_connector<F>(config: PoolConfig, connector: F) -> Self
     where
         F: FnMut(&NodeName) -> Result<A, ConnectError> + 'static,

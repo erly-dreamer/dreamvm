@@ -1,19 +1,22 @@
 //! Real-OTP cluster integration tests for `rizer-cover-live`.
 //!
-//! All tests are `#[ignore]`-gated. Three concurrent BEAMs are heavy under
-//! workspace-parallel preflight load; run directly:
-//!   cargo test -p rizer-cover-live --test cluster_realotp -- --ignored
+//! These self-skip (via `OtpFixture::start` returning `None`) when `epmd` /
+//! `erl` are absent, and otherwise run by default like the rest of the
+//! realotp suite. `TEST_SERIAL_LOCK` serialises tests within this binary so
+//! at most one three-node test runs at a time (three BEAMs each).
 //!
-//! Rationale for keeping `#[ignore]`: three BEAMs per test, each with two
-//! aux connections, saturates the host under workspace-parallel `cargo test
-//! --workspace`. The tests are explicitly green-confirmed before each commit
-//! (per the CLAUDE.md gate). See `TEST_SERIAL_LOCK` for intra-binary
-//! serialisation; `TIMEOUT` is 60s for the same reason as cluster-fanout.
+//! These were formerly `#[ignore]`-gated, nominally for 3-BEAM weight. The
+//! real reason they were unreliable was a connector that handed
+//! dead-on-arrival connections to the pool: a same-name reconnect to a peer
+//! that still held our prior `up` connection landed in net_kernel
+//! `up_pending` limbo (handshake OK, never serviced/ticked), and the first
+//! RPC then ate the full net_ticktime (~60s, sometimes 120s). The connector
+//! now `health_check`s each connection before returning it (see
+//! `PeerConnectInfo::connect`), so the pool retries dead connections in
+//! milliseconds instead. With that fixed they run reliably by default.
 //!
 //! Three-fixture cluster scenario modelled on
 //! `crates/rizer-cluster-fanout/tests/realotp.rs`.
-//! `TEST_SERIAL_LOCK` serialises tests within this binary so at most one
-//! three-node test runs at a time.
 //!
 //! # Design
 //!
@@ -114,8 +117,26 @@ impl PeerConnectInfo {
         let local_node = NodeName::parse(&format!("{}@127.0.0.1", self.identity_short)).unwrap();
         let identity =
             HandshakeIdentity::new(local_node, 1, HandshakeRole::Initiator, DFlags::default());
-        rizer_erldist_blocking::connect(&identity, &self.peer, &self.cookie, &self.opts)
-            .map_err(|e| ConnectError::Underlying(e.to_string()))
+        let mut conn =
+            rizer_erldist_blocking::connect(&identity, &self.peer, &self.cookie, &self.opts)
+                .map_err(|e| ConnectError::Underlying(e.to_string()))?;
+        // Readiness probe before handing the connection to the pool. A dist
+        // handshake succeeding does NOT mean the connection will stay up: a
+        // freshly-handshaked connection can be closed immediately by the peer
+        // (net_kernel early-life teardown), or -- for a same-name reconnect to
+        // a peer that still holds our prior `up` connection -- be parked in
+        // net_kernel `up_pending` limbo, handshaked but never serviced/ticked,
+        // until the peer's own net_ticktime (~60s) evicts the stale entry.
+        // `health_check` (a real `erlang:node/0` RPC) surfaces both fast: an
+        // already-closed connection fails in microseconds; an up_pending one
+        // fails at the probe timeout. Either way we reject so the pool retries
+        // with a fresh connect instead of declaring a dead connection `Up` and
+        // letting the first real RPC eat the full net_ticktime. Mirrors the
+        // single-peer `OtpFixture::connect_live_with_retry` sentinel discipline.
+        match conn.health_check(Duration::from_secs(2)) {
+            Ok(_) => Ok(conn),
+            Err(e) => Err(ConnectError::Underlying(format!("health_check: {e}"))),
+        }
     }
 }
 
@@ -427,7 +448,6 @@ fn start_cover_node(name: &str, tmpdir: &str) -> Option<OtpFixture> {
 /// All three peers land in `FleetResult::successes`; each has a non-empty
 /// `covworker` coverage entry (confirming the module was instrumented and hit).
 #[test]
-#[ignore]
 fn three_node_survey_all_succeed() {
     if !epmd_available() || !erl_available() {
         return;
@@ -536,7 +556,6 @@ fn three_node_survey_all_succeed() {
 /// After f3 is dropped: peer3 lands in failures or skipped (timing-dependent);
 /// the other two remain in successes.
 #[test]
-#[ignore]
 fn one_node_down_mid_session_lands_in_non_successes() {
     if !epmd_available() || !erl_available() {
         return;
@@ -640,7 +659,6 @@ fn one_node_down_mid_session_lands_in_non_successes() {
 /// source to `rizer_companion:cover_instrument/3` via the per-peer anchor
 /// (installed by `RequireAnchor`). No reload is required after begin.
 #[test]
-#[ignore]
 fn three_node_form_patch_survey_all_succeed() {
     if !epmd_available() || !erl_available() {
         return;
@@ -742,7 +760,6 @@ fn three_node_form_patch_survey_all_succeed() {
 /// Drop one fixture mid-session (form-patch path); next survey reflects the
 /// disconnect -- dropped peer lands in failures or skipped, other two succeed.
 #[test]
-#[ignore]
 fn form_patch_one_node_down_mid_session() {
     if !epmd_available() || !erl_available() {
         return;
