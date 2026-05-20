@@ -198,7 +198,13 @@ impl EpmdGuard {
     /// EPMD round trip) to confirm the daemon is listening; this
     /// constructor does not block on readiness.
     pub fn start(port: u16) -> Option<Self> {
+        // `-relaxed_command_check` lets the `epmd -port P -kill` in `Drop`
+        // succeed even when a node is still (transiently) registered. Without
+        // it, `-kill` refuses while a node is alive, and since `epmd -daemon`
+        // double-forks (our `Child` is the already-exited launcher, so
+        // `Child::kill` is a no-op), the daemon would leak. See the Drop impl.
         let child = Command::new("epmd")
+            .arg("-relaxed_command_check")
             .arg("-daemon")
             .arg("-port")
             .arg(port.to_string())
