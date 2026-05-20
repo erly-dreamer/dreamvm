@@ -5,6 +5,7 @@
 //! inbound distribution events back to their pending callers.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use rizer_erldist::{DistEvent, DistMessage, MonitorTarget, SpawnOption, SpawnResult};
@@ -201,6 +202,18 @@ enum PendingEntry {
     Cancelled,
 }
 
+/// Node-global incarnation counter modelling the BEAM runtime's pid/ref
+/// allocator. A real Erlang node hands out a fresh pid to every spawned
+/// process and a fresh reference to every `make_ref/0`, unique within the
+/// node incarnation; two processes never share a pid and `make_ref` never
+/// repeats. Each [`Rpc`] is a distinct caller "process" on our node, so it
+/// claims a unique slice of this counter at construction: a unique
+/// `self_pid` and a per-`Rpc` reference namespace that cannot collide with
+/// any other `Rpc`'s. One process-wide counter is sufficient -- references
+/// and pids also carry the node atom, so distinct nodes never collide
+/// regardless. See `Rpc::new` / `Rpc::fresh_ref`.
+static NEXT_RPC_INSTANCE: AtomicU64 = AtomicU64::new(0);
+
 /// A sans-io state machine for OTP `rpc` and `erpc` calls.
 ///
 /// Encodes typed requests as [`DistMessage`] values and matches inbound
@@ -213,10 +226,14 @@ enum PendingEntry {
 /// deadline wheel.
 #[derive(Debug)]
 pub struct Rpc {
-    /// Synthesised once at `Rpc::new` time; reused for every call. See
-    /// scope doc "Notes on design choices" -- shared pid saves one
-    /// allocation per call; rex uses send-not-monitor so uniqueness is
-    /// not load-bearing.
+    /// Synthesised once at `Rpc::new` time; reused for every call (one
+    /// `Rpc` models one caller process, which keeps one pid for its
+    /// lifetime). The id/serial are drawn from [`NEXT_RPC_INSTANCE`] so
+    /// each `Rpc` has a *distinct* pid -- like distinct spawned processes
+    /// on a real node. (Previously this was fixed at `<node.0.0>` for
+    /// every `Rpc`; that collided across the per-peer `Rpc`s a `Pool`
+    /// fan-out creates, diverging from OTP's per-incarnation pid
+    /// uniqueness.)
     self_pid: Pid,
     /// Atom identifying the local node, derived from `LocalCaller::node`.
     /// Reused for synthesised `Pid` and `Ref` values.
@@ -253,8 +270,16 @@ pub struct Rpc {
     /// Required for erpc entry points; checked at call time.
     spawn_negotiated: bool,
     /// Monotonic counter feeding `Reference` id words. Each call consumes
-    /// one increment.
+    /// one increment. Combined with `ref_instance_word` (the third id word)
+    /// so references stay unique across every `Rpc` on the node, not just
+    /// within this one -- mirroring `make_ref/0`'s node-wide uniqueness.
     next_alias_counter: u64,
+    /// Third `Reference` id word: this `Rpc`'s incarnation slice from
+    /// [`NEXT_RPC_INSTANCE`], with the high bit set so the word is always
+    /// non-zero (keeps `Ref::new`'s zero-stripping from collapsing it).
+    /// Distinct per `Rpc`, so two `Rpc`s never emit the same reference even
+    /// though each counts its own `next_alias_counter` from 0.
+    ref_instance_word: u32,
     /// Monotonic counter for `PendingId` values. Never reused.
     next_pending_id: u64,
     pending: HashMap<PendingId, PendingEntry>,
@@ -318,7 +343,20 @@ impl Rpc {
     /// [`NonZeroU32`]: std::num::NonZeroU32
     pub fn new(local: LocalCaller, spawn_negotiated: bool) -> Rpc {
         let self_node_atom = atom_from_node_name(&local);
-        let self_pid = Pid::new(self_node_atom.clone(), 0, 0, local.creation.get());
+        // Claim a unique incarnation slice, modelling a freshly spawned
+        // process getting a fresh pid + a private make_ref namespace on a
+        // real node. `id`/`serial` split the 64-bit instance so the pid is
+        // unique across every `Rpc`; the low 31 bits (high bit forced on)
+        // become the reference's third id word so references never collide
+        // across `Rpc`s either.
+        let instance = NEXT_RPC_INSTANCE.fetch_add(1, Ordering::Relaxed);
+        let self_pid = Pid::new(
+            self_node_atom.clone(),
+            instance as u32,
+            (instance >> 32) as u32,
+            local.creation.get(),
+        );
+        let ref_instance_word = (instance as u32) | 0x8000_0000;
 
         Rpc {
             self_pid,
@@ -336,6 +374,7 @@ impl Rpc {
             execute_cast_atom: known_atom("execute_cast"),
             spawn_negotiated,
             next_alias_counter: 1,
+            ref_instance_word,
             next_pending_id: 1,
             pending: HashMap::new(),
             alias_index: HashMap::new(),
@@ -1339,13 +1378,15 @@ impl Rpc {
         self.next_alias_counter += 1;
         let lo = counter as u32;
         let hi = (counter >> 32) as u32;
-        // Trailing constant `1` keeps `Ref::new`'s zero-stripping from
-        // collapsing the high word when `hi == 0`, so every counter
-        // value yields a distinct three-word reference.
+        // The third word is this `Rpc`'s instance slice (high bit set, so
+        // always non-zero -- which also keeps `Ref::new`'s zero-stripping
+        // from collapsing the word when `hi == 0`). Words [0,1] make the
+        // reference unique within this `Rpc`; word [2] makes it unique
+        // across every `Rpc` on the node, mirroring node-wide `make_ref/0`.
         Ref::new(
             self.self_node_atom.clone(),
             self.self_creation,
-            &[lo, hi, 1],
+            &[lo, hi, self.ref_instance_word],
         )
         .expect("creation non-zero and ids slice length 3")
     }

@@ -74,8 +74,51 @@ fn new_synthesises_self_pid_with_local_creation() {
     let pid = r.self_pid();
     assert_eq!(pid.creation(), 7);
     assert_eq!(pid.node().as_str(), "rizer@host");
-    assert_eq!(pid.id(), 0);
-    assert_eq!(pid.serial(), 0);
+}
+
+/// Each `Rpc` is a distinct caller "process" on the node and must claim a
+/// distinct pid -- a real node never hands two processes the same pid.
+/// Previously every `Rpc` synthesised `<node.0.0>`, which collided across
+/// the per-peer `Rpc`s a pool fan-out creates.
+#[test]
+fn distinct_rpcs_get_distinct_self_pids() {
+    let a = rpc();
+    let b = rpc();
+    assert_ne!(
+        (a.self_pid().id(), a.self_pid().serial()),
+        (b.self_pid().id(), b.self_pid().serial()),
+        "two Rpcs on the same node must not share a pid"
+    );
+}
+
+/// References must be unique across `Rpc`s, like node-wide `make_ref/0` --
+/// two `Rpc`s issuing their first call must not emit the same alias ref.
+#[test]
+fn distinct_rpcs_emit_distinct_reference_namespaces() {
+    // Extract the alias `Ref` from a `$gen_call` RegSend envelope:
+    // {'$gen_call', {Pid, [alias|Ref]}, Request}.
+    fn call_alias(msg: &DistMessage) -> Ref {
+        let DistMessage::RegSend { message, .. } = msg else {
+            panic!("expected RegSend, got {msg:?}");
+        };
+        let Term::Tuple(top) = message else {
+            panic!("envelope not a tuple");
+        };
+        let Term::Tuple(from_with_alias) = &top[1] else {
+            panic!("second element not a tuple");
+        };
+        alias_ref(&from_with_alias[1]).clone()
+    }
+
+    let mut a = rpc();
+    let mut b = rpc();
+    let (_, msg_a) = a.call(atom("erlang"), atom("node"), Term::Nil);
+    let (_, msg_b) = b.call(atom("erlang"), atom("node"), Term::Nil);
+    assert_ne!(
+        call_alias(&msg_a),
+        call_alias(&msg_b),
+        "two Rpcs must not emit colliding alias refs"
+    );
 }
 
 // ---------------------------------------------------------------------------

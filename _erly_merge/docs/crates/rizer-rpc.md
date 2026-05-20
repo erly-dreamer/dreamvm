@@ -1060,17 +1060,25 @@ and the connection's lifecycle.
 
 Five load-bearing decisions:
 
-- **Shared `self_pid`, not one fresh pid per call.** Every
-  `rpc:call` over Erlang dist needs a "from" pid; OTP gives a
-  fresh one per call (the calling Erlang process), and a
-  rizer consumer could mirror that by allocating a `Pid` per
-  call. v0.1 picks the shared shape: rex's reply path uses
-  send-not-monitor (`rpc.erl:191`, `gen.erl:262`), so pid
-  uniqueness within a connection is not load-bearing; sharing
-  saves one `Pid` allocation per call and one extra entry in
-  the alias index. A consumer-visible regression (rex starts
-  treating duplicate-from-pid calls differently) would force
-  the per-call shape; v0.1 stays simple until that happens.
+- **One `self_pid` per `Rpc`, unique across `Rpc`s; references
+  unique node-wide.** An `Rpc` models one caller process, so it
+  keeps a single `self_pid` for its lifetime (reused across every
+  call from that `Rpc` -- a real process does not change pid per
+  call). Crucially, *distinct* `Rpc`s get *distinct* pids, and
+  references never repeat across `Rpc`s: a real Erlang node hands
+  every spawned process a unique pid and every `make_ref/0` a
+  unique reference within its incarnation, and rizer matches that.
+  Each `Rpc::new` claims a unique slice of a node-global
+  incarnation counter (`NEXT_RPC_INSTANCE`), feeding both the pid
+  `id`/`serial` and the third reference id-word. An earlier shape
+  synthesised the same `<node.0.0>` pid and reset the reference
+  counter for every `Rpc`; that collided across the per-peer
+  `Rpc`s a `rizer-dist-pool` fan-out creates (one `LocalCaller`
+  cloned N ways), diverging from OTP's per-incarnation uniqueness.
+  "rex replies by send-not-monitor so it does not matter" was a
+  shortcut, not a guarantee -- production cluster sessions run
+  many same-identity `Rpc`s concurrently, and identity collisions
+  there are exactly the class of bug the toolbox must not ship.
 - **Monotonic `PendingId`, not slot-reused.** v0.1 uses a
   monotonic `u64` so ids never repeat. The alternative (a
   slot-based scheme that reuses cleared ids) would shrink
