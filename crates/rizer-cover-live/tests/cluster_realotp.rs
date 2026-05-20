@@ -379,6 +379,25 @@ fn drive_covworker_retry(fixture: &OtpFixture, n: u32, attempt_short_prefix: &st
     }
 }
 
+/// Compile covworker.erl with `+debug_info` for form-patch cluster tests.
+///
+/// Form-patch requires the full abstract_code in the Dbgi chunk; `+line_coverage`
+/// strips it to `none`, so `+debug_info` is the right flag here.
+fn prepare_covworker_debug_info(tmpdir: &str) -> Result<(), String> {
+    use std::fs;
+    fs::create_dir_all(tmpdir).map_err(|e| format!("mkdir {tmpdir}: {e}"))?;
+    let src = format!("{tmpdir}/covworker.erl");
+    fs::write(&src, COVWORKER_SRC).map_err(|e| format!("write {src}: {e}"))?;
+    let status = Command::new("erlc")
+        .args(["+debug_info", "-o", tmpdir, &src])
+        .status()
+        .map_err(|e| format!("erlc spawn: {e}"))?;
+    if !status.success() {
+        return Err(format!("erlc failed: {status}"));
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Start a cover node with covworker pre-loaded (pre-instrumentation)
 // ---------------------------------------------------------------------------
@@ -602,6 +621,206 @@ fn one_node_down_mid_session_lands_in_non_successes() {
     assert_eq!(
         non_success, 1,
         "expected exactly 1 failure or skipped for the dead peer: \
+         failures={:?} skipped={:?}",
+        r2.failures, r2.skipped,
+    );
+
+    let _ = session.end(TIMEOUT);
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 3: three-node form-patch survey, all succeed
+// ---------------------------------------------------------------------------
+
+/// Three-node cluster form-patch survey: begin (FormPatch + RequireAnchor) +
+/// per-peer drive + survey -> all three peers succeed with non-empty covworker
+/// form-patch coverage entries.
+///
+/// Form-patch works on already-loaded modules: `begin` ships the instrumented
+/// source to `rizer_companion:cover_instrument/3` via the per-peer anchor
+/// (installed by `RequireAnchor`). No reload is required after begin.
+#[test]
+#[ignore]
+fn three_node_form_patch_survey_all_succeed() {
+    if !epmd_available() || !erl_available() {
+        return;
+    }
+    let _lock = TEST_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    let tmpdir = "/tmp/rizer_covcluster3";
+    if prepare_covworker_debug_info(tmpdir).is_err() {
+        return;
+    }
+
+    let f1 = match start_cover_node("covcluster3a", tmpdir) {
+        Some(f) => f,
+        None => return,
+    };
+    let f2 = match start_cover_node("covcluster3b", tmpdir) {
+        Some(f) => f,
+        None => return,
+    };
+    let f3 = match start_cover_node("covcluster3c", tmpdir) {
+        Some(f) => f,
+        None => return,
+    };
+
+    let (mut pool, peer1, peer2, peer3) = make_pool(&f1, &f2, &f3, "covcluster3_client");
+
+    let deadline = Instant::now() + TIMEOUT;
+    drain_until_peers_up(
+        &mut pool,
+        &[peer1.clone(), peer2.clone(), peer3.clone()],
+        deadline,
+    );
+
+    let lc = local_caller("covcluster3_client");
+    let config = CoverConfig {
+        path: CoverPath::FormPatch,
+        mode: CoverageMode::Function,
+        anchor_policy: AnchorPolicy::RequireAnchor,
+        module_filter: ModuleFilter::Include(vec![a("covworker")]),
+        companion_required_for_form_patch: true,
+    };
+
+    // begin: RequireAnchor installs the companion per peer; form-patch
+    // instruments covworker via cover_instrument on each peer. No reload needed.
+    let mut session = ClusterCoverSession::begin(&mut pool, lc, config, TIMEOUT)
+        .expect("ClusterCoverSession::begin (form-patch)");
+
+    // Drive 3 calls per peer. No reload needed -- begin already instrumented
+    // covworker on each peer via cover_instrument.
+    drive_covworker_retry(&f1, 3, "covcluster3_drv_f1");
+    drive_covworker_retry(&f2, 3, "covcluster3_drv_f2");
+    drive_covworker_retry(&f3, 3, "covcluster3_drv_f3");
+
+    let result = session.survey(TIMEOUT);
+
+    // All three peers must succeed.
+    assert_eq!(
+        result.successes.len(),
+        3,
+        "form-patch: expected 3 successes; failures={:?} skipped={:?}",
+        result.failures,
+        result.skipped,
+    );
+    assert!(result.failures.is_empty());
+    assert!(result.skipped.is_empty());
+
+    // Each peer's snapshot must have a non-empty covworker entry with hits.
+    for (node, snap) in &result.successes {
+        let cov_mod = snap
+            .modules
+            .iter()
+            .find(|m| m.module.as_str() == "covworker")
+            .unwrap_or_else(|| {
+                panic!(
+                    "form-patch: peer {node}: covworker not in snapshot; modules={:?}",
+                    snap.modules
+                        .iter()
+                        .map(|m| m.module.as_str())
+                        .collect::<Vec<_>>()
+                )
+            });
+        let has_hits = cov_mod
+            .functions
+            .iter()
+            .any(|fc| fc.clauses.iter().any(|c| c.hit));
+        assert!(
+            has_hits,
+            "form-patch: peer {node}: expected hits in covworker after 3 calls; cov_mod={cov_mod:?}"
+        );
+    }
+
+    let _ = session.end(TIMEOUT);
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 4: form-patch, one node down mid-session
+// ---------------------------------------------------------------------------
+
+/// Drop one fixture mid-session (form-patch path); next survey reflects the
+/// disconnect -- dropped peer lands in failures or skipped, other two succeed.
+#[test]
+#[ignore]
+fn form_patch_one_node_down_mid_session() {
+    if !epmd_available() || !erl_available() {
+        return;
+    }
+    let _lock = TEST_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    let tmpdir = "/tmp/rizer_covcluster4";
+    if prepare_covworker_debug_info(tmpdir).is_err() {
+        return;
+    }
+
+    let f1 = match start_cover_node("covcluster4a", tmpdir) {
+        Some(f) => f,
+        None => return,
+    };
+    let f2 = match start_cover_node("covcluster4b", tmpdir) {
+        Some(f) => f,
+        None => return,
+    };
+    let f3 = match start_cover_node("covcluster4c", tmpdir) {
+        Some(f) => f,
+        None => return,
+    };
+
+    let (mut pool, peer1, peer2, peer3) = make_pool(&f1, &f2, &f3, "covcluster4_client");
+
+    let deadline = Instant::now() + TIMEOUT;
+    drain_until_peers_up(
+        &mut pool,
+        &[peer1.clone(), peer2.clone(), peer3.clone()],
+        deadline,
+    );
+
+    let lc = local_caller("covcluster4_client");
+    let config = CoverConfig {
+        path: CoverPath::FormPatch,
+        mode: CoverageMode::Function,
+        anchor_policy: AnchorPolicy::RequireAnchor,
+        module_filter: ModuleFilter::Include(vec![a("covworker")]),
+        companion_required_for_form_patch: true,
+    };
+
+    let mut session = ClusterCoverSession::begin(&mut pool, lc, config, TIMEOUT)
+        .expect("ClusterCoverSession::begin (form-patch node-down)");
+
+    // Drive 3 calls per peer before the first survey.
+    drive_covworker_retry(&f1, 3, "covcluster4_drv_f1");
+    drive_covworker_retry(&f2, 3, "covcluster4_drv_f2");
+    drive_covworker_retry(&f3, 3, "covcluster4_drv_f3");
+
+    // Initial survey: all three should succeed.
+    let r1 = session.survey(TIMEOUT);
+    assert_eq!(
+        r1.successes.len(),
+        3,
+        "form-patch pre-drop: expected 3 successes: failures={:?} skipped={:?}",
+        r1.failures,
+        r1.skipped,
+    );
+
+    // Drop f3 to kill the third peer.
+    drop(f3);
+    // Give the OS a moment to send TCP FIN before the next survey fires.
+    std::thread::sleep(Duration::from_millis(500));
+
+    let r2 = session.survey(TIMEOUT);
+
+    // peer3 must land in failures or skipped; remaining two in successes.
+    let non_success = r2.failures.len() + r2.skipped.len();
+    assert_eq!(
+        r2.successes.len(),
+        2,
+        "form-patch: expected 2 successes after f3 dropped: {:?}",
+        r2,
+    );
+    assert_eq!(
+        non_success, 1,
+        "form-patch: expected exactly 1 failure or skipped for the dead peer: \
          failures={:?} skipped={:?}",
         r2.failures, r2.skipped,
     );
