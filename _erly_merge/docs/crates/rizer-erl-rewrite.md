@@ -28,9 +28,8 @@ either re-emit modified source for re-compilation or feed the
 rewritten `Module` back through OTP's `compile:forms/2`. The
 canonical use case is branch-coverage instrumentation on BEAM via
 the form-patch path: when JIT-level coverage is not enough, the
-caller desugars `andalso` / `orelse` into `case`, renumbers nodes
-with synthetic per-branch line IDs, and instruments each branch
-arm with a counter-bump call. Other consumers reach for the same
+caller desugars `andalso` / `orelse` into `case` and instruments
+each branch arm with a counter-bump call. Other consumers reach for the same
 passes for selective tracing / profiling, mutation testing (small
 faults injected as AST edits), and Elixir line-coverage
 normalisation (Elixir's compiler emits forms that confuse OTP's
@@ -42,8 +41,8 @@ no mutation of the input, no I/O.
 
 ## Scope
 
-A `Pass` trait, four concrete passes, a `run_passes` runner, a
-`BranchMap` side-output for the renumber pass, and a typed
+A `Pass` trait, three concrete passes, a `run_passes` runner, the
+shared branch vocabulary (`BranchKind`, `BranchLabel`), and a typed
 `RewriteError` enum. Surface shaped to mirror the OTP compile-pass
 idiom so each pass is a self-contained `Module -> Module`
 transformation.
@@ -125,88 +124,36 @@ boolean-ops into body `case` expressions would turn a guard-style
 silent failure into a raised exception, changing observable
 behaviour. See `sys_coverage.erl:122-187`.
 
-### `RenumberForBranches` pass
+### Branch vocabulary (`BranchKind`, `BranchLabel`)
 
-Assigns synthetic line numbers to AST nodes so each branch arm
-has a stable, unique identifier downstream consumers (coverage,
-tracing) can key on. Original line numbers are preserved on
-non-mutated nodes; synthetic nodes get fresh line IDs in a
-configurable range.
+The shared types coverage / tracing consumers key on. They live
+in `branch.rs` and are re-exported at the crate root; `BranchLabel`
+is consumed by `rizer-cover-live`.
 
 ```text
-pub struct RenumberForBranches {
-    pub strategy: RenumberStrategy,
-}
-
-pub enum RenumberStrategy {
-    /// `synthetic = original * multiplier + N`, where N is the
-    /// per-line increment for synthetic nodes attached to that
-    /// source line. Default `multiplier = 1000` keeps the
-    /// original line readable in the high digits.
-    SubLine { multiplier: u32 },
-    /// Allocate from a fresh monotonic counter starting at
-    /// `start_at`. Used when original line context is not
-    /// needed downstream.
-    Fresh { start_at: u32 },
-}
-
-impl Pass for RenumberForBranches { ... }
-```
-
-Multiplier sizing: `multiplier = 1000` is sufficient for any
-file we have seen in practice (a 10,000-line module with 100
-synthetic branches per line is 10^7 -- well inside `u32`'s
-4.29 * 10^9 capacity, and the per-line branch count rarely
-exceeds the low tens). The strategy is configurable rather than
-hardcoded because consumers integrating with existing
-line-number conventions (a tool that expects synthetic lines to
-sit in a specific high range) need to pick. OTP's `sys_coverage`
-takes a different approach -- it does not renumber the abstract
-forms, just attaches `{executable_line, Anno, Index}` markers
-where `Index` is a per-module monotonic counter -- so there is
-no direct OTP precedent for line-number renumbering. The
-`SubLine` shape is the right primitive for tools that want the
-synthetic-to-source relationship encoded in the line number
-itself; the `Fresh` shape is the right primitive for tools that
-key on the `BranchMap` and treat the synthetic line as opaque.
-
-Output is the rewritten `Module` plus a `BranchMap` describing
-the synthetic-to-source mapping. The `BranchMap` is returned via
-a separate accessor on the pass (see below) because attaching it
-to the `Module` would widen `rizer-erl-ast`'s shape; consumers
-that want the map call `RenumberForBranches::run_and_map(module)`
-instead of the trait method.
-
-```text
-pub struct BranchMap {
-    pub entries: Vec<BranchEntry>,
-}
-
-pub struct BranchEntry {
-    pub synthetic_line: u32,
-    pub original_line: u32,
-    pub label: BranchLabel,
-    pub function: rizer_symbols::FunctionRef,
+pub enum BranchKind {
+    Function,   // a function form's clause selection (function-clause head)
+    Case,
+    If,
+    Receive,    // the message-matching arms, not the `after` body
+    Try,        // the `of` / `catch` arms
+    Fun,        // anonymous `fun`
+    NamedFun,
 }
 
 pub enum BranchLabel {
-    /// `case`/`if`/function-clause N of M
+    /// `case`/`if`/`receive`/`try`/`fun`/function arm: clause N of M.
     Clause { index: u32, total: u32 },
 }
 ```
 
-`BranchEntry::function` is the canonical `rizer_symbols::FunctionRef`
-per ADR 0004 (identity types live once in `rizer-symbols`). Note
-that `rizer_symbols::FunctionRef::arity` is `u8` per OTP's documented
-255-arity bound; the renumber pass surfaces an
-`InvariantViolation` if it encounters a function with arity > 255.
-
-v0.1 only emits `BranchLabel::Clause`. The canonical pipeline runs
-`DesugarBooleanOps` first, so `andalso`/`orelse` arms reach the
-renumber pass as `case` clauses; per-guard-arm tracking is deferred
-(see open question 1). Variants for raw boolean-op short-circuits
-(`AndalsoTrue` / `AndalsoFalse` / `OrelseTrue` / `OrelseFalse`) and
-guard sequences (`GuardArm { index }`) earn their place alongside
+The expression `BranchKind` variants enumerate exactly the `Expr`
+node kinds the `EveryBranch` instrumentation walk treats as branch
+sites; `Function` is the form-level companion for function-clause
+heads. v0.1 only emits `BranchLabel::Clause`. The canonical
+pipeline runs `DesugarBooleanOps` first, so `andalso`/`orelse` arms
+reach the instrument pass as `case` clauses; per-guard-arm tracking
+and raw boolean-op short-circuit labels earn their place alongside
 the consumer use cases that drive them, rather than shipping as
 unexercised scaffolding.
 
@@ -253,14 +200,29 @@ pub struct InstrumentContext {
     pub module: Atom,
     pub function: Atom,
     pub arity: u32,
-    pub clause_index: u32,
-    pub line: u32,
+    pub clause_index: u32,        // arm index within its branch node
+    pub line: u32,                // the arm clause's source line
+    pub index: u32,               // global zero-based per-site index (emission order)
+    pub arm_total: u32,           // clause count of the branch node (0 for a line site)
+    pub branch_node_line: u32,    // the branch NODE's line (e.g. the `case` keyword)
+    pub branch_kind: Option<BranchKind>, // None for an EveryLine line site
+    pub generated: bool,          // the arm clause's Anno `generated` flag
 }
 
 pub enum InstrumentSite {
     /// Instrument every function clause body (start of clause).
     EveryClauseBody,
-    /// Instrument every branch arm (`case` / `if` clause).
+    /// Instrument every branch arm of every branch node
+    /// (`case` / `if` / `receive` / `try` of+catch / `fun` /
+    /// named-`fun`) found anywhere in a function-clause body --
+    /// including branches nested in containers (tuples, `Match`
+    /// RHS, `receive after` bodies, `maybe`) and inside another
+    /// branch's arm body. EveryBranch instruments arms, not the
+    /// function-clause head; the `Custom` ctx carries `branch_kind`,
+    /// `arm_total`, `branch_node_line`, and `generated` for branch
+    /// reverse-mapping. The walk rides the canonical exhaustive
+    /// `walk_expr_bottom_up`, so adding a branch-bearing `Expr`
+    /// variant is a compile error until the walk classifies it.
     EveryBranch,
     /// Statement-level line coverage: insert a bump before each expression
     /// whose source line is new within its immediately enclosing body
@@ -372,14 +334,13 @@ bump `M:F` and retry.
 
 ```text
 pub enum RewriteError {
-    /// The AST violated an invariant the pass assumed (e.g.,
-    /// `RenumberForBranches` saw a malformed clause shape).
-    /// Fatal; reaching here means an earlier pass produced a
-    /// malformed `Module`.
+    /// The AST violated an invariant the pass assumed (e.g., a
+    /// function arity exceeding the OTP 255 bound). Fatal;
+    /// reaching here means an earlier pass produced a malformed
+    /// `Module`.
     InvariantViolation { pass: &'static str, reason: String },
     /// The pass encountered a construct it does not support at
-    /// v0.1 (e.g., a comprehension qualifier kind the renumber
-    /// pass has not yet been taught).
+    /// v0.1.
     UnsupportedConstruct {
         pass: &'static str,
         anno: Anno,
@@ -507,16 +468,16 @@ deferred for a concrete engineering reason.
   Module` becomes `&[Module] -> Result<Vec<Module>, _>`). The
   per-module shape is the right v0.1 default; the multi-module
   surface lands when a consumer surfaces the need.
-- **Explicit "synthetic Anno" flag.** A `generated: bool` on
-  every annotation (separate from the existing
-  `Anno::generated` for compiler-generated forms) so consumers
-  walking the rewritten AST can distinguish original from
-  synthetic nodes without consulting the `BranchMap`.
+- **Explicit "synthetic Anno" flag.** A rizer-specific marker on
+  every annotation (separate from the existing `Anno::generated`
+  for compiler-generated forms) so consumers walking the rewritten
+  AST can distinguish original nodes from nodes this crate inserted.
   Engineering reason: would widen `rizer_erl_ast::Anno` for one
-  consumer's benefit; the synthetic line-number signal (when
-  using `SubLine` strategy) plus the `BranchMap` carry the
-  distinction adequately today. Lands when a consumer needs to
-  walk-and-distinguish without the `BranchMap` available.
+  consumer's benefit; the `InstrumentContext` handed to a `Custom`
+  closure already carries the site identity at emission time, so a
+  consumer that needs the distinction captures it there rather than
+  re-deriving it from a later AST walk. Lands when a consumer needs
+  to walk-and-distinguish after the fact.
 - **Fluent builder API for `Instrument`.** A
   `Instrument::builder().every_clause().at_lines(...).build()`
   shape. Engineering reason: the explicit-struct API works
@@ -577,16 +538,19 @@ deferred for a concrete engineering reason.
 
 ## Definition of done for v0.1
 
-- `Pass` trait, `run_passes` runner, and the four concrete passes
-  (`DesugarBooleanOps`, `RenumberForBranches`, `Instrument`,
-  `Uninstrument`) implemented per the surface above. No `panic!`
-  on user input; no `unwrap` outside tests.
-- `BranchMap` produced by `RenumberForBranches::run_and_map` and
-  exposed for downstream consumption. `BranchLabel::Clause` (the
-  only v0.1 variant) exercised by unit tests covering function
-  clauses, `case` arms, `if` arms, `try` of-/catch-clauses, `receive`
-  clauses, `maybe`-`else` clauses, and `case`-arm clauses nested
-  inside comprehension generator and filter qualifiers.
+- `Pass` trait, `run_passes` runner, and the three concrete passes
+  (`DesugarBooleanOps`, `Instrument`, `Uninstrument`) implemented
+  per the surface above. No `panic!` on user input; no `unwrap`
+  outside tests.
+- Shared branch vocabulary (`BranchKind`, `BranchLabel`) exposed
+  for downstream consumption (`rizer-cover-live` re-exports
+  `BranchLabel`). `BranchLabel::Clause` is the only v0.1 variant.
+- `EveryBranch` instruments every branch arm of every branch node
+  (`case` / `if` / `receive` / `try` / `fun` / named-`fun`) found
+  anywhere in a function-clause body, including branches nested in
+  containers and inside another branch's arm body. Exercised by
+  property tests asserting exact site counts for the nested shapes
+  the old hand-rolled walk missed.
 - `RewriteError` variants each exercised by at least one
   parse-failure unit test (hand-constructed bad-shape AST in,
   expected error variant out).
@@ -595,11 +559,13 @@ deferred for a concrete engineering reason.
   representative Erlang modules covering boolean ops, nested
   `case` / `if`, multi-clause functions with guards, and a
   comprehension shape. For each module: run desugar, run
-  renumber, run instrument with a no-op bump call
-  (`erlang:'+'(0, 0)` or equivalent so the call exists but has
-  no observable effect beyond return-value-discard), compile
-  original and rewritten via OTP, execute both with the same
-  inputs, assert observed return values match. Confirms
+  instrument with a no-op bump call (`erlang:'+'(0, 0)` or
+  equivalent so the call exists but has no observable effect
+  beyond return-value-discard), compile original and rewritten
+  via OTP, execute both with the same inputs, assert observed
+  return values match. Both `EveryClauseBody` and `EveryBranch`
+  site modes are covered so the larger instrumented output the
+  branch walk emits is differentially verified. Confirms
   semantic preservation against real OTP. The compile-execute
   step uses an xtask-side oracle probe driving `compile:forms/2`
   (precedent: `crates/xtask/src/oracle/erl_ast.rs` which already
@@ -637,8 +603,6 @@ deferred for a concrete engineering reason.
 - Budget (workload-described, not yet measured):
   - `DesugarBooleanOps` on a small module: O(microseconds).
     Walk + allocate per-`andalso` / `orelse` site.
-  - `RenumberForBranches` on a small module: O(microseconds).
-    Walk + per-synthetic-node allocation of the `BranchEntry`.
   - `Instrument` on a small module: O(microseconds). Walk +
     per-site `Call` allocation.
   - `Uninstrument` on a small module: O(microseconds). Walk +
@@ -663,12 +627,13 @@ deferred for a concrete engineering reason.
 - **Property tests.** `tests/property.rs`. Per-pass invariants:
   `DesugarBooleanOps` is idempotent (a second invocation
   rewrites nothing because no `andalso` / `orelse` remains);
-  `RenumberForBranches` preserves the set of original line
-  numbers in `BranchEntry::original_line`; `Instrument` +
-  `Uninstrument` round-trip to the original `Module` (when the
-  original contained no calls to the configured bump-call
-  `M:F`). The proptest generators produce small well-formed
-  `Module` values via `rizer-erl-ast`'s public constructors.
+  `EveryBranch` instruments branch arms nested in containers and
+  inside another branch's arm body (the Move-A nested-branch fix),
+  asserted via exact site counts; `Instrument` + `Uninstrument`
+  round-trip to the original `Module` (when the original contained
+  no calls to the configured bump-call `M:F`). The generators
+  produce small well-formed `Module` values via `rizer-erl-ast`'s
+  public constructors.
 - **Real-OTP differential tests.** `#[ignore]` by default
   (require an OTP toolchain via `rizer-otp-harness`). For each
   of the 3-5 representative modules in the v0.1 DoD: compile
@@ -747,16 +712,15 @@ done rather than removed silently.
    sets it on the third (badarg) clause to mirror OTP's
    `erl_anno:set_generated(true, Anno)` on `sys_coverage.erl:207`.
    What is *not* covered today: a separate marker for "this
-   node was inserted by `Instrument` or `RenumberForBranches`,
-   as opposed to compiler-generated from source." Engineering
-   reason: the OTP `generated` flag already conflates "source"
-   vs "synthetic" cleanly for the desugar case; a richer
-   tri-state (source / compiler-generated / rizer-synthetic)
-   would widen the shared `rizer_erl_ast::Anno` for one
-   consumer's benefit when the `BranchMap` already carries the
-   provenance information. Triggers when a consumer needs to
-   walk-and-distinguish rizer-synthetic from
-   compiler-generated without the `BranchMap` and that
+   node was inserted by `Instrument`, as opposed to
+   compiler-generated from source." Engineering reason: the OTP
+   `generated` flag already conflates "source" vs "synthetic"
+   cleanly for the desugar case; a richer tri-state (source /
+   compiler-generated / rizer-synthetic) would widen the shared
+   `rizer_erl_ast::Anno` for one consumer's benefit when the
+   `InstrumentContext` at emission time already carries the site
+   identity. Triggers when a consumer needs to walk-and-distinguish
+   rizer-synthetic from compiler-generated after the fact and that
    distinction is load-bearing for their analysis.
 5. **Performance benchmark suite.** The performance-budget
    bullets are workload-described, not measured. Engineering
@@ -805,20 +769,26 @@ alternatives are tempting:
   expensive bugs. Allocation cost is bounded by rewrite count;
   pass-through subtrees move.
 - **`Pass` trait, not a sealed enum.** A sealed enum
-  (`Pass::Desugar(_)`, `Pass::Renumber(_)`, ...) would let the
+  (`Pass::Desugar(_)`, `Pass::Instrument(_)`, ...) would let the
   compiler check exhaustiveness when matching, but it forbids
   consumer-defined passes. The point of the framework is that
   a mutation-testing consumer or a profiling consumer can drop
   in its own pass without forking the crate; the trait is the
   consumer-extensibility seam.
-- **`BranchMap` as a separate output, not embedded in the
-  `Module`.** Embedding the map in the `Module`'s `Anno`
-  would widen `rizer-erl-ast` for one consumer's benefit; a
-  separate value lets the renumber pass be opt-in
-  (`run_and_map` instead of `run`) and lets downstream
-  consumers compose the map with the eventual bytecode (e.g.,
-  for cover-style "this counter index maps to this source
-  location" reporting) without re-walking the AST.
+- **Branch identity carried on `InstrumentContext`, not a
+  separate map.** The `EveryBranch` site hands a `Custom` closure
+  the full branch identity (`branch_kind`, `arm_total`,
+  `branch_node_line`, per-arm `clause_index` / `line` / `generated`,
+  and the global `index`) at the moment each counter site is
+  emitted. A consumer building a cover-style "this counter index
+  maps to this source branch" table captures it there, in emission
+  order, without a separate AST walk or a side-output map. This
+  replaces the retired `RenumberForBranches` / `BranchMap`
+  pathway, which assigned synthetic per-branch line IDs and a
+  side map -- it had no live consumer (`rizer-cover-live` never
+  ran it) and synthetic-line renumbering had no OTP precedent
+  (`sys_coverage` attaches `{executable_line, Anno, Index}`
+  markers rather than renumbering forms).
 - **`DesugarBooleanOps` defaults to OTP semantics.** The
   three-clause rewrite (with the `erlang:error({badarg, X})`
   arm) is the default. A consumer that wants the two-clause
@@ -839,10 +809,11 @@ modern OTP cover pipeline -- `sys_coverage.erl::munge_body` /
 `munge_clauses` for the per-clause-body insertion site and
 `cover.erl::patch_code1/2` for the `counters:add(Counter, Index, 1)`
 final call shape (as the `CounterAdd` template). The typed `Pass`
-trait, `BranchMap`, `BumpArgsTemplate`, and `RewriteError`
-enums are this crate's choices. The Elixir line-coverage
-workaround (preprocessing through this crate to normalise
-`:elixir_erl`-emitted forms that confuse OTP's native cover) is
-a known consumer shape but not a v0.1 forcing function -- the
-desugar / renumber / instrument primitives are sufficient
-building blocks for that workaround when a consumer earns it.
+trait, the branch vocabulary (`BranchKind` / `BranchLabel`),
+`BumpArgsTemplate`, and `RewriteError` enums are this crate's
+choices. The Elixir line-coverage workaround (preprocessing
+through this crate to normalise `:elixir_erl`-emitted forms that
+confuse OTP's native cover) is a known consumer shape but not a
+v0.1 forcing function -- the desugar / instrument primitives are
+sufficient building blocks for that workaround when a consumer
+earns it.

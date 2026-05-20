@@ -11,9 +11,9 @@ use rizer_symbols::FunctionRef;
 /// one of these variants so the caller can decide how to proceed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RewriteError {
-    /// The AST violated an invariant the pass assumed (e.g.
-    /// `RenumberForBranches` saw a malformed clause shape). Fatal;
-    /// reaching here means an earlier pass produced a malformed `Module`.
+    /// The AST violated an invariant the pass assumed (e.g. a function
+    /// arity exceeding the OTP bound of 255). Fatal; reaching here means
+    /// an earlier pass produced a malformed `Module`.
     InvariantViolation {
         /// Name of the pass that detected the violation.
         pass: &'static str,

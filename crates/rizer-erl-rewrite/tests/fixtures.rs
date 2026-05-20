@@ -9,8 +9,7 @@
 use rizer_beam_format::{DebugInfo, ParsedBeam};
 use rizer_erl_ast::{BinOpKind, Expr, Form, Module, parse_forms};
 use rizer_erl_rewrite::{
-    BranchMap, BumpArgsTemplate, BumpCall, DesugarBooleanOps, Instrument, InstrumentSite, Pass,
-    RenumberForBranches, RenumberStrategy, Uninstrument,
+    BumpArgsTemplate, BumpCall, DesugarBooleanOps, Instrument, InstrumentSite, Pass, Uninstrument,
 };
 use rizer_symbols::Atom;
 
@@ -80,14 +79,6 @@ fn count_bool_ops_in_expr(e: &Expr) -> usize {
     }
 }
 
-/// Count distinct synthetic line numbers in a BranchMap.
-fn distinct_synthetic_lines(map: &BranchMap) -> usize {
-    let mut seen: Vec<u32> = map.entries.iter().map(|e| e.synthetic_line).collect();
-    seen.sort_unstable();
-    seen.dedup();
-    seen.len()
-}
-
 // ---------------------------------------------------------------------------
 // bool_ops.beam tests
 // ---------------------------------------------------------------------------
@@ -152,34 +143,28 @@ fn bool_ops_round_trip_instrument_uninstrument() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn case_if_renumber_fresh_all_synthetic_distinct() {
+fn case_if_every_branch_instruments_nested_branches() {
+    // Move-A bug fix: EveryBranch now instruments branch arms anywhere in
+    // the body, including branches nested inside other branches' arms and
+    // inside containers. case_if.erl's `classify/1` has an `if` nested in a
+    // `case` arm; both must receive arm bumps.
     let module = load_module(CASE_IF_BEAM, "case_if");
-    let pass = RenumberForBranches {
-        strategy: RenumberStrategy::Fresh { start_at: 0 },
+    let pass = Instrument {
+        bump_call: BumpCall {
+            module: "cov".parse::<Atom>().unwrap(),
+            function: "bump".parse::<Atom>().unwrap(),
+            args_template: BumpArgsTemplate::CounterAdd,
+        },
+        sites: vec![InstrumentSite::EveryBranch],
     };
-    let (_m, map) = pass.run_and_map(module).unwrap();
-    let total = map.entries.len();
-    let distinct = distinct_synthetic_lines(&map);
-    assert_eq!(
-        total, distinct,
-        "all synthetic lines must be distinct in Fresh mode for case_if"
+    let result = pass.run(module).unwrap();
+    let bumps = count_remote_calls(&result, "cov", "bump");
+    // case_if.erl has multiple branch arms across its functions; the exact
+    // count is fixture-dependent, but every arm contributes one bump.
+    assert!(
+        bumps >= 4,
+        "EveryBranch must instrument every branch arm (got {bumps})"
     );
-    assert!(total > 0, "case_if must produce at least one branch entry");
-}
-
-#[test]
-fn case_if_renumber_subline_encodes_original() {
-    let module = load_module(CASE_IF_BEAM, "case_if");
-    let pass = RenumberForBranches {
-        strategy: RenumberStrategy::SubLine { multiplier: 1000 },
-    };
-    let (_m, map) = pass.run_and_map(module).unwrap();
-    for entry in &map.entries {
-        assert!(
-            entry.synthetic_line >= entry.original_line * 1000,
-            "SubLine: synthetic must be >= original * multiplier"
-        );
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -253,14 +238,9 @@ fn comprehensions_desugar_succeeds() {
 
 #[test]
 fn nested_full_pipeline() {
-    // Run the canonical pipeline: desugar -> renumber -> instrument.
+    // Run the canonical pipeline: desugar -> instrument.
     let module = load_module(NESTED_BEAM, "nested");
     let desugared = DesugarBooleanOps::default().run(module).unwrap();
-    let (renumbered, map) = RenumberForBranches {
-        strategy: RenumberStrategy::Fresh { start_at: 1000 },
-    }
-    .run_and_map(desugared)
-    .unwrap();
     let instrumented = Instrument {
         bump_call: BumpCall {
             module: "cov".parse::<Atom>().unwrap(),
@@ -269,13 +249,9 @@ fn nested_full_pipeline() {
         },
         sites: vec![InstrumentSite::EveryClauseBody],
     }
-    .run(renumbered)
+    .run(desugared)
     .unwrap();
 
-    assert!(
-        !map.entries.is_empty(),
-        "nested.erl must produce branch map entries"
-    );
     assert_eq!(
         count_bool_ops(&instrumented),
         0,
@@ -308,6 +284,67 @@ fn nested_full_pipeline() {
 // ---------------------------------------------------------------------------
 // Helper
 // ---------------------------------------------------------------------------
+
+/// Count `m:f(...)` remote-call sites anywhere in the module, walking every
+/// function-clause and branch-arm body. Used to confirm `EveryBranch`
+/// instruments nested branches.
+fn count_remote_calls(module: &Module, m: &str, f: &str) -> usize {
+    fn in_exprs(exprs: &[Expr], m: &str, f: &str) -> usize {
+        exprs.iter().map(|e| in_expr(e, m, f)).sum()
+    }
+    fn in_clauses(clauses: &[rizer_erl_ast::Clause], m: &str, f: &str) -> usize {
+        clauses.iter().map(|c| in_exprs(&c.body, m, f)).sum()
+    }
+    fn in_expr(e: &Expr, m: &str, f: &str) -> usize {
+        let here = usize::from(is_remote_call(e, m, f));
+        let children = match e {
+            Expr::Case {
+                subject, clauses, ..
+            } => in_expr(subject, m, f) + in_clauses(clauses, m, f),
+            Expr::If { clauses, .. } => in_clauses(clauses, m, f),
+            Expr::Receive {
+                clauses,
+                after_clause,
+                ..
+            } => {
+                in_clauses(clauses, m, f)
+                    + after_clause
+                        .as_ref()
+                        .map(|a| in_exprs(&a.body, m, f))
+                        .unwrap_or(0)
+            }
+            Expr::Try {
+                body,
+                of_clauses,
+                catch_clauses,
+                after_body,
+                ..
+            } => {
+                in_exprs(body, m, f)
+                    + in_clauses(of_clauses, m, f)
+                    + in_clauses(catch_clauses, m, f)
+                    + in_exprs(after_body, m, f)
+            }
+            Expr::LambdaFun { clauses, .. } | Expr::NamedFun { clauses, .. } => {
+                in_clauses(clauses, m, f)
+            }
+            Expr::Block { body, .. } => in_exprs(body, m, f),
+            Expr::Tuple { elements, .. } => in_exprs(elements, m, f),
+            Expr::Match { expr, .. } => in_expr(expr, m, f),
+            Expr::Call { callee, args, .. } => in_expr(callee, m, f) + in_exprs(args, m, f),
+            _ => 0,
+        };
+        here + children
+    }
+    module
+        .forms
+        .iter()
+        .map(|form| match form {
+            Form::Function { clauses, .. } => in_clauses(clauses, m, f),
+            _ => 0,
+        })
+        .sum()
+}
 
 fn is_remote_call(expr: &Expr, m: &str, f: &str) -> bool {
     match expr {

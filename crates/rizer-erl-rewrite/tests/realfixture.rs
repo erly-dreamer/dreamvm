@@ -16,7 +16,6 @@ use rizer_beam_format::{DebugInfo, ParsedBeam};
 use rizer_erl_ast::{Module, parse_forms, print_module};
 use rizer_erl_rewrite::{
     BumpArgsTemplate, BumpCall, DesugarBooleanOps, Instrument, InstrumentSite, Pass,
-    RenumberForBranches, RenumberStrategy,
 };
 use rizer_symbols::Atom;
 
@@ -77,6 +76,34 @@ fn nested_eval_returns_same() {
     );
 }
 
+// EveryBranch differential: the Move-A rewrite instruments more sites
+// (nested branches included). The no-effect bump must leave return values
+// unchanged for the larger instrumented output too.
+
+#[test]
+fn case_if_classify_every_branch_returns_same() {
+    run_realfixture_with(
+        CASE_IF_BEAM,
+        include_str!("fixtures/case_if.erl"),
+        "classify",
+        1,
+        "[0]",
+        InstrumentSite::EveryBranch,
+    );
+}
+
+#[test]
+fn nested_eval_every_branch_returns_same() {
+    run_realfixture_with(
+        NESTED_BEAM,
+        include_str!("fixtures/nested.erl"),
+        "eval",
+        2,
+        "[neg, 3]",
+        InstrumentSite::EveryBranch,
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Core helper
 // ---------------------------------------------------------------------------
@@ -94,14 +121,9 @@ fn load_module(beam: &[u8]) -> Module {
     parse_forms(abstract_code).expect("parse_forms")
 }
 
-fn rewrite_module(module: Module) -> Module {
-    // Pipeline: desugar -> renumber -> instrument with no-effect bump.
+fn rewrite_module_with(module: Module, site: InstrumentSite) -> Module {
+    // Pipeline: desugar -> instrument with no-effect bump.
     let desugared = DesugarBooleanOps::default().run(module).unwrap();
-    let (renumbered, _map) = RenumberForBranches {
-        strategy: RenumberStrategy::Fresh { start_at: 1000 },
-    }
-    .run_and_map(desugared)
-    .unwrap();
 
     // Use `erlang:'+'(0, 0)` as the bump: no side effect, valid in any context.
     Instrument {
@@ -121,9 +143,9 @@ fn rewrite_module(module: Module) -> Module {
                 ]
             })),
         },
-        sites: vec![InstrumentSite::EveryClauseBody],
+        sites: vec![site],
     }
-    .run(renumbered)
+    .run(desugared)
     .unwrap()
 }
 
@@ -159,11 +181,29 @@ fn escript_available() -> bool {
 }
 
 fn run_realfixture(beam: &[u8], original_source: &str, entry_fn: &str, arity: u32, args: &str) {
+    run_realfixture_with(
+        beam,
+        original_source,
+        entry_fn,
+        arity,
+        args,
+        InstrumentSite::EveryClauseBody,
+    );
+}
+
+fn run_realfixture_with(
+    beam: &[u8],
+    original_source: &str,
+    entry_fn: &str,
+    arity: u32,
+    args: &str,
+    site: InstrumentSite,
+) {
     if !escript_available() {
         return;
     }
     let module = load_module(beam);
-    let rewritten = rewrite_module(module);
+    let rewritten = rewrite_module_with(module, site);
     let rewritten_source = print_module(&rewritten);
 
     let original_result = probe_call(original_source, entry_fn, arity, args, "original");

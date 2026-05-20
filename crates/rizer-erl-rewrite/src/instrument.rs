@@ -11,8 +11,10 @@ use std::sync::Arc;
 use rizer_erl_ast::{Anno, Clause, Expr, Form, Module, ReceiveAfter};
 use rizer_symbols::{Atom, FunctionRef, ModuleRef};
 
+use crate::branch::BranchKind;
 use crate::error::RewriteError;
 use crate::pass::Pass;
+use crate::walk::walk_expr_bottom_up;
 
 /// Describes the call to emit at each instrumentation site.
 pub struct BumpCall {
@@ -62,15 +64,33 @@ pub struct InstrumentContext {
     pub function: Atom,
     /// Function arity.
     pub arity: u32,
-    /// Zero-based clause index within the function.
+    /// Zero-based clause index of the arm this site belongs to, within its
+    /// branch node. For a function-clause-head bump this is the clause index
+    /// within the function; for a `case`/`if`/... arm it is the arm index
+    /// within that branch node.
     pub clause_index: u32,
-    /// Source line of the clause.
+    /// Source line of the arm clause this site belongs to.
     pub line: u32,
     /// Global zero-based per-site index across the whole module (in emission
     /// order). Populated before the closure is invoked so custom counter sinks
     /// (e.g. `counters:add(persistent_term:get({cover, M}), Index+1, 1)`) can
     /// encode the site's position without maintaining their own counter.
     pub index: u32,
+    /// Total number of arms (clauses) at the branch node this site belongs to.
+    /// For a function-clause-head bump this is the function's clause count.
+    /// `0` for a line site (`EveryLine`), which has no branch node.
+    pub arm_total: u32,
+    /// Source line of the branch *node* this site belongs to (e.g. the `case`
+    /// keyword line), distinct from the per-arm [`line`](Self::line). For a
+    /// function-clause-head bump this is the function form's line; for a line
+    /// site (`EveryLine`) it equals [`line`](Self::line).
+    pub branch_node_line: u32,
+    /// What kind of branch node this site belongs to, or `None` for a line
+    /// site (`EveryLine`), which is not a branch.
+    pub branch_kind: Option<BranchKind>,
+    /// The arm clause's `Anno` `generated` flag (compiler-synthesised arm).
+    /// `false` for a line site (`EveryLine`).
+    pub generated: bool,
 }
 
 /// Which sites in the module to instrument.
@@ -154,20 +174,11 @@ impl Pass for Instrument {
                         })?;
                     let func_ref = FunctionRef::new(module_ref.clone(), name.clone(), arity_u8);
 
+                    let func_clause_total = clauses.len() as u32;
                     let clauses = clauses
                         .into_iter()
                         .enumerate()
                         .map(|(clause_idx, clause)| {
-                            let ctx = InstrumentContext {
-                                module: module_atom.clone(),
-                                function: name.clone(),
-                                arity,
-                                clause_index: clause_idx as u32,
-                                line: clause.anno.line,
-                                // `index` is set inside `make_bump_call_expr`
-                                // right before the Custom closure fires.
-                                index: 0,
-                            };
                             if self.is_every_line() {
                                 // EveryLine: per-line dedup over the clause
                                 // body; recurse into nested constructs.
@@ -181,60 +192,75 @@ impl Pass for Instrument {
                                     &mut site_counter,
                                     &mut HashSet::new(),
                                 )?;
-                                Ok(Clause {
+                                return Ok(Clause {
                                     patterns: clause.patterns,
                                     guards: clause.guards,
                                     body,
                                     anno: clause.anno,
-                                })
-                            } else if self.should_instrument_clause(
+                                });
+                            }
+
+                            // Function-clause-head bump (EveryClauseBody /
+                            // Functions / SpecificClauses). Emitted -- and its
+                            // site index assigned -- before the body is walked,
+                            // so the head site precedes the branch sites nested
+                            // inside this clause in emission order.
+                            let head_bump = if self.should_instrument_clause(
                                 &func_ref,
                                 clause_idx as u32,
                                 &module_atom,
                                 arity,
                             )? {
-                                let bump = self.make_bump_call(&ctx, &mut site_counter);
-                                let mut body = vec![bump];
-                                body.extend(instrument_exprs_if_every_branch(
-                                    clause.body,
-                                    &self.bump_call,
-                                    &module_atom,
-                                    &name,
+                                let ctx = InstrumentContext {
+                                    module: module_atom.clone(),
+                                    function: name.clone(),
                                     arity,
-                                    clause_idx as u32,
-                                    clause.anno.line,
-                                    &mut site_counter,
-                                    self.is_every_branch(),
-                                )?);
-                                Ok(Clause {
-                                    patterns: clause.patterns,
-                                    guards: clause.guards,
-                                    body,
-                                    anno: clause.anno,
-                                })
-                            } else if self.is_every_branch() {
-                                // Not instrumenting the clause head, but still
-                                // descend for sub-branches.
-                                let body = instrument_exprs_if_every_branch(
-                                    clause.body,
-                                    &self.bump_call,
-                                    &module_atom,
-                                    &name,
-                                    arity,
-                                    clause_idx as u32,
-                                    clause.anno.line,
-                                    &mut site_counter,
-                                    true,
-                                )?;
-                                Ok(Clause {
-                                    patterns: clause.patterns,
-                                    guards: clause.guards,
-                                    body,
-                                    anno: clause.anno,
-                                })
+                                    clause_index: clause_idx as u32,
+                                    line: clause.anno.line,
+                                    index: 0,
+                                    arm_total: func_clause_total,
+                                    branch_node_line: anno.line,
+                                    branch_kind: Some(BranchKind::Function),
+                                    generated: clause.anno.generated,
+                                };
+                                Some(self.make_bump_call(&ctx, &mut site_counter))
                             } else {
-                                Ok(clause)
-                            }
+                                None
+                            };
+
+                            // EveryBranch instruments the arms of every branch
+                            // node found anywhere in the clause body, via the
+                            // canonical exhaustive walker (nested branches
+                            // included). The function-clause head itself is not
+                            // a branch node here -- that is the head bump above.
+                            let walked = if self.is_every_branch() {
+                                instrument_branch_arms_in_body(
+                                    clause.body,
+                                    &self.bump_call,
+                                    &module_atom,
+                                    &name,
+                                    arity,
+                                    &mut site_counter,
+                                )?
+                            } else {
+                                clause.body
+                            };
+
+                            let body = match head_bump {
+                                Some(bump) => {
+                                    let mut prefixed = vec![bump];
+                                    prefixed.extend(walked);
+                                    prefixed
+                                }
+                                None => walked,
+                            };
+
+                            Ok(Clause {
+                                patterns: clause.patterns,
+                                guards: clause.guards,
+                                body,
+                                anno: clause.anno,
+                            })
                         })
                         .collect::<Result<Vec<_>, RewriteError>>()?;
 
@@ -279,11 +305,10 @@ impl Instrument {
         for site in &self.sites {
             match site {
                 InstrumentSite::EveryClauseBody => return Ok(true),
-                InstrumentSite::EveryBranch => return Ok(true),
-                // EveryLine is handled before this call in `run()`; reaching
-                // here means we are deciding whether to bump the clause HEAD
-                // under a different site mode, so EveryLine contributes
-                // nothing here.
+                // EveryBranch and EveryLine instrument the clause body (branch
+                // arms / line sites), not the function-clause head; they
+                // contribute nothing to the head-bump decision here.
+                InstrumentSite::EveryBranch => {}
                 InstrumentSite::EveryLine => {}
                 InstrumentSite::Functions { refs } => {
                     if refs.contains(func_ref) {
@@ -338,6 +363,10 @@ fn make_bump_call_expr(bump: &BumpCall, ctx: &InstrumentContext, index: u32, ann
                 clause_index: ctx.clause_index,
                 line: ctx.line,
                 index,
+                arm_total: ctx.arm_total,
+                branch_node_line: ctx.branch_node_line,
+                branch_kind: ctx.branch_kind,
+                generated: ctx.generated,
             };
             f(&ctx_with_index)
         }
@@ -360,49 +389,46 @@ fn make_bump_call_expr(bump: &BumpCall, ctx: &InstrumentContext, index: u32, ann
     }
 }
 
-/// Descend into `exprs` for `EveryBranch` instrumentation -- inserts a bump
-/// call at the start of each Case/If/Receive/Try clause body.
-#[allow(clippy::too_many_arguments)]
-fn instrument_exprs_if_every_branch(
+/// `EveryBranch` instrumentation for a function-clause body.
+///
+/// Walks `exprs` with the canonical exhaustive walker
+/// [`walk_expr_bottom_up`](crate::walk::walk_expr_bottom_up): every `Expr`
+/// variant is descended into (children first), so a branch node nested in a
+/// tuple, a `Match` RHS, a `receive ... after` body, a `Maybe`, or inside
+/// another branch's arm body is reached and instrumented -- the nested-branch
+/// gap of the old hand-rolled walk is closed by construction.
+///
+/// When the walker hands back a branch node, [`instrument_branch_node`]
+/// prepends a counter bump to each arm. Because the walk is bottom-up,
+/// inner branches are already instrumented before the enclosing branch's
+/// arms are wrapped; site indices are assigned in post-order, consistently
+/// with the order the bumps are inserted.
+fn instrument_branch_arms_in_body(
     exprs: Vec<Expr>,
     bump: &BumpCall,
     module: &Atom,
     function: &Atom,
     arity: u32,
-    clause_index: u32,
-    line: u32,
     site_counter: &mut u32,
-    do_instrument: bool,
 ) -> Result<Vec<Expr>, RewriteError> {
-    if !do_instrument {
-        return Ok(exprs);
-    }
+    let mut f = |expr: Expr| -> Result<Expr, RewriteError> {
+        instrument_branch_node(expr, bump, module, function, arity, site_counter)
+    };
     exprs
         .into_iter()
-        .map(|e| {
-            instrument_expr(
-                e,
-                bump,
-                module,
-                function,
-                arity,
-                clause_index,
-                line,
-                site_counter,
-            )
-        })
+        .map(|e| walk_expr_bottom_up(e, &mut f))
         .collect()
 }
 
-#[allow(clippy::too_many_arguments)]
-fn instrument_expr(
+/// If `expr` is one of the six branch-node kinds, prepend a counter bump to
+/// each of its arms; otherwise return it unchanged. The walker has already
+/// recursed into children, so this only handles the node-local arm wrapping.
+fn instrument_branch_node(
     expr: Expr,
     bump: &BumpCall,
     module: &Atom,
     function: &Atom,
     arity: u32,
-    clause_index: u32,
-    line: u32,
     site_counter: &mut u32,
 ) -> Result<Expr, RewriteError> {
     match expr {
@@ -411,7 +437,16 @@ fn instrument_expr(
             clauses,
             anno,
         } => {
-            let clauses = instrument_clauses(clauses, bump, module, function, arity, site_counter)?;
+            let clauses = instrument_branch_arms(
+                clauses,
+                BranchKind::Case,
+                anno.line,
+                bump,
+                module,
+                function,
+                arity,
+                site_counter,
+            );
             Ok(Expr::Case {
                 subject,
                 clauses,
@@ -419,7 +454,16 @@ fn instrument_expr(
             })
         }
         Expr::If { clauses, anno } => {
-            let clauses = instrument_clauses(clauses, bump, module, function, arity, site_counter)?;
+            let clauses = instrument_branch_arms(
+                clauses,
+                BranchKind::If,
+                anno.line,
+                bump,
+                module,
+                function,
+                arity,
+                site_counter,
+            );
             Ok(Expr::If { clauses, anno })
         }
         Expr::Receive {
@@ -427,7 +471,18 @@ fn instrument_expr(
             after_clause,
             anno,
         } => {
-            let clauses = instrument_clauses(clauses, bump, module, function, arity, site_counter)?;
+            // The message-matching arms are branch arms; the `after` timeout
+            // body is a single fall-through, not a selectable arm.
+            let clauses = instrument_branch_arms(
+                clauses,
+                BranchKind::Receive,
+                anno.line,
+                bump,
+                module,
+                function,
+                arity,
+                site_counter,
+            );
             Ok(Expr::Receive {
                 clauses,
                 after_clause,
@@ -441,10 +496,26 @@ fn instrument_expr(
             after_body,
             anno,
         } => {
-            let of_clauses =
-                instrument_clauses(of_clauses, bump, module, function, arity, site_counter)?;
-            let catch_clauses =
-                instrument_clauses(catch_clauses, bump, module, function, arity, site_counter)?;
+            let of_clauses = instrument_branch_arms(
+                of_clauses,
+                BranchKind::Try,
+                anno.line,
+                bump,
+                module,
+                function,
+                arity,
+                site_counter,
+            );
+            let catch_clauses = instrument_branch_arms(
+                catch_clauses,
+                BranchKind::Try,
+                anno.line,
+                bump,
+                module,
+                function,
+                arity,
+                site_counter,
+            );
             Ok(Expr::Try {
                 body,
                 of_clauses,
@@ -454,7 +525,16 @@ fn instrument_expr(
             })
         }
         Expr::LambdaFun { clauses, anno } => {
-            let clauses = instrument_clauses(clauses, bump, module, function, arity, site_counter)?;
+            let clauses = instrument_branch_arms(
+                clauses,
+                BranchKind::Fun,
+                anno.line,
+                bump,
+                module,
+                function,
+                arity,
+                site_counter,
+            );
             Ok(Expr::LambdaFun { clauses, anno })
         }
         Expr::NamedFun {
@@ -462,65 +542,42 @@ fn instrument_expr(
             clauses,
             anno,
         } => {
-            let clauses = instrument_clauses(clauses, bump, module, function, arity, site_counter)?;
+            let clauses = instrument_branch_arms(
+                clauses,
+                BranchKind::NamedFun,
+                anno.line,
+                bump,
+                module,
+                function,
+                arity,
+                site_counter,
+            );
             Ok(Expr::NamedFun {
                 name,
                 clauses,
                 anno,
             })
         }
-        // Recurse into sub-expressions for non-branch nodes.
-        Expr::Block { body, anno } => Ok(Expr::Block {
-            body: instrument_exprs_if_every_branch(
-                body,
-                bump,
-                module,
-                function,
-                arity,
-                clause_index,
-                line,
-                site_counter,
-                true,
-            )?,
-            anno,
-        }),
-        Expr::Call { callee, args, anno } => Ok(Expr::Call {
-            callee: Box::new(instrument_expr(
-                *callee,
-                bump,
-                module,
-                function,
-                arity,
-                clause_index,
-                line,
-                site_counter,
-            )?),
-            args: instrument_exprs_if_every_branch(
-                args,
-                bump,
-                module,
-                function,
-                arity,
-                clause_index,
-                line,
-                site_counter,
-                true,
-            )?,
-            anno,
-        }),
-        // All other expressions: pass through (no sub-branch sites to hit).
+        // Non-branch node: the walker already descended into its children.
         other => Ok(other),
     }
 }
 
-fn instrument_clauses(
+/// Prepend a counter bump to each arm of a branch node, building the per-arm
+/// [`InstrumentContext`] from the branch node's kind/line and the arm's index,
+/// line, and `generated` flag.
+#[allow(clippy::too_many_arguments)]
+fn instrument_branch_arms(
     clauses: Vec<Clause>,
+    branch_kind: BranchKind,
+    branch_node_line: u32,
     bump: &BumpCall,
     module: &Atom,
     function: &Atom,
     arity: u32,
     site_counter: &mut u32,
-) -> Result<Vec<Clause>, RewriteError> {
+) -> Vec<Clause> {
+    let arm_total = clauses.len() as u32;
     clauses
         .into_iter()
         .enumerate()
@@ -535,18 +592,22 @@ fn instrument_clauses(
                 // `index` is set inside `make_bump_call_expr` right before
                 // the Custom closure fires.
                 index: 0,
+                arm_total,
+                branch_node_line,
+                branch_kind: Some(branch_kind),
+                generated: clause.anno.generated,
             };
             let index = *site_counter;
             *site_counter += 1;
             let bump_expr = make_bump_call_expr(bump, &ctx, index, Anno::new(line));
             let mut body = vec![bump_expr];
             body.extend(clause.body);
-            Ok(Clause {
+            Clause {
                 patterns: clause.patterns,
                 guards: clause.guards,
                 body,
                 anno: clause.anno,
-            })
+            }
         })
         .collect()
 }
@@ -586,6 +647,11 @@ fn instrument_body_every_line(
                 clause_index,
                 line,
                 index: 0,
+                // A line site is not a branch arm.
+                arm_total: 0,
+                branch_node_line: line,
+                branch_kind: None,
+                generated: false,
             };
             let index = *site_counter;
             *site_counter += 1;
