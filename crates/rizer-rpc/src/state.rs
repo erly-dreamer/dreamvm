@@ -283,6 +283,25 @@ pub struct Rpc {
     /// The atom `noproc`, reused for synthesised `MONITOR_P_EXIT`
     /// reasons.
     noproc_atom: Atom,
+    /// Optional default group-leader pid used for the `Gleader` slot of
+    /// `call` / `block_call` envelopes when the caller does not supply
+    /// one via `_with_gleader`. When `None`, the slot falls back to
+    /// `self_pid` (the historical default).
+    ///
+    /// Consumers typically set this to the peer-side `user` group pid
+    /// (obtained via `erlang:whereis(user)` once at session start) so
+    /// that peer-side BIFs which capture or inherit `group_leader()`
+    /// route their IO to a real, responsive process. Without this, a
+    /// peer-side gen_server spawned by the rex worker (e.g.
+    /// `eprof:start/0` -> the eprof gen_server) inherits the rex
+    /// worker's GL = `self_pid` and any subsequent `io:format/2` on
+    /// the gen_server blocks forever waiting for an `io_reply` from
+    /// our dead synthesised pid. See `docs/upstream-footguns.md`
+    /// "GL inheritance through `rpc:call` Gleader" for the full
+    /// mechanism.
+    ///
+    /// Mutated via [`Rpc::set_default_gleader`].
+    default_gleader: Option<Pid>,
 }
 
 impl Rpc {
@@ -323,7 +342,48 @@ impl Rpc {
             spawn_index: HashMap::new(),
             outbound: VecDeque::new(),
             noproc_atom: known_atom("noproc"),
+            default_gleader: None,
         }
+    }
+
+    /// Set the default group-leader pid used for the `Gleader` slot of
+    /// subsequent `call` / `block_call` envelopes. Pass `Some(pid)` to
+    /// route peer-side IO at a real responsive process (typically the
+    /// peer's `user` group pid, obtained via `erlang:whereis(user)`),
+    /// or `None` to fall back to the legacy `self_pid` default.
+    ///
+    /// Has no effect on `_with_gleader` variants -- those still take
+    /// their pid argument as the explicit override and ignore this
+    /// default.
+    ///
+    /// ## Why consumers should call this once after handshake
+    ///
+    /// The rex worker on the peer sets *its* group leader to the
+    /// `Gleader` slot of the incoming `{call, M, F, A, Gleader}`
+    /// tuple (`rpc.erl:176`). The default of `self_pid` is a
+    /// synthesised pid with no real local process behind it; OTP's
+    /// peer-side BIFs that capture or inherit `group_leader()` (eprof's
+    /// gen_server inheritance, fprof's `#analyse{group_leader = ...}`
+    /// record, any `io:format/2` in the worker's spawn tree) then
+    /// write to that dead pid and either hang (no reply arrives) or,
+    /// for monitor-then-write paths, return `{error, terminated}` and
+    /// fall back to the next available GL. The `MONITOR_P_EXIT/noproc`
+    /// auto-reply (`Rpc::on_event`) keeps the *first* failure mode
+    /// from hanging, but it cannot stop the *second* `io:format/2`
+    /// at `eprof.erl:791` from blocking on the dead GL because that
+    /// call uses no explicit `Fd` and so never enters the
+    /// monitor-with-fallback path.
+    ///
+    /// Pointing the default at the peer-side `user` process makes
+    /// rizer-rpc behave like `erpc` semantically: peer-side IO from
+    /// remote BIFs flows to the peer's own `user`, the same as it
+    /// would for a locally-initiated call.
+    ///
+    /// Reference: `rpc.erl:173-200` (rex worker's `set_group_leader`),
+    /// `eprof.erl:789-792` (the dual-write that exposes the inherited
+    /// GL).
+    pub fn set_default_gleader(&mut self, gleader: Option<Pid>) {
+        self.default_gleader = gleader;
     }
 
     /// Encode an `rpc:call` request.
@@ -340,9 +400,15 @@ impl Rpc {
     ///                                  {call, M, F, A, self_pid}} }
     /// ```
     ///
-    /// The fifth element (`Gleader` in OTP) is set to `self_pid`; use
-    /// [`Rpc::call_with_gleader`] to redirect IO to a specific group-leader
-    /// pid.
+    /// The fifth element (`Gleader` in OTP) is set to (in order of
+    /// precedence) the pid most recently passed to
+    /// [`Rpc::set_default_gleader`], or `self_pid` if no default has
+    /// been set. Live wrappers typically point the default at the
+    /// peer-side `user` pid at connect time so peer-side BIFs that
+    /// inherit or capture `group_leader()` write IO to a real
+    /// responsive io server (see `docs/upstream-footguns.md`
+    /// "`eprof:analyze/2` and `fprof:profile/1` hang ..."). Use
+    /// [`Rpc::call_with_gleader`] for a per-call override.
     pub fn call(&mut self, module: Atom, function: Atom, args: Term) -> (PendingId, DistMessage) {
         self.call_impl(module, function, args, None)
     }
@@ -391,12 +457,17 @@ impl Rpc {
     /// **Group-leader divergence from OTP.** OTP's `rpc:block_call/4`
     /// passes the caller's `group_leader()` as the `Gleader` element so
     /// remote `io:format` output streams back to the caller's IO server.
-    /// This crate has no real local process to serve as a group leader,
-    /// so the slot defaults to `self_pid` (the synthesised originator).
-    /// Output the remote function emits to its explicit `Fd = Gleader`
-    /// (e.g. `io:format(Fd, Format, Args)`) reaches our `self_pid` as a
-    /// `{io_request, From, Mref, _}` send; OTP's peer-side
-    /// `io.erl:1667 execute_request` first does
+    /// This crate has no real local process to serve as a group leader.
+    /// The slot defaults to whatever was supplied to
+    /// [`Rpc::set_default_gleader`] (typically the peer-side `user` pid,
+    /// set by the live wrappers at connect time so peer-side IO routes
+    /// to a real, responsive io server) or, when unset, falls back to
+    /// `self_pid` (the synthesised originator).
+    ///
+    /// With the default unset, output the remote function emits to its
+    /// explicit `Fd = Gleader` (e.g. `io:format(Fd, Format, Args)`)
+    /// reaches our `self_pid` as a `{io_request, From, Mref, _}` send;
+    /// OTP's peer-side `io.erl:1667 execute_request` first does
     /// `erlang:monitor(process, OurFakePid)` and either (a) routes
     /// `DOP_MONITOR_P` on the wire -- in which case [`Rpc::on_event`]
     /// auto-replies `MONITOR_P_EXIT { reason: noproc }` (queued via
@@ -404,14 +475,16 @@ impl Rpc {
     /// synthesises the `'DOWN'` locally on the peer node because the
     /// runtime considers our pid's creation stale -- either way the
     /// peer's `execute_request` returns `{error, terminated}` promptly
-    /// rather than hanging. The remote function's subsequent
-    /// `io:format/2` (no explicit `Fd`) falls back to OTP-side
-    /// `group_leader()`, which is outside our reach; that path can
-    /// hang on `-noshell` peers (see
-    /// `docs/upstream-footguns.md`). Consumers that need full IO
-    /// routing reach for [`Rpc::block_call_with_gleader`] with a real
-    /// group-leader pid (e.g. from `rizer-node`), mirroring the
-    /// [`Rpc::call_with_gleader`] / [`Rpc::call`] split.
+    /// rather than hanging. The remote function's *subsequent*
+    /// `io:format/2` (no explicit `Fd`) and anything the worker spawns
+    /// inherit the worker's GL: with `set_default_gleader(Some(user_pid))`
+    /// that's the peer's real io server; without it, that's the dead
+    /// `self_pid` and the call hangs (see `docs/upstream-footguns.md`
+    /// "`eprof:analyze/2` and `fprof:profile/1` hang ..."). Consumers
+    /// that need IO routed back to a local process can use
+    /// [`Rpc::block_call_with_gleader`] with a real local pid (e.g.
+    /// from `rizer-node`), mirroring the [`Rpc::call_with_gleader`] /
+    /// [`Rpc::call`] split.
     ///
     /// Returns `(PendingId, DistMessage)` like [`Rpc::call`]; poll with
     /// [`Rpc::poll`] the same way.
@@ -462,12 +535,16 @@ impl Rpc {
     ///           message: {'$gen_cast', {cast, M, F, A, self_pid}} }
     /// ```
     pub fn cast(&self, module: Atom, function: Atom, args: Term) -> DistMessage {
+        let gl_pid = self
+            .default_gleader
+            .clone()
+            .unwrap_or_else(|| self.self_pid.clone());
         let request = Term::Tuple(vec![
             Term::Atom(self.cast_atom.clone()),
             Term::Atom(module),
             Term::Atom(function),
             args,
-            Term::Pid(self.self_pid.clone()),
+            Term::Pid(gl_pid),
         ]);
         let envelope = Term::Tuple(vec![Term::Atom(self.gen_cast_atom.clone()), request]);
 
@@ -986,7 +1063,9 @@ impl Rpc {
             tail: Box::new(Term::Reference(alias)),
         };
         let from_with_alias = Term::Tuple(vec![Term::Pid(self.self_pid.clone()), alias_tag]);
-        let gl_pid = gleader.unwrap_or_else(|| self.self_pid.clone());
+        let gl_pid = gleader
+            .or_else(|| self.default_gleader.clone())
+            .unwrap_or_else(|| self.self_pid.clone());
         let request = Term::Tuple(vec![
             Term::Atom(self.call_atom.clone()),
             Term::Atom(module),
@@ -1029,7 +1108,9 @@ impl Rpc {
             tail: Box::new(Term::Reference(alias)),
         };
         let from_with_alias = Term::Tuple(vec![Term::Pid(self.self_pid.clone()), alias_tag]);
-        let gl_pid = gleader.unwrap_or_else(|| self.self_pid.clone());
+        let gl_pid = gleader
+            .or_else(|| self.default_gleader.clone())
+            .unwrap_or_else(|| self.self_pid.clone());
         let request = Term::Tuple(vec![
             Term::Atom(self.block_call_atom.clone()),
             Term::Atom(module),

@@ -76,8 +76,11 @@ impl FprofLive<DistConnection> {
     /// Connect to a remote BEAM node and prepare for function-call profiling.
     ///
     /// Performs the full EPMD lookup + dist handshake via
-    /// [`rizer_erldist_blocking::connect`], then synthesises the local
-    /// caller identity for the [`Rpc`] state machine.
+    /// [`rizer_erldist_blocking::connect`], synthesises the local
+    /// caller identity for the [`Rpc`] state machine, and probes the
+    /// peer for its `user` group pid so subsequent calls inherit a
+    /// responsive group leader. See
+    /// [`FprofLive::bootstrap_default_gleader`] for why.
     pub fn connect(
         local: &HandshakeIdentity,
         peer: &NodeName,
@@ -90,11 +93,13 @@ impl FprofLive<DistConnection> {
         let lc = LocalCaller::try_from(local)
             .expect("caller-supplied HandshakeIdentity must carry non-zero creation for distribution-tier RPC");
         let rpc = Rpc::new(lc, false);
-        Ok(Self {
+        let mut live = Self {
             adapter: conn,
             rpc,
             peer_info,
-        })
+        };
+        live.bootstrap_default_gleader()?;
+        Ok(live)
     }
 }
 
@@ -122,6 +127,58 @@ impl<A: Adapter> FprofLive<A> {
     /// surfaced for symmetry with `rizer-erldist-blocking::DistConnection`.
     pub fn close(self) {
         drop(self);
+    }
+
+    /// Probe the peer for its `user` group pid and store it as the
+    /// default `Gleader` slot for subsequent `Rpc::call` envelopes.
+    ///
+    /// **Why this is mandatory for fprof.** fprof's `profile/N` and
+    /// `analyse/N` capture `group_leader()` from the *calling* process
+    /// at request-build time (`fprof.erl:1084`, `1102`, `1259`) and
+    /// store it on the `#profile{}` / `#analyse{}` records. The
+    /// calling process is the rex worker spawned on the peer; its
+    /// group leader is the `Gleader` slot of our `rpc:call` envelope.
+    /// With the [`rizer_rpc::Rpc::call`] default of `self_pid` (a
+    /// synthesised pid with no real local process behind it), fprof
+    /// captures that dead pid as its IO target. Subsequent
+    /// `io:format(GroupLeader, "Processing data...~n", [])` at
+    /// `fprof.erl:3148` and similar calls block forever waiting for
+    /// an `io_reply` from our dead synthesised pid.
+    ///
+    /// Setting the peer-side `user` group pid as the default
+    /// `Gleader` makes fprof capture a real, responsive io server.
+    /// This matches the semantics `erpc:call` gets for free.
+    ///
+    /// If `whereis(user)` returns the atom `undefined` (e.g. an
+    /// embedded BEAM without the standard io stack) the default
+    /// remains `None` and the legacy `self_pid` behaviour applies;
+    /// the documented hang is unavoidable in that environment without
+    /// a real local io server.
+    ///
+    /// References: `rpc.erl:173-200` (rex worker `set_group_leader`),
+    /// `fprof.erl:1259`, `fprof.erl:3148`.
+    fn bootstrap_default_gleader(&mut self) -> Result<(), FprofLiveError> {
+        let env = RpcEnvelope {
+            module: wire::atom("erlang"),
+            function: wire::atom("whereis"),
+            args: Term::List {
+                elements: vec![Term::Atom(wire::atom("user"))],
+                tail: Box::new(Term::Nil),
+            },
+            label: "erlang:whereis(user)",
+        };
+        let reply = self.run_rpc(env, DEFAULT_RPC_TIMEOUT)?;
+        match reply {
+            Term::Pid(p) => {
+                self.rpc.set_default_gleader(Some(p));
+                Ok(())
+            }
+            Term::Atom(a) if a.as_str() == "undefined" => Ok(()),
+            other => Err(FprofLiveError::UnexpectedReply {
+                call: "erlang:whereis(user)",
+                term: Box::new(other),
+            }),
+        }
     }
 
     /// Round-trip a zero-side-effect RPC (`erlang:node/0`) to verify the

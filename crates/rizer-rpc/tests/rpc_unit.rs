@@ -166,6 +166,86 @@ fn call_envelope_third_element_carries_module_function_args_gleader() {
 }
 
 #[test]
+fn call_with_default_gleader_set_uses_it_in_request_tuple_4() {
+    // set_default_gleader(Some(pid)) replaces the self_pid fallback in
+    // the Gleader slot of subsequent call envelopes. Required so the
+    // peer-side rex worker inherits a responsive group leader and
+    // anything it spawns (eprof gen_server) plus anything that
+    // captures group_leader() (fprof) writes IO to a real io server.
+    let mut r = rpc();
+    let real_gleader = Pid::new(atom("peer@host"), 42, 0, 1);
+    r.set_default_gleader(Some(real_gleader.clone()));
+    let (_id, msg) = r.call(atom("erlang"), atom("node"), Term::Nil);
+    let DistMessage::RegSend { message, .. } = msg else {
+        panic!("expected RegSend");
+    };
+    let Term::Tuple(top) = message else {
+        panic!("envelope must be a tuple");
+    };
+    let Term::Tuple(request) = &top[2] else {
+        panic!("third element must be {{call, M, F, A, Gleader}}");
+    };
+    let Term::Pid(gleader) = &request[4] else {
+        panic!("Gleader slot must be a Pid");
+    };
+    assert_eq!(gleader, &real_gleader);
+    assert_ne!(gleader, r.self_pid());
+}
+
+#[test]
+fn call_with_default_gleader_cleared_falls_back_to_self_pid() {
+    // set_default_gleader(None) restores the historical default (self_pid).
+    let mut r = rpc();
+    r.set_default_gleader(Some(Pid::new(atom("peer@host"), 42, 0, 1)));
+    r.set_default_gleader(None);
+    let (_id, msg) = r.call(atom("erlang"), atom("node"), Term::Nil);
+    let DistMessage::RegSend { message, .. } = msg else {
+        panic!("expected RegSend");
+    };
+    let Term::Tuple(top) = message else {
+        panic!("envelope must be a tuple");
+    };
+    let Term::Tuple(request) = &top[2] else {
+        panic!("third element must be {{call, M, F, A, Gleader}}");
+    };
+    let Term::Pid(gleader) = &request[4] else {
+        panic!("Gleader slot must be a Pid");
+    };
+    assert_eq!(gleader, r.self_pid());
+}
+
+#[test]
+fn call_with_gleader_overrides_the_default_gleader() {
+    // The explicit `_with_gleader` argument always wins over the default,
+    // so consumers can route a single call's IO to a different process
+    // without disturbing the session-wide default.
+    let mut r = rpc();
+    let session_default = Pid::new(atom("peer@host"), 42, 0, 1);
+    let per_call_override = Pid::new(atom("peer@host"), 99, 0, 1);
+    r.set_default_gleader(Some(session_default.clone()));
+    let (_id, msg) = r.call_with_gleader(
+        per_call_override.clone(),
+        atom("erlang"),
+        atom("node"),
+        Term::Nil,
+    );
+    let DistMessage::RegSend { message, .. } = msg else {
+        panic!("expected RegSend");
+    };
+    let Term::Tuple(top) = message else {
+        panic!("envelope must be a tuple");
+    };
+    let Term::Tuple(request) = &top[2] else {
+        panic!("third element must be {{call, M, F, A, Gleader}}");
+    };
+    let Term::Pid(gleader) = &request[4] else {
+        panic!("Gleader slot must be a Pid");
+    };
+    assert_eq!(gleader, &per_call_override);
+    assert_ne!(gleader, &session_default);
+}
+
+#[test]
 fn each_call_synthesises_a_fresh_alias_reference() {
     let mut r = rpc();
     let (_id_a, msg_a) = r.call(atom("erlang"), atom("node"), Term::Nil);

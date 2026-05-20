@@ -27,32 +27,75 @@ lives in our code (or "N/A: documented only").
 
 ## Trace events and tracing
 
-### `eprof:analyze/2` and `fprof:profile/1` hang on `-noshell` peer nodes
+### `eprof:analyze/2` and `fprof:profile/1` hang when the `rpc:call` `Gleader` slot points at a dead process
 
 - **Audit:** are you about to invoke `eprof:analyze` or `fprof:profile`
-  over RPC against a peer started with `-noshell`? Have you redirected
-  the eprof/fprof server's `group_leader` to a sink first?
-- **What bit us:** `eprof:analyze/2`'s `print_bp_mfa` calls
-  `io:format(Format, Strings)` *twice* per row -- once to the
-  user-supplied `Fd`, once to the default `group_leader`
-  (`eprof.erl:790-791`). On a node started with `-noshell` the
-  default `group_leader` exists (`user_drv` is initialised) but has
-  no shell behind it; the second `io:format` blocks forever. The
-  client-side RPC times out (~30s+) without ever getting a reply.
-  `fprof:profile/1` exhibits the same shape. Empirically: `n=0`
-  call_time entries returns `nothing_to_analyze` in microseconds;
-  any `n>0` hangs regardless of how narrow the trace pattern is.
-- **Mitigation:** N/A: documented only. The realotp tests for
-  `rizer-eprof-live::manual_named_profiling_observes_workload` and
-  the three `rizer-fprof-live` realotp tests stay `#[ignore]`-gated
-  with this reason. A workaround is feasible (redirect the eprof
-  gen_server's `group_leader` to a temporary sink before calling
-  analyze, restore on completion) but adds complexity to the live
-  wrapper; we are tracking it as an open question in
-  `docs/crates/rizer-eprof-live.md`.
-- **Filed upstream?** Not yet; should be -- the second `io:format`
-  in `print_bp_mfa` is strictly redundant once an explicit `Fd` is
-  provided. `docs/upstream-issues.md` candidate.
+  over RPC? Does your RPC envelope's `Gleader` slot
+  (`{call, M, F, A, Gleader}` at `rpc.erl:173`) point at a real,
+  responsive local io server, or at a synthesised pid with no real
+  process backing it?
+- **What bit us (mechanism, verified 2026-05-20 via two-node OTP 28.3
+  reproducer):** the originally-suspected `-noshell` / `user_drv`
+  angle was wrong; this hang has nothing to do with how the peer node
+  was booted. The real mechanism is **group-leader inheritance from
+  the `rpc:call` worker into anything it spawns or anything that
+  captures `group_leader()`**:
+    1. `rpc.erl:176` (rex's `handle_call({call, ...}, ...)`) sets the
+       worker's group leader to the request's `Gleader` slot via
+       `set_group_leader/1`.
+    2. When `rizer-rpc::Rpc::call` defaults that slot to the
+       synthesised `self_pid` (a pid with no real local process), the
+       worker's GL becomes a dead pid.
+    3. **eprof path:** the worker calls `eprof:start/0`, which spawns
+       the eprof gen_server (`gen_server:start({local, eprof}, ...)`).
+       Erlang's standard `spawn`-GL-inheritance rule means the
+       gen_server inherits the worker's GL. The gen_server outlives
+       the worker. Later, `eprof:analyze/2` runs `print_bp_mfa`
+       (`eprof.erl:761-777`); per-row `format/3` calls **two**
+       `io:format` -- one to the user-supplied `Fd` (the log file)
+       and one with no explicit `Fd` (`eprof.erl:791`). The second
+       resolves `Fd` via the gen_server's own `group_leader()` =
+       dead self_pid, sends `{io_request, ...}` to it, and waits
+       forever for `{io_reply, _, ok}`.
+    4. **fprof path:** `fprof:profile/N` and `analyse/N` capture the
+       *calling process's* `group_leader()` at request-build time
+       (`fprof.erl:1084`, `1102`, `1259`) and store it on the
+       `#profile{}` / `#analyse{}` records. The calling process is
+       the rex worker, so fprof captures the worker's GL = dead
+       self_pid. Subsequent
+       `io:format(GroupLeader, "Processing data...~n", [])` at
+       `fprof.erl:3148` and similar calls block on the same dead pid.
+  Empirically: writing to a working peer GL completes in
+  milliseconds; writing to a dead pid blocks until the RPC envelope
+  timeout fires (~30s+ -> `RpcTimeout`).
+- **Why `erpc:call` doesn't hit this:** erpc spawns the worker on
+  the peer via `spawn`/`spawn_request`, which inherits the peer's
+  default GL (the peer-side `user` group process). The peer's
+  `user` is alive and responds to `put_chars` requests, so eprof's
+  gen_server (spawned through that worker) inherits a responsive GL
+  and `io:format/2` returns promptly. Standard `rpc:call/4` works
+  for the same reason on real BEAM callers: the caller's
+  `group_leader()` is a real local io server.
+- **Mitigation (shipped):** `rizer-rpc` now supports an optional
+  default `Gleader` via `Rpc::set_default_gleader(Some(Pid))`. The
+  live wrappers (`rizer-eprof-live`, `rizer-fprof-live`) call
+  `erlang:whereis(user)` once at `connect` time and feed the
+  resulting pid into `set_default_gleader`, so every subsequent
+  `Rpc::call` / `Rpc::block_call` carries the peer's real `user` pid
+  in its `Gleader` slot. This makes rizer-rpc behave like `erpc:call`
+  semantically. The previously-`#[ignore]`'d eprof and fprof realotp
+  tests now run and pass; the workaround is verified against OTP
+  28.3 in both single-node and two-node configurations.
+- **Footgun for new live-wrapper authors:** if you write a phase-9.5
+  live wrapper whose RPC target captures or inherits `group_leader()`,
+  you need the same `bootstrap_default_gleader` step in your
+  `connect`. See `EprofLive::bootstrap_default_gleader` for the
+  canonical idiom.
+- **Filed upstream?** No -- this is by-design OTP behaviour
+  (`set_group_leader` is the documented contract of `rpc:call`'s
+  `Gleader` slot, and `spawn`-GL-inheritance is canonical Erlang
+  semantics). The footgun is the synthesised-self_pid default in
+  rizer-rpc, not anything OTP could change.
 
 ### Synthesised `self_pid` + peer monitor: auto-reply `MONITOR_P_EXIT/noproc`, do not assume the wire signal arrives
 
@@ -85,9 +128,13 @@ lives in our code (or "N/A: documented only").
   `MONITOR_P` as a `DistEvent` and dropped it silently, so on a peer
   that took path (a) the io round trip would hang forever waiting for
   the `'DOWN'` we never sent. The remote function's *subsequent*
-  `io:format/2` (no explicit Fd) then falls back to peer-side
-  `group_leader()` and on `-noshell` peers can still hang on
-  `user_drv` -- see the next entry; that is a separate footgun.
+  `io:format/2` (no explicit Fd) writes to whatever GL the peer-side
+  process has at that point -- which for code spawned by the rex
+  worker is the worker's GL = the `Gleader` slot we sent. With the
+  default of synthesised `self_pid` that's a dead pid and `io:format`
+  blocks; the eprof/fprof entry above documents that hang. The fix
+  (default `Gleader` = peer-side `user` pid) is orthogonal to this
+  MONITOR_P auto-reply.
 - **Mitigation:** `rizer_rpc::Rpc::on_event` matches
   `DistMessage::MonitorP { to: MonitorTarget::Pid(target), .. }` when
   `target == self_pid` and enqueues a `MONITOR_P_EXIT { from:

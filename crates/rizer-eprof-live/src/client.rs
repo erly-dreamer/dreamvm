@@ -85,8 +85,11 @@ impl EprofLive<DistConnection> {
     /// Connect to a remote BEAM node and prepare for call-time profiling.
     ///
     /// Performs the full EPMD lookup + dist handshake via
-    /// [`rizer_erldist_blocking::connect`], then synthesises the local
-    /// caller identity for the [`Rpc`] state machine.
+    /// [`rizer_erldist_blocking::connect`], synthesises the local
+    /// caller identity for the [`Rpc`] state machine, and probes the
+    /// peer for its `user` group pid so subsequent calls inherit a
+    /// responsive group leader. See
+    /// [`EprofLive::bootstrap_default_gleader`] for why.
     pub fn connect(
         local: &HandshakeIdentity,
         peer: &NodeName,
@@ -99,11 +102,13 @@ impl EprofLive<DistConnection> {
         let lc = LocalCaller::try_from(local)
             .expect("caller-supplied HandshakeIdentity must carry non-zero creation for distribution-tier RPC");
         let rpc = Rpc::new(lc, false);
-        Ok(Self {
+        let mut live = Self {
             adapter: conn,
             rpc,
             peer_info,
-        })
+        };
+        live.bootstrap_default_gleader()?;
+        Ok(live)
     }
 }
 
@@ -131,6 +136,66 @@ impl<A: Adapter> EprofLive<A> {
     /// surfaced for symmetry with `rizer-erldist-blocking::DistConnection`.
     pub fn close(self) {
         drop(self);
+    }
+
+    /// Probe the peer for its `user` group pid and store it as the
+    /// default `Gleader` slot for subsequent `Rpc::call` envelopes.
+    ///
+    /// **Why this is mandatory for eprof.** The rex worker that handles
+    /// each `rpc:call` sets *its* group leader to the `Gleader` slot of
+    /// the incoming request (`rpc.erl:176`). The default in
+    /// [`rizer_rpc::Rpc::call`] is the synthesised `self_pid`, which
+    /// has no real process behind it. When the worker calls
+    /// `eprof:start/0` it spawns the eprof gen_server, which inherits
+    /// the worker's GL = `self_pid` (Erlang's standard
+    /// `spawn`-GL-inheritance rule). The gen_server outlives the
+    /// worker; from that point onward every `io:format(Format,
+    /// Strings)` it runs (notably the second call at `eprof.erl:791`
+    /// during `print_bp_mfa`) blocks forever waiting for an `io_reply`
+    /// from our dead synthesised pid.
+    ///
+    /// `erlang:whereis(user)` returns the peer-side `user` group
+    /// process pid -- a real, responsive io server. Setting that as
+    /// the default `Gleader` makes the rex worker's GL real, so the
+    /// gen_server inherits a real GL, so `io:format/2` reaches an io
+    /// server that replies `{io_reply, _, ok}` promptly. This matches
+    /// the semantics `erpc:call` gets for free (erpc spawns the
+    /// worker on the peer via `spawn`, inheriting the peer's `init`
+    /// proc's GL, which is also `user`).
+    ///
+    /// If `whereis(user)` returns the atom `undefined` (e.g. an
+    /// embedded BEAM without the standard io stack) the default
+    /// remains `None` and the legacy `self_pid` behaviour applies.
+    /// In that environment the eprof / fprof hangs are unavoidable
+    /// without a real local io server.
+    ///
+    /// References: `rpc.erl:173-200`, `eprof.erl:789-792`.
+    fn bootstrap_default_gleader(&mut self) -> Result<(), EprofLiveError> {
+        let env = RpcEnvelope {
+            module: wire::atom("erlang"),
+            function: wire::atom("whereis"),
+            args: Term::List {
+                elements: vec![Term::Atom(wire::atom("user"))],
+                tail: Box::new(Term::Nil),
+            },
+            label: "erlang:whereis(user)",
+        };
+        let reply = self.run_rpc(env, DEFAULT_RPC_TIMEOUT)?;
+        match reply {
+            Term::Pid(p) => {
+                self.rpc.set_default_gleader(Some(p));
+                Ok(())
+            }
+            // Atom `undefined` is the legitimate "user is not registered"
+            // reply on stripped-down BEAMs. Leave the default unset; the
+            // self_pid fallback applies and the consumer accepts the
+            // documented hang risk.
+            Term::Atom(a) if a.as_str() == "undefined" => Ok(()),
+            other => Err(EprofLiveError::UnexpectedReply {
+                call: "erlang:whereis(user)",
+                term: Box::new(other),
+            }),
+        }
     }
 
     /// Round-trip a zero-side-effect RPC (`erlang:node/0`) to verify the

@@ -61,19 +61,6 @@ fn connect_to_fixture(fixture: &OtpFixture) -> FprofLive {
 /// processes are spawned during the sleep window), so `profile_file`
 /// completes quickly. See module-level doc for the rationale.
 #[test]
-#[ignore = "fprof:profile/1 hangs (~30s+ -> RpcTimeout). Same root cause \
-            as eprof:analyze/2: the second io:format/2 in fprof's \
-            trace-handler print path routes through OTP-side \
-            group_leader() = user_drv on the -noshell peer node and \
-            blocks waiting for its (absent) shell. The MONITOR_P \
-            auto-reply now lives in rizer-rpc (rizer-rpc::Rpc::on_event \
-            queues MONITOR_P_EXIT/noproc for any peer monitor targeting \
-            self_pid, draining via take_outbound), but OTP synthesises \
-            the monitor's DOWN locally for our stale-creation external \
-            pid and never sends MONITOR_P on the wire -- so this test \
-            is gated on the user_drv path, not the MONITOR_P path. See \
-            docs/upstream-footguns.md 'eprof:analyze/2 and \
-            fprof:profile/1 hang on -noshell peer nodes'."]
 fn sample_returns_ok() {
     let fixture = match OtpFixture::start(&OtpNodeSpec::new("fproflivetest")) {
         Some(f) => f,
@@ -99,8 +86,6 @@ fn sample_returns_ok() {
 ///
 /// Uses `FprofProcs::New` for the same reason as `sample_returns_ok`.
 #[test]
-#[ignore = "fprof:profile/1 -noshell user_drv io:format/2 hang; \
-            see sample_returns_ok"]
 fn trace_start_stop_profile_against_real_otp() {
     let fixture = match OtpFixture::start(&OtpNodeSpec::new("fproflivetest2")) {
         Some(f) => f,
@@ -131,8 +116,6 @@ fn trace_start_stop_profile_against_real_otp() {
 ///
 /// Uses `FprofProcs::New` for the same reason as `sample_returns_ok`.
 #[test]
-#[ignore = "fprof:profile/1 -noshell user_drv io:format/2 hang; \
-            see sample_returns_ok"]
 fn two_sample_cycles_both_succeed() {
     let fixture = match OtpFixture::start(&OtpNodeSpec::new("fproflivetest3")) {
         Some(f) => f,
