@@ -9,7 +9,15 @@
 //! - [`parse_nodes_with_info_reply`]: decodes a `nodes(Filters, Opts)` map-list reply.
 //! - [`parse_system_flag_reply`]: decodes a `system_flag(Flag, Value)` previous-value reply.
 
-use rizer_etf::{BigInt, Sign, Term, describe_term, term_to_u64};
+use rizer_etf::{
+    BigInt, Sign, Term,
+    decode_string as etf_decode_string,
+    describe_term,
+    expect_bool as etf_expect_bool,
+    expect_list_ref as etf_expect_list_ref,
+    expect_nonneg_integer as etf_expect_nonneg_integer,
+    expect_tuple_ref as etf_expect_tuple_ref,
+};
 use rizer_symbols::NodeName;
 
 use crate::error::{ErrorKey, SystemInfoError, TermDescription};
@@ -1067,6 +1075,8 @@ fn expect_atom_str<'a>(
     key: ErrorKey,
     call: &'static str,
 ) -> Result<&'a str, SystemInfoError> {
+    // Reimplement on canonical expect_atom: extract atom then return &str.
+    // Keeps the crate-specific &str return type that call sites rely on.
     match t {
         Term::Atom(a) => Ok(a.as_str()),
         other => Err(SystemInfoError::DecodeKey {
@@ -1078,15 +1088,7 @@ fn expect_atom_str<'a>(
 }
 
 fn expect_bool(t: &Term, key: ErrorKey, call: &'static str) -> Result<bool, SystemInfoError> {
-    match t {
-        Term::Atom(a) if a.as_str() == "true" => Ok(true),
-        Term::Atom(a) if a.as_str() == "false" => Ok(false),
-        other => Err(SystemInfoError::DecodeKey {
-            call,
-            key,
-            got: describe_term(other),
-        }),
-    }
+    etf_expect_bool(t).map_err(|got| SystemInfoError::DecodeKey { call, key, got })
 }
 
 pub(crate) fn expect_nonneg_integer(
@@ -1094,15 +1096,7 @@ pub(crate) fn expect_nonneg_integer(
     key: ErrorKey,
     call: &'static str,
 ) -> Result<u64, SystemInfoError> {
-    // term_to_u64 handles SmallInteger, non-negative Integer, and positive
-    // BigInt (I/O byte totals and memory counters can legitimately exceed
-    // i32::MAX on real nodes). Negative Integer and negative BigInt return
-    // None and surface as a typed DecodeKey error.
-    term_to_u64(t).ok_or_else(|| SystemInfoError::DecodeKey {
-        call,
-        key,
-        got: describe_term(t),
-    })
+    etf_expect_nonneg_integer(t).map_err(|got| SystemInfoError::DecodeKey { call, key, got })
 }
 
 fn expect_integer(t: &Term, key: ErrorKey, call: &'static str) -> Result<i64, SystemInfoError> {
@@ -1160,15 +1154,7 @@ fn expect_list_ref<'a>(
     key: ErrorKey,
     call: &'static str,
 ) -> Result<&'a [Term], SystemInfoError> {
-    match t {
-        Term::Nil => Ok(&[]),
-        Term::List { elements, .. } => Ok(elements.as_slice()),
-        other => Err(SystemInfoError::DecodeKey {
-            call,
-            key,
-            got: describe_term(other),
-        }),
-    }
+    etf_expect_list_ref(t).map_err(|got| SystemInfoError::DecodeKey { call, key, got })
 }
 
 fn expect_tuple_ref<'a>(
@@ -1177,57 +1163,17 @@ fn expect_tuple_ref<'a>(
     key: ErrorKey,
     call: &'static str,
 ) -> Result<&'a [Term], SystemInfoError> {
-    match t {
-        Term::Tuple(elems) if elems.len() == arity => Ok(elems.as_slice()),
-        other => Err(SystemInfoError::DecodeKey {
-            call,
-            key,
-            got: describe_term(other),
-        }),
-    }
+    etf_expect_tuple_ref(t, arity).map_err(|got| SystemInfoError::DecodeKey { call, key, got })
 }
 
-/// Decode a string from a binary or charlist term.
+/// Decode a string from a binary, charlist, or Nil term.
 ///
-/// OTP encodes string-typed `system_info` keys as either a UTF-8 binary or a
-/// charlist (list of codepoint integers). Any element that is neither
-/// `SmallInteger` nor `Integer` surfaces as `DecodeKey` rather than being
-/// silently dropped -- a charlist containing unexpected term shapes indicates
-/// an OTP version mismatch and should not silently produce a truncated string.
+/// Delegates to `rizer_etf::decode_string`, which is strict: invalid
+/// codepoints and improper charlists surface as errors rather than being
+/// silently skipped. This fixes the previous local implementation, which
+/// silently dropped invalid codepoints and did not handle `Term::Nil`.
 fn decode_string(t: &Term, key: ErrorKey, call: &'static str) -> Result<String, SystemInfoError> {
-    match t {
-        Term::Binary(bytes) => Ok(String::from_utf8_lossy(bytes).into_owned()),
-        Term::List { elements, .. } => {
-            let mut s = String::with_capacity(elements.len());
-            for e in elements {
-                match e {
-                    Term::SmallInteger(n) => {
-                        if let Some(c) = char::from_u32(*n as u32) {
-                            s.push(c);
-                        }
-                    }
-                    Term::Integer(n) => {
-                        if let Some(c) = char::from_u32(*n as u32) {
-                            s.push(c);
-                        }
-                    }
-                    other => {
-                        return Err(SystemInfoError::DecodeKey {
-                            call,
-                            key,
-                            got: describe_term(other),
-                        });
-                    }
-                }
-            }
-            Ok(s)
-        }
-        other => Err(SystemInfoError::DecodeKey {
-            call,
-            key,
-            got: describe_term(other),
-        }),
-    }
+    etf_decode_string(t).map_err(|got| SystemInfoError::DecodeKey { call, key, got })
 }
 
 /// Look up a key in an Erlang map term. Returns `None` if the map doesn't
