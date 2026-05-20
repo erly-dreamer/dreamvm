@@ -12,7 +12,7 @@
 use rizer_etf::Term;
 use rizer_symbols::Atom;
 
-use crate::types::{BootScript, Instruction, Mfa};
+use crate::types::{ApplyMfa, BootScript, Instruction};
 
 // ---------------------------------------------------------------------------
 // Public entry points
@@ -66,7 +66,7 @@ fn encode_instruction(inst: &Instruction) -> Term {
     }
 }
 
-fn encode_mfa(mfa: &Mfa) -> Term {
+fn encode_mfa(mfa: &ApplyMfa) -> Term {
     Term::Tuple(vec![
         Term::Atom(mfa.module.clone()),
         Term::Atom(mfa.function.clone()),

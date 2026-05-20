@@ -88,27 +88,30 @@ pub enum Instruction {
         /// The name under which `init` registers the process.
         server: Atom,
         /// The MFA to call to start the process.
-        mfa: Mfa,
+        mfa: ApplyMfa,
     },
 
     /// `{apply, {Mod, Fun, Args}}` -- arbitrary MFA to apply during boot.
     ///
     /// Used by `systools` to bootstrap application startup
     /// (`application:start_boot/2` for each application in the release).
-    Apply(Mfa),
+    Apply(ApplyMfa),
 }
 
 // ---------------------------------------------------------------------------
-// Mfa
+// ApplyMfa
 // ---------------------------------------------------------------------------
 
 /// A module-function-arguments triple carried by boot-script instructions.
+///
+/// Distinct from the identity `rizer_symbols::Mfa` -- this carries literal
+/// apply/3 argument terms rather than an arity integer.
 ///
 /// `args` is `Vec<Term>` because `apply/3` semantics make the arguments
 /// arbitrary terms; the boot-script reader does not interpret them.
 /// Consumers that want typed MFA payloads layer their own projection pass.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Mfa {
+pub struct ApplyMfa {
     /// The module atom.
     pub module: Atom,
     /// The function atom.

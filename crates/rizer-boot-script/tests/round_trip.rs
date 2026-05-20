@@ -4,7 +4,7 @@
 //! `parse_bytes(encode_bytes(s)) == Ok(s)` for each instruction variant.
 
 use rizer_boot_script::{
-    BootScript, Instruction, Mfa, encode_bytes, from_term, parse_bytes, to_term,
+    ApplyMfa, BootScript, Instruction, encode_bytes, from_term, parse_bytes, to_term,
 };
 use rizer_etf::Term;
 use rizer_symbols::Atom;
@@ -105,7 +105,7 @@ fn kernel_load_completed_round_trip() {
 fn kernel_process_round_trip() {
     let s = script(vec![Instruction::KernelProcess {
         server: atom("application_controller"),
-        mfa: Mfa {
+        mfa: ApplyMfa {
             module: atom("kernel"),
             function: atom("start"),
             args: vec![atom_term("normal"), Term::Nil],
@@ -116,7 +116,7 @@ fn kernel_process_round_trip() {
 
 #[test]
 fn apply_round_trip() {
-    let s = script(vec![Instruction::Apply(Mfa {
+    let s = script(vec![Instruction::Apply(ApplyMfa {
         module: atom("application"),
         function: atom("start_boot"),
         args: vec![atom_term("kernel"), atom_term("permanent")],
@@ -130,7 +130,7 @@ fn apply_round_trip() {
 
 #[test]
 fn apply_multi_arg_round_trip() {
-    let s = script(vec![Instruction::Apply(Mfa {
+    let s = script(vec![Instruction::Apply(ApplyMfa {
         module: atom("user_drv"),
         function: atom("start"),
         args: vec![
@@ -170,13 +170,13 @@ fn all_instructions_round_trip() {
         Instruction::KernelLoadCompleted,
         Instruction::KernelProcess {
             server: atom("application_controller"),
-            mfa: Mfa {
+            mfa: ApplyMfa {
                 module: atom("kernel"),
                 function: atom("start"),
                 args: vec![atom_term("normal"), Term::Nil],
             },
         },
-        Instruction::Apply(Mfa {
+        Instruction::Apply(ApplyMfa {
             module: atom("application"),
             function: atom("start_boot"),
             args: vec![atom_term("kernel"), atom_term("permanent")],

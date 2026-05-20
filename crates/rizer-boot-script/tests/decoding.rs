@@ -3,7 +3,7 @@
 //! Constructs `Term` values directly via the rizer-etf API, calls
 //! `from_term`, and asserts typed `BootScript` / `BootScriptError` output.
 
-use rizer_boot_script::{BootScript, BootScriptError, Instruction, Mfa, from_term};
+use rizer_boot_script::{ApplyMfa, BootScript, BootScriptError, Instruction, from_term};
 use rizer_etf::Term;
 use rizer_symbols::Atom;
 
@@ -181,7 +181,7 @@ fn decode_kernel_process() {
         script.instructions,
         vec![Instruction::KernelProcess {
             server: atom("application_controller"),
-            mfa: Mfa {
+            mfa: ApplyMfa {
                 module: atom("kernel"),
                 function: atom("start"),
                 args: vec![atom_term("normal"), Term::Nil],
@@ -203,7 +203,7 @@ fn decode_apply() {
 
     assert_eq!(
         script.instructions,
-        vec![Instruction::Apply(Mfa {
+        vec![Instruction::Apply(ApplyMfa {
             module: atom("application"),
             function: atom("start_boot"),
             args: vec![atom_term("kernel"), atom_term("permanent")],

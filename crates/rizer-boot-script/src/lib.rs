@@ -49,7 +49,7 @@ mod types;
 
 pub use error::{BootScriptError, TermDescription};
 pub use probe::probe;
-pub use types::{BootScript, Instruction, Mfa};
+pub use types::{ApplyMfa, BootScript, Instruction};
 
 /// Parse raw `.boot` bytes into a typed [`BootScript`].
 ///

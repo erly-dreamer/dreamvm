@@ -3,7 +3,7 @@
 //! Constructs `BootScript` values with each instruction variant, calls
 //! `to_term`, and asserts the produced `Term` shape.
 
-use rizer_boot_script::{BootScript, Instruction, Mfa, to_term};
+use rizer_boot_script::{ApplyMfa, BootScript, Instruction, to_term};
 use rizer_etf::Term;
 use rizer_symbols::Atom;
 
@@ -168,7 +168,7 @@ fn to_term_kernel_process() {
         "1",
         Instruction::KernelProcess {
             server: atom("application_controller"),
-            mfa: Mfa {
+            mfa: ApplyMfa {
                 module: atom("kernel"),
                 function: atom("start"),
                 args: vec![atom_term("normal"), Term::Nil],
@@ -195,7 +195,7 @@ fn to_term_apply() {
     let script = script_with(
         "t",
         "1",
-        Instruction::Apply(Mfa {
+        Instruction::Apply(ApplyMfa {
             module: atom("application"),
             function: atom("start_boot"),
             args: vec![atom_term("kernel"), atom_term("permanent")],

@@ -8,7 +8,7 @@ use rizer_etf::{Term, describe_term};
 use rizer_symbols::Atom;
 
 use crate::error::BootScriptError;
-use crate::types::{BootScript, Instruction, Mfa};
+use crate::types::{ApplyMfa, BootScript, Instruction};
 
 // ---------------------------------------------------------------------------
 // Public entry points
@@ -255,7 +255,7 @@ fn decode_apply(elems: Vec<Term>) -> Result<Instruction, BootScriptError> {
 // MFA decoder
 // ---------------------------------------------------------------------------
 
-fn decode_mfa(term: Term, ctx: &'static str) -> Result<Mfa, BootScriptError> {
+fn decode_mfa(term: Term, ctx: &'static str) -> Result<ApplyMfa, BootScriptError> {
     let elems = match term {
         Term::Tuple(elems) if elems.len() == 3 => elems,
         other => {
@@ -294,7 +294,7 @@ fn decode_mfa(term: Term, ctx: &'static str) -> Result<Mfa, BootScriptError> {
     let args = as_proper_list(a_term)
         .map_err(|got| BootScriptError::InstructionShape { tag: ctx, got })?;
 
-    Ok(Mfa {
+    Ok(ApplyMfa {
         module,
         function,
         args,

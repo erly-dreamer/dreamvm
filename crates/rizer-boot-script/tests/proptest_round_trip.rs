@@ -14,7 +14,7 @@
 //! `BootScript`-level projection invariant across arbitrary inputs.
 
 use proptest::prelude::*;
-use rizer_boot_script::{BootScript, Instruction, Mfa, encode_bytes, parse_bytes};
+use rizer_boot_script::{ApplyMfa, BootScript, Instruction, encode_bytes, parse_bytes};
 use rizer_etf::Term;
 use rizer_symbols::Atom;
 
@@ -86,11 +86,11 @@ fn arb_string_vec() -> impl Strategy<Value = Vec<String>> {
 }
 
 // ---------------------------------------------------------------------------
-// Mfa strategy
+// ApplyMfa strategy
 // ---------------------------------------------------------------------------
 
-fn arb_mfa() -> impl Strategy<Value = Mfa> {
-    (arb_atom(), arb_atom(), arb_term_args_vec()).prop_map(|(module, function, args)| Mfa {
+fn arb_mfa() -> impl Strategy<Value = ApplyMfa> {
+    (arb_atom(), arb_atom(), arb_term_args_vec()).prop_map(|(module, function, args)| ApplyMfa {
         module,
         function,
         args,
