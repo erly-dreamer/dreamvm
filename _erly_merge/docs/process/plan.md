@@ -34,88 +34,49 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Branch-coverage reverse-mapping (precision tier-A), then
-`rizer-elixir-spec`.** Maintainer-directed. Tier-A = each branch maps to
-source `file + line + stable arm index` (enough for a future
-`rizer-cover-report` lcov/cobertura `BRDA`); semantic source-construct
-naming is tier-B, deferred (no consumer; and dbgi bodies are raw `Term`,
-quoted has no expr spans, so it cannot be built on them today anyway).
-
-**Key empirical finding (verified, contradicts the documented deferral):**
-the Elixir branch reverse-mapping needs **neither rizer-elixir-dbgi nor
-rizer-elixir-quoted**. Elixir embeds `.ex` source lines + columns in its
-debug info and they survive the `elixir_erl:debug_info(erlang_v1, ...)`
-conversion: a probe module's `case`/`if`/`cond` produced abstract forms
-whose branch nodes carry the exact source lines, with `erl_anno:generated`
-flagging compiler-synthesized arms (`if` then/else, `cond` fallback). So
-cover-live's existing form-patch path already has source lines; the gap is
-only that branch *labels* are stub-quality. The scope-doc "concrete
-consumer" framing on quoted/dbgi (and cover-live's "needs a join layer"
-deferral) was over-scoped -- needs an honesty pass.
-
-Design decided after a focused architecture pass (verified): the active
-area has three duplicated recursive `Expr` walks (`walk_expr_bottom_up` in
-walk.rs -- the canonical compiler-checked one, used only by
-`DesugarBooleanOps`; `renumber_expr`; `instrument_expr`), a **dead**
-`RenumberForBranches`/`BranchMap`/`BranchEntry`/`RenumberStrategy` pathway
-(zero live consumers -- cover-live built its own `SiteInfo` path and
-stubbed labels; synthetic-line IDs unused), and a **real correctness bug**:
-the `EveryBranch` instrument walk only descends into `Block`/`Call` and
-`instrument_clauses` keeps arm bodies verbatim, so branches nested in
-tuples / match RHS / arm bodies are silently uninstrumented (undercounts).
-Chosen design = unify + retire + fix (best design, no backcompat):
-
-- **Phase 1 (`rizer-erl-rewrite`) -- DONE, reviewed.** Reimplemented the
-  `EveryBranch` instrument walk on `walk_expr_bottom_up` (fixed the
-  nested-branch undercount bug, deleted the bespoke recursion); enriched
-  `InstrumentContext` (`arm_total` / `branch_node_line` / `branch_kind:
-  Option<BranchKind>` / `generated`; new `BranchKind` enum incl. `Function`
-  for the head-bump path); extracted `BranchLabel` + `BranchKind` into
-  `branch.rs`; deleted the dead `RenumberForBranches`/`BranchMap` pathway
-  (+58/-1763). EveryBranch no longer bumps the function head (that is
-  EveryClauseBody's job). No golden-fixture regen needed (tests are
-  structural + value-differential).
-- **Phase 2 (`rizer-cover-live`) -- DONE, reviewed.** Threaded the enriched
-  context into `SiteInfo`; de-stubbed `map_branch_snapshot` to emit real
-  `node_line` (branch-node line) + `BranchLabel::Clause { index: arm,
-  total }` + `branch_kind` + `generated`. Reshaped `BranchCoverage` (dropped
-  `synthetic_line`/`original_line`, added `node_line`/`branch_kind`/
-  `generated`). Branch mode emits `branch_coverage` only (no bogus
-  ClauseCoverage). realotp branch test asserts real labels + node lines.
-  Completes Erlang branch coverage.
-- **Phase 3 (`rizer-cover-live`) -- ACTIVE.** Elixir realotp fixture
-  (`case`/`cond`/`if`) via `CoverPath::FormPatch` branch mode; assert branch
-  `node_line` == `.ex` source lines (the verified-free part); `generated`-arm
-  policy (count + flag, report suppresses). Near-zero new code.
-
-Then **`rizer-elixir-spec`** (consumes dbgi's raw `Spec`/`TypeDef`/`Callback`
-terms; the real validation consumer for dbgi). Oracle-bearing -> split the
-dispatch or run on opus. Check `~/projects/diarizer` for prior art.
+**`rizer-elixir-spec`** -- typed parser for the Elixir typespec grammar
+(`@spec` / `@type` / `@callback` bodies), consuming the raw `Spec` /
+`TypeDef` / `Callback` `Term`s that `rizer-elixir-dbgi` surfaces. The
+Elixir analogue of how `rizer-spec` sits beside `rizer-erl-ast`, and the
+real validation consumer for dbgi. Maintainer-directed (next after the
+branch reverse-mapping chunk). Prior art read from `~/projects/diarizer`
+(`diarizer-lift-elixir/src/spec.rs`, ~1000 LOC): Elixir specs are *Erlang
+absform*, so the grammar is ~95% shared with the Erlang side; borrow the
+two-pass `bounded_fun` constraint binding, type-param recording, and the
+`remote_type` vs `user_type` shape distinction (a real diarizer bug
+source -- pin it with a test). REJECT diarizer's silent `any()`/`nil`
+substitution on unrecognised forms -- fail loud with a typed
+`SpecParseError { UnrecognizedForm { tag, payload: TermDescription } }`
+per the resilience mandate. Standalone crate, plain typed data (no salsa /
+IR coupling), ~800-1200 LOC. **Oracle-bearing (ADR 0008) -> split the
+dispatch (crate+parser, then oracle) or run on opus** per
+[[feedback_split_oracle_buildouts]]. Not yet dispatched.
 
 ## Last completed
 
-**`rizer-elixir-dbgi` v0.1 buildout + flip** (second half of the
-Elixir-AST pair). Layer-2 sibling of `rizer-erl-ast`: `parse_module(
-metadata, specs, version) -> Result<ElixirDbgi, DbgiError>` lifts the
-`DebugInfo::Elixir` payload into typed module / definitions / attributes
-/ struct / specs / types / callbacks; clause bodies + spec/type/callback
-grammar surface as raw `Term` (typed parsing is the future
-`rizer-elixir-spec`'s job). `probe()` per ADR 0018. Forward-compat:
-unknown version atom -> `Err(UnknownVersion { raw: Box<Term> })`. ADR
-0008 differential oracle is real (Elixir probe emits a structural
-fingerprint from the compiled `.beam`; the Rust test recomputes it from
-`parse_module` and diffs). 37 tests. A fresh-eyes review found 3
-BLOCKERs, all fixed: a fabricated `TypeVisibility::Type` fallback;
-silent-drop of malformed known-kind specs/types/callbacks (the
-`try_decode_*` helpers now return `Result` and propagate -- fail-loud
-per the resilience mandate); and a fabricated line number for a
-malformed required field. Footgun recorded: `@macrocallback` has no
-`:macrocallback` debug-info kind -- Elixir folds it into the `:callback`
-stream as a `MACRO-`-prefixed name with arity+1; `Callback.is_macro` is
-derived from that prefix (name kept verbatim, no demangling at this
-tier). Buildout note: the first builder exhausted context at the finish
-line; a fresh agent finalized (clippy + 3-arg signature reconciliation),
-then review-fix, then this flip.
+**Branch-coverage reverse-mapping (tier-A): Erlang + Elixir, 3 phases.**
+Made cover-live's form-patch branch coverage emit real per-arm labels +
+source lines instead of stubs. A focused architecture pass (the
+maintainer's "address duplication in the active area" steer) found, and
+this chunk fixed: (1) a **real correctness bug** -- the `EveryBranch`
+instrument walk only descended into `Block`/`Call` and kept arm bodies
+verbatim, so branches nested in tuples / match RHS / arm bodies were
+silently uninstrumented (undercount); (2) **three duplicated recursive
+`Expr` walks** -- reimplemented `EveryBranch` on the canonical
+compiler-checked `walk_expr_bottom_up`, deleting the bespoke recursion and
+fixing the bug in one move; (3) a **dead `RenumberForBranches`/`BranchMap`
+pathway** (zero live consumers) -- retired (+58/-1763 in erl-rewrite).
+`InstrumentContext` enriched (`arm_total`/`branch_node_line`/`branch_kind`/
+`generated`; new `BranchKind`); `BranchCoverage` reshaped
+(`node_line`/`branch_kind`/`generated`, dropped renumber-era
+`synthetic_line`/`original_line`). Verified empirically (probe + realotp):
+Elixir branch coverage needs **no join layer** -- `elixir_erl`'s
+`erlang_v1` forms already carry `.ex` source lines, and `erl_anno:generated`
+flags the compiler-synthesised `if`/`cond` arms (so quoted/dbgi are NOT
+the reverse-mapping consumer the scope docs claimed -- that framing was
+over-scoped). Tier-B semantic source-construct naming stays deferred (no
+consumer; many-to-many under macro expansion). Two fresh-eyes reviews
+(Phase 1 + 2), nits fixed; Phase 3 was test+doc only.
 
 ## Up next
 
@@ -139,12 +100,6 @@ this loop. See *Last completed*.)
 
 ### Other active threads (parked behind the buildout)
 
-- **`rizer-elixir-spec` (Elixir typespec grammar).** Now unblocked:
-  `rizer-elixir-dbgi` surfaces `Spec.spec` / `TypeDef.definition` /
-  `Callback.spec` as raw `Term`; this anticipated sibling consumes
-  those and produces typed parses (the Elixir analogue of how
-  `rizer-spec` sits beside `rizer-erl-ast`). Roadmap status
-  `candidate`. Trigger: a consumer that wants typed Elixir specs.
 - **Phase 9.5 sequence.** Nine ADR-0017 BIF-query pairs +
   three lifecycle wrappers shipped. Two BIFs deferred with
   documented unblock triggers (`supervisor:which_child/2` --
