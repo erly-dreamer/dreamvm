@@ -6,7 +6,7 @@
 //! rule in `docs/stewardship/simplicity.md`.
 
 use crate::term::{BigInt, Sign, Term};
-use rizer_symbols::Atom;
+use rizer_symbols::{Atom, Pid};
 
 // ---------------------------------------------------------------------------
 // TermDescription
@@ -161,6 +161,152 @@ fn bigint_to_u64(b: &BigInt) -> Option<u64> {
         val |= u64::from(byte) << (i * 8);
     }
     Some(val)
+}
+
+// ---------------------------------------------------------------------------
+// Shape-asserting decode helpers
+// ---------------------------------------------------------------------------
+//
+// Each helper checks that a `Term` has a specific shape and returns the
+// extracted value, or returns `Err(describe_term(t))` on mismatch.
+//
+// The API is deliberately error-type-agnostic: every helper returns
+// `Result<T, TermDescription>`. BIF-codec crates map the `Err` to their
+// own error type at the call site with `.map_err(|got| MyError::DecodeX {
+// call, key, got })`. This keeps the helpers free of any crate-specific
+// error type while still providing the diagnostic `TermDescription` that
+// those error types carry.
+
+/// Expect an `Atom` term; return the cloned atom or the term's shape.
+///
+/// # Errors
+///
+/// Returns `Err(describe_term(t))` when `t` is not `Term::Atom`.
+pub fn expect_atom(t: &Term) -> Result<Atom, TermDescription> {
+    match t {
+        Term::Atom(a) => Ok(a.clone()),
+        other => Err(describe_term(other)),
+    }
+}
+
+/// Expect a boolean atom (`true` or `false`); return the decoded `bool`.
+///
+/// Both the wrong type (e.g. integer) and an atom that is neither `true`
+/// nor `false` return `Err(describe_term(t))`.
+///
+/// # Errors
+///
+/// Returns `Err(describe_term(t))` when `t` is not the atom `true` or `false`.
+pub fn expect_bool(t: &Term) -> Result<bool, TermDescription> {
+    match t {
+        Term::Atom(a) if a.as_str() == "true" => Ok(true),
+        Term::Atom(a) if a.as_str() == "false" => Ok(false),
+        other => Err(describe_term(other)),
+    }
+}
+
+/// Expect a non-negative integer; return the value as `u64`.
+///
+/// Handles all three integer wire shapes: `SmallInteger`, `Integer` (i32),
+/// and `BigInt`. Delegates to [`term_to_u64`] and surfaces `None` as a
+/// typed `TermDescription` error.
+///
+/// # Errors
+///
+/// Returns `Err(describe_term(t))` for any non-integer term, a negative
+/// integer, or a `BigInt` that exceeds `u64::MAX`.
+pub fn expect_nonneg_integer(t: &Term) -> Result<u64, TermDescription> {
+    term_to_u64(t).ok_or_else(|| describe_term(t))
+}
+
+/// Expect a proper list; return a slice of its elements.
+///
+/// Both `Term::Nil` (empty list) and `Term::List` are accepted.
+/// Improper lists (where the tail is not `Nil`) are accepted at this
+/// layer -- the BIF decoders that consume the returned slice do their
+/// own per-element validation.
+///
+/// # Errors
+///
+/// Returns `Err(describe_term(t))` when `t` is neither `Nil` nor `List`.
+pub fn expect_list_ref(t: &Term) -> Result<&[Term], TermDescription> {
+    match t {
+        Term::Nil => Ok(&[]),
+        Term::List { elements, .. } => Ok(elements.as_slice()),
+        other => Err(describe_term(other)),
+    }
+}
+
+/// Expect a tuple of a specific arity; return a slice of its elements.
+///
+/// # Errors
+///
+/// Returns `Err(describe_term(t))` when `t` is not a `Tuple` or when its
+/// arity does not match `arity`.
+pub fn expect_tuple_ref(t: &Term, arity: usize) -> Result<&[Term], TermDescription> {
+    match t {
+        Term::Tuple(elems) if elems.len() == arity => Ok(elems.as_slice()),
+        other => Err(describe_term(other)),
+    }
+}
+
+/// Expect a `Pid` term; return the cloned pid.
+///
+/// # Errors
+///
+/// Returns `Err(describe_term(t))` when `t` is not `Term::Pid`.
+pub fn expect_pid(t: &Term) -> Result<Pid, TermDescription> {
+    match t {
+        Term::Pid(p) => Ok(p.clone()),
+        other => Err(describe_term(other)),
+    }
+}
+
+/// Decode a string from a `Binary`, charlist, or `Nil` term.
+///
+/// OTP BIF replies carry strings in three shapes:
+///
+/// - `Term::Binary` -- UTF-8 bytes; decoded via `from_utf8_lossy`.
+/// - `Term::List` -- a charlist (list of Unicode codepoint integers).
+///   Each element must be a `SmallInteger` or a non-negative `Integer`
+///   whose value is a valid Unicode scalar value. Any element that fails
+///   the codepoint check surfaces as `Err(describe_term(element))` rather
+///   than silently truncating the string.
+/// - `Term::Nil` -- the empty charlist; returns `Ok(String::new())`.
+///
+/// This is the canonical "string from BIF reply" decoder for the
+/// phase-9.5 codec crates. The strict codepoint validation follows the
+/// no-fabrication discipline in `docs/stewardship/resilience.md`: a
+/// charlist containing an out-of-range codepoint is a wire-shape mismatch
+/// that must surface as a typed error, not produce a silently truncated
+/// string.
+///
+/// # Errors
+///
+/// Returns `Err(TermDescription)` on any shape mismatch -- wrong outer
+/// term type, non-integer list element, or out-of-range Unicode codepoint.
+pub fn decode_string(t: &Term) -> Result<String, TermDescription> {
+    match t {
+        Term::Binary(bytes) => Ok(String::from_utf8_lossy(bytes).into_owned()),
+        Term::List { elements, .. } => {
+            let mut s = String::with_capacity(elements.len());
+            for e in elements {
+                let codepoint: u32 = match e {
+                    Term::SmallInteger(n) => u32::from(*n),
+                    Term::Integer(n) if *n >= 0 => *n as u32,
+                    other => return Err(describe_term(other)),
+                };
+                match char::from_u32(codepoint) {
+                    Some(c) => s.push(c),
+                    None => return Err(describe_term(e)),
+                }
+            }
+            Ok(s)
+        }
+        // Empty string can arrive as Nil (empty charlist).
+        Term::Nil => Ok(String::new()),
+        other => Err(describe_term(other)),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -409,5 +555,222 @@ mod tests {
     fn term_to_u64_non_integer_is_none() {
         assert_eq!(term_to_u64(&Term::Nil), None);
         assert_eq!(term_to_u64(&Term::Atom(known_atom("foo"))), None);
+    }
+
+    // ---- expect_atom ----
+
+    #[test]
+    fn expect_atom_ok() {
+        let t = Term::Atom(known_atom("hello"));
+        assert_eq!(expect_atom(&t).unwrap(), known_atom("hello"));
+    }
+
+    #[test]
+    fn expect_atom_wrong_type_is_err() {
+        let t = Term::SmallInteger(1);
+        assert_eq!(expect_atom(&t), Err(TermDescription::Integer(1)));
+    }
+
+    // ---- expect_bool ----
+
+    #[test]
+    fn expect_bool_true() {
+        let t = Term::Atom(known_atom("true"));
+        assert_eq!(expect_bool(&t), Ok(true));
+    }
+
+    #[test]
+    fn expect_bool_false() {
+        let t = Term::Atom(known_atom("false"));
+        assert_eq!(expect_bool(&t), Ok(false));
+    }
+
+    #[test]
+    fn expect_bool_other_atom_is_err() {
+        let t = Term::Atom(known_atom("maybe"));
+        assert_eq!(
+            expect_bool(&t),
+            Err(TermDescription::Atom("maybe".to_owned()))
+        );
+    }
+
+    #[test]
+    fn expect_bool_integer_is_err() {
+        let t = Term::SmallInteger(0);
+        assert_eq!(expect_bool(&t), Err(TermDescription::Integer(0)));
+    }
+
+    // ---- expect_nonneg_integer ----
+
+    #[test]
+    fn expect_nonneg_integer_small_integer() {
+        let t = Term::SmallInteger(42);
+        assert_eq!(expect_nonneg_integer(&t), Ok(42));
+    }
+
+    #[test]
+    fn expect_nonneg_integer_positive_integer() {
+        let t = Term::Integer(1_000_000);
+        assert_eq!(expect_nonneg_integer(&t), Ok(1_000_000));
+    }
+
+    #[test]
+    fn expect_nonneg_integer_negative_is_err() {
+        let t = Term::Integer(-1);
+        assert_eq!(expect_nonneg_integer(&t), Err(TermDescription::Integer(-1)));
+    }
+
+    #[test]
+    fn expect_nonneg_integer_atom_is_err() {
+        let t = Term::Atom(known_atom("nope"));
+        assert_eq!(
+            expect_nonneg_integer(&t),
+            Err(TermDescription::Atom("nope".to_owned()))
+        );
+    }
+
+    // ---- expect_list_ref ----
+
+    #[test]
+    fn expect_list_ref_nil_is_empty_slice() {
+        assert_eq!(expect_list_ref(&Term::Nil), Ok([].as_slice()));
+    }
+
+    #[test]
+    fn expect_list_ref_list_returns_elements() {
+        let t = Term::List {
+            elements: vec![Term::SmallInteger(1), Term::SmallInteger(2)],
+            tail: Box::new(Term::Nil),
+        };
+        let slice = expect_list_ref(&t).unwrap();
+        assert_eq!(slice.len(), 2);
+        assert_eq!(slice[0], Term::SmallInteger(1));
+    }
+
+    #[test]
+    fn expect_list_ref_tuple_is_err() {
+        let t = Term::Tuple(vec![Term::SmallInteger(1)]);
+        assert_eq!(expect_list_ref(&t), Err(TermDescription::Tuple(1)));
+    }
+
+    // ---- expect_tuple_ref ----
+
+    #[test]
+    fn expect_tuple_ref_correct_arity() {
+        let t = Term::Tuple(vec![Term::SmallInteger(1), Term::SmallInteger(2)]);
+        let slice = expect_tuple_ref(&t, 2).unwrap();
+        assert_eq!(slice.len(), 2);
+    }
+
+    #[test]
+    fn expect_tuple_ref_wrong_arity_is_err() {
+        let t = Term::Tuple(vec![Term::SmallInteger(1), Term::SmallInteger(2)]);
+        assert_eq!(expect_tuple_ref(&t, 3), Err(TermDescription::Tuple(2)));
+    }
+
+    #[test]
+    fn expect_tuple_ref_non_tuple_is_err() {
+        let t = Term::SmallInteger(5);
+        assert_eq!(expect_tuple_ref(&t, 2), Err(TermDescription::Integer(5)));
+    }
+
+    // ---- expect_pid ----
+
+    #[test]
+    fn expect_pid_ok() {
+        let node = known_atom("nonode@nohost");
+        let pid = Pid::new(node, 0, 0, 1);
+        let t = Term::Pid(pid.clone());
+        assert_eq!(expect_pid(&t).unwrap(), pid);
+    }
+
+    #[test]
+    fn expect_pid_atom_is_err() {
+        let t = Term::Atom(known_atom("self"));
+        assert_eq!(
+            expect_pid(&t),
+            Err(TermDescription::Atom("self".to_owned()))
+        );
+    }
+
+    // ---- decode_string ----
+
+    #[test]
+    fn decode_string_binary_utf8() {
+        let t = Term::Binary(b"hello world".to_vec());
+        assert_eq!(decode_string(&t).unwrap(), "hello world");
+    }
+
+    #[test]
+    fn decode_string_binary_lossy_non_utf8() {
+        // Invalid UTF-8 is preserved via from_utf8_lossy (replacement char).
+        let t = Term::Binary(vec![0xFF, 0xFE]);
+        // We just assert it doesn't panic / error; the exact replacement is
+        // from_utf8_lossy's domain.
+        assert!(decode_string(&t).is_ok());
+    }
+
+    #[test]
+    fn decode_string_charlist_ascii() {
+        // "hi" as a charlist: [104, 105]
+        let t = Term::List {
+            elements: vec![Term::SmallInteger(104), Term::SmallInteger(105)],
+            tail: Box::new(Term::Nil),
+        };
+        assert_eq!(decode_string(&t).unwrap(), "hi");
+    }
+
+    #[test]
+    fn decode_string_charlist_unicode_codepoint() {
+        // U+1F600 (GRINNING FACE) as a charlist codepoint.
+        let t = Term::List {
+            elements: vec![Term::Integer(0x1F600)],
+            tail: Box::new(Term::Nil),
+        };
+        assert_eq!(decode_string(&t).unwrap(), "\u{1F600}");
+    }
+
+    #[test]
+    fn decode_string_nil_is_empty() {
+        assert_eq!(decode_string(&Term::Nil).unwrap(), "");
+    }
+
+    #[test]
+    fn decode_string_charlist_non_integer_element_is_err() {
+        let t = Term::List {
+            elements: vec![Term::Atom(known_atom("bad"))],
+            tail: Box::new(Term::Nil),
+        };
+        assert_eq!(
+            decode_string(&t),
+            Err(TermDescription::Atom("bad".to_owned()))
+        );
+    }
+
+    #[test]
+    fn decode_string_charlist_negative_integer_is_err() {
+        let t = Term::List {
+            elements: vec![Term::Integer(-1)],
+            tail: Box::new(Term::Nil),
+        };
+        assert_eq!(decode_string(&t), Err(TermDescription::Integer(-1)));
+    }
+
+    #[test]
+    fn decode_string_charlist_invalid_codepoint_is_err() {
+        // U+D800 is a surrogate -- not a valid Unicode scalar value.
+        let t = Term::List {
+            elements: vec![Term::Integer(0xD800)],
+            tail: Box::new(Term::Nil),
+        };
+        // char::from_u32(0xD800) returns None; we surface the element as
+        // TermDescription::Integer(0xD800).
+        assert_eq!(decode_string(&t), Err(TermDescription::Integer(0xD800_i64)));
+    }
+
+    #[test]
+    fn decode_string_wrong_outer_type_is_err() {
+        let t = Term::SmallInteger(42);
+        assert_eq!(decode_string(&t), Err(TermDescription::Integer(42)));
     }
 }

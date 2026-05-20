@@ -421,6 +421,15 @@ expensive mistakes.
   local copy because the buildout template's `error.rs` is
   read selectively; check `rizer-supervisor` for the canonical
   idiom before shipping a sibling.
+- **Hand-rolling `expect_*` / `decode_string` helpers in a new
+  phase-9.5 BIF-codec crate.** The canonical set lives in
+  `rizer-etf`: `expect_atom`, `expect_bool`, `expect_nonneg_integer`,
+  `expect_list_ref`, `expect_tuple_ref`, `expect_pid`, and
+  `decode_string`. Each returns `Result<T, TermDescription>`;
+  call sites `.map_err(|got| MyError::DecodeX { call, key, got })` to
+  produce the crate-local error. Same discipline as the
+  `TermDescription` and `MockAdapter` pitfalls above: import from the
+  canonical location, do not copy.
 - **Declaring "complete" without a scope doc.** Without a written
   scope, "complete" is a vibe.
 - **Treating "out of scope" as code for "no internal consumer

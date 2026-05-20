@@ -153,6 +153,32 @@ introduced silent divergence (some local copies mis-described
   helper earns its place when the absent-vs-wrong-type
   distinction is load-bearing.
 
+Seven shape-asserting decode helpers consolidate the pattern that was
+previously duplicated across every phase-9.5 BIF-codec crate. Each
+returns `Result<T, TermDescription>` -- error-type-agnostic so call
+sites `.map_err` to their own error type. Helpers:
+
+- `expect_atom(&Term) -> Result<Atom, TermDescription>` -- clones the
+  atom or returns the actual shape.
+- `expect_bool(&Term) -> Result<bool, TermDescription>` -- accepts the
+  atoms `true` and `false` only; any other atom or non-atom returns the
+  actual shape.
+- `expect_nonneg_integer(&Term) -> Result<u64, TermDescription>` --
+  delegates to `term_to_u64`; surfaces `None` as a shape error.
+- `expect_list_ref(&Term) -> Result<&[Term], TermDescription>` --
+  accepts `Nil` (empty) and `List`; returns a slice of elements.
+- `expect_tuple_ref(&Term, usize) -> Result<&[Term], TermDescription>`
+  -- accepts a `Tuple` of the given arity; returns a slice of elements.
+- `expect_pid(&Term) -> Result<Pid, TermDescription>` -- clones the pid
+  or returns the actual shape.
+- `decode_string(&Term) -> Result<String, TermDescription>` -- decodes
+  a string from a `Binary`, a charlist (`List` of codepoint integers),
+  or `Nil` (empty). Binary arm uses `from_utf8_lossy`. Charlist arm
+  validates each element strictly: non-integer element or out-of-range
+  codepoint surfaces as a shape error rather than silently truncating.
+  This is the canonical string decoder for BIF replies; `Nil` as the
+  empty charlist is explicitly handled.
+
 ## Out of scope
 
 ### Out of domain
